@@ -32,7 +32,7 @@ public sealed class Wave135AttachmentStructuralComparisonTests
         // equivalent DB with the exact same decompressed wrapper+payload recompressed via Optimal (78 9C) and
         // Fastest (78 01). Both f_*_Docs and parent table T must match structurally.
         byte[] aceImage = LoadLastImageRead(
-            @"evidence\r-q79-ready-gate\complex-child-delete-and-attachment-put\r-q79-ready-gate.complex-child-delete-and-attachment-put.f910b433a2.a1.json");
+            "evidence/r-q79-ready-gate/complex-child-delete-and-attachment-put/r-q79-ready-gate.complex-child-delete-and-attachment-put.f910b433a2.a1.json");
         NativeImageReport aceReport = NativeImageInspector.VerifyStandalone(aceImage, D);
         Assert.True(aceReport.IsValid, string.Join(" | ", aceReport.Findings.Select(static f => $"{f.Code}@{f.Path}: {f.Message}")));
 
@@ -75,7 +75,7 @@ public sealed class Wave135AttachmentStructuralComparisonTests
         // Also verify against larger 276-byte stored-block doc1.txt from
         // evidence/r-q80-ready-gate/complex-row-sql-delete-pages-accdb (c83dc94e25.a1).
         byte[] r80Image = LoadFirstImageRead(
-            @"evidence\r-q80-ready-gate\complex-row-sql-delete-pages-accdb\r-q80-ready-gate.complex-row-sql-delete-pages-accdb.c83dc94e25.a1.json");
+            "evidence/r-q80-ready-gate/complex-row-sql-delete-pages-accdb/r-q80-ready-gate.complex-row-sql-delete-pages-accdb.c83dc94e25.a1.json");
         NativeImageReport r80Report = NativeImageInspector.VerifyStandalone(r80Image, D);
         Assert.True(r80Report.IsValid);
         InspectedTable r80Docs = r80Report.UserTables.Single(static t => t.Entry.Name.EndsWith("_Docs", StringComparison.Ordinal));

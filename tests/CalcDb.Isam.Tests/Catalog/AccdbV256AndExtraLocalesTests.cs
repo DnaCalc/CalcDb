@@ -16,7 +16,7 @@ namespace CalcDb.Isam.Tests.Catalog;
 public sealed class AccdbV256AndExtraLocalesTests
 {
     private const string RecordRelPath =
-        @"evidence\r-q60-ready-gate\locale-v256-and-extra-locales-accdb\r-q60-ready-gate.locale-v256-and-extra-locales-accdb.6466730798.a1.json";
+        "evidence/r-q60-ready-gate/locale-v256-and-extra-locales-accdb/r-q60-ready-gate.locale-v256-and-extra-locales-accdb.6466730798.a1.json";
 
     private static readonly FormatDescriptor D = FormatDescriptor.Jet4Family;
 

@@ -36,7 +36,7 @@ namespace CalcDb.Isam.Tests.Catalog;
 public sealed partial class SchemaWriterTests
 {
     private const string R62LocaleRelPath =
-        @"evidence\r-q62-ready-gate\create-locale-remaining-and-lu-accdb\r-q62-ready-gate.create-locale-remaining-and-lu-accdb.3cdb3850c2.a1.json";
+        "evidence/r-q62-ready-gate/create-locale-remaining-and-lu-accdb/r-q62-ready-gate.create-locale-remaining-and-lu-accdb.3cdb3850c2.a1.json";
 
     private const string R62Card = "r-q62-ready-gate";
 

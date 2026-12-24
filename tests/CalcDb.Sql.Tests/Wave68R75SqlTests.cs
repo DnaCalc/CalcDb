@@ -23,19 +23,19 @@ public sealed class Wave68R75SqlTests
     private static readonly FormatDescriptor D = FormatDescriptor.Jet4Family;
 
     private const string R75CollationRelPath =
-        @"evidence\r-q75-lab-ready-gate\non-english-collations-keys-accdb\r-q75-lab-ready-gate.non-english-collations-keys-accdb.7c93677578.a1.json";
+        "evidence/r-q75-lab-ready-gate/non-english-collations-keys-accdb/r-q75-lab-ready-gate.non-english-collations-keys-accdb.7c93677578.a1.json";
 
     private const string R75QDefsRelPath =
-        @"evidence\r-q75-lab-ready-gate\createquerydef-params-joins-groupby-accdb\r-q75-lab-ready-gate.createquerydef-params-joins-groupby-accdb.0d71580177.a1.json";
+        "evidence/r-q75-lab-ready-gate/createquerydef-params-joins-groupby-accdb/r-q75-lab-ready-gate.createquerydef-params-joins-groupby-accdb.0d71580177.a1.json";
 
     private const string R75ExclDdlRelPath =
-        @"evidence\r-q75-lab-ready-gate\excl-ddl-alter-column-and-drop-counter-accdb\r-q75-lab-ready-gate.excl-ddl-alter-column-and-drop-counter-accdb.3b32fa1655.a1.json";
+        "evidence/r-q75-lab-ready-gate/excl-ddl-alter-column-and-drop-counter-accdb/r-q75-lab-ready-gate.excl-ddl-alter-column-and-drop-counter-accdb.3b32fa1655.a1.json";
 
     private const string R75MdbRollbackLvalRelPath =
-        @"evidence\r-q75-lab-ready-gate\mdb-readonly-rollback-large-dynaset-and-lval-accdb\r-q75-lab-ready-gate.mdb-readonly-rollback-large-dynaset-and-lval-accdb.1ca78a405e.a1.json";
+        "evidence/r-q75-lab-ready-gate/mdb-readonly-rollback-large-dynaset-and-lval-accdb/r-q75-lab-ready-gate.mdb-readonly-rollback-large-dynaset-and-lval-accdb.1ca78a405e.a1.json";
 
     private const string R75MakeTableJoinRelPath =
-        @"evidence\r-q75-lab-ready-gate\maketable-computed-join-aggs-and-derived-join-accdb\r-q75-lab-ready-gate.maketable-computed-join-aggs-and-derived-join-accdb.f3a72f48de.a1.json";
+        "evidence/r-q75-lab-ready-gate/maketable-computed-join-aggs-and-derived-join-accdb/r-q75-lab-ready-gate.maketable-computed-join-aggs-and-derived-join-accdb.f3a72f48de.a1.json";
 
     [Theory]
     [InlineData(

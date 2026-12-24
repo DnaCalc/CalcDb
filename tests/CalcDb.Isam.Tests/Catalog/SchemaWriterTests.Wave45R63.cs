@@ -22,10 +22,10 @@ namespace CalcDb.Isam.Tests.Catalog;
 public sealed partial class SchemaWriterTests
 {
     private const string R63LinkedRelPath =
-        @"evidence\r-q63-ready-gate\linked-tabledef-metadata-and-delete-accdb\r-q63-ready-gate.linked-tabledef-metadata-and-delete-accdb.f814d88706.a1.json";
+        "evidence/r-q63-ready-gate/linked-tabledef-metadata-and-delete-accdb/r-q63-ready-gate.linked-tabledef-metadata-and-delete-accdb.f814d88706.a1.json";
 
     private const string R63ComplexRelPath =
-        @"evidence\r-q63-ready-gate\complex-fields-and-column-history-accdb\r-q63-ready-gate.complex-fields-and-column-history-accdb.a1.json";
+        "evidence/r-q63-ready-gate/complex-fields-and-column-history-accdb/r-q63-ready-gate.complex-fields-and-column-history-accdb.a1.json";
 
     private static string FindRepoRoot()
     {

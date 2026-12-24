@@ -15,7 +15,7 @@ public sealed class NativeProgramWindowsTests : IDisposable
 
     public void Dispose() => Directory.Delete(_dir, recursive: true);
 
-    [Fact]
+    [WindowsOnlyFact]
     public void A_publication_runs_its_program_on_a_real_file_with_growth_and_exact_receipts()
     {
         string path = NewFile("publish.bin", 4);
@@ -57,7 +57,7 @@ public sealed class NativeProgramWindowsTests : IDisposable
         Assert.True(after.AsSpan(5 * PageSize, PageSize).SequenceEqual(Filled(0x55)));
     }
 
-    [Fact]
+    [WindowsOnlyFact]
     public void T_PAGER_13_a_short_write_then_failure_over_the_real_adapter_leaves_the_exact_third_image()
     {
         string path = NewFile("short.bin", 4);
@@ -82,7 +82,7 @@ public sealed class NativeProgramWindowsTests : IDisposable
         Assert.True(after.AsSpan((2 * PageSize) + 1536).SequenceEqual(before.AsSpan((2 * PageSize) + 1536)));
     }
 
-    [Fact]
+    [WindowsOnlyFact]
     public void T_PAGER_13_the_real_adapters_write_and_flush_failures_stop_the_program()
     {
         string path = NewFile("readonly.bin", 4);
@@ -109,7 +109,7 @@ public sealed class NativeProgramWindowsTests : IDisposable
         Assert.Equal(before, File.ReadAllBytes(path));
     }
 
-    [Fact]
+    [WindowsOnlyFact]
     public void Last_byte_growth_and_a_final_flush_run_on_a_real_file()
     {
         string path = NewFile("grow.bin", 2);

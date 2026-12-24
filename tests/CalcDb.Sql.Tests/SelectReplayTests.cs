@@ -157,6 +157,12 @@ public sealed class SelectReplayTests(ITestOutputHelper output)
             return t.StartsWith("SELECT", StringComparison.OrdinalIgnoreCase) || t.StartsWith('(') || t.StartsWith("PARAMETERS", StringComparison.OrdinalIgnoreCase);
         }
 
+        private static string FileNameOf(string path)
+        {
+            int slash = path.LastIndexOfAny(['\\', '/']);
+            return slash >= 0 ? path[(slash + 1)..] : path;
+        }
+
         private DateTime _captureLocal;
 
         public void Run()
@@ -177,8 +183,8 @@ public sealed class SelectReplayTests(ITestOutputHelper output)
                 if (e.Member == "OpenDatabase" && e.Bind is { } dbName && e.ExcepInfo is null)
                 {
                     // The database is the input file the path names (by file name; the attempt directory differs per run).
-                    string? file = e.Args.Count > 0 && e.Args[0].Text is { } path ? Path.GetFileName(path) : null;
-                    string? sha = inputs.FirstOrDefault(f => file is not null && string.Equals(Path.GetFileName(f.RelativePath), file, StringComparison.OrdinalIgnoreCase))?.Sha256;
+                    string? file = e.Args.Count > 0 && e.Args[0].Text is { } path ? FileNameOf(path) : null;
+                    string? sha = inputs.FirstOrDefault(f => file is not null && string.Equals(FileNameOf(f.RelativePath), file, StringComparison.OrdinalIgnoreCase))?.Sha256;
                     bool readOnly = e.Args.Count > 2 && e.Args[2].Integer is { } ro && ro != "0";
                     _objects[dbName] = new DatabaseObject(sha, readOnly: readOnly);
                     continue;

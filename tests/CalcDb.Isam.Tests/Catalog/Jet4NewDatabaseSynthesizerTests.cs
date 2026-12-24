@@ -22,13 +22,13 @@ public sealed class Jet4NewDatabaseSynthesizerTests
     private static readonly FormatDescriptor D = FormatDescriptor.Jet4Family;
 
     [Theory]
-    [InlineData(@"evidence\r-q38-mdb-new-image\eng-general-full\r-q38-mdb-new-image.eng-general-full.941ff47765.a1.json", false)]
-    [InlineData(@"evidence\r-q38-mdb-new-image\eng-general-full\r-q38-mdb-new-image.eng-general-full.941ff47765.a2.json", false)]
-    [InlineData(@"evidence\r-q38-mdb-new-image\eng-general-full\r-q38-mdb-new-image.eng-general-full.941ff47765.a3.json", false)]
-    [InlineData(@"evidence\r-q38-mdb-new-image\eng-langid-only\r-q38-mdb-new-image.eng-langid-only.d90b83298b.a1.json", true)]
-    [InlineData(@"evidence\r-q38-mdb-new-image\eng-langid-only\r-q38-mdb-new-image.eng-langid-only.d90b83298b.a2.json", true)]
-    [InlineData(@"evidence\r-q38-mdb-new-image\ws-general-full\r-q38-mdb-new-image.ws-general-full.d3241de4de.a1.json", false)]
-    [InlineData(@"evidence\r-q38-mdb-new-image\ws-general-full\r-q38-mdb-new-image.ws-general-full.d3241de4de.a2.json", false)]
+    [InlineData("evidence/r-q38-mdb-new-image/eng-general-full/r-q38-mdb-new-image.eng-general-full.941ff47765.a1.json", false)]
+    [InlineData("evidence/r-q38-mdb-new-image/eng-general-full/r-q38-mdb-new-image.eng-general-full.941ff47765.a2.json", false)]
+    [InlineData("evidence/r-q38-mdb-new-image/eng-general-full/r-q38-mdb-new-image.eng-general-full.941ff47765.a3.json", false)]
+    [InlineData("evidence/r-q38-mdb-new-image/eng-langid-only/r-q38-mdb-new-image.eng-langid-only.d90b83298b.a1.json", true)]
+    [InlineData("evidence/r-q38-mdb-new-image/eng-langid-only/r-q38-mdb-new-image.eng-langid-only.d90b83298b.a2.json", true)]
+    [InlineData("evidence/r-q38-mdb-new-image/ws-general-full/r-q38-mdb-new-image.ws-general-full.d3241de4de.a1.json", false)]
+    [InlineData("evidence/r-q38-mdb-new-image/ws-general-full/r-q38-mdb-new-image.ws-general-full.d3241de4de.a2.json", false)]
     public void SynthesizeImage_matches_r_q38_kept_Jet4_MDB_images_byte_for_byte(string relativeRecordPath, bool allowMidCreateClockTick)
     {
         string recordPath = Path.Combine(RepoRoot(), relativeRecordPath);

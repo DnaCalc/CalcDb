@@ -28,13 +28,13 @@ public sealed class Wave50R68CursorTests
     private static readonly FormatDescriptor D = FormatDescriptor.Jet4Family;
 
     private const string R68MdbRelPath =
-        @"evidence\r-q68-ready-gate\mdb-pos-create-pages-and-date-append-accdb\r-q68-ready-gate.mdb-pos-create-pages-and-date-append-accdb.27023f7cfd.a1.json";
+        "evidence/r-q68-ready-gate/mdb-pos-create-pages-and-date-append-accdb/r-q68-ready-gate.mdb-pos-create-pages-and-date-append-accdb.27023f7cfd.a1.json";
 
     private const string R68PctRelPath =
-        @"evidence\r-q68-ready-gate\cursor-percent-partial-and-requery-accdb\r-q68-ready-gate.cursor-percent-partial-and-requery-accdb.0e40d843b2.a1.json";
+        "evidence/r-q68-ready-gate/cursor-percent-partial-and-requery-accdb/r-q68-ready-gate.cursor-percent-partial-and-requery-accdb.0e40d843b2.a1.json";
 
     private const string R68EditRelPath =
-        @"evidence\r-q68-ready-gate\edit-pub-and-cx-history-persist-accdb\r-q68-ready-gate.edit-pub-and-cx-history-persist-accdb.50cf0fcf65.a1.json";
+        "evidence/r-q68-ready-gate/edit-pub-and-cx-history-persist-accdb/r-q68-ready-gate.edit-pub-and-cx-history-persist-accdb.50cf0fcf65.a1.json";
 
     private sealed class MemoryTarget(IPositionedFile file) : IPublicationTarget
     {

@@ -29,7 +29,7 @@ namespace CalcDb.Isam.Tests;
 public sealed class Wave137ChainedCalcAndZeroLenOleTests
 {
     private const string EmptyAccdb = "ea467b4c6d6472bc6819b0ddbe535612db76cc9d6bf2bf581d08f149c3765df8";
-    private const string R81RecordRelPath = @"evidence\r-q81-ready-gate\chained-calc-column-and-zero-len-ole-accdb\r-q81-ready-gate.chained-calc-column-and-zero-len-ole-accdb.0ed0144840.a1.json";
+    private const string R81RecordRelPath = "evidence/r-q81-ready-gate/chained-calc-column-and-zero-len-ole-accdb/r-q81-ready-gate.chained-calc-column-and-zero-len-ole-accdb.0ed0144840.a1.json";
     private static readonly FormatDescriptor D = FormatDescriptor.Jet4Family;
 
     private static byte[] ReadHandle(string relPath, string handleName)

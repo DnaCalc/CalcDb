@@ -28,7 +28,7 @@ public sealed class WindowsFileTests : IDisposable
         return r.File!;
     }
 
-    [Fact]
+    [WindowsOnlyFact]
     public void Positioned_reads_and_writes_round_trip_without_a_file_pointer()
     {
         string path = NewFile("rw.bin", 3 * 4096);
@@ -49,7 +49,7 @@ public sealed class WindowsFileTests : IDisposable
         Assert.NotEqual(w.RequestId, r.RequestId);
     }
 
-    [Fact]
+    [WindowsOnlyFact]
     public void Reads_at_and_across_end_of_file_are_typed()
     {
         string path = NewFile("eof.bin", 4096 + 1000);
@@ -66,7 +66,7 @@ public sealed class WindowsFileTests : IDisposable
         Assert.Equal(1000UL, page.BytesReceived);
     }
 
-    [Fact]
+    [WindowsOnlyFact]
     public void Cancellation_can_lose_to_an_immediate_success()
     {
         string path = NewFile("cancel.bin", 4096);
@@ -78,7 +78,7 @@ public sealed class WindowsFileTests : IDisposable
         Assert.Equal(4096UL, r.ProvenPrefixBytes);
     }
 
-    [Theory]
+    [WindowsOnlyTheory]
     [InlineData(Admission.Exclusive, Admission.ReaderOnly, false)]
     [InlineData(Admission.ReaderOnly, Admission.Exclusive, false)]
     [InlineData(Admission.SingleWriterShareRead, Admission.ReaderOnly, false)]
@@ -107,7 +107,7 @@ public sealed class WindowsFileTests : IDisposable
         b.File?.Dispose();
     }
 
-    [Fact]
+    [WindowsOnlyFact]
     public void SingleWriterShareRead_admits_read_observer_declaring_read_and_write_share_and_denies_writers()
     {
         string path = NewFile("single-writer-share-read.bin", 4096);
@@ -123,7 +123,7 @@ public sealed class WindowsFileTests : IDisposable
         Assert.Throws<IOException>(() => new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite));
     }
 
-    [Fact]
+    [WindowsOnlyFact]
     public void Path_aliases_share_one_identity_and_equal_content_does_not()
     {
         // T-LOCK-04 (EX-ALIAS): identity comes from the open handle, not from the name.
@@ -140,7 +140,7 @@ public sealed class WindowsFileTests : IDisposable
         Assert.NotEqual(a.Incarnation, upper.Incarnation);
     }
 
-    [Fact]
+    [WindowsOnlyFact]
     public void A_held_handle_prevents_replacement_and_a_replaced_path_shows_a_new_identity()
     {
         // T-LOCK-05 (EX-RACE): the handle denies delete sharing, so the path cannot be replaced while admitted;
@@ -158,7 +158,7 @@ public sealed class WindowsFileTests : IDisposable
         Assert.NotEqual(probed, reopened.Identity);
     }
 
-    [Fact]
+    [WindowsOnlyFact]
     public async Task Byte_range_locks_grant_deny_cancel_and_release()
     {
         // T-LOCK-13 (EX-RANGE)
@@ -179,7 +179,7 @@ public sealed class WindowsFileTests : IDisposable
         Assert.True(b.Unlock(granted));
     }
 
-    [Fact]
+    [WindowsOnlyFact]
     public async Task Close_waits_for_outstanding_requests_and_then_refuses_new_ones()
     {
         string path = NewFile("close.bin", 64 * 4096);
@@ -208,7 +208,7 @@ public sealed class WindowsFileTests : IDisposable
         Assert.Equal(TransferStatus.Failed, f.ReadAt(0, new byte[16]).Status);
     }
 
-    [Fact]
+    [WindowsOnlyFact]
     public void Extent_and_flush_are_explicit_operations()
     {
         string path = NewFile("extent.bin", 4096);
@@ -222,7 +222,7 @@ public sealed class WindowsFileTests : IDisposable
         Assert.NotNull(denied.NativeError);
     }
 
-    [Fact]
+    [WindowsOnlyFact]
     public void CreateFresh_creates_exclusively_and_refuses_existing_destination_untouched()
     {
         // T-LOCK-67 / R-LOCK-1 EX-CREATE: CREATE_NEW refuses an existing file (Win32 80) without touching its bytes,

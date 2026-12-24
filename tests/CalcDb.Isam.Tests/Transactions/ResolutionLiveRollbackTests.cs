@@ -661,7 +661,7 @@ public sealed class ResolutionLiveRollbackTests
         {
             root = Path.GetDirectoryName(root)!;
         }
-        string relPath = @"evidence\r-q68-ready-gate\adox-autogenerate-and-ado-ddl-guid-accdb\r-q68-ready-gate.adox-autogenerate-and-ado-ddl-guid-accdb.4081d67d77.a1.json";
+        string relPath = "evidence/r-q68-ready-gate/adox-autogenerate-and-ado-ddl-guid-accdb/r-q68-ready-gate.adox-autogenerate-and-ado-ddl-guid-accdb.4081d67d77.a1.json";
         EvidenceRecord record = EvidenceJson.Read<EvidenceRecord>(Path.Combine(root, relPath));
         HandleEvent ev = record.Capture!.Events.OfType<HandleEvent>()
             .First(e => e.Op == "read" && e.Handle == "pgm0" && e.Bytes is { Length: > 0 });

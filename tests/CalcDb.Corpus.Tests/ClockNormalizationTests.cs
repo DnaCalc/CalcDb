@@ -256,7 +256,8 @@ public sealed class ClockNormalizationTests
             WorkerGeneration = 1,
             QuestionKey = "qk1-synthetic",
             Environment = ((EnvironmentReceipt)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(EnvironmentReceipt)))
-                with { AttemptDirectory = @"C:\runs\" + dir, Implementation = implementation },
+                with
+            { AttemptDirectory = @"C:\runs\" + dir, Implementation = implementation },
             Events = all,
             Artifacts = [],
             Execution = "ReturnedSuccess",
@@ -343,7 +344,7 @@ public sealed class ClockNormalizationTests
     }
 
     private static EvidenceRecord LoadRecord(string relativePath) =>
-        EvidenceJson.Read<EvidenceRecord>(Path.Combine(RepoRoot(), relativePath));
+        EvidenceJson.Read<EvidenceRecord>(Path.Combine(RepoRoot(), relativePath.Replace('\\', Path.DirectorySeparatorChar).Replace('/', Path.DirectorySeparatorChar)));
 
     private static byte[] KeptPage(Capture capture, long fileOffset)
     {
@@ -447,7 +448,7 @@ public sealed class ClockNormalizationTests
     {
         // evidence/r-q28-schema-write-open/pair-dao-Aa-aA: deleted slot 18 on page 17, body [2232, 2364),
         // DateCreate 2246..2253 and DateUpdate 2254..2261.
-        EvidenceRecord record = LoadRecord(@"evidence\r-q28-schema-write-open\pair-dao-Aa-aA\r-q28-schema-write-open.pair-dao-Aa-aA.ffd0f84f2e.a1.json");
+        EvidenceRecord record = LoadRecord("evidence/r-q28-schema-write-open/pair-dao-Aa-aA/r-q28-schema-write-open.pair-dao-Aa-aA.ffd0f84f2e.a1.json");
         PageClockContext ctx = BuildContextFromRecord(record);
         byte[] page17 = KeptPage(record.Capture!, 17 * 4096);
 
@@ -494,7 +495,7 @@ public sealed class ClockNormalizationTests
     {
         // evidence/r-q28-schema-write-open/dao-fields-7: live slot 18 at [2285, 2364) (DateCreate 2299..2306,
         // DateUpdate 2307..2314) and commit 2's vacated prefix copy at 2234..2284 (DateCreate 2248..2255, DateUpdate 2256..2263).
-        EvidenceRecord record = LoadRecord(@"evidence\r-q28-schema-write-open\dao-fields-7\r-q28-schema-write-open.dao-fields-7.71d1d89bf5.a1.json");
+        EvidenceRecord record = LoadRecord("evidence/r-q28-schema-write-open/dao-fields-7/r-q28-schema-write-open.dao-fields-7.71d1d89bf5.a1.json");
         PageClockContext ctx = BuildContextFromRecord(record);
         byte[] page17 = KeptPage(record.Capture!, 17 * 4096);
 
@@ -538,8 +539,8 @@ public sealed class ClockNormalizationTests
     {
         // evidence/r-q28-schema-write-open/dao-long30-26: whole output file is not retained (only before-open input and
         // selected nativeRead pages are kept; pages 7, 8, 10, 41 are unkept). Live slot 18 on page 17 holds clock bytes.
-        EvidenceRecord a1 = LoadRecord(@"evidence\r-q28-schema-write-open\dao-long30-26\r-q28-schema-write-open.dao-long30-26.c78810b419.a1.json");
-        EvidenceRecord a2 = LoadRecord(@"evidence\r-q28-schema-write-open\dao-long30-26\r-q28-schema-write-open.dao-long30-26.c78810b419.a2.json");
+        EvidenceRecord a1 = LoadRecord("evidence/r-q28-schema-write-open/dao-long30-26/r-q28-schema-write-open.dao-long30-26.c78810b419.a1.json");
+        EvidenceRecord a2 = LoadRecord("evidence/r-q28-schema-write-open/dao-long30-26/r-q28-schema-write-open.dao-long30-26.c78810b419.a2.json");
 
         // ACE-vs-ACE repeat: kept page 17 HandleEvent matches outside clock fields (only unretained files[0].sha256
         // differs because unkept pages are absent from both ACE records).
@@ -559,7 +560,7 @@ public sealed class ClockNormalizationTests
 
         // Build an oracle record whose unkept page 41 has non-input bytes (simulating ACE modifying unkept page 41),
         // keeping only page 17 in nativeRead:
-        EvidenceRecord f7 = LoadRecord(@"evidence\r-q28-schema-write-open\dao-fields-7\r-q28-schema-write-open.dao-fields-7.71d1d89bf5.a1.json");
+        EvidenceRecord f7 = LoadRecord("evidence/r-q28-schema-write-open/dao-fields-7/r-q28-schema-write-open.dao-fields-7.71d1d89bf5.a1.json");
         (Capture candidateGood, byte[] fullGood) = MakeCandidateFromRecord(f7, p17 =>
         {
             p17[2299] ^= 0x05;
@@ -593,7 +594,7 @@ public sealed class ClockNormalizationTests
     {
         // evidence/r-q15-ddl-open/drop-then-create: slot 18 is deleted (0xC93C), then slot 19 ('U') reused [2299, 2364),
         // leaving zeros below minStart = 2299. Only live rows are masked; zero bytes below minStart must still differ.
-        EvidenceRecord record = LoadRecord(@"evidence\r-q15-ddl-open\drop-then-create\r-q15-ddl-open.drop-then-create.540a1443a4.a1.json");
+        EvidenceRecord record = LoadRecord("evidence/r-q15-ddl-open/drop-then-create/r-q15-ddl-open.drop-then-create.540a1443a4.a1.json");
         PageClockContext ctx = BuildContextFromRecord(record);
         byte[] page17 = KeptPage(record.Capture!, 17 * 4096);
 
@@ -614,7 +615,7 @@ public sealed class ClockNormalizationTests
     public void Sub_page_nativeRead_and_non_MSysObjects_pages_are_never_masked()
     {
         // Sub-page nativeRead (r-q15-ddl-open/date-create-vs-append reads 1 byte at 3586): not page-aligned, compared strictly.
-        EvidenceRecord record = LoadRecord(@"evidence\r-q15-ddl-open\date-create-vs-append\r-q15-ddl-open.date-create-vs-append.ef9f65c857.a1.json");
+        EvidenceRecord record = LoadRecord("evidence/r-q15-ddl-open/date-create-vs-append/r-q15-ddl-open.date-create-vs-append.ef9f65c857.a1.json");
         HandleEvent subRead = record.Capture!.Events.OfType<HandleEvent>().First(h => h.Op == "read" && h.BytesRead == 1);
         byte[] orig = Convert.FromHexString(subRead.Bytes!);
         byte[] flipped = [(byte)(orig[0] ^ 0x01)];
@@ -631,7 +632,7 @@ public sealed class ClockNormalizationTests
         Assert.Contains(r.Differences, d => d.Kind == "HandleEvent");
 
         // Non-MSysObjects data page (page 44 of dao-long30-26): FindInSlice masks zero fields.
-        EvidenceRecord l30 = LoadRecord(@"evidence\r-q28-schema-write-open\dao-long30-26\r-q28-schema-write-open.dao-long30-26.c78810b419.a1.json");
+        EvidenceRecord l30 = LoadRecord("evidence/r-q28-schema-write-open/dao-long30-26/r-q28-schema-write-open.dao-long30-26.c78810b419.a1.json");
         PageClockContext ctx = BuildContextFromRecord(l30);
         byte[] page44 = KeptPage(l30.Capture!, 44 * 4096);
         ClockFieldMap page44Map = AceClockFields.FindInSlice(44 * 4096, page44, ctx, out string? refusal) ?? throw new InvalidOperationException(refusal);
@@ -642,7 +643,7 @@ public sealed class ClockNormalizationTests
     public void Malformed_deleted_row_trailer_is_rejected_and_not_masked()
     {
         // evidence/r-q28-schema-write-open/pair-dao-Aa-aA: intact deleted MSysObjects row at [2234, 2364) (130 bytes, C=17).
-        EvidenceRecord record = LoadRecord(@"evidence\r-q28-schema-write-open\pair-dao-Aa-aA\r-q28-schema-write-open.pair-dao-Aa-aA.ffd0f84f2e.a1.json");
+        EvidenceRecord record = LoadRecord("evidence/r-q28-schema-write-open/pair-dao-Aa-aA/r-q28-schema-write-open.pair-dao-Aa-aA.ffd0f84f2e.a1.json");
         PageClockContext ctx = BuildContextFromRecord(record);
         byte[] page17 = KeptPage(record.Capture!, 17 * 4096);
         FormatDescriptor d = FormatDescriptor.Jet4Family;
@@ -715,8 +716,8 @@ public sealed class ClockNormalizationTests
     {
         // Build a valid MSysObjects data page from r-cat-1-accdb-empty page 17 by appending two real ACE MSysObjects
         // rows of different lengths (130 bytes from pair-dao-Aa-aA and 77 bytes from dao-fields-7) and deleting both.
-        EvidenceRecord pairRec = LoadRecord(@"evidence\r-q28-schema-write-open\pair-dao-Aa-aA\r-q28-schema-write-open.pair-dao-Aa-aA.ffd0f84f2e.a1.json");
-        EvidenceRecord f7Rec = LoadRecord(@"evidence\r-q28-schema-write-open\dao-fields-7\r-q28-schema-write-open.dao-fields-7.71d1d89bf5.a1.json");
+        EvidenceRecord pairRec = LoadRecord("evidence/r-q28-schema-write-open/pair-dao-Aa-aA/r-q28-schema-write-open.pair-dao-Aa-aA.ffd0f84f2e.a1.json");
+        EvidenceRecord f7Rec = LoadRecord("evidence/r-q28-schema-write-open/dao-fields-7/r-q28-schema-write-open.dao-fields-7.71d1d89bf5.a1.json");
         PageClockContext ctx = BuildContextFromRecord(pairRec);
         FormatDescriptor d = FormatDescriptor.Jet4Family;
 
@@ -761,7 +762,7 @@ public sealed class ClockNormalizationTests
         // (offsets 0xCCE and 0xD13 change 0x00 -> 0x10) and is NOT in the kept nativeRead slices, so overlaying the
         // kept reads onto the earliest retained input cannot match ACE's SHA-256 and reconstruction must go through
         // otherFullFile.
-        EvidenceRecord record = LoadRecord(@"evidence\r-q15-ddl-open\lv-dao-name-8\r-q15-ddl-open.lv-dao-name-8.a5444e31a8.a1.json");
+        EvidenceRecord record = LoadRecord("evidence/r-q15-ddl-open/lv-dao-name-8/r-q15-ddl-open.lv-dao-name-8.a5444e31a8.a1.json");
         Capture oracle = record.Capture!;
         FilesEvent lastFiles = oracle.Events.OfType<FilesEvent>().Last();
         string oracleFinalSha = lastFiles.Files[0].Sha256!;
@@ -814,8 +815,8 @@ public sealed class ClockNormalizationTests
     }
 
     [Theory]
-    [InlineData(@"evidence\r-q28-schema-write-open\pair-dao-Aa-aA\r-q28-schema-write-open.pair-dao-Aa-aA.ffd0f84f2e.a1.json", "deleted row")]
-    [InlineData(@"evidence\r-q28-schema-write-open\dao-fields-7\r-q28-schema-write-open.dao-fields-7.71d1d89bf5.a1.json", "vacated copy")]
+    [InlineData("evidence/r-q28-schema-write-open/pair-dao-Aa-aA/r-q28-schema-write-open.pair-dao-Aa-aA.ffd0f84f2e.a1.json", "deleted row")]
+    [InlineData("evidence/r-q28-schema-write-open/dao-fields-7/r-q28-schema-write-open.dao-fields-7.71d1d89bf5.a1.json", "vacated copy")]
     public void FindInSlice_uses_slice_page0_sidKeystream_for_deleted_and_vacated_Owner_across_different_creation_dates(string recordPath, string expectedWhere)
     {
         // Two real ACE page 0s with different creation dates and distinct derived SID keystreams (CatEmpty vs FmtEmpty).
@@ -973,16 +974,16 @@ public sealed class ClockNormalizationTests
     }
 
     [Theory]
-    [InlineData(@"evidence\r-q34-ddl-sweep\create-one-long-mdb-dao\r-q34-ddl-sweep.create-one-long-mdb-dao.301b2b6bf0.a1.json",
-                @"evidence\r-q34-ddl-sweep\create-one-long-mdb-dao\r-q34-ddl-sweep.create-one-long-mdb-dao.301b2b6bf0.a2.json")]
-    [InlineData(@"evidence\r-q34-ddl-sweep\nn-two-cols-mdb-dao\r-q34-ddl-sweep.nn-two-cols-mdb-dao.83676eef57.a1.json",
-                @"evidence\r-q34-ddl-sweep\nn-two-cols-mdb-dao\r-q34-ddl-sweep.nn-two-cols-mdb-dao.83676eef57.a2.json")]
-    [InlineData(@"evidence\r-q34-ddl-sweep\nn-pk-text-mdb-dao\r-q34-ddl-sweep.nn-pk-text-mdb-dao.ee4d5599fc.a1.json",
-                @"evidence\r-q34-ddl-sweep\nn-pk-text-mdb-dao\r-q34-ddl-sweep.nn-pk-text-mdb-dao.ee4d5599fc.a2.json")]
-    [InlineData(@"evidence\r-q34-ddl-sweep\pk-counter-cols-mdb-dao\r-q34-ddl-sweep.pk-counter-cols-mdb-dao.d65d34592b.a1.json",
-                @"evidence\r-q34-ddl-sweep\pk-counter-cols-mdb-dao\r-q34-ddl-sweep.pk-counter-cols-mdb-dao.d65d34592b.a2.json")]
-    [InlineData(@"evidence\r-q34-ddl-sweep\alt-check-empty-mdb-ado\r-q34-ddl-sweep.alt-check-empty-mdb-ado.dfb7ff5fde.a1.json",
-                @"evidence\r-q34-ddl-sweep\alt-check-empty-mdb-ado\r-q34-ddl-sweep.alt-check-empty-mdb-ado.dfb7ff5fde.a2.json")]
+    [InlineData("evidence/r-q34-ddl-sweep/create-one-long-mdb-dao/r-q34-ddl-sweep.create-one-long-mdb-dao.301b2b6bf0.a1.json",
+                "evidence/r-q34-ddl-sweep/create-one-long-mdb-dao/r-q34-ddl-sweep.create-one-long-mdb-dao.301b2b6bf0.a2.json")]
+    [InlineData("evidence/r-q34-ddl-sweep/nn-two-cols-mdb-dao/r-q34-ddl-sweep.nn-two-cols-mdb-dao.83676eef57.a1.json",
+                "evidence/r-q34-ddl-sweep/nn-two-cols-mdb-dao/r-q34-ddl-sweep.nn-two-cols-mdb-dao.83676eef57.a2.json")]
+    [InlineData("evidence/r-q34-ddl-sweep/nn-pk-text-mdb-dao/r-q34-ddl-sweep.nn-pk-text-mdb-dao.ee4d5599fc.a1.json",
+                "evidence/r-q34-ddl-sweep/nn-pk-text-mdb-dao/r-q34-ddl-sweep.nn-pk-text-mdb-dao.ee4d5599fc.a2.json")]
+    [InlineData("evidence/r-q34-ddl-sweep/pk-counter-cols-mdb-dao/r-q34-ddl-sweep.pk-counter-cols-mdb-dao.d65d34592b.a1.json",
+                "evidence/r-q34-ddl-sweep/pk-counter-cols-mdb-dao/r-q34-ddl-sweep.pk-counter-cols-mdb-dao.d65d34592b.a2.json")]
+    [InlineData("evidence/r-q34-ddl-sweep/alt-check-empty-mdb-ado/r-q34-ddl-sweep.alt-check-empty-mdb-ado.dfb7ff5fde.a1.json",
+                "evidence/r-q34-ddl-sweep/alt-check-empty-mdb-ado/r-q34-ddl-sweep.alt-check-empty-mdb-ado.dfb7ff5fde.a2.json")]
     public void Jet4_DDL_repeats_match_in_both_directions_for_files_and_traces(string a1Path, string a2Path)
     {
         EvidenceRecord a1 = LoadRecord(a1Path);
@@ -1019,7 +1020,7 @@ public sealed class ClockNormalizationTests
     {
         // evidence/r-q34-ddl-sweep/nn-two-cols-mdb-dao: live slot 8 at [0xD19, 0xD66) (DateCreate 0xD25, DateUpdate 0xD2D)
         // and vacated prefix copy at [0xCE6, 0xD19) (DateCreate 0xCF2, DateUpdate 0xCFA).
-        EvidenceRecord a1 = LoadRecord(@"evidence\r-q34-ddl-sweep\nn-two-cols-mdb-dao\r-q34-ddl-sweep.nn-two-cols-mdb-dao.83676eef57.a1.json");
+        EvidenceRecord a1 = LoadRecord("evidence/r-q34-ddl-sweep/nn-two-cols-mdb-dao/r-q34-ddl-sweep.nn-two-cols-mdb-dao.83676eef57.a1.json");
         PageClockContext ctx = BuildContextFromRecord(a1);
         Assert.Equal(FileFormat.Jet4, ctx.Format);
         byte[] page17 = KeptPage(a1.Capture!, 17 * 4096);
@@ -1110,14 +1111,14 @@ public sealed class ClockNormalizationTests
 
     [Theory]
     [InlineData(Ace2010Fixture, FileFormat.Ace2010,
-                @"evidence\r-fmt-1\create-accdb-calculated\r-fmt-1.create-accdb-calculated.2fc86c508a.a1.json",
-                @"evidence\r-fmt-1\create-accdb-calculated\r-fmt-1.create-accdb-calculated.2fc86c508a.a2.json", 40)]
+                "evidence/r-fmt-1/create-accdb-calculated/r-fmt-1.create-accdb-calculated.2fc86c508a.a1.json",
+                "evidence/r-fmt-1/create-accdb-calculated/r-fmt-1.create-accdb-calculated.2fc86c508a.a2.json", 40)]
     [InlineData(Ace2016Fixture, FileFormat.Ace2016,
-                @"evidence\r-fmt-1\create-accdb-bigint\r-fmt-1.create-accdb-bigint.f4a5dbbc74.a1.json",
-                @"evidence\r-fmt-1\create-accdb-bigint\r-fmt-1.create-accdb-bigint.f4a5dbbc74.a2.json", 38)]
+                "evidence/r-fmt-1/create-accdb-bigint/r-fmt-1.create-accdb-bigint.f4a5dbbc74.a1.json",
+                "evidence/r-fmt-1/create-accdb-bigint/r-fmt-1.create-accdb-bigint.f4a5dbbc74.a2.json", 38)]
     [InlineData(Ace2019Fixture, FileFormat.Ace2019,
-                @"evidence\r-fmt-1\create-accdb-datetime2\r-fmt-1.create-accdb-datetime2.0f836f2e13.a1.json",
-                @"evidence\r-fmt-1\create-accdb-datetime2\r-fmt-1.create-accdb-datetime2.0f836f2e13.a2.json", 38)]
+                "evidence/r-fmt-1/create-accdb-datetime2/r-fmt-1.create-accdb-datetime2.0f836f2e13.a1.json",
+                "evidence/r-fmt-1/create-accdb-datetime2/r-fmt-1.create-accdb-datetime2.0f836f2e13.a2.json", 38)]
     public void Ace2010_Ace2016_Ace2019_clock_fields_normalize_in_both_directions_and_reject_every_non_set_aside_byte(
         string fixtureSha, FileFormat expectedFormat, string a1RecordPath, string a2RecordPath, int expectedCatalogDates)
     {
@@ -1267,7 +1268,7 @@ public sealed class ClockNormalizationTests
         if (expectedFormat == FileFormat.Ace2010)
         {
             PageClockContext ctx = BuildContextFromImage(WithHeaderProfile(Bytes(CatEmpty), jetSignature, versionCode));
-            EvidenceRecord pairRec = LoadRecord(@"evidence\r-q28-schema-write-open\pair-dao-Aa-aA\r-q28-schema-write-open.pair-dao-Aa-aA.ffd0f84f2e.a1.json");
+            EvidenceRecord pairRec = LoadRecord("evidence/r-q28-schema-write-open/pair-dao-Aa-aA/r-q28-schema-write-open.pair-dao-Aa-aA.ffd0f84f2e.a1.json");
             byte[] page17 = KeptPage(pairRec.Capture!, 17 * 4096);
             const int deletedDateCreate = 2246;
 
@@ -1284,7 +1285,7 @@ public sealed class ClockNormalizationTests
     public void Cross_profile_whole_file_and_block_slice_comparisons_stay_strict_and_name_both_profiles()
     {
         // Slice page 0 format must match PageClockContext format.
-        EvidenceRecord mdbRec = LoadRecord(@"evidence\r-q34-ddl-sweep\create-one-long-mdb-dao\r-q34-ddl-sweep.create-one-long-mdb-dao.301b2b6bf0.a1.json");
+        EvidenceRecord mdbRec = LoadRecord("evidence/r-q34-ddl-sweep/create-one-long-mdb-dao/r-q34-ddl-sweep.create-one-long-mdb-dao.301b2b6bf0.a1.json");
         PageClockContext jet4Ctx = BuildContextFromRecord(mdbRec);
         byte[] accdbPage0 = Bytes(CatEmpty).AsSpan(0, 4096).ToArray();
         Assert.Null(AceClockFields.FindInSlice(0, accdbPage0, jet4Ctx, out string? mismatchRefusal));
@@ -1353,16 +1354,16 @@ public sealed class ClockNormalizationTests
     }
 
     [Theory]
-    [InlineData("r-q38-mdb-new-image/eng-general-full", @"evidence\r-q38-mdb-new-image\eng-general-full\r-q38-mdb-new-image.eng-general-full.941ff47765.a1.json", @"evidence\r-q38-mdb-new-image\eng-general-full\r-q38-mdb-new-image.eng-general-full.941ff47765.a2.json", "13", "16")]
-    [InlineData("r-q38-mdb-new-image/eng-general-full", @"evidence\r-q38-mdb-new-image\eng-general-full\r-q38-mdb-new-image.eng-general-full.941ff47765.a2.json", @"evidence\r-q38-mdb-new-image\eng-general-full\r-q38-mdb-new-image.eng-general-full.941ff47765.a1.json", "13", "16")]
-    [InlineData("r-q38-mdb-new-image/eng-general-full", @"evidence\r-q38-mdb-new-image\eng-general-full\r-q38-mdb-new-image.eng-general-full.941ff47765.a1.json", @"evidence\r-q38-mdb-new-image\eng-general-full\r-q38-mdb-new-image.eng-general-full.941ff47765.a3.json", "13", "16")]
-    [InlineData("r-q38-mdb-new-image/eng-general-full", @"evidence\r-q38-mdb-new-image\eng-general-full\r-q38-mdb-new-image.eng-general-full.941ff47765.a3.json", @"evidence\r-q38-mdb-new-image\eng-general-full\r-q38-mdb-new-image.eng-general-full.941ff47765.a1.json", "13", "16")]
-    [InlineData("r-q38-mdb-new-image/eng-general-full", @"evidence\r-q38-mdb-new-image\eng-general-full\r-q38-mdb-new-image.eng-general-full.941ff47765.a2.json", @"evidence\r-q38-mdb-new-image\eng-general-full\r-q38-mdb-new-image.eng-general-full.941ff47765.a3.json", "13", "16")]
-    [InlineData("r-q38-mdb-new-image/eng-general-full", @"evidence\r-q38-mdb-new-image\eng-general-full\r-q38-mdb-new-image.eng-general-full.941ff47765.a3.json", @"evidence\r-q38-mdb-new-image\eng-general-full\r-q38-mdb-new-image.eng-general-full.941ff47765.a2.json", "13", "16")]
-    [InlineData("r-q38-mdb-new-image/eng-langid-only", @"evidence\r-q38-mdb-new-image\eng-langid-only\r-q38-mdb-new-image.eng-langid-only.d90b83298b.a1.json", @"evidence\r-q38-mdb-new-image\eng-langid-only\r-q38-mdb-new-image.eng-langid-only.d90b83298b.a2.json", "13", "16")]
-    [InlineData("r-q38-mdb-new-image/eng-langid-only", @"evidence\r-q38-mdb-new-image\eng-langid-only\r-q38-mdb-new-image.eng-langid-only.d90b83298b.a2.json", @"evidence\r-q38-mdb-new-image\eng-langid-only\r-q38-mdb-new-image.eng-langid-only.d90b83298b.a1.json", "13", "16")]
-    [InlineData("r-q38-mdb-new-image/ws-general-full", @"evidence\r-q38-mdb-new-image\ws-general-full\r-q38-mdb-new-image.ws-general-full.d3241de4de.a1.json", @"evidence\r-q38-mdb-new-image\ws-general-full\r-q38-mdb-new-image.ws-general-full.d3241de4de.a2.json", "14", "18")]
-    [InlineData("r-q38-mdb-new-image/ws-general-full", @"evidence\r-q38-mdb-new-image\ws-general-full\r-q38-mdb-new-image.ws-general-full.d3241de4de.a2.json", @"evidence\r-q38-mdb-new-image\ws-general-full\r-q38-mdb-new-image.ws-general-full.d3241de4de.a1.json", "14", "18")]
+    [InlineData("r-q38-mdb-new-image/eng-general-full", "evidence/r-q38-mdb-new-image/eng-general-full/r-q38-mdb-new-image.eng-general-full.941ff47765.a1.json", "evidence/r-q38-mdb-new-image/eng-general-full/r-q38-mdb-new-image.eng-general-full.941ff47765.a2.json", "13", "16")]
+    [InlineData("r-q38-mdb-new-image/eng-general-full", "evidence/r-q38-mdb-new-image/eng-general-full/r-q38-mdb-new-image.eng-general-full.941ff47765.a2.json", "evidence/r-q38-mdb-new-image/eng-general-full/r-q38-mdb-new-image.eng-general-full.941ff47765.a1.json", "13", "16")]
+    [InlineData("r-q38-mdb-new-image/eng-general-full", "evidence/r-q38-mdb-new-image/eng-general-full/r-q38-mdb-new-image.eng-general-full.941ff47765.a1.json", "evidence/r-q38-mdb-new-image/eng-general-full/r-q38-mdb-new-image.eng-general-full.941ff47765.a3.json", "13", "16")]
+    [InlineData("r-q38-mdb-new-image/eng-general-full", "evidence/r-q38-mdb-new-image/eng-general-full/r-q38-mdb-new-image.eng-general-full.941ff47765.a3.json", "evidence/r-q38-mdb-new-image/eng-general-full/r-q38-mdb-new-image.eng-general-full.941ff47765.a1.json", "13", "16")]
+    [InlineData("r-q38-mdb-new-image/eng-general-full", "evidence/r-q38-mdb-new-image/eng-general-full/r-q38-mdb-new-image.eng-general-full.941ff47765.a2.json", "evidence/r-q38-mdb-new-image/eng-general-full/r-q38-mdb-new-image.eng-general-full.941ff47765.a3.json", "13", "16")]
+    [InlineData("r-q38-mdb-new-image/eng-general-full", "evidence/r-q38-mdb-new-image/eng-general-full/r-q38-mdb-new-image.eng-general-full.941ff47765.a3.json", "evidence/r-q38-mdb-new-image/eng-general-full/r-q38-mdb-new-image.eng-general-full.941ff47765.a2.json", "13", "16")]
+    [InlineData("r-q38-mdb-new-image/eng-langid-only", "evidence/r-q38-mdb-new-image/eng-langid-only/r-q38-mdb-new-image.eng-langid-only.d90b83298b.a1.json", "evidence/r-q38-mdb-new-image/eng-langid-only/r-q38-mdb-new-image.eng-langid-only.d90b83298b.a2.json", "13", "16")]
+    [InlineData("r-q38-mdb-new-image/eng-langid-only", "evidence/r-q38-mdb-new-image/eng-langid-only/r-q38-mdb-new-image.eng-langid-only.d90b83298b.a2.json", "evidence/r-q38-mdb-new-image/eng-langid-only/r-q38-mdb-new-image.eng-langid-only.d90b83298b.a1.json", "13", "16")]
+    [InlineData("r-q38-mdb-new-image/ws-general-full", "evidence/r-q38-mdb-new-image/ws-general-full/r-q38-mdb-new-image.ws-general-full.d3241de4de.a1.json", "evidence/r-q38-mdb-new-image/ws-general-full/r-q38-mdb-new-image.ws-general-full.d3241de4de.a2.json", "14", "18")]
+    [InlineData("r-q38-mdb-new-image/ws-general-full", "evidence/r-q38-mdb-new-image/ws-general-full/r-q38-mdb-new-image.ws-general-full.d3241de4de.a2.json", "evidence/r-q38-mdb-new-image/ws-general-full/r-q38-mdb-new-image.ws-general-full.d3241de4de.a1.json", "14", "18")]
     public void R_q38_retained_repeats_match_in_both_directions_without_file_artifacts(
         string caseId, string firstPath, string secondPath, string afterDbClosePath, string afterClosePath)
     {
@@ -1383,8 +1384,8 @@ public sealed class ClockNormalizationTests
     [Fact]
     public void R_q38_candidate_reconstruction_handles_direct_multi_chunk_reads_and_rejects_non_clock_byte()
     {
-        EvidenceRecord oracleRec = LoadRecord(@"evidence\r-q38-mdb-new-image\eng-general-full\r-q38-mdb-new-image.eng-general-full.941ff47765.a1.json");
-        EvidenceRecord repeatRec = LoadRecord(@"evidence\r-q38-mdb-new-image\eng-general-full\r-q38-mdb-new-image.eng-general-full.941ff47765.a2.json");
+        EvidenceRecord oracleRec = LoadRecord("evidence/r-q38-mdb-new-image/eng-general-full/r-q38-mdb-new-image.eng-general-full.941ff47765.a1.json");
+        EvidenceRecord repeatRec = LoadRecord("evidence/r-q38-mdb-new-image/eng-general-full/r-q38-mdb-new-image.eng-general-full.941ff47765.a2.json");
         Capture oracle = oracleRec.Capture!;
         byte[] repeatBytes = Convert.FromHexString(repeatRec.Capture!.Events.OfType<HandleEvent>().Single(h => h.Op == "read" && h.Success).Bytes!);
         string repeatSha = Sha(repeatBytes);
@@ -1464,8 +1465,8 @@ public sealed class ClockNormalizationTests
     [Fact]
     public void Kept_read_reconstruction_rejects_partial_coverage_sha_mismatch_and_intervening_events()
     {
-        EvidenceRecord recA = LoadRecord(@"evidence\r-q38-mdb-new-image\eng-langid-only\r-q38-mdb-new-image.eng-langid-only.d90b83298b.a1.json");
-        EvidenceRecord recB = LoadRecord(@"evidence\r-q38-mdb-new-image\eng-langid-only\r-q38-mdb-new-image.eng-langid-only.d90b83298b.a2.json");
+        EvidenceRecord recA = LoadRecord("evidence/r-q38-mdb-new-image/eng-langid-only/r-q38-mdb-new-image.eng-langid-only.d90b83298b.a1.json");
+        EvidenceRecord recB = LoadRecord("evidence/r-q38-mdb-new-image/eng-langid-only/r-q38-mdb-new-image.eng-langid-only.d90b83298b.a2.json");
         Capture oracle = recA.Capture!;
         Capture other = recB.Capture!;
         byte[] oracleBytes = Convert.FromHexString(oracle.Events.OfType<HandleEvent>().Single(h => h.Op == "read" && h.Success).Bytes!);
@@ -1615,22 +1616,22 @@ public sealed class ClockNormalizationTests
     }
 
     [Theory]
-    [InlineData("r-q39-querydef-bytes/action-update-accdb", @"evidence\r-q39-querydef-bytes\action-update-accdb\r-q39-querydef-bytes.action-update-accdb.8e7f5b4220.a1.json", @"evidence\r-q39-querydef-bytes\action-update-accdb\r-q39-querydef-bytes.action-update-accdb.8e7f5b4220.a2.json")]
-    [InlineData("r-q39-querydef-bytes/delete-querydef-accdb", @"evidence\r-q39-querydef-bytes\delete-querydef-accdb\r-q39-querydef-bytes.delete-querydef-accdb.db8ef4b5e3.a1.json", @"evidence\r-q39-querydef-bytes\delete-querydef-accdb\r-q39-querydef-bytes.delete-querydef-accdb.db8ef4b5e3.a2.json")]
-    [InlineData("r-q39-querydef-bytes/delete-querydef-mdb", @"evidence\r-q39-querydef-bytes\delete-querydef-mdb\r-q39-querydef-bytes.delete-querydef-mdb.a015280b43.a1.json", @"evidence\r-q39-querydef-bytes\delete-querydef-mdb\r-q39-querydef-bytes.delete-querydef-mdb.a015280b43.a2.json")]
-    [InlineData("r-q39-querydef-bytes/delete-then-create-accdb", @"evidence\r-q39-querydef-bytes\delete-then-create-accdb\r-q39-querydef-bytes.delete-then-create-accdb.fcc6cab1bd.a1.json", @"evidence\r-q39-querydef-bytes\delete-then-create-accdb\r-q39-querydef-bytes.delete-then-create-accdb.fcc6cab1bd.a2.json")]
-    [InlineData("r-q39-querydef-bytes/long-expr-accdb", @"evidence\r-q39-querydef-bytes\long-expr-accdb\r-q39-querydef-bytes.long-expr-accdb.949653a945.a1.json", @"evidence\r-q39-querydef-bytes\long-expr-accdb\r-q39-querydef-bytes.long-expr-accdb.949653a945.a2.json")]
-    [InlineData("r-q39-querydef-bytes/pause-open-accdb", @"evidence\r-q39-querydef-bytes\pause-open-accdb\r-q39-querydef-bytes.pause-open-accdb.cbb8112dd3.a1.json", @"evidence\r-q39-querydef-bytes\pause-open-accdb\r-q39-querydef-bytes.pause-open-accdb.cbb8112dd3.a2.json")]
-    [InlineData("r-q39-querydef-bytes/select-params-accdb", @"evidence\r-q39-querydef-bytes\select-params-accdb\r-q39-querydef-bytes.select-params-accdb.906316404c.a1.json", @"evidence\r-q39-querydef-bytes\select-params-accdb\r-q39-querydef-bytes.select-params-accdb.906316404c.a2.json")]
-    [InlineData("r-q39-querydef-bytes/select-star-accdb", @"evidence\r-q39-querydef-bytes\select-star-accdb\r-q39-querydef-bytes.select-star-accdb.946dcf0cac.a1.json", @"evidence\r-q39-querydef-bytes\select-star-accdb\r-q39-querydef-bytes.select-star-accdb.946dcf0cac.a2.json")]
-    [InlineData("r-q39-querydef-bytes/select-star-mdb", @"evidence\r-q39-querydef-bytes\select-star-mdb\r-q39-querydef-bytes.select-star-mdb.283f71edff.a1.json", @"evidence\r-q39-querydef-bytes\select-star-mdb\r-q39-querydef-bytes.select-star-mdb.283f71edff.a2.json")]
-    [InlineData("r-q39-querydef-bytes/select-where-order-accdb", @"evidence\r-q39-querydef-bytes\select-where-order-accdb\r-q39-querydef-bytes.select-where-order-accdb.0b783f5bca.a1.json", @"evidence\r-q39-querydef-bytes\select-where-order-accdb\r-q39-querydef-bytes.select-where-order-accdb.0b783f5bca.a2.json")]
-    [InlineData("r-q39-querydef-bytes/sql-put-accdb", @"evidence\r-q39-querydef-bytes\sql-put-accdb\r-q39-querydef-bytes.sql-put-accdb.bfdacbcab8.a1.json", @"evidence\r-q39-querydef-bytes\sql-put-accdb\r-q39-querydef-bytes.sql-put-accdb.bfdacbcab8.a2.json")]
-    [InlineData("r-q39-querydef-bytes/sql-put-mdb", @"evidence\r-q39-querydef-bytes\sql-put-mdb\r-q39-querydef-bytes.sql-put-mdb.be72c78001.a1.json", @"evidence\r-q39-querydef-bytes\sql-put-mdb\r-q39-querydef-bytes.sql-put-mdb.be72c78001.a2.json")]
-    [InlineData("r-q39-querydef-bytes/sql-put-type-change-accdb", @"evidence\r-q39-querydef-bytes\sql-put-type-change-accdb\r-q39-querydef-bytes.sql-put-type-change-accdb.eb528279fd.a1.json", @"evidence\r-q39-querydef-bytes\sql-put-type-change-accdb\r-q39-querydef-bytes.sql-put-type-change-accdb.eb528279fd.a2.json")]
-    [InlineData("r-q39-querydef-bytes/two-queries-accdb", @"evidence\r-q39-querydef-bytes\two-queries-accdb\r-q39-querydef-bytes.two-queries-accdb.0266892fc9.a1.json", @"evidence\r-q39-querydef-bytes\two-queries-accdb\r-q39-querydef-bytes.two-queries-accdb.0266892fc9.a2.json")]
-    [InlineData("r-q39-querydef-bytes/two-queries-mdb", @"evidence\r-q39-querydef-bytes\two-queries-mdb\r-q39-querydef-bytes.two-queries-mdb.48a024f847.a1.json", @"evidence\r-q39-querydef-bytes\two-queries-mdb\r-q39-querydef-bytes.two-queries-mdb.48a024f847.a2.json")]
-    [InlineData("r-q39-querydef-bytes/union-accdb", @"evidence\r-q39-querydef-bytes\union-accdb\r-q39-querydef-bytes.union-accdb.f991d162d9.a1.json", @"evidence\r-q39-querydef-bytes\union-accdb\r-q39-querydef-bytes.union-accdb.f991d162d9.a2.json")]
+    [InlineData("r-q39-querydef-bytes/action-update-accdb", "evidence/r-q39-querydef-bytes/action-update-accdb/r-q39-querydef-bytes.action-update-accdb.8e7f5b4220.a1.json", "evidence/r-q39-querydef-bytes/action-update-accdb/r-q39-querydef-bytes.action-update-accdb.8e7f5b4220.a2.json")]
+    [InlineData("r-q39-querydef-bytes/delete-querydef-accdb", "evidence/r-q39-querydef-bytes/delete-querydef-accdb/r-q39-querydef-bytes.delete-querydef-accdb.db8ef4b5e3.a1.json", "evidence/r-q39-querydef-bytes/delete-querydef-accdb/r-q39-querydef-bytes.delete-querydef-accdb.db8ef4b5e3.a2.json")]
+    [InlineData("r-q39-querydef-bytes/delete-querydef-mdb", "evidence/r-q39-querydef-bytes/delete-querydef-mdb/r-q39-querydef-bytes.delete-querydef-mdb.a015280b43.a1.json", "evidence/r-q39-querydef-bytes/delete-querydef-mdb/r-q39-querydef-bytes.delete-querydef-mdb.a015280b43.a2.json")]
+    [InlineData("r-q39-querydef-bytes/delete-then-create-accdb", "evidence/r-q39-querydef-bytes/delete-then-create-accdb/r-q39-querydef-bytes.delete-then-create-accdb.fcc6cab1bd.a1.json", "evidence/r-q39-querydef-bytes/delete-then-create-accdb/r-q39-querydef-bytes.delete-then-create-accdb.fcc6cab1bd.a2.json")]
+    [InlineData("r-q39-querydef-bytes/long-expr-accdb", "evidence/r-q39-querydef-bytes/long-expr-accdb/r-q39-querydef-bytes.long-expr-accdb.949653a945.a1.json", "evidence/r-q39-querydef-bytes/long-expr-accdb/r-q39-querydef-bytes.long-expr-accdb.949653a945.a2.json")]
+    [InlineData("r-q39-querydef-bytes/pause-open-accdb", "evidence/r-q39-querydef-bytes/pause-open-accdb/r-q39-querydef-bytes.pause-open-accdb.cbb8112dd3.a1.json", "evidence/r-q39-querydef-bytes/pause-open-accdb/r-q39-querydef-bytes.pause-open-accdb.cbb8112dd3.a2.json")]
+    [InlineData("r-q39-querydef-bytes/select-params-accdb", "evidence/r-q39-querydef-bytes/select-params-accdb/r-q39-querydef-bytes.select-params-accdb.906316404c.a1.json", "evidence/r-q39-querydef-bytes/select-params-accdb/r-q39-querydef-bytes.select-params-accdb.906316404c.a2.json")]
+    [InlineData("r-q39-querydef-bytes/select-star-accdb", "evidence/r-q39-querydef-bytes/select-star-accdb/r-q39-querydef-bytes.select-star-accdb.946dcf0cac.a1.json", "evidence/r-q39-querydef-bytes/select-star-accdb/r-q39-querydef-bytes.select-star-accdb.946dcf0cac.a2.json")]
+    [InlineData("r-q39-querydef-bytes/select-star-mdb", "evidence/r-q39-querydef-bytes/select-star-mdb/r-q39-querydef-bytes.select-star-mdb.283f71edff.a1.json", "evidence/r-q39-querydef-bytes/select-star-mdb/r-q39-querydef-bytes.select-star-mdb.283f71edff.a2.json")]
+    [InlineData("r-q39-querydef-bytes/select-where-order-accdb", "evidence/r-q39-querydef-bytes/select-where-order-accdb/r-q39-querydef-bytes.select-where-order-accdb.0b783f5bca.a1.json", "evidence/r-q39-querydef-bytes/select-where-order-accdb/r-q39-querydef-bytes.select-where-order-accdb.0b783f5bca.a2.json")]
+    [InlineData("r-q39-querydef-bytes/sql-put-accdb", "evidence/r-q39-querydef-bytes/sql-put-accdb/r-q39-querydef-bytes.sql-put-accdb.bfdacbcab8.a1.json", "evidence/r-q39-querydef-bytes/sql-put-accdb/r-q39-querydef-bytes.sql-put-accdb.bfdacbcab8.a2.json")]
+    [InlineData("r-q39-querydef-bytes/sql-put-mdb", "evidence/r-q39-querydef-bytes/sql-put-mdb/r-q39-querydef-bytes.sql-put-mdb.be72c78001.a1.json", "evidence/r-q39-querydef-bytes/sql-put-mdb/r-q39-querydef-bytes.sql-put-mdb.be72c78001.a2.json")]
+    [InlineData("r-q39-querydef-bytes/sql-put-type-change-accdb", "evidence/r-q39-querydef-bytes/sql-put-type-change-accdb/r-q39-querydef-bytes.sql-put-type-change-accdb.eb528279fd.a1.json", "evidence/r-q39-querydef-bytes/sql-put-type-change-accdb/r-q39-querydef-bytes.sql-put-type-change-accdb.eb528279fd.a2.json")]
+    [InlineData("r-q39-querydef-bytes/two-queries-accdb", "evidence/r-q39-querydef-bytes/two-queries-accdb/r-q39-querydef-bytes.two-queries-accdb.0266892fc9.a1.json", "evidence/r-q39-querydef-bytes/two-queries-accdb/r-q39-querydef-bytes.two-queries-accdb.0266892fc9.a2.json")]
+    [InlineData("r-q39-querydef-bytes/two-queries-mdb", "evidence/r-q39-querydef-bytes/two-queries-mdb/r-q39-querydef-bytes.two-queries-mdb.48a024f847.a1.json", "evidence/r-q39-querydef-bytes/two-queries-mdb/r-q39-querydef-bytes.two-queries-mdb.48a024f847.a2.json")]
+    [InlineData("r-q39-querydef-bytes/union-accdb", "evidence/r-q39-querydef-bytes/union-accdb/r-q39-querydef-bytes.union-accdb.f991d162d9.a1.json", "evidence/r-q39-querydef-bytes/union-accdb/r-q39-querydef-bytes.union-accdb.f991d162d9.a2.json")]
     public void R_q39_all_16_retained_repeats_match_in_both_directions_for_files_and_traces(string caseId, string a1Path, string a2Path)
     {
         EvidenceRecord a1 = LoadRecord(a1Path);
@@ -1662,11 +1663,11 @@ public sealed class ClockNormalizationTests
     }
 
     [Theory]
-    [InlineData(@"evidence\r-q39-querydef-bytes\action-update-accdb\r-q39-querydef-bytes.action-update-accdb.8e7f5b4220.a1.json", @"evidence\r-q39-querydef-bytes\action-update-accdb\r-q39-querydef-bytes.action-update-accdb.8e7f5b4220.a2.json", 2160, 2216, 2298, 0x30)]
-    [InlineData(@"evidence\r-q39-querydef-bytes\pause-open-accdb\r-q39-querydef-bytes.pause-open-accdb.cbb8112dd3.a1.json", @"evidence\r-q39-querydef-bytes\pause-open-accdb\r-q39-querydef-bytes.pause-open-accdb.cbb8112dd3.a2.json", 2160, 2216, 2298, 0x30)]
-    [InlineData(@"evidence\r-q39-querydef-bytes\union-accdb\r-q39-querydef-bytes.union-accdb.f991d162d9.a1.json", @"evidence\r-q39-querydef-bytes\union-accdb\r-q39-querydef-bytes.union-accdb.f991d162d9.a2.json", 2156, 2212, 2298, 0x80)]
-    [InlineData(@"evidence\r-q39-querydef-bytes\sql-put-type-change-accdb\r-q39-querydef-bytes.sql-put-type-change-accdb.eb528279fd.a1.json", @"evidence\r-q39-querydef-bytes\sql-put-type-change-accdb\r-q39-querydef-bytes.sql-put-type-change-accdb.eb528279fd.a2.json", 2164, 2220, 2298, 0x30)]
-    [InlineData(@"evidence\r-q39-querydef-bytes\action-update-mdb\r-q39-querydef-bytes.action-update-mdb.fa6e0383d6.a1.json", null, 3226, 3282, 3364, 0x30)]
+    [InlineData("evidence/r-q39-querydef-bytes/action-update-accdb/r-q39-querydef-bytes.action-update-accdb.8e7f5b4220.a1.json", "evidence/r-q39-querydef-bytes/action-update-accdb/r-q39-querydef-bytes.action-update-accdb.8e7f5b4220.a2.json", 2160, 2216, 2298, 0x30)]
+    [InlineData("evidence/r-q39-querydef-bytes/pause-open-accdb/r-q39-querydef-bytes.pause-open-accdb.cbb8112dd3.a1.json", "evidence/r-q39-querydef-bytes/pause-open-accdb/r-q39-querydef-bytes.pause-open-accdb.cbb8112dd3.a2.json", 2160, 2216, 2298, 0x30)]
+    [InlineData("evidence/r-q39-querydef-bytes/union-accdb/r-q39-querydef-bytes.union-accdb.f991d162d9.a1.json", "evidence/r-q39-querydef-bytes/union-accdb/r-q39-querydef-bytes.union-accdb.f991d162d9.a2.json", 2156, 2212, 2298, 0x80)]
+    [InlineData("evidence/r-q39-querydef-bytes/sql-put-type-change-accdb/r-q39-querydef-bytes.sql-put-type-change-accdb.eb528279fd.a1.json", "evidence/r-q39-querydef-bytes/sql-put-type-change-accdb/r-q39-querydef-bytes.sql-put-type-change-accdb.eb528279fd.a2.json", 2164, 2220, 2298, 0x30)]
+    [InlineData("evidence/r-q39-querydef-bytes/action-update-mdb/r-q39-querydef-bytes.action-update-mdb.fa6e0383d6.a1.json", null, 3226, 3282, 3364, 0x30)]
     public void Vacated_MSysObjects_copy_after_Flags_change_normalizes_clock_bytes_and_still_compares_Flags(
         string a1Path, string? a2Path, int vacatedStart, int liveStart, int liveEnd, int expectedLiveFlags)
     {
@@ -1719,8 +1720,8 @@ public sealed class ClockNormalizationTests
         // (read[3]), slot 9 is deleted at minStart = 3365, leaving intact deleted row [3286, 3365) (DateCreate 3298,
         // DateUpdate 3306, Flags 3314, Owner 3322) and vacated copy [3230, 3286) (DateCreate 3242, DateUpdate 3250,
         // Flags 3258, Owner 3266).
-        EvidenceRecord a1 = LoadRecord(@"evidence\r-q39-querydef-bytes\delete-querydef-mdb\r-q39-querydef-bytes.delete-querydef-mdb.a015280b43.a1.json");
-        EvidenceRecord a2 = LoadRecord(@"evidence\r-q39-querydef-bytes\delete-querydef-mdb\r-q39-querydef-bytes.delete-querydef-mdb.a015280b43.a2.json");
+        EvidenceRecord a1 = LoadRecord("evidence/r-q39-querydef-bytes/delete-querydef-mdb/r-q39-querydef-bytes.delete-querydef-mdb.a015280b43.a1.json");
+        EvidenceRecord a2 = LoadRecord("evidence/r-q39-querydef-bytes/delete-querydef-mdb/r-q39-querydef-bytes.delete-querydef-mdb.a015280b43.a2.json");
         byte[][] a1Reads = [.. a1.Capture!.Events.OfType<HandleEvent>().Where(h => h.Op == "read" && h.Success && h.Offset == 0 && h.Bytes is not null).Select(h => Convert.FromHexString(h.Bytes!))];
         byte[][] a2Reads = [.. a2.Capture!.Events.OfType<HandleEvent>().Where(h => h.Op == "read" && h.Success && h.Offset == 0 && h.Bytes is not null).Select(h => Convert.FromHexString(h.Bytes!))];
         Assert.Equal(4, a1Reads.Length);
@@ -1779,27 +1780,27 @@ public sealed class ClockNormalizationTests
     }
 
     [Theory]
-    [InlineData("r-q44-ddl-alter-types/dropcon-check-accdb-ado", @"evidence\r-q44-ddl-alter-types\dropcon-check-accdb-ado\r-q44-ddl-alter-types.dropcon-check-accdb-ado.22c7566ea3.a1.json", @"evidence\r-q44-ddl-alter-types\dropcon-check-accdb-ado\r-q44-ddl-alter-types.dropcon-check-accdb-ado.22c7566ea3.a2.json")]
-    [InlineData("r-q44-ddl-alter-types/dropcon-check-mdb-ado", @"evidence\r-q44-ddl-alter-types\dropcon-check-mdb-ado\r-q44-ddl-alter-types.dropcon-check-mdb-ado.8ecb88c5ee.a1.json", @"evidence\r-q44-ddl-alter-types\dropcon-check-mdb-ado\r-q44-ddl-alter-types.dropcon-check-mdb-ado.8ecb88c5ee.a2.json")]
-    [InlineData("r-q45-querydef-stream-rollback/qd-put-name-accdb", @"evidence\r-q45-querydef-stream-rollback\qd-put-name-accdb\r-q45-querydef-stream-rollback.qd-put-name-accdb.3b1208c06a.a1.json", @"evidence\r-q45-querydef-stream-rollback\qd-put-name-accdb\r-q45-querydef-stream-rollback.qd-put-name-accdb.3b1208c06a.a2.json")]
-    [InlineData("r-q45-querydef-stream-rollback/qd-put-name-mdb", @"evidence\r-q45-querydef-stream-rollback\qd-put-name-mdb\r-q45-querydef-stream-rollback.qd-put-name-mdb.7ac1ffb770.a1.json", @"evidence\r-q45-querydef-stream-rollback\qd-put-name-mdb\r-q45-querydef-stream-rollback.qd-put-name-mdb.7ac1ffb770.a2.json")]
-    [InlineData("r-q47-bigint-expr-edges/bi-dao-createfield-addnew-accdb", @"evidence\r-q47-bigint-expr-edges\bi-dao-createfield-addnew-accdb\r-q47-bigint-expr-edges.bi-dao-createfield-addnew-accdb.fd0b95d527.a1.json", @"evidence\r-q47-bigint-expr-edges\bi-dao-createfield-addnew-accdb\r-q47-bigint-expr-edges.bi-dao-createfield-addnew-accdb.fd0b95d527.a2.json")]
-    [InlineData("r-q47-bigint-expr-edges/bi-params-ado-cmd-accdb", @"evidence\r-q47-bigint-expr-edges\bi-params-ado-cmd-accdb\r-q47-bigint-expr-edges.bi-params-ado-cmd-accdb.5400569f97.a1.json", @"evidence\r-q47-bigint-expr-edges\bi-params-ado-cmd-accdb\r-q47-bigint-expr-edges.bi-params-ado-cmd-accdb.5400569f97.a2.json")]
-    [InlineData("r-q47-bigint-expr-edges/bi-params-dao-querydef-accdb", @"evidence\r-q47-bigint-expr-edges\bi-params-dao-querydef-accdb\r-q47-bigint-expr-edges.bi-params-dao-querydef-accdb.20a9cbf2ff.a1.json", @"evidence\r-q47-bigint-expr-edges\bi-params-dao-querydef-accdb\r-q47-bigint-expr-edges.bi-params-dao-querydef-accdb.20a9cbf2ff.a2.json")]
-    [InlineData("r-q47-bigint-expr-edges/bi-select-into-accdb", @"evidence\r-q47-bigint-expr-edges\bi-select-into-accdb\r-q47-bigint-expr-edges.bi-select-into-accdb.6bb2b84cfe.a1.json", @"evidence\r-q47-bigint-expr-edges\bi-select-into-accdb\r-q47-bigint-expr-edges.bi-select-into-accdb.6bb2b84cfe.a2.json")]
-    [InlineData("r-q49-dt2-draftprops/dt2-params-ado-cmd-accdb", @"evidence\r-q49-dt2-draftprops\dt2-params-ado-cmd-accdb\r-q49-dt2-draftprops.dt2-params-ado-cmd-accdb.c6166978f0.a1.json", @"evidence\r-q49-dt2-draftprops\dt2-params-ado-cmd-accdb\r-q49-dt2-draftprops.dt2-params-ado-cmd-accdb.c6166978f0.a2.json")]
-    [InlineData("r-q49-dt2-draftprops/dt2-params-dao-querydef-accdb", @"evidence\r-q49-dt2-draftprops\dt2-params-dao-querydef-accdb\r-q49-dt2-draftprops.dt2-params-dao-querydef-accdb.28265f92f3.a1.json", @"evidence\r-q49-dt2-draftprops\dt2-params-dao-querydef-accdb\r-q49-dt2-draftprops.dt2-params-dao-querydef-accdb.28265f92f3.a2.json")]
-    [InlineData("r-q49-dt2-draftprops/dt2-select-into-accdb", @"evidence\r-q49-dt2-draftprops\dt2-select-into-accdb\r-q49-dt2-draftprops.dt2-select-into-accdb.d2c7448be8.a1.json", @"evidence\r-q49-dt2-draftprops\dt2-select-into-accdb\r-q49-dt2-draftprops.dt2-select-into-accdb.d2c7448be8.a2.json")]
-    [InlineData("r-q49-dt2-draftprops/draft-props-errors-accdb", @"evidence\r-q49-dt2-draftprops\draft-props-errors-accdb\r-q49-dt2-draftprops.draft-props-errors-accdb.066ec0fdba.a1.json", @"evidence\r-q49-dt2-draftprops\draft-props-errors-accdb\r-q49-dt2-draftprops.draft-props-errors-accdb.066ec0fdba.a2.json")]
-    [InlineData("r-q49-dt2-draftprops/draft-props-errors-mdb", @"evidence\r-q49-dt2-draftprops\draft-props-errors-mdb\r-q49-dt2-draftprops.draft-props-errors-mdb.32b0ac2b30.a1.json", @"evidence\r-q49-dt2-draftprops\draft-props-errors-mdb\r-q49-dt2-draftprops.draft-props-errors-mdb.32b0ac2b30.a2.json")]
-    [InlineData("r-q51-codecs-props-compact/prop-errors-accdb", @"evidence\r-q51-codecs-props-compact\prop-errors-accdb\r-q51-codecs-props-compact.prop-errors-accdb.7db702c57a.a1.json", @"evidence\r-q51-codecs-props-compact\prop-errors-accdb\r-q51-codecs-props-compact.prop-errors-accdb.7db702c57a.a2.json")]
-    [InlineData("r-q51-codecs-props-compact/prop-errors-mdb", @"evidence\r-q51-codecs-props-compact\prop-errors-mdb\r-q51-codecs-props-compact.prop-errors-mdb.109574867c.a1.json", @"evidence\r-q51-codecs-props-compact\prop-errors-mdb\r-q51-codecs-props-compact.prop-errors-mdb.109574867c.a2.json")]
-    [InlineData("r-q54-excl-ddl-ix-cmd/qd-deferred-then-ddl-accdb", @"evidence\r-q54-excl-ddl-ix-cmd\qd-deferred-then-ddl-accdb\r-q54-excl-ddl-ix-cmd.qd-deferred-then-ddl-accdb.ba4db4d6a9.a1.json", @"evidence\r-q54-excl-ddl-ix-cmd\qd-deferred-then-ddl-accdb\r-q54-excl-ddl-ix-cmd.qd-deferred-then-ddl-accdb.ba4db4d6a9.a2.json")]
-    [InlineData("r-q54-excl-ddl-ix-cmd/qd-deferred-then-ddl-mdb", @"evidence\r-q54-excl-ddl-ix-cmd\qd-deferred-then-ddl-mdb\r-q54-excl-ddl-ix-cmd.qd-deferred-then-ddl-mdb.6f320ddb98.a1.json", @"evidence\r-q54-excl-ddl-ix-cmd\qd-deferred-then-ddl-mdb\r-q54-excl-ddl-ix-cmd.qd-deferred-then-ddl-mdb.6f320ddb98.a2.json")]
-    [InlineData("r-q54-excl-ddl-ix-cmd/drop-populated-indexed-lval-accdb", @"evidence\r-q54-excl-ddl-ix-cmd\drop-populated-indexed-lval-accdb\r-q54-excl-ddl-ix-cmd.drop-populated-indexed-lval-accdb.7bd1c7fc76.a1.json", @"evidence\r-q54-excl-ddl-ix-cmd\drop-populated-indexed-lval-accdb\r-q54-excl-ddl-ix-cmd.drop-populated-indexed-lval-accdb.7bd1c7fc76.a2.json")]
-    [InlineData("r-q54-excl-ddl-ix-cmd/drop-populated-indexed-lval-mdb", @"evidence\r-q54-excl-ddl-ix-cmd\drop-populated-indexed-lval-mdb\r-q54-excl-ddl-ix-cmd.drop-populated-indexed-lval-mdb.b3af7b2ba3.a1.json", @"evidence\r-q54-excl-ddl-ix-cmd\drop-populated-indexed-lval-mdb\r-q54-excl-ddl-ix-cmd.drop-populated-indexed-lval-mdb.b3af7b2ba3.a2.json")]
-    [InlineData("r-q54-excl-ddl-ix-cmd/ado-cmd-exec-noparam-accdb", @"evidence\r-q54-excl-ddl-ix-cmd\ado-cmd-exec-noparam-accdb\r-q54-excl-ddl-ix-cmd.ado-cmd-exec-noparam-accdb.e0519fa077.a1.json", @"evidence\r-q54-excl-ddl-ix-cmd\ado-cmd-exec-noparam-accdb\r-q54-excl-ddl-ix-cmd.ado-cmd-exec-noparam-accdb.e0519fa077.a2.json")]
-    [InlineData("r-q54-excl-ddl-ix-cmd/ado-cmd-exec-noparam-mdb", @"evidence\r-q54-excl-ddl-ix-cmd\ado-cmd-exec-noparam-mdb\r-q54-excl-ddl-ix-cmd.ado-cmd-exec-noparam-mdb.5cdfb4ca1a.a1.json", @"evidence\r-q54-excl-ddl-ix-cmd\ado-cmd-exec-noparam-mdb\r-q54-excl-ddl-ix-cmd.ado-cmd-exec-noparam-mdb.5cdfb4ca1a.a2.json")]
+    [InlineData("r-q44-ddl-alter-types/dropcon-check-accdb-ado", "evidence/r-q44-ddl-alter-types/dropcon-check-accdb-ado/r-q44-ddl-alter-types.dropcon-check-accdb-ado.22c7566ea3.a1.json", "evidence/r-q44-ddl-alter-types/dropcon-check-accdb-ado/r-q44-ddl-alter-types.dropcon-check-accdb-ado.22c7566ea3.a2.json")]
+    [InlineData("r-q44-ddl-alter-types/dropcon-check-mdb-ado", "evidence/r-q44-ddl-alter-types/dropcon-check-mdb-ado/r-q44-ddl-alter-types.dropcon-check-mdb-ado.8ecb88c5ee.a1.json", "evidence/r-q44-ddl-alter-types/dropcon-check-mdb-ado/r-q44-ddl-alter-types.dropcon-check-mdb-ado.8ecb88c5ee.a2.json")]
+    [InlineData("r-q45-querydef-stream-rollback/qd-put-name-accdb", "evidence/r-q45-querydef-stream-rollback/qd-put-name-accdb/r-q45-querydef-stream-rollback.qd-put-name-accdb.3b1208c06a.a1.json", "evidence/r-q45-querydef-stream-rollback/qd-put-name-accdb/r-q45-querydef-stream-rollback.qd-put-name-accdb.3b1208c06a.a2.json")]
+    [InlineData("r-q45-querydef-stream-rollback/qd-put-name-mdb", "evidence/r-q45-querydef-stream-rollback/qd-put-name-mdb/r-q45-querydef-stream-rollback.qd-put-name-mdb.7ac1ffb770.a1.json", "evidence/r-q45-querydef-stream-rollback/qd-put-name-mdb/r-q45-querydef-stream-rollback.qd-put-name-mdb.7ac1ffb770.a2.json")]
+    [InlineData("r-q47-bigint-expr-edges/bi-dao-createfield-addnew-accdb", "evidence/r-q47-bigint-expr-edges/bi-dao-createfield-addnew-accdb/r-q47-bigint-expr-edges.bi-dao-createfield-addnew-accdb.fd0b95d527.a1.json", "evidence/r-q47-bigint-expr-edges/bi-dao-createfield-addnew-accdb/r-q47-bigint-expr-edges.bi-dao-createfield-addnew-accdb.fd0b95d527.a2.json")]
+    [InlineData("r-q47-bigint-expr-edges/bi-params-ado-cmd-accdb", "evidence/r-q47-bigint-expr-edges/bi-params-ado-cmd-accdb/r-q47-bigint-expr-edges.bi-params-ado-cmd-accdb.5400569f97.a1.json", "evidence/r-q47-bigint-expr-edges/bi-params-ado-cmd-accdb/r-q47-bigint-expr-edges.bi-params-ado-cmd-accdb.5400569f97.a2.json")]
+    [InlineData("r-q47-bigint-expr-edges/bi-params-dao-querydef-accdb", "evidence/r-q47-bigint-expr-edges/bi-params-dao-querydef-accdb/r-q47-bigint-expr-edges.bi-params-dao-querydef-accdb.20a9cbf2ff.a1.json", "evidence/r-q47-bigint-expr-edges/bi-params-dao-querydef-accdb/r-q47-bigint-expr-edges.bi-params-dao-querydef-accdb.20a9cbf2ff.a2.json")]
+    [InlineData("r-q47-bigint-expr-edges/bi-select-into-accdb", "evidence/r-q47-bigint-expr-edges/bi-select-into-accdb/r-q47-bigint-expr-edges.bi-select-into-accdb.6bb2b84cfe.a1.json", "evidence/r-q47-bigint-expr-edges/bi-select-into-accdb/r-q47-bigint-expr-edges.bi-select-into-accdb.6bb2b84cfe.a2.json")]
+    [InlineData("r-q49-dt2-draftprops/dt2-params-ado-cmd-accdb", "evidence/r-q49-dt2-draftprops/dt2-params-ado-cmd-accdb/r-q49-dt2-draftprops.dt2-params-ado-cmd-accdb.c6166978f0.a1.json", "evidence/r-q49-dt2-draftprops/dt2-params-ado-cmd-accdb/r-q49-dt2-draftprops.dt2-params-ado-cmd-accdb.c6166978f0.a2.json")]
+    [InlineData("r-q49-dt2-draftprops/dt2-params-dao-querydef-accdb", "evidence/r-q49-dt2-draftprops/dt2-params-dao-querydef-accdb/r-q49-dt2-draftprops.dt2-params-dao-querydef-accdb.28265f92f3.a1.json", "evidence/r-q49-dt2-draftprops/dt2-params-dao-querydef-accdb/r-q49-dt2-draftprops.dt2-params-dao-querydef-accdb.28265f92f3.a2.json")]
+    [InlineData("r-q49-dt2-draftprops/dt2-select-into-accdb", "evidence/r-q49-dt2-draftprops/dt2-select-into-accdb/r-q49-dt2-draftprops.dt2-select-into-accdb.d2c7448be8.a1.json", "evidence/r-q49-dt2-draftprops/dt2-select-into-accdb/r-q49-dt2-draftprops.dt2-select-into-accdb.d2c7448be8.a2.json")]
+    [InlineData("r-q49-dt2-draftprops/draft-props-errors-accdb", "evidence/r-q49-dt2-draftprops/draft-props-errors-accdb/r-q49-dt2-draftprops.draft-props-errors-accdb.066ec0fdba.a1.json", "evidence/r-q49-dt2-draftprops/draft-props-errors-accdb/r-q49-dt2-draftprops.draft-props-errors-accdb.066ec0fdba.a2.json")]
+    [InlineData("r-q49-dt2-draftprops/draft-props-errors-mdb", "evidence/r-q49-dt2-draftprops/draft-props-errors-mdb/r-q49-dt2-draftprops.draft-props-errors-mdb.32b0ac2b30.a1.json", "evidence/r-q49-dt2-draftprops/draft-props-errors-mdb/r-q49-dt2-draftprops.draft-props-errors-mdb.32b0ac2b30.a2.json")]
+    [InlineData("r-q51-codecs-props-compact/prop-errors-accdb", "evidence/r-q51-codecs-props-compact/prop-errors-accdb/r-q51-codecs-props-compact.prop-errors-accdb.7db702c57a.a1.json", "evidence/r-q51-codecs-props-compact/prop-errors-accdb/r-q51-codecs-props-compact.prop-errors-accdb.7db702c57a.a2.json")]
+    [InlineData("r-q51-codecs-props-compact/prop-errors-mdb", "evidence/r-q51-codecs-props-compact/prop-errors-mdb/r-q51-codecs-props-compact.prop-errors-mdb.109574867c.a1.json", "evidence/r-q51-codecs-props-compact/prop-errors-mdb/r-q51-codecs-props-compact.prop-errors-mdb.109574867c.a2.json")]
+    [InlineData("r-q54-excl-ddl-ix-cmd/qd-deferred-then-ddl-accdb", "evidence/r-q54-excl-ddl-ix-cmd/qd-deferred-then-ddl-accdb/r-q54-excl-ddl-ix-cmd.qd-deferred-then-ddl-accdb.ba4db4d6a9.a1.json", "evidence/r-q54-excl-ddl-ix-cmd/qd-deferred-then-ddl-accdb/r-q54-excl-ddl-ix-cmd.qd-deferred-then-ddl-accdb.ba4db4d6a9.a2.json")]
+    [InlineData("r-q54-excl-ddl-ix-cmd/qd-deferred-then-ddl-mdb", "evidence/r-q54-excl-ddl-ix-cmd/qd-deferred-then-ddl-mdb/r-q54-excl-ddl-ix-cmd.qd-deferred-then-ddl-mdb.6f320ddb98.a1.json", "evidence/r-q54-excl-ddl-ix-cmd/qd-deferred-then-ddl-mdb/r-q54-excl-ddl-ix-cmd.qd-deferred-then-ddl-mdb.6f320ddb98.a2.json")]
+    [InlineData("r-q54-excl-ddl-ix-cmd/drop-populated-indexed-lval-accdb", "evidence/r-q54-excl-ddl-ix-cmd/drop-populated-indexed-lval-accdb/r-q54-excl-ddl-ix-cmd.drop-populated-indexed-lval-accdb.7bd1c7fc76.a1.json", "evidence/r-q54-excl-ddl-ix-cmd/drop-populated-indexed-lval-accdb/r-q54-excl-ddl-ix-cmd.drop-populated-indexed-lval-accdb.7bd1c7fc76.a2.json")]
+    [InlineData("r-q54-excl-ddl-ix-cmd/drop-populated-indexed-lval-mdb", "evidence/r-q54-excl-ddl-ix-cmd/drop-populated-indexed-lval-mdb/r-q54-excl-ddl-ix-cmd.drop-populated-indexed-lval-mdb.b3af7b2ba3.a1.json", "evidence/r-q54-excl-ddl-ix-cmd/drop-populated-indexed-lval-mdb/r-q54-excl-ddl-ix-cmd.drop-populated-indexed-lval-mdb.b3af7b2ba3.a2.json")]
+    [InlineData("r-q54-excl-ddl-ix-cmd/ado-cmd-exec-noparam-accdb", "evidence/r-q54-excl-ddl-ix-cmd/ado-cmd-exec-noparam-accdb/r-q54-excl-ddl-ix-cmd.ado-cmd-exec-noparam-accdb.e0519fa077.a1.json", "evidence/r-q54-excl-ddl-ix-cmd/ado-cmd-exec-noparam-accdb/r-q54-excl-ddl-ix-cmd.ado-cmd-exec-noparam-accdb.e0519fa077.a2.json")]
+    [InlineData("r-q54-excl-ddl-ix-cmd/ado-cmd-exec-noparam-mdb", "evidence/r-q54-excl-ddl-ix-cmd/ado-cmd-exec-noparam-mdb/r-q54-excl-ddl-ix-cmd.ado-cmd-exec-noparam-mdb.5cdfb4ca1a.a1.json", "evidence/r-q54-excl-ddl-ix-cmd/ado-cmd-exec-noparam-mdb/r-q54-excl-ddl-ix-cmd.ado-cmd-exec-noparam-mdb.5cdfb4ca1a.a2.json")]
     public void T9vc_retained_clock_and_plan_repeats_match_in_both_directions(string caseId, string a1Path, string a2Path)
     {
         EvidenceRecord a1 = LoadRecord(a1Path);
@@ -1817,8 +1818,8 @@ public sealed class ClockNormalizationTests
     }
 
     [Theory]
-    [InlineData("r-q50-jk44-ddl-vis/ddl-proc-create-exec-drop-accdb", @"evidence\r-q50-jk44-ddl-vis\ddl-proc-create-exec-drop-accdb\r-q50-jk44-ddl-vis.ddl-proc-create-exec-drop-accdb.062b695e35.a1.json", @"evidence\r-q50-jk44-ddl-vis\ddl-proc-create-exec-drop-accdb\r-q50-jk44-ddl-vis.ddl-proc-create-exec-drop-accdb.062b695e35.a2.json", "page 46 offset 0xDF7 (outside ACE clock fields)")]
-    [InlineData("r-q50-jk44-ddl-vis/ddl-proc-create-exec-drop-mdb", @"evidence\r-q50-jk44-ddl-vis\ddl-proc-create-exec-drop-mdb\r-q50-jk44-ddl-vis.ddl-proc-create-exec-drop-mdb.13b38d89df.a1.json", @"evidence\r-q50-jk44-ddl-vis\ddl-proc-create-exec-drop-mdb\r-q50-jk44-ddl-vis.ddl-proc-create-exec-drop-mdb.13b38d89df.a2.json", "page 23 offset 0xDF7 (outside ACE clock fields)")]
+    [InlineData("r-q50-jk44-ddl-vis/ddl-proc-create-exec-drop-accdb", "evidence/r-q50-jk44-ddl-vis/ddl-proc-create-exec-drop-accdb/r-q50-jk44-ddl-vis.ddl-proc-create-exec-drop-accdb.062b695e35.a1.json", "evidence/r-q50-jk44-ddl-vis/ddl-proc-create-exec-drop-accdb/r-q50-jk44-ddl-vis.ddl-proc-create-exec-drop-accdb.062b695e35.a2.json", "page 46 offset 0xDF7 (outside ACE clock fields)")]
+    [InlineData("r-q50-jk44-ddl-vis/ddl-proc-create-exec-drop-mdb", "evidence/r-q50-jk44-ddl-vis/ddl-proc-create-exec-drop-mdb/r-q50-jk44-ddl-vis.ddl-proc-create-exec-drop-mdb.13b38d89df.a1.json", "evidence/r-q50-jk44-ddl-vis/ddl-proc-create-exec-drop-mdb/r-q50-jk44-ddl-vis.ddl-proc-create-exec-drop-mdb.13b38d89df.a2.json", "page 23 offset 0xDF7 (outside ACE clock fields)")]
     public void R_q50_ddl_proc_create_exec_drop_final_files_match_outside_clock_and_plan_while_midtrace_msysqueries_lvextra_stays_strict(
         string caseId, string a1Path, string a2Path, string expectedMidTraceDiff)
     {
@@ -1841,8 +1842,8 @@ public sealed class ClockNormalizationTests
     }
 
     [Theory]
-    [InlineData("r-q49-dt2-draftprops/dt2-index-keys-asc-desc-accdb", @"evidence\r-q49-dt2-draftprops\dt2-index-keys-asc-desc-accdb\r-q49-dt2-draftprops.dt2-index-keys-asc-desc-accdb.d751b74600.a1.json", @"evidence\r-q49-dt2-draftprops\dt2-index-keys-asc-desc-accdb\r-q49-dt2-draftprops.dt2-index-keys-asc-desc-accdb.d751b74600.a2.json", "page 46 offset 0x289 (outside ACE clock fields)")]
-    [InlineData("r-q49-dt2-draftprops/dt2-dao-createfield-addnew-accdb", @"evidence\r-q49-dt2-draftprops\dt2-dao-createfield-addnew-accdb\r-q49-dt2-draftprops.dt2-dao-createfield-addnew-accdb.4178ca0758.a1.json", @"evidence\r-q49-dt2-draftprops\dt2-dao-createfield-addnew-accdb\r-q49-dt2-draftprops.dt2-dao-createfield-addnew-accdb.4178ca0758.a2.json", "page 45 offset 0xFFD (outside ACE clock fields)")]
+    [InlineData("r-q49-dt2-draftprops/dt2-index-keys-asc-desc-accdb", "evidence/r-q49-dt2-draftprops/dt2-index-keys-asc-desc-accdb/r-q49-dt2-draftprops.dt2-index-keys-asc-desc-accdb.d751b74600.a1.json", "evidence/r-q49-dt2-draftprops/dt2-index-keys-asc-desc-accdb/r-q49-dt2-draftprops.dt2-index-keys-asc-desc-accdb.d751b74600.a2.json", "page 46 offset 0x289 (outside ACE clock fields)")]
+    [InlineData("r-q49-dt2-draftprops/dt2-dao-createfield-addnew-accdb", "evidence/r-q49-dt2-draftprops/dt2-dao-createfield-addnew-accdb/r-q49-dt2-draftprops.dt2-dao-createfield-addnew-accdb.4178ca0758.a1.json", "evidence/r-q49-dt2-draftprops/dt2-dao-createfield-addnew-accdb/r-q49-dt2-draftprops.dt2-dao-createfield-addnew-accdb.4178ca0758.a2.json", "page 45 offset 0xFFD (outside ACE clock fields)")]
     public void Uninitialized_DAO_DateTime2_trailing_bytes_are_not_normalized_and_still_differ(string caseId, string a1Path, string a2Path, string expectedLocation)
     {
         EvidenceRecord a1 = LoadRecord(a1Path);
@@ -1859,7 +1860,7 @@ public sealed class ClockNormalizationTests
     {
         // (a) Truncated vacated copy (prop-errors-accdb): only DateCreate [0x8BD..0x8C5) and partial DateUpdate [0x8C5..0x8C9)
         // are masked; C/Id/ParentId/Type [0x8B1..0x8BD) remain strict.
-        EvidenceRecord propRec = LoadRecord(@"evidence\r-q51-codecs-props-compact\prop-errors-accdb\r-q51-codecs-props-compact.prop-errors-accdb.7db702c57a.a1.json");
+        EvidenceRecord propRec = LoadRecord("evidence/r-q51-codecs-props-compact/prop-errors-accdb/r-q51-codecs-props-compact.prop-errors-accdb.7db702c57a.a1.json");
         byte[] propFull = Convert.FromHexString(propRec.Capture!.Events.OfType<HandleEvent>().Last(h => h.Op == "read" && h.Success && h.Offset == 0 && h.Bytes is not null).Bytes!);
         for (int off = 0x8B1; off < 0x8BD; off++)
         {
@@ -1870,7 +1871,7 @@ public sealed class ClockNormalizationTests
 
         // (b) Truncated deleted row (dropcon-check-accdb-ado): DateCreate/DateUpdate [0x88A..0x89A) masked; Flags [0x89A..0x89E)
         // and Name bytes [0x89E..0x8A6) remain strict.
-        EvidenceRecord dcRec = LoadRecord(@"evidence\r-q44-ddl-alter-types\dropcon-check-accdb-ado\r-q44-ddl-alter-types.dropcon-check-accdb-ado.22c7566ea3.a1.json");
+        EvidenceRecord dcRec = LoadRecord("evidence/r-q44-ddl-alter-types/dropcon-check-accdb-ado/r-q44-ddl-alter-types.dropcon-check-accdb-ado.22c7566ea3.a1.json");
         byte[] dcPage17 = KeptPage(dcRec.Capture!, 17 * 4096);
         PageClockContext dcCtx = BuildContextFromRecord(dcRec);
         foreach (int off in (int[])[0x87E, 0x880, 0x89A, 0x89E, 0x8A0])
@@ -1882,7 +1883,7 @@ public sealed class ClockNormalizationTests
 
         // (c) Freed LVAL tick stamp (drop-populated-indexed-lval-mdb): flipping only one side of the agreeing pair
         // (p23 0x08 without p25 0xFF3) or flipping a non-stamp byte on p23 must mismatch.
-        EvidenceRecord dropMdbRec = LoadRecord(@"evidence\r-q54-excl-ddl-ix-cmd\drop-populated-indexed-lval-mdb\r-q54-excl-ddl-ix-cmd.drop-populated-indexed-lval-mdb.b3af7b2ba3.a1.json");
+        EvidenceRecord dropMdbRec = LoadRecord("evidence/r-q54-excl-ddl-ix-cmd/drop-populated-indexed-lval-mdb/r-q54-excl-ddl-ix-cmd.drop-populated-indexed-lval-mdb.b3af7b2ba3.a1.json");
         byte[] dropMdbFull = Convert.FromHexString(dropMdbRec.Capture!.Events.OfType<HandleEvent>().Last(h => h.Op == "read" && h.Success && h.Offset == 0 && h.Bytes is not null).Bytes!);
         byte[] oneStampOnly = (byte[])dropMdbFull.Clone();
         oneStampOnly[(23 * 4096) + 8] ^= 0x01;
@@ -1893,7 +1894,7 @@ public sealed class ClockNormalizationTests
 
         // (d) Compiled-plan Lv/LVAL (ado-cmd-exec-noparam-mdb): Lv descriptor flags (+3) and page pointer (+4..+7) on p17,
         // and LVAL page kind/marker/rowCount/slot-flags/FreeCount-consistency on p25, remain strict.
-        EvidenceRecord adoMdbRec = LoadRecord(@"evidence\r-q54-excl-ddl-ix-cmd\ado-cmd-exec-noparam-mdb\r-q54-excl-ddl-ix-cmd.ado-cmd-exec-noparam-mdb.5cdfb4ca1a.a1.json");
+        EvidenceRecord adoMdbRec = LoadRecord("evidence/r-q54-excl-ddl-ix-cmd/ado-cmd-exec-noparam-mdb/r-q54-excl-ddl-ix-cmd.ado-cmd-exec-noparam-mdb.5cdfb4ca1a.a1.json");
         byte[] adoMdbFull = Convert.FromHexString(adoMdbRec.Capture!.Events.OfType<HandleEvent>().Last(h => h.Op == "read" && h.Success && h.Offset == 0 && h.Bytes is not null).Bytes!);
         foreach (int absOff in (int[])[(17 * 4096) + 0xCEB, (17 * 4096) + 0xCED, (25 * 4096) + 0, (25 * 4096) + 2, (25 * 4096) + 4, (25 * 4096) + 12, (25 * 4096) + 15])
         {
@@ -1903,7 +1904,7 @@ public sealed class ClockNormalizationTests
         }
 
         // (e) ACE 2010 has no recorded compiled-plan repeat and leaves CompiledPlanLval strict.
-        EvidenceRecord adoAccdbRec = LoadRecord(@"evidence\r-q54-excl-ddl-ix-cmd\ado-cmd-exec-noparam-accdb\r-q54-excl-ddl-ix-cmd.ado-cmd-exec-noparam-accdb.e0519fa077.a1.json");
+        EvidenceRecord adoAccdbRec = LoadRecord("evidence/r-q54-excl-ddl-ix-cmd/ado-cmd-exec-noparam-accdb/r-q54-excl-ddl-ix-cmd.ado-cmd-exec-noparam-accdb.e0519fa077.a1.json");
         byte[] adoAccdbFull = Convert.FromHexString(adoAccdbRec.Capture!.Events.OfType<HandleEvent>().Last(h => h.Op == "read" && h.Success && h.Offset == 0 && h.Bytes is not null).Bytes!);
         byte[] ace2010Retagged = WithHeaderProfile(adoAccdbFull, jetSignature: false, versionCode: 3);
         ClockFieldMap ace2010Map = AceClockFields.Find(ace2010Retagged, out string? ace2010Refusal) ?? throw new InvalidOperationException(ace2010Refusal);

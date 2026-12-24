@@ -22,7 +22,7 @@ public sealed class ReadCacheTests : IDisposable
         return WindowsFile.Open(path, Admission.ReaderOnly).File!;
     }
 
-    [Fact]
+    [WindowsOnlyFact]
     public void Native_pages_are_pinned_with_their_bytes_and_hit_on_reuse()
     {
         using WindowsFile file = FileWithPages(4, 0);
@@ -39,7 +39,7 @@ public sealed class ReadCacheTests : IDisposable
         Assert.Equal(1, cache.Counters.Loads);
     }
 
-    [Fact]
+    [WindowsOnlyFact]
     public void A_short_last_page_and_a_page_beyond_the_extent_fail_without_publishing()
     {
         using WindowsFile file = FileWithPages(2, 1000);
@@ -53,7 +53,7 @@ public sealed class ReadCacheTests : IDisposable
         Assert.Equal(2, ok.Bytes[0]);
     }
 
-    [Fact]
+    [WindowsOnlyFact]
     public void An_image_of_another_file_incarnation_is_refused_before_any_read()
     {
         using WindowsFile file = FileWithPages(2, 0);
@@ -63,7 +63,7 @@ public sealed class ReadCacheTests : IDisposable
         Assert.Contains("incarnation", r.Detail, StringComparison.Ordinal);
     }
 
-    [Fact]
+    [WindowsOnlyFact]
     public void A_page_outside_the_profile_domain_is_refused()
     {
         using WindowsFile file = FileWithPages(4, 0);
@@ -71,7 +71,7 @@ public sealed class ReadCacheTests : IDisposable
         Assert.Contains(nameof(PageRangeRefusal.PageOutsideReferenceDomain), cache.Pin(3).Detail, StringComparison.Ordinal);
     }
 
-    [Fact]
+    [WindowsOnlyFact]
     public async Task Concurrent_misses_on_a_real_file_share_one_read()
     {
         using WindowsFile file = FileWithPages(8, 0);

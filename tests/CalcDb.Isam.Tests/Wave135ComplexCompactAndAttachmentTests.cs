@@ -39,7 +39,7 @@ public sealed class Wave135ComplexCompactAndAttachmentTests
         // evidence/r-q79-ready-gate/compact-complex-autonumber-discriminator (c152f0be3f.a1):
         // All 14 tables (6 parent tables + 8 f_*_Tags flat tables) must match ACE 16 structurally after compaction.
         (byte[] srcBytes, byte[] aceDstBytes) = LoadTwoImageReads(
-            @"evidence\r-q79-ready-gate\compact-complex-autonumber-discriminator\r-q79-ready-gate.compact-complex-autonumber-discriminator.c152f0be3f.a1.json");
+            "evidence/r-q79-ready-gate/compact-complex-autonumber-discriminator/r-q79-ready-gate.compact-complex-autonumber-discriminator.c152f0be3f.a1.json");
 
         ulong dstDateBits = ReadCreationDateBits(aceDstBytes);
         CompactResult result = DatabaseCompactor.Compact(
@@ -83,7 +83,7 @@ public sealed class Wave135ComplexCompactAndAttachmentTests
         // All 6 tables (3 emptied parent tables + 3 f_*_Tags flat tables, including the 3 orphan f_* rows ACE 16
         // leaves after unfiltered DELETE FROM TAllDel) must match ACE 16's compacted output with 0 findings.
         (byte[] srcBytes, byte[] aceDstBytes) = LoadTwoImageReads(
-            @"evidence\r-q80-ready-gate\compact-complex-all-deleted-rows-accdb\r-q80-ready-gate.compact-complex-all-deleted-rows-accdb.d1d4396056.a1.json");
+            "evidence/r-q80-ready-gate/compact-complex-all-deleted-rows-accdb/r-q80-ready-gate.compact-complex-all-deleted-rows-accdb.d1d4396056.a1.json");
 
         ulong dstDateBits = ReadCreationDateBits(aceDstBytes);
         CompactResult result = DatabaseCompactor.Compact(
@@ -114,7 +114,7 @@ public sealed class Wave135ComplexCompactAndAttachmentTests
         // reads[0] is TCx (with VersionHistory_*, Att, Tags, Notes) before compact; reads[1] is ACE 16's compacted output.
         EvidenceRecord record = EvidenceJson.Read<EvidenceRecord>(Path.Combine(
             RepoRoot(),
-            @"evidence\r-q77-lab-ready-gate\compactor-complex-self-fk-insert-select-and-group-expr\r-q77-lab-ready-gate.compactor-complex-self-fk-insert-select-and-group-expr.354891b4ce.a1.json"));
+            "evidence/r-q77-lab-ready-gate/compactor-complex-self-fk-insert-select-and-group-expr/r-q77-lab-ready-gate.compactor-complex-self-fk-insert-select-and-group-expr.354891b4ce.a1.json"));
         HandleEvent[] reads = [.. record.Capture!.Events.OfType<HandleEvent>().Where(static e => e.Op == "read" && e.Bytes is { Length: > 0 })];
         Assert.True(reads.Length >= 2);
         byte[] srcBytes = Convert.FromHexString(reads[0].Bytes!);
@@ -292,7 +292,7 @@ public sealed class Wave135ComplexCompactAndAttachmentTests
             // Compare our decoded uncompressed bytes against ACE 16's retained FileData in f910b433a2.a1 (loaded.a.b.pdf).
             EvidenceRecord r79 = EvidenceJson.Read<EvidenceRecord>(Path.Combine(
                 RepoRoot(),
-                @"evidence\r-q79-ready-gate\complex-child-delete-and-attachment-put\r-q79-ready-gate.complex-child-delete-and-attachment-put.f910b433a2.a1.json"));
+                "evidence/r-q79-ready-gate/complex-child-delete-and-attachment-put/r-q79-ready-gate.complex-child-delete-and-attachment-put.f910b433a2.a1.json"));
             HandleEvent[] r79Reads = [.. r79.Capture!.Events.OfType<HandleEvent>().Where(static e => e.Op == "read" && e.Bytes is { Length: > 0 })];
             NativeImageReport r79Rep = NativeImageInspector.VerifyStandalone(Convert.FromHexString(r79Reads[^1].Bytes!), D);
             InspectedTable docs = r79Rep.UserTables.Single(static t => t.Entry.Name.EndsWith("_Docs", StringComparison.Ordinal));

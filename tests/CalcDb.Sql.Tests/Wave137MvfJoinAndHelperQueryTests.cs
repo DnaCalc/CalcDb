@@ -28,7 +28,7 @@ public sealed class Wave137MvfJoinAndHelperQueryTests
     private static readonly FormatDescriptor D = FormatDescriptor.Jet4Family;
 
     private const string R81MvfRelPath =
-        @"evidence\r-q81-ready-gate\mvf-join-on-value-and-helper-query-flags-accdb\r-q81-ready-gate.mvf-join-on-value-and-helper-query-flags-accdb.be9be34e8c.a1.json";
+        "evidence/r-q81-ready-gate/mvf-join-on-value-and-helper-query-flags-accdb/r-q81-ready-gate.mvf-join-on-value-and-helper-query-flags-accdb.be9be34e8c.a1.json";
 
     private const string SqlBorrowOne =
         "SELECT Book.Title, Borrow.BRW_ID FROM Book INNER JOIN Borrow ON Book.BK_ID = Borrow.Books.Value ORDER BY Borrow.BRW_ID, Book.BK_ID";

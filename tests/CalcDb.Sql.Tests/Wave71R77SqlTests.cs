@@ -23,10 +23,10 @@ public sealed class Wave71R77SqlTests
     private static readonly FormatDescriptor D = FormatDescriptor.Jet4Family;
 
     private const string R77CollationsRelPath =
-        @"evidence\r-q77-lab-ready-gate\estonian-1061-and-digraph-case-collations\r-q77-lab-ready-gate.estonian-1061-and-digraph-case-collations.ee68f07012.a1.json";
+        "evidence/r-q77-lab-ready-gate/estonian-1061-and-digraph-case-collations/r-q77-lab-ready-gate.estonian-1061-and-digraph-case-collations.ee68f07012.a1.json";
 
     private const string R77SqlGuidDt2RelPath =
-        @"evidence\r-q77-lab-ready-gate\sql-replace-default-dt2-forms-and-guid-where\r-q77-lab-ready-gate.sql-replace-default-dt2-forms-and-guid-where.c92cc58be8.a1.json";
+        "evidence/r-q77-lab-ready-gate/sql-replace-default-dt2-forms-and-guid-where/r-q77-lab-ready-gate.sql-replace-default-dt2-forms-and-guid-where.c92cc58be8.a1.json";
 
     [Theory]
     [InlineData(

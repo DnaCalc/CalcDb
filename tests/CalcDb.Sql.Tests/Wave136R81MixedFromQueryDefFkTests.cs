@@ -19,13 +19,13 @@ public sealed class Wave136R81MixedFromQueryDefFkTests
     private static readonly FormatDescriptor D = FormatDescriptor.Jet4Family;
 
     private const string R81MixedFromRelPath =
-        @"evidence\r-q81-ready-gate\mixed-from-join-and-comma-accdb\r-q81-ready-gate.mixed-from-join-and-comma-accdb.356242f726.a1.json";
+        "evidence/r-q81-ready-gate/mixed-from-join-and-comma-accdb/r-q81-ready-gate.mixed-from-join-and-comma-accdb.356242f726.a1.json";
 
     private const string R81QueryDefRelPath =
-        @"evidence\r-q81-ready-gate\createquerydef-aliased-join-and-derived-from-accdb\r-q81-ready-gate.createquerydef-aliased-join-and-derived-from-accdb.f35ce21199.a1.json";
+        "evidence/r-q81-ready-gate/createquerydef-aliased-join-and-derived-from-accdb/r-q81-ready-gate.createquerydef-aliased-join-and-derived-from-accdb.f35ce21199.a1.json";
 
     private const string R81AlterFkRelPath =
-        @"evidence\r-q81-ready-gate\alter-table-add-fk-text-column-accdb\r-q81-ready-gate.alter-table-add-fk-text-column-accdb.032a4b69bb.a1.json";
+        "evidence/r-q81-ready-gate/alter-table-add-fk-text-column-accdb/r-q81-ready-gate.alter-table-add-fk-text-column-accdb.032a4b69bb.a1.json";
 
     private static byte[] ReadHandle(string relPath, string handleName)
     {

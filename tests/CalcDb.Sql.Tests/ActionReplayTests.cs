@@ -419,9 +419,15 @@ public sealed class ActionReplayTests(ITestOutputHelper output)
         private const string EmptyAccdbSha = "ea467b4c6d6472bc6819b0ddbe535612db76cc9d6bf2bf581d08f149c3765df8";
         private const string GeneralLocale = ";LANGID=0x0409;CP=1252;COUNTRY=0";
 
+        private static string FileNameOf(string path)
+        {
+            int slash = path.LastIndexOfAny(['\\', '/']);
+            return slash >= 0 ? path[(slash + 1)..] : path;
+        }
+
         private void CreateDatabase(InvokeEvent e, string dbName)
         {
-            string? file = e.Args.Count > 0 && e.Args[0].Text is { } path ? Path.GetFileName(path) : null;
+            string? file = e.Args.Count > 0 && e.Args[0].Text is { } path ? FileNameOf(path) : null;
             string? locale = e.Args.Count > 1 ? e.Args[1].Text : null;
             int? version = e.Args.Count > 2 && e.Args[2].Integer is { } v ? int.Parse(v, CultureInfo.InvariantCulture) : null;
             WorkspaceState ws = _objects.TryGetValue(e.Target, out object? t) && t is WorkspaceState w ? w : _defaultWorkspace;
@@ -444,9 +450,9 @@ public sealed class ActionReplayTests(ITestOutputHelper output)
 
         private void OpenDatabase(InvokeEvent e, IReadOnlyList<FileObservation> inputs, string dbName)
         {
-            string? file = e.Args.Count > 0 && e.Args[0].Text is { } path ? Path.GetFileName(path) : null;
+            string? file = e.Args.Count > 0 && e.Args[0].Text is { } path ? FileNameOf(path) : null;
             bool readOnly = e.Args.Count > 2 && e.Args[2].Integer is { } ro && ro != "0";
-            string? sha = inputs.FirstOrDefault(f => file is not null && string.Equals(Path.GetFileName(f.RelativePath), file, StringComparison.OrdinalIgnoreCase))?.Sha256;
+            string? sha = inputs.FirstOrDefault(f => file is not null && string.Equals(FileNameOf(f.RelativePath), file, StringComparison.OrdinalIgnoreCase))?.Sha256;
             WorkspaceState ws = _objects.TryGetValue(e.Target, out object? t) && t is WorkspaceState w ? w : _defaultWorkspace;
 
             FileState? state = null;

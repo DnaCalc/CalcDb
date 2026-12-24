@@ -35,8 +35,14 @@ public sealed class HeaderFieldTests(ITestOutputHelper output)
                     bound.Remove(bind);
                     if (ok && e.Member is "CreateDatabase" or "OpenDatabase" && e.Args.Count > 0 && e.Args[0].Text is { } path)
                     {
-                        string dir = Path.GetFileName(Path.GetDirectoryName(path) ?? "");
-                        bound[bind] = (Path.GetFileName(path), dir == "inputs");
+                        // Evidence records capture Windows paths (backslash separators); split on both '\' and '/'
+                        // so Linux runs resolve the parent folder ("inputs") and file name identically to Windows.
+                        string normalized = path.Replace('\\', '/');
+                        int lastSlash = normalized.LastIndexOf('/');
+                        string fileName = lastSlash >= 0 ? normalized[(lastSlash + 1)..] : normalized;
+                        int prevSlash = lastSlash > 0 ? normalized.LastIndexOf('/', lastSlash - 1) : -1;
+                        string dir = lastSlash > 0 ? normalized[(prevSlash + 1)..lastSlash] : "";
+                        bound[bind] = (fileName, dir == "inputs");
                     }
                 }
                 if (ok && e.Member == "CollatingOrder" && e.Result is { Vt: 3, Integer: { } value } && bound.TryGetValue(e.Target, out var file))

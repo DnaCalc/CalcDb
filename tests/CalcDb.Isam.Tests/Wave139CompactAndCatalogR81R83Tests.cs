@@ -44,7 +44,7 @@ public sealed class Wave139CompactAndCatalogR81R83Tests
         // Slots table had DROP COLUMN B, ADD COLUMN D, ALTER COLUMN A TEXT(40) (src MaxColumns=7, VariableColumns=4,
         // Columns=5) plus Memo LVAL M and secondary index ix_slots_c on C.
         (byte[] srcBytes, byte[] aceDstBytes) = LoadTwoImageReads(
-            @"evidence\r-q83-ready-gate\compact-dropped-and-altered-columns-accdb\r-q83-ready-gate.compact-dropped-and-altered-columns-accdb.2c3936be79.a1.json");
+            "evidence/r-q83-ready-gate/compact-dropped-and-altered-columns-accdb/r-q83-ready-gate.compact-dropped-and-altered-columns-accdb.2c3936be79.a1.json");
 
         ulong dstDateBits = ReadCreationDateBits(aceDstBytes);
         CompactResult result = DatabaseCompactor.Compact(
@@ -195,7 +195,7 @@ public sealed class Wave139CompactAndCatalogR81R83Tests
         // and trailing LVAL column maps — eliminating the CP40 SchemaColumnMismatch finding against ACE 16.
         EvidenceRecord record = EvidenceJson.Read<EvidenceRecord>(Path.Combine(
             RepoRoot(),
-            @"evidence\r-q81-ready-gate\chained-calc-column-and-zero-len-ole-accdb\r-q81-ready-gate.chained-calc-column-and-zero-len-ole-accdb.0ed0144840.a1.json"));
+            "evidence/r-q81-ready-gate/chained-calc-column-and-zero-len-ole-accdb/r-q81-ready-gate.chained-calc-column-and-zero-len-ole-accdb.0ed0144840.a1.json"));
         HandleEvent[] reads = [.. record.Capture!.Events.OfType<HandleEvent>().Where(static e => e.Op == "read" && e.Bytes is { Length: > 0 })];
         Assert.NotEmpty(reads);
         byte[] aceImage = Convert.FromHexString(reads[0].Bytes!);

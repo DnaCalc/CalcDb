@@ -154,8 +154,8 @@ public sealed class ExclusiveCatalogR61ReplayTests
         return map;
     }
 
-    private const string CalcExclRecordPath = @"evidence\r-q61-ready-gate\calc-excl-and-eval-errors-accdb\r-q61-ready-gate.calc-excl-and-eval-errors-accdb.2cc45b2b5b.a1.json";
-    private const string ExclGuidNullRecordPath = @"evidence\r-q61-ready-gate\excl-guid-autoincr-3001-and-ddl-null-indexes-accdb\r-q61-ready-gate.excl-guid-autoincr-3001-and-ddl-null-indexes-accdb.d4ec3b6579.a1.json";
+    private const string CalcExclRecordPath = "evidence/r-q61-ready-gate/calc-excl-and-eval-errors-accdb/r-q61-ready-gate.calc-excl-and-eval-errors-accdb.2cc45b2b5b.a1.json";
+    private const string ExclGuidNullRecordPath = "evidence/r-q61-ready-gate/excl-guid-autoincr-3001-and-ddl-null-indexes-accdb/r-q61-ready-gate.excl-guid-autoincr-3001-and-ddl-null-indexes-accdb.d4ec3b6579.a1.json";
 
     [Fact]
     public void Exclusive_calculated_TableDefs_Append_3859_bad0_and_success_match_r_q61_2cc45b2b5b()

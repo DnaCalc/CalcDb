@@ -23,7 +23,7 @@ public sealed class Wave137MvfHelperQueryComparisonTests
     private static readonly FormatDescriptor D = FormatDescriptor.Jet4Family;
 
     private const string R81MvfRelPath =
-        @"evidence\r-q81-ready-gate\mvf-join-on-value-and-helper-query-flags-accdb\r-q81-ready-gate.mvf-join-on-value-and-helper-query-flags-accdb.be9be34e8c.a1.json";
+        "evidence/r-q81-ready-gate/mvf-join-on-value-and-helper-query-flags-accdb/r-q81-ready-gate.mvf-join-on-value-and-helper-query-flags-accdb.be9be34e8c.a1.json";
 
     private static string RepoRoot()
     {

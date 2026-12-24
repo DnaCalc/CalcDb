@@ -47,7 +47,8 @@ public sealed class AttemptDirectoryNormalizationTests
             WorkerGeneration = 1,
             QuestionKey = "qk1-synthetic",
             Environment = ((EnvironmentReceipt)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(EnvironmentReceipt)))
-                with { AttemptDirectory = attemptDirectory, Implementation = implementation },
+                with
+            { AttemptDirectory = attemptDirectory, Implementation = implementation },
             Events = events,
             Artifacts = [],
             Execution = "ReturnedSuccess",
@@ -147,5 +148,48 @@ public sealed class AttemptDirectoryNormalizationTests
             Run(oracleDir, null, Call(1, "85", "sp_slashes", "ConnectionString", result: Bstr("Data Source=C:/other/a1/inputs/db.accdb"))),
             Run(candidateDir, "calcdb", Call(1, "85", "sp_slashes", "ConnectionString", result: Bstr("Data Source=C:/other/a2/inputs/db.accdb"))));
         Assert.Equal(ComparisonStatus.Mismatched, otherPrefix.Status);
+    }
+
+    [Fact]
+    public void Module_provenance_extracts_file_names_from_both_windows_and_posix_paths()
+    {
+        static Capture WithModules(string attemptDir, string? implementation, string[] modulePaths) => new()
+        {
+            AttemptId = (implementation ?? "ace") + ".a1",
+            WorkerGeneration = 1,
+            QuestionKey = "qk1-synthetic",
+            Environment = ((EnvironmentReceipt)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(EnvironmentReceipt)))
+                with { AttemptDirectory = attemptDir, Implementation = implementation },
+            Events =
+            [
+                new ModulesEvent
+                {
+                    Seq = 1,
+                    ProgramPath = "99",
+                    Label = "end",
+                    Complete = true,
+                    BytesNeeded = 8,
+                    BytesProvided = 8,
+                    ModulePaths = modulePaths,
+                    Identities = [],
+                },
+            ],
+            Artifacts = [],
+            Execution = "ReturnedSuccess",
+            CaptureErrors = [],
+        };
+
+        Capture oracleWin = WithModules(@"C:\runs\a1", null, [@"C:\ace\ACEDAO.DLL"]);
+        Capture candPosix = WithModules("/runs/a2", "calcdb", ["/opt/deploy/" + CalcDbModule]);
+        Assert.Equal(ComparisonStatus.Matched, Compare(oracleWin, candPosix).Status);
+
+        Capture candWin = WithModules(@"C:\runs\a3", "calcdb", [@"C:\deploy\" + CalcDbModule]);
+        Assert.Equal(ComparisonStatus.Matched, Compare(oracleWin, candWin).Status);
+
+        Capture candLeakedPosix = WithModules("/runs/a4", "calcdb", ["/opt/deploy/" + CalcDbModule, "/opt/ace/ACEDAO.DLL"]);
+        ComparisonRecord leaked = Compare(oracleWin, candLeakedPosix);
+        Assert.Equal(ComparisonStatus.Mismatched, leaked.Status);
+        Assert.Equal("provenance", leaked.FirstDifference!.Kind);
+        Assert.Equal("modules", leaked.FirstDifference.Path);
     }
 }

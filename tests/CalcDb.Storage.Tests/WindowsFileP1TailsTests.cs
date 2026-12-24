@@ -63,7 +63,7 @@ public sealed class WindowsFileP1TailsTests : IDisposable
         return (server, client, clientHandle);
     }
 
-    [Fact]
+    [WindowsOnlyFact]
     public async Task Unlock_participates_in_admission_and_drains_cleanly_on_Dispose()
     {
         string path = NewFile("unlock-admit.bin", PageSize);
@@ -107,7 +107,7 @@ public sealed class WindowsFileP1TailsTests : IDisposable
         }
     }
 
-    [Fact]
+    [WindowsOnlyFact]
     public async Task T_PAGER_07_pending_overlapped_read_completes_when_peer_writes_and_recycles_slot()
     {
         (NamedPipeServerStream server, WindowsFile client, _) = OpenOverlappedPipePair();
@@ -162,7 +162,7 @@ public sealed class WindowsFileP1TailsTests : IDisposable
         }
     }
 
-    [Fact]
+    [WindowsOnlyFact]
     public async Task T_PAGER_07_pending_overlapped_read_cancelled_via_CancelIoEx_settles_with_995_and_slot_survives()
     {
         (NamedPipeServerStream server, WindowsFile client, _) = OpenOverlappedPipePair();
@@ -213,7 +213,7 @@ public sealed class WindowsFileP1TailsTests : IDisposable
         }
     }
 
-    [Fact]
+    [WindowsOnlyFact]
     public async Task T_PAGER_07_pending_overlapped_read_cancellation_loses_when_peer_completes_first()
     {
         (NamedPipeServerStream server, WindowsFile client, _) = OpenOverlappedPipePair();
@@ -257,7 +257,7 @@ public sealed class WindowsFileP1TailsTests : IDisposable
         }
     }
 
-    [Fact]
+    [WindowsOnlyFact]
     public async Task T_PAGER_07_dispose_while_pending_waits_for_settlement_and_refuses_new_submissions()
     {
         // Case A: Dispose waits until peer completes the in-flight pending request.
@@ -343,7 +343,7 @@ public sealed class WindowsFileP1TailsTests : IDisposable
         }
     }
 
-    [Fact]
+    [WindowsOnlyFact]
     public void T_PAGER_13_short_read_at_EOF_preserves_progress_and_refuses_cache_publication()
     {
         // Real truncated disk file: page 0 is complete (4096 bytes), page 1 has only 1536 bytes before EOF.
@@ -384,7 +384,7 @@ public sealed class WindowsFileP1TailsTests : IDisposable
         Conservation.Settled(cache);
     }
 
-    [Fact]
+    [WindowsOnlyFact]
     public void T_PAGER_13_concurrent_shrink_race_refuses_torn_page_into_PageCache()
     {
         // Real WindowsFile shrink race between GetExtent() and ReadFullPage: FilePageSource refuses torn page into PageCache.
@@ -405,7 +405,7 @@ public sealed class WindowsFileP1TailsTests : IDisposable
         Conservation.Settled(cache);
     }
 
-    [Fact]
+    [WindowsOnlyFact]
     public async Task T_PAGER_13_partial_pipe_read_and_write_failure_preserve_progress_and_possible_effect()
     {
         // Real WindowsFile partial read (1536 bytes) then ERROR_BROKEN_PIPE (109) failure through FilePageSource / PageCache.

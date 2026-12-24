@@ -26,13 +26,13 @@ namespace CalcDb.Isam.Tests.Catalog;
 public sealed partial class SchemaWriterTests
 {
     private const string R68EditRelPath =
-        @"evidence\r-q68-ready-gate\edit-pub-and-cx-history-persist-accdb\r-q68-ready-gate.edit-pub-and-cx-history-persist-accdb.50cf0fcf65.a1.json";
+        "evidence/r-q68-ready-gate/edit-pub-and-cx-history-persist-accdb/r-q68-ready-gate.edit-pub-and-cx-history-persist-accdb.50cf0fcf65.a1.json";
 
     private const string R68AdoxRelPath =
-        @"evidence\r-q68-ready-gate\adox-autogenerate-and-ado-ddl-guid-accdb\r-q68-ready-gate.adox-autogenerate-and-ado-ddl-guid-accdb.4081d67d77.a1.json";
+        "evidence/r-q68-ready-gate/adox-autogenerate-and-ado-ddl-guid-accdb/r-q68-ready-gate.adox-autogenerate-and-ado-ddl-guid-accdb.4081d67d77.a1.json";
 
     private const string R68PctRelPath =
-        @"evidence\r-q68-ready-gate\cursor-percent-partial-and-requery-accdb\r-q68-ready-gate.cursor-percent-partial-and-requery-accdb.0e40d843b2.a1.json";
+        "evidence/r-q68-ready-gate/cursor-percent-partial-and-requery-accdb/r-q68-ready-gate.cursor-percent-partial-and-requery-accdb.0e40d843b2.a1.json";
 
     private static (ulong CreateBits, ulong UpdateBits) ReadObjectDates(byte[] image, string tableName)
     {

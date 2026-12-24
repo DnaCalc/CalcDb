@@ -138,7 +138,7 @@ public sealed class Wave122StorageCoherenceRollbackTests : IDisposable
         Assert.Empty(adapter.ActiveGrants);
     }
 
-    [Fact]
+    [WindowsOnlyFact]
     public void WindowsNativeRangeAdapter_borrows_only_when_covered_and_locks_disjoint_ranges_in_kernel()
     {
         string lockPath = Path.Combine(_dir, "coverage.laccdb");

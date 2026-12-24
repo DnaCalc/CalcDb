@@ -195,7 +195,7 @@ public sealed class WindowsNativeRangeAdapterTests : IDisposable
             FailureAndClosePolicy = new("WRITE-FAIL", true, ["r-q71-rlock4/write-fail-kill-and-fast-reacquire"]),
         };
 
-    [Fact]
+    [WindowsOnlyFact]
     public void Evidenced_laccdb_ranges_and_F70_64bit_adjacent_grants_contend_and_release_independently()
     {
         // Evidenced .laccdb lock coordinates:
@@ -287,7 +287,7 @@ public sealed class WindowsNativeRangeAdapterTests : IDisposable
         Assert.Empty(adapter.ActiveGrants);
     }
 
-    [Fact]
+    [WindowsOnlyFact]
     public void Canonical_alias_borrowing_and_unregister_release_failure_retention()
     {
         string dbPath = Path.Combine(_dir, "alias.accdb");
@@ -356,7 +356,7 @@ public sealed class WindowsNativeRangeAdapterTests : IDisposable
         Assert.True(adapter.Release(nowGranted.Grant!).Succeeded);
     }
 
-    [Fact]
+    [WindowsOnlyFact]
     public async Task Blocking_wait_cancellation_and_F78_late_grant_settlement()
     {
         string lockPath = Path.Combine(_dir, "wait.laccdb");
@@ -431,7 +431,7 @@ public sealed class WindowsNativeRangeAdapterTests : IDisposable
         Assert.True(lateFlagResult.GrantedAfterCancellation);
     }
 
-    [Fact]
+    [WindowsOnlyFact]
     public async Task ExternalReadWindow_borrower_release_and_disposed_while_pending_cleanup()
     {
         string lockPath = Path.Combine(_dir, "borrow-dispose.laccdb");
@@ -498,7 +498,7 @@ public sealed class WindowsNativeRangeAdapterTests : IDisposable
         Assert.True(holderAdapter.Release(reacquired.Grant!).Succeeded);
     }
 
-    [Fact]
+    [WindowsOnlyFact]
     public void W11_external_coherent_read_isolation_and_post_commit_refresh_over_real_windows_files()
     {
         // Grounded in r-q70-rlock3/read-path-index-relocate-coherence and r-q70-rlock3/read-life-close-clone-rollback.
@@ -668,7 +668,7 @@ public sealed class WindowsNativeRangeAdapterTests : IDisposable
         Assert.Empty(adapter.ActiveGrants);
     }
 
-    [Fact]
+    [WindowsOnlyFact]
     public void W12_external_write_lifecycle_cancel_update_close_over_real_laccdb_r_q71_rlock4()
     {
         // Grounded in r-q71-rlock4/write-fail-cancel-vs-close-release:
@@ -739,7 +739,7 @@ public sealed class WindowsNativeRangeAdapterTests : IDisposable
         lifecycle.CloseDatabase(LockerB);
     }
 
-    [Fact]
+    [WindowsOnlyFact]
     public async Task W12_cross_process_kill_and_fast_reacquire_r_q71_rlock4()
     {
         // Grounded in r-q71-rlock4/write-fail-kill-and-fast-reacquire:

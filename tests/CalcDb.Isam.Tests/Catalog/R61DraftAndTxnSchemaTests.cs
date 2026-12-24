@@ -28,8 +28,8 @@ public sealed class R61DraftAndTxnSchemaTests
 {
     private static readonly FormatDescriptor D = FormatDescriptor.Jet4Family;
 
-    private const string DraftSettersRecordPath = @"evidence\r-q61-ready-gate\dao-draft-setters-after-attach-txn-accdb\r-q61-ready-gate.dao-draft-setters-after-attach-txn-accdb.0ce50534c5.a1.json";
-    private const string EditPubRecordPath = @"evidence\r-q61-ready-gate\edit-publication-and-ado-txn-edges-accdb\r-q61-ready-gate.edit-publication-and-ado-txn-edges-accdb.478e34a475.a1.json";
+    private const string DraftSettersRecordPath = "evidence/r-q61-ready-gate/dao-draft-setters-after-attach-txn-accdb/r-q61-ready-gate.dao-draft-setters-after-attach-txn-accdb.0ce50534c5.a1.json";
+    private const string EditPubRecordPath = "evidence/r-q61-ready-gate/edit-publication-and-ado-txn-edges-accdb/r-q61-ready-gate.edit-publication-and-ado-txn-edges-accdb.478e34a475.a1.json";
 
     private const string DraftBeforeSha = "ea467b4c6d6472bc6819b0ddbe535612db76cc9d6bf2bf581d08f149c3765df8";
     private const string DraftAfterSetupSha = "4b49735dc0cbc65fbfaae3ce5944ca67ed64e99f03df4e935c9b9f004eed2ece";

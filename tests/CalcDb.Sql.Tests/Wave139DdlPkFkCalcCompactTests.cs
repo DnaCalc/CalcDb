@@ -40,7 +40,7 @@ public sealed class Wave139DdlPkFkCalcCompactTests
         // 6 kept image reads: [0] before-ddl, [1] after-tshortpk, [2] after-tsmallintpk, [3] after-t3pk,
         // [4] after-tnotnullnums, [5] after-verify.
         byte[][] snapshots = LoadImageReads(
-            @"evidence\r-q82-ready-gate\ddl-short-pk-3col-pk-and-notnull-double-accdb\r-q82-ready-gate.ddl-short-pk-3col-pk-and-notnull-double-accdb.1eef0c664e.a1.json");
+            "evidence/r-q82-ready-gate/ddl-short-pk-3col-pk-and-notnull-double-accdb/r-q82-ready-gate.ddl-short-pk-3col-pk-and-notnull-double-accdb.1eef0c664e.a1.json");
         Assert.Equal(6, snapshots.Length);
 
         byte[] img = snapshots[0];
@@ -98,7 +98,7 @@ public sealed class Wave139DdlPkFkCalcCompactTests
         // evidence/r-q81-ready-gate/alter-table-add-fk-text-column-accdb (032a4b69bb.a1):
         // 4 kept image reads: [0] before-alter-1, [1] after-alter-fxrates, [2] after-alter-fxtrades, [3] after-all.
         byte[][] snapshots = LoadImageReads(
-            @"evidence\r-q81-ready-gate\alter-table-add-fk-text-column-accdb\r-q81-ready-gate.alter-table-add-fk-text-column-accdb.032a4b69bb.a1.json");
+            "evidence/r-q81-ready-gate/alter-table-add-fk-text-column-accdb/r-q81-ready-gate.alter-table-add-fk-text-column-accdb.032a4b69bb.a1.json");
         Assert.Equal(4, snapshots.Length);
 
         ulong created = ReadCreationDateBits(snapshots[0]);
@@ -178,7 +178,7 @@ public sealed class Wave139DdlPkFkCalcCompactTests
         // evidence/r-q83-ready-gate/alter-table-add-fk-with-secondary-index-accdb (e0bf968b4d.a1):
         // 4 kept image reads: [0] before-add-fk, [1] after-add-fk-main, [2] after-add-fk-main2, [3] after-verify.
         byte[][] snapshots = LoadImageReads(
-            @"evidence\r-q83-ready-gate\alter-table-add-fk-with-secondary-index-accdb\r-q83-ready-gate.alter-table-add-fk-with-secondary-index-accdb.e0bf968b4d.a1.json");
+            "evidence/r-q83-ready-gate/alter-table-add-fk-with-secondary-index-accdb/r-q83-ready-gate.alter-table-add-fk-with-secondary-index-accdb.e0bf968b4d.a1.json");
         Assert.Equal(4, snapshots.Length);
 
         ulong created = ReadCreationDateBits(snapshots[0]);

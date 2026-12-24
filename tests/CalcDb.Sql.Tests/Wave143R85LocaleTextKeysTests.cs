@@ -21,7 +21,7 @@ public sealed class Wave143R85LocaleTextKeysTests
     private static readonly FormatDescriptor D = FormatDescriptor.Jet4Family;
 
     private const string R85LocaleRelPath =
-        @"evidence\r-q85-ready-gate\locale-text-keys-french-spanish-danish-czech-accdb\r-q85-ready-gate.locale-text-keys-french-spanish-danish-czech-accdb.8f142b2930.a1.json";
+        "evidence/r-q85-ready-gate/locale-text-keys-french-spanish-danish-czech-accdb/r-q85-ready-gate.locale-text-keys-french-spanish-danish-czech-accdb.8f142b2930.a1.json";
 
     [Theory]
     [InlineData(

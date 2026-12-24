@@ -12,7 +12,7 @@ namespace CalcDb.Isam.Tests;
 public sealed class Wave45R63SortCollationTests(ITestOutputHelper output)
 {
     private const string RecordPath =
-        @"evidence\r-q63-ready-gate\sort-non-general-collation-keys-accdb\r-q63-ready-gate.sort-non-general-collation-keys-accdb.0185fad55b.a1.json";
+        "evidence/r-q63-ready-gate/sort-non-general-collation-keys-accdb/r-q63-ready-gate.sort-non-general-collation-keys-accdb.0185fad55b.a1.json";
 
     private const string SrcSha = "90443117a4b5f8f482eb3d4ecde045a2a0e0f067d0a6e17180979d79f958e3a3";
     private const string DeSha = "920e7e6e58a305e5c4ddc3247dc2d9db4be8ce0522b44caa67653f3dbbb61b34";

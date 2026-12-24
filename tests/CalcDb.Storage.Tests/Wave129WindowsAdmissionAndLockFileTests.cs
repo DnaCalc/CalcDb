@@ -43,7 +43,7 @@ public sealed class Wave129WindowsAdmissionAndLockFileTests : IDisposable
         return path;
     }
 
-    [Theory]
+    [WindowsOnlyTheory]
     // Holder = Exclusive (R|W, share=0): refuses every second mode
     [InlineData(Admission.Exclusive, Admission.Exclusive, false)]
     [InlineData(Admission.Exclusive, Admission.ReaderOnly, false)]
@@ -90,7 +90,7 @@ public sealed class Wave129WindowsAdmissionAndLockFileTests : IDisposable
         }
     }
 
-    [Fact]
+    [WindowsOnlyFact]
     public void ReadOnly_file_admits_ReaderOnly_and_SharedReadOnly_and_denies_write_admissions_with_Win32_5()
     {
         string path = CreateSampleFile("readonly.accdb");
@@ -118,7 +118,7 @@ public sealed class Wave129WindowsAdmissionAndLockFileTests : IDisposable
         }
     }
 
-    [Fact]
+    [WindowsOnlyFact]
     public void TryReadActiveSharedHolder_reads_active_slot_and_ignores_stale_unheld_lockfile()
     {
         string dbPath = CreateSampleFile("holder.accdb");
@@ -141,7 +141,7 @@ public sealed class Wave129WindowsAdmissionAndLockFileTests : IDisposable
         Assert.False(LockFile.TryReadActiveSharedHolder(dbPath, out _, out _));
     }
 
-    [Fact]
+    [WindowsOnlyFact]
     public void TryDeleteOrphaned_deletes_unheld_lockfile_and_preserves_live_or_readonly_lockfile()
     {
         // 1. Orphaned ACCDB .laccdb and MDB .ldb -> deleted.

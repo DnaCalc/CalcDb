@@ -27,7 +27,7 @@ namespace CalcDb.Isam.Tests;
 public sealed class Wave141MultiPageTableDefCompactAndAlterTests
 {
     private const string RecordRelPath =
-        @"evidence\r-q84-ready-gate\compact-and-alter-multipage-tabledef-accdb\r-q84-ready-gate.compact-and-alter-multipage-tabledef-accdb.8615c973d3.a1.json";
+        "evidence/r-q84-ready-gate/compact-and-alter-multipage-tabledef-accdb/r-q84-ready-gate.compact-and-alter-multipage-tabledef-accdb.8615c973d3.a1.json";
 
     private static readonly FormatDescriptor D = FormatDescriptor.Jet4Family;
     private const ulong FixedDateBits = 0x40E699A000000000UL;

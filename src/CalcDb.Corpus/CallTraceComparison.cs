@@ -2533,12 +2533,12 @@ public static partial class CallTraceComparison
         IReadOnlyList<string> loaded = candidate.Events.OfType<ModulesEvent>().Where(m => !m.Deliberate).SelectMany(m => m.ModulePaths).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         foreach (string engine in NativeEngineModules)
         {
-            if (loaded.FirstOrDefault(p => Path.GetFileName(p).Equals(engine, StringComparison.OrdinalIgnoreCase)) is { } path)
+            if (loaded.FirstOrDefault(p => ModuleFileName(p).Equals(engine, StringComparison.OrdinalIgnoreCase)) is { } path)
             {
                 yield return new Difference("modules", "no native engine module", path, "provenance");
             }
         }
-        if (!loaded.Any(p => Path.GetFileName(p).Equals(candidateModule, StringComparison.OrdinalIgnoreCase)))
+        if (!loaded.Any(p => ModuleFileName(p).Equals(candidateModule, StringComparison.OrdinalIgnoreCase)))
         {
             yield return new Difference("modules", candidateModule + " loaded", "not loaded", "provenance");
         }
@@ -2563,8 +2563,15 @@ public static partial class CallTraceComparison
 
     private static IEnumerable<string> EngineModules(Capture capture) =>
         capture.Events.OfType<ModulesEvent>().Where(m => !m.Deliberate).SelectMany(m => m.ModulePaths)
-            .Where(p => NativeEngineModules.Contains(Path.GetFileName(p), StringComparer.OrdinalIgnoreCase))
+            .Where(p => NativeEngineModules.Contains(ModuleFileName(p), StringComparer.OrdinalIgnoreCase))
             .Select(p => p.ToUpperInvariant()).Distinct().Order(StringComparer.Ordinal);
+
+    /// <summary>Extracts the trailing file name from either Windows (<c>\</c>) or POSIX (<c>/</c>) module paths.</summary>
+    private static string ModuleFileName(string path)
+    {
+        int slash = path.LastIndexOfAny(['\\', '/']);
+        return slash >= 0 ? path[(slash + 1)..] : path;
+    }
 
     private static string KindOf(CaptureEvent e) => e switch
     {

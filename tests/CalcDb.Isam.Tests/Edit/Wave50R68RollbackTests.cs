@@ -21,7 +21,7 @@ public sealed class Wave50R68RollbackTests
     private static readonly FormatDescriptor D = FormatDescriptor.Jet4Family;
 
     private const string R68AdoxRelPath =
-        @"evidence\r-q68-ready-gate\adox-autogenerate-and-ado-ddl-guid-accdb\r-q68-ready-gate.adox-autogenerate-and-ado-ddl-guid-accdb.4081d67d77.a1.json";
+        "evidence/r-q68-ready-gate/adox-autogenerate-and-ado-ddl-guid-accdb/r-q68-ready-gate.adox-autogenerate-and-ado-ddl-guid-accdb.4081d67d77.a1.json";
 
     private sealed class MemoryTarget(IPositionedFile file) : IPublicationTarget
     {

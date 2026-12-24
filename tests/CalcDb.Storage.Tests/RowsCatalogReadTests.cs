@@ -27,7 +27,7 @@ public sealed class RowsCatalogReadTests
         throw new InvalidOperationException("Repository root not found.");
     }
 
-    [Fact]
+    [WindowsOnlyFact]
     public void The_catalog_and_T1_read_through_the_native_adapter()
     {
         string copy = Path.Combine(Path.GetTempPath(), $"calcdb-w04rcr-{Guid.NewGuid():N}.accdb");

@@ -59,7 +59,7 @@ public sealed class NewDatabaseSynthesizerTests
             $"Found {diffCount} byte diffs against {expectedSha[..8]}; first at page {firstDiff / D.PageSize} offset 0x{firstDiff % D.PageSize:X4} (expected 0x{expected[Math.Max(0, firstDiff)]:X2}, actual 0x{actual[Math.Max(0, firstDiff)]:X2}).");
     }
 
-    [Fact]
+    [WindowsOnlyFact]
     public void SynthesizeImage_with_fresh_timestamp_passes_Inspector_and_CatalogBootstrap()
     {
         var request = NewDatabaseRequest.AccdbGeneral(new DateTime(2027, 3, 15, 14, 30, 45, 500, DateTimeKind.Unspecified));

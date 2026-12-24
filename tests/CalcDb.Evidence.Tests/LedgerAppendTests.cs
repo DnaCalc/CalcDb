@@ -132,7 +132,7 @@ public sealed class LedgerAppendTests : IDisposable
         Assert.Equal("after-lock", entries[1].Payload);
     }
 
-    [Fact]
+    [WindowsOnlyFact]
     public void PersistentSharingViolationThrowsNamedFailureAfterRetries()
     {
         Directory.CreateDirectory(_root);
@@ -140,6 +140,23 @@ public sealed class LedgerAppendTests : IDisposable
         File.WriteAllText(ledger, "");
 
         using var lockStream = new FileStream(ledger, FileMode.Open, FileAccess.Read, FileShare.Read);
+        IOException ex = Assert.Throws<IOException>(() =>
+            EvidenceJson.AppendLineText(ledger, "{\"ok\":true}", maxAttempts: 3, retryDelayMs: 10));
+
+        Assert.Contains(Path.GetFullPath(ledger), ex.Message, StringComparison.Ordinal);
+        Assert.Contains("3 attempts", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("sharing violation", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.NotNull(ex.InnerException);
+    }
+
+    [Fact]
+    public void PersistentOpenFailureThrowsNamedFailureAfterRetries()
+    {
+        // Opening a directory path for append fails deterministically with UnauthorizedAccessException/IOException
+        // on both Windows and POSIX (even as root), exercising retry exhaustion portably.
+        string ledger = Path.Combine(_root, "comparisons.jsonl");
+        Directory.CreateDirectory(ledger);
+
         IOException ex = Assert.Throws<IOException>(() =>
             EvidenceJson.AppendLineText(ledger, "{\"ok\":true}", maxAttempts: 3, retryDelayMs: 10));
 

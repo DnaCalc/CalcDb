@@ -19,7 +19,7 @@ public sealed class Wave166R95BTreeAndAllocTests(ITestOutputHelper output)
     private static readonly FormatDescriptor D = FormatDescriptor.Jet4Family;
 
     private const string RecordRelPath =
-        @"evidence\r-q95-ready-gate\btree-split-inner-and-interior-free-allocator-accdb\r-q95-ready-gate.btree-split-inner-and-interior-free-allocator-accdb.9e5d6c7653.a1.json";
+        "evidence/r-q95-ready-gate/btree-split-inner-and-interior-free-allocator-accdb/r-q95-ready-gate.btree-split-inner-and-interior-free-allocator-accdb.9e5d6c7653.a1.json";
 
     private static byte[] ReadHandle(string handleName)
     {

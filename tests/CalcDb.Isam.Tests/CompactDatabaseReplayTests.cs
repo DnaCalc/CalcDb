@@ -21,12 +21,12 @@ public sealed class CompactDatabaseReplayTests
     private static readonly FormatDescriptor D = FormatDescriptor.Jet4Family;
 
     [Theory]
-    [InlineData(@"evidence\r-q51-codecs-props-compact\locale-create-spanish-accdb\r-q51-codecs-props-compact.locale-create-spanish-accdb.0e5a92f09c.a1.json", FileFormat.Ace2007, 1034)]
-    [InlineData(@"evidence\r-q51-codecs-props-compact\locale-create-spanish-mdb\r-q51-codecs-props-compact.locale-create-spanish-mdb.da2c71e6be.a1.json", FileFormat.Jet4, 1034)]
-    [InlineData(@"evidence\r-q53-conv-abspos-subq-loc\createdb-swedish-041d-accdb\r-q53-conv-abspos-subq-loc.createdb-swedish-041d-accdb.c4042814fb.a1.json", FileFormat.Ace2007, 1053)]
-    [InlineData(@"evidence\r-q53-conv-abspos-subq-loc\createdb-swedish-041d-mdb\r-q53-conv-abspos-subq-loc.createdb-swedish-041d-mdb.e9412db7ec.a1.json", FileFormat.Jet4, 1053)]
-    [InlineData(@"evidence\r-q53-conv-abspos-subq-loc\createdb-german-0407-accdb\r-q53-conv-abspos-subq-loc.createdb-german-0407-accdb.0cfcc5f2d1.a1.json", FileFormat.Ace2007, 1031)]
-    [InlineData(@"evidence\r-q53-conv-abspos-subq-loc\createdb-german-0407-mdb\r-q53-conv-abspos-subq-loc.createdb-german-0407-mdb.981225c13e.a1.json", FileFormat.Jet4, 1031)]
+    [InlineData("evidence/r-q51-codecs-props-compact/locale-create-spanish-accdb/r-q51-codecs-props-compact.locale-create-spanish-accdb.0e5a92f09c.a1.json", FileFormat.Ace2007, 1034)]
+    [InlineData("evidence/r-q51-codecs-props-compact/locale-create-spanish-mdb/r-q51-codecs-props-compact.locale-create-spanish-mdb.da2c71e6be.a1.json", FileFormat.Jet4, 1034)]
+    [InlineData("evidence/r-q53-conv-abspos-subq-loc/createdb-swedish-041d-accdb/r-q53-conv-abspos-subq-loc.createdb-swedish-041d-accdb.c4042814fb.a1.json", FileFormat.Ace2007, 1053)]
+    [InlineData("evidence/r-q53-conv-abspos-subq-loc/createdb-swedish-041d-mdb/r-q53-conv-abspos-subq-loc.createdb-swedish-041d-mdb.e9412db7ec.a1.json", FileFormat.Jet4, 1053)]
+    [InlineData("evidence/r-q53-conv-abspos-subq-loc/createdb-german-0407-accdb/r-q53-conv-abspos-subq-loc.createdb-german-0407-accdb.0cfcc5f2d1.a1.json", FileFormat.Ace2007, 1031)]
+    [InlineData("evidence/r-q53-conv-abspos-subq-loc/createdb-german-0407-mdb/r-q53-conv-abspos-subq-loc.createdb-german-0407-mdb.981225c13e.a1.json", FileFormat.Jet4, 1031)]
     public void SynthesizeImage_matches_recorded_non_General_locale_empty_images_byte_for_byte(
         string relativeRecordPath,
         FileFormat format,
@@ -61,12 +61,12 @@ public sealed class CompactDatabaseReplayTests
     }
 
     [Theory]
-    [InlineData(@"evidence\r-q51-codecs-props-compact\compact-accdb-to-accdb\r-q51-codecs-props-compact.compact-accdb-to-accdb.e0ced080d5.a1.json", FileFormat.Ace2007, 0)]
-    [InlineData(@"evidence\r-q51-codecs-props-compact\compact-mdb-to-mdb\r-q51-codecs-props-compact.compact-mdb-to-mdb.b1cd2a5641.a1.json", FileFormat.Jet4, 0)]
-    [InlineData(@"evidence\r-q51-codecs-props-compact\compact-accdb-to-mdb\r-q51-codecs-props-compact.compact-accdb-to-mdb.7822643fec.a1.json", FileFormat.Jet4, 0)]
-    [InlineData(@"evidence\r-q51-codecs-props-compact\compact-mdb-to-accdb\r-q51-codecs-props-compact.compact-mdb-to-accdb.6528b83b97.a1.json", FileFormat.Ace2007, 0)]
-    [InlineData(@"evidence\r-q51-codecs-props-compact\compact-dstlocale-spanish-accdb\r-q51-codecs-props-compact.compact-dstlocale-spanish-accdb.34e09a2a2e.a1.json", FileFormat.Ace2007, 1034)]
-    [InlineData(@"evidence\r-q51-codecs-props-compact\compact-dstlocale-spanish-mdb\r-q51-codecs-props-compact.compact-dstlocale-spanish-mdb.7780c917e5.a1.json", FileFormat.Jet4, 1034)]
+    [InlineData("evidence/r-q51-codecs-props-compact/compact-accdb-to-accdb/r-q51-codecs-props-compact.compact-accdb-to-accdb.e0ced080d5.a1.json", FileFormat.Ace2007, 0)]
+    [InlineData("evidence/r-q51-codecs-props-compact/compact-mdb-to-mdb/r-q51-codecs-props-compact.compact-mdb-to-mdb.b1cd2a5641.a1.json", FileFormat.Jet4, 0)]
+    [InlineData("evidence/r-q51-codecs-props-compact/compact-accdb-to-mdb/r-q51-codecs-props-compact.compact-accdb-to-mdb.7822643fec.a1.json", FileFormat.Jet4, 0)]
+    [InlineData("evidence/r-q51-codecs-props-compact/compact-mdb-to-accdb/r-q51-codecs-props-compact.compact-mdb-to-accdb.6528b83b97.a1.json", FileFormat.Ace2007, 0)]
+    [InlineData("evidence/r-q51-codecs-props-compact/compact-dstlocale-spanish-accdb/r-q51-codecs-props-compact.compact-dstlocale-spanish-accdb.34e09a2a2e.a1.json", FileFormat.Ace2007, 1034)]
+    [InlineData("evidence/r-q51-codecs-props-compact/compact-dstlocale-spanish-mdb/r-q51-codecs-props-compact.compact-dstlocale-spanish-mdb.7780c917e5.a1.json", FileFormat.Jet4, 1034)]
     public void Compact_matches_r_q51_kept_ACE_compacted_images_byte_for_byte(
         string relativeRecordPath,
         FileFormat targetFormat,
@@ -314,7 +314,7 @@ public sealed class CompactDatabaseReplayTests
     {
         string path = Path.Combine(
             RepoRoot(),
-            @"evidence\r-q61-ready-gate\compact-locales-and-sortorder-accdb-mdb\r-q61-ready-gate.compact-locales-and-sortorder-accdb-mdb.384812b39c.a1.json");
+            "evidence/r-q61-ready-gate/compact-locales-and-sortorder-accdb-mdb/r-q61-ready-gate.compact-locales-and-sortorder-accdb-mdb.384812b39c.a1.json");
         EvidenceRecord record = EvidenceJson.Read<EvidenceRecord>(path);
         var map = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
         foreach (HandleEvent e in record.Capture!.Events.OfType<HandleEvent>())

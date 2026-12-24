@@ -27,13 +27,13 @@ public sealed class Wave66R73SqlTests
     private static readonly FormatDescriptor D = FormatDescriptor.Jet4Family;
 
     private const string R73Q2RelPath =
-        @"evidence\r-q73-lab-ready-gate\textkeys-general-modifier-prolonged-and-polish-accdb-mdb\r-q73-q2.a1.json";
+        "evidence/r-q73-lab-ready-gate/textkeys-general-modifier-prolonged-and-polish-accdb-mdb/r-q73-q2.a1.json";
 
     private const string R73Q1bRelPath =
-        @"evidence\r-q73-lab-ready-gate\create-table-notnull-pk-lvprop-spill-accdb-mdb\r-q73-q1b.a1.json";
+        "evidence/r-q73-lab-ready-gate/create-table-notnull-pk-lvprop-spill-accdb-mdb/r-q73-q1b.a1.json";
 
     private const string R73Q4RelPath =
-        @"evidence\r-q73-lab-ready-gate\drop-table-after-drop-index-and-complex-drop-accdb\r-q73-q4.a1.json";
+        "evidence/r-q73-lab-ready-gate/drop-table-after-drop-index-and-complex-drop-accdb/r-q73-q4.a1.json";
 
     [Fact]
     public void R_q73_q2_polish_table_index_order_by_and_seek_match_ace16()

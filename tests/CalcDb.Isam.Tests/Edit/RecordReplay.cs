@@ -201,7 +201,7 @@ internal sealed unsafe partial class RecordReplay(string record) : IDisposable, 
         {
             if (f.Sha256 is { } sha && (f.RelativePath.EndsWith(".accdb", StringComparison.OrdinalIgnoreCase) || f.RelativePath.EndsWith(".mdb", StringComparison.OrdinalIgnoreCase)))
             {
-                string name = Path.GetFileName(f.RelativePath);
+                string name = FileNameOf(f.RelativePath);
                 _fileHashes[name] = sha;
                 _firstFile ??= name;
             }
@@ -374,13 +374,19 @@ internal sealed unsafe partial class RecordReplay(string record) : IDisposable, 
         }
     }
 
+    private static string FileNameOf(string path)
+    {
+        int slash = path.LastIndexOfAny(['\\', '/']);
+        return slash >= 0 ? path[(slash + 1)..] : path;
+    }
+
     private void OpenDatabase(InvokeEvent e, string bind, string where)
     {
         if (e.ExcepInfo is not null)
         {
             return;
         }
-        string? name = e.Args.Count > 0 && e.Args[0].Text is { } path ? Path.GetFileName(path) : _firstFile;
+        string? name = e.Args.Count > 0 && e.Args[0].Text is { } path ? FileNameOf(path) : _firstFile;
         if (name is null || !_fileHashes.ContainsKey(name))
         {
             StopRecord(where, "a database whose file the record does not list");

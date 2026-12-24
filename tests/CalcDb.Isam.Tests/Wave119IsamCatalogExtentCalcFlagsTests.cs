@@ -931,20 +931,20 @@ public sealed class Wave119IsamCatalogExtentCalcFlagsTests
         }
 
         // 2. Verify kept-page transitions in r-q63, r-q65, and r-q68 (including pgh1 -> pgh2 clearing 0x00040000 -> 0).
-        string r63 = @"evidence\r-q63-ready-gate\complex-fields-and-column-history-accdb\r-q63-ready-gate.complex-fields-and-column-history-accdb.a1.json";
+        string r63 = "evidence/r-q63-ready-gate/complex-fields-and-column-history-accdb/r-q63-ready-gate.complex-fields-and-column-history-accdb.a1.json";
         Assert.Equal(0x00000000, GetEntry(ReadKeptHandle(r63, "pg1"), "T").Flags);
         Assert.Equal(0x00040000, GetEntry(ReadKeptHandle(r63, "pg2"), "T").Flags);
         Assert.Equal(0x00040000, GetEntry(ReadKeptHandle(r63, "pg3"), "T").Flags);
         Assert.Equal(0x00040000, GetEntry(ReadKeptHandle(r63, "pg4"), "T").Flags);
 
-        string r65 = @"evidence\r-q65-ready-gate\complex-fields-bookmark-and-appendonly-edges-accdb\r-q65-ready-gate.complex-fields-bookmark-and-appendonly-edges-accdb.18c6720253.a1.json";
+        string r65 = "evidence/r-q65-ready-gate/complex-fields-bookmark-and-appendonly-edges-accdb/r-q65-ready-gate.complex-fields-bookmark-and-appendonly-edges-accdb.18c6720253.a1.json";
         Assert.Equal(0x00000000, GetEntry(ReadKeptHandle(r65, "pgc0"), "T").Flags);
         Assert.Equal(0x00040000, GetEntry(ReadKeptHandle(r65, "pgc1"), "T").Flags);
         Assert.Equal(0x00000000, GetEntry(ReadKeptHandle(r65, "pgh0"), "H").Flags);
         Assert.Equal(0x00040000, GetEntry(ReadKeptHandle(r65, "pgh1"), "H").Flags);
         Assert.Equal(0x00000000, GetEntry(ReadKeptHandle(r65, "pgh2"), "H").Flags);
 
-        string r68 = @"evidence\r-q68-ready-gate\edit-pub-and-cx-history-persist-accdb\r-q68-ready-gate.edit-pub-and-cx-history-persist-accdb.50cf0fcf65.a1.json";
+        string r68 = "evidence/r-q68-ready-gate/edit-pub-and-cx-history-persist-accdb/r-q68-ready-gate.edit-pub-and-cx-history-persist-accdb.50cf0fcf65.a1.json";
         Assert.Equal(0x00000000, GetEntry(ReadKeptHandle(r68, "pgcx0"), "T").Flags);
         Assert.Equal(0x00040000, GetEntry(ReadKeptHandle(r68, "pgcx1"), "T").Flags);
         Assert.Equal(0x00000000, GetEntry(ReadKeptHandle(r68, "pgh0"), "H").Flags);

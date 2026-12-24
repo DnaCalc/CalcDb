@@ -386,7 +386,11 @@ public sealed class BrokerTests : IDisposable
         using OracleBroker broker = Broker(qualified: new HashSet<string> { "test" });
         using var endpoint = new BrokerEndpoint(broker, pipe);
         endpoint.Start();
-        Assert.Throws<IOException>(() => new BrokerEndpoint(broker, pipe).Start());
+        // PipeOptions.FirstPipeInstance is Windows-only (BrokerEndpoint.Create); only Windows enforces single-instance pipe creation.
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Throws<IOException>(() => new BrokerEndpoint(broker, pipe).Start());
+        }
         using BrokerClient client = BrokerClient.Connect(pipe, TimeSpan.FromSeconds(10), "test");
         Assert.Equal(Environment.ProcessId, client.BrokerProcessId);
         WaitFor(() => client.Status(Wait).State == "OK", "the worker");

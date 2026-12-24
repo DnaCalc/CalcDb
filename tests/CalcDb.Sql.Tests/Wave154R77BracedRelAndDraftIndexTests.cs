@@ -31,10 +31,10 @@ public sealed class Wave154R77BracedRelAndDraftIndexTests
     private static readonly FormatDescriptor D = FormatDescriptor.Jet4Family;
 
     private const string R77RelationsRelPath =
-        @"evidence\r-q77-lab-ready-gate\adox-columns-order-ado-find-skip-and-relations-order\r-q77-lab-ready-gate.adox-columns-order-ado-find-skip-and-relations-order.5b8e327f08.a1.json";
+        "evidence/r-q77-lab-ready-gate/adox-columns-order-ado-find-skip-and-relations-order/r-q77-lab-ready-gate.adox-columns-order-ado-find-skip-and-relations-order.5b8e327f08.a1.json";
 
     private const string R77DraftIndexRelPath =
-        @"evidence\r-q77-lab-ready-gate\querydef-action-params-tabledefs-append-and-ansi92-ddl\r-q77-lab-ready-gate.querydef-action-params-tabledefs-append-and-ansi92-ddl.d131660665.a1.json";
+        "evidence/r-q77-lab-ready-gate/querydef-action-params-tabledefs-append-and-ansi92-ddl/r-q77-lab-ready-gate.querydef-action-params-tabledefs-append-and-ansi92-ddl.d131660665.a1.json";
 
     private const string BracedGuidRel = "{11111111-1111-1111-1111-111111111111}";
     private const ulong FixedTs = 0x40E6A2B93C4A6224UL;

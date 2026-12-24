@@ -18,7 +18,7 @@ namespace CalcDb.Isam.Tests;
 public sealed class Wave45R63PercentPositionTests
 {
     private const string RecordPath =
-        @"evidence\r-q63-ready-gate\percent-position-table-and-index-accdb-mdb\r-q63-ready-gate.percent-position-table-and-index-accdb-mdb.57a61528a5.a1.json";
+        "evidence/r-q63-ready-gate/percent-position-table-and-index-accdb-mdb/r-q63-ready-gate.percent-position-table-and-index-accdb-mdb.57a61528a5.a1.json";
 
     private const string Pga1Sha = "bd80cf13c8a25bbcbb4e5535f7f951c0b979b622ae5d68087c08723b4db0ffa1";
     private const string Pgm1Sha = "c9bdab0a6b8ac296fc46fe2119c8560b2d8447f936c4f10a66a65ba3e5f9d67b";
