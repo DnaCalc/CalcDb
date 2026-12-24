@@ -686,7 +686,8 @@ internal sealed class AdoOpenSession : ISqlSessionHost
     /// Refresh clean cached pages modified on disk by another session when depth-0 <c>Jet OLEDB:Page Timeout</c>
     /// (5000 ms) has elapsed (<c>evidence/r-q-ado-misc/cursor-external-visibility</c> <c>2f25fa0c3d.a1</c> calls 68-104, 128-164;
     /// stays stale within the window per <c>evidence/r-oledb-odbc/update-others-visible</c> <c>dd3de677e8.a1</c>).
-    /// Skipped inside an explicit transaction (<c>Transactions.Depth &gt; 0</c>) and on exclusive sessions.
+    /// Format-agnostic across ACCDB and Jet 4 MDB matching DAO <c>Database.RefreshIfPageTimeoutExpired()</c>;
+    /// skipped inside an explicit transaction (<c>Transactions.Depth &gt; 0</c>) and on exclusive sessions.
     /// </summary>
     public string? RefreshIfPageTimeoutExpired() =>
         Transactions.Depth == 0 && _shared.Core.IsPageTimeoutExpired(DefaultPageTimeoutMs)

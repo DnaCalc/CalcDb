@@ -202,6 +202,14 @@ public sealed class Wave182ComAdoCursorExternalVisibilityTests : ComManagedTestB
         Ok(Method(s, "Requery"));
         Assert.Equal(888, ReadFieldInt32(s, "L"));
 
+        // 6. Third external write while k is already positioned on row 0 (with cached _fetchedRawRow):
+        // standalone k.MoveFirst() after >= 5000 ms (no preceding Requery) refreshes ca and invalidates _fetchedRawRow.
+        Assert.Equal(777, ReadFieldInt32(k, "L"));
+        Ok(Method(cb, "Execute", "UPDATE K SET L = 999 WHERE ID = 1", null, 129));
+        ca.OpenSession!.Core.AdvanceDiskRefreshClockForTest(6000);
+        Ok(Method(k, "MoveFirst"));
+        Assert.Equal(999, ReadFieldInt32(k, "L"));
+
         Ok(Method(emptyK, "Close"));
         Ok(Method(k, "Close"));
         Ok(Method(s, "Close"));
