@@ -225,8 +225,12 @@ public sealed class Wave116CrossSessionRefreshTests : ComManagedTestBase
                 // Part 1: RefreshExternallyModifiedPages re-queues SkippedActiveLoadPages
                 // ---------------------------------------------------------
                 readerGate!.BlockPage = pageA;
-                Task<PinResult> blockedLoad = Task.Run(() => reader.Cache.Pin(pageA));
-                Assert.True(readerGate.LoadStarted.Wait(TimeSpan.FromSeconds(5)));
+                Task<PinResult> blockedLoad = Task.Factory.StartNew(
+                    () => reader.Cache.Pin(pageA),
+                    CancellationToken.None,
+                    TaskCreationOptions.LongRunning,
+                    TaskScheduler.Default);
+                Assert.True(readerGate.LoadStarted.Wait(TimeSpan.FromSeconds(30)));
 
                 // Peer session writes pageA to disk while reader has an active load on pageA.
                 coord.RecordDiskWrite(writer, [pageA], writer.PageCount);
@@ -239,7 +243,7 @@ public sealed class Wave116CrossSessionRefreshTests : ComManagedTestBase
 
                 // Unblock the active load so pageA settles in reader's cache with old bytes.
                 readerGate.AllowFinish.Set();
-                using (PagePin stalePin = (await blockedLoad.WaitAsync(TimeSpan.FromSeconds(5))).Pin!)
+                using (PagePin stalePin = (await blockedLoad.WaitAsync(TimeSpan.FromSeconds(30))).Pin!)
                 {
                     Assert.NotNull(stalePin);
                 }
@@ -270,8 +274,12 @@ public sealed class Wave116CrossSessionRefreshTests : ComManagedTestBase
                 readerGate.AllowFinish.Reset();
                 readerGate.BlockPage = pageB;
 
-                Task<PinResult> blockedConflictLoad = Task.Run(() => reader.Cache.Pin(pageB));
-                Assert.True(readerGate.LoadStarted.Wait(TimeSpan.FromSeconds(5)));
+                Task<PinResult> blockedConflictLoad = Task.Factory.StartNew(
+                    () => reader.Cache.Pin(pageB),
+                    CancellationToken.None,
+                    TaskCreationOptions.LongRunning,
+                    TaskScheduler.Default);
+                Assert.True(readerGate.LoadStarted.Wait(TimeSpan.FromSeconds(30)));
 
                 // Conflicting writer commits pageB while reader has an active load on pageB.
                 coord.RecordDiskWrite(writer, [pageB], writer.PageCount, writerLocker);
@@ -282,7 +290,7 @@ public sealed class Wave116CrossSessionRefreshTests : ComManagedTestBase
                 Assert.True(coord.HasPendingExternalPages(reader, [pageB]));
 
                 readerGate.AllowFinish.Set();
-                using (PagePin stalePinB = (await blockedConflictLoad.WaitAsync(TimeSpan.FromSeconds(5))).Pin!)
+                using (PagePin stalePinB = (await blockedConflictLoad.WaitAsync(TimeSpan.FromSeconds(30))).Pin!)
                 {
                     Assert.NotNull(stalePinB);
                 }
@@ -397,7 +405,7 @@ public sealed class Wave116CrossSessionRefreshTests : ComManagedTestBase
             if (BlockPage == image.Page.PageNumber)
             {
                 LoadStarted.Set();
-                AllowFinish.Wait(TimeSpan.FromSeconds(10), CancellationToken.None);
+                AllowFinish.Wait(TimeSpan.FromSeconds(30), CancellationToken.None);
             }
             if (UseOverride)
             {
