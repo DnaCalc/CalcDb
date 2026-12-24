@@ -404,23 +404,36 @@ public sealed class Wave178CatalogOledbCheckAndTxnDdlTests
     }
 
     // =========================================================================
-    // 3. Targets 2 & 4 boundary confirmations (unrecorded bytes stay refused without guessing)
+    // 3. Targets 2 & 4 r-q98 admissions and remaining boundary refusals
     // =========================================================================
 
     [Fact]
-    public void Depth1_sql_create_index_on_parent_table_with_parent_rel_index_stays_refused_without_unrecorded_rollback_bytes()
+    public void Depth1_sql_create_index_on_parent_table_with_parent_rel_index_succeeds_while_depth0_stays_refused()
     {
+        // Wave 180 (evidence/r-q98-ready-gate/ddl-txn-addcol-createindex-parent-table-rollback-commit-accdb-mdb b5b92e02aa.a1):
+        // depth-1 shared SQL ADD COLUMN Z LONG + CREATE INDEX IX_V ON T (V) + Rollback on parent table T carrying .r*
+        // is now admitted; depth-0 SQL CREATE INDEX on parent .r* stays refused by name.
         using var db = new WritableSqlFixture(RTxn1bMainAccdbSha, exclusive: false);
+        ActionOutcome depth0 = ActionExecutor.Execute("CREATE INDEX IX_V ON T (V)", db, DbFailOnError, source: ActionErrorSource.Database);
+        Assert.False(depth0.Succeeded);
+        Assert.Contains("DDL-SWEEP-2", depth0.Failure?.Message ?? "", StringComparison.Ordinal);
+
         Assert.Null(db.Workspace.BeginTrans());
         ExecOk(db, "ALTER TABLE T ADD COLUMN Z LONG", ActionErrorSource.Database);
-        ActionOutcome res = ActionExecutor.Execute("CREATE INDEX IX_V ON T (V)", db, DbFailOnError, source: ActionErrorSource.Database);
-        Assert.False(res.Succeeded);
-        Assert.Contains("DDL-SWEEP-2", res.Failure?.Message ?? "", StringComparison.Ordinal);
+        ExecOk(db, "CREATE INDEX IX_V ON T (V)", ActionErrorSource.Database);
+        Assert.True(db.Workspace.Rollback().Succeeded);
+        db.OnSchemaPublished(db.PageCount);
+        Assert.Equal(MutationOpen.None, db.Workspace.PublishCloseCommit(db.Cache).Open);
+        Assert.Empty(Inspector.Inspect(db.Image.Snapshot(), D).Problems);
+        Assert.DoesNotContain(db.Table("T")!.Columns, c => c.Name == "Z");
+        Assert.DoesNotContain(db.Table("T")!.LogicalIndexes, ix => ix.Name == "IX_V");
     }
 
     [Fact]
-    public void Exclusive_dao_relations_append_3368_stays_refused_without_unrecorded_rollback_guess()
+    public void Exclusive_dao_relations_append_3368_succeeds_while_depth1_3368_stays_refused()
     {
+        // Wave 180 (evidence/r-q98-ready-gate/excl-dao-relations-append-3368-rollback-kept-pages-accdb-mdb 73424e6a1c.a1):
+        // exclusive-session DAO Relations.Append 3368 rollback is now admitted; depth-1 BeginTrans 3368 stays refused by name.
         using var db = new WritableSqlFixture(SynthesizeEmptyDb(isJet4Mdb: false), exclusive: true) { DateBitsProvider = () => FixedDateBits };
         ExecOk(db, "CREATE TABLE P_Long (ID LONG CONSTRAINT PK_PL PRIMARY KEY)", ActionErrorSource.Database);
         ExecOk(db, "CREATE TABLE F (L LONG, I SMALLINT)", ActionErrorSource.Database);
@@ -435,7 +448,24 @@ public sealed class Wave178CatalogOledbCheckAndTxnDdlTests
             FixedDateBits,
             out _);
         Assert.False(res.Succeeded);
-        Assert.Contains("3368 rollback inside BeginTrans or an exclusive session is not recorded", res.Refused?.NotWritten ?? "", StringComparison.Ordinal);
+        Assert.Equal(3368, res.Refused?.Error);
+        Assert.Equal(MutationOpen.None, db.Workspace.PublishCloseCommit(db.Cache).Open);
+        Assert.Empty(Inspector.Inspect(db.Image.Snapshot(), D).Problems);
+
+        using var sharedDb = new WritableSqlFixture((byte[])db.Image.Snapshot().Clone(), exclusive: false);
+        Assert.Null(sharedDb.Workspace.BeginTrans());
+        SchemaOutcome inTxn = sharedDb.OpenSchemaWriter(out _)!.AddForeignKey(
+            sharedDb.Workspace,
+            new AddForeignKeyRequest(
+                "F",
+                new NewForeignKey("R_InTxn", ["I"], "P_Long", ["ID"]),
+                SchemaRoute.Dao),
+            FixedDateBits,
+            FixedDateBits,
+            out _);
+        Assert.False(inTxn.Succeeded);
+        Assert.Contains("3368 rollback inside BeginTrans is not recorded", inTxn.Refused?.NotWritten ?? "", StringComparison.Ordinal);
+        Assert.True(sharedDb.Workspace.Rollback().Succeeded);
     }
 
     // =========================================================================

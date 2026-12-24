@@ -5578,7 +5578,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         {
             return new ResolutionOutcome(null, MutationOpen.Publication, "rolling back a transactional DDL level that also consumed AutoNumbers is not recorded (4nfc)", top.Changes.Count);
         }
-        List<(PageCache Cache, List<PageEdit> ReserveEdits, List<uint> ReservedPages, List<uint> RbAllocatedPages, List<PageEdit> CatalogCountEdits, List<(uint Page, int RowCountDelta, int[] UniqueIncrements)> CarryDeltas, bool SplitClose)>? ddlRollbackPlans = null;
+        List<(PageCache Cache, List<PageEdit> ReserveEdits, List<uint> ReservedPages, List<uint> RbAllocatedPages, List<PageEdit> CatalogCountEdits, List<(uint Page, int RowCountDelta, int[] UniqueIncrements)> CarryDeltas, bool SplitClose, bool ExtraCloseCommit)>? ddlRollbackPlans = null;
         List<(PageCache Cache, ExplicitFrame.PropertyTxnRollbackPlan Plan)>? propertyTxnRollbackPlans = null;
         List<PageCache>? daoReservedRollbackCounterCaches = null;
         List<((PageCache Cache, uint Page) Key, int Delta)>? plannedDdlRowCountDeltas = null;
@@ -5616,6 +5616,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                     {
                         continue;
                     }
+                    bool indexOnlyAllocRollback = false;
                     if (catalogAllocs <= 0)
                     {
                         bool hasIndexPageAlloc = top.Changes.Exists(c =>
@@ -5624,9 +5625,50 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                             && phys.Edits.Any(e => e.Role == PageRole.Index));
                         if (hasIndexPageAlloc)
                         {
-                            return new ResolutionOutcome(null, MutationOpen.Publication, "rolling back an allocating transactional CREATE INDEX level without MSysObjects catalog mutations is not recorded (r-q94)", top.Changes.Count);
+                            // evidence/r-q98-ready-gate/ddl-txn-addcol-createindex-parent-table-rollback-commit-accdb-mdb (b5b92e02aa.a1
+                            // accdb-after-rb-open, accdb-after-rb-close, mdb-after-rb-open, mdb-after-rb-close):
+                            // shared depth-1 single allocating transactional CREATE INDEX (optionally paired with ALTER TABLE ADD COLUMN)
+                            // without MSysObjects/MSysACEs TDEF count mutations, page-releasing DDL (e.g. DROP INDEX), or DML
+                            // reserves the page-1 extent (+1 on 0xE02) on Rollback and frees it plus one closing commit
+                            // (+2 -> +3 total on 0xE02) at Close, on both ACCDB and Jet 4 MDB.
+                            int indexAllocCount = 0;
+                            bool hasReleasedAtClose = false;
+                            bool hasNonSchemaChange = false;
+                            for (int ci = 0; ci < top.Changes.Count; ci++)
+                            {
+                                AcceptedRowChange ch = top.Changes[ci];
+                                if (ch.Physical is not { } phys || !ReferenceEquals(phys.File, p.Cache))
+                                {
+                                    continue;
+                                }
+                                if (ch.Original is not null || ch.Inserted is not null || ch.Values.Count > 0 || ch.Table.Table.FirstPage != objectsPage)
+                                {
+                                    hasNonSchemaChange = true;
+                                }
+                                if (phys.ReleasedAtClose.Count > 0)
+                                {
+                                    hasReleasedAtClose = true;
+                                }
+                                if (phys.AllocatedGlobalMapPages.Count > 0 && phys.Edits.Any(e => e.Role == PageRole.Index))
+                                {
+                                    indexAllocCount++;
+                                }
+                            }
+                            if (top.HasTxnDroppedPersistedTableFor(p.Cache)
+                                || p.Overlay.ChangedPages.Contains(objectsPage)
+                                || p.Overlay.ChangedPages.Contains(acesPage)
+                                || hasNonSchemaChange
+                                || hasReleasedAtClose
+                                || indexAllocCount != 1)
+                            {
+                                return new ResolutionOutcome(null, MutationOpen.Publication, "rolling back an allocating transactional CREATE INDEX level combined with DROP TABLE, DROP INDEX, multiple CREATE INDEX allocations, MSysObjects/MSysACEs mutations, or DML without CREATE TABLE is not recorded (r-q94 / r-q98)", top.Changes.Count);
+                            }
+                            indexOnlyAllocRollback = true;
                         }
-                        continue;
+                        else
+                        {
+                            continue;
+                        }
                     }
                     if (IsExclusive(p.Cache) || HasPublishedGlobalMapActivity(p.Cache))
                     {
@@ -5634,7 +5676,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                     }
                     List<PageEdit> countEdits = [];
                     List<(uint Page, int RowCountDelta, int[] UniqueIncrements)> carryDeltas = [];
-                    bool trackAccdbExtentReuse = !Jet4MdbHeader(p.Cache);
+                    bool trackAccdbExtentReuse = !indexOnlyAllocRollback && !Jet4MdbHeader(p.Cache);
                     foreach (uint catPage in new[] { objectsPage, acesPage })
                     {
                         if (p.Overlay.ChangedPages.Contains(catPage))
@@ -5704,7 +5746,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                         }
                     }
                     bool splitClose = catalogAllocs >= 2 || (catalogAllocs >= 1 && top.HasTxnDroppedPersistedTableFor(p.Cache));
-                    (ddlRollbackPlans ??= []).Add((p.Cache, reserveEdits, reservedPages, rbAllocatedPages, countEdits, carryDeltas, splitClose));
+                    (ddlRollbackPlans ??= []).Add((p.Cache, reserveEdits, reservedPages, rbAllocatedPages, countEdits, carryDeltas, splitClose, indexOnlyAllocRollback));
                 }
                 else
                 {
@@ -5951,7 +5993,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         }
         if (ddlRollbackPlans is { Count: > 0 })
         {
-            foreach ((PageCache rbCache, List<PageEdit> reserveEdits, List<uint> reservedPages, List<uint> rbAllocatedPages, List<PageEdit> countEdits, List<(uint Page, int RowCountDelta, int[] UniqueIncrements)> carryDeltas, bool splitClose) in ddlRollbackPlans)
+            foreach ((PageCache rbCache, List<PageEdit> reserveEdits, List<uint> reservedPages, List<uint> rbAllocatedPages, List<PageEdit> countEdits, List<(uint Page, int RowCountDelta, int[] UniqueIncrements)> carryDeltas, bool splitClose, bool extraCloseCommit) in ddlRollbackPlans)
             {
                 LockResource[] footprint = reserveEdits.Count > 0
                     ? [new LockResource(FormatDescriptor.Jet4Family.Map.GlobalMapPage, LockPurpose.Map)]
@@ -6046,6 +6088,10 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                 if (splitClose && countEdits.Count > 0 && reservedPages.Count > 0)
                 {
                     _splitDeferredCloseEdits.Add(rbCache);
+                }
+                if (extraCloseCommit && reservedPages.Count > 0)
+                {
+                    _closeCommitRequired.Add(rbCache);
                 }
             }
         }

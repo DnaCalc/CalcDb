@@ -195,13 +195,13 @@ public sealed class Wave170R94TransactionalDdlTests
             Assert.True(db.Workspace.Rollback().Succeeded);
         }
 
-        // Jet 4 MDB depth 1 refuses unrecorded ALTER TABLE ADD COLUMN LONG (only Text is recorded in r-q94).
+        // Jet 4 MDB depth 1 refuses unrecorded ALTER TABLE ADD COLUMN DOUBLE (Text is recorded in r-q94; Long is recorded in r-q98 b5b92e02aa.a1).
         byte[] mdbBefore = ReadSnapshotBytes(record, "q94-p2-txnddl.mdb", "mdb-before-txn");
         using (var mdb = new WritableSqlFixture((byte[])mdbBefore.Clone()))
         {
             Assert.Null(mdb.Workspace.BeginTrans());
             Assert.Equal("NotModelled.TransactionalDdlOverlay",
-                ActionExecutor.Execute("ALTER TABLE TBase ADD COLUMN Z LONG", mdb, DbFailOnError).Failure?.NotModelled);
+                ActionExecutor.Execute("ALTER TABLE TBase ADD COLUMN D DOUBLE", mdb, DbFailOnError).Failure?.NotModelled);
             Assert.True(mdb.Workspace.Rollback().Succeeded);
         }
 

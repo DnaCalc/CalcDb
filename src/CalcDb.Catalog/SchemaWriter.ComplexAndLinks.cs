@@ -12,9 +12,11 @@ public sealed partial class SchemaWriter
     private const short AttachedTableObjectType = 6;
     // evidence/r-enc-link/create-linked (92c44b92f7.a1 output 71871f1208ea page 17: LK = 0x00200000, LKP = 0x20200000),
     // evidence/r-q63-ready-gate/linked-tabledef-metadata-and-delete-accdb (f814d88706.a1 page 17: LK1/LK2/refresh = 0x00200000),
-    // evidence/r-q78-dao-inproc-ready-gate/link-clear-savepwd-pages (0509ce8de5.a1 page 17: LKP before=0x20200000, refresh=0x00200000, attr0=0x00000000).
+    // evidence/r-q78-dao-inproc-ready-gate/link-clear-savepwd-pages (0509ce8de5.a1 page 17: LKP before=0x20200000, refresh=0x00200000, attr0=0x00000000),
+    // evidence/r-q98-ready-gate/link-attachexclusive-and-excl-drop-complex-null-lvprop-accdb (316ee3e8e7.a1 page 17: LK dbAttachExclusive = 0x40200000).
     private const int AttachedTableFlags = 0x00200000;
     private const int AttachedSavePwdFlags = 0x20000000;
+    private const int AttachedExclusiveFlags = 0x40000000;
     private const int LinkedClearSavePwdFlag = AttachedTableFlags;
     private const int HiddenComplexTableFlags = CatalogObjectClassifier.HiddenComplexTableFlags;
     private const int VersionHistoryComplexTypeFlags = CatalogObjectClassifier.VersionHistoryComplexTypeFlags;
@@ -70,9 +72,16 @@ public sealed partial class SchemaWriter
         // evidence/r-q97-ready-gate/linked-tables-in-clause-and-ddl-refreshed-accdb-mdb (0d00124a46.a1 call 136
         // mdb-host-after-link exclusive, call 199 mdb-host-after-relink shared): plain ;DATABASE=... links on Jet 4 MDB
         // are recorded for both exclusive and shared sessions.
-        if (isJet4Mdb && (request.SavePassword || request.Connect is not null))
+        if (isJet4Mdb && (request.SavePassword || request.Connect is not null || request.AttachExclusive))
         {
-            return new SchemaOutcome(new SchemaRefusal(null, "CreateLinkedTable on Jet 4 MDB with SavePassword or explicit Connect is not recorded (evidence/r-q97-ready-gate/linked-tables-in-clause-and-ddl-refreshed-accdb-mdb records plain ;DATABASE=... links)"), default, _pageCount);
+            return new SchemaOutcome(new SchemaRefusal(null, "CreateLinkedTable on Jet 4 MDB with SavePassword, AttachExclusive, or explicit Connect is not recorded (evidence/r-q97-ready-gate/linked-tables-in-clause-and-ddl-refreshed-accdb-mdb records plain ;DATABASE=... links)"), default, _pageCount);
+        }
+        // evidence/r-q98-ready-gate/link-attachexclusive-and-excl-drop-complex-null-lvprop-accdb (316ee3e8e7.a1
+        // after-link-excl reopened-exclusive, after-link-excl-createdb direct CreateDatabase): dbAttachExclusive (65536)
+        // is recorded on exclusive ACCDB plain ;DATABASE=... links (Flags = 0x40200000).
+        if (request.AttachExclusive && (!workspace.IsExclusiveSession(_cache) || request.SavePassword || request.Connect is not null))
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, "CreateLinkedTable with AttachExclusive outside an exclusive ACCDB session or combined with SavePassword or explicit Connect is not recorded (evidence/r-q98-ready-gate/link-attachexclusive-and-excl-drop-complex-null-lvprop-accdb records plain exclusive ACCDB ;DATABASE=... links)"), default, _pageCount);
         }
         if (workspace.Depth > 0)
         {
@@ -120,7 +129,7 @@ public sealed partial class SchemaWriter
         AcceptOutcome accepted = workspace.AcceptSchemaChange(
             _cache,
             ObjectSemantics,
-            p => CompileCreateLinkedTable(p, aces, linkId, request.Name, request.ForeignName, request.DatabasePath, request.Connect, request.SavePassword, dateCreateBits, dateUpdateBits, sessionReserved, out extent));
+            p => CompileCreateLinkedTable(p, aces, linkId, request.Name, request.ForeignName, request.DatabasePath, request.Connect, request.SavePassword, request.AttachExclusive, dateCreateBits, dateUpdateBits, sessionReserved, out extent));
         return new SchemaOutcome(null, accepted, extent, PublishedAny: Published(accepted));
     }
 
@@ -168,6 +177,10 @@ public sealed partial class SchemaWriter
             // evidence/r-q63-ready-gate/linked-tabledef-metadata-and-delete-accdb (call 79 loc.RefreshLink):
             // calling RefreshLink on a local table fails 3219 (Invalid operation).
             return new SchemaOutcome(new SchemaRefusal(3219, null), default, _pageCount);
+        }
+        if ((entry.Flags & AttachedExclusiveFlags) != 0)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"RefreshLink on dbAttachExclusive linked table '{entry.Name}' (Flags 0x{entry.Flags:X8}) is not recorded (evidence/r-q98-ready-gate/link-attachexclusive-and-excl-drop-complex-null-lvprop-accdb records TableDefs.Append only)"), default, _pageCount);
         }
         if (string.IsNullOrWhiteSpace(entry.ForeignName))
         {
@@ -280,6 +293,7 @@ public sealed partial class SchemaWriter
         string databasePath,
         string? connect,
         bool savePassword,
+        bool attachExclusive,
         ulong dateCreateBits,
         ulong dateUpdateBits,
         IReadOnlyList<uint> sessionReserved,
@@ -293,7 +307,7 @@ public sealed partial class SchemaWriter
             return NotWritten("page 0 could not be read for the SID keystream");
         }
         byte[] keystream = DefaultAdminSecurity.Keystream(page0, _d);
-        if (!InsertLinkedObjectAndAces(work, allocator, aces, keystream, linkId, _catalog.TablesContainer!.Value, name, foreignName, databasePath, connect, savePassword, dateCreateBits, dateUpdateBits))
+        if (!InsertLinkedObjectAndAces(work, allocator, aces, keystream, linkId, _catalog.TablesContainer!.Value, name, foreignName, databasePath, connect, savePassword, dateCreateBits, dateUpdateBits, attachExclusive: attachExclusive))
         {
             return work.NotWritten();
         }
@@ -426,7 +440,8 @@ public sealed partial class SchemaWriter
         bool savePassword,
         ulong dateCreateBits,
         ulong dateUpdateBits,
-        int savePasswordFlags = AttachedSavePwdFlags)
+        int savePasswordFlags = AttachedSavePwdFlags,
+        bool attachExclusive = false)
     {
         TableDefinition objects = _catalog.ObjectTable;
         NativeValue[] row = new NativeValue[objects.Columns.Count];
@@ -438,8 +453,10 @@ public sealed partial class SchemaWriter
         // evidence/r-enc-link/create-linked (92c44b92f7.a1 output 71871f1208ea page 17): CreateLinkedTable writes
         // 0x00200000 for plain LK and 0x20200000 (0x00200000 | 0x20000000) with dbAttachSavePWD on LKP;
         // evidence/r-q63-ready-gate/linked-tabledef-metadata-and-delete-accdb (f814d88706.a1) &
-        // evidence/r-q78-dao-inproc-ready-gate/link-clear-savepwd-pages (0509ce8de5.a1): RefreshLink writes 0x00200000.
-        Set(objects, row, "Flags", Long(NewTableFlags | AttachedTableFlags | (savePassword ? savePasswordFlags : 0)));
+        // evidence/r-q78-dao-inproc-ready-gate/link-clear-savepwd-pages (0509ce8de5.a1): RefreshLink writes 0x00200000;
+        // evidence/r-q98-ready-gate/link-attachexclusive-and-excl-drop-complex-null-lvprop-accdb (316ee3e8e7.a1 page 17):
+        // CreateLinkedTable with dbAttachExclusive writes 0x40200000 (0x00200000 | 0x40000000).
+        Set(objects, row, "Flags", Long(NewTableFlags | AttachedTableFlags | (savePassword ? savePasswordFlags : 0) | (attachExclusive ? AttachedExclusiveFlags : 0)));
         Set(objects, row, "DateCreate", new NativeValue(NativeKind.DateTime) { Bits = dateCreateBits });
         Set(objects, row, "DateUpdate", new NativeValue(NativeKind.DateTime) { Bits = dateUpdateBits });
         Set(objects, row, "Owner", new NativeValue(NativeKind.Binary) { Bytes = DefaultAdminSecurity.Mask(DefaultAdminSecurity.Admin, keystream) });
@@ -2448,10 +2465,9 @@ public sealed partial class SchemaWriter
         }
         if (hostLvPlan is null)
         {
-            if (isExclusive)
-            {
-                return RefuseComplex($"ALTER TABLE DROP COLUMN on Complex (0x12) column '{col.Name}' with null host LvProp in an exclusive session is not recorded (evidence/r-q88-ready-gate/ddl-drop-complex-empty-and-populated-accdb records shared sessions only)");
-            }
+            // Shared sessions: evidence/r-q88-ready-gate/ddl-drop-complex-empty-and-populated-accdb (a2871bf4f5.a1: ComplexLong 104 & ComplexText 109).
+            // Exclusive sessions: evidence/r-q98-ready-gate/link-attachexclusive-and-excl-drop-complex-null-lvprop-accdb
+            // (316ee3e8e7.a1 after-excl-drop-cx, after-createdb-drop-cx: sole ComplexText 109 on a populated host table in reopened-exclusive and CreateDatabase sessions).
         }
         else
         {
@@ -2547,6 +2563,10 @@ public sealed partial class SchemaWriter
         {
             return RefuseComplex($"expected 1 MSysComplexColumns row for '{entry.Name}.{col.Name}', found {matchCount}");
         }
+        if (isExclusive && (table.RowCount == 0 || remainingCcForHost > 0))
+        {
+            return RefuseComplex($"ALTER TABLE DROP COLUMN on Complex column '{col.Name}' in an exclusive session on an {(table.RowCount == 0 ? "empty" : "multi-complex")} host table '{entry.Name}' (rows={table.RowCount}, remainingComplex={remainingCcForHost}) is not recorded (evidence/r-q97-ready-gate/compact-repair-and-encrypted-compact-kept-pages-accdb-mdb and evidence/r-q98-ready-gate/link-attachexclusive-and-excl-drop-complex-null-lvprop-accdb record dropping the sole ComplexText column from a populated table)");
+        }
         if (targetCcRow[0].Kind != NativeKind.Long || targetCcRow[1].Kind != NativeKind.Long)
         {
             return RefuseComplex($"MSysComplexColumns row for '{entry.Name}.{col.Name}' has non-Long ComplexTypeObjectID or FlatTableID");
@@ -2557,10 +2577,10 @@ public sealed partial class SchemaWriter
         CatalogEntry? typeEntry = activeCatalog.Entries.FirstOrDefault(e => e.Id == complexTypeId);
         bool allowedComplexType = typeEntry is not null
             && (string.Equals(typeEntry.Name, "MSysComplexType_Text", StringComparison.OrdinalIgnoreCase)
-                || (hostLvPlan is null && string.Equals(typeEntry.Name, "MSysComplexType_Long", StringComparison.OrdinalIgnoreCase)));
+                || (!isExclusive && hostLvPlan is null && string.Equals(typeEntry.Name, "MSysComplexType_Long", StringComparison.OrdinalIgnoreCase)));
         if (!allowedComplexType)
         {
-            return RefuseComplex($"ALTER TABLE DROP COLUMN on Complex column '{col.Name}' of type '{typeEntry?.Name ?? complexTypeId.ToString()}' (hostLvProp={(hostLvPlan is null ? "null" : "present")}) is not recorded (evidence/r-q88-ready-gate/ddl-drop-complex-empty-and-populated-accdb records MSysComplexType_Long and MSysComplexType_Text with null host LvProp; evidence/r-q97-ready-gate/compact-repair-and-encrypted-compact-kept-pages-accdb-mdb records MSysComplexType_Text with calculated-column host LvProp)");
+            return RefuseComplex($"ALTER TABLE DROP COLUMN on Complex column '{col.Name}' of type '{typeEntry?.Name ?? complexTypeId.ToString()}' (exclusive={isExclusive}, hostLvProp={(hostLvPlan is null ? "null" : "present")}) is not recorded (evidence/r-q88-ready-gate/ddl-drop-complex-empty-and-populated-accdb records shared MSysComplexType_Long and MSysComplexType_Text with null host LvProp; evidence/r-q97-ready-gate/compact-repair-and-encrypted-compact-kept-pages-accdb-mdb and evidence/r-q98-ready-gate/link-attachexclusive-and-excl-drop-complex-null-lvprop-accdb record exclusive MSysComplexType_Text)");
         }
 
         CatalogEntry? flatEntry = activeCatalog.Entries.FirstOrDefault(e => e.Id == flatTableId);

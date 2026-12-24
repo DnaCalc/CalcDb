@@ -91,11 +91,11 @@ public sealed class Wave169R96R97CatalogSqlTests
     }
 
     [Fact]
-    public void R_q97_shared_accdb_type_pair_matrix_admits_matching_pairs_and_refuses_exclusive_3368()
+    public void R_q97_shared_and_exclusive_accdb_type_pair_matrix_admits_matching_pairs_and_3368()
     {
-        // Non-exclusive session with an active page-1 reservation (as in e0c88af29b.a1) admits the full type-pair matrix;
-        // exclusive ACCDB 3368 stays cleanly refused until probed with kept pages (r-def-cat-txn/cat-rel-type-pairs call 29
-        // and r-fix-cat-txn/cat-rel-type-pairs-complete call 38 retained no page bytes).
+        // Shared session with an active page-1 reservation (e0c88af29b.a1) admits the full type-pair matrix;
+        // Wave 180 (evidence/r-q98-ready-gate/excl-dao-relations-append-3368-rollback-kept-pages-accdb-mdb 73424e6a1c.a1)
+        // also admits exclusive ACCDB/MDB 3368 rollback.
         byte[] fresh = NewDatabaseSynthesizer.SynthesizeImage(NewDatabaseRequest.AccdbGeneral(new DateTime(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc)));
         byte[] seeded;
         using (var setup = new WritableSqlFixture(fresh))
@@ -134,7 +134,8 @@ public sealed class Wave169R96R97CatalogSqlTests
             Assert.Equal(["R_1", "R_11", "R_6", "R_7", "R_8"], rels.Select(r => r.Name).OrderBy(n => n, StringComparer.Ordinal).ToArray());
         }
 
-        // Negative boundary: exclusive ACCDB 3368 rollback stays refused (no kept-page evidence yet).
+        // Wave 180 (evidence/r-q98-ready-gate/excl-dao-relations-append-3368-rollback-kept-pages-accdb-mdb 73424e6a1c.a1):
+        // exclusive ACCDB 3368 rollback is now admitted; depth-1 BeginTrans 3368 stays refused by name.
         using (var excl = new WritableSqlFixture((byte[])seeded.Clone(), exclusive: true))
         {
             SchemaOutcome excl3368 = excl.OpenSchemaWriter(out _)!.AddForeignKey(
@@ -143,7 +144,9 @@ public sealed class Wave169R96R97CatalogSqlTests
                 ts,
                 ts);
             Assert.False(excl3368.Succeeded);
-            Assert.Null(excl3368.Refused?.Error);
+            Assert.Equal(3368, excl3368.Refused?.Error);
+            Assert.Equal(MutationOpen.None, excl.Workspace.PublishCloseCommit(excl.Cache).Open);
+            Assert.Empty(Inspector.Inspect(excl.Image.Snapshot(), D).Problems);
         }
     }
 

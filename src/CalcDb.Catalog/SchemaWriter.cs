@@ -154,7 +154,8 @@ public sealed record CreateLinkedTableRequest(
     string DatabasePath,
     string? Connect = null,
     SchemaRoute Route = SchemaRoute.Dao,
-    bool SavePassword = false);
+    bool SavePassword = false,
+    bool AttachExclusive = false);
 
 /// <summary>
 /// A typed DAO <c>TableDef.RefreshLink</c> request on an attached/linked table
@@ -4779,7 +4780,10 @@ public sealed partial class SchemaWriter
             && !index.IsGeneratedName
             && index.Fields.Count == 1
             && (index.Descending is null || index.Descending.Count == 0 || !index.Descending[0]);
-        if (ExistingIndexesRefusal(table, index, request.Route, allowLogicalGap: allowSqlUniqueLogicalGap) is { } existingRefusal)
+        bool allowSqlParentRelIndex = workspace.Depth == 1
+            && !workspace.IsExclusiveSession(_cache)
+            && request.Route == SchemaRoute.Sql;
+        if (ExistingIndexesRefusal(table, index, request.Route, allowLogicalGap: allowSqlUniqueLogicalGap, allowSqlParentRelIndex: allowSqlParentRelIndex) is { } existingRefusal)
         {
             return new SchemaOutcome(existingRefusal, default, _pageCount);
         }
@@ -5621,9 +5625,9 @@ public sealed partial class SchemaWriter
             }
             if (isDao && fkRefusal.Error == 3368)
             {
-                if (workspace.Depth > 0 || workspace.IsExclusiveSession(_cache))
+                if (workspace.Depth > 0)
                 {
-                    return new SchemaOutcome(new SchemaRefusal(null, "DAO Relations.Append type-mismatch 3368 rollback inside BeginTrans or an exclusive session is not recorded"), default, _pageCount);
+                    return new SchemaOutcome(new SchemaRefusal(null, "DAO Relations.Append type-mismatch 3368 rollback inside BeginTrans is not recorded"), default, _pageCount);
                 }
                 return EmitRelation3368Rollback(workspace, fkRefusal);
             }
@@ -6033,14 +6037,15 @@ public sealed partial class SchemaWriter
         if (workspace.Depth == 1)
         {
             // evidence/r-q94-ready-gate/txn-ddl-begintrans-commit-rollback-accdb-mdb (12304ba162.a1: Extra TEXT(20), ACCDB & Jet 4 MDB),
+            // evidence/r-q98-ready-gate/ddl-txn-addcol-createindex-parent-table-rollback-commit-accdb-mdb (b5b92e02aa.a1: Z LONG, ACCDB & Jet 4 MDB),
             // evidence/r-txn-1/ddl-alter-index-drop-rollback (5e3982acf6.a1: Z LONG, ACCDB),
             // evidence/r-q63-ready-gate/ado-batch-and-cursor-visibility-accdb (d02599cf7d.a1 call 84: ADO Extra TEXT(10), ACCDB),
             // and evidence/r-oledb-odbc/txn-ddl-rollback (a6ef84f627.a1 & b6e0df0330.a1 calls 13, 61: ADO Extra1/Extra2 TEXT(5), ACCDB):
-            // depth-1 shared SQL single-column nullable Text (ACCDB/MDB) or Long (ACCDB), and shared ACCDB ADO single-column
+            // depth-1 shared SQL single-column nullable Text or Long (ACCDB/MDB), and shared ACCDB ADO single-column
             // nullable Text, without inline constraints/defaults/ext.
             NewField d1Field = request.Field;
             bool admittedD1RouteAndType = request.Route == SchemaRoute.Sql
-                ? (isJet4Mdb ? d1Field.Type == NewFieldType.Text : d1Field.Type is NewFieldType.Text or NewFieldType.Long)
+                ? d1Field.Type is NewFieldType.Text or NewFieldType.Long
                 : (request.Route == SchemaRoute.Ado && !isJet4Mdb && d1Field.Type == NewFieldType.Text);
             if (!admittedD1RouteAndType
                 || workspace.IsExclusiveSession(_cache)
@@ -6056,7 +6061,7 @@ public sealed partial class SchemaWriter
                 || d1Field.Seed is not null
                 || d1Field.Increment is not null)
             {
-                return new SchemaOutcome(new SchemaRefusal(null, "NotModelled.TransactionalDdlOverlay: ALTER TABLE ADD COLUMN inside BeginTrans is recorded only for shared SQL single-column nullable Text (ACCDB/MDB) or Long (ACCDB), or shared ACCDB ADO single-column nullable Text, without constraints or defaults (evidence/r-q94-ready-gate/txn-ddl-begintrans-commit-rollback-accdb-mdb, evidence/r-oledb-odbc/txn-ddl-rollback)"), default, _pageCount);
+                return new SchemaOutcome(new SchemaRefusal(null, "NotModelled.TransactionalDdlOverlay: ALTER TABLE ADD COLUMN inside BeginTrans is recorded only for shared SQL single-column nullable Text or Long (ACCDB/MDB), or shared ACCDB ADO single-column nullable Text, without constraints or defaults (evidence/r-q94-ready-gate/txn-ddl-begintrans-commit-rollback-accdb-mdb, evidence/r-q98-ready-gate/ddl-txn-addcol-createindex-parent-table-rollback-commit-accdb-mdb, evidence/r-oledb-odbc/txn-ddl-rollback)"), default, _pageCount);
             }
         }
         if (HasPendingCatalogCloseEdits(workspace))
@@ -10675,7 +10680,38 @@ public sealed partial class SchemaWriter
         IReadOnlyList<uint> priorRolledBack = workspace.PendingRolledBackPages(_cache);
         IReadOnlyList<uint> sessionReserved = workspace.SessionReservedPages(_cache);
         bool isExclusive = workspace.IsExclusiveSession(_cache);
-        bool reserveExtent = !isExclusive && !workspace.HasGlobalMapActivity(_cache) && sessionReserved.Count == 0;
+        if (isExclusive)
+        {
+            if (workspace.TryPeekDeferredCatalogCommit(_cache, out _) || workspace.HasDeferredDeleteCounts(_cache))
+            {
+                return new SchemaOutcome(
+                    null,
+                    new AcceptOutcome(false, null, MutationOpen.Publication, "exclusive-session DAO Relations.Append 3368 rollback while a deferred catalog commit or deferred delete count is pending is not recorded (evidence/r-q98-ready-gate/excl-dao-relations-append-3368-rollback-kept-pages-accdb-mdb)"),
+                    _pageCount,
+                    PublishedAny: false);
+            }
+            // evidence/r-q98-ready-gate/excl-dao-relations-append-3368-rollback-kept-pages-accdb-mdb (73424e6a1c.a1
+            // accdb-after-3368-empty, accdb-after-3368-nonempty, accdb-after-3368-twice, accdb-after-createdb-r1-3368,
+            // mdb-after-3368-empty, mdb-after-3368-nonempty, mdb-after-3368-twice, mdb-after-createdb-r1-3368):
+            // exclusive-session DAO Relations.Append 3368 allocates 0 pages and leaves MSysRelationships untouched,
+            // buffering MSysObjects (+1 RowCount, +1 UEC on both indexes) and MSysACEs (+2 RowCount, +1 UEC on index 0)
+            // for Close or the next catalog commit. Before any global-map allocation in this session, each 3368 also
+            // emits +1 on page 0 0xE00 immediately (plus +1 on Close); after prior global-map activity in the same
+            // session (e.g. CreateDatabase -> CREATE TABLE -> R_1 -> 3368), 3368 writes +0 immediately and flushes at Close (+1).
+            bool publishedCounter = false;
+            if (!workspace.HasGlobalMapActivity(_cache))
+            {
+                (MutationOpen counterOpen, string? counterDetail) = workspace.PublishCounterCommit(_cache);
+                if (counterOpen != MutationOpen.None)
+                {
+                    return new SchemaOutcome(null, new AcceptOutcome(false, null, counterOpen, counterDetail), _pageCount, PublishedAny: false);
+                }
+                publishedCounter = true;
+            }
+            workspace.AppendDeferredCloseEdits(_cache, countEdits);
+            return new SchemaOutcome(refused, default, _pageCount, PublishedAny: publishedCounter);
+        }
+        bool reserveExtent = !workspace.HasGlobalMapActivity(_cache) && sessionReserved.Count == 0;
         if (!isExclusive && relTable.RowCount > 0 && !reserveExtent && priorRolledBack.Count == 0 && sessionReserved.Count > 0)
         {
             // evidence/r-q97-ready-gate/xproc-catalog-visibility-and-relation-type-pairs-accdb-mdb (e0c88af29b.a1
@@ -20439,10 +20475,22 @@ public sealed partial class SchemaWriter
         return work.Change(_cache);
     }
 
-    private SchemaRefusal? ExistingIndexesRefusal(TableDefinition table, NewIndex newIndex, SchemaRoute route = SchemaRoute.Sql, bool allowLogicalGap = false)
+    private SchemaRefusal? ExistingIndexesRefusal(
+        TableDefinition table,
+        NewIndex newIndex,
+        SchemaRoute route = SchemaRoute.Sql,
+        bool allowLogicalGap = false,
+        bool allowSqlParentRelIndex = false)
     {
         bool isDao = route == SchemaRoute.Dao;
-        if (!isDao && table.LogicalIndexes.Count != table.PhysicalIndexes.Count)
+        int parentRelCount = !isDao && allowSqlParentRelIndex
+            ? table.LogicalIndexes.Count(li =>
+                li.IndexType == _d.IndexDescriptor.ForeignKeyType
+                && li.RelatedTable != 0
+                && li.RelatedTableType == ParentRelatedTableType
+                && li.Name.StartsWith(".r", StringComparison.Ordinal))
+            : 0;
+        if (!isDao && table.LogicalIndexes.Count - parentRelCount != table.PhysicalIndexes.Count)
         {
             return new SchemaRefusal(null, "CREATE INDEX on a table with relationship or aliased logical indexes is not recorded (DDL-SWEEP-2)");
         }
@@ -20459,8 +20507,9 @@ public sealed partial class SchemaWriter
             return new SchemaRefusal(null, $"CREATE INDEX {newIndex.Name} on a table with existing indexes under sort order {_sortOrder}: logical index name sort order is recorded only for General (1033/0, 1033/1) and supported LocaleTextKeys sort orders (FMT1-INDEX-ENUM)");
         }
         int count = table.LogicalIndexes.Count;
+        int physicalCount = table.PhysicalIndexes.Count;
         HashSet<int> seenLogical = [];
-        bool[] seenPhysical = new bool[count];
+        bool[] seenPhysical = new bool[physicalCount];
         string[] existingNames = new string[count];
         for (int i = 0; i < count; i++)
         {
@@ -20469,6 +20518,13 @@ public sealed partial class SchemaWriter
             {
                 return new SchemaRefusal(null, "CREATE INDEX on a table with non-contiguous logical/physical index numbering (e.g. after DROP INDEX) is not recorded");
             }
+            bool isAllowedSqlParentRel = !isDao
+                && allowSqlParentRelIndex
+                && route == SchemaRoute.Sql
+                && li.IndexType == _d.IndexDescriptor.ForeignKeyType
+                && li.RelatedTable != 0
+                && li.RelatedTableType == ParentRelatedTableType
+                && li.Name.StartsWith(".r", StringComparison.Ordinal);
             if (!isDao)
             {
                 bool allowedSqlChildFk = route == SchemaRoute.Sql
@@ -20476,22 +20532,30 @@ public sealed partial class SchemaWriter
                     && li.RelatedTable != 0
                     && li.RelatedTableType == ChildRelatedTableType;
                 if (!allowedSqlChildFk
+                    && !isAllowedSqlParentRel
                     && ((li.IndexType != 0 && li.IndexType != _d.IndexDescriptor.PrimaryKeyType)
                         || li.RelatedTable != 0 || li.RelatedTableType != 0 || li.RelatedIndex != 0xFFFFFFFFu))
                 {
                     return new SchemaRefusal(null, $"CREATE INDEX on a table with relationship logical index '{li.Name}' (type 0x{li.IndexType:X2}) is not recorded (DDL-SWEEP-2)");
                 }
-                if (li.PhysicalNumber < 0 || li.PhysicalNumber >= count || seenPhysical[li.PhysicalNumber])
+                if (li.PhysicalNumber < 0 || li.PhysicalNumber >= physicalCount)
                 {
                     return new SchemaRefusal(null, "CREATE INDEX on a table with non-contiguous logical/physical index numbering (e.g. after DROP INDEX) is not recorded");
                 }
-                seenPhysical[li.PhysicalNumber] = true;
+                if (!isAllowedSqlParentRel)
+                {
+                    if (seenPhysical[li.PhysicalNumber])
+                    {
+                        return new SchemaRefusal(null, "CREATE INDEX on a table with non-contiguous logical/physical index numbering (e.g. after DROP INDEX) is not recorded");
+                    }
+                    seenPhysical[li.PhysicalNumber] = true;
+                }
             }
             else if (li.PhysicalNumber < 0 || li.PhysicalNumber >= table.PhysicalIndexes.Count)
             {
                 return new SchemaRefusal(null, "CREATE INDEX on a table with non-contiguous logical/physical index numbering (e.g. after DROP INDEX) is not recorded");
             }
-            bool isParentRelIndex = isDao && li.IndexType == _d.IndexDescriptor.ForeignKeyType && li.Name.StartsWith(".r", StringComparison.Ordinal);
+            bool isParentRelIndex = (isDao || isAllowedSqlParentRel) && li.IndexType == _d.IndexDescriptor.ForeignKeyType && li.Name.StartsWith(".r", StringComparison.Ordinal);
             bool isSeparatedDaoFk = isDao && li.IndexType == _d.IndexDescriptor.ForeignKeyType && IsSeparatedBeforeHyphen(li.Name, newIndex.Name) && CanEncodeForLogicalIndexSort(li.Name);
             bool prevIsParentRel = i > 0
                 && isDao
