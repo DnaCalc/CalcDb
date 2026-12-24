@@ -357,6 +357,17 @@ public sealed class EditFrame : IDisposable
 
     /// <summary>
     /// Whether a shared-session autocommit DAO <c>Database.Execute(..., dbFailOnError)</c> single-row
+    /// <c>INSERT ... VALUES</c> into a non-empty regular ACCDB generated unit-increment AutoNumber table with a single
+    /// index at physical 0 (no CHECK constraints, no Complex columns) and an active session reservation pool persists
+    /// only the AutoNumber advance (TableDef offset 20, +1 on page 0 +3586, 0 pages allocated) on a 3058 Null-in-index
+    /// refusal (<c>evidence/r-q67-ready-gate/sort3-np-and-delete-burst-accdb</c> <c>ed7353154e.a1</c>
+    /// <c>after-dx-ddl-close</c> -&gt; <c>after-dx-close</c>, <c>evidence/r-fix-fmt-sort/sort3b-dao-index-flags</c>
+    /// <c>db95f1620a.a1</c> <c>DX4</c>/<c>DX6</c>/<c>DX7</c>).
+    /// </summary>
+    public bool AllowSingleRowDaoNullInIndexAutoNumberBurn { get; init; }
+
+    /// <summary>
+    /// Whether a shared-session autocommit DAO <c>Database.Execute(..., dbFailOnError)</c> single-row
     /// <c>INSERT ... VALUES</c> into an unindexed, CHECK-less ACCDB table may supply an explicit AutoNumber value under
     /// a non-1 non-zero increment (<c>evidence/r-q86-ready-gate/ddl-counter-seed-inc-and-overflow-accdb</c>
     /// <c>fa4b19c855.a1</c> <c>p2 CInc</c>/<c>p3 CNeg</c>, <c>evidence/r-def-expr-sql/ddl-counter-seed-increment</c>
@@ -1587,12 +1598,29 @@ public sealed class EditFrame : IDisposable
                         && nullWriter.IsAccdb(liveOverlay)
                         && _workspace.SessionReservedPages(nullWriter.File).Count == 0
                         && _workspace.PeekDeferredCloseEdits(nullWriter.File).Count == 0;
+                    bool recordedNonEmptyRegular3058 = liveRowCount > 0
+                        && AllowSingleRowDaoNullInIndexAutoNumberBurn
+                        && s.Table.TableType == 0x4E
+                        && nullPhys == 0
+                        && s.Table.PhysicalIndexes.Count == 1
+                        && s.Table.LogicalIndexes.Count == 1
+                        && !s.HasCheckConstraints
+                        && !s.Table.Columns.Any(c => c.TypeCode == NativeTypes.Complex)
+                        && !_workspace.IsExclusiveSession(nullWriter.File)
+                        && _workspace.InStatement
+                        && !_workspace.InInsertSelect
+                        && !_workspace.HasParticipant(nullWriter.File)
+                        && _workspace.Depth == 0
+                        && !_cells[nullAuto.Ordinal].Assigned
+                        && _table.Counter is { Increment: 1 }
+                        && nullWriter.IsAccdb(liveOverlay)
+                        && _workspace.PeekDeferredCloseEdits(nullWriter.File).Count == 0;
                     if (_workspace.Depth > 0
                         || (nullPhys != 0 && !recordedComplexFlatNullIndex)
                         || _cells[nullAuto.Ordinal].Assigned
                         || _table.Counter is not { Increment: 1 } nullCounter
                         || !nullWriter.IsAccdb(liveOverlay)
-                        || (liveRowCount != 0 && !recordedNonEmptyAttachment3058))
+                        || (liveRowCount != 0 && !recordedNonEmptyAttachment3058 && !recordedNonEmptyRegular3058))
                     {
                         return new UpdateOutcome(null, MutationOpen.CounterWrite, $"a 3058 Null-in-index refusal on AutoNumber table {s.TableName} is not recorded (r-fix-fmt-sort/sort3b-nulls-refusals, r-q72-q5)");
                     }
@@ -1647,9 +1675,12 @@ public sealed class EditFrame : IDisposable
                         return new UpdateOutcome(null, MutationOpen.CounterWrite, $"a 3058 Null-in-index refusal on AutoNumber table {s.TableName} without an active session extent reservation is not recorded (r-q72-q5)");
                     }
                     // R-FMT-2 / R-EDIT-1 / R-TXN-1 (evidence/r-q72-polish-ready-gate/excl-mdb-index-append-appendonly-and-calc-spill/r-q72-q5.a1.json DX1;
+                    // evidence/r-q67-ready-gate/sort3-np-and-delete-burst-accdb ed7353154e.a1 after-dx-ddl-close -> after-dx-close DX1/DX2/DX4/DX6/DX7;
+                    // evidence/r-fix-fmt-sort/sort3b-dao-index-flags db95f1620a.a1 DX4/DX6/DX7;
                     // evidence/r-fix-cat-txn/create-cx-types-accdb 4bc0cb15ada7 Page 112 MDecimal f_*_V, Pages 119-120):
-                    // shared ACCDB depth-0 generated unit-increment AutoNumber 3058 on an empty table persists AutoNumber
-                    // floor and prior-index UniqueEntryCount increments on TableDef and consumes 1 reserved page into PendingRolledBackPages;
+                    // shared ACCDB depth-0 generated unit-increment AutoNumber 3058 persists AutoNumber floor (and prior-index
+                    // UniqueEntryCount increments, none when nullPhys == 0) on TableDef; an empty table also consumes 1 reserved
+                    // page into PendingRolledBackPages, whereas a non-empty regular table allocates 0 pages (+1 on page 0 +3586);
                     // exclusive ACCDB CreateDatabase on empty complex flat table allocates 1 zeroed rolled-back page on Page 1.
                     var autoCandidateValues = new NativeValue[_cells.Length];
                     for (int i = 0; i < autoCandidateValues.Length; i++)
@@ -1724,7 +1755,7 @@ public sealed class EditFrame : IDisposable
                         _workspace.SaveStatementCounterBefore(nullCounter, _counterBeforeAddNew);
                     }
                     nullCounter.Observe(autoCandidateValues[nullAuto.Ordinal].Integer);
-                    if (reservedPool.Count > 0)
+                    if (!recordedNonEmptyRegular3058 && reservedPool.Count > 0)
                     {
                         _workspace.RecordReservedPageRollback(nullWriter.File, [reservedPool[0]], []);
                     }

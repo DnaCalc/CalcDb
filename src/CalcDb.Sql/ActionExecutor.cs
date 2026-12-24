@@ -904,6 +904,7 @@ public static unsafe class ActionExecutor
             AllowMdbCheckInsert = allowMdbCheckInsert,
             AllowDaoExplicitAutoNumberCheckViolation = allowDaoExplicitAutoCheckViol,
             AllowSingleRowDaoFkAutoNumberBurn = allowSingleRowDaoFkAutoNumberBurn,
+            AllowSingleRowDaoNullInIndexAutoNumberBurn = allowSingleRowDaoFkAutoNumberBurn,
             AllowNonUnitExplicitAutoNumber = allowSingleRowDaoUnindexedAccdbAutoNumber,
             AllowPositiveUnitAutoNumberWrap = allowSingleRowDaoUnindexedAccdbAutoNumber,
         })

@@ -18968,7 +18968,17 @@ public sealed partial class SchemaWriter
                             && keyCols.Length == 2
                             && keyCols[0].TypeCode == NativeTypes.Long && keySpecs[0].Ascending
                             && keyCols[1].TypeCode == NativeTypes.Double && !keySpecs[1].Ascending
-                            && keyValues[0].Kind != NativeKind.Null);
+                            && keyValues[0].Kind != NativeKind.Null)
+                        // evidence/r-oledb-odbc/create-accdb (da5b2f3076.a1 call 110; frozen r-oledb-odbc-accdb.accdb)
+                        // and evidence/r-oledb-odbc/create-mdb (9313b42430.a1 call 110; frozen r-oledb-odbc-mdb.mdb):
+                        // non-unique IX_Items_LD ON Items (L DESC, D) over populated 5-row table with 2 all-Null
+                        // (NULL, NULL) rows (a2, c5) stores leaf entries FF 00 and counts them as 1 distinct key in
+                        // UniqueEntryCount (= 4) in both ACCDB and Jet 4 MDB.
+                        || (!index.Unique
+                            && keyCols.Length == 2
+                            && keyCols[0].TypeCode == NativeTypes.Long && !keySpecs[0].Ascending
+                            && keyCols[1].TypeCode == NativeTypes.Double && keySpecs[1].Ascending
+                            && allNull);
                     if (!recordedNull)
                     {
                         failure = $"{index.Name}: existing Null row in non-IGNORE NULL index: bulk-built UniqueEntryCount for {(nullKeyRows > 0 ? "multiple" : keyCols.Length != 1 ? "multi-column" : !keySpecs[0].Ascending ? $"DESC 0x{keyCols[0].TypeCode:X2}" : index.Unique ? $"UNIQUE 0x{keyCols[0].TypeCode:X2}" : $"0x{keyCols[0].TypeCode:X2}")} Null keys is not recorded";

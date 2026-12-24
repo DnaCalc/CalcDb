@@ -6218,9 +6218,14 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
     /// <c>INSERT ... SELECT</c> into one empty table under a positive increment taking a new page
     /// (<c>evidence/r-q27-autonumber-txn/ins-txn-rb-counter-100-5</c>); every other non-1 increment Rollback refuses
     /// before acting (<see cref="MutationOpen.AutoNumberIncrement"/>).</item>
-    /// <item>Jet 4 MDB: admitted only on outermost Rollback for a single clean SQL <c>INSERT ... SELECT</c> into one
-    /// unit-increment AutoNumber table taking a new page (<c>ins-txn-rb-mdb</c>, writing TableDef 0x14 + page 1 + Close,
-    /// +2 on page 0); every other Jet 4 MDB Rollback whose consumed AutoNumber would be lost refuses before acting
+    /// <item>Jet 4 MDB: admitted on outermost Rollback for (a) a single clean SQL <c>INSERT ... SELECT</c> or single-row
+    /// <c>INSERT ... VALUES</c> into one unit-increment AutoNumber table taking a new page (<c>ins-txn-rb-mdb</c>,
+    /// <c>r-q75-lab-ready-gate/mdb-readonly-rollback-large-dynaset-and-lval-accdb</c>, writing TableDef 0x14 + page 1 +
+    /// Close, +2 on page 0), (b) existing-page depth-1 plain-INSERT 3022 duplicate refusal, or (c) existing-page depth-1
+    /// generated unit-increment AutoNumber inserts across one or more tables in one Jet 4 MDB file (dynaset <c>AddNew</c>
+    /// and/or SQL <c>INSERT</c>, writing each table's TableDef 0x14 in one commit, +1 on page 0:
+    /// <c>evidence/r-q97-ready-gate/xproc-catalog-visibility-and-relation-type-pairs-accdb-mdb</c> calls 373..416); every
+    /// other Jet 4 MDB Rollback whose consumed AutoNumber would be lost refuses before acting
     /// (<see cref="MutationOpen.CounterWrite"/>).</item>
     /// <item>Unit increment on ACCDB: on outermost Rollback of one ACCDB file writes TableDef 0x14 for both new-page
     /// levels (+2 with page 1 and Close: <c>evidence/r-q18-statements/ins-clean-fail-txn-rollback</c>,
@@ -6301,13 +6306,18 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             bool cacheTookPage = TookGlobalMapPage(top, cache);
             if (isJet4Mdb)
             {
-                // Record Jet 4 MDB Rollback AutoNumber cases:
+                // Recorded Jet 4 MDB Rollback AutoNumber cases:
                 // - single clean SQL INSERT ... SELECT taking a new page (evidence/r-q27-autonumber-txn/ins-txn-rb-mdb),
                 // - single-row SQL INSERT ... VALUES taking a new page in depth-1 BeginTrans
-                //   (evidence/r-q75-lab-ready-gate/mdb-readonly-rollback-large-dynaset-and-lval-accdb 1ca78a405e.a1 calls 80-83), or
+                //   (evidence/r-q75-lab-ready-gate/mdb-readonly-rollback-large-dynaset-and-lval-accdb 1ca78a405e.a1 calls 80-83),
                 // - existing-page depth-1 BeginTrans followed by a plain-INSERT 3022 duplicate refusal
-                //   (1ca78a405e.a1 calls 52-64).
-                bool recordedJet4Mdb = top.Level == 1
+                //   (1ca78a405e.a1 calls 52-64), or
+                // - existing-page depth-1 BeginTrans with generated unit-increment AutoNumber inserts across one or more
+                //   tables on one Jet 4 MDB file via dynaset AddNew and/or SQL INSERT (writing each table's TableDef +0x14
+                //   in one commit, +1 on page 0 +3586, no page 1 or Close commit:
+                //   evidence/r-q97-ready-gate/xproc-catalog-visibility-and-relation-type-pairs-accdb-mdb e0c88af29b.a1
+                //   calls 373..416, mdb-rel-after -> mdb-after-cnt-rb).
+                bool recordedJet4MdbSingle = top.Level == 1
                     && marks.Count == 1
                     && mark.Increment == 1
                     && !mark.Reseed
@@ -6316,12 +6326,38 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                     && top.Changes.TrueForAll(c => c.Kind == RowChangeKind.Insert && c.Table.Table.FirstPage == tdefPage && ReferenceEquals(c.Physical?.File, cache))
                     && ((cacheTookPage && top.StatementCount == 1 && (!top.HasNonInsertSelectWork || (!mark.Explicit && top.Changes.Count == 1)))
                         || (!cacheTookPage && !mark.Explicit && mark.PlainInsertDuplicateRefusal));
-                if (!recordedJet4Mdb)
+                bool recordedJet4MdbExistingInserts = top.Level == 1
+                    && !cacheTookPage
+                    && !IsExclusiveSession(cache)
+                    && !top.FlushedTableDefOnPeerConflict
+                    && top.StatementTableDefPages is not { Count: > 0 }
+                    && top.RolledBackNonAutoCloseCommits is not { Count: > 0 }
+                    && top.SchemaChangedCaches is not { Count: > 0 }
+                    && top.PropertyTxnRollbacks is not { Count: > 0 }
+                    && top.Changes.Count > 0
+                    && top.Changes.TrueForAll(c =>
+                        c.Kind == RowChangeKind.Insert
+                        && c.Physical is { File: var changeFile, AllocatedGlobalMapPages.Count: 0, ConsumedReservedPages.Count: 0 }
+                        && ReferenceEquals(changeFile, cache)
+                        && marks.ContainsKey((cache, c.Table.Table.FirstPage)))
+                    && marks.All(kv =>
+                        ReferenceEquals(kv.Key.Cache, cache)
+                        && kv.Value.Increment == 1
+                        && !kv.Value.Reseed
+                        && !kv.Value.Explicit
+                        && kv.Value.Unrecorded is null
+                        && !kv.Value.CheckConstraintRollbackOnly
+                        && !kv.Value.PlainInsertDuplicateRefusal
+                        && top.Changes.Exists(c =>
+                            c.Table.Table.FirstPage == kv.Key.TableDefPage
+                            && c.Ticket is { } tk
+                            && unchecked((uint)(int)tk.Value) == kv.Value.Value));
+                if (!recordedJet4MdbSingle && !recordedJet4MdbExistingInserts)
                 {
                     return new ResolutionOutcome(
                         null,
                         MutationOpen.CounterWrite,
-                        $"Rollback after an AutoNumber consumed on TableDef page {tdefPage} in a Jet 4 MDB file is recorded only for a single clean SQL INSERT ... SELECT taking a new page (evidence/r-q27-autonumber-txn/ins-txn-rb-mdb)");
+                        $"Rollback after an AutoNumber consumed on TableDef page {tdefPage} in a Jet 4 MDB file is recorded only for single-table new-page INSERT (evidence/r-q27-autonumber-txn/ins-txn-rb-mdb), existing-page plain-INSERT 3022 (evidence/r-q75-lab-ready-gate/mdb-readonly-rollback-large-dynaset-and-lval-accdb), or depth-1 existing-page generated AutoNumber inserts (evidence/r-q97-ready-gate/xproc-catalog-visibility-and-relation-type-pairs-accdb-mdb)");
                 }
             }
             // cxb6 (evidence/r-q45-querydef-stream-rollback/rb-exp-an-begintrans-rollback-accdb):

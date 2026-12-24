@@ -3911,12 +3911,18 @@ public sealed class BoundSelect : IDisposable
                 && bound.SourceList[0].Table.FirstPage == bound.SourceList[1].Table.FirstPage
                 && bound.SourceList[0].Table.FirstPage == bound.SourceList[2].Table.FirstPage
                 && string.Equals(bound.SourceList[0].TableName, bound.SourceList[1].TableName, StringComparison.OrdinalIgnoreCase)
-                && string.Equals(bound.SourceList[0].TableName, bound.SourceList[2].TableName, StringComparison.OrdinalIgnoreCase)
-                && syntax.Where is { Syntax.Root: { } threeWayWhere }
-                && IsRecordedThreeWaySelfCrossWhere(threeWayWhere))
+                && string.Equals(bound.SourceList[0].TableName, bound.SourceList[2].TableName, StringComparison.OrdinalIgnoreCase))
             {
-                bound.SetThreeWaySelfCrossWhere();
-                return;
+                // evidence/r-txn-1/create-a-accdb (5e9fb1e569.a1 call 44; frozen r-txn-1-a-accdb.accdb) and
+                // evidence/r-txn-1/create-a-mdb (3cf7c395f4.a1 call 44; frozen r-txn-1-a-mdb.mdb):
+                // WHERE-less 3-way self-comma-join INSERT ... SELECT over a single-page (<= 10 rows) base table with a
+                // single ascending non-IgnoreNulls Long PK iterates right-to-left (slot 2 outer, slot 1 middle, slot 0 inner).
+                if ((syntax.Where is null && IsRecordedThreeWaySelfCrossPkTable(bound.SourceList[0].Table))
+                    || (syntax.Where is { Syntax.Root: { } threeWayWhere } && IsRecordedThreeWaySelfCrossWhere(threeWayWhere)))
+                {
+                    bound.SetThreeWaySelfCrossWhere();
+                    return;
+                }
             }
             if (bound.SourceList.Count != 2 || bound.Tree is null || bound.ComplexExpansionList.Count > 0)
             {
@@ -4065,21 +4071,14 @@ public sealed class BoundSelect : IDisposable
             {
                 return false;
             }
-            TableDefinition selfTable = bound.SourceList[0].Table;
-            IndexDescriptorRules idxRules = FormatDescriptor.Jet4Family.IndexDescriptor;
-            if (selfTable.PhysicalIndexes.Count != 1
-                || selfTable.LogicalIndexes.Count != 1
-                || selfTable.LogicalIndexes[0].IndexType != idxRules.PrimaryKeyType
-                || selfTable.PhysicalOf(selfTable.LogicalIndexes[0]) is not { Columns: [{ Ascending: true } pkCol] } pkPhys
-                || pkPhys.IgnoreNulls(idxRules))
+            if (!TryRecordedThreeWaySelfCrossPkColumn(bound.SourceList[0].Table, out ColumnDescriptor? pkColumn))
             {
                 return false;
             }
             if (left is { Kind: SyntaxKind.Name, Text: { } singleName })
             {
                 return _scope.Resolve(singleName, out _) is { Source: 0, Column: { } singleCol }
-                    && singleCol.PhysicalNumber == pkCol.PhysicalNumber
-                    && EffectiveType(singleCol) == NativeTypes.Long;
+                    && singleCol.PhysicalNumber == pkColumn!.PhysicalNumber;
             }
             int slotMask = 0;
             bool WalkArith(SyntaxNode node)
@@ -4091,8 +4090,7 @@ public sealed class BoundSelect : IDisposable
                     case SyntaxKind.Name when node.Text is { } name:
                         if (_scope.Resolve(name, out _) is not { Column: { } col } binding
                             || binding.Source is < 0 or > 2
-                            || col.PhysicalNumber != pkCol.PhysicalNumber
-                            || EffectiveType(col) != NativeTypes.Long)
+                            || col.PhysicalNumber != pkColumn!.PhysicalNumber)
                         {
                             return false;
                         }
@@ -4107,6 +4105,31 @@ public sealed class BoundSelect : IDisposable
                 }
             }
             return WalkArith(left) && slotMask == 0b111;
+        }
+
+        private bool IsRecordedThreeWaySelfCrossPkTable(TableDefinition selfTable) =>
+            TryRecordedThreeWaySelfCrossPkColumn(selfTable, out _);
+
+        private bool TryRecordedThreeWaySelfCrossPkColumn(TableDefinition selfTable, out ColumnDescriptor? pkColumn)
+        {
+            pkColumn = null;
+            IndexDescriptorRules idxRules = FormatDescriptor.Jet4Family.IndexDescriptor;
+            if (selfTable.TableType != 0x4E
+                || selfTable.PhysicalIndexes.Count != 1
+                || selfTable.LogicalIndexes.Count != 1
+                || selfTable.LogicalIndexes[0].IndexType != idxRules.PrimaryKeyType
+                || selfTable.PhysicalOf(selfTable.LogicalIndexes[0]) is not { Columns: [{ Ascending: true } pkCol] } pkPhys
+                || pkPhys.IgnoreNulls(idxRules))
+            {
+                return false;
+            }
+            ColumnDescriptor? col = selfTable.Columns.FirstOrDefault(c => c.PhysicalNumber == pkCol.PhysicalNumber);
+            if (col is null || EffectiveType(col) != NativeTypes.Long)
+            {
+                return false;
+            }
+            pkColumn = col;
+            return true;
         }
 
         private static void CollectAndConjuncts(SyntaxNode node, List<SyntaxNode> conjuncts)

@@ -217,8 +217,10 @@ public sealed class AutonumberTxnReplayTests
             Assert.True(db.Workspace.Rollback().Succeeded);
         }
 
-        // 5. Jet 4 MDB existing-page non-3022 Rollback (no new page taken):
-        // unrecorded; Rollback refuses by name (MutationOpen.CounterWrite) before acting and leaves disk untouched.
+        // 5. Jet 4 MDB existing-page generated unit-increment AutoNumber Rollback (no new page taken) IS recorded by
+        // evidence/r-q97-ready-gate/xproc-catalog-visibility-and-relation-type-pairs-accdb-mdb (e0c88af29b.a1 calls 373..416):
+        // Rollback persists TableDef +0x14 (+1 on page 0 +3586, no page 1 or Close commit). Unrecorded mixed UPDATE+INSERT
+        // in depth-1 BeginTrans on Jet 4 MDB still refuses by name (MutationOpen.CounterWrite) before acting.
         // Single-row SQL INSERT VALUES taking a new page inside depth-1 BeginTrans IS recorded by
         // evidence/r-q75-lab-ready-gate/mdb-readonly-rollback-large-dynaset-and-lval-accdb (1ca78a405e.a1 calls 80-83).
         RecordPlan mdbPlan = LoadPlan("ins-txn-rb-mdb", FirstA1("ins-txn-rb-mdb"));
@@ -231,15 +233,28 @@ public sealed class AutonumberTxnReplayTests
                 Assert.Equal(MutationOpen.None, db.Workspace.PublishCloseCommit(db.Cache).Open);
             }
             byte[] beforeTxn = db.Image.Snapshot();
+            ulong counterBeforeTxn = D.Header.CommitCounter.Read(beforeTxn.AsSpan(0, D.PageSize));
 
             Assert.Null(db.Workspace.BeginTrans());
             ActionOutcome inTxn = ActionExecutor.Execute("INSERT INTO An (K, S) VALUES (2, 'room')", db, options: 128);
             Assert.True(inTxn.Succeeded, inTxn.Failure?.ToString());
             ResolutionOutcome rb = db.Workspace.Rollback();
-            Assert.False(rb.Succeeded);
-            Assert.Equal(MutationOpen.CounterWrite, rb.Open);
+            Assert.True(rb.Succeeded, rb.Detail ?? rb.Open.ToString());
+            Assert.Equal(0, db.Workspace.Depth);
+            byte[] afterRb = db.Image.Snapshot();
+            Assert.Equal(counterBeforeTxn + 1UL, D.Header.CommitCounter.Read(afterRb.AsSpan(0, D.PageSize)));
+            Assert.False(db.Workspace.NeedsCloseCommit(db.Cache));
+
+            // Mixed UPDATE + INSERT on Jet 4 MDB depth-1 BeginTrans stays refused (MutationOpen.CounterWrite).
+            byte[] beforeMixed = db.Image.Snapshot();
+            Assert.Null(db.Workspace.BeginTrans());
+            Assert.True(ActionExecutor.Execute("UPDATE An SET S = 'upd' WHERE K = 1", db, options: 128).Succeeded);
+            Assert.True(ActionExecutor.Execute("INSERT INTO An (K, S) VALUES (3, 'mix')", db, options: 128).Succeeded);
+            ResolutionOutcome rbMixed = db.Workspace.Rollback();
+            Assert.False(rbMixed.Succeeded);
+            Assert.Equal(MutationOpen.CounterWrite, rbMixed.Open);
             Assert.Equal(1, db.Workspace.Depth);
-            Assert.Equal(beforeTxn, db.Image.Snapshot());
+            Assert.Equal(beforeMixed, db.Image.Snapshot());
             Assert.True(db.Workspace.CommitTrans().Succeeded);
         }
         using (var db = new KeptSetupDatabase(mdbPlan.SetupImage, mdbPlan.Question))
