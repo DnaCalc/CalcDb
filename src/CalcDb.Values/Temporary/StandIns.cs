@@ -1402,7 +1402,9 @@ internal static unsafe partial class StandIns
         double rounded = Math.Round(value, MidpointRounding.ToEven);
         if (target == VarType.I8)
         {
-            if (!(rounded >= long.MinValue && rounded < 9223372036854775808.0))
+            // oleaut32 VarI8FromR8 / VarI8FromR4 accept only [-2^62, +2^62) and return DISP_E_OVERFLOW outside
+            // (verified in StandInComparisonTests; matches r-def-expr-sql/expr-bigint-stored-arith #364, #516, #554, #784).
+            if (!(rounded >= MinOleI8FromDouble && rounded < MaxOleI8FromDoubleExclusive))
             {
                 return OleAut.DISP_E_OVERFLOW;
             }

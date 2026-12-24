@@ -730,6 +730,7 @@ public sealed class CalculatedColumnMutationTests
         using (var tcWriteSession = new MemorySession(ddlImage))
         {
             (TableDefinition table, _, TableEditContext ctx, MutationSemantics sem) = tcWriteSession.OpenTable("TC", binder);
+            using MutationSemantics semLifetime = sem;
             ColumnDescriptor idCol = table.Columns.Single(c => c.Name == "ID");
             ColumnDescriptor aCol = table.Columns.Single(c => c.Name == "A");
             ColumnDescriptor sCol = table.Columns.Single(c => c.Name == "S");
@@ -737,7 +738,6 @@ public sealed class CalculatedColumnMutationTests
             ColumnDescriptor ctDirect = table.Columns.Single(c => c.Name == "CTDirect");
             ColumnDescriptor cmDirect = table.Columns.Single(c => c.Name == "CMDirect");
 
-            using (sem)
             using (var cursor = TableCursor.Open(tcWriteSession.Cache, D, table, tcWriteSession.Pages, 1, out _))
             {
                 var frame = new EditFrame(ctx, cursor!, tcWriteSession.Workspace);

@@ -97,8 +97,8 @@ public sealed class PortableTextCollation : TextCollation
     {
         if (_compareInfo is { } ci)
         {
-            bool expL = NeedsWindowsLigatureExpansion(left);
-            bool expR = NeedsWindowsLigatureExpansion(right);
+            bool expL = NeedsWindowsNormalization(left);
+            bool expR = NeedsWindowsNormalization(right);
             if (!expL && !expR)
             {
                 return Math.Sign(ci.Compare(left, right, TextOptions));
@@ -108,11 +108,11 @@ public sealed class PortableTextCollation : TextCollation
         return CompareInvariantFallback(left, right);
     }
 
-    private static bool NeedsWindowsLigatureExpansion(ReadOnlySpan<char> span)
+    private static bool NeedsWindowsNormalization(ReadOnlySpan<char> span)
     {
         for (int i = 0; i < span.Length; i++)
         {
-            if (span[i] is '\u00DF' or '\u1E9E' or '\u00E6' or '\u00C6' or '\u0153' or '\u0152' or '\u00DE' or '\u00FE')
+            if (span[i] is '\u00DF' or '\u1E9E' or '\u00E6' or '\u00C6' or '\u0153' or '\u0152' or '\u00DE' or '\u00FE' or '\uFFFE')
             {
                 return true;
             }
@@ -131,8 +131,8 @@ public sealed class PortableTextCollation : TextCollation
         Span<char> bufR = rentR is not null ? rentR.AsSpan(0, capR) : stackalloc char[Math.Min(capR, StackExpandChars)];
         try
         {
-            ReadOnlySpan<char> effL = expL ? ExpandLigatures(left, bufL) : left;
-            ReadOnlySpan<char> effR = expR ? ExpandLigatures(right, bufR) : right;
+            ReadOnlySpan<char> effL = expL ? NormalizeWindowsSegment(left, bufL) : left;
+            ReadOnlySpan<char> effR = expR ? NormalizeWindowsSegment(right, bufR) : right;
             return Math.Sign(ci.Compare(effL, effR, TextOptions));
         }
         finally
@@ -142,13 +142,17 @@ public sealed class PortableTextCollation : TextCollation
         }
     }
 
-    private static ReadOnlySpan<char> ExpandLigatures(ReadOnlySpan<char> src, Span<char> dst)
+    private static ReadOnlySpan<char> NormalizeWindowsSegment(ReadOnlySpan<char> src, Span<char> dst)
     {
         int pos = 0;
         for (int i = 0; i < src.Length; i++)
         {
             switch (src[i])
             {
+                case '\uFFFE':
+                    // Windows CompareStringW treats U+FFFE as zero-weight/ignorable, whereas ICU treats it
+                    // as a non-ignorable UCA merge separator; strip it for parity (r-def-expr-sql/str-self-join-equality-classes #21).
+                    break;
                 case '\u00DF':
                 case '\u1E9E':
                     dst[pos++] = 's';
@@ -296,6 +300,7 @@ public sealed class PortableTextCollation : TextCollation
         for (int i = 0; i < src.Length; i++)
         {
             char c = src[i];
+            if (c == '\uFFFE') continue;
             // Normalize fullwidth ASCII and katakana -> hiragana to match NORM_IGNOREWIDTH | NORM_IGNOREKANATYPE.
             if (c == '\u3000') c = ' ';
             else if (c is >= '\uFF01' and <= '\uFF5E') c = (char)(c - 0xFF01 + 0x0021);

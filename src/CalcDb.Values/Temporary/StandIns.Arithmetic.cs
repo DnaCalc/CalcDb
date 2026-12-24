@@ -15,6 +15,9 @@ internal static unsafe partial class StandIns
     private const double MaxOaDateExclusive = 2958466.0;
     // 2^96 (exact in IEEE-754 Single and Double): oleaut32 VarDecFromR4/VarDecFromR8 overflow at |x| >= 2^96.
     private const double DecimalOverflowLimit = 79228162514264337593543950336.0;
+    // oleaut32 VarI8FromR8 / VarI8FromR4 (and VarIdiv/VarMod I8 float rounding) accept only [-2^62, +2^62).
+    private const double MinOleI8FromDouble = -4611686018427387904.0;
+    private const double MaxOleI8FromDoubleExclusive = 4611686018427387904.0;
 
     private enum BinaryOp
     {
@@ -167,10 +170,7 @@ internal static unsafe partial class StandIns
             char c = trimmed[i];
             if (!((c is >= '0' and <= '9') || c is '+' or '-' or '.' or 'e' or 'E'))
             {
-                if (c == ':'
-                    || (IsPureAsciiAlpha(trimmed)
-                        && !trimmed.Equals("true", StringComparison.OrdinalIgnoreCase)
-                        && !trimmed.Equals("false", StringComparison.OrdinalIgnoreCase)))
+                if (c == ':' || IsUnambiguousNonNumericAsciiWord(trimmed))
                 {
                     hr = OleAut.DISP_E_TYPEMISMATCH;
                     return false;
@@ -179,10 +179,13 @@ internal static unsafe partial class StandIns
                 return false;
             }
             // Sign is only valid at index 0 or after 'e'/'E'. An internal sign followed by digits (e.g. "2024-03-05")
-            // is a TypeMismatch; a trailing sign (e.g. "42-") is locale-dependent grammar and stays NotAvailableOnPlatform.
+            // or a non-numeric ASCII word (e.g. "e--") is a TypeMismatch; a trailing sign on digits (e.g. "42-")
+            // is locale-dependent grammar and stays NotAvailableOnPlatform.
             if ((c is '+' or '-') && i > 0 && trimmed[i - 1] is not ('e' or 'E'))
             {
-                hr = i < trimmed.Length - 1 ? OleAut.DISP_E_TYPEMISMATCH : OleAut.NotAvailableOnPlatform;
+                hr = (i < trimmed.Length - 1 || IsUnambiguousNonNumericAsciiWord(trimmed))
+                    ? OleAut.DISP_E_TYPEMISMATCH
+                    : OleAut.NotAvailableOnPlatform;
                 return false;
             }
         }
@@ -210,17 +213,28 @@ internal static unsafe partial class StandIns
         return true;
     }
 
-    private static bool IsPureAsciiAlpha(ReadOnlySpan<char> s)
+    /// <summary>
+    /// True for ASCII strings made solely of letters plus optional hyphens/underscores (at least one letter, no digits)
+    /// other than the boolean literals "True"/"False" (which oleaut32 VarIdiv/VarMod accept as -1/0).
+    /// </summary>
+    private static bool IsUnambiguousNonNumericAsciiWord(ReadOnlySpan<char> s)
     {
+        bool hasLetter = false;
         for (int i = 0; i < s.Length; i++)
         {
             char c = s[i];
-            if (!((c is >= 'A' and <= 'Z') || (c is >= 'a' and <= 'z')))
+            if ((c is >= 'A' and <= 'Z') || (c is >= 'a' and <= 'z'))
+            {
+                hasLetter = true;
+            }
+            else if (c is not ('-' or '_'))
             {
                 return false;
             }
         }
-        return s.Length > 0;
+        return hasLetter
+            && !s.Equals("true", StringComparison.OrdinalIgnoreCase)
+            && !s.Equals("false", StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool TryReadAsDouble(NativeVariant* v, VarType vt, out double value, out int hr)
@@ -748,6 +762,19 @@ internal static unsafe partial class StandIns
 
         if (lt == VarType.I8 || rt == VarType.I8)
         {
+            if (op == BinaryOp.Mul)
+            {
+                // oleaut32 VarMul checks the double product against [(double)long.MinValue, (double)long.MaxValue]
+                // (i.e. [-2^63, +2^63], since (double)long.MaxValue rounds to +2^63) and performs unchecked 64-bit
+                // multiplication when in range (e.g. (1L << 62) * 2 wraps to VT_I8 long.MinValue, matching
+                // r-def-expr-sql/expr-bigint-stored-arith #765/#770).
+                double dblProd = (double)la * (double)lb;
+                if (dblProd >= -9223372036854775808.0 && dblProd <= 9223372036854775808.0)
+                {
+                    return CommitResult(result, MakeI8(unchecked(la * lb)));
+                }
+                return CommitResult(result, MakeR8(dblProd));
+            }
             if (exact >= long.MinValue && exact <= long.MaxValue)
             {
                 return CommitResult(result, MakeI8((long)exact));
@@ -1123,7 +1150,7 @@ internal static unsafe partial class StandIns
                     return false;
                 }
                 double r = Math.Round(d, MidpointRounding.ToEven);
-                if (!(r >= long.MinValue && r < 9223372036854775808.0))
+                if (!(r >= MinOleI8FromDouble && r < MaxOleI8FromDoubleExclusive))
                 {
                     value = 0;
                     hr = OleAut.DISP_E_OVERFLOW;

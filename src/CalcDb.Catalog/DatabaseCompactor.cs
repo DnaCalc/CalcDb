@@ -3134,7 +3134,9 @@ public static class DatabaseCompactor
         }
         try
         {
-            if (Path.IsPathRooted(cleanPath))
+            // Preserve Windows drive-rooted ("C:\...", "C:/...") and UNC ("\\...") Access catalog links
+            // even when compacting on POSIX where Path.IsPathRooted does not recognize them.
+            if (Path.IsPathRooted(cleanPath) || IsWindowsRootedPath(cleanPath))
             {
                 return true;
             }
@@ -3153,6 +3155,10 @@ public static class DatabaseCompactor
             return false;
         }
     }
+
+    private static bool IsWindowsRootedPath(string path) =>
+        (path.Length >= 3 && char.IsAsciiLetter(path[0]) && path[1] == ':' && (path[2] == '\\' || path[2] == '/'))
+        || path.StartsWith(@"\\", StringComparison.Ordinal);
 
     private static int FindConnectSegmentEnd(string text, int start, out int equalsOffset, out bool unterminatedBrace)
     {

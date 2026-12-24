@@ -133,7 +133,6 @@ public sealed unsafe class Wave156R76JoinsUnionsAndDeleteTests
             Assert.Equal(2, (int)r1c0.Int64);
             Assert.Equal((ushort)VarType.Bstr, r1c1.Vt);
             Assert.Equal("x", Bstrs.Chars(r1c1.Pointer).ToString());
-            SelectValues.Clear(ref r1c1);
 
             Assert.Equal(MoveOutcome.ReachedBoundary, cur.MoveNext());
         }

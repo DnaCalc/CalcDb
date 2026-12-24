@@ -102,7 +102,22 @@ public sealed unsafe class Wave134SqlSpillTests
             createdPath = Assert.Single(files);
 
             // On Windows, marking the file ReadOnly causes File.Delete to fail with UnauthorizedAccessException.
-            File.SetAttributes(createdPath, FileAttributes.ReadOnly);
+            // On POSIX, unlink(2) is governed by parent directory write permission (skip when running as root,
+            // where DAC_OVERRIDE ignores directory mode bits).
+            bool blockedByDirMode = false;
+            if (OperatingSystem.IsWindows())
+            {
+                File.SetAttributes(createdPath, FileAttributes.ReadOnly);
+            }
+            else
+            {
+                if (string.Equals(Environment.UserName, "root", StringComparison.Ordinal))
+                {
+                    return;
+                }
+                File.SetUnixFileMode(tempDir, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+                blockedByDirMode = true;
+            }
 
             // 1. First delete attempt closes the handle, fails File.Delete, stays DeferredCleanup, returns false.
             Assert.False(store.TryCloseAndDelete(owner, out SqlFailure? fail1));
@@ -127,7 +142,15 @@ public sealed unsafe class Wave134SqlSpillTests
             Assert.True(File.Exists(createdPath));
 
             // 4. Unblock deletion; retry now deletes the file, transitions to Deleted, and returns true.
-            File.SetAttributes(createdPath, FileAttributes.Normal);
+            if (OperatingSystem.IsWindows())
+            {
+                File.SetAttributes(createdPath, FileAttributes.Normal);
+            }
+            else if (blockedByDirMode)
+            {
+                File.SetUnixFileMode(tempDir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+                blockedByDirMode = false;
+            }
             Assert.True(store.TryCloseAndDelete(owner, out SqlFailure? fail3));
             Assert.Null(fail3);
             Assert.Equal(TempFileState.Deleted, owner.State);
@@ -141,9 +164,16 @@ public sealed unsafe class Wave134SqlSpillTests
         }
         finally
         {
+            if (!OperatingSystem.IsWindows() && Directory.Exists(tempDir))
+            {
+                File.SetUnixFileMode(tempDir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            }
             if (createdPath is not null && File.Exists(createdPath))
             {
-                File.SetAttributes(createdPath, FileAttributes.Normal);
+                if (OperatingSystem.IsWindows())
+                {
+                    File.SetAttributes(createdPath, FileAttributes.Normal);
+                }
                 File.Delete(createdPath);
             }
             if (Directory.Exists(tempDir))

@@ -36,8 +36,8 @@ internal sealed class SqlFixture : ISqlDatabase
         Context = new ExpressionContext(7177, TextCompareMode.Database, DatabaseCollation.For(header.SortOrder), ExpressionUse.Query, HostTextOrder(7177));
     }
 
-    internal static TextCollation? HostTextOrder(uint lcid) =>
-        OperatingSystem.IsWindows() ? WindowsTextCollation.For(lcid) : null;
+    internal static TextCollation HostTextOrder(uint lcid) =>
+        OperatingSystem.IsWindows() ? WindowsTextCollation.For(lcid) : PortableTextCollation.For(lcid);
 
     public ExpressionContext Context { get; }
 

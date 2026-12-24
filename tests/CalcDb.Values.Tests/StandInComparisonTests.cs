@@ -2566,6 +2566,11 @@ public sealed unsafe class StandInComparisonTests
             ("ä", "a"),
             ("Ａ", "a"),
             ("ア", "あ"),
+            ("", "\uFFFE"),
+            ("\uFFFE", ""),
+            ("a\uFFFEb", "ab"),
+            ("\0", "\uFFFE"),
+            ("\uFFFE", "\0"),
         ];
         foreach (var (l, r) in pairs)
         {
@@ -2587,6 +2592,7 @@ public sealed unsafe class StandInComparisonTests
         {
             _ = portable.Compare("a\0b", "a\0B");
             _ = portable.Compare("ß", "ss");
+            _ = portable.Compare("a\uFFFEb", "ab");
         }
         long minBytes = long.MaxValue;
         for (int attempt = 0; attempt < 5; attempt++)
@@ -2596,10 +2602,234 @@ public sealed unsafe class StandInComparisonTests
             {
                 _ = portable.Compare("a\0b", "a\0B");
                 _ = portable.Compare("ß", "ss");
+                _ = portable.Compare("a\uFFFEb", "ab");
             }
             minBytes = Math.Min(minBytes, GC.GetAllocatedBytesForCurrentThread() - before);
             if (minBytes == 0) break;
         }
         Assert.Equal(0, minBytes);
+    }
+
+    [WindowsFact]
+    public void I8_arithmetic_R8_to_I8_and_non_numeric_ascii_match_oleaut32()
+    {
+        OleAutTable real = Real();
+        List<string> diffs = [];
+
+        // 1. Non-numeric ASCII words (letters + hyphens/underscores, no digits, excluding True/False) return DISP_E_TYPEMISMATCH.
+        string[] nonNumericWords =
+        [
+            "not-a-num", "foo_bar", "a-b", "a-b-c", "-abc", "abc-", "_abc", "abc_",
+            "not-a-num-", "-True", "True-False", "e--",
+        ];
+        (string Name, nint RealFn, nint StandFn)[] binFns =
+        [
+            ("VarAdd", (nint)real.VarAdd, (nint)Stand.VarAdd),
+            ("VarSub", (nint)real.VarSub, (nint)Stand.VarSub),
+            ("VarMul", (nint)real.VarMul, (nint)Stand.VarMul),
+            ("VarDiv", (nint)real.VarDiv, (nint)Stand.VarDiv),
+            ("VarIdiv", (nint)real.VarIdiv, (nint)Stand.VarIdiv),
+            ("VarMod", (nint)real.VarMod, (nint)Stand.VarMod),
+            ("VarPow", (nint)real.VarPow, (nint)Stand.VarPow),
+        ];
+        foreach (string s in nonNumericWords)
+        {
+            foreach (var (name, realPtr, standPtr) in binFns)
+            {
+                var realFn = (delegate* unmanaged<NativeVariant*, NativeVariant*, NativeVariant*, int>)realPtr;
+                var standFn = (delegate* unmanaged<NativeVariant*, NativeVariant*, NativeVariant*, int>)standPtr;
+                NativeVariant la = MakeInTable(real, VarType.Bstr, 0, s), ra = V(VarType.I4, 2);
+                NativeVariant lb = MakeInTable(Stand, VarType.Bstr, 0, s), rb = V(VarType.I4, 2);
+                NativeVariant outA = default, outB = default;
+                try
+                {
+                    int ha = realFn(&la, &ra, &outA);
+                    int hb = standFn(&lb, &rb, &outB);
+                    if (ha != hb || hb != OleAut.DISP_E_TYPEMISMATCH)
+                    {
+                        diffs.Add($"{name}('{s}', 2): real={OleAut.Hr(ha)} stand={OleAut.Hr(hb)}");
+                    }
+                }
+                finally
+                {
+                    _ = real.VariantClear(&la);
+                    _ = real.VariantClear(&outA);
+                    _ = Stand.VariantClear(&lb);
+                    _ = Stand.VariantClear(&outB);
+                }
+            }
+            // Unary arithmetic on non-numeric ASCII words
+            NativeVariant ua = MakeInTable(real, VarType.Bstr, 0, s);
+            NativeVariant ub = MakeInTable(Stand, VarType.Bstr, 0, s);
+            NativeVariant uOutA = default, uOutB = default;
+            try
+            {
+                if (real.VarNeg(&ua, &uOutA) != Stand.VarNeg(&ub, &uOutB))
+                {
+                    diffs.Add($"VarNeg('{s}') mismatch");
+                }
+                if (real.VarAbs(&ua, &uOutA) != Stand.VarAbs(&ub, &uOutB))
+                {
+                    diffs.Add($"VarAbs('{s}') mismatch");
+                }
+            }
+            finally
+            {
+                _ = real.VariantClear(&ua);
+                _ = real.VariantClear(&uOutA);
+                _ = Stand.VariantClear(&ub);
+                _ = Stand.VariantClear(&uOutB);
+            }
+        }
+        // Boolean keywords ("True"/"False") and locale/radix forms stay NotAvailableOnPlatform in StandIns.Arithmetic.
+        foreach (string deferred in new[] { "True", "False", "42-", "&H10", "&O17", "1,5" })
+        {
+            NativeVariant sb = MakeInTable(Stand, VarType.Bstr, 0, deferred), rb = V(VarType.I4, 2), ob = default;
+            try
+            {
+                Assert.Equal(OleAut.NotAvailableOnPlatform, Stand.VarMul(&sb, &rb, &ob));
+            }
+            finally
+            {
+                _ = Stand.VariantClear(&sb);
+                _ = Stand.VariantClear(&ob);
+            }
+        }
+
+        // 2. VT_I8 boundary arithmetic across all 7 binary ops + VarNeg/VarAbs
+        // (locks down r-def-expr-sql/expr-bigint-stored-arith #364, #516, #765, #770).
+        VariantSpec[] i8Lefts =
+        [
+            new("I8(Max)", VarType.I8, long.MaxValue),
+            new("I8(Max-1)", VarType.I8, long.MaxValue - 1),
+            new("I8(Min)", VarType.I8, long.MinValue),
+            new("I8(Min+1)", VarType.I8, long.MinValue + 1),
+            new("I8(2^62)", VarType.I8, 1L << 62),
+            new("I8(2^62+1)", VarType.I8, (1L << 62) + 1),
+            new("I8(2^62-1)", VarType.I8, (1L << 62) - 1),
+            new("I8(2^62+512)", VarType.I8, (1L << 62) + 512),
+            new("I8(2^62+513)", VarType.I8, (1L << 62) + 513),
+            new("I8(-2^62)", VarType.I8, -(1L << 62)),
+            new("I8(-2^62-1)", VarType.I8, -(1L << 62) - 1),
+            new("I8(-2^62+1)", VarType.I8, -(1L << 62) + 1),
+            new("I8(-2^62-512)", VarType.I8, -(1L << 62) - 512),
+            new("I8(-2^62-513)", VarType.I8, -(1L << 62) - 513),
+            new("I8(sqrt63)", VarType.I8, 3037000499L),
+            new("I8(sqrt63+1)", VarType.I8, 3037000500L),
+            new("I8(Max/3)", VarType.I8, long.MaxValue / 3),
+            new("I8(Max/3+1)", VarType.I8, (long.MaxValue / 3) + 1),
+            new("I8(Max/3+500)", VarType.I8, (long.MaxValue / 3) + 500),
+        ];
+        VariantSpec[] i8Rights =
+        [
+            new("I4(0)", VarType.I4, 0),
+            new("I4(1)", VarType.I4, 1),
+            new("I4(-1)", VarType.I4, unchecked((uint)-1)),
+            new("I4(2)", VarType.I4, 2),
+            new("I4(-2)", VarType.I4, unchecked((uint)-2)),
+            new("I4(3)", VarType.I4, 3),
+            new("I8(1)", VarType.I8, 1),
+            new("I8(-1)", VarType.I8, -1),
+            new("I8(2)", VarType.I8, 2),
+            new("I8(-2)", VarType.I8, -2),
+            new("I8(3)", VarType.I8, 3),
+            new("I8(2^62)", VarType.I8, 1L << 62),
+            new("I8(-2^62)", VarType.I8, -(1L << 62)),
+            new("I8(Max)", VarType.I8, long.MaxValue),
+            new("I8(Min)", VarType.I8, long.MinValue),
+        ];
+        foreach (var (name, realPtr, standPtr) in binFns)
+        {
+            var realFn = (delegate* unmanaged<NativeVariant*, NativeVariant*, NativeVariant*, int>)realPtr;
+            var standFn = (delegate* unmanaged<NativeVariant*, NativeVariant*, NativeVariant*, int>)standPtr;
+            foreach (VariantSpec left in i8Lefts)
+            {
+                foreach (VariantSpec right in i8Rights)
+                {
+                    NativeVariant la = left.Build(real), ra = right.Build(real);
+                    NativeVariant lb = left.Build(Stand), rb = right.Build(Stand);
+                    NativeVariant outA = default, outB = default;
+                    int ha = realFn(&la, &ra, &outA);
+                    int hb = standFn(&lb, &rb, &outB);
+                    string imgA = ha == 0 ? FullVariantImage(&outA, real) : "-";
+                    string imgB = hb == 0 ? FullVariantImage(&outB, Stand) : "-";
+                    if (ha != hb || imgA != imgB)
+                    {
+                        diffs.Add($"{name}({left.Name}, {right.Name}): real={OleAut.Hr(ha)} [{Payload(&outA, real)}] stand={OleAut.Hr(hb)} [{Payload(&outB, Stand)}]");
+                    }
+                }
+            }
+        }
+        foreach (VariantSpec left in i8Lefts)
+        {
+            NativeVariant la = left.Build(real), lb = left.Build(Stand);
+            NativeVariant outA = default, outB = default;
+            int ha = real.VarNeg(&la, &outA), hb = Stand.VarNeg(&lb, &outB);
+            if (ha != hb || (ha == 0 && FullVariantImage(&outA, real) != FullVariantImage(&outB, Stand)))
+            {
+                diffs.Add($"VarNeg({left.Name}): real={OleAut.Hr(ha)} [{Payload(&outA, real)}] stand={OleAut.Hr(hb)} [{Payload(&outB, Stand)}]");
+            }
+            ha = real.VarAbs(&la, &outA);
+            hb = Stand.VarAbs(&lb, &outB);
+            if (ha != hb || (ha == 0 && FullVariantImage(&outA, real) != FullVariantImage(&outB, Stand)))
+            {
+                diffs.Add($"VarAbs({left.Name}): real={OleAut.Hr(ha)} [{Payload(&outA, real)}] stand={OleAut.Hr(hb)} [{Payload(&outB, Stand)}]");
+            }
+        }
+
+        // 3. VariantChangeTypeEx R8/R4 -> I8 and VarIdiv/VarMod(I8, R8) boundaries around +/-2^62 and +/-2^63.
+        double[] r8Boundaries =
+        [
+            0.0, -0.0, 0.5, 1.5, 2.5, -0.5, -1.5, -2.5,
+            (double)(1L << 53), -(double)(1L << 53),
+            (double)(1L << 61), -(double)(1L << 61),
+            Math.BitDecrement(1L << 62), (double)(1L << 62), Math.BitIncrement(1L << 62),
+            Math.BitIncrement(-(1L << 62)), -(double)(1L << 62), Math.BitDecrement(-(1L << 62)),
+            9223372036854774784.0, 9223372036854775808.0,
+            -9223372036854774784.0, -9223372036854775808.0,
+            double.NaN, double.PositiveInfinity, double.NegativeInfinity,
+        ];
+        foreach (double d in r8Boundaries)
+        {
+            NativeVariant s = D(d);
+            NativeVariant outA = default, outB = default;
+            int ha = real.VariantChangeTypeEx(&outA, &s, 1033, 0, (ushort)VarType.I8);
+            int hb = Stand.VariantChangeTypeEx(&outB, &s, 1033, 0, (ushort)VarType.I8);
+            if (ha != hb || (ha == 0 && Payload(&outA, real) != Payload(&outB, Stand)))
+            {
+                diffs.Add($"R8->I8({d:R}): real={OleAut.Hr(ha)} [{Payload(&outA, real)}] stand={OleAut.Hr(hb)} [{Payload(&outB, Stand)}]");
+            }
+
+            NativeVariant two = V(VarType.I8, 2);
+            int haIdiv = real.VarIdiv(&s, &two, &outA), hbIdiv = Stand.VarIdiv(&s, &two, &outB);
+            if (haIdiv != hbIdiv || (haIdiv == 0 && FullVariantImage(&outA, real) != FullVariantImage(&outB, Stand)))
+            {
+                diffs.Add($"VarIdiv(R8({d:R}), I8(2)): real={OleAut.Hr(haIdiv)} [{Payload(&outA, real)}] stand={OleAut.Hr(hbIdiv)} [{Payload(&outB, Stand)}]");
+            }
+            int haMod = real.VarMod(&s, &two, &outA), hbMod = Stand.VarMod(&s, &two, &outB);
+            if (haMod != hbMod || (haMod == 0 && FullVariantImage(&outA, real) != FullVariantImage(&outB, Stand)))
+            {
+                diffs.Add($"VarMod(R8({d:R}), I8(2)): real={OleAut.Hr(haMod)} [{Payload(&outA, real)}] stand={OleAut.Hr(hbMod)} [{Payload(&outB, Stand)}]");
+            }
+        }
+        float[] r4Boundaries =
+        [
+            MathF.BitDecrement((float)(1L << 62)), (float)(1L << 62), MathF.BitIncrement((float)(1L << 62)),
+            MathF.BitIncrement(-(float)(1L << 62)), -(float)(1L << 62), MathF.BitDecrement(-(float)(1L << 62)),
+            (float)(1UL << 63), -(float)(1UL << 63),
+        ];
+        foreach (float f in r4Boundaries)
+        {
+            NativeVariant s = F(f);
+            NativeVariant outA = default, outB = default;
+            int ha = real.VariantChangeTypeEx(&outA, &s, 1033, 0, (ushort)VarType.I8);
+            int hb = Stand.VariantChangeTypeEx(&outB, &s, 1033, 0, (ushort)VarType.I8);
+            if (ha != hb || (ha == 0 && Payload(&outA, real) != Payload(&outB, Stand)))
+            {
+                diffs.Add($"R4->I8({f:R}): real={OleAut.Hr(ha)} [{Payload(&outA, real)}] stand={OleAut.Hr(hb)} [{Payload(&outB, Stand)}]");
+            }
+        }
+
+        Assert.True(diffs.Count == 0, $"{diffs.Count} diffs:\n" + string.Join("\n", diffs));
     }
 }
