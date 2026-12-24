@@ -79,9 +79,9 @@ internal static unsafe partial class StandIns
         CreateTypeLib2 = &CreateTypeLib2,
         LoadTypeLibEx = &LoadTypeLibEx,
         VarFormat = &VarFormat,
-        VarFormatNumber = &VarFormatNum,
-        VarFormatCurrency = &VarFormatNum,
-        VarFormatPercent = &VarFormatNum,
+        VarFormatNumber = &VarFormatNumber,
+        VarFormatCurrency = &VarFormatCurrency,
+        VarFormatPercent = &VarFormatPercent,
         VarFormatDateTime = &VarFormatDateTime,
         VarWeekdayName = &VarWeekdayName,
         VarMonthName = &VarMonthName,
@@ -1501,61 +1501,6 @@ internal static unsafe partial class StandIns
     /// <summary>No Windows user-default LCID off Windows; portable hosts pass their session LCID as a value.</summary>
     [UnmanagedCallersOnly]
     private static uint GetUserDefaultLCID() => 0;
-
-    [UnmanagedCallersOnly]
-    private static int VarFormat(NativeVariant* input, char* format, int firstDay, int firstWeek, uint flags, nint* bstr)
-    {
-        if (bstr is null)
-        {
-            return OleAut.E_INVALIDARG;
-        }
-        *bstr = 0;
-        return OleAut.NotAvailableOnPlatform;
-    }
-
-    [UnmanagedCallersOnly]
-    private static int VarFormatNum(NativeVariant* input, int numDig, int incLead, int useParens, int group, uint flags, nint* bstr)
-    {
-        if (bstr is null)
-        {
-            return OleAut.E_INVALIDARG;
-        }
-        *bstr = 0;
-        return OleAut.NotAvailableOnPlatform;
-    }
-
-    [UnmanagedCallersOnly]
-    private static int VarFormatDateTime(NativeVariant* input, int namedFormat, uint flags, nint* bstr)
-    {
-        if (bstr is null)
-        {
-            return OleAut.E_INVALIDARG;
-        }
-        *bstr = 0;
-        return OleAut.NotAvailableOnPlatform;
-    }
-
-    [UnmanagedCallersOnly]
-    private static int VarWeekdayName(int weekday, int abbrev, int firstDay, uint flags, nint* bstr)
-    {
-        if (bstr is null)
-        {
-            return OleAut.E_INVALIDARG;
-        }
-        *bstr = 0;
-        return OleAut.NotAvailableOnPlatform;
-    }
-
-    [UnmanagedCallersOnly]
-    private static int VarMonthName(int month, int abbrev, uint flags, nint* bstr)
-    {
-        if (bstr is null)
-        {
-            return OleAut.E_INVALIDARG;
-        }
-        *bstr = 0;
-        return OleAut.NotAvailableOnPlatform;
-    }
 
     /// <summary>The element size of a SAFEARRAY or VARIANT arm of this type, 0 for a type that has none here.</summary>
     private static int ElementSize(VarType vt) => vt switch

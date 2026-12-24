@@ -1,6 +1,7 @@
 using System.Globalization;
 using CalcDb.Foundation;
 using System.Runtime.InteropServices;
+using CalcDb.Values.Temporary;
 
 namespace CalcDb.Values.Scalar;
 
@@ -76,10 +77,6 @@ public static unsafe class ScalarFormat
         {
             return null;
         }
-        if (OleAut.Binding != OleAutBinding.Platform)
-        {
-            return Open(d, NotModelledCase.UnmappedAutomationFailure);
-        }
         uint activeLcid = OleAut.GetUserDefaultLCID();
         if (lcid != activeLcid)
         {
@@ -88,17 +85,47 @@ public static unsafe class ScalarFormat
         return null;
     }
 
+    private static bool TryResolveStandInFormatLcid(in ScalarDescriptor d, uint lcid, out uint effectiveLcid, out ScalarOutcome refusal)
+    {
+        effectiveLcid = lcid == 0 ? 0x0409u : lcid;
+        if (!StandIns.TryGetLocaleProfile(effectiveLcid, out _))
+        {
+            refusal = Open(d, NotModelledCase.FormatLocale);
+            return false;
+        }
+        refusal = default;
+        return true;
+    }
+
     /// <summary>
     /// <c>Format</c> / <c>Format$</c> via oleaut32 <c>VarFormat</c> (r-expr-1b/fmt-date-arguments, fmt-date-patterns,
     /// fmt-named-and-text-formats, fmt-numeric-patterns; r-expr-locale; r-q47-bigint-expr-edges/locale-*, meta-*).
     /// </summary>
     public static ScalarOutcome Format(in ScalarDescriptor d, in NativeVariant input, string? format, int firstDay, int firstWeek, uint lcid = 0)
     {
+        NativeVariant copy = input;
+        if (OleAut.Binding != OleAutBinding.Platform)
+        {
+            if (!TryResolveStandInFormatLcid(d, lcid, out uint effLcid, out ScalarOutcome refusal))
+            {
+                return refusal;
+            }
+            nint sbstr = 0;
+            if (format is null)
+            {
+                int shr = StandIns.VarFormatCore(&copy, null, firstDay, firstWeek, 0, effLcid, &sbstr);
+                return MapFormatResult(d, shr, sbstr);
+            }
+            fixed (char* fmtPtr = format)
+            {
+                int shr = StandIns.VarFormatCore(&copy, fmtPtr, firstDay, firstWeek, 0, effLcid, &sbstr);
+                return MapFormatResult(d, shr, sbstr);
+            }
+        }
         if (GuardFormatLcid(d, lcid) is { } refused)
         {
             return refused;
         }
-        NativeVariant copy = input;
         if (format is null)
         {
             int hr = OleAut.VarFormat(&copy, null, firstDay, firstWeek, 0, out nint bstr);
@@ -114,11 +141,21 @@ public static unsafe class ScalarFormat
     /// <summary><c>FormatNumber</c> via oleaut32 <c>VarFormatNumber</c> (r-expr-1b/sandbox-vba-library, r-q47-bigint-expr-edges/fmt-formatnumber-tristate-edges-accdb).</summary>
     public static ScalarOutcome FormatNumber(in ScalarDescriptor d, in NativeVariant input, int numDig, int incLead, int useParens, int group, uint lcid = 0)
     {
+        NativeVariant copy = input;
+        if (OleAut.Binding != OleAutBinding.Platform)
+        {
+            if (!TryResolveStandInFormatLcid(d, lcid, out uint effLcid, out ScalarOutcome refusal))
+            {
+                return refusal;
+            }
+            nint sbstr = 0;
+            int shr = StandIns.VarFormatNumberCore(&copy, numDig, incLead, useParens, group, 0, effLcid, &sbstr);
+            return MapFormatResult(d, shr, sbstr);
+        }
         if (GuardFormatLcid(d, lcid) is { } refused)
         {
             return refused;
         }
-        NativeVariant copy = input;
         int hr = OleAut.VarFormatNumber(&copy, numDig, incLead, useParens, group, 0, out nint bstr);
         return MapFormatResult(d, hr, bstr);
     }
@@ -126,11 +163,21 @@ public static unsafe class ScalarFormat
     /// <summary><c>FormatCurrency</c> via oleaut32 <c>VarFormatCurrency</c> (r-expr-1b/sandbox-vba-library, r-q47-bigint-expr-edges/fmt-formatnumber-tristate-edges-accdb).</summary>
     public static ScalarOutcome FormatCurrency(in ScalarDescriptor d, in NativeVariant input, int numDig, int incLead, int useParens, int group, uint lcid = 0)
     {
+        NativeVariant copy = input;
+        if (OleAut.Binding != OleAutBinding.Platform)
+        {
+            if (!TryResolveStandInFormatLcid(d, lcid, out uint effLcid, out ScalarOutcome refusal))
+            {
+                return refusal;
+            }
+            nint sbstr = 0;
+            int shr = StandIns.VarFormatCurrencyCore(&copy, numDig, incLead, useParens, group, 0, effLcid, &sbstr);
+            return MapFormatResult(d, shr, sbstr);
+        }
         if (GuardFormatLcid(d, lcid) is { } refused)
         {
             return refused;
         }
-        NativeVariant copy = input;
         int hr = OleAut.VarFormatCurrency(&copy, numDig, incLead, useParens, group, 0, out nint bstr);
         return MapFormatResult(d, hr, bstr);
     }
@@ -138,11 +185,21 @@ public static unsafe class ScalarFormat
     /// <summary><c>FormatPercent</c> via oleaut32 <c>VarFormatPercent</c> (r-expr-1b/sandbox-vba-library, r-q47-bigint-expr-edges/fmt-formatnumber-tristate-edges-accdb).</summary>
     public static ScalarOutcome FormatPercent(in ScalarDescriptor d, in NativeVariant input, int numDig, int incLead, int useParens, int group, uint lcid = 0)
     {
+        NativeVariant copy = input;
+        if (OleAut.Binding != OleAutBinding.Platform)
+        {
+            if (!TryResolveStandInFormatLcid(d, lcid, out uint effLcid, out ScalarOutcome refusal))
+            {
+                return refusal;
+            }
+            nint sbstr = 0;
+            int shr = StandIns.VarFormatPercentCore(&copy, numDig, incLead, useParens, group, 0, effLcid, &sbstr);
+            return MapFormatResult(d, shr, sbstr);
+        }
         if (GuardFormatLcid(d, lcid) is { } refused)
         {
             return refused;
         }
-        NativeVariant copy = input;
         int hr = OleAut.VarFormatPercent(&copy, numDig, incLead, useParens, group, 0, out nint bstr);
         return MapFormatResult(d, hr, bstr);
     }
@@ -150,11 +207,21 @@ public static unsafe class ScalarFormat
     /// <summary><c>FormatDateTime</c> via oleaut32 <c>VarFormatDateTime</c> (r-expr-1b/sandbox-vba-library).</summary>
     public static ScalarOutcome FormatDateTime(in ScalarDescriptor d, in NativeVariant input, int namedFormat, uint lcid = 0)
     {
+        NativeVariant copy = input;
+        if (OleAut.Binding != OleAutBinding.Platform)
+        {
+            if (!TryResolveStandInFormatLcid(d, lcid, out uint effLcid, out ScalarOutcome refusal))
+            {
+                return refusal;
+            }
+            nint sbstr = 0;
+            int shr = StandIns.VarFormatDateTimeCore(&copy, namedFormat, 0, effLcid, &sbstr);
+            return MapFormatResult(d, shr, sbstr);
+        }
         if (GuardFormatLcid(d, lcid) is { } refused)
         {
             return refused;
         }
-        NativeVariant copy = input;
         int hr = OleAut.VarFormatDateTime(&copy, namedFormat, 0, out nint bstr);
         return MapFormatResult(d, hr, bstr);
     }
@@ -162,6 +229,16 @@ public static unsafe class ScalarFormat
     /// <summary><c>WeekdayName</c> via oleaut32 <c>VarWeekdayName</c> (r-expr-1b/date-names, r-q47-bigint-expr-edges/meta-*).</summary>
     public static ScalarOutcome WeekdayName(in ScalarDescriptor d, int weekday, bool abbrev, int firstDay, uint lcid = 0)
     {
+        if (OleAut.Binding != OleAutBinding.Platform)
+        {
+            if (!TryResolveStandInFormatLcid(d, lcid, out uint effLcid, out ScalarOutcome refusal))
+            {
+                return refusal;
+            }
+            nint sbstr = 0;
+            int shr = StandIns.VarWeekdayNameCore(weekday, abbrev ? 1 : 0, firstDay, 0, effLcid, &sbstr);
+            return MapFormatResult(d, shr, sbstr);
+        }
         if (GuardFormatLcid(d, lcid) is { } refused)
         {
             return refused;
@@ -173,6 +250,16 @@ public static unsafe class ScalarFormat
     /// <summary><c>MonthName</c> via oleaut32 <c>VarMonthName</c> (r-expr-1b/date-names).</summary>
     public static ScalarOutcome MonthName(in ScalarDescriptor d, int month, bool abbrev, uint lcid = 0)
     {
+        if (OleAut.Binding != OleAutBinding.Platform)
+        {
+            if (!TryResolveStandInFormatLcid(d, lcid, out uint effLcid, out ScalarOutcome refusal))
+            {
+                return refusal;
+            }
+            nint sbstr = 0;
+            int shr = StandIns.VarMonthNameCore(month, abbrev ? 1 : 0, 0, effLcid, &sbstr);
+            return MapFormatResult(d, shr, sbstr);
+        }
         if (GuardFormatLcid(d, lcid) is { } refused)
         {
             return refused;

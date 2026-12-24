@@ -237,7 +237,7 @@ public sealed unsafe class StandInComparisonTests
     [Fact]
     public void Unimplemented_entry_points_and_unsupported_forms_return_not_available_in_the_stand_ins()
     {
-        // W-02/shared-scalar-services: unsupported LCIDs/flags, GetUserDefaultLCID, VarFormat*,
+        // W-02/shared-scalar-services: unsupported LCIDs/flags, GetUserDefaultLCID,
         // CreateErrorInfo, and ByRef/Record forms stay NotAvailableOnPlatform.
         NativeVariant a = V(VarType.I4, 5), b = V(VarType.I4, 3), r = default;
         NativeVariant d = D(1.5);
@@ -2571,18 +2571,46 @@ public sealed unsafe class StandInComparisonTests
             ("a\uFFFEb", "ab"),
             ("\0", "\uFFFE"),
             ("\uFFFE", "\0"),
+            // r-def-expr-sql/str-stored-instr-strcomp (#1841, #5415, #7021): Tx ID=8 & ID=18 + remaining Tx edges
+            ("\u00A0", " "),
+            (" ", "\u00A0"),
+            ("\u00A0", ""),
+            ("a\u00A0b", "a b"),
+            ("\uD834\uDD1E", "a"),
+            ("\uD834\uDD1E", "A"),
+            ("a", "\uD834\uDD1E"),
+            ("\uD834\uDD1E", "\uD834\uDD1E"),
+            ("\u200B", ""),
+            ("\u200B", " "),
+            ("\u00AD", ""),
+            ("\u00AD", "a"),
+            ("\uFEFFbom", "bom"),
+            ("\uD800", "a"),
+            ("\uDC00", "a"),
+            ("\uDC00\uD800", "a"),
+            ("e\u0301", "\u00E9"),
+            ("\u00C5", "\u212B"),
+            ("\u0130", "i"),
+            ("\u0131", "i"),
         ];
+        List<string> portableDiffs = [];
+        List<string> fallbackDiffs = [];
         foreach (var (l, r) in pairs)
         {
             Assert.True(win.TryCompare(l, r, out int w));
             Assert.True(portable.TryCompare(l, r, out int p));
-            Assert.Equal((l, r, w), (l, r, p));
+            if (w != p) portableDiffs.Add($"portable('{Escape(l)}', '{Escape(r)}'): win={w} portable={p}");
             // Also verify the self-contained invariant-globalization fallback matches WindowsTextCollation on non-NUL pairs.
             if (!l.Contains('\0') && !r.Contains('\0'))
             {
-                Assert.Equal((l, r, w), (l, r, CalcDb.Values.Scalar.PortableTextCollation.CompareInvariantFallback(l, r)));
+                int f = CalcDb.Values.Scalar.PortableTextCollation.CompareInvariantFallback(l, r);
+                if (w != f) fallbackDiffs.Add($"fallback('{Escape(l)}', '{Escape(r)}'): win={w} fallback={f}");
             }
         }
+        Assert.True(portableDiffs.Count == 0, "Portable diffs:\n" + string.Join("\n", portableDiffs));
+        Assert.True(fallbackDiffs.Count == 0, "Fallback diffs:\n" + string.Join("\n", fallbackDiffs));
+
+        static string Escape(string s) => string.Concat(s.Select(c => c is >= ' ' and <= '~' ? c.ToString() : $"\\u{(int)c:X4}"));
 
         // Invalid LCID returns false from TryCompare cleanly (matching WindowsTextCollation).
         Assert.False(CalcDb.Values.Scalar.PortableTextCollation.For(0x0009_FFFFu).TryCompare("a", "a", out _));
@@ -2593,6 +2621,8 @@ public sealed unsafe class StandInComparisonTests
             _ = portable.Compare("a\0b", "a\0B");
             _ = portable.Compare("ß", "ss");
             _ = portable.Compare("a\uFFFEb", "ab");
+            _ = portable.Compare("\u00A0", " ");
+            _ = portable.Compare("\uD834\uDD1E", "a");
         }
         long minBytes = long.MaxValue;
         for (int attempt = 0; attempt < 5; attempt++)
@@ -2603,6 +2633,8 @@ public sealed unsafe class StandInComparisonTests
                 _ = portable.Compare("a\0b", "a\0B");
                 _ = portable.Compare("ß", "ss");
                 _ = portable.Compare("a\uFFFEb", "ab");
+                _ = portable.Compare("\u00A0", " ");
+                _ = portable.Compare("\uD834\uDD1E", "a");
             }
             minBytes = Math.Min(minBytes, GC.GetAllocatedBytesForCurrentThread() - before);
             if (minBytes == 0) break;
@@ -2869,5 +2901,366 @@ public sealed unsafe class StandInComparisonTests
         }
 
         Assert.True(diffs.Count == 0, $"{diffs.Count} diffs:\n" + string.Join("\n", diffs));
+    }
+
+    [WindowsFact]
+    public void Format_and_date_name_standins_match_oleaut32_byte_for_byte()
+    {
+        OleAutTable real = Real();
+        uint lcid = real.GetUserDefaultLCID();
+        Assert.True(StandIns.TryGetLocaleProfile(lcid, out _), $"Host LCID {lcid} (0x{lcid:X4}) should be profiled.");
+
+        List<string> diffs = [];
+        int compared = 0;
+
+        string ReadAndFree(OleAutTable t, nint b)
+        {
+            if (b == 0) return "<null>";
+            try
+            {
+                return new string((char*)b, 0, (int)t.SysStringLen(b));
+            }
+            finally
+            {
+                t.SysFreeString(b);
+            }
+        }
+
+        void CompareBstr(string label, int hrReal, nint bReal, int hrStand, nint bStand)
+        {
+            string sReal = hrReal == OleAut.S_OK ? ReadAndFree(real, bReal) : (bReal != 0 ? ReadAndFree(real, bReal) : "-");
+            string sStand = hrStand == OleAut.S_OK ? ReadAndFree(Stand, bStand) : (bStand != 0 ? ReadAndFree(Stand, bStand) : "-");
+            if (hrReal != hrStand || (hrReal == OleAut.S_OK && sReal != sStand))
+            {
+                diffs.Add($"{label}: real={OleAut.Hr(hrReal)} '{sReal}' | stand={OleAut.Hr(hrStand)} '{sStand}'");
+            }
+            compared++;
+        }
+
+        // 1. VarWeekdayName: weekdays -1..8, abbrev 0/1/-1/2, firstDay -1..8
+        foreach (int wd in new[] { -1, 0, 1, 2, 3, 4, 5, 6, 7, 8 })
+        {
+            foreach (int abbr in new[] { 0, 1, -1 })
+            {
+                foreach (int fd in new[] { -1, 0, 1, 2, 7, 8 })
+                {
+                    nint ba = 0, bb = 0;
+                    int ha = real.VarWeekdayName(wd, abbr, fd, 0, &ba);
+                    int hb = StandIns.VarWeekdayNameCore(wd, abbr, fd, 0, lcid, &bb);
+                    CompareBstr($"VarWeekdayName({wd}, {abbr}, {fd})", ha, ba, hb, bb);
+                }
+            }
+        }
+
+        // 2. VarMonthName: months -1..13, abbrev 0/1/-1
+        foreach (int m in new[] { -1, 0, 1, 2, 6, 12, 13 })
+        {
+            foreach (int abbr in new[] { 0, 1, -1 })
+            {
+                nint ba = 0, bb = 0;
+                int ha = real.VarMonthName(m, abbr, 0, &ba);
+                int hb = StandIns.VarMonthNameCore(m, abbr, 0, lcid, &bb);
+                CompareBstr($"VarMonthName({m}, {abbr})", ha, ba, hb, bb);
+            }
+        }
+
+        // 3. VarFormatNumber / VarFormatCurrency / VarFormatPercent
+        VariantSpec[] numInputs =
+        [
+            new("Empty", VarType.Empty),
+            new("Null", VarType.Null),
+            new("UI1(5)", VarType.UI1, 5),
+            new("I2(-7)", VarType.I2, unchecked((ushort)-7)),
+            new("I4(0)", VarType.I4, 0),
+            new("I4(1234567)", VarType.I4, 1234567),
+            new("I4(-1234567)", VarType.I4, unchecked((uint)-1234567)),
+            new("I8(1234567890123)", VarType.I8, 1234567890123L),
+            new("R4(0.5)", VarType.R4, (uint)BitConverter.SingleToInt32Bits(0.5f)),
+            new("R8(0.5)", VarType.R8, BitConverter.DoubleToInt64Bits(0.5)),
+            new("R8(1.5)", VarType.R8, BitConverter.DoubleToInt64Bits(1.5)),
+            new("R8(2.5)", VarType.R8, BitConverter.DoubleToInt64Bits(2.5)),
+            new("R8(-0.5)", VarType.R8, BitConverter.DoubleToInt64Bits(-0.5)),
+            new("R8(-1.5)", VarType.R8, BitConverter.DoubleToInt64Bits(-1.5)),
+            new("R8(-2.5)", VarType.R8, BitConverter.DoubleToInt64Bits(-2.5)),
+            new("R8(-0.001)", VarType.R8, BitConverter.DoubleToInt64Bits(-0.001)),
+            new("R8(1234.565)", VarType.R8, BitConverter.DoubleToInt64Bits(1234.565)),
+            new("R8(1234.575)", VarType.R8, BitConverter.DoubleToInt64Bits(1234.575)),
+            new("R8(0.1234)", VarType.R8, BitConverter.DoubleToInt64Bits(0.1234)),
+            new("R8(-0.005)", VarType.R8, BitConverter.DoubleToInt64Bits(-0.005)),
+            new("CY(1234.5678)", VarType.Currency, 12345678),
+            new("CY(-1234.56)", VarType.Currency, -12345600),
+            new("Dec(9.995)", VarType.Decimal, Dec: DecimalValue.FromDecimal(9.995m)),
+            new("Dec(-0.5)", VarType.Decimal, Dec: DecimalValue.FromDecimal(-0.5m)),
+            new("Bool(T)", VarType.Bool, 0xFFFF),
+            new("Bool(F)", VarType.Bool, 0),
+            new("Bstr('')", VarType.Bstr, Text: ""),
+            new("Bstr('abc')", VarType.Bstr, Text: "abc"),
+            new("Bstr('1234.5')", VarType.Bstr, Text: "1234.5"),
+            new("Bstr('-0.5')", VarType.Bstr, Text: "-0.5"),
+            new("Bstr(null)", VarType.Bstr, Text: null),
+        ];
+
+        (int NumDig, int Lead, int Parens, int Group)[] numOpts =
+        [
+            (-1, -2, -2, -2),
+            (0, -2, -2, -2),
+            (2, -1, 0, -1),
+            (2, 0, -1, 0),
+            (0, 0, -1, 0),
+            (3, -1, -1, -1),
+            (99, -2, -2, -2),
+            (100, -2, -2, -2),
+            (-2, -2, -2, -2), // invalid numDig
+            (2, 1, -2, -2),   // invalid incLead
+            (2, -2, 1, -2),   // invalid useParens
+            (2, -2, -2, 1),   // invalid group
+        ];
+
+        foreach (VariantSpec spec in numInputs)
+        {
+            foreach (var (nd, lead, par, grp) in numOpts)
+            {
+                NativeVariant va = spec.Build(real), vb = spec.Build(Stand);
+                try
+                {
+                    nint ba = 0, bb = 0;
+                    CompareBstr($"VarFormatNumber({spec.Name}, {nd},{lead},{par},{grp})",
+                        real.VarFormatNumber(&va, nd, lead, par, grp, 0, &ba), ba,
+                        StandIns.VarFormatNumberCore(&vb, nd, lead, par, grp, 0, lcid, &bb), bb);
+
+                    ba = 0; bb = 0;
+                    CompareBstr($"VarFormatCurrency({spec.Name}, {nd},{lead},{par},{grp})",
+                        real.VarFormatCurrency(&va, nd, lead, par, grp, 0, &ba), ba,
+                        StandIns.VarFormatCurrencyCore(&vb, nd, lead, par, grp, 0, lcid, &bb), bb);
+
+                    ba = 0; bb = 0;
+                    CompareBstr($"VarFormatPercent({spec.Name}, {nd},{lead},{par},{grp})",
+                        real.VarFormatPercent(&va, nd, lead, par, grp, 0, &ba), ba,
+                        StandIns.VarFormatPercentCore(&vb, nd, lead, par, grp, 0, lcid, &bb), bb);
+                }
+                finally
+                {
+                    _ = real.VariantClear(&va);
+                    _ = Stand.VariantClear(&vb);
+                }
+            }
+        }
+
+        // 4. VarFormatDateTime: namedFormat -1..5 across date/numeric/string/empty/null inputs
+        VariantSpec[] dtInputs =
+        [
+            new("Empty", VarType.Empty),
+            new("Null", VarType.Null),
+            new("Date(0)", VarType.Date, BitConverter.DoubleToInt64Bits(0.0)),
+            new("Date(0.5)", VarType.Date, BitConverter.DoubleToInt64Bits(0.5)),
+            new("Date(2024-03-05)", VarType.Date, BitConverter.DoubleToInt64Bits(45356.0)),
+            new("Date(2024-03-05 14:07:09)", VarType.Date, BitConverter.DoubleToInt64Bits(45356.0 + (14 * 3600 + 7 * 60 + 9) / 86400.0)),
+            new("Date(-0.25)", VarType.Date, BitConverter.DoubleToInt64Bits(-0.25)),
+            new("I4(45356)", VarType.I4, 45356),
+            new("Bstr('2024-03-05')", VarType.Bstr, Text: "2024-03-05"),
+            new("Bstr('2024-03-05 14:07:09')", VarType.Bstr, Text: "2024-03-05 14:07:09"),
+            new("Bstr('')", VarType.Bstr, Text: ""),
+            new("Bstr('not-a-date')", VarType.Bstr, Text: "not-a-date"),
+        ];
+        foreach (VariantSpec spec in dtInputs)
+        {
+            foreach (int nf in new[] { -1, 0, 1, 2, 3, 4, 5 })
+            {
+                NativeVariant va = spec.Build(real), vb = spec.Build(Stand);
+                try
+                {
+                    nint ba = 0, bb = 0;
+                    CompareBstr($"VarFormatDateTime({spec.Name}, {nf})",
+                        real.VarFormatDateTime(&va, nf, 0, &ba), ba,
+                        StandIns.VarFormatDateTimeCore(&vb, nf, 0, lcid, &bb), bb);
+                }
+                finally
+                {
+                    _ = real.VariantClear(&va);
+                    _ = Stand.VariantClear(&vb);
+                }
+            }
+        }
+
+        // 5. VarFormat: null/empty, named numeric/date, custom numeric/date/text patterns, multi-section, week rules
+        (VariantSpec Input, string? Pattern, int FirstDay, int FirstWeek)[] fmtCases =
+        [
+            // Null / empty format
+            (new("I4(123)", VarType.I4, 123), null, 1, 1),
+            (new("I4(123)", VarType.I4, 123), "", 1, 1),
+            (new("Null", VarType.Null), null, 1, 1),
+            (new("Null", VarType.Null), "", 1, 1),
+            (new("Empty", VarType.Empty), "", 1, 1),
+            (new("Bool(T)", VarType.Bool, 0xFFFF), "", 1, 1),
+            (new("Bool(F)", VarType.Bool, 0), "", 1, 1),
+            (new("Bstr('hello')", VarType.Bstr, Text: "hello"), "", 1, 1),
+            (new("Date(2024-03-05 14:07:09)", VarType.Date, BitConverter.DoubleToInt64Bits(45356.0 + (14 * 3600 + 7 * 60 + 9) / 86400.0)), "", 1, 1),
+
+            // Named numeric formats
+            (new("R8(1234.567)", VarType.R8, BitConverter.DoubleToInt64Bits(1234.567)), "General Number", 1, 1),
+            (new("R8(1234.567)", VarType.R8, BitConverter.DoubleToInt64Bits(1234.567)), "Currency", 1, 1),
+            (new("CY(-1234.56)", VarType.Currency, -12345600), "Currency", 1, 1),
+            (new("R8(1234.567)", VarType.R8, BitConverter.DoubleToInt64Bits(1234.567)), "Fixed", 1, 1),
+            (new("R8(1234.567)", VarType.R8, BitConverter.DoubleToInt64Bits(1234.567)), "Standard", 1, 1),
+            (new("R8(0.5678)", VarType.R8, BitConverter.DoubleToInt64Bits(0.5678)), "Percent", 1, 1),
+            (new("R8(1234.567)", VarType.R8, BitConverter.DoubleToInt64Bits(1234.567)), "Scientific", 1, 1),
+            (new("I4(1)", VarType.I4, 1), "Yes/No", 1, 1),
+            (new("I4(0)", VarType.I4, 0), "Yes/No", 1, 1),
+            (new("Bool(F)", VarType.Bool, 0), "True/False", 1, 1),
+            (new("Bool(T)", VarType.Bool, 0xFFFF), "On/Off", 1, 1),
+            (new("Null", VarType.Null), "Currency", 1, 1),
+            (new("Null", VarType.Null), "Yes/No", 1, 1),
+
+            // Named date/time formats
+            (new("Date(2024-03-05 14:07:09)", VarType.Date, BitConverter.DoubleToInt64Bits(45356.0 + (14 * 3600 + 7 * 60 + 9) / 86400.0)), "General Date", 1, 1),
+            (new("Date(2024-03-05 14:07:09)", VarType.Date, BitConverter.DoubleToInt64Bits(45356.0 + (14 * 3600 + 7 * 60 + 9) / 86400.0)), "Long Date", 1, 1),
+            (new("Date(2024-03-05 14:07:09)", VarType.Date, BitConverter.DoubleToInt64Bits(45356.0 + (14 * 3600 + 7 * 60 + 9) / 86400.0)), "Medium Date", 1, 1),
+            (new("Date(2024-03-05 14:07:09)", VarType.Date, BitConverter.DoubleToInt64Bits(45356.0 + (14 * 3600 + 7 * 60 + 9) / 86400.0)), "Short Date", 1, 1),
+            (new("Date(2024-03-05 14:07:09)", VarType.Date, BitConverter.DoubleToInt64Bits(45356.0 + (14 * 3600 + 7 * 60 + 9) / 86400.0)), "Long Time", 1, 1),
+            (new("Date(2024-03-05 14:07:09)", VarType.Date, BitConverter.DoubleToInt64Bits(45356.0 + (14 * 3600 + 7 * 60 + 9) / 86400.0)), "Medium Time", 1, 1),
+            (new("Date(2024-03-05 14:07:09)", VarType.Date, BitConverter.DoubleToInt64Bits(45356.0 + (14 * 3600 + 7 * 60 + 9) / 86400.0)), "Short Time", 1, 1),
+
+            // Custom numeric formats
+            (new("I4(42)", VarType.I4, 42), "0000", 1, 1),
+            (new("I4(-5)", VarType.I4, unchecked((uint)-5)), "0000", 1, 1),
+            (new("I4(-5)", VarType.I4, unchecked((uint)-5)), "0;", 1, 1),
+            (new("I4(0)", VarType.I4, 0), "0;(0);", 1, 1),
+            (new("Null", VarType.Null), "0;(0);z;", 1, 1),
+            (new("R8(1e30)", VarType.R8, BitConverter.DoubleToInt64Bits(1e30)), "0.00E+00", 1, 1),
+            (new("R8(1e-20)", VarType.R8, BitConverter.DoubleToInt64Bits(1e-20)), "Scientific", 1, 1),
+            (new("Bstr(null)", VarType.Bstr, Text: null), "0.00", 1, 1),
+            (new("Date(100-01-01)", VarType.Date, BitConverter.DoubleToInt64Bits(-657434.0)), "yyyy-mm-dd", 1, 1),
+            (new("Date(9999-12-31)", VarType.Date, BitConverter.DoubleToInt64Bits(2958465.0)), "yyyy-mm-dd", 1, 1),
+            (new("Date(9999-12-31)", VarType.Date, BitConverter.DoubleToInt64Bits(2958465.0)), "ww", 2, 2),
+            (new("I4(7)", VarType.I4, 7), "000", 1, 1),
+            (new("I4(0)", VarType.I4, 0), "#", 1, 1),
+            (new("R8(0.5)", VarType.R8, BitConverter.DoubleToInt64Bits(0.5)), "#.00", 1, 1),
+            (new("R8(1234.5)", VarType.R8, BitConverter.DoubleToInt64Bits(1234.5)), "0", 1, 1),
+            (new("R8(-1234.5)", VarType.R8, BitConverter.DoubleToInt64Bits(-1234.5)), "0", 1, 1),
+            (new("R8(2.5)", VarType.R8, BitConverter.DoubleToInt64Bits(2.5)), "0", 1, 1),
+            (new("R8(-2.5)", VarType.R8, BitConverter.DoubleToInt64Bits(-2.5)), "0", 1, 1),
+            (new("R8(1234.5)", VarType.R8, BitConverter.DoubleToInt64Bits(1234.5)), "#,##0.00", 1, 1),
+            (new("R8(1234.5)", VarType.R8, BitConverter.DoubleToInt64Bits(1234.5)), "$#,##0.00", 1, 1),
+            (new("R8(-1234.5)", VarType.R8, BitConverter.DoubleToInt64Bits(-1234.5)), "#,##0.00;(#,##0.00);0.00", 1, 1),
+            (new("R8(0.0)", VarType.R8, BitConverter.DoubleToInt64Bits(0.0)), "#,##0.00;(#,##0.00);\"zero\"", 1, 1),
+            (new("R8(1234.5)", VarType.R8, BitConverter.DoubleToInt64Bits(1234.5)), "#.##", 1, 1),
+            (new("R8(0.5)", VarType.R8, BitConverter.DoubleToInt64Bits(0.5)), "0.00%", 1, 1),
+            (new("R8(12345.678)", VarType.R8, BitConverter.DoubleToInt64Bits(12345.678)), "0.00E+00", 1, 1),
+            (new("R8(0.000123)", VarType.R8, BitConverter.DoubleToInt64Bits(0.000123)), "0.00E-00", 1, 1),
+            (new("R8(12345.6)", VarType.R8, BitConverter.DoubleToInt64Bits(12345.6)), "0.00e+00", 1, 1),
+            (new("R8(1234567)", VarType.R8, BitConverter.DoubleToInt64Bits(1234567)), "#,##0,", 1, 1),
+            (new("I4(-5)", VarType.I4, unchecked((uint)-5)), "0;(0)", 1, 1),
+            (new("I4(5)", VarType.I4, 5), "\\000", 1, 1),
+            (new("I4(5)", VarType.I4, 5), "\"id=\"000", 1, 1),
+            (new("I4(1)", VarType.I4, 1), "pos;neg;zero;nil", 1, 1),
+            (new("I4(-1)", VarType.I4, unchecked((uint)-1)), "pos;neg;zero;nil", 1, 1),
+            (new("I4(0)", VarType.I4, 0), "pos;neg;zero;nil", 1, 1),
+            (new("Null", VarType.Null), "pos;neg;zero;nil", 1, 1),
+            (new("Null", VarType.Null), "0;(0);z;nil", 1, 1),
+            (new("Null", VarType.Null), "0.00", 1, 1),
+            (new("Bstr('')", VarType.Bstr, Text: ""), "0.00", 1, 1),
+            (new("Bstr('abc')", VarType.Bstr, Text: "abc"), "0.00", 1, 1),
+            (new("Bstr('12.3')", VarType.Bstr, Text: "12.3"), "0.00", 1, 1),
+
+            // Custom date/time formats
+            (new("Date(2024-03-05 14:07:09)", VarType.Date, BitConverter.DoubleToInt64Bits(45356.0 + (14 * 3600 + 7 * 60 + 9) / 86400.0)), "yyyy-mm-dd hh:nn:ss", 1, 1),
+            (new("Date(2024-03-05 14:07:09)", VarType.Date, BitConverter.DoubleToInt64Bits(45356.0 + (14 * 3600 + 7 * 60 + 9) / 86400.0)), "yyyy-mm-dd hh:mm:ss", 1, 1),
+            (new("Date(2024-03-05 14:07:09)", VarType.Date, BitConverter.DoubleToInt64Bits(45356.0 + (14 * 3600 + 7 * 60 + 9) / 86400.0)), "yyyy\\/mm\\/dd", 1, 1),
+            (new("Date(2024-03-05 14:07:09)", VarType.Date, BitConverter.DoubleToInt64Bits(45356.0 + (14 * 3600 + 7 * 60 + 9) / 86400.0)), "d/m/yy", 1, 1),
+            (new("Date(2024-03-05 14:07:09)", VarType.Date, BitConverter.DoubleToInt64Bits(45356.0 + (14 * 3600 + 7 * 60 + 9) / 86400.0)), "dddd, mmmm d, yyyy", 1, 1),
+            (new("Date(2024-03-05 14:07:09)", VarType.Date, BitConverter.DoubleToInt64Bits(45356.0 + (14 * 3600 + 7 * 60 + 9) / 86400.0)), "ddd mmm", 1, 1),
+            (new("Date(2024-03-05 14:07:09)", VarType.Date, BitConverter.DoubleToInt64Bits(45356.0 + (14 * 3600 + 7 * 60 + 9) / 86400.0)), "ddddd", 1, 1),
+            (new("Date(2024-03-05 14:07:09)", VarType.Date, BitConverter.DoubleToInt64Bits(45356.0 + (14 * 3600 + 7 * 60 + 9) / 86400.0)), "dddddd", 1, 1),
+            (new("Date(2024-03-05 14:07:09)", VarType.Date, BitConverter.DoubleToInt64Bits(45356.0 + (14 * 3600 + 7 * 60 + 9) / 86400.0)), "ttttt", 1, 1),
+            (new("Date(2024-03-05 14:07:09)", VarType.Date, BitConverter.DoubleToInt64Bits(45356.0 + (14 * 3600 + 7 * 60 + 9) / 86400.0)), "c", 1, 1),
+            (new("Date(2024-03-05 00:00:00)", VarType.Date, BitConverter.DoubleToInt64Bits(45356.0)), "h:nn AM/PM", 1, 1),
+            (new("Date(2024-03-05 12:00:00)", VarType.Date, BitConverter.DoubleToInt64Bits(45356.5)), "h:nn AM/PM", 1, 1),
+            (new("Date(2024-03-05 14:07:09)", VarType.Date, BitConverter.DoubleToInt64Bits(45356.0 + (14 * 3600 + 7 * 60 + 9) / 86400.0)), "h:nn AM/PM", 1, 1),
+            (new("Date(2024-03-05 14:07:09)", VarType.Date, BitConverter.DoubleToInt64Bits(45356.0 + (14 * 3600 + 7 * 60 + 9) / 86400.0)), "h:nn a/p", 1, 1),
+            (new("Date(2024-03-05 14:07:09)", VarType.Date, BitConverter.DoubleToInt64Bits(45356.0 + (14 * 3600 + 7 * 60 + 9) / 86400.0)), "hh:nn:ss ampm", 1, 1),
+            (new("Date(2024-03-05 14:07:09)", VarType.Date, BitConverter.DoubleToInt64Bits(45356.0 + (14 * 3600 + 7 * 60 + 9) / 86400.0)), "q", 1, 1),
+            (new("Date(2024-03-05 14:07:09)", VarType.Date, BitConverter.DoubleToInt64Bits(45356.0 + (14 * 3600 + 7 * 60 + 9) / 86400.0)), "y", 1, 1),
+            (new("Date(2024-03-05 14:07:09)", VarType.Date, BitConverter.DoubleToInt64Bits(45356.0 + (14 * 3600 + 7 * 60 + 9) / 86400.0)), "w", 1, 1),
+            (new("Date(2024-03-05 14:07:09)", VarType.Date, BitConverter.DoubleToInt64Bits(45356.0 + (14 * 3600 + 7 * 60 + 9) / 86400.0)), "ww", 1, 1),
+            (new("Date(2024-12-30)", VarType.Date, BitConverter.DoubleToInt64Bits(45656.0)), "ww", 2, 2),
+            (new("Date(2024-12-30)", VarType.Date, BitConverter.DoubleToInt64Bits(45656.0)), "ww", 1, 1),
+            (new("Date(2024-12-30)", VarType.Date, BitConverter.DoubleToInt64Bits(45656.0)), "ww", 0, 0),
+            (new("R8(0.5)", VarType.R8, BitConverter.DoubleToInt64Bits(0.5)), "hh:nn", 1, 1),
+            (new("R8(-0.25)", VarType.R8, BitConverter.DoubleToInt64Bits(-0.25)), "yyyy-mm-dd hh:nn", 1, 1),
+            (new("I4(0)", VarType.I4, 0), "yyyy-mm-dd", 1, 1),
+            (new("Null", VarType.Null), "yyyy-mm-dd hh:nn:ss", 1, 1),
+            (new("I4(1)", VarType.I4, 1), "0", 8, 1),  // invalid firstDay
+            (new("I4(1)", VarType.I4, 1), "0", 1, 4),  // invalid firstWeek
+
+            // Custom text formats
+            (new("Bstr('abc')", VarType.Bstr, Text: "abc"), ">", 1, 1),
+            (new("Bstr('AbC')", VarType.Bstr, Text: "AbC"), "<", 1, 1),
+            (new("Bstr('')", VarType.Bstr, Text: ""), ">", 1, 1),
+            (new("Bstr('ab')", VarType.Bstr, Text: "ab"), "@@@@", 1, 1),
+            (new("Bstr('ab')", VarType.Bstr, Text: "ab"), "!@@@@", 1, 1),
+            (new("Bstr('123')", VarType.Bstr, Text: "123"), "&&&&&", 1, 1),
+            (new("Bstr('1234')", VarType.Bstr, Text: "1234"), "@@-@@", 1, 1),
+            (new("Bstr('123456')", VarType.Bstr, Text: "123456"), "@@-@@", 1, 1),
+            (new("Bstr('123456')", VarType.Bstr, Text: "123456"), "@@-@@x", 1, 1),
+            (new("Bstr('123456')", VarType.Bstr, Text: "123456"), "!@@-@@", 1, 1),
+            (new("Bstr('123456')", VarType.Bstr, Text: "123456"), "!@@-@@x", 1, 1),
+            (new("Bstr('')", VarType.Bstr, Text: ""), "@;empty", 1, 1),
+            (new("Null", VarType.Null), "@;empty", 1, 1),
+        ];
+
+        foreach (var (spec, pat, fd, fw) in fmtCases)
+        {
+            NativeVariant va = spec.Build(real), vb = spec.Build(Stand);
+            try
+            {
+                nint ba = 0, bb = 0;
+                int ha, hb;
+                if (pat is null)
+                {
+                    ha = real.VarFormat(&va, null, fd, fw, 0, &ba);
+                    hb = StandIns.VarFormatCore(&vb, null, fd, fw, 0, lcid, &bb);
+                }
+                else
+                {
+                    fixed (char* p = pat)
+                    {
+                        ha = real.VarFormat(&va, p, fd, fw, 0, &ba);
+                        hb = StandIns.VarFormatCore(&vb, p, fd, fw, 0, lcid, &bb);
+                    }
+                }
+                CompareBstr($"VarFormat({spec.Name}, '{pat ?? "<null>"}', {fd},{fw})", ha, ba, hb, bb);
+            }
+            finally
+            {
+                _ = real.VariantClear(&va);
+                _ = Stand.VariantClear(&vb);
+            }
+        }
+
+        // Verify direct Stand.* table entries (deterministic en-US 0x0409) and honest NotAvailableOnPlatform refusals
+        {
+            nint b = 0;
+            Assert.Equal(OleAut.S_OK, Stand.VarWeekdayName(1, 0, 1, 0, &b));
+            Assert.Equal("Sunday", ReadAndFree(Stand, b));
+            Assert.Equal(OleAut.S_OK, Stand.VarMonthName(2, 0, 0, &b));
+            Assert.Equal("February", ReadAndFree(Stand, b));
+            Assert.Equal(OleAut.NotAvailableOnPlatform, Stand.VarWeekdayName(1, 0, 1, 1, &b));
+            Assert.Equal(OleAut.NotAvailableOnPlatform, Stand.VarMonthName(1, 0, 1, &b));
+            NativeVariant vNum = D(-1234.56);
+            Assert.Equal(OleAut.S_OK, Stand.VarFormatCurrency(&vNum, -1, -2, -2, -2, 0, &b));
+            Assert.Equal("($1,234.56)", ReadAndFree(Stand, b));
+            Assert.Equal(OleAut.NotAvailableOnPlatform, Stand.VarFormatNumber(&vNum, 2, -2, -2, -2, 1, &b));
+            Assert.Equal(OleAut.NotAvailableOnPlatform, Stand.VarFormatNumber(&vNum, 256, -2, -2, -2, 0, &b));
+            Assert.Equal(OleAut.NotAvailableOnPlatform, Stand.VarFormatDateTime(&vNum, 0, 1, &b));
+            Assert.Equal(OleAut.NotAvailableOnPlatform, Stand.VarFormat(&vNum, null, 1, 1, 1, &b));
+            Assert.Equal(OleAut.NotAvailableOnPlatform, StandIns.VarWeekdayNameCore(1, 0, 1, 0, 0x0415 /* unprofiled pl-PL */, &b));
+            NativeVariant byRef = new() { Vt = (ushort)(VarType.ByRef | VarType.I4), Pointer = (nint)(&vNum.Int64) };
+            Assert.Equal(OleAut.NotAvailableOnPlatform, Stand.VarFormatNumber(&byRef, 2, -2, -2, -2, 0, &b));
+            Assert.Equal(OleAut.NotAvailableOnPlatform, Stand.VarFormatDateTime(&byRef, 0, 0, &b));
+            Assert.Equal(OleAut.NotAvailableOnPlatform, Stand.VarFormat(&byRef, null, 1, 1, 0, &b));
+        }
+
+        Assert.True(diffs.Count == 0, $"{diffs.Count} format stand-in diffs (compared={compared}, first 60):\n" + string.Join("\n", diffs.Take(60)));
+        Assert.True(compared >= 1000, $"compared={compared}");
     }
 }

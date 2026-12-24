@@ -112,7 +112,10 @@ public sealed class PortableTextCollation : TextCollation
     {
         for (int i = 0; i < span.Length; i++)
         {
-            if (span[i] is '\u00DF' or '\u1E9E' or '\u00E6' or '\u00C6' or '\u0153' or '\u0152' or '\u00DE' or '\u00FE' or '\uFFFE')
+            char c = span[i];
+            if (c is '\u00DF' or '\u1E9E' or '\u00E6' or '\u00C6' or '\u0153' or '\u0152' or '\u00DE' or '\u00FE'
+                or '\uFFFE' or '\u00A0' or '\u200B'
+                or (>= '\uD800' and <= '\uD83F'))
             {
                 return true;
             }
@@ -147,7 +150,8 @@ public sealed class PortableTextCollation : TextCollation
         int pos = 0;
         for (int i = 0; i < src.Length; i++)
         {
-            switch (src[i])
+            char c = src[i];
+            switch (c)
             {
                 case '\uFFFE':
                     // Windows CompareStringW treats U+FFFE as zero-weight/ignorable, whereas ICU treats it
@@ -173,8 +177,43 @@ public sealed class PortableTextCollation : TextCollation
                     dst[pos++] = 't';
                     dst[pos++] = 'h';
                     break;
+                case '\u00A0':
+                    // r-def-expr-sql/str-stored-instr-strcomp (#1841, Tx ID=18): Windows CompareStringW gives U+00A0
+                    // (NO-BREAK SPACE) primary weight 0x0704 > U+0020 (0x0702) and < punctuation/digits/letters,
+                    // whereas ICU with IgnoreCase maps U+00A0 onto U+0020. U+203F (UNDERTIE, non-compat) has a distinct
+                    // UCA primary weight strictly > U+0020 and strictly < ASCII punctuation/digits/letters.
+                    dst[pos++] = '\u203F';
+                    break;
+                case '\u200B':
+                    // Windows CompareStringW gives U+200B (ZWSP) a non-ignorable weight (> ' ' and > U+00A0, < 'a'),
+                    // whereas ICU UCA treats it as ignorable (0 weight). U+2040 (CHARACTER TIE, non-compat) sorts
+                    // strictly after U+203F/space and strictly before ASCII punctuation/digits/letters.
+                    dst[pos++] = '\u2040';
+                    break;
                 default:
-                    dst[pos++] = src[i];
+                    if (c is >= '\uD800' and <= '\uD83F'
+                        && i + 1 < src.Length
+                        && char.IsLowSurrogate(src[i + 1]))
+                    {
+                        var rune = new System.Text.Rune(c, src[i + 1]);
+                        int cp = rune.Value;
+                        UnicodeCategory cat = System.Text.Rune.GetUnicodeCategory(rune);
+                        if (cp is >= 0x10000 and <= 0x1FFFD
+                            && cat is UnicodeCategory.OtherSymbol or UnicodeCategory.MathSymbol
+                                or UnicodeCategory.CurrencySymbol or UnicodeCategory.ModifierSymbol
+                                or UnicodeCategory.OtherPunctuation)
+                        {
+                            // r-def-expr-sql/str-stored-instr-strcomp (#5415, #7021, Tx ID=8 U+1D11E):
+                            // ICU UCA assigns SMP symbols primary weights before Latin 'a', whereas Windows NLS
+                            // CompareStringW sorts them after Latin. Bijectively map U+10000..U+1FFFD to
+                            // Supplementary PUA-A U+F0000..U+FFFFD (2 UTF-16 units, > Latin, order-preserving).
+                            var mapped = new System.Text.Rune(0xF0000 + (cp - 0x10000));
+                            pos += mapped.EncodeToUtf16(dst[pos..]);
+                            i++;
+                            break;
+                        }
+                    }
+                    dst[pos++] = c;
                     break;
             }
         }
@@ -300,13 +339,20 @@ public sealed class PortableTextCollation : TextCollation
         for (int i = 0; i < src.Length; i++)
         {
             char c = src[i];
-            if (c == '\uFFFE') continue;
+            if (c is '\uFFFE' or '\uFEFF') continue;
             // Normalize fullwidth ASCII and katakana -> hiragana to match NORM_IGNOREWIDTH | NORM_IGNOREKANATYPE.
             if (c == '\u3000') c = ' ';
             else if (c is >= '\uFF01' and <= '\uFF5E') c = (char)(c - 0xFF01 + 0x0021);
             else if (c is >= '\u30A1' and <= '\u30F6') c = (char)(c - 0x60);
+            else if (c == '\u212B') c = '\u00C5'; // Angstrom sign -> A-ring (canonical equivalence)
 
             char lower = char.ToLowerInvariant(c);
+            // Fold common Latin base + combining diacritical mark pairs (U+0300..U+0327) to precomposed Latin-1.
+            if (i + 1 < src.Length && TryComposeLatin1(lower, src[i + 1], out char composed))
+            {
+                lower = composed;
+                i++;
+            }
             switch (lower)
             {
                 case '\u00DF': dst[pos++] = 's'; dst[pos++] = 's'; break;
@@ -364,4 +410,24 @@ public sealed class PortableTextCollation : TextCollation
             }
         }
     }
+
+    private static bool TryComposeLatin1(char lowerBase, char combining, out char composed)
+    {
+        composed = (lowerBase, combining) switch
+        {
+            ('a', '\u0300') => '\u00E0', ('a', '\u0301') => '\u00E1', ('a', '\u0302') => '\u00E2',
+            ('a', '\u0303') => '\u00E3', ('a', '\u0308') => '\u00E4', ('a', '\u030A') => '\u00E5',
+            ('c', '\u0327') => '\u00E7',
+            ('e', '\u0300') => '\u00E8', ('e', '\u0301') => '\u00E9', ('e', '\u0302') => '\u00EA', ('e', '\u0308') => '\u00EB',
+            ('i', '\u0300') => '\u00EC', ('i', '\u0301') => '\u00ED', ('i', '\u0302') => '\u00EE', ('i', '\u0308') => '\u00EF',
+            ('n', '\u0303') => '\u00F1',
+            ('o', '\u0300') => '\u00F2', ('o', '\u0301') => '\u00F3', ('o', '\u0302') => '\u00F4',
+            ('o', '\u0303') => '\u00F5', ('o', '\u0308') => '\u00F6',
+            ('u', '\u0300') => '\u00F9', ('u', '\u0301') => '\u00FA', ('u', '\u0302') => '\u00FB', ('u', '\u0308') => '\u00FC',
+            ('y', '\u0301') => '\u00FD', ('y', '\u0308') => '\u00FF',
+            _ => '\0',
+        };
+        return composed != '\0';
+    }
+
 }
