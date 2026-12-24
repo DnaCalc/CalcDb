@@ -32,7 +32,7 @@ public sealed unsafe class Wave80ExprAceParityTests
             TextCompareMode.Database,
             DatabaseCollation.For(new TextSortOrder(0x0409, 0, 0)),
             ExpressionUse.Query,
-            OperatingSystem.IsWindows() ? WindowsTextCollation.For(lcid) : null);
+            OperatingSystem.IsWindows() ? WindowsTextCollation.For(lcid) : PortableTextCollation.For(lcid));
 
     private static ExpressionContext FindContext(uint lcid = 1033) =>
         new(
@@ -40,7 +40,7 @@ public sealed unsafe class Wave80ExprAceParityTests
             TextCompareMode.Database,
             DatabaseCollation.For(new TextSortOrder(0x0409, 0, 0)),
             ExpressionUse.Find,
-            OperatingSystem.IsWindows() ? WindowsTextCollation.For(lcid) : null);
+            OperatingSystem.IsWindows() ? WindowsTextCollation.For(lcid) : PortableTextCollation.For(lcid));
 
     [Fact]
     public void Replace_does_not_fold_fullwidth_A_to_ascii_a_and_keeps_unprobed_fullwidth_case_refused()

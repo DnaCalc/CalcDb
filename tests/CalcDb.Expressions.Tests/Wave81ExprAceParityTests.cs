@@ -56,7 +56,7 @@ public sealed unsafe class Wave81ExprAceParityTests
             TextCompareMode.Database,
             DatabaseCollation.For(new TextSortOrder(0x0409, 0, 0)),
             ExpressionUse.Query,
-            OperatingSystem.IsWindows() ? WindowsTextCollation.For(lcid) : null);
+            OperatingSystem.IsWindows() ? WindowsTextCollation.For(lcid) : PortableTextCollation.For(lcid));
 
     private static ExpressionContext FindContext(uint lcid = 1033) =>
         new(
@@ -64,7 +64,7 @@ public sealed unsafe class Wave81ExprAceParityTests
             TextCompareMode.Database,
             DatabaseCollation.For(new TextSortOrder(0x0409, 0, 0)),
             ExpressionUse.Find,
-            OperatingSystem.IsWindows() ? WindowsTextCollation.For(lcid) : null);
+            OperatingSystem.IsWindows() ? WindowsTextCollation.For(lcid) : PortableTextCollation.For(lcid));
 
     [Fact]
     public void NoSuchFunc_fails_3085_in_query_and_stays_not_modelled_in_find()

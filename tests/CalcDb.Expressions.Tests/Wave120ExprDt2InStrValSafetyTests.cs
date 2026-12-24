@@ -31,7 +31,7 @@ public sealed unsafe class Wave120ExprDt2InStrValSafetyTests
             TextCompareMode.Database,
             DatabaseCollation.For(new TextSortOrder(0x0409, 0, 0)),
             ExpressionUse.Query,
-            OperatingSystem.IsWindows() ? WindowsTextCollation.For(lcid) : null);
+            OperatingSystem.IsWindows() ? WindowsTextCollation.For(lcid) : PortableTextCollation.For(lcid));
 
     // -------------------------------------------------------------------------
     // 1. Wave 118 Follow-Up: ParseValExtendedText numeric-prefix termination & \r refusal

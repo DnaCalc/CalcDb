@@ -19,14 +19,14 @@ public sealed class SubqueryAndDomainSyntaxTests
         TextCompareMode.Database,
         DatabaseCollation.For(new TextSortOrder(0x0409, 0, 0)),
         ExpressionUse.Query,
-        OperatingSystem.IsWindows() ? WindowsTextCollation.For(1033) : null);
+        OperatingSystem.IsWindows() ? WindowsTextCollation.For(1033) : PortableTextCollation.For(1033));
 
     private static readonly ExpressionContext FindContext = new(
         1033,
         TextCompareMode.Database,
         DatabaseCollation.For(new TextSortOrder(0x0409, 0, 0)),
         ExpressionUse.Find,
-        OperatingSystem.IsWindows() ? WindowsTextCollation.For(1033) : null);
+        OperatingSystem.IsWindows() ? WindowsTextCollation.For(1033) : PortableTextCollation.For(1033));
 
     private sealed class EmptySchema : ExpressionSchema;
 

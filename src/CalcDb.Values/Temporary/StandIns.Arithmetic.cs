@@ -167,9 +167,10 @@ internal static unsafe partial class StandIns
             char c = trimmed[i];
             if (!((c is >= '0' and <= '9') || c is '+' or '-' or '.' or 'e' or 'E'))
             {
-                if (IsPureAsciiAlpha(trimmed)
-                    && !trimmed.Equals("true", StringComparison.OrdinalIgnoreCase)
-                    && !trimmed.Equals("false", StringComparison.OrdinalIgnoreCase))
+                if (c == ':'
+                    || (IsPureAsciiAlpha(trimmed)
+                        && !trimmed.Equals("true", StringComparison.OrdinalIgnoreCase)
+                        && !trimmed.Equals("false", StringComparison.OrdinalIgnoreCase)))
                 {
                     hr = OleAut.DISP_E_TYPEMISMATCH;
                     return false;
@@ -177,10 +178,11 @@ internal static unsafe partial class StandIns
                 hr = OleAut.NotAvailableOnPlatform;
                 return false;
             }
-            // Reject trailing sign (e.g. "42-") as locale-dependent grammar; sign is only valid at index 0 or after 'e'/'E'.
+            // Sign is only valid at index 0 or after 'e'/'E'. An internal sign followed by digits (e.g. "2024-03-05")
+            // is a TypeMismatch; a trailing sign (e.g. "42-") is locale-dependent grammar and stays NotAvailableOnPlatform.
             if ((c is '+' or '-') && i > 0 && trimmed[i - 1] is not ('e' or 'E'))
             {
-                hr = OleAut.NotAvailableOnPlatform;
+                hr = i < trimmed.Length - 1 ? OleAut.DISP_E_TYPEMISMATCH : OleAut.NotAvailableOnPlatform;
                 return false;
             }
         }
@@ -366,6 +368,13 @@ internal static unsafe partial class StandIns
             hr = phr;
             return false;
         }
+        if (MathF.Abs(f) >= 1e-22f
+            && parsedDec.High32 == 0 && parsedDec.Low64 == 1 && parsedDec.Scale is > 0 and < 28
+            && Math.Abs((double)f) * DecimalDoublePow10[parsedDec.Scale] < 1.0)
+        {
+            // oleaut32 VarDecFromR4 keeps one trailing zero when 7-digit rounding carries 9.999999xE-(k+1) -> 10 * 10^-(k+1).
+            parsedDec = new DecimalValue((byte)(parsedDec.Scale + 1), parsedDec.Negative, 0, 10);
+        }
         value = parsedDec.High32 == 0 && parsedDec.Low64 == 0 ? default : parsedDec;
         hr = OleAut.S_OK;
         return true;
@@ -442,22 +451,24 @@ internal static unsafe partial class StandIns
                     return false;
                 }
                 return DoubleToCurrency(d, out scaled, out hr);
+            case VarType.Decimal:
+                return DecimalToCurrency(ReadVariantDecimal(v).ToDecimal(), out scaled, out hr);
             case VarType.Bstr:
-            {
-                if (!TryCheckUnambiguousAsciiNumeric(BstrSpan(v->Pointer), out ReadOnlySpan<char> trimmed, out hr))
                 {
-                    scaled = 0;
-                    return false;
+                    if (!TryCheckUnambiguousAsciiNumeric(BstrSpan(v->Pointer), out ReadOnlySpan<char> trimmed, out hr))
+                    {
+                        scaled = 0;
+                        return false;
+                    }
+                    int parseHr = ParseInvariantDecimal(trimmed, out DecimalValue dv);
+                    if (parseHr != OleAut.S_OK)
+                    {
+                        scaled = 0;
+                        hr = parseHr;
+                        return false;
+                    }
+                    return DecimalToCurrency(dv.ToDecimal(), out scaled, out hr);
                 }
-                int parseHr = ParseInvariantDecimal(trimmed, out DecimalValue dv);
-                if (parseHr != OleAut.S_OK)
-                {
-                    scaled = 0;
-                    hr = parseHr;
-                    return false;
-                }
-                return DecimalToCurrency(dv.ToDecimal(), out scaled, out hr);
-            }
             default:
                 scaled = 0;
                 hr = OleAut.NotAvailableOnPlatform;

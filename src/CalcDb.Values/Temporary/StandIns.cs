@@ -14,8 +14,10 @@ namespace CalcDb.Values.Temporary;
 internal static unsafe partial class StandIns
 {
     // SAFEARRAY features (oaidl.h).
-    private const ushort FadfRecord = 0x0020, FadfHaveIid = 0x0040, FadfHaveVartype = 0x0080, FadfBstr = 0x0100,
-        FadfUnknown = 0x0200, FadfDispatch = 0x0400, FadfVariant = 0x0800;
+    private const ushort FadfFixedSize = 0x0010, FadfRecord = 0x0020, FadfHaveIid = 0x0040, FadfHaveVartype = 0x0080,
+        FadfBstr = 0x0100, FadfUnknown = 0x0200, FadfDispatch = 0x0400, FadfVariant = 0x0800;
+
+    private const ushort VariantAlphaBool = 0x0002;
 
     /// <summary>Bytes before a SAFEARRAY descriptor: room for an IID, whose last four bytes hold the element VARTYPE.</summary>
     private const int Hidden = 16;
@@ -459,14 +461,16 @@ internal static unsafe partial class StandIns
         return count;
     }
 
-    private static int ClearElements(nint psa)
+    private static int ClearElements(nint psa) => ClearElementRange(psa, 0, Count(psa));
+
+    private static int ClearElementRange(nint psa, long startIndex, long endIndex)
     {
         ushort features = Features(psa);
         byte* data = (byte*)Data(psa);
-        long count = Count(psa);
-        for (long i = 0; i < count; i++)
+        uint elemSize = ElemSize(psa);
+        for (long i = startIndex; i < endIndex; i++)
         {
-            byte* element = data + (i * ElemSize(psa));
+            byte* element = data + (i * elemSize);
             if ((features & FadfBstr) != 0)
             {
                 FreeBstr(*(nint*)element);
@@ -685,12 +689,73 @@ internal static unsafe partial class StandIns
     private static int SafeArrayUnaccessData(nint psa) => Unlock(psa);
 
     [UnmanagedCallersOnly]
-    private static int SafeArrayRedim(nint psa, SafeArrayBound* bound) => OleAut.NotAvailableOnPlatform;
+    private static int SafeArrayRedim(nint psa, SafeArrayBound* bound)
+    {
+        if (psa == 0 || bound is null)
+        {
+            return OleAut.E_INVALIDARG;
+        }
+        ushort dims = Dims(psa);
+        if (dims == 0)
+        {
+            return OleAut.E_INVALIDARG;
+        }
+        ushort features = Features(psa);
+        if ((features & FadfRecord) != 0)
+        {
+            return OleAut.NotAvailableOnPlatform;
+        }
+        if ((features & FadfFixedSize) != 0 || Locks(psa) > 0)
+        {
+            return OleAut.DISP_E_ARRAYISLOCKED;
+        }
+        if (bound->Count > int.MaxValue)
+        {
+            return OleAut.E_OUTOFMEMORY;
+        }
+        UInt128 innerCount = 1;
+        for (int i = 1; i < dims; i++)
+        {
+            innerCount *= Bounds(psa)[i].Count;
+        }
+        uint elemSize = ElemSize(psa);
+        UInt128 oldTotal = innerCount * Bounds(psa)[0].Count;
+        if (Data(psa) == 0 && oldTotal > 0)
+        {
+            return OleAut.E_INVALIDARG;
+        }
+        UInt128 newTotal = innerCount * bound->Count;
+        if (newTotal > (UInt128)int.MaxValue || newTotal * elemSize > (UInt128)int.MaxValue)
+        {
+            return OleAut.E_OUTOFMEMORY;
+        }
+        if (newTotal == oldTotal)
+        {
+            Bounds(psa)[0] = *bound;
+            return OleAut.S_OK;
+        }
+        if (newTotal < oldTotal)
+        {
+            int clearHr = ClearElementRange(psa, (long)newTotal, (long)oldTotal);
+            if (clearHr != OleAut.S_OK)
+            {
+                return clearHr;
+            }
+        }
+        long newBytes = (long)(newTotal * elemSize);
+        long copyBytes = (long)(Math.Min((long)oldTotal, (long)newTotal) * elemSize);
+        byte* newData = (byte*)NativeMemory.AllocZeroed((nuint)Math.Max(1L, newBytes));
+        if (copyBytes > 0)
+        {
+            Buffer.MemoryCopy((void*)Data(psa), newData, newBytes, copyBytes);
+        }
+        NativeMemory.Free((void*)Data(psa));
+        Data(psa) = (nint)newData;
+        Bounds(psa)[0] = *bound;
+        return OleAut.S_OK;
+    }
 
     // ---- Conversions ----------------------------------------------------------------------------------------------------
-    // Only the numeric family (I2, I4, UI1, R4, R8, CY, BOOL), Empty to a number, and integers to and from text in the one
-    // form every locale writes alike (an optional '-' then decimal digits). Locale-dependent conversions (decimal separator,
-    // dates, currency, flags) return NotAvailableOnPlatform.
 
     [UnmanagedCallersOnly]
     private static int VariantChangeTypeEx(NativeVariant* dest, NativeVariant* src, uint lcid, ushort flags, ushort vt)
@@ -701,79 +766,80 @@ internal static unsafe partial class StandIns
         }
         var target = (VarType)vt;
         var from = (VarType)src->Vt;
-        if (flags != 0 || (from & (VarType.ByRef | VarType.Array)) != 0)
+        if ((flags & ~VariantAlphaBool) != 0 || (from & (VarType.ByRef | VarType.Array)) != 0)
         {
             return OleAut.NotAvailableOnPlatform;
         }
+        if (IsKnownInvalidVarType(from) || IsKnownInvalidVarType(target))
+        {
+            return OleAut.DISP_E_BADVARTYPE;
+        }
+        if (!IsSupportedScalarVarType(from) || !IsSupportedScalarVarType(target))
+        {
+            return OleAut.NotAvailableOnPlatform;
+        }
+        if (from == VarType.Decimal && !IsValidDecimal(src))
+        {
+            return OleAut.E_INVALIDARG;
+        }
+
         NativeVariant result = default;
         result.Vt = vt;
         int hr;
-        if (from == target && from is not (VarType.Bstr or VarType.Unknown or VarType.Dispatch))
+
+        if (from == target)
         {
-            result = *src;
+            if (from == VarType.Bstr)
+            {
+                result.Pointer = CopyBstr(src->Pointer);
+            }
+            else
+            {
+                result = *src;
+            }
             hr = OleAut.S_OK;
         }
-        else if (from == VarType.Bstr && target == VarType.Bstr)
+        else if (from == VarType.Null || target == VarType.Null)
         {
-            result.Pointer = CopyBstr(src->Pointer);
+            return OleAut.DISP_E_TYPEMISMATCH;
+        }
+        else if (target == VarType.Empty)
+        {
             hr = OleAut.S_OK;
         }
         else if (target == VarType.Bstr)
         {
-            if (!Integer(src, out long whole))
-            {
-                return OleAut.NotAvailableOnPlatform;
-            }
-            result.Pointer = BstrOf(whole.ToString(System.Globalization.CultureInfo.InvariantCulture));
-            hr = OleAut.S_OK;
+            hr = ConvertToBstr(src, from, lcid, flags, &result);
         }
-        else if (target == VarType.Decimal && from is VarType.R4 or VarType.R8)
+        else if (target == VarType.Date)
         {
-            bool ok = from == VarType.R4
-                ? TrySingleToDecimalValue(*(float*)&src->Int64, out DecimalValue decVal, out hr)
-                : TryDoubleToDecimalValue(src->Double, out decVal, out hr);
-            if (ok)
-            {
-                WriteVariantDecimal(&result, decVal);
-            }
+            hr = ConvertToDate(src, from, lcid, &result);
         }
-        else if (from == VarType.Decimal && target == VarType.R8)
+        else if (target == VarType.Decimal)
         {
-            if (!IsValidDecimal(src))
-            {
-                return OleAut.E_INVALIDARG;
-            }
-            DecimalValue dv = ReadVariantDecimal(src);
-            // oleaut32 VarR8FromDec computes ((hi32 * 2^64 + lo64) / 10^scale) in IEEE-754 double.
-            double mag = ((dv.High32 * 18446744073709551616.0) + dv.Low64) / DecimalDoublePow10[dv.Scale];
-            result.Double = dv.Negative ? -mag : mag;
-            hr = OleAut.S_OK;
-        }
-        else if (!IsNumeric(target))
-        {
-            return OleAut.NotAvailableOnPlatform;
-        }
-        else if (from == VarType.Null)
-        {
-            return OleAut.DISP_E_TYPEMISMATCH;
+            hr = ConvertToDecimal(src, from, lcid, &result);
         }
         else if (from == VarType.Bstr)
         {
-            if (!TryGetDigitsOnlyText(src->Pointer, out ReadOnlySpan<char> digitsText))
-            {
-                return OleAut.NotAvailableOnPlatform;
-            }
-            hr = FromDigitsOnlyText(digitsText, target, &result);
+            hr = ConvertFromBstr(src->Pointer, lcid, target, &result);
         }
         else if (from == VarType.Empty)
         {
             hr = FromDouble(0, target, &result);
         }
+        else if (from == VarType.Decimal)
+        {
+            hr = ConvertFromDecimal(src, target, &result);
+        }
         else if (from == VarType.Currency)
         {
             hr = target == VarType.Currency ? Assign(&result, src->Int64) : FromCurrency(src->Int64, target, &result);
         }
-        else if (IsNumeric(from))
+        else if (from == VarType.I8)
+        {
+            hr = FromInt64(src->Int64, target, &result);
+        }
+        else if (IsNumericOrDate(from))
         {
             hr = FromDouble(AsDouble(src), target, &result, from == VarType.Bool);
         }
@@ -781,6 +847,7 @@ internal static unsafe partial class StandIns
         {
             return OleAut.NotAvailableOnPlatform;
         }
+
         if (hr != OleAut.S_OK)
         {
             return hr;
@@ -798,13 +865,386 @@ internal static unsafe partial class StandIns
         return OleAut.S_OK;
     }
 
+    private static int ConvertToBstr(NativeVariant* src, VarType from, uint lcid, ushort flags, NativeVariant* result)
+    {
+        if (from == VarType.Empty)
+        {
+            result->Pointer = BstrOf(default);
+            return OleAut.S_OK;
+        }
+        if (Integer(src, out long whole))
+        {
+            result->Pointer = BstrOf(whole.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            return OleAut.S_OK;
+        }
+        if (from == VarType.Bool)
+        {
+            bool truth = *(short*)&src->Int64 != 0;
+            string text = (flags & VariantAlphaBool) != 0
+                ? (truth ? "True" : "False")
+                : (truth ? "-1" : "0");
+            result->Pointer = BstrOf(text);
+            return OleAut.S_OK;
+        }
+        if (!TryGetLocaleProfile(lcid, out LocaleProfile profile))
+        {
+            return OleAut.NotAvailableOnPlatform;
+        }
+        switch (from)
+        {
+            case VarType.R4:
+                {
+                    float f = *(float*)&src->Int64;
+                    if (!float.IsFinite(f))
+                    {
+                        return OleAut.NotAvailableOnPlatform;
+                    }
+                    result->Pointer = BstrOf(FormatFloatingForLocale(f, 7, profile.DecimalSep));
+                    return OleAut.S_OK;
+                }
+            case VarType.R8:
+                {
+                    if (!double.IsFinite(src->Double))
+                    {
+                        return OleAut.NotAvailableOnPlatform;
+                    }
+                    result->Pointer = BstrOf(FormatFloatingForLocale(src->Double, 15, profile.DecimalSep));
+                    return OleAut.S_OK;
+                }
+            case VarType.Currency:
+                result->Pointer = BstrOf(FormatCurrencyForLocale(src->Int64, profile.DecimalSep));
+                return OleAut.S_OK;
+            case VarType.Decimal:
+                {
+                    DecimalValue dv = ReadVariantDecimal(src);
+                    result->Pointer = BstrOf(FormatDecimalWithSeparator(dv.Scale, dv.Negative, dv.High32, dv.Low64, profile.DecimalSep));
+                    return OleAut.S_OK;
+                }
+            case VarType.Date:
+                {
+                    if (!double.IsFinite(src->Double) || src->Double <= MinOaDateExclusive || src->Double >= MaxOaDateExclusive)
+                    {
+                        return OleAut.E_INVALIDARG;
+                    }
+                    result->Pointer = BstrOf(FormatDateForLocale(src->Double, in profile));
+                    return OleAut.S_OK;
+                }
+            default:
+                return OleAut.NotAvailableOnPlatform;
+        }
+    }
+
+    private static int ConvertToDate(NativeVariant* src, VarType from, uint lcid, NativeVariant* result)
+    {
+        if (from == VarType.Empty)
+        {
+            result->Double = 0.0;
+            return OleAut.S_OK;
+        }
+        if (from == VarType.Bstr)
+        {
+            if (src->Pointer != 0 && (ByteLen(src->Pointer) & 1) != 0)
+            {
+                return OleAut.NotAvailableOnPlatform;
+            }
+            if (!TryGetLocaleProfile(lcid, out LocaleProfile profile))
+            {
+                return OleAut.NotAvailableOnPlatform;
+            }
+            int hr = ParseDateString(BstrSpanToNul(src->Pointer), in profile, 0, out double oaDate);
+            if (hr == OleAut.S_OK)
+            {
+                result->Double = oaDate;
+            }
+            return hr;
+        }
+        double d;
+        switch (from)
+        {
+            case VarType.Currency:
+                d = src->Int64 / 10000.0;
+                break;
+            case VarType.Decimal:
+                d = (double)ReadVariantDecimal(src).ToDecimal();
+                break;
+            case VarType.I8:
+                d = src->Int64;
+                break;
+            default:
+                d = AsDouble(src);
+                break;
+        }
+        if (!double.IsFinite(d) || d <= MinOaDateExclusive || d >= MaxOaDateExclusive)
+        {
+            return OleAut.DISP_E_OVERFLOW;
+        }
+        result->Double = d;
+        return OleAut.S_OK;
+    }
+
+    private static int ConvertToDecimal(NativeVariant* src, VarType from, uint lcid, NativeVariant* result)
+    {
+        switch (from)
+        {
+            case VarType.Empty:
+                WriteVariantDecimal(result, default);
+                return OleAut.S_OK;
+            case VarType.UI1:
+                WriteVariantDecimal(result, new DecimalValue(0, false, 0, *(byte*)&src->Int64));
+                return OleAut.S_OK;
+            case VarType.I2 or VarType.Bool:
+                WriteVariantDecimal(result, DecimalValue.FromDecimal(*(short*)&src->Int64));
+                return OleAut.S_OK;
+            case VarType.I4:
+                WriteVariantDecimal(result, DecimalValue.FromDecimal(*(int*)&src->Int64));
+                return OleAut.S_OK;
+            case VarType.I8:
+                WriteVariantDecimal(result, DecimalValue.FromDecimal(src->Int64));
+                return OleAut.S_OK;
+            case VarType.Currency:
+                {
+                    long cy = src->Int64;
+                    bool neg = cy < 0;
+                    ulong mag = neg ? unchecked((ulong)(-cy)) : (ulong)cy;
+                    WriteVariantDecimal(result, new DecimalValue(4, neg, 0, mag));
+                    return OleAut.S_OK;
+                }
+            case VarType.R4:
+                {
+                    if (!TrySingleToDecimalValue(*(float*)&src->Int64, out DecimalValue dv, out int hr))
+                    {
+                        return hr;
+                    }
+                    WriteVariantDecimal(result, dv);
+                    return OleAut.S_OK;
+                }
+            case VarType.R8 or VarType.Date:
+                {
+                    if (!TryDoubleToDecimalValue(src->Double, out DecimalValue dv, out int hr))
+                    {
+                        return hr;
+                    }
+                    WriteVariantDecimal(result, dv);
+                    return OleAut.S_OK;
+                }
+            case VarType.Bstr:
+                {
+                    if (src->Pointer != 0 && (ByteLen(src->Pointer) & 1) != 0)
+                    {
+                        return OleAut.NotAvailableOnPlatform;
+                    }
+                    if (!TryGetLocaleProfile(lcid, out LocaleProfile profile))
+                    {
+                        return OleAut.NotAvailableOnPlatform;
+                    }
+                    int hr = ParseLocaleDecimal(BstrSpanToNul(src->Pointer), in profile, out DecimalValue dv);
+                    if (hr == OleAut.S_OK)
+                    {
+                        WriteVariantDecimal(result, dv);
+                    }
+                    return hr;
+                }
+            default:
+                return OleAut.NotAvailableOnPlatform;
+        }
+    }
+
+    private static int ConvertFromDecimal(NativeVariant* src, VarType target, NativeVariant* result)
+    {
+        DecimalValue dv = ReadVariantDecimal(src);
+        switch (target)
+        {
+            case VarType.R8:
+                {
+                    double mag = ((dv.High32 * 18446744073709551616.0) + dv.Low64) / DecimalDoublePow10[dv.Scale];
+                    result->Double = dv.Negative ? -mag : mag;
+                    return OleAut.S_OK;
+                }
+            case VarType.R4:
+                {
+                    double mag = ((dv.High32 * 18446744073709551616.0) + dv.Low64) / DecimalDoublePow10[dv.Scale];
+                    return FromDouble(dv.Negative ? -mag : mag, VarType.R4, result);
+                }
+            case VarType.Bool:
+                *(short*)&result->Int64 = (dv.High32 == 0 && dv.Low64 == 0) ? (short)0 : (short)-1;
+                return OleAut.S_OK;
+            case VarType.Currency:
+                {
+                    if (!DecimalToCurrency(dv.ToDecimal(), out long cy, out int hr))
+                    {
+                        return hr;
+                    }
+                    result->Int64 = cy;
+                    return OleAut.S_OK;
+                }
+            case VarType.UI1 or VarType.I2 or VarType.I4 or VarType.I8:
+                return FromDecimalToInteger(dv.ToDecimal(), target, result);
+            default:
+                return OleAut.NotAvailableOnPlatform;
+        }
+    }
+
+    private static int FromDecimalToInteger(decimal value, VarType target, NativeVariant* result)
+    {
+        decimal rounded;
+        try
+        {
+            rounded = Math.Round(value, MidpointRounding.ToEven);
+        }
+        catch (OverflowException)
+        {
+            return OleAut.DISP_E_OVERFLOW;
+        }
+        switch (target)
+        {
+            case VarType.UI1:
+                if (rounded < byte.MinValue || rounded > byte.MaxValue) return OleAut.DISP_E_OVERFLOW;
+                *(byte*)&result->Int64 = (byte)rounded;
+                return OleAut.S_OK;
+            case VarType.I2:
+                if (rounded < short.MinValue || rounded > short.MaxValue) return OleAut.DISP_E_OVERFLOW;
+                *(short*)&result->Int64 = (short)rounded;
+                return OleAut.S_OK;
+            case VarType.I4:
+                if (rounded < int.MinValue || rounded > int.MaxValue) return OleAut.DISP_E_OVERFLOW;
+                *(int*)&result->Int64 = (int)rounded;
+                return OleAut.S_OK;
+            case VarType.I8:
+                if (rounded < long.MinValue || rounded > long.MaxValue) return OleAut.DISP_E_OVERFLOW;
+                result->Int64 = (long)rounded;
+                return OleAut.S_OK;
+            default:
+                return OleAut.NotAvailableOnPlatform;
+        }
+    }
+
+    private static int FromInt64(long value, VarType target, NativeVariant* result)
+    {
+        switch (target)
+        {
+            case VarType.I8:
+                result->Int64 = value;
+                return OleAut.S_OK;
+            case VarType.UI1:
+                if (value is < byte.MinValue or > byte.MaxValue) return OleAut.DISP_E_OVERFLOW;
+                *(byte*)&result->Int64 = (byte)value;
+                return OleAut.S_OK;
+            case VarType.I2:
+                if (value is < short.MinValue or > short.MaxValue) return OleAut.DISP_E_OVERFLOW;
+                *(short*)&result->Int64 = (short)value;
+                return OleAut.S_OK;
+            case VarType.I4:
+                if (value is < int.MinValue or > int.MaxValue) return OleAut.DISP_E_OVERFLOW;
+                *(int*)&result->Int64 = (int)value;
+                return OleAut.S_OK;
+            case VarType.Currency:
+                {
+                    Int128 wide = (Int128)value * 10000;
+                    if (wide < long.MinValue || wide > long.MaxValue) return OleAut.DISP_E_OVERFLOW;
+                    result->Int64 = (long)wide;
+                    return OleAut.S_OK;
+                }
+            case VarType.R4 or VarType.R8 or VarType.Bool:
+                return FromDouble(value, target, result);
+            default:
+                return OleAut.NotAvailableOnPlatform;
+        }
+    }
+
+    private static int ConvertFromBstr(nint bstr, uint lcid, VarType target, NativeVariant* result)
+    {
+        if (bstr != 0 && (ByteLen(bstr) & 1) != 0)
+        {
+            return OleAut.NotAvailableOnPlatform;
+        }
+        if (TryGetDigitsOnlyText(bstr, out ReadOnlySpan<char> digitsText))
+        {
+            return FromDigitsOnlyText(digitsText, target, result);
+        }
+        if (!TryGetLocaleProfile(lcid, out LocaleProfile profile))
+        {
+            return OleAut.NotAvailableOnPlatform;
+        }
+        ReadOnlySpan<char> span = BstrSpanToNul(bstr);
+        int bufCap = Math.Max(16, span.Length + 2);
+        char[]? rented = bufCap > 128 ? System.Buffers.ArrayPool<char>.Shared.Rent(bufCap) : null;
+        Span<char> normBuf = rented is not null ? rented.AsSpan(0, bufCap) : stackalloc char[Math.Min(bufCap, 128)];
+        try
+        {
+            if (!TryParseOleNumberText(span, in profile, allowBoolKeywords: target == VarType.Bool, normBuf, out ParsedNumber parsed, out int hr))
+            {
+                return hr;
+            }
+            if (parsed.Kind == ParsedNumberKind.BoolKeyword)
+            {
+                *(short*)&result->Int64 = parsed.BoolValue ? (short)-1 : (short)0;
+                return OleAut.S_OK;
+            }
+            if (parsed.Kind == ParsedNumberKind.RadixUInt32)
+            {
+                return FromRadixUInt32(parsed.RadixBits, target, result);
+            }
+            ReadOnlySpan<char> norm = normBuf[..parsed.NormalizedLength];
+            if (target is VarType.Currency or VarType.I8 or VarType.I4 or VarType.I2 or VarType.UI1)
+            {
+                int decHr = ParseInvariantDecimal(norm, out DecimalValue dv);
+                if (decHr != OleAut.S_OK)
+                {
+                    return decHr;
+                }
+                if (target == VarType.Currency)
+                {
+                    if (!DecimalToCurrency(dv.ToDecimal(), out long cy, out int cyHr))
+                    {
+                        return cyHr;
+                    }
+                    result->Int64 = cy;
+                    return OleAut.S_OK;
+                }
+                return FromDecimalToInteger(dv.ToDecimal(), target, result);
+            }
+            if (!double.TryParse(norm, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double d))
+            {
+                return OleAut.DISP_E_TYPEMISMATCH;
+            }
+            if (!double.IsFinite(d))
+            {
+                return OleAut.DISP_E_OVERFLOW;
+            }
+            return FromDouble(d, target, result);
+        }
+        finally
+        {
+            if (rented is not null)
+            {
+                System.Buffers.ArrayPool<char>.Shared.Return(rented);
+            }
+        }
+    }
+
+    private static int FromRadixUInt32(uint bits, VarType target, NativeVariant* result)
+    {
+        if (target == VarType.I8)
+        {
+            // oleaut32 VarI8FromStr treats 32-bit hex/octal literals as unsigned (&H80000000 -> +2147483648, &HFFFFFFFF -> +4294967295).
+            result->Int64 = bits;
+            return OleAut.S_OK;
+        }
+        if (target == VarType.I2 && bits <= ushort.MaxValue)
+        {
+            *(short*)&result->Int64 = unchecked((short)(ushort)bits);
+            return OleAut.S_OK;
+        }
+        return FromInt64(unchecked((int)bits), target, result);
+    }
+
     private static int Assign(NativeVariant* v, long scaled)
     {
         v->Int64 = scaled;
         return OleAut.S_OK;
     }
 
-    private static bool IsNumeric(VarType vt) => vt is VarType.I2 or VarType.I4 or VarType.UI1 or VarType.R4 or VarType.R8 or VarType.Currency or VarType.Bool;
+    private static bool IsNumericOrDate(VarType vt) => vt is VarType.I2 or VarType.I4 or VarType.UI1 or VarType.R4 or VarType.R8 or VarType.Currency or VarType.Date or VarType.Bool;
 
     private static double AsDouble(NativeVariant* v) => (VarType)v->Vt switch
     {
@@ -812,7 +1252,7 @@ internal static unsafe partial class StandIns
         VarType.I4 => *(int*)&v->Int64,
         VarType.UI1 => *(byte*)&v->Int64,
         VarType.R4 => *(float*)&v->Int64,
-        VarType.R8 => v->Double,
+        VarType.R8 or VarType.Date => v->Double,
         VarType.Bool => *(short*)&v->Int64,
         _ => throw new InvalidOperationException(),
     };
@@ -826,6 +1266,9 @@ internal static unsafe partial class StandIns
                 return true;
             case VarType.I4:
                 value = *(int*)&v->Int64;
+                return true;
+            case VarType.I8:
+                value = v->Int64;
                 return true;
             case VarType.UI1:
                 value = *(byte*)&v->Int64;
@@ -848,7 +1291,7 @@ internal static unsafe partial class StandIns
         {
             return false;
         }
-        ReadOnlySpan<char> chars = new((void*)bstr, (int)(byteLen / 2));
+        ReadOnlySpan<char> chars = BstrSpanToNul(bstr);
         bool negative = chars.Length > 0 && chars[0] == '-';
         ReadOnlySpan<char> digits = negative ? chars[1..] : chars;
         if (digits.Length == 0)
@@ -885,6 +1328,13 @@ internal static unsafe partial class StandIns
                     return OleAut.DISP_E_OVERFLOW;
                 }
                 *(int*)&result->Int64 = i4;
+                return OleAut.S_OK;
+            case VarType.I8:
+                if (!long.TryParse(text, style, inv, out long i8))
+                {
+                    return OleAut.DISP_E_OVERFLOW;
+                }
+                result->Int64 = i8;
                 return OleAut.S_OK;
             case VarType.UI1:
                 if (!long.TryParse(text, style, inv, out long ui1) || ui1 is < byte.MinValue or > byte.MaxValue)
@@ -924,12 +1374,15 @@ internal static unsafe partial class StandIns
                 result->Double = value;
                 return OleAut.S_OK;
             case VarType.R4:
-                if (double.IsFinite(value) && Math.Abs(value) > float.MaxValue)
                 {
-                    return OleAut.DISP_E_OVERFLOW;
+                    float f = (float)value;
+                    if (double.IsFinite(value) && !float.IsFinite(f))
+                    {
+                        return OleAut.DISP_E_OVERFLOW;
+                    }
+                    *(float*)&result->Int64 = f;
+                    return OleAut.S_OK;
                 }
-                *(float*)&result->Int64 = (float)value;
-                return OleAut.S_OK;
             case VarType.Bool:
                 *(short*)&result->Int64 = value != 0 ? (short)-1 : (short)0;
                 return OleAut.S_OK;
@@ -947,6 +1400,15 @@ internal static unsafe partial class StandIns
                 return OleAut.S_OK;
         }
         double rounded = Math.Round(value, MidpointRounding.ToEven);
+        if (target == VarType.I8)
+        {
+            if (!(rounded >= long.MinValue && rounded < 9223372036854775808.0))
+            {
+                return OleAut.DISP_E_OVERFLOW;
+            }
+            result->Int64 = (long)rounded;
+            return OleAut.S_OK;
+        }
         (double min, double max) = target switch
         {
             VarType.I2 => (short.MinValue, short.MaxValue),
@@ -981,11 +1443,19 @@ internal static unsafe partial class StandIns
             return FromDouble(scaled / 10000.0, target, result);
         }
         long whole = Math.DivRem(scaled, 10000, out long rest);
-        if (Math.Abs(rest) > 5000 || (Math.Abs(rest) == 5000 && (whole & 1) != 0))
+        if (target == VarType.I8 && rest < 0)
+        {
+            // oleaut32 VarI8FromCy rounds negative half-values away from zero (-0.5 -> -1, -2.5 -> -3).
+            if (rest <= -5000)
+            {
+                whole--;
+            }
+        }
+        else if (Math.Abs(rest) > 5000 || (Math.Abs(rest) == 5000 && (whole & 1) != 0))
         {
             whole += Math.Sign(rest);
         }
-        return FromDouble(whole, target, result);
+        return FromInt64(whole, target, result);
     }
 
     // ---- Not available here ---------------------------------------------------------------------------------------------
@@ -1085,35 +1555,6 @@ internal static unsafe partial class StandIns
         return OleAut.NotAvailableOnPlatform;
     }
 
-    [UnmanagedCallersOnly]
-    private static int VarDateFromStr(char* strIn, uint lcid, uint flags, double* dateOut)
-    {
-        if (dateOut is null)
-        {
-            return OleAut.E_INVALIDARG;
-        }
-        *dateOut = 0;
-        return OleAut.NotAvailableOnPlatform;
-    }
-
-    [UnmanagedCallersOnly]
-    private static int GetLocaleInfoW(uint locale, uint lcType, char* data, int cchData) => 0;
-
-    [UnmanagedCallersOnly]
-    private static int IsValidLocale(uint locale, uint flags) => 0;
-
-    [UnmanagedCallersOnly]
-    private static int LCMapStringA(uint locale, uint mapFlags, byte* src, int cchSrc, byte* dest, int cchDest) => 0;
-
-    [UnmanagedCallersOnly]
-    private static int LCMapStringW(uint locale, uint mapFlags, char* src, int cchSrc, char* dest, int cchDest) => 0;
-
-    [UnmanagedCallersOnly]
-    private static int WideCharToMultiByte(uint codePage, uint flags, char* wide, int cchWide, byte* multiByte, int cbMultiByte, byte* defaultChar, int* usedDefaultChar) => 0;
-
-    [UnmanagedCallersOnly]
-    private static int MultiByteToWideChar(uint codePage, uint flags, byte* multiByte, int cbMultiByte, char* wide, int cchWide) => 0;
-
     /// <summary>The element size of a SAFEARRAY or VARIANT arm of this type, 0 for a type that has none here.</summary>
     private static int ElementSize(VarType vt) => vt switch
     {
@@ -1126,4 +1567,11 @@ internal static unsafe partial class StandIns
         VarType.Decimal => 16,
         _ => 0,
     };
+
+    private static ReadOnlySpan<char> BstrSpanToNul(nint bstr)
+    {
+        ReadOnlySpan<char> full = BstrSpan(bstr);
+        int nul = full.IndexOf('\0');
+        return nul >= 0 ? full[..nul] : full;
+    }
 }

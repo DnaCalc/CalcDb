@@ -22,7 +22,7 @@ public sealed unsafe class Wave108ExpressionsSafetyTests
             TextCompareMode.Database,
             DatabaseCollation.For(new TextSortOrder(0x0409, 0, 0)),
             ExpressionUse.Query,
-            OperatingSystem.IsWindows() ? WindowsTextCollation.For(lcid) : null);
+            OperatingSystem.IsWindows() ? WindowsTextCollation.For(lcid) : PortableTextCollation.For(lcid));
 
     // -------------------------------------------------------------------------
     // Bundle 1 (BUG-CRB-017): HostOperationScope leak, ByRefAliasCell validation, indexed writebackHandler

@@ -25,7 +25,7 @@ public sealed unsafe class Wave162Defect4UniqueIndexedLikeTests
         TextCompareMode.Database,
         collation ?? DatabaseCollation.For(new TextSortOrder(0x0409, 0, 0)),
         ExpressionUse.Query,
-        OperatingSystem.IsWindows() ? WindowsTextCollation.For(1033u) : null,
+        OperatingSystem.IsWindows() ? WindowsTextCollation.For(1033u) : PortableTextCollation.For(1033u),
         ansi92Like);
 
     private static ColumnDescriptor MakeCol(string name, int ordinal, byte typeCode, int length, bool isFixed, int fixedOffset = 0, int varIdx = 0) => new()

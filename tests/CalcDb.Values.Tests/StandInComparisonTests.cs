@@ -237,11 +237,12 @@ public sealed unsafe class StandInComparisonTests
     [Fact]
     public void Unimplemented_entry_points_and_unsupported_forms_return_not_available_in_the_stand_ins()
     {
-        // W-02/shared-scalar-services: locale-dependent VariantChangeTypeEx, GetUserDefaultLCID, VarFormat*,
-        // VarDateFromStr, CreateErrorInfo, and unsupported flags/ByRef/locales stay NotAvailableOnPlatform.
+        // W-02/shared-scalar-services: unsupported LCIDs/flags, GetUserDefaultLCID, VarFormat*,
+        // CreateErrorInfo, and ByRef/Record forms stay NotAvailableOnPlatform.
         NativeVariant a = V(VarType.I4, 5), b = V(VarType.I4, 3), r = default;
         NativeVariant d = D(1.5);
-        Assert.Equal(OleAut.NotAvailableOnPlatform, Stand.VariantChangeTypeEx(&r, &d, 7177, 0, (ushort)VarType.Bstr));
+        Assert.Equal(OleAut.NotAvailableOnPlatform, Stand.VariantChangeTypeEx(&r, &d, 1041, 0, (ushort)VarType.Bstr));
+        Assert.Equal(OleAut.NotAvailableOnPlatform, Stand.VariantChangeTypeEx(&r, &d, 1033, 0x0001, (ushort)VarType.Bstr));
         Assert.Equal(0u, Stand.GetUserDefaultLCID());
         Assert.Equal(OleAut.NotAvailableOnPlatform, Stand.VarCmp(&a, &b, 0x0409, 0x0002)); // unsupported compare flag for BSTR/general
         NativeVariant byRef = new() { Vt = (ushort)(VarType.ByRef | VarType.I4), Pointer = (nint)(&a.Int64) };
@@ -252,11 +253,11 @@ public sealed unsafe class StandInComparisonTests
         byte* decBuf = stackalloc byte[16];
         fixed (char* s = "1,5")
         {
-            Assert.Equal(OleAut.NotAvailableOnPlatform, Stand.VarDecFromStr(s, 1031, 0, decBuf));
+            Assert.Equal(OleAut.NotAvailableOnPlatform, Stand.VarDecFromStr(s, 1041, 0, decBuf));
             Assert.Equal(OleAut.NotAvailableOnPlatform, Stand.VarDecFromStr(s, 0x0409, 1, decBuf));
         }
         nint bstr = 0;
-        Assert.Equal(OleAut.NotAvailableOnPlatform, Stand.VarBstrFromDec(decBuf, 1031, 0, &bstr));
+        Assert.Equal(OleAut.NotAvailableOnPlatform, Stand.VarBstrFromDec(decBuf, 1041, 0, &bstr));
         Assert.Equal(OleAut.NotAvailableOnPlatform, Stand.VarBstrFromDec(decBuf, 0x0409, 1, &bstr));
         NativeVariant bstrNul = MakeInTable(Stand, VarType.Bstr, 0, "\0");
         NativeVariant bstrEmpty = MakeInTable(Stand, VarType.Bstr, 0, "");
@@ -1922,5 +1923,683 @@ public sealed unsafe class StandInComparisonTests
 
         Assert.True(diffs.Count == 0, $"{diffs.Count} float-Decimal diffs (first 30):\n" + string.Join("\n", diffs.Take(30)));
         Assert.True(compared >= 1000, $"compared={compared}");
+    }
+
+    [WindowsFact]
+    public void SafeArrayRedim_matches_oleaut32_across_1d_2d_grow_shrink_and_locked()
+    {
+        OleAutTable real = Real();
+        List<string> diffs = [];
+
+        static string RunRedimScenario(OleAutTable t, VarType vt, (int Lower, int Count)[] initDims, SafeArrayBound redimBound, bool lockFirst)
+        {
+            var bounds = stackalloc SafeArrayBound[initDims.Length];
+            for (int i = 0; i < initDims.Length; i++)
+            {
+                bounds[i] = new SafeArrayBound { Lower = initDims[i].Lower, Count = (uint)initDims[i].Count };
+            }
+            nint psa = t.SafeArrayCreate((ushort)vt, (uint)initDims.Length, bounds);
+            Assert.NotEqual(0, psa);
+            try
+            {
+                void* data;
+                Assert.Equal(OleAut.S_OK, t.SafeArrayAccessData(psa, &data));
+                long initCount = 1;
+                foreach (var (_, c) in initDims) initCount *= c;
+                if (vt == VarType.I4)
+                {
+                    for (int i = 0; i < initCount; i++) ((int*)data)[i] = 100 + i;
+                }
+                else if (vt == VarType.Bstr)
+                {
+                    for (int i = 0; i < initCount; i++)
+                    {
+                        string s = "el" + i;
+                        fixed (char* p = s) ((nint*)data)[i] = t.SysAllocStringByteLen((byte*)p, (uint)(s.Length * 2));
+                    }
+                }
+                Assert.Equal(OleAut.S_OK, t.SafeArrayUnaccessData(psa));
+
+                if (lockFirst)
+                {
+                    Assert.Equal(OleAut.S_OK, t.SafeArrayLock(psa));
+                }
+                SafeArrayBound b = redimBound;
+                int hr = t.SafeArrayRedim(psa, &b);
+                if (lockFirst)
+                {
+                    Assert.Equal(OleAut.S_OK, t.SafeArrayUnlock(psa));
+                }
+
+                var sb = new System.Text.StringBuilder();
+                sb.Append($"hr={OleAut.Hr(hr)}");
+                for (uint dim = 1; dim <= initDims.Length; dim++)
+                {
+                    int lb = 0, ub = 0;
+                    _ = t.SafeArrayGetLBound(psa, dim, &lb);
+                    _ = t.SafeArrayGetUBound(psa, dim, &ub);
+                    sb.Append($" [{dim}:{lb}..{ub}]");
+                }
+                Assert.Equal(OleAut.S_OK, t.SafeArrayAccessData(psa, &data));
+                long total = 1;
+                for (uint dim = 1; dim <= initDims.Length; dim++)
+                {
+                    int lb = 0, ub = 0;
+                    _ = t.SafeArrayGetLBound(psa, dim, &lb);
+                    _ = t.SafeArrayGetUBound(psa, dim, &ub);
+                    total *= (ub - lb + 1);
+                }
+                if (vt == VarType.I4)
+                {
+                    for (int i = 0; i < total; i++) sb.Append(' ').Append(((int*)data)[i]);
+                }
+                else if (vt == VarType.Bstr)
+                {
+                    for (int i = 0; i < total; i++)
+                    {
+                        nint bs = ((nint*)data)[i];
+                        sb.Append(' ').Append(bs == 0 ? "null" : new string((char*)bs, 0, (int)t.SysStringLen(bs)));
+                    }
+                }
+                Assert.Equal(OleAut.S_OK, t.SafeArrayUnaccessData(psa));
+                return sb.ToString();
+            }
+            finally
+            {
+                Assert.Equal(OleAut.S_OK, t.SafeArrayDestroy(psa));
+            }
+        }
+
+        (string Name, VarType Vt, (int, int)[] Dims, SafeArrayBound Redim, bool Lock)[] cases =
+        [
+            ("1D-I4-grow", VarType.I4, [(0, 3)], new SafeArrayBound { Lower = 0, Count = 5 }, false),
+            ("1D-I4-shrink", VarType.I4, [(1, 5)], new SafeArrayBound { Lower = 1, Count = 2 }, false),
+            ("1D-I4-same-lower", VarType.I4, [(0, 3)], new SafeArrayBound { Lower = 5, Count = 3 }, false),
+            ("1D-I4-locked", VarType.I4, [(0, 2)], new SafeArrayBound { Lower = 0, Count = 1 }, true),
+            ("2D-I4-grow", VarType.I4, [(0, 2), (0, 2)], new SafeArrayBound { Lower = 0, Count = 3 }, false),
+            ("2D-I4-shrink", VarType.I4, [(0, 2), (1, 3)], new SafeArrayBound { Lower = 1, Count = 1 }, false),
+            ("1D-BSTR-shrink", VarType.Bstr, [(0, 4)], new SafeArrayBound { Lower = 0, Count = 2 }, false),
+            ("1D-BSTR-grow", VarType.Bstr, [(0, 2)], new SafeArrayBound { Lower = 0, Count = 4 }, false),
+        ];
+
+        foreach (var (name, vt, dims, redim, lockFirst) in cases)
+        {
+            string rImg = RunRedimScenario(real, vt, dims, redim, lockFirst);
+            string sImg = RunRedimScenario(Stand, vt, dims, redim, lockFirst);
+            if (rImg != sImg)
+            {
+                diffs.Add($"{name}:\n  real:  {rImg}\n  stand: {sImg}");
+            }
+        }
+        // Null args & FADF_AUTO / FADF_STATIC / FADF_EMBEDDED / FADF_FIXEDSIZE parity.
+        SafeArrayBound dummy = new() { Lower = 0, Count = 1 };
+        Assert.Equal(real.SafeArrayRedim(0, &dummy), Stand.SafeArrayRedim(0, &dummy));
+        foreach (ushort flag in new ushort[] { 0x0001 /* FADF_AUTO */, 0x0002 /* FADF_STATIC */, 0x0004 /* FADF_EMBEDDED */, 0x0010 /* FADF_FIXEDSIZE */ })
+        {
+            SafeArrayBound b0 = new() { Lower = 0, Count = 2 };
+            nint rPsa = real.SafeArrayCreate((ushort)VarType.I4, 1, &b0);
+            nint sPsa = Stand.SafeArrayCreate((ushort)VarType.I4, 1, &b0);
+            try
+            {
+                *(ushort*)(rPsa + 2) |= flag;
+                *(ushort*)(sPsa + 2) |= flag;
+                SafeArrayBound grow = new() { Lower = 0, Count = 4 };
+                Assert.Equal(real.SafeArrayRedim(rPsa, &grow), Stand.SafeArrayRedim(sPsa, &grow));
+            }
+            finally
+            {
+                *(ushort*)(rPsa + 2) &= (ushort)~flag;
+                *(ushort*)(sPsa + 2) &= (ushort)~flag;
+                _ = real.SafeArrayDestroy(rPsa);
+                _ = Stand.SafeArrayDestroy(sPsa);
+            }
+        }
+        Assert.True(diffs.Count == 0, string.Join("\n", diffs));
+    }
+
+    [WindowsFact]
+    public void VariantChangeTypeEx_extended_matrix_and_VarDateFromStr_match_oleaut32()
+    {
+        OleAutTable real = Real();
+        List<string> diffs = [];
+        int compared = 0;
+
+        uint[] lcids = [1033, 7177, 2057, 1031, 1036, 1055, 0x007F, 0x0C0A, 0x0410, 0x0413, 0x0416, 0x0419, 0x041D];
+        VarType[] targets =
+        [
+            VarType.UI1, VarType.I2, VarType.I4, VarType.I8, VarType.R4, VarType.R8,
+            VarType.Currency, VarType.Date, VarType.Bool, VarType.Decimal, VarType.Bstr,
+        ];
+        VariantSpec[] extendedSources =
+        [
+            new("Empty", VarType.Empty),
+            new("Null", VarType.Null),
+            new("I4(5)", VarType.I4, 5),
+            new("I4(-1)", VarType.I4, unchecked((uint)-1)),
+            new("I8(9007199254740993)", VarType.I8, 9007199254740993L),
+            new("I8(Max)", VarType.I8, long.MaxValue),
+            new("R4(-0)", VarType.R4, (uint)BitConverter.SingleToInt32Bits(-0.0f)),
+            new("R4(1.5)", VarType.R4, (uint)BitConverter.SingleToInt32Bits(1.5f)),
+            new("R4(1e-4)", VarType.R4, (uint)BitConverter.SingleToInt32Bits(1e-4f)),
+            new("R4(1e-7)", VarType.R4, (uint)BitConverter.SingleToInt32Bits(1e-7f)),
+            new("R4(1.23e-6)", VarType.R4, (uint)BitConverter.SingleToInt32Bits(1.23e-6f)),
+            new("R8(-0)", VarType.R8, BitConverter.DoubleToInt64Bits(-0.0)),
+            new("R8(1/3)", VarType.R8, BitConverter.DoubleToInt64Bits(1.0 / 3.0)),
+            new("R8(1e-4)", VarType.R8, BitConverter.DoubleToInt64Bits(1e-4)),
+            new("R8(1e-5)", VarType.R8, BitConverter.DoubleToInt64Bits(1e-5)),
+            new("R8(1e-14)", VarType.R8, BitConverter.DoubleToInt64Bits(1e-14)),
+            new("R8(1e-15)", VarType.R8, BitConverter.DoubleToInt64Bits(1e-15)),
+            new("R8(1.234567e-10)", VarType.R8, BitConverter.DoubleToInt64Bits(1.234567e-10)),
+            new("R8(1.23456789e-10)", VarType.R8, BitConverter.DoubleToInt64Bits(1.23456789e-10)),
+            new("R8(1e15)", VarType.R8, BitConverter.DoubleToInt64Bits(1e15)),
+            new("R8(4.94e-324)", VarType.R8, BitConverter.DoubleToInt64Bits(double.Epsilon)),
+            new("CY(0)", VarType.Currency, 0),
+            new("CY(0.5)", VarType.Currency, 5000),
+            new("CY(2.5)", VarType.Currency, 25000),
+            new("CY(-0.5)", VarType.Currency, -5000),
+            new("CY(-1.5)", VarType.Currency, -15000),
+            new("CY(-2.5)", VarType.Currency, -25000),
+            new("CY(12.3456)", VarType.Currency, 123456),
+            new("Date(0)", VarType.Date, BitConverter.DoubleToInt64Bits(0.0)),
+            new("Date(0.999999)", VarType.Date, BitConverter.DoubleToInt64Bits(0.999999)),
+            new("Date(-657434)", VarType.Date, BitConverter.DoubleToInt64Bits(-657434.0)),
+            new("Date(45356)", VarType.Date, BitConverter.DoubleToInt64Bits(45356.0)),
+            new("Date(45356.58829861111)", VarType.Date, BitConverter.DoubleToInt64Bits(45356.0 + (14 * 3600 + 7 * 60 + 9) / 86400.0)),
+            new("Date(-1.25)", VarType.Date, BitConverter.DoubleToInt64Bits(-1.25)),
+            new("Bool(T)", VarType.Bool, 0xFFFF),
+            new("Bool(F)", VarType.Bool, 0),
+            new("Dec(0)", VarType.Decimal, Dec: DecimalValue.FromDecimal(0m)),
+            new("Dec(123.45)", VarType.Decimal, Dec: DecimalValue.FromDecimal(123.45m)),
+            new("Dec(-79228162514264337593543.950335)", VarType.Decimal, Dec: DecimalValue.FromDecimal(-79228162514264337593543.950335m)),
+            new("Dec(0.00005)", VarType.Decimal, Dec: DecimalValue.FromDecimal(0.00005m)),
+            new("Dec(0.00015)", VarType.Decimal, Dec: DecimalValue.FromDecimal(0.00015m)),
+            new("Bstr('')", VarType.Bstr, Text: ""),
+            new("Bstr('abc')", VarType.Bstr, Text: "abc"),
+            new("Bstr('123.45')", VarType.Bstr, Text: "123.45"),
+            new("Bstr('123,45')", VarType.Bstr, Text: "123,45"),
+            new("Bstr('$12.34')", VarType.Bstr, Text: "$12.34"),
+            new("Bstr('£12.34')", VarType.Bstr, Text: "\u00A312.34"),
+            new("Bstr('(12)')", VarType.Bstr, Text: "(12)"),
+            new("Bstr('5-')", VarType.Bstr, Text: "5-"),
+            new("Bstr('1d3')", VarType.Bstr, Text: "1d3"),
+            new("Bstr('&H10')", VarType.Bstr, Text: "&H10"),
+            new("Bstr('-&H10')", VarType.Bstr, Text: "-&H10"),
+            new("Bstr('+&H10')", VarType.Bstr, Text: "+&H10"),
+            new("Bstr('&H7FFF')", VarType.Bstr, Text: "&H7FFF"),
+            new("Bstr('&H8000')", VarType.Bstr, Text: "&H8000"),
+            new("Bstr('&HFFFF')", VarType.Bstr, Text: "&HFFFF"),
+            new("Bstr('&H10000')", VarType.Bstr, Text: "&H10000"),
+            new("Bstr('&H80000000')", VarType.Bstr, Text: "&H80000000"),
+            new("Bstr('&HFFFFFFFF')", VarType.Bstr, Text: "&HFFFFFFFF"),
+            new("Bstr('&O17')", VarType.Bstr, Text: "&O17"),
+            new("Bstr('True')", VarType.Bstr, Text: "True"),
+            new("Bstr('False')", VarType.Bstr, Text: "False"),
+            new("Bstr('#TRUE#')", VarType.Bstr, Text: "#TRUE#"),
+            new("Bstr('1 2')", VarType.Bstr, Text: "1 2"),
+            new("Bstr('2024-03-05')", VarType.Bstr, Text: "2024-03-05"),
+            new("Bstr('12\\0abc')", VarType.Bstr, Text: "12\0abc"),
+            new("Bstr('12.5\\0xyz')", VarType.Bstr, Text: "12.5\0xyz"),
+            new("Bstr('2024-03-05\\0garb')", VarType.Bstr, Text: "2024-03-05\0garb"),
+        ];
+
+        foreach (uint lcid in lcids)
+        {
+            foreach (VariantSpec srcSpec in extendedSources)
+            {
+                foreach (VarType target in targets)
+                {
+                    NativeVariant sa = srcSpec.Build(real), sb = srcSpec.Build(Stand);
+                    NativeVariant oa = default, ob = default;
+                    try
+                    {
+                        int hb = Stand.VariantChangeTypeEx(&ob, &sb, lcid, 0, (ushort)target);
+                        if (hb == OleAut.NotAvailableOnPlatform) continue;
+                        int ha = real.VariantChangeTypeEx(&oa, &sa, lcid, 0, (ushort)target);
+                        string pa = ha == 0 ? Payload(&oa, real) : "-";
+                        string pb = hb == 0 ? Payload(&ob, Stand) : "-";
+                        if (ha != hb || pa != pb)
+                        {
+                            diffs.Add($"VCTEx lcid={lcid} {srcSpec.Name} -> {target}: real={OleAut.Hr(ha)} {pa} | stand={OleAut.Hr(hb)} {pb}");
+                        }
+                        compared++;
+                    }
+                    finally
+                    {
+                        _ = real.VariantClear(&sa);
+                        _ = real.VariantClear(&oa);
+                        _ = Stand.VariantClear(&sb);
+                        _ = Stand.VariantClear(&ob);
+                    }
+                }
+            }
+
+            // Also verify VARIANT_ALPHABOOL (0x0002) for VT_BOOL -> VT_BSTR.
+            foreach (short bv in new short[] { 0, -1 })
+            {
+                NativeVariant s = V(VarType.Bool, unchecked((ushort)bv));
+                NativeVariant oa = default, ob = default;
+                int ha = real.VariantChangeTypeEx(&oa, &s, lcid, 0x0002, (ushort)VarType.Bstr);
+                int hb = Stand.VariantChangeTypeEx(&ob, &s, lcid, 0x0002, (ushort)VarType.Bstr);
+                try
+                {
+                    if (ha != hb || Payload(&oa, real) != Payload(&ob, Stand))
+                    {
+                        diffs.Add($"ALPHABOOL lcid={lcid} {bv}: real={OleAut.Hr(ha)} {Payload(&oa, real)} | stand={OleAut.Hr(hb)} {Payload(&ob, Stand)}");
+                    }
+                    compared++;
+                }
+                finally
+                {
+                    _ = real.VariantClear(&oa);
+                    _ = Stand.VariantClear(&ob);
+                }
+            }
+        }
+
+        // VarDateFromStr across locales and flags (including flags == 3, AM/PM binding, separator rejection, 2-token dates).
+        string[] dateStrings =
+        [
+            "2024-03-05", "2024/03/05", "3/5/2024", "15/1/2020", "1/15/2020", "1/32/2020",
+            "1/15/20", "3/5/24", "3/5/49", "3/5/50", "1/1/29", "1/1/30", "05.03.2024",
+            "14:07:09", "2:07:09 PM", "12:00:00 AM", "12:00:00 PM",
+            "2024-03-05 14:07:09", "3 PM 2024-03-05", "2024-03-05 3 PM",
+            "2024-03-05 AM", "3:30 2024-03-05 AM", "-2024-03-05", "1///2///2024", "2024-03-05---",
+            "1,5", "3/5", "2024/3", "Mar 5",
+            "Mar 5, 2024", "5 Mar 2024", "45000", "", "2023-02-29", "2024-02-29",
+            "2024-03-05 10:00:00.5", "2024-03-05T10:00",
+        ];
+        foreach (uint lcid in new uint[] { 1033, 7177, 1031, 2057 })
+        {
+            foreach (uint flags in new uint[] { 0, 1, 2, 3 })
+            {
+                foreach (string ds in dateStrings)
+                {
+                    double da = 0, db = 0;
+                    int ha, hb;
+                    fixed (char* p = ds)
+                    {
+                        hb = Stand.VarDateFromStr(p, lcid, flags, &db);
+                        if (hb == OleAut.NotAvailableOnPlatform)
+                        {
+                            continue;
+                        }
+                        ha = real.VarDateFromStr(p, lcid, flags, &da);
+                    }
+                    if (ha != hb || (ha == 0 && Math.Abs(da - db) > 1e-12))
+                    {
+                        diffs.Add($"VarDateFromStr('{ds}', lcid={lcid}, flags={flags}): real={OleAut.Hr(ha)} {da:R} | stand={OleAut.Hr(hb)} {db:R}");
+                    }
+                    compared++;
+                }
+            }
+        }
+        // Non-English localized month names honestly return NotAvailableOnPlatform rather than DISP_E_TYPEMISMATCH.
+        fixed (char* deMay = "5 Mai 2024")
+        {
+            double dt = 0;
+            Assert.Equal(OleAut.NotAvailableOnPlatform, Stand.VarDateFromStr(deMay, 1031, 0, &dt));
+        }
+        // >32-bit hex literals honestly return NotAvailableOnPlatform rather than approximating oleaut32 quirks.
+        {
+            NativeVariant bigHex = MakeInTable(Stand, VarType.Bstr, 0, "&H100000000");
+            NativeVariant dst = default;
+            try
+            {
+                Assert.Equal(OleAut.NotAvailableOnPlatform, Stand.VariantChangeTypeEx(&dst, &bigHex, 1033, 0, (ushort)VarType.I8));
+            }
+            finally
+            {
+                _ = Stand.VariantClear(&bigHex);
+            }
+        }
+
+        // Targeted regression parity checks: CBool(' True ') whitespace mismatch, CSng(3.4028235E38) finite max,
+        // VT_EMPTY target (I4 -> Empty S_OK, Null -> Empty TYPEMISMATCH), VarAdd('2024-03-05', 1) / VarAdd('12:30', 1) TYPEMISMATCH.
+        {
+            NativeVariant paddedTrueA = MakeInTable(real, VarType.Bstr, 0, " True ");
+            NativeVariant paddedTrueB = MakeInTable(Stand, VarType.Bstr, 0, " True ");
+            NativeVariant outA = default, outB = default;
+            try
+            {
+                Assert.Equal(real.VariantChangeTypeEx(&outA, &paddedTrueA, 1033, 0, (ushort)VarType.Bool),
+                    Stand.VariantChangeTypeEx(&outB, &paddedTrueB, 1033, 0, (ushort)VarType.Bool));
+            }
+            finally
+            {
+                _ = real.VariantClear(&paddedTrueA);
+                _ = Stand.VariantClear(&paddedTrueB);
+            }
+
+            NativeVariant nearFloatMax = D(3.4028235e38);
+            Assert.Equal(real.VariantChangeTypeEx(&outA, &nearFloatMax, 1033, 0, (ushort)VarType.R4),
+                Stand.VariantChangeTypeEx(&outB, &nearFloatMax, 1033, 0, (ushort)VarType.R4));
+            Assert.Equal(Payload(&outA, real), Payload(&outB, Stand));
+
+            NativeVariant i4Val = V(VarType.I4, 42);
+            NativeVariant nullVal = V(VarType.Null, 0);
+            Assert.Equal(real.VariantChangeTypeEx(&outA, &i4Val, 1033, 0, (ushort)VarType.Empty),
+                Stand.VariantChangeTypeEx(&outB, &i4Val, 1033, 0, (ushort)VarType.Empty));
+            Assert.Equal(real.VariantChangeTypeEx(&outA, &nullVal, 1033, 0, (ushort)VarType.Empty),
+                Stand.VariantChangeTypeEx(&outB, &nullVal, 1033, 0, (ushort)VarType.Empty));
+
+            foreach (string nonNum in new[] { "2024-03-05", "12:30" })
+            {
+                NativeVariant sA = MakeInTable(real, VarType.Bstr, 0, nonNum);
+                NativeVariant sB = MakeInTable(Stand, VarType.Bstr, 0, nonNum);
+                NativeVariant one = V(VarType.I4, 1);
+                try
+                {
+                    Assert.Equal(real.VarAdd(&sA, &one, &outA), Stand.VarAdd(&sB, &one, &outB));
+                }
+                finally
+                {
+                    _ = real.VariantClear(&sA);
+                    _ = Stand.VariantClear(&sB);
+                }
+            }
+        }
+
+        // Zero-allocation verification for StandIns BSTR number & date parsing on the steady path.
+        {
+            NativeVariant bNum = MakeInTable(Stand, VarType.Bstr, 0, "123.45");
+            NativeVariant bDate = MakeInTable(Stand, VarType.Bstr, 0, "2024-03-05");
+            NativeVariant dst = default;
+            try
+            {
+                for (int w = 0; w < 3; w++)
+                {
+                    Assert.Equal(OleAut.S_OK, Stand.VariantChangeTypeEx(&dst, &bNum, 7177, 0, (ushort)VarType.R8));
+                    Assert.Equal(OleAut.S_OK, Stand.VariantChangeTypeEx(&dst, &bDate, 1033, 0, (ushort)VarType.Date));
+                }
+                // Measure across attempts and take the minimum so a concurrent GC flushing this thread's TLAB cannot flake.
+                long minBytes = long.MaxValue;
+                for (int attempt = 0; attempt < 5; attempt++)
+                {
+                    long before = GC.GetAllocatedBytesForCurrentThread();
+                    for (int i = 0; i < 500; i++)
+                    {
+                        _ = Stand.VariantChangeTypeEx(&dst, &bNum, 7177, 0, (ushort)VarType.R8);
+                        _ = Stand.VariantChangeTypeEx(&dst, &bDate, 1033, 0, (ushort)VarType.Date);
+                    }
+                    minBytes = Math.Min(minBytes, GC.GetAllocatedBytesForCurrentThread() - before);
+                    if (minBytes == 0) break;
+                }
+                Assert.Equal(0, minBytes);
+            }
+            finally
+            {
+                _ = Stand.VariantClear(&bNum);
+                _ = Stand.VariantClear(&bDate);
+            }
+        }
+
+        Assert.True(diffs.Count == 0, $"{diffs.Count} diffs (first 40):\n" + string.Join("\n", diffs.Take(40)));
+        Assert.True(compared >= 3000, $"compared={compared}");
+    }
+
+    [WindowsFact]
+    public void Locale_codepage_and_case_mapping_standins_match_kernel32()
+    {
+        OleAutTable real = Real();
+        List<string> diffs = [];
+
+        // IsValidLocale across specific, neutral, default, invariant, and invalid LCIDs and flags 0..3.
+        foreach (uint lcid in new uint[] { 0, 0x0007, 0x0009, 0x001F, 0x007F, 0x0400, 0x0800, 1033, 7177, 1031, 1036, 1055, 2057, 1041, 0x0C0A, 0x0419, 99999, 0xFFFF })
+        {
+            foreach (uint flags in new uint[] { 0, 1, 2, 3 })
+            {
+                int ra = real.IsValidLocale(lcid, flags);
+                int rb = Stand.IsValidLocale(lcid, flags);
+                if ((ra != 0) != (rb != 0))
+                {
+                    diffs.Add($"IsValidLocale(0x{lcid:X4}, flags={flags}): real={ra} stand={rb}");
+                }
+            }
+        }
+
+        // GetLocaleInfoW for LOCALE_IDEFAULTANSICODEPAGE (0x1004), LOCALE_IFIRSTDAYOFWEEK (0x100C), LOCALE_IFIRSTWEEKOFYEAR (0x100D).
+        char* bufA = stackalloc char[32];
+        char* bufB = stackalloc char[32];
+        foreach (uint lcid in new uint[] { 1033, 7177, 2057, 1031, 1036, 1055, 0x007F, 0x0C0A, 0x0410, 0x0413, 0x0416, 0x0419, 0x041D })
+        {
+            foreach (uint lctype in new uint[] { 0x1004, 0x100C, 0x100D })
+            {
+                int na = real.GetLocaleInfoW(lcid, lctype, bufA, 32);
+                int nb = Stand.GetLocaleInfoW(lcid, lctype, bufB, 32);
+                string sa = na > 1 ? new string(bufA, 0, na - 1) : $"<err:{na}>";
+                string sb = nb > 1 ? new string(bufB, 0, nb - 1) : $"<err:{nb}>";
+                if (na != nb || sa != sb)
+                {
+                    diffs.Add($"GetLocaleInfoW(0x{lcid:X4}, 0x{lctype:X4}): real=({na},'{sa}') stand=({nb},'{sb}')");
+                }
+            }
+        }
+        // Unicode-only LCIDs report ACP "0", and unprofiled LCIDs return 0 (refusal) for FirstDayOfWeek/FirstWeekOfYear.
+        foreach (uint unicodeOnlyLcid in new uint[] { 0x0439 /* hi-IN */, 0x042B /* hy-AM */, 0x0437 /* ka-GE */ })
+        {
+            int na = real.GetLocaleInfoW(unicodeOnlyLcid, 0x1004, bufA, 32);
+            int nb = Stand.GetLocaleInfoW(unicodeOnlyLcid, 0x1004, bufB, 32);
+            string sa = na > 1 ? new string(bufA, 0, na - 1) : $"<err:{na}>";
+            string sb = nb > 1 ? new string(bufB, 0, nb - 1) : $"<err:{nb}>";
+            if (na != nb || sa != sb)
+            {
+                diffs.Add($"GetLocaleInfoW(0x{unicodeOnlyLcid:X4}, ACP): real=({na},'{sa}') stand=({nb},'{sb}')");
+            }
+        }
+        Assert.Equal(0, Stand.GetLocaleInfoW(0x0415 /* pl-PL unprofiled */, 0x100C, bufB, 32));
+        Assert.Equal(0, Stand.GetLocaleInfoW(0x0415 /* pl-PL unprofiled */, 0x100D, bufB, 32));
+
+        // Exhaustive BMP sweep for WideCharToMultiByte (all 63,488 non-surrogate BMP chars) on CP-1252 and CP-1254:
+        // verifies both output byte and usedDefaultChar match Windows kernel32.dll 100%.
+        foreach (uint cp in new uint[] { 1252, 1254 })
+        {
+            for (int u = 0; u <= 0xFFFF; u++)
+            {
+                if (u is >= 0xD800 and <= 0xDFFF) continue;
+                char ch = (char)u;
+                byte ba = 0, bb = 0;
+                int ua = -1, ub = -1;
+                int na = real.WideCharToMultiByte(cp, 0, &ch, 1, &ba, 1, null, &ua);
+                int nb = Stand.WideCharToMultiByte(cp, 0, &ch, 1, &bb, 1, null, &ub);
+                if (na != nb || ba != bb || (ua != 0) != (ub != 0))
+                {
+                    diffs.Add($"WCTMB BMP cp={cp} U+{u:X4}: real=(n={na},b=0x{ba:X2},u={ua}) stand=(n={nb},b=0x{bb:X2},u={ub})");
+                    if (diffs.Count > 25) break;
+                }
+            }
+            // Also verify cbMultiByte == 0 with usedDefaultChar and custom defaultChar colliding with best-fit 'A'.
+            char cjk = '\u4E2D';
+            int ua0 = 99, ub0 = 99;
+            Assert.Equal(real.WideCharToMultiByte(cp, 0, &cjk, 1, null, 0, null, &ua0),
+                Stand.WideCharToMultiByte(cp, 0, &cjk, 1, null, 0, null, &ub0));
+            Assert.Equal(ua0 != 0, ub0 != 0);
+
+            char aMacron = '\u0100';
+            byte defA = (byte)'A';
+            byte outA = 0, outB = 0;
+            int uDefA = 99, uDefB = 99;
+            Assert.Equal(real.WideCharToMultiByte(cp, 0, &aMacron, 1, &outA, 1, &defA, &uDefA),
+                Stand.WideCharToMultiByte(cp, 0, &aMacron, 1, &outB, 1, &defA, &uDefB));
+            Assert.Equal(outA, outB);
+            Assert.Equal(uDefA != 0, uDefB != 0);
+        }
+
+        // WideCharToMultiByte & MultiByteToWideChar on CP-1252 (all 256 bytes + non-ASCII + best-fit + surrogates) and CP-1254.
+        byte* allBytes = stackalloc byte[256];
+        for (int i = 0; i < 256; i++) allBytes[i] = (byte)i;
+        char* wideA = stackalloc char[256];
+        char* wideB = stackalloc char[256];
+        foreach (uint cp in new uint[] { 1252, 1254 })
+        {
+            int wa = real.MultiByteToWideChar(cp, 0, allBytes, 256, wideA, 256);
+            int wb = Stand.MultiByteToWideChar(cp, 0, allBytes, 256, wideB, 256);
+            if (wa != wb || !new ReadOnlySpan<char>(wideA, wa).SequenceEqual(new ReadOnlySpan<char>(wideB, wb)))
+            {
+                diffs.Add($"MultiByteToWideChar(cp={cp}): realLen={wa} standLen={wb}");
+            }
+        }
+
+        string[] wcSamples =
+        [
+            "Abc Straße €ÿ",
+            "iI\u0130\u0131",
+            "\u0100\u3000\uFF21\u212B\u200B\uFFFE\u30A2\u3042",
+            "\uD800", "\uDC00", "\uD834\uDD1E", "\uDC00\uD800",
+            "a\0b",
+        ];
+        byte* mbA = stackalloc byte[64];
+        byte* mbB = stackalloc byte[64];
+        foreach (uint cp in new uint[] { 1252, 1254 })
+        {
+            foreach (string s in wcSamples)
+            {
+                fixed (char* p = s)
+                {
+                    int na = real.WideCharToMultiByte(cp, 0, p, s.Length, mbA, 64, null, null);
+                    int nb = Stand.WideCharToMultiByte(cp, 0, p, s.Length, mbB, 64, null, null);
+                    if (na != nb || !new ReadOnlySpan<byte>(mbA, na).SequenceEqual(new ReadOnlySpan<byte>(mbB, nb)))
+                    {
+                        diffs.Add($"WideCharToMultiByte(cp={cp}, '{s}'): real={Convert.ToHexString(new ReadOnlySpan<byte>(mbA, na))} stand={Convert.ToHexString(new ReadOnlySpan<byte>(mbB, nb))}");
+                    }
+                }
+            }
+        }
+
+        // LCMapStringW & LCMapStringA across r-expr-1b/str-case-folding, Ohm/Angstrom, and full 256-byte ANSI sweep.
+        string[] caseSamples =
+        [
+            "Abc Straße äöü",
+            "éÿÉǆıΣςæÆµœſﬁK\u2126\u212Bａаαẞ",
+            "iI\u0130\u0131",
+            "\uD801\uDC28",
+            "\uD83D",
+            "ABC\0DEF",
+            "a\0b",
+        ];
+        char* cwA = stackalloc char[64];
+        char* cwB = stackalloc char[64];
+        foreach (uint lcid in new uint[] { 1033, 7177, 1031, 1055 })
+        {
+            foreach (uint flag in new uint[] { 0x0100, 0x0200 })
+            {
+                foreach (string s in caseSamples)
+                {
+                    fixed (char* p = s)
+                    {
+                        int na = real.LCMapStringW(lcid, flag, p, s.Length, cwA, 64);
+                        int nb = Stand.LCMapStringW(lcid, flag, p, s.Length, cwB, 64);
+                        if (na != nb || !new ReadOnlySpan<char>(cwA, na).SequenceEqual(new ReadOnlySpan<char>(cwB, nb)))
+                        {
+                            diffs.Add($"LCMapStringW(lcid={lcid}, 0x{flag:X}, '{s}'): real='{new string(cwA, 0, na)}' stand='{new string(cwB, 0, nb)}'");
+                        }
+                    }
+                }
+            }
+        }
+        // LCMapStringA on CP-1252 and CP-1254
+        byte* caA = stackalloc byte[64];
+        byte* caB = stackalloc byte[64];
+        foreach (uint lcid in new uint[] { 1033, 1031, 1055 })
+        {
+            uint cp = lcid == 1055 ? 1254u : 1252u;
+            foreach (string s in new[] { "hello world", "straße", "iI\u0130\u0131" })
+            {
+                fixed (char* p = s)
+                {
+                    int n = real.WideCharToMultiByte(cp, 0, p, s.Length, mbA, 64, null, null);
+                    foreach (uint flag in new uint[] { 0x0100, 0x0200 })
+                    {
+                        int na = real.LCMapStringA(lcid, flag, mbA, n, caA, 64);
+                        int nb = Stand.LCMapStringA(lcid, flag, mbA, n, caB, 64);
+                        if (na != nb || !new ReadOnlySpan<byte>(caA, na).SequenceEqual(new ReadOnlySpan<byte>(caB, nb)))
+                        {
+                            diffs.Add($"LCMapStringA(lcid={lcid}, 0x{flag:X}, '{s}'): real={Convert.ToHexString(new ReadOnlySpan<byte>(caA, na))} stand={Convert.ToHexString(new ReadOnlySpan<byte>(caB, nb))}");
+                        }
+                    }
+                }
+            }
+        }
+
+        // LCMapStringA full 256-byte sweep on CP-1252 (1033) and CP-1254 (1055).
+        byte* allOutA = stackalloc byte[256];
+        byte* allOutB = stackalloc byte[256];
+        foreach (uint lcid in new uint[] { 1033, 1055 })
+        {
+            foreach (uint flag in new uint[] { 0x0100, 0x0200 })
+            {
+                int na = real.LCMapStringA(lcid, flag, allBytes, 256, allOutA, 256);
+                int nb = Stand.LCMapStringA(lcid, flag, allBytes, 256, allOutB, 256);
+                if (na != nb || !new ReadOnlySpan<byte>(allOutA, na).SequenceEqual(new ReadOnlySpan<byte>(allOutB, nb)))
+                {
+                    diffs.Add($"LCMapStringA 256-byte sweep (lcid={lcid}, 0x{flag:X}): realLen={na} standLen={nb}");
+                }
+            }
+        }
+
+        Assert.True(diffs.Count == 0, $"{diffs.Count} kernel32 stand-in diffs:\n" + string.Join("\n", diffs));
+    }
+
+    [WindowsFact]
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public void PortableTextCollation_matches_WindowsTextCollation_and_allocates_nothing()
+    {
+        var win = CalcDb.Values.Windows.WindowsTextCollation.For(7177);
+        var portable = CalcDb.Values.Scalar.PortableTextCollation.For(7177);
+        (string L, string R)[] pairs =
+        [
+            ("", ""),
+            ("a", "A"),
+            ("abc", "ABC"),
+            ("a", "b"),
+            ("\0", ""),
+            ("", "\0"),
+            ("a\0b", "a\0B"),
+            ("a\0a", "a\0b"),
+            ("ß", "ss"),
+            ("æ", "ae"),
+            ("œ", "oe"),
+            ("þ", "th"),
+            ("Þ", "th"),
+            ("é", "e"),
+            ("é", "É"),
+            ("é", "f"),
+            ("ä", "a"),
+            ("Ａ", "a"),
+            ("ア", "あ"),
+        ];
+        foreach (var (l, r) in pairs)
+        {
+            Assert.True(win.TryCompare(l, r, out int w));
+            Assert.True(portable.TryCompare(l, r, out int p));
+            Assert.Equal((l, r, w), (l, r, p));
+            // Also verify the self-contained invariant-globalization fallback matches WindowsTextCollation on non-NUL pairs.
+            if (!l.Contains('\0') && !r.Contains('\0'))
+            {
+                Assert.Equal((l, r, w), (l, r, CalcDb.Values.Scalar.PortableTextCollation.CompareInvariantFallback(l, r)));
+            }
+        }
+
+        // Invalid LCID returns false from TryCompare cleanly (matching WindowsTextCollation).
+        Assert.False(CalcDb.Values.Scalar.PortableTextCollation.For(0x0009_FFFFu).TryCompare("a", "a", out _));
+
+        // Zero allocations on warm path; take the minimum across attempts so a concurrent GC flushing this thread's TLAB cannot flake.
+        for (int warm = 0; warm < 3; warm++)
+        {
+            _ = portable.Compare("a\0b", "a\0B");
+            _ = portable.Compare("ß", "ss");
+        }
+        long minBytes = long.MaxValue;
+        for (int attempt = 0; attempt < 5; attempt++)
+        {
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 1000; i++)
+            {
+                _ = portable.Compare("a\0b", "a\0B");
+                _ = portable.Compare("ß", "ss");
+            }
+            minBytes = Math.Min(minBytes, GC.GetAllocatedBytesForCurrentThread() - before);
+            if (minBytes == 0) break;
+        }
+        Assert.Equal(0, minBytes);
     }
 }

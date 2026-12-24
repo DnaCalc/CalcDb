@@ -15,8 +15,8 @@ namespace CalcDb.Expressions.Tests;
 /// </summary>
 public sealed class W14ExprStopsTests
 {
-    private static TextCollation? HostTextOrder(uint lcid) =>
-        OperatingSystem.IsWindows() ? WindowsTextCollation.For(lcid) : null;
+    private static TextCollation HostTextOrder(uint lcid) =>
+        OperatingSystem.IsWindows() ? WindowsTextCollation.For(lcid) : PortableTextCollation.For(lcid);
 
     private static readonly ExpressionContext QueryContext = new(
         1033,

@@ -45,7 +45,7 @@ public sealed unsafe class Wave75ExpressionsFixesTests
             TextCompareMode.Database,
             DatabaseCollation.For(new TextSortOrder(0x0409, 0, 0)),
             ExpressionUse.Query,
-            OperatingSystem.IsWindows() ? WindowsTextCollation.For(effective) : null);
+            OperatingSystem.IsWindows() ? WindowsTextCollation.For(effective) : PortableTextCollation.For(effective));
     }
 
     // -------------------------------------------------------------------------
