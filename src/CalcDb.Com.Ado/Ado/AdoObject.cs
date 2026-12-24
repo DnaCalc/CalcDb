@@ -154,6 +154,9 @@ internal abstract class AdoObject : DispatchObject
     /// <summary>Source string reported by OLE DB Persistence Provider failures (r-ado-1b/persist-malformed-files).</summary>
     public const string PersistenceProviderSource = "Microsoft OLEDB Persistence Provider";
 
+    /// <summary>Source string reported by the ODBC OLE DB provider on MSDASQL bare-path IM010 failures (evidence/r-ado-1b/conn-cs-bare-path 683780018e.a1 calls 7, 31; evidence/r-q67-ready-gate/ado-provider-async-and-errors-accdb de045d3da9.a1 calls 53, 71).</summary>
+    public const string OdbcProviderSource = "Microsoft OLE DB Provider for ODBC Drivers";
+
     /// <summary>STG_E_FILENOTFOUND / 0x80030002 (Recordset.Open adCmdFile of a missing file; r-ado-1b/persist-malformed-files #86).</summary>
     public const int HResultFileNotFound = unchecked((int)0x80030002);
 
@@ -324,6 +327,14 @@ internal abstract class AdoObject : DispatchObject
         {
             PublishesErrorInfo = true,
             ErrorInfoIid = Guid.Empty,
+        };
+
+    /// <summary>An ODBC OLE DB provider open failure (Source "Microsoft OLE DB Provider for ODBC Drivers", HelpContext 0, null EXCEPINFO helpFile, IDBInitialize IErrorInfo; evidence/r-ado-1b/conn-cs-bare-path 683780018e.a1 calls 7, 31).</summary>
+    public static Failure OdbcOpenFailure(int scode, string description) =>
+        new(FailureKind.Ado, scode, OdbcProviderSource, description, null, 0)
+        {
+            PublishesErrorInfo = true,
+            ErrorInfoIid = IidDbInitialize,
         };
 
     /// <summary>STG_E_FILEALREADYEXISTS (0x80030050) on Recordset.Save to an existing file (r-ado-1b/persist-overwrite-flags #32, r-fix-wire-ado/persist-save-two-parameter #39/#47/#55).</summary>

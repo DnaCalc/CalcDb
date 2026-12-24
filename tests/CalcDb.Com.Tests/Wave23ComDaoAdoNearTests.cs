@@ -578,13 +578,27 @@ public sealed unsafe class Wave23ComDaoAdoNearTests : IDisposable
         Ok(Method(ffffDb, "Close"));
         AssertNotModelled(Method(OpenEngine(), "CreateDatabase", TempPath(".accdb"), ";LANGID=0x0416;CP=1252;COUNTRY=0"), "NotModelled.CreateLocale");
 
-        // 3. r-ado-1b/conn-cs-bare-path call 7 (charter-excluded omitted/MSDASQL provider)
+        // 3. r-ado-1b/conn-cs-bare-path call 7 (bare path > 32 chars under default MSDASQL fails 0x80004005 IM010;
+        // short DSN <= 32 chars stays refused as NotModelled.AdoProvider)
         nint caPtr;
         Assert.Equal(HResults.S_OK, AdoConnectionObject.Create(_adoBinding, 0, ComIids.IDispatch, &caPtr));
         _held.Add(caPtr);
         AdoConnectionObject ca = ComObject.Recover<AdoConnectionObject>(caPtr);
         Ok(Put(ca, "ConnectionString", CopyFixture(Ado1bMainAccdb, ".accdb")));
         Assert.Equal("MSDASQL", TextValue(Ok(Get(ca, "Provider"))));
+        CallResult openBare = Method(ca, "Open");
+        Assert.NotNull(openBare.Failure);
+        Assert.Equal(FailureKind.Ado, openBare.Failure!.Kind);
+        Assert.Equal(unchecked((int)0x80004005), openBare.Failure.Scode);
+        Assert.Equal("Microsoft OLE DB Provider for ODBC Drivers", openBare.Failure.Source);
+        Assert.Equal("[Microsoft][ODBC Driver Manager] Data source name too long", openBare.Failure.Description);
+        Assert.Equal(0, Int32Value(Ok(Get(ca, "State"))));
+        Assert.Equal("MSDASQL", TextValue(Ok(Get(ca, "Provider"))));
+        Assert.Equal("", TextValue(Ok(Get(ca, "ConnectionString"))));
+        DispatchObject caErrs = Recover<DispatchObject>(Ok(Get(ca, "Errors")));
+        Assert.Equal(1, Int32Value(Ok(Get(caErrs, "Count"))));
+        Assert.Equal("IM010", TextValue(Ok(Get(Item(caErrs, 0), "SQLState"))));
+        Ok(Put(ca, "ConnectionString", "ShortDsnName"));
         AssertNotModelled(Method(ca, "Open"), "NotModelled.AdoProvider");
 
         // 4. r-ado-1b/errors-by-route & r-q67-ready-gate/ado-provider-async-and-errors-accdb (de045d3da9.a1 call 117):

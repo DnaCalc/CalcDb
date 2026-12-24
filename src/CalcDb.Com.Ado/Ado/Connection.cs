@@ -2247,6 +2247,10 @@ internal sealed unsafe class ConnectionObject : AdoObject
         EffectiveProvider effective = Effective(openText);
         if (effective.Route == ProviderRoute.Refused)
         {
+            if (TryFailMsdasqlBarePathOpen(openText, args[1], args[2], hasOptionsArg, args[3], effective) is { } msdasqlBarePath)
+            {
+                return msdasqlBarePath;
+            }
             return CallResult.Fail(effective.Refusal("Connection.Open"));
         }
         if (effective.Route == ProviderRoute.Persistence)
@@ -2366,6 +2370,93 @@ internal sealed unsafe class ConnectionObject : AdoObject
         }
 
         return OpenAceCore(openText, userArg, passwordArg, options, effective);
+    }
+
+    /// <summary>
+    /// Default unpinned <c>MSDASQL</c> open of a bare file path exceeding ODBC <c>SQL_MAX_DSN_LENGTH</c> (32 chars)
+    /// without <c>=</c> or <c>;</c> fails 0x80004005 (<c>SQLState = "IM010"</c>,
+    /// <c>"[Microsoft][ODBC Driver Manager] Data source name too long"</c>, <c>IDBInitialize</c> IErrorInfo),
+    /// resets <c>ConnectionString</c> to <c>""</c>, keeps <c>State = 0</c> and <c>Provider = "MSDASQL"</c>, and
+    /// populates <c>Connection.Errors</c> (<c>evidence/r-ado-1b/conn-cs-bare-path</c> <c>683780018e.a1</c> calls 7, 31;
+    /// <c>evidence/r-q67-ready-gate/ado-provider-async-and-errors-accdb</c> <c>de045d3da9.a1</c> calls 53, 71).
+    /// Short DSNs (&lt;= 32 chars), empty strings, key=value strings, explicit/pinned <c>MSDASQL</c>, non-default
+    /// <c>Mode</c>/<c>Options</c>, non-Admin credentials, and active event sinks stay refused as
+    /// <c>NotModelled.AdoProvider</c>.
+    /// </summary>
+    private CallResult? TryFailMsdasqlBarePathOpen(
+        string? openText,
+        nint userArg,
+        nint passwordArg,
+        bool hasOptionsArg,
+        nint optionsArg,
+        EffectiveProvider effective)
+    {
+        const int OdbcMaxDsnLength = 32;
+        const string DsnTooLongDescription = "[Microsoft][ODBC Driver Manager] Data source name too long";
+
+        if (_pinned is not null
+            || _providerProperty is not null
+            || _mode != 0
+            || _events.HasSinks
+            || (openText is not null && !string.IsNullOrEmpty(_connectionString))
+            || !string.Equals(effective.Name, EffectiveProvider.Default, StringComparison.Ordinal))
+        {
+            return null;
+        }
+        string sourceText = openText ?? _connectionString ?? "";
+        if (string.IsNullOrWhiteSpace(sourceText)
+            || sourceText.Length != sourceText.Trim().Length
+            || sourceText.Length <= OdbcMaxDsnLength
+            || sourceText.Contains('=', StringComparison.Ordinal)
+            || sourceText.Contains(';', StringComparison.Ordinal))
+        {
+            return null;
+        }
+        if (hasOptionsArg)
+        {
+            NativeVariant optDeref = ByRefValues.Dereference(Args.Cell(optionsArg));
+            if ((VarType)optDeref.Vt is not (VarType.I4 or VarType.I2)
+                || AdoArgs.Int32(optionsArg) is not int parsedOpt
+                || parsedOpt != -1)
+            {
+                return null;
+            }
+        }
+        static bool TryReadOptionalBstr(nint arg, out string? text)
+        {
+            if (arg == 0 || TypedCall.IsMissing(Args.Cell(arg)))
+            {
+                text = null;
+                return true;
+            }
+            if (Args.TypeOf(arg) == VarType.Bstr && Args.Cell(arg)->Pointer == 0)
+            {
+                text = "";
+                return true;
+            }
+            text = Args.Text(arg);
+            return text is not null;
+        }
+        if (!TryReadOptionalBstr(userArg, out string? rawUser)
+            || !TryReadOptionalBstr(passwordArg, out string? rawPassword)
+            || (!string.IsNullOrEmpty(rawUser) && !string.Equals(rawUser, "Admin", StringComparison.Ordinal))
+            || !string.IsNullOrEmpty(rawPassword))
+        {
+            return null;
+        }
+        _connectionString = "";
+        _connectionStringFromFailedOpen = false;
+        _failedOpenModeRefreshPending = false;
+        _unrecordedFailedOpenModeStringPending = false;
+        ErrorsCollection.Replace(new AdoErrorEntry(
+            HResultFail,
+            OdbcProviderSource,
+            DsnTooLongDescription,
+            "",
+            0,
+            "IM010",
+            0));
+        return CallResult.Fail(OdbcOpenFailure(HResultFail, DsnTooLongDescription));
     }
 
     private CallResult OpenAceCore(string? openText, string? userArg, string? passwordArg, int options, EffectiveProvider effective)

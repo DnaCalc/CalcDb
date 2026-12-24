@@ -4456,6 +4456,26 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             return moveGuard;
         }
+        if (rows.Value == 0
+            && RecordsetType == 2
+            && !IsMdb
+            && !Database.ReadOnly
+            && Database.Workspace.Transactions.Depth == 0
+            && !HasPendingEdit
+            && !_deletedCurrent
+            && !IsAtBof
+            && !IsAtEof
+            && !IsOnAddedRow
+            && !Cursor.Bof
+            && !Cursor.Eof
+            && ReferenceEquals(PrimarySession, Database.Session))
+        {
+            // evidence/r-fix-cat-txn/txn-view-readers-late (e1bba430ef.a1 calls b:80-90),
+            // evidence/r-q-cat-txn-lock/txn-view-refresh-boundary (02e7d081f1.a1 calls b:75-83):
+            // Dynaset Move(0) after dbPageTimeout (5000 ms) refreshes externally committed disk pages before
+            // re-reading the current row, while Snapshot and ForwardOnly keep their frozen ReadView.
+            Database.RefreshIfPageTimeoutExpired();
+        }
         if (_deletedRows is { Count: > 0 } || _deletedJoinChildRows is { Count: > 0 } || _deletedCurrent || _keyset.HasAnyAddedSlots)
         {
             if (rows.Value == 0)
@@ -5249,6 +5269,15 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         if (HasPendingEdit && !allowNoOrderByDynasetAfterEdit && !allowUpdatableJoinDynaset)
         {
             return EditPending("Requery")!.Value;
+        }
+        if (!IsMdb
+            && !Database.ReadOnly
+            && Database.Workspace.Transactions.Depth == 0
+            && ReferenceEquals(PrimarySession, Database.Session))
+        {
+            // evidence/r-fix-cat-txn/txn-view-readers-late (e1bba430ef.a1 calls b:101-111, b:225-235):
+            // Requery after dbPageTimeout refreshes externally committed disk pages before reopening the cursor.
+            Database.RefreshIfPageTimeoutExpired();
         }
         SelectCursor? next = SelectRoute.OpenCursor(
             Database, Plan, RecordsetType, _isSingleTableRowSelect, _hasOrderBy,

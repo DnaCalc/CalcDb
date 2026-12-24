@@ -3255,6 +3255,23 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.MoveAfterDeletedBookmark", "relative Move after Bookmark put failed with 3167 (not recorded)"));
         }
+        if (!hasStartBookmark
+            && rows.Value == 0
+            && !wasAddNew
+            && (Cursor is TableCursor || RecordsetType == 2)
+            && !IsMdb
+            && !Database.ReadOnly
+            && Database.Workspace.Transactions.Depth == 0
+            && _frame is not { Mode: not EditMode.None }
+            && !Cursor.Bof
+            && !Cursor.Eof
+            && ReferenceEquals(TargetSession, Database.Session))
+        {
+            // evidence/r-fix-cat-txn/txn-view-readers-late (e1bba430ef.a1 calls b:80-100),
+            // evidence/r-q-cat-txn-lock/txn-view-refresh-boundary (02e7d081f1.a1 calls b:75-87):
+            // Table-type and Dynaset Move(0) after dbPageTimeout (5000 ms) refresh externally committed disk pages.
+            Database.RefreshIfPageTimeoutExpired();
+        }
         CallResult moveResult = Moved(Cursor.Move(rows.Value));
         if (wasAddNew && rows.Value == 0 && !hasStartBookmark && moveResult.Failure is null)
         {

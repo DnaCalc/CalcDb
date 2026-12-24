@@ -34,8 +34,9 @@ namespace CalcDb.Com.Tests;
 /// <item><c>r-expr-1b/route-recordset-filter-sort</c> (<c>b1c42194d1.a1</c> #7-#165): derived DAO <c>Filter</c>/<c>Sort</c>
 /// on PK-ordered single-table Dynaset, including per-row <c>CInt(T) = 7</c> <c>3071</c> on <c>MoveNext</c>, <c>Val(T) = 12</c>
 /// <c>3464</c> at open, and <c>1/0 = 1</c> <c>11</c> at open.</item>
-/// <item><c>r-ado-1b/conn-cs-bare-path</c> (<c>683780018e.a1</c> #4-#39): explicit ACE provider + bare path succeeds, while
-/// omitted/MSDASQL provider remains refused as <c>NotModelled.AdoProvider</c> per Book II-12 §15/16 (<c>PRD-03</c>).</item>
+/// <item><c>r-ado-1b/conn-cs-bare-path</c> (<c>683780018e.a1</c> #4-#39): explicit ACE provider + bare path succeeds,
+/// bare path (&gt; 32 chars) under default MSDASQL fails <c>0x80004005</c> (<c>IM010</c>), and short DSNs (&lt;= 32 chars)
+/// remain refused as <c>NotModelled.AdoProvider</c>.</item>
 /// </list>
 /// </summary>
 public sealed unsafe class Wave84ComAdoDaoWireTests : ComManagedTestBase
@@ -820,13 +821,26 @@ public sealed unsafe class Wave84ComAdoDaoWireTests : ComManagedTestBase
     public void ConnCsBarePath_BookScopeBoundary_r_ado_1b_conn_cs_bare_path()
     {
         // evidence/r-ado-1b/conn-cs-bare-path/r-ado-1b.conn-cs-bare-path.683780018e.a1.json calls #4-#39:
-        // Explicit ACE provider + bare path (#16-#29) opens and reads K; default MSDASQL (#7, #31) stays
-        // refused as NotModelled.AdoProvider per Book II-12 §15/16 (PRD-03 / PRW-53 / T-OBJ-31).
+        // Explicit ACE provider + bare path (#16-#29) opens; bare path (> 32 chars) under default MSDASQL (#7, #31)
+        // fails 0x80004005 (SQLState="IM010", "Data source name too long", IDBInitialize IErrorInfo), resets
+        // ConnectionString to "", keeps State=0 and Provider="MSDASQL", and populates Connection.Errors.
+        // Short DSNs (<= 32 chars) stay refused as NotModelled.AdoProvider.
         string path = CopyFixture(Ado1bMainSha256, ".accdb");
 
         AdoConnectionObject ca = CreateAdoConnection();
         Ok(Put(ca, "ConnectionString", path));
-        AssertNotModelled(Method(ca, "Open"), "NotModelled.AdoProvider");
+        CallResult caOpen = Method(ca, "Open");
+        Assert.NotNull(caOpen.Failure);
+        Assert.Equal(FailureKind.Ado, caOpen.Failure!.Kind);
+        Assert.Equal(unchecked((int)0x80004005), caOpen.Failure.Scode);
+        Assert.Equal("Microsoft OLE DB Provider for ODBC Drivers", caOpen.Failure.Source);
+        Assert.Equal("[Microsoft][ODBC Driver Manager] Data source name too long", caOpen.Failure.Description);
+        Assert.Equal("", TextValue(Ok(Get(ca, "ConnectionString"))));
+        Assert.Equal("MSDASQL", TextValue(Ok(Get(ca, "Provider"))));
+        Assert.Equal(0, Int32Value(Ok(Get(ca, "State"))));
+        DispatchObject caErrs = Recover<DispatchObject>(Ok(Get(ca, "Errors")));
+        Assert.Equal(1, Int32Value(Ok(Get(caErrs, "Count"))));
+        Assert.Equal("IM010", TextValue(Ok(Get(Item(caErrs, 0), "SQLState"))));
 
         AdoConnectionObject cb = CreateAdoConnection();
         Ok(Put(cb, "Provider", "Microsoft.ACE.OLEDB.12.0"));
@@ -840,6 +854,17 @@ public sealed unsafe class Wave84ComAdoDaoWireTests : ComManagedTestBase
         Ok(Method(cb, "Close"));
 
         AdoConnectionObject cc = CreateAdoConnection();
-        AssertNotModelled(Method(cc, "Open", path), "NotModelled.AdoProvider");
+        CallResult ccOpen = Method(cc, "Open", path, "Admin", "");
+        Assert.NotNull(ccOpen.Failure);
+        Assert.Equal(FailureKind.Ado, ccOpen.Failure!.Kind);
+        Assert.Equal(unchecked((int)0x80004005), ccOpen.Failure.Scode);
+        Assert.Equal("Microsoft OLE DB Provider for ODBC Drivers", ccOpen.Failure.Source);
+        Assert.Equal("[Microsoft][ODBC Driver Manager] Data source name too long", ccOpen.Failure.Description);
+        Assert.Equal("", TextValue(Ok(Get(cc, "ConnectionString"))));
+        Assert.Equal("MSDASQL", TextValue(Ok(Get(cc, "Provider"))));
+        Assert.Equal(0, Int32Value(Ok(Get(cc, "State"))));
+
+        AdoConnectionObject shortDsn = CreateAdoConnection();
+        AssertNotModelled(Method(shortDsn, "Open", "ShortDsnName"), "NotModelled.AdoProvider");
     }
 }

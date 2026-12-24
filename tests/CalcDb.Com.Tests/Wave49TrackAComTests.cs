@@ -89,13 +89,21 @@ public sealed unsafe class Wave49TrackAComTests : IDisposable
     [Fact]
     public void R_q67_ado_provider_and_async_matrix_and_lock_wait_cancel()
     {
-        // 1. Provider lifecycle + honest MSDASQL Charter refusal + duplicate-key Recordset.Open INSERT (de045d3da9.a1).
+        // 1. Provider lifecycle + MSDASQL bare-path IM010 (de045d3da9.a1 calls 50..56) + short-DSN NotModelled.AdoProvider + duplicate-key Recordset.Open INSERT.
         string mainPath = CopyFixture(Ado1bMainAccdb, ".accdb");
         AdoConnectionObject cOdbc = CreateAdoConnection();
         Assert.Equal("MSDASQL", TextValue(Ok(Get(cOdbc, "Provider"))));
         Ok(Put(cOdbc, "ConnectionString", mainPath));
-        CallResult odbcOpen = Method(cOdbc, "Open", null, null, null, -1);
-        Assert.Equal(FailureKind.NotModelled, Fail(odbcOpen).Kind);
+        Failure odbcFail = Fail(Method(cOdbc, "Open", null, null, null, -1));
+        Assert.Equal(FailureKind.Ado, odbcFail.Kind);
+        Assert.Equal(unchecked((int)0x80004005), odbcFail.Scode);
+        Assert.Equal("Microsoft OLE DB Provider for ODBC Drivers", odbcFail.Source);
+        Assert.Equal("[Microsoft][ODBC Driver Manager] Data source name too long", odbcFail.Description);
+        Assert.Equal(0, Int32Value(Ok(Get(cOdbc, "State"))));
+        DispatchObject odbcErr0 = Item(Recover<DispatchObject>(Ok(Get(cOdbc, "Errors"))), 0);
+        Assert.Equal("IM010", TextValue(Ok(Get(odbcErr0, "SQLState"))));
+        Ok(Put(cOdbc, "ConnectionString", "ShortDsnName"));
+        Assert.Equal(FailureKind.NotModelled, Fail(Method(cOdbc, "Open", null, null, null, -1)).Kind);
 
         AdoConnectionObject cAce = OpenAdoPath(mainPath);
         AdoRecordsetObject rsDup = CreateAdoRecordset();

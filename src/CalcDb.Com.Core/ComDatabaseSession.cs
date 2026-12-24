@@ -122,6 +122,12 @@ public sealed class ComDatabaseSession : IPublicationTarget
     public bool IsPageTimeoutExpired(int pageTimeoutMs) =>
         !Exclusive && pageTimeoutMs > 0 && Environment.TickCount64 - _lastDiskRefreshTickMs >= pageTimeoutMs;
 
+    /// <summary>
+    /// Move the last-disk-refresh timestamp backwards by <paramref name="elapsedMs"/> so unit tests can exercise
+    /// <see cref="IsPageTimeoutExpired"/> without sleeping 5+ wall-clock seconds.
+    /// </summary>
+    internal void AdvanceDiskRefreshClockForTest(long elapsedMs) => _lastDiskRefreshTickMs -= elapsedMs;
+
     /// <summary>True when this shared session holds a live companion <c>.laccdb</c>/<c>.ldb</c> lock file.</summary>
     public bool HasExternalLockFile => !Exclusive && _lockFile is not null && _nativeLocks is not null;
 

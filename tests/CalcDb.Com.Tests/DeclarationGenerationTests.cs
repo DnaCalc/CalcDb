@@ -21,6 +21,9 @@ public sealed class DeclarationGenerationTests
     /// <summary>ADO's library as ADODB.Connection's type information gives it (R-ADO-1, R-ACT-1 ACT-DECL; W-09/construction-policy).</summary>
     internal const string AdoRecord = "evidence/r-str-ado-act/ado-describe/r-str-ado-act.ado-describe.1e70c0bee6.a1.json";
 
+    /// <summary>ADOX's companion library as ADOX.Catalog's type information gives it (OLE-ACT, R-ACT-1 ACT-DECL; 40 types).</summary>
+    internal const string AdoxRecord = "evidence/r-oledb-odbc/act-describe-companion-libraries/r-oledb-odbc.act-describe-companion-libraries.e074bad337.a1.json";
+
     /// <summary>
     /// The aliased type of each ADO alias. The capture records an alias's name, GUID and flags but not its TYPEATTR
     /// tdescAlias (a capture gap of describeType); the targets are the public SDK header's (adoint.h, Windows x64:
@@ -52,6 +55,10 @@ public sealed class DeclarationGenerationTests
     [Fact]
     public void The_generated_ADO_declarations_match_the_captured_type_library() =>
         Check(AdoRecord, "ADO", "AdoTypes", "CalcDb.Com.Ado", "Ado.g.cs", AdoAliasTargets);
+
+    [Fact]
+    public void The_generated_ADOX_declarations_match_the_captured_type_library() =>
+        Check(AdoxRecord, "ADOX", "AdoxTypes", "CalcDb.Com.Ado", "Adox.g.cs", new Dictionary<string, string>());
 
     private static void Check(string recordPath, string title, string className, string project, string file, IReadOnlyDictionary<string, string> aliasTargets)
     {
