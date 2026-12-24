@@ -368,6 +368,13 @@ internal static unsafe partial class StandIns
             hr = phr;
             return false;
         }
+        if (MathF.Abs(f) >= 1e-22f
+            && parsedDec.High32 == 0 && parsedDec.Low64 == 1 && parsedDec.Scale is > 0 and < 28
+            && Math.Abs((double)f) * DecimalDoublePow10[parsedDec.Scale] < 1.0)
+        {
+            // oleaut32 VarDecFromR4 keeps one trailing zero when 7-digit rounding carries 9.999999xE-(k+1) -> 10 * 10^-(k+1).
+            parsedDec = new DecimalValue((byte)(parsedDec.Scale + 1), parsedDec.Negative, 0, 10);
+        }
         value = parsedDec.High32 == 0 && parsedDec.Low64 == 0 ? default : parsedDec;
         hr = OleAut.S_OK;
         return true;

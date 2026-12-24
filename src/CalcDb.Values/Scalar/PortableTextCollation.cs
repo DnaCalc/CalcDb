@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Collections.Concurrent;
 using System.Globalization;
 using CalcDb.Values.Temporary;
+using System.Runtime.CompilerServices;
 
 namespace CalcDb.Values.Scalar;
 
@@ -32,7 +33,7 @@ public sealed class PortableTextCollation : TextCollation
     {
         Lcid = lcid;
         Identity = "portable-text/" + lcid.ToString(CultureInfo.InvariantCulture);
-        _validLocale = lcid == 0 || StandIns.IsValidLcid(lcid);
+        _validLocale = lcid is 0 or 0x0400 or 0x0800 || StandIns.IsValidLcid(lcid);
         if (_validLocale && !IsInvariantGlobalization)
         {
             _compareInfo = ResolveCompareInfo(lcid);
@@ -111,7 +112,7 @@ public sealed class PortableTextCollation : TextCollation
     {
         for (int i = 0; i < span.Length; i++)
         {
-            if (span[i] is '\u00DF' or '\u1E9E' or '\u00E6' or '\u00C6' or '\u0153' or '\u0152')
+            if (span[i] is '\u00DF' or '\u1E9E' or '\u00E6' or '\u00C6' or '\u0153' or '\u0152' or '\u00DE' or '\u00FE')
             {
                 return true;
             }
@@ -119,6 +120,7 @@ public sealed class PortableTextCollation : TextCollation
         return false;
     }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private static int CompareExpanded(CompareInfo ci, ReadOnlySpan<char> left, bool expL, ReadOnlySpan<char> right, bool expR)
     {
         int capL = expL ? checked(left.Length * 2) : 0;
@@ -162,6 +164,11 @@ public sealed class PortableTextCollation : TextCollation
                     dst[pos++] = 'o';
                     dst[pos++] = 'e';
                     break;
+                case '\u00DE':
+                case '\u00FE':
+                    dst[pos++] = 't';
+                    dst[pos++] = 'h';
+                    break;
                 default:
                     dst[pos++] = src[i];
                     break;
@@ -175,8 +182,9 @@ public sealed class PortableTextCollation : TextCollation
         try
         {
             CompareInfo ci = CultureInfo.GetCultureInfo("en-US").CompareInfo;
-            // In InvariantGlobalization mode, CultureInfo("en-US") silently collapses to ordinal where 'a' > 'A' or 'é' vs 'e' differs.
-            return ci.Compare("é", "e", TextOptions) <= 0 || ci.Compare("a", "A", TextOptions) != 0;
+            // In InvariantGlobalization mode, CompareInfo degrades to ordinal code-point order:
+            // 'é' (U+00E9) sorts AFTER 'f' (U+0066) instead of between 'e' and 'f', and fullwidth 'Ａ' != 'a'.
+            return ci.Compare("é", "f", TextOptions) >= 0 || ci.Compare("Ａ", "a", TextOptions) != 0;
         }
         catch
         {
@@ -258,7 +266,8 @@ public sealed class PortableTextCollation : TextCollation
         0x0E7C_2102, 0x0E9F_0F02, 0x0E9F_0E02, 0x0E9F_1202, 0x0E9F_1302, 0x0EA7_0E02, 0x0000_0000, 0x0EA7_1302,
     ];
 
-    private static int CompareInvariantFallback(ReadOnlySpan<char> left, ReadOnlySpan<char> right)
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    internal static int CompareInvariantFallback(ReadOnlySpan<char> left, ReadOnlySpan<char> right)
     {
         int capL = Math.Max(1, checked(left.Length * 2));
         int capR = Math.Max(1, checked(right.Length * 2));
@@ -298,6 +307,7 @@ public sealed class PortableTextCollation : TextCollation
                 case '\u00DF': dst[pos++] = 's'; dst[pos++] = 's'; break;
                 case '\u00E6': dst[pos++] = 'a'; dst[pos++] = 'e'; break;
                 case '\u0153': dst[pos++] = 'o'; dst[pos++] = 'e'; break;
+                case '\u00FE': dst[pos++] = 't'; dst[pos++] = 'h'; break;
                 default: dst[pos++] = lower; break;
             }
         }

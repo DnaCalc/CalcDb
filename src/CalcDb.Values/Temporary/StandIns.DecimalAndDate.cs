@@ -205,20 +205,21 @@ internal static unsafe partial class StandIns
         ReadOnlySpan<char> trimmed = TrimOleSpaces(input);
         if (!trimmed.IsEmpty)
         {
-            if (TryParseOleRadix(trimmed, out uint radixBits, out bool radixNeg, out int radixHr))
+            if (TryParseOleRadix(trimmed, out uint radixBits, out int radixHr))
             {
-                long val = unchecked((int)radixBits);
-                if (radixNeg) val = -val;
-                result = DecimalValue.FromDecimal(val);
+                result = DecimalValue.FromDecimal(unchecked((int)radixBits));
                 return OleAut.S_OK;
             }
-            if (radixHr == OleAut.DISP_E_OVERFLOW)
+            if (radixHr != OleAut.DISP_E_TYPEMISMATCH)
             {
                 result = default;
-                return OleAut.DISP_E_OVERFLOW;
+                return radixHr;
             }
         }
-        if (profile.DecimalSep == '.' && profile.GroupSep == ',' && !profile.AllowAsciiSpaceGroupSep)
+        if (profile.DecimalSep == '.'
+            && profile.GroupSep == ','
+            && !profile.AllowAsciiSpaceGroupSep
+            && (profile.CurrencySymbol.Length == 0 || !input.Contains(profile.CurrencySymbol, StringComparison.OrdinalIgnoreCase)))
         {
             return ParseInvariantDecimal(input, out result);
         }

@@ -88,7 +88,7 @@ internal static unsafe partial class StandIns
 
     private static readonly LocaleProfile ProfileRuRu = new(
         0x0419, 1251, ',', '\u00A0', true, "\u20BD", LocaleDateOrder.DayMonthYear,
-        "dd.MM.yyyy", "H:mm:ss", "", "", false, 0, 0);
+        "dd.MM.yyyy", "H:mm:ss", "", "", false, 0, 2);
 
     private static readonly LocaleProfile ProfileSvSe = new(
         0x041D, 1252, ',', '\u00A0', true, "kr", LocaleDateOrder.YearMonthDay,
@@ -151,26 +151,12 @@ internal static unsafe partial class StandIns
         }
     }
 
-    // MS-LCID §2.2 permanent Windows language IDs and alternate sorts (sorted ascending for binary search).
+    // MS-LCID §2.2 installed specific Windows LCIDs and alternate sorts (sorted ascending for binary search).
+    // Excludes neutral language IDs (0x0001..0x007E, 0x0080..0x0092) and special defaults (0x0000, 0x0400, 0x0800),
+    // which Windows IsValidLocale rejects (returning 0), while keeping LOCALE_INVARIANT (0x007F).
     private static readonly uint[] WindowsLcids =
     [
-        0x0001, 0x0002, 0x0003, 0x0004, 0x0005, 0x0006, 0x0007, 0x0008,
-        0x0009, 0x000A, 0x000B, 0x000C, 0x000D, 0x000E, 0x000F, 0x0010,
-        0x0011, 0x0012, 0x0013, 0x0014, 0x0015, 0x0016, 0x0017, 0x0018,
-        0x0019, 0x001A, 0x001B, 0x001C, 0x001D, 0x001E, 0x001F, 0x0020,
-        0x0021, 0x0022, 0x0023, 0x0024, 0x0025, 0x0026, 0x0027, 0x0028,
-        0x0029, 0x002A, 0x002B, 0x002C, 0x002D, 0x002E, 0x002F, 0x0030,
-        0x0031, 0x0032, 0x0033, 0x0034, 0x0035, 0x0036, 0x0037, 0x0038,
-        0x0039, 0x003A, 0x003B, 0x003C, 0x003E, 0x003F, 0x0040, 0x0041,
-        0x0042, 0x0043, 0x0044, 0x0045, 0x0046, 0x0047, 0x0048, 0x0049,
-        0x004A, 0x004B, 0x004C, 0x004D, 0x004E, 0x004F, 0x0050, 0x0051,
-        0x0052, 0x0053, 0x0054, 0x0055, 0x0056, 0x0057, 0x0059, 0x005A,
-        0x005B, 0x005C, 0x005D, 0x005E, 0x005F, 0x0060, 0x0061, 0x0062,
-        0x0063, 0x0064, 0x0065, 0x0067, 0x0068, 0x006A, 0x006B, 0x006C,
-        0x006D, 0x006E, 0x006F, 0x0070, 0x0072, 0x0073, 0x0074, 0x0075,
-        0x0078, 0x007A, 0x007C, 0x007E, 0x007F, 0x0080, 0x0081, 0x0082,
-        0x0083, 0x0084, 0x0085, 0x0086, 0x0087, 0x0088, 0x008C, 0x0091,
-        0x0092, 0x0401, 0x0402, 0x0403, 0x0404, 0x0405, 0x0406, 0x0407,
+        0x007F, 0x0401, 0x0402, 0x0403, 0x0404, 0x0405, 0x0406, 0x0407,
         0x0408, 0x0409, 0x040A, 0x040B, 0x040C, 0x040D, 0x040E, 0x040F,
         0x0410, 0x0411, 0x0412, 0x0413, 0x0414, 0x0415, 0x0416, 0x0417,
         0x0418, 0x0419, 0x041A, 0x041B, 0x041C, 0x041D, 0x041E, 0x041F,
@@ -213,7 +199,7 @@ internal static unsafe partial class StandIns
     ];
 
     internal static bool IsValidLcid(uint lcid) =>
-        lcid is 0x0400 or 0x0800 || Array.BinarySearch(WindowsLcids, lcid) >= 0;
+        Array.BinarySearch(WindowsLcids, lcid) >= 0;
 
     internal static uint AnsiCodePageForLcid(uint lcid)
     {
@@ -224,25 +210,31 @@ internal static unsafe partial class StandIns
         uint primary = lcid & 0x03FFu;
         return primary switch
         {
-            0x01 => 1256, // Arabic
-            0x02 or 0x19 or 0x22 or 0x23 => 1251, // Cyrillic
+            0x01 or 0x20 or 0x29 or 0x5F or 0x80 or 0x8C or 0x92 => 1256, // Arabic / Persian / Urdu / ...
+            0x02 or 0x19 or 0x22 or 0x23 or 0x28 or 0x2F or 0x40 or 0x44 or 0x50 or 0x6D or 0x85 => 1251, // Cyrillic
             0x04 => (lcid & 0xFC00u) is 0x0400u or 0x0C00u or 0x1400u ? 950u : 936u, // Chinese Trad / Simp
-            0x05 or 0x0E or 0x15 or 0x18 or 0x1A or 0x1B or 0x24 => 1250, // Central European
+            0x05 or 0x0E or 0x15 or 0x18 or 0x1A or 0x1B or 0x1C or 0x24 or 0x42 => 1250, // Central European
             0x08 => 1253, // Greek
             0x0D => 1255, // Hebrew
             0x11 => 932,  // Japanese
             0x12 => 949,  // Korean
             0x1E => 874,  // Thai
-            0x1F => 1254, // Turkish
+            0x1F or 0x2C or 0x43 => 1254, // Turkish / Azeri / Uzbek
             0x25 or 0x26 or 0x27 => 1257, // Baltic
             0x2A => 1258, // Vietnamese
-            _ => 1252,    // Western European / default
+            0x03 or 0x06 or 0x07 or 0x09 or 0x0A or 0x0B or 0x0C or 0x0F or 0x10 or 0x13 or 0x14
+                or 0x16 or 0x17 or 0x1D or 0x21 or 0x2D or 0x2E or 0x32 or 0x34 or 0x35 or 0x36
+                or 0x38 or 0x3B or 0x3E or 0x41 or 0x52 or 0x56 or 0x62 or 0x64 or 0x66 or 0x67
+                or 0x68 or 0x69 or 0x6A or 0x6B or 0x6C or 0x6E or 0x6F or 0x70 or 0x71 or 0x74
+                or 0x75 or 0x76 or 0x79 or 0x7A or 0x7C or 0x7E or 0x82 or 0x83 or 0x84 or 0x86
+                or 0x87 or 0x88 or 0x91 => 1252, // Western European / Latin
+            _ => 0, // Unicode-only locales (e.g. Hindi 0x39, Armenian 0x2B, Georgian 0x37, Tamil 0x49) report ACP 0
         };
     }
 
     [UnmanagedCallersOnly]
     private static int IsValidLocale(uint locale, uint flags) =>
-        locale != 0 && IsValidLcid(locale) ? 1 : 0;
+        (flags is 0 or 1 or 2) && IsValidLcid(locale) ? 1 : 0;
 
     [UnmanagedCallersOnly]
     private static int GetLocaleInfoW(uint locale, uint lcType, char* data, int cchData)
@@ -251,15 +243,19 @@ internal static unsafe partial class StandIns
         {
             return 0;
         }
-        if (locale != 0 && !IsValidLcid(locale))
+        if (!IsAcceptedLocaleForQuery(locale))
         {
             return 0;
         }
         string? value = lcType switch
         {
             LocaleIDefaultAnsiCodePage => AnsiCodePageForLcid(locale).ToString(CultureInfo.InvariantCulture),
-            LocaleIFirstDayOfWeek => (TryGetLocaleProfile(locale, out LocaleProfile p1) ? p1.FirstDayOfWeekWin : 6).ToString(CultureInfo.InvariantCulture),
-            LocaleIFirstWeekOfYear => (TryGetLocaleProfile(locale, out LocaleProfile p2) ? p2.FirstWeekOfYearWin : 0).ToString(CultureInfo.InvariantCulture),
+            LocaleIFirstDayOfWeek => TryGetLocaleProfile(locale, out LocaleProfile p1)
+                ? p1.FirstDayOfWeekWin.ToString(CultureInfo.InvariantCulture)
+                : null,
+            LocaleIFirstWeekOfYear => TryGetLocaleProfile(locale, out LocaleProfile p2)
+                ? p2.FirstWeekOfYearWin.ToString(CultureInfo.InvariantCulture)
+                : null,
             _ => null,
         };
         if (value is null)
@@ -299,49 +295,89 @@ internal static unsafe partial class StandIns
         '\u02DC', '\u2122', '\u0161', '\u203A', '\u0153', '\u009D', '\u009E', '\u0178',
     ];
 
-    // Windows 11 WideCharToMultiByte(1252, 0, ...) best-fit table (sorted by UTF-16 code unit).
+    // Complete Windows 11 WideCharToMultiByte(1252, 0, ...) BMP best-fit table (452 entries, sorted by UTF-16 code unit).
     private static readonly (ushort From, byte To)[] Cp1252BestFit =
     [
-        (0x0100, 0x41), (0x0103, 0x61), (0x0105, 0x61), (0x0106, 0x43), (0x0108, 0x43), (0x010B, 0x63),
-        (0x010F, 0x64), (0x0111, 0x64), (0x0113, 0x65), (0x0115, 0x65), (0x011C, 0x47), (0x011D, 0x67),
-        (0x011E, 0x47), (0x011F, 0x67), (0x0121, 0x67), (0x0123, 0x67), (0x0125, 0x68), (0x0126, 0x48),
-        (0x0127, 0x68), (0x0128, 0x49), (0x0129, 0x69), (0x012B, 0x69), (0x012D, 0x69), (0x012E, 0x49),
-        (0x0130, 0x49), (0x0131, 0x69), (0x0134, 0x4A), (0x0135, 0x6A), (0x0136, 0x4B), (0x013B, 0x4C),
-        (0x013D, 0x4C), (0x013E, 0x6C), (0x0141, 0x4C), (0x0143, 0x4E), (0x0144, 0x6E), (0x0146, 0x6E),
-        (0x0148, 0x6E), (0x014C, 0x4F), (0x014E, 0x4F), (0x014F, 0x6F), (0x0151, 0x6F), (0x0158, 0x52),
-        (0x015A, 0x53), (0x015B, 0x73), (0x0164, 0x54), (0x0165, 0x74), (0x0166, 0x54), (0x0168, 0x55),
-        (0x0169, 0x75), (0x016A, 0x55), (0x016F, 0x75), (0x0171, 0x75), (0x0172, 0x55), (0x0173, 0x75),
-        (0x0175, 0x77), (0x0176, 0x59), (0x0179, 0x5A), (0x017B, 0x5A), (0x017C, 0x7A), (0x0197, 0x49),
-        (0x019A, 0x6C), (0x019F, 0x4F), (0x01B0, 0x75), (0x01B6, 0x7A), (0x01C3, 0x21), (0x01CF, 0x49),
-        (0x01D1, 0x4F), (0x01D3, 0x55), (0x01D4, 0x75), (0x01D5, 0x55), (0x01D7, 0x55), (0x01DB, 0x55),
-        (0x01DC, 0x75), (0x01DE, 0x41), (0x01E4, 0x47), (0x01E6, 0x47), (0x01E7, 0x67), (0x01E8, 0x4B),
-        (0x01E9, 0x6B), (0x01EB, 0x6F), (0x01EC, 0x4F), (0x01F0, 0x6A), (0x0261, 0x67), (0x02C8, 0x27),
-        (0x02CA, 0xB4), (0x02CB, 0x60), (0x02CD, 0x5F), (0x0300, 0x60), (0x0301, 0xB4), (0x0303, 0x7E),
-        (0x0304, 0xAF), (0x0308, 0xA8), (0x0327, 0xB8), (0x0393, 0x47), (0x0398, 0x54), (0x03A3, 0x53),
-        (0x03A9, 0x4F), (0x03B1, 0x61), (0x03B5, 0x65), (0x03C0, 0x70), (0x03C4, 0x74), (0x03C6, 0x66),
-        (0x066A, 0x25), (0x2000, 0x20), (0x2003, 0x20), (0x2005, 0x20), (0x2006, 0x20), (0x2008, 0x20),
-        (0x2011, 0x2D), (0x2015, 0x2D), (0x2024, 0xB7), (0x2032, 0x27), (0x2036, 0x22), (0x2044, 0x2F),
-        (0x2070, 0xB0), (0x2076, 0x36), (0x2077, 0x37), (0x207F, 0x6E), (0x2080, 0x30), (0x2082, 0x32),
-        (0x2086, 0x36), (0x2087, 0x37), (0x2089, 0x39), (0x20A4, 0xA3), (0x210C, 0x48), (0x2110, 0x49),
-        (0x2111, 0x49), (0x2113, 0x6C), (0x2115, 0x4E), (0x211A, 0x51), (0x211D, 0x52), (0x2124, 0x5A),
-        (0x2128, 0x5A), (0x212A, 0x4B), (0x212B, 0xC5), (0x212C, 0x42), (0x212E, 0x65), (0x212F, 0x65),
-        (0x2131, 0x46), (0x2205, 0xD8), (0x2215, 0x2F), (0x2216, 0x5C), (0x2218, 0xB0), (0x2223, 0x7C),
-        (0x2236, 0x3A), (0x223C, 0x7E), (0x2265, 0x3D), (0x22C5, 0xB7), (0x2302, 0xA6), (0x2303, 0x5E),
-        (0x2310, 0xAC), (0x2321, 0x29), (0x2329, 0x3C), (0x232A, 0x3E), (0x250C, 0x2B), (0x2514, 0x2B),
-        (0x2518, 0x2B), (0x251C, 0x2B), (0x2524, 0xA6), (0x252C, 0x2D), (0x2534, 0x2D), (0x2550, 0x2D),
-        (0x2557, 0x2B), (0x2559, 0x2B), (0x255A, 0x2B), (0x255C, 0x2B), (0x255D, 0x2B), (0x255F, 0xA6),
-        (0x2561, 0xA6), (0x2562, 0xA6), (0x2563, 0xA6), (0x2564, 0x2D), (0x2566, 0x2D), (0x2568, 0x2D),
-        (0x256A, 0x2B), (0x256C, 0x2B), (0x2588, 0xA6), (0x2590, 0xA6), (0x2592, 0xA6), (0x2593, 0xA6),
-        (0x25A0, 0xA6), (0x263C, 0xA4), (0x3000, 0x20), (0x3008, 0x3C), (0x300A, 0xAB), (0x300B, 0xBB),
-        (0x301B, 0x5D), (0x30FB, 0xB7), (0xFF01, 0x21), (0xFF02, 0x22), (0xFF04, 0x24), (0xFF05, 0x25),
-        (0xFF09, 0x29), (0xFF0D, 0x2D), (0xFF10, 0x30), (0xFF11, 0x31), (0xFF12, 0x32), (0xFF13, 0x33),
-        (0xFF14, 0x34), (0xFF17, 0x37), (0xFF19, 0x39), (0xFF1A, 0x3A), (0xFF1B, 0x3B), (0xFF1C, 0x3C),
-        (0xFF1E, 0x3E), (0xFF21, 0x41), (0xFF25, 0x45), (0xFF27, 0x47), (0xFF29, 0x49), (0xFF2B, 0x4B),
-        (0xFF32, 0x52), (0xFF34, 0x54), (0xFF35, 0x55), (0xFF37, 0x57), (0xFF38, 0x58), (0xFF3A, 0x5A),
-        (0xFF3C, 0x5C), (0xFF3D, 0x5D), (0xFF3E, 0x5E), (0xFF3F, 0x5F), (0xFF41, 0x61), (0xFF43, 0x63),
-        (0xFF45, 0x65), (0xFF47, 0x67), (0xFF48, 0x68), (0xFF4A, 0x6A), (0xFF4D, 0x6D), (0xFF4E, 0x6E),
-        (0xFF51, 0x71), (0xFF53, 0x73), (0xFF55, 0x75), (0xFF56, 0x76), (0xFF57, 0x77), (0xFF59, 0x79),
-        (0xFF5D, 0x7D), (0xFF5E, 0x7E),
+        (0x0100, 0x41), (0x0101, 0x61), (0x0102, 0x41), (0x0103, 0x61), (0x0104, 0x41), (0x0105, 0x61), (0x0106, 0x43), (0x0107, 0x63),
+        (0x0108, 0x43), (0x0109, 0x63), (0x010A, 0x43), (0x010B, 0x63), (0x010C, 0x43), (0x010D, 0x63), (0x010E, 0x44), (0x010F, 0x64),
+        (0x0110, 0xD0), (0x0111, 0x64), (0x0112, 0x45), (0x0113, 0x65), (0x0114, 0x45), (0x0115, 0x65), (0x0116, 0x45), (0x0117, 0x65),
+        (0x0118, 0x45), (0x0119, 0x65), (0x011A, 0x45), (0x011B, 0x65), (0x011C, 0x47), (0x011D, 0x67), (0x011E, 0x47), (0x011F, 0x67),
+        (0x0120, 0x47), (0x0121, 0x67), (0x0122, 0x47), (0x0123, 0x67), (0x0124, 0x48), (0x0125, 0x68), (0x0126, 0x48), (0x0127, 0x68),
+        (0x0128, 0x49), (0x0129, 0x69), (0x012A, 0x49), (0x012B, 0x69), (0x012C, 0x49), (0x012D, 0x69), (0x012E, 0x49), (0x012F, 0x69),
+        (0x0130, 0x49), (0x0131, 0x69), (0x0134, 0x4A), (0x0135, 0x6A), (0x0136, 0x4B), (0x0137, 0x6B), (0x0139, 0x4C), (0x013A, 0x6C),
+        (0x013B, 0x4C), (0x013C, 0x6C), (0x013D, 0x4C), (0x013E, 0x6C), (0x0141, 0x4C), (0x0142, 0x6C), (0x0143, 0x4E), (0x0144, 0x6E),
+        (0x0145, 0x4E), (0x0146, 0x6E), (0x0147, 0x4E), (0x0148, 0x6E), (0x014C, 0x4F), (0x014D, 0x6F), (0x014E, 0x4F), (0x014F, 0x6F),
+        (0x0150, 0x4F), (0x0151, 0x6F), (0x0154, 0x52), (0x0155, 0x72), (0x0156, 0x52), (0x0157, 0x72), (0x0158, 0x52), (0x0159, 0x72),
+        (0x015A, 0x53), (0x015B, 0x73), (0x015C, 0x53), (0x015D, 0x73), (0x015E, 0x53), (0x015F, 0x73), (0x0162, 0x54), (0x0163, 0x74),
+        (0x0164, 0x54), (0x0165, 0x74), (0x0166, 0x54), (0x0167, 0x74), (0x0168, 0x55), (0x0169, 0x75), (0x016A, 0x55), (0x016B, 0x75),
+        (0x016C, 0x55), (0x016D, 0x75), (0x016E, 0x55), (0x016F, 0x75), (0x0170, 0x55), (0x0171, 0x75), (0x0172, 0x55), (0x0173, 0x75),
+        (0x0174, 0x57), (0x0175, 0x77), (0x0176, 0x59), (0x0177, 0x79), (0x0179, 0x5A), (0x017A, 0x7A), (0x017B, 0x5A), (0x017C, 0x7A),
+        (0x0180, 0x62), (0x0189, 0xD0), (0x0191, 0x83), (0x0197, 0x49), (0x019A, 0x6C), (0x019F, 0x4F), (0x01A0, 0x4F), (0x01A1, 0x6F),
+        (0x01AB, 0x74), (0x01AE, 0x54), (0x01AF, 0x55), (0x01B0, 0x75), (0x01B6, 0x7A), (0x01C0, 0x7C), (0x01C3, 0x21), (0x01CD, 0x41),
+        (0x01CE, 0x61), (0x01CF, 0x49), (0x01D0, 0x69), (0x01D1, 0x4F), (0x01D2, 0x6F), (0x01D3, 0x55), (0x01D4, 0x75), (0x01D5, 0x55),
+        (0x01D6, 0x75), (0x01D7, 0x55), (0x01D8, 0x75), (0x01D9, 0x55), (0x01DA, 0x75), (0x01DB, 0x55), (0x01DC, 0x75), (0x01DE, 0x41),
+        (0x01DF, 0x61), (0x01E4, 0x47), (0x01E5, 0x67), (0x01E6, 0x47), (0x01E7, 0x67), (0x01E8, 0x4B), (0x01E9, 0x6B), (0x01EA, 0x4F),
+        (0x01EB, 0x6F), (0x01EC, 0x4F), (0x01ED, 0x6F), (0x01F0, 0x6A), (0x0261, 0x67), (0x02B9, 0x27), (0x02BA, 0x22), (0x02BC, 0x27),
+        (0x02C4, 0x5E), (0x02C8, 0x27), (0x02C9, 0xAF), (0x02CA, 0xB4), (0x02CB, 0x60), (0x02CD, 0x5F), (0x02DA, 0xB0), (0x0300, 0x60),
+        (0x0301, 0xB4), (0x0302, 0x5E), (0x0303, 0x7E), (0x0304, 0xAF), (0x0305, 0xAF), (0x0308, 0xA8), (0x030A, 0xB0), (0x030E, 0x22),
+        (0x0327, 0xB8), (0x0331, 0x5F), (0x0332, 0x5F), (0x037E, 0x3B), (0x0393, 0x47), (0x0398, 0x54), (0x03A3, 0x53), (0x03A6, 0x46),
+        (0x03A9, 0x4F), (0x03B1, 0x61), (0x03B2, 0xDF), (0x03B4, 0x64), (0x03B5, 0x65), (0x03BC, 0xB5), (0x03C0, 0x70), (0x03C3, 0x73),
+        (0x03C4, 0x74), (0x03C6, 0x66), (0x04BB, 0x68), (0x0589, 0x3A), (0x066A, 0x25), (0x2000, 0x20), (0x2001, 0x20), (0x2002, 0x20),
+        (0x2003, 0x20), (0x2004, 0x20), (0x2005, 0x20), (0x2006, 0x20), (0x2007, 0xA0), (0x2008, 0x20), (0x2009, 0x20), (0x200A, 0x20),
+        (0x2010, 0x2D), (0x2011, 0x2D), (0x2012, 0x2D), (0x2015, 0x2D), (0x2017, 0x3D), (0x201B, 0x27), (0x201F, 0x22), (0x2024, 0xB7),
+        (0x202F, 0xA0), (0x2032, 0x27), (0x2033, 0x22), (0x2035, 0x60), (0x2036, 0x22), (0x2044, 0x2F), (0x2070, 0xB0), (0x2074, 0x34),
+        (0x2075, 0x35), (0x2076, 0x36), (0x2077, 0x37), (0x2078, 0x38), (0x207F, 0x6E), (0x2080, 0x30), (0x2081, 0x31), (0x2082, 0x32),
+        (0x2083, 0x33), (0x2084, 0x34), (0x2085, 0x35), (0x2086, 0x36), (0x2087, 0x37), (0x2088, 0x38), (0x2089, 0x39), (0x20A1, 0xA2),
+        (0x20A4, 0xA3), (0x20A7, 0x50), (0x2102, 0x43), (0x2107, 0x45), (0x210A, 0x67), (0x210B, 0x48), (0x210C, 0x48), (0x210D, 0x48),
+        (0x210E, 0x68), (0x2110, 0x49), (0x2111, 0x49), (0x2112, 0x4C), (0x2113, 0x6C), (0x2115, 0x4E), (0x2118, 0x50), (0x2119, 0x50),
+        (0x211A, 0x51), (0x211B, 0x52), (0x211C, 0x52), (0x211D, 0x52), (0x2124, 0x5A), (0x2128, 0x5A), (0x212A, 0x4B), (0x212B, 0xC5),
+        (0x212C, 0x42), (0x212D, 0x43), (0x212E, 0x65), (0x212F, 0x65), (0x2130, 0x45), (0x2131, 0x46), (0x2133, 0x4D), (0x2134, 0x6F),
+        (0x2205, 0xD8), (0x2212, 0x2D), (0x2213, 0xB1), (0x2215, 0x2F), (0x2216, 0x5C), (0x2217, 0x2A), (0x2218, 0xB0), (0x2219, 0xB7),
+        (0x221A, 0x76), (0x221E, 0x38), (0x2223, 0x7C), (0x2229, 0x6E), (0x2236, 0x3A), (0x223C, 0x7E), (0x2248, 0x98), (0x2261, 0x3D),
+        (0x2264, 0x3D), (0x2265, 0x3D), (0x226A, 0xAB), (0x226B, 0xBB), (0x22C5, 0xB7), (0x2302, 0xA6), (0x2303, 0x5E), (0x2310, 0xAC),
+        (0x2320, 0x28), (0x2321, 0x29), (0x2329, 0x3C), (0x232A, 0x3E), (0x2500, 0x2D), (0x2502, 0xA6), (0x250C, 0x2B), (0x2510, 0x2B),
+        (0x2514, 0x2B), (0x2518, 0x2B), (0x251C, 0x2B), (0x2524, 0xA6), (0x252C, 0x2D), (0x2534, 0x2D), (0x253C, 0x2B), (0x2550, 0x2D),
+        (0x2551, 0xA6), (0x2552, 0x2B), (0x2553, 0x2B), (0x2554, 0x2B), (0x2555, 0x2B), (0x2556, 0x2B), (0x2557, 0x2B), (0x2558, 0x2B),
+        (0x2559, 0x2B), (0x255A, 0x2B), (0x255B, 0x2B), (0x255C, 0x2B), (0x255D, 0x2B), (0x255E, 0xA6), (0x255F, 0xA6), (0x2560, 0xA6),
+        (0x2561, 0xA6), (0x2562, 0xA6), (0x2563, 0xA6), (0x2564, 0x2D), (0x2565, 0x2D), (0x2566, 0x2D), (0x2567, 0x2D), (0x2568, 0x2D),
+        (0x2569, 0x2D), (0x256A, 0x2B), (0x256B, 0x2B), (0x256C, 0x2B), (0x2580, 0xAF), (0x2584, 0x5F), (0x2588, 0xA6), (0x258C, 0xA6),
+        (0x2590, 0xA6), (0x2591, 0xA6), (0x2592, 0xA6), (0x2593, 0xA6), (0x25A0, 0xA6), (0x263C, 0xA4), (0x2758, 0x7C), (0x3000, 0x20),
+        (0x3008, 0x3C), (0x3009, 0x3E), (0x300A, 0xAB), (0x300B, 0xBB), (0x301A, 0x5B), (0x301B, 0x5D), (0x30FB, 0xB7), (0xFF01, 0x21),
+        (0xFF02, 0x22), (0xFF03, 0x23), (0xFF04, 0x24), (0xFF05, 0x25), (0xFF06, 0x26), (0xFF07, 0x27), (0xFF08, 0x28), (0xFF09, 0x29),
+        (0xFF0A, 0x2A), (0xFF0B, 0x2B), (0xFF0C, 0x2C), (0xFF0D, 0x2D), (0xFF0E, 0x2E), (0xFF0F, 0x2F), (0xFF10, 0x30), (0xFF11, 0x31),
+        (0xFF12, 0x32), (0xFF13, 0x33), (0xFF14, 0x34), (0xFF15, 0x35), (0xFF16, 0x36), (0xFF17, 0x37), (0xFF18, 0x38), (0xFF19, 0x39),
+        (0xFF1A, 0x3A), (0xFF1B, 0x3B), (0xFF1C, 0x3C), (0xFF1D, 0x3D), (0xFF1E, 0x3E), (0xFF20, 0x40), (0xFF21, 0x41), (0xFF22, 0x42),
+        (0xFF23, 0x43), (0xFF24, 0x44), (0xFF25, 0x45), (0xFF26, 0x46), (0xFF27, 0x47), (0xFF28, 0x48), (0xFF29, 0x49), (0xFF2A, 0x4A),
+        (0xFF2B, 0x4B), (0xFF2C, 0x4C), (0xFF2D, 0x4D), (0xFF2E, 0x4E), (0xFF2F, 0x4F), (0xFF30, 0x50), (0xFF31, 0x51), (0xFF32, 0x52),
+        (0xFF33, 0x53), (0xFF34, 0x54), (0xFF35, 0x55), (0xFF36, 0x56), (0xFF37, 0x57), (0xFF38, 0x58), (0xFF39, 0x59), (0xFF3A, 0x5A),
+        (0xFF3B, 0x5B), (0xFF3C, 0x5C), (0xFF3D, 0x5D), (0xFF3E, 0x5E), (0xFF3F, 0x5F), (0xFF40, 0x60), (0xFF41, 0x61), (0xFF42, 0x62),
+        (0xFF43, 0x63), (0xFF44, 0x64), (0xFF45, 0x65), (0xFF46, 0x66), (0xFF47, 0x67), (0xFF48, 0x68), (0xFF49, 0x69), (0xFF4A, 0x6A),
+        (0xFF4B, 0x6B), (0xFF4C, 0x6C), (0xFF4D, 0x6D), (0xFF4E, 0x6E), (0xFF4F, 0x6F), (0xFF50, 0x70), (0xFF51, 0x71), (0xFF52, 0x72),
+        (0xFF53, 0x73), (0xFF54, 0x74), (0xFF55, 0x75), (0xFF56, 0x76), (0xFF57, 0x77), (0xFF58, 0x78), (0xFF59, 0x79), (0xFF5A, 0x7A),
+        (0xFF5B, 0x7B), (0xFF5C, 0x7C), (0xFF5D, 0x7D), (0xFF5E, 0x7E),
+    ];
+
+    // Exact Windows 11 WideCharToMultiByte(1254, 0, ...) best-fit delta over Cp1252BestFit (131 entries, sorted).
+    // A target value of 0x00 means CP-1254 has no best-fit for this character (emit defaultChar and set usedDefault=true).
+    private static readonly (ushort From, byte To)[] Cp1254BestFitDiffs =
+    [
+        (0x00DD, 0x59), (0x00FD, 0x79), (0x0110, 0x44), (0x017D, 0x5A), (0x017E, 0x7A), (0x0189, 0x44), (0x02BB, 0x91), (0x02C7, 0x5E),
+        (0x02D8, 0x5E), (0x02D9, 0x27), (0x02DB, 0xB8), (0x02DD, 0xA8), (0x0303, 0x98), (0x0306, 0x88), (0x0307, 0xB7), (0x030A, 0xA7),
+        (0x030C, 0x88), (0x030E, 0xA8), (0x037E, 0x00), (0x0393, 0x00), (0x0398, 0x00), (0x03A3, 0x00), (0x03A6, 0x00), (0x03A9, 0x00),
+        (0x03B1, 0x00), (0x03B4, 0x00), (0x03B5, 0x00), (0x03C0, 0x00), (0x03C3, 0x00), (0x03C4, 0x00), (0x03C6, 0x00), (0x2017, 0x00),
+        (0x2024, 0x95), (0x2033, 0xA8), (0x203C, 0x21), (0x207F, 0x00), (0x2080, 0xB0), (0x2081, 0x30), (0x2082, 0xB2), (0x2083, 0xB3),
+        (0x20A1, 0x00), (0x20A7, 0x00), (0x2190, 0x8B), (0x2191, 0x5E), (0x2192, 0x9B), (0x2193, 0x76), (0x2194, 0x2D), (0x2195, 0x7C),
+        (0x21A8, 0x7C), (0x2219, 0x95), (0x221A, 0x00), (0x221E, 0x00), (0x221F, 0x4C), (0x2229, 0x00), (0x2248, 0x00), (0x2261, 0x00),
+        (0x2264, 0x00), (0x2265, 0x00), (0x2310, 0x00), (0x2320, 0x00), (0x2321, 0x00), (0x2500, 0xA6), (0x2502, 0x2D), (0x250C, 0x2D),
+        (0x2510, 0xAC), (0x2514, 0x4C), (0x2518, 0x2D), (0x2524, 0x2B), (0x252C, 0x54), (0x2534, 0x2B), (0x2550, 0x3D), (0x2552, 0x00),
+        (0x2553, 0x00), (0x2554, 0x2D), (0x2555, 0x00), (0x2556, 0x00), (0x2557, 0xAC), (0x2558, 0x00), (0x2559, 0x00), (0x255A, 0x4C),
+        (0x255B, 0x00), (0x255C, 0x00), (0x255D, 0x2D), (0x255E, 0x00), (0x255F, 0x00), (0x2561, 0x00), (0x2562, 0x00), (0x2564, 0x00),
+        (0x2565, 0x00), (0x2566, 0x54), (0x2567, 0x00), (0x2568, 0x00), (0x2569, 0xA6), (0x256A, 0x00), (0x256B, 0x00), (0x2580, 0x2D),
+        (0x2584, 0x2D), (0x2588, 0x2D), (0x258C, 0x00), (0x2590, 0x00), (0x2591, 0x2D), (0x2592, 0x2D), (0x2593, 0x2D), (0x25AC, 0x2D),
+        (0x25B2, 0x5E), (0x25BA, 0x3E), (0x25BC, 0xA1), (0x25C4, 0x3C), (0x25CB, 0x30), (0x25D8, 0x95), (0x25D9, 0x30), (0x263A, 0x4F),
+        (0x263B, 0x4F), (0x263C, 0x30), (0x2640, 0x2B), (0x2642, 0x3E), (0x2660, 0xA6), (0x2663, 0xA6), (0x2665, 0xA6), (0x2666, 0xA6),
+        (0x266A, 0x64), (0x266B, 0x64), (0x275B, 0x91), (0x275C, 0x92), (0x275D, 0x93), (0x275E, 0x94), (0x301B, 0x3D), (0x301D, 0x22),
+        (0x301E, 0x22), (0x301F, 0x84), (0x30FC, 0x97),
     ];
 
     private static char DecodeSingleByte(uint cp, byte b)
@@ -371,8 +407,9 @@ internal static unsafe partial class StandIns
         return b < 0xA0 ? Cp1252High[b - 0x80] : (char)b;
     }
 
-    private static byte EncodeSingleByte(uint cp, char c, byte defByte)
+    private static byte EncodeSingleByte(uint cp, char c, byte defByte, out bool usedDefault)
     {
+        usedDefault = false;
         if (c < 0x80)
         {
             return (byte)c;
@@ -388,24 +425,36 @@ internal static unsafe partial class StandIns
                 case '\u0131': return 0xFD;
                 case '\u015F': return 0xFE;
                 case '\u00D0' or '\u00DD' or '\u00DE' or '\u00F0' or '\u00FD' or '\u00FE':
-                    return defByte;
+                    // Not directly in CP-1254; fall through to best-fit (0x00DD->'Y', 0x00FD->'y', others default).
+                    break;
+                default:
+                    if (c is >= '\u00A0' and <= '\u00FF')
+                    {
+                        return (byte)c;
+                    }
+                    for (int i = 0; i < Cp1254High.Length; i++)
+                    {
+                        if (Cp1254High[i] == c)
+                        {
+                            return (byte)(0x80 + i);
+                        }
+                    }
+                    break;
             }
-            if (c is >= '\u00A0' and <= '\u00FF')
+            if (TryLookupBestFit(Cp1254BestFitDiffs, c, out byte diff1254))
             {
-                return (byte)c;
-            }
-            for (int i = 0; i < Cp1254High.Length; i++)
-            {
-                if (Cp1254High[i] == c)
+                if (diff1254 != 0)
                 {
-                    return (byte)(0x80 + i);
+                    return diff1254;
                 }
+                usedDefault = true;
+                return defByte;
             }
-            if (TryBestFitCp1252(c, out byte fit1254)
-                && fit1254 is not (0xD0 or 0xDD or 0xDE or 0xF0 or 0xFD or 0xFE))
+            if (TryLookupBestFit(Cp1252BestFit, c, out byte fit1254))
             {
                 return fit1254;
             }
+            usedDefault = true;
             return defByte;
         }
         // CP 1252
@@ -420,20 +469,25 @@ internal static unsafe partial class StandIns
                 return (byte)(0x80 + i);
             }
         }
-        return TryBestFitCp1252(c, out byte fit1252) ? fit1252 : defByte;
+        if (TryLookupBestFit(Cp1252BestFit, c, out byte fit1252))
+        {
+            return fit1252;
+        }
+        usedDefault = true;
+        return defByte;
     }
 
-    private static bool TryBestFitCp1252(char c, out byte mapped)
+    private static bool TryLookupBestFit((ushort From, byte To)[] table, char c, out byte mapped)
     {
         ushort u = c;
-        int lo = 0, hi = Cp1252BestFit.Length - 1;
+        int lo = 0, hi = table.Length - 1;
         while (lo <= hi)
         {
             int mid = lo + ((hi - lo) >> 1);
-            ushort key = Cp1252BestFit[mid].From;
+            ushort key = table[mid].From;
             if (key == u)
             {
-                mapped = Cp1252BestFit[mid].To;
+                mapped = table[mid].To;
                 return true;
             }
             if (key < u)
@@ -463,35 +517,54 @@ internal static unsafe partial class StandIns
             return 0;
         }
         byte defByte = defaultChar is not null ? *defaultChar : (byte)'?';
-        // Single-byte code pages (1252/1254) emit 1 byte per UTF-16 code unit (each surrogate unit maps to '?').
+        // Single-byte code pages (1252/1254) emit 1 byte per UTF-16 code unit (each surrogate unit maps to defByte).
         if (cbMultiByte == 0)
         {
+            if (usedDefaultChar is not null)
+            {
+                int usedDef = 0;
+                for (int i = 0; i < srcLen; i++)
+                {
+                    char c = wide[i];
+                    if (char.IsSurrogate(c))
+                    {
+                        usedDef = 1;
+                        break;
+                    }
+                    _ = EncodeSingleByte(cp, c, defByte, out bool charUsedDef);
+                    if (charUsedDef)
+                    {
+                        usedDef = 1;
+                        break;
+                    }
+                }
+                *usedDefaultChar = usedDef;
+            }
             return srcLen;
         }
         if (multiByte is null || cbMultiByte < srcLen)
         {
             return 0;
         }
-        int usedDef = 0;
+        int anyUsedDef = 0;
         for (int i = 0; i < srcLen; i++)
         {
             char c = wide[i];
             if (char.IsSurrogate(c))
             {
                 multiByte[i] = defByte;
-                usedDef = 1;
+                anyUsedDef = 1;
                 continue;
             }
-            byte b = EncodeSingleByte(cp, c, defByte);
-            if (b == defByte && c != (char)defByte)
+            multiByte[i] = EncodeSingleByte(cp, c, defByte, out bool charUsedDef);
+            if (charUsedDef)
             {
-                usedDef = 1;
+                anyUsedDef = 1;
             }
-            multiByte[i] = b;
         }
         if (usedDefaultChar is not null)
         {
-            *usedDefaultChar = usedDef;
+            *usedDefaultChar = anyUsedDef;
         }
         return srcLen;
     }
@@ -552,7 +625,7 @@ internal static unsafe partial class StandIns
         else
         {
             if (c is '\u00B5' or '\u00DF' or '\u0130' or '\u0131' or '\u017F' or '\u01C5' or '\u01C8' or '\u01CB'
-                or '\u01F2' or '\u03C2' or '\u1E9E' or '\u212A' or '\uFB01')
+                or '\u01F2' or '\u03C2' or '\u1E9E' or '\u2126' or '\u212A' or '\u212B' or '\uFB01')
             {
                 return c;
             }
@@ -567,7 +640,7 @@ internal static unsafe partial class StandIns
         {
             return 0;
         }
-        if (locale != 0 && !IsValidLcid(locale))
+        if (!IsAcceptedLocaleForQuery(locale))
         {
             return 0;
         }
@@ -624,7 +697,7 @@ internal static unsafe partial class StandIns
         {
             return 0;
         }
-        if (locale != 0 && !IsValidLcid(locale))
+        if (!IsAcceptedLocaleForQuery(locale))
         {
             return 0;
         }
@@ -651,7 +724,7 @@ internal static unsafe partial class StandIns
         {
             char decoded = DecodeSingleByte(cp, src[i]);
             char mapped = MapWinCaseBmp(decoded, upper);
-            dest[i] = EncodeSingleByte(cp, mapped, src[i]);
+            dest[i] = EncodeSingleByte(cp, mapped, src[i], out _);
         }
         return srcLen;
     }
@@ -779,7 +852,7 @@ internal static unsafe partial class StandIns
         {
             return "";
         }
-        bool hasDate = Math.Truncate(oaDate) != 0.0;
+        bool hasDate = ud.St.Year != 1899 || ud.St.Month != 12 || ud.St.Day != 30;
         bool hasTime = ud.St.Hour != 0 || ud.St.Minute != 0 || ud.St.Second != 0;
         if (hasDate && hasTime)
         {
@@ -884,47 +957,69 @@ internal static unsafe partial class StandIns
             return OleAut.DISP_E_TYPEMISMATCH;
         }
 
-        // Tokenize into Numbers, Words, and Colons with zero heap allocations (stack-only token spans).
+        // Tokenize into Numbers, Words, and Colons with zero heap allocations (stack-only token spans),
+        // rejecting leading, trailing, or consecutive date separators ('/', '-', '.').
         Span<DateTok> tokens = stackalloc DateTok[16];
         int tokenCount = 0;
         bool allowDotSep = profile.ShortDatePattern.Contains('.');
+        int dateSepsSinceLastToken = 0;
         int i = 0;
         while (i < trimmed.Length)
         {
             char c = trimmed[i];
             if (c is >= '0' and <= '9')
             {
+                if (tokenCount == 0 && dateSepsSinceLastToken > 0) return OleAut.DISP_E_TYPEMISMATCH;
                 int start = i;
                 while (i < trimmed.Length && trimmed[i] is >= '0' and <= '9')
                 {
                     i++;
                 }
                 if (tokenCount >= tokens.Length) return OleAut.DISP_E_TYPEMISMATCH;
-                tokens[tokenCount++] = new DateTok(DateTokKind.Num, start, i - start);
+                tokens[tokenCount++] = new DateTok(DateTokKind.Num, start, i - start, dateSepsSinceLastToken > 0);
+                dateSepsSinceLastToken = 0;
             }
             else if ((c is >= 'A' and <= 'Z') || (c is >= 'a' and <= 'z'))
             {
+                if (tokenCount == 0 && dateSepsSinceLastToken > 0) return OleAut.DISP_E_TYPEMISMATCH;
                 int start = i;
                 while (i < trimmed.Length && ((trimmed[i] is >= 'A' and <= 'Z') || (trimmed[i] is >= 'a' and <= 'z')))
                 {
                     i++;
                 }
                 if (tokenCount >= tokens.Length) return OleAut.DISP_E_TYPEMISMATCH;
-                tokens[tokenCount++] = new DateTok(DateTokKind.Word, start, i - start);
+                tokens[tokenCount++] = new DateTok(DateTokKind.Word, start, i - start, dateSepsSinceLastToken > 0);
+                dateSepsSinceLastToken = 0;
             }
-            else if (c == ':')
+            else if (c == ':' || (c == '.' && !allowDotSep))
             {
+                // In non-dot-date locales, oleaut32 accepts '.' as a time separator (e.g. "12.5" -> 12:05:00),
+                // but still rejects fractional seconds after ':' (e.g. "10:00:00.5").
+                if (c == '.' && tokenCount >= 2 && tokens[tokenCount - 2].Kind == DateTokKind.Colon && trimmed[tokens[tokenCount - 2].Start] == ':')
+                {
+                    return OleAut.DISP_E_TYPEMISMATCH;
+                }
+                if (dateSepsSinceLastToken > 0) return OleAut.DISP_E_TYPEMISMATCH;
                 if (tokenCount >= tokens.Length) return OleAut.DISP_E_TYPEMISMATCH;
-                tokens[tokenCount++] = new DateTok(DateTokKind.Colon, i, 1);
+                tokens[tokenCount++] = new DateTok(DateTokKind.Colon, i, 1, false);
                 i++;
             }
-            else if (c is ' ' or '\t' or '/' or '-' or ',' || (c == '.' && allowDotSep))
+            else if (c is '/' or '-' || (c == '.' && allowDotSep))
             {
                 // Reject decimal point directly after seconds (e.g. "10:00:00.5" or "23:59:59.999") as oleaut32 rejects fractional seconds.
                 if (c == '.' && tokenCount >= 2 && tokens[tokenCount - 2].Kind == DateTokKind.Colon)
                 {
                     return OleAut.DISP_E_TYPEMISMATCH;
                 }
+                dateSepsSinceLastToken++;
+                if (tokenCount == 0 || dateSepsSinceLastToken > 1)
+                {
+                    return OleAut.DISP_E_TYPEMISMATCH;
+                }
+                i++;
+            }
+            else if (c is ' ' or '\t' or ',')
+            {
                 i++;
             }
             else
@@ -932,12 +1027,12 @@ internal static unsafe partial class StandIns
                 return OleAut.DISP_E_TYPEMISMATCH;
             }
         }
-        if (tokenCount == 0)
+        if (tokenCount == 0 || dateSepsSinceLastToken > 0)
         {
             return OleAut.DISP_E_TYPEMISMATCH;
         }
 
-        // Extract optional AM/PM word token.
+        // Locate optional AM/PM word token before extracting time so AM/PM binds strictly to the immediately preceding time token.
         bool? isPm = null;
         int ampmIdx = -1;
         for (int k = 0; k < tokenCount; k++)
@@ -959,16 +1054,12 @@ internal static unsafe partial class StandIns
                 }
             }
         }
-        if (ampmIdx >= 0)
+        if (ampmIdx >= 0 && (ampmIdx == 0 || tokens[ampmIdx - 1].Kind != DateTokKind.Num || tokens[ampmIdx].PrecededByDateSep))
         {
-            if (ampmIdx == 0 || tokens[ampmIdx - 1].Kind != DateTokKind.Num)
-            {
-                return OleAut.DISP_E_TYPEMISMATCH;
-            }
-            RemoveTokenRange(tokens, ref tokenCount, ampmIdx, 1);
+            return OleAut.DISP_E_TYPEMISMATCH;
         }
 
-        // Extract optional time group (H:MM or H:MM:SS, or bare H before AM/PM).
+        // Extract optional time group (H:MM or H:MM:SS, or bare H immediately before AM/PM).
         bool hasTime = false;
         double timeFrac = 0.0;
         int firstColon = FindFirstColon(tokens[..tokenCount]);
@@ -981,9 +1072,10 @@ internal static unsafe partial class StandIns
             int start = firstColon - 1;
             int end = firstColon;
             int parts = 1;
+            char timeSep = trimmed[tokens[firstColon].Start];
             while (end + 1 < tokenCount && tokens[end].Kind == DateTokKind.Colon)
             {
-                if (tokens[end + 1].Kind != DateTokKind.Num)
+                if (trimmed[tokens[end].Start] != timeSep || tokens[end + 1].Kind != DateTokKind.Num)
                 {
                     return OleAut.DISP_E_TYPEMISMATCH;
                 }
@@ -991,6 +1083,10 @@ internal static unsafe partial class StandIns
                 parts++;
             }
             if (parts is < 2 or > 3)
+            {
+                return OleAut.DISP_E_TYPEMISMATCH;
+            }
+            if (ampmIdx >= 0 && ampmIdx != end)
             {
                 return OleAut.DISP_E_TYPEMISMATCH;
             }
@@ -1009,7 +1105,8 @@ internal static unsafe partial class StandIns
                 return OleAut.DISP_E_TYPEMISMATCH;
             }
             hasTime = true;
-            RemoveTokenRange(tokens, ref tokenCount, start, end - start);
+            int removeLen = (ampmIdx == end) ? (end - start + 1) : (end - start);
+            RemoveTokenRange(tokens, ref tokenCount, start, removeLen);
             // Any remaining colon is malformed.
             if (FindFirstColon(tokens[..tokenCount]) >= 0)
             {
@@ -1018,15 +1115,18 @@ internal static unsafe partial class StandIns
         }
         else if (isPm is not null)
         {
-            // Bare hour with AM/PM, e.g. "3 PM"
-            if (tokenCount == 0 || tokens[tokenCount - 1].Kind != DateTokKind.Num
-                || !int.TryParse(trimmed.Slice(tokens[tokenCount - 1].Start, tokens[tokenCount - 1].Length), NumberStyles.None, CultureInfo.InvariantCulture, out int h)
+            // Bare hour immediately preceding AM/PM (e.g. "3 PM", "3 PM 2024-03-05", "2024-03-05 3 PM").
+            // Must not be joined to an adjacent date via a date separator (rejects "2024-03-05 AM").
+            int hourIdx = ampmIdx - 1;
+            if (tokens[hourIdx].PrecededByDateSep
+                || (ampmIdx + 1 < tokenCount && tokens[ampmIdx + 1].PrecededByDateSep)
+                || !int.TryParse(trimmed.Slice(tokens[hourIdx].Start, tokens[hourIdx].Length), NumberStyles.None, CultureInfo.InvariantCulture, out int h)
                 || !TryComputeTimeFraction(h, 0, 0, isPm, out timeFrac))
             {
                 return OleAut.DISP_E_TYPEMISMATCH;
             }
             hasTime = true;
-            tokenCount--;
+            RemoveTokenRange(tokens, ref tokenCount, hourIdx, 2);
         }
 
         // Parse remaining date tokens (if any).
@@ -1034,9 +1134,10 @@ internal static unsafe partial class StandIns
         double dateDays = 0.0;
         if (tokenCount > 0)
         {
-            if (!TryParseDateTokens(trimmed, tokens[..tokenCount], in profile, out int year, out int month, out int day))
+            int dateHr = TryParseDateTokens(trimmed, tokens[..tokenCount], in profile, out int year, out int month, out int day);
+            if (dateHr != OleAut.S_OK)
             {
-                return OleAut.DISP_E_TYPEMISMATCH;
+                return dateHr;
             }
             if (year is < 100 or > 9999 || month is < 1 or > 12 || day < 1 || day > DateTime.DaysInMonth(year, month))
             {
@@ -1050,14 +1151,15 @@ internal static unsafe partial class StandIns
             return OleAut.DISP_E_TYPEMISMATCH;
         }
 
-        if ((flags & VarDateValueOnly) != 0)
-        {
-            oaDate = hasDate ? dateDays : 0.0;
-            return OleAut.S_OK;
-        }
+        // When both VarTimeValueOnly and VarDateValueOnly are set (flags == 3), oleaut32 returns the time-only value.
         if ((flags & VarTimeValueOnly) != 0)
         {
             oaDate = hasTime ? timeFrac : 0.0;
+            return OleAut.S_OK;
+        }
+        if ((flags & VarDateValueOnly) != 0)
+        {
+            oaDate = hasDate ? dateDays : 0.0;
             return OleAut.S_OK;
         }
         if (!hasDate)
@@ -1076,7 +1178,7 @@ internal static unsafe partial class StandIns
     }
 
     private enum DateTokKind : byte { Num, Word, Colon }
-    private readonly record struct DateTok(DateTokKind Kind, int Start, int Length);
+    private readonly record struct DateTok(DateTokKind Kind, int Start, int Length, bool PrecededByDateSep);
 
     private static int FindFirstColon(ReadOnlySpan<DateTok> tokens)
     {
@@ -1121,12 +1223,12 @@ internal static unsafe partial class StandIns
         return true;
     }
 
-    private static bool TryParseDateTokens(ReadOnlySpan<char> source, ReadOnlySpan<DateTok> tokens, in LocaleProfile profile, out int year, out int month, out int day)
+    private static int TryParseDateTokens(ReadOnlySpan<char> source, ReadOnlySpan<DateTok> tokens, in LocaleProfile profile, out int year, out int month, out int day)
     {
         year = month = day = 0;
         if (tokens.Length is < 2 or > 3)
         {
-            return false;
+            return OleAut.DISP_E_TYPEMISMATCH;
         }
 
         static bool TryExpandYear(ReadOnlySpan<char> text, out int y)
@@ -1151,17 +1253,21 @@ internal static unsafe partial class StandIns
 
         static bool IsYearLike(ReadOnlySpan<char> text, int val) => text.Length >= 3 || val > 31;
 
-        // Check for a month word token (only English month names supported here; non-English month names fail mismatch).
+        // Check for a month word token. Non-English locales have localized month names not modelled here -> refuse honestly.
         int wordIdx = -1;
         int wordMonth = 0;
         for (int i = 0; i < tokens.Length; i++)
         {
             if (tokens[i].Kind == DateTokKind.Word)
             {
-                if (wordIdx >= 0 || !profile.EnglishMonthNames
+                if (!profile.EnglishMonthNames)
+                {
+                    return OleAut.NotAvailableOnPlatform;
+                }
+                if (wordIdx >= 0
                     || !TryParseEnglishMonth(source.Slice(tokens[i].Start, tokens[i].Length), out wordMonth))
                 {
-                    return false;
+                    return OleAut.DISP_E_TYPEMISMATCH;
                 }
                 wordIdx = i;
             }
@@ -1175,19 +1281,19 @@ internal static unsafe partial class StandIns
                 ReadOnlySpan<char> otherSpan = source.Slice(tokens[otherIdx].Start, tokens[otherIdx].Length);
                 if (!int.TryParse(otherSpan, NumberStyles.None, CultureInfo.InvariantCulture, out int v))
                 {
-                    return false;
+                    return OleAut.DISP_E_TYPEMISMATCH;
                 }
                 if (IsYearLike(otherSpan, v))
                 {
-                    if (!TryExpandYear(otherSpan, out year)) return false;
+                    if (!TryExpandYear(otherSpan, out year)) return OleAut.DISP_E_TYPEMISMATCH;
                     month = wordMonth;
                     day = 1;
-                    return true;
+                    return OleAut.S_OK;
                 }
                 year = DateTime.Today.Year;
                 month = wordMonth;
                 day = v;
-                return true;
+                return OleAut.S_OK;
             }
             // 3 tokens with 1 month word and 2 numbers.
             int n1Idx = wordIdx == 0 ? 1 : 0;
@@ -1197,24 +1303,24 @@ internal static unsafe partial class StandIns
             if (!int.TryParse(s1, NumberStyles.None, CultureInfo.InvariantCulture, out int v1)
                 || !int.TryParse(s2, NumberStyles.None, CultureInfo.InvariantCulture, out int v2))
             {
-                return false;
+                return OleAut.DISP_E_TYPEMISMATCH;
             }
             month = wordMonth;
             if (wordIdx == 0)
             {
                 // "Mar 5, 2024"
                 day = v1;
-                return TryExpandYear(s2, out year);
+                return TryExpandYear(s2, out year) ? OleAut.S_OK : OleAut.DISP_E_TYPEMISMATCH;
             }
             if (IsYearLike(s1, v1) && !IsYearLike(s2, v2))
             {
                 // "2024 Mar 5"
                 day = v2;
-                return TryExpandYear(s1, out year);
+                return TryExpandYear(s1, out year) ? OleAut.S_OK : OleAut.DISP_E_TYPEMISMATCH;
             }
             // "5 Mar 2024"
             day = v1;
-            return TryExpandYear(s2, out year);
+            return TryExpandYear(s2, out year) ? OleAut.S_OK : OleAut.DISP_E_TYPEMISMATCH;
         }
 
         // All-numeric tokens.
@@ -1225,19 +1331,19 @@ internal static unsafe partial class StandIns
             if (!int.TryParse(s1, NumberStyles.None, CultureInfo.InvariantCulture, out int v1)
                 || !int.TryParse(s2, NumberStyles.None, CultureInfo.InvariantCulture, out int v2))
             {
-                return false;
+                return OleAut.DISP_E_TYPEMISMATCH;
             }
             if (IsYearLike(s1, v1))
             {
                 month = v2;
                 day = 1;
-                return TryExpandYear(s1, out year);
+                return TryExpandYear(s1, out year) ? OleAut.S_OK : OleAut.DISP_E_TYPEMISMATCH;
             }
             if (IsYearLike(s2, v2))
             {
                 month = v1;
                 day = 1;
-                return TryExpandYear(s2, out year);
+                return TryExpandYear(s2, out year) ? OleAut.S_OK : OleAut.DISP_E_TYPEMISMATCH;
             }
             year = DateTime.Today.Year;
             if (profile.DateOrder == LocaleDateOrder.DayMonthYear)
@@ -1248,7 +1354,7 @@ internal static unsafe partial class StandIns
             {
                 (month, day) = v1 > 12 && v2 <= 12 ? (v2, v1) : (v1, v2);
             }
-            return true;
+            return OleAut.S_OK;
         }
 
         // 3 numeric tokens: a, b, c.
@@ -1259,12 +1365,12 @@ internal static unsafe partial class StandIns
             || !int.TryParse(sb, NumberStyles.None, CultureInfo.InvariantCulture, out int b)
             || !int.TryParse(sc, NumberStyles.None, CultureInfo.InvariantCulture, out int c))
         {
-            return false;
+            return OleAut.DISP_E_TYPEMISMATCH;
         }
         // Unambiguous leading year (e.g. "2024-03-05" or "2024/03/05") -> YMD in all locales.
         if (IsYearLike(sa, a))
         {
-            if (!TryExpandYear(sa, out year)) return false;
+            if (!TryExpandYear(sa, out year)) return OleAut.DISP_E_TYPEMISMATCH;
             if (b > 12 && c <= 12)
             {
                 month = c;
@@ -1275,12 +1381,12 @@ internal static unsafe partial class StandIns
                 month = b;
                 day = c;
             }
-            return true;
+            return OleAut.S_OK;
         }
         // Unambiguous trailing year (e.g. "3/5/2024", "15/1/2020", "1/15/2020").
         if (IsYearLike(sc, c))
         {
-            if (!TryExpandYear(sc, out year)) return false;
+            if (!TryExpandYear(sc, out year)) return OleAut.DISP_E_TYPEMISMATCH;
             if (profile.DateOrder == LocaleDateOrder.DayMonthYear)
             {
                 // DMY preferred; swap to MDY if b > 12 and a <= 12.
@@ -1309,7 +1415,7 @@ internal static unsafe partial class StandIns
                     day = b;
                 }
             }
-            return true;
+            return OleAut.S_OK;
         }
         // All three are 1-2 digits (e.g. "1/15/20"): use locale order with fallback when an entry > 12.
         switch (profile.DateOrder)
@@ -1320,14 +1426,14 @@ internal static unsafe partial class StandIns
                     // e.g. "1/15/20" under en-ZA: middle token cannot be month, so oleaut32 falls back to MDY (2020-01-15).
                     month = a;
                     day = b;
-                    return TryExpandYear(sc, out year);
+                    return TryExpandYear(sc, out year) ? OleAut.S_OK : OleAut.DISP_E_TYPEMISMATCH;
                 }
-                if (!TryExpandYear(sa, out year)) return false;
+                if (!TryExpandYear(sa, out year)) return OleAut.DISP_E_TYPEMISMATCH;
                 month = b;
                 day = c;
-                return true;
+                return OleAut.S_OK;
             case LocaleDateOrder.DayMonthYear:
-                if (!TryExpandYear(sc, out year)) return false;
+                if (!TryExpandYear(sc, out year)) return OleAut.DISP_E_TYPEMISMATCH;
                 if (b > 12 && a <= 12)
                 {
                     month = a;
@@ -1338,9 +1444,9 @@ internal static unsafe partial class StandIns
                     day = a;
                     month = b;
                 }
-                return true;
+                return OleAut.S_OK;
             default: // MonthDayYear
-                if (!TryExpandYear(sc, out year)) return false;
+                if (!TryExpandYear(sc, out year)) return OleAut.DISP_E_TYPEMISMATCH;
                 if (a > 12 && b <= 12)
                 {
                     day = a;
@@ -1351,7 +1457,7 @@ internal static unsafe partial class StandIns
                     month = a;
                     day = b;
                 }
-                return true;
+                return OleAut.S_OK;
         }
     }
 
@@ -1386,7 +1492,6 @@ internal static unsafe partial class StandIns
         ParsedNumberKind Kind,
         int NormalizedLength,
         uint RadixBits,
-        bool RadixNegated,
         bool BoolValue);
 
     internal static bool TryParseOleNumberText(
@@ -1405,14 +1510,14 @@ internal static unsafe partial class StandIns
             if (input.Equals("true", StringComparison.OrdinalIgnoreCase)
                 || input.Equals("#true#", StringComparison.OrdinalIgnoreCase))
             {
-                parsed = new ParsedNumber(ParsedNumberKind.BoolKeyword, 0, 0, false, true);
+                parsed = new ParsedNumber(ParsedNumberKind.BoolKeyword, 0, 0, true);
                 hr = OleAut.S_OK;
                 return true;
             }
             if (input.Equals("false", StringComparison.OrdinalIgnoreCase)
                 || input.Equals("#false#", StringComparison.OrdinalIgnoreCase))
             {
-                parsed = new ParsedNumber(ParsedNumberKind.BoolKeyword, 0, 0, false, false);
+                parsed = new ParsedNumber(ParsedNumberKind.BoolKeyword, 0, 0, false);
                 hr = OleAut.S_OK;
                 return true;
             }
@@ -1425,16 +1530,16 @@ internal static unsafe partial class StandIns
             return false;
         }
 
-        // Check &H / &O radix prefix (with optional leading +/-).
-        if (TryParseOleRadix(trimmed, out uint radixBits, out bool radixNeg, out int radixHr))
+        // Check &H / &O radix prefix (oleaut32 rejects leading +/- before &H/&O as DISP_E_TYPEMISMATCH).
+        if (TryParseOleRadix(trimmed, out uint radixBits, out int radixHr))
         {
-            parsed = new ParsedNumber(ParsedNumberKind.RadixUInt32, 0, radixBits, radixNeg, false);
+            parsed = new ParsedNumber(ParsedNumberKind.RadixUInt32, 0, radixBits, false);
             hr = OleAut.S_OK;
             return true;
         }
-        if (radixHr == OleAut.DISP_E_OVERFLOW)
+        if (radixHr != OleAut.DISP_E_TYPEMISMATCH)
         {
-            hr = OleAut.DISP_E_OVERFLOW;
+            hr = radixHr;
             return false;
         }
 
@@ -1591,58 +1696,40 @@ internal static unsafe partial class StandIns
         if (negative)
         {
             normalizedDest[0] = '-';
-            parsed = new ParsedNumber(ParsedNumberKind.DecimalString, pos, 0, false, false);
+            parsed = new ParsedNumber(ParsedNumberKind.DecimalString, pos, 0, false);
         }
         else
         {
             normalizedDest.Slice(1, pos - 1).CopyTo(normalizedDest);
-            parsed = new ParsedNumber(ParsedNumberKind.DecimalString, pos - 1, 0, false, false);
+            parsed = new ParsedNumber(ParsedNumberKind.DecimalString, pos - 1, 0, false);
         }
         hr = OleAut.S_OK;
         return true;
     }
 
-    private static bool TryParseOleRadix(ReadOnlySpan<char> trimmed, out uint bits, out bool negated, out int hr)
+    private static bool TryParseOleRadix(ReadOnlySpan<char> trimmed, out uint bits, out int hr)
     {
         bits = 0;
-        negated = false;
         hr = OleAut.DISP_E_TYPEMISMATCH;
-        int i = 0;
-        if (trimmed[i] is '+' or '-')
-        {
-            negated = trimmed[i] == '-';
-            i++;
-        }
-        if (i >= trimmed.Length || trimmed[i] != '&')
-        {
-            return false;
-        }
-        i++;
-        if (i >= trimmed.Length)
+        if (trimmed.Length < 3 || trimmed[0] != '&')
         {
             return false;
         }
         int radix;
-        if (trimmed[i] is 'H' or 'h')
+        if (trimmed[1] is 'H' or 'h')
         {
             radix = 16;
-            i++;
         }
-        else if (trimmed[i] is 'O' or 'o')
+        else if (trimmed[1] is 'O' or 'o')
         {
             radix = 8;
-            i++;
         }
         else
         {
             return false;
         }
-        if (i >= trimmed.Length)
-        {
-            return false;
-        }
         ulong acc = 0;
-        for (; i < trimmed.Length; i++)
+        for (int i = 2; i < trimmed.Length; i++)
         {
             char c = trimmed[i];
             int digit;
@@ -1669,7 +1756,9 @@ internal static unsafe partial class StandIns
             acc = (acc * (ulong)radix) + (ulong)digit;
             if (acc > uint.MaxValue)
             {
-                hr = OleAut.DISP_E_OVERFLOW;
+                // oleaut32 has target-dependent quirks past 32 bits (e.g. &H100000000 -> I2=0, I8=2^32, >64-bit -> TypeMismatch/Overflow);
+                // refuse honestly as NotAvailableOnPlatform rather than approximating.
+                hr = OleAut.NotAvailableOnPlatform;
                 return false;
             }
         }
@@ -1710,4 +1799,7 @@ internal static unsafe partial class StandIns
         while (end > start && IsOleSpace(s[end - 1])) end--;
         return s[start..end];
     }
+
+    private static bool IsAcceptedLocaleForQuery(uint lcid) =>
+        lcid is 0x0000 or 0x0400 or 0x0800 || IsValidLcid(lcid);
 }

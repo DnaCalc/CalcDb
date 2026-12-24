@@ -280,6 +280,10 @@ public static unsafe class ScalarFormat
         }
 
         uint cp = GetAnsiCodePage(lcid);
+        if (OleAut.Binding != OleAutBinding.Platform && cp is not (1252u or 1254u))
+        {
+            return Open(d, NotModelledCase.UnmappedAutomationFailure);
+        }
 
         if (conversion == 64) // vbUnicode: raw BSTR bytes -> UTF-16 via ANSI code page
         {

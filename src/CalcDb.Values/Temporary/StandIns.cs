@@ -705,11 +705,7 @@ internal static unsafe partial class StandIns
         {
             return OleAut.NotAvailableOnPlatform;
         }
-        if ((features & FadfFixedSize) != 0)
-        {
-            return OleAut.E_INVALIDARG;
-        }
-        if (Locks(psa) > 0)
+        if ((features & FadfFixedSize) != 0 || Locks(psa) > 0)
         {
             return OleAut.DISP_E_ARRAYISLOCKED;
         }
@@ -724,6 +720,10 @@ internal static unsafe partial class StandIns
         }
         uint elemSize = ElemSize(psa);
         UInt128 oldTotal = innerCount * Bounds(psa)[0].Count;
+        if (Data(psa) == 0 && oldTotal > 0)
+        {
+            return OleAut.E_INVALIDARG;
+        }
         UInt128 newTotal = innerCount * bound->Count;
         if (newTotal > (UInt128)int.MaxValue || newTotal * elemSize > (UInt128)int.MaxValue)
         {
@@ -951,7 +951,7 @@ internal static unsafe partial class StandIns
             {
                 return OleAut.NotAvailableOnPlatform;
             }
-            int hr = ParseDateString(BstrSpan(src->Pointer), in profile, 0, out double oaDate);
+            int hr = ParseDateString(BstrSpanToNul(src->Pointer), in profile, 0, out double oaDate);
             if (hr == OleAut.S_OK)
             {
                 result->Double = oaDate;
@@ -1037,7 +1037,7 @@ internal static unsafe partial class StandIns
                     {
                         return OleAut.NotAvailableOnPlatform;
                     }
-                    int hr = ParseLocaleDecimal(BstrSpan(src->Pointer), in profile, out DecimalValue dv);
+                    int hr = ParseLocaleDecimal(BstrSpanToNul(src->Pointer), in profile, out DecimalValue dv);
                     if (hr == OleAut.S_OK)
                     {
                         WriteVariantDecimal(result, dv);
@@ -1138,11 +1138,11 @@ internal static unsafe partial class StandIns
                 *(int*)&result->Int64 = (int)value;
                 return OleAut.S_OK;
             case VarType.Currency:
-            {
-                Int128 wide = (Int128)value * 10000;
-                if (wide < long.MinValue || wide > long.MaxValue) return OleAut.DISP_E_OVERFLOW;
-                result->Int64 = (long)wide;
-                return OleAut.S_OK;
+                {
+                    Int128 wide = (Int128)value * 10000;
+                    if (wide < long.MinValue || wide > long.MaxValue) return OleAut.DISP_E_OVERFLOW;
+                    result->Int64 = (long)wide;
+                    return OleAut.S_OK;
                 }
             case VarType.R4 or VarType.R8 or VarType.Bool:
                 return FromDouble(value, target, result);
@@ -1165,7 +1165,7 @@ internal static unsafe partial class StandIns
         {
             return OleAut.NotAvailableOnPlatform;
         }
-        ReadOnlySpan<char> span = BstrSpan(bstr);
+        ReadOnlySpan<char> span = BstrSpanToNul(bstr);
         int bufCap = Math.Max(16, span.Length + 2);
         char[]? rented = bufCap > 128 ? System.Buffers.ArrayPool<char>.Shared.Rent(bufCap) : null;
         Span<char> normBuf = rented is not null ? rented.AsSpan(0, bufCap) : stackalloc char[Math.Min(bufCap, 128)];
@@ -1182,7 +1182,7 @@ internal static unsafe partial class StandIns
             }
             if (parsed.Kind == ParsedNumberKind.RadixUInt32)
             {
-                return FromRadixUInt32(parsed.RadixBits, parsed.RadixNegated, target, result);
+                return FromRadixUInt32(parsed.RadixBits, target, result);
             }
             ReadOnlySpan<char> norm = normBuf[..parsed.NormalizedLength];
             if (target is VarType.Currency or VarType.I8 or VarType.I4 or VarType.I2 or VarType.UI1)
@@ -1222,19 +1222,20 @@ internal static unsafe partial class StandIns
         }
     }
 
-    private static int FromRadixUInt32(uint bits, bool negated, VarType target, NativeVariant* result)
+    private static int FromRadixUInt32(uint bits, VarType target, NativeVariant* result)
     {
-        if (target == VarType.I2 && !negated && bits <= ushort.MaxValue)
+        if (target == VarType.I8)
+        {
+            // oleaut32 VarI8FromStr treats 32-bit hex/octal literals as unsigned (&H80000000 -> +2147483648, &HFFFFFFFF -> +4294967295).
+            result->Int64 = bits;
+            return OleAut.S_OK;
+        }
+        if (target == VarType.I2 && bits <= ushort.MaxValue)
         {
             *(short*)&result->Int64 = unchecked((short)(ushort)bits);
             return OleAut.S_OK;
         }
-        long val = unchecked((int)bits);
-        if (negated)
-        {
-            val = -val;
-        }
-        return FromInt64(val, target, result);
+        return FromInt64(unchecked((int)bits), target, result);
     }
 
     private static int Assign(NativeVariant* v, long scaled)
@@ -1290,7 +1291,7 @@ internal static unsafe partial class StandIns
         {
             return false;
         }
-        ReadOnlySpan<char> chars = new((void*)bstr, (int)(byteLen / 2));
+        ReadOnlySpan<char> chars = BstrSpanToNul(bstr);
         bool negative = chars.Length > 0 && chars[0] == '-';
         ReadOnlySpan<char> digits = negative ? chars[1..] : chars;
         if (digits.Length == 0)
@@ -1566,4 +1567,11 @@ internal static unsafe partial class StandIns
         VarType.Decimal => 16,
         _ => 0,
     };
+
+    private static ReadOnlySpan<char> BstrSpanToNul(nint bstr)
+    {
+        ReadOnlySpan<char> full = BstrSpan(bstr);
+        int nul = full.IndexOf('\0');
+        return nul >= 0 ? full[..nul] : full;
+    }
 }
