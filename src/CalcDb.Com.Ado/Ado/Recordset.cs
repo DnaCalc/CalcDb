@@ -5440,6 +5440,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
         // fresh ClientRowBuffer so Bookmark positions reflect the requeried rowset.
 
         AdoOpenSession session = _activeConnection.OpenSession!;
+        if (session.RefreshIfPageTimeoutExpired() is { } requeryRefreshFailure)
+        {
+            return NotImplemented("Recordset.Requery after a catalog change whose catalog cannot be read: " + requeryRefreshFailure);
+        }
         string origSource = _openedOriginalSource;
         string effSource = _openedEffectiveSource;
         int cmdType = _openedCommandType;
@@ -9328,6 +9332,12 @@ internal sealed unsafe class RecordsetObject : AdoObject
         if (ViewIsEmpty)
         {
             return FailAdo(AdoErrors.NoCurrentRecord);
+        }
+        if (_rows is KeysetRowSource
+            && _activeConnection?.OpenSession is { } ksSession
+            && ksSession.RefreshIfPageTimeoutExpired() is { } moveFirstRefreshFailure)
+        {
+            return NotImplemented("Recordset.MoveFirst after a catalog change whose catalog cannot be read: " + moveFirstRefreshFailure);
         }
         AdoEvents.WillMove(_events, AdoEventReason.MoveFirst, AdoEventStatus.Ok, this);
         if (_rows is KeysetRowSource ksFirst)
