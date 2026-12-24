@@ -41,7 +41,7 @@ internal sealed class WritableSqlFixture : ISqlSchemaDatabase, IPublicationTarge
     {
     }
 
-    public WritableSqlFixture(byte[] file, bool readOnly = false, bool exclusive = false, string? password = null, uint lcid = 7177)
+    public WritableSqlFixture(byte[] file, bool readOnly = false, bool exclusive = false, string? password = null, uint lcid = 7177, int minCacheFrames = 512)
     {
         _exclusive = exclusive;
         _image = new MemoryDatabaseFile(file, D.PageSize);
@@ -51,7 +51,7 @@ internal sealed class WritableSqlFixture : ISqlSchemaDatabase, IPublicationTarge
         }
         _encryptedFile = new EncryptedDatabaseFile(_image, _image, D.PageSize, cipher);
         _pageCount = _image.PageCount;
-        _cache = new PageCache(_encryptedFile, _encryptedFile.Incarnation, D.PageSize, Math.Max(512, (int)_pageCount * 2 + 256));
+        _cache = new PageCache(_encryptedFile, _encryptedFile.Incarnation, D.PageSize, Math.Max(minCacheFrames, (int)_pageCount * 2 + 256));
         _catalog = CatalogBootstrap.Open(_cache, D, _pageCount, out _, readProperties: true)!;
         _queries = QueryCatalog.Read(_cache, D, _catalog, _pageCount, out _);
         _relationships = RelationshipCatalog.Read(_cache, D, _catalog, _pageCount, out _) ?? [];

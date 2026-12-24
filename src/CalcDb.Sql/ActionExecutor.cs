@@ -845,7 +845,7 @@ public static unsafe class ActionExecutor
         bool allowDaoExplicitAutoCheckViol = false;
         if (editContext!.Semantics.HasCheckConstraints && editContext.Semantics.AutoNumber is { } autoCol)
         {
-            bool explicitAuto = plan.InsertColumns.Any(c => c.Ordinal == autoCol.Ordinal);
+            bool explicitAuto = plan.InsertColumns.Any(c => c.PhysicalNumber == autoCol.PhysicalNumber);
             // r-q31-sql-check-2/autonum-viol-dao-nofail, autonum-viol-dao-nofail-identity: DAO Database.Execute
             // INSERT ... VALUES without dbFailOnError on a generated AutoNumber + CHECK table skips the violating row,
             // consumes the AutoNumber, and exposes it as @@IDENTITY.
