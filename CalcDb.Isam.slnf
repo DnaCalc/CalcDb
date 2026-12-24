@@ -8,6 +8,7 @@
       "src/CalcDb.Format/CalcDb.Format.csproj",
       "src/CalcDb.Storage/CalcDb.Storage.csproj",
       "src/CalcDb.Storage.Windows/CalcDb.Storage.Windows.csproj",
+      "src/CalcDb.Storage.Linux/CalcDb.Storage.Linux.csproj",
       "src/CalcDb.Isam/CalcDb.Isam.csproj",
       "src/CalcDb.Catalog/CalcDb.Catalog.csproj",
       "src/CalcDb.Expressions/CalcDb.Expressions.csproj",
