@@ -31,7 +31,7 @@ public sealed class Wave84ExprAceParityTests
         TextCompareMode.Database,
         DatabaseCollation.For(new TextSortOrder(0x0409, 0, 0)),
         ExpressionUse.Query,
-        OperatingSystem.IsWindows() ? WindowsTextCollation.For(1033) : null);
+        OperatingSystem.IsWindows() ? WindowsTextCollation.For(1033) : PortableTextCollation.For(1033));
 
     [Theory]
     [InlineData("True", -1, RuleVerdict.Admit)]

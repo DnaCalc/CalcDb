@@ -60,7 +60,15 @@ public static unsafe class ScalarFormat
         _ => Open(d, NotModelledCase.UnmappedAutomationFailure),
     };
 
-    private static uint ResolveEffectiveLcid(uint lcid) => lcid != 0 ? lcid : OleAut.GetUserDefaultLCID();
+    private static uint ResolveEffectiveLcid(uint lcid)
+    {
+        if (lcid != 0)
+        {
+            return lcid;
+        }
+        uint user = OleAut.GetUserDefaultLCID();
+        return user != 0 ? user : 0x0409u;
+    }
 
     private static ScalarOutcome? GuardFormatLcid(in ScalarDescriptor d, uint lcid)
     {
@@ -256,10 +264,6 @@ public static unsafe class ScalarFormat
     /// </summary>
     public static ScalarOutcome StrConv(in ScalarDescriptor d, nint bstrInput, int conversion, uint requestedLcid, uint defaultLcid)
     {
-        if (OleAut.Binding != OleAutBinding.Platform)
-        {
-            return Open(d, NotModelledCase.UnmappedAutomationFailure);
-        }
         uint lcid = ResolveEffectiveLcid(requestedLcid == 0 ? defaultLcid : requestedLcid);
         if (requestedLcid != 0 && !OleAut.IsValidLocale(requestedLcid, LcidInstalled))
         {
@@ -481,10 +485,6 @@ public static unsafe class ScalarFormat
     public static bool TryMapCase(ReadOnlySpan<char> units, bool upper, uint lcid, out nint bstr)
     {
         bstr = 0;
-        if (OleAut.Binding != OleAutBinding.Platform)
-        {
-            return false;
-        }
         if (units.IsEmpty)
         {
             bstr = Bstrs.Empty();
@@ -526,7 +526,7 @@ public static unsafe class ScalarFormat
         {
             return false;
         }
-        if (OleAut.Binding != OleAutBinding.Platform || GetAnsiCodePage(lcid) != 1252)
+        if (GetAnsiCodePage(lcid) != 1252)
         {
             return false;
         }
@@ -546,7 +546,7 @@ public static unsafe class ScalarFormat
         {
             return false;
         }
-        if (OleAut.Binding != OleAutBinding.Platform || GetAnsiCodePage(lcid) != 1252)
+        if (GetAnsiCodePage(lcid) != 1252)
         {
             return false;
         }
@@ -580,7 +580,14 @@ public static unsafe class ScalarFormat
     }
 
     private static bool IsDbcsLeadByte(uint codePage, byte b) =>
-        s_isDbcsLeadByteEx is not null && s_isDbcsLeadByteEx(codePage, b) != 0;
+        s_isDbcsLeadByteEx is not null
+            ? s_isDbcsLeadByteEx(codePage, b) != 0
+            : codePage switch
+            {
+                932 => b is (>= 0x81 and <= 0x9F) or (>= 0xE0 and <= 0xFC),
+                936 or 949 or 950 => b is >= 0x81 and <= 0xFE,
+                _ => false,
+            };
 
     private readonly ref struct MultiByteToWideState(uint codePage, byte* source, int sourceByteLength)
     {

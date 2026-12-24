@@ -26,8 +26,8 @@ namespace CalcDb.Expressions.Tests;
 [Collection(AllocationBudgets.Name)]
 public sealed class Wave140SwitchAndTrigFinancialTests
 {
-    private static TextCollation? HostTextOrder(uint lcid) =>
-        OperatingSystem.IsWindows() ? WindowsTextCollation.For(lcid) : null;
+    private static TextCollation HostTextOrder(uint lcid) =>
+        OperatingSystem.IsWindows() ? WindowsTextCollation.For(lcid) : PortableTextCollation.For(lcid);
 
     private static ExpressionContext MakeContext(ExpressionUse use) => new(
         1033,

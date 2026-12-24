@@ -20,11 +20,8 @@ internal static unsafe partial class StandIns
     private const int OaEpochDayNumber = 693593; // DateOnly(1899, 12, 30).DayNumber
     private const int SecondsPerDay = 86400;
 
-    private static bool IsDotDecimalLocale(uint lcid) =>
-        lcid is LcidEnUs or LcidInvariant or LcidNeutral or LcidUserDefault;
-
     private static bool IsExplicitDotDecimalLocale(uint lcid) =>
-        lcid is LcidEnUs or LcidInvariant;
+        lcid is LcidEnUs or LcidInvariant or 0x1C09 or 0x0809;
 
     // ---- VarDecFromStr / VarBstrFromDec ---------------------------------------------------------------------------------
 
@@ -39,12 +36,12 @@ internal static unsafe partial class StandIns
         {
             return OleAut.DISP_E_TYPEMISMATCH;
         }
-        if (flags != 0 || !IsDotDecimalLocale(lcid))
+        if (flags != 0 || !TryGetLocaleProfile(lcid, out LocaleProfile profile))
         {
             return OleAut.NotAvailableOnPlatform;
         }
         ReadOnlySpan<char> span = MemoryMarshal.CreateReadOnlySpanFromNullTerminated(text);
-        int hr = ParseInvariantDecimal(span, out DecimalValue dv);
+        int hr = ParseLocaleDecimal(span, in profile, out DecimalValue dv);
         if (hr != OleAut.S_OK)
         {
             return hr;
@@ -65,7 +62,7 @@ internal static unsafe partial class StandIns
         {
             return OleAut.E_INVALIDARG;
         }
-        if (flags != 0 || !IsDotDecimalLocale(lcid))
+        if (flags != 0 || !TryGetLocaleProfile(lcid, out LocaleProfile profile))
         {
             return OleAut.NotAvailableOnPlatform;
         }
@@ -78,7 +75,7 @@ internal static unsafe partial class StandIns
         }
         uint hi32 = *(uint*)(decimalIn + dl.High32Offset);
         ulong lo64 = *(ulong*)(decimalIn + dl.Low64Offset);
-        string formatted = FormatInvariantDecimal(scale, sign == dl.NegativeSign, hi32, lo64);
+        string formatted = FormatDecimalWithSeparator(scale, sign == dl.NegativeSign, hi32, lo64, profile.DecimalSep);
         nint allocated = BstrOf(formatted);
         if (allocated == 0)
         {
@@ -132,11 +129,11 @@ internal static unsafe partial class StandIns
     }
 
     /// <summary>
-    /// Formats a DECIMAL matching oleaut32 <c>VarBstrFromDec</c> under en-US / invariant dot-decimal locale:
+    /// Formats a DECIMAL matching oleaut32 <c>VarBstrFromDec</c> under <paramref name="decSep"/>:
     /// trims trailing fractional zeros after the decimal point, emits a leading '0' for |x| &lt; 1, and emits
     /// "0" (no minus sign) when the 96-bit magnitude is zero.
     /// </summary>
-    private static string FormatInvariantDecimal(byte scale, bool negative, uint hi32, ulong lo64)
+    internal static string FormatDecimalWithSeparator(byte scale, bool negative, uint hi32, ulong lo64, char decSep)
     {
         if (hi32 == 0 && lo64 == 0)
         {
@@ -182,7 +179,7 @@ internal static unsafe partial class StandIns
         else if (digitCount <= effectiveScale)
         {
             buf[pos++] = '0';
-            buf[pos++] = '.';
+            buf[pos++] = decSep;
             int leadingZeros = effectiveScale - digitCount;
             for (int i = 0; i < leadingZeros; i++)
             {
@@ -196,11 +193,54 @@ internal static unsafe partial class StandIns
             int intLen = digitCount - effectiveScale;
             digits[..intLen].CopyTo(buf[pos..]);
             pos += intLen;
-            buf[pos++] = '.';
+            buf[pos++] = decSep;
             digits[intLen..digitCount].CopyTo(buf[pos..]);
             pos += effectiveScale;
         }
         return new string(buf[..pos]);
+    }
+
+    internal static int ParseLocaleDecimal(ReadOnlySpan<char> input, in LocaleProfile profile, out DecimalValue result)
+    {
+        ReadOnlySpan<char> trimmed = TrimOleSpaces(input);
+        if (!trimmed.IsEmpty)
+        {
+            if (TryParseOleRadix(trimmed, out uint radixBits, out bool radixNeg, out int radixHr))
+            {
+                long val = unchecked((int)radixBits);
+                if (radixNeg) val = -val;
+                result = DecimalValue.FromDecimal(val);
+                return OleAut.S_OK;
+            }
+            if (radixHr == OleAut.DISP_E_OVERFLOW)
+            {
+                result = default;
+                return OleAut.DISP_E_OVERFLOW;
+            }
+        }
+        if (profile.DecimalSep == '.' && profile.GroupSep == ',' && !profile.AllowAsciiSpaceGroupSep)
+        {
+            return ParseInvariantDecimal(input, out result);
+        }
+        result = default;
+        int bufCap = Math.Max(16, input.Length + 2);
+        char[]? rented = bufCap > 128 ? System.Buffers.ArrayPool<char>.Shared.Rent(bufCap) : null;
+        Span<char> normBuf = rented is not null ? rented.AsSpan(0, bufCap) : stackalloc char[Math.Min(bufCap, 128)];
+        try
+        {
+            if (!TryParseOleNumberText(input, in profile, allowBoolKeywords: false, normBuf, out ParsedNumber parsed, out int hr))
+            {
+                return hr;
+            }
+            return ParseInvariantDecimal(normBuf[..parsed.NormalizedLength], out result);
+        }
+        finally
+        {
+            if (rented is not null)
+            {
+                System.Buffers.ArrayPool<char>.Shared.Return(rented);
+            }
+        }
     }
 
     /// <summary>
@@ -324,9 +364,9 @@ internal static unsafe partial class StandIns
             return OleAut.DISP_E_TYPEMISMATCH;
         }
 
-        // Optional exponent (e/E [+/-] digits).
+        // Optional exponent (e/E/d/D [+/-] digits).
         int exp = 0;
-        if (i < len && (input[i] == 'e' || input[i] == 'E'))
+        if (i < len && input[i] is 'e' or 'E' or 'd' or 'D')
         {
             int expStart = i;
             i++;
@@ -526,7 +566,10 @@ internal static unsafe partial class StandIns
     // ---- VarUdateFromDate / VarDateFromUdate ----------------------------------------------------------------------------
 
     [UnmanagedCallersOnly]
-    private static int VarUdateFromDate(double dateIn, uint flags, OleUDate* udateOut)
+    private static int VarUdateFromDate(double dateIn, uint flags, OleUDate* udateOut) =>
+        VarUdateFromDateCore(dateIn, flags, udateOut);
+
+    internal static int VarUdateFromDateCore(double dateIn, uint flags, OleUDate* udateOut)
     {
         if (udateOut is null)
         {

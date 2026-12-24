@@ -61,7 +61,7 @@ public sealed unsafe class Wave82ExprAceParityTests
             TextCompareMode.Database,
             DatabaseCollation.For(new TextSortOrder(0x0409, 0, 0)),
             ExpressionUse.Query,
-            OperatingSystem.IsWindows() ? WindowsTextCollation.For(lcid) : null);
+            OperatingSystem.IsWindows() ? WindowsTextCollation.For(lcid) : PortableTextCollation.For(lcid));
 
     private static BoundExpression Bind(string exprText, ExpressionContext? ctx = null, ExpressionSchema? schema = null)
     {

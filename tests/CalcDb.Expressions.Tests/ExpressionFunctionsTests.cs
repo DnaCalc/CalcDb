@@ -14,8 +14,8 @@ namespace CalcDb.Expressions.Tests;
 [Collection(AllocationBudgets.Name)]
 public sealed class ExpressionFunctionsTests
 {
-    private static TextCollation? HostTextOrder(uint lcid) =>
-        OperatingSystem.IsWindows() ? WindowsTextCollation.For(lcid) : null;
+    private static TextCollation HostTextOrder(uint lcid) =>
+        OperatingSystem.IsWindows() ? WindowsTextCollation.For(lcid) : PortableTextCollation.For(lcid);
 
     private static readonly ExpressionContext QueryContext = new(
         1033,
@@ -956,17 +956,7 @@ public sealed class ExpressionFunctionsTests
             Assert.NotNull(d);
             Assert.True(d!.Sample(out NativeVariant sv, out string? sErr), sErr);
             Assert.Equal(expectedVt, (VarType)sv.Vt);
-            try
-            {
-                check(sv);
-            }
-            finally
-            {
-                if ((VarType)sv.Vt == VarType.Bstr && sv.Pointer != 0)
-                {
-                    System.Runtime.InteropServices.Marshal.FreeBSTR(sv.Pointer);
-                }
-            }
+            check(sv);
         }
         AssertSample("FByte", NativeTypes.Byte, true, 1, "7", VarType.I4, v => Assert.Equal(7L, v.Int64));
         AssertSample("FSng", NativeTypes.Single, true, 4, "1.5", VarType.Decimal, v =>
@@ -982,7 +972,7 @@ public sealed class ExpressionFunctionsTests
             Assert.Equal(375UL, d.Low64);
         });
         AssertSample("FBool", NativeTypes.Boolean, true, 1, "True", VarType.I2, v => Assert.Equal(-1, (short)v.Int64));
-        AssertSample("FMem", NativeTypes.Memo, false, 0, "\"memo-dflt\"", VarType.Bstr, v => Assert.Equal("memo-dflt", System.Runtime.InteropServices.Marshal.PtrToStringBSTR(v.Pointer)));
+        AssertSample("FMem", NativeTypes.Memo, false, 0, "\"memo-dflt\"", VarType.Bstr, v => Assert.Equal("memo-dflt", Bstrs.Chars(v.Pointer).ToString()));
 
         // evidence/r-q66-ready-gate/order-variants-and-querydef-count-accdb (3a9494c015.a1 call 19):
         // Unbracketed identifier with Unicode currency symbol ('Bä€') compiles cleanly as a column reference.

@@ -17,8 +17,8 @@ namespace CalcDb.Expressions.Tests;
 [Collection(AllocationBudgets.Name)]
 public sealed class PartCFunctionsTests
 {
-    private static TextCollation? HostTextOrder(uint lcid) =>
-        OperatingSystem.IsWindows() ? WindowsTextCollation.For(lcid) : null;
+    private static TextCollation HostTextOrder(uint lcid) =>
+        OperatingSystem.IsWindows() ? WindowsTextCollation.For(lcid) : PortableTextCollation.For(lcid);
 
     [DllImport("kernel32.dll")]
     private static extern uint GetUserDefaultLCID();

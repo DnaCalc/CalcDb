@@ -42,7 +42,7 @@ public sealed unsafe class Wave78ExpressionsFixesTests
             TextCompareMode.Database,
             DatabaseCollation.For(new TextSortOrder(0x0409, 0, 0)),
             ExpressionUse.Query,
-            textOrder ?? (OperatingSystem.IsWindows() ? WindowsTextCollation.For(lcid) : null));
+            textOrder ?? (OperatingSystem.IsWindows() ? WindowsTextCollation.For(lcid) : PortableTextCollation.For(lcid)));
 
     // -------------------------------------------------------------------------
     // 1. BUG-CRB-114: DATETIME2 CVDate, CVar, Op.HostCall & TypeName(Empty)

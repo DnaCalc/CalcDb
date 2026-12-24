@@ -39,7 +39,7 @@ public sealed unsafe class Wave125ExprHostClockDt2Tests
             TextCompareMode.Database,
             DatabaseCollation.For(new TextSortOrder(0x0409, 0, 0)),
             ExpressionUse.Query,
-            OperatingSystem.IsWindows() ? WindowsTextCollation.For(lcid) : null);
+            OperatingSystem.IsWindows() ? WindowsTextCollation.For(lcid) : PortableTextCollation.For(lcid));
 
     // -------------------------------------------------------------------------
     // 1. Top-level HasWaitingExclusiveLockRequest queue-precedence blocking (T-EXPR-59)

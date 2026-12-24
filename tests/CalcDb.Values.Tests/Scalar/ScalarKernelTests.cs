@@ -110,7 +110,9 @@ public sealed unsafe class ScalarKernelTests(ITestOutputHelper output)
         Assert.Equal("test/ordinal-ignore-case", ci.SortOrderIdentity);
         Assert.Equal(NotModelledCase.TextCompareMode, ScalarKernel.Apply(eq, *a.Pointer, *upper.Pointer, new ExpressionContext(7177, TextCompareMode.Text)).Failure.Case);
 
-        TextCollation? hostText = OperatingSystem.IsWindows() ? CalcDb.Values.Windows.WindowsTextCollation.For(7177) : null;
+        TextCollation hostText = OperatingSystem.IsWindows()
+            ? CalcDb.Values.Windows.WindowsTextCollation.For(7177)
+            : PortableTextCollation.For(7177);
         var text = new ExpressionContext(7177, TextCompareMode.Text, textOrder: hostText);
         if (hostText is not null)
         {
