@@ -939,11 +939,14 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 // evidence/r-lock-1-2/accdb-alias-xproc-dot (8866fe5ffa.a1 b:3),
                 // evidence/r-lock-1-2/accdb-alias-xproc-slashes (36143a6fb9.a1 b:3),
                 // evidence/r-lock-1-2/accdb-alias-xproc-upper (50c89c651f.a1 b:3),
+                // evidence/r-lock-1-2/mdb-alias-xproc-dot (53aeb84485.a1 b:3),
+                // evidence/r-lock-1-2/mdb-alias-xproc-slashes (fc8c272019.a1 b:3),
                 // evidence/r-lock-1-2/mdb-alias-xproc-upper (2b684a9763.a1 b:3);
                 // r-q-cat-txn-lock/ex-life-child-and-transaction-owner:
-                // Win32 ERROR_SHARING_VIOLATION (32) fails DAO 3045 from DAO.Workspace without IErrorInfo,
-                // naming the Path.GetFullPath-canonicalized path (resolving dot segments and forward slashes while preserving caller casing).
-                return workspace.Fail(3045, DaoErrors.FileAlreadyInUse(full));
+                // Win32 ERROR_SHARING_VIOLATION (32) fails DAO 3045 from DAO.Workspace without IErrorInfo:
+                // ACCDB canonicalizes dot segments and forward slashes via Path.GetFullPath while preserving caller casing;
+                // Jet 4 MDB preserves the raw caller path string verbatim.
+                return workspace.Fail(3045, DaoErrors.FileAlreadyInUse(Format3045Path(name, full)));
             }
             return CallResult.Fail(Failure.NotImplemented($"OpenDatabase when the file cannot be opened for reading (Win32 {opened.NativeError}, sharing violation {opened.SharingViolation})"));
         }
@@ -1062,6 +1065,13 @@ internal sealed unsafe class DatabaseObject : DaoObject
         return fullPath;
     }
 
+    private static string Format3045Path(string name, string full, FileFormat? format = null)
+    {
+        bool isAccdb = format is FileFormat.Ace2007 or FileFormat.Ace2010
+            || (format is null && full.EndsWith(".accdb", StringComparison.OrdinalIgnoreCase));
+        return isAccdb ? full : name;
+    }
+
     private static CallResult OpenDatabaseExclusiveConflictFailure(
         WorkspaceObject workspace,
         string name,
@@ -1071,12 +1081,12 @@ internal sealed unsafe class DatabaseObject : DaoObject
         bool holderExclusive,
         FileFormat? format)
     {
-        _ = name;
+        string pathFor3045 = Format3045Path(name, full, format);
         if (holderKind == EngineKind.Ado && holderExclusive && !exclusive)
         {
             // evidence/r-q50-jk44-ddl-vis/vis-dao-ado-admit-accdb and vis-dao-ado-admit-mdb calls 166, 170:
             // ADO Exclusive (Mode=12) blocks DAO Shared RW & RO with DAO 3045 from DAO.Workspace.
-            return workspace.Fail(3045, DaoErrors.FileAlreadyInUse(full));
+            return workspace.Fail(3045, DaoErrors.FileAlreadyInUse(pathFor3045));
         }
         if (holderKind == EngineKind.Dao && holderExclusive)
         {
@@ -1084,7 +1094,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
             // evidence/r-lock-1-2/accdb-dao-excl-rw-then-dao-shared-rw,
             // evidence/r-lock-1-2/mdb-dao-excl-rw-then-dao-shared-rw:
             // opening beside an unpooled exclusive DAO session fails DAO 3045 from DAO.Workspace without IErrorInfo.
-            return workspace.Fail(3045, DaoErrors.FileAlreadyInUse(full));
+            return workspace.Fail(3045, DaoErrors.FileAlreadyInUse(pathFor3045));
         }
         if (holderKind == EngineKind.Dao && !holderExclusive && exclusive)
         {
@@ -1096,7 +1106,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
             {
                 return workspace.Fail(3704, DaoErrors.AlreadyOpenedByUser(lockUser!, lockMachine!));
             }
-            return workspace.Fail(3045, DaoErrors.FileAlreadyInUse(full));
+            return workspace.Fail(3045, DaoErrors.FileAlreadyInUse(pathFor3045));
         }
         return CallResult.Fail(Failure.NotModelled(
             "NotModelled.CrossEngineExclusiveOpen",
@@ -1136,7 +1146,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         switch (pooled.Admit(new FileBinding(exclusive, readOnly, workspace.UserName), session.Profile.Format == FileFormat.Jet4))
         {
             case InProcessRefusal.FileInUse:
-                return workspace.Fail(3045, DaoErrors.FileAlreadyInUse(full));
+                return workspace.Fail(3045, DaoErrors.FileAlreadyInUse(Format3045Path(name, full, session.Profile.Format)));
             case InProcessRefusal.OpenedByUser:
                 return workspace.Fail(3704, DaoErrors.AlreadyOpenedByUser(pooled.First.UserName, Environment.MachineName));
         }
@@ -1151,7 +1161,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 }
                 if (upgrade.SharingViolation)
                 {
-                    return workspace.Fail(3045, DaoErrors.FileAlreadyInUse(full));
+                    return workspace.Fail(3045, DaoErrors.FileAlreadyInUse(Format3045Path(name, full, session.Profile.Format)));
                 }
                 return CallResult.Fail(Failure.NotImplemented($"OpenDatabase read/write beside a read-only binding when the file cannot be upgraded to read/write (Win32 {upgrade.NativeError})"));
             }

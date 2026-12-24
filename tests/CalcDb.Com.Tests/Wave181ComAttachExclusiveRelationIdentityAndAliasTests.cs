@@ -369,10 +369,13 @@ public sealed unsafe class Wave181ComAttachExclusiveRelationIdentityAndAliasTest
     public void Alias_Xproc_3045_Canonicalizes_Dot_And_Slashes_And_Preserves_Upper_Matches_R_lock_1_2(string fileName, int version)
     {
         // Replays:
-        // - evidence/r-lock-1-2/accdb-alias-xproc-dot (8866fe5ffa.a1 b:3)
-        // - evidence/r-lock-1-2/accdb-alias-xproc-slashes (36143a6fb9.a1 b:3)
-        // - evidence/r-lock-1-2/accdb-alias-xproc-upper (50c89c651f.a1 b:3)
-        // - evidence/r-lock-1-2/mdb-alias-xproc-upper (2b684a9763.a1 b:3)
+        // - evidence/r-lock-1-2/accdb-alias-xproc-dot (8866fe5ffa.a1 b:3) -> canonicalized full path
+        // - evidence/r-lock-1-2/accdb-alias-xproc-slashes (36143a6fb9.a1 b:3) -> canonicalized full path
+        // - evidence/r-lock-1-2/accdb-alias-xproc-upper (50c89c651f.a1 b:3) -> uppercase full path
+        // - evidence/r-lock-1-2/mdb-alias-xproc-dot (53aeb84485.a1 b:3) -> raw caller dot path
+        // - evidence/r-lock-1-2/mdb-alias-xproc-slashes (fc8c272019.a1 b:3) -> raw caller slash path
+        // - evidence/r-lock-1-2/mdb-alias-xproc-upper (2b684a9763.a1 b:3) -> uppercase raw path
+        bool isAccdb = version == DbVersion120;
         string dir = CreateTempDir("calcdb-w181-alias-xproc-");
         string inputsDir = Path.Combine(dir, "inputs");
         Directory.CreateDirectory(inputsDir);
@@ -390,15 +393,15 @@ public sealed unsafe class Wave181ComAttachExclusiveRelationIdentityAndAliasTest
         // Participant A holds file exclusively.
         DatabaseObject dbA = OpenDaoPath(canonicalPath, exclusive: true, readOnly: false, engine: engA);
 
-        // Participant B with dot segment -> 3045 uses canonicalPath without \.\.
+        // Participant B with dot segment -> ACCDB canonicalizes \.\, MDB preserves raw caller path.
         Failure dotFail = Fail(Method(engB, "OpenDatabase", dotPath, false, false));
-        AssertDaoFailureExact(dotFail, 3045, "DAO.Workspace", DaoErrors.FileAlreadyInUse(canonicalPath), "jeterr40.chm", 5003045, publishesErrorInfo: false);
+        AssertDaoFailureExact(dotFail, 3045, "DAO.Workspace", DaoErrors.FileAlreadyInUse(isAccdb ? canonicalPath : dotPath), "jeterr40.chm", 5003045, publishesErrorInfo: false);
 
-        // Participant B with forward slashes -> 3045 uses canonicalPath with backslashes.
+        // Participant B with forward slashes -> ACCDB canonicalizes '/', MDB preserves raw caller path.
         Failure slashFail = Fail(Method(engB, "OpenDatabase", slashPath, false, false));
-        AssertDaoFailureExact(slashFail, 3045, "DAO.Workspace", DaoErrors.FileAlreadyInUse(canonicalPath), "jeterr40.chm", 5003045, publishesErrorInfo: false);
+        AssertDaoFailureExact(slashFail, 3045, "DAO.Workspace", DaoErrors.FileAlreadyInUse(isAccdb ? canonicalPath : slashPath), "jeterr40.chm", 5003045, publishesErrorInfo: false);
 
-        // Participant B with uppercase -> 3045 preserves uppercase Path.GetFullPath(name).
+        // Participant B with uppercase -> 3045 preserves uppercase casing on both ACCDB and MDB.
         Failure upperFail = Fail(Method(engB, "OpenDatabase", upperPath, false, false));
         AssertDaoFailureExact(upperFail, 3045, "DAO.Workspace", DaoErrors.FileAlreadyInUse(upperPath), "jeterr40.chm", 5003045, publishesErrorInfo: false);
 
