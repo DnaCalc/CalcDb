@@ -361,12 +361,31 @@ public sealed unsafe class Wave177ComAdoServicesAndDaoEdgesTests : ComManagedTes
         AssertFieldMeta(ff1, 1, "Name", 10, 2);
         AssertFieldMeta(ff1, 2, "Tags", 18, 1);
 
-        // Call 73 on exclusive CreateDatabase session currently hits CalcDb.Catalog SchemaWriter refusal
-        // NotModelled.DdlDropComplexColumn (exclusive session with null host LvProp).
-        Failure exclDrop = Fail(Method(db, "Execute", "ALTER TABLE T DROP COLUMN Tags"));
-        Assert.Equal(FailureKind.NotModelled, exclDrop.Kind);
-        Assert.StartsWith("NotModelled.DdlDropComplexColumn:", exclDrop.Description, StringComparison.Ordinal);
+        // Call 73 on exclusive CreateDatabase session now succeeds per
+        // evidence/r-q98-ready-gate/link-attachexclusive-and-excl-drop-complex-null-lvprop-accdb (316ee3e8e7.a1):
+        // unrefreshed TableDef.Fields keeps Count == 3 and Tags.Type == 18, then CompactDatabase compacts cleanly to 2 fields.
+        Ok(Method(db, "Execute", "ALTER TABLE T DROP COLUMN Tags"));
+        Assert.Equal((short)0, Int16Value(Ok(Get(Recover<DispatchObject>(Ok(Get(eng, "Errors"))), "Count"))));
+
+        DispatchObject ftExclAfter = Recover<DispatchObject>(Ok(Get(db, "TableDefs")));
+        DispatchObject ffExclAfter = Recover<DispatchObject>(Ok(Get(Item(ftExclAfter, "T"), "Fields")));
+        Assert.Equal((short)3, Int16Value(Ok(Get(ffExclAfter, "Count"))));
+        AssertFieldMeta(ffExclAfter, 0, "ID", 4, 17);
+        AssertFieldMeta(ffExclAfter, 1, "Name", 10, 2);
+        AssertFieldMeta(ffExclAfter, 2, "Tags", 18, 1);
         Ok(Method(db, "Close"));
+
+        string exclCompactedPath = TempPath(".accdb");
+        Ok(Method(eng, "CompactDatabase", path, exclCompactedPath, DbLangGeneral, DbVersion120));
+        Assert.Equal((short)0, Int16Value(Ok(Get(Recover<DispatchObject>(Ok(Get(eng, "Errors"))), "Count"))));
+        DatabaseObject dbExclCompact = OpenDaoPath(exclCompactedPath, exclusive: false, readOnly: true, engine: eng);
+        DispatchObject ctExclCompact = Recover<DispatchObject>(Ok(Get(dbExclCompact, "TableDefs")));
+        Assert.Equal((short)6, Int16Value(Ok(Get(ctExclCompact, "Count"))));
+        DispatchObject ffExclCompact = Recover<DispatchObject>(Ok(Get(Item(ctExclCompact, "T"), "Fields")));
+        Assert.Equal((short)2, Int16Value(Ok(Get(ffExclCompact, "Count"))));
+        AssertFieldMeta(ffExclCompact, 0, "ID", 4, 17);
+        AssertFieldMeta(ffExclCompact, 1, "Name", 10, 2);
+        Ok(Method(dbExclCompact, "Close"));
 
         // Shared-session end-to-end replay: DAO-appended complex column reports Type == 18 BEFORE DROP,
         // keeps Count == 3 and Type == 18 AFTER unrefreshed SQL DROP COLUMN, and compacts cleanly to 2 fields.
