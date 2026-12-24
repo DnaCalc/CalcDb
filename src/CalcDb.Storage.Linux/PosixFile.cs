@@ -857,32 +857,33 @@ public sealed unsafe class PosixFile : IPositionedFile
             if (!IsValidUserLockRange(grant.Offset, grant.Length))
             {
                 error = LinuxErrno.Einval;
-                return false;
             }
-
-            var fl = new LinuxFlock
+            else
             {
-                Type = LinuxAbi.FUnlck,
-                Whence = LinuxAbi.SeekSet,
-                Start = (long)grant.Offset,
-                Length = (long)grant.Length,
-                Pid = 0,
-            };
-
-            while (true)
-            {
-                (int rc, int err) = InvokeFcntl(LinuxAbi.FOfdSetlk, ref fl);
-                if (rc == 0)
+                var fl = new LinuxFlock
                 {
-                    ok = true;
+                    Type = LinuxAbi.FUnlck,
+                    Whence = LinuxAbi.SeekSet,
+                    Start = (long)grant.Offset,
+                    Length = (long)grant.Length,
+                    Pid = 0,
+                };
+
+                while (true)
+                {
+                    (int rc, int err) = InvokeFcntl(LinuxAbi.FOfdSetlk, ref fl);
+                    if (rc == 0)
+                    {
+                        ok = true;
+                        break;
+                    }
+                    if (err == LinuxErrno.Eintr)
+                    {
+                        continue;
+                    }
+                    error = err;
                     break;
                 }
-                if (err == LinuxErrno.Eintr)
-                {
-                    continue;
-                }
-                error = err;
-                break;
             }
         }
         finally
@@ -945,7 +946,6 @@ public sealed unsafe class PosixFile : IPositionedFile
     /// <summary>Stop admitting new operations, wait for all outstanding calls to settle, then close the file descriptor idempotently.</summary>
     public void Dispose()
     {
-        bool shouldClose = false;
         lock (_admission)
         {
             _closing = true;
@@ -955,13 +955,15 @@ public sealed unsafe class PosixFile : IPositionedFile
             }
             if (!_closed)
             {
-                _closed = true;
-                shouldClose = true;
+                try
+                {
+                    _handle?.Dispose();
+                }
+                finally
+                {
+                    _closed = true;
+                }
             }
-        }
-        if (shouldClose)
-        {
-            _handle?.Dispose();
         }
     }
 

@@ -320,9 +320,11 @@ public sealed class PosixFileTests : IDisposable
         Assert.Equal(LinuxErrno.Einval, f.TryLock(100, ulong.MaxValue, exclusive: true).NativeError);
         Assert.Equal(0, fcntlCalls);
 
-        // Forged grant touching sentinel region is refused by Unlock before fcntl.
+        // Forged grant touching sentinel region is refused by Unlock before fcntl and reports EINVAL.
         var forged = new PosixLockReceipt(PosixLockOutcome.Granted, (ulong)PosixFile.SentinelBase, 1, Exclusive: true, NativeError: null);
+        Marshal.SetLastPInvokeError(0);
         Assert.False(f.Unlock(forged));
+        Assert.Equal(LinuxErrno.Einval, Marshal.GetLastPInvokeError());
         Assert.Equal(0, fcntlCalls);
 
         // Dispose drains an active transfer before completing and refuses subsequent calls with EBADF.
@@ -673,5 +675,114 @@ public sealed class PosixFileTests : IDisposable
         Assert.Equal(TransferStatus.Failed, afterClose.Status);
         Assert.Equal(LinuxErrno.Ebadf, afterClose.NativeError);
         Assert.Equal(0, f.OutstandingCount);
+    }
+
+    [Fact]
+    public void Portable_fcntl_and_fstat_hooks_cover_lock_retry_cancel_unlock_and_extent_errors()
+    {
+        using PosixFile f = PosixFile.CreateForTest("synthetic-locks-stat.bin", PosixAdmission.SharedReadWrite);
+
+        // 1. FstatForTest: valid extent, negative size, and fstat error.
+        f.FstatForTest = _ => (0, new LinuxStatInfo(1, 2, 12288), 0);
+        Assert.Equal(12288UL, f.GetExtent());
+
+        f.FstatForTest = _ => (0, new LinuxStatInfo(1, 2, -1), 0);
+        Assert.Throws<IOException>(() => f.GetExtent());
+
+        f.FstatForTest = _ => (-1, default, LinuxErrno.Eio);
+        Assert.Throws<IOException>(() => f.GetExtent());
+
+        // 2. Non-blocking TryLock: EINTR retry -> Granted, EAGAIN/EACCES -> Denied, EBADF -> Failed, Pid == 0 verified.
+        int calls = 0;
+        f.FcntlForTest = (int _, int cmd, ref LinuxFlock fl) =>
+        {
+            Assert.Equal(LinuxAbi.FOfdSetlk, cmd);
+            Assert.Equal(0, fl.Pid);
+            Assert.Equal(LinuxAbi.SeekSet, fl.Whence);
+            calls++;
+            return calls == 1 ? (-1, LinuxErrno.Eintr) : (0, 0);
+        };
+        PosixLockReceipt granted = f.TryLock(64, 16, exclusive: true, wait: false);
+        Assert.Equal(2, calls);
+        Assert.Equal(PosixLockOutcome.Granted, granted.Outcome);
+        Assert.Null(granted.NativeError);
+
+        f.FcntlForTest = (int _, int _, ref LinuxFlock _) => (-1, LinuxErrno.Eagain);
+        PosixLockReceipt deniedAgain = f.TryLock(64, 16, exclusive: true, wait: false);
+        Assert.Equal(PosixLockOutcome.Denied, deniedAgain.Outcome);
+        Assert.Equal(LinuxErrno.Eagain, deniedAgain.NativeError);
+
+        f.FcntlForTest = (int _, int _, ref LinuxFlock _) => (-1, LinuxErrno.Eacces);
+        PosixLockReceipt deniedAcces = f.TryLock(64, 16, exclusive: false, wait: false);
+        Assert.Equal(PosixLockOutcome.Denied, deniedAcces.Outcome);
+        Assert.Equal(LinuxErrno.Eacces, deniedAcces.NativeError);
+
+        f.FcntlForTest = (int _, int _, ref LinuxFlock _) => (-1, LinuxErrno.Ebadf);
+        PosixLockReceipt failed = f.TryLock(64, 16, exclusive: true, wait: false);
+        Assert.Equal(PosixLockOutcome.Failed, failed.Outcome);
+        Assert.Equal(LinuxErrno.Ebadf, failed.NativeError);
+
+        // 3. Uncancellable blocking TryLock uses F_OFD_SETLKW and retries EINTR.
+        int waitCalls = 0;
+        f.FcntlForTest = (int _, int cmd, ref LinuxFlock fl) =>
+        {
+            Assert.Equal(LinuxAbi.FOfdSetlkw, cmd);
+            Assert.Equal(0, fl.Pid);
+            waitCalls++;
+            return waitCalls == 1 ? (-1, LinuxErrno.Eintr) : (0, 0);
+        };
+        PosixLockReceipt waitedGrant = f.TryLock(128, 32, exclusive: true, wait: true);
+        Assert.Equal(2, waitCalls);
+        Assert.Equal(PosixLockOutcome.Granted, waitedGrant.Outcome);
+
+        // 4. Cancellable wait: cancels cleanly on EAGAIN and sets GrantedAfterCancellation when grant wins race.
+        using (var cancelOnContention = new CancellationTokenSource())
+        {
+            int contentionCalls = 0;
+            f.FcntlForTest = (int _, int cmd, ref LinuxFlock _) =>
+            {
+                Assert.Equal(LinuxAbi.FOfdSetlk, cmd);
+                if (++contentionCalls == 2)
+                {
+                    cancelOnContention.Cancel();
+                }
+                return (-1, LinuxErrno.Eagain);
+            };
+            PosixLockReceipt cancelled = f.TryLock(256, 8, exclusive: true, wait: true, cancelOnContention.Token);
+            Assert.Equal(PosixLockOutcome.Cancelled, cancelled.Outcome);
+            Assert.Equal(2, contentionCalls);
+        }
+
+        using (var grantWinsRace = new CancellationTokenSource())
+        {
+            f.FcntlForTest = (int _, int _, ref LinuxFlock _) =>
+            {
+                grantWinsRace.Cancel();
+                return (0, 0);
+            };
+            PosixLockReceipt raceGrant = f.TryLock(256, 8, exclusive: true, wait: true, grantWinsRace.Token);
+            Assert.Equal(PosixLockOutcome.Granted, raceGrant.Outcome);
+            Assert.True(raceGrant.GrantedAfterCancellation);
+        }
+
+        // 5. Unlock: EINTR retry succeeds, non-Granted throws InvalidOperationException, post-Dispose sets EBADF.
+        int unlockCalls = 0;
+        f.FcntlForTest = (int _, int cmd, ref LinuxFlock fl) =>
+        {
+            Assert.Equal(LinuxAbi.FOfdSetlk, cmd);
+            Assert.Equal(LinuxAbi.FUnlck, fl.Type);
+            Assert.Equal(0, fl.Pid);
+            unlockCalls++;
+            return unlockCalls == 1 ? (-1, LinuxErrno.Eintr) : (0, 0);
+        };
+        Assert.True(f.Unlock(granted));
+        Assert.Equal(2, unlockCalls);
+
+        Assert.Throws<InvalidOperationException>(() => f.Unlock(deniedAgain));
+
+        f.Dispose();
+        Marshal.SetLastPInvokeError(0);
+        Assert.False(f.Unlock(granted));
+        Assert.Equal(LinuxErrno.Ebadf, Marshal.GetLastPInvokeError());
     }
 }
