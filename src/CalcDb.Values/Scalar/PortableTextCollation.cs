@@ -179,16 +179,19 @@ public sealed class PortableTextCollation : TextCollation
                     break;
                 case '\u00A0':
                     // r-def-expr-sql/str-stored-instr-strcomp (#1841, Tx ID=18): Windows CompareStringW gives U+00A0
-                    // (NO-BREAK SPACE) primary weight 0x0704 > U+0020 (0x0702) and < punctuation/digits/letters,
-                    // whereas ICU with IgnoreCase maps U+00A0 onto U+0020. U+203F (UNDERTIE, non-compat) has a distinct
-                    // UCA primary weight strictly > U+0020 and strictly < ASCII punctuation/digits/letters.
-                    dst[pos++] = '\u203F';
+                    // (NO-BREAK SPACE) primary weight 0x0704 (> U+0020 0x0702 and < '_' 0x0744 / '!' 0x071C / letters),
+                    // whereas ICU with IgnoreCase maps U+00A0 onto U+0020. Emitting U+0020 + U+0301 (combining acute,
+                    // DUCET secondary 0024 < U+0300 grave 0026) keeps primary weight equal to space (< '_', '!', '0', 'a')
+                    // while sorting strictly > U+0020 and < U+200B with zero collision against any single BMP punctuation char.
+                    dst[pos++] = ' ';
+                    dst[pos++] = '\u0301';
                     break;
                 case '\u200B':
-                    // Windows CompareStringW gives U+200B (ZWSP) a non-ignorable weight (> ' ' and > U+00A0, < 'a'),
-                    // whereas ICU UCA treats it as ignorable (0 weight). U+2040 (CHARACTER TIE, non-compat) sorts
-                    // strictly after U+203F/space and strictly before ASCII punctuation/digits/letters.
-                    dst[pos++] = '\u2040';
+                    // Windows CompareStringW gives U+200B (ZWSP) a non-ignorable weight (> U+00A0, < 'a'),
+                    // whereas ICU UCA treats it as ignorable (0 weight). Emit U+0020 + U+0300 (combining grave,
+                    // DUCET secondary 0026 > U+0301 acute 0024), sorting > U+0020, > U+00A0, and < '_', '!', '0', 'a'.
+                    dst[pos++] = ' ';
+                    dst[pos++] = '\u0300';
                     break;
                 default:
                     if (c is >= '\uD800' and <= '\uD83F'
@@ -366,7 +369,9 @@ public sealed class PortableTextCollation : TextCollation
     }
 
     private static uint PrimaryOf(char c) =>
-        c <= 0xFF ? (Latin1Weights[c] >> 16) : (0x10000u + c);
+        c <= 0xFF
+            ? (Latin1Weights[c] >> 16)
+            : (c == '\u200B' ? 0x071Bu : (0x10000u + c));
 
     private static byte AccentOf(char c) =>
         c <= 0xFF ? (byte)((Latin1Weights[c] >> 8) & 0xFF) : (byte)2;

@@ -2582,6 +2582,11 @@ public sealed unsafe class StandInComparisonTests
             ("\uD834\uDD1E", "\uD834\uDD1E"),
             ("\u200B", ""),
             ("\u200B", " "),
+            ("\u200B", "a"),
+            ("\u00A0", "\u200B"),
+            ("\u00A0", "_"),
+            ("\u00A0", "\u203F"),
+            ("\u200B", "\u2040"),
             ("\u00AD", ""),
             ("\u00AD", "a"),
             ("\uFEFFbom", "bom"),
@@ -3061,6 +3066,8 @@ public sealed unsafe class StandInComparisonTests
             new("Bstr('2024-03-05 14:07:09')", VarType.Bstr, Text: "2024-03-05 14:07:09"),
             new("Bstr('')", VarType.Bstr, Text: ""),
             new("Bstr('not-a-date')", VarType.Bstr, Text: "not-a-date"),
+            new("Bstr(null)", VarType.Bstr, Text: null),
+            new("Date(1e10)", VarType.Date, BitConverter.DoubleToInt64Bits(1e10)),
         ];
         foreach (VariantSpec spec in dtInputs)
         {
@@ -3110,6 +3117,15 @@ public sealed unsafe class StandInComparisonTests
             (new("Bool(T)", VarType.Bool, 0xFFFF), "On/Off", 1, 1),
             (new("Null", VarType.Null), "Currency", 1, 1),
             (new("Null", VarType.Null), "Yes/No", 1, 1),
+            (new("Empty", VarType.Empty), "Currency", 1, 1),
+            (new("Empty", VarType.Empty), "Fixed", 1, 1),
+            (new("Empty", VarType.Empty), "0.00", 1, 1),
+            (new("Empty", VarType.Empty), "yyyy-mm-dd", 1, 1),
+            (new("Bstr('1e300')", VarType.Bstr, Text: "1e300"), "General Number", 1, 1),
+            (new("Bstr('1e-300')", VarType.Bstr, Text: "1e-300"), "General Number", 1, 1),
+            (new("Bstr('1e20')", VarType.Bstr, Text: "1e20"), "General Number", 1, 1),
+            (new("Date(1e10)", VarType.Date, BitConverter.DoubleToInt64Bits(1e10)), "", 1, 1),
+            (new("Date(1e10)", VarType.Date, BitConverter.DoubleToInt64Bits(1e10)), "General Date", 1, 1),
 
             // Named date/time formats
             (new("Date(2024-03-05 14:07:09)", VarType.Date, BitConverter.DoubleToInt64Bits(45356.0 + (14 * 3600 + 7 * 60 + 9) / 86400.0)), "General Date", 1, 1),
@@ -3135,6 +3151,19 @@ public sealed unsafe class StandInComparisonTests
             (new("I4(7)", VarType.I4, 7), "000", 1, 1),
             (new("I4(0)", VarType.I4, 0), "#", 1, 1),
             (new("R8(0.5)", VarType.R8, BitConverter.DoubleToInt64Bits(0.5)), "#.00", 1, 1),
+            (new("R8(12.5)", VarType.R8, BitConverter.DoubleToInt64Bits(12.5)), ".00", 1, 1),
+            (new("R8(0.5)", VarType.R8, BitConverter.DoubleToInt64Bits(0.5)), ".00", 1, 1),
+            (new("I4(1234)", VarType.I4, 1234), "00-00", 1, 1),
+            (new("I4(123456)", VarType.I4, 123456), "00-00", 1, 1),
+            (new("I4(5)", VarType.I4, 5), "0##", 1, 1),
+            (new("I4(5)", VarType.I4, 5), "0#0", 1, 1),
+            (new("I4(12345)", VarType.I4, 12345), "(000) 000-0000", 1, 1),
+            (new("I4(1234)", VarType.I4, 1234), ",0", 1, 1),
+            (new("I4(1234)", VarType.I4, 1234), "0 a, b", 1, 1),
+            (new("I4(10000000)", VarType.I4, 10000000), "t", 1, 1),
+            (new("I4(-1)", VarType.I4, unchecked((uint)-1)), "t;neg;zero;nil", 1, 1),
+            (new("R8(-1234.5)", VarType.R8, BitConverter.DoubleToInt64Bits(-1234.5)), "$0.00E+00", 1, 1),
+            (new("R8(1.2)", VarType.R8, BitConverter.DoubleToInt64Bits(1.2)), "#.##E+00", 1, 1),
             (new("R8(1234.5)", VarType.R8, BitConverter.DoubleToInt64Bits(1234.5)), "0", 1, 1),
             (new("R8(-1234.5)", VarType.R8, BitConverter.DoubleToInt64Bits(-1234.5)), "0", 1, 1),
             (new("R8(2.5)", VarType.R8, BitConverter.DoubleToInt64Bits(2.5)), "0", 1, 1),
@@ -3179,6 +3208,9 @@ public sealed unsafe class StandInComparisonTests
             (new("Date(2024-03-05 14:07:09)", VarType.Date, BitConverter.DoubleToInt64Bits(45356.0 + (14 * 3600 + 7 * 60 + 9) / 86400.0)), "h:nn a/p", 1, 1),
             (new("Date(2024-03-05 14:07:09)", VarType.Date, BitConverter.DoubleToInt64Bits(45356.0 + (14 * 3600 + 7 * 60 + 9) / 86400.0)), "hh:nn:ss ampm", 1, 1),
             (new("Date(2024-03-05 14:07:09)", VarType.Date, BitConverter.DoubleToInt64Bits(45356.0 + (14 * 3600 + 7 * 60 + 9) / 86400.0)), "q", 1, 1),
+            (new("Date(2024-03-05 14:07:09)", VarType.Date, BitConverter.DoubleToInt64Bits(45356.0 + (14 * 3600 + 7 * 60 + 9) / 86400.0)), "qq", 1, 1),
+            (new("Date(2024-03-05 14:07:09)", VarType.Date, BitConverter.DoubleToInt64Bits(45356.0 + (14 * 3600 + 7 * 60 + 9) / 86400.0)), "hhh", 1, 1),
+            (new("Date(2024-03-05 14:07:09)", VarType.Date, BitConverter.DoubleToInt64Bits(45356.0 + (14 * 3600 + 7 * 60 + 9) / 86400.0)), "yyy", 1, 1),
             (new("Date(2024-03-05 14:07:09)", VarType.Date, BitConverter.DoubleToInt64Bits(45356.0 + (14 * 3600 + 7 * 60 + 9) / 86400.0)), "y", 1, 1),
             (new("Date(2024-03-05 14:07:09)", VarType.Date, BitConverter.DoubleToInt64Bits(45356.0 + (14 * 3600 + 7 * 60 + 9) / 86400.0)), "w", 1, 1),
             (new("Date(2024-03-05 14:07:09)", VarType.Date, BitConverter.DoubleToInt64Bits(45356.0 + (14 * 3600 + 7 * 60 + 9) / 86400.0)), "ww", 1, 1),
@@ -3195,6 +3227,8 @@ public sealed unsafe class StandInComparisonTests
             // Custom text formats
             (new("Bstr('abc')", VarType.Bstr, Text: "abc"), ">", 1, 1),
             (new("Bstr('AbC')", VarType.Bstr, Text: "AbC"), "<", 1, 1),
+            (new("Bstr('\u017F\u03C2')", VarType.Bstr, Text: "\u017F\u03C2"), ">", 1, 1),
+            (new("Bstr('\u017F\u03C2')", VarType.Bstr, Text: "\u017F\u03C2"), "<", 1, 1),
             (new("Bstr('')", VarType.Bstr, Text: ""), ">", 1, 1),
             (new("Bstr('ab')", VarType.Bstr, Text: "ab"), "@@@@", 1, 1),
             (new("Bstr('ab')", VarType.Bstr, Text: "ab"), "!@@@@", 1, 1),
@@ -3258,9 +3292,91 @@ public sealed unsafe class StandInComparisonTests
             Assert.Equal(OleAut.NotAvailableOnPlatform, Stand.VarFormatNumber(&byRef, 2, -2, -2, -2, 0, &b));
             Assert.Equal(OleAut.NotAvailableOnPlatform, Stand.VarFormatDateTime(&byRef, 0, 0, &b));
             Assert.Equal(OleAut.NotAvailableOnPlatform, Stand.VarFormat(&byRef, null, 1, 1, 0, &b));
+
+            // Non-finite floats refuse honestly with NotAvailableOnPlatform (matching StandIns.ConvertToBstr).
+            NativeVariant vNan = D(double.NaN);
+            NativeVariant vInf = D(double.PositiveInfinity);
+            Assert.Equal(OleAut.NotAvailableOnPlatform, Stand.VarFormatNumber(&vNan, 2, -2, -2, -2, 0, &b));
+            Assert.Equal(OleAut.NotAvailableOnPlatform, Stand.VarFormat(&vInf, null, 1, 1, 0, &b));
+            fixed (char* pFixed = "Fixed")
+            {
+                Assert.Equal(OleAut.NotAvailableOnPlatform, Stand.VarFormat(&vNan, pFixed, 1, 1, 0, &b));
+                Assert.Equal(OleAut.NotAvailableOnPlatform, Stand.VarFormat(&vInf, pFixed, 1, 1, 0, &b));
+            }
+
+            // Odd-byte BSTR refuses honestly with NotAvailableOnPlatform.
+            byte oddByte = 0x41;
+            NativeVariant oddBstr = new() { Vt = (ushort)VarType.Bstr, Pointer = Stand.SysAllocStringByteLen(&oddByte, 1) };
+            try
+            {
+                Assert.Equal(OleAut.NotAvailableOnPlatform, Stand.VarFormatNumber(&oddBstr, 2, -2, -2, -2, 0, &b));
+                Assert.Equal(OleAut.NotAvailableOnPlatform, Stand.VarFormat(&oddBstr, null, 1, 1, 0, &b));
+            }
+            finally
+            {
+                _ = Stand.VariantClear(&oddBstr);
+            }
         }
 
         Assert.True(diffs.Count == 0, $"{diffs.Count} format stand-in diffs (compared={compared}, first 60):\n" + string.Join("\n", diffs.Take(60)));
         Assert.True(compared >= 1000, $"compared={compared}");
+    }
+
+    [WindowsFact]
+    public void Format_locale_tables_match_kernel32_GetLocaleInfoW_across_all_13_lcids()
+    {
+        OleAutTable real = Real();
+        uint[] lcids = [0x0409, 0x007F, 0x1C09, 0x0809, 0x0407, 0x040C, 0x0C0A, 0x0410, 0x0413, 0x0416, 0x0419, 0x041D, 0x041F];
+        char* buf = stackalloc char[128];
+        List<string> diffs = [];
+
+        string WinLocale(uint lcid, uint lctype)
+        {
+            int n = real.GetLocaleInfoW(lcid, lctype, buf, 128);
+            return n > 1 ? new string(buf, 0, n - 1) : string.Empty;
+        }
+
+        foreach (uint lcid in lcids)
+        {
+            Assert.True(StandIns.TryGetFormatLocale(lcid, out StandIns.FormatLocale loc), $"Missing FormatLocale for 0x{lcid:X4}");
+            void Check(string field, string winVal, string standVal)
+            {
+                if (winVal != standVal)
+                {
+                    diffs.Add($"0x{lcid:X4} {field}: win='{winVal}' (hex={Convert.ToHexString(MemoryMarshal.AsBytes(winVal.AsSpan()))}) | stand='{standVal}' (hex={Convert.ToHexString(MemoryMarshal.AsBytes(standVal.AsSpan()))})");
+                }
+            }
+
+            // LOCALE_SMONDECIMALSEP=0x16, LOCALE_SMONTHOUSANDSEP=0x17, LOCALE_IDIGITS=0x11, LOCALE_ICURRDIGITS=0x19,
+            // LOCALE_ILZERO=0x12, LOCALE_INEGNUMBER=0x1010, LOCALE_ICURRENCY=0x1B, LOCALE_INEGCURR=0x1C,
+            // LOCALE_SDATE=0x1D, LOCALE_STIME=0x1E, LOCALE_SLONGDATE=0x20
+            Check("MonDecimalSep", WinLocale(lcid, 0x0016), loc.MonDecimalSep.ToString());
+            Check("MonGroupSep", WinLocale(lcid, 0x0017), loc.MonGroupSep.ToString());
+            Check("NumDigits", WinLocale(lcid, 0x0011), loc.NumDigits.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            Check("MonDigits", WinLocale(lcid, 0x0019), loc.MonDigits.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            Check("LeadingZero", WinLocale(lcid, 0x0012), loc.LeadingZero ? "1" : "0");
+            Check("NegNumberFormat", WinLocale(lcid, 0x1010), loc.NegNumberFormat.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            Check("PosCurrencyFormat", WinLocale(lcid, 0x001B), loc.PosCurrencyFormat.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            Check("NegCurrencyFormat", WinLocale(lcid, 0x001C), loc.NegCurrencyFormat.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            Check("DateSep", WinLocale(lcid, 0x001D), loc.DateSep.ToString());
+            Check("TimeSep", WinLocale(lcid, 0x001E), loc.TimeSep.ToString());
+            Check("LongDatePattern", WinLocale(lcid, 0x0020), loc.LongDatePattern);
+
+            // LOCALE_SDAYNAME1..7 (0x2A..0x30: Mon..Sun) and LOCALE_SABBREVDAYNAME1..7 (0x31..0x37: Mon..Sun)
+            for (int d = 0; d < 7; d++)
+            {
+                uint winIdx = (uint)(d == 0 ? 6 : d - 1); // our arrays are 0=Sun..6=Sat; Windows SDAYNAME1=Mon..7=Sun
+                Check($"FullWeekday[{d}]", WinLocale(lcid, 0x002A + winIdx), loc.FullWeekdays[d]);
+                Check($"AbbrevWeekday[{d}]", WinLocale(lcid, 0x0031 + winIdx), loc.AbbrevWeekdays[d]);
+            }
+            // LOCALE_SMONTHNAME1..12 (0x38..0x43) and LOCALE_SABBREVMONTHNAME1..12 (0x44..0x4F)
+            for (int m = 0; m < 12; m++)
+            {
+                Check($"FullMonth[{m}]", WinLocale(lcid, 0x0038 + (uint)m), loc.FullMonths[m]);
+                Check($"AbbrevMonth[{m}]", WinLocale(lcid, 0x0044 + (uint)m), loc.AbbrevMonths[m]);
+            }
+        }
+
+        Assert.True(diffs.Count == 0, $"{diffs.Count} FormatLocale vs Windows 11 GetLocaleInfoW diffs:\n" + string.Join("\n", diffs));
     }
 }

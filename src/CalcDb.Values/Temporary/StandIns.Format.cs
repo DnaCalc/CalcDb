@@ -21,7 +21,7 @@ internal static unsafe partial class StandIns
         Percent,
     }
 
-    private readonly record struct FormatLocale(
+    internal readonly record struct FormatLocale(
         LocaleProfile Profile,
         char MonDecimalSep,
         char MonGroupSep,
@@ -49,6 +49,8 @@ internal static unsafe partial class StandIns
         ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
     private static readonly string[] EnAbbrevMonths =
         ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    private static readonly string[] EnZaAbbrevMonths =
+        ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sept", "Oct", "Nov", "Dec"];
 
     private static readonly string[] DeFullWeekdays =
         ["Sonntag", "Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag"];
@@ -71,11 +73,11 @@ internal static unsafe partial class StandIns
     private static readonly string[] EsFullWeekdays =
         ["domingo", "lunes", "martes", "mi\u00E9rcoles", "jueves", "viernes", "s\u00E1bado"];
     private static readonly string[] EsAbbrevWeekdays =
-        ["dom.", "lun.", "mar.", "mi\u00E9.", "jue.", "vie.", "s\u00E1b."];
+        ["do.", "lu.", "ma.", "mi.", "ju.", "vi.", "s\u00E1."];
     private static readonly string[] EsFullMonths =
         ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"];
     private static readonly string[] EsAbbrevMonths =
-        ["ene.", "feb.", "mar.", "abr.", "may.", "jun.", "jul.", "ago.", "sept.", "oct.", "nov.", "dic."];
+        ["ene.", "feb.", "mar.", "abr.", "may.", "jun.", "jul.", "ago.", "sep.", "oct.", "nov.", "dic."];
 
     private static readonly string[] ItFullWeekdays =
         ["domenica", "luned\u00EC", "marted\u00EC", "mercoled\u00EC", "gioved\u00EC", "venerd\u00EC", "sabato"];
@@ -131,7 +133,7 @@ internal static unsafe partial class StandIns
     private static readonly string[] TrAbbrevMonths =
         ["Oca", "\u015Eub", "Mar", "Nis", "May", "Haz", "Tem", "A\u011Fu", "Eyl", "Eki", "Kas", "Ara"];
 
-    private static bool TryGetFormatLocale(uint lcid, out FormatLocale loc)
+    internal static bool TryGetFormatLocale(uint lcid, out FormatLocale loc)
     {
         if (!TryGetLocaleProfile(lcid, out LocaleProfile profile))
         {
@@ -142,29 +144,29 @@ internal static unsafe partial class StandIns
         {
             0x0409 => new FormatLocale(profile, '.', ',', 2, 2, true, true, 1, 0, 0, '/', ':', "dddd, MMMM d, yyyy",
                 EnFullWeekdays, EnAbbrevWeekdays, EnFullMonths, EnAbbrevMonths),
-            0x007F => new FormatLocale(profile, '.', ',', 2, 2, true, true, 1, 0, 1, '/', ':', "dddd, dd MMMM yyyy",
+            0x007F => new FormatLocale(profile, '.', ',', 2, 2, true, true, 1, 0, 0, '/', ':', "dddd, dd MMMM yyyy",
                 EnFullWeekdays, EnAbbrevWeekdays, EnFullMonths, EnAbbrevMonths),
             0x1C09 => new FormatLocale(profile, '.', '\u00A0', 2, 2, true, true, 1, 0, 1, '/', ':', "d MMMM yyyy",
-                EnFullWeekdays, EnAbbrevWeekdays, EnFullMonths, EnAbbrevMonths),
+                EnFullWeekdays, EnAbbrevWeekdays, EnFullMonths, EnZaAbbrevMonths),
             0x0809 => new FormatLocale(profile, '.', ',', 2, 2, true, true, 1, 0, 1, '/', ':', "dd MMMM yyyy",
                 EnFullWeekdays, EnAbbrevWeekdays, EnFullMonths, EnAbbrevMonths),
             0x0407 => new FormatLocale(profile, ',', '.', 2, 2, true, true, 1, 3, 8, '.', ':', "dddd, d. MMMM yyyy",
                 DeFullWeekdays, DeAbbrevWeekdays, DeFullMonths, DeAbbrevMonths),
             0x040C => new FormatLocale(profile, ',', '\u202F', 2, 2, true, true, 1, 3, 8, '/', ':', "dddd d MMMM yyyy",
                 FrFullWeekdays, FrAbbrevWeekdays, FrFullMonths, FrAbbrevMonths),
-            0x0C0A => new FormatLocale(profile, ',', '.', 2, 2, true, true, 1, 3, 8, '/', ':', "dddd, d 'de' MMMM 'de' yyyy",
+            0x0C0A => new FormatLocale(profile, ',', '.', 2, 2, true, true, 1, 3, 8, '/', ':', "dddd, d' de 'MMMM' de 'yyyy",
                 EsFullWeekdays, EsAbbrevWeekdays, EsFullMonths, EsAbbrevMonths),
             0x0410 => new FormatLocale(profile, ',', '.', 2, 2, true, true, 1, 3, 8, '/', ':', "dddd d MMMM yyyy",
                 ItFullWeekdays, ItAbbrevWeekdays, ItFullMonths, ItAbbrevMonths),
             0x0413 => new FormatLocale(profile, ',', '.', 2, 2, true, true, 1, 2, 12, '-', ':', "dddd d MMMM yyyy",
                 NlFullWeekdays, NlAbbrevWeekdays, NlFullMonths, NlAbbrevMonths),
-            0x0416 => new FormatLocale(profile, ',', '.', 2, 2, true, true, 1, 2, 9, '/', ':', "dddd, d 'de' MMMM 'de' yyyy",
+            0x0416 => new FormatLocale(profile, ',', '.', 2, 2, true, true, 1, 2, 9, '/', ':', "dddd, d' de 'MMMM' de 'yyyy",
                 PtFullWeekdays, PtAbbrevWeekdays, PtFullMonths, PtAbbrevMonths),
             0x0419 => new FormatLocale(profile, ',', '\u00A0', 2, 2, true, true, 1, 3, 8, '.', ':', "d MMMM yyyy '\u0433.'",
                 RuFullWeekdays, RuAbbrevWeekdays, RuFullMonths, RuAbbrevMonths),
             0x041D => new FormatLocale(profile, ',', '\u00A0', 2, 2, true, true, 1, 3, 8, '-', ':', "'den 'd MMMM yyyy",
                 SvFullWeekdays, SvAbbrevWeekdays, SvFullMonths, SvAbbrevMonths),
-            0x041F => new FormatLocale(profile, ',', '.', 2, 2, true, true, 1, 3, 8, '.', ':', "d MMMM yyyy dddd",
+            0x041F => new FormatLocale(profile, ',', '.', 2, 2, true, true, 1, 0, 1, '.', ':', "d MMMM yyyy dddd",
                 TrFullWeekdays, TrAbbrevWeekdays, TrFullMonths, TrAbbrevMonths),
             _ => default,
         };
@@ -363,11 +365,17 @@ internal static unsafe partial class StandIns
         {
             return OleAut.NotAvailableOnPlatform;
         }
-        // oleaut32 VarFormatDateTime returns S_OK with null BSTR for VT_NULL (while VT_EMPTY formats OA date 0.0).
-        if ((VarType)input->Vt == VarType.Null)
+        // oleaut32 VarFormatDateTime returns S_OK with null BSTR for VT_NULL, and E_INVALIDARG for null VT_BSTR pointer
+        // (while VT_EMPTY formats OA date 0.0).
+        VarType rawVt = (VarType)input->Vt;
+        if (rawVt == VarType.Null)
         {
             *bstr = 0;
             return OleAut.S_OK;
+        }
+        if (rawVt == VarType.Bstr && input->Pointer == 0)
+        {
+            return OleAut.E_INVALIDARG;
         }
         int hr = TryConvertVariantToDateForFormat(input, loc.Profile, out double oaDate);
         if (hr != OleAut.S_OK)
@@ -595,7 +603,7 @@ internal static unsafe partial class StandIns
             case VarType.R4:
                 {
                     float f = *(float*)&input->Int64;
-                    if (!float.IsFinite(f)) return OleAut.DISP_E_OVERFLOW;
+                    if (!float.IsFinite(f)) return OleAut.NotAvailableOnPlatform;
                     num = DecimalDigits.FromDouble(f, 7);
                     return OleAut.S_OK;
                 }
@@ -603,7 +611,7 @@ internal static unsafe partial class StandIns
             case VarType.Date:
                 {
                     double d = input->Double;
-                    if (!double.IsFinite(d)) return OleAut.DISP_E_OVERFLOW;
+                    if (!double.IsFinite(d)) return OleAut.NotAvailableOnPlatform;
                     num = DecimalDigits.FromDouble(d, 15);
                     return OleAut.S_OK;
                 }
@@ -647,6 +655,14 @@ internal static unsafe partial class StandIns
             int decHr = ParseInvariantDecimal(norm, out DecimalValue dv);
             if (decHr == OleAut.S_OK)
             {
+                // If Decimal underflowed a tiny non-zero scientific literal like "1e-300" to 0, preserve Double magnitude.
+                if (dv.High32 == 0 && dv.Low64 == 0
+                    && double.TryParse(norm, NumberStyles.Float, CultureInfo.InvariantCulture, out double tiny)
+                    && tiny != 0.0 && double.IsFinite(tiny))
+                {
+                    num = DecimalDigits.FromDouble(tiny, 15);
+                    return OleAut.S_OK;
+                }
                 num = DecimalDigits.FromDecimalValue(dv);
                 return OleAut.S_OK;
             }
@@ -903,6 +919,12 @@ internal static unsafe partial class StandIns
         {
             return OleAut.DISP_E_TYPEMISMATCH;
         }
+        if (vt == VarType.Date)
+        {
+            // oleaut32 passes VT_DATE directly to VarUdateFromDate (which returns E_INVALIDARG out-of-range, not DISP_E_OVERFLOW).
+            oaDate = input->Double;
+            return OleAut.S_OK;
+        }
         if (vt == VarType.Decimal && !IsValidDecimal(input))
         {
             return OleAut.E_INVALIDARG;
@@ -1133,10 +1155,16 @@ internal static unsafe partial class StandIns
         if (fmt.Equals("General Number", StringComparison.OrdinalIgnoreCase))
         {
             if (vt is VarType.Null or VarType.Empty) return true;
-            if (TryValidateAndExtractNumber(input, loc.Profile, out DecimalDigits num) != OleAut.S_OK)
+            int numHr = TryValidateAndExtractNumber(input, loc.Profile, out DecimalDigits num);
+            if (numHr != OleAut.S_OK)
             {
-                hr = FormatGeneralVariant(input, vt, in loc, out string g);
-                result = g.Length == 0 && vt == VarType.Bstr ? null : g;
+                if (vt == VarType.Bstr)
+                {
+                    hr = FormatGeneralVariant(input, vt, in loc, out string g);
+                    result = g.Length == 0 ? null : g;
+                    return true;
+                }
+                hr = numHr;
                 return true;
             }
             if (vt == VarType.Bool)
@@ -1161,10 +1189,16 @@ internal static unsafe partial class StandIns
         if (fmt.Equals("Currency", StringComparison.OrdinalIgnoreCase))
         {
             if (vt is VarType.Null or VarType.Empty) return true;
-            if (TryValidateAndExtractNumber(input, loc.Profile, out DecimalDigits num) != OleAut.S_OK)
+            int numHr = TryValidateAndExtractNumber(input, loc.Profile, out DecimalDigits num);
+            if (numHr != OleAut.S_OK)
             {
-                hr = FormatGeneralVariant(input, vt, in loc, out string g);
-                result = g.Length == 0 && vt == VarType.Bstr ? null : g;
+                if (vt == VarType.Bstr)
+                {
+                    hr = FormatGeneralVariant(input, vt, in loc, out string g);
+                    result = g.Length == 0 ? null : g;
+                    return true;
+                }
+                hr = numHr;
                 return true;
             }
             result = FormatNumericWithOptions(num, NumFormatKind.Currency, -1, -2, -2, -2, in loc);
@@ -1173,10 +1207,16 @@ internal static unsafe partial class StandIns
         if (fmt.Equals("Fixed", StringComparison.OrdinalIgnoreCase))
         {
             if (vt is VarType.Null or VarType.Empty) return true;
-            if (TryValidateAndExtractNumber(input, loc.Profile, out DecimalDigits num) != OleAut.S_OK)
+            int numHr = TryValidateAndExtractNumber(input, loc.Profile, out DecimalDigits num);
+            if (numHr != OleAut.S_OK)
             {
-                hr = FormatGeneralVariant(input, vt, in loc, out string g);
-                result = g.Length == 0 && vt == VarType.Bstr ? null : g;
+                if (vt == VarType.Bstr)
+                {
+                    hr = FormatGeneralVariant(input, vt, in loc, out string g);
+                    result = g.Length == 0 ? null : g;
+                    return true;
+                }
+                hr = numHr;
                 return true;
             }
             result = FormatNumericWithOptions(num, NumFormatKind.Number, 2, -1, 0, 0, in loc);
@@ -1185,10 +1225,16 @@ internal static unsafe partial class StandIns
         if (fmt.Equals("Standard", StringComparison.OrdinalIgnoreCase))
         {
             if (vt is VarType.Null or VarType.Empty) return true;
-            if (TryValidateAndExtractNumber(input, loc.Profile, out DecimalDigits num) != OleAut.S_OK)
+            int numHr = TryValidateAndExtractNumber(input, loc.Profile, out DecimalDigits num);
+            if (numHr != OleAut.S_OK)
             {
-                hr = FormatGeneralVariant(input, vt, in loc, out string g);
-                result = g.Length == 0 && vt == VarType.Bstr ? null : g;
+                if (vt == VarType.Bstr)
+                {
+                    hr = FormatGeneralVariant(input, vt, in loc, out string g);
+                    result = g.Length == 0 ? null : g;
+                    return true;
+                }
+                hr = numHr;
                 return true;
             }
             result = FormatNumericWithOptions(num, NumFormatKind.Number, 2, -1, 0, -1, in loc);
@@ -1197,10 +1243,16 @@ internal static unsafe partial class StandIns
         if (fmt.Equals("Percent", StringComparison.OrdinalIgnoreCase))
         {
             if (vt is VarType.Null or VarType.Empty) return true;
-            if (TryValidateAndExtractNumber(input, loc.Profile, out DecimalDigits num) != OleAut.S_OK)
+            int numHr = TryValidateAndExtractNumber(input, loc.Profile, out DecimalDigits num);
+            if (numHr != OleAut.S_OK)
             {
-                hr = FormatGeneralVariant(input, vt, in loc, out string g);
-                result = g.Length == 0 && vt == VarType.Bstr ? null : g;
+                if (vt == VarType.Bstr)
+                {
+                    hr = FormatGeneralVariant(input, vt, in loc, out string g);
+                    result = g.Length == 0 ? null : g;
+                    return true;
+                }
+                hr = numHr;
                 return true;
             }
             result = FormatNumericWithOptions(num, NumFormatKind.Percent, 2, -1, 0, 0, in loc);
@@ -1209,13 +1261,19 @@ internal static unsafe partial class StandIns
         if (fmt.Equals("Scientific", StringComparison.OrdinalIgnoreCase))
         {
             if (vt is VarType.Null or VarType.Empty) return true;
-            if (TryValidateAndExtractNumber(input, loc.Profile, out DecimalDigits num) != OleAut.S_OK)
+            int numHr = TryValidateAndExtractNumber(input, loc.Profile, out DecimalDigits num);
+            if (numHr != OleAut.S_OK)
             {
-                hr = FormatGeneralVariant(input, vt, in loc, out string g);
-                result = g.Length == 0 && vt == VarType.Bstr ? null : g;
+                if (vt == VarType.Bstr)
+                {
+                    hr = FormatGeneralVariant(input, vt, in loc, out string g);
+                    result = g.Length == 0 ? null : g;
+                    return true;
+                }
+                hr = numHr;
                 return true;
             }
-            result = FormatScientific(num, intDigits: 1, fracDigits: 2, expChar: 'E', expShowPlus: true, expMinDigits: 2, loc.Profile.DecimalSep);
+            result = FormatScientific(num, intDigits: 1, fracDigits: 2, minFracDigits: 2, expChar: 'E', expShowPlus: true, expMinDigits: 2, loc.Profile.DecimalSep);
             return true;
         }
         if (fmt.Equals("Yes/No", StringComparison.OrdinalIgnoreCase)
@@ -1223,10 +1281,16 @@ internal static unsafe partial class StandIns
             || fmt.Equals("On/Off", StringComparison.OrdinalIgnoreCase))
         {
             if (vt is VarType.Null or VarType.Empty) return true;
-            if (TryValidateAndExtractNumber(input, loc.Profile, out DecimalDigits num) != OleAut.S_OK)
+            int numHr = TryValidateAndExtractNumber(input, loc.Profile, out DecimalDigits num);
+            if (numHr != OleAut.S_OK)
             {
-                hr = FormatGeneralVariant(input, vt, in loc, out string g);
-                result = g.Length == 0 && vt == VarType.Bstr ? null : g;
+                if (vt == VarType.Bstr)
+                {
+                    hr = FormatGeneralVariant(input, vt, in loc, out string g);
+                    result = g.Length == 0 ? null : g;
+                    return true;
+                }
+                hr = numHr;
                 return true;
             }
             bool truth = !num.IsZero;
@@ -1294,9 +1358,18 @@ internal static unsafe partial class StandIns
     private static string FormatGeneralNumberDigits(in DecimalDigits num, char decSep)
     {
         if (num.IsZero) return "0";
+        int exp = num.Exponent - 1;
+        int len = num.Digits.Length;
+        // oleaut32 VarFormat("General Number") emits fixed-point within Decimal range (up to 28 digits)
+        // and scientific notation for out-of-Decimal-range magnitudes like "1e300" / "1e-300".
+        bool useFixed = (exp >= 0 && exp < 28) || (exp < 0 && (-exp - 1 + len) <= 28);
+        if (!useFixed)
+        {
+            int fracDigits = Math.Max(0, Math.Min(len - 1, 14));
+            return FormatScientific(num, intDigits: 1, fracDigits: fracDigits, minFracDigits: 0, expChar: 'E', expShowPlus: true, expMinDigits: 2, decSep);
+        }
         var sb = new StringBuilder(32);
         if (num.Negative) sb.Append('-');
-        int len = num.Digits.Length;
         if (num.Exponent >= len)
         {
             sb.Append(num.Digits);
@@ -1410,8 +1483,20 @@ internal static unsafe partial class StandIns
                     case 'S':
                     case 'c':
                     case 'C':
+                        hasDate = true;
+                        break;
                     case 't':
                     case 'T':
+                        if (i + 4 < sec.Length
+                            && sec[i + 1] is 't' or 'T'
+                            && sec[i + 2] is 't' or 'T'
+                            && sec[i + 3] is 't' or 'T'
+                            && sec[i + 4] is 't' or 'T')
+                        {
+                            hasDate = true;
+                            i += 4;
+                        }
+                        break;
                     case '/':
                     case ':':
                         hasDate = true;
@@ -1497,8 +1582,8 @@ internal static unsafe partial class StandIns
             }
         }
 
-        if (toLower && !toUpper) text = text.ToLowerInvariant();
-        else if (toUpper && !toLower) text = text.ToUpperInvariant();
+        if (toLower && !toUpper) text = MapCaseWinNls(text, upper: false);
+        else if (toUpper && !toLower) text = MapCaseWinNls(text, upper: true);
 
         if (placeholders == 0)
         {
@@ -1690,13 +1775,16 @@ internal static unsafe partial class StandIns
         bool expShowPlus = false;
         int intPlaceholders = 0;
         int fracPlaceholders = 0;
+        int minFracDigits = 0;
         int expMinDigits = 0;
         int percentCount = 0;
         bool hasGrouping = false;
         int scalingCommas = 0;
         bool anyDigitPlaceholder = false;
-
+        int firstIntPlaceholderPos = -1;
         int lastIntPlaceholderPos = -1;
+        int firstIntZeroIndex = -1; // 0-based index among integer placeholders of leftmost '0'
+
         bool inQ = false;
         for (int i = 0; i < sec.Length; i++)
         {
@@ -1729,12 +1817,15 @@ internal static unsafe partial class StandIns
                 anyDigitPlaceholder = true;
                 if (dotIndex < 0)
                 {
+                    if (firstIntPlaceholderPos < 0) firstIntPlaceholderPos = i;
+                    if (c == '0' && firstIntZeroIndex < 0) firstIntZeroIndex = intPlaceholders;
                     intPlaceholders++;
                     lastIntPlaceholderPos = i;
                 }
                 else
                 {
                     fracPlaceholders++;
+                    if (c == '0') minFracDigits = fracPlaceholders;
                 }
                 continue;
             }
@@ -1751,31 +1842,22 @@ internal static unsafe partial class StandIns
             return ExtractLiteralText(sec);
         }
 
-        // Count grouping vs scaling commas (commas immediately after the last integer placeholder scale by 1000;
-        // commas between integer placeholders enable thousands grouping).
+        // Identify grouping commas (between first and last integer placeholder) and scaling commas
+        // (any unquoted comma after lastIntPlaceholderPos up to '.' / 'E' / end, matching oleaut32).
         int endIntScan = dotIndex >= 0 ? dotIndex : (expIndex >= 0 ? expIndex : sec.Length);
-        inQ = false;
-        bool seenIntDigit = false;
-        for (int i = 0; i < endIntScan; i++)
+        if (lastIntPlaceholderPos >= 0)
         {
-            char c = sec[i];
-            if (c == '\\' && !inQ && i + 1 < sec.Length) { i++; continue; }
-            if (c == '"') { inQ = !inQ; continue; }
-            if (inQ) continue;
-            if (c is '0' or '#')
+            inQ = false;
+            for (int i = firstIntPlaceholderPos + 1; i < endIntScan; i++)
             {
-                seenIntDigit = true;
-            }
-            else if (c == ',')
-            {
-                if (seenIntDigit && i < lastIntPlaceholderPos)
+                char c = sec[i];
+                if (c == '\\' && !inQ && i + 1 < endIntScan) { i++; continue; }
+                if (c == '"') { inQ = !inQ; continue; }
+                if (inQ) continue;
+                if (c == ',')
                 {
-                    hasGrouping = true;
-                }
-                else if (i > lastIntPlaceholderPos && lastIntPlaceholderPos >= 0)
-                {
-                    // Trailing comma after last integer placeholder before '.' or end: check contiguous commas.
-                    scalingCommas++;
+                    if (i < lastIntPlaceholderPos) hasGrouping = true;
+                    else if (i > lastIntPlaceholderPos) scalingCommas++;
                 }
             }
         }
@@ -1789,72 +1871,34 @@ internal static unsafe partial class StandIns
 
         if (expIndex >= 0)
         {
-            return FormatCustomScientific(num, sec, autoMinus, intPlaceholders, fracPlaceholders, expIndex, expChar, expShowPlus, expMinDigits, in loc);
+            return FormatCustomScientific(num, sec, autoMinus, intPlaceholders, fracPlaceholders, minFracDigits, expIndex, expChar, expShowPlus, expMinDigits, in loc);
         }
 
         RoundFixed(in num, fracPlaceholders, out bool isNeg, out string intPart, out string fracPart);
         bool emitMinus = autoMinus && isNeg;
 
-        // If intPart == "0" and integer section has no '0' placeholders, suppress the '0' unless value is 0 and no frac digits emitted.
-        bool intHasZero = false;
-        inQ = false;
-        for (int i = 0; i < endIntScan; i++)
-        {
-            char c = sec[i];
-            if (c == '\\' && !inQ && i + 1 < sec.Length) { i++; continue; }
-            if (c == '"') { inQ = !inQ; continue; }
-            if (!inQ && c == '0') { intHasZero = true; break; }
-        }
-        string effInt = (intPart == "0" && !intHasZero) ? string.Empty : intPart;
+        // Required minimum integer digits = from leftmost '0' through the rightmost integer placeholder
+        // (e.g. "0##" -> 3, "#0#" -> 2, "###" -> 0).
+        int intMinZeros = firstIntZeroIndex >= 0 ? (intPlaceholders - firstIntZeroIndex) : 0;
+        string effInt = (intPart == "0" && intMinZeros == 0) ? string.Empty : intPart;
 
-        // Trim trailing zeros in fracPart that correspond to '#' placeholders.
-        int minFracDigits = 0;
-        if (dotIndex >= 0)
-        {
-            int fracIdx = 0;
-            inQ = false;
-            for (int i = dotIndex + 1; i < sec.Length; i++)
-            {
-                char c = sec[i];
-                if (c == '\\' && !inQ && i + 1 < sec.Length) { i++; continue; }
-                if (c == '"') { inQ = !inQ; continue; }
-                if (inQ) continue;
-                if (c is '0' or '#')
-                {
-                    fracIdx++;
-                    if (c == '0') minFracDigits = fracIdx;
-                }
-            }
-        }
         int effFracLen = fracPart.Length;
         while (effFracLen > minFracDigits && fracPart[effFracLen - 1] == '0') effFracLen--;
         string effFrac = fracPart[..effFracLen];
 
-        // Pad effInt on left if fewer digits than integer '0' placeholders? Handled directly while walking integer template.
-        // Build formatted output.
-        var sb = new StringBuilder(sec.Length + effInt.Length + effFrac.Length + 4);
-        if (emitMinus) sb.Append('-');
-
-        // Prepare integer digits with grouping if enabled.
-        int intMinZeros = 0;
-        inQ = false;
-        for (int i = 0; i < endIntScan; i++)
-        {
-            char c = sec[i];
-            if (c == '\\' && !inQ && i + 1 < sec.Length) { i++; continue; }
-            if (c == '"') { inQ = !inQ; continue; }
-            if (!inQ && c == '0') intMinZeros++;
-        }
         string paddedInt = effInt.Length < intMinZeros
             ? new string('0', intMinZeros - effInt.Length) + effInt
             : effInt;
-        if (hasGrouping && paddedInt.Length > 3)
-        {
-            paddedInt = ApplyGrouping(paddedInt, loc.Profile.GroupSep);
-        }
 
-        // Walk the format section emitting literals, integer digits (all at first int placeholder if simple, or aligned), decimal sep, and frac digits.
-        bool emittedInt = false;
+        var sb = new StringBuilder(sec.Length + paddedInt.Length + effFrac.Length + 8);
+        if (emitMinus) sb.Append('-');
+
+        // Emit integer part aligned right-to-left across integer placeholders (preserving interleaved literals like "00-00"
+        // and prepending overflow digits at the first placeholder; for fraction-only patterns like ".00" with 0 integer
+        // placeholders, emit paddedInt immediately before dotIndex).
+        int intSkip = intPlaceholders - paddedInt.Length; // >0 means leading '#' placeholders stay empty; <0 means overflow
+        int pIdx = 0;
+        int dPos = 0;
         int fi = 0;
         inQ = false;
         for (int i = 0; i < sec.Length; i++)
@@ -1879,15 +1923,23 @@ internal static unsafe partial class StandIns
             {
                 if (c is '0' or '#')
                 {
-                    if (!emittedInt)
+                    if (intSkip < 0 && pIdx == 0)
                     {
-                        sb.Append(paddedInt);
-                        emittedInt = true;
+                        int overflowTake = (-intSkip) + 1;
+                        for (int t = 0; t < overflowTake; t++)
+                        {
+                            AppendDigitWithGrouping(sb, paddedInt, dPos++, hasGrouping, loc.Profile.GroupSep);
+                        }
                     }
+                    else if (pIdx >= intSkip && dPos < paddedInt.Length)
+                    {
+                        AppendDigitWithGrouping(sb, paddedInt, dPos++, hasGrouping, loc.Profile.GroupSep);
+                    }
+                    pIdx++;
                 }
-                else if (c == ',')
+                else if (c == ',' && firstIntPlaceholderPos >= 0 && i > firstIntPlaceholderPos)
                 {
-                    // Handled via grouping / scaling.
+                    // Grouping or scaling comma after first integer placeholder: consumed, not emitted literally.
                 }
                 else
                 {
@@ -1896,6 +1948,10 @@ internal static unsafe partial class StandIns
             }
             else if (i == dotIndex)
             {
+                if (intPlaceholders == 0 && paddedInt.Length > 0)
+                {
+                    sb.Append(hasGrouping && paddedInt.Length > 3 ? ApplyGrouping(paddedInt, loc.Profile.GroupSep) : paddedInt);
+                }
                 if (effFrac.Length > 0)
                 {
                     sb.Append(loc.Profile.DecimalSep);
@@ -1925,18 +1981,20 @@ internal static unsafe partial class StandIns
         bool autoMinus,
         int intPlaceholders,
         int fracPlaceholders,
+        int minFracDigits,
         int expIndex,
         char expChar,
         bool expShowPlus,
         int expMinDigits,
         in FormatLocale loc)
     {
-        string core = FormatScientific(num, Math.Max(1, intPlaceholders), fracPlaceholders, expChar, expShowPlus, Math.Max(1, expMinDigits), loc.Profile.DecimalSep);
-        if (!autoMinus && core.StartsWith('-'))
+        string core = FormatScientific(num, Math.Max(1, intPlaceholders), fracPlaceholders, minFracDigits, expChar, expShowPlus, Math.Max(1, expMinDigits), loc.Profile.DecimalSep);
+        bool hasMinus = core.StartsWith('-');
+        if (hasMinus)
         {
             core = core[1..];
         }
-        // Preserve any prefix/suffix literals around the numeric/exponent span.
+        // Preserve any prefix/suffix literals around the numeric/exponent span, hoisting '-' before prefix when autoMinus.
         int firstToken = -1, lastToken = -1;
         bool inQ = false;
         for (int i = 0; i < sec.Length; i++)
@@ -1951,16 +2009,17 @@ internal static unsafe partial class StandIns
                 lastToken = i;
             }
         }
-        if (firstToken <= 0 && lastToken == sec.Length - 1) return core;
+        string sign = (autoMinus && hasMinus) ? "-" : string.Empty;
         string prefix = firstToken > 0 ? ExtractLiteralText(sec[..firstToken]) : string.Empty;
         string suffix = lastToken >= 0 && lastToken + 1 < sec.Length ? ExtractLiteralText(sec[(lastToken + 1)..]) : string.Empty;
-        return prefix + core + suffix;
+        return string.Concat(sign, prefix, core, suffix);
     }
 
     private static string FormatScientific(
         in DecimalDigits num,
         int intDigits,
         int fracDigits,
+        int minFracDigits,
         char expChar,
         bool expShowPlus,
         int expMinDigits,
@@ -1969,7 +2028,7 @@ internal static unsafe partial class StandIns
         if (num.IsZero)
         {
             string zInt = new('0', intDigits);
-            string zFrac = fracDigits > 0 ? decSep + new string('0', fracDigits) : string.Empty;
+            string zFrac = minFracDigits > 0 ? decSep + new string('0', minFracDigits) : string.Empty;
             string zSign = expShowPlus ? "+" : string.Empty;
             string zExp = new('0', expMinDigits);
             return string.Concat(zInt, zFrac, expChar, zSign, zExp);
@@ -2002,13 +2061,19 @@ internal static unsafe partial class StandIns
             adjExp++;
         }
 
+        int effFrac = fracDigits;
+        while (effFrac > minFracDigits && buf[start + intDigits + effFrac - 1] == '0')
+        {
+            effFrac--;
+        }
+
         var sb = new StringBuilder(totalSig + 12);
         if (num.Negative) sb.Append('-');
         sb.Append(buf, start, intDigits);
-        if (fracDigits > 0)
+        if (effFrac > 0)
         {
             sb.Append(decSep);
-            sb.Append(buf, start + intDigits, fracDigits);
+            sb.Append(buf, start + intDigits, effFrac);
         }
         sb.Append(expChar);
         if (adjExp < 0) sb.Append('-');
@@ -2078,7 +2143,7 @@ internal static unsafe partial class StandIns
         out string? result)
     {
         result = null;
-        if (vt is VarType.Null or VarType.Empty)
+        if (vt == VarType.Null)
         {
             return OleAut.S_OK;
         }
@@ -2196,9 +2261,24 @@ internal static unsafe partial class StandIns
             }
 
             char lower = char.ToLowerInvariant(c);
+            int maxRun = lower switch
+            {
+                'c' or 'q' or '/' or ':' => 1,
+                'h' or 'n' or 's' or 'w' => 2,
+                'y' or 'm' => 4,
+                't' => 5,
+                'd' => 6,
+                _ => int.MaxValue,
+            };
             int runStart = idx;
-            while (idx < sec.Length && char.ToLowerInvariant(sec[idx]) == lower) idx++;
+            while (idx < sec.Length && (idx - runStart) < maxRun && char.ToLowerInvariant(sec[idx]) == lower) idx++;
             int w = idx - runStart;
+            if (lower == 'y' && w == 3)
+            {
+                // oleaut32 parses "yyy" as "yy" + "y" (2-digit year followed by day-of-year).
+                w = 2;
+                idx = runStart + 2;
+            }
 
             switch (lower)
             {
@@ -2374,5 +2454,51 @@ internal static unsafe partial class StandIns
             return 0;
         }
         return ((dayOfYear - 1 - firstWeekDays) / 7) + 1;
+    }
+
+    private static string MapCaseWinNls(string text, bool upper)
+    {
+        if (text.Length == 0) return text;
+        return string.Create(text.Length, (text, upper), static (dest, state) =>
+        {
+            string s = state.text;
+            bool up = state.upper;
+            Span<char> pair = stackalloc char[2];
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (char.IsHighSurrogate(c) && i + 1 < s.Length && char.IsLowSurrogate(s[i + 1]))
+                {
+                    var rune = new Rune(c, s[i + 1]);
+                    Rune mapped = up ? Rune.ToUpperInvariant(rune) : Rune.ToLowerInvariant(rune);
+                    if (mapped.EncodeToUtf16(pair) == 2)
+                    {
+                        dest[i] = pair[0];
+                        dest[i + 1] = pair[1];
+                    }
+                    else
+                    {
+                        dest[i] = c;
+                        dest[i + 1] = s[i + 1];
+                    }
+                    i++;
+                    continue;
+                }
+                dest[i] = char.IsSurrogate(c) ? c : MapWinCaseBmp(c, up);
+            }
+        });
+    }
+
+    private static void AppendDigitWithGrouping(StringBuilder sb, string digits, int index, bool hasGrouping, char groupSep)
+    {
+        sb.Append(digits[index]);
+        if (hasGrouping)
+        {
+            int remainingAfter = digits.Length - 1 - index;
+            if (remainingAfter > 0 && (remainingAfter % 3) == 0)
+            {
+                sb.Append(groupSep);
+            }
+        }
     }
 }
