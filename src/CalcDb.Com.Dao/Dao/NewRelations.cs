@@ -69,7 +69,7 @@ internal sealed unsafe class NewRelationObject : DaoObject
 
     internal RelationObject? AttachedRelation => _attachedRelation;
 
-    public override bool Invalid => _attachedRelation is { Invalid: true } || _database.Closed;
+    public override bool Invalid => IsFinalReleased || _attachedRelation is { Invalid: true } || _database.Closed;
 
     protected override OperationTable Table => Operations;
 
@@ -85,6 +85,7 @@ internal sealed unsafe class NewRelationObject : DaoObject
 
     protected override void OnFinalRelease()
     {
+        MarkFinalReleased();
         Fields.Release();
         if (_attachedOwner is not null)
         {

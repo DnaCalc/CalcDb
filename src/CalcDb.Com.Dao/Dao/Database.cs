@@ -936,8 +936,10 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 }
                 // R-LOCK-1 EX-OPEN: r-err-1b/lock-native-sharenone-open #7; r-lock-1-2/*-dao-*-then-dao-*,
                 // *-native-r-shareread-then-dao-*-rw, *-native-rw-share0-then-dao-*,
-                // accdb-alias-xproc-dot (8866fe5ffa.a1 b:3), accdb-alias-xproc-slashes (36143a6fb9.a1 b:3),
-                // accdb-alias-xproc-upper (50c89c651f.a1 b:3), mdb-alias-xproc-upper (2b684a9763.a1 b:3);
+                // evidence/r-lock-1-2/accdb-alias-xproc-dot (8866fe5ffa.a1 b:3),
+                // evidence/r-lock-1-2/accdb-alias-xproc-slashes (36143a6fb9.a1 b:3),
+                // evidence/r-lock-1-2/accdb-alias-xproc-upper (50c89c651f.a1 b:3),
+                // evidence/r-lock-1-2/mdb-alias-xproc-upper (2b684a9763.a1 b:3);
                 // r-q-cat-txn-lock/ex-life-child-and-transaction-owner:
                 // Win32 ERROR_SHARING_VIOLATION (32) fails DAO 3045 from DAO.Workspace without IErrorInfo,
                 // naming the Path.GetFullPath-canonicalized path (resolving dot segments and forward slashes while preserving caller casing).
@@ -3066,6 +3068,11 @@ internal sealed unsafe class DatabaseObject : DaoObject
             {
                 return Fail(3031, "Not a valid password.");
             }
+            if (err == LinkedTargetError.LockedExclusively
+                || (err == LinkedTargetError.ReadFailure && openFail is not null && openFail.Contains("(Win32 32)", StringComparison.Ordinal)))
+            {
+                return Fail(3045, DaoErrors.FileAlreadyInUse(fullPath));
+            }
             return err switch
             {
                 LinkedTargetError.UnrecognizedFormat => Fail(3343, $"Unrecognized database format '{fullPath}'."),
@@ -3075,7 +3082,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
                     openFail ?? $"dbAttachExclusive linked table '{linkedEntry.Name}' open is not recorded")),
                 LinkedTargetError.FileInUse => CallResult.Fail(Failure.NotModelled(
                     "NotModelled.LinkedTargetExclusiveConflict",
-                    $"OpenRecordset on linked table '{linkedEntry.Name}' while target '{fullPath}' is held exclusively in-process is not recorded")),
+                    $"OpenRecordset on linked table '{linkedEntry.Name}' while target '{fullPath}' is held incompatibly in-process is not recorded")),
                 _ => CallResult.Fail(Failure.NotImplemented("OpenRecordset of linked table: " + openFail)),
             };
         }
@@ -3641,6 +3648,13 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.LinkedTableDefConnect", $"TableDefs.Append of linked table '{draft.Name}' Connect '{draft.Connect}' without ';DATABASE=' prefix is not recorded"));
         }
+        bool attachExclusive = (draft.DraftAttributes & TableDefObject.AttachExclusiveFlag) != 0;
+        if (attachExclusive && password is not null)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.LinkedTableDefAttachExclusiveWithPassword",
+                $"TableDefs.Append of dbAttachExclusive linked table '{draft.Name}' with a password Connect is not recorded"));
+        }
         if (string.IsNullOrWhiteSpace(draft.SourceTableName))
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.LinkedTableDefAppend", "TableDefs.Append with Connect requires non-empty SourceTableName"));
@@ -3717,13 +3731,6 @@ internal sealed unsafe class DatabaseObject : DaoObject
         }
         ulong appendBits = SchemaWriter.DateBits(DateTime.Now);
         bool savePwd = (draft.DraftAttributes & TableDefObject.AttachSavePwdFlag) != 0 && password is not null;
-        bool attachExclusive = (draft.DraftAttributes & TableDefObject.AttachExclusiveFlag) != 0;
-        if (attachExclusive && password is not null)
-        {
-            return CallResult.Fail(Failure.NotModelled(
-                "NotModelled.LinkedTableDefAttachExclusiveWithPassword",
-                $"TableDefs.Append of dbAttachExclusive linked table '{draft.Name}' with a password Connect is not recorded"));
-        }
         string? storedConnect = savePwd ? $"MS Access;PWD={password};" : null;
         SchemaOutcome outcome = writer.CreateLinkedTable(
             workspace,

@@ -881,7 +881,7 @@ internal static unsafe class SelectRoute
             LinkedTargetError.InvalidPassword => DaoError(3031, "Not a valid password."),
             LinkedTargetError.FileInUse => CallResult.Fail(Failure.NotModelled(
                 "NotModelled.LinkedTargetExclusiveConflict",
-                $"SQL query over linked table targeting '{linked.FullPath}' while held exclusively in-process is not recorded")),
+                $"SQL query over linked table targeting '{linked.FullPath}' while held incompatibly in-process is not recorded")),
             LinkedTargetError.OdbcLinkedTable => CallResult.Fail(Failure.NotModelled(
                 "NotModelled.LinkedTable",
                 linked.Detail ?? "ODBC linked table is not modelled")),

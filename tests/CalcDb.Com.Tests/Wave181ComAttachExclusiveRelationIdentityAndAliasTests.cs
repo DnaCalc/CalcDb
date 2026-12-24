@@ -315,6 +315,13 @@ public sealed unsafe class Wave181ComAttachExclusiveRelationIdentityAndAliasTest
         Failure deletedFail = Fail(Get(sr, "Name"));
         Assert.Equal(3420, deletedFail.Number);
 
+        // Gate 4 Major #1 regression guard: releasing a draft/appended NewRelationObject while retaining its
+        // pre-Append NewRelationFieldsObject marks it final-released so retained Fields immediately fails 3420.
+        NewRelationObject tempRel = new(sharedDb, "R_Orphaned", "P_Long", "F", 0);
+        NewRelationFieldsObject retainedFields = Recover<NewRelationFieldsObject>(Ok(Get(tempRel, "Fields")));
+        tempRel.Release();
+        Assert.Equal(3420, Fail(Get(retainedFields, "Count")).Number);
+
         Ok(Method(sharedDb, "Close"));
     }
 
