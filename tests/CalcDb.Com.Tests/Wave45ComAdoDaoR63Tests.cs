@@ -166,28 +166,23 @@ public sealed unsafe class Wave45ComAdoDaoR63Tests : IDisposable
         Assert.False(BoolValue(Ok(Get(rSp, "EOF"))));
         Ok(Method(rSp, "Close"));
 
-        // Calls 81..95 (d02599cf7d.a1): ADO CREATE TABLE inside BeginTrans + RollbackTrans / CommitTrans;
-        // BUG-CRB-083 Slice 1 makes uncommitted overlay tables (T_Txn) visible via AdoOpenSession.Catalog, so ALTER TABLE T_Txn
-        // now binds cleanly and hits the same CalcDb.Sql 4nfc transactional-DDL refusal (NotModelled.TransactionalDdlOverlay) as ALTER TABLE T
-        // (ACE 16 d02599cf7d seq 84 returns S_OK; AlterAddColumn inside depth-1 txn remains Open in CalcDb.Sql Track 1).
+        // Calls 81..95 (d02599cf7d.a1): ADO CREATE TABLE + ALTER TABLE ADD COLUMN nullable TEXT(10) inside BeginTrans +
+        // RollbackTrans, followed by same-session second BeginTrans CREATE TABLE T_Ado (Wave 175 Track 1 5675aa4f);
+        // unrecorded non-Text ADO depth-1 ALTER (LONG) remains refused as NotModelled.TransactionalDdlOverlay.
         Assert.Equal(1, Int32Value(Ok(Method(cn, "BeginTrans"))));
         Ok(Method(cn, "Execute", "CREATE TABLE T_Txn (ID LONG CONSTRAINT PK_TT PRIMARY KEY)"));
-        Failure alterInTxn = Fail(Method(cn, "Execute", "ALTER TABLE T_Txn ADD COLUMN X TEXT(10)"));
-        Assert.Equal(FailureKind.NotModelled, alterInTxn.Kind);
-        Assert.Contains("NotModelled.TransactionalDdlOverlay", alterInTxn.Description);
-        Failure alterCommittedInTxn = Fail(Method(cn, "Execute", "ALTER TABLE T ADD COLUMN X TEXT(10)"));
-        Assert.Equal(FailureKind.NotModelled, alterCommittedInTxn.Kind);
-        Assert.Contains("NotModelled.TransactionalDdlOverlay", alterCommittedInTxn.Description);
+        Ok(Method(cn, "Execute", "ALTER TABLE T_Txn ADD COLUMN X TEXT(10)"));
+        Ok(Method(cn, "Execute", "ALTER TABLE T ADD COLUMN X TEXT(10)"));
+        Failure alterLongInTxn = Fail(Method(cn, "Execute", "ALTER TABLE T ADD COLUMN XL LONG"));
+        Assert.Equal(FailureKind.NotModelled, alterLongInTxn.Kind);
+        Assert.Contains("NotModelled.TransactionalDdlOverlay", alterLongInTxn.Description);
         Ok(Method(cn, "RollbackTrans"));
         Failure txnRolledBack = Fail(Method(cn, "Execute", "SELECT COUNT(*) FROM T_Txn"));
         Assert.Equal(unchecked((int)0x80040E37), txnRolledBack.Scode);
 
-        // Second BeginTrans on cn after T_Txn's rollback extent stays honestly refused as NotModelled.SchemaWriter (4nfc);
-        // a clean ADO connection without prior published global-map activity commits T_Ado inside BeginTrans (d02599cf7d.a1 calls 93-95).
+        // Same-session second BeginTrans CREATE TABLE T_Ado after T_Txn's rollback extent now succeeds (d02599cf7d.a1 calls 93-95).
         Assert.Equal(1, Int32Value(Ok(Method(cn, "BeginTrans"))));
-        Failure secondTxnCreate = Fail(Method(cn, "Execute", "CREATE TABLE T_Ado (ID LONG CONSTRAINT PK_TA PRIMARY KEY, V TEXT(10))"));
-        Assert.Equal(FailureKind.NotModelled, secondTxnCreate.Kind);
-        Assert.StartsWith("NotModelled.SchemaWriter:", secondTxnCreate.Description);
+        Ok(Method(cn, "Execute", "CREATE TABLE T_Ado (ID LONG CONSTRAINT PK_TA PRIMARY KEY, V TEXT(10))"));
         Ok(Method(cn, "RollbackTrans"));
 
         Ok(Method(cn, "Execute", "ALTER TABLE T ADD COLUMN Extra LONG"));
