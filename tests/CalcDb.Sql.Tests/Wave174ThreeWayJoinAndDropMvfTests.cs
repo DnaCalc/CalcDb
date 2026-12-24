@@ -244,10 +244,10 @@ public sealed class Wave174ThreeWayJoinAndDropMvfTests
         Assert.Equal("NotModelled.RowOrder", mk.Failure?.NotModelled);
 
         // 3. Unrecorded INSERT ... SELECT shapes refuse NotModelled.RowOrder
+        // (WHERE-less 3-way self-comma-join over single-page <=10-row ascending Long PK is recorded in
+        // evidence/r-txn-1/create-a-accdb and evidence/r-txn-1/create-a-mdb call 44.)
         string[] refusedInserts =
         [
-            // No WHERE clause
-            "INSERT INTO OutTbl (Id) SELECT a.N*100 + b.N*10 + c.N + 1 FROM D AS a, D AS b, D AS c",
             // Cross-alias equality predicate
             "INSERT INTO OutTbl (Id) SELECT a.N*100 + b.N*10 + c.N + 1 FROM D AS a, D AS b, D AS c WHERE a.N = b.N",
             // Single-alias predicate on b instead of a

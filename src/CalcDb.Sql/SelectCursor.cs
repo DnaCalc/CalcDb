@@ -6149,8 +6149,9 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         // evidence/r-q96-ready-gate/r-sort-3-bulk-insert-packing-and-mdb-sort-orders-kept-pages (c313cd5030.a1 calls 17, 41, 66, 90;
                         // bulk-accdb-before-fresh-ix, bulk-mdb-before-fresh-ix, bulk-accdb-after-incr-ix, bulk-mdb-after-incr-ix),
                         // evidence/r-q95-ready-gate/btree-split-inner-and-interior-free-allocator-accdb (9e5d6c7653.a1 calls 18, 27, 36, 45; p1a-before-splits),
-                        // evidence/r-q94-ready-gate/maxlocksperfile-and-copyfromrecordset-shape-accdb (53113f13f1.a1 calls 18, 20):
-                        // INSERT INTO ... SELECT ... FROM T AS a, T AS b, T AS c WHERE <a.N < K | arith(a.N, b.N, c.N) < K>
+                        // evidence/r-q94-ready-gate/maxlocksperfile-and-copyfromrecordset-shape-accdb (53113f13f1.a1 calls 18, 20),
+                        // evidence/r-txn-1/create-a-accdb (5e9fb1e569.a1 call 44) and evidence/r-txn-1/create-a-mdb (3cf7c395f4.a1 call 44):
+                        // INSERT INTO ... SELECT ... FROM T AS a, T AS b, T AS c [WHERE <a.N < K | arith(a.N, b.N, c.N) < K>]
                         // over a single-page (<= 10 rows) base table with a single ascending non-IgnoreNulls Long PK whose index order matches
                         // physical RowId order iterates right-to-left: c (slot 2) outermost, b (slot 1) middle, a (slot 0) innermost.
                         if (forInsertSelect
