@@ -25,13 +25,13 @@ internal sealed unsafe class NewIndexObject : DaoObject
         .Get("Name", (self, args) => ForwardOrDraft(self, "Name", InvokeKind.PropertyGet, args, x => Text(x.Name)))
         .Put("Name", (self, args) => { nint v = args[^1]; return ForwardOrDraft(self, "Name", InvokeKind.PropertyPut, args, x => { x.Name = Args.Text(v) ?? ""; return CallResult.Nothing; }); })
         .Get("Primary", (self, args) => ForwardOrDraft(self, "Primary", InvokeKind.PropertyGet, args, x => Bool(x.Primary)))
-        .Put("Primary", (self, args) => { nint v = args[^1]; return ForwardOrDraft(self, "Primary", InvokeKind.PropertyPut, args, x => x.SetBool(v, b => x.Primary = b, "Primary")); })
+        .Put("Primary", (self, args) => { nint v = args[^1]; return ForwardOrDraft(self, "Primary", InvokeKind.PropertyPut, args, x => x.SetPrimary(v)); })
         .Get("Unique", (self, args) => ForwardOrDraft(self, "Unique", InvokeKind.PropertyGet, args, x => Bool(x.Unique)))
-        .Put("Unique", (self, args) => { nint v = args[^1]; return ForwardOrDraft(self, "Unique", InvokeKind.PropertyPut, args, x => x.SetBool(v, b => x.Unique = b, "Unique")); })
-        .Get("Required", (self, args) => ForwardOrDraft(self, "Required", InvokeKind.PropertyGet, args, x => Bool(x.Required)))
-        .Put("Required", (self, args) => { nint v = args[^1]; return ForwardOrDraft(self, "Required", InvokeKind.PropertyPut, args, x => x.SetBool(v, b => x.Required = b, "Required")); })
+        .Put("Unique", (self, args) => { nint v = args[^1]; return ForwardOrDraft(self, "Unique", InvokeKind.PropertyPut, args, x => x.SetUnique(v)); })
+        .Get("Required", (self, args) => ForwardOrDraft(self, "Required", InvokeKind.PropertyGet, args, x => x.GetRequired()))
+        .Put("Required", (self, args) => { nint v = args[^1]; return ForwardOrDraft(self, "Required", InvokeKind.PropertyPut, args, x => x.SetRequired(v)); })
         .Get("IgnoreNulls", (self, args) => ForwardOrDraft(self, "IgnoreNulls", InvokeKind.PropertyGet, args, x => Bool(x.IgnoreNulls)))
-        .Put("IgnoreNulls", (self, args) => { nint v = args[^1]; return ForwardOrDraft(self, "IgnoreNulls", InvokeKind.PropertyPut, args, x => x.SetBool(v, b => x.IgnoreNulls = b, "IgnoreNulls")); })
+        .Put("IgnoreNulls", (self, args) => { nint v = args[^1]; return ForwardOrDraft(self, "IgnoreNulls", InvokeKind.PropertyPut, args, x => x.SetIgnoreNulls(v)); })
         .Get("Clustered", (self, args) => ForwardOrDraft(self, "Clustered", InvokeKind.PropertyGet, args, x => Bool(x.Clustered)))
         .Put("Clustered", (self, args) => { nint v = args[^1]; return ForwardOrDraft(self, "Clustered", InvokeKind.PropertyPut, args, x => x.SetBool(v, b => x.Clustered = b, "Clustered")); })
         .Get("Foreign", (self, args) => ForwardOrDraft(self, "Foreign", InvokeKind.PropertyGet, args, _ => Bool(false)))
@@ -80,6 +80,10 @@ internal sealed unsafe class NewIndexObject : DaoObject
 
     public bool Clustered { get; private set; }
 
+    private bool _requiredUnprobedAfterClearUnique;
+
+    public bool HasUnprobedRequiredAfterClearUnique => _requiredUnprobedAfterClearUnique;
+
     public NewIndexFieldsObject Fields { get; }
 
     /// <summary>The draft TableDef's Indexes collection this index was appended to, or null.</summary>
@@ -117,12 +121,14 @@ internal sealed unsafe class NewIndexObject : DaoObject
                 descending[i] = true;
             }
         }
+        // SchemaWriter implies Unique + DisallowNull whenever PrimaryKey is true and refuses
+        // PrimaryKey=true combined with DisallowNull=true; clear DisallowNull when Primary holds.
         return new NewIndex(
             Name,
             fieldNames,
             PrimaryKey: Primary,
             Unique: Unique,
-            DisallowNull: Required,
+            DisallowNull: !Primary && Required,
             IgnoreNull: IgnoreNulls,
             Descending: descending);
     }
@@ -141,13 +147,131 @@ internal sealed unsafe class NewIndexObject : DaoObject
 
     public void InvalidateDeleted() => _attachedIndex?.InvalidateDeleted();
 
-    private CallResult SetBool(nint value, Action<bool> assign, string propName)
+    private static bool TryReadBool(nint value, string propName, out bool flag, out CallResult error)
     {
         if (Args.TypeOf(value) != VarType.Bool)
         {
-            return CallResult.Fail(Failure.NotModelled("NotModelled.DraftIndexProperty", $"draft Index.{propName} put of variant type {Args.TypeOf(value)} is not recorded"));
+            flag = false;
+            error = CallResult.Fail(Failure.NotModelled("NotModelled.DraftIndexProperty", $"draft Index.{propName} put of variant type {Args.TypeOf(value)} is not recorded"));
+            return false;
         }
-        assign(Args.Bool(value, omitted: false)!.Value);
+        flag = Args.Bool(value, omitted: false)!.Value;
+        error = default;
+        return true;
+    }
+
+    private CallResult SetBool(nint value, Action<bool> assign, string propName)
+    {
+        if (!TryReadBool(value, propName, out bool flag, out CallResult error))
+        {
+            return error;
+        }
+        assign(flag);
+        return CallResult.Nothing;
+    }
+
+    /// <summary>
+    /// Coupled draft <c>Index.Primary</c> setter: setting <c>Primary = True</c> also sets <c>Unique = True</c> and
+    /// <c>Required = True</c> (evidence/r-q60-ready-gate/dao-indexes-flags-and-nonindexable-accdb ecddf08599.a1 TE2 IX_PrimAlone
+    /// call 152 and TE3 IX_PrimIgn calls 168-169; evidence/r-sort-3b/dao-index-flags 2189da1c72.a1 DX1 call 15;
+    /// evidence/r-fix-fmt-sort/sort3b-dao-index-flags db95f1620a.a1 DX1 call 24, DX2 call 97). Setting <c>Primary = False</c>
+    /// when already false is a no-op (db95f1620a.a1 DX3..DX7 calls 170, 243, 313, 383, 456); unrecorded reversals refuse by name.
+    /// </summary>
+    private CallResult SetPrimary(nint value)
+    {
+        if (!TryReadBool(value, "Primary", out bool flag, out CallResult error))
+        {
+            return error;
+        }
+        if (flag)
+        {
+            if (IgnoreNulls)
+            {
+                return CallResult.Fail(Failure.NotModelled("NotModelled.DraftIndexPrimaryAfterIgnoreNulls", "draft Index.Primary = True after IgnoreNulls = True is not recorded"));
+            }
+            Primary = true;
+            Unique = true;
+            Required = true;
+            _requiredUnprobedAfterClearUnique = false;
+            return CallResult.Nothing;
+        }
+        if (Primary)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.DraftIndexClearPrimary", "draft Index.Primary = False after Primary = True is not recorded"));
+        }
+        Primary = false;
+        return CallResult.Nothing;
+    }
+
+    /// <summary>
+    /// Coupled draft <c>Index.Unique</c> setter: clearing <c>Unique = False</c> also clears <c>Primary</c>
+    /// (evidence/r-sort-3b/dao-index-flags 2189da1c72.a1 DX1 call 16; evidence/r-fix-fmt-sort/sort3b-dao-index-flags
+    /// db95f1620a.a1 DX1 call 25, DX2 call 98).
+    /// </summary>
+    private CallResult SetUnique(nint value)
+    {
+        if (!TryReadBool(value, "Unique", out bool flag, out CallResult error))
+        {
+            return error;
+        }
+        bool wasPrimary = Primary;
+        Unique = flag;
+        if (!flag)
+        {
+            Primary = false;
+            if (wasPrimary)
+            {
+                // evidence/r-sort-3b/dao-index-flags (2189da1c72.a1 DX1 calls 16-17) and
+                // evidence/r-fix-fmt-sort/sort3b-dao-index-flags (db95f1620a.a1 DX1 calls 25-26, DX2 calls 98-99)
+                // always set Required = False immediately after Primary = True; Unique = False.
+                // Whether Required stays True or clears on Unique = False alone is not yet recorded.
+                _requiredUnprobedAfterClearUnique = true;
+            }
+        }
+        return CallResult.Nothing;
+    }
+
+    /// <summary>
+    /// Draft <c>Index.Required</c> setter: setting <c>Required</c> after <c>Primary</c> is already false
+    /// (including after <c>Primary = True; Unique = False</c> in evidence/r-sort-3b/dao-index-flags 2189da1c72.a1 DX1 call 17
+    /// and evidence/r-fix-fmt-sort/sort3b-dao-index-flags db95f1620a.a1 DX1 call 26, DX2 call 99) sets <c>Required</c>.
+    /// Clearing <c>Required = False</c> directly while <c>Primary == true</c> (without clearing <c>Unique</c> first) is unrecorded and refuses by name.
+    /// </summary>
+    private CallResult SetRequired(nint value)
+    {
+        if (!TryReadBool(value, "Required", out bool flag, out CallResult error))
+        {
+            return error;
+        }
+        if (!flag && Primary)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.DraftIndexClearRequiredWhilePrimary",
+                "draft Index.Required = False while Primary = True (without clearing Unique first) is not recorded"));
+        }
+        Required = flag;
+        _requiredUnprobedAfterClearUnique = false;
+        return CallResult.Nothing;
+    }
+
+    /// <summary>
+    /// Coupled draft <c>Index.IgnoreNulls</c> setter: setting <c>IgnoreNulls = True</c> clears <c>Primary</c> while
+    /// preserving <c>Unique</c> and <c>Required</c> (evidence/r-q60-ready-gate/dao-indexes-flags-and-nonindexable-accdb
+    /// ecddf08599.a1 TE3 IX_PrimIgn calls 168-169 -> readback 303[7].2[0]: Primary=0, Unique=-1, Required=-1, IgnoreNulls=-1;
+    /// evidence/r-sort-3b/dao-index-flags 2189da1c72.a1 DX1 call 18; evidence/r-fix-fmt-sort/sort3b-dao-index-flags
+    /// db95f1620a.a1 DX1 call 27).
+    /// </summary>
+    private CallResult SetIgnoreNulls(nint value)
+    {
+        if (!TryReadBool(value, "IgnoreNulls", out bool flag, out CallResult error))
+        {
+            return error;
+        }
+        IgnoreNulls = flag;
+        if (flag)
+        {
+            Primary = false;
+        }
         return CallResult.Nothing;
     }
 
@@ -175,6 +299,12 @@ internal sealed unsafe class NewIndexObject : DaoObject
             _attachedIndex = null;
         }
     }
+
+    private CallResult GetRequired() => _requiredUnprobedAfterClearUnique
+        ? CallResult.Fail(Failure.NotModelled(
+            "NotModelled.DraftIndexClearUniqueWithoutRequired",
+            "reading draft Index.Required after Primary = True; Unique = False without setting Required is not recorded"))
+        : Bool(Required);
 }
 
 /// <summary>The <c>Indexes</c> collection of a draft <see cref="NewTableDefObject"/> (<c>r-q52-ddl-make-domain/dao-idx-empty-*</c>, <c>dao-idx-errors-*</c>).</summary>

@@ -4140,6 +4140,12 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             return CallResult.Fail(Failure.NotImplemented("Indexes.Append: " + writerFailure));
         }
+        if (index.HasUnprobedRequiredAfterClearUnique)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.DraftIndexClearUniqueWithoutRequired",
+                "appending a draft Index after Primary = True; Unique = False without setting Required is not recorded"));
+        }
         NewIndex newIndex = index.ToNewIndex();
         SchemaOutcome outcome = writer.CreateIndex(workspace, new CreateIndexRequest(tableDef.Name, newIndex, SchemaRoute.Dao), SchemaWriter.DateBits(DateTime.Now));
         if (outcome.Refused is { } refused)

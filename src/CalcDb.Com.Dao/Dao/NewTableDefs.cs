@@ -302,6 +302,15 @@ internal sealed unsafe class NewTableDefObject : DaoObject
             }
             fields.Add(field);
         }
+        foreach (NewIndexObject ix in Indexes.Members)
+        {
+            if (ix.HasUnprobedRequiredAfterClearUnique)
+            {
+                notModelledCode = "NotModelled.DraftIndexClearUniqueWithoutRequired";
+                notWritten = "appending a draft Index after Primary = True; Unique = False without setting Required is not recorded";
+                return null;
+            }
+        }
         List<NewIndex>? indexes = Indexes.Members.Count > 0
             ? [.. Indexes.Members.Select(ix => ix.ToNewIndex())]
             : null;
