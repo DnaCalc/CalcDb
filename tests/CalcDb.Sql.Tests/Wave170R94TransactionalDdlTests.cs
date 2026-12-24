@@ -165,9 +165,10 @@ public sealed class Wave170R94TransactionalDdlTests
                 ActionExecutor.Execute("DROP INDEX IX_DropMe ON TDropMe", db, DbFailOnError).Failure?.NotModelled);
             Assert.True(db.Workspace.Rollback().Succeeded);
 
-            // Depth 1 ADO route refuses ALTER ADD COLUMN, CREATE INDEX, DROP INDEX cleanly.
+            // Depth 1 ADO route refuses ALTER ADD COLUMN LONG (only nullable Text on ACCDB is recorded in r-q63/r-oledb-odbc),
+            // CREATE INDEX, and DROP INDEX cleanly.
             Assert.Equal("NotModelled.TransactionalDdlOverlay",
-                ActionExecutor.Execute("ALTER TABLE TBase ADD COLUMN X TEXT(10)", db, DbFailOnError, source: ActionErrorSource.Ado).Failure?.NotModelled);
+                ActionExecutor.Execute("ALTER TABLE TBase ADD COLUMN X LONG", db, DbFailOnError, source: ActionErrorSource.Ado).Failure?.NotModelled);
             Assert.Equal("NotModelled.TransactionalDdlOverlay",
                 ActionExecutor.Execute("CREATE INDEX IX_Ado ON TBase (V)", db, DbFailOnError, source: ActionErrorSource.Ado).Failure?.NotModelled);
             Assert.Equal("NotModelled.DdlDropIndex",

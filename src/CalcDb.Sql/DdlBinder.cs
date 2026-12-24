@@ -3141,16 +3141,20 @@ public static class DdlExecutor
             return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.SchemaHost", "database host does not implement ISqlSchemaDatabase"));
         }
         bool allowedDepth1Ddl = plan.Kind is BoundDdlKind.CreateTable or BoundDdlKind.DropTable
+            || (plan.Kind == BoundDdlKind.AlterAddColumn && source is ActionErrorSource.Database or ActionErrorSource.Ado)
             || (source == ActionErrorSource.Database
-                && (plan.Kind is BoundDdlKind.AlterAddColumn or BoundDdlKind.CreateIndex
+                && (plan.Kind == BoundDdlKind.CreateIndex
                     || (plan.Kind == BoundDdlKind.DropIndex && plan.Syntax is not AlterTableStatement)));
         if (database.Workspace.Depth > 1
             || (database.Workspace.Depth == 1 && !allowedDepth1Ddl))
         {
             // 4nfc (evidence/r-q53-conv-abspos-subq-loc/txnddl-commit-rollback-accdb, txnddl-commit-rollback-mdb,
             // evidence/r-q28-schema-write-open/txn-sql-create-commit, txn-sql-create-rollback,
-            // evidence/r-q94-ready-gate/txn-ddl-begintrans-commit-rollback-accdb-mdb 12304ba162.a1):
-            // depth-1 SQL CREATE TABLE, ALTER TABLE ADD COLUMN, CREATE INDEX, DROP INDEX, and DROP TABLE are recorded inside BeginTrans.
+            // evidence/r-q94-ready-gate/txn-ddl-begintrans-commit-rollback-accdb-mdb 12304ba162.a1,
+            // evidence/r-q63-ready-gate/ado-batch-and-cursor-visibility-accdb d02599cf7d.a1 call 84,
+            // evidence/r-oledb-odbc/txn-ddl-rollback a6ef84f627.a1 & b6e0df0330.a1 calls 13, 61):
+            // depth-1 SQL CREATE TABLE, ALTER TABLE ADD COLUMN (DAO SQL and ACCDB ADO), CREATE INDEX, DROP INDEX,
+            // and DROP TABLE are recorded inside BeginTrans.
             return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.TransactionalDdlOverlay", $"DDL {plan.Kind} inside Workspace transaction depth {database.Workspace.Depth} is not recorded (qualified.md R-TXN-1 4nfc Open)"));
         }
         if (schemaDb.PageCount >= 510)

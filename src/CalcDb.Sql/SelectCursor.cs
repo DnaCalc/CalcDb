@@ -6083,6 +6083,69 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             }
                             return memoPairs;
                         }
+                        // evidence/r-q95-ready-gate/btree-split-inner-and-interior-free-allocator-accdb (9e5d6c7653.a1 calls 108, 111;
+                        // p1b-after-insert-allocnew page 49 AllocNew Id = 1,11,2,12,...,10,20 and pages 53..57 AllocNew2 Id = 1,11,21,2,12,22,...):
+                        // INSERT INTO ... SELECT ... FROM T AS a, T AS b WHERE arith(+, *, a.N, b.N) < K
+                        // over a single-page (<= 10 rows) base table with a single ascending non-IgnoreNulls Long PK whose index order matches
+                        // physical RowId order iterates right-to-left: b (slot 1) outer, a (slot 0) inner.
+                        if (forInsertSelect
+                            && ReferenceEquals(cross, plan.Tree)
+                            && kind == ResultKind.Snapshot
+                            && !derived
+                            && !plan.Grouped
+                            && plan.Predicate == SelectPredicate.All
+                            && plan.Top is null
+                            && plan.Order.Count == 0
+                            && plan.Subqueries.Count == 0
+                            && plan.ComplexExpansionList.Count == 0
+                            && plan.IsTwoWaySelfCrossWhere
+                            && cross.Items is [TableNode { Slots: [0] }, TableNode { Slots: [1] }]
+                            && plan.Sources[0].Subquery is null
+                            && plan.Sources[1].Subquery is null
+                            && database is ISqlSchemaDatabase twoWaySchemaDb
+                            && twoWaySchemaDb.OpenSchemaWriter(out _) is { IsVerifiedAccdb: true })
+                        {
+                            TableDefinition selfTable = plan.Sources[0].Table;
+                            IndexDescriptorRules idxRules = FormatDescriptor.Jet4Family.IndexDescriptor;
+                            if (selfTable.TableType == 0x4E
+                                && selfTable.PhysicalIndexes.Count == 1
+                                && selfTable.LogicalIndexes.Count == 1
+                                && selfTable.LogicalIndexes[0].IndexType == idxRules.PrimaryKeyType
+                                && selfTable.PhysicalOf(selfTable.LogicalIndexes[0]) is { Columns: [{ Ascending: true }] } pkPhys
+                                && !pkPhys.IgnoreNulls(idxRules)
+                                && readers[0]!.Scan.Navigator.PageCount <= 1)
+                            {
+                                List<RowId>? selfRows = ScanAll(0, out failure);
+                                if (selfRows is null)
+                                {
+                                    return null;
+                                }
+                                if (selfRows.Count <= 10)
+                                {
+                                    bool indexesAgree = AllIndexesMatchPhysicalOrder(0, selfRows, out failure);
+                                    if (failure is not null)
+                                    {
+                                        return null;
+                                    }
+                                    if (indexesAgree)
+                                    {
+                                        _joinOrderIdentified = true;
+                                        var pairs = new List<RowId?[]>(selfRows.Count * selfRows.Count);
+                                        foreach (RowId bRow in selfRows)
+                                        {
+                                            foreach (RowId aRow in selfRows)
+                                            {
+                                                var t = new RowId?[width];
+                                                t[0] = aRow;
+                                                t[1] = bRow;
+                                                pairs.Add(t);
+                                            }
+                                        }
+                                        return pairs;
+                                    }
+                                }
+                            }
+                        }
                         // evidence/r-q96-ready-gate/r-sort-3-bulk-insert-packing-and-mdb-sort-orders-kept-pages (c313cd5030.a1 calls 17, 41, 66, 90;
                         // bulk-accdb-before-fresh-ix, bulk-mdb-before-fresh-ix, bulk-accdb-after-incr-ix, bulk-mdb-after-incr-ix),
                         // evidence/r-q95-ready-gate/btree-split-inner-and-interior-free-allocator-accdb (9e5d6c7653.a1 calls 18, 27, 36, 45; p1a-before-splits),

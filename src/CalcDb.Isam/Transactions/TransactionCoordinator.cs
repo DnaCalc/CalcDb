@@ -361,6 +361,7 @@ public sealed class PooledCloseObligations
     public bool PendingReservedGap { get; set; }
 
     public bool PendingSql3010ReservedGap { get; set; }
+    public bool PendingTxnDdlReservedGap { get; set; }
 
     public bool Jet4MdbRollbackPending { get; set; }
 
@@ -389,6 +390,7 @@ public sealed class PooledCloseObligations
         || SplitDeferredCloseEdits
         || PendingReservedGap
         || PendingSql3010ReservedGap
+        || PendingTxnDdlReservedGap
         || Jet4MdbRollbackPending
         || RollbackExtentPending
         || SessionReservedExtent.Count > 0
@@ -409,6 +411,7 @@ public sealed class PooledCloseObligations
         SplitDeferredCloseEdits = false;
         PendingReservedGap = false;
         PendingSql3010ReservedGap = false;
+        PendingTxnDdlReservedGap = false;
         Jet4MdbRollbackPending = false;
         RollbackExtentPending = false;
         SessionReservedExtent.Clear();
@@ -1090,6 +1093,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
     }
     private readonly HashSet<PageCache> _pendingReservedGap = [];
     private readonly HashSet<PageCache> _pendingSql3010ReservedGap = [];
+    private readonly HashSet<PageCache> _pendingTxnDdlReservedGap = [];
     private readonly Dictionary<PageCache, List<uint>> _pendingRetiredChainPages = [];
     private readonly Dictionary<(PageCache Cache, ulong Page), PageRole> _sideEffectRoles = [];
     private readonly HashSet<PageCache> _pendingCloseCommit = [];
@@ -1369,6 +1373,10 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         {
             target.PendingSql3010ReservedGap = true;
         }
+        if (_pendingTxnDdlReservedGap.Remove(cache))
+        {
+            target.PendingTxnDdlReservedGap = true;
+        }
         foreach ((PageCache Cache, uint Page) key in _pendingDdlRollbackRowCountDeltas.Keys.Where(k => ReferenceEquals(k.Cache, cache)).ToArray())
         {
             int delta = _pendingDdlRollbackRowCountDeltas[key];
@@ -1443,6 +1451,10 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         if (source.PendingSql3010ReservedGap)
         {
             _pendingSql3010ReservedGap.Add(cache);
+        }
+        if (source.PendingTxnDdlReservedGap)
+        {
+            _pendingTxnDdlReservedGap.Add(cache);
         }
         foreach ((uint page, int delta) in source.PendingDdlRollbackRowCountDeltas)
         {
@@ -1666,6 +1678,15 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
 
     /// <summary>Whether <paramref name="cache"/> has a leading rolled-back gap from a same-session SQL <c>CREATE TABLE</c> 3010 failure.</summary>
     public bool HasPendingSql3010ReservedGap(PageCache cache) => _pendingSql3010ReservedGap.Contains(cache);
+
+    /// <summary>
+    /// True when a depth-1 transactional DDL rollback on <paramref name="cache"/> left rolled-back pages in
+    /// <see cref="PendingRolledBackPages"/> so a subsequent same-session depth-1 ACCDB ADO <c>CREATE TABLE</c>
+    /// may skip those rolled-back gap pages without widening <see cref="AllowNonContiguousReserved"/> to DML
+    /// or depth-0 SQL <c>CREATE TABLE</c> (<c>evidence/r-oledb-odbc/txn-ddl-rollback</c>,
+    /// <c>evidence/r-q63-ready-gate/ado-batch-and-cursor-visibility-accdb</c>).
+    /// </summary>
+    public bool HasPendingTxnDdlReservedGap(PageCache cache) => _pendingTxnDdlReservedGap.Contains(cache);
 
     /// <summary>Remove pages already freed mid-session from <paramref name="cache"/>'s Close-time release list.</summary>
     public void RemoveReleasedAtClose(PageCache cache, IReadOnlyList<uint> freedPages)
@@ -2942,6 +2963,20 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                                     return new ResolutionOutcome(null, MutationOpen.Publication, $"page {key.cPage} could not apply carried-over DDL rollback counter delta: {carryEdited.Failure} {carryEdited.Detail}", top.Changes.Count);
                                 }
                                 (GetLocalRemoval(key.cCache).CarryKeys ??= []).Add(key);
+                                if (_deferredCloseEdits.TryGetValue(key.cCache, out List<PageEdit>? carriedDeferred))
+                                {
+                                    for (int di = 0; di < carriedDeferred.Count; di++)
+                                    {
+                                        PageEdit ce = carriedDeferred[di];
+                                        if (ce.Page == key.cPage
+                                            && ce.Role == PageRole.Catalog
+                                            && ce.Delta is TableDefCounterSnapshotDelta
+                                            && !IsDeferredCloseEditStaged(key.cCache, ce))
+                                        {
+                                            (GetLocalRemoval(key.cCache).DeferredCloseEdits ??= []).Add(ce);
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -4851,6 +4886,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             if (staged.RemoveRolledBackPages)
             {
                 _pendingRolledBackPages.Remove(cache);
+                _pendingTxnDdlReservedGap.Remove(cache);
             }
             if (staged.CarryKeys is { Count: > 0 } carryKeys)
             {
@@ -4870,6 +4906,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                 if (remainingCloseEdits.Count == 0)
                 {
                     _deferredCloseEdits.Remove(cache);
+                    _splitDeferredCloseEdits.Remove(cache);
                 }
             }
             if (staged.ReservedExtentUnusedPages is { Count: > 0 } unusedPages)
@@ -5519,7 +5556,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         {
             return new ResolutionOutcome(null, MutationOpen.Publication, "rolling back a transactional DDL level that also consumed AutoNumbers is not recorded (4nfc)", top.Changes.Count);
         }
-        List<(PageCache Cache, List<PageEdit> ReserveEdits, List<uint> ReservedPages, List<PageEdit> CatalogCountEdits, bool SplitClose)>? ddlRollbackPlans = null;
+        List<(PageCache Cache, List<PageEdit> ReserveEdits, List<uint> ReservedPages, List<uint> RbAllocatedPages, List<PageEdit> CatalogCountEdits, List<(uint Page, int RowCountDelta, int[] UniqueIncrements)> CarryDeltas, bool SplitClose)>? ddlRollbackPlans = null;
         List<(PageCache Cache, ExplicitFrame.PropertyTxnRollbackPlan Plan)>? propertyTxnRollbackPlans = null;
         List<PageCache>? daoReservedRollbackCounterCaches = null;
         List<((PageCache Cache, uint Page) Key, int Delta)>? plannedDdlRowCountDeltas = null;
@@ -5574,6 +5611,8 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                         return new ResolutionOutcome(null, MutationOpen.Publication, "rolling back an allocating transactional DDL level on an exclusive session or after prior global-map activity is not recorded (4nfc)", top.Changes.Count);
                     }
                     List<PageEdit> countEdits = [];
+                    List<(uint Page, int RowCountDelta, int[] UniqueIncrements)> carryDeltas = [];
+                    bool trackAccdbExtentReuse = !Jet4MdbHeader(p.Cache);
                     foreach (uint catPage in new[] { objectsPage, acesPage })
                     {
                         if (p.Overlay.ChangedPages.Contains(catPage))
@@ -5582,6 +5621,28 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                             if (catPin is not null && TableDefCounterSnapshotDelta.Capture(catPin.Bytes, dRb) is { } snap)
                             {
                                 countEdits.Add(new PageEdit(catPage, snap, PageRole.Catalog));
+                                if (trackAccdbExtentReuse)
+                                {
+                                    using PagePin? baseCatPin = p.Cache.Pin(catPage).Pin;
+                                    if (baseCatPin is not null && TableDefCounterSnapshotDelta.Capture(baseCatPin.Bytes, dRb) is { } baseSnap)
+                                    {
+                                        int rcDelta = (int)snap.RowCount - (int)baseSnap.RowCount;
+                                        int idxLimit = Math.Min(baseSnap.UniqueEntryCounts.Count, snap.UniqueEntryCounts.Count);
+                                        List<int> uqInc = [];
+                                        for (int idx = 0; idx < idxLimit; idx++)
+                                        {
+                                            int uqDelta = (int)snap.UniqueEntryCounts[idx] - (int)baseSnap.UniqueEntryCounts[idx];
+                                            for (int k = 0; k < uqDelta; k++)
+                                            {
+                                                uqInc.Add(idx);
+                                            }
+                                        }
+                                        if (rcDelta > 0 || uqInc.Count > 0)
+                                        {
+                                            carryDeltas.Add((catPage, rcDelta, [.. uqInc]));
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -5595,8 +5656,33 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                     {
                         return new ResolutionOutcome(null, MutationOpen.Publication, $"transactional DDL Rollback could not plan page-1 extent reservation: {resFail}", top.Changes.Count);
                     }
+                    List<uint> rbAllocatedPages = [];
+                    if (trackAccdbExtentReuse)
+                    {
+                        for (int ci = 0; ci < top.Changes.Count; ci++)
+                        {
+                            if (top.Changes[ci].Physical is { } phys && ReferenceEquals(phys.File, p.Cache) && phys.AllocatedGlobalMapPages.Count > 0)
+                            {
+                                for (int pi = 0; pi < phys.AllocatedGlobalMapPages.Count; pi++)
+                                {
+                                    uint ap = phys.AllocatedGlobalMapPages[pi];
+                                    if (!rbAllocatedPages.Contains(ap))
+                                    {
+                                        rbAllocatedPages.Add(ap);
+                                    }
+                                }
+                            }
+                        }
+                        if (rbAllocatedPages.Count == 0
+                            || rbAllocatedPages.Count >= reservedPages.Count
+                            || !rbAllocatedPages.All(reservedPages.Contains))
+                        {
+                            rbAllocatedPages.Clear();
+                            carryDeltas.Clear();
+                        }
+                    }
                     bool splitClose = catalogAllocs >= 2 || (catalogAllocs >= 1 && top.HasTxnDroppedPersistedTableFor(p.Cache));
-                    (ddlRollbackPlans ??= []).Add((p.Cache, reserveEdits, reservedPages, countEdits, splitClose));
+                    (ddlRollbackPlans ??= []).Add((p.Cache, reserveEdits, reservedPages, rbAllocatedPages, countEdits, carryDeltas, splitClose));
                 }
                 else
                 {
@@ -5715,6 +5801,67 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                 RecordReservedPageRollback(rbCache, consumedReserved, uniqueCarry);
             }
         }
+        if ((plannedDdlRowCountDeltas is not null || plannedReservedPageRollbacks is not null) && _deferredCloseEdits.Count > 0)
+        {
+            FormatDescriptor dAdvance = FormatDescriptor.Jet4Family;
+            foreach ((PageCache dCache, List<PageEdit> deferredList) in _deferredCloseEdits)
+            {
+                for (int di = 0; di < deferredList.Count; di++)
+                {
+                    PageEdit ce = deferredList[di];
+                    if (ce.Role != PageRole.Catalog || ce.Delta is not TableDefCounterSnapshotDelta snap)
+                    {
+                        continue;
+                    }
+                    int rcAdd = 0;
+                    if (plannedDdlRowCountDeltas is not null)
+                    {
+                        for (int ri = 0; ri < plannedDdlRowCountDeltas.Count; ri++)
+                        {
+                            if (ReferenceEquals(plannedDdlRowCountDeltas[ri].Key.Cache, dCache) && plannedDdlRowCountDeltas[ri].Key.Page == ce.Page)
+                            {
+                                rcAdd += plannedDdlRowCountDeltas[ri].Delta;
+                            }
+                        }
+                    }
+                    uint[]? updatedUq = null;
+                    if (plannedReservedPageRollbacks is not null)
+                    {
+                        for (int pi = 0; pi < plannedReservedPageRollbacks.Count; pi++)
+                        {
+                            if (!ReferenceEquals(plannedReservedPageRollbacks[pi].Cache, dCache))
+                            {
+                                continue;
+                            }
+                            foreach ((uint uqPage, int[] physIdxs) in plannedReservedPageRollbacks[pi].UniqueCarry)
+                            {
+                                if (uqPage != ce.Page || physIdxs.Length == 0)
+                                {
+                                    continue;
+                                }
+                                updatedUq ??= [.. snap.UniqueEntryCounts];
+                                for (int ui = 0; ui < physIdxs.Length; ui++)
+                                {
+                                    int idx = physIdxs[ui];
+                                    if ((uint)idx < (uint)updatedUq.Length)
+                                    {
+                                        updatedUq[idx]++;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (rcAdd != 0 || updatedUq is not null)
+                    {
+                        uint nextRows = (uint)Math.Max(0L, (long)snap.RowCount + rcAdd);
+                        deferredList[di] = new PageEdit(
+                            ce.Page,
+                            new TableDefCounterSnapshotDelta(nextRows, snap.AutoNumber, updatedUq ?? [.. snap.UniqueEntryCounts], dAdvance, snap.ComplexAutoNumber),
+                            PageRole.Catalog);
+                    }
+                }
+            }
+        }
         foreach (EditFrame e in _edits.ToArray())
         {
             e.DropForRollback();
@@ -5782,7 +5929,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         }
         if (ddlRollbackPlans is { Count: > 0 })
         {
-            foreach ((PageCache rbCache, List<PageEdit> reserveEdits, List<uint> reservedPages, List<PageEdit> countEdits, bool splitClose) in ddlRollbackPlans)
+            foreach ((PageCache rbCache, List<PageEdit> reserveEdits, List<uint> reservedPages, List<uint> rbAllocatedPages, List<PageEdit> countEdits, List<(uint Page, int RowCountDelta, int[] UniqueIncrements)> carryDeltas, bool splitClose) in ddlRollbackPlans)
             {
                 LockResource[] footprint = reserveEdits.Count > 0
                     ? [new LockResource(FormatDescriptor.Jet4Family.Map.GlobalMapPage, LockPurpose.Map)]
@@ -5809,11 +5956,64 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                     {
                         _releaseAtClose[rbCache] = relList = [];
                     }
-                    foreach (uint pg in reservedPages)
+                    if (rbAllocatedPages.Count > 0 && rbAllocatedPages.Count < reservedPages.Count)
                     {
-                        if (!relList.Contains(pg))
+                        // evidence/r-q63-ready-gate/ado-batch-and-cursor-visibility-accdb (d02599cf7d.a1 calls 82-96) and
+                        // evidence/r-oledb-odbc/txn-ddl-rollback (a6ef84f627.a1 & b6e0df0330.a1 calls 10-96, +6 pages):
+                        // keep the unused suffix of the reserved 32-page ACCDB extent in _sessionReservedExtent (and _releaseAtClose)
+                        // while tracking the rolled-back pages in _pendingRolledBackPages so either an immediate Close frees all
+                        // 32 pages identically (r-q28/r-q53/r-q94) or a subsequent same-session BeginTrans skips the rolled-back
+                        // gap pages and commits the next pages from the same extent.
+                        List<uint> remainingReserved = new(reservedPages.Count - rbAllocatedPages.Count);
+                        foreach (uint pg in reservedPages)
                         {
-                            relList.Add(pg);
+                            if (!rbAllocatedPages.Contains(pg))
+                            {
+                                remainingReserved.Add(pg);
+                                if (!relList.Contains(pg))
+                                {
+                                    relList.Add(pg);
+                                }
+                            }
+                        }
+                        _sessionReservedExtent[rbCache] = remainingReserved;
+                        _pendingTxnDdlReservedGap.Add(rbCache);
+                        if (!_pendingRolledBackPages.TryGetValue(rbCache, out List<uint>? rbList))
+                        {
+                            _pendingRolledBackPages[rbCache] = rbList = [];
+                        }
+                        foreach (uint pg in rbAllocatedPages)
+                        {
+                            if (!rbList.Contains(pg))
+                            {
+                                rbList.Add(pg);
+                            }
+                        }
+                        foreach ((uint catPage, int rcDelta, int[] uqInc) in carryDeltas)
+                        {
+                            (PageCache, uint) key = (rbCache, catPage);
+                            if (rcDelta != 0)
+                            {
+                                _pendingDdlRollbackRowCountDeltas[key] = _pendingDdlRollbackRowCountDeltas.GetValueOrDefault(key) + rcDelta;
+                            }
+                            if (uqInc.Length > 0)
+                            {
+                                if (!_pendingDdlRollbackUniqueEntryCounts.TryGetValue(key, out List<int>? list))
+                                {
+                                    _pendingDdlRollbackUniqueEntryCounts[key] = list = [];
+                                }
+                                list.AddRange(uqInc);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        foreach (uint pg in reservedPages)
+                        {
+                            if (!relList.Contains(pg))
+                            {
+                                relList.Add(pg);
+                            }
                         }
                     }
                 }
@@ -7395,12 +7595,19 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                 }
                 if (physical.ConsumedReservedPages.Count > 0)
                 {
-                    if (InExplicitTransaction
-                        && !(_frames.Count == 1
-                            && InStatement
-                            && !Jet4MdbHeader(physical.File)
-                            && _rollbackExtentPending.Contains(physical.File)
-                            && SharedRollbackExtent.IsActiveShared(physical.File)))
+                    bool allowSharedRollbackStatementConsume = _frames.Count == 1
+                        && InStatement
+                        && !Jet4MdbHeader(physical.File)
+                        && _rollbackExtentPending.Contains(physical.File)
+                        && SharedRollbackExtent.IsActiveShared(physical.File);
+                    // evidence/r-oledb-odbc/txn-ddl-rollback (a6ef84f627.a1 & b6e0df0330.a1 call 60: INSERT INTO TxnDdl VALUES (1)
+                    // inside depth-1 BeginTrans immediately after CREATE TABLE TxnDdl (ID LONG) consumed reserved pages):
+                    bool allowTxnCreatedTableInsertConsume = _frames.Count == 1
+                        && change.Kind == RowChangeKind.Insert
+                        && !IsExclusive(physical.File)
+                        && !Jet4MdbHeader(physical.File)
+                        && _frames[0].IsTxnCreatedTable(physical.File, change.Table.TableName);
+                    if (InExplicitTransaction && !allowSharedRollbackStatementConsume && !allowTxnCreatedTableInsertConsume)
                     {
                         return new AcceptOutcome(false, null, MutationOpen.Publication, "consuming pages from a session page-1 extent reservation inside BeginTrans is not recorded (r-q42-field-rule-and)");
                     }
@@ -7803,6 +8010,20 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                         }
                         depth0CarryRemovals ??= new StagedCommitRemovals();
                         (depth0CarryRemovals.CarryKeys ??= []).Add(key);
+                        if (_deferredCloseEdits.TryGetValue(file, out List<PageEdit>? depth0Deferred))
+                        {
+                            for (int di = 0; di < depth0Deferred.Count; di++)
+                            {
+                                PageEdit ce = depth0Deferred[di];
+                                if (ce.Page == key.cPage
+                                    && ce.Role == PageRole.Catalog
+                                    && ce.Delta is TableDefCounterSnapshotDelta
+                                    && !IsDeferredCloseEditStaged(file, ce))
+                                {
+                                    (depth0CarryRemovals.DeferredCloseEdits ??= []).Add(ce);
+                                }
+                            }
+                        }
                     }
                 }
                 if (carryScoped)
@@ -8149,6 +8370,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         _stagedCommitRemovals.Remove(cache);
         _pendingReservedGap.Remove(cache);
         _pendingSql3010ReservedGap.Remove(cache);
+        _pendingTxnDdlReservedGap.Remove(cache);
         _pendingRetiredChainPages.Remove(cache);
         cache.UnregisterRollbackExtentOwner(Locker);
         if (ownedRollbackExtent && !cache.HasPendingRollbackExtent)
