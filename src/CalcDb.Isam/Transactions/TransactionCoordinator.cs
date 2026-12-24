@@ -356,6 +356,8 @@ public sealed class PooledCloseObligations
 
     public bool CloseCommitRequired { get; set; }
 
+    public bool FoldedCloseCommitRequired { get; set; }
+
     public bool SplitDeferredCloseEdits { get; set; }
 
     public bool PendingReservedGap { get; set; }
@@ -387,6 +389,7 @@ public sealed class PooledCloseObligations
         || ReservedExtent
         || ReusableExtentSession
         || CloseCommitRequired
+        || FoldedCloseCommitRequired
         || SplitDeferredCloseEdits
         || PendingReservedGap
         || PendingSql3010ReservedGap
@@ -408,6 +411,7 @@ public sealed class PooledCloseObligations
         ReservedExtent = false;
         ReusableExtentSession = false;
         CloseCommitRequired = false;
+        FoldedCloseCommitRequired = false;
         SplitDeferredCloseEdits = false;
         PendingReservedGap = false;
         PendingSql3010ReservedGap = false;
@@ -1030,6 +1034,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
     private readonly HashSet<PageCache> _rollbackExtentPending = [];
     private readonly Dictionary<PageCache, List<uint>> _pendingGroup2AllocatedPages = [];
     private readonly HashSet<PageCache> _closeCommitRequired = [];
+    private readonly HashSet<PageCache> _foldedCloseCommitRequired = [];
     private readonly Dictionary<PageCache, List<PageEdit>> _deferredCloseEdits = [];
     private readonly HashSet<PageCache> _splitDeferredCloseEdits = [];
     private readonly Dictionary<(PageCache Cache, uint Page), int> _pendingDdlRollbackRowCountDeltas = [];
@@ -1308,6 +1313,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         || (_pendingRolledBackPages.TryGetValue(cache, out List<uint>? pendingRb) && pendingRb.Count > 0)
         || _deferredCatalogCommit.ContainsKey(cache)
         || _closeCommitRequired.Contains(cache)
+        || _foldedCloseCommitRequired.Contains(cache)
         || _deferredCloseEdits.ContainsKey(cache);
 
     public bool HasParticipant(PageCache cache) => _participants.ContainsKey(cache);
@@ -1356,6 +1362,10 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         if (_closeCommitRequired.Remove(cache))
         {
             target.CloseCommitRequired = true;
+        }
+        if (_foldedCloseCommitRequired.Remove(cache))
+        {
+            target.FoldedCloseCommitRequired = true;
         }
         if (_deferredCloseEdits.Remove(cache, out List<PageEdit>? closeEdits) && closeEdits.Count > 0)
         {
@@ -1439,6 +1449,10 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         if (source.CloseCommitRequired)
         {
             _closeCommitRequired.Add(cache);
+        }
+        if (source.FoldedCloseCommitRequired)
+        {
+            _foldedCloseCommitRequired.Add(cache);
         }
         if (source.SplitDeferredCloseEdits)
         {
@@ -1611,6 +1625,14 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
     /// touched (<c>evidence/r-q47-bigint-expr-edges/reldel-noenforce-accdb</c>, <c>reldel-noenforce-mdb</c>).
     /// </summary>
     public void MarkCloseCommitRequired(PageCache cache) => _closeCommitRequired.Add(cache);
+
+    /// <summary>
+    /// Marks that <paramref name="cache"/> requires at least one closing page-0 commit (e.g. non-allocating shared-LVAL
+    /// <c>ALTER TABLE ADD CONSTRAINT CHECK</c> in <c>evidence/r-oledb-odbc/create-accdb</c>, <c>create-mdb</c>,
+    /// <c>create-v2-accdb</c>, <c>create-v2-mdb</c>), folded into the single Close commit if a later statement in the
+    /// same session also allocates or frees pages (never triggering an extra second Close commit when <c>frees.Count &gt; 0</c>).
+    /// </summary>
+    public void MarkFoldedCloseCommitRequired(PageCache cache) => _foldedCloseCommitRequired.Add(cache);
 
     /// <summary>
     /// Buffer catalog count edits (e.g. rolled-back <c>MSysObjects</c>/<c>MSysACEs</c> increments from failed
@@ -8213,8 +8235,56 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         {
             return (MutationOpen.Publication, "this Workspace's accepted changes of the file are not published: a closing commit would publish beside them");
         }
-        if (_deferredCatalogCommit.ContainsKey(cache))
+        if (_deferredCatalogCommit.TryGetValue(cache, out DeferredCatalogCommit? pendingDeferred))
         {
+            // evidence/r-fix-cat-txn/create-catalog-accdb (f64d431c1e.a1) & evidence/r-fix-cat-txn/create-catalog-mdb
+            // (9f4fcccda2.a1): in an exclusive session, Database.Close combines a pending DeferredCatalogCommitKind.QueryDef
+            // (MSysQueries counts) with disjoint deferred Close edits (e.g. SetTableAttributes Flags |= 1) into a single
+            // Close commit (+1 on 0xE00: 0x010E -> 0x010F) when no pages are released at Close.
+            List<PageEdit>? exclCloseEdits = null;
+            bool canCombineExclusiveQueryDefAndCloseEdits = IsExclusive(cache)
+                && pendingDeferred.Kind == DeferredCatalogCommitKind.QueryDef
+                && !_splitDeferredCloseEdits.Contains(cache)
+                && !_rollbackExtentPending.Contains(cache)
+                && (!_releaseAtClose.TryGetValue(cache, out List<uint>? relCheck) || relCheck.Count == 0)
+                && (!_pendingRolledBackPages.TryGetValue(cache, out List<uint>? rbCheck) || rbCheck.Count == 0)
+                && _deferredCloseEdits.TryGetValue(cache, out exclCloseEdits)
+                && exclCloseEdits.Count > 0
+                && !pendingDeferred.Edits.Any(pe => exclCloseEdits.Any(ce => ce.Page == pe.Page));
+            if (canCombineExclusiveQueryDefAndCloseEdits)
+            {
+                List<PageEdit> combinedEdits = [.. pendingDeferred.Edits, .. exclCloseEdits!];
+                List<LockResource> combinedFootprint = [.. pendingDeferred.Footprint];
+                HashSet<ulong> lockedPages = [.. pendingDeferred.Footprint.Select(f => f.Page)];
+                foreach (PageEdit edit in exclCloseEdits!)
+                {
+                    if (lockedPages.Add(edit.Page))
+                    {
+                        combinedFootprint.Add(new LockResource(edit.Page, LockPurpose.TableDef));
+                    }
+                }
+                (MutationOpen combOpen, string? combDetail) = PublishNonTransactional(
+                    cache,
+                    combinedEdits,
+                    [.. combinedFootprint],
+                    CommitMode.Immediate,
+                    MutationErrorSource.Workspace,
+                    out MutationError? combError,
+                    allowDuringRollbackExtent: true,
+                    allowPendingDeferredCatalogCommit: true,
+                    allowPendingDeferredWholePage: true);
+                if (combError is { } combRefused)
+                {
+                    return (MutationOpen.Publication, $"the combined closing commit: {combRefused.Describe()}");
+                }
+                if (combOpen != MutationOpen.None)
+                {
+                    return (combOpen, combDetail);
+                }
+                _deferredCatalogCommit.Remove(cache);
+                ClearCloseState(cache, ownedRollbackExtent: false);
+                return (MutationOpen.None, null);
+            }
             (MutationOpen defOpen, string? defDetail) = FlushDeferredCatalogCommit(cache);
             if (defOpen != MutationOpen.None)
             {
@@ -8343,7 +8413,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             }
         }
         bool hadExtraCloseCommit = _closeCommitRequired.Contains(cache) && !wroteSplitDeferred && frees.Count > 0;
-        if (released is { Count: > 0 } && frees.Count == 0 && !_allocatedGlobalMap.Contains(cache) && !_closeCommitRequired.Contains(cache))
+        if (released is { Count: > 0 } && frees.Count == 0 && !_allocatedGlobalMap.Contains(cache) && !_closeCommitRequired.Contains(cache) && !_foldedCloseCommitRequired.Contains(cache))
         {
             ClearCloseState(cache, ownedRollbackExtent);
             return (MutationOpen.None, null);
@@ -8392,6 +8462,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         _rollbackExtentPending.Remove(cache);
         _pendingGroup2AllocatedPages.Remove(cache);
         _closeCommitRequired.Remove(cache);
+        _foldedCloseCommitRequired.Remove(cache);
         _deferredCloseEdits.Remove(cache);
         _splitDeferredCloseEdits.Remove(cache);
         foreach ((PageCache Cache, uint Page) key in _pendingDdlRollbackRowCountDeltas.Keys.Where(k => ReferenceEquals(k.Cache, cache)).ToArray())

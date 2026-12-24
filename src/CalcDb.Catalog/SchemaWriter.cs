@@ -5378,23 +5378,33 @@ public sealed partial class SchemaWriter
 
         PrivateOverlay? checkOverlay = EffectiveOverlay(workspace);
         ulong checkExtent = EffectiveExtent(checkOverlay);
+        bool exclusiveSession = workspace.IsExclusiveSession(_cache);
         if (PrepareCheckConstraintState(
             entry,
             request.ConstraintName,
             parsedExpr,
             isJet4Mdb,
+            exclusiveSession,
             checkOverlay,
             checkExtent,
             out int nextId,
             out IReadOnlyList<string> explicitNames,
             out PropertyMap[] newPropMaps,
             out bool updatesExistingLvProp,
-            out bool hadExistingCheckConstraints) is { } checkRefusal)
+            out bool hadExistingCheckConstraints,
+            out bool reusedSharedLvProp) is { } checkRefusal)
         {
             return new SchemaOutcome(checkRefusal, default, _pageCount);
         }
 
         int publicationsBefore = workspace.Publications.Count;
+        if (reusedSharedLvProp && (workspace.NeedsCloseCommit(_cache) || publicationsBefore > 0))
+        {
+            return new SchemaOutcome(
+                new SchemaRefusal(null, $"ALTER TABLE ADD CONSTRAINT CHECK on table '{entry.Name}' sharing an existing MSysObjects.LvProp LVAL page in a non-fresh session (prior publications or pending Close commit) is not recorded (evidence/r-oledb-odbc/create-accdb, evidence/r-oledb-odbc/create-mdb record a fresh session)"),
+                default,
+                _pageCount);
+        }
         if (updatesExistingLvProp && !workspace.NeedsCloseCommit(_cache))
         {
             if (isJet4Mdb && hadExistingCheckConstraints)
@@ -5430,7 +5440,23 @@ public sealed partial class SchemaWriter
                 dateCreateBits,
                 dateUpdateBits,
                 sessionReserved,
-                out extent));
+                out extent,
+                allowSharedLvalPage: reusedSharedLvProp));
+        if (reusedSharedLvProp
+            && workspace.Publisher is not null
+            && Published(accepted)
+            && !workspace.NeedsCloseCommit(_cache)
+            && publicationsBefore == 0)
+        {
+            // evidence/r-oledb-odbc/create-accdb (da5b2f3076.a1, 0xE02=0x0104 across CHECK + CREATE TABLE Cmp + INSERT + Close),
+            // evidence/r-oledb-odbc/create-mdb (9313b42430.a1, 0xE02=0x0102 across CHECK + Close),
+            // evidence/r-oledb-odbc/create-v2-accdb (551b9eab3f.a1, 0xE02=0x0104),
+            // evidence/r-oledb-odbc/create-v2-mdb (9cf03f6cfa.a1, 0xE02=0x0102):
+            // a fresh shared ADO session that appends CheckConstraints onto an existing MSysObjects.LvProp FreeMap LVAL
+            // page (0 pages allocated) advances page 0 +3586 by +1 at Execute and marks a folded Close commit (+1 at Close
+            // if no further page allocations occur, or folded into the single Close commit if a later statement allocates/frees).
+            workspace.MarkFoldedCloseCommitRequired(_cache);
+        }
         if (updatesExistingLvProp
             && (!isJet4Mdb || !hadExistingCheckConstraints)
             && workspace.Publisher is not null
@@ -9348,14 +9374,15 @@ public sealed partial class SchemaWriter
 
     /// <summary>
     /// Attached DAO <c>_TableDef.Attributes = value</c> put on an ACCDB database (W-07 / R-CAT-1;
-    /// <c>evidence/r-q57-ready-gate/rename-index-and-tdef-attrs-accdb</c>): maps <c>dbHiddenObject (1)</c> onto
+    /// <c>evidence/r-q57-ready-gate/rename-index-and-tdef-attrs-accdb</c>) or <c>dbHiddenObject (1)</c> on an exclusive
+    /// Jet 4 MDB database (<c>evidence/r-fix-cat-txn/create-catalog-mdb</c>): maps <c>dbHiddenObject (1)</c> onto
     /// <c>Flags |= 1</c> and <c>dbSystemObject (0x80000000)</c> onto <c>Flags |= 0x80000002</c> together with
     /// <c>MSysObjects.DateUpdate</c>, queued in <see cref="TransactionCoordinator.AppendDeferredCloseEdits"/> so 0 bytes
     /// reach disk until <c>Database.Close</c>.
     /// </summary>
     public SchemaOutcome SetTableAttributes(TransactionCoordinator workspace, SetTableAttributesRequest request, ulong dateUpdateBits)
     {
-        if (FileRefusal(allowJet4Mdb: false) is { } file)
+        if (FileRefusal(allowJet4Mdb: true, out bool isJet4Mdb) is { } file)
         {
             return new SchemaOutcome(file, default, _pageCount);
         }
@@ -9364,6 +9391,12 @@ public sealed partial class SchemaWriter
             return new SchemaOutcome(new SchemaRefusal(null, "SetTableAttributes inside BeginTrans is not recorded"), default, _pageCount);
         }
         bool exclusiveSession = workspace.IsExclusiveSession(_cache);
+        // evidence/r-fix-cat-txn/create-catalog-mdb (9f4fcccda2.a1 call 19, frozen output r-fix-cat-txn-catalog-mdb.mdb):
+        // Jet 4 MDB SetTableAttributes is recorded only for exclusive dbHiddenObject (1).
+        if (isJet4Mdb && (!exclusiveSession || request.Attributes != 1))
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"SetTableAttributes 0x{request.Attributes:X8} on {(exclusiveSession ? "exclusive" : "shared")} Jet 4 MDB is not recorded (only exclusive Jet 4 MDB dbHiddenObject=1 is recorded: evidence/r-fix-cat-txn/create-catalog-mdb)"), default, _pageCount);
+        }
         // r-def-cat-txn/rb-compact-hidden-attributes (2b2fad159c.a1 call 11): dbHiddenObject (1) is recorded in an exclusive ACCDB session.
         if (exclusiveSession && request.Attributes != 1)
         {
@@ -16224,19 +16257,22 @@ public sealed partial class SchemaWriter
         string constraintName,
         CheckConstraintExpression parsedExpr,
         bool isJet4Mdb,
+        bool isExclusiveSession,
         PrivateOverlay? overlay,
         ulong extent,
         out int nextId,
         out IReadOnlyList<string> explicitNames,
         out PropertyMap[] newPropMaps,
         out bool updatesExistingLvProp,
-        out bool hadExistingCheckConstraints)
+        out bool hadExistingCheckConstraints,
+        out bool reusedSharedLvProp)
     {
         nextId = int.MinValue;
         explicitNames = [];
         newPropMaps = [];
         updatesExistingLvProp = false;
         hadExistingCheckConstraints = false;
+        reusedSharedLvProp = false;
 
         PrivateOverlay? effectiveOverlay = overlay ?? _overlay;
         var source = new PageSource(_cache, effectiveOverlay);
@@ -16457,42 +16493,89 @@ public sealed partial class SchemaWriter
             {
                 return new SchemaRefusal(null, $"MSysObjects.LvProp free map cannot be read: {freeMapFailure?.Predicate}");
             }
-            if (freePages.Count > 0)
+            if (freePages.Count > 1)
             {
-                return new SchemaRefusal(null, $"MSysObjects.LvProp free map already holds {freePages.Count} page(s) ({string.Join(", ", freePages)}): sharing an MSysObjects.LvProp LVAL page with another table is not recorded");
+                return new SchemaRefusal(null, $"MSysObjects.LvProp free map already holds {freePages.Count} page(s) ({string.Join(", ", freePages)}): choosing among multiple shared MSysObjects.LvProp LVAL pages for ALTER TABLE ADD CONSTRAINT CHECK is not recorded (evidence/r-oledb-odbc/create-accdb, evidence/r-oledb-odbc/create-mdb record 1 free LVAL page)");
             }
-            int freeAfter = (_d.PageSize - _d.DataPage.SlotBase) - (newBlob.Length + _d.DataPage.SlotEntryBytes);
-            if (freeAfter < LvalFreeMapStaysAtOrAbove)
+            if (freePages.Count == 1)
             {
-                return new SchemaRefusal(null, $"MSysObjects.LvProp LVAL page for CheckConstraints would keep {freeAfter} free bytes (< {LvalFreeMapStaysAtOrAbove}): leaving or uncertain MSysObjects.LvProp free map is not recorded");
+                // evidence/r-oledb-odbc/create-accdb (da5b2f3076.a1, page 46 row 6),
+                // evidence/r-oledb-odbc/create-mdb (9313b42430.a1, page 23 row 6),
+                // evidence/r-oledb-odbc/create-v2-accdb (551b9eab3f.a1, page 46 row 6),
+                // evidence/r-oledb-odbc/create-v2-mdb (9cf03f6cfa.a1, page 23 row 6):
+                // in a shared ADO session, when a table with Inline MSysObjects.LvProp appends CheckConstraints and
+                // MSysObjects.LvProp FreeMap holds 1 existing LVAL page with room, ACE appends onto that shared LVAL page
+                // without allocating a new page.
+                if (oldPlan is null)
+                {
+                    return new SchemaRefusal(null, $"ALTER TABLE ADD CONSTRAINT CHECK on table '{entry.Name}' with null MSysObjects.LvProp sharing LVAL page {freePages[0]} is not recorded (evidence/r-oledb-odbc/create-accdb, evidence/r-oledb-odbc/create-mdb record Inline MSysObjects.LvProp)");
+                }
+                if (isExclusiveSession)
+                {
+                    return new SchemaRefusal(null, $"ALTER TABLE ADD CONSTRAINT CHECK sharing MSysObjects.LvProp LVAL page {freePages[0]} in an exclusive session is not recorded (evidence/r-oledb-odbc/create-accdb, evidence/r-oledb-odbc/create-mdb record shared ADO sessions)");
+                }
+                uint sharedPage = freePages[0];
+                byte[]? sharedCopy = PinCopy(source, sharedPage);
+                if (sharedCopy is null)
+                {
+                    return new SchemaRefusal(null, $"MSysObjects.LvProp LVAL page {sharedPage} could not be pinned");
+                }
+                if (!DataPages.IsLvalPage(sharedCopy, _d))
+                {
+                    return new SchemaRefusal(null, $"MSysObjects.LvProp free-map page {sharedPage} is not an LVAL page");
+                }
+                int freeBytes = (int)_d.DataPage.FreeCount.Read(sharedCopy);
+                int rowCount = (int)_d.DataPage.RowCount.Read(sharedCopy);
+                if (freeBytes < newBlob.Length + _d.DataPage.SlotEntryBytes || rowCount >= _d.DataPage.WriterSlotLimit)
+                {
+                    return new SchemaRefusal(null, $"CheckConstraints property blob ({newBlob.Length} bytes) does not fit on shared MSysObjects.LvProp LVAL page {sharedPage} ({freeBytes} free bytes, {rowCount} slots): spilling CheckConstraints LvProp past a full shared LVAL page is not recorded");
+                }
+                if (!DataPages.TryAppendRow(sharedCopy, newBlob, _d, out _, out string? dryAppendFail, lval: true))
+                {
+                    return new SchemaRefusal(null, $"MSysObjects.LvProp shared LVAL page {sharedPage} dry-run append: {dryAppendFail}");
+                }
+                int remainingFree = (int)_d.DataPage.FreeCount.Read(sharedCopy);
+                if (remainingFree < LvalFreeMapStaysAtOrAbove)
+                {
+                    return new SchemaRefusal(null, $"MSysObjects.LvProp shared LVAL page {sharedPage} would keep {remainingFree} free bytes (< {LvalFreeMapStaysAtOrAbove}): leaving or uncertain MSysObjects.LvProp free map is not recorded");
+                }
+                reusedSharedLvProp = true;
             }
-            byte[]? page1 = PinCopy(source, _d.Map.GlobalMapPage);
-            if (page1 is null)
+            else
             {
-                return new SchemaRefusal(null, $"the global map page {_d.Map.GlobalMapPage} could not be pinned");
-            }
-            if (MapPages.InlinePages(page1, _d.Map.GlobalFreeSlot, _d, out string? globalFailure) is not { } globalFree || globalFree.Count < 1)
-            {
-                return new SchemaRefusal(null, "the global map: " + (globalFailure ?? "no free page available for MSysObjects.LvProp"));
-            }
-            uint allocatedPage = globalFree[0];
-            if (allocatedPage >= InlineMapPageLimit)
-            {
-                return new SchemaRefusal(null, $"MSysObjects.LvProp allocation reaches page {allocatedPage} (>= {InlineMapPageLimit}): MSysObjects.LvProp inline map only covers pages < {InlineMapPageLimit}");
-            }
-            byte[]? ownedMapPage = PinCopy(source, lvMaps.OwnedMap.Page);
-            byte[]? freeMapPage = lvMaps.FreeMap.Page == lvMaps.OwnedMap.Page ? ownedMapPage : PinCopy(source, lvMaps.FreeMap.Page);
-            if (ownedMapPage is null || freeMapPage is null)
-            {
-                return new SchemaRefusal(null, $"MSysObjects.LvProp map page {lvMaps.OwnedMap.Page}/{lvMaps.FreeMap.Page} could not be pinned");
-            }
-            if (!MapPages.TryInlineBit(ownedMapPage, lvMaps.OwnedMap.Row, allocatedPage, _d, out _, out _, out string? ownedFail))
-            {
-                return new SchemaRefusal(null, $"MSysObjects.LvProp owned inline map cannot address page {allocatedPage}: {ownedFail}");
-            }
-            if (!MapPages.TryInlineBit(freeMapPage, lvMaps.FreeMap.Row, allocatedPage, _d, out _, out _, out string? freeFail))
-            {
-                return new SchemaRefusal(null, $"MSysObjects.LvProp free inline map cannot address page {allocatedPage}: {freeFail}");
+                int freeAfter = (_d.PageSize - _d.DataPage.SlotBase) - (newBlob.Length + _d.DataPage.SlotEntryBytes);
+                if (freeAfter < LvalFreeMapStaysAtOrAbove)
+                {
+                    return new SchemaRefusal(null, $"MSysObjects.LvProp LVAL page for CheckConstraints would keep {freeAfter} free bytes (< {LvalFreeMapStaysAtOrAbove}): leaving or uncertain MSysObjects.LvProp free map is not recorded");
+                }
+                byte[]? page1 = PinCopy(source, _d.Map.GlobalMapPage);
+                if (page1 is null)
+                {
+                    return new SchemaRefusal(null, $"the global map page {_d.Map.GlobalMapPage} could not be pinned");
+                }
+                if (MapPages.InlinePages(page1, _d.Map.GlobalFreeSlot, _d, out string? globalFailure) is not { } globalFree || globalFree.Count < 1)
+                {
+                    return new SchemaRefusal(null, "the global map: " + (globalFailure ?? "no free page available for MSysObjects.LvProp"));
+                }
+                uint allocatedPage = globalFree[0];
+                if (allocatedPage >= InlineMapPageLimit)
+                {
+                    return new SchemaRefusal(null, $"MSysObjects.LvProp allocation reaches page {allocatedPage} (>= {InlineMapPageLimit}): MSysObjects.LvProp inline map only covers pages < {InlineMapPageLimit}");
+                }
+                byte[]? ownedMapPage = PinCopy(source, lvMaps.OwnedMap.Page);
+                byte[]? freeMapPage = lvMaps.FreeMap.Page == lvMaps.OwnedMap.Page ? ownedMapPage : PinCopy(source, lvMaps.FreeMap.Page);
+                if (ownedMapPage is null || freeMapPage is null)
+                {
+                    return new SchemaRefusal(null, $"MSysObjects.LvProp map page {lvMaps.OwnedMap.Page}/{lvMaps.FreeMap.Page} could not be pinned");
+                }
+                if (!MapPages.TryInlineBit(ownedMapPage, lvMaps.OwnedMap.Row, allocatedPage, _d, out _, out _, out string? ownedFail))
+                {
+                    return new SchemaRefusal(null, $"MSysObjects.LvProp owned inline map cannot address page {allocatedPage}: {ownedFail}");
+                }
+                if (!MapPages.TryInlineBit(freeMapPage, lvMaps.FreeMap.Row, allocatedPage, _d, out _, out _, out string? freeFail))
+                {
+                    return new SchemaRefusal(null, $"MSysObjects.LvProp free inline map cannot address page {allocatedPage}: {freeFail}");
+                }
             }
         }
         else
@@ -16573,15 +16656,18 @@ public sealed partial class SchemaWriter
         ulong dateCreateBits,
         ulong dateUpdateBits,
         IReadOnlyList<uint> sessionReserved,
-        out ulong extent)
+        out ulong extent,
+        bool allowSharedLvalPage = false)
     {
         extent = _pageCount;
         var work = new Work(p);
         var allocator = new PageAllocator(_cache, _d, _pageCount, sessionReserved);
         List<uint> releasedAtClose = [];
         // Update the table's MSysObjects row first (resizes/rewrites LvProp and DateUpdate) so the new Type 9 row
-        // lands right below it on page 17, matching alt-check-empty-*, alt-check-two-accdb-ado, and chk-lvprop-* byte-for-byte.
-        if (!ApplyObjectProperties(work, p.Overlay, allocator, entry.Root, newPropMaps, dateUpdateBits, releasedAtClose, explicitNames: explicitNames))
+        // lands right below it on page 17, matching alt-check-empty-*, alt-check-two-accdb-ado, chk-lvprop-*,
+        // evidence/r-oledb-odbc/create-accdb, evidence/r-oledb-odbc/create-mdb, evidence/r-oledb-odbc/create-v2-accdb,
+        // and evidence/r-oledb-odbc/create-v2-mdb byte-for-byte.
+        if (!ApplyObjectProperties(work, p.Overlay, allocator, entry.Root, newPropMaps, dateUpdateBits, releasedAtClose, explicitNames: explicitNames, allowSharedLvalPage: allowSharedLvalPage))
         {
             return work.NotWritten();
         }
