@@ -242,8 +242,10 @@ public static unsafe partial class TypeLibrary
     }
 
     /// <summary>
-    /// Materializes a companion library (e.g. ADOX; BUG-CRB-031, II-13 §11) into a process-scoped temporary image and
-    /// loads it via <c>LoadTypeLibEx</c> (falling back to the built in-memory <c>ITypeLib</c> if reload fails) without
+    /// Materializes a companion library (e.g. ADOX; BUG-CRB-031, II-13 §11) into a process-scoped temporary image,
+    /// releases the <c>ICreateTypeLib2</c> creator, and loads the saved disk image via <c>LoadTypeLibEx</c> so
+    /// <c>TLIBATTR.wLibFlags</c> reports <c>LIBFLAG_FHASDISKIMAGE</c> (<c>8</c>;
+    /// <c>evidence/r-oledb-odbc/act-describe-companion-libraries</c> <c>e074bad337.a1</c> call 3), without
     /// modifying <see cref="BuildFailureStep"/> or the primary deployment directory.
     /// </summary>
     private static int LoadOrBuildCompanion(LibraryDecl decl, out nint library)
@@ -265,15 +267,18 @@ public static unsafe partial class TypeLibrary
             TryDeleteFile(tempPath);
             return hr < 0 ? hr : HResults.E_UNEXPECTED;
         }
+        // Release the ICreateTypeLib2 creator before LoadTypeLibEx so oleaut32 loads the saved disk image
+        // with LIBFLAG_FHASDISKIMAGE (8) instead of reusing/falling back to the in-memory creator (flags 0;
+        // evidence/r-oledb-odbc/act-describe-companion-libraries e074bad337.a1 call 3).
+        Release(built);
         int loadHr = OleAut.LoadTypeLibEx(tempPath, 2 /* REGKIND_NONE */, out nint loaded);
         if (loadHr >= 0 && loaded != 0)
         {
-            Release(built);
             library = loaded;
             return loadHr;
         }
-        library = built;
-        return HResults.S_OK;
+        TryDeleteFile(tempPath);
+        return loadHr < 0 ? loadHr : HResults.E_UNEXPECTED;
     }
 
     /// <summary>The directory of the native CalcDb.dll; under a managed host, the application's base directory.</summary>

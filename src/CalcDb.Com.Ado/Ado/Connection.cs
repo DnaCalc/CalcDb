@@ -321,6 +321,7 @@ internal sealed class AdoOpenSession : ISqlSessionHost
     private List<MutationSemantics>? _retiredOverlaySemantics;
     private CatalogRelationshipContext? _overlayRelationshipContext;
     private ExpressionRuleBinder? _overlayRuleBinder;
+    private Dictionary<ExplicitFrame, List<ulong>>? _txnExternalPageLocksByFrame;
     private bool _released;
 
     public AdoOpenSession(
@@ -711,6 +712,73 @@ internal sealed class AdoOpenSession : ISqlSessionHost
         }
     }
 
+    public void TrackTxnExternalPageLock(ulong page)
+    {
+        if (Transactions.Depth == 0)
+        {
+            _shared.Core.ReleaseExternalPageLock(page);
+            return;
+        }
+        ExplicitFrame frame = Transactions.Frames[^1];
+        _txnExternalPageLocksByFrame ??= [];
+        if (!_txnExternalPageLocksByFrame.TryGetValue(frame, out List<ulong>? list))
+        {
+            _txnExternalPageLocksByFrame[frame] = list = [];
+        }
+        list.Add(page);
+    }
+
+    public void CommitInnerTxnExternalPageLocks(ExplicitFrame inner)
+    {
+        ExplicitFrame? parent = Transactions.Depth > 0 ? Transactions.Frames[^1] : null;
+        if (parent is null)
+        {
+            ReleaseAllTxnExternalPageLocks();
+            return;
+        }
+        if (_txnExternalPageLocksByFrame is not null
+            && _txnExternalPageLocksByFrame.Remove(inner, out List<ulong>? innerExt)
+            && innerExt.Count > 0)
+        {
+            if (!_txnExternalPageLocksByFrame.TryGetValue(parent, out List<ulong>? parentExt))
+            {
+                _txnExternalPageLocksByFrame[parent] = innerExt;
+            }
+            else
+            {
+                parentExt.AddRange(innerExt);
+            }
+        }
+    }
+
+    public void RollbackInnerTxnExternalPageLocks(ExplicitFrame inner)
+    {
+        if (_txnExternalPageLocksByFrame is not null
+            && _txnExternalPageLocksByFrame.Remove(inner, out List<ulong>? innerExt))
+        {
+            for (int i = innerExt.Count - 1; i >= 0; i--)
+            {
+                _shared.Core.ReleaseExternalPageLock(innerExt[i]);
+            }
+        }
+    }
+
+    public void ReleaseAllTxnExternalPageLocks()
+    {
+        if (_txnExternalPageLocksByFrame is null)
+        {
+            return;
+        }
+        foreach (List<ulong> list in _txnExternalPageLocksByFrame.Values)
+        {
+            for (int i = list.Count - 1; i >= 0; i--)
+            {
+                _shared.Core.ReleaseExternalPageLock(list[i]);
+            }
+        }
+        _txnExternalPageLocksByFrame.Clear();
+    }
+
     public bool HasActiveChunkState()
     {
         foreach (RecordsetObject rs in _openRecordsets)
@@ -818,6 +886,7 @@ internal sealed class AdoOpenSession : ISqlSessionHost
                     ClearOverlaySchemaCache();
                     if (Transactions.Depth == 0)
                     {
+                        ReleaseAllTxnExternalPageLocks();
                         _shared.Core.NotifyTransactionSettled(Transactions.Locker);
                     }
                 }
@@ -865,6 +934,7 @@ internal sealed class AdoOpenSession : ISqlSessionHost
         _boundCommands.Clear();
         _sql?.Dispose();
         _sql = null;
+        ReleaseAllTxnExternalPageLocks();
         _shared.Core.FileCoordinator?.UnregisterLocker(Transactions.Locker);
         ClearOverlaySchemaCache(forceDisposeAll: true);
         Transactions.Dispose();
@@ -3128,6 +3198,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
         {
             return NotImplemented("Connection.CommitTrans with Attributes=262144 (not recorded)");
         }
+        ExplicitFrame committedFrame = tx.Frames[^1];
         bool hadSchemaChanges = tx.Depth == 1 && tx.HasSchemaChanges(_session.Core.Cache);
         if (tx.Depth == 1)
         {
@@ -3163,7 +3234,12 @@ internal sealed unsafe class ConnectionObject : AdoObject
         }
         if (tx.Depth == 0)
         {
+            _session.ReleaseAllTxnExternalPageLocks();
             _session.Core.NotifyTransactionSettled(tx.Locker);
+        }
+        else
+        {
+            _session.CommitInnerTxnExternalPageLocks(committedFrame);
         }
         _session.NotifyTransactionCommitted(tx.Depth);
         if ((_attributes & 131072) != 0)
@@ -3183,7 +3259,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
                 return CallResult.Fail(AdoEditErrors.MapOpen(retainOpen, retainDetail));
             }
         }
-        ClearErrors();
+        // evidence/r-txn-1/local-dao-ado-two-rows (5b1c91d28f.a1 calls 21-31): successful CommitTrans preserves Connection.Errors.
         AdoEvents.CommitTransComplete(_events, null, AdoEventStatus.Ok, this);
         return CallResult.Nothing;
     }
@@ -3232,6 +3308,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
                 "NotModelled.AdoGetChunkNavigation",
                 "Connection.RollbackTrans while an open Recordset has active Field.GetChunk state is not recorded"));
         }
+        ExplicitFrame rolledBackFrame = tx.Frames[^1];
         bool hadSchemaChanges = tx.HasSchemaChanges(_session.Core.Cache);
         ResolutionOutcome res = tx.Rollback();
         if (res.Error is { } mutErr)
@@ -3255,7 +3332,12 @@ internal sealed unsafe class ConnectionObject : AdoObject
         }
         if (tx.Depth == 0)
         {
+            _session.ReleaseAllTxnExternalPageLocks();
             _session.Core.NotifyTransactionSettled(tx.Locker);
+        }
+        else
+        {
+            _session.RollbackInnerTxnExternalPageLocks(rolledBackFrame);
         }
         _session.NotifyTransactionRolledBack(tx.Depth);
         if (_attributes == (131072 | 262144))
@@ -4355,7 +4437,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
         MappedProviderError? TryMapFailure(SqlFailure failure, out Failure? unmodelled) =>
             TryMapActionFailure(session, effectiveSql, editContext, failure, allowAdoConnectionExecute, out unmodelled, parsedShape);
         bool canRetryLock = !DdlParser.IsDdlLeadingKeyword(effectiveSql);
-        ActionOutcome outcome;
+        ActionOutcome outcome = default;
         const double SyncLockWaitMs = 2150.0;
         long waitStart = System.Diagnostics.Stopwatch.GetTimestamp();
         session.Sql.ClearLastLinkedError();
@@ -4390,13 +4472,37 @@ internal sealed unsafe class ConnectionObject : AdoObject
                     while (true)
                     {
                         session.Sql.ClearLastLinkedError();
-                        outcome = ActionExecutor.Execute(
-                            plan,
-                            session.Sql,
-                            128,
-                            boundParams,
-                            ActionErrorSource.AdoCommand,
-                            acceptsFailure: f => TryMapFailure(f, out _) is not null);
+                        List<ulong>? acquiredExternalPages = null;
+                        if (canRetryLock
+                            && !TryPrepareAdoUpdateLocks(
+                                session,
+                                plan,
+                                boundParams,
+                                RemainingExternalLockWait(waitStart, SyncLockWaitMs),
+                                noRecords,
+                                explicitCommand,
+                                out acquiredExternalPages,
+                                out CallResult? externalLockFailure))
+                        {
+                            return externalLockFailure!.Value;
+                        }
+                        outcome = default;
+                        bool executed = false;
+                        try
+                        {
+                            outcome = ActionExecutor.Execute(
+                                plan,
+                                session.Sql,
+                                128,
+                                boundParams,
+                                ActionErrorSource.AdoCommand,
+                                acceptsFailure: f => TryMapFailure(f, out _) is not null);
+                            executed = true;
+                        }
+                        finally
+                        {
+                            SettleAdoUpdateExternalLocks(session, acquiredExternalPages, executed && outcome.Succeeded);
+                        }
                         if (!canRetryLock
                             || outcome.Succeeded
                             || outcome.Failure is not { IsNotModelled: false, Number: 3188 or 3218 }
@@ -4419,18 +4525,50 @@ internal sealed unsafe class ConnectionObject : AdoObject
             // ADO executes action statements atomically (like DAO dbFailOnError = 128).
             // Pass ActionErrorSource.Ado for ad-hoc Connection.Execute and ActionErrorSource.AdoCommand for Command.Execute;
             // never pass ActionErrorSource.Database from ADO.
-            // r-q67-ready-gate/ado-fields-meta-and-read-frozen-accdb (407ca4cf1d.a1 calls 159-189, results-timeout-lock-wait):
-            // Connection.Execute / Command.Execute wait ~2.15s on row/page lock (3188/3218) regardless of CommandTimeout.
+            // r-q67-ready-gate/ado-fields-meta-and-read-frozen-accdb (407ca4cf1d.a1 calls 159-189),
+            // evidence/r-q2-ado-misc/results-timeout-lock-wait (2e260b57a7.a1 calls 14-58):
+            // Connection.Execute / Command.Execute wait ~2.0-2.15s on row/page lock (3188/3218) regardless of CommandTimeout.
             while (true)
             {
                 session.Sql.ClearLastLinkedError();
-                outcome = ActionExecutor.Execute(
-                    effectiveSql,
-                    session.Sql,
-                    128,
-                    null,
-                    allowAdoConnectionExecute ? ActionErrorSource.Ado : ActionErrorSource.AdoCommand,
-                    acceptsFailure: f => TryMapFailure(f, out _) is not null);
+                List<ulong>? acquiredExternalPages = null;
+                if (canRetryLock
+                    && !session.ReadOnly
+                    && parsed is { Kind: ActionKind.Update }
+                    && session.Core.HasExternalLockFile)
+                {
+                    using BoundAction? updatePlan = BoundAction.Prepare(effectiveSql, session.Sql, out _);
+                    if (updatePlan is not null
+                        && !TryPrepareAdoUpdateLocks(
+                            session,
+                            updatePlan,
+                            values: null,
+                            RemainingExternalLockWait(waitStart, SyncLockWaitMs),
+                            noRecords,
+                            explicitCommand,
+                            out acquiredExternalPages,
+                            out CallResult? externalLockFailure))
+                    {
+                        return externalLockFailure!.Value;
+                    }
+                }
+                outcome = default;
+                bool executed = false;
+                try
+                {
+                    outcome = ActionExecutor.Execute(
+                        effectiveSql,
+                        session.Sql,
+                        128,
+                        null,
+                        allowAdoConnectionExecute ? ActionErrorSource.Ado : ActionErrorSource.AdoCommand,
+                        acceptsFailure: f => TryMapFailure(f, out _) is not null);
+                    executed = true;
+                }
+                finally
+                {
+                    SettleAdoUpdateExternalLocks(session, acquiredExternalPages, executed && outcome.Succeeded);
+                }
                 if (!canRetryLock
                     || outcome.Succeeded
                     || outcome.Failure is not { IsNotModelled: false, Number: 3188 or 3218 }
@@ -4502,6 +4640,176 @@ internal sealed unsafe class ConnectionObject : AdoObject
         CallResult result = Object(closed);
         closed.Release();
         return result;
+    }
+
+    private static LockWaitPolicy RemainingExternalLockWait(long waitStart, double budgetMs)
+    {
+        double remainingMs = budgetMs - ElapsedMs(waitStart);
+        if (remainingMs <= 0)
+        {
+            return LockWaitPolicy.NoWait;
+        }
+        int delayMs = Math.Max(1, (int)LockWaitPolicy.Default.Delay.TotalMilliseconds);
+        int retries = Math.Clamp((int)Math.Ceiling(remainingMs / delayMs), 1, LockWaitPolicy.Default.Retries);
+        return new LockWaitPolicy(retries, LockWaitPolicy.Default.Delay);
+    }
+
+    private bool TryPrepareAdoUpdateLocks(
+        AdoOpenSession session,
+        BoundAction plan,
+        IReadOnlyList<NativeVariant?>? values,
+        LockWaitPolicy waitPolicy,
+        bool noRecords,
+        CommandObject? explicitCommand,
+        out List<ulong>? acquiredPages,
+        out CallResult? failure)
+    {
+        acquiredPages = null;
+        failure = null;
+        if (session.ReadOnly
+            || !session.Core.HasExternalLockFile
+            || plan.Kind != ActionKind.Update
+            || plan.UpdateSelect is not null
+            || session.Sql.IsLinkedTargetTable(plan.TargetTable))
+        {
+            return true;
+        }
+        if (plan.Parameters.Count > 0 && (values is null || values.Count < plan.Parameters.Count))
+        {
+            return true;
+        }
+
+        HashSet<ulong> targetPages = [];
+        using (TableCursor? cursor = session.Sql.OpenCursor(plan.TargetTable, out _))
+        {
+            if (cursor is null)
+            {
+                return true;
+            }
+            AdoUpdatePredicateRow? rowAdapter = plan.Where is not null ? new AdoUpdatePredicateRow(cursor, values) : null;
+            for (MoveOutcome step = cursor.MoveFirst(); step == MoveOutcome.Moved; step = cursor.MoveNext())
+            {
+                if (plan.Where is not null)
+                {
+                    RowTest verdict = plan.Where.Test(rowAdapter!);
+                    if (verdict == RowTest.Failed)
+                    {
+                        // Defer expression/subquery failures to ActionExecutor.Execute.
+                        return true;
+                    }
+                    if (verdict == RowTest.NoMatch)
+                    {
+                        continue;
+                    }
+                }
+                if (cursor.CurrentRow is { } current)
+                {
+                    targetPages.Add(current.Page);
+                }
+            }
+        }
+
+        if (targetPages.Count == 0)
+        {
+            return true;
+        }
+
+        List<ulong> sortedPages = [.. targetPages];
+        sortedPages.Sort();
+        List<ulong> held = new(sortedPages.Count);
+        foreach (ulong page in sortedPages)
+        {
+            // In-process contention is handled by ActionExecutor / FileSessionCoordinator so DAO vs ADO
+            // attribution (3260 vs 3218; evidence/r-txn-1/local-dao-ado-two-rows) stays exact.
+            if (session.Core.IsExternalPageLockHeldInProcessByOther(page))
+            {
+                for (int i = held.Count - 1; i >= 0; i--)
+                {
+                    session.Core.ReleaseExternalPageLock(held[i]);
+                }
+                return true;
+            }
+            if (!session.Core.TryAcquireExternalPageLock(page, waitPolicy, out _, out _))
+            {
+                for (int i = held.Count - 1; i >= 0; i--)
+                {
+                    session.Core.ReleaseExternalPageLock(held[i]);
+                }
+                if (session.Core.IsExternalPageLockHeldInProcessByOther(page))
+                {
+                    return true;
+                }
+                // evidence/r-q2-ado-misc/results-timeout-lock-wait (2e260b57a7.a1 calls 14-58),
+                // evidence/r-oledb-odbc/txn-two-process (5e012e129f.a1 calls b:13-24):
+                // Cross-process .laccdb/.ldb page lock on ADO Connection.Execute / Command.Execute UPDATE fails
+                // 0x80004005 (3218 "Could not update; currently locked.", SQLState "3218", NativeError -72156238, IID_ICommand).
+                MappedProviderError lockErr = AdoSqlErrors.CurrentlyLockedOnCommand(session: null);
+                SetProviderError(lockErr.ErrorEntry);
+                EmitFailedExecuteComplete(noRecords, explicitCommand);
+                failure = CallResult.Fail(lockErr.ComFailure);
+                return false;
+            }
+            held.Add(page);
+        }
+
+        ulong[] refreshTargets = new ulong[held.Count + 1];
+        refreshTargets[0] = 0UL;
+        for (int i = 0; i < held.Count; i++)
+        {
+            refreshTargets[i + 1] = held[i];
+        }
+        try
+        {
+            session.Core.RefreshExternallyModifiedPages(refreshTargets);
+        }
+        catch
+        {
+            for (int i = held.Count - 1; i >= 0; i--)
+            {
+                session.Core.ReleaseExternalPageLock(held[i]);
+            }
+            throw;
+        }
+        acquiredPages = held;
+        return true;
+    }
+
+    private static void SettleAdoUpdateExternalLocks(
+        AdoOpenSession session,
+        List<ulong>? acquiredPages,
+        bool succeeded)
+    {
+        if (acquiredPages is not { Count: > 0 })
+        {
+            return;
+        }
+        if (succeeded && session.Transactions.Depth > 0)
+        {
+            foreach (ulong page in acquiredPages)
+            {
+                session.TrackTxnExternalPageLock(page);
+            }
+            return;
+        }
+        for (int i = acquiredPages.Count - 1; i >= 0; i--)
+        {
+            session.Core.ReleaseExternalPageLock(acquiredPages[i]);
+        }
+    }
+
+    private sealed class AdoUpdatePredicateRow(IRecordCursor reader, IReadOnlyList<NativeVariant?>? parameters) : IExpressionRow
+    {
+        private const int ParameterSlot0 = 1 << 20; // Matches CalcDb.Sql.BoundSelect.ParameterSlot0.
+
+        public IRecordCursor? Source(int source) => source == 0 ? reader : null;
+
+        public NativeVariant Slot(int slot)
+        {
+            int index = slot - ParameterSlot0;
+            return parameters is not null && (uint)index < (uint)parameters.Count && parameters[index] is { } value
+                ? value
+                : default;
+        }
     }
 
     /// <summary>

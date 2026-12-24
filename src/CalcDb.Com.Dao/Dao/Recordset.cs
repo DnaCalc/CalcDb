@@ -2072,18 +2072,25 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             && TargetSession.HasExternalLockFile
             && Cursor is IRowPositioned positionedRow
             && positionedRow.CurrentRow is { } currentRow
-            && _externalEditLockPage != currentRow.Page)
+            && _externalEditLockPage != currentRow.Page
+            && !TargetSession.IsExternalPageLockHeldInProcessByOther(currentRow.Page, EngineKind.Ado))
         {
             if (!TargetSession.TryAcquireExternalPageLock(currentRow.Page, Database.Engine.LockWait, out string holderUser, out string holderMachine))
             {
-                if (editLockDelta > 0)
+                if (!TargetSession.IsExternalPageLockHeldInProcessByOther(currentRow.Page, EngineKind.Ado))
                 {
-                    Database.Workspace.ReleaseTxnEditLocks(editLockDelta);
+                    if (editLockDelta > 0)
+                    {
+                        Database.Workspace.ReleaseTxnEditLocks(editLockDelta);
+                    }
+                    return Fail(3260, DaoErrors.RecordLockedByUser(holderUser, holderMachine));
                 }
-                return Fail(3260, DaoErrors.RecordLockedByUser(holderUser, holderMachine));
             }
-            acquiredExternalPage = currentRow.Page;
-            TargetSession.RefreshExternallyModifiedPages(filterPages: [0UL, currentRow.Page]);
+            else
+            {
+                acquiredExternalPage = currentRow.Page;
+                TargetSession.RefreshExternallyModifiedPages(filterPages: [0UL, currentRow.Page]);
+            }
         }
         CallResult editResult = EditPublication.Of(frame.Edit(), Database);
         if (editResult.Failure is null)

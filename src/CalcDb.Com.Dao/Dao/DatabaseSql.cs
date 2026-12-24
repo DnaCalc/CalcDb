@@ -1664,11 +1664,23 @@ internal static class ActionRoute
         List<ulong> held = new(sortedPages.Count);
         foreach (ulong page in sortedPages)
         {
+            if (database.Session.IsExternalPageLockHeldInProcessByOther(page, EngineKind.Ado))
+            {
+                for (int i = held.Count - 1; i >= 0; i--)
+                {
+                    database.Session.ReleaseExternalPageLock(held[i]);
+                }
+                return true;
+            }
             if (!database.Session.TryAcquireExternalPageLock(page, database.Engine.LockWait, out string holderUser, out string holderMachine))
             {
                 for (int i = held.Count - 1; i >= 0; i--)
                 {
                     database.Session.ReleaseExternalPageLock(held[i]);
+                }
+                if (database.Session.IsExternalPageLockHeldInProcessByOther(page, EngineKind.Ado))
+                {
+                    return true;
                 }
                 if ((options & 128) != 0)
                 {
@@ -1695,7 +1707,18 @@ internal static class ActionRoute
         {
             refreshTargets[i + 1] = held[i];
         }
-        database.Session.RefreshExternallyModifiedPages(refreshTargets);
+        try
+        {
+            database.Session.RefreshExternallyModifiedPages(refreshTargets);
+        }
+        catch
+        {
+            for (int i = held.Count - 1; i >= 0; i--)
+            {
+                database.Session.ReleaseExternalPageLock(held[i]);
+            }
+            throw;
+        }
         acquiredPages = held;
         return true;
     }
@@ -1732,12 +1755,17 @@ internal static class ActionRoute
 
     private sealed class UpdatePredicateRow(IRecordCursor reader, IReadOnlyList<NativeVariant?>? parameters) : IExpressionRow
     {
+        private const int ParameterSlot0 = 1 << 20; // Matches CalcDb.Sql.BoundSelect.ParameterSlot0.
+
         public IRecordCursor? Source(int source) => source == 0 ? reader : null;
 
-        public NativeVariant Slot(int slot) =>
-            parameters is not null && (uint)slot < (uint)parameters.Count && parameters[slot] is { } value
+        public NativeVariant Slot(int slot)
+        {
+            int index = slot - ParameterSlot0;
+            return parameters is not null && (uint)index < (uint)parameters.Count && parameters[index] is { } value
                 ? value
                 : default;
+        }
     }
 
     private static CallResult? DenySyntaxLockRefusal(DatabaseObject database, DaoObject caller, ActionSyntax syntax)

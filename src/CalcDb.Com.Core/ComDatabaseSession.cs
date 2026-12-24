@@ -51,6 +51,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
     private readonly Dictionary<ulong, (int RefCount, NativeGrant Grant)> _pageEditLocks = [];
     private ulong _nextNativeLockRequestId;
     private InProcessFileCoordinator? _fileCoordinator;
+    private EngineKind? _attachedEngineKind;
     private ulong _extentPages;
     private string? _schemaFailure;
     private QueryCatalog? _queries;
@@ -123,6 +124,14 @@ public sealed class ComDatabaseSession : IPublicationTarget
 
     /// <summary>True when this shared session holds a live companion <c>.laccdb</c>/<c>.ldb</c> lock file.</summary>
     public bool HasExternalLockFile => !Exclusive && _lockFile is not null && _nativeLocks is not null;
+
+    /// <summary>
+    /// True when another open <see cref="ComDatabaseSession"/> in this process currently holds the OS page lock on
+    /// <paramref name="pageNumber"/> (optionally filtered to <paramref name="requiredHolderKind"/>), distinguishing
+    /// in-process contention from cross-process OS locks.
+    /// </summary>
+    public bool IsExternalPageLockHeldInProcessByOther(ulong pageNumber, EngineKind? requiredHolderKind = null) =>
+        !Exclusive && _fullPath.Length > 0 && SameThreadOsLockTracker.IsHeldByOtherInProcess(this, _fullPath, isTable: false, pageNumber, requiredHolderKind);
 
     /// <summary>Read the user and machine name of another active session in the companion lock file.</summary>
     public bool TryReadExternalLockHolder(out string user, out string machine)
@@ -610,7 +619,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
         }
 
         coordinator.RegisterSession(this, kind, Exclusive, ReadOnly);
-        InstallCoordinatorCallbacks(coordinator);
+        InstallCoordinatorCallbacks(coordinator, kind);
     }
 
     /// <summary>
@@ -636,15 +645,16 @@ public sealed class ComDatabaseSession : IPublicationTarget
         {
             return false;
         }
-        InstallCoordinatorCallbacks(coordinator);
+        InstallCoordinatorCallbacks(coordinator, kind);
         return true;
     }
 
-    private void InstallCoordinatorCallbacks(InProcessFileCoordinator coordinator)
+    private void InstallCoordinatorCallbacks(InProcessFileCoordinator coordinator, EngineKind kind)
     {
         try
         {
             _fileCoordinator = coordinator;
+            _attachedEngineKind = kind;
             if (_file is { } file)
             {
                 file.OnPagesWritten = (pages, extentPages) => coordinator.RecordDiskWrite(this, pages, extentPages, t_activeWriteLocker);
@@ -674,6 +684,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
             }
             Cache.OnWriteLockAcquired = null;
             _fileCoordinator = null;
+            _attachedEngineKind = null;
             FileSessionPool.UnregisterSession(coordinator, this);
             throw;
         }
@@ -1803,6 +1814,27 @@ public sealed class ComDatabaseSession : IPublicationTarget
                 for (int i = 0; i < list.Count; i++)
                 {
                     if (!ReferenceEquals(list[i].Session, requester) && list[i].ThreadId == threadId)
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+        }
+
+        public static bool IsHeldByOtherInProcess(ComDatabaseSession requester, string fullPath, bool isTable, ulong key, EngineKind? requiredHolderKind = null)
+        {
+            lock (Gate)
+            {
+                if (!Active.TryGetValue((fullPath, isTable, key), out List<HolderEntry>? list))
+                {
+                    return false;
+                }
+                for (int i = 0; i < list.Count; i++)
+                {
+                    ComDatabaseSession holder = list[i].Session;
+                    if (!ReferenceEquals(holder, requester)
+                        && (requiredHolderKind is null || holder._attachedEngineKind == requiredHolderKind))
                     {
                         return true;
                     }
