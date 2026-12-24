@@ -49,6 +49,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
     private WindowsNativeRangeAdapter? _nativeLocks;
     private readonly Dictionary<ulong, (int RefCount, NativeGrant ReadGrant, NativeGrant IntentGrant)> _tableOpenLocks = [];
     private readonly Dictionary<ulong, (int RefCount, NativeGrant Grant)> _pageEditLocks = [];
+    private readonly HashSet<ulong> _externalConflictPages = [];
     private ulong _nextNativeLockRequestId;
     private InProcessFileCoordinator? _fileCoordinator;
     private EngineKind? _attachedEngineKind;
@@ -66,6 +67,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
     private bool _collationMade;
     private DateTime _lastObservedDiskWriteUtc;
     private long _lastDiskRefreshTickMs;
+    private bool _hasUnrefreshedExternalOsWrite;
 
     public ComDatabaseSession(
         SessionFile file,
@@ -338,6 +340,17 @@ public sealed class ComDatabaseSession : IPublicationTarget
             if (attempt >= retries
                 || (fullPath.Length > 0 && SameThreadOsLockTracker.IsHeldByOtherOnCurrentThread(this, fullPath, isTable: false, pageNumber)))
             {
+                if (!IsExternalPageLockHeldInProcessByOther(pageNumber, EngineKind.Ado))
+                {
+                    // evidence/r-lock-3-4-txn/txn-local-xproc-same-page (ff443b90ec.a1 calls b:18, b:40, b:118),
+                    // evidence/r-lock-3-4-txn/txn-local-xproc-same-row (c23d2fb770.a1 calls b:18, b:40):
+                    // hitting an external OS 3260 page-lock conflict invalidates that conflicted page on the next read
+                    // even within dbPageTimeout without disturbing unrelated cached tables.
+                    lock (_nativeLockGate)
+                    {
+                        _externalConflictPages.Add(pageNumber);
+                    }
+                }
                 TryReadExternalLockHolder(out holderUser, out holderMachine);
                 return false;
             }
@@ -396,7 +409,8 @@ public sealed class ComDatabaseSession : IPublicationTarget
             return false;
         }
         ulong diskExtent = Math.Max(_extentPages, _fileCoordinator?.DiskExtentPages ?? 0UL);
-        if (!DetectExternalOsWrite(file, ref diskExtent))
+        bool detected = DetectExternalOsWrite(file, ref diskExtent);
+        if (!detected && !_hasUnrefreshedExternalOsWrite)
         {
             return false;
         }
@@ -410,6 +424,14 @@ public sealed class ComDatabaseSession : IPublicationTarget
         ExternalInvalidationReceipt fullReceipt = Cache.RefreshFromFile(pages: null);
         if (!fullReceipt.SessionClosed)
         {
+            if (fullReceipt.SkippedActiveLoadPages.Count == 0)
+            {
+                _hasUnrefreshedExternalOsWrite = false;
+                lock (_nativeLockGate)
+                {
+                    _externalConflictPages.Clear();
+                }
+            }
             RequeueSkippedPages(fullReceipt.SkippedActiveLoadPages, clearedConflictPages: null, Math.Max(diskExtent, _extentPages));
             RetireAllEditContexts();
         }
@@ -697,10 +719,11 @@ public sealed class ComDatabaseSession : IPublicationTarget
     }
 
     /// <summary>
-    /// Refresh clean cached pages written to disk by other in-process sessions (targeted pages when
-    /// <paramref name="filterPages"/> is given, or all externally modified pages when null, including uncoordinated
-    /// OS-level writes when <see cref="DBEngine.Idle(8)"/> / <c>dbRefreshCache</c> runs;
-    /// <c>r-q62-ready-gate/cross-session-refresh-cache-idle8-accdb</c>).
+    /// Refresh clean cached pages written to disk by other in-process sessions or external OS processes (targeted pages
+    /// when <paramref name="filterPages"/> is given, or all externally modified pages when null, including uncoordinated
+    /// OS-level writes when <see cref="DBEngine.Idle(8)"/> / <c>dbRefreshCache</c> or <c>dbPageTimeout</c> runs;
+    /// <c>r-q62-ready-gate/cross-session-refresh-cache-idle8-accdb</c>,
+    /// <c>evidence/r-lock-3-4-txn/txn-local-xproc-other-table</c> <c>05adce458b.a1</c> call a:42).
     /// Re-queues any <see cref="ExternalInvalidationReceipt.SkippedActiveLoadPages"/> on the file coordinator so
     /// active-load pages are never permanently dropped (BUG-CRB-068).
     /// </summary>
@@ -718,7 +741,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
             }
         }
 
-        bool externalOsWrite = false;
+        bool detectedExternalOsWrite = false;
         bool checkExternalOs = _file is { } file
             && !Exclusive
             && (filterPages is null
@@ -727,9 +750,14 @@ public sealed class ComDatabaseSession : IPublicationTarget
                     && !(_fileCoordinator is { } pendingCoord && pendingCoord.HasPendingExternalPages(this, [0UL]))));
         if (checkExternalOs)
         {
-            externalOsWrite = DetectExternalOsWrite(_file!, ref diskExtent);
+            detectedExternalOsWrite = DetectExternalOsWrite(_file!, ref diskExtent);
+            if (detectedExternalOsWrite)
+            {
+                _hasUnrefreshedExternalOsWrite = true;
+            }
         }
 
+        bool externalOsWrite = !Exclusive && _file is not null && (detectedExternalOsWrite || _hasUnrefreshedExternalOsWrite);
         bool extentGrew = diskExtent > _extentPages;
         if (extentGrew)
         {
@@ -742,24 +770,65 @@ public sealed class ComDatabaseSession : IPublicationTarget
             _lastDiskRefreshTickMs = Environment.TickCount64;
         }
 
-        if (externalOsWrite)
+        if (externalOsWrite && filterPages is null)
         {
             ExternalInvalidationReceipt fullReceipt = Cache.RefreshFromFile(pages: null);
             if (!fullReceipt.SessionClosed)
             {
+                if (fullReceipt.SkippedActiveLoadPages.Count == 0)
+                {
+                    _hasUnrefreshedExternalOsWrite = false;
+                    lock (_nativeLockGate)
+                    {
+                        _externalConflictPages.Clear();
+                    }
+                }
                 RequeueSkippedPages(fullReceipt.SkippedActiveLoadPages, clearedConflictPages, Math.Max(diskExtent, _extentPages));
                 RetireAllEditContexts();
             }
             return !fullReceipt.SessionClosed;
         }
-        if (modified.Length == 0)
+
+        IReadOnlyCollection<ulong>? targets;
+        if (externalOsWrite && filterPages is not null)
+        {
+            // Targeted write-path refresh (e.g. UPDATE T / Edit on T / RefreshTableBeforeWrite("T")):
+            // refresh ONLY filterPages (which already contains any matching coordinator pages), leaving unrelated
+            // cached tables (e.g. U in evidence/r-lock-3-4-txn/txn-local-xproc-other-table 05adce458b.a1 call a:42)
+            // stale until DBEngine.Idle(8) or dbPageTimeout expiry. _hasUnrefreshedExternalOsWrite stays true so a
+            // later full refresh (filterPages == null) still refreshes unrelated stale pages.
+            targets = filterPages;
+        }
+        else if (modified.Length > 0)
+        {
+            targets = modified;
+        }
+        else
         {
             return extentGrew;
         }
-        ExternalInvalidationReceipt receipt = Cache.RefreshFromFile(modified);
+
+        if (targets.Count == 0)
+        {
+            return extentGrew;
+        }
+        ExternalInvalidationReceipt receipt = Cache.RefreshFromFile(targets);
         if (receipt.SessionClosed)
         {
             return false;
+        }
+        if (receipt.InvalidatedPages.Count > 0)
+        {
+            lock (_nativeLockGate)
+            {
+                if (_externalConflictPages.Count > 0)
+                {
+                    foreach (ulong p in receipt.InvalidatedPages)
+                    {
+                        _externalConflictPages.Remove(p);
+                    }
+                }
+            }
         }
         RequeueSkippedPages(receipt.SkippedActiveLoadPages, clearedConflictPages, Math.Max(diskExtent, _extentPages));
         RetireEditContextsForPages(receipt.InvalidatedPages);
@@ -868,35 +937,103 @@ public sealed class ComDatabaseSession : IPublicationTarget
         _fileCoordinator?.ClearLockConflictWatchersForWriter(this);
 
     /// <summary>
-    /// Evict clean cached pages invalidated by a conflicting lock holder's subsequent disk commit (BUG-SMP-026),
-    /// leaving all unrelated peer writes stale until <c>DBEngine.Idle(dbRefreshCache)</c>.
+    /// Evict clean cached pages invalidated by a conflicting lock holder's subsequent disk commit (BUG-SMP-026 for
+    /// in-process cross-engine conflicts; <c>evidence/r-lock-3-4-txn/txn-local-xproc-same-page</c> <c>ff443b90ec.a1</c>
+    /// calls b:18, b:40, b:118 and <c>evidence/r-lock-3-4-txn/txn-local-xproc-same-row</c> <c>c23d2fb770.a1</c> calls
+    /// b:18, b:40 for cross-process OS <c>3260</c> conflicts), leaving all unrelated peer writes stale until
+    /// <c>DBEngine.Idle(dbRefreshCache)</c> or <c>dbPageTimeout</c>.
     /// Re-queues any <see cref="ExternalInvalidationReceipt.SkippedActiveLoadPages"/> so active-load pages are never dropped (BUG-CRB-068).
     /// </summary>
     public void RefreshConflictInvalidatedPages()
     {
-        if (_fileCoordinator is null)
+        ulong[] coordPages = [];
+        ulong diskExtent = _extentPages;
+        if (_fileCoordinator is { } coordinator)
         {
-            return;
+            coordPages = coordinator.TakeConflictInvalidatedPages(this, out ulong coordExtent);
+            if (coordExtent > diskExtent)
+            {
+                diskExtent = coordExtent;
+            }
         }
-        ulong[] pages = _fileCoordinator.TakeConflictInvalidatedPages(this, out ulong diskExtent);
+
+        ulong[] externalConflictPages = TakeExternalConflictPages();
+        if (externalConflictPages.Length > 0 && _file is { } file && !Exclusive)
+        {
+            if (DetectExternalOsWrite(file, ref diskExtent))
+            {
+                _hasUnrefreshedExternalOsWrite = true;
+            }
+        }
+
         if (diskExtent > _extentPages)
         {
             _extentPages = diskExtent;
             Cache.NoteExtent(diskExtent);
             _relationshipContext = null;
         }
-        if (pages.Length > 0)
+
+        if (coordPages.Length == 0 && externalConflictPages.Length == 0)
         {
-            ExternalInvalidationReceipt receipt = Cache.RefreshFromFile(pages);
-            if (!receipt.SessionClosed)
+            return;
+        }
+
+        IReadOnlyCollection<ulong> pagesToRefresh;
+        if (externalConflictPages.Length == 0)
+        {
+            pagesToRefresh = coordPages;
+        }
+        else
+        {
+            var refreshSet = new HashSet<ulong>(coordPages.Length + externalConflictPages.Length + 1) { 0UL };
+            foreach (ulong p in coordPages)
             {
-                if (receipt.SkippedActiveLoadPages.Count > 0)
+                refreshSet.Add(p);
+            }
+            foreach (ulong p in externalConflictPages)
+            {
+                refreshSet.Add(p);
+            }
+            pagesToRefresh = refreshSet;
+        }
+
+        ExternalInvalidationReceipt receipt = Cache.RefreshFromFile(pagesToRefresh);
+        if (receipt.SessionClosed)
+        {
+            return;
+        }
+        if (receipt.SkippedActiveLoadPages.Count > 0)
+        {
+            if (_fileCoordinator is { } reqCoord && coordPages.Length > 0)
+            {
+                List<ulong>? skippedCoord = null;
+                foreach (ulong skipped in receipt.SkippedActiveLoadPages)
                 {
-                    _fileCoordinator.RequeueConflictInvalidatedPages(this, receipt.SkippedActiveLoadPages, Math.Max(diskExtent, _extentPages));
+                    if (ContainsPage(coordPages, skipped))
+                    {
+                        (skippedCoord ??= []).Add(skipped);
+                    }
                 }
-                RetireEditContextsForPages(receipt.InvalidatedPages);
+                if (skippedCoord is not null)
+                {
+                    reqCoord.RequeueConflictInvalidatedPages(this, skippedCoord, Math.Max(diskExtent, _extentPages));
+                }
+            }
+            if (externalConflictPages.Length > 0)
+            {
+                lock (_nativeLockGate)
+                {
+                    foreach (ulong skipped in receipt.SkippedActiveLoadPages)
+                    {
+                        if (ContainsPage(externalConflictPages, skipped))
+                        {
+                            _externalConflictPages.Add(skipped);
+                        }
+                    }
+                }
             }
         }
+        RetireEditContextsForPages(receipt.InvalidatedPages);
     }
 
     /// <summary>
@@ -1432,6 +1569,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
             }
             _tableOpenLocks.Clear();
             _pageEditLocks.Clear();
+            _externalConflictPages.Clear();
             writerLock = _writerLockFile;
             _writerLockFile = null;
             lockFile = _lockFile;
@@ -1936,6 +2074,20 @@ public sealed class ComDatabaseSession : IPublicationTarget
         return receipt.Status == TransferStatus.Complete && receipt.ProvenPrefixBytes >= (ulong)Format.PageSize
             ? buf
             : null;
+    }
+
+    private ulong[] TakeExternalConflictPages()
+    {
+        lock (_nativeLockGate)
+        {
+            if (_externalConflictPages.Count == 0)
+            {
+                return [];
+            }
+            ulong[] pages = [.. _externalConflictPages];
+            _externalConflictPages.Clear();
+            return pages;
+        }
     }
 }
 

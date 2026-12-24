@@ -1864,7 +1864,19 @@ internal sealed unsafe class DatabaseObject : DaoObject
             // LockEdit outside {2 dbPessimistic, 3 dbOptimistic, 4 dbReadOnly} fails 3001 without IErrorInfo.
             return Fail(3001, DaoErrors.InvalidArgument);
         }
-        RefreshIfExternalOsWrite();
+        if (_workspace.Transactions.Depth == 0)
+        {
+            // evidence/r-lock-3-4-txn/txn-nest-observed (2a302d376e.a1 call b:25),
+            // evidence/r-lock-3-4-txn/txn-multi-two-files (ad5b7e5587.a1 call b:22),
+            // evidence/r-lock-3-4-txn/txn-local-xproc-other-table (05adce458b.a1 call a:42),
+            // evidence/r-q-cat-txn-lock/txn-view-refresh-boundary (02e7d081f1.a1 calls b:36, b:54, b:72, b:90),
+            // evidence/r-fix-cat-txn/txn-view-readers-late (e1bba430ef.a1 calls b:117-129),
+            // evidence/r-txn-1b/xproc-uncommitted-ddl (call b:49 vs b:58):
+            // OpenRecordset keeps clean cached pages stale within dbPageTimeout (5000 ms) unless DBEngine.Idle(8)
+            // ran or a conflicting page was invalidated via RefreshConflictInvalidatedPages(), and refreshes on
+            // PageTimeout expiry at transaction depth 0.
+            RefreshIfPageTimeoutExpired();
+        }
         CatalogEntry? entry = Catalog.LocalTables(Format).FirstOrDefault(e => string.Equals(e.Name, name, StringComparison.OrdinalIgnoreCase));
         if (type is null && options != 0 && !(entry is not null && options == 4 && lockEdit is null or 3))
         {
