@@ -3025,10 +3025,13 @@ internal sealed unsafe class RecordsetObject : AdoObject
         bool openedFromSavedQuery = !isCanceledEmpty && (rowSource is KeysetRowSource { IsSavedQuery: true }
             || openedSelect is { Route: AdoSelectRoute.SavedQuery });
         bool openedFromCommand = selectContext.Route == AdoSelectRoute.CommandExecuteSql;
+        int effectiveCursor = isClient ? 3 : selectContext.CursorType;
+        bool hasBookmarks = isClient || effectiveCursor is 1 or 3;
         IAdoRowSource activeRows = rowSource;
-        if (isClient && rowSource is not MemoryRowSource)
+        if ((isClient || effectiveCursor == 3) && rowSource is not MemoryRowSource and not ClientBatchRowSource)
         {
-            MemoryRowSource? snapshot = MemoryRowSource.Materialize(rowSource, isClientCursor: true, out refusal);
+            IReadOnlyList<string>? heldTables = isClient ? null : rowSource.HeldTables;
+            MemoryRowSource? snapshot = MemoryRowSource.Materialize(rowSource, isClientCursor: isClient, out refusal, heldTables);
             rowSource.Dispose();
             if (snapshot is null)
             {
@@ -3038,13 +3041,15 @@ internal sealed unsafe class RecordsetObject : AdoObject
         }
         InstallOpenRows(
             activeRows,
-            effectiveCursorType: isClient ? 3 : 0,
+            effectiveCursorType: effectiveCursor,
             effectiveLockType: 1,
             effectiveCursorLocation: loc,
-            hasBookmarks: isClient,
+            hasBookmarks: hasBookmarks,
             supportedOptions: isClient
                 ? AdHoldRecords | AdMovePrevious | AdBookmark | AdApproxPosition | AdResync | AdNotify | AdFind
-                : AdFind | AdNotify,
+                : hasBookmarks
+                    ? AdHoldRecords | AdMovePrevious | AdBookmark | AdNotify | AdFind
+                    : AdFind | AdNotify,
             isMdb: selectContext.IsMdb,
             openedSelectContext: openedSelect,
             openedFromExecute: true,
@@ -3068,7 +3073,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         rs.SetActiveConnectionInternal(connection);
         rs._source = sourceText;
         rs._cursorLocation = loc;
-        rs._requestedCursorType = loc == 3 ? 3 : 0;
+        rs._requestedCursorType = loc == 3 ? 3 : selectContext.CursorType;
         rs._requestedLockType = 1;
         if (!rs.InstallForExecuteRows(rowSource, selectContext with { CursorLocation = loc }, isCanceledEmpty: false, out refusal))
         {
@@ -7055,13 +7060,28 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 $"ADO Recordset.RecordCount on SELECT @@IDENTITY ({effectiveCursorLocation}, {effectiveCursorType}, {effectiveLockType}) is not recorded");
         }
 
-        // Zero retained ACE records call ADODB.Recordset.RecordCount on a Recordset opened from an ADODB.Command
-        // (r-ado-1b/rs-source-kinds #259-265 never reads RecordCount).
+        // Command-opened Recordsets:
+        // - Recordset.Open(Command) has zero retained RecordCount records (r-ado-1b/rs-source-kinds #259-265 never reads RecordCount).
+        // - Command.Execute() on ACCDB server cursor (CursorLocation=2, LockType=1, plain single-table SELECT) is recorded in
+        //   evidence/r-oledb-odbc/prop-command-set-execute (bb46830709.a1 calls 29, 48, 67, 86, 105, 124, 143, 162, 181, 200)
+        //   for ForwardOnly (0, no bookmarks -> -1), Static (3, bookmarks -> exact count), and Keyset (1, bookmarks -> exact count).
         if (openedFromCommand)
         {
-            return Failure.NotModelled(
-                "NotModelled.AdoRecordCount.CommandRoute",
-                $"ADO Recordset.RecordCount on a Command-opened Recordset ({effectiveCursorLocation}, {effectiveCursorType}, {effectiveLockType}) is not recorded");
+            bool recordedCommandExecute = openedFromExecute
+                && !isMdb
+                && effectiveCursorLocation == 2
+                && effectiveLockType == 1
+                && !openedFromSavedQuery
+                && selectShape == AdoSelectShape.PlainSingleTable
+                && ((effectiveCursorType == 0 && !hasBookmarks)
+                    || (effectiveCursorType == 3 && hasBookmarks)
+                    || (effectiveCursorType == 1 && hasBookmarks && sourceKind == AdoRecordCountSource.KeysetSelect));
+            if (!recordedCommandExecute)
+            {
+                return Failure.NotModelled(
+                    "NotModelled.AdoRecordCount.CommandRoute",
+                    $"ADO Recordset.RecordCount on a Command-opened Recordset ({effectiveCursorLocation}, {effectiveCursorType}, {effectiveLockType}) is not recorded");
+            }
         }
 
         // Saved queries: retained ACE records read RecordCount ONLY on ACCDB Server Keyset ReadOnly (2, 1, 1) with bookmarks
@@ -7900,6 +7920,12 @@ internal sealed unsafe class RecordsetObject : AdoObject
                     if (cmd.HasParametersOrPlaceholders)
                     {
                         return NotImplemented("Recordset.Open with a parameterized Command as Source (parameterized Command execution belongs to a later stretch)");
+                    }
+                    if (cmd.HasModifiedRowsetProperties)
+                    {
+                        return CallResult.Fail(Failure.NotModelled(
+                            "NotModelled.AdoCommandPropertyOpenRoute",
+                            "Recordset.Open(Command) with modified Command.Properties is not recorded"));
                     }
                     sourceWasCommand = true;
                     sourceCommand = cmd;

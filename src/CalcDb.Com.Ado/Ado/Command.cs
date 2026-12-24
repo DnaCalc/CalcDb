@@ -219,9 +219,10 @@ internal sealed unsafe class CommandObject : AdoObject
     }
 
     /// <summary>
-    /// Command.Properties when bound to an open ACE Connection with CommandText set: the 88-name OLE DB rowset/command
-    /// property inventory (evidence/r-q-ado-misc/props-lookup-refresh #40-44). Only Count and ordinal Item(0..87).Name
-    /// are recorded.
+    /// Command.Properties when bound to an open ACCDB ACE Connection (server cursor) with CommandText set:
+    /// full 88-item OLE DB command/rowset property inventory with Name, Type, Value, and Attributes
+    /// (evidence/r-oledb-odbc/prop-command-set-execute bb46830709.a1 calls 15[0..87], 18-189;
+    /// evidence/r-q-ado-misc/props-lookup-refresh 0b8d3b783c.a1 calls 41-43).
     /// </summary>
     private CallResult GetProperties()
     {
@@ -239,16 +240,139 @@ internal sealed unsafe class CommandObject : AdoObject
                 "NotModelled.AdoMsPersistCommand",
                 "Command.Properties on an MSPersist Connection is not recorded"));
         }
+        if (cn.OpenSession.Profile.Format == CalcDb.Format.FileFormat.Jet4)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoCommandPropertiesMdb",
+                "Command.Properties on Jet 4 MDB is not recorded"));
+        }
+        if (cn.CursorLocationValue == 3)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoCommandPropertiesClientCursor",
+                "Command.Properties with CursorLocation = adUseClient (3) is not recorded"));
+        }
         if (string.IsNullOrEmpty(_commandText))
         {
             return NotImplemented("Command.Properties with empty CommandText (not recorded)");
         }
-        _properties ??= new PropertiesObject(
-            AceProperties.CreateServerRecordsetOrCommandSlots(),
-            cn.ClearErrors,
-            entries => cn.SetProviderError(entries[0]),
-            PropertiesMode.ServerRecordsetOrCommand);
+        bool fullCommandProps = cn.OpenSession.EffectiveMode == 1
+            && _commandType == AdoSqlText.AdCmdText
+            && !_prepared;
+        // evidence/r-oledb-odbc/prop-command-set-execute (bb46830709.a1) records full 88-property Type/Value/Attributes,
+        // BSTR miss -> 0x800A0CC1, and puts on adModeRead (1) + adCmdText (1) + Prepared=False (and does not observe
+        // Connection.Errors immediately after a failed CommandReadOnly put, so no provider error is appended here).
+        // Other open ACCDB server-cursor Commands (e.g. Mode=16, adCmdUnknown in props-lookup-refresh 0b8d3b783c.a1
+        // calls 38-43) expose Count=88, ordinal Item(0..87).Name, and Close invalidation (0x800A0D5C) only.
+        _properties ??= fullCommandProps
+            ? new PropertiesObject(
+                AceProperties.CreateBoundCommandSlots(),
+                cn.ClearErrors,
+                static _ => { },
+                PropertiesMode.BoundCommand,
+                allowStringMiss: true)
+            : new PropertiesObject(
+                AceProperties.CreateBoundCommandNameOnlySlots(),
+                cn.ClearErrors,
+                static _ => { },
+                PropertiesMode.BoundCommandNameOnly,
+                allowStringMiss: false);
         return Object(_properties);
+    }
+
+    internal bool HasModifiedRowsetProperties
+    {
+        get
+        {
+            if (_properties is null)
+            {
+                return false;
+            }
+            return _properties.ReadBool("Bookmarkable", false)
+                || _properties.ReadBool("Hold Rows", false)
+                || _properties.ReadBool("Others' Changes Visible", false)
+                || _properties.ReadClientInt32("Updatability", 0) != 0;
+        }
+    }
+
+    /// <summary>
+    /// Resolve the server cursor type requested via <c>Command.Properties</c> before <c>Command.Execute</c>
+    /// (evidence/r-oledb-odbc/prop-command-set-execute bb46830709.a1 calls 75-182:
+    /// Bookmarkable=True -> Static (3), + Hold Rows=True -> Static (3), + Others' Changes Visible=True -> Keyset (1),
+    /// + Updatability=7 on adModeRead (1) -> Keyset (1) ReadOnly). Unrecorded combinations refuse by name.
+    /// </summary>
+    internal bool TryResolveExecuteRowsetCursor(
+        int cursorLocation,
+        int effectiveConnectionMode,
+        out int requestedCursorType,
+        out Failure? refusal)
+    {
+        requestedCursorType = cursorLocation == 3 ? 3 : 0;
+        refusal = null;
+        if (_properties is null)
+        {
+            return true;
+        }
+        bool bookmarkable = _properties.ReadBool("Bookmarkable", false);
+        bool holdRows = _properties.ReadBool("Hold Rows", false);
+        bool othersChangesVisible = _properties.ReadBool("Others' Changes Visible", false);
+        int updatability = _properties.ReadClientInt32("Updatability", 0);
+        if (!bookmarkable && !holdRows && !othersChangesVisible && updatability == 0)
+        {
+            return true;
+        }
+        if (cursorLocation != 2)
+        {
+            refusal = Failure.NotModelled(
+                "NotModelled.AdoCommandPropertyExecuteCursor",
+                $"Command.Execute with modified Command.Properties on CursorLocation={cursorLocation} is not recorded");
+            return false;
+        }
+        if (effectiveConnectionMode != 1)
+        {
+            refusal = Failure.NotModelled(
+                "NotModelled.AdoCommandPropertyExecuteMode",
+                $"Command.Execute with modified Command.Properties on Connection.Mode={effectiveConnectionMode} is not recorded (evidence/r-oledb-odbc/prop-command-set-execute records adModeRead=1 only)");
+            return false;
+        }
+        if (updatability != 0)
+        {
+            if (updatability == 7 && bookmarkable && holdRows && othersChangesVisible)
+            {
+                requestedCursorType = 1;
+                return true;
+            }
+            refusal = Failure.NotModelled(
+                "NotModelled.AdoCommandPropertyExecuteCombination",
+                $"Command.Execute with Command.Properties combination (Bookmarkable={bookmarkable}, HoldRows={holdRows}, OthersChangesVisible={othersChangesVisible}, Updatability={updatability}) is not recorded");
+            return false;
+        }
+        if (othersChangesVisible)
+        {
+            if (bookmarkable && holdRows)
+            {
+                requestedCursorType = 1;
+                return true;
+            }
+            refusal = Failure.NotModelled(
+                "NotModelled.AdoCommandPropertyExecuteCombination",
+                $"Command.Execute with Command.Properties combination (Bookmarkable={bookmarkable}, HoldRows={holdRows}, OthersChangesVisible={othersChangesVisible}, Updatability=0) is not recorded");
+            return false;
+        }
+        if (holdRows)
+        {
+            if (bookmarkable)
+            {
+                requestedCursorType = 3;
+                return true;
+            }
+            refusal = Failure.NotModelled(
+                "NotModelled.AdoCommandPropertyExecuteCombination",
+                "Command.Execute with Hold Rows = True without Bookmarkable = True is not recorded");
+            return false;
+        }
+        requestedCursorType = 3;
+        return true;
     }
 
     /// <summary>

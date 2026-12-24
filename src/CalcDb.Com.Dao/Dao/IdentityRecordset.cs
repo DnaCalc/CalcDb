@@ -122,7 +122,7 @@ internal static class IdentitySqlParser
 /// <summary>
 /// A single-row, single-column <c>DAO.Recordset</c> snapshot (<c>dbOpenSnapshot = 4</c>) returning the database
 /// handle's last generated <c>@@IDENTITY</c> value (<c>VT_I4</c>). Only members observed in retained DAO
-/// <c>SELECT @@IDENTITY</c> records (<c>EOF</c>, <c>Fields</c>, <c>GetRows</c>, <c>MoveNext</c>, <c>Close</c>) are exposed;
+/// <c>SELECT @@IDENTITY</c> records (<c>EOF</c>, <c>Fields</c>, <c>Collect</c>, <c>GetRows</c>, <c>MoveNext</c>, <c>Close</c>) are exposed;
 /// unrecorded members refuse cleanly by name.
 /// </summary>
 internal sealed unsafe class IdentityRecordsetObject : DaoObject, IDatabaseRecordset
@@ -149,7 +149,8 @@ internal sealed unsafe class IdentityRecordsetObject : DaoObject, IDatabaseRecor
         .Method("MoveLast", (self, args) => Live(self, _ => Unrecorded("MoveLast")))
         .Method("MovePrevious", (self, args) => Live(self, _ => Unrecorded("MovePrevious")))
         .Method("Move", (self, args) => Live(self, _ => Unrecorded("Move")))
-        .Get("Collect", (self, args) => Live(self, _ => Unrecorded("Collect")))
+        .Get("Collect", (self, args) => { nint item = args.Length > 0 ? args[0] : 0; return Live(self, r => r.Collect(item)); })
+        .Put("Collect", (self, args) => Live(self, _ => Unrecorded("Collect")))
         .Method("Edit", (self, args) => Live(self, _ => Unrecorded("Edit")))
         .Method("AddNew", (self, args) => Live(self, _ => Unrecorded("AddNew")))
         .Method("Delete", (self, args) => Live(self, _ => Unrecorded("Delete")))
@@ -340,6 +341,37 @@ internal sealed unsafe class IdentityRecordsetObject : DaoObject, IDatabaseRecor
             Database.Forget(this);
         }
         Database.Release();
+    }
+
+    private CallResult Collect(nint item)
+    {
+        // evidence/r-q97-ready-gate/xproc-catalog-visibility-and-relation-type-pairs-accdb-mdb
+        // (e0c88af29b.a1 ACCDB calls 226, 237; Jet 4 MDB calls 388, 399):
+        // Recordset.Collect(VT_I4 0) on an open non-EOF DAO SELECT @@IDENTITY snapshot returns VT_I4 _value.
+        if (_eof)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.IdentityCollectAtEof", "Recordset.Collect at EOF on DAO SELECT @@IDENTITY is not recorded"));
+        }
+        if (item == 0)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.IdentityCollectIndex", "Recordset.Collect with omitted index on DAO SELECT @@IDENTITY is not recorded"));
+        }
+        Values.NativeVariant* raw = Args.Cell(item);
+        if (((Foundation.VarType)raw->Vt & Foundation.VarType.ByRef) != 0 && raw->Pointer == 0)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.IdentityCollectIndex", "Recordset.Collect with null ByRef index on DAO SELECT @@IDENTITY is not recorded"));
+        }
+        Values.NativeVariant deref = ByRefValues.Dereference(raw);
+        if ((Foundation.VarType)deref.Vt != Foundation.VarType.I4)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.IdentityCollectIndex", $"Recordset.Collect with {(Foundation.VarType)deref.Vt} index on DAO SELECT @@IDENTITY is not recorded"));
+        }
+        int ordinal = (int)deref.Int64;
+        if (ordinal != 0)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.IdentityCollectIndex", $"Recordset.Collect({ordinal}) on DAO SELECT @@IDENTITY is not recorded (only ordinal 0 is recorded)"));
+        }
+        return Int32(_value);
     }
 }
 

@@ -20,12 +20,6 @@ internal enum PropertySlotKind
     OpenSession,
 
     /// <summary>
-    /// Server Recordset / bound Command property whose name and ordinal are recorded (r-q-ado-misc/props-lookup-refresh)
-    /// while Type, Attributes, and Value were not recorded and refuse by name.
-    /// </summary>
-    NameOnlyUnrecorded,
-
-    /// <summary>
     /// Client Recordset writable Int32 property whose Type, Attributes, default, and validation rules are recorded
     /// (r-q48-ado-batch-edits/client-props-inventory-accdb, r-ado-1b/batch-update-criteria, batch-update-resync).
     /// </summary>
@@ -48,6 +42,27 @@ internal enum PropertySlotKind
     /// (evidence/r-q81-ready-gate/ado-server-rs-and-field-properties-accdb 3d1ef04b43.a1 calls 81-84).
     /// </summary>
     ClientFieldOptimizeWritable,
+
+    /// <summary>
+    /// Bound ACCDB Command property on non-adModeRead or non-adCmdText Commands whose 88 names and ordinal order
+    /// are recorded while Type, Attributes, Value, BSTR miss, and puts are not recorded
+    /// (evidence/r-q-ado-misc/props-lookup-refresh 0b8d3b783c.a1 calls 38-43).
+    /// </summary>
+    NameOnlyUnrecorded,
+
+    /// <summary>
+    /// Bound Command read-only (Attributes=513) property: writing the current value is a no-op S_OK;
+    /// writing a different value fails 0x80040E21 ADODB.Property without IErrorInfo
+    /// (evidence/r-oledb-odbc/prop-command-set-execute bb46830709.a1 calls 20, 39, 58, 153, 172).
+    /// </summary>
+    CommandReadOnly,
+
+    /// <summary>
+    /// Bound Command writable (Attributes=1537) property with recorded put/execute semantics:
+    /// Bookmarkable, Hold Rows, Others' Changes Visible, and Updatability
+    /// (evidence/r-oledb-odbc/prop-command-set-execute bb46830709.a1 calls 77, 96, 115, 134).
+    /// </summary>
+    CommandWritable,
 }
 
 /// <summary>A property's current value; the collection owns it, so every wrapper of the entry sees the same value.</summary>
@@ -307,115 +322,6 @@ internal static class AceProperties
     }
 
     /// <summary>
-    /// Exact 88 property names in order [0..87] for an open server ACE Recordset and a bound ACE Command
-    /// (r-q-ado-misc/props-lookup-refresh #37, #43). Only Count and Item(i).Name are recorded; Type/Attributes/Value refuse.
-    /// </summary>
-    public static readonly string[] ServerRecordsetOrCommandPropertyNames =
-    [
-        "Preserve on Abort",
-        "Blocking Storage Objects",
-        "Use Bookmarks",
-        "Skip Deleted Bookmarks",
-        "Bookmark Type",
-        "Cache Deferred Columns",
-        "Fetch Backwards",
-        "Hold Rows",
-        "Scroll Backwards",
-        "Column Privileges",
-        "Preserve on Commit",
-        "Defer Column",
-        "Delay Storage Object Updates",
-        "Immobile Rows",
-        "Literal Bookmarks",
-        "Literal Row Identity",
-        "Maximum Open Rows",
-        "Maximum Pending Rows",
-        "Maximum Rows",
-        "Column Writable",
-        "Memory Usage",
-        "Notification Phases",
-        "Bookmarks Ordered",
-        "Others' Inserts Visible",
-        "Others' Changes Visible",
-        "Own Inserts Visible",
-        "Own Changes Visible",
-        "Quick Restart",
-        "Reentrant Events",
-        "Remove Deleted Rows",
-        "Report Multiple Changes",
-        "Row Privileges",
-        "Row Threading Model",
-        "Objects Transacted",
-        "Updatability",
-        "Strong Row Identity",
-        "IAccessor",
-        "IColumnsInfo",
-        "IColumnsRowset",
-        "IConnectionPointContainer",
-        "IRowset",
-        "IRowsetChange",
-        "IRowsetIdentity",
-        "IRowsetInfo",
-        "IRowsetLocate",
-        "IRowsetResynch",
-        "IRowsetScroll",
-        "IRowsetUpdate",
-        "ISupportErrorInfo",
-        "ILockBytes",
-        "ISequentialStream",
-        "IStorage",
-        "IStream",
-        "IRowsetIndex",
-        "Column Set Notification",
-        "Row Delete Notification",
-        "Row First Change Notification",
-        "Row Insert Notification",
-        "Row Resynchronization Notification",
-        "Rowset Release Notification",
-        "Rowset Fetch Position Change Notification",
-        "Row Undo Change Notification",
-        "Row Undo Delete Notification",
-        "Row Undo Insert Notification",
-        "Row Update Notification",
-        "Append-Only Rowset",
-        "Change Inserted Rows",
-        "Return Pending Inserts",
-        "IConvertType",
-        "Notification Granularity",
-        "Access Order",
-        "Lock Mode",
-        "Server Data on Insert",
-        "IRowsetCurrentIndex",
-        "Jet OLEDB:Validate Rules On Set",
-        "Jet OLEDB:Fat Cursor Cache Size",
-        "Jet OLEDB:Enable Fat Cursors",
-        "Jet OLEDB:Partial Bulk Ops",
-        "Jet OLEDB:Pass Through Query Connect String",
-        "Jet OLEDB:ODBC Pass-Through Statement",
-        "Jet OLEDB:Grbit Value",
-        "Jet OLEDB:Use Grbit",
-        "Jet OLEDB:Stored Query",
-        "Jet OLEDB:Locking Granularity",
-        "Jet OLEDB:Bulk Transactions",
-        "Jet OLEDB:Inconsistent",
-        "Jet OLEDB:Pass Through Query Bulk-Op",
-        "Bookmarkable",
-    ];
-
-    public static PropertySlot[] CreateServerRecordsetOrCommandSlots()
-    {
-        var slots = new PropertySlot[ServerRecordsetOrCommandPropertyNames.Length];
-        for (int i = 0; i < ServerRecordsetOrCommandPropertyNames.Length; i++)
-        {
-            slots[i] = new PropertySlot(
-                new PropertyDescriptor(ServerRecordsetOrCommandPropertyNames[i], 0, 0),
-                OwnedVariant.Empty(),
-                PropertySlotKind.NameOnlyUnrecorded);
-        }
-        return slots;
-    }
-
-    /// <summary>
     /// Exact 103 client Recordset dynamic properties [0..102] for updatable client cursors (3,3,4) and (3,3,3)
     /// (r-q48-ado-batch-edits/client-props-inventory-accdb #22-#23, #126-#131).
     /// </summary>
@@ -557,13 +463,64 @@ internal static class AceProperties
             3 => 160,
             _ => 176,
         };
+        return CreateServerRowsetSlots(
+            isCommand: false,
+            scrollable,
+            updatable,
+            pessimistic,
+            hasBookmarks,
+            isTableDirect,
+            othersChangesVisible,
+            grbit);
+    }
 
-        static PropertySlot Bool(string name, int attr, bool v) =>
-            new(new PropertyDescriptor(name, 11, attr), OwnedVariant.FromBoolean(v), PropertySlotKind.RecordedReadOnly);
-        static PropertySlot Int(string name, int attr, int v) =>
-            new(new PropertyDescriptor(name, 3, attr), OwnedVariant.FromInt32(v), PropertySlotKind.RecordedReadOnly);
-        static PropertySlot Str(string name, int attr, string v) =>
-            new(new PropertyDescriptor(name, 8, attr), OwnedVariant.FromText(v), PropertySlotKind.RecordedReadOnly);
+    /// <summary>
+    /// All 88 bound ACCDB Command dynamic properties with exact recorded Name, Type, Value, and Attributes
+    /// (evidence/r-oledb-odbc/prop-command-set-execute bb46830709.a1 calls 15[0..87];
+    /// evidence/r-q-ado-misc/props-lookup-refresh 0b8d3b783c.a1 calls 42-43).
+    /// </summary>
+    public static PropertySlot[] CreateBoundCommandSlots() =>
+        CreateServerRowsetSlots(
+            isCommand: true,
+            scrollable: false,
+            updatable: false,
+            pessimistic: false,
+            hasBookmarks: false,
+            isTableDirect: false,
+            othersChangesVisible: false,
+            grbit: 0);
+
+    private static PropertySlot[] CreateServerRowsetSlots(
+        bool isCommand,
+        bool scrollable,
+        bool updatable,
+        bool pessimistic,
+        bool hasBookmarks,
+        bool isTableDirect,
+        bool othersChangesVisible,
+        int grbit)
+    {
+        PropertySlotKind SlotKind(string name, int attr)
+        {
+            if (!isCommand)
+            {
+                return PropertySlotKind.RecordedReadOnly;
+            }
+            if (attr == ReadOnlyAttr)
+            {
+                return PropertySlotKind.CommandReadOnly;
+            }
+            return name is "Bookmarkable" or "Hold Rows" or "Others' Changes Visible" or "Updatability"
+                ? PropertySlotKind.CommandWritable
+                : PropertySlotKind.RecordedReadOnly;
+        }
+
+        PropertySlot Bool(string name, int attr, bool v) =>
+            new(new PropertyDescriptor(name, 11, attr), OwnedVariant.FromBoolean(v), SlotKind(name, attr));
+        PropertySlot Int(string name, int attr, int v) =>
+            new(new PropertyDescriptor(name, 3, attr), OwnedVariant.FromInt32(v), SlotKind(name, attr));
+        PropertySlot Str(string name, int attr, string v) =>
+            new(new PropertyDescriptor(name, 8, attr), OwnedVariant.FromText(v), SlotKind(name, attr));
 
         return
         [
@@ -594,7 +551,7 @@ internal static class AceProperties
             Bool("Others' Changes Visible", ReadWriteAttr, othersChangesVisible),
             Bool("Own Inserts Visible", ReadWriteAttr, scrollable),
             Bool("Own Changes Visible", ReadWriteAttr, scrollable),
-            Bool("Quick Restart", ReadWriteAttr, scrollable),
+            Bool("Quick Restart", ReadWriteAttr, isCommand || scrollable),
             Bool("Reentrant Events", ReadOnlyAttr, false),
             Bool("Remove Deleted Rows", ReadOnlyAttr, true),
             Bool("Report Multiple Changes", ReadOnlyAttr, true),
@@ -605,8 +562,8 @@ internal static class AceProperties
             Bool("Strong Row Identity", ReadOnlyAttr, false),
             Bool("IAccessor", ReadOnlyAttr, true),
             Bool("IColumnsInfo", ReadOnlyAttr, true),
-            Bool("IColumnsRowset", ReadWriteAttr, true),
-            Bool("IConnectionPointContainer", ReadWriteAttr, !isTableDirect),
+            Bool("IColumnsRowset", ReadWriteAttr, !isCommand),
+            Bool("IConnectionPointContainer", ReadWriteAttr, !isCommand && !isTableDirect),
             Bool("IRowset", ReadOnlyAttr, true),
             Bool("IRowsetChange", ReadWriteAttr, updatable),
             Bool("IRowsetIdentity", ReadWriteAttr, false),
@@ -647,7 +604,7 @@ internal static class AceProperties
             Int("Jet OLEDB:Partial Bulk Ops", ReadWriteAttr, 0),
             Str("Jet OLEDB:Pass Through Query Connect String", ReadWriteAttr, ""),
             Bool("Jet OLEDB:ODBC Pass-Through Statement", ReadWriteAttr, false),
-            Int("Jet OLEDB:Grbit Value", ReadWriteAttr, grbit),
+            Int("Jet OLEDB:Grbit Value", ReadWriteAttr, isCommand ? 0 : grbit),
             Int("Jet OLEDB:Use Grbit", ReadWriteAttr, 0),
             Bool("Jet OLEDB:Stored Query", ReadWriteAttr, false),
             Int("Jet OLEDB:Locking Granularity", ReadWriteAttr, 2),
@@ -713,18 +670,29 @@ internal static class AceProperties
             new(new PropertyDescriptor("OPTIMIZE", 11, 1), OwnedVariant.FromBoolean(false), optimizeKind),
         ];
     }
+
+    /// <summary>
+    /// 88-slot name-only inventory for bound ACCDB Commands outside the recorded <c>adModeRead (1)</c> +
+    /// <c>adCmdText (1)</c> + non-prepared shape (evidence/r-q-ado-misc/props-lookup-refresh 0b8d3b783c.a1 calls 38-43):
+    /// exposes ordinal/name enumeration and <c>Name</c> while refusing <c>Type</c>, <c>Attributes</c>, <c>Value</c>, and puts.
+    /// </summary>
+    public static PropertySlot[] CreateBoundCommandNameOnlySlots()
+    {
+        PropertySlot[] full = CreateBoundCommandSlots();
+        PropertySlot[] nameOnly = new PropertySlot[full.Length];
+        for (int i = 0; i < full.Length; i++)
+        {
+            nameOnly[i] = new PropertySlot(full[i].Descriptor, OwnedVariant.Empty(), PropertySlotKind.NameOnlyUnrecorded);
+            full[i].Dispose();
+        }
+        return nameOnly;
+    }
 }
 
 internal enum PropertiesMode : byte
 {
     /// <summary>Connection.Properties: full closed/open inventory, lazy phase refresh, Item miss -> 0x800A0CC1, Refresh -> S_OK.</summary>
     Connection,
-
-    /// <summary>
-    /// Bound Command with CommandText: 88-name inventory from evidence/r-q-ado-misc/props-lookup-refresh (#36-44).
-    /// Only Count and valid ordinal Item(0..87).Name are recorded; Refresh and string/out-of-range Item lookups refuse by name.
-    /// </summary>
-    ServerRecordsetOrCommand,
 
     /// <summary>
     /// Open server Recordset: full 88-property inventory with Name, Type, Value, and Attributes
@@ -780,6 +748,21 @@ internal enum PropertiesMode : byte
     /// Count, ordinals, and all other names refuse by name.
     /// </summary>
     ServerRecordsetVisibilityOnly,
+
+    /// <summary>
+    /// Bound ACCDB Command on <c>adModeRead (1)</c> + <c>adCmdText (1)</c> + non-prepared (server cursor):
+    /// full 88-property inventory with Name, Type, Value, and Attributes, ordinal and BSTR lookup
+    /// (miss -> 0x800A0CC1, IErrorInfo absent), read-only put validation, and recorded writable puts
+    /// (evidence/r-oledb-odbc/prop-command-set-execute bb46830709.a1).
+    /// </summary>
+    BoundCommand,
+
+    /// <summary>
+    /// Bound ACCDB Command outside the recorded <c>adModeRead (1)</c> + <c>adCmdText (1)</c> + non-prepared shape:
+    /// 88-property Count, ordinal Item(0..87).Name, and Close invalidation (0x800A0D5C); Type, Value, Attributes,
+    /// BSTR lookup miss, and puts refuse by name (evidence/r-q-ado-misc/props-lookup-refresh 0b8d3b783c.a1 calls 38-43).
+    /// </summary>
+    BoundCommandNameOnly,
 }
 
 /// <summary>
@@ -886,6 +869,24 @@ internal sealed class PropertiesObject : AdoObject
             {
                 OwnedVariant v = _slots[i].Value;
                 return v.Type == VarType.I4 ? (int)v.Pointer->Int64 : fallback;
+            }
+        }
+        return fallback;
+    }
+
+    /// <summary>Read a Boolean slot by exact name from an open Properties collection.</summary>
+    public unsafe bool ReadBool(string name, bool fallback)
+    {
+        if (_invalid)
+        {
+            return fallback;
+        }
+        for (int i = 0; i < _slots.Length; i++)
+        {
+            if (string.Equals(_names[i], name, StringComparison.Ordinal))
+            {
+                OwnedVariant v = _slots[i].Value;
+                return v.Type == VarType.Bool ? (short)v.Pointer->Int64 != 0 : fallback;
             }
         }
         return fallback;
@@ -1076,9 +1077,14 @@ internal sealed class PropertiesObject : AdoObject
             string label = _mode == PropertiesMode.ClientReadOnlyAccdb ? "Client read-only (3,3,1)" : "Server read-only (1,1)/(2,1)";
             return NotImplemented($"{label} Recordset.Properties.Item outside recorded visibility/preservation properties (not recorded)");
         }
-        if (_mode is PropertiesMode.ServerRecordset or PropertiesMode.Field)
+        if (_mode is PropertiesMode.ServerRecordset or PropertiesMode.Field or PropertiesMode.BoundCommand or PropertiesMode.BoundCommandNameOnly)
         {
-            string kindLabel = _mode == PropertiesMode.Field ? "Field" : "Server Recordset";
+            string kindLabel = _mode switch
+            {
+                PropertiesMode.Field => "Field",
+                PropertiesMode.BoundCommand or PropertiesMode.BoundCommandNameOnly => "Command",
+                _ => "Server Recordset",
+            };
             NativeVariant deref = index != 0 ? ByRefValues.Dereference(Args.Cell(index)) : default;
             VarType indexVt = index != 0 ? (VarType)deref.Vt : VarType.Empty;
             if (indexVt is VarType.I2 or VarType.I4)
@@ -1110,20 +1116,6 @@ internal sealed class PropertiesObject : AdoObject
                 return NotImplemented($"{kindLabel}.Properties.Item('{propName}') miss (not recorded)");
             }
             return NotImplemented($"{kindLabel}.Properties.Item with out-of-range ordinal or unrecorded index form");
-        }
-        if (_mode == PropertiesMode.ServerRecordsetOrCommand)
-        {
-            NativeVariant deref = index != 0 ? ByRefValues.Dereference(Args.Cell(index)) : default;
-            VarType indexVt = index != 0 ? (VarType)deref.Vt : VarType.Empty;
-            if (indexVt is VarType.I2 or VarType.I4)
-            {
-                int ord = indexVt == VarType.I2 ? (short)deref.Int64 : (int)deref.Int64;
-                if (ord >= 0 && ord < _slots.Length)
-                {
-                    return Object(_wrappers[ord] ??= new PropertyObject(_slots[ord], _onReadOnlyPropertyPut));
-                }
-            }
-            return NotImplemented("Server Recordset/Command.Properties.Item by name or out-of-range ordinal (not recorded)");
         }
         switch (AdoLookup.Find(index, _names, out int ordinal))
         {
@@ -1202,20 +1194,17 @@ internal sealed unsafe class PropertyObject : AdoObject
     private CallResult Live(Func<PropertyObject, CallResult> op) =>
         _invalid ? Fail(AdoErrors.ObjectNoLongerValid, publishesErrorInfo: false) : op(this);
 
-    private CallResult GetTypeValue() =>
-        _slot.Kind == PropertySlotKind.NameOnlyUnrecorded
-            ? NotImplemented($"Property.Type of '{_slot.Descriptor.Name}' (not recorded)")
-            : Int32(_slot.Descriptor.Type);
+    private CallResult GetTypeValue() => _slot.Kind == PropertySlotKind.NameOnlyUnrecorded
+        ? NotImplemented($"Property.Type on '{_slot.Descriptor.Name}' (not recorded)")
+        : Int32(_slot.Descriptor.Type);
 
-    private CallResult GetAttributes() =>
-        _slot.Kind == PropertySlotKind.NameOnlyUnrecorded
-            ? NotImplemented($"Property.Attributes of '{_slot.Descriptor.Name}' (not recorded)")
-            : Int32(_slot.Descriptor.Attributes);
+    private CallResult GetAttributes() => _slot.Kind == PropertySlotKind.NameOnlyUnrecorded
+        ? NotImplemented($"Property.Attributes on '{_slot.Descriptor.Name}' (not recorded)")
+        : Int32(_slot.Descriptor.Attributes);
 
-    private CallResult GetValue() =>
-        _slot.Kind == PropertySlotKind.NameOnlyUnrecorded
-            ? NotImplemented($"Property.Value of '{_slot.Descriptor.Name}' (not recorded)")
-            : CallResult.Of(_slot.Value.CopyPreservingReference());
+    private CallResult GetValue() => _slot.Kind == PropertySlotKind.NameOnlyUnrecorded
+        ? NotImplemented($"Property.Value on '{_slot.Descriptor.Name}' (not recorded)")
+        : CallResult.Of(_slot.Value.CopyPreservingReference());
 
     private CallResult PutValue(nint arg)
     {
@@ -1223,9 +1212,86 @@ internal sealed unsafe class PropertyObject : AdoObject
         {
             return NotImplemented("Property.Value = Missing");
         }
-        if (_slot.Kind is PropertySlotKind.NameOnlyUnrecorded or PropertySlotKind.ClientRecordsetRecordedRead or PropertySlotKind.RecordedReadOnly)
+        if (_slot.Kind is PropertySlotKind.ClientRecordsetRecordedRead or PropertySlotKind.RecordedReadOnly or PropertySlotKind.NameOnlyUnrecorded)
         {
             return NotImplemented($"Property.Value = ... on '{_slot.Descriptor.Name}' (not recorded)");
+        }
+        if (_slot.Kind == PropertySlotKind.CommandReadOnly)
+        {
+            // evidence/r-oledb-odbc/prop-command-set-execute (bb46830709.a1 calls 20, 39, 58, 153, 172):
+            // Putting a read-only (Attributes=513) Command property to its current value succeeds as a no-op (call 39);
+            // putting a different value fails 0x80040E21 ADODB.Property "Read-only property value was not set." without IErrorInfo.
+            NativeVariant* raw = Args.Cell(arg);
+            if (((VarType)raw->Vt & VarType.ByRef) != 0 && raw->Pointer == 0)
+            {
+                return CallResult.Fail(Failure.NotModelled("NotModelled.AdoCommandPropertyPutType", $"Command.Properties(\"{_slot.Descriptor.Name}\").Value = null ByRef is not recorded"));
+            }
+            NativeVariant deref = ByRefValues.Dereference(raw);
+            if (_slot.Descriptor.Type == 3)
+            {
+                if ((VarType)deref.Vt != VarType.I4)
+                {
+                    return CallResult.Fail(Failure.NotModelled("NotModelled.AdoCommandPropertyPutType", $"Command.Properties(\"{_slot.Descriptor.Name}\").Value = {(VarType)deref.Vt} is not recorded"));
+                }
+                int incoming = (int)deref.Int64;
+                int current = _slot.Value.Type == VarType.I4 ? (int)_slot.Value.Pointer->Int64 : 0;
+                return incoming == current
+                    ? CallResult.Nothing
+                    : CallResult.Fail(ReadOnlyPropertyFailure("ADODB.Property", Decl.Iid, publishesErrorInfo: false));
+            }
+            if (_slot.Descriptor.Type == 11)
+            {
+                if ((VarType)deref.Vt != VarType.Bool)
+                {
+                    return CallResult.Fail(Failure.NotModelled("NotModelled.AdoCommandPropertyPutType", $"Command.Properties(\"{_slot.Descriptor.Name}\").Value = {(VarType)deref.Vt} is not recorded"));
+                }
+                bool incoming = (short)deref.Int64 != 0;
+                bool current = _slot.Value.Type == VarType.Bool && (short)_slot.Value.Pointer->Int64 != 0;
+                return incoming == current
+                    ? CallResult.Nothing
+                    : CallResult.Fail(ReadOnlyPropertyFailure("ADODB.Property", Decl.Iid, publishesErrorInfo: false));
+            }
+            return CallResult.Fail(Failure.NotModelled("NotModelled.AdoCommandPropertyPutType", $"Command.Properties(\"{_slot.Descriptor.Name}\").Value put for type {_slot.Descriptor.Type} is not recorded"));
+        }
+        if (_slot.Kind == PropertySlotKind.CommandWritable)
+        {
+            // evidence/r-oledb-odbc/prop-command-set-execute (bb46830709.a1 calls 77, 96, 115, 134):
+            // Bookmarkable = True, Hold Rows = True, Others' Changes Visible = True, Updatability = 7.
+            NativeVariant* raw = Args.Cell(arg);
+            if (((VarType)raw->Vt & VarType.ByRef) != 0 && raw->Pointer == 0)
+            {
+                return CallResult.Fail(Failure.NotModelled("NotModelled.AdoCommandPropertyPutType", $"Command.Properties(\"{_slot.Descriptor.Name}\").Value = null ByRef is not recorded"));
+            }
+            NativeVariant deref = ByRefValues.Dereference(raw);
+            if (_slot.Descriptor.Name == "Updatability")
+            {
+                if ((VarType)deref.Vt != VarType.I4)
+                {
+                    return CallResult.Fail(Failure.NotModelled("NotModelled.AdoCommandPropertyPutType", $"Command.Properties(\"Updatability\").Value = {(VarType)deref.Vt} is not recorded"));
+                }
+                int intVal = (int)deref.Int64;
+                if (intVal != 7)
+                {
+                    return CallResult.Fail(Failure.NotModelled("NotModelled.AdoCommandPropertyPutValue", $"Command.Properties(\"Updatability\").Value = {intVal} is not recorded (only 7 is recorded)"));
+                }
+                _slot.Value.Dispose();
+                _slot.Value = OwnedVariant.FromInt32(7);
+                _slot.Modified = true;
+                return CallResult.Nothing;
+            }
+            if ((VarType)deref.Vt != VarType.Bool)
+            {
+                return CallResult.Fail(Failure.NotModelled("NotModelled.AdoCommandPropertyPutType", $"Command.Properties(\"{_slot.Descriptor.Name}\").Value = {(VarType)deref.Vt} is not recorded"));
+            }
+            bool flag = (short)deref.Int64 != 0;
+            if (!flag)
+            {
+                return CallResult.Fail(Failure.NotModelled("NotModelled.AdoCommandPropertyPutValue", $"Command.Properties(\"{_slot.Descriptor.Name}\").Value = False is not recorded"));
+            }
+            _slot.Value.Dispose();
+            _slot.Value = OwnedVariant.FromBoolean(true);
+            _slot.Modified = true;
+            return CallResult.Nothing;
         }
         if (_slot.Kind == PropertySlotKind.ClientFieldOptimizeWritable)
         {

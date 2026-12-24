@@ -3539,6 +3539,29 @@ internal sealed unsafe class ConnectionObject : AdoObject
             _ => commandText,
         };
 
+        if (explicitCommand is { HasModifiedRowsetProperties: true })
+        {
+            string modProbeText = AdoSqlText.RewriteQuestionMarkParameters(effectiveText, out _);
+            if (noRecords
+                || isAsyncExecute
+                || cmdType != AdoSqlText.AdCmdText
+                || explicitCommand.PreparedValue
+                || session.Profile.Format == FileFormat.Jet4
+                || commandParameters is { Count: > 0 }
+                || AdoSqlText.TryParseExec(effectiveText, out _)
+                || AdoSqlText.IsSelectIdentity(effectiveText)
+                || !AdoSqlText.IsSelect(modProbeText))
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.AdoCommandPropertyExecuteRoute",
+                    $"Command.Execute with modified Command.Properties is recorded only for non-parameterized, non-prepared adCmdText SELECT on ACCDB (noRecords={noRecords}, cmdType={cmdType}, isMdb={session.Profile.Format == FileFormat.Jet4})"));
+            }
+            if (!explicitCommand.TryResolveExecuteRowsetCursor(CursorLocationValue, session.EffectiveMode, out _, out Failure? modPropRefusal))
+            {
+                return CallResult.Fail(modPropRefusal!);
+            }
+        }
+
         // Stored procedure / EXEC <query> [arg1, arg2, ...] dispatch.
         if ((cmdType == AdoSqlText.AdCmdStoredProc && AdoSqlText.TryParseExec(effectiveText, out string procArg))
             || (cmdType is AdoSqlText.AdCmdText or AdoSqlText.AdCmdUnknown or AdoSqlText.AdCmdUnspecified
@@ -3723,6 +3746,21 @@ internal sealed unsafe class ConnectionObject : AdoObject
     {
         int loc = CursorLocationValue;
         bool isClient = loc == 3;
+        int requestedCursorType = isClient ? 3 : 0;
+        if (explicitCommand is not null)
+        {
+            if (explicitCommand.HasModifiedRowsetProperties
+                && (noRecords || cmdType != AdoSqlText.AdCmdText || session.Profile.Format == FileFormat.Jet4))
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.AdoCommandPropertyExecuteRoute",
+                    $"Command.Execute with modified Command.Properties (noRecords={noRecords}, cmdType={cmdType}, isMdb={session.Profile.Format == FileFormat.Jet4}) is not recorded"));
+            }
+            if (!explicitCommand.TryResolveExecuteRowsetCursor(loc, session.EffectiveMode, out requestedCursorType, out Failure? cmdPropRefusal))
+            {
+                return CallResult.Fail(cmdPropRefusal!);
+            }
+        }
         AdoSelectRoute route = string.Equals(callerName, "Connection.Execute", StringComparison.Ordinal)
             ? AdoSelectRoute.ConnectionExecuteSql
             : AdoSelectRoute.CommandExecuteSql;
@@ -3730,7 +3768,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
             session.Profile.Format == FileFormat.Jet4,
             route,
             loc,
-            isClient ? 3 : 0,
+            requestedCursorType,
             1,
             IsAdCmdText: cmdType == AdoSqlText.AdCmdText,
             NoRecords: noRecords);
@@ -3744,6 +3782,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
             out MappedProviderError? providerError,
             out Failure? refusal,
             out _,
+            preferKeyset: !isClient && requestedCursorType == 1,
             commandParameters: commandParameters,
             commandPrepared: explicitCommand?.PreparedValue ?? false);
 
@@ -3756,6 +3795,17 @@ internal sealed unsafe class ConnectionObject : AdoObject
                 return CallResult.Fail(err.ComFailure);
             }
             return CallResult.Fail(refusal!);
+        }
+
+        if (explicitCommand is { HasModifiedRowsetProperties: true }
+            && ((requestedCursorType == 1 && rowSource is not KeysetRowSource)
+                || rowSource is KeysetRowSource { IsSavedQuery: true }
+                || rowSource is SelectRowSource { Shape: not AdoSelectShape.PlainSingleTable }))
+        {
+            rowSource.Dispose();
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoCommandPropertyExecuteCursor",
+                "Command.Execute with modified Command.Properties on a non-keysettable or non-plain-single-table SELECT is not recorded"));
         }
 
         if (route == AdoSelectRoute.ConnectionExecuteSql
