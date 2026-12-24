@@ -23,18 +23,22 @@ internal sealed unsafe class NewRelationObject : DaoObject
     private static readonly InterfaceDecl Decl = DaoTypes.Relation;
     private static readonly nint Vtable = DualEntries.Build(Decl);
     private static readonly OperationTable Operations = new OperationTable(Decl)
-        .Get("Name", (self, args) => Live(self, r => Text(r.Name)))
-        .Put("Name", (self, args) => { nint v = args[^1]; return Live(self, r => { r.Name = Args.Text(v) ?? ""; return CallResult.Nothing; }); })
-        .Get("Table", (self, args) => Live(self, r => Text(r.PrimaryTable)))
-        .Put("Table", (self, args) => { nint v = args[^1]; return Live(self, r => { r.PrimaryTable = Args.Text(v) ?? ""; return CallResult.Nothing; }); })
-        .Get("ForeignTable", (self, args) => Live(self, r => Text(r.ForeignTable)))
-        .Put("ForeignTable", (self, args) => { nint v = args[^1]; return Live(self, r => { r.ForeignTable = Args.Text(v) ?? ""; return CallResult.Nothing; }); })
-        .Get("Attributes", (self, args) => Live(self, r => Int32(r.Attributes)))
-        .Put("Attributes", (self, args) => { nint v = args[^1]; return Live(self, r => r.SetAttributes(v)); })
-        .Get("Fields", (self, args) => Live(self, r => Object(r.Fields)))
-        .Method("CreateField", (self, args) => { nint name = args.Length > 0 ? args[0] : 0; return Live(self, r => r.CreateField(name)); });
+        .Get("Name", (self, args) => ForwardOrDraft(self, "Name", InvokeKind.PropertyGet, args, r => Text(r.Name)))
+        .Put("Name", (self, args) => { nint v = args[^1]; return ForwardOrDraft(self, "Name", InvokeKind.PropertyPut, args, r => { r.Name = Args.Text(v) ?? ""; return CallResult.Nothing; }); })
+        .Get("Table", (self, args) => ForwardOrDraft(self, "Table", InvokeKind.PropertyGet, args, r => Text(r.PrimaryTable)))
+        .Put("Table", (self, args) => { nint v = args[^1]; return ForwardOrDraft(self, "Table", InvokeKind.PropertyPut, args, r => { r.PrimaryTable = Args.Text(v) ?? ""; return CallResult.Nothing; }); })
+        .Get("ForeignTable", (self, args) => ForwardOrDraft(self, "ForeignTable", InvokeKind.PropertyGet, args, r => Text(r.ForeignTable)))
+        .Put("ForeignTable", (self, args) => { nint v = args[^1]; return ForwardOrDraft(self, "ForeignTable", InvokeKind.PropertyPut, args, r => { r.ForeignTable = Args.Text(v) ?? ""; return CallResult.Nothing; }); })
+        .Get("Attributes", (self, args) => ForwardOrDraft(self, "Attributes", InvokeKind.PropertyGet, args, r => Int32(r.Attributes)))
+        .Put("Attributes", (self, args) => { nint v = args[^1]; return ForwardOrDraft(self, "Attributes", InvokeKind.PropertyPut, args, r => r.SetAttributes(v)); })
+        .Get("PartialReplica", (self, args) => ForwardOrDraft(self, "PartialReplica", InvokeKind.PropertyGet, args, _ => CallResult.Fail(Failure.NotModelled("NotModelled.DraftRelationPartialReplica", "Relation.PartialReplica on a draft Relation is not recorded"))))
+        .Get("Fields", (self, args) => ForwardOrDraft(self, "Fields", InvokeKind.PropertyGet, args, r => Object(r.Fields)))
+        .Get("Properties", (self, args) => ForwardOrDraft(self, "Properties", InvokeKind.PropertyGet, args, _ => CallResult.Fail(Failure.NotModelled("NotModelled.DraftRelationProperties", "Relation.Properties on a draft Relation is not recorded"))))
+        .Method("CreateField", (self, args) => { nint name = args.Length > 0 ? args[0] : 0; return ForwardOrDraft(self, "CreateField", InvokeKind.Method, args, r => r.CreateField(name)); });
 
     private readonly DatabaseObject _database;
+    private DefinitionCollection? _attachedOwner;
+    private RelationObject? _attachedRelation;
 
     public NewRelationObject(DatabaseObject database, string name, string table, string foreignTable, int attributes)
         : base(Decl, Vtable, database.Engine, "DAO.Relation")
@@ -60,18 +64,48 @@ internal sealed unsafe class NewRelationObject : DaoObject
 
     public NewRelationFieldsObject Fields { get; }
 
-    public override bool Invalid => _database.Closed;
+    /// <summary>True once appended to <c>Database.Relations</c> (<c>evidence/r-q98-ready-gate/excl-dao-relations-append-3368-rollback-kept-pages-accdb-mdb</c> calls 40–42, 178–180).</summary>
+    public bool IsAttached => _attachedRelation is not null;
+
+    internal RelationObject? AttachedRelation => _attachedRelation;
+
+    public override bool Invalid => _attachedRelation is { Invalid: true } || _database.Closed;
 
     protected override OperationTable Table => Operations;
 
     protected override bool IsCollectionPropertyGet(MemberDecl member) => member.Name == "Fields";
 
-    protected override void OnFinalRelease() => Fields.Release();
+    internal void Attach(DefinitionCollection owner, Relationship relationship)
+    {
+        _attachedOwner = owner;
+        _attachedRelation = new RelationObject(owner, relationship);
+    }
 
-    private static CallResult Live(ComObject self, Func<NewRelationObject, CallResult> op)
+    internal void InvalidateDropped() => _attachedRelation?.InvalidateDropped();
+
+    protected override void OnFinalRelease()
+    {
+        Fields.Release();
+        if (_attachedOwner is not null)
+        {
+            _attachedOwner.Released(this);
+            _attachedOwner = null;
+        }
+        if (_attachedRelation is not null)
+        {
+            _attachedRelation.Release();
+            _attachedRelation = null;
+        }
+    }
+
+    private static CallResult ForwardOrDraft(ComObject self, string memberName, InvokeKind kind, ReadOnlySpan<nint> args, Func<NewRelationObject, CallResult> draftOp)
     {
         var r = (NewRelationObject)self;
-        return r._database.Closed ? r.Fail(3420, DaoErrors.ObjectInvalid) : op(r);
+        if (r._attachedRelation is { } attached)
+        {
+            return attached.Run(Decl.Member(memberName, kind), args);
+        }
+        return r.Invalid ? r.Fail(3420, DaoErrors.ObjectInvalid) : draftOp(r);
     }
 
     private CallResult SetAttributes(nint value)
@@ -188,6 +222,12 @@ internal sealed unsafe class NewRelationFieldsObject : DaoObject, IDaoEnumerable
 
     private CallResult Append(nint arg)
     {
+        if (_relation.IsAttached)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AttachedRelationFieldsAppend",
+                "Fields.Append on an already-appended Relation is not recorded"));
+        }
         if (Args.ObjectOf<NewRelationFieldObject>(arg) is not { } field)
         {
             return CallResult.Fail(Failure.NotImplemented("Relation.Fields.Append of an argument that is not a CalcDb draft Relation Field"));

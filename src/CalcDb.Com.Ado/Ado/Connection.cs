@@ -420,6 +420,9 @@ internal sealed class AdoOpenSession : ISqlSessionHost
                 LinkedTargetError.OdbcLinkedTable => Failure.NotModelled(
                     "NotModelled.LinkedTable",
                     linked.Detail ?? "ODBC linked table is not modelled"),
+                LinkedTargetError.AttachExclusiveUnsupported => Failure.NotModelled(
+                    "NotModelled.AttachExclusiveLinkedTable",
+                    linked.Detail ?? "dbAttachExclusive linked table on ADO route is not recorded"),
                 LinkedTargetError.FileNotFound => Failure.NotModelled(
                     "NotModelled.AdoLinkedTargetError",
                     $"ADO SQL linked-table target error 3024 (Could not find file '{linked.FullPath}') has no retained ACE OLE DB record"),

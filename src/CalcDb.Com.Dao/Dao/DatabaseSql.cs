@@ -107,7 +107,7 @@ internal sealed class DatabaseSql(DatabaseObject database) : ComSqlDatabase(new 
 
         public string? HostDatabasePath => database.Name;
 
-        public ComDatabaseSession? AcquireLinkedSession(string databasePath, out LinkedTargetError error, out string? failure, out string fullPath, string? connect = null)
+        public ComDatabaseSession? AcquireLinkedSession(string databasePath, out LinkedTargetError error, out string? failure, out string fullPath, string? connect = null, bool exclusive = false)
         {
             ComDatabaseSession? session = database.AcquireLinkedSession(
                 databasePath,
@@ -116,7 +116,8 @@ internal sealed class DatabaseSql(DatabaseObject database) : ComSqlDatabase(new 
                 out fullPath,
                 out bool invalidPassword,
                 password: DatabaseObject.ExtractPasswordFromConnect(connect),
-                allowUnambiguousStoredFallback: true);
+                allowUnambiguousStoredFallback: true,
+                exclusive: exclusive);
             if (session is null)
             {
                 if (invalidPassword)
@@ -884,6 +885,9 @@ internal static unsafe class SelectRoute
             LinkedTargetError.OdbcLinkedTable => CallResult.Fail(Failure.NotModelled(
                 "NotModelled.LinkedTable",
                 linked.Detail ?? "ODBC linked table is not modelled")),
+            LinkedTargetError.AttachExclusiveUnsupported => CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AttachExclusiveLinkedTable",
+                linked.Detail ?? "dbAttachExclusive linked table open is not recorded")),
             _ => null,
         };
     }

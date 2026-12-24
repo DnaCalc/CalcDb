@@ -935,10 +935,13 @@ internal sealed unsafe class DatabaseObject : DaoObject
                     return workspace.Fail(3704, DaoErrors.AlreadyOpenedByUser(lockUser!, lockMachine!));
                 }
                 // R-LOCK-1 EX-OPEN: r-err-1b/lock-native-sharenone-open #7; r-lock-1-2/*-dao-*-then-dao-*,
-                // *-native-r-shareread-then-dao-*-rw, *-native-rw-share0-then-dao-*;
+                // *-native-r-shareread-then-dao-*-rw, *-native-rw-share0-then-dao-*,
+                // accdb-alias-xproc-dot (8866fe5ffa.a1 b:3), accdb-alias-xproc-slashes (36143a6fb9.a1 b:3),
+                // accdb-alias-xproc-upper (50c89c651f.a1 b:3), mdb-alias-xproc-upper (2b684a9763.a1 b:3);
                 // r-q-cat-txn-lock/ex-life-child-and-transaction-owner:
-                // Win32 ERROR_SHARING_VIOLATION (32) fails DAO 3045 from DAO.Workspace without IErrorInfo.
-                return workspace.Fail(3045, DaoErrors.FileAlreadyInUse(name));
+                // Win32 ERROR_SHARING_VIOLATION (32) fails DAO 3045 from DAO.Workspace without IErrorInfo,
+                // naming the Path.GetFullPath-canonicalized path (resolving dot segments and forward slashes while preserving caller casing).
+                return workspace.Fail(3045, DaoErrors.FileAlreadyInUse(full));
             }
             return CallResult.Fail(Failure.NotImplemented($"OpenDatabase when the file cannot be opened for reading (Win32 {opened.NativeError}, sharing violation {opened.SharingViolation})"));
         }
@@ -1021,8 +1024,40 @@ internal sealed unsafe class DatabaseObject : DaoObject
             FileSessionPool.ReleaseCoordinatorIfEmpty(coordinator);
             return OpenDatabaseExclusiveConflictFailure(workspace, name, full, exclusive, raceHolderKind, raceHolderExclusive, raceFormat ?? profile.Format);
         }
-        database = new DatabaseObject(workspace, full, readOnly, exclusive, session, coordinator);
+        // evidence/r-lock-1-2/accdb-alias-inproc-upper (1357241a98.a1 call 32),
+        // evidence/r-lock-1-2/mdb-alias-inproc-upper (5bf781ab53.a1 call 32):
+        // a fresh open preserves caller directory casing from GetFullPath while resolving the leaf filename to its on-disk casing.
+        string displayFull = ResolveOnDiskFileName(full);
+        database = new DatabaseObject(workspace, displayFull, readOnly, exclusive, session, coordinator);
         return CallResult.Nothing;
+    }
+
+    private static string ResolveOnDiskFileName(string fullPath)
+    {
+        string? dir = Path.GetDirectoryName(fullPath);
+        string fileName = Path.GetFileName(fullPath);
+        if (string.IsNullOrEmpty(dir) || string.IsNullOrEmpty(fileName))
+        {
+            return fullPath;
+        }
+        try
+        {
+            foreach (string entry in Directory.EnumerateFiles(dir, fileName))
+            {
+                string actualName = Path.GetFileName(entry);
+                if (string.Equals(actualName, fileName, StringComparison.OrdinalIgnoreCase))
+                {
+                    return Path.Combine(dir, actualName);
+                }
+            }
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
+        }
+        return fullPath;
     }
 
     private static CallResult OpenDatabaseExclusiveConflictFailure(
@@ -1034,11 +1069,20 @@ internal sealed unsafe class DatabaseObject : DaoObject
         bool holderExclusive,
         FileFormat? format)
     {
+        _ = name;
         if (holderKind == EngineKind.Ado && holderExclusive && !exclusive)
         {
             // evidence/r-q50-jk44-ddl-vis/vis-dao-ado-admit-accdb and vis-dao-ado-admit-mdb calls 166, 170:
             // ADO Exclusive (Mode=12) blocks DAO Shared RW & RO with DAO 3045 from DAO.Workspace.
-            return workspace.Fail(3045, DaoErrors.FileAlreadyInUse(name));
+            return workspace.Fail(3045, DaoErrors.FileAlreadyInUse(full));
+        }
+        if (holderKind == EngineKind.Dao && holderExclusive)
+        {
+            // evidence/r-def-cat-txn/link-xproc-attach-exclusive-source (1280b0fb68.a1 calls b:3, b:12),
+            // evidence/r-lock-1-2/accdb-dao-excl-rw-then-dao-shared-rw,
+            // evidence/r-lock-1-2/mdb-dao-excl-rw-then-dao-shared-rw:
+            // opening beside an unpooled exclusive DAO session fails DAO 3045 from DAO.Workspace without IErrorInfo.
+            return workspace.Fail(3045, DaoErrors.FileAlreadyInUse(full));
         }
         if (holderKind == EngineKind.Dao && !holderExclusive && exclusive)
         {
@@ -1050,7 +1094,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
             {
                 return workspace.Fail(3704, DaoErrors.AlreadyOpenedByUser(lockUser!, lockMachine!));
             }
-            return workspace.Fail(3045, DaoErrors.FileAlreadyInUse(name));
+            return workspace.Fail(3045, DaoErrors.FileAlreadyInUse(full));
         }
         return CallResult.Fail(Failure.NotModelled(
             "NotModelled.CrossEngineExclusiveOpen",
@@ -1090,7 +1134,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         switch (pooled.Admit(new FileBinding(exclusive, readOnly, workspace.UserName), session.Profile.Format == FileFormat.Jet4))
         {
             case InProcessRefusal.FileInUse:
-                return workspace.Fail(3045, DaoErrors.FileAlreadyInUse(name));
+                return workspace.Fail(3045, DaoErrors.FileAlreadyInUse(full));
             case InProcessRefusal.OpenedByUser:
                 return workspace.Fail(3704, DaoErrors.AlreadyOpenedByUser(pooled.First.UserName, Environment.MachineName));
         }
@@ -1105,7 +1149,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 }
                 if (upgrade.SharingViolation)
                 {
-                    return workspace.Fail(3045, DaoErrors.FileAlreadyInUse(name));
+                    return workspace.Fail(3045, DaoErrors.FileAlreadyInUse(full));
                 }
                 return CallResult.Fail(Failure.NotImplemented($"OpenDatabase read/write beside a read-only binding when the file cannot be upgraded to read/write (Win32 {upgrade.NativeError})"));
             }
@@ -2692,9 +2736,11 @@ internal sealed unsafe class DatabaseObject : DaoObject
             {
                 return CallResult.Fail(Failure.NotImplemented("CreateTableDef with non-numeric Attributes"));
             }
-            if (parsedAttr != 0)
+            if (parsedAttr != 0 && parsedAttr != TableDefObject.AttachExclusiveFlag)
             {
                 // f814d88706.a1 call 36: passing dbAttachedTable (1073741824) explicitly to CreateTableDef fails 3001 without IErrorInfo.
+                // evidence/r-q98-ready-gate/link-attachexclusive-and-excl-drop-complex-null-lvprop-accdb (316ee3e8e7.a1 calls 17, 40)
+                // and evidence/r-def-cat-txn/link-xproc-attach-exclusive-source (1280b0fb68.a1 call 4): dbAttachExclusive (65536 = 0x00010000) is admitted.
                 return Fail(3001, DaoErrors.InvalidArgument);
             }
             attr = parsedAttr;
@@ -2723,8 +2769,8 @@ internal sealed unsafe class DatabaseObject : DaoObject
         return result;
     }
 
-    internal ComDatabaseSession? AcquireLinkedSession(string databasePath, out LinkedTargetError error, out string? failure, out string fullPath, string? password = null) =>
-        AcquireLinkedSession(databasePath, out error, out failure, out fullPath, out _, password, allowUnambiguousStoredFallback: true);
+    internal ComDatabaseSession? AcquireLinkedSession(string databasePath, out LinkedTargetError error, out string? failure, out string fullPath, string? password = null, bool exclusive = false) =>
+        AcquireLinkedSession(databasePath, out error, out failure, out fullPath, out _, password, allowUnambiguousStoredFallback: true, exclusive: exclusive);
 
     internal ComDatabaseSession? AcquireLinkedSession(
         string databasePath,
@@ -2733,7 +2779,8 @@ internal sealed unsafe class DatabaseObject : DaoObject
         out string fullPath,
         out bool invalidPassword,
         string? password,
-        bool allowUnambiguousStoredFallback)
+        bool allowUnambiguousStoredFallback,
+        bool exclusive = false)
     {
         failure = null;
         invalidPassword = false;
@@ -2754,11 +2801,23 @@ internal sealed unsafe class DatabaseObject : DaoObject
         }
         if (string.Equals(fullPath, Name, StringComparison.OrdinalIgnoreCase))
         {
+            if (exclusive && !_session.Exclusive)
+            {
+                error = LinkedTargetError.AttachExclusiveUnsupported;
+                failure = $"dbAttachExclusive self-link on non-exclusive host '{fullPath}' is not recorded";
+                return null;
+            }
             error = LinkedTargetError.None;
             return _session;
         }
         if (_linkedSessions.TryGetValue(fullPath, out (PooledFileSession Pooled, bool IsOwnWriter) held) && !held.Pooled.Session.Closed)
         {
+            if (exclusive && !held.Pooled.Session.Exclusive)
+            {
+                error = LinkedTargetError.AttachExclusiveUnsupported;
+                failure = $"dbAttachExclusive upgrade of already-opened shared linked target '{fullPath}' is not recorded";
+                return null;
+            }
             if (!VerifyPooledSessionPassword(held.Pooled.Session, password))
             {
                 invalidPassword = true;
@@ -2772,6 +2831,12 @@ internal sealed unsafe class DatabaseObject : DaoObject
         if (FileSessionPool.Find(fullPath, Engine.Binding.Identity) is { } existingPooled)
         {
             ComDatabaseSession joinedSession = existingPooled.Session;
+            if (exclusive && !joinedSession.Exclusive)
+            {
+                error = LinkedTargetError.AttachExclusiveUnsupported;
+                failure = $"dbAttachExclusive linked target '{fullPath}' already opened shared in-process is not recorded";
+                return null;
+            }
             if (!VerifyPooledSessionPassword(joinedSession, password))
             {
                 invalidPassword = true;
@@ -2779,7 +2844,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 failure = $"linked database '{fullPath}' could not be authenticated";
                 return null;
             }
-            InProcessRefusal admit = existingPooled.Admit(new FileBinding(false, ReadOnly, _workspace.UserName), joinedSession.Profile.Format == FileFormat.Jet4);
+            InProcessRefusal admit = existingPooled.Admit(new FileBinding(exclusive, ReadOnly, _workspace.UserName), joinedSession.Profile.Format == FileFormat.Jet4);
             if (admit != InProcessRefusal.None)
             {
                 error = admit == InProcessRefusal.FileInUse ? LinkedTargetError.FileInUse : LinkedTargetError.ReadFailure;
@@ -2835,16 +2900,23 @@ internal sealed unsafe class DatabaseObject : DaoObject
             return null;
         }
         // evidence/r-q50-jk44-ddl-vis/vis-dao-ado-admit-accdb, vis-dao-ado-admit-mdb (calls 166, 170),
-        // evidence/r-def-cat-txn/link-xproc-attach-exclusive-source: do not attach onto a linked target held
-        // exclusively by another in-process engine/binding (DAO exclusive=True or ADO Mode=12).
+        // evidence/r-def-cat-txn/link-xproc-attach-exclusive-source (1280b0fb68.a1): do not attach onto a linked target held
+        // incompatibly by another in-process engine/binding (DAO exclusive=True or ADO Mode=12).
         if (FileSessionPool.FindCoordinator(fullPath) is { } existingCoord
-            && existingCoord.HasExclusiveConflict(EngineKind.Dao, exclusive: false, readOnly: ReadOnly, out _, out _, out _, out _))
+            && existingCoord.HasExclusiveConflict(EngineKind.Dao, exclusive: exclusive, readOnly: ReadOnly, out _, out _, out _, out _))
         {
             error = LinkedTargetError.FileInUse;
             failure = DaoErrors.FileAlreadyInUse(fullPath);
             return null;
         }
-        if (SessionFile.Open(fullPath, ReadOnly ? Admission.SharedReadOnly : Admission.SharedReadWrite, out OpenResult opened) is not { } file)
+        Admission admission = (exclusive, ReadOnly) switch
+        {
+            (true, false) => Admission.Exclusive,
+            (true, true) => Admission.ReaderOnly,
+            (false, false) => Admission.SharedReadWrite,
+            (false, true) => Admission.SharedReadOnly,
+        };
+        if (SessionFile.Open(fullPath, admission, out OpenResult opened) is not { } file)
         {
             error = opened.PathNotFound ? LinkedTargetError.FileNotFound : LinkedTargetError.ReadFailure;
             failure = $"linked database '{fullPath}' could not be opened (Win32 {opened.NativeError})";
@@ -2888,15 +2960,19 @@ internal sealed unsafe class DatabaseObject : DaoObject
             failure = $"linked database '{fullPath}' catalog unreadable: {catFail}";
             return null;
         }
-        LockFile? lockFile = LockFile.Join(fullPath, Environment.MachineName, _workspace.UserName, out int? lfErr);
-        if (lockFile is null)
+        LockFile? lockFile = null;
+        if (!exclusive)
         {
-            encryptedFile.Dispose();
-            file.Dispose();
-            FileSessionPool.ReleaseCoordinatorIfEmpty(coordinator);
-            error = LinkedTargetError.ReadFailure;
-            failure = $"linked database '{fullPath}' lock file could not be joined (Win32 {lfErr})";
-            return null;
+            lockFile = LockFile.Join(fullPath, Environment.MachineName, _workspace.UserName, out int? lfErr);
+            if (lockFile is null)
+            {
+                encryptedFile.Dispose();
+                file.Dispose();
+                FileSessionPool.ReleaseCoordinatorIfEmpty(coordinator);
+                error = LinkedTargetError.ReadFailure;
+                failure = $"linked database '{fullPath}' lock file could not be joined (Win32 {lfErr})";
+                return null;
+            }
         }
         bool ownWriter = !ReadOnly;
         string targetPath = fullPath;
@@ -2919,7 +2995,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
                     Engine.Changes.Register(targetPath, ent.Name, counter, tbl.AutoNumber, createdSession.Cache, tbl.FirstPage);
                 }
             },
-            exclusive: false,
+            exclusive: exclusive,
             encryptedFile: encryptedFile);
         // Atomic conflict check + registration under coordinator._gate
         // (evidence/r-q50-jk44-ddl-vis/vis-dao-ado-admit-accdb, vis-dao-ado-admit-mdb, evidence/r-def-cat-txn/link-xproc-attach-exclusive-source).
@@ -2932,7 +3008,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
             return null;
         }
         coordinator.RegisterLocker(_workspace.Transactions.Locker, EngineKind.Dao, _workspace.UserName, createdSession);
-        PooledFileSession pooled = FileSessionPool.Register(fullPath, Engine.Binding.Identity, createdSession, new FileBinding(false, ReadOnly, _workspace.UserName));
+        PooledFileSession pooled = FileSessionPool.Register(fullPath, Engine.Binding.Identity, createdSession, new FileBinding(exclusive, ReadOnly, _workspace.UserName));
         pooled.AttachCoordinator(_workspace.Transactions);
         _linkedSessions[fullPath] = (pooled, ownWriter);
         error = LinkedTargetError.None;
@@ -2974,6 +3050,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
             return CallResult.Fail(Failure.NotImplemented($"OpenRecordset on linked table '{linkedEntry.Name}' without target metadata"));
         }
         string? linkPwd = ExtractPasswordFromConnect(linkedEntry.Connect ?? SessionLinkedConnect(linkedEntry.Id));
+        bool attachExclusive = TableDefObject.HasCatalogAttachExclusive(linkedEntry);
         ComDatabaseSession? targetSession = AcquireLinkedSession(
             linkedEntry.Database,
             out LinkedTargetError err,
@@ -2981,7 +3058,8 @@ internal sealed unsafe class DatabaseObject : DaoObject
             out string fullPath,
             out bool invalidPassword,
             linkPwd,
-            allowUnambiguousStoredFallback: false);
+            allowUnambiguousStoredFallback: false,
+            exclusive: attachExclusive);
         if (targetSession is null)
         {
             if (invalidPassword)
@@ -2992,6 +3070,9 @@ internal sealed unsafe class DatabaseObject : DaoObject
             {
                 LinkedTargetError.UnrecognizedFormat => Fail(3343, $"Unrecognized database format '{fullPath}'."),
                 LinkedTargetError.FileNotFound => Fail(3024, DaoErrors.FileNotFound(fullPath)),
+                LinkedTargetError.AttachExclusiveUnsupported => CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.AttachExclusiveLinkedTable",
+                    openFail ?? $"dbAttachExclusive linked table '{linkedEntry.Name}' open is not recorded")),
                 LinkedTargetError.FileInUse => CallResult.Fail(Failure.NotModelled(
                     "NotModelled.LinkedTargetExclusiveConflict",
                     $"OpenRecordset on linked table '{linkedEntry.Name}' while target '{fullPath}' is held exclusively in-process is not recorded")),
@@ -3636,10 +3717,17 @@ internal sealed unsafe class DatabaseObject : DaoObject
         }
         ulong appendBits = SchemaWriter.DateBits(DateTime.Now);
         bool savePwd = (draft.DraftAttributes & TableDefObject.AttachSavePwdFlag) != 0 && password is not null;
+        bool attachExclusive = (draft.DraftAttributes & TableDefObject.AttachExclusiveFlag) != 0;
+        if (attachExclusive && password is not null)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.LinkedTableDefAttachExclusiveWithPassword",
+                $"TableDefs.Append of dbAttachExclusive linked table '{draft.Name}' with a password Connect is not recorded"));
+        }
         string? storedConnect = savePwd ? $"MS Access;PWD={password};" : null;
         SchemaOutcome outcome = writer.CreateLinkedTable(
             workspace,
-            new CreateLinkedTableRequest(draft.Name, targetEntry.Name, fullPath, Connect: storedConnect, Route: SchemaRoute.Dao, SavePassword: savePwd),
+            new CreateLinkedTableRequest(draft.Name, targetEntry.Name, fullPath, Connect: storedConnect, Route: SchemaRoute.Dao, SavePassword: savePwd, AttachExclusive: attachExclusive),
             appendBits,
             appendBits);
         if (outcome.Refused is { } refused)
@@ -3710,6 +3798,12 @@ internal sealed unsafe class DatabaseObject : DaoObject
         if (draft.Connect.Length > 0 || draft.SourceTableName.Length > 0)
         {
             return AppendLinkedTableDef(tableDefs, draft);
+        }
+        if (draft.DraftAttributes != 0)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.LocalTableDefDraftAttributes",
+                $"TableDefs.Append of local table '{draft.Name}' with draft Attributes={draft.DraftAttributes} is not recorded"));
         }
         bool validName = SchemaWriter.IsValidName(draft.Name);
         if (draft.Fields.Members.Count == 0)
@@ -6191,6 +6285,12 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             return CallResult.Fail(Failure.NotImplemented("Relations.Append of an argument that is not a CalcDb draft Relation"));
         }
+        if (draft.IsAttached)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.RelationsReappendAttached",
+                $"Relations.Append of an already-appended Relation '{draft.Name}' is not recorded"));
+        }
         if (ReadOnly)
         {
             return CallResult.Fail(Failure.NotImplemented("Relations.Append on a read-only Database (ACE's refusal is not recorded)"));
@@ -6250,15 +6350,30 @@ internal sealed unsafe class DatabaseObject : DaoObject
             // appending to an existing Relations collection keeps prior members in place and appends the new
             // relation at the end until Refresh or a fresh Database open reloads in collation order.
             relations.Relist(appendNew: true);
+            AttachAppendedRelation(relations, draft);
         }
         else if (workspace.Depth > 0 && accepted.Accepted)
         {
             ClearSameWorkspaceOverlaySchemaCaches();
             relations.Relist(appendNew: true);
+            AttachAppendedRelation(relations, draft);
         }
         return accepted.Error is { } error ? EditPublication.Published(error)
             : accepted.Open != MutationOpen.None ? EditPublication.Open(accepted.Open, accepted.Detail)
             : CallResult.Nothing;
+    }
+
+    private void AttachAppendedRelation(DefinitionCollection relations, NewRelationObject draft)
+    {
+        // evidence/r-q98-ready-gate/excl-dao-relations-append-3368-rollback-kept-pages-accdb-mdb
+        // (73424e6a1c.a1 calls 34, 40-42 ACCDB; calls 172, 178-180 MDB):
+        // Relations.Append(rel) followed by Relations.Refresh() and Relations.Item(0) returns the exact appended COM identity.
+        if (Relationships(out _) is { } current
+            && current.FirstOrDefault(r => string.Equals(r.Name, draft.Name, StringComparison.OrdinalIgnoreCase)) is { } addedRel)
+        {
+            draft.Attach(relations, addedRel);
+            relations.RegisterHeld(addedRel.Name, draft);
+        }
     }
 
     /// <summary>
@@ -6312,7 +6427,18 @@ internal sealed unsafe class DatabaseObject : DaoObject
             };
         }
         AcceptOutcome accepted = outcome.Accepted;
-        RelationObject? heldRel = relations.FindHeld(targetName ?? name) as RelationObject;
+        DaoObject? heldRel = relations.FindHeld(targetName ?? name);
+        static void InvalidateHeldRelation(DaoObject? wrapper)
+        {
+            if (wrapper is RelationObject rel)
+            {
+                rel.InvalidateDropped();
+            }
+            else if (wrapper is NewRelationObject newRel)
+            {
+                newRel.InvalidateDropped();
+            }
+        }
         if (workspace.Depth == 0 && outcome.PublishedAny)
         {
             _session.LastDeferredFieldAppendPage = null;
@@ -6320,13 +6446,13 @@ internal sealed unsafe class DatabaseObject : DaoObject
             {
                 return CallResult.Fail(Failure.NotImplemented(stale));
             }
-            heldRel?.InvalidateDropped();
+            InvalidateHeldRelation(heldRel);
             relations.Relist();
         }
         else if (workspace.Depth > 0 && accepted.Accepted)
         {
             ClearSameWorkspaceOverlaySchemaCaches();
-            heldRel?.InvalidateDropped();
+            InvalidateHeldRelation(heldRel);
             relations.Relist();
         }
         return accepted.Error is { } error ? EditPublication.Published(error)
@@ -7295,6 +7421,15 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 {
                     _relations?.Released(rel);
                     rel.InvalidateDropped();
+                }
+            }
+            else if (wrapper is NewRelationObject { AttachedRelation: { } attachedRel } newRel && !newRel.Invalid)
+            {
+                bool stillPresent = current.Any(r => RelationshipEquals(r, attachedRel.Relationship));
+                if (!stillPresent)
+                {
+                    _relations?.Released(newRel);
+                    newRel.InvalidateDropped();
                 }
             }
         }
