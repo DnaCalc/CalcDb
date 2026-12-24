@@ -294,7 +294,9 @@ public static unsafe class ActionExecutor
         // R-TXN-1 TXN-STMT (task sjws): the statement publishes once, at its end, what it changed, also the rows before a
         // failure; inside a BeginTrans level its changes join the level. When a failure is unmodelled or the caller
         // refuses to answer it, abort the statement cleanly so nothing is written or left staged.
-        using StatementScope statement = database.Workspace.BeginStatement(isInsertSelect: plan.Kind == ActionKind.InsertSelect && plan.SourceSelect is not null);
+        using StatementScope statement = database.Workspace.BeginStatement(
+            isInsertSelect: plan.Kind == ActionKind.InsertSelect && plan.SourceSelect is not null,
+            speculative: abortOnSuccess);
         try
         {
             ActionOutcome outcome = plan.Kind switch
@@ -845,7 +847,7 @@ public static unsafe class ActionExecutor
         bool allowDaoExplicitAutoCheckViol = false;
         if (editContext!.Semantics.HasCheckConstraints && editContext.Semantics.AutoNumber is { } autoCol)
         {
-            bool explicitAuto = plan.InsertColumns.Any(c => c.Ordinal == autoCol.Ordinal);
+            bool explicitAuto = plan.InsertColumns.Any(c => c.PhysicalNumber == autoCol.PhysicalNumber);
             // r-q31-sql-check-2/autonum-viol-dao-nofail, autonum-viol-dao-nofail-identity: DAO Database.Execute
             // INSERT ... VALUES without dbFailOnError on a generated AutoNumber + CHECK table skips the violating row,
             // consumes the AutoNumber, and exposes it as @@IDENTITY.
@@ -1114,7 +1116,7 @@ public static unsafe class ActionExecutor
             if (editContext!.Semantics.HasCheckConstraints)
             {
                 if (editContext.Semantics.AutoNumber is { } autoCol
-                    && (!failOnError || sourceRows.Count > 1 || lateReadFailure is not null || plan.InsertColumns.Any(c => c.Ordinal == autoCol.Ordinal)))
+                    && (!failOnError || sourceRows.Count > 1 || lateReadFailure is not null || plan.InsertColumns.Any(c => c.PhysicalNumber == autoCol.PhysicalNumber)))
                 {
                     cursor!.Dispose();
                     string names = FormatCheckConstraintNames(editContext.Semantics);

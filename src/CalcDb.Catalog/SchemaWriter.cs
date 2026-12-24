@@ -4780,9 +4780,21 @@ public sealed partial class SchemaWriter
             && !index.IsGeneratedName
             && index.Fields.Count == 1
             && (index.Descending is null || index.Descending.Count == 0 || !index.Descending[0]);
-        bool allowSqlParentRelIndex = workspace.Depth == 1
-            && !workspace.IsExclusiveSession(_cache)
-            && request.Route == SchemaRoute.Sql;
+        // evidence/r-q94-ready-gate/txn-ddl-begintrans-commit-rollback-accdb-mdb (shared depth-1 SQL),
+        // evidence/r-cplx-rebuild/create-rb-rich2-accdb (348ec9331f.a1 call 10),
+        // evidence/r-cplx-rebuild/create-rb-rich2-mdb (1de2250d4c.a1 call 10):
+        // SQL CREATE INDEX on a table holding a parent-side .r* FK logical index is recorded for shared depth-1 SQL
+        // and for exclusive depth-0 non-unique non-primary SQL (without IgnoreNull/DisallowNull) on an empty table
+        // (both ACCDB and Jet 4 MDB).
+        bool allowSqlParentRelIndex = request.Route == SchemaRoute.Sql
+            && ((workspace.Depth == 1 && !workspace.IsExclusiveSession(_cache))
+                || (workspace.Depth == 0
+                    && workspace.IsExclusiveSession(_cache)
+                    && table.RowCount == 0
+                    && !index.PrimaryKey
+                    && !index.Unique
+                    && !index.IgnoreNull
+                    && !index.DisallowNull));
         if (ExistingIndexesRefusal(table, index, request.Route, allowLogicalGap: allowSqlUniqueLogicalGap, allowSqlParentRelIndex: allowSqlParentRelIndex) is { } existingRefusal)
         {
             return new SchemaOutcome(existingRefusal, default, _pageCount);
@@ -6332,9 +6344,14 @@ public sealed partial class SchemaWriter
         }
         else if (f.Type == NewFieldType.Double)
         {
-            if (isJet4Mdb || request.Route != SchemaRoute.Sql || table.RowCount > 0 || f.Required || f.DefaultValue is not null)
+            // evidence/r-q64-ready-gate/ddl-fieldnamepair-and-indexshape-remaining-accdb-mdb (7569501987.a1: empty ACCDB SQL),
+            // evidence/r-fmt-1/create-accdb-renamed-dropped (707d415853.a1 call 18: exclusive populated ACCDB SQL),
+            // evidence/r-fmt-1/create-mdb-renamed-dropped (bcb57ae4a6.a1 call 18: exclusive populated Jet 4 MDB SQL).
+            bool allowedEmptyAccdbDouble = !isJet4Mdb && table.RowCount == 0;
+            bool allowedExclusivePopulatedDouble = workspace.IsExclusiveSession(_cache) && table.RowCount > 0;
+            if ((!allowedEmptyAccdbDouble && !allowedExclusivePopulatedDouble) || request.Route != SchemaRoute.Sql || f.Required || f.DefaultValue is not null)
             {
-                return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ADD COLUMN DOUBLE on {(isJet4Mdb ? "Jet 4 MDB" : "ACCDB")} {request.Route} (rows={table.RowCount}, required={f.Required}, default={f.DefaultValue is not null}) is not recorded (evidence/r-q64-ready-gate/ddl-fieldnamepair-and-indexshape-remaining-accdb-mdb 7569501987.a1 records empty ACCDB SQL DOUBLE)"), default, _pageCount);
+                return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ADD COLUMN DOUBLE on {(isJet4Mdb ? "Jet 4 MDB" : "ACCDB")} {request.Route} (excl={workspace.IsExclusiveSession(_cache)}, rows={table.RowCount}, required={f.Required}, default={f.DefaultValue is not null}) is not recorded (evidence/r-q64-ready-gate/ddl-fieldnamepair-and-indexshape-remaining-accdb-mdb, evidence/r-fmt-1/create-accdb-renamed-dropped, evidence/r-fmt-1/create-mdb-renamed-dropped)"), default, _pageCount);
             }
         }
         else if (f.Type == NewFieldType.Short)
@@ -6483,7 +6500,7 @@ public sealed partial class SchemaWriter
         }
 
         int fixedEnd = 0;
-        List<(int Start, int End)>? liveFixedIntervals = hasInlineFk && table.MaxColumns > table.Columns.Count ? [] : null;
+        List<(int Start, int End)>? liveFixedIntervals = table.MaxColumns > table.Columns.Count ? [] : null;
         foreach (ColumnDescriptor existingCol in table.Columns)
         {
             if (existingCol.IsFixed && existingCol.TypeCode != NativeTypes.Boolean)
@@ -6498,17 +6515,21 @@ public sealed partial class SchemaWriter
         // added fixed-width column at the first free fixed-offset gap wide enough to hold it (fixOff=4 for XB LONG).
         int newFixedOffset = fixedEnd;
         bool foundInteriorFixedGap = false;
-        if (liveFixedIntervals is not null && f.Type == NewFieldType.Long)
+        bool hasInteriorFixedGap = false;
+        if (liveFixedIntervals is not null)
         {
             liveFixedIntervals.Sort(static (a, b) => a.Start.CompareTo(b.Start));
             int cursor = 0;
             foreach ((int start, int end) in liveFixedIntervals)
             {
-                if (start - cursor >= 4)
+                if (start > cursor)
                 {
-                    newFixedOffset = cursor;
-                    foundInteriorFixedGap = true;
-                    break;
+                    hasInteriorFixedGap = true;
+                    if (hasInlineFk && f.Type == NewFieldType.Long && !foundInteriorFixedGap && start - cursor >= 4)
+                    {
+                        newFixedOffset = cursor;
+                        foundInteriorFixedGap = true;
+                    }
                 }
                 if (end > cursor)
                 {
@@ -6581,7 +6602,23 @@ public sealed partial class SchemaWriter
             default:
                 return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ADD COLUMN of unrecorded type {f.Type}"), default, _pageCount);
         }
-        if (addedFixedBytes > 0 && table.MaxColumns > table.Columns.Count && !(hasInlineFk && foundInteriorFixedGap))
+        // evidence/r-fmt-1/create-accdb-renamed-dropped (707d415853.a1 call 18, r-fmt-1-accdb-renamed-dropped.accdb page 42),
+        // evidence/r-fmt-1/create-mdb-renamed-dropped (bcb57ae4a6.a1 call 18, r-fmt-1-mdb-renamed-dropped.mdb page 19):
+        // after DROP COLUMN B removes a single trailing fixed column (no interior fixed-offset gap among live fixed
+        // columns, at least one live fixed column remaining, and no dropped variable column), exclusive populated SQL
+        // ALTER TABLE ADD COLUMN D DOUBLE appends at fixedEnd (fixOff=4, len=8, phys=MaxColumns, colId=Columns.Count)
+        // without rewriting existing rows.
+        bool allowedTailDroppedDouble = f.Type == NewFieldType.Double
+            && request.Route == SchemaRoute.Sql
+            && !f.Required
+            && f.DefaultValue is null
+            && workspace.IsExclusiveSession(_cache)
+            && table.RowCount > 0
+            && table.MaxColumns == table.Columns.Count + 1
+            && liveFixedIntervals is { Count: > 0 }
+            && !hasInteriorFixedGap
+            && spec.VariableColumns == table.Columns.Count(static c => !c.IsFixed);
+        if (addedFixedBytes > 0 && table.MaxColumns > table.Columns.Count && !(hasInlineFk && foundInteriorFixedGap) && !allowedTailDroppedDouble)
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ADD COLUMN fixed-width column '{f.Name}' after DROP COLUMN (MaxColumns={table.MaxColumns} > Columns.Count={table.Columns.Count}) is not recorded (evidence/r-q54-excl-ddl-ix-cmd/excl-alter-add-drop-accdb and excl-alter-add-drop-mdb record variable-width TEXT after DROP COLUMN)"), default, _pageCount);
         }
@@ -8575,7 +8612,7 @@ public sealed partial class SchemaWriter
     /// </summary>
     public SchemaOutcome RenameColumn(TransactionCoordinator workspace, RenameColumnRequest request, ulong dateUpdateBits)
     {
-        if (FileRefusal(allowJet4Mdb: false) is { } file)
+        if (FileRefusal(allowJet4Mdb: true, out bool isJet4Mdb) is { } file)
         {
             return new SchemaOutcome(file, default, _pageCount);
         }
@@ -8583,7 +8620,12 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, "RenameColumn inside BeginTrans is not recorded"), default, _pageCount);
         }
-        // Exclusive-session RenameColumn is recorded by evidence/r-q2-fmt-sort/calc-recompute-accdb call 207 (CD2.Fields("A").Name = "A2").
+        if (isJet4Mdb && !workspace.IsExclusiveSession(_cache))
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, "RenameColumn on a shared Jet 4 MDB is not recorded (evidence/r-fmt-1/create-mdb-renamed-dropped records exclusive Jet 4 MDB DAO Field.Name put only)"), default, _pageCount);
+        }
+        // Exclusive-session RenameColumn is recorded by evidence/r-q2-fmt-sort/calc-recompute-accdb call 207 (CD2.Fields("A").Name = "A2")
+        // and evidence/r-fmt-1/create-mdb-renamed-dropped call 12 (T.Fields("A").Name = "A_renamed").
         if (request.Route != SchemaRoute.Dao)
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"RenameColumn on {request.Route} route is not recorded (only DAO Field.Name put is recorded)"), default, _pageCount);
@@ -8593,7 +8635,7 @@ public sealed partial class SchemaWriter
             return renameFlushFail;
         }
         return WithFlushedDaoDrop(
-            RenameColumnCore(workspace, request, dateUpdateBits, activeRenameCatalog),
+            RenameColumnCore(workspace, request, dateUpdateBits, activeRenameCatalog, isJet4Mdb),
             flushedDaoDrop);
     }
 
@@ -8601,7 +8643,8 @@ public sealed partial class SchemaWriter
         TransactionCoordinator workspace,
         RenameColumnRequest request,
         ulong dateUpdateBits,
-        CatalogSnapshot activeRenameCatalog)
+        CatalogSnapshot activeRenameCatalog,
+        bool isJet4Mdb)
     {
         DeferredCatalogCommit? priorDeferred = null;
         if (workspace.HasDeferredDeleteCounts(_cache)
@@ -8784,6 +8827,10 @@ public sealed partial class SchemaWriter
             {
                 relUpdates.Add((r.Root, renameFk, renamePk));
             }
+        }
+        if (isJet4Mdb && (updatedLvMaps is not null || relUpdates.Count > 0 || isComplexColumn))
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"RenameColumn on Jet 4 MDB '{entry.Name}.{col.Name}' with LvProp ColumnValues, MSysRelationships, or complex-column updates is not recorded (evidence/r-fmt-1/create-mdb-renamed-dropped)"), default, _pageCount);
         }
         if (isComplexColumn && (updatedLvMaps is not null || relUpdates.Count > 0))
         {
@@ -9457,13 +9504,15 @@ public sealed partial class SchemaWriter
     }
 
     /// <summary>
-    /// Attached DAO <c>Field.OrdinalPosition = value</c> put on a single-page ACCDB user table
-    /// (W-07 / R-CAT-1; <c>evidence/r-q58-ready-gate/coll-fields-ordinalposition-accdb</c>): refuses negative
-    /// <paramref name="ordinalPosition"/> with DAO 3219 (<c>Invalid operation</c>) and 0 bytes written; otherwise
-    /// updates the target column's stored <c>ColumnId</c>, sorts columns by <c>OrdinalPosition</c> (and agrees on
-    /// duplicate ties where name order and fixed-before-variable/physical order coincide, refusing unrecorded tie
+    /// Attached DAO <c>Field.OrdinalPosition = value</c> put on a single-page ACCDB or depth-0 Jet 4 MDB user table
+    /// (W-07 / R-CAT-1; <c>evidence/r-q58-ready-gate/coll-fields-ordinalposition-accdb</c>,
+    /// <c>evidence/r-q59-ready-gate/ordinalposition-neighbors-accdb-mdb</c>, <c>evidence/r-fmt-1/create-mdb-ordinal</c>):
+    /// refuses negative <paramref name="ordinalPosition"/> with DAO 3219 (<c>Invalid operation</c>) and 0 bytes written;
+    /// otherwise updates the target column's stored <c>ColumnId</c>, sorts columns by <c>OrdinalPosition</c> (and agrees
+    /// on duplicate ties where name order and fixed-before-variable/physical order coincide, refusing unrecorded tie
     /// disagreements), updates <c>MSysObjects.DateUpdate</c>, and queues the TableDef + MSysObjects rewrite via
-    /// <see cref="UpsertDeferredCloseEdits"/> so 0 bytes reach disk until <c>Database.Close</c>.
+    /// <see cref="UpsertDeferredCloseEdits"/> so 0 bytes reach disk until <c>Database.Close</c> (or before a recorded
+    /// exclusive depth-0 SQL <c>INSERT</c> on that table).
     /// </summary>
     public SchemaOutcome SetFieldOrdinalPosition(
         TransactionCoordinator workspace,
@@ -9480,9 +9529,9 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, "SetFieldOrdinalPosition inside nested BeginTrans (Depth > 1) is not recorded"), default, _pageCount);
         }
-        if (isJet4Mdb && (workspace.Depth > 0 || workspace.IsExclusiveSession(_cache)))
+        if (isJet4Mdb && workspace.Depth > 0)
         {
-            return new SchemaOutcome(new SchemaRefusal(null, "SetFieldOrdinalPosition in Jet 4 MDB inside BeginTrans or in an exclusive session is not recorded (r-q59-ready-gate/ordinalposition-neighbors-accdb-mdb)"), default, _pageCount);
+            return new SchemaOutcome(new SchemaRefusal(null, "SetFieldOrdinalPosition in Jet 4 MDB inside BeginTrans is not recorded (evidence/r-q59-ready-gate/ordinalposition-neighbors-accdb-mdb; evidence/r-fmt-1/create-mdb-ordinal records exclusive depth-0 Jet 4 MDB)"), default, _pageCount);
         }
         if (workspace.HasDeferredDeleteCounts(_cache) || workspace.TryPeekDeferredCatalogCommit(_cache, out _))
         {
@@ -9540,7 +9589,7 @@ public sealed partial class SchemaWriter
             return new SchemaOutcome(new SchemaRefusal(null, objFail ?? $"MSysObjects page {entry.Root.Page} could not be pinned"), default, _pageCount);
         }
 
-        UpsertDeferredCloseEdits(workspace, [new PageEdit(baseTable.FirstPage, new WholePage(newTdefBytes!), PageRole.Catalog), objEdit]);
+        UpsertDeferredCloseEdits(workspace, [new PageEdit(baseTable.FirstPage, new WholePage(newTdefBytes!), PageRole.Catalog), objEdit], isOrdinalPosition: true);
         return new SchemaOutcome(null, new AcceptOutcome(true, null, MutationOpen.None, null), _pageCount, PublishedAny: false);
     }
 
@@ -9673,9 +9722,10 @@ public sealed partial class SchemaWriter
         return copy;
     }
 
-    private void UpsertDeferredCloseEdits(TransactionCoordinator workspace, IReadOnlyList<PageEdit> replacements)
+    private void UpsertDeferredCloseEdits(TransactionCoordinator workspace, IReadOnlyList<PageEdit> replacements, bool isOrdinalPosition = false)
     {
         List<PageEdit> merged = [.. workspace.PeekDeferredCloseEdits(_cache)];
+        bool allOrdinalPosition = isOrdinalPosition && (merged.Count == 0 || workspace.IsOrdinalPositionDeferredClose(_cache));
         foreach (PageEdit next in replacements)
         {
             if (next.Delta is WholePage)
@@ -9689,7 +9739,7 @@ public sealed partial class SchemaWriter
             merged.Add(next);
         }
         workspace.ClearDeferredCloseEdits(_cache);
-        workspace.AppendDeferredCloseEdits(_cache, merged);
+        workspace.AppendDeferredCloseEdits(_cache, merged, isOrdinalPosition: allOrdinalPosition);
     }
 
     private bool HasPendingCatalogCloseEdits(TransactionCoordinator workspace) =>

@@ -408,9 +408,9 @@ public sealed class EditFrame : IDisposable
     public TableEditContext Table => _table;
 
     /// <summary>A Field's ValidateOnSet (EXPR-STAGE: with True an invalid put fails at the put; with False at Update).</summary>
-    public void SetValidateOnSet(ColumnDescriptor column, bool value) => _validateOnSet[column.Ordinal] = value;
+    public void SetValidateOnSet(ColumnDescriptor column, bool value) => _validateOnSet[ResolveColumnOrdinal(column)] = value;
 
-    public bool ValidateOnSet(ColumnDescriptor column) => _validateOnSet[column.Ordinal];
+    public bool ValidateOnSet(ColumnDescriptor column) => _validateOnSet[ResolveColumnOrdinal(column)];
 
     /// <summary>
     /// Edit (II-07 §13): an Existing buffer over the current row. During AddNew it replaces the new buffer, whose ticket is
@@ -925,21 +925,23 @@ public sealed class EditFrame : IDisposable
         {
             return EditOutcome.Fail(MutationError.NoEdit, MutationErrorSource.Field);
         }
-        if (column.CalculatedResultType is not null
-            || _table.Semantics.Columns[column.Ordinal].CalculatedStatus != CalculatedBindStatus.None
-            || (column.ExtendedFlags & 0xC0) != 0)
+        int targetOrdinal = ResolveColumnOrdinal(column);
+        ColumnDescriptor targetColumn = _table.Semantics.Table.Columns[targetOrdinal];
+        if (targetColumn.CalculatedResultType is not null
+            || _table.Semantics.Columns[targetOrdinal].CalculatedStatus != CalculatedBindStatus.None
+            || (targetColumn.ExtendedFlags & 0xC0) != 0)
         {
             return EditOutcome.Fail(MutationError.ReadOnlyCalculatedField, MutationErrorSource.Field);
         }
-        if (column.TypeCode == NativeTypes.Complex)
+        if (targetColumn.TypeCode == NativeTypes.Complex)
         {
-            return EditOutcome.NotModelled(MutationOpen.ColumnType, $"NotModelled.ComplexColumnAssign: direct scalar assignment to complex column '{column.Name}' is not modelled");
+            return EditOutcome.NotModelled(MutationOpen.ColumnType, $"NotModelled.ComplexColumnAssign: direct scalar assignment to complex column '{targetColumn.Name}' is not modelled");
         }
-        if (column.IsAutoNumber && Mode == EditMode.Edit)
+        if (targetColumn.IsAutoNumber && Mode == EditMode.Edit)
         {
             return EditOutcome.NotModelled(MutationOpen.ConversionNotRecorded, "a put into an AutoNumber field during Edit is not recorded");
         }
-        if (column.IsAutoNumber
+        if (targetColumn.IsAutoNumber
             && Mode == EditMode.AddNew
             && _table.Semantics.HasCheckConstraints
             && !(AllowDaoExplicitAutoNumberCheckViolation && _workspace.InStatement && _workspace.Depth == 0))
@@ -947,9 +949,9 @@ public sealed class EditFrame : IDisposable
             _hadNotModelledRefusal = true;
             return EditOutcome.NotModelled(
                 MutationOpen.Rule,
-                $"CHECK constraint {DescribeCheckConstraints(_table.Semantics)} on {_table.Semantics.TableName}: explicit assignment to AutoNumber column '{column.Name}' on a CHECK table is not recorded");
+                $"CHECK constraint {DescribeCheckConstraints(_table.Semantics)} on {_table.Semantics.TableName}: explicit assignment to AutoNumber column '{targetColumn.Name}' on a CHECK table is not recorded");
         }
-        if (column.IsAutoNumber && Mode == EditMode.AddNew && _table.Counter is { Increment: not 1 } c)
+        if (targetColumn.IsAutoNumber && Mode == EditMode.AddNew && _table.Counter is { Increment: not 1 } c)
         {
             bool allowNonUnitSqlAutocommitAccdb = AllowNonUnitExplicitAutoNumber
                 && _workspace.InStatement
@@ -970,7 +972,7 @@ public sealed class EditFrame : IDisposable
         }
         ConversionResult converted = AssignmentConversion.Convert(
             value,
-            column,
+            targetColumn,
             _table.Lcid,
             dt2Mode,
             allowEmptyBstrBinaryNull,
@@ -985,12 +987,12 @@ public sealed class EditFrame : IDisposable
         if (converted.Open != MutationOpen.None)
         {
             _hadNotModelledRefusal = true;
-            return EditOutcome.NotModelled(converted.Open, $"{value.Type} into {_table.Semantics.Columns[column.Ordinal].QualifiedName}");
+            return EditOutcome.NotModelled(converted.Open, $"{value.Type} into {_table.Semantics.Columns[targetOrdinal].QualifiedName}");
         }
-        if (_validateOnSet[column.Ordinal] && _table.Semantics.Columns[column.Ordinal].Rule is { } rule)
+        if (_validateOnSet[targetOrdinal] && _table.Semantics.Columns[targetOrdinal].Rule is { } rule)
         {
-            _candidate.Provisional(column.Ordinal, converted.Value);
-            EditOutcome checkedRule = Check(rule, _table.Semantics.Columns[column.Ordinal].QualifiedName, MutationErrorSource.Field);
+            _candidate.Provisional(targetOrdinal, converted.Value);
+            EditOutcome checkedRule = Check(rule, _table.Semantics.Columns[targetOrdinal].QualifiedName, MutationErrorSource.Field);
             _candidate.Provisional(-1, default);
             if (!checkedRule.Succeeded)
             {
@@ -1002,11 +1004,34 @@ public sealed class EditFrame : IDisposable
             }
         }
         // AcceptCell (II-10 §21): only now does the candidate replace the cell.
-        ref EditCell cell = ref _cells[column.Ordinal];
+        ref EditCell cell = ref _cells[targetOrdinal];
         cell.State = CellState.Accepted;
         cell.Value = converted.Value;
         cell.Assigned = true;
         return EditOutcome.Ok;
+    }
+
+    /// <summary>
+    /// Map <paramref name="column"/> to its slot in <see cref="_table"/>'s compiled semantics, falling back to
+    /// <see cref="ColumnDescriptor.PhysicalNumber"/> when a deferred <c>Field.OrdinalPosition</c> reorder changed display
+    /// ordinals between SQL binding and cached edit-context metadata (evidence/r-fmt-1/create-accdb-ordinal,
+    /// evidence/r-fmt-1/create-mdb-ordinal).
+    /// </summary>
+    private int ResolveColumnOrdinal(ColumnDescriptor column)
+    {
+        IReadOnlyList<ColumnDescriptor> cols = _table.Semantics.Table.Columns;
+        if ((uint)column.Ordinal < (uint)cols.Count && cols[column.Ordinal].PhysicalNumber == column.PhysicalNumber)
+        {
+            return column.Ordinal;
+        }
+        for (int i = 0; i < cols.Count; i++)
+        {
+            if (cols[i].PhysicalNumber == column.PhysicalNumber)
+            {
+                return i;
+            }
+        }
+        return column.Ordinal;
     }
 
     /// <summary>Directly stages an already-validated native value (used by catalog-level flat-table helpers such as VersionHistory and Attachment).</summary>
@@ -1020,7 +1045,7 @@ public sealed class EditFrame : IDisposable
         {
             return EditOutcome.Fail(MutationError.NoEdit, MutationErrorSource.Field);
         }
-        ref EditCell cell = ref _cells[column.Ordinal];
+        ref EditCell cell = ref _cells[ResolveColumnOrdinal(column)];
         cell.State = CellState.Accepted;
         cell.Value = value;
         cell.Assigned = true;
@@ -1034,7 +1059,7 @@ public sealed class EditFrame : IDisposable
         {
             return null;
         }
-        ref EditCell cell = ref _cells[column.Ordinal];
+        ref EditCell cell = ref _cells[ResolveColumnOrdinal(column)];
         if (cell.State != CellState.Unset && cell.Value.Kind == NativeKind.Long && cell.Value.Integer > 0)
         {
             return (int)cell.Value.Integer;
@@ -2802,7 +2827,9 @@ public sealed class EditFrame : IDisposable
                     deferCounts,
                     tableCursorDelete,
                     allowComplexParentDelete: hasComplexColumns,
-                    allowAppendOnlyParentDelete: s.HasAppendOnlyColumns && _workspace.InStatement)
+                    allowAppendOnlyParentDelete: s.HasAppendOnlyColumns && _workspace.InStatement,
+                    allowEmptyMemoSingleLvalReleaseAtClose: _workspace.InStatement && _workspace.IsExclusiveSession(writer.File) && !_workspace.InExplicitTransaction && _workspace.InAutocommitFailOnErrorStatementLevel,
+                    allowMdbEmptiedDataPageRelease: _workspace.InStatement && _workspace.Depth == 0 && _workspace.IsExclusiveSession(writer.File))
                 : new CompiledChange(null, "no physical compiler for this table");
             if (physical.Change is null && _table.Writer is not null)
             {
