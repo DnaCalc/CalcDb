@@ -1,0 +1,269 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q98-ready-gate/ddl-txn-addcol-createindex-parent-table-rollback-commit-accdb-mdb",
+  "bookRefs": [
+    "R-TXN-1",
+    "TXN-DDL",
+    "R-CAT-1"
+  ],
+  "description": "Shared-session explicit transaction DDL (ALTER TABLE T ADD COLUMN Z LONG + CREATE INDEX IX_V ON T (V)) on parent table T referenced by child table C (hidden relationship logical index .rC), testing held TableDef Fields/Indexes counts before/after Refresh on Rollback and then CommitTrans, on both ACCDB (dbVersion120=128) and Jet 4 MDB (dbVersion40=64), keeping complete page bytes via nativeRead keep:true at before-rb, after-rb-open, after-rb-close, after-commit-open, and after-commit-close.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    { "op": "observeFiles", "label": "before", "keep": false, "pageSize": 4096 },
+    { "op": "create", "progId": "DAO.DBEngine.120", "bind": "eng" },
+    { "op": "observeModules", "label": "after-create" },
+
+    { "op": "invoke", "target": "eng", "member": "Workspaces", "kind": "propertyGet", "args": [], "bind": "wss" },
+    { "op": "invoke", "target": "wss", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "i4", "value": 0 }], "bind": "ws" },
+    { "op": "release", "target": "wss" },
+
+    { "op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{ "type": "outputPath", "fileName": "q98-txnddl.accdb" }, { "type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0" }, { "type": "i4", "value": 128 }], "bind": "adb0" },
+    { "op": "invoke", "target": "adb0", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "CREATE TABLE T (ID LONG CONSTRAINT PK_T PRIMARY KEY, V LONG)" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "adb0", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO T (ID, V) VALUES (1, 10)" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "adb0", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO T (ID, V) VALUES (2, 20)" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "adb0", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "CREATE TABLE C (ID LONG CONSTRAINT PK_C PRIMARY KEY, PID LONG CONSTRAINT FK_C_T REFERENCES T (ID))" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "adb0", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "adb0" },
+
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "outputPath", "fileName": "q98-txnddl.accdb" }, { "type": "bool", "value": false }, { "type": "bool", "value": false }], "bind": "adb1" },
+    { "op": "observeFiles", "label": "accdb-before-rb", "keep": true, "pageSize": 4096 },
+    { "op": "nativeOpen", "bind": "ha0", "file": "work:q98-txnddl.accdb", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "ha0", "offset": 0, "count": 4194304, "keep": true },
+    { "op": "nativeClose", "handle": "ha0" },
+
+    { "op": "invoke", "target": "adb1", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "ahts" },
+    { "op": "invoke", "target": "ahts", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "bstr", "text": "T" }], "bind": "ahtd" },
+    { "op": "invoke", "target": "ahtd", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "ahfl" },
+    { "op": "invoke", "target": "ahtd", "member": "Indexes", "kind": "propertyGet", "args": [], "bind": "ahix" },
+    { "op": "invoke", "target": "ahfl", "member": "Count", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "ahix", "member": "Count", "kind": "propertyGet", "args": [] },
+
+    { "op": "invoke", "target": "ws", "member": "BeginTrans", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "adb1", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "ALTER TABLE T ADD COLUMN Z LONG" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "adb1", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "CREATE INDEX IX_V ON T (V)" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "ahfl", "member": "Count", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "ahix", "member": "Count", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "ahfl", "member": "Refresh", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "ahix", "member": "Refresh", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "ahfl", "member": "Count", "kind": "propertyGet", "args": [] },
+    { "op": "forEachItem", "target": "ahfl", "bind": "af1", "maxItems": 16, "body": [
+      { "op": "invoke", "target": "af1", "member": "Name", "kind": "propertyGet", "args": [] }
+    ] },
+    { "op": "invoke", "target": "ahix", "member": "Count", "kind": "propertyGet", "args": [] },
+    { "op": "forEachItem", "target": "ahix", "bind": "ai1", "maxItems": 16, "body": [
+      { "op": "invoke", "target": "ai1", "member": "Name", "kind": "propertyGet", "args": [] }
+    ] },
+
+    { "op": "invoke", "target": "ws", "member": "Rollback", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "ae1" },
+    { "op": "forEachItem", "target": "ae1", "bind": "ae1i", "maxItems": 16, "body": [
+      { "op": "invoke", "target": "ae1i", "member": "Number", "kind": "propertyGet", "args": [] },
+      { "op": "invoke", "target": "ae1i", "member": "Description", "kind": "propertyGet", "args": [] },
+      { "op": "invoke", "target": "ae1i", "member": "Source", "kind": "propertyGet", "args": [] }
+    ] },
+    { "op": "release", "target": "ae1" },
+
+    { "op": "invoke", "target": "ahfl", "member": "Count", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "ahix", "member": "Count", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "ahfl", "member": "Refresh", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "ahix", "member": "Refresh", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "ahfl", "member": "Count", "kind": "propertyGet", "args": [] },
+    { "op": "forEachItem", "target": "ahfl", "bind": "af2", "maxItems": 16, "body": [
+      { "op": "invoke", "target": "af2", "member": "Name", "kind": "propertyGet", "args": [] }
+    ] },
+    { "op": "invoke", "target": "ahix", "member": "Count", "kind": "propertyGet", "args": [] },
+    { "op": "forEachItem", "target": "ahix", "bind": "ai2", "maxItems": 16, "body": [
+      { "op": "invoke", "target": "ai2", "member": "Name", "kind": "propertyGet", "args": [] }
+    ] },
+
+    { "op": "observeFiles", "label": "accdb-after-rb-open", "keep": true, "pageSize": 4096 },
+    { "op": "nativeOpen", "bind": "ha1", "file": "work:q98-txnddl.accdb", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "ha1", "offset": 0, "count": 4194304, "keep": true },
+    { "op": "nativeClose", "handle": "ha1" },
+
+    { "op": "release", "target": "ahix" },
+    { "op": "release", "target": "ahfl" },
+    { "op": "release", "target": "ahtd" },
+    { "op": "release", "target": "ahts" },
+    { "op": "invoke", "target": "adb1", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "adb1" },
+
+    { "op": "observeFiles", "label": "accdb-after-rb-close", "keep": true, "pageSize": 4096 },
+    { "op": "nativeOpen", "bind": "ha2", "file": "work:q98-txnddl.accdb", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "ha2", "offset": 0, "count": 4194304, "keep": true },
+    { "op": "nativeClose", "handle": "ha2" },
+
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "outputPath", "fileName": "q98-txnddl.accdb" }, { "type": "bool", "value": false }, { "type": "bool", "value": false }], "bind": "adb2" },
+    { "op": "invoke", "target": "ws", "member": "BeginTrans", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "adb2", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "ALTER TABLE T ADD COLUMN Z LONG" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "adb2", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "CREATE INDEX IX_V ON T (V)" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "ws", "member": "CommitTrans", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "ae2" },
+    { "op": "forEachItem", "target": "ae2", "bind": "ae2i", "maxItems": 16, "body": [
+      { "op": "invoke", "target": "ae2i", "member": "Number", "kind": "propertyGet", "args": [] },
+      { "op": "invoke", "target": "ae2i", "member": "Description", "kind": "propertyGet", "args": [] },
+      { "op": "invoke", "target": "ae2i", "member": "Source", "kind": "propertyGet", "args": [] }
+    ] },
+    { "op": "release", "target": "ae2" },
+
+    { "op": "invoke", "target": "adb2", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "ac2ts" },
+    { "op": "invoke", "target": "ac2ts", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "bstr", "text": "T" }], "bind": "ac2td" },
+    { "op": "invoke", "target": "ac2td", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "ac2fl" },
+    { "op": "invoke", "target": "ac2fl", "member": "Refresh", "kind": "method", "args": [] },
+    { "op": "forEachItem", "target": "ac2fl", "bind": "af3", "maxItems": 16, "body": [
+      { "op": "invoke", "target": "af3", "member": "Name", "kind": "propertyGet", "args": [] }
+    ] },
+    { "op": "invoke", "target": "ac2td", "member": "Indexes", "kind": "propertyGet", "args": [], "bind": "ac2ix" },
+    { "op": "invoke", "target": "ac2ix", "member": "Refresh", "kind": "method", "args": [] },
+    { "op": "forEachItem", "target": "ac2ix", "bind": "ai3", "maxItems": 16, "body": [
+      { "op": "invoke", "target": "ai3", "member": "Name", "kind": "propertyGet", "args": [] }
+    ] },
+    { "op": "release", "target": "ac2ix" },
+    { "op": "release", "target": "ac2fl" },
+    { "op": "release", "target": "ac2td" },
+    { "op": "release", "target": "ac2ts" },
+
+    { "op": "observeFiles", "label": "accdb-after-commit-open", "keep": true, "pageSize": 4096 },
+    { "op": "nativeOpen", "bind": "ha3", "file": "work:q98-txnddl.accdb", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "ha3", "offset": 0, "count": 4194304, "keep": true },
+    { "op": "nativeClose", "handle": "ha3" },
+
+    { "op": "invoke", "target": "adb2", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "adb2" },
+
+    { "op": "observeFiles", "label": "accdb-after-commit-close", "keep": true, "pageSize": 4096 },
+    { "op": "nativeOpen", "bind": "ha4", "file": "work:q98-txnddl.accdb", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "ha4", "offset": 0, "count": 4194304, "keep": true },
+    { "op": "nativeClose", "handle": "ha4" },
+
+    { "op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{ "type": "outputPath", "fileName": "q98-txnddl.mdb" }, { "type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0" }, { "type": "i4", "value": 64 }], "bind": "mdb0" },
+    { "op": "invoke", "target": "mdb0", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "CREATE TABLE T (ID LONG CONSTRAINT PK_T PRIMARY KEY, V LONG)" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "mdb0", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO T (ID, V) VALUES (1, 10)" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "mdb0", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO T (ID, V) VALUES (2, 20)" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "mdb0", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "CREATE TABLE C (ID LONG CONSTRAINT PK_C PRIMARY KEY, PID LONG CONSTRAINT FK_C_T REFERENCES T (ID))" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "mdb0", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "mdb0" },
+
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "outputPath", "fileName": "q98-txnddl.mdb" }, { "type": "bool", "value": false }, { "type": "bool", "value": false }], "bind": "mdb1" },
+    { "op": "observeFiles", "label": "mdb-before-rb", "keep": true, "pageSize": 4096 },
+    { "op": "nativeOpen", "bind": "hm0", "file": "work:q98-txnddl.mdb", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "hm0", "offset": 0, "count": 4194304, "keep": true },
+    { "op": "nativeClose", "handle": "hm0" },
+
+    { "op": "invoke", "target": "mdb1", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "mhts" },
+    { "op": "invoke", "target": "mhts", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "bstr", "text": "T" }], "bind": "mhtd" },
+    { "op": "invoke", "target": "mhtd", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "mhfl" },
+    { "op": "invoke", "target": "mhtd", "member": "Indexes", "kind": "propertyGet", "args": [], "bind": "mhix" },
+    { "op": "invoke", "target": "mhfl", "member": "Count", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "mhix", "member": "Count", "kind": "propertyGet", "args": [] },
+
+    { "op": "invoke", "target": "ws", "member": "BeginTrans", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "mdb1", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "ALTER TABLE T ADD COLUMN Z LONG" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "mdb1", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "CREATE INDEX IX_V ON T (V)" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "mhfl", "member": "Count", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "mhix", "member": "Count", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "mhfl", "member": "Refresh", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "mhix", "member": "Refresh", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "mhfl", "member": "Count", "kind": "propertyGet", "args": [] },
+    { "op": "forEachItem", "target": "mhfl", "bind": "mf1", "maxItems": 16, "body": [
+      { "op": "invoke", "target": "mf1", "member": "Name", "kind": "propertyGet", "args": [] }
+    ] },
+    { "op": "invoke", "target": "mhix", "member": "Count", "kind": "propertyGet", "args": [] },
+    { "op": "forEachItem", "target": "mhix", "bind": "mi1", "maxItems": 16, "body": [
+      { "op": "invoke", "target": "mi1", "member": "Name", "kind": "propertyGet", "args": [] }
+    ] },
+
+    { "op": "invoke", "target": "ws", "member": "Rollback", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "me1" },
+    { "op": "forEachItem", "target": "me1", "bind": "me1i", "maxItems": 16, "body": [
+      { "op": "invoke", "target": "me1i", "member": "Number", "kind": "propertyGet", "args": [] },
+      { "op": "invoke", "target": "me1i", "member": "Description", "kind": "propertyGet", "args": [] },
+      { "op": "invoke", "target": "me1i", "member": "Source", "kind": "propertyGet", "args": [] }
+    ] },
+    { "op": "release", "target": "me1" },
+
+    { "op": "invoke", "target": "mhfl", "member": "Count", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "mhix", "member": "Count", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "mhfl", "member": "Refresh", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "mhix", "member": "Refresh", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "mhfl", "member": "Count", "kind": "propertyGet", "args": [] },
+    { "op": "forEachItem", "target": "mhfl", "bind": "mf2", "maxItems": 16, "body": [
+      { "op": "invoke", "target": "mf2", "member": "Name", "kind": "propertyGet", "args": [] }
+    ] },
+    { "op": "invoke", "target": "mhix", "member": "Count", "kind": "propertyGet", "args": [] },
+    { "op": "forEachItem", "target": "mhix", "bind": "mi2", "maxItems": 16, "body": [
+      { "op": "invoke", "target": "mi2", "member": "Name", "kind": "propertyGet", "args": [] }
+    ] },
+
+    { "op": "observeFiles", "label": "mdb-after-rb-open", "keep": true, "pageSize": 4096 },
+    { "op": "nativeOpen", "bind": "hm1", "file": "work:q98-txnddl.mdb", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "hm1", "offset": 0, "count": 4194304, "keep": true },
+    { "op": "nativeClose", "handle": "hm1" },
+
+    { "op": "release", "target": "mhix" },
+    { "op": "release", "target": "mhfl" },
+    { "op": "release", "target": "mhtd" },
+    { "op": "release", "target": "mhts" },
+    { "op": "invoke", "target": "mdb1", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "mdb1" },
+
+    { "op": "observeFiles", "label": "mdb-after-rb-close", "keep": true, "pageSize": 4096 },
+    { "op": "nativeOpen", "bind": "hm2", "file": "work:q98-txnddl.mdb", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "hm2", "offset": 0, "count": 4194304, "keep": true },
+    { "op": "nativeClose", "handle": "hm2" },
+
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "outputPath", "fileName": "q98-txnddl.mdb" }, { "type": "bool", "value": false }, { "type": "bool", "value": false }], "bind": "mdb2" },
+    { "op": "invoke", "target": "ws", "member": "BeginTrans", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "mdb2", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "ALTER TABLE T ADD COLUMN Z LONG" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "mdb2", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "CREATE INDEX IX_V ON T (V)" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "ws", "member": "CommitTrans", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "me2" },
+    { "op": "forEachItem", "target": "me2", "bind": "me2i", "maxItems": 16, "body": [
+      { "op": "invoke", "target": "me2i", "member": "Number", "kind": "propertyGet", "args": [] },
+      { "op": "invoke", "target": "me2i", "member": "Description", "kind": "propertyGet", "args": [] },
+      { "op": "invoke", "target": "me2i", "member": "Source", "kind": "propertyGet", "args": [] }
+    ] },
+    { "op": "release", "target": "me2" },
+
+    { "op": "invoke", "target": "mdb2", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "mc2ts" },
+    { "op": "invoke", "target": "mc2ts", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "bstr", "text": "T" }], "bind": "mc2td" },
+    { "op": "invoke", "target": "mc2td", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "mc2fl" },
+    { "op": "invoke", "target": "mc2fl", "member": "Refresh", "kind": "method", "args": [] },
+    { "op": "forEachItem", "target": "mc2fl", "bind": "mf3", "maxItems": 16, "body": [
+      { "op": "invoke", "target": "mf3", "member": "Name", "kind": "propertyGet", "args": [] }
+    ] },
+    { "op": "invoke", "target": "mc2td", "member": "Indexes", "kind": "propertyGet", "args": [], "bind": "mc2ix" },
+    { "op": "invoke", "target": "mc2ix", "member": "Refresh", "kind": "method", "args": [] },
+    { "op": "forEachItem", "target": "mc2ix", "bind": "mi3", "maxItems": 16, "body": [
+      { "op": "invoke", "target": "mi3", "member": "Name", "kind": "propertyGet", "args": [] }
+    ] },
+    { "op": "release", "target": "mc2ix" },
+    { "op": "release", "target": "mc2fl" },
+    { "op": "release", "target": "mc2td" },
+    { "op": "release", "target": "mc2ts" },
+
+    { "op": "observeFiles", "label": "mdb-after-commit-open", "keep": true, "pageSize": 4096 },
+    { "op": "nativeOpen", "bind": "hm3", "file": "work:q98-txnddl.mdb", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "hm3", "offset": 0, "count": 4194304, "keep": true },
+    { "op": "nativeClose", "handle": "hm3" },
+
+    { "op": "invoke", "target": "mdb2", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "mdb2" },
+
+    { "op": "observeFiles", "label": "mdb-after-commit-close", "keep": true, "pageSize": 4096 },
+    { "op": "nativeOpen", "bind": "hm4", "file": "work:q98-txnddl.mdb", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "hm4", "offset": 0, "count": 4194304, "keep": true },
+    { "op": "nativeClose", "handle": "hm4" },
+
+    { "op": "release", "target": "ws" }
+  ]
+}

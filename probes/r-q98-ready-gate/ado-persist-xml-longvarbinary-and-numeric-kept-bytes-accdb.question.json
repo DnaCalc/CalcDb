@@ -1,0 +1,99 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q98-ready-gate/ado-persist-xml-longvarbinary-and-numeric-kept-bytes-accdb",
+  "bookRefs": [
+    "R-ADO-1",
+    "ADO-PERSIST",
+    "ADO-BUFFER",
+    "R-FMT-1"
+  ],
+  "description": "Decide exact adPersistXML (t.xml) and adPersistADTG (t.adtg) persisted bytes for frozen r-ado-1b-main.accdb (SELECT * FROM T ORDER BY ID, client static read-only ADODB.Recordset), keeping both output files via nativeRead keep:true.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "main",
+      "fileName": "r-ado-1b-main.accdb",
+      "sha256": "612dea90cd639ee52fd6abacf9033b19957eb30aa50f187b3774d50a74e33ea7",
+      "length": 262144,
+      "provenance": "r-ado-1b.create-main.345be244f8.a1 qk1-345be244f8ea46a4e916e99600097e9e3a742dfd617cb0b8b79fe296f3ac72f8 output:r-ado-1b-main.accdb"
+    }
+  ],
+  "program": [
+    { "op": "observeFiles", "label": "before-open", "keep": false, "pageSize": 4096 },
+    { "op": "create", "progId": "DAO.DBEngine.120", "bind": "eng" },
+    { "op": "observeModules", "label": "after-create" },
+
+    { "op": "create", "progId": "ADODB.Connection", "bind": "cn" },
+    { "op": "invoke", "target": "cn", "member": "Provider", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "Microsoft.ACE.OLEDB.12.0" }] },
+    { "op": "invoke", "target": "cn", "member": "Properties", "kind": "propertyGet", "args": [], "bind": "cnProps" },
+    { "op": "invoke", "target": "cnProps", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "bstr", "text": "Data Source" }], "bind": "cnDs" },
+    { "op": "invoke", "target": "cnDs", "member": "Value", "kind": "propertyPut", "args": [{ "type": "inputPath", "role": "main" }] },
+    { "op": "release", "target": "cnDs" },
+    { "op": "release", "target": "cnProps" },
+    { "op": "invoke", "target": "cn", "member": "Mode", "kind": "propertyPut", "args": [{ "type": "i4", "value": 1 }] },
+    { "op": "invoke", "target": "cn", "member": "Open", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "cn", "member": "State", "kind": "propertyGet", "args": [] },
+
+    { "op": "create", "progId": "ADODB.Recordset", "bind": "rs" },
+    { "op": "invoke", "target": "rs", "member": "CursorLocation", "kind": "propertyPut", "args": [{ "type": "i4", "value": 3 }] },
+    {
+      "op": "invoke",
+      "target": "rs",
+      "member": "Open",
+      "kind": "method",
+      "args": [
+        { "type": "bstr", "text": "SELECT * FROM T ORDER BY ID" },
+        { "type": "object", "name": "cn" },
+        { "type": "i4", "value": 3 },
+        { "type": "i4", "value": 1 },
+        { "type": "i4", "value": 1 }
+      ]
+    },
+    { "op": "invoke", "target": "rs", "member": "State", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "rs", "member": "RecordCount", "kind": "propertyGet", "args": [] },
+
+    {
+      "op": "invoke",
+      "target": "rs",
+      "member": "Save",
+      "kind": "method",
+      "args": [
+        { "type": "outputPath", "fileName": "q98-t.xml" },
+        { "type": "i4", "value": 1 }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "rs",
+      "member": "Save",
+      "kind": "method",
+      "args": [
+        { "type": "outputPath", "fileName": "q98-t.adtg" },
+        { "type": "i4", "value": 0 }
+      ]
+    },
+
+    { "op": "invoke", "target": "rs", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rs" },
+    { "op": "invoke", "target": "cn", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "cn" },
+
+    { "op": "observeFiles", "label": "after-save-xml", "keep": true, "pageSize": 4096 },
+    { "op": "nativeOpen", "bind": "hxml", "file": "work:q98-t.xml", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "hxml", "offset": 0, "count": 65536, "keep": true },
+    { "op": "nativeClose", "handle": "hxml" },
+
+    { "op": "observeFiles", "label": "after-save-adtg", "keep": true, "pageSize": 4096 },
+    { "op": "nativeOpen", "bind": "hadtg", "file": "work:q98-t.adtg", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "hadtg", "offset": 0, "count": 65536, "keep": true },
+    { "op": "nativeClose", "handle": "hadtg" }
+  ]
+}
