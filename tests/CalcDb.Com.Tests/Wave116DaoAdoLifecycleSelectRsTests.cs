@@ -228,7 +228,10 @@ public sealed unsafe class Wave116DaoAdoLifecycleSelectRsTests : IDisposable
             Ok(Put(relFld, "ForeignName", "PID"));
             Ok(Method(As<DispatchObject>(Get(draftRel, "Fields")), "Append", relFld));
             Ok(Method(rels, "Append", draftRel));
-            RelationObject heldRelRb = As<RelationObject>(Get(rels, "Item", "RelRb"));
+            // evidence/r-q98-ready-gate/excl-dao-relations-append-3368-rollback-kept-pages-accdb-mdb (73424e6a1c.a1 calls 34, 40-42):
+            // Relations.Item returns the exact appended COM wrapper identity (NewRelationObject attached to persisted Relation).
+            DispatchObject heldRelRb = As<DispatchObject>(Get(rels, "Item", "RelRb"));
+            Assert.Same(draftRel, heldRelRb);
             Assert.Equal("RelRb", TextOf(Get(heldRelRb, "Name")));
 
             Ok(Method(rels, "Delete", "RelKeep"));

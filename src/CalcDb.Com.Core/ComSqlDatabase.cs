@@ -50,7 +50,7 @@ public interface ISqlSessionHost
 
     string? HostDatabasePath => null;
 
-    ComDatabaseSession? AcquireLinkedSession(string databasePath, out LinkedTargetError error, out string? failure, out string fullPath, string? connect = null)
+    ComDatabaseSession? AcquireLinkedSession(string databasePath, out LinkedTargetError error, out string? failure, out string fullPath, string? connect = null, bool exclusive = false)
     {
         error = LinkedTargetError.None;
         failure = null;
@@ -71,6 +71,7 @@ public enum LinkedTargetError : byte
     LockedExclusively,
     InvalidPassword,
     OdbcLinkedTable,
+    AttachExclusiveUnsupported,
 }
 
 /// <summary>
@@ -396,7 +397,11 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase, IDisposa
             && !string.IsNullOrWhiteSpace(linkedEntry.Database)
             && !string.IsNullOrWhiteSpace(linkedEntry.ForeignName))
         {
-            if (host.AcquireLinkedSession(linkedEntry.Database, out LinkedTargetError hostErr, out string? hostDetail, out string hostFullPath, linkedEntry.Connect) is { } pooledSession)
+            // MSysObjects.Flags bit 0x40000000 marks dbAttachExclusive linked Access tables (Type == 6;
+            // evidence/r-q98-ready-gate/link-attachexclusive-and-excl-drop-complex-null-lvprop-accdb 316ee3e8e7.a1,
+            // evidence/r-def-cat-txn/link-xproc-attach-exclusive-source 1280b0fb68.a1).
+            bool attachExclusive = (linkedEntry.Flags & 0x40000000) != 0;
+            if (host.AcquireLinkedSession(linkedEntry.Database, out LinkedTargetError hostErr, out string? hostDetail, out string hostFullPath, linkedEntry.Connect, exclusive: attachExclusive) is { } pooledSession)
             {
                 CatalogEntry? targetEntry = pooledSession.Catalog.LocalTables(pooledSession.Format)
                     .FirstOrDefault(e => string.Equals(e.Name, linkedEntry.ForeignName, StringComparison.OrdinalIgnoreCase));
@@ -418,6 +423,14 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase, IDisposa
                     _linkedErrors[name] = errInfo;
                     _tables[name] = null;
                 }
+                return null;
+            }
+            if (attachExclusive)
+            {
+                var exclErr = (LinkedTargetError.AttachExclusiveUnsupported, linkedEntry.Database, $"dbAttachExclusive linked table '{linkedEntry.Name}' on a non-DAO route is not recorded");
+                _linkedErrors[name] = exclErr;
+                _lastLinkedError = exclErr;
+                _tables[name] = null;
                 return null;
             }
             string fullPath;

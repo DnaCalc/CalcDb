@@ -107,7 +107,7 @@ internal sealed class DatabaseSql(DatabaseObject database) : ComSqlDatabase(new 
 
         public string? HostDatabasePath => database.Name;
 
-        public ComDatabaseSession? AcquireLinkedSession(string databasePath, out LinkedTargetError error, out string? failure, out string fullPath, string? connect = null)
+        public ComDatabaseSession? AcquireLinkedSession(string databasePath, out LinkedTargetError error, out string? failure, out string fullPath, string? connect = null, bool exclusive = false)
         {
             ComDatabaseSession? session = database.AcquireLinkedSession(
                 databasePath,
@@ -116,7 +116,8 @@ internal sealed class DatabaseSql(DatabaseObject database) : ComSqlDatabase(new 
                 out fullPath,
                 out bool invalidPassword,
                 password: DatabaseObject.ExtractPasswordFromConnect(connect),
-                allowUnambiguousStoredFallback: true);
+                allowUnambiguousStoredFallback: true,
+                exclusive: exclusive);
             if (session is null)
             {
                 if (invalidPassword)
@@ -880,10 +881,13 @@ internal static unsafe class SelectRoute
             LinkedTargetError.InvalidPassword => DaoError(3031, "Not a valid password."),
             LinkedTargetError.FileInUse => CallResult.Fail(Failure.NotModelled(
                 "NotModelled.LinkedTargetExclusiveConflict",
-                $"SQL query over linked table targeting '{linked.FullPath}' while held exclusively in-process is not recorded")),
+                $"SQL query over linked table targeting '{linked.FullPath}' while held incompatibly in-process is not recorded")),
             LinkedTargetError.OdbcLinkedTable => CallResult.Fail(Failure.NotModelled(
                 "NotModelled.LinkedTable",
                 linked.Detail ?? "ODBC linked table is not modelled")),
+            LinkedTargetError.AttachExclusiveUnsupported => CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AttachExclusiveLinkedTable",
+                linked.Detail ?? "dbAttachExclusive linked table open is not recorded")),
             _ => null,
         };
     }
