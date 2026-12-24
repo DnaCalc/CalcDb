@@ -897,12 +897,26 @@ internal sealed unsafe class QueryDefObject : DaoObject
             {
                 return CallResult.Fail(Failure.NotImplemented($"QueryDef.OpenRecordset of an unsaved {EffectiveFamily?.ToString() ?? "unclassified"} query"));
             }
+            if (Database.Workspace.Transactions.Depth == 0)
+            {
+                Database.RefreshIfPageTimeoutExpired();
+            }
             Plan();
             IReadOnlyList<NativeVariant?> openValues = EffectiveParameterValues();
             result = SelectRoute.Open(Database, _rawSql, type, options.Value, openValues, fromTempQueryDef: _mode == QueryDefMode.Temporary);
         }
         else
         {
+            if (HasParameterTypeMismatch())
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.QueryDefExecuteAfterParameterTypeChange",
+                    "opening a QueryDef after QueryDef.SQL changed a surviving parameter's declared type is not recorded (r-cat-1/held-sql-replace)"));
+            }
+            if (Database.Workspace.Transactions.Depth == 0)
+            {
+                Database.RefreshIfPageTimeoutExpired();
+            }
             BoundSelect? plan = Plan();
             IReadOnlyList<NativeVariant?> openValues = EffectiveParameterValues();
             if (HasParameterTypeMismatch())
