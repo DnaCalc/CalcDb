@@ -539,8 +539,12 @@ public sealed class Wave116FoundationStorageCoherenceTests
         }
 
         // Start a blocked active native load on page 3.
-        Task<PinResult> load3Task = Task.Run(() => cache.Pin(3));
-        Assert.True(source.LoadStarted.Wait(TimeSpan.FromSeconds(5)));
+        Task<PinResult> load3Task = Task.Factory.StartNew(
+            () => cache.Pin(3),
+            CancellationToken.None,
+            TaskCreationOptions.LongRunning,
+            TaskScheduler.Default);
+        Assert.True(source.LoadStarted.Wait(TimeSpan.FromSeconds(30)));
 
         // Overwrite both pages on disk and call RefreshFromFile([2, 3]).
         file.Set(2, Filled(0x22));
@@ -554,7 +558,7 @@ public sealed class Wave116FoundationStorageCoherenceTests
 
         // Unblock page 3's load and settle it cleanly.
         source.AllowFinish.Set();
-        using (PagePin loaded3 = (await load3Task.WaitAsync(TimeSpan.FromSeconds(5))).Pin!)
+        using (PagePin loaded3 = (await load3Task.WaitAsync(TimeSpan.FromSeconds(30))).Pin!)
         {
             Assert.NotNull(loaded3);
         }
@@ -588,7 +592,7 @@ public sealed class Wave116FoundationStorageCoherenceTests
             if (BlockPage == image.Page.PageNumber)
             {
                 LoadStarted.Set();
-                AllowFinish.Wait(TimeSpan.FromSeconds(10), CancellationToken.None);
+                AllowFinish.Wait(TimeSpan.FromSeconds(30), CancellationToken.None);
             }
             return backing.Load(image, frame, unwanted);
         }

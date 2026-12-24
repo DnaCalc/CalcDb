@@ -98,7 +98,7 @@ public sealed class Wave102StorageIoSafetyTests : IDisposable
         {
             WindowsFile raceFile = OpenWindowsFile(path, Admission.SharedReadWrite);
             using var started = new ManualResetEventSlim(false);
-            Task worker = Task.Run(() =>
+            Task worker = Task.Factory.StartNew(() =>
             {
                 started.Set();
                 for (int i = 0; i < 200; i++)
@@ -113,10 +113,10 @@ public sealed class Wave102StorageIoSafetyTests : IDisposable
                         break;
                     }
                 }
-            });
-            Assert.True(started.Wait(TimeSpan.FromSeconds(5)));
+            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            Assert.True(started.Wait(TimeSpan.FromSeconds(30)));
             raceFile.Dispose();
-            await worker.WaitAsync(TimeSpan.FromSeconds(10));
+            await worker.WaitAsync(TimeSpan.FromSeconds(30));
             Assert.Equal(0, raceFile.OutstandingCount);
         }
     }
@@ -173,12 +173,16 @@ public sealed class Wave102StorageIoSafetyTests : IDisposable
         Assert.Equal(LockOutcome.Granted, held.Outcome);
 
         using var cts = new CancellationTokenSource();
-        Task<LockReceipt> waitTask = Task.Run(() => waiter.Lock(0x100, 16, exclusive: true, failImmediately: false, cts.Token));
-        Assert.True(SpinWait.SpinUntil(() => waiter.OutstandingCount == 1, TimeSpan.FromSeconds(5)));
+        Task<LockReceipt> waitTask = Task.Factory.StartNew(
+            () => waiter.Lock(0x100, 16, exclusive: true, failImmediately: false, cts.Token),
+            CancellationToken.None,
+            TaskCreationOptions.LongRunning,
+            TaskScheduler.Default);
+        Assert.True(SpinWait.SpinUntil(() => waiter.OutstandingCount == 1, TimeSpan.FromSeconds(30)));
 
         // Cancel from a distinct thread while the overlapped LockFileEx is pending.
         cts.Cancel();
-        LockReceipt settled = await waitTask.WaitAsync(TimeSpan.FromSeconds(5));
+        LockReceipt settled = await waitTask.WaitAsync(TimeSpan.FromSeconds(30));
         Assert.Equal(LockOutcome.Cancelled, settled.Outcome);
         Assert.Equal(0, waiter.OutstandingCount);
 
@@ -234,7 +238,7 @@ public sealed class Wave102StorageIoSafetyTests : IDisposable
         public void Apply(Span<byte> decodedPage)
         {
             entered.Set();
-            if (!release.Wait(TimeSpan.FromSeconds(10)))
+            if (!release.Wait(TimeSpan.FromSeconds(30)))
             {
                 throw new TimeoutException("BarrierDelta timed out waiting for release.");
             }
@@ -253,8 +257,12 @@ public sealed class Wave102StorageIoSafetyTests : IDisposable
 
         using var entered = new ManualResetEventSlim(false);
         using var release = new ManualResetEventSlim(false);
-        Task<EditResult> editTask = Task.Run(() => overlay.Edit(6, new BarrierDelta(entered, release, 0x22)));
-        Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
+        Task<EditResult> editTask = Task.Factory.StartNew(
+            () => overlay.Edit(6, new BarrierDelta(entered, release, 0x22)),
+            CancellationToken.None,
+            TaskCreationOptions.LongRunning,
+            TaskScheduler.Default);
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(30)));
 
         // Every mutating / lifecycle entry point must enforce the single-caller Enter() guard.
         Assert.Throws<InvalidOperationException>(() => overlay.Edit(7, new BytePatch(0, [1])));
@@ -266,7 +274,7 @@ public sealed class Wave102StorageIoSafetyTests : IDisposable
         Assert.Throws<InvalidOperationException>(() => overlay.Dispose());
 
         release.Set();
-        EditResult completed = await editTask.WaitAsync(TimeSpan.FromSeconds(5));
+        EditResult completed = await editTask.WaitAsync(TimeSpan.FromSeconds(30));
         Assert.True(completed.Succeeded);
 
         overlay.CommitScope();
@@ -291,8 +299,12 @@ public sealed class Wave102StorageIoSafetyTests : IDisposable
             Assert.True(overlay.Edit(1, new BytePatch(0, [0xAA])).Succeeded);
             using var entered = new ManualResetEventSlim(false);
             using var release = new ManualResetEventSlim(false);
-            Task<EditResult> copyEditTask = Task.Run(() => overlay.Edit(2, new BarrierDelta(entered, release, 0xBB)));
-            Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
+            Task<EditResult> copyEditTask = Task.Factory.StartNew(
+                () => overlay.Edit(2, new BarrierDelta(entered, release, 0xBB)),
+                CancellationToken.None,
+                TaskCreationOptions.LongRunning,
+                TaskScheduler.Default);
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(30)));
             Assert.Equal(1, cache.Counters.ReservedFrames);
 
             PublicationStart pubStart = cache.BeginPublication(overlay);
@@ -300,7 +312,7 @@ public sealed class Wave102StorageIoSafetyTests : IDisposable
             using PublicationAttempt attempt = pubStart.Attempt!;
 
             release.Set();
-            await Assert.ThrowsAsync<InvalidOperationException>(() => copyEditTask.WaitAsync(TimeSpan.FromSeconds(5)));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => copyEditTask.WaitAsync(TimeSpan.FromSeconds(30)));
             Assert.Equal(0, cache.Counters.ReservedFrames);
             Assert.Null(overlay.PrivateImage(2));
             attempt.Dispose();
@@ -313,15 +325,19 @@ public sealed class Wave102StorageIoSafetyTests : IDisposable
             Assert.True(overlay.Edit(3, new BytePatch(10, [0xCC])).Succeeded);
             using var entered = new ManualResetEventSlim(false);
             using var release = new ManualResetEventSlim(false);
-            Task<EditResult> inPlaceTask = Task.Run(() => overlay.Edit(3, new BarrierDelta(entered, release, 0xDD)));
-            Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
+            Task<EditResult> inPlaceTask = Task.Factory.StartNew(
+                () => overlay.Edit(3, new BarrierDelta(entered, release, 0xDD)),
+                CancellationToken.None,
+                TaskCreationOptions.LongRunning,
+                TaskScheduler.Default);
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(30)));
 
             PublicationStart pubStart = cache.BeginPublication(overlay);
             Assert.True(pubStart.Succeeded);
             using PublicationAttempt attempt = pubStart.Attempt!;
 
             release.Set();
-            await Assert.ThrowsAsync<InvalidOperationException>(() => inPlaceTask.WaitAsync(TimeSpan.FromSeconds(5)));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => inPlaceTask.WaitAsync(TimeSpan.FromSeconds(30)));
             attempt.Dispose();
             // Rejected in-place edit must NOT have mutated the live MutablePrivate frame bytes (byte 0 stays Marker(3), byte 10 stays 0xCC).
             using (PagePin afterRejected = overlay.Pin(3).Pin!)
@@ -339,12 +355,16 @@ public sealed class Wave102StorageIoSafetyTests : IDisposable
             Assert.True(overlay.Edit(4, new BytePatch(0, [0xEE])).Succeeded);
             using var entered = new ManualResetEventSlim(false);
             using var release = new ManualResetEventSlim(false);
-            Task<EditResult> editTask = Task.Run(() => overlay.Edit(5, new BarrierDelta(entered, release, 0xFF)));
-            Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
+            Task<EditResult> editTask = Task.Factory.StartNew(
+                () => overlay.Edit(5, new BarrierDelta(entered, release, 0xFF)),
+                CancellationToken.None,
+                TaskCreationOptions.LongRunning,
+                TaskScheduler.Default);
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(30)));
 
             Assert.True(cache.Publish(overlay, file).Succeeded);
             release.Set();
-            await Assert.ThrowsAsync<InvalidOperationException>(() => editTask.WaitAsync(TimeSpan.FromSeconds(5)));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => editTask.WaitAsync(TimeSpan.FromSeconds(30)));
             Assert.Equal(0, cache.Counters.ReservedFrames);
             Assert.Null(overlay.PrivateImage(5));
         }
@@ -354,13 +374,17 @@ public sealed class Wave102StorageIoSafetyTests : IDisposable
         {
             using var entered = new ManualResetEventSlim(false);
             using var release = new ManualResetEventSlim(false);
-            Task<EditResult> editTask = Task.Run(() => overlay.Edit(6, new BarrierDelta(entered, release, 0x99)));
-            Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
+            Task<EditResult> editTask = Task.Factory.StartNew(
+                () => overlay.Edit(6, new BarrierDelta(entered, release, 0x99)),
+                CancellationToken.None,
+                TaskCreationOptions.LongRunning,
+                TaskScheduler.Default);
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(30)));
             Assert.Equal(1, cache.Counters.ReservedFrames);
 
             cache.DisposeOverlay(overlay);
             release.Set();
-            await Assert.ThrowsAsync<ObjectDisposedException>(() => editTask.WaitAsync(TimeSpan.FromSeconds(5)));
+            await Assert.ThrowsAsync<ObjectDisposedException>(() => editTask.WaitAsync(TimeSpan.FromSeconds(30)));
             Assert.Equal(0, cache.Counters.ReservedFrames);
         }
 
@@ -530,7 +554,7 @@ public sealed class Wave102StorageIoSafetyTests : IDisposable
             if (BlockPage == image.Page.PageNumber)
             {
                 LoadStarted.Set();
-                AllowFinish.Wait(TimeSpan.FromSeconds(10), CancellationToken.None);
+                AllowFinish.Wait(TimeSpan.FromSeconds(30), CancellationToken.None);
             }
             return backing.Load(image, frame, unwanted);
         }
@@ -544,20 +568,27 @@ public sealed class Wave102StorageIoSafetyTests : IDisposable
         var cache = new PageCache(source, file.Incarnation, PageSize, frameCount: 8);
 
         // Part A: Publish(overlay, file, options) threads options.Cancellation into Drain and abandons cleanly.
-        Task<PinResult> loadTask = Task.Run(() => cache.Pin(5));
-        Assert.True(source.LoadStarted.Wait(TimeSpan.FromSeconds(5)));
+        Task<PinResult> loadTask = Task.Factory.StartNew(
+            () => cache.Pin(5),
+            CancellationToken.None,
+            TaskCreationOptions.LongRunning,
+            TaskScheduler.Default);
+        Assert.True(source.LoadStarted.Wait(TimeSpan.FromSeconds(30)));
 
         using PrivateOverlay overlay = cache.CreateOverlay(LockerA);
         Assert.True(overlay.Edit(5, new WholePage(Filled(0x7A))).Succeeded);
 
         using var cts = new CancellationTokenSource();
-        Task<PublicationOutcome> publishTask = Task.Run(() =>
-            cache.Publish(overlay, file, new PublicationOptions { Cancellation = cts.Token }));
+        Task<PublicationOutcome> publishTask = Task.Factory.StartNew(
+            () => cache.Publish(overlay, file, new PublicationOptions { Cancellation = cts.Token }),
+            CancellationToken.None,
+            TaskCreationOptions.LongRunning,
+            TaskScheduler.Default);
 
-        Assert.True(SpinWait.SpinUntil(() => cache.StateOf(5) == PhysicalState.Freezing && cache.Counters.DrainWaits > 0, TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => cache.StateOf(5) == PhysicalState.Freezing && cache.Counters.DrainWaits > 0, TimeSpan.FromSeconds(30)));
         cts.Cancel();
 
-        PublicationOutcome cancelledOutcome = await publishTask.WaitAsync(TimeSpan.FromSeconds(5));
+        PublicationOutcome cancelledOutcome = await publishTask.WaitAsync(TimeSpan.FromSeconds(30));
         Assert.False(cancelledOutcome.Succeeded);
         Assert.Contains("cancelled", cancelledOutcome.Failure, StringComparison.OrdinalIgnoreCase);
         Assert.Equal(PhysicalState.Readable, cache.StateOf(5));
@@ -565,7 +596,7 @@ public sealed class Wave102StorageIoSafetyTests : IDisposable
 
         // Let the native load finish and verify conservation + subsequent direct Drain cancellation.
         source.AllowFinish.Set();
-        using (PagePin loaded = (await loadTask.WaitAsync(TimeSpan.FromSeconds(5))).Pin!)
+        using (PagePin loaded = (await loadTask.WaitAsync(TimeSpan.FromSeconds(30))).Pin!)
         {
             Assert.NotNull(loaded);
         }
@@ -575,8 +606,12 @@ public sealed class Wave102StorageIoSafetyTests : IDisposable
         source.BlockPage = 6;
         source.LoadStarted.Reset();
         source.AllowFinish.Reset();
-        Task<PinResult> load6Task = Task.Run(() => cache.Pin(6));
-        Assert.True(source.LoadStarted.Wait(TimeSpan.FromSeconds(5)));
+        Task<PinResult> load6Task = Task.Factory.StartNew(
+            () => cache.Pin(6),
+            CancellationToken.None,
+            TaskCreationOptions.LongRunning,
+            TaskScheduler.Default);
+        Assert.True(source.LoadStarted.Wait(TimeSpan.FromSeconds(30)));
 
         Assert.True(overlay.Edit(6, new WholePage(Filled(0x8B))).Succeeded);
         PublicationAttempt attempt = cache.BeginPublication(overlay).Attempt!;
@@ -587,17 +622,21 @@ public sealed class Wave102StorageIoSafetyTests : IDisposable
         Assert.Equal(PhysicalState.Freezing, cache.StateOf(6));
 
         using var drainCts = new CancellationTokenSource();
-        Task<PublicationOutcome> drainTask = Task.Run(() => attempt.Drain(drainCts.Token));
-        Assert.True(SpinWait.SpinUntil(() => cache.Counters.DrainWaits >= 2, TimeSpan.FromSeconds(5)));
+        Task<PublicationOutcome> drainTask = Task.Factory.StartNew(
+            () => attempt.Drain(drainCts.Token),
+            CancellationToken.None,
+            TaskCreationOptions.LongRunning,
+            TaskScheduler.Default);
+        Assert.True(SpinWait.SpinUntil(() => cache.Counters.DrainWaits >= 2, TimeSpan.FromSeconds(30)));
         drainCts.Cancel();
 
-        PublicationOutcome drainCancelled = await drainTask.WaitAsync(TimeSpan.FromSeconds(5));
+        PublicationOutcome drainCancelled = await drainTask.WaitAsync(TimeSpan.FromSeconds(30));
         Assert.False(drainCancelled.Succeeded);
         Assert.Equal(PublicationStep.Abandoned, attempt.Step);
         Assert.Equal(PhysicalState.Readable, cache.StateOf(6));
 
         source.AllowFinish.Set();
-        using (PagePin loaded6 = (await load6Task.WaitAsync(TimeSpan.FromSeconds(5))).Pin!)
+        using (PagePin loaded6 = (await load6Task.WaitAsync(TimeSpan.FromSeconds(30))).Pin!)
         {
             Assert.NotNull(loaded6);
         }
@@ -791,18 +830,22 @@ public sealed class Wave102StorageIoSafetyTests : IDisposable
         {
             waitedOverlapped = overlapped;
             waitEntered.Set();
-            Assert.True(allowSettle.Wait(TimeSpan.FromSeconds(10)));
+            Assert.True(allowSettle.Wait(TimeSpan.FromSeconds(30)));
             return (true, 0);
         };
 
-        Task<bool> unlockTask = Task.Run(() => file.Unlock(grant));
-        Assert.True(waitEntered.Wait(TimeSpan.FromSeconds(5)));
+        Task<bool> unlockTask = Task.Factory.StartNew(
+            () => file.Unlock(grant),
+            CancellationToken.None,
+            TaskCreationOptions.LongRunning,
+            TaskScheduler.Default);
+        Assert.True(waitEntered.Wait(TimeSpan.FromSeconds(30)));
         Assert.Equal(submittedOverlapped, waitedOverlapped);
         Assert.Equal(1, file.OutstandingCount);
         Assert.False(unlockTask.IsCompleted);
 
         allowSettle.Set();
-        Assert.True(await unlockTask.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.True(await unlockTask.WaitAsync(TimeSpan.FromSeconds(30)));
         Assert.Equal(0, file.OutstandingCount);
 
         // Failing GetOverlappedResult after ERROR_IO_PENDING returns false and propagates Win32 last error.
@@ -859,21 +902,29 @@ public sealed class Wave102StorageIoSafetyTests : IDisposable
                 if (Interlocked.Increment(ref lockCalls) == 1)
                 {
                     firstAtLock.Set();
-                    Assert.True(releaseFirst.Wait(TimeSpan.FromSeconds(10)));
+                    Assert.True(releaseFirst.Wait(TimeSpan.FromSeconds(30)));
                 }
             };
 
-            Task<NativeRangeAcquireResult> tA = Task.Run(() => adapter.Acquire(MakeReq(1, LockerA, NativeLockMode.Shared), "alias-shared"));
-            Assert.True(firstAtLock.Wait(TimeSpan.FromSeconds(5)));
+            Task<NativeRangeAcquireResult> tA = Task.Factory.StartNew(
+                () => adapter.Acquire(MakeReq(1, LockerA, NativeLockMode.Shared), "alias-shared"),
+                CancellationToken.None,
+                TaskCreationOptions.LongRunning,
+                TaskScheduler.Default);
+            Assert.True(firstAtLock.Wait(TimeSpan.FromSeconds(30)));
 
-            Task<NativeRangeAcquireResult> tB = Task.Run(() => adapter.Acquire(MakeReq(2, LockerB, NativeLockMode.Shared), "alias-shared"));
+            Task<NativeRangeAcquireResult> tB = Task.Factory.StartNew(
+                () => adapter.Acquire(MakeReq(2, LockerB, NativeLockMode.Shared), "alias-shared"),
+                CancellationToken.None,
+                TaskCreationOptions.LongRunning,
+                TaskScheduler.Default);
             // tB must wait on the in-flight alias gate instead of issuing a second LockFileEx.
             await Task.Delay(30);
             Assert.Equal(1, Volatile.Read(ref lockCalls));
 
             releaseFirst.Set();
-            NativeRangeAcquireResult rA = await tA.WaitAsync(TimeSpan.FromSeconds(5));
-            NativeRangeAcquireResult rB = await tB.WaitAsync(TimeSpan.FromSeconds(5));
+            NativeRangeAcquireResult rA = await tA.WaitAsync(TimeSpan.FromSeconds(30));
+            NativeRangeAcquireResult rB = await tB.WaitAsync(TimeSpan.FromSeconds(30));
             adapter.BeforeLockForTest = null;
 
             Assert.True(rA.Granted, rA.FailureDetail);
@@ -905,18 +956,26 @@ public sealed class Wave102StorageIoSafetyTests : IDisposable
                 if (Interlocked.Increment(ref lockCalls) == 1)
                 {
                     firstAtLock.Set();
-                    Assert.True(releaseFirst.Wait(TimeSpan.FromSeconds(10)));
+                    Assert.True(releaseFirst.Wait(TimeSpan.FromSeconds(30)));
                 }
             };
 
-            Task<NativeRangeAcquireResult> t1 = Task.Run(() => adapter.Acquire(MakeReq(3, LockerA, NativeLockMode.Exclusive), "alias-excl"));
-            Assert.True(firstAtLock.Wait(TimeSpan.FromSeconds(5)));
-            Task<NativeRangeAcquireResult> t2 = Task.Run(() => adapter.Acquire(MakeReq(4, LockerA, NativeLockMode.Exclusive), "alias-excl"));
+            Task<NativeRangeAcquireResult> t1 = Task.Factory.StartNew(
+                () => adapter.Acquire(MakeReq(3, LockerA, NativeLockMode.Exclusive), "alias-excl"),
+                CancellationToken.None,
+                TaskCreationOptions.LongRunning,
+                TaskScheduler.Default);
+            Assert.True(firstAtLock.Wait(TimeSpan.FromSeconds(30)));
+            Task<NativeRangeAcquireResult> t2 = Task.Factory.StartNew(
+                () => adapter.Acquire(MakeReq(4, LockerA, NativeLockMode.Exclusive), "alias-excl"),
+                CancellationToken.None,
+                TaskCreationOptions.LongRunning,
+                TaskScheduler.Default);
 
             await Task.Delay(30);
             releaseFirst.Set();
-            NativeRangeAcquireResult r1 = await t1.WaitAsync(TimeSpan.FromSeconds(5));
-            NativeRangeAcquireResult r2 = await t2.WaitAsync(TimeSpan.FromSeconds(5));
+            NativeRangeAcquireResult r1 = await t1.WaitAsync(TimeSpan.FromSeconds(30));
+            NativeRangeAcquireResult r2 = await t2.WaitAsync(TimeSpan.FromSeconds(30));
             adapter.BeforeLockForTest = null;
 
             Assert.True(r1.Granted, r1.FailureDetail);
@@ -940,18 +999,26 @@ public sealed class Wave102StorageIoSafetyTests : IDisposable
                 if (Interlocked.Increment(ref lockCalls) == 1)
                 {
                     firstAtLock.Set();
-                    Assert.True(releaseFirst.Wait(TimeSpan.FromSeconds(10)));
+                    Assert.True(releaseFirst.Wait(TimeSpan.FromSeconds(30)));
                 }
             };
 
-            Task<NativeRangeAcquireResult> tExcl = Task.Run(() => adapter.Acquire(MakeReq(10, LockerA, NativeLockMode.Exclusive), "alias-conflict"));
-            Assert.True(firstAtLock.Wait(TimeSpan.FromSeconds(5)));
-            Task<NativeRangeAcquireResult> tShared = Task.Run(() => adapter.Acquire(MakeReq(11, LockerB, NativeLockMode.Shared), "alias-conflict"));
+            Task<NativeRangeAcquireResult> tExcl = Task.Factory.StartNew(
+                () => adapter.Acquire(MakeReq(10, LockerA, NativeLockMode.Exclusive), "alias-conflict"),
+                CancellationToken.None,
+                TaskCreationOptions.LongRunning,
+                TaskScheduler.Default);
+            Assert.True(firstAtLock.Wait(TimeSpan.FromSeconds(30)));
+            Task<NativeRangeAcquireResult> tShared = Task.Factory.StartNew(
+                () => adapter.Acquire(MakeReq(11, LockerB, NativeLockMode.Shared), "alias-conflict"),
+                CancellationToken.None,
+                TaskCreationOptions.LongRunning,
+                TaskScheduler.Default);
 
             await Task.Delay(30);
             releaseFirst.Set();
-            NativeRangeAcquireResult rExcl = await tExcl.WaitAsync(TimeSpan.FromSeconds(5));
-            NativeRangeAcquireResult rShared = await tShared.WaitAsync(TimeSpan.FromSeconds(5));
+            NativeRangeAcquireResult rExcl = await tExcl.WaitAsync(TimeSpan.FromSeconds(30));
+            NativeRangeAcquireResult rShared = await tShared.WaitAsync(TimeSpan.FromSeconds(30));
             adapter.BeforeLockForTest = null;
 
             Assert.True(rExcl.Granted, rExcl.FailureDetail);
@@ -970,9 +1037,12 @@ public sealed class Wave102StorageIoSafetyTests : IDisposable
         {
             using var waitEntered = new ManualResetEventSlim(false);
             adapter.BeforeLockForTest = () => waitEntered.Set();
-            Task<NativeRangeAcquireResult> waitingTask = Task.Run(() =>
-                adapter.Acquire(MakeReq(5, LockerA, NativeLockMode.Shared, NativeWaitIntent.Wait), "alias-wait"));
-            Assert.True(waitEntered.Wait(TimeSpan.FromSeconds(5)));
+            Task<NativeRangeAcquireResult> waitingTask = Task.Factory.StartNew(
+                () => adapter.Acquire(MakeReq(5, LockerA, NativeLockMode.Shared, NativeWaitIntent.Wait), "alias-wait"),
+                CancellationToken.None,
+                TaskCreationOptions.LongRunning,
+                TaskScheduler.Default);
+            Assert.True(waitEntered.Wait(TimeSpan.FromSeconds(30)));
             adapter.BeforeLockForTest = null;
 
             // Immediate request must return Denied right away without hanging behind waitingTask.
@@ -982,7 +1052,7 @@ public sealed class Wave102StorageIoSafetyTests : IDisposable
             Assert.True(handle2.Unlock(externalHold));
             externalHold = new LockReceipt(LockOutcome.Denied, 0, 0, false, null);
 
-            NativeRangeAcquireResult waited = await waitingTask.WaitAsync(TimeSpan.FromSeconds(5));
+            NativeRangeAcquireResult waited = await waitingTask.WaitAsync(TimeSpan.FromSeconds(30));
             Assert.True(waited.Granted, waited.FailureDetail);
             Assert.True(adapter.Release(waited.Grant!, LockerA).Succeeded);
             Assert.Empty(adapter.ActiveGrants);

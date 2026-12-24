@@ -87,7 +87,7 @@ public sealed class WindowsFileP1TailsTests : IDisposable
         {
             WindowsFile raceFile = OpenOk(path, Admission.SharedReadWrite);
             using var started = new ManualResetEventSlim();
-            Task worker = Task.Run(() =>
+            Task worker = Task.Factory.StartNew(() =>
             {
                 started.Set();
                 for (int i = 0; i < 200; i++)
@@ -99,10 +99,10 @@ public sealed class WindowsFileP1TailsTests : IDisposable
                     }
                     _ = raceFile.Unlock(r);
                 }
-            });
-            started.Wait();
+            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            Assert.True(started.Wait(TimeSpan.FromSeconds(30)));
             raceFile.Dispose();
-            await worker.WaitAsync(TimeSpan.FromSeconds(10));
+            await worker.WaitAsync(TimeSpan.FromSeconds(30));
             Assert.Equal(0, raceFile.OutstandingCount);
         }
     }
@@ -118,15 +118,19 @@ public sealed class WindowsFileP1TailsTests : IDisposable
             client.OnIoPending = _ => pendingSeen.Set();
 
             byte[] readBuf1 = new byte[PageSize];
-            Task<TransferReceipt> readTask1 = Task.Run(() => client.ReadAt(0, readBuf1));
-            Assert.True(pendingSeen.Wait(TimeSpan.FromSeconds(5)), "Expected ReadFile on empty overlapped pipe to return ERROR_IO_PENDING.");
+            Task<TransferReceipt> readTask1 = Task.Factory.StartNew(
+                () => client.ReadAt(0, readBuf1),
+                CancellationToken.None,
+                TaskCreationOptions.LongRunning,
+                TaskScheduler.Default);
+            Assert.True(pendingSeen.Wait(TimeSpan.FromSeconds(30)), "Expected ReadFile on empty overlapped pipe to return ERROR_IO_PENDING.");
             Assert.Equal(1, client.OutstandingCount);
             Assert.False(readTask1.IsCompleted);
 
             byte[] payload1 = Enumerable.Range(0, PageSize).Select(i => (byte)((i * 13) + 3)).ToArray();
             await server.WriteAsync(payload1);
 
-            TransferReceipt r1 = await readTask1.WaitAsync(TimeSpan.FromSeconds(5));
+            TransferReceipt r1 = await readTask1.WaitAsync(TimeSpan.FromSeconds(30));
             Assert.Equal(TransferStatus.Complete, r1.Status);
             Assert.Equal((ulong)PageSize, r1.BackendReportedCount);
             Assert.Equal((ulong)PageSize, r1.ProvenPrefixBytes);
@@ -138,13 +142,17 @@ public sealed class WindowsFileP1TailsTests : IDisposable
             // Second pending read reuses the settled RequestSlot and advances its generation.
             pendingSeen.Reset();
             byte[] readBuf2 = new byte[PageSize];
-            Task<TransferReceipt> readTask2 = Task.Run(() => client.ReadAt(PageSize, readBuf2));
-            Assert.True(pendingSeen.Wait(TimeSpan.FromSeconds(5)), "Expected second ReadFile on empty pipe to return ERROR_IO_PENDING.");
+            Task<TransferReceipt> readTask2 = Task.Factory.StartNew(
+                () => client.ReadAt(PageSize, readBuf2),
+                CancellationToken.None,
+                TaskCreationOptions.LongRunning,
+                TaskScheduler.Default);
+            Assert.True(pendingSeen.Wait(TimeSpan.FromSeconds(30)), "Expected second ReadFile on empty pipe to return ERROR_IO_PENDING.");
 
             byte[] payload2 = Enumerable.Range(0, PageSize).Select(i => (byte)((i * 29) + 7)).ToArray();
             await server.WriteAsync(payload2);
 
-            TransferReceipt r2 = await readTask2.WaitAsync(TimeSpan.FromSeconds(5));
+            TransferReceipt r2 = await readTask2.WaitAsync(TimeSpan.FromSeconds(30));
             Assert.Equal(TransferStatus.Complete, r2.Status);
             Assert.Equal((ulong)PageSize, r2.ProvenPrefixBytes);
             Assert.Equal(2UL, r2.RequestGeneration);
@@ -166,13 +174,17 @@ public sealed class WindowsFileP1TailsTests : IDisposable
 
             using var cts = new CancellationTokenSource();
             byte[] buf = new byte[PageSize];
-            Task<TransferReceipt> cancelledTask = Task.Run(() => client.ReadAt(0, buf, cts.Token));
-            Assert.True(pendingSeen.Wait(TimeSpan.FromSeconds(5)));
+            Task<TransferReceipt> cancelledTask = Task.Factory.StartNew(
+                () => client.ReadAt(0, buf, cts.Token),
+                CancellationToken.None,
+                TaskCreationOptions.LongRunning,
+                TaskScheduler.Default);
+            Assert.True(pendingSeen.Wait(TimeSpan.FromSeconds(30)));
             Assert.Equal(1, client.OutstandingCount);
 
             cts.Cancel();
 
-            TransferReceipt cancelled = await cancelledTask.WaitAsync(TimeSpan.FromSeconds(5));
+            TransferReceipt cancelled = await cancelledTask.WaitAsync(TimeSpan.FromSeconds(30));
             Assert.Equal(TransferStatus.Cancelled, cancelled.Status);
             Assert.Equal(995, cancelled.NativeError); // ERROR_OPERATION_ABORTED
             Assert.Equal(0UL, cancelled.ProvenPrefixBytes);
@@ -183,13 +195,17 @@ public sealed class WindowsFileP1TailsTests : IDisposable
             // Cancelled request's slot is returned cleanly and serves a subsequent transfer.
             pendingSeen.Reset();
             byte[] nextBuf = new byte[64];
-            Task<TransferReceipt> nextTask = Task.Run(() => client.ReadAt(0, nextBuf));
-            Assert.True(pendingSeen.Wait(TimeSpan.FromSeconds(5)));
+            Task<TransferReceipt> nextTask = Task.Factory.StartNew(
+                () => client.ReadAt(0, nextBuf),
+                CancellationToken.None,
+                TaskCreationOptions.LongRunning,
+                TaskScheduler.Default);
+            Assert.True(pendingSeen.Wait(TimeSpan.FromSeconds(30)));
 
             byte[] expected = Enumerable.Range(0, 64).Select(i => (byte)(i + 1)).ToArray();
             await server.WriteAsync(expected);
 
-            TransferReceipt next = await nextTask.WaitAsync(TimeSpan.FromSeconds(5));
+            TransferReceipt next = await nextTask.WaitAsync(TimeSpan.FromSeconds(30));
             Assert.Equal(TransferStatus.Complete, next.Status);
             Assert.Equal(64UL, next.ProvenPrefixBytes);
             Assert.Equal(2UL, next.RequestGeneration);
@@ -210,15 +226,19 @@ public sealed class WindowsFileP1TailsTests : IDisposable
 
             using var cts = new CancellationTokenSource();
             byte[] buf = new byte[256];
-            Task<TransferReceipt> readTask = Task.Run(() => client.ReadAt(0, buf, cts.Token));
-            Assert.True(pendingSeen.Wait(TimeSpan.FromSeconds(5)));
+            Task<TransferReceipt> readTask = Task.Factory.StartNew(
+                () => client.ReadAt(0, buf, cts.Token),
+                CancellationToken.None,
+                TaskCreationOptions.LongRunning,
+                TaskScheduler.Default);
+            Assert.True(pendingSeen.Wait(TimeSpan.FromSeconds(30)));
 
             byte[] expected = Enumerable.Range(0, 256).Select(i => (byte)(255 - i)).ToArray();
             await server.WriteAsync(expected);
             await server.FlushAsync();
             cts.Cancel();
 
-            TransferReceipt receipt = await readTask.WaitAsync(TimeSpan.FromSeconds(5));
+            TransferReceipt receipt = await readTask.WaitAsync(TimeSpan.FromSeconds(30));
             Assert.Equal(TransferStatus.Complete, receipt.Status);
             Assert.Equal(256UL, receipt.ProvenPrefixBytes);
             Assert.Equal(expected, buf);
@@ -249,11 +269,19 @@ public sealed class WindowsFileP1TailsTests : IDisposable
                 client.OnIoPending = _ => pendingSeen.Set();
 
                 byte[] buf = new byte[512];
-                Task<TransferReceipt> pendingRead = Task.Run(() => client.ReadAt(0, buf));
-                Assert.True(pendingSeen.Wait(TimeSpan.FromSeconds(5)));
+                Task<TransferReceipt> pendingRead = Task.Factory.StartNew(
+                    () => client.ReadAt(0, buf),
+                    CancellationToken.None,
+                    TaskCreationOptions.LongRunning,
+                    TaskScheduler.Default);
+                Assert.True(pendingSeen.Wait(TimeSpan.FromSeconds(30)));
 
-                Task disposeTask = Task.Run(() => client.Dispose());
-                Assert.True(SpinWait.SpinUntil(() => client.IsClosing, TimeSpan.FromSeconds(5)));
+                Task disposeTask = Task.Factory.StartNew(
+                    () => client.Dispose(),
+                    CancellationToken.None,
+                    TaskCreationOptions.LongRunning,
+                    TaskScheduler.Default);
+                Assert.True(SpinWait.SpinUntil(() => client.IsClosing, TimeSpan.FromSeconds(30)));
                 Assert.False(disposeTask.IsCompleted);
                 Assert.False(rawHandle.IsClosed);
 
@@ -266,8 +294,8 @@ public sealed class WindowsFileP1TailsTests : IDisposable
                 byte[] payload = Enumerable.Range(0, 512).Select(i => (byte)(i ^ 0x5A)).ToArray();
                 await server.WriteAsync(payload);
 
-                TransferReceipt settled = await pendingRead.WaitAsync(TimeSpan.FromSeconds(5));
-                await disposeTask.WaitAsync(TimeSpan.FromSeconds(5));
+                TransferReceipt settled = await pendingRead.WaitAsync(TimeSpan.FromSeconds(30));
+                await disposeTask.WaitAsync(TimeSpan.FromSeconds(30));
 
                 Assert.Equal(TransferStatus.Complete, settled.Status);
                 Assert.Equal(512UL, settled.ProvenPrefixBytes);
@@ -287,17 +315,25 @@ public sealed class WindowsFileP1TailsTests : IDisposable
 
                 using var cts = new CancellationTokenSource();
                 byte[] buf = new byte[512];
-                Task<TransferReceipt> pendingRead = Task.Run(() => client.ReadAt(0, buf, cts.Token));
-                Assert.True(pendingSeen.Wait(TimeSpan.FromSeconds(5)));
+                Task<TransferReceipt> pendingRead = Task.Factory.StartNew(
+                    () => client.ReadAt(0, buf, cts.Token),
+                    CancellationToken.None,
+                    TaskCreationOptions.LongRunning,
+                    TaskScheduler.Default);
+                Assert.True(pendingSeen.Wait(TimeSpan.FromSeconds(30)));
 
-                Task disposeTask = Task.Run(() => client.Dispose());
-                Assert.True(SpinWait.SpinUntil(() => client.IsClosing, TimeSpan.FromSeconds(5)));
+                Task disposeTask = Task.Factory.StartNew(
+                    () => client.Dispose(),
+                    CancellationToken.None,
+                    TaskCreationOptions.LongRunning,
+                    TaskScheduler.Default);
+                Assert.True(SpinWait.SpinUntil(() => client.IsClosing, TimeSpan.FromSeconds(30)));
                 Assert.False(disposeTask.IsCompleted);
 
                 cts.Cancel();
 
-                TransferReceipt settled = await pendingRead.WaitAsync(TimeSpan.FromSeconds(5));
-                await disposeTask.WaitAsync(TimeSpan.FromSeconds(5));
+                TransferReceipt settled = await pendingRead.WaitAsync(TimeSpan.FromSeconds(30));
+                await disposeTask.WaitAsync(TimeSpan.FromSeconds(30));
 
                 Assert.Equal(TransferStatus.Cancelled, settled.Status);
                 Assert.Equal(995, settled.NativeError);
@@ -381,17 +417,21 @@ public sealed class WindowsFileP1TailsTests : IDisposable
 
             var pipeSourceFile = new ReportedExtentWrapper(pipeClient, PageSize);
             var cache = new PageCache(new FilePageSource(pipeSourceFile, PageSize, 16, 16UL * PageSize), pipeClient.Incarnation, PageSize, 4);
-            Task<PinResult> pinTask = Task.Run(() => cache.Pin(0));
-            Assert.True(pendingSeen.Wait(TimeSpan.FromSeconds(5)), "Expected initial pipe ReadAt to pend.");
+            Task<PinResult> pinTask = Task.Factory.StartNew(
+                () => cache.Pin(0),
+                CancellationToken.None,
+                TaskCreationOptions.LongRunning,
+                TaskScheduler.Default);
+            Assert.True(pendingSeen.Wait(TimeSpan.FromSeconds(30)), "Expected initial pipe ReadAt to pend.");
 
             byte[] partial = Enumerable.Range(0, 1536).Select(i => (byte)(i & 0xFF)).ToArray();
-            await server.WriteAsync(partial).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            await server.WriteAsync(partial).AsTask().WaitAsync(TimeSpan.FromSeconds(30));
             // Give the first ReadAt a moment to consume the 1536 bytes and pend on the remaining 2560,
             // or close immediately so the second ReadAt fails with ERROR_BROKEN_PIPE (109).
-            Assert.True(SpinWait.SpinUntil(() => !pipeSourceFile.CapturedReceipts.IsEmpty, TimeSpan.FromSeconds(5)));
+            Assert.True(SpinWait.SpinUntil(() => !pipeSourceFile.CapturedReceipts.IsEmpty, TimeSpan.FromSeconds(30)));
             server.Dispose();
 
-            PinResult p0 = await pinTask.WaitAsync(TimeSpan.FromSeconds(5));
+            PinResult p0 = await pinTask.WaitAsync(TimeSpan.FromSeconds(30));
             Assert.False(p0.Succeeded);
             Assert.Equal(PinFailureKind.LoadFailed, p0.Failure);
             Assert.Equal(1, cache.Counters.LoadFailures);

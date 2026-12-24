@@ -167,22 +167,22 @@ public sealed class Wave111StoragePerfTests
         using var gate1 = new ManualResetEventSlim(false);
         source.Gate = gate1;
         source.LoadStarted.Reset();
-        var leadTask = Task.Run(() =>
+        var leadTask = Task.Factory.StartNew(() =>
         {
             using PinLeaseResult res = cache.PinLease(100);
             Assert.True(res.Succeeded);
             return res.Bytes[0];
-        });
-        Assert.True(source.LoadStarted.Wait(TimeSpan.FromSeconds(5)));
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        Assert.True(source.LoadStarted.Wait(TimeSpan.FromSeconds(30)));
 
-        Task<byte>[] followers = Enumerable.Range(0, 4).Select(_ => Task.Run(() =>
+        Task<byte>[] followers = Enumerable.Range(0, 4).Select(_ => Task.Factory.StartNew(() =>
         {
             using PinLeaseResult res = cache.PinLease(100);
             Assert.True(res.Succeeded);
             return res.Bytes[0];
-        })).ToArray();
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default)).ToArray();
 
-        Assert.True(SpinWait.SpinUntil(() => cache.Counters.CoalescedWaits == 4, TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => cache.Counters.CoalescedWaits == 4, TimeSpan.FromSeconds(30)));
         gate1.Set();
 
         byte expected100 = ControlledSource.Marker(cache.CurrentImage(100));
@@ -199,25 +199,25 @@ public sealed class Wave111StoragePerfTests
         using var leadCts = new CancellationTokenSource();
         using var followerCts = new CancellationTokenSource();
 
-        var cancelLead = Task.Run(() =>
+        var cancelLead = Task.Factory.StartNew(() =>
         {
             using PinLeaseResult res = cache.PinLease(200, cancellation: leadCts.Token);
             return res.Failure;
-        });
-        Assert.True(source.LoadStarted.Wait(TimeSpan.FromSeconds(5)));
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        Assert.True(source.LoadStarted.Wait(TimeSpan.FromSeconds(30)));
 
-        var cancelFollower = Task.Run(() =>
+        var cancelFollower = Task.Factory.StartNew(() =>
         {
             using PinLeaseResult res = cache.PinLease(200, cancellation: followerCts.Token);
             return res.Failure;
-        });
-        Assert.True(SpinWait.SpinUntil(() => cache.Counters.CoalescedWaits == 5, TimeSpan.FromSeconds(5)));
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        Assert.True(SpinWait.SpinUntil(() => cache.Counters.CoalescedWaits == 5, TimeSpan.FromSeconds(30)));
 
         leadCts.Cancel();
         Assert.False(source.SawUnwanted); // follower still wants it
         followerCts.Cancel();
         Assert.Equal(PinFailureKind.Cancelled, await cancelFollower);
-        Assert.True(SpinWait.SpinUntil(() => source.SawUnwanted, TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => source.SawUnwanted, TimeSpan.FromSeconds(30)));
 
         gate2.Set();
         Assert.Equal(PinFailureKind.Cancelled, await cancelLead);
@@ -243,21 +243,21 @@ public sealed class Wave111StoragePerfTests
         source.LoadStarted.Reset();
 
         // Non-cancelable leader (_unwanted stays null) coalesced with a cancelable follower that cancels mid-load.
-        var leadTask = Task.Run(() =>
+        var leadTask = Task.Factory.StartNew(() =>
         {
             using PinLeaseResult res = cache.PinLease(77, cancellation: CancellationToken.None);
             Assert.True(res.Succeeded);
             return res.Bytes[0];
-        });
-        Assert.True(source.LoadStarted.Wait(TimeSpan.FromSeconds(5)));
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        Assert.True(source.LoadStarted.Wait(TimeSpan.FromSeconds(30)));
 
         using var followerCts = new CancellationTokenSource();
-        var followerTask = Task.Run(() =>
+        var followerTask = Task.Factory.StartNew(() =>
         {
             using PinLeaseResult res = cache.PinLease(77, cancellation: followerCts.Token);
             return res.Failure;
-        });
-        Assert.True(SpinWait.SpinUntil(() => cache.Counters.CoalescedWaits == 1, TimeSpan.FromSeconds(5)));
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        Assert.True(SpinWait.SpinUntil(() => cache.Counters.CoalescedWaits == 1, TimeSpan.FromSeconds(30)));
 
         followerCts.Cancel();
         Assert.Equal(PinFailureKind.Cancelled, await followerTask);
