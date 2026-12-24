@@ -1462,6 +1462,10 @@ public sealed class BoundSelect : IDisposable
 
     internal void SetMemoSelfJoinWhere() => IsMemoSelfJoinWhere = true;
 
+    internal bool IsTwoWaySelfCrossWhere { get; private set; }
+
+    internal void SetTwoWaySelfCrossWhere() => IsTwoWaySelfCrossWhere = true;
+
     internal bool IsThreeWaySelfCrossWhere { get; private set; }
 
     internal void SetThreeWaySelfCrossWhere() => IsThreeWaySelfCrossWhere = true;
@@ -3948,13 +3952,20 @@ public sealed class BoundSelect : IDisposable
                 AnalyzeWhere(syntax.Where, out bool touchesBoth, out bool touchesIndexed);
                 if (touchesBoth)
                 {
-                    if (syntax.Where is { } memoWhere
+                    if (syntax.Where is { } twoWayWhere
                         && bound.SourceList[0].Subquery is null
                         && bound.SourceList[1].Subquery is null
-                        && string.Equals(bound.SourceList[0].TableName, bound.SourceList[1].TableName, StringComparison.OrdinalIgnoreCase)
-                        && IsRecordedMemoSelfJoinWhere(memoWhere.Syntax.Root!))
+                        && string.Equals(bound.SourceList[0].TableName, bound.SourceList[1].TableName, StringComparison.OrdinalIgnoreCase))
                     {
-                        bound.SetMemoSelfJoinWhere();
+                        if (IsRecordedMemoSelfJoinWhere(twoWayWhere.Syntax.Root!))
+                        {
+                            bound.SetMemoSelfJoinWhere();
+                        }
+                        else if (bound.SourceList[0].Table.FirstPage == bound.SourceList[1].Table.FirstPage
+                            && IsRecordedTwoWaySelfCrossWhere(twoWayWhere.Syntax.Root!))
+                        {
+                            bound.SetTwoWaySelfCrossWhere();
+                        }
                     }
                     return;
                 }
@@ -3992,6 +4003,54 @@ public sealed class BoundSelect : IDisposable
                 }
             }
             return hasCrossMemo;
+        }
+
+        private bool IsRecordedTwoWaySelfCrossWhere(SyntaxNode root)
+        {
+            // evidence/r-q95-ready-gate/btree-split-inner-and-interior-free-allocator-accdb (9e5d6c7653.a1 calls 108, 111;
+            // p1b-after-insert-allocnew pages 49, 53..57): admits a single `<` comparison against a numeric literal where the
+            // left side is a +, * arithmetic expression over the single ascending non-IgnoreNulls Long PK column referencing
+            // both slots 0 and 1 (`(a.N * 10 + b.N) < 20` / `< 30`). Other shapes stay refused as NotModelled.RowOrder.
+            if (root is not { Kind: SyntaxKind.Binary, Operation: ScalarOperation.Less, Left: { } left, Right: { Kind: SyntaxKind.Literal, Literal: LiteralKind.Number } })
+            {
+                return false;
+            }
+            TableDefinition selfTable = bound.SourceList[0].Table;
+            IndexDescriptorRules idxRules = FormatDescriptor.Jet4Family.IndexDescriptor;
+            if (selfTable.PhysicalIndexes.Count != 1
+                || selfTable.LogicalIndexes.Count != 1
+                || selfTable.LogicalIndexes[0].IndexType != idxRules.PrimaryKeyType
+                || selfTable.PhysicalOf(selfTable.LogicalIndexes[0]) is not { Columns: [{ Ascending: true } pkCol] } pkPhys
+                || pkPhys.IgnoreNulls(idxRules))
+            {
+                return false;
+            }
+            int slotMask = 0;
+            bool WalkArith(SyntaxNode node)
+            {
+                switch (node.Kind)
+                {
+                    case SyntaxKind.Literal:
+                        return node.Literal == LiteralKind.Number;
+                    case SyntaxKind.Name when node.Text is { } name:
+                        if (_scope.Resolve(name, out _) is not { Column: { } col } binding
+                            || binding.Source is < 0 or > 1
+                            || col.PhysicalNumber != pkCol.PhysicalNumber
+                            || EffectiveType(col) != NativeTypes.Long)
+                        {
+                            return false;
+                        }
+                        slotMask |= 1 << binding.Source;
+                        return true;
+                    case SyntaxKind.Binary when node.Operation is ScalarOperation.Add or ScalarOperation.Multiply
+                        && node.Left is { } l
+                        && node.Right is { } r:
+                        return WalkArith(l) && WalkArith(r);
+                    default:
+                        return false;
+                }
+            }
+            return WalkArith(left) && slotMask == 0b11;
         }
 
         private bool IsRecordedThreeWaySelfCrossWhere(SyntaxNode root)

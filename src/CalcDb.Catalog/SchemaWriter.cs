@@ -3638,10 +3638,17 @@ public sealed partial class SchemaWriter
             && !request.Fields.Any(f => f.Required)
             && request.AllIndexes.Count == 0
             && workspace.HasPendingSql3010ReservedGap(_cache);
+        bool allowAdoTxnDdlNonContiguousReserved = !isAdox
+            && !exclusiveSession
+            && !isJet4MdbCreate
+            && workspace.Depth == 1
+            && request.Route == SchemaRoute.Ado
+            && !request.IsMakeTable
+            && workspace.HasPendingTxnDdlReservedGap(_cache);
         AcceptOutcome accepted = workspace.AcceptSchemaChange(
             _cache,
             ObjectSemantics,
-            p => CompileCreateTable(p, compileRequest, preparedFk, dateCreateBits, dateUpdateBits, initialLvProp: null, firstDaoStep: request.Route == SchemaRoute.Dao && daoSteps.Count > 0 ? daoSteps[0] : null, out tdefPage, out _, out objectRow, out _, out extent, absorbedDeferred, sessionReserved, useSessionExtentReservation, deferCatalogCounts: deferCatalogCounts, allowNonContiguousReserved: allowSql3010NonContiguousReserved || (!isAdox && workspace.AllowNonContiguousReserved(_cache) && (allowSharedRollbackExtent || (!request.IsMakeTable && !exclusiveSession && (workspace.Depth == 0 ? request.Route is SchemaRoute.Sql or SchemaRoute.Ado : request.Route == SchemaRoute.Dao)))), allowSharedLvalPage: request.Route == SchemaRoute.Dao || exclusiveSession || isAdox || allowSqlSinglePkSharedLval || allowAdoPkUniqueNotNullSharedLval, deferAcesCounts: deferAcesCounts, reusableExtentSession: !isAdox && workspace.Depth == 0 && !exclusiveSession && workspace.HasReusableExtentSession(_cache), allowPastExtentGap: !exclusiveSession, basePageCount: effectivePageCount),
+            p => CompileCreateTable(p, compileRequest, preparedFk, dateCreateBits, dateUpdateBits, initialLvProp: null, firstDaoStep: request.Route == SchemaRoute.Dao && daoSteps.Count > 0 ? daoSteps[0] : null, out tdefPage, out _, out objectRow, out _, out extent, absorbedDeferred, sessionReserved, useSessionExtentReservation, deferCatalogCounts: deferCatalogCounts, allowNonContiguousReserved: allowSql3010NonContiguousReserved || allowAdoTxnDdlNonContiguousReserved || (!isAdox && workspace.AllowNonContiguousReserved(_cache) && (allowSharedRollbackExtent || (!request.IsMakeTable && !exclusiveSession && (workspace.Depth == 0 ? request.Route is SchemaRoute.Sql or SchemaRoute.Ado : (request.Route == SchemaRoute.Dao || (!isJet4MdbCreate && request.Route == SchemaRoute.Ado)))))), allowSharedLvalPage: request.Route == SchemaRoute.Dao || exclusiveSession || isAdox || allowSqlSinglePkSharedLval || allowAdoPkUniqueNotNullSharedLval, deferAcesCounts: deferAcesCounts, reusableExtentSession: !isAdox && workspace.Depth == 0 && !exclusiveSession && workspace.HasReusableExtentSession(_cache), allowPastExtentGap: !exclusiveSession, basePageCount: effectivePageCount),
             allowPendingDeferredKind: absorbedDeferred?.Kind,
             baseExtentPages: effectivePageCount);
         if (!accepted.Accepted)
@@ -5999,11 +6006,17 @@ public sealed partial class SchemaWriter
         }
         if (workspace.Depth == 1)
         {
-            // evidence/r-q94-ready-gate/txn-ddl-begintrans-commit-rollback-accdb-mdb (12304ba162.a1: Extra TEXT(20), ACCDB & Jet 4 MDB)
-            // and evidence/r-txn-1/ddl-alter-index-drop-rollback (5e3982acf6.a1: Z LONG, ACCDB):
-            // depth-1 shared SQL single-column nullable Text/Long ALTER TABLE ADD COLUMN without inline constraints/defaults/LVAL/ext.
+            // evidence/r-q94-ready-gate/txn-ddl-begintrans-commit-rollback-accdb-mdb (12304ba162.a1: Extra TEXT(20), ACCDB & Jet 4 MDB),
+            // evidence/r-txn-1/ddl-alter-index-drop-rollback (5e3982acf6.a1: Z LONG, ACCDB),
+            // evidence/r-q63-ready-gate/ado-batch-and-cursor-visibility-accdb (d02599cf7d.a1 call 84: ADO Extra TEXT(10), ACCDB),
+            // and evidence/r-oledb-odbc/txn-ddl-rollback (a6ef84f627.a1 & b6e0df0330.a1 calls 13, 61: ADO Extra1/Extra2 TEXT(5), ACCDB):
+            // depth-1 shared SQL single-column nullable Text (ACCDB/MDB) or Long (ACCDB), and shared ACCDB ADO single-column
+            // nullable Text, without inline constraints/defaults/ext.
             NewField d1Field = request.Field;
-            if (request.Route != SchemaRoute.Sql
+            bool admittedD1RouteAndType = request.Route == SchemaRoute.Sql
+                ? (isJet4Mdb ? d1Field.Type == NewFieldType.Text : d1Field.Type is NewFieldType.Text or NewFieldType.Long)
+                : (request.Route == SchemaRoute.Ado && !isJet4Mdb && d1Field.Type == NewFieldType.Text);
+            if (!admittedD1RouteAndType
                 || workspace.IsExclusiveSession(_cache)
                 || workspace.TryPeekDeferredCatalogCommit(_cache, out _)
                 || request.AdditionalFields is { Count: > 0 }
@@ -6015,10 +6028,9 @@ public sealed partial class SchemaWriter
                 || d1Field.AllowZeroLength
                 || d1Field.UnicodeCompression
                 || d1Field.Seed is not null
-                || d1Field.Increment is not null
-                || (isJet4Mdb ? d1Field.Type != NewFieldType.Text : d1Field.Type is not (NewFieldType.Text or NewFieldType.Long)))
+                || d1Field.Increment is not null)
             {
-                return new SchemaOutcome(new SchemaRefusal(null, "NotModelled.TransactionalDdlOverlay: ALTER TABLE ADD COLUMN inside BeginTrans is recorded only for shared SQL single-column nullable Text (ACCDB/MDB) or Long (ACCDB) without constraints or defaults (evidence/r-q94-ready-gate/txn-ddl-begintrans-commit-rollback-accdb-mdb)"), default, _pageCount);
+                return new SchemaOutcome(new SchemaRefusal(null, "NotModelled.TransactionalDdlOverlay: ALTER TABLE ADD COLUMN inside BeginTrans is recorded only for shared SQL single-column nullable Text (ACCDB/MDB) or Long (ACCDB), or shared ACCDB ADO single-column nullable Text, without constraints or defaults (evidence/r-q94-ready-gate/txn-ddl-begintrans-commit-rollback-accdb-mdb, evidence/r-oledb-odbc/txn-ddl-rollback)"), default, _pageCount);
             }
         }
         if (HasPendingCatalogCloseEdits(workspace))
@@ -6058,14 +6070,18 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, tableFail), default, _pageCount);
         }
+        // evidence/r-oledb-odbc/txn-ddl-rollback (a6ef84f627.a1 & b6e0df0330.a1 calls 13, 61: ALTER TABLE Items ADD COLUMN Extra1/Extra2 TEXT(5)):
+        // shared ACCDB ADO nullable Text ADD COLUMN inside depth-1 BeginTrans on an LVAL-bearing single-page table preserves
+        // existing LvalColumnMaps verbatim without touching LVAL maps or pages.
+        bool allowDepth1LvalTable = !isJet4Mdb && request.Route == SchemaRoute.Ado && request.Field.Type == NewFieldType.Text;
         if (workspace.Depth == 1
             && (table.TableType != 0x4E
                 || table.Segments.Count > 1
                 || table.MaxColumns != table.Columns.Count
-                || table.LongValueMaps.Count > 0
+                || (table.LongValueMaps.Count > 0 && !allowDepth1LvalTable)
                 || table.Columns.Any(c => c.TypeCode == NativeTypes.Complex || ScalarCodecs.IsCalculated(c, _d.Payload) || c.CalculatedResultType is not null)))
         {
-            return new SchemaOutcome(new SchemaRefusal(null, "NotModelled.TransactionalDdlOverlay: ALTER TABLE ADD COLUMN on multi-page, dropped-column-gap, LVAL, complex, calculated, or system TableDef inside BeginTrans is not recorded (evidence/r-q94-ready-gate/txn-ddl-begintrans-commit-rollback-accdb-mdb)"), default, _pageCount);
+            return new SchemaOutcome(new SchemaRefusal(null, "NotModelled.TransactionalDdlOverlay: ALTER TABLE ADD COLUMN on multi-page, dropped-column-gap, LVAL (outside ACCDB ADO nullable Text), complex, calculated, or system TableDef inside BeginTrans is not recorded (evidence/r-q94-ready-gate/txn-ddl-begintrans-commit-rollback-accdb-mdb, evidence/r-oledb-odbc/txn-ddl-rollback)"), default, _pageCount);
         }
         if (request.InlineUniqueIndex is not null && request.InlineForeignKey is not null)
         {
@@ -14898,12 +14914,14 @@ public sealed partial class SchemaWriter
             releasedAtClose.AddRange(allocator.NewlyReservedExtentPages);
         }
         extent = PageAllocator.ExtentOf(_cache, Math.Max(extent, allocator.ExtentPages), p.Overlay);
+        bool unreservedAlloc = allocator.AllocatedCount > allocator.ConsumedReservedPages.Count;
         return work.Change(
             _cache,
             releasedAtClose,
             hasReservedExtent: reservedExtentPages.Count > 0,
             reservedExtentPages: reservedExtentPages,
-            consumedReservedPages: allocator.ConsumedReservedPages);
+            consumedReservedPages: allocator.ConsumedReservedPages,
+            allocatedGlobalMapPages: unreservedAlloc ? [.. allocator.AllocatedPages] : null);
     }
 
     /// <summary>

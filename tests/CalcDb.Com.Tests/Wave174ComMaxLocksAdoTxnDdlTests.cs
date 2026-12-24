@@ -312,8 +312,10 @@ public sealed unsafe class Wave174ComMaxLocksAdoTxnDdlTests : ComManagedTestBase
         Ok(Method(cn, "Execute", "CREATE TABLE TxnDdl (ID LONG)", Missing(), 129));
         Ok(Method(cn, "Execute", "INSERT INTO TxnDdl VALUES (1)", Missing(), 129));
 
-        // Guard: ADO depth-1 ALTER TABLE ADD COLUMN on Items (LVAL Memo/LongBinary) stays honestly refused in CalcDb.Sql/Catalog.
-        Failure alterRefusal = Fail(Method(cn, "Execute", "ALTER TABLE Items ADD COLUMN Extra1 TEXT(5)", Missing(), 129));
+        // Wave 175 Track 1 (5675aa4f): ADO depth-1 ALTER TABLE ADD COLUMN nullable TEXT(5) on LVAL Items is admitted
+        // (a6ef84f627.a1 calls 13/61); unrecorded non-Text ADO depth-1 ALTER (LONG) stays NotModelled.TransactionalDdlOverlay.
+        Ok(Method(cn, "Execute", "ALTER TABLE Items ADD COLUMN Extra1 TEXT(5)", Missing(), 129));
+        Failure alterRefusal = Fail(Method(cn, "Execute", "ALTER TABLE Items ADD COLUMN ExtraL LONG", Missing(), 129));
         Assert.Equal(FailureKind.NotModelled, alterRefusal.Kind);
         Assert.Contains("NotModelled.TransactionalDdlOverlay", alterRefusal.Description);
 
