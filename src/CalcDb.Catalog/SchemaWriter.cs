@@ -4784,10 +4784,17 @@ public sealed partial class SchemaWriter
         // evidence/r-cplx-rebuild/create-rb-rich2-accdb (348ec9331f.a1 call 10),
         // evidence/r-cplx-rebuild/create-rb-rich2-mdb (1de2250d4c.a1 call 10):
         // SQL CREATE INDEX on a table holding a parent-side .r* FK logical index is recorded for shared depth-1 SQL
-        // and for exclusive depth-0 SQL on an empty table (both ACCDB and Jet 4 MDB).
+        // and for exclusive depth-0 non-unique non-primary SQL (without IgnoreNull/DisallowNull) on an empty table
+        // (both ACCDB and Jet 4 MDB).
         bool allowSqlParentRelIndex = request.Route == SchemaRoute.Sql
             && ((workspace.Depth == 1 && !workspace.IsExclusiveSession(_cache))
-                || (workspace.Depth == 0 && workspace.IsExclusiveSession(_cache) && table.RowCount == 0));
+                || (workspace.Depth == 0
+                    && workspace.IsExclusiveSession(_cache)
+                    && table.RowCount == 0
+                    && !index.PrimaryKey
+                    && !index.Unique
+                    && !index.IgnoreNull
+                    && !index.DisallowNull));
         if (ExistingIndexesRefusal(table, index, request.Route, allowLogicalGap: allowSqlUniqueLogicalGap, allowSqlParentRelIndex: allowSqlParentRelIndex) is { } existingRefusal)
         {
             return new SchemaOutcome(existingRefusal, default, _pageCount);
@@ -6338,10 +6345,11 @@ public sealed partial class SchemaWriter
         else if (f.Type == NewFieldType.Double)
         {
             // evidence/r-q64-ready-gate/ddl-fieldnamepair-and-indexshape-remaining-accdb-mdb (7569501987.a1: empty ACCDB SQL),
-            // evidence/r-fmt-1/create-accdb-renamed-dropped (707d415853.a1 call 18: populated ACCDB SQL),
+            // evidence/r-fmt-1/create-accdb-renamed-dropped (707d415853.a1 call 18: exclusive populated ACCDB SQL),
             // evidence/r-fmt-1/create-mdb-renamed-dropped (bcb57ae4a6.a1 call 18: exclusive populated Jet 4 MDB SQL).
-            bool allowedMdbDouble = isJet4Mdb && workspace.IsExclusiveSession(_cache);
-            if ((isJet4Mdb && !allowedMdbDouble) || request.Route != SchemaRoute.Sql || f.Required || f.DefaultValue is not null)
+            bool allowedEmptyAccdbDouble = !isJet4Mdb && table.RowCount == 0;
+            bool allowedExclusivePopulatedDouble = workspace.IsExclusiveSession(_cache) && table.RowCount > 0;
+            if ((!allowedEmptyAccdbDouble && !allowedExclusivePopulatedDouble) || request.Route != SchemaRoute.Sql || f.Required || f.DefaultValue is not null)
             {
                 return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ADD COLUMN DOUBLE on {(isJet4Mdb ? "Jet 4 MDB" : "ACCDB")} {request.Route} (excl={workspace.IsExclusiveSession(_cache)}, rows={table.RowCount}, required={f.Required}, default={f.DefaultValue is not null}) is not recorded (evidence/r-q64-ready-gate/ddl-fieldnamepair-and-indexshape-remaining-accdb-mdb, evidence/r-fmt-1/create-accdb-renamed-dropped, evidence/r-fmt-1/create-mdb-renamed-dropped)"), default, _pageCount);
             }
@@ -6596,15 +6604,20 @@ public sealed partial class SchemaWriter
         }
         // evidence/r-fmt-1/create-accdb-renamed-dropped (707d415853.a1 call 18, r-fmt-1-accdb-renamed-dropped.accdb page 42),
         // evidence/r-fmt-1/create-mdb-renamed-dropped (bcb57ae4a6.a1 call 18, r-fmt-1-mdb-renamed-dropped.mdb page 19):
-        // after DROP COLUMN B removes a trailing fixed column (no interior fixed-offset gap among live fixed columns),
-        // SQL ALTER TABLE ADD COLUMN D DOUBLE appends at fixedEnd (fixOff=4, len=8, phys=MaxColumns, colId=Columns.Count)
+        // after DROP COLUMN B removes a single trailing fixed column (no interior fixed-offset gap among live fixed
+        // columns, at least one live fixed column remaining, and no dropped variable column), exclusive populated SQL
+        // ALTER TABLE ADD COLUMN D DOUBLE appends at fixedEnd (fixOff=4, len=8, phys=MaxColumns, colId=Columns.Count)
         // without rewriting existing rows.
         bool allowedTailDroppedDouble = f.Type == NewFieldType.Double
             && request.Route == SchemaRoute.Sql
             && !f.Required
             && f.DefaultValue is null
-            && (!isJet4Mdb || workspace.IsExclusiveSession(_cache))
-            && !hasInteriorFixedGap;
+            && workspace.IsExclusiveSession(_cache)
+            && table.RowCount > 0
+            && table.MaxColumns == table.Columns.Count + 1
+            && liveFixedIntervals is { Count: > 0 }
+            && !hasInteriorFixedGap
+            && spec.VariableColumns == table.Columns.Count(static c => !c.IsFixed);
         if (addedFixedBytes > 0 && table.MaxColumns > table.Columns.Count && !(hasInlineFk && foundInteriorFixedGap) && !allowedTailDroppedDouble)
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ADD COLUMN fixed-width column '{f.Name}' after DROP COLUMN (MaxColumns={table.MaxColumns} > Columns.Count={table.Columns.Count}) is not recorded (evidence/r-q54-excl-ddl-ix-cmd/excl-alter-add-drop-accdb and excl-alter-add-drop-mdb record variable-width TEXT after DROP COLUMN)"), default, _pageCount);
@@ -9491,13 +9504,15 @@ public sealed partial class SchemaWriter
     }
 
     /// <summary>
-    /// Attached DAO <c>Field.OrdinalPosition = value</c> put on a single-page ACCDB user table
-    /// (W-07 / R-CAT-1; <c>evidence/r-q58-ready-gate/coll-fields-ordinalposition-accdb</c>): refuses negative
-    /// <paramref name="ordinalPosition"/> with DAO 3219 (<c>Invalid operation</c>) and 0 bytes written; otherwise
-    /// updates the target column's stored <c>ColumnId</c>, sorts columns by <c>OrdinalPosition</c> (and agrees on
-    /// duplicate ties where name order and fixed-before-variable/physical order coincide, refusing unrecorded tie
+    /// Attached DAO <c>Field.OrdinalPosition = value</c> put on a single-page ACCDB or depth-0 Jet 4 MDB user table
+    /// (W-07 / R-CAT-1; <c>evidence/r-q58-ready-gate/coll-fields-ordinalposition-accdb</c>,
+    /// <c>evidence/r-q59-ready-gate/ordinalposition-neighbors-accdb-mdb</c>, <c>evidence/r-fmt-1/create-mdb-ordinal</c>):
+    /// refuses negative <paramref name="ordinalPosition"/> with DAO 3219 (<c>Invalid operation</c>) and 0 bytes written;
+    /// otherwise updates the target column's stored <c>ColumnId</c>, sorts columns by <c>OrdinalPosition</c> (and agrees
+    /// on duplicate ties where name order and fixed-before-variable/physical order coincide, refusing unrecorded tie
     /// disagreements), updates <c>MSysObjects.DateUpdate</c>, and queues the TableDef + MSysObjects rewrite via
-    /// <see cref="UpsertDeferredCloseEdits"/> so 0 bytes reach disk until <c>Database.Close</c>.
+    /// <see cref="UpsertDeferredCloseEdits"/> so 0 bytes reach disk until <c>Database.Close</c> (or before a recorded
+    /// exclusive depth-0 SQL <c>INSERT</c> on that table).
     /// </summary>
     public SchemaOutcome SetFieldOrdinalPosition(
         TransactionCoordinator workspace,

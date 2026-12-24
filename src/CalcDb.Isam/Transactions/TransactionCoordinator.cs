@@ -360,6 +360,8 @@ public sealed class PooledCloseObligations
 
     public bool SplitDeferredCloseEdits { get; set; }
 
+    public bool OrdinalPositionDeferredClose { get; set; }
+
     public bool PendingReservedGap { get; set; }
 
     public bool PendingSql3010ReservedGap { get; set; }
@@ -1122,6 +1124,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
     private int _statementExternalDepth;
     private bool _statementHasOwnLevel;
     private bool _statementIsInsertSelect;
+    private bool _statementSpeculative;
     private int? _statementRefusal;
     private bool _statementRefusalIsCheckConstraint;
     private bool _statementRefusalIsFieldRule;
@@ -1381,7 +1384,10 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         {
             target.DeferredCloseEdits.AddRange(closeEdits);
         }
-        _ordinalPositionDeferredClose.Remove(cache);
+        if (_ordinalPositionDeferredClose.Remove(cache))
+        {
+            target.OrdinalPositionDeferredClose = true;
+        }
         if (_splitDeferredCloseEdits.Remove(cache))
         {
             target.SplitDeferredCloseEdits = true;
@@ -1527,7 +1533,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         RestoreDistinct(source.PendingRetiredChainPages, _pendingRetiredChainPages, cache);
         if (source.DeferredCloseEdits.Count > 0)
         {
-            AppendDeferredCloseEdits(cache, source.DeferredCloseEdits);
+            AppendDeferredCloseEdits(cache, source.DeferredCloseEdits, isOrdinalPosition: source.OrdinalPositionDeferredClose);
         }
         source.Clear();
     }
@@ -1656,13 +1662,14 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         {
             return;
         }
-        if (!_deferredCloseEdits.TryGetValue(cache, out List<PageEdit>? list))
+        bool hadExisting = _deferredCloseEdits.TryGetValue(cache, out List<PageEdit>? list) && list.Count > 0;
+        if (list is null)
         {
             list = [];
             _deferredCloseEdits[cache] = list;
         }
         list.AddRange(edits);
-        if (isOrdinalPosition)
+        if (isOrdinalPosition && (!hadExisting || _ordinalPositionDeferredClose.Contains(cache)))
         {
             _ordinalPositionDeferredClose.Add(cache);
         }
@@ -7263,6 +7270,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         _statementExternalDepth = 0;
         _statementHasOwnLevel = false;
         _statementIsInsertSelect = false;
+        _statementSpeculative = false;
         _statementRefusal = null;
         _statementRefusalIsCheckConstraint = false;
         _statementRefusalIsFieldRule = false;
@@ -7328,7 +7336,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
     /// Begin the publication scope of one SQL action statement (<see cref="StatementScope"/>). One statement at a time per
     /// Workspace; a BeginTrans inside it comes before its first change.
     /// </summary>
-    public StatementScope BeginStatement(bool isInsertSelect = false)
+    public StatementScope BeginStatement(bool isInsertSelect = false, bool speculative = false)
     {
         if (_statement is not null)
         {
@@ -7339,6 +7347,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         _statementExternalDepth = _frames.Count;
         _statementHasOwnLevel = false;
         _statementIsInsertSelect = isInsertSelect;
+        _statementSpeculative = speculative;
         _statementRefusal = null;
         _statementRefusalIsCheckConstraint = false;
         _statementRefusalIsFieldRule = false;
@@ -7382,6 +7391,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         _statementExternalDepth = 0;
         _statementHasOwnLevel = false;
         _statementIsInsertSelect = false;
+        _statementSpeculative = false;
         ResolutionOutcome? stmtFailure = _statementFailure;
         _statementFailure = null;
         _statementRefusal = null;
@@ -7455,6 +7465,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         bool hasOwnLevel = _statementHasOwnLevel;
         _statementHasOwnLevel = false;
         _statementIsInsertSelect = false;
+        _statementSpeculative = false;
         _statementFailure = null;
         _statementRefusal = null;
         _statementRefusalIsCheckConstraint = false;
@@ -7709,15 +7720,17 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                 {
                     return new AcceptOutcome(false, null, MutationOpen.Publication, OtherWorkspaceRollbackExtentDetail);
                 }
+                List<PageEdit>? pendingOrdinalFlushEdits = null;
                 if (HasPendingDeferredWholePageEdit(physical.File))
                 {
                     // evidence/r-fmt-1/create-accdb-ordinal (5224777afe.a1 call 19, r-fmt-1-accdb-ordinal.accdb: 0xE00 = 0x0105,
                     // TDEF page 42 rows=1 [B,A,ID]), evidence/r-fmt-1/create-mdb-ordinal (f7f342061b.a1 call 19,
                     // r-fmt-1-mdb-ordinal.mdb: 0xE00 = 0x0105, TDEF page 19 rows=1 [B,A,ID]):
-                    // In an exclusive session at depth 0 during SQL INSERT (InStatement), publish a pending SetFieldOrdinalPosition
-                    // deferred close edit (+1 on 0xE00) before staging the INSERT so the INSERT's TableDefCountsDelta applies
-                    // on top of the reordered TableDef instead of being overwritten at Close.
+                    // In a non-speculative exclusive session at depth 0 during SQL INSERT (InStatement) targeting the
+                    // same single table whose SetFieldOrdinalPosition WholePage close-edit is pending, validate first and
+                    // flush after all refusal guards below so TableDefCountsDelta applies on top of the reordered TableDef.
                     if (InStatement
+                        && !_statementSpeculative
                         && _frames.Count == 0
                         && change.Kind == RowChangeKind.Insert
                         && IsExclusive(physical.File)
@@ -7726,33 +7739,11 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                         && _ordinalPositionDeferredClose.Contains(physical.File)
                         && _deferredCloseEdits.TryGetValue(physical.File, out List<PageEdit>? ordCloseEdits)
                         && ordCloseEdits.Count > 0
-                        && ordCloseEdits.All(static e => e.Delta is WholePage or DataPageReplaceRowDelta))
+                        && ordCloseEdits.All(static e => e.Delta is WholePage or DataPageReplaceRowDelta)
+                        && ordCloseEdits.Count(static e => e.Delta is WholePage) == 1
+                        && ordCloseEdits.Any(e => e.Delta is WholePage && e.Page == change.Table.Table.FirstPage))
                     {
-                        List<LockResource> ordFootprint = [];
-                        HashSet<ulong> ordLockedPages = [];
-                        foreach (PageEdit ordEdit in ordCloseEdits)
-                        {
-                            if (ordLockedPages.Add(ordEdit.Page))
-                            {
-                                ordFootprint.Add(new LockResource(ordEdit.Page, LockPurpose.TableDef));
-                            }
-                        }
-                        (MutationOpen ordOpen, string? ordDetail) = PublishNonTransactional(
-                            physical.File,
-                            [.. ordCloseEdits],
-                            [.. ordFootprint],
-                            CommitMode.Immediate,
-                            MutationErrorSource.Workspace,
-                            out MutationError? ordError,
-                            allowDuringRollbackExtent: true,
-                            allowPendingDeferredWholePage: true);
-                        if (ordError is not null || ordOpen != MutationOpen.None)
-                        {
-                            return new AcceptOutcome(false, ordError, ordOpen, ordDetail);
-                        }
-                        _deferredCloseEdits.Remove(physical.File);
-                        _splitDeferredCloseEdits.Remove(physical.File);
-                        _ordinalPositionDeferredClose.Remove(physical.File);
+                        pendingOrdinalFlushEdits = ordCloseEdits;
                     }
                     else
                     {
@@ -7832,6 +7823,34 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                     {
                         return new AcceptOutcome(false, null, MutationOpen.Publication, PendingDeferredCommitDetail(pendingDeferred, "a data write"));
                     }
+                }
+                if (pendingOrdinalFlushEdits is not null)
+                {
+                    List<LockResource> ordFootprint = [];
+                    HashSet<ulong> ordLockedPages = [];
+                    foreach (PageEdit ordEdit in pendingOrdinalFlushEdits)
+                    {
+                        if (ordLockedPages.Add(ordEdit.Page))
+                        {
+                            ordFootprint.Add(new LockResource(ordEdit.Page, LockPurpose.TableDef));
+                        }
+                    }
+                    (MutationOpen ordOpen, string? ordDetail) = PublishNonTransactional(
+                        physical.File,
+                        [.. pendingOrdinalFlushEdits],
+                        [.. ordFootprint],
+                        CommitMode.Immediate,
+                        MutationErrorSource.Workspace,
+                        out MutationError? ordError,
+                        allowDuringRollbackExtent: true,
+                        allowPendingDeferredWholePage: true);
+                    if (ordError is not null || ordOpen != MutationOpen.None)
+                    {
+                        return new AcceptOutcome(false, ordError, ordOpen, ordDetail);
+                    }
+                    _deferredCloseEdits.Remove(physical.File);
+                    _splitDeferredCloseEdits.Remove(physical.File);
+                    _ordinalPositionDeferredClose.Remove(physical.File);
                 }
             }
             // A batch of one change with at most one page edit needs no nested overlay scope: a single PrivateOverlay.Edit

@@ -1429,7 +1429,8 @@ public sealed class SameWidthWriter(TableFootprints footprints)
     /// dynaset-empty-all-desc; evidence/r-q19-growth-open/split-empty-left-leaf page 45;
     /// evidence/r-q17-growth/retire-delete-au1-where-all, retire-delete-au1-nine-then-last, retire-rs-delete-au1).</item>
     /// <item>Refused by name (Open in R-FMT-2): emptying a data page when the table's FreeMap is initially empty, a
-    /// table-type recordset Delete emptying a data page of a multi-page table, emptying a data page in an MDB file,
+    /// table-type recordset Delete emptying a data page of a multi-page table, emptying a data page in an MDB file
+    /// outside recorded exclusive depth-0 SQL DELETE with a lower FreeMap page (<paramref name="allowMdbEmptiedDataPageRelease"/>),
     /// overflow-row deletion, and emptying a non-root index leaf.</item>
     /// </list>
     /// With <paramref name="deferTableDefCounts"/> (a dynaset's Delete) the TableDef is not written: its row count and
@@ -1456,7 +1457,8 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         bool allowComplexParentDelete = false,
         bool allowEmptySingleLvalReleaseAtClose = false,
         bool allowAppendOnlyParentDelete = false,
-        bool allowEmptyMemoSingleLvalReleaseAtClose = false)
+        bool allowEmptyMemoSingleLvalReleaseAtClose = false,
+        bool allowMdbEmptiedDataPageRelease = false)
     {
         bool allowComplexParent = allowComplexParentDelete && (!semantics.HasAppendOnlyColumns || allowAppendOnlyParentDelete);
         if (!catalogDelete && !allowComplexParent && HasComplexOrAppendOnlyBacking(semantics, _table))
@@ -1559,10 +1561,10 @@ public sealed class SameWidthWriter(TableFootprints footprints)
             using PagePin? page0 = Seen(seen).Pin(0).Pin;
             // evidence/r-cplx-rebuild/create-rb-bloat-mdb (26774ada63.a1 call 19, r-cplx-rebuild-rb-bloat-mdb.mdb pages
             // 143, 260, 377, 494, 611, 730, 847, 964): emptying a Jet 4 MDB data page with a lower FreeMap page
-            // (releasePage == true) releases it (kind 01 -> 09, cleared from OwnedMap and FreeMap, freed in page 1 at
-            // Database.Close), matching ACCDB; keeping an emptied non-catalog MDB data page (releasePage == false)
-            // stays unrecorded and refused by name.
-            if (page0 is not null && !DatabaseHeader.IsAccdb(page0.Bytes, _d) && !releasePage && !catalogDelete)
+            // (releasePage == true) in an exclusive depth-0 SQL DELETE releases it (kind 01 -> 09, cleared from
+            // OwnedMap and FreeMap, freed in page 1 at Database.Close), matching ACCDB; shared, transactional,
+            // non-SQL, or releasePage == false non-catalog MDB emptied data pages remain refused by name.
+            if (page0 is not null && !DatabaseHeader.IsAccdb(page0.Bytes, _d) && !(releasePage && allowMdbEmptiedDataPageRelease) && !(catalogDelete && !releasePage))
             {
                 return NotWritten($"emptying data page {root.Page} in an MDB file is not recorded (R-FMT-2 Overflow / deletion and Map ownership)");
             }

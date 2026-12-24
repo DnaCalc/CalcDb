@@ -222,6 +222,35 @@ public sealed class Wave182WideLooseEndsIsamCatalogTests
             Assert.False(depth1Refused.Succeeded);
             Assert.True(mdbTxn.Workspace.Rollback().Succeeded);
         }
+
+        // Negative boundary (Gate 4 Finding 1): cross-table INSERT and speculative abortOnSuccess INSERT
+        // while SetFieldOrdinalPosition is pending MUST refuse cleanly with 0 bytes written.
+        using (var dbNeg = new WritableSqlFixture(Synthesize(isAccdb), exclusive: true))
+        {
+            dbNeg.DateBitsProvider = () => FixedDateBits;
+            AssertDdlOk(ActionExecutor.Execute("CREATE TABLE T1 (ID LONG CONSTRAINT PK_T1 PRIMARY KEY, A TEXT(10))", dbNeg, options: 0));
+            AssertDdlOk(ActionExecutor.Execute("CREATE TABLE T2 (ID LONG CONSTRAINT PK_T2 PRIMARY KEY, B TEXT(10))", dbNeg, options: 0));
+            Assert.True(dbNeg.OpenSchemaWriter(out _)!.SetFieldOrdinalPosition(dbNeg.Workspace, "T1", "A", 0, FixedDateBits).Succeeded);
+            byte[] snapBeforeNeg = dbNeg.Image.Snapshot();
+
+            ActionOutcome crossTable = ActionExecutor.Execute("INSERT INTO T2 (ID, B) VALUES (1, 'x')", dbNeg, options: 0);
+            Assert.False(crossTable.Succeeded);
+            Assert.Contains("PendingDeferredTableDefCloseEdit", crossTable.Failure?.ToString());
+            Assert.Equal(snapBeforeNeg, dbNeg.Image.Snapshot());
+            Assert.True(dbNeg.Workspace.HasPendingDeferredWholePageEdit(dbNeg.Cache));
+
+            ActionOutcome specInsert = ActionExecutor.Execute("INSERT INTO T1 (ID, A) VALUES (1, 'a')", dbNeg, options: 0, abortOnSuccess: true);
+            Assert.False(specInsert.Succeeded);
+            Assert.Equal(snapBeforeNeg, dbNeg.Image.Snapshot());
+            Assert.True(dbNeg.Workspace.HasPendingDeferredWholePageEdit(dbNeg.Cache));
+
+            // Gate 4 Finding 6: PooledCloseObligations preserves OrdinalPositionDeferredClose across Transfer/Adopt.
+            var transferred = new PooledCloseObligations();
+            dbNeg.Workspace.TransferCloseObligationsTo(dbNeg.Cache, transferred);
+            Assert.True(transferred.OrdinalPositionDeferredClose);
+            dbNeg.Workspace.AdoptCloseObligations(dbNeg.Cache, transferred);
+            Assert.True(dbNeg.Workspace.IsOrdinalPositionDeferredClose(dbNeg.Cache));
+        }
     }
 
     [Theory]
@@ -274,10 +303,28 @@ public sealed class Wave182WideLooseEndsIsamCatalogTests
         // Negative boundary: interior fixed-offset gap (dropping middle fixed column B between A and C) refuses ADD COLUMN DOUBLE.
         using var dbGap = new WritableSqlFixture(Synthesize(isAccdb), exclusive: true);
         AssertDdlOk(ActionExecutor.Execute("CREATE TABLE TG (A LONG, B LONG, C LONG)", dbGap, DbFailOnError));
+        AssertDdlOk(ActionExecutor.Execute("INSERT INTO TG VALUES (1, 2, 3)", dbGap, DbFailOnError));
         AssertDdlOk(ActionExecutor.Execute("ALTER TABLE TG DROP COLUMN B", dbGap, DbFailOnError));
         ActionOutcome gapRefused = ActionExecutor.Execute("ALTER TABLE TG ADD COLUMN D DOUBLE", dbGap, DbFailOnError);
         Assert.False(gapRefused.Succeeded);
         Assert.Equal("NotModelled.SchemaWriter", gapRefused.Failure?.NotModelled);
+
+        // Negative boundary (Gate 4 Finding 4): dropping a variable column (not a fixed column) refuses ADD COLUMN DOUBLE,
+        // and shared-session populated ACCDB ADD COLUMN DOUBLE stays refused.
+        using var dbVarDrop = new WritableSqlFixture(Synthesize(isAccdb), exclusive: true);
+        AssertDdlOk(ActionExecutor.Execute("CREATE TABLE TV (ID LONG, A TEXT(10), B TEXT(10))", dbVarDrop, DbFailOnError));
+        AssertDdlOk(ActionExecutor.Execute("INSERT INTO TV VALUES (1, 'a', 'b')", dbVarDrop, DbFailOnError));
+        AssertDdlOk(ActionExecutor.Execute("ALTER TABLE TV DROP COLUMN B", dbVarDrop, DbFailOnError));
+        ActionOutcome varDropRefused = ActionExecutor.Execute("ALTER TABLE TV ADD COLUMN D DOUBLE", dbVarDrop, DbFailOnError);
+        Assert.False(varDropRefused.Succeeded);
+        Assert.Equal("NotModelled.SchemaWriter", varDropRefused.Failure?.NotModelled);
+
+        using var dbSharedPop = new WritableSqlFixture(Synthesize(isAccdb), exclusive: false);
+        AssertDdlOk(ActionExecutor.Execute("CREATE TABLE TS (ID LONG)", dbSharedPop, DbFailOnError));
+        AssertDdlOk(ActionExecutor.Execute("INSERT INTO TS VALUES (1)", dbSharedPop, DbFailOnError));
+        ActionOutcome sharedPopRefused = ActionExecutor.Execute("ALTER TABLE TS ADD COLUMN D DOUBLE", dbSharedPop, DbFailOnError);
+        Assert.False(sharedPopRefused.Succeeded);
+        Assert.Equal("NotModelled.SchemaWriter", sharedPopRefused.Failure?.NotModelled);
     }
 
     [Theory]
@@ -336,9 +383,18 @@ public sealed class Wave182WideLooseEndsIsamCatalogTests
                 out _)!;
             Assert.Equal(oracleParent.LogicalIndexes.Select(l => (l.Name, l.Number, l.PhysicalNumber, l.IndexType)),
                 parent.LogicalIndexes.Select(l => (l.Name, l.Number, l.PhysicalNumber, l.IndexType)));
+            Assert.Equal(oracleParent.PhysicalIndexes.Count, parent.PhysicalIndexes.Count);
+            for (int pi = 0; pi < oracleParent.PhysicalIndexes.Count; pi++)
+            {
+                Assert.Equal(oracleParent.PhysicalIndexes[pi].Flags, parent.PhysicalIndexes[pi].Flags);
+                Assert.Equal(
+                    oracleParent.PhysicalIndexes[pi].Columns.Select(c => (c.PhysicalNumber, c.Ascending, c.Flags)),
+                    parent.PhysicalIndexes[pi].Columns.Select(c => (c.PhysicalNumber, c.Ascending, c.Flags)));
+            }
         }
 
-        // Negative boundary: shared depth-0 SQL CREATE INDEX on a parent table with .r* FK logical index stays refused.
+        // Negative boundaries: shared depth-0 SQL CREATE INDEX on a parent table with .r* FK logical index stays refused,
+        // and UNIQUE CREATE INDEX on an empty exclusive FK-parent table stays refused (Gate 4 Finding 7).
         using var dbShared = new WritableSqlFixture(Synthesize(isAccdb), exclusive: false);
         AssertDdlOk(ActionExecutor.Execute("CREATE TABLE Parent (ID LONG CONSTRAINT PK_Parent PRIMARY KEY, Name TEXT(50), Born DATETIME)", dbShared, DbFailOnError));
         AssertDdlOk(ActionExecutor.Execute("CREATE TABLE Child (ID LONG CONSTRAINT PK_Child PRIMARY KEY, ParentID LONG)", dbShared, DbFailOnError));
@@ -346,6 +402,14 @@ public sealed class Wave182WideLooseEndsIsamCatalogTests
         ActionOutcome sharedRefused = ActionExecutor.Execute("CREATE INDEX IX_Parent_Name_Born ON Parent (Name, Born DESC)", dbShared, DbFailOnError);
         Assert.False(sharedRefused.Succeeded);
         Assert.Equal("NotModelled.SchemaWriter", sharedRefused.Failure?.NotModelled);
+
+        using var dbExclUq = new WritableSqlFixture(Synthesize(isAccdb), exclusive: true);
+        AssertDdlOk(ActionExecutor.Execute("CREATE TABLE Parent (ID LONG CONSTRAINT PK_Parent PRIMARY KEY, Name TEXT(50), Born DATETIME)", dbExclUq, options: 0));
+        AssertDdlOk(ActionExecutor.Execute("CREATE TABLE Child (ID LONG CONSTRAINT PK_Child PRIMARY KEY, ParentID LONG)", dbExclUq, options: 0));
+        AssertDdlOk(ActionExecutor.Execute("ALTER TABLE Child ADD CONSTRAINT FK_Child_Parent FOREIGN KEY (ParentID) REFERENCES Parent (ID)", dbExclUq, options: 0));
+        ActionOutcome exclUqRefused = ActionExecutor.Execute("CREATE UNIQUE INDEX UX_Parent_Name ON Parent (Name)", dbExclUq, options: 0);
+        Assert.False(exclUqRefused.Succeeded);
+        Assert.Equal("NotModelled.SchemaWriter", exclUqRefused.Failure?.NotModelled);
     }
 
     [Theory]
@@ -406,6 +470,17 @@ public sealed class Wave182WideLooseEndsIsamCatalogTests
         ActionOutcome singleRefused = ActionExecutor.Execute("DELETE FROM T2 WHERE ID = 1", dbSingle, DbFailOnError);
         Assert.False(singleRefused.Succeeded);
         Assert.Equal("NotModelled.Edit.Publication", singleRefused.Failure?.NotModelled);
+
+        // Negative boundary (Gate 4 Finding 3): shared-session SQL DELETE emptying a second Memo single-row LVAL page stays refused.
+        using var dbSharedLval = new WritableSqlFixture(Synthesize(isAccdb), exclusive: false);
+        AssertDdlOk(ActionExecutor.Execute("CREATE TABLE T2 (ID LONG CONSTRAINT PK_T2 PRIMARY KEY, M MEMO)", dbSharedLval, DbFailOnError));
+        AssertDdlOk(ActionExecutor.Execute($"INSERT INTO T2 (ID, M) VALUES (1, '{new string('A', 900)}')", dbSharedLval, DbFailOnError));
+        AssertDdlOk(ActionExecutor.Execute($"INSERT INTO T2 (ID, M) VALUES (2, '{new string('B', 900)}')", dbSharedLval, DbFailOnError));
+        AssertDdlOk(ActionExecutor.Execute($"INSERT INTO T2 (ID, M) VALUES (3, '{new string('C', 900)}')", dbSharedLval, DbFailOnError));
+        AssertDdlOk(ActionExecutor.Execute($"INSERT INTO T2 (ID, M) VALUES (4, '{new string('D', 900)}')", dbSharedLval, DbFailOnError));
+        ActionOutcome sharedLvalRefused = ActionExecutor.Execute("DELETE FROM T2 WHERE ID > 2", dbSharedLval, DbFailOnError);
+        Assert.False(sharedLvalRefused.Succeeded);
+        Assert.Equal("NotModelled.Edit.Publication", sharedLvalRefused.Failure?.NotModelled);
     }
 
     [Fact]
@@ -451,6 +526,18 @@ public sealed class Wave182WideLooseEndsIsamCatalogTests
         }
         Assert.Equal(8, retiredDataPages);
         AssertNativeImageMatched("r-cplx-rebuild/create-rb-bloat-mdb", oracleImage, actual);
+
+        // Negative boundary (Gate 4 Finding 2): shared-session Jet 4 MDB DELETE emptying a data page with a lower FreeMap page stays refused.
+        using var dbSharedMdb = new WritableSqlFixture(Synthesize(isAccdb: false), exclusive: false);
+        AssertDdlOk(ActionExecutor.Execute("CREATE TABLE BS (ID COUNTER CONSTRAINT PK_BS PRIMARY KEY, S TEXT(255))", dbSharedMdb, options: 0));
+        string pad = new('s', 200);
+        for (int i = 0; i < 15; i++)
+        {
+            AssertDdlOk(ActionExecutor.Execute($"INSERT INTO BS (S) VALUES ('{pad}')", dbSharedMdb, options: 0));
+        }
+        ActionOutcome sharedDelRefused = ActionExecutor.Execute("DELETE FROM BS WHERE ID > 2", dbSharedMdb, options: 0);
+        Assert.False(sharedDelRefused.Succeeded);
+        Assert.Equal("NotModelled.Edit.Publication", sharedDelRefused.Failure?.NotModelled);
     }
 
     private static byte[] Synthesize(bool isAccdb) =>
