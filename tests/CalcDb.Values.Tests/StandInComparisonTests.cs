@@ -2829,6 +2829,44 @@ public sealed unsafe class StandInComparisonTests
                 diffs.Add($"R4->I8({f:R}): real={OleAut.Hr(ha)} [{Payload(&outA, real)}] stand={OleAut.Hr(hb)} [{Payload(&outB, Stand)}]");
             }
         }
+        // VarIdiv / VarMod with BSTR x I8 across full 64-bit integer range (must not be clamped to [-2^62, +2^62)).
+        foreach (string bs in new[]
+        {
+            "4611686018427387904",
+            "5000000000000000000",
+            "9223372036854775807",
+            "-9223372036854775808",
+            "9223372036854775808",
+            "-9223372036854775809",
+            "4611686018427387904.5",
+            "-4611686018427387904.5",
+            "4611686018427387905.5",
+            "-4611686018427387905.5",
+        })
+        {
+            NativeVariant sA = MakeInTable(real, VarType.Bstr, 0, bs);
+            NativeVariant sB = MakeInTable(Stand, VarType.Bstr, 0, bs);
+            NativeVariant two = V(VarType.I8, 2);
+            NativeVariant outA = default, outB = default;
+            try
+            {
+                int haIdiv = real.VarIdiv(&sA, &two, &outA), hbIdiv = Stand.VarIdiv(&sB, &two, &outB);
+                if (haIdiv != hbIdiv || (haIdiv == 0 && FullVariantImage(&outA, real) != FullVariantImage(&outB, Stand)))
+                {
+                    diffs.Add($"VarIdiv(BSTR('{bs}'), I8(2)): real={OleAut.Hr(haIdiv)} [{Payload(&outA, real)}] stand={OleAut.Hr(hbIdiv)} [{Payload(&outB, Stand)}]");
+                }
+                int haMod = real.VarMod(&sA, &two, &outA), hbMod = Stand.VarMod(&sB, &two, &outB);
+                if (haMod != hbMod || (haMod == 0 && FullVariantImage(&outA, real) != FullVariantImage(&outB, Stand)))
+                {
+                    diffs.Add($"VarMod(BSTR('{bs}'), I8(2)): real={OleAut.Hr(haMod)} [{Payload(&outA, real)}] stand={OleAut.Hr(hbMod)} [{Payload(&outB, Stand)}]");
+                }
+            }
+            finally
+            {
+                _ = real.VariantClear(&sA);
+                _ = Stand.VariantClear(&sB);
+            }
+        }
 
         Assert.True(diffs.Count == 0, $"{diffs.Count} diffs:\n" + string.Join("\n", diffs));
     }

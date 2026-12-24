@@ -1142,6 +1142,30 @@ internal static unsafe partial class StandIns
                 value = (long)rounded;
                 return true;
             }
+            case VarType.Bstr:
+            {
+                if (!TryCheckUnambiguousAsciiNumeric(BstrSpan(v->Pointer), out ReadOnlySpan<char> trimmed, out hr))
+                {
+                    value = 0;
+                    return false;
+                }
+                int parseHr = ParseInvariantDecimal(trimmed, out DecimalValue dv);
+                if (parseHr != OleAut.S_OK)
+                {
+                    value = 0;
+                    hr = parseHr;
+                    return false;
+                }
+                decimal rounded = Math.Round(dv.ToDecimal(), MidpointRounding.ToEven);
+                if (rounded < long.MinValue || rounded > long.MaxValue)
+                {
+                    value = 0;
+                    hr = OleAut.DISP_E_OVERFLOW;
+                    return false;
+                }
+                value = (long)rounded;
+                return true;
+            }
             default:
             {
                 if (!TryReadAsDouble(v, vt, out double d, out hr))
