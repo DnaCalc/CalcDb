@@ -681,10 +681,22 @@ public sealed unsafe class AdoReadViewBulkAndPropsTests
             Assert.Equal(false, Get(rs, "EOF"));
             Assert.Equal(3, Get(rs, "AbsolutePosition"));
 
-            // Unrecorded GetRows / GetString arguments refused by name (E_NOTIMPL).
-            Assert.Equal(HResults.E_NOTIMPL, Call(rs, "GetRows", 2, 0).Failure!.Value.Scode); // adBookmarkCurrent
-            Assert.Equal(HResults.E_NOTIMPL, Call(rs, "GetRows", 2, 2).Failure!.Value.Scode); // adBookmarkLast
-            Assert.Equal(HResults.E_NOTIMPL, Call(rs, "GetRows", 2, Missing, 0).Failure!.Value.Scode); // integer ordinal
+            // Unrecorded GetRows / GetString arguments refused by name (E_NOTIMPL);
+            // r-q104-ready-gate/ado-odbc-fetch-batches-and-cursor-edges-accdb (9a5522abcf.a1):
+            // adBookmarkLast (2) on bookmarkable ACCDB reads from the last row (row 4), and in-range integer ordinal
+            // Fields=0 reads column 0; adBookmarkCurrent (0) at non-EOF and out-of-range ordinals stay E_NOTIMPL.
+            Assert.Equal(HResults.E_NOTIMPL, Call(rs, "GetRows", 2, 0).Failure!.Value.Scode); // adBookmarkCurrent at non-EOF
+            object[,] fromLast = (object[,])Call(rs, "GetRows", 2, 2).Value!; // adBookmarkLast
+            Assert.Equal(4, fromLast.GetLength(0));
+            Assert.Equal(1, fromLast.GetLength(1));
+            Assert.Equal(4, fromLast[0, 0]);
+            Assert.Null(Call(rs, "MoveFirst").Failure);
+            object[,] singleOrd = (object[,])Call(rs, "GetRows", 2, Missing, 0).Value!;
+            Assert.Equal(1, singleOrd.GetLength(0));
+            Assert.Equal(2, singleOrd.GetLength(1));
+            Assert.Equal(1, singleOrd[0, 0]);
+            Assert.Equal(2, singleOrd[0, 1]);
+            Assert.Equal(HResults.E_NOTIMPL, Call(rs, "GetRows", 2, Missing, 99).Failure!.Value.Scode); // out-of-range ordinal
             Assert.Equal(HResults.E_NOTIMPL, Call(rs, "GetString", 1).Failure!.Value.Scode); // StringFormat != 2
             Assert.Equal(HResults.E_NOTIMPL, Call(rs, "GetString", 2, 1, 123).Failure!.Value.Scode); // non-BSTR delimiter
 

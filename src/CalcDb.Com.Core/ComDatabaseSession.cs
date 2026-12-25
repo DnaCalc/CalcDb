@@ -1143,6 +1143,92 @@ public sealed class ComDatabaseSession : IPublicationTarget
         return !fullReceipt.SessionClosed;
     }
 
+    /// <summary>
+    /// Refresh only catalog pages (<c>MSysObjects</c> / system tables and their LVAL/index pages) and user-table
+    /// <c>TableDef</c>/usage-map metadata pages when an external OS process wrote the database file, while keeping
+    /// cached user-table data and index pages untouched so depth-0 <c>Jet OLEDB:Page Timeout</c> staleness stays
+    /// intact (<c>evidence/r-q104-ready-gate/lock-xproc-compact-and-ddl-under-ado-accdb-mdb</c> <c>41c3afcc2c.a1</c>
+    /// calls a:27-35, a:47-55; <c>evidence/r-oledb-odbc/txn-two-process</c> <c>6a3d7f3f3d.a1</c> call b:40;
+    /// <c>evidence/r-oledb-odbc/update-others-visible</c> <c>f1d10465be.a1</c> call 111).
+    /// </summary>
+    public bool RefreshCatalogOnlyIfExternalOsWrite()
+    {
+        if (Exclusive || _file is not { } file)
+        {
+            return false;
+        }
+        ulong diskExtent = Math.Max(_extentPages, _fileCoordinator?.DiskExtentPages ?? 0UL);
+        DetectExternalOsWrite(file, ref diskExtent);
+        if (!TrySnapshotPendingExternalRefreshEpoch(out _))
+        {
+            return false;
+        }
+        if (diskExtent > _extentPages)
+        {
+            _extentPages = diskExtent;
+            Cache.NoteExtent(diskExtent);
+            _relationshipContext = null;
+        }
+        var pages = new HashSet<ulong> { 0UL, 1UL, 2UL };
+        var source = new PageSource(Cache);
+        foreach (CatalogEntry entry in Catalog.LocalTables(Format))
+        {
+            pages.Add((ulong)entry.Id);
+            if (Definition(entry, out _) is not { } table)
+            {
+                continue;
+            }
+            pages.Add(table.FirstPage);
+            if (table.OwnedMap.Page != 0)
+            {
+                pages.Add(table.OwnedMap.Page);
+            }
+            if (table.FreeMap.Page != 0)
+            {
+                pages.Add(table.FreeMap.Page);
+            }
+            bool isSystemCatalog = entry.Id == 2
+                || entry.Name.Equals("MSysObjects", StringComparison.OrdinalIgnoreCase)
+                || entry.Name.Equals("MSysACEs", StringComparison.OrdinalIgnoreCase)
+                || entry.Name.Equals("MSysQueries", StringComparison.OrdinalIgnoreCase)
+                || entry.Name.Equals("MSysRelationships", StringComparison.OrdinalIgnoreCase)
+                || entry.Name.Equals("MSysComplexColumns", StringComparison.OrdinalIgnoreCase);
+            if (!isSystemCatalog)
+            {
+                continue;
+            }
+            AddUsageMapPages(source, table.OwnedMap, pages);
+            AddUsageMapPages(source, table.FreeMap, pages);
+            foreach (PhysicalIndex ix in table.PhysicalIndexes)
+            {
+                if (ix.RootPage != 0)
+                {
+                    pages.Add(ix.RootPage);
+                }
+                if (ix.OwnedMap.Page != 0)
+                {
+                    pages.Add(ix.OwnedMap.Page);
+                    AddUsageMapPages(source, ix.OwnedMap, pages);
+                }
+            }
+            foreach (LvalColumnMapSpec lm in table.LongValueMaps)
+            {
+                if (lm.OwnedMap.Page != 0)
+                {
+                    pages.Add(lm.OwnedMap.Page);
+                    AddUsageMapPages(source, lm.OwnedMap, pages);
+                }
+                if (lm.FreeMap.Page != 0)
+                {
+                    pages.Add(lm.FreeMap.Page);
+                    AddUsageMapPages(source, lm.FreeMap, pages);
+                }
+            }
+        }
+        ExternalInvalidationReceipt receipt = Cache.RefreshFromFile(pages);
+        return !receipt.SessionClosed;
+    }
+
     /// <summary>Optional encryption page wrapper over this session's file, for live <c>Database.NewPassword</c> cipher swaps.</summary>
     public EncryptedDatabaseFile? EncryptedFile => _encryptedFile;
 

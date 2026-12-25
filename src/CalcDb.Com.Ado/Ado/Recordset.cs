@@ -8638,7 +8638,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         refusal = null;
         recordPrepareErrorOnFields = false;
         failedOpenColumns = null;
-        session.RefreshIfExternalOsWrite();
+        session.RefreshCatalogOnlyIfExternalOsWrite();
         session.Core.RefreshConflictInvalidatedPages();
 
         if (cmdType == AdoSqlText.AdCmdTableDirect)

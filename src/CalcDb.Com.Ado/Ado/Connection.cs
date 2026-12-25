@@ -693,6 +693,17 @@ internal sealed class AdoOpenSession : ISqlSessionHost
             : null;
 
     /// <summary>
+    /// Refresh only catalog and TableDef metadata pages when an external OS process modified the file, preserving
+    /// cached user-table data pages within <c>Jet OLEDB:Page Timeout</c> (<c>evidence/r-oledb-odbc/txn-two-process</c>
+    /// <c>6a3d7f3f3d.a1</c>, <c>evidence/r-oledb-odbc/update-others-visible</c> <c>f1d10465be.a1</c>, and
+    /// <c>evidence/r-q104-ready-gate/lock-xproc-compact-and-ddl-under-ado-accdb-mdb</c> <c>41c3afcc2c.a1</c>).
+    /// </summary>
+    public string? RefreshCatalogOnlyIfExternalOsWrite() =>
+        _shared.Core.RefreshCatalogOnlyIfExternalOsWrite()
+            ? _shared.Core.ReloadCatalogFromCache(_shared.IsTableHeldByAnyOpenRecordset, onCatalogReloaded: _shared.InvalidateAllSql)
+            : null;
+
+    /// <summary>
     /// Refresh clean cached pages modified on disk by another session when depth-0 <c>Jet OLEDB:Page Timeout</c>
     /// (5000 ms) has elapsed (<c>evidence/r-q-ado-misc/cursor-external-visibility</c> <c>2f25fa0c3d.a1</c> calls 68-104, 128-164;
     /// stays stale within the window per <c>evidence/r-oledb-odbc/update-others-visible</c> <c>dd3de677e8.a1</c>).
