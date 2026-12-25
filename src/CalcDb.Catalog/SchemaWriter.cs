@@ -2395,16 +2395,61 @@ public sealed partial class SchemaWriter
                     }
                     return new SchemaRefusal(null, $"DAO TableDefs.Append field '{f.Name}' DefaultValue '{defText}' failed binding ({defNotAdmitted}): only missing-operator 3320 rollback is recorded (r-q49-dt2-draftprops/draft-props-errors-*)");
                 }
-                if (col.TypeCode == NativeTypes.Integer && boundDef.Sample(out CalcDb.Values.NativeVariant sampledDef, out _)
-                    && sampledDef.Type == CalcDb.Foundation.VarType.Date)
+                if (col.TypeCode is NativeTypes.Integer or NativeTypes.Byte or NativeTypes.Boolean)
                 {
-                    // evidence/r-q95-ready-gate/calcvba-shared-values-format-coercion-and-errors-accdb (bf094a5daa.a1 calls 163, 176):
-                    // SHORT (Integer) field with =Date() / =Now() DefaultValue fails TableDefs.Append with DAO 6 ("Overflow", DAO.Field)
-                    // without creating the table, whereas =Time() (in [0, 1)) succeeds.
-                    double rounded = Math.Round(sampledDef.Double, MidpointRounding.ToEven);
-                    if (double.IsNaN(rounded) || rounded < short.MinValue || rounded > short.MaxValue)
+                    bool isClockDefault = MutationSemantics.ContainsHostClockFunctionCall(defSource);
+                    if (!boundDef.Sample(out CalcDb.Values.NativeVariant sampledDef, out string? sampleFail))
                     {
-                        return new SchemaRefusal(6, null, "Overflow");
+                        if (isClockDefault && sampleFail is not null)
+                        {
+                            // evidence/r-q99-ready-gate/expr-clock-default-and-find-accdb (c68b9d07f5.a1 calls 60, 72, 108, 120, 144, 180, 204, 240, 264, 300):
+                            // ExpressionRuleBinder.CheckClockDefaultRange rejects out-of-range Byte/YesNo clock defaults
+                            // with ACE 6 ("Overflow") and refuses the unprobed YesNo intermediate band with NotModelled.YesNoClockDefaultRange.
+                            if (sampleFail.StartsWith("6:", StringComparison.Ordinal))
+                            {
+                                return new SchemaRefusal(6, null, "Overflow");
+                            }
+                            if (sampleFail.StartsWith("NotModelled.", StringComparison.Ordinal))
+                            {
+                                return new SchemaRefusal(null, sampleFail);
+                            }
+                        }
+                    }
+                    else if ((col.TypeCode == NativeTypes.Integer && sampledDef.Type == CalcDb.Foundation.VarType.Date)
+                        || (isClockDefault && col.TypeCode is NativeTypes.Byte or NativeTypes.Boolean))
+                    {
+                        // evidence/r-q95-ready-gate/calcvba-shared-values-format-coercion-and-errors-accdb (bf094a5daa.a1 calls 163, 176) and
+                        // evidence/r-q99-ready-gate/expr-clock-default-and-find-accdb (c68b9d07f5.a1 calls 60, 72, 108, 120, 144, 180, 204, 240, 264, 300):
+                        // Integer (Int16 Date/Now/Time defaults), Byte (0..255), and YesNo ([0..255] ok, outside Int16 -> 6,
+                        // unprobed [-32768..-1] / (255..32767] -> NotModelled.YesNoClockDefaultRange, mirroring ExpressionRuleBinder.CheckClockDefaultRange)
+                        // fail draft TableDefs.Append with DAO 6 ("Overflow", DAO.Field) without creating the table when out of range.
+                        double? numericValue = sampledDef.Type switch
+                        {
+                            CalcDb.Foundation.VarType.Date or CalcDb.Foundation.VarType.R8 => sampledDef.Double,
+                            CalcDb.Foundation.VarType.R4 => BitConverter.Int32BitsToSingle((int)sampledDef.Int64),
+                            CalcDb.Foundation.VarType.UI1 => (byte)sampledDef.Int64,
+                            CalcDb.Foundation.VarType.I2 or CalcDb.Foundation.VarType.Bool => (short)sampledDef.Int64,
+                            CalcDb.Foundation.VarType.I4 => (int)sampledDef.Int64,
+                            CalcDb.Foundation.VarType.I8 => (double)sampledDef.Int64,
+                            CalcDb.Foundation.VarType.Currency => sampledDef.Int64 / 10000.0,
+                            CalcDb.Foundation.VarType.Decimal => (double)CalcDb.Values.OwnedVariant.ReadDecimal(sampledDef).ToDecimal(),
+                            _ => null,
+                        };
+                        if (numericValue is double rawNum)
+                        {
+                            double rounded = Math.Round(rawNum, MidpointRounding.ToEven);
+                            (double minVal, double maxVal) = col.TypeCode == NativeTypes.Byte
+                                ? ((double)byte.MinValue, (double)byte.MaxValue)
+                                : ((double)short.MinValue, (double)short.MaxValue);
+                            if (double.IsNaN(rounded) || rounded < minVal || rounded > maxVal)
+                            {
+                                return new SchemaRefusal(6, null, "Overflow");
+                            }
+                            if (col.TypeCode == NativeTypes.Boolean && (rounded < 0 || rounded > byte.MaxValue))
+                            {
+                                return new SchemaRefusal(null, $"NotModelled.YesNoClockDefaultRange: YesNo clock default value {rounded} is in an unprobed range");
+                            }
+                        }
                     }
                 }
             }

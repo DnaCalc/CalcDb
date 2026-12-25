@@ -1246,6 +1246,68 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         {
             return false;
         }
+        if (ft == 9 && source.Vt != (ushort)(VarType.Array | VarType.UI1))
+        {
+            // evidence/r-q100-ready-gate/sql-mixed-order-subquery-and-distinct-memo-accdb (d1cd977115.a1 calls 89-106 mo4, mo4b):
+            // Switch with a Null value arm alongside non-Text arms projects Field.Type = 9 (dbBinary) carrying raw VARIANT
+            // payload bytes: VT_BOOL -> 2-byte LE Int16, VT_I4 -> 4-byte LE Int32, VT_DATE -> 8-byte LE IEEE-754 double,
+            // VT_DECIMAL -> UTF-16LE bytes of the stringified decimal (e.g. 2.5 -> 32002e003500).
+            unsafe
+            {
+                Span<byte> stackBuf = stackalloc byte[8];
+                int len;
+                switch ((VarType)source.Vt)
+                {
+                    // SQL True/False literals in Switch arms (mo4 call 182: Switch(..., ID=5, True) -> ffff) evaluate to
+                    // VT_I2 (-1 / 0) in BoundExpression; non-boolean VT_I2 values remain unrecorded and stay refused below.
+                    case VarType.Bool:
+                    case VarType.I2 when (short)source.Int64 is -1 or 0:
+                        System.Buffers.Binary.BinaryPrimitives.WriteInt16LittleEndian(stackBuf, (short)source.Int64);
+                        len = 2;
+                        break;
+                    case VarType.I4:
+                        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(stackBuf, (int)source.Int64);
+                        len = 4;
+                        break;
+                    case VarType.Date:
+                        System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(stackBuf, BitConverter.DoubleToInt64Bits(source.Double));
+                        len = 8;
+                        break;
+                    case VarType.Decimal:
+                        {
+                            ScalarOutcome asStr = ScalarKernel.Apply(ScalarDescriptor.Unary(ScalarOperation.CStr, 0, OperandContract.Expression), source, context);
+                            if (!asStr.Succeeded || asStr.Value.Vt != (ushort)VarType.Bstr)
+                            {
+                                failure = SqlFailure.Open(phase, "NotModelled.BinaryVariantProjection", "converting VT_DECIMAL to dbBinary UTF-16LE bytes failed");
+                                return false;
+                            }
+                            try
+                            {
+                                ReadOnlySpan<byte> bstrBytes = Bstrs.Bytes(asStr.Value.Pointer);
+                                nint arr = SafeArrays.Create(VarType.UI1, (0, bstrBytes.Length));
+                                if (bstrBytes.Length > 0)
+                                {
+                                    bstrBytes.CopyTo(new Span<byte>((byte*)SafeArrays.ElementPointer(arr, 0), bstrBytes.Length));
+                                }
+                                converted = new NativeVariant { Vt = (ushort)(VarType.Array | VarType.UI1), Pointer = arr };
+                                return true;
+                            }
+                            finally
+                            {
+                                NativeVariant tmp = asStr.Value;
+                                SelectValues.Clear(ref tmp);
+                            }
+                        }
+                    default:
+                        failure = SqlFailure.Open(phase, "NotModelled.BinaryVariantProjection", $"projecting VarType {source.Type} into dbBinary (9) is not recorded");
+                        return false;
+                }
+                nint bytesArr = SafeArrays.Create(VarType.UI1, (0, len));
+                stackBuf[..len].CopyTo(new Span<byte>((byte*)SafeArrays.ElementPointer(bytesArr, 0), len));
+                converted = new NativeVariant { Vt = (ushort)(VarType.Array | VarType.UI1), Pointer = bytesArr };
+                return true;
+            }
+        }
         if (ft == 10 && source.Vt == (ushort)VarType.Bstr)
         {
             ReadOnlySpan<byte> rawBytes = Bstrs.Bytes(source.Pointer);
@@ -9770,6 +9832,26 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 && plan.Tree is null
                 && plan.Sources.Count == 1
                 && plan.ComplexExpansionList.Count == 0;
+            // evidence/r-q100-ready-gate/sql-mixed-order-subquery-and-distinct-memo-accdb (d1cd977115.a1 call 201 dm10):
+            // SELECT M, Count(*) AS C FROM (SELECT M FROM DM) AS Sub GROUP BY M truncates Memo keys to 255 chars on
+            // General-collation Snapshot just like single-table GROUP BY Memo.
+            bool allowDerivedBaseMemoGroupBy = isGeneral
+                && kind == ResultKind.Snapshot
+                && !derived
+                && !isDerivedTable
+                && !isSubquery
+                && plan.Tree is null
+                && plan.Sources.Count == 1
+                && plan.Sources[0].Subquery is { } derivedMemoSrc
+                && plan.Sources[0].SavedQueryName is null
+                && plan.ComplexExpansionList.Count == 0
+                && derivedMemoSrc.Sources.Count == 1
+                && derivedMemoSrc.Sources[0].Subquery is null
+                && derivedMemoSrc.Predicate == SelectPredicate.All
+                && derivedMemoSrc.Top is null
+                && !derivedMemoSrc.Grouped
+                && !derivedMemoSrc.IsUnion
+                && !derivedMemoSrc.IsCrosstab;
             bool admitGroupByDifferingSpelling = roots.Count <= 15 || allowGroupByAllLengths;
             var groupCompositeKeys = new GroupCompositeKeyStore();
             NativeVariant[] probe = new NativeVariant[Math.Max(keys, 1)];
@@ -9793,7 +9875,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             bool isCalculatedMemo = key.BareField?.Column is { } memoCol && memoCol.CalculatedResultType == NativeTypes.Memo;
                             if (plan.KeyReferenced[k])
                             {
-                                if (isCalculatedMemo || !allowGroupByAllLengths || isDerivedTable || isSubquery)
+                                if (isCalculatedMemo || (!allowGroupByAllLengths && !allowDerivedBaseMemoGroupBy) || isDerivedTable || isSubquery)
                                 {
                                     ClearProbe(probe, k);
                                     failure = SqlFailure.Open(
@@ -10014,6 +10096,23 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 && plan.Tree is null
                 && plan.Sources.Count == 1
                 && plan.ComplexExpansionList.Count == 0;
+            bool allowDerivedBaseMemoGroupBy = IsGeneralCollation()
+                && kind == ResultKind.Snapshot
+                && !derived
+                && !isDerivedTable
+                && !isSubquery
+                && plan.Tree is null
+                && plan.Sources.Count == 1
+                && plan.Sources[0].Subquery is { } spillDerivedMemoSrc
+                && plan.Sources[0].SavedQueryName is null
+                && plan.ComplexExpansionList.Count == 0
+                && spillDerivedMemoSrc.Sources.Count == 1
+                && spillDerivedMemoSrc.Sources[0].Subquery is null
+                && spillDerivedMemoSrc.Predicate == SelectPredicate.All
+                && spillDerivedMemoSrc.Top is null
+                && !spillDerivedMemoSrc.Grouped
+                && !spillDerivedMemoSrc.IsUnion
+                && !spillDerivedMemoSrc.IsCrosstab;
             NativeVariant[] probe = new NativeVariant[keys];
             SqlFailure? unprobedMixedBigInt = null;
             int preFallbackSpilledRuns = 0;
@@ -10039,7 +10138,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             bool isCalculatedMemo = key.BareField?.Column is { } memoCol && memoCol.CalculatedResultType == NativeTypes.Memo;
                             if (plan.KeyReferenced[k])
                             {
-                                if (isCalculatedMemo || !allowGroupByAllLengths || isDerivedTable || isSubquery)
+                                if (isCalculatedMemo || (!allowGroupByAllLengths && !allowDerivedBaseMemoGroupBy) || isDerivedTable || isSubquery)
                                 {
                                     ClearProbe(probe, k);
                                     failure = SqlFailure.Open(
@@ -11502,7 +11601,9 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         long raw = v.Int64;
                         // evidence/r-q48-ado-batch-edits/bi-agg-g5-isolate-accdb: G1 {0,1,2^31-1,Null} and G2 {2^31-1,2^31}
                         // succeed; G5 {MinValue,MaxValue}, G6 {MinValue}, and G9 {MinValue+1,MaxValue} fail 6 (Overflow).
-                        // Negative values and isolated > 2^31 (including isolated MaxValue) were not probed in mixed
+                        // evidence/r-q100-ready-gate/expr-agg-types-and-indexed-like-accdb (c4f1f292cf.a1 calls 86-88):
+                        // {-50, 100, 3000000000, Null} succeeds with Sum/Avg/Min/Max/First/Last/StDev/Var.
+                        // Values outside [-50, 3000000000] (other than MinValue/MinValue+1) were not probed in mixed
                         // SUM+MIN/MAX; defer that refusal until after scanning so any recorded MinValue/MinValue+1 row
                         // in the same query still raises 6 regardless of scan order.
                         if (raw is long.MinValue or (long.MinValue + 1))
@@ -11510,12 +11611,12 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             failure = SqlFailure.Ace(SqlPhase.Open, AceError.Overflow, AceError.Describe(AceError.Overflow));
                             return false;
                         }
-                        if (raw is < 0 or > 2147483648L)
+                        if (raw is < -50L or > 3000000000L)
                         {
                             unprobedMixedBigInt ??= SqlFailure.Open(
                                 SqlPhase.Open,
                                 "NotModelled.BigIntMixedAggregateThreshold",
-                                $"SUM({col.Name}) co-occurring with MIN/MAX({col.Name}) over BIGINT value {raw} outside recorded passing range [0, 2147483648] (r-q48-ado-batch-edits/bi-agg-g5-isolate-accdb)");
+                                $"SUM({col.Name}) co-occurring with MIN/MAX({col.Name}) over BIGINT value {raw} outside recorded passing range [-50, 3000000000] (r-q48-ado-batch-edits/bi-agg-g5-isolate-accdb, r-q100-ready-gate/expr-agg-types-and-indexed-like-accdb)");
                         }
                     }
                     s.Seen = true;
@@ -11587,6 +11688,19 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         double d;
                         if (v.Vt == (ushort)VarType.Bstr)
                         {
+                            if (a.SourceColumn?.TypeCode == NativeTypes.Text)
+                            {
+                                // evidence/r-q100-ready-gate/expr-agg-types-and-indexed-like-accdb (c4f1f292cf.a1 calls 98-99):
+                                // Sum(S)/Avg(S) over a bare Text column containing non-numeric text fails 3464;
+                                // whether numeric-only bare Text columns parse or still fail 3464 is unrecorded.
+                                if (!SqlParameters.Convert(v, ScalarOperation.CDbl, plan.Context, out _))
+                                {
+                                    failure = SqlFailure.Ace(SqlPhase.Open, 3464, SqlMessages.DataTypeMismatch);
+                                    return false;
+                                }
+                                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.AggregateArgumentType", $"{a.Kind} over numeric text in bare Text column '{a.SourceColumn.Name}' is not recorded");
+                                return false;
+                            }
                             // r-sql-1/agg-arg-kinds call 6: Sum('3') parses numeric text as Double.
                             if (!SqlParameters.Convert(v, ScalarOperation.CDbl, plan.Context, out NativeVariant converted))
                             {
@@ -11810,15 +11924,6 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 || (hi == 0x204FCE5Eu && (mid > 0x3E250261u || (mid == 0x3E250261u && lo >= 0x10000000u)));
         }
 
-        private static decimal StripTrailingZeros(decimal value)
-        {
-            if (value == 0m)
-            {
-                return 0m;
-            }
-            return value / 1.0000000000000000000000000000m;
-        }
-
         private NativeVariant Finish(AggregateSpec a, ref AggregateState s, out SqlFailure? failure)
         {
             failure = null;
@@ -11951,8 +12056,32 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                                     sumForSquare = OwnedVariant.ReadDecimal(decFromR8).ToDecimal();
                                 }
                                 decimal num = Math.Abs(checked(checked(n * s.DecimalSumSquares) - checked(sumForSquare * sumForSquare)));
-                                double nd = s.Count;
-                                variance = (double)StripTrailingZeros(num) / (sample ? nd * (nd - 1.0) : nd * nd);
+                                // evidence/r-q100-ready-gate/expr-agg-types-and-indexed-like-accdb (c4f1f292cf.a1 calls 82[6].3, 82[7].3),
+                                // r-par-1/fold-decimal-avg-var-forms (FD), r-fix-expr-sql/fold-decimal-avg-var-forms (FD0, FD20):
+                                // Decimal Var/StDev divides in 96-bit Decimal via OLEAUT32 VarDiv (which strips trailing zeros,
+                                // e.g. FD20 g=1 -> 2E-20 scale 20 rather than scale 28) and converts to Double via VarR8FromDec
+                                // (VariantChangeTypeEx VT_DECIMAL -> VT_R8), matching FD g=1..3 [9c59ed9e9b923b45], FD20 g=1 [2E-20],
+                                // and r-q100 [aaaaaaaaaae06540 / 712120c986752a40] bit-for-bit.
+                                decimal denom = sample ? checked(n * (n - 1m)) : checked(n * n);
+                                NativeVariant numVar = OwnedVariant.DecimalCell(DecimalValue.FromDecimal(num));
+                                NativeVariant denomVar = OwnedVariant.DecimalCell(DecimalValue.FromDecimal(denom));
+                                ScalarOutcome div = ScalarKernel.Apply(
+                                    ScalarDescriptor.Binary(ScalarOperation.Divide, 0, OperandContract.Expression, OperandContract.Expression),
+                                    numVar,
+                                    denomVar,
+                                    plan.Context);
+                                if (!div.Succeeded)
+                                {
+                                    failure = SqlFailure.Ace(SqlPhase.Open, AceError.Overflow, AceError.Describe(AceError.Overflow));
+                                    return ScalarLiterals.Null;
+                                }
+                                NativeVariant decQuotient = div.Value;
+                                if (!OwnedVariant.TryChangeScalar(&decQuotient, VarType.R8, plan.Context.Lcid, out NativeVariant r8Var, out _))
+                                {
+                                    failure = SqlFailure.Ace(SqlPhase.Open, AceError.Overflow, AceError.Describe(AceError.Overflow));
+                                    return ScalarLiterals.Null;
+                                }
+                                variance = r8Var.Double;
                             }
                             catch (OverflowException)
                             {
@@ -12004,6 +12133,12 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     }
                     return v;
                 default:
+                    if (!s.Seen && a.Kind is AggregateKind.Sum or AggregateKind.Avg && a.SourceColumn?.TypeCode == NativeTypes.Text)
+                    {
+                        // evidence/r-q100-ready-gate/expr-agg-types-and-indexed-like-accdb (calls 98-99) only records non-numeric text -> 3464;
+                        // empty / all-Null bare Text column Sum/Avg has no deciding record.
+                        failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.AggregateArgumentType", $"{a.Kind} over an empty or all-Null bare Text column '{a.SourceColumn.Name}' is not recorded");
+                    }
                     return ScalarLiterals.Null;
             }
         }
@@ -12107,8 +12242,12 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             {
                 return [roots[0] with { Index = 0 }];
             }
-            // Inner WHERE without outer ORDER BY (r-q94 #24/#28 ACCDB & #113/#117 MDB):
-            // verify full Memo values are pairwise distinct; duplicate full values in this shape are unprobed.
+            // Inner WHERE without outer ORDER BY:
+            // - <= 255-char Memo values (including collation-equal case variants like 'short'/'SHORT' and Null) are
+            //   preserved in scan order without deduplication (evidence/r-q100-ready-gate/sql-mixed-order-subquery-and-distinct-memo-accdb
+            //   d1cd977115.a1 calls 189-192).
+            // - Pairwise-distinct > 255-char Memo values are preserved in scan order (r-q94 #24/#28 ACCDB & #113/#117 MDB).
+            // - Duplicate > 255-char Memo values stay unrecorded and refuse NotModelled.DistinctMemo (resident and spill).
             if (UseSpill)
             {
                 var fullMemoComparer = new SqlKeyComparer(
@@ -12125,7 +12264,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     duplicateValidator: static (_, _) => SqlFailure.Open(
                         SqlPhase.Open,
                         "NotModelled.DistinctMemo",
-                        "derived-table SELECT DISTINCT Memo with inner WHERE and duplicate full Memo values is not recorded (r-q94 #24/#28/#113/#117 have pairwise-distinct full Memo values)"),
+                        "derived-table SELECT DISTINCT Memo with inner WHERE and duplicate >255-char Memo values is not recorded (r-q94 #24/#28/#113/#117 have pairwise-distinct >255-char Memo values)"),
                     cancellation: cancellationToken);
                 var singleKey = new NativeVariant[1];
                 for (int r = 0; r < roots.Count; r++)
@@ -12134,6 +12273,11 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     if (!EvaluateProjected(0, SqlPhase.Open, out NativeVariant v, out failure))
                     {
                         return null;
+                    }
+                    if (v.Vt != (ushort)VarType.Bstr || Bstrs.Chars(v.Pointer).Length <= 255)
+                    {
+                        SelectValues.Clear(ref v);
+                        continue;
                     }
                     singleKey[0] = v;
                     bool ok = spillCheck.TryInsert(singleKey, ReadOnlySpan<NativeVariant>.Empty, orderToken: r, provenanceHandle: (uint)r, out _, out failure);
@@ -12161,7 +12305,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             else
             {
-                var seen = new List<NativeVariant>(roots.Count);
+                var seenLong = new List<NativeVariant>();
                 try
                 {
                     for (int r = 0; r < roots.Count; r++)
@@ -12171,26 +12315,26 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         {
                             return null;
                         }
-                        for (int prev = 0; prev < seen.Count; prev++)
+                        if (v.Vt != (ushort)VarType.Bstr || Bstrs.Chars(v.Pointer).Length <= 255)
                         {
-                            bool duplicate = v.Vt == (ushort)VarType.Null && seen[prev].Vt == (ushort)VarType.Null
-                                || (v.Vt == (ushort)VarType.Bstr
-                                    && seen[prev].Vt == (ushort)VarType.Bstr
-                                    && RelationalOrder.TryCompare(v, seen[prev], Collation, out int cmp)
-                                    && cmp == 0);
-                            if (duplicate)
+                            SelectValues.Clear(ref v);
+                            continue;
+                        }
+                        for (int prev = 0; prev < seenLong.Count; prev++)
+                        {
+                            if (RelationalOrder.TryCompare(v, seenLong[prev], Collation, out int cmp) && cmp == 0)
                             {
                                 SelectValues.Clear(ref v);
-                                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.DistinctMemo", "derived-table SELECT DISTINCT Memo with inner WHERE and duplicate full Memo values is not recorded (r-q94 #24/#28/#113/#117 have pairwise-distinct full Memo values)");
+                                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.DistinctMemo", "derived-table SELECT DISTINCT Memo with inner WHERE and duplicate >255-char Memo values is not recorded (r-q94 #24/#28/#113/#117 have pairwise-distinct >255-char Memo values)");
                                 return null;
                             }
                         }
-                        seen.Add(v);
+                        seenLong.Add(v);
                     }
                 }
                 finally
                 {
-                    ClearSlots(seen);
+                    ClearSlots(seenLong);
                 }
             }
             var preserved = new List<ResultRow>(roots.Count);

@@ -3428,32 +3428,60 @@ public sealed unsafe partial class BoundExpression : IDisposable
             }
             else if (queryIndexed == IndexedTextLikeKind.AscendingSingleNonUnique)
             {
-                if (node.Negated)
+                if (pattern is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Null })
                 {
-                    throw Open("NotModelled.IndexedLike", "NOT LIKE on a Text field that leads an ascending index, in a query");
-                }
-                if (pattern is not { Kind: SyntaxKind.Literal, Literal: LiteralKind.Text, Text: { } literalText })
-                {
-                    throw Open("NotModelled.IndexedLike", "LIKE with a non-literal pattern on a Text field that leads an ascending index, in a query");
-                }
-                if (literalText.Contains(effectiveAnsi92 ? "%%" : "**", StringComparison.Ordinal))
-                {
-                    throw Open("NotModelled.IndexedLike", $"LIKE with consecutive '{(effectiveAnsi92 ? '%' : '*')}' wildcards on a Text field that leads an ascending index, in a query");
-                }
-                if (IsCollationPrefixPattern(literalText, effectiveAnsi92, out string prefix))
-                {
-                    if (databaseOrder is not DatabaseCollation collation || !CollationLikePrefix.IsSupportedPrefix(collation, prefix))
+                    // evidence/r-q100-ready-gate/expr-agg-types-and-indexed-like-accdb (c4f1f292cf.a1 calls 170, 202):
+                    // LIKE Null and NOT LIKE Null on an ascending single-column non-unique Text index under GeneralLegacy
+                    // Jet LIKE evaluate to Null (0 rows); ANSI-92/ALIKE and non-GeneralLegacy collations stay refused.
+                    if (effectiveAnsi92
+                        || databaseOrder is not DatabaseCollation { Sort.Family: TextSortFamily.GeneralLegacy })
                     {
-                        throw Open("NotModelled.IndexedLike", "LIKE prefix on an indexed Text field with unrecorded collation or prefix characters, in a query");
+                        throw Open("NotModelled.IndexedLike", "LIKE/NOT LIKE Null on a Text field that leads an ascending index with ANSI-92 or non-GeneralLegacy collation, in a query");
                     }
-                    Bound indexedSubject = Bind(node.Left!, at);
-                    Program.Add(new Instruction(Op.LikeCollationPrefix, CollationLikePrefixes.Count, Descriptor(ScalarOperation.Like, node.Offset, 2, indexedSubject.Contract, OperandContract.Literal)));
-                    CollationLikePrefixes.Add(prefix);
-                    return new Bound(StaticType.Boolean, BooleanExpression, indexedSubject.Depth);
                 }
-                // All other recorded constant literal patterns on an ascending single-column non-unique Text index
-                // ('*', no-wildcard literals, 'a?', '?a', '*e*', 'a[a-b]*', 'a*b', '[a-c]*', '[!a-c]*') match unit-by-unit
-                // (evidence/r-q-fmt-sort/like-index-accdb, r-sort-3/like-prefix-accdb, r-sort-3b/lg-like-vs-range, lu-like-vs-range).
+                else
+                {
+                    if (pattern is not { Kind: SyntaxKind.Literal, Literal: LiteralKind.Text, Text: { } literalText })
+                    {
+                        throw Open("NotModelled.IndexedLike", "LIKE with a non-literal pattern on a Text field that leads an ascending index, in a query");
+                    }
+                    if (node.Negated)
+                    {
+                        // evidence/r-q100-ready-gate/expr-agg-types-and-indexed-like-accdb (c4f1f292cf.a1 calls 138, 174..198):
+                        // NOT LIKE with pure-ASCII literal Jet patterns ('a*', '[a-c]*', '[!a-c]*', 'a?c', 'a#c', '*b*', '') on an ascending
+                        // single-column non-unique Text index (or dual ASC+DESC non-unique) under GeneralLegacy returns the
+                        // complement of matching non-Null rows; ANSI-92/ALIKE, non-GeneralLegacy collations, and non-ASCII patterns stay refused.
+                        if (effectiveAnsi92
+                            || databaseOrder is not DatabaseCollation { Sort.Family: TextSortFamily.GeneralLegacy }
+                            || !System.Text.Ascii.IsValid(literalText))
+                        {
+                            throw Open("NotModelled.IndexedLike", "NOT LIKE on a Text field that leads an ascending index with ANSI-92, non-GeneralLegacy collation, or non-ASCII pattern, in a query");
+                        }
+                    }
+                    if (literalText.Contains(effectiveAnsi92 ? "%%" : "**", StringComparison.Ordinal))
+                    {
+                        throw Open("NotModelled.IndexedLike", $"LIKE with consecutive '{(effectiveAnsi92 ? '%' : '*')}' wildcards on a Text field that leads an ascending index, in a query");
+                    }
+                    if (IsCollationPrefixPattern(literalText, effectiveAnsi92, out string prefix))
+                    {
+                        if (databaseOrder is not DatabaseCollation collation || !CollationLikePrefix.IsSupportedPrefix(collation, prefix))
+                        {
+                            throw Open("NotModelled.IndexedLike", "LIKE prefix on an indexed Text field with unrecorded collation or prefix characters, in a query");
+                        }
+                        Bound indexedSubject = Bind(node.Left!, at);
+                        Program.Add(new Instruction(Op.LikeCollationPrefix, CollationLikePrefixes.Count, Descriptor(ScalarOperation.Like, node.Offset, 2, indexedSubject.Contract, OperandContract.Literal)));
+                        CollationLikePrefixes.Add(prefix);
+                        if (node.Negated)
+                        {
+                            Program.Add(new Instruction(Op.Unary, 0, Descriptor(ScalarOperation.Not, node.Offset, 1, OperandContract.Expression, default)));
+                        }
+                        return new Bound(StaticType.Boolean, BooleanExpression, indexedSubject.Depth);
+                    }
+                    // All other recorded constant literal patterns on an ascending single-column non-unique Text index
+                    // ('*', '', no-wildcard literals, 'a?', '?a', 'a?c', 'a#c', '*e*', '*b*', 'a[a-b]*', 'a*b', '[a-c]*', '[!a-c]*')
+                    // match unit-by-unit (evidence/r-q-fmt-sort/like-index-accdb, r-sort-3/like-prefix-accdb,
+                    // r-sort-3b/lg-like-vs-range, lu-like-vs-range, r-q100-ready-gate/expr-agg-types-and-indexed-like-accdb).
+                }
             }
 
             Bound subject = Bind(node.Left!, at);

@@ -274,8 +274,12 @@ public sealed class IndexedLikeAndDerivedSortTests(ITestOutputHelper output)
         Assert.Equal([], ReadIds(db, "SELECT ID FROM M WHERE K LIKE 'a*'", ResultKind.Snapshot));
         AssertBindNotModelled(db, "SELECT ID FROM M WHERE K NOT LIKE 'a*'", "NotModelled.IndexedLike");
 
-        // Unrecorded pattern shapes on a single-column non-unique ascending Text index refuse with NotModelled.IndexedLike.
-        AssertBindNotModelled(db, "SELECT ID FROM A WHERE K NOT LIKE 'a*'", "NotModelled.IndexedLike");
+        // Single-column non-unique ascending Text index admits literal NOT LIKE under GeneralLegacy Jet LIKE
+        // (evidence/r-q100-ready-gate/expr-agg-types-and-indexed-like-accdb c4f1f292cf.a1 calls 138, 174..198);
+        // unrecorded pattern shapes ('**', 'a *', 'a-b*', non-literal, expression) stay refused with NotModelled.IndexedLike.
+        Assert.Equal([1], ReadIds(db, "SELECT ID FROM A WHERE K NOT LIKE 'b*'", ResultKind.Snapshot));
+        AssertBindNotModelled(db, "SELECT ID FROM A WHERE K NOT LIKE 'a**'", "NotModelled.IndexedLike");
+        AssertBindNotModelled(db, "SELECT ID FROM A WHERE K NOT LIKE 'a *'", "NotModelled.IndexedLike");
         AssertBindNotModelled(db, "SELECT ID FROM A WHERE K LIKE P", "NotModelled.IndexedLike");
         AssertBindNotModelled(db, "SELECT ID FROM A WHERE K LIKE 'a' & '*'", "NotModelled.IndexedLike");
         AssertBindNotModelled(db, "SELECT ID FROM A WHERE K LIKE 'a**'", "NotModelled.IndexedLike");

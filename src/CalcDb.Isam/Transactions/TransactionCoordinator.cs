@@ -5509,7 +5509,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             return stmtOutcome;
         }
         // Every refusal and read-only plan is decided before the level is touched: a refused Rollback changes nothing (BUG-REV-017).
-        if (PlanRolledBackAutoNumbers(top, out RolledBackAutoNumbers? write) is { } refused)
+        if (PlanRolledBackAutoNumbers(top, out RolledBackAutoNumbers? write, out PageCache? alreadyPersistedGlobalMapFile) is { } refused)
         {
             return refused;
         }
@@ -5989,6 +5989,13 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         {
             return WriteRolledBackAutoNumbers(words, top.Changes.Count);
         }
+        if (alreadyPersistedGlobalMapFile is { } gmFile)
+        {
+            // evidence/r-q27-autonumber-txn/rs-addnew-txn-rb-newpage: when AddNew eagerly persisted TDEF+0x14 (+1 on
+            // page 0) before Update allocated a new global-map page and Rollback discarded it, Close still performs
+            // the +1 global-map Close commit (+2 total).
+            _allocatedGlobalMap.Add(gmFile);
+        }
         if (propertyTxnRollbackPlans is { Count: > 0 })
         {
             foreach ((PageCache propCache, ExplicitFrame.PropertyTxnRollbackPlan propPlan) in propertyTxnRollbackPlans)
@@ -6354,9 +6361,10 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
     /// write nothing, keeping the in-memory counter consumed.</item>
     /// </list>
     /// </summary>
-    private ResolutionOutcome? PlanRolledBackAutoNumbers(ExplicitFrame top, out RolledBackAutoNumbers? write)
+    private ResolutionOutcome? PlanRolledBackAutoNumbers(ExplicitFrame top, out RolledBackAutoNumbers? write, out PageCache? alreadyPersistedGlobalMapFile)
     {
         write = null;
+        alreadyPersistedGlobalMapFile = null;
         if (top.ConsumedAutoNumbers is not { Count: > 0 } marks)
         {
             return null;
@@ -6417,6 +6425,16 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             }
             if (!mark.IsLostAgainst(stored))
             {
+                if (top.Level == 1
+                    && AccdbHeader(cache) is true
+                    && mark.Increment == 1
+                    && !mark.Reseed
+                    && mark.Unrecorded is null
+                    && TookGlobalMapPage(top, cache)
+                    && HasCommitCounterHeader(cache))
+                {
+                    alreadyPersistedGlobalMapFile = cache;
+                }
                 continue;
             }
             bool isAccdb = AccdbHeader(cache) is true;
