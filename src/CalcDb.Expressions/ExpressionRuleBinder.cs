@@ -91,6 +91,7 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
     public IFieldDefault? BindDefault(TableDefinition table, ColumnDescriptor column, string text, out string? notAdmitted)
     {
         string trimmed = text.TrimEnd('\0');
+        bool isHostClock = false;
         using (ExpressionSyntax syntax = ExpressionSyntax.Parse(trimmed))
         {
             if (FindHostClockFunction(syntax.Root) is { } hostFn)
@@ -102,22 +103,26 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
                         : $"NotModelled.DefaultHostFunction: paren-less host-clock function {hostFn.Name} in DefaultValue on column '{column.Name}'";
                     return null;
                 }
-                // evidence/r-q95-ready-gate/calcvba-shared-values-format-coercion-and-errors-accdb (bf094a5daa.a1 calls 153..277):
-                // paren-full Date()/Now()/Time() are also recorded on SHORT (Integer), DOUBLE, and CURRENCY columns
-                // alongside DateTime/Text/Memo/Long (unrecorded column types such as Byte/Single/ExtendedDateTime stay refused).
+                isHostClock = true;
+                // evidence/r-q95-ready-gate/calcvba-shared-values-format-coercion-and-errors-accdb (bf094a5daa.a1 calls 153..277) &
+                // evidence/r-q99-ready-gate/expr-clock-default-and-find-accdb (c68b9d07f5.a1 calls 18..317, 371..570):
+                // paren-full Date()/Now()/Time()/Timer() are recorded on DateTime, Text, Memo, Long, Integer, Double,
+                // Currency, Byte, Boolean (YesNo), Single, Numeric (Decimal), and BigInt; unrecorded column types
+                // (ExtendedDateTime, Guid, Binary, Ole, Complex) stay refused by name.
                 if (column.TypeCode is not (NativeTypes.DateTime or NativeTypes.Text or NativeTypes.Memo or NativeTypes.Long
-                    or NativeTypes.Integer or NativeTypes.Double or NativeTypes.Currency))
+                    or NativeTypes.Integer or NativeTypes.Double or NativeTypes.Currency
+                    or NativeTypes.Byte or NativeTypes.Boolean or NativeTypes.Single or NativeTypes.Numeric or NativeTypes.BigInt))
                 {
                     notAdmitted = column.TypeCode == NativeTypes.ExtendedDateTime
                         ? $"NotModelled.ExtendedDateTimeClockDefault: host-clock function {hostFn.Name}() in DefaultValue on DATETIME2 column '{column.Name}'"
-                        : $"NotModelled.Function: host-clock function {hostFn.Name}() in DefaultValue on non-DateTime/Text/Long/Integer/Double/Currency column '{column.Name}'";
+                        : $"NotModelled.Function: host-clock function {hostFn.Name}() in DefaultValue on unrecorded column type 0x{column.TypeCode:X2} '{column.Name}'";
                     return null;
                 }
             }
         }
         BoundExpression? bound = BoundExpression.Compile(trimmed, new NoFields(), _default, out ExpressionFailure? failure);
         notAdmitted = failure?.ToString();
-        return bound is null ? null : new Default(bound, column.TypeCode, _default.Lcid);
+        return bound is null ? null : new Default(bound, column, _default.Lcid, isHostClock);
     }
 
     private static (string Name, bool Parenless)? FindHostClockFunction(SyntaxNode? node)
@@ -132,7 +137,8 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
             && node.Text is { } name
             && (string.Equals(name, "Date", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(name, "Now", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(name, "Time", StringComparison.OrdinalIgnoreCase)))
+                || string.Equals(name, "Time", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(name, "Timer", StringComparison.OrdinalIgnoreCase)))
         {
             best = (name, node.Kind == SyntaxKind.Name);
             if (best.Value.Parenless)
@@ -210,8 +216,14 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
             notAdmitted = "NotModelled.FieldRuleForm: a field rule that does not name its field alone, read as a complete expression";
             return null;
         }
+        bool isTimerZeroFieldRule = false;
+        if (bound.Fields.Count == 0)
+        {
+            using ExpressionSyntax ruleSyntax = ExpressionSyntax.Parse(bindSource);
+            isTimerZeroFieldRule = IsTimerZeroFieldComparison(ruleSyntax.Root);
+        }
         notAdmitted = null;
-        return new Rule(bound, bareTextLiteral: bareTextLiteral, zeroFieldFieldRule: bound.Fields.Count == 0);
+        return new Rule(bound, bareTextLiteral: bareTextLiteral, zeroFieldFieldRule: bound.Fields.Count == 0, isTimerZeroFieldRule: isTimerZeroFieldRule);
     }
 
     public IMutationRule? BindTableRule(TableDefinition table, string text, out string? notAdmitted) =>
@@ -443,7 +455,88 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
         public void Dispose() => _bound.Dispose();
     }
 
-    private sealed class Default(BoundExpression bound, byte columnType, uint lcid) : IFieldDefault
+    private static bool IsTimerZeroFieldComparison(SyntaxNode? node)
+    {
+        if (node is not { Kind: SyntaxKind.Binary, Operation: >= ScalarOperation.Equal and <= ScalarOperation.GreaterOrEqual })
+        {
+            return false;
+        }
+        return (IsZeroArgTimerCall(node.Left) && IsNumericLiteralExpr(node.Right))
+            || (IsZeroArgTimerCall(node.Right) && IsNumericLiteralExpr(node.Left));
+    }
+
+    private static bool IsZeroArgTimerCall(SyntaxNode? node) =>
+        node is { Kind: SyntaxKind.Call, Bracketed: false, Items.Count: 0 }
+        && string.Equals(node.Text, "Timer", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsNumericLiteralExpr(SyntaxNode? node) => node switch
+    {
+        { Kind: SyntaxKind.Literal, Literal: LiteralKind.Number } => true,
+        { Kind: SyntaxKind.Unary, Operation: ScalarOperation.Negate } => IsNumericLiteralExpr(node.Left),
+        _ => false,
+    };
+
+    /// <summary>
+    /// Validates ACE 16's recorded numeric bounds for host-clock <c>DefaultValue</c> expressions on <c>Byte</c>
+    /// (<c>0..255</c> admitted, outside overflows ACE 6) and <c>YesNo</c> (<c>0..255</c> admitted, outside signed
+    /// <c>Int16</c> <c>-32768..32767</c> overflows ACE 6, unprobed <c>[-32768, -1]</c> and <c>(255, 32767]</c> refused
+    /// as <c>NotModelled.YesNoClockDefaultRange</c>) per
+    /// <c>evidence/r-q99-ready-gate/expr-clock-default-and-find-accdb</c> (<c>c68b9d07f5.a1</c> calls 66..77, 102..125,
+    /// 138..149, 174..185, 198..209, 234..245, 294..305).
+    /// </summary>
+    public static bool CheckClockDefaultRange(ColumnDescriptor column, in NativeVariant evaluated, out int aceError, out string? message)
+    {
+        aceError = 0;
+        message = null;
+        if (evaluated.Vt == (ushort)VarType.Null || column.TypeCode is not (NativeTypes.Byte or NativeTypes.Boolean))
+        {
+            return true;
+        }
+        double? numeric = (VarType)evaluated.Vt switch
+        {
+            VarType.R4 => BitConverter.UInt32BitsToSingle((uint)evaluated.Int64),
+            VarType.R8 or VarType.Date => evaluated.Double,
+            VarType.UI1 => (byte)evaluated.Int64,
+            VarType.I2 or VarType.Bool => (short)evaluated.Int64,
+            VarType.I4 => (int)evaluated.Int64,
+            VarType.I8 => evaluated.Int64,
+            VarType.Currency => evaluated.Int64 / 10000.0,
+            VarType.Decimal when OwnedVariant.TryReadDecimal(evaluated, out DecimalValue dv, out _) => (double)dv.ToDecimal(),
+            _ => null,
+        };
+        if (numeric is not { } value)
+        {
+            return true;
+        }
+        double rounded = Math.Round(value, MidpointRounding.ToEven);
+        if (column.TypeCode == NativeTypes.Byte)
+        {
+            if (double.IsNaN(rounded) || rounded < byte.MinValue || rounded > byte.MaxValue)
+            {
+                aceError = AceError.Overflow;
+                message = "Overflow";
+                return false;
+            }
+            return true;
+        }
+        if (double.IsNaN(rounded) || rounded < short.MinValue || rounded > short.MaxValue)
+        {
+            aceError = AceError.Overflow;
+            message = "Overflow";
+            return false;
+        }
+        if (rounded < 0 || rounded > byte.MaxValue)
+        {
+            // c68b9d07f5.a1 proves YesNo clock defaults in [0, 86.4] succeed and >= 40000 overflow 6;
+            // the intermediate bands [-32768, -1] and (255, 32767] have no deciding record.
+            aceError = 0;
+            message = $"NotModelled.YesNoClockDefaultRange: YesNo clock default value {rounded} is in an unprobed range";
+            return false;
+        }
+        return true;
+    }
+
+    private sealed class Default(BoundExpression bound, ColumnDescriptor column, uint lcid, bool isHostClock) : IFieldDefault
     {
         private OwnedVariant? _formattedBstr;
 
@@ -456,9 +549,35 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
                 return false;
             }
             NativeVariant evaluated = bound.Value;
-            // Format non-string defaults (Date(), Now(), Time(), Rnd(), booleans) using the session LCID into BSTR
+            if (isHostClock && !CheckClockDefaultRange(column, evaluated, out int rangeErr, out string? rangeMsg))
+            {
+                value = default;
+                failure = rangeErr != 0
+                    ? ExpressionFailure.Ace(ExpressionPhase.Evaluate, rangeErr, rangeMsg!).ToString()
+                    : rangeMsg;
+                return false;
+            }
+            // evidence/r-q99-ready-gate/expr-clock-default-and-find-accdb (c68b9d07f5.a1 calls 18..53, 391..398, 441..448, 481..488, 531..538):
+            // host-clock defaults (=Timer(), =Date(), =Now(), =Time()) on DECIMAL(p, s) round to the column's scale.
+            if (isHostClock
+                && column.TypeCode == NativeTypes.Numeric
+                && column.NumericPrecision is > 0 and <= 28
+                && column.NumericScale <= column.NumericPrecision
+                && evaluated.Vt != (ushort)VarType.Null)
+            {
+                NativeVariant src = evaluated;
+                if (OwnedVariant.TryChangeScalar(&src, VarType.Decimal, lcid, out NativeVariant decVar, out _)
+                    && OwnedVariant.TryReadDecimal(decVar, out DecimalValue dv, out _))
+                {
+                    decimal rounded = Math.Round(dv.ToDecimal(), column.NumericScale, MidpointRounding.ToEven);
+                    value = OwnedVariant.DecimalCell(DecimalValue.FromDecimal(rounded));
+                    failure = null;
+                    return true;
+                }
+            }
+            // Format non-string defaults (Date(), Now(), Time(), Timer(), Rnd(), booleans) using the session LCID into BSTR
             // when the column is Text or Memo (r-q65/percent-position-small-and-outer-rollback-accdb MDef).
-            if (columnType is NativeTypes.Text or NativeTypes.Memo
+            if (column.TypeCode is NativeTypes.Text or NativeTypes.Memo
                 && evaluated.Vt is not ((ushort)VarType.Null or (ushort)VarType.Bstr))
             {
                 if (evaluated.Vt == (ushort)VarType.Bool)
@@ -501,7 +620,7 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
         }
     }
 
-    private sealed class Rule(BoundExpression bound, bool bareTextLiteral = false, bool zeroFieldFieldRule = false) : IMutationRule
+    private sealed class Rule(BoundExpression bound, bool bareTextLiteral = false, bool zeroFieldFieldRule = false, bool isTimerZeroFieldRule = false) : IMutationRule
     {
         private readonly CandidateSource _row = new();
 
@@ -523,7 +642,7 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
                     : new RuleResult(RuleVerdict.Failed);
             }
             NativeVariant v = bound.Value;
-            if (zeroFieldFieldRule)
+            if (zeroFieldFieldRule && !isTimerZeroFieldRule)
             {
                 // evidence/r-q95-ready-gate/calcvba-shared-values-format-coercion-and-errors-accdb (bf094a5daa.a1 calls 140..152 TIifVr):
                 // a 0-field field ValidationRule evaluating to VT_NULL (e.g. "IIf(False, 1)") admits the row.
@@ -535,6 +654,8 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
                 // ("1 < 2", "Len('a') = 1") has no deciding record for whether it reads as a predicate or an equality against the field.
                 return new RuleResult(RuleVerdict.NotModelled, "NotModelled.FieldRuleForm: a complete field rule that names no field and succeeds evaluation is not recorded");
             }
+            // evidence/r-q99-ready-gate/expr-clock-default-and-find-accdb (c68b9d07f5.a1 calls 318..343, 571..583):
+            // 0-field Timer() field ValidationRules ("Timer() >= 0" admits, "Timer() < 0" rejects with 3316).
             return (VarType)v.Vt switch
             {
                 VarType.Null => new RuleResult(RuleVerdict.Admit),

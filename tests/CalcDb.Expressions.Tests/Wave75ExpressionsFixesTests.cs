@@ -424,11 +424,22 @@ public sealed unsafe class Wave75ExpressionsFixesTests
         Assert.NotNull(intDef);
         Assert.Null(intNotAdmitted);
 
+        // evidence/r-q99-ready-gate/expr-clock-default-and-find-accdb (c68b9d07f5.a1 calls 198..209):
+        // Now() binds on Byte and overflows 6 on Sample; unrecorded Binary stays NotModelled.Function.
         ColumnDescriptor byteCol = intCol with { Name = "B", TypeCode = NativeTypes.Byte, Length = 1 };
-        using IFieldDefault? byteDef = binder.BindDefault(table, byteCol, "Now()", out string? byteNotAdmitted);
-        Assert.Null(byteDef);
-        Assert.NotNull(byteNotAdmitted);
-        Assert.StartsWith("NotModelled.Function:", byteNotAdmitted, StringComparison.Ordinal);
+        using (IFieldDefault? byteDef = binder.BindDefault(table, byteCol, "Now()", out string? byteNotAdmitted))
+        {
+            Assert.NotNull(byteDef);
+            Assert.Null(byteNotAdmitted);
+            Assert.False(byteDef!.Sample(out _, out string? sampleFail));
+            Assert.Contains("Overflow", sampleFail, StringComparison.Ordinal);
+        }
+
+        ColumnDescriptor binCol = intCol with { Name = "Bin", TypeCode = NativeTypes.Binary, Length = 8 };
+        using IFieldDefault? binDef = binder.BindDefault(table, binCol, "Now()", out string? binNotAdmitted);
+        Assert.Null(binDef);
+        Assert.NotNull(binNotAdmitted);
+        Assert.StartsWith("NotModelled.Function:", binNotAdmitted, StringComparison.Ordinal);
     }
 
     // -------------------------------------------------------------------------

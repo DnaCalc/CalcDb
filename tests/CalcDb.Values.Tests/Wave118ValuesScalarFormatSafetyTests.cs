@@ -253,14 +253,25 @@ public sealed unsafe class Wave118ValuesScalarFormatSafetyTests
             Assert.Equal(expected, res.Value.Double);
         }
 
-        // Unrecorded U+000D (\r) encountered before numeric prefix terminates refuses as NotModelledCase.ValForm.
-        foreach (string crCase in new[] { "\r42", " \r42", "1\r2", "1.\r2", "1e\r2", "1e2\r3", "42\r\n" })
+        // evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb (fdba6a3bc4.a1 call 184):
+        // U+000D (\r) is stripped like space, tab, and LF (Val('12' & Chr(13) & '34') = 1234.0).
+        (string Input, double Expected)[] crCases =
+        [
+            ("\r42", 42.0),
+            (" \r42", 42.0),
+            ("1\r2", 12.0),
+            ("1.\r2", 1.2),
+            ("1e\r2", 100.0),
+            ("1e2\r3", 1e23),
+            ("42\r\n", 42.0),
+        ];
+        foreach ((string crCase, double expected) in crCases)
         {
             using OwnedVariant v = OwnedVariant.FromText(crCase);
             ScalarOutcome res = ScalarKernel.Apply(desc, *v.Pointer, EnUsCtx);
-            Assert.False(res.Succeeded);
-            Assert.Equal(ScalarFailureKind.NotModelled, res.Failure.Kind);
-            Assert.Equal(NotModelledCase.ValForm, res.Failure.Case);
+            Assert.True(res.Succeeded, $"Val CR case failed: {res.Failure}");
+            Assert.Equal((ushort)VarType.R8, res.Value.Vt);
+            Assert.Equal(expected, res.Value.Double);
         }
 
         // A pure numeric prefix exceeding 256 digits still refuses as NotModelledCase.ValForm.

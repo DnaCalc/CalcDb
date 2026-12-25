@@ -580,7 +580,9 @@ public sealed unsafe partial class BoundExpression
             {
                 if (dollar)
                 {
-                    result = ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.NullArgument, site, ScalarOperation.Mid));
+                    // evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb (fdba6a3bc4.a1 call 28):
+                    // String$(2, Null) fails 94 (Invalid use of Null).
+                    result = ScalarOutcome.Fail(ScalarFailure.Ace(AceError.InvalidUseOfNull, site, ScalarOperation.Mid));
                     return true;
                 }
                 result = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Null });
@@ -673,7 +675,11 @@ public sealed unsafe partial class BoundExpression
             int tag = (VarType)slot.Value.Vt switch
             {
                 VarType.Null => 1,
-                VarType.Bool => 11,
+                // evidence/r-q99-ready-gate/expr-clock-default-and-find-accdb (c68b9d07f5.a1 calls 378, 418, 518, 558):
+                // stored Byte field reports 3 (Long), stored YesNo (BooleanTag=false) reports 2 (Integer), slot/host VT_BOOL reports 11;
+                // unprobed slot/parameter VT_UI1 stays NotModelled.VarTypeTag.
+                VarType.UI1 when slot.StoredFieldTag => 3,
+                VarType.Bool => slot.BooleanTag ? 11 : 2,
                 VarType.I2 => slot.BooleanTag ? 11 : 2,
                 VarType.I4 => 3,
                 VarType.I8 => 20,
@@ -725,7 +731,7 @@ public sealed unsafe partial class BoundExpression
                 // evidence/r-access-host/generated-module (access-smoke-generated-module.a1.json call 24): TypeName(VT_EMPTY) = "Empty".
                 VarType.Empty => "Empty",
                 VarType.Null => "Null",
-                VarType.Bool => "Boolean",
+                VarType.Bool => slot.BooleanTag ? "Boolean" : default,
                 VarType.I2 => slot.BooleanTag ? "Boolean" : "Integer",
                 VarType.I4 => "Long",
                 VarType.I8 => "LongLong",
@@ -806,8 +812,8 @@ public sealed unsafe partial class BoundExpression
 
     /// <summary>
     /// Trim/LTrim/RTrim and their $ forms (r-expr-1b/str-trim-space-string, r-expr-1b/null-propagation-functions,
-    /// r-def-expr-sql/str-stored-case-trim-reverse): strips ONLY U+0020 and U+3000 (not tab, CR, LF, NBSP, or NUL);
-    /// Null yields Null for non-$ forms and NotModelled.NullArgument for $ forms.
+    /// r-def-expr-sql/str-stored-case-trim-reverse, evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb):
+    /// strips ONLY U+0020 and U+3000 (not tab, CR, LF, NBSP, or NUL); Null yields Null for non-$ forms and 3464 for $ forms.
     /// </summary>
     private ScalarOutcome Trim(ref int sp, Instruction ins, bool left, bool right, bool dollar)
     {
@@ -824,11 +830,10 @@ public sealed unsafe partial class BoundExpression
                 {
                     return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Null });
                 }
-                // r-q47-bigint-expr-edges/meta-dollar-str-dao-ado-accdb: LTrim$(Null) and RTrim$(Null) fail 3464;
-                // Trim$(Null) has no retained record and stays NotModelledCase.NullArgument.
-                return left && right
-                    ? ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.NullArgument, site, ScalarOperation.Mid))
-                    : ScalarOutcome.Fail(ScalarFailure.Ace(AceError.TypeMismatch, site, ScalarOperation.Mid));
+                // r-q47-bigint-expr-edges/meta-dollar-str-dao-ado-accdb &
+                // evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb (fdba6a3bc4.a1 calls 9..11, 101-102):
+                // Trim$(Null), LTrim$(Null), and RTrim$(Null) all fail 3464.
+                return ScalarOutcome.Fail(ScalarFailure.Ace(AceError.TypeMismatch, site, ScalarOperation.Mid));
             }
             if (v.Vt != (ushort)VarType.Bstr)
             {
@@ -865,9 +870,9 @@ public sealed unsafe partial class BoundExpression
     }
 
     /// <summary>
-    /// ChrW(n) and ChrW$(n) (r-expr-1b/str-chr-asc-range, r-expr-1b/null-propagation-functions, r-q-wire/feff-accdb-chrw-expr):
-    /// Null fails 3464 for ChrW (named NullArgument for unrecorded ChrW$); converts via CLng; -32768..65535 emits one UTF-16
-    /// code unit (char)(ushort)n; outside fails 5.
+    /// ChrW(n) and ChrW$(n) (r-expr-1b/str-chr-asc-range, r-expr-1b/null-propagation-functions, r-q-wire/feff-accdb-chrw-expr,
+    /// evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb):
+    /// Null fails 3464 for both ChrW and ChrW$; converts via CLng; -32768..65535 emits one UTF-16 code unit (char)(ushort)n; outside fails 5.
     /// </summary>
     private ScalarOutcome ChrW(ref int sp, Instruction ins, bool dollar)
     {
@@ -879,9 +884,10 @@ public sealed unsafe partial class BoundExpression
             NativeVariant v = _stack[first].Value;
             if (v.Vt == (ushort)VarType.Null)
             {
-                return dollar
-                    ? ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.NullArgument, site, ScalarOperation.Chr))
-                    : ScalarOutcome.Fail(ScalarFailure.Ace(AceError.TypeMismatch, site, ScalarOperation.Chr));
+                // r-expr-1b/null-propagation-functions &
+                // evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb (fdba6a3bc4.a1 call 25):
+                // both ChrW(Null) and ChrW$(Null) fail 3464.
+                return ScalarOutcome.Fail(ScalarFailure.Ace(AceError.TypeMismatch, site, ScalarOperation.Chr));
             }
             ScalarOutcome conv = ScalarKernel.Apply(_descriptors[d], v, _active);
             if (!conv.Succeeded)
@@ -1163,9 +1169,9 @@ public sealed unsafe partial class BoundExpression
     }
 
     /// <summary>
-    /// Left$, Right$, Mid$, UCase$ (r-expr-1/inv-string-functions, r-expr-1b/info-result-vartype-text-date):
-    /// Left$(Null, n) fails 3464; Null first argument of Right$/Mid$/UCase$ is unrecorded (NotModelledCase.NullArgument);
-    /// non-Null delegates to the corresponding ScalarKernel operation.
+    /// Left$, Right$, Mid$, UCase$ (r-expr-1/inv-string-functions, r-expr-1b/info-result-vartype-text-date,
+    /// evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb):
+    /// Null first argument fails 3464 for all four; non-Null delegates to ScalarKernel (with Mid$ Null 2nd arg staying NullArgument).
     /// </summary>
     private ScalarOutcome DollarWrapper(ref int sp, Instruction ins)
     {
@@ -1176,11 +1182,16 @@ public sealed unsafe partial class BoundExpression
             NativeVariant a = _stack[first].Value;
             if (a.Vt == (ushort)VarType.Null)
             {
-                // r-expr-1/inv-string-functions (Left$), r-q47-bigint-expr-edges/meta-dollar-str-dao-ado-accdb (Left$, Right$, Mid$):
-                // Null first argument fails 3464; UCase$(Null) has no retained record and stays NotModelledCase.NullArgument.
-                return ins.Function is ExprFunction.LeftDollar or ExprFunction.RightDollar or ExprFunction.MidDollar
-                    ? ScalarOutcome.Fail(ScalarFailure.Ace(AceError.TypeMismatch, _descriptors[d].Site, _descriptors[d].Operation))
-                    : ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.NullArgument, _descriptors[d].Site, _descriptors[d].Operation));
+                // r-expr-1/inv-string-functions, r-q47-bigint-expr-edges/meta-dollar-str-dao-ado-accdb, &
+                // evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb (fdba6a3bc4.a1 calls 12..15, 105-106):
+                // Left$, Right$, Mid$, and UCase$ on Null first argument all fail 3464.
+                return ScalarOutcome.Fail(ScalarFailure.Ace(AceError.TypeMismatch, _descriptors[d].Site, _descriptors[d].Operation));
+            }
+            if (ins.Function == ExprFunction.MidDollar && _stack[first + 1].Value.Vt == (ushort)VarType.Null)
+            {
+                // Mid$('abc', Null[, 1]) has no retained record (fdba6a3bc4.a1 probed Mid$(Null, 1, 1) and non-$ Mid);
+                // keep non-Null 1st arg + Null start on Mid$ refused as NotModelledCase.NullArgument.
+                return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.NullArgument, _descriptors[d].Site, ScalarOperation.Mid));
             }
             return n switch
             {
@@ -1196,10 +1207,10 @@ public sealed unsafe partial class BoundExpression
     }
 
     /// <summary>
-    /// LCase(s) and LCase$(s) (r-expr-1b/null-propagation-functions, r-expr-1b/str-case-folding):
+    /// LCase(s) and LCase$(s) (r-expr-1b/null-propagation-functions, r-expr-1b/str-case-folding,
+    /// evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb):
     /// ASCII lowers A..Z; non-ASCII uses Windows LCMapStringW (matching ScalarKernel.UpperCase, refusing as
-    /// NotModelledCase.NonAsciiCase when the platform library is absent); Null yields Null for LCase and
-    /// NotModelledCase.NullArgument for LCase$.
+    /// NotModelledCase.NonAsciiCase when the platform library is absent); Null yields Null for LCase and fails 3464 for LCase$.
     /// </summary>
     private ScalarOutcome LowerCase(ref int sp, Instruction ins, bool dollar)
     {
@@ -1212,8 +1223,10 @@ public sealed unsafe partial class BoundExpression
             NativeVariant v = _stack[first].Value;
             if (v.Vt == (ushort)VarType.Null)
             {
+                // evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb (fdba6a3bc4.a1 call 16):
+                // LCase$(Null) fails 3464.
                 return dollar
-                    ? ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.NullArgument, site, ScalarOperation.UCase))
+                    ? ScalarOutcome.Fail(ScalarFailure.Ace(AceError.TypeMismatch, site, ScalarOperation.UCase))
                     : ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Null });
             }
             if (v.Vt != (ushort)VarType.Bstr)
@@ -1284,9 +1297,10 @@ public sealed unsafe partial class BoundExpression
     }
 
     /// <summary>
-    /// LeftB(s, n) and RightB(s, n) (r-def-expr-sql/expr-bytes-instrb-rightb, r-q4-values/left-bounds, r-q4-values/bounds-2):
-    /// Null text gives Null; Null count is NotModelledCase.NullArgument; count converts as Long (accepting up to int.MaxValue;
-    /// &lt; 0 fails 5); slices raw BSTR bytes (preserving odd byte lengths inside expressions).
+    /// LeftB(s, n) and RightB(s, n) (r-def-expr-sql/expr-bytes-instrb-rightb, r-q4-values/left-bounds, r-q4-values/bounds-2,
+    /// evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb):
+    /// Null text with non-Null count gives Null; non-Null text with Null count fails 3464 (Null+Null stays NullArgument);
+    /// count converts as Long (accepting up to int.MaxValue; &lt; 0 fails 5); slices raw BSTR bytes.
     /// </summary>
     private ScalarOutcome EdgeBytes(ref int sp, Instruction ins, bool fromRight)
     {
@@ -1300,7 +1314,11 @@ public sealed unsafe partial class BoundExpression
             NativeVariant nVal = _stack[first + 1].Value;
             if (nVal.Vt == (ushort)VarType.Null)
             {
-                return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.NullArgument, site, ScalarOperation.Left));
+                // evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb (fdba6a3bc4.a1 calls 32-33):
+                // LeftB('abc', Null) and RightB('abc', Null) fail 3464; unprobed LeftB/RightB(Null, Null) stay NullArgument.
+                return sVal.Vt == (ushort)VarType.Null
+                    ? ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.NullArgument, site, ScalarOperation.Left))
+                    : ScalarOutcome.Fail(ScalarFailure.Ace(AceError.TypeMismatch, site, ScalarOperation.Left));
             }
             if (sVal.Vt == (ushort)VarType.Null)
             {
@@ -1338,9 +1356,10 @@ public sealed unsafe partial class BoundExpression
     }
 
     /// <summary>
-    /// MidB(s, start[, length]) (r-def-expr-sql/expr-bytes-instrb-rightb, r-q4-values/bounds-2):
-    /// Null text gives Null; Null start/length is NotModelledCase.NullArgument; start &lt; 1 or length &lt; 0 fails 5;
-    /// accepts up to int.MaxValue; slices raw BSTR bytes (preserving odd byte lengths inside expressions).
+    /// MidB(s, start[, length]) (r-def-expr-sql/expr-bytes-instrb-rightb, r-q4-values/bounds-2,
+    /// evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb):
+    /// Null text with non-Null args gives Null; 3-arg non-Null text with Null start fails 3464; non-Null text/start with
+    /// Null length fails 94; unprobed Null combinations stay NullArgument; start &lt; 1 or length &lt; 0 fails 5.
     /// </summary>
     private ScalarOutcome MidBytes(ref int sp, Instruction ins)
     {
@@ -1352,9 +1371,23 @@ public sealed unsafe partial class BoundExpression
         {
             NativeVariant sVal = _stack[first].Value;
             NativeVariant startVal = _stack[first + 1].Value;
-            if (startVal.Vt == (ushort)VarType.Null || (n == 3 && _stack[first + 2].Value.Vt == (ushort)VarType.Null))
+            if (startVal.Vt == (ushort)VarType.Null)
             {
+                // evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb (fdba6a3bc4.a1 call 35):
+                // MidB('abc', Null, 1) fails 3464; unprobed MidB(Null, Null, ...) and MidB(..., Null, Null) stay NullArgument.
+                if (sVal.Vt != (ushort)VarType.Null && n == 3 && _stack[first + 2].Value.Vt != (ushort)VarType.Null)
+                {
+                    return ScalarOutcome.Fail(ScalarFailure.Ace(AceError.TypeMismatch, site, ScalarOperation.Mid));
+                }
                 return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.NullArgument, site, ScalarOperation.Mid));
+            }
+            if (n == 3 && _stack[first + 2].Value.Vt == (ushort)VarType.Null)
+            {
+                // evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb (fdba6a3bc4.a1 call 34):
+                // MidB('abc', 1, Null) fails 94 (Invalid use of Null); unprobed MidB(Null, 1, Null) stays NullArgument.
+                return sVal.Vt == (ushort)VarType.Null
+                    ? ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.NullArgument, site, ScalarOperation.Mid))
+                    : ScalarOutcome.Fail(ScalarFailure.Ace(AceError.InvalidUseOfNull, site, ScalarOperation.Mid));
             }
             if (sVal.Vt == (ushort)VarType.Null)
             {
@@ -1439,7 +1472,15 @@ public sealed unsafe partial class BoundExpression
                 NativeVariant stVal = _stack[first].Value;
                 if (stVal.Vt == (ushort)VarType.Null)
                 {
-                    return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.NullArgument, site, ScalarOperation.Mid));
+                    // evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb (fdba6a3bc4.a1 call 38):
+                    // InStrB(Null, 'a', 'a') fails 94 (Invalid use of Null); unprobed Null+Null combinations stay NullArgument.
+                    if (_stack[first + 1].Value.Vt == (ushort)VarType.Null
+                        || _stack[first + 2].Value.Vt == (ushort)VarType.Null
+                        || (n == 4 && _stack[first + 3].Value.Vt == (ushort)VarType.Null))
+                    {
+                        return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.NullArgument, site, ScalarOperation.Mid));
+                    }
+                    return ScalarOutcome.Fail(ScalarFailure.Ace(AceError.InvalidUseOfNull, site, ScalarOperation.Mid));
                 }
                 ScalarOutcome st = ScalarKernel.Apply(_descriptors[d], stVal, _active);
                 if (!st.Succeeded)
@@ -1459,7 +1500,13 @@ public sealed unsafe partial class BoundExpression
                 NativeVariant cmVal = _stack[first + 3].Value;
                 if (cmVal.Vt == (ushort)VarType.Null)
                 {
-                    return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.NullArgument, site, ScalarOperation.Mid));
+                    // evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb (fdba6a3bc4.a1 call 39):
+                    // InStrB(1, 'a', 'a', Null) fails 3464 (Data type mismatch); unprobed Null string1/string2 stays NullArgument.
+                    if (_stack[s1Slot].Value.Vt == (ushort)VarType.Null || _stack[s2Slot].Value.Vt == (ushort)VarType.Null)
+                    {
+                        return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.NullArgument, site, ScalarOperation.Mid));
+                    }
+                    return ScalarOutcome.Fail(ScalarFailure.Ace(AceError.TypeMismatch, site, ScalarOperation.Mid));
                 }
                 ScalarOutcome cm = ScalarKernel.Apply(_descriptors[d + 3], cmVal, _active);
                 if (!cm.Succeeded)
@@ -1523,8 +1570,9 @@ public sealed unsafe partial class BoundExpression
     }
 
     /// <summary>
-    /// Hex/Hex$/Oct/Oct$ (r-expr-1b/str-hex-oct-forms, r-expr-1b/null-propagation-functions):
-    /// Null yields Null for non-$ (named for $); VT_UI1 formats as 8-bit, VT_I2/VT_BOOL as 16-bit unsigned,
+    /// Hex/Hex$/Oct/Oct$ (r-expr-1b/str-hex-oct-forms, r-expr-1b/null-propagation-functions,
+    /// evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb):
+    /// Null yields Null for non-$ and fails 94 for $; VT_UI1 formats as 8-bit, VT_I2/VT_BOOL as 16-bit unsigned,
     /// VT_I4 as 32-bit unsigned; other non-BigInt types convert via CDbl, round half-to-even, and format as
     /// unsigned 64-bit strictly below 2^53; Hex (non-$) &gt;= 2^64 fails ACE 6 (Overflow, r-q96 71c347521d.a1 call 131),
     /// while negative non-integer values, negative VT_I8, Hex$/Oct overflow, and [2^53, 2^64) stay NotModelled.HexOctRange.
@@ -1540,8 +1588,10 @@ public sealed unsafe partial class BoundExpression
             NativeVariant v = _stack[first].Value;
             if (v.Vt == (ushort)VarType.Null)
             {
+                // evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb (fdba6a3bc4.a1 calls 30-31):
+                // Hex$(Null) and Oct$(Null) fail 94 (Invalid use of Null).
                 result = dollar
-                    ? ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.NullArgument, site, ScalarOperation.CStr))
+                    ? ScalarOutcome.Fail(ScalarFailure.Ace(AceError.InvalidUseOfNull, site, ScalarOperation.CStr))
                     : ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Null });
                 return true;
             }
@@ -2096,10 +2146,11 @@ public sealed unsafe partial class BoundExpression
 
     /// <summary>
     /// Extended <c>Val(x)</c> forms beyond <see cref="ScalarKernel"/>'s base decimal parser
-    /// (<c>r-expr-1b/conv-val-forms</c>): leading <c>'+'</c> (call 31), unsigned <c>&amp;H</c>/<c>&amp;O</c> radix forms
-    /// with 16-bit/32-bit signed narrowing (calls 47..75, 135), non-text numeric and Date arguments (calls 87, 91, 123, 131),
-    /// and Double overflow failing 6 (call 119). Unrecorded shapes (e.g. signed radix, trailing <c>&amp;</c> suffix,
-    /// &gt;32-bit radix, non-H/O <c>&amp;</c>, VT_BOOL/I8/DATETIME2/GUID) stay <see cref="NotModelledCase.ValForm"/>.
+    /// (<c>r-expr-1b/conv-val-forms</c>, <c>evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb</c>):
+    /// leading <c>'+'</c>, unsigned <c>&amp;H</c>/<c>&amp;O</c> radix forms with 16-bit/32-bit signed narrowing (and 0.0
+    /// on &gt;32-bit radix, non-H/O <c>&amp;</c>, or <c>-&amp;</c>), non-text numeric, Date, VT_BOOL, and VT_I8 arguments,
+    /// and Double overflow failing 6. Unrecorded shapes (<c>+&amp;</c>, trailing <c>&amp;</c> suffix, over-long leading-zero
+    /// radix, 32-bit octal, VT_UI1/R4/R8/Currency) stay <see cref="NotModelledCase.ValForm"/>.
     /// </summary>
     private ScalarOutcome EvaluateValExtended(in ScalarDescriptor desc, NativeVariant input, bool isExtDt, bool isGuid)
     {
@@ -2110,6 +2161,17 @@ public sealed unsafe partial class BoundExpression
         VarType vt = (VarType)input.Vt;
         if (vt != VarType.Bstr)
         {
+            // evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb (fdba6a3bc4.a1 call 191):
+            // stored YesNo (VT_BOOL) maps True -> -1.0, False -> 0.0; stored BigInt (VT_I8) maps (double)Int64.
+            if (vt == VarType.Bool)
+            {
+                double bv = unchecked((short)input.Int64) != 0 ? -1.0 : 0.0;
+                return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R8, Double = bv });
+            }
+            if (vt == VarType.I8)
+            {
+                return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R8, Double = input.Int64 });
+            }
             // r-expr-1b/conv-val-forms calls 87 (Val(12) VT_I4), 91 (Val(1.5) VT_DECIMAL under en-ZA lcid 7177 -> 1.5),
             // 123 (Val(True) VT_I2 -> -1). Unprobed numeric VTs (UI1, R4, R8, Currency) stay NotModelledCase.ValForm.
             if (vt is VarType.I2 or VarType.I4 or VarType.Decimal)
@@ -2157,18 +2219,14 @@ public sealed unsafe partial class BoundExpression
         //         5 = RadixPrefix (after '&'), 6 = RadixDigits.
         int state = 0;
         bool hex = false;
+        bool radixOverflow = false;
         ulong radixAcc = 0;
         int radixDigits = 0;
         foreach (char ch in source)
         {
-            if (ch is ' ' or '\t' or '\n')
+            if (ch is ' ' or '\t' or '\n' or '\r')
             {
                 continue;
-            }
-            if (ch == '\r')
-            {
-                // Match ScalarKernel.Value: no retained ACE 16 record decides whether Val skips or terminates on U+000D (\r).
-                return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.ValForm, desc.Site, ScalarOperation.Val));
             }
             switch (state)
             {
@@ -2201,7 +2259,9 @@ public sealed unsafe partial class BoundExpression
                 case 5:
                     if (ch is not ('H' or 'h' or 'O' or 'o'))
                     {
-                        return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.ValForm, desc.Site, ScalarOperation.Val));
+                        // evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb (fdba6a3bc4.a1 call 164):
+                        // Val('&X10') = 0.0 (non-H/O character after '&' stops with 0.0).
+                        return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R8, Double = 0.0 });
                     }
                     hex = ch is 'H' or 'h';
                     state = 6;
@@ -2217,10 +2277,13 @@ public sealed unsafe partial class BoundExpression
                             }
                             goto DoneRadix;
                         }
-                        radixAcc = (radixAcc * (ulong)(hex ? 16 : 8)) + (ulong)digit;
-                        if (radixAcc > 0xFFFFFFFFUL)
+                        if (!radixOverflow)
                         {
-                            return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.ValForm, desc.Site, ScalarOperation.Val));
+                            radixAcc = (radixAcc * (ulong)(hex ? 16 : 8)) + (ulong)digit;
+                            if (radixAcc > 0xFFFFFFFFUL)
+                            {
+                                radixOverflow = true;
+                            }
                         }
                         radixDigits++;
                         break;
@@ -2256,6 +2319,12 @@ public sealed unsafe partial class BoundExpression
                     }
                     else if (digits == 0 && ch == '&')
                     {
+                        // evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb (fdba6a3bc4.a1 call 149):
+                        // Val('-&HFF') = 0.0; unprobed '+&...' stays NotModelledCase.ValForm.
+                        if (kept[0] == '-')
+                        {
+                            goto DoneScan;
+                        }
                         return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.ValForm, desc.Site, ScalarOperation.Val));
                     }
                     else
@@ -2337,8 +2406,10 @@ public sealed unsafe partial class BoundExpression
         }
         if (state == 6)
         {
-            if (radixDigits == 0)
+            if (radixDigits == 0 || radixOverflow)
             {
+                // evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb (fdba6a3bc4.a1 calls 139, 154):
+                // Val('&H100000000') = 0.0 and Val('&O40000000000') = 0.0 (>32-bit radix without trailing '&' returns 0.0).
                 return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R8, Double = 0.0 });
             }
             if (radixAcc <= 0xFFFFUL)

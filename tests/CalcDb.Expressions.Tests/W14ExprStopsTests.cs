@@ -150,12 +150,19 @@ public sealed class W14ExprStopsTests
         // Mid('a', Null, 1) fails ACE 3464.
         AssertEvalAce("Mid('a', Null, 1)", 3464);
 
-        // Unrecorded Null argument positions and Null+Null precedence stay refused by name.
-        AssertEvalOpen("Left(Null, Null)", "NotModelled.Scalar.NullArgument");
-        AssertEvalOpen("Right(Null, Null)", "NotModelled.Scalar.NullArgument");
-        AssertEvalOpen("Mid(Null, 1, Null)", "NotModelled.Scalar.NullArgument");
+        // evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb (fdba6a3bc4.a1 calls 18, 20, 23, 44, 45..57):
+        // Left/Right(Null, Null), Mid(Null, Null, 1), and DateSerial(2024, 1, Null) fail 3464;
+        // Mid(Null, 1, Null) short-circuits to VT_NULL; unrecorded Mid('a', Null, Null) stays refused by name.
+        AssertEvalAce("Left(Null, Null)", 3464);
+        AssertEvalAce("Right(Null, Null)", 3464);
+        AssertEvalAce("Mid(Null, Null, 1)", 3464);
+        using (BoundExpression midNullNull = Bind("Mid(Null, 1, Null)"))
+        {
+            Assert.True(midNullNull.Evaluate(EmptyRow.Instance), midNullNull.LastFailure?.ToString());
+            Assert.Equal((ushort)VarType.Null, midNullNull.Value.Vt);
+        }
         AssertEvalOpen("Mid('a', Null, Null)", "NotModelled.Scalar.NullArgument");
-        AssertEvalOpen("DateSerial(2024, 1, Null)", "NotModelled.Scalar.NullArgument");
+        AssertEvalAce("DateSerial(2024, 1, Null)", 3464);
     }
 
     [Fact]
@@ -166,7 +173,8 @@ public sealed class W14ExprStopsTests
         Assert.True(vt.Evaluate(EmptyRow.Instance), vt.LastFailure?.ToString());
         Assert.Equal(8, (int)vt.Value.Int64);
         Assert.Equal("String", EvalText("TypeName(Str$(1))"));
-        AssertEvalOpen("Str$(Null)", "NotModelled.Scalar.NullArgument");
+        // evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb (fdba6a3bc4.a1 call 29): Str$(Null) fails 94.
+        AssertEvalAce("Str$(Null)", 94);
     }
 
     [Fact]

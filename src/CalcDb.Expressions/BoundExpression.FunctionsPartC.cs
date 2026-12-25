@@ -1242,8 +1242,10 @@ public sealed unsafe partial class BoundExpression
             NativeVariant arg = _stack[first].Value;
             if (arg.Vt == (ushort)VarType.Null)
             {
+                // evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb (fdba6a3bc4.a1 calls 29, 45..66, 109-110):
+                // Str(Null) -> VT_NULL (Field.Type 10); Str$(Null) and Str$(B) on Null fail 94 (Invalid use of Null).
                 return dollar
-                    ? ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.NullArgument, _descriptors[d].Site, ScalarOperation.CStr))
+                    ? ScalarOutcome.Fail(ScalarFailure.Ace(AceError.InvalidUseOfNull, _descriptors[d].Site, ScalarOperation.CStr))
                     : ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Null });
             }
             if (arg.Vt == (ushort)VarType.I8)

@@ -85,25 +85,37 @@ public sealed unsafe class Wave120ExprDt2InStrValSafetyTests
             Assert.Equal(AceError.Overflow, valExpr.LastFailure.Number);
         }
 
-        // Unrecorded pre-termination U+000D (\r) refuses consistently through BoundExpression
-        // (never bypassed by ParseValExtendedText fallback after ScalarKernel.Value refuses ValForm).
+        // evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb (fdba6a3bc4.a1 calls 149, 184):
+        // U+000D (\r) is stripped like space/tab/LF (Val('12' & Chr(13) & '34') = 1234.0), and '-&H10' returns 0.0.
+        (string Input, double Expected)[] recordedCases =
+        [
+            ("\r42", 42.0),
+            (" \r42", 42.0),
+            ("1\r2", 12.0),
+            ("1.\r2", 1.2),
+            ("1e\r2", 100.0),
+            ("1e2\r3", 1e23),
+            ("42\r\n", 42.0),
+            ("+42\r\n", 42.0),
+            ("+\r42", 42.0),
+            ("&\rH10", 16.0),
+            ("&H\r10", 16.0),
+            ("&H10\r", 16.0),
+            ("&O10\r", 8.0),
+            ("-&H10", 0.0),
+        ];
+        foreach ((string text, double expected) in recordedCases)
+        {
+            using OwnedVariant v = OwnedVariant.FromText(text);
+            Assert.True(valExpr!.Evaluate(new SingleSlotRow(*v.Pointer)), $"Expected Val success for \"{text.Replace("\r", "\\r").Replace("\n", "\\n")}\": {valExpr.LastFailure}");
+            Assert.Equal((ushort)VarType.R8, valExpr.Value.Vt);
+            Assert.Equal(expected, valExpr.Value.Double);
+        }
+
+        // Unrecorded Val neighbours still refuse consistently as NotModelled.Scalar.ValForm.
         string[] refusedCases =
         [
-            "\r42",
-            " \r42",
-            "1\r2",
-            "1.\r2",
-            "1e\r2",
-            "1e2\r3",
-            "42\r\n",
-            "+42\r\n",
-            "+\r42",
-            "&\rH10",
-            "&H\r10",
-            "&H10\r",
-            "&O10\r",
             "+&H10",
-            "-&H10",
             "&H10&",
             "&H10 &",
             "&H00001",

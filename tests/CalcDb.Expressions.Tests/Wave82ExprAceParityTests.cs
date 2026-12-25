@@ -254,15 +254,29 @@ public sealed unsafe class Wave82ExprAceParityTests
         Assert.False(overflowVal.Evaluate(EmptyRow.Instance));
         Assert.Equal(6, overflowVal.LastFailure!.Number);
 
+        // evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb (fdba6a3bc4.a1 calls 139, 149, 154, 164):
+        // >32-bit hex/octal, '-&HFF', and non-H/O '&X...' return 0.0.
+        foreach (string zeroExpr in new[]
+        {
+            "Val('&H100000000')",
+            "Val('&O40000000000')",
+            "Val('-&HFF')",
+            "Val('&X1')",
+        })
+        {
+            using BoundExpression zero = Bind(zeroExpr);
+            Assert.True(zero.Evaluate(EmptyRow.Instance), zero.LastFailure?.ToString());
+            Assert.Equal((ushort)VarType.R8, zero.Value.Vt);
+            Assert.Equal(0.0, zero.Value.Double);
+        }
+
         // Unrecorded Val neighbours stay NotModelled.Scalar.ValForm.
         foreach (string openExpr in new[]
         {
             "Val('+&HFF')",
-            "Val('&H100000000')",
             "Val('&H0000000010000')",
             "Val('&O200000')",
             "Val('&H8000&')",
-            "Val('&X1')",
             "Val(CDbl(1.5))",
         })
         {

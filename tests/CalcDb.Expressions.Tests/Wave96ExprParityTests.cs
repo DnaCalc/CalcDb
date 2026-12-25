@@ -64,21 +64,15 @@ public sealed class Wave96ExprParityTests
         Assert.Equal(3085, qFail.Number);
         Assert.Equal($"Undefined function '{expectedName}' in expression.", qFail.Message);
 
-        // evidence/r-q93-ready-gate/expr-financial-math-bitexact-and-notmodelled-accdb (b4ce3ced09.a1 calls 147..149):
-        // IRR, NPV, and MIRR in FindFirst fail 3072 "Unknown function name"; unprobed LBound stays NotModelled.Function.
+        // evidence/r-q93-ready-gate/expr-financial-math-bitexact-and-notmodelled-accdb (b4ce3ced09.a1 calls 147..149) &
+        // evidence/r-q99-ready-gate/expr-clock-default-and-find-accdb (c68b9d07f5.a1 call 360):
+        // LBound, IRR, NPV, and MIRR in FindFirst all fail 3072 "Unknown function name".
         using BoundExpression? f = BoundExpression.Compile(expression, schema, FindContext, out ExpressionFailure? fFail);
         Assert.Null(f);
         Assert.NotNull(fFail);
-        if (expectedName is "IRR" or "NPV" or "MIRR")
-        {
-            Assert.False(fFail!.IsNotModelled, fFail.ToString());
-            Assert.Equal(3072, fFail.Number);
-            Assert.Equal(ExpressionMessages.UnknownFunction, fFail.Message);
-        }
-        else
-        {
-            Assert.Equal("NotModelled.Function", fFail!.NotModelled);
-        }
+        Assert.False(fFail!.IsNotModelled, fFail.ToString());
+        Assert.Equal(3072, fFail.Number);
+        Assert.Equal(ExpressionMessages.UnknownFunction, fFail.Message);
     }
 
     [Theory]

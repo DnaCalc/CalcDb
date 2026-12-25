@@ -688,13 +688,27 @@ public sealed class Wave166R95R96CalcVbaExprTests(ITestOutputHelper output)
             Assert.DoesNotContain(db.Catalog.LocalTables(FormatDescriptor.Jet4Family), e => e.Name == tblName);
         }
 
-        // Negative boundaries: unrecorded Byte/Single/ExtendedDateTime stay refused by name:
+        // evidence/r-q99-ready-gate/expr-clock-default-and-find-accdb (c68b9d07f5.a1 calls 18..317):
+        // Byte/Single now bind host-clock defaults (Byte Now() overflows 6 on Sample; Single Date() succeeds);
+        // unrecorded Binary and ExtendedDateTime stay refused by name.
         ColumnDescriptor byteCol = MakeCol("B", NativeTypes.Byte, 1);
-        Assert.Null(binder.BindDefault(null!, byteCol, "Now()", out string? byteRefusal));
-        Assert.StartsWith("NotModelled.Function:", byteRefusal);
+        using (IFieldDefault? byteDef = binder.BindDefault(null!, byteCol, "Now()", out string? byteRefusal))
+        {
+            Assert.Null(byteRefusal);
+            Assert.NotNull(byteDef);
+            Assert.False(byteDef!.Sample(out _, out string? ovfErr));
+            Assert.Contains("Overflow", ovfErr, StringComparison.Ordinal);
+        }
         ColumnDescriptor sngCol = MakeCol("F", NativeTypes.Single, 4);
-        Assert.Null(binder.BindDefault(null!, sngCol, "Date()", out string? sngRefusal));
-        Assert.StartsWith("NotModelled.Function:", sngRefusal);
+        using (IFieldDefault? sngDef = binder.BindDefault(null!, sngCol, "Date()", out string? sngRefusal))
+        {
+            Assert.Null(sngRefusal);
+            Assert.NotNull(sngDef);
+            Assert.True(sngDef!.Sample(out _, out string? sErr), sErr);
+        }
+        ColumnDescriptor binCol = MakeCol("Bin", NativeTypes.Binary, 8);
+        Assert.Null(binder.BindDefault(null!, binCol, "Now()", out string? binRefusal));
+        Assert.StartsWith("NotModelled.Function:", binRefusal);
         ColumnDescriptor dt2Col = MakeCol("DT2", NativeTypes.ExtendedDateTime, 42);
         Assert.Null(binder.BindDefault(null!, dt2Col, "Date()", out string? dt2Refusal));
         Assert.StartsWith("NotModelled.ExtendedDateTimeClockDefault:", dt2Refusal);

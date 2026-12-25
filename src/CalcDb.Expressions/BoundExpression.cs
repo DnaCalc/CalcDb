@@ -582,6 +582,12 @@ public sealed unsafe partial class BoundExpression : IDisposable
         /// </summary>
         public bool ByteLiteralTag;
 
+        /// <summary>
+        /// True when a slot originated directly from a stored table column (<see cref="Op.LoadField"/>), distinguishing
+        /// stored <c>Byte</c> (<c>VarType = 3</c>; <c>c68b9d07f5.a1</c> calls 378, 518) from slot/parameter <c>VT_UI1</c>.
+        /// </summary>
+        public bool StoredFieldTag;
+
         /// <summary>Owned resource returned by a host invocation when it holds a BSTR, array, or object.</summary>
         public OwnedVariant? OwnedResource;
 
@@ -595,6 +601,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
             ExtendedDateTimeTag = false;
             GuidTag = false;
             ByteLiteralTag = false;
+            StoredFieldTag = false;
             return copy;
         }
     }
@@ -869,6 +876,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     stack[sp].ExtendedDateTimeTag = ins.Flag;
                     stack[sp].GuidTag = ins.GuidFlag && stack[sp].Value.Vt is not ((ushort)VarType.Null or (ushort)VarType.Empty);
                     stack[sp].ByteLiteralTag = false;
+                    stack[sp].StoredFieldTag = false;
                     sp++;
                     continue;
                 case Op.LoadConstant:
@@ -878,6 +886,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     stack[sp].ExtendedDateTimeTag = false;
                     stack[sp].GuidTag = ins.Flag;
                     stack[sp].ByteLiteralTag = false;
+                    stack[sp].StoredFieldTag = false;
                     sp++;
                     continue;
                 case Op.LoadBytes:
@@ -894,6 +903,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
                         stack[sp].ExtendedDateTimeTag = false;
                         stack[sp].GuidTag = false;
                         stack[sp].ByteLiteralTag = true;
+                        stack[sp].StoredFieldTag = false;
                         sp++;
                         continue;
                     }
@@ -906,11 +916,12 @@ public sealed unsafe partial class BoundExpression : IDisposable
                         ScalarDescriptor desc = _descriptors[ins.Descriptor];
                         NativeVariant input = stack[sp - 1].Value;
                         if (prevExtDt && input.Vt != (ushort)VarType.Null
-                            && (desc.Operation is ScalarOperation.CStr or ScalarOperation.CDate
+                            && (desc.Operation is ScalarOperation.CStr or ScalarOperation.CDate or ScalarOperation.Val
                                 || (desc.Operation == ScalarOperation.IsNull && ins.Flag)))
                         {
-                            // evidence/r-q49-dt2-draftprops/dt2-select-funcs-convert-dao-ado-accdb:
-                            // CStr(D), CDate(D), and IsNull(D) fail 3071 on non-Null DATETIME2; Null keeps standard VBA behavior.
+                            // evidence/r-q49-dt2-draftprops/dt2-select-funcs-convert-dao-ado-accdb &
+                            // evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb (fdba6a3bc4.a1 calls 202-203):
+                            // CStr(D), CDate(D), Val(D), and IsNull(D) fail 3071 on non-Null DATETIME2; Null keeps standard VBA behavior.
                             // SQL `D IS NULL` uses ins.Flag == false and continues to work on DATETIME2.
                             r = ScalarOutcome.Fail(ScalarFailure.Ace(AceError.ExpressionTooComplex, desc.Site, desc.Operation));
                         }
@@ -922,6 +933,12 @@ public sealed unsafe partial class BoundExpression : IDisposable
                                 "CVar of non-Null DATETIME2 is not recorded");
                             Unwind(sp);
                             return false;
+                        }
+                        else if (prevGuid && desc.Operation == ScalarOperation.Val && input.Vt != (ushort)VarType.Null)
+                        {
+                            // evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb (fdba6a3bc4.a1 calls 198-199):
+                            // Val(G) on a non-Null GUID column returns VT_R8 0.0.
+                            r = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R8, Double = 0.0 });
                         }
                         else if (prevGuid && desc.Operation == ScalarOperation.CStr && input.Vt == (ushort)VarType.Bstr)
                         {
@@ -983,15 +1000,6 @@ public sealed unsafe partial class BoundExpression : IDisposable
                         {
                             r = CompareExtendedDateTime(desc, stack[sp - 2], stack[sp - 1]);
                         }
-                        else if (desc.Operation == ScalarOperation.Mid
-                            && !stack[sp - 2].ExtendedDateTimeTag
-                            && !stack[sp - 2].GuidTag
-                            && left.Vt == (ushort)VarType.Bstr
-                            && right.Vt == (ushort)VarType.Null)
-                        {
-                            // r-expr-1/a-optional-arguments call 45: SELECT Mid('abcd', Null) FROM One -> 3464.
-                            r = ScalarOutcome.Fail(ScalarFailure.Ace(AceError.TypeMismatch, desc.Site, ScalarOperation.Mid));
-                        }
                         else
                         {
                             r = ScalarKernel.Apply(desc, left, right, _active);
@@ -1017,21 +1025,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
                         NativeVariant a0 = stack[sp - 3].Value;
                         NativeVariant a1 = stack[sp - 2].Value;
                         NativeVariant a2 = stack[sp - 1].Value;
-                        if (desc.Operation == ScalarOperation.Mid
-                            && !stack[sp - 3].ExtendedDateTimeTag
-                            && !stack[sp - 3].GuidTag
-                            && a0.Vt == (ushort)VarType.Bstr
-                            && a1.Vt == (ushort)VarType.Null
-                            && a2.Vt != (ushort)VarType.Null)
-                        {
-                            // evidence/r-q96-ready-gate/calcvba-vba-string-date-array-and-error-edges-accdb (71c347521d.a1 call 112):
-                            // SELECT Mid('abc', Null, 1) FROM V -> 3464 (0x800A0D88).
-                            r = ScalarOutcome.Fail(ScalarFailure.Ace(AceError.TypeMismatch, desc.Site, ScalarOperation.Mid));
-                        }
-                        else
-                        {
-                            r = ScalarKernel.Apply(desc, a0, a1, a2, _active);
-                        }
+                        r = ScalarKernel.Apply(desc, a0, a1, a2, _active);
                         if (!r.Succeeded
                             && desc.Operation == ScalarOperation.DateSerial
                             && r.Failure.Kind == ScalarFailureKind.NotModelled
@@ -1495,6 +1489,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
             stack[sp].ExtendedDateTimeTag = extendedDateTimeTag;
             stack[sp].GuidTag = guidTag;
             stack[sp].ByteLiteralTag = byteLiteralTag;
+            stack[sp].StoredFieldTag = false;
             sp++;
         }
         return true;
@@ -1806,7 +1801,17 @@ public sealed unsafe partial class BoundExpression : IDisposable
             }
             if (n == 4)
             {
-                ScalarOutcome cm = ScalarKernel.Apply(_descriptors[d + 3], _stack[first + 3].Value, _active);
+                NativeVariant cmpVal = _stack[first + 3].Value;
+                if (cmpVal.Vt == (ushort)VarType.Null)
+                {
+                    // evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb (fdba6a3bc4.a1 call 37):
+                    // InStr(1, 'a', 'a', Null) fails 3464; unprobed Null string1/string2 + Null compare stays NullArgument.
+                    result = _stack[s1Slot].Value.Vt == (ushort)VarType.Null || _stack[s2Slot].Value.Vt == (ushort)VarType.Null
+                        ? ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.NullArgument, site, ScalarOperation.Mid))
+                        : ScalarOutcome.Fail(ScalarFailure.Ace(AceError.TypeMismatch, site, ScalarOperation.Mid));
+                    return true;
+                }
+                ScalarOutcome cm = ScalarKernel.Apply(_descriptors[d + 3], cmpVal, _active);
                 if (!cm.Succeeded)
                 {
                     result = cm;
@@ -2581,6 +2586,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
         slot.ExtendedDateTimeTag = column.TypeCode == NativeTypes.ExtendedDateTime;
         slot.GuidTag = false;
         slot.ByteLiteralTag = false;
+        slot.StoredFieldTag = true;
         if (cursor is null)
         {
             slot.Value = new NativeVariant { Vt = (ushort)VarType.Null };
@@ -2684,7 +2690,9 @@ public sealed unsafe partial class BoundExpression : IDisposable
             LastFailure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.FieldType", $"field {column.Name} gives a {v.Kind} value");
             return false;
         }
-        slot.BooleanTag = slot.Value.Vt == (ushort)VarType.Bool;
+        // evidence/r-q99-ready-gate/expr-clock-default-and-find-accdb (c68b9d07f5.a1 calls 418, 558):
+        // VarType(stored YesNo) is 2 (Integer), unlike CBool/IsNull/slot VT_BOOL (BooleanTag=true -> 11).
+        slot.BooleanTag = false;
         return true;
     }
 
@@ -3852,9 +3860,10 @@ public sealed unsafe partial class BoundExpression : IDisposable
             }
             var contracts = new OperandContract[Math.Max(n, 2)];
             int depth = 1;
-            // evidence/r-q79-ready-gate/guid-wrapper-and-sql-literal (a17424bd21.a1 calls 10, 64):
-            // CStr(U) over a bare GUID column is admitted in SQL queries and strips the "{guid ...}" wrapper.
-            bool allowGuidArg = Query && !calculatedColumn && op == ScalarOperation.CStr && n == 1 && HasFieldTypeCode(node.Items[0], NativeTypes.Guid);
+            // evidence/r-q79-ready-gate/guid-wrapper-and-sql-literal (a17424bd21.a1 calls 10, 64) &
+            // evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb (fdba6a3bc4.a1 calls 198-199):
+            // CStr(U) and Val(G) over a bare GUID column are admitted in SQL queries.
+            bool allowGuidArg = Query && !calculatedColumn && op is ScalarOperation.CStr or ScalarOperation.Val && n == 1 && HasFieldTypeCode(node.Items[0], NativeTypes.Guid);
             for (int i = 0; i < n; i++)
             {
                 Bound arg = Bind(node.Items[i], at + i, allowGuid: allowGuidArg);

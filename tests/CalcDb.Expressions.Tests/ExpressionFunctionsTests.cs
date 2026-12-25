@@ -128,9 +128,11 @@ public sealed class ExpressionFunctionsTests
         AssertEvalAce("String(-1, 'a')", 5);
         AssertEvalAce("String(3, '')", 5);
         AssertEvalAce("String(3, 65536)", 6);
-        // r-q47-bigint-expr-edges/meta-dollar-str-dao-ado-accdb: String$(Null, 'a') fails 3464; String$(3, Null) remains unrecorded.
+        // r-q47-bigint-expr-edges/meta-dollar-str-dao-ado-accdb &
+        // evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb (fdba6a3bc4.a1 calls 27-28):
+        // String$(Null, 'a') fails 3464; String$(3, Null) fails 94 (Invalid use of Null).
         AssertEvalAce("String$(Null, 'a')", 3464);
-        AssertEvalOpen("String$(3, Null)", "NotModelled.Scalar.NullArgument");
+        AssertEvalAce("String$(3, Null)", 94);
         AssertEvalOpen("String(65536, 'a')", "NotModelled.StringLengthBound");
         // r-expr-1b/str-trim-space-string calls 135, 147: low byte 160..255 maps through Windows-1252 when ACP is 1252;
         // unprobed 128..159 and code < -32768 stay NotModelled.StringCharCode.
@@ -235,12 +237,14 @@ public sealed class ExpressionFunctionsTests
         AssertEvalAce("Space(-1)", 5);
         AssertEvalAce("Space('x')", 3464);
         AssertEvalAce("Space(2147483648)", 6);
-        // r-q47-bigint-expr-edges/meta-dollar-str-dao-ado-accdb: Space$/LTrim$/RTrim$ of Null fail 3464; Trim$(Null) remains unrecorded.
+        // r-q47-bigint-expr-edges/meta-dollar-str-dao-ado-accdb &
+        // evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb (fdba6a3bc4.a1 calls 9..11, 26):
+        // Space$/Trim$/LTrim$/RTrim$ of Null all fail 3464.
         AssertEvalAce("Space$(Null)", 3464);
         AssertNull("Trim(Null)");
         AssertNull("LTrim(Null)");
         AssertNull("RTrim(Null)");
-        AssertEvalOpen("Trim$(Null)", "NotModelled.Scalar.NullArgument");
+        AssertEvalAce("Trim$(Null)", 3464);
         AssertEvalAce("LTrim$(Null)", 3464);
         AssertEvalAce("RTrim$(Null)", 3464);
     }
@@ -279,7 +283,8 @@ public sealed class ExpressionFunctionsTests
         AssertEvalAce("ChrW(65536)", 5);
         AssertEvalAce("ChrW(-32769)", 5);
         AssertEvalAce("ChrW(Null)", 3464);
-        AssertEvalOpen("ChrW$(Null)", "NotModelled.Scalar.NullArgument");
+        // evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb (fdba6a3bc4.a1 call 25): ChrW$(Null) fails 3464.
+        AssertEvalAce("ChrW$(Null)", 3464);
         AssertEvalAce("Chr$(-1)", 5);
         AssertEvalAce("Chr$(256)", 5);
         // r-q47-bigint-expr-edges/meta-dollar-str-dao-ado-accdb: Chr$(Null) fails 3464.
@@ -427,11 +432,12 @@ public sealed class ExpressionFunctionsTests
         AssertText("Mid$('abcd', 2, 2)", "bc");
         AssertEvalAce("Mid$(Null, 1)", 3464);
         AssertText("UCase$('ab')", "AB");
-        AssertEvalOpen("UCase$(Null)", "NotModelled.Scalar.NullArgument");
+        // evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb (fdba6a3bc4.a1 calls 15-16): UCase$(Null) and LCase$(Null) fail 3464.
+        AssertEvalAce("UCase$(Null)", 3464);
         AssertText("LCase('AB')", "ab");
         AssertNull("LCase(Null)");
         AssertText("LCase$('AB')", "ab");
-        AssertEvalOpen("LCase$(Null)", "NotModelled.Scalar.NullArgument");
+        AssertEvalAce("LCase$(Null)", 3464);
         // r-expr-1b/str-case-folding (call 16[0].1[0].2): LCase('É') = "é".
         AssertText("LCase('É')", "é");
     }
@@ -495,8 +501,9 @@ public sealed class ExpressionFunctionsTests
     {
         AssertNull("Hex(Null)");
         AssertNull("Oct(Null)");
-        AssertEvalOpen("Hex$(Null)", "NotModelled.Scalar.NullArgument");
-        AssertEvalOpen("Oct$(Null)", "NotModelled.Scalar.NullArgument");
+        // evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb (fdba6a3bc4.a1 calls 30-31): Hex$(Null) and Oct$(Null) fail 94.
+        AssertEvalAce("Hex$(Null)", 94);
+        AssertEvalAce("Oct$(Null)", 94);
         AssertEvalAce("Hex('FF')", 3464);
         AssertEvalAce("Hex('')", 3464);
         // evidence/r-q96-ready-gate/calcvba-vba-string-date-array-and-error-edges-accdb (71c347521d.a1 call 131):

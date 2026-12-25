@@ -164,12 +164,14 @@ public static unsafe partial class ScalarKernel
 
     /// <summary>
     /// Val (Find <c>N = Val('20')</c>; <c>r-expr-1b/null-propagation-functions</c> call 195,
-    /// <c>r-expr-1b/conv-val-forms</c>, <c>r-expr-1b/meta-memo-functions</c> #201): Null fails 3464; blanks, tabs
-    /// and line feeds are removed, then the longest prefix that reads as a decimal number (an optional minus, digits, a point,
-    /// an E or D exponent) gives a Double; no such prefix gives 0. Scanning stops as soon as the numeric prefix terminates so
-    /// long trailing text (e.g. Memo values) does not trip the 256-unit numeric cap. A value that is not text, a radix form
-    /// (&amp;H, &amp;O), a plus sign, an unrecorded carriage return (<c>\r</c>) encountered before termination, and an
-    /// overflowing number are <see cref="NotModelledCase.ValForm"/>.
+    /// <c>r-expr-1b/conv-val-forms</c>, <c>r-expr-1b/meta-memo-functions</c> #201,
+    /// <c>evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb</c> <c>fdba6a3bc4.a1</c> calls 113..189):
+    /// Null fails 3464; blanks, tabs, line feeds, and carriage returns (<c>\r</c>) are removed, then the longest prefix
+    /// that reads as a decimal number (an optional <c>+</c>/<c>-</c>, digits, a point, an E or D exponent) gives a Double
+    /// (overflow fails 6); no such prefix or <c>-&amp;...</c> gives 0. Scanning stops as soon as the numeric prefix
+    /// terminates so long trailing text (e.g. Memo values) does not trip the 256-unit numeric cap. Non-text values,
+    /// radix forms (<c>&amp;H</c>, <c>&amp;O</c>, <c>&amp;X</c>), and <c>+&amp;...</c> fall back to
+    /// <see cref="NotModelledCase.ValForm"/>.
     /// </summary>
     private static ScalarOutcome Value(in ScalarDescriptor d, NativeVariant* a)
     {
@@ -193,25 +195,20 @@ public static unsafe partial class ScalarKernel
         int state = 0;
         foreach (char ch in source)
         {
-            if (ch is ' ' or '\t' or '\n')
+            if (ch is ' ' or '\t' or '\n' or '\r')
             {
                 continue;
-            }
-            if (ch == '\r')
-            {
-                // No retained ACE 16 record decides whether Val skips or terminates on U+000D (\r).
-                return Open(d, NotModelledCase.ValForm);
             }
             switch (state)
             {
                 case 0:
-                    if (ch is '&' or '+')
+                    if (ch == '&')
                     {
                         return Open(d, NotModelledCase.ValForm);
                     }
-                    if (ch == '-')
+                    if (ch is '+' or '-')
                     {
-                        kept[n++] = '-';
+                        kept[n++] = ch;
                         state = 1;
                     }
                     else if (ch == '.')
@@ -263,7 +260,12 @@ public static unsafe partial class ScalarKernel
                     }
                     else if (digits == 0 && ch == '&')
                     {
-                        // Signed radix form (e.g. "-&HFF"): unrecorded in ScalarKernel.
+                        // evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb (fdba6a3bc4.a1 call 149):
+                        // Val('-&HFF') = 0.0; unprobed '+&...' stays NotModelledCase.ValForm.
+                        if (kept[0] == '-')
+                        {
+                            goto DoneScan;
+                        }
                         return Open(d, NotModelledCase.ValForm);
                     }
                     else
@@ -346,7 +348,9 @@ public static unsafe partial class ScalarKernel
         int parseEnd = state >= 3 && expDigits == 0 ? mantissaEnd : n;
         if (!double.TryParse(kept[..parseEnd], NumberStyles.Float, CultureInfo.InvariantCulture, out double value) || double.IsInfinity(value))
         {
-            return Open(d, NotModelledCase.ValForm);
+            // r-expr-1b/conv-val-forms call 119 (Val('1E400') -> 6) and
+            // evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb (fdba6a3bc4.a1 call 189: Val('1e309') -> 6).
+            return Fail(d, AceError.Overflow);
         }
         return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R8, Double = value });
     }
@@ -367,9 +371,10 @@ public static unsafe partial class ScalarKernel
     {
         if (Tag(b) == VarType.Null)
         {
-            return Tag(a) == VarType.Null
-                ? Open(d, NotModelledCase.NullArgument)
-                : Fail(d, AceError.TypeMismatch);
+            // r-expr-1b/null-propagation-functions call 43 &
+            // evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb (fdba6a3bc4.a1 calls 17..20):
+            // Left/Right with Null count (whether first arg is text or Null) fail 3464.
+            return Fail(d, AceError.TypeMismatch);
         }
         if (Tag(a) == VarType.Null)
         {
@@ -387,26 +392,40 @@ public static unsafe partial class ScalarKernel
     }
 
     /// <summary>
-    /// Mid (qualified.md EXPR-INVENTORY; <c>r-expr-1b/null-propagation-functions</c> call 51): the start converts as a Long
-    /// and must be 1 to 2^30 (0 and 1073741825 fail 5; a start past the text gives ""); the optional length is bounded as in
-    /// <see cref="EdgePart"/>. Null text gives Null; a Null length with non-Null text fails 94 (Invalid use of Null);
-    /// a Null start or Null text with Null length stays <see cref="NotModelledCase.NullArgument"/>.
+    /// Mid (qualified.md EXPR-INVENTORY; <c>r-expr-1b/null-propagation-functions</c> call 51;
+    /// <c>evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb</c> <c>fdba6a3bc4.a1</c> calls 21..23, 45..57):
+    /// the start converts as a Long and must be 1 to 2^30 (0 and 1073741825 fail 5; a start past the text gives "");
+    /// the optional length is bounded as in <see cref="EdgePart"/>. A Null start with 3-arg text/Null and non-Null length
+    /// or 2-arg text fails 3464; Null text (including <c>Mid(Null, 1, Null)</c>) gives Null; a Null length with non-Null
+    /// text fails 94; unrecorded Null combinations (<c>Mid(Null, Null)</c>, <c>Mid(..., Null, Null)</c>, non-Bstr 2-arg)
+    /// stay <see cref="NotModelledCase.NullArgument"/>.
     /// </summary>
     private static ScalarOutcome MidPart(in ScalarDescriptor d, NativeVariant* a, NativeVariant* start, NativeVariant* length, ExpressionContext c)
     {
         if (Tag(start) == VarType.Null)
         {
+            // evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb (fdba6a3bc4.a1 calls 22-23),
+            // evidence/r-q96-ready-gate/calcvba-vba-string-date-array-and-error-edges-accdb (71c347521d.a1 call 112),
+            // and r-expr-1/a-optional-arguments call 45:
+            // 3-arg Mid(text-or-Null, Null, non-Null) and 2-arg Mid(Bstr, Null) fail 3464;
+            // unrecorded Mid(Null, Null), Mid(..., Null, Null), and non-Bstr 2-arg Mid(x, Null) stay NotModelledCase.NullArgument.
+            if ((length is not null && Tag(length) != VarType.Null && Tag(a) is VarType.Bstr or VarType.Null)
+                || (length is null && Tag(a) == VarType.Bstr))
+            {
+                return Fail(d, AceError.TypeMismatch);
+            }
             return Open(d, NotModelledCase.NullArgument);
-        }
-        if (length is not null && Tag(length) == VarType.Null)
-        {
-            return Tag(a) == VarType.Null
-                ? Open(d, NotModelledCase.NullArgument)
-                : Fail(d, AceError.InvalidUseOfNull);
         }
         if (Tag(a) == VarType.Null)
         {
+            // evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb (fdba6a3bc4.a1 calls 45..57):
+            // Mid(Null, 1, Null) short-circuits on Null first argument to VT_NULL (Field.Type 10).
             return Null();
+        }
+        if (length is not null && Tag(length) == VarType.Null)
+        {
+            // r-expr-1b/null-propagation-functions call 51 & fdba6a3bc4.a1 call 21: Mid('abc', 1, Null) fails 94.
+            return Fail(d, AceError.InvalidUseOfNull);
         }
         if (IntegerOf(d, start, c, VarType.I4, out int from) is { } refusedStart)
         {
@@ -454,18 +473,18 @@ public static unsafe partial class ScalarKernel
     /// unit, including valid carry-ins across year boundaries (e.g. <c>DateSerial(10000, 1, 0)</c> = 9999-12-31,
     /// <c>DateSerial(100, 0, 32)</c> = 0100-01-01). A year of 0–99 reads through the machine's two-digit year setting
     /// (<see cref="NotModelledCase.TwoDigitYear"/>), and a negative year or a result outside 0100-01-01..9999-12-31 is
-    /// <see cref="NotModelledCase.DateOutOfRange"/>. A Null day is <see cref="NotModelledCase.NullArgument"/>.
+    /// <see cref="NotModelledCase.DateOutOfRange"/>. Null in year, month, or day fails 3464
+    /// (<c>r-expr-1b/null-propagation-functions</c> calls 231, 235;
+    /// <c>evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb</c> <c>fdba6a3bc4.a1</c> call 44).
     /// </summary>
     private static ScalarOutcome DateSerial(in ScalarDescriptor d, NativeVariant* y, NativeVariant* m, NativeVariant* day, ExpressionContext c)
     {
-        if (Tag(y) == VarType.Null || Tag(m) == VarType.Null)
+        if (Tag(y) == VarType.Null || Tag(m) == VarType.Null || Tag(day) == VarType.Null)
         {
-            // r-expr-1b/null-propagation-functions calls 231, 235: DateSerial(Null, 1, 1) and DateSerial(2024, Null, 1) fail 3464.
+            // r-expr-1b/null-propagation-functions calls 231, 235 &
+            // evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb (fdba6a3bc4.a1 call 44):
+            // DateSerial with Null in year, month, or day fails 3464.
             return Fail(d, AceError.TypeMismatch);
-        }
-        if (Tag(day) == VarType.Null)
-        {
-            return Open(d, NotModelledCase.NullArgument);
         }
         if (IntegerOf(d, y, c, VarType.I2, out int year) is { } refusedYear)
         {

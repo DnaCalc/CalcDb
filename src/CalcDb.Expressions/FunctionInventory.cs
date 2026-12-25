@@ -402,19 +402,20 @@ public static class FunctionInventory
         // r-def-expr-sql/params-undeclared-host-names (80b9661c4f.a1 calls 333.count, 335: SELECT ID FROM Dm WHERE ID = NoSuch(1) -> 3085).
         "NoSuchFunc", "NoSuch",
         // r-fix-expr-sql/array-functions-split-only (0b22e64004.a1 calls 51, 95, 216, 227, 238):
-        // LBound, IRR, NPV, MIRR fail 3085 in standalone queries; unprobed Find criteria (LBound) retain NotModelled.Function.
+        // LBound, IRR, NPV, MIRR fail 3085 in standalone queries (and 3072 in FindFirst via FindRecordedUnknownFunctions).
         "LBound", "IRR", "NPV", "MIRR",
     };
 
     /// <summary>
     /// Subset of standalone-unknown function names additionally recorded as 3072 (<c>"Unknown function name"</c>)
     /// in <c>FindFirst</c> criteria by
-    /// <c>evidence/r-q93-ready-gate/expr-financial-math-bitexact-and-notmodelled-accdb</c> (calls 144..149).
+    /// <c>evidence/r-q93-ready-gate/expr-financial-math-bitexact-and-notmodelled-accdb</c> (calls 144..149) and
+    /// <c>evidence/r-q99-ready-gate/expr-clock-default-and-find-accdb</c> (<c>c68b9d07f5.a1</c> call 360: <c>LBound</c>).
     /// Non-Find non-Query contexts (e.g. <c>DefaultValue</c>/<c>ValidationRule</c>) remain <c>NotModelled.Function</c>.
     /// </summary>
     private static readonly HashSet<string> FindRecordedUnknownFunctions = new(StringComparer.OrdinalIgnoreCase)
     {
-        "ColumnHistory", "COALESCE", "SQRT", "IRR", "NPV", "MIRR",
+        "ColumnHistory", "COALESCE", "SQRT", "IRR", "NPV", "MIRR", "LBound",
     };
 
     public static bool IsQueryOnlyUnknownFunction(string name) => QueryOnlyUnknownFunctions.Contains(name);

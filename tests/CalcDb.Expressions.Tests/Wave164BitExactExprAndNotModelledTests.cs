@@ -229,11 +229,21 @@ public sealed class Wave164BitExactExprAndNotModelledTests
             ConversionResult conv = AssignmentConversion.Convert(sampled, intCol, 1033, allowDaoConversions: true);
             Assert.False(conv.Succeeded);
         }
+        // evidence/r-q99-ready-gate/expr-clock-default-and-find-accdb (c68b9d07f5.a1 calls 138..149):
+        // Byte admits Date() binding and overflows 6 on Sample; unrecorded Binary stays NotModelled.Function.
         ColumnDescriptor byteCol = intCol with { Name = "VByte", TypeCode = NativeTypes.Byte, Length = 1 };
-        using (IFieldDefault? badByte = binder.BindDefault(table, byteCol, "Date()", out string? byteErr))
+        using (IFieldDefault? byteDate = binder.BindDefault(table, byteCol, "Date()", out string? byteErr))
         {
-            Assert.Null(badByte);
-            Assert.StartsWith("NotModelled.Function:", byteErr, StringComparison.Ordinal);
+            Assert.Null(byteErr);
+            Assert.NotNull(byteDate);
+            Assert.False(byteDate!.Sample(out _, out string? ovfErr));
+            Assert.Contains("Overflow", ovfErr, StringComparison.Ordinal);
+        }
+        ColumnDescriptor binCol = intCol with { Name = "VBin", TypeCode = NativeTypes.Binary, Length = 8 };
+        using (IFieldDefault? badBin = binder.BindDefault(table, binCol, "Date()", out string? binErr))
+        {
+            Assert.Null(badBin);
+            Assert.StartsWith("NotModelled.Function:", binErr, StringComparison.Ordinal);
         }
 
         // Field ValidationRule: <=Date(), <=Now(), <=Time() Or >=#00:00:00#
