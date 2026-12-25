@@ -1144,12 +1144,10 @@ public static class DdlBinder
             {
                 return Fail(BindOpen("NotModelled.DdlCreateTableCheck", "multiple CHECK constraints in one CREATE TABLE are not recorded (evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-* records one)"), out failure);
             }
-            (string? chkName, string chkExpr) = checkConstraints[0];
-            if (chkName is null)
-            {
-                return Fail(BindOpen("NotModelled.DdlCreateTableCheck", "unnamed CHECK constraint in CREATE TABLE is not recorded"), out failure);
-            }
-            if (!TryBindCreateTableCheckColumn(chkExpr, columns, colNames, sortOrder, out string? chkColName, out SqlFailure? chkFail))
+            (string? rawChkName, string chkExpr) = checkConstraints[0];
+            bool chkGenerated = rawChkName is null;
+            string chkName = rawChkName ?? SchemaWriter.GenerateUnnamedCheckConstraintName();
+            if (!TryBindCreateTableCheckColumn(chkExpr, columns, colNames, sortOrder, out string? chkColName, out string? chkCol2Name, out SqlFailure? chkFail))
             {
                 return Fail(chkFail!, out failure);
             }
@@ -1176,7 +1174,7 @@ public static class DdlBinder
                         return Fail(BindOpen("NotModelled.DdlFieldNamePair", chkFkClashUndecided!), out failure);
                 }
             }
-            checkConstraint = new NewCheckConstraint(chkName, chkColName!, chkExpr.Trim());
+            checkConstraint = new NewCheckConstraint(chkName, chkColName!, chkExpr.Trim(), chkCol2Name, chkGenerated);
         }
 
         failure = null;
@@ -1189,62 +1187,63 @@ public static class DdlBinder
         IReadOnlyList<string> colNames,
         TextSortOrder? sortOrder,
         out string? columnName,
+        out string? secondColumnName,
         out SqlFailure? failure)
     {
         columnName = null;
+        secondColumnName = null;
         failure = null;
         string trimmed = expression.Trim();
-        if (CheckConstraintExpression.TryParse(trimmed, out CheckConstraintExpression? single, out _))
+        if (CheckConstraintExpression.TryParse(trimmed, out CheckConstraintExpression? parsed, out _, allowCompoundAnd: true, allowTwoColumn: true))
         {
-            if (!TryResolveFieldName(single!.ColumnName, colNames, sortOrder, out int idx, out SqlFailure? undecided))
+            if (!TryResolveFieldName(parsed!.ColumnName, colNames, sortOrder, out int idx, out SqlFailure? undecided))
             {
                 failure = undecided;
                 return false;
             }
             if (idx < 0)
             {
-                failure = BindOpen("NotModelled.DdlCheckUnknownColumn", $"CHECK constraint references unknown column '{single.ColumnName}'");
+                failure = BindOpen("NotModelled.DdlCheckUnknownColumn", $"CHECK constraint references unknown column '{parsed.ColumnName}'");
                 return false;
             }
             DdlColumnDef checkCol = columns[idx];
-            if ((single.LiteralKind == CheckLiteralKind.Long && checkCol.DataType.Kind != DdlTypeKind.Long)
-                || (single.LiteralKind == CheckLiteralKind.Text && checkCol.DataType.Kind != DdlTypeKind.Text))
+            if (parsed.LiteralKind == CheckLiteralKind.Column)
             {
-                failure = BindOpen("NotModelled.DdlCheckExpression", $"CHECK constraint in CREATE TABLE compares {checkCol.Name} ({checkCol.DataType.Kind}) against {single.LiteralKind} literal");
+                if (!TryResolveFieldName(parsed.RightColumnName!, colNames, sortOrder, out int idx2, out SqlFailure? undecided2))
+                {
+                    failure = undecided2;
+                    return false;
+                }
+                if (idx2 < 0)
+                {
+                    failure = BindOpen("NotModelled.DdlCheckUnknownColumn", $"CHECK constraint references unknown column '{parsed.RightColumnName}'");
+                    return false;
+                }
+                DdlColumnDef checkCol2 = columns[idx2];
+                if (checkCol.DataType.Kind != DdlTypeKind.Long || checkCol2.DataType.Kind != DdlTypeKind.Long)
+                {
+                    failure = BindOpen("NotModelled.DdlCheckExpression", $"two-column CHECK constraint in CREATE TABLE compares {checkCol.Name} ({checkCol.DataType.Kind}) and {checkCol2.Name} ({checkCol2.DataType.Kind}); only Long columns are recorded");
+                    return false;
+                }
+                if (idx >= idx2)
+                {
+                    failure = BindOpen("NotModelled.DdlCheckExpression", $"two-column CHECK constraint in CREATE TABLE referencing columns out of declaration order ('{checkCol.Name}', '{checkCol2.Name}') is not recorded");
+                    return false;
+                }
+                columnName = checkCol.Name;
+                secondColumnName = checkCol2.Name;
+                return true;
+            }
+            if ((parsed.LiteralKind == CheckLiteralKind.Long && checkCol.DataType.Kind != DdlTypeKind.Long)
+                || (parsed.LiteralKind == CheckLiteralKind.Text && checkCol.DataType.Kind != DdlTypeKind.Text))
+            {
+                failure = BindOpen("NotModelled.DdlCheckExpression", $"CHECK constraint in CREATE TABLE compares {checkCol.Name} ({checkCol.DataType.Kind}) against {parsed.LiteralKind} literal");
                 return false;
             }
             columnName = checkCol.Name;
             return true;
         }
-        // r-q50-jk44-ddl-vis/ddl-multi-constraint-table-accdb, ddl-multi-constraint-table-mdb: "Score >= 0 AND Score <= 100"
-        int andIdx = trimmed.IndexOf(" AND ", StringComparison.OrdinalIgnoreCase);
-        if (andIdx > 0 && trimmed.IndexOf(" AND ", andIdx + 5, StringComparison.OrdinalIgnoreCase) < 0)
-        {
-            string left = trimmed[..andIdx].Trim();
-            string right = trimmed[(andIdx + 5)..].Trim();
-            if (CheckConstraintExpression.TryParse(left, out CheckConstraintExpression? leftParsed, out _)
-                && CheckConstraintExpression.TryParse(right, out CheckConstraintExpression? rightParsed, out _)
-                && leftParsed!.LiteralKind == CheckLiteralKind.Long
-                && rightParsed!.LiteralKind == CheckLiteralKind.Long)
-            {
-                if (!TryResolveFieldName(leftParsed.ColumnName, colNames, sortOrder, out int lIdx, out SqlFailure? lUndecided))
-                {
-                    failure = lUndecided;
-                    return false;
-                }
-                if (!TryResolveFieldName(rightParsed.ColumnName, colNames, sortOrder, out int rIdx, out SqlFailure? rUndecided))
-                {
-                    failure = rUndecided;
-                    return false;
-                }
-                if (lIdx >= 0 && lIdx == rIdx && columns[lIdx].DataType.Kind == DdlTypeKind.Long)
-                {
-                    columnName = columns[lIdx].Name;
-                    return true;
-                }
-            }
-        }
-        failure = BindOpen("NotModelled.DdlCheckExpression", $"CHECK expression '{trimmed}' in CREATE TABLE is outside the recorded single-column comparison / Long AND-range subset");
+        failure = BindOpen("NotModelled.DdlCheckExpression", $"CHECK expression '{trimmed}' in CREATE TABLE is outside the recorded single-column / Long AND-range / two-column comparison subset");
         return false;
     }
 
@@ -3022,9 +3021,12 @@ public static class DdlBinder
                         }
                         if (hasCheck)
                         {
-                            if (route != SchemaRoute.Ado)
+                            // evidence/r-q44-ddl-alter-types/dropcon-check-*-ado,
+                            // evidence/r-q106-ready-gate/ddl-check-constraints-and-syntax-accdb-mdb (09167f3967.a1 calls 137, 239 DAO SQL):
+                            // both ADO and DAO SQL routes admit ALTER TABLE ... DROP CONSTRAINT <checkName>.
+                            if (route is not (SchemaRoute.Ado or SchemaRoute.Sql))
                             {
-                                return BindOpen("NotModelled.DdlAlterTable", $"ALTER TABLE DROP CONSTRAINT on CHECK constraint '{dropCon.ConstraintName}' via {route} is not recorded (evidence/r-q44-ddl-alter-types/dropcon-check-* records ADO only)");
+                                return BindOpen("NotModelled.DdlAlterTable", $"ALTER TABLE DROP CONSTRAINT on CHECK constraint '{dropCon.ConstraintName}' via {route} is not recorded");
                             }
                             boundPlan = new BoundDdl(
                                 stmt,

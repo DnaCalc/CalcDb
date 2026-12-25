@@ -997,10 +997,10 @@ public static class DdlParser
                 {
                     if (!isAlter)
                     {
-                        // evidence/r-q-cat-txn-lock/ii11-ado-check-constraint seq 23:
+                        // evidence/r-q-cat-txn-lock/ii11-ado-check-constraint seq 23,
+                        // evidence/r-q106-ready-gate/ddl-check-constraints-and-syntax-accdb-mdb (09167f3967.a1 calls 28):
                         // CREATE TABLE TC (ID INTEGER, W INTEGER CHECK (W > 0)) -> scode 0x80040E14, helpContext 5003292
-                        // (ACE 3292 "Syntax error in field definition."). Named inline and table-level CHECK in CREATE TABLE
-                        // remain refused by name (NotModelled.DdlCreateTableCheck).
+                        // (ACE 3292 "Syntax error in field definition.").
                         failure = Syntax(3292, SqlMessages.FieldDefinitionSyntaxError);
                         return null;
                     }
@@ -1399,12 +1399,17 @@ public static class DdlParser
             }
             if (allowAdoCheck && IsWord("CHECK"))
             {
-                // Named inline CHECK in CREATE TABLE (or ALTER TABLE ADD COLUMN) via ADO is not recorded; DAO keeps 3289.
+                if (!isAlter)
+                {
+                    // evidence/r-q106-ready-gate/ddl-check-constraints-and-syntax-accdb-mdb (09167f3967.a1 calls 27, 189):
+                    // named column-level CHECK in ADO CREATE TABLE fails ACE 3292 ("Syntax error in field definition.").
+                    failure = Syntax(3292, SqlMessages.FieldDefinitionSyntaxError);
+                    return null;
+                }
+                // Named inline CHECK in ALTER TABLE ADD COLUMN via ADO is not recorded; DAO keeps 3289.
                 failure = Open(
-                    isAlter ? "NotModelled.DdlAlterColumnCheck" : "NotModelled.DdlCreateTableCheck",
-                    isAlter
-                        ? "column-level CHECK constraint in ALTER TABLE ADD COLUMN via ADO is not modelled"
-                        : "CHECK constraint inside CREATE TABLE via ADO is not modelled");
+                    "NotModelled.DdlAlterColumnCheck",
+                    "column-level CHECK constraint in ALTER TABLE ADD COLUMN via ADO is not modelled");
                 return null;
             }
             failure = Syntax(3289, SqlMessages.ConstraintSyntaxError);
@@ -1477,13 +1482,8 @@ public static class DdlParser
                 if (!allowAdoCheck)
                 {
                     // DAO ANSI-89 mode: CONSTRAINT ... CHECK (...) -> 3289 (r-def-expr-sql/ddl-column-clauses: Cc15;
-                    // evidence/r-q34-ddl-sweep/alt-check-empty-accdb-dao).
+                    // evidence/r-q34-ddl-sweep/alt-check-empty-accdb-dao; evidence/r-q106-ready-gate/ddl-check-constraints-and-syntax-accdb-mdb 09167f3967.a1 calls 12, 14, 15, 176, 178).
                     failure = Syntax(3289, SqlMessages.ConstraintSyntaxError);
-                    return null;
-                }
-                if (!inAlter && name is null)
-                {
-                    failure = Open("NotModelled.DdlCreateTableCheck", "unnamed CHECK constraint inside CREATE TABLE via ADO is not recorded");
                     return null;
                 }
                 if (!ParseCheckExpression(out string? expr, out failure))
@@ -1500,10 +1500,13 @@ public static class DdlParser
 
         private bool ParseCheckExpression(out string? expression, out SqlFailure? failure)
         {
+            // evidence/r-q106-ready-gate/ddl-check-constraints-and-syntax-accdb-mdb (09167f3967.a1 calls 62-70, 72-76, 217-222):
+            // missing '(', empty/whitespace-only '()', unterminated single/double string, bracket, backtick, date literal,
+            // or EOF paren in an ADO CHECK constraint clause all fail ACE 3765 ("Syntax error in CHECK constraint clause.").
             expression = null;
             if (!TakeSymbol('('))
             {
-                failure = Open("NotModelled.DdlCheckSyntax", "expected '(' after CHECK");
+                failure = Syntax(3765, SqlMessages.CheckConstraintSyntaxError);
                 return false;
             }
             int start = _p;
@@ -1534,7 +1537,7 @@ public static class DdlParser
                     }
                     if (!closed)
                     {
-                        failure = Open("NotModelled.DdlCheckSyntax", "unterminated string literal in CHECK expression");
+                        failure = Syntax(3765, SqlMessages.CheckConstraintSyntaxError);
                         return false;
                     }
                     continue;
@@ -1544,7 +1547,7 @@ public static class DdlParser
                     int close = s.IndexOf(']', _p + 1);
                     if (close < 0)
                     {
-                        failure = Open("NotModelled.DdlCheckSyntax", "unterminated bracketed identifier in CHECK expression");
+                        failure = Syntax(3765, SqlMessages.CheckConstraintSyntaxError);
                         return false;
                     }
                     _p = close + 1;
@@ -1555,7 +1558,7 @@ public static class DdlParser
                     int close = s.IndexOf('`', _p + 1);
                     if (close < 0)
                     {
-                        failure = Open("NotModelled.DdlCheckSyntax", "unterminated backtick identifier in CHECK expression");
+                        failure = Syntax(3765, SqlMessages.CheckConstraintSyntaxError);
                         return false;
                     }
                     _p = close + 1;
@@ -1566,7 +1569,7 @@ public static class DdlParser
                     int close = s.IndexOf('#', _p + 1);
                     if (close < 0)
                     {
-                        failure = Open("NotModelled.DdlCheckSyntax", "unterminated date literal in CHECK expression");
+                        failure = Syntax(3765, SqlMessages.CheckConstraintSyntaxError);
                         return false;
                     }
                     _p = close + 1;
@@ -1592,14 +1595,14 @@ public static class DdlParser
             }
             if (depth != 0)
             {
-                failure = Open("NotModelled.DdlCheckSyntax", "unterminated '(' in CHECK expression");
+                failure = Syntax(3765, SqlMessages.CheckConstraintSyntaxError);
                 return false;
             }
             string body = s[start.._p].Trim();
             _p++; // consume matching ')'
             if (body.Length == 0)
             {
-                failure = Open("NotModelled.DdlCheckSyntax", "empty CHECK expression");
+                failure = Syntax(3765, SqlMessages.CheckConstraintSyntaxError);
                 return false;
             }
             expression = body;

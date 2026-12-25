@@ -327,9 +327,16 @@ public sealed class EditFrame : IDisposable
     /// Whether an ad-hoc ADO <c>Connection.Execute</c> or DAO <c>Database.Execute</c> single-row
     /// <c>INSERT ... VALUES</c> may evaluate SQL <c>CHECK</c> constraints on a Jet 4 MDB
     /// (<c>evidence/r-q30-sql-check/mdb-*</c>, <c>evidence/r-q31-sql-check-2/mdb-*</c>). MDB multi-row statements,
-    /// <c>INSERT ... SELECT</c>, <c>UPDATE</c>, and AutoNumber+CHECK stay refused.
+    /// <c>INSERT ... SELECT</c>, and AutoNumber+CHECK stay refused.
     /// </summary>
     public bool AllowMdbCheckInsert { get; init; }
+
+    /// <summary>
+    /// Whether a single-row autocommit DAO <c>Database.Execute</c> <c>UPDATE</c> may evaluate SQL <c>CHECK</c>
+    /// constraints on a Jet 4 MDB (<c>evidence/r-q106-ready-gate/ddl-check-constraints-and-syntax-accdb-mdb</c>
+    /// <c>09167f3967.a1</c> call 234: violating <c>UPDATE</c> fails 3317; satisfying MDB <c>UPDATE</c> stays refused).
+    /// </summary>
+    public bool AllowMdbCheckUpdate { get; init; }
 
     /// <summary>
     /// Whether an ad-hoc single-row autocommit ADO <c>Connection.Execute</c> <c>UPDATE</c> may assign <c>NULL</c> to a
@@ -3880,25 +3887,34 @@ public sealed class EditFrame : IDisposable
                 $"CHECK constraint {names} on {s.TableName}: file format cannot be verified without a physical writer");
         }
         PrivateOverlay? overlay = _workspace.OverlayOf(_table.Writer.File);
+        bool isMdbCheckUpdate = false;
         if (!_table.Writer.IsVerifiedAccdb(overlay))
         {
-            // r-q30-sql-check/mdb-sat-ado-exec, mdb-viol-ado-exec; r-q31-sql-check-2/mdb-* (11 questions):
+            // r-q30-sql-check/mdb-sat-ado-exec, mdb-viol-ado-exec; r-q31-sql-check-2/mdb-* (11 questions);
+            // evidence/r-q106-ready-gate/ddl-check-constraints-and-syntax-accdb-mdb (09167f3967.a1 call 234):
             // Jet 4 MDB CHECK enforcement is recorded for single-row autocommit INSERT ... VALUES (ADO & DAO,
-            // with/without dbFailOnError, Null, Text <>, two CHECKs, Required 3314 and field ValidationRule 3316)
-            // and DAO dynaset AddNew without a TableDef validation rule. MDB multi-row statements, MDB UPDATE/Edit,
-            // MDB table-type recordsets, MDB AutoNumber + CHECK, and MDB ADO recordsets remain Open.
-            bool allowedMdb = Mode == EditMode.AddNew
+            // with/without dbFailOnError, Null, Text <>, two CHECKs, Required 3314 and field ValidationRule 3316),
+            // DAO dynaset AddNew without a TableDef validation rule, and violating single-row autocommit DAO SQL
+            // UPDATE (3317). Satisfying MDB UPDATE, MDB multi-row statements, MDB table-type recordsets,
+            // MDB AutoNumber + CHECK, and MDB ADO recordsets remain Open.
+            bool allowedMdbInsert = Mode == EditMode.AddNew
                 && _workspace.Depth == 0
                 && _table.Writer.IsJet4Mdb(overlay)
                 && s.TableRule is null
                 && ((_workspace.InStatement && AllowMdbCheckInsert)
                     || (!_workspace.InStatement && ConflictSource == MutationErrorSource.Recordset && _cursor is PopulationCursor { ForwardOnly: false }));
-            if (!allowedMdb)
+            isMdbCheckUpdate = Mode == EditMode.Edit
+                && _workspace.Depth == 0
+                && _table.Writer.IsJet4Mdb(overlay)
+                && s.TableRule is null
+                && _workspace.InStatement
+                && AllowMdbCheckUpdate;
+            if (!allowedMdbInsert && !isMdbCheckUpdate)
             {
                 return new UpdateOutcome(
                     null,
                     MutationOpen.Rule,
-                    $"CHECK constraint {names} on {s.TableName}: Jet 4 MDB write enforcement is recorded only for single-row autocommit INSERT ... VALUES (ADO/DAO) and DAO recordset AddNew without a TableDef validation rule (r-q30-sql-check/mdb-*, r-q31-sql-check-2/mdb-*)");
+                    $"CHECK constraint {names} on {s.TableName}: Jet 4 MDB write enforcement is recorded only for single-row autocommit INSERT ... VALUES (ADO/DAO), DAO recordset AddNew without a TableDef validation rule, and violating single-row autocommit DAO SQL UPDATE (r-q30-sql-check/mdb-*, r-q31-sql-check-2/mdb-*, evidence/r-q106-ready-gate/ddl-check-constraints-and-syntax-accdb-mdb)");
             }
         }
         if (Mode == EditMode.Edit && _originals is not null)
@@ -3991,6 +4007,13 @@ public sealed class EditFrame : IDisposable
             // upd-viol-ado-rs; r-q-cat-txn-lock/ii11-ado-check-constraint #64-72; r-oledb-odbc/update-errors #208-228.
             return new UpdateOutcome(new MutationError(MutationError.RuleWithoutText, MutationErrorSource.Recordset, rejected[0].Name, s.TableName));
         }
+        if (isMdbCheckUpdate)
+        {
+            return new UpdateOutcome(
+                null,
+                MutationOpen.Rule,
+                $"CHECK constraint {names} on {s.TableName}: Jet 4 MDB satisfying SQL UPDATE on a CHECK table is not recorded (evidence/r-q106-ready-gate/ddl-check-constraints-and-syntax-accdb-mdb 09167f3967.a1 call 234 records violating UPDATE -> 3317 only)");
+        }
         if (allowTxnRsAutoCheckViol)
         {
             return new UpdateOutcome(
@@ -4016,17 +4039,25 @@ public sealed class EditFrame : IDisposable
             bool allAssignedLong = true;
             foreach (BoundCheckConstraint c in s.CheckConstraints)
             {
-                int ord = c.Column!.Ordinal;
-                if (_cells[ord].Assigned)
+                ColumnDescriptor?[] checkedCols = c.SecondColumn is not null ? [c.Column, c.SecondColumn] : [c.Column];
+                foreach (ColumnDescriptor? checkedCol in checkedCols)
                 {
-                    anyCheckedAssigned = true;
-                    if (CandidateValue(ord).Kind == NativeKind.Null)
+                    if (checkedCol is null)
                     {
-                        anyCheckedNull = true;
+                        continue;
                     }
-                    if (c.Column.TypeCode != NativeTypes.Long)
+                    int ord = checkedCol.Ordinal;
+                    if (_cells[ord].Assigned)
                     {
-                        allAssignedLong = false;
+                        anyCheckedAssigned = true;
+                        if (CandidateValue(ord).Kind == NativeKind.Null)
+                        {
+                            anyCheckedNull = true;
+                        }
+                        if (checkedCol.TypeCode != NativeTypes.Long)
+                        {
+                            allAssignedLong = false;
+                        }
                     }
                 }
             }

@@ -77,8 +77,14 @@ public sealed unsafe class Wave107SqlMicroClosersTests
             Assert.Equal([1], ReadSingleColumnInts(db, joined, param2));
         }
 
-        // Refused neighbour: multi-source FROM with derived table stays NotModelled.Subquery.
-        using BoundSelect? multi = BoundSelect.Prepare("SELECT a.x FROM CX AS a, (SELECT x FROM CX) AS b", db, out SqlFailure? multiFail);
+        // evidence/r-q106-ready-gate/sql-derived-tables-and-action-subqueries-accdb-mdb (a3cf534d2f.a1 calls 39, 64, 137):
+        // aliased derived table in a comma FROM list is admitted; unaliased derived table in a comma FROM stays NotModelled.Subquery.
+        using (BoundSelect commaDerived = Prepare(db, "SELECT a.x FROM CX AS a, (SELECT x FROM CX) AS b WHERE a.x = b.x ORDER BY a.x"))
+        {
+            Assert.Equal([1, 2], ReadSingleColumnInts(db, commaDerived, []));
+        }
+
+        using BoundSelect? multi = BoundSelect.Prepare("SELECT a.x FROM CX AS a, (SELECT x FROM CX)", db, out SqlFailure? multiFail);
         Assert.Null(multi);
         Assert.Equal("NotModelled.Subquery", multiFail?.NotModelled);
     }

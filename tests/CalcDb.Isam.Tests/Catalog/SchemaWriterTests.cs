@@ -2056,7 +2056,8 @@ public sealed partial class SchemaWriterTests
             Assert.Equal("V >= 25", added.Expression);
         }
 
-        // Fresh-session Jet 4 MDB adding a second CHECK on an existing LVAL page is not recorded and refuses without writing.
+        // evidence/r-q106-ready-gate/ddl-check-constraints-and-syntax-accdb-mdb (09167f3967.a1 call 207):
+        // Fresh-session Jet 4 MDB adding a second CHECK on an existing LVAL page succeeds and persists both CHECKs.
         byte[] mdbWithOneCheck;
         using (var setupMdb = new Session(Kept.AfterSetupImage("alt-check-empty-mdb-ado")))
         {
@@ -2067,10 +2068,13 @@ public sealed partial class SchemaWriterTests
         using (var freshMdb = new Session(mdbWithOneCheck))
         {
             SchemaOutcome mdbSecond = freshMdb.Writer().AddCheckConstraint(freshMdb.Workspace, new("T", "CK_B", "V", "V <= 100", SchemaRoute.Ado), 3, 3);
-            Assert.False(mdbSecond.Succeeded);
-            Assert.False(mdbSecond.PublishedAny);
-            Assert.Contains("Jet 4 MDB", mdbSecond.Refused?.NotWritten);
-            Assert.Equal(mdbWithOneCheck, freshMdb.File.Snapshot());
+            Assert.True(mdbSecond.Succeeded, mdbSecond.Refused?.NotWritten ?? mdbSecond.Accepted.Detail);
+            freshMdb.Close();
+            CatalogSnapshot cat = CatalogBootstrap.Open(freshMdb.Cache, D, freshMdb.Pages, out CatalogFailure? catFail)!;
+            Assert.Null(catFail);
+            IReadOnlyList<CheckConstraintCatalogEntry>? checks = CheckConstraintCatalog.Read(freshMdb.Cache, D, cat, freshMdb.Pages, out string? readFail);
+            Assert.Null(readFail);
+            Assert.Equal(2, CheckConstraintCatalog.ForTable(checks!, "T").Count);
         }
 
         // Fresh-session ACCDB adding a second CHECK after an earlier non-allocating publication (without a pending Close commit)

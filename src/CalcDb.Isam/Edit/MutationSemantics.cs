@@ -148,7 +148,8 @@ public sealed record BoundCheckConstraint(
     string Expression,
     ColumnDescriptor? Column,
     IMutationRule? Rule,
-    string? NotAdmitted);
+    string? NotAdmitted,
+    ColumnDescriptor? SecondColumn = null);
 
 /// <summary>The checks and defaults of one column (II-07 §14 MutationSemantics, per base column).</summary>
 public sealed class ColumnSemantics
@@ -782,14 +783,14 @@ public sealed class MutationSemantics : IDisposable
         for (int i = 0; i < lvPairs.Count; i++)
         {
             (string name, string expr) = lvPairs[i];
-            if (!TryMatchSingleColumnComparison(table, expr, out ColumnDescriptor? column, out string? reason))
+            if (!TryMatchSingleColumnComparison(table, expr, out ColumnDescriptor? column, out ColumnDescriptor? secondColumn, out string? reason))
             {
                 bound[i] = new BoundCheckConstraint(name, expr, null, null, reason);
                 continue;
             }
             // Bind as a full expression without BindFieldRule's implied-operand rewrite.
             IMutationRule? rule = binder.BindTableRule(table, expr, out string? notAdmitted);
-            bound[i] = new BoundCheckConstraint(name, expr, column, rule, rule is null ? (notAdmitted ?? "expression binder did not admit the CHECK constraint") : null);
+            bound[i] = new BoundCheckConstraint(name, expr, column, rule, rule is null ? (notAdmitted ?? "expression binder did not admit the CHECK constraint") : null, secondColumn);
         }
         return (bound, null, orderDisagrees);
     }
@@ -797,22 +798,52 @@ public sealed class MutationSemantics : IDisposable
     /// <summary>
     /// Admits the recorded CHECK expression shapes using the shared <see cref="CheckConstraintExpression"/> parser
     /// (<c>r-oledb-odbc/update-errors</c>, <c>r-q-cat-txn-lock/ii11-ado-check-constraint</c>,
-    /// <c>r-q30-sql-check/op-*</c>, <c>r-q31-sql-check-2/lit-*</c>).
+    /// <c>r-q30-sql-check/op-*</c>, <c>r-q31-sql-check-2/lit-*</c>,
+    /// <c>evidence/r-q106-ready-gate/ddl-check-constraints-and-syntax-accdb-mdb</c>).
     /// </summary>
     internal static bool TryMatchSingleColumnComparison(
         TableDefinition table,
         string expression,
         out ColumnDescriptor? column,
+        out ColumnDescriptor? secondColumn,
         out string? reason)
     {
         column = null;
-        if (!CheckConstraintExpression.TryParse(expression, out CheckConstraintExpression? parsed, out reason, allowCompoundAnd: true))
+        secondColumn = null;
+        if (!CheckConstraintExpression.TryParse(expression, out CheckConstraintExpression? parsed, out reason, allowCompoundAnd: true, allowTwoColumn: true))
         {
             return false;
         }
         if (!TryResolveColumn(table, parsed!.ColumnName, out ColumnDescriptor? matchedCol, out reason))
         {
             return false;
+        }
+
+        if (parsed.LiteralKind == CheckLiteralKind.Column)
+        {
+            if (matchedCol!.TypeCode != NativeTypes.Long)
+            {
+                reason = $"two-column CHECK left column '{matchedCol.Name}' has type 0x{matchedCol.TypeCode:X2}; only Long (0x04) columns are recorded";
+                return false;
+            }
+            if (!TryResolveColumn(table, parsed.RightColumnName!, out ColumnDescriptor? matchedRightCol, out reason))
+            {
+                return false;
+            }
+            if (matchedRightCol!.TypeCode != NativeTypes.Long)
+            {
+                reason = $"two-column CHECK right column '{matchedRightCol.Name}' has type 0x{matchedRightCol.TypeCode:X2}; only Long (0x04) columns are recorded";
+                return false;
+            }
+            if (matchedCol.Ordinal == matchedRightCol.Ordinal)
+            {
+                reason = $"two-column CHECK references the same column '{matchedCol.Name}' on both sides";
+                return false;
+            }
+            column = matchedCol;
+            secondColumn = matchedRightCol;
+            reason = null;
+            return true;
         }
 
         if (parsed.LiteralKind == CheckLiteralKind.Long)

@@ -213,9 +213,12 @@ public sealed class SelectFormsTests
         Assert.False(f3360!.IsNotModelled);
         Assert.Equal(3360, f3360.Number);
 
-        // Derived table combined with another FROM source stays NotModelled.Subquery.
-        using BoundSelect? multi = BoundSelect.Prepare("SELECT a.x FROM (SELECT x FROM ONE) AS a, ONE AS b", db, out SqlFailure? fSub);
-        Assert.Null(multi);
+        // evidence/r-q106-ready-gate/sql-derived-tables-and-action-subqueries-accdb-mdb (a3cf534d2f.a1 calls 39, 64, 137):
+        // aliased derived table combined with another FROM source in a comma list is admitted; unaliased stays refused.
+        Assert.Equal([1], ReadInts(db, "SELECT a.x FROM (SELECT x FROM ONE) AS a, ONE AS b ORDER BY a.x"));
+
+        using BoundSelect? unaliasedMulti = BoundSelect.Prepare("SELECT b.x FROM (SELECT x FROM ONE), ONE AS b", db, out SqlFailure? fSub);
+        Assert.Null(unaliasedMulti);
         Assert.Equal("NotModelled.Subquery", fSub?.NotModelled);
     }
 
