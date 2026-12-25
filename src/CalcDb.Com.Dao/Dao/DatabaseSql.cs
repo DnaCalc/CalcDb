@@ -1734,16 +1734,18 @@ internal static class ActionRoute
         }
         if (ddl
             && source == ActionErrorSource.Database
+            && !database.Exclusive
             && (database.Profile.IsAce || database.Profile.Format == FileFormat.Jet4)
             && database.Workspace.Transactions.Depth == 0
             && options == 128
             && outcome.Failure is { IsNotModelled: true, NotModelled: "NotModelled.DdlTableInUsePrecedence" } dropIndexedInUseFailure
             && dropIndexedInUseFailure.Message.Contains("meets ALTER TABLE error (3280)", StringComparison.Ordinal)
-            && ddlParsed is AlterTableStatement { Action: DropColumnsAlterAction { ColumnNames.Count: 1 } } alterDropIndexed)
+            && ddlParsed is AlterTableStatement { Action: DropColumnsAlterAction { ColumnNames.Count: 1 } } alterDropIndexed
+            && (database.Profile.IsAce || database.HasTableTypeHold(alterDropIndexed.TableName)))
         {
             // evidence/r-q102-ready-gate/ddl-txn-overlay-inuse-and-draft-props-accdb-mdb (6ca1ce97e1.a1 calls 120, 131, 141, 277):
-            // holding table-type (1), dynaset (2), or SELECT snapshot (4) on a table fails ALTER TABLE DROP COLUMN
-            // of an indexed column with 3211 strictly before 3280 on ACCDB and Jet 4 MDB (depth 0, dbFailOnError=128).
+            // on a shared open at depth 0 (dbFailOnError=128), holding table-type (1), dynaset (2), or SELECT snapshot (4)
+            // on ACCDB—or table-type (1) on Jet 4 MDB—fails ALTER TABLE DROP COLUMN of an indexed column with 3211 strictly before 3280.
             recordsAffected.Fail();
             database.ClearDdlRecordsAffectedOverride();
             return caller.Fail(3211, SqlMessages.TableInUse(alterDropIndexed.TableName));
@@ -2730,16 +2732,19 @@ internal static class ActionRoute
 /// Recorded external-database <c>IN '...'</c> / <c>[;DATABASE=...].T</c> SQL forms on same-format ACCDB and Jet 4 MDB
 /// databases (<c>evidence/r-fix-cat-txn/link-select-in-clause-forms-columns</c>, <c>1c51682b47.a1</c> calls 7, 17, 27, 37,
 /// 47, 57, 67, 78; <c>evidence/r-q97-ready-gate/linked-tables-in-clause-and-ddl-refreshed-accdb-mdb</c>, <c>0d00124a46.a1</c>
-/// calls 37–43, 154–160): missing <c>IN 'path'</c> on snapshot (<c>Type=4</c>) fails DAO 3024 (<c>Could not find file</c>),
+/// calls 37–43, 154–160; <c>evidence/r-q102-ready-gate/action-joined-readonly-and-external-in-accdb-mdb</c>, <c>8d25b5407e.a1</c>
+/// calls 173–183, 341–351): missing <c>IN 'path'</c> on snapshot (<c>Type=4</c>) fails DAO 3024 (<c>Could not find file</c>),
 /// while recorded existing same-format forms fail DAO 3251 (<c>Operation is not supported for this type of object.</c>)
 /// from <c>DAO.Database</c> without <c>IErrorInfo</c> (<c>Type=4</c> <c>InPath</c>/<c>BracketDot</c> and <c>Type=2</c>
 /// <c>InPath</c> on ACCDB &amp; MDB; <c>Type=4</c> <c>InEmptyWithConnect</c> and <c>Options=0</c> <c>INSERT...SELECT</c> /
-/// <c>SELECT INTO</c> on ACCDB; <c>Options=128</c> <c>INSERT...VALUES</c> and <c>UPDATE...SET</c> on ACCDB &amp; MDB).
+/// <c>SELECT INTO</c> on ACCDB; shared depth-0 <c>Options=128</c> <c>INSERT...VALUES</c>, <c>INSERT...SELECT</c> from existing
+/// local table, <c>UPDATE...SET</c>, <c>DELETE...WHERE</c>, and <c>SELECT...INTO...IN</c> from existing local table on ACCDB &amp; MDB).
 /// Columnless <c>Options=0</c> ACCDB <c>INSERT INTO T IN '&lt;file&gt;' SELECT &lt;unaliased expr&gt;, ... FROM T IN '&lt;file&gt;'</c>
 /// fails DAO 3352 (<c>No destination field name in INSERT INTO statement (&lt;expr&gt;).</c>) from <c>DAO.Database</c>
 /// without <c>IErrorInfo</c> (<c>evidence/r-def-cat-txn/link-select-in-clause-forms</c>, <c>9488b2e273.a1</c> call 57).
-/// Unrecorded neighbours (all-named/aliased/star/Options=128/MDB columnless <c>INSERT</c>, <c>DELETE IN</c>, cross-format,
-/// <c>Type=2</c> <c>BracketDot</c>, MDB <c>InEmptyWithConnect</c>, <c>Options=0</c> <c>INSERT...VALUES</c>/<c>UPDATE</c>) stay refused by name.
+/// Unrecorded neighbours (all-named/aliased/star/Options=128/MDB columnless <c>INSERT</c>, cross-format,
+/// <c>Type=2</c> <c>BracketDot</c>, MDB <c>InEmptyWithConnect</c>, <c>Options=0</c> <c>INSERT...VALUES</c>/<c>UPDATE</c>/<c>DELETE</c>/<c>SELECT INTO</c>,
+/// exclusive/in-transaction or missing-local-table external DML) stay refused by name.
 /// </summary>
 file static class ExternalInClauseRoute
 {
@@ -2813,20 +2818,40 @@ file static class ExternalInClauseRoute
             }
             return null;
         }
-        // evidence/r-q97-ready-gate/linked-tables-in-clause-and-ddl-refreshed-accdb-mdb (0d00124a46.a1 calls 41-42, 158-159),
-        // evidence/r-q102-ready-gate/action-joined-readonly-and-external-in-accdb-mdb (8d25b5407e.a1 calls 173-182, 341-350):
-        // Options=128 (dbFailOnError) INSERT VALUES, INSERT SELECT (local source), UPDATE, DELETE, and SELECT INTO targeting
-        // IN '<file>' on ACCDB and Jet 4 MDB fail DAO 3251 without mutating the external database.
+        // evidence/r-q97-ready-gate/linked-tables-in-clause-and-ddl-refreshed-accdb-mdb (0d00124a46.a1 calls 41-42, 158-159):
+        // Options=128 (dbFailOnError) INSERT INTO T (<cols>) IN '<file>' VALUES (...) and UPDATE T IN '<file>' SET ... -> 3251.
         if (options == 128
             && (TryParseInsertValuesWithIn(sql, out string actionPath)
-                || TryParseInsertSelectLocalSourceWithTargetIn(sql, out actionPath)
-                || TryParseUpdateWithIn(sql, out actionPath)
-                || TryParseDeleteWithIn(sql, out actionPath)
-                || TryParseSelectIntoTargetIn(sql, out actionPath))
+                || TryParseUpdateWithIn(sql, out actionPath))
             && IsExternalSameFormatTarget(database, actionPath, out _, out _, out _, out _, out _)
             && TryOpenSameFormatTarget(database, actionPath, out _, out _))
         {
             return FailExternalDao(database, caller, 3251, DaoErrors.NotSupportedForType, ref recordsAffected);
+        }
+        // evidence/r-q102-ready-gate/action-joined-readonly-and-external-in-accdb-mdb (8d25b5407e.a1 calls 175-182, 343-350):
+        // shared depth-0 Options=128 (dbFailOnError) INSERT SELECT (from existing local table), DELETE ... WHERE, and
+        // SELECT ... INTO ... IN '<file>' (from existing local table) on ACCDB and Jet 4 MDB fail DAO 3251 without mutating the external database.
+        if (options == 128
+            && !database.Exclusive
+            && database.Workspace.Transactions.Depth == 0)
+        {
+            string? r102TargetPath = null;
+            if (TryParseDeleteWithIn(sql, out string delPath))
+            {
+                r102TargetPath = delPath;
+            }
+            else if ((TryParseInsertSelectLocalSourceWithTargetIn(sql, out string insPath, out string localSrc)
+                    || TryParseSelectIntoTargetIn(sql, out insPath, out localSrc))
+                && database.Sql.Table(localSrc) is not null)
+            {
+                r102TargetPath = insPath;
+            }
+            if (r102TargetPath is not null
+                && IsExternalSameFormatTarget(database, r102TargetPath, out _, out _, out _, out _, out _)
+                && TryOpenSameFormatTarget(database, r102TargetPath, out _, out _))
+            {
+                return FailExternalDao(database, caller, 3251, DaoErrors.NotSupportedForType, ref recordsAffected);
+            }
         }
         return null;
     }
@@ -3567,9 +3592,10 @@ file static class ExternalInClauseRoute
         return false;
     }
 
-    private static bool TryParseInsertSelectLocalSourceWithTargetIn(string sql, out string targetPath)
+    private static bool TryParseInsertSelectLocalSourceWithTargetIn(string sql, out string targetPath, out string localSourceTable)
     {
         targetPath = "";
+        localSourceTable = "";
         int i = 0;
         SkipWs(sql, ref i);
         if (!TakeWord(sql, ref i, "INSERT") || !TakeWord(sql, ref i, "INTO") || !TakeIdentifier(sql, ref i))
@@ -3594,11 +3620,11 @@ file static class ExternalInClauseRoute
         {
             return false;
         }
-        if (!TakeIdentifier(sql, ref i))
+        if (!TakeIdentifierText(sql, ref i, out localSourceTable))
         {
             return false;
         }
-        return ScanOptionalWhereAndEnd(sql, ref i);
+        return ScanSimpleWhereAndEnd(sql, ref i);
     }
 
     private static bool TryParseDeleteWithIn(string sql, out string targetPath)
@@ -3614,12 +3640,13 @@ file static class ExternalInClauseRoute
         {
             return false;
         }
-        return ScanOptionalWhereAndEnd(sql, ref i);
+        return ScanSimpleWhereAndEnd(sql, ref i);
     }
 
-    private static bool TryParseSelectIntoTargetIn(string sql, out string targetPath)
+    private static bool TryParseSelectIntoTargetIn(string sql, out string targetPath, out string localSourceTable)
     {
         targetPath = "";
+        localSourceTable = "";
         int i = 0;
         SkipWs(sql, ref i);
         if (!TakeWord(sql, ref i, "SELECT"))
@@ -3641,6 +3668,10 @@ file static class ExternalInClauseRoute
                 foundInto = true;
                 break;
             }
+            if (PeekDisallowedClauseWord(sql, i, disallowStar: true))
+            {
+                return false;
+            }
             if (!AdvanceToken(sql, ref i, ref depth))
             {
                 return false;
@@ -3651,46 +3682,93 @@ file static class ExternalInClauseRoute
         {
             return false;
         }
-        if (!TakeWord(sql, ref i, "FROM") || !TakeIdentifier(sql, ref i))
+        if (!TakeWord(sql, ref i, "FROM") || !TakeIdentifierText(sql, ref i, out localSourceTable))
         {
             return false;
         }
-        return ScanOptionalWhereAndEnd(sql, ref i);
+        return ScanSimpleWhereAndEnd(sql, ref i);
     }
 
-    private static bool ScanOptionalWhereAndEnd(string sql, ref int i)
+    private static bool ScanSimpleWhereAndEnd(string sql, ref int i)
     {
         SkipWs(sql, ref i);
-        if (TakeWord(sql, ref i, "WHERE"))
+        if (!TakeWord(sql, ref i, "WHERE"))
         {
-            int depth = 0;
-            bool sawWhereTokens = false;
-            while (i < sql.Length)
-            {
-                SkipWs(sql, ref i);
-                if (i >= sql.Length)
-                {
-                    break;
-                }
-                if (depth == 0 && sql[i] == ';')
-                {
-                    i++;
-                    SkipWs(sql, ref i);
-                    return sawWhereTokens && i == sql.Length;
-                }
-                if (!AdvanceToken(sql, ref i, ref depth))
-                {
-                    return false;
-                }
-                sawWhereTokens = true;
-            }
-            return depth == 0 && sawWhereTokens;
+            return false;
         }
-        if (i < sql.Length && sql[i] == ';')
+        int depth = 0;
+        bool sawWhereTokens = false;
+        while (i < sql.Length)
         {
-            i++;
             SkipWs(sql, ref i);
+            if (i >= sql.Length)
+            {
+                break;
+            }
+            if (depth == 0 && sql[i] == ';')
+            {
+                i++;
+                SkipWs(sql, ref i);
+                return sawWhereTokens && i == sql.Length;
+            }
+            if (PeekDisallowedClauseWord(sql, i, disallowStar: false))
+            {
+                return false;
+            }
+            if (!AdvanceToken(sql, ref i, ref depth))
+            {
+                return false;
+            }
+            sawWhereTokens = true;
         }
-        return i == sql.Length;
+        return depth == 0 && sawWhereTokens;
+    }
+
+    private static bool TakeIdentifierText(string sql, ref int i, out string name)
+    {
+        name = "";
+        SkipWs(sql, ref i);
+        int start = i;
+        if (!TakeIdentifier(sql, ref i))
+        {
+            return false;
+        }
+        string raw = sql[start..i];
+        name = raw.Length >= 2 && ((raw[0] == '[' && raw[^1] == ']') || (raw[0] == '`' && raw[^1] == '`'))
+            ? raw[1..^1]
+            : raw;
+        return name.Length > 0;
+    }
+
+    private static bool PeekDisallowedClauseWord(string sql, int i, bool disallowStar)
+    {
+        if (i >= sql.Length)
+        {
+            return false;
+        }
+        if (disallowStar && sql[i] == '*')
+        {
+            return true;
+        }
+        if (!char.IsLetter(sql[i]) && sql[i] != '_')
+        {
+            return false;
+        }
+        int end = i + 1;
+        while (end < sql.Length && (char.IsLetterOrDigit(sql[end]) || sql[end] == '_'))
+        {
+            end++;
+        }
+        ReadOnlySpan<char> word = sql.AsSpan(i, end - i);
+        return word.Equals("ORDER", StringComparison.OrdinalIgnoreCase)
+            || word.Equals("GROUP", StringComparison.OrdinalIgnoreCase)
+            || word.Equals("HAVING", StringComparison.OrdinalIgnoreCase)
+            || word.Equals("UNION", StringComparison.OrdinalIgnoreCase)
+            || word.Equals("SELECT", StringComparison.OrdinalIgnoreCase)
+            || word.Equals("IN", StringComparison.OrdinalIgnoreCase)
+            || word.Equals("EXISTS", StringComparison.OrdinalIgnoreCase)
+            || (disallowStar && (word.Equals("DISTINCT", StringComparison.OrdinalIgnoreCase)
+                || word.Equals("DISTINCTROW", StringComparison.OrdinalIgnoreCase)
+                || word.Equals("TOP", StringComparison.OrdinalIgnoreCase)));
     }
 }

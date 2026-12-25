@@ -2634,12 +2634,17 @@ internal sealed unsafe class DatabaseObject : DaoObject
         if (hold != TableHold.None)
         {
             // evidence/r-q102-ready-gate/ddl-txn-overlay-inuse-and-draft-props-accdb-mdb (6ca1ce97e1.a1 calls 125, 135, 145, 280):
-            // holding any table-type (1), dynaset (2), or SELECT snapshot (4) Recordset on a local table at depth 0
-            // fails DAO TableDefs.Delete with 3211 ("already in use") from DAO.TableDefs on ACCDB and Jet 4 MDB.
-            if (hold == TableHold.Locked
+            // on a shared open at depth 0 for a local table outside relationships, holding table-type (1), dynaset (2),
+            // or SELECT snapshot (4) on ACCDB—or table-type (1) on Jet 4 MDB—fails DAO TableDefs.Delete with 3211 from DAO.TableDefs.
+            bool holdRecorded = Profile.IsAce
+                ? hold == TableHold.Locked
+                : Profile.Format == FileFormat.Jet4 && HasTableTypeHold(entry.Name);
+            if (holdRecorded
+                && !Exclusive
                 && entry.Type == 1
                 && _workspace.Transactions.Depth == 0
-                && (Profile.IsAce || Profile.Format == FileFormat.Jet4))
+                && Relationships(out _) is { } rels
+                && !rels.Any(r => NamesEqual(r.Table, entry.Name) || NamesEqual(r.ForeignTable, entry.Name)))
             {
                 return tableDefs.Fail(3211, DaoErrors.TableInUse(entry.Name));
             }
@@ -3898,9 +3903,13 @@ internal sealed unsafe class DatabaseObject : DaoObject
         if (ReadOnly)
         {
             // evidence/r-q102-ready-gate/action-joined-readonly-and-external-in-accdb-mdb (8d25b5407e.a1 calls 162, 330):
-            // shared read-only OpenDatabase(path, False, True) alone on ACCDB and Jet 4 MDB fails TableDefs.Append with 3027 from DAO.TableDefs.
+            // shared read-only OpenDatabase(path, False, True) alone at depth 0 on ACCDB and Jet 4 MDB fails
+            // TableDefs.Append of a valid non-duplicate table name with 3027 from DAO.TableDefs.
             if (!Exclusive
                 && !EverHadWriterPeer
+                && validName
+                && !tableDefs.ContainsName(draft.Name)
+                && _workspace.Transactions.Depth == 0
                 && !Engine.Sessions.Any(d => !ReferenceEquals(d, this) && !d.Closed && !d.ReadOnly && string.Equals(d.Name, Name, StringComparison.OrdinalIgnoreCase))
                 && (Profile.IsAce || Profile.Format == FileFormat.Jet4))
             {
@@ -7879,6 +7888,32 @@ internal sealed unsafe class DatabaseObject : DaoObject
     }
 
     internal void ForgetSqlCache() => _sql?.Forget();
+
+    internal bool HasTableTypeHold(string table)
+    {
+        foreach (IDatabaseRecordset r in _recordsets)
+        {
+            if (r is RecordsetObject { RecordsetType: 1 } && r.Holds(table) == TableHold.Locked)
+            {
+                return true;
+            }
+        }
+        foreach (DatabaseObject d in Engine.Sessions)
+        {
+            if (d.Closed || ReferenceEquals(d, this) || !ReferenceEquals(d._pooled, _pooled))
+            {
+                continue;
+            }
+            foreach (IDatabaseRecordset r in d._recordsets)
+            {
+                if (r is RecordsetObject { RecordsetType: 1 } && r.Holds(table) == TableHold.Locked)
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
 }
 
 /// <summary>

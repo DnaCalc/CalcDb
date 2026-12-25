@@ -106,14 +106,17 @@ public sealed unsafe class Wave189R102ComPwdReadOnlyInUseDraftParamsTests : ComM
             "Cannot change password on a shared open database.");
         Ok(Method(shDb, "Close"));
 
-        // Read-only exclusive open -> DAO 3027 (DAO.Database).
-        DatabaseObject roDb = OpenDaoPath(path, exclusive: true, readOnly: true);
-        AssertDaoError(
-            Method(roDb, "NewPassword", "", "pw1"),
-            3027,
-            "DAO.Database",
-            DaoErrors.ReadOnly);
-        Ok(Method(roDb, "Close"));
+        // Read-only exclusive open -> DAO 3027 (DAO.Database; recorded on ACCDB in 7874121c9e.a1 calls 21-22).
+        if (!isMdb)
+        {
+            DatabaseObject roDb = OpenDaoPath(path, exclusive: true, readOnly: true);
+            AssertDaoError(
+                Method(roDb, "NewPassword", "", "pw1"),
+                3027,
+                "DAO.Database",
+                DaoErrors.ReadOnly);
+            Ok(Method(roDb, "Close"));
+        }
 
         // Exclusive read/write open: wrong old password -> 3031; 21-char new password -> 3031; 20-char max succeeds.
         DatabaseObject exDb = OpenDaoPath(path, exclusive: true, readOnly: false);
@@ -248,9 +251,12 @@ public sealed unsafe class Wave189R102ComPwdReadOnlyInUseDraftParamsTests : ComM
         AssertDaoError(Method(rwDb, "OpenRecordset", $"SELECT ID, V, S FROM ExtT IN '{extPath}' ORDER BY ID", DbOpenSnapshot),
             3251, "DAO.Database", DaoErrors.NotSupportedForType);
 
-        // Negative boundaries: options=0 for DELETE/SELECT INTO targeting external IN stay refused.
+        // Negative boundaries: options=0, WHERE-less DELETE IN, and missing local source table stay refused by name.
         AssertNotModelled(Method(rwDb, "Execute", $"DELETE FROM ExtT IN '{extPath}' WHERE ID = 2", 0), "NotModelled.ExternalDatabaseAction");
+        AssertNotModelled(Method(rwDb, "Execute", $"DELETE FROM ExtT IN '{extPath}'", DbFailOnError), "NotModelled.ExternalDatabaseAction");
         AssertNotModelled(Method(rwDb, "Execute", $"SELECT ID, V, Label INTO ExtT2 IN '{extPath}' FROM A WHERE ID <= 3", 0), "NotModelled.ExternalDatabase");
+        AssertNotModelled(Method(rwDb, "Execute", $"SELECT ID, V, Label INTO ExtT2 IN '{extPath}' FROM NoSuchLocal WHERE ID <= 3", DbFailOnError), "NotModelled.ExternalDatabase");
+        AssertNotModelled(Method(rwDb, "Execute", $"INSERT INTO ExtT (ID, V, S) IN '{extPath}' SELECT ID, V, Label FROM NoSuchLocal WHERE ID <= 2", DbFailOnError), "NotModelled.ExternalDatabaseAction");
         Ok(Method(rwDb, "Close"));
 
         // Target DB remained completely unchanged.
@@ -285,24 +291,40 @@ public sealed unsafe class Wave189R102ComPwdReadOnlyInUseDraftParamsTests : ComM
         DispatchObject tds = Recover<DispatchObject>(Ok(Get(d, "TableDefs")));
         string inUseMsg = DaoErrors.TableInUse("TUse");
 
-        (string Source, int RsType)[] holders =
-        [
-            ("TUse", DbOpenTable),
-            ("SELECT * FROM TUse", DbOpenDynaset),
-            ("SELECT * FROM TUse", DbOpenSnapshot),
-        ];
+        // ACCDB recorded all three holders (table-type 1, dynaset 2, SELECT snapshot 4) across all 8 DDL ops (calls 117-146);
+        // Jet 4 MDB recorded table-type (1) across ADD/DROP indexed/DROP INDEX/DROP TABLE/TableDefs.Delete (calls 275-280)
+        // and SELECT snapshot (4) for ADD COLUMN / DROP TABLE (calls 283-286).
+        (string Source, int RsType, bool FullMatrixRecorded)[] holders = isMdb
+            ? [
+                ("TUse", DbOpenTable, true),
+                ("SELECT * FROM TUse", DbOpenSnapshot, false),
+            ]
+            : [
+                ("TUse", DbOpenTable, true),
+                ("SELECT * FROM TUse", DbOpenDynaset, true),
+                ("SELECT * FROM TUse", DbOpenSnapshot, true),
+            ];
 
-        foreach ((string source, int rsType) in holders)
+        foreach ((string source, int rsType, bool fullMatrixRecorded) in holders)
         {
             DispatchObject rs = Recover<DispatchObject>(Ok(Method(d, "OpenRecordset", source, rsType)));
             AssertDaoError(Method(d, "Execute", "ALTER TABLE TUse ADD COLUMN C LONG", DbFailOnError), 3211, "DAO.Database", inUseMsg);
-            AssertDaoError(Method(d, "Execute", "ALTER TABLE TUse DROP COLUMN B", DbFailOnError), 3211, "DAO.Database", inUseMsg);
-            AssertDaoError(Method(d, "Execute", "ALTER TABLE TUse DROP COLUMN A", DbFailOnError), 3211, "DAO.Database", inUseMsg);
-            AssertDaoError(Method(d, "Execute", "ALTER TABLE TUse DROP COLUMN NoSuchCol", DbFailOnError), 3211, "DAO.Database", inUseMsg);
-            AssertDaoError(Method(d, "Execute", "CREATE INDEX IX_TUse_B ON TUse (B)", DbFailOnError), 3211, "DAO.Database", inUseMsg);
-            AssertDaoError(Method(d, "Execute", "DROP INDEX IX_TUse_A ON TUse", DbFailOnError), 3211, "DAO.Database", inUseMsg);
             AssertDaoError(Method(d, "Execute", "DROP TABLE TUse", DbFailOnError), 3211, "DAO.Database", inUseMsg);
-            AssertDaoError(Method(tds, "Delete", "TUse"), 3211, "DAO.TableDefs", inUseMsg);
+            if (fullMatrixRecorded)
+            {
+                AssertDaoError(Method(d, "Execute", "ALTER TABLE TUse DROP COLUMN B", DbFailOnError), 3211, "DAO.Database", inUseMsg);
+                AssertDaoError(Method(d, "Execute", "ALTER TABLE TUse DROP COLUMN A", DbFailOnError), 3211, "DAO.Database", inUseMsg);
+                AssertDaoError(Method(d, "Execute", "ALTER TABLE TUse DROP COLUMN NoSuchCol", DbFailOnError), 3211, "DAO.Database", inUseMsg);
+                AssertDaoError(Method(d, "Execute", "CREATE INDEX IX_TUse_B ON TUse (B)", DbFailOnError), 3211, "DAO.Database", inUseMsg);
+                AssertDaoError(Method(d, "Execute", "DROP INDEX IX_TUse_A ON TUse", DbFailOnError), 3211, "DAO.Database", inUseMsg);
+                AssertDaoError(Method(tds, "Delete", "TUse"), 3211, "DAO.TableDefs", inUseMsg);
+            }
+            else
+            {
+                // Unrecorded Jet 4 MDB snapshot TableDefs.Delete and DROP COLUMN <indexed> stay refused by name.
+                AssertNotModelled(Method(d, "Execute", "ALTER TABLE TUse DROP COLUMN A", DbFailOnError), "NotModelled.DdlTableInUsePrecedence");
+                AssertNotModelled(Method(tds, "Delete", "TUse"), "NotModelled.TableDefsDeleteInUse");
+            }
             Ok(Method(rs, "Close"));
         }
 
@@ -355,27 +377,51 @@ public sealed unsafe class Wave189R102ComPwdReadOnlyInUseDraftParamsTests : ComM
         Ok(Put(f1, "ValidationText", "not bad"));
         Ok(Put(f1, "Required", true));
         Ok(Put(f1, "AllowZeroLength", true));
-        Ok(Put(f1, "OrdinalPosition", (short)2));
+        Ok(Put(f1, "OrdinalPosition", (short)(isMdb ? 1 : 2)));
         Ok(Put(f1, "Size", 50));
-        Ok(Put(f1, "Attributes", 2));
-        Ok(Put(f1, "Size", 300));
+        if (!isMdb)
+        {
+            Ok(Put(f1, "Attributes", 2));
+            Ok(Put(f1, "Size", 300));
+        }
+        else
+        {
+            // Unrecorded Jet 4 MDB Text Size > 255 stays refused by name.
+            AssertNotModelled(Put(f1, "Size", 300), "NotModelled.DraftFieldSizePut");
+        }
         Ok(Put(f1, "Type", (short)12));
         Ok(Put(f1, "Type", (short)10));
         Ok(Put(f1, "Size", 45));
 
-        // Post-Fields.Append, pre-TableDefs.Append mutations on S1.
+        // Post-Fields.Append, pre-TableDefs.Append mutations on S1 (recorded on ACCDB calls 182-184; MDB Size stays refused).
         Ok(Method(flds, "Append", f1));
-        Ok(Put(f1, "Size", 60));
-        Ok(Put(f1, "DefaultValue", "'def'"));
-        Ok(Put(f1, "OrdinalPosition", (short)1));
+        if (!isMdb)
+        {
+            Ok(Put(f1, "Size", 60));
+            Ok(Put(f1, "DefaultValue", "'def'"));
+            Ok(Put(f1, "OrdinalPosition", (short)1));
+        }
+        else
+        {
+            AssertNotModelled(Put(f1, "Size", 60), "NotModelled.DraftFieldSizePut");
+        }
+        AssertNotModelled(Put(f1, "Type", (short)12), "NotModelled.DraftFieldType");
 
-        // Long AutoNumber field ID: OrdinalPosition=0 reorders ahead of S1; Size=8 accepted pre-Append; AllowZeroLength=True -> 3219; Type=999 -> 3259.
+        // Long AutoNumber field ID: OrdinalPosition=0 reorders ahead of S1; ACCDB records Size=8 -> 4, AllowZeroLength -> 3219, Type=999 -> 3259.
         DispatchObject f0 = Recover<DispatchObject>(Ok(Method(td, "CreateField", "ID", 4)));
         Ok(Put(f0, "Attributes", 17));
         Ok(Put(f0, "OrdinalPosition", (short)0));
-        Ok(Put(f0, "Size", 8));
-        AssertDaoError(Put(f0, "AllowZeroLength", true), 3219, "DAO.Field", DaoErrors.InvalidOperation);
-        AssertDaoError(Put(f0, "Type", (short)999), 3259, "DAO.Field", DaoErrors.InvalidFieldType);
+        if (!isMdb)
+        {
+            Ok(Put(f0, "Size", 8));
+            AssertDaoError(Put(f0, "AllowZeroLength", true), 3219, "DAO.Field", DaoErrors.InvalidOperation);
+            AssertDaoError(Put(f0, "Type", (short)999), 3259, "DAO.Field", DaoErrors.InvalidFieldType);
+        }
+        else
+        {
+            AssertNotModelled(Put(f0, "Size", 8), "NotModelled.DraftFieldSizePut");
+            AssertNotModelled(Put(f0, "Type", (short)999), "NotModelled.DraftFieldType");
+        }
         Ok(Method(flds, "Append", f0));
 
         // Long field N2: OrdinalPosition=2 (note: Required=True on DAO-appended Long is a CalcDb.Catalog SchemaWriter.cs:1107 dependency).
@@ -386,14 +432,22 @@ public sealed unsafe class Wave189R102ComPwdReadOnlyInUseDraftParamsTests : ComM
         Ok(Put(f2, "OrdinalPosition", (short)2));
         Ok(Method(flds, "Append", f2));
 
-        // Negative boundary: Size <= 0 on draft Field stays refused (NotModelled.DraftFieldSizePut).
+        // Negative boundaries: Size <= 0 and non-integer VARIANT Size/Type stay refused.
         DispatchObject fNeg = Recover<DispatchObject>(Ok(Method(td, "CreateField", "Neg", 10, 10)));
         AssertNotModelled(Put(fNeg, "Size", 0), "NotModelled.DraftFieldSizePut");
         AssertNotModelled(Put(fNeg, "Size", -5), "NotModelled.DraftFieldSizePut");
+        AssertNotModelled(Put(fNeg, "Size", "50"), "NotModelled.DraftFieldSizePut");
+        AssertNotModelled(Put(fNeg, "Type", "999"), "NotModelled.DraftFieldType");
 
         // TableDefs.Append persists table.
         DispatchObject tds = Recover<DispatchObject>(Ok(Get(d, "TableDefs")));
         Ok(Method(tds, "Append", td));
+
+        // Negative boundary: attached TableDef.CreateField unappended Field.Size/Type=12 stay refused.
+        DispatchObject liveTd = Item(tds, "DraftT");
+        DispatchObject attachedNewFld = Recover<DispatchObject>(Ok(Method(liveTd, "CreateField", "ExtraTxt", 10, 20)));
+        AssertNotModelled(Put(attachedNewFld, "Size", 40), "NotModelled.DraftFieldSizePut");
+        AssertNotModelled(Put(attachedNewFld, "Type", (short)12), "NotModelled.DraftFieldType");
 
         // Verify draft Long Field.Required=True is accepted on put (COM layer) while TableDefs.Append still surfaces
         // CalcDb.Catalog SchemaWriter's honest refusal until lower-layer Long Required persistence is added.
@@ -430,7 +484,7 @@ public sealed unsafe class Wave189R102ComPwdReadOnlyInUseDraftParamsTests : ComM
         DispatchObject p1 = Item(pf, 1);
         Assert.Equal("S1", TextValue(Ok(Get(p1, "Name"))));
         Assert.Equal((short)10, Int16Value(Ok(Get(p1, "Type"))));
-        Assert.Equal(60, Int32Value(Ok(Get(p1, "Size"))));
+        Assert.Equal(isMdb ? 45 : 60, Int32Value(Ok(Get(p1, "Size"))));
         Assert.Equal(2, Int32Value(Ok(Get(p1, "Attributes"))));
         Assert.True(BoolValue(Ok(Get(p1, "Required"))));
         Assert.True(BoolValue(Ok(Get(p1, "AllowZeroLength"))));

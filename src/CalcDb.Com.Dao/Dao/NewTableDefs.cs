@@ -554,6 +554,7 @@ internal sealed unsafe class NewFieldObject : DaoObject
         .Put("AllowZeroLength", (self, args) => { nint val = args[^1]; return ForwardOrDraft(self, "AllowZeroLength", InvokeKind.PropertyPut, args, f => f.SetAllowZeroLength(val)); });
 
     private readonly bool _isJet4;
+    private readonly bool _forAttachedTable;
     private bool _refreshed;
     private int _attributes;
     private short _ordinalPosition;
@@ -809,7 +810,7 @@ internal sealed unsafe class NewFieldObject : DaoObject
                 // evidence/r-fix-cat-txn/create-cx-types-accdb (4bc0cb15ada7):
                 // attached CreateField(name, 101..109) on ACCDB returns a draft Field (Type=101..109, Size=4, Attributes=0)
                 // ready for TableDef.Fields.Append.
-                var cxField = new NewFieldObject(engine, fieldName, (short)t, size: 4, isAttachedDecimal: false);
+                var cxField = new NewFieldObject(engine, fieldName, (short)t, size: 4, isAttachedDecimal: false, forAttachedTable: forAttachedTable);
                 CallResult cxResult = Object(cxField);
                 cxField.Release();
                 return cxResult;
@@ -828,7 +829,7 @@ internal sealed unsafe class NewFieldObject : DaoObject
             }
             // evidence/r-q47-bigint-expr-edges/bi-dao-createfield-addnew-accdb:
             // draft CreateField("B", 16) returns a draft Field with Type=19, Size=8, Attributes=0 before Append.
-            var biField = new NewFieldObject(engine, fieldName, type: 19, size: 8, isAttachedDecimal: false, extendedKind: DraftExtendedKind.BigInt);
+            var biField = new NewFieldObject(engine, fieldName, type: 19, size: 8, isAttachedDecimal: false, extendedKind: DraftExtendedKind.BigInt, forAttachedTable: forAttachedTable);
             CallResult biResult = Object(biField);
             biField.Release();
             return biResult;
@@ -845,7 +846,7 @@ internal sealed unsafe class NewFieldObject : DaoObject
             }
             // evidence/r-q49-dt2-draftprops/dt2-dao-createfield-addnew-accdb:
             // draft CreateField("D", 26) returns a draft Field with Type=20, Size=42, Attributes=0 before Append.
-            var dt2Field = new NewFieldObject(engine, fieldName, type: 20, size: 42, isAttachedDecimal: false, extendedKind: DraftExtendedKind.DateTime2);
+            var dt2Field = new NewFieldObject(engine, fieldName, type: 20, size: 42, isAttachedDecimal: false, extendedKind: DraftExtendedKind.DateTime2, forAttachedTable: forAttachedTable);
             CallResult dt2Result = Object(dt2Field);
             dt2Field.Release();
             return dt2Result;
@@ -855,7 +856,7 @@ internal sealed unsafe class NewFieldObject : DaoObject
             // evidence/r-q46-dao-ddl-multi/cf-attached-decimal-accdb, cf-attached-decimal-mdb,
             // evidence/r-q53-conv-abspos-subq-loc/dao-draft-decimal-accdb, dao-draft-decimal-mdb:
             // both draft and attached CreateField(name, 20[, 16]) return a draft Field with Type=16, Size=8, Attributes=0.
-            var decField = new NewFieldObject(engine, fieldName, type: DbBigInt, size: 8, isAttachedDecimal: true, isJet4: isJet4);
+            var decField = new NewFieldObject(engine, fieldName, type: DbBigInt, size: 8, isAttachedDecimal: true, isJet4: isJet4, forAttachedTable: forAttachedTable);
             CallResult decResult = Object(decField);
             decField.Release();
             return decResult;
@@ -906,7 +907,7 @@ internal sealed unsafe class NewFieldObject : DaoObject
             default:
                 return CallResult.Fail(Failure.NotModelled("NotModelled.DaoCreateFieldType", $"CreateField of DAO type {t} is not recorded"));
         }
-        var field = new NewFieldObject(engine, fieldName, (short)t, resolvedSize, isAttachedDecimal: false, isJet4: isJet4);
+        var field = new NewFieldObject(engine, fieldName, (short)t, resolvedSize, isAttachedDecimal: false, isJet4: isJet4, forAttachedTable: forAttachedTable);
         CallResult result = Object(field);
         field.Release();
         return result;
@@ -1105,19 +1106,26 @@ internal sealed unsafe class NewFieldObject : DaoObject
 
     private CallResult SetType(nint value)
     {
-        if (Args.Int32(value, null) is not int typeVal)
+        VarType vt = Args.TypeOf(value);
+        if (vt is not (VarType.I2 or VarType.I4) || Args.Int32(value, null) is not int typeVal)
         {
-            return CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldType", "a draft field's Type put of a value that is not a number (dbLong, dbText, and dbMemo are accepted)"));
+            return CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldType", $"a draft field's Type put of a {vt} value (integer dbLong, dbText, and dbMemo are accepted)"));
         }
-        if (typeVal == 999)
+        if (AppendedTo is not null)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldType", "Field.Type put after draft Fields.Append is not recorded"));
+        }
+        if (!_forAttachedTable && !_isJet4 && typeVal == 999)
         {
             // evidence/r-q102-ready-gate/ddl-txn-overlay-inuse-and-draft-props-accdb-mdb (6ca1ce97e1.a1 call 190):
-            // invalid draft Field.Type = 999 fails DAO 3259 ("Invalid field data type.") from DAO.Field without IErrorInfo.
+            // invalid ACCDB draft Field.Type = 999 pre-Fields.Append fails DAO 3259 ("Invalid field data type.") from DAO.Field without IErrorInfo.
             return Fail(3259, DaoErrors.InvalidFieldType);
         }
-        if (typeVal is not (DbLong or DbText or DbMemo))
+        bool allowedTarget = typeVal is DbLong or DbText
+            || (!_forAttachedTable && typeVal == DbMemo);
+        if (!allowedTarget)
         {
-            return CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldType", $"a draft field's Type put of {typeVal.ToString(System.Globalization.CultureInfo.InvariantCulture)} (dbLong, dbText, and dbMemo are accepted)"));
+            return CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldType", $"a draft field's Type put of {typeVal.ToString(System.Globalization.CultureInfo.InvariantCulture)} (dbLong, dbText, and draft dbMemo are accepted)"));
         }
         short newType = (short)typeVal;
         // BUG-CRB-090 + evidence/r-q102-ready-gate/ddl-txn-overlay-inuse-and-draft-props-accdb-mdb (6ca1ce97e1.a1 calls 178-180, 299-301):
@@ -1140,16 +1148,25 @@ internal sealed unsafe class NewFieldObject : DaoObject
     private CallResult SetSize(nint value)
     {
         // evidence/r-q102-ready-gate/ddl-txn-overlay-inuse-and-draft-props-accdb-mdb (6ca1ce97e1.a1 calls 175, 177, 180, 182, 188, 298, 301):
-        // positive Int32 Field.Size put on an unappended draft dbText or dbLong Field (pre- or post-Fields.Append)
-        // is accepted (including >255 on Text until TableDefs.Append and Size=8 on Long which persists as 4).
-        if (Args.Int32(value, null) is int sizeVal
+        // - ACCDB draft TableDef Field: positive integer Size on dbText (pre- or post-Fields.Append, including >255 until TableDefs.Append)
+        //   and on dbLong pre-Fields.Append (Size=8 accepted, persists as 4).
+        // - Jet 4 MDB draft TableDef Field: positive integer Size <= 255 on dbText pre-Fields.Append.
+        VarType vt = Args.TypeOf(value);
+        if (!_forAttachedTable
+            && vt is VarType.I2 or VarType.I4
+            && Args.Int32(value, null) is int sizeVal
             && sizeVal > 0
             && !IsAttachedDecimal
-            && ExtendedKind == DraftExtendedKind.None
-            && Type is DbText or DbLong)
+            && ExtendedKind == DraftExtendedKind.None)
         {
-            Size = sizeVal;
-            return CallResult.Nothing;
+            bool recorded = !_isJet4
+                ? (Type == DbText || (Type == DbLong && AppendedTo is null))
+                : (Type == DbText && AppendedTo is null && sizeVal <= 255);
+            if (recorded)
+            {
+                Size = sizeVal;
+                return CallResult.Nothing;
+            }
         }
         return CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldSizePut", "Field.Size put on an unappended draft Field is not recorded"));
     }
@@ -1276,10 +1293,11 @@ internal sealed unsafe class NewFieldObject : DaoObject
         return CallResult.Nothing;
     }
 
-    public NewFieldObject(EngineState engine, string name, short type, int size, bool isAttachedDecimal = false, DraftExtendedKind extendedKind = DraftExtendedKind.None, bool isJet4 = false)
+    public NewFieldObject(EngineState engine, string name, short type, int size, bool isAttachedDecimal = false, DraftExtendedKind extendedKind = DraftExtendedKind.None, bool isJet4 = false, bool forAttachedTable = false)
         : base(Decl, Vtable, engine, "DAO.Field")
     {
         _isJet4 = isJet4;
+        _forAttachedTable = forAttachedTable;
         Name = name;
         Type = type;
         Size = size;
