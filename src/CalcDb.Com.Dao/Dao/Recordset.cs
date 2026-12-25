@@ -2201,7 +2201,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
                 }
                 try
                 {
-                    TargetSession.RefreshTablePagesBeforeWrite(TableName, targetDataPages: [optRow.Page], refreshExternalDataPages: false, retireEditContext: false);
+                    TargetSession.RefreshTablePagesBeforeWrite(_entry.Name, targetDataPages: [optRow.Page], refreshExternalDataPages: false, retireEditContext: false);
                 }
                 catch
                 {

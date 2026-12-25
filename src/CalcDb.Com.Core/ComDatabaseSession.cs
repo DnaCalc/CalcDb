@@ -265,7 +265,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
                     else
                     {
                         _tableExclusiveLocks[tableDefPage] = (1, res.Grant);
-                        if (fullPath.Length > 0)
+                        if (fullPath.Length > 0 && !_tableOpenLocks.ContainsKey(tableDefPage))
                         {
                             SameThreadOsLockTracker.Register(this, fullPath, isTable: true, tableDefPage);
                         }
@@ -1185,11 +1185,11 @@ public sealed class ComDatabaseSession : IPublicationTarget
         RefreshTablePagesBeforeWrite(targetTableName, targetDataPages: null, refreshExternalDataPages: true, retireEditContext: true);
 
     /// <summary>
-    /// Refresh page 0/1, metadata, usage-map, index, LVAL, and optionally specific <paramref name="targetDataPages"/>
-    /// (or all data pages when <paramref name="refreshExternalDataPages"/> is true) of <paramref name="targetTableName"/>.
-    /// In-process peer writes tracked by <see cref="InProcessFileCoordinator"/> are always refreshed for the table's
-    /// data pages; when <paramref name="refreshExternalDataPages"/> is false, unrelated cached data pages of the table
-    /// stay stale across external OS writes within <c>dbPageTimeout</c>
+    /// Refresh page 0/1, metadata, usage-map, index, LVAL, and either all owned/free data pages (when
+    /// <paramref name="refreshExternalDataPages"/> is true) or only the specific <paramref name="targetDataPages"/>
+    /// (when <paramref name="refreshExternalDataPages"/> is false) of <paramref name="targetTableName"/>.
+    /// When <paramref name="refreshExternalDataPages"/> is false, unrelated cached data pages of the table stay stale
+    /// within <c>dbPageTimeout</c>
     /// (<c>evidence/r-lock-3-4-txn/txn-local-xproc-far-row</c> <c>e904f2552d.a1</c> calls b:19, b:41;
     /// <c>evidence/r-lock-3-4-txn/write-timing-optimistic-seechanges</c> <c>234b7b14d3.a1</c> call 15).
     /// </summary>
@@ -1718,7 +1718,10 @@ public sealed class ComDatabaseSession : IPublicationTarget
                 }
                 foreach (ulong tablePage in _tableExclusiveLocks.Keys)
                 {
-                    SameThreadOsLockTracker.Unregister(this, fullPath, isTable: true, tablePage);
+                    if (!_tableOpenLocks.ContainsKey(tablePage))
+                    {
+                        SameThreadOsLockTracker.Unregister(this, fullPath, isTable: true, tablePage);
+                    }
                 }
                 foreach (ulong page in _pageEditLocks.Keys)
                 {
@@ -2219,7 +2222,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
                 return false;
             }
             _tableOpenLocks[tableDefPage] = (1, readGrant, intentRes.Grant);
-            if (_fullPath.Length > 0)
+            if (_fullPath.Length > 0 && !_tableExclusiveLocks.ContainsKey(tableDefPage))
             {
                 SameThreadOsLockTracker.Register(this, _fullPath, isTable: true, tableDefPage);
             }

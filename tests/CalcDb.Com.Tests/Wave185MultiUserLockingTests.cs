@@ -12,13 +12,14 @@ namespace CalcDb.Com.Tests;
 /// <item><c>evidence/r-lock-3-4-txn/write-timing-optimistic-seechanges</c> (<c>234b7b14d3.a1</c> calls 7-23, b:6-b:40):
 /// <c>OpenRecordset("SELECT ...", dbOpenDynaset, dbSeeChanges, dbOptimistic)</c> admission and optimistic cross-process
 /// <c>Update</c> preserving concurrent same-page updates and inserts.</item>
-/// <item><c>evidence/r-lock-3-4-txn/write-original-unconflicting</c> (<c>6ac30defa1.a1</c> calls 15-40) and
+/// <item><c>evidence/r-lock-3-4-txn/write-original-unconflicting</c> (<c>6ac30defa1.a1</c> calls 15-74) and
 /// <c>evidence/r-lock-3-4-txn/write-original-same-row</c>: optimistic <c>3197</c> conflict detection on external
 /// same-row change, retry overwrite, and external OS <c>3260</c> lock refusal keeping <c>EditMode = 1</c>.</item>
 /// <item><c>evidence/r-lock-3-4-txn/write-ddl-vs-open-transaction</c> (<c>bc9e5dc345.a1</c> calls 8-25, b:6-b:51) and
-/// <c>evidence/r-fix-cat-txn/write-ddl-vs-open-transaction-ddl-first</c> (<c>b883d321ff.a1</c>): uncommitted DML table
-/// holds refusing same-transaction DDL with <c>3211</c> and peer DDL with <c>3262</c> while admitting peer
-/// <c>SELECT</c> and post-<c>Rollback</c> DDL, plus DDL-first exclusive lock retention across the transaction.</item>
+/// <c>evidence/r-fix-cat-txn/write-ddl-vs-open-transaction-ddl-first</c> (<c>b883d321ff.a1</c>, peer-DDL <c>3262</c>
+/// and post-rollback release; peer <c>SELECT</c> <c>3261</c> stays Open): uncommitted DML table holds refusing
+/// same-transaction DDL with <c>3211</c> and peer DDL with <c>3262</c> while admitting peer <c>SELECT</c> and
+/// post-<c>Rollback</c> DDL, plus DDL-first exclusive lock retention across the transaction.</item>
 /// <item><c>evidence/r-lock-3-4-txn/txn-local-xproc-far-row</c> (<c>e904f2552d.a1</c> calls 18-38, b:18-b:41):
 /// PK-targeted <c>UPDATE</c> avoiding far-page cache pollution so uncached far pages load fresh while cached pages
 /// stay stale within <c>dbPageTimeout</c>.</item>
@@ -83,12 +84,19 @@ public sealed unsafe class Wave185MultiUserLockingTests : ComManagedTestBase
         Assert.Equal([(1, 9002, 0), (2, 8002, 1), (64, 640, 1), (200, 2000, 0)], ReadIdNVRows(dbCheck, "SELECT ID, N, V FROM T WHERE ID IN (1, 2, 64, 200) ORDER BY ID"));
         Assert.Equal(2, ReadSingleInt32(dbCheck, "SELECT N FROM U WHERE ID = 1"));
         Ok(Method(dbCheck, "Close"));
+
+        // Negative boundary: Jet 4 MDB (2, 512, 3) has no retained record and stays refused by name.
+        string mdbPath = CopyFixture(RLock34TxnMainMdbSha, "w185-seechanges.mdb");
+        DBEngineObject engMdb = CreateDaoEngine(fresh: true);
+        DatabaseObject dbMdb = OpenDaoPath(mdbPath, exclusive: false, readOnly: false, engine: engMdb);
+        AssertNotModelled(Method(dbMdb, "OpenRecordset", "SELECT * FROM T WHERE ID = 1", 2, 512, 3), "NotModelled.OpenRecordsetQueryLockEdit");
+        Ok(Method(dbMdb, "Close"));
     }
 
     [Fact]
     public void Optimistic_update_detects_external_same_row_3197_and_external_os_page_lock_3260()
     {
-        // evidence/r-lock-3-4-txn/write-original-unconflicting (6ac30defa1.a1 calls 15-40) and
+        // evidence/r-lock-3-4-txn/write-original-unconflicting (6ac30defa1.a1 calls 15-74) and
         // cross-process optimistic Update against an active external OS page lock (DAO 3260, EditMode kept at 1):
         string path = CopyFixture(RLock34TxnMainAccdbSha, "w185-optimistic-conflicts.accdb");
 
@@ -229,8 +237,10 @@ public sealed unsafe class Wave185MultiUserLockingTests : ComManagedTestBase
         Ok(Method(dbB, "Close"));
         Ok(Method(dbA, "Close"));
 
-        // Verify DDL-first inside BeginTrans (evidence/r-fix-cat-txn/write-ddl-vs-open-transaction-ddl-first b883d321ff.a1):
-        // ALTER TABLE -> INSERT INTO U both succeed on a (not blocked by 3211), block peer DDL with 3262, and release on Rollback.
+        // Verify DDL-first inside BeginTrans (evidence/r-fix-cat-txn/write-ddl-vs-open-transaction-ddl-first b883d321ff.a1,
+        // peer-DDL 3262 + post-rollback release; peer SELECT 3261 stays Open):
+        // ALTER TABLE -> INSERT INTO U -> OpenRecordset("U", 2) + Close -> Rollback + Close leaves zero leaked
+        // SameThreadOsLockTracker entries.
         string ddlFirstPath = CopyFixture(RLock34TxnMainAccdbSha, "w185-ddl-first-vs-txn.accdb");
         DBEngineObject engD1 = CreateDaoEngine(fresh: true);
         DatabaseObject dbD1 = OpenDaoPath(ddlFirstPath, exclusive: false, readOnly: false, engine: engD1);
@@ -243,6 +253,8 @@ public sealed unsafe class Wave185MultiUserLockingTests : ComManagedTestBase
         Ok(Method(wsD1, "BeginTrans"));
         Ok(Method(dbD1, "Execute", "ALTER TABLE U ADD COLUMN Za LONG", 128));
         Ok(Method(dbD1, "Execute", "INSERT INTO U (ID, N, W) VALUES (10, 10, 'in-txn')", 128));
+        DispatchObject rsD1 = Recover<DispatchObject>(Ok(Method(dbD1, "OpenRecordset", "U", 2)));
+        Ok(Method(rsD1, "Close"));
 
         Assert.Equal(3262, Fail(Method(dbD2, "Execute", "ALTER TABLE U ADD COLUMN Zb LONG", 128)).Number);
         Assert.Equal(3262, Fail(Method(dbD2, "Execute", "CREATE INDEX IX_Ub ON U (W)", 128)).Number);
@@ -253,6 +265,7 @@ public sealed unsafe class Wave185MultiUserLockingTests : ComManagedTestBase
 
         Ok(Method(dbD2, "Close"));
         Ok(Method(dbD1, "Close"));
+        Assert.Equal(0, ComDatabaseSession.ActiveSameThreadLockCountForTest(ddlFirstPath));
     }
 
     [Fact]
@@ -331,6 +344,44 @@ public sealed unsafe class Wave185MultiUserLockingTests : ComManagedTestBase
         Ok(Method(engExtA, "Idle", 8));
         Assert.Equal([(1, 1010, 0), (2, 20, 0), (64, 640, 10)], ReadIdNVRows(dbExtA, "SELECT ID, N, V FROM T WHERE ID IN (1, 2, 64) ORDER BY ID"));
         Ok(Method(dbExtA, "Close"));
+    }
+
+    [Fact]
+    public void Pk_equality_update_with_held_snapshot_view_does_not_corrupt_read_view_on_success_or_failure()
+    {
+        // Regression for PageCache.EvictUnpinnedCleanFramesIfNoActiveViews: an active snapshot ReadView
+        // must remain readable (including far page 64) across both succeeding and failing PK-equality UPDATEs.
+        string path = CopyFixture(RLock34TxnMainAccdbSha, "w185-pk-update-held-view.accdb");
+
+        DBEngineObject eng = CreateDaoEngine(fresh: true);
+        DatabaseObject db = OpenDaoPath(path, exclusive: false, readOnly: false, engine: eng);
+
+        // Hold an active dbOpenSnapshot on T (registers a PageCache ReadView) before touching far row 64.
+        DispatchObject snap = Recover<DispatchObject>(Ok(Method(db, "OpenRecordset", "SELECT ID, N, V FROM T WHERE ID IN (1, 2, 64) ORDER BY ID", DbOpenSnapshot)));
+
+        // Succeeding PK-equality UPDATE on row 1.
+        Ok(Method(db, "Execute", "UPDATE T SET V = V + 1 WHERE ID = 1", 128));
+
+        // Failing PK-equality UPDATE on row 1 (duplicate PK -> DAO 3022).
+        Failure dupPk = Fail(Method(db, "Execute", "UPDATE T SET ID = 2 WHERE ID = 1", 128));
+        Assert.Equal(FailureKind.Dao, dupPk.Kind);
+        Assert.Equal(3022, dupPk.Number);
+
+        // Read all rows (including far row 64) from the held snapshot without PinFailureKind.NoSource.
+        var rows = new List<(int Id, int N, int V)>();
+        while (!BoolValue(Ok(Get(snap, "EOF"))))
+        {
+            DispatchObject flds = Recover<DispatchObject>(Ok(Get(snap, "Fields")));
+            rows.Add((
+                Int32Value(Ok(Get(Item(flds, 0), "Value"))),
+                Int32Value(Ok(Get(Item(flds, 1), "Value"))),
+                Int32Value(Ok(Get(Item(flds, 2), "Value")))));
+            Ok(Method(snap, "MoveNext"));
+        }
+        Assert.Equal([(1, 10, 0), (2, 20, 0), (64, 640, 0)], rows);
+
+        Ok(Method(snap, "Close"));
+        Ok(Method(db, "Close"));
     }
 
     [Fact]

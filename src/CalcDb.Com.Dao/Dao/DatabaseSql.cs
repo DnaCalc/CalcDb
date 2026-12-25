@@ -1553,19 +1553,22 @@ internal static class ActionRoute
                                 }
                             }
                         }
+                        bool executedOk = false;
                         try
                         {
                             outcome = ActionExecutor.Execute(plan, database.Sql, options, values, source);
+                            executedOk = outcome.Failure is null;
                         }
                         finally
                         {
-                            if (unresidentTailPagesBefore is { Count: > 0 })
+                            if (executedOk && unresidentTailPagesBefore is { Count: > 0 })
                             {
-                                database.Cache.RefreshFromFile(unresidentTailPagesBefore);
+                                database.Cache.EvictUnpinnedCleanFramesIfNoActiveViews(unresidentTailPagesBefore);
                             }
-                            SettleUpdateExternalLocks(database, externalUpdatePages, txnUpdatePages, succeeded: outcome.Failure is null);
+                            SettleUpdateExternalLocks(database, externalUpdatePages, txnUpdatePages, succeeded: executedOk);
                         }
                         if (outcome.Failure is null
+                            && outcome.RecordsAffected > 0
                             && database.Workspace.Transactions.Depth > 0
                             && !database.Sql.IsLinkedTargetTable(plan.TargetTable)
                             && plan.TargetTable.FirstPage > 0)
@@ -2060,6 +2063,7 @@ internal static class ActionRoute
             SettleUpdateExternalLocks(database, qdExternalPages, qdTxnPages, succeeded: outcome.Failure is null);
         }
         if (outcome.Failure is null
+            && outcome.RecordsAffected > 0
             && database.Workspace.Transactions.Depth > 0
             && !database.Sql.IsLinkedTargetTable(plan.TargetTable)
             && plan.TargetTable.FirstPage > 0)

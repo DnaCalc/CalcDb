@@ -1963,16 +1963,16 @@ internal sealed unsafe class DatabaseObject : DaoObject
             }
             string trimmed = name.TrimStart();
             // evidence/r-lock-3-4-txn/write-timing-optimistic-seechanges (234b7b14d3.a1 call 7):
-            // SELECT dynaset (type 2) with dbSeeChanges (512) and dbOptimistic (3) is admitted.
+            // ACCDB SELECT dynaset (type 2) with dbSeeChanges (512) and dbOptimistic (3) is admitted.
             bool recordedQueryLockEdit = type == 2
                 && trimmed.StartsWith("SELECT", StringComparison.OrdinalIgnoreCase)
                 && ((lockEdit is 2 or 3 && options == 0)
-                    || (lockEdit == 3 && options == 512));
+                    || (Profile.IsAce && lockEdit == 3 && options == 512));
             if (lockEdit is not null && !recordedQueryLockEdit)
             {
                 return CallResult.Fail(Failure.NotModelled(
                     "NotModelled.OpenRecordsetQueryLockEdit",
-                    $"OpenRecordset of a query with LockEdit {lockEdit} and Options {options} (only local-table LockEdit, SELECT dynaset LockEdit 2/3 with Options=0, and SELECT dynaset LockEdit 3 with dbSeeChanges 512 are recorded)"));
+                    $"OpenRecordset of a query with LockEdit {lockEdit} and Options {options} (only local-table LockEdit, SELECT dynaset LockEdit 2/3 with Options=0, and ACCDB SELECT dynaset LockEdit 3 with dbSeeChanges 512 are recorded)"));
             }
             if (type != 1 && IsDirectSelectOrCrosstabSql(trimmed))
             {
