@@ -320,13 +320,15 @@ public sealed class Wave137MvfJoinAndHelperQueryTests
             "NotModelled.MvfInnerJoinUnqualifiedOutput",
             ExpectSelectFailure(db, "SELECT Title, BRW_ID FROM Book INNER JOIN Borrow ON Book.BK_ID = Borrow.Books.Value ORDER BY Borrow.BRW_ID").NotModelled);
 
-        // 3-part MVF .Value outside JOIN ON in a joined query -> NotModelled.MvfJoinClause (not spurious DAO 3061).
+        // Referencing the same MVF .Value already bound in JOIN ON inside SELECT/WHERE/GROUP BY/ORDER BY is now admitted
+        // per evidence/r-q102-ready-gate/querydef-mvf-join-delimited-and-params-accdb (3ecc609562.a1 calls 84-102);
+        // referencing a DIFFERENT (non-joined) 3-part MVF .Value outside JOIN ON stays NotModelled.MvfJoinClause.
         Assert.Equal(
             "NotModelled.MvfJoinClause",
-            ExpectSelectFailure(db, "SELECT Book.Title, Borrow.Books.Value FROM Book INNER JOIN Borrow ON Book.BK_ID = Borrow.Books.Value ORDER BY Borrow.BRW_ID").NotModelled);
+            ExpectSelectFailure(db, "SELECT Book.Title, Borrow.Members.Value FROM Book INNER JOIN Borrow ON Book.BK_ID = Borrow.Books.Value ORDER BY Borrow.BRW_ID").NotModelled);
         Assert.Equal(
             "NotModelled.MvfJoinClause",
-            ExpectSelectFailure(db, "SELECT Book.Title, Borrow.BRW_ID FROM Book INNER JOIN Borrow ON Book.BK_ID = Borrow.Books.Value WHERE Borrow.Books.Value = 101 ORDER BY Borrow.BRW_ID").NotModelled);
+            ExpectSelectFailure(db, "SELECT Book.Title, Borrow.BRW_ID FROM Book INNER JOIN Borrow ON Book.BK_ID = Borrow.Books.Value WHERE Borrow.Members.Value = 1 ORDER BY Borrow.BRW_ID").NotModelled);
 
         // LEFT JOIN with MVF .Value on Null-extended right side -> NotModelled.MvfLeftJoinRightSide.
         Assert.Equal(

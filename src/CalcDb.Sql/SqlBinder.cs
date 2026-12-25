@@ -1016,8 +1016,19 @@ public sealed class BoundSelect : IDisposable
     /// </summary>
     public SqlFailure? ParametersFailure { get; private set; }
 
-    /// <summary>True when this plan contains a foreign parameter marker (<c>@id</c>, <c>:id</c>, or <c>?</c>; r-def-expr-sql/sql-foreign-identifier-quoting).</summary>
+    /// <summary>True when this plan contains a non-question foreign parameter marker (<c>@id</c> or <c>:id</c>; r-def-expr-sql/sql-foreign-identifier-quoting).</summary>
     internal bool HasForeignParameterMarker { get; set; }
+
+    /// <summary>True when this plan contains one or more positional <c>?</c> parameter markers (evidence/r-q102-ready-gate/querydef-mvf-join-delimited-and-params-accdb).</summary>
+    internal bool HasQuestionParameterMarker { get; set; }
+
+    /// <summary>
+    /// Whether any positional <c>?</c> marker bound outside <c>WHERE</c> (e.g. in <c>SELECT</c> projection).
+    /// Supplying values to non-<c>WHERE</c> <c>?</c> markers stays refused as <c>NotModelled.ParameterMarker</c>
+    /// (only <c>WHERE</c> <c>?</c> execution is recorded in
+    /// <c>evidence/r-q102-ready-gate/querydef-mvf-join-delimited-and-params-accdb</c>).
+    /// </summary>
+    internal bool HasNonWhereQuestionParameterMarker { get; set; }
 
     internal List<QueryParameter> ParameterList { get; }
 
@@ -1815,7 +1826,7 @@ public sealed class BoundSelect : IDisposable
             }
             arm.Portability = arm.ComputePortability();
         }
-        if (Arms.Any(a => a.HasForeignParameterMarker))
+        if (Arms.Any(a => a.HasForeignParameterMarker || a.HasQuestionParameterMarker))
         {
             return SqlFailure.Open(SqlPhase.Bind, "NotModelled.ParameterMarker", "foreign parameter marker (@/:/?) in a UNION query is not recorded");
         }
@@ -2389,7 +2400,13 @@ public sealed class BoundSelect : IDisposable
 
         private HashSet<int>? _foreignParameterMarkerOffsets;
 
+        private Dictionary<int, int>? _questionParameterMarkerParams;
+
+        public bool HasNonWhereQuestionParameterMarker { get; private set; }
+
         public int ForeignParameterMarkerCount => _foreignParameterMarkerOffsets?.Count ?? 0;
+
+        public int QuestionParameterMarkerCount => _questionParameterMarkerParams?.Count ?? 0;
 
         internal OuterScopeChain? OuterChain => outerChain;
 
@@ -2463,8 +2480,28 @@ public sealed class BoundSelect : IDisposable
             }
             if (node.IsParameterMarker)
             {
+                if (name == "?")
+                {
+                    // evidence/r-q102-ready-gate/querydef-mvf-join-delimited-and-params-accdb (3ecc609562.a1
+                    // calls 197..274 & 316..375): each '?' at a distinct syntax offset binds as a distinct
+                    // positional undeclared parameter (even alongside other '?' markers, named params, or PARAMETERS).
+                    if (!InWhere)
+                    {
+                        HasNonWhereQuestionParameterMarker = true;
+                    }
+                    _questionParameterMarkerParams ??= [];
+                    if (!_questionParameterMarkerParams.TryGetValue(node.Offset, out int qIdx))
+                    {
+                        parameters.Add(new QueryParameter("?", 10, Declared: false));
+                        qIdx = parameters.Count - 1;
+                        _questionParameterMarkerParams[node.Offset] = qIdx;
+                    }
+                    QueryParameter qp = parameters[qIdx];
+                    qp.Used = true;
+                    return new SlotBinding(ParameterSlot0 + qIdx, qp.Declaring, StaticType.Value, OperandOrigin.Parameter, false);
+                }
                 // r-def-expr-sql/sql-foreign-identifier-quoting calls 42, 49, 63, 70, 77, 84:
-                // @ID, :ID, ?, @p, :p bind as implicit unresolved parameters (never as table columns) so OpenRecordset fails 3061.
+                // @ID, :ID, @p, :p bind as implicit unresolved parameters (never as table columns) so OpenRecordset fails 3061.
                 // Track distinct syntax offsets because WHERE binding can visit the same node more than once.
                 (_foreignParameterMarkerOffsets ??= []).Add(node.Offset);
                 int markerIndex = parameters.FindIndex(p => !p.Declared && p.Is(name));
@@ -3288,22 +3325,34 @@ public sealed class BoundSelect : IDisposable
             {
                 return distinctFailure;
             }
-            if (bound.SourceList.Any(s => s.Subquery?.HasForeignParameterMarker == true)
-                || bound.Subqueries.Any(q => q.Plan.HasForeignParameterMarker))
+            if (bound.SourceList.Any(s => s.Subquery?.HasForeignParameterMarker == true || s.Subquery?.HasQuestionParameterMarker == true)
+                || bound.Subqueries.Any(q => q.Plan.HasForeignParameterMarker || q.Plan.HasQuestionParameterMarker))
             {
                 return Open("NotModelled.ParameterMarker", "foreign parameter marker (@/:/?) inside a derived table or subquery is not recorded");
             }
             if (_scope.ForeignParameterMarkerCount > 1)
             {
-                return Open("NotModelled.ParameterMarker", "multiple foreign parameter markers (@/:/?) in one SELECT (not recorded)");
+                return Open("NotModelled.ParameterMarker", "multiple foreign parameter markers (@/:) in one SELECT (not recorded)");
             }
             if (_scope.ForeignParameterMarkerCount == 1)
             {
                 if (bound.ParameterList.Count > 1 || syntax.Parameters.Count > 0 || outerChain is not null || bound.IsCrosstab)
                 {
-                    return Open("NotModelled.ParameterMarker", "foreign parameter marker (@/:/?) combined with other parameters, subqueries, or crosstab is not recorded");
+                    return Open("NotModelled.ParameterMarker", "foreign parameter marker (@/:) combined with other parameters, subqueries, or crosstab is not recorded");
                 }
                 bound.HasForeignParameterMarker = true;
+            }
+            if (_scope.QuestionParameterMarkerCount > 0)
+            {
+                if (outerChain is not null || bound.IsCrosstab)
+                {
+                    return Open("NotModelled.ParameterMarker", "positional parameter marker (?) inside a subquery or crosstab is not recorded");
+                }
+                bound.HasQuestionParameterMarker = true;
+                if (_scope.HasNonWhereQuestionParameterMarker)
+                {
+                    bound.HasNonWhereQuestionParameterMarker = true;
+                }
             }
             return null;
         }
@@ -5620,6 +5669,24 @@ public sealed class BoundSelect : IDisposable
                 propName = joinProp;
                 if (!_bindingJoinOn)
                 {
+                    if (s is not null && TryFindBoundComplexExpansion(name) is { } existing)
+                    {
+                        // evidence/r-q102-ready-gate/querydef-mvf-join-delimited-and-params-accdb (3ecc609562.a1 calls 88, 95, 102):
+                        // SELECT / WHERE / GROUP BY / ORDER BY referencing the same MVF .Value already bound in JOIN ON
+                        // reuses its existing ComplexValueExpansion slot.
+                        int? existingDaoType = ColumnFacts.DaoType(existing.ValueColumn);
+                        bool existingIsBool = existingDaoType == 1;
+                        bool existingIsGuid = existingDaoType == 15;
+                        return new SlotBinding(
+                            ComplexSlot0 + existing.SlotIndex,
+                            existingIsBool ? VarType.Bool : DeclaredVarTypeOfFieldType(existingDaoType),
+                            existingIsBool ? StaticType.Boolean : StaticType.Value,
+                            OperandOrigin.Derived,
+                            existingDaoType == 26,
+                            IsGuid: existingIsGuid,
+                            AllowBareBinary: existingDaoType is 9 or 11,
+                            AllowBareGuid: existingIsGuid);
+                    }
                     if (s?.Column(colName) is { TypeCode: NativeTypes.Complex } cc && (cc.ExtendedFlags & 0x20) == 0)
                     {
                         _mvfJoinBindRefusal = Open("NotModelled.MvfJoinClause", $"3-part complex reference '{name}' outside JOIN ON in a joined query is not recorded in evidence/r-q81-ready-gate/mvf-join-on-value-and-helper-query-flags-accdb");
@@ -7575,6 +7642,32 @@ public sealed class BoundSelect : IDisposable
                         if (explicitAlias is null)
                         {
                             column = Renamed(column, innerCol.Name);
+                        }
+                    }
+                    else if (bound.Keys[slot].BareSlot is int keyComplexSlot
+                        && keyComplexSlot >= ComplexSlot0
+                        && keyComplexSlot < ParameterSlot0
+                        && keyComplexSlot - ComplexSlot0 < bound.ComplexExpansionList.Count)
+                    {
+                        // evidence/r-q102-ready-gate/querydef-mvf-join-delimited-and-params-accdb (3ecc609562.a1 calls 99-102):
+                        // GROUP BY T1.Tags.Value projects the MVF flat Value column's scalar type and size.
+                        ComplexValueExpansion exp = bound.ComplexExpansionList[keyComplexSlot - ComplexSlot0];
+                        int? ft = ColumnFacts.DaoType(exp.ValueColumn);
+                        if (ft is null)
+                        {
+                            return Open("NotModelled.GroupByExpression", "a projected MVF GROUP BY key whose value column type is not recorded");
+                        }
+                        column.Origin = ColumnOrigin.GroupKey;
+                        column.IsGroupExpressionKey = false;
+                        column.TypeRule = ColumnTypeRule.Bound;
+                        column.FieldType = ft;
+                        column.TypeOpen = null;
+                        column.Size = ColumnFacts.Size(exp.ValueColumn);
+                        column.SourceTable = "";
+                        column.SourceField = "";
+                        if (explicitAlias is null)
+                        {
+                            column = Renamed(column, exp.ComplexColumn.Name + "." + exp.ValueColumn.Name);
                         }
                     }
                     else

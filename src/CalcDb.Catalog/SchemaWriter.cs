@@ -426,9 +426,10 @@ public sealed partial class SchemaWriter
 
     /// <summary>
     /// Remaining-free-space band matching <see cref="SameWidthWriter"/> / <c>RowWriter</c> (R-FMT-2 "LV form selection
-    /// and Map ownership" Open): &lt;= 178 leaves the LV free map, &gt;= 264 stays, and 179..263 is undecided and refused.
+    /// and Map ownership" Open; tightened by <c>evidence/r-q102-ready-gate/querydef-mvf-join-delimited-and-params-accdb</c>
+    /// <c>3ecc609562.a1</c> <c>after-mvf-qd</c> page 68): &lt;= 228 leaves the LV free map, &gt;= 264 stays, and 229..263 is undecided and refused.
     /// </summary>
-    private const int LvalFreeMapLeavesAtOrBelow = 178;
+    private const int LvalFreeMapLeavesAtOrBelow = 228;
     private const int LvalFreeMapStaysAtOrAbove = 264;
 
     /// <summary>Exclusive upper page bound for inline usage maps anchored at page 0 (64 bitmap bytes * 8 bits = 512 pages).</summary>
@@ -1102,9 +1103,16 @@ public sealed partial class SchemaWriter
             {
                 if (request.Route == SchemaRoute.Dao)
                 {
-                    if (f.Type != NewFieldType.Decimal && ((exclusiveSession && !bypassExclPropCheck) || f.Type != NewFieldType.Text))
+                    // evidence/r-q57-ready-gate/tdef-append-defaultvalue-accdb,
+                    // evidence/r-q60-ready-gate/dao-props-and-rich-tables-accdb-mdb,
+                    // evidence/r-q102-ready-gate/ddl-txn-overlay-inuse-and-draft-props-accdb-mdb (6ca1ce97e1.a1 calls 192-200, DraftT.N2):
+                    // shared DAO TableDefs.Append Required=True is recorded for Text (ACCDB/MDB), Long (ACCDB), and Decimal(38,0).
+                    bool allowedDaoRequired = f.Type == NewFieldType.Decimal
+                        || (!(exclusiveSession && !bypassExclPropCheck)
+                            && (f.Type == NewFieldType.Text || (!isJet4Mdb && f.Type == NewFieldType.Long)));
+                    if (!allowedDaoRequired)
                     {
-                        return new SchemaRefusal(null, $"DAO-appended field {f.Name} ({f.Type}) with Required=True is recorded only for shared ACCDB/MDB Text or Decimal(38,0) (r-q57-ready-gate/tdef-append-defaultvalue-accdb, r-q60-ready-gate/dao-props-and-rich-tables-accdb-mdb; r-q53)");
+                        return new SchemaRefusal(null, $"DAO-appended field {f.Name} ({f.Type}) with Required=True is recorded only for shared ACCDB/MDB Text, shared ACCDB Long, or Decimal(38,0) (evidence/r-q57-ready-gate/tdef-append-defaultvalue-accdb, evidence/r-q60-ready-gate/dao-props-and-rich-tables-accdb-mdb, evidence/r-q102-ready-gate/ddl-txn-overlay-inuse-and-draft-props-accdb-mdb)");
                     }
                 }
                 else if (request.IsAdox)
@@ -2539,19 +2547,21 @@ public sealed partial class SchemaWriter
             props.Add(f.AllowZeroLength ? DaoFieldAllowZeroLengthTrue : DaoFieldAllowZeroLengthFalse);
         }
         props.Add(f.Required ? DaoFieldRequiredTrue : DaoFieldRequired);
-        if (f.DefaultValue is { } defText)
-        {
-            props.Add(DefaultValueProperty(defText));
-        }
         if (f.ValidationRule is { } ruleText)
         {
-            // r-q57-ready-gate/tdef-append-defaultvalue-accdb (page 44 slot 9): draft Field.ValidationRule writes verbatim
-            // UTF-16LE without trailing NUL (NativeTypes.Memo, Flags 0x01).
+            // r-q57-ready-gate/tdef-append-defaultvalue-accdb (page 44 slot 9) &
+            // evidence/r-q102-ready-gate/ddl-txn-overlay-inuse-and-draft-props-accdb-mdb (6ca1ce97e1.a1 accdb-after-draft-props page 58):
+            // draft Field.ValidationRule writes verbatim UTF-16LE without trailing NUL (NativeTypes.Memo, Flags 0x01)
+            // before ValidationText and DefaultValue.
             props.Add(new StoredProperty("ValidationRule", 0x01, NativeTypes.Memo, System.Text.Encoding.Unicode.GetBytes(ruleText)));
         }
         if (f.ValidationText is { } valText)
         {
             props.Add(new StoredProperty("ValidationText", 0x01, NativeTypes.Text, System.Text.Encoding.Unicode.GetBytes(valText)));
+        }
+        if (f.DefaultValue is { } defText)
+        {
+            props.Add(DefaultValueProperty(defText));
         }
         return [.. props];
     }
@@ -3262,9 +3272,9 @@ public sealed partial class SchemaWriter
             }
             return new SchemaOutcome(refused, default, _pageCount);
         }
-        if (workspace.Depth > 1)
+        if (workspace.Depth > 2 || (workspace.Depth == 2 && request.Route != SchemaRoute.Sql))
         {
-            return new SchemaOutcome(new SchemaRefusal(null, "CREATE TABLE inside nested BeginTrans (depth > 1) is not recorded (qualified.md R-TXN-1 4nfc Open)"), default, _pageCount);
+            return new SchemaOutcome(new SchemaRefusal(null, "CREATE TABLE inside nested BeginTrans (depth > 2, or non-SQL depth 2) is not recorded (qualified.md R-TXN-1 4nfc Open; evidence/r-q102-ready-gate/ddl-txn-overlay-inuse-and-draft-props-accdb-mdb)"), default, _pageCount);
         }
         if (workspace.Depth > 0 && exclusiveSession)
         {
@@ -3702,7 +3712,7 @@ public sealed partial class SchemaWriter
         AcceptOutcome accepted = workspace.AcceptSchemaChange(
             _cache,
             ObjectSemantics,
-            p => CompileCreateTable(p, compileRequest, preparedFk, dateCreateBits, dateUpdateBits, initialLvProp: null, firstDaoStep: request.Route == SchemaRoute.Dao && daoSteps.Count > 0 ? daoSteps[0] : null, out tdefPage, out _, out objectRow, out _, out extent, absorbedDeferred, sessionReserved, useSessionExtentReservation, deferCatalogCounts: deferCatalogCounts, allowNonContiguousReserved: allowSql3010NonContiguousReserved || allowAdoTxnDdlNonContiguousReserved || (!isAdox && workspace.AllowNonContiguousReserved(_cache) && (allowSharedRollbackExtent || (!request.IsMakeTable && !exclusiveSession && (workspace.Depth == 0 ? request.Route is SchemaRoute.Sql or SchemaRoute.Ado : (request.Route == SchemaRoute.Dao || (!isJet4MdbCreate && request.Route == SchemaRoute.Ado)))))), allowSharedLvalPage: request.Route == SchemaRoute.Dao || exclusiveSession || isAdox || allowSqlSinglePkSharedLval || allowAdoPkUniqueNotNullSharedLval, deferAcesCounts: deferAcesCounts, reusableExtentSession: !isAdox && workspace.Depth == 0 && !exclusiveSession && workspace.HasReusableExtentSession(_cache), allowPastExtentGap: !exclusiveSession, basePageCount: effectivePageCount),
+            p => CompileCreateTable(p, compileRequest, preparedFk, dateCreateBits, dateUpdateBits, initialLvProp: null, firstDaoStep: request.Route == SchemaRoute.Dao && daoSteps.Count > 0 ? daoSteps[0] : null, out tdefPage, out _, out objectRow, out _, out extent, absorbedDeferred, sessionReserved, useSessionExtentReservation, deferCatalogCounts: deferCatalogCounts, allowNonContiguousReserved: allowSql3010NonContiguousReserved || allowAdoTxnDdlNonContiguousReserved || (!isAdox && workspace.AllowNonContiguousReserved(_cache) && (allowSharedRollbackExtent || (!request.IsMakeTable && !exclusiveSession && (workspace.Depth == 0 ? request.Route is SchemaRoute.Sql or SchemaRoute.Ado : (request.Route is SchemaRoute.Sql or SchemaRoute.Dao || (!isJet4MdbCreate && request.Route == SchemaRoute.Ado)))))), allowSharedLvalPage: request.Route == SchemaRoute.Dao || exclusiveSession || isAdox || allowSqlSinglePkSharedLval || allowAdoPkUniqueNotNullSharedLval, deferAcesCounts: deferAcesCounts, reusableExtentSession: !isAdox && workspace.Depth == 0 && !exclusiveSession && workspace.HasReusableExtentSession(_cache), allowPastExtentGap: !exclusiveSession, basePageCount: effectivePageCount),
             allowPendingDeferredKind: absorbedDeferred?.Kind,
             baseExtentPages: effectivePageCount);
         if (!accepted.Accepted)
@@ -4738,14 +4748,15 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(file, default, _pageCount);
         }
-        if (workspace.Depth > 1)
+        if (workspace.Depth > 2 || (workspace.Depth == 2 && isJet4Mdb))
         {
-            return new SchemaOutcome(new SchemaRefusal(null, "NotModelled.TransactionalDdlOverlay: CREATE INDEX inside nested BeginTrans (depth > 1) is not recorded"), default, _pageCount);
+            return new SchemaOutcome(new SchemaRefusal(null, "NotModelled.TransactionalDdlOverlay: CREATE INDEX inside nested BeginTrans (depth > 2, or Jet 4 MDB depth 2) is not recorded"), default, _pageCount);
         }
-        if (workspace.Depth == 1)
+        if (workspace.Depth > 0)
         {
-            // evidence/r-q94-ready-gate/txn-ddl-begintrans-commit-rollback-accdb-mdb (12304ba162.a1):
-            // depth-1 SQL non-unique single-column ascending Long CREATE INDEX on a single-page TDEF in a shared ACCDB or Jet 4 MDB session.
+            // evidence/r-q94-ready-gate/txn-ddl-begintrans-commit-rollback-accdb-mdb (12304ba162.a1),
+            // evidence/r-q102-ready-gate/ddl-txn-overlay-inuse-and-draft-props-accdb-mdb (6ca1ce97e1.a1 calls 18, 29, 45, 272):
+            // depth-1 (ACCDB/MDB) and depth-2 (ACCDB) SQL non-unique single-column ascending Long or Text CREATE INDEX on a single-page TDEF in a shared session.
             if (request.Route != SchemaRoute.Sql
                 || workspace.IsExclusiveSession(_cache)
                 || workspace.TryPeekDeferredCatalogCommit(_cache, out _)
@@ -4757,7 +4768,7 @@ public sealed partial class SchemaWriter
                 || request.Index.Fields.Count != 1
                 || (request.Index.Descending is { Count: > 0 } && request.Index.Descending[0]))
             {
-                return new SchemaOutcome(new SchemaRefusal(null, "NotModelled.TransactionalDdlOverlay: CREATE INDEX inside BeginTrans is recorded only for shared SQL non-unique single-column ascending Long index (evidence/r-q94-ready-gate/txn-ddl-begintrans-commit-rollback-accdb-mdb)"), default, _pageCount);
+                return new SchemaOutcome(new SchemaRefusal(null, "NotModelled.TransactionalDdlOverlay: CREATE INDEX inside BeginTrans is recorded only for shared SQL non-unique single-column ascending Long/Text index (evidence/r-q94-ready-gate/txn-ddl-begintrans-commit-rollback-accdb-mdb, evidence/r-q102-ready-gate/ddl-txn-overlay-inuse-and-draft-props-accdb-mdb)"), default, _pageCount);
             }
         }
         if (HasPendingCatalogCloseEdits(workspace))
@@ -4784,7 +4795,7 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, failure), default, _pageCount);
         }
-        if (workspace.Depth == 1)
+        if (workspace.Depth > 0)
         {
             if (table.TableType != 0x4E
                 || table.Segments.Count > 1
@@ -4796,9 +4807,10 @@ public sealed partial class SchemaWriter
             string[] depth1ColNames = [.. table.Columns.Select(c => c.Name)];
             if (!TryMatchFieldName(request.Index.Fields[0], depth1ColNames, out int d1ColIdx, out _)
                 || d1ColIdx < 0
-                || table.Columns[d1ColIdx].TypeCode != NativeTypes.Long)
+                || table.Columns[d1ColIdx].TypeCode is not (NativeTypes.Long or NativeTypes.Text)
+                || (workspace.Depth == 2 && table.Columns[d1ColIdx].TypeCode != NativeTypes.Text))
             {
-                return new SchemaOutcome(new SchemaRefusal(null, "NotModelled.TransactionalDdlOverlay: CREATE INDEX on non-Long column inside BeginTrans is not recorded (evidence/r-q94-ready-gate/txn-ddl-begintrans-commit-rollback-accdb-mdb)"), default, _pageCount);
+                return new SchemaOutcome(new SchemaRefusal(null, "NotModelled.TransactionalDdlOverlay: CREATE INDEX on unrecorded column type inside BeginTrans (evidence/r-q94-ready-gate/txn-ddl-begintrans-commit-rollback-accdb-mdb, evidence/r-q102-ready-gate/ddl-txn-overlay-inuse-and-draft-props-accdb-mdb)"), default, _pageCount);
             }
         }
         NewIndex index = request.Index;
@@ -5346,7 +5358,7 @@ public sealed partial class SchemaWriter
             && TryMatchFieldName(index.Fields[0], tableColNames, out int multiPageColIdx, out _)
             && multiPageColIdx >= 0
             && table.Columns[multiPageColIdx].TypeCode == NativeTypes.Long;
-        if (workspace.Depth == 1 && (sortedEntries is not null || entryCount != table.RowCount || uniqueEntryCount != entryCount))
+        if (workspace.Depth > 0 && (sortedEntries is not null || entryCount != table.RowCount || uniqueEntryCount != entryCount))
         {
             return new SchemaOutcome(new SchemaRefusal(null, "NotModelled.TransactionalDdlOverlay: multi-leaf, null-key, or duplicate-key CREATE INDEX inside BeginTrans is not recorded (evidence/r-q94-ready-gate/txn-ddl-begintrans-commit-rollback-accdb-mdb)"), default, _pageCount);
         }
@@ -6126,23 +6138,24 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(file, default, _pageCount);
         }
-        if (workspace.Depth > 1)
+        if (workspace.Depth > 2 || (workspace.Depth == 2 && (isJet4Mdb || request.Route != SchemaRoute.Sql || request.Field.Type != NewFieldType.Long)))
         {
-            return new SchemaOutcome(new SchemaRefusal(null, "NotModelled.TransactionalDdlOverlay: ALTER TABLE ADD COLUMN inside nested BeginTrans (depth > 1) is not recorded"), default, _pageCount);
+            return new SchemaOutcome(new SchemaRefusal(null, "NotModelled.TransactionalDdlOverlay: ALTER TABLE ADD COLUMN inside nested BeginTrans (depth > 2, or non-ACCDB / non-SQL / non-Long depth 2) is not recorded"), default, _pageCount);
         }
-        if (workspace.Depth == 1)
+        if (workspace.Depth > 0)
         {
             // evidence/r-q94-ready-gate/txn-ddl-begintrans-commit-rollback-accdb-mdb (12304ba162.a1: Extra TEXT(20), ACCDB & Jet 4 MDB),
             // evidence/r-q98-ready-gate/ddl-txn-addcol-createindex-parent-table-rollback-commit-accdb-mdb (b5b92e02aa.a1: Z LONG, ACCDB & Jet 4 MDB),
+            // evidence/r-q102-ready-gate/ddl-txn-overlay-inuse-and-draft-props-accdb-mdb (6ca1ce97e1.a1 calls 19, 30, 46, 61, 273),
             // evidence/r-txn-1/ddl-alter-index-drop-rollback (5e3982acf6.a1: Z LONG, ACCDB),
             // evidence/r-q63-ready-gate/ado-batch-and-cursor-visibility-accdb (d02599cf7d.a1 call 84: ADO Extra TEXT(10), ACCDB),
             // and evidence/r-oledb-odbc/txn-ddl-rollback (a6ef84f627.a1 & b6e0df0330.a1 calls 13, 61: ADO Extra1/Extra2 TEXT(5), ACCDB):
-            // depth-1 shared SQL single-column nullable Text or Long (ACCDB/MDB), and shared ACCDB ADO single-column
-            // nullable Text, without inline constraints/defaults/ext.
+            // depth-1 shared SQL single-column nullable Text or Long (ACCDB/MDB), depth-2 shared ACCDB SQL nullable Long,
+            // and depth-1 shared ACCDB ADO single-column nullable Text, without inline constraints/defaults/ext.
             NewField d1Field = request.Field;
             bool admittedD1RouteAndType = request.Route == SchemaRoute.Sql
-                ? d1Field.Type is NewFieldType.Text or NewFieldType.Long
-                : (request.Route == SchemaRoute.Ado && !isJet4Mdb && d1Field.Type == NewFieldType.Text);
+                ? (workspace.Depth == 1 ? d1Field.Type is NewFieldType.Text or NewFieldType.Long : (!isJet4Mdb && d1Field.Type == NewFieldType.Long))
+                : (workspace.Depth == 1 && request.Route == SchemaRoute.Ado && !isJet4Mdb && d1Field.Type == NewFieldType.Text);
             if (!admittedD1RouteAndType
                 || workspace.IsExclusiveSession(_cache)
                 || workspace.TryPeekDeferredCatalogCommit(_cache, out _)
@@ -6201,7 +6214,7 @@ public sealed partial class SchemaWriter
         // shared ACCDB ADO nullable Text ADD COLUMN inside depth-1 BeginTrans on an LVAL-bearing single-page table preserves
         // existing LvalColumnMaps verbatim without touching LVAL maps or pages.
         bool allowDepth1LvalTable = !isJet4Mdb && request.Route == SchemaRoute.Ado && request.Field.Type == NewFieldType.Text;
-        if (workspace.Depth == 1
+        if (workspace.Depth > 0
             && (table.TableType != 0x4E
                 || table.Segments.Count > 1
                 || table.MaxColumns != table.Columns.Count
@@ -8370,9 +8383,14 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(file, default, _pageCount);
         }
-        if (workspace.Depth > 0)
+        bool isDaoDepth1Drop = workspace.Depth == 1
+            && request.Route == SchemaRoute.Dao
+            && !isJet4Mdb
+            && !workspace.IsExclusiveSession(_cache)
+            && (request.AdditionalColumnNames is null || request.AdditionalColumnNames.Count == 0);
+        if (workspace.Depth > 0 && !isDaoDepth1Drop)
         {
-            return new SchemaOutcome(new SchemaRefusal(null, "ALTER TABLE DROP COLUMN inside BeginTrans is not recorded"), default, _pageCount);
+            return new SchemaOutcome(new SchemaRefusal(null, "ALTER TABLE DROP COLUMN inside BeginTrans is recorded only for shared ACCDB DAO TableDef.Fields.Delete at depth 1 (evidence/r-q102-ready-gate/ddl-txn-overlay-inuse-and-draft-props-accdb-mdb)"), default, _pageCount);
         }
         if (request.Route is not (SchemaRoute.Sql or SchemaRoute.Ado or SchemaRoute.Dao))
         {
@@ -8496,10 +8514,14 @@ public sealed partial class SchemaWriter
         // shared ACCDB SQL ALTER TABLE DROP COLUMN on a Required-only ColumnValues LvProp removes ONLY the dropped column's
         // ColumnValues chunk while retaining the MR2 Names dictionary when the remaining blob fits inline (<= 64 B:
         // 28-byte inline Names-only blob in p1 -> p2, or SingleRow -> Inline shrink per evidence/r-q37-valrule-put/remove-rule-shrink-inline-accdb).
-        bool allowSqlRequiredOnlyLvPropUpdate = !isDao
+        if (isDaoDepth1Drop && col.TypeCode != NativeTypes.Long)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"DAO TableDef.Fields.Delete of non-Long column '{col.Name}' inside BeginTrans is not recorded (evidence/r-q102-ready-gate/ddl-txn-overlay-inuse-and-draft-props-accdb-mdb)"), default, _pageCount, PublishedAny: flushedPriorDeferred);
+        }
+        bool allowSqlRequiredOnlyLvPropUpdate = (!isDao || isDaoDepth1Drop)
             && !isJet4Mdb
             && !workspace.IsExclusiveSession(_cache)
-            && request.Route == SchemaRoute.Sql
+            && (request.Route == SchemaRoute.Sql || isDaoDepth1Drop)
             && hasColumnValuesForDropped
             && !tableHasCalculated
             && requiredOnlyColumnValues
@@ -8565,7 +8587,7 @@ public sealed partial class SchemaWriter
         };
         byte[] newTdefBytes = EncodeTableDefPreservingTail(newSpec, storedTdef);
 
-        if (isDao)
+        if (isDao && !isDaoDepth1Drop)
         {
             if (TryBuildDeferredDaoDropColumn(
                 entry,
@@ -11575,9 +11597,9 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(file, default, _pageCount);
         }
-        if (workspace.Depth > 1)
+        if (workspace.Depth > 2 || (workspace.Depth == 2 && (isJet4Mdb || request.Route != SchemaRoute.Sql)))
         {
-            return new SchemaOutcome(new SchemaRefusal(null, "DROP TABLE inside nested BeginTrans (depth > 1) is not recorded (qualified.md R-TXN-1 4nfc Open)"), default, _pageCount);
+            return new SchemaOutcome(new SchemaRefusal(null, "DROP TABLE inside nested BeginTrans (depth > 2, or non-ACCDB / non-SQL depth 2) is not recorded (qualified.md R-TXN-1 4nfc Open; evidence/r-q102-ready-gate/ddl-txn-overlay-inuse-and-draft-props-accdb-mdb)"), default, _pageCount);
         }
         if (HasPendingCatalogCloseEdits(workspace))
         {
@@ -11595,8 +11617,14 @@ public sealed partial class SchemaWriter
         {
             return DropLinkedTable(workspace, entry, request, isJet4Mdb);
         }
-        bool isSameTxnCreated = workspace.Depth == 1 && workspace.IsTxnCreatedTable(_cache, entry.Name);
-        if (workspace.Depth == 1 && !isSameTxnCreated && request.Route != SchemaRoute.Sql && (request.Route != SchemaRoute.Dao || isJet4Mdb))
+        bool isSameTxnCreated = workspace.Depth > 0 && workspace.IsTxnCreatedTable(_cache, entry.Name);
+        if (workspace.Depth == 2 && isSameTxnCreated)
+        {
+            // evidence/r-q102-ready-gate/ddl-txn-overlay-inuse-and-draft-props-accdb-mdb (6ca1ce97e1.a1 call 62)
+            // records depth-2 DROP TABLE only on an already-persisted table (BaseT), not on a depth-1-created table.
+            return new SchemaOutcome(new SchemaRefusal(null, $"DROP TABLE of transaction-created table '{entry.Name}' inside nested depth-2 BeginTrans is not recorded (evidence/r-q102-ready-gate/ddl-txn-overlay-inuse-and-draft-props-accdb-mdb)"), default, _pageCount);
+        }
+        if (workspace.Depth > 0 && !isSameTxnCreated && request.Route != SchemaRoute.Sql && (request.Route != SchemaRoute.Dao || isJet4Mdb))
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"DROP TABLE of existing persisted table '{entry.Name}' inside BeginTrans is not recorded for {request.Route} or Jet 4 MDB (evidence/r-q58-ready-gate/dao-delete-rel-and-tdef-in-txn-accdb records DAO ACCDB; evidence/r-q94-ready-gate/txn-ddl-begintrans-commit-rollback-accdb-mdb records SQL ACCDB and Jet 4 MDB)"), default, _pageCount);
         }
@@ -11667,7 +11695,7 @@ public sealed partial class SchemaWriter
                 complexBackingTables.Add((flatEntry, flatTable));
             }
         }
-        if (workspace.Depth == 1 && (table.LongValueMaps.Count > 0 || (!isSameTxnCreated && ((request.Route != SchemaRoute.Sql && table.RowCount > 0) || table.Columns.Any(c => c.IsAutoNumber)))))
+        if (workspace.Depth > 0 && (table.LongValueMaps.Count > 0 || (!isSameTxnCreated && ((request.Route != SchemaRoute.Sql && table.RowCount > 0) || table.Columns.Any(c => c.IsAutoNumber)))))
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"DROP TABLE of table '{entry.Name}' (rows={table.RowCount}, lval={table.LongValueMaps.Count}) inside BeginTrans is not recorded (4nfc / r-q58-ready-gate/dao-delete-rel-and-tdef-in-txn-accdb / r-q94-ready-gate/txn-ddl-begintrans-commit-rollback-accdb-mdb)"), default, _pageCount);
         }
@@ -11820,7 +11848,7 @@ public sealed partial class SchemaWriter
             {
                 workspace.RemoveTxnCreatedTable(_cache, entry.Name);
             }
-            else if (workspace.Depth == 1)
+            else if (workspace.Depth > 0)
             {
                 workspace.RecordTxnDroppedPersistedTable(_cache);
             }
@@ -12380,6 +12408,9 @@ public sealed partial class SchemaWriter
 
         IReadOnlyList<uint> sessionReserved1 = workspace.SessionReservedPages(_cache);
         bool useExtent1 = workspace.Depth == 0 && !workspace.HasGlobalMapActivity(_cache);
+        bool allowNonContigAddField = workspace.Depth == 1
+            && !workspace.IsExclusiveSession(_cache)
+            && workspace.AllowNonContiguousReserved(_cache);
         ulong extent = _pageCount;
         AcceptOutcome commit1 = workspace.AcceptSchemaChange(
             _cache,
@@ -12398,7 +12429,8 @@ public sealed partial class SchemaWriter
                 useExtent1,
                 out extent,
                 calcBackfillEdits,
-                upgradeToAce2010: f.Expression is not null),
+                upgradeToAce2010: f.Expression is not null,
+                allowNonContiguousReserved: allowNonContigAddField),
             allowPendingDeferredKind: allowedPendingKind,
             baseExtentPages: _pageCount);
         bool commit1Ok = workspace.Depth > 0 ? commit1.Accepted : Published(commit1);
@@ -12469,11 +12501,12 @@ public sealed partial class SchemaWriter
         bool useSessionExtentReservation,
         out ulong extent,
         IReadOnlyList<PageEdit>? backfillEdits = null,
-        bool upgradeToAce2010 = false)
+        bool upgradeToAce2010 = false,
+        bool allowNonContiguousReserved = false)
     {
         extent = _pageCount;
         var work = new Work(p);
-        var allocator = new PageAllocator(_cache, _d, _pageCount, sessionReserved);
+        var allocator = new PageAllocator(_cache, _d, _pageCount, sessionReserved, allowNonContiguousReserved: allowNonContiguousReserved);
         List<uint> releasedAtClose = [];
         List<uint> reservedExtentPages = [];
         if (addLvalMaps)
@@ -12536,6 +12569,13 @@ public sealed partial class SchemaWriter
         {
             reservedExtentPages.AddRange(allocator.NewlyReservedExtentPages);
             releasedAtClose.AddRange(allocator.NewlyReservedExtentPages);
+        }
+        foreach (uint gapPage in allocator.ZeroGapPages)
+        {
+            if (!work.Apply(new PageEdit(gapPage, new WholePage(new byte[_d.PageSize]), PageRole.Data)))
+            {
+                return work.NotWritten();
+            }
         }
         extent = PageAllocator.ExtentOf(_cache, Math.Max(_pageCount, allocator.ExtentPages), p.Overlay);
         bool unreservedAlloc = allocator.AllocatedCount > allocator.ConsumedReservedPages.Count;
@@ -13723,7 +13763,11 @@ public sealed partial class SchemaWriter
         // calls 102-108, after-mdb-rel-delete-close -> after-mdb-union-qdef-close): shared Jet 4 MDB DAO
         // CreateQueryDef for a UNION/UNION ALL query reuses an interior free page (page 33 in a 34-page file)
         // for MSysQueries and allocates page 34 for its LVAL expression before reserving the 32-page extent tail.
-        bool allowFreeInsideExtent = isJet4Mdb && isUnion && !isAdoDdl && !workspace.IsExclusiveSession(_cache);
+        // evidence/r-q102-ready-gate/querydef-mvf-join-delimited-and-params-accdb (3ecc609562.a1 calls 84-118,
+        // after-setup -> after-mvf-qd): shared ACCDB DAO CreateQueryDef with an MVF helper query likewise reuses
+        // interior free pages (pages 58-59 in a 68-page file) before reserving the extent tail.
+        bool allowFreeInsideExtent = !isAdoDdl && !workspace.IsExclusiveSession(_cache)
+            && ((isJet4Mdb && isUnion) || (!isJet4Mdb && mvfHelper is not null));
         ulong extent = _pageCount;
         RowId objectRow = default;
         AcceptOutcome accepted = workspace.AcceptSchemaChange(
@@ -15233,11 +15277,14 @@ public sealed partial class SchemaWriter
         List<uint> reservedExtentPages = [];
         if (captureForExtent && allocator.AllocatedCount > 0)
         {
+            // evidence/r-q102-ready-gate/ddl-txn-overlay-inuse-and-draft-props-accdb-mdb (6ca1ce97e1.a1 calls 192-200, DraftT):
+            // shared ACCDB DAO TableDefs.Append allocates up to 3 interior pages (TDEF, usage map, LVAL) inside the file extent.
+            int maxInteriorPages = request.Route == SchemaRoute.Dao && IsVerifiedAccdb ? 3 : 2;
             if (firstFreeBefore < _pageCount && !request.IsMakeTable
                 && (!CanReserveWithinBlock(allocator, firstFreeBefore, globalMapBefore)
-                    || allocator.AllocatedPages.Count(pg => pg < _pageCount) > 2))
+                    || allocator.AllocatedPages.Count(pg => pg < _pageCount) > maxInteriorPages))
             {
-                work.Fail($"CREATE TABLE starting at interior free page {firstFreeBefore} (< {_pageCount}) with unrecorded spill or >2 interior pages is not recorded (r-q67/EnumWide, r-q72-q1, r-q72-q6)");
+                work.Fail($"CREATE TABLE starting at interior free page {firstFreeBefore} (< {_pageCount}) with unrecorded spill or >{maxInteriorPages} interior pages is not recorded (r-q67/EnumWide, r-q72-q1, r-q72-q6, evidence/r-q102-ready-gate/ddl-txn-overlay-inuse-and-draft-props-accdb-mdb)");
                 return work.NotWritten();
             }
             uint reserveAnchor = (request.IsMakeTable && firstFreeBefore < _pageCount && allocator.AllocatedPages.Any(pg => pg >= _pageCount))

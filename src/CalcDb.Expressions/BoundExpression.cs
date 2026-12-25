@@ -1380,7 +1380,21 @@ public sealed unsafe partial class BoundExpression : IDisposable
                         }
                         else
                         {
-                            r = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.I2, Int64 = fieldVal == paramVal ? -1 : 0 });
+                            // evidence/r-sql-1/b-parameters (f46d9b1572.a1 calls 44, 47) &
+                            // evidence/r-q102-ready-gate/querydef-mvf-join-delimited-and-params-accdb (3ecc609562.a1 calls 222, 246):
+                            // ins.Operand encodes the effective ScalarOperation with fieldVal on the left.
+                            ScalarOperation cmpOp = (ScalarOperation)ins.Operand;
+                            bool matched = cmpOp switch
+                            {
+                                ScalarOperation.Equal => fieldVal == paramVal,
+                                ScalarOperation.NotEqual => fieldVal != paramVal,
+                                ScalarOperation.Less => fieldVal < paramVal,
+                                ScalarOperation.LessOrEqual => fieldVal <= paramVal,
+                                ScalarOperation.Greater => fieldVal > paramVal,
+                                ScalarOperation.GreaterOrEqual => fieldVal >= paramVal,
+                                _ => false,
+                            };
+                            r = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.I2, Int64 = matched ? -1 : 0 });
                             booleanTag = true;
                         }
                         break;
@@ -3229,7 +3243,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     }
                 }
             }
-            if (schema.IsWhereContext && node.Operation == ScalarOperation.Equal)
+            if (schema.IsWhereContext && node.Operation is >= ScalarOperation.Equal and <= ScalarOperation.GreaterOrEqual)
             {
                 bool leftLongField = HasFieldTypeCode(node.Left!, NativeTypes.Long);
                 bool rightLongField = !leftLongField && HasFieldTypeCode(node.Right!, NativeTypes.Long);
@@ -3240,9 +3254,22 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     {
                         // evidence/r-sql-1/b-parameters (f46d9b1572.a1 calls 44, 47): WHERE ... OR id = pC with undeclared
                         // parameter pC assigned VT_I4 3 (adapted via CStr to VT_BSTR "3") matches id = 3 cleanly.
+                        // evidence/r-q102-ready-gate/querydef-mvf-join-delimited-and-params-accdb (3ecc609562.a1 calls 222, 246):
+                        // WHERE Cat = [p1] AND Amt >= [p2] (and ? / [p2]) with undeclared Long-compared parameter [p2]
+                        // assigned VT_I4 15 (adapted via CStr to VT_BSTR "15") evaluates ordered comparisons numerically.
+                        ScalarOperation effectiveOp = leftLongField
+                            ? node.Operation
+                            : node.Operation switch
+                            {
+                                ScalarOperation.Less => ScalarOperation.Greater,
+                                ScalarOperation.LessOrEqual => ScalarOperation.GreaterOrEqual,
+                                ScalarOperation.Greater => ScalarOperation.Less,
+                                ScalarOperation.GreaterOrEqual => ScalarOperation.LessOrEqual,
+                                _ => node.Operation,
+                            };
                         Bound leftParam = Bind(node.Left!, at);
                         Bound rightParam = Bind(node.Right!, at + 1);
-                        Program.Add(new Instruction(Op.LongUndeclaredParamEqual, 0, -1, Flag: !leftLongField));
+                        Program.Add(new Instruction(Op.LongUndeclaredParamEqual, (int)effectiveOp, -1, Flag: !leftLongField));
                         return new Bound(StaticType.Boolean, BooleanExpression, Math.Max(leftParam.Depth, rightParam.Depth + 1));
                     }
                 }

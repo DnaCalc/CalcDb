@@ -50,6 +50,9 @@ public sealed class BoundAction : IDisposable
     /// <summary>Whether <c>UPDATE DISTINCTROW</c> was specified.</summary>
     public bool UpdateDistinctRow => _syntax.UpdateDistinctRow;
 
+    /// <summary>Whether <c>DELETE DISTINCTROW</c> was specified.</summary>
+    public bool DeleteDistinctRow => _syntax.DeleteDistinctRow;
+
     internal int UpdateTargetSlot { get; private set; }
 
     internal IReadOnlyList<BoundSubquery> Subqueries => _subqueries;
@@ -789,7 +792,27 @@ public sealed class BoundAction : IDisposable
             }
             if (boundFrom.SourceList.Any(static s => s.Subquery is not null))
             {
-                return SqlFailure.Open(SqlPhase.Bind, "NotModelled.JoinedAction", "joined DELETE involving a derived subquery source is not recorded");
+                bool isRecordedGroupedSavedQueryJoin = boundFrom.Tree is JoinNode { Kind: JoinKind.Inner, Left: TableNode, Right: TableNode }
+                    && boundFrom.ComplexExpansionList.Count == 0
+                    && boundFrom.SourceList.Count == 2
+                    && boundFrom.SourceList[0].Subquery is null
+                    && boundFrom.SourceList[1] is { SavedQueryName: not null, Subquery: { Grouped: true, IsUnion: false, IsCrosstab: false } }
+                    && string.Equals(boundFrom.SourceList[0].ScopeName, _syntax.DeleteQualifier, StringComparison.OrdinalIgnoreCase);
+                if (isRecordedGroupedSavedQueryJoin)
+                {
+                    // evidence/r-q102-ready-gate/action-joined-readonly-and-external-in-accdb-mdb (8d25b5407e.a1
+                    // calls 129/138 ACCDB & 364/365 MDB):
+                    // DELETE A_Del4.* FROM A_Del4 INNER JOIN Q_BGrp ON A_Del4.ID = Q_BGrp.ID fails DAO 3086
+                    // ("Could not delete from specified tables."), while DELETE DISTINCTROW A_Del4.* succeeds.
+                    if (!_syntax.DeleteDistinctRow)
+                    {
+                        return SqlFailure.Ace(SqlPhase.Bind, 3086, SqlMessages.CouldNotDeleteFromTables);
+                    }
+                }
+                else
+                {
+                    return SqlFailure.Open(SqlPhase.Bind, "NotModelled.JoinedAction", "joined DELETE involving a derived subquery source is not recorded");
+                }
             }
             if (boundFrom.ComplexExpansionList.Count > 0)
             {

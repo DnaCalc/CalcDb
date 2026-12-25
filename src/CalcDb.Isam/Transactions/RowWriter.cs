@@ -3066,14 +3066,17 @@ public sealed class SameWidthWriter(TableFootprints footprints)
     /// Largest remaining free-byte count recorded as leaving the long-value free map (R-FMT-2 "LV form selection and
     /// Map ownership": <c>evidence/r-q19-growth-open/lv-fill-2000-1976</c> leaves at 0 free bytes;
     /// <c>evidence/r-q22-lv-open/lv-two-free-lower-looser</c> leaves at 78 free bytes;
-    /// <c>lv-two-free-lower-looser-1400</c> leaves at 178 free bytes).
+    /// <c>lv-two-free-lower-looser-1400</c> leaves at 178 free bytes;
+    /// <c>evidence/r-q102-ready-gate/querydef-mvf-join-delimited-and-params-accdb</c> (<c>3ecc609562.a1</c>
+    /// <c>after-mvf-qd</c> page 68 <c>0x00e4 = 228</c> free bytes; next 94-byte LVAL goes to new page 76) leaves at
+    /// 228 free bytes).
     /// </summary>
-    private const int LvalFreeMapLeavesAtOrBelow = 178;
+    private const int LvalFreeMapLeavesAtOrBelow = 228;
 
     /// <summary>
     /// Smallest remaining free-byte count recorded as staying in the long-value free map (R-FMT-2 "LV form selection
     /// and Map ownership": <c>evidence/r-q19-growth-open/lv-single-3816</c> and
-    /// <c>evidence/r-q22-lv-open/lv-memo-bound-3816</c> keep 264 bytes free in the LV free map; 179..263 free bytes
+    /// <c>evidence/r-q22-lv-open/lv-memo-bound-3816</c> keep 264 bytes free in the LV free map; 229..263 free bytes
     /// is Open).
     /// </summary>
     private const int LvalFreeMapStaysAtOrAbove = 264;

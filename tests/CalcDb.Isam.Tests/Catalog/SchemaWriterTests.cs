@@ -581,7 +581,10 @@ public sealed partial class SchemaWriterTests
         // ACCDB SQL DOUBLE NOT NULL is admitted; unrecorded BINARY NOT NULL stays refused by name.
         Assert.Null(w.Check(new("T", [new("d", NewFieldType.Double, Required: true)], SchemaRoute.Sql)));
         Assert.NotNull(w.Check(new("T", [new("b", NewFieldType.Binary, Size: 4, Required: true)], SchemaRoute.Sql))?.NotWritten);
-        Assert.NotNull(w.Check(new("T", [new("a", NewFieldType.Long, Required: true)], SchemaRoute.Dao))?.NotWritten);
+        // evidence/r-q102-ready-gate/ddl-txn-overlay-inuse-and-draft-props-accdb-mdb (6ca1ce97e1.a1 calls 192-200 DraftT.N2):
+        // shared ACCDB DAO TableDefs.Append with Long Required=True is admitted; unrecorded DAO Double Required=True stays refused.
+        Assert.Null(w.Check(new("T", [new("a", NewFieldType.Long, Required: true)], SchemaRoute.Dao)));
+        Assert.NotNull(w.Check(new("T", [new("d", NewFieldType.Double, Required: true)], SchemaRoute.Dao))?.NotWritten);
         // BUG-HRV-003 (r-q73-q1b.a1 Orders2): single-col SQL LONG NOT NULL PK is admitted; 2-col SQL PK with NOT NULL stays refused.
         Assert.Null(w.Check(new("T", [new("id", NewFieldType.Long, Required: true)], SchemaRoute.Sql, [new("PK_T", ["id"], PrimaryKey: true)])));
         Assert.NotNull(w.Check(new("T", [new("a", NewFieldType.Long, Required: true), Long("b")], SchemaRoute.Sql, [new("PK_T", ["a", "b"], PrimaryKey: true)]))?.NotWritten);
@@ -1485,14 +1488,17 @@ public sealed partial class SchemaWriterTests
             Assert.False(dup.PublishedAny);
             Assert.Null(dup.Refused?.Error);
             Assert.Contains("Jet 4 MDB", dup.Refused?.NotWritten);
-            // CREATE TABLE on MDB inside nested depth-2 BeginTrans stays refused by name
-            // (depth 1 is admitted per evidence/r-q53-conv-abspos-subq-loc/txnddl-commit-rollback-mdb).
+            // CREATE TABLE on MDB inside nested depth-3 BeginTrans stays refused by name
+            // (depth 1 is admitted per evidence/r-q53-conv-abspos-subq-loc/txnddl-commit-rollback-mdb and
+            // depth 2 is admitted per evidence/r-q102-ready-gate/ddl-txn-overlay-inuse-and-draft-props-accdb-mdb 6ca1ce97e1.a1).
+            Assert.Null(session.Workspace.BeginTrans());
             Assert.Null(session.Workspace.BeginTrans());
             Assert.Null(session.Workspace.BeginTrans());
             SchemaOutcome inTx = w.CreateTable(session.Workspace, new("T", [Long("n")], SchemaRoute.Sql), 1, 1);
             Assert.False(inTx.Succeeded);
             Assert.False(inTx.PublishedAny);
             Assert.Contains("BeginTrans", inTx.Refused?.NotWritten);
+            Assert.Null(session.Workspace.Rollback().Error);
             Assert.Null(session.Workspace.Rollback().Error);
             Assert.Null(session.Workspace.Rollback().Error);
             // Create a table on MDB, then verify CreateIndex inside nested depth-2 BeginTrans (depth-1 non-unique SQL ASC Long is now admitted

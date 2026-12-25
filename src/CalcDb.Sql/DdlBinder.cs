@@ -3168,7 +3168,10 @@ public static class DdlExecutor
             || (source == ActionErrorSource.Database
                 && (plan.Kind == BoundDdlKind.CreateIndex
                     || (plan.Kind == BoundDdlKind.DropIndex && plan.Syntax is not AlterTableStatement)));
-        if (database.Workspace.Depth > 1
+        bool allowedDepth2Ddl = source == ActionErrorSource.Database
+            && plan.Kind is BoundDdlKind.CreateTable or BoundDdlKind.DropTable or BoundDdlKind.AlterAddColumn or BoundDdlKind.CreateIndex;
+        if (database.Workspace.Depth > 2
+            || (database.Workspace.Depth == 2 && !allowedDepth2Ddl)
             || (database.Workspace.Depth == 1 && !allowedDepth1Ddl))
         {
             // 4nfc (evidence/r-q53-conv-abspos-subq-loc/txnddl-commit-rollback-accdb, txnddl-commit-rollback-mdb,
