@@ -1869,7 +1869,9 @@ public sealed unsafe partial class BoundExpression
                 NativeVariant cmpVal = _stack[first + 5].Value;
                 if (cmpVal.Vt == (ushort)VarType.Null)
                 {
-                    result = ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.NullArgument, site, ScalarOperation.Mid));
+                    // evidence/r-q103-ready-gate/expr-textcompare-boolcmp-and-functions-accdb (fff30e6a54.a1 call 128):
+                    // Null compare mode in Replace fails 3464.
+                    result = ScalarOutcome.Fail(ScalarFailure.Ace(AceError.TypeMismatch, site, ScalarOperation.Mid));
                     return true;
                 }
                 ScalarOutcome cmp = ScalarKernel.Apply(_descriptors[d + 5], cmpVal, _active);
@@ -1879,8 +1881,15 @@ public sealed unsafe partial class BoundExpression
                     return true;
                 }
                 compare = (int)cmp.Value.Int64;
+                if (compare < 0)
+                {
+                    // evidence/r-q103-ready-gate/expr-textcompare-boolcmp-and-functions-accdb (fff30e6a54.a1 call 111):
+                    // negative compare mode (-1) in Replace fails 5 (Invalid procedure call).
+                    result = ScalarOutcome.Fail(ScalarFailure.Ace(AceError.InvalidProcedureCall, site, ScalarOperation.Mid));
+                    return true;
+                }
                 // r-expr-1b/str-replace-args calls 31, 35, 39, 43: compare 0 (binary) and 1, 2, 3 (text) are admitted.
-                if (compare is < 0 or > 3)
+                if (compare > 3)
                 {
                     result = ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.TextCompareMode, site, ScalarOperation.Mid));
                     return true;
@@ -1939,7 +1948,13 @@ public sealed unsafe partial class BoundExpression
                 result = ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.TextCompareMode, site, ScalarOperation.Mid));
                 return true;
             }
-            TextSearchStatus countStatus = TryCountReplaceMatches(tail, find, count, textOrder, out int matches);
+            // evidence/r-q103-ready-gate/expr-textcompare-boolcmp-and-functions-accdb (fff30e6a54.a1 calls 107-108 Row 3):
+            // omitted compare (n < 6) uses database collation ('ß' matches 'ss' -> 'straSSe STRASSE'), explicit
+            // compare 1/2 does not match 'ß' against 'ss', and unrecorded compare 3 with 'ß'/'ss' stays refused.
+            SharpSMode sharpS = n < 6
+                ? SharpSMode.Expand
+                : compare is 1 or 2 ? SharpSMode.Skip : SharpSMode.Refuse;
+            TextSearchStatus countStatus = TryCountReplaceMatches(tail, find, repl.Length, count, textOrder, sharpS, out int matches, out long outputDelta);
             if (countStatus == TextSearchStatus.UnrecordedSortOrder)
             {
                 LastFailure = ExpressionFailure.Open(
@@ -1971,13 +1986,13 @@ public sealed unsafe partial class BoundExpression
                 result = MakeBstr(tail);
                 return true;
             }
-            long outputLength = tail.Length + ((long)matches * (repl.Length - find.Length));
+            long outputLength = tail.Length + outputDelta;
             if (outputLength > 65535)
             {
                 LastFailure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.StringLengthBound", $"Replace output length {outputLength} exceeds recorded bound");
                 return false;
             }
-            var state = new ReplaceFillState(tail, find, repl, count, textOrder);
+            var state = new ReplaceFillState(tail, find, repl, count, textOrder, sharpS);
             result = ScalarOutcome.Of(new NativeVariant
             {
                 Vt = (ushort)VarType.Bstr,
@@ -1994,19 +2009,21 @@ public sealed unsafe partial class BoundExpression
         }
     }
 
-    private static TextSearchStatus TryFindNextMatch(ReadOnlySpan<char> slice, ReadOnlySpan<char> find, TextCollation? textOrder, out int matchIndex)
+    private static TextSearchStatus TryFindNextMatch(ReadOnlySpan<char> slice, ReadOnlySpan<char> find, TextCollation? textOrder, SharpSMode sharpS, out int matchIndex, out int matchLength)
     {
         if (textOrder is null)
         {
             matchIndex = slice.IndexOf(find, StringComparison.Ordinal);
+            matchLength = matchIndex >= 0 ? find.Length : 0;
             return matchIndex >= 0 ? TextSearchStatus.Found : TextSearchStatus.NotFound;
         }
-        return TrySearchText(slice, find, textOrder, isInStr: false, out matchIndex);
+        return TrySearchText(slice, find, textOrder, isInStr: false, sharpS, out matchIndex, out matchLength);
     }
 
-    private static TextSearchStatus TryCountReplaceMatches(ReadOnlySpan<char> tail, ReadOnlySpan<char> find, int maxCount, TextCollation? textOrder, out int matches)
+    private static TextSearchStatus TryCountReplaceMatches(ReadOnlySpan<char> tail, ReadOnlySpan<char> find, int replLength, int maxCount, TextCollation? textOrder, SharpSMode sharpS, out int matches, out long outputDelta)
     {
         matches = 0;
+        outputDelta = 0;
         int pos = 0;
         while ((maxCount < 0 || matches < maxCount) && pos < tail.Length)
         {
@@ -2014,7 +2031,7 @@ public sealed unsafe partial class BoundExpression
             {
                 break;
             }
-            TextSearchStatus status = TryFindNextMatch(tail[pos..], find, textOrder, out int rel);
+            TextSearchStatus status = TryFindNextMatch(tail[pos..], find, textOrder, sharpS, out int rel, out int matchLen);
             if (status is TextSearchStatus.UnrecordedSortOrder or TextSearchStatus.VariableLengthCollation or TextSearchStatus.WidthFold)
             {
                 return status;
@@ -2024,7 +2041,8 @@ public sealed unsafe partial class BoundExpression
                 break;
             }
             matches++;
-            pos += rel + find.Length;
+            outputDelta += (long)replLength - matchLen;
+            pos += rel + matchLen;
         }
         return TextSearchStatus.Found;
     }
@@ -2036,22 +2054,28 @@ public sealed unsafe partial class BoundExpression
         private readonly ReadOnlySpan<char> _repl;
         private readonly int _maxCount;
         private readonly TextCollation? _textOrder;
+        private readonly SharpSMode _sharpS;
 
-        public ReplaceFillState(ReadOnlySpan<char> tail, ReadOnlySpan<char> find, ReadOnlySpan<char> repl, int maxCount, TextCollation? textOrder)
+        public ReplaceFillState(ReadOnlySpan<char> tail, ReadOnlySpan<char> find, ReadOnlySpan<char> repl, int maxCount, TextCollation? textOrder, SharpSMode sharpS)
         {
             _tail = tail;
             _find = find;
             _repl = repl;
             _maxCount = maxCount;
             _textOrder = textOrder;
+            _sharpS = sharpS;
         }
 
         public void WriteTo(Span<char> dst)
         {
             int srcPos = 0, dstPos = 0, replaced = 0;
-            while ((_maxCount < 0 || replaced < _maxCount) && srcPos + _find.Length <= _tail.Length)
+            while ((_maxCount < 0 || replaced < _maxCount) && srcPos < _tail.Length)
             {
-                if (TryFindNextMatch(_tail[srcPos..], _find, _textOrder, out int rel) != TextSearchStatus.Found)
+                if (_textOrder is null && srcPos + _find.Length > _tail.Length)
+                {
+                    break;
+                }
+                if (TryFindNextMatch(_tail[srcPos..], _find, _textOrder, _sharpS, out int rel, out int matchLen) != TextSearchStatus.Found)
                 {
                     break;
                 }
@@ -2059,7 +2083,7 @@ public sealed unsafe partial class BoundExpression
                 dstPos += rel;
                 _repl.CopyTo(dst[dstPos..]);
                 dstPos += _repl.Length;
-                srcPos += rel + _find.Length;
+                srcPos += rel + matchLen;
                 replaced++;
             }
             _tail[srcPos..].CopyTo(dst[dstPos..]);

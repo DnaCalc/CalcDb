@@ -186,9 +186,8 @@ public sealed unsafe class Wave78ExpressionsFixesTests
     // -------------------------------------------------------------------------
 
     [Theory]
-    [InlineData("InStr(1, 'Straße', 'ss', 1)")]
+    [InlineData("InStr(1, 'Straße', 'ss', 3)")]
     [InlineData("InStr(1, 'strasse', 'ß', 1)")]
-    [InlineData("InStr('Straße', 'ss')")]
     [InlineData("InStr(1, 'cœur', 'oe', 1)")]
     [InlineData("InStr(1, 'o\uFB03ce', 'ffi', 1)")]
     [InlineData("InStr(1, 'e\u0301', 'é', 1)")]
@@ -214,9 +213,7 @@ public sealed unsafe class Wave78ExpressionsFixesTests
     }
 
     [Theory]
-    [InlineData("Replace('Straße', 'ss', 'X')")]
-    [InlineData("Replace('Straße', 'ss', 'X', 1, -1, 1)")]
-    [InlineData("Replace('Straße', 'ss', 'X', 1, -1, 2)")]
+    [InlineData("Replace('Straße', 'ss', 'X', 1, -1, 3)")]
     [InlineData("Replace('strasse', 'ß', 'X', 1, -1, 1)")]
     [InlineData("Replace('aæb', 'ae', 'X', 1, -1, 1)")]
     [InlineData("Replace('e\u0301', 'é', 'X', 1, -1, 1)")]

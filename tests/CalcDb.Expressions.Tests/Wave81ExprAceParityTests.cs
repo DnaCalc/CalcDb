@@ -158,17 +158,45 @@ public sealed unsafe class Wave81ExprAceParityTests
         Assert.Equal(expectedAceError, expr.LastFailure.Number);
     }
 
-    [Theory]
-    [InlineData("InStrRev('abc', 'b', -1, 2)")]
-    [InlineData("InStrRev('abc', 'b', -1, -1)")]
-    [InlineData("InStrRev('abc', 'b', -1, Null)")]
-    public void InStrRev_unrecorded_compare_modes_stay_refused_by_name(string exprText)
+    [Fact]
+    public void InStrRev_recorded_and_unrecorded_compare_modes_match_ace_records()
     {
-        using BoundExpression? expr = BoundExpression.Compile(exprText, new EmptySchema(), QueryContext(), out ExpressionFailure? bf);
-        Assert.Null(bf);
-        Assert.False(expr!.Evaluate(EmptyRow.Instance));
-        Assert.NotNull(expr.LastFailure);
-        Assert.Equal("NotModelled.Scalar.TextCompareMode", expr.LastFailure!.NotModelled);
+        // evidence/r-q103-ready-gate/expr-textcompare-boolcmp-and-functions-accdb (fff30e6a54.a1 calls 71-72, 75, 79-80, 83):
+        // omitted compare defaults to case-insensitive text compare; compare 2 and 3 succeed; compare -1 fails 5;
+        // Null compare fails 3464; compare > 3 stays NotModelled.Scalar.TextCompareMode.
+        foreach ((string sql, int expected) in new[]
+        {
+            ("InStrRev('AbCdeAbC', 'abc')", 6),
+            ("InStrRev('AbCdeAbC', 'abc', -1, 2)", 6),
+            ("InStrRev('AbC', 'abc', -1, 3)", 1),
+        })
+        {
+            using BoundExpression? ok = BoundExpression.Compile(sql, new EmptySchema(), QueryContext(), out ExpressionFailure? bf);
+            Assert.Null(bf);
+            Assert.True(ok!.Evaluate(EmptyRow.Instance), ok.LastFailure?.ToString());
+            Assert.Equal((ushort)VarType.I4, ok.Value.Vt);
+            Assert.Equal(expected, (int)ok.Value.Int64);
+        }
+
+        foreach ((string sql, int aceErr) in new[]
+        {
+            ("InStrRev('AbC', 'abc', -1, -1)", 5),
+            ("InStrRev('abc', 'a', -1, Null)", 3464),
+        })
+        {
+            using BoundExpression? err = BoundExpression.Compile(sql, new EmptySchema(), QueryContext(), out ExpressionFailure? bf);
+            Assert.Null(bf);
+            Assert.False(err!.Evaluate(EmptyRow.Instance));
+            Assert.Equal(aceErr, err.LastFailure!.Number);
+        }
+
+        using (BoundExpression? open = BoundExpression.Compile("InStrRev('abc', 'b', -1, 4)", new EmptySchema(), QueryContext(), out ExpressionFailure? bf))
+        {
+            Assert.Null(bf);
+            Assert.False(open!.Evaluate(EmptyRow.Instance));
+            Assert.NotNull(open.LastFailure);
+            Assert.Equal("NotModelled.Scalar.TextCompareMode", open.LastFailure!.NotModelled);
+        }
     }
 
     [Theory]

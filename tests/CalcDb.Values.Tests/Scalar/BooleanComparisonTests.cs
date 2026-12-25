@@ -203,9 +203,13 @@ public sealed unsafe class BooleanComparisonTests
         NativeVariant yt = YesNoField(true), t = BoolLiteral(true), f = BoolLiteral(false), ct = I2(-1);
         using OwnedVariant a = OwnedVariant.FromText("a"), zeroDot = OwnedVariant.FromText("0.0"), five = OwnedVariant.FromText("5");
 
-        // Stored YESNO vs Date/Time (qualified.md Open).
-        Assert.Equal(NotModelledCase.BooleanComparison, Eval(ScalarOperation.Equal, OperandContract.Field(VarType.Bool), yt, OperandContract.Literal, Date(0.0)).Failure.Case);
-        Assert.Equal(NotModelledCase.BooleanComparison, Eval(ScalarOperation.Less, OperandContract.Literal, Date(0.0), OperandContract.Field(VarType.Bool), yt).Failure.Case);
+        // Stored YESNO vs Date/Time (evidence/r-q103-ready-gate/expr-textcompare-boolcmp-and-functions-accdb fff30e6a54.a1
+        // calls 159-160 bc_dt, 187-188 bc_w4): compares numerically (-1/0) against DATE serial double.
+        Assert.Equal(-1, (short)Eval(ScalarOperation.Equal, OperandContract.Field(VarType.Bool), yt, OperandContract.Literal, Date(-1.0)).Value.Int64);
+        Assert.Equal(0, (short)Eval(ScalarOperation.Equal, OperandContract.Field(VarType.Bool), yt, OperandContract.Literal, Date(0.0)).Value.Int64);
+        Assert.Equal(-1, (short)Eval(ScalarOperation.Equal, OperandContract.Field(VarType.Bool), YesNoField(false), OperandContract.Literal, Date(0.0)).Value.Int64);
+        Assert.Equal(0, (short)Eval(ScalarOperation.Less, OperandContract.Literal, Date(0.0), OperandContract.Field(VarType.Bool), yt).Value.Int64);
+        Assert.Equal(-1, (short)Eval(ScalarOperation.Greater, OperandContract.Literal, Date(0.0), OperandContract.Field(VarType.Bool), yt).Value.Int64);
 
         // Computed Boolean vs Date/Time (unrecorded).
         Assert.Equal(NotModelledCase.BooleanComparison, Eval(ScalarOperation.Equal, OperandContract.BooleanExpression, ct, OperandContract.Literal, Date(0.0)).Failure.Case);

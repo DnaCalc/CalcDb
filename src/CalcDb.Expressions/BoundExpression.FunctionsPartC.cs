@@ -1434,20 +1434,54 @@ public sealed unsafe partial class BoundExpression
         int d = ins.Descriptor;
         try
         {
-            if (!TryConvertInt32(_descriptors[d + 1], _stack[first + 1].Value, _active, out int start, out ScalarOutcome fail)
-                || !TryConvertInt32(_descriptors[d + 2], _stack[first + 2].Value, _active, out int stop, out fail)
-                || !TryConvertInt32(_descriptors[d + 3], _stack[first + 3].Value, _active, out int interval, out fail))
+            NativeVariant numArg = _stack[first].Value;
+            NativeVariant startArg = _stack[first + 1].Value;
+            NativeVariant stopArg = _stack[first + 2].Value;
+            NativeVariant intervalArg = _stack[first + 3].Value;
+            bool numNull = numArg.Vt == (ushort)VarType.Null;
+            bool startNull = startArg.Vt == (ushort)VarType.Null;
+            bool stopNull = stopArg.Vt == (ushort)VarType.Null;
+            bool intervalNull = intervalArg.Vt == (ushort)VarType.Null;
+            if (numNull || startNull || stopNull || intervalNull)
+            {
+                // evidence/r-q103-ready-gate/expr-textcompare-boolcmp-and-functions-accdb (fff30e6a54.a1 calls 217-218 Row 10,
+                // 228-237): Null in number, start, stop, or interval returns Null when all non-Null siblings are valid;
+                // precedence between Null and invalid/non-numeric siblings is unrecorded and stays NotModelledCase.NullArgument.
+                int validStart = 0, validStop = 0, validInterval = 1;
+                if (!startNull && (!TryConvertInt32(_descriptors[d + 1], startArg, _active, out validStart, out _) || validStart < 0))
+                {
+                    return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.NullArgument, _descriptors[d + 1].Site, ScalarOperation.CLng));
+                }
+                if (!stopNull && !TryConvertInt32(_descriptors[d + 2], stopArg, _active, out validStop, out _))
+                {
+                    return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.NullArgument, _descriptors[d + 2].Site, ScalarOperation.CLng));
+                }
+                if (!startNull && !stopNull && validStop <= validStart)
+                {
+                    return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.NullArgument, _descriptors[d + 1].Site, ScalarOperation.CLng));
+                }
+                if (!intervalNull && (!TryConvertInt32(_descriptors[d + 3], intervalArg, _active, out validInterval, out _) || validInterval < 1))
+                {
+                    return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.NullArgument, _descriptors[d + 3].Site, ScalarOperation.CLng));
+                }
+                if (!numNull && numArg.Vt is not ((ushort)VarType.I8 or (ushort)VarType.Decimal or (ushort)VarType.Currency))
+                {
+                    if (!TryConvertDouble(_descriptors[d], numArg, _active, out _, out _))
+                    {
+                        return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.NullArgument, _descriptors[d].Site, ScalarOperation.CDbl));
+                    }
+                }
+                return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Null });
+            }
+            if (!TryConvertInt32(_descriptors[d + 1], startArg, _active, out int start, out ScalarOutcome fail)
+                || !TryConvertInt32(_descriptors[d + 2], stopArg, _active, out int stop, out fail)
+                || !TryConvertInt32(_descriptors[d + 3], intervalArg, _active, out int interval, out fail))
             {
                 return fail;
             }
             if (start < 0 || stop <= start || interval < 1)
             {
                 return FailAce(_descriptors[d + 1], AceError.InvalidProcedureCall);
-            }
-            NativeVariant numArg = _stack[first].Value;
-            if (numArg.Vt == (ushort)VarType.Null)
-            {
-                return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Null });
             }
             long n;
             if (numArg.Vt == (ushort)VarType.I8)

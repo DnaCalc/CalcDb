@@ -807,7 +807,7 @@ public sealed partial class SchemaWriter
         {
             return file;
         }
-        if (!IsValidName(request.Name))
+        if (!IsValidName(request.Name) || request.Name.Length > 64)
         {
             return new SchemaRefusal(3125, null);
         }
@@ -906,9 +906,21 @@ public sealed partial class SchemaWriter
         {
             return new SchemaRefusal(null, $"DAO TableDefs.Append with {request.Fields.Count} field(s) (first {request.Fields[0].Type}) in an exclusive session is not recorded (evidence/r-q41-create-session-counter/ddl-tabledefs-append-* records 1 Long field; r-q57-ready-gate/tdef-append-excl-counter-accdb records ACCDB Counter + Text; r-q61 records ACCDB calculated and GUID AutoIncr 3001; r-q77 records ACCDB Counter + scalar with 1-2 draft indexes)");
         }
-        for (int i = 1; i < request.Fields.Count; i++)
+        for (int i = 0; i < request.Fields.Count; i++)
         {
             string name = request.Fields[i].Name;
+            if (!IsValidName(name) || name.Length > 64)
+            {
+                if (request.Route == SchemaRoute.Dao && (i > 0 || exclusiveSession || isJet4Mdb))
+                {
+                    return new SchemaRefusal(null, $"DAO TableDefs.Append invalid field name '{name}' at index {i} (excl={exclusiveSession}, mdb={isJet4Mdb}) is not recorded (evidence/r-q103-ready-gate/sql-syntax-roworder-and-ddl-fieldname-pair-accdb-mdb d0faa914be.a1 calls 248-254 TDaoSpc records shared ACCDB index 0)");
+                }
+                return new SchemaRefusal(3125, null);
+            }
+            if (i == 0)
+            {
+                continue;
+            }
             switch (FieldNameClashOf(request.Fields.Take(i).Select(f => f.Name), name, _sortOrder, out string? undecided))
             {
                 case FieldNameClash.Duplicate when request.IsMakeTable && request.Route == SchemaRoute.Sql:
@@ -3168,7 +3180,11 @@ public sealed partial class SchemaWriter
                 {
                     return new SchemaOutcome(refused, default, _pageCount, PublishedAny: false);
                 }
-                return CreateTableSqlAdoDuplicateRollback(workspace, refused, allowJet4Mdb: request.IsMakeTable);
+                return CreateTableSqlAdoDuplicateRollback(
+                    workspace,
+                    refused,
+                    allowJet4Mdb: request.IsMakeTable,
+                    allowSharedJet4MdbReservedSql: refused.Error == 3380 && request.Route == SchemaRoute.Sql && !request.IsMakeTable);
             }
             if (refused.Error == 3001 && request.Route is SchemaRoute.Sql or SchemaRoute.Ado)
             {
@@ -3447,12 +3463,19 @@ public sealed partial class SchemaWriter
             }
             else
             {
+                // evidence/r-q99-ready-gate/expr-clock-default-and-find-accdb (c68b9d07f5.a1 calls 132 Tm_BigInt,
+                // 192 Dt_BigInt, 252 Nw_BigInt, 312 Ti_BigInt): shared ACCDB non-indexed DAO TableDefs.Append with
+                // BigInt absorbs a still-pending TableDefAppend deferred commit like scalar DAO tables (DateTime2 stays refused).
                 bool allowSharedDaoDeferredContinuation = !exclusiveSession
                     && !request.Fields.Any(f => f.Expression is not null)
                     && (request.AllIndexes.Count == 0
                         || (!IsJet4Mdb(PinCopy(0) ?? []) && request.AllIndexes.Count is 1 or 2 && !daoUpdatesObjectsCountsLive))
                     && request.ForeignKey is null
-                    && !request.Fields.Any(static f => f.Type is NewFieldType.BigInt or NewFieldType.DateTime2);
+                    && !request.Fields.Any(static f => f.Type == NewFieldType.DateTime2)
+                    && (!request.Fields.Any(static f => f.Type == NewFieldType.BigInt)
+                        || (priorDeferred.Kind == DeferredCatalogCommitKind.TableDefAppend
+                            && !IsJet4Mdb(PinCopy(0) ?? [])
+                            && request.AllIndexes.Count == 0));
                 if (allowSharedDaoDeferredContinuation)
                 {
                     // evidence/r-q49-dt2-draftprops/draft-field-defaults-*, draft-field-attrs-ordpos-*, draft-field-valrule-*:
@@ -3617,10 +3640,19 @@ public sealed partial class SchemaWriter
             && (!daoWithDraftIndexes || deferDaoDraftIndexes);
         bool deferCatalogCounts = !suppressDeferredTableDefAppend && (deferCatalogCountsAfterQueryDef || deferDaoObjectsCountsToClose);
         bool deferAcesCounts = !suppressDeferredTableDefAppend && (deferCatalogCountsAfterQueryDef || deferDaoAcesCountsToClose);
+        bool allowSharedDaoBigIntWithReserved = request.Route == SchemaRoute.Dao
+            && !exclusiveSession
+            && !isJet4MdbCreate
+            && request.AllIndexes.Count == 0
+            && preparedFk is null
+            && !request.Fields.Any(static f => f.Expression is not null)
+            && request.Fields.Any(static f => f.Type == NewFieldType.BigInt)
+            && !request.Fields.Any(static f => f.Type == NewFieldType.DateTime2);
         bool allowedWithReserved =
             (request.Route is SchemaRoute.Sql or SchemaRoute.Ado && !request.IsMakeTable)
             || (hasDefault && preparedFk is null && !hasExtendedType)
             || (request.IsMakeTable && preparedFk is null && !request.Fields.Any(f => f.Required))
+            || allowSharedDaoBigIntWithReserved
             || (request.Route == SchemaRoute.Dao
                 && !hasExtendedType
                 && preparedFk is null
@@ -4236,13 +4268,18 @@ public sealed partial class SchemaWriter
     /// Note: the records capture <c>before-open</c> and <c>after-close</c> only, not an intermediate snapshot between
     /// <c>Execute</c> and <c>Close</c> (mid-session commit timing stays Open).
     /// </summary>
-    private SchemaOutcome CreateTableSqlAdoDuplicateRollback(TransactionCoordinator workspace, SchemaRefusal refused, bool allowJet4Mdb)
+    private SchemaOutcome CreateTableSqlAdoDuplicateRollback(TransactionCoordinator workspace, SchemaRefusal refused, bool allowJet4Mdb, bool allowSharedJet4MdbReservedSql = false)
     {
         bool isJet4Mdb = IsJet4Mdb(PinCopy(0) ?? []);
-        if (!allowJet4Mdb && isJet4Mdb)
+        IReadOnlyList<uint> sessionReserved = workspace.SessionReservedPages(_cache);
+        bool sharedJet4MdbReserved = isJet4Mdb
+            && allowSharedJet4MdbReservedSql
+            && !workspace.IsExclusiveSession(_cache)
+            && sessionReserved.Count >= 2;
+        if (!allowJet4Mdb && isJet4Mdb && !sharedJet4MdbReserved)
         {
             return new SchemaOutcome(
-                new SchemaRefusal(null, "SQL/ADO CREATE TABLE with duplicate field in a Jet 4 MDB: page-0 and catalog-count writes are not recorded (evidence/r-q28-schema-write-open/pair-sql-*, pair-ado-* are ACCDB only)"),
+                new SchemaRefusal(null, "SQL/ADO CREATE TABLE with duplicate field in a Jet 4 MDB: page-0 and catalog-count writes are not recorded (evidence/r-q28-schema-write-open/pair-sql-*, pair-ado-* are ACCDB only; shared-session reserved-extent SQL 3380 is recorded in evidence/r-q103-ready-gate/sql-syntax-roworder-and-ddl-fieldname-pair-accdb-mdb)"),
                 default,
                 _pageCount);
         }
@@ -4253,8 +4290,7 @@ public sealed partial class SchemaWriter
                 default,
                 _pageCount);
         }
-        IReadOnlyList<uint> sessionReserved = workspace.SessionReservedPages(_cache);
-        if (!isJet4Mdb && !workspace.IsExclusiveSession(_cache) && sessionReserved.Count >= 2)
+        if ((!isJet4Mdb || sharedJet4MdbReserved) && !workspace.IsExclusiveSession(_cache) && sessionReserved.Count >= 2)
         {
             if (SystemTable("MSysACEs", out string? acesFailure) is not { } aces)
             {
@@ -6238,13 +6274,11 @@ public sealed partial class SchemaWriter
             return AlterAddMultipleLongColumnsCore(workspace, entry, table, request, extraFields, dateUpdateBits, isJet4Mdb);
         }
         NewField f = request.Field;
-        if (!IsValidName(f.Name))
+        if (!IsValidName(f.Name) || f.Name.Length > 64)
         {
+            // evidence/r-q103-ready-gate/sql-syntax-roworder-and-ddl-fieldname-pair-accdb-mdb (d0faa914be.a1 call 238):
+            // ALTER TABLE ADD COLUMN with a 65-character field name fails 3125.
             return new SchemaOutcome(new SchemaRefusal(3125, null), default, _pageCount);
-        }
-        if (f.Name.Length > 64)
-        {
-            return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ADD COLUMN field name '{f.Name}' longer than 64 characters is not recorded"), default, _pageCount);
         }
         foreach (ColumnDescriptor existing in table.Columns)
         {
