@@ -1,0 +1,304 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q105-ready-gate/ddl-datetime-and-composite-pk-index-accdb-mdb",
+  "bookRefs": ["R-CAT-1", "R-DDL-1", "R-FMT-1", "R-SORT-3", "R-DAO-1", "II-04", "II-06", "II-08", "II-11"],
+  "description": "Self-contained ACCDB (dbVersion120=128) and Jet 4 MDB (dbVersion40=64) probe with kept full nativeRead snapshots (empty, after-ddl, after-rows) covering: (1) DATETIME single-column and composite PRIMARY KEY / UNIQUE constraints (named and anonymous, inline and ALTER TABLE ADD CONSTRAINT) including (SeriesId LONG, ObsDay DATETIME) and (Tag TEXT(20), ObsDay DATETIME); (2) CREATE INDEX and CREATE UNIQUE INDEX on DATETIME (ASC, DESC, and composite SeriesId ASC, ObsDay DESC), plus CREATE INDEX over populated rows including NULL; (3) DAO TableDefs.Indexes metadata inspection; (4) Row inserts with fractional time-of-day (#2025-01-02 06:30:00#), negative pre-1899 date (#1899-12-28#), duplicate violations (3022), PK NULL violations (3058), and multiple NULLs in UNIQUE / CREATE UNIQUE INDEX; (5) DAO dbOpenTable Index = 'PK_Obs' with composite Seek('=', 1, date) and Seek('>=', 1, date).",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": ["clearErrorInfoBefore", "excepinfo", "deferredFill", "errorInfo"],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": false, "pageSize": 4096},
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q105-p1-ddl.accdb"}, {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "adb0"},
+    {"op": "invoke", "target": "adb0", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "adb0"},
+    {"op": "observeFiles", "label": "accdb-empty", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "ha0", "file": "work:q105-p1-ddl.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "ha0", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "ha0"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q105-p1-ddl.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "adb1"},
+    {"op": "invoke", "target": "adb1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE Observations (SeriesId LONG, ObsDay DATETIME, Amount DOUBLE, CONSTRAINT PK_Obs PRIMARY KEY (SeriesId, ObsDay))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "adb1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE ObsAnon (SeriesId LONG, ObsDay DATETIME, Amount DOUBLE, PRIMARY KEY (SeriesId, ObsDay))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "adb1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE TDatePk (D DATETIME CONSTRAINT PK_TDatePk PRIMARY KEY, V DOUBLE)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "adb1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE TDateUq (ID LONG CONSTRAINT PK_TDateUq PRIMARY KEY, D DATETIME CONSTRAINT UQ_TDateUq_D UNIQUE, Tag TEXT(20), CONSTRAINT UQ_TDateUq_TagD UNIQUE (Tag, D))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "adb1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE TTextDatePk (Tag TEXT(20), ObsDay DATETIME, Amount DOUBLE, CONSTRAINT PK_TTextDatePk PRIMARY KEY (Tag, ObsDay))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "adb1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE TIdx (ID LONG CONSTRAINT PK_TIdx PRIMARY KEY, SeriesId LONG, ObsDay DATETIME, Tag TEXT(20), Amt DOUBLE)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "adb1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE INDEX IX_ObsDay ON TIdx (ObsDay)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "adb1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE TIdx2 (ID LONG CONSTRAINT PK_TIdx2 PRIMARY KEY, ObsDay DATETIME, Amt DOUBLE)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "adb1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE UNIQUE INDEX UX_ObsDay ON TIdx2 (ObsDay)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "adb1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE INDEX IX_ObsDay_Desc ON TIdx (ObsDay DESC)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "adb1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE INDEX IX_Ser_Day_Desc ON TIdx (SeriesId ASC, ObsDay DESC)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "adb1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE TAlt (SeriesId LONG, ObsDay DATETIME, V DOUBLE)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "adb1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE TAlt ADD CONSTRAINT PK_TAlt PRIMARY KEY (SeriesId, ObsDay)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "adb1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE TAltUq (ID LONG CONSTRAINT PK_TAltUq PRIMARY KEY, SeriesId LONG, ObsDay DATETIME)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "adb1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE TAltUq ADD CONSTRAINT UQ_TAltUq UNIQUE (SeriesId, ObsDay)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "adb1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE TPop (ID LONG CONSTRAINT PK_TPop PRIMARY KEY, ObsDay DATETIME, V DOUBLE)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "adb1", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "atds"},
+    {"op": "invoke", "target": "atds", "member": "Refresh", "kind": "method", "args": []},
+    {"op": "invoke", "target": "atds", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "Observations"}], "bind": "at_obs"},
+    {"op": "invoke", "target": "at_obs", "member": "Indexes", "kind": "propertyGet", "args": [], "bind": "at_obs_ix"},
+    {"op": "forEachItem", "target": "at_obs_ix", "bind": "ix", "maxItems": 10, "body": [
+      {"op": "invoke", "target": "ix", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "Primary", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "Unique", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "Required", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "IgnoreNulls", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "ixf"},
+      {"op": "forEachItem", "target": "ixf", "bind": "f", "maxItems": 10, "body": [
+        {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Attributes", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "ixf"}
+    ]},
+    {"op": "release", "target": "at_obs_ix"}, {"op": "release", "target": "at_obs"},
+
+    {"op": "invoke", "target": "atds", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "ObsAnon"}], "bind": "at_oa"},
+    {"op": "invoke", "target": "at_oa", "member": "Indexes", "kind": "propertyGet", "args": [], "bind": "at_oa_ix"},
+    {"op": "forEachItem", "target": "at_oa_ix", "bind": "ix", "maxItems": 10, "body": [
+      {"op": "invoke", "target": "ix", "member": "Primary", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "Unique", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "Required", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "IgnoreNulls", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "ixf"},
+      {"op": "forEachItem", "target": "ixf", "bind": "f", "maxItems": 10, "body": [
+        {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "ixf"}
+    ]},
+    {"op": "release", "target": "at_oa_ix"}, {"op": "release", "target": "at_oa"},
+
+    {"op": "invoke", "target": "atds", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "TIdx"}], "bind": "at_ti"},
+    {"op": "invoke", "target": "at_ti", "member": "Indexes", "kind": "propertyGet", "args": [], "bind": "at_ti_ix"},
+    {"op": "forEachItem", "target": "at_ti_ix", "bind": "ix", "maxItems": 10, "body": [
+      {"op": "invoke", "target": "ix", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "Primary", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "Unique", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "Required", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "IgnoreNulls", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "ixf"},
+      {"op": "forEachItem", "target": "ixf", "bind": "f", "maxItems": 10, "body": [
+        {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Attributes", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "ixf"}
+    ]},
+    {"op": "release", "target": "at_ti_ix"}, {"op": "release", "target": "at_ti"},
+
+    {"op": "invoke", "target": "atds", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "TIdx2"}], "bind": "at_ti2"},
+    {"op": "invoke", "target": "at_ti2", "member": "Indexes", "kind": "propertyGet", "args": [], "bind": "at_ti2_ix"},
+    {"op": "forEachItem", "target": "at_ti2_ix", "bind": "ix", "maxItems": 10, "body": [
+      {"op": "invoke", "target": "ix", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "Primary", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "Unique", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "Required", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "IgnoreNulls", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "at_ti2_ix"}, {"op": "release", "target": "at_ti2"},
+    {"op": "release", "target": "atds"},
+
+    {"op": "invoke", "target": "adb1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "adb1"},
+    {"op": "observeFiles", "label": "accdb-after-ddl", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "ha1", "file": "work:q105-p1-ddl.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "ha1", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "ha1"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q105-p1-ddl.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "adb2"},
+    {"op": "invoke", "target": "adb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Observations VALUES (1, #2025-01-02#, 10.5)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "adb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Observations VALUES (1, #2025-01-02 06:30:00#, 11.25)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "adb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Observations VALUES (1, #1899-12-28#, -2.5)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "adb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Observations VALUES (1, #2025-01-02#, 99.0)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "adb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Observations VALUES (1, NULL, 5.0)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "adb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Observations VALUES (NULL, #2025-01-03#, 5.0)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "adb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TDatePk VALUES (#2025-01-02#, 1.0)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "adb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TDatePk VALUES (#2025-01-02 06:30:00#, 2.0)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "adb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TDatePk VALUES (#1899-12-28#, 3.0)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "adb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TDatePk VALUES (#2025-01-02#, 4.0)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "adb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TDatePk VALUES (NULL, 5.0)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "adb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TDateUq VALUES (1, #2025-01-02#, 'a')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "adb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TDateUq VALUES (2, #2025-01-02#, 'b')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "adb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TDateUq VALUES (3, NULL, 'a')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "adb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TDateUq VALUES (4, NULL, 'a')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "adb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TDateUq VALUES (5, NULL, NULL)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "adb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TDateUq VALUES (6, NULL, NULL)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "adb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TTextDatePk VALUES ('alpha', #2025-01-02#, 1.5)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "adb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TTextDatePk VALUES ('ALPHA', #2025-01-02#, 2.5)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "adb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TTextDatePk VALUES ('alpha', #2025-01-02 06:30:00#, 3.5)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "adb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TIdx2 VALUES (1, #2025-01-02#, 1.0)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "adb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TIdx2 VALUES (2, #2025-01-02#, 2.0)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "adb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TIdx2 VALUES (3, NULL, 3.0)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "adb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TIdx2 VALUES (4, NULL, 4.0)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "adb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TAlt VALUES (1, #2025-01-02#, 1.0)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "adb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TAlt VALUES (1, #2025-01-02#, 2.0)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "adb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TAlt VALUES (1, NULL, 3.0)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "adb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TAltUq VALUES (1, 1, #2025-01-02#)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "adb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TAltUq VALUES (2, 1, #2025-01-02#)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "adb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TAltUq VALUES (3, 1, NULL)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "adb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TAltUq VALUES (4, 1, NULL)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "adb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TPop VALUES (1, #2025-01-03#, 30.0)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "adb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TPop VALUES (2, NULL, 0.0)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "adb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TPop VALUES (3, #2025-01-01#, 10.0)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "adb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE INDEX IX_Pop_Day ON TPop (ObsDay)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "adb2", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "Observations"}, {"type": "i4", "value": 1}], "bind": "ars"},
+    {"op": "invoke", "target": "ars", "member": "Index", "kind": "propertyPut", "args": [{"type": "bstr", "text": "PK_Obs"}]},
+    {"op": "invoke", "target": "ars", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "arsf"},
+    {"op": "invoke", "target": "arsf", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "ObsDay"}], "bind": "ars_d"},
+    {"op": "invoke", "target": "arsf", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "Amount"}], "bind": "ars_a"},
+
+    {"op": "invoke", "target": "ars", "member": "Seek", "kind": "method", "args": [{"type": "bstr", "text": "="}, {"type": "i4", "value": 1}, {"type": "date", "bits": "40e64b6000000000"}]},
+    {"op": "invoke", "target": "ars", "member": "NoMatch", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "ars_d", "member": "Value", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "ars_a", "member": "Value", "kind": "propertyGet", "args": []},
+
+    {"op": "invoke", "target": "ars", "member": "Seek", "kind": "method", "args": [{"type": "bstr", "text": "="}, {"type": "i4", "value": 1}, {"type": "date", "bits": "40e64b68aaaaaaab"}]},
+    {"op": "invoke", "target": "ars", "member": "NoMatch", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "ars_a", "member": "Value", "kind": "propertyGet", "args": []},
+
+    {"op": "invoke", "target": "ars", "member": "Seek", "kind": "method", "args": [{"type": "bstr", "text": "="}, {"type": "i4", "value": 1}, {"type": "date", "bits": "c000000000000000"}]},
+    {"op": "invoke", "target": "ars", "member": "NoMatch", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "ars_a", "member": "Value", "kind": "propertyGet", "args": []},
+
+    {"op": "invoke", "target": "ars", "member": "Seek", "kind": "method", "args": [{"type": "bstr", "text": ">="}, {"type": "i4", "value": 1}, {"type": "date", "bits": "40e64b4000000000"}]},
+    {"op": "invoke", "target": "ars", "member": "NoMatch", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "ars_d", "member": "Value", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "ars_a", "member": "Value", "kind": "propertyGet", "args": []},
+
+    {"op": "invoke", "target": "ars", "member": "Seek", "kind": "method", "args": [{"type": "bstr", "text": "="}, {"type": "i4", "value": 1}, {"type": "date", "bits": "40e64bc000000000"}]},
+    {"op": "invoke", "target": "ars", "member": "NoMatch", "kind": "propertyGet", "args": []},
+
+    {"op": "release", "target": "ars_a"}, {"op": "release", "target": "ars_d"}, {"op": "release", "target": "arsf"},
+    {"op": "invoke", "target": "ars", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "ars"},
+    {"op": "invoke", "target": "adb2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "adb2"},
+
+    {"op": "observeFiles", "label": "accdb-after-rows", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "ha2", "file": "work:q105-p1-ddl.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "ha2", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "ha2"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q105-p1-ddl.mdb"}, {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 64}], "bind": "mdb0"},
+    {"op": "invoke", "target": "mdb0", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "mdb0"},
+    {"op": "observeFiles", "label": "mdb-empty", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "hm0", "file": "work:q105-p1-ddl.mdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "hm0", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "hm0"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q105-p1-ddl.mdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "mdb1"},
+    {"op": "invoke", "target": "mdb1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE Observations (SeriesId LONG, ObsDay DATETIME, Amount DOUBLE, CONSTRAINT PK_Obs PRIMARY KEY (SeriesId, ObsDay))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mdb1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE ObsAnon (SeriesId LONG, ObsDay DATETIME, Amount DOUBLE, PRIMARY KEY (SeriesId, ObsDay))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mdb1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE TDatePk (D DATETIME CONSTRAINT PK_TDatePk PRIMARY KEY, V DOUBLE)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mdb1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE TDateUq (ID LONG CONSTRAINT PK_TDateUq PRIMARY KEY, D DATETIME CONSTRAINT UQ_TDateUq_D UNIQUE, Tag TEXT(20), CONSTRAINT UQ_TDateUq_TagD UNIQUE (Tag, D))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mdb1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE TTextDatePk (Tag TEXT(20), ObsDay DATETIME, Amount DOUBLE, CONSTRAINT PK_TTextDatePk PRIMARY KEY (Tag, ObsDay))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mdb1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE TIdx (ID LONG CONSTRAINT PK_TIdx PRIMARY KEY, SeriesId LONG, ObsDay DATETIME, Tag TEXT(20), Amt DOUBLE)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mdb1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE INDEX IX_ObsDay ON TIdx (ObsDay)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mdb1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE TIdx2 (ID LONG CONSTRAINT PK_TIdx2 PRIMARY KEY, ObsDay DATETIME, Amt DOUBLE)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mdb1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE UNIQUE INDEX UX_ObsDay ON TIdx2 (ObsDay)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mdb1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE INDEX IX_ObsDay_Desc ON TIdx (ObsDay DESC)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mdb1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE INDEX IX_Ser_Day_Desc ON TIdx (SeriesId ASC, ObsDay DESC)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mdb1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE TAlt (SeriesId LONG, ObsDay DATETIME, V DOUBLE)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mdb1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE TAlt ADD CONSTRAINT PK_TAlt PRIMARY KEY (SeriesId, ObsDay)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mdb1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE TAltUq (ID LONG CONSTRAINT PK_TAltUq PRIMARY KEY, SeriesId LONG, ObsDay DATETIME)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mdb1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE TAltUq ADD CONSTRAINT UQ_TAltUq UNIQUE (SeriesId, ObsDay)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mdb1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE TPop (ID LONG CONSTRAINT PK_TPop PRIMARY KEY, ObsDay DATETIME, V DOUBLE)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "mdb1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "mdb1"},
+    {"op": "observeFiles", "label": "mdb-after-ddl", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "hm1", "file": "work:q105-p1-ddl.mdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "hm1", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "hm1"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q105-p1-ddl.mdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "mdb2"},
+    {"op": "invoke", "target": "mdb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Observations VALUES (1, #2025-01-02#, 10.5)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mdb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Observations VALUES (1, #2025-01-02 06:30:00#, 11.25)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mdb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Observations VALUES (1, #1899-12-28#, -2.5)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mdb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Observations VALUES (1, #2025-01-02#, 99.0)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mdb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Observations VALUES (1, NULL, 5.0)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mdb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Observations VALUES (NULL, #2025-01-03#, 5.0)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "mdb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TDatePk VALUES (#2025-01-02#, 1.0)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mdb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TDatePk VALUES (#2025-01-02 06:30:00#, 2.0)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mdb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TDatePk VALUES (#1899-12-28#, 3.0)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mdb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TDatePk VALUES (#2025-01-02#, 4.0)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mdb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TDatePk VALUES (NULL, 5.0)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "mdb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TDateUq VALUES (1, #2025-01-02#, 'a')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mdb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TDateUq VALUES (2, #2025-01-02#, 'b')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mdb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TDateUq VALUES (3, NULL, 'a')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mdb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TDateUq VALUES (4, NULL, 'a')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mdb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TDateUq VALUES (5, NULL, NULL)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mdb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TDateUq VALUES (6, NULL, NULL)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "mdb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TTextDatePk VALUES ('alpha', #2025-01-02#, 1.5)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mdb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TTextDatePk VALUES ('ALPHA', #2025-01-02#, 2.5)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mdb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TTextDatePk VALUES ('alpha', #2025-01-02 06:30:00#, 3.5)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "mdb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TIdx2 VALUES (1, #2025-01-02#, 1.0)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mdb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TIdx2 VALUES (2, #2025-01-02#, 2.0)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mdb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TIdx2 VALUES (3, NULL, 3.0)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mdb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TIdx2 VALUES (4, NULL, 4.0)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "mdb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TAlt VALUES (1, #2025-01-02#, 1.0)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mdb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TAlt VALUES (1, #2025-01-02#, 2.0)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mdb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TAlt VALUES (1, NULL, 3.0)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "mdb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TAltUq VALUES (1, 1, #2025-01-02#)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mdb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TAltUq VALUES (2, 1, #2025-01-02#)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mdb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TAltUq VALUES (3, 1, NULL)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mdb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TAltUq VALUES (4, 1, NULL)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "mdb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TPop VALUES (1, #2025-01-03#, 30.0)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mdb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TPop VALUES (2, NULL, 0.0)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mdb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TPop VALUES (3, #2025-01-01#, 10.0)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mdb2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE INDEX IX_Pop_Day ON TPop (ObsDay)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "mdb2", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "Observations"}, {"type": "i4", "value": 1}], "bind": "mrs"},
+    {"op": "invoke", "target": "mrs", "member": "Index", "kind": "propertyPut", "args": [{"type": "bstr", "text": "PK_Obs"}]},
+    {"op": "invoke", "target": "mrs", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "mrsf"},
+    {"op": "invoke", "target": "mrsf", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "ObsDay"}], "bind": "mrs_d"},
+    {"op": "invoke", "target": "mrsf", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "Amount"}], "bind": "mrs_a"},
+
+    {"op": "invoke", "target": "mrs", "member": "Seek", "kind": "method", "args": [{"type": "bstr", "text": "="}, {"type": "i4", "value": 1}, {"type": "date", "bits": "40e64b6000000000"}]},
+    {"op": "invoke", "target": "mrs", "member": "NoMatch", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "mrs_d", "member": "Value", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "mrs_a", "member": "Value", "kind": "propertyGet", "args": []},
+
+    {"op": "invoke", "target": "mrs", "member": "Seek", "kind": "method", "args": [{"type": "bstr", "text": "="}, {"type": "i4", "value": 1}, {"type": "date", "bits": "40e64b68aaaaaaab"}]},
+    {"op": "invoke", "target": "mrs", "member": "NoMatch", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "mrs_a", "member": "Value", "kind": "propertyGet", "args": []},
+
+    {"op": "invoke", "target": "mrs", "member": "Seek", "kind": "method", "args": [{"type": "bstr", "text": "="}, {"type": "i4", "value": 1}, {"type": "date", "bits": "c000000000000000"}]},
+    {"op": "invoke", "target": "mrs", "member": "NoMatch", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "mrs_a", "member": "Value", "kind": "propertyGet", "args": []},
+
+    {"op": "invoke", "target": "mrs", "member": "Seek", "kind": "method", "args": [{"type": "bstr", "text": ">="}, {"type": "i4", "value": 1}, {"type": "date", "bits": "40e64b4000000000"}]},
+    {"op": "invoke", "target": "mrs", "member": "NoMatch", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "mrs_d", "member": "Value", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "mrs_a", "member": "Value", "kind": "propertyGet", "args": []},
+
+    {"op": "invoke", "target": "mrs", "member": "Seek", "kind": "method", "args": [{"type": "bstr", "text": "="}, {"type": "i4", "value": 1}, {"type": "date", "bits": "40e64bc000000000"}]},
+    {"op": "invoke", "target": "mrs", "member": "NoMatch", "kind": "propertyGet", "args": []},
+
+    {"op": "release", "target": "mrs_a"}, {"op": "release", "target": "mrs_d"}, {"op": "release", "target": "mrsf"},
+    {"op": "invoke", "target": "mrs", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "mrs"},
+    {"op": "invoke", "target": "mdb2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "mdb2"},
+
+    {"op": "observeFiles", "label": "mdb-after-rows", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "hm2", "file": "work:q105-p1-ddl.mdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "hm2", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "hm2"},
+
+    {"op": "release", "target": "eng"},
+    {"op": "observeModules", "label": "after-close"}
+  ]
+}
