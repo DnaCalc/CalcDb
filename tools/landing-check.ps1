@@ -4,10 +4,12 @@
 #   -Branch alta/<name>   a child's branch (a CodeAlta worktree child), merged onto master in the check worktree
 #   -Files a,b,c          the files of a child that worked in the integration checkout, copied onto master there
 #   -InPlace              the current worktree as it is: a child's self-check in its own worktree
-# It checks the <folder>/<question> citations in the changed files, builds CalcDb.slnx, runs the test projects that
-# depend on what changed (from the project graph; -Tests adds more), candidate-checks -Questions, and with -Snapshot
-# copies runner, worker, native deployment and compare sets to %LOCALAPPDATA%\CalcDb\compare-bin\<Name> for the
-# background compare. It never writes to the integration checkout. Exit code: the number of failed steps.
+# It checks the <folder>/<question> citations in the changed files, builds the scoped closure of changed and tested
+# projects (or full CalcDb.slnx on build-file changes, -Snapshot, -Questions, or -PublishNative), runs the test
+# projects that depend on what changed (from the project graph and affected probe/evidence suites; -Tests adds more),
+# candidate-checks -Questions, and with -Snapshot copies runner, worker, native deployment and compare sets to
+# %LOCALAPPDATA%\CalcDb\compare-bin\<Name> for the background compare. It never writes to the integration checkout.
+# Exit code: the number of failed steps.
 #
 #   pwsh tools/landing-check.ps1 -Name 2qbr -Branch alta/2qbr -Questions probes/r-q-ado-misc -Snapshot
 #   pwsh tools/landing-check.ps1 -Name f8g8 -Files src/CalcDb.Catalog/SchemaWriter.cs,tests/... -Snapshot
@@ -92,6 +94,115 @@ function Get-PostPublishStepPlan([bool] $PublishFailed, [string[]] $Tests, [stri
         RunQuestions = ($Questions.Count -gt 0)
         RunSnapshot  = $Snapshot
     }
+}
+
+# Select the minimal complete set of test suites affected by changes under probes/ or evidence/ (w195-speed):
+# - Always Corpus (compare-set / wide hygiene) and Evidence (Retained_question_keys_are_stable / seal integrity).
+# - If probes/fixtures.json or evidence/artifacts/* changed, also Format (HeaderFieldTests), Isam (NativeTextKeyTests,
+#   Wave115/Wave119), and Sql (SqlFixture).
+# - For each changed probes/<folder>/ or evidence/<folder>/ folder:
+#   * Include Format if any changed evidence JSON (outside artifacts/) contains "CollatingOrder" or was deleted,
+#     matching HeaderFieldTests's scan across evidence/**/*.json.
+#   * Include any other test suite whose tests/CalcDb.<Suite>.Tests/**/*.cs references that exact folder name.
+function Resolve-ProbeEvidenceSuites([string] $WorkRoot, [string[]] $Changed, [string[]] $AvailableSuites) {
+    $avail = [System.Collections.Generic.HashSet[string]]::new([string[]]@($AvailableSuites), [StringComparer]::OrdinalIgnoreCase)
+    $selected = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($baseSuite in @('Corpus', 'Evidence')) {
+        if ($avail.Contains($baseSuite)) { [void] $selected.Add($baseSuite) }
+    }
+    $fixturesOrArtifacts = [bool]($Changed | Where-Object {
+            $_ -ceq 'probes/fixtures.json' -or $_ -ceq 'evidence/artifacts' -or $_ -like 'evidence/artifacts/*'
+        } | Select-Object -First 1)
+    if ($fixturesOrArtifacts) {
+        foreach ($fixSuite in @('Format', 'Isam', 'Sql')) {
+            if ($avail.Contains($fixSuite)) { [void] $selected.Add($fixSuite) }
+        }
+    }
+    $changedFolders = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $needsFormatCollatingCheck = $avail.Contains('Format') -and -not $selected.Contains('Format')
+    foreach ($rel in $Changed) {
+        if ($rel -match '^(?:evidence|probes)/([^/]+)/') {
+            $folder = $Matches[1]
+            if ($folder -ne 'artifacts') { [void] $changedFolders.Add($folder) }
+        } elseif ($rel -match '^(?:evidence|probes)/([^/]+)$') {
+            $candidate = $Matches[1]
+            if ($candidate -ne 'artifacts' -and -not $candidate.EndsWith('.json', [StringComparison]::OrdinalIgnoreCase)) {
+                [void] $changedFolders.Add($candidate)
+            }
+        }
+        if ($needsFormatCollatingCheck -and $rel -like 'evidence/*' -and $rel -cne 'evidence/artifacts' -and $rel -notlike 'evidence/artifacts/*') {
+            $full = Join-Path $WorkRoot $rel
+            if (Test-Path -LiteralPath $full -PathType Container) {
+                foreach ($jsonFile in [IO.Directory]::EnumerateFiles($full, '*.json', [IO.SearchOption]::AllDirectories)) {
+                    if ([IO.File]::ReadAllText($jsonFile).Contains('"CollatingOrder"', [StringComparison]::Ordinal)) {
+                        [void] $selected.Add('Format')
+                        $needsFormatCollatingCheck = $false
+                        break
+                    }
+                }
+            } elseif ($rel.EndsWith('.json', [StringComparison]::OrdinalIgnoreCase)) {
+                if (-not (Test-Path -LiteralPath $full -PathType Leaf)) {
+                    # Deleted evidence JSON could remove a CollatingOrder observation; run Format conservatively.
+                    [void] $selected.Add('Format')
+                    $needsFormatCollatingCheck = $false
+                } elseif ([IO.File]::ReadAllText($full).Contains('"CollatingOrder"', [StringComparison]::Ordinal)) {
+                    [void] $selected.Add('Format')
+                    $needsFormatCollatingCheck = $false
+                }
+            }
+        }
+    }
+    if ($changedFolders.Count -gt 0) {
+        $folderAlt = (@($changedFolders) | Sort-Object Length -Descending | ForEach-Object { [regex]::Escape($_) }) -join '|'
+        $folderRx = [regex]::new("(?<![A-Za-z0-9_-])(?:$folderAlt)(?![A-Za-z0-9_-])", [System.Text.RegularExpressions.RegexOptions]::Compiled)
+        foreach ($suite in @($AvailableSuites | Sort-Object)) {
+            if ($selected.Contains($suite)) { continue }
+            $suiteDir = Join-Path $WorkRoot "tests\CalcDb.$suite.Tests"
+            if (-not (Test-Path -LiteralPath $suiteDir -PathType Container)) { continue }
+            foreach ($cs in [IO.Directory]::EnumerateFiles($suiteDir, '*.cs', [IO.SearchOption]::AllDirectories)) {
+                if ($cs -match '[\\/](?:bin|obj)[\\/]') { continue }
+                if ($folderRx.IsMatch([IO.File]::ReadAllText($cs))) {
+                    [void] $selected.Add($suite)
+                    break
+                }
+            }
+        }
+    }
+    return @($selected | Sort-Object)
+}
+
+# Scope CalcDb.slnx builds by default to the transitive closure of changed + tested projects whenever full-solution
+# outputs are not required (not build-file changes, -Snapshot, -Questions, or -PublishNative; w195-speed).
+function Get-ScopedBuildProjects(
+    [string] $Solution,
+    [bool] $Everything,
+    [bool] $Snapshot,
+    [int] $QuestionCount,
+    [bool] $PublishNative,
+    [string[]] $ChangedProjects,
+    [string[]] $Tests,
+    [hashtable] $Projects,
+    [scriptblock] $ClosureFn) {
+    $allPaths = @($Projects.Values | ForEach-Object { $_.Proj } | Sort-Object -Unique)
+    if ($Solution -ne "CalcDb.slnx" -or $Everything -or $Snapshot -or $QuestionCount -gt 0 -or $PublishNative) {
+        return [pscustomobject]@{ Scoped = $false; Projects = $allPaths }
+    }
+    if ($ChangedProjects.Count -eq 0 -and $Tests.Count -eq 0) {
+        return [pscustomobject]@{ Scoped = $false; Projects = $allPaths }
+    }
+    $neededSet = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $roots = @($ChangedProjects) + @($Tests | ForEach-Object { "CalcDb.$_.Tests" })
+    foreach ($rootName in ($roots | Sort-Object -Unique)) {
+        if ($Projects.ContainsKey($rootName)) {
+            foreach ($c in (& $ClosureFn $rootName)) {
+                if ($Projects.ContainsKey($c)) { [void] $neededSet.Add($Projects[$c].Proj) }
+            }
+        }
+    }
+    if ($neededSet.Count -gt 0 -and $neededSet.Count -lt $allPaths.Count) {
+        return [pscustomobject]@{ Scoped = $true; Projects = @($neededSet | Sort-Object) }
+    }
+    return [pscustomobject]@{ Scoped = $false; Projects = $allPaths }
 }
 function Write-PhaseTelemetry([string] $CandidateId, [int] $FailCount, [string[]] $TestList) {
     $ledger = Join-Path $env:LOCALAPPDATA "CalcDb\landing-phases.tsv"
@@ -622,13 +733,15 @@ try {
             $seen
         }
         # Tests from the graph: a test project runs when its closure holds a changed project. A change to build files
-        # runs every test project; under -Fast, a pure evidence/probes change scopes to the probe/hygiene/replay
-        # projects (Corpus, Evidence, Expressions, Isam, Sql) plus any changed projects' direct dependents.
+        # runs every test project. A change under evidence/ or probes/ adds Corpus, Evidence, fixture suites when
+        # probes/fixtures.json or evidence/artifacts/* changed, Format when a changed evidence JSON uses CollatingOrder,
+        # and any test project whose .cs files reference a changed probe/evidence folder name.
         $explicitTests = @($Tests)
         $testProjects = @($projects.Keys | Where-Object { $projects[$_].Dir -like 'tests/*' -and $_ -match '^CalcDb\.(.+)\.Tests$' } | Sort-Object)
+        $allSuites = @($testProjects | ForEach-Object { $_ -replace '^CalcDb\.|\.Tests$', '' })
         $buildFilesChanged = [bool] ($changed | Where-Object { $_ -match '^(Directory\.Build\.(props|targets)|Directory\.Packages\.props|global\.json|CalcDb\.slnx|NuGet\.config)$' } | Select-Object -First 1)
         $probesOrEvidenceChanged = [bool] ($changed | Where-Object { $_ -match '^(evidence|probes)/' } | Select-Object -First 1)
-        $everything = $buildFilesChanged -or ($probesOrEvidenceChanged -and -not $Fast)
+        $everything = $buildFilesChanged
         $changedProjects = @($changed | ForEach-Object {
                 $path = $_
                 $projects.Keys | Where-Object { $path.StartsWith($projects[$_].Dir, [StringComparison]::OrdinalIgnoreCase) } |
@@ -645,10 +758,10 @@ try {
                     (@($projects[$_].Refs | Where-Object { $_ -in $changedProjects }).Count -gt 0) -or
                     (@($projects[$_].Linked | Where-Object { $_ -in $changed }).Count -gt 0)
                 } | Where-Object { $daoOrComTestsChanged -or $_ -ne 'CalcDb.Com.Tests' } | ForEach-Object { $_ -replace '^CalcDb\.|\.Tests$', '' })
-            if ($probesOrEvidenceChanged) {
-                $probeSuites = @('Corpus', 'Evidence', 'Expressions', 'Isam', 'Sql')
-                $graphTests = @(@($graphTests) + $probeSuites | Sort-Object -Unique)
-            }
+        }
+        if ($probesOrEvidenceChanged -and -not $everything) {
+            $probeSuites = Resolve-ProbeEvidenceSuites -WorkRoot $work -Changed $changed -AvailableSuites $allSuites
+            $graphTests = @(@($graphTests) + @($probeSuites) | Sort-Object -Unique)
         }
         $inFilter = if ($Solution -ne "CalcDb.slnx") {
             @((Get-Content (Join-Path $work $Solution) -Raw | ConvertFrom-Json).solution.projects | ForEach-Object { $_ -replace '\\', '/' })
@@ -659,14 +772,14 @@ try {
             $graphTests = @($graphTests | Where-Object { "tests/CalcDb.$_.Tests/CalcDb.$_.Tests.csproj" -in $inFilter })
         }
         $Tests = @(@($graphTests) + @($explicitTests) | Sort-Object -Unique)
-        $why = if ($everything) { "build files, evidence or probes changed" } elseif ($Fast -and $probesOrEvidenceChanged) { "fast probe/evidence suites" + $(if ($changedProjects.Count) { " + direct deps of: $($changedProjects -join ', ')" } else { "" }) } elseif ($Fast) { "fast direct deps of: $($changedProjects -join ', ')" } else { "changed projects: $($changedProjects -join ', ')" }
+        $why = if ($everything) { "build files changed" } elseif ($Fast -and $probesOrEvidenceChanged) { "fast probe/evidence suites" + $(if ($changedProjects.Count) { " + direct deps of: $($changedProjects -join ', ')" } else { "" }) } elseif ($probesOrEvidenceChanged) { "probe/evidence suites" + $(if ($changedProjects.Count) { " + changed projects: $($changedProjects -join ', ')" } else { "" }) } elseif ($Fast) { "fast direct deps of: $($changedProjects -join ', ')" } else { "changed projects: $($changedProjects -join ', ')" }
         Step "tests from the project graph: $(if ($Tests.Count) { $Tests -join ', ' } else { 'none' }) ($why)"
 
         # Build everything needed in one dotnet build call (x38g). The tests run with --no-build: any selected test
         # project outside an area filter, plus the runner and worker when -Questions or -Snapshot is used, is folded
         # into a single temporary solution filter instead of running N separate dotnet build invocations.
-        # Under -Fast (default CalcDb.slnx, no -Snapshot/-Questions/-PublishNative), also scope the build to the
-        # transitive closure of changed + tested projects instead of building all 26 projects in CalcDb.slnx.
+        # For CalcDb.slnx without build-file changes, -Snapshot, -Questions, or -PublishNative, scope the build by
+        # default to the transitive closure of changed + tested projects instead of building all projects in CalcDb.slnx.
         $buildTarget = $Solution
         $buildLabel = $Solution
         $tempSlnf = $null
@@ -692,21 +805,26 @@ try {
                 $buildTarget = $tempSlnf
                 $buildLabel = "$Solution + $($extra.Count) extra"
             }
-        } elseif ($Fast -and -not $everything -and -not $Snapshot -and -not $Questions.Count -and -not $PublishNative -and ($changedProjects.Count -gt 0 -or $Tests.Count -gt 0)) {
-            $neededSet = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-            $roots = @($changedProjects) + @($Tests | ForEach-Object { "CalcDb.$_.Tests" })
-            foreach ($rootName in ($roots | Sort-Object -Unique)) {
-                if ($projects[$rootName]) {
-                    foreach ($c in (Closure $rootName)) { if ($projects[$c]) { [void] $neededSet.Add($projects[$c].Proj) } }
-                }
-            }
-            if ($neededSet.Count -gt 0 -and $neededSet.Count -lt $buildProjectPaths.Count) {
-                $buildProjectPaths = @($neededSet | Sort-Object)
+        } else {
+            $scopedPlan = Get-ScopedBuildProjects `
+                -Solution $Solution `
+                -Everything $everything `
+                -Snapshot ([bool] $Snapshot) `
+                -QuestionCount $Questions.Count `
+                -PublishNative ([bool] $PublishNative) `
+                -ChangedProjects $changedProjects `
+                -Tests $Tests `
+                -Projects $projects `
+                -ClosureFn { param($n) Closure $n }
+            if ($scopedPlan.Scoped) {
+                $allProjectCount = $buildProjectPaths.Count
+                $buildProjectPaths = @($scopedPlan.Projects)
                 $tempSlnf = Join-Path $env:TEMP "calcdb-build-$PID.slnf"
                 @{ solution = @{ path = (Join-Path $work "CalcDb.slnx"); projects = $buildProjectPaths } } |
                     ConvertTo-Json -Depth 4 | Set-Content $tempSlnf -Encoding utf8
                 $buildTarget = $tempSlnf
-                $buildLabel = "fast ($($buildProjectPaths.Count) projects)"
+                $scopePrefix = if ($Fast) { "fast" } else { "scoped" }
+                $buildLabel = "$scopePrefix ($($buildProjectPaths.Count) of $allProjectCount projects)"
             }
         }
 

@@ -1,4 +1,9 @@
+using System.Buffers;
+using System.Collections.Concurrent;
+using System.Text;
+using System.Text.Json;
 using CalcDb.Evidence;
+using Microsoft.Win32.SafeHandles;
 
 namespace CalcDb.Evidence.Tests;
 
@@ -124,8 +129,10 @@ public class QuestionKeyTests
 
     /// <summary>
     /// Contract changes must never change the key of a question already retained as evidence. Only the key and the
-    /// question are read, in parallel (The Plan §3.2): every record read whole on one thread, about 700 MB, took 55 to
-    /// 100 s of each landing check; this takes about 5 s (process log, 2026-11-22, organizer 10).
+    /// question are read, in parallel (The Plan §3.2): reading only the UTF-8 JSON prefix containing
+    /// <c>questionKey</c> and <c>question</c> via <see cref="Utf8JsonReader"/> avoids scanning multi-megabyte
+    /// <c>capture</c> / <c>artifacts</c> payloads while falling back to full <see cref="EvidenceJson.Read{T}"/>
+    /// whenever either property appears outside the prefix.
     /// </summary>
     [Fact]
     public void Retained_question_keys_are_stable()
@@ -140,15 +147,238 @@ public class QuestionKeyTests
         string[] files = [.. Directory.EnumerateFiles(evidence, "*.json", SearchOption.AllDirectories)
             .Where(f => !f.Contains(Path.DirectorySeparatorChar + "artifacts" + Path.DirectorySeparatorChar, StringComparison.Ordinal))];
         Assert.NotEmpty(files);
-        string[] changed = [.. files.AsParallel()
-            .Select(f => (File: f, Record: EvidenceJson.Read<KeyedQuestion>(f)))
-            .Where(r => r.Record.QuestionKey != r.Record.Question.Key())
-            .Select(r => Path.GetRelativePath(evidence, r.File))
-            .Order(StringComparer.Ordinal)];
+        var changedBag = new ConcurrentBag<string>();
+        Parallel.ForEach(
+            files,
+            () => ArrayPool<byte>.Shared.Rent(32 * 1024),
+            (f, _, buffer) =>
+            {
+                KeyedQuestion record = ReadKeyedQuestion(f, ref buffer);
+                if (record.QuestionKey != record.Question.Key())
+                {
+                    changedBag.Add(Path.GetRelativePath(evidence, f));
+                }
+                return buffer;
+            },
+            buffer => ArrayPool<byte>.Shared.Return(buffer));
+        string[] changed = [.. changedBag.Order(StringComparer.Ordinal)];
         Assert.Empty(changed);
     }
 
-    private sealed record KeyedQuestion(string QuestionKey, Question Question);
+    [Fact]
+    public void ReadKeyedQuestion_handles_prefix_fast_path_buffer_growth_bom_and_reordered_fallback()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), "calcdb-qkey-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            Question q = With(new BstrArg("Bä€"), new I4Arg(42));
+            string key = q.Key();
+            string questionJson = EvidenceJson.Serialize(q).TrimEnd();
+            string hugePadding = new('A', 200_000);
+
+            // 1. Standard layout (questionKey + question before huge capture) with UTF-8 BOM.
+            string fastPath = Path.Combine(tempDir, "fast-bom.json");
+            string fastJson = $"{{\n  \"schema\": \"calcdb.evidence/2\",\n  \"questionKey\": \"{key}\",\n  \"question\": {questionJson},\n  \"capture\": {{ \"blob\": \"{hugePadding}\" }}\n}}\n";
+            File.WriteAllText(fastPath, fastJson, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
+            KeyedQuestion fastRead = ReadKeyedQuestion(fastPath, initialBufferBytes: 256, maxPrefixBytes: 32 * 1024);
+            Assert.Equal(key, fastRead.QuestionKey);
+            Assert.Equal(key, fastRead.Question.Key());
+
+            // 2. Large question exceeding initialBufferBytes (exercises buffer doubling without full-file read).
+            Question largeQ = With(new BstrArg(new string('Z', 4000)));
+            string largeKey = largeQ.Key();
+            string largePath = Path.Combine(tempDir, "large-q.json");
+            string largeJson = $"{{\n  \"questionKey\": \"{largeKey}\",\n  \"question\": {EvidenceJson.Serialize(largeQ).TrimEnd()},\n  \"capture\": {{ \"blob\": \"{hugePadding}\" }}\n}}\n";
+            File.WriteAllText(largePath, largeJson, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            KeyedQuestion largeRead = ReadKeyedQuestion(largePath, initialBufferBytes: 256, maxPrefixBytes: 32 * 1024);
+            Assert.Equal(largeKey, largeRead.QuestionKey);
+            Assert.Equal(largeKey, largeRead.Question.Key());
+
+            // 3. Reordered layout (huge capture BEFORE questionKey/question) exceeds maxPrefixBytes -> falls back cleanly.
+            string fallbackPath = Path.Combine(tempDir, "reordered.json");
+            string fallbackJson = $"{{\n  \"capture\": {{ \"blob\": \"{hugePadding}\" }},\n  \"question\": {questionJson},\n  \"questionKey\": \"{key}\"\n}}\n";
+            File.WriteAllText(fallbackPath, fallbackJson, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            KeyedQuestion fallbackRead = ReadKeyedQuestion(fallbackPath, initialBufferBytes: 256, maxPrefixBytes: 4096);
+            Assert.Equal(key, fallbackRead.QuestionKey);
+            Assert.Equal(key, fallbackRead.Question.Key());
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
+    internal sealed record KeyedQuestion(string QuestionKey, Question Question);
+
+    /// <summary>
+    /// Reads top-level <c>questionKey</c> and <c>question</c> from a retained evidence JSON file by streaming only the
+    /// leading UTF-8 bytes needed to capture both properties (stopping before <c>manifest</c>/<c>capture</c>/
+    /// <c>artifacts</c>). Falls back to <see cref="EvidenceJson.Read{T}"/> if either property is missing, null, or
+    /// appears past <paramref name="maxPrefixBytes"/>.
+    /// </summary>
+    internal static KeyedQuestion ReadKeyedQuestion(string path, int initialBufferBytes = 32 * 1024, int maxPrefixBytes = 4 * 1024 * 1024)
+    {
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(initialBufferBytes);
+        try
+        {
+            return ReadKeyedQuestion(path, ref buffer, initialBufferBytes, maxPrefixBytes);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
+
+    private static KeyedQuestion ReadKeyedQuestion(string path, ref byte[] buffer, int initialReadBytes = 32 * 1024, int maxPrefixBytes = 4 * 1024 * 1024)
+    {
+        using SafeFileHandle handle = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, FileOptions.None);
+        int buffered = 0;
+        int readLimit = Math.Min(initialReadBytes, maxPrefixBytes);
+        bool eof = false;
+
+        while (true)
+        {
+            if (buffer.Length < readLimit)
+            {
+                byte[] grown = ArrayPool<byte>.Shared.Rent(readLimit);
+                if (buffered > 0)
+                {
+                    Buffer.BlockCopy(buffer, 0, grown, 0, buffered);
+                }
+                ArrayPool<byte>.Shared.Return(buffer);
+                buffer = grown;
+            }
+
+            while (buffered < readLimit)
+            {
+                int n = RandomAccess.Read(handle, buffer.AsSpan(buffered, readLimit - buffered), buffered);
+                if (n == 0)
+                {
+                    eof = true;
+                    break;
+                }
+                buffered += n;
+            }
+
+            if (TryReadKeyedQuestionPrefix(buffer.AsSpan(0, buffered), eof, out KeyedQuestion? result, out bool needMoreData))
+            {
+                return result!;
+            }
+
+            if (!needMoreData || eof || readLimit >= maxPrefixBytes)
+            {
+                break;
+            }
+
+            readLimit = Math.Min(readLimit * 2, maxPrefixBytes);
+        }
+
+        return EvidenceJson.Read<KeyedQuestion>(path);
+    }
+
+    private static bool TryReadKeyedQuestionPrefix(ReadOnlySpan<byte> rawBytes, bool isFinalBlock, out KeyedQuestion? result, out bool needMoreData)
+    {
+        result = null;
+        needMoreData = false;
+
+        ReadOnlySpan<byte> span = rawBytes;
+        if (span.Length >= 3 && span[0] == 0xEF && span[1] == 0xBB && span[2] == 0xBF)
+        {
+            span = span[3..];
+        }
+        else if (!isFinalBlock && span.Length < 3)
+        {
+            needMoreData = true;
+            return false;
+        }
+
+        var reader = new Utf8JsonReader(span, isFinalBlock, state: default);
+        if (!reader.Read())
+        {
+            needMoreData = !isFinalBlock;
+            return false;
+        }
+        if (reader.TokenType != JsonTokenType.StartObject)
+        {
+            return false;
+        }
+
+        string? questionKey = null;
+        Question? question = null;
+
+        while (true)
+        {
+            if (!reader.Read())
+            {
+                needMoreData = !isFinalBlock;
+                return false;
+            }
+            if (reader.TokenType == JsonTokenType.EndObject)
+            {
+                return false;
+            }
+            if (reader.TokenType != JsonTokenType.PropertyName)
+            {
+                return false;
+            }
+
+            if (reader.ValueTextEquals("questionKey"u8))
+            {
+                if (!reader.Read())
+                {
+                    needMoreData = !isFinalBlock;
+                    return false;
+                }
+                if (reader.TokenType != JsonTokenType.String)
+                {
+                    return false;
+                }
+                questionKey = reader.GetString();
+            }
+            else if (reader.ValueTextEquals("question"u8))
+            {
+                if (!reader.Read())
+                {
+                    needMoreData = !isFinalBlock;
+                    return false;
+                }
+                if (reader.TokenType != JsonTokenType.StartObject)
+                {
+                    return false;
+                }
+                int valueStart = (int)reader.TokenStartIndex;
+                if (!reader.TrySkip())
+                {
+                    needMoreData = !isFinalBlock;
+                    return false;
+                }
+                int valueEnd = (int)reader.BytesConsumed;
+                question = JsonSerializer.Deserialize<Question>(span[valueStart..valueEnd], EvidenceJson.Options);
+                if (question is null)
+                {
+                    return false;
+                }
+            }
+            else
+            {
+                if (!reader.TrySkip())
+                {
+                    needMoreData = !isFinalBlock;
+                    return false;
+                }
+            }
+
+            if (questionKey is not null && question is not null)
+            {
+                result = new KeyedQuestion(questionKey, question);
+                return true;
+            }
+        }
+    }
 
     [Fact]
     public void Ill_formed_utf16_argument_is_refused()

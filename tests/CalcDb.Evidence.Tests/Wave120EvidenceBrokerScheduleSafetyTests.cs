@@ -422,6 +422,185 @@ public sealed class Wave120EvidenceBrokerScheduleSafetyTests : IDisposable
     }
 
     [Fact]
+    public void LandingCheck_ResolveProbeEvidenceSuites_scopes_new_probes_fixtures_collating_and_referenced_folders()
+    {
+        string scriptPath = Path.Combine(QuestionKeyStabilityTests.Repo(), "tools", "landing-check.ps1");
+        string scriptContent = File.ReadAllText(scriptPath);
+        // Guard against regressing $everything back to running all 10 suites on every probe/evidence change.
+        Assert.Contains("$everything = $buildFilesChanged", scriptContent, StringComparison.Ordinal);
+        Assert.DoesNotContain("$everything = $buildFilesChanged -or ($probesOrEvidenceChanged", scriptContent, StringComparison.Ordinal);
+
+        string fakeWork = Path.Combine(_root, "fake-work-probe-suites");
+        Directory.CreateDirectory(Path.Combine(fakeWork, "evidence", "r-fake-999-ready-gate", "q1"));
+        Directory.CreateDirectory(Path.Combine(fakeWork, "evidence", "r-fake-998-collating", "q1"));
+        Directory.CreateDirectory(Path.Combine(fakeWork, "evidence", "r-fake-ref-1", "q1"));
+        Directory.CreateDirectory(Path.Combine(fakeWork, "tests", "CalcDb.Sql.Tests"));
+        Directory.CreateDirectory(Path.Combine(fakeWork, "tests", "CalcDb.Expressions.Tests"));
+        Directory.CreateDirectory(Path.Combine(fakeWork, "tests", "CalcDb.Isam.Tests"));
+        Directory.CreateDirectory(Path.Combine(fakeWork, "tests", "CalcDb.Format.Tests"));
+
+        File.WriteAllText(Path.Combine(fakeWork, "evidence", "r-fake-999-ready-gate", "q1", "q1.a1.json"), "{\"member\":\"OpenRecordset\"}");
+        File.WriteAllText(Path.Combine(fakeWork, "evidence", "r-fake-998-collating", "q1", "q1.a1.json"), "{\"member\":\"CollatingOrder\"}");
+        File.WriteAllText(Path.Combine(fakeWork, "evidence", "r-fake-ref-1", "q1", "q1.a1.json"), "{\"member\":\"Execute\"}");
+        File.WriteAllText(Path.Combine(fakeWork, "tests", "CalcDb.Sql.Tests", "SelectReplayTests.cs"), "private static readonly string[] Folders = [\"r-fake-ref-1\"];");
+        File.WriteAllText(Path.Combine(fakeWork, "tests", "CalcDb.Expressions.Tests", "OtherTests.cs"), "// cites r-fake-ref-1b only (must not false-match sibling prefix)");
+        File.WriteAllText(Path.Combine(fakeWork, "tests", "CalcDb.Isam.Tests", "RollbackReplayTests.cs"), "private const string RoundDir = \"r-fake-ref-2\";");
+
+        string psFile = Path.Combine(_root, "test-probe-suites.ps1");
+        File.WriteAllText(psFile, """
+            param([string] $ScriptPath, [string] $FakeWork)
+            $ErrorActionPreference = 'Stop'
+            $tokens = $null; $errors = $null
+            $ast = [System.Management.Automation.Language.Parser]::ParseFile($ScriptPath, [ref]$tokens, [ref]$errors)
+            if ($errors.Count -gt 0) { throw "Parse errors: $($errors -join '; ')" }
+            foreach ($fn in $ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) {
+                if ($fn.Name -eq 'Resolve-ProbeEvidenceSuites') {
+                    . ([scriptblock]::Create($fn.Extent.Text))
+                }
+            }
+            $avail = @('Com', 'Corpus', 'Evidence', 'Expressions', 'Format', 'Isam', 'Perf', 'Sql', 'Storage', 'Values')
+            $cases = [ordered]@{
+                newProbe   = @(Resolve-ProbeEvidenceSuites -WorkRoot $FakeWork -Changed @('probes/r-fake-999-ready-gate/q1.question.json', 'evidence/r-fake-999-ready-gate/q1/q1.a1.json', 'probes/compare-set-wide.json') -AvailableSuites $avail)
+                fixtures   = @(Resolve-ProbeEvidenceSuites -WorkRoot $FakeWork -Changed @('probes/fixtures.json') -AvailableSuites $avail)
+                artifacts  = @(Resolve-ProbeEvidenceSuites -WorkRoot $FakeWork -Changed @('evidence/artifacts/deadbeef.gz') -AvailableSuites $avail)
+                collating  = @(Resolve-ProbeEvidenceSuites -WorkRoot $FakeWork -Changed @('evidence/r-fake-998-collating/q1/q1.a1.json') -AvailableSuites $avail)
+                referenced = @(Resolve-ProbeEvidenceSuites -WorkRoot $FakeWork -Changed @('evidence/r-fake-ref-1/q1/q1.a1.json') -AvailableSuites $avail)
+                folderArg  = @(Resolve-ProbeEvidenceSuites -WorkRoot $FakeWork -Changed @('probes/r-fake-ref-2') -AvailableSuites $avail)
+                deleted    = @(Resolve-ProbeEvidenceSuites -WorkRoot $FakeWork -Changed @('evidence/r-fake-999-ready-gate/gone/q1.a1.json') -AvailableSuites $avail)
+            }
+            $cases | ConvertTo-Json -Compress
+            """);
+
+        using var doc = System.Text.Json.JsonDocument.Parse(RunPwshScript(psFile, scriptPath, fakeWork));
+        static string[] ReadArr(System.Text.Json.JsonElement root, string prop) =>
+            [.. root.GetProperty(prop).EnumerateArray().Select(e => e.GetString()!)];
+
+        Assert.Equal(["Corpus", "Evidence"], ReadArr(doc.RootElement, "newProbe"));
+        Assert.Equal(["Corpus", "Evidence", "Format", "Isam", "Sql"], ReadArr(doc.RootElement, "fixtures"));
+        Assert.Equal(["Corpus", "Evidence", "Format", "Isam", "Sql"], ReadArr(doc.RootElement, "artifacts"));
+        Assert.Equal(["Corpus", "Evidence", "Format"], ReadArr(doc.RootElement, "collating"));
+        Assert.Equal(["Corpus", "Evidence", "Sql"], ReadArr(doc.RootElement, "referenced"));
+        Assert.Equal(["Corpus", "Evidence", "Isam"], ReadArr(doc.RootElement, "folderArg"));
+        Assert.Equal(["Corpus", "Evidence", "Format"], ReadArr(doc.RootElement, "deleted"));
+    }
+
+    [Fact]
+    public void LandingCheck_GetScopedBuildProjects_scopes_by_default_and_falls_back_to_full_solution_when_required()
+    {
+        string scriptPath = Path.Combine(QuestionKeyStabilityTests.Repo(), "tools", "landing-check.ps1");
+        string psFile = Path.Combine(_root, "test-scoped-build.ps1");
+        File.WriteAllText(psFile, """
+            param([string] $ScriptPath)
+            $ErrorActionPreference = 'Stop'
+            $tokens = $null; $errors = $null
+            $ast = [System.Management.Automation.Language.Parser]::ParseFile($ScriptPath, [ref]$tokens, [ref]$errors)
+            if ($errors.Count -gt 0) { throw "Parse errors: $($errors -join '; ')" }
+            foreach ($fn in $ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) {
+                if ($fn.Name -eq 'Get-ScopedBuildProjects') {
+                    . ([scriptblock]::Create($fn.Extent.Text))
+                }
+            }
+            $projects = @{
+                'CalcDb.Foundation'     = [pscustomobject]@{ Proj = 'src/CalcDb.Foundation/CalcDb.Foundation.csproj'; Refs = @() }
+                'CalcDb.Sql'            = [pscustomobject]@{ Proj = 'src/CalcDb.Sql/CalcDb.Sql.csproj'; Refs = @('CalcDb.Foundation') }
+                'CalcDb.Com.Dao'        = [pscustomobject]@{ Proj = 'src/CalcDb.Com.Dao/CalcDb.Com.Dao.csproj'; Refs = @('CalcDb.Sql') }
+                'CalcDb.Com.Tests'      = [pscustomobject]@{ Proj = 'tests/CalcDb.Com.Tests/CalcDb.Com.Tests.csproj'; Refs = @('CalcDb.Com.Dao') }
+                'CalcDb.Evidence'       = [pscustomobject]@{ Proj = 'src/CalcDb.Evidence/CalcDb.Evidence.csproj'; Refs = @() }
+                'CalcDb.Evidence.Tests' = [pscustomobject]@{ Proj = 'tests/CalcDb.Evidence.Tests/CalcDb.Evidence.Tests.csproj'; Refs = @('CalcDb.Evidence') }
+                'CalcDb.Corpus'         = [pscustomobject]@{ Proj = 'src/CalcDb.Corpus/CalcDb.Corpus.csproj'; Refs = @('CalcDb.Evidence') }
+                'CalcDb.Corpus.Tests'   = [pscustomobject]@{ Proj = 'tests/CalcDb.Corpus.Tests/CalcDb.Corpus.Tests.csproj'; Refs = @('CalcDb.Corpus') }
+                'CalcDb.Perf'           = [pscustomobject]@{ Proj = 'src/CalcDb.Perf/CalcDb.Perf.csproj'; Refs = @('CalcDb.Foundation') }
+                'CalcDb.Perf.Tests'     = [pscustomobject]@{ Proj = 'tests/CalcDb.Perf.Tests/CalcDb.Perf.Tests.csproj'; Refs = @('CalcDb.Perf') }
+            }
+            $closureFn = {
+                param([string] $start)
+                $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+                $todo = [System.Collections.Generic.Stack[string]]::new(); $todo.Push($start)
+                while ($todo.Count) {
+                    $n = $todo.Pop()
+                    if ($seen.Add($n) -and $projects.ContainsKey($n)) {
+                        foreach ($r in $projects[$n].Refs) { $todo.Push($r) }
+                    }
+                }
+                $seen
+            }
+            $cases = [ordered]@{
+                comDefault   = Get-ScopedBuildProjects -Solution 'CalcDb.slnx' -Everything $false -Snapshot $false -QuestionCount 0 -PublishNative $false -ChangedProjects @('CalcDb.Com.Dao') -Tests @('Com') -Projects $projects -ClosureFn $closureFn
+                probeDefault = Get-ScopedBuildProjects -Solution 'CalcDb.slnx' -Everything $false -Snapshot $false -QuestionCount 0 -PublishNative $false -ChangedProjects @() -Tests @('Corpus', 'Evidence') -Projects $projects -ClosureFn $closureFn
+                everything   = Get-ScopedBuildProjects -Solution 'CalcDb.slnx' -Everything $true  -Snapshot $false -QuestionCount 0 -PublishNative $false -ChangedProjects @('CalcDb.Com.Dao') -Tests @('Com') -Projects $projects -ClosureFn $closureFn
+                snapshot     = Get-ScopedBuildProjects -Solution 'CalcDb.slnx' -Everything $false -Snapshot $true  -QuestionCount 0 -PublishNative $false -ChangedProjects @('CalcDb.Com.Dao') -Tests @('Com') -Projects $projects -ClosureFn $closureFn
+                questions    = Get-ScopedBuildProjects -Solution 'CalcDb.slnx' -Everything $false -Snapshot $false -QuestionCount 1 -PublishNative $false -ChangedProjects @('CalcDb.Com.Dao') -Tests @('Com') -Projects $projects -ClosureFn $closureFn
+                publish      = Get-ScopedBuildProjects -Solution 'CalcDb.slnx' -Everything $false -Snapshot $false -QuestionCount 0 -PublishNative $true  -ChangedProjects @('CalcDb.Com.Dao') -Tests @('Com') -Projects $projects -ClosureFn $closureFn
+                docsOnly     = Get-ScopedBuildProjects -Solution 'CalcDb.slnx' -Everything $false -Snapshot $false -QuestionCount 0 -PublishNative $false -ChangedProjects @() -Tests @() -Projects $projects -ClosureFn $closureFn
+                areaFilter   = Get-ScopedBuildProjects -Solution 'CalcDb.Sql.slnf' -Everything $false -Snapshot $false -QuestionCount 0 -PublishNative $false -ChangedProjects @('CalcDb.Sql') -Tests @('Sql') -Projects $projects -ClosureFn $closureFn
+            }
+            $cases | ConvertTo-Json -Depth 4 -Compress
+            """);
+
+        using var doc = System.Text.Json.JsonDocument.Parse(RunPwshScript(psFile, scriptPath));
+        static (bool Scoped, string[] Projects) ReadPlan(System.Text.Json.JsonElement root, string prop)
+        {
+            var el = root.GetProperty(prop);
+            return (
+                el.GetProperty("Scoped").GetBoolean(),
+                [.. el.GetProperty("Projects").EnumerateArray().Select(e => e.GetString()!)]);
+        }
+
+        var comPlan = ReadPlan(doc.RootElement, "comDefault");
+        Assert.True(comPlan.Scoped);
+        Assert.Equal(
+            [
+                "src/CalcDb.Com.Dao/CalcDb.Com.Dao.csproj",
+                "src/CalcDb.Foundation/CalcDb.Foundation.csproj",
+                "src/CalcDb.Sql/CalcDb.Sql.csproj",
+                "tests/CalcDb.Com.Tests/CalcDb.Com.Tests.csproj",
+            ],
+            comPlan.Projects);
+
+        var probePlan = ReadPlan(doc.RootElement, "probeDefault");
+        Assert.True(probePlan.Scoped);
+        Assert.Equal(
+            [
+                "src/CalcDb.Corpus/CalcDb.Corpus.csproj",
+                "src/CalcDb.Evidence/CalcDb.Evidence.csproj",
+                "tests/CalcDb.Corpus.Tests/CalcDb.Corpus.Tests.csproj",
+                "tests/CalcDb.Evidence.Tests/CalcDb.Evidence.Tests.csproj",
+            ],
+            probePlan.Projects);
+
+        foreach (string fullCase in new[] { "everything", "snapshot", "questions", "publish", "docsOnly", "areaFilter" })
+        {
+            var plan = ReadPlan(doc.RootElement, fullCase);
+            Assert.False(plan.Scoped, $"Expected full-solution fallback for '{fullCase}'.");
+            Assert.Equal(10, plan.Projects.Length);
+        }
+    }
+
+    private static string RunPwshScript(string psFile, params string[] args)
+    {
+        var psi = new ProcessStartInfo("pwsh")
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+        };
+        psi.ArgumentList.Add("-NoProfile");
+        psi.ArgumentList.Add("-NonInteractive");
+        psi.ArgumentList.Add("-File");
+        psi.ArgumentList.Add(psFile);
+        foreach (string arg in args)
+        {
+            psi.ArgumentList.Add(arg);
+        }
+        using Process proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start pwsh.");
+        string stdout = proc.StandardOutput.ReadToEnd();
+        string stderr = proc.StandardError.ReadToEnd();
+        Assert.True(proc.WaitForExit(30_000), "pwsh helper test timed out.");
+        Assert.True(proc.ExitCode == 0, $"pwsh exited {proc.ExitCode}: {stderr}\n{stdout}");
+        return stdout.Trim();
+    }
+
+    [Fact]
     public void ConnectionSink_Close_disposes_stream_once_even_after_write_IOException()
     {
         Type sinkType = typeof(BrokerEndpoint).GetNestedType("ConnectionSink", System.Reflection.BindingFlags.NonPublic)!;

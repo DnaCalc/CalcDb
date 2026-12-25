@@ -14,9 +14,10 @@ persistent check worktree and gave code writers worktrees of their own.
    retaining zero `nativeRead` page bytes; Review #17, Entry 106) and check current-checkpoint status rather than a stale
    wide TSV so writers do not spend turns discovering missing pages or already-fixed probes (Review #15, Entry 104). A
    writer that still meets a byte no record decides stops and reports (AGENTS.md, Sub-sessions).
-2. **Brief.** The projects or files the child owns, its build limits, the book rows, the records it relies on, and
-   whether it starts a roscli daemon (a writer that refactors or traces code across projects does; a prober or a
-   one-file fix does not: AGENTS.md, C# navigation and edits). Ownership follows where the change lands, not the files
+2. **Brief.** Keep writer briefs concise (`2–3` focused targets per track). Name the projects or files the child owns,
+   its build limits, the book rows, the records it relies on, and whether it starts a roscli daemon (a writer that
+   refactors or traces code across projects does; a prober or a one-file fix does not: AGENTS.md, C# navigation and
+   edits). Ownership follows where the change lands, not the files
    the task names: before the brief the organizer follows the named members one hop to the code that does the work
    (rg, or roscli `nav.find_invocations`) and the bytes the records change to the project that writes them, and starts
    the writer only when no running writer holds those projects (2026-11-24: 9dvt needed Format and Isam for the page-1
@@ -26,10 +27,11 @@ persistent check worktree and gave code writers worktrees of their own.
    Expressions, met a stale refusal assertion in CalcDb.Com.Tests and left it, as the file was not its own).
 3. **Write.** A code writer in a writer slot (`CalcDb-w1`, `CalcDb-w2`; AGENTS.md, Repository), a prober in the persistent
    prober worktree (`CalcDb-probe`), each on a branch `alta/<name>`. Prefer `roslyn_edit_transaction` for C# edits and
-   verify pre-Gate-4 and post-Gate-4 with `roslyn_diag_snapshot` + targeted `dotnet test <Area>.Tests` (`~15–30 s`,
-   avoiding redundant full `landing-check.ps1 -InPlace` runs when the organizer will immediately run
-   `landing-check.ps1 -Land`; use `-InPlace -Fast -Solution CalcDb.<Area>.slnf` only for standalone checks without
-   immediate `-Land`), commit on its branch, and return the report below to its parent (or post `@coordinator` on the
+   verify inner iterations and post-Gate-4 fixes with `roslyn_diag_snapshot` + **targeted `--filter` tests only**
+   (optionally passing `-p:RunAnalyzers=false` during iterative compiles, then running a clean build before Gate 4),
+   leaving the full multi-suite project-graph run once to `landing-check.ps1` (never triple-running full `Sql.Tests` /
+   `Com.Tests` inside the writer; use `-InPlace -Fast -Solution CalcDb.<Area>.slnf` only for standalone checks without
+   immediate `-Land`). Commit on the branch, and return the report below to the parent (or post `@coordinator` on the
    swarm board when in `/swarm`).
 4. **Review.** Every rule against a record that shows the very case it names, every new refusal against the records of
    the case it refuses (a refused recorded case is a regression), and every changed test assertion against its record,
@@ -80,11 +82,14 @@ Every brief says "follow the standard brief of docs/work/landing-check.md" and a
 - **Counts before** come from the baselines, not from a build of master: a folder's rows in
   [compare-baseline-wide.tsv](compare-baseline-wide.tsv) (or compare-baseline.tsv for the core set). Counts after come
   from your self-check's `-Questions`.
-- Build only the solution filter the brief names (or use `roslyn_diag_snapshot` while editing). Before running a
-  self-check, test your new code with targeted `dotnet test <project> --no-build --filter ...` until it passes: x8vx
-  started six self-checks for compile errors in its own tests (2026-11-24). Prefer `-InPlace -Solution CalcDb.<Area>.slnf`
-  (NativeAOT publish is opt-in via `-PublishNative`, so managed `CalcDb.Com.Tests` runs default to `Category!=NativeAot`
-  without the 30–60 s NativeAOT publish). When modifying `CalcDb.Catalog` (`SchemaWriter*`, `DatabaseCompactor`,
+- Build only the solution filter the brief names (or use `roslyn_diag_snapshot` while editing). Run **targeted
+  `dotnet test <project> --filter ...` tests only** during inner iteration and after Gate 4 fixes (optionally with
+  `-p:RunAnalyzers=false` during iterative compiles, followed by a clean build before Gate 4), leaving the full
+  multi-suite project-graph run once to `landing-check.ps1` rather than triple-running full `Sql.Tests` / `Com.Tests`
+  inside the writer (x8vx started six self-checks for compile errors in its own tests, 2026-11-24). When running a
+  standalone self-check without an immediate `-Land`, prefer `-InPlace -Solution CalcDb.<Area>.slnf` (NativeAOT publish
+  is opt-in via `-PublishNative`, so managed `CalcDb.Com.Tests` runs default to `Category!=NativeAot` without the
+  30–60 s NativeAOT publish). When modifying `CalcDb.Catalog` (`SchemaWriter*`, `DatabaseCompactor`,
   `NewDatabaseSynthesizer`) or `CalcDb.Format`, always run `dotnet test tests/CalcDb.Corpus.Tests/CalcDb.Corpus.Tests.csproj`
   as part of your self-check too (it exercises `NativeImageComparison` across catalog/complex/deferred-commit interactions
   that `Sql`/`Isam` suites alone may not cover; Review #18, Entry 107). Run long checks asynchronously as background shell
@@ -146,10 +151,20 @@ It checks out master as committed and then:
   (`git merge master`) and the check runs again. **Or copies the listed files** (`-Files`) of a child that worked in
   the integration checkout, and names the changed files it leaves out.
 - **checks every `<folder>/<question>` citation** in the changed files against `probes/` and `evidence/`.
-- **builds incrementally** and **chooses the tests from the project graph**: every test project whose references reach a
-  changed project, a project counting as changed also when it compiles a changed file from outside its folder (a
-  linked `<Compile Include>`); every test project when the build files, `evidence/` or `probes/` changed. `-Tests`
-  adds more.
+- **builds incrementally with scoped closure by default** and **chooses the tests from the project graph and affected
+  probe/evidence suites**:
+  - every test project whose references reach a changed project, a project counting as changed also when it compiles a
+    changed file from outside its folder (a linked `<Compile Include>`);
+  - every test project when build files (`Directory.Build.*`, `Directory.Packages.props`, `global.json`, `CalcDb.slnx`,
+    `NuGet.config`) changed;
+  - when files under `evidence/` or `probes/` changed (without build-file changes): always `Corpus` and `Evidence`, plus
+    `Format`, `Isam`, and `Sql` when `probes/fixtures.json` or `evidence/artifacts/*` changed, plus `Format` if any
+    changed evidence JSON (outside `artifacts/`) contains `"CollatingOrder"` or was deleted, plus any test project whose
+    `.cs` files reference a changed probe/evidence folder name. `-Tests` adds more;
+  - whenever building `CalcDb.slnx` without build-file changes, `-Snapshot`, `-Questions`, or `-PublishNative` (and at
+    least one changed project or selected test project), writes a temporary `.slnf` containing only the transitive
+    closure of changed projects and selected test projects (building full `CalcDb.slnx` when build files changed, or
+    when `-Snapshot`, `-Questions`, or `-PublishNative` is set).
 - **publishes CalcDb.Com** only when a source of its project closure changed since the last publish there (a hash in
   `artifacts/native`). The Com tests, the candidate check and the snapshot use the published module.
 - **runs the selected test projects** concurrently (up to `-MaxParallelTests`, 3 by default, longest first: `Isam`,
