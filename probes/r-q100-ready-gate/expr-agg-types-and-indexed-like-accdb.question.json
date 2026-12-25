@@ -1,0 +1,332 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q100-ready-gate/expr-agg-types-and-indexed-like-accdb",
+  "bookRefs": ["R-SQL-1", "R-EXPR-1", "R-VAL-1", "EXPR-LIKE", "SQL-AGG", "R-DAO-1"],
+  "description": "Self-contained ACCDB (dbVersion120=128) with nativeRead keep:true after setup, probing (A) NotModelled.AggregateArgumentType: Sum, Avg, Min, Max, First, Last, StDev, Var over every Access scalar column type in table A (Y YESNO, D DATETIME, C CURRENCY, Dec DECIMAL(18,4) via ADO DDL, S TEXT(50) with non-unique ASC IX_S and DESC IX_SD, M MEMO, G GUID, B BIGINT, Bin VARBINARY(32)), 4 rows including Nulls, capturing exact Field.Type, Field.Size, VARIANT vt, value, or exact error number; (B) NotModelled.IndexedLike: WHERE S LIKE ... and NOT LIKE ... over A (both IX_S and IX_SD), SA (non-unique ASC IX_SA only), and SD (non-unique DESC IX_SD2 only) with patterns 'a*', '[a-c]*', '[!a-c]*', 'a?c', 'a#c', '*b*', '', and Null.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": ["clearErrorInfoBefore", "excepinfo", "deferredFill", "errorInfo"],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": false, "pageSize": 4096},
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q100-p1-agg-like.accdb"}, {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "db_init"},
+    {"op": "invoke", "target": "db_init", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db_init"},
+
+    {"op": "create", "progId": "ADODB.Connection", "bind": "cn"},
+    {"op": "invoke", "target": "cn", "member": "Provider", "kind": "propertyPut", "args": [{"type": "bstr", "text": "Microsoft.ACE.OLEDB.12.0"}]},
+    {"op": "invoke", "target": "cn", "member": "Properties", "kind": "propertyGet", "args": [], "bind": "cnp"},
+    {"op": "invoke", "target": "cnp", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "Data Source"}], "bind": "cnds"},
+    {"op": "invoke", "target": "cnds", "member": "Value", "kind": "propertyPut", "args": [{"type": "outputPath", "fileName": "q100-p1-agg-like.accdb"}]},
+    {"op": "release", "target": "cnds"}, {"op": "release", "target": "cnp"},
+    {"op": "invoke", "target": "cn", "member": "Open", "kind": "method", "args": []},
+    {"op": "invoke", "target": "cn", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE A (ID LONG CONSTRAINT PK_A PRIMARY KEY, Y YESNO, D DATETIME, C CURRENCY, [Dec] DECIMAL(18,4), S TEXT(50), M MEMO, G GUID, Bin VARBINARY(32))"}]},
+    {"op": "invoke", "target": "cn", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "cn"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q100-p1-agg-like.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db0"},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE A ADD COLUMN B BIGINT"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE INDEX IX_S ON A (S)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE INDEX IX_SD ON A (S DESC)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO A (ID, Y, D, C, [Dec], S, M, G, B) VALUES (1, True, #2024-03-05#, 12.50, 10.2500, 'abc', 'memo1', '{11111111-2222-3333-4444-555555555555}', 100)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO A (ID, Y, D, C, [Dec], S, M, G, B) VALUES (2, False, #2024-03-07#, 25.75, 20.5000, 'a1c', 'memo2', '{22222222-2222-3333-4444-555555555555}', 3000000000)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO A (ID, Y, D, C, [Dec], S, M, G, B) VALUES (3, True, #2024-03-09#, -5.25, -5.7500, 'd1', 'memo3', '{33333333-2222-3333-4444-555555555555}', -50)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO A (ID, Y, D, C, [Dec], S, M, G, B) VALUES (4, False, Null, Null, Null, Null, Null, Null, Null)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "db0", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, Bin FROM A ORDER BY ID"}, {"type": "i4", "value": 2}], "bind": "rbin"},
+    {"op": "invoke", "target": "rbin", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "rbinf"},
+    {"op": "invoke", "target": "rbinf", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "Bin"}], "bind": "fbin"},
+    {"op": "invoke", "target": "rbin", "member": "Edit", "kind": "method", "args": []},
+    {"op": "invoke", "target": "fbin", "member": "Value", "kind": "propertyPut", "args": [{"type": "bytes", "hex": "0102"}]},
+    {"op": "invoke", "target": "rbin", "member": "Update", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rbin", "member": "MoveNext", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rbin", "member": "Edit", "kind": "method", "args": []},
+    {"op": "invoke", "target": "fbin", "member": "Value", "kind": "propertyPut", "args": [{"type": "bytes", "hex": "030405"}]},
+    {"op": "invoke", "target": "rbin", "member": "Update", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rbin", "member": "MoveNext", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rbin", "member": "Edit", "kind": "method", "args": []},
+    {"op": "invoke", "target": "fbin", "member": "Value", "kind": "propertyPut", "args": [{"type": "bytes", "hex": "0102"}]},
+    {"op": "invoke", "target": "rbin", "member": "Update", "kind": "method", "args": []},
+    {"op": "release", "target": "fbin"}, {"op": "release", "target": "rbinf"},
+    {"op": "invoke", "target": "rbin", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rbin"},
+
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE SA (ID LONG CONSTRAINT PK_SA PRIMARY KEY, S TEXT(50))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE INDEX IX_SA ON SA (S)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO SA (ID, S) VALUES (1, 'abc')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO SA (ID, S) VALUES (2, 'a1c')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO SA (ID, S) VALUES (3, 'xbz')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO SA (ID, S) VALUES (4, 'd1')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO SA (ID, S) VALUES (5, '')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO SA (ID, S) VALUES (6, Null)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO SA (ID, S) VALUES (7, 'ABC')"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE SD (ID LONG CONSTRAINT PK_SD PRIMARY KEY, S TEXT(50))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE INDEX IX_SD2 ON SD (S DESC)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO SD (ID, S) SELECT ID, S FROM SA"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "db0", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db0"},
+    {"op": "observeFiles", "label": "after-setup", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "hsetup", "file": "work:q100-p1-agg-like.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "hsetup", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "hsetup"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q100-p1-agg-like.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": true}], "bind": "db"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Sum(Y) AS sum_y, Avg(Y) AS avg_y, Min(Y) AS min_y, Max(Y) AS max_y, First(Y) AS first_y, Last(Y) AS last_y, StDev(Y) AS stdev_y, Var(Y) AS var_y FROM A"}, {"type": "i4", "value": 4}], "bind": "ay"},
+    {"op": "invoke", "target": "ay", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "ayf"},
+    {"op": "forEachItem", "target": "ayf", "bind": "ayi", "maxItems": 10, "body": [
+      {"op": "invoke", "target": "ayi", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ayi", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ayi", "member": "Size", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ayi", "member": "Value", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "ayf"}, {"op": "invoke", "target": "ay", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "ay"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Sum(D) AS sum_d, Avg(D) AS avg_d, Min(D) AS min_d, Max(D) AS max_d, First(D) AS first_d, Last(D) AS last_d, StDev(D) AS stdev_d, Var(D) AS var_d FROM A"}, {"type": "i4", "value": 4}], "bind": "ad"},
+    {"op": "invoke", "target": "ad", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "adf"},
+    {"op": "forEachItem", "target": "adf", "bind": "adi", "maxItems": 10, "body": [
+      {"op": "invoke", "target": "adi", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "adi", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "adi", "member": "Size", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "adi", "member": "Value", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "adf"}, {"op": "invoke", "target": "ad", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "ad"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Sum(C) AS sum_c, Avg(C) AS avg_c, Min(C) AS min_c, Max(C) AS max_c, First(C) AS first_c, Last(C) AS last_c, StDev(C) AS stdev_c, Var(C) AS var_c FROM A"}, {"type": "i4", "value": 4}], "bind": "ac"},
+    {"op": "invoke", "target": "ac", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "acf"},
+    {"op": "forEachItem", "target": "acf", "bind": "aci", "maxItems": 10, "body": [
+      {"op": "invoke", "target": "aci", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "aci", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "aci", "member": "Size", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "aci", "member": "Value", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "acf"}, {"op": "invoke", "target": "ac", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "ac"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Sum([Dec]) AS sum_dec, Avg([Dec]) AS avg_dec, Min([Dec]) AS min_dec, Max([Dec]) AS max_dec, First([Dec]) AS first_dec, Last([Dec]) AS last_dec, StDev([Dec]) AS stdev_dec, Var([Dec]) AS var_dec FROM A"}, {"type": "i4", "value": 4}], "bind": "adec"},
+    {"op": "invoke", "target": "adec", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "adecf"},
+    {"op": "forEachItem", "target": "adecf", "bind": "adeci", "maxItems": 10, "body": [
+      {"op": "invoke", "target": "adeci", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "adeci", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "adeci", "member": "Size", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "adeci", "member": "Value", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "adecf"}, {"op": "invoke", "target": "adec", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "adec"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Sum(B) AS sum_b, Avg(B) AS avg_b, Min(B) AS min_b, Max(B) AS max_b, First(B) AS first_b, Last(B) AS last_b, StDev(B) AS stdev_b, Var(B) AS var_b FROM A"}, {"type": "i4", "value": 4}], "bind": "ab"},
+    {"op": "invoke", "target": "ab", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "abf"},
+    {"op": "forEachItem", "target": "abf", "bind": "abi", "maxItems": 10, "body": [
+      {"op": "invoke", "target": "abi", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "abi", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "abi", "member": "Size", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "abi", "member": "Value", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "abf"}, {"op": "invoke", "target": "ab", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "ab"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Min(S) AS min_s, Max(S) AS max_s, First(S) AS first_s, Last(S) AS last_s FROM A"}, {"type": "i4", "value": 4}], "bind": "asok"},
+    {"op": "invoke", "target": "asok", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "asokf"},
+    {"op": "forEachItem", "target": "asokf", "bind": "asoki", "maxItems": 10, "body": [
+      {"op": "invoke", "target": "asoki", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "asoki", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "asoki", "member": "Size", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "asoki", "member": "Value", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "asokf"}, {"op": "invoke", "target": "asok", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "asok"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Sum(S) AS x FROM A"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Avg(S) AS x FROM A"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT StDev(S) AS x FROM A"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Var(S) AS x FROM A"}, {"type": "i4", "value": 4}]},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT First(M) AS first_m, Last(M) AS last_m FROM A"}, {"type": "i4", "value": 4}], "bind": "amok"},
+    {"op": "invoke", "target": "amok", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "amokf"},
+    {"op": "forEachItem", "target": "amokf", "bind": "amoki", "maxItems": 4, "body": [
+      {"op": "invoke", "target": "amoki", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "amoki", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "amoki", "member": "Size", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "amoki", "member": "Value", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "amokf"}, {"op": "invoke", "target": "amok", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "amok"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Sum(M) AS x FROM A"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Avg(M) AS x FROM A"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Min(M) AS x FROM A"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Max(M) AS x FROM A"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT StDev(M) AS x FROM A"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Var(M) AS x FROM A"}, {"type": "i4", "value": 4}]},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Min(G) AS min_g, Max(G) AS max_g, First(G) AS first_g, Last(G) AS last_g FROM A"}, {"type": "i4", "value": 4}], "bind": "agok"},
+    {"op": "invoke", "target": "agok", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "agokf"},
+    {"op": "forEachItem", "target": "agokf", "bind": "agoki", "maxItems": 6, "body": [
+      {"op": "invoke", "target": "agoki", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "agoki", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "agoki", "member": "Size", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "agoki", "member": "Value", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "agokf"}, {"op": "invoke", "target": "agok", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "agok"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Sum(G) AS x FROM A"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Avg(G) AS x FROM A"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT StDev(G) AS x FROM A"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Var(G) AS x FROM A"}, {"type": "i4", "value": 4}]},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Min(Bin) AS min_bin, Max(Bin) AS max_bin, First(Bin) AS first_bin, Last(Bin) AS last_bin FROM A"}, {"type": "i4", "value": 4}], "bind": "abinok"},
+    {"op": "invoke", "target": "abinok", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "abinokf"},
+    {"op": "forEachItem", "target": "abinokf", "bind": "abinoki", "maxItems": 6, "body": [
+      {"op": "invoke", "target": "abinoki", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "abinoki", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "abinoki", "member": "Size", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "abinoki", "member": "Value", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "abinokf"}, {"op": "invoke", "target": "abinok", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "abinok"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Sum(Bin) AS x FROM A"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Avg(Bin) AS x FROM A"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT StDev(Bin) AS x FROM A"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Var(Bin) AS x FROM A"}, {"type": "i4", "value": 4}]},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM A WHERE S LIKE 'a*' ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "la1"},
+    {"op": "loopUntil", "target": "la1", "member": "EOF", "maxIterations": 10, "body": [{"op": "invoke", "target": "la1", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 0}]}, {"op": "invoke", "target": "la1", "member": "MoveNext", "kind": "method", "args": []}]},
+    {"op": "invoke", "target": "la1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "la1"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM A WHERE S NOT LIKE 'a*' ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "la2"},
+    {"op": "loopUntil", "target": "la2", "member": "EOF", "maxIterations": 10, "body": [{"op": "invoke", "target": "la2", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 0}]}, {"op": "invoke", "target": "la2", "member": "MoveNext", "kind": "method", "args": []}]},
+    {"op": "invoke", "target": "la2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "la2"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM SA WHERE S LIKE 'a*' ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "lsa1"},
+    {"op": "loopUntil", "target": "lsa1", "member": "EOF", "maxIterations": 10, "body": [{"op": "invoke", "target": "lsa1", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 0}]}, {"op": "invoke", "target": "lsa1", "member": "MoveNext", "kind": "method", "args": []}]},
+    {"op": "invoke", "target": "lsa1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "lsa1"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM SA WHERE S LIKE '[a-c]*' ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "lsa2"},
+    {"op": "loopUntil", "target": "lsa2", "member": "EOF", "maxIterations": 10, "body": [{"op": "invoke", "target": "lsa2", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 0}]}, {"op": "invoke", "target": "lsa2", "member": "MoveNext", "kind": "method", "args": []}]},
+    {"op": "invoke", "target": "lsa2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "lsa2"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM SA WHERE S LIKE '[!a-c]*' ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "lsa3"},
+    {"op": "loopUntil", "target": "lsa3", "member": "EOF", "maxIterations": 10, "body": [{"op": "invoke", "target": "lsa3", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 0}]}, {"op": "invoke", "target": "lsa3", "member": "MoveNext", "kind": "method", "args": []}]},
+    {"op": "invoke", "target": "lsa3", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "lsa3"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM SA WHERE S LIKE 'a?c' ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "lsa4"},
+    {"op": "loopUntil", "target": "lsa4", "member": "EOF", "maxIterations": 10, "body": [{"op": "invoke", "target": "lsa4", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 0}]}, {"op": "invoke", "target": "lsa4", "member": "MoveNext", "kind": "method", "args": []}]},
+    {"op": "invoke", "target": "lsa4", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "lsa4"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM SA WHERE S LIKE 'a#c' ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "lsa5"},
+    {"op": "loopUntil", "target": "lsa5", "member": "EOF", "maxIterations": 10, "body": [{"op": "invoke", "target": "lsa5", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 0}]}, {"op": "invoke", "target": "lsa5", "member": "MoveNext", "kind": "method", "args": []}]},
+    {"op": "invoke", "target": "lsa5", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "lsa5"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM SA WHERE S LIKE '*b*' ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "lsa6"},
+    {"op": "loopUntil", "target": "lsa6", "member": "EOF", "maxIterations": 10, "body": [{"op": "invoke", "target": "lsa6", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 0}]}, {"op": "invoke", "target": "lsa6", "member": "MoveNext", "kind": "method", "args": []}]},
+    {"op": "invoke", "target": "lsa6", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "lsa6"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM SA WHERE S LIKE '' ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "lsa7"},
+    {"op": "loopUntil", "target": "lsa7", "member": "EOF", "maxIterations": 10, "body": [{"op": "invoke", "target": "lsa7", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 0}]}, {"op": "invoke", "target": "lsa7", "member": "MoveNext", "kind": "method", "args": []}]},
+    {"op": "invoke", "target": "lsa7", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "lsa7"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM SA WHERE S LIKE Null ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "lsa8"},
+    {"op": "loopUntil", "target": "lsa8", "member": "EOF", "maxIterations": 10, "body": [{"op": "invoke", "target": "lsa8", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 0}]}, {"op": "invoke", "target": "lsa8", "member": "MoveNext", "kind": "method", "args": []}]},
+    {"op": "invoke", "target": "lsa8", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "lsa8"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM SA WHERE S NOT LIKE 'a*' ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "nsa1"},
+    {"op": "loopUntil", "target": "nsa1", "member": "EOF", "maxIterations": 10, "body": [{"op": "invoke", "target": "nsa1", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 0}]}, {"op": "invoke", "target": "nsa1", "member": "MoveNext", "kind": "method", "args": []}]},
+    {"op": "invoke", "target": "nsa1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "nsa1"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM SA WHERE S NOT LIKE '[a-c]*' ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "nsa2"},
+    {"op": "loopUntil", "target": "nsa2", "member": "EOF", "maxIterations": 10, "body": [{"op": "invoke", "target": "nsa2", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 0}]}, {"op": "invoke", "target": "nsa2", "member": "MoveNext", "kind": "method", "args": []}]},
+    {"op": "invoke", "target": "nsa2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "nsa2"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM SA WHERE S NOT LIKE '[!a-c]*' ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "nsa3"},
+    {"op": "loopUntil", "target": "nsa3", "member": "EOF", "maxIterations": 10, "body": [{"op": "invoke", "target": "nsa3", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 0}]}, {"op": "invoke", "target": "nsa3", "member": "MoveNext", "kind": "method", "args": []}]},
+    {"op": "invoke", "target": "nsa3", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "nsa3"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM SA WHERE S NOT LIKE 'a?c' ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "nsa4"},
+    {"op": "loopUntil", "target": "nsa4", "member": "EOF", "maxIterations": 10, "body": [{"op": "invoke", "target": "nsa4", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 0}]}, {"op": "invoke", "target": "nsa4", "member": "MoveNext", "kind": "method", "args": []}]},
+    {"op": "invoke", "target": "nsa4", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "nsa4"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM SA WHERE S NOT LIKE 'a#c' ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "nsa5"},
+    {"op": "loopUntil", "target": "nsa5", "member": "EOF", "maxIterations": 10, "body": [{"op": "invoke", "target": "nsa5", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 0}]}, {"op": "invoke", "target": "nsa5", "member": "MoveNext", "kind": "method", "args": []}]},
+    {"op": "invoke", "target": "nsa5", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "nsa5"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM SA WHERE S NOT LIKE '*b*' ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "nsa6"},
+    {"op": "loopUntil", "target": "nsa6", "member": "EOF", "maxIterations": 10, "body": [{"op": "invoke", "target": "nsa6", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 0}]}, {"op": "invoke", "target": "nsa6", "member": "MoveNext", "kind": "method", "args": []}]},
+    {"op": "invoke", "target": "nsa6", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "nsa6"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM SA WHERE S NOT LIKE '' ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "nsa7"},
+    {"op": "loopUntil", "target": "nsa7", "member": "EOF", "maxIterations": 10, "body": [{"op": "invoke", "target": "nsa7", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 0}]}, {"op": "invoke", "target": "nsa7", "member": "MoveNext", "kind": "method", "args": []}]},
+    {"op": "invoke", "target": "nsa7", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "nsa7"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM SA WHERE S NOT LIKE Null ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "nsa8"},
+    {"op": "loopUntil", "target": "nsa8", "member": "EOF", "maxIterations": 10, "body": [{"op": "invoke", "target": "nsa8", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 0}]}, {"op": "invoke", "target": "nsa8", "member": "MoveNext", "kind": "method", "args": []}]},
+    {"op": "invoke", "target": "nsa8", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "nsa8"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM SD WHERE S LIKE 'a*' ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "lsd1"},
+    {"op": "loopUntil", "target": "lsd1", "member": "EOF", "maxIterations": 10, "body": [{"op": "invoke", "target": "lsd1", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 0}]}, {"op": "invoke", "target": "lsd1", "member": "MoveNext", "kind": "method", "args": []}]},
+    {"op": "invoke", "target": "lsd1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "lsd1"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM SD WHERE S LIKE '[a-c]*' ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "lsd2"},
+    {"op": "loopUntil", "target": "lsd2", "member": "EOF", "maxIterations": 10, "body": [{"op": "invoke", "target": "lsd2", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 0}]}, {"op": "invoke", "target": "lsd2", "member": "MoveNext", "kind": "method", "args": []}]},
+    {"op": "invoke", "target": "lsd2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "lsd2"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM SD WHERE S LIKE '[!a-c]*' ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "lsd3"},
+    {"op": "loopUntil", "target": "lsd3", "member": "EOF", "maxIterations": 10, "body": [{"op": "invoke", "target": "lsd3", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 0}]}, {"op": "invoke", "target": "lsd3", "member": "MoveNext", "kind": "method", "args": []}]},
+    {"op": "invoke", "target": "lsd3", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "lsd3"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM SD WHERE S LIKE 'a?c' ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "lsd4"},
+    {"op": "loopUntil", "target": "lsd4", "member": "EOF", "maxIterations": 10, "body": [{"op": "invoke", "target": "lsd4", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 0}]}, {"op": "invoke", "target": "lsd4", "member": "MoveNext", "kind": "method", "args": []}]},
+    {"op": "invoke", "target": "lsd4", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "lsd4"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM SD WHERE S LIKE 'a#c' ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "lsd5"},
+    {"op": "loopUntil", "target": "lsd5", "member": "EOF", "maxIterations": 10, "body": [{"op": "invoke", "target": "lsd5", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 0}]}, {"op": "invoke", "target": "lsd5", "member": "MoveNext", "kind": "method", "args": []}]},
+    {"op": "invoke", "target": "lsd5", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "lsd5"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM SD WHERE S LIKE '*b*' ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "lsd6"},
+    {"op": "loopUntil", "target": "lsd6", "member": "EOF", "maxIterations": 10, "body": [{"op": "invoke", "target": "lsd6", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 0}]}, {"op": "invoke", "target": "lsd6", "member": "MoveNext", "kind": "method", "args": []}]},
+    {"op": "invoke", "target": "lsd6", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "lsd6"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM SD WHERE S LIKE '' ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "lsd7"},
+    {"op": "loopUntil", "target": "lsd7", "member": "EOF", "maxIterations": 10, "body": [{"op": "invoke", "target": "lsd7", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 0}]}, {"op": "invoke", "target": "lsd7", "member": "MoveNext", "kind": "method", "args": []}]},
+    {"op": "invoke", "target": "lsd7", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "lsd7"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM SD WHERE S LIKE Null ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "lsd8"},
+    {"op": "loopUntil", "target": "lsd8", "member": "EOF", "maxIterations": 10, "body": [{"op": "invoke", "target": "lsd8", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 0}]}, {"op": "invoke", "target": "lsd8", "member": "MoveNext", "kind": "method", "args": []}]},
+    {"op": "invoke", "target": "lsd8", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "lsd8"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM SD WHERE S NOT LIKE 'a*' ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "nsd1"},
+    {"op": "loopUntil", "target": "nsd1", "member": "EOF", "maxIterations": 10, "body": [{"op": "invoke", "target": "nsd1", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 0}]}, {"op": "invoke", "target": "nsd1", "member": "MoveNext", "kind": "method", "args": []}]},
+    {"op": "invoke", "target": "nsd1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "nsd1"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM SD WHERE S NOT LIKE '[a-c]*' ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "nsd2"},
+    {"op": "loopUntil", "target": "nsd2", "member": "EOF", "maxIterations": 10, "body": [{"op": "invoke", "target": "nsd2", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 0}]}, {"op": "invoke", "target": "nsd2", "member": "MoveNext", "kind": "method", "args": []}]},
+    {"op": "invoke", "target": "nsd2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "nsd2"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM SD WHERE S NOT LIKE '[!a-c]*' ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "nsd3"},
+    {"op": "loopUntil", "target": "nsd3", "member": "EOF", "maxIterations": 10, "body": [{"op": "invoke", "target": "nsd3", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 0}]}, {"op": "invoke", "target": "nsd3", "member": "MoveNext", "kind": "method", "args": []}]},
+    {"op": "invoke", "target": "nsd3", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "nsd3"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM SD WHERE S NOT LIKE 'a?c' ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "nsd4"},
+    {"op": "loopUntil", "target": "nsd4", "member": "EOF", "maxIterations": 10, "body": [{"op": "invoke", "target": "nsd4", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 0}]}, {"op": "invoke", "target": "nsd4", "member": "MoveNext", "kind": "method", "args": []}]},
+    {"op": "invoke", "target": "nsd4", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "nsd4"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM SD WHERE S NOT LIKE 'a#c' ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "nsd5"},
+    {"op": "loopUntil", "target": "nsd5", "member": "EOF", "maxIterations": 10, "body": [{"op": "invoke", "target": "nsd5", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 0}]}, {"op": "invoke", "target": "nsd5", "member": "MoveNext", "kind": "method", "args": []}]},
+    {"op": "invoke", "target": "nsd5", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "nsd5"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM SD WHERE S NOT LIKE '*b*' ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "nsd6"},
+    {"op": "loopUntil", "target": "nsd6", "member": "EOF", "maxIterations": 10, "body": [{"op": "invoke", "target": "nsd6", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 0}]}, {"op": "invoke", "target": "nsd6", "member": "MoveNext", "kind": "method", "args": []}]},
+    {"op": "invoke", "target": "nsd6", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "nsd6"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM SD WHERE S NOT LIKE '' ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "nsd7"},
+    {"op": "loopUntil", "target": "nsd7", "member": "EOF", "maxIterations": 10, "body": [{"op": "invoke", "target": "nsd7", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 0}]}, {"op": "invoke", "target": "nsd7", "member": "MoveNext", "kind": "method", "args": []}]},
+    {"op": "invoke", "target": "nsd7", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "nsd7"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM SD WHERE S NOT LIKE Null ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "nsd8"},
+    {"op": "loopUntil", "target": "nsd8", "member": "EOF", "maxIterations": 10, "body": [{"op": "invoke", "target": "nsd8", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 0}]}, {"op": "invoke", "target": "nsd8", "member": "MoveNext", "kind": "method", "args": []}]},
+    {"op": "invoke", "target": "nsd8", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "nsd8"},
+
+    {"op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db"},
+    {"op": "release", "target": "eng"},
+    {"op": "observeModules", "label": "after-close"},
+    {"op": "observeFiles", "label": "after-close", "keep": false}
+  ]
+}
