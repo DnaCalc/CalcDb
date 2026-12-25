@@ -542,12 +542,22 @@ public sealed class ResultColumn
     internal UnionConversion Union { get; set; }
 
     /// <summary>
+    /// Separate condition/branch plan for SELECT-list <c>IIf(cond, trueExpr, falseExpr)</c> expressions involving bare
+    /// <c>GUID</c>/<c>BINARY</c>/<c>VARBINARY</c>/<c>LONGBINARY</c> columns or <c>IsNull(col)</c> over them
+    /// (<c>evidence/r-q104-ready-gate/dao-recordcount-fetchfailure-and-fieldtype-edges-accdb-mdb</c> <c>db321fee93.a1</c> calls 201-280, 554-588).
+    /// </summary>
+    internal IIfProjectionPlan? ConditionalPlan { get; set; }
+
+    /// <summary>True when this column projects <c>IIf(..., D2, Null)</c> returning DAO Type 26 Size 42 with truncated subseconds (<c>db321fee93.a1</c> call 253).</summary>
+    internal bool IsExtendedDateTimeIIf { get; set; }
+
+    /// <summary>
     /// Whether the column is a constant that contains a function call: it is evaluated once at OpenRecordset (qualified.md
     /// R-EXPR-1 EXPR-STAGE, r-q3-sql/constant-phase); a constant of operators over literals alone is evaluated at the read.
     /// An In list counts with the calls: <c>5 In ('5')</c>, <c>5 In (1, '5')</c> and <c>'5' In (5)</c> fail 3464 at open
     /// where <c>5 Between '1' And '9'</c> fails at the read (r-expr-1b/cmp-between-in).
     /// </summary>
-    internal bool FoldsAtOpen => Program.IsConstant && Root is { } root && BoundSelect.Walk(root).Any(n => n.Kind is SyntaxKind.Call or SyntaxKind.In);
+    internal bool FoldsAtOpen => ConditionalPlan is null && Program.IsConstant && Root is { } root && BoundSelect.Walk(root).Any(n => n.Kind is SyntaxKind.Call or SyntaxKind.In);
 
     /// <summary>True when this column was given an explicit <c>AS alias</c> in the SELECT list.</summary>
     internal bool HasExplicitAlias { get; set; }
@@ -564,6 +574,8 @@ public sealed class ResultColumn
         IsGroupExpressionKey = IsGroupExpressionKey,
         IsScalarSubquery = IsScalarSubquery,
         IsCrosstabPivot = IsCrosstabPivot,
+        ConditionalPlan = ConditionalPlan,
+        IsExtendedDateTimeIIf = IsExtendedDateTimeIIf,
         SourceColumn = SourceColumn,
         TypeRule = TypeRule,
         FieldType = FieldType,
@@ -574,6 +586,29 @@ public sealed class ResultColumn
         SourceTable = SourceTable,
         SourceField = SourceField,
     };
+}
+
+internal sealed class IIfProjectionPlan(
+    BoundExpression? condition,
+    BoundExpression? isNullTarget,
+    BoundExpression trueBranch,
+    BoundExpression falseBranch) : IDisposable
+{
+    public BoundExpression? Condition { get; } = condition;
+
+    public BoundExpression? IsNullTarget { get; } = isNullTarget;
+
+    public BoundExpression TrueBranch { get; } = trueBranch;
+
+    public BoundExpression FalseBranch { get; } = falseBranch;
+
+    public void Dispose()
+    {
+        Condition?.Dispose();
+        IsNullTarget?.Dispose();
+        TrueBranch.Dispose();
+        FalseBranch.Dispose();
+    }
 }
 
 /// <summary>The aggregates of a grouped SELECT (II-11 §14: an aggregate descriptor per occurrence).</summary>
@@ -1228,7 +1263,12 @@ public sealed class BoundSelect : IDisposable
         foreach (ResultColumn rc in ColumnList)
         {
             if ((rc.SourceColumn is { } sc && sc.SourceIndex == sourceIndex && sc.Column.Ordinal == column.Ordinal)
-                || ExprUses(rc.Program, sourceIndex, column))
+                || ExprUses(rc.Program, sourceIndex, column)
+                || (rc.ConditionalPlan is { } cp
+                    && (ExprUses(cp.Condition, sourceIndex, column)
+                        || ExprUses(cp.IsNullTarget, sourceIndex, column)
+                        || ExprUses(cp.TrueBranch, sourceIndex, column)
+                        || ExprUses(cp.FalseBranch, sourceIndex, column))))
             {
                 return true;
             }
@@ -2000,6 +2040,7 @@ public sealed class BoundSelect : IDisposable
         foreach (ResultColumn c in ColumnList)
         {
             c.Program.Dispose();
+            c.ConditionalPlan?.Dispose();
         }
         if (Tree is not null)
         {
@@ -2184,6 +2225,10 @@ public sealed class BoundSelect : IDisposable
         Memo,
         DecimalLiteral,
         StoredDecimal,
+        Guid,
+        Binary,
+        LongBinary,
+        DateTime2,
         UndeclaredParameter,
     }
 
@@ -5381,11 +5426,24 @@ public sealed class BoundSelect : IDisposable
                     && bound.SourceList[0].Subquery is not null
                     && bound.SourceList[0].SavedQueryName is null
                     && effectiveRoot is { Kind: SyntaxKind.Name };
-                SqlFailure? programFailure = Program(effectiveRoot, item.Expression!, _scope, out BoundExpression? program, allowBareBinary: true, allowBareGuid: true, allowBareComplex: true);
-                _scope.AllowBangTableQualifier = false;
-                _scope.AllowDerivedDistinctBinaryGuid = false;
+                BoundExpression? program = null;
+                IIfProjectionPlan? conditionalPlan = null;
+                SqlFailure? programFailure;
+                if (TryBindRecordedIIfProjection(effectiveRoot, item.Expression!, out program, out conditionalPlan, out programFailure))
+                {
+                    _scope.AllowBangTableQualifier = false;
+                    _scope.AllowDerivedDistinctBinaryGuid = false;
+                }
+                else
+                {
+                    programFailure = Program(effectiveRoot, item.Expression!, _scope, out program, allowBareBinary: true, allowBareGuid: true, allowBareComplex: true);
+                    _scope.AllowBangTableQualifier = false;
+                    _scope.AllowDerivedDistinctBinaryGuid = false;
+                }
                 if (programFailure is not null)
                 {
+                    conditionalPlan?.Dispose();
+                    program?.Dispose();
                     return programFailure;
                 }
                 if (item.Alias is null && program!.BareField is not null)
@@ -5393,12 +5451,18 @@ public sealed class BoundSelect : IDisposable
                     string rawBangCheck = item.Expression!.Text(syntax.Source);
                     if (rawBangCheck.Contains('!') && (rawBangCheck[0] == '[') != (rawBangCheck[^1] == ']'))
                     {
+                        conditionalPlan?.Dispose();
                         program.Dispose();
                         return Open("NotModelled.BangColumnName", $"mixed-bracket bang column reference '{rawBangCheck}' is not recorded");
                     }
                 }
                 ResultColumn column = Column(item, program!, effectiveRoot);
-                if (program!.BareField is { } field)
+                if (conditionalPlan is not null)
+                {
+                    column.ConditionalPlan = conditionalPlan;
+                    Computed(column, effectiveRoot);
+                }
+                else if (program!.BareField is { } field)
                 {
                     Stored(column, field);
                 }
@@ -5787,6 +5851,11 @@ public sealed class BoundSelect : IDisposable
         private SqlFailure? BindPlainPositionKey(ResultColumn target, OrderItem o, out BoundExpression? key, out SyntaxNode keyRoot)
         {
             key = null;
+            if (target.ConditionalPlan is not null)
+            {
+                keyRoot = target.Root ?? o.Expression.Syntax.Root!;
+                return Open("NotModelled.OrderByNumber", "ORDER BY position referencing a Binary/LongBinary/GUID IIf projection is not recorded");
+            }
             if (target.Program.BareField is { } bf)
             {
                 if (bf.Column.TypeCode == NativeTypes.Complex)
@@ -6008,6 +6077,20 @@ public sealed class BoundSelect : IDisposable
             {
                 column.Size = 4;
             }
+            if (root is { Kind: SyntaxKind.Call, Text: { } iifFn, Items.Count: 3 }
+                && iifFn.Equals("IIf", StringComparison.OrdinalIgnoreCase))
+            {
+                // evidence/r-q104-ready-gate/dao-recordcount-fetchfailure-and-fieldtype-edges-accdb-mdb (db321fee93.a1 calls 201-299, 554-588):
+                // IIf GUID projection reports Field.Type 15, Field.Size 16; IIf(cond, D2, Null) reports (26, 42) with truncated subseconds.
+                if (type == 15)
+                {
+                    column.Size = 16;
+                }
+                else if (type == 26 && result.Kind == OperandKind.DateTime2)
+                {
+                    column.IsExtendedDateTimeIIf = true;
+                }
+            }
             // qualified.md: 1 <> Null, False And Null, True Or Null, False Imp Null and Null Imp True are 3 (r-expr-1/d-logical-bitwise),
             // 7 & Null is 10 (the other operators' non-Null case is not recorded).
             column.NonNullType = nullOperator && root is { Kind: SyntaxKind.Binary, Operation: ScalarOperation.NotEqual or ScalarOperation.And or ScalarOperation.Or or ScalarOperation.Imp or ScalarOperation.Concatenate } ? type : null;
@@ -6023,7 +6106,7 @@ public sealed class BoundSelect : IDisposable
                 column.SourceTable = "";
                 column.SourceField = "";
             }
-            else if (group is null)
+            else if (group is null && column.ConditionalPlan is null)
             {
                 if (bound.Predicate == SelectPredicate.Distinct || column.Program.IsConstant || column.Program.UsesSubqueries)
                 {
@@ -6708,7 +6791,7 @@ public sealed class BoundSelect : IDisposable
             }
             if (secondKind is { } second)
             {
-                return TryCombineConditionalKinds(firstKind.Value, second, out OperandKind combined, out int ft, out bool preservesInner)
+                return TryCombineConditionalKinds(firstKind.Value, second, kind, out OperandKind combined, out int ft, out bool preservesInner)
                     ? new(combined, ft, innerMatches && preservesInner)
                     : StaticTypeResult.Unknown;
             }
@@ -6723,16 +6806,42 @@ public sealed class BoundSelect : IDisposable
                 // r-expr-1b/cond-switch-choose-forms (#181/#187): Switch(1 = 1, 1.5) is 7 (Double); inner is VT_DECIMAL.
                 // Single-kind DecimalLiteral in IIf/Choose has no retained record and stays refused.
                 OperandKind.DecimalLiteral when kind == ConditionalKind.Switch => new(OperandKind.Double, 7, false),
+                // evidence/r-q104-ready-gate/dao-recordcount-fetchfailure-and-fieldtype-edges-accdb-mdb (db321fee93.a1 calls 201-280, 554-588):
+                // IIf(cond, col, Null) over GUID (15, 16), Binary/VarBinary/LongBinary (9, 0), Decimal(18,4) -> Double (7, 8),
+                // BigInt (16, 8), DateTime2 (26, 42); and IIf(IsNull(G), {guid}, G) -> GUID (15, 16).
+                OperandKind.Guid when kind == ConditionalKind.IIf => new(OperandKind.Guid, 15, hasNullValueArm && innerMatches),
+                OperandKind.Binary or OperandKind.LongBinary when kind == ConditionalKind.IIf && hasNullValueArm => new(OperandKind.Binary, 9, innerMatches),
+                OperandKind.StoredDecimal when kind == ConditionalKind.IIf && hasNullValueArm => new(OperandKind.Double, 7, false),
+                OperandKind.BigInt when kind == ConditionalKind.IIf && hasNullValueArm => new(OperandKind.BigInt, 16, innerMatches),
+                OperandKind.DateTime2 when kind == ConditionalKind.IIf && hasNullValueArm => new(OperandKind.DateTime2, 26, false),
                 _ => StaticTypeResult.Unknown,
             };
         }
 
         /// <summary>Order-independent value-arm combination for IIf/Switch/Choose, restricted to recorded pairs.</summary>
-        private static bool TryCombineConditionalKinds(OperandKind a, OperandKind b, out OperandKind combined, out int fieldType, out bool preservesInner)
+        private static bool TryCombineConditionalKinds(OperandKind a, OperandKind b, ConditionalKind kind, out OperandKind combined, out int fieldType, out bool preservesInner)
         {
             (OperandKind first, OperandKind second) = a <= b ? (a, b) : (b, a);
             switch ((first, second))
             {
+                // evidence/r-q104-ready-gate/dao-recordcount-fetchfailure-and-fieldtype-edges-accdb-mdb (db321fee93.a1 calls 256-297):
+                // IIf(IsNull(Dec18), 0, Dec18) -> Double (7, 8); IIf(IsNull(B), 0, B) -> BigInt (16, 8);
+                // IIf(IsNull(D2), '2000-01-01 00:00:00.0000000', D2) -> Text (10, 0).
+                case (OperandKind.Long, OperandKind.StoredDecimal) when kind == ConditionalKind.IIf:
+                    combined = OperandKind.Double;
+                    fieldType = 7;
+                    preservesInner = false;
+                    return true;
+                case (OperandKind.Long, OperandKind.BigInt) when kind == ConditionalKind.IIf:
+                    combined = OperandKind.BigInt;
+                    fieldType = 16;
+                    preservesInner = false;
+                    return true;
+                case (OperandKind.Text, OperandKind.DateTime2) when kind == ConditionalKind.IIf:
+                    combined = OperandKind.Text;
+                    fieldType = 10;
+                    preservesInner = false;
+                    return true;
                 // r-expr-1b/cond-iif-forms (#56/#62): IIf(True, CByte(1), CInt(1)) is 3 (Integer); both arms emit VT_I2.
                 case (OperandKind.CByte, OperandKind.Integer):
                     combined = OperandKind.Integer;
@@ -7334,6 +7443,7 @@ public sealed class BoundSelect : IDisposable
             LiteralKind.Boolean => new(OperandKind.BooleanLiteral, null, true),
             LiteralKind.Date => new(OperandKind.Date, null, true),
             LiteralKind.Text => new(OperandKind.Text, null, true),
+            LiteralKind.Guid => new(OperandKind.Guid, null, true),
             LiteralKind.Number when node.Value.Vt == (ushort)VarType.I2 => new(OperandKind.Integer, null, true),
             LiteralKind.Number when node.Value.Vt == (ushort)VarType.I4 => new(OperandKind.LongLiteral, null, true, node.Value.Int64),
             LiteralKind.Number when node.Value.Vt == (ushort)VarType.R8 => new(OperandKind.Double, null, true),
@@ -7354,6 +7464,10 @@ public sealed class BoundSelect : IDisposable
             NativeTypes.DateTime => new(OperandKind.Date, null, true),
             NativeTypes.Text => new(OperandKind.Text, null, true),
             NativeTypes.Memo => new(OperandKind.Memo, null, true),
+            NativeTypes.Guid => new(OperandKind.Guid, null, true),
+            NativeTypes.Binary => new(OperandKind.Binary, null, true),
+            NativeTypes.Ole => new(OperandKind.LongBinary, null, true),
+            NativeTypes.ExtendedDateTime => new(OperandKind.DateTime2, null, true),
             NativeTypes.Numeric when column.CalculatedResultType is null => new(OperandKind.StoredDecimal, null, true, DecimalPrecision: column.NumericPrecision, DecimalScale: column.NumericScale),
             _ => StaticTypeResult.Unknown,
         };
@@ -7389,6 +7503,102 @@ public sealed class BoundSelect : IDisposable
         };
 
         private static bool FitsInt32(long value) => value is >= int.MinValue and <= int.MaxValue;
+
+        private bool TryBindRecordedIIfProjection(
+            SyntaxNode root,
+            Fragment fragment,
+            out BoundExpression? dummyProgram,
+            out IIfProjectionPlan? plan,
+            out SqlFailure? failure)
+        {
+            dummyProgram = null;
+            plan = null;
+            failure = null;
+            if (syntax.Predicate != SelectPredicate.All
+                || syntax.GroupBy.Count > 0
+                || bound.SourceList.Count != 1
+                || bound.SourceList[0].Subquery is not null)
+            {
+                return false;
+            }
+            if (root is not { Kind: SyntaxKind.Call, Text: { } fn, Items.Count: 3 }
+                || !fn.Equals("IIf", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+            // evidence/r-q104-ready-gate/dao-recordcount-fetchfailure-and-fieldtype-edges-accdb-mdb (db321fee93.a1 calls 201-280, 554-588):
+            // Only admit recorded shapes: IIf(cond, Bin/Ole/Guid col, Null) (either branch order) or IIf(IsNull(G)/cond, {guid}, G) (either branch order).
+            ColumnDescriptor? trueCol = Field(root.Items[1]);
+            ColumnDescriptor? falseCol = Field(root.Items[2]);
+            bool trueIsBinOrGuid = trueCol is { TypeCode: NativeTypes.Binary or NativeTypes.Ole or NativeTypes.Guid };
+            bool falseIsBinOrGuid = falseCol is { TypeCode: NativeTypes.Binary or NativeTypes.Ole or NativeTypes.Guid };
+            bool trueIsGuid = trueCol is { TypeCode: NativeTypes.Guid };
+            bool falseIsGuid = falseCol is { TypeCode: NativeTypes.Guid };
+            bool trueIsNull = IsNullLiteral(root.Items[1]);
+            bool falseIsNull = IsNullLiteral(root.Items[2]);
+            bool trueIsGuidLit = root.Items[1] is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Guid };
+            bool falseIsGuidLit = root.Items[2] is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Guid };
+            bool isRecordedPair = (trueIsBinOrGuid && falseIsNull)
+                || (falseIsBinOrGuid && trueIsNull)
+                || (trueIsGuid && falseIsGuidLit)
+                || (falseIsGuid && trueIsGuidLit);
+            if (!isRecordedPair)
+            {
+                return false;
+            }
+            BoundExpression? condExpr = null;
+            BoundExpression? isNullTarget = null;
+            SyntaxNode condNode = root.Items[0];
+            if (condNode is { Kind: SyntaxKind.Call, Text: { } condFn, Items.Count: 1 }
+                && condFn.Equals("IsNull", StringComparison.OrdinalIgnoreCase)
+                && Field(condNode.Items[0]) is { TypeCode: NativeTypes.Guid })
+            {
+                if (Program(condNode.Items[0], fragment, _scope, out isNullTarget, allowBareGuid: true) is { } condFail)
+                {
+                    failure = condFail;
+                    return true;
+                }
+            }
+            else
+            {
+                if (Program(condNode, fragment, _scope, out condExpr) is { } condFail)
+                {
+                    failure = condFail;
+                    return true;
+                }
+                if (condExpr!.UsesSubqueries || condExpr.UsesDomainFunctions || condExpr.Portability.IsNonPortable)
+                {
+                    condExpr.Dispose();
+                    return false;
+                }
+            }
+            if (Program(root.Items[1], fragment, _scope, out BoundExpression? trueBranch, allowBareBinary: true, allowBareGuid: true) is { } trueFail)
+            {
+                condExpr?.Dispose();
+                isNullTarget?.Dispose();
+                failure = trueFail;
+                return true;
+            }
+            if (Program(root.Items[2], fragment, _scope, out BoundExpression? falseBranch, allowBareBinary: true, allowBareGuid: true) is { } falseFail)
+            {
+                condExpr?.Dispose();
+                isNullTarget?.Dispose();
+                trueBranch?.Dispose();
+                failure = falseFail;
+                return true;
+            }
+            if (Program(new SyntaxNode { Kind = SyntaxKind.Literal, Literal = LiteralKind.Null, Value = ScalarLiterals.Null }, fragment, _scope, out dummyProgram) is { } dummyFail)
+            {
+                condExpr?.Dispose();
+                isNullTarget?.Dispose();
+                trueBranch?.Dispose();
+                falseBranch?.Dispose();
+                failure = dummyFail;
+                return true;
+            }
+            plan = new IIfProjectionPlan(condExpr, isNullTarget, trueBranch!, falseBranch!);
+            return true;
+        }
 
         private static bool IsNullLiteral(SyntaxNode? node) => node is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Null };
 
@@ -8222,6 +8432,8 @@ public sealed class BoundSelect : IDisposable
             IsScalarSubquery = c.IsScalarSubquery,
             IsCrosstabPivot = c.IsCrosstabPivot,
             IsCollisionDisambiguated = c.IsCollisionDisambiguated,
+            ConditionalPlan = c.ConditionalPlan,
+            IsExtendedDateTimeIIf = c.IsExtendedDateTimeIIf,
             SourceColumn = c.SourceColumn,
             TypeRule = c.TypeRule,
             FieldType = c.FieldType,
@@ -8283,7 +8495,11 @@ public sealed class BoundSelect : IDisposable
                 // r-sql-13b/agg-expression-composition calls 115, 125: Sum(Sum(v)) and Max(Count(*)) fail 3095.
                 return SqlFailure.Ace(SqlPhase.Bind, 3095, $"Cannot have aggregate function in expression ({CallText(node, fragment)}).");
             }
-            bool allowBareBinaryArg = kind != AggregateKind.Count && Field(node.Items[0]) is { TypeCode: NativeTypes.Binary };
+            // evidence/r-q104-ready-gate/dao-recordcount-fetchfailure-and-fieldtype-edges-accdb-mdb (db321fee93.a1 calls 413-462, 591-592):
+            // COUNT(col) admits Binary/VarBinary and LongBinary/Ole columns on ACCDB and Jet 4 MDB;
+            // Sum/Avg/Min/Max on Ole still fail 3115 and on Binary still fail 3464 below.
+            bool allowBareBinaryArg = Field(node.Items[0]) is { TypeCode: NativeTypes.Binary }
+                || (kind == AggregateKind.Count && Field(node.Items[0]) is { TypeCode: NativeTypes.Ole });
             if (Program(node.Items[0], fragment, _scope, out BoundExpression? argument, allowBareBinary: allowBareBinaryArg, allowBareGuid: node.Items[0].Kind == SyntaxKind.Name) is { } f)
             {
                 return f;

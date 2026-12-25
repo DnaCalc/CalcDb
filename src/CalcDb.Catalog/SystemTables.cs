@@ -305,6 +305,18 @@ public static class AttachmentBlobCodec
         // Final 2 bytes of header are already 0 (UTF-16LE NUL).
         rawFile.CopyTo(uncompressed.AsSpan(headerLen));
 
+        if (fileType.Equals("zip", StringComparison.OrdinalIgnoreCase))
+        {
+            // evidence/r-q103-ready-gate/attachment-blob-edge-and-complex-history-accdb (e8f4a78f50.a1
+            // after-att-add page 60 0e6b..0ea9, raw.zip): ACE 16 stores .zip attachments uncompressed
+            // with [u32 compressedFlag=0][u32 uncompressedLen][wrapper + rawFileBytes].
+            byte[] stored = new byte[8 + uncompressed.Length];
+            BinaryPrimitives.WriteUInt32LittleEndian(stored.AsSpan(0, 4), 0u);
+            BinaryPrimitives.WriteUInt32LittleEndian(stored.AsSpan(4, 4), (uint)uncompressed.Length);
+            uncompressed.CopyTo(stored.AsSpan(8));
+            return stored;
+        }
+
         using var ms = new MemoryStream();
         Span<byte> prefix = stackalloc byte[8];
         BinaryPrimitives.WriteUInt32LittleEndian(prefix[..4], 1u);
@@ -337,7 +349,26 @@ public static class AttachmentBlobCodec
         uint compressedFlag = BinaryPrimitives.ReadUInt32LittleEndian(stored[..4]);
         if (compressedFlag == 0)
         {
-            data = stored[4..].ToArray();
+            // evidence/r-q103-ready-gate/attachment-blob-edge-and-complex-history-accdb (e8f4a78f50.a1
+            // after-att-add page 60 0e6b..0ea9, calls 236-237 & 466 raw.zip): uncompressed attachment
+            // FileData carries the same 8-byte [u32 compressedFlag=0][u32 uncompressedLen] prefix.
+            if (stored.Length < 8)
+            {
+                failure = $"NotModelled.AttachmentBlobCorrupt: uncompressed attachment header truncated ({stored.Length} byte(s))";
+                return false;
+            }
+            uint rawExpectedLength = BinaryPrimitives.ReadUInt32LittleEndian(stored[4..8]);
+            if (rawExpectedLength > MaxDecompressedBytes)
+            {
+                failure = $"NotModelled.AttachmentBlobTooLarge: declared uncompressed attachment length {rawExpectedLength} exceeds maximum {MaxDecompressedBytes} bytes";
+                return false;
+            }
+            if (rawExpectedLength != (uint)(stored.Length - 8))
+            {
+                failure = $"NotModelled.AttachmentBlobCorrupt: uncompressed attachment payload length {stored.Length - 8} does not match declared length {rawExpectedLength}";
+                return false;
+            }
+            data = stored[8..].ToArray();
             return true;
         }
         if (stored.Length < 8 || compressedFlag != 1)
@@ -665,7 +696,16 @@ public static class ComplexVersionHistory
             ColumnDescriptor? targetCol = flatTable.Columns.FirstOrDefault(c => string.Equals(c.Name, colSem.Column.Name, StringComparison.OrdinalIgnoreCase));
             if (targetCol is not null)
             {
-                EditOutcome memoAssign = vhFrame.AssignNative(targetCol, newValues[colSem.Column.Ordinal]);
+                NativeValue historyVal = newValues[colSem.Column.Ordinal];
+                // evidence/r-q103-ready-gate/attachment-blob-edge-and-complex-history-accdb (e8f4a78f50.a1 call 368,
+                // after-att-edit-and-vh page 63 slot 7 0ec1..0eed & after-compact page 50 slot 5 0ec1..0eed):
+                // updating an AppendOnly Memo column to Null records a 2-byte inline UTF-16LE NUL "\0"
+                // (02 00 00 80 00 00 00 00 00 00 00 00 00 00) in the VersionHistory flat table, not SQL NULL.
+                if (kind == RowChangeKind.Modify && historyVal.Kind == NativeKind.Null)
+                {
+                    historyVal = new NativeValue(NativeKind.Text) { Text = "\0" };
+                }
+                EditOutcome memoAssign = vhFrame.AssignNative(targetCol, historyVal);
                 if (!memoAssign.Succeeded)
                 {
                     return new UpdateOutcome(memoAssign.Error, memoAssign.Open, memoAssign.Detail);

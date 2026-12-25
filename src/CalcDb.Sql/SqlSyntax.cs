@@ -822,6 +822,28 @@ public static class SqlParser
             Skip();
             int start = _p;
             ExpressionSyntax syntax = ExpressionSyntax.ParseFragment(s, start, ParseSubquery, out int end, allowForeignParameterMarkers: allowForeignParameterMarkers);
+            if (syntax.Failure is not null && TryRewriteBareBracedGuids(s, start, out string rewritten, out List<(int RewrittenEnd, int Delta)> guidOffsets))
+            {
+                ExpressionSyntax retried = ExpressionSyntax.ParseFragment(rewritten, start, null, out int rewrittenEnd, allowForeignParameterMarkers: allowForeignParameterMarkers);
+                if (retried.Failure is null)
+                {
+                    syntax.Dispose();
+                    int addedBeforeEnd = 0;
+                    foreach ((int rEnd, int delta) in guidOffsets)
+                    {
+                        if (rEnd <= rewrittenEnd)
+                        {
+                            addedBeforeEnd += delta;
+                        }
+                    }
+                    syntax = retried;
+                    end = rewrittenEnd - addedBeforeEnd;
+                }
+                else
+                {
+                    retried.Dispose();
+                }
+            }
             if (syntax.Failure is { } f)
             {
                 syntax.Dispose();
@@ -852,6 +874,90 @@ public static class SqlParser
             statement.Fragments.Add(fragment);
             _p = end;
             return Complexity(fragment);
+        }
+
+        private static bool TryRewriteBareBracedGuids(
+            string source,
+            int start,
+            out string rewritten,
+            out List<(int RewrittenEnd, int Delta)> offsets)
+        {
+            rewritten = string.Empty;
+            offsets = [];
+            if (source.IndexOf('{', start) < 0)
+            {
+                return false;
+            }
+            // evidence/r-q104-ready-gate/dao-recordcount-fetchfailure-and-fieldtype-edges-accdb-mdb (db321fee93.a1 call 256):
+            // ACE SQL accepts bare braced GUID literals {00000000-0000-0000-0000-000000000000} inside expressions such as
+            // IIf(IsNull(G), {00000000-0000-0000-0000-000000000000}, G) identically to {guid {...}}.
+            var sb = new System.Text.StringBuilder(source.Length + 16);
+            sb.Append(source, 0, start);
+            int p = start;
+            char quote = '\0';
+            while (p < source.Length)
+            {
+                char c = source[p];
+                if (quote != '\0')
+                {
+                    sb.Append(c);
+                    if ((quote == '[' && c == ']') || (quote != '[' && c == quote))
+                    {
+                        if (quote is '\'' or '"' && p + 1 < source.Length && source[p + 1] == quote)
+                        {
+                            sb.Append(source[p + 1]);
+                            p += 2;
+                            continue;
+                        }
+                        quote = '\0';
+                    }
+                    p++;
+                    continue;
+                }
+                if (c == '#')
+                {
+                    if (TrySkipClosedDateLiteral(source, start, p, out int afterDate))
+                    {
+                        sb.Append(source, p, afterDate - p);
+                        p = afterDate;
+                        continue;
+                    }
+                    sb.Append(c);
+                    p++;
+                    continue;
+                }
+                if (c is '\'' or '"' or '[')
+                {
+                    quote = c;
+                    sb.Append(c);
+                    p++;
+                    continue;
+                }
+                if (c == '{' && p + 38 <= source.Length && source[p + 37] == '}'
+                    && Guid.TryParseExact(source.AsSpan(p, 38), "B", out _))
+                {
+                    // Skip already-wrapped {guid {...}} inner braces.
+                    bool alreadyWrapped = sb.Length >= 6
+                        && sb.ToString(sb.Length - 6, 6).Equals("{guid ", StringComparison.OrdinalIgnoreCase);
+                    if (!alreadyWrapped)
+                    {
+                        sb.Append("{guid ");
+                        sb.Append(source, p, 38);
+                        sb.Append('}');
+                        offsets.Add((sb.Length, 7));
+                        p += 38;
+                        continue;
+                    }
+                }
+                sb.Append(c);
+                p++;
+            }
+            if (offsets.Count == 0)
+            {
+                return false;
+            }
+            rewritten = sb.ToString();
+            return true;
         }
 
         private int ScanClauseExpressionEnd(int start, bool skipFirstKeyword = false, bool stopAtFrom = true, bool stopAtAs = true)

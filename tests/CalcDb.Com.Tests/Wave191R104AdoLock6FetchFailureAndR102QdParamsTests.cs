@@ -501,10 +501,7 @@ public sealed unsafe class Wave191R104AdoLock6FetchFailureAndR102QdParamsTests :
         Ok(Method(d2a, "Execute", "CREATE TABLE TNew1 (ID LONG CONSTRAINT PK_TN1 PRIMARY KEY)", 128));
         Ok(Method(d2a, "Execute", "CREATE INDEX IX_TL_V ON TL (V)", 128));
         Ok(Method(d2a, "Execute", "ALTER TABLE TL ADD COLUMN Extra1 LONG", 128));
-        if (!isMdb)
-        {
-            Ok(Method(d2a, "Execute", "DROP TABLE TNew1", 128));
-        }
+        Ok(Method(d2a, "Execute", "DROP TABLE TNew1", 128));
         Ok(Method(d2a, "Close"));
 
         AdoRecordsetObject rsVis = CreateAdoRecordset();
@@ -673,16 +670,16 @@ public sealed unsafe class Wave191R104AdoLock6FetchFailureAndR102QdParamsTests :
         Ok(Method(rq3d, "Close"));
 
         // Eager WHERE failures across Dynaset (2), Snapshot (4), and ForwardOnly (8):
-        // CalcDb.Sql/SelectCursor.cs:5170-5203 refuses arithmetic Div0 / CInt(S) WHERE-at-open with NotModelled.WhereFailureAtOpen
-        // (lower-layer CalcDb.Sql follow-up; kept honest here without altering CalcDb.Sql).
+        // evidence/r-q104-ready-gate/dao-recordcount-fetchfailure-and-fieldtype-edges-accdb-mdb (db321fee93.a1
+        // calls 162, 171, 177, 183, 191, 195): 1/(ID-2) <> 0 fails DAO 11 and CInt(S) > 0 fails DAO 3464 at OpenRecordset.
         foreach (int rsType in new[] { DbOpenDynaset, DbOpenSnapshot, DbOpenForwardOnly })
         {
-            AssertNotModelled(
-                Method(adb, "OpenRecordset", "SELECT ID FROM TFail WHERE 1 / (ID - 2) <> 0 ORDER BY ID", rsType),
-                "NotModelled.WhereFailureAtOpen");
-            AssertNotModelled(
-                Method(adb, "OpenRecordset", "SELECT ID FROM TFail WHERE CInt(S) > 0 ORDER BY ID", rsType),
-                "NotModelled.WhereFailureAtOpen");
+            Assert.Equal(
+                HResultDao11,
+                Fail(Method(adb, "OpenRecordset", "SELECT ID FROM TFail WHERE 1 / (ID - 2) <> 0 ORDER BY ID", rsType)).Scode);
+            Assert.Equal(
+                HResultDao3464,
+                Fail(Method(adb, "OpenRecordset", "SELECT ID FROM TFail WHERE CInt(S) > 0 ORDER BY ID", rsType)).Scode);
         }
         Ok(Method(adb, "Close"));
 
@@ -702,9 +699,11 @@ public sealed unsafe class Wave191R104AdoLock6FetchFailureAndR102QdParamsTests :
         Assert.Equal(3, Int32Value(Ok(Get(mrq1d, "RecordCount"))));
         Ok(Method(mrq1d, "Close"));
 
-        AssertNotModelled(
-            Method(mdb, "OpenRecordset", "SELECT ID FROM TFail WHERE CInt(S) > 0 ORDER BY ID", DbOpenDynaset),
-            "NotModelled.WhereFailureAtOpen");
+        // evidence/r-q104-ready-gate/dao-recordcount-fetchfailure-and-fieldtype-edges-accdb-mdb (db321fee93.a1 call 334):
+        // Jet 4 MDB Dynaset ordered WHERE CInt(S) > 0 fails DAO 3464 at OpenRecordset.
+        Assert.Equal(
+            HResultDao3464,
+            Fail(Method(mdb, "OpenRecordset", "SELECT ID FROM TFail WHERE CInt(S) > 0 ORDER BY ID", DbOpenDynaset)).Scode);
 
         // Negative boundary: MDB ForwardOnly RecordCount stays refused as NotModelled.QueryRecordCount.Mdb.
         DispatchObject mFwd = Recover<DispatchObject>(Ok(Method(mdb, "OpenRecordset", "SELECT ID, 1 / (ID - 2) AS Q FROM TFail ORDER BY ID", DbOpenForwardOnly)));

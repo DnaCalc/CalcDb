@@ -125,6 +125,87 @@ internal static class UnionTypes
             size = 8;
             return null;
         }
+        if (hasNull && !nullFirst && armAll.All(static all => all) && types.All(static t => t == 26))
+        {
+            // evidence/r-q104-ready-gate/dao-recordcount-fetchfailure-and-fieldtype-edges-accdb-mdb (db321fee93.a1 call 375):
+            // SELECT ID, D2 FROM FT WHERE ID = 1 UNION ALL SELECT 99, Null FROM FT WHERE ID = 1 fails ACE 3464.
+            return SqlFailure.Ace(SqlPhase.Bind, 3464, SqlMessages.DataTypeMismatch);
+        }
+        if (hasNull
+            && types.Distinct().Count() == 1
+            && types[0] is 9 or 15 or 16 or 20
+            && (armAll.All(static all => all) || (!nullFirst && armAll.All(static all => !all))))
+        {
+            // evidence/r-q104-ready-gate/dao-recordcount-fetchfailure-and-fieldtype-edges-accdb-mdb (db321fee93.a1 calls 301-412):
+            // Pure UNION [ALL] with Null arm over GUID (15, Size 16), Binary/VarBinary (9, Size column-width),
+            // DECIMAL(18,4) (20, Size 16 or 510 when Null-first UNION ALL; top-level UNION ALL scale 10, distinct UNION scale 4),
+            // and BigInt (16, Size 8 or 510 when Null-first UNION ALL). Null-first distinct UNION stays refused by name.
+            int singleType = types[0];
+            if (singleType == 15)
+            {
+                conversion = Of(15);
+                size = 16;
+                return null;
+            }
+            if (singleType == 9)
+            {
+                int? commonBinSize = null;
+                bool binSizesOk = true;
+                for (int a = 0; a < arms.Count; a++)
+                {
+                    ResultColumn c = arms[a].ColumnList[column];
+                    if (c.Root is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Null })
+                    {
+                        continue;
+                    }
+                    if (c.Size is not int s || s <= 0 || (commonBinSize is not null && commonBinSize != s))
+                    {
+                        binSizesOk = false;
+                        break;
+                    }
+                    commonBinSize = s;
+                }
+                if (binSizesOk && commonBinSize is int binSize)
+                {
+                    conversion = Of(9);
+                    size = binSize;
+                    return null;
+                }
+                return Open("Binary/VarBinary UNION with Null arm of unrecorded or differing Field.Size");
+            }
+            if (singleType == 20)
+            {
+                bool all18Scale4 = true;
+                for (int a = 0; a < arms.Count; a++)
+                {
+                    ResultColumn c = arms[a].ColumnList[column];
+                    if (c.Root is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Null })
+                    {
+                        continue;
+                    }
+                    byte? prec = c.DecimalPrecision ?? c.SourceColumn?.Column.NumericPrecision;
+                    byte? scale = c.DecimalScale ?? c.SourceColumn?.Column.NumericScale;
+                    if (prec != 18 || scale != 4)
+                    {
+                        all18Scale4 = false;
+                        break;
+                    }
+                }
+                if (!all18Scale4)
+                {
+                    return Open("Decimal UNION with Null arm over a Decimal column other than DECIMAL(18,4): scale rule is not recorded");
+                }
+                conversion = new UnionConversion(VarType.Decimal, 20, DecimalPrecision: 18, DecimalScale: 4, TopLevelUnionAllDecimalScale: 10);
+                size = nullFirst ? 510 : 16;
+                return null;
+            }
+            if (singleType == 16)
+            {
+                conversion = Of(16);
+                size = nullFirst ? 510 : 8;
+                return null;
+            }
+        }
         if (Widen(types) is not int type)
         {
             return Open($"arms of DAO types {string.Join(", ", types.Distinct())}: no record shows their union type");
@@ -217,6 +298,10 @@ internal static class UnionTypes
         6 => VarType.R4,
         7 => VarType.R8,
         8 => VarType.Date,
+        9 => VarType.Array | VarType.UI1,
+        15 => VarType.Bstr,
+        16 => VarType.I8,
+        20 => VarType.Decimal,
         _ => VarType.Bstr,
     }, type);
 

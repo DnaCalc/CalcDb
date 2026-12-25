@@ -2904,7 +2904,8 @@ public sealed class EditFrame : IDisposable
                     allowComplexParentDelete: hasComplexColumns,
                     allowAppendOnlyParentDelete: s.HasAppendOnlyColumns && hasComplexColumns,
                     allowEmptyMemoSingleLvalReleaseAtClose: _workspace.InStatement && _workspace.IsExclusiveSession(writer.File) && !_workspace.InExplicitTransaction && _workspace.InAutocommitFailOnErrorStatementLevel,
-                    allowMdbEmptiedDataPageRelease: _workspace.InStatement && _workspace.Depth == 0 && _workspace.IsExclusiveSession(writer.File))
+                    allowMdbEmptiedDataPageRelease: _workspace.InStatement && _workspace.Depth == 0 && _workspace.IsExclusiveSession(writer.File),
+                    allowMdbSinglePageEmpty: _workspace.InStatement && _workspace.Depth == 0)
                 : new CompiledChange(null, "no physical compiler for this table");
             if (physical.Change is null && _table.Writer is not null)
             {
@@ -4826,7 +4827,7 @@ public sealed class EditFrame : IDisposable
                     TableEditContext childCtx = step.TargetContext;
                     SameWidthWriter childWriter = childCtx.Writer!;
                     CompiledChange childCompiled = step.Kind == RowChangeKind.Delete
-                        ? childWriter.CompileDelete(childCtx.Semantics, step.TargetRow, _workspace.OverlayOf(file), deferTableDefCounts: false, tableCursorDelete: false)
+                        ? childWriter.CompileDelete(childCtx.Semantics, step.TargetRow, _workspace.OverlayOf(file), deferTableDefCounts: false, tableCursorDelete: false, allowMdbSinglePageEmpty: _workspace.InStatement && _workspace.Depth == 0)
                         : childWriter.Compile(
                             childCtx.Semantics,
                             step.TargetRow,
