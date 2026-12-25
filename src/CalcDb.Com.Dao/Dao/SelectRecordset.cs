@@ -1522,6 +1522,16 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 || (_familyPopulatedHere && _isUpdatableJoin && string.Equals(openName, "NotModelled.QueryRecordCount.JoinKind", StringComparison.Ordinal))
                 || (!IsMdb
                     && !_isDerived
+                    && RecordsetType == 8
+                    && (_options & 256) == 0
+                    && _isSingleTableRowSelect
+                    && _hasOrderBy
+                    && !Cursor.Bof
+                    && !Cursor.Eof
+                    && Cursor.FetchFailure is null
+                    && string.Equals(openName, "NotModelled.QueryRecordCount.ForwardOnly", StringComparison.Ordinal))
+                || (!IsMdb
+                    && !_isDerived
                     && _queryEntry is not null
                     && RecordsetType == 4
                     && _isSingleTableRowSelect

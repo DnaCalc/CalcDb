@@ -1528,6 +1528,13 @@ internal static class ActionRoute
                         {
                             database.ClearDdlRecordsAffectedOverride();
                         }
+                        // evidence/r-q104-ready-gate/lock-xproc-compact-and-ddl-under-ado-accdb-mdb (41c3afcc2c.a1 calls a:70-72, a:193-195):
+                        // cross-process DAO DDL against a table held by an ADO server cursor ("Admin" lockfile slot) fails
+                        // DAO 3211 ("already in use by another person or process"), whereas DAO peer holders ("admin") fail 3262.
+                        if (string.Equals(holderUser, "Admin", StringComparison.Ordinal))
+                        {
+                            return caller.Fail(3211, SqlMessages.TableInUse(targetEntry.Name));
+                        }
                         return caller.Fail(3262, DaoErrors.TableLockedByUser(targetEntry.Name, holderUser, holderMachine));
                     }
                     if (acquiredDdlLock)

@@ -411,16 +411,24 @@ internal sealed unsafe class QueryDefObject : DaoObject
             return;
         }
 
-        Dictionary<string, int> newByName = new(newBound.Count, StringComparer.OrdinalIgnoreCase);
-        for (int b = 0; b < newBound.Count; b++)
+        if (!TryFilterVisibleParameters(newBound, out List<(Sql.QueryParameter Param, int BoundIndex)> visible, out string? qVisibilityGap))
         {
+            InvalidatePriorParameters(priorParams, priorValuesByName);
+            _parameters.Rebind([], static (_, _) => throw new InvalidOperationException("no parameters"), gap: qVisibilityGap);
+            return;
+        }
+
+        Dictionary<string, int> newByName = new(visible.Count, StringComparer.OrdinalIgnoreCase);
+        for (int vi = 0; vi < visible.Count; vi++)
+        {
+            int b = visible[vi].BoundIndex;
             newByName.TryAdd(Unbracketed(newBound[b].Name), b);
         }
 
-        List<string> newNames = new(newBound.Count);
-        List<string> exactNames = new(newBound.Count);
-        List<Sql.QueryParameter> effectiveParams = new(newBound.Count);
-        List<int> boundIndices = new(newBound.Count);
+        List<string> newNames = new(visible.Count);
+        List<string> exactNames = new(visible.Count);
+        List<Sql.QueryParameter> effectiveParams = new(visible.Count);
+        List<int> boundIndices = new(visible.Count);
         Dictionary<int, DaoObject> preserved = [];
         HashSet<int> usedNewBound = [];
 
@@ -451,8 +459,9 @@ internal sealed unsafe class QueryDefObject : DaoObject
             }
         }
 
-        for (int b = 0; b < newBound.Count; b++)
+        for (int vi = 0; vi < visible.Count; vi++)
         {
+            int b = visible[vi].BoundIndex;
             if (usedNewBound.Add(b))
             {
                 string paramName = Unbracketed(newBound[b].Name);
@@ -1066,16 +1075,26 @@ internal sealed unsafe class QueryDefObject : DaoObject
             return;
         }
 
-        Dictionary<string, int> newByName = new(newBound.Count, StringComparer.OrdinalIgnoreCase);
-        for (int b = 0; b < newBound.Count; b++)
+        if (!TryFilterVisibleParameters(newBound, out List<(Sql.QueryParameter Param, int BoundIndex)> visibleBound, out string? questionVisibilityGap))
         {
-            newByName.TryAdd(Unbracketed(newBound[b].Name), b);
+            foreach ((_, ParameterObject param) in priorParams)
+            {
+                param.Invalidate();
+            }
+            _parameters.Rebind([], static (_, _) => throw new InvalidOperationException("no parameters"), gap: questionVisibilityGap);
+            return;
         }
 
-        List<string> newNames = new(newBound.Count);
-        List<string> exactNames = new(newBound.Count);
-        List<Sql.QueryParameter> effectiveParams = new(newBound.Count);
-        List<int> boundIndices = new(newBound.Count);
+        Dictionary<string, int> newByName = new(visibleBound.Count, StringComparer.OrdinalIgnoreCase);
+        for (int v = 0; v < visibleBound.Count; v++)
+        {
+            newByName.TryAdd(Unbracketed(visibleBound[v].Param.Name), visibleBound[v].BoundIndex);
+        }
+
+        List<string> newNames = new(visibleBound.Count);
+        List<string> exactNames = new(visibleBound.Count);
+        List<Sql.QueryParameter> effectiveParams = new(visibleBound.Count);
+        List<int> boundIndices = new(visibleBound.Count);
         Dictionary<int, DaoObject> preserved = [];
         HashSet<int> usedNewBound = [];
 
@@ -1101,8 +1120,9 @@ internal sealed unsafe class QueryDefObject : DaoObject
             }
         }
 
-        for (int b = 0; b < newBound.Count; b++)
+        for (int v = 0; v < visibleBound.Count; v++)
         {
+            int b = visibleBound[v].BoundIndex;
             if (usedNewBound.Add(b))
             {
                 string paramName = Unbracketed(newBound[b].Name);
@@ -1670,13 +1690,29 @@ internal sealed unsafe class QueryDefObject : DaoObject
             };
         }
         SqlFailure? declarations = _plan?.ParametersFailure ?? _action?.ParametersFailure;
-        var exactParamNames = new CollectionNames([.. parameters.Select(p => p.Name)]);
+        if (!TryFilterVisibleParameters(parameters, out List<(Sql.QueryParameter Param, int BoundIndex)> visible, out string? questionVisibilityGap))
+        {
+            return new DefinitionCollection(
+                DaoTypes.Parameters,
+                "DAO.Parameters",
+                Database,
+                [],
+                (c, i) => throw new InvalidOperationException("no parameters"),
+                parentOwner: this,
+                onParentReleased: ClearParametersCache)
+            {
+                ClosedSource = "DAO.QueryDef",
+                IsOwnerInvalid = () => Invalid,
+                Gap = questionVisibilityGap,
+            };
+        }
+        var exactParamNames = new CollectionNames([.. visible.Select(v => v.Param.Name)]);
         return new DefinitionCollection(
             DaoTypes.Parameters,
             "DAO.Parameters",
             Database,
-            [.. parameters.Select(p => Unbracketed(p.Name))],
-            (c, i) => new ParameterObject(c, this, parameters[i], i),
+            [.. visible.Select(v => Unbracketed(v.Param.Name))],
+            (c, i) => new ParameterObject(c, this, visible[i].Param, visible[i].BoundIndex),
             parentOwner: this,
             onParentReleased: ClearParametersCache)
         {
@@ -1783,6 +1819,73 @@ internal sealed unsafe class QueryDefObject : DaoObject
             }
             _database.Release();
         }
+    }
+
+    private bool TryFilterVisibleParameters(
+        IReadOnlyList<Sql.QueryParameter> parameters,
+        out List<(Sql.QueryParameter Param, int BoundIndex)> visible,
+        out string? gap)
+    {
+        visible = new List<(Sql.QueryParameter Param, int BoundIndex)>(parameters.Count);
+        gap = null;
+        int questionCount = 0;
+        int declaredCount = 0;
+        int undeclaredNamedCount = 0;
+        for (int i = 0; i < parameters.Count; i++)
+        {
+            Sql.QueryParameter p = parameters[i];
+            if (p.Declared)
+            {
+                declaredCount++;
+            }
+            else if (p.Name == "?")
+            {
+                questionCount++;
+            }
+            else
+            {
+                undeclaredNamedCount++;
+            }
+        }
+        if (questionCount == 0)
+        {
+            for (int i = 0; i < parameters.Count; i++)
+            {
+                visible.Add((parameters[i], i));
+            }
+            return true;
+        }
+        // evidence/r-q102-ready-gate/querydef-mvf-join-delimited-and-params-accdb (3ecc609562.a1 calls 197-274):
+        // On ACCDB saved SELECT QueryDefs with positional '?' markers:
+        // - Q_ParamQ ('?' only, no declared/named params): Parameters exposes 0 items (Item(0) -> 3265, OpenRecordset -> 3061 Expected N).
+        // - Q_ParamDeclQ (PARAMETERS + '?' only, no undeclared named params): Parameters exposes only declared params (OpenRecordset -> 3061 Expected decl+q).
+        // - Q_ParamMixed (single '?' + undeclared named param, no PARAMETERS): Parameters exposes both "?" and the named param so OpenRecordset executes cleanly.
+        if (!Database.Profile.IsAce || _mode != QueryDefMode.Saved || EffectiveFamily != QueryFamily.Select)
+        {
+            gap = $"NotModelled.QueryDefQuestionParameterVisibility: positional '?' visibility in QueryDef.Parameters on {(Database.Profile.IsAce ? "ACCDB" : "MDB")} {_mode} {EffectiveFamily?.ToString() ?? "unclassified"} query is not recorded";
+            return false;
+        }
+        if (undeclaredNamedCount == 0)
+        {
+            for (int i = 0; i < parameters.Count; i++)
+            {
+                if (parameters[i].Declared)
+                {
+                    visible.Add((parameters[i], i));
+                }
+            }
+            return true;
+        }
+        if (declaredCount == 0 && questionCount == 1)
+        {
+            for (int i = 0; i < parameters.Count; i++)
+            {
+                visible.Add((parameters[i], i));
+            }
+            return true;
+        }
+        gap = $"NotModelled.QueryDefQuestionParameterVisibility: positional '?' visibility in QueryDef.Parameters with {declaredCount} declared, {undeclaredNamedCount} undeclared named, and {questionCount} '?' marker(s) is not recorded";
+        return false;
     }
 }
 

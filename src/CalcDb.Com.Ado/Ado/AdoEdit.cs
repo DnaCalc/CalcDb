@@ -119,6 +119,8 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
     private ulong _externalLockedPage;
     private int _externalLockedRowSlot = -1;
     private bool _externalLockIsRowLevel;
+    private ulong _externalTableLockPage;
+    private bool _externalTableLockIntent;
 
     private KeysetRowSource(
         AdoOpenSession session,
@@ -151,6 +153,25 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         _fromTable = fromTable;
         _fromSavedQuery = fromSavedQuery;
         _cursor = new AdoKeysetCursor(this);
+        if (editContext is not null && !session.Core.Exclusive && session.Core.HasExternalLockFile && table.FirstPage > 0)
+        {
+            // evidence/r-q104-ready-gate/lock-xproc-compact-and-ddl-under-ado-accdb-mdb (41c3afcc2c.a1 calls a:70-98, a:193-221):
+            // an open updatable ADO server Keyset cursor (2, 1, 3) holds an OS table-open lock on its base table so
+            // cross-process DDL on that table fails 3211 (DAO) / 0x80040E14 SQLState "3211" (ADO) until Recordset.Close() releases it.
+            if (session.Core.TryAcquireExternalTableOpenLock(
+                table.FirstPage,
+                LockWaitPolicy.Default,
+                readOnly: false,
+                isTableType: false,
+                out bool downgradedReadOnly,
+                out _,
+                out _,
+                out _))
+            {
+                _externalTableLockPage = table.FirstPage;
+                _externalTableLockIntent = !downgradedReadOnly;
+            }
+        }
         if (editContext is not null)
         {
             _frame = new EditFrame(editContext, _cursor, session.Transactions, updatable: true)
@@ -2042,6 +2063,12 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         _membership.Peers.Remove(this);
         OnPeerRowRemovedAt = null;
         ReleaseExternalEditLock(transferToTransaction: false);
+        if (_externalTableLockPage > 0)
+        {
+            _session.Core.ReleaseExternalTableOpenLock(_externalTableLockPage, releaseRead: true, releaseIntent: _externalTableLockIntent);
+            _externalTableLockPage = 0;
+            _externalTableLockIntent = false;
+        }
         ClearAppendChunkState();
         DisposeOriginalSnapshot();
         DisposeFetchedRow();

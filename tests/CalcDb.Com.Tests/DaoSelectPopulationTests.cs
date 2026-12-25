@@ -251,13 +251,18 @@ public sealed unsafe class DaoSelectPopulationTests : IDisposable
         Ok(Method(mdbDyn, "Requery"));
         Ok(Method(mdbDyn, "Close"));
 
-        // ForwardOnly RecordCount is unrecorded; writable ACCDB depth-0 ORDER BY ForwardOnly Requery is recorded
-        // (evidence/r-fix-cat-txn/txn-view-readers-late e1bba430ef.a1 calls b:109, b:233), while MDB ForwardOnly Requery stays refused.
+        // ACCDB single-table ORDER BY ForwardOnly RecordCount is recorded
+        // (evidence/r-q104-ready-gate/dao-recordcount-fetchfailure-and-fieldtype-edges-accdb-mdb db321fee93.a1 calls 118-122);
+        // unordered ACCDB ForwardOnly RecordCount and MDB ForwardOnly RecordCount/Requery stay refused by name.
         SelectRecordsetObject fwd = OpenSelect(accdb, "SELECT ID, V FROM R ORDER BY ID", 8);
-        AssertNotModelled(Get(fwd, "RecordCount"), "NotModelled.QueryRecordCount.ForwardOnly");
+        Assert.Equal(1, IntValue(Ok(Get(fwd, "RecordCount"))));
         Ok(Method(fwd, "Requery"));
         Ok(Method(fwd, "Close"));
+        SelectRecordsetObject fwdUnordered = OpenSelect(accdb, "SELECT ID, V FROM R", 8);
+        AssertNotModelled(Get(fwdUnordered, "RecordCount"), "NotModelled.QueryRecordCount.ForwardOnly");
+        Ok(Method(fwdUnordered, "Close"));
         SelectRecordsetObject mdbFwd = OpenSelect(mdb, "SELECT ID, V FROM R ORDER BY ID", 8);
+        AssertNotModelled(Get(mdbFwd, "RecordCount"), "NotModelled.QueryRecordCount.Mdb");
         AssertNotModelled(Method(mdbFwd, "Requery"), "NotModelled.QueryRecordsetRequery");
         Ok(Method(mdbFwd, "Close"));
 

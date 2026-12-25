@@ -2256,6 +2256,8 @@ internal sealed unsafe class RecordsetObject : AdoObject
 
     internal int CacheSizeValue => _cacheSize;
 
+    internal bool HasBookmarks => _hasBookmarks;
+
     internal bool IsDirectSqlSelectSource =>
         !_openedFromSavedQuery
         && _selectShape == AdoSelectShape.PlainSingleTable
@@ -8636,6 +8638,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         refusal = null;
         recordPrepareErrorOnFields = false;
         failedOpenColumns = null;
+        session.RefreshIfExternalOsWrite();
         session.Core.RefreshConflictInvalidatedPages();
 
         if (cmdType == AdoSqlText.AdCmdTableDirect)

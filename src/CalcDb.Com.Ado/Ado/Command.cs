@@ -483,9 +483,15 @@ internal sealed unsafe class CommandObject : AdoObject
                 // r-ado-1b/cmd-execute-args #96: invalid Options=12345 on Command.Execute fails 0x800A0BB9 (ADODB.Command).
                 return Fail(AdoErrors.ArgumentsWrongType);
             }
-            if (!AdoSqlText.TryDecodeOptions(parsedOpt, "Command.Execute", allowNoRecords: true, out optCmdType, out _, out isAsyncExecute, out _, out Failure? optRefusal))
+            if (!AdoSqlText.TryDecodeOptions(parsedOpt, "Command.Execute", allowNoRecords: true, out optCmdType, out bool optNoRecords, out isAsyncExecute, out _, out Failure? optRefusal))
             {
                 return CallResult.Fail(optRefusal!);
+            }
+            if (optCmdType == AdoSqlText.AdCmdTable && optNoRecords)
+            {
+                // evidence/r-q104-ready-gate/ado-odbc-fetch-batches-and-cursor-edges-accdb (9a5522abcf.a1 call 173):
+                // Command.Execute(Missing, Missing, adCmdTable | adExecuteNoRecords = 130) fails 0x800A0BB9 from ADODB.Command.
+                return Fail(AdoErrors.ArgumentsWrongType);
             }
         }
 

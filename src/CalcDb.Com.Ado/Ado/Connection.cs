@@ -683,6 +683,16 @@ internal sealed class AdoOpenSession : ISqlSessionHost
             : null;
 
     /// <summary>
+    /// Refresh clean cached pages modified by an external OS process (e.g., cross-process DAO DDL) and reload the
+    /// catalog snapshot (<c>evidence/r-q104-ready-gate/lock-xproc-compact-and-ddl-under-ado-accdb-mdb</c>
+    /// <c>41c3afcc2c.a1</c> calls a:27-35, a:47-55, a:150-158, a:170-178).
+    /// </summary>
+    public string? RefreshIfExternalOsWrite() =>
+        _shared.Core.RefreshIfExternalOsWrite()
+            ? _shared.Core.ReloadCatalogFromCache(_shared.IsTableHeldByAnyOpenRecordset, onCatalogReloaded: _shared.InvalidateAllSql)
+            : null;
+
+    /// <summary>
     /// Refresh clean cached pages modified on disk by another session when depth-0 <c>Jet OLEDB:Page Timeout</c>
     /// (5000 ms) has elapsed (<c>evidence/r-q-ado-misc/cursor-external-visibility</c> <c>2f25fa0c3d.a1</c> calls 68-104, 128-164;
     /// stays stale within the window per <c>evidence/r-oledb-odbc/update-others-visible</c> <c>dd3de677e8.a1</c>).
@@ -734,6 +744,8 @@ internal sealed class AdoOpenSession : ISqlSessionHost
 
     public void TrackTxnExternalRowLock(ulong page, int rowSlot) => TrackTxnExternalLock(page, rowSlot);
 
+    public void TrackTxnExternalTableExclusiveLock(ulong tableDefPage) => TrackTxnExternalLock(tableDefPage, rowSlot: -2);
+
     private void TrackTxnExternalLock(ulong page, int rowSlot)
     {
         if (Transactions.Depth == 0)
@@ -755,6 +767,10 @@ internal sealed class AdoOpenSession : ISqlSessionHost
         if (rowSlot >= 0)
         {
             _shared.Core.ReleaseExternalRowLock(page, rowSlot);
+        }
+        else if (rowSlot == -2)
+        {
+            _shared.Core.ReleaseExternalTableExclusiveLock(page);
         }
         else
         {
@@ -1121,8 +1137,8 @@ internal sealed unsafe class ConnectionObject : AdoObject
         return ErrorPublication.ToExcepInfo(f, info);
     }
 
-    /// <summary>Mode values accepted on a closed Connection in the records (prop-modes, error-open-failures, r-q41-create-session-counter/excl-open-ado-*); 99 is refused 0x800A0C93.</summary>
-    private static readonly int[] AskedModes = [1, 2, 3, 5, 11, 12, 15, 19];
+    /// <summary>Mode values accepted on a closed Connection in the records (prop-modes, error-open-failures, r-q41-create-session-counter/excl-open-ado-*, evidence/r-q104-ready-gate/lock-xproc-compact-and-ddl-under-ado-accdb-mdb 41c3afcc2c.a1 calls b:61, b:188); 99 is refused 0x800A0C93.</summary>
+    private static readonly int[] AskedModes = [1, 2, 3, 5, 11, 12, 15, 16, 19];
 
     private static readonly OperationTable Operations = new OperationTable(Decl)
         .Get("State", (self, args) => ((ConnectionObject)self).GetState())
@@ -2274,6 +2290,9 @@ internal sealed unsafe class ConnectionObject : AdoObject
         {
             return NotImplemented("Connection.Open with a ConnectionString that is not text");
         }
+        bool hasExplicitEmptyOpenArg = args[0] != 0
+            && !TypedCall.IsMissing(Args.Cell(args[0]))
+            && rawOpenText is { Length: 0 };
         string? openText = string.IsNullOrEmpty(rawOpenText) ? null : rawOpenText;
         bool hasUserArg = args[1] != 0 && !TypedCall.IsMissing(Args.Cell(args[1]));
         bool hasPasswordArg = args[2] != 0 && !TypedCall.IsMissing(Args.Cell(args[2]));
@@ -2284,6 +2303,10 @@ internal sealed unsafe class ConnectionObject : AdoObject
             if (TryFailMsdasqlBarePathOpen(openText, args[1], args[2], hasOptionsArg, args[3], effective) is { } msdasqlBarePath)
             {
                 return msdasqlBarePath;
+            }
+            if (TryFailRecordedNonAceOpen(openText, hasExplicitEmptyOpenArg, args[1], args[2], hasOptionsArg, args[3], effective) is { } recordedNonAce)
+            {
+                return recordedNonAce;
             }
             return CallResult.Fail(effective.Refusal("Connection.Open"));
         }
@@ -2491,6 +2514,343 @@ internal sealed unsafe class ConnectionObject : AdoObject
             "IM010",
             0));
         return CallResult.Fail(OdbcOpenFailure(HResultFail, DsnTooLongDescription));
+    }
+
+    /// <summary>
+    /// Recorded path-free / invalid non-ACE <c>Connection.Open</c> error matrix
+    /// (<c>evidence/r-q104-ready-gate/ado-odbc-fetch-batches-and-cursor-edges-accdb</c> <c>9a5522abcf.a1</c>
+    /// calls 184-255; <c>evidence/r-oledb-odbc/odbc-path-free-connections</c> <c>5e580a45cb.a1</c> calls 3-204):
+    /// <list type="bullet">
+    /// <item>MSDASQL + Access ODBC driver without <c>Dbq=</c> (<c>e1</c>/<c>o1</c>): <c>0x80040E4E</c> (<c>Errors.Count = 1</c>).</item>
+    /// <item>MSDASQL + Access ODBC driver + missing-directory <c>Dbq=</c> (<c>e2</c>/<c>o2</c>/<c>o6</c>/<c>o7</c>): <c>0x80004005</c> (<c>Errors.Count = 2</c>: <c>S1009/-1023</c> + <c>IM006/0</c>).</item>
+    /// <item>MSDASQL + missing/legacy ODBC driver or absent <c>DSN=</c> (<c>o3</c>/<c>o4</c>/<c>o5</c>), or explicit empty <c>Open("")</c> (<c>e5</c>): <c>0x80004005</c> (<c>Errors.Count = 1</c>: <c>IM002/0</c>).</item>
+    /// <item>Unregistered provider ProgID (<c>e4</c>): <c>0x800A0E7A</c> (<c>ADODB.Connection</c>, <c>Errors.Count = 0</c>).</item>
+    /// </list>
+    /// Omitted <c>Open()</c>, <c>MSDASQL;Data Source=...</c>, known installed non-ACE providers, non-default
+    /// <c>Mode</c>/<c>CursorLocation</c>/<c>Options</c>, credentials, pinned connections, and active event sinks stay
+    /// refused as <c>NotModelled.AdoProvider</c>.
+    /// </summary>
+    private CallResult? TryFailRecordedNonAceOpen(
+        string? openText,
+        bool hasExplicitEmptyOpenArg,
+        nint userArg,
+        nint passwordArg,
+        bool hasOptionsArg,
+        nint optionsArg,
+        EffectiveProvider effective)
+    {
+        const string AccessOdbcDriver = "{Microsoft Access Driver (*.mdb, *.accdb)}";
+        const string OperationCanceledDescription = "Operation was canceled.";
+        const string InvalidOdbcPathDescription = "[Microsoft][ODBC Microsoft Access Driver] '(unknown)' is not a valid path. Make sure that the path name is spelled correctly and that you are connected to the server on which the file resides.";
+        const string DriverSetConnectAttrFailedDescription = "[Microsoft][ODBC Driver Manager] Driver's SQLSetConnectAttr failed";
+        const string DataSourceNotFoundDescription = "[Microsoft][ODBC Driver Manager] Data source name not found and no default driver specified";
+
+        if (_pinned is not null
+            || _providerProperty is not null
+            || _mode != 0
+            || _cursorLocation != 2
+            || _events.HasSinks
+            || openText is not null)
+        {
+            return null;
+        }
+        if (hasOptionsArg)
+        {
+            NativeVariant optDeref = ByRefValues.Dereference(Args.Cell(optionsArg));
+            if ((VarType)optDeref.Vt is not (VarType.I4 or VarType.I2)
+                || AdoArgs.Int32(optionsArg) is not int parsedOpt
+                || parsedOpt != -1)
+            {
+                return null;
+            }
+        }
+        static bool TryReadEmptyOptionalBstr(nint arg)
+        {
+            if (arg == 0 || TypedCall.IsMissing(Args.Cell(arg)))
+            {
+                return true;
+            }
+            if (Args.TypeOf(arg) == VarType.Bstr && Args.Cell(arg)->Pointer == 0)
+            {
+                return true;
+            }
+            return Args.Text(arg) is { Length: 0 };
+        }
+        if (!TryReadEmptyOptionalBstr(userArg) || !TryReadEmptyOptionalBstr(passwordArg))
+        {
+            return null;
+        }
+
+        // e5 (9a5522abcf.a1 calls 245-254): explicit Open("") with default MSDASQL and empty ConnectionString.
+        // SQLState and NativeError were not observed on ADODB.Error in 9a5522abcf.a1 and refuse as NotModelled.AdoErrorDetail.
+        if (hasExplicitEmptyOpenArg
+            && string.IsNullOrEmpty(_connectionString)
+            && string.Equals(effective.Name, EffectiveProvider.Default, StringComparison.Ordinal))
+        {
+            ErrorsCollection.Replace(new AdoErrorEntry(
+                HResultFail,
+                OdbcProviderSource,
+                DataSourceNotFoundDescription,
+                "",
+                0,
+                null,
+                null));
+            return CallResult.Fail(OdbcOpenFailure(HResultFail, DataSourceNotFoundDescription));
+        }
+
+        if (string.IsNullOrEmpty(_connectionString))
+        {
+            return null;
+        }
+
+        ConnectionText parsed = ConnectionText.Parse(_connectionString);
+        bool hasExplicitMsdasqlProvider = false;
+        bool hasExplicitProviderKey = false;
+        string? driver = null;
+        string? dbq = null;
+        string? dsn = null;
+        string? extendedProperties = null;
+        foreach (ConnectionKey key in parsed.Keys)
+        {
+            if (!key.HasEquals)
+            {
+                continue;
+            }
+            if (string.Equals(key.Key, "Provider", StringComparison.OrdinalIgnoreCase))
+            {
+                hasExplicitProviderKey = true;
+                if (string.Equals(key.Value, EffectiveProvider.Default, StringComparison.Ordinal))
+                {
+                    hasExplicitMsdasqlProvider = true;
+                }
+            }
+            else if (string.Equals(key.Key, "Driver", StringComparison.OrdinalIgnoreCase))
+            {
+                driver = key.Value;
+            }
+            else if (string.Equals(key.Key, "Dbq", StringComparison.OrdinalIgnoreCase))
+            {
+                dbq = key.Value;
+            }
+            else if (string.Equals(key.Key, "DSN", StringComparison.OrdinalIgnoreCase))
+            {
+                dsn = key.Value;
+            }
+            else if (string.Equals(key.Key, "Extended Properties", StringComparison.OrdinalIgnoreCase))
+            {
+                extendedProperties = key.Value;
+            }
+        }
+        if (!string.IsNullOrEmpty(extendedProperties))
+        {
+            ConnectionText inner = ConnectionText.Parse(extendedProperties);
+            foreach (ConnectionKey key in inner.Keys)
+            {
+                if (!key.HasEquals)
+                {
+                    continue;
+                }
+                if (driver is null && string.Equals(key.Key, "Driver", StringComparison.OrdinalIgnoreCase))
+                {
+                    driver = key.Value;
+                }
+                else if (dbq is null && string.Equals(key.Key, "Dbq", StringComparison.OrdinalIgnoreCase))
+                {
+                    dbq = key.Value;
+                }
+            }
+        }
+
+        // e4 (9a5522abcf.a1 calls 237-243): unregistered COM ProgID -> 0x800A0E7A (ADODB.Connection, helpContext 1240655).
+        // Real installed non-ACE OLE DB providers resolve via CLSIDFromProgID and stay refused as NotModelled.AdoProvider.
+        if (!string.Equals(effective.Name, EffectiveProvider.Default, StringComparison.Ordinal))
+        {
+            if (hasExplicitProviderKey && !IsComProgIdRegistered(effective.Name))
+            {
+                return Fail(AdoErrors.ProviderNotFound);
+            }
+            return null;
+        }
+
+        // e1 / o1 (9a5522abcf.a1 calls 184-198, 5e580a45cb.a1 calls 3-29):
+        // Provider=MSDASQL + Access ODBC driver without Dbq -> 0x80040E4E (Errors.Count = 1).
+        if (hasExplicitMsdasqlProvider
+            && string.Equals(driver, AccessOdbcDriver, StringComparison.OrdinalIgnoreCase)
+            && string.IsNullOrEmpty(dbq)
+            && string.IsNullOrEmpty(dsn))
+        {
+            ErrorsCollection.Replace(new AdoErrorEntry(
+                HResultOperationCanceled,
+                OdbcProviderSource,
+                OperationCanceledDescription,
+                "",
+                0,
+                "",
+                0));
+            return CallResult.Fail(OdbcOpenFailure(HResultOperationCanceled, OperationCanceledDescription));
+        }
+
+        // e2 / o2 / o6 / o7 (9a5522abcf.a1 calls 200-220, 5e580a45cb.a1 calls 32-58, 148-204):
+        // Access ODBC driver with Dbq in a non-existent directory -> 0x80004005 (Errors.Count = 2: S1009/-1023 + IM006/0).
+        if (string.Equals(driver, AccessOdbcDriver, StringComparison.OrdinalIgnoreCase)
+            && !string.IsNullOrEmpty(dbq)
+            && IsMissingDirectoryPath(dbq))
+        {
+            ErrorsCollection.Replace([
+                new AdoErrorEntry(HResultFail, OdbcProviderSource, InvalidOdbcPathDescription, "", 0, "S1009", -1023),
+                new AdoErrorEntry(HResultFail, OdbcProviderSource, DriverSetConnectAttrFailedDescription, "", 0, "IM006", 0),
+            ]);
+            return CallResult.Fail(OdbcOpenFailure(HResultFail, InvalidOdbcPathDescription));
+        }
+
+        // o3 / o4 / o5 (5e580a45cb.a1 calls 61-146):
+        // explicit Provider=MSDASQL with an unregistered ODBC driver or unregistered DSN -> 0x80004005 (Errors.Count = 1;
+        // SQLState/NativeError were not observed on ADODB.Error and refuse as NotModelled.AdoErrorDetail).
+        // Registered non-Access drivers and configured DSNs stay refused as NotModelled.AdoProvider.
+        if (hasExplicitMsdasqlProvider
+            && ((!string.IsNullOrEmpty(driver)
+                    && !string.Equals(driver, AccessOdbcDriver, StringComparison.OrdinalIgnoreCase)
+                    && !IsOdbcDriverRegistered(driver))
+                || (!string.IsNullOrEmpty(dsn)
+                    && string.IsNullOrEmpty(driver)
+                    && string.IsNullOrEmpty(dbq)
+                    && !IsOdbcDsnRegistered(dsn))))
+        {
+            ErrorsCollection.Replace(new AdoErrorEntry(
+                HResultFail,
+                OdbcProviderSource,
+                DataSourceNotFoundDescription,
+                "",
+                0,
+                null,
+                null));
+            return CallResult.Fail(OdbcOpenFailure(HResultFail, DataSourceNotFoundDescription));
+        }
+
+        return null;
+    }
+
+    private static bool IsMissingDirectoryPath(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+            {
+                return false;
+            }
+            string? dir = Path.GetDirectoryName(Path.GetFullPath(path));
+            return !string.IsNullOrEmpty(dir) && !Directory.Exists(dir);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return false;
+        }
+    }
+
+    private static bool IsComProgIdRegistered(string progId)
+    {
+        if (string.IsNullOrWhiteSpace(progId))
+        {
+            return false;
+        }
+        return ProviderProbeNative.CLSIDFromProgID(progId, out _) == 0;
+    }
+
+    private static bool IsOdbcDriverRegistered(string driverValue)
+    {
+        string name = driverValue.Trim();
+        if (name.Length >= 2 && name[0] == '{' && name[^1] == '}')
+        {
+            name = name[1..^1];
+        }
+        if (name.Length == 0)
+        {
+            return false;
+        }
+        const string DriversKey = @"SOFTWARE\ODBC\ODBCINST.INI\ODBC Drivers";
+        using Microsoft.Win32.RegistryKey? lm = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(DriversKey, writable: false);
+        if (lm?.GetValue(name) is not null)
+        {
+            return true;
+        }
+        using Microsoft.Win32.RegistryKey? cu = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(DriversKey, writable: false);
+        return cu?.GetValue(name) is not null;
+    }
+
+    private static bool IsOdbcDsnRegistered(string dsnName)
+    {
+        string name = dsnName.Trim();
+        if (name.Length == 0)
+        {
+            return false;
+        }
+        const string DsnKey = @"SOFTWARE\ODBC\ODBC.INI\ODBC Data Sources";
+        using Microsoft.Win32.RegistryKey? cu = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(DsnKey, writable: false);
+        if (cu?.GetValue(name) is not null)
+        {
+            return true;
+        }
+        using Microsoft.Win32.RegistryKey? lm = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(DsnKey, writable: false);
+        return lm?.GetValue(name) is not null;
+    }
+
+    private static IEnumerable<string> ExtractDdlTargetTables(DdlStatement? statement)
+    {
+        switch (statement)
+        {
+            case CreateTableStatement create:
+                foreach (DdlColumnDef col in create.Columns)
+                {
+                    foreach (DdlColumnConstraint cc in col.Constraints)
+                    {
+                        if (cc.Kind == DdlConstraintKind.ForeignKey && cc.RefTable is { } refTable)
+                        {
+                            yield return refTable;
+                        }
+                    }
+                }
+                foreach (DdlTableConstraint tc in create.TableConstraints)
+                {
+                    if (tc.Kind == DdlConstraintKind.ForeignKey && tc.RefTable is { } refTable)
+                    {
+                        yield return refTable;
+                    }
+                }
+                break;
+            case DropTableStatement drop:
+                foreach (string table in drop.TableNames)
+                {
+                    yield return table;
+                }
+                break;
+            case CreateIndexStatement index:
+                yield return index.TableName;
+                break;
+            case DropIndexStatement index:
+                yield return index.TableName;
+                break;
+            case AlterTableStatement alter:
+                yield return alter.TableName;
+                switch (alter.Action)
+                {
+                    case AddConstraintAlterAction { Constraint: { Kind: DdlConstraintKind.ForeignKey, RefTable: { } refTable } }:
+                        yield return refTable;
+                        break;
+                    case AddColumnsAlterAction addCols:
+                        foreach (DdlColumnDef col in addCols.Columns)
+                        {
+                            foreach (DdlColumnConstraint cc in col.Constraints)
+                            {
+                                if (cc.Kind == DdlConstraintKind.ForeignKey && cc.RefTable is { } colRefTable)
+                                {
+                                    yield return colRefTable;
+                                }
+                            }
+                        }
+                        break;
+                }
+                break;
+        }
     }
 
     private CallResult OpenAceCore(string? openText, string? userArg, string? passwordArg, int options, EffectiveProvider effective)
@@ -3142,11 +3502,13 @@ internal sealed unsafe class ConnectionObject : AdoObject
                 }
                 else
                 {
-                    if (effectiveMode != 1 && effectiveMode != 3 && effectiveMode != 12 && !(effectiveMode == 16 && defaultMode))
+                    // evidence/r-q104-ready-gate/lock-xproc-compact-and-ddl-under-ado-accdb-mdb (41c3afcc2c.a1 calls b:188-190):
+                    // explicit Mode=16 (adModeShareDenyNone) on Jet 4 MDB opens cleanly alongside Mode=1, Mode=3, Mode=12, and default Mode=16.
+                    if (effectiveMode != 1 && effectiveMode != 3 && effectiveMode != 12 && effectiveMode != 16)
                     {
                         AdoFilePool.CancelAcquire(shared);
                         DisposeValues(initValues);
-                        return new AsyncOpenOutcome { Kind = AsyncOpenOutcomeKind.Refusal, Refusal = Failure.NotImplemented($"Connection.Open of an MDB with Mode={effectiveMode} and explicitLocking={lockingModeExplicit} (only Mode=1, Mode=3, Mode=12, and default Mode=16 without explicit Database Locking Mode are recorded)") };
+                        return new AsyncOpenOutcome { Kind = AsyncOpenOutcomeKind.Refusal, Refusal = Failure.NotImplemented($"Connection.Open of an MDB with Mode={effectiveMode} and explicitLocking={lockingModeExplicit} (only Mode=1, Mode=3, Mode=12, and Mode=16 without explicit Database Locking Mode are recorded)") };
                     }
                     lockingMode = effectiveMode == 1 ? 0 : null;
                 }
@@ -3628,6 +3990,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
             return Fail(AdoErrors.OperationNotSupported);
         }
 
+        _session.RefreshIfExternalOsWrite();
         _session.Core.RefreshConflictInvalidatedPages();
         MemoryRowSource? rows = AdoSchema.TryBuild(_session, schemaId.Value, out Failure? refusal);
         if (rows is null)
@@ -4589,13 +4952,18 @@ internal sealed unsafe class ConnectionObject : AdoObject
             }
         }
 
-        if (!DdlParser.IsDdlLeadingKeyword(effectiveSql))
+        bool isDdlStatement = DdlParser.IsDdlLeadingKeyword(effectiveSql);
+        DdlStatement? ddlParsed = null;
+        List<ulong>? externalDdlPages = null;
+        if (!isDdlStatement)
         {
             session.Core.RefreshTableBeforeWrite(parsed?.TargetName);
         }
         else
         {
-            bool isMissingDropTable = DdlParser.Parse(effectiveSql, out _) is DropTableStatement { TableNames.Count: 1 } drop
+            session.RefreshIfExternalOsWrite();
+            ddlParsed = DdlParser.Parse(effectiveSql, out _, allowAdoCheck: true);
+            bool isMissingDropTable = ddlParsed is DropTableStatement { TableNames.Count: 1 } drop
                 && session.Sql.Table(drop.TableNames[0]) is null;
             if (!isMissingDropTable && session.Core.HasPendingExternalCatalogWrites())
             {
@@ -4613,54 +4981,183 @@ internal sealed unsafe class ConnectionObject : AdoObject
                         "DDL on an ADO Connection whose catalog pages were modified by another in-process session is not recorded"));
                 }
             }
+            if (!session.ReadOnly && !session.Core.Exclusive && session.Core.HasExternalLockFile)
+            {
+                HashSet<ulong>? lockedTableDefs = null;
+                foreach (string targetTable in ExtractDdlTargetTables(ddlParsed))
+                {
+                    if (session.IsTableInUse(targetTable))
+                    {
+                        continue;
+                    }
+                    CatalogEntry? targetEntry = session.Catalog.LocalTables(session.Format)
+                        .FirstOrDefault(e => string.Equals(e.Name, targetTable, StringComparison.OrdinalIgnoreCase));
+                    if (targetEntry is null || targetEntry.Id <= 0)
+                    {
+                        continue;
+                    }
+                    ulong tableDefPage = (ulong)(uint)targetEntry.Id;
+                    if (!(lockedTableDefs ??= []).Add(tableDefPage))
+                    {
+                        continue;
+                    }
+                    if (!session.Core.TryAcquireExternalTableExclusiveLock(tableDefPage, LockWaitPolicy.Default, out bool acquiredDdlLock, out string ddlHolderUser, out _))
+                    {
+                        if (externalDdlPages is not null)
+                        {
+                            for (int gi = externalDdlPages.Count - 1; gi >= 0; gi--)
+                            {
+                                session.Core.ReleaseExternalTableExclusiveLock(externalDdlPages[gi]);
+                            }
+                        }
+                        if (!string.Equals(ddlHolderUser, "Admin", StringComparison.Ordinal))
+                        {
+                            return CallResult.Fail(Failure.NotModelled(
+                                "NotModelled.AdoDdlExternalDaoHolder",
+                                $"ADO DDL on table '{targetEntry.Name}' held externally by non-ADO user '{ddlHolderUser}' is not recorded"));
+                        }
+                        // evidence/r-q104-ready-gate/lock-xproc-compact-and-ddl-under-ado-accdb-mdb (41c3afcc2c.a1 calls a:82-90, a:205-213):
+                        // cross-process ADO Connection.Execute ALTER TABLE ADD COLUMN against a peer ADO-held table fails 3211
+                        // (0x80040E14, SQLState "3211", NativeError -534316312, HelpContext 5003009).
+                        SqlFailure lockConflict = SqlFailure.Ace(SqlPhase.Bind, 3211, SqlMessages.TableInUse(targetEntry.Name));
+                        MappedProviderError? mappedConflict = TryMapActionFailure(
+                            session,
+                            effectiveSql,
+                            editContext,
+                            lockConflict,
+                            allowAdoConnectionExecute,
+                            out Failure? unmodelledConflict,
+                            parsedShape: null);
+                        if (mappedConflict is { } conflictErr)
+                        {
+                            SetProviderError(conflictErr.ErrorEntry);
+                            EmitFailedExecuteComplete(noRecords, explicitCommand);
+                            return CallResult.Fail(conflictErr.ComFailure);
+                        }
+                        return CallResult.Fail(unmodelledConflict!);
+                    }
+                    if (acquiredDdlLock)
+                    {
+                        (externalDdlPages ??= []).Add(tableDefPage);
+                    }
+                    session.Core.RefreshTableBeforeWrite(targetEntry.Name);
+                }
+            }
             session.Core.RefreshBeforeWrite(allPages: false);
         }
 
         ActionShape? parsedShape = parsed is null ? null : new ActionShape(parsed.Kind, IsSingleRowPrimaryKeyEqualityWhere(editContext, parsed.Where), parsed.UpdateFrom is not null);
         MappedProviderError? TryMapFailure(SqlFailure failure, out Failure? unmodelled) =>
             TryMapActionFailure(session, effectiveSql, editContext, failure, allowAdoConnectionExecute, out unmodelled, parsedShape);
-        bool canRetryLock = !DdlParser.IsDdlLeadingKeyword(effectiveSql);
+        bool canRetryLock = !isDdlStatement;
         ActionOutcome outcome = default;
         const double SyncLockWaitMs = 2150.0;
         long waitStart = System.Diagnostics.Stopwatch.GetTimestamp();
         session.Sql.ClearLastLinkedError();
-        if (!allowAdoConnectionExecute && (commandParameters is not null || !ReferenceEquals(effectiveSql, sql)))
+        try
         {
-            using BoundAction? plan = BoundAction.Prepare(effectiveSql, session.Sql, out SqlFailure? prepFail);
-            if (plan is null)
+            if (!allowAdoConnectionExecute && (commandParameters is not null || !ReferenceEquals(effectiveSql, sql)))
             {
-                outcome = ActionOutcome.Fail(prepFail!);
+                using BoundAction? plan = BoundAction.Prepare(effectiveSql, session.Sql, out SqlFailure? prepFail);
+                if (plan is null)
+                {
+                    outcome = ActionOutcome.Fail(prepFail!);
+                }
+                else
+                {
+                    NativeVariant?[]? boundParams = AdoCommandParameters.BindPositional(
+                        session,
+                        plan.Parameters,
+                        commandParameters,
+                        isSavedQuery: false,
+                        out MappedProviderError? bindErr,
+                        out Failure? bindRefusal);
+                    if (bindErr is { } be)
+                    {
+                        SetProviderError(be.ErrorEntry);
+                        EmitFailedExecuteComplete(noRecords, explicitCommand);
+                        return CallResult.Fail(be.ComFailure);
+                    }
+                    if (bindRefusal is { } br)
+                    {
+                        return CallResult.Fail(br);
+                    }
+                    try
+                    {
+                        while (true)
+                        {
+                            session.Sql.ClearLastLinkedError();
+                            List<ulong>? acquiredExternalPages = null;
+                            if (canRetryLock
+                                && !TryPrepareAdoUpdateLocks(
+                                    session,
+                                    plan,
+                                    boundParams,
+                                    RemainingExternalLockWait(waitStart, SyncLockWaitMs),
+                                    noRecords,
+                                    explicitCommand,
+                                    out acquiredExternalPages,
+                                    out CallResult? externalLockFailure))
+                            {
+                                return externalLockFailure!.Value;
+                            }
+                            outcome = default;
+                            bool executed = false;
+                            try
+                            {
+                                outcome = ActionExecutor.Execute(
+                                    plan,
+                                    session.Sql,
+                                    128,
+                                    boundParams,
+                                    ActionErrorSource.AdoCommand,
+                                    acceptsFailure: f => TryMapFailure(f, out _) is not null);
+                                executed = true;
+                            }
+                            finally
+                            {
+                                SettleAdoUpdateExternalLocks(session, acquiredExternalPages, executed && outcome.Succeeded);
+                            }
+                            if (!canRetryLock
+                                || outcome.Succeeded
+                                || outcome.Failure is not { IsNotModelled: false, Number: 3188 or 3218 }
+                                || ElapsedMs(waitStart) >= SyncLockWaitMs)
+                            {
+                                break;
+                            }
+                            Thread.Sleep(40);
+                            session.Core.RefreshTableBeforeWrite(parsed?.TargetName);
+                        }
+                    }
+                    finally
+                    {
+                        AdoCommandParameters.Release(boundParams);
+                    }
+                }
             }
             else
             {
-                NativeVariant?[]? boundParams = AdoCommandParameters.BindPositional(
-                    session,
-                    plan.Parameters,
-                    commandParameters,
-                    isSavedQuery: false,
-                    out MappedProviderError? bindErr,
-                    out Failure? bindRefusal);
-                if (bindErr is { } be)
+                // ADO executes action statements atomically (like DAO dbFailOnError = 128).
+                // Pass ActionErrorSource.Ado for ad-hoc Connection.Execute and ActionErrorSource.AdoCommand for Command.Execute;
+                // never pass ActionErrorSource.Database from ADO.
+                // r-q67-ready-gate/ado-fields-meta-and-read-frozen-accdb (407ca4cf1d.a1 calls 159-189),
+                // evidence/r-q2-ado-misc/results-timeout-lock-wait (2e260b57a7.a1 calls 14-58):
+                // Connection.Execute / Command.Execute wait ~2.0-2.15s on row/page lock (3188/3218) regardless of CommandTimeout.
+                while (true)
                 {
-                    SetProviderError(be.ErrorEntry);
-                    EmitFailedExecuteComplete(noRecords, explicitCommand);
-                    return CallResult.Fail(be.ComFailure);
-                }
-                if (bindRefusal is { } br)
-                {
-                    return CallResult.Fail(br);
-                }
-                try
-                {
-                    while (true)
+                    session.Sql.ClearLastLinkedError();
+                    List<ulong>? acquiredExternalPages = null;
+                    if (canRetryLock
+                        && !session.ReadOnly
+                        && parsed is { Kind: ActionKind.Update }
+                        && session.Core.HasExternalLockFile)
                     {
-                        session.Sql.ClearLastLinkedError();
-                        List<ulong>? acquiredExternalPages = null;
-                        if (canRetryLock
+                        using BoundAction? updatePlan = BoundAction.Prepare(effectiveSql, session.Sql, out _);
+                        if (updatePlan is not null
                             && !TryPrepareAdoUpdateLocks(
                                 session,
-                                plan,
-                                boundParams,
+                                updatePlan,
+                                values: null,
                                 RemainingExternalLockWait(waitStart, SyncLockWaitMs),
                                 noRecords,
                                 explicitCommand,
@@ -4669,98 +5166,52 @@ internal sealed unsafe class ConnectionObject : AdoObject
                         {
                             return externalLockFailure!.Value;
                         }
-                        outcome = default;
-                        bool executed = false;
-                        try
-                        {
-                            outcome = ActionExecutor.Execute(
-                                plan,
-                                session.Sql,
-                                128,
-                                boundParams,
-                                ActionErrorSource.AdoCommand,
-                                acceptsFailure: f => TryMapFailure(f, out _) is not null);
-                            executed = true;
-                        }
-                        finally
-                        {
-                            SettleAdoUpdateExternalLocks(session, acquiredExternalPages, executed && outcome.Succeeded);
-                        }
-                        if (!canRetryLock
-                            || outcome.Succeeded
-                            || outcome.Failure is not { IsNotModelled: false, Number: 3188 or 3218 }
-                            || ElapsedMs(waitStart) >= SyncLockWaitMs)
-                        {
-                            break;
-                        }
-                        Thread.Sleep(40);
-                        session.Core.RefreshTableBeforeWrite(parsed?.TargetName);
                     }
-                }
-                finally
-                {
-                    AdoCommandParameters.Release(boundParams);
+                    outcome = default;
+                    bool executed = false;
+                    try
+                    {
+                        outcome = ActionExecutor.Execute(
+                            effectiveSql,
+                            session.Sql,
+                            128,
+                            null,
+                            allowAdoConnectionExecute ? ActionErrorSource.Ado : ActionErrorSource.AdoCommand,
+                            acceptsFailure: f => TryMapFailure(f, out _) is not null);
+                        executed = true;
+                    }
+                    finally
+                    {
+                        SettleAdoUpdateExternalLocks(session, acquiredExternalPages, executed && outcome.Succeeded);
+                    }
+                    if (!canRetryLock
+                        || outcome.Succeeded
+                        || outcome.Failure is not { IsNotModelled: false, Number: 3188 or 3218 }
+                        || ElapsedMs(waitStart) >= SyncLockWaitMs)
+                    {
+                        break;
+                    }
+                    Thread.Sleep(40);
+                    session.Core.RefreshTableBeforeWrite(parsed?.TargetName);
                 }
             }
-        }
-        else
-        {
-            // ADO executes action statements atomically (like DAO dbFailOnError = 128).
-            // Pass ActionErrorSource.Ado for ad-hoc Connection.Execute and ActionErrorSource.AdoCommand for Command.Execute;
-            // never pass ActionErrorSource.Database from ADO.
-            // r-q67-ready-gate/ado-fields-meta-and-read-frozen-accdb (407ca4cf1d.a1 calls 159-189),
-            // evidence/r-q2-ado-misc/results-timeout-lock-wait (2e260b57a7.a1 calls 14-58):
-            // Connection.Execute / Command.Execute wait ~2.0-2.15s on row/page lock (3188/3218) regardless of CommandTimeout.
-            while (true)
+            if (isDdlStatement && outcome.Succeeded && session.Transactions.Depth > 0 && externalDdlPages is { Count: > 0 })
             {
-                session.Sql.ClearLastLinkedError();
-                List<ulong>? acquiredExternalPages = null;
-                if (canRetryLock
-                    && !session.ReadOnly
-                    && parsed is { Kind: ActionKind.Update }
-                    && session.Core.HasExternalLockFile)
+                foreach (ulong lockedPage in externalDdlPages)
                 {
-                    using BoundAction? updatePlan = BoundAction.Prepare(effectiveSql, session.Sql, out _);
-                    if (updatePlan is not null
-                        && !TryPrepareAdoUpdateLocks(
-                            session,
-                            updatePlan,
-                            values: null,
-                            RemainingExternalLockWait(waitStart, SyncLockWaitMs),
-                            noRecords,
-                            explicitCommand,
-                            out acquiredExternalPages,
-                            out CallResult? externalLockFailure))
-                    {
-                        return externalLockFailure!.Value;
-                    }
+                    session.TrackTxnExternalTableExclusiveLock(lockedPage);
                 }
-                outcome = default;
-                bool executed = false;
-                try
+                externalDdlPages.Clear();
+            }
+        }
+        finally
+        {
+            if (externalDdlPages is not null)
+            {
+                for (int gi = externalDdlPages.Count - 1; gi >= 0; gi--)
                 {
-                    outcome = ActionExecutor.Execute(
-                        effectiveSql,
-                        session.Sql,
-                        128,
-                        null,
-                        allowAdoConnectionExecute ? ActionErrorSource.Ado : ActionErrorSource.AdoCommand,
-                        acceptsFailure: f => TryMapFailure(f, out _) is not null);
-                    executed = true;
+                    session.Core.ReleaseExternalTableExclusiveLock(externalDdlPages[gi]);
                 }
-                finally
-                {
-                    SettleAdoUpdateExternalLocks(session, acquiredExternalPages, executed && outcome.Succeeded);
-                }
-                if (!canRetryLock
-                    || outcome.Succeeded
-                    || outcome.Failure is not { IsNotModelled: false, Number: 3188 or 3218 }
-                    || ElapsedMs(waitStart) >= SyncLockWaitMs)
-                {
-                    break;
-                }
-                Thread.Sleep(40);
-                session.Core.RefreshTableBeforeWrite(parsed?.TargetName);
             }
         }
         if (outcome.Failure is { } sqlFailure)
@@ -5631,4 +6082,10 @@ internal static class AdoValues
         200 or 202 or 203 => VarType.Bstr, // adVarChar, adVarWChar, adLongVarWChar
         _ => null,
     };
+}
+
+internal static partial class ProviderProbeNative
+{
+    [System.Runtime.InteropServices.LibraryImport("ole32.dll", StringMarshalling = System.Runtime.InteropServices.StringMarshalling.Utf16)]
+    public static partial int CLSIDFromProgID(string lpszProgID, out Guid pclsid);
 }

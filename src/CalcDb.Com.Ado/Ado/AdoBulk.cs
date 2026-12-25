@@ -42,15 +42,21 @@ internal static unsafe class AdoBulk
             }
             if (r == 0)
             {
-                // evidence/r-oledb-odbc/fetch-batches (#27-33 ForwardOnly CacheSize=-1, #70-76 Keyset CacheSize=3):
-                // GetRows(0) is recorded only on ACCDB server read-only ForwardOnly (CacheSize=-1) and Keyset (CacheSize=3) cursors
-                // positioned on a live row; unrecorded cursors/states refuse by name.
+                // evidence/r-oledb-odbc/fetch-batches (#27-33 ForwardOnly CacheSize=-1, #70-76 Keyset CacheSize=3),
+                // evidence/r-q104-ready-gate/ado-odbc-fetch-batches-and-cursor-edges-accdb (9a5522abcf.a1 calls 42, 68, 103, 130):
+                // GetRows(0) on a live row fails 0x800A0C93 (NotAllowedInContext) across ACCDB server ForwardOnly
+                // (CacheSize 1 or -1), server Keyset (LockType 1 CacheSize 3 or LockType 3 CacheSize 1), and client
+                // Static/Batch (LockType 1 or 4, CacheSize 1); unrecorded cursors/states refuse by name.
                 bool recordedZero = !rs.IsMdb
-                    && !rs.IsClientCursor
                     && !rs.IsAtBofOrEof
-                    && rs.CurrentLockTypeValue == 1
-                    && ((rs.CurrentCursorTypeValue == 0 && rs.CacheSizeValue == -1)
-                        || (rs.CurrentCursorTypeValue == 1 && rs.CacheSizeValue == 3));
+                    && ((!rs.IsClientCursor
+                            && ((rs.CurrentCursorTypeValue == 0 && rs.CurrentLockTypeValue == 1 && rs.CacheSizeValue is 1 or -1)
+                                || (rs.CurrentCursorTypeValue == 1 && rs.CurrentLockTypeValue == 1 && rs.CacheSizeValue == 3)
+                                || (rs.CurrentCursorTypeValue == 1 && rs.CurrentLockTypeValue == 3 && rs.CacheSizeValue == 1)))
+                        || (rs.IsClientCursor
+                            && rs.CurrentCursorTypeValue == 3
+                            && rs.CurrentLockTypeValue is 1 or 4
+                            && rs.CacheSizeValue == 1));
                 if (!recordedZero)
                 {
                     return CallResult.Fail(Failure.NotModelled(
@@ -476,14 +482,43 @@ internal static unsafe class AdoBulk
             return true;
         }
 
-        // evidence/r-fix-wire-ado/ado-bulk-elements (#27) and evidence/r-str-ado-act/ado-bulk (#17): only omitted or adBookmarkFirst (1) is recorded.
-        if (AdoArgs.Int32((nint)(&startDeref)) is int bmEnum && bmEnum == 1)
+        // evidence/r-fix-wire-ado/ado-bulk-elements (#27), evidence/r-str-ado-act/ado-bulk (#17),
+        // evidence/r-q104-ready-gate/ado-odbc-fetch-batches-and-cursor-edges-accdb (9a5522abcf.a1 calls 79-81, 114-116):
+        // BookmarkEnum Start values: adBookmarkCurrent (0) at BOF/EOF -> 0x800A0BCD; adBookmarkFirst (1) -> row 0;
+        // adBookmarkLast (2) on bookmarkable non-empty ACCDB cursor -> last row; out-of-range integer -> 0x800A0BB9.
+        VarType startVt = (VarType)startDeref.Vt;
+        if (startVt is VarType.I2 or VarType.I4 && AdoArgs.Int32((nint)(&startDeref)) is int bmEnum)
         {
-            startIndex = 0;
-            return true;
+            if (bmEnum == 1)
+            {
+                startIndex = 0;
+                return true;
+            }
+            if (!rs.IsMdb && rs.HasBookmarks)
+            {
+                if (bmEnum == 0
+                    && rs.IsAtBofOrEof
+                    && rs.IsClientCursor
+                    && rs.CurrentCursorTypeValue == 3
+                    && rs.CurrentLockTypeValue == 1)
+                {
+                    failure = rs.FailNoCurrentRecord();
+                    return false;
+                }
+                if (bmEnum == 2 && rs.TryGetKnownViewCount(out int knownCount) && knownCount > 0)
+                {
+                    startIndex = knownCount - 1;
+                    return true;
+                }
+                if (bmEnum > 2)
+                {
+                    failure = rs.FailWrongType();
+                    return false;
+                }
+            }
         }
 
-        failure = CallResult.Fail(Failure.NotImplemented("Recordset.GetRows with Start other than omitted or adBookmarkFirst (1) (not recorded)"));
+        failure = CallResult.Fail(Failure.NotImplemented("Recordset.GetRows with Start other than recorded BookmarkEnum values (not recorded)"));
         return false;
     }
 
@@ -504,11 +539,23 @@ internal static unsafe class AdoBulk
             return true;
         }
 
-        // evidence/r-fix-wire-ado/ado-bulk-elements and evidence/r-str-ado-act/ado-bulk: only omitted or a single BSTR column name is recorded.
+        // evidence/r-fix-wire-ado/ado-bulk-elements, evidence/r-str-ado-act/ado-bulk,
+        // evidence/r-q104-ready-gate/ado-odbc-fetch-batches-and-cursor-edges-accdb (9a5522abcf.a1 calls 80, 115):
+        // omitted, a single BSTR column name, or a single in-range integer ordinal on ACCDB.
         VarType vt = (VarType)fieldsDeref.Vt;
+        if (!rs.IsMdb && vt is VarType.I2 or VarType.I4 && AdoArgs.Int32((nint)(&fieldsDeref)) is int fieldOrd)
+        {
+            if (fieldOrd >= 0 && fieldOrd < cols.Length)
+            {
+                ordinals = [fieldOrd];
+                return true;
+            }
+            failure = CallResult.Fail(Failure.NotImplemented($"Recordset.GetRows with out-of-range integer Fields ordinal {fieldOrd} (not recorded)"));
+            return false;
+        }
         if (vt != VarType.Bstr)
         {
-            failure = CallResult.Fail(Failure.NotImplemented($"Recordset.GetRows with Fields of VarType {vt} (only omitted or a single BSTR column name is recorded)"));
+            failure = CallResult.Fail(Failure.NotImplemented($"Recordset.GetRows with Fields of VarType {vt} (only omitted, single BSTR column name, or in-range ACCDB integer ordinal is recorded)"));
             return false;
         }
 

@@ -82,6 +82,9 @@ internal static class AdoErrors
     /// <summary>0x800A0E79 (mutating ConnectionString, Provider or Mode on an open Connection, or opening/mutating cursor properties on an open Recordset; r-ado-1b/rs-open-by-properties).</summary>
     public static readonly AdoError ObjectOpen = new(0x0E79, 1240654, "Operation is not allowed when the object is open.");
 
+    /// <summary>0x800A0E7A (Connection.Open with an unregistered/unknown Provider ProgID; evidence/r-q104-ready-gate/ado-odbc-fetch-batches-and-cursor-edges-accdb 9a5522abcf.a1 call 238).</summary>
+    public static readonly AdoError ProviderNotFound = new(0x0E7A, 1240655, "Provider cannot be found. It may not be properly installed.");
+
     /// <summary>0x800A0E7B (Recordset.Open passing both a Command Source and an ActiveConnection; r-ado-1b/rs-source-kinds #270).</summary>
     public static readonly AdoError BoundToCommand = new(0x0E7B, 1240656, "Cannot change the ActiveConnection property of a Recordset object which has a Command object as its source.");
 
@@ -213,6 +216,9 @@ internal abstract class AdoObject : DispatchObject
 
     /// <summary>DB_SEC_E_AUTH_FAILED / 0x80040E4D.</summary>
     public const int HResultAuthFailed = unchecked((int)0x80040E4D);
+
+    /// <summary>DB_E_CANCELED / 0x80040E4E (MSDASQL open with Access ODBC driver and no Dbq; evidence/r-q104-ready-gate/ado-odbc-fetch-batches-and-cursor-edges-accdb 9a5522abcf.a1 call 186, evidence/r-oledb-odbc/odbc-path-free-connections 5e580a45cb.a1 call 5).</summary>
+    public const int HResultOperationCanceled = unchecked((int)0x80040E4E);
 
     /// <summary>DB_E_DATAOVERFLOW / 0x80040E57 (Field too small 3163 on Execute; r-oledb-odbc/error-record-channels #193-203).</summary>
     public const int HResultDataOverflow = unchecked((int)0x80040E57);
