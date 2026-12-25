@@ -5,18 +5,6 @@ using Xunit.Abstractions;
 
 namespace CalcDb.Values.Tests.Scalar;
 
-/// <summary>A theory that needs the platform's own oleaut32 (Windows); elsewhere it is reported as skipped, never as passed.</summary>
-public sealed class WindowsTheoryAttribute : TheoryAttribute
-{
-    public WindowsTheoryAttribute()
-    {
-        if (!OperatingSystem.IsWindows())
-        {
-            Skip = "Needs the platform oleaut32 (Windows).";
-        }
-    }
-}
-
 /// <summary>
 /// W-02/shared-scalar-services acceptance against retained ACE answers (T-EXPR-09..22; R-EXPR-1 EXPR-RUNTIME): every
 /// question of <see cref="ExpressionCatalog"/> is put to the kernel and compared with the record's answer. A case matches,
@@ -26,7 +14,7 @@ public sealed unsafe class ScalarKernelTests(ITestOutputHelper output)
 {
     public static TheoryData<string> Records() => new(ExpressionCatalog.ByRecord.Keys);
 
-    [WindowsTheory]
+    [Theory]
     [MemberData(nameof(Records))]
     public void Kernel_answers_as_ACE_does(string record)
     {
@@ -56,7 +44,7 @@ public sealed unsafe class ScalarKernelTests(ITestOutputHelper output)
         Assert.True(differences.Count == 0, string.Join("\n", differences));
     }
 
-    [WindowsFact]
+    [Fact]
     public void The_harness_reports_a_wrong_tree_a_wrong_type_and_a_wrong_failure()
     {
         // A match must come from ACE's answer: the same records with deliberately wrong trees do not match.
@@ -83,7 +71,7 @@ public sealed unsafe class ScalarKernelTests(ITestOutputHelper output)
         return v;
     }
 
-    [WindowsFact]
+    [Fact]
     public void A_long_overflow_widens_only_between_literals_and_is_open_for_an_operators_result()
     {
         // b-integer-widening: 2147483647 + 1 is Double, CLng(2147483647) + CLng(1) fails 6; a computed operand is not decided.
@@ -97,7 +85,7 @@ public sealed unsafe class ScalarKernelTests(ITestOutputHelper output)
         Assert.Equal(NotModelledCase.LongOverflowOfExpression, computed.Failure.Case);
     }
 
-    [WindowsFact]
+    [Fact]
     public void Database_compare_uses_the_bound_sort_order_and_binary_compare_is_ordinal()
     {
         // The seam to W-04's sort order: a collation the binder supplies decides; without one the case is named.
@@ -158,7 +146,7 @@ public sealed unsafe class ScalarKernelTests(ITestOutputHelper output)
         Assert.False(ScalarDescriptor.TryBind(ScalarOperation.Round, 4, 3, OperandContract.Literal, OperandContract.Literal, out _, out _));
     }
 
-    [WindowsFact]
+    [Fact]
     public void Fixed_width_results_allocate_nothing()
     {
         // The Plan §3.2: scalar results cross inline; no closures or collections on the operator path.
@@ -231,7 +219,7 @@ public sealed unsafe class ScalarKernelTests(ITestOutputHelper output)
         Assert.False(ScalarLiterals.TryNegateInt32Min("2147483647", out _));
     }
 
-    [WindowsFact]
+    [Fact]
     public void Stored_decimal_arithmetic_matches_recorded_shapes_and_refuses_unrecorded_origins_or_types()
     {
         Assert.True(ScalarLiterals.TryNumber("3.1250", out NativeVariant decA));

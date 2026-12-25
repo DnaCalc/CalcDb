@@ -298,11 +298,6 @@ public sealed unsafe class Wave108ExpressionsSafetyTests
     [Fact]
     public void Byte_string_functions_preserve_odd_byte_BSTRs_from_StrConv_128()
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
         // evidence/r-q47-bigint-expr-edges/locale-strconv-lcid-matrix-accdb (#302, #324, #335):
         // StrConv('ABC', 128) yields a 3-byte odd-length BSTR; InStrB/LeftB/RightB/MidB read & slice all raw bytes.
         AssertInt32("InStrB(StrConv('XYZ', 128), StrConv('Q', 128))", 0);
@@ -334,11 +329,6 @@ public sealed unsafe class Wave108ExpressionsSafetyTests
     [Fact]
     public void Replace_width_fold_guard_holds_across_compare_1_and_2()
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
         // r-def-expr-sql/str-stored-case-trim-reverse call 50[19] (line 3407): fullwidth ASCII vs ASCII does not match.
         AssertText("Replace('\uFF21', 'a', 'X', 1, -1, 1)", "\uFF21");
         AssertText("Replace('\uFF21', 'a', 'X', 1, -1, 2)", "\uFF21");

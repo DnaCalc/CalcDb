@@ -205,15 +205,10 @@ public sealed class Wave76StorageFixesTests : IDisposable
         Conservation.Settled(cache);
     }
 
-    [Fact]
+    [WindowsOnlyFact]
     [SupportedOSPlatform("windows")]
     public async Task WindowsNativeRangeAdapter_Dispose_waits_for_in_flight_Release_incremented_under_latch()
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
         string dbPath = Path.Combine(_dir, "w76-adapter-barrier.accdb");
         File.WriteAllBytes(dbPath, new byte[PageSize * 2]);
         OpenResult open = WindowsFile.Open(dbPath, Admission.SharedReadWrite);

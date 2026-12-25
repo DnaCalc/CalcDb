@@ -81,7 +81,7 @@ public sealed unsafe class Wave76ValuesFixesTests
         _ = OwnedVariant.TakeArray(varObjPsa, VarType.Variant);
     }
 
-    [WindowsFact]
+    [Fact]
     public void OwnedVariant_ChangeType_sets_Empty_state_for_VT_EMPTY_target()
     {
         using OwnedVariant src = OwnedVariant.FromInt32(42);

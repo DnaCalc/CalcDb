@@ -66,14 +66,9 @@ public sealed class Wave125EvidencePoolIndexSafetyTests : IDisposable
     // 1. CalcDb.Evidence.Index ParticipantCaptures indexing
     // -------------------------------------------------------------------------
 
-    [Fact]
+    [WindowsOnlyFact("Requires Windows Evidence Index.")]
     public void EvidenceIndex_Derive_indexes_primary_and_peer_ParticipantCaptures_with_Participant_column_and_key()
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
         Assembly indexAsm = LoadEvidenceIndexAssembly();
         Type programType = indexAsm.GetType("CalcDb.Evidence.Index.Program", throwOnError: true)!;
         MethodInfo deriveMethod = programType.GetMethod("Derive", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)!;

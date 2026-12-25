@@ -6,6 +6,7 @@ using System.Runtime.Loader;
 using System.Text;
 using CalcDb.Evidence;
 using CalcDb.Oracle.Worker;
+using System.Runtime.Versioning;
 
 namespace CalcDb.Evidence.Tests;
 
@@ -109,14 +110,9 @@ public sealed class Wave113OracleWorkerIndexSafetyTests : IDisposable
     // Bundle 1 Item 1: ByRef COM refcount safety, FreeByRefs, BuildArgs cleanup
     // -------------------------------------------------------------------------
 
-    [Fact]
+    [WindowsOnlyFact("Requires Windows Oracle Worker / COM.")]
     public void ByRef_object_and_array_slots_preserve_binding_refcounts_and_clean_partial_BuildArgs()
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
         Assembly worker = LoadWorkerAssembly();
         (AttemptRecord attempt, Question question) = MakeTestAttemptAndQuestion([]);
         using var com = new FakeComDispatch();
@@ -183,14 +179,9 @@ public sealed class Wave113OracleWorkerIndexSafetyTests : IDisposable
     // Bundle 1 Item 2: Run.DoOnThread apartment-local binding isolation
     // -------------------------------------------------------------------------
 
-    [Fact]
+    [WindowsOnlyFact("Requires Windows Oracle Worker / COM.")]
     public void DoOnThread_isolates_outer_bindings_and_forbids_cross_apartment_invoke_or_release()
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
         Assembly worker = LoadWorkerAssembly();
         (AttemptRecord attempt, Question question) = MakeTestAttemptAndQuestion([]);
         using var outerCom = new FakeComDispatch();
@@ -229,14 +220,9 @@ public sealed class Wave113OracleWorkerIndexSafetyTests : IDisposable
     // Bundle 1 Item 3: Connection-point cleanup, BoundCount, and Sink.Detach
     // -------------------------------------------------------------------------
 
-    [Fact]
+    [WindowsOnlyFact("Requires Windows Oracle Worker / COM.")]
     public void Run_Execute_unadvises_connections_detaches_sinks_and_clears_BoundCount_on_normal_and_abort()
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
         Assembly worker = LoadWorkerAssembly();
         Type runType = worker.GetType("CalcDb.Oracle.Worker.Run", throwOnError: true)!;
         MethodInfo bindMethod = runType.GetMethod("Bind", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!;
@@ -319,14 +305,9 @@ public sealed class Wave113OracleWorkerIndexSafetyTests : IDisposable
     // Bundle 1 Item 4: Dispatch.CaptureArray & CaptureElements bounds overflow
     // -------------------------------------------------------------------------
 
-    [Fact]
+    [WindowsOnlyFact("Requires Windows Oracle Worker / COM.")]
     public void Dispatch_CaptureElements_refuses_negative_overflow_and_oversized_bounds_without_throwing()
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
         Assembly worker = LoadWorkerAssembly();
         Type dispatchType = worker.GetType("CalcDb.Oracle.Worker.Dispatch", throwOnError: true)!;
         MethodInfo tryCompute = dispatchType.GetMethod("TryComputeElementCount", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)!;
@@ -373,14 +354,9 @@ public sealed class Wave113OracleWorkerIndexSafetyTests : IDisposable
     // Bundle 1 Item 5: CalcDb.Evidence.Index Derive null guards & LONGTEXT DDL
     // -------------------------------------------------------------------------
 
-    [Fact]
+    [WindowsOnlyFact("Requires Windows Evidence Index.")]
     public void EvidenceIndex_Derive_guards_null_HelpContext_and_Identities_and_uses_LONGTEXT_for_unbounded_columns()
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
         Assembly indexAsm = LoadEvidenceIndexAssembly();
         Type programType = indexAsm.GetType("CalcDb.Evidence.Index.Program", throwOnError: true)!;
         MethodInfo deriveMethod = programType.GetMethod("Derive", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)!;
@@ -469,14 +445,10 @@ public sealed class Wave113OracleWorkerIndexSafetyTests : IDisposable
     // Bundle 2 Item 1: Async SinkInvoke concurrency, null-pointer checks, errors
     // -------------------------------------------------------------------------
 
-    [Fact]
+    [WindowsOnlyFact("Requires Windows Oracle Worker / COM.")]
+    [SupportedOSPlatform("windows")]
     public void NativeObjects_and_RecordSinkCall_are_thread_safe_validate_null_pointers_and_surface_errors()
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
         Assembly worker = LoadWorkerAssembly();
         Type nativeObjectsType = worker.GetType("CalcDb.Oracle.Worker.NativeObjects", throwOnError: true)!;
         Type outerType = nativeObjectsType.GetNestedType("Outer", BindingFlags.NonPublic | BindingFlags.Public)!;
@@ -605,14 +577,9 @@ public sealed class Wave113OracleWorkerIndexSafetyTests : IDisposable
     // Bundle 2 Item 2: DISPID_PROPERTYPUT with named args & unbound Arg precheck
     // -------------------------------------------------------------------------
 
-    [Fact]
+    [WindowsOnlyFact("Requires Windows Oracle Worker / COM.")]
     public void Dispatch_Invoke_includes_DISPID_PROPERTYPUT_with_named_args_and_DoInvoke_skips_unbound_named_or_byref_objects()
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
         Assembly worker = LoadWorkerAssembly();
         Type dispatchType = worker.GetType("CalcDb.Oracle.Worker.Dispatch", throwOnError: true)!;
         Type variantType = worker.GetType("CalcDb.Oracle.Worker.Variant", throwOnError: true)!;
@@ -677,14 +644,9 @@ public sealed class Wave113OracleWorkerIndexSafetyTests : IDisposable
     // Bundle 2 Item 3 (Windows): NativeFiles containment & LockScan guard
     // -------------------------------------------------------------------------
 
-    [Fact]
+    [WindowsOnlyFact("Requires Windows Oracle Worker / Win32 file handles.")]
     public void NativeFiles_enforces_attemptDir_containment_and_guards_nonpositive_LockScan_length()
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
         Assembly worker = LoadWorkerAssembly();
         Type nativeFilesType = worker.GetType("CalcDb.Oracle.Worker.NativeFiles", throwOnError: true)!;
         (_, Question question) = MakeTestAttemptAndQuestion([]);

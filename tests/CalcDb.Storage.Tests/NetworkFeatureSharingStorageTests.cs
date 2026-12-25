@@ -1,5 +1,6 @@
 using CalcDb.Storage;
 using CalcDb.Storage.Windows;
+using System.Runtime.Versioning;
 
 namespace CalcDb.Storage.Tests;
 
@@ -619,27 +620,51 @@ public sealed class NetworkFeatureSharingStorageTests
 
         NativeGrant p1 = adapter.Acquire(new NativeRangeRequest
         {
-            RequestId = 1, Generation = 1, LogicalOwnerId = LockerA, FileSessionIncarnation = 1,
-            ResourceNamespace = NativeResourceNamespace.DatabaseFile, Offset = 0x100, Length = 1, SharedOrExclusive = NativeLockMode.Exclusive,
+            RequestId = 1,
+            Generation = 1,
+            LogicalOwnerId = LockerA,
+            FileSessionIncarnation = 1,
+            ResourceNamespace = NativeResourceNamespace.DatabaseFile,
+            Offset = 0x100,
+            Length = 1,
+            SharedOrExclusive = NativeLockMode.Exclusive,
         }).Grant!;
         NativeGrant p2 = adapter.Acquire(new NativeRangeRequest
         {
-            RequestId = 2, Generation = 1, LogicalOwnerId = LockerA, FileSessionIncarnation = 1,
-            ResourceNamespace = NativeResourceNamespace.DatabaseFile, Offset = 0x101, Length = 1, SharedOrExclusive = NativeLockMode.Exclusive,
+            RequestId = 2,
+            Generation = 1,
+            LogicalOwnerId = LockerA,
+            FileSessionIncarnation = 1,
+            ResourceNamespace = NativeResourceNamespace.DatabaseFile,
+            Offset = 0x101,
+            Length = 1,
+            SharedOrExclusive = NativeLockMode.Exclusive,
         }).Grant!;
 
         // Contention case: LockerB holds conflicting exclusive table range -> promotion fails with ACE 3260,
         // retains BOTH original page grants actively held, and NEVER commits early!
         NativeGrant blocker = adapter.Acquire(new NativeRangeRequest
         {
-            RequestId = 3, Generation = 1, LogicalOwnerId = LockerB, FileSessionIncarnation = 1,
-            ResourceNamespace = NativeResourceNamespace.DatabaseFile, Offset = 0x9000, Length = 1, SharedOrExclusive = NativeLockMode.Exclusive,
+            RequestId = 3,
+            Generation = 1,
+            LogicalOwnerId = LockerB,
+            FileSessionIncarnation = 1,
+            ResourceNamespace = NativeResourceNamespace.DatabaseFile,
+            Offset = 0x9000,
+            Length = 1,
+            SharedOrExclusive = NativeLockMode.Exclusive,
         }).Grant!;
 
         var tableReq = new NativeRangeRequest
         {
-            RequestId = 4, Generation = 1, LogicalOwnerId = LockerA, FileSessionIncarnation = 1,
-            ResourceNamespace = NativeResourceNamespace.DatabaseFile, Offset = 0x9000, Length = 1, SharedOrExclusive = NativeLockMode.Exclusive,
+            RequestId = 4,
+            Generation = 1,
+            LogicalOwnerId = LockerA,
+            FileSessionIncarnation = 1,
+            ResourceNamespace = NativeResourceNamespace.DatabaseFile,
+            Offset = 0x9000,
+            Length = 1,
+            SharedOrExclusive = NativeLockMode.Exclusive,
         };
         var contendedAttempt = new LockPromotionAttempt(LockerA, tableDefPage: 16, LockPromotionTrigger.LockBudgetThresholdExceeded, [p1, p2], tableReq);
         LockPromotionAttemptResult contended = contendedAttempt.Execute(profile, adapter, budget, localLocks, tracker: tracker);
@@ -674,14 +699,10 @@ public sealed class NetworkFeatureSharingStorageTests
         Assert.Equal(NativeGrantReleaseState.Released, p2.ReleaseState);
     }
 
-    [Fact]
+    [WindowsOnlyFact]
+    [SupportedOSPlatform("windows")]
     public void SharedWriteProtocol_borrower_overload_wires_cleanly_with_WindowsNativeRangeAdapter()
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
         string tempPath = Path.Combine(Path.GetTempPath(), $"calcdb-w93-borrow-{Guid.NewGuid():N}.bin");
         try
         {
@@ -692,15 +713,27 @@ public sealed class NetworkFeatureSharingStorageTests
             // Acquire one canonical shared range borrowed by BOTH LockerA and LockerB on the same WindowsFile handle.
             var reqA = new NativeRangeRequest
             {
-                RequestId = 1, Generation = 1, LogicalOwnerId = LockerA, FileSessionIncarnation = 1,
-                TargetHandleOwner = "win-session", ResourceNamespace = NativeResourceNamespace.DatabaseFile,
-                Offset = 0x10000010, Length = 1, SharedOrExclusive = NativeLockMode.Shared,
+                RequestId = 1,
+                Generation = 1,
+                LogicalOwnerId = LockerA,
+                FileSessionIncarnation = 1,
+                TargetHandleOwner = "win-session",
+                ResourceNamespace = NativeResourceNamespace.DatabaseFile,
+                Offset = 0x10000010,
+                Length = 1,
+                SharedOrExclusive = NativeLockMode.Shared,
             };
             var reqB = new NativeRangeRequest
             {
-                RequestId = 2, Generation = 1, LogicalOwnerId = LockerB, FileSessionIncarnation = 1,
-                TargetHandleOwner = "win-session", ResourceNamespace = NativeResourceNamespace.DatabaseFile,
-                Offset = 0x10000010, Length = 1, SharedOrExclusive = NativeLockMode.Shared,
+                RequestId = 2,
+                Generation = 1,
+                LogicalOwnerId = LockerB,
+                FileSessionIncarnation = 1,
+                TargetHandleOwner = "win-session",
+                ResourceNamespace = NativeResourceNamespace.DatabaseFile,
+                Offset = 0x10000010,
+                Length = 1,
+                SharedOrExclusive = NativeLockMode.Shared,
             };
 
             NativeRangeAcquireResult resA = adapter.Acquire(reqA, canonicalAliasGroup: "shared-slot");
@@ -715,9 +748,15 @@ public sealed class NetworkFeatureSharingStorageTests
             NativeSharingProfile profile = CreateQualifiedPromotionProfile(promotionThreshold: 1);
             var tableReq = new NativeRangeRequest
             {
-                RequestId = 3, Generation = 1, LogicalOwnerId = LockerA, FileSessionIncarnation = 1,
-                TargetHandleOwner = "win-session", ResourceNamespace = NativeResourceNamespace.DatabaseFile,
-                Offset = 0x20000000, Length = 1, SharedOrExclusive = NativeLockMode.Exclusive,
+                RequestId = 3,
+                Generation = 1,
+                LogicalOwnerId = LockerA,
+                FileSessionIncarnation = 1,
+                TargetHandleOwner = "win-session",
+                ResourceNamespace = NativeResourceNamespace.DatabaseFile,
+                Offset = 0x20000000,
+                Length = 1,
+                SharedOrExclusive = NativeLockMode.Exclusive,
             };
             LockPromotionOutcome outcome = LockBudgetPolicy.TryPromotePageLocksToTable(LockerA, [resA.Grant!], profile, adapter, tableReq);
             Assert.True(outcome.Promoted);

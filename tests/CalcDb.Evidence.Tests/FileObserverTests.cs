@@ -64,14 +64,9 @@ public sealed class FileObserverTests : IDisposable
         Assert.Empty(artifacts.Artifacts);
     }
 
-    [Fact]
+    [WindowsOnlyFact("Requires Windows delete-pending file semantics.")]
     public void Observe_omits_delete_pending_file_on_windows()
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
         string inputsDir = Path.Combine(_attemptDir, "inputs");
         string accdb = Path.Combine(inputsDir, "db.accdb");
         string laccdb = Path.Combine(inputsDir, "db.laccdb");
@@ -99,14 +94,9 @@ public sealed class FileObserverTests : IDisposable
         Assert.Empty(artifacts.Artifacts);
     }
 
-    [Fact]
+    [WindowsOnlyFact("Requires Windows file-sharing violation semantics.")]
     public void Observe_still_records_sharing_violation_error()
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
         string accdb = Path.Combine(_attemptDir, "inputs", "db.accdb");
         string laccdb = Path.Combine(_attemptDir, "inputs", "db.laccdb");
         File.WriteAllBytes(accdb, [1, 2, 3, 4]);
@@ -133,14 +123,9 @@ public sealed class FileObserverTests : IDisposable
         Assert.Empty(artifacts.Artifacts);
     }
 
-    [Fact]
+    [WindowsOnlyFact("Requires Windows ACL (icacls) semantics.")]
     public void Observe_still_records_access_denied_on_live_file_on_windows()
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
         string accdb = Path.Combine(_attemptDir, "inputs", "db.accdb");
         string laccdb = Path.Combine(_attemptDir, "inputs", "db.laccdb");
         File.WriteAllBytes(accdb, [1, 2, 3, 4]);

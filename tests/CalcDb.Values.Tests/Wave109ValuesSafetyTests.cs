@@ -327,7 +327,7 @@ public sealed unsafe class Wave109ValuesSafetyTests
         }
     }
 
-    [WindowsFact]
+    [Fact]
     public void ScalarFormat_and_Bstrs_FromBytes_allocate_non_null_empty_BSTRs_and_preserve_odd_bytes()
     {
         foreach (int mode in new[] { 0, 1, 2, 3, 64, 128 })

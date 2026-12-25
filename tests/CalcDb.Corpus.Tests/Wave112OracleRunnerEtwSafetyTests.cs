@@ -66,7 +66,7 @@ public sealed class Wave112OracleRunnerEtwSafetyTests : IDisposable
     }
 
     [SupportedOSPlatform("windows")]
-    [Theory]
+    [WindowsOnlyTheory("Requires Windows CommandLineToArgvW.")]
     [InlineData("plain", "plain")]
     [InlineData("", "\"\"")]
     [InlineData("a b", "\"a b\"")]
@@ -81,10 +81,6 @@ public sealed class Wave112OracleRunnerEtwSafetyTests : IDisposable
     [InlineData("\"\"", "\"\\\"\\\"\"")]
     public void PrivateDesktop_Quote_matches_exact_CommandLineToArgvW_rules(string input, string expectedQuoted)
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
         string quoted = PrivateDesktop.Quote(input);
         Assert.Equal(expectedQuoted, quoted);
 
@@ -95,13 +91,9 @@ public sealed class Wave112OracleRunnerEtwSafetyTests : IDisposable
     }
 
     [SupportedOSPlatform("windows")]
-    [Fact]
+    [WindowsOnlyFact("Requires Windows CommandLineToArgvW.")]
     public void PrivateDesktop_Quote_roundtrips_multi_argument_command_line_through_CommandLineToArgvW()
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
         string[] args =
         [
             "",
@@ -123,13 +115,9 @@ public sealed class Wave112OracleRunnerEtwSafetyTests : IDisposable
     }
 
     [SupportedOSPlatform("windows")]
-    [Fact]
+    [WindowsOnlyFact("Requires Windows JobObject.")]
     public void JobObject_CreateKillOnClose_succeeds_and_QueryProcessIds_grows_on_ERROR_MORE_DATA()
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
         using var job = OwnedWorker.JobObject.CreateKillOnClose();
         Assert.Empty(job.ProcessIds());
 
@@ -160,13 +148,9 @@ public sealed class Wave112OracleRunnerEtwSafetyTests : IDisposable
     }
 
     [SupportedOSPlatform("windows")]
-    [Fact]
+    [WindowsOnlyFact("Requires Windows OwnedWorker.PooledConnection.")]
     public void PooledConnection_state_helpers_refresh_active_pids_and_reset_described_dialogs()
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
         var pids = new HashSet<int> { 100, 200, 300 };
         // Child 200 exited, child 400 started; worker 100 stays active.
         OwnedWorker.PooledConnection.RefreshActivePids(pids, workerProcessId: 100, jobProcessIds: [100, 400]);
@@ -189,13 +173,9 @@ public sealed class Wave112OracleRunnerEtwSafetyTests : IDisposable
     }
 
     [SupportedOSPlatform("windows")]
-    [Fact]
+    [WindowsOnlyFact("Requires Windows cmd.exe / ETW bridge.")]
     public void EtwBridge_RunLaunchProcess_handles_timeout_and_nonzero_exit_without_throwing()
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
         string queueDir = Path.Combine(_root, "etw-queue");
         Directory.CreateDirectory(queueDir);
 
@@ -395,13 +375,9 @@ public sealed class Wave112OracleRunnerEtwSafetyTests : IDisposable
     }
 
     [SupportedOSPlatform("windows")]
-    [Fact]
+    [WindowsOnlyFact("Requires Windows ETW recorder executable.")]
     public void EtwRecorder_selftest_and_invalid_request_validation_succeed_without_elevation()
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
         string exe = FindEtwRecorderExe(FindRepoRoot());
 
         // 1. --selftest exercises FileNames, Safe(id), NormalizeDevicePrefix, reparse-point checks on every component, and SynchronizedTraceWriter.

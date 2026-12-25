@@ -35,7 +35,7 @@ public sealed unsafe class BooleanComparisonTests
     private static ScalarOutcome Eval(ScalarOperation op, OperandContract ca, in NativeVariant a, OperandContract cb, in NativeVariant b, ExpressionContext? ctx = null) =>
         ScalarKernel.Apply(ScalarDescriptor.Binary(op, 1, ca, cb), a, b, ctx ?? GeneralCtx);
 
-    [WindowsTheory]
+    [Theory]
     [InlineData(true, 0, 0)]
     [InlineData(true, 1, -1)]
     [InlineData(true, -1, -1)]
@@ -56,7 +56,7 @@ public sealed unsafe class BooleanComparisonTests
         Assert.Equal(expectedNe, (short)Eval(ScalarOperation.NotEqual, OperandContract.Literal, n, OperandContract.BooleanLiteral, b).Value.Int64);
     }
 
-    [WindowsTheory]
+    [Theory]
     [InlineData(true, "", -1)]
     [InlineData(true, "0", 0)]
     [InlineData(true, "1", -1)]
@@ -86,7 +86,7 @@ public sealed unsafe class BooleanComparisonTests
         Assert.Equal(expectedNe, (short)Eval(ScalarOperation.NotEqual, OperandContract.Literal, *s.Pointer, OperandContract.BooleanLiteral, b).Value.Int64);
     }
 
-    [WindowsTheory]
+    [Theory]
     [InlineData(true, 0.0, 0)]
     [InlineData(true, -1.0, -1)]
     [InlineData(true, 1.0, -1)]
@@ -106,7 +106,7 @@ public sealed unsafe class BooleanComparisonTests
         Assert.Equal(expectedNe, (short)Eval(ScalarOperation.NotEqual, OperandContract.Literal, dt, OperandContract.BooleanLiteral, b).Value.Int64);
     }
 
-    [WindowsFact]
+    [Fact]
     public void Boolean_literal_ordering_against_numbers_dates_and_text_matches_records()
     {
         // bool-cmp-order-{accdb,mdb} calls 4-305, bool-cmp-text-disc-accdb calls 53-82, 129, 133.
@@ -140,7 +140,7 @@ public sealed unsafe class BooleanComparisonTests
         Assert.Equal(-1, (short)Eval(ScalarOperation.Less, OperandContract.BooleanLiteral, f, OperandContract.Literal, *a.Pointer).Value.Int64);
     }
 
-    [WindowsFact]
+    [Fact]
     public void Stored_yesno_field_compares_numerically_against_numbers_and_fails_3464_against_text()
     {
         // bool-cmp-origin-accdb calls 130-186.
@@ -162,7 +162,7 @@ public sealed unsafe class BooleanComparisonTests
         }
     }
 
-    [WindowsFact]
+    [Fact]
     public void Computed_boolean_and_cint_discriminators_match_records_while_integer_literals_fail_3464()
     {
         // bool-cmp-origin-accdb calls 10-127, bool-cmp-text-disc-accdb calls 9-122.
@@ -197,7 +197,7 @@ public sealed unsafe class BooleanComparisonTests
         Assert.Equal(AceError.TypeMismatch, Eval(ScalarOperation.Less, OperandContract.Literal, I4(-1), OperandContract.Literal, *letterA.Pointer).Failure.Number);
     }
 
-    [WindowsFact]
+    [Fact]
     public void Unrecorded_boolean_comparison_neighbours_are_refused_by_name()
     {
         NativeVariant yt = YesNoField(true), t = BoolLiteral(true), f = BoolLiteral(false), ct = I2(-1);
@@ -241,7 +241,7 @@ public sealed unsafe class BooleanComparisonTests
         Assert.Equal(VarType.Null, Eval(ScalarOperation.NotEqual, OperandContract.Literal, Null(), OperandContract.BooleanLiteral, t).Type);
     }
 
-    [WindowsFact]
+    [Fact]
     public void Boolean_comparisons_allocate_nothing_on_the_steady_path()
     {
         NativeVariant t = BoolLiteral(true), f = BoolLiteral(false), yt = YesNoField(true), ct = I2(-1), two = I4(2);
@@ -292,7 +292,7 @@ public sealed unsafe class BooleanComparisonTests
         }
     }
 
-    [WindowsFact]
+    [Fact]
     public void Unrecorded_character_in_text_collation_returns_SortOrder_without_throwing()
     {
         var dbCtx = new ExpressionContext(1036, TextCompareMode.Database, new UnrecordedCharCollation());

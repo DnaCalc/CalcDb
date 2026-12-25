@@ -1296,10 +1296,6 @@ public sealed unsafe class HostExtensionTests
     [Fact]
     public void Switch_and_Choose_preserve_HostCall_OwnedVariant_BSTR_and_SAFEARRAY_without_use_after_free()
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
         using var registry = new HostFunctionRegistry();
         using var strOwner = new DelegateInvokerOwner("TestHost", 1, _ => HostInvokeOutcome.Success(OwnedVariant.FromText("hello_from_host")));
         using var arrOwner = new DelegateInvokerOwner("TestHost", 1, _ =>

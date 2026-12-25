@@ -650,12 +650,11 @@ public sealed unsafe class Wave75ExpressionsFixesTests
     [InlineData("MonthName(1)")]
     public void PartC_format_and_date_name_functions_forward_ExpressionContext_Lcid_to_ScalarFormat(string expression)
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
         uint active = ActiveUserLcid();
-        uint mismatched = active == 1031u ? 1036u : 1031u; // de-DE vs fr-FR, guaranteed != user default LCID
+        // Off Windows, StandIns profiles common Western LCIDs (1031, 1036, ...), so use unprofiled 0x0411 (ja-JP).
+        uint mismatched = OperatingSystem.IsWindows()
+            ? (active == 1031u ? 1036u : 1031u)
+            : 0x0411u;
         ExpressionContext mismatchCtx = QueryContext(mismatched);
 
         using BoundExpression? expr = BoundExpression.Compile(expression, new ParameterlessSchema(), mismatchCtx, out ExpressionFailure? bf);

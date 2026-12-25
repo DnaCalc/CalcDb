@@ -200,10 +200,6 @@ public sealed unsafe class Wave78ExpressionsFixesTests
     [InlineData("InStr(1, 'ab', '\uFEFF', 1)")]
     public void InStr_text_compare_refuses_unrecorded_variable_length_collation_equivalences(string expression)
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
         using BoundExpression? expr = BoundExpression.Compile(expression, new EmptySchema(), QueryContext(), out ExpressionFailure? bf);
         Assert.Null(bf);
         Assert.False(expr!.Evaluate(EmptyRow.Instance));
@@ -222,10 +218,6 @@ public sealed unsafe class Wave78ExpressionsFixesTests
     [InlineData("Replace('ab', '\u00AD', 'X', 1, -1, 1)")]
     public void Replace_text_compare_refuses_unrecorded_variable_length_collation_equivalences(string expression)
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
         using BoundExpression? expr = BoundExpression.Compile(expression, new EmptySchema(), QueryContext(), out ExpressionFailure? bf);
         Assert.Null(bf);
         Assert.False(expr!.Evaluate(EmptyRow.Instance));
@@ -259,10 +251,6 @@ public sealed unsafe class Wave78ExpressionsFixesTests
     [Fact]
     public void Replace_text_compare_refuses_fullwidth_and_preserves_recorded_cases_and_binary_mode()
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
         // r-def-expr-sql/str-stored-case-trim-reverse call 50[19] (line 3407): Replace('\uFF21', 'a', 'X') -> '\uFF21' (no width fold).
         using (BoundExpression? fw = BoundExpression.Compile("Replace('\uFF21', 'a', 'X')", new EmptySchema(), QueryContext(), out ExpressionFailure? bf))
         {

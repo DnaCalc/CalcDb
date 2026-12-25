@@ -1107,10 +1107,6 @@ public sealed class ExpressionFunctionsTests
     [InlineData("Replace('a☺b', '☺', 'x', 1, -1, 1)")]
     public void Non_general_database_collation_unrecorded_character_returns_NotModelled_SortOrder(string expr)
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
         // r-q63-ready-gate/sort-non-general-collation-keys-accdb: unrecorded characters in non-General locales
         // must refuse cleanly as NotModelled.SortOrder without throwing InvalidOperationException.
         DatabaseCollation french = DatabaseCollation.For(new TextSortOrder(LocaleTextKeys.FrenchId, 0, 0))!;

@@ -1,7 +1,7 @@
-using System.Runtime.Versioning;
 using CalcDb.Catalog;
 using CalcDb.Format;
 using CalcDb.Isam;
+using CalcDb.Storage.Linux;
 using CalcDb.Storage.Windows;
 
 namespace CalcDb.Storage.Tests;
@@ -10,7 +10,6 @@ namespace CalcDb.Storage.Tests;
 /// W-04/rows-catalog-read: the row and catalog algorithms qualified over W-03/read-cache, that is the native positioned
 /// adapter on a real file rather than an in-memory image. The fixture is the ACE-created R-ORACLE-1 database.
 /// </summary>
-[SupportedOSPlatform("windows")]
 public sealed class RowsCatalogReadTests
 {
     private const string T1Fixture = "486e67a3af61f4fedf267d3345b50d0b3dc6e10db7dea76bc93a2aad8fc57b32";
@@ -29,14 +28,16 @@ public sealed class RowsCatalogReadTests
         throw new InvalidOperationException("Repository root not found.");
     }
 
-    [WindowsOnlyFact]
+    [Fact]
     public void The_catalog_and_T1_read_through_the_native_adapter()
     {
         string copy = Path.Combine(Path.GetTempPath(), $"calcdb-w04rcr-{Guid.NewGuid():N}.accdb");
         File.Copy(FixturePath(), copy);
         try
         {
-            using WindowsFile file = WindowsFile.Open(copy, Admission.ReaderOnly).File!;
+            using IPositionedFile file = OperatingSystem.IsWindows()
+                ? WindowsFile.Open(copy, Admission.ReaderOnly).File!
+                : PosixFile.Open(copy, PosixAdmission.ReaderOnly).File!;
             ulong pages = file.GetExtent() / (ulong)D.PageSize;
             var cache = new PageCache(new FilePageSource(file, (uint)D.PageSize, 0xFFFFFF, uint.MaxValue), file.Incarnation, D.PageSize, 16);
             CatalogSnapshot? catalog = CatalogBootstrap.Open(cache, D, pages, out CatalogFailure? failure);

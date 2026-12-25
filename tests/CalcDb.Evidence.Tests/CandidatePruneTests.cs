@@ -175,13 +175,9 @@ public sealed class CandidatePruneTests : IDisposable
         Assert.True(Program.NeedsRerunBecausePruned(store, retained, manifest));
     }
 
-    [Fact]
+    [WindowsOnlyFact("Requires Windows directory junction (mklink /J).")]
     public void PruneCandidateWorkingFiles_skips_junction_reparse_points_without_touching_target()
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
         string storeRoot = Path.Combine(_root, "store-junction");
         string targetDir = Path.Combine(_root, "protected-target");
         Directory.CreateDirectory(targetDir);

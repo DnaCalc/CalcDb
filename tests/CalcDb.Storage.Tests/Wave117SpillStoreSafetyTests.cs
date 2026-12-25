@@ -85,7 +85,7 @@ public sealed class Wave117SpillStoreSafetyTests : IDisposable
 
     [Fact]
     [SupportedOSPlatform("windows")]
-    public void TemporarySpillFile_Dispose_is_safe_on_deferred_unopened_and_readonly_files()
+    public void TemporarySpillFile_Dispose_is_safe_on_deferred_unopened_file()
     {
         // 1. Deferred store never written to: Dispose does not create a file and rejects later Write cleanly.
         TemporarySpillFile deferred = TemporarySpillFile.Deferred(PageSize, _dir);
@@ -96,13 +96,14 @@ public sealed class Wave117SpillStoreSafetyTests : IDisposable
         SpillWriteResult afterDispose = deferred.Write(id, new byte[PageSize]);
         Assert.False(afterDispose.Succeeded);
         Assert.Contains("disposed", afterDispose.Failure, StringComparison.OrdinalIgnoreCase);
+    }
 
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
+    [WindowsOnlyFact]
+    [SupportedOSPlatform("windows")]
+    public void TemporarySpillFile_Dispose_is_safe_on_readonly_file()
+    {
         // 2. Created store whose temp file is marked ReadOnly: Dispose must swallow UnauthorizedAccessException cleanly.
+        var id = new SpillRecordIdentity(1, new ImageId(new PageObject(1, 1, 0), 1), SpillRecordIdentity.StoredPage);
         TemporarySpillFile roSpill = TemporarySpillFile.Create(PageSize, _dir);
         string roPath = roSpill.Path;
         Assert.True(roSpill.Write(id, new byte[PageSize]).Succeeded);

@@ -75,15 +75,10 @@ public sealed class Wave102StorageIoSafetyTests : IDisposable
     //            NativeProgramExecutor SetExtent, PrivateOverlay concurrency)
     // -------------------------------------------------------------------------
 
-    [Fact]
+    [WindowsOnlyFact]
     [SupportedOSPlatform("windows")]
     public async Task WindowsFile_GetExtent_admits_settles_and_throws_IOException_when_closed()
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
         string path = NewFile("getextent-admit.bin", PageSize * 3);
         using (WindowsFile file = OpenWindowsFile(path, Admission.SharedReadWrite))
         {
@@ -124,15 +119,10 @@ public sealed class Wave102StorageIoSafetyTests : IDisposable
         }
     }
 
-    [Fact]
+    [WindowsOnlyFact]
     [SupportedOSPlatform("windows")]
     public void WindowsFile_RequestSlot_CreateEvent_failure_throws_Win32Exception_and_settles_admission()
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
         string path = NewFile("create-event-fail.bin", PageSize);
         using WindowsFile file = OpenWindowsFile(path, Admission.SharedReadWrite);
         const int ErrorNotEnoughMemory = 8;
@@ -161,15 +151,10 @@ public sealed class Wave102StorageIoSafetyTests : IDisposable
         Assert.Equal(0, file.OutstandingCount);
     }
 
-    [Fact]
+    [WindowsOnlyFact]
     [SupportedOSPlatform("windows")]
     public async Task WindowsFile_Lock_cancellation_cross_thread_visibility_settles_cleanly()
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
         string path = NewFile("lock-cancel-visibility.bin", PageSize);
         using WindowsFile holder = OpenWindowsFile(path, Admission.SharedReadWrite);
         using WindowsFile waiter = OpenWindowsFile(path, Admission.SharedReadWrite);
@@ -806,15 +791,10 @@ public sealed class Wave102StorageIoSafetyTests : IDisposable
     //            CrashCutExporter UndefinedRanges, TemporarySpillFile & LockFile Dispose)
     // -------------------------------------------------------------------------
 
-    [Fact]
+    [WindowsOnlyFact]
     [SupportedOSPlatform("windows")]
     public async Task WindowsFile_Unlock_waits_for_GetOverlappedResult_on_ERROR_IO_PENDING_before_recycling_slot()
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
         string path = NewFile("unlock-pending.bin", PageSize);
         using WindowsFile file = OpenWindowsFile(path, Admission.SharedReadWrite);
         LockReceipt grant = file.Lock(0x200, 32, exclusive: true, failImmediately: true);
@@ -871,15 +851,10 @@ public sealed class Wave102StorageIoSafetyTests : IDisposable
         Assert.True(peer.Unlock(peerGrant));
     }
 
-    [Fact]
+    [WindowsOnlyFact]
     [SupportedOSPlatform("windows")]
     public async Task WindowsNativeRangeAdapter_concurrent_Acquire_same_alias_group_serializes_and_borrows_cleanly()
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
         string path = NewFile("alias-race.accdb", PageSize * 2);
         using WindowsFile handle1 = OpenWindowsFile(path, Admission.SharedReadWrite);
         using WindowsFile handle2 = OpenWindowsFile(path, Admission.SharedReadWrite);
@@ -1143,15 +1118,10 @@ public sealed class Wave102StorageIoSafetyTests : IDisposable
         }
     }
 
-    [Fact]
+    [WindowsOnlyFact]
     [SupportedOSPlatform("windows")]
     public void TemporarySpillFile_Dispose_handles_transient_delete_IOException_and_LockFile_Dispose_is_idempotent()
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
         // Part A: TemporarySpillFile.Dispose must not throw when another process/handle blocks File.Delete with IOException.
         TemporarySpillFile spill = TemporarySpillFile.Create(PageSize, _dir);
         string spillPath = spill.Path;

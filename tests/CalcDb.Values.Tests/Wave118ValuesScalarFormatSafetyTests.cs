@@ -32,7 +32,7 @@ public sealed unsafe class Wave118ValuesScalarFormatSafetyTests
 
     private static NativeVariant I2(short v) => new() { Vt = (ushort)VarType.I2, Int64 = unchecked((ushort)v) };
 
-    [WindowsFact]
+    [Fact]
     public void ScalarFormat_routes_allocations_through_Bstrs_and_updates_CostCounters()
     {
         // Direct Bstrs.Empty / TryFromUnits / TryFromBytes contract checks.
@@ -177,7 +177,7 @@ public sealed unsafe class Wave118ValuesScalarFormatSafetyTests
         }
     }
 
-    [WindowsFact]
+    [Fact]
     public void ScalarFormat_StrConv_vbProperCase_preserves_DBCS_characters_without_splitting_lead_trail_bytes()
     {
         // Standard SBCS vbProperCase regression check (r-expr-1b/str-strconv-modes).

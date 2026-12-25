@@ -53,10 +53,6 @@ public sealed class PartCFunctionsTests
     [Fact]
     public void Format_and_FormatDollar_match_recorded_patterns_and_null_rules()
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
         // r-expr-1b/fmt-date-patterns, fmt-numeric-patterns, fmt-named-and-text-formats, r-expr-1b/sandbox-vba-library,
         // r-expr-1b/null-propagation-functions, r-q47-bigint-expr-edges/meta-fmt-date-strconv-dao-ado-accdb
         AssertText("Format(#2024-03-05 14:07:09#, 'yyyy-mm-dd hh:nn:ss')", "2024-03-05 14:07:09");
@@ -76,10 +72,6 @@ public sealed class PartCFunctionsTests
     [Fact]
     public void FormatNumber_tristate_and_null_edges_match_r_q47()
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
         // r-expr-1b/sandbox-vba-library, r-q47-bigint-expr-edges/fmt-formatnumber-tristate-edges-accdb,
         // r-q47-bigint-expr-edges/meta-fmt-date-strconv-dao-ado-accdb
         AssertText("FormatNumber(Null)", "");
@@ -103,10 +95,6 @@ public sealed class PartCFunctionsTests
     [Fact]
     public void Date_functions_match_recorded_intervals_negative_payloads_and_null_rules()
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
         // r-expr-1b/date-dateadd-intervals, date-datediff-boundaries, date-datepart-parts, date-weekday-forms,
         // date-names, date-component-functions, date-serial-edges, r-expr-1/c-date-payloads,
         // r-q47-bigint-expr-edges/date-system-week-null-edges-accdb, meta-fmt-date-strconv-dao-ado-accdb
@@ -159,10 +147,6 @@ public sealed class PartCFunctionsTests
     [Fact]
     public void StrConv_and_AscB_match_recorded_lcid_and_byte_bstr_rules()
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
         // r-expr-1b/str-strconv-modes, r-q47-bigint-expr-edges/locale-strconv-lcid-matrix-accdb
         AssertText("StrConv('hello world', 3)", "Hello World");
         AssertText("StrConv('iI\u0130\u0131', 1, 1033)", "IIII");

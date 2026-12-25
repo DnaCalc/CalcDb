@@ -17,7 +17,7 @@ public sealed unsafe class Wave114ByRefStandInsSafetyTests
 {
     private const uint EnUsLcid = 0x0409;
 
-    [WindowsFact]
+    [Fact]
     public void BugCrb056_ByRefVariants_TryWriteBack_dereferences_one_level_and_rejects_nested_or_null_byref()
     {
         // 1. 1-level VT_BYREF | VT_VARIANT source pointing to VT_I4(123) writes back cleanly across all target kinds.
@@ -134,7 +134,7 @@ public sealed unsafe class Wave114ByRefStandInsSafetyTests
         Assert.Equal(7, (int)untouched.Int64);
     }
 
-    [WindowsFact]
+    [Fact]
     public void BugCrb056_ByRefVariants_TryWriteBack_handles_null_descriptor_safearray_cleanly()
     {
         // 1. Target VT_BYREF | VT_ARRAY | VT_I4 holding an existing array overwritten by null-descriptor SAFEARRAY.

@@ -854,14 +854,9 @@ public sealed class Wave127EvidenceBrokerEffectsIndexSafetyTests : IDisposable
     // Bundle B Item 6: CalcDb.Evidence.Index atomic staging, Table.Key, HelpContext
     // -------------------------------------------------------------------------
 
-    [Fact]
+    [WindowsOnlyFact("Requires Windows Evidence Index / ACE.")]
     public void EvidenceIndex_preserves_uint_HelpContext_enforces_Table_Key_and_stages_Build_atomically()
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
         Assembly indexAsm = LoadEvidenceIndexAssembly();
         Type programType = indexAsm.GetType("CalcDb.Evidence.Index.Program", throwOnError: true)!;
         Type tableType = programType.GetNestedType("Table", BindingFlags.NonPublic | BindingFlags.Public)!;

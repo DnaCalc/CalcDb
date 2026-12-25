@@ -112,10 +112,6 @@ public sealed unsafe class Wave81ExprAceParityTests
     [Fact]
     public void InStrRev_text_compare_and_vartype_typename_match_ace_records()
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
         // r-expr-1b/str-instr-compare-modes (42938c474d.a1 call 159-160): InStrRev('ABC', 'b', -1, 1) -> 2.
         using (BoundExpression? expr = BoundExpression.Compile("InStrRev('ABC', 'b', -1, 1)", new EmptySchema(), QueryContext(), out ExpressionFailure? bf))
         {

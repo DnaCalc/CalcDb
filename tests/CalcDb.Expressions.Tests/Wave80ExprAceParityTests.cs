@@ -45,10 +45,6 @@ public sealed unsafe class Wave80ExprAceParityTests
     [Fact]
     public void Replace_does_not_fold_fullwidth_A_to_ascii_a_and_keeps_unprobed_fullwidth_case_refused()
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
         // r-def-expr-sql/str-stored-case-trim-reverse (884b906301.a1 call 50[19].1[1].2): Replace('\uFF21', 'a', 'X') == "\uFF21".
         using (BoundExpression? expr = BoundExpression.Compile("Replace('\uFF21', 'a', 'X')", new EmptySchema(), QueryContext(), out ExpressionFailure? bf))
         {

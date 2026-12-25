@@ -1,8 +1,9 @@
 using System.Buffers.Binary;
-using System.Runtime.Versioning;
 using CalcDb.Catalog;
 using CalcDb.Evidence;
 using CalcDb.Format;
+using CalcDb.Storage;
+using CalcDb.Storage.Linux;
 using CalcDb.Storage.Windows;
 
 namespace CalcDb.Storage.Tests;
@@ -60,8 +61,7 @@ public sealed class NewDatabaseSynthesizerTests
             $"Found {diffCount} byte diffs against {expectedSha[..8]}; first at page {firstDiff / D.PageSize} offset 0x{firstDiff % D.PageSize:X4} (expected 0x{expected[Math.Max(0, firstDiff)]:X2}, actual 0x{actual[Math.Max(0, firstDiff)]:X2}).");
     }
 
-    [WindowsOnlyFact]
-    [SupportedOSPlatform("windows")]
+    [Fact]
     public void SynthesizeImage_with_fresh_timestamp_passes_Inspector_and_CatalogBootstrap()
     {
         var request = NewDatabaseRequest.AccdbGeneral(new DateTime(2027, 3, 15, 14, 30, 45, 500, DateTimeKind.Unspecified));
@@ -79,7 +79,9 @@ public sealed class NewDatabaseSynthesizerTests
         File.WriteAllBytes(tempPath, image);
         try
         {
-            using WindowsFile file = WindowsFile.Open(tempPath, Storage.Windows.Admission.ReaderOnly).File!;
+            using IPositionedFile file = OperatingSystem.IsWindows()
+                ? WindowsFile.Open(tempPath, Storage.Windows.Admission.ReaderOnly).File!
+                : PosixFile.Open(tempPath, PosixAdmission.ReaderOnly).File!;
             ulong pages = file.GetExtent() / (ulong)D.PageSize;
             var cache = new PageCache(new FilePageSource(file, (uint)D.PageSize, 0xFFFFFF, uint.MaxValue), file.Incarnation, D.PageSize, 64);
             CatalogSnapshot? catalog = CatalogBootstrap.Open(cache, D, pages, out CatalogFailure? failure, readProperties: true);

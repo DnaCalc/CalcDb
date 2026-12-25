@@ -24,7 +24,7 @@ public sealed class Wave74ValuesFixesTests
     private static NativeVariant R8(double v) => new() { Vt = (ushort)VarType.R8, Double = v };
     private static NativeVariant Dec(decimal v) => OwnedVariant.DecimalCell(DecimalValue.FromDecimal(v));
 
-    [WindowsFact]
+    [Fact]
     public unsafe void ScalarFormat_normalizes_zero_lcid_and_refuses_mismatched_explicit_format_lcid()
     {
         // StrConv with requestedLcid=0 and defaultLcid=0 normalizes to user default LCID instead of failing on LCID 0.
@@ -58,8 +58,11 @@ public sealed class Wave74ValuesFixesTests
         Assert.Equal(userChr, zeroChr);
         Assert.Equal(chUser, chZero);
 
-        // Format*/WeekdayName/MonthName accept lcid=0 and userLcid, and refuse a different explicit LCID honestly.
-        uint mismatchedLcid = userLcid == 1031u ? 1033u : 1031u;
+        // Format*/WeekdayName/MonthName accept lcid=0 and userLcid, and refuse an unsupported/mismatched explicit LCID honestly.
+        // Off Windows, StandIns resolves lcid=0 to 1033 and profiles common Western LCIDs (including 1031), so use unprofiled 0x0411 (ja-JP).
+        uint mismatchedLcid = OperatingSystem.IsWindows()
+            ? (userLcid == 1031u ? 1033u : 1031u)
+            : 0x0411u;
         NativeVariant num = I4(1234);
 
         ScalarOutcome okFmt = ScalarFormat.Format(default, num, "0.00", 1, 1, lcid: userLcid);
@@ -81,7 +84,7 @@ public sealed class Wave74ValuesFixesTests
         Assert.Equal(NotModelledCase.FormatLocale, ScalarFormat.MonthName(default, 1, false, lcid: mismatchedLcid).Failure.Case);
     }
 
-    [WindowsFact]
+    [Fact]
     public unsafe void ScalarKernel_refuses_mismatched_boolean_runtime_tags_and_parameter_or_derived_boolean_pairs()
     {
         using OwnedVariant str = OwnedVariant.FromText("abc");
@@ -132,7 +135,7 @@ public sealed class Wave74ValuesFixesTests
             ScalarKernel.Apply(ScalarDescriptor.Binary(ScalarOperation.Equal, 12, OperandContract.Parameter(VarType.Bool), OperandContract.Derived(VarType.Bool)), yt, yt, GeneralCtx).Failure.Case);
     }
 
-    [WindowsFact]
+    [Fact]
     public void ScalarKernel_NumericOrder_matches_r86_float_vs_decimal_rules_and_refuses_nonfinite_floats()
     {
         // evidence/r-q86-ready-gate/multi-dot-numeric-and-float-decimal-compare-accdb (753b8196ea.a1 calls 57..70)

@@ -201,14 +201,9 @@ public sealed class Wave120CorpusWorkerRunnerSafetyTests : IDisposable
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate int GetNamesDelegate(nint self, int memid, nint rgBstrNames, uint cMaxNames, nint pcNames);
 
-    [Fact]
+    [WindowsOnlyFact("Requires Windows Oracle Worker / COM.")]
     public void TypeDescriber_guards_large_names_null_bstrs_and_null_inner_typedesc()
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
         Assembly worker = LoadWorkerAssembly();
         Type describerType = worker.GetType("CalcDb.Oracle.Worker.TypeDescriber", throwOnError: true)!;
         MethodInfo namesMethod = describerType.GetMethod("Names", BindingFlags.Static | BindingFlags.NonPublic)!;

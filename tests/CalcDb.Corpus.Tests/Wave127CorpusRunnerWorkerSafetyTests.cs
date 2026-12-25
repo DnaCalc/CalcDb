@@ -1062,13 +1062,9 @@ public sealed class Wave127CorpusRunnerWorkerSafetyTests : IDisposable
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate int GetTypeInfoDelegate(nint self, uint iTInfo, int lcid, out nint ppTInfo);
 
-    [Fact]
+    [WindowsOnlyFact("Requires Windows Oracle Worker / COM.")]
     public void Dispatch_CaptureElements_captures_VT_DECIMAL_and_COM_interface_SAFEARRAYs_without_leaking()
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
         Assembly worker = LoadWorkerAssembly();
         Type dispatchType = worker.GetType("CalcDb.Oracle.Worker.Dispatch", throwOnError: true)!;
         object dispatch = Activator.CreateInstance(dispatchType, 1033)!;

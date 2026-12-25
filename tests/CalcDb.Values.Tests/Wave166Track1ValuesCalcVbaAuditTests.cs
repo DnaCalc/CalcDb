@@ -48,7 +48,7 @@ public sealed unsafe class Wave166Track1ValuesCalcVbaAuditTests
         }
     }
 
-    [WindowsFact]
+    [Fact]
     public void NegativeZero_formatting_split_and_conversions_match_r_q95_call_24()
     {
         // evidence/r-q95-ready-gate/calcvba-shared-values-format-coercion-and-errors-accdb (bf094a5daa.a1 call 24):
@@ -56,9 +56,11 @@ public sealed unsafe class Wave166Track1ValuesCalcVbaAuditTests
         // and FormatNumber/FormatCurrency/FormatPercent strip the negative sign.
         NativeVariant negZ = R8(-0.0);
         NativeVariant sngNegZ = R4(-0.0f);
-        string decSep = CultureInfo.CurrentCulture.NumberFormat.NumberDecimalSeparator;
+        // Off Windows, ScalarFormat resolves lcid=0 to 1033 (en-US) via StandIns.Format.
+        CultureInfo effectiveCulture = OperatingSystem.IsWindows() ? CultureInfo.CurrentCulture : CultureInfo.GetCultureInfo("en-US");
+        string decSep = effectiveCulture.NumberFormat.NumberDecimalSeparator;
         string zeroFixed = $"0{decSep}00";
-        string zeroCur = 0.00m.ToString("C2", CultureInfo.CurrentCulture);
+        string zeroCur = 0.00m.ToString("C2", effectiveCulture);
 
         Assert.Equal("-0", FormatText(ScalarFormat.Format(default, negZ, "General Number", 1, 1)));
         Assert.Equal(zeroFixed, FormatText(ScalarFormat.Format(default, negZ, "0.00", 1, 1)));
@@ -88,13 +90,15 @@ public sealed unsafe class Wave166Track1ValuesCalcVbaAuditTests
         Assert.Equal((short)0, (short)sgnOut.Value.Int64);
     }
 
-    [WindowsFact]
+    [Fact]
     public void Format_half_away_from_zero_vs_conversion_bankers_rounding_match_r_q95_calls_30_84()
     {
         // evidence/r-q95-ready-gate/calcvba-shared-values-format-coercion-and-errors-accdb (bf094a5daa.a1 calls 30, 84):
         // Format/FormatNumber/FormatCurrency/FormatPercent round half away from zero, while CByte/CInt/CLng/CCur
         // use banker's rounding (round half to even); Round banker's rounding is sealed in r-expr-1b/conv-round-function-digits.
-        string decSep = CultureInfo.CurrentCulture.NumberFormat.NumberDecimalSeparator;
+        // Off Windows, ScalarFormat resolves lcid=0 to 1033 (en-US) via StandIns.Format.
+        CultureInfo effectiveCulture = OperatingSystem.IsWindows() ? CultureInfo.CurrentCulture : CultureInfo.GetCultureInfo("en-US");
+        string decSep = effectiveCulture.NumberFormat.NumberDecimalSeparator;
 
         Assert.Equal("3", FormatText(ScalarFormat.Format(default, R8(2.5), "0", 1, 1)));
         Assert.Equal("4", FormatText(ScalarFormat.Format(default, R8(3.5), "0", 1, 1)));
@@ -107,8 +111,8 @@ public sealed unsafe class Wave166Track1ValuesCalcVbaAuditTests
         Assert.Equal("4", FormatText(ScalarFormat.FormatNumber(default, R8(3.5), 0, -2, -2, -2)));
         Assert.Equal($"0{decSep}01", FormatText(ScalarFormat.FormatNumber(default, R8(0.005), 2, -2, -2, -2)));
         Assert.Equal($"0{decSep}02", FormatText(ScalarFormat.FormatNumber(default, R8(0.015), 2, -2, -2, -2)));
-        Assert.Equal(0.01m.ToString("C2", CultureInfo.CurrentCulture), FormatText(ScalarFormat.FormatCurrency(default, R8(0.005), 2, -2, -2, -2)));
-        Assert.Equal(0.02m.ToString("C2", CultureInfo.CurrentCulture), FormatText(ScalarFormat.FormatCurrency(default, R8(0.015), 2, -2, -2, -2)));
+        Assert.Equal(0.01m.ToString("C2", effectiveCulture), FormatText(ScalarFormat.FormatCurrency(default, R8(0.005), 2, -2, -2, -2)));
+        Assert.Equal(0.02m.ToString("C2", effectiveCulture), FormatText(ScalarFormat.FormatCurrency(default, R8(0.015), 2, -2, -2, -2)));
         Assert.Equal($"0{decSep}01%", FormatText(ScalarFormat.FormatPercent(default, R8(0.00005), 2, -2, -2, -2)));
         Assert.Equal($"0{decSep}02%", FormatText(ScalarFormat.FormatPercent(default, R8(0.00015), 2, -2, -2, -2)));
 
@@ -163,7 +167,7 @@ public sealed unsafe class Wave166Track1ValuesCalcVbaAuditTests
         Assert.Equal(4.0, ScalarKernel.Apply(roundDesc, R8(3.5), EnUsBinCtx).Value.Double);
     }
 
-    [WindowsFact]
+    [Fact]
     public void Conversions_bounds_and_errors_match_r_q95_calls_78_to_107()
     {
         // evidence/r-q95-ready-gate/calcvba-shared-values-format-coercion-and-errors-accdb (bf094a5daa.a1 calls 78..107)
@@ -217,7 +221,7 @@ public sealed unsafe class Wave166Track1ValuesCalcVbaAuditTests
         }
     }
 
-    [WindowsFact]
+    [Fact]
     public void LikePattern_and_Surrogate_UTF16_and_StrConv_and_DateSerial_match_r_q95_and_r_q96()
     {
         // 1. evidence/r-q95-ready-gate/calcvba-shared-values-format-coercion-and-errors-accdb (bf094a5daa.a1 call 108): Like edges
