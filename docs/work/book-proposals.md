@@ -408,3 +408,21 @@ entries (NativeTextKeyTests: 15,097 of 15,133 match, the rest the kana residual 
      extend cleanly to Linux alongside Windows).
 - **Evidence & tracking.** Grounded in retained `evidence/r-lock-1-2`, `evidence/r-lock-perm`, `evidence/r-lock-3-4-txn`,
   `evidence/r-q96-ready-gate/lock-multiprocess-*`, and follow-up multi-user discriminator probes (`r-q99-ready-gate`).
+
+## I-12, I-13, and II-12 §16 (ADO vs OLE DB architecture): keep DAO, ADO, and OLE DB as peer adapters over the shared engine (owner decision, 2026-12-25)
+
+- **Book v1.1.** `I-12` and `I-13` describe CalcDb ADO's direct native-file adapter as an interim route that should stay
+  separable so ADO can later be refactored onto CalcDb's OLE DB provider.
+- **Decision (owner, 2026-12-25).** Keep DAO and ADO as first-class peer adapters tightly integrated directly over the
+  shared engine (`CalcDb.Com.Core`, `CalcDb.Isam`, `CalcDb.Sql`, `CalcDb.Catalog`, `CalcDb.Storage`) rather than
+  layering CalcDb ADO on top of CalcDb's OLE DB COM ABI:
+  1. ADO is a mainstream primary ACE/CalcDb interface requiring tight engine integration, full performance, and exact
+     compatibility (including `ADOX`, `Seek`/`Index`, `MSPersist`, `Stream`, 16 `OpenSchema` rowsets, and locking/staleness
+     semantics), whereas OLE DB is a specialized late-COM consumer surface.
+  2. CalcDb ADO is not a general-purpose multi-provider library (`PRD-03`); routing it through `DBBINDING`/`HACCESSOR`/`HROW`
+     marshaling adds unnecessary double-hop overhead and ties portable ADO semantics to Windows-only OLE DB C-ABI structs
+     ahead of Linux/CalcVBA and future Rust ports.
+  3. Deduplicate shared metadata and session logic *underneath* both adapters in `CalcDb.Com.Core` (for example, shared
+     schema rowset builders and Jet/ACE property/connection-string helpers), while keeping OLE DB as a peer adapter for
+     direct OLE DB consumers (`System.Data.OleDb`, native OLE DB clients, or Windows `msado15.dll` pointed at
+     `CalcDb.OLEDB.12.0`).
