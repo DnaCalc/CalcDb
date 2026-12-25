@@ -270,14 +270,15 @@ public sealed class Wave153R87Text0Q77DerivedAndComplexDeleteTests
             Assert.Equal(3u, ReadVersionHistoryRowCount(dbDel.Image.Snapshot()));
             Assert.Equal(1u, ReadTableRowCount(dbDel.Image.Snapshot(), "TCx"));
 
-            // Negative boundaries: unfiltered DELETE FROM TCx and BeginTrans DELETE stay refused.
-            ActionOutcome delAll = ActionExecutor.Execute("DELETE FROM TCx", dbDel, options: 128);
-            Assert.False(delAll.Succeeded);
-            Assert.Contains("ComplexRowDelete", delAll.Failure!.Message, StringComparison.Ordinal);
-
+            // Negative boundaries: BeginTrans filtered DELETE and BeginTrans unfiltered DELETE stay refused
+            // (autocommit unfiltered DELETE FROM T with complex + AppendOnly is now admitted per evidence/r-q101-ready-gate/edit-complex-row-delete-accdb c0d0f99ec8.a1 call 391).
             Assert.Null(dbDel.Workspace.BeginTrans());
             try
             {
+                ActionOutcome delAllTxn = ActionExecutor.Execute("DELETE FROM TCx", dbDel, options: 128);
+                Assert.False(delAllTxn.Succeeded);
+                Assert.True(delAllTxn.Failure!.IsNotModelled);
+
                 ActionOutcome delTxn = ActionExecutor.Execute("DELETE FROM TCx WHERE Title = 'p1'", dbDel, options: 128);
                 Assert.False(delTxn.Succeeded);
                 Assert.Contains("ComplexRowDelete", delTxn.Failure!.Message, StringComparison.Ordinal);

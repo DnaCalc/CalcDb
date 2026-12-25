@@ -286,8 +286,10 @@ public sealed class Wave147R86DdlFkUqCounterTests
                 ActionExecutor.Execute("CREATE TABLE FkAdo (B LONG, CONSTRAINT FK_Ado FOREIGN KEY (B) REFERENCES P1 (A))", db, DbFailOnError, source: ActionErrorSource.Ado).Failure?.NotModelled);
             Assert.Equal("NotModelled.DdlForeignKey",
                 ActionExecutor.Execute("CREATE TABLE FkAnonAdo (B LONG REFERENCES P1 (A))", db, DbFailOnError, source: ActionErrorSource.Ado).Failure?.NotModelled);
+            // 2-table ADO DROP TABLE T1, T2 is now admitted (evidence/r-q100-ready-gate/ddl-alter-and-multidrop-edges-accdb-mdb
+            // d63ac5c958.a1 calls 212, 367); 3-table ADO multi-drop stays refused by name.
             Assert.Equal("NotModelled.DdlMultiDropTable",
-                ActionExecutor.Execute("DROP TABLE T1, T2", db, DbFailOnError, source: ActionErrorSource.Ado).Failure?.NotModelled);
+                ActionExecutor.Execute("DROP TABLE T1, T2, P1", db, DbFailOnError, source: ActionErrorSource.Ado).Failure?.NotModelled);
             Assert.Equal("NotModelled.DdlCounterSingleArg",
                 ActionExecutor.Execute("CREATE TABLE C1Ado (ID COUNTER(1), V LONG)", db, DbFailOnError, source: ActionErrorSource.Ado).Failure?.NotModelled);
 
@@ -449,8 +451,10 @@ public sealed class Wave147R86DdlFkUqCounterTests
             // evidence/r-q89-ready-gate/ddl-char-fixed-and-zero-col-fk-ref-accdb-mdb (f7209ae831.a1 mdb-p3 Cc29):
             // unnamed 1-col Long FK without PK on shared Jet 4 MDB is now admitted; named no-PK FK on MDB stays refused.
             Assert.True(ActionExecutor.Execute("CREATE TABLE FkAnonMdb (B LONG REFERENCES P1 (A))", mdb, DbFailOnError).Succeeded);
+            // 2-table Jet 4 MDB DROP TABLE T1, T2 is now admitted (evidence/r-q100-ready-gate/ddl-alter-and-multidrop-edges-accdb-mdb
+            // d63ac5c958.a1 calls 354, 367); 3-table Jet 4 MDB multi-drop stays refused by name.
             Assert.Equal("NotModelled.DdlMultiDropTable",
-                ActionExecutor.Execute("DROP TABLE T1, T2", mdb, DbFailOnError).Failure?.NotModelled);
+                ActionExecutor.Execute("DROP TABLE T1, T2, P1", mdb, DbFailOnError).Failure?.NotModelled);
             Assert.Equal("NotModelled.SchemaWriter",
                 ActionExecutor.Execute("CREATE TABLE C1Mdb (ID COUNTER(1), V LONG)", mdb, DbFailOnError).Failure?.NotModelled);
         }

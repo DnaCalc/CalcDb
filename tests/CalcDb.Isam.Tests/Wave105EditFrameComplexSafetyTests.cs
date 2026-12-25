@@ -250,11 +250,20 @@ public sealed class Wave105EditFrameComplexSafetyTests
         RowId firstRow = tCur.CurrentRow!.Value;
         using var tFrame = new EditFrame(tCtx, tCur, s.Workspace);
 
-        // 1a. EditFrame.Delete refuses cleanly before mutating disk or backing tables.
-        UpdateOutcome delOut = tFrame.Delete();
-        Assert.False(delOut.Succeeded);
-        Assert.Equal(MutationOpen.ColumnType, delOut.Open);
-        Assert.Contains("NotModelled.Edit.ComplexRowDelete", delOut.Detail, StringComparison.Ordinal);
+        // 1a. Transactional TableCursor EditFrame.Delete refuses cleanly before mutating disk or backing tables
+        // (autocommit TableCursor Delete is now admitted per evidence/r-q101-ready-gate/edit-complex-row-delete-accdb c0d0f99ec8.a1 call 370).
+        Assert.Null(s.Workspace.BeginTrans());
+        try
+        {
+            UpdateOutcome delOut = tFrame.Delete();
+            Assert.False(delOut.Succeeded);
+            Assert.Equal(MutationOpen.ColumnType, delOut.Open);
+            Assert.Contains("NotModelled.Edit.ComplexRowDelete", delOut.Detail, StringComparison.Ordinal);
+        }
+        finally
+        {
+            Assert.True(s.Workspace.Rollback().Succeeded);
+        }
         Assert.Equal(before, s.File.Snapshot());
 
         // 1b. EditFrame.DeleteEveryRow refuses cleanly before mutating disk or backing tables.

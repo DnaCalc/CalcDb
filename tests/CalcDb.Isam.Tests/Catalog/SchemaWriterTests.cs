@@ -2438,7 +2438,8 @@ public sealed partial class SchemaWriterTests
             // evidence/r-q54-excl-ddl-ix-cmd/second-fk-negid-and-lvalchild-accdb and second-fk-negid-and-lvalchild-mdb.
         }
 
-        // Populated child table with orphan rows (T holds K in {20, 10}, while P_Empty has no rows) refuses ALTER TABLE ADD CONSTRAINT FOREIGN KEY without writing.
+        // Populated child table with orphan rows (T holds K in {20, 10}, while P_Empty has no rows) fails SQL ALTER TABLE ADD CONSTRAINT FOREIGN KEY with ACE 3379 and 0 bytes written
+        // (evidence/r-q100-ready-gate/ddl-alter-and-multidrop-edges-accdb-mdb d63ac5c958.a1 calls 155, 316).
         byte[] popStart = Kept.AfterSetupImage("alt-fk-rows-accdb-dao");
         using (var session = new Session(popStart))
         {
@@ -2451,7 +2452,7 @@ public sealed partial class SchemaWriterTests
                 3, 3);
             Assert.False(orphanRefusal.Succeeded);
             Assert.False(orphanRefusal.PublishedAny);
-            Assert.Contains("no matching row", orphanRefusal.Refused?.NotWritten);
+            Assert.Equal(3379, orphanRefusal.Refused?.Error);
             Assert.Equal(beforeOrphanFk, session.File.Snapshot());
         }
     }

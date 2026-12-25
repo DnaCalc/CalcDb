@@ -376,15 +376,17 @@ public sealed class Wave160R90DdlAndB999Tests
             Assert.True(expIdx.Failure?.IsNotModelled);
         }
 
-        // Unrecorded neighbour 3: populated ALTER COLUMN LONG NULL on Jet 4 MDB stays refused by name.
+        // evidence/r-q100-ready-gate/ddl-alter-and-multidrop-edges-accdb-mdb (d63ac5c958.a1 call 285):
+        // populated ALTER COLUMN LONG NULL on shared Jet 4 MDB is now admitted as a 0-byte no-op; exclusive Jet 4 MDB stays refused by name.
         byte[] emptyMdb = NewDatabaseSynthesizer.SynthesizeImage(NewDatabaseRequest.Jet4MdbGeneral(new DateTime(2026, 12, 20, 0, 0, 0, DateTimeKind.Utc)), D);
         using (var db = new WritableSqlFixture(emptyMdb))
         {
             Assert.True(ActionExecutor.Execute("CREATE TABLE T (ID LONG CONSTRAINT PK_T PRIMARY KEY, B LONG NOT NULL)", db, DbFailOnError).Succeeded);
             Assert.True(ActionExecutor.Execute("INSERT INTO T (ID, B) VALUES (1, 10)", db, DbFailOnError).Succeeded);
+            byte[] beforeMdbClear = db.Image.Snapshot();
             ActionOutcome mdbClearReq = ActionExecutor.Execute("ALTER TABLE T ALTER COLUMN B LONG NULL", db, DbFailOnError);
-            Assert.False(mdbClearReq.Succeeded);
-            Assert.True(mdbClearReq.Failure?.IsNotModelled);
+            Assert.True(mdbClearReq.Succeeded, mdbClearReq.Failure?.ToString());
+            Assert.Equal(beforeMdbClear, db.Image.Snapshot());
         }
 
         // Unrecorded neighbour 4: populated ALTER COLUMN LONG NULL on exclusive ACCDB stays refused by name.
