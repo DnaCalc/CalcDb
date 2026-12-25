@@ -571,12 +571,15 @@ public sealed unsafe class Wave167R97PropsCompactXprocTests : IDisposable
         AssertDaoError(Method(h1, "OpenRecordset", $"SELECT * FROM [MS Access;DATABASE={src}].SrcT ORDER BY Id", 4), 3251, "DAO.Database", DaoErrors.NotSupportedForType);
         AssertDaoError(Method(h1, "Execute", $"INSERT INTO SrcT (Id, V, S) IN '{src}' VALUES (4, 40, 'four')", DbFailOnError), 3251, "DAO.Database", DaoErrors.NotSupportedForType);
         AssertDaoError(Method(h1, "Execute", $"UPDATE SrcT IN '{src}' SET V = 44, S = 'four-u' WHERE Id = 4", DbFailOnError), 3251, "DAO.Database", DaoErrors.NotSupportedForType);
+        // evidence/r-q102-ready-gate/action-joined-readonly-and-external-in-accdb-mdb (8d25b5407e.a1 calls 179, 347):
+        // Options=128 DELETE FROM <T> IN '<file>' fails DAO 3251 on ACCDB and Jet 4 MDB.
+        AssertDaoError(Method(h1, "Execute", $"DELETE FROM SrcT IN '{src}' WHERE Id = 1", DbFailOnError), 3251, "DAO.Database", DaoErrors.NotSupportedForType);
         AssertDaoError(Method(h1, "OpenRecordset", $"SELECT * FROM SrcT IN '{missing}'", 4), 3024, "DAO.Database", DaoErrors.FileNotFound(missing));
 
-        // Negative boundaries stay refused by name (cross-format IN, Type=2 BracketDot, DELETE IN, Options=0 INSERT...VALUES/UPDATE, MDB InEmptyWithConnect).
+        // Negative boundaries stay refused by name (cross-format IN, Type=2 BracketDot, Options=0 INSERT...VALUES/UPDATE/DELETE, MDB InEmptyWithConnect).
         AssertNotModelled(Method(h1, "OpenRecordset", $"SELECT * FROM SrcT IN '{crossFmt}' ORDER BY Id", 4), "NotModelled.ExternalSource");
         AssertNotModelled(Method(h1, "OpenRecordset", $"SELECT * FROM [;DATABASE={src}].SrcT ORDER BY Id", 2), "NotModelled.ExternalSource");
-        AssertNotModelled(Method(h1, "Execute", $"DELETE FROM SrcT IN '{src}' WHERE Id = 1", DbFailOnError), "NotModelled.ExternalDatabaseAction");
+        AssertNotModelled(Method(h1, "Execute", $"DELETE FROM SrcT IN '{src}' WHERE Id = 1", 0), "NotModelled.ExternalDatabaseAction");
         AssertNotModelled(Method(h1, "Execute", $"INSERT INTO SrcT (Id, V, S) IN '{src}' VALUES (4, 40, 'four')", 0), "NotModelled.ExternalDatabaseAction");
         AssertNotModelled(Method(h1, "Execute", $"UPDATE SrcT IN '{src}' SET V = 44, S = 'four-u' WHERE Id = 4", 0), "NotModelled.ExternalDatabaseAction");
         if (mdb)

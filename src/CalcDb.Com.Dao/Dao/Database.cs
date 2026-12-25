@@ -2630,8 +2630,19 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             return CallResult.Fail(Failure.NotImplemented("DAO.TableDefs.Delete on a system table (not recorded)"));
         }
-        if (SharedHold(entry.Name) != TableHold.None)
+        TableHold hold = SharedHold(entry.Name);
+        if (hold != TableHold.None)
         {
+            // evidence/r-q102-ready-gate/ddl-txn-overlay-inuse-and-draft-props-accdb-mdb (6ca1ce97e1.a1 calls 125, 135, 145, 280):
+            // holding any table-type (1), dynaset (2), or SELECT snapshot (4) Recordset on a local table at depth 0
+            // fails DAO TableDefs.Delete with 3211 ("already in use") from DAO.TableDefs on ACCDB and Jet 4 MDB.
+            if (hold == TableHold.Locked
+                && entry.Type == 1
+                && _workspace.Transactions.Depth == 0
+                && (Profile.IsAce || Profile.Format == FileFormat.Jet4))
+            {
+                return tableDefs.Fail(3211, DaoErrors.TableInUse(entry.Name));
+            }
             return CallResult.Fail(Failure.NotModelled("NotModelled.TableDefsDeleteInUse", $"DAO.TableDefs.Delete('{entry.Name}') while the table is held open by a Recordset (not recorded)"));
         }
         TransactionCoordinator workspace = _workspace.Transactions;
@@ -3886,6 +3897,15 @@ internal sealed unsafe class DatabaseObject : DaoObject
         }
         if (ReadOnly)
         {
+            // evidence/r-q102-ready-gate/action-joined-readonly-and-external-in-accdb-mdb (8d25b5407e.a1 calls 162, 330):
+            // shared read-only OpenDatabase(path, False, True) alone on ACCDB and Jet 4 MDB fails TableDefs.Append with 3027 from DAO.TableDefs.
+            if (!Exclusive
+                && !EverHadWriterPeer
+                && !Engine.Sessions.Any(d => !ReferenceEquals(d, this) && !d.Closed && !d.ReadOnly && string.Equals(d.Name, Name, StringComparison.OrdinalIgnoreCase))
+                && (Profile.IsAce || Profile.Format == FileFormat.Jet4))
+            {
+                return tableDefs.Fail(3027, DaoErrors.ReadOnly);
+            }
             return CallResult.Fail(Failure.NotImplemented("TableDefs.Append on a read-only Database (ACE's refusal is not recorded)"));
         }
         if (InheritedWritable)

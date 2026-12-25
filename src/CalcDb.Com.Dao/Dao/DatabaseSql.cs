@@ -1566,7 +1566,7 @@ internal static class ActionRoute
                         && (database.Profile.IsAce || database.Profile.Format == FileFormat.Jet4)
                         && !database.ReadOnly
                         && options is 0 or 128
-                        && parseFailure!.NotModelled is "NotModelled.ExternalDatabaseAction" or "NotModelled.ExternalSource"
+                        && parseFailure!.NotModelled is "NotModelled.ExternalDatabaseAction" or "NotModelled.ExternalSource" or "NotModelled.ExternalDatabase"
                         && ExternalInClauseRoute.TryExecute(database, caller, sql, options, ref recordsAffected) is { } externalResult)
                     {
                         return externalResult;
@@ -1731,6 +1731,22 @@ internal static class ActionRoute
             recordsAffected.Fail();
             database.ClearDdlRecordsAffectedOverride();
             return caller.Fail(3211, SqlMessages.TableInUse(alterAdd.TableName));
+        }
+        if (ddl
+            && source == ActionErrorSource.Database
+            && (database.Profile.IsAce || database.Profile.Format == FileFormat.Jet4)
+            && database.Workspace.Transactions.Depth == 0
+            && options == 128
+            && outcome.Failure is { IsNotModelled: true, NotModelled: "NotModelled.DdlTableInUsePrecedence" } dropIndexedInUseFailure
+            && dropIndexedInUseFailure.Message.Contains("meets ALTER TABLE error (3280)", StringComparison.Ordinal)
+            && ddlParsed is AlterTableStatement { Action: DropColumnsAlterAction { ColumnNames.Count: 1 } } alterDropIndexed)
+        {
+            // evidence/r-q102-ready-gate/ddl-txn-overlay-inuse-and-draft-props-accdb-mdb (6ca1ce97e1.a1 calls 120, 131, 141, 277):
+            // holding table-type (1), dynaset (2), or SELECT snapshot (4) on a table fails ALTER TABLE DROP COLUMN
+            // of an indexed column with 3211 strictly before 3280 on ACCDB and Jet 4 MDB (depth 0, dbFailOnError=128).
+            recordsAffected.Fail();
+            database.ClearDdlRecordsAffectedOverride();
+            return caller.Fail(3211, SqlMessages.TableInUse(alterDropIndexed.TableName));
         }
         if (source == ActionErrorSource.Database
             && outcome.Failure is { IsNotModelled: true, NotModelled: "NotModelled.ExecuteOptions" }
@@ -2640,15 +2656,19 @@ internal static class ActionRoute
         }
         if (failure.IsNotModelled)
         {
-            // Read-only ACCDB alone (!ReadWriteBeside): surface the SQL layer's structured ReadOnlyInfo for recorded
+            // Read-only ACCDB / Jet 4 MDB alone (!ReadWriteBeside): surface the SQL layer's structured ReadOnlyInfo for recorded
             // Database.Execute forms:
-            // - INSERT ... VALUES (3073): shared options 0 / 128 (r-q18-statements/ro-ins-plain, ro-ins-fail) and
-            //   exclusive options 128 (r-q18-statements/ro-excl-ins-fail).
-            // - DDL (3370: DROP/CREATE TABLE, CREATE INDEX, ALTER TABLE ADD COLUMN), UPDATE (3073), DELETE (3086):
-            //   shared open with options 0 (r-q43-schema-lval-index/ro-ddl-disc-accdb calls 11-16).
+            // - INSERT ... VALUES (3073): shared options 0 / 128 (r-q18-statements/ro-ins-plain, ro-ins-fail;
+            //   evidence/r-q102-ready-gate/action-joined-readonly-and-external-in-accdb-mdb 8d25b5407e.a1 calls 125, 293)
+            //   and exclusive options 128 (r-q18-statements/ro-excl-ins-fail).
+            // - UPDATE (3073), DELETE (3086): shared open options 0 (r-q43-schema-lval-index/ro-ddl-disc-accdb calls 15-16,
+            //   r-q54-excl-ddl-ix-cmd) and options 128 (8d25b5407e.a1 calls 129, 133, 297, 301) on ACCDB and Jet 4 MDB.
+            // - DDL (3370: DROP/CREATE TABLE, CREATE INDEX, ALTER TABLE ADD COLUMN): shared open ACCDB options 0 / 128
+            //   (ro-ddl-disc-accdb calls 11-14; 8d25b5407e.a1 calls 141, 145, 149, 153) and Jet 4 MDB options 128
+            //   (8d25b5407e.a1 calls 309, 313, 317, 321).
             // A read-only handle opened before a read/write binding of the same file (ACCDB and Jet 4 MDB, same and two
             // Workspaces): INSERT ... VALUES with options 128 is 3073 (W-05 6xzx, r-q46-dao-ddl-multi/mh-rwro-* call 102).
-            // Unrecorded cases (ReadOnlyInfo null, unrecorded options/exclusive combinations, QueryDef.Execute, MDB alone,
+            // Unrecorded cases (ReadOnlyInfo null, exclusive non-INSERT, QueryDef.Execute, Jet 4 MDB DDL options 0,
             // other statements beside a writer) stay refused by name as NotModelled.ReadOnlyAction.
             if (failure.NotModelled == "NotModelled.ReadOnlyAction"
                 && failure.ReadOnlyInfo is { } readOnlyInfo
@@ -2657,8 +2677,7 @@ internal static class ActionRoute
                 && (ReadWriteBeside(database)
                     ? isInsertValues && options == 128
                     : !database.EverHadWriterPeer
-                        && (database.Profile.IsAce || readOnlyInfo.Number is 3073 or 3086)
-                        && IsRecordedReadOnlyAloneMode(database.Exclusive, options, isInsertValues)))
+                        && IsRecordedReadOnlyAloneMode(database.Profile.IsAce, database.Exclusive, options, isInsertValues, readOnlyInfo.Number)))
             {
                 recordsAffected.Fail();
                 if (ReferenceEquals(caller, database))
@@ -2691,10 +2710,10 @@ internal static class ActionRoute
         return caller.Fail(failure.Number, failure.Message);
     }
 
-    private static bool IsRecordedReadOnlyAloneMode(bool exclusive, int options, bool isInsertValues) =>
+    private static bool IsRecordedReadOnlyAloneMode(bool isAce, bool exclusive, int options, bool isInsertValues, int errorNumber) =>
         isInsertValues
             ? (!exclusive && options is 0 or 128) || (exclusive && options == 128)
-            : !exclusive && options == 0;
+            : !exclusive && (isAce || errorNumber is 3073 or 3086 ? options is 0 or 128 : options == 128);
 
     private static bool IsInsertValues(string sql)
     {
@@ -2794,10 +2813,16 @@ file static class ExternalInClauseRoute
             }
             return null;
         }
-        // evidence/r-q97-ready-gate/linked-tables-in-clause-and-ddl-refreshed-accdb-mdb (0d00124a46.a1 calls 41-42, 158-159):
-        // Options=128 (dbFailOnError) INSERT INTO T (<cols>) IN '<file>' VALUES (...) and UPDATE T IN '<file>' SET ... -> 3251.
+        // evidence/r-q97-ready-gate/linked-tables-in-clause-and-ddl-refreshed-accdb-mdb (0d00124a46.a1 calls 41-42, 158-159),
+        // evidence/r-q102-ready-gate/action-joined-readonly-and-external-in-accdb-mdb (8d25b5407e.a1 calls 173-182, 341-350):
+        // Options=128 (dbFailOnError) INSERT VALUES, INSERT SELECT (local source), UPDATE, DELETE, and SELECT INTO targeting
+        // IN '<file>' on ACCDB and Jet 4 MDB fail DAO 3251 without mutating the external database.
         if (options == 128
-            && (TryParseInsertValuesWithIn(sql, out string actionPath) || TryParseUpdateWithIn(sql, out actionPath))
+            && (TryParseInsertValuesWithIn(sql, out string actionPath)
+                || TryParseInsertSelectLocalSourceWithTargetIn(sql, out actionPath)
+                || TryParseUpdateWithIn(sql, out actionPath)
+                || TryParseDeleteWithIn(sql, out actionPath)
+                || TryParseSelectIntoTargetIn(sql, out actionPath))
             && IsExternalSameFormatTarget(database, actionPath, out _, out _, out _, out _, out _)
             && TryOpenSameFormatTarget(database, actionPath, out _, out _))
         {
@@ -3540,5 +3565,132 @@ file static class ExternalInClauseRoute
             i++;
         }
         return false;
+    }
+
+    private static bool TryParseInsertSelectLocalSourceWithTargetIn(string sql, out string targetPath)
+    {
+        targetPath = "";
+        int i = 0;
+        SkipWs(sql, ref i);
+        if (!TakeWord(sql, ref i, "INSERT") || !TakeWord(sql, ref i, "INTO") || !TakeIdentifier(sql, ref i))
+        {
+            return false;
+        }
+        SkipWs(sql, ref i);
+        if (i >= sql.Length || sql[i] != '(')
+        {
+            return false;
+        }
+        i++;
+        if (!ScanColumnList(sql, ref i))
+        {
+            return false;
+        }
+        if (!TakeWord(sql, ref i, "IN") || !TakeSingleQuoted(sql, ref i, out targetPath) || targetPath.Length == 0)
+        {
+            return false;
+        }
+        if (!TakeWord(sql, ref i, "SELECT") || !ScanToTopLevelFrom(sql, ref i))
+        {
+            return false;
+        }
+        if (!TakeIdentifier(sql, ref i))
+        {
+            return false;
+        }
+        return ScanOptionalWhereAndEnd(sql, ref i);
+    }
+
+    private static bool TryParseDeleteWithIn(string sql, out string targetPath)
+    {
+        targetPath = "";
+        int i = 0;
+        SkipWs(sql, ref i);
+        if (!TakeWord(sql, ref i, "DELETE") || !TakeWord(sql, ref i, "FROM") || !TakeIdentifier(sql, ref i))
+        {
+            return false;
+        }
+        if (!TakeWord(sql, ref i, "IN") || !TakeSingleQuoted(sql, ref i, out targetPath) || targetPath.Length == 0)
+        {
+            return false;
+        }
+        return ScanOptionalWhereAndEnd(sql, ref i);
+    }
+
+    private static bool TryParseSelectIntoTargetIn(string sql, out string targetPath)
+    {
+        targetPath = "";
+        int i = 0;
+        SkipWs(sql, ref i);
+        if (!TakeWord(sql, ref i, "SELECT"))
+        {
+            return false;
+        }
+        int depth = 0;
+        bool sawProjection = false;
+        bool foundInto = false;
+        while (i < sql.Length)
+        {
+            SkipWs(sql, ref i);
+            if (i >= sql.Length)
+            {
+                break;
+            }
+            if (depth == 0 && sawProjection && TakeWord(sql, ref i, "INTO"))
+            {
+                foundInto = true;
+                break;
+            }
+            if (!AdvanceToken(sql, ref i, ref depth))
+            {
+                return false;
+            }
+            sawProjection = true;
+        }
+        if (!foundInto || !TakeIdentifier(sql, ref i) || !TakeWord(sql, ref i, "IN") || !TakeSingleQuoted(sql, ref i, out targetPath) || targetPath.Length == 0)
+        {
+            return false;
+        }
+        if (!TakeWord(sql, ref i, "FROM") || !TakeIdentifier(sql, ref i))
+        {
+            return false;
+        }
+        return ScanOptionalWhereAndEnd(sql, ref i);
+    }
+
+    private static bool ScanOptionalWhereAndEnd(string sql, ref int i)
+    {
+        SkipWs(sql, ref i);
+        if (TakeWord(sql, ref i, "WHERE"))
+        {
+            int depth = 0;
+            bool sawWhereTokens = false;
+            while (i < sql.Length)
+            {
+                SkipWs(sql, ref i);
+                if (i >= sql.Length)
+                {
+                    break;
+                }
+                if (depth == 0 && sql[i] == ';')
+                {
+                    i++;
+                    SkipWs(sql, ref i);
+                    return sawWhereTokens && i == sql.Length;
+                }
+                if (!AdvanceToken(sql, ref i, ref depth))
+                {
+                    return false;
+                }
+                sawWhereTokens = true;
+            }
+            return depth == 0 && sawWhereTokens;
+        }
+        if (i < sql.Length && sql[i] == ';')
+        {
+            i++;
+            SkipWs(sql, ref i);
+        }
+        return i == sql.Length;
     }
 }

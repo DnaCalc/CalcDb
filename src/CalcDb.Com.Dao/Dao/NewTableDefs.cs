@@ -291,10 +291,11 @@ internal sealed unsafe class NewTableDefObject : DaoObject
             return null;
         }
         bool targetIsJet4 = _database.Profile.Format == FileFormat.Jet4;
+        bool targetIsExclusive = _database.Exclusive;
         List<NewField> fields = [];
         foreach (NewFieldObject f in Fields.Members)
         {
-            if (f.ToNewField(forAttachedTable: false, out string? fieldNotWritten, out string? fieldNotModelled, targetIsJet4) is not { } field)
+            if (f.ToNewField(forAttachedTable: false, out string? fieldNotWritten, out string? fieldNotModelled, targetIsJet4, targetIsExclusive) is not { } field)
             {
                 notWritten = fieldNotWritten;
                 notModelledCode = fieldNotModelled;
@@ -911,7 +912,7 @@ internal sealed unsafe class NewFieldObject : DaoObject
         return result;
     }
 
-    public NewField? ToNewField(bool forAttachedTable, out string? notWritten, out string? notModelledCode, bool targetIsJet4 = false)
+    public NewField? ToNewField(bool forAttachedTable, out string? notWritten, out string? notModelledCode, bool targetIsJet4 = false, bool targetIsExclusive = false)
     {
         notWritten = null;
         notModelledCode = null;
@@ -954,11 +955,13 @@ internal sealed unsafe class NewFieldObject : DaoObject
                 notWritten = $"TableDefs.Append of a field of DAO type {Type} with dbAutoIncrField (16) is not recorded (Text DAO 3001 is recorded in r-q49-dt2-draftprops/draft-props-errors-*)";
                 return null;
             }
-            // evidence/r-q77-lab-ready-gate/querydef-action-params-tabledefs-append-and-ansi92-ddl (d131660665.a1 seq 124, 144, 169, 194, 229, 249, 269, 294):
-            // ACCDB draft dbLong with Attributes = 17 (dbFixedField | dbAutoIncrField) lowers to AutoNumber (NewFieldType.Counter).
+            // evidence/r-q77-lab-ready-gate/querydef-action-params-tabledefs-append-and-ansi92-ddl (d131660665.a1 seq 124, 144, 169, 194, 229, 249, 269, 294),
+            // evidence/r-q102-ready-gate/ddl-txn-overlay-inuse-and-draft-props-accdb-mdb (6ca1ce97e1.a1 calls 186, 200, 212[0].3, 304, 308, 316[0].3):
+            // ACCDB (shared or exclusive) and shared Jet 4 MDB same-format draft dbLong with Attributes = 17 (dbFixedField | dbAutoIncrField)
+            // lower to AutoNumber (NewFieldType.Counter); exclusive Jet 4 MDB stays refused by name.
             bool allowedDraftAttrs = _attributes == 0
                 || (!IsAttachedDecimal && _attributes == 16 && Type is DbLong or DbGUID or DbText)
-                || (!IsAttachedDecimal && !(_isJet4 || targetIsJet4) && _attributes == 17 && Type == DbLong)
+                || (!IsAttachedDecimal && _isJet4 == targetIsJet4 && (!targetIsJet4 || !targetIsExclusive) && _attributes == 17 && Type == DbLong)
                 || (!IsAttachedDecimal && _attributes == 1 && Type == DbLong)
                 || (!IsAttachedDecimal && _attributes == 2 && Type == DbText);
             if (!allowedDraftAttrs)
@@ -1102,20 +1105,28 @@ internal sealed unsafe class NewFieldObject : DaoObject
 
     private CallResult SetType(nint value)
     {
-        if (Args.Int32(value, null) is not (DbLong or DbText) and var type)
+        if (Args.Int32(value, null) is not int typeVal)
         {
-            return CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldType", $"a draft field's Type put of {type?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "a value that is not a number"} (dbLong and dbText are accepted)"));
+            return CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldType", "a draft field's Type put of a value that is not a number (dbLong, dbText, and dbMemo are accepted)"));
         }
-        short newType = (short)Args.Int32(value, null)!.Value;
-        // BUG-CRB-090: keep draft Size aligned with CreateField's recorded defaults when Type changes
-        // (evidence/r-dao-1-err-1/draft-tabledef-field calls 50, 52: dbLong Size=4 and Type put to dbText;
-        // evidence/r-q46-dao-ddl-multi/cf-text-default-accdb: omitted dbText Size=0 persisted as 255 chars;
-        // exact post-SetType draft Field.Size readback on ACE 16 stays open for dedicated oracle verification).
+        if (typeVal == 999)
+        {
+            // evidence/r-q102-ready-gate/ddl-txn-overlay-inuse-and-draft-props-accdb-mdb (6ca1ce97e1.a1 call 190):
+            // invalid draft Field.Type = 999 fails DAO 3259 ("Invalid field data type.") from DAO.Field without IErrorInfo.
+            return Fail(3259, DaoErrors.InvalidFieldType);
+        }
+        if (typeVal is not (DbLong or DbText or DbMemo))
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldType", $"a draft field's Type put of {typeVal.ToString(System.Globalization.CultureInfo.InvariantCulture)} (dbLong, dbText, and dbMemo are accepted)"));
+        }
+        short newType = (short)typeVal;
+        // BUG-CRB-090 + evidence/r-q102-ready-gate/ddl-txn-overlay-inuse-and-draft-props-accdb-mdb (6ca1ce97e1.a1 calls 178-180, 299-301):
+        // keep draft Size aligned with CreateField's recorded defaults when Type changes (dbLong -> 4, dbText/dbMemo -> 0).
         if (newType == DbLong)
         {
             Size = 4;
         }
-        else if (newType == DbText && Type != DbText)
+        else if ((newType == DbText && Type != DbText) || newType == DbMemo)
         {
             Size = 0;
         }
@@ -1126,8 +1137,22 @@ internal sealed unsafe class NewFieldObject : DaoObject
         return CallResult.Nothing;
     }
 
-    private CallResult SetSize(nint value) =>
-        CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldSizePut", "Field.Size put on an unappended draft Field is not recorded"));
+    private CallResult SetSize(nint value)
+    {
+        // evidence/r-q102-ready-gate/ddl-txn-overlay-inuse-and-draft-props-accdb-mdb (6ca1ce97e1.a1 calls 175, 177, 180, 182, 188, 298, 301):
+        // positive Int32 Field.Size put on an unappended draft dbText or dbLong Field (pre- or post-Fields.Append)
+        // is accepted (including >255 on Text until TableDefs.Append and Size=8 on Long which persists as 4).
+        if (Args.Int32(value, null) is int sizeVal
+            && sizeVal > 0
+            && !IsAttachedDecimal
+            && ExtendedKind == DraftExtendedKind.None
+            && Type is DbText or DbLong)
+        {
+            Size = sizeVal;
+            return CallResult.Nothing;
+        }
+        return CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldSizePut", "Field.Size put on an unappended draft Field is not recorded"));
+    }
 
     private CallResult SetAttributes(nint value)
     {
