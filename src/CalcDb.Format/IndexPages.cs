@@ -1,3 +1,6 @@
+using System.Buffers.Binary;
+using System.Numerics;
+
 namespace CalcDb.Format;
 
 /// <summary>
@@ -147,32 +150,89 @@ public static class IndexPages
         int prefixLength = (int)r.PrefixLength.Read(page);
         ReadOnlySpan<byte> mask = page.Slice(r.EntryMaskOffset, r.EntryMaskBytes);
         ReadOnlySpan<byte> payload = page.Slice(r.EntryAreaOffset, r.EntryAreaBytes);
-        // Check and count the boundaries first, so the directory is one array of the exact size.
-        int count = 0;
-        for (int b = 0; b < mask.Length * 8; b++)
+        // Check and count the boundaries first in 64-bit word steps (w195-speed), so the directory is one array of the
+        // exact size and invalid bits are refused in exact ascending bit order.
+        int maskLen = mask.Length;
+        if (maskLen > 0 && (mask[0] & 1) != 0)
         {
-            if ((mask[b / 8] & (1 << (b % 8))) == 0)
+            failure = "boundary bit 0 cannot end a nonempty entry";
+            return null;
+        }
+        int entryAreaBytes = r.EntryAreaBytes;
+        int count = 0;
+        int byteIdx = 0;
+        while (byteIdx + 8 <= maskLen)
+        {
+            ulong word = BinaryPrimitives.ReadUInt64LittleEndian(mask.Slice(byteIdx, 8));
+            if (word != 0)
             {
-                continue;
+                int baseBit = byteIdx * 8;
+                if (baseBit + 63 > entryAreaBytes)
+                {
+                    int limit = entryAreaBytes - baseBit;
+                    ulong outOfRange = limit < 0 ? word : (limit >= 63 ? 0UL : word >> (limit + 1));
+                    if (outOfRange != 0)
+                    {
+                        int badBit = (limit < 0 ? baseBit : entryAreaBytes + 1) + BitOperations.TrailingZeroCount(outOfRange);
+                        failure = $"boundary {badBit} claims an end outside the {entryAreaBytes}-byte entry area";
+                        return null;
+                    }
+                }
+                count += BitOperations.PopCount(word);
             }
-            if (b == 0)
+            byteIdx += 8;
+        }
+        for (; byteIdx < maskLen; byteIdx++)
+        {
+            uint bv = mask[byteIdx];
+            if (bv != 0)
             {
-                failure = "boundary bit 0 cannot end a nonempty entry";
-                return null;
+                int baseBit = byteIdx * 8;
+                if (baseBit + 7 > entryAreaBytes)
+                {
+                    int limit = entryAreaBytes - baseBit;
+                    uint outOfRange = limit < 0 ? bv : (limit >= 7 ? 0u : bv >> (limit + 1));
+                    if (outOfRange != 0)
+                    {
+                        int badBit = (limit < 0 ? baseBit : entryAreaBytes + 1) + BitOperations.TrailingZeroCount(outOfRange);
+                        failure = $"boundary {badBit} claims an end outside the {entryAreaBytes}-byte entry area";
+                        return null;
+                    }
+                }
+                count += BitOperations.PopCount(bv);
             }
-            if (b > r.EntryAreaBytes)
-            {
-                failure = $"boundary {b} claims an end outside the {r.EntryAreaBytes}-byte entry area";
-                return null;
-            }
-            count++;
         }
         int[] ends = count == 0 ? [] : new int[count];
-        for (int b = 0, n = 0; n < count; b++)
+        if (count > 0)
         {
-            if ((mask[b / 8] & (1 << (b % 8))) != 0)
+            int n = 0;
+            byteIdx = 0;
+            while (byteIdx + 8 <= maskLen && n < count)
             {
-                ends[n++] = b;
+                ulong word = BinaryPrimitives.ReadUInt64LittleEndian(mask.Slice(byteIdx, 8));
+                if (word != 0)
+                {
+                    int baseBit = byteIdx * 8;
+                    while (word != 0)
+                    {
+                        ends[n++] = baseBit + BitOperations.TrailingZeroCount(word);
+                        word &= word - 1;
+                    }
+                }
+                byteIdx += 8;
+            }
+            for (; byteIdx < maskLen && n < count; byteIdx++)
+            {
+                uint bv = mask[byteIdx];
+                if (bv != 0)
+                {
+                    int baseBit = byteIdx * 8;
+                    while (bv != 0)
+                    {
+                        ends[n++] = baseBit + BitOperations.TrailingZeroCount(bv);
+                        bv &= bv - 1;
+                    }
+                }
             }
         }
         if (count == 0 && prefixLength != 0)

@@ -966,52 +966,58 @@ public sealed partial class PageCache
             bool dynamicSlotCommitted = false;
             try
             {
-                if (spilledBaseCopy is not null)
+                if (inputPin is not null && attempt.RetainBeforeImages && !page.OwnsOld)
                 {
-                    spilledBaseCopy.AsSpan().CopyTo(final);
-                }
-                else if (inputPin is not null)
-                {
-                    inputPin.Bytes.CopyTo(final);
-                    if (attempt.RetainBeforeImages && !page.OwnsOld)
+                    lock (_latch)
                     {
-                        lock (_latch)
-                        {
-                            TryOwnResident(page);
-                        }
+                        TryOwnResident(page);
                     }
                 }
-                else
-                {
-                    final.Clear();
-                }
-                // Revalidation (W-05/local-lockers-rebase, II-09 §23): over a base another publication changed, each delta's
-                // footprint must read in the rebuilt page as it did when the delta was accepted. Deltas before the last
-                // whole-page delta are overwritten by it, so the rebuild starts there: they are neither checked nor applied
-                // (no base is retained for such a page, and they would meet a cleared frame: several index inserts, then a
-                // root split, in one statement or level; task sjws).
+                // Non-rebased fast copy (II-09 §23, w195-speed): when no other publication advanced the page since the
+                // overlay first edited it (overlayPage.Base == page.Old), overlayPage.Current already holds the exact
+                // post-delta stored image (resident or spill-backed), including whole-page and Codec-transformed edits.
+                // Rebased commits — or a fallback if a spilled current image fails validation — rebuild from the latest
+                // committed base and revalidate each delta's footprint over the bytes another publication changed.
+                // Deltas before the last whole-page delta are overwritten by it, so the rebuild starts there: they are
+                // neither checked nor applied (no base is retained for such a page, and they would meet a cleared frame:
+                // several index inserts, then a root split, in one statement or level; task sjws).
                 OverlayPage overlayPage = attempt.Overlay.Pages[page.PageNumber];
                 bool rebased = overlayPage.Base != page.Old;
-                int checkFrom = overlayPage.Deltas.FindLastIndex(d => d.Delta.ReplacesPage);
-                for (int i = Math.Max(checkFrom, 0); i < overlayPage.Deltas.Count; i++)
+                if (rebased || !TryCopyOverlayCurrent(overlayPage.Current, _slots[slot].Backing))
                 {
-                    (IPageDelta delta, byte[]? seen) = overlayPage.Deltas[i];
-                    bool check = rebased && seen is not null;
-                    if (!ApplyDelta(page.PageNumber, final, delta, check ? (decoded, footprint) => footprint.Same(seen, decoded) : null))
+                    if (spilledBaseCopy is not null)
                     {
-                        inputPin?.Dispose();
-                        inputPin = null;
-                        if (dynamicSlot is { } unbind)
+                        spilledBaseCopy.AsSpan().CopyTo(final);
+                    }
+                    else if (inputPin is not null)
+                    {
+                        inputPin.Bytes.CopyTo(final);
+                    }
+                    else
+                    {
+                        final.Clear();
+                    }
+                    int checkFrom = overlayPage.Deltas.FindLastIndex(d => d.Delta.ReplacesPage);
+                    for (int i = Math.Max(checkFrom, 0); i < overlayPage.Deltas.Count; i++)
+                    {
+                        (IPageDelta delta, byte[]? seen) = overlayPage.Deltas[i];
+                        bool check = rebased && seen is not null;
+                        if (!ApplyDelta(page.PageNumber, final, delta, check ? (decoded, footprint) => footprint.Same(seen, decoded) : null))
                         {
-                            lock (_latch)
+                            inputPin?.Dispose();
+                            inputPin = null;
+                            if (dynamicSlot is { } unbind)
                             {
-                                Unreserve(unbind);
+                                lock (_latch)
+                                {
+                                    Unreserve(unbind);
+                                }
+                                dynamicSlotCommitted = true;
                             }
-                            dynamicSlotCommitted = true;
+                            var conflict = new RebaseConflict(page.PageNumber, i, delta.Footprint);
+                            Abandon(attempt, $"Rebase conflict on page {page.PageNumber}: delta {i} ({delta.GetType().Name}, footprint {delta.Footprint}) was accepted over bytes another publication changed.");
+                            return new PublicationOutcome(false, attempt.Failure, conflict);
                         }
-                        var conflict = new RebaseConflict(page.PageNumber, i, delta.Footprint);
-                        Abandon(attempt, $"Rebase conflict on page {page.PageNumber}: delta {i} ({delta.GetType().Name}, footprint {delta.Footprint}) was accepted over bytes another publication changed.");
-                        return new PublicationOutcome(false, attempt.Failure, conflict);
                     }
                 }
                 page.ChangedSpan = spilledBaseCopy is not null
@@ -2339,5 +2345,56 @@ public sealed partial class PageCache
             last--;
         }
         return new PageSpan(first, last + 1);
+    }
+
+    /// <summary>
+    /// Copy the stored bytes of a non-rebased overlay page's <see cref="OverlayPage.Current"/> directly into
+    /// <paramref name="destination"/> (resident via zero-allocation <see cref="PagePinLease"/>, or spilled via
+    /// validated <see cref="LoadFromSpill"/> without reserving an extra frame). Returns false only if no valid backing
+    /// could be read, so <see cref="Prepare"/> falls back to rebuilding from base and deltas.
+    /// </summary>
+    private bool TryCopyOverlayCurrent(ImageId current, Memory<byte> destination)
+    {
+        PagePinLease lease = default;
+        SpillLocator? spillLocator = null;
+        ulong spillOwner = 0;
+        lock (_latch)
+        {
+            if (!_directory.TryGetValue(current, out ImageRecord? record))
+            {
+                return false;
+            }
+            if (record.Ready is { } ready && _slots[ready.Slot].Generation == ready.Generation)
+            {
+                FrameSlot frame = _slots[ready.Slot];
+                if (frame.State == FrameState.MutablePrivate)
+                {
+                    SetFrameState(frame, FrameState.Immutable);
+                }
+                lease = AcquireLeaseUnderLatch(frame, current, ready);
+            }
+            else if (record.Source == ImageSource.Spill && record.Spill is { } locator)
+            {
+                spillLocator = locator;
+                spillOwner = record.Locker;
+            }
+            else
+            {
+                return false;
+            }
+        }
+        if (lease.IsHeld)
+        {
+            try
+            {
+                lease.Bytes.CopyTo(destination.Span);
+                return true;
+            }
+            finally
+            {
+                lease.Dispose();
+            }
+        }
+        return spillLocator is { } loc && LoadFromSpill(current, spillOwner, loc, destination).Succeeded;
     }
 }
