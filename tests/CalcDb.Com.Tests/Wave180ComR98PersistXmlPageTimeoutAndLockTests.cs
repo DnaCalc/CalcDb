@@ -367,13 +367,13 @@ public sealed unsafe class Wave180ComR98PersistXmlPageTimeoutAndLockTests : ComM
         // External OS peer drops T cleanly after reader closed its snapshot.
         CommitExternalOsSql(path, "DROP TABLE T");
 
-        // Within dbPageTimeout (< 5000 ms): cached T still reads 10.
-        db.Session.AdvanceDiskRefreshClockForTest(4000);
+        // Within dbPageTimeout (< 5000 ms): cached T still reads 10 (use 1500 ms so up to 3.4 s real setup wall time under load stays < 5000 ms).
+        db.Session.AdvanceDiskRefreshClockForTest(1500);
         Assert.Equal(10, ReadFirstRowN(tdT, DbOpenSnapshot));
 
         // Once dbPageTimeout (>= 5000 ms) expires: RefreshIfPageTimeoutExpired reloads Catalog, marks T DroppedByPeer,
         // and TableDef.OpenRecordset(dbOpenSnapshot) fails DAO 3078 instead of reading freed pages.
-        db.Session.AdvanceDiskRefreshClockForTest(1500);
+        db.Session.AdvanceDiskRefreshClockForTest(4000);
         Failure dropFail = Fail(Method(tdT, "OpenRecordset", DbOpenSnapshot));
         Assert.Equal(FailureKind.Dao, dropFail.Kind);
         Assert.Equal(3078, dropFail.Number);
