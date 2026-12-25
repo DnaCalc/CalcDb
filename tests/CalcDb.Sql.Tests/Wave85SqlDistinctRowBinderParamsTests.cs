@@ -612,10 +612,10 @@ public sealed unsafe class Wave85SqlDistinctRowBinderParamsTests
             Assert.Equal(MoveOutcome.Moved, cur!.MoveFirst());
             Assert.True(cur.Read(0, out NativeVariant v, out SqlFailure? rf), rf?.ToString());
             Assert.Equal(VarType.Array | VarType.UI1, v.Type);
-            if (v.Pointer != 0)
-            {
-                Assert.Equal(0, SafeArrays.Shape(v.Pointer)[0].Count);
-            }
+            Assert.NotEqual(0, v.Pointer);
+            (int Lower, int Count)[] shape = SafeArrays.Shape(v.Pointer);
+            Assert.Single(shape);
+            Assert.Equal((0, 0), shape[0]);
         }
         finally
         {

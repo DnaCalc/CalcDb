@@ -10,6 +10,7 @@ using CalcDb.Isam.Transactions;
 using CalcDb.Storage;
 using CalcDb.Values;
 using CalcDb.Expressions;
+using CalcDb.Catalog.Repair;
 
 namespace CalcDb.Isam.Tests;
 
@@ -218,12 +219,67 @@ public sealed unsafe class Wave189R101R102LocalesOle0PwdCompactTests
         byte[] genAccdb = ReadSnapshotBytes(R101LocalesPath, "after-gen-accdb", "loc-0409-gen.accdb");
         byte[] genMdb = ReadSnapshotBytes(R101LocalesPath, "after-gen-mdb", "loc-0409-gen.mdb");
 
-        // Finnish & Hebrew compact are recorded on ACCDB only -> Jet 4 MDB stays refused.
+        // Finnish & Hebrew compact are recorded on ACCDB only -> Jet 4 MDB and Ace2010 stay refused.
         CompactResult fiMdb = DatabaseCompactor.Compact(genMdb, new CompactRequest(FileFormat.Jet4, TargetSortOrder: NewDatabaseRequest.FinnishSort, TargetCodePage: 1252), D);
         Assert.Equal("NotModelled.SortOrder", fiMdb.NotModelledTag);
 
         CompactResult heMdb = DatabaseCompactor.Compact(genMdb, new CompactRequest(FileFormat.Jet4, TargetSortOrder: NewDatabaseRequest.HebrewSort, TargetCodePage: 1255), D);
         Assert.Equal("NotModelled.SortOrder", heMdb.NotModelledTag);
+
+        // Shared TryResolveCompactTargetCodePage(FileFormat, ...) enforces the same format gate for ConservativeRepairer.
+        Assert.True(NewDatabaseRequest.TryResolveCompactTargetCodePage(FileFormat.Ace2007, NewDatabaseRequest.FinnishSort, 1252, out _));
+        Assert.True(NewDatabaseRequest.TryResolveCompactTargetCodePage(FileFormat.Ace2007, NewDatabaseRequest.HebrewSort, 1255, out _));
+        Assert.True(NewDatabaseRequest.TryResolveCompactTargetCodePage(FileFormat.Ace2007, NewDatabaseRequest.SlovenianSort, 1250, out _));
+        Assert.True(NewDatabaseRequest.TryResolveCompactTargetCodePage(FileFormat.Jet4, NewDatabaseRequest.SlovenianSort, 1250, out _));
+        Assert.False(NewDatabaseRequest.TryResolveCompactTargetCodePage(FileFormat.Jet4, NewDatabaseRequest.FinnishSort, 1252, out _));
+        Assert.False(NewDatabaseRequest.TryResolveCompactTargetCodePage(FileFormat.Jet4, NewDatabaseRequest.HebrewSort, 1255, out _));
+        Assert.False(NewDatabaseRequest.TryResolveCompactTargetCodePage(FileFormat.Ace2010, NewDatabaseRequest.FinnishSort, 1252, out _));
+        Assert.False(NewDatabaseRequest.TryResolveCompactTargetCodePage(FileFormat.Ace2010, NewDatabaseRequest.HebrewSort, 1255, out _));
+        Assert.False(NewDatabaseRequest.TryResolveCompactTargetCodePage(FileFormat.Ace2010, NewDatabaseRequest.SlovenianSort, 1250, out _));
+
+        // Gate 4 Finding #2: damaged Jet 4 MDB with Finnish (0x040B) or Hebrew (0x040D) stays refused in ConservativeRepairer.
+        foreach ((string pt, string fn) in new[] { ("after-fi-mdb", "loc-040b-fi.mdb"), ("after-he-mdb", "loc-040d-he.mdb") })
+        {
+            byte[] damaged = [.. ReadSnapshotBytes(R101LocalesPath, pt, fn)];
+            // Flip an entry on page 22 (IX_W leaf) so DamageClassifier routes through Salvage instead of clean Compact.
+            damaged[(22 * D.PageSize) + 0x1E1] ^= 0x01;
+            ConservativeRepairResult rep = ConservativeRepairer.Salvage(damaged, RepairPolicy.Default, D);
+            Assert.Null(rep.DestinationImage);
+            Assert.Equal(RepairStatus.UnsupportedCapability, rep.Manifest.Status);
+            Assert.Equal("NotModelled.SortOrder", rep.Manifest.NotModelledTag);
+        }
+
+        // Gate 4 Finding #3: Korean 0x0412 logical index insertion admits pairs separated on recorded Korean chars
+        // (IX_W vs PK_T) while refusing pairs whose comparison reaches unwitnessed ASCII letters (IX_v vs IX_w, IX_f vs IX_g).
+        NewDatabaseRequest koReq = NewDatabaseRequest.Accdb(NewDatabaseRequest.KoreanSort, 949, FixedTs);
+        using (var koSession = new EncryptedMemorySession(NewDatabaseSynthesizer.SynthesizeImage(koReq, D), NewDatabaseRequest.KoreanSort))
+        {
+            SchemaOutcome tCreated = koSession.Writer().CreateTable(
+                koSession.Workspace,
+                new CreateTableRequest(
+                    "T",
+                    [new NewField("ID", NewFieldType.Long), new NewField("W", NewFieldType.Text, Size: 30)],
+                    SchemaRoute.Sql,
+                    Indexes: [new NewIndex("PK_T", ["ID"], PrimaryKey: true)]),
+                dateCreateBits: koReq.CreationDateBits,
+                dateUpdateBits: koReq.CreationDateBits);
+            Assert.True(tCreated.Succeeded);
+            koSession.Close();
+
+            SchemaOutcome ixW = koSession.Writer().CreateIndex(
+                koSession.Workspace,
+                new CreateIndexRequest("T", new NewIndex("IX_W", ["W"], PrimaryKey: false), SchemaRoute.Sql),
+                koReq.CreationDateBits);
+            Assert.True(ixW.Succeeded);
+            koSession.Close();
+
+            SchemaOutcome ixV = koSession.Writer().CreateIndex(
+                koSession.Workspace,
+                new CreateIndexRequest("T", new NewIndex("IX_v", ["W"], PrimaryKey: false), SchemaRoute.Sql),
+                koReq.CreationDateBits);
+            Assert.False(ixV.Succeeded);
+            Assert.NotNull(ixV.Refused?.NotWritten);
+        }
 
         // Arabic, Thai, Chinese Simplified, Korean compact targets are not recorded -> refused.
         foreach ((TextSortOrder sort, ushort cp) in new[]

@@ -818,6 +818,55 @@ public static class LocaleTextKeys
             || (u1 == 'Z' && u2 == 'S');
     }
 
+    /// <summary>
+    /// Compares two ASCII <c>[A-Za-z_]</c> names under Korean (<c>0x0412</c>) strictly when their comparison
+    /// separates on recorded Korean characters (<see cref="IsRecordedKoreanChar"/>) before reaching any unwitnessed
+    /// letter (<c>f, k, v, w, z</c>) or digit (e.g. <c>IX_W</c> vs <c>PK_T</c> separates at <c>'I'</c> <c>0xCB</c>
+    /// vs <c>'P'</c> <c>0xD8</c>; <c>evidence/r-q101-ready-gate/sort-remaining-locales-and-collations-accdb-mdb</c>
+    /// <c>6c8cade405.a1</c> <c>after-ko-accdb</c> p7/p42, <c>after-ko-mdb</c> p7/p19). Returns <c>false</c> when the
+    /// comparison reaches any unrecorded character so callers fail closed.
+    /// </summary>
+    public static bool TryCompareRecordedKoreanPrefix(ReadOnlySpan<char> left, ReadOnlySpan<char> right, out int comparison)
+    {
+        comparison = 0;
+        var ko = new TextSortOrder(KoreanId, 0, 0);
+        int minLen = Math.Min(left.Length, right.Length);
+        Span<byte> bufA = stackalloc byte[16];
+        Span<byte> bufB = stackalloc byte[16];
+        for (int i = 0; i < minLen; i++)
+        {
+            char a = left[i];
+            char b = right[i];
+            if (!IsRecordedKoreanChar(a) || !IsRecordedKoreanChar(b))
+            {
+                return false;
+            }
+            if (!TryEncode(ko, left.Slice(i, 1), ascending: true, bufA, out int lenA, TextKeyExtent.IndexedPrefix)
+                || !TryEncode(ko, right.Slice(i, 1), ascending: true, bufB, out int lenB, TextKeyExtent.IndexedPrefix))
+            {
+                return false;
+            }
+            int cmp = bufA[..lenA].SequenceCompareTo(bufB[..lenB]);
+            if (cmp != 0)
+            {
+                comparison = cmp;
+                return true;
+            }
+        }
+        if (left.Length == right.Length)
+        {
+            comparison = 0;
+            return true;
+        }
+        char next = left.Length > right.Length ? left[minLen] : right[minLen];
+        if (!IsRecordedKoreanChar(next))
+        {
+            return false;
+        }
+        comparison = left.Length.CompareTo(right.Length);
+        return true;
+    }
+
     private static bool IsRecordedKoreanChar(char c) =>
         c is '가' or '나' or '다' or '하' or '_'
             or 'a' or 'A' or 'b' or 'B' or 'c' or 'C' or 'd' or 'D' or 'e' or 'E'

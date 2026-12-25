@@ -175,6 +175,33 @@ public sealed record NewDatabaseRequest(
         return false;
     }
 
+    /// <summary>
+    /// Format-aware compact/salvage target resolution (<c>evidence/r-q101-ready-gate/sort-remaining-locales-and-collations-accdb-mdb</c>
+    /// <c>6c8cade405.a1</c>): Finnish (<c>0x040B/1252</c>) and Hebrew (<c>0x040D/1255</c>) are recorded on
+    /// <see cref="FileFormat.Ace2007"/> only; Slovenian (<c>0x0424/1250</c>) is recorded on
+    /// <see cref="FileFormat.Ace2007"/> and <see cref="FileFormat.Jet4"/>. Shared by both
+    /// <see cref="DatabaseCompactor.Compact"/> and <see cref="Repair.ConservativeRepairer"/> so salvage never
+    /// widens beyond recorded compact targets.
+    /// </summary>
+    public static bool TryResolveCompactTargetCodePage(
+        FileFormat targetFormat,
+        TextSortOrder order,
+        ushort requestedCodePage,
+        out ushort writtenCodePage)
+    {
+        if (!TryResolveCompactTargetCodePage(order, requestedCodePage, out writtenCodePage))
+        {
+            return false;
+        }
+        if ((targetFormat != FileFormat.Ace2007 && (order == FinnishSort || order == HebrewSort))
+            || (targetFormat is not (FileFormat.Ace2007 or FileFormat.Jet4) && order == SlovenianSort))
+        {
+            writtenCodePage = 0;
+            return false;
+        }
+        return true;
+    }
+
     /// <summary>Native ANSI code page recorded in page 0 offset <c>0x003C</c> for a recorded ACCDB creation locale.</summary>
     public static bool TryGetNativeCodePage(TextSortOrder order, out ushort codePage)
     {

@@ -171,24 +171,11 @@ public static class DatabaseCompactor
             ?? (request.TargetSortOrder is not null && NewDatabaseRequest.TryGetNativeCodePage(targetSort, out ushort nativeCp)
                 ? nativeCp
                 : (srcCodePage == 0 ? NewDatabaseRequest.WesternCodePage : srcCodePage));
-        if (!NewDatabaseRequest.TryResolveCompactTargetCodePage(targetSort, requestedCodePage, out ushort targetCodePage))
+        if (!NewDatabaseRequest.TryResolveCompactTargetCodePage(request.TargetFormat, targetSort, requestedCodePage, out ushort targetCodePage))
         {
             return CompactResult.Fail(
                 CompactFailureKind.SortOrderNotModelled,
-                $"CompactDatabase target sort order {targetSort} CP {requestedCodePage} is not recorded",
-                "NotModelled.SortOrder");
-        }
-        // evidence/r-q101-ready-gate/sort-remaining-locales-and-collations-accdb-mdb (6c8cade405.a1):
-        // Finnish (0x040B) and Hebrew (0x040D) compact conversions are recorded on ACCDB (Ace2007) only;
-        // Slovenian (0x0424) is recorded on ACCDB (Ace2007) and Jet 4 MDB (Jet4).
-        if ((request.TargetFormat != FileFormat.Ace2007
-                && (targetSort == NewDatabaseRequest.FinnishSort || targetSort == NewDatabaseRequest.HebrewSort))
-            || (request.TargetFormat is not (FileFormat.Ace2007 or FileFormat.Jet4)
-                && targetSort == NewDatabaseRequest.SlovenianSort))
-        {
-            return CompactResult.Fail(
-                CompactFailureKind.SortOrderNotModelled,
-                $"CompactDatabase target sort order {targetSort} on {request.TargetFormat} is not recorded",
+                $"CompactDatabase target sort order {targetSort} CP {requestedCodePage} on {request.TargetFormat} is not recorded",
                 "NotModelled.SortOrder");
         }
 
