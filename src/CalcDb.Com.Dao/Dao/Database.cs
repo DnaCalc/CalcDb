@@ -4248,6 +4248,10 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             return CallResult.Fail(Failure.NotImplemented("TableDef.Fields.Delete inside nested BeginTrans (depth > 1) is not recorded"));
         }
+        if (workspace.Depth == 1 && (!Profile.IsAce || Exclusive))
+        {
+            return CallResult.Fail(Failure.NotImplemented("TableDef.Fields.Delete inside BeginTrans is recorded only for shared ACCDB at depth 1 (evidence/r-q102-ready-gate/ddl-txn-overlay-inuse-and-draft-props-accdb-mdb)"));
+        }
         if (SharedHold(tableDef.Name) != TableHold.None)
         {
             return CallResult.Fail(Failure.NotImplemented($"TableDef.Fields.Delete on '{tableDef.Name}' while a recordset of it is open is not recorded"));

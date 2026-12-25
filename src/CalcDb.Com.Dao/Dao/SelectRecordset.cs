@@ -6754,7 +6754,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             }
             if (!positioned)
             {
-                return Fail(3021, DaoErrors.NoCurrentRecord);
+                return Fail(MutationError.RecordDeleted, DaoErrors.RecordDeleted);
             }
             using var popFrame = new EditFrame(frame.Table, popCursor, Database.Workspace.Transactions, updatable: true)
             {

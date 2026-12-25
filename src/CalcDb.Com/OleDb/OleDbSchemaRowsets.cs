@@ -366,10 +366,9 @@ internal static unsafe class OleDbSchemaRowsets
 
         string? filterTable = TryReadRestrictionString(restrictionCount, restrictions, 2);
         string? filterCol = TryReadRestrictionString(restrictionCount, restrictions, 3);
-        bool includeSystem = filterTable is not null && filterTable.StartsWith("MSys", StringComparison.OrdinalIgnoreCase);
 
         var options = new SchemaColumnsOptions(
-            IncludeSystemTables: includeSystem,
+            IncludeSystemTables: filterTable is not null,
             IncludeViews: true,
             StrictAdoRefusals: false,
             FilterTableName: filterTable,
