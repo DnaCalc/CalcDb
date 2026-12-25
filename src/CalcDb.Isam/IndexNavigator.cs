@@ -220,6 +220,13 @@ public sealed class IndexNavigator
         return Leaf(at.Leaf) is { } p && at.Ordinal >= 0 && at.Ordinal < p.Count && bound.Matches(p.Entry(at.Ordinal).Key);
     }
 
+    /// <summary>Whether the entry key at <paramref name="at"/> satisfies <paramref name="bound"/> (prefix-aware, zero allocation).</summary>
+    public bool IsAtOrAfter(IndexPosition at, KeyBound bound)
+    {
+        LastFailure = null;
+        return Leaf(at.Leaf) is { } p && at.Ordinal >= 0 && at.Ordinal < p.Count && bound.Admits(p.Entry(at.Ordinal).Key);
+    }
+
     /// <summary>Compare the full user-key bytes at <paramref name="at"/> against <paramref name="key"/>, or null if invalid.</summary>
     public int? CompareKey(IndexPosition at, ReadOnlySpan<byte> key)
     {

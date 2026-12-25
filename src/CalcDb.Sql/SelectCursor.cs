@@ -3147,12 +3147,12 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             else if (kind == ResultKind.Dynaset)
             {
-                if (!SelectSingleDynaset(out streamIndex, out rows, out failure))
+                if (!SelectSingleDynaset(out streamIndex, out streamCandidates, out rows, out failure))
                 {
                     return null;
                 }
             }
-            else if (kind == ResultKind.Snapshot
+            else if (kind is ResultKind.Snapshot or ResultKind.ForwardOnly
                 && !derived
                 && plan.Where is not null)
             {
@@ -3172,12 +3172,16 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 {
                     return null;
                 }
-                else if (TryIntegerIndexConjunctCandidates(out streamCandidates, out failure))
+                else if (CompositeIndexSeek.TryCollectCandidates(plan, database, parameters, requiredIndex: null, preserveIndexOrderIfPurePk: false, out streamCandidates, out _, out failure))
                 {
                     if (failure is not null)
                     {
                         return null;
                     }
+                }
+                else if (failure is not null)
+                {
+                    return null;
                 }
             }
             ClearSlots(_keys);
@@ -3388,9 +3392,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         /// Open cases (compound non-PK indexes, IgnoreNulls, DistinctCount vs true distinct count disagreement,
         /// parameter range, OR of equalities on an indexed column) are refused by name only when &gt;= 2 rows qualify.
         /// </summary>
-        private bool SelectSingleDynaset(out IndexNavigator? streamIndex, out List<ResultRow>? probedRows, out SqlFailure? failure)
+        private bool SelectSingleDynaset(out IndexNavigator? streamIndex, out RowId[]? streamCandidates, out List<ResultRow>? probedRows, out SqlFailure? failure)
         {
             streamIndex = null;
+            streamCandidates = null;
             probedRows = null;
             failure = null;
             TableDefinition table = plan.Sources[0].Table;
@@ -3560,21 +3565,17 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         if (chosen is null)
                         {
                             // No ascending index on the range column (unindexed or descending only, e.g. XD1): storage order.
+                            // Still use a DESC index if present to narrow candidates in O(log N + K log K) storage order.
+                            if (!CompositeIndexSeek.TryCollectCandidates(plan, database, parameters, requiredIndex: null, preserveIndexOrderIfPurePk: false, out streamCandidates, out _, out failure)
+                                && failure is not null)
+                            {
+                                return false;
+                            }
                             return true;
                         }
                         if (guardName is not null)
                         {
                             return GuardAtMostOneRow(guardName, guardDetail!, out probedRows, out failure);
-                        }
-                        IndexNavigator? nav = database.OpenIndex(table, chosen, out string? indexFailure);
-                        if (indexFailure is not null)
-                        {
-                            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.Storage", indexFailure);
-                            return false;
-                        }
-                        if (nav is null)
-                        {
-                            return GuardAtMostOneRow("NotModelled.DynasetOrder", "the row order of an unordered dynaset (index unavailable)", out probedRows, out failure);
                         }
                         if (whereOrder.Column.TypeCode is NativeTypes.Double or NativeTypes.Single
                             && TryFloatIndexRangeRows(out List<ResultRow>? floatRows, out failure))
@@ -3588,6 +3589,24 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                                 probedRows = floatRows;
                                 return true;
                             }
+                        }
+                        if (CompositeIndexSeek.TryCollectCandidates(plan, database, parameters, requiredIndex: chosen, preserveIndexOrderIfPurePk: true, out streamCandidates, out _, out failure))
+                        {
+                            return true;
+                        }
+                        if (failure is not null)
+                        {
+                            return false;
+                        }
+                        IndexNavigator? nav = database.OpenIndex(table, chosen, out string? indexFailure);
+                        if (indexFailure is not null)
+                        {
+                            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.Storage", indexFailure);
+                            return false;
+                        }
+                        if (nav is null)
+                        {
+                            return GuardAtMostOneRow("NotModelled.DynasetOrder", "the row order of an unordered dynaset (index unavailable)", out probedRows, out failure);
                         }
                         streamIndex = nav;
                         return true;
@@ -3643,7 +3662,16 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         return GuardAtMostOneRow("NotModelled.DynasetOrder.OrEqualities", "OR of equalities on one indexed column (Open: qualified.md R-CURSOR-1 CUR-POP, PAR-ORDER)", out probedRows, out failure);
                     }
                 default:
-                    // Any other WHERE (equality, <>, IN, expression, multi-conjunct, etc.): storage order.
+                    // evidence/r-q105-ready-gate/sql-composite-index-seek-range-and-roworder-accdb-mdb (0e3ee585a8.a1):
+                    // pure PK equality/prefix/range predicates yield PK order; secondary-index predicates and
+                    // predicates with a residual non-indexed conjunct yield storage order (still narrowed via B-tree).
+                    if (!derived
+                        && plan.Where is not null
+                        && !CompositeIndexSeek.TryCollectCandidates(plan, database, parameters, requiredIndex: null, preserveIndexOrderIfPurePk: true, out streamCandidates, out _, out failure)
+                        && failure is not null)
+                    {
+                        return false;
+                    }
                     return true;
             }
         }
@@ -4103,7 +4131,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             {
                 return null;
             }
-            if (TryIntegerIndexConjunctCandidates(out RowId[]? intCandidates, out failure))
+            if (!derived
+                && CompositeIndexSeek.TryCollectCandidates(plan, database, parameters, requiredIndex: null, preserveIndexOrderIfPurePk: false, out RowId[]? intCandidates, out _, out failure))
             {
                 foreach (RowId r in intCandidates!)
                 {
@@ -4905,276 +4934,6 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             rows = matched;
             return true;
-        }
-
-        /// <summary>
-        /// When a single-table SELECT has an <c>AND</c> conjunct predicate combining an indexed integer range bound
-        /// (<c>col &gt;= N</c>, <c>col &lt; N</c>, <c>col BETWEEN a AND b</c>, etc.) with a residual expression
-        /// (<c>evidence/r-par-1/err-where-evaluation-order</c> calls 19, 32, 58, 71), collect candidate <see cref="RowId"/>s
-        /// from the ascending single-column non-IgnoreNulls index and sort them in storage order so Snapshot row order is preserved
-        /// while the residual expression is never evaluated on keys outside the indexed range.
-        /// </summary>
-        private bool TryIntegerIndexConjunctCandidates(out RowId[]? candidates, out SqlFailure? failure)
-        {
-            candidates = null;
-            failure = null;
-            if (plan.Where is null || plan.Sources.Count != 1 || plan.Sources[0].Subquery is not null || plan.ComplexExpansionList.Count > 0)
-            {
-                return false;
-            }
-            if (plan.Syntax.Where?.Syntax.Root is not { Kind: SyntaxKind.Binary, Operation: ScalarOperation.And } root)
-            {
-                return false;
-            }
-            var conjuncts = new List<SyntaxNode>();
-            FlattenAndConjuncts(root, conjuncts);
-            if (conjuncts.Count < 2)
-            {
-                return false;
-            }
-
-            TableDefinition table = plan.Sources[0].Table;
-            IndexDescriptorRules idxRules = FormatDescriptor.Jet4Family.IndexDescriptor;
-            foreach (PhysicalIndex pi in table.PhysicalIndexes)
-            {
-                if (pi.Columns.Count != 1 || !pi.Columns[0].Ascending || pi.IgnoreNulls(idxRules))
-                {
-                    continue;
-                }
-                ColumnDescriptor? col = table.Columns.FirstOrDefault(c => c.PhysicalNumber == pi.Columns[0].PhysicalNumber);
-                if (col is null || col.TypeCode is not (NativeTypes.Byte or NativeTypes.Integer or NativeTypes.Long))
-                {
-                    continue;
-                }
-
-                long? lower = null;
-                bool lowerExcl = false;
-                long? upper = null;
-                bool upperExcl = false;
-                bool matchedAnyBound = false;
-                bool hasResidual = false;
-
-                foreach (SyntaxNode conj in conjuncts)
-                {
-                    if (TryExtractIntegerRangeBound(table, col, conj, out long? bLow, out bool bLowExcl, out long? bHigh, out bool bHighExcl))
-                    {
-                        matchedAnyBound = true;
-                        if (bLow is { } l)
-                        {
-                            if (lower is null || l > lower.Value || (l == lower.Value && bLowExcl))
-                            {
-                                lower = l;
-                                lowerExcl = bLowExcl;
-                            }
-                        }
-                        if (bHigh is { } h)
-                        {
-                            if (upper is null || h < upper.Value || (h == upper.Value && bHighExcl))
-                            {
-                                upper = h;
-                                upperExcl = bHighExcl;
-                            }
-                        }
-                    }
-                    else
-                    {
-                        hasResidual = true;
-                    }
-                }
-
-                if (!matchedAnyBound || !hasResidual)
-                {
-                    continue;
-                }
-                if (IndexKeys.CodecFor(col, out _, ascending: true) is not { } codec)
-                {
-                    continue;
-                }
-                IndexNavigator? nav = database.OpenIndex(table, pi, out string? indexFailure);
-                if (indexFailure is not null)
-                {
-                    failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.Storage", indexFailure);
-                    return false;
-                }
-                if (nav is null)
-                {
-                    continue;
-                }
-
-                byte[]? startKey = null;
-                if (lower is { } lo)
-                {
-                    byte[] buf = new byte[codec.MaxFieldBytes];
-                    if (!IndexKeys.TryWriteField(buf, codec, ascending: true, new KeyValue(KeyValueKind.Integer, Integer: lo), out int w, TextKeyExtent.WholeSeekArgument))
-                    {
-                        continue;
-                    }
-                    startKey = buf[..w];
-                }
-                byte[]? endKey = null;
-                if (upper is { } hi)
-                {
-                    byte[] buf = new byte[codec.MaxFieldBytes];
-                    if (!IndexKeys.TryWriteField(buf, codec, ascending: true, new KeyValue(KeyValueKind.Integer, Integer: hi), out int w, TextKeyExtent.WholeSeekArgument))
-                    {
-                        continue;
-                    }
-                    endKey = buf[..w];
-                }
-
-                var matched = new List<RowId>();
-                IndexPosition? p = startKey is not null
-                    ? nav.LowerBound(lowerExcl ? KeyBound.After(startKey) : KeyBound.Low(startKey))
-                    : nav.LowerBound(KeyBound.Low(NonNullAscendingPrefix));
-                for (; p is { } at; p = nav.Next(at))
-                {
-                    if (endKey is not null
-                        && nav.CompareKey(at, endKey) is int cmp
-                        && (cmp > 0 || (upperExcl && cmp == 0)))
-                    {
-                        break;
-                    }
-                    matched.Add(at.Row);
-                }
-                if (nav.LastFailure is { } navFailure)
-                {
-                    failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.Storage", navFailure.Predicate);
-                    return false;
-                }
-                matched.Sort(static (a, b) => a.Page != b.Page ? a.Page.CompareTo(b.Page) : a.Row.CompareTo(b.Row));
-                candidates = [.. matched];
-                return true;
-            }
-            return false;
-        }
-
-        private static void FlattenAndConjuncts(SyntaxNode node, List<SyntaxNode> conjuncts)
-        {
-            if (node is { Kind: SyntaxKind.Binary, Operation: ScalarOperation.And, Left: { } l, Right: { } r })
-            {
-                FlattenAndConjuncts(l, conjuncts);
-                FlattenAndConjuncts(r, conjuncts);
-            }
-            else
-            {
-                conjuncts.Add(node);
-            }
-        }
-
-        private static bool TryExtractIntegerRangeBound(
-            TableDefinition table,
-            ColumnDescriptor targetColumn,
-            SyntaxNode node,
-            out long? lower,
-            out bool lowerExcl,
-            out long? upper,
-            out bool upperExcl)
-        {
-            lower = null;
-            lowerExcl = false;
-            upper = null;
-            upperExcl = false;
-
-            if (node is { Kind: SyntaxKind.Between, Negated: false, Left: { } target, Items: [var lowNode, var highNode] })
-            {
-                if (!TryMatchBareColumn(table, target, out ColumnDescriptor? c) || c!.PhysicalNumber != targetColumn.PhysicalNumber)
-                {
-                    return false;
-                }
-                if (!TryGetIntegerLiteral(lowNode, targetColumn, out long a) || !TryGetIntegerLiteral(highNode, targetColumn, out long b))
-                {
-                    return false;
-                }
-                (lower, upper) = a <= b ? (a, b) : (b, a);
-                return true;
-            }
-            if (node.Kind != SyntaxKind.Binary)
-            {
-                return false;
-            }
-            ScalarOperation op = node.Operation;
-            if (op is not (ScalarOperation.Equal or ScalarOperation.Less or ScalarOperation.LessOrEqual or ScalarOperation.Greater or ScalarOperation.GreaterOrEqual))
-            {
-                return false;
-            }
-            SyntaxNode? litNode = null;
-            if (TryMatchBareColumn(table, node.Left!, out ColumnDescriptor? leftCol) && leftCol!.PhysicalNumber == targetColumn.PhysicalNumber)
-            {
-                litNode = node.Right!;
-            }
-            else if (TryMatchBareColumn(table, node.Right!, out ColumnDescriptor? rightCol) && rightCol!.PhysicalNumber == targetColumn.PhysicalNumber)
-            {
-                litNode = node.Left!;
-                op = op switch
-                {
-                    ScalarOperation.Less => ScalarOperation.Greater,
-                    ScalarOperation.LessOrEqual => ScalarOperation.GreaterOrEqual,
-                    ScalarOperation.Greater => ScalarOperation.Less,
-                    ScalarOperation.GreaterOrEqual => ScalarOperation.LessOrEqual,
-                    _ => op,
-                };
-            }
-            if (litNode is null || !TryGetIntegerLiteral(litNode, targetColumn, out long val))
-            {
-                return false;
-            }
-            switch (op)
-            {
-                case ScalarOperation.Equal:
-                    lower = val;
-                    upper = val;
-                    return true;
-                case ScalarOperation.Greater:
-                    lower = val;
-                    lowerExcl = true;
-                    return true;
-                case ScalarOperation.GreaterOrEqual:
-                    lower = val;
-                    return true;
-                case ScalarOperation.Less:
-                    upper = val;
-                    upperExcl = true;
-                    return true;
-                case ScalarOperation.LessOrEqual:
-                    upper = val;
-                    return true;
-                default:
-                    return false;
-            }
-        }
-
-        private static bool TryGetIntegerLiteral(SyntaxNode node, ColumnDescriptor column, out long value)
-        {
-            bool neg = false;
-            if (node is { Kind: SyntaxKind.Unary, Operation: ScalarOperation.Negate, Left: { } inner })
-            {
-                neg = true;
-                node = inner;
-            }
-            if (node is not { Kind: SyntaxKind.Literal, Literal: LiteralKind.Number })
-            {
-                value = 0;
-                return false;
-            }
-            NativeVariant v = node.Value;
-            if ((VarType)v.Vt is not (VarType.UI1 or VarType.I2 or VarType.I4 or VarType.I8))
-            {
-                value = 0;
-                return false;
-            }
-            if (neg && v.Int64 == long.MinValue)
-            {
-                value = 0;
-                return false;
-            }
-            value = neg ? -v.Int64 : v.Int64;
-            return column.TypeCode switch
-            {
-                NativeTypes.Byte => value is >= byte.MinValue and <= byte.MaxValue,
-                NativeTypes.Integer => value is >= short.MinValue and <= short.MaxValue,
-                NativeTypes.Long => value is >= int.MinValue and <= int.MaxValue,
-                _ => false,
-            };
         }
 
         private static bool TryMatchBareColumn(TableDefinition table, SyntaxNode node, out ColumnDescriptor? col)
@@ -8926,6 +8685,46 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             if (plan.Where is not null)
             {
+                // evidence/r-q105-ready-gate/sql-composite-index-seek-range-and-roworder-accdb-mdb (0e3ee585a8.a1 calls 260, 530):
+                // WHERE Tag = 'alpha' AND ObsDay >= #2025-01-02# ORDER BY ObsDay ASC over IX_Tag_Day (Tag ASC, ObsDay DESC)
+                // (no single-column ascending index on ObsDay) reverses ties (-1) on Dynaset as well as Snapshot/ForwardOnly.
+                if (!descending)
+                {
+                    TableDefinition whereTable = plan.Sources[0].Table;
+                    IndexDescriptorRules whereIdxRules = FormatDescriptor.Jet4Family.IndexDescriptor;
+                    bool hasSingleAsc = false;
+                    bool hasCompoundDescOnOrderCol = false;
+                    foreach (LogicalIndex li in whereTable.LogicalIndexes)
+                    {
+                        if (li.PhysicalNumber < 0 || li.PhysicalNumber >= whereTable.PhysicalIndexes.Count)
+                        {
+                            continue;
+                        }
+                        PhysicalIndex pi = whereTable.PhysicalIndexes[li.PhysicalNumber];
+                        if (pi.IgnoreNulls(whereIdxRules))
+                        {
+                            continue;
+                        }
+                        if (pi.Columns.Count == 1
+                            && pi.Columns[0].PhysicalNumber == orderCol.PhysicalNumber
+                            && pi.Columns[0].Ascending)
+                        {
+                            hasSingleAsc = true;
+                            break;
+                        }
+                        if (pi.Columns.Count >= 2
+                            && !pi.Unique(whereIdxRules)
+                            && pi.Columns[^1].PhysicalNumber == orderCol.PhysicalNumber
+                            && !pi.Columns[^1].Ascending)
+                        {
+                            hasCompoundDescOnOrderCol = true;
+                        }
+                    }
+                    if (!hasSingleAsc && hasCompoundDescOnOrderCol)
+                    {
+                        return -1;
+                    }
+                }
                 // ColumnRange uses an ascending index (or storage scan); any other WHERE uses storage order.
                 return descending ? -1 : 1;
             }

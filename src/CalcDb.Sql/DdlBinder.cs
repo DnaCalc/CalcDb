@@ -785,6 +785,22 @@ public static class DdlBinder
                 && route == SchemaRoute.Sql
                 && !pkGenerated
                 && pkBoundTypes[0] == DdlTypeKind.Guid;
+            // evidence/r-q105-ready-gate/ddl-datetime-and-composite-pk-index-accdb-mdb (eec9a5ae3a.a1 calls 11-15, 132-136):
+            // SQL CREATE TABLE on ACCDB & Jet 4 MDB records named 1-col DateTime PK (TDatePk), named/unnamed 2-col (Long, DateTime) PK
+            // (Observations, ObsAnon), and named 2-col (Text, DateTime) PK (TTextDatePk).
+            bool isRecordedSingleDateTimePk = pkCols.Count == 1
+                && route == SchemaRoute.Sql
+                && !pkGenerated
+                && pkBoundTypes[0] == DdlTypeKind.DateTime;
+            bool isRecordedLongDateTimePairPk = pkCols.Count == 2
+                && route == SchemaRoute.Sql
+                && pkBoundTypes[0] == DdlTypeKind.Long
+                && pkBoundTypes[1] == DdlTypeKind.DateTime;
+            bool isRecordedTextDateTimePairPk = pkCols.Count == 2
+                && route == SchemaRoute.Sql
+                && !pkGenerated
+                && pkBoundTypes[0] == DdlTypeKind.Text
+                && pkBoundTypes[1] == DdlTypeKind.DateTime;
             bool isRecordedTextLongPairPk = pkCols.Count == 2
                 && route == SchemaRoute.Sql
                 && pkBoundTypes[0] == DdlTypeKind.Text
@@ -795,13 +811,13 @@ public static class DdlBinder
             {
                 return Fail(BindOpen("NotModelled.DdlPrimaryKeyShape", "3-column PRIMARY KEY is recorded only for ACCDB SQL (Long, Short, Text) columns (evidence/r-q82-ready-gate/ddl-short-pk-3col-pk-and-notnull-double-accdb)"), out failure);
             }
-            if ((isRecordedSingleShortPk || isRecordedSingleGuidPk)
+            if ((isRecordedSingleShortPk || isRecordedSingleGuidPk || isRecordedSingleDateTimePk)
                 && (uniqueConstraints.Count > 0 || firstLvalIdx >= 0 || foreignKeys.Count > 0 || columns.Any(c => c.Nullability == DdlNullability.NotNull)))
             {
                 return Fail(BindOpen("NotModelled.DdlPrimaryKeyShape", $"PRIMARY KEY on {pkBoundTypes[0]} column '{pkBoundCols[0]}' combined with UNIQUE, FOREIGN KEY, NOT NULL, or Memo/LongBinary columns is not modelled in SchemaWriter"), out failure);
             }
-            if (!isRecordedSingleTextPk && !isRecordedSingleShortPk && !isRecordedSingleGuidPk
-                && !isRecordedTextLongPairPk && !isRecorded3ColSqlPkTypes)
+            if (!isRecordedSingleTextPk && !isRecordedSingleShortPk && !isRecordedSingleGuidPk && !isRecordedSingleDateTimePk
+                && !isRecordedTextLongPairPk && !isRecordedLongDateTimePairPk && !isRecordedTextDateTimePairPk && !isRecorded3ColSqlPkTypes)
             {
                 for (int i = 0; i < pkBoundTypes.Count; i++)
                 {
@@ -841,6 +857,7 @@ public static class DdlBinder
                         return Fail(BindOpen("NotModelled.DdlUniqueConstraint", $"UNIQUE constraint with {uqCols.Count} columns is not modelled in SchemaWriter (evidence/r-q34-ddl-sweep/uq-* records 1-2 columns)"), out failure);
                     }
                     var uqBoundCols = new List<string>(uqCols.Count);
+                    var uqBoundTypes = new List<DdlTypeKind>(uqCols.Count);
                     foreach (string uqColName in uqCols)
                     {
                         if (!TryResolveFieldName(uqColName, colNames, sortOrder, out int uqIdx, out SqlFailure? uqUndecided) || uqIdx < 0)
@@ -848,9 +865,9 @@ public static class DdlBinder
                             return Fail(uqUndecided ?? BindAce(3409, SqlMessages.InvalidIndexOrRelationField(uqColName)), out failure);
                         }
                         DdlColumnDef uqCol = columns[uqIdx];
-                        if (uqCol.DataType.Kind is not (DdlTypeKind.Long or DdlTypeKind.Text) || uqIdx <= firstPkIdx)
+                        if (uqIdx <= firstPkIdx)
                         {
-                            return Fail(BindOpen("NotModelled.DdlUniqueConstraint", $"UNIQUE on {uqCol.DataType.Kind} column '{uqCol.Name}' is not recorded (evidence/r-q34-ddl-sweep/uq-* and lval-pk-uq-alltypes-* record Long/Text columns after PRIMARY KEY)"), out failure);
+                            return Fail(BindOpen("NotModelled.DdlUniqueConstraint", $"UNIQUE on {uqCol.DataType.Kind} column '{uqCol.Name}' is not recorded (evidence/r-q34-ddl-sweep/uq-* and lval-pk-uq-alltypes-* record columns after PRIMARY KEY)"), out failure);
                         }
                         if (uqCol.Nullability == DdlNullability.NotNull && route != SchemaRoute.Ado)
                         {
@@ -861,9 +878,29 @@ public static class DdlBinder
                             return Fail(BindOpen("NotModelled.DdlWithCompression", $"WITH COMPRESSION on UNIQUE column '{uqCol.Name}' is not recorded (evidence/r-q36-publication-bytes/create-feff-*)"), out failure);
                         }
                         uqBoundCols.Add(uqCol.Name);
+                        uqBoundTypes.Add(uqCol.DataType.Kind);
                         if (uqIdx > lastIndexedIdx)
                         {
                             lastIndexedIdx = uqIdx;
+                        }
+                    }
+                    // evidence/r-q105-ready-gate/ddl-datetime-and-composite-pk-index-accdb-mdb (eec9a5ae3a.a1 calls 14, 135 TDateUq):
+                    // named SQL UNIQUE constraints on 1-col (DateTime) and 2-col (Text, DateTime) after inline PRIMARY KEY (no LVAL/FK/NOT NULL).
+                    bool isRecordedDateTimeUnique = route == SchemaRoute.Sql
+                        && uqName is not null
+                        && firstLvalIdx < 0
+                        && foreignKeys.Count == 0
+                        && !columns.Any(c => c.Nullability == DdlNullability.NotNull)
+                        && ((uqBoundTypes.Count == 1 && uqBoundTypes[0] == DdlTypeKind.DateTime)
+                            || (uqBoundTypes.Count == 2 && uqBoundTypes[0] == DdlTypeKind.Text && uqBoundTypes[1] == DdlTypeKind.DateTime));
+                    if (!isRecordedDateTimeUnique)
+                    {
+                        for (int ti = 0; ti < uqBoundTypes.Count; ti++)
+                        {
+                            if (uqBoundTypes[ti] is not (DdlTypeKind.Long or DdlTypeKind.Text))
+                            {
+                                return Fail(BindOpen("NotModelled.DdlUniqueConstraint", $"UNIQUE on {uqBoundTypes[ti]} column '{uqBoundCols[ti]}' is not recorded (evidence/r-q34-ddl-sweep/uq-*, lval-pk-uq-alltypes-*, and evidence/r-q105-ready-gate/ddl-datetime-and-composite-pk-index-accdb-mdb record Long/Text and named SQL (DateTime)/(Text, DateTime) UNIQUE constraints after PRIMARY KEY)"), out failure);
+                            }
                         }
                     }
                     if (firstLvalIdx >= 0 && !uniqueIsInline[uqPos])
@@ -1781,6 +1818,9 @@ public static class DdlBinder
                         || (boundCols[0].TypeCode == NativeTypes.Long && !stmt.Columns[0].Descending
                             && boundCols[1].TypeCode == NativeTypes.Double && stmt.Columns[1].Descending)
                         || (boundCols[0].TypeCode == NativeTypes.Text && !stmt.Columns[0].Descending
+                            && boundCols[1].TypeCode == NativeTypes.DateTime && stmt.Columns[1].Descending)
+                        // evidence/r-q105-ready-gate/ddl-datetime-and-composite-pk-index-accdb-mdb (eec9a5ae3a.a1 calls 21, 142 IX_Ser_Day_Desc):
+                        || (boundCols[0].TypeCode == NativeTypes.Long && !stmt.Columns[0].Descending
                             && boundCols[1].TypeCode == NativeTypes.DateTime && stmt.Columns[1].Descending))));
         for (int i = 0; i < boundCols!.Count; i++)
         {
@@ -2585,11 +2625,21 @@ public static class DdlBinder
                     {
                         return BindOpen("NotModelled.DdlIndexShape", $"ALTER TABLE ADD CONSTRAINT with {boundCols.Count} columns is not modelled in SchemaWriter (r-q11/r-q21/r-q34 record 1–2 columns; evidence/r-q104-ready-gate/ddl-unique-fk-and-alter-constraints-accdb-mdb records 3-column named SQL Long/Text UNIQUE)");
                     }
+                    // evidence/r-q105-ready-gate/ddl-datetime-and-composite-pk-index-accdb-mdb (eec9a5ae3a.a1 calls 23, 25, 144, 146):
+                    // named SQL ALTER TABLE ADD CONSTRAINT PRIMARY KEY / UNIQUE (SeriesId LONG, ObsDay DATETIME) on ACCDB & Jet 4 MDB.
+                    bool isRecordedAlterLongDateTimeConstraint = tc.Name is not null
+                        && tc.Kind is DdlConstraintKind.PrimaryKey or DdlConstraintKind.Unique
+                        && route == SchemaRoute.Sql
+                        && boundCols.Count == 2
+                        && boundCols[0].TypeCode == NativeTypes.Long
+                        && boundCols[1].TypeCode == NativeTypes.DateTime;
                     foreach (ColumnDescriptor col in boundCols)
                     {
-                        if (col.TypeCode is not (NativeTypes.Long or NativeTypes.Text) && !isRecordedUnnamedUniqueDateTime)
+                        if (col.TypeCode is not (NativeTypes.Long or NativeTypes.Text)
+                            && !isRecordedUnnamedUniqueDateTime
+                            && !isRecordedAlterLongDateTimeConstraint)
                         {
-                            return BindOpen("NotModelled.DdlIndexKeyType", $"ALTER TABLE ADD CONSTRAINT on native type 0x{col.TypeCode:X2} is not modelled in SchemaWriter (r-q11/r-q21/r-q34 record Long and Text)");
+                            return BindOpen("NotModelled.DdlIndexKeyType", $"ALTER TABLE ADD CONSTRAINT on native type 0x{col.TypeCode:X2} is not modelled in SchemaWriter (r-q11/r-q21/r-q34 record Long and Text; evidence/r-q105-ready-gate/ddl-datetime-and-composite-pk-index-accdb-mdb records named SQL (Long, DateTime) PK/UNIQUE)");
                         }
                     }
                     var newIndex = new NewIndex(

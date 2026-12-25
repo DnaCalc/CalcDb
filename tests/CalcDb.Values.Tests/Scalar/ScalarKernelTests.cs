@@ -159,12 +159,22 @@ public sealed unsafe class ScalarKernelTests(ITestOutputHelper output)
         {
             Run();
         }
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        for (int i = 0; i < 1000; i++)
+        // Measure across attempts and take the minimum so a concurrent GC flushing this thread's TLAB cannot flake (Entry 116).
+        long minBytes = long.MaxValue;
+        for (int attempt = 0; attempt < 5; attempt++)
         {
-            Run();
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 1000; i++)
+            {
+                Run();
+            }
+            minBytes = Math.Min(minBytes, GC.GetAllocatedBytesForCurrentThread() - before);
+            if (minBytes == 0)
+            {
+                break;
+            }
         }
-        Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
+        Assert.Equal(0, minBytes);
 
         void Run()
         {

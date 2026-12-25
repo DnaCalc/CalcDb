@@ -1551,9 +1551,10 @@ public sealed partial class SchemaWriter
                     {
                         return new SchemaRefusal(null, $"3-column PRIMARY KEY index {pk.Name} containing Counter column '{request.Fields[pkIdx].Name}' is not recorded (evidence/r-q82-ready-gate/ddl-short-pk-3col-pk-and-notnull-double-accdb records Long/Short/Text columns)");
                     }
-                    if (request.Fields[pkIdx].Type is NewFieldType.Short or NewFieldType.Guid)
+                    if (request.Fields[pkIdx].Type is NewFieldType.Short or NewFieldType.Guid or NewFieldType.DateTime)
                     {
-                        if (isJet4Mdb && (request.Route != SchemaRoute.Sql || pk.Fields.Count != 1 || pk.IsGeneratedName))
+                        if (isJet4Mdb && request.Fields[pkIdx].Type is NewFieldType.Short or NewFieldType.Guid
+                            && (request.Route != SchemaRoute.Sql || pk.Fields.Count != 1 || pk.IsGeneratedName))
                         {
                             return new SchemaRefusal(null, $"PRIMARY KEY index {pk.Name} on {request.Fields[pkIdx].Type} column '{request.Fields[pkIdx].Name}' in a Jet 4 MDB is recorded only for single-column named SQL PRIMARY KEYs (evidence/r-q97-ready-gate/xproc-catalog-visibility-and-relation-type-pairs-accdb-mdb e0c88af29b.a1 P_Int, P_Guid)");
                         }
@@ -1654,6 +1655,11 @@ public sealed partial class SchemaWriter
                             if (request.Fields[uqIdx].Required && request.Route != SchemaRoute.Ado)
                             {
                                 return new SchemaRefusal(null, $"NOT NULL on UNIQUE column {request.Fields[uqIdx].Name} on {request.Route} route is not recorded (evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-* records ADO only)");
+                            }
+                            if (request.Fields[uqIdx].Type == NewFieldType.DateTime
+                                && (request.Route != SchemaRoute.Sql || uq.IsGeneratedName || firstLvalIdx >= 0 || request.ForeignKey is not null || requiredFields.Count > 0))
+                            {
+                                return new SchemaRefusal(null, $"CREATE TABLE UNIQUE index {uq.Name} on DateTime column '{request.Fields[uqIdx].Name}' is recorded only for named SQL UNIQUE constraints without LVAL, FOREIGN KEY, or NOT NULL (evidence/r-q105-ready-gate/ddl-datetime-and-composite-pk-index-accdb-mdb)");
                             }
                             if (request.Fields[uqIdx].UnicodeCompression)
                             {
@@ -5064,7 +5070,7 @@ public sealed partial class SchemaWriter
             && isExtendedKeyType
             && table.RowCount > 0)
         {
-            return new SchemaOutcome(new SchemaRefusal(null, $"CREATE INDEX '{index.Name}' on populated 2-column (Text, DateTime DESC) table '{entry.Name}' is not recorded (r-cplx-rebuild/create-rb-rich2-* creates IX_Parent_Name_Born on an empty table)"), default, _pageCount);
+            return new SchemaOutcome(new SchemaRefusal(null, $"CREATE INDEX '{index.Name}' on populated 2-column DateTime table '{entry.Name}' is not recorded (r-cplx-rebuild/create-rb-rich2-* and evidence/r-q105-ready-gate/ddl-datetime-and-composite-pk-index-accdb-mdb create 2-column DateTime indexes on empty tables only)"), default, _pageCount);
         }
         if (isJet4Mdb && table.RowCount > 0 && request.Route != SchemaRoute.Dao && !isExtendedKeyType
             && index.Descending is not null && index.Descending.Any(d => d)
@@ -21505,6 +21511,31 @@ public sealed partial class SchemaWriter
                 // evidence/r-q81-ready-gate/alter-table-add-fk-text-column-accdb (032a4b69bb.a1 call 11: GuidParent).
                 continue;
             }
+            if (tc == NativeTypes.DateTime
+                && !allowExtendedCreateIndexTypes
+                && route == SchemaRoute.Sql
+                && !index.DisallowNull
+                && !index.IgnoreNull
+                && allAsc)
+            {
+                // evidence/r-q105-ready-gate/ddl-datetime-and-composite-pk-index-accdb-mdb (eec9a5ae3a.a1 calls 11-15, 132-136):
+                // SQL CREATE TABLE PK on (DateTime) named, (Long, DateTime) named/unnamed, (Text, DateTime) named;
+                // SQL CREATE TABLE named UNIQUE on (DateTime) and (Text, DateTime).
+                bool allowedCreateTableDateTimePk = index.PrimaryKey
+                    && !index.Unique
+                    && ((index.Fields.Count == 1 && !index.IsGeneratedName)
+                        || (index.Fields.Count == 2 && matchedFields[0].TypeCode == NativeTypes.Long && matchedFields[1].TypeCode == NativeTypes.DateTime)
+                        || (index.Fields.Count == 2 && !index.IsGeneratedName && matchedFields[0].TypeCode == NativeTypes.Text && matchedFields[1].TypeCode == NativeTypes.DateTime));
+                bool allowedCreateTableDateTimeUnique = !index.PrimaryKey
+                    && index.Unique
+                    && !index.IsGeneratedName
+                    && (index.Fields.Count == 1
+                        || (index.Fields.Count == 2 && matchedFields[0].TypeCode == NativeTypes.Text && matchedFields[1].TypeCode == NativeTypes.DateTime));
+                if (allowedCreateTableDateTimePk || allowedCreateTableDateTimeUnique)
+                {
+                    continue;
+                }
+            }
             if (allowExtendedCreateIndexTypes && tc is NativeTypes.Double or NativeTypes.DateTime or NativeTypes.Guid or NativeTypes.Memo
                 or NativeTypes.Numeric or NativeTypes.Binary or NativeTypes.BigInt or NativeTypes.ExtendedDateTime
                 or NativeTypes.Currency)
@@ -21523,13 +21554,28 @@ public sealed partial class SchemaWriter
                     && index.Descending is { Count: 2 } && !index.Descending[0] && index.Descending[1]
                     && matchedFields[0].TypeCode == NativeTypes.Text
                     && matchedFields[1].TypeCode == NativeTypes.DateTime;
+                // evidence/r-q105-ready-gate/ddl-datetime-and-composite-pk-index-accdb-mdb (eec9a5ae3a.a1 calls 21, 23, 25, 142, 144, 146):
+                // IX_Ser_Day_Desc (Long ASC, DateTime DESC) and ALTER TABLE ADD CONSTRAINT PK_TAlt / UQ_TAltUq (Long, DateTime).
+                bool allowedLongAscDateTimeDesc = tc == NativeTypes.DateTime && route == SchemaRoute.Sql
+                    && index.Fields.Count == 2 && !index.PrimaryKey && !index.Unique && !index.DisallowNull && !index.IgnoreNull
+                    && index.Descending is { Count: 2 } && !index.Descending[0] && index.Descending[1]
+                    && matchedFields[0].TypeCode == NativeTypes.Long
+                    && matchedFields[1].TypeCode == NativeTypes.DateTime;
+                bool allowedAlterLongDateTimeConstraint = tc == NativeTypes.DateTime && route == SchemaRoute.Sql
+                    && index.Fields.Count == 2 && !index.IsGeneratedName && !index.DisallowNull && !index.IgnoreNull
+                    && allAsc
+                    && (index.PrimaryKey != index.Unique)
+                    && matchedFields[0].TypeCode == NativeTypes.Long
+                    && matchedFields[1].TypeCode == NativeTypes.DateTime;
                 bool allowedDoubleTextAsc = tc == NativeTypes.Double && index.Fields.Count == 2 && sqlNonUniqueAsc
                     && matchedFields[0].TypeCode == NativeTypes.Double
                     && matchedFields[1].TypeCode == NativeTypes.Text;
-                if (!allowedMixedLongDouble && !allowedTextAscDateTimeDesc && !allowedDoubleTextAsc && !(tc == NativeTypes.Double && allowed3ColTextLongDouble)
+                if (!allowedMixedLongDouble && !allowedTextAscDateTimeDesc && !allowedLongAscDateTimeDesc
+                    && !allowedAlterLongDateTimeConstraint && !allowedDoubleTextAsc
+                    && !(tc == NativeTypes.Double && allowed3ColTextLongDouble)
                     && (index.Fields.Count != 1 || index.PrimaryKey || index.DisallowNull || (index.IgnoreNull && !allowedDoubleIgnoreNull)))
                 {
-                    return new SchemaRefusal(null, $"index {index.Name} on field {fieldName} (0x{tc:X2}) with multi-column or PRIMARY/DISALLOW NULL/IGNORE NULL options is not recorded (r-q44/r-q47/r-q49/r-q51/r-q59/r-q61 record supported options only)");
+                    return new SchemaRefusal(null, $"index {index.Name} on field {fieldName} (0x{tc:X2}) with multi-column or PRIMARY/DISALLOW NULL/IGNORE NULL options is not recorded (r-q44/r-q47/r-q49/r-q51/r-q59/r-q61/r-q105 record supported options only)");
                 }
                 bool desc = index.Descending is not null && index.Descending[i];
                 if (tc == NativeTypes.Memo && desc)
