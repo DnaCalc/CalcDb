@@ -166,8 +166,8 @@ public sealed class Wave143R85ChainedAlterColumnTests
             Assert.StartsWith(expectedPrefix, r.Failure.NotModelled!, StringComparison.Ordinal);
         }
 
-        // Unrecorded Memo conversions:
-        ExpectRefused(db, "ALTER TABLE T ALTER COLUMN M TEXT(20)", "NotModelled.SchemaWriter"); // MEMO -> TEXT
+        // Unrecorded Memo conversions (MEMO -> TEXT is now admitted per evidence/r-q100-ready-gate/ddl-alter-and-multidrop-edges-accdb-mdb):
+        ExpectRefused(db, "ALTER TABLE T ALTER COLUMN M TEXT(20)", "NotModelled.SchemaWriter", ActionErrorSource.Ado); // ADO route MEMO -> TEXT
         ExpectRefused(db, "ALTER TABLE T ALTER COLUMN M LONG", "NotModelled.SchemaWriter"); // MEMO -> LONG
         ExpectRefused(db, "ALTER TABLE T ALTER COLUMN M DOUBLE", "NotModelled.SchemaWriter"); // MEMO -> DOUBLE on non-numeric 'memo'
         ExpectRefused(db, "ALTER TABLE T ALTER COLUMN M MEMO", "NotModelled.DdlAlterTable"); // MEMO -> MEMO no-op
@@ -186,8 +186,8 @@ public sealed class Wave143R85ChainedAlterColumnTests
         ExpectRefused(db, "ALTER TABLE TFixedTxt ALTER COLUMN FixCode MEMO", "NotModelled.SchemaWriter"); // fixed-width NCHAR -> MEMO
         ExpectRefused(db, "ALTER TABLE TDelMap ALTER COLUMN [Note] MEMO", "NotModelled.SchemaWriter"); // map page with deleted slot + TEXT -> MEMO
 
-        // Unrecorded narrowing / combined NOT NULL / LvProp-boundary neighbours:
-        ExpectRefused(db, "ALTER TABLE T ALTER COLUMN D LONG", "NotModelled.SchemaWriter"); // DOUBLE -> LONG
+        // Unrecorded narrowing / combined NOT NULL / LvProp-boundary neighbours (SQL DOUBLE -> LONG is now admitted per evidence/r-q100-ready-gate/ddl-alter-and-multidrop-edges-accdb-mdb):
+        ExpectRefused(db, "ALTER TABLE T ALTER COLUMN D LONG", "NotModelled.SchemaWriter", ActionErrorSource.Ado); // ADO DOUBLE -> LONG
         ExpectRefused(db, "ALTER TABLE T ALTER COLUMN Code TEXT(5) NOT NULL", "NotModelled.DdlAlterTable"); // TEXT narrow + NOT NULL
         ExpectRefused(db, "ALTER TABLE T ALTER COLUMN Code TEXT(30) NULL", "NotModelled.DdlAlterTable"); // TEXT widen + NULL
         ExpectRefused(db, "ALTER TABLE T ALTER COLUMN Code TEXT(30) NOT NULL", "NotModelled.SchemaWriter", ActionErrorSource.Ado); // ADO TEXT widen + NOT NULL
@@ -215,12 +215,12 @@ public sealed class Wave143R85ChainedAlterColumnTests
             Assert.Equal(before65, db65.Image.Snapshot());
         }
 
-        // Jet 4 MDB neighbours stay cleanly refused:
+        // Jet 4 MDB neighbours stay cleanly refused (SQL TEXT -> MEMO is now recorded by r-q100 calls 269, 279; ADO stays refused):
         using (var mdb = new WritableSqlFixture(EmptyMdbSha))
         {
             Assert.True(ActionExecutor.Execute("CREATE TABLE TM (ID LONG CONSTRAINT PK_TM PRIMARY KEY, Code TEXT(10), Amt DOUBLE, [Note] TEXT(20))", mdb).Succeeded);
             byte[] mdbSnap = mdb.Image.Snapshot();
-            ExpectRefused(mdb, "ALTER TABLE TM ALTER COLUMN [Note] MEMO", "NotModelled.SchemaWriter");
+            ExpectRefused(mdb, "ALTER TABLE TM ALTER COLUMN [Note] MEMO", "NotModelled.SchemaWriter", ActionErrorSource.Ado);
             ExpectRefused(mdb, "ALTER TABLE TM ALTER COLUMN Code TEXT(30) NOT NULL", "NotModelled.SchemaWriter");
             ExpectRefused(mdb, "ALTER TABLE TM ALTER COLUMN Amt DOUBLE NOT NULL", "NotModelled.SchemaWriter");
             Assert.Equal(mdbSnap, mdb.Image.Snapshot());

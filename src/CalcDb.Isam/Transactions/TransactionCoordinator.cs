@@ -5667,6 +5667,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                         continue;
                     }
                     bool indexOnlyAllocRollback = false;
+                    bool indexOnlyExtraCloseCommit = false;
                     if (catalogAllocs <= 0)
                     {
                         bool hasIndexPageAlloc = top.Changes.Exists(c =>
@@ -5681,9 +5682,18 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                             // without MSysObjects/MSysACEs TDEF count mutations, page-releasing DDL (e.g. DROP INDEX), or DML
                             // reserves the page-1 extent (+1 on 0xE02) on Rollback and frees it plus one closing commit
                             // (+2 -> +3 total on 0xE02) at Close, on both ACCDB and Jet 4 MDB.
+                            // evidence/r-q99-ready-gate/lock-xproc-pessimistic-seechanges-ddl-accdb-mdb (b54d52d4a0.a1
+                            // calls 62-78, 155-171; accdb-txn-ddl-open -> accdb-after-close, mdb-txn-ddl-open -> mdb-after-close):
+                            // also admits combining non-allocating non-AutoNumber DML INSERT on a disjoint table (U) with
+                            // ALTER TABLE ADD COLUMN + single allocating CREATE INDEX on one other table (U2), reserving the
+                            // page-1 extent (+1 on 0xE02) on Rollback and freeing it cleanly at Close (no extra Close commit).
                             int indexAllocCount = 0;
                             bool hasReleasedAtClose = false;
-                            bool hasNonSchemaChange = false;
+                            bool hasDisallowedNonSchemaChange = false;
+                            bool hasDmlInsert = false;
+                            bool hasAlterAddColumn = false;
+                            HashSet<uint>? dmlInsertTables = null;
+                            HashSet<uint>? schemaTargetTables = null;
                             for (int ci = 0; ci < top.Changes.Count; ci++)
                             {
                                 AcceptedRowChange ch = top.Changes[ci];
@@ -5691,29 +5701,68 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                                 {
                                     continue;
                                 }
-                                if (ch.Original is not null || ch.Inserted is not null || ch.Values.Count > 0 || ch.Table.Table.FirstPage != objectsPage)
-                                {
-                                    hasNonSchemaChange = true;
-                                }
                                 if (phys.ReleasedAtClose.Count > 0)
                                 {
                                     hasReleasedAtClose = true;
                                 }
-                                if (phys.AllocatedGlobalMapPages.Count > 0 && phys.Edits.Any(e => e.Role == PageRole.Index))
+                                bool isSchemaEntry = ch.Original is null
+                                    && ch.Inserted is null
+                                    && ch.Values.Count == 0
+                                    && ch.Table.Table.FirstPage == objectsPage;
+                                if (isSchemaEntry)
                                 {
-                                    indexAllocCount++;
+                                    bool isIndexAlloc = phys.AllocatedGlobalMapPages.Count > 0 && phys.Edits.Any(e => e.Role == PageRole.Index);
+                                    if (isIndexAlloc)
+                                    {
+                                        indexAllocCount++;
+                                    }
+                                    if (phys.IsAlterAddColumn && phys.AllocatedGlobalMapPages.Count == 0)
+                                    {
+                                        hasAlterAddColumn = true;
+                                    }
+                                    else if (!isIndexAlloc)
+                                    {
+                                        hasDisallowedNonSchemaChange = true;
+                                    }
+                                    foreach (PageEdit pe in phys.Edits)
+                                    {
+                                        if (pe.Role == PageRole.Catalog && pe.Page != objectsPage && pe.Page != acesPage)
+                                        {
+                                            (schemaTargetTables ??= []).Add(pe.Page);
+                                        }
+                                    }
+                                }
+                                else if (ch.Kind == RowChangeKind.Insert
+                                    && ch.Original is null
+                                    && ch.Inserted is not null
+                                    && phys.AllocatedGlobalMapPages.Count == 0
+                                    && phys.ReleasedAtClose.Count == 0)
+                                {
+                                    hasDmlInsert = true;
+                                    (dmlInsertTables ??= []).Add(ch.Table.Table.FirstPage);
+                                }
+                                else
+                                {
+                                    hasDisallowedNonSchemaChange = true;
                                 }
                             }
+                            bool admittedDisjointDmlInsert = !hasDmlInsert
+                                || (hasAlterAddColumn
+                                    && schemaTargetTables is { Count: 1 }
+                                    && dmlInsertTables is { Count: 1 }
+                                    && !dmlInsertTables.Overlaps(schemaTargetTables));
                             if (top.HasTxnDroppedPersistedTableFor(p.Cache)
                                 || p.Overlay.ChangedPages.Contains(objectsPage)
                                 || p.Overlay.ChangedPages.Contains(acesPage)
-                                || hasNonSchemaChange
+                                || hasDisallowedNonSchemaChange
+                                || !admittedDisjointDmlInsert
                                 || hasReleasedAtClose
                                 || indexAllocCount != 1)
                             {
-                                return new ResolutionOutcome(null, MutationOpen.Publication, "rolling back an allocating transactional CREATE INDEX level combined with DROP TABLE, DROP INDEX, multiple CREATE INDEX allocations, MSysObjects/MSysACEs mutations, or DML without CREATE TABLE is not recorded (r-q94 / r-q98)", top.Changes.Count);
+                                return new ResolutionOutcome(null, MutationOpen.Publication, "rolling back an allocating transactional CREATE INDEX level combined with DROP TABLE, DROP INDEX, multiple CREATE INDEX allocations, MSysObjects/MSysACEs mutations, or same-table/non-INSERT DML without CREATE TABLE is not recorded (r-q94 / r-q98 / r-q99)", top.Changes.Count);
                             }
                             indexOnlyAllocRollback = true;
+                            indexOnlyExtraCloseCommit = !hasDmlInsert;
                         }
                         else
                         {
@@ -5796,7 +5845,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                         }
                     }
                     bool splitClose = catalogAllocs >= 2 || (catalogAllocs >= 1 && top.HasTxnDroppedPersistedTableFor(p.Cache));
-                    (ddlRollbackPlans ??= []).Add((p.Cache, reserveEdits, reservedPages, rbAllocatedPages, countEdits, carryDeltas, splitClose, indexOnlyAllocRollback));
+                    (ddlRollbackPlans ??= []).Add((p.Cache, reserveEdits, reservedPages, rbAllocatedPages, countEdits, carryDeltas, splitClose, indexOnlyExtraCloseCommit));
                 }
                 else
                 {

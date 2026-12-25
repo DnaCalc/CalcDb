@@ -199,11 +199,20 @@ public sealed class Wave134R80ComplexDeleteAndAutoNumberTests
             Assert.Equal(MutationOpen.ColumnType, delAll.Open);
             Assert.Contains("NotModelled.Edit.ComplexRowDelete", delAll.Detail, StringComparison.Ordinal);
 
-            // Table-type recordset (TableCursor) Delete outside SQL statement stays refused (Gate 4 Finding #2).
-            UpdateOutcome tableCurDel = frame.Delete();
-            Assert.False(tableCurDel.Succeeded);
-            Assert.Equal(MutationOpen.ColumnType, tableCurDel.Open);
-            Assert.Contains("NotModelled.Edit.ComplexRowDelete", tableCurDel.Detail, StringComparison.Ordinal);
+            // Table-type recordset (TableCursor) Delete inside BeginTrans stays refused (autocommit TableCursor Delete is
+            // now admitted per evidence/r-q101-ready-gate/edit-complex-row-delete-accdb c0d0f99ec8.a1 call 370).
+            Assert.Null(session.Workspace.BeginTrans());
+            try
+            {
+                UpdateOutcome tableCurDel = frame.Delete();
+                Assert.False(tableCurDel.Succeeded);
+                Assert.Equal(MutationOpen.ColumnType, tableCurDel.Open);
+                Assert.Contains("NotModelled.Edit.ComplexRowDelete", tableCurDel.Detail, StringComparison.Ordinal);
+            }
+            finally
+            {
+                session.Workspace.Rollback();
+            }
 
             // Delete inside BeginTrans (Depth > 0) stays refused (Gate 4 Finding #2).
             Assert.Null(session.Workspace.BeginTrans());

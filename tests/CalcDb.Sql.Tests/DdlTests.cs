@@ -1562,7 +1562,7 @@ public sealed class DdlTests
 
         AssertNotModelled(db, "ALTER TABLE T2 ADD CONSTRAINT FK_T2_C FOREIGN KEY (K) REFERENCES P2(ID) ON DELETE CASCADE", "NotModelled.DdlForeignKeyAction", ActionErrorSource.Ado);
         AssertNotModelled(db, "ALTER TABLE T2 ADD CONSTRAINT FK_T2_ADO FOREIGN KEY (K) REFERENCES P2(ID)", "NotModelled.DdlForeignKey", ActionErrorSource.Ado);
-        // T2 already contains orphan row (1, 999) while P2 is empty -> SchemaWriter refuses orphan FK creation by name.
+        // 1-to-1 PK-overlapping orphan FK (FK_T2_PK on ID) is not recorded by r-q100 (calls 155, 316 record non-PK-overlapping Long FK) -> stays refused by name.
         AssertNotModelled(db, "ALTER TABLE T2 ADD CONSTRAINT FK_T2_PK FOREIGN KEY (ID) REFERENCES P2(ID)", "NotModelled.SchemaWriter");
         AssertNotModelled(db, "ALTER TABLE TAuto ADD CONSTRAINT FK_TA_ID FOREIGN KEY (ID) REFERENCES P2(ID)", "NotModelled.DdlForeignKey");
         var lockedParent = new LockedTableDatabase(db, "P2");
@@ -1571,7 +1571,7 @@ public sealed class DdlTests
         AssertNotModelled(db, "CREATE TABLE OneToOne (ID LONG CONSTRAINT PK_O PRIMARY KEY, CONSTRAINT FK_O FOREIGN KEY (ID) REFERENCES P2(ID))", "NotModelled.SchemaWriter");
         AssertNotModelled(db, "ALTER TABLE TUq ADD CONSTRAINT FK_TU_U FOREIGN KEY (U) REFERENCES P2(ID)", "NotModelled.SchemaWriter");
         // Second FK referencing the same parent P is now recorded in evidence/r-q54-excl-ddl-ix-cmd/second-fk-negid-and-lvalchild-accdb and second-fk-negid-and-lvalchild-mdb.
-        AssertNotModelled(db, "ALTER TABLE T2 ADD CONSTRAINT FK_T2_P2 FOREIGN KEY (K) REFERENCES P2(ID)", "NotModelled.SchemaWriter");
+        AssertAceError(db, "ALTER TABLE T2 ADD CONSTRAINT FK_T2_P2 FOREIGN KEY (K) REFERENCES P2(ID)", 3379);
         // ADO DROP CONSTRAINT on FK is unrecorded (DAO FK drop is recorded in r-q44/dropcon-fk-accdb-dao & mdb-dao),
         // and held parent table refuses DROP CONSTRAINT FK by name before rewriting the parent TableDef.
         AssertNotModelled(db, "ALTER TABLE C DROP CONSTRAINT FK_C_P", "NotModelled.DdlAlterTable", ActionErrorSource.Ado);
@@ -1875,9 +1875,11 @@ public sealed class DdlTests
             Assert.Equal((byte)0x01, tc.Columns.Single(c => c.Name == "M").ExtendedFlags);
             Assert.Equal((byte)0x00, tc.Columns.Single(c => c.Name == "ID").ExtendedFlags);
 
-            // WITH COMPRESSION on non-Text/Memo or combined with NOT NULL / UNIQUE refuses by name.
+            // WITH COMPRESSION on non-Text/Memo, Memo NOT NULL, or combined with UNIQUE refuses by name
+            // (ADO TEXT(n) WITH COMPRESSION NOT NULL is now admitted per evidence/r-q100-ready-gate/ddl-alter-and-multidrop-edges-accdb-mdb d63ac5c958.a1 calls 17, 238).
             AssertNotModelled(db, "CREATE TABLE CompBad (N LONG WITH COMPRESSION)", "NotModelled.DdlWithCompression", ActionErrorSource.Ado);
-            AssertNotModelled(db, "CREATE TABLE CompNN (T TEXT(255) WITH COMPRESSION NOT NULL)", "NotModelled.DdlWithCompression", ActionErrorSource.Ado);
+            AssertNotModelled(db, "CREATE TABLE CompMemoNN (M MEMO WITH COMPRESSION NOT NULL)", "NotModelled.DdlWithCompression", ActionErrorSource.Ado);
+            AssertAceError(db, "CREATE TABLE CompBadOrder (T TEXT(255) NOT NULL WITH COMPRESSION)", 3290, ActionErrorSource.Ado);
             AssertNotModelled(db, "CREATE TABLE CompUq (ID LONG CONSTRAINT PK_CU PRIMARY KEY, T TEXT(255) WITH COMPRESSION CONSTRAINT UQ_CU UNIQUE)", "NotModelled.DdlWithCompression", ActionErrorSource.Ado);
             AssertNotModelled(db, "CREATE TABLE CompTblUq (ID LONG CONSTRAINT PK_CTU PRIMARY KEY, T TEXT(255) WITH COMPRESSION, CONSTRAINT UQ_CTU UNIQUE (T))", "NotModelled.DdlWithCompression", ActionErrorSource.Ado);
 

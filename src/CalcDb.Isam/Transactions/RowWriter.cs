@@ -50,6 +50,12 @@ public sealed class PhysicalChange(PageCache file, IReadOnlyList<PageEdit> edits
     public bool AllocatedNextExtent { get; init; }
 
     /// <summary>
+    /// Whether this schema change was produced by <c>ALTER TABLE ... ADD COLUMN</c> (used to narrow transactional
+    /// depth-1 Rollback admission in <see cref="TransactionCoordinator"/> per <c>evidence/r-q99-ready-gate</c>).
+    /// </summary>
+    public bool IsAlterAddColumn { get; init; }
+
+    /// <summary>
     /// Unused pages of a newly taken 32-page page-1 extent that later catalog LVAL spills in the same session may
     /// consume without re-editing page 1 (evidence/r-q37-valrule-put/long-rule-spill-lval-accdb,
     /// long-rule-spill-lval-mdb). These pages must also appear in <see cref="ReleasedAtClose"/> so Close returns any
@@ -1798,10 +1804,11 @@ public sealed class SameWidthWriter(TableFootprints footprints)
     /// session's Close (<see cref="PhysicalChange.ReleasedAtClose"/>). <paramref name="rows"/> is the number of rows removed.
     /// Single-page, single-leaf-root, non-LVAL tables take the exact byte-identical <c>retire-delete-au1</c> path.
     /// </summary>
-    public CompiledChange CompileRelease(MutationSemantics semantics, out int rows, PrivateOverlay? seen = null, bool allowComplexParentRelease = false)
+    public CompiledChange CompileRelease(MutationSemantics semantics, out int rows, PrivateOverlay? seen = null, bool allowComplexParentRelease = false, bool allowAppendOnlyParentRelease = false)
     {
         rows = 0;
-        if (semantics.HasAppendOnlyColumns || (!allowComplexParentRelease && HasComplexOrAppendOnlyBacking(semantics, _table)))
+        bool allowComplexRelease = allowComplexParentRelease && (!semantics.HasAppendOnlyColumns || allowAppendOnlyParentRelease);
+        if (!allowComplexRelease && HasComplexOrAppendOnlyBacking(semantics, _table))
         {
             return NotWritten($"NotModelled.Edit.ComplexRowDelete: releasing pages of table '{semantics.TableName}' with complex, Attachment, or AppendOnly VersionHistory backing table(s) is not recorded; refusing before mutation to prevent orphaned backing rows/LVAL chains (BUG-CRB-038)");
         }

@@ -298,7 +298,9 @@ public sealed class Wave145ComplexDelAndMultiConstraintDdlTests
     [Fact]
     public void R_q80_complex_sql_delete_negative_boundaries_stay_refused_by_name()
     {
-        // 1. Unfiltered DELETE FROM T on a table with an Attachment column (ComplexTypeObjectID 39) stays refused!
+        // 1. Unfiltered DELETE FROM T on a table with an Attachment column inside BeginTrans stays refused
+        //    (autocommit unfiltered DELETE FROM T on Attachment + MVF + AppendOnly is now admitted per
+        //    evidence/r-q101-ready-gate/edit-complex-row-delete-accdb c0d0f99ec8.a1 call 391).
         //    Fixture: evidence/r-q80-ready-gate/complex-row-sql-delete-pages-accdb (c83dc94e25.a1 before-delete).
         string attachPath = Path.Combine(
             SqlFixture.Root(),
@@ -311,10 +313,17 @@ public sealed class Wave145ComplexDelAndMultiConstraintDdlTests
 
         using (var dbAttach = new WritableSqlFixture((byte[])attachBytes.Clone()))
         {
-            ActionOutcome delAllAttach = ActionExecutor.Execute("DELETE FROM T", dbAttach, options: 128);
-            Assert.False(delAllAttach.Succeeded);
-            Assert.True(delAllAttach.Failure!.IsNotModelled);
-            Assert.Contains("ComplexRowDelete", delAllAttach.Failure.Message, StringComparison.Ordinal);
+            Assert.Null(dbAttach.Workspace.BeginTrans());
+            try
+            {
+                ActionOutcome delAllAttach = ActionExecutor.Execute("DELETE FROM T", dbAttach, options: 128);
+                Assert.False(delAllAttach.Succeeded);
+                Assert.True(delAllAttach.Failure!.IsNotModelled);
+            }
+            finally
+            {
+                dbAttach.Workspace.Rollback();
+            }
             AssertImagesEqual("attachment-unfiltered-delete-unchanged", attachBytes, dbAttach.Image.Snapshot());
         }
 

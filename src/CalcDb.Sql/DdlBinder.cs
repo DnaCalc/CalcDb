@@ -520,10 +520,11 @@ public static class DdlBinder
             }
             if (col.WithCompression && (route != SchemaRoute.Ado
                 || col.DataType.Kind is not (DdlTypeKind.Text or DdlTypeKind.Memo)
-                || col.Nullability != DdlNullability.Unspecified
+                || col.Nullability == DdlNullability.Null
+                || (col.Nullability == DdlNullability.NotNull && col.DataType.Kind != DdlTypeKind.Text)
                 || col.Constraints.Count > 0))
             {
-                return Fail(BindOpen("NotModelled.DdlWithCompression", $"WITH COMPRESSION on {route} {col.DataType.Kind} column '{col.Name}' with modifiers/constraints is recorded only for nullable, unconstrained ADO Text and Memo (evidence/r-q36-publication-bytes/create-feff-*)"), out failure);
+                return Fail(BindOpen("NotModelled.DdlWithCompression", $"WITH COMPRESSION on {route} {col.DataType.Kind} column '{col.Name}' with modifiers/constraints is recorded only for ADO Text (nullable/NOT NULL/DEFAULT) and nullable ADO Memo (evidence/r-q36-publication-bytes/create-feff-*, evidence/r-q100-ready-gate/ddl-alter-and-multidrop-edges-accdb-mdb)"), out failure);
             }
             if (col.DefaultExpression is not null && route != SchemaRoute.Ado)
             {
@@ -723,7 +724,7 @@ public static class DdlBinder
             }
             if (col.DefaultExpression is not null)
             {
-                boundField = boundField with { DefaultValue = col.DefaultExpression };
+                boundField = boundField with { DefaultValue = col.DefaultExpression, DefaultBeforeNotNull = col.DefaultBeforeNotNull };
             }
             fields.Add(boundField);
         }
@@ -1903,11 +1904,11 @@ public static class DdlBinder
         if (stmt.TableNames.Count > 1)
         {
             // evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb (fe54e1aabd.a1 p6: DROP TABLE UqAnon, UqNamed),
-            // evidence/r-def-expr-sql/ddl-drop-and-missing-objects (523ec80d33.a1 call 87: DROP TABLE U, One):
-            // multi-table DROP TABLE is recorded only on SQL route when every named table is a distinct existing local
-            // table outside relationships and not in use. Any missing/duplicate/linked/related/in-use/ADO multi-drop
-            // refuses by name (NotModelled.DdlMultiDropTable) so partial rollback/commit semantics are never guessed.
-            if (route != SchemaRoute.Sql || stmt.TableNames.Count != 2)
+            // evidence/r-def-expr-sql/ddl-drop-and-missing-objects (523ec80d33.a1 call 87: DROP TABLE U, One),
+            // evidence/r-q100-ready-gate/ddl-alter-and-multidrop-edges-accdb-mdb (d63ac5c958.a1 calls 199, 212, 354, 367:
+            // DROP TABLE D1, D2 via DAO and DROP TABLE D3, D4 via ADO on ACCDB & Jet 4 MDB):
+            // multi-table DROP TABLE is recorded for 2 distinct existing local tables outside relationships and not in use.
+            if (route is not (SchemaRoute.Sql or SchemaRoute.Ado) || stmt.TableNames.Count != 2)
             {
                 return Fail(BindOpen("NotModelled.DdlMultiDropTable", $"multi-table DROP TABLE ({stmt.TableNames.Count} tables on {route} route) is not modelled"), out failure);
             }
@@ -1932,7 +1933,7 @@ public static class DdlBinder
                     return Fail(BindOpen("NotModelled.DdlMultiDropTable", $"multi-table DROP TABLE containing held or related table '{tableName}' is not modelled"), out failure);
                 }
                 seenNames.Add(tableName);
-                requests.Add(new DropTableRequest(tableName, SchemaRoute.Sql));
+                requests.Add(new DropTableRequest(tableName, route));
             }
             failure = null;
             return new BoundDdl(stmt, BoundDdlKind.DropTable, DropTable: requests[0], DropTables: requests);
@@ -2475,9 +2476,12 @@ public static class DdlBinder
                         {
                             return BindOpen("NotModelled.DdlForeignKeyAction", "ALTER TABLE ADD CONSTRAINT FOREIGN KEY ... ON UPDATE CASCADE without ON DELETE CASCADE is not recorded");
                         }
-                        if (boundCols.Count != 1 || boundCols[0].TypeCode != NativeTypes.Text)
+                        bool admittedCascadeCol = boundCols.Count == 1
+                            && (boundCols[0].TypeCode == NativeTypes.Text
+                                || (boundCols[0].TypeCode == NativeTypes.Long && tc.OnDeleteCascade && tc.OnUpdateCascade));
+                        if (!admittedCascadeCol)
                         {
-                            return BindOpen("NotModelled.DdlForeignKeyAction", "ALTER TABLE ADD CONSTRAINT FOREIGN KEY ... ON DELETE/UPDATE CASCADE is recorded only for single-column TEXT via ADO (evidence/r-q81-ready-gate/alter-table-add-fk-text-column-accdb)");
+                            return BindOpen("NotModelled.DdlForeignKeyAction", "ALTER TABLE ADD CONSTRAINT FOREIGN KEY ... ON DELETE/UPDATE CASCADE is recorded only for single-column TEXT (DELETE/both) or LONG (DELETE+UPDATE CASCADE) via ADO (evidence/r-q81-ready-gate/alter-table-add-fk-text-column-accdb, evidence/r-q100-ready-gate/ddl-alter-and-multidrop-edges-accdb-mdb)");
                         }
                     }
                     if (tc.Name is null)
@@ -2637,6 +2641,12 @@ public static class DdlBinder
                                 CounterIncrement: inc));
                         return null;
                     }
+                    case DdlTypeKind.Byte:
+                        targetType = NewFieldType.Byte;
+                        break;
+                    case DdlTypeKind.Short:
+                        targetType = NewFieldType.Short;
+                        break;
                     case DdlTypeKind.Long:
                         targetType = NewFieldType.Long;
                         break;
@@ -2667,7 +2677,9 @@ public static class DdlBinder
                         return BindOpen("NotModelled.DdlAlterTable", $"ALTER TABLE ALTER COLUMN '{existing.Name}' to type {alterCol.DataType.Kind} is not recorded (evidence/r-q44, r-q49, r-q85, r-q89, and r-q90 record Long, Double, DateTime, Text, Memo, and YesNo)");
                 }
                 bool sameTypeAndSize =
-                    (existing.TypeCode == NativeTypes.Long && !existing.IsAutoNumber && targetType == NewFieldType.Long)
+                    (existing.TypeCode == NativeTypes.Byte && targetType == NewFieldType.Byte)
+                    || (existing.TypeCode == NativeTypes.Integer && targetType == NewFieldType.Short)
+                    || (existing.TypeCode == NativeTypes.Long && !existing.IsAutoNumber && targetType == NewFieldType.Long)
                     || (existing.TypeCode == NativeTypes.Double && targetType == NewFieldType.Double)
                     || (existing.TypeCode == NativeTypes.DateTime && targetType == NewFieldType.DateTime)
                     || (existing.TypeCode == NativeTypes.Text && targetType == NewFieldType.Text && existing.Length == targetSize * 2)
@@ -2687,12 +2699,23 @@ public static class DdlBinder
                             AlterModifyColumn: new AlterModifyColumnRequest(stmt.TableName, existing.Name, AlterColumnKind.SetRequired, Route: route));
                         return null;
                     }
-                    if (alterCol.Nullability == DdlNullability.Null)
+                    if (alterCol.Nullability == DdlNullability.Null
+                        || (alterCol.Nullability == DdlNullability.Unspecified
+                            && route == SchemaRoute.Sql
+                            && existing.TypeCode == NativeTypes.Long
+                            && !existing.IsAutoNumber))
                     {
+                        // evidence/r-q100-ready-gate/ddl-alter-and-multidrop-edges-accdb-mdb (d63ac5c958.a1 calls 97, 106, 285, 286):
+                        // ALTER COLUMN V LONG NULL and ALTER COLUMN V LONG (omitting NOT NULL) both leave Required unchanged (0-byte no-op).
                         boundPlan = new BoundDdl(
                             stmt,
                             BoundDdlKind.AlterModifyColumn,
-                            AlterModifyColumn: new AlterModifyColumnRequest(stmt.TableName, existing.Name, AlterColumnKind.ClearRequiredNoOp, Route: route));
+                            AlterModifyColumn: new AlterModifyColumnRequest(
+                                stmt.TableName,
+                                existing.Name,
+                                AlterColumnKind.ClearRequiredNoOp,
+                                Route: route,
+                                RequireExistingNotNull: alterCol.Nullability == DdlNullability.Unspecified));
                         return null;
                     }
                     return BindOpen("NotModelled.DdlAlterTable", $"no-op ALTER TABLE ALTER COLUMN '{existing.Name}' with unchanged type/size and no NULL/NOT NULL clause is not recorded");
@@ -3310,6 +3333,7 @@ public static class DdlExecutor
         3281 => "Cannot delete this index or table. It is either the current index or is used in a relationship.",
         3355 => FormatUnrecognizedDefaultMessage(plan),
         3372 => SqlMessages.NoSuchIndex(plan.DropIndex?.IndexName ?? "", plan.DropIndex?.Table ?? ""),
+        3379 => $"Cannot create relationships to enforce referential integrity. Existing data in table '{plan.AddForeignKey?.Table ?? ""}' violates referential integrity rules in table '{plan.AddForeignKey?.ForeignKey.ReferencedTable ?? ""}'.",
         3464 => SqlMessages.DataTypeMismatch,
         3755 => SqlMessages.CheckConstraintDoesNotExist(plan.DropCheckConstraint?.ConstraintName ?? ""),
         _ => $"ACE schema error {errNum}",

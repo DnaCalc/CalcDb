@@ -78,7 +78,8 @@ public sealed record DdlColumnDef(
     DdlNullability Nullability,
     IReadOnlyList<DdlColumnConstraint> Constraints,
     bool WithCompression = false,
-    string? DefaultExpression = null);
+    string? DefaultExpression = null,
+    bool DefaultBeforeNotNull = false);
 
 /// <summary>A table-level constraint in <c>CREATE TABLE</c> or <c>ALTER TABLE ADD</c>.</summary>
 public sealed record DdlTableConstraint(
@@ -889,6 +890,7 @@ public static class DdlParser
             bool withCompression = false;
             bool multiValue = false;
             string? defaultExpression = null;
+            bool defaultBeforeNotNull = false;
 
             while (!AtEnd() && !IsSymbol(',') && !IsSymbol(')') && !IsSymbol(';'))
             {
@@ -901,8 +903,12 @@ public static class DdlParser
                     }
                     if (defaultExpression is not null)
                     {
-                        failure = Open("NotModelled.DdlDefaultOrder", "NOT NULL after DEFAULT in column definition is not recorded (evidence/r-q49-dt2-draftprops records NOT NULL DEFAULT <expr>)");
-                        return null;
+                        if (isAlter || !allowAdoCheck)
+                        {
+                            failure = Open("NotModelled.DdlDefaultOrder", "NOT NULL after DEFAULT in ALTER TABLE ADD COLUMN is not recorded (evidence/r-q100-ready-gate/ddl-alter-and-multidrop-edges-accdb-mdb records ADO CREATE TABLE)");
+                            return null;
+                        }
+                        defaultBeforeNotNull = true;
                     }
                     if (nullability != DdlNullability.Unspecified)
                     {
@@ -971,9 +977,15 @@ public static class DdlParser
                 }
                 if (allowAdoCheck && !isAlter && TakeWord("WITH"))
                 {
-                    // evidence/r-q36-publication-bytes/create-feff-accdb, create-feff-mdb:
-                    // ADO CREATE TABLE accepts WITH COMPRESSION on Text and Memo columns (sets ExtendedFlags = 0x01).
-                    if (withCompression || !TakeWord("COMPRESSION"))
+                    // evidence/r-q36-publication-bytes/create-feff-accdb, create-feff-mdb and
+                    // evidence/r-q100-ready-gate/ddl-alter-and-multidrop-edges-accdb-mdb (d63ac5c958.a1 calls 17-20, 238-241):
+                    // ADO CREATE TABLE accepts WITH COMPRESSION before DEFAULT/NOT NULL on Text and Memo columns
+                    // (sets ExtendedFlags = 0x01), rejecting WITH COMPRESSION after NOT NULL or DEFAULT with 3290.
+                    if (withCompression
+                        || nullability != DdlNullability.Unspecified
+                        || defaultExpression is not null
+                        || constraints.Count > 0
+                        || !TakeWord("COMPRESSION"))
                     {
                         failure = Syntax(3290, SqlMessages.CreateTableSyntaxError);
                         return null;
@@ -1015,7 +1027,7 @@ public static class DdlParser
             }
 
             failure = null;
-            return new DdlColumnDef(colName, dataType, nullability, constraints, withCompression, defaultExpression);
+            return new DdlColumnDef(colName, dataType, nullability, constraints, withCompression, defaultExpression, defaultBeforeNotNull);
         }
 
         private bool ParseDefaultExpression(bool isAlter, out string? expression, out SqlFailure? failure)

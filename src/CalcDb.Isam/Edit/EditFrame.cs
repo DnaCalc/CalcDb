@@ -2726,26 +2726,23 @@ public sealed class EditFrame : IDisposable
             return new UpdateOutcome(null, MutationOpen.Rule, $"CHECK constraint {DescribeCheckConstraints(s)} on {s.TableName}: DELETE on a table with a CHECK constraint is not recorded");
         }
         bool hasComplexColumns = HasComplexColumns(s);
-        if (s.HasAppendOnlyColumns)
+        if (s.HasAppendOnlyColumns && !hasComplexColumns)
         {
-            // R-COMPLEX-1, R-SQL-2 (evidence/r-q77-lab-ready-gate/compactor-complex-self-fk-insert-select-and-group-expr
-            // 354891b4ce.a1 call 93, after-cx-src-close pages 42, 61, 63, 64, 66, 67):
-            // recorded only for single-row autocommit (Depth == 0) filtered SQL DELETE (InStatement) on ACCDB tables
-            // without relationships that hold a VersionHistory_<guid> complex backing column; non-SQL recordset Delete
-            // and multi-row/transactional deletes (Depth > 0) stay refused by name.
-            if (!_workspace.InStatement || _workspace.Depth > 0 || !hasComplexColumns)
-            {
-                return new UpdateOutcome(
-                    null,
-                    MutationOpen.ColumnType,
-                    $"NotModelled.Edit.ComplexRowDelete: deleting a row from table '{s.TableName}' with AppendOnly VersionHistory backing table(s) is not recorded; refusing before mutation to prevent orphaned backing rows/LVAL chains (BUG-CRB-038; qualified.md R-COMPLEX-1 CX-HISTORY Open)");
-            }
+            return new UpdateOutcome(
+                null,
+                MutationOpen.ColumnType,
+                $"NotModelled.Edit.ComplexRowDelete: deleting a row from table '{s.TableName}' with AppendOnly VersionHistory without a complex backing column is not recorded; refusing before mutation to prevent orphaned backing rows/LVAL chains (BUG-CRB-038; qualified.md R-COMPLEX-1 CX-HISTORY Open)");
         }
         if (hasComplexColumns)
         {
-            // R-COMPLEX-1, R-SQL-2 (evidence/r-q80-ready-gate/complex-row-sql-delete-pages-accdb c83dc94e25.a1):
-            // recorded only for autocommit (Depth == 0) filtered SQL DELETE (InStatement) and DAO dynaset Delete
-            // (PopulationCursor) on ACCDB complex tables without relationships.
+            // R-COMPLEX-1, R-SQL-2 (evidence/r-q77-lab-ready-gate/compactor-complex-self-fk-insert-select-and-group-expr
+            // 354891b4ce.a1 call 93; evidence/r-q80-ready-gate/complex-row-sql-delete-pages-accdb c83dc94e25.a1;
+            // evidence/r-q101-ready-gate/edit-complex-row-delete-accdb c0d0f99ec8.a1 calls 341-394):
+            // recorded on ACCDB complex/AppendOnly tables without relationships for:
+            //   - autocommit filtered SQL DELETE (InStatement, Depth == 0 or InAutocommitFailOnErrorStatementLevel),
+            //   - DAO dynaset Delete (PopulationCursor, Depth == 0 or depth-1 BeginTrans Rollback/CommitTrans),
+            //   - autocommit DAO table-type Delete (TableCursor, Depth == 0).
+            // Relationships, explicit-transaction SQL DELETE, transactional table-type Delete, and nested Depth > 1 stay refused by name.
             if (_table.HasRelationships || _table.Relationships is not null)
             {
                 return new UpdateOutcome(
@@ -2753,19 +2750,41 @@ public sealed class EditFrame : IDisposable
                     MutationOpen.ColumnType,
                     $"NotModelled.Edit.ComplexRowDelete: deleting a row from complex table '{s.TableName}' participating in a relationship is not recorded (BUG-CRB-038)");
             }
-            if (_workspace.InExplicitTransaction || (_workspace.Depth > 0 && !_workspace.InAutocommitFailOnErrorStatementLevel))
+            if (_workspace.Depth > 1)
             {
                 return new UpdateOutcome(
                     null,
                     MutationOpen.ColumnType,
-                    $"NotModelled.Edit.ComplexRowDelete: deleting a row from complex table '{s.TableName}' inside a transaction (depth {_workspace.Depth}) is not recorded (BUG-CRB-038)");
+                    $"NotModelled.Edit.ComplexRowDelete: deleting a row from complex table '{s.TableName}' inside nested transaction depth {_workspace.Depth} is not recorded (BUG-CRB-038)");
             }
-            if (_cursor is TableCursor && !_workspace.InStatement)
+            if (_workspace.InStatement)
+            {
+                if (_workspace.InExplicitTransaction
+                    || (s.HasAppendOnlyColumns && _workspace.Depth > 0)
+                    || (_workspace.Depth > 0 && !_workspace.InAutocommitFailOnErrorStatementLevel))
+                {
+                    return new UpdateOutcome(
+                        null,
+                        MutationOpen.ColumnType,
+                        $"NotModelled.Edit.ComplexRowDelete: SQL DELETE on complex table '{s.TableName}' inside a transaction (depth {_workspace.Depth}, appendOnly={s.HasAppendOnlyColumns}) is not recorded (BUG-CRB-038)");
+                }
+            }
+            else if (_cursor is TableCursor)
+            {
+                if (_workspace.Depth > 0)
+                {
+                    return new UpdateOutcome(
+                        null,
+                        MutationOpen.ColumnType,
+                        $"NotModelled.Edit.ComplexRowDelete: table-type recordset Delete on complex table '{s.TableName}' inside a transaction (depth {_workspace.Depth}) is not recorded (BUG-CRB-038)");
+                }
+            }
+            else if (_cursor is not PopulationCursor)
             {
                 return new UpdateOutcome(
                     null,
                     MutationOpen.ColumnType,
-                    $"NotModelled.Edit.ComplexRowDelete: table-type recordset Delete on complex table '{s.TableName}' is not recorded (BUG-CRB-038)");
+                    $"NotModelled.Edit.ComplexRowDelete: recordset Delete via {_cursor.GetType().Name} on complex table '{s.TableName}' is not recorded (BUG-CRB-038)");
             }
         }
         if (_workspace.HasAcceptedChange(s, row)
@@ -2883,7 +2902,7 @@ public sealed class EditFrame : IDisposable
                     deferCounts,
                     tableCursorDelete,
                     allowComplexParentDelete: hasComplexColumns,
-                    allowAppendOnlyParentDelete: s.HasAppendOnlyColumns && _workspace.InStatement,
+                    allowAppendOnlyParentDelete: s.HasAppendOnlyColumns && hasComplexColumns,
                     allowEmptyMemoSingleLvalReleaseAtClose: _workspace.InStatement && _workspace.IsExclusiveSession(writer.File) && !_workspace.InExplicitTransaction && _workspace.InAutocommitFailOnErrorStatementLevel,
                     allowMdbEmptiedDataPageRelease: _workspace.InStatement && _workspace.Depth == 0 && _workspace.IsExclusiveSession(writer.File))
                 : new CompiledChange(null, "no physical compiler for this table");
@@ -2996,21 +3015,23 @@ public sealed class EditFrame : IDisposable
         {
             return new UpdateOutcome(null, MutationOpen.Rule, $"CHECK constraint {DescribeCheckConstraints(s)} on {s.TableName}: DELETE on a table with a CHECK constraint is not recorded");
         }
-        if (s.HasAppendOnlyColumns)
+        bool hasComplexColumns = HasComplexColumns(s);
+        if (s.HasAppendOnlyColumns && !hasComplexColumns)
         {
             return new UpdateOutcome(
                 null,
                 MutationOpen.ColumnType,
-                $"NotModelled.Edit.ComplexRowDelete: deleting rows from table '{s.TableName}' with AppendOnly VersionHistory backing table(s) is not recorded; refusing before mutation to prevent orphaned backing rows/LVAL chains (BUG-CRB-038; qualified.md R-COMPLEX-1 CX-HISTORY Open)");
+                $"NotModelled.Edit.ComplexRowDelete: deleting rows from table '{s.TableName}' with AppendOnly VersionHistory without a complex backing column is not recorded; refusing before mutation to prevent orphaned backing rows/LVAL chains (BUG-CRB-038; qualified.md R-COMPLEX-1 CX-HISTORY Open)");
         }
-        bool hasComplexColumns = HasComplexColumns(s);
         if (hasComplexColumns)
         {
-            // R-COMPLEX-1, R-SQL-2 (evidence/r-q80-ready-gate/compact-complex-all-deleted-rows-accdb d1d4396056.a1 call 79):
-            // unfiltered autocommit SQL DELETE FROM T on an ACCDB table whose complex columns are all ShortText MVF
-            // (ComplexTypeObjectID 37) without relationships runs ACE's page-release fast-path (CompileRelease) on the
-            // parent table and leaves f_*_Tags rows untouched. Relationships, transactions, non-statement calls,
-            // Attachment (39), AppendOnly VersionHistory, and unprobed MVF scalar types stay refused by name.
+            // R-COMPLEX-1, R-SQL-2 (evidence/r-q80-ready-gate/compact-complex-all-deleted-rows-accdb d1d4396056.a1 call 79;
+            // evidence/r-q101-ready-gate/edit-complex-row-delete-accdb c0d0f99ec8.a1 calls 391-394):
+            // unfiltered autocommit SQL DELETE FROM T on an ACCDB table whose complex columns are recorded types
+            // (ShortText MVF 37, Long MVF 27, Attachment 39, AppendOnly VersionHistory MSysComplexTypeVH_*) without
+            // relationships runs ACE's page-release fast-path (CompileRelease) on the parent table and leaves backing
+            // rows untouched (preserved across CompactDatabase). Relationships, transactions, non-statement calls,
+            // and unprobed MVF scalar types stay refused by name.
             if (!_workspace.InStatement || _workspace.Depth > 0)
             {
                 return new UpdateOutcome(
@@ -3054,7 +3075,12 @@ public sealed class EditFrame : IDisposable
         {
             return new UpdateOutcome(null, MutationOpen.Publication, "no physical compiler for this table");
         }
-        CompiledChange physical = writer.CompileRelease(s, out rows, _workspace.OverlayOf(writer.File), allowComplexParentRelease: hasComplexColumns);
+        CompiledChange physical = writer.CompileRelease(
+            s,
+            out rows,
+            _workspace.OverlayOf(writer.File),
+            allowComplexParentRelease: hasComplexColumns,
+            allowAppendOnlyParentRelease: s.HasAppendOnlyColumns && hasComplexColumns);
         if (physical.Change is not { } compiled)
         {
             rows = 0;
@@ -4190,10 +4216,13 @@ public sealed class EditFrame : IDisposable
     /// </summary>
     /// <summary>
     /// Validates that unfiltered SQL <c>DELETE FROM T</c> (<see cref="DeleteEveryRow"/>) targets only an ACCDB table
-    /// whose complex columns all resolve in <c>MSysComplexColumns</c> (page 18) to <c>ComplexTypeObjectID == 37</c>
-    /// (<c>MSysComplexType_ShortText</c>, <c>dbComplexText</c> 109), matching ACE 16's recorded unfiltered fast-path
-    /// in <c>evidence/r-q80-ready-gate/compact-complex-all-deleted-rows-accdb</c> (<c>d1d4396056.a1</c> call 79).
-    /// Attachment (39), AppendOnly VersionHistory, and unprobed MVF scalar types remain refused by name.
+    /// whose complex columns all resolve in <c>MSysComplexColumns</c> (page 18) to recorded complex types
+    /// (<c>ComplexTypeObjectID</c> 37 <c>MSysComplexType_ShortText</c>, 27 <c>MSysComplexType_Long</c>,
+    /// 39 <c>MSysComplexType_Attachment</c>, or <c>AppendOnly</c> <c>VersionHistory</c> <c>MSysComplexTypeVH_*</c>),
+    /// matching ACE 16's recorded unfiltered page-release fast-path in
+    /// <c>evidence/r-q80-ready-gate/compact-complex-all-deleted-rows-accdb</c> (<c>d1d4396056.a1</c> call 79) and
+    /// <c>evidence/r-q101-ready-gate/edit-complex-row-delete-accdb</c> (<c>c0d0f99ec8.a1</c> calls 391-394).
+    /// Unprobed MVF scalar types remain refused by name.
     /// </summary>
     private UpdateOutcome? TryValidateComplexDeleteEveryRow(MutationSemantics s)
     {
@@ -4258,12 +4287,16 @@ public sealed class EditFrame : IDisposable
                 }
                 FieldResult typeRead = ccCursor.Read(typeObjCol);
                 int typeObjId = typeRead.Succeeded && typeRead.Value.Kind == NativeKind.Long ? (int)typeRead.Value.Integer : 0;
-                if (typeObjId != 37)
+                bool admittedReleaseType = typeObjId is (27 or 37 or 39)
+                    || (s.HasAppendOnlyColumns
+                        && typeObjId > 0
+                        && IsVersionHistoryComplexTypeObject(source, d, extent, ReadPage, typeObjId));
+                if (!admittedReleaseType)
                 {
                     return new UpdateOutcome(
                         null,
                         MutationOpen.ColumnType,
-                        $"NotModelled.Edit.ComplexRowDelete: unfiltered DeleteEveryRow on table '{s.TableName}' with complex backing type {typeObjId} is not recorded (only ShortText MVF type 37 is recorded in evidence/r-q80-ready-gate/compact-complex-all-deleted-rows-accdb; BUG-CRB-038)");
+                        $"NotModelled.Edit.ComplexRowDelete: unfiltered DeleteEveryRow on table '{s.TableName}' with complex backing type {typeObjId} is not recorded (only Long MVF 27, ShortText MVF 37, Attachment 39, and AppendOnly VersionHistory are recorded in evidence/r-q80-ready-gate/compact-complex-all-deleted-rows-accdb and evidence/r-q101-ready-gate/edit-complex-row-delete-accdb; BUG-CRB-038)");
                 }
                 FieldResult nameRead = ccCursor.Read(colNameCol);
                 FieldResult flatRead = ccCursor.Read(flatIdCol);
@@ -4395,7 +4428,6 @@ public sealed class EditFrame : IDisposable
                 // MSysComplexTypeVH_* entries are admitted; unknown complex types stay refused by name.
                 bool admittedType = typeObjId is (23 or 25 or 27 or 29 or 31 or 33 or 35 or 37 or 39)
                     || (s.HasAppendOnlyColumns
-                        && _workspace.InStatement
                         && typeObjId > 0
                         && IsVersionHistoryComplexTypeObject(source, d, extent, ReadPage, typeObjId));
                 if (!admittedType)

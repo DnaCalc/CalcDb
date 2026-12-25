@@ -357,12 +357,14 @@ public sealed class DdlAlterAndDefaultReplayTests
         ExpectRefused("ALTER TABLE T ADD COLUMN R LONG NOT NULL DEFAULT 42", "NotModelled.SchemaWriter", ActionErrorSource.Ado); // 2-step NOT NULL DEFAULT when LvProp == null (F3)
         ExpectRefused("ALTER TABLE TEmpty ADD COLUMN R LONG NOT NULL DEFAULT 42", "NotModelled.SchemaWriter", ActionErrorSource.Ado); // LvProp holds CheckConstraints ObjectValues
 
-        // Unrecorded ALTER COLUMN shapes:
-        ExpectRefused("ALTER TABLE T ALTER COLUMN D LONG", "NotModelled.SchemaWriter"); // Double -> Long not recorded
+        // Unrecorded ALTER COLUMN shapes (SQL Double -> Long is now admitted per evidence/r-q100-ready-gate/ddl-alter-and-multidrop-edges-accdb-mdb;
+        // omitted-nullability ALTER COLUMN V LONG on a nullable column stays refused by name):
+        ExpectRefused("ALTER TABLE T ALTER COLUMN D LONG", "NotModelled.SchemaWriter", ActionErrorSource.Ado); // ADO Double -> Long not recorded
         ExpectRefused("ALTER TABLE T ALTER COLUMN V TEXT(20)", "NotModelled.SchemaWriter", ActionErrorSource.Ado); // populated ACCDB ADO Long -> Text not recorded (r-q56 records SQL only)
         ExpectRefused("ALTER TABLE T ALTER COLUMN ID DOUBLE", "NotModelled.SchemaWriter"); // indexed column alter not recorded
         ExpectRefused("ALTER TABLE T ALTER COLUMN V DOUBLE NOT NULL", "NotModelled.DdlAlterTable"); // combined type + NOT NULL
-        ExpectRefused("ALTER TABLE T ALTER COLUMN V LONG", "NotModelled.DdlAlterTable"); // no-op same type/size
+        ExpectRefused("ALTER TABLE T ALTER COLUMN V LONG", "NotModelled.SchemaWriter"); // omitted-nullability no-op on nullable column not recorded
+        ExpectRefused("ALTER TABLE T ALTER COLUMN S TEXT(20)", "NotModelled.DdlAlterTable"); // no-op same Text size
         ExpectRefused("ALTER TABLE T ALTER COLUMN S TEXT(20) DEFAULT 'abc'", "NotModelled.DdlAlterTable", ActionErrorSource.Ado); // same size + DEFAULT
         ExpectRefused("ALTER TABLE T ALTER COLUMN S TEXT(10) DEFAULT 'abc'", "NotModelled.SchemaWriter", ActionErrorSource.Ado); // narrowing + DEFAULT not recorded
         ExpectRefused("ALTER TABLE T ALTER COLUMN V DEFAULT 5", "NotModelled.DdlAlterDefaultSyntax", ActionErrorSource.Ado);
@@ -381,7 +383,9 @@ public sealed class DdlAlterAndDefaultReplayTests
         ExpectRefused("CREATE TABLE BadDef2 (ID LONG, A LONG DEFAULT ID)", "NotModelled.DdlDefaultExpr", ActionErrorSource.Ado);
         ExpectRefused("CREATE TABLE BadDef3 (ID LONG, M MEMO DEFAULT 'x')", "NotModelled.SchemaWriter", ActionErrorSource.Ado);
         ExpectRefused("CREATE TABLE BadDef4 (ID LONG CONSTRAINT PK_BD4 PRIMARY KEY DEFAULT 1)", "NotModelled.SchemaWriter", ActionErrorSource.Ado);
-        ExpectRefused("CREATE TABLE BadDef5 (ID LONG, A LONG DEFAULT 1 NOT NULL)", "NotModelled.DdlDefaultOrder", ActionErrorSource.Ado);
+        // ADO CREATE TABLE DEFAULT <expr> NOT NULL is now admitted (evidence/r-q100-ready-gate/ddl-alter-and-multidrop-edges-accdb-mdb);
+        // ALTER TABLE ADD COLUMN DEFAULT <expr> NOT NULL stays refused by name.
+        ExpectRefused("ALTER TABLE T ADD COLUMN BadDef5 LONG DEFAULT 1 NOT NULL", "NotModelled.DdlDefaultOrder", ActionErrorSource.Ado);
         ExpectRefused("CREATE TABLE BadDef6 (ID LONG, A DOUBLE DEFAULT .5)", "NotModelled.DdlDefaultExpr", ActionErrorSource.Ado);
         ExpectRefused("CREATE TABLE BadDef7 (ID LONG, A LONG DEFAULT - 5)", "NotModelled.DdlDefaultExpr", ActionErrorSource.Ado);
 
