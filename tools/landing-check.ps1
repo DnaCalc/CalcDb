@@ -37,8 +37,8 @@ param(
     [switch] $Compare,                              # with -Land and -Snapshot: then run the core compare from the snapshot
     [switch] $Finish,                               # with -Land and -Compare: if nothing lost, record baseline, push and clean up
     [int] $MaxCpuCount = 4,                         # MSBuild -m cap (with -nr:false) so builds do not spawn 16 resident nodes
-    [int] $MaxParallelTests = 3,                    # concurrent dotnet test --no-build processes (c68k)
-    [int] $MaxXunitThreads = 0,                     # optional xUnit.MaxParallelThreads cap per test process (0 = xUnit default)
+    [int] $MaxParallelTests = 2,                    # concurrent dotnet test --no-build processes (c68k; capped at 2x4=8 threads in Review #28)
+    [int] $MaxXunitThreads = 4,                     # xUnit.MaxParallelThreads cap per test process (2x4=8 threads eliminates 8-core ThreadPool starvation)
     [int] $LockWaitMinutes = 90)                    # how long a run waits for another run's lock before it gives up
 $ErrorActionPreference = 'Stop'
 # pwsh -File passes "a,b" as one string: split lists on commas.
