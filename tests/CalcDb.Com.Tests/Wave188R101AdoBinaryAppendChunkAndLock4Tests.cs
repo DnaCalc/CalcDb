@@ -412,15 +412,11 @@ public sealed unsafe class Wave188R101AdoBinaryAppendChunkAndLock4Tests : ComMan
         Ok(Put(cbVb, "Value", DbNull()));
         Ok(Put(cbLb, "Value", new byte[] { 0x99, 0x88, 0x77, 0x66 }));
         Ok(Method(rCb, "UpdateBatch", 3));
-        // Row 2: 0-byte SAFEARRAY on LBin via Client Batch UpdateBatch(3) requires CalcDb.Isam (RowWriter.cs:3200 /
-        // FieldValues.cs:256, out of Track 2 scope) to write the 12-byte inline LV header recorded on page 45 of
-        // ac0e9be10d.a1; verify the refusal stays honest rather than silently coercing to Null.
+        // Row 2: 0-byte SAFEARRAY on LBin via Client Batch UpdateBatch(3) now writes the 12-byte inline LV header
+        // recorded on page 45 of ac0e9be10d.a1 (calls 588-589).
         Ok(Method(rCb, "MoveNext"));
         Ok(Put(cbLb, "Value", Array.Empty<byte>()));
-        Failure emptyOleRefusal = Fail(Method(rCb, "UpdateBatch", 3));
-        Assert.Contains("NotModelled.Edit.Publication", emptyOleRefusal.Description);
-        Assert.Contains("0-byte", emptyOleRefusal.Description);
-        Ok(Method(rCb, "CancelBatch", 3));
+        Ok(Method(rCb, "UpdateBatch", 3));
         Ok(Put(rCb, "Filter", "ID >= 2"));
         Assert.Equal(2, Int32Value(Ok(Get(rCb, "RecordCount"))));
         Ok(Put(rCb, "Sort", "ID DESC"));
@@ -459,11 +455,13 @@ public sealed unsafe class Wave188R101AdoBinaryAppendChunkAndLock4Tests : ComMan
             Assert.Equal(VarType.Null, GetRowsCell(psa, 2, 0).Type);
             Assert.Equal(new byte[] { 0x99, 0x88, 0x77, 0x66 }, GetRowsBytes(psa, 3, 0));
 
-            // Row 1 (ID=2): Bin16=Null, VBin=Null, LBin remains Null after CancelBatch(3) above.
+            // Row 1 (ID=2): Bin16=Null, VBin=Null, LBin=VT_ARRAY|VT_UI1 null SAFEARRAY (ac0e9be10d.a1 call 611).
             Assert.Equal(2, GetRowsInt32(psa, 0, 1));
             Assert.Equal(VarType.Null, GetRowsCell(psa, 1, 1).Type);
             Assert.Equal(VarType.Null, GetRowsCell(psa, 2, 1).Type);
-            Assert.Equal(VarType.Null, GetRowsCell(psa, 3, 1).Type);
+            NativeVariant emptyOleCell = GetRowsCell(psa, 3, 1);
+            Assert.Equal(VarType.Array | VarType.UI1, emptyOleCell.Type);
+            Assert.Equal(0, emptyOleCell.Pointer);
 
             // Row 2 (ID=3): all Null.
             Assert.Equal(3, GetRowsInt32(psa, 0, 2));

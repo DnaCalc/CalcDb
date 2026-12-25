@@ -572,11 +572,12 @@ public sealed unsafe class Wave85SqlDistinctRowBinderParamsTests
     [Fact]
     public void ActionExecutor_threads_allowEmptyLongBinary_only_for_ado_command()
     {
-        // evidence/r-wire/ado-command-parameters #461/#632 vs r-wire/ado-getrows-tags #296:
+        // evidence/r-wire/ado-command-parameters #461/#632,
+        // evidence/r-q101-ready-gate/ado-appendchunk-and-binary-cursor-accdb (ac0e9be10d.a1 page 45), vs
+        // evidence/r-wire/ado-getrows-tags #296:
         // ActionErrorSource.Database keeps default allowEmptyLongBinary=false (stores Null and succeeds),
-        // while ActionErrorSource.AdoCommand threads allowEmptyLongBinary=true (producing a non-null 0-byte
-        // NativeKind.LongBinary candidate, which RowWriter currently refuses cleanly at publication until
-        // on-disk 0-byte OLE LV bytes are probed).
+        // while ActionErrorSource.AdoCommand threads allowEmptyLongBinary=true and writes the recorded
+        // 12-byte non-null 0-byte inline OLE header (00 00 00 80 00 00 00 00 00 00 00 00) on ACCDB.
         using var db = new WritableSqlFixture(WireBlankSha);
         nint arr = SafeArrays.Create(VarType.UI1, (0, 0));
         try
@@ -601,9 +602,20 @@ public sealed unsafe class Wave85SqlDistinctRowBinderParamsTests
                 options: 128,
                 parameters: [id2, emptyBytes],
                 source: ActionErrorSource.AdoCommand);
-            Assert.False(adoCmdIns.Succeeded);
-            Assert.Equal("NotModelled.Edit.Publication", adoCmdIns.Failure?.NotModelled);
-            Assert.Contains("0-byte", adoCmdIns.Failure!.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.True(adoCmdIns.Succeeded, adoCmdIns.Failure?.ToString());
+            Assert.Equal(1, adoCmdIns.RecordsAffected);
+
+            using BoundSelect? sel = BoundSelect.Prepare("SELECT FOle FROM W WHERE ID = 2", db, out SqlFailure? bindFail);
+            Assert.Null(bindFail);
+            using SelectCursor? cur = SelectCursor.Open(sel!, db, ResultKind.Snapshot, out SqlFailure? openFail);
+            Assert.Null(openFail);
+            Assert.Equal(MoveOutcome.Moved, cur!.MoveFirst());
+            Assert.True(cur.Read(0, out NativeVariant v, out SqlFailure? rf), rf?.ToString());
+            Assert.Equal(VarType.Array | VarType.UI1, v.Type);
+            Assert.NotEqual(0, v.Pointer);
+            (int Lower, int Count)[] shape = SafeArrays.Shape(v.Pointer);
+            Assert.Single(shape);
+            Assert.Equal((0, 0), shape[0]);
         }
         finally
         {

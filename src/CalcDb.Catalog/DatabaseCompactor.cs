@@ -171,11 +171,11 @@ public static class DatabaseCompactor
             ?? (request.TargetSortOrder is not null && NewDatabaseRequest.TryGetNativeCodePage(targetSort, out ushort nativeCp)
                 ? nativeCp
                 : (srcCodePage == 0 ? NewDatabaseRequest.WesternCodePage : srcCodePage));
-        if (!NewDatabaseRequest.TryResolveCompactTargetCodePage(targetSort, requestedCodePage, out ushort targetCodePage))
+        if (!NewDatabaseRequest.TryResolveCompactTargetCodePage(request.TargetFormat, targetSort, requestedCodePage, out ushort targetCodePage))
         {
             return CompactResult.Fail(
                 CompactFailureKind.SortOrderNotModelled,
-                $"CompactDatabase target sort order {targetSort} CP {requestedCodePage} is not recorded",
+                $"CompactDatabase target sort order {targetSort} CP {requestedCodePage} on {request.TargetFormat} is not recorded",
                 "NotModelled.SortOrder");
         }
 

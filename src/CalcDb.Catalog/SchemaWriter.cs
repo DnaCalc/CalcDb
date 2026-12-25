@@ -20865,7 +20865,12 @@ public sealed partial class SchemaWriter
                 && (i == 0 || prevIsParentRel || IsSeparatedBeforeHyphen(table.LogicalIndexes[i - 1].Name, li.Name))
                 && (i + 1 == count || IsSeparatedBeforeHyphen(li.Name, table.LogicalIndexes[i + 1].Name))
                 && CanEncodeForLogicalIndexSort(li.Name);
-            if (!isParentRelIndex && !isSeparatedDaoFk && !isSeparatedVersionHistory && !CanCompareLogicalIndexName(li.Name))
+            bool isSeparatedKorean = IsKoreanAsciiLetterIndexSort(li.Name)
+                && IsKoreanAsciiLetterIndexSort(newIndex.Name)
+                && LocaleTextKeys.TryCompareRecordedKoreanPrefix(li.Name, newIndex.Name, out _)
+                && (i == 0 || LocaleTextKeys.TryCompareRecordedKoreanPrefix(table.LogicalIndexes[i - 1].Name, li.Name, out _))
+                && (i + 1 == count || LocaleTextKeys.TryCompareRecordedKoreanPrefix(li.Name, table.LogicalIndexes[i + 1].Name, out _));
+            if (!isParentRelIndex && !isSeparatedDaoFk && !isSeparatedVersionHistory && !isSeparatedKorean && !CanCompareLogicalIndexName(li.Name))
             {
                 return new SchemaRefusal(null, $"logical index name '{li.Name}': logical index name sort order is recorded only for ASCII [A-Za-z0-9_] names under supported sort orders (FMT1-INDEX-ENUM Open)");
             }
@@ -20885,7 +20890,11 @@ public sealed partial class SchemaWriter
                 ? new SchemaRefusal(3284, null)
                 : new SchemaRefusal(null, $"index {newIndex.Name} already exists on the table");
         }
-        if (!CanCompareLogicalIndexName(newIndex.Name))
+        bool newKoreanComparable = IsKoreanAsciiLetterIndexSort(newIndex.Name)
+            && (table.LogicalIndexes.Count == 0
+                || table.LogicalIndexes.All(li => IsKoreanAsciiLetterIndexSort(li.Name)
+                    && LocaleTextKeys.TryCompareRecordedKoreanPrefix(li.Name, newIndex.Name, out _)));
+        if (!CanCompareLogicalIndexName(newIndex.Name) && !newKoreanComparable)
         {
             return new SchemaRefusal(null, $"logical index name '{newIndex.Name}': logical index name sort order is recorded only for ASCII [A-Za-z0-9_] names (plus single-weight Latin-1 letters under General 1033/0, 1033/1) under supported sort orders (FMT1-INDEX-ENUM Open)");
         }
@@ -20993,14 +21002,21 @@ public sealed partial class SchemaWriter
             bool liSeparatedFromNeighbors =
                 (i == 0 || prevIsParentRel || IsSeparatedBeforeHyphen(table.LogicalIndexes[i - 1].Name, li.Name))
                 && (i + 1 == count || nextIsParentRel || IsSeparatedBeforeHyphen(li.Name, table.LogicalIndexes[i + 1].Name));
+            bool liSeparatedKorean = IsKoreanAsciiLetterIndexSort(li.Name)
+                && IsKoreanAsciiLetterIndexSort(newIndexName)
+                && LocaleTextKeys.TryCompareRecordedKoreanPrefix(li.Name, newIndexName, out _)
+                && (i == 0 || LocaleTextKeys.TryCompareRecordedKoreanPrefix(table.LogicalIndexes[i - 1].Name, li.Name, out _))
+                && (i + 1 == count || LocaleTextKeys.TryCompareRecordedKoreanPrefix(li.Name, table.LogicalIndexes[i + 1].Name, out _));
             bool liComparable = liIsAscii
                 || liIsParentRel
+                || liSeparatedKorean
                 || (IsSeparatedBeforeHyphen(li.Name, newIndexName) && liSeparatedFromNeighbors && CanEncodeForLogicalIndexSort(li.Name));
             if (!liComparable)
             {
                 return new SchemaRefusal(null, $"logical index name '{li.Name}' on '{tableName}': logical index name sort order is recorded only for ASCII [A-Za-z0-9_] names (plus single-weight Latin-1 letters under General 1033/0, 1033/1) under supported sort orders (FMT1-INDEX-ENUM Open)");
             }
             bool pairComparable = newAsciiComparable
+                || liSeparatedKorean
                 || (newEncodable && (IsSeparatedBeforeHyphen(newIndexName, li.Name) || (liIsParentRel && newStartsAscii)));
             if (!pairComparable)
             {
@@ -21026,6 +21042,12 @@ public sealed partial class SchemaWriter
         if (GeneralIndexNameSort() is { } sort)
         {
             return TextOrder.Compare(sort, left, right);
+        }
+        if (IsKoreanAsciiLetterIndexSort(left)
+            && IsKoreanAsciiLetterIndexSort(right)
+            && LocaleTextKeys.TryCompareRecordedKoreanPrefix(left, right, out int koreanCmp))
+        {
+            return koreanCmp;
         }
         if (LocaleTextKeys.IsSupported(_sortOrder))
         {
@@ -21063,6 +21085,26 @@ public sealed partial class SchemaWriter
 
     private static bool IsAsciiIndexSortChar(char c) =>
         (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
+
+    // evidence/r-q101-ready-gate/sort-remaining-locales-and-collations-accdb-mdb (6c8cade405.a1 after-ko-accdb p42,
+    // after-ko-mdb p19): Korean 0x0412 shifts Latin letters uniformly +0x72 while leaving '_' at 2B 03, preserving
+    // '_' < 'A'..'Z' logical index name ordering (IX_W < PK_T) without guessing unrecorded B-tree bytes for digits or
+    // unwitnessed letters.
+    private bool IsKoreanAsciiLetterIndexSort(string name)
+    {
+        if (_sortOrder is not { Identifier: LocaleTextKeys.KoreanId, Reserved: 0, Version: 0 } || name.Length == 0)
+        {
+            return false;
+        }
+        foreach (char c in name)
+        {
+            if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
 
     /// <summary>
     /// Admits an ASCII hyphenated DAO Relation name (e.g. <c>R_update-cascade</c>, <c>R_delete-cascade</c> in

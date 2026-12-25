@@ -81,14 +81,22 @@ public sealed class Wave109DatabaseCollationTests
         Assert.False(hu.TryCompare("ccs", "cz", out _));
         Assert.False(hu.TryCompare("é", "e", out _));
 
-        // Latvian (1062/0), Finnish (1035/0), Icelandic (1039/0): admit ASCII and refuse unrecorded non-ASCII.
-        foreach (ushort id in new[] { LocaleTextKeys.LatvianId, LocaleTextKeys.FinnishId, LocaleTextKeys.IcelandicId })
+        // Latvian (1062/0) and Icelandic (1039/0): admit ASCII and refuse unrecorded 'ä'.
+        foreach (ushort id in new[] { LocaleTextKeys.LatvianId, LocaleTextKeys.IcelandicId })
         {
             DatabaseCollation col = DatabaseCollation.For(new TextSortOrder(id, 0, 0))!;
             Assert.True(col.TryCompare("Abc", "abc ", out int cmp));
             Assert.Equal(0, cmp);
             Assert.False(col.TryCompare("ä", "a", out _));
         }
+
+        // Finnish (1035/0): now admits recorded 'ä' > 'z' (r-q101 6c8cade405.a1), still refuses unrecorded 'é'.
+        DatabaseCollation fi = DatabaseCollation.For(new TextSortOrder(LocaleTextKeys.FinnishId, 0, 0))!;
+        Assert.True(fi.TryCompare("Abc", "abc ", out int fiEq));
+        Assert.Equal(0, fiEq);
+        Assert.True(fi.TryCompare("z", "ä", out int fiZa));
+        Assert.True(fiZa < 0);
+        Assert.False(fi.TryCompare("é", "e", out _));
     }
 
     [Theory]

@@ -380,7 +380,8 @@ public static class ConservativeRepairer
             audit.ComplexColsDef, audit.ComplexColsRows, retainedLocalTableIds, suppressedIds);
 
         ushort requestedCp = audit.CodePage == 0 ? NewDatabaseRequest.WesternCodePage : audit.CodePage;
-        if (!NewDatabaseRequest.TryResolveCompactTargetCodePage(audit.SortOrder, requestedCp, out ushort targetCp))
+        if (audit.Format is not { } auditFormat
+            || !NewDatabaseRequest.TryResolveCompactTargetCodePage(auditFormat, audit.SortOrder, requestedCp, out ushort targetCp))
         {
             SalvageManifest sortCapManifest = SalvageManifest.Create(
                 audit.Format,
