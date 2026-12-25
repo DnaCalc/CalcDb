@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The positioned native adapter for Linux (W-03/positioned-native, II-03 §§2.4-2.5): positioned pread/pwrite,
+       explicit fsync and ftruncate extent control, fstat device/inode identity, close drain, and Linux Open File
+       Description (F_OFD_*) session admission and byte-range locks (K-IO, K-LOCK). -->
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <RootNamespace>CalcDb.Storage.Linux</RootNamespace>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <IsAotCompatible>true</IsAotCompatible>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="CalcDb.Storage.Tests" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\CalcDb.Storage\CalcDb.Storage.csproj" />
+  </ItemGroup>
+</Project>
