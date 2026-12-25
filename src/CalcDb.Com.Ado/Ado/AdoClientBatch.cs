@@ -250,6 +250,7 @@ internal sealed unsafe class ClientRowBuffer
     private int[] _pkSelectedOrdinals;
     private readonly string[] _baseColumnNames;
     private readonly bool _liveBinaryGuard;
+    private readonly bool _isMdb;
     private readonly bool _isFabricated;
     private readonly List<ClientRow> _rows;
     private long _nextBookmarkId;
@@ -284,6 +285,7 @@ internal sealed unsafe class ClientRowBuffer
         _pkSelectedOrdinals = pkSelectedOrdinals;
         _baseColumnNames = baseColumnNames ?? [.. columns.Select((c, i) => columnMap is not null ? columnMap[i].Name : c.Name)];
         _liveBinaryGuard = liveBinaryGuard;
+        _isMdb = session is not null && !session.Profile.IsAce;
         _isFabricated = isFabricated;
         _rows = rows;
         _nextBookmarkId = rows.Count;
@@ -307,6 +309,8 @@ internal sealed unsafe class ClientRowBuffer
     public bool IsDisconnected => _session is null;
 
     public bool IsLiveBinaryGuard => _liveBinaryGuard;
+
+    public bool IsMdb => _isMdb;
 
     public string TableName => _tableName;
 
@@ -866,7 +870,8 @@ internal sealed unsafe class ClientRowBuffer
         nint rawArg,
         in Guid errorIid,
         out MappedProviderError? providerError,
-        out Failure? refusal)
+        out Failure? refusal,
+        bool isBatchOptimistic = false)
     {
         providerError = null;
         refusal = null;
@@ -876,7 +881,11 @@ internal sealed unsafe class ClientRowBuffer
             return false;
         }
 
-        if (_liveBinaryGuard && _columns[ordinal].AdoType is 204 or 205)
+        // evidence/r-q101-ready-gate/ado-appendchunk-and-binary-cursor-accdb (ac0e9be10d.a1 calls 584-589):
+        // Live ACCDB Client Batch (3, 3, 4) SQL SELECT admits existing-row Field.Value puts on BINARY/VARBINARY (204)
+        // and LONGBINARY (205); MDB, Client Optimistic (3, 3, 3), and AddNew binary puts remain refused by name.
+        bool allowLiveBinary = isBatchOptimistic && !_isMdb && row.State != ClientRowState.New && !row.HasUnpostedAdd;
+        if (_liveBinaryGuard && !allowLiveBinary && _columns[ordinal].AdoType is 204 or 205)
         {
             refusal = Failure.NotModelled(
                 "NotModelled.AdoSqlBinaryCursor",
@@ -1488,7 +1497,10 @@ internal sealed unsafe class ClientRowBuffer
                 continue;
             }
             NativeVariant val = *row.Current[i].Pointer;
-            EditOutcome assignRes = frame.Assign(col, in val);
+            // evidence/r-q101-ready-gate/ado-appendchunk-and-binary-cursor-accdb (ac0e9be10d.a1 calls 588-589, 611):
+            // Client Batch UpdateBatch(3) writing a 0-byte SAFEARRAY into LONGBINARY (Ole) persists a non-null 0-byte
+            // LongBinary payload (read back through DAO as VT_ARRAY|VT_UI1 null SAFEARRAY), distinct from VT_NULL.
+            EditOutcome assignRes = frame.Assign(col, in val, allowEmptyLongBinary: col.TypeCode == NativeTypes.Ole);
             if (!assignRes.Succeeded)
             {
                 frame.CancelUpdate();
@@ -2750,7 +2762,7 @@ internal sealed class ClientBatchRowSource : IAdoRowSource
             failure = AdoSqlErrors.ClientDeletedRowHandle().ComFailure;
             return null;
         }
-        if (_buffer.IsLiveBinaryGuard && !_isBatchOptimistic && _buffer.Columns[ordinal].AdoType is 204 or 205)
+        if (_buffer.IsLiveBinaryGuard && (!_isBatchOptimistic || _buffer.IsMdb) && _buffer.Columns[ordinal].AdoType is 204 or 205)
         {
             failure = Failure.NotModelled(
                 "NotModelled.AdoSqlBinaryCursor",
@@ -2774,7 +2786,7 @@ internal sealed class ClientBatchRowSource : IAdoRowSource
             failure = AdoSqlErrors.ClientDeletedRowHandle().ComFailure;
             return default;
         }
-        if (_buffer.IsLiveBinaryGuard && !_isBatchOptimistic && _buffer.Columns[ordinal].AdoType is 204 or 205)
+        if (_buffer.IsLiveBinaryGuard && (!_isBatchOptimistic || _buffer.IsMdb) && _buffer.Columns[ordinal].AdoType is 204 or 205)
         {
             failure = Failure.NotModelled(
                 "NotModelled.AdoSqlBinaryCursor",

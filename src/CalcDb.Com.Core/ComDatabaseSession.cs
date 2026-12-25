@@ -94,6 +94,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
     private readonly Dictionary<(ulong Page, int Row), (int RefCount, NativeGrant Grant)> _rowEditLocks = [];
     private readonly HashSet<ulong> _externalConflictPages = [];
     private readonly HashSet<ulong> _refreshedExternalOsPages = [];
+    private readonly Dictionary<int, int> _externalPreservedRowCounts = [];
     private ulong _nextNativeLockRequestId;
     private InProcessFileCoordinator? _fileCoordinator;
     private EngineKind? _attachedEngineKind;
@@ -1255,7 +1256,26 @@ public sealed class ComDatabaseSession : IPublicationTarget
             _attachedEngineKind = kind;
             if (_file is { } file)
             {
-                file.OnPagesWritten = (pages, extentPages) => coordinator.RecordDiskWrite(this, pages, extentPages, t_activeWriteLocker);
+                file.OnPagesWritten = (pages, extentPages) =>
+                {
+                    if (pages.Count > 0)
+                    {
+                        lock (_externalRefreshGate)
+                        {
+                            if (_externalPreservedRowCounts.Count > 0)
+                            {
+                                foreach (ulong p in pages)
+                                {
+                                    if (p <= int.MaxValue)
+                                    {
+                                        _externalPreservedRowCounts.Remove((int)p);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    coordinator.RecordDiskWrite(this, pages, extentPages, t_activeWriteLocker);
+                };
                 file.OnFlushed = utc =>
                 {
                     coordinator.RecordLocalFlush(utc, file, Format.PageSize);
@@ -1345,6 +1365,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
 
         if (hasPendingExternal && filterPages is null)
         {
+            CaptureResidentExternalRowCounts(targetPages: null);
             ulong[] externalConflictPages = TakeExternalConflictPages();
             ExternalInvalidationReceipt fullReceipt = Cache.RefreshFromFile(pages: null);
             if (!fullReceipt.SessionClosed)
@@ -1387,6 +1408,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
         {
             return extentGrew;
         }
+        CaptureResidentExternalRowCounts(targets);
         ExternalInvalidationReceipt receipt = Cache.RefreshFromFile(targets);
         if (receipt.SessionClosed)
         {
@@ -1412,6 +1434,71 @@ public sealed class ComDatabaseSession : IPublicationTarget
         RequeueSkippedPages(receipt.SkippedActiveLoadPages, clearedConflictPages, Math.Max(diskExtent, _extentPages));
         RetireEditContextsForPages(receipt.InvalidatedPages);
         return receipt.InvalidatedPages.Count > 0 || extentGrew;
+    }
+
+    /// <summary>
+    /// Return the pre-external-refresh <c>TableDef.RowCount</c> preserved for <paramref name="tableEntryId"/> while
+    /// this pooled session remains open (<c>evidence/r-q101-ready-gate/lock-xproc-recordcount-and-optimistic-partial-accdb-mdb</c>
+    /// <c>0694cf44ba.a1</c> calls b:37-102, b:190-255: peer cross-process INSERT/DELETE does not update cached
+    /// <c>TableDef.RecordCount</c> or table-type <c>Recordset.RecordCount</c> across <c>Idle(8)</c>,
+    /// <c>TableDefs.Refresh</c>, or a secondary <c>ReadOnly</c> <c>OpenDatabase</c> while this session stays open).
+    /// </summary>
+    public int? TryGetExternalPreservedRowCount(int tableEntryId)
+    {
+        lock (_externalRefreshGate)
+        {
+            return _externalPreservedRowCounts.TryGetValue(tableEntryId, out int count) ? count : null;
+        }
+    }
+
+    /// <summary>Forget any externally preserved <c>RowCount</c> for <paramref name="tableEntryId"/> (e.g. after external table drop).</summary>
+    public void ClearExternalPreservedRowCount(int tableEntryId)
+    {
+        lock (_externalRefreshGate)
+        {
+            _externalPreservedRowCounts.Remove(tableEntryId);
+        }
+    }
+
+    private void CaptureResidentExternalRowCounts(IReadOnlyCollection<ulong>? targetPages)
+    {
+        if (Exclusive || _file is null)
+        {
+            return;
+        }
+        foreach (CatalogEntry entry in Catalog.LocalTables(Format))
+        {
+            if (entry.Id <= 0)
+            {
+                continue;
+            }
+            ulong tdefPage = (ulong)(uint)entry.Id;
+            if (targetPages is not null && !ContainsPage(targetPages, tdefPage))
+            {
+                continue;
+            }
+            if (!Cache.IsPageResident(tdefPage))
+            {
+                continue;
+            }
+            lock (_externalRefreshGate)
+            {
+                if (_externalPreservedRowCounts.ContainsKey(entry.Id))
+                {
+                    continue;
+                }
+            }
+            using PinLeaseResult pin = Cache.PinLease(tdefPage);
+            if (!pin.Succeeded || pin.Bytes.Length != Format.PageSize || pin.Bytes[Format.DataPage.Kind.Offset] != 0x02)
+            {
+                continue;
+            }
+            int rowCount = (int)Format.TableDef.RowCount.Read(pin.Bytes);
+            lock (_externalRefreshGate)
+            {
+                _externalPreservedRowCounts.TryAdd(entry.Id, rowCount);
+            }
+        }
     }
 
     private bool DetectExternalOsWrite(SessionFile file, ref ulong diskExtent)

@@ -27,7 +27,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     private static readonly OperationTable Operations = new OperationTable(Decl)
         .Get("Type", (self, args) => Live(self, r => Int16(r.RecordsetType)))
         // r-cursor-1/pos-empty-singleton (#295 empty -> 0, #587 1-row forward-only at EOF -> -1).
-        .Get("RecordCount", (self, args) => Read(self, "RecordCount", r => Int32(r.RecordsetType == 8 && r.Cursor.Eof && r.Cursor.RecordCount > 0 ? -1 : (int)r.Cursor.RecordCount)))
+        .Get("RecordCount", (self, args) => Read(self, "RecordCount", r => Int32(r.EffectiveRecordCount())))
         .Get("EOF", (self, args) => Read(self, "EOF", r => Bool(r.EffectiveEof)))
         .Get("BOF", (self, args) => Read(self, "BOF", r => Bool(r.EffectiveBof)))
         .Get("NoMatch", (self, args) => Read(self, "NoMatch", r => Bool(r.EffectiveNoMatch)))
@@ -848,6 +848,23 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         CallResult result = Object(created);
         created.Release();
         return result;
+    }
+
+    private int EffectiveRecordCount()
+    {
+        if (RecordsetType == 8 && Cursor.Eof && Cursor.RecordCount > 0)
+        {
+            return -1;
+        }
+        // evidence/r-q101-ready-gate/lock-xproc-recordcount-and-optimistic-partial-accdb-mdb (0694cf44ba.a1 calls b:39-102, b:192-255):
+        // table-type Recordset.RecordCount preserves its pre-external-refresh cached count while this pooled session stays open.
+        if (RecordsetType == 1
+            && Database.Workspace.Transactions.Depth == 0
+            && TargetSession.TryGetExternalPreservedRowCount(_entry.Id) is int externalCached)
+        {
+            return externalCached;
+        }
+        return (int)Cursor.RecordCount;
     }
 
     private bool EffectiveBof => !_noCurrentAfterDeletedBookmark && (Cursor.Bof || _staleBofAfterSetIndex);

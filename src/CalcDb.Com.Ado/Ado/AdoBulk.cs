@@ -341,11 +341,11 @@ internal static unsafe class AdoBulk
                 {
                     sb.Append(colDelim);
                 }
-                if (rs.HasLiveBinaryGuard && rs.ColumnDescriptors[c].AdoType is 204 or 205)
+                if ((rs.HasLiveBinaryGuard || rs.IsServerForwardOnlySqlBinary) && rs.ColumnDescriptors[c].AdoType is 204 or 205)
                 {
                     return CallResult.Fail(Failure.NotModelled(
                         "NotModelled.AdoSqlBinaryCursor",
-                        $"Reading Binary/OLE field '{rs.ColumnDescriptors[c].Name}' on live client batch SELECT is not recorded"));
+                        $"Recordset.GetString on Binary/OLE field '{rs.ColumnDescriptors[c].Name}' on this SQL cursor is not recorded"));
                 }
                 OwnedVariant? val = rs.ReadCurrentRowCell(c, out Failure? readFail);
                 if (val is null)

@@ -780,6 +780,13 @@ internal sealed unsafe class TableDefObject : DaoObject
     private CallResult RecordCountValue()
     {
         RebindIfRecreated();
+        if (!DroppedByPeer
+            && !LocallyDropped
+            && _owner.Database.Workspace.Transactions.Depth == 0
+            && _owner.Database.Session.TryGetExternalPreservedRowCount(_entry.Id) is int externalCached)
+        {
+            return Int32(externalCached);
+        }
         if (_owner.Database.TryGetCachedTableDefRowCount(_entry.Id) is int cached)
         {
             return Int32(cached);

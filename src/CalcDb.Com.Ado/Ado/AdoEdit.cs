@@ -82,7 +82,8 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
     private readonly bool _fromSavedQuery;
     private Dictionary<int, byte[]>? _chunkBinary;
     private Dictionary<int, string>? _chunkText;
-    private HashSet<int>? _chunkNullOrEmpty;
+    private HashSet<int>? _chunkNull;
+    private HashSet<int>? _chunkEmpty;
     private HashSet<int>? _directPutColumns;
     internal Action<int>? OnPeerRowRemovedAt { get; set; }
     private RowReader? _reader;
@@ -242,7 +243,8 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
     {
         _chunkBinary?.Clear();
         _chunkText?.Clear();
-        _chunkNullOrEmpty?.Clear();
+        _chunkNull?.Clear();
+        _chunkEmpty?.Clear();
         _directPutColumns?.Clear();
     }
 
@@ -1215,7 +1217,8 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
 
         if ((_chunkBinary is not null && _chunkBinary.ContainsKey(ordinal))
             || (_chunkText is not null && _chunkText.ContainsKey(ordinal))
-            || (_chunkNullOrEmpty is not null && _chunkNullOrEmpty.Contains(ordinal)))
+            || (_chunkNull is not null && _chunkNull.Contains(ordinal))
+            || (_chunkEmpty is not null && _chunkEmpty.Contains(ordinal)))
         {
             refusal = Failure.NotModelled(
                 "NotModelled.AdoFieldPutAfterAppendChunk",
@@ -1501,7 +1504,8 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         }
         _chunkBinary?.Remove(ordinal);
         _chunkText?.Remove(ordinal);
-        _chunkNullOrEmpty?.Remove(ordinal);
+        _chunkNull?.Remove(ordinal);
+        _chunkEmpty?.Remove(ordinal);
         (_directPutColumns ??= []).Add(ordinal);
         if (col.TypeCode == NativeTypes.ExtendedDateTime && incoming.Type == VarType.Bstr)
         {
@@ -2570,16 +2574,23 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
 
     /// <summary>
     /// <c>Field.AppendChunk(Data)</c> on an ACCDB updatable server keyset (<c>2, 1, 3</c>) SQL SELECT cursor
-    /// (<c>evidence/r-oledb-odbc/stream-appendchunk</c> <c>389512d0b0.a1</c> calls 21-65):
+    /// (<c>evidence/r-oledb-odbc/stream-appendchunk</c> <c>389512d0b0.a1</c> calls 21-65;
+    /// <c>evidence/r-q101-ready-gate/ado-appendchunk-and-binary-cursor-accdb</c> <c>ac0e9be10d.a1</c> calls 65-132):
     /// <list type="bullet">
-    /// <item>LongBinary (<c>NativeTypes.Ole</c>, 205): chained non-empty 1-D zero-based <c>VT_ARRAY|VT_UI1</c> chunks
-    /// accumulate in the active <c>AddNew</c>/<c>Edit</c> buffer (the first chunk on an existing row starts implicit
-    /// <c>Edit</c> and replaces the stored value); <c>VT_NULL</c> or a 0-byte <c>VT_ARRAY|VT_UI1</c> as the initial
-    /// chunk stores <c>VT_NULL</c> (<c>ActualSize == 0</c>).</item>
-    /// <item>Memo (<c>NativeTypes.Memo</c>, 203): chained non-empty even-byte <c>VT_BSTR</c> chunks accumulate in the
-    /// active <c>AddNew</c>/<c>Edit</c> buffer.</item>
+    /// <item>LongBinary (<c>NativeTypes.Ole</c>, 205): chained non-empty 1-D zero-based <c>VT_ARRAY|VT_UI1</c> and
+    /// <c>VT_BSTR</c> (UTF-16LE bytes, odd byte count truncated to even) chunks accumulate on <c>AddNew</c> and
+    /// implicit existing-row <c>Edit</c> (replacing the stored value); <c>VT_NULL</c> or a 0-byte <c>VT_ARRAY|VT_UI1</c>
+    /// alone on <c>AddNew</c> stores <c>VT_NULL</c> (<c>ActualSize == 0</c>), and a 0-byte chunk followed by a non-empty
+    /// chunk stores the non-empty chunk.</item>
+    /// <item>Memo (<c>NativeTypes.Memo</c>, 203): chained non-empty <c>VT_BSTR</c> (odd byte count truncated to even)
+    /// and even-byte <c>VT_ARRAY|VT_UI1</c> (decoded UTF-16LE) chunks accumulate on <c>AddNew</c> and implicit
+    /// existing-row <c>Edit</c>; <c>VT_NULL</c> on <c>AddNew</c> stores <c>VT_BSTR ""</c> (<c>ActualSize == 0</c>);
+    /// 0-byte <c>VT_BSTR ""</c> alone on <c>AddNew</c> stores <c>VT_NULL</c> (<c>ActualSize == 0</c>), and 0-byte
+    /// <c>""</c> followed by non-empty text stores the non-empty text.</item>
+    /// <item>Both untyped <c>VT_BYREF|VT_VARIANT</c> (holding <c>VT_BSTR</c>) and typed <c>VT_BYREF|VT_BSTR</c>
+    /// dereference as by-value without modifying caller storage; <c>VT_EMPTY</c> and <c>VT_I4</c> fail
+    /// <c>0x800A0BB9</c> (<c>ADODB.Field</c>, helpContext <c>1240641</c>) without poisoning <c>AddNew</c>.</item>
     /// </list>
-    /// Unrecorded data forms, ByRef arguments, and null/empty chunks after prior non-empty chunks refuse by name.
     /// </summary>
     public bool TryAppendChunk(
         int ordinal,
@@ -2600,12 +2611,40 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkArg", "Field.AppendChunk with missing or null argument is not recorded");
             return false;
         }
-        NativeVariant* cell = Args.Cell(dataArg);
-        VarType vt = cell->Type;
-        if ((vt & VarType.ByRef) != 0)
+        NativeVariant* rawCell = Args.Cell(dataArg);
+        VarType rawVt = rawCell->Type;
+        NativeVariant derefCopy = default;
+        NativeVariant* cell = rawCell;
+        VarType vt = rawVt;
+        if ((rawVt & VarType.ByRef) != 0)
         {
-            refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkArg", $"Field.AppendChunk with ByRef argument ({vt}) is not recorded");
-            return false;
+            if (_frame.Mode != EditMode.AddNew)
+            {
+                refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkExistingRow", "Field.AppendChunk with ByRef argument on an existing row is not recorded");
+                return false;
+            }
+            if (rawVt == (VarType.ByRef | VarType.Bstr))
+            {
+                derefCopy = ByRefValues.Dereference(rawCell);
+                cell = &derefCopy;
+                vt = derefCopy.Type;
+            }
+            else if (rawVt == (VarType.ByRef | VarType.Variant))
+            {
+                derefCopy = ByRefValues.Dereference(rawCell);
+                if (derefCopy.Type != VarType.Bstr)
+                {
+                    refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkArg", $"Field.AppendChunk with ByRef Variant holding {derefCopy.Type} is not recorded");
+                    return false;
+                }
+                cell = &derefCopy;
+                vt = derefCopy.Type;
+            }
+            else
+            {
+                refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkArg", $"Field.AppendChunk with ByRef argument ({rawVt}) is not recorded");
+                return false;
+            }
         }
         if (_frame.Mode == EditMode.AddNew && _failedAddPut)
         {
@@ -2619,17 +2658,37 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         }
 
         ColumnDescriptor col = _columnMap[ordinal];
+        if (col.TypeCode is not (NativeTypes.Ole or NativeTypes.Memo))
+        {
+            refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkType", $"Field.AppendChunk on column '{col.Name}' (type {col.TypeCode}) is not recorded");
+            return false;
+        }
+        if (vt is VarType.Empty or VarType.I4)
+        {
+            if (_frame.Mode != EditMode.AddNew)
+            {
+                refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkExistingRow", $"Field.AppendChunk({vt}) on an existing row is not recorded");
+                return false;
+            }
+            // evidence/r-q101-ready-gate/ado-appendchunk-and-binary-cursor-accdb (ac0e9be10d.a1 calls 95-96, 107-108):
+            // AppendChunk(VT_EMPTY) and AppendChunk(VT_I4) fail 0x800A0BB9 (ADODB.Field, helpContext 1240641,
+            // Field IErrorInfo) without poisoning an active AddNew buffer.
+            refusal = AdoObject.AdoFailure(AdoErrors.ArgumentsWrongType, "ADODB.Field", errorIid);
+            return false;
+        }
+
         if (col.TypeCode == NativeTypes.Ole)
         {
             if (vt == VarType.Null)
             {
                 if (_frame.Mode != EditMode.AddNew)
                 {
-                    refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkExistingRow", "Field.AppendChunk(Null) on an existing row is not recorded (only AddNew is recorded in evidence/r-oledb-odbc/stream-appendchunk)");
+                    refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkExistingRow", "Field.AppendChunk(Null) on an existing row is not recorded");
                     return false;
                 }
                 if ((_chunkBinary is not null && _chunkBinary.ContainsKey(ordinal))
-                    || (_chunkNullOrEmpty is not null && _chunkNullOrEmpty.Contains(ordinal)))
+                    || (_chunkNull is not null && _chunkNull.Contains(ordinal))
+                    || (_chunkEmpty is not null && _chunkEmpty.Contains(ordinal)))
                 {
                     refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkNullAfterData", "Field.AppendChunk(Null) after a prior chunk in the same edit is not recorded");
                     return false;
@@ -2641,8 +2700,34 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
                     MapAppendChunkAssignFailure(res, in nullVar, col, errorIid, out providerError, out refusal);
                     return false;
                 }
-                (_chunkNullOrEmpty ??= []).Add(ordinal);
+                (_chunkNull ??= []).Add(ordinal);
                 return true;
+            }
+            if (vt == VarType.Bstr)
+            {
+                if (_frame.Mode != EditMode.AddNew)
+                {
+                    refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkExistingRow", "Field.AppendChunk(BSTR) on LongBinary on an existing row is not recorded");
+                    return false;
+                }
+                ReadOnlySpan<byte> bstrBytes = Bstrs.Bytes(cell->Pointer);
+                int evenLen = bstrBytes.Length & ~1;
+                if (evenLen == 0)
+                {
+                    refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkArg", $"Field.AppendChunk on LongBinary column '{col.Name}' with {bstrBytes.Length}-byte BSTR is not recorded");
+                    return false;
+                }
+                if (_chunkNull is not null && _chunkNull.Contains(ordinal))
+                {
+                    refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkAfterNull", "Field.AppendChunk with non-empty data after Null chunk in the same edit is not recorded");
+                    return false;
+                }
+                if (!EnsureEditingForAppendChunk(out bool startedBstrEdit, out providerError, out refusal))
+                {
+                    return false;
+                }
+                _chunkEmpty?.Remove(ordinal);
+                return AppendBinaryChunkBytes(ordinal, col, bstrBytes[..evenLen], startedBstrEdit, errorIid, out providerError, out refusal);
             }
             if (vt != (VarType.Array | VarType.UI1) || cell->Pointer == 0)
             {
@@ -2660,11 +2745,12 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             {
                 if (_frame.Mode != EditMode.AddNew)
                 {
-                    refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkExistingRow", "Field.AppendChunk(empty array) on an existing row is not recorded (only AddNew is recorded in evidence/r-oledb-odbc/stream-appendchunk)");
+                    refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkExistingRow", "Field.AppendChunk(empty array) on an existing row is not recorded");
                     return false;
                 }
                 if ((_chunkBinary is not null && _chunkBinary.ContainsKey(ordinal))
-                    || (_chunkNullOrEmpty is not null && _chunkNullOrEmpty.Contains(ordinal)))
+                    || (_chunkNull is not null && _chunkNull.Contains(ordinal))
+                    || (_chunkEmpty is not null && _chunkEmpty.Contains(ordinal)))
                 {
                     refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkEmptyAfterData", "Field.AppendChunk(empty array) after a prior chunk in the same edit is not recorded");
                     return false;
@@ -2676,87 +2762,211 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
                     MapAppendChunkAssignFailure(res, in nullVar, col, errorIid, out providerError, out refusal);
                     return false;
                 }
-                (_chunkNullOrEmpty ??= []).Add(ordinal);
+                (_chunkEmpty ??= []).Add(ordinal);
                 return true;
             }
-            if (_chunkNullOrEmpty is not null && _chunkNullOrEmpty.Contains(ordinal))
+            if (_chunkNull is not null && _chunkNull.Contains(ordinal))
             {
-                refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkAfterNull", "Field.AppendChunk with non-empty data after Null/empty chunk in the same edit is not recorded");
+                refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkAfterNull", "Field.AppendChunk with non-empty data after Null chunk in the same edit is not recorded");
                 return false;
             }
             if (!EnsureEditingForAppendChunk(out bool startedBinEdit, out providerError, out refusal))
             {
                 return false;
             }
+            _chunkEmpty?.Remove(ordinal);
             ReadOnlySpan<byte> chunkSpan = new(SafeArrays.ElementPointer(cell->Pointer, 0), chunkLen);
-            byte[] combined;
-            if (_chunkBinary is not null && _chunkBinary.TryGetValue(ordinal, out byte[]? prior))
-            {
-                combined = new byte[checked(prior.Length + chunkLen)];
-                prior.CopyTo(combined, 0);
-                chunkSpan.CopyTo(combined.AsSpan(prior.Length));
-            }
-            else
-            {
-                combined = chunkSpan.ToArray();
-            }
-            nint psa = SafeArrays.Create(VarType.UI1, (0, combined.Length));
-            combined.CopyTo(new Span<byte>(SafeArrays.ElementPointer(psa, 0), combined.Length));
-            using OwnedVariant binVar = OwnedVariant.TakeArray(psa, VarType.UI1);
-            EditOutcome binRes = _frame.Assign(col, in *binVar.Pointer);
-            if (!binRes.Succeeded)
-            {
-                if (startedBinEdit)
-                {
-                    _frame.Discard();
-                    ReleaseExternalEditLock(transferToTransaction: false);
-                    DisposeOriginalSnapshot();
-                }
-                MapAppendChunkAssignFailure(binRes, in *binVar.Pointer, col, errorIid, out providerError, out refusal);
-                return false;
-            }
-            (_chunkBinary ??= [])[ordinal] = combined;
-            return true;
+            return AppendBinaryChunkBytes(ordinal, col, chunkSpan, startedBinEdit, errorIid, out providerError, out refusal);
         }
-        if (col.TypeCode == NativeTypes.Memo)
+
+        // NativeTypes.Memo
+        if (vt == VarType.Null)
         {
             if (_frame.Mode != EditMode.AddNew)
             {
-                refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkExistingRow", "Field.AppendChunk on Memo on an existing row is not recorded (only AddNew is recorded in evidence/r-oledb-odbc/stream-appendchunk)");
+                refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkExistingRow", "Field.AppendChunk(Null) on Memo on an existing row is not recorded");
                 return false;
             }
-            if (vt != VarType.Bstr)
+            if ((_chunkText is not null && _chunkText.ContainsKey(ordinal))
+                || (_chunkNull is not null && _chunkNull.Contains(ordinal))
+                || (_chunkEmpty is not null && _chunkEmpty.Contains(ordinal)))
             {
-                refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkArg", $"Field.AppendChunk on Memo column '{col.Name}' with VarType {vt} is not recorded");
+                refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkNullAfterData", "Field.AppendChunk(Null) after a prior chunk in the same edit is not recorded");
                 return false;
             }
+            // evidence/r-q101-ready-gate/ado-appendchunk-and-binary-cursor-accdb (ac0e9be10d.a1 calls 91, 210-211):
+            // AppendChunk(VT_NULL) on Memo during AddNew persists VT_BSTR "" (ActualSize == 0).
+            using OwnedVariant emptyText = OwnedVariant.FromText("");
+            EditOutcome res = _frame.Assign(col, in *emptyText.Pointer);
+            if (!res.Succeeded)
+            {
+                MapAppendChunkAssignFailure(res, in *emptyText.Pointer, col, errorIid, out providerError, out refusal);
+                return false;
+            }
+            (_chunkNull ??= []).Add(ordinal);
+            return true;
+        }
+        if (vt == VarType.Bstr)
+        {
             ReadOnlySpan<byte> rawBytes = Bstrs.Bytes(cell->Pointer);
-            if (rawBytes.Length == 0 || (rawBytes.Length & 1) != 0)
+            if (rawBytes.Length == 0)
             {
-                refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkArg", $"Field.AppendChunk on Memo column '{col.Name}' with {rawBytes.Length}-byte BSTR is not recorded");
+                if (_frame.Mode != EditMode.AddNew)
+                {
+                    refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkExistingRow", "Field.AppendChunk(\"\") on Memo on an existing row is not recorded");
+                    return false;
+                }
+                if ((_chunkText is not null && _chunkText.ContainsKey(ordinal))
+                    || (_chunkNull is not null && _chunkNull.Contains(ordinal))
+                    || (_chunkEmpty is not null && _chunkEmpty.Contains(ordinal)))
+                {
+                    refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkEmptyAfterData", "Field.AppendChunk(\"\") after a prior chunk in the same edit is not recorded");
+                    return false;
+                }
+                // evidence/r-q101-ready-gate/ado-appendchunk-and-binary-cursor-accdb (ac0e9be10d.a1 calls 80-81, 86, 180-181, 195-196):
+                // 0-byte "" alone stores VT_NULL (ActualSize == 0); followed by non-empty text stores the non-empty text.
+                NativeVariant nullVar = new() { Vt = (ushort)VarType.Null };
+                EditOutcome res = _frame.Assign(col, in nullVar);
+                if (!res.Succeeded)
+                {
+                    MapAppendChunkAssignFailure(res, in nullVar, col, errorIid, out providerError, out refusal);
+                    return false;
+                }
+                (_chunkEmpty ??= []).Add(ordinal);
+                return true;
+            }
+            int evenLen = rawBytes.Length & ~1;
+            if (evenLen == 0)
+            {
+                refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkArg", $"Field.AppendChunk on Memo column '{col.Name}' with 1-byte BSTR is not recorded");
                 return false;
             }
-            if (_chunkNullOrEmpty is not null && _chunkNullOrEmpty.Contains(ordinal))
+            if ((rawBytes.Length & 1) != 0 && _frame.Mode != EditMode.AddNew)
+            {
+                refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkExistingRow", "Field.AppendChunk with odd-byte BSTR on Memo on an existing row is not recorded");
+                return false;
+            }
+            if (_chunkNull is not null && _chunkNull.Contains(ordinal))
             {
                 refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkAfterNull", "Field.AppendChunk with text after Null chunk in the same edit is not recorded");
                 return false;
             }
-            string piece = Bstrs.Chars(cell->Pointer).ToString();
-            string combined = _chunkText is not null && _chunkText.TryGetValue(ordinal, out string? priorText)
-                ? priorText + piece
-                : piece;
-            using OwnedVariant textVar = OwnedVariant.FromText(combined);
-            EditOutcome memoRes = _frame.Assign(col, in *textVar.Pointer);
-            if (!memoRes.Succeeded)
+            if (!EnsureEditingForAppendChunk(out bool startedMemoEdit, out providerError, out refusal))
             {
-                MapAppendChunkAssignFailure(memoRes, in *textVar.Pointer, col, errorIid, out providerError, out refusal);
                 return false;
             }
-            (_chunkText ??= [])[ordinal] = combined;
-            return true;
+            _chunkEmpty?.Remove(ordinal);
+            string piece = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, char>(rawBytes[..evenLen]).ToString();
+            return AppendMemoChunkText(ordinal, col, piece, startedMemoEdit, errorIid, out providerError, out refusal);
         }
-        refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkType", $"Field.AppendChunk on column '{col.Name}' (type {col.TypeCode}) is not recorded");
+        if (vt == (VarType.Array | VarType.UI1) && cell->Pointer != 0)
+        {
+            if (_frame.Mode != EditMode.AddNew)
+            {
+                refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkExistingRow", "Field.AppendChunk(byte[]) on Memo on an existing row is not recorded");
+                return false;
+            }
+            (int Lower, int Count)[] shape = SafeArrays.Shape(cell->Pointer);
+            if (shape.Length != 1 || shape[0].Lower != 0)
+            {
+                refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkArg", $"Field.AppendChunk on Memo column '{col.Name}' with {shape.Length}-D array (lower={(shape.Length > 0 ? shape[0].Lower : 0)}) is not recorded");
+                return false;
+            }
+            int byteLen = shape[0].Count;
+            if (byteLen == 0 || (byteLen & 1) != 0)
+            {
+                refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkArg", $"Field.AppendChunk on Memo column '{col.Name}' with {byteLen}-byte UI1 array is not recorded");
+                return false;
+            }
+            if (_chunkNull is not null && _chunkNull.Contains(ordinal))
+            {
+                refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkAfterNull", "Field.AppendChunk with bytes after Null chunk in the same edit is not recorded");
+                return false;
+            }
+            if (!EnsureEditingForAppendChunk(out bool startedMemoBinEdit, out providerError, out refusal))
+            {
+                return false;
+            }
+            _chunkEmpty?.Remove(ordinal);
+            ReadOnlySpan<byte> bytesSpan = new(SafeArrays.ElementPointer(cell->Pointer, 0), byteLen);
+            string piece = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, char>(bytesSpan).ToString();
+            return AppendMemoChunkText(ordinal, col, piece, startedMemoBinEdit, errorIid, out providerError, out refusal);
+        }
+
+        refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkArg", $"Field.AppendChunk on Memo column '{col.Name}' with VarType {vt} is not recorded");
         return false;
+    }
+
+    private bool AppendBinaryChunkBytes(
+        int ordinal,
+        ColumnDescriptor col,
+        ReadOnlySpan<byte> chunkSpan,
+        bool startedImplicitEdit,
+        in Guid errorIid,
+        out MappedProviderError? providerError,
+        out Failure? refusal)
+    {
+        providerError = null;
+        refusal = null;
+        byte[] combined;
+        if (_chunkBinary is not null && _chunkBinary.TryGetValue(ordinal, out byte[]? prior))
+        {
+            combined = new byte[checked(prior.Length + chunkSpan.Length)];
+            prior.CopyTo(combined, 0);
+            chunkSpan.CopyTo(combined.AsSpan(prior.Length));
+        }
+        else
+        {
+            combined = chunkSpan.ToArray();
+        }
+        nint psa = SafeArrays.Create(VarType.UI1, (0, combined.Length));
+        combined.CopyTo(new Span<byte>(SafeArrays.ElementPointer(psa, 0), combined.Length));
+        using OwnedVariant binVar = OwnedVariant.TakeArray(psa, VarType.UI1);
+        EditOutcome binRes = _frame!.Assign(col, in *binVar.Pointer);
+        if (!binRes.Succeeded)
+        {
+            if (startedImplicitEdit)
+            {
+                _frame.Discard();
+                ReleaseExternalEditLock(transferToTransaction: false);
+                DisposeOriginalSnapshot();
+            }
+            MapAppendChunkAssignFailure(binRes, in *binVar.Pointer, col, errorIid, out providerError, out refusal);
+            return false;
+        }
+        (_chunkBinary ??= [])[ordinal] = combined;
+        return true;
+    }
+
+    private bool AppendMemoChunkText(
+        int ordinal,
+        ColumnDescriptor col,
+        string piece,
+        bool startedImplicitEdit,
+        in Guid errorIid,
+        out MappedProviderError? providerError,
+        out Failure? refusal)
+    {
+        providerError = null;
+        refusal = null;
+        string combined = _chunkText is not null && _chunkText.TryGetValue(ordinal, out string? priorText)
+            ? priorText + piece
+            : piece;
+        using OwnedVariant textVar = OwnedVariant.FromText(combined);
+        EditOutcome memoRes = _frame!.Assign(col, in *textVar.Pointer);
+        if (!memoRes.Succeeded)
+        {
+            if (startedImplicitEdit)
+            {
+                _frame.Discard();
+                ReleaseExternalEditLock(transferToTransaction: false);
+                DisposeOriginalSnapshot();
+            }
+            MapAppendChunkAssignFailure(memoRes, in *textVar.Pointer, col, errorIid, out providerError, out refusal);
+            return false;
+        }
+        (_chunkText ??= [])[ordinal] = combined;
+        return true;
     }
 
     private bool EnsureEditingForAppendChunk(out bool startedImplicitEdit, out MappedProviderError? providerError, out Failure? refusal)

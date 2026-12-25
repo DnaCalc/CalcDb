@@ -119,27 +119,19 @@ public sealed unsafe class Wave168ComMultiprocessLocksMaxLocksAndIdiomsTests : C
         Assert.Equal(0, Int32Value(Ok(Get(dbB, "RecordsAffected"))));
         AssertEngineTopError(engB, 3260, "DAO.Database");
 
-        // On ACCDB, non-dbFailOnError Database.Execute("UPDATE ...") targeting only externally locked pages skips them
-        // cleanly with RecordsAffected = 0 without clobbering DBEngine.Errors
+        // On both ACCDB and Jet 4 MDB at depth 0, non-dbFailOnError Database.Execute("UPDATE ...") skips externally
+        // locked pages cleanly: all-locked returns RecordsAffected = 0 without clobbering DBEngine.Errors
         // (evidence/r-lock-3-4-txn/txn-stmt-blocked-in-txn 3f3c4fb253.a1 call b:12,
-        // evidence/r-lock-3-4-txn/txn-stmt-blocked-no-scope 11dfd6e300.a1 call b:11); mixed unlocked + locked pages
-        // and unrecorded Jet 4 MDB retain NotModelled.ExternalUpdateSkipLockedPages.
-        if (isAccdb)
-        {
-            Ok(Method(dbB, "Execute", "UPDATE T SET V = 55 WHERE ID = 1", 0));
-            Assert.Equal(0, Int32Value(Ok(Get(dbB, "RecordsAffected"))));
-            AssertEngineTopError(engB, 3260, "DAO.Database");
+        // evidence/r-lock-3-4-txn/txn-stmt-blocked-no-scope 11dfd6e300.a1 call b:11), and mixed unlocked + locked pages
+        // updates only unlocked pages (evidence/r-q101-ready-gate/lock-xproc-recordcount-and-optimistic-partial-accdb-mdb
+        // 0694cf44ba.a1 calls a:111 and a:231). Explicit-txn (depth >= 1) mixed partial skip retains
+        // NotModelled.ExternalUpdateSkipLockedPages (verified in Wave186MultiUserLockingWave2Tests).
+        Ok(Method(dbB, "Execute", "UPDATE T SET V = 55 WHERE ID = 1", 0));
+        Assert.Equal(0, Int32Value(Ok(Get(dbB, "RecordsAffected"))));
+        AssertEngineTopError(engB, 3260, "DAO.Database");
 
-            Failure updNoFailMixed = Fail(Method(dbB, "Execute", "UPDATE T SET V = 55 WHERE ID IN (1, 64)", 0));
-            Assert.Equal(FailureKind.NotModelled, updNoFailMixed.Kind);
-            Assert.StartsWith("NotModelled.ExternalUpdateSkipLockedPages:", updNoFailMixed.Description);
-        }
-        else
-        {
-            Failure updNoFailMdb = Fail(Method(dbB, "Execute", "UPDATE T SET V = 55 WHERE ID = 1", 0));
-            Assert.Equal(FailureKind.NotModelled, updNoFailMdb.Kind);
-            Assert.StartsWith("NotModelled.ExternalUpdateSkipLockedPages:", updNoFailMdb.Description);
-        }
+        Ok(Method(dbB, "Execute", "UPDATE T SET V = 55 WHERE ID IN (1, 64)", 0));
+        Assert.Equal(1, Int32Value(Ok(Get(dbB, "RecordsAffected"))));
 
         // Pessimistic Edit/Update on ID = 64 (different page) succeeds!
         DispatchObject br64 = Recover<DispatchObject>(Ok(Method(dbB, "OpenRecordset", "SELECT * FROM T WHERE ID = 64", DbOpenDynaset, 0, 2)));

@@ -9462,6 +9462,18 @@ internal sealed unsafe class SelectFieldObject : DaoObject
                     fromCollect ? "NotModelled.CollectByteArray" : "NotModelled.SelectByteArrayCursorType",
                     $"{(fromCollect ? "Recordset.Collect" : "Field.Value")} of a Binary or OLE column ({readColumn.Name}) on a type {recordset.RecordsetType} SELECT recordset (not recorded)"));
             }
+            // evidence/r-q74-lab-ready-gate/empty-binary-ado-write-and-orderby-accdb (39636e482a.a1 call 221) and
+            // evidence/r-q101-ready-gate/ado-appendchunk-and-binary-cursor-accdb (ac0e9be10d.a1 call 611):
+            // a non-Null 0-byte stored LONGBINARY (Ole) value surfaces through ACCDB DAO snapshot SELECT as VT_ARRAY|VT_UI1 null SAFEARRAY.
+            if (!recordset.IsMdb
+                && recordset.RecordsetType == 4
+                && isByteArray
+                && value.Pointer != 0
+                && readColumn.SourceColumn!.Column.TypeCode == NativeTypes.Ole
+                && SafeArrays.Shape(value.Pointer) is [{ Lower: 0, Count: 0 }])
+            {
+                return CallResult.Of(OwnedVariant.TakeArray(0, VarType.UI1));
+            }
         }
         else if (isByteArray)
         {

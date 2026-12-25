@@ -975,8 +975,9 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
             // evidence/r-oledb-odbc/buffer-typed-client, r-wire/ado-getrows-tags, r-fix-wire-ado/ado-write-values-text-binary,
             // r-oledb-odbc/stream-getchunk, r-str-ado-act/ado-rs-read-close, r-ado-1b/view-sort-grammar, r-ado-1b/persist-roundtrip-typed:
             (AdoSelectRoute.RecordsetOpenSql, 3, 3, 1, 204 or 205) => true,
-            // evidence/r-oledb-odbc/stream-getchunk (sf), r-str-ado-act/ado-rs-cursors (c1), r-fix-wire-ado/ado-rs-cursors-writable (c1):
-            (AdoSelectRoute.RecordsetOpenSql, 2, 0, 1, 205) => true,
+            // evidence/r-oledb-odbc/stream-getchunk (sf), r-str-ado-act/ado-rs-cursors (c1), r-fix-wire-ado/ado-rs-cursors-writable (c1),
+            // evidence/r-q101-ready-gate/ado-appendchunk-and-binary-cursor-accdb (ac0e9be10d.a1 calls 309-396):
+            (AdoSelectRoute.RecordsetOpenSql, 2, 0, 1, 204 or 205) => true,
             // evidence/r-q-wire/str-odd-bstr-into-binary (#211-309), r-str-ado-act/ado-rs-cursors (c4), r-fix-wire-ado/ado-rs-cursors-writable (c4):
             (AdoSelectRoute.RecordsetOpenSql, 2, 3, 1, 204 or 205) => true,
             // evidence/r-oledb-odbc/buffer-typed-server, r-oledb-odbc/stream-appendchunk:
@@ -3316,20 +3317,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
     private bool CheckCellReadAfterFetch(int ordinal, VarType vt, out Failure? failure)
     {
         failure = null;
-        AdoFieldDescriptor desc = _rows!.Columns[ordinal];
-        // Finding 1: on ACCDB Recordset.Open (2, 0, 1), OLE Value is recorded only for Null/empty rows
-        // (evidence/r-oledb-odbc/stream-getchunk #28, #32) or after non-null GetChunk (#24, #47).
-        // Unconsumed non-null OLE reads on that cursor are refused by name.
-        if (_openedSelectContext is { IsMdb: false, Route: AdoSelectRoute.RecordsetOpenSql, CursorLocation: 2, CursorType: 0, LockType: 1 }
-            && desc.IsBaseTableColumn
-            && desc.AdoType == 205
-            && vt is not (VarType.Null or VarType.Empty))
-        {
-            failure = Failure.NotModelled(
-                "NotModelled.AdoSqlBinaryCursor",
-                $"Reading unconsumed non-null OLE field '{desc.Name}' on ACCDB Recordset.Open (2, 0, 1) before Field.GetChunk is not recorded");
-            return false;
-        }
+        // evidence/r-q101-ready-gate/ado-appendchunk-and-binary-cursor-accdb (ac0e9be10d.a1 calls 352-353):
+        // on ACCDB Recordset.Open (2, 0, 1), unconsumed non-null OLE (205) Field.Value reads the full byte array.
+        _ = ordinal;
+        _ = vt;
         return true;
     }
 
@@ -3485,28 +3476,56 @@ internal sealed unsafe class RecordsetObject : AdoObject
         {
             return GetClientBatchCollect(cb, indexArg);
         }
-        if (_isMdb
-            || _effectiveCursorLocation != 2
-            || _effectiveCursorType != 1
-            || _effectiveLockType != 3
-            || _openedCommandType is not (AdoSqlText.AdCmdTableDirect or AdoSqlText.AdCmdText)
-            || _rows is not KeysetRowSource
-            || _viewMap is not null
-            || IsEditing)
+        bool isRecordedClientStatic = !_isMdb
+            && _effectiveCursorLocation == 3
+            && _effectiveCursorType == 3
+            && _effectiveLockType == 1
+            && _openedCommandType == AdoSqlText.AdCmdText
+            && _openedSelectContext is { Route: AdoSelectRoute.RecordsetOpenSql }
+            && _rows is MemoryRowSource;
+        bool isRecordedServerKeyset = !_isMdb
+            && _effectiveCursorLocation == 2
+            && _effectiveCursorType == 1
+            && _effectiveLockType == 3
+            && _openedCommandType is (AdoSqlText.AdCmdTableDirect or AdoSqlText.AdCmdText)
+            && _rows is KeysetRowSource
+            && _viewMap is null
+            && !IsEditing;
+        if (!isRecordedServerKeyset && !isRecordedClientStatic)
         {
-            return NotImplemented("Recordset.Collect (only ACCDB server keyset (2, 1, 3) TableDirect/Text and ACCDB client batch (3, 3, 4) Text on a non-editing row are recorded in evidence/r-q93-ready-gate/ado-tabledirect-seek-conflict-and-persist-bytes-accdb and evidence/r-q93-ready-gate/ado-batch-edits-kept-pages-discriminator-accdb)");
+            return NotImplemented("Recordset.Collect (only ACCDB server keyset (2, 1, 3) TableDirect/Text, ACCDB client static (3, 3, 1) Text, and ACCDB client batch (3, 3, 4) Text on a non-editing row are recorded)");
         }
-        if (indexArg == 0 || TypedCall.IsMissing(Args.Cell(indexArg)) || (VarType)Args.Cell(indexArg)->Vt != VarType.Bstr)
+        int ordinal;
+        if (isRecordedClientStatic)
         {
-            return NotImplemented("Recordset.Collect with non-BSTR index (only by-value VT_BSTR field name is recorded)");
-        }
-        if (!TryResolveFieldOrdinal(indexArg, allowEmptyAsItemNotFound: false, out int ordinal, out Failure? fieldRefusal))
-        {
-            return fieldRefusal is not null
-                ? CallResult.Fail(fieldRefusal)
-                : CallResult.Fail(Failure.NotModelled(
+            // evidence/r-q101-ready-gate/ado-appendchunk-and-binary-cursor-accdb (ac0e9be10d.a1 call 543):
+            // Client Static (3, 3, 1) SQL SELECT Collect with by-value VT_I4 0-based ordinal.
+            if (indexArg == 0 || TypedCall.IsMissing(Args.Cell(indexArg)) || (VarType)Args.Cell(indexArg)->Vt != VarType.I4)
+            {
+                return NotImplemented("Recordset.Collect on client static cursor with non-VT_I4 index (only by-value VT_I4 0-based ordinal is recorded in evidence/r-q101-ready-gate/ado-appendchunk-and-binary-cursor-accdb)");
+            }
+            ordinal = unchecked((int)Args.Cell(indexArg)->Int64);
+            if ((uint)ordinal >= (uint)_rows!.Columns.Length)
+            {
+                return CallResult.Fail(Failure.NotModelled(
                     "NotModelled.AdoCollectError",
-                    "Recordset.Collect with an unknown field name has no retained ADO error record"));
+                    "Recordset.Collect with an out-of-range ordinal has no retained ADO error record"));
+            }
+        }
+        else
+        {
+            if (indexArg == 0 || TypedCall.IsMissing(Args.Cell(indexArg)) || (VarType)Args.Cell(indexArg)->Vt != VarType.Bstr)
+            {
+                return NotImplemented("Recordset.Collect with non-BSTR index (only by-value VT_BSTR field name is recorded)");
+            }
+            if (!TryResolveFieldOrdinal(indexArg, allowEmptyAsItemNotFound: false, out ordinal, out Failure? fieldRefusal))
+            {
+                return fieldRefusal is not null
+                    ? CallResult.Fail(fieldRefusal)
+                    : CallResult.Fail(Failure.NotModelled(
+                        "NotModelled.AdoCollectError",
+                        "Recordset.Collect with an unknown field name has no retained ADO error record"));
+            }
         }
         EnsureInitialPositionRealized();
         if (_bof || _eof || _suspendedAfterForwardMoveLast)
@@ -4107,6 +4126,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         _bothBofEofAfterForwardMove = false;
         _pendingForwardGetRowsZeroBackwards = false;
         _suspendedAfterForwardMoveLast = false;
+        ResetChunkState();
         AdoEvents.RecordChangeComplete(_events, AdoEventReason.AddNew, 1, null, AdoEventStatus.Ok, this);
         AdoEvents.MoveComplete(_events, AdoEventReason.Move, null, AdoEventStatus.Ok, this);
 
@@ -4233,6 +4253,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
             _bothBofEofAfterForwardMove = false;
             _suspendedAfterForwardMoveLast = false;
         }
+        ResetChunkState();
         // r-fix-wire-ado/ado-write-values-numeric #409, ado-write-values-text-binary #1241:
         // a successful Update() after a failed Field.Value put does not clear prior Connection.Errors entries.
         AdoEvents.RecordChangeComplete(_events, AdoEventReason.Update, 1, null, AdoEventStatus.Ok, this);
@@ -5874,6 +5895,12 @@ internal sealed unsafe class RecordsetObject : AdoObject
         {
             return adoErr is { } err ? FailAdo(err) : CallResult.Fail(refusal!);
         }
+        if (IsServerForwardOnlySqlBinary && parsed.ReferencesBinaryColumn(_rows.Columns, out string? foBinCol))
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoSqlBinaryCursor",
+                $"Filtering on Binary/OLE field '{foBinCol}' on server ForwardOnly SQL SELECT is not recorded"));
+        }
 
         if (_rows is ClientBatchRowSource cbStr)
         {
@@ -6178,7 +6205,11 @@ internal sealed unsafe class RecordsetObject : AdoObject
         long idx = (long)baseIdx + (long)skipRecords * dir;
         if (_rows is ClientBatchRowSource cbRows)
         {
-            if (cbRows.Buffer.IsLiveBinaryGuard && expr.ReferencesBinaryColumn(cbRows.Columns, out string? binCol))
+            // evidence/r-q101-ready-gate/ado-appendchunk-and-binary-cursor-accdb (ac0e9be10d.a1 call 596):
+            // Live ACCDB Client Batch (3, 3, 4) admits Find("VBin = Null", 0, 1) on variable-length adVarBinary (204).
+            if (cbRows.Buffer.IsLiveBinaryGuard
+                && expr.ReferencesBinaryColumn(cbRows.Columns, out string? binCol)
+                && !(!_isMdb && cbRows.IsBatchOptimistic && skipRecords == 0 && dir == 1 && startOmitted && expr.IsRecordedVarBinaryNullFind(cbRows.Columns)))
             {
                 return CallResult.Fail(Failure.NotModelled(
                     "NotModelled.AdoSqlBinaryCursor",
@@ -10055,17 +10086,30 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 "NotModelled.AdoGetChunkMdb",
                 "Field.GetChunk on MDB is not recorded"));
         }
-        if (_openedSelectContext is not { Route: AdoSelectRoute.RecordsetOpenSql })
+        bool isRecordedOpenSqlSelect = _openedSelectContext is { Route: AdoSelectRoute.RecordsetOpenSql }
+            || (!_openedFromExecute
+                && !_openedFromSavedQuery
+                && !_openedFromCommand
+                && ((_recordCountSource == AdoRecordCountSource.KeysetSelect && _rows is KeysetRowSource)
+                    || (_recordCountSource == AdoRecordCountSource.ClientBatchSelect
+                        && _rows is ClientBatchRowSource { IsBatchOptimistic: true, Buffer.IsFabricated: false })));
+        if (!isRecordedOpenSqlSelect)
         {
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.AdoGetChunkRoute",
                 "Field.GetChunk is only recorded on Recordset.Open over a SQL SELECT"));
         }
-        if ((_effectiveCursorLocation, _effectiveCursorType, _effectiveLockType) is not ((2, 0, 1) or (3, 3, 1)))
+        // evidence/r-q101-ready-gate/ado-appendchunk-and-binary-cursor-accdb (ac0e9be10d.a1 calls 71-75, 435-436, 502, 583):
+        // Server ForwardOnly (2, 0, 1), Server Keyset (2, 1, 3), Client Static (3, 3, 1), and Client Batch (3, 3, 4).
+        if ((_effectiveCursorLocation, _effectiveCursorType, _effectiveLockType) is not ((2, 0, 1) or (2, 1, 3) or (3, 3, 1) or (3, 3, 4)))
         {
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.AdoGetChunkCursor",
                 $"Field.GetChunk on cursor (loc={_effectiveCursorLocation}, type={_effectiveCursorType}, lock={_effectiveLockType}) is not recorded"));
+        }
+        if (_rows is ClientBatchRowSource)
+        {
+            SyncClientBatchPosition();
         }
         if (IsEditingNew || _bof || _eof || _suspendedAfterForwardMoveLast)
         {
@@ -10079,6 +10123,12 @@ internal sealed unsafe class RecordsetObject : AdoObject
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.AdoGetChunkFieldType",
                 $"Field.GetChunk on field '{desc.Name}' (AdoType={desc.AdoType}, base={desc.IsBaseTableColumn}) is not recorded"));
+        }
+        if ((_effectiveCursorLocation, _effectiveCursorType, _effectiveLockType) == (3, 3, 4) && desc.AdoType != 205)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoGetChunkCursor",
+                $"Field.GetChunk on Memo field '{desc.Name}' on Client Batch (3, 3, 4) is not recorded"));
         }
         if (length <= 0)
         {
@@ -10193,6 +10243,23 @@ internal sealed unsafe class RecordsetObject : AdoObject
                     }
                 }
                 int start = continuing ? _chunkOffset : 0;
+                bool isServerKeyset = (_effectiveCursorLocation, _effectiveCursorType, _effectiveLockType) == (2, 1, 3);
+                if (isServerKeyset)
+                {
+                    // evidence/r-q101-ready-gate/ado-appendchunk-and-binary-cursor-accdb (ac0e9be10d.a1 calls 74-75):
+                    // Server Keyset (2, 1, 3) Memo GetChunk returns up to length characters (overread clamps to remainder).
+                    if (start >= chars.Length)
+                    {
+                        return CallResult.Fail(Failure.NotModelled(
+                            "NotModelled.AdoGetChunkMemoFullOrOverread",
+                            $"Field.GetChunk({length}) on exhausted Memo field '{desc.Name}' is not recorded"));
+                    }
+                    int take = Math.Min(length, chars.Length - start);
+                    _chunkFieldOrdinal = ordinal;
+                    _chunkOffset = start + take;
+                    (_chunkConsumedOrdinals ??= []).Add(ordinal);
+                    return CallResult.Of(OwnedVariant.FromText(chars.Slice(start, take)));
+                }
                 if (length >= chars.Length - start)
                 {
                     return CallResult.Fail(Failure.NotModelled(
@@ -10380,7 +10447,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
             }
             AdoEvents.WillChangeField(_events, field, this);
             TryRefreshClientBufferBinding(cb);
-            if (!cb.Buffer.TryStageFieldPut(targetRow, ordinal, arg, AdoTypes.Field.Iid, out MappedProviderError? putErr, out Failure? putRefusal))
+            if (!cb.Buffer.TryStageFieldPut(targetRow, ordinal, arg, AdoTypes.Field.Iid, out MappedProviderError? putErr, out Failure? putRefusal, isBatchOptimistic: cb.IsBatchOptimistic))
             {
                 if (putErr is { } clientPutErr)
                 {
@@ -10478,6 +10545,9 @@ internal sealed unsafe class RecordsetObject : AdoObject
 
     internal bool HasLiveBinaryGuard => _rows is ClientBatchRowSource { Buffer.IsLiveBinaryGuard: true };
 
+    internal bool IsServerForwardOnlySqlBinary =>
+        _openedSelectContext is { IsMdb: false, Route: AdoSelectRoute.RecordsetOpenSql, CursorLocation: 2, CursorType: 0, LockType: 1 };
+
     public CallResult ReadFieldActualSize(int ordinal, AdoFieldObject field)
     {
         if (!IsOpen)
@@ -10526,7 +10596,8 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 "NotModelled.AdoActualSizeBinaryCursor",
                 $"Field.ActualSize of field type {desc.AdoType} on SQL SELECT ({ctx.Route}, mdb={ctx.IsMdb}, loc={ctx.CursorLocation}, type={ctx.CursorType}, lock={ctx.LockType}) is not recorded"));
         }
-        if (_rows is ClientBatchRowSource { Buffer.IsLiveBinaryGuard: true, IsBatchOptimistic: false }
+        if (_rows is ClientBatchRowSource { Buffer.IsLiveBinaryGuard: true } cbAct
+            && (!cbAct.IsBatchOptimistic || _isMdb)
             && desc.AdoType is 204 or 205)
         {
             return CallResult.Fail(Failure.NotModelled(
@@ -10630,10 +10701,11 @@ internal sealed unsafe class RecordsetObject : AdoObject
             // evidence/r-oledb-odbc/buffer-typed-client, r-oledb-odbc/stream-getchunk, r-str-ado-act/ado-rs-read-close:
             (AdoSelectRoute.RecordsetOpenSql, 3, 3, 1, 204 or 205) => true,
             (AdoSelectRoute.RecordsetOpenSql, 3, 3, 4, 204 or 205) => true,
-            // evidence/r-oledb-odbc/stream-getchunk (sf):
-            (AdoSelectRoute.RecordsetOpenSql, 2, 0, 1, 205) => true,
-            // evidence/r-oledb-odbc/stream-appendchunk (389512d0b0.a1 calls 23, 27, 39, 64):
-            (AdoSelectRoute.RecordsetOpenSql, 2, 1, 3, 205) => true,
+            // evidence/r-oledb-odbc/stream-getchunk (sf), evidence/r-q101-ready-gate/ado-appendchunk-and-binary-cursor-accdb (ac0e9be10d.a1 calls 325, 332, 339):
+            (AdoSelectRoute.RecordsetOpenSql, 2, 0, 1, 204 or 205) => true,
+            // evidence/r-oledb-odbc/stream-appendchunk (389512d0b0.a1 calls 23, 27, 39, 64),
+            // evidence/r-q101-ready-gate/ado-appendchunk-and-binary-cursor-accdb (ac0e9be10d.a1 calls 413, 420, 427):
+            (AdoSelectRoute.RecordsetOpenSql, 2, 1, 3, 204 or 205) => true,
             // evidence/r-oledb-odbc/buffer-typed-server:
             (AdoSelectRoute.ConnectionExecuteSql, 2, 0, 1, 204 or 205) => true,
             _ => false,
@@ -10648,9 +10720,21 @@ internal sealed unsafe class RecordsetObject : AdoObject
         }
     }
 
+    internal bool IsRecordedAppendChunkKeyset =>
+        IsOpen
+        && !_isMdb
+        && !IsClientCursor
+        && _effectiveCursorLocation == 2
+        && _effectiveCursorType == 1
+        && _effectiveLockType == 3
+        && _openedCommandType == AdoSqlText.AdCmdText
+        && !_openedFromSavedQuery
+        && _rows is KeysetRowSource { IsUpdatable: true };
+
     /// <summary>
     /// <c>Field.AppendChunk(Data)</c> on an ACCDB updatable server keyset (<c>2, 1, 3</c>) SQL SELECT cursor
-    /// (<c>evidence/r-oledb-odbc/stream-appendchunk</c> <c>389512d0b0.a1</c> calls 21-65).
+    /// (<c>evidence/r-oledb-odbc/stream-appendchunk</c> <c>389512d0b0.a1</c> calls 21-65;
+    /// <c>evidence/r-q101-ready-gate/ado-appendchunk-and-binary-cursor-accdb</c> <c>ac0e9be10d.a1</c> calls 65-132).
     /// Non-long fields (missing <c>adFldLong</c> 0x80) fail <c>0x800A0C93</c> (<c>ADODB.Field</c>,
     /// <c>NotAllowedInContext</c>) without entering Edit mode; unrecorded cursors, formats, and routes refuse by name.
     /// </summary>
@@ -10663,14 +10747,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 "Field.AppendChunk on a closed Recordset is not recorded"));
         }
         EnsureInitialPositionRealized();
-        if (_isMdb
-            || IsClientCursor
-            || _effectiveCursorLocation != 2
-            || _effectiveCursorType != 1
-            || _effectiveLockType != 3
-            || _openedCommandType != AdoSqlText.AdCmdText
-            || _openedFromSavedQuery
-            || _rows is not KeysetRowSource { IsUpdatable: true } ks)
+        if (!IsRecordedAppendChunkKeyset || _rows is not KeysetRowSource ks)
         {
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.AdoFieldAppendChunkCursor",
@@ -10697,11 +10774,6 @@ internal sealed unsafe class RecordsetObject : AdoObject
         if (dataArg == 0 || TypedCall.IsMissing(Args.Cell(dataArg)))
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.AdoFieldAppendChunkArg", "Field.AppendChunk with missing or null argument is not recorded"));
-        }
-        VarType rawVt = Args.Cell(dataArg)->Type;
-        if ((rawVt & VarType.ByRef) != 0)
-        {
-            return CallResult.Fail(Failure.NotModelled("NotModelled.AdoFieldAppendChunkArg", $"Field.AppendChunk with ByRef argument ({rawVt}) is not recorded"));
         }
         AdoFieldDescriptor desc = _rows.Columns[ordinal];
         if (desc.MetadataRefusal is { } metaRefusal)

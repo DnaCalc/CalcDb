@@ -1667,6 +1667,10 @@ internal sealed unsafe class DatabaseObject : DaoObject
             if (externallyDropped.Count > 0)
             {
                 (_peerDropped ??= []).UnionWith(externallyDropped);
+                foreach (int droppedId in externallyDropped)
+                {
+                    _session.ClearExternalPreservedRowCount(droppedId);
+                }
             }
             _sql?.Forget();
         }
@@ -1685,6 +1689,10 @@ internal sealed unsafe class DatabaseObject : DaoObject
             if (externallyDropped.Count > 0)
             {
                 (_peerDropped ??= []).UnionWith(externallyDropped);
+                foreach (int droppedId in externallyDropped)
+                {
+                    _session.ClearExternalPreservedRowCount(droppedId);
+                }
             }
             if (_queryDefs is not null)
             {

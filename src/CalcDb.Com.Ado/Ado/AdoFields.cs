@@ -1515,6 +1515,17 @@ internal sealed unsafe class AdoFieldObject : AdoObject
         {
             AdoFieldObject field = Recover<AdoFieldObject>(self);
             bool hasNamed = parameters is not null && parameters->NamedArgCount != 0;
+            if (dispId == 1107 && !hasNamed && field.IsValid && field._fields.Recordset is { IsOpen: true, IsRecordedAppendChunkKeyset: true })
+            {
+                // evidence/r-q101-ready-gate/ado-appendchunk-and-binary-cursor-accdb (ac0e9be10d.a1 calls 100-103):
+                // 0-arg, 2+-arg, and VT_ERROR(DISP_E_PARAMNOTFOUND) (Missing) on Field.AppendChunk return raw
+                // DISP_E_BADPARAMCOUNT (0x8002000E) with no EXCEPINFO and no IErrorInfo.
+                uint argCount = parameters is null ? 0 : parameters->ArgCount;
+                if (argCount != 1 || parameters->Args == 0 || TypedCall.IsMissing((NativeVariant*)parameters->Args))
+                {
+                    return HResults.DISP_E_BADPARAMCOUNT;
+                }
+            }
             if (dispId == 1108)
             {
                 field._getChunkNamedArg = hasNamed;

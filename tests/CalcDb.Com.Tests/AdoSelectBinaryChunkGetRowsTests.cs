@@ -644,7 +644,8 @@ public sealed unsafe class AdoSelectBinaryChunkGetRowsTests
         nint cn = OpenAceConnection(oledbPath, mode: 1);
         try
         {
-            // Recordset.Open (2, 0, 1) on Binary (204) is unrecorded -> Open succeeds, ID readable, Bin.Value refuses NotModelled.AdoSqlBinaryCursor.
+            // evidence/r-q101-ready-gate/ado-appendchunk-and-binary-cursor-accdb (ac0e9be10d.a1 calls 309-396):
+            // Recordset.Open (2, 0, 1) on Binary (204) is now recorded -> Open succeeds and Bin.Value returns the 16-byte array.
             nint rsSrvBin = New(OwnRecordset);
             try
             {
@@ -656,7 +657,8 @@ public sealed unsafe class AdoSelectBinaryChunkGetRowsTests
                 try
                 {
                     Assert.Equal(1, Get(fid, "Value"));
-                    AssertNotModelled(TryGet(fbin, "Value"), "NotModelled.AdoSqlBinaryCursor");
+                    Assert.Equal(16, Assert.IsType<byte[]>(Get(fbin, "Value")).Length);
+                    Assert.Equal(16, Get(fbin, "ActualSize"));
                 }
                 finally
                 {
@@ -798,8 +800,8 @@ public sealed unsafe class AdoSelectBinaryChunkGetRowsTests
                     AssertNotModelled(Call(fb, "GetChunk", DBNull.Value), "NotModelled.AdoGetChunkArg");
                     AssertGetChunkByRefRefused(fb, 3);
 
-                    // Finding 1 & 4: on ACCDB Recordset.Open (2, 0, 1), unconsumed non-null OLE Value, GetString, and Filter refuse NotModelled.AdoSqlBinaryCursor.
-                    AssertNotModelled(TryGet(fb, "Value"), "NotModelled.AdoSqlBinaryCursor");
+                    // Finding 4: on ACCDB Recordset.Open (2, 0, 1), GetString and Filter on OLE still refuse NotModelled.AdoSqlBinaryCursor
+                    // (unconsumed non-null OLE Value is now recorded in evidence/r-q101-ready-gate/ado-appendchunk-and-binary-cursor-accdb ac0e9be10d.a1 call 353).
                     AssertNotModelled(Call(sf, "GetString"), "NotModelled.AdoSqlBinaryCursor");
                     AssertNotModelled(Put(sf, "Filter", "B = NULL"), "NotModelled.AdoSqlBinaryCursor");
 
@@ -937,14 +939,13 @@ public sealed unsafe class AdoSelectBinaryChunkGetRowsTests
                 Release(cf);
             }
 
-            // Server Static (2, 3, 1) and Client BatchOptimistic (3, 3, 4): GetChunk and GetRows on OLE refused.
-            foreach ((int loc, int cur, int lck) in new[] { (2, 3, 1), (3, 3, 4) })
+            // Server Static (2, 3, 1): GetChunk and GetRows on OLE remain refused by name.
             {
                 nint rs = New(OwnRecordset);
                 try
                 {
-                    Assert.Null(Put(rs, "CursorLocation", loc).Failure);
-                    Assert.Null(Call(rs, "Open", "SELECT ID, B FROM Items ORDER BY ID", new Dispatch(cn), cur, lck, 1).Failure);
+                    Assert.Null(Put(rs, "CursorLocation", 2).Failure);
+                    Assert.Null(Call(rs, "Open", "SELECT ID, B FROM Items ORDER BY ID", new Dispatch(cn), 3, 1, 1).Failure);
                     nint flds = (nint)Get(rs, "Fields")!;
                     nint fb = (nint)Get(flds, "Item", "B")!;
                     try
@@ -957,6 +958,35 @@ public sealed unsafe class AdoSelectBinaryChunkGetRowsTests
                         Release(flds);
                     }
                     AssertNotModelled(Call(rs, "GetRows", -1), "NotModelled.AdoGetRowsBinaryCursor");
+                    Assert.Null(Call(rs, "Close").Failure);
+                }
+                finally
+                {
+                    Release(rs);
+                }
+            }
+
+            // Client BatchOptimistic (3, 3, 4): GetRows(-1) on unconsumed OLE cursor stays refused, while
+            // Field.GetChunk(3) on OLE is now recorded (evidence/r-q101-ready-gate/ado-appendchunk-and-binary-cursor-accdb
+            // ac0e9be10d.a1 call 583).
+            {
+                nint rs = New(OwnRecordset);
+                try
+                {
+                    Assert.Null(Put(rs, "CursorLocation", 3).Failure);
+                    Assert.Null(Call(rs, "Open", "SELECT ID, B FROM Items ORDER BY ID", new Dispatch(cn), 3, 4, 1).Failure);
+                    AssertNotModelled(Call(rs, "GetRows", -1), "NotModelled.AdoGetRowsBinaryCursor");
+                    nint flds = (nint)Get(rs, "Fields")!;
+                    nint fb = (nint)Get(flds, "Item", "B")!;
+                    try
+                    {
+                        Assert.Equal(new byte[] { 0, 1, 2 }, Assert.IsType<byte[]>(Call(fb, "GetChunk", 3).Value));
+                    }
+                    finally
+                    {
+                        Release(fb);
+                        Release(flds);
+                    }
                     Assert.Null(Call(rs, "Close").Failure);
                 }
                 finally

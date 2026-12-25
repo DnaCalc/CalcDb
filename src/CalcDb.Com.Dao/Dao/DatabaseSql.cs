@@ -1821,6 +1821,7 @@ internal static class ActionRoute
         if (database.ReadOnly
             || plan.Kind != ActionKind.Update
             || plan.UpdateSelect is not null
+            || options is not (0 or 128)
             || database.Sql.IsLinkedTargetTable(plan.TargetTable))
         {
             return true;
@@ -1899,6 +1900,7 @@ internal static class ActionRoute
         List<ulong> sortedPages = [.. targetPages];
         sortedPages.Sort();
         List<ulong> held = new(sortedPages.Count);
+        List<ulong>? lockedPages = null;
         for (int pi = 0; pi < sortedPages.Count; pi++)
         {
             ulong page = sortedPages[pi];
@@ -1912,16 +1914,20 @@ internal static class ActionRoute
             }
             if (!database.Session.TryAcquireExternalPageLock(page, database.Engine.LockWait, out string holderUser, out string holderMachine, out ExternalPageLockConflict pageConflict))
             {
-                for (int i = held.Count - 1; i >= 0; i--)
-                {
-                    database.Session.ReleaseExternalPageLock(held[i]);
-                }
                 if (database.Session.IsExternalPageLockHeldInProcessByOther(page, EngineKind.Ado))
                 {
+                    for (int i = held.Count - 1; i >= 0; i--)
+                    {
+                        database.Session.ReleaseExternalPageLock(held[i]);
+                    }
                     return true;
                 }
                 if ((options & 128) != 0)
                 {
+                    for (int i = held.Count - 1; i >= 0; i--)
+                    {
+                        database.Session.ReleaseExternalPageLock(held[i]);
+                    }
                     recordsAffected.Fail();
                     if (ReferenceEquals(caller, database))
                     {
@@ -1930,52 +1936,56 @@ internal static class ActionRoute
                     // evidence/r-q96-ready-gate/lock-multiprocess-laccdb-conflicts-and-timeouts-accdb-mdb (95ab69ba01.a1 calls b:20, b:90):
                     // Execute("UPDATE ...", dbFailOnError) on an externally page-locked page fails DAO 3260 from DAO.Database;
                     // evidence/r-lock-3-4-txn/write-timing-ado-lock-mode-row (7d99a0f7bf.a1 calls b:6, b:11):
-                    // against a peer row-level lock (ADO Database Locking Mode = 1), it fails DAO 3218 ("Could not update; currently locked.").
+                    // against a peer row-level lock (ADO Database Locking Mode = 1), it fails DAO 3218 ("Could not update; currently locked.");
+                    // evidence/r-q101-ready-gate/lock-xproc-recordcount-and-optimistic-partial-accdb-mdb (0694cf44ba.a1 calls a:105, a:225):
+                    // multi-page bulk UPDATE with dbFailOnError=128 fails 3260 with RecordsAffected=0 leaving all pages unchanged.
                     failure = pageConflict == ExternalPageLockConflict.RowLocked
                         ? caller.Fail(3218, DaoErrors.RecordLocked)
                         : caller.Fail(3260, DaoErrors.RecordLockedByUser(holderUser, holderMachine));
                     return false;
                 }
-                // evidence/r-lock-3-4-txn/txn-stmt-blocked-in-txn (3f3c4fb253.a1 calls b:12-16) and
-                // evidence/r-lock-3-4-txn/txn-stmt-blocked-no-scope (11dfd6e300.a1 calls b:11-15):
-                // on ACCDB, non-dbFailOnError Database.Execute("UPDATE ...") skips externally OS-locked pages without
-                // error; when every target page is externally locked, 0 rows are affected and DBEngine.Errors is unchanged.
-                // Jet 4 MDB, QueryDef.Execute, and mixed unlocked + locked partial-page skipping remain unrecorded.
-                bool allTargetPagesLocked = database.Profile.IsAce
-                    && ReferenceEquals(caller, database)
-                    && held.Count == 0;
-                for (int rem = pi + 1; allTargetPagesLocked && rem < sortedPages.Count; rem++)
-                {
-                    ulong remPage = sortedPages[rem];
-                    if (database.Session.IsExternalPageLockHeldInProcessByOther(remPage, EngineKind.Ado))
-                    {
-                        allTargetPagesLocked = false;
-                        break;
-                    }
-                    if (database.Session.TryAcquireExternalPageLock(remPage, database.Engine.LockWait, out _, out _))
-                    {
-                        database.Session.ReleaseExternalPageLock(remPage);
-                        allTargetPagesLocked = false;
-                        break;
-                    }
-                }
-                if (allTargetPagesLocked)
-                {
-                    ActionOutcome skippedOutcome = ActionOutcome.Ok(0);
-                    recordsAffected.Apply(skippedOutcome);
-                    if (ReferenceEquals(caller, database))
-                    {
-                        database.OnDatabaseExecuteSucceeded(skippedOutcome);
-                    }
-                    failure = CallResult.Nothing;
-                    return false;
-                }
-                failure = CallResult.Fail(Failure.NotModelled(
-                    "NotModelled.ExternalUpdateSkipLockedPages",
-                    "non-dbFailOnError UPDATE skipping externally OS-locked pages across partially locked pages is not yet wired in ActionExecutor (W-12)"));
-                return false;
+                (lockedPages ??= []).Add(page);
+                continue;
             }
             held.Add(page);
+        }
+
+        if (lockedPages is { Count: > 0 })
+        {
+            // evidence/r-lock-3-4-txn/txn-stmt-blocked-in-txn (3f3c4fb253.a1 calls b:12-16),
+            // evidence/r-lock-3-4-txn/txn-stmt-blocked-no-scope (11dfd6e300.a1 calls b:11-15), and
+            // evidence/r-q101-ready-gate/lock-xproc-recordcount-and-optimistic-partial-accdb-mdb (0694cf44ba.a1 calls a:111-114, a:231-234):
+            // on ACCDB and Jet 4 MDB, non-dbFailOnError Database.Execute("UPDATE ...") skips externally OS-locked pages
+            // without error: all-locked returns RecordsAffected=0 with Errors unchanged; at depth 0, mixed unlocked + locked
+            // pages update the unlocked pages and skip the locked pages. Explicit-transaction mixed partial skipping and
+            // QueryDef.Execute remain refused by name.
+            bool isSupportedFormatAndCaller = (database.Profile.IsAce || database.Profile.Format == FileFormat.Jet4)
+                && ReferenceEquals(caller, database);
+            if (held.Count == 0 && isSupportedFormatAndCaller)
+            {
+                ActionOutcome skippedOutcome = ActionOutcome.Ok(0);
+                recordsAffected.Apply(skippedOutcome);
+                database.OnDatabaseExecuteSucceeded(skippedOutcome);
+                failure = CallResult.Nothing;
+                return false;
+            }
+            if (held.Count > 0
+                && isSupportedFormatAndCaller
+                && !inTxn
+                && plan.Parameters.Count == 0
+                && (plan.Where is null || !plan.Where.UsesSubqueries)
+                && !plan.Assignments.Any(static a => a.Value.UsesSubqueries))
+            {
+                return ExecutePartialUpdateOnUnlockedPages(database, caller, plan, held, ref recordsAffected, out failure);
+            }
+            for (int i = held.Count - 1; i >= 0; i--)
+            {
+                database.Session.ReleaseExternalPageLock(held[i]);
+            }
+            failure = CallResult.Fail(Failure.NotModelled(
+                "NotModelled.ExternalUpdateSkipLockedPages",
+                "non-dbFailOnError UPDATE skipping externally OS-locked pages across partially locked pages is only recorded at transaction depth 0 on Database.Execute (W-12)"));
+            return false;
         }
         ulong[] refreshTargets = new ulong[held.Count + 1];
         refreshTargets[0] = 0UL;
@@ -1997,6 +2007,272 @@ internal static class ActionRoute
         }
         acquiredPages = held;
         return true;
+    }
+
+    private static bool ExecutePartialUpdateOnUnlockedPages(
+        DatabaseObject database,
+        DaoObject caller,
+        BoundAction plan,
+        List<ulong> heldUnlockedPages,
+        ref RecordsAffectedState recordsAffected,
+        out CallResult? failure)
+    {
+        failure = null;
+        try
+        {
+            ulong[] refreshTargets = new ulong[heldUnlockedPages.Count + 1];
+            refreshTargets[0] = 0UL;
+            var unlockedSet = new HashSet<ulong>(heldUnlockedPages.Count);
+            for (int i = 0; i < heldUnlockedPages.Count; i++)
+            {
+                refreshTargets[i + 1] = heldUnlockedPages[i];
+                unlockedSet.Add(heldUnlockedPages[i]);
+            }
+            database.Session.RefreshExternallyModifiedPages(refreshTargets);
+
+            TableEditContext? editContext = database.Sql.EditContext(plan.TargetName, out string? editFail);
+            if (editContext is null)
+            {
+                failure = CallResult.Fail(Failure.NotImplemented($"Partial UPDATE edit context failed: {editFail}"));
+                return false;
+            }
+            if (editContext.Semantics.HasCheckConstraints)
+            {
+                failure = CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.ExternalUpdateSkipLockedPages",
+                    "non-dbFailOnError partial-page UPDATE on a table with CHECK constraints is not recorded"));
+                return false;
+            }
+
+            List<RowId> candidates = [];
+            using (TableCursor? scanCursor = database.Sql.OpenCursor(plan.TargetTable, out string? scanFail))
+            {
+                if (scanCursor is null)
+                {
+                    failure = CallResult.Fail(Failure.NotImplemented($"Partial UPDATE scan cursor failed: {scanFail}"));
+                    return false;
+                }
+                UpdatePredicateRow? whereRow = plan.Where is not null ? new UpdatePredicateRow(scanCursor, null) : null;
+                for (MoveOutcome step = scanCursor.MoveFirst(); step == MoveOutcome.Moved; step = scanCursor.MoveNext())
+                {
+                    if (scanCursor.CurrentRow is not { } rid || !unlockedSet.Contains(rid.Page))
+                    {
+                        continue;
+                    }
+                    if (plan.Where is not null)
+                    {
+                        RowTest verdict = plan.Where.Test(whereRow!);
+                        if (verdict == RowTest.Failed)
+                        {
+                            failure = CallResult.Fail(Failure.NotModelled(
+                                "NotModelled.ExternalUpdateSkipLockedPages",
+                                "non-dbFailOnError partial-page UPDATE with failing WHERE expression is not recorded"));
+                            return false;
+                        }
+                        if (verdict == RowTest.NoMatch)
+                        {
+                            continue;
+                        }
+                    }
+                    candidates.Add(rid);
+                }
+            }
+
+            if (candidates.Count == 0)
+            {
+                ActionOutcome zeroOutcome = ActionOutcome.Ok(0);
+                recordsAffected.Apply(zeroOutcome);
+                database.OnDatabaseExecuteSucceeded(zeroOutcome);
+                failure = CallResult.Nothing;
+                return false;
+            }
+
+            using TableCursor? cursor = database.Sql.OpenCursor(plan.TargetTable, out string? curFail);
+            if (cursor is null)
+            {
+                failure = CallResult.Fail(Failure.NotImplemented($"Partial UPDATE cursor failed: {curFail}"));
+                return false;
+            }
+
+            using StatementScope statement = database.Workspace.Transactions.BeginStatement();
+            using var frame = new EditFrame(editContext, cursor, database.Workspace.Transactions)
+            {
+                ConflictSource = MutationErrorSource.Database,
+            };
+
+            var evalRow = new UpdatePredicateRow(cursor, null);
+            var evaluated = new NativeVariant[plan.Assignments.Count];
+            int affected = 0;
+            int maxLocks = database.Workspace.Transactions.MaxLocksPerFile;
+            HashSet<ulong> touchedPages = [];
+            try
+            {
+                for (int r = 0; r < candidates.Count; r++)
+                {
+                    RowId rowId = candidates[r];
+                    if (cursor.SetBookmark(TableBookmark.Encode(rowId)) is { } bmFail)
+                    {
+                        if (bmFail == CursorFailure.InvalidBookmark)
+                        {
+                            continue;
+                        }
+                        failure = CallResult.Fail(Failure.NotImplemented($"Partial UPDATE bookmark failed on {rowId}: {bmFail}"));
+                        return false;
+                    }
+
+                    for (int i = 0; i < plan.Assignments.Count; i++)
+                    {
+                        if (!plan.Assignments[i].Value.Evaluate(evalRow))
+                        {
+                            ClearEvaluatedVariants(evaluated);
+                            failure = CallResult.Fail(Failure.NotModelled(
+                                "NotModelled.ExternalUpdateSkipLockedPages",
+                                "non-dbFailOnError partial-page UPDATE with failing SET expression is not recorded"));
+                            return false;
+                        }
+                        evaluated[i] = CloneEvaluatedVariant(plan.Assignments[i].Value.Value);
+                    }
+
+                    if (touchedPages.Add(rowId.Page)
+                        && (long)TransactionCoordinator.BulkUpdateBaseLockCount + touchedPages.Count > maxLocks)
+                    {
+                        ClearEvaluatedVariants(evaluated);
+                        statement.Abort();
+                        failure = Published(database, caller, ActionOutcome.Fail(SqlFailure.Ace(SqlPhase.Execute, 3035, "System resource exceeded.")), ActionErrorSource.Database, options: 0, isInsertValues: false, ref recordsAffected);
+                        return false;
+                    }
+
+                    EditOutcome editRes = frame.Edit();
+                    if (!editRes.Succeeded)
+                    {
+                        ClearEvaluatedVariants(evaluated);
+                        if (editRes.Open != MutationOpen.None)
+                        {
+                            statement.Abort();
+                            failure = EditPublication.Open(editRes.Open, editRes.Detail);
+                            return false;
+                        }
+                        if (editRes.Error is { Number: MutationError.LockedBySession or MutationError.WriteConflict or 3186 or 3218 or 3260 })
+                        {
+                            continue;
+                        }
+                        statement.Abort();
+                        failure = CallResult.Fail(Failure.NotModelled(
+                            "NotModelled.ExternalUpdateSkipLockedPages",
+                            $"non-dbFailOnError partial-page UPDATE Edit failed with unrecorded error: {editRes.Error?.Describe() ?? editRes.Detail}"));
+                        return false;
+                    }
+
+                    for (int i = 0; i < plan.Assignments.Count; i++)
+                    {
+                        EditOutcome assignRes = frame.Assign(plan.Assignments[i].Column, evaluated[i], ExtendedDateTimeWriteMode.SqlUpdateOrDynaset);
+                        if (!assignRes.Succeeded)
+                        {
+                            frame.CancelUpdate();
+                            ClearEvaluatedVariants(evaluated);
+                            statement.Abort();
+                            failure = assignRes.Open != MutationOpen.None
+                                ? EditPublication.Open(assignRes.Open, assignRes.Detail)
+                                : CallResult.Fail(Failure.NotModelled(
+                                    "NotModelled.ExternalUpdateSkipLockedPages",
+                                    $"non-dbFailOnError partial-page UPDATE assignment error on unlocked row is not recorded: {assignRes.Error?.Describe() ?? assignRes.Detail}"));
+                            return false;
+                        }
+                    }
+                    ClearEvaluatedVariants(evaluated);
+
+                    UpdateOutcome updRes = frame.Update();
+                    if (!updRes.Succeeded)
+                    {
+                        frame.CancelUpdate();
+                        if (updRes.Open != MutationOpen.None)
+                        {
+                            statement.Abort();
+                            failure = EditPublication.Open(updRes.Open, updRes.Detail);
+                            return false;
+                        }
+                        if (updRes.Error is { Number: MutationError.LockedBySession or MutationError.WriteConflict or 3186 or 3218 or 3260 })
+                        {
+                            continue;
+                        }
+                        statement.Abort();
+                        failure = CallResult.Fail(Failure.NotModelled(
+                            "NotModelled.ExternalUpdateSkipLockedPages",
+                            $"non-dbFailOnError partial-page UPDATE row error on unlocked row is not recorded: {updRes.Error?.Describe() ?? updRes.Detail}"));
+                        return false;
+                    }
+                    affected++;
+                }
+
+                ResolutionOutcome complete = statement.Complete();
+                if (!complete.Succeeded)
+                {
+                    if (complete.Error is { } compErr)
+                    {
+                        failure = Published(database, caller, ActionOutcome.Fail(SqlFailure.Ace(SqlPhase.Execute, compErr.Number, compErr.Describe())), ActionErrorSource.Database, options: 0, isInsertValues: false, ref recordsAffected);
+                        return false;
+                    }
+                    failure = EditPublication.Open(complete.Open, complete.Detail);
+                    return false;
+                }
+                ActionOutcome partialOutcome = ActionOutcome.Ok(affected);
+                recordsAffected.Apply(partialOutcome);
+                database.OnDatabaseExecuteSucceeded(partialOutcome);
+                failure = CallResult.Nothing;
+                return false;
+            }
+            finally
+            {
+                ClearEvaluatedVariants(evaluated);
+                frame.Discard();
+            }
+        }
+        finally
+        {
+            for (int i = heldUnlockedPages.Count - 1; i >= 0; i--)
+            {
+                database.Session.ReleaseExternalPageLock(heldUnlockedPages[i]);
+            }
+        }
+    }
+
+    private static unsafe NativeVariant CloneEvaluatedVariant(NativeVariant value)
+    {
+        if (value.Type == VarType.Bstr && value.Pointer != 0)
+        {
+            ReadOnlySpan<char> chars = Bstrs.Chars(value.Pointer);
+            nint copy = Bstrs.FromUnits(chars.Length, value.Pointer, static (dest, src) => Bstrs.Chars(src).CopyTo(dest));
+            return new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = copy };
+        }
+        if (value.Type == (VarType.Array | VarType.UI1) && value.Pointer != 0)
+        {
+            (int lower, int count) = SafeArrays.Shape(value.Pointer)[0];
+            nint copy = SafeArrays.Create(VarType.UI1, (lower, count));
+            if (count > 0)
+            {
+                new ReadOnlySpan<byte>(SafeArrays.ElementPointer(value.Pointer, lower), count)
+                    .CopyTo(new Span<byte>(SafeArrays.ElementPointer(copy, lower), count));
+            }
+            return new NativeVariant { Vt = (ushort)(VarType.Array | VarType.UI1), Pointer = copy };
+        }
+        return value;
+    }
+
+    private static void ClearEvaluatedVariants(NativeVariant[] values)
+    {
+        for (int i = 0; i < values.Length; i++)
+        {
+            NativeVariant v = values[i];
+            if (v.Type == VarType.Bstr && v.Pointer != 0)
+            {
+                Bstrs.Free(v.Pointer);
+            }
+            else if (v.Type == (VarType.Array | VarType.UI1) && v.Pointer != 0)
+            {
+                OleAut.SafeArrayDestroy(v.Pointer);
+            }
+            values[i] = default;
+        }
     }
 
     private static void SettleUpdateExternalLocks(

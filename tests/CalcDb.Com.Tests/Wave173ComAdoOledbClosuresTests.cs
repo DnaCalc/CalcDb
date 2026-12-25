@@ -747,7 +747,13 @@ public sealed unsafe class Wave173ComAdoOledbClosuresTests : IDisposable
         OkVoid(Method(fb, "AppendChunk", new byte[] { 1, 2 }));
         Assert.Contains("NotModelled.AdoFieldAppendChunkNullAfterData", Fail(Method(fb, "AppendChunk", (object?)null)).Description);
         Assert.Contains("NotModelled.AdoFieldAppendChunkEmptyAfterData", Fail(Method(fb, "AppendChunk", Array.Empty<byte>())).Description);
-        Assert.Contains("NotModelled.AdoFieldAppendChunkArg", Fail(Method(fm, "AppendChunk", 123)).Description);
+        // evidence/r-q101-ready-gate/ado-appendchunk-and-binary-cursor-accdb (ac0e9be10d.a1 call 108):
+        // AppendChunk(VT_I4) fails 0x800A0BB9 (ADODB.Field, helpContext 1240641); unrecorded VT_BOOL stays NotModelled.AdoFieldAppendChunkArg.
+        Failure fI4Chunk = Fail(Method(fm, "AppendChunk", 123));
+        Assert.Equal(unchecked((int)0x800A0BB9), fI4Chunk.Scode);
+        Assert.Equal("ADODB.Field", fI4Chunk.Source);
+        Assert.Equal(1240641, fI4Chunk.HelpContext);
+        Assert.Contains("NotModelled.AdoFieldAppendChunkArg", Fail(Method(fm, "AppendChunk", true)).Description);
         OkVoid(Method(rsKs, "CancelUpdate"));
         OkVoid(Method(rsKs, "Close"));
 
@@ -835,11 +841,14 @@ public sealed unsafe class Wave173ComAdoOledbClosuresTests : IDisposable
         Assert.Equal(0, Int32Val(Get(rs, "Status")));
         OkVoid(Method(rs, "CancelUpdate"));
 
-        // 3. Finding #4: AppendChunk existing-row restrictions, Value put after AppendChunk, and EOF guard ordering.
+        // 3. Finding #4: AppendChunk existing-row restrictions (non-empty Memo on existing row is now recorded
+        // in evidence/r-q101-ready-gate/ado-appendchunk-and-binary-cursor-accdb ac0e9be10d.a1 calls 130-132;
+        // Null/empty on existing row stays unrecorded), Value put after AppendChunk, and EOF guard ordering.
         AdoFieldObject fCode = As<AdoFieldObject>(Get(rsf, "Item", "Code"));
         AdoFieldObject fB = As<AdoFieldObject>(Get(rsf, "Item", "B"));
         AdoFieldObject fM = As<AdoFieldObject>(Get(rsf, "Item", "M"));
-        Assert.Contains("NotModelled.AdoFieldAppendChunkExistingRow", Fail(Method(fM, "AppendChunk", "memo")).Description);
+        Assert.Contains("NotModelled.AdoFieldAppendChunkExistingRow", Fail(Method(fM, "AppendChunk", (object?)null)).Description);
+        Assert.Contains("NotModelled.AdoFieldAppendChunkExistingRow", Fail(Method(fM, "AppendChunk", "")).Description);
         Assert.Contains("NotModelled.AdoFieldAppendChunkExistingRow", Fail(Method(fB, "AppendChunk", (object?)null)).Description);
         Assert.Contains("NotModelled.AdoFieldAppendChunkExistingRow", Fail(Method(fB, "AppendChunk", Array.Empty<byte>())).Description);
 

@@ -214,6 +214,19 @@ internal sealed unsafe class AdoFilterExpression
         return false;
     }
 
+    /// <summary>
+    /// True when the single-clause Find predicate is an equality test against <c>Null</c> on a variable-length
+    /// <c>adVarBinary (204)</c> column (e.g. <c>Find("VBin = Null", 0, 1)</c>;
+    /// <c>evidence/r-q101-ready-gate/ado-appendchunk-and-binary-cursor-accdb</c> <c>ac0e9be10d.a1</c> call 596).
+    /// </summary>
+    public bool IsRecordedVarBinaryNullFind(AdoFieldDescriptor[] columns) =>
+        _orBranches.Count == 1
+        && _orBranches[0].Count == 1
+        && (uint)_orBranches[0][0].ColumnOrdinal < (uint)columns.Length
+        && columns[_orBranches[0][0].ColumnOrdinal] is { AdoType: 204, BaseColumn.IsFixed: false }
+        && _orBranches[0][0].Op == AdoFilterOp.Eq
+        && _orBranches[0][0].Literal.Kind == AdoFilterLiteralKind.Null;
+
     private static bool EvaluatePredicate(OwnedVariant cell, in AdoFilterPredicate pred, out Failure? failure)
     {
         failure = null;
