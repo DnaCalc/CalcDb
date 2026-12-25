@@ -4183,19 +4183,26 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         }
     }
 
-    private RowId? CurrentSingleTableRowId()
+    private RowId? CurrentSingleTableRowId() =>
+        TryGetCurrentSingleTableRowId(out RowId? rowId, out _) ? rowId : null;
+
+    private bool TryGetCurrentSingleTableRowId(out RowId? rowId, out SqlFailure? readFailure)
     {
+        readFailure = null;
         if (IsOnAddedRow)
         {
-            return _keyset.SlotAt(_addedRowIndex)?.Primary;
+            rowId = _keyset.SlotAt(_addedRowIndex)?.Primary;
+            return rowId is not null;
         }
         if (_appendOnly)
         {
-            return _appendOnlyIndex >= 0 && _appendOnlyIndex < _appendOnlyRows!.Count ? _appendOnlyRows[_appendOnlyIndex] : null;
+            rowId = _appendOnlyIndex >= 0 && _appendOnlyIndex < _appendOnlyRows!.Count ? _appendOnlyRows[_appendOnlyIndex] : null;
+            return rowId is not null;
         }
         if (!_isSingleTableRowSelect || Cursor.Bof || Cursor.Eof)
         {
-            return null;
+            rowId = null;
+            return false;
         }
         int baseOrdinal = -1;
         for (int i = 0; i < Cursor.Columns.Count; i++)
@@ -4206,11 +4213,13 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 break;
             }
         }
-        if (baseOrdinal < 0 || !Cursor.Read(baseOrdinal, out _, out _))
+        if (baseOrdinal < 0 || !Cursor.Read(baseOrdinal, out _, out readFailure))
         {
-            return null;
+            rowId = null;
+            return false;
         }
-        return (((IExpressionRow)Cursor).Source(0) as RowReader)?.Current;
+        rowId = (((IExpressionRow)Cursor).Source(0) as RowReader)?.Current;
+        return rowId is not null;
     }
 
     private CallResult FieldsCollectionResult()
@@ -4489,7 +4498,6 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         }
         if (rows.Value == 0
             && RecordsetType == 2
-            && !IsMdb
             && !Database.ReadOnly
             && Database.Workspace.Transactions.Depth == 0
             && !HasPendingEdit
@@ -4502,8 +4510,9 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             && ReferenceEquals(PrimarySession, Database.Session))
         {
             // evidence/r-fix-cat-txn/txn-view-readers-late (e1bba430ef.a1 calls b:80-90),
-            // evidence/r-q-cat-txn-lock/txn-view-refresh-boundary (02e7d081f1.a1 calls b:75-83):
-            // On ACCDB, Dynaset Move(0) after dbPageTimeout (5000 ms) refreshes externally committed disk pages before
+            // evidence/r-q-cat-txn-lock/txn-view-refresh-boundary (02e7d081f1.a1 calls b:75-83),
+            // evidence/r-q106-ready-gate/action-deleted-record-and-multiuser-lock-edges-accdb-mdb (c25c5afc7d.a1 calls b:68-73, b:161-166):
+            // On ACCDB and Jet 4 MDB, Dynaset Move(0) after dbPageTimeout (5000 ms) refreshes externally committed disk pages before
             // re-reading the current row, while Snapshot and ForwardOnly keep their frozen ReadView.
             Database.RefreshIfPageTimeoutExpired();
         }
@@ -6191,6 +6200,14 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 {
                     return CallResult.Fail(Failure.NotModelled(readFailure.NotModelled!, readFailure.Message));
                 }
+                if (readFailure.Number == 3167 && RecordsetType == 2)
+                {
+                    // evidence/r-q106-ready-gate/action-deleted-record-and-multiuser-lock-edges-accdb-mdb
+                    // (c25c5afc7d.a1 calls a:46 ACCDB, a:241 MDB):
+                    // Edit() on a single-table SELECT dynaset positioned on a peer-deleted row fails DAO 3167
+                    // ("Record is deleted.", source "DAO.Recordset", IErrorInfo absent).
+                    return Fail(3167, DaoErrors.RecordDeleted);
+                }
                 return CallResult.Fail(Failure.NotModelled(
                     "NotModelled.QueryRecordsetEditReadFailure",
                     $"Edit on a SELECT dynaset when reading current row failed with ACE {readFailure.Number} ({readFailure.Message}; not recorded)"));
@@ -6366,13 +6383,15 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         }
         else if (frame.Updatable
             && !frame.LockEdits
+            && !RecordsetOptions.HasSeeChanges(_options)
             && !Database.Sql.IsLinkedTargetTable(targetTable)
             && Database.Session.HasExternalLockFile)
         {
             // evidence/r-q103-ready-gate/lock-xproc-3proc-slots-and-ado-dao-interop-accdb-mdb (312b016bb8.a1
-            // calls b:144..146, b:317..319): a fresh dbOptimistic Edit after a peer commits snapshots the current
-            // committed row from disk so the subsequent Update succeeds, whereas an Edit begun before peer commit
-            // keeps its pre-commit snapshot and fails DAO 3197 on Update (calls b:163..167, b:336..340).
+            // calls b:144..146, b:317..319): a fresh dbOptimistic Edit (options=0) after a peer commits snapshots the
+            // current committed row from disk so the subsequent Update succeeds, whereas dbSeeChanges (options=512;
+            // evidence/r-q106-ready-gate/action-deleted-record-and-multiuser-lock-edges-accdb-mdb c25c5afc7d.a1
+            // calls a:156..165, a:339..348) keeps the cached pre-image at Edit() so Update() fails DAO 3197.
             Database.Session.RefreshExternallyModifiedPages(filterPages: [0UL, targetRow.Page]);
         }
         _editReader!.Position(targetRow);
@@ -6701,9 +6720,27 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             return Fail(3021, DaoErrors.NoCurrentRecord);
         }
-        RowId? currentRow = CurrentSingleTableRowId();
-        if (currentRow is not { } rowId)
+        if (!TryGetCurrentSingleTableRowId(out RowId? currentRow, out SqlFailure? delReadFailure) || currentRow is not { } rowId)
         {
+            if (delReadFailure is { IsNotModelled: false, Number: 3167 }
+                && RecordsetType == 2
+                && !frame.Table.Semantics.Table.Columns.Any(static c => c.TypeCode == NativeTypes.Complex))
+            {
+                // evidence/r-q106-ready-gate/action-deleted-record-and-multiuser-lock-edges-accdb-mdb
+                // (c25c5afc7d.a1 calls a:47 ACCDB, a:242 MDB):
+                // Delete() on a materialized single-table non-complex SELECT dynaset positioned on a peer-deleted row
+                // succeeds silently (hr=0) without failing 3021 or 3167.
+                _readsNullAfterAddNewRollback = false;
+                _pendingEditSurvivedCommit = false;
+                _deletedCurrent = true;
+                _deletedCursorOrdinal = _selectOrdinal;
+                _selectOrdinal = -1;
+                if (((IExpressionRow)Cursor).Source(0) is RowReader deletedSourceReader)
+                {
+                    deletedSourceReader.Position(null);
+                }
+                return CallResult.Nothing;
+            }
             return Fail(3021, DaoErrors.NoCurrentRecord);
         }
         UpdateOutcome outcome;

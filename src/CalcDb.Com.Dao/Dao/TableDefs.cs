@@ -904,7 +904,16 @@ internal sealed unsafe class TableDefObject : DaoObject
     /// </summary>
     internal void Refresh(bool preserveProperties = false)
     {
-        CatalogEntry? updated = DroppedByPeer ? null : CurrentLocalTableEntry();
+        if (DroppedByPeer)
+        {
+            // evidence/r-q106-ready-gate/action-deleted-record-and-multiuser-lock-edges-accdb-mdb
+            // (c25c5afc7d.a1 calls a:185-190 ACCDB, a:368-373 MDB):
+            // after a peer drops the table and Idle(8) refreshes the catalog, a held TableDef and its
+            // Fields collection keep their cached metadata (Name, Fields.Count, Fields.Refresh() all succeed
+            // hr=0) until TableDefs.Refresh() invalidates the TableDef.
+            return;
+        }
+        CatalogEntry? updated = CurrentLocalTableEntry();
         if (updated is not null)
         {
             _entry = updated;

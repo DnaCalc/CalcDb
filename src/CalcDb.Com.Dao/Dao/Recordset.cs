@@ -3538,8 +3538,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         if (!hasStartBookmark
             && rows.Value == 0
             && !wasAddNew
-            && (Cursor is TableCursor || RecordsetType == 2)
-            && !IsMdb
+            && (Cursor is TableCursor || (!IsMdb && RecordsetType == 2))
             && !Database.ReadOnly
             && Database.Workspace.Transactions.Depth == 0
             && _frame is not { Mode: not EditMode.None }
@@ -3548,8 +3547,10 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             && ReferenceEquals(TargetSession, Database.Session))
         {
             // evidence/r-fix-cat-txn/txn-view-readers-late (e1bba430ef.a1 calls b:80-100),
-            // evidence/r-q-cat-txn-lock/txn-view-refresh-boundary (02e7d081f1.a1 calls b:75-87):
-            // On ACCDB, Table-type and Dynaset Move(0) after dbPageTimeout (5000 ms) refresh externally committed disk pages.
+            // evidence/r-q-cat-txn-lock/txn-view-refresh-boundary (02e7d081f1.a1 calls b:75-87),
+            // evidence/r-q106-ready-gate/action-deleted-record-and-multiuser-lock-edges-accdb-mdb (c25c5afc7d.a1 calls b:68-73, b:161-166):
+            // Table-type Move(0) on ACCDB and Jet 4 MDB, and table-opened Dynaset Move(0) on ACCDB, refresh
+            // externally committed disk pages after dbPageTimeout (5000 ms).
             Database.RefreshIfPageTimeoutExpired();
         }
         CallResult moveResult = Moved(Cursor.Move(rows.Value));

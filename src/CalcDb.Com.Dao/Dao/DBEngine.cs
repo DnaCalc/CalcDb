@@ -621,7 +621,8 @@ internal sealed unsafe class DBEngineObject : DaoObject
             ? CallResult.Nothing // r-dao-1-err-1/sec-logon-defaults call 9: DefaultPassword = ""
             : CallResult.Fail(Failure.NotModelled("NotModelled.DefaultPassword", "DBEngine.DefaultPassword put with a non-empty or non-string value is not recorded"));
 
-    /// <summary>SetOptionEnum constants (SET-OPTION; evidence/r-q51-codecs-props-compact/setoption-matrix-accdb, setoption-matrix-mdb).</summary>
+    /// <summary>SetOptionEnum constants (SET-OPTION; evidence/r-q51-codecs-props-compact/setoption-matrix-accdb, setoption-matrix-mdb,
+    /// evidence/r-q106-ready-gate/dao-setoption-maxbuffersize-and-engine-options-accdb-mdb).</summary>
     private const int PageTimeoutOption = 6;
     private const int MaxBufferSizeOption = 8;
     private const int LockRetryOption = 57;
@@ -630,6 +631,7 @@ internal sealed unsafe class DBEngineObject : DaoObject
     private const int MaxLocksPerFileOption = 62;
     private const int LockDelayOption = 63;
     private const int RecycleLvsOption = 65;
+    private const int FlushTransactionTimeoutOption = 66;
 
     private const string NetworkInterruptedError =
         "Your network access was interrupted. To continue, close the database, and then open it again.";
@@ -1213,14 +1215,17 @@ internal sealed unsafe class DBEngineObject : DaoObject
     /// <summary>
     /// SetOption(Option, Value) (SET-OPTION; qualified.md L3024-3026;
     /// evidence/r-q51-codecs-props-compact/setoption-matrix-accdb, setoption-matrix-mdb, r-txn-1/local-option-retry,
-    /// r-lock-3-4-txn/txn-local-xproc-conflict-settings):
-    /// - Integer options 6, 8, 57, 62, 63, 65 accept numeric/Bool/Empty/numeric-BSTR values and reject Null or
+    /// r-lock-3-4-txn/txn-local-xproc-conflict-settings,
+    /// evidence/r-q106-ready-gate/dao-setoption-maxbuffersize-and-engine-options-accdb-mdb 340374bda5.a1 calls 3-64):
+    /// - Integer options 6, 8, 57, 62, 63, 65, 66 accept numeric/Bool/Empty/numeric-BSTR values and reject Null or
     ///   non-numeric BSTR with 3421 (IErrorInfo absent). Options 57 (dbLockRetry) and 63 (dbLockDelay) update
-    ///   <see cref="EngineState.LockWait"/>.
+    ///   <see cref="EngineState.LockWait"/>; 62 (dbMaxLocksPerFile) updates <see cref="EngineState.MaxLocksPerFile"/>;
+    ///   8 (dbMaxBufferSize) updates <see cref="EngineState.MaxBufferSizeKb"/>; 66 (dbFlushTransactionTimeout) accepts
+    ///   the same integer coercion domain.
     /// - Yes/No options 58 (dbUserCommitSync) and 59 (dbImplicitCommitSync) accept only BSTR "Yes"/"No"
     ///   (case-insensitive) and reject any other string, Null, integer, Bool, or Empty with 3001 (IErrorInfo absent).
     /// - Unknown integer option codes not in SetOptionEnum (e.g. 999, 0, -1, 3) fail 3001 (IErrorInfo absent).
-    /// - Unrecorded valid SetOptionEnum codes (60, 61, 66, 70, 80, 81, 82) return NotModelled.EngineOption.
+    /// - Unrecorded valid SetOptionEnum codes (60, 61, 70, 80, 81, 82) return NotModelled.EngineOption.
     /// - Non-numeric Option (parameter 0) fails 3421 with IErrorInfo present in <see cref="ArgumentConversionFailure"/>.
     /// - Changes 0 bytes on any database file and never clears DBEngine.Errors on success.
     /// </summary>
@@ -1240,6 +1245,7 @@ internal sealed unsafe class DBEngineObject : DaoObject
             case MaxLocksPerFileOption:
             case LockDelayOption:
             case RecycleLvsOption:
+            case FlushTransactionTimeoutOption:
                 {
                     if (!TryCoerceSetOptionInt32(valueArg, out int value))
                     {
@@ -1285,7 +1291,7 @@ internal sealed unsafe class DBEngineObject : DaoObject
                 }
 
             // Valid SetOptionEnum codes whose value domain is not yet recorded in evidence.
-            case 60 or 61 or 66 or 70 or 80 or 81 or 82:
+            case 60 or 61 or 70 or 80 or 81 or 82:
                 return CallResult.Fail(Failure.NotModelled(
                     "NotModelled.EngineOption",
                     $"DBEngine.SetOption {option.Value} is a valid SetOptionEnum code whose value rules are not recorded"));

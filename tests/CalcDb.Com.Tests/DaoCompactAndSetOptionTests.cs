@@ -337,8 +337,10 @@ public sealed unsafe class DaoCompactAndSetOptionTests : IDisposable
         Ok(Method(db, "Close"));
         byte[] before = File.ReadAllBytes(path);
 
-        // Integer options 6, 8, 57, 62, 63, 65: accept recorded integer, Bool, numeric BSTR, and Empty values.
-        foreach (int opt in new[] { 6, 8, 57, 62, 63, 65 })
+        // Integer options 6, 8, 57, 62, 63, 65, 66: accept recorded integer, Bool, numeric BSTR, and Empty values
+        // (evidence/r-q51-codecs-props-compact/setoption-matrix-accdb, setoption-matrix-mdb;
+        // evidence/r-q106-ready-gate/dao-setoption-maxbuffersize-and-engine-options-accdb-mdb 340374bda5.a1 calls 3-64).
+        foreach (int opt in new[] { 6, 8, 57, 62, 63, 65, 66 })
         {
             Ok(Method(eng, "SetOption", opt, 5000));
             Ok(Method(eng, "SetOption", opt, 0));
@@ -376,7 +378,7 @@ public sealed unsafe class DaoCompactAndSetOptionTests : IDisposable
         }
 
         // Unrecorded valid SetOptionEnum codes -> NotModelled.EngineOption.
-        foreach (int unrecorded in new[] { 60, 61, 66, 70, 80, 81, 82 })
+        foreach (int unrecorded in new[] { 60, 61, 70, 80, 81, 82 })
         {
             Refused(Method(eng, "SetOption", unrecorded, 1), "NotModelled.EngineOption");
         }

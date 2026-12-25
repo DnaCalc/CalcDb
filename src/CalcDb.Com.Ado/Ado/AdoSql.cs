@@ -748,15 +748,34 @@ internal static class AdoSqlErrors
             3380 => FailUnmodelledDetail(
                 "ADO OLE DB error detail for ACE error 3380 on this statement is not recorded (only ad-hoc CREATE TABLE is recorded in evidence/r-q28-schema-write-open/pair-ado-*)",
                 out unmodelled),
-            // r-q-cat-txn-lock/ii11-ado-check-constraint #23 (programPath 22): ad-hoc Connection.Execute of
-            // CREATE TABLE with a column-level CHECK constraint ("Syntax error in field definition.") fails
-            // 0x80040E14 (DB_E_ERRORSINCOMMAND), helpContext 5003292, IID_ICommandText; Connection.Errors
-            // SQLState/NativeError were not observed and refuse on read (NotModelled.AdoErrorDetail).
+            // r-q-cat-txn-lock/ii11-ado-check-constraint #23 (programPath 22),
+            // evidence/r-q106-ready-gate/ddl-check-constraints-and-syntax-accdb-mdb (09167f3967.a1 calls 27, 28, 189):
+            // ad-hoc Connection.Execute of CREATE TABLE with a column-level CHECK constraint ("Syntax error in field definition.")
+            // fails 0x80040E14 (DB_E_ERRORSINCOMMAND), helpContext 5003292, IID_ICommandText on ACCDB and Jet 4 MDB;
+            // Connection.Errors SQLState/NativeError were not observed and refuse on read (NotModelled.AdoErrorDetail).
             // Command.Execute, saved queries, and non-CREATE TABLE 3292 shapes have no ADO record.
             3292 when !isSavedQuery && isConnectionExecuteAction && sql is not null && IsCreateTableSql(sql) =>
                 Make(AdoObject.HResultErrorsInCommand, failure.Message, 5003292, null, null, AdoObject.IidCommandText),
             3292 => FailUnmodelledDetail(
-                "ADO OLE DB error detail for ACE error 3292 on this route or statement is not recorded (only ad-hoc Connection.Execute CREATE TABLE is recorded in r-q-cat-txn-lock/ii11-ado-check-constraint)",
+                "ADO OLE DB error detail for ACE error 3292 on this route or statement is not recorded (only ad-hoc Connection.Execute CREATE TABLE is recorded in r-q-cat-txn-lock/ii11-ado-check-constraint and r-q106-ready-gate/ddl-check-constraints-and-syntax-accdb-mdb)",
+                out unmodelled),
+            // evidence/r-q106-ready-gate/ddl-check-constraints-and-syntax-accdb-mdb (09167f3967.a1 calls 62-70, 72-78, 217-222):
+            // ad-hoc Connection.Execute CREATE TABLE or ALTER TABLE with malformed CHECK constraint syntax (ACE 3765)
+            // fails 0x80040E14 (DB_E_ERRORSINCOMMAND), helpContext 5003765, SQLState "3000", NativeError -537464259,
+            // IID_ICommandText on both ACCDB and Jet 4 MDB.
+            3765 when !isSavedQuery && isConnectionExecuteAction && sql is not null && (IsCreateTableSql(sql) || IsAlterTableSql(sql)) =>
+                Make(AdoObject.HResultErrorsInCommand, failure.Message, 5003765, "3000", -537464259, AdoObject.IidCommandText),
+            3765 => FailUnmodelledDetail(
+                "ADO OLE DB error detail for ACE error 3765 on this route or statement is not recorded (only ad-hoc Connection.Execute CREATE TABLE / ALTER TABLE is recorded in evidence/r-q106-ready-gate/ddl-check-constraints-and-syntax-accdb-mdb)",
+                out unmodelled),
+            // evidence/r-q106-ready-gate/ddl-check-constraints-and-syntax-accdb-mdb (09167f3967.a1 calls 149, 255):
+            // ad-hoc Connection.Execute ALTER TABLE DROP CONSTRAINT for a missing CHECK constraint (ACE 3755)
+            // fails 0x80004005 (E_FAIL), helpContext 5003755, IID_ICommand on both ACCDB and Jet 4 MDB;
+            // Connection.Errors SQLState/NativeError were not observed and refuse on read (NotModelled.AdoErrorDetail).
+            3755 when !isSavedQuery && isConnectionExecuteAction && sql is not null && IsAlterTableSql(sql) =>
+                Make(AdoObject.HResultFail, failure.Message, 5003755, null, null, AdoObject.IidCommand),
+            3755 => FailUnmodelledDetail(
+                "ADO OLE DB error detail for ACE error 3755 on this route or statement is not recorded (only ad-hoc Connection.Execute ALTER TABLE is recorded in evidence/r-q106-ready-gate/ddl-check-constraints-and-syntax-accdb-mdb)",
                 out unmodelled),
             // r-fix-wire-ado/fields-refresh-ddl-keyset-only #27-35, r-ado-1b/fields-refresh-ddl #29-37:
             // ADO 3211 error tuple is recorded only for ALTER TABLE ADD COLUMN on a held table; DROP TABLE and other DDL
@@ -1000,6 +1019,24 @@ internal static class AdoSqlErrors
         span = span[6..].TrimStart();
         return span.StartsWith("TABLE", StringComparison.OrdinalIgnoreCase)
             && (span.Length == 5 || char.IsWhiteSpace(span[5]) || span[5] is '[' or '(' or '`' or '"');
+    }
+
+    private static bool IsAlterTableSql(string sql)
+    {
+        ReadOnlySpan<char> span = sql.AsSpan();
+        int nul = span.IndexOf('\0');
+        if (nul >= 0)
+        {
+            span = span[..nul];
+        }
+        span = span.TrimStart();
+        if (!span.StartsWith("ALTER", StringComparison.OrdinalIgnoreCase) || span.Length <= 5 || !char.IsWhiteSpace(span[5]))
+        {
+            return false;
+        }
+        span = span[5..].TrimStart();
+        return span.StartsWith("TABLE", StringComparison.OrdinalIgnoreCase)
+            && (span.Length == 5 || char.IsWhiteSpace(span[5]) || span[5] is '[' or '`' or '"');
     }
 }
 
