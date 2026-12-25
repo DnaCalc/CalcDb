@@ -468,7 +468,7 @@ public sealed partial class PageCache
             int ownedResident = 0;
             int pendingLoads = 0;
             int pinnedFrames = 0;
-            for (int i = 0; i < _slots.Length; i++)
+            for (int i = 0; i < _allocatedSlots; i++)
             {
                 FrameSlot s = _slots[i];
                 if (s.State is FrameState.Immutable or FrameState.MutablePrivate or FrameState.SpillInFlight)

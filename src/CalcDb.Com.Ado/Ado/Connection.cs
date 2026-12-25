@@ -1044,7 +1044,7 @@ internal sealed class AdoSqlViewDatabase(AdoOpenSession session) : ISqlDatabase
 /// </summary>
 internal sealed unsafe class ConnectionObject : AdoObject
 {
-    private const int CachePages = 256;
+    private const int CachePages = 16_384;
 
     /// <summary>Connection.Version on the reference build (r-str-ado-act/act-ado-classes: "10.0").</summary>
     public const string AdoVersion = "10.0";

@@ -516,10 +516,10 @@ public sealed unsafe class DaoSelectBinaryChunkGetRowsTests : IDisposable
             AssertDaoError(Method(mdbRs, "GetRows", 1), 3420, "DAO.Recordset", publishesErrorInfo: false);
         }
 
-        // Unrecorded neighbour: > 4 columns keeps small ceilings and refuses above them by name.
+        // Unrecorded neighbour: > 4 columns admits up to 65,536 (r-q105 745e81e868.a1) and refuses above that by name.
         SelectRecordsetObject fiveCols = Recover<SelectRecordsetObject>(Ok(Method(db, "OpenRecordset",
             "SELECT ID, FByte, FInt, FLong, FDouble FROM W WHERE ID BETWEEN 300 AND 305 ORDER BY ID", 2)));
-        AssertNotModelled(Method(fiveCols, "GetRows", 1501), "NotModelled.GetRowsCountCeiling");
+        AssertNotModelled(Method(fiveCols, "GetRows", 65_537), "NotModelled.GetRowsCountCeiling");
         Ok(Method(fiveCols, "Close"));
 
         // r-wire/getrows-long-values & getrows-by-type: Memo, Binary (FBin) and OLE (FOle) cells in one GetRows array.
@@ -921,7 +921,7 @@ public sealed unsafe class DaoSelectBinaryChunkGetRowsTests : IDisposable
             (string Sql, int Cols, int SafeMax, int? RefuseAt, int UnshrunkAt, int Threshold3035)[] colBounds =
             [
                 ("SELECT ID FROM T ORDER BY ID", 1, 89_478_489, null, 89_478_490, 178_956_971),
-                ("SELECT ID, FLong, FDouble FROM T ORDER BY ID", 3, 5000, 5001, 59_652_323, 59_652_324),
+                ("SELECT ID, FLong, FDouble FROM T ORDER BY ID", 3, 65_536, 65_537, 59_652_323, 59_652_324),
                 ("SELECT ID, FLong, FDouble, FText FROM T ORDER BY ID", 4, 5000, 5001, 44_739_242, 44_739_243),
             ];
             foreach (var b in colBounds)

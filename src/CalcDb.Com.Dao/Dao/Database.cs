@@ -26,7 +26,7 @@ namespace CalcDb.Com.Dao;
 /// </summary>
 internal sealed unsafe class DatabaseObject : DaoObject
 {
-    private const int CachePages = 256;
+    private const int CachePages = 16_384;
 
     private static readonly InterfaceDecl Decl = DaoTypes.Database;
     private static readonly nint Vtable = DualEntries.Build(Decl);
@@ -3508,7 +3508,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 return false;
             }
             ulong pageCount = file.GetExtent() / (ulong)format.PageSize;
-            PageCache cache = file.CreateCache(format.PageSize, 256, null, cipher, out EncryptedDatabaseFile encFile);
+            PageCache cache = file.CreateCache(format.PageSize, CachePages, null, cipher, out EncryptedDatabaseFile encFile);
             using (encFile)
             {
                 CatalogSnapshot? catalog = CatalogBootstrap.Open(cache, format, pageCount, out CatalogFailure? catFail, readProperties: true);

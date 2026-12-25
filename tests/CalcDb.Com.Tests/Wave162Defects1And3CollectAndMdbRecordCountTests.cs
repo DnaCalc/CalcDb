@@ -756,12 +756,12 @@ public sealed unsafe class Wave162Defects1And3CollectAndMdbRecordCountTests : Co
             Assert.Equal(FailureKind.NotImplemented, Fail(Method(tblFwd, "MoveLast", 1)).Kind);
             Ok(Method(tblFwd, "Close"));
 
-            // SELECT forward-only (8) and dbForwardOnly option (256) stay refused.
+            // SELECT forward-only (8) and dbForwardOnly option (256) stay refused for Edit/MoveLast/RecordCount and >65,536 GetRows (r-q105 745e81e868.a1).
             SelectRecordsetObject selFwd = Recover<SelectRecordsetObject>(Ok(Method(mdb, "OpenRecordset", "SELECT Code FROM Groups", 8)));
             AssertNotModelled(Put(selFwd, "Collect", "Code", "X"), "NotModelled.QueryRecordsetEdit");
             Assert.Equal(FailureKind.NotImplemented, Fail(Method(selFwd, "MoveLast", 1)).Kind);
             AssertNotModelled(Get(selFwd, "RecordCount"), "NotModelled.QueryRecordCount.Mdb");
-            AssertNotModelled(Method(selFwd, "GetRows", 301), "NotModelled.GetRowsCountCeiling");
+            AssertNotModelled(Method(selFwd, "GetRows", 65_537), "NotModelled.GetRowsCountCeiling");
             Ok(Method(selFwd, "Close"));
 
             SelectRecordsetObject selOpt256 = Recover<SelectRecordsetObject>(Ok(Method(mdb, "OpenRecordset", "SELECT DISTINCT [Group] FROM Groups", 4, 256)));
@@ -815,13 +815,13 @@ public sealed unsafe class Wave162Defects1And3CollectAndMdbRecordCountTests : Co
                 Ok(Method(rs, "Close"));
             }
 
-            // GetRows count ceiling boundaries on MDB: 1-col > 10000 and 3-col > 300 stay refused.
+            // GetRows count ceiling boundaries on MDB: counts above 65,536 (below int.MaxValue) stay refused (r-q105 745e81e868.a1).
             SelectRecordsetObject oneCol = Recover<SelectRecordsetObject>(Ok(Method(mdb, "OpenRecordset", "SELECT Code FROM Groups", 2)));
-            AssertNotModelled(Method(oneCol, "GetRows", 10_001), "NotModelled.GetRowsCountCeiling");
+            AssertNotModelled(Method(oneCol, "GetRows", 65_537), "NotModelled.GetRowsCountCeiling");
             Ok(Method(oneCol, "Close"));
 
             SelectRecordsetObject threeCol = Recover<SelectRecordsetObject>(Ok(Method(mdb, "OpenRecordset", "SELECT Code, [Group], Code AS C2 FROM Groups", 2)));
-            AssertNotModelled(Method(threeCol, "GetRows", 301), "NotModelled.GetRowsCountCeiling");
+            AssertNotModelled(Method(threeCol, "GetRows", 65_537), "NotModelled.GetRowsCountCeiling");
             Ok(Method(threeCol, "Close"));
         }
         finally

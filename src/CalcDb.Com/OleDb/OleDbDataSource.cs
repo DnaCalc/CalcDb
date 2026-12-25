@@ -84,7 +84,7 @@ internal sealed unsafe class OleDbDataSourceObject : ComObject
     public static readonly Guid CompatibilityClsid = new("3BE786A0-0366-4F5C-9434-25CF162E475E");
     public const string CompatibilityProgId = "Microsoft.ACE.OLEDB.12.0";
 
-    private const int DefaultCachePages = 256;
+    private const int DefaultCachePages = 16_384;
 
     private static readonly nint DbInitializeVtable = BuildDbInitializeVtable();
     private static readonly nint DbPropertiesVtable = BuildDbPropertiesVtable();

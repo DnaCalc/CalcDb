@@ -20,7 +20,7 @@ namespace CalcDb.Com.Odbc;
 /// </summary>
 internal sealed class OdbcOpenDatabase : ISqlSessionHost, IDisposable
 {
-    private const int DefaultCachePages = 256;
+    private const int DefaultCachePages = 16_384;
 
     /// <summary>
     /// Process-local lock, committed-page, and schema-change refresh coordinator shared across simultaneously open
