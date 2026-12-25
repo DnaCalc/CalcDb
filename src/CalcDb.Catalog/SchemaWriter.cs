@@ -20913,6 +20913,10 @@ public sealed partial class SchemaWriter
         {
             return true;
         }
+        if (IsKoreanAsciiLetterIndexSort(name))
+        {
+            return true;
+        }
         if (!LocaleTextKeys.IsSupported(_sortOrder))
         {
             return false;
@@ -21027,6 +21031,10 @@ public sealed partial class SchemaWriter
         {
             return TextOrder.Compare(sort, left, right);
         }
+        if (IsKoreanAsciiLetterIndexSort(left) && IsKoreanAsciiLetterIndexSort(right))
+        {
+            return TextOrder.Compare(SortDescriptors.GeneralLegacy, left, right);
+        }
         if (LocaleTextKeys.IsSupported(_sortOrder))
         {
             byte[] bufA = new byte[LocaleTextKeys.MaxFieldBytesFor(left.Length)];
@@ -21063,6 +21071,26 @@ public sealed partial class SchemaWriter
 
     private static bool IsAsciiIndexSortChar(char c) =>
         (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
+
+    // evidence/r-q101-ready-gate/sort-remaining-locales-and-collations-accdb-mdb (6c8cade405.a1 after-ko-accdb p42,
+    // after-ko-mdb p19): Korean 0x0412 shifts Latin letters uniformly +0x72 while leaving '_' at 2B 03, preserving
+    // '_' < 'A'..'Z' logical index name ordering (IX_W < PK_T) without guessing unrecorded B-tree bytes for digits or
+    // unwitnessed letters.
+    private bool IsKoreanAsciiLetterIndexSort(string name)
+    {
+        if (_sortOrder is not { Identifier: LocaleTextKeys.KoreanId, Reserved: 0, Version: 0 } || name.Length == 0)
+        {
+            return false;
+        }
+        foreach (char c in name)
+        {
+            if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
 
     /// <summary>
     /// Admits an ASCII hyphenated DAO Relation name (e.g. <c>R_update-cascade</c>, <c>R_delete-cascade</c> in

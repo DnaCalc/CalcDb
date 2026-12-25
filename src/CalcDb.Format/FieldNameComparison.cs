@@ -30,13 +30,14 @@ public enum FieldNameClash : byte
 public static class FieldNameComparison
 {
     // evidence/r-q60-ready-gate/locale-v256-and-extra-locales-accdb,
-    // evidence/r-q61-ready-gate/ddl-field-name-pair-and-index-shape-accdb-mdb (b3dde04c73.a1), and
-    // evidence/r-q96-ready-gate/r-sort-3-bulk-insert-packing-and-mdb-sort-orders-kept-pages (c313cd5030.a1:
-    // CREATE TABLE K (Id LONG CONSTRAINT PK_K PRIMARY KEY, S TEXT(40)) under 0x00010407 German Phonebook,
-    // 0x0C0A Spanish Modern, 0x040E Hungarian, 0x040F Icelandic, and 0x0410 Italian).
+    // evidence/r-q61-ready-gate/ddl-field-name-pair-and-index-shape-accdb-mdb (b3dde04c73.a1),
+    // evidence/r-q96-ready-gate/r-sort-3-bulk-insert-packing-and-mdb-sort-orders-kept-pages (c313cd5030.a1), and
+    // evidence/r-q101-ready-gate/sort-remaining-locales-and-collations-accdb-mdb (6c8cade405.a1:
+    // CREATE TABLE T (ID LONG CONSTRAINT PK_T PRIMARY KEY, W TEXT(30)) under Finnish 0x040B, Slovenian 0x0424,
+    // Hebrew 0x040D, Arabic 0x0401, Thai 0x041E, Chinese Simplified 0x0804, and Korean 0x0412).
     private static bool IsRecordedExtraLocale(TextSortOrder order) =>
         (order is { Reserved: 0, Version: 0 }
-            && order.Identifier is 1029 or 1030 or 1032 or 1034 or 1036 or 1038 or 1039 or 1040 or 1041 or 1043 or 1044 or 1045 or 1049 or 1053 or 1055 or 1061 or 1063 or 2057 or 3082)
+            && order.Identifier is 1025 or 1029 or 1030 or 1032 or 1034 or 1035 or 1036 or 1037 or 1038 or 1039 or 1040 or 1041 or 1042 or 1043 or 1044 or 1045 or 1049 or 1053 or 1054 or 1055 or 1060 or 1061 or 1063 or 2052 or 2057 or 3082)
         || order is { Identifier: 1031, Reserved: 1, Version: 0 };
 
     private static bool IsRecordedLocaleNonAsciiClash(string a, string b, TextSortOrder so, out bool isDuplicate)

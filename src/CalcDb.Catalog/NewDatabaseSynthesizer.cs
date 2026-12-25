@@ -105,6 +105,24 @@ public sealed record NewDatabaseRequest(
     /// <summary>Dutch sort order (<c>1043, 0, 0</c>, <c>0x0413</c>, CP 1252; <c>r-q62-ready-gate/create-locale-remaining-and-lu-accdb</c>).</summary>
     public static TextSortOrder DutchSort { get; } = new(1043, 0, 0);
 
+    /// <summary>Slovenian sort order (<c>1060, 0, 0</c>, <c>0x0424</c>, CP 1250; <c>evidence/r-q101-ready-gate/sort-remaining-locales-and-collations-accdb-mdb</c> <c>6c8cade405.a1</c>).</summary>
+    public static TextSortOrder SlovenianSort { get; } = new(1060, 0, 0);
+
+    /// <summary>Hebrew sort order (<c>1037, 0, 0</c>, <c>0x040D</c>, CP 1255; <c>evidence/r-q101-ready-gate/sort-remaining-locales-and-collations-accdb-mdb</c> <c>6c8cade405.a1</c>).</summary>
+    public static TextSortOrder HebrewSort { get; } = new(1037, 0, 0);
+
+    /// <summary>Arabic sort order (<c>1025, 0, 0</c>, <c>0x0401</c>, CP 1256; <c>evidence/r-q101-ready-gate/sort-remaining-locales-and-collations-accdb-mdb</c> <c>6c8cade405.a1</c>).</summary>
+    public static TextSortOrder ArabicSort { get; } = new(1025, 0, 0);
+
+    /// <summary>Thai sort order (<c>1054, 0, 0</c>, <c>0x041E</c>, CP 874; <c>evidence/r-q101-ready-gate/sort-remaining-locales-and-collations-accdb-mdb</c> <c>6c8cade405.a1</c>).</summary>
+    public static TextSortOrder ThaiSort { get; } = new(1054, 0, 0);
+
+    /// <summary>Chinese Simplified sort order (<c>2052, 0, 0</c>, <c>0x0804</c>, CP 936; <c>evidence/r-q101-ready-gate/sort-remaining-locales-and-collations-accdb-mdb</c> <c>6c8cade405.a1</c>).</summary>
+    public static TextSortOrder ChineseSimplifiedSort { get; } = new(2052, 0, 0);
+
+    /// <summary>Korean sort order (<c>1042, 0, 0</c>, <c>0x0412</c>, CP 949; <c>evidence/r-q101-ready-gate/sort-remaining-locales-and-collations-accdb-mdb</c> <c>6c8cade405.a1</c>).</summary>
+    public static TextSortOrder KoreanSort { get; } = new(1042, 0, 0);
+
     /// <summary>Invalid-locale sentinel sort order (<c>65535, 0, 0</c>, <c>0xFFFF</c>, CP 0; <c>r-q62-ready-gate/create-locale-remaining-and-lu-accdb</c> <c>bad-ffff-cp1</c>).</summary>
     public static TextSortOrder InvalidLocaleSort { get; } = new(0xFFFF, 0, 0);
 
@@ -136,6 +154,23 @@ public sealed record NewDatabaseRequest(
             writtenCodePage = 932;
             return true;
         }
+        // evidence/r-q101-ready-gate/sort-remaining-locales-and-collations-accdb-mdb (6c8cade405.a1):
+        // cmp-gen-to-fi.accdb (0x040B/1252), cmp-gen-to-sl.accdb & cmp-gen-to-sl.mdb (0x0424/1250), cmp-gen-to-he.accdb (0x040D/1255).
+        if (order == FinnishSort && requestedCodePage == WesternCodePage)
+        {
+            writtenCodePage = WesternCodePage;
+            return true;
+        }
+        if (order == SlovenianSort && requestedCodePage == 1250)
+        {
+            writtenCodePage = 1250;
+            return true;
+        }
+        if (order == HebrewSort && requestedCodePage == 1255)
+        {
+            writtenCodePage = 1255;
+            return true;
+        }
         writtenCodePage = 0;
         return false;
     }
@@ -151,11 +186,16 @@ public sealed record NewDatabaseRequest(
             codePage = WesternCodePage;
             return true;
         }
-        if (order == CzechSort || order == PolishSort || order == HungarianSort) { codePage = 1250; return true; }
+        if (order == CzechSort || order == PolishSort || order == HungarianSort || order == SlovenianSort) { codePage = 1250; return true; }
         if (order == JapaneseSort) { codePage = 932; return true; }
+        if (order == ChineseSimplifiedSort) { codePage = 936; return true; }
+        if (order == KoreanSort) { codePage = 949; return true; }
+        if (order == ThaiSort) { codePage = 874; return true; }
         if (order == RussianSort) { codePage = 1251; return true; }
         if (order == GreekSort) { codePage = 1253; return true; }
         if (order == TurkishSort) { codePage = 1254; return true; }
+        if (order == HebrewSort) { codePage = 1255; return true; }
+        if (order == ArabicSort) { codePage = 1256; return true; }
         if (order == LithuanianSort || order == EstonianSort || order == LatvianSort) { codePage = 1257; return true; }
         if (order == InvalidLocaleSort) { codePage = 0; return true; }
         codePage = 0;
@@ -188,9 +228,16 @@ public sealed record NewDatabaseRequest(
                     || order == ItalianSort
                     || order == DanishSort
                     || order == IcelandicSort
-                    || order == DutchSort) && codePage == WesternCodePage)
-                || ((order == CzechSort || order == HungarianSort) && codePage == 1250)
-                || (order == LithuanianSort && codePage == 1257);
+                    || order == DutchSort
+                    || order == FinnishSort) && codePage == WesternCodePage)
+                || ((order == CzechSort || order == HungarianSort || order == SlovenianSort) && codePage == 1250)
+                || (order == HebrewSort && codePage == 1255)
+                || (order == ArabicSort && codePage == 1256)
+                || (order == ThaiSort && codePage == 874)
+                || (order == ChineseSimplifiedSort && codePage == 936)
+                || (order == KoreanSort && codePage == 949)
+                || (order == LithuanianSort && codePage == 1257)
+                || (order == InvalidLocaleSort && codePage == 0);
         }
         if (format == FileFormat.Ace2007)
         {

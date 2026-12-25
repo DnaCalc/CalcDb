@@ -223,8 +223,9 @@ public static class FieldEncoder
         {
             // Inline long values: 0..64 raw bytes for Memo (II-04 §7.1; R-FMT-2 "LV form selection" and r-q36:
             // inline form is decided on raw UTF-16 byte length BEFORE compression, and inline Memo compresses on <
-            // regardless of ExtendedFlags; evidence/r-q36-publication-bytes/feff-memo-lval-accdb-dao), 1..64 bytes
-            // for OLE (lv-inline-ole 1..64 vs 65..99; 0-byte OLE is not recorded).
+            // regardless of ExtendedFlags; evidence/r-q36-publication-bytes/feff-memo-lval-accdb-dao), and 0..64 bytes
+            // for OLE (1..64 in lv-inline-ole; 0-byte inline OLE header 00 00 00 80 00 00 00 00 00 00 00 00 recorded
+            // on ACCDB page 45 in evidence/r-q101-ready-gate/ado-appendchunk-and-binary-cursor-accdb ac0e9be10d.a1).
             byte[]? payload;
             int rawLength;
             if (column.TypeCode == NativeTypes.Memo && value.Kind == NativeKind.Text)
@@ -249,11 +250,6 @@ public static class FieldEncoder
             else
             {
                 failure = $"a {value.Kind} value for long-value column (native type {column.TypeCode})";
-                return false;
-            }
-            if (rawLength == 0 && column.TypeCode != NativeTypes.Memo)
-            {
-                failure = "an empty (0-byte) OLE long value is not recorded (R-FMT-2 LV form selection)";
                 return false;
             }
             if (rawLength <= LongValuePlan.InlinePayloadMax)

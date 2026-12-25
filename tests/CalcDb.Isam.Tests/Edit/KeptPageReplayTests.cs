@@ -2629,17 +2629,19 @@ public sealed class KeptPageReplayTests
             UpdateOutcome r = TryInsertLv(s, 1, memo: true, byteLength: 0);
             Assert.True(r.Succeeded, r.ToString());
         }
+        // 0-byte OLE on ACCDB is now recorded (evidence/r-q101-ready-gate/ado-appendchunk-and-binary-cursor-accdb
+        // ac0e9be10d.a1 page 45: 12-byte inline header 00 00 00 80 00 00 00 00 00 00 00 00 with null-bitmap bit set).
         using (var s = new Session(SeedGrowthOpen("lv-inline-ole")))
         {
             TableDefinition t = TableDefDecoder.Decode(TableDefSegmentView.Open(42, p => s.Cache.Pin(p).Pin is { } pin ? Session.Copy(pin) : null, D, 8, out _)!, 42, D, out _)!;
             var emptyOle = new NativeValue(NativeKind.LongBinary) { Bytes = [] };
-            Assert.False(FieldEncoder.TryEncodeVariable(emptyOle, t.Columns[1], D, out _, out string? encErr));
-            Assert.Contains("0-byte", encErr);
+            Assert.True(FieldEncoder.TryEncodeVariable(emptyOle, t.Columns[1], D, out byte[]? encodedOle, out string? encErr), encErr);
+            Assert.Equal(LongValuePlan.EncodeInline([]), encodedOle);
             using var semantics = MutationSemantics.Compile("V", t, null, new NoRules(), D.IndexDescriptor);
             var writer = new SameWidthWriter(new TableFootprints(s.Cache, D, t, s.File.PageCount));
             CompiledChange compiled = writer.CompileInsert(semantics, [new NativeValue(NativeKind.Long) { Integer = 1 }, emptyOle], null);
-            Assert.Null(compiled.Change);
-            Assert.Contains("0-byte", compiled.NotWritten);
+            Assert.NotNull(compiled.Change);
+            Assert.Null(compiled.NotWritten);
         }
 
         // 2. LV free-map drop bound (r-q22-lv-open): 178 leaves, 264 stays, 179..263 refuses by name.

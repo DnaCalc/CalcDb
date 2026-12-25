@@ -3202,15 +3202,18 @@ public sealed class SameWidthWriter(TableFootprints footprints)
             failure = $"a {value.Kind} value for the long-value column";
             return null;
         }
-        if (rawLength == 0 && c.TypeCode != NativeTypes.Memo)
-        {
-            failure = "an empty (0-byte) OLE long value is not recorded (R-FMT-2 LV form selection)";
-            return null;
-        }
         using (PagePin? page0 = Seen(seen).Pin(0).Pin)
         {
             if (page0 is not null && !DatabaseHeader.IsAccdb(page0.Bytes, _d))
             {
+                // 0-byte inline OLE (00 00 00 80 00 00 00 00 00 00 00 00) is recorded on ACCDB only
+                // (evidence/r-q101-ready-gate/ado-appendchunk-and-binary-cursor-accdb ac0e9be10d.a1 page 45);
+                // keep Jet 4 MDB refused honestly until probed.
+                if (rawLength == 0 && c.TypeCode != NativeTypes.Memo)
+                {
+                    failure = "an empty (0-byte) OLE long value in an MDB file is not recorded (R-FMT-2 LV form selection)";
+                    return null;
+                }
                 if (!isInlineCandidate && payload!.Length < rawLength)
                 {
                     failure = "writing a compressed single-page Memo long value in an MDB file is not recorded (R-FMT-2 LV form selection Open)";

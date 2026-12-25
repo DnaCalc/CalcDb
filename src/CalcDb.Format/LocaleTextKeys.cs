@@ -8,19 +8,25 @@ namespace CalcDb.Format;
 /// </summary>
 public static class LocaleTextKeys
 {
-    public const ushort SpanishId = 1034;     // 0x040A
-    public const ushort SpanishModernId = 3082; // 0x0C0A
-    public const ushort SwedishId = 1053;     // 0x041D
-    public const ushort GermanId = 1031;      // 0x0407
-    public const byte GermanPhonebookReserved = 1; // 0x00010407 (66567)
-    public const ushort CzechId = 1029;       // 0x0405
-    public const ushort DanishId = 1030;      // 0x0406
-    public const ushort GreekId = 1032;       // 0x0408
-    public const ushort JapaneseId = 1041;    // 0x0411
-    public const ushort RussianId = 1049;     // 0x0419
-    public const ushort TurkishId = 1055;     // 0x041F
-    public const ushort LithuanianId = 1063;  // 0x0427
-    public const ushort UkEnglishId = 2057;   // 0x0809
+    public const ushort ArabicId = 1025;            // 0x0401
+    public const ushort SpanishId = 1034;           // 0x040A
+    public const ushort SpanishModernId = 3082;     // 0x0C0A
+    public const ushort SwedishId = 1053;           // 0x041D
+    public const ushort GermanId = 1031;            // 0x0407
+    public const byte GermanPhonebookReserved = 1;  // 0x00010407 (66567)
+    public const ushort CzechId = 1029;             // 0x0405
+    public const ushort DanishId = 1030;            // 0x0406
+    public const ushort GreekId = 1032;             // 0x0408
+    public const ushort HebrewId = 1037;            // 0x040D
+    public const ushort JapaneseId = 1041;          // 0x0411
+    public const ushort KoreanId = 1042;            // 0x0412
+    public const ushort RussianId = 1049;           // 0x0419
+    public const ushort ThaiId = 1054;              // 0x041E
+    public const ushort TurkishId = 1055;           // 0x041F
+    public const ushort SlovenianId = 1060;         // 0x0424
+    public const ushort LithuanianId = 1063;        // 0x0427
+    public const ushort ChineseSimplifiedId = 2052; // 0x0804
+    public const ushort UkEnglishId = 2057;         // 0x0809
     public const ushort EstonianId = 1061;    // 0x0425
     public const ushort LatvianId = 1062;     // 0x0426
     public const ushort NorwegianId = 1044;   // 0x0414
@@ -42,7 +48,8 @@ public static class LocaleTextKeys
                 GermanId or FrenchId or SwedishId or CzechId or JapaneseId or SpanishId or SpanishModernId or
                 TurkishId or LithuanianId or HungarianId or RussianId or GreekId or DanishId or
                 NorwegianId or DutchId or UkEnglishId or EstonianId or LatvianId or FinnishId or
-                IcelandicId or ItalianId or PolishId or InvalidId)
+                IcelandicId or ItalianId or PolishId or SlovenianId or HebrewId or ArabicId or
+                ThaiId or ChineseSimplifiedId or KoreanId or InvalidId)
             || (order.Identifier == GermanId && order.Reserved == GermanPhonebookReserved));
 
     /// <summary>Upper bound on payload bytes (excluding field marker) for <paramref name="units"/> key units.</summary>
@@ -298,12 +305,58 @@ public static class LocaleTextKeys
             }
             return true;
         }
-        // r-q60 / r-q62 / r-q75 recorded single-token and ASCII locales keep strict refusal guards for unrecorded sequences.
+        if (id == KoreanId)
+        {
+            // evidence/r-q101-ready-gate/sort-remaining-locales-and-collations-accdb-mdb (6c8cade405.a1 after-ko-accdb p7/p45,
+            // after-ko-mdb p7/p22): Korean 0x0412 reorders Hangul before Latin (+0x72 shift on ASCII letters).
+            // Admit only the exact characters witnessed on page 7 (MSysObjects) and page 45/22 (IX_W):
+            // recorded ASCII letters (a,b,c,d,e,g,h,i,j,l,m,n,o,p,q,r,s,t,u,x,y), '_', and Hangul 가, 나, 다, 하.
+            foreach (char c in units)
+            {
+                if (!IsRecordedKoreanChar(c))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+        // r-q60 / r-q62 / r-q75 / r-q101 recorded single-token and ASCII locales keep strict refusal guards for unrecorded sequences.
         for (int i = 0; i < units.Length; i++)
         {
             char c = units[i];
             if (c >= 0x80)
             {
+                // evidence/r-q101-ready-gate/sort-remaining-locales-and-collations-accdb-mdb (6c8cade405.a1):
+                // Finnish 0x040B (after-fi-accdb, after-fi-mdb, after-cmp-fi),
+                // Slovenian 0x0424 (after-sl-accdb, after-sl-mdb, after-cmp-sl, after-cmp-sl-mdb),
+                // Hebrew 0x040D (after-he-accdb, after-he-mdb, after-cmp-he),
+                // Arabic 0x0401 (after-ar-accdb, after-ar-mdb),
+                // Thai 0x041E (after-th-accdb, after-th-mdb),
+                // Chinese Simplified 0x0804 (after-zh-accdb, after-zh-mdb).
+                if (id == FinnishId && c is 'å' or 'ä' or 'ö' or 'ü' or 'č' or 'š' or 'ž' or 'א' or 'ב' or 'ת')
+                {
+                    continue;
+                }
+                if (id == SlovenianId && c is 'č' or 'š' or 'ž' or 'å' or 'ä' or 'ö' or 'א' or 'ב' or 'ת')
+                {
+                    continue;
+                }
+                if (id == HebrewId && c is 'א' or 'ב' or 'ג' or 'ת' or 'å' or 'ä' or 'ö' or 'č' or 'š' or 'ž')
+                {
+                    continue;
+                }
+                if (id == ArabicId && c is 'ا' or 'ب' or 'ت' or 'ي')
+                {
+                    continue;
+                }
+                if (id == ThaiId && c is 'ก' or 'ข' or 'ค' or 'ฮ')
+                {
+                    continue;
+                }
+                if (id == ChineseSimplifiedId && c is '一' or '中' or '国' or '人')
+                {
+                    continue;
+                }
                 // r-q66-ready-gate/schema-accept-fr-and-lu-unique-accdb (216d483f43.a1 calls 80-81): 'æ' expands to 'ae' (4A 51).
                 if (id == LithuanianId && c is 'ą' or 'č' or 'š' or 'æ')
                 {
@@ -674,6 +727,79 @@ public static class LocaleTextKeys
             }
         }
 
+        else if (id == FinnishId)
+        {
+            // evidence/r-q101-ready-gate/sort-remaining-locales-and-collations-accdb-mdb (6c8cade405.a1 after-fi-accdb p45,
+            // after-fi-mdb p22, after-cmp-fi p44):
+            // w/W -> 71 (sec 03), ü -> 76 (sec 7B), å -> 79 05, ä -> 79 07, ö -> 79 08 (sec 02).
+            switch (c)
+            {
+                case 'w' or 'W': weight = new OverrideWeight(0x71, 0x00, 1, 0x03, 1); return true;
+                case 'ü': weight = new OverrideWeight(0x76, 0x00, 1, 0x7B, 1); return true;
+                case 'å': weight = new OverrideWeight(0x79, 0x05, 2, 0x02, 1); return true;
+                case 'ä': weight = new OverrideWeight(0x79, 0x07, 2, 0x02, 1); return true;
+                case 'ö': weight = new OverrideWeight(0x79, 0x08, 2, 0x02, 1); return true;
+            }
+        }
+        else if (id == SlovenianId)
+        {
+            // evidence/r-q101-ready-gate/sort-remaining-locales-and-collations-accdb-mdb (6c8cade405.a1 after-sl-accdb p45,
+            // after-sl-mdb p22, after-cmp-sl p44, after-cmp-sl-mdb p21):
+            // č -> 4E 0F, š -> 6C 07, ž -> 79 04 (all sec 02).
+            switch (c)
+            {
+                case 'č': weight = new OverrideWeight(0x4E, 0x0F, 2, 0x02, 1); return true;
+                case 'š': weight = new OverrideWeight(0x6C, 0x07, 2, 0x02, 1); return true;
+                case 'ž': weight = new OverrideWeight(0x79, 0x04, 2, 0x02, 1); return true;
+            }
+        }
+        else if (id == ChineseSimplifiedId)
+        {
+            // evidence/r-q101-ready-gate/sort-remaining-locales-and-collations-accdb-mdb (6c8cade405.a1 after-zh-accdb p45,
+            // after-zh-mdb p22): Pinyin order 国 (94 CA) < 人 (B4 C2) < 一 (C8 B5) < 中 (D1 D8).
+            switch (c)
+            {
+                case '国': weight = new OverrideWeight(0x94, 0xCA, 2, 0x02, 1); return true;
+                case '人': weight = new OverrideWeight(0xB4, 0xC2, 2, 0x02, 1); return true;
+                case '一': weight = new OverrideWeight(0xC8, 0xB5, 2, 0x02, 1); return true;
+                case '中': weight = new OverrideWeight(0xD1, 0xD8, 2, 0x02, 1); return true;
+            }
+        }
+        else if (id == KoreanId)
+        {
+            // evidence/r-q101-ready-gate/sort-remaining-locales-and-collations-accdb-mdb (6c8cade405.a1 after-ko-accdb p7/p45,
+            // after-ko-mdb p7/p22): Hangul sorts before Latin (가 4A 03 < 나 4E A8 < 다 51 04 < 하 74 71 < a BC);
+            // recorded Latin letters shift +0x72 above GeneralLegacy primary weights while '_' stays 2B 03.
+            switch (c)
+            {
+                case '가': weight = new OverrideWeight(0x4A, 0x03, 2, 0x02, 1); return true;
+                case '나': weight = new OverrideWeight(0x4E, 0xA8, 2, 0x02, 1); return true;
+                case '다': weight = new OverrideWeight(0x51, 0x04, 2, 0x02, 1); return true;
+                case '하': weight = new OverrideWeight(0x74, 0x71, 2, 0x02, 1); return true;
+                case 'a' or 'A': weight = new OverrideWeight(0xBC, 0x00, 1, 0x02, 1); return true;
+                case 'b' or 'B': weight = new OverrideWeight(0xBE, 0x00, 1, 0x02, 1); return true;
+                case 'c' or 'C': weight = new OverrideWeight(0xBF, 0x00, 1, 0x02, 1); return true;
+                case 'd' or 'D': weight = new OverrideWeight(0xC1, 0x00, 1, 0x02, 1); return true;
+                case 'e' or 'E': weight = new OverrideWeight(0xC3, 0x00, 1, 0x02, 1); return true;
+                case 'g' or 'G': weight = new OverrideWeight(0xC7, 0x00, 1, 0x02, 1); return true;
+                case 'h' or 'H': weight = new OverrideWeight(0xC9, 0x00, 1, 0x02, 1); return true;
+                case 'i' or 'I': weight = new OverrideWeight(0xCB, 0x00, 1, 0x02, 1); return true;
+                case 'j' or 'J': weight = new OverrideWeight(0xCD, 0x00, 1, 0x02, 1); return true;
+                case 'l' or 'L': weight = new OverrideWeight(0xD0, 0x00, 1, 0x02, 1); return true;
+                case 'm' or 'M': weight = new OverrideWeight(0xD2, 0x00, 1, 0x02, 1); return true;
+                case 'n' or 'N': weight = new OverrideWeight(0xD4, 0x00, 1, 0x02, 1); return true;
+                case 'o' or 'O': weight = new OverrideWeight(0xD6, 0x00, 1, 0x02, 1); return true;
+                case 'p' or 'P': weight = new OverrideWeight(0xD8, 0x00, 1, 0x02, 1); return true;
+                case 'q' or 'Q': weight = new OverrideWeight(0xDA, 0x00, 1, 0x02, 1); return true;
+                case 'r' or 'R': weight = new OverrideWeight(0xDB, 0x00, 1, 0x02, 1); return true;
+                case 's' or 'S': weight = new OverrideWeight(0xDD, 0x00, 1, 0x02, 1); return true;
+                case 't' or 'T': weight = new OverrideWeight(0xDF, 0x00, 1, 0x02, 1); return true;
+                case 'u' or 'U': weight = new OverrideWeight(0xE1, 0x00, 1, 0x02, 1); return true;
+                case 'x' or 'X': weight = new OverrideWeight(0xE7, 0x00, 1, 0x02, 1); return true;
+                case 'y' or 'Y': weight = new OverrideWeight(0xE8, 0x00, 1, 0x02, 1); return true;
+            }
+        }
+
         weight = default;
         return false;
     }
@@ -691,4 +817,12 @@ public static class LocaleTextKeys
             || (u1 == 'S' && u2 == 'Z')
             || (u1 == 'Z' && u2 == 'S');
     }
+
+    private static bool IsRecordedKoreanChar(char c) =>
+        c is '가' or '나' or '다' or '하' or '_'
+            or 'a' or 'A' or 'b' or 'B' or 'c' or 'C' or 'd' or 'D' or 'e' or 'E'
+            or 'g' or 'G' or 'h' or 'H' or 'i' or 'I' or 'j' or 'J' or 'l' or 'L'
+            or 'm' or 'M' or 'n' or 'N' or 'o' or 'O' or 'p' or 'P' or 'q' or 'Q'
+            or 'r' or 'R' or 's' or 'S' or 't' or 'T' or 'u' or 'U' or 'x' or 'X'
+            or 'y' or 'Y';
 }
