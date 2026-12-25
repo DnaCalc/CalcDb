@@ -906,7 +906,7 @@ public sealed class IndexEntryInsert(byte[] newEntry, FormatDescriptor d) : IPag
                 {
                     return true;
                 }
-                return TryFindEqualKeyInNextPeers(source, d, ownerTableDefPage, page, nextPeer, seekKey, out found, out matchedRow);
+                return TryFindEqualKeyInNextPeers(source, d, physical, ownerTableDefPage, page, nextPeer, seekKey, out found, out matchedRow);
             }
             uint nextChild;
             if (low < count)
@@ -930,6 +930,7 @@ public sealed class IndexEntryInsert(byte[] newEntry, FormatDescriptor d) : IPag
     private static bool TryFindEqualKeyInNextPeers(
         PageSource source,
         FormatDescriptor d,
+        PhysicalIndex physical,
         uint ownerTableDefPage,
         uint startLeaf,
         uint nextPeer,
@@ -941,12 +942,18 @@ public sealed class IndexEntryInsert(byte[] newEntry, FormatDescriptor d) : IPag
         matchedRow = default;
         IndexPageRules r = d.IndexPage;
         Span<int> ends = stackalloc int[StackBoundaryEntries];
-        var visited = new VisitedSet<uint>(stackalloc uint[16]);
+        var visited = new VisitedSet<uint>(stackalloc uint[16], 1_000_000);
         visited.Add(startLeaf);
         uint page = nextPeer;
         while (page != 0)
         {
             if (!visited.Add(page))
+            {
+                return false;
+            }
+            if (page != physical.RootPage
+                && physical.OwnedMap.Page != 0
+                && !UsageMaps.ContainsPage(source, d, physical.OwnedMap, page, out _, out _))
             {
                 return false;
             }
@@ -1087,6 +1094,21 @@ public sealed class IndexEntryInsert(byte[] newEntry, FormatDescriptor d) : IPag
             return area[..oldUsed].SequenceCompareTo(newEntry) < 0;
         }
         if (prefixLength + (oldUsed - prev) < trailer)
+        {
+            return false;
+        }
+        // Validate entry 0's boundary (first set bit in mask) so corrupt pages with prefixLength > ends[0] or ends[0] < trailer never take the fast path.
+        int firstEnd = 0;
+        for (int b = 0; b <= endByte; b++)
+        {
+            uint bv = mask[b];
+            if (bv != 0)
+            {
+                firstEnd = (b << 3) + BitOperations.TrailingZeroCount(bv);
+                break;
+            }
+        }
+        if (firstEnd < trailer || prefixLength > firstEnd)
         {
             return false;
         }
@@ -1545,6 +1567,11 @@ public sealed class TableDefCountsDelta(int rowCountDelta, uint? autoNumberFloor
                 failure = $"physical index {idx} counter at logical offset {w1Off} does not lie on the TableDef's first page";
                 return false;
             }
+            if (BinaryPrimitives.ReadUInt32LittleEndian(firstPage.Slice((int)w1Off, 4)) == uint.MaxValue)
+            {
+                failure = $"physical index {idx} UniqueEntryCount overflows uint";
+                return false;
+            }
         }
         for (int i = 0; i < decrementEntryCounts.Count; i++)
         {
@@ -1601,8 +1628,13 @@ public sealed class TableDefCountsDelta(int rowCountDelta, uint? autoNumberFloor
         {
             int idx = incrementUniqueEntryCounts[i];
             int w1Off = t.RealIndexRecordsOffset + (idx * t.RealIndexRecordBytes) + ix.UniqueEntryCount.Offset;
-            uint nextW1 = unchecked(BinaryPrimitives.ReadUInt32LittleEndian(firstPage.Slice(w1Off, 4)) + 1U);
-            BinaryPrimitives.WriteUInt32LittleEndian(firstPage.Slice(w1Off, 4), nextW1);
+            uint curW1 = BinaryPrimitives.ReadUInt32LittleEndian(firstPage.Slice(w1Off, 4));
+            if (curW1 == uint.MaxValue)
+            {
+                failure = $"physical index {idx} UniqueEntryCount overflows uint";
+                return false;
+            }
+            BinaryPrimitives.WriteUInt32LittleEndian(firstPage.Slice(w1Off, 4), curW1 + 1U);
         }
         return true;
     }
@@ -1652,6 +1684,13 @@ public sealed class TableDefCountsDelta(int rowCountDelta, uint? autoNumberFloor
             if (idx < 0 || w0Off < 0 || w1Off < 0 || w0Off + ix.EntryCount.Width > d.PageSize || w1Off + ix.UniqueEntryCount.Width > d.PageSize)
             {
                 failure = $"physical index {idx} counter at logical offset {w1Off} does not lie on the TableDef's first page";
+                return false;
+            }
+            if (ix.UniqueEntryCount.Width == 4
+                && ix.UniqueEntryCount.Order == ByteOrder.Little
+                && BinaryPrimitives.ReadUInt32LittleEndian(firstPage.Slice((int)w1Off, 4)) == uint.MaxValue)
+            {
+                failure = $"physical index {idx} UniqueEntryCount overflows uint";
                 return false;
             }
         }
@@ -4880,6 +4919,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                     return AllocateAndInitializeDataPage(rowBytes, overflowTarget, allocator, seen, edits, out failure);
                 }
                 if (type == 1
+                    && m.ReferencePointerBytes == 4
                     && decl.Length == m.ReferencePointersOffset + m.ReferencePointerBytes)
                 {
                     uint bitmapPage = BinaryPrimitives.ReadUInt32LittleEndian(decl.Slice(m.ReferencePointersOffset, 4));
@@ -4900,6 +4940,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                     byte[] bitmapCopy = ArrayPool<byte>.Shared.Rent(_d.PageSize);
                     try
                     {
+                        int bmpLen;
                         using (PinLeaseResult bmpPin = source.PinLease(bitmapPage))
                         {
                             if (!bmpPin.Succeeded)
@@ -4907,16 +4948,18 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                                 failure = $"FreeMap cannot be read: bitmap page {bitmapPage} could not be pinned";
                                 return null;
                             }
-                            if (bmpPin.Bytes.Length < _d.Map.BitmapPageBodyOffset
+                            bmpLen = bmpPin.Bytes.Length;
+                            if (bmpLen < _d.Map.BitmapPageBodyOffset
+                                || bmpLen > _d.PageSize
                                 || bmpPin.Bytes[_d.DataPage.Kind.Offset] != 0x05
                                 || bmpPin.Bytes[_d.DataPage.Kind.Offset + 1] != 0x01)
                             {
                                 failure = $"FreeMap cannot be read: bitmap page {bitmapPage} does not carry a valid 0x05/0x01 usage-map bitmap header";
                                 return null;
                             }
-                            bmpPin.Bytes.CopyTo(bitmapCopy.AsSpan(0, _d.PageSize));
+                            bmpPin.Bytes.CopyTo(bitmapCopy.AsSpan(0, bmpLen));
                         }
-                        ReadOnlySpan<byte> body = bitmapCopy.AsSpan(_d.Map.BitmapPageBodyOffset, _d.PageSize - _d.Map.BitmapPageBodyOffset);
+                        ReadOnlySpan<byte> body = bitmapCopy.AsSpan(_d.Map.BitmapPageBodyOffset, bmpLen - _d.Map.BitmapPageBodyOffset);
                         if (TryPlaceFromBitmapSpan(body, 0, extent, rowBytes, overflowTarget, seen, edits, out RowLocator? placedRef, out bool refFailed, out string? refFail))
                         {
                             return placedRef;

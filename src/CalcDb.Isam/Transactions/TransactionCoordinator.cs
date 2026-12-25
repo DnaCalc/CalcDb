@@ -4432,7 +4432,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                         }
                         if (needCounterEdit)
                         {
-                            EditResult p0Edit = p.Overlay.Edit(0, new CommitCounterDelta(d, exclusive, secondary));
+                            EditResult p0Edit = p.Edit(0, new CommitCounterDelta(d, exclusive, secondary));
                             if (!p0Edit.Succeeded)
                             {
                                 AbandonPreparedPlans(preparedPlans, p0Edit.Detail ?? "page 0 commit counter edit failed");

@@ -24,9 +24,10 @@ namespace CalcDb.Sql.Tests;
 ///   <item><c>evidence/r-q105-ready-gate/sql-composite-index-seek-range-and-roworder-accdb-mdb</c> (<c>0e3ee585a8.a1</c>):
 ///     all 20 queries across <see cref="ResultKind.Dynaset"/>, <see cref="ResultKind.Snapshot"/>, and
 ///     <see cref="ResultKind.ForwardOnly"/> on both ACCDB &amp; Jet 4 MDB verifying exact rows and exact ACE 16 row order.</item>
-///   <item>40,000-row scaling proof for both single-column <c>LONG</c> PK and composite <c>(LONG, DATETIME)</c> PK
-///     proving <c>O(log N)</c> page loads (<see cref="PageCache.Counters"/> delta &lt;= 20), plus <c>Text</c>/<c>DESC</c>,
-///     bound parameters, all 9 indexed types, edge guards, and in-transaction <c>BeginTrans</c> uncommitted visibility.</item>
+///   <item>20,000-row scaling proof for both single-column <c>LONG</c> PK and composite <c>(LONG, DATETIME)</c> PK
+///     proving <c>O(log N)</c> page loads (<see cref="PageCache.Counters"/> delta &lt;= 20 vs &gt; 100 full-scan pages),
+///     plus <c>Text</c>/<c>DESC</c>, bound parameters, all 9 indexed types, edge guards, and in-transaction
+///     <c>BeginTrans</c> uncommitted visibility.</item>
 /// </list>
 /// </summary>
 public sealed unsafe class Wave193R105DateTimeDdlAndCompositeIndexSeekTests

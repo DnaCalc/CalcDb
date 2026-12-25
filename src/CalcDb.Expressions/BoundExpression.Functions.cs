@@ -2075,7 +2075,10 @@ public sealed unsafe partial class BoundExpression
                 && remainingVarChars == 0
                 && !findHasVarChars
                 && !checkWidthFold
-                && (textOrder is null || textOrder is not DatabaseCollation dbCol || dbCol.Sort is not null)
+                && (textOrder is null
+                    || textOrder is PortableTextCollation
+                    || (textOrder is DatabaseCollation dbCol && dbCol.Sort is not null)
+                    || textOrder.Identity.StartsWith("win-text/", StringComparison.Ordinal))
                 && tail.Length + outputDelta > 65535)
             {
                 break;

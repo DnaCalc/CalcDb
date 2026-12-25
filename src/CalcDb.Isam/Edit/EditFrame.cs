@@ -5152,11 +5152,23 @@ public sealed class EditFrame : IDisposable
 /// next: a multi-row UPDATE or INSERT ... SELECT, or a level's second Update, checks each row against the ones before
 /// it. (No record has two rows of one statement or level colliding with each other; the records' 3022s meet stored rows.)
 /// </summary>
-public sealed class StoredUniqueProbe(PageCache cache, FormatDescriptor d, TableDefinition table, ulong pageCount) : IUniqueProbe
+public sealed class StoredUniqueProbe : IUniqueProbe
 {
     private const int StackSeekKeyBytes = 512;
 
-    private readonly Dictionary<string, CachedIndexPlan?> _plans = new(StringComparer.OrdinalIgnoreCase);
+    private readonly PageCache _cache;
+    private readonly FormatDescriptor _d;
+    private readonly TableDefinition _table;
+    private readonly Dictionary<string, CachedIndexPlan> _plans;
+
+    public StoredUniqueProbe(PageCache cache, FormatDescriptor d, TableDefinition table, ulong pageCount)
+    {
+        _ = pageCount;
+        _cache = cache;
+        _d = d;
+        _table = table;
+        _plans = BuildPlans(table);
+    }
 
     private sealed class CachedIndexPlan(
         PhysicalIndex physical,
@@ -5170,48 +5182,49 @@ public sealed class StoredUniqueProbe(PageCache cache, FormatDescriptor d, Table
         public KeyCodecRefusal[] Refusals { get; } = refusals;
     }
 
-    private CachedIndexPlan? PlanFor(string indexName)
+    private static Dictionary<string, CachedIndexPlan> BuildPlans(TableDefinition table)
     {
-        if (_plans.TryGetValue(indexName, out CachedIndexPlan? cached))
+        var plans = new Dictionary<string, CachedIndexPlan>(table.LogicalIndexes.Count, StringComparer.OrdinalIgnoreCase);
+        for (int li = 0; li < table.LogicalIndexes.Count; li++)
         {
-            return cached;
-        }
-        LogicalIndex? logical = table.FindIndex(indexName);
-        if (logical is null || table.PhysicalOf(logical) is not { } physical)
-        {
-            _plans[indexName] = null;
-            return null;
-        }
-        var keyColumns = new ColumnDescriptor?[physical.Columns.Count];
-        var codecs = new FieldKeyCodec?[physical.Columns.Count];
-        var refusals = new KeyCodecRefusal[physical.Columns.Count];
-        for (int i = 0; i < physical.Columns.Count; i++)
-        {
-            int physCol = physical.Columns[i].PhysicalNumber;
-            ColumnDescriptor? col = null;
-            for (int c = 0; c < table.Columns.Count; c++)
+            LogicalIndex logical = table.LogicalIndexes[li];
+            if (string.IsNullOrEmpty(logical.Name)
+                || plans.ContainsKey(logical.Name)
+                || table.PhysicalOf(logical) is not { } physical)
             {
-                if (table.Columns[c].PhysicalNumber == physCol)
-                {
-                    col = table.Columns[c];
-                    break;
-                }
+                continue;
             }
-            keyColumns[i] = col;
-            KeyCodecRefusal refusal = KeyCodecRefusal.TypeNotEncoded;
-            codecs[i] = col is not null ? IndexKeys.CodecFor(col, out refusal, physical.Columns[i].Ascending) : null;
-            refusals[i] = refusal;
+            var keyColumns = new ColumnDescriptor?[physical.Columns.Count];
+            var codecs = new FieldKeyCodec?[physical.Columns.Count];
+            var refusals = new KeyCodecRefusal[physical.Columns.Count];
+            for (int i = 0; i < physical.Columns.Count; i++)
+            {
+                int physCol = physical.Columns[i].PhysicalNumber;
+                ColumnDescriptor? col = null;
+                for (int c = 0; c < table.Columns.Count; c++)
+                {
+                    if (table.Columns[c].PhysicalNumber == physCol)
+                    {
+                        col = table.Columns[c];
+                        break;
+                    }
+                }
+                keyColumns[i] = col;
+                KeyCodecRefusal refusal = KeyCodecRefusal.TypeNotEncoded;
+                codecs[i] = col is not null ? IndexKeys.CodecFor(col, out refusal, physical.Columns[i].Ascending) : null;
+                refusals[i] = refusal;
+            }
+            plans[logical.Name] = new CachedIndexPlan(physical, keyColumns, codecs, refusals);
         }
-        var plan = new CachedIndexPlan(physical, keyColumns, codecs, refusals);
-        _plans[indexName] = plan;
-        return plan;
+        return plans;
     }
 
     public UniqueAnswer Probe(IndexCheck index, ReadOnlySpan<NativeValue> key, RowId? self, TransactionCoordinator workspace)
     {
-        _ = pageCount;
-        CachedIndexPlan? plan = PlanFor(index.Logical.Name);
-        if (plan is null || key.Length > plan.Physical.Columns.Count)
+        string indexName = index.Logical.Name;
+        if (string.IsNullOrEmpty(indexName)
+            || !_plans.TryGetValue(indexName, out CachedIndexPlan? plan)
+            || key.Length > plan.Physical.Columns.Count)
         {
             return UniqueAnswer.NotModelled;
         }
@@ -5299,9 +5312,9 @@ public sealed class StoredUniqueProbe(PageCache cache, FormatDescriptor d, Table
                 }
                 length = IndexKeys.FinishComposite(buffer, length);
                 ReadOnlySpan<byte> q = buffer[..length];
-                PrivateOverlay? overlay = workspace.OverlayOf(cache);
-                var source = new PageSource(cache, overlay);
-                if (!IndexEntryInsert.TryFindEqualKey(source, d, plan.Physical, table.FirstPage, q, out bool found, out RowId matchedRow))
+                PrivateOverlay? overlay = workspace.OverlayOf(_cache);
+                var source = new PageSource(_cache, overlay);
+                if (!IndexEntryInsert.TryFindEqualKey(source, _d, plan.Physical, _table.FirstPage, q, out bool found, out RowId matchedRow))
                 {
                     return UniqueAnswer.NotModelled;
                 }
