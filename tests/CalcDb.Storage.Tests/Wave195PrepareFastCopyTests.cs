@@ -99,49 +99,70 @@ public sealed class Wave195PrepareFastCopyTests(ITestOutputHelper output)
             Conservation.Settled(cache);
         }
 
-        // 3a. Tight spill-backed cache (FrameCount == 1): WholePage + 120 in-place deltas, spilled before Publish,
-        // exercising the dynamic-slot Prepare path with zero spare RAM frames.
+        // 3a. Tight spill-backed cache (FrameCount == 1): two WholePage pages + 120 in-place deltas each, spilled
+        // before Publish, so SelectAndReserve sets SpillBacked == true and Prepare runs the dynamic-slot path with
+        // zero spare RAM frames.
         {
             var spill = new PositionedSpillStore(new MemoryFile(), PageSize);
             var file = new ControlledFile(PageSize);
             var cache = new PageCache(file, file.Incarnation, PageSize, frameCount: 1, spill: spill);
-            byte[] seed = file.Page(5).ToArray();
-            byte[] expected = seed.ToArray();
-            var whole = new CountingWholePage(seed);
+            byte[] seed5 = file.Page(5).ToArray();
+            byte[] seed6 = file.Page(6).ToArray();
+            byte[] expected5 = seed5.ToArray();
+            byte[] expected6 = seed6.ToArray();
+            var whole5 = new CountingWholePage(seed5);
+            var whole6 = new CountingWholePage(seed6);
             List<CountingBytePatch> patches = [];
 
             using PrivateOverlay overlay = cache.CreateOverlay(LockerA);
-            Assert.True(overlay.Edit(5, whole).Succeeded);
+            Assert.True(overlay.Edit(5, whole5).Succeeded);
             for (int i = 0; i < 120; i++)
             {
                 int offset = (i * 29) % (PageSize - 2);
                 byte[] bytes = [(byte)(i + 1), (byte)(i ^ 0x3C)];
                 var patch = new CountingBytePatch(offset, bytes);
                 Assert.True(overlay.Edit(5, patch).Succeeded);
-                bytes.CopyTo(expected, offset);
+                bytes.CopyTo(expected5, offset);
+                patches.Add(patch);
+            }
+            Assert.True(overlay.Edit(6, whole6).Succeeded);
+            for (int i = 0; i < 120; i++)
+            {
+                int offset = (i * 31) % (PageSize - 2);
+                byte[] bytes = [(byte)(i + 7), (byte)(i ^ 0x5A)];
+                var patch = new CountingBytePatch(offset, bytes);
+                Assert.True(overlay.Edit(6, patch).Succeeded);
+                bytes.CopyTo(expected6, offset);
                 patches.Add(patch);
             }
 
-            // Force overlayPage.Current out of the single RAM frame into spill before Publish.
-            ImageId currentRev = overlay.PrivateImage(5)!.Value;
+            // Force both overlayPage.Current images out of the single RAM frame into spill before Publish.
+            ImageId rev5 = overlay.PrivateImage(5)!.Value;
+            ImageId rev6 = overlay.PrivateImage(6)!.Value;
             using (PagePin other = cache.Pin(9).Pin!)
             {
-                Assert.False(cache.IsResident(currentRev));
-                Assert.True(cache.IsSpilled(currentRev));
+                Assert.False(cache.IsResident(rev5));
+                Assert.True(cache.IsSpilled(rev5));
+                Assert.False(cache.IsResident(rev6));
+                Assert.True(cache.IsSpilled(rev6));
             }
 
-            PublicationOutcome outcome = cache.Publish(overlay, file);
+            using PublicationAttempt attempt = cache.BeginPublication(overlay).Attempt!;
+            PublicationOutcome outcome = attempt.Run(file);
             Assert.True(outcome.Succeeded, outcome.Failure);
-            Assert.Equal(expected, file.Page(5).ToArray());
-            Assert.Equal(1, whole.ApplyCount);
+            Assert.True(attempt.SpillBacked);
+            Assert.Equal(expected5, file.Page(5).ToArray());
+            Assert.Equal(expected6, file.Page(6).ToArray());
+            Assert.Equal(1, whole5.ApplyCount);
+            Assert.Equal(1, whole6.ApplyCount);
             Assert.All(patches, d => Assert.Equal(1, d.ApplyCount));
-            Assert.True(cache.Counters.SpillLoads >= 1);
+            Assert.True(cache.Counters.SpillLoads >= 2);
             overlay.Dispose();
             Conservation.Settled(cache, spill);
         }
 
         // 3a-ii. Spill-backed dynamic-slot path with NeedsBase == true (3 edited pages on a 2-frame cache so
-        // SelectAndReserve selects spillBacked == true and Prepare uses spilledBaseCopy + dynamicSlot).
+        // SelectAndReserve selects SpillBacked == true and Prepare uses spilledBaseCopy + dynamicSlot).
         {
             var spill = new PositionedSpillStore(new MemoryFile(), PageSize);
             var file = new ControlledFile(PageSize);
@@ -168,8 +189,10 @@ public sealed class Wave195PrepareFastCopyTests(ITestOutputHelper output)
                 }
             }
 
-            PublicationOutcome outcome = cache.Publish(overlay, file);
+            using PublicationAttempt attempt = cache.BeginPublication(overlay).Attempt!;
+            PublicationOutcome outcome = attempt.Run(file);
             Assert.True(outcome.Succeeded, outcome.Failure);
+            Assert.True(attempt.SpillBacked);
             foreach ((ulong pg, byte[] expected) in expectedByPage)
             {
                 Assert.Equal(expected, file.Page(pg).ToArray());
@@ -209,8 +232,10 @@ public sealed class Wave195PrepareFastCopyTests(ITestOutputHelper output)
 
             // BeginPublication pins page 6's Old image (slot 0); SelectAndReserve reserves FinalSlot (slot 1).
             // Prepare must load spilled currentRev directly into FinalSlot without reserving a 3rd frame.
-            PublicationOutcome outcome = cache.Publish(overlay, file);
+            using PublicationAttempt attempt = cache.BeginPublication(overlay).Attempt!;
+            PublicationOutcome outcome = attempt.Run(file);
             Assert.True(outcome.Succeeded, outcome.Failure);
+            Assert.False(attempt.SpillBacked);
             Assert.Equal(expected, file.Page(6).ToArray());
             Assert.All(patches, d => Assert.Equal(1, d.ApplyCount));
             Assert.Equal(1, cache.Counters.SpillLoads);
