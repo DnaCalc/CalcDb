@@ -449,16 +449,23 @@ public sealed unsafe class Wave189R102ComPwdReadOnlyInUseDraftParamsTests : ComM
         AssertNotModelled(Put(attachedNewFld, "Size", 40), "NotModelled.DraftFieldSizePut");
         AssertNotModelled(Put(attachedNewFld, "Type", (short)12), "NotModelled.DraftFieldType");
 
-        // Verify draft Long Field.Required=True is accepted on put (COM layer) while TableDefs.Append still surfaces
-        // CalcDb.Catalog SchemaWriter's honest refusal until lower-layer Long Required persistence is added.
+        // Verify draft Long Field.Required=True: ACCDB now persists Required=True via SchemaWriter (r-q102 6ca1ce97e1.a1 calls 192-201),
+        // while Jet 4 MDB still refuses honestly as unrecorded.
         DispatchObject tdReqLong = Recover<DispatchObject>(Ok(Method(d, "CreateTableDef", "DraftReqLong")));
         DispatchObject fReqLong = Recover<DispatchObject>(Ok(Method(tdReqLong, "CreateField", "N2", 4)));
         Ok(Put(fReqLong, "Required", true));
         Assert.True(BoolValue(Ok(Get(fReqLong, "Required"))));
         Ok(Method(Recover<DispatchObject>(Ok(Get(tdReqLong, "Fields"))), "Append", fReqLong));
-        Failure reqLongFail = Fail(Method(tds, "Append", tdReqLong));
-        Assert.Equal(FailureKind.NotImplemented, reqLongFail.Kind);
-        Assert.Contains("Required=True", reqLongFail.Description, StringComparison.Ordinal);
+        if (!isMdb)
+        {
+            Ok(Method(tds, "Append", tdReqLong));
+        }
+        else
+        {
+            Failure reqLongFail = Fail(Method(tds, "Append", tdReqLong));
+            Assert.Equal(FailureKind.NotImplemented, reqLongFail.Kind);
+            Assert.Contains("Required=True", reqLongFail.Description, StringComparison.Ordinal);
+        }
 
         // Post-TableDefs.Append: Size and Type fail 3219 while DefaultValue succeeds and persists.
         AssertDaoError(Put(f1, "Size", 80), 3219, "DAO.Field", DaoErrors.InvalidOperation);
@@ -575,21 +582,22 @@ public sealed unsafe class Wave189R102ComPwdReadOnlyInUseDraftParamsTests : ComM
         Assert.True(BoolValue(Ok(Get(rp5, "EOF"))));
         Ok(Method(rp5, "Close"));
 
-        // Q_ParamQ, Q_ParamMixed, Q_ParamDeclQ: CreateQueryDef persists SQL cleanly; binding multiple/mixed '?' remains refused by CalcDb.Sql (NotModelled.ParameterMarker).
+        // Q_ParamQ, Q_ParamMixed, Q_ParamDeclQ: CreateQueryDef persists SQL cleanly; binding distinct positional '?'
+        // markers now returns exact ACE 3061 unbound counts (r-q102 3ecc609562.a1 calls 181-260).
         DispatchObject qp1 = Recover<DispatchObject>(Ok(Method(db, "CreateQueryDef", "Q_ParamQ",
             "SELECT ID, Cat, Amt FROM PData WHERE Cat = ? AND Amt >= ? ORDER BY ID")));
         Assert.Equal("SELECT ID, Cat, Amt\r\nFROM PData\r\nWHERE Cat = ? AND Amt >= ?\r\nORDER BY ID;\r\n", TextValue(Ok(Get(qp1, "SQL"))));
-        AssertNotModelled(Method(qp1, "OpenRecordset", DbOpenSnapshot), "NotModelled.ParameterMarker");
+        AssertDaoError(Method(qp1, "OpenRecordset", DbOpenSnapshot), 3061, "DAO.Database", "Too few parameters. Expected 2.");
 
         DispatchObject qp3 = Recover<DispatchObject>(Ok(Method(db, "CreateQueryDef", "Q_ParamMixed",
             "SELECT ID, Cat, Amt FROM PData WHERE Cat = ? AND Amt >= [p2] ORDER BY ID")));
         Assert.Equal("SELECT ID, Cat, Amt\r\nFROM PData\r\nWHERE Cat = ? AND Amt >= [p2]\r\nORDER BY ID;\r\n", TextValue(Ok(Get(qp3, "SQL"))));
-        AssertNotModelled(Method(qp3, "OpenRecordset", DbOpenSnapshot), "NotModelled.ParameterMarker");
+        AssertDaoError(Method(qp3, "OpenRecordset", DbOpenSnapshot), 3061, "DAO.Database", "Too few parameters. Expected 2.");
 
         DispatchObject qp4 = Recover<DispatchObject>(Ok(Method(db, "CreateQueryDef", "Q_ParamDeclQ",
             "PARAMETERS [p1] TEXT(10), [p2] LONG; SELECT ID, Cat, Amt FROM PData WHERE Cat = ? AND Amt >= ? ORDER BY ID")));
         Assert.Equal("PARAMETERS [p1] Text ( 10 ), [p2] Long;\r\nSELECT ID, Cat, Amt\r\nFROM PData\r\nWHERE Cat = ? AND Amt >= ?\r\nORDER BY ID;\r\n", TextValue(Ok(Get(qp4, "SQL"))));
-        AssertNotModelled(Method(qp4, "OpenRecordset", DbOpenSnapshot), "NotModelled.ParameterMarker");
+        AssertDaoError(Method(qp4, "OpenRecordset", DbOpenSnapshot), 3061, "DAO.Database", "Too few parameters. Expected 4.");
 
         Ok(Method(db, "Close"));
 
