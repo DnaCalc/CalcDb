@@ -177,7 +177,7 @@ internal sealed class CatalogRelationshipProbe(
                 continue;
             }
             bool isSelfRef = CatalogRelationshipContext.NamesEqual(r.Table, r.ForeignTable);
-            if (isEdit && isSelfRef)
+            if (isEdit && isSelfRef && (!workspace.InStatement || r.Attributes != 0 || r.Columns.Count != 1))
             {
                 openDetail ??= $"UPDATE on self-referencing table '{tableName}' (relationship '{r.Name}') is not recorded";
                 continue;
@@ -194,6 +194,13 @@ internal sealed class CatalogRelationshipProbe(
             if (!IsSupportedRelationKeyColumns(fkCols!, out ColumnDescriptor? unsupportedFk))
             {
                 openDetail ??= $"relationship '{r.Name}' foreign-key column '{tableName}.{unsupportedFk!.Name}' (type {unsupportedFk.TypeCode}) is not recorded";
+                continue;
+            }
+            // evidence/r-q104-ready-gate/ddl-unique-fk-and-alter-constraints-accdb-mdb (6ff0510799.a1 call 118):
+            // UPDATE Emp1 SET MgrId = 2 WHERE ID = 1 updates a single-column LONG self-ref FK column in SQL.
+            if (isEdit && isSelfRef && !(workspace.InStatement && fkCols!.Length == 1 && fkCols[0].TypeCode == NativeTypes.Long && r.Attributes == 0))
+            {
+                openDetail ??= $"UPDATE on self-referencing table '{tableName}' (relationship '{r.Name}') is not recorded";
                 continue;
             }
             bool isTextFk = IsTextRelation(fkCols!);
@@ -257,9 +264,9 @@ internal sealed class CatalogRelationshipProbe(
             }
             TableDefinition parentTable = parentCtx.Semantics.Table;
             string[] refColNames = [.. r.Columns.Select(c => c.Referenced)];
-            if (!TryFindIndex(parentTable, refColNames, preferredName: null, requirePrimaryKey: true, out LogicalIndex? parentIndex, out ColumnDescriptor[]? parentIndexCols))
+            if (!TryFindIndex(parentTable, refColNames, preferredName: null, requirePrimaryKey: true, allowUniqueFallback: true, out LogicalIndex? parentIndex, out ColumnDescriptor[]? parentIndexCols))
             {
-                openDetail ??= $"parent table '{r.Table}' has no matching primary-key index in relationship column order for '{r.Name}' (non-PK unique targets and permuted compound orders are not recorded)";
+                openDetail ??= $"parent table '{r.Table}' has no matching primary-key or unique index in relationship column order for '{r.Name}' (permuted compound orders are not recorded)";
                 continue;
             }
             if (!IsSupportedRelationKeyColumns(parentIndexCols!, out ColumnDescriptor? unsupportedRef))
@@ -287,6 +294,12 @@ internal sealed class CatalogRelationshipProbe(
                 }
                 if (matchesSelf)
                 {
+                    // evidence/r-q104-ready-gate/ddl-unique-fk-and-alter-constraints-accdb-mdb (6ff0510799.a1 call 117):
+                    // INSERT INTO Emp1 VALUES (5, 5, 'Self') satisfies its own single-column LONG self-ref FK in SQL.
+                    if (!isEdit && workspace.InStatement && fkCols!.Length == 1 && fkCols[0].TypeCode == NativeTypes.Long && r.Attributes == 0)
+                    {
+                        continue;
+                    }
                     openDetail ??= $"self-referencing row referencing itself on relationship '{r.Name}' is not recorded";
                     continue;
                 }
@@ -325,7 +338,7 @@ internal sealed class CatalogRelationshipProbe(
                     continue;
                 }
                 bool isSelfRef = CatalogRelationshipContext.NamesEqual(r.Table, r.ForeignTable);
-                if (isSelfRef)
+                if (isSelfRef && (!workspace.InStatement || r.Attributes != 0 || r.Columns.Count != 1))
                 {
                     openDetail ??= $"UPDATE on self-referencing table '{tableName}' (relationship '{r.Name}') is not recorded";
                     continue;
@@ -337,6 +350,11 @@ internal sealed class CatalogRelationshipProbe(
                 }
                 if (!AnyChanged(refCols!, candidate, originals))
                 {
+                    continue;
+                }
+                if (isSelfRef)
+                {
+                    openDetail ??= $"UPDATE on self-referencing table '{tableName}' referenced key (relationship '{r.Name}') is not recorded";
                     continue;
                 }
                 if (!IsSupportedRelationKeyColumns(refCols!, out ColumnDescriptor? unsupportedRef))
@@ -351,9 +369,9 @@ internal sealed class CatalogRelationshipProbe(
                     continue;
                 }
                 string[] refColNames = [.. r.Columns.Select(c => c.Referenced)];
-                if (!TryFindIndex(table, refColNames, preferredName: null, requirePrimaryKey: true, out LogicalIndex? parentPkIndex, out ColumnDescriptor[]? parentPkCols))
+                if (!TryFindIndex(table, refColNames, preferredName: null, requirePrimaryKey: true, allowUniqueFallback: false, out LogicalIndex? parentPkIndex, out ColumnDescriptor[]? parentPkCols))
                 {
-                    openDetail ??= $"parent table '{tableName}' has no matching primary-key index in relationship column order for '{r.Name}' (non-PK unique targets and permuted compound orders are not recorded)";
+                    openDetail ??= $"parent table '{tableName}' has no matching primary-key index in relationship column order for '{r.Name}' (non-PK unique parent key UPDATE and permuted compound orders are not recorded)";
                     continue;
                 }
 
@@ -401,7 +419,7 @@ internal sealed class CatalogRelationshipProbe(
                 }
                 TableDefinition childTable = childCtx.Semantics.Table;
                 string[] fkColNames = [.. r.Columns.Select(c => c.Foreign)];
-                if (!TryFindIndex(childTable, fkColNames, preferredName: r.Name, requirePrimaryKey: false, out LogicalIndex? childIndex, out ColumnDescriptor[]? childIndexCols))
+                if (!TryFindIndex(childTable, fkColNames, preferredName: r.Name, requirePrimaryKey: false, allowUniqueFallback: false, out LogicalIndex? childIndex, out ColumnDescriptor[]? childIndexCols))
                 {
                     openDetail ??= $"child table '{r.ForeignTable}' has no matching index in relationship column order for '{r.Name}'";
                     continue;
@@ -498,9 +516,9 @@ internal sealed class CatalogRelationshipProbe(
                 continue;
             }
             string[] refColNames = [.. r.Columns.Select(c => c.Referenced)];
-            if (!TryFindIndex(table, refColNames, preferredName: null, requirePrimaryKey: true, out _, out _))
+            if (!TryFindIndex(table, refColNames, preferredName: null, requirePrimaryKey: true, allowUniqueFallback: true, out _, out _))
             {
-                openDetail ??= $"parent table '{tableName}' has no matching primary-key index in relationship column order for '{r.Name}' (non-PK unique targets and permuted compound orders are not recorded)";
+                openDetail ??= $"parent table '{tableName}' has no matching primary-key or unique index in relationship column order for '{r.Name}' (permuted compound orders are not recorded)";
                 continue;
             }
 
@@ -531,7 +549,7 @@ internal sealed class CatalogRelationshipProbe(
             }
             TableDefinition childTable = childCtx.Semantics.Table;
             string[] fkColNames = [.. r.Columns.Select(c => c.Foreign)];
-            if (!TryFindIndex(childTable, fkColNames, preferredName: r.Name, requirePrimaryKey: false, out LogicalIndex? childIndex, out ColumnDescriptor[]? childIndexCols))
+            if (!TryFindIndex(childTable, fkColNames, preferredName: r.Name, requirePrimaryKey: false, allowUniqueFallback: false, out LogicalIndex? childIndex, out ColumnDescriptor[]? childIndexCols))
             {
                 openDetail ??= $"child table '{r.ForeignTable}' has no matching index in relationship column order for '{r.Name}'";
                 continue;
@@ -605,9 +623,11 @@ internal sealed class CatalogRelationshipProbe(
             openDetail = $"update cascade on '{r.Name}' inside an explicit transaction (depth {workspace.Depth}) is not recorded";
             return false;
         }
-        if (r.Columns.Count != 1)
+        // evidence/r-q104-ready-gate/ddl-unique-fk-and-alter-constraints-accdb-mdb (6ff0510799.a1 calls 103, 206):
+        // 2-column LONG composite-key UPDATE CASCADE on ACCDB and Jet 4 MDB (Parent2 -> ChildCasc).
+        if (r.Columns.Count is < 1 or > 2)
         {
-            openDetail = $"compound-key update cascade on '{r.Name}' is not recorded";
+            openDetail = $"compound-key ({r.Columns.Count}-column) update cascade on '{r.Name}' is not recorded";
             return false;
         }
         if (context.HasEnforcedParentRelationships(childName))
@@ -615,49 +635,59 @@ internal sealed class CatalogRelationshipProbe(
             openDetail = $"multi-level update cascade through child table '{childName}' on '{r.Name}' is not recorded";
             return false;
         }
-        ColumnDescriptor? fkCol = childTable.Columns.FirstOrDefault(c => CatalogRelationshipContext.NamesEqual(c.Name, r.Columns[0].Foreign));
-        if (fkCol is null)
+        var fkCols = new ColumnDescriptor[r.Columns.Count];
+        for (int k = 0; k < r.Columns.Count; k++)
         {
-            openDetail = $"child column '{r.Columns[0].Foreign}' not found on '{childName}'";
-            return false;
-        }
-        if (fkCol.IsAutoNumber)
-        {
-            openDetail = $"update cascade into AutoNumber column '{childName}.{fkCol.Name}' is not recorded";
-            return false;
-        }
-        bool supportedCascadeKey = (fkCol.TypeCode == NativeTypes.Long && newValues[0].Kind == NativeKind.Long)
-            // evidence/r-q81-ready-gate/alter-table-add-fk-text-column-accdb (032a4b69bb.a1 call 58):
-            // UPDATE Currencies SET CcyCode = 'EUX' WHERE CcyCode = 'EUR' cascades TEXT(3) parent key to FxTrades.
-            || (fkCol.TypeCode == NativeTypes.Text && newValues[0].Kind == NativeKind.Text);
-        if (!supportedCascadeKey)
-        {
-            openDetail = $"update cascade on key '{childName}.{fkCol.Name}' (type {fkCol.TypeCode}, value {newValues[0].Kind}) is not recorded";
-            return false;
-        }
-        if (fkCol.TypeCode == NativeTypes.Text && (newValues[0].Text is not { } newText || newText.Length > fkCol.Length / 2))
-        {
-            openDetail = $"update cascade of TEXT value exceeding child column '{childName}.{fkCol.Name}' width ({fkCol.Length / 2} chars) is not recorded";
-            return false;
-        }
-        if (context.HasOtherEnforcedChildRelationshipOnColumn(childName, r.Name, fkCol.Name))
-        {
-            openDetail = $"update cascade into shared foreign-key column '{childName}.{fkCol.Name}' is not recorded";
-            return false;
+            ColumnDescriptor? fkCol = childTable.Columns.FirstOrDefault(c => CatalogRelationshipContext.NamesEqual(c.Name, r.Columns[k].Foreign));
+            if (fkCol is null)
+            {
+                openDetail = $"child column '{r.Columns[k].Foreign}' not found on '{childName}'";
+                return false;
+            }
+            if (fkCol.IsAutoNumber)
+            {
+                openDetail = $"update cascade into AutoNumber column '{childName}.{fkCol.Name}' is not recorded";
+                return false;
+            }
+            bool supportedCascadeKey = (fkCol.TypeCode == NativeTypes.Long && newValues[k].Kind == NativeKind.Long)
+                // evidence/r-q81-ready-gate/alter-table-add-fk-text-column-accdb (032a4b69bb.a1 call 58):
+                // UPDATE Currencies SET CcyCode = 'EUX' WHERE CcyCode = 'EUR' cascades TEXT(3) parent key to FxTrades.
+                || (r.Columns.Count == 1 && fkCol.TypeCode == NativeTypes.Text && newValues[k].Kind == NativeKind.Text);
+            if (!supportedCascadeKey)
+            {
+                openDetail = $"update cascade on key '{childName}.{fkCol.Name}' (type {fkCol.TypeCode}, value {newValues[k].Kind}) is not recorded";
+                return false;
+            }
+            if (fkCol.TypeCode == NativeTypes.Text && (newValues[k].Text is not { } newText || newText.Length > fkCol.Length / 2))
+            {
+                openDetail = $"update cascade of TEXT value exceeding child column '{childName}.{fkCol.Name}' width ({fkCol.Length / 2} chars) is not recorded";
+                return false;
+            }
+            if (context.HasOtherEnforcedChildRelationshipOnColumn(childName, r.Name, fkCol.Name))
+            {
+                openDetail = $"update cascade into shared foreign-key column '{childName}.{fkCol.Name}' is not recorded";
+                return false;
+            }
+            if (childCtx.Semantics.Columns[fkCol.Ordinal].Rule is not null)
+            {
+                openDetail = $"update cascade into child table '{childName}' with validation rules is not recorded";
+                return false;
+            }
+            if (childCtx.Semantics.Indexes.Any(ix => ix.Unique && ix.Columns.Any(c => c.Ordinal == fkCol.Ordinal)))
+            {
+                openDetail = $"update cascade into unique-indexed column '{childName}.{fkCol.Name}' is not recorded";
+                return false;
+            }
+            fkCols[k] = fkCol;
         }
         if (HasCalculatedColumns(childCtx.Semantics))
         {
             openDetail = $"update cascade into child table '{childName}' with calculated column(s) is not recorded (BUG-CRB-038)";
             return false;
         }
-        if (childCtx.Semantics.TableRule is not null || childCtx.Semantics.Columns[fkCol.Ordinal].Rule is not null)
+        if (childCtx.Semantics.TableRule is not null)
         {
             openDetail = $"update cascade into child table '{childName}' with validation rules is not recorded";
-            return false;
-        }
-        if (childCtx.Semantics.Indexes.Any(ix => ix.Unique && ix.Columns.Any(c => c.Ordinal == fkCol.Ordinal)))
-        {
-            openDetail = $"update cascade into unique-indexed column '{childName}.{fkCol.Name}' is not recorded";
             return false;
         }
 
@@ -677,7 +707,10 @@ internal sealed class CatalogRelationshipProbe(
                 && s.TargetRow == childRow);
             if (existingStep is not null)
             {
-                existingStep.NewValues![fkCol.Ordinal] = newValues[0];
+                for (int k = 0; k < fkCols.Length; k++)
+                {
+                    existingStep.NewValues![fkCols[k].Ordinal] = newValues[k];
+                }
                 continue;
             }
             using RowView? resolved = RowResolver.Resolve(source, context.Format, childRow, out TraversalFailure? resolveFailure);
@@ -696,7 +729,10 @@ internal sealed class CatalogRelationshipProbe(
                     return false;
                 }
             }
-            childValues[fkCol.Ordinal] = newValues[0];
+            for (int k = 0; k < fkCols.Length; k++)
+            {
+                childValues[fkCols[k].Ordinal] = newValues[k];
+            }
             cascades.Add(new CascadeStep(childCtx, childRow, RowChangeKind.Modify, childValues));
         }
         return true;
@@ -730,7 +766,14 @@ internal sealed class CatalogRelationshipProbe(
             openDetail = $"delete cascade on '{r.Name}' inside an explicit transaction (depth {workspace.Depth}) is not recorded";
             return false;
         }
-        if (r.Columns.Count != 1)
+        // evidence/r-q104-ready-gate/ddl-unique-fk-and-alter-constraints-accdb-mdb (6ff0510799.a1 calls 88, 108, 211):
+        // 2-column LONG leaf-child DELETE CASCADE on ACCDB and Jet 4 MDB (PUniq -> CUniq2, Parent2 -> ChildCasc).
+        bool isRecorded2ColLeafDelete = r.Columns.Count == 2
+            && !isTextKey
+            && !isSelfRef
+            && !context.HasEnforcedParentRelationships(childName)
+            && workspace.Depth == 0;
+        if (r.Columns.Count != 1 && !isRecorded2ColLeafDelete)
         {
             openDetail = $"compound-key delete cascade on '{r.Name}' is not recorded";
             return false;
@@ -870,7 +913,7 @@ internal sealed class CatalogRelationshipProbe(
                 }
                 TableDefinition nextTable = nextCtx.Semantics.Table;
                 string[] nextFkCols = [nextRel.Columns[0].Foreign];
-                if (!TryFindIndex(nextTable, nextFkCols, preferredName: nextRel.Name, requirePrimaryKey: false, out LogicalIndex? nextIndex, out ColumnDescriptor[]? nextIndexCols)
+                if (!TryFindIndex(nextTable, nextFkCols, preferredName: nextRel.Name, requirePrimaryKey: false, allowUniqueFallback: false, out LogicalIndex? nextIndex, out ColumnDescriptor[]? nextIndexCols)
                     || !AllLongColumns(nextIndexCols!, out _))
                 {
                     openDetail = $"child table '{nextRel.ForeignTable}' has no matching LONG index for '{nextRel.Name}'";
@@ -1054,6 +1097,7 @@ internal sealed class CatalogRelationshipProbe(
         IReadOnlyList<string> colNames,
         string? preferredName,
         bool requirePrimaryKey,
+        bool allowUniqueFallback,
         out LogicalIndex? matched,
         out ColumnDescriptor[]? indexCols)
     {
@@ -1071,9 +1115,12 @@ internal sealed class CatalogRelationshipProbe(
             return true;
         }
 
+        LogicalIndex? fallbackUnique = null;
+        ColumnDescriptor[]? fallbackUniqueCols = null;
         foreach (LogicalIndex logical in targetTable.LogicalIndexes)
         {
-            if (requirePrimaryKey && logical.IndexType != rules.PrimaryKeyType)
+            bool isPk = logical.IndexType == rules.PrimaryKeyType;
+            if (requirePrimaryKey && !isPk && !(allowUniqueFallback && logical.IndexType == 0))
             {
                 continue;
             }
@@ -1081,11 +1128,27 @@ internal sealed class CatalogRelationshipProbe(
             {
                 continue;
             }
-            if (TryMatchColumnsExact(targetTable, physical, colNames, out indexCols))
+            if (requirePrimaryKey && !isPk && (physical.Flags & rules.UniqueFlag) == 0)
             {
-                matched = logical;
-                return true;
+                continue;
             }
+            if (TryMatchColumnsExact(targetTable, physical, colNames, out ColumnDescriptor[]? cols))
+            {
+                if (!requirePrimaryKey || isPk)
+                {
+                    matched = logical;
+                    indexCols = cols;
+                    return true;
+                }
+                fallbackUnique ??= logical;
+                fallbackUniqueCols ??= cols;
+            }
+        }
+        if (fallbackUnique is not null)
+        {
+            matched = fallbackUnique;
+            indexCols = fallbackUniqueCols;
+            return true;
         }
         return false;
     }

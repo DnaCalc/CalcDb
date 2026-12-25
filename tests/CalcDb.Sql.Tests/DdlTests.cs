@@ -748,7 +748,14 @@ public sealed class DdlTests
         AssertNotModelled(db, "CREATE TABLE UqBefore (s TEXT(10) CONSTRAINT UX_UqB UNIQUE, id LONG CONSTRAINT PK_UqB PRIMARY KEY)", "NotModelled.DdlUniqueConstraint");
         AssertNotModelled(db, "CREATE TABLE UqTblLval (id LONG CONSTRAINT PK_UqTL PRIMARY KEY, s TEXT(10), m MEMO, CONSTRAINT UX_UqTL UNIQUE (s))", "NotModelled.DdlLvalWithInlineConstraint");
         AssertNotModelled(db, "CREATE TABLE UqTblPk (id LONG, s TEXT(10) CONSTRAINT UX_UqTP UNIQUE, CONSTRAINT PK_UqTP PRIMARY KEY (id))", "NotModelled.DdlUniqueConstraint");
-        AssertNotModelled(db, "CREATE TABLE UqUnnamed (id LONG CONSTRAINT PK_UqU PRIMARY KEY, s TEXT(10) UNIQUE)", "NotModelled.DdlUniqueConstraint");
+        // evidence/r-q104-ready-gate/ddl-unique-fk-and-alter-constraints-accdb-mdb (6ff0510799.a1 calls 12-13 U2, U2M):
+        // unnamed inline/table-level UNIQUE after PK (no LVAL/FK/NOT NULL) is now recorded on ACCDB SQL;
+        // combining unnamed UNIQUE with LVAL remains refused by name.
+        using (var dbUqUnnamed = new WritableSqlFixture(EmptyAccdbSha))
+        {
+            Assert.True(ActionExecutor.Execute("CREATE TABLE UqUnnamed (id LONG CONSTRAINT PK_UqU PRIMARY KEY, s TEXT(10) UNIQUE)", dbUqUnnamed).Succeeded);
+        }
+        AssertNotModelled(db, "CREATE TABLE UqUnnamedLval (id LONG CONSTRAINT PK_UqUL PRIMARY KEY, s TEXT(10) UNIQUE, m MEMO)", "NotModelled.DdlUniqueConstraint");
         AssertNotModelled(db, "CREATE TABLE UqDupName (id LONG CONSTRAINT PK_Same PRIMARY KEY, s TEXT(10) CONSTRAINT PK_Same UNIQUE)", "NotModelled.DdlUniqueConstraint");
         AssertNotModelled(db, "CREATE TABLE UqUndecided (id LONG CONSTRAINT [ae] PRIMARY KEY, s TEXT(10) CONSTRAINT [\u00e6] UNIQUE)", "NotModelled.DdlFieldNamePair");
         AssertNotModelled(db, "CREATE TABLE LvalTblPk (id LONG, m MEMO, CONSTRAINT PK_Ltp PRIMARY KEY (id))", "NotModelled.DdlLvalWithInlineConstraint");

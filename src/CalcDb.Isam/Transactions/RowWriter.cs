@@ -1464,7 +1464,8 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         bool allowEmptySingleLvalReleaseAtClose = false,
         bool allowAppendOnlyParentDelete = false,
         bool allowEmptyMemoSingleLvalReleaseAtClose = false,
-        bool allowMdbEmptiedDataPageRelease = false)
+        bool allowMdbEmptiedDataPageRelease = false,
+        bool allowMdbSinglePageEmpty = false)
     {
         bool allowComplexParent = allowComplexParentDelete && (!semantics.HasAppendOnlyColumns || allowAppendOnlyParentDelete);
         if (!catalogDelete && !allowComplexParent && HasComplexOrAppendOnlyBacking(semantics, _table))
@@ -1568,9 +1569,17 @@ public sealed class SameWidthWriter(TableFootprints footprints)
             // evidence/r-cplx-rebuild/create-rb-bloat-mdb (26774ada63.a1 call 19, r-cplx-rebuild-rb-bloat-mdb.mdb pages
             // 143, 260, 377, 494, 611, 730, 847, 964): emptying a Jet 4 MDB data page with a lower FreeMap page
             // (releasePage == true) in an exclusive depth-0 SQL DELETE releases it (kind 01 -> 09, cleared from
-            // OwnedMap and FreeMap, freed in page 1 at Database.Close), matching ACCDB; shared, transactional,
-            // non-SQL, or releasePage == false non-catalog MDB emptied data pages remain refused by name.
-            if (page0 is not null && !DatabaseHeader.IsAccdb(page0.Bytes, _d) && !(releasePage && allowMdbEmptiedDataPageRelease) && !(catalogDelete && !releasePage))
+            // OwnedMap and FreeMap, freed in page 1 at Database.Close), matching ACCDB;
+            // evidence/r-q104-ready-gate/ddl-unique-fk-and-alter-constraints-accdb-mdb (6ff0510799.a1 calls 211 & 219,
+            // mdb-after-fks pages 47, 50, 58, 59): emptying a single-page Jet 4 MDB user table (owned.Count == 1,
+            // releasePage == false) in a depth-0 SQL DELETE keeps the page owned (kind 01) and in FreeMap, matching ACCDB;
+            // multi-page releasePage == false, transactional, and non-SQL MDB emptied data pages remain refused by name.
+            bool isRecordedMdbSinglePageEmpty = !releasePage && allowMdbSinglePageEmpty && owned.Count == 1;
+            if (page0 is not null
+                && !DatabaseHeader.IsAccdb(page0.Bytes, _d)
+                && !(releasePage && allowMdbEmptiedDataPageRelease)
+                && !(catalogDelete && !releasePage)
+                && !isRecordedMdbSinglePageEmpty)
             {
                 return NotWritten($"emptying data page {root.Page} in an MDB file is not recorded (R-FMT-2 Overflow / deletion and Map ownership)");
             }

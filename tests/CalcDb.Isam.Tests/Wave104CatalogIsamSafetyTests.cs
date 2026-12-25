@@ -363,15 +363,21 @@ public sealed class Wave104CatalogIsamSafetyTests
             }
         }
 
-        // Uncompressed wrapper (compressedFlag == 0) returns stored[4..] even when 4..7 bytes long (m1).
-        byte[] uncompressed = [0, 0, 0, 0, 0xAA, 0xBB, 0xCC, 0xDD];
+        // Uncompressed wrapper (compressedFlag == 0) uses [u32 0][u32 uncompressedLen][payload]
+        // (evidence/r-q103-ready-gate/attachment-blob-edge-and-complex-history-accdb e8f4a78f50.a1 page 60 0e6b..0ea9, raw.zip).
+        byte[] uncompressed = [0, 0, 0, 0, 4, 0, 0, 0, 0xAA, 0xBB, 0xCC, 0xDD];
         Assert.True(AttachmentBlobCodec.TryDecodeForDaoValue(uncompressed, out byte[]? uncompData, out string? uncompFail));
         Assert.Null(uncompFail);
         Assert.Equal([0xAA, 0xBB, 0xCC, 0xDD], uncompData);
 
-        byte[] shortUncompressed = [0, 0, 0, 0, 0x55, 0x66];
+        byte[] shortUncompressed = [0, 0, 0, 0, 2, 0, 0, 0, 0x55, 0x66];
         Assert.True(AttachmentBlobCodec.TryDecodeForDaoValue(shortUncompressed, out byte[]? shortUncompData, out _));
         Assert.Equal([0x55, 0x66], shortUncompData);
+
+        // Truncated or length-mismatched flag-0 blobs are rejected as corrupt.
+        byte[] truncatedFlag0 = [0, 0, 0, 0, 0x55, 0x66];
+        Assert.False(AttachmentBlobCodec.TryDecodeForDaoValue(truncatedFlag0, out _, out string? truncFlag0Fail));
+        Assert.Contains("NotModelled.AttachmentBlobCorrupt", truncFlag0Fail);
 
         // Short (< 4 bytes) and unknown flag (!= 0 && != 1) pass through unchanged.
         byte[] shortBlob = [1, 2, 3];
@@ -379,7 +385,7 @@ public sealed class Wave104CatalogIsamSafetyTests
         Assert.Equal(shortBlob, shortData);
 
         // headerLen < 12 in TryExtractRawPayload falls back to returning uncompressed wrapper intact (m1).
-        byte[] smallHeaderUncompressed = [0, 0, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0, 0xDE, 0xAD];
+        byte[] smallHeaderUncompressed = [0, 0, 0, 0, 10, 0, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0, 0xDE, 0xAD];
         Assert.True(AttachmentBlobCodec.TryExtractRawPayload(smallHeaderUncompressed, out byte[]? fallbackPayload, out _));
         Assert.Equal([4, 0, 0, 0, 1, 0, 0, 0, 0xDE, 0xAD], fallbackPayload);
     }

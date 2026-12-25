@@ -194,7 +194,8 @@ public static class SqlSpecializationPlanner
             && bound.ParametersFailure is null
             && !hasAnySubquery
             && bound.ComplexExpansionList.Count == 0
-            && !bound.WithOwnerAccess;
+            && !bound.WithOwnerAccess
+            && !bound.ColumnList.Any(static c => c.ConditionalPlan is not null);
         bool whereHasHostOrArithmeticHazard = options.HasEffectfulOrThrowingPredicate
             || (bound.Where is not null && ExpressionHasHostOrArithmeticHazard(bound.Where, bound.Syntax.Where?.Syntax.Root));
         bool whereHasEffectOrHazard = whereHasHostOrArithmeticHazard

@@ -71,7 +71,9 @@ public sealed class Wave187R100AggLikeMixedSubqTests
         AssertPrepareNotModelled(db1, "SELECT VarP(B) AS x FROM A", "NotModelled.AggregateArgumentType");
         AssertPrepareNotModelled(db1, "SELECT StDevP(G) AS x FROM A", "NotModelled.AggregateArgumentType");
         AssertPrepareNotModelled(db1, "SELECT VarP(G) AS x FROM A", "NotModelled.AggregateArgumentType");
-        AssertPrepareNotModelled(db1, "SELECT Count(Bin) AS x FROM A", "NotModelled.FieldType");
+        // evidence/r-q104-ready-gate/dao-recordcount-fetchfailure-and-fieldtype-edges-accdb-mdb (db321fee93.a1 calls 426-435, 591-592):
+        // COUNT(Bin) is now admitted on ACCDB and Jet 4 MDB; StDevP(Bin) / VarP(Bin) stay refused by name.
+        AssertPrepareNotModelled(db1, "SELECT StDevP(Bin) AS x FROM A", "NotModelled.AggregateArgumentType");
 
         // Sum(Text) / Avg(Text) over numeric-only Text stays refused at open as NotModelled.AggregateArgumentType
         // (only non-numeric -> ACE 3464 is recorded in c4f1f292cf.a1 calls 98-99).

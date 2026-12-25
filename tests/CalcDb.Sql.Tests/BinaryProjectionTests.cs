@@ -218,7 +218,6 @@ public sealed unsafe class BinaryProjectionTests
     [InlineData("SELECT FBin & 'x' Is Null FROM W", "NotModelled.FieldType")]
     [InlineData("SELECT -FBin FROM W", "NotModelled.FieldType")]
     [InlineData("SELECT ID FROM W ORDER BY FOle", "NotModelled.FieldType")]
-    [InlineData("SELECT Count(FBin) FROM W", "NotModelled.FieldType")]
     [InlineData("SELECT Sum(FOle) FROM W", "NotModelled.FieldType")]
     [InlineData("SELECT FBin FROM W UNION SELECT FBin FROM W", "NotModelled.UnionType")]
     [InlineData("SELECT FOle FROM W UNION ALL SELECT FOle FROM W", "NotModelled.UnionType")]

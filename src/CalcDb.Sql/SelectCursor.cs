@@ -1162,14 +1162,12 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         {
             RefreshUpdatedTwoTableJoinTuple(row, two, joinOn);
         }
-        BoundExpression program = col.Program;
-        if (!program.Evaluate(this))
+        if (!TryEvaluateColumn(col, this, _plan.Context, SqlPhase.Read, _plan.Source, out NativeVariant rawValue, out bool rawIsGuid, out bool rawIsExtDt, out SqlFailure? evalFailure))
         {
-            ExpressionFailure f = program.LastFailure!;
-            failure = SqlFailure.Of(f, SqlPhase.Read, _plan.Source, 0, _plan.Source.Length);
+            failure = evalFailure;
             return false;
         }
-        if (IsBarePrecision38DecimalRead(col, program.Value))
+        if (IsBarePrecision38DecimalRead(col, rawValue))
         {
             // r-dec-read/accdb-daofield-sql-literal #73/#74/#116 & r-ado-1b/param-decimal-scale #29:
             // Precision-38 Decimal values evaluate in SQL expressions (WHERE N = ?, CStr(N), CDbl(N)) and ADO
@@ -1182,10 +1180,11 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         }
         if (col.Origin == ColumnOrigin.Expression)
         {
-            if (TryProjectValue(program.Value, _types[column], _plan.Context, SqlPhase.Read, out NativeVariant projected, out SqlFailure? projFailure, program.ValueIsExtendedDateTime))
+            if (TryProjectValue(rawValue, _types[column], _plan.Context, SqlPhase.Read, out NativeVariant projected, out SqlFailure? projFailure, rawIsExtDt, col.IsExtendedDateTimeIIf))
             {
                 SelectValues.Clear(ref _projected[column]);
                 _projected[column] = projected;
+                LastReadIsGuid = _types[column] == 15;
                 value = _projected[column];
                 return true;
             }
@@ -1195,15 +1194,109 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 return false;
             }
         }
-        else if (col.Origin == ColumnOrigin.Parameter && TryProjectParameterValue(program.Value, _types[column], out NativeVariant paramProjected))
+        else if (col.Origin == ColumnOrigin.Parameter && TryProjectParameterValue(rawValue, _types[column], out NativeVariant paramProjected))
         {
             SelectValues.Clear(ref _projected[column]);
             _projected[column] = paramProjected;
             value = _projected[column];
             return true;
         }
-        LastReadIsGuid = program.ValueIsGuid;
+        LastReadIsGuid = rawIsGuid || _types[column] == 15;
+        value = rawValue;
+        return true;
+    }
+
+    private static bool TryEvaluateColumn(
+        ResultColumn col,
+        IExpressionRow source,
+        ExpressionContext context,
+        SqlPhase phase,
+        string sqlSource,
+        out NativeVariant value,
+        out bool valueIsGuid,
+        out bool valueIsExtendedDateTime,
+        out SqlFailure? failure)
+    {
+        value = default;
+        valueIsGuid = false;
+        valueIsExtendedDateTime = false;
+        failure = null;
+        if (col.ConditionalPlan is { } cp)
+        {
+            bool condTrue;
+            if (cp.IsNullTarget is { } target)
+            {
+                if (!target.Evaluate(source))
+                {
+                    failure = SqlFailure.Of(target.LastFailure!, phase, sqlSource, 0, sqlSource.Length);
+                    return false;
+                }
+                condTrue = target.Value.Vt == (ushort)VarType.Null;
+            }
+            else
+            {
+                BoundExpression cond = cp.Condition!;
+                if (!cond.Evaluate(source))
+                {
+                    failure = SqlFailure.Of(cond.LastFailure!, phase, sqlSource, 0, sqlSource.Length);
+                    return false;
+                }
+                NativeVariant cv = cond.Value;
+                switch ((VarType)cv.Vt)
+                {
+                    case VarType.Null:
+                    case VarType.Empty:
+                        condTrue = false;
+                        break;
+                    case VarType.Bool:
+                        condTrue = (short)cv.Int64 != 0;
+                        break;
+                    case VarType.UI1:
+                    case VarType.I2:
+                    case VarType.I4:
+                    case VarType.I8:
+                        condTrue = cv.Int64 != 0;
+                        break;
+                    case VarType.R4:
+                    case VarType.R8:
+                        condTrue = cv.Double != 0.0;
+                        break;
+                    default:
+                        ScalarOutcome asNum = ScalarKernel.Apply(ScalarDescriptor.Unary(ScalarOperation.CDbl, 0, OperandContract.Expression), cv, context);
+                        if (!asNum.Succeeded)
+                        {
+                            ScalarFailure sf = asNum.Failure;
+                            failure = sf.Kind == ScalarFailureKind.NotModelled
+                                ? SqlFailure.Open(phase, $"NotModelled.{sf.Case}", sf.Describe())
+                                : SqlFailure.Ace(phase, sf.Number, AceError.Describe(sf.Number));
+                            return false;
+                        }
+                        condTrue = asNum.Value.Double != 0.0;
+                        NativeVariant tmp = asNum.Value;
+                        SelectValues.Clear(ref tmp);
+                        break;
+                }
+            }
+            BoundExpression branch = condTrue ? cp.TrueBranch : cp.FalseBranch;
+            if (!branch.Evaluate(source))
+            {
+                failure = SqlFailure.Of(branch.LastFailure!, phase, sqlSource, 0, sqlSource.Length);
+                return false;
+            }
+            value = branch.Value;
+            valueIsGuid = branch.ValueIsGuid;
+            valueIsExtendedDateTime = branch.ValueIsExtendedDateTime;
+            return true;
+        }
+        BoundExpression program = col.Program;
+        if (!program.Evaluate(source))
+        {
+            failure = SqlFailure.Of(program.LastFailure!, phase, sqlSource, 0, sqlSource.Length);
+            return false;
+        }
         value = program.Value;
+        valueIsGuid = program.ValueIsGuid;
+        valueIsExtendedDateTime = program.ValueIsExtendedDateTime;
         return true;
     }
 
@@ -1230,7 +1323,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
     /// Returns false when no conversion was needed (caller uses <paramref name="source"/> directly) or on failure
     /// (with <paramref name="failure"/> set); returns true with an owned <paramref name="converted"/> on conversion.
     /// </summary>
-    private static bool TryProjectValue(in NativeVariant source, int? fieldType, ExpressionContext context, SqlPhase phase, out NativeVariant converted, out SqlFailure? failure, bool valueIsExtendedDateTime = false)
+    private static bool TryProjectValue(in NativeVariant source, int? fieldType, ExpressionContext context, SqlPhase phase, out NativeVariant converted, out SqlFailure? failure, bool valueIsExtendedDateTime = false, bool isExtendedDateTimeIIf = false)
     {
         converted = default;
         failure = null;
@@ -1248,6 +1341,47 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         }
         if (source.Vt is (ushort)VarType.Null or (ushort)VarType.Empty)
         {
+            return false;
+        }
+        if (isExtendedDateTimeIIf && valueIsExtendedDateTime && ft == 26 && source.Vt == (ushort)(VarType.Array | VarType.UI1))
+        {
+            // evidence/r-q104-ready-gate/dao-recordcount-fetchfailure-and-fieldtype-edges-accdb-mdb (db321fee93.a1 call 253):
+            // IIf(ID = 1, D2, Null) projects Field.Type 26, Size 42 returning VT_BSTR "MM/dd/yyyy HH:mm:ss.0000000" (subseconds zeroed).
+            unsafe
+            {
+                if (source.Pointer != 0)
+                {
+                    (int Lower, int Count)[] shape = SafeArrays.Shape(source.Pointer);
+                    if (shape.Length == 1 && shape[0].Count == ExtendedDateTimeCodec.PayloadBytes)
+                    {
+                        ReadOnlySpan<byte> payload = new ReadOnlySpan<byte>(SafeArrays.ElementPointer(source.Pointer, shape[0].Lower), shape[0].Count);
+                        if (ExtendedDateTimeCodec.TryDecode(payload, out ExtendedDateTimeValue dt2))
+                        {
+                            dt2.ToComponents(out int y, out int m, out int d, out int h, out int min, out int s, out _);
+                            string formatted = string.Create(
+                                System.Globalization.CultureInfo.InvariantCulture,
+                                $"{m:D2}/{d:D2}/{y:D4} {h:D2}:{min:D2}:{s:D2}.0000000");
+                            nint bstr = Bstrs.FromUnits(formatted.Length, formatted, static (dest, str) => str.AsSpan().CopyTo(dest));
+                            converted = new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = bstr };
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+        if (ft == 15 && source.Vt == (ushort)VarType.Bstr)
+        {
+            // evidence/r-q104-ready-gate/dao-recordcount-fetchfailure-and-fieldtype-edges-accdb-mdb (db321fee93.a1 call 280):
+            // IIf(IsNull(G), {00000000-0000-0000-0000-000000000000}, G) projects literal {guid} as "{guid {00000000-...}}".
+            ReadOnlySpan<char> chars = Bstrs.Chars(source.Pointer);
+            if (!chars.StartsWith("{guid ", StringComparison.OrdinalIgnoreCase) && Guid.TryParse(chars, out Guid g))
+            {
+                string wrapped = "{guid {" + g.ToString("D").ToUpperInvariant() + "}}";
+                nint bstr = Bstrs.FromUnits(wrapped.Length, wrapped, static (dest, str) => str.AsSpan().CopyTo(dest));
+                converted = new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = bstr };
+                return true;
+            }
             return false;
         }
         if (ft == 9 && source.Vt != (ushort)(VarType.Array | VarType.UI1))
@@ -2620,7 +2754,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             if (col.Origin == ColumnOrigin.Expression)
             {
-                if (TryProjectValue(raw, _types[column], plan.Context, SqlPhase.Read, out NativeVariant projected, out SqlFailure? projFailure, valueIsExtendedDateTime))
+                if (TryProjectValue(raw, _types[column], plan.Context, SqlPhase.Read, out NativeVariant projected, out SqlFailure? projFailure, valueIsExtendedDateTime, col.IsExtendedDateTimeIIf))
                 {
                     owned = projected;
                     return true;
@@ -2721,12 +2855,11 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             owned = default;
             failure = null;
             ResultColumn col = plan.ColumnList[column];
-            if (!col.Program.Evaluate(this))
+            if (!TryEvaluateColumn(col, this, plan.Context, phase, plan.Source, out NativeVariant rawValue, out _, out bool rawIsExtDt, out failure))
             {
-                failure = SqlFailure.Of(col.Program.LastFailure!, phase, plan.Source, 0, plan.Source.Length);
                 return false;
             }
-            if (IsBarePrecision38DecimalRead(col, col.Program.Value))
+            if (IsBarePrecision38DecimalRead(col, rawValue))
             {
                 // Keep non-Null bare Precision-38 reads at NotModelled.FieldType across DISTINCT/GROUP BY/subqueries/Ambiguous too.
                 failure = SqlFailure.Open(
@@ -2737,7 +2870,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             if (col.Origin == ColumnOrigin.Expression)
             {
-                if (TryProjectValue(col.Program.Value, _types[column], plan.Context, phase, out NativeVariant projected, out failure, col.Program.ValueIsExtendedDateTime))
+                if (TryProjectValue(rawValue, _types[column], plan.Context, phase, out NativeVariant projected, out failure, rawIsExtDt, col.IsExtendedDateTimeIIf))
                 {
                     owned = projected;
                     return true;
@@ -2747,12 +2880,12 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     return false;
                 }
             }
-            else if (col.Origin == ColumnOrigin.Parameter && TryProjectParameterValue(col.Program.Value, _types[column], out NativeVariant paramProjected))
+            else if (col.Origin == ColumnOrigin.Parameter && TryProjectParameterValue(rawValue, _types[column], out NativeVariant paramProjected))
             {
                 owned = paramProjected;
                 return true;
             }
-            owned = Copy(col.Program.Value);
+            owned = Copy(rawValue);
             return true;
         }
 
@@ -2801,6 +2934,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 // r-expr-1/b-numeric-text-compare (pn = pt fails 3464 at open), r-expr-1/b-fixed-point-fidelity (pc +
                 // CCur(0.0001) overflows at open): a column over parameters and no field is computed once at open. In a
                 // plain SELECT over base tables the only slots are the parameters.
+                if (c.ConditionalPlan is not null)
+                {
+                    continue;
+                }
                 bool parametersOnly = !c.Program.IsConstant
                     && c.Program.Fields.Count == 0
                     && !c.Program.UsesSubqueries
@@ -5172,8 +5309,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     && ((wf.Number == AceError.TypeMismatch
                             && (((where.LastFailureWasStoredBooleanComparison
                                     || where.LastFailureWasStoredTypedComparison
-                                    || where.LastFailureWasBetweenTypeMismatch) && plan.Order.Count > 0)
+                                    || where.LastFailureWasBetweenTypeMismatch
+                                    || where.Fields.Count > 0) && plan.Order.Count > 0)
                                 || where.LastFailureWasExtendedDateTimeComparison))
+                        || (wf.Number == AceError.DivisionByZero && plan.Order.Count > 0 && where.Fields.Count > 0)
                         || (wf.Number is AceError.InvalidPatternString or AceError.InvalidUseOfNull && plan.Order.Count > 0)))
                 {
                     // r-q43-schema-lval-index/bool-cmp-origin-accdb (stored YESNO vs text on ordered SELECT),
@@ -5182,8 +5321,11 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     // r-sql-13b/between-null-mixed-types calls 65, 75, 85, 105 (mixed-type BETWEEN on ordered SELECT),
                     // r-q49-dt2-draftprops/dt2-select-compare-accdb, dt2-params-dao-querydef-accdb (DATETIME2 WHERE 3464),
                     // r-sql-13b/like-bracket-classes #75, like-malformed-patterns, like-collation-ranges #165,
-                    // like-null-pattern-edges #65/#75 (93 Invalid pattern string at open), and
-                    // r-sql-13b/like-operand-types #65 (CStr(dt) LIKE: 94 Invalid use of Null at open):
+                    // like-null-pattern-edges #65/#75 (93 Invalid pattern string at open),
+                    // r-sql-13b/like-operand-types #65 (CStr(dt) LIKE: 94 Invalid use of Null at open), and
+                    // evidence/r-q104-ready-gate/dao-recordcount-fetchfailure-and-fieldtype-edges-accdb-mdb (db321fee93.a1
+                    // calls 162, 171, 177, 183, 191, 195, 334: ordered WHERE 1/(ID-2) <> 0 -> 11, WHERE CInt(S) > 0 -> 3464
+                    // across Dynaset/Snapshot/ForwardOnly on ACCDB & Jet 4 MDB; fieldless constant WHERE stays NotModelled.WhereFailureAtOpen):
                     // single-table non-grouped SELECT fails OpenRecordset with ACE's error.
                     failure = At(wf);
                     return null;
@@ -7409,16 +7551,15 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         if (!popArr[r])
                         {
                             ResultColumn col = plan.ColumnList[oc];
-                            if (!col.Program.Evaluate(this))
+                            if (!TryEvaluateColumn(col, this, plan.Context, SqlPhase.Open, plan.Source, out NativeVariant rawColVal, out _, out bool rawColDt2, out failure))
                             {
                                 ClearSortCaches(sortRawKeyCache, sortProjectedCache);
-                                failure = At(col.Program.LastFailure!);
                                 return null;
                             }
-                            rawArr[r] = Copy(col.Program.Value);
-                            dt2Arr[r] = col.Program.ValueIsExtendedDateTime;
+                            rawArr[r] = Copy(rawColVal);
+                            dt2Arr[r] = rawColDt2;
                             popArr[r] = true;
-                            if (TryProjectSortedColumnValue(col, oc, col.Program.Value, col.Program.ValueIsExtendedDateTime, out NativeVariant projected))
+                            if (TryProjectSortedColumnValue(col, oc, rawColVal, rawColDt2, out NativeVariant projected))
                             {
                                 sortProjectedCache![oc][r] = projected;
                                 sortProjectedValid![oc][r] = true;
@@ -7641,16 +7782,15 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             if (!popArr[i])
                             {
                                 ResultColumn col = plan.ColumnList[oc];
-                                if (!col.Program.Evaluate(this))
+                                if (!TryEvaluateColumn(col, this, plan.Context, SqlPhase.Open, plan.Source, out NativeVariant rawColVal, out _, out bool rawColDt2, out failure))
                                 {
                                     ClearProbe(keyRow, j);
-                                    failure = At(col.Program.LastFailure!);
                                     return null;
                                 }
-                                rawArr[i] = Copy(col.Program.Value);
-                                dt2Arr[i] = col.Program.ValueIsExtendedDateTime;
+                                rawArr[i] = Copy(rawColVal);
+                                dt2Arr[i] = rawColDt2;
                                 popArr[i] = true;
-                                if (TryProjectSortedColumnValue(col, oc, col.Program.Value, col.Program.ValueIsExtendedDateTime, out NativeVariant projected))
+                                if (TryProjectSortedColumnValue(col, oc, rawColVal, rawColDt2, out NativeVariant projected))
                                 {
                                     sortProjectedCache![oc][i] = projected;
                                     sortProjectedValid![oc][i] = true;
