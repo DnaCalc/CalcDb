@@ -3180,6 +3180,9 @@ internal sealed unsafe class ConnectionObject : AdoObject
             {
                 SetInitValue(initValues, "Jet OLEDB:Database Locking Mode", OwnedVariant.FromInt32(knownLockingMode));
             }
+            // Note: on Jet 4 MDB default open lockingMode is null, intentionally matching ACE's default row-level
+            // preference when ADO opens first (joining page-level mode if DAO already holds the page-mode sentinel).
+            freshCore.ConfigureDatabaseLockMode(preferRowLevel: lockingMode != 0);
 
             return new AsyncOpenOutcome
             {
@@ -4923,12 +4926,16 @@ internal sealed unsafe class ConnectionObject : AdoObject
                     return true;
                 }
                 // evidence/r-q100-ready-gate/lock-xproc-pessimistic-page-vs-row-and-timeout-accdb-mdb (9e1e971ea2.a1
-                // calls b:23, b:160): in page-locking mode (Mode = 0), cross-process page-lock conflict on ADO
-                // Connection.Execute UPDATE reports peer user & machine on 0x80004005 / 5003218 / IID_ICommand;
+                // calls b:23, b:160) & evidence/r-q103-ready-gate/lock-xproc-3proc-slots-and-ado-dao-interop-accdb-mdb
+                // (312b016bb8.a1 calls b:109..110, b:282..283): when the database's active locking mode is page-level
+                // (established by DAO or ADO Mode = 0), cross-process page-lock conflict on ADO Connection.Execute UPDATE
+                // reports peer user & machine on 0x80004005 / 5003218 / IID_ICommand;
                 // evidence/r-q2-ado-misc/results-timeout-lock-wait (2e260b57a7.a1 calls 14-58),
                 // evidence/r-oledb-odbc/txn-two-process (5e012e129f.a1 calls b:13-24):
-                // default row-locking mode reports bare "Could not update; currently locked." on 0x80004005 / 5003218 / IID_ICommand.
-                MappedProviderError lockErr = pageConflict == ExternalPageLockConflict.PageLocked && session.LockingMode == 0
+                // when an ADO row-level opener established row-locking mode on the database, Execute UPDATE reports
+                // bare "Could not update; currently locked." on 0x80004005 / 5003218 / IID_ICommand.
+                MappedProviderError lockErr = pageConflict == ExternalPageLockConflict.PageLocked
+                    && !session.Core.IsDatabaseRowLockModeActive()
                     ? AdoSqlErrors.CurrentlyLockedOnCommandByUser(holderUser, holderMachine)
                     : AdoSqlErrors.CurrentlyLockedOnCommand(session: null);
                 SetProviderError(lockErr.ErrorEntry);

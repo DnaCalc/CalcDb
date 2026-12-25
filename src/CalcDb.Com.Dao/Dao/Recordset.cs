@@ -235,6 +235,8 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     private HashSet<int>? _chunkAppendOrdinals;
     private bool _staleEditModeAfterCloneCloseAbort;
     private ulong? _externalEditLockPage;
+    private int _externalEditLockRowSlot = -1;
+    private bool _externalEditLockIsRowLevel;
     private int _pendingTxnEditLocks;
 
     internal ulong TableDefPage => (ulong)(uint)_entry.Id;
@@ -247,10 +249,25 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     {
         if (_externalEditLockPage is ulong lockedPage)
         {
+            int lockedRowSlot = _externalEditLockRowSlot;
+            bool isRowLevel = _externalEditLockIsRowLevel;
             _externalEditLockPage = null;
+            _externalEditLockRowSlot = -1;
+            _externalEditLockIsRowLevel = false;
             if (transferToTransaction && Database.Workspace.Transactions.Depth > 0)
             {
-                Database.Workspace.TrackTxnExternalPageLock(TargetSession, lockedPage);
+                if (isRowLevel)
+                {
+                    Database.Workspace.TrackTxnExternalRowLock(TargetSession, lockedPage, lockedRowSlot);
+                }
+                else
+                {
+                    Database.Workspace.TrackTxnExternalPageLock(TargetSession, lockedPage);
+                }
+            }
+            else if (isRowLevel)
+            {
+                TargetSession.ReleaseExternalRowLock(lockedPage, lockedRowSlot);
             }
             else
             {
@@ -2091,15 +2108,32 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             }
         }
         ulong? acquiredExternalPage = null;
+        int acquiredExternalRowSlot = -1;
+        bool acquiredExternalIsRowLevel = false;
         if (frame.Updatable
             && frame.LockEdits
             && TargetSession.HasExternalLockFile
             && Cursor is IRowPositioned positionedRow
             && positionedRow.CurrentRow is { } currentRow
-            && _externalEditLockPage != currentRow.Page
+            && !(_externalEditLockPage == currentRow.Page && (!_externalEditLockIsRowLevel || _externalEditLockRowSlot == currentRow.Row))
             && !TargetSession.IsExternalPageLockHeldInProcessByOther(currentRow.Page, EngineKind.Ado))
         {
-            if (!TargetSession.TryAcquireExternalPageLock(currentRow.Page, Database.Engine.LockWait, out string holderUser, out string holderMachine, out ExternalPageLockConflict lockConflict))
+            bool useRowLevel = TargetSession.IsDatabaseRowLockModeActive();
+            bool lockGranted = useRowLevel
+                ? TargetSession.TryAcquireExternalRowLock(currentRow.Page, currentRow.Row, Database.Engine.LockWait, out string holderUser, out string holderMachine, out ExternalPageLockConflict lockConflict)
+                : TargetSession.TryAcquireExternalPageLock(currentRow.Page, Database.Engine.LockWait, out holderUser, out holderMachine, out lockConflict);
+            if (!lockGranted && !useRowLevel && lockConflict == ExternalPageLockConflict.RowLocked)
+            {
+                useRowLevel = true;
+                lockGranted = TargetSession.TryAcquireExternalRowLock(
+                    currentRow.Page,
+                    currentRow.Row,
+                    Database.Engine.LockWait with { Retries = 0 },
+                    out holderUser,
+                    out holderMachine,
+                    out lockConflict);
+            }
+            if (!lockGranted)
             {
                 if (!TargetSession.IsExternalPageLockHeldInProcessByOther(currentRow.Page, EngineKind.Ado))
                 {
@@ -2115,8 +2149,18 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             else
             {
                 acquiredExternalPage = currentRow.Page;
+                acquiredExternalRowSlot = useRowLevel ? currentRow.Row : -1;
+                acquiredExternalIsRowLevel = useRowLevel;
                 TargetSession.RefreshExternallyModifiedPages(filterPages: [0UL, currentRow.Page]);
             }
+        }
+        else if (frame.Updatable
+            && !frame.LockEdits
+            && TargetSession.HasExternalLockFile
+            && Cursor is IRowPositioned positionedOptRow
+            && positionedOptRow.CurrentRow is { } currentOptRow)
+        {
+            TargetSession.RefreshExternallyModifiedPages(filterPages: [0UL, currentOptRow.Page]);
         }
         CallResult editResult = EditPublication.Of(frame.Edit(), Database);
         if (editResult.Failure is null)
@@ -2125,6 +2169,8 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             {
                 ReleaseExternalEditLock(transferToTransaction: false);
                 _externalEditLockPage = newlyLocked;
+                _externalEditLockRowSlot = acquiredExternalRowSlot;
+                _externalEditLockIsRowLevel = acquiredExternalIsRowLevel;
             }
             else if (!frame.LockEdits)
             {
@@ -2139,7 +2185,14 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         {
             if (acquiredExternalPage is ulong failedPage)
             {
-                TargetSession.ReleaseExternalPageLock(failedPage);
+                if (acquiredExternalIsRowLevel)
+                {
+                    TargetSession.ReleaseExternalRowLock(failedPage, acquiredExternalRowSlot);
+                }
+                else
+                {
+                    TargetSession.ReleaseExternalPageLock(failedPage);
+                }
             }
             if (editLockDelta > 0)
             {
@@ -2205,6 +2258,8 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         }
         EditMode mode = frame.Mode;
         ulong? acquiredOptimisticExternalPage = null;
+        int acquiredOptimisticExternalRowSlot = -1;
+        bool acquiredOptimisticExternalIsRowLevel = false;
         if (frame.Updatable && mode != EditMode.None)
         {
             if (mode == EditMode.Edit && Cursor is IRowPositioned positionedEdit && positionedEdit.CurrentRow is { } optRow)
@@ -2213,7 +2268,22 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
                     && TargetSession.HasExternalLockFile
                     && !TargetSession.IsExternalPageLockHeldInProcessByOther(optRow.Page, EngineKind.Ado))
                 {
-                    if (!TargetSession.TryAcquireExternalPageLock(optRow.Page, Database.Engine.LockWait, out string holderUser, out string holderMachine, out ExternalPageLockConflict optLockConflict))
+                    bool useRowLevel = TargetSession.IsDatabaseRowLockModeActive();
+                    bool optLockGranted = useRowLevel
+                        ? TargetSession.TryAcquireExternalRowLock(optRow.Page, optRow.Row, Database.Engine.LockWait, out string holderUser, out string holderMachine, out ExternalPageLockConflict optLockConflict)
+                        : TargetSession.TryAcquireExternalPageLock(optRow.Page, Database.Engine.LockWait, out holderUser, out holderMachine, out optLockConflict);
+                    if (!optLockGranted && !useRowLevel && optLockConflict == ExternalPageLockConflict.RowLocked)
+                    {
+                        useRowLevel = true;
+                        optLockGranted = TargetSession.TryAcquireExternalRowLock(
+                            optRow.Page,
+                            optRow.Row,
+                            Database.Engine.LockWait with { Retries = 0 },
+                            out holderUser,
+                            out holderMachine,
+                            out optLockConflict);
+                    }
+                    if (!optLockGranted)
                     {
                         if (!TargetSession.IsExternalPageLockHeldInProcessByOther(optRow.Page, EngineKind.Ado))
                         {
@@ -2225,6 +2295,8 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
                     else
                     {
                         acquiredOptimisticExternalPage = optRow.Page;
+                        acquiredOptimisticExternalRowSlot = useRowLevel ? optRow.Row : -1;
+                        acquiredOptimisticExternalIsRowLevel = useRowLevel;
                     }
                 }
                 try
@@ -2235,7 +2307,14 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
                 {
                     if (acquiredOptimisticExternalPage is ulong failedOptPage)
                     {
-                        TargetSession.ReleaseExternalPageLock(failedOptPage);
+                        if (acquiredOptimisticExternalIsRowLevel)
+                        {
+                            TargetSession.ReleaseExternalRowLock(failedOptPage, acquiredOptimisticExternalRowSlot);
+                        }
+                        else
+                        {
+                            TargetSession.ReleaseExternalPageLock(failedOptPage);
+                        }
                     }
                     throw;
                 }
@@ -2260,7 +2339,18 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             {
                 if (updateSucceeded && Database.Workspace.Transactions.Depth > 0)
                 {
-                    Database.Workspace.TrackTxnExternalPageLock(TargetSession, optLockedPage);
+                    if (acquiredOptimisticExternalIsRowLevel)
+                    {
+                        Database.Workspace.TrackTxnExternalRowLock(TargetSession, optLockedPage, acquiredOptimisticExternalRowSlot);
+                    }
+                    else
+                    {
+                        Database.Workspace.TrackTxnExternalPageLock(TargetSession, optLockedPage);
+                    }
+                }
+                else if (acquiredOptimisticExternalIsRowLevel)
+                {
+                    TargetSession.ReleaseExternalRowLock(optLockedPage, acquiredOptimisticExternalRowSlot);
                 }
                 else
                 {

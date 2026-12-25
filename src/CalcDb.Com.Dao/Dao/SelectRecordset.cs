@@ -254,6 +254,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     private bool _readsNullAfterAddNewRollback;
     private bool _pendingEditSurvivedCommit;
     private ulong? _externalEditLockPage;
+    private int _externalEditLockRowSlot = -1;
+    private bool _externalEditLockIsRowLevel;
     private int _pendingTxnEditLocks;
 
     internal IEnumerable<ulong> LocalSourceTableDefPages()
@@ -276,10 +278,25 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     {
         if (_externalEditLockPage is ulong lockedPage)
         {
+            int lockedRowSlot = _externalEditLockRowSlot;
+            bool isRowLevel = _externalEditLockIsRowLevel;
             _externalEditLockPage = null;
+            _externalEditLockRowSlot = -1;
+            _externalEditLockIsRowLevel = false;
             if (transferToTransaction && Database.Workspace.Transactions.Depth > 0)
             {
-                Database.Workspace.TrackTxnExternalPageLock(Database.Session, lockedPage);
+                if (isRowLevel)
+                {
+                    Database.Workspace.TrackTxnExternalRowLock(Database.Session, lockedPage, lockedRowSlot);
+                }
+                else
+                {
+                    Database.Workspace.TrackTxnExternalPageLock(Database.Session, lockedPage);
+                }
+            }
+            else if (isRowLevel)
+            {
+                Database.Session.ReleaseExternalRowLock(lockedPage, lockedRowSlot);
             }
             else
             {
@@ -6283,15 +6300,38 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             }
         }
         ulong? acquiredExternalPage = null;
+        int acquiredExternalRowSlot = -1;
+        bool acquiredExternalIsRowLevel = false;
         TableDefinition targetTable = Plan.Sources[0].Table!;
+        bool alreadyHoldingTargetLock = _externalEditLockPage == targetRow.Page
+            && (!_externalEditLockIsRowLevel || _externalEditLockRowSlot == targetRow.Row);
         if (frame.Updatable
             && frame.LockEdits
             && !Database.Sql.IsLinkedTargetTable(targetTable)
             && Database.Session.HasExternalLockFile
-            && _externalEditLockPage != targetRow.Page
+            && !alreadyHoldingTargetLock
             && !Database.Session.IsExternalPageLockHeldInProcessByOther(targetRow.Page, EngineKind.Ado))
         {
-            if (!Database.Session.TryAcquireExternalPageLock(targetRow.Page, Database.Engine.LockWait, out string holderUser, out string holderMachine, out ExternalPageLockConflict lockConflict))
+            // evidence/r-q103-ready-gate/lock-xproc-3proc-slots-and-ado-dao-interop-accdb-mdb (312b016bb8.a1
+            // calls b:53..58, b:226..231): when a peer ADO row-level opener (Jet OLEDB:Database Locking Mode = 1)
+            // established row-level locking on the database, DAO dbPessimistic Edit participates in row-level locking
+            // (failing 3218 on the locked row and succeeding on sibling rows of the same 4 KB page).
+            bool useRowLevel = Database.Session.IsDatabaseRowLockModeActive();
+            bool lockGranted = useRowLevel
+                ? Database.Session.TryAcquireExternalRowLock(targetRow.Page, targetRow.Row, Database.Engine.LockWait, out string holderUser, out string holderMachine, out ExternalPageLockConflict lockConflict)
+                : Database.Session.TryAcquireExternalPageLock(targetRow.Page, Database.Engine.LockWait, out holderUser, out holderMachine, out lockConflict);
+            if (!lockGranted && !useRowLevel && lockConflict == ExternalPageLockConflict.RowLocked)
+            {
+                useRowLevel = true;
+                lockGranted = Database.Session.TryAcquireExternalRowLock(
+                    targetRow.Page,
+                    targetRow.Row,
+                    Database.Engine.LockWait with { Retries = 0 },
+                    out holderUser,
+                    out holderMachine,
+                    out lockConflict);
+            }
+            if (!lockGranted)
             {
                 if (!Database.Session.IsExternalPageLockHeldInProcessByOther(targetRow.Page, EngineKind.Ado))
                 {
@@ -6307,8 +6347,21 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             else
             {
                 acquiredExternalPage = targetRow.Page;
+                acquiredExternalRowSlot = useRowLevel ? targetRow.Row : -1;
+                acquiredExternalIsRowLevel = useRowLevel;
                 Database.Session.RefreshExternallyModifiedPages(filterPages: [0UL, targetRow.Page]);
             }
+        }
+        else if (frame.Updatable
+            && !frame.LockEdits
+            && !Database.Sql.IsLinkedTargetTable(targetTable)
+            && Database.Session.HasExternalLockFile)
+        {
+            // evidence/r-q103-ready-gate/lock-xproc-3proc-slots-and-ado-dao-interop-accdb-mdb (312b016bb8.a1
+            // calls b:144..146, b:317..319): a fresh dbOptimistic Edit after a peer commits snapshots the current
+            // committed row from disk so the subsequent Update succeeds, whereas an Edit begun before peer commit
+            // keeps its pre-commit snapshot and fails DAO 3197 on Update (calls b:163..167, b:336..340).
+            Database.Session.RefreshExternallyModifiedPages(filterPages: [0UL, targetRow.Page]);
         }
         _editReader!.Position(targetRow);
         CallResult editRes = EditPublication.Of(frame.Edit(), Database);
@@ -6318,6 +6371,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             {
                 ReleaseExternalEditLock(transferToTransaction: false);
                 _externalEditLockPage = newlyLocked;
+                _externalEditLockRowSlot = acquiredExternalRowSlot;
+                _externalEditLockIsRowLevel = acquiredExternalIsRowLevel;
             }
             else if (!frame.LockEdits)
             {
@@ -6333,7 +6388,14 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             if (acquiredExternalPage is ulong failedPage)
             {
-                Database.Session.ReleaseExternalPageLock(failedPage);
+                if (acquiredExternalIsRowLevel)
+                {
+                    Database.Session.ReleaseExternalRowLock(failedPage, acquiredExternalRowSlot);
+                }
+                else
+                {
+                    Database.Session.ReleaseExternalPageLock(failedPage);
+                }
             }
             if (editLockDelta > 0)
             {
@@ -7040,6 +7102,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         string? singleTargetName = Plan.Sources.Count > 0 ? Plan.Sources[0].TableName : null;
         bool singleTargetIsLinked = singleTargetTable is not null && Database.Sql.IsLinkedTargetTable(singleTargetTable);
         ulong? acquiredOptimisticExternalPage = null;
+        int acquiredOptimisticExternalRowSlot = -1;
+        bool acquiredOptimisticExternalIsRowLevel = false;
         if (frame.Updatable && mode != EditMode.None)
         {
             if (mode == EditMode.Edit && _editReader?.Current is { } optRow)
@@ -7049,7 +7113,26 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                     && Database.Session.HasExternalLockFile
                     && !Database.Session.IsExternalPageLockHeldInProcessByOther(optRow.Page, EngineKind.Ado))
                 {
-                    if (!Database.Session.TryAcquireExternalPageLock(optRow.Page, Database.Engine.LockWait, out string holderUser, out string holderMachine, out ExternalPageLockConflict optLockConflict))
+                    // evidence/r-q103-ready-gate/lock-xproc-3proc-slots-and-ado-dao-interop-accdb-mdb (312b016bb8.a1
+                    // calls b:67..75, b:240..248): when row-level locking is active on the database, DAO dbOptimistic
+                    // Update participates in row-level locking (failing 3218 on the locked row and succeeding on
+                    // sibling rows of the same 4 KB page).
+                    bool useRowLevel = Database.Session.IsDatabaseRowLockModeActive();
+                    bool optLockGranted = useRowLevel
+                        ? Database.Session.TryAcquireExternalRowLock(optRow.Page, optRow.Row, Database.Engine.LockWait, out string holderUser, out string holderMachine, out ExternalPageLockConflict optLockConflict)
+                        : Database.Session.TryAcquireExternalPageLock(optRow.Page, Database.Engine.LockWait, out holderUser, out holderMachine, out optLockConflict);
+                    if (!optLockGranted && !useRowLevel && optLockConflict == ExternalPageLockConflict.RowLocked)
+                    {
+                        useRowLevel = true;
+                        optLockGranted = Database.Session.TryAcquireExternalRowLock(
+                            optRow.Page,
+                            optRow.Row,
+                            Database.Engine.LockWait with { Retries = 0 },
+                            out holderUser,
+                            out holderMachine,
+                            out optLockConflict);
+                    }
+                    if (!optLockGranted)
                     {
                         if (!Database.Session.IsExternalPageLockHeldInProcessByOther(optRow.Page, EngineKind.Ado))
                         {
@@ -7061,6 +7144,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                     else
                     {
                         acquiredOptimisticExternalPage = optRow.Page;
+                        acquiredOptimisticExternalRowSlot = useRowLevel ? optRow.Row : -1;
+                        acquiredOptimisticExternalIsRowLevel = useRowLevel;
                     }
                 }
                 try
@@ -7071,7 +7156,14 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 {
                     if (acquiredOptimisticExternalPage is ulong failedOptPage)
                     {
-                        Database.Session.ReleaseExternalPageLock(failedOptPage);
+                        if (acquiredOptimisticExternalIsRowLevel)
+                        {
+                            Database.Session.ReleaseExternalRowLock(failedOptPage, acquiredOptimisticExternalRowSlot);
+                        }
+                        else
+                        {
+                            Database.Session.ReleaseExternalPageLock(failedOptPage);
+                        }
                     }
                     throw;
                 }
@@ -7096,7 +7188,18 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             {
                 if (updateSucceeded && Database.Workspace.Transactions.Depth > 0)
                 {
-                    Database.Workspace.TrackTxnExternalPageLock(Database.Session, optLockedPage);
+                    if (acquiredOptimisticExternalIsRowLevel)
+                    {
+                        Database.Workspace.TrackTxnExternalRowLock(Database.Session, optLockedPage, acquiredOptimisticExternalRowSlot);
+                    }
+                    else
+                    {
+                        Database.Workspace.TrackTxnExternalPageLock(Database.Session, optLockedPage);
+                    }
+                }
+                else if (acquiredOptimisticExternalIsRowLevel)
+                {
+                    Database.Session.ReleaseExternalRowLock(optLockedPage, acquiredOptimisticExternalRowSlot);
                 }
                 else
                 {
@@ -9477,8 +9580,16 @@ internal sealed unsafe class SelectFieldObject : DaoObject
         }
         else if (isByteArray)
         {
-            // Non-Binary/non-OLE byte arrays (e.g. GUID base columns or expressions) retain their narrower recorded gates.
-            if (fromCollect)
+            // evidence/r-q100-ready-gate/sql-mixed-order-subquery-and-distinct-memo-accdb (d1cd977115.a1 calls
+            // 95[1..4].1, 104[1..4].1): Recordset.Collect of a non-base dbBinary (Field.Type = 9) expression column
+            // (e.g. Switch non-text mixed arms returning raw VARIANT payload bytes) on an ACCDB Snapshot returns
+            // VT_ARRAY|VT_UI1. Non-Binary/non-OLE byte arrays (GUID base columns, MDB, non-Snapshot) retain their
+            // narrower recorded gates.
+            bool recordedBinaryExprCollect = fromCollect
+                && !recordset.IsMdb
+                && recordset.RecordsetType == 4
+                && readColumn.FieldType == 9;
+            if (fromCollect && !recordedBinaryExprCollect)
             {
                 return CallResult.Fail(Failure.NotModelled("NotModelled.CollectByteArray", $"Recordset.Collect of a byte array ({readColumn.Name}: not recorded)"));
             }

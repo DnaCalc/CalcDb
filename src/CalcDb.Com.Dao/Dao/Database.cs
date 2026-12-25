@@ -1029,6 +1029,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
             FileSessionPool.ReleaseCoordinatorIfEmpty(coordinator);
             return OpenDatabaseExclusiveConflictFailure(workspace, name, full, exclusive, raceHolderKind, raceHolderExclusive, raceFormat ?? profile.Format);
         }
+        session.ConfigureDatabaseLockMode(preferRowLevel: false);
         // evidence/r-lock-1-2/accdb-alias-inproc-upper (1357241a98.a1 call 32),
         // evidence/r-lock-1-2/mdb-alias-inproc-upper (5bf781ab53.a1 call 32):
         // a fresh open preserves caller directory casing from GetFullPath while resolving the leaf filename to its on-disk casing.
@@ -3084,6 +3085,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
             failure = DaoErrors.FileAlreadyInUse(fullPath);
             return null;
         }
+        createdSession.ConfigureDatabaseLockMode(preferRowLevel: false);
         coordinator.RegisterLocker(_workspace.Transactions.Locker, EngineKind.Dao, _workspace.UserName, createdSession);
         PooledFileSession pooled = FileSessionPool.Register(fullPath, Engine.Binding.Identity, createdSession, new FileBinding(exclusive, ReadOnly, _workspace.UserName));
         pooled.AttachCoordinator(_workspace.Transactions);

@@ -740,7 +740,7 @@ internal sealed unsafe class DBEngineObject : DaoObject
         }
 
         // 4. Parse DstLocale (optional arg 2).
-        if (ParseCompactDstLocale(args.Length > 2 ? args[2] : 0, out TextSortOrder? dstSortOrder, out ushort? dstCodePage, out string? dstPassword, out bool clearPassword) is { } dstLocaleFail)
+        if (ParseCompactDstLocale(args.Length > 2 ? args[2] : 0, out TextSortOrder? dstSortOrder, out ushort? dstCodePage, out bool dstInvalidLocaleSentinel, out string? dstPassword, out bool clearPassword) is { } dstLocaleFail)
         {
             return dstLocaleFail;
         }
@@ -882,6 +882,17 @@ internal sealed unsafe class DBEngineObject : DaoObject
             return CallResult.Fail(Failure.NotModelled("NotModelled.CompactSourceFormat", $"CompactDatabase source format {srcProfile.Format} is not recorded"));
         }
 
+        if (dstInvalidLocaleSentinel)
+        {
+            // evidence/r-q101-ready-gate/sort-remaining-locales-and-collations-accdb-mdb (6c8cade405.a1 call 447):
+            // CompactDatabase(..., ";LANGID=0xFFFF;CP=1252;COUNTRY=0", 128) on ACCDB fails DAO 3228 from DAO.DbEngine.
+            return srcIsAccdb && targetFormat == FileFormat.Ace2007
+                ? Fail(3228, DaoErrors.CollatingSequenceNotSupported)
+                : CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.CompactLocale",
+                    $"CompactDatabase DstLocale 0xFFFF on source={srcProfile.Format} target={targetFormat} is not recorded"));
+        }
+
         // 10. Run DatabaseCompactor in memory (zero bytes written to disk until validated & complete).
         var compactRequest = new CompactRequest(
             TargetFormat: targetFormat,
@@ -952,11 +963,13 @@ internal sealed unsafe class DBEngineObject : DaoObject
         nint arg,
         out TextSortOrder? sortOrder,
         out ushort? dstCodePage,
+        out bool dstInvalidLocaleSentinel,
         out string? dstPassword,
         out bool clearPassword)
     {
         sortOrder = null;
         dstCodePage = null;
+        dstInvalidLocaleSentinel = false;
         dstPassword = null;
         clearPassword = false;
         if (arg == 0)
@@ -1048,6 +1061,15 @@ internal sealed unsafe class DBEngineObject : DaoObject
         {
             return Fail(3228, DaoErrors.CollatingSequenceNotSupported);
         }
+        if (langId == 0xFFFF)
+        {
+            if (codePage == NewDatabaseRequest.WesternCodePage && country == 0)
+            {
+                dstInvalidLocaleSentinel = true;
+                return null;
+            }
+            return CallResult.Fail(Failure.NotModelled("NotModelled.CompactLocale", $"CompactDatabase DstLocale '{locale}' (LANGID 0xFFFF): only ';LANGID=0xFFFF;CP=1252;COUNTRY=0' on ACCDB is recorded"));
+        }
         if (langId is null)
         {
             if (codePage is null && country is null && (dstPassword is not null || clearPassword))
@@ -1062,15 +1084,19 @@ internal sealed unsafe class DBEngineObject : DaoObject
         }
 
         // evidence/r-q51-codecs-props-compact/compact-*, evidence/r-q61-ready-gate/compact-locales-and-sortorder-accdb-mdb (384812b39c.a1),
-        // evidence/r-q63-ready-gate/sort-non-general-collation-keys-accdb (0185fad55b.a1 fr-040C):
+        // evidence/r-q63-ready-gate/sort-non-general-collation-keys-accdb (0185fad55b.a1 fr-040C),
+        // evidence/r-q101-ready-gate/sort-remaining-locales-and-collations-accdb-mdb (6c8cade405.a1 calls 395-446):
         (TextSortOrder? matchedSort, ushort? matchedCp) = (langId, codePage, country) switch
         {
             (0x0409, null or 1252, null or 0) => (NewDatabaseRequest.GeneralLegacySort, (ushort?)NewDatabaseRequest.WesternCodePage),
             (0x040A, 1252, 0) => (NewDatabaseRequest.SpanishSort, (ushort?)NewDatabaseRequest.WesternCodePage),
             (0x041D, 1252, 0) => (NewDatabaseRequest.SwedishSort, (ushort?)NewDatabaseRequest.WesternCodePage),
             (0x0407, 1252, 0) or (0x0407, null, null) => (NewDatabaseRequest.GermanSort, (ushort?)NewDatabaseRequest.WesternCodePage),
+            (0x040B, 1252, 0) => (NewDatabaseRequest.FinnishSort, (ushort?)NewDatabaseRequest.WesternCodePage),
             (0x040C, 1252, 0) => (NewDatabaseRequest.FrenchSort, (ushort?)NewDatabaseRequest.WesternCodePage),
             (0x0405, 1250 or 1252, 0) => (NewDatabaseRequest.CzechSort, (ushort?)codePage.Value),
+            (0x0424, 1250, 0) => (NewDatabaseRequest.SlovenianSort, (ushort?)1250),
+            (0x040D, 1255, 0) => (NewDatabaseRequest.HebrewSort, (ushort?)1255),
             (0x0411, 932 or 1252, 0) => (NewDatabaseRequest.JapaneseSort, (ushort?)codePage.Value),
             _ => ((TextSortOrder?)null, (ushort?)null),
         };
@@ -1403,6 +1429,7 @@ internal sealed unsafe class WorkspaceObject : DaoObject
     private int _txnEditLocksHeld;
     private Dictionary<ExplicitFrame, int>? _txnEditLocksByFrame;
     private Dictionary<ExplicitFrame, List<(ComDatabaseSession Session, ulong Page)>>? _txnExternalPageLocksByFrame;
+    private Dictionary<ExplicitFrame, List<(ComDatabaseSession Session, ulong Page, int RowSlot)>>? _txnExternalRowLocksByFrame;
     private HashSet<(ComDatabaseSession Session, ulong Page)>? _txnLockedPages;
     private Dictionary<ExplicitFrame, List<(ComDatabaseSession Session, ulong Page)>>? _txnLockedPagesByFrame;
     private HashSet<(ComDatabaseSession Session, ulong TableDefPage)>? _txnDmlTableHolds;
@@ -1525,6 +1552,22 @@ internal sealed unsafe class WorkspaceObject : DaoObject
         list.Add((session, page));
     }
 
+    internal void TrackTxnExternalRowLock(ComDatabaseSession session, ulong page, int rowSlot)
+    {
+        if (Transactions.Depth == 0)
+        {
+            session.ReleaseExternalRowLock(page, rowSlot);
+            return;
+        }
+        ExplicitFrame frame = Transactions.Frames[^1];
+        _txnExternalRowLocksByFrame ??= [];
+        if (!_txnExternalRowLocksByFrame.TryGetValue(frame, out List<(ComDatabaseSession Session, ulong Page, int RowSlot)>? list))
+        {
+            _txnExternalRowLocksByFrame[frame] = list = [];
+        }
+        list.Add((session, page, rowSlot));
+    }
+
     /// <summary>
     /// Whether this Workspace currently holds an uncommitted DML-first table hold on <paramref name="tableDefPage"/>
     /// (<c>evidence/r-lock-3-4-txn/write-ddl-vs-open-transaction</c> <c>bc9e5dc345.a1</c> calls 13, 18:
@@ -1633,6 +1676,17 @@ internal sealed unsafe class WorkspaceObject : DaoObject
         }
         MergeInnerFrameEntries(_txnLockedPagesByFrame, inner, parent);
         MergeInnerFrameEntries(_txnExternalPageLocksByFrame, inner, parent);
+        if (_txnExternalRowLocksByFrame is not null && _txnExternalRowLocksByFrame.Remove(inner, out List<(ComDatabaseSession Session, ulong Page, int RowSlot)>? innerRowLocks) && innerRowLocks.Count > 0)
+        {
+            if (!_txnExternalRowLocksByFrame.TryGetValue(parent, out List<(ComDatabaseSession Session, ulong Page, int RowSlot)>? parentRowLocks))
+            {
+                _txnExternalRowLocksByFrame[parent] = innerRowLocks;
+            }
+            else
+            {
+                parentRowLocks.AddRange(innerRowLocks);
+            }
+        }
         MergeInnerFrameEntries(_txnDmlTableHoldsByFrame, inner, parent);
         MergeInnerFrameEntries(_txnDdlTableLocksByFrame, inner, parent);
         MergeInnerFrameEntries(_txnExternalTableOpenLocksByFrame, inner, parent);
@@ -1678,6 +1732,13 @@ internal sealed unsafe class WorkspaceObject : DaoObject
             for (int i = innerExt.Count - 1; i >= 0; i--)
             {
                 innerExt[i].Session.ReleaseExternalPageLock(innerExt[i].Page);
+            }
+        }
+        if (_txnExternalRowLocksByFrame is not null && _txnExternalRowLocksByFrame.Remove(inner, out List<(ComDatabaseSession Session, ulong Page, int RowSlot)>? innerRowExt))
+        {
+            for (int i = innerRowExt.Count - 1; i >= 0; i--)
+            {
+                innerRowExt[i].Session.ReleaseExternalRowLock(innerRowExt[i].Page, innerRowExt[i].RowSlot);
             }
         }
         if (_txnDmlTableHoldsByFrame is not null && _txnDmlTableHoldsByFrame.Remove(inner, out List<(ComDatabaseSession Session, ulong TableDefPage)>? innerDmlHolds))
@@ -1736,6 +1797,17 @@ internal sealed unsafe class WorkspaceObject : DaoObject
                 }
             }
             byFrame.Clear();
+        }
+        if (_txnExternalRowLocksByFrame is { Count: > 0 } rowByFrame)
+        {
+            foreach (List<(ComDatabaseSession Session, ulong Page, int RowSlot)> held in rowByFrame.Values)
+            {
+                for (int i = held.Count - 1; i >= 0; i--)
+                {
+                    held[i].Session.ReleaseExternalRowLock(held[i].Page, held[i].RowSlot);
+                }
+            }
+            rowByFrame.Clear();
         }
         if (_txnExternalTableOpenLocksByFrame is { Count: > 0 } openByFrame)
         {
@@ -2605,7 +2677,7 @@ internal sealed unsafe class WorkspaceObject : DaoObject
             return CallResult.Fail(Failure.NotImplemented("CreateDatabase with a non-text Locale argument"));
         }
 
-        if (ValidateCreateLocale(locale, out TextSortOrder sortOrder, out int? parsedCodePage, out bool hasCountry, out string? password) is { } localeFailure)
+        if (ValidateCreateLocale(locale, out TextSortOrder sortOrder, out int? parsedCodePage, out int? parsedCountry, out bool hasCountry, out bool hasUnparsedCp, out bool hasUnparsedCountry, out string? password) is { } localeFailure)
         {
             return localeFailure;
         }
@@ -2621,24 +2693,66 @@ internal sealed unsafe class WorkspaceObject : DaoObject
         // (r-q38-mdb-new-image); partial spellings such as ';LANGID=0x0409;CP=1252' stay refused for Jet 4 MDB.
         // Non-General Jet 4 MDB locales are recorded with full ';LANGID=0x....;CP=...;COUNTRY=0' for 0x040A, 0x041D,
         // 0x0407 (r-q51, r-q53), 0x0809 (CP=1252), 0x0427 (CP=1257; r-q62-ready-gate/create-locale-remaining-and-lu-accdb),
-        // and 0x0C0A, 0x0410, 0x040E (CP=1250), 0x0405 (CP=1250), 0x0406, 0x040F, 0x0413, 0x040C
-        // (evidence/r-q96-ready-gate/r-sort-3-bulk-insert-packing-and-mdb-sort-orders-kept-pages c313cd5030.a1).
+        // 0x0C0A, 0x0410, 0x040E (CP=1250), 0x0405 (CP=1250), 0x0406, 0x040F, 0x0413, 0x040C
+        // (evidence/r-q96-ready-gate/r-sort-3-bulk-insert-packing-and-mdb-sort-orders-kept-pages c313cd5030.a1),
+        // and 0x040B (CP=1252), 0x0424 (CP=1250), 0x040D (CP=1255), 0x0401 (CP=1256), 0x041E (CP=874),
+        // 0x0804 (CP=936), 0x0412 (CP=949), 0xFFFF (CP=1252 -> page 0 CP=0; evidence/r-q101-ready-gate/sort-remaining-locales-and-collations-accdb-mdb 6c8cade405.a1).
         // ACCDB (dbVersion120 and dbVersion140): Option=256 resolves to Ace2010 only for General (0x0409) and stays
         // Ace2007 ("12.0") for explicit non-General locales (NewDatabaseRequest.ResolveOption256Format, 3cdb3850c2.a1).
         bool requestedOption256 = format == FileFormat.Ace2010;
+        if (hasUnparsedCp || hasUnparsedCountry)
+        {
+            // evidence/r-q101-ready-gate/sort-remaining-locales-and-collations-accdb-mdb (6c8cade405.a1 calls 20, 24):
+            // only ';LANGID=0x0409;CP=BAD;COUNTRY=0' and ';LANGID=0x0409;CP=1252;COUNTRY=BAD' with Option=128/omitted are recorded.
+            bool recordedUnparsedShape = format == FileFormat.Ace2007
+                && !requestedOption256
+                && sortOrder == NewDatabaseRequest.GeneralLegacySort
+                && ((hasUnparsedCp && !hasUnparsedCountry && parsedCountry == 0)
+                    || (hasUnparsedCountry && !hasUnparsedCp && parsedCodePage == NewDatabaseRequest.WesternCodePage));
+            if (!recordedUnparsedShape)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.CreateLocale",
+                    $"CreateDatabase with unparsed CP or COUNTRY in locale '{locale}': only ACCDB Option=128 ';LANGID=0x0409;CP=BAD;COUNTRY=0' and ';LANGID=0x0409;CP=1252;COUNTRY=BAD' are recorded"));
+            }
+        }
+        if (sortOrder == NewDatabaseRequest.InvalidLocaleSort && requestedOption256)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.CreateLocale",
+                $"CreateDatabase with invalid-locale sentinel 0xFFFF and Option=256 ('{locale}') is not recorded"));
+        }
         if (sortOrder == NewDatabaseRequest.GermanPhonebookSort
-            && (requestedOption256 || !hasCodePage || !hasCountry || parsedCodePage != 1252))
+            && (requestedOption256 || !hasCodePage || !hasCountry || parsedCodePage != 1252 || parsedCountry != 0))
         {
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.CreateLocale",
                 $"CreateDatabase with German Phonebook locale '{locale}': only ';LANGID=0x00010407;CP=1252;COUNTRY=0' with Option=128/omitted is recorded"));
         }
         if ((sortOrder == NewDatabaseRequest.SpanishModernSort || sortOrder == NewDatabaseRequest.ItalianSort)
-            && (requestedOption256 || !hasCodePage || !hasCountry || parsedCodePage != 1252))
+            && (requestedOption256 || !hasCodePage || !hasCountry || parsedCodePage != 1252 || parsedCountry != 0))
         {
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.CreateLocale",
                 $"CreateDatabase with locale '{locale}': only full ';LANGID=0x...;CP=1252;COUNTRY=0' with Option=128/omitted or Option=64 is recorded"));
+        }
+        bool isQ101RemainingLocale = sortOrder == NewDatabaseRequest.SlovenianSort
+            || sortOrder == NewDatabaseRequest.HebrewSort
+            || sortOrder == NewDatabaseRequest.ArabicSort
+            || sortOrder == NewDatabaseRequest.ThaiSort
+            || sortOrder == NewDatabaseRequest.ChineseSimplifiedSort
+            || sortOrder == NewDatabaseRequest.KoreanSort;
+        if (isQ101RemainingLocale
+            && (requestedOption256
+                || !hasCodePage
+                || !hasCountry
+                || parsedCountry != 0
+                || !NewDatabaseRequest.TryGetNativeCodePage(sortOrder, out ushort q101NativeCp)
+                || parsedCodePage != q101NativeCp))
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.CreateLocale",
+                $"CreateDatabase with locale '{locale}': only full ';LANGID=0x...;CP=...;COUNTRY=0' with native CP and Option=128/omitted or Option=64 is recorded"));
         }
         if (requestedOption256 && (!hasCodePage || !hasCountry))
         {
@@ -2655,13 +2769,17 @@ internal sealed unsafe class WorkspaceObject : DaoObject
             bool mdbSupported = NewDatabaseRequest.TryGetNativeCodePage(sortOrder, out ushort mdbCp)
                 && NewDatabaseRequest.IsSupportedCreateRequest(FileFormat.Jet4, sortOrder, mdbCp)
                 && (sortOrder == NewDatabaseRequest.GeneralLegacySort
-                    ? hasCodePage == hasCountry && (parsedCodePage is null || parsedCodePage == mdbCp)
-                    : hasCodePage && hasCountry && parsedCodePage == mdbCp);
+                    ? hasCodePage == hasCountry
+                        && (parsedCodePage is null || parsedCodePage == mdbCp)
+                        && (parsedCountry is null || parsedCountry == 0)
+                    : sortOrder == NewDatabaseRequest.InvalidLocaleSort
+                        ? hasCodePage && hasCountry && parsedCodePage == NewDatabaseRequest.WesternCodePage && parsedCountry == 0
+                        : hasCodePage && hasCountry && parsedCodePage == mdbCp && parsedCountry == 0);
             if (!mdbSupported)
             {
                 return CallResult.Fail(Failure.NotModelled(
                     "NotModelled.CreateLocale",
-                    $"CreateDatabase with Jet 4 MDB locale '{locale}': only recorded locales (0x0409 full or ';LANGID=0x0409', and recorded non-General MDB locales with full native CP) are implemented"));
+                    $"CreateDatabase with Jet 4 MDB locale '{locale}': only recorded locales (0x0409 full or ';LANGID=0x0409', and recorded non-General MDB locales with full native CP and COUNTRY=0) are implemented"));
             }
         }
 
@@ -2696,11 +2814,14 @@ internal sealed unsafe class WorkspaceObject : DaoObject
         return arg != 0 && Args.TypeOf(arg) == VarType.Bstr ? "" : null;
     }
 
-    private CallResult? ValidateCreateLocale(string locale, out TextSortOrder sortOrder, out int? codePage, out bool hasCountry, out string? password)
+    private CallResult? ValidateCreateLocale(string locale, out TextSortOrder sortOrder, out int? codePage, out int? parsedCountry, out bool hasCountry, out bool hasUnparsedCp, out bool hasUnparsedCountry, out string? password)
     {
         sortOrder = NewDatabaseRequest.GeneralLegacySort;
         codePage = null;
+        parsedCountry = null;
         hasCountry = false;
+        hasUnparsedCp = false;
+        hasUnparsedCountry = false;
         password = null;
 
         // r-sort-3/create-locale-spellings: "" -> 3001, missing leading ';' -> 3170.
@@ -2708,6 +2829,8 @@ internal sealed unsafe class WorkspaceObject : DaoObject
         // consecutive ';;' or empty middle token -> 3001 (while a single trailing ';' after parameters is valid),
         // unparsed LANGID -> 3001, unknown keys (FOO=bar) / arbitrary numeric CP / COUNTRY=1 accepted cleanly,
         // decimal LANGID (1033) & 0xFFFF supported.
+        // evidence/r-q101-ready-gate/sort-remaining-locales-and-collations-accdb-mdb (6c8cade405.a1 calls 20-30):
+        // ';BOGUS=1' (no LANGID/CP/COUNTRY/PWD) -> 3424; ';LANGID=0x0409;CP=BAD;COUNTRY=0' & 'COUNTRY=BAD' -> succeeds (1033).
         if (locale.Length == 0)
         {
             return Fail(3001, DaoErrors.InvalidArgument);
@@ -2723,6 +2846,7 @@ internal sealed unsafe class WorkspaceObject : DaoObject
 
         int? langId = null;
         int? country = null;
+        bool sawCountryKey = false;
 
         ReadOnlySpan<char> trimmedTail = locale.AsSpan(1).TrimEnd();
         string body = trimmedTail.EndsWith(";", StringComparison.Ordinal)
@@ -2764,20 +2888,33 @@ internal sealed unsafe class WorkspaceObject : DaoObject
             {
                 if (!TryParseLocaleNumber(value, out int parsed))
                 {
-                    return CallResult.Fail(Failure.NotModelled("NotModelled.CreateLocale", $"CreateDatabase with unparsed CP '{value}'"));
+                    hasUnparsedCp = true;
                 }
-                codePage = parsed;
+                else
+                {
+                    codePage = parsed;
+                }
             }
             else if (key.Equals("COUNTRY", StringComparison.OrdinalIgnoreCase))
             {
+                sawCountryKey = true;
                 if (!TryParseLocaleNumber(value, out int parsed))
                 {
-                    return CallResult.Fail(Failure.NotModelled("NotModelled.CreateLocale", $"CreateDatabase with unparsed COUNTRY '{value}'"));
+                    hasUnparsedCountry = true;
                 }
-                country = parsed;
+                else
+                {
+                    country = parsed;
+                }
             }
         }
 
+        if (langId is null && password is null && codePage is null && !sawCountryKey && !hasUnparsedCp && !hasUnparsedCountry)
+        {
+            // evidence/r-q101-ready-gate/sort-remaining-locales-and-collations-accdb-mdb (6c8cade405.a1 call 28):
+            // ';BOGUS=1' (no LANGID) fails DAO 3424 ("Cannot create database because the locale is invalid.").
+            return Fail(3424, DaoErrors.InvalidLocale);
+        }
         if (langId == 0)
         {
             // r-sort-3/create-locale-spellings: ;LANGID=0x0000;CP=1252;COUNTRY=0 -> 3228.
@@ -2786,36 +2923,43 @@ internal sealed unsafe class WorkspaceObject : DaoObject
         TextSortOrder? matched = langId switch
         {
             0x0409 => NewDatabaseRequest.GeneralLegacySort,
-            0x0809 => NewDatabaseRequest.UkEnglishSort,    // r-q62-ready-gate/create-locale-remaining-and-lu-accdb
-            0x040A => NewDatabaseRequest.SpanishSort,      // r-q51-codecs-props-compact/locale-create-spanish-*
-            0x0C0A => NewDatabaseRequest.SpanishModernSort,// evidence/r-q96-ready-gate/r-sort-3-bulk-insert-packing-and-mdb-sort-orders-kept-pages (c313cd5030.a1)
-            0x041D => NewDatabaseRequest.SwedishSort,      // r-q53-conv-abspos-subq-loc/createdb-swedish-041d-*
-            0x0407 => NewDatabaseRequest.GermanSort,       // r-q53-conv-abspos-subq-loc/createdb-german-0407-*
-            0x00010407 => NewDatabaseRequest.GermanPhonebookSort, // evidence/r-q96-ready-gate/r-sort-3-bulk-insert-packing-and-mdb-sort-orders-kept-pages (c313cd5030.a1)
-            0x0405 => NewDatabaseRequest.CzechSort,        // r-q60-ready-gate/locale-v256-and-extra-locales-accdb
-            0x0406 => NewDatabaseRequest.DanishSort,       // r-q60-ready-gate/locale-v256-and-extra-locales-accdb
-            0x0408 => NewDatabaseRequest.GreekSort,        // r-q60-ready-gate/locale-v256-and-extra-locales-accdb
-            0x0410 => NewDatabaseRequest.ItalianSort,      // evidence/r-q96-ready-gate/r-sort-3-bulk-insert-packing-and-mdb-sort-orders-kept-pages (c313cd5030.a1)
-            0x0411 => NewDatabaseRequest.JapaneseSort,     // r-q60-ready-gate/locale-v256-and-extra-locales-accdb
-            0x0419 => NewDatabaseRequest.RussianSort,      // r-q60-ready-gate/locale-v256-and-extra-locales-accdb
-            0x041F => NewDatabaseRequest.TurkishSort,      // r-q60-ready-gate/locale-v256-and-extra-locales-accdb
-            0x0427 => NewDatabaseRequest.LithuanianSort,   // r-q60-ready-gate, r-q62-ready-gate
-            0x0425 => NewDatabaseRequest.EstonianSort,     // r-q62-ready-gate/create-locale-remaining-and-lu-accdb
-            0x0426 => NewDatabaseRequest.LatvianSort,      // r-q62-ready-gate/create-locale-remaining-and-lu-accdb
-            0x0414 => NewDatabaseRequest.NorwegianSort,    // r-q62-ready-gate/create-locale-remaining-and-lu-accdb
-            0x040B => NewDatabaseRequest.FinnishSort,      // r-q62-ready-gate/create-locale-remaining-and-lu-accdb
-            0x040F => NewDatabaseRequest.IcelandicSort,    // r-q62-ready-gate/create-locale-remaining-and-lu-accdb
-            0x0415 => NewDatabaseRequest.PolishSort,       // r-q62-ready-gate/create-locale-remaining-and-lu-accdb
-            0x040E => NewDatabaseRequest.HungarianSort,    // r-q62-ready-gate/create-locale-remaining-and-lu-accdb
-            0x040C => NewDatabaseRequest.FrenchSort,       // r-q62-ready-gate/create-locale-remaining-and-lu-accdb
-            0x0413 => NewDatabaseRequest.DutchSort,        // r-q62-ready-gate/create-locale-remaining-and-lu-accdb
-            0xFFFF => NewDatabaseRequest.InvalidLocaleSort,// r-q62-ready-gate/create-locale-remaining-and-lu-accdb (bad-ffff-cp1)
+            0x0809 => NewDatabaseRequest.UkEnglishSort,            // r-q62-ready-gate/create-locale-remaining-and-lu-accdb
+            0x040A => NewDatabaseRequest.SpanishSort,              // r-q51-codecs-props-compact/locale-create-spanish-*
+            0x0C0A => NewDatabaseRequest.SpanishModernSort,        // evidence/r-q96-ready-gate/r-sort-3-bulk-insert-packing-and-mdb-sort-orders-kept-pages (c313cd5030.a1)
+            0x041D => NewDatabaseRequest.SwedishSort,              // r-q53-conv-abspos-subq-loc/createdb-swedish-041d-*
+            0x0407 => NewDatabaseRequest.GermanSort,               // r-q53-conv-abspos-subq-loc/createdb-german-0407-*
+            0x00010407 => NewDatabaseRequest.GermanPhonebookSort,  // evidence/r-q96-ready-gate/r-sort-3-bulk-insert-packing-and-mdb-sort-orders-kept-pages (c313cd5030.a1)
+            0x0405 => NewDatabaseRequest.CzechSort,                // r-q60-ready-gate/locale-v256-and-extra-locales-accdb
+            0x0406 => NewDatabaseRequest.DanishSort,               // r-q60-ready-gate/locale-v256-and-extra-locales-accdb
+            0x0408 => NewDatabaseRequest.GreekSort,                // r-q60-ready-gate/locale-v256-and-extra-locales-accdb
+            0x0410 => NewDatabaseRequest.ItalianSort,              // evidence/r-q96-ready-gate/r-sort-3-bulk-insert-packing-and-mdb-sort-orders-kept-pages (c313cd5030.a1)
+            0x0411 => NewDatabaseRequest.JapaneseSort,             // r-q60-ready-gate/locale-v256-and-extra-locales-accdb
+            0x0419 => NewDatabaseRequest.RussianSort,              // r-q60-ready-gate/locale-v256-and-extra-locales-accdb
+            0x041F => NewDatabaseRequest.TurkishSort,              // r-q60-ready-gate/locale-v256-and-extra-locales-accdb
+            0x0427 => NewDatabaseRequest.LithuanianSort,           // r-q60-ready-gate, r-q62-ready-gate
+            0x0425 => NewDatabaseRequest.EstonianSort,             // r-q62-ready-gate/create-locale-remaining-and-lu-accdb
+            0x0426 => NewDatabaseRequest.LatvianSort,              // r-q62-ready-gate/create-locale-remaining-and-lu-accdb
+            0x0414 => NewDatabaseRequest.NorwegianSort,            // r-q62-ready-gate/create-locale-remaining-and-lu-accdb
+            0x040B => NewDatabaseRequest.FinnishSort,              // r-q62-ready-gate, r-q101-ready-gate (6c8cade405.a1)
+            0x040F => NewDatabaseRequest.IcelandicSort,            // r-q62-ready-gate/create-locale-remaining-and-lu-accdb
+            0x0415 => NewDatabaseRequest.PolishSort,               // r-q62-ready-gate/create-locale-remaining-and-lu-accdb
+            0x040E => NewDatabaseRequest.HungarianSort,            // r-q62-ready-gate/create-locale-remaining-and-lu-accdb
+            0x040C => NewDatabaseRequest.FrenchSort,               // r-q62-ready-gate/create-locale-remaining-and-lu-accdb
+            0x0413 => NewDatabaseRequest.DutchSort,                // r-q62-ready-gate/create-locale-remaining-and-lu-accdb
+            0x0424 => NewDatabaseRequest.SlovenianSort,            // evidence/r-q101-ready-gate/sort-remaining-locales-and-collations-accdb-mdb (6c8cade405.a1)
+            0x040D => NewDatabaseRequest.HebrewSort,               // evidence/r-q101-ready-gate/sort-remaining-locales-and-collations-accdb-mdb (6c8cade405.a1)
+            0x0401 => NewDatabaseRequest.ArabicSort,               // evidence/r-q101-ready-gate/sort-remaining-locales-and-collations-accdb-mdb (6c8cade405.a1)
+            0x041E => NewDatabaseRequest.ThaiSort,                 // evidence/r-q101-ready-gate/sort-remaining-locales-and-collations-accdb-mdb (6c8cade405.a1)
+            0x0804 => NewDatabaseRequest.ChineseSimplifiedSort,    // evidence/r-q101-ready-gate/sort-remaining-locales-and-collations-accdb-mdb (6c8cade405.a1)
+            0x0412 => NewDatabaseRequest.KoreanSort,               // evidence/r-q101-ready-gate/sort-remaining-locales-and-collations-accdb-mdb (6c8cade405.a1)
+            0xFFFF => NewDatabaseRequest.InvalidLocaleSort,        // r-q62-ready-gate (bad-ffff-cp1), r-q101-ready-gate (6c8cade405.a1 calls 4-19)
             _ => null,
         };
         if (matched is { } resolved)
         {
             sortOrder = resolved;
-            hasCountry = country is not null;
+            parsedCountry = country;
+            hasCountry = country is not null || sawCountryKey;
             return null;
         }
         return CallResult.Fail(Failure.NotModelled("NotModelled.CreateLocale", $"CreateDatabase with locale '{locale}': unrecorded LANGID/CP/COUNTRY combination"));

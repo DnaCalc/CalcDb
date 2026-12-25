@@ -75,6 +75,14 @@ public sealed class ComDatabaseSession : IPublicationTarget
     private readonly Lock _nativeLockGate = new();
     private readonly Lock _externalRefreshGate = new();
     private const ulong RowLockBase = 0x3000_0000;
+    // Dedicated database-level lock-mode sentinel band in .laccdb/.ldb (non-overlapping with 0x1000_0000 slots,
+    // 0x2000_0000 pages, 0x3000_0000 rows up to 2 GB, and 0x4000_0000/0x5000_0000 table locks): the first shared
+    // opener establishes page-level (DAO or ADO Jet OLEDB:Database Locking Mode = 0) vs row-level (ADO default /
+    // Mode = 1) for the lifetime of the lock file (evidence/r-q103-ready-gate/lock-xproc-3proc-slots-and-ado-dao-interop-accdb-mdb
+    // 312b016bb8.a1 Scenario 2c vs evidence/r-q2-ado-misc/results-timeout-lock-wait 2e260b57a7.a1 & evidence/r-oledb-odbc/txn-two-process 5e012e129f.a1).
+    private const ulong DatabaseLockModeInitMutexOffset = 0x6000_0000;
+    private const ulong DatabasePageModeSentinelOffset = 0x6000_0001;
+    private const ulong DatabaseRowModeSentinelOffset = 0x6000_0002;
 
     private static ulong RowLockOffset(ulong pageNumber, int rowSlot) =>
         checked(RowLockBase + (pageNumber << 9) + (ulong)(uint)rowSlot);
@@ -86,6 +94,8 @@ public sealed class ComDatabaseSession : IPublicationTarget
         checked((pageNumber << 9) + (ulong)(uint)rowSlot);
 
     private WindowsNativeRangeAdapter? _nativeLocks;
+    private NativeGrant? _databaseLockModeGrant;
+    private bool _databaseRowLockModeActive;
     private readonly Dictionary<ulong, (int ReadRefCount, int IntentRefCount, NativeGrant? ReadGrant, NativeGrant? IntentGrant)> _tableOpenLocks = [];
     private readonly Dictionary<ulong, (int RefCount, NativeGrant Grant)> _tableDenyWriteLocks = [];
     private readonly Dictionary<ulong, (int RefCount, NativeGrant Grant)> _tableExclusiveLocks = [];
@@ -179,6 +189,116 @@ public sealed class ComDatabaseSession : IPublicationTarget
 
     /// <summary>True when this shared session holds a live companion <c>.laccdb</c>/<c>.ldb</c> lock file.</summary>
     public bool HasExternalLockFile => !Exclusive && _lockFile is not null && _nativeLocks is not null;
+
+    /// <summary>
+    /// Establish or join the database-wide page-level vs row-level locking mode sentinel on the companion
+    /// <c>.laccdb</c>/<c>.ldb</c> lock file: the first shared opener wins until the last opener closes
+    /// (<c>evidence/r-q103-ready-gate/lock-xproc-3proc-slots-and-ado-dao-interop-accdb-mdb</c> <c>312b016bb8.a1</c>
+    /// Scenario 2c: DAO opens first so ADO default <c>Execute UPDATE</c> reports peer user/machine;
+    /// <c>evidence/r-q2-ado-misc/results-timeout-lock-wait</c> <c>2e260b57a7.a1</c> and
+    /// <c>evidence/r-oledb-odbc/txn-two-process</c> <c>5e012e129f.a1</c>: ADO default opens first so
+    /// <c>Execute UPDATE</c> reports bare <c>Could not update; currently locked.</c>).
+    /// </summary>
+    public void ConfigureDatabaseLockMode(bool preferRowLevel)
+    {
+        if (Exclusive)
+        {
+            return;
+        }
+        lock (_nativeLockGate)
+        {
+            if (_lockFile is null || _nativeLocks is null || _databaseLockModeGrant is not null)
+            {
+                return;
+            }
+            WindowsNativeRangeAdapter adapter = _nativeLocks;
+            ulong preferredOffset = preferRowLevel ? DatabaseRowModeSentinelOffset : DatabasePageModeSentinelOffset;
+            ulong otherOffset = preferRowLevel ? DatabasePageModeSentinelOffset : DatabaseRowModeSentinelOffset;
+
+            NativeGrant? initMutex = AcquireDatabaseLockModeInitMutex(adapter);
+            try
+            {
+                NativeRangeAcquireResult probeOther = adapter.Acquire(CreateLockFileRequest(otherOffset, 1UL, NativeLockMode.Exclusive));
+                bool effectiveRowLevel;
+                ulong chosenOffset;
+                if (probeOther.Granted && probeOther.Grant is not null)
+                {
+                    adapter.Release(probeOther.Grant);
+                    effectiveRowLevel = preferRowLevel;
+                    chosenOffset = preferredOffset;
+                }
+                else
+                {
+                    effectiveRowLevel = !preferRowLevel;
+                    chosenOffset = otherOffset;
+                }
+
+                NativeRangeAcquireResult sharedSentinel = adapter.Acquire(CreateLockFileRequest(chosenOffset, 1UL, NativeLockMode.Shared));
+                if (sharedSentinel.Granted && sharedSentinel.Grant is not null)
+                {
+                    _databaseLockModeGrant = sharedSentinel.Grant;
+                    _databaseRowLockModeActive = effectiveRowLevel;
+                }
+                else
+                {
+                    _databaseRowLockModeActive = effectiveRowLevel;
+                }
+            }
+            finally
+            {
+                if (initMutex is not null)
+                {
+                    adapter.Release(initMutex);
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Whether the database's active shared locking mode is row-level (established when an ADO row-level opener
+    /// created/joined the <c>.laccdb</c>/<c>.ldb</c> before any page-level opener).
+    /// </summary>
+    public bool IsDatabaseRowLockModeActive()
+    {
+        if (Exclusive)
+        {
+            return false;
+        }
+        lock (_nativeLockGate)
+        {
+            if (_databaseLockModeGrant is not null)
+            {
+                return _databaseRowLockModeActive;
+            }
+            if (_databaseRowLockModeActive)
+            {
+                return true;
+            }
+            if (_lockFile is null || _nativeLocks is null)
+            {
+                return false;
+            }
+            WindowsNativeRangeAdapter adapter = _nativeLocks;
+            NativeGrant? initMutex = AcquireDatabaseLockModeInitMutex(adapter);
+            try
+            {
+                NativeRangeAcquireResult probeRow = adapter.Acquire(CreateLockFileRequest(DatabaseRowModeSentinelOffset, 1UL, NativeLockMode.Exclusive));
+                if (probeRow.Granted && probeRow.Grant is not null)
+                {
+                    adapter.Release(probeRow.Grant);
+                    return false;
+                }
+                return true;
+            }
+            finally
+            {
+                if (initMutex is not null)
+                {
+                    adapter.Release(initMutex);
+                }
+            }
+        }
+    }
 
     /// <summary>
     /// True when another open <see cref="ComDatabaseSession"/> in this process currently holds the OS page lock on
@@ -952,6 +1072,20 @@ public sealed class ComDatabaseSession : IPublicationTarget
                 }
             }
         }
+    }
+
+    private NativeGrant? AcquireDatabaseLockModeInitMutex(WindowsNativeRangeAdapter adapter)
+    {
+        for (int attempt = 0; attempt < 50; attempt++)
+        {
+            NativeRangeAcquireResult res = adapter.Acquire(CreateLockFileRequest(DatabaseLockModeInitMutexOffset, 1UL, NativeLockMode.Exclusive));
+            if (res.Granted && res.Grant is not null)
+            {
+                return res.Grant;
+            }
+            Thread.Sleep(5);
+        }
+        return null;
     }
 
     private NativeRangeRequest CreateLockFileRequest(ulong offset, ulong length, NativeLockMode mode) => new()
@@ -2337,6 +2471,8 @@ public sealed class ComDatabaseSession : IPublicationTarget
             _pageSharedRowLocks.Clear();
             _rowEditLocks.Clear();
             _externalConflictPages.Clear();
+            _databaseLockModeGrant = null;
+            _databaseRowLockModeActive = false;
             writerLock = _writerLockFile;
             _writerLockFile = null;
             lockFile = _lockFile;
