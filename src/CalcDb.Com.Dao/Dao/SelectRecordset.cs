@@ -4622,8 +4622,10 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     /// cursors 2, 4, 8 (q4-getrows-ceiling-accdb, q4-getrows-ceiling-mdb) and for 1, 3, or 4 projected columns on
     /// ACCDB snapshot (4) (q4-getrows-ceiling-cols-accdb), fails before BOF/EOF 3021 and leaves the cursor unchanged
     /// when <c>cols * NumRows * 24 &gt; uint.MaxValue</c>: pairs (1, 178956971), (2, 89478486), (3, 59652324),
-    /// (4, 44739243). Other column/format/cursor combinations keep the small recorded ceilings and refuse above them
-    /// by name.</item>
+    /// (4, 44739243). Across other column counts / cursors 2, 4, 8 without <c>dbForwardOnly</c> option 256 on ACCDB
+    /// and MDB (evidence/r-q105-ready-gate/dao-getrows-large-blocks-and-ceilings-accdb-mdb, 745e81e868.a1), counts up
+    /// to 65,536 are admitted and positioned <c>GetRows(int.MaxValue)</c> fails 3035 leaving EOF False; intermediate
+    /// unrecorded counts and <c>Options &amp; 256</c> above 300 stay refused by name.</item>
     /// <item>BOF, EOF and empty recordsets: 3021 from DAO.Recordset without IErrorInfo (q4-getrows-states-*, q5-route-*).</item>
     /// <item>Row errors: non-Null Decimal(38) 3000 across ACCDB and MDB (2, 4, 8), ACCDB projected-expression errors
     /// (2, 4, 8), and externally deleted base-column row 0 on dynaset at transaction depth 0 (3167) return S_OK
@@ -4634,7 +4636,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     /// array when <c>(NumRows - actualRows) * cols * 24 &gt;= 2^31</c> (q4-getrows-ceiling-cols-accdb: 1 col
     /// 89478489/89478490, 2 cols 44739246/44739247). For 2 columns on MDB/non-snapshot (89478485) and 3 or 4 columns
     /// on ACCDB snapshot (59652323, 44739242), returns the recorded unshrunk array at the exact recorded ceiling and
-    /// refuses the unprobed middle band (<c>NotModelled.GetRowsUnshrunkArray</c>) above 1000000 / 5000.</item>
+    /// refuses the unprobed middle band (<c>NotModelled.GetRowsUnshrunkArray</c>) above 1,000,000 (2 cols), 65,536
+    /// (3-col ACCDB snapshot with rows &gt; 0 and <c>(Options &amp; 256) == 0</c>, r-q105), or 5,000 (4 cols / row-0).</item>
     /// </list>
     /// </summary>
     private CallResult GetRows(nint countArg)
@@ -4701,26 +4704,24 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         }
         else
         {
-            if (count == int.MaxValue && isAccdbSnapshot)
+            bool hasForwardOnlyOpt = (_options & 256) != 0;
+            if (count == int.MaxValue && !hasForwardOnlyOpt && !IsAtEof && !IsAtBof)
             {
+                // evidence/r-q105-ready-gate/dao-getrows-large-blocks-and-ceilings-accdb-mdb (745e81e868.a1 calls 57, 107,
+                // 127, 162, 182, 217, 285, 335, 355, 390, 410, 445): positioned GetRows(int.MaxValue) with Options=0
+                // fails DAO 3035 ("System resource exceeded.") leaving EOF=False across cursors 2, 4, 8 on ACCDB and MDB.
                 return Fail(3035, DaoErrors.SystemResourceExceeded);
             }
-            int countCeiling = IsMdb
-                ? (colCount == 1 && RecordsetType is 2 or 4 && (_options & 256) == 0 ? 10_000 : 300)
-                : RecordsetType switch
-                {
-                    4 => 5000,
-                    2 => 1500,
-                    // evidence/r-par-1/order-recordset-types/r-par-1.order-recordset-types.e232632274.a1.json (calls 69..88):
-                    // 1-column ACCDB dbOpenForwardOnly (type 8, options 0) SELECT admits GetRows(<= 300).
-                    8 => colCount == 1 && _options == 0 ? 300 : 30,
-                    _ => 0,
-                };
+            // evidence/r-q105-ready-gate/dao-getrows-large-blocks-and-ceilings-accdb-mdb (745e81e868.a1 calls 42..249, 270..440):
+            // GetRows(4096), GetRows(10000), and GetRows(65536) succeed across cursors 2, 4, 8 (without dbForwardOnly option 256)
+            // and 1..N columns on both ACCDB and Jet 4 MDB. Options & 256 keeps its prior 300 ceiling, and counts above
+            // 65,536 where the exact 3035 / unshrunk-array boundary is not recorded remain refused by name.
+            int countCeiling = hasForwardOnlyOpt ? 300 : 65_536;
             if (count > countCeiling)
             {
                 return CallResult.Fail(Failure.NotModelled(
                     "NotModelled.GetRowsCountCeiling",
-                    $"GetRows({count}) with {colCount} columns on {(IsMdb ? "MDB" : "ACCDB")} type {RecordsetType} SELECT (exact 3035 threshold is only recorded on x64 for 2 columns across cursors 2/4/8 and 1/3/4 columns on ACCDB snapshot)"));
+                    $"GetRows({count}) with {colCount} columns on {(IsMdb ? "MDB" : "ACCDB")} type {RecordsetType} (options {_options}) SELECT (counts above {countCeiling} where the exact 3035 / unshrunk-array threshold is not recorded)"));
             }
         }
         if (IsAtEof || IsAtBof)
@@ -4897,6 +4898,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                         1 => (long)(count - rows) * 24 >= 0x8000_0000L,
                         2 when isAccdbSnapshot => (long)(count - rows) * 48 >= 0x8000_0000L,
                         2 => count > 1_000_000,
+                        3 when isAccdbSnapshot && rows > 0 && (_options & 256) == 0 => count > 65_536,
                         _ => count > 5000,
                     };
                     if (unprobedOrRow0Large)
@@ -8528,8 +8530,12 @@ internal sealed unsafe class SelectFieldObject : DaoObject
     /// prov-alias-fields-metadata, prov-distinct-distinctrow-plain, prov-aggregate-groupby, prov-union-crosstab,
     /// recordset-field-properties, r-fix-cursor-dao/field-metadata-rw, prov-sources-errors-per-call, r-def-expr-sql/
     /// str-memo-versus-text-expressions).</item>
-    /// <item>Expression: dbFixedField 1 for recorded fixed/binary types 3, 4, 5, 7, 8, 9, 20 and dbVariableField 2 for
-    /// Text 10 (r-def-cursor-dao/prov-alias-fields-metadata, query-field-metadata-expressions, recordset-field-properties,
+    /// <item>Expression: dbFixedField 1 for recorded fixed types 3, 4, 5, 7, 8, 20 and Null-literal/operator 9
+    /// (<see cref="ColumnTypeRule.NullAtOpen"/>; r-def-cursor-dao/query-field-metadata-expressions 7a9ed77bec.a1 call 173),
+    /// dbVariableField 2 for Text 10 and BigInt 16, and dbVariableField 2 on ACCDB Snapshot (4) for <c>IIf</c>
+    /// expression projections of GUID 15, Binary/VarBinary/LongBinary 9 (<see cref="ColumnTypeRule.Bound"/> with null
+    /// SourceTable/SourceField), and DateTime2 26 (evidence/r-q104-ready-gate/dao-recordcount-fetchfailure-and-fieldtype-edges-accdb-mdb
+    /// db321fee93.a1 calls 201-251; r-def-cursor-dao/prov-alias-fields-metadata, recordset-field-properties,
     /// r-fix-cursor-dao/field-metadata-rw, r-expr-1b/meta-conversion-field-types, meta-memo-functions,
     /// meta-text-function-field-types, r-def-expr-sql/str-memo-versus-text-expressions).</item>
     /// <item>Aggregate: 1 for recorded types 3, 4, 7, 8 and 2 for Text 10 (r-def-cursor-dao/query-field-metadata-aggregates,
@@ -8559,9 +8565,25 @@ internal sealed unsafe class SelectFieldObject : DaoObject
                     {
                         return CallResult.Fail(Failure.NotModelled(open ?? "NotModelled.FieldAttributes.FieldType", $"Field.Attributes of the expression column {Column.Name}, whose type is not identified"));
                     }
+                    bool isRecordedAccdbSnapshotIIf = Column.Origin == ColumnOrigin.Expression
+                        && !Column.IsScalarSubquery
+                        && !Recordset.IsMdb
+                        && Recordset.RecordsetType == 4
+                        && Column.SourceTable is null
+                        && Column.SourceField is null;
                     return type switch
                     {
-                        3 or 4 or 5 or 7 or 8 or 9 or 20 => Int32(1),
+                        3 or 4 or 5 or 7 or 8 or 20 => Int32(1),
+                        // r-def-cursor-dao/query-field-metadata-expressions (7a9ed77bec.a1 call 173): Null-literal/operator
+                        // expression (TypeRule == NullAtOpen, Field.Type 9) has Attributes = 1 (dbFixedField).
+                        9 when Column.TypeRule == ColumnTypeRule.NullAtOpen => Int32(1),
+                        // evidence/r-q104-ready-gate/dao-recordcount-fetchfailure-and-fieldtype-edges-accdb-mdb (db321fee93.a1
+                        // calls 201-251): ACCDB Snapshot (4) IIf expression projections of GUID (15), Binary/VarBinary/LongBinary
+                        // (9, TypeRule == Bound, SourceTable/SourceField == null, excluding LiteralKind.Bytes "" and single-col
+                        // Switch), BigInt (16), and DateTime2 (26) report Attributes = 2 (dbVariableField), while Dec18 -> Double (7)
+                        // reports Attributes = 1 (dbFixedField).
+                        9 when Column.TypeRule == ColumnTypeRule.Bound && isRecordedAccdbSnapshotIIf => Int32(2),
+                        15 or 26 when isRecordedAccdbSnapshotIIf => Int32(2),
                         10 or 16 => Int32(2),
                         _ => CallResult.Fail(Failure.NotModelled("NotModelled.FieldAttributes.ExpressionType", $"Field.Attributes of an expression column of DAO type {type} ({Column.Name}: not recorded)")),
                     };

@@ -80,6 +80,8 @@ public enum LinkedTargetError : byte
 /// </summary>
 public sealed class LinkedTargetSession : IDisposable
 {
+    private const int DefaultCachePages = 16_384;
+
     private SessionFile? _file;
     private EncryptedDatabaseFile? _encryptedFile;
 
@@ -193,7 +195,7 @@ public sealed class LinkedTargetSession : IDisposable
                 return null;
             }
             ulong pageCount = file.GetExtent() / (ulong)format.PageSize;
-            PageCache cache = file.CreateCache(format.PageSize, 256, locks: null, cipher, out encryptedFile);
+            PageCache cache = file.CreateCache(format.PageSize, DefaultCachePages, locks: null, cipher, out encryptedFile);
             CatalogSnapshot? catalog = CatalogBootstrap.Open(cache, format, pageCount, out CatalogFailure? catFail, readProperties: true);
             if (catalog is null)
             {

@@ -148,13 +148,13 @@ public sealed unsafe class Wave164AdoTableDirectConflictAndDaoCollectPar1Tests :
             Assert.Equal(7, rows12);
             Assert.Equal(0, first12);
 
-            // Negative boundaries: >300 on 1-col ACCDB type 8 and >30 on 3-col ACCDB type 8 stay refused by name.
+            // Negative boundaries: >65,536 (below int.MaxValue) on 1-col and 3-col ACCDB type 8 stay refused by name (r-q105 745e81e868.a1).
             SelectRecordsetObject rsOver = Recover<SelectRecordsetObject>(Ok(Method(db, "OpenRecordset", "SELECT ins FROM OT3", 8)));
-            AssertNotModelled(Method(rsOver, "GetRows", 301), "NotModelled.GetRowsCountCeiling");
+            AssertNotModelled(Method(rsOver, "GetRows", 65_537), "NotModelled.GetRowsCountCeiling");
             OkVoid(Method(rsOver, "Close"));
 
             SelectRecordsetObject rs3Col = Recover<SelectRecordsetObject>(Ok(Method(db, "OpenRecordset", "SELECT ins, k, k + 1 AS k2 FROM OT3", 8)));
-            AssertNotModelled(Method(rs3Col, "GetRows", 31), "NotModelled.GetRowsCountCeiling");
+            AssertNotModelled(Method(rs3Col, "GetRows", 65_537), "NotModelled.GetRowsCountCeiling");
             OkVoid(Method(rs3Col, "Close"));
 
             DispatchObject errs = Recover<DispatchObject>(Ok(Get(eng, "Errors")));

@@ -214,6 +214,8 @@ public sealed partial class PageCache
     private readonly IPageSource _source;
     private readonly ISpillStore? _spill;
     private readonly FrameSlot[] _slots;
+    private readonly int _framesPerBlock;
+    private int _allocatedSlots;
     private readonly Stack<int> _free = new();
     private readonly Queue<FrameHandle> _scanOrder = new();
     private readonly Dictionary<ImageId, ImageRecord> _directory = [];
@@ -238,6 +240,8 @@ public sealed partial class PageCache
         ArgumentNullException.ThrowIfNull(source);
         ArgumentOutOfRangeException.ThrowIfLessThan(frameCount, 1);
         ArgumentOutOfRangeException.ThrowIfLessThan(pageSize, 1);
+        ArgumentOutOfRangeException.ThrowIfLessThan(framesPerBlock, 1);
+        _ = checked(Math.Min(framesPerBlock, frameCount) * pageSize);
         if (spill is not null && spill.PayloadSize != pageSize)
         {
             throw new ArgumentException($"The spill store holds {spill.PayloadSize}-byte payloads, not {pageSize}.", nameof(spill));
@@ -259,21 +263,11 @@ public sealed partial class PageCache
         PageSize = pageSize;
         _scanAllowance = scanAllowance ?? Math.Max(1, frameCount / 4);
         _maxWaiters = maxWaitersPerLoad;
+        _framesPerBlock = framesPerBlock;
         _slots = new FrameSlot[frameCount];
-        // Stable blocks: the bytes under a pin are never moved or reallocated (II-03 §3.2).
-        for (int first = 0; first < frameCount; first += framesPerBlock)
-        {
-            int count = Math.Min(framesPerBlock, frameCount - first);
-            byte[] block = GC.AllocateArray<byte>(count * pageSize, pinned: true);
-            for (int i = 0; i < count; i++)
-            {
-                _slots[first + i] = new FrameSlot(new Memory<byte>(block, i * pageSize, pageSize));
-            }
-        }
-        for (int i = frameCount - 1; i >= 0; i--)
-        {
-            _free.Push(i);
-        }
+        // Stable blocks (II-03 §3.2) are allocated lazily on demand in AllocateNextBlock() so a large frame cap
+        // (e.g. 16,384 frames = 64 MiB) consumes only the blocks actually touched by small databases while never
+        // moving or reallocating bytes under any pin.
     }
 
     public ulong FileIncarnation { get; }
@@ -413,6 +407,30 @@ public sealed partial class PageCache
     public int PageSize { get; }
 
     public int FrameCount => _slots.Length;
+
+    /// <summary>Number of frame slots backed by allocated pinned blocks so far (grows on demand up to <see cref="FrameCount"/>).</summary>
+    public int AllocatedFrameCount
+    {
+        get
+        {
+            lock (_latch)
+            {
+                return _allocatedSlots;
+            }
+        }
+    }
+
+    /// <summary>Total bytes currently backed by demand-allocated pinned frame blocks.</summary>
+    public long AllocatedFrameBytes
+    {
+        get
+        {
+            lock (_latch)
+            {
+                return (long)_allocatedSlots * PageSize;
+            }
+        }
+    }
 
     /// <summary>The stored/decoded representation of each page (T-PAGER-14).</summary>
     public IPageCodec Codec { get; }
@@ -1146,7 +1164,7 @@ public sealed partial class PageCache
         {
             return -1;
         }
-        for (int i = 0; i < _slots.Length; i++)
+        for (int i = 0; i < _allocatedSlots; i++)
         {
             FrameSlot f = _slots[i];
             if (f.State is FrameState.Immutable or FrameState.MutablePrivate && f.Pins == 0 && f.IoReferences == 0 && f.Handoff == 0
@@ -1255,11 +1273,16 @@ public sealed partial class PageCache
         ReleaseFrame(slot);
     }
 
-    /// <summary>A free frame, a scan frame over the scan allowance, or a CLOCK victim; null when none can be reused.</summary>
+    /// <summary>A free frame, a demand-allocated block frame, a scan frame over the scan allowance, or a CLOCK victim; null when none can be reused.</summary>
     private int? ReserveFrame(AdmissionClass admission)
     {
         if (_free.Count > 0)
         {
+            return _free.Pop();
+        }
+        if (_allocatedSlots < _slots.Length)
+        {
+            AllocateNextBlock();
             return _free.Pop();
         }
         if (admission == AdmissionClass.Scan && _scanFrames >= _scanAllowance)
@@ -1283,15 +1306,37 @@ public sealed partial class PageCache
         return TryReclaim();
     }
 
+    /// <summary>Allocate the next pinned frame block on demand under the latch (stable address for the cache's lifetime; II-03 §3.2).</summary>
+    private void AllocateNextBlock()
+    {
+        int first = _allocatedSlots;
+        int count = Math.Min(_framesPerBlock, _slots.Length - first);
+        byte[] block = GC.AllocateArray<byte>(checked(count * PageSize), pinned: true);
+        for (int i = 0; i < count; i++)
+        {
+            _slots[first + i] = new FrameSlot(new Memory<byte>(block, i * PageSize, PageSize));
+        }
+        _allocatedSlots = first + count;
+        for (int i = count - 1; i >= 0; i--)
+        {
+            _free.Push(first + i);
+        }
+    }
+
     /// <summary>TryReclaim (II-03 §4.3): at most twice the frame count of probes, so an all-pinned cache terminates.</summary>
     private int? TryReclaim()
     {
-        int limit = 2 * _slots.Length;
+        int slotCount = _allocatedSlots;
+        if (slotCount == 0)
+        {
+            return null;
+        }
+        int limit = 2 * slotCount;
         for (int probe = 0; probe < limit; probe++)
         {
             _probes++;
             int candidate = _clockHand;
-            _clockHand = (_clockHand + 1) % _slots.Length;
+            _clockHand = (_clockHand + 1) % slotCount;
             if (!Reclaimable(candidate))
             {
                 continue;
@@ -1531,7 +1576,28 @@ public sealed partial class PageCache
         {
             lock (_latch)
             {
-                int resident = _slots.Count(s => s.State is FrameState.Immutable or FrameState.MutablePrivate or FrameState.SpillInFlight);
+                int resident = 0, pinnedFrames = 0, totalPins = 0, loadingFrames = 0, retainedFrames = 0;
+                for (int i = 0; i < _allocatedSlots; i++)
+                {
+                    FrameSlot s = _slots[i];
+                    if (s.State is FrameState.Immutable or FrameState.MutablePrivate or FrameState.SpillInFlight)
+                    {
+                        resident++;
+                    }
+                    if (s.Pins > 0)
+                    {
+                        pinnedFrames++;
+                        totalPins += s.Pins;
+                    }
+                    if (s.State == FrameState.Loading)
+                    {
+                        loadingFrames++;
+                    }
+                    else if (s.Record is { Source: ImageSource.ResidentOnly })
+                    {
+                        retainedFrames++;
+                    }
+                }
                 return new CacheCounters
                 {
                     Hits = _hits,
@@ -1555,11 +1621,11 @@ public sealed partial class PageCache
                     Publications = _publications,
                     ResidentImages = resident,
                     ResidentImageBytes = (long)resident * PageSize,
-                    PinnedFrames = _slots.Count(s => s.Pins > 0),
-                    TotalPins = _slots.Sum(s => s.Pins),
+                    PinnedFrames = pinnedFrames,
+                    TotalPins = totalPins,
                     ScanFrames = _scanFrames,
-                    LoadingFrames = _slots.Count(s => s.State == FrameState.Loading),
-                    RetainedFrames = _slots.Count(s => s.Record is { Source: ImageSource.ResidentOnly } && s.State != FrameState.Loading),
+                    LoadingFrames = loadingFrames,
+                    RetainedFrames = retainedFrames,
                     ReservedFrames = _reserved,
                     RegisteredViews = _viewCount,
                 };

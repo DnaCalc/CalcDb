@@ -1022,9 +1022,32 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         {
             return Fail(3001, DaoErrors.InvalidArgument);
         }
-        if (table.Index is not { } logical || table.Table.PhysicalOf(logical) is not { } physical)
+        if (table.Index is not { } logical)
         {
             return Fail(3019, DaoErrors.NoCurrentIndex);
+        }
+        PhysicalIndex? physical;
+        ColumnDescriptor?[] keyColumns;
+        if (ReferenceEquals(_cachedSeekLogical, logical) && _cachedSeekPhysical is not null && _cachedSeekKeyColumns is not null)
+        {
+            physical = _cachedSeekPhysical;
+            keyColumns = _cachedSeekKeyColumns;
+        }
+        else
+        {
+            physical = table.Table.PhysicalOf(logical);
+            if (physical is null)
+            {
+                return Fail(3019, DaoErrors.NoCurrentIndex);
+            }
+            keyColumns = new ColumnDescriptor?[physical.Columns.Count];
+            for (int c = 0; c < keyColumns.Length; c++)
+            {
+                keyColumns[c] = table.KeyColumn(c);
+            }
+            _cachedSeekLogical = logical;
+            _cachedSeekPhysical = physical;
+            _cachedSeekKeyColumns = keyColumns;
         }
         int given = 0;
         while (1 + given < args.Length && args[1 + given] != 0)
@@ -1051,7 +1074,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
                 // (r-cursor-1/seek-arguments call 89, r-q-cursor-dao/seek-omission-positions) truncates to an empty
                 // prefix and matches the first row. Nullable or Yes/No 1-column indexes (which would discriminate
                 // Null-key lookup vs unconditional NoMatch) and non-"=" operators stay refused by name.
-                ColumnDescriptor? soleColumn = columns == 1 ? table.KeyColumn(0) : null;
+                ColumnDescriptor? soleColumn = columns == 1 ? keyColumns[0] : null;
                 bool requiredIndex = physical.Required(Database.Format.IndexDescriptor);
                 if (op.Value != SeekOperator.Equal
                     || columns != 1
@@ -1086,7 +1109,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         Span<SeekKey> keys = (_seekKeys ??= new SeekKey[MaxSeekKeys]).AsSpan(0, Math.Min(given, columns));
         for (int i = 0; i < keys.Length; i++)
         {
-            ColumnDescriptor? column = table.KeyColumn(i);
+            ColumnDescriptor? column = keyColumns[i];
             // Key1 (p1) admits one-level ByRef (typed VT_BYREF|T and VT_BYREF|VT_VARIANT) as by-value on ACCDB
             // (r-q2-cursor-dao/byref-dao-move-seek call 46); MDB, nested ByRef and ByRef on Key2..Key13 are refused by name.
             NativeVariant* rawKey = Args.Cell(args[1 + i]);
@@ -1140,6 +1163,9 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     private SeekKey[]? _seekKeys;
     private char[]?[]? _seekText;
     private byte[]?[]? _seekBytes;
+    private LogicalIndex? _cachedSeekLogical;
+    private PhysicalIndex? _cachedSeekPhysical;
+    private ColumnDescriptor?[]? _cachedSeekKeyColumns;
 
     /// <summary>Why a Seek argument gives no key value.</summary>
     private enum KeyArgumentFailure
@@ -1355,6 +1381,61 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             // DAO Seek on BigInt and DateTime2 indexes fails 3421 ("Data type conversion error.") on all non-Null args.
             failure = KeyArgumentFailure.Conversion;
             return null;
+        }
+        // Fast path for already-matching scalar VarTypes: avoids VariantChangeTypeEx P/Invoke on every steady Seek call.
+        switch (type)
+        {
+            case NativeTypes.Long when vt == VarType.I4:
+                return new SeekKey(new KeyValue(KeyValueKind.Integer, Integer: (int)v->Int64));
+            case NativeTypes.Long when vt == VarType.I2:
+                return new SeekKey(new KeyValue(KeyValueKind.Integer, Integer: (short)v->Int64));
+            case NativeTypes.Long when vt == VarType.UI1:
+                return new SeekKey(new KeyValue(KeyValueKind.Integer, Integer: (byte)v->Int64));
+            case NativeTypes.Integer when vt == VarType.I2:
+                return new SeekKey(new KeyValue(KeyValueKind.Integer, Integer: (short)v->Int64));
+            case NativeTypes.Integer when vt == VarType.UI1:
+                return new SeekKey(new KeyValue(KeyValueKind.Integer, Integer: (byte)v->Int64));
+            case NativeTypes.Integer when vt == VarType.I4:
+                {
+                    int i4 = (int)v->Int64;
+                    if (i4 is < short.MinValue or > short.MaxValue)
+                    {
+                        failure = KeyArgumentFailure.Conversion;
+                        return null;
+                    }
+                    return new SeekKey(new KeyValue(KeyValueKind.Integer, Integer: i4));
+                }
+            case NativeTypes.Byte when vt == VarType.UI1:
+                return new SeekKey(new KeyValue(KeyValueKind.Integer, Integer: (byte)v->Int64));
+            case NativeTypes.Byte when vt == VarType.I2:
+                {
+                    short i2 = (short)v->Int64;
+                    if (i2 is < 0 or > 255)
+                    {
+                        failure = KeyArgumentFailure.Conversion;
+                        return null;
+                    }
+                    return new SeekKey(new KeyValue(KeyValueKind.Integer, Integer: i2));
+                }
+            case NativeTypes.Byte when vt == VarType.I4:
+                {
+                    int i4 = (int)v->Int64;
+                    if (i4 is < 0 or > 255)
+                    {
+                        failure = KeyArgumentFailure.Conversion;
+                        return null;
+                    }
+                    return new SeekKey(new KeyValue(KeyValueKind.Integer, Integer: i4));
+                }
+            case NativeTypes.Double when vt == VarType.R8:
+            case NativeTypes.DateTime when vt == VarType.Date:
+                return new SeekKey(new KeyValue(KeyValueKind.FloatBits, Bits: (ulong)v->Int64));
+            case NativeTypes.Single when vt == VarType.R4:
+                return new SeekKey(new KeyValue(KeyValueKind.FloatBits, Bits: (uint)*(int*)&v->Int64));
+            case NativeTypes.Currency when vt == VarType.Currency:
+                return new SeekKey(new KeyValue(KeyValueKind.ScaledCurrency, Integer: v->Int64));
+            case NativeTypes.Boolean when vt == VarType.Bool:
+                return new SeekKey(new KeyValue(KeyValueKind.Boolean, Boolean: (short)v->Int64 != 0));
         }
         VarType? target = type switch
         {
@@ -1814,6 +1895,23 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         if (CloneRequeried("GetRows") is { } cloneRequeried)
         {
             return cloneRequeried;
+        }
+        if (count == int.MaxValue)
+        {
+            // evidence/r-q105-ready-gate/dao-getrows-large-blocks-and-ceilings-accdb-mdb (745e81e868.a1 calls 236-239, 464-467):
+            // positioned dbOpenTable (type 1) GetRows(int.MaxValue) fails DAO 3035 ("System resource exceeded.") leaving
+            // EOF=False on ACCDB and Jet 4 MDB; table-opened types 2/4/8 and empty/BOF/EOF int.MaxValue stay refused by name.
+            return RecordsetType == 1 && !Cursor.Eof && !_noCurrentAfterDeletedBookmark && !Cursor.Bof
+                ? Fail(3035, DaoErrors.SystemResourceExceeded)
+                : CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.GetRowsCountCeiling",
+                    $"GetRows({count}) on a {(IsMdb ? "MDB" : "ACCDB")} type {RecordsetType} table recordset (eof={Cursor.Eof}, bof={Cursor.Bof}; only positioned dbOpenTable is recorded)"));
+        }
+        if (count > 1_000_000)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.GetRowsCountCeiling",
+                $"GetRows({count}) on a {(IsMdb ? "MDB" : "ACCDB")} type {RecordsetType} table recordset (counts above 1,000,000 below int.MaxValue are not recorded)"));
         }
         if (Cursor.Eof || _noCurrentAfterDeletedBookmark)
         {

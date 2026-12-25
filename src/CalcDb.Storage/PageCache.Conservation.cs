@@ -37,9 +37,19 @@ public sealed partial class PageCache
         {
             List<string> violations = [];
             int pins = 0, reserved = 0, free = 0, scanFrames = 0;
-            for (int i = 0; i < _slots.Length; i++)
+            if (_allocatedSlots < 0 || _allocatedSlots > _slots.Length)
             {
-                FrameSlot f = _slots[i];
+                violations.Add($"Allocated slot count {_allocatedSlots} is outside 0..{_slots.Length}.");
+            }
+            int boundedAllocated = Math.Clamp(_allocatedSlots, 0, _slots.Length);
+            for (int i = 0; i < boundedAllocated; i++)
+            {
+                FrameSlot? f = _slots[i];
+                if (f is null)
+                {
+                    violations.Add($"Allocated slot {i} has no FrameSlot instance.");
+                    continue;
+                }
                 pins += f.Pins;
                 if (BitOperations.PopCount(f.LeaseMask) > f.Pins)
                 {
@@ -77,6 +87,13 @@ public sealed partial class PageCache
                             violations.Add($"Frame {i} keeps an I/O reference outside I/O.");
                         }
                         break;
+                }
+            }
+            for (int i = boundedAllocated; i < _slots.Length; i++)
+            {
+                if (_slots[i] is not null)
+                {
+                    violations.Add($"Unallocated tail slot {i} already holds a FrameSlot instance.");
                 }
             }
             if (free != _free.Count)
@@ -117,7 +134,7 @@ public sealed partial class PageCache
                 {
                     violations.Add($"Image {record.Id} is owned but has no frame, load or spill record: its bytes are lost.");
                 }
-                if (record.Ready is { } ready && _slots[ready.Slot].Record != record)
+                if (record.Ready is { } ready && (ready.Slot < 0 || ready.Slot >= boundedAllocated || _slots[ready.Slot]?.Record != record))
                 {
                     violations.Add($"Image {record.Id} names frame {ready.Slot}, which is bound elsewhere.");
                 }
