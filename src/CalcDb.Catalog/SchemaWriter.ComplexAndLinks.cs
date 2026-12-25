@@ -822,8 +822,9 @@ public sealed partial class SchemaWriter
 
         IReadOnlyList<uint> sessionReserved = workspace.SessionReservedPages(_cache);
         ulong extent = _pageCount;
+        DeferredCatalogCommit? priorDeferred = null;
         DeferredCatalogCommitKind? allowedPendingKind =
-            workspace.TryPeekDeferredCatalogCommit(_cache, out DeferredCatalogCommit? priorDeferred)
+            workspace.TryPeekDeferredCatalogCommit(_cache, out priorDeferred)
             && priorDeferred!.Kind == DeferredCatalogCommitKind.TableDefAppend
                 ? DeferredCatalogCommitKind.TableDefAppend
                 : null;
@@ -855,6 +856,16 @@ public sealed partial class SchemaWriter
                 sessionReserved,
                 out extent),
             allowPendingDeferredKind: allowedPendingKind);
+        if (Published(outcome)
+            && priorDeferred is { Kind: DeferredCatalogCommitKind.TableDefAppend }
+            && priorDeferred.PendingTableDefPage == table.FirstPage
+            && priorDeferred.Edits.All(e => e.Page == table.FirstPage && e.Delta is NoOpPageDelta))
+        {
+            // evidence/r-q101-ready-gate/edit-complex-row-delete-accdb (c0d0f99ec8.a1 calls 23-24, 40):
+            // CompileMemoAppendOnly just published the host TableDef page, superseding the no-op TableDefAppend
+            // deferred commit queued by the preceding attached Memo Fields.Append on that same table.
+            workspace.ClearDeferredCatalogCommit(_cache);
+        }
         return new SchemaOutcome(null, outcome, extent, PublishedAny: Published(outcome));
     }
 

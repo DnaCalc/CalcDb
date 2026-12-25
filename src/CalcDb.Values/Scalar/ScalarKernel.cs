@@ -510,15 +510,13 @@ public static unsafe partial class ScalarKernel
         switch (origin)
         {
             case BooleanOrigin.StoredField:
-                // r-q43-schema-lval-index/bool-cmp-origin-accdb: stored YESNO fails 3464 against text (all 6 ops),
-                // compares numerically -1/0 against numbers; vs Date/Time is open (qualified.md R-EXPR-1 Branch B).
+                // r-q43-schema-lval-index/bool-cmp-origin-accdb: stored YESNO fails 3464 against text (all 6 ops) and
+                // compares numerically -1/0 against numbers.
+                // evidence/r-q103-ready-gate/expr-textcompare-boolcmp-and-functions-accdb (fff30e6a54.a1 calls 159-160 bc_dt,
+                // 187-188 bc_w4): stored YESNO also compares numerically -1/0 against DateTime across all 6 operators.
                 if (otherTag == VarType.Bstr)
                 {
                     return Fail(d, AceError.TypeMismatch);
-                }
-                if (otherTag == VarType.Date)
-                {
-                    return Open(d, NotModelledCase.BooleanComparison);
                 }
                 return CompareNumeric(d, a, b, c);
 

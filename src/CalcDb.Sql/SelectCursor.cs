@@ -454,8 +454,9 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
     {
         if (plan.WithOwnerAccess && !plan.IsCrosstab)
         {
-            // evidence/r-q-expr-sql/act-owneraccess-routes (#13..#63 ACCDB, #153..#203 MDB) & r-sql-2-3/act-owneraccess:
-            // only plain single-table (or FROM-less) SELECT ... WITH OWNERACCESS OPTION is recorded.
+            // evidence/r-q-expr-sql/act-owneraccess-routes (#13..#63 ACCDB, #153..#203 MDB), r-sql-2-3/act-owneraccess,
+            // and evidence/r-q103-ready-gate/sql-syntax-roworder-and-ddl-fieldname-pair-accdb-mdb (d0faa914be.a1 calls 116-117, 122-123):
+            // plain single-table (or FROM-less) SELECT ... [ORDER BY ...] WITH OWNERACCESS OPTION is recorded.
             bool plainOwnerAccess = !plan.IsUnion
                 && plan.Sources.Count <= 1
                 && plan.Sources.All(static s => s.Subquery is null)
@@ -465,11 +466,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 && plan.Where is null
                 && plan.Keys.Count == 0
                 && plan.Aggregates.Count == 0
-                && plan.Having is null
-                && plan.Order.Count == 0;
+                && plan.Having is null;
             if (!plainOwnerAccess)
             {
-                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.WithOwnerAccessOption", "WITH OWNERACCESS OPTION on a query with clauses beyond plain single-table SELECT");
+                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.WithOwnerAccessOption", "WITH OWNERACCESS OPTION on a query with clauses beyond plain single-table SELECT [ORDER BY]");
                 return false;
             }
         }
@@ -9045,7 +9045,18 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             {
                 if (plan.Order.Count > 0)
                 {
-                    return false;
+                    // evidence/r-q103-ready-gate/sql-syntax-roworder-and-ddl-fieldname-pair-accdb-mdb (d0faa914be.a1 calls 16-22 ACCDB,
+                    // 289-290 MDB): 2-table INNER JOIN DISTINCTROW with ORDER BY over the sole contributing source is admitted;
+                    // LEFT JOIN with ORDER BY or ORDER BY referencing the non-contributing source stays refused.
+                    if (plan.Top is not null
+                        || plan.Tree is not JoinNode { Kind: JoinKind.Inner }
+                        || !plan.Order.All(o =>
+                            !o.Program.UsesSubqueries
+                            && !o.Program.UsesDomainFunctions
+                            && o.Program.Fields.All(f => f.Source == sole)))
+                    {
+                        return false;
+                    }
                 }
                 // r-sql-2-3/dr-whole-row #5, #17; dr-participation #5, #21, #25, #29; dr-long-values #5;
                 // dr-calc-saved-outer #9, #25; dr-updatable #5: single contributing base source deduplicates by RowId.

@@ -117,11 +117,12 @@ public static class QuerySql
         if (ownerAccess && (family != QueryFamily.Select || (options & ~OwnerAccess) != 0
             || q.Role(QueryAttributes.Parameter).Any()
             || q.Role(QueryAttributes.Where).Any()
-            || q.Role(QueryAttributes.OrderBy).Any()
+            || q.Role(QueryAttributes.GroupBy).Any()
+            || q.Role(QueryAttributes.Having).Any()
             || q.Role(QueryAttributes.Join).Any()
             || q.Role(QueryAttributes.Source).ToArray() is not [{ Name1: not null, Expression: null }]))
         {
-            return RenderedSql.Refuse("WITH OWNERACCESS OPTION combined with non-SELECT, PARAMETERS, WHERE, ORDER BY, multiple/derived sources, JOIN, or other SELECT option bits (only plain single-table SELECT WITH OWNERACCESS OPTION is observed in r-q50-jk44-ddl-vis/ddl-view-create-drop-accdb, ddl-view-create-drop-mdb)");
+            return RenderedSql.Refuse("WITH OWNERACCESS OPTION combined with non-SELECT, PARAMETERS, WHERE, GROUP BY, HAVING, multiple/derived sources, JOIN, or other SELECT option bits (only plain single-table SELECT [ORDER BY] WITH OWNERACCESS OPTION is observed in r-q50-jk44-ddl-vis/ddl-view-create-drop-accdb, ddl-view-create-drop-mdb, and r-q103-ready-gate/sql-syntax-roworder-and-ddl-fieldname-pair-accdb-mdb)");
         }
         short selectOptions = (short)(options & ~OwnerAccess);
         QueryRow[] outputs = [.. q.Role(QueryAttributes.Output)];

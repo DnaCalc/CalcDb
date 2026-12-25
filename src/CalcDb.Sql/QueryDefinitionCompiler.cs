@@ -292,11 +292,10 @@ public static class QueryDefinitionCompiler
                 || select.Where is not null
                 || select.GroupBy.Count > 0
                 || select.Having is not null
-                || select.OrderBy.Count > 0
                 || select.From.Count != 1
                 || select.From[0] is not NamedSource))
         {
-            return Open("NotModelled.QueryDefOwnerAccess", "CreateQueryDef combining WITH OWNERACCESS OPTION with other clauses, multiple sources, derived table, or JOIN (only plain SELECT WITH OWNERACCESS OPTION is observed in r-q50-jk44-ddl-vis/ddl-view-create-drop-*)");
+            return Open("NotModelled.QueryDefOwnerAccess", "CreateQueryDef combining WITH OWNERACCESS OPTION with other clauses, multiple sources, derived table, or JOIN (only plain single-table SELECT [ORDER BY] WITH OWNERACCESS OPTION is observed in r-q50-jk44-ddl-vis/ddl-view-create-drop-* and r-q103-ready-gate/sql-syntax-roworder-and-ddl-fieldname-pair-accdb-mdb)");
         }
         bool allowZeroSources = startFlag == 0
             && select.From.Count == 0
@@ -325,11 +324,6 @@ public static class QueryDefinitionCompiler
             b.Add(QueryAttributes.Output, flag: 0, name1: item.Alias, expression: item.Expression!.Text(src));
         }
         EmitFrom(b, sources, joins);
-        if (select.WithOwnerAccess)
-        {
-            // r-q50-jk44-ddl-vis/ddl-view-create-drop-accdb, ddl-view-create-drop-mdb V2: Options(0x03, Flag=0x0004).
-            b.Add(QueryAttributes.Options, flag: OptionOwnerAccess);
-        }
         if (select.Where is { } where)
         {
             b.Add(QueryAttributes.Where, expression: where.Text(src));
@@ -348,6 +342,13 @@ public static class QueryDefinitionCompiler
         {
             // r-q39-querydef-bytes/select-where-order-accdb/mdb: DESC stores Name1 = "d", ASC stores Name1 = null.
             b.Add(QueryAttributes.OrderBy, name1: order.Descending ? "d" : null, expression: order.Expression.Text(src));
+        }
+        if (select.WithOwnerAccess)
+        {
+            // r-q50-jk44-ddl-vis/ddl-view-create-drop-accdb, ddl-view-create-drop-mdb V2 &
+            // evidence/r-q103-ready-gate/sql-syntax-roworder-and-ddl-fieldname-pair-accdb-mdb (d0faa914be.a1 QOwner):
+            // Options(0x03, Flag=0x0004) follows OrderBy(0x0B), last in MSysQueries.
+            b.Add(QueryAttributes.Options, flag: OptionOwnerAccess);
         }
         if (select.Predicate == SelectPredicate.Distinct && select.Top is not null)
         {

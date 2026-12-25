@@ -1893,7 +1893,13 @@ public sealed unsafe partial class BoundExpression : IDisposable
             }
             else if (_active.TextOrder is { } textOrder)
             {
-                TextSearchStatus searchStatus = TrySearchText(s1[(start - 1)..], s2, textOrder, isInStr: true, out int relPos);
+                // evidence/r-q103-ready-gate/expr-textcompare-boolcmp-and-functions-accdb (fff30e6a54.a1 calls 53-54 Row 3):
+                // omitted compare (n < 4) uses database collation ('ß' matches 'ss' -> 5), whereas explicit compare 1
+                // does not match 'ß' against 'ss' (-> 12); compare 3 with 'ß'/'ss' is unrecorded and stays refused.
+                SharpSMode sharpS = n < 4
+                    ? SharpSMode.Expand
+                    : compare == 1 ? SharpSMode.Skip : SharpSMode.Refuse;
+                TextSearchStatus searchStatus = TrySearchText(s1[(start - 1)..], s2, textOrder, isInStr: true, sharpS, out int relPos, out _);
                 if (searchStatus == TextSearchStatus.UnrecordedSortOrder)
                 {
                     LastFailure = ExpressionFailure.Open(
@@ -1943,11 +1949,12 @@ public sealed unsafe partial class BoundExpression : IDisposable
     /// <summary>
     /// InStrRev(stringcheck, stringmatch[, start[, compare]]) (r-expr-1/inv-string-functions call 65-66,
     /// r-expr-1b/null-propagation-functions calls 95, 99, r-expr-1b/info-result-vartype-numeric calls 179-180,
-    /// r-expr-1b/str-instr-compare-modes calls 123-171): 2..4 arguments; Null stringcheck, stringmatch, or start
-    /// fails 3464 ("Data type mismatch in criteria expression."); start = 0 or start &lt; -1 fails 5 ("Invalid
-    /// procedure call"); start = -1 (default) searches from the end; start &gt; Len(stringcheck) or empty stringcheck
-    /// returns 0; empty stringmatch returns effective start; compare defaults to 0 (binary), 1 uses host TextOrder,
-    /// other compare values are refused by name. Returns VT_I4 (Long).
+    /// r-expr-1b/str-instr-compare-modes calls 123-171,
+    /// evidence/r-q103-ready-gate/expr-textcompare-boolcmp-and-functions-accdb fff30e6a54.a1 calls 71-84): 2..4 arguments;
+    /// Null stringcheck, stringmatch, start, or compare fails 3464 ("Data type mismatch in criteria expression.");
+    /// start = 0, start &lt; -1, or compare &lt; 0 fails 5 ("Invalid procedure call"); start = -1 (default) searches from the end;
+    /// start &gt; Len(stringcheck) or empty stringcheck returns 0; empty stringmatch returns effective start; compare defaults
+    /// to 1 (text compare), 0 is binary, 1/2/3 use host TextOrder, compare &gt; 3 is refused by name. Returns VT_I4 (Long).
     /// </summary>
     private bool InStrRev(ref int sp, Instruction ins, out ScalarOutcome result)
     {
@@ -2012,13 +2019,16 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     return false;
                 }
             }
-            int compare = 0;
+            // evidence/r-q103-ready-gate/expr-textcompare-boolcmp-and-functions-accdb (fff30e6a54.a1 calls 71-72, 75, 79-80, 83):
+            // omitted compare defaults to case-insensitive text compare (1); compare 0 is binary; 1, 2, and 3 use text compare;
+            // compare < 0 fails 5; Null compare fails 3464; compare > 3 stays NotModelledCase.TextCompareMode.
+            int compare = 1;
             if (n == 4)
             {
                 NativeVariant vCompare = _stack[first + 3].Value;
                 if (vCompare.Vt == (ushort)VarType.Null)
                 {
-                    result = ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.TextCompareMode, site, ScalarOperation.Mid));
+                    result = ScalarOutcome.Fail(ScalarFailure.Ace(AceError.TypeMismatch, site, ScalarOperation.Mid));
                     return true;
                 }
                 ScalarOutcome cm = ScalarKernel.Apply(_descriptors[d + 3], vCompare, _active);
@@ -2028,7 +2038,12 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     return true;
                 }
                 compare = (int)cm.Value.Int64;
-                if (compare is not (0 or 1))
+                if (compare < 0)
+                {
+                    result = ScalarOutcome.Fail(ScalarFailure.Ace(AceError.InvalidProcedureCall, site, ScalarOperation.Mid));
+                    return true;
+                }
+                if (compare > 3)
                 {
                     result = ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.TextCompareMode, site, ScalarOperation.Mid));
                     return true;
@@ -2048,35 +2063,115 @@ public sealed unsafe partial class BoundExpression : IDisposable
                 {
                     pos = effStart;
                 }
-                else if (s2.Length <= effStart)
+                else
                 {
                     ReadOnlySpan<char> slice = s1[..effStart];
                     if (compare == 0)
                     {
-                        int idx = slice.LastIndexOf(s2, StringComparison.Ordinal);
-                        pos = idx < 0 ? 0 : idx + 1;
+                        if (s2.Length <= effStart)
+                        {
+                            int idx = slice.LastIndexOf(s2, StringComparison.Ordinal);
+                            pos = idx < 0 ? 0 : idx + 1;
+                        }
                     }
                     else if (_active.TextOrder is { } textOrder)
                     {
-                        if (ContainsHalfwidthOrFullwidth(s1) || ContainsHalfwidthOrFullwidth(s2))
+                        bool allowWidthMismatch = n < 4 || compare is 1 or 2;
+                        bool checkWidthFold = ContainsHalfwidthOrFullwidth(slice) || ContainsHalfwidthOrFullwidth(s2);
+                        int sliceVarChars = CountVariableLengthCollationChars(slice);
+                        bool needleHasVarChars = ContainsVariableLengthCollationChar(s2);
+                        int maxWindow = Math.Max(s2.Length * 3, s2.Length + sliceVarChars);
+                        for (int i = effStart - 1; i >= 0; i--)
                         {
-                            LastFailure = ExpressionFailure.Open(
-                                ExpressionPhase.Evaluate,
-                                "NotModelled.InStrWidthFold",
-                                "InStrRev text compare with halfwidth/fullwidth form is not recorded");
-                            return false;
+                            bool hasFixedWindow = i + s2.Length <= effStart;
+                            bool exactOrdinalMatch = hasFixedWindow && slice.Slice(i, s2.Length).Equals(s2, StringComparison.Ordinal);
+                            // Check variable-length windows before accepting fixedWindow (mirrors TrySearchText)
+                            // so trailing zero-weight format chars (e.g. U+00AD, U+FEFF) or s2.Length > effStart
+                            // expansions (e.g. InStrRev("ß", "ss")) stay refused as NotModelled.InStrVariableLengthCollation.
+                            if (sliceVarChars > 0 || needleHasVarChars)
+                            {
+                                int limit = Math.Min(effStart - i, maxWindow);
+                                int startW = exactOrdinalMatch ? s2.Length + 1 : 1;
+                                for (int w = startW; w <= limit; w++)
+                                {
+                                    if (w == s2.Length)
+                                    {
+                                        continue;
+                                    }
+                                    ReadOnlySpan<char> window = slice.Slice(i, w);
+                                    if (!needleHasVarChars && !ContainsVariableLengthCollationChar(window))
+                                    {
+                                        continue;
+                                    }
+                                    if (!textOrder.TryCompare(window, s2, out int varCmp))
+                                    {
+                                        LastFailure = ExpressionFailure.Open(
+                                            ExpressionPhase.Evaluate,
+                                            "NotModelled.SortOrder",
+                                            $"InStrRev text compare outside recorded non-General repertoire ({textOrder.Identity})");
+                                        return false;
+                                    }
+                                    if (varCmp == 0)
+                                    {
+                                        LastFailure = ExpressionFailure.Open(
+                                            ExpressionPhase.Evaluate,
+                                            "NotModelled.InStrVariableLengthCollation",
+                                            "InStrRev text compare with variable-length collation equivalence is not recorded");
+                                        return false;
+                                    }
+                                }
+                            }
+                            if (hasFixedWindow)
+                            {
+                                ReadOnlySpan<char> fixedWindow = slice.Slice(i, s2.Length);
+                                int cmp;
+                                if (exactOrdinalMatch)
+                                {
+                                    cmp = 0;
+                                }
+                                else if (!textOrder.TryCompare(fixedWindow, s2, out cmp))
+                                {
+                                    LastFailure = ExpressionFailure.Open(
+                                        ExpressionPhase.Evaluate,
+                                        "NotModelled.SortOrder",
+                                        $"InStrRev text compare outside recorded non-General repertoire ({textOrder.Identity})");
+                                    return false;
+                                }
+                                if (cmp == 0)
+                                {
+                                    if (checkWidthFold
+                                        && (ContainsHalfwidthOrFullwidth(fixedWindow) || ContainsHalfwidthOrFullwidth(s2))
+                                        && !exactOrdinalMatch)
+                                    {
+                                        // evidence/r-q103-ready-gate/expr-textcompare-boolcmp-and-functions-accdb (fff30e6a54.a1 calls 71-72 Rows 5-6):
+                                        // fullwidth/ASCII width mismatch does not match in InStrRev omitted/1/2 text compare (returns 0);
+                                        // compare == 3 with fullwidth stays refused as NotModelled.InStrWidthFold.
+                                        if (allowWidthMismatch && HasWidthMismatch(fixedWindow, s2))
+                                        {
+                                            continue;
+                                        }
+                                        LastFailure = ExpressionFailure.Open(
+                                            ExpressionPhase.Evaluate,
+                                            "NotModelled.InStrWidthFold",
+                                            "InStrRev text compare with halfwidth/fullwidth form is not recorded");
+                                        return false;
+                                    }
+                                    if (i + s2.Length < slice.Length && IsCombiningMark(slice[i + s2.Length]))
+                                    {
+                                        LastFailure = ExpressionFailure.Open(
+                                            ExpressionPhase.Evaluate,
+                                            "NotModelled.InStrVariableLengthCollation",
+                                            "InStrRev text compare with variable-length collation equivalence is not recorded");
+                                        return false;
+                                    }
+                                    pos = i + 1;
+                                    break;
+                                }
+                            }
                         }
-                        if (CountVariableLengthCollationChars(s1) > 0 || ContainsVariableLengthCollationChar(s2))
+                        if (pos == 0 && needleHasVarChars)
                         {
-                            LastFailure = ExpressionFailure.Open(
-                                ExpressionPhase.Evaluate,
-                                "NotModelled.InStrVariableLengthCollation",
-                                "InStrRev text compare with variable-length collation equivalence is not recorded");
-                            return false;
-                        }
-                        for (int i = effStart - s2.Length; i >= 0; i--)
-                        {
-                            if (!textOrder.TryCompare(slice.Slice(i, s2.Length), s2, out int cmp))
+                            if (!textOrder.TryCompare(s2, ReadOnlySpan<char>.Empty, out int emptyCmp))
                             {
                                 LastFailure = ExpressionFailure.Open(
                                     ExpressionPhase.Evaluate,
@@ -2084,10 +2179,13 @@ public sealed unsafe partial class BoundExpression : IDisposable
                                     $"InStrRev text compare outside recorded non-General repertoire ({textOrder.Identity})");
                                 return false;
                             }
-                            if (cmp == 0)
+                            if (emptyCmp == 0)
                             {
-                                pos = i + 1;
-                                break;
+                                LastFailure = ExpressionFailure.Open(
+                                    ExpressionPhase.Evaluate,
+                                    "NotModelled.InStrVariableLengthCollation",
+                                    "InStrRev text compare with variable-length collation equivalence is not recorded");
+                                return false;
                             }
                         }
                     }
@@ -2323,6 +2421,13 @@ public sealed unsafe partial class BoundExpression : IDisposable
         WidthFold = 4,
     }
 
+    private enum SharpSMode : byte
+    {
+        Refuse = 0,
+        Expand = 1,
+        Skip = 2,
+    }
+
     private static bool IsCombiningMark(char c) =>
         c >= '\u0300'
         && System.Globalization.CharUnicodeInfo.GetUnicodeCategory(c) is
@@ -2380,8 +2485,12 @@ public sealed unsafe partial class BoundExpression : IDisposable
         ReadOnlySpan<char> needle,
         TextCollation textOrder,
         bool isInStr,
-        out int matchIndex)
+        SharpSMode sharpS,
+        out int matchIndex,
+        out int matchLength)
     {
+        matchIndex = -1;
+        matchLength = 0;
         int sliceVarChars = CountVariableLengthCollationChars(slice);
         bool needleHasVarChars = ContainsVariableLengthCollationChar(needle);
         bool checkWidthFold = ContainsHalfwidthOrFullwidth(slice) || ContainsHalfwidthOrFullwidth(needle);
@@ -2392,7 +2501,6 @@ public sealed unsafe partial class BoundExpression : IDisposable
                 ReadOnlySpan<char> fixedWindow = slice.Slice(i, needle.Length);
                 if (!textOrder.TryCompare(fixedWindow, needle, out int cmp))
                 {
-                    matchIndex = -1;
                     return TextSearchStatus.UnrecordedSortOrder;
                 }
                 if (cmp == 0)
@@ -2407,14 +2515,13 @@ public sealed unsafe partial class BoundExpression : IDisposable
                         {
                             continue;
                         }
-                        matchIndex = -1;
                         return TextSearchStatus.WidthFold;
                     }
                     matchIndex = i;
+                    matchLength = needle.Length;
                     return TextSearchStatus.Found;
                 }
             }
-            matchIndex = -1;
             return TextSearchStatus.NotFound;
         }
 
@@ -2441,7 +2548,6 @@ public sealed unsafe partial class BoundExpression : IDisposable
                 }
                 if (!textOrder.TryCompare(window, needle, out int varCmp))
                 {
-                    matchIndex = -1;
                     return TextSearchStatus.UnrecordedSortOrder;
                 }
                 if (varCmp == 0)
@@ -2450,6 +2556,22 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     if (isInStr && w == 1 && (slice[i] is 'æ' or 'Æ') && needle.Equals("ae", StringComparison.OrdinalIgnoreCase))
                     {
                         continue;
+                    }
+                    // evidence/r-q103-ready-gate/expr-textcompare-boolcmp-and-functions-accdb (fff30e6a54.a1 calls 53-54 Row 3,
+                    // 107-108 Row 3): omitted compare on InStr/Replace matches 'ß' (1 char) against 'ss', explicit
+                    // compare 1 (InStr) and 1/2 (Replace) skip 'ß' against 'ss', and unrecorded compare 3 refuses.
+                    if (w == 1 && slice[i] == '\u00DF' && needle.Equals("ss", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (sharpS == SharpSMode.Expand)
+                        {
+                            matchIndex = i;
+                            matchLength = 1;
+                            return TextSearchStatus.Found;
+                        }
+                        if (sharpS == SharpSMode.Skip)
+                        {
+                            continue;
+                        }
                     }
                     // r-def-expr-sql/str-stored-instr-strcomp (#15[6], ID 9: InStr("\uFEFFbom", "b") = 1):
                     // leading U+FEFF (BOM) at index 0 is zero-weight in InStr text compare and matches starting at 0.
@@ -2460,9 +2582,9 @@ public sealed unsafe partial class BoundExpression : IDisposable
                         && afterBomCmp == 0)
                     {
                         matchIndex = 0;
+                        matchLength = needle.Length + 1;
                         return TextSearchStatus.Found;
                     }
-                    matchIndex = -1;
                     return TextSearchStatus.VariableLengthCollation;
                 }
             }
@@ -2477,7 +2599,6 @@ public sealed unsafe partial class BoundExpression : IDisposable
                 }
                 else if (!textOrder.TryCompare(fixedWindow, needle, out cmp))
                 {
-                    matchIndex = -1;
                     return TextSearchStatus.UnrecordedSortOrder;
                 }
                 if (cmp == 0)
@@ -2490,15 +2611,14 @@ public sealed unsafe partial class BoundExpression : IDisposable
                         {
                             continue;
                         }
-                        matchIndex = -1;
                         return TextSearchStatus.WidthFold;
                     }
                     if (i + needle.Length < slice.Length && IsCombiningMark(slice[i + needle.Length]))
                     {
-                        matchIndex = -1;
                         return TextSearchStatus.VariableLengthCollation;
                     }
                     matchIndex = i;
+                    matchLength = needle.Length;
                     return TextSearchStatus.Found;
                 }
             }
@@ -2507,17 +2627,14 @@ public sealed unsafe partial class BoundExpression : IDisposable
         {
             if (!textOrder.TryCompare(needle, ReadOnlySpan<char>.Empty, out int emptyCmp))
             {
-                matchIndex = -1;
                 return TextSearchStatus.UnrecordedSortOrder;
             }
             if (emptyCmp == 0)
             {
                 // Purely ignorable needle (e.g. U+00AD, U+FEFF) has zero collation weight against non-matching haystack.
-                matchIndex = -1;
                 return TextSearchStatus.VariableLengthCollation;
             }
         }
-        matchIndex = -1;
         return TextSearchStatus.NotFound;
     }
 

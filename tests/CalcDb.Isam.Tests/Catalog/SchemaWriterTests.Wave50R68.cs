@@ -478,11 +478,9 @@ public sealed partial class SchemaWriterTests
             TableDefinition vhFlatDef = OpenTableDef(s, vhFlat.Name);
             Assert.All(vhFlatDef.Columns, c => Assert.True(c.Name.Length <= 64));
 
-            // Guard hidden complex backing tables, host tables with 0x12 columns, and internal 0x12 indexes.
+            // Guard hidden complex backing tables, internal 0x12 indexes, and internal 0x12 columns.
             SchemaOutcome dropHidden = s.Writer().DropTable(s.Workspace, new DropTableRequest(vhFlat.Name, SchemaRoute.Sql));
             Assert.False(dropHidden.Succeeded);
-            SchemaOutcome dropHost = s.Writer().DropTable(s.Workspace, new DropTableRequest(longHost, SchemaRoute.Sql));
-            Assert.False(dropHost.Succeeded);
 
             TableDefinition hostDef = OpenTableDef(s, longHost);
             string vhIdxName = hostDef.LogicalIndexes.Single(li => hostDef.PhysicalIndexes[(int)li.PhysicalNumber].ExtendedFlags == 0x02).Name;
@@ -507,6 +505,12 @@ public sealed partial class SchemaWriterTests
             CatalogSnapshot catAfter = CatalogBootstrap.Open(s.Cache, D, s.Pages, out _, readProperties: true)!;
             PropertyBlob blob = PropertyBlob.Read(catAfter.LocalTables(D).Single(e => e.Name == longHost).Properties!, out _)!;
             Assert.Single(blob.Maps, m => m.Kind == PropertySectionKind.ColumnValues && string.Equals(m.MapName, "Notes", StringComparison.OrdinalIgnoreCase));
+
+            // Dropping the complex host table itself is admitted (evidence/r-q73-lab-ready-gate/
+            // drop-table-after-drop-index-and-complex-drop-accdb/r-q73-q4.a1.json Part B) once
+            // SetFieldAppendOnly clears the superseded TableDefAppend deferred commit (r-q101 c0d0f99ec8.a1).
+            SchemaOutcome dropHost = s.Writer().DropTable(s.Workspace, new DropTableRequest(longHost, SchemaRoute.Sql));
+            Assert.True(dropHost.Succeeded, dropHost.Refused?.NotWritten ?? dropHost.Accepted.Detail);
         }
 
         // Ordinary column CreateIndex on a table that also carries a 0x12 complex column still succeeds.
