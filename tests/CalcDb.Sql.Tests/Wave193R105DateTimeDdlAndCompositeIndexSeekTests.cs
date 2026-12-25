@@ -567,12 +567,15 @@ public sealed unsafe class Wave193R105DateTimeDdlAndCompositeIndexSeekTests
 
         ExecDdl(db, "CREATE TABLE Obs (SeriesId LONG, ObsDay DATETIME, Tag TEXT(20), Amt DOUBLE, CONSTRAINT PK_Obs PRIMARY KEY (SeriesId, ObsDay))");
         ExecDdl(db, "CREATE INDEX IX_Tag_Day ON Obs (Tag ASC, ObsDay DESC)");
-        ExecAction(db, "INSERT INTO Obs VALUES (1, #2025-01-02#, 'Alpha', 10.0)");
+        // Insert out of PK order so storage order != PK order.
         ExecAction(db, "INSERT INTO Obs VALUES (1, #2025-01-04#, 'alpha', 20.0)");
+        ExecAction(db, "INSERT INTO Obs VALUES (1, #2025-01-02#, 'Alpha', 10.0)");
         ExecAction(db, "INSERT INTO Obs VALUES (1, #2025-01-06#, 'Beta', 30.0)");
         ExecAction(db, "INSERT INTO Obs VALUES (2, #2025-01-03#, 'ALPHA', 40.0)");
 
-        // Bound parameters on composite PK prefix + trailing range
+        // Bound parameters on composite PK prefix + trailing range: Snapshot/ForwardOnly return storage order,
+        // ORDER BY Dynaset returns ordered rows, unordered Dynaset with >= 2 rows guards NotModelled.DynasetOrder.ParameterRange
+        // (and <= 1 qualifying row succeeds).
         using (BoundSelect? plan = BoundSelect.Prepare(
             "PARAMETERS pSer Long, pFrom DateTime, pTo DateTime; SELECT SeriesId, ObsDay, Amt FROM Obs WHERE SeriesId = pSer AND ObsDay >= pFrom AND ObsDay <= pTo",
             db,
@@ -583,16 +586,116 @@ public sealed unsafe class Wave193R105DateTimeDdlAndCompositeIndexSeekTests
             NativeVariant pFrom = new() { Vt = (ushort)VarType.Date, Double = 45659.0 };
             NativeVariant pTo = new() { Vt = (ushort)VarType.Date, Double = 45661.0 };
 
-            foreach (ResultKind k in new[] { ResultKind.Dynaset, ResultKind.Snapshot, ResultKind.ForwardOnly })
+            foreach (ResultKind k in new[] { ResultKind.Snapshot, ResultKind.ForwardOnly })
             {
                 using SelectCursor? cur = SelectCursor.Open(plan!, db, k, [pSer, pFrom, pTo], out SqlFailure? openFail);
                 Assert.Null(openFail);
                 List<object?[]> rows = DrainCursor(cur!);
                 Assert.Equal(2, rows.Count);
-                Assert.Equal(45659.0, rows[0][1]);
-                Assert.Equal(45661.0, rows[1][1]);
+                // Storage order: #2025-01-04# was inserted before #2025-01-02#.
+                Assert.Equal(45661.0, rows[0][1]);
+                Assert.Equal(45659.0, rows[1][1]);
+            }
+
+            // Unordered Dynaset with >= 2 rows -> NotModelled.DynasetOrder.ParameterRange (Gate 4 Finding 3)
+            using (SelectCursor? dynGuard = SelectCursor.Open(plan!, db, ResultKind.Dynaset, [pSer, pFrom, pTo], out SqlFailure? dynGuardFail))
+            {
+                Assert.Null(dynGuard);
+                Assert.Equal("NotModelled.DynasetOrder.ParameterRange", dynGuardFail?.NotModelled);
+            }
+
+            // Unordered Dynaset with <= 1 qualifying row succeeds
+            NativeVariant pOnlyOne = new() { Vt = (ushort)VarType.Date, Double = 45661.0 };
+            using (SelectCursor? dynOne = SelectCursor.Open(plan!, db, ResultKind.Dynaset, [pSer, pOnlyOne, pOnlyOne], out SqlFailure? dynOneFail))
+            {
+                Assert.Null(dynOneFail);
+                List<object?[]> oneRows = DrainCursor(dynOne!);
+                Assert.Single(oneRows);
+                Assert.Equal(45661.0, oneRows[0][1]);
             }
         }
+
+        // Ordered Dynaset with bound parameters on composite PK returns exact ORDER BY order
+        using (BoundSelect? ordPlan = BoundSelect.Prepare(
+            "PARAMETERS pSer Long, pFrom DateTime, pTo DateTime; SELECT SeriesId, ObsDay FROM Obs WHERE SeriesId = pSer AND ObsDay >= pFrom AND ObsDay <= pTo ORDER BY ObsDay ASC",
+            db,
+            out SqlFailure? ordBindFail))
+        {
+            Assert.Null(ordBindFail);
+            NativeVariant pSer = new() { Vt = (ushort)VarType.I4, Int64 = 1 };
+            NativeVariant pFrom = new() { Vt = (ushort)VarType.Date, Double = 45659.0 };
+            NativeVariant pTo = new() { Vt = (ushort)VarType.Date, Double = 45661.0 };
+            using SelectCursor? cur = SelectCursor.Open(ordPlan!, db, ResultKind.Dynaset, [pSer, pFrom, pTo], out SqlFailure? openFail);
+            Assert.Null(openFail);
+            List<object?[]> rows = DrainCursor(cur!);
+            Assert.Equal(2, rows.Count);
+            Assert.Equal(45659.0, rows[0][1]);
+            Assert.Equal(45661.0, rows[1][1]);
+        }
+
+        // Unordered Dynaset reversed BETWEEN on composite PK -> NotModelled.DynasetOrder.RangeShape (Gate 4 Finding 3)
+        using (BoundSelect? revBetPlan = BoundSelect.Prepare(
+            "SELECT SeriesId, ObsDay FROM Obs WHERE SeriesId = 1 AND ObsDay BETWEEN #2025-01-04# AND #2025-01-02#",
+            db,
+            out SqlFailure? revBetBind))
+        {
+            Assert.Null(revBetBind);
+            using SelectCursor? revBetDyn = SelectCursor.Open(revBetPlan!, db, ResultKind.Dynaset, null, out SqlFailure? revBetFail);
+            Assert.Null(revBetDyn);
+            Assert.Equal("NotModelled.DynasetOrder.RangeShape", revBetFail?.NotModelled);
+        }
+
+        // Unordered Dynaset leading-column-only range on compound PK -> NotModelled.DynasetOrder.CompoundIndex (Gate 4 Finding 3)
+        using (BoundSelect? leadRngPlan = BoundSelect.Prepare(
+            "SELECT SeriesId, ObsDay FROM Obs WHERE SeriesId >= 1 AND SeriesId >= 1",
+            db,
+            out SqlFailure? leadRngBind))
+        {
+            Assert.Null(leadRngBind);
+            using SelectCursor? leadRngDyn = SelectCursor.Open(leadRngPlan!, db, ResultKind.Dynaset, null, out SqlFailure? leadRngFail);
+            Assert.Null(leadRngDyn);
+            Assert.Equal("NotModelled.DynasetOrder.CompoundIndex", leadRngFail?.NotModelled);
+        }
+
+        // Aliased table: qualifier must match ScopeName (`o`), NOT TableName (`Obs`), so `Obs.SeriesId` is a parameter (Gate 4 Finding 4).
+        using (BoundSelect? aliasParamPlan = BoundSelect.Prepare(
+            "SELECT o.SeriesId, o.ObsDay FROM Obs AS o WHERE Obs.SeriesId = 1",
+            db,
+            out SqlFailure? aliasBindFail))
+        {
+            Assert.Null(aliasBindFail);
+            Assert.Single(aliasParamPlan!.Parameters);
+            NativeVariant p1 = new() { Vt = (ushort)VarType.I4, Int64 = 1 };
+            using SelectCursor? cur = SelectCursor.Open(aliasParamPlan, db, ResultKind.Snapshot, [p1], out SqlFailure? openFail);
+            Assert.Null(openFail);
+            Assert.Equal(4, DrainCursor(cur!).Count);
+        }
+
+        // Gate 4 Finding 1: `BETWEEN Null AND 'bad'` must NOT short-circuit and swallow ACE 3464 TypeMismatch.
+        using (BoundSelect? badBetweenPlan = BoundSelect.Prepare("SELECT SeriesId FROM Obs WHERE SeriesId BETWEEN Null AND 'bad'", db, out SqlFailure? badBetBind))
+        {
+            Assert.Null(badBetBind);
+            using SelectCursor? cur = SelectCursor.Open(badBetweenPlan!, db, ResultKind.Snapshot, null, out SqlFailure? badBetOpen);
+            if (badBetOpen is not null)
+            {
+                Assert.Equal(3464, badBetOpen.Number);
+            }
+            else
+            {
+                Assert.NotNull(cur);
+                cur!.MoveFirst();
+                Assert.Equal(3464, cur.FetchFailure?.Number);
+            }
+        }
+
+        // Gate 4 Finding 2: Unrelated WHERE (not pinning IX_Tag_Day's Tag prefix) must NOT trigger DESC compound tie reversal.
+        ExecAction(db, "INSERT INTO Obs VALUES (2, #2025-01-04#, 'Beta', 50.0)");
+        AssertQueryPairs(
+            db,
+            "SELECT SeriesId, ObsDay FROM Obs WHERE Amt > 0 AND ObsDay = #2025-01-04# ORDER BY ObsDay ASC",
+            ResultKind.Dynaset,
+            [(1, 45661.0), (2, 45661.0)]);
+        ExecAction(db, "DELETE FROM Obs WHERE SeriesId = 2 AND ObsDay = #2025-01-04#");
 
         // Bound Text parameter on secondary index IX_Tag_Day (Tag ASC, ObsDay DESC)
         using (BoundSelect? plan = BoundSelect.Prepare(
@@ -619,12 +722,12 @@ public sealed unsafe class Wave193R105DateTimeDdlAndCompositeIndexSeekTests
             }
         }
 
-        // Table-qualified & reversed-operand predicates
+        // Table-qualified & reversed-operand predicates (Snapshot yields storage order: #2025-01-04# before #2025-01-02#)
         AssertQueryPairs(
             db,
             "SELECT o.SeriesId, o.ObsDay FROM Obs AS o WHERE #2025-01-02# <= o.ObsDay AND 1 = o.SeriesId AND #2025-01-04# >= o.ObsDay",
             ResultKind.Snapshot,
-            [(1, 45659.0), (1, 45661.0)]);
+            [(1, 45661.0), (1, 45659.0)]);
 
         // Uncommitted BeginTrans INSERT / UPDATE / DELETE visibility + Rollback
         Assert.Null(db.Workspace.BeginTrans());

@@ -8715,7 +8715,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         if (pi.Columns.Count >= 2
                             && !pi.Unique(whereIdxRules)
                             && pi.Columns[^1].PhysicalNumber == orderCol.PhysicalNumber
-                            && !pi.Columns[^1].Ascending)
+                            && !pi.Columns[^1].Ascending
+                            && CompositeIndexSeek.MatchesCompoundPrefixForOrderColumn(plan, database, parameters, pi))
                         {
                             hasCompoundDescOnOrderCol = true;
                         }

@@ -1551,6 +1551,12 @@ public sealed partial class SchemaWriter
                     {
                         return new SchemaRefusal(null, $"3-column PRIMARY KEY index {pk.Name} containing Counter column '{request.Fields[pkIdx].Name}' is not recorded (evidence/r-q82-ready-gate/ddl-short-pk-3col-pk-and-notnull-double-accdb records Long/Short/Text columns)");
                     }
+                    if (pk.Fields.Count == 2
+                        && request.Fields[pkIdx].Type == NewFieldType.DateTime
+                        && pk.Fields.Any(fn => TryMatchFieldName(fn, fieldNames, out int otherIdx, out _) && otherIdx >= 0 && request.Fields[otherIdx].Type == NewFieldType.Counter))
+                    {
+                        return new SchemaRefusal(null, $"2-column PRIMARY KEY index {pk.Name} combining Counter and DateTime is not recorded (evidence/r-q105-ready-gate/ddl-datetime-and-composite-pk-index-accdb-mdb records Long/Text with DateTime)");
+                    }
                     if (request.Fields[pkIdx].Type is NewFieldType.Short or NewFieldType.Guid or NewFieldType.DateTime)
                     {
                         if (isJet4Mdb && request.Fields[pkIdx].Type is NewFieldType.Short or NewFieldType.Guid

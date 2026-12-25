@@ -2631,6 +2631,7 @@ public static class DdlBinder
                         && tc.Kind is DdlConstraintKind.PrimaryKey or DdlConstraintKind.Unique
                         && route == SchemaRoute.Sql
                         && boundCols.Count == 2
+                        && !boundCols[0].IsAutoNumber
                         && boundCols[0].TypeCode == NativeTypes.Long
                         && boundCols[1].TypeCode == NativeTypes.DateTime;
                     foreach (ColumnDescriptor col in boundCols)

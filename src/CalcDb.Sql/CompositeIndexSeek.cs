@@ -161,7 +161,7 @@ internal static unsafe class CompositeIndexSeek
         var matched = new List<RowId>();
         for (IndexPosition? p = nav.LowerBound(startBound); p is { } at; p = nav.Next(at))
         {
-            if (nav.IsAtOrAfter(at, stopBound))
+            if (nav.IsAtOrAfter(at, stopBound) || nav.LastFailure is not null)
             {
                 break;
             }
@@ -176,8 +176,29 @@ internal static unsafe class CompositeIndexSeek
         // evidence/r-q105-ready-gate/sql-composite-index-seek-range-and-roworder-accdb-mdb (0e3ee585a8.a1):
         // - Unordered Dynaset on pure PK seek/prefix/range (no residual non-indexed predicate) yields PK order.
         // - Unordered Dynaset single-column range (requiredIndex) yields that ascending index's order.
+        // - Unrecorded unordered-Dynaset pure-PK shapes (parameterized bounds, reversed BETWEEN, or range-only on
+        //   leading column of a compound PK) stay guarded by name when >= 2 rows qualify (r-q14-dynaset-order).
         // - Snapshot, ForwardOnly, ORDER BY/GROUP BY inputs, secondary-index predicates, and queries with residual
         //   non-indexed predicates yield storage (Page, Row) order.
+        if (requiredIndex is null && preserveIndexOrderIfPurePk && best.IsPrimaryKey && !best.HasResidual && matched.Count >= 2)
+        {
+            if (best.UsedParameter)
+            {
+                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.DynasetOrder.ParameterRange", "parameterized composite PK WHERE on unordered dynaset (Open: qualified.md R-CURSOR-1 CUR-POP, PAR-ORDER)");
+                return false;
+            }
+            if (best.UsedReversedBetween)
+            {
+                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.DynasetOrder.RangeShape", "reversed BETWEEN bounds on composite PK WHERE on unordered dynaset (Open: qualified.md R-CURSOR-1 CUR-POP, PAR-ORDER)");
+                return false;
+            }
+            if (best.Index.Columns.Count > 1 && best.EqualityCount == 0)
+            {
+                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.DynasetOrder.CompoundIndex", "range-only leading-column predicate on compound PK on unordered dynaset (Open: qualified.md R-CURSOR-1 CUR-POP, PAR-ORDER)");
+                return false;
+            }
+        }
+
         bool keepIndexOrder = requiredIndex is not null
             || (preserveIndexOrderIfPurePk && best.IsPrimaryKey && !best.HasResidual);
         if (!keepIndexOrder && matched.Count > 1)
@@ -190,6 +211,78 @@ internal static unsafe class CompositeIndexSeek
         return true;
     }
 
+    /// <summary>
+    /// Returns <see langword="true"/> when <paramref name="plan"/>'s single-table <c>WHERE</c> pins an exact
+    /// equality prefix on all leading columns <c>0..^1</c> of compound index <paramref name="index"/>
+    /// (used by <c>SelectCursor.Preparer.DynasetTieSign</c> for <c>evidence/r-q105-ready-gate/sql-composite-index-seek-range-and-roworder-accdb-mdb</c>
+    /// <c>0e3ee585a8.a1</c> calls 260, 530).
+    /// </summary>
+    internal static bool MatchesCompoundPrefixForOrderColumn(
+        BoundSelect plan,
+        ISqlDatabase database,
+        NativeVariant[] parameters,
+        PhysicalIndex index)
+    {
+        if (plan.Where is null
+            || plan.Tree is not null
+            || plan.Sources.Count != 1
+            || plan.Sources[0].Subquery is not null
+            || plan.ComplexExpansionList.Count > 0
+            || index.Columns.Count < 2
+            || plan.Syntax.Where?.Syntax.Root is not { } root)
+        {
+            return false;
+        }
+
+        IndexDescriptorRules idxRules = FormatDescriptor.Jet4Family.IndexDescriptor;
+        if (index.IgnoreNulls(idxRules))
+        {
+            return false;
+        }
+
+        SourceSlot source = plan.Sources[0];
+        TableDefinition table = source.Table;
+        var conjuncts = new List<SyntaxNode>(4);
+        FlattenAndConjuncts(root, conjuncts);
+        if (conjuncts.Count == 0)
+        {
+            return false;
+        }
+
+        var colBounds = new Dictionary<int, ColumnPredicates>();
+        for (int ci = 0; ci < conjuncts.Count; ci++)
+        {
+            ExtractConjunctBounds(table, source, plan, parameters, database, conjuncts[ci], ci, colBounds);
+        }
+        if (colBounds.Count == 0)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < index.Columns.Count - 1; i++)
+        {
+            IndexColumn ic = index.Columns[i];
+            if (!colBounds.TryGetValue(ic.PhysicalNumber, out ColumnPredicates? preds))
+            {
+                return false;
+            }
+            bool hasNonZeroEq = false;
+            for (int e = 0; e < preds.Equalities.Count; e++)
+            {
+                if (!preds.Equalities[e].IsFloatZero)
+                {
+                    hasNonZeroEq = true;
+                    break;
+                }
+            }
+            if (!hasNonZeroEq)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private sealed class SeekCandidate
     {
         public required PhysicalIndex Index { get; init; }
@@ -198,6 +291,8 @@ internal static unsafe class CompositeIndexSeek
         public required int EqualityCount { get; init; }
         public required int RangeSides { get; init; }
         public required bool HasResidual { get; init; }
+        public required bool UsedParameter { get; init; }
+        public required bool UsedReversedBetween { get; init; }
         public required byte[] StartKey { get; init; }
         public required bool StartExclusive { get; init; }
         public required byte[] StopKey { get; init; }
@@ -206,11 +301,13 @@ internal static unsafe class CompositeIndexSeek
         public bool IsExactUniquePoint => IsUnique && EqualityCount == Index.Columns.Count && RangeSides == 0;
     }
 
-    private sealed class BoundAtom(KeyValue value, byte[] ascBytes, bool isFloatZero, int conjunctIndex)
+    private sealed class BoundAtom(KeyValue value, byte[] ascBytes, bool isFloatZero, bool isParameter, bool isReversedBetween, int conjunctIndex)
     {
         public KeyValue Value { get; } = value;
         public byte[] AscBytes { get; } = ascBytes;
         public bool IsFloatZero { get; } = isFloatZero;
+        public bool IsParameter { get; } = isParameter;
+        public bool IsReversedBetween { get; } = isReversedBetween;
         public int ConjunctIndex { get; } = conjunctIndex;
     }
 
@@ -280,6 +377,8 @@ internal static unsafe class CompositeIndexSeek
         bool[] covered = new bool[totalConjuncts];
         int eqCount = 0;
         int rangeSides = 0;
+        bool usedParameter = false;
+        bool usedReversedBetween = false;
         byte[]? startKey = null;
         bool startExcl = false;
         byte[]? stopKey = null;
@@ -327,13 +426,14 @@ internal static unsafe class CompositeIndexSeek
                         && preds.Equalities[e].AscBytes.AsSpan().SequenceEqual(eqAtom.AscBytes))
                     {
                         covered[preds.Equalities[e].ConjunctIndex] = true;
+                        usedParameter |= preds.Equalities[e].IsParameter;
                     }
                 }
                 continue;
             }
 
             // Otherwise try a trailing range bound on this column (combining all lower/upper bounds + float 0.0 equalities).
-            if (!TrySelectTightestRange(col, preds, out KeyValue? lowVal, out bool lowExcl, out KeyValue? highVal, out bool highExcl, covered))
+            if (!TrySelectTightestRange(col, preds, out KeyValue? lowVal, out bool lowExcl, out KeyValue? highVal, out bool highExcl, covered, ref usedParameter, ref usedReversedBetween))
             {
                 break;
             }
@@ -451,6 +551,8 @@ internal static unsafe class CompositeIndexSeek
             EqualityCount = eqCount,
             RangeSides = rangeSides,
             HasResidual = hasResidual,
+            UsedParameter = usedParameter,
+            UsedReversedBetween = usedReversedBetween,
             StartKey = startKey,
             StartExclusive = startExcl,
             StopKey = stopKey,
@@ -465,7 +567,9 @@ internal static unsafe class CompositeIndexSeek
         out bool lowExcl,
         out KeyValue? highVal,
         out bool highExcl,
-        bool[] covered)
+        bool[] covered,
+        ref bool usedParameter,
+        ref bool usedReversedBetween)
     {
         lowVal = null;
         lowExcl = false;
@@ -485,6 +589,8 @@ internal static unsafe class CompositeIndexSeek
             }
             any = true;
             covered[eq.ConjunctIndex] = true;
+            usedParameter |= eq.IsParameter;
+            usedReversedBetween |= eq.IsReversedBetween;
             KeyValue negZero = NegZeroKeyValue(col.TypeCode);
             KeyValue posZero = PosZeroKeyValue(col.TypeCode);
             if (!TryEncodeField(preds.AscCodec, ascending: true, negZero, out byte[] negAsc)
@@ -500,6 +606,8 @@ internal static unsafe class CompositeIndexSeek
         {
             any = true;
             covered[b.ConjunctIndex] = true;
+            usedParameter |= b.IsParameter;
+            usedReversedBetween |= b.IsReversedBetween;
             KeyValue val = b.Value;
             byte[] asc = b.AscBytes;
             if (b.IsFloatZero)
@@ -517,6 +625,8 @@ internal static unsafe class CompositeIndexSeek
         {
             any = true;
             covered[b.ConjunctIndex] = true;
+            usedParameter |= b.IsParameter;
+            usedReversedBetween |= b.IsReversedBetween;
             KeyValue val = b.Value;
             byte[] asc = b.AscBytes;
             if (b.IsFloatZero)
@@ -615,17 +725,6 @@ internal static unsafe class CompositeIndexSeek
         out ColumnDescriptor? col)
     {
         col = null;
-        if (node is { Kind: SyntaxKind.Between, Negated: false, Left: { } target, Items: [var a, var b] })
-        {
-            if (TryMatchColumn(table, source, plan, target, out col)
-                && IsSupportedIndexColumn(col!)
-                && ((IsNullValueNode(table, plan, parameters, a) && b.Kind == SyntaxKind.Literal)
-                    || (IsNullValueNode(table, plan, parameters, b) && a.Kind == SyntaxKind.Literal)))
-            {
-                return true;
-            }
-            return false;
-        }
         if (node.Kind != SyntaxKind.Binary)
         {
             return false;
@@ -638,6 +737,7 @@ internal static unsafe class CompositeIndexSeek
         }
         if (TryMatchColumn(table, source, plan, node.Left!, out ColumnDescriptor? lc)
             && IsSupportedIndexColumn(lc!)
+            && (lc!.TypeCode != NativeTypes.Guid || node.Operation is ScalarOperation.Equal or ScalarOperation.NotEqual)
             && IsNullValueNode(table, plan, parameters, node.Right!))
         {
             col = lc;
@@ -645,6 +745,7 @@ internal static unsafe class CompositeIndexSeek
         }
         if (TryMatchColumn(table, source, plan, node.Right!, out ColumnDescriptor? rc)
             && IsSupportedIndexColumn(rc!)
+            && (rc!.TypeCode != NativeTypes.Guid || node.Operation is ScalarOperation.Equal or ScalarOperation.NotEqual)
             && IsNullValueNode(table, plan, parameters, node.Left!))
         {
             col = rc;
@@ -701,8 +802,14 @@ internal static unsafe class CompositeIndexSeek
             {
                 return;
             }
-            // Access BETWEEN swaps bounds when low > high (SelectCursor.cs:5088).
-            (BoundAtom lo, BoundAtom hi) = a!.AscBytes.AsSpan().SequenceCompareTo(b!.AscBytes) <= 0 ? (a, b) : (b, a);
+            // Access BETWEEN swaps bounds when low > high (BoundExpression.cs:1575; qualified.md R-EXPR-1 Branch D: Between).
+            bool reversedBetween = a!.AscBytes.AsSpan().SequenceCompareTo(b!.AscBytes) > 0;
+            BoundAtom lo = reversedBetween
+                ? new BoundAtom(b.Value, b.AscBytes, b.IsFloatZero, b.IsParameter, isReversedBetween: true, conjunctIndex)
+                : a;
+            BoundAtom hi = reversedBetween
+                ? new BoundAtom(a.Value, a.AscBytes, a.IsFloatZero, a.IsParameter, isReversedBetween: true, conjunctIndex)
+                : b;
             ColumnPredicates preds = GetOrAddPredicates(colBounds, col, ascCodec);
             preds.Lowers.Add((lo, false));
             preds.Uppers.Add((hi, false));
@@ -824,6 +931,16 @@ internal static unsafe class CompositeIndexSeek
             return false;
         }
 
+        // Declared parameters shadow column names (including dotted names like [o.ID]) before qualifier splitting (SqlBinder.cs:2561).
+        string unbracketedFull = StripBrackets(name);
+        for (int i = 0; i < plan.Parameters.Count; i++)
+        {
+            if (plan.Parameters[i].Declared && plan.Parameters[i].Is(unbracketedFull))
+            {
+                return false;
+            }
+        }
+
         string colName;
         int dot = name.IndexOf('.', StringComparison.Ordinal);
         if (dot >= 0)
@@ -832,9 +949,10 @@ internal static unsafe class CompositeIndexSeek
             {
                 return false;
             }
+            // SqlBinder.Column (SqlBinder.cs:2747) resolves qualified names strictly against source.ScopeName
+            // (which equals TableName when unaliased, and the alias when aliased).
             string qualifier = StripBrackets(name[..dot]);
-            if (!string.Equals(qualifier, source.ScopeName, StringComparison.OrdinalIgnoreCase)
-                && !string.Equals(qualifier, source.TableName, StringComparison.OrdinalIgnoreCase))
+            if (!string.Equals(qualifier, source.ScopeName, StringComparison.OrdinalIgnoreCase))
             {
                 return false;
             }
@@ -842,15 +960,7 @@ internal static unsafe class CompositeIndexSeek
         }
         else
         {
-            colName = StripBrackets(name);
-            // Declared parameters shadow column names in SqlBinder (SqlBinder.cs:2561).
-            for (int i = 0; i < plan.Parameters.Count; i++)
-            {
-                if (plan.Parameters[i].Declared && plan.Parameters[i].Is(colName))
-                {
-                    return false;
-                }
-            }
+            colName = unbracketedFull;
         }
 
         foreach (ColumnDescriptor c in table.Columns)
@@ -1012,11 +1122,8 @@ internal static unsafe class CompositeIndexSeek
                     {
                         return false;
                     }
-                    if (d == 0.0)
-                    {
-                        d = 0.0;
-                    }
-                    kv = new KeyValue(KeyValueKind.FloatBits, Bits: unchecked((ulong)BitConverter.DoubleToInt64Bits(d)));
+                    isFloatZero = d == 0.0;
+                    kv = new KeyValue(KeyValueKind.FloatBits, Bits: unchecked((ulong)BitConverter.DoubleToInt64Bits(isFloatZero ? 0.0 : d)));
                     break;
                 }
 
@@ -1166,7 +1273,7 @@ internal static unsafe class CompositeIndexSeek
         {
             return false;
         }
-        atom = new BoundAtom(kv, ascBytes, isFloatZero, conjunctIndex);
+        atom = new BoundAtom(kv, ascBytes, isFloatZero, isParam, isReversedBetween: false, conjunctIndex);
         return true;
     }
 
