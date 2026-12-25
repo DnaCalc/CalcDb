@@ -387,3 +387,24 @@ entries (NativeTextKeyTests: 15,097 of 15,133 match, the rest the kana residual 
   - `HKCU\Software\Classes` compat overrides beat Office 16 Click-to-Run for both `TypeLib` and `CLSID` (loading
     `CalcDb.dll` instead of `ACEDAO.DLL`), and saved `.xlsm` workbooks cleanly re-resolved across ACE ↔ CalcDb ↔ ACE
     switches on fresh Excel launches with zero stale VBE7 path caching.
+
+## 00-scope.md, I-09, II-09, and I-16 (W-10 / W-11 / W-12): expand Book v1.2 scope to full ACE multi-user and cross-process locking parity (owner steering, 2026-12-25)
+
+- **Book v1.1.** `00-scope.md` and `I-16` place cross-process reading beside an active ACE writer (`W-11`) and shared
+  cross-process writing through the `.laccdb`/`.ldb` lock-file protocol (`W-12`) in "later" work packages (`P4`),
+  scoping initial native delivery to in-process concurrency, exclusive opens, and readers-only sharing (`W-10`).
+- **Owner steering (2026-12-25).** Expand the target scope for Book v1.2 to full ACE multi-user and cross-process
+  locking parity across both CalcDb-to-CalcDb and CalcDb-beside-ACE sessions:
+  1. Complete `.laccdb`/`.ldb` 64-byte slot allocation, reuse, and last-opener deletion across ACCDB and Jet 4 MDB
+     (`r-lock-1-2` 144/144, `r-lock-perm` 10/10, `r-lock-3-4-txn` multi-file & flush lifecycle).
+  2. Full cross-process byte-range locking (`0x10000000` / `0x40005401` / `0x50005401` / page & record lock offsets),
+     covering `dbPessimistic`, `dbOptimistic`, `dbSeeChanges`, `dbDenyWrite`/`dbDenyRead`, ADO page vs row lock mode,
+     bulk-update lock escalation, and `SetOption` (`dbLockRetry`, `dbLockDelay`, `dbMaxLocksPerFile`, `dbPageTimeout`).
+  3. Cross-process DDL and schema-change invalidation (`3211` table locked by open transaction/cursor, external table
+     or index drop invalidating held `TableDef`/`Index`/`Recordset` descriptors) and `dbPageTimeout` / `DBEngine.Idle(8)`
+     refresh ladders (`read-refresh-elapsed`, `read-refresh-ladder`).
+  4. Cross-platform positioned storage & OFD locking foundation (`CalcDb.Storage.Linux` `PosixFile` using Linux
+     `F_OFD_SETLK`/`F_OFD_SETLKW` per-open-file-description locks so multi-handle and multi-process locking semantics
+     extend cleanly to Linux alongside Windows).
+- **Evidence & tracking.** Grounded in retained `evidence/r-lock-1-2`, `evidence/r-lock-perm`, `evidence/r-lock-3-4-txn`,
+  `evidence/r-q96-ready-gate/lock-multiprocess-*`, and follow-up multi-user discriminator probes (`r-q99-ready-gate`).
