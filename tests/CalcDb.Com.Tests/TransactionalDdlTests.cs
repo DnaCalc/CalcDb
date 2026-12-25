@@ -395,11 +395,14 @@ public sealed unsafe class TransactionalDdlTests : IDisposable
         FailsNotImplementedOrModelled(Method(db, "Execute", "ALTER TABLE Existing DROP COLUMN V", 128));
         FailsNotImplementedOrModelled(Method(db, "Execute", "SELECT * INTO CopyExisting FROM Existing", 128));
 
-        // Depth 2: nested BeginTrans DDL stays refused by name.
+        // Depth 3: nested BeginTrans DDL beyond depth 2 stays refused by name (depth 2 is now recorded and
+        // admitted per evidence/r-q102-ready-gate/ddl-txn-overlay-inuse-and-draft-props-accdb-mdb).
+        Ok(Method(ws0, "BeginTrans"));
         Ok(Method(ws0, "BeginTrans"));
         FailsNotImplementedOrModelled(Method(db, "Execute", "CREATE TABLE NestedT (ID LONG)", 128));
         FailsNotImplementedOrModelled(Method(db, "Execute", "ALTER TABLE Existing ADD COLUMN Extra LONG", 128));
         FailsNotImplementedOrModelled(Method(db, "Execute", "DROP TABLE Existing", 128));
+        Ok(Method(ws0, "Rollback"));
         Ok(Method(ws0, "Rollback"));
         Ok(Method(ws0, "Rollback"));
         Ok(Method(db, "Close"));
