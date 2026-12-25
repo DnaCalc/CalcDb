@@ -1967,6 +1967,16 @@ public sealed partial class SchemaWriter
         }
         vhTypePage = tdefPage;
 
+        // evidence/r-q77-lab-ready-gate/compactor-complex-self-fk-insert-select-and-group-expr (354891b4ce.a1 page 59),
+        // evidence/r-fix-cat-txn/create-cx-history-accdb (f1375ec3f6.a1),
+        // evidence/r-q63-ready-gate/complex-fields-and-column-history-accdb (page 59), and
+        // evidence/r-q103-ready-gate/attachment-blob-edge-and-complex-history-accdb (e8f4a78f50.a1 page 53):
+        // MSysComplexTypeVH_* always assigns the first Memo column PhysicalNumber=0, VariableIndex=0, ColumnId=0
+        // (LvalColumnMaps phys=0) and Modified_* PhysicalNumber=1, VariableIndex=1, ColumnId=0, and orders the
+        // TableDef column descriptors alphabetically (General sort order: Hist < Modified_* < Notes).
+        bool memoBeforeModified = CompareVersionHistoryColumnNames(memoName, modifiedColName) < 0;
+        ColumnSpec memoCol = new(memoName, NativeTypes.Memo, 0, 0, 0, 0, VariableColumnFlags, 0x00, 0, 0);
+        ColumnSpec modifiedCol = new(modifiedColName, NativeTypes.DateTime, 1, 1, 0, 0, VariableColumnFlags, 0x00, 0, 8);
         TableDefSpec spec = new(
             TableType: UserTableType,
             RowCount: 0,
@@ -1975,16 +1985,7 @@ public sealed partial class SchemaWriter
             VariableColumns: 2,
             OwnedMap: new RowLocator(mapPage, 0),
             FreeMap: new RowLocator(mapPage, 1),
-            Columns:
-            [
-                // evidence/r-q77-lab-ready-gate/compactor-complex-self-fk-insert-select-and-group-expr (354891b4ce.a1 page 59),
-                // evidence/r-fix-cat-txn/create-cx-history-accdb (f1375ec3f6.a1), and
-                // evidence/r-q63-ready-gate/complex-fields-and-column-history-accdb (page 59):
-                // MSysComplexTypeVH_* stores Modified_* at PhysicalNumber=1, VariableIndex=1, ColumnId=0
-                // and the first Memo column at PhysicalNumber=0, VariableIndex=0, ColumnId=0 (LvalColumnMaps phys=0).
-                new(modifiedColName, NativeTypes.DateTime, 1, 1, 0, 0, VariableColumnFlags, 0x00, 0, 8),
-                new(memoName, NativeTypes.Memo, 0, 0, 0, 0, VariableColumnFlags, 0x00, 0, 0),
-            ],
+            Columns: memoBeforeModified ? [memoCol, modifiedCol] : [modifiedCol, memoCol],
             PhysicalIndexes: [],
             LogicalIndexes: [],
             LvalColumnMaps: [new(0, new RowLocator(mapPage, 2), new RowLocator(mapPage, 3))]);
@@ -2026,11 +2027,22 @@ public sealed partial class SchemaWriter
         vhFlatPage = tdefPage;
 
         // evidence/r-q77-lab-ready-gate/compactor-complex-self-fk-insert-select-and-group-expr (354891b4ce.a1 page 61),
-        // evidence/r-fix-cat-txn/create-cx-history-accdb (f1375ec3f6.a1), and
-        // evidence/r-q63-ready-gate/complex-fields-and-column-history-accdb (page 61):
+        // evidence/r-fix-cat-txn/create-cx-history-accdb (f1375ec3f6.a1),
+        // evidence/r-q63-ready-gate/complex-fields-and-column-history-accdb (page 61), and
+        // evidence/r-q103-ready-gate/attachment-blob-edge-and-complex-history-accdb (e8f4a78f50.a1 page 55):
         // flat ID column & secondary logical index are named _VersionHistory_<GUID>, all columns use ColumnId=0 and FixedOffset=0.
+        // ACE copies MSysComplexTypeVH_*'s two columns in descriptor order as PhysicalNumber 0 and 1 (so Hist < Modified_*
+        // places Hist at phys=0 / ordinal 1 with LvalColumnMaps phys=0 and Modified_* at phys=1 / ordinal 2, whereas
+        // Modified_* < Notes places Modified_* at phys=0 / ordinal 1 and Notes at phys=1 / ordinal 2 with LvalColumnMaps phys=1).
         string idColName = Truncate64($"_{vhColBase}");
         string fkColName = Truncate64($"{hostTableName}_{vhColBase}");
+        bool memoBeforeModified = CompareVersionHistoryColumnNames(memoName, modifiedColName) < 0;
+        ushort memoPhys = memoBeforeModified ? (ushort)0 : (ushort)1;
+        ushort modifiedPhys = memoBeforeModified ? (ushort)1 : (ushort)0;
+        ColumnSpec idCol = new(idColName, NativeTypes.Long, 3, 3, 0, 0, VariableColumnFlags, 0x08, 0, 4);
+        ColumnSpec modifiedCol = new(modifiedColName, NativeTypes.DateTime, modifiedPhys, modifiedPhys, 0, 0, VariableColumnFlags, 0x00, 0, 8);
+        ColumnSpec memoCol = new(memoName, NativeTypes.Memo, memoPhys, memoPhys, 0, 0, VariableColumnFlags, 0x00, 0, 0);
+        ColumnSpec fkCol = new(fkColName, NativeTypes.Long, 2, 2, 0, 0, FlatFkScalarColumnFlags, 0x04, 0, 4);
         TableDefSpec spec = new(
             TableType: UserTableType,
             RowCount: 0,
@@ -2039,13 +2051,7 @@ public sealed partial class SchemaWriter
             VariableColumns: 4,
             OwnedMap: new RowLocator(mapPage, 0),
             FreeMap: new RowLocator(mapPage, 1),
-            Columns:
-            [
-                new(idColName, NativeTypes.Long, 3, 3, 0, 0, VariableColumnFlags, 0x08, 0, 4),
-                new(modifiedColName, NativeTypes.DateTime, 0, 0, 0, 0, VariableColumnFlags, 0x00, 0, 8),
-                new(memoName, NativeTypes.Memo, 1, 1, 0, 0, VariableColumnFlags, 0x00, 0, 0),
-                new(fkColName, NativeTypes.Long, 2, 2, 0, 0, FlatFkScalarColumnFlags, 0x04, 0, 4),
-            ],
+            Columns: memoBeforeModified ? [idCol, memoCol, modifiedCol, fkCol] : [idCol, modifiedCol, memoCol, fkCol],
             PhysicalIndexes:
             [
                 new([new(2, true, AscendingColumnFlags)], new RowLocator(mapPage, 4), leaf0, PrimaryKeyIndexFlags),
@@ -2056,7 +2062,7 @@ public sealed partial class SchemaWriter
                 new(idColName, 1, 1, 0x00),
                 new("MSysComplexPKIndex", 0, 0, 0x01),
             ],
-            LvalColumnMaps: [new(1, new RowLocator(mapPage, 2), new RowLocator(mapPage, 3))]);
+            LvalColumnMaps: [new(memoPhys, new RowLocator(mapPage, 2), new RowLocator(mapPage, 3))]);
 
         byte[] tdefBytes = new byte[_d.PageSize];
         TableDefEncoder.Encode(tdefBytes, spec, _d);
@@ -3216,4 +3222,9 @@ public sealed partial class SchemaWriter
         newRow = dst;
         return true;
     }
+
+    private int CompareVersionHistoryColumnNames(string left, string right) =>
+        GeneralIndexNameSort() is { } sort
+            ? TextOrder.Compare(sort, left, right)
+            : string.Compare(left, right, StringComparison.OrdinalIgnoreCase);
 }

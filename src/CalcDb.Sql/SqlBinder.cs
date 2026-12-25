@@ -1517,6 +1517,10 @@ public sealed class BoundSelect : IDisposable
 
     internal void SetTwoWaySelfCrossWhere() => IsTwoWaySelfCrossWhere = true;
 
+    internal bool IsTwoWaySelfCrossSlot0PkRangeWhere { get; private set; }
+
+    internal void SetTwoWaySelfCrossSlot0PkRangeWhere() => IsTwoWaySelfCrossSlot0PkRangeWhere = true;
+
     internal bool IsThreeWaySelfCrossWhere { get; private set; }
 
     internal void SetThreeWaySelfCrossWhere() => IsThreeWaySelfCrossWhere = true;
@@ -4124,6 +4128,15 @@ public sealed class BoundSelect : IDisposable
                     }
                     return;
                 }
+                if (syntax.Where is { Syntax.Root: { } slot0RangeWhere }
+                    && bound.SourceList[0].Subquery is null
+                    && bound.SourceList[1].Subquery is null
+                    && bound.SourceList[0].Table.FirstPage == bound.SourceList[1].Table.FirstPage
+                    && string.Equals(bound.SourceList[0].TableName, bound.SourceList[1].TableName, StringComparison.OrdinalIgnoreCase)
+                    && IsRecordedTwoWaySelfCrossSlot0PkRangeWhere(slot0RangeWhere))
+                {
+                    bound.SetTwoWaySelfCrossSlot0PkRangeWhere();
+                }
                 bound.SetTwoTable(new TwoTableJoin(TwoTableJoinForm.Cross, null, null, null, null, false, false, touchesIndexed, HasExtraWhere: syntax.Where is not null, IsCommaJoin: true));
             }
         }
@@ -4206,6 +4219,32 @@ public sealed class BoundSelect : IDisposable
                 }
             }
             return WalkArith(left) && slotMask == 0b11;
+        }
+
+        private bool IsRecordedTwoWaySelfCrossSlot0PkRangeWhere(SyntaxNode root)
+        {
+            // evidence/r-q102-ready-gate/pwd-newpassword-and-compact-fragmented-accdb-mdb (7874121c9e.a1 calls 179-182 ACCDB,
+            // 240-243 MDB; accdb-frag-before-compact pages 56/77/98/119/140 & mdb-frag-before-compact pages 33/54):
+            // admits a single `<` or `>=` comparison of slot 0's single ascending non-IgnoreNulls Long PK column against
+            // a numeric literal (`WHERE s1.N < 5` / `WHERE s1.N >= 5`). Other shapes stay refused as NotModelled.RowOrder.
+            if (root is not { Kind: SyntaxKind.Binary, Operation: ScalarOperation.Less or ScalarOperation.GreaterOrEqual, Left: { Kind: SyntaxKind.Name, Text: { } colName }, Right: { Kind: SyntaxKind.Literal, Literal: LiteralKind.Number } })
+            {
+                return false;
+            }
+            TableDefinition selfTable = bound.SourceList[0].Table;
+            IndexDescriptorRules idxRules = FormatDescriptor.Jet4Family.IndexDescriptor;
+            if (selfTable.TableType != 0x4E
+                || selfTable.PhysicalIndexes.Count != 1
+                || selfTable.LogicalIndexes.Count != 1
+                || selfTable.LogicalIndexes[0].IndexType != idxRules.PrimaryKeyType
+                || selfTable.PhysicalOf(selfTable.LogicalIndexes[0]) is not { Columns: [{ Ascending: true } pkCol] } pkPhys
+                || pkPhys.IgnoreNulls(idxRules))
+            {
+                return false;
+            }
+            return _scope.Resolve(colName, out _) is { Source: 0, Column: { CalculatedResultType: null } col }
+                && col.PhysicalNumber == pkCol.PhysicalNumber
+                && EffectiveType(col) == NativeTypes.Long;
         }
 
         private bool IsRecordedThreeWaySelfCrossWhere(SyntaxNode root)

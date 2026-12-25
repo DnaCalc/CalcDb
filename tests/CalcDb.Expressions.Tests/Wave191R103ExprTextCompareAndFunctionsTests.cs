@@ -259,4 +259,74 @@ public sealed unsafe class Wave191R103ExprTextCompareAndFunctionsTests
         Assert.Equal(16777215, EvalInt32("QBColor(15)"));
         AssertAceError("QBColor(16)", 5);
     }
+
+    [Fact]
+    public void YesNo_against_Byte_comparisons_match_r_q103_fff30e6a54_bc_b()
+    {
+        // evidence/r-q103-ready-gate/expr-textcompare-boolcmp-and-functions-accdb (fff30e6a54.a1 calls 131-132 bc_b):
+        // Stored YESNO (-1/0) compares numerically as signed integer against Byte (0..255) across all 6 operators.
+        ExpressionContext ctx = QueryContext();
+        ScalarOperation[] ops =
+        [
+            ScalarOperation.Equal,
+            ScalarOperation.NotEqual,
+            ScalarOperation.Less,
+            ScalarOperation.LessOrEqual,
+            ScalarOperation.Greater,
+            ScalarOperation.GreaterOrEqual,
+        ];
+
+        (bool Y, byte? B, short?[] Expected)[] rows =
+        [
+            (true, 0, [0, -1, -1, -1, 0, 0]),       // ID=1: -1 vs 0
+            (false, 0, [-1, 0, 0, -1, 0, -1]),      // ID=2:  0 vs 0
+            (true, 1, [0, -1, -1, -1, 0, 0]),       // ID=3: -1 vs 1
+            (false, 255, [0, -1, -1, -1, 0, 0]),    // ID=4:  0 vs 255
+            (true, 2, [0, -1, -1, -1, 0, 0]),       // ID=5: -1 vs 2
+            (false, null, [null, null, null, null, null, null]), // ID=6
+            (true, null, [null, null, null, null, null, null]),  // ID=7
+            (true, 255, [0, -1, -1, -1, 0, 0]),     // boundary: -1 vs 255
+        ];
+
+        var fieldBool = new OperandContract(OperandOrigin.Field, VarType.Bool);
+        var fieldByte = new OperandContract(OperandOrigin.Field, VarType.UI1);
+        for (int opIdx = 0; opIdx < ops.Length; opIdx++)
+        {
+            ScalarOperation op = ops[opIdx];
+            ScalarOperation revOp = op switch
+            {
+                ScalarOperation.Less => ScalarOperation.Greater,
+                ScalarOperation.LessOrEqual => ScalarOperation.GreaterOrEqual,
+                ScalarOperation.Greater => ScalarOperation.Less,
+                ScalarOperation.GreaterOrEqual => ScalarOperation.LessOrEqual,
+                _ => op,
+            };
+            ScalarDescriptor fwdDesc = ScalarDescriptor.Binary(op, 0, fieldBool, fieldByte);
+            ScalarDescriptor revDesc = ScalarDescriptor.Binary(revOp, 0, fieldByte, fieldBool);
+
+            foreach ((bool y, byte? b, short?[] expected) in rows)
+            {
+                NativeVariant vy = new() { Vt = (ushort)VarType.Bool, Int64 = y ? -1 : 0 };
+                NativeVariant vb = b is { } bv
+                    ? new NativeVariant { Vt = (ushort)VarType.UI1, Int64 = bv }
+                    : ScalarLiterals.Null;
+                ScalarOutcome fwd = ScalarKernel.Apply(in fwdDesc, in vy, in vb, ctx);
+                ScalarOutcome rev = ScalarKernel.Apply(in revDesc, in vb, in vy, ctx);
+                Assert.True(fwd.Succeeded, $"Y({y}) {op} B({b}): {fwd}");
+                Assert.True(rev.Succeeded, $"B({b}) {revOp} Y({y}): {rev}");
+                if (expected[opIdx] is { } want)
+                {
+                    Assert.Equal((ushort)VarType.I2, fwd.Value.Vt);
+                    Assert.Equal(want, (short)fwd.Value.Int64);
+                    Assert.Equal((ushort)VarType.I2, rev.Value.Vt);
+                    Assert.Equal(want, (short)rev.Value.Int64);
+                }
+                else
+                {
+                    Assert.Equal((ushort)VarType.Null, fwd.Value.Vt);
+                    Assert.Equal((ushort)VarType.Null, rev.Value.Vt);
+                }
+            }
+        }
+    }
 }

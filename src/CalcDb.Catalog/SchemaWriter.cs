@@ -3447,16 +3447,19 @@ public sealed partial class SchemaWriter
                 || f.Expression is not null
                 || f.Type is NewFieldType.BigInt or NewFieldType.DateTime2);
         if (request.Route == SchemaRoute.Sql
-            && !exclusiveSession
             && !request.IsMakeTable
             && preparedFk is null
             && !hasExtendedType
             && workspace.TryPeekDeferredCatalogCommit(_cache, out DeferredCatalogCommit? sqlPriorDeferred)
-            && sqlPriorDeferred!.Kind is DeferredCatalogCommitKind.QueryDef or DeferredCatalogCommitKind.TableDefAppend or DeferredCatalogCommitKind.DraftTableDefIndexes)
+            && ((!exclusiveSession
+                    && sqlPriorDeferred!.Kind is DeferredCatalogCommitKind.QueryDef or DeferredCatalogCommitKind.TableDefAppend or DeferredCatalogCommitKind.DraftTableDefIndexes)
+                || (exclusiveSession && sqlPriorDeferred!.Kind == DeferredCatalogCommitKind.QueryDef)))
         {
-            // evidence/r-q54-excl-ddl-ix-cmd/qd-deferred-then-ddl-accdb, qd-deferred-then-ddl-mdb (after-qd1-then-sql-ddl):
-            // SQL CREATE TABLE immediately after CreateQueryDef flushes the deferred QueryDef commit (+1, MSysQueries
-            // TableDef counts) before publishing CREATE TABLE (+1, +2 total on 0xE02).
+            // evidence/r-q54-excl-ddl-ix-cmd/qd-deferred-then-ddl-accdb, qd-deferred-then-ddl-mdb (after-qd1-then-sql-ddl),
+            // evidence/r-q103-ready-gate/sql-syntax-roworder-and-ddl-fieldname-pair-accdb-mdb (d0faa914be.a1 calls 120->128
+            // ACCDB and 308->312 MDB; accdb-after-all page 4 MSysQueries RowCount=7, mdb-after-all):
+            // SQL CREATE TABLE immediately after CreateQueryDef (shared or exclusive session) flushes the deferred QueryDef
+            // commit (MSysQueries TableDef counts) before publishing CREATE TABLE.
             (MutationOpen flushOpen, string? flushDetail) = workspace.FlushDeferredCatalogCommit(_cache);
             if (flushOpen != MutationOpen.None)
             {
@@ -7139,8 +7142,30 @@ public sealed partial class SchemaWriter
             }
             if (isExt && oldPlan is not null)
             {
-                if (oldPlan is { Form: LongValueForm.Chain }
-                    || baseMaps.Any(m => m.Kind != PropertySectionKind.ColumnValues))
+                // evidence/r-q104-ready-gate/dao-recordcount-fetchfailure-and-fieldtype-edges-accdb-mdb (db321fee93.a1 call 24,
+                // accdb-seeded page 0 offset 20 = 0x06, page 49 slots 0..4 deleted, slot 5 live 16.0.12600.10000):
+                // SQL ALTER TABLE ADD COLUMN DATETIME2 on an empty ACCDB table whose SingleRow LvProp holds only the 3
+                // BigInt FCMin*Ver ObjectValues properties upgrades those properties in place to DateTime2MinVersion.
+                byte[] bigIntMinVersionBytes = System.Text.Encoding.Unicode.GetBytes(BigIntMinVersion);
+                bool isExistingBigIntFeatureVersionOnly = f.Type == NewFieldType.DateTime2
+                    && request.Route == SchemaRoute.Sql
+                    && !isJet4Mdb
+                    && table.RowCount == 0
+                    && !f.Required
+                    && f.DefaultValue is null
+                    && oldPlan is { Form: LongValueForm.SingleRow }
+                    && baseMaps.Count == 1
+                    && baseMaps[0].Kind == PropertySectionKind.ObjectValues
+                    && baseMaps[0].MapName.Length == 0
+                    && baseMaps[0].Properties.Count == FeatureMinVersionNames.Length
+                    && Enumerable.Range(0, FeatureMinVersionNames.Length).All(idx =>
+                        string.Equals(baseMaps[0].Properties[idx].Name, FeatureMinVersionNames[idx], StringComparison.Ordinal)
+                        && baseMaps[0].Properties[idx].Flags == 0x00
+                        && baseMaps[0].Properties[idx].NativeType == NativeTypes.Text
+                        && baseMaps[0].Properties[idx].Payload.AsSpan().SequenceEqual(bigIntMinVersionBytes));
+                if (!isExistingBigIntFeatureVersionOnly
+                    && (oldPlan is { Form: LongValueForm.Chain }
+                        || baseMaps.Any(m => m.Kind != PropertySectionKind.ColumnValues)))
                 {
                     return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ADD COLUMN {f.Type} on '{entry.Name}' that already holds {(oldPlan is { Form: LongValueForm.Chain } ? "chained" : "non-ColumnValues")} MSysObjects.LvProp is not recorded (evidence/r-q44-ddl-alter-types/ext-*-alter-accdb-dao, r-q58-ready-gate/ddl-alter-add-dt2-existing-lvprop-accdb)"), default, _pageCount);
                 }
@@ -15814,6 +15839,42 @@ public sealed partial class SchemaWriter
         IReadOnlyList<string>? baseNames = null,
         IReadOnlyList<PropertyMap>? baseMaps = null)
     {
+        PropertyMap? existingFeatureMap = baseMaps?.FirstOrDefault(m =>
+            m.Kind == PropertySectionKind.ObjectValues
+            && m.MapName.Length == 0
+            && m.Properties.Count == FeatureMinVersionNames.Length
+            && Enumerable.Range(0, FeatureMinVersionNames.Length).All(idx =>
+                string.Equals(m.Properties[idx].Name, FeatureMinVersionNames[idx], StringComparison.Ordinal)));
+        if (existingFeatureMap is not null && !hasBigInt && hasDateTime2)
+        {
+            // evidence/r-q104-ready-gate/dao-recordcount-fetchfailure-and-fieldtype-edges-accdb-mdb (db321fee93.a1 call 24,
+            // accdb-seeded page 49 slots 0..4 deleted, slot 5 live 16.0.12600.10000): update the existing BigInt
+            // FCMin*Ver ObjectValues section in place across 3 steps (slots 3, 4, 5).
+            List<PropertyMap> otherMaps = [.. baseMaps!.Where(m => !ReferenceEquals(m, existingFeatureMap))];
+            List<StoredProperty> upgradeProps = [.. existingFeatureMap.Properties];
+            List<string>? upgradeNames = baseNames is { Count: > 0 } ? [.. baseNames] : null;
+            for (int i = 0; i < FeatureMinVersionNames.Length; i++)
+            {
+                upgradeProps[i] = FeatureVersionProperty(FeatureMinVersionNames[i], DateTime2MinVersion);
+                PropertyMap[] maps = [.. otherMaps, new PropertyMap(PropertySectionKind.ObjectValues, "", [.. upgradeProps])];
+                if (!ApplyObjectProperties(
+                    work,
+                    overlay,
+                    allocator,
+                    objectRow,
+                    maps,
+                    dateUpdateBits,
+                    releasedAtClose,
+                    explicitNames: upgradeNames,
+                    useSessionExtentReservation: i == 0 && useSessionExtentReservation,
+                    reservedExtentPages: i == 0 ? reservedExtentPages : null,
+                    allowSharedLvalPage: true))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
         string firstVersion = hasBigInt ? BigIntMinVersion : DateTime2MinVersion;
         List<StoredProperty> props = [];
         List<string>? stepNames = baseNames is { Count: > 0 } ? [.. baseNames] : null;

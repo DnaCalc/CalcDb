@@ -904,15 +904,16 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
         // entries that share its first 508 bytes (`>=` é×255 on (K, N) lands beyond both é×255 rows).
         length = IndexKeys.FinishComposite(buffer, length);
         ReadOnlySpan<byte> q = buffer[..length];
-        IndexPosition? lowerBound = index.LowerBound(KeyBound.Low(q));
         IndexPosition? landing;
-        if (index.LastFailure is not null)
-        {
-            return IndexRefusal.Storage;
-        }
         if (inexact)
         {
-            IndexPosition? boundary = inexactAscending ? index.LowerBound(KeyBound.After(q)) : lowerBound;
+            IndexPosition? boundary = inexactAscending
+                ? index.LowerBound(KeyBound.After(q))
+                : index.LowerBound(KeyBound.Low(q));
+            if (index.LastFailure is not null)
+            {
+                return IndexRefusal.Storage;
+            }
             landing = op switch
             {
                 SeekOperator.Equal => null,
@@ -920,15 +921,23 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
                 _ => index.Before(boundary),
             };
         }
+        else if (full && op == SeekOperator.Greater)
+        {
+            // Single B-tree descent directly to the strict upper bound KeyBound.After(q), avoiding a wasted Low(q) descent.
+            landing = index.LowerBound(KeyBound.After(q));
+        }
         else
         {
-            bool matches = lowerBound is { } lb && index.KeyMatches(lb, KeyBound.Low(q));
+            IndexPosition? lowerBound = index.LowerBound(KeyBound.Low(q));
+            if (index.LastFailure is not null)
+            {
+                return IndexRefusal.Storage;
+            }
             landing = op switch
             {
-                SeekOperator.Equal => matches ? lowerBound : null,
-                SeekOperator.GreaterOrEqual => lowerBound,
-                SeekOperator.Greater => full ? index.LowerBound(KeyBound.After(q)) : lowerBound,
-                SeekOperator.LessOrEqual => full && matches ? lowerBound : index.Before(lowerBound),
+                SeekOperator.Equal => lowerBound is { } eqLb && index.KeyMatches(eqLb, KeyBound.Low(q)) ? lowerBound : null,
+                SeekOperator.GreaterOrEqual or SeekOperator.Greater => lowerBound,
+                SeekOperator.LessOrEqual => full && lowerBound is { } leLb && index.KeyMatches(leLb, KeyBound.Low(q)) ? lowerBound : index.Before(lowerBound),
                 _ => index.Before(lowerBound),
             };
         }
