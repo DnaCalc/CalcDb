@@ -163,7 +163,7 @@ internal static class FieldValidationRuleValidator
     /// (<c>evidence/r-cat-1/field-rules</c> calls 26–35, <c>evidence/r-cat-1b/field-defaultvalue-inputs-text</c>,
     /// <c>evidence/r-q56-dao-ddl-props/field-default-required-put-accdb</c>).
     /// </summary>
-    public static Failure? ValidateDefaultValue(string tableName, ColumnDescriptor column, string text, ExpressionContext context)
+    public static Failure? ValidateDefaultValue(string tableName, ColumnDescriptor column, string text, ExpressionContext context, bool isAccdb = true)
     {
         if (text.Length == 0)
         {
@@ -203,15 +203,16 @@ internal static class FieldValidationRuleValidator
             return null;
         }
 
-        // Date(), Now(), and Time() evaluate at DefaultValue runtime on DateTime/Text/Memo/Long/Integer/Double/Currency fields
+        // Date(), Now(), Time(), and Timer() evaluate at DefaultValue runtime on DateTime/Text/Memo/Long/Integer/
+        // Double/Currency/Byte/YesNo/Single/Decimal/BigInt fields
         // (evidence/r-cat-1b/field-defaultvalue-inputs-text #46;
         // evidence/r-q63-ready-gate/edit-publication-remaining-accdb-mdb c7b9842800.a1 calls 251..255;
         // evidence/r-q93-ready-gate/expr-financial-math-bitexact-and-notmodelled-accdb b4ce3ced09.a1 calls 184..195, 225..231;
-        // evidence/r-q95-ready-gate/calcvba-shared-values-format-coercion-and-errors-accdb bf094a5daa.a1 calls 153..277);
-        // unrecorded column types (Byte, Single, ExtendedDateTime, etc.) keep NotModelled.Function / NotModelled.ExtendedDateTimeClockDefault.
-        if (FindHostClockFunction(syntax.Root) is { } hostClockFn
-            && column.TypeCode is not (NativeTypes.DateTime or NativeTypes.Text or NativeTypes.Memo or NativeTypes.Long
-                or NativeTypes.Integer or NativeTypes.Double or NativeTypes.Currency))
+        // evidence/r-q95-ready-gate/calcvba-shared-values-format-coercion-and-errors-accdb bf094a5daa.a1 calls 153..277;
+        // evidence/r-q99-ready-gate/expr-clock-default-and-find-accdb c68b9d07f5.a1 calls 28..313);
+        // unrecorded column types (ExtendedDateTime, Binary, Ole, Guid, Complex) keep NotModelled refusals.
+        string? hostClockFn = FindHostClockFunction(syntax.Root);
+        if (hostClockFn is not null)
         {
             if (column.TypeCode == NativeTypes.ExtendedDateTime)
             {
@@ -219,9 +220,23 @@ internal static class FieldValidationRuleValidator
                     "NotModelled.ExtendedDateTimeClockDefault",
                     $"host-clock function {hostClockFn}() in DefaultValue on DATETIME2 column '{tableName}.{column.Name}'");
             }
-            return Failure.NotModelled(
-                "NotModelled.Function",
-                $"host-clock function {hostClockFn}() in DefaultValue on column '{tableName}.{column.Name}' (native type 0x{column.TypeCode:X2})");
+            bool isTimer = string.Equals(hostClockFn, "Timer", StringComparison.OrdinalIgnoreCase);
+            bool isNewlyRecordedAccdbType = column.TypeCode is NativeTypes.Byte or NativeTypes.Boolean or NativeTypes.Single
+                or NativeTypes.Numeric or NativeTypes.BigInt;
+            bool isRecordedBaseType = column.TypeCode is NativeTypes.DateTime or NativeTypes.Text or NativeTypes.Memo
+                or NativeTypes.Long or NativeTypes.Integer or NativeTypes.Double or NativeTypes.Currency;
+            bool isRecordedDecimalShape = column.TypeCode == NativeTypes.Numeric
+                && column.NumericPrecision == 18
+                && column.NumericScale == 4;
+            bool admitted = isAccdb
+                ? (isRecordedBaseType || (isNewlyRecordedAccdbType && (column.TypeCode != NativeTypes.Numeric || isRecordedDecimalShape)))
+                : (!isTimer && isRecordedBaseType);
+            if (!admitted)
+            {
+                return Failure.NotModelled(
+                    "NotModelled.Function",
+                    $"host-clock function {hostClockFn}() in DefaultValue on {(isAccdb ? "ACCDB" : "MDB")} column '{tableName}.{column.Name}' (native type 0x{column.TypeCode:X2}, p={column.NumericPrecision}, s={column.NumericScale})");
+            }
         }
 
         // Evaluate using an isolated ExpressionContext copy so Rnd() default validation never mutates session RNG state.
@@ -308,12 +323,15 @@ internal static class FieldValidationRuleValidator
 
         NativeVariant candidate = evaluated;
         // BUG-CRB-059 (evidence/r-q66-ready-gate/value-diff-defaults-and-dup-create-sql-accdb 69b549cbae.a1 calls 59-61,
-        // matching EditFrame.cs): only draft DECIMAL(38, 0) is recorded as accepting fractional DefaultValue strings;
-        // over-scale defaults on other DECIMAL(p, s) columns stay refused cleanly via AssignmentConversion.
-        if (column.TypeCode == NativeTypes.Numeric
-            && column.NumericPrecision == 38
-            && column.NumericScale == 0
-            && evaluated.Vt != (ushort)VarType.Null)
+        // matching EditFrame.cs): only draft DECIMAL(38, 0) is recorded as accepting fractional non-clock DefaultValue
+        // strings; ACCDB host-clock defaults (=Timer()/=Date()/=Now()/=Time()) on DECIMAL(18, 4) scale-truncate to 4 digits
+        // (evidence/r-q99-ready-gate/expr-clock-default-and-find-accdb c68b9d07f5.a1 calls 28, 35, 42, 49);
+        // other over-scale defaults on DECIMAL(p, s) columns stay refused cleanly via AssignmentConversion.
+        bool allowDecimalScaleTruncation = column.TypeCode == NativeTypes.Numeric
+            && evaluated.Vt != (ushort)VarType.Null
+            && ((column.NumericPrecision == 38 && column.NumericScale == 0)
+                || (isAccdb && hostClockFn is not null && column.NumericPrecision == 18 && column.NumericScale == 4));
+        if (allowDecimalScaleTruncation)
         {
             unsafe
             {
@@ -333,15 +351,24 @@ internal static class FieldValidationRuleValidator
             }
         }
 
-        // evidence/r-q95-ready-gate/calcvba-shared-values-format-coercion-and-errors-accdb (bf094a5daa.a1 calls 163, 176):
-        // SHORT (Integer) column with a VT_DATE default outside Int16 range (e.g. Date()/Now()) fails DAO 6 (0x800A0006,
-        // "Overflow", DAO.Field, HelpFile=null, HelpContext=-1, no IErrorInfo), whereas Time() fits Int16 and succeeds.
-        if (column.TypeCode == NativeTypes.Integer && candidate.Type == VarType.Date)
+        // evidence/r-q95-ready-gate/calcvba-shared-values-format-coercion-and-errors-accdb (bf094a5daa.a1 calls 163, 176) and
+        // evidence/r-q99-ready-gate/expr-clock-default-and-find-accdb (c68b9d07f5.a1 calls 72, 120, 144, 180, 204, 240):
+        // Integer (Int16), Byte (0..255), and YesNo (signed Int16 -32768..32767) clock defaults outside range fail
+        // DAO 6 (0x800A0006, "Overflow", DAO.Field, HelpFile=null, HelpContext=-1, no IErrorInfo), whereas in-range
+        // values (=Time(), =Timer() / 1000) succeed.
+        if ((column.TypeCode == NativeTypes.Integer && (candidate.Type == VarType.Date || hostClockFn is not null))
+            || (hostClockFn is not null && column.TypeCode is NativeTypes.Byte or NativeTypes.Boolean))
         {
-            double rounded = Math.Round(candidate.Double, MidpointRounding.ToEven);
-            if (double.IsNaN(rounded) || rounded < short.MinValue || rounded > short.MaxValue)
+            if (TryExtractNumericDouble(in candidate, evalContext.Lcid, out double numericValue))
             {
-                return Failure.Dao(6, "DAO.Field", "Overflow");
+                double rounded = Math.Round(numericValue, MidpointRounding.ToEven);
+                (double minVal, double maxVal) = column.TypeCode == NativeTypes.Byte
+                    ? ((double)byte.MinValue, (double)byte.MaxValue)
+                    : ((double)short.MinValue, (double)short.MaxValue);
+                if (double.IsNaN(rounded) || rounded < minVal || rounded > maxVal)
+                {
+                    return Failure.Dao(6, "DAO.Field", "Overflow");
+                }
             }
         }
 
@@ -520,7 +547,8 @@ internal static class FieldValidationRuleValidator
             && node.Text is { } name
             && (string.Equals(name, "Date", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(name, "Now", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(name, "Time", StringComparison.OrdinalIgnoreCase)))
+                || string.Equals(name, "Time", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(name, "Timer", StringComparison.OrdinalIgnoreCase)))
         {
             return name;
         }
@@ -597,4 +625,47 @@ internal static class FieldValidationRuleValidator
         sortOrder is not null
             ? FieldNameComparison.FieldNameLookupClashOf(existing, candidate, sortOrder, out _) == FieldNameClash.Duplicate
             : string.Equals(existing, candidate, StringComparison.OrdinalIgnoreCase);
+
+    private static bool TryExtractNumericDouble(in NativeVariant value, uint lcid, out double result)
+    {
+        switch (value.Type)
+        {
+            case VarType.Date or VarType.R8:
+                result = value.Double;
+                return true;
+            case VarType.R4:
+                result = BitConverter.UInt32BitsToSingle(unchecked((uint)value.Int64));
+                return true;
+            case VarType.UI1:
+                result = (byte)value.Int64;
+                return true;
+            case VarType.I2:
+                result = (short)value.Int64;
+                return true;
+            case VarType.I4:
+                result = (int)value.Int64;
+                return true;
+            case VarType.I8:
+                result = value.Int64;
+                return true;
+            case VarType.Currency:
+                result = value.Int64 / 10000.0;
+                return true;
+            case VarType.Decimal:
+                unsafe
+                {
+                    NativeVariant src = value;
+                    if (OwnedVariant.TryChangeScalar(&src, VarType.R8, lcid, out NativeVariant r8, out _))
+                    {
+                        result = r8.Double;
+                        return true;
+                    }
+                }
+                result = 0;
+                return false;
+            default:
+                result = 0;
+                return false;
+        }
+    }
 }

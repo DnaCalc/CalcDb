@@ -253,6 +253,10 @@ internal static class DaoErrors
 
     /// <summary>3151 (r-cat-1b/qd-passthrough-saved-run: OpenRecordset on a saved PassThrough QueryDef with an unavailable ODBC DSN).</summary>
     public static string OdbcConnectionFailed(string dsn) => $"ODBC--connection to '{dsn}' failed.";
+
+    /// <summary>3261 (evidence/r-fix-cat-txn/write-ddl-vs-open-transaction-ddl-first b883d321ff.a1 call b:40; evidence/r-q99-ready-gate/lock-xproc-pessimistic-seechanges-ddl-accdb-mdb b54d52d4a0.a1 calls b:47, b:133): reading a table exclusively locked by a peer DDL transaction.</summary>
+    public static string TableExclusivelyLockedByUser(string table, string user, string machine) =>
+        $"Table '{table}' is exclusively locked by user '{user}' on machine '{machine}'.";
 }
 
 /// <summary>

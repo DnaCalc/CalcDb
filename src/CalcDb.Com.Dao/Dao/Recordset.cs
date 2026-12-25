@@ -3333,7 +3333,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         {
             // evidence/r-fix-cat-txn/txn-view-readers-late (e1bba430ef.a1 calls b:80-100),
             // evidence/r-q-cat-txn-lock/txn-view-refresh-boundary (02e7d081f1.a1 calls b:75-87):
-            // Table-type and Dynaset Move(0) after dbPageTimeout (5000 ms) refresh externally committed disk pages.
+            // On ACCDB, Table-type and Dynaset Move(0) after dbPageTimeout (5000 ms) refresh externally committed disk pages.
             Database.RefreshIfPageTimeoutExpired();
         }
         CallResult moveResult = Moved(Cursor.Move(rows.Value));
@@ -4133,6 +4133,17 @@ internal sealed unsafe class FieldObject : DaoObject
         if (recordset.ReadsNullAfterAddNewMoveZero)
         {
             return CallResult.Of(OwnedVariant.Null());
+        }
+        if (recordset.Database.Profile.IsAce
+            && (recordset.Cursor is TableCursor || recordset.RecordsetType == 2)
+            && !recordset.Database.ReadOnly
+            && recordset.Database.Workspace.Transactions.Depth == 0
+            && recordset.LinkedTargetSession is null)
+        {
+            // evidence/r-lock-3-4-txn/read-refresh-elapsed (98d338940d.a1 call 40):
+            // on ACCDB, table-type and dynaset Field.Value / Collect refresh externally committed disk pages once
+            // dbPageTimeout (5000 ms) elapses even without Move(0) or DBEngine.Idle(8).
+            recordset.Database.RefreshIfPageTimeoutExpired();
         }
         return StoredValue(recordset, column, fromCollect, fromGetRows);
     }

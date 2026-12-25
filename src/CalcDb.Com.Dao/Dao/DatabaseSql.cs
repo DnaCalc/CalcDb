@@ -208,6 +208,11 @@ internal static unsafe class SelectRoute
         bool hasOrderBy = syntax.OrderBy.Count > 0;
         bool hasGroupBy = syntax.GroupBy.Count > 0;
         database.RefreshAllConflictInvalidatedPages();
+        if (PrepareLocalSourcesForSelectOpen(database, syntax) is { } preOpenFailure)
+        {
+            syntax.Dispose();
+            return preOpenFailure;
+        }
         database.Sql.ClearLastLinkedError();
         BoundSelect? plan = BoundSelect.Bind(syntax, database.Sql, out failure, hostContext: database.EffectiveHostContext);
         if (plan is null)
@@ -220,6 +225,14 @@ internal static unsafe class SelectRoute
             {
                 plan.Dispose();
                 return database.Fail(3008, DaoErrors.TableAlreadyOpenedExclusively(deniedRead));
+            }
+            if (slot.Table is { FirstPage: > 0 } localTbl
+                && !database.Sql.IsLinkedTargetTable(localTbl)
+                && database.Session.HasExternalLockFile
+                && !database.Session.TryProbeExternalTableNotExclusivelyLocked(localTbl.FirstPage, database.Engine.LockWait, out string exclUser, out string exclMachine))
+            {
+                plan.Dispose();
+                return database.Fail(3261, DaoErrors.TableExclusivelyLockedByUser(slot.TableName, exclUser, exclMachine));
             }
         }
         if (CheckCalculatedColumns(database, plan, values) is { } calcRefused)
@@ -1351,6 +1364,76 @@ internal static unsafe class SelectRoute
         }
         return cursor;
     }
+
+    private static CallResult? PrepareLocalSourcesForSelectOpen(DatabaseObject database, SelectSyntax syntax)
+    {
+        if (database.Exclusive || !database.Session.HasExternalLockFile)
+        {
+            return null;
+        }
+        HashSet<string>? visitedNames = null;
+        return PrepareSelectSyntaxSources(database, syntax, ref visitedNames);
+    }
+
+    private static CallResult? PrepareSelectSyntaxSources(DatabaseObject database, SelectSyntax syntax, ref HashSet<string>? visitedNames)
+    {
+        foreach (SourceSyntax source in syntax.From)
+        {
+            if (PrepareSourceSyntax(database, source, ref visitedNames) is { } fail)
+            {
+                return fail;
+            }
+        }
+        foreach (UnionArm arm in syntax.Unions)
+        {
+            if (PrepareSelectSyntaxSources(database, arm.Select, ref visitedNames) is { } fail)
+            {
+                return fail;
+            }
+        }
+        return null;
+    }
+
+    private static CallResult? PrepareSourceSyntax(DatabaseObject database, SourceSyntax source, ref HashSet<string>? visitedNames)
+    {
+        switch (source)
+        {
+            case NamedSource named when string.IsNullOrEmpty(named.ExternalConnect):
+                if (!(visitedNames ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase)).Add(named.Name))
+                {
+                    return null;
+                }
+                CatalogEntry? entry = database.Catalog.LocalTables(database.Format)
+                    .FirstOrDefault(e => string.Equals(e.Name, named.Name, StringComparison.OrdinalIgnoreCase));
+                if (entry is null || entry.Id <= 0 || (entry.Flags & TableDefObject.SystemObjectFlag) != 0)
+                {
+                    return null;
+                }
+                if (!database.Session.TryProbeExternalTableNotExclusivelyLocked((ulong)(uint)entry.Id, database.Engine.LockWait, out string exclUser, out string exclMachine))
+                {
+                    return database.Fail(3261, DaoErrors.TableExclusivelyLockedByUser(entry.Name, exclUser, exclMachine));
+                }
+                if (!database.ReadOnly && database.Workspace.Transactions.Depth == 0 && database.SharedHold(entry.Name) == TableHold.None)
+                {
+                    if (database.Session.RefreshTableDefForOpen((uint)entry.Id, entry.Name, out bool tableDefMissing))
+                    {
+                        database.ForgetSqlCache();
+                    }
+                    if (tableDefMissing)
+                    {
+                        return database.Fail(3011, DaoErrors.ObjectNotFound(entry.Name));
+                    }
+                }
+                return null;
+            case JoinSource join:
+                return PrepareSourceSyntax(database, join.Left, ref visitedNames)
+                    ?? PrepareSourceSyntax(database, join.Right, ref visitedNames);
+            case SubquerySource sub:
+                return PrepareSelectSyntaxSources(database, sub.Query, ref visitedNames);
+            default:
+                return null;
+        }
+    }
 }
 
 /// <summary>
@@ -1807,8 +1890,9 @@ internal static class ActionRoute
         List<ulong> sortedPages = [.. targetPages];
         sortedPages.Sort();
         List<ulong> held = new(sortedPages.Count);
-        foreach (ulong page in sortedPages)
+        for (int pi = 0; pi < sortedPages.Count; pi++)
         {
+            ulong page = sortedPages[pi];
             if (database.Session.IsExternalPageLockHeldInProcessByOther(page, EngineKind.Ado))
             {
                 for (int i = held.Count - 1; i >= 0; i--)
@@ -1839,9 +1923,43 @@ internal static class ActionRoute
                     failure = caller.Fail(3260, DaoErrors.RecordLockedByUser(holderUser, holderMachine));
                     return false;
                 }
+                // evidence/r-lock-3-4-txn/txn-stmt-blocked-in-txn (3f3c4fb253.a1 calls b:12-16) and
+                // evidence/r-lock-3-4-txn/txn-stmt-blocked-no-scope (11dfd6e300.a1 calls b:11-15):
+                // on ACCDB, non-dbFailOnError Database.Execute("UPDATE ...") skips externally OS-locked pages without
+                // error; when every target page is externally locked, 0 rows are affected and DBEngine.Errors is unchanged.
+                // Jet 4 MDB, QueryDef.Execute, and mixed unlocked + locked partial-page skipping remain unrecorded.
+                bool allTargetPagesLocked = database.Profile.IsAce
+                    && ReferenceEquals(caller, database)
+                    && held.Count == 0;
+                for (int rem = pi + 1; allTargetPagesLocked && rem < sortedPages.Count; rem++)
+                {
+                    ulong remPage = sortedPages[rem];
+                    if (database.Session.IsExternalPageLockHeldInProcessByOther(remPage, EngineKind.Ado))
+                    {
+                        allTargetPagesLocked = false;
+                        break;
+                    }
+                    if (database.Session.TryAcquireExternalPageLock(remPage, database.Engine.LockWait, out _, out _))
+                    {
+                        database.Session.ReleaseExternalPageLock(remPage);
+                        allTargetPagesLocked = false;
+                        break;
+                    }
+                }
+                if (allTargetPagesLocked)
+                {
+                    ActionOutcome skippedOutcome = ActionOutcome.Ok(0);
+                    recordsAffected.Apply(skippedOutcome);
+                    if (ReferenceEquals(caller, database))
+                    {
+                        database.OnDatabaseExecuteSucceeded(skippedOutcome);
+                    }
+                    failure = CallResult.Nothing;
+                    return false;
+                }
                 failure = CallResult.Fail(Failure.NotModelled(
                     "NotModelled.ExternalUpdateSkipLockedPages",
-                    "non-dbFailOnError UPDATE skipping externally OS-locked pages is not yet wired in ActionExecutor (W-12)"));
+                    "non-dbFailOnError UPDATE skipping externally OS-locked pages across partially locked pages is not yet wired in ActionExecutor (W-12)"));
                 return false;
             }
             held.Add(page);
