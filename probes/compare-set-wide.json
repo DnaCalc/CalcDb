@@ -162,6 +162,7 @@
     "r-q101-ready-gate",
     "r-q102-ready-gate",
     "r-q103-ready-gate",
+    "r-q104-ready-gate",
     "r-sample-rec",
     "r-sort-3c",
     "r-sort-3d",
