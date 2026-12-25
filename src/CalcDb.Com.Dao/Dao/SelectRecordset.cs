@@ -6200,12 +6200,12 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 {
                     return CallResult.Fail(Failure.NotModelled(readFailure.NotModelled!, readFailure.Message));
                 }
-                if (readFailure.Number == 3167 && RecordsetType == 2)
+                if (readFailure.Number == 3167 && RecordsetType == 2 && !_deletedCurrent)
                 {
                     // evidence/r-q106-ready-gate/action-deleted-record-and-multiuser-lock-edges-accdb-mdb
                     // (c25c5afc7d.a1 calls a:46 ACCDB, a:241 MDB):
-                    // Edit() on a single-table SELECT dynaset positioned on a peer-deleted row fails DAO 3167
-                    // ("Record is deleted.", source "DAO.Recordset", IErrorInfo absent).
+                    // Edit() on a single-table SELECT dynaset positioned on a peer-deleted row (_deletedCurrent == false)
+                    // fails DAO 3167 ("Record is deleted.", source "DAO.Recordset", IErrorInfo absent).
                     return Fail(3167, DaoErrors.RecordDeleted);
                 }
                 return CallResult.Fail(Failure.NotModelled(

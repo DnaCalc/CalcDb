@@ -247,6 +247,8 @@ public sealed unsafe class Wave195ComSetOptionLockAndCheckTests : ComManagedTest
         AssertDaoError(Fail(Get(d1V, "Value")), 3167, HResultDao3167, "DAO.Field", DaoErrors.RecordDeleted, 5003167, errorInfo: true);
         AssertDaoError(Fail(Method(d1Rs, "Edit")), 3167, HResultDao3167, "DAO.Recordset", DaoErrors.RecordDeleted, 5003167, errorInfo: false);
         Ok(Method(d1Rs, "Delete"));
+        // Negative boundary (Gate 4 Finding 1): after Delete() sets _deletedCurrent, Edit() is unrecorded and stays refused by name.
+        AssertNotModelled(Method(d1Rs, "Edit"), "NotModelled.QueryRecordsetEditReadFailure");
         Ok(Method(d1Rs, "Close"));
         Ok(Method(db2, "Close"));
         Ok(Method(ws2, "Close"));
