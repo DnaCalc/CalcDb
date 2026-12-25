@@ -4,6 +4,8 @@ using CalcDb.Format;
 using CalcDb.Isam.Transactions;
 using CalcDb.Storage;
 using CalcDb.Values;
+using System.Buffers;
+using CalcDb.Foundation.Diagnostics;
 
 namespace CalcDb.Isam.Edit;
 
@@ -246,6 +248,7 @@ public sealed class EditFrame : IDisposable
     private readonly IRecordCursor _cursor;
     private readonly TransactionCoordinator _workspace;
     private readonly EditCell[] _cells;
+    private NativeValue[] _indexCheckKeyScratch = [];
     private readonly bool[] _validateOnSet;
     private readonly CandidateRow _candidate;
     private RowId? _original;
@@ -2276,20 +2279,24 @@ public sealed class EditFrame : IDisposable
         // accepted insert is recorded for single-row autocommit ACCDB SQL INSERT, existing-page autocommit statement
         // INSERT (ACCDB and Jet 4 MDB), and existing-page depth-1 BeginTrans statement INSERT (ACCDB); recordset
         // AddNew, new-page downward reseeds, nested depth >= 2, and BeginTrans MDB stay refused by name.
-        bool allowDownwardReseedSingleRow = _workspace.InStatement
+        bool checkDownwardReseed = Mode == EditMode.AddNew
+            && (s.AutoNumber is not null || _workspace.HasStatementDownwardReseed);
+        bool allowDownwardReseedSingleRow = checkDownwardReseed
+            && _workspace.InStatement
             && _workspace.Depth == 0
             && _table.Writer is { } reseedCheckWriter
             && _workspace.OverlayOf(reseedCheckWriter.File) is null
             && reseedCheckWriter.IsAccdb(null);
-        bool allowDownwardReseedStmtLevel = (_workspace.InAutocommitFailOnErrorStatementLevel
-                && _table.Writer is { } stmtReseedWriter
-                && (stmtReseedWriter.IsAccdb(_workspace.OverlayOf(stmtReseedWriter.File))
-                    || stmtReseedWriter.IsJet4Mdb(_workspace.OverlayOf(stmtReseedWriter.File)))
-                && !_workspace.HasStatementGlobalMapAllocation(stmtReseedWriter.File))
-            || (_workspace.InExplicitTxnFailOnErrorStatementLevel
-                && _table.Writer is { } txnReseedWriter
-                && txnReseedWriter.IsAccdb(_workspace.OverlayOf(txnReseedWriter.File))
-                && !_workspace.HasStatementGlobalMapAllocation(txnReseedWriter.File));
+        bool allowDownwardReseedStmtLevel = checkDownwardReseed
+            && ((_workspace.InAutocommitFailOnErrorStatementLevel
+                    && _table.Writer is { } stmtReseedWriter
+                    && (stmtReseedWriter.IsAccdb(_workspace.OverlayOf(stmtReseedWriter.File))
+                        || stmtReseedWriter.IsJet4Mdb(_workspace.OverlayOf(stmtReseedWriter.File)))
+                    && !_workspace.HasStatementGlobalMapAllocation(stmtReseedWriter.File))
+                || (_workspace.InExplicitTxnFailOnErrorStatementLevel
+                    && _table.Writer is { } txnReseedWriter
+                    && txnReseedWriter.IsAccdb(_workspace.OverlayOf(txnReseedWriter.File))
+                    && !_workspace.HasStatementGlobalMapAllocation(txnReseedWriter.File)));
         bool allowDownwardReseed = allowDownwardReseedSingleRow || allowDownwardReseedStmtLevel;
         if (Mode == EditMode.AddNew
             && s.AutoNumber is { } explicitAuto
@@ -2417,7 +2424,8 @@ public sealed class EditFrame : IDisposable
                 allowNonContiguousReserved: _workspace.InStatement && _workspace.AllowNonContiguousReserved(insertWriter.File),
                 allowInteriorReserved: _workspace.InStatement,
                 allowPastExtentGap: !_workspace.IsExclusiveSession(insertWriter.File),
-                complexAutoNumberFloor: complexAutoFloor);
+                complexAutoNumberFloor: complexAutoFloor,
+                precomputedExtent: _workspace.OverlayExtentOf(insertWriter.File, insertWriter.BasePageCount));
         }
         else
         {
@@ -3234,12 +3242,24 @@ public sealed class EditFrame : IDisposable
             return new UpdateOutcome(null, MutationOpen.Publication, "cross-file companion row mutation inside an active companion batch is not recorded");
         }
         LockResource[] held = footprint;
-        LockResource[] extra = activeBatch is not null
-            ? [.. compiled.Footprint.Where(r => !held.Contains(r) && !activeBatch.Footprint.Contains(r))]
-            : [.. compiled.Footprint.Where(r => !held.Contains(r))];
-        if (extra.Length == 0)
+        LockResource[] extra;
+        if (activeBatch is null && held.Length == 0)
         {
-            return null;
+            if (compiled.Footprint.Count == 0)
+            {
+                return null;
+            }
+            extra = compiled.Footprint is LockResource[] arr ? arr : [.. compiled.Footprint];
+        }
+        else
+        {
+            extra = activeBatch is not null
+                ? [.. compiled.Footprint.Where(r => !held.Contains(r) && !activeBatch.Footprint.Contains(r))]
+                : [.. compiled.Footprint.Where(r => !held.Contains(r))];
+            if (extra.Length == 0)
+            {
+                return null;
+            }
         }
         LockLifetime effectiveLifetime = activeBatch?.Held ?? lifetime;
         LockAcquisition got = _workspace.Lock(fp.File, extra, effectiveLifetime);
@@ -4038,12 +4058,15 @@ public sealed class EditFrame : IDisposable
     {
         UpdateOutcome nullIndex = default;
         int? nullRefusingPhysical = null;
-        foreach (IndexCheck index in _table.Semantics.Indexes.OrderBy(x => x.Physical.Number))
+        IReadOnlyList<IndexCheck> orderedIndexes = _table.Semantics.IndexesByPhysical;
+        for (int idx = 0; idx < orderedIndexes.Count; idx++)
         {
+            IndexCheck index = orderedIndexes[idx];
             bool anyNull = false;
-            foreach (ColumnDescriptor c in index.Columns)
+            IReadOnlyList<ColumnDescriptor> cols = index.Columns;
+            for (int ci = 0; ci < cols.Count; ci++)
             {
-                anyNull |= CandidateValue(c.Ordinal).Kind == NativeKind.Null;
+                anyNull |= CandidateValue(cols[ci].Ordinal).Kind == NativeKind.Null;
             }
             if (anyNull && index.RefusesNull)
             {
@@ -4052,15 +4075,21 @@ public sealed class EditFrame : IDisposable
                 break;
             }
         }
-        foreach (IndexCheck index in _table.Semantics.Indexes.OrderBy(x => x.Physical.Number))
+        for (int idx = 0; idx < orderedIndexes.Count; idx++)
         {
+            IndexCheck index = orderedIndexes[idx];
             if (!index.Unique)
             {
                 continue;
             }
-            var key = new NativeValue[index.Columns.Count];
+            int keyCount = index.Columns.Count;
+            if (_indexCheckKeyScratch.Length < keyCount)
+            {
+                _indexCheckKeyScratch = new NativeValue[keyCount];
+            }
+            Span<NativeValue> key = _indexCheckKeyScratch.AsSpan(0, keyCount);
             bool anyNull = false;
-            for (int k = 0; k < key.Length; k++)
+            for (int k = 0; k < keyCount; k++)
             {
                 key[k] = CandidateValue(index.Columns[k].Ordinal);
                 anyNull |= key[k].Kind == NativeKind.Null;
@@ -5125,38 +5154,178 @@ public sealed class EditFrame : IDisposable
 /// </summary>
 public sealed class StoredUniqueProbe(PageCache cache, FormatDescriptor d, TableDefinition table, ulong pageCount) : IUniqueProbe
 {
+    private const int StackSeekKeyBytes = 512;
+
+    private readonly Dictionary<string, CachedIndexPlan?> _plans = new(StringComparer.OrdinalIgnoreCase);
+
+    private sealed class CachedIndexPlan(
+        PhysicalIndex physical,
+        ColumnDescriptor?[] keyColumns,
+        FieldKeyCodec?[] codecs,
+        KeyCodecRefusal[] refusals)
+    {
+        public PhysicalIndex Physical { get; } = physical;
+        public ColumnDescriptor?[] KeyColumns { get; } = keyColumns;
+        public FieldKeyCodec?[] Codecs { get; } = codecs;
+        public KeyCodecRefusal[] Refusals { get; } = refusals;
+    }
+
+    private CachedIndexPlan? PlanFor(string indexName)
+    {
+        if (_plans.TryGetValue(indexName, out CachedIndexPlan? cached))
+        {
+            return cached;
+        }
+        LogicalIndex? logical = table.FindIndex(indexName);
+        if (logical is null || table.PhysicalOf(logical) is not { } physical)
+        {
+            _plans[indexName] = null;
+            return null;
+        }
+        var keyColumns = new ColumnDescriptor?[physical.Columns.Count];
+        var codecs = new FieldKeyCodec?[physical.Columns.Count];
+        var refusals = new KeyCodecRefusal[physical.Columns.Count];
+        for (int i = 0; i < physical.Columns.Count; i++)
+        {
+            int physCol = physical.Columns[i].PhysicalNumber;
+            ColumnDescriptor? col = null;
+            for (int c = 0; c < table.Columns.Count; c++)
+            {
+                if (table.Columns[c].PhysicalNumber == physCol)
+                {
+                    col = table.Columns[c];
+                    break;
+                }
+            }
+            keyColumns[i] = col;
+            KeyCodecRefusal refusal = KeyCodecRefusal.TypeNotEncoded;
+            codecs[i] = col is not null ? IndexKeys.CodecFor(col, out refusal, physical.Columns[i].Ascending) : null;
+            refusals[i] = refusal;
+        }
+        var plan = new CachedIndexPlan(physical, keyColumns, codecs, refusals);
+        _plans[indexName] = plan;
+        return plan;
+    }
+
     public UniqueAnswer Probe(IndexCheck index, ReadOnlySpan<NativeValue> key, RowId? self, TransactionCoordinator workspace)
     {
-        var keys = new SeekKey[key.Length];
-        for (int i = 0; i < key.Length; i++)
+        _ = pageCount;
+        CachedIndexPlan? plan = PlanFor(index.Logical.Name);
+        if (plan is null || key.Length > plan.Physical.Columns.Count)
         {
-            if (KeyOf(key[i], index.Columns[i]) is not { } k)
+            return UniqueAnswer.NotModelled;
+        }
+        int needed = 0;
+        KeyValue[]? rentedValues = null;
+        KeyValue v0 = default;
+        if (key.Length > 1)
+        {
+            rentedValues = ArrayPool<KeyValue>.Shared.Rent(key.Length);
+        }
+        try
+        {
+            for (int i = 0; i < key.Length; i++)
             {
-                return UniqueAnswer.NotModelled;
+                if (KeyOf(key[i], index.Columns[i]) is not { } k)
+                {
+                    return UniqueAnswer.NotModelled;
+                }
+                if (key.Length == 1)
+                {
+                    v0 = k;
+                }
+                else
+                {
+                    rentedValues![i] = k;
+                }
+                if (plan.Codecs[i] is { } codec)
+                {
+                    needed += k.Kind switch
+                    {
+                        KeyValueKind.Text => codec.MaxFieldBytesFor(k.Text.Length),
+                        KeyValueKind.Bytes => IndexKeys.ChunkedFieldBytes(Math.Max(k.Bytes.Length, 1)),
+                        _ => codec.MaxFieldBytes,
+                    };
+                }
+                else if (plan.Refusals[i] == KeyCodecRefusal.SortOrderNotModelled
+                    && plan.KeyColumns[i]?.TextSort is { } textSort
+                    && LocaleTextKeys.IsSupported(textSort))
+                {
+                    needed += k.Kind == KeyValueKind.Text
+                        ? LocaleTextKeys.MaxFieldBytesFor(k.Text.Length)
+                        : 1;
+                }
+                else if (plan.Refusals[i] == KeyCodecRefusal.SortOrderNotModelled)
+                {
+                    CostCounters.Current.SortOrderTextSeekRefusals++;
+                    return UniqueAnswer.NotModelled;
+                }
+                else
+                {
+                    return UniqueAnswer.NotModelled;
+                }
             }
-            keys[i] = new SeekKey(k);
+            int bufLen = Math.Max(needed, IndexKeys.MaxUnshortenedKey + 2);
+            byte[]? rentedBuf = bufLen > StackSeekKeyBytes ? ArrayPool<byte>.Shared.Rent(bufLen) : null;
+            Span<byte> buffer = rentedBuf is null ? stackalloc byte[bufLen] : rentedBuf.AsSpan(0, bufLen);
+            try
+            {
+                int length = 0;
+                for (int i = 0; i < key.Length; i++)
+                {
+                    KeyValue kv = key.Length == 1 ? v0 : rentedValues![i];
+                    int written;
+                    if (plan.Codecs[i] is { } codec)
+                    {
+                        if (!IndexKeys.TryWriteField(buffer[length..], codec, plan.Physical.Columns[i].Ascending, kv, out written, TextKeyExtent.WholeSeekArgument))
+                        {
+                            return UniqueAnswer.NotModelled;
+                        }
+                    }
+                    else
+                    {
+                        TextSortOrder textSort = plan.KeyColumns[i]!.TextSort!.Value;
+                        if (kv.Kind is not (KeyValueKind.Null or KeyValueKind.Text))
+                        {
+                            return UniqueAnswer.NotModelled;
+                        }
+                        if (!LocaleTextKeys.TryEncodeField(textSort, kv, plan.Physical.Columns[i].Ascending, buffer[length..], out written, TextKeyExtent.WholeSeekArgument))
+                        {
+                            CostCounters.Current.SortOrderTextSeekRefusals++;
+                            return UniqueAnswer.NotModelled;
+                        }
+                    }
+                    length += written;
+                }
+                length = IndexKeys.FinishComposite(buffer, length);
+                ReadOnlySpan<byte> q = buffer[..length];
+                PrivateOverlay? overlay = workspace.OverlayOf(cache);
+                var source = new PageSource(cache, overlay);
+                if (!IndexEntryInsert.TryFindEqualKey(source, d, plan.Physical, table.FirstPage, q, out bool found, out RowId matchedRow))
+                {
+                    return UniqueAnswer.NotModelled;
+                }
+                if (!found)
+                {
+                    return UniqueAnswer.Free;
+                }
+                return matchedRow != self ? UniqueAnswer.Taken : UniqueAnswer.Free;
+            }
+            finally
+            {
+                if (rentedBuf is not null)
+                {
+                    ArrayPool<byte>.Shared.Return(rentedBuf);
+                }
+            }
         }
-        PrivateOverlay? overlay = workspace.OverlayOf(cache);
-        var source = new PageSource(cache, overlay);
-        using TableCursor? cursor = TableCursor.Open(source, d, table, PageAllocator.ExtentOf(cache, pageCount, overlay), 0, out _);
-        if (cursor is null || cursor.SetIndex(index.Logical.Name) != IndexRefusal.None)
+        finally
         {
-            return UniqueAnswer.NotModelled;
+            if (rentedValues is not null)
+            {
+                ArrayPool<KeyValue>.Shared.Return(rentedValues, clearArray: true);
+            }
         }
-        if (cursor.Seek(SeekOperator.Equal, keys, out bool found) != IndexRefusal.None)
-        {
-            return UniqueAnswer.NotModelled;
-        }
-        if (!found)
-        {
-            return UniqueAnswer.Free;
-        }
-        if (cursor.CurrentRow != self)
-        {
-            return UniqueAnswer.Taken;
-        }
-        // The edited row holds the key; a unique tree holds no second entry of it.
-        return UniqueAnswer.Free;
     }
 
     /// <summary>
