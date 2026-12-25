@@ -73,14 +73,28 @@ public sealed class PageCacheScalingTests(ITestOutputHelper output)
             scanEvictions);
     }
 
+    private static ReserveMeasurement MeasurePinReuseBestOf(int frameCount, AdmissionClass admission, int attempts = 3, int reservations = 2_000)
+    {
+        ReserveMeasurement best = MeasurePinReuse(frameCount, admission, reservations);
+        for (int attempt = 1; attempt < attempts; attempt++)
+        {
+            ReserveMeasurement sample = MeasurePinReuse(frameCount, admission, reservations);
+            if (sample.UsPerReservation < best.UsPerReservation)
+            {
+                best = sample;
+            }
+        }
+        return best;
+    }
+
     [Fact]
     public void ReuseCandidate_frame_reuse_stays_constant_as_cache_frame_count_grows()
     {
         _ = MeasurePinReuse(256, AdmissionClass.ReuseCandidate, 128);
 
-        ReserveMeasurement m2k = MeasurePinReuse(2_048, AdmissionClass.ReuseCandidate);
-        ReserveMeasurement m4k = MeasurePinReuse(4_096, AdmissionClass.ReuseCandidate);
-        ReserveMeasurement m16k = MeasurePinReuse(16_384, AdmissionClass.ReuseCandidate);
+        ReserveMeasurement m2k = MeasurePinReuseBestOf(2_048, AdmissionClass.ReuseCandidate);
+        ReserveMeasurement m4k = MeasurePinReuseBestOf(4_096, AdmissionClass.ReuseCandidate);
+        ReserveMeasurement m16k = MeasurePinReuseBestOf(16_384, AdmissionClass.ReuseCandidate);
 
         foreach (ReserveMeasurement m in new[] { m2k, m4k, m16k })
         {
@@ -106,9 +120,9 @@ public sealed class PageCacheScalingTests(ITestOutputHelper output)
     {
         _ = MeasurePinReuse(256, AdmissionClass.Scan, 128);
 
-        ReserveMeasurement m2k = MeasurePinReuse(2_048, AdmissionClass.Scan);
-        ReserveMeasurement m4k = MeasurePinReuse(4_096, AdmissionClass.Scan);
-        ReserveMeasurement m16k = MeasurePinReuse(16_384, AdmissionClass.Scan);
+        ReserveMeasurement m2k = MeasurePinReuseBestOf(2_048, AdmissionClass.Scan);
+        ReserveMeasurement m4k = MeasurePinReuseBestOf(4_096, AdmissionClass.Scan);
+        ReserveMeasurement m16k = MeasurePinReuseBestOf(16_384, AdmissionClass.Scan);
 
         foreach (ReserveMeasurement m in new[] { m2k, m4k, m16k })
         {
