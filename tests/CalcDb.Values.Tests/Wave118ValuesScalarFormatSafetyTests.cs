@@ -197,7 +197,8 @@ public sealed unsafe class Wave118ValuesScalarFormatSafetyTests
 
         // DBCS codepage (CP932 Shift-JIS, LCID 1041): fullwidth Latin 'ａｂｃ ｄｅｆ' -> 'Ａｂｃ Ｄｅｆ',
         // and 2-byte Kanji + ASCII '日本語 tEST' -> '日本語 Test' without splitting lead/trail bytes.
-        if (OleAut.IsValidLocale(JaJpLcid, 1))
+        // Off Windows, ScalarFormat.StrConv refuses non-{1252, 1254} codepages honestly as UnmappedAutomationFailure.
+        if (OperatingSystem.IsWindows() && OleAut.IsValidLocale(JaJpLcid, 1))
         {
             using OwnedVariant fullwidth = OwnedVariant.FromText("\uFF41\uFF42\uFF43 \uFF44\uFF45\uFF46");
             ScalarOutcome fwOut = ScalarFormat.StrConv(default, fullwidth.Pointer->Pointer, 3, JaJpLcid, JaJpLcid);
@@ -221,6 +222,20 @@ public sealed unsafe class Wave118ValuesScalarFormatSafetyTests
             finally
             {
                 kOut.Clear();
+            }
+        }
+        else if (!OperatingSystem.IsWindows())
+        {
+            using OwnedVariant fullwidth = OwnedVariant.FromText("\uFF41\uFF42\uFF43 \uFF44\uFF45\uFF46");
+            ScalarOutcome fwOut = ScalarFormat.StrConv(default, fullwidth.Pointer->Pointer, 3, JaJpLcid, JaJpLcid);
+            try
+            {
+                Assert.False(fwOut.Succeeded);
+                Assert.Equal(NotModelledCase.UnmappedAutomationFailure, fwOut.Failure.Case);
+            }
+            finally
+            {
+                fwOut.Clear();
             }
         }
     }
