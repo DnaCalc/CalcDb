@@ -114,6 +114,7 @@ public sealed class BulkUpdateScalingTests(ITestOutputHelper output)
         long editTicks = 0;
         long assignTicks = 0;
         long updateTicks = 0;
+        long cacheBytesBefore = h.Cache.AllocatedFrameBytes;
         long bytesBefore = GC.GetAllocatedBytesForCurrentThread();
         long loopStart = Stopwatch.GetTimestamp();
         long completeTicks;
@@ -156,6 +157,7 @@ public sealed class BulkUpdateScalingTests(ITestOutputHelper output)
             }
 
             long bytesAfterLoop = GC.GetAllocatedBytesForCurrentThread();
+            long cachePoolGrowth = h.Cache.AllocatedFrameBytes - cacheBytesBefore;
             long c0 = Stopwatch.GetTimestamp();
             ResolutionOutcome resolved = stmt.Complete();
             completeTicks = Stopwatch.GetTimestamp() - c0;
@@ -164,6 +166,9 @@ public sealed class BulkUpdateScalingTests(ITestOutputHelper output)
 
             double usPerTick = 1_000_000.0 / Stopwatch.Frequency;
             double loopUs = (c0 - loopStart) * usPerTick;
+            // Exclude one-time demand-allocated pinned PageCache frame slabs (previously pre-allocated in new PageCache)
+            // so the < 6,000 B/row steady-state EditFrame/TransactionCoordinator allocation budget remains apples-to-apples.
+            long perRowBytes = Math.Max(0L, (bytesAfterLoop - bytesBefore) - cachePoolGrowth);
             return new RunMeasurement(
                 count,
                 editTicks * usPerTick / count,
@@ -171,7 +176,7 @@ public sealed class BulkUpdateScalingTests(ITestOutputHelper output)
                 updateTicks * usPerTick / count,
                 loopUs / count,
                 completeTicks * 1000.0 / Stopwatch.Frequency,
-                (bytesAfterLoop - bytesBefore) / (double)count);
+                perRowBytes / (double)count);
         }
     }
 

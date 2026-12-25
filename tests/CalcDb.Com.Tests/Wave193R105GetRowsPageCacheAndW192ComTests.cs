@@ -495,7 +495,7 @@ public sealed unsafe class Wave193R105GetRowsPageCacheAndW192ComTests : IDisposa
     public void R_q103_com_dao_attachment_edges_version_history_and_compact_roundtrip_matches_sealed_record()
     {
         // evidence/r-q103-ready-gate/attachment-blob-edge-and-complex-history-accdb (e8f4a78f50.a1 calls 1..477):
-        // Exact input payloads from probes/r-q103-ready-gate/attachment-blob-edge-and-complex-history-accdb.question.json.
+        // Exact input payloads from the retained r-q103-ready-gate/attachment-blob-edge-and-complex-history-accdb probe.
         byte[] emptyBin = [];
         byte[] incompBin = Convert.FromHexString(
             "8d7c8897e98f935190a6d2b1899cfd610e9632de2c37d452ab476cd9250b60bd41c42eb3148f3cf28dd26cc10dd6ad495991683dfaefe2c5962e45c3b98bf429"
