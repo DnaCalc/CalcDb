@@ -1,0 +1,372 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q103-ready-gate/expr-textcompare-boolcmp-and-functions-accdb",
+  "bookRefs": ["R-EXPR-1", "R-VAL-1", "R-SQL-1", "R-DAO-1", "EXPR-TEXT", "EXPR-CMP", "EXPR-FN"],
+  "description": "Self-contained ACCDB (dbVersion120=128) with nativeRead keep:true after setup, probing (A) NotModelledCase.TextCompareMode: InStr, InStrRev, StrComp, Replace across compare modes 0 (Binary), 1 (Text), 2 (Database), -1, 3, Null, omitted over ASCII case pairs, accented pairs (é/É), digraphs (ss/ß), fullwidth (Ａ/a), and Null operands; (B) NotModelledCase.BooleanComparison: YesNo/True/False compared against Byte, Integer, Long, Single, Double, Currency, Decimal(18,4), DateTime, Text ('True','False','-1','0','1','abc'), and Null across =, <>, <, <=, >, >= in SELECT, WHERE, and ORDER BY; (C) NotModelled.Function edges: Partition (boundary/negative/interval=0/1/Null/start>stop), Choose (<=0, >N, float rounding, Null, eager evaluation 1/0), StrConv (modes 0,1,2,3,4,8,16,32,64,128,-1,999,Null), FormatDateTime (0..4, omitted, -1, 5, Null), WeekdayName and MonthName (abbreviate, firstdayofweek, out-of-range, Null), and RGB/QBColor standalone DAO availability.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": ["clearErrorInfoBefore", "excepinfo", "deferredFill", "errorInfo"],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": false, "pageSize": 4096},
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q103-p1-expr.accdb"}, {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "db_init"},
+    {"op": "invoke", "target": "db_init", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db_init"},
+
+    {"op": "create", "progId": "ADODB.Connection", "bind": "cn"},
+    {"op": "invoke", "target": "cn", "member": "Provider", "kind": "propertyPut", "args": [{"type": "bstr", "text": "Microsoft.ACE.OLEDB.12.0"}]},
+    {"op": "invoke", "target": "cn", "member": "Properties", "kind": "propertyGet", "args": [], "bind": "cnp"},
+    {"op": "invoke", "target": "cnp", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "Data Source"}], "bind": "cnds"},
+    {"op": "invoke", "target": "cnds", "member": "Value", "kind": "propertyPut", "args": [{"type": "outputPath", "fileName": "q103-p1-expr.accdb"}]},
+    {"op": "release", "target": "cnds"}, {"op": "release", "target": "cnp"},
+    {"op": "invoke", "target": "cn", "member": "Open", "kind": "method", "args": []},
+    {"op": "invoke", "target": "cn", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE TBool (ID LONG CONSTRAINT PK_TB PRIMARY KEY, Y YESNO, B BYTE, I SHORT, L LONG, Sg SINGLE, Db DOUBLE, Cur CURRENCY, [Dec] DECIMAL(18,4), Dt DATETIME, S TEXT(30))"}]},
+    {"op": "invoke", "target": "cn", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "cn"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q103-p1-expr.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db0"},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TBool (ID, Y, B, I, L, Sg, Db, Cur, [Dec], Dt, S) VALUES (1, True, 0, -1, -1, -1.0, -1.0, -1.00, -1.0000, #1899-12-29#, 'True')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TBool (ID, Y, B, I, L, Sg, Db, Cur, [Dec], Dt, S) VALUES (2, False, 0, 0, 0, 0.0, 0.0, 0.00, 0.0000, #1899-12-30#, 'False')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TBool (ID, Y, B, I, L, Sg, Db, Cur, [Dec], Dt, S) VALUES (3, True, 1, 1, 1, 1.0, 1.0, 1.00, 1.0000, #1899-12-31#, '-1')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TBool (ID, Y, B, I, L, Sg, Db, Cur, [Dec], Dt, S) VALUES (4, False, 255, -2, 2, 0.5, -0.5, 2.00, 2.0000, #2024-01-01#, '0')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TBool (ID, Y, B, I, L, Sg, Db, Cur, [Dec], Dt, S) VALUES (5, True, 2, 2, -2, -0.5, 0.5, -2.00, -2.0000, Null, '1')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TBool (ID, Y, B, I, L, Sg, Db, Cur, [Dec], Dt, S) VALUES (6, False, Null, Null, Null, Null, Null, Null, Null, Null, 'abc')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TBool (ID, Y, B, I, L, Sg, Db, Cur, [Dec], Dt, S) VALUES (7, True, Null, Null, Null, Null, Null, Null, Null, Null, Null)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE TTxt (ID LONG CONSTRAINT PK_TT PRIMARY KEY, H TEXT(50), N TEXT(50), R TEXT(50))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TTxt VALUES (1, 'AbCdeAbC', 'abc', 'X')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TTxt VALUES (2, 'caf\u00e9 CAF\u00c9', '\u00c9', 'E')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TTxt VALUES (3, 'stra\u00dfe STRASSE', 'ss', 'SS')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TTxt VALUES (4, 'stra\u00dfe', '\u00df', 'ss')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TTxt VALUES (5, '\uff21\uff42\uff43', 'a', 'Z')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TTxt VALUES (6, 'abc', '\uff21', 'Z')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TTxt VALUES (7, Null, 'a', 'X')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TTxt VALUES (8, 'abc', Null, 'X')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TTxt VALUES (9, 'abc', 'a', Null)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE TNum (ID LONG CONSTRAINT PK_TN PRIMARY KEY, V DOUBLE)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TNum VALUES (1, -10)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TNum VALUES (2, -1)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TNum VALUES (3, 0)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TNum VALUES (4, 1)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TNum VALUES (5, 5)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TNum VALUES (6, 10)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TNum VALUES (7, 19)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TNum VALUES (8, 20)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TNum VALUES (9, 25)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TNum VALUES (10, Null)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "db0", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db0"},
+    {"op": "observeFiles", "label": "after-setup", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "h0", "file": "work:q103-p1-expr.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "h0", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "h0"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q103-p1-expr.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": true}], "bind": "db"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, InStr(H, N) AS def_m, InStr(1, H, N, 0) AS bin_m, InStr(1, H, N, 1) AS txt_m FROM TTxt ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "tc_ins"},
+    {"op": "invoke", "target": "tc_ins", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 20}]},
+    {"op": "invoke", "target": "tc_ins", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "tc_ins"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT InStr(1, 'AbC', 'abc', 2) AS x FROM TTxt WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "tc_ins_m2"},
+    {"op": "invoke", "target": "tc_ins_m2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "tc_ins_m2"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT InStr(1, 'AbC', 'abc', -1) AS x FROM TTxt WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "tc_ins_e0"},
+    {"op": "invoke", "target": "tc_ins_e0", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 5}]},
+    {"op": "invoke", "target": "tc_ins_e0", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "tc_ins_e0"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT InStr(1, 'AbC', 'abc', 3) AS x FROM TTxt WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "tc_ins_e1"},
+    {"op": "invoke", "target": "tc_ins_e1", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 5}]},
+    {"op": "invoke", "target": "tc_ins_e1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "tc_ins_e1"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT InStr(1, 'abc', 'a', Null) AS x FROM TTxt WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "tc_ins_e2"},
+    {"op": "invoke", "target": "tc_ins_e2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "tc_ins_e2"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, InStrRev(H, N) AS def_m, InStrRev(H, N, -1, 0) AS bin_m, InStrRev(H, N, -1, 1) AS txt_m, InStrRev(H, N, -1, 2) AS db_m FROM TTxt ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "tc_ir"},
+    {"op": "invoke", "target": "tc_ir", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 20}]},
+    {"op": "invoke", "target": "tc_ir", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "tc_ir"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT InStrRev('AbC', 'abc', -1, -1) AS x FROM TTxt WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "tc_ir_e0"},
+    {"op": "invoke", "target": "tc_ir_e0", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 5}]},
+    {"op": "invoke", "target": "tc_ir_e0", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "tc_ir_e0"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT InStrRev('AbC', 'abc', -1, 3) AS x FROM TTxt WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "tc_ir_e1"},
+    {"op": "invoke", "target": "tc_ir_e1", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 5}]},
+    {"op": "invoke", "target": "tc_ir_e1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "tc_ir_e1"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT InStrRev('abc', 'a', -1, Null) AS x FROM TTxt WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "tc_ir_e2"},
+    {"op": "invoke", "target": "tc_ir_e2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "tc_ir_e2"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, StrComp(H, N) AS def_m, StrComp(H, N, 0) AS bin_m, StrComp(H, N, 1) AS txt_m FROM TTxt ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "tc_sc"},
+    {"op": "invoke", "target": "tc_sc", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 20}]},
+    {"op": "invoke", "target": "tc_sc", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "tc_sc"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT StrComp('a','A') AS aa_d, StrComp('a','A',0) AS aa_0, StrComp('a','A',1) AS aa_1, StrComp('\u00e9','\u00c9',0) AS ee_0, StrComp('\u00e9','\u00c9',1) AS ee_1, StrComp('e','\u00e9',0) AS eac_0, StrComp('e','\u00e9',1) AS eac_1, StrComp('ss','\u00df',0) AS ss_0, StrComp('ss','\u00df',1) AS ss_1, StrComp('\uff21','a',0) AS fw_0, StrComp('\uff21','a',1) AS fw_1 FROM TTxt WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "tc_sc2"},
+    {"op": "invoke", "target": "tc_sc2", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 5}]},
+    {"op": "invoke", "target": "tc_sc2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "tc_sc2"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT StrComp('a', 'A', 2) AS x FROM TTxt WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "tc_sc_m2"},
+    {"op": "invoke", "target": "tc_sc_m2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "tc_sc_m2"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT StrComp('a', 'A', -1) AS x FROM TTxt WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "tc_sc_e0"},
+    {"op": "invoke", "target": "tc_sc_e0", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "tc_sc_e0"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT StrComp('a', 'A', 3) AS x FROM TTxt WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "tc_sc_e1"},
+    {"op": "invoke", "target": "tc_sc_e1", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 5}]},
+    {"op": "invoke", "target": "tc_sc_e1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "tc_sc_e1"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT StrComp('a', 'A', Null) AS x FROM TTxt WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "tc_sc_e2"},
+    {"op": "invoke", "target": "tc_sc_e2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "tc_sc_e2"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, Replace(H, N, R) AS def_m, Replace(H, N, R, 1, -1, 0) AS bin_m, Replace(H, N, R, 1, -1, 1) AS txt_m, Replace(H, N, R, 1, -1, 2) AS db_m FROM TTxt WHERE ID <= 6 ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "tc_rep"},
+    {"op": "invoke", "target": "tc_rep", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 20}]},
+    {"op": "invoke", "target": "tc_rep", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "tc_rep"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Replace('AbC', 'abc', 'X', 1, -1, -1) AS x FROM TTxt WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "tc_rep_e0"},
+    {"op": "invoke", "target": "tc_rep_e0", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 5}]},
+    {"op": "invoke", "target": "tc_rep_e0", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "tc_rep_e0"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Replace(Null, 'a', 'x') AS r1 FROM TTxt WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "tc_rep_n1"},
+    {"op": "invoke", "target": "tc_rep_n1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "tc_rep_n1"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Replace('abc', Null, 'x') AS r2 FROM TTxt WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "tc_rep_n2"},
+    {"op": "invoke", "target": "tc_rep_n2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "tc_rep_n2"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Replace('abc', 'a', Null) AS r3 FROM TTxt WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "tc_rep_n3"},
+    {"op": "invoke", "target": "tc_rep_n3", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "tc_rep_n3"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Replace('AbC', 'abc', 'X', 1, -1, 3) AS r4 FROM TTxt WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "tc_rep_e1"},
+    {"op": "invoke", "target": "tc_rep_e1", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 5}]},
+    {"op": "invoke", "target": "tc_rep_e1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "tc_rep_e1"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Replace('abc', 'a', 'x', 1, -1, Null) AS r5 FROM TTxt WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "tc_rep_e2"},
+    {"op": "invoke", "target": "tc_rep_e2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "tc_rep_e2"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, (Y=B) AS eq_b, (Y<>B) AS ne_b, (Y<B) AS lt_b, (Y<=B) AS le_b, (Y>B) AS gt_b, (Y>=B) AS ge_b FROM TBool ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "bc_b"},
+    {"op": "invoke", "target": "bc_b", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "bc_b", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "bc_b"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, (Y=I) AS eq_i, (Y<>I) AS ne_i, (Y<I) AS lt_i, (Y<=I) AS le_i, (Y>I) AS gt_i, (Y>=I) AS ge_i FROM TBool ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "bc_i"},
+    {"op": "invoke", "target": "bc_i", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "bc_i", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "bc_i"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, (Y=L) AS eq_l, (Y<>L) AS ne_l, (Y<L) AS lt_l, (Y<=L) AS le_l, (Y>L) AS gt_l, (Y>=L) AS ge_l FROM TBool ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "bc_l"},
+    {"op": "invoke", "target": "bc_l", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "bc_l", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "bc_l"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, (Y=Sg) AS eq_sg, (Y<>Sg) AS ne_sg, (Y<Sg) AS lt_sg, (Y<=Sg) AS le_sg, (Y>Sg) AS gt_sg, (Y>=Sg) AS ge_sg FROM TBool ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "bc_sg"},
+    {"op": "invoke", "target": "bc_sg", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "bc_sg", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "bc_sg"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, (Y=Db) AS eq_db, (Y<>Db) AS ne_db, (Y<Db) AS lt_db, (Y<=Db) AS le_db, (Y>Db) AS gt_db, (Y>=Db) AS ge_db FROM TBool ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "bc_db"},
+    {"op": "invoke", "target": "bc_db", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "bc_db", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "bc_db"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, (Y=Cur) AS eq_c, (Y<>Cur) AS ne_c, (Y<Cur) AS lt_c, (Y<=Cur) AS le_c, (Y>Cur) AS gt_c, (Y>=Cur) AS ge_c FROM TBool ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "bc_c"},
+    {"op": "invoke", "target": "bc_c", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "bc_c", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "bc_c"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, (Y=[Dec]) AS eq_d, (Y<>[Dec]) AS ne_d, (Y<[Dec]) AS lt_d, (Y<=[Dec]) AS le_d, (Y>[Dec]) AS gt_d, (Y>=[Dec]) AS ge_d FROM TBool ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "bc_dec"},
+    {"op": "invoke", "target": "bc_dec", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "bc_dec", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "bc_dec"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, (Y=Dt) AS eq_dt, (Y<>Dt) AS ne_dt, (Y<Dt) AS lt_dt, (Y<=Dt) AS le_dt, (Y>Dt) AS gt_dt, (Y>=Dt) AS ge_dt FROM TBool ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "bc_dt"},
+    {"op": "invoke", "target": "bc_dt", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "bc_dt", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "bc_dt"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, S, (Y=S) AS eq_s, (Y<>S) AS ne_s, (Y<S) AS lt_s, (Y<=S) AS le_s, (Y>S) AS gt_s, (Y>=S) AS ge_s FROM TBool ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "bc_s"},
+    {"op": "invoke", "target": "bc_s", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "bc_sf"},
+    {"op": "loopUntil", "target": "bc_s", "member": "EOF", "maxIterations": 10, "body": [
+      {"op": "invoke", "target": "bc_s", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 0}]},
+      {"op": "invoke", "target": "bc_s", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 1}]},
+      {"op": "invoke", "target": "bc_s", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 2}]},
+      {"op": "invoke", "target": "bc_s", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 3}]},
+      {"op": "invoke", "target": "bc_s", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 4}]},
+      {"op": "invoke", "target": "bc_s", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 5}]},
+      {"op": "invoke", "target": "bc_s", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 6}]},
+      {"op": "invoke", "target": "bc_s", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 7}]},
+      {"op": "invoke", "target": "bc_s", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "release", "target": "bc_sf"},
+    {"op": "invoke", "target": "bc_s", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "bc_s"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT (True='True') AS a1, (False='False') AS a2, (True='-1') AS a3, (False='0') AS a4, (True='1') AS a5, (True='abc') AS a6, (False='abc') AS a7, (True<'0') AS a8, (False>'-1') AS a9, (True=Null) AS a10, (False<=Null) AS a11 FROM TBool WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "bc_lit"},
+    {"op": "invoke", "target": "bc_lit", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "bc_litf"},
+    {"op": "forEachItem", "target": "bc_litf", "bind": "lf", "maxItems": 12, "body": [
+      {"op": "invoke", "target": "lf", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "lf", "member": "Value", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "bc_litf"},
+    {"op": "invoke", "target": "bc_lit", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "bc_lit"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM TBool WHERE Y = I ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "bc_w1"},
+    {"op": "invoke", "target": "bc_w1", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "bc_w1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "bc_w1"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM TBool WHERE Y < L ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "bc_w2"},
+    {"op": "invoke", "target": "bc_w2", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "bc_w2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "bc_w2"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM TBool WHERE Y >= [Dec] ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "bc_w3"},
+    {"op": "invoke", "target": "bc_w3", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "bc_w3", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "bc_w3"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM TBool WHERE Y = Dt ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "bc_w4"},
+    {"op": "invoke", "target": "bc_w4", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "bc_w4", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "bc_w4"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM TBool WHERE Y = -1 ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "bc_w5"},
+    {"op": "invoke", "target": "bc_w5", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "bc_w5", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "bc_w5"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM TBool WHERE Y = 1 ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "bc_w6"},
+    {"op": "invoke", "target": "bc_w6", "member": "EOF", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "bc_w6", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "bc_w6"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM TBool WHERE Y = 'True' ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "bc_w7"},
+    {"op": "invoke", "target": "bc_w7", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "bc_w7"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM TBool WHERE Y = '-1' ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "bc_w8"},
+    {"op": "invoke", "target": "bc_w8", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "bc_w8"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, Y FROM TBool ORDER BY Y ASC, ID ASC"}, {"type": "i4", "value": 4}], "bind": "bc_o1"},
+    {"op": "invoke", "target": "bc_o1", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "bc_o1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "bc_o1"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, Y FROM TBool ORDER BY Y DESC, ID ASC"}, {"type": "i4", "value": 4}], "bind": "bc_o2"},
+    {"op": "invoke", "target": "bc_o2", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "bc_o2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "bc_o2"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, (Y = I) AS cmp FROM TBool ORDER BY (Y = I) ASC, ID ASC"}, {"type": "i4", "value": 4}], "bind": "bc_o3"},
+    {"op": "invoke", "target": "bc_o3", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "bc_o3", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "bc_o3"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, V, Partition(V, 0, 20, 5) AS p5, Partition(V, 0, 20, 1) AS p1 FROM TNum ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "fn_p1"},
+    {"op": "invoke", "target": "fn_p1", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 20}]},
+    {"op": "invoke", "target": "fn_p1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "fn_p1"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Partition(5, -10, 10, 5) AS x FROM TNum WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "fn_pneg"},
+    {"op": "invoke", "target": "fn_pneg", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "fn_pneg"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Partition(0, 0, 0, 1) AS x FROM TNum WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "fn_peq"},
+    {"op": "invoke", "target": "fn_peq", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 5}]},
+    {"op": "invoke", "target": "fn_peq", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "fn_peq"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Partition(5, 0, 20, Null) AS x FROM TNum WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "fn_pni"},
+    {"op": "invoke", "target": "fn_pni", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 5}]},
+    {"op": "invoke", "target": "fn_pni", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "fn_pni"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Partition(5, Null, 20, 5) AS x FROM TNum WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "fn_pns"},
+    {"op": "invoke", "target": "fn_pns", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 5}]},
+    {"op": "invoke", "target": "fn_pns", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "fn_pns"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Partition(5, 0, Null, 5) AS x FROM TNum WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "fn_pne"},
+    {"op": "invoke", "target": "fn_pne", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 5}]},
+    {"op": "invoke", "target": "fn_pne", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "fn_pne"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Partition(5, 0, 20, 0) AS x FROM TNum WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "fn_pe1"},
+    {"op": "invoke", "target": "fn_pe1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "fn_pe1"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Partition(5, 0, 20, -1) AS x FROM TNum WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "fn_pe2"},
+    {"op": "invoke", "target": "fn_pe2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "fn_pe2"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Partition(5, 20, 0, 5) AS x FROM TNum WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "fn_pe3"},
+    {"op": "invoke", "target": "fn_pe3", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "fn_pe3"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Choose(1,'a','b','c') AS c1, Choose(2,'a','b','c') AS c2, Choose(3,'a','b','c') AS c3, Choose(0,'a','b','c') AS c0, Choose(-1,'a','b','c') AS cn1, Choose(4,'a','b','c') AS c4, Choose(0.4,'a','b','c') AS cf04, Choose(0.6,'a','b','c') AS cf06, Choose(1.4,'a','b','c') AS cf14, Choose(1.5,'a','b','c') AS cf15, Choose(1.6,'a','b','c') AS cf16, Choose(2.5,'a','b','c') AS cf25, Choose(3.4,'a','b','c') AS cf34, Choose(3.5,'a','b','c') AS cf35 FROM TNum WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "fn_ch1"},
+    {"op": "invoke", "target": "fn_ch1", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 5}]},
+    {"op": "invoke", "target": "fn_ch1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "fn_ch1"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Choose(Null,'a','b','c') AS cnull FROM TNum WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "fn_chn"},
+    {"op": "invoke", "target": "fn_chn", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "fn_chn"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Choose(1, 'ok', 1/0) AS x FROM TNum WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "fn_ch_e1"},
+    {"op": "invoke", "target": "fn_ch_e1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "fn_ch_e1"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Choose(2, 'ok', 1/0) AS x FROM TNum WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "fn_ch_e2"},
+    {"op": "invoke", "target": "fn_ch_e2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "fn_ch_e2"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT StrConv('hello WORLD caf\u00e9 123', 1) AS m1, StrConv('hello WORLD caf\u00e9 123', 2) AS m2, StrConv('hello WORLD caf\u00e9 123', 3) AS m3, StrConv(Null, 1) AS m_nstr FROM TNum WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "fn_sc1"},
+    {"op": "invoke", "target": "fn_sc1", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 5}]},
+    {"op": "invoke", "target": "fn_sc1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "fn_sc1"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT StrConv('Abc 123', 4) AS m4 FROM TNum WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "fn_sc4"},
+    {"op": "invoke", "target": "fn_sc4", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "fn_sc4"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT StrConv('\uff21\uff42\uff43', 8) AS m8 FROM TNum WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "fn_sc8"},
+    {"op": "invoke", "target": "fn_sc8", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "fn_sc8"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT StrConv('\u3042\u3044', 16) AS m16 FROM TNum WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "fn_sc16"},
+    {"op": "invoke", "target": "fn_sc16", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "fn_sc16"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT StrConv('\u30a2\u30a4', 32) AS m32 FROM TNum WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "fn_sc32"},
+    {"op": "invoke", "target": "fn_sc32", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "fn_sc32"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT StrConv('Abc', 64) AS m64, StrConv('Abc', 128) AS m128, StrConv('Abc', 0) AS m0 FROM TNum WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "fn_sc64"},
+    {"op": "invoke", "target": "fn_sc64", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 5}]},
+    {"op": "invoke", "target": "fn_sc64", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "fn_sc64"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT StrConv('Abc', 999) AS m999 FROM TNum WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "fn_sc999"},
+    {"op": "invoke", "target": "fn_sc999", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "fn_sc999"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT StrConv('Abc', Null) AS mnull FROM TNum WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "fn_scn"},
+    {"op": "invoke", "target": "fn_scn", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "fn_scn"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT FormatDateTime(#2024-03-05 14:35:09#) AS fd_d, FormatDateTime(#2024-03-05 14:35:09#, 0) AS fd0, FormatDateTime(#2024-03-05 14:35:09#, 1) AS fd1, FormatDateTime(#2024-03-05 14:35:09#, 2) AS fd2, FormatDateTime(#2024-03-05 14:35:09#, 3) AS fd3, FormatDateTime(#2024-03-05 14:35:09#, 4) AS fd4, FormatDateTime(#2024-03-05#, 0) AS fd_d0, FormatDateTime(#14:35:09#, 0) AS fd_t0, FormatDateTime(Null, 0) AS fd_n FROM TNum WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "fn_fd1"},
+    {"op": "invoke", "target": "fn_fd1", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 5}]},
+    {"op": "invoke", "target": "fn_fd1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "fn_fd1"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT FormatDateTime(#2024-03-05#, -1) AS x FROM TNum WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "fn_fde1"},
+    {"op": "invoke", "target": "fn_fde1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "fn_fde1"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT FormatDateTime(#2024-03-05#, 5) AS x FROM TNum WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "fn_fde2"},
+    {"op": "invoke", "target": "fn_fde2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "fn_fde2"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT FormatDateTime(#2024-03-05#, Null) AS x FROM TNum WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "fn_fde3"},
+    {"op": "invoke", "target": "fn_fde3", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "fn_fde3"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT WeekdayName(1) AS w1, WeekdayName(1, True) AS w1a, WeekdayName(1, False, 1) AS w1s, WeekdayName(1, False, 2) AS w1m, WeekdayName(7, True, 2) AS w7m, WeekdayName(1, False, 0) AS w1sys, MonthName(1) AS m1, MonthName(1, True) AS m1a, MonthName(12, False) AS m12, MonthName(12, True) AS m12a FROM TNum WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "fn_wm1"},
+    {"op": "invoke", "target": "fn_wm1", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 5}]},
+    {"op": "invoke", "target": "fn_wm1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "fn_wm1"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT WeekdayName(Null) AS wn FROM TNum WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "fn_wn"},
+    {"op": "invoke", "target": "fn_wn", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "fn_wn"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT WeekdayName(0) AS w0 FROM TNum WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "fn_w0"},
+    {"op": "invoke", "target": "fn_w0", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "fn_w0"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT WeekdayName(8) AS w8 FROM TNum WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "fn_w8"},
+    {"op": "invoke", "target": "fn_w8", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "fn_w8"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT WeekdayName(1, False, 8) AS wf8 FROM TNum WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "fn_wf8"},
+    {"op": "invoke", "target": "fn_wf8", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "fn_wf8"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT MonthName(Null) AS mn FROM TNum WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "fn_mn"},
+    {"op": "invoke", "target": "fn_mn", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "fn_mn"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT MonthName(0) AS m0 FROM TNum WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "fn_m0"},
+    {"op": "invoke", "target": "fn_m0", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "fn_m0"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT MonthName(13) AS m13 FROM TNum WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "fn_m13"},
+    {"op": "invoke", "target": "fn_m13", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "fn_m13"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT RGB(255, 128, 0) AS c1, RGB(0, 0, 0) AS c0, RGB(300, 0, 0) AS cclamp FROM TNum WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "fn_rgb"},
+    {"op": "invoke", "target": "fn_rgb", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 5}]},
+    {"op": "invoke", "target": "fn_rgb", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "fn_rgb"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT QBColor(0) AS q0, QBColor(15) AS q15 FROM TNum WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "fn_qbc"},
+    {"op": "invoke", "target": "fn_qbc", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 5}]},
+    {"op": "invoke", "target": "fn_qbc", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "fn_qbc"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT QBColor(16) AS q16 FROM TNum WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "fn_qbc_e"},
+    {"op": "invoke", "target": "fn_qbc_e", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "fn_qbc_e"},
+
+    {"op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db"},
+    {"op": "release", "target": "eng"},
+    {"op": "observeModules", "label": "after-close"}
+  ]
+}
