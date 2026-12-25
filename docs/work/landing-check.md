@@ -159,12 +159,14 @@ It checks out master as committed and then:
     `NuGet.config`) changed;
   - when files under `evidence/` or `probes/` changed (without build-file changes): always `Corpus` and `Evidence`, plus
     `Format`, `Isam`, and `Sql` when `probes/fixtures.json` or `evidence/artifacts/*` changed, plus `Format` if any
-    changed evidence JSON (outside `artifacts/`) contains `"CollatingOrder"` or was deleted, plus any test project whose
-    `.cs` files reference a changed probe/evidence folder name. `-Tests` adds more;
+    changed evidence JSON (outside `artifacts/`) contains `"CollatingOrder"` or an evidence file/folder was deleted,
+    plus any test project whose `.cs` files reference a changed probe/evidence folder name or artifact SHA-256. `-Tests`
+    adds more;
   - whenever building `CalcDb.slnx` without build-file changes, `-Snapshot`, `-Questions`, or `-PublishNative` (and at
     least one changed project or selected test project), writes a temporary `.slnf` containing only the transitive
-    closure of changed projects and selected test projects (building full `CalcDb.slnx` when build files changed, or
-    when `-Snapshot`, `-Questions`, or `-PublishNative` is set).
+    closure of changed projects, their reverse dependents (on non-`-Fast` runs so leaf executables such as
+    `CalcDb.Oracle.Worker` and `CalcDb.Oracle.Dialogs` stay compiled), and selected test projects (building full
+    `CalcDb.slnx` when build files changed, or when `-Snapshot`, `-Questions`, or `-PublishNative` is set).
 - **publishes CalcDb.Com** only when a source of its project closure changed since the last publish there (a hash in
   `artifacts/native`). The Com tests, the candidate check and the snapshot use the published module.
 - **runs the selected test projects** concurrently (up to `-MaxParallelTests`, 3 by default, longest first: `Isam`,

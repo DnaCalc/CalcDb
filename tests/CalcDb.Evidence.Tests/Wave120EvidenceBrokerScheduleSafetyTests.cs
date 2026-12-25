@@ -438,6 +438,7 @@ public sealed class Wave120EvidenceBrokerScheduleSafetyTests : IDisposable
         Directory.CreateDirectory(Path.Combine(fakeWork, "tests", "CalcDb.Expressions.Tests"));
         Directory.CreateDirectory(Path.Combine(fakeWork, "tests", "CalcDb.Isam.Tests"));
         Directory.CreateDirectory(Path.Combine(fakeWork, "tests", "CalcDb.Format.Tests"));
+        Directory.CreateDirectory(Path.Combine(fakeWork, "tests", "CalcDb.Storage.Tests"));
 
         File.WriteAllText(Path.Combine(fakeWork, "evidence", "r-fake-999-ready-gate", "q1", "q1.a1.json"), "{\"member\":\"OpenRecordset\"}");
         File.WriteAllText(Path.Combine(fakeWork, "evidence", "r-fake-998-collating", "q1", "q1.a1.json"), "{\"member\":\"CollatingOrder\"}");
@@ -445,6 +446,7 @@ public sealed class Wave120EvidenceBrokerScheduleSafetyTests : IDisposable
         File.WriteAllText(Path.Combine(fakeWork, "tests", "CalcDb.Sql.Tests", "SelectReplayTests.cs"), "private static readonly string[] Folders = [\"r-fake-ref-1\"];");
         File.WriteAllText(Path.Combine(fakeWork, "tests", "CalcDb.Expressions.Tests", "OtherTests.cs"), "// cites r-fake-ref-1b only (must not false-match sibling prefix)");
         File.WriteAllText(Path.Combine(fakeWork, "tests", "CalcDb.Isam.Tests", "RollbackReplayTests.cs"), "private const string RoundDir = \"r-fake-ref-2\";");
+        File.WriteAllText(Path.Combine(fakeWork, "tests", "CalcDb.Storage.Tests", "LinuxTests.cs"), "private const string Fix = \"0123456789abcdef0123456789abcdef\";");
 
         string psFile = Path.Combine(_root, "test-probe-suites.ps1");
         File.WriteAllText(psFile, """
@@ -460,13 +462,15 @@ public sealed class Wave120EvidenceBrokerScheduleSafetyTests : IDisposable
             }
             $avail = @('Com', 'Corpus', 'Evidence', 'Expressions', 'Format', 'Isam', 'Perf', 'Sql', 'Storage', 'Values')
             $cases = [ordered]@{
-                newProbe   = @(Resolve-ProbeEvidenceSuites -WorkRoot $FakeWork -Changed @('probes/r-fake-999-ready-gate/q1.question.json', 'evidence/r-fake-999-ready-gate/q1/q1.a1.json', 'probes/compare-set-wide.json') -AvailableSuites $avail)
-                fixtures   = @(Resolve-ProbeEvidenceSuites -WorkRoot $FakeWork -Changed @('probes/fixtures.json') -AvailableSuites $avail)
-                artifacts  = @(Resolve-ProbeEvidenceSuites -WorkRoot $FakeWork -Changed @('evidence/artifacts/deadbeef.gz') -AvailableSuites $avail)
-                collating  = @(Resolve-ProbeEvidenceSuites -WorkRoot $FakeWork -Changed @('evidence/r-fake-998-collating/q1/q1.a1.json') -AvailableSuites $avail)
-                referenced = @(Resolve-ProbeEvidenceSuites -WorkRoot $FakeWork -Changed @('evidence/r-fake-ref-1/q1/q1.a1.json') -AvailableSuites $avail)
-                folderArg  = @(Resolve-ProbeEvidenceSuites -WorkRoot $FakeWork -Changed @('probes/r-fake-ref-2') -AvailableSuites $avail)
-                deleted    = @(Resolve-ProbeEvidenceSuites -WorkRoot $FakeWork -Changed @('evidence/r-fake-999-ready-gate/gone/q1.a1.json') -AvailableSuites $avail)
+                newProbe    = @(Resolve-ProbeEvidenceSuites -WorkRoot $FakeWork -Changed @('probes/r-fake-999-ready-gate/q1.question.json', 'evidence/r-fake-999-ready-gate/q1/q1.a1.json', 'probes/compare-set-wide.json') -AvailableSuites $avail)
+                fixtures    = @(Resolve-ProbeEvidenceSuites -WorkRoot $FakeWork -Changed @('probes/fixtures.json') -AvailableSuites $avail)
+                artifacts   = @(Resolve-ProbeEvidenceSuites -WorkRoot $FakeWork -Changed @('evidence/artifacts/0123456789abcdef0123456789abcdef.gz') -AvailableSuites $avail)
+                collating   = @(Resolve-ProbeEvidenceSuites -WorkRoot $FakeWork -Changed @('evidence/r-fake-998-collating/q1/q1.a1.json') -AvailableSuites $avail)
+                referenced  = @(Resolve-ProbeEvidenceSuites -WorkRoot $FakeWork -Changed @('evidence/r-fake-ref-1/q1/q1.a1.json') -AvailableSuites $avail)
+                folderArg   = @(Resolve-ProbeEvidenceSuites -WorkRoot $FakeWork -Changed @('probes/r-fake-ref-2') -AvailableSuites $avail)
+                deletedFile = @(Resolve-ProbeEvidenceSuites -WorkRoot $FakeWork -Changed @('evidence/r-fake-999-ready-gate/gone/q1.a1.json') -AvailableSuites $avail)
+                deletedDir  = @(Resolve-ProbeEvidenceSuites -WorkRoot $FakeWork -Changed @('evidence/r-fake-deleted-dir') -AvailableSuites $avail)
+                emptyAvail  = @(Resolve-ProbeEvidenceSuites -WorkRoot $FakeWork -Changed @('probes/compare-set-wide.json') -AvailableSuites @('Sql'))
             }
             $cases | ConvertTo-Json -Compress
             """);
@@ -477,11 +481,13 @@ public sealed class Wave120EvidenceBrokerScheduleSafetyTests : IDisposable
 
         Assert.Equal(["Corpus", "Evidence"], ReadArr(doc.RootElement, "newProbe"));
         Assert.Equal(["Corpus", "Evidence", "Format", "Isam", "Sql"], ReadArr(doc.RootElement, "fixtures"));
-        Assert.Equal(["Corpus", "Evidence", "Format", "Isam", "Sql"], ReadArr(doc.RootElement, "artifacts"));
+        Assert.Equal(["Corpus", "Evidence", "Format", "Isam", "Sql", "Storage"], ReadArr(doc.RootElement, "artifacts"));
         Assert.Equal(["Corpus", "Evidence", "Format"], ReadArr(doc.RootElement, "collating"));
         Assert.Equal(["Corpus", "Evidence", "Sql"], ReadArr(doc.RootElement, "referenced"));
         Assert.Equal(["Corpus", "Evidence", "Isam"], ReadArr(doc.RootElement, "folderArg"));
-        Assert.Equal(["Corpus", "Evidence", "Format"], ReadArr(doc.RootElement, "deleted"));
+        Assert.Equal(["Corpus", "Evidence", "Format"], ReadArr(doc.RootElement, "deletedFile"));
+        Assert.Equal(["Corpus", "Evidence", "Format"], ReadArr(doc.RootElement, "deletedDir"));
+        Assert.Empty(ReadArr(doc.RootElement, "emptyAvail"));
     }
 
     [Fact]
@@ -506,6 +512,7 @@ public sealed class Wave120EvidenceBrokerScheduleSafetyTests : IDisposable
                 'CalcDb.Com.Dao'        = [pscustomobject]@{ Proj = 'src/CalcDb.Com.Dao/CalcDb.Com.Dao.csproj'; Refs = @('CalcDb.Sql') }
                 'CalcDb.Com.Tests'      = [pscustomobject]@{ Proj = 'tests/CalcDb.Com.Tests/CalcDb.Com.Tests.csproj'; Refs = @('CalcDb.Com.Dao') }
                 'CalcDb.Evidence'       = [pscustomobject]@{ Proj = 'src/CalcDb.Evidence/CalcDb.Evidence.csproj'; Refs = @() }
+                'CalcDb.Oracle.Worker'  = [pscustomobject]@{ Proj = 'src/CalcDb.Oracle.Worker/CalcDb.Oracle.Worker.csproj'; Refs = @('CalcDb.Evidence') }
                 'CalcDb.Evidence.Tests' = [pscustomobject]@{ Proj = 'tests/CalcDb.Evidence.Tests/CalcDb.Evidence.Tests.csproj'; Refs = @('CalcDb.Evidence') }
                 'CalcDb.Corpus'         = [pscustomobject]@{ Proj = 'src/CalcDb.Corpus/CalcDb.Corpus.csproj'; Refs = @('CalcDb.Evidence') }
                 'CalcDb.Corpus.Tests'   = [pscustomobject]@{ Proj = 'tests/CalcDb.Corpus.Tests/CalcDb.Corpus.Tests.csproj'; Refs = @('CalcDb.Corpus') }
@@ -527,6 +534,8 @@ public sealed class Wave120EvidenceBrokerScheduleSafetyTests : IDisposable
             $cases = [ordered]@{
                 comDefault   = Get-ScopedBuildProjects -Solution 'CalcDb.slnx' -Everything $false -Snapshot $false -QuestionCount 0 -PublishNative $false -ChangedProjects @('CalcDb.Com.Dao') -Tests @('Com') -Projects $projects -ClosureFn $closureFn
                 probeDefault = Get-ScopedBuildProjects -Solution 'CalcDb.slnx' -Everything $false -Snapshot $false -QuestionCount 0 -PublishNative $false -ChangedProjects @() -Tests @('Corpus', 'Evidence') -Projects $projects -ClosureFn $closureFn
+                evidDefault  = Get-ScopedBuildProjects -Solution 'CalcDb.slnx' -Everything $false -Snapshot $false -QuestionCount 0 -PublishNative $false -ChangedProjects @('CalcDb.Evidence') -Tests @('Corpus', 'Evidence') -Projects $projects -ClosureFn $closureFn -IncludeReverseDependents $true
+                evidFast     = Get-ScopedBuildProjects -Solution 'CalcDb.slnx' -Everything $false -Snapshot $false -QuestionCount 0 -PublishNative $false -ChangedProjects @('CalcDb.Evidence') -Tests @('Evidence') -Projects $projects -ClosureFn $closureFn -IncludeReverseDependents $false
                 everything   = Get-ScopedBuildProjects -Solution 'CalcDb.slnx' -Everything $true  -Snapshot $false -QuestionCount 0 -PublishNative $false -ChangedProjects @('CalcDb.Com.Dao') -Tests @('Com') -Projects $projects -ClosureFn $closureFn
                 snapshot     = Get-ScopedBuildProjects -Solution 'CalcDb.slnx' -Everything $false -Snapshot $true  -QuestionCount 0 -PublishNative $false -ChangedProjects @('CalcDb.Com.Dao') -Tests @('Com') -Projects $projects -ClosureFn $closureFn
                 questions    = Get-ScopedBuildProjects -Solution 'CalcDb.slnx' -Everything $false -Snapshot $false -QuestionCount 1 -PublishNative $false -ChangedProjects @('CalcDb.Com.Dao') -Tests @('Com') -Projects $projects -ClosureFn $closureFn
@@ -568,11 +577,22 @@ public sealed class Wave120EvidenceBrokerScheduleSafetyTests : IDisposable
             ],
             probePlan.Projects);
 
+        // Non--Fast default landing includes unreferenced leaf executables (CalcDb.Oracle.Worker) depending on CalcDb.Evidence.
+        var evidDefaultPlan = ReadPlan(doc.RootElement, "evidDefault");
+        Assert.True(evidDefaultPlan.Scoped);
+        Assert.Contains("src/CalcDb.Oracle.Worker/CalcDb.Oracle.Worker.csproj", evidDefaultPlan.Projects);
+        Assert.DoesNotContain("src/CalcDb.Perf/CalcDb.Perf.csproj", evidDefaultPlan.Projects);
+
+        // -Fast iteration (-IncludeReverseDependents:$false) omits unreferenced leaf executables.
+        var evidFastPlan = ReadPlan(doc.RootElement, "evidFast");
+        Assert.True(evidFastPlan.Scoped);
+        Assert.DoesNotContain("src/CalcDb.Oracle.Worker/CalcDb.Oracle.Worker.csproj", evidFastPlan.Projects);
+
         foreach (string fullCase in new[] { "everything", "snapshot", "questions", "publish", "docsOnly", "areaFilter" })
         {
             var plan = ReadPlan(doc.RootElement, fullCase);
             Assert.False(plan.Scoped, $"Expected full-solution fallback for '{fullCase}'.");
-            Assert.Equal(10, plan.Projects.Length);
+            Assert.Equal(11, plan.Projects.Length);
         }
     }
 
@@ -593,9 +613,15 @@ public sealed class Wave120EvidenceBrokerScheduleSafetyTests : IDisposable
             psi.ArgumentList.Add(arg);
         }
         using Process proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start pwsh.");
-        string stdout = proc.StandardOutput.ReadToEnd();
-        string stderr = proc.StandardError.ReadToEnd();
-        Assert.True(proc.WaitForExit(30_000), "pwsh helper test timed out.");
+        Task<string> stdoutTask = proc.StandardOutput.ReadToEndAsync();
+        Task<string> stderrTask = proc.StandardError.ReadToEndAsync();
+        if (!proc.WaitForExit(30_000))
+        {
+            try { proc.Kill(entireProcessTree: true); } catch { }
+            Assert.Fail("pwsh helper test timed out.");
+        }
+        string stdout = stdoutTask.GetAwaiter().GetResult();
+        string stderr = stderrTask.GetAwaiter().GetResult();
         Assert.True(proc.ExitCode == 0, $"pwsh exited {proc.ExitCode}: {stderr}\n{stdout}");
         return stdout.Trim();
     }

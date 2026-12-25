@@ -150,19 +150,24 @@ public class QuestionKeyTests
         var changedBag = new ConcurrentBag<string>();
         Parallel.ForEach(
             files,
-            () => ArrayPool<byte>.Shared.Rent(32 * 1024),
-            (f, _, buffer) =>
+            () => new PooledBuffer(ArrayPool<byte>.Shared.Rent(32 * 1024)),
+            (string f, ParallelLoopState _, PooledBuffer holder) =>
             {
-                KeyedQuestion record = ReadKeyedQuestion(f, ref buffer);
+                KeyedQuestion record = ReadKeyedQuestion(f, ref holder.Array, out bool _);
                 if (record.QuestionKey != record.Question.Key())
                 {
                     changedBag.Add(Path.GetRelativePath(evidence, f));
                 }
-                return buffer;
+                return holder;
             },
-            buffer => ArrayPool<byte>.Shared.Return(buffer));
+            holder => ArrayPool<byte>.Shared.Return(holder.Array));
         string[] changed = [.. changedBag.Order(StringComparer.Ordinal)];
         Assert.Empty(changed);
+    }
+
+    private sealed class PooledBuffer(byte[] array)
+    {
+        public byte[] Array = array;
     }
 
     [Fact]
@@ -177,11 +182,13 @@ public class QuestionKeyTests
             string questionJson = EvidenceJson.Serialize(q).TrimEnd();
             string hugePadding = new('A', 200_000);
 
-            // 1. Standard layout (questionKey + question before huge capture) with UTF-8 BOM.
+            // 1. Standard layout (questionKey + question before huge truncated capture) with UTF-8 BOM:
+            //    intentionally invalid trailing JSON proves the prefix fast path stops before reading capture.
             string fastPath = Path.Combine(tempDir, "fast-bom.json");
-            string fastJson = $"{{\n  \"schema\": \"calcdb.evidence/2\",\n  \"questionKey\": \"{key}\",\n  \"question\": {questionJson},\n  \"capture\": {{ \"blob\": \"{hugePadding}\" }}\n}}\n";
+            string fastJson = $"{{\n  \"schema\": \"calcdb.evidence/2\",\n  \"questionKey\": \"{key}\",\n  \"question\": {questionJson},\n  \"capture\": {{ \"blob\": \"{hugePadding}";
             File.WriteAllText(fastPath, fastJson, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
-            KeyedQuestion fastRead = ReadKeyedQuestion(fastPath, initialBufferBytes: 256, maxPrefixBytes: 32 * 1024);
+            KeyedQuestion fastRead = ReadKeyedQuestion(fastPath, out bool fastUsed, initialBufferBytes: 256, maxPrefixBytes: 32 * 1024);
+            Assert.True(fastUsed);
             Assert.Equal(key, fastRead.QuestionKey);
             Assert.Equal(key, fastRead.Question.Key());
 
@@ -189,9 +196,10 @@ public class QuestionKeyTests
             Question largeQ = With(new BstrArg(new string('Z', 4000)));
             string largeKey = largeQ.Key();
             string largePath = Path.Combine(tempDir, "large-q.json");
-            string largeJson = $"{{\n  \"questionKey\": \"{largeKey}\",\n  \"question\": {EvidenceJson.Serialize(largeQ).TrimEnd()},\n  \"capture\": {{ \"blob\": \"{hugePadding}\" }}\n}}\n";
+            string largeJson = $"{{\n  \"questionKey\": \"{largeKey}\",\n  \"question\": {EvidenceJson.Serialize(largeQ).TrimEnd()},\n  \"capture\": {{ \"blob\": \"{hugePadding}";
             File.WriteAllText(largePath, largeJson, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-            KeyedQuestion largeRead = ReadKeyedQuestion(largePath, initialBufferBytes: 256, maxPrefixBytes: 32 * 1024);
+            KeyedQuestion largeRead = ReadKeyedQuestion(largePath, out bool largeUsed, initialBufferBytes: 256, maxPrefixBytes: 32 * 1024);
+            Assert.True(largeUsed);
             Assert.Equal(largeKey, largeRead.QuestionKey);
             Assert.Equal(largeKey, largeRead.Question.Key());
 
@@ -199,7 +207,8 @@ public class QuestionKeyTests
             string fallbackPath = Path.Combine(tempDir, "reordered.json");
             string fallbackJson = $"{{\n  \"capture\": {{ \"blob\": \"{hugePadding}\" }},\n  \"question\": {questionJson},\n  \"questionKey\": \"{key}\"\n}}\n";
             File.WriteAllText(fallbackPath, fallbackJson, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-            KeyedQuestion fallbackRead = ReadKeyedQuestion(fallbackPath, initialBufferBytes: 256, maxPrefixBytes: 4096);
+            KeyedQuestion fallbackRead = ReadKeyedQuestion(fallbackPath, out bool fallbackUsed, initialBufferBytes: 256, maxPrefixBytes: 4096);
+            Assert.False(fallbackUsed);
             Assert.Equal(key, fallbackRead.QuestionKey);
             Assert.Equal(key, fallbackRead.Question.Key());
         }
@@ -220,12 +229,12 @@ public class QuestionKeyTests
     /// <c>artifacts</c>). Falls back to <see cref="EvidenceJson.Read{T}"/> if either property is missing, null, or
     /// appears past <paramref name="maxPrefixBytes"/>.
     /// </summary>
-    internal static KeyedQuestion ReadKeyedQuestion(string path, int initialBufferBytes = 32 * 1024, int maxPrefixBytes = 4 * 1024 * 1024)
+    internal static KeyedQuestion ReadKeyedQuestion(string path, out bool usedFastPath, int initialBufferBytes = 32 * 1024, int maxPrefixBytes = 4 * 1024 * 1024)
     {
         byte[] buffer = ArrayPool<byte>.Shared.Rent(initialBufferBytes);
         try
         {
-            return ReadKeyedQuestion(path, ref buffer, initialBufferBytes, maxPrefixBytes);
+            return ReadKeyedQuestion(path, ref buffer, out usedFastPath, initialBufferBytes, maxPrefixBytes);
         }
         finally
         {
@@ -233,7 +242,7 @@ public class QuestionKeyTests
         }
     }
 
-    private static KeyedQuestion ReadKeyedQuestion(string path, ref byte[] buffer, int initialReadBytes = 32 * 1024, int maxPrefixBytes = 4 * 1024 * 1024)
+    private static KeyedQuestion ReadKeyedQuestion(string path, ref byte[] buffer, out bool usedFastPath, int initialReadBytes = 32 * 1024, int maxPrefixBytes = 4 * 1024 * 1024)
     {
         using SafeFileHandle handle = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, FileOptions.None);
         int buffered = 0;
@@ -266,6 +275,7 @@ public class QuestionKeyTests
 
             if (TryReadKeyedQuestionPrefix(buffer.AsSpan(0, buffered), eof, out KeyedQuestion? result, out bool needMoreData))
             {
+                usedFastPath = true;
                 return result!;
             }
 
@@ -277,6 +287,7 @@ public class QuestionKeyTests
             readLimit = Math.Min(readLimit * 2, maxPrefixBytes);
         }
 
+        usedFastPath = false;
         return EvidenceJson.Read<KeyedQuestion>(path);
     }
 

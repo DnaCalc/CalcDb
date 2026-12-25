@@ -53,7 +53,7 @@ if (-not $Name) {
     if ($Branch) { $Name = ($Branch -replace '^alta/', '') -replace '[^A-Za-z0-9._-]+', '-' }
     else { throw "give -Name (or -Branch to derive it automatically)" }
 }
-if ($Solution -ne "CalcDb.slnx" -and -not $InPlace) { throw "-Solution is for a child's -InPlace self-check; a landing builds the whole solution" }
+if ($Solution -ne "CalcDb.slnx" -and -not $InPlace) { throw "-Solution is for a child's -InPlace self-check; a landing scopes from CalcDb.slnx automatically" }
 if ($Filter -and $Snapshot) { throw "-Filter runs part of the tests: it is for iterating, not for a landing run with -Snapshot" }
 if ($Land -and (-not $Branch -or $Filter)) { throw "-Land lands a -Branch check that ran every selected test (no -Filter)" }
 if ($DetachSlot -and -not $Land) { throw "-DetachSlot requires -Land" }
@@ -99,10 +99,10 @@ function Get-PostPublishStepPlan([bool] $PublishFailed, [string[]] $Tests, [stri
 # Select the minimal complete set of test suites affected by changes under probes/ or evidence/ (w195-speed):
 # - Always Corpus (compare-set / wide hygiene) and Evidence (Retained_question_keys_are_stable / seal integrity).
 # - If probes/fixtures.json or evidence/artifacts/* changed, also Format (HeaderFieldTests), Isam (NativeTextKeyTests,
-#   Wave115/Wave119), and Sql (SqlFixture).
+#   Wave115/Wave119), and Sql (SqlFixture), plus any suite whose .cs files reference a changed artifact SHA-256.
 # - For each changed probes/<folder>/ or evidence/<folder>/ folder:
-#   * Include Format if any changed evidence JSON (outside artifacts/) contains "CollatingOrder" or was deleted,
-#     matching HeaderFieldTests's scan across evidence/**/*.json.
+#   * Include Format if any changed evidence JSON (outside artifacts/) contains "CollatingOrder", or if an evidence
+#     JSON file or folder was deleted, matching HeaderFieldTests's scan across evidence/**/*.json.
 #   * Include any other test suite whose tests/CalcDb.<Suite>.Tests/**/*.cs references that exact folder name.
 function Resolve-ProbeEvidenceSuites([string] $WorkRoot, [string[]] $Changed, [string[]] $AvailableSuites) {
     $avail = [System.Collections.Generic.HashSet[string]]::new([string[]]@($AvailableSuites), [StringComparer]::OrdinalIgnoreCase)
@@ -111,26 +111,28 @@ function Resolve-ProbeEvidenceSuites([string] $WorkRoot, [string[]] $Changed, [s
         if ($avail.Contains($baseSuite)) { [void] $selected.Add($baseSuite) }
     }
     $fixturesOrArtifacts = [bool]($Changed | Where-Object {
-            $_ -ceq 'probes/fixtures.json' -or $_ -ceq 'evidence/artifacts' -or $_ -like 'evidence/artifacts/*'
+            $_ -ieq 'probes/fixtures.json' -or $_ -ieq 'evidence/artifacts' -or $_ -like 'evidence/artifacts/*'
         } | Select-Object -First 1)
     if ($fixturesOrArtifacts) {
         foreach ($fixSuite in @('Format', 'Isam', 'Sql')) {
             if ($avail.Contains($fixSuite)) { [void] $selected.Add($fixSuite) }
         }
     }
-    $changedFolders = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $changedTokens = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $needsFormatCollatingCheck = $avail.Contains('Format') -and -not $selected.Contains('Format')
     foreach ($rel in $Changed) {
-        if ($rel -match '^(?:evidence|probes)/([^/]+)/') {
+        if ($rel -match '^evidence/artifacts/([0-9a-fA-F]{16,})\.gz$') {
+            [void] $changedTokens.Add($Matches[1])
+        } elseif ($rel -match '^(?:evidence|probes)/([^/]+)/') {
             $folder = $Matches[1]
-            if ($folder -ne 'artifacts') { [void] $changedFolders.Add($folder) }
+            if ($folder -ine 'artifacts') { [void] $changedTokens.Add($folder) }
         } elseif ($rel -match '^(?:evidence|probes)/([^/]+)$') {
             $candidate = $Matches[1]
-            if ($candidate -ne 'artifacts' -and -not $candidate.EndsWith('.json', [StringComparison]::OrdinalIgnoreCase)) {
-                [void] $changedFolders.Add($candidate)
+            if ($candidate -ine 'artifacts' -and -not $candidate.EndsWith('.json', [StringComparison]::OrdinalIgnoreCase)) {
+                [void] $changedTokens.Add($candidate)
             }
         }
-        if ($needsFormatCollatingCheck -and $rel -like 'evidence/*' -and $rel -cne 'evidence/artifacts' -and $rel -notlike 'evidence/artifacts/*') {
+        if ($needsFormatCollatingCheck -and $rel -like 'evidence/*' -and $rel -ine 'evidence/artifacts' -and $rel -notlike 'evidence/artifacts/*') {
             $full = Join-Path $WorkRoot $rel
             if (Test-Path -LiteralPath $full -PathType Container) {
                 foreach ($jsonFile in [IO.Directory]::EnumerateFiles($full, '*.json', [IO.SearchOption]::AllDirectories)) {
@@ -140,28 +142,28 @@ function Resolve-ProbeEvidenceSuites([string] $WorkRoot, [string[]] $Changed, [s
                         break
                     }
                 }
+            } elseif (-not (Test-Path -LiteralPath $full)) {
+                # Deleted evidence JSON file or folder could remove a CollatingOrder observation; run Format conservatively.
+                [void] $selected.Add('Format')
+                $needsFormatCollatingCheck = $false
             } elseif ($rel.EndsWith('.json', [StringComparison]::OrdinalIgnoreCase)) {
-                if (-not (Test-Path -LiteralPath $full -PathType Leaf)) {
-                    # Deleted evidence JSON could remove a CollatingOrder observation; run Format conservatively.
-                    [void] $selected.Add('Format')
-                    $needsFormatCollatingCheck = $false
-                } elseif ([IO.File]::ReadAllText($full).Contains('"CollatingOrder"', [StringComparison]::Ordinal)) {
+                if ([IO.File]::ReadAllText($full).Contains('"CollatingOrder"', [StringComparison]::Ordinal)) {
                     [void] $selected.Add('Format')
                     $needsFormatCollatingCheck = $false
                 }
             }
         }
     }
-    if ($changedFolders.Count -gt 0) {
-        $folderAlt = (@($changedFolders) | Sort-Object Length -Descending | ForEach-Object { [regex]::Escape($_) }) -join '|'
-        $folderRx = [regex]::new("(?<![A-Za-z0-9_-])(?:$folderAlt)(?![A-Za-z0-9_-])", [System.Text.RegularExpressions.RegexOptions]::Compiled)
+    if ($changedTokens.Count -gt 0) {
+        $tokenAlt = (@($changedTokens) | Sort-Object Length -Descending | ForEach-Object { [regex]::Escape($_) }) -join '|'
+        $tokenRx = [regex]::new("(?<![A-Za-z0-9_-])(?:$tokenAlt)(?![A-Za-z0-9_-])", [System.Text.RegularExpressions.RegexOptions]::Compiled)
         foreach ($suite in @($AvailableSuites | Sort-Object)) {
             if ($selected.Contains($suite)) { continue }
             $suiteDir = Join-Path $WorkRoot "tests\CalcDb.$suite.Tests"
             if (-not (Test-Path -LiteralPath $suiteDir -PathType Container)) { continue }
             foreach ($cs in [IO.Directory]::EnumerateFiles($suiteDir, '*.cs', [IO.SearchOption]::AllDirectories)) {
                 if ($cs -match '[\\/](?:bin|obj)[\\/]') { continue }
-                if ($folderRx.IsMatch([IO.File]::ReadAllText($cs))) {
+                if ($tokenRx.IsMatch([IO.File]::ReadAllText($cs))) {
                     [void] $selected.Add($suite)
                     break
                 }
@@ -171,8 +173,10 @@ function Resolve-ProbeEvidenceSuites([string] $WorkRoot, [string[]] $Changed, [s
     return @($selected | Sort-Object)
 }
 
-# Scope CalcDb.slnx builds by default to the transitive closure of changed + tested projects whenever full-solution
-# outputs are not required (not build-file changes, -Snapshot, -Questions, or -PublishNative; w195-speed).
+# Scope CalcDb.slnx builds by default to the transitive closure of changed projects, their reverse dependents
+# (when -IncludeReverseDependents is set, i.e. non--Fast landings so non-test executables like CalcDb.Oracle.Worker
+# and CalcDb.Oracle.Dialogs stay compiled), and tested projects whenever full-solution outputs are not required
+# (not build-file changes, -Snapshot, -Questions, or -PublishNative; w195-speed).
 function Get-ScopedBuildProjects(
     [string] $Solution,
     [bool] $Everything,
@@ -182,7 +186,8 @@ function Get-ScopedBuildProjects(
     [string[]] $ChangedProjects,
     [string[]] $Tests,
     [hashtable] $Projects,
-    [scriptblock] $ClosureFn) {
+    [scriptblock] $ClosureFn,
+    [bool] $IncludeReverseDependents = $true) {
     $allPaths = @($Projects.Values | ForEach-Object { $_.Proj } | Sort-Object -Unique)
     if ($Solution -ne "CalcDb.slnx" -or $Everything -or $Snapshot -or $QuestionCount -gt 0 -or $PublishNative) {
         return [pscustomobject]@{ Scoped = $false; Projects = $allPaths }
@@ -190,9 +195,23 @@ function Get-ScopedBuildProjects(
     if ($ChangedProjects.Count -eq 0 -and $Tests.Count -eq 0) {
         return [pscustomobject]@{ Scoped = $false; Projects = $allPaths }
     }
+    $changedSet = [System.Collections.Generic.HashSet[string]]::new([string[]]@($ChangedProjects), [StringComparer]::Ordinal)
+    $rootSet = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($cp in $ChangedProjects) { [void] $rootSet.Add($cp) }
+    foreach ($t in $Tests) { [void] $rootSet.Add("CalcDb.$t.Tests") }
+    if ($IncludeReverseDependents -and $changedSet.Count -gt 0) {
+        foreach ($projName in $Projects.Keys) {
+            if ($rootSet.Contains($projName)) { continue }
+            foreach ($dep in (& $ClosureFn $projName)) {
+                if ($changedSet.Contains($dep)) {
+                    [void] $rootSet.Add($projName)
+                    break
+                }
+            }
+        }
+    }
     $neededSet = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    $roots = @($ChangedProjects) + @($Tests | ForEach-Object { "CalcDb.$_.Tests" })
-    foreach ($rootName in ($roots | Sort-Object -Unique)) {
+    foreach ($rootName in ($rootSet | Sort-Object)) {
         if ($Projects.ContainsKey($rootName)) {
             foreach ($c in (& $ClosureFn $rootName)) {
                 if ($Projects.ContainsKey($c)) { [void] $neededSet.Add($Projects[$c].Proj) }
@@ -760,7 +779,7 @@ try {
                 } | Where-Object { $daoOrComTestsChanged -or $_ -ne 'CalcDb.Com.Tests' } | ForEach-Object { $_ -replace '^CalcDb\.|\.Tests$', '' })
         }
         if ($probesOrEvidenceChanged -and -not $everything) {
-            $probeSuites = Resolve-ProbeEvidenceSuites -WorkRoot $work -Changed $changed -AvailableSuites $allSuites
+            $probeSuites = @(Resolve-ProbeEvidenceSuites -WorkRoot $work -Changed $changed -AvailableSuites $allSuites | Where-Object { $_ })
             $graphTests = @(@($graphTests) + @($probeSuites) | Sort-Object -Unique)
         }
         $inFilter = if ($Solution -ne "CalcDb.slnx") {
@@ -815,7 +834,8 @@ try {
                 -ChangedProjects $changedProjects `
                 -Tests $Tests `
                 -Projects $projects `
-                -ClosureFn { param($n) Closure $n }
+                -ClosureFn { param($n) Closure $n } `
+                -IncludeReverseDependents (-not $Fast)
             if ($scopedPlan.Scoped) {
                 $allProjectCount = $buildProjectPaths.Count
                 $buildProjectPaths = @($scopedPlan.Projects)
