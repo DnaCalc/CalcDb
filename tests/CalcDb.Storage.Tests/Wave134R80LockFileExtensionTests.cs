@@ -1,3 +1,4 @@
+using System.Runtime.Versioning;
 using System.Text;
 using CalcDb.Catalog;
 using CalcDb.Format;
@@ -38,6 +39,7 @@ public sealed class Wave134R80LockFileExtensionTests : IDisposable
     }
 
     [WindowsOnlyFact]
+    [SupportedOSPlatform("windows")]
     public void PathFor_and_Join_select_lockfile_extension_from_page0_format_header_matching_d3d754280a()
     {
         // evidence/r-q80-ready-gate/lockfile-extension-mde-accde-and-custom-ext (d3d754280a.a1):

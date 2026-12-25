@@ -21,6 +21,7 @@ namespace CalcDb.Com.Tests;
 /// <item><c>r-q-ado-misc/async-flag-matrix</c> (#51): <c>Recordset.Open</c> with <c>adCmdTableDirect | adAsyncExecute</c> (528) synchronous <c>0x800A0BB9</c>.</item>
 /// </list>
 /// </summary>
+[Collection(AdoAsyncHooksSuite.Name)]
 public sealed unsafe class Wave28ComDaoAdoBehTests : IDisposable
 {
     private const string FixWireAdoParamAccdb = "c11cacfe79c0a2f5c41128817ce06536dc31a145ef9dd7a1233d2cdbed5f652a";

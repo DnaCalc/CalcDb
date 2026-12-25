@@ -1,3 +1,5 @@
+using System.Runtime.Versioning;
+
 namespace CalcDb.Storage.Windows;
 
 /// <summary>
@@ -7,6 +9,7 @@ namespace CalcDb.Storage.Windows;
 /// first spill, so a session that never spills never touches the temporary folder; a file that cannot be created is a
 /// failed spill write, which leaves the resident image authoritative.
 /// </summary>
+[SupportedOSPlatform("windows")]
 public sealed class TemporarySpillFile : ISpillStore, IDisposable
 {
     private readonly Lock _lock = new();

@@ -1,3 +1,4 @@
+using System.Runtime.Versioning;
 using CalcDb.Storage.Windows;
 
 namespace CalcDb.Storage.Tests;
@@ -205,6 +206,7 @@ public sealed class Wave76StorageFixesTests : IDisposable
     }
 
     [Fact]
+    [SupportedOSPlatform("windows")]
     public async Task WindowsNativeRangeAdapter_Dispose_waits_for_in_flight_Release_incremented_under_latch()
     {
         if (!OperatingSystem.IsWindows())

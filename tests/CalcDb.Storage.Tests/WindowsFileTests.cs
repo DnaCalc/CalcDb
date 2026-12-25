@@ -1,8 +1,10 @@
+using System.Runtime.Versioning;
 using CalcDb.Storage.Windows;
 
 namespace CalcDb.Storage.Tests;
 
 /// <summary>W-03/positioned-native on real files (II-03 §2.4; T-PAGER-06/07, T-LOCK-01/04/05/13).</summary>
+[SupportedOSPlatform("windows")]
 public sealed class WindowsFileTests : IDisposable
 {
     private readonly string _dir = Directory.CreateTempSubdirectory("calcdb-w03-").FullName;

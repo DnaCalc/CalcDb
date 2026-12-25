@@ -1,3 +1,4 @@
+using System.Runtime.Versioning;
 using System.Text;
 
 namespace CalcDb.Storage.Windows;
@@ -67,6 +68,7 @@ public sealed class LockFile : IDisposable
     private readonly LockReceipt _slotLock;
     private int _disposed;
 
+    [SupportedOSPlatform("windows")]
     private LockFile(string path, WindowsFile file, int slot, LockReceipt slotLock)
     {
         Path = path;
@@ -78,6 +80,7 @@ public sealed class LockFile : IDisposable
     public string Path { get; }
 
     /// <summary>The underlying <see cref="WindowsFile"/> handle holding this session's lock-file slot.</summary>
+    [SupportedOSPlatform("windows")]
     public WindowsFile File => _file;
 
     /// <summary>The slot this session holds, from 1.</summary>
@@ -153,6 +156,7 @@ public sealed class LockFile : IDisposable
     /// (no active OS slot lock held) (R-LOCK-1 EX-OPEN: <c>evidence/r-lock-1-2/accdb-dao-shared-ro-then-dao-excl-rw</c>,
     /// <c>accdb-dao-shared-rw-then-dao-excl-rw</c>, <c>accdb-dao-shared-rw-then-dao-excl-ro</c>).
     /// </summary>
+    [SupportedOSPlatform("windows")]
     public static bool TryReadActiveSharedHolder(string databasePath, out string? user, out string? machine)
     {
         user = null;
@@ -226,6 +230,7 @@ public sealed class LockFile : IDisposable
     }
 
     /// <summary>Read the recorded user and machine name at 1-based <paramref name="slot"/> from this open lock file.</summary>
+    [SupportedOSPlatform("windows")]
     public bool TryReadSlotRecord(int slot, out string? user, out string? machine)
     {
         user = null;
@@ -245,6 +250,7 @@ public sealed class LockFile : IDisposable
     /// Probe the companion lock file for another actively locked session slot (skipping <see cref="Slot"/>)
     /// and return its recorded user and machine name (<c>evidence/r-q96-ready-gate/lock-multiprocess-laccdb-conflicts-and-timeouts-accdb-mdb</c>).
     /// </summary>
+    [SupportedOSPlatform("windows")]
     public bool TryReadOtherActiveHolder(out string? user, out string? machine)
     {
         user = null;
@@ -279,6 +285,7 @@ public sealed class LockFile : IDisposable
     /// Probe per-slot table open locks on <paramref name="tableDefPage"/> (skipping <see cref="Slot"/>) to identify
     /// the peer session holding that table open for DAO <c>3262</c> attribution.
     /// </summary>
+    [SupportedOSPlatform("windows")]
     public bool TryFindTableLockHolder(ulong tableDefPage, out string? user, out string? machine)
     {
         user = null;
@@ -317,6 +324,7 @@ public sealed class LockFile : IDisposable
     /// <c>mdb-kill-addnew-pending-compact-first</c>, <c>accdb-kill-txn-uncommitted-compact-first</c>,
     /// <c>mdb-kill-txn-uncommitted-compact-first</c>).
     /// </summary>
+    [SupportedOSPlatform("windows")]
     public static void TryDeleteOrphaned(string databasePath)
     {
         string lockPath = PathFor(databasePath);
@@ -348,6 +356,7 @@ public sealed class LockFile : IDisposable
     /// Join the database's lock file: open or create it, take the first slot whose lock byte is free, and write this
     /// session's record there. Null with the Win32 error when the file cannot be opened or written, or no slot is free.
     /// </summary>
+    [SupportedOSPlatform("windows")]
     public static LockFile? Join(string databasePath, string computerName, string userName, out int? nativeError)
     {
         nativeError = null;
@@ -403,6 +412,7 @@ public sealed class LockFile : IDisposable
     /// Leave: release the slot lock and close; when no other slot is held, delete the file, as the last ACE session does.
     /// A file that cannot be deleted (another opener holds it) is left in place.
     /// </summary>
+    [SupportedOSPlatform("windows")]
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)

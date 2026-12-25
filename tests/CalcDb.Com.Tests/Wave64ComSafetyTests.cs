@@ -34,6 +34,7 @@ namespace CalcDb.Com.Tests;
 /// reporting <c>Failure.NotImplemented</c>.</item>
 /// </list>
 /// </summary>
+[Collection(AdoAsyncHooksSuite.Name)]
 public sealed unsafe class Wave64ComSafetyTests : IDisposable
 {
     private const string DbLangGeneral = ";LANGID=0x0409;CP=1252;COUNTRY=0";

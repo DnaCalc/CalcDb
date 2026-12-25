@@ -31,6 +31,7 @@ namespace CalcDb.Com.Tests;
 /// BUG-REV-076, BUG-REV-077, BUG-REV-079, BUG-REV-080, BUG-REV-082, BUG-REV-083,
 /// BUG-REV-085, BUG-REV-086, BUG-REV-094, BUG-REV-095, BUG-REV-096, BUG-REV-100, and BUG-SMP-103.
 /// </summary>
+[Collection(AdoAsyncHooksSuite.Name)]
 public sealed unsafe class Wave70ComSeriousBugsTests : ComManagedTestBase
 {
     private const string MvTextFixture = "2233efae95e2757c5009cbf3df66b9232d3440de6b5176e0ec4ed8ff730d81ba";

@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
 using CalcDb.Storage.Windows;
 using Microsoft.Win32.SafeHandles;
 
@@ -11,6 +12,7 @@ namespace CalcDb.Storage.Tests;
 /// Unlock admission ref-counting, genuinely pending Win32 OVERLAPPED I/O (T-PAGER-07),
 /// and native partial-I/O failure / short-read / short-write through WindowsFile, FilePageSource, and PageCache (T-PAGER-13).
 /// </summary>
+[SupportedOSPlatform("windows")]
 public sealed class WindowsFileP1TailsTests : IDisposable
 {
     private const int PageSize = 4096;

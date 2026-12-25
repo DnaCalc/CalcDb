@@ -33,6 +33,7 @@ namespace CalcDb.Com.Tests;
 ///     appended-row <c>FindPrevious</c> NoMatch cursor re-park, and mid-scan <c>RowTest.Failed</c> cursor restoration.</item>
 /// </list>
 /// </summary>
+[Collection(AdoAsyncHooksSuite.Name)]
 public sealed unsafe class Wave77ComAdoDaoFixesTests : ComManagedTestBase
 {
     private AdoStreamObject CreateAdoStream()

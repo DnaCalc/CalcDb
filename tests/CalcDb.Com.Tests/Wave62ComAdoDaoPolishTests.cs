@@ -30,6 +30,7 @@ namespace CalcDb.Com.Tests;
 /// and fast <c>adAsyncExecute</c> queries report immediate <c>State == 5</c>.</item>
 /// </list>
 /// </summary>
+[Collection(AdoAsyncHooksSuite.Name)]
 public sealed unsafe class Wave62ComAdoDaoPolishTests : IDisposable
 {
     private const string AdoMiscMainAccdb = "8ce44b486c3496e0903cdeae890bbe83fc1709ca82f353ca7c0175c34a91fbea"; // r-q-ado-misc-main.accdb

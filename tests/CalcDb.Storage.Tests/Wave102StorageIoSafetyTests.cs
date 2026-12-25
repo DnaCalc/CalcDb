@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
 using CalcDb.Storage.Windows;
 
 namespace CalcDb.Storage.Tests;
@@ -54,6 +55,7 @@ public sealed class Wave102StorageIoSafetyTests : IDisposable
         return path;
     }
 
+    [SupportedOSPlatform("windows")]
     private static WindowsFile OpenWindowsFile(string path, Admission admission)
     {
         OpenResult res = WindowsFile.Open(path, admission);
@@ -74,6 +76,7 @@ public sealed class Wave102StorageIoSafetyTests : IDisposable
     // -------------------------------------------------------------------------
 
     [Fact]
+    [SupportedOSPlatform("windows")]
     public async Task WindowsFile_GetExtent_admits_settles_and_throws_IOException_when_closed()
     {
         if (!OperatingSystem.IsWindows())
@@ -122,6 +125,7 @@ public sealed class Wave102StorageIoSafetyTests : IDisposable
     }
 
     [Fact]
+    [SupportedOSPlatform("windows")]
     public void WindowsFile_RequestSlot_CreateEvent_failure_throws_Win32Exception_and_settles_admission()
     {
         if (!OperatingSystem.IsWindows())
@@ -158,6 +162,7 @@ public sealed class Wave102StorageIoSafetyTests : IDisposable
     }
 
     [Fact]
+    [SupportedOSPlatform("windows")]
     public async Task WindowsFile_Lock_cancellation_cross_thread_visibility_settles_cleanly()
     {
         if (!OperatingSystem.IsWindows())
@@ -802,6 +807,7 @@ public sealed class Wave102StorageIoSafetyTests : IDisposable
     // -------------------------------------------------------------------------
 
     [Fact]
+    [SupportedOSPlatform("windows")]
     public async Task WindowsFile_Unlock_waits_for_GetOverlappedResult_on_ERROR_IO_PENDING_before_recycling_slot()
     {
         if (!OperatingSystem.IsWindows())
@@ -866,6 +872,7 @@ public sealed class Wave102StorageIoSafetyTests : IDisposable
     }
 
     [Fact]
+    [SupportedOSPlatform("windows")]
     public async Task WindowsNativeRangeAdapter_concurrent_Acquire_same_alias_group_serializes_and_borrows_cleanly()
     {
         if (!OperatingSystem.IsWindows())
@@ -1137,6 +1144,7 @@ public sealed class Wave102StorageIoSafetyTests : IDisposable
     }
 
     [Fact]
+    [SupportedOSPlatform("windows")]
     public void TemporarySpillFile_Dispose_handles_transient_delete_IOException_and_LockFile_Dispose_is_idempotent()
     {
         if (!OperatingSystem.IsWindows())

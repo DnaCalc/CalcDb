@@ -1,3 +1,4 @@
+using System.Runtime.Versioning;
 using CalcDb.Storage.Windows;
 
 namespace CalcDb.Storage.Tests;
@@ -83,6 +84,7 @@ public sealed class Wave117SpillStoreSafetyTests : IDisposable
     }
 
     [Fact]
+    [SupportedOSPlatform("windows")]
     public void TemporarySpillFile_Dispose_is_safe_on_deferred_unopened_and_readonly_files()
     {
         // 1. Deferred store never written to: Dispose does not create a file and rejects later Write cleanly.

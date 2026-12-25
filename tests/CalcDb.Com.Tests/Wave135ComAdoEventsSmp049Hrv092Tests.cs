@@ -34,6 +34,7 @@ namespace CalcDb.Com.Tests;
 /// across dynaset/snapshot/forward-only cursors while keeping genuinely unrecorded computed columns refused with <c>NotModelled.FieldSize*</c>.</item>
 /// </list>
 /// </summary>
+[Collection(AdoAsyncHooksSuite.Name)]
 public sealed unsafe class Wave135ComAdoEventsSmp049Hrv092Tests : ComManagedTestBase
 {
     private static readonly Guid DiidConnectionEvents = new("00001400-0000-0010-8000-00AA006D2EA4");

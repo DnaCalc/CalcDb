@@ -27,6 +27,7 @@ namespace CalcDb.Com.Tests;
 ///     (NotModelled.AdoxColumnNativeType) + hidden system column filtering.</item>
 /// </list>
 /// </summary>
+[Collection(AdoAsyncHooksSuite.Name)]
 public sealed unsafe class Wave74ComAdoDaoFixesTests : ComManagedTestBase
 {
     private const string MvTextFixture = "2233efae95e2757c5009cbf3df66b9232d3440de6b5176e0ec4ed8ff730d81ba"; // r-cplx-rebuild-cx-mv-text.accdb

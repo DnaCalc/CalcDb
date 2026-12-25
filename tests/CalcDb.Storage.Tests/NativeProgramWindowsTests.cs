@@ -1,3 +1,4 @@
+using System.Runtime.Versioning;
 using CalcDb.Storage.Windows;
 
 namespace CalcDb.Storage.Tests;
@@ -8,6 +9,7 @@ namespace CalcDb.Storage.Tests;
 /// failure injected over the real adapter, and the adapter's own write and flush failures on a read-only handle.
 /// A controlled-effect fixture cannot qualify real transfer or backing lifetime (II-16 §12); these tests do.
 /// </summary>
+[SupportedOSPlatform("windows")]
 public sealed class NativeProgramWindowsTests : IDisposable
 {
     private const int PageSize = 4096;

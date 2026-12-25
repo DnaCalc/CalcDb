@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 using System.ComponentModel;
+using System.Runtime.Versioning;
 
 namespace CalcDb.Storage.Windows;
 
@@ -51,6 +52,7 @@ public sealed record LockReceipt(LockOutcome Outcome, ulong Offset, ulong Length
 /// generation) for exactly its lifetime and returns only after terminal settlement. Cancellation calls CancelIoEx and
 /// still waits: success can win. Close stops admission, waits for outstanding requests, then ends the handle's lease.
 /// </summary>
+[SupportedOSPlatform("windows")]
 public sealed unsafe class WindowsFile : IPositionedFile
 {
     private static long s_incarnations;
@@ -576,6 +578,7 @@ public sealed unsafe class WindowsFile : IPositionedFile
 }
 
 /// <summary>An opened file, or the native error (with sharing conflicts and existing-file refusals named, T-LOCK-01/67).</summary>
+[SupportedOSPlatform("windows")]
 public sealed record OpenResult(WindowsFile? File, int? NativeError, bool SharingViolation)
 {
     public bool Succeeded => File is not null;

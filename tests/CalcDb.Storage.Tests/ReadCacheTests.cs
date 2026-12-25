@@ -1,8 +1,10 @@
+using System.Runtime.Versioning;
 using CalcDb.Storage.Windows;
 
 namespace CalcDb.Storage.Tests;
 
 /// <summary>W-03/read-cache: the cache algorithms over the native positioned adapter (T-PAGER-04..07/09/10).</summary>
+[SupportedOSPlatform("windows")]
 public sealed class ReadCacheTests : IDisposable
 {
     private const int PageSize = 4096;

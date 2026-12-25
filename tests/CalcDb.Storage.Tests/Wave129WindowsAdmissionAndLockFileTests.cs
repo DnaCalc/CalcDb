@@ -1,3 +1,4 @@
+using System.Runtime.Versioning;
 using CalcDb.Storage.Windows;
 
 namespace CalcDb.Storage.Tests;
@@ -9,6 +10,7 @@ namespace CalcDb.Storage.Tests;
 /// <see cref="LockFile.TryReadActiveSharedHolder"/> (active slot lock vs stale/unheld lock file), and
 /// <see cref="LockFile.TryDeleteOrphaned"/> (deletes orphaned lock files, preserves live/read-only lock files).
 /// </summary>
+[SupportedOSPlatform("windows")]
 public sealed class Wave129WindowsAdmissionAndLockFileTests : IDisposable
 {
     private readonly string _dir;

@@ -1,9 +1,11 @@
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
+using System.Runtime.Versioning;
 
 namespace CalcDb.Storage.Windows;
 
 /// <summary>kernel32 services the adapter uses, by their documented signatures.</summary>
+[SupportedOSPlatform("windows")]
 internal static unsafe partial class Kernel32
 {
     public const uint GenericRead = 0x80000000;

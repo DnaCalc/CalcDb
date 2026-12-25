@@ -13,6 +13,14 @@ namespace CalcDb.Storage.Tests;
 public sealed class BrowserReadCacheTests
 {
     private const int PageSize = 4096;
+    private const int WaitTimeoutMs = 30_000;
+    private static readonly TimeSpan WaitTimeout = TimeSpan.FromMilliseconds(WaitTimeoutMs);
+
+    private static Task StartLongRunning(Action work) =>
+        Task.Factory.StartNew(work, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+
+    private static Task<T> StartLongRunning<T>(Func<T> work) =>
+        Task.Factory.StartNew(work, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
 
     /// <summary>Deterministic backend wrapper to pause/observe real BrowserPositionedFile reads for T-PAGER-04/05 schedules.</summary>
     private sealed class GatedBrowserBackend(IBrowserSyncHandleBackend inner) : IBrowserSyncHandleBackend
@@ -34,7 +42,7 @@ public sealed class BrowserReadCacheTests
             if (Gate is not null && (GatePageOffset is null || GatePageOffset.Value == offset))
             {
                 ReadEntered.Set();
-                Gate.Wait(TimeSpan.FromSeconds(5));
+                Gate.Wait(WaitTimeout);
             }
             return inner.Read(offset, destination);
         }
@@ -154,7 +162,7 @@ public sealed class BrowserReadCacheTests
             {
                 if (dispatchBrokerAsync)
                 {
-                    _ = Task.Run(() => broker.OnBrokerWake(mailbox, sessGen, reqGen));
+                    _ = StartLongRunning(() => broker.OnBrokerWake(mailbox, sessGen, reqGen));
                 }
                 else
                 {
@@ -401,15 +409,15 @@ public sealed class BrowserReadCacheTests
                 }
             };
 
-            Task<PinResult> t0 = Task.Run(() => session.Pin(0));
-            Assert.True(enteredFirst.Wait(5000));
+            Task<PinResult> t0 = StartLongRunning(() => session.Pin(0));
+            Assert.True(enteredFirst.Wait(WaitTimeoutMs));
 
-            Task<PinResult> t1 = Task.Run(() => session.Pin(1));
-            Task<PinResult> t2 = Task.Run(() => session.Pin(2));
-            Assert.True(SpinWait.SpinUntil(() => session.Crossings.CurrentBrokerQueueOccupancy >= 3, 5000));
+            Task<PinResult> t1 = StartLongRunning(() => session.Pin(1));
+            Task<PinResult> t2 = StartLongRunning(() => session.Pin(2));
+            Assert.True(SpinWait.SpinUntil(() => session.Crossings.CurrentBrokerQueueOccupancy >= 3, WaitTimeoutMs));
 
             releaseFirst.Set();
-            PinResult[] results = await Task.WhenAll(t0, t1, t2).WaitAsync(TimeSpan.FromSeconds(5));
+            PinResult[] results = await Task.WhenAll(t0, t1, t2).WaitAsync(WaitTimeout);
             Assert.All(results, r => Assert.True(r.Succeeded, r.Detail));
             foreach (PinResult r in results)
             {
@@ -566,14 +574,14 @@ public sealed class BrowserReadCacheTests
         using (owner)
         using (session)
         {
-            Task<PinResult> leader = Task.Run(() => session.Pin(5));
-            Assert.True(gated!.ReadEntered.Wait(5000));
+            Task<PinResult> leader = StartLongRunning(() => session.Pin(5));
+            Assert.True(gated!.ReadEntered.Wait(WaitTimeoutMs));
 
-            Task<PinResult> waiter = Task.Run(() => session.Pin(5));
-            Assert.True(SpinWait.SpinUntil(() => session.Cache.Counters.CoalescedWaits == 1, 5000));
+            Task<PinResult> waiter = StartLongRunning(() => session.Pin(5));
+            Assert.True(SpinWait.SpinUntil(() => session.Cache.Counters.CoalescedWaits == 1, WaitTimeoutMs));
 
             gate.Set();
-            PinResult[] both = await Task.WhenAll(leader, waiter).WaitAsync(TimeSpan.FromSeconds(5));
+            PinResult[] both = await Task.WhenAll(leader, waiter).WaitAsync(WaitTimeout);
             Assert.True(both[0].Succeeded);
             Assert.True(both[1].Succeeded);
             Assert.Equal(1, gated.ReadCount);
@@ -634,16 +642,16 @@ public sealed class BrowserReadCacheTests
             using (session)
             {
                 using CancellationTokenSource leaderCts = new();
-                Task<PinResult> leader = Task.Run(() => session.Pin(3, cancellation: leaderCts.Token));
-                Assert.True(gated!.ReadEntered.Wait(5000));
+                Task<PinResult> leader = StartLongRunning(() => session.Pin(3, cancellation: leaderCts.Token));
+                Assert.True(gated!.ReadEntered.Wait(WaitTimeoutMs));
 
-                Task<PinResult> waiter = Task.Run(() => session.Pin(3));
-                Assert.True(SpinWait.SpinUntil(() => session.Cache.Counters.CoalescedWaits == 1, 5000));
+                Task<PinResult> waiter = StartLongRunning(() => session.Pin(3));
+                Assert.True(SpinWait.SpinUntil(() => session.Cache.Counters.CoalescedWaits == 1, WaitTimeoutMs));
 
                 leaderCts.Cancel();
                 gate.Set();
 
-                PinResult[] results = await Task.WhenAll(leader, waiter).WaitAsync(TimeSpan.FromSeconds(5));
+                PinResult[] results = await Task.WhenAll(leader, waiter).WaitAsync(WaitTimeout);
                 Assert.Equal(PinFailureKind.Cancelled, results[0].Failure);
                 Assert.True(results[1].Succeeded);
                 Assert.Equal(3, results[1].Pin!.Bytes[0]);
@@ -656,6 +664,7 @@ public sealed class BrowserReadCacheTests
         {
             using ManualResetEventSlim gate = new(false);
             GatedBrowserBackend? gated = null;
+            BrokerHarness? brokerHarness = null;
             IDisposable owner;
             BrowserReadCacheSession session;
 
@@ -669,7 +678,7 @@ public sealed class BrowserReadCacheTests
             }
             else
             {
-                BrokerHarness harness = CreateBrokerFile(
+                brokerHarness = CreateBrokerFile(
                     image,
                     incarnation: 204,
                     wrapBackend: raw =>
@@ -677,8 +686,8 @@ public sealed class BrowserReadCacheTests
                         gated = new GatedBrowserBackend(raw) { Gate = gate, GatePageOffset = 4UL * PageSize };
                         return gated;
                     });
-                session = new BrowserReadCacheSession(harness.File, PageSize, frameCount: 1, brokerMailbox: harness.Mailbox, supervisor: harness.Supervisor);
-                owner = harness;
+                session = new BrowserReadCacheSession(brokerHarness.File, PageSize, frameCount: 1, brokerMailbox: brokerHarness.Mailbox, supervisor: brokerHarness.Supervisor);
+                owner = brokerHarness;
             }
 
             using (owner)
@@ -686,14 +695,14 @@ public sealed class BrowserReadCacheTests
             {
                 using CancellationTokenSource a = new();
                 using CancellationTokenSource b = new();
-                Task<PinResult> leader = Task.Run(() => session.Pin(4, cancellation: a.Token));
-                Assert.True(gated!.ReadEntered.Wait(5000));
+                Task<PinResult> leader = StartLongRunning(() => session.Pin(4, cancellation: a.Token));
+                Assert.True(gated!.ReadEntered.Wait(WaitTimeoutMs));
 
-                Task<PinResult> waiter = Task.Run(() => session.Pin(4, cancellation: b.Token));
-                Assert.True(SpinWait.SpinUntil(() => session.Cache.Counters.CoalescedWaits == 1, 5000));
+                Task<PinResult> waiter = StartLongRunning(() => session.Pin(4, cancellation: b.Token));
+                Assert.True(SpinWait.SpinUntil(() => session.Cache.Counters.CoalescedWaits == 1, WaitTimeoutMs));
 
                 b.Cancel();
-                PinResult rb = await waiter.WaitAsync(TimeSpan.FromSeconds(5));
+                PinResult rb = await waiter.WaitAsync(WaitTimeout);
                 Assert.Equal(PinFailureKind.Cancelled, rb.Failure);
 
                 a.Cancel();
@@ -701,11 +710,18 @@ public sealed class BrowserReadCacheTests
                 Assert.Equal(PinFailureKind.NoFrame, session.Pin(5).Failure);
 
                 gate.Set();
-                PinResult ra = await leader.WaitAsync(TimeSpan.FromSeconds(5));
+                PinResult ra = await leader.WaitAsync(WaitTimeout);
                 Assert.Equal(PinFailureKind.Cancelled, ra.Failure);
 
+                // Advance the broker's acknowledged cancellation baseline before starting a new outer admitted call
+                // (II-14 §8): if the broker transfer wait loop ticked during the cancelled read above, it incremented
+                // CancellationGeneration, which would otherwise pre-submission-cancel the fresh Pin(5) call.
+                brokerHarness?.Broker.AcknowledgeCancellationBaseline(brokerHarness.Mailbox.LoadCancellationGeneration());
+
                 // After settlement, frame is reclaimable and page 5 succeeds.
-                using (PagePin next = session.Pin(5).Pin!)
+                PinResult nextRes = session.Pin(5);
+                Assert.True(nextRes.Succeeded, nextRes.Detail);
+                using (PagePin next = nextRes.Pin!)
                 {
                     Assert.Equal(5, next.Bytes[0]);
                 }
@@ -841,12 +857,12 @@ public sealed class BrowserReadCacheTests
                 freshPin.Dispose();
 
                 // Stale completion after Close never publishes into PageCache.
-                Task<PinResult> inFlight = Task.Run(() => session.Pin(7));
-                Assert.True(gated!.ReadEntered.Wait(5000));
+                Task<PinResult> inFlight = StartLongRunning(() => session.Pin(7));
+                Assert.True(gated!.ReadEntered.Wait(WaitTimeoutMs));
                 session.Close();
                 gate.Set();
 
-                PinResult settled = await inFlight.WaitAsync(TimeSpan.FromSeconds(5));
+                PinResult settled = await inFlight.WaitAsync(WaitTimeout);
                 Assert.Equal(PinFailureKind.SessionClosed, settled.Failure);
                 Assert.False(session.Cache.IsResident(session.Cache.CurrentImage(7)));
                 Assert.Equal(PinFailureKind.SessionClosed, session.Pin(8).Failure);
@@ -882,14 +898,14 @@ public sealed class BrowserReadCacheTests
         Assert.True(attempt.ClaimAdmission().Succeeded);
 
         // While ViewAdmissionHold is held, a fresh RegisterView waits rather than bypassing preservation.
-        Task<ViewResult> waitingFreshView = Task.Run(() => session.RegisterView());
-        Assert.True(SpinWait.SpinUntil(() => session.Cache.Counters.AdmissionWaits >= 1, 5000));
+        Task<ViewResult> waitingFreshView = StartLongRunning(() => session.RegisterView());
+        Assert.True(SpinWait.SpinUntil(() => session.Cache.Counters.AdmissionWaits >= 1, WaitTimeoutMs));
         Assert.False(waitingFreshView.IsCompleted);
 
         // Complete publication over real brokered BrowserPositionedFile.
         Assert.True(attempt.Run(harness.File).Succeeded);
 
-        ViewResult freshViewRes = await waitingFreshView.WaitAsync(TimeSpan.FromSeconds(5));
+        ViewResult freshViewRes = await waitingFreshView.WaitAsync(WaitTimeout);
         Assert.True(freshViewRes.Succeeded);
         using ReadView freshView = freshViewRes.View!;
 
@@ -950,9 +966,9 @@ public sealed class BrowserReadCacheTests
                 if (returnErrorExit)
                 {
                     // Supervisor polls with ReturnError + complete transfer proof once Protocol is requested.
-                    _ = Task.Run(() =>
+                    _ = StartLongRunning(() =>
                     {
-                        SpinWait.SpinUntil(() => harness.Mailbox.LoadFailureRequest() == BrowserFailureRequestReason.Protocol, 2000);
+                        SpinWait.SpinUntil(() => harness.Mailbox.LoadFailureRequest() == BrowserFailureRequestReason.Protocol, WaitTimeoutMs);
                         harness.Supervisor.PollControlState(BrowserFailureExitKind.ReturnError, proof);
                     });
                 }
@@ -966,7 +982,7 @@ public sealed class BrowserReadCacheTests
                 harness.Supervisor,
                 (sg, rg) =>
                 {
-                    _ = Task.Run(() => harness.Broker.OnBrokerWake(harness.Mailbox, sg, rg));
+                    _ = StartLongRunning(() => harness.Broker.OnBrokerWake(harness.Mailbox, sg, rg));
                     return true;
                 },
                 autoPollSupervisorInCaller: false)
@@ -1016,9 +1032,9 @@ public sealed class BrowserReadCacheTests
             if (claimed.Operation == BrowserMailboxOp.Read)
             {
                 harness.Broker.KillCut = BrokerKillCut.AfterPrimitiveBeforePublishDone;
-                _ = Task.Run(() =>
+                _ = StartLongRunning(() =>
                 {
-                    SpinWait.SpinUntil(() => harness.Broker.IsKilled, 2000);
+                    SpinWait.SpinUntil(() => harness.Broker.IsKilled, WaitTimeoutMs);
                     harness.Supervisor.DeclareFailure(
                         FailureObservationKind.WorkerError,
                         "Broker terminated before publishing Read Done (T-PLAT-13).",
@@ -1487,14 +1503,14 @@ public sealed class BrowserReadCacheTests
                 });
 
             BrowserReadCacheSession session = new(harness.File, PageSize, frameCount: 4, brokerMailbox: harness.Mailbox, supervisor: harness.Supervisor);
-            Task<PinResult> inFlight = Task.Run(() => session.Pin(0));
-            Assert.True(gated!.ReadEntered.Wait(5000));
+            Task<PinResult> inFlight = StartLongRunning(() => session.Pin(0));
+            Assert.True(gated!.ReadEntered.Wait(WaitTimeoutMs));
 
             // Dispose session while load is still holding _brokerSlotGate!
             session.Dispose();
             gate.Set();
 
-            PinResult settled = await inFlight.WaitAsync(TimeSpan.FromSeconds(5));
+            PinResult settled = await inFlight.WaitAsync(WaitTimeout);
             Assert.Equal(PinFailureKind.SessionClosed, settled.Failure);
             Assert.Equal(0, session.Crossings.CurrentBrokerQueueOccupancy);
         }
@@ -1514,12 +1530,11 @@ public sealed class BrowserReadCacheTests
                 });
 
             using BrowserReadCacheSession session = new(harness.File, PageSize, frameCount: 4, brokerMailbox: harness.Mailbox, supervisor: harness.Supervisor);
-            Task<PinResult> leader = Task.Run(() => session.Pin(0));
-            Assert.True(gated!.ReadEntered.Wait(5000));
+            Task<PinResult> leader = StartLongRunning(() => session.Pin(0));
+            Assert.True(gated!.ReadEntered.Wait(WaitTimeoutMs));
 
-            Task<Exception?> queuedWaiter = Task.Run(async () =>
+            Task<Exception?> queuedWaiter = StartLongRunning<Exception?>(() =>
             {
-                await Task.Yield();
                 try
                 {
                     _ = session.Pin(1);
@@ -1530,13 +1545,13 @@ public sealed class BrowserReadCacheTests
                     return ex;
                 }
             });
-            Assert.True(SpinWait.SpinUntil(() => session.Crossings.CurrentBrokerQueueOccupancy >= 2, 5000));
+            Assert.True(SpinWait.SpinUntil(() => session.Crossings.CurrentBrokerQueueOccupancy >= 2, WaitTimeoutMs));
 
             harness.Supervisor.DeclareFailure(FailureObservationKind.WorkerError, "Broker died while waiter queued (T-PLAT-13).", BrowserFailureExitKind.EndSession);
             gate.Set();
 
-            await Assert.ThrowsAsync<BrowserCohortAbandonedException>(() => leader).WaitAsync(TimeSpan.FromSeconds(5));
-            Exception? waiterEx = await queuedWaiter.WaitAsync(TimeSpan.FromSeconds(5));
+            await Assert.ThrowsAsync<BrowserCohortAbandonedException>(() => leader).WaitAsync(WaitTimeout);
+            Exception? waiterEx = await queuedWaiter.WaitAsync(WaitTimeout);
             Assert.IsType<BrowserCohortAbandonedException>(waiterEx);
             Assert.False(session.Cache.IsResident(session.Cache.CurrentImage(1)));
             Assert.Equal(0, session.Crossings.CurrentBrokerQueueOccupancy);

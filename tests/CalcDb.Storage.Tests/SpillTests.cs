@@ -1,3 +1,4 @@
+using System.Runtime.Versioning;
 using CalcDb.Storage.Windows;
 
 namespace CalcDb.Storage.Tests;
@@ -131,6 +132,7 @@ public sealed class SpillTests
     }
 
     [WindowsOnlyFact]
+    [SupportedOSPlatform("windows")]
     public void A_native_temporary_file_holds_spilled_images()
     {
         using TemporarySpillFile temp = TemporarySpillFile.Create(PageSize);

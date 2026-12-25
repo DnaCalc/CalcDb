@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Runtime.Versioning;
 using CalcDb.Catalog;
 using CalcDb.Evidence;
 using CalcDb.Format;
@@ -60,6 +61,7 @@ public sealed class NewDatabaseSynthesizerTests
     }
 
     [WindowsOnlyFact]
+    [SupportedOSPlatform("windows")]
     public void SynthesizeImage_with_fresh_timestamp_passes_Inspector_and_CatalogBootstrap()
     {
         var request = NewDatabaseRequest.AccdbGeneral(new DateTime(2027, 3, 15, 14, 30, 45, 500, DateTimeKind.Unspecified));

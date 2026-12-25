@@ -165,4 +165,21 @@ public sealed class LedgerAppendTests : IDisposable
         Assert.Contains("sharing violation", ex.Message, StringComparison.OrdinalIgnoreCase);
         Assert.NotNull(ex.InnerException);
     }
+
+    [Fact]
+    public void ReadLinesSkipsUnterminatedPartialTrailingLine()
+    {
+        // Simulates a concurrent POSIX reader observing an in-flight multi-page append (before the trailing '\n'
+        // lands in the page cache) or an interrupted prior writer leaving an unterminated fragment at EOF.
+        Directory.CreateDirectory(_root);
+        string ledger = Path.Combine(_root, "comparisons.jsonl");
+        EvidenceJson.AppendLine(ledger, new LedgerEntry(0, 0, "complete-1"));
+        EvidenceJson.AppendLine(ledger, new LedgerEntry(0, 1, new string('z', 9000)));
+        File.AppendAllText(ledger, "{\"writer\":1,\"sequence\":0,\"payload\":\"" + new string('p', 2770));
+
+        LedgerEntry[] entries = [.. EvidenceJson.ReadLines(ledger).Select(EvidenceJson.Deserialize<LedgerEntry>)];
+        Assert.Equal(2, entries.Length);
+        Assert.Equal("complete-1", entries[0].Payload);
+        Assert.Equal(9000, entries[1].Payload.Length);
+    }
 }

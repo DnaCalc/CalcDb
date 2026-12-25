@@ -1,3 +1,4 @@
+using System.Runtime.Versioning;
 using CalcDb.Catalog;
 using CalcDb.Format;
 using CalcDb.Isam;
@@ -9,6 +10,7 @@ namespace CalcDb.Storage.Tests;
 /// W-04/rows-catalog-read: the row and catalog algorithms qualified over W-03/read-cache, that is the native positioned
 /// adapter on a real file rather than an in-memory image. The fixture is the ACE-created R-ORACLE-1 database.
 /// </summary>
+[SupportedOSPlatform("windows")]
 public sealed class RowsCatalogReadTests
 {
     private const string T1Fixture = "486e67a3af61f4fedf267d3345b50d0b3dc6e10db7dea76bc93a2aad8fc57b32";

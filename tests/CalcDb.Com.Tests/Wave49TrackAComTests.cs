@@ -30,6 +30,7 @@ namespace CalcDb.Com.Tests;
 /// error and retry parity (<c>3264</c>, <c>3125</c>, <c>3366</c>).</item>
 /// </list>
 /// </summary>
+[Collection(AdoAsyncHooksSuite.Name)]
 public sealed unsafe class Wave49TrackAComTests : IDisposable
 {
     private const string Cat1EmptyAccdb = "ea467b4c6d6472bc6819b0ddbe535612db76cc9d6bf2bf581d08f149c3765df8"; // r-cat-1-accdb-empty.accdb

@@ -1,3 +1,4 @@
+using System.Runtime.Versioning;
 using CalcDb.Storage.Windows;
 
 namespace CalcDb.Storage.Tests;
@@ -9,6 +10,7 @@ namespace CalcDb.Storage.Tests;
 public sealed class LockFileTests
 {
     [WindowsOnlyFact]
+    [SupportedOSPlatform("windows")]
     public void Two_sessions_take_slots_one_and_two_and_the_last_to_leave_deletes_the_file()
     {
         string dir = Path.Combine(Path.GetTempPath(), "calcdb-lockfile-" + Guid.NewGuid().ToString("N"));
@@ -57,6 +59,7 @@ public sealed class LockFileTests
     }
 
     [WindowsOnlyFact]
+    [SupportedOSPlatform("windows")]
     public void Peer_holder_and_table_lock_holder_skip_own_slot_and_attribute_active_peer()
     {
         string dir = Path.Combine(Path.GetTempPath(), "calcdb-lockfile-peer-" + Guid.NewGuid().ToString("N"));

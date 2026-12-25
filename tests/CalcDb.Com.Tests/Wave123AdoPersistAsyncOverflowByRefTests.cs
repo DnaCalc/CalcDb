@@ -33,6 +33,7 @@ namespace CalcDb.Com.Tests;
 ///     on <c>GetString</c> and <c>GetRows</c>.</item>
 /// </list>
 /// </summary>
+[Collection(AdoAsyncHooksSuite.Name)]
 public sealed unsafe class Wave123AdoPersistAsyncOverflowByRefTests : ComManagedTestBase
 {
     private static CallResult CallWithRawCell(DispatchObject target, string member, InvokeKind kind, params nint[] cells)

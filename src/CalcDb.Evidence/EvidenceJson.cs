@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
@@ -8,6 +10,8 @@ namespace CalcDb.Evidence;
 /// <summary>The one JSON form of every evidence, job and question record.</summary>
 public static class EvidenceJson
 {
+    private static readonly ConcurrentDictionary<string, object> s_ledgerLocks = new(StringComparer.Ordinal);
+
     public static readonly JsonSerializerOptions Options = new()
     {
         WriteIndented = true,
@@ -46,16 +50,51 @@ public static class EvidenceJson
     }
 
     /// <summary>
-    /// Read the lines of an append-only ledger with read, write and delete sharing so a reader never collides with
-    /// concurrent <see cref="AppendLine{T}"/> writers.
+    /// Read the complete <c>\n</c>-terminated lines of an append-only ledger with read, write and delete sharing so a
+    /// reader never collides with concurrent <see cref="AppendLine{T}"/> writers and never observes a partial trailing
+    /// line whose multi-page OS write (for example across a 4 KB page boundary on POSIX) has not yet written its
+    /// terminating <c>\n</c>.
     /// </summary>
     public static IEnumerable<string> ReadLines(string path)
     {
         using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-        using var reader = new StreamReader(stream, Encoding.UTF8);
-        while (reader.ReadLine() is { } line)
+        byte[] buffer = new byte[8192];
+        using var pending = new MemoryStream(256);
+        bool firstLine = true;
+        int read;
+        while ((read = stream.Read(buffer, 0, buffer.Length)) > 0)
         {
-            yield return line;
+            int segmentStart = 0;
+            for (int i = 0; i < read; i++)
+            {
+                if (buffer[i] != (byte)'\n')
+                {
+                    continue;
+                }
+                int segmentLen = i - segmentStart;
+                string line;
+                if (pending.Length == 0)
+                {
+                    ReadOnlySpan<byte> span = buffer.AsSpan(segmentStart, segmentLen);
+                    line = DecodeLedgerLine(span, ref firstLine);
+                }
+                else
+                {
+                    if (segmentLen > 0)
+                    {
+                        pending.Write(buffer, segmentStart, segmentLen);
+                    }
+                    ReadOnlySpan<byte> span = pending.GetBuffer().AsSpan(0, (int)pending.Length);
+                    line = DecodeLedgerLine(span, ref firstLine);
+                    pending.SetLength(0);
+                }
+                yield return line;
+                segmentStart = i + 1;
+            }
+            if (segmentStart < read)
+            {
+                pending.Write(buffer, segmentStart, read - segmentStart);
+            }
         }
     }
 
@@ -102,30 +141,52 @@ public static class EvidenceJson
         string hash = Hashing.Sha256Hex(Encoding.UTF8.GetBytes(key));
         string mutexName = OperatingSystem.IsWindows() ? "Local\\CalcDb.Ledger." + hash[..32] : "CalcDb.Ledger." + hash[..32];
 
-        using var mutex = new Mutex(initiallyOwned: false, name: mutexName);
-        bool acquired = false;
+        // Serialize same-process threads on an in-process per-path monitor first (preventing POSIX named-Mutex
+        // create/dispose races and eliminating kernel lock churn), then acquire the cross-process named Mutex.
+        object inProcessLock = s_ledgerLocks.GetOrAdd(key, static _ => new object());
+        var sw = Stopwatch.StartNew();
+        bool inProcessAcquired = false;
         try
         {
-            try
-            {
-                acquired = mutex.WaitOne(lockTimeoutMs);
-            }
-            catch (AbandonedMutexException)
-            {
-                // Another process exited while holding the mutex; this thread now owns it.
-                acquired = true;
-            }
-            if (!acquired)
+            Monitor.TryEnter(inProcessLock, lockTimeoutMs, ref inProcessAcquired);
+            if (!inProcessAcquired)
             {
                 throw new IOException($"Could not append to ledger '{fullPath}': timed out waiting {lockTimeoutMs} ms for the ledger lock.");
             }
-            WriteLineWithRetry(fullPath, payload, maxAttempts, retryDelayMs);
+
+            int remainingMs = Math.Max(0, lockTimeoutMs - (int)Math.Min(int.MaxValue, sw.ElapsedMilliseconds));
+            using var mutex = new Mutex(initiallyOwned: false, name: mutexName);
+            bool mutexAcquired = false;
+            try
+            {
+                try
+                {
+                    mutexAcquired = mutex.WaitOne(remainingMs);
+                }
+                catch (AbandonedMutexException)
+                {
+                    // Another process exited while holding the mutex; this thread now owns it.
+                    mutexAcquired = true;
+                }
+                if (!mutexAcquired)
+                {
+                    throw new IOException($"Could not append to ledger '{fullPath}': timed out waiting {lockTimeoutMs} ms for the ledger lock.");
+                }
+                WriteLineWithRetry(fullPath, payload, maxAttempts, retryDelayMs);
+            }
+            finally
+            {
+                if (mutexAcquired)
+                {
+                    mutex.ReleaseMutex();
+                }
+            }
         }
         finally
         {
-            if (acquired)
+            if (inProcessAcquired)
             {
-                mutex.ReleaseMutex();
+                Monitor.Exit(inProcessLock);
             }
         }
     }
@@ -221,5 +282,22 @@ public static class EvidenceJson
             }
             throw;
         }
+    }
+
+    private static string DecodeLedgerLine(ReadOnlySpan<byte> span, ref bool firstLine)
+    {
+        if (span.Length > 0 && span[^1] == (byte)'\r')
+        {
+            span = span[..^1];
+        }
+        if (firstLine)
+        {
+            firstLine = false;
+            if (span.Length >= 3 && span[0] == 0xEF && span[1] == 0xBB && span[2] == 0xBF)
+            {
+                span = span[3..];
+            }
+        }
+        return Encoding.UTF8.GetString(span);
     }
 }

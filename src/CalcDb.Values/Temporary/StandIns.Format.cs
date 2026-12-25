@@ -1117,7 +1117,8 @@ internal static unsafe partial class StandIns
         }
         if (vt == VarType.Bstr)
         {
-            result = new string(BstrSpan(input->Pointer));
+            ReadOnlySpan<char> span = BstrSpan(input->Pointer);
+            result = new string(span.Length > 255 ? span[..255] : span);
             return OleAut.S_OK;
         }
         if (vt == VarType.Bool)
@@ -1273,7 +1274,7 @@ internal static unsafe partial class StandIns
                 hr = numHr;
                 return true;
             }
-            result = FormatScientific(num, intDigits: 1, fracDigits: 2, minFracDigits: 2, expChar: 'E', expShowPlus: true, expMinDigits: 2, loc.Profile.DecimalSep);
+            result = FormatScientific(num, intDigits: 1, fracDigits: 2, minFracDigits: 2, hasDecimalPoint: true, expChar: 'E', expShowPlus: true, expMinDigits: 2, loc.Profile.DecimalSep);
             return true;
         }
         if (fmt.Equals("Yes/No", StringComparison.OrdinalIgnoreCase)
@@ -1318,7 +1319,8 @@ internal static unsafe partial class StandIns
         {
             if (vt == VarType.Bstr)
             {
-                string s = new(BstrSpan(input->Pointer));
+                ReadOnlySpan<char> span = BstrSpan(input->Pointer);
+                string s = new(span.Length > 255 ? span[..255] : span);
                 result = s.Length == 0 ? null : s;
                 return true;
             }
@@ -1366,7 +1368,7 @@ internal static unsafe partial class StandIns
         if (!useFixed)
         {
             int fracDigits = Math.Max(0, Math.Min(len - 1, 14));
-            return FormatScientific(num, intDigits: 1, fracDigits: fracDigits, minFracDigits: 0, expChar: 'E', expShowPlus: true, expMinDigits: 2, decSep);
+            return FormatScientific(num, intDigits: 1, fracDigits: fracDigits, minFracDigits: 0, hasDecimalPoint: false, expChar: 'E', expShowPlus: true, expMinDigits: 2, decSep);
         }
         var sb = new StringBuilder(32);
         if (num.Negative) sb.Append('-');
@@ -1704,8 +1706,9 @@ internal static unsafe partial class StandIns
         {
             if (vt == VarType.Bstr)
             {
-                // oleaut32 VarFormat returns non-numeric strings unchanged for numeric patterns.
-                result = new string(BstrSpan(input->Pointer));
+                // oleaut32 VarFormat returns non-numeric strings unchanged (truncated to 255 chars) for numeric patterns.
+                ReadOnlySpan<char> span = BstrSpan(input->Pointer);
+                result = new string(span.Length > 255 ? span[..255] : span);
                 return OleAut.S_OK;
             }
             return numHr;
@@ -1871,7 +1874,7 @@ internal static unsafe partial class StandIns
 
         if (expIndex >= 0)
         {
-            return FormatCustomScientific(num, sec, autoMinus, intPlaceholders, fracPlaceholders, minFracDigits, expIndex, expChar, expShowPlus, expMinDigits, in loc);
+            return FormatCustomScientific(num, sec, autoMinus, intPlaceholders, fracPlaceholders, minFracDigits, dotIndex >= 0, expIndex, expChar, expShowPlus, expMinDigits, in loc);
         }
 
         RoundFixed(in num, fracPlaceholders, out bool isNeg, out string intPart, out string fracPart);
@@ -1952,10 +1955,9 @@ internal static unsafe partial class StandIns
                 {
                     sb.Append(hasGrouping && paddedInt.Length > 3 ? ApplyGrouping(paddedInt, loc.Profile.GroupSep) : paddedInt);
                 }
-                if (effFrac.Length > 0)
-                {
-                    sb.Append(loc.Profile.DecimalSep);
-                }
+                // oleaut32 VarFormat unconditionally emits the locale decimal separator when the format contains '.'
+                // (evidence/r-expr-1b/fmt-numeric-patterns #491: Format(1.5, '0.') -> "2.", calibrated against oleaut32.dll).
+                sb.Append(loc.Profile.DecimalSep);
             }
             else
             {
@@ -1982,13 +1984,14 @@ internal static unsafe partial class StandIns
         int intPlaceholders,
         int fracPlaceholders,
         int minFracDigits,
+        bool hasDecimalPoint,
         int expIndex,
         char expChar,
         bool expShowPlus,
         int expMinDigits,
         in FormatLocale loc)
     {
-        string core = FormatScientific(num, Math.Max(1, intPlaceholders), fracPlaceholders, minFracDigits, expChar, expShowPlus, Math.Max(1, expMinDigits), loc.Profile.DecimalSep);
+        string core = FormatScientific(num, Math.Max(1, intPlaceholders), fracPlaceholders, minFracDigits, hasDecimalPoint, expChar, expShowPlus, Math.Max(1, expMinDigits), loc.Profile.DecimalSep);
         bool hasMinus = core.StartsWith('-');
         if (hasMinus)
         {
@@ -2020,6 +2023,7 @@ internal static unsafe partial class StandIns
         int intDigits,
         int fracDigits,
         int minFracDigits,
+        bool hasDecimalPoint,
         char expChar,
         bool expShowPlus,
         int expMinDigits,
@@ -2028,7 +2032,9 @@ internal static unsafe partial class StandIns
         if (num.IsZero)
         {
             string zInt = new('0', intDigits);
-            string zFrac = minFracDigits > 0 ? decSep + new string('0', minFracDigits) : string.Empty;
+            string zFrac = minFracDigits > 0
+                ? decSep + new string('0', minFracDigits)
+                : (hasDecimalPoint ? decSep.ToString() : string.Empty);
             string zSign = expShowPlus ? "+" : string.Empty;
             string zExp = new('0', expMinDigits);
             return string.Concat(zInt, zFrac, expChar, zSign, zExp);
@@ -2074,6 +2080,10 @@ internal static unsafe partial class StandIns
         {
             sb.Append(decSep);
             sb.Append(buf, start + intDigits, effFrac);
+        }
+        else if (hasDecimalPoint)
+        {
+            sb.Append(decSep);
         }
         sb.Append(expChar);
         if (adjExp < 0) sb.Append('-');
@@ -2174,7 +2184,8 @@ internal static unsafe partial class StandIns
                 }
                 if (dHr != OleAut.S_OK)
                 {
-                    result = new string(BstrSpan(input->Pointer));
+                    ReadOnlySpan<char> rawSpan = BstrSpan(input->Pointer);
+                    result = new string(rawSpan.Length > 255 ? rawSpan[..255] : rawSpan);
                     return OleAut.S_OK;
                 }
             }
@@ -2313,7 +2324,9 @@ internal static unsafe partial class StandIns
                     break;
                 case 'm':
                     {
-                        bool isMinute = prevWasHour || NextDateTokenIsSecond(sec, idx);
+                        // oleaut32 VarFormat treats m/mm as minute only when immediately preceded by h/hh (not when followed by s/ss;
+                        // evidence/r-expr-1b/fmt-date-patterns #267: Format(#2024-03-05 14:07:09#, 'mm:ss') -> "03:09").
+                        bool isMinute = prevWasHour;
                         if (isMinute && w <= 2)
                         {
                             sb.Append(w == 2 ? st.Minute.ToString("D2", CultureInfo.InvariantCulture) : st.Minute.ToString(CultureInfo.InvariantCulture));
@@ -2372,22 +2385,6 @@ internal static unsafe partial class StandIns
             }
         }
         return sb.ToString();
-    }
-
-    private static bool NextDateTokenIsSecond(ReadOnlySpan<char> sec, int start)
-    {
-        bool inQ = false;
-        for (int i = start; i < sec.Length; i++)
-        {
-            char c = sec[i];
-            if (c == '\\' && !inQ && i + 1 < sec.Length) { i++; continue; }
-            if (c == '"') { inQ = !inQ; continue; }
-            if (inQ) continue;
-            char lc = char.ToLowerInvariant(c);
-            if (lc == 's') return true;
-            if (lc is 'y' or 'm' or 'd' or 'h' or 'n' or 'w' or 'q' or 'c' or 't') return false;
-        }
-        return false;
     }
 
     /// <summary>VBA / oleaut32 week-of-year calculation matching <c>DatePart('ww', ...)</c> and <c>VarFormat(..., "ww")</c>.</summary>

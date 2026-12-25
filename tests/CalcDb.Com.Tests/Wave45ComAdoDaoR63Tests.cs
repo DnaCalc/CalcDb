@@ -20,6 +20,7 @@ namespace CalcDb.Com.Tests;
 /// <item><c>evidence/r-q63-ready-gate/percent-position-table-and-index-accdb-mdb</c> (<c>57a61528a5.a1</c>): unpopulated <c>Dynaset</c> <c>PercentPosition = 50</c> -> <c>0</c>, <c>FindFirst("ID = 40")</c>, <c>MoveLast</c>, and ordered <c>Snapshot</c> <c>PercentPosition = 50</c> -> <c>FindFirst("ID = 40")</c> -> <c>MoveLast</c>.</item>
 /// </list>
 /// </summary>
+[Collection(AdoAsyncHooksSuite.Name)]
 public sealed unsafe class Wave45ComAdoDaoR63Tests : IDisposable
 {
     private const string DbLangGeneral = ";LANGID=0x0409;CP=1252;COUNTRY=0";

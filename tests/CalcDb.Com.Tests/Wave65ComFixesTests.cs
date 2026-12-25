@@ -26,6 +26,7 @@ namespace CalcDb.Com.Tests;
 /// <item><c>BUG-CRB-014</c> (REFACTOR-007 Slice 2.4): <c>VariantCopy</c> locked-SAFEARRAY safety in <c>Command.Execute</c> and <c>SchemaRowsetBuilder</c> RAII disposal.</item>
 /// </list>
 /// </summary>
+[Collection(AdoAsyncHooksSuite.Name)]
 public sealed unsafe class Wave65ComFixesTests : ComManagedTestBase
 {
     private const string AttachFixture = "971cacdd54cbb1bad8f9a18b022f5e0949d442fee63430a3165e9ddef5e61485"; // r-cplx-rebuild-cx-attach.accdb

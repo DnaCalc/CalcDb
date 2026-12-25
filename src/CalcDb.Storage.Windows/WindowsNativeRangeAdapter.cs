@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
 
 namespace CalcDb.Storage.Windows;
 
@@ -8,6 +9,7 @@ namespace CalcDb.Storage.Windows;
 /// <see cref="WindowsFile"/> / <see cref="LockFile"/> handles so distinct OS handles contend through the Windows kernel
 /// while retaining exact per-grant <see cref="LockReceipt"/> identity without coalescing adjacent ranges on unlock.
 /// </summary>
+[SupportedOSPlatform("windows")]
 public sealed class WindowsNativeRangeAdapter : INativeRangeAdapter, IDisposable
 {
     private const int ErrorInvalidHandle = 6;

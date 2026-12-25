@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
+using System.Runtime.Versioning;
 using CalcDb.Format;
 using CalcDb.Isam;
 using CalcDb.Isam.Edit;
@@ -16,6 +17,7 @@ namespace CalcDb.Storage.Tests;
 /// <see cref="SharedLockRequestCoordinator"/>, <see cref="SharedWriteCoordinator"/>, and
 /// <see cref="ExternalWriteLifecycle"/>.
 /// </summary>
+[SupportedOSPlatform("windows")]
 public sealed class WindowsNativeRangeAdapterTests : IDisposable
 {
     private const int PageSize = 4096;

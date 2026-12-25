@@ -34,6 +34,7 @@ namespace CalcDb.Com.Tests;
 ///     library order with matching <c>TYPEKIND</c>, GUIDs, and member/enum counts.</item>
 /// </list>
 /// </summary>
+[Collection(AdoAsyncHooksSuite.Name)]
 public sealed unsafe class Wave178ComAdoBarePathPersistAndDaoEdgesTests : IDisposable
 {
     private const string Ado1bMainAccdbSha = "612dea90cd639ee52fd6abacf9033b19957eb30aa50f187b3774d50a74e33ea7";
