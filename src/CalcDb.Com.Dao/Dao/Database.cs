@@ -1545,6 +1545,12 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 return TableHold.Locked;
             }
         }
+        if (_workspace.Transactions.Depth > 0
+            && Catalog.LocalTables(Format).FirstOrDefault(e => string.Equals(e.Name, table, StringComparison.OrdinalIgnoreCase)) is { Id: > 0 } localEntry
+            && _workspace.HasTxnDmlTableHold(_session, (ulong)(uint)localEntry.Id))
+        {
+            return TableHold.Locked;
+        }
         return hold;
     }
 
@@ -1708,7 +1714,16 @@ internal sealed unsafe class DatabaseObject : DaoObject
     /// <summary>Refresh page 0/1 and <paramref name="targetTableName"/>'s pages before a targeted DML write, preserving staleness on unrelated tables.</summary>
     internal void RefreshTableBeforeWrite(string? targetTableName)
     {
-        _session.RefreshTableBeforeWrite(targetTableName);
+        RefreshTablePagesBeforeWrite(targetTableName, targetDataPages: null, refreshExternalDataPages: true, retireEditContext: true);
+    }
+
+    internal void RefreshTablePagesBeforeWrite(
+        string? targetTableName,
+        IReadOnlyCollection<ulong>? targetDataPages,
+        bool refreshExternalDataPages,
+        bool retireEditContext)
+    {
+        _session.RefreshTablePagesBeforeWrite(targetTableName, targetDataPages, refreshExternalDataPages, retireEditContext);
         if (!string.IsNullOrWhiteSpace(targetTableName)
             && Catalog.TablesContainer is int container
             && Catalog.Entries.FirstOrDefault(e => e.ParentId == container && e.Type == 6 && NamesEqual(e.Name, targetTableName)) is { Database: { } dbPath, ForeignName: { } foreign }
@@ -1716,7 +1731,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
             && !string.IsNullOrWhiteSpace(foreign)
             && _linkedSessions.TryGetValue(Path.GetFullPath(dbPath), out (PooledFileSession Pooled, bool IsOwnWriter) linked))
         {
-            linked.Pooled.Session.RefreshTableBeforeWrite(foreign);
+            linked.Pooled.Session.RefreshTablePagesBeforeWrite(foreign, targetDataPages, refreshExternalDataPages, retireEditContext);
         }
     }
 
@@ -1947,15 +1962,17 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 return OpenLinkedTableRecordset(linkedEntry, type, options.Value, lockEdit);
             }
             string trimmed = name.TrimStart();
-            bool recordedQueryLockEdit = lockEdit is 2 or 3
-                && type == 2
-                && options == 0
-                && trimmed.StartsWith("SELECT", StringComparison.OrdinalIgnoreCase);
+            // evidence/r-lock-3-4-txn/write-timing-optimistic-seechanges (234b7b14d3.a1 call 7):
+            // ACCDB SELECT dynaset (type 2) with dbSeeChanges (512) and dbOptimistic (3) is admitted.
+            bool recordedQueryLockEdit = type == 2
+                && trimmed.StartsWith("SELECT", StringComparison.OrdinalIgnoreCase)
+                && ((lockEdit is 2 or 3 && options == 0)
+                    || (Profile.IsAce && lockEdit == 3 && options == 512));
             if (lockEdit is not null && !recordedQueryLockEdit)
             {
                 return CallResult.Fail(Failure.NotModelled(
                     "NotModelled.OpenRecordsetQueryLockEdit",
-                    $"OpenRecordset of a query with LockEdit {lockEdit} (only local-table LockEdit and SELECT dynaset LockEdit 2/3 with Options=0 are recorded)"));
+                    $"OpenRecordset of a query with LockEdit {lockEdit} and Options {options} (only local-table LockEdit, SELECT dynaset LockEdit 2/3 with Options=0, and ACCDB SELECT dynaset LockEdit 3 with dbSeeChanges 512 are recorded)"));
             }
             if (type != 1 && IsDirectSelectOrCrosstabSql(trimmed))
             {

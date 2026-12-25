@@ -2178,15 +2178,75 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             return unpublished;
         }
         EditMode mode = frame.Mode;
+        ulong? acquiredOptimisticExternalPage = null;
         if (frame.Updatable && mode != EditMode.None)
         {
-            Database.RefreshBeforeWrite(allPages: false);
+            if (mode == EditMode.Edit && Cursor is IRowPositioned positionedEdit && positionedEdit.CurrentRow is { } optRow)
+            {
+                if (!frame.LockEdits
+                    && TargetSession.HasExternalLockFile
+                    && !TargetSession.IsExternalPageLockHeldInProcessByOther(optRow.Page, EngineKind.Ado))
+                {
+                    if (!TargetSession.TryAcquireExternalPageLock(optRow.Page, Database.Engine.LockWait, out string holderUser, out string holderMachine))
+                    {
+                        if (!TargetSession.IsExternalPageLockHeldInProcessByOther(optRow.Page, EngineKind.Ado))
+                        {
+                            return Fail(3260, DaoErrors.RecordLockedByUser(holderUser, holderMachine));
+                        }
+                    }
+                    else
+                    {
+                        acquiredOptimisticExternalPage = optRow.Page;
+                    }
+                }
+                try
+                {
+                    TargetSession.RefreshTablePagesBeforeWrite(_entry.Name, targetDataPages: [optRow.Page], refreshExternalDataPages: false, retireEditContext: false);
+                }
+                catch
+                {
+                    if (acquiredOptimisticExternalPage is ulong failedOptPage)
+                    {
+                        TargetSession.ReleaseExternalPageLock(failedOptPage);
+                    }
+                    throw;
+                }
+            }
+            else
+            {
+                Database.RefreshBeforeWrite(allPages: false);
+            }
         }
-        UpdateOutcome outcome = frame.Update(type, force);
-        CallResult result = EditPublication.Of(outcome, Database);
-        if (result.Failure is null && frame.Mode == EditMode.None)
+        UpdateOutcome outcome;
+        CallResult result;
+        bool updateSucceeded = false;
+        try
+        {
+            outcome = frame.Update(type, force);
+            result = EditPublication.Of(outcome, Database);
+            updateSucceeded = result.Failure is null && frame.Mode == EditMode.None;
+        }
+        finally
+        {
+            if (acquiredOptimisticExternalPage is ulong optLockedPage)
+            {
+                if (updateSucceeded && Database.Workspace.Transactions.Depth > 0)
+                {
+                    Database.Workspace.TrackTxnExternalPageLock(TargetSession, optLockedPage);
+                }
+                else
+                {
+                    TargetSession.ReleaseExternalPageLock(optLockedPage);
+                }
+            }
+        }
+        if (updateSucceeded)
         {
             ReleaseExternalEditLock(transferToTransaction: Database.Workspace.Transactions.Depth > 0);
+            if (Database.Workspace.Transactions.Depth > 0 && !IsLinked && TableDefPage > 0)
+            {
+                Database.Workspace.TrackTxnDmlTableHold(TargetSession, TableDefPage);
+            }
             CallResult childFlush = CommitComplexChildStageOnParentUpdate(out bool abortedTransactions);
             _readsNullAfterAddNewMoveZero = false;
             if (!abortedTransactions)
@@ -2787,6 +2847,10 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             if (Database.Workspace.Transactions.Depth > 0)
             {
                 _family.DeletedInFrame = Database.Workspace.Transactions.Frames[0];
+                if (!IsLinked && TableDefPage > 0)
+                {
+                    Database.Workspace.TrackTxnDmlTableHold(TargetSession, TableDefPage);
+                }
             }
         }
         return result;

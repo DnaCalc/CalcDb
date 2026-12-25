@@ -1383,11 +1383,12 @@ internal static class ActionRoute
             preParsed?.Dispose();
             return CallResult.Fail(refused);
         }
-        List<NativeGrant>? externalDdlGrants = null;
+        List<ulong>? externalDdlPages = null;
+        DdlStatement? ddlParsed = null;
         if (ddl)
         {
             database.RefreshIfExternalOsWrite();
-            DdlStatement? ddlParsed = DdlParser.Parse(sql, out _);
+            ddlParsed = DdlParser.Parse(sql, out _);
             bool isMissingDropTable = ddlParsed is DropTableStatement { TableNames.Count: 1 } drop
                 && database.Sql.Table(drop.TableNames[0]) is null;
             if (!isMissingDropTable && database.HasPendingExternalCatalogWrites())
@@ -1412,7 +1413,8 @@ internal static class ActionRoute
                 foreach (string targetTable in DatabaseObject.DdlTargets(ddlParsed))
                 {
                     // Own-session holds stay on the normal DAO 3211 path
-                    // (evidence/r-q96-ready-gate/lock-multiprocess-laccdb-conflicts-and-timeouts-accdb-mdb 95ab69ba01.a1 calls b:39, b:109).
+                    // (evidence/r-q96-ready-gate/lock-multiprocess-laccdb-conflicts-and-timeouts-accdb-mdb 95ab69ba01.a1 calls b:39, b:109;
+                    // evidence/r-lock-3-4-txn/write-ddl-vs-open-transaction bc9e5dc345.a1 calls 13, 18).
                     if (database.SharedHold(targetTable) == TableHold.Locked)
                     {
                         continue;
@@ -1428,13 +1430,13 @@ internal static class ActionRoute
                     {
                         continue;
                     }
-                    if (!database.Session.TryAcquireExternalTableExclusiveLock(tableDefPage, database.Engine.LockWait, out NativeGrant? ddlGrant, out string holderUser, out string holderMachine))
+                    if (!database.Session.TryAcquireExternalTableExclusiveLock(tableDefPage, database.Engine.LockWait, out bool acquiredDdlLock, out string holderUser, out string holderMachine))
                     {
-                        if (externalDdlGrants is not null)
+                        if (externalDdlPages is not null)
                         {
-                            for (int gi = externalDdlGrants.Count - 1; gi >= 0; gi--)
+                            for (int gi = externalDdlPages.Count - 1; gi >= 0; gi--)
                             {
-                                database.Session.ReleaseExternalTableExclusiveLock(externalDdlGrants[gi]);
+                                database.Session.ReleaseExternalTableExclusiveLock(externalDdlPages[gi]);
                             }
                         }
                         preParsed?.Dispose();
@@ -1445,20 +1447,20 @@ internal static class ActionRoute
                         }
                         return caller.Fail(3262, DaoErrors.TableLockedByUser(targetEntry.Name, holderUser, holderMachine));
                     }
-                    if (ddlGrant is not null)
+                    if (acquiredDdlLock)
                     {
-                        (externalDdlGrants ??= []).Add(ddlGrant);
+                        (externalDdlPages ??= []).Add(tableDefPage);
                     }
                     database.RefreshTableBeforeWrite(targetEntry.Name);
                 }
             }
             if (!database.ReadOnly && database.FlushPendingDeferredTableDefForExecute() is { } ddlDeferredOpen)
             {
-                if (externalDdlGrants is not null)
+                if (externalDdlPages is not null)
                 {
-                    for (int gi = externalDdlGrants.Count - 1; gi >= 0; gi--)
+                    for (int gi = externalDdlPages.Count - 1; gi >= 0; gi--)
                     {
-                        database.Session.ReleaseExternalTableExclusiveLock(externalDdlGrants[gi]);
+                        database.Session.ReleaseExternalTableExclusiveLock(externalDdlPages[gi]);
                     }
                 }
                 preParsed?.Dispose();
@@ -1488,7 +1490,17 @@ internal static class ActionRoute
                     }
                     return Published(database, caller, ActionOutcome.Fail(parseFailure!), source, options, isInsertValues: false, ref recordsAffected);
                 }
-                database.RefreshTableBeforeWrite(syntax.TargetName);
+                bool isPkEqualityUpdate = syntax.Kind == ActionKind.Update
+                    && syntax.UpdateFrom is null
+                    && IsSingleRowPrimaryKeyEqualityWhere(database, syntax.TargetName, syntax.Where);
+                if (isPkEqualityUpdate)
+                {
+                    database.RefreshTablePagesBeforeWrite(syntax.TargetName, targetDataPages: null, refreshExternalDataPages: false, retireEditContext: true);
+                }
+                else
+                {
+                    database.RefreshTableBeforeWrite(syntax.TargetName);
+                }
                 if (DenySyntaxLockRefusal(database, caller, syntax) is { } lockRefusal)
                 {
                     syntax.Dispose();
@@ -1522,17 +1534,46 @@ internal static class ActionRoute
                         {
                             return dmlDeferredOpen;
                         }
-                        if (!TryPrepareUpdateLocks(database, caller, plan, options, values, ref recordsAffected, out List<ulong>? externalUpdatePages, out List<ulong>? txnUpdatePages, out CallResult? updateLockFailure))
+                        if (!TryPrepareUpdateLocks(database, caller, plan, options, values, isPkEqualityUpdate, ref recordsAffected, out List<ulong>? externalUpdatePages, out List<ulong>? txnUpdatePages, out CallResult? updateLockFailure))
                         {
                             return updateLockFailure!.Value;
                         }
+                        List<ulong>? unresidentTailPagesBefore = null;
+                        if (isPkEqualityUpdate
+                            && database.Session.HasExternalLockFile
+                            && !database.Sql.IsLinkedTargetTable(plan.TargetTable)
+                            && externalUpdatePages is { Count: > 0 })
+                        {
+                            HashSet<ulong> ownedPages = database.Session.CollectTableDataPages(plan.TargetTable);
+                            foreach (ulong p in ownedPages)
+                            {
+                                if (!externalUpdatePages.Contains(p) && !database.Cache.IsPageResident(p))
+                                {
+                                    (unresidentTailPagesBefore ??= []).Add(p);
+                                }
+                            }
+                        }
+                        bool executedOk = false;
                         try
                         {
                             outcome = ActionExecutor.Execute(plan, database.Sql, options, values, source);
+                            executedOk = outcome.Failure is null;
                         }
                         finally
                         {
-                            SettleUpdateExternalLocks(database, externalUpdatePages, txnUpdatePages, succeeded: outcome.Failure is null);
+                            if (executedOk && unresidentTailPagesBefore is { Count: > 0 })
+                            {
+                                database.Cache.EvictUnpinnedCleanFramesIfNoActiveViews(unresidentTailPagesBefore);
+                            }
+                            SettleUpdateExternalLocks(database, externalUpdatePages, txnUpdatePages, succeeded: executedOk);
+                        }
+                        if (outcome.Failure is null
+                            && outcome.RecordsAffected > 0
+                            && database.Workspace.Transactions.Depth > 0
+                            && !database.Sql.IsLinkedTargetTable(plan.TargetTable)
+                            && plan.TargetTable.FirstPage > 0)
+                        {
+                            database.Workspace.TrackTxnDmlTableHold(database.Session, plan.TargetTable.FirstPage);
                         }
                     }
                 }
@@ -1543,14 +1584,42 @@ internal static class ActionRoute
                 database.Sql.ClearLastLinkedError();
                 outcome = ActionExecutor.Execute(sql, database.Sql, options, values, source);
             }
+            if (ddl && outcome.Failure is null && database.Workspace.Transactions.Depth > 0)
+            {
+                if (externalDdlPages is { Count: > 0 })
+                {
+                    foreach (ulong lockedPage in externalDdlPages)
+                    {
+                        database.Workspace.TrackTxnDdlTableLock(database.Session, lockedPage, holdsExternalExclusiveLock: true);
+                    }
+                    externalDdlPages.Clear();
+                }
+                else
+                {
+                    foreach (string targetTable in DatabaseObject.DdlTargets(ddlParsed))
+                    {
+                        if (database.Catalog.LocalTables(database.Format)
+                            .FirstOrDefault(e => string.Equals(e.Name, targetTable, StringComparison.OrdinalIgnoreCase)) is { Id: > 0 } targetEntry)
+                        {
+                            database.Workspace.TrackTxnDdlTableLock(database.Session, (ulong)(uint)targetEntry.Id, holdsExternalExclusiveLock: false);
+                        }
+                    }
+                }
+                if (ddlParsed is CreateTableStatement createdStmt
+                    && database.Catalog.LocalTables(database.Format)
+                        .FirstOrDefault(e => string.Equals(e.Name, createdStmt.TableName, StringComparison.OrdinalIgnoreCase)) is { Id: > 0 } createdEntry)
+                {
+                    database.Workspace.TrackTxnDdlTableLock(database.Session, (ulong)(uint)createdEntry.Id, holdsExternalExclusiveLock: false);
+                }
+            }
         }
         finally
         {
-            if (externalDdlGrants is not null)
+            if (externalDdlPages is not null)
             {
-                for (int gi = externalDdlGrants.Count - 1; gi >= 0; gi--)
+                for (int gi = externalDdlPages.Count - 1; gi >= 0; gi--)
                 {
-                    database.Session.ReleaseExternalTableExclusiveLock(externalDdlGrants[gi]);
+                    database.Session.ReleaseExternalTableExclusiveLock(externalDdlPages[gi]);
                 }
             }
         }
@@ -1594,12 +1663,61 @@ internal static class ActionRoute
         return Published(database, caller, outcome, source, options, isRecordedInsertValuesAlone, ref recordsAffected);
     }
 
+    private static bool IsSingleRowPrimaryKeyEqualityWhere(DatabaseObject database, string targetTableName, Fragment? where)
+    {
+        if (where?.Syntax.Root is not { Kind: SyntaxKind.Binary, Operation: ScalarOperation.Equal, Left: { } left, Right: { } right })
+        {
+            return false;
+        }
+        CatalogEntry? entry = database.Catalog.LocalTables(database.Format)
+            .FirstOrDefault(e => string.Equals(e.Name, targetTableName, StringComparison.OrdinalIgnoreCase));
+        if (entry is null || database.Definition(entry, out _) is not { } table)
+        {
+            return false;
+        }
+        byte pkType = FormatDescriptor.Jet4Family.IndexDescriptor.PrimaryKeyType;
+        LogicalIndex? pkLogical = null;
+        foreach (LogicalIndex li in table.LogicalIndexes)
+        {
+            if (li.IndexType == pkType)
+            {
+                if (pkLogical is not null)
+                {
+                    return false;
+                }
+                pkLogical = li;
+            }
+        }
+        if (pkLogical is null)
+        {
+            return false;
+        }
+        PhysicalIndex? pkPhysical = table.PhysicalIndexes.FirstOrDefault(p => p.Number == pkLogical.PhysicalNumber);
+        if (pkPhysical is not { Columns.Count: 1 })
+        {
+            return false;
+        }
+        ColumnDescriptor? pkCol = table.Columns.FirstOrDefault(c => c.PhysicalNumber == pkPhysical.Columns[0].PhysicalNumber);
+        if (pkCol is null)
+        {
+            return false;
+        }
+        string pkName = pkCol.Name;
+        static bool IsNonNullLiteral(SyntaxNode node) =>
+            node.Kind == SyntaxKind.Literal && node.Value.Type != VarType.Null;
+        static bool MatchesPk(SyntaxNode node, string pkColName) =>
+            node.Kind == SyntaxKind.Name && string.Equals(node.Text, pkColName, StringComparison.OrdinalIgnoreCase);
+        return (MatchesPk(left, pkName) && IsNonNullLiteral(right))
+            || (MatchesPk(right, pkName) && IsNonNullLiteral(left));
+    }
+
     private static bool TryPrepareUpdateLocks(
         DatabaseObject database,
         DaoObject caller,
         BoundAction plan,
         int options,
         IReadOnlyList<NativeVariant?>? values,
+        bool stopAtFirstMatch,
         ref RecordsAffectedState recordsAffected,
         out List<ulong>? acquiredPages,
         out List<ulong>? trackedTxnPages,
@@ -1628,33 +1746,47 @@ internal static class ActionRoute
         }
 
         HashSet<ulong> targetPages = [];
-        using (TableCursor? cursor = database.Sql.OpenCursor(plan.TargetTable, out _))
+        for (int pass = 0; pass < 2; pass++)
         {
-            if (cursor is null)
+            using (TableCursor? cursor = database.Sql.OpenCursor(plan.TargetTable, out _))
             {
-                return true;
-            }
-            UpdatePredicateRow? rowAdapter = plan.Where is not null ? new UpdatePredicateRow(cursor, values) : null;
-            for (MoveOutcome step = cursor.MoveFirst(); step == MoveOutcome.Moved; step = cursor.MoveNext())
-            {
-                if (plan.Where is not null)
+                if (cursor is null)
                 {
-                    RowTest verdict = plan.Where.Test(rowAdapter!);
-                    if (verdict == RowTest.Failed)
+                    return true;
+                }
+                UpdatePredicateRow? rowAdapter = plan.Where is not null ? new UpdatePredicateRow(cursor, values) : null;
+                for (MoveOutcome step = cursor.MoveFirst(); step == MoveOutcome.Moved; step = cursor.MoveNext())
+                {
+                    if (plan.Where is not null)
                     {
-                        // Defer expression/subquery failures to ActionExecutor.Execute.
-                        return true;
+                        RowTest verdict = plan.Where.Test(rowAdapter!);
+                        if (verdict == RowTest.Failed)
+                        {
+                            // Defer expression/subquery failures to ActionExecutor.Execute.
+                            return true;
+                        }
+                        if (verdict == RowTest.NoMatch)
+                        {
+                            continue;
+                        }
                     }
-                    if (verdict == RowTest.NoMatch)
+                    if (cursor.CurrentRow is { } current)
                     {
-                        continue;
+                        targetPages.Add(current.Page);
+                        if (stopAtFirstMatch)
+                        {
+                            break;
+                        }
                     }
                 }
-                if (cursor.CurrentRow is { } current)
-                {
-                    targetPages.Add(current.Page);
-                }
             }
+            if (targetPages.Count > 0 || !stopAtFirstMatch || !checkExternalLocks || pass > 0)
+            {
+                break;
+            }
+            // Unique PK row was not found in cached pages: refresh all data pages of the target table once in case
+            // another process inserted or rekeyed the matching row.
+            database.RefreshTableBeforeWrite(plan.TargetName);
         }
 
         if (targetPages.Count == 0)
@@ -1913,7 +2045,7 @@ internal static class ActionRoute
         }
         database.Sql.ClearLastLinkedError();
         RecordsAffectedState qdState = default;
-        if (!TryPrepareUpdateLocks(database, caller, plan, options, values, ref qdState, out List<ulong>? qdExternalPages, out List<ulong>? qdTxnPages, out CallResult? qdUpdateFailure))
+        if (!TryPrepareUpdateLocks(database, caller, plan, options, values, stopAtFirstMatch: false, ref qdState, out List<ulong>? qdExternalPages, out List<ulong>? qdTxnPages, out CallResult? qdUpdateFailure))
         {
             recordsAffected = 0;
             return qdUpdateFailure!.Value;
@@ -1929,6 +2061,14 @@ internal static class ActionRoute
         finally
         {
             SettleUpdateExternalLocks(database, qdExternalPages, qdTxnPages, succeeded: outcome.Failure is null);
+        }
+        if (outcome.Failure is null
+            && outcome.RecordsAffected > 0
+            && database.Workspace.Transactions.Depth > 0
+            && !database.Sql.IsLinkedTargetTable(plan.TargetTable)
+            && plan.TargetTable.FirstPage > 0)
+        {
+            database.Workspace.TrackTxnDmlTableHold(database.Session, plan.TargetTable.FirstPage);
         }
         if (outcome.Failure is { } actionFail && SelectRoute.TryLinkedTargetFailure(database, actionFail, caller) is { } linkedRefusal)
         {

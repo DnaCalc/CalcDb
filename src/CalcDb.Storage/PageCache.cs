@@ -479,6 +479,53 @@ public sealed partial class PageCache
     public ExternalInvalidationReceipt RefreshFromFile(IReadOnlyCollection<ulong>? pages = null) =>
         InvalidatePagesCore(pages, protectedCertificate: null, trackExternalState: false);
 
+    /// <summary>True when the current committed image of <paramref name="pageNumber"/> is resident in a cache frame.</summary>
+    public bool IsPageResident(ulong pageNumber)
+    {
+        lock (_latch)
+        {
+            ImageId current = _pages.TryGetValue(pageNumber, out PageEntry? entry) ? entry.Current : DefaultImage(pageNumber);
+            return _directory.TryGetValue(current, out ImageRecord? record) && record.Ready.HasValue;
+        }
+    }
+
+    /// <summary>
+    /// Reclaim resident, unpinned, unowned native-backed frames for <paramref name="pages"/> without advancing
+    /// <see cref="CurrentImage"/> or disturbing active <see cref="ReadView"/> coherence. No-op when any
+    /// <see cref="ReadView"/> is active or when a page is unresident, pinned, owned, or not backed by the native file.
+    /// </summary>
+    public void EvictUnpinnedCleanFramesIfNoActiveViews(IReadOnlyCollection<ulong> pages)
+    {
+        if (pages.Count == 0)
+        {
+            return;
+        }
+        lock (_latch)
+        {
+            if (_closed || _viewSerials.Count > 0)
+            {
+                return;
+            }
+            foreach (ulong pageNumber in pages)
+            {
+                ImageId current = _pages.TryGetValue(pageNumber, out PageEntry? entry) ? entry.Current : DefaultImage(pageNumber);
+                if (!_directory.TryGetValue(current, out ImageRecord? record)
+                    || record.Ready is not { } ready
+                    || record.Owners != 0
+                    || record.Source != ImageSource.Native)
+                {
+                    continue;
+                }
+                int slot = ready.Slot;
+                if (!Reclaimable(slot))
+                {
+                    continue;
+                }
+                _free.Push(Evict(slot));
+            }
+        }
+    }
+
     /// <summary>
     /// Close ordinary admission (new views, publications, ordinary pins) while keeping reserved cleanup I/O and the
     /// owning resolution attempt alive until teardown completes (II-09 §31, T-LOCK-56).

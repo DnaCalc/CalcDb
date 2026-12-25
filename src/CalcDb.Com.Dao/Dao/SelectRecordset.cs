@@ -6624,6 +6624,13 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         CallResult result = EditPublication.Of(outcome, Database);
         if (result.Failure is null)
         {
+            if (Database.Workspace.Transactions.Depth > 0
+                && Plan.Sources.Count > 0
+                && Plan.Sources[0].Table is { FirstPage: > 0 } delTable
+                && !Database.Sql.IsLinkedTargetTable(delTable))
+            {
+                Database.Workspace.TrackTxnDmlTableHold(Database.Session, delTable.FirstPage);
+            }
             if (outcome.Change is { } change && Database.Workspace.Transactions.Depth == 0)
             {
                 Database.Engine.Changes.MarkPublished([change]);
@@ -7016,15 +7023,81 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 "NotModelled.QueryRecordsetAppendOnlyTransaction",
                 "Update of AddNew on a dbAppendOnly SELECT dynaset inside an active transaction (not recorded)"));
         }
+        TableDefinition? singleTargetTable = Plan.Sources.Count > 0 ? Plan.Sources[0].Table : null;
+        string? singleTargetName = Plan.Sources.Count > 0 ? Plan.Sources[0].TableName : null;
+        bool singleTargetIsLinked = singleTargetTable is not null && Database.Sql.IsLinkedTargetTable(singleTargetTable);
+        ulong? acquiredOptimisticExternalPage = null;
         if (frame.Updatable && mode != EditMode.None)
         {
-            Database.RefreshBeforeWrite(allPages: false);
+            if (mode == EditMode.Edit && _editReader?.Current is { } optRow)
+            {
+                if (!frame.LockEdits
+                    && !singleTargetIsLinked
+                    && Database.Session.HasExternalLockFile
+                    && !Database.Session.IsExternalPageLockHeldInProcessByOther(optRow.Page, EngineKind.Ado))
+                {
+                    if (!Database.Session.TryAcquireExternalPageLock(optRow.Page, Database.Engine.LockWait, out string holderUser, out string holderMachine))
+                    {
+                        if (!Database.Session.IsExternalPageLockHeldInProcessByOther(optRow.Page, EngineKind.Ado))
+                        {
+                            return Fail(3260, DaoErrors.RecordLockedByUser(holderUser, holderMachine));
+                        }
+                    }
+                    else
+                    {
+                        acquiredOptimisticExternalPage = optRow.Page;
+                    }
+                }
+                try
+                {
+                    Database.RefreshTablePagesBeforeWrite(singleTargetName, targetDataPages: [optRow.Page], refreshExternalDataPages: false, retireEditContext: false);
+                }
+                catch
+                {
+                    if (acquiredOptimisticExternalPage is ulong failedOptPage)
+                    {
+                        Database.Session.ReleaseExternalPageLock(failedOptPage);
+                    }
+                    throw;
+                }
+            }
+            else
+            {
+                Database.RefreshBeforeWrite(allPages: false);
+            }
         }
-        UpdateOutcome outcome = frame.Update(type: 1, force: false);
-        CallResult result = EditPublication.Of(outcome, Database);
-        if (result.Failure is null && frame.Mode == EditMode.None)
+        UpdateOutcome outcome;
+        CallResult result;
+        bool updateSucceeded = false;
+        try
+        {
+            outcome = frame.Update(type: 1, force: false);
+            result = EditPublication.Of(outcome, Database);
+            updateSucceeded = result.Failure is null && frame.Mode == EditMode.None;
+        }
+        finally
+        {
+            if (acquiredOptimisticExternalPage is ulong optLockedPage)
+            {
+                if (updateSucceeded && Database.Workspace.Transactions.Depth > 0)
+                {
+                    Database.Workspace.TrackTxnExternalPageLock(Database.Session, optLockedPage);
+                }
+                else
+                {
+                    Database.Session.ReleaseExternalPageLock(optLockedPage);
+                }
+            }
+        }
+        if (updateSucceeded)
         {
             ReleaseExternalEditLock(transferToTransaction: Database.Workspace.Transactions.Depth > 0);
+            if (Database.Workspace.Transactions.Depth > 0
+                && !singleTargetIsLinked
+                && singleTargetTable is { FirstPage: > 0 })
+            {
+                Database.Workspace.TrackTxnDmlTableHold(Database.Session, singleTargetTable.FirstPage);
+            }
             CallResult childFlush = CommitComplexChildStageOnParentUpdate(out bool abortedTransactions);
             if (!abortedTransactions)
             {
