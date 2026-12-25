@@ -1,0 +1,470 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q102-ready-gate/action-joined-readonly-and-external-in-accdb-mdb",
+  "bookRefs": ["R-SQL-1", "R-SQL-2", "R-SQL-3", "R-DAO-1", "R-LINK-1", "II-04", "II-06", "II-11"],
+  "description": "Self-contained ACCDB (dbVersion120=128) and Jet 4 MDB (dbVersion40=64) probe targeting NotModelled.JoinedAction, NotModelled.ReadOnlyAction, and NotModelled.ExternalSource with nativeRead keep:true snapshots before and after writes: (1) Joined UPDATE/DELETE matrix (INNER JOIN PK UPDATE, LEFT JOIN IIf UPDATE, LEFT JOIN Nz probe, non-unique join UPDATE, grouped/aggregated join UPDATE via saved QueryDef, unique PK join DELETE without/with DISTINCTROW, non-unique join DELETE without/with DISTINCTROW, grouped join DELETE); (2) Read-only OpenDatabase(False, True) action matrix (INSERT, UPDATE, DELETE, SELECT INTO, CREATE TABLE, ALTER TABLE, DROP TABLE, CREATE INDEX, DAO TableDefs.Append) recording exact error codes/sources; (3) External IN '<path>' DML matrix (INSERT VALUES, INSERT SELECT, UPDATE, DELETE, SELECT INTO) on both ACCDB and MDB with before/after external DB snapshots.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": ["clearErrorInfoBefore", "excepinfo", "deferredFill", "errorInfo"],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": false, "pageSize": 4096},
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q102-p1-main.accdb"}, {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "am0"},
+    {"op": "invoke", "target": "am0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE A (ID LONG CONSTRAINT PK_A PRIMARY KEY, K LONG, V LONG, Label TEXT(20))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "am0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO A (ID, K, V, Label) VALUES (1, 10, 100, 'a1')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "am0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO A (ID, K, V, Label) VALUES (2, 20, 200, 'a2')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "am0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO A (ID, K, V, Label) VALUES (3, 30, 300, 'a3')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "am0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO A (ID, K, V, Label) VALUES (4, 40, 400, 'a4')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "am0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE B (ID LONG CONSTRAINT PK_B PRIMARY KEY, W LONG, Tag TEXT(20))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "am0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO B (ID, W, Tag) VALUES (1, 111, 'b1')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "am0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO B (ID, W, Tag) VALUES (2, 222, 'b2')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "am0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE B_NoPk (K LONG, W LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "am0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO B_NoPk (K, W) VALUES (10, 500)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "am0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO B_NoPk (K, W) VALUES (20, 600)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "am0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO B_NoPk (K, W) VALUES (20, 601)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "am0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE A_Del1 (ID LONG CONSTRAINT PK_AD1 PRIMARY KEY, K LONG, V LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "am0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO A_Del1 (ID, K, V) VALUES (1, 10, 1)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "am0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO A_Del1 (ID, K, V) VALUES (2, 20, 2)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "am0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO A_Del1 (ID, K, V) VALUES (3, 30, 3)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "am0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE A_Del2 (ID LONG CONSTRAINT PK_AD2 PRIMARY KEY, K LONG, V LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "am0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO A_Del2 (ID, K, V) VALUES (1, 10, 1)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "am0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO A_Del2 (ID, K, V) VALUES (2, 20, 2)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "am0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO A_Del2 (ID, K, V) VALUES (3, 30, 3)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "am0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE A_Del3 (ID LONG CONSTRAINT PK_AD3 PRIMARY KEY, K LONG, V LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "am0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO A_Del3 (ID, K, V) VALUES (1, 10, 1)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "am0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO A_Del3 (ID, K, V) VALUES (2, 20, 2)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "am0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO A_Del3 (ID, K, V) VALUES (3, 30, 3)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "am0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE A_Del4 (ID LONG CONSTRAINT PK_AD4 PRIMARY KEY, K LONG, V LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "am0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO A_Del4 (ID, K, V) VALUES (1, 10, 1)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "am0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO A_Del4 (ID, K, V) VALUES (2, 20, 2)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "am0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO A_Del4 (ID, K, V) VALUES (3, 30, 3)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "am0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE B_Grp (ID LONG, W LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "am0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO B_Grp (ID, W) VALUES (1, 10)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "am0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO B_Grp (ID, W) VALUES (1, 20)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "am0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO B_Grp (ID, W) VALUES (2, 50)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "am0", "member": "CreateQueryDef", "kind": "method", "args": [{"type": "bstr", "text": "Q_BGrp"}, {"type": "bstr", "text": "SELECT ID, SUM(W) AS SumW FROM B_Grp GROUP BY ID"}], "bind": "aqg"},
+    {"op": "release", "target": "aqg"},
+    {"op": "invoke", "target": "am0", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "am0"},
+
+    {"op": "observeFiles", "label": "accdb-main-before-writes", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "ham0", "file": "work:q102-p1-main.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "ham0", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "ham0"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q102-p1-ext.accdb"}, {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "ae0"},
+    {"op": "invoke", "target": "ae0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE ExtT (ID LONG CONSTRAINT PK_ExtT PRIMARY KEY, V LONG, S TEXT(20))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "ae0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO ExtT (ID, V, S) VALUES (1, 10, 'e1')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "ae0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO ExtT (ID, V, S) VALUES (2, 20, 'e2')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "ae0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO ExtT (ID, V, S) VALUES (3, 30, 'e3')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "ae0", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "ae0"},
+
+    {"op": "observeFiles", "label": "accdb-ext-before-dml", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "hae0", "file": "work:q102-p1-ext.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "hae0", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "hae0"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q102-p1-main.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "am1"},
+    {"op": "invoke", "target": "am1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "UPDATE A INNER JOIN B ON A.ID = B.ID SET A.V = B.W, A.Label = B.Tag"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "am1", "member": "RecordsAffected", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "am1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, K, V, Label FROM A ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "ar1"},
+    {"op": "invoke", "target": "ar1", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "ar1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "ar1"},
+
+    {"op": "invoke", "target": "am1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "UPDATE A LEFT JOIN B ON A.ID = B.ID SET A.V = IIf(IsNull(B.W), -1, B.W + 1)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "am1", "member": "RecordsAffected", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "am1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, K, V, Label FROM A ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "ar2"},
+    {"op": "invoke", "target": "ar2", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "ar2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "ar2"},
+
+    {"op": "invoke", "target": "am1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "UPDATE A LEFT JOIN B ON A.ID = B.ID SET A.Label = Nz(B.Tag, 'none')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e_anz"},
+    {"op": "forEachItem", "target": "e_anz", "bind": "ei", "maxItems": 4, "body": [
+      {"op": "invoke", "target": "ei", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei", "member": "Source", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei", "member": "Description", "kind": "propertyGet", "args": []}
+    ]}, {"op": "release", "target": "e_anz"},
+
+    {"op": "invoke", "target": "am1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "UPDATE A INNER JOIN B_NoPk ON A.K = B_NoPk.K SET A.V = B_NoPk.W"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "am1", "member": "RecordsAffected", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "am1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, K, V FROM A ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "ar_npk"},
+    {"op": "invoke", "target": "ar_npk", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "ar_npk", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "ar_npk"},
+
+    {"op": "invoke", "target": "am1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "UPDATE A INNER JOIN Q_BGrp ON A.ID = Q_BGrp.ID SET A.V = Q_BGrp.SumW"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e_agrp"},
+    {"op": "forEachItem", "target": "e_agrp", "bind": "ei", "maxItems": 4, "body": [
+      {"op": "invoke", "target": "ei", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei", "member": "Source", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei", "member": "Description", "kind": "propertyGet", "args": []}
+    ]}, {"op": "release", "target": "e_agrp"},
+
+    {"op": "invoke", "target": "am1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "DELETE A_Del1.* FROM A_Del1 INNER JOIN B ON A_Del1.ID = B.ID"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "am1", "member": "RecordsAffected", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "am1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, K, V FROM A_Del1 ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "ard1"},
+    {"op": "invoke", "target": "ard1", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "ard1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "ard1"},
+
+    {"op": "invoke", "target": "am1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "DELETE A_Del2.* FROM A_Del2 INNER JOIN B_NoPk ON A_Del2.K = B_NoPk.K"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e_ad2"},
+    {"op": "forEachItem", "target": "e_ad2", "bind": "ei", "maxItems": 4, "body": [
+      {"op": "invoke", "target": "ei", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei", "member": "Source", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei", "member": "Description", "kind": "propertyGet", "args": []}
+    ]}, {"op": "release", "target": "e_ad2"},
+
+    {"op": "invoke", "target": "am1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "DELETE DISTINCTROW A_Del2.* FROM A_Del2 INNER JOIN B_NoPk ON A_Del2.K = B_NoPk.K"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "am1", "member": "RecordsAffected", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "am1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, K, V FROM A_Del2 ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "ard2"},
+    {"op": "invoke", "target": "ard2", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "ard2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "ard2"},
+
+    {"op": "invoke", "target": "am1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "DELETE DISTINCTROW A_Del3.* FROM A_Del3 INNER JOIN B ON A_Del3.ID = B.ID"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "am1", "member": "RecordsAffected", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "am1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, K, V FROM A_Del3 ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "ard3"},
+    {"op": "invoke", "target": "ard3", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "ard3", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "ard3"},
+
+    {"op": "invoke", "target": "am1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "DELETE FROM A_Del4 INNER JOIN B ON A_Del4.ID = B.ID"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e_ad4s"},
+    {"op": "forEachItem", "target": "e_ad4s", "bind": "ei", "maxItems": 4, "body": [
+      {"op": "invoke", "target": "ei", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei", "member": "Source", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei", "member": "Description", "kind": "propertyGet", "args": []}
+    ]}, {"op": "release", "target": "e_ad4s"},
+
+    {"op": "invoke", "target": "am1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "DELETE A_Del4.* FROM A_Del4 INNER JOIN Q_BGrp ON A_Del4.ID = Q_BGrp.ID"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e_adg"},
+    {"op": "forEachItem", "target": "e_adg", "bind": "ei", "maxItems": 4, "body": [
+      {"op": "invoke", "target": "ei", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei", "member": "Source", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei", "member": "Description", "kind": "propertyGet", "args": []}
+    ]}, {"op": "release", "target": "e_adg"},
+
+    {"op": "invoke", "target": "am1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "DELETE DISTINCTROW A_Del4.* FROM A_Del4 INNER JOIN Q_BGrp ON A_Del4.ID = Q_BGrp.ID"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "am1", "member": "RecordsAffected", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "am1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, K, V FROM A_Del4 ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "ard4"},
+    {"op": "invoke", "target": "ard4", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "ard4", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "ard4"},
+
+    {"op": "invoke", "target": "am1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "am1"},
+    {"op": "observeFiles", "label": "accdb-main-after-joined", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "ham1", "file": "work:q102-p1-main.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "ham1", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "ham1"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q102-p1-main.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": true}], "bind": "amro"},
+    {"op": "invoke", "target": "amro", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO A (ID, K, V, Label) VALUES (99, 99, 99, 'ro')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "ero1"},
+    {"op": "forEachItem", "target": "ero1", "bind": "ei", "maxItems": 4, "body": [
+      {"op": "invoke", "target": "ei", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei", "member": "Source", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei", "member": "Description", "kind": "propertyGet", "args": []}
+    ]}, {"op": "release", "target": "ero1"},
+
+    {"op": "invoke", "target": "amro", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "UPDATE A SET V = 999 WHERE ID = 1"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "ero2"},
+    {"op": "forEachItem", "target": "ero2", "bind": "ei", "maxItems": 4, "body": [
+      {"op": "invoke", "target": "ei", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei", "member": "Source", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei", "member": "Description", "kind": "propertyGet", "args": []}
+    ]}, {"op": "release", "target": "ero2"},
+
+    {"op": "invoke", "target": "amro", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "DELETE FROM A WHERE ID = 1"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "ero3"},
+    {"op": "forEachItem", "target": "ero3", "bind": "ei", "maxItems": 4, "body": [
+      {"op": "invoke", "target": "ei", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei", "member": "Source", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei", "member": "Description", "kind": "propertyGet", "args": []}
+    ]}, {"op": "release", "target": "ero3"},
+
+    {"op": "invoke", "target": "amro", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "SELECT * INTO A_Copy FROM A"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "ero4"},
+    {"op": "forEachItem", "target": "ero4", "bind": "ei", "maxItems": 4, "body": [
+      {"op": "invoke", "target": "ei", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei", "member": "Source", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei", "member": "Description", "kind": "propertyGet", "args": []}
+    ]}, {"op": "release", "target": "ero4"},
+
+    {"op": "invoke", "target": "amro", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE RO_New (ID LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "ero5"},
+    {"op": "forEachItem", "target": "ero5", "bind": "ei", "maxItems": 4, "body": [
+      {"op": "invoke", "target": "ei", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei", "member": "Source", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei", "member": "Description", "kind": "propertyGet", "args": []}
+    ]}, {"op": "release", "target": "ero5"},
+
+    {"op": "invoke", "target": "amro", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE A ADD COLUMN RO_Col LONG"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "ero6"},
+    {"op": "forEachItem", "target": "ero6", "bind": "ei", "maxItems": 4, "body": [
+      {"op": "invoke", "target": "ei", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei", "member": "Source", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei", "member": "Description", "kind": "propertyGet", "args": []}
+    ]}, {"op": "release", "target": "ero6"},
+
+    {"op": "invoke", "target": "amro", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "DROP TABLE A"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "ero7"},
+    {"op": "forEachItem", "target": "ero7", "bind": "ei", "maxItems": 4, "body": [
+      {"op": "invoke", "target": "ei", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei", "member": "Source", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei", "member": "Description", "kind": "propertyGet", "args": []}
+    ]}, {"op": "release", "target": "ero7"},
+
+    {"op": "invoke", "target": "amro", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE INDEX IX_A_K ON A (K)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "ero8"},
+    {"op": "forEachItem", "target": "ero8", "bind": "ei", "maxItems": 4, "body": [
+      {"op": "invoke", "target": "ei", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei", "member": "Source", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei", "member": "Description", "kind": "propertyGet", "args": []}
+    ]}, {"op": "release", "target": "ero8"},
+
+    {"op": "invoke", "target": "amro", "member": "CreateTableDef", "kind": "method", "args": [{"type": "bstr", "text": "RO_Td"}], "bind": "arotd"},
+    {"op": "invoke", "target": "arotd", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "ID"}, {"type": "i4", "value": 4}], "bind": "arof"},
+    {"op": "invoke", "target": "arotd", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "arofs"},
+    {"op": "invoke", "target": "arofs", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "arof"}]},
+    {"op": "invoke", "target": "amro", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "arotds"},
+    {"op": "invoke", "target": "arotds", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "arotd"}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "ero9"},
+    {"op": "forEachItem", "target": "ero9", "bind": "ei", "maxItems": 4, "body": [
+      {"op": "invoke", "target": "ei", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei", "member": "Source", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei", "member": "Description", "kind": "propertyGet", "args": []}
+    ]}, {"op": "release", "target": "ero9"},
+    {"op": "release", "target": "arotds"}, {"op": "release", "target": "arofs"}, {"op": "release", "target": "arof"}, {"op": "release", "target": "arotd"},
+    {"op": "invoke", "target": "amro", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "amro"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q102-p1-main.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "am2"},
+    {"op": "invoke", "target": "am2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO ExtT (ID, V, S) IN 'work\\q102-p1-ext.accdb' VALUES (4, 40, 'e4')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "am2", "member": "RecordsAffected", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "am2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO ExtT (ID, V, S) IN 'work\\q102-p1-ext.accdb' SELECT ID + 10, V, Label FROM A WHERE ID <= 2"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "am2", "member": "RecordsAffected", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "am2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "UPDATE ExtT IN 'work\\q102-p1-ext.accdb' SET V = V + 5, S = 'upd' WHERE ID = 1"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "am2", "member": "RecordsAffected", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "am2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "DELETE FROM ExtT IN 'work\\q102-p1-ext.accdb' WHERE ID = 2"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "am2", "member": "RecordsAffected", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "am2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, V, Label INTO ExtT2 IN 'work\\q102-p1-ext.accdb' FROM A WHERE ID <= 3"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "am2", "member": "RecordsAffected", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "am2", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, V, S FROM ExtT IN 'work\\q102-p1-ext.accdb' ORDER BY ID"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "am2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "am2"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q102-p1-ext.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": true}], "bind": "aechk"},
+    {"op": "invoke", "target": "aechk", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, V, S FROM ExtT ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "are1"},
+    {"op": "invoke", "target": "are1", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 20}]},
+    {"op": "invoke", "target": "are1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "are1"},
+    {"op": "invoke", "target": "aechk", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "aechk"},
+
+    {"op": "observeFiles", "label": "accdb-ext-after-dml", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "hae1", "file": "work:q102-p1-ext.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "hae1", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "hae1"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q102-p1-main.mdb"}, {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 64}], "bind": "mm0"},
+    {"op": "invoke", "target": "mm0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE A (ID LONG CONSTRAINT PK_A PRIMARY KEY, K LONG, V LONG, Label TEXT(20))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mm0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO A (ID, K, V, Label) VALUES (1, 10, 100, 'a1')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mm0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO A (ID, K, V, Label) VALUES (2, 20, 200, 'a2')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mm0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO A (ID, K, V, Label) VALUES (3, 30, 300, 'a3')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mm0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO A (ID, K, V, Label) VALUES (4, 40, 400, 'a4')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mm0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE B (ID LONG CONSTRAINT PK_B PRIMARY KEY, W LONG, Tag TEXT(20))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mm0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO B (ID, W, Tag) VALUES (1, 111, 'b1')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mm0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO B (ID, W, Tag) VALUES (2, 222, 'b2')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mm0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE B_NoPk (K LONG, W LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mm0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO B_NoPk (K, W) VALUES (10, 500)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mm0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO B_NoPk (K, W) VALUES (20, 600)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mm0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO B_NoPk (K, W) VALUES (20, 601)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mm0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE A_Del1 (ID LONG CONSTRAINT PK_AD1 PRIMARY KEY, K LONG, V LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mm0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO A_Del1 (ID, K, V) VALUES (1, 10, 1)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mm0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO A_Del1 (ID, K, V) VALUES (2, 20, 2)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mm0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO A_Del1 (ID, K, V) VALUES (3, 30, 3)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mm0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE A_Del2 (ID LONG CONSTRAINT PK_AD2 PRIMARY KEY, K LONG, V LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mm0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO A_Del2 (ID, K, V) VALUES (1, 10, 1)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mm0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO A_Del2 (ID, K, V) VALUES (2, 20, 2)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mm0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO A_Del2 (ID, K, V) VALUES (3, 30, 3)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mm0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE A_Del3 (ID LONG CONSTRAINT PK_AD3 PRIMARY KEY, K LONG, V LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mm0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO A_Del3 (ID, K, V) VALUES (1, 10, 1)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mm0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO A_Del3 (ID, K, V) VALUES (2, 20, 2)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mm0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO A_Del3 (ID, K, V) VALUES (3, 30, 3)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mm0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE A_Del4 (ID LONG CONSTRAINT PK_AD4 PRIMARY KEY, K LONG, V LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mm0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO A_Del4 (ID, K, V) VALUES (1, 10, 1)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mm0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO A_Del4 (ID, K, V) VALUES (2, 20, 2)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mm0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO A_Del4 (ID, K, V) VALUES (3, 30, 3)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mm0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE B_Grp (ID LONG, W LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mm0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO B_Grp (ID, W) VALUES (1, 10)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mm0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO B_Grp (ID, W) VALUES (1, 20)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mm0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO B_Grp (ID, W) VALUES (2, 50)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mm0", "member": "CreateQueryDef", "kind": "method", "args": [{"type": "bstr", "text": "Q_BGrp"}, {"type": "bstr", "text": "SELECT ID, SUM(W) AS SumW FROM B_Grp GROUP BY ID"}], "bind": "mqg"},
+    {"op": "release", "target": "mqg"},
+    {"op": "invoke", "target": "mm0", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "mm0"},
+
+    {"op": "observeFiles", "label": "mdb-main-before-writes", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "hmm0", "file": "work:q102-p1-main.mdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "hmm0", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "hmm0"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q102-p1-ext.mdb"}, {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 64}], "bind": "me0"},
+    {"op": "invoke", "target": "me0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE ExtT (ID LONG CONSTRAINT PK_ExtT PRIMARY KEY, V LONG, S TEXT(20))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "me0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO ExtT (ID, V, S) VALUES (1, 10, 'e1')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "me0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO ExtT (ID, V, S) VALUES (2, 20, 'e2')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "me0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO ExtT (ID, V, S) VALUES (3, 30, 'e3')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "me0", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "me0"},
+
+    {"op": "observeFiles", "label": "mdb-ext-before-dml", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "hme0", "file": "work:q102-p1-ext.mdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "hme0", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "hme0"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q102-p1-main.mdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "mm1"},
+    {"op": "invoke", "target": "mm1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "UPDATE A INNER JOIN B ON A.ID = B.ID SET A.V = B.W, A.Label = B.Tag"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mm1", "member": "RecordsAffected", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "mm1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, K, V, Label FROM A ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "mr1"},
+    {"op": "invoke", "target": "mr1", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "mr1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "mr1"},
+
+    {"op": "invoke", "target": "mm1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "UPDATE A LEFT JOIN B ON A.ID = B.ID SET A.V = IIf(IsNull(B.W), -1, B.W + 1)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mm1", "member": "RecordsAffected", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "mm1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, K, V, Label FROM A ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "mr2"},
+    {"op": "invoke", "target": "mr2", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "mr2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "mr2"},
+
+    {"op": "invoke", "target": "mm1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "UPDATE A INNER JOIN B_NoPk ON A.K = B_NoPk.K SET A.V = B_NoPk.W"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mm1", "member": "RecordsAffected", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "mm1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, K, V FROM A ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "mr_npk"},
+    {"op": "invoke", "target": "mr_npk", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "mr_npk", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "mr_npk"},
+
+    {"op": "invoke", "target": "mm1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "UPDATE A INNER JOIN Q_BGrp ON A.ID = Q_BGrp.ID SET A.V = Q_BGrp.SumW"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e_mgrp"},
+    {"op": "forEachItem", "target": "e_mgrp", "bind": "ei", "maxItems": 4, "body": [
+      {"op": "invoke", "target": "ei", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei", "member": "Source", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei", "member": "Description", "kind": "propertyGet", "args": []}
+    ]}, {"op": "release", "target": "e_mgrp"},
+
+    {"op": "invoke", "target": "mm1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "DELETE A_Del1.* FROM A_Del1 INNER JOIN B ON A_Del1.ID = B.ID"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mm1", "member": "RecordsAffected", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "mm1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "DELETE A_Del2.* FROM A_Del2 INNER JOIN B_NoPk ON A_Del2.K = B_NoPk.K"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e_md2"},
+    {"op": "forEachItem", "target": "e_md2", "bind": "ei", "maxItems": 4, "body": [
+      {"op": "invoke", "target": "ei", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei", "member": "Source", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei", "member": "Description", "kind": "propertyGet", "args": []}
+    ]}, {"op": "release", "target": "e_md2"},
+    {"op": "invoke", "target": "mm1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "DELETE DISTINCTROW A_Del2.* FROM A_Del2 INNER JOIN B_NoPk ON A_Del2.K = B_NoPk.K"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mm1", "member": "RecordsAffected", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "mm1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "DELETE DISTINCTROW A_Del3.* FROM A_Del3 INNER JOIN B ON A_Del3.ID = B.ID"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mm1", "member": "RecordsAffected", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "mm1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "DELETE FROM A_Del4 INNER JOIN B ON A_Del4.ID = B.ID"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mm1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "DELETE A_Del4.* FROM A_Del4 INNER JOIN Q_BGrp ON A_Del4.ID = Q_BGrp.ID"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mm1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "DELETE DISTINCTROW A_Del4.* FROM A_Del4 INNER JOIN Q_BGrp ON A_Del4.ID = Q_BGrp.ID"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mm1", "member": "RecordsAffected", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "mm1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "mm1"},
+
+    {"op": "observeFiles", "label": "mdb-main-after-joined", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "hmm1", "file": "work:q102-p1-main.mdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "hmm1", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "hmm1"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q102-p1-main.mdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": true}], "bind": "mmro"},
+    {"op": "invoke", "target": "mmro", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO A (ID, K, V, Label) VALUES (99, 99, 99, 'ro')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "mero1"},
+    {"op": "forEachItem", "target": "mero1", "bind": "ei", "maxItems": 4, "body": [
+      {"op": "invoke", "target": "ei", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei", "member": "Source", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei", "member": "Description", "kind": "propertyGet", "args": []}
+    ]}, {"op": "release", "target": "mero1"},
+    {"op": "invoke", "target": "mmro", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "UPDATE A SET V = 999 WHERE ID = 1"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "mero2"},
+    {"op": "forEachItem", "target": "mero2", "bind": "ei", "maxItems": 4, "body": [
+      {"op": "invoke", "target": "ei", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei", "member": "Source", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei", "member": "Description", "kind": "propertyGet", "args": []}
+    ]}, {"op": "release", "target": "mero2"},
+    {"op": "invoke", "target": "mmro", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "DELETE FROM A WHERE ID = 1"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "mero3"},
+    {"op": "forEachItem", "target": "mero3", "bind": "ei", "maxItems": 4, "body": [
+      {"op": "invoke", "target": "ei", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei", "member": "Source", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei", "member": "Description", "kind": "propertyGet", "args": []}
+    ]}, {"op": "release", "target": "mero3"},
+    {"op": "invoke", "target": "mmro", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "SELECT * INTO A_Copy FROM A"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "mero4"},
+    {"op": "forEachItem", "target": "mero4", "bind": "ei", "maxItems": 4, "body": [
+      {"op": "invoke", "target": "ei", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei", "member": "Source", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei", "member": "Description", "kind": "propertyGet", "args": []}
+    ]}, {"op": "release", "target": "mero4"},
+    {"op": "invoke", "target": "mmro", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE RO_New (ID LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "mero5"},
+    {"op": "forEachItem", "target": "mero5", "bind": "ei", "maxItems": 4, "body": [
+      {"op": "invoke", "target": "ei", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei", "member": "Source", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei", "member": "Description", "kind": "propertyGet", "args": []}
+    ]}, {"op": "release", "target": "mero5"},
+    {"op": "invoke", "target": "mmro", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE A ADD COLUMN RO_Col LONG"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "mero6"},
+    {"op": "forEachItem", "target": "mero6", "bind": "ei", "maxItems": 4, "body": [
+      {"op": "invoke", "target": "ei", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei", "member": "Source", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei", "member": "Description", "kind": "propertyGet", "args": []}
+    ]}, {"op": "release", "target": "mero6"},
+    {"op": "invoke", "target": "mmro", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "DROP TABLE A"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "mero7"},
+    {"op": "forEachItem", "target": "mero7", "bind": "ei", "maxItems": 4, "body": [
+      {"op": "invoke", "target": "ei", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei", "member": "Source", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei", "member": "Description", "kind": "propertyGet", "args": []}
+    ]}, {"op": "release", "target": "mero7"},
+    {"op": "invoke", "target": "mmro", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE INDEX IX_A_K ON A (K)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "mero8"},
+    {"op": "forEachItem", "target": "mero8", "bind": "ei", "maxItems": 4, "body": [
+      {"op": "invoke", "target": "ei", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei", "member": "Source", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei", "member": "Description", "kind": "propertyGet", "args": []}
+    ]}, {"op": "release", "target": "mero8"},
+    {"op": "invoke", "target": "mmro", "member": "CreateTableDef", "kind": "method", "args": [{"type": "bstr", "text": "RO_Td"}], "bind": "mrotd"},
+    {"op": "invoke", "target": "mrotd", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "ID"}, {"type": "i4", "value": 4}], "bind": "mrof"},
+    {"op": "invoke", "target": "mrotd", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "mrofs"},
+    {"op": "invoke", "target": "mrofs", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "mrof"}]},
+    {"op": "invoke", "target": "mmro", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "mrotds"},
+    {"op": "invoke", "target": "mrotds", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "mrotd"}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "mero9"},
+    {"op": "forEachItem", "target": "mero9", "bind": "ei", "maxItems": 4, "body": [
+      {"op": "invoke", "target": "ei", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei", "member": "Source", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei", "member": "Description", "kind": "propertyGet", "args": []}
+    ]}, {"op": "release", "target": "mero9"},
+    {"op": "release", "target": "mrotds"}, {"op": "release", "target": "mrofs"}, {"op": "release", "target": "mrof"}, {"op": "release", "target": "mrotd"},
+    {"op": "invoke", "target": "mmro", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "mmro"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q102-p1-main.mdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "mm2"},
+    {"op": "invoke", "target": "mm2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO ExtT (ID, V, S) IN 'work\\q102-p1-ext.mdb' VALUES (4, 40, 'e4')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mm2", "member": "RecordsAffected", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "mm2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO ExtT (ID, V, S) IN 'work\\q102-p1-ext.mdb' SELECT ID + 10, V, Label FROM A WHERE ID <= 2"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mm2", "member": "RecordsAffected", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "mm2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "UPDATE ExtT IN 'work\\q102-p1-ext.mdb' SET V = V + 5, S = 'upd' WHERE ID = 1"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mm2", "member": "RecordsAffected", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "mm2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "DELETE FROM ExtT IN 'work\\q102-p1-ext.mdb' WHERE ID = 2"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mm2", "member": "RecordsAffected", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "mm2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, V, Label INTO ExtT2 IN 'work\\q102-p1-ext.mdb' FROM A WHERE ID <= 3"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "mm2", "member": "RecordsAffected", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "mm2", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, V, S FROM ExtT IN 'work\\q102-p1-ext.mdb' ORDER BY ID"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "mm2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "mm2"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q102-p1-ext.mdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": true}], "bind": "mechk"},
+    {"op": "invoke", "target": "mechk", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, V, S FROM ExtT ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "mre1"},
+    {"op": "invoke", "target": "mre1", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 20}]},
+    {"op": "invoke", "target": "mre1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "mre1"},
+    {"op": "invoke", "target": "mechk", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "mechk"},
+
+    {"op": "observeFiles", "label": "mdb-ext-after-dml", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "hme1", "file": "work:q102-p1-ext.mdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "hme1", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "hme1"},
+
+    {"op": "release", "target": "eng"},
+    {"op": "observeFiles", "label": "after", "keep": false, "pageSize": 4096},
+    {"op": "observeModules", "label": "after-end"}
+  ]
+}
