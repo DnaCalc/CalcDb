@@ -1970,8 +1970,11 @@ public sealed class DdlTests
             AssertNotModelled(db, "ALTER TABLE AllIx ADD CONSTRAINT UQ_AltV UNIQUE (V)", "NotModelled.DdlIndexKeyType");
             AssertNotModelled(db, "ALTER TABLE AllIx ADD COLUMN DT DATETIME2", "NotModelled.SchemaWriter", ActionErrorSource.Ado);
             Assert.True(ActionExecutor.Execute("ALTER TABLE AllIx ADD COLUMN B BIGINT", db).Succeeded);
-            // Upgrading an already-upgraded ACCDB a second time via ALTER ADD COLUMN DATETIME2 is unrecorded and refuses honestly.
-            AssertNotModelled(db, "ALTER TABLE AllIx ADD COLUMN DT DATETIME2", "NotModelled.SchemaWriter");
+            // evidence/r-q104-ready-gate/dao-recordcount-fetchfailure-and-fieldtype-edges-accdb-mdb (db321fee93.a1 calls 23-24):
+            // upgrading an empty ACCDB table's BigInt FCMin*Ver SingleRow LvProp via SQL ALTER ADD COLUMN DATETIME2 succeeds;
+            // adding a second BIGINT after DATETIME2 stays unrecorded and refuses honestly.
+            Assert.True(ActionExecutor.Execute("ALTER TABLE AllIx ADD COLUMN DT DATETIME2", db).Succeeded);
+            AssertNotModelled(db, "ALTER TABLE AllIx ADD COLUMN B2 BIGINT", "NotModelled.SchemaWriter");
             AssertAceError(db, "CREATE TABLE BadL (B LARGEINT)", 3292);
         }
 

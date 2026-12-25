@@ -700,10 +700,15 @@ public static unsafe partial class ScalarKernel
     {
         failed = null;
         VarType ta = Tag(a), tb = Tag(b);
-        if (ta == VarType.I8 || tb == VarType.I8)
+        if (ta == VarType.I8 || tb == VarType.I8
+            || (ta == VarType.Bool && tb == VarType.UI1)
+            || (ta == VarType.UI1 && tb == VarType.Bool))
         {
             // evidence/r-q47-bigint-expr-edges/bi-select-compare-accdb: exact 64-bit comparison for BigInt against
             // integral values and Decimal literals (e.g., B > 9223372036854775806 distinguishes Int64.MaxValue).
+            // evidence/r-q103-ready-gate/expr-textcompare-boolcmp-and-functions-accdb (fff30e6a54.a1 calls 131-132 bc_b):
+            // ACE compares YESNO (-1/0) numerically against Byte (0..255) as signed integers (-1 < 0), whereas
+            // oleaut32 VarCmp(VT_BOOL -1, VT_UI1 0) disagrees on signedness.
             if (TryReadIntegral64(a, out long ax) && TryReadIntegral64(b, out long by))
             {
                 int ord = ax.CompareTo(by);

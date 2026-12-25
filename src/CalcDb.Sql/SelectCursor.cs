@@ -5190,13 +5190,67 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         invariantSingleSide = false;
                     }
                 }
+                bool isRecordedInsertSelfCross = false;
+                if (forInsertSelect
+                    && kind == ResultKind.Snapshot
+                    && !derived
+                    && !plan.Grouped
+                    && plan.Predicate == SelectPredicate.All
+                    && plan.Top is null
+                    && plan.Order.Count == 0
+                    && plan.Subqueries.Count == 0
+                    && plan.ComplexExpansionList.Count == 0
+                    && singlePage
+                    && plan.Sources[0].Subquery is null
+                    && plan.Sources[1].Subquery is null
+                    && plan.Sources[0].Table.FirstPage == plan.Sources[1].Table.FirstPage
+                    && string.Equals(plan.Sources[0].TableName, plan.Sources[1].TableName, StringComparison.OrdinalIgnoreCase))
+                {
+                    TableDefinition selfTable = plan.Sources[0].Table;
+                    IndexDescriptorRules crossIdxRules = FormatDescriptor.Jet4Family.IndexDescriptor;
+                    bool singleAscLongPk = selfTable.TableType == 0x4E
+                        && selfTable.PhysicalIndexes.Count == 1
+                        && selfTable.LogicalIndexes.Count == 1
+                        && selfTable.LogicalIndexes[0].IndexType == crossIdxRules.PrimaryKeyType
+                        && selfTable.PhysicalOf(selfTable.LogicalIndexes[0]) is { Columns: [{ Ascending: true } pkCol] } pkPhys
+                        && !pkPhys.IgnoreNulls(crossIdxRules)
+                        && selfTable.Columns.FirstOrDefault(c => c.PhysicalNumber == pkCol.PhysicalNumber) is { TypeCode: Format.NativeTypes.Long, CalculatedResultType: null };
+                    // evidence/r-q105-ready-gate/dao-getrows-large-blocks-and-ceilings-accdb-mdb (745e81e868.a1 call 39):
+                    // ACCDB WHERE-less 2-way self-cross INSERT INTO T400 ... FROM H20 AS a, H20 AS b (<= 20 rows, single page).
+                    bool admittedWhereLessAccdb = plan.Where is null
+                        && count0 <= 20
+                        && database is ISqlSchemaDatabase crossSchemaDb
+                        && crossSchemaDb.OpenSchemaWriter(out _) is { IsVerifiedAccdb: true };
+                    // evidence/r-q102-ready-gate/pwd-newpassword-and-compact-fragmented-accdb-mdb (7874121c9e.a1 calls 179-182 ACCDB,
+                    // 240-243 MDB; accdb-frag-before-compact pages 56/77/98/119/140 & mdb-frag-before-compact pages 33/54):
+                    // ACCDB & MDB 2-way self-cross INSERT INTO FragA/FragB ... FROM Seed AS s1, Seed AS s2 WHERE s1.N < 5 / >= 5
+                    // (<= 10 rows, single page; outerSlot = 1 = s2 outer, s1 inner).
+                    bool admittedSlot0PkRange = plan.Where is not null
+                        && plan.IsTwoWaySelfCrossSlot0PkRangeWhere
+                        && count0 <= 10;
+                    if (singleAscLongPk && (admittedWhereLessAccdb || admittedSlot0PkRange))
+                    {
+                        if (!AllIndexesMatchPhysicalOrder(0, rows0, out failure))
+                        {
+                            if (failure is not null)
+                            {
+                                return null;
+                            }
+                        }
+                        else
+                        {
+                            isRecordedInsertSelfCross = true;
+                        }
+                    }
+                }
                 _joinOrderIdentified = (kind == ResultKind.Snapshot
                         && singlePage
                         && count0 <= 6 && count1 <= 6
                         && plan.Sources[0].Table.PhysicalIndexes.Count == 0
                         && plan.Sources[1].Table.PhysicalIndexes.Count == 0
                         && !two.WhereTouchesBothOrIndexed)
-                    || invariantSingleSide;
+                    || invariantSingleSide
+                    || isRecordedInsertSelfCross;
                 var crossList = new List<RowId?[]>(outerRows.Count * innerStorage.Count);
                 foreach (RowId o in outerRows)
                 {
