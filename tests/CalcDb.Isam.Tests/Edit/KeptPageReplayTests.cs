@@ -2644,7 +2644,8 @@ public sealed class KeptPageReplayTests
             Assert.Null(compiled.NotWritten);
         }
 
-        // 2. LV free-map drop bound (r-q22-lv-open): 178 leaves, 264 stays, 179..263 refuses by name.
+        // 2. LV free-map drop bound (r-q22-lv-open; tightened by evidence/r-q102-ready-gate/querydef-mvf-join-delimited-and-params-accdb
+        // 3ecc609562.a1 after-mvf-qd page 68): <= 228 leaves, >= 264 stays, 229..263 refuses by name.
         // Start with page 45 holding 1,978 free bytes (after 100B and 2,000B OLE inserts):
         {
             byte[] baseImg = SeedGrowthOpen("lv-fill-2000-1976");
@@ -2657,13 +2658,13 @@ public sealed class KeptPageReplayTests
                 baseImg = s.File.Snapshot();
             }
 
-            // 1,797B (+2 = 1,799) -> 179 free -> refused.
-            using (var s179 = new Session(baseImg.ToArray()))
+            // 1,747B (+2 = 1,749) -> 229 free -> refused.
+            using (var s229 = new Session(baseImg.ToArray()))
             {
-                UpdateOutcome r = TryInsertLv(s179, 3, memo: false, 1797);
+                UpdateOutcome r = TryInsertLv(s229, 3, memo: false, 1747);
                 Assert.False(r.Succeeded);
                 Assert.Equal(MutationOpen.Publication, r.Open);
-                Assert.Contains("between 179 and 263", r.Detail);
+                Assert.Contains("between 229 and 263", r.Detail);
             }
 
             // 1,713B (+2 = 1,715) -> 263 free -> refused.
@@ -2672,16 +2673,16 @@ public sealed class KeptPageReplayTests
                 UpdateOutcome r = TryInsertLv(s263, 3, memo: false, 1713);
                 Assert.False(r.Succeeded);
                 Assert.Equal(MutationOpen.Publication, r.Open);
-                Assert.Contains("between 179 and 263", r.Detail);
+                Assert.Contains("between 229 and 263", r.Detail);
             }
 
-            // 1,798B (+2 = 1,800) -> 178 free -> succeeds and clears page 45 from LV free map.
-            using (var s178 = new Session(baseImg.ToArray()))
+            // 1,748B (+2 = 1,750) -> 228 free -> succeeds and clears page 45 from LV free map.
+            using (var s228 = new Session(baseImg.ToArray()))
             {
-                UpdateOutcome ok = TryInsertLv(s178, 3, memo: false, 1798);
+                UpdateOutcome ok = TryInsertLv(s228, 3, memo: false, 1748);
                 Assert.True(ok.Succeeded, ok.Detail);
-                TableDefinition t = TableDefDecoder.Decode(TableDefSegmentView.Open(42, p => s178.Cache.Pin(p).Pin is { } pin ? Session.Copy(pin) : null, D, 8, out _)!, 42, D, out _)!;
-                Assert.Empty(UsageMaps.Pages(s178.Cache, D, t.LongValueMaps.Single().FreeMap, s178.File.PageCount, out _)!);
+                TableDefinition t = TableDefDecoder.Decode(TableDefSegmentView.Open(42, p => s228.Cache.Pin(p).Pin is { } pin ? Session.Copy(pin) : null, D, 8, out _)!, 42, D, out _)!;
+                Assert.Empty(UsageMaps.Pages(s228.Cache, D, t.LongValueMaps.Single().FreeMap, s228.File.PageCount, out _)!);
             }
 
             // 1,712B (+2 = 1,714) -> 264 free -> succeeds and keeps page 45 in LV free map.

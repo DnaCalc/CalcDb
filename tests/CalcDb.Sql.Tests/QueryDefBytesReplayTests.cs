@@ -498,8 +498,10 @@ public sealed class QueryDefBytesReplayTests
     // (de3cc11c88.a1 Q29, Q30); DROP INDEX / GRANT / REVOKE remain refused as NotModelled.QueryDefDdlStatement.
     [InlineData("DROP INDEX IX ON T", "NotModelled.QueryDefDdlStatement")]
     [InlineData("GRANT SELECT ON T TO Admin", "NotModelled.QueryDefDdlStatement")]
+    // Single-table FROM [My Table] is now admitted per evidence/r-q102-ready-gate/querydef-mvf-join-delimited-and-params-accdb (3ecc609562.a1 calls 132-133);
+    // delimited aliases and unrecorded punctuation ('!') stay refused as NotModelled.QueryDefDelimitedIdentifier.
     [InlineData("SELECT [A] AS [My Col] FROM T", "NotModelled.QueryDefDelimitedIdentifier")]
-    [InlineData("SELECT ID FROM [My Table]", "NotModelled.QueryDefDelimitedIdentifier")]
+    [InlineData("SELECT ID FROM [My!Table]", "NotModelled.QueryDefDelimitedIdentifier")]
     [InlineData("SELECT * FROM T WHERE ID > 1 ORDER BY ID", "NotModelled.QueryDefStarWithClauses")]
     [InlineData("TRANSFORM Count(ID) AS C SELECT V FROM T GROUP BY V, W PIVOT W", "NotModelled.QueryDefCrosstabClause")]
     // PARAMETERS ... Value is now admitted for DAO SELECT per evidence/r-q82-ready-gate/querydef-bracketed-params-form-path-and-pivot-in-accdb (8117ccb851.a1);

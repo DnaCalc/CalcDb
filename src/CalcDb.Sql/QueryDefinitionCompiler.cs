@@ -419,7 +419,15 @@ public static class QueryDefinitionCompiler
             }
             return Open("NotModelled.QueryDefMultipleSources", $"CreateQueryDef with {select.From.Count} FROM sources (only one source, JOIN tree, or comma list of named tables is modelled)");
         }
-        return CollectFromNode(select.From[0], select.Source, sources, joins, out _, allowDerived: allowCommaAndDerived, allowMultiPredicateInnerJoin: allowMultiPredicateInnerJoin);
+        return CollectFromNode(
+            select.From[0],
+            select.Source,
+            sources,
+            joins,
+            out _,
+            allowDerived: allowCommaAndDerived,
+            allowMultiPredicateInnerJoin: allowMultiPredicateInnerJoin,
+            allowDelimitedSourceName: select.From[0] is NamedSource { Alias: null });
     }
 
     private static QueryDefinitionCompilation? CollectFromNode(
@@ -429,7 +437,8 @@ public static class QueryDefinitionCompiler
         List<QueryJoinSpec> joins,
         out List<string> keys,
         bool allowDerived = false,
-        bool allowMultiPredicateInnerJoin = false)
+        bool allowMultiPredicateInnerJoin = false,
+        bool allowDelimitedSourceName = false)
     {
         keys = [];
         switch (node)
@@ -439,7 +448,9 @@ public static class QueryDefinitionCompiler
                 {
                     return Open("NotModelled.QueryDefExternalSource", "CreateQueryDef with external connect string on FROM source");
                 }
-                if (ValidatePlainIdentifier(named.Name, "FROM source") is { } nameRefusal)
+                if ((allowDelimitedSourceName && named.Alias is null
+                        ? ValidateStoredIdentifier(named.Name, "FROM source")
+                        : ValidatePlainIdentifier(named.Name, "FROM source")) is { } nameRefusal)
                 {
                     return nameRefusal;
                 }
@@ -959,7 +970,12 @@ public static class QueryDefinitionCompiler
         {
             return Open("NotModelled.QueryDefTargetAlias", $"CreateQueryDef of {action.Kind} with aliased target table (undecided in r-q39)");
         }
-        if (ValidatePlainIdentifier(action.TargetName, "target table") is { } targetRefusal)
+        bool allowDelimitedActionTarget = action.Kind is ActionKind.Update or ActionKind.Delete or ActionKind.InsertValues
+            && action.UpdateFrom is null
+            && action.DeleteFrom is null;
+        if ((allowDelimitedActionTarget
+                ? ValidateStoredIdentifier(action.TargetName, "target table")
+                : ValidatePlainIdentifier(action.TargetName, "target table")) is { } targetRefusal)
         {
             return targetRefusal;
         }
@@ -1054,7 +1070,9 @@ public static class QueryDefinitionCompiler
                             return Open("NotModelled.QueryDefQualifiedSet", $"CreateQueryDef UPDATE SET qualifier '{a.Qualifier}' does not match target table '{action.TargetName}'");
                         }
                     }
-                    if (ValidatePlainIdentifier(a.Column, "SET column") is { } colRefusal)
+                    if ((a.Qualifier is null
+                            ? ValidateStoredIdentifier(a.Column, "SET column")
+                            : ValidatePlainIdentifier(a.Column, "SET column")) is { } colRefusal)
                     {
                         return colRefusal;
                     }
@@ -1126,10 +1144,13 @@ public static class QueryDefinitionCompiler
                     return Open("NotModelled.QueryDefInsertValuesShape", "CreateQueryDef of INSERT INTO ... VALUES without an explicit matching column list (undecided in r-q39)");
                 }
                 // r-q39-querydef-bytes/action-insert-values-accdb: [0x00, 0xFF, 0x01(3, Name1=T), 0x06(0x8000, Name2=col, Expr=val)*].
+                // evidence/r-q102-ready-gate/querydef-mvf-join-delimited-and-params-accdb (3ecc609562.a1 calls 131, 157-158):
+                // delimited table/column names (spaces, hyphens, reserved keywords, backticks) are stored unbracketed in Name1/Name2;
+                // a '.' inside a bracketed column name (e.g. [a.b]) fails DAO 3126 ("Invalid bracketing of name '[a.b]'.").
                 b.Add(QueryAttributes.Type, flag: TypeAppend, name1: action.TargetName);
                 for (int i = 0; i < action.TargetColumns.Count; i++)
                 {
-                    if (ValidatePlainIdentifier(action.TargetColumns[i], "INSERT target column") is { } colRefusal)
+                    if (ValidateStoredIdentifier(action.TargetColumns[i], "INSERT target column") is { } colRefusal)
                     {
                         return colRefusal;
                     }
@@ -1527,6 +1548,45 @@ public static class QueryDefinitionCompiler
         "ON", "JOIN", "INNER", "LEFT", "RIGHT", "UPDATE", "DELETE", "INSERT", "CREATE", "ALTER",
         "DROP", "TABLE", "WITH", "AND", "OR", "NOT", "IS", "NULL", "LIKE", "BETWEEN", "TRUE", "FALSE", "YES", "NO", "OFF",
     };
+
+    /// <summary>
+    /// Validates a stored <c>MSysQueries</c> <c>Name1</c>/<c>Name2</c> identifier for the delimited-identifier
+    /// QueryDef roles recorded in <c>evidence/r-q102-ready-gate/querydef-mvf-join-delimited-and-params-accdb</c>
+    /// (<c>3ecc609562.a1</c> calls 131-171: <c>SELECT</c> single-table <c>FROM</c>, <c>INSERT ... VALUES</c> target
+    /// table/columns, unqualified <c>UPDATE</c> target table/columns, and single-table <c>DELETE</c> target table).
+    /// Bracketed names containing <c>'.'</c> fail with ACE 3126 (<c>"Invalid bracketing of name '[...]'."</c>);
+    /// spaces, hyphens, reserved keywords, and backtick-unwrapped names are stored unbracketed in <c>Name1</c>/<c>Name2</c>
+    /// and re-bracketed by <c>QuerySql</c> on render.
+    /// </summary>
+    private static QueryDefinitionCompilation? ValidateStoredIdentifier(string? name, string role)
+    {
+        if (name is null)
+        {
+            return null;
+        }
+        if (name.Contains('.'))
+        {
+            return QueryDefinitionCompilation.Fail(
+                SqlFailure.Ace(SqlPhase.Parse, 3126, $"Invalid bracketing of name '[{name}]'."));
+        }
+        if (name.Length == 0 || name.Length > 64 || !(char.IsLetter(name[0]) || name[0] == '_') || name[^1] == ' ')
+        {
+            return Open("NotModelled.QueryDefDelimitedIdentifier", $"CreateQueryDef {role} '{name}' requires unrecorded delimiter handling (not recorded in evidence/r-q102-ready-gate/querydef-mvf-join-delimited-and-params-accdb)");
+        }
+        foreach (char c in name)
+        {
+            bool valid = char.IsLetterOrDigit(c)
+                || c == '_'
+                || c == ' '
+                || c == '-'
+                || (c > 0x7F && !char.IsWhiteSpace(c) && !char.IsControl(c));
+            if (!valid)
+            {
+                return Open("NotModelled.QueryDefDelimitedIdentifier", $"CreateQueryDef {role} '{name}' contains delimiter character '{c}' not recorded in evidence/r-q102-ready-gate/querydef-mvf-join-delimited-and-params-accdb");
+            }
+        }
+        return null;
+    }
 
     private static QueryDefinitionCompilation? ValidatePlainIdentifier(string? name, string role)
     {

@@ -401,10 +401,14 @@ public sealed unsafe class Wave86SqlUnionMemoTxnTests
         Assert.False(makeTable.Succeeded);
         Assert.Equal("NotModelled.TransactionalDdlOverlay", makeTable.Failure?.NotModelled);
 
+        // Depth-2 shared SQL ALTER TABLE ADD COLUMN LONG is now admitted per evidence/r-q102-ready-gate/ddl-txn-overlay-inuse-and-draft-props-accdb-mdb (6ca1ce97e1.a1 call 70);
+        // depth-3 BeginTrans stays honestly refused as NotModelled.TransactionalDdlOverlay.
         Assert.Null(db.Workspace.BeginTrans());
-        ActionOutcome depth2Alter = ActionExecutor.Execute("ALTER TABLE T ADD COLUMN Z LONG", db, options: 128);
-        Assert.False(depth2Alter.Succeeded);
-        Assert.Equal("NotModelled.TransactionalDdlOverlay", depth2Alter.Failure?.NotModelled);
+        Assert.Null(db.Workspace.BeginTrans());
+        ActionOutcome depth3Alter = ActionExecutor.Execute("ALTER TABLE T ADD COLUMN Z LONG", db, options: 128);
+        Assert.False(depth3Alter.Succeeded);
+        Assert.Equal("NotModelled.TransactionalDdlOverlay", depth3Alter.Failure?.NotModelled);
+        Assert.True(db.Workspace.Rollback().Succeeded);
         Assert.True(db.Workspace.Rollback().Succeeded);
 
         Assert.True(db.Workspace.Rollback().Succeeded);

@@ -542,6 +542,58 @@ public sealed class ExplicitFrame
         TxnDroppedPersistedTableCaches.Add(cache);
     }
 
+    internal void MergeSchemaFrom(ExplicitFrame inner)
+    {
+        if (inner.SchemaChangedCaches is { Count: > 0 } changed)
+        {
+            SchemaChangedCaches ??= new HashSet<PageCache>(ReferenceEqualityComparer.Instance);
+            SchemaChangedCaches.UnionWith(changed);
+        }
+        if (inner.SchemaAllocatedCaches is { Count: > 0 } allocated)
+        {
+            SchemaAllocatedCaches ??= new HashSet<PageCache>(ReferenceEqualityComparer.Instance);
+            SchemaAllocatedCaches.UnionWith(allocated);
+        }
+        if (inner.SchemaCatalogAllocCounts is { Count: > 0 } counts)
+        {
+            SchemaCatalogAllocCounts ??= new Dictionary<PageCache, int>(ReferenceEqualityComparer.Instance);
+            foreach ((PageCache cache, int count) in counts)
+            {
+                SchemaCatalogAllocCounts[cache] = SchemaCatalogAllocCounts.GetValueOrDefault(cache) + count;
+            }
+        }
+        if (inner.SchemaBaseExtent is { Count: > 0 } extents)
+        {
+            SchemaBaseExtent ??= new Dictionary<PageCache, ulong>(ReferenceEqualityComparer.Instance);
+            foreach ((PageCache cache, ulong extent) in extents)
+            {
+                SchemaBaseExtent.TryAdd(cache, extent);
+            }
+        }
+        if (inner.TxnCreatedTables is { Count: > 0 } created)
+        {
+            TxnCreatedTables ??= new Dictionary<PageCache, HashSet<string>>(ReferenceEqualityComparer.Instance);
+            foreach ((PageCache cache, HashSet<string> names) in created)
+            {
+                if (!TxnCreatedTables.TryGetValue(cache, out HashSet<string>? dest))
+                {
+                    TxnCreatedTables[cache] = dest = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                }
+                dest.UnionWith(names);
+            }
+        }
+        if (inner.TxnDroppedPersistedTableCaches is { Count: > 0 } dropped)
+        {
+            TxnDroppedPersistedTableCaches ??= new HashSet<PageCache>(ReferenceEqualityComparer.Instance);
+            TxnDroppedPersistedTableCaches.UnionWith(dropped);
+        }
+        if (inner.DaoCreatedTableCaches is { Count: > 0 } daoCreated)
+        {
+            DaoCreatedTableCaches ??= new HashSet<PageCache>(ReferenceEqualityComparer.Instance);
+            DaoCreatedTableCaches.UnionWith(daoCreated);
+        }
+    }
+
     internal void RecordTxnCreatedTable(PageCache cache, string tableName, bool isDao = false)
     {
         TxnCreatedTables ??= new Dictionary<PageCache, HashSet<string>>(ReferenceEqualityComparer.Instance);
@@ -3115,6 +3167,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                 && top.ConsumedAutoNumbers?.Values.Any(m => m.Explicit) == true;
             parent.MergeAutoNumbersFrom(top, cleanExplicitStatement ? "an explicit AutoNumber" : null);
             parent.MergeExplicitCountersFrom(top);
+            parent.MergeSchemaFrom(top);
             if (top.StatementTableDefPages is { Count: > 0 } sidePages)
             {
                 parent.StatementTableDefPages ??= [];
@@ -4984,6 +5037,9 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             if (staged.ReservedExtentUnusedPages is { Count: > 0 } unusedPages)
             {
                 _reservedExtent.Add(cache);
+                _reusableExtentSession.Add(cache);
+                _sessionReservedExtent[cache] = [.. unusedPages];
+                SharedSessionExtent.Set(cache, unusedPages);
                 if (!_releaseAtClose.TryGetValue(cache, out List<uint>? relList))
                 {
                     _releaseAtClose[cache] = relList = [];
@@ -7852,12 +7908,13 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                         && _rollbackExtentPending.Contains(physical.File)
                         && SharedRollbackExtent.IsActiveShared(physical.File);
                     // evidence/r-oledb-odbc/txn-ddl-rollback (a6ef84f627.a1 & b6e0df0330.a1 call 60: INSERT INTO TxnDdl VALUES (1)
-                    // inside depth-1 BeginTrans immediately after CREATE TABLE TxnDdl (ID LONG) consumed reserved pages):
-                    bool allowTxnCreatedTableInsertConsume = _frames.Count == 1
+                    // inside depth-1 BeginTrans immediately after CREATE TABLE TxnDdl (ID LONG) consumed reserved pages),
+                    // evidence/r-q102-ready-gate/ddl-txn-overlay-inuse-and-draft-props-accdb-mdb (6ca1ce97e1.a1 calls 17, 28, 41, 44, 58, 271):
+                    // INSERT into a transaction-created table at depth 1 or 2 consumes reserved pages cleanly.
+                    bool allowTxnCreatedTableInsertConsume = _frames.Count is 1 or 2
                         && change.Kind == RowChangeKind.Insert
                         && !IsExclusive(physical.File)
-                        && !Jet4MdbHeader(physical.File)
-                        && _frames[0].IsTxnCreatedTable(physical.File, change.Table.TableName);
+                        && IsTxnCreatedTable(physical.File, change.Table.TableName);
                     if (InExplicitTransaction && !allowSharedRollbackStatementConsume && !allowTxnCreatedTableInsertConsume)
                     {
                         return new AcceptOutcome(false, null, MutationOpen.Publication, "consuming pages from a session page-1 extent reservation inside BeginTrans is not recorded (r-q42-field-rule-and)");

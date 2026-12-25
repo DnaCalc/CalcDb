@@ -1644,13 +1644,22 @@ public static unsafe class ActionExecutor
                     bool targetAmbiguous = targetLeft ? twoTable.AmbiguousLeftIndex : twoTable.AmbiguousRightIndex;
                     Format.PhysicalIndex? childIndex = targetLeft ? twoTable.RightIndex : twoTable.LeftIndex;
                     bool childAmbiguous = targetLeft ? twoTable.AmbiguousRightIndex : twoTable.AmbiguousLeftIndex;
-                    allowDuplicateForSlot[k] = plainNonTargetRhs
-                        && !otherTargetReadsSlot
-                        && targetIndex is { Columns.Count: 1 }
+                    bool uniqueIndexedTarget = targetIndex is { Columns.Count: 1 }
                         && targetIndex.Columns[0].Ascending
                         && targetIndex.Unique(idxRules)
                         && !targetAmbiguous
                         && (childIndex is null || (childIndex.Columns.Count == 1 && childIndex.Columns[0].Ascending && !childAmbiguous));
+                    // evidence/r-q102-ready-gate/action-joined-readonly-and-external-in-accdb-mdb (8d25b5407e.a1
+                    // calls 78 ACCDB & 333 MDB: UPDATE A INNER JOIN B_NoPk ON A.K = B_NoPk.K SET A.V = B_NoPk.W):
+                    // when both join columns are unindexed and the non-target table drives outer forward order,
+                    // duplicate target matches apply in non-target insertion order (last match wins) while counting all matches.
+                    bool unindexedForwardNonTargetDriver = targetSlots.Count == 1
+                        && targetIndex is null
+                        && childIndex is null
+                        && joinCursor.TwoTableOuterSlot == 1 - srcSlot;
+                    allowDuplicateForSlot[k] = plainNonTargetRhs
+                        && !otherTargetReadsSlot
+                        && (uniqueIndexedTarget || unindexedForwardNonTargetDriver);
                 }
             }
             else if (twoTable.Form == TwoTableJoinForm.LeftEquality && targetSlots.Count == 1 && targetSlots[0] == 0)
@@ -2274,6 +2283,7 @@ public static unsafe class ActionExecutor
 
         var candidates = new List<RowId>();
         var seenRowIds = new HashSet<RowId>();
+        bool hasDuplicateTarget = false;
         var joinedRow = new JoinedActionRowContext(joinCursor, plan.Subqueries, database, paramValues);
         for (; !joinCursor.Eof; joinCursor.MoveNext())
         {
@@ -2301,12 +2311,24 @@ public static unsafe class ActionExecutor
             {
                 candidates.Add(rowId);
             }
+            else if (!plan.DeleteDistinctRow)
+            {
+                hasDuplicateTarget = true;
+                candidates.Add(rowId);
+            }
         }
         if (joinCursor.FetchFailure is { } fetchFail)
         {
             return ActionOutcome.Fail(fetchFail.Number == 3167
                 ? SqlFailure.Open(SqlPhase.Execute, "NotModelled.ActionDeletedRecord", "deleted row encountered while scanning joined DELETE source (not recorded)")
                 : fetchFail);
+        }
+        if (hasDuplicateTarget && !failOnError)
+        {
+            return ActionOutcome.Fail(SqlFailure.Open(
+                SqlPhase.Execute,
+                "NotModelled.JoinedAction",
+                "joined DELETE without DISTINCTROW matching a target row more than once without dbFailOnError is not recorded"));
         }
         return DeleteCandidateRows(plan, database, failOnError, candidates, acceptsFailure);
     }
@@ -2352,11 +2374,20 @@ public static unsafe class ActionExecutor
             }
 
             int affected = 0;
+            HashSet<RowId>? deletedInBatch = null;
             try
             {
                 for (int r = 0; r < candidates.Count; r++)
                 {
                     RowId rowId = candidates[r];
+                    if (deletedInBatch is not null && deletedInBatch.Contains(rowId))
+                    {
+                        // evidence/r-q102-ready-gate/action-joined-readonly-and-external-in-accdb-mdb (8d25b5407e.a1
+                        // calls 99 ACCDB & 350 MDB): non-DISTINCTROW joined DELETE matching the same target row twice
+                        // fails DAO 3167 ("Record is deleted.") and rolls back under dbFailOnError.
+                        SqlFailure dupDelFail = SqlFailure.Ace(SqlPhase.Execute, MutationError.RecordDeleted, ExpressionMessages.RecordDeleted);
+                        return FailWithRollback(database.Workspace, ref txnStarted, dupDelFail, acceptsFailure);
+                    }
                     if (cursor.SetBookmark(TableBookmark.Encode(rowId)) is { } bmFail)
                     {
                         if (bmFail == CursorFailure.InvalidBookmark)
@@ -2391,6 +2422,7 @@ public static unsafe class ActionExecutor
                     {
                         continue;
                     }
+                    (deletedInBatch ??= []).Add(rowId);
                     affected++;
                 }
 

@@ -227,6 +227,9 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
     /// <summary>Whether the open identified the row order of a join (used by joined UPDATE to guard duplicate-target ordering).</summary>
     internal bool JoinOrderIdentified { get; }
 
+    /// <summary>For a 2-table join executed via <c>ProduceTwoTable</c>, the outer driver slot (0 or 1); otherwise -1.</summary>
+    internal int TwoTableOuterSlot { get; }
+
     /// <summary>Whether <c>TOP n ... ORDER BY</c> expanded ties past the requested cutoff count.</summary>
     internal bool TopExpandedTies { get; }
 
@@ -236,6 +239,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         _database = prepared.Database;
         Kind = kind;
         JoinOrderIdentified = prepared.JoinOrderIdentified;
+        TwoTableOuterSlot = prepared.TwoTableOuterSlot;
         TopExpandedTies = prepared.TopExpandedTies;
         _readers = readers;
         _tuples = prepared.Tuples;
@@ -744,9 +748,9 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.NestedTransactionSelect", $"SELECT {kind} open at transaction depth {actionDb.Workspace.Depth} (> {TransactionCoordinator.MaxWriteDepth}) is not recorded");
             return null;
         }
-        if (plan.HasForeignParameterMarker && parameters is not null)
+        if ((plan.HasForeignParameterMarker || plan.HasNonWhereQuestionParameterMarker) && parameters is not null)
         {
-            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.ParameterMarker", "supplying parameter values to a foreign parameter marker (@/:/?) is not recorded (r-def-expr-sql/sql-foreign-identifier-quoting)");
+            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.ParameterMarker", "supplying parameter values to a foreign parameter marker (@/:) or non-WHERE positional marker (?) is not recorded (evidence/r-def-expr-sql/sql-foreign-identifier-quoting, evidence/r-q102-ready-gate/querydef-mvf-join-delimited-and-params-accdb)");
             return null;
         }
         int missing = 0;
@@ -2148,6 +2152,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
 
         public bool JoinOrderIdentified { get; init; }
 
+        public int TwoTableOuterSlot { get; init; } = -1;
+
         public bool TopExpandedTies { get; init; }
 
         public Ambiguity? Ambiguity { get; init; }
@@ -2471,6 +2477,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         private int _group = -1;
         private int _derivedRow = -1;
         private bool _joinOrderIdentified;
+        private int _twoTableOuterSlot = -1;
         private bool _recordedOrderedTwoTableInnerLongJoin;
         private int _twoTableMaxSideRows;
         private int _distinctRowSource = -1;
@@ -3065,6 +3072,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 CachedValid = _cachedValid,
                 IsSubquery = isSubquery,
                 JoinOrderIdentified = _joinOrderIdentified,
+                TwoTableOuterSlot = _twoTableOuterSlot,
                 TopExpandedTies = _topExpandedTies,
                 Ambiguity = ambiguity,
                 PopulationMode = popMode,
@@ -5256,6 +5264,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 },
             };
             int innerSlot = 1 - outerSlot;
+            _twoTableOuterSlot = outerSlot;
             List<RowId> outerRows = outerSlot == 0 ? rows0 : rows1;
             List<RowId> innerStorage = innerSlot == 0 ? rows0 : rows1;
             if (two.Form == TwoTableJoinForm.Cross)

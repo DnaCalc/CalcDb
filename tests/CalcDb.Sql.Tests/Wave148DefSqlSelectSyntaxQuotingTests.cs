@@ -43,8 +43,11 @@ public sealed unsafe class Wave148DefSqlSelectSyntaxQuotingTests
             AssertAceFailure(db, sql, 3061, "Too few parameters. Expected 1.");
         }
 
-        // Negative boundaries for foreign parameter markers: multiple markers, supplied values, UNION, subquery, mixed/declared params, ORDER BY, @@IDENTITY, bare @/:, @p(...).
-        AssertNotModelled(db, "SELECT ID FROM Dm WHERE ID = ? AND G = ?", "NotModelled.ParameterMarker");
+        // evidence/r-q102-ready-gate/querydef-mvf-join-delimited-and-params-accdb (3ecc609562.a1 calls 201, 317):
+        // multiple positional '?' markers bind as distinct undeclared parameters -> 3061 "Too few parameters. Expected 2.".
+        AssertAceFailure(db, "SELECT ID FROM Dm WHERE ID = ? AND G = ?", 3061, "Too few parameters. Expected 2.");
+
+        // Negative boundaries for foreign parameter markers: multiple @/: markers, supplied values to @/:, UNION, subquery, mixed/declared @/:, ORDER BY, @@IDENTITY, bare @/:, @p(...).
         AssertNotModelled(db, "SELECT @ID, :ID FROM Dm", "NotModelled.ParameterMarker");
         AssertNotModelled(db, "SELECT ? FROM One UNION SELECT ? FROM One", "NotModelled.ParameterMarker");
         AssertNotModelled(db, "SELECT ID FROM Dm WHERE ID IN (SELECT ID FROM Dm WHERE ID = @p)", "NotModelled.ParameterMarker");
