@@ -70,14 +70,27 @@ public sealed unsafe class SqlConvGuidTests
             Assert.NotNull(guidOrder);
         }
 
+        // Bare GUID in DISTINCT and GROUP BY is admitted
+        // (evidence/r-q100-ready-gate/sql-mixed-order-subquery-and-distinct-memo-accdb d1cd977115.a1 calls 154, 176).
+        using (BoundSelect? guidDistinct = BoundSelect.Prepare("SELECT DISTINCT G FROM T", db, out SqlFailure? distFail))
+        {
+            Assert.Null(distFail);
+            Assert.NotNull(guidDistinct);
+            Assert.Equal(15, guidDistinct!.Columns[0].FieldType);
+        }
+        using (BoundSelect? guidGroup = BoundSelect.Prepare("SELECT G FROM T GROUP BY G", db, out SqlFailure? grpFail))
+        {
+            Assert.Null(grpFail);
+            Assert.NotNull(guidGroup);
+            Assert.Equal(15, guidGroup!.Columns[0].FieldType);
+        }
+
         // Unrecorded GUID shapes stay refused by name.
         (string Sql, string Expected)[] refused =
         [
             ("SELECT G & 'x' FROM T", "NotModelled.FieldType"),
             ("SELECT G = '{guid {00000000-0000-0000-0000-000000000000}}' FROM T", "NotModelled.FieldType"),
             ("SELECT G Is Null FROM T", "NotModelled.FieldType"),
-            ("SELECT DISTINCT G FROM T", "NotModelled.DistinctGuid"),
-            ("SELECT G FROM T GROUP BY G", "NotModelled.FieldType"),
             ("SELECT G FROM T UNION SELECT G FROM T", "NotModelled.UnionType"),
             ("SELECT G FROM (SELECT G FROM T) AS S", "NotModelled.FieldType"),
             ("SELECT (SELECT G FROM T WHERE ID = 1) FROM T", "NotModelled.FieldType"),

@@ -237,8 +237,10 @@ internal static class UnionTypes
         }
         if (types.Any(t => t == 8))
         {
-            // r-sql-1/union-types (Date + Double -> Text 10) and r-sql-13b/union-dedup-cross-type #105 (Date + Long -> Text 10, Size 255).
-            return types.All(t => t is 4 or 7 or 8) ? 10 : null;
+            // r-sql-1/union-types (Date + Double -> Text 10), r-sql-13b/union-dedup-cross-type #105 (Date + Long -> Text 10, Size 255),
+            // and evidence/r-q100-ready-gate/sql-mixed-order-subquery-and-distinct-memo-accdb (d1cd977115.a1 calls 125-133 mo7:
+            // Long + Date + Decimal -> Text 10, Size 255).
+            return types.All(t => t is 4 or 7 or 8 or 20) ? 10 : null;
         }
         if (types.Any(t => t == 6))
         {

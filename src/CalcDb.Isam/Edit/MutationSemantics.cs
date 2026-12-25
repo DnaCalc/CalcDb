@@ -271,6 +271,106 @@ public sealed class MutationSemantics : IDisposable
     public ColumnDescriptor? AutoNumber { get; }
 
     /// <summary>
+    /// Returns true when <paramref name="expressionText"/> contains a zero-argument call to one of the four recorded
+    /// host-clock functions (<c>Timer()</c>, <c>Date()</c>, <c>Now()</c>, <c>Time()</c>) outside single/double/hash
+    /// literals and bracketed identifiers (<c>evidence/r-q99-ready-gate/expr-clock-default-and-find-accdb</c>).
+    /// </summary>
+    public static bool ContainsHostClockFunctionCall(string? expressionText)
+    {
+        if (string.IsNullOrWhiteSpace(expressionText))
+        {
+            return false;
+        }
+        ReadOnlySpan<char> s = expressionText.AsSpan();
+        int i = 0;
+        while (i < s.Length)
+        {
+            char ch = s[i];
+            if (ch is '\'' or '"')
+            {
+                i++;
+                while (i < s.Length)
+                {
+                    if (s[i] == ch)
+                    {
+                        i++;
+                        if (i < s.Length && s[i] == ch)
+                        {
+                            i++;
+                            continue;
+                        }
+                        break;
+                    }
+                    i++;
+                }
+                continue;
+            }
+            if (ch == '#')
+            {
+                i++;
+                while (i < s.Length && s[i] != '#')
+                {
+                    i++;
+                }
+                if (i < s.Length)
+                {
+                    i++;
+                }
+                continue;
+            }
+            if (ch == '[')
+            {
+                i++;
+                while (i < s.Length && s[i] != ']')
+                {
+                    i++;
+                }
+                if (i < s.Length)
+                {
+                    i++;
+                }
+                continue;
+            }
+            if (char.IsAsciiLetter(ch) || ch == '_')
+            {
+                int start = i;
+                i++;
+                while (i < s.Length && (char.IsAsciiLetterOrDigit(s[i]) || s[i] == '_'))
+                {
+                    i++;
+                }
+                ReadOnlySpan<char> ident = s[start..i];
+                if (ident.Equals("Timer", StringComparison.OrdinalIgnoreCase)
+                    || ident.Equals("Date", StringComparison.OrdinalIgnoreCase)
+                    || ident.Equals("Now", StringComparison.OrdinalIgnoreCase)
+                    || ident.Equals("Time", StringComparison.OrdinalIgnoreCase))
+                {
+                    int j = i;
+                    while (j < s.Length && char.IsWhiteSpace(s[j]))
+                    {
+                        j++;
+                    }
+                    if (j < s.Length && s[j] == '(')
+                    {
+                        j++;
+                        while (j < s.Length && char.IsWhiteSpace(s[j]))
+                        {
+                            j++;
+                        }
+                        if (j < s.Length && s[j] == ')')
+                        {
+                            return true;
+                        }
+                    }
+                }
+                continue;
+            }
+            i++;
+        }
+        return false;
+    }
+
+    /// <summary>
     /// Compile from the table definition, its MR2 property blob (II-06 §5; v8qw's <see cref="PropertyBlob"/>), its
     /// <c>MSysObjects</c> <c>Type = 9</c> rows (when supplied by a catalog reader), and the expression service's binder.
     /// A blob without a column's map leaves that column without stored properties.

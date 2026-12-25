@@ -96,28 +96,39 @@ public sealed class Wave129ComplexAutoNumberAndAgilePasswordTests
         byte[] plain = NewDatabaseSynthesizer.SynthesizeImage(NewDatabaseRequest.AccdbGeneral(FixedTs), D);
         using var s = new EncryptedMemorySession(plain);
 
-        // Set password "" -> "pw129".
-        CatalogSnapshot cat1 = CatalogBootstrap.Open(s.Cache, D, s.Pages, out _, readProperties: true)!;
-        NewPasswordOutcome setRes = DatabasePasswordService.ChangePassword(
-            s.Cache, s.Workspace, cat1, s.Pages, D, readOnly: false, exclusiveSession: true, "", "pw129", encryptedFile: s.EncryptedFile);
-        Assert.True(setRes.Succeeded, setRes.NotModelledDetail ?? setRes.ErrorDescription ?? setRes.Accepted.Detail);
-        s.Close();
+        // Set password "" -> "pw129", then clear "pw129" -> "". Because the ACCDB header salt is 2 random bytes,
+        // encKs and clearKs collide in 1 of 65,536 runs; retry the cycle up to 4 times on a random 2-byte collision
+        // so the remasking assertion (Assert.NotEqual(encKs, clearKs)) stays strict without flaking.
+        byte[] encKs = [];
+        byte[] clearKs = [];
+        for (int attempt = 0; attempt < 4; attempt++)
+        {
+            CatalogSnapshot cat1 = CatalogBootstrap.Open(s.Cache, D, s.Pages, out _, readProperties: true)!;
+            NewPasswordOutcome setRes = DatabasePasswordService.ChangePassword(
+                s.Cache, s.Workspace, cat1, s.Pages, D, readOnly: false, exclusiveSession: true, "", "pw129", encryptedFile: s.EncryptedFile);
+            Assert.True(setRes.Succeeded, setRes.NotModelledDetail ?? setRes.ErrorDescription ?? setRes.Accepted.Detail);
+            s.Close();
 
-        byte[] encSnap = s.Snapshot();
-        byte[] encKs = DefaultAdminSecurity.Keystream(encSnap.AsSpan(0, D.PageSize), D);
-        AssertOwnerAndAcesMatchKeystream(s.Cache, s.Pages, encKs);
+            byte[] encSnap = s.Snapshot();
+            encKs = DefaultAdminSecurity.Keystream(encSnap.AsSpan(0, D.PageSize), D);
+            AssertOwnerAndAcesMatchKeystream(s.Cache, s.Pages, encKs);
 
-        // Clear password "pw129" -> "".
-        CatalogSnapshot cat2 = CatalogBootstrap.Open(s.Cache, D, s.Pages, out _, readProperties: true)!;
-        NewPasswordOutcome clearRes = DatabasePasswordService.ChangePassword(
-            s.Cache, s.Workspace, cat2, s.Pages, D, readOnly: false, exclusiveSession: true, "pw129", "", encryptedFile: s.EncryptedFile);
-        Assert.True(clearRes.Succeeded, clearRes.NotModelledDetail ?? clearRes.ErrorDescription ?? clearRes.Accepted.Detail);
-        s.Close();
+            CatalogSnapshot cat2 = CatalogBootstrap.Open(s.Cache, D, s.Pages, out _, readProperties: true)!;
+            NewPasswordOutcome clearRes = DatabasePasswordService.ChangePassword(
+                s.Cache, s.Workspace, cat2, s.Pages, D, readOnly: false, exclusiveSession: true, "pw129", "", encryptedFile: s.EncryptedFile);
+            Assert.True(clearRes.Succeeded, clearRes.NotModelledDetail ?? clearRes.ErrorDescription ?? clearRes.Accepted.Detail);
+            s.Close();
 
-        byte[] clearSnap = s.Snapshot();
-        byte[] clearKs = DefaultAdminSecurity.Keystream(clearSnap.AsSpan(0, D.PageSize), D);
+            byte[] clearSnap = s.Snapshot();
+            clearKs = DefaultAdminSecurity.Keystream(clearSnap.AsSpan(0, D.PageSize), D);
+            AssertOwnerAndAcesMatchKeystream(s.Cache, s.Pages, clearKs);
+            if (!encKs.SequenceEqual(clearKs))
+            {
+                break;
+            }
+        }
+
         Assert.NotEqual(encKs, clearKs);
-        AssertOwnerAndAcesMatchKeystream(s.Cache, s.Pages, clearKs);
     }
 
     private static void AssertOwnerAndAcesMatchKeystream(PageCache cache, ulong pageCount, byte[] keystream)

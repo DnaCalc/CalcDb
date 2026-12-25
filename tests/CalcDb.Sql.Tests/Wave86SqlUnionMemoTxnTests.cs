@@ -287,9 +287,16 @@ public sealed unsafe class Wave86SqlUnionMemoTxnTests
             Assert.Equal("Aggregation expressions cannot use GUIDs.", sumFail.Message);
         }
 
-        // Unprobed neighbours: Avg(gd) and Last(gd) stay NotModelled.AggregateArgumentType.
-        AssertBindNotModelled(db, "SELECT Avg(gd) AS a FROM TG", "NotModelled.AggregateArgumentType");
-        AssertBindNotModelled(db, "SELECT Last(gd) AS l FROM TG", "NotModelled.AggregateArgumentType");
+        // evidence/r-q100-ready-gate/expr-agg-types-and-indexed-like-accdb (c4f1f292cf.a1 calls 114, 121-123):
+        // Avg/StDev/Var(gd) fail ACE 3600 and Last(gd) succeeds (Type 15, Size 16); unprobed VarP/StDevP(gd) stay refused.
+        Assert.Null(BoundSelect.Prepare("SELECT Avg(gd) AS a FROM TG", db, out SqlFailure? avgGdFail));
+        Assert.Equal(3600, avgGdFail?.Number);
+        using (BoundSelect lastGd = Prepare(db, "SELECT Last(gd) AS l FROM TG"))
+        {
+            Assert.Equal((15, 16), (lastGd.Columns[0].FieldType!.Value, lastGd.Columns[0].Size!.Value));
+        }
+        AssertBindNotModelled(db, "SELECT VarP(gd) AS vp FROM TG", "NotModelled.AggregateArgumentType");
+        AssertBindNotModelled(db, "SELECT StDevP(gd) AS sp FROM TG", "NotModelled.AggregateArgumentType");
     }
 
     // ---- Cluster 3: r-txn-1 & r-txn-1b Jet 4 MDB unique-fail rollback & plain skip --------------------------------

@@ -503,6 +503,37 @@ public sealed class EditFrame : IDisposable
         return EditOutcome.Ok;
     }
 
+    private static unsafe bool TryConvertClockDefaultToDecimal18Scale4(in NativeVariant sampled, uint lcid, out NativeDecimal value)
+    {
+        value = default;
+        NativeVariant src = sampled;
+        if (!OwnedVariant.TryChangeScalar(&src, CalcDb.Foundation.VarType.Decimal, lcid, out NativeVariant decVar, out _)
+            || !OwnedVariant.TryReadDecimal(decVar, out DecimalValue dv, out _))
+        {
+            return false;
+        }
+        decimal rounded = Math.Round(dv.ToDecimal(), 4, MidpointRounding.ToEven);
+        DecimalValue rdv = DecimalValue.FromDecimal(rounded);
+        UInt128 magnitude = ((UInt128)rdv.High32 << 64) | rdv.Low64;
+        byte scale = rdv.Scale;
+        const ulong Limit18 = 1_000_000_000_000_000_000UL;
+        while (scale < 4)
+        {
+            if (magnitude > (UInt128)(Limit18 - 1UL) / 10)
+            {
+                return false;
+            }
+            magnitude *= 10;
+            scale++;
+        }
+        if (magnitude >= Limit18)
+        {
+            return false;
+        }
+        value = new NativeDecimal(magnitude != 0 && rdv.Negative, magnitude, 4);
+        return true;
+    }
+
     /// <summary>
     /// AddNew (II-07 §§13–14): a New buffer whose AutoNumber holds a freshly issued ticket (CUR-EDIT: read at AddNew),
     /// whose defaults are sampled once and accepted (EXPR-STAGE: DefaultValue 2+3 reads VT_I4 5; Now() and Rnd() are
@@ -558,6 +589,20 @@ public sealed class EditFrame : IDisposable
                     && c.Column.NumericScale == 0)
                 {
                     defaults[i] = NativeValue.Of(new NativeDecimal(false, 0, 0));
+                    continue;
+                }
+                // evidence/r-q99-ready-gate/expr-clock-default-and-find-accdb (c68b9d07f5.a1 calls 391-399 Tm_Dec,
+                // 440-449 Dt_Dec, 480-489 Nw_Dec, 530-539 Ti_Dec): ACCDB DECIMAL(18, 4) host-clock defaults
+                // (=Timer(), =Date(), =Now(), =Time()) scale-round (half-to-even) to 4 fractional digits at AddNew.
+                if (converted.Error?.Number == MutationError.DecimalScaleTruncation
+                    && c.Column.TypeCode == NativeTypes.Numeric
+                    && c.Column.NumericPrecision == 18
+                    && c.Column.NumericScale == 4
+                    && MutationSemantics.ContainsHostClockFunctionCall(c.DefaultText)
+                    && (_table.Writer is not { } decClockWriter || decClockWriter.IsAccdb(_workspace.OverlayOf(decClockWriter.File)))
+                    && TryConvertClockDefaultToDecimal18Scale4(sampled, _table.Lcid, out NativeDecimal truncatedClockDec))
+                {
+                    defaults[i] = NativeValue.Of(truncatedClockDec);
                     continue;
                 }
                 return EditOutcome.NotModelled(MutationOpen.Default, $"the default of {c.QualifiedName} does not convert to the field ({converted.Error?.Number}, {converted.Open})");
@@ -639,7 +684,18 @@ public sealed class EditFrame : IDisposable
             }
             bool inCompanionBatch = t_activeCompanionBatch is { } activeAddBatch
                 && ReferenceEquals(activeAddBatch.Workspace, _workspace);
-            if (!inCompanionBatch && !deferNonEmptyAttachmentAutoNumber && counter.Increment == 1 && !s.HasCheckConstraints && !_workspace.InStatement && _workspace.Depth == 0 && _table.Writer is { } writer && _workspace.Publisher is not null && newTicket!.Value is >= int.MinValue and <= int.MaxValue)
+            // Under unit increment outside a SQL action statement:
+            // - at Depth == 0, DAO AddNew persists 0x14..0x17 eagerly so CancelUpdate leaves it on disk (r-q10-commit-counter-edits/addnew-cancel-once);
+            // - at Depth == 1 on non-exclusive ACCDB before the transaction has staged any participant pages for the file,
+            //   DAO AddNew also persists 0x14..0x17 eagerly so concurrent processes see the consumed AutoNumber immediately
+            //   (evidence/r-lock-3-4-txn/write-alloc-counter-rollback e2ab27fc67.a1 calls a:12-13, b:10-11 -> 4, b:25-26 -> 5, a:33-34 -> 6)
+            //   while keeping r-q27-autonumber-txn/rs-addnew-txn-rb-existing (+1) and rs-addnew-txn-rb-newpage (+2 via Close commit) exact.
+            bool eagerPersistInDepth1Accdb = _workspace.Depth == 1
+                && _table.Writer is { } depth1Writer
+                && depth1Writer.IsAccdb(_workspace.OverlayOf(depth1Writer.File))
+                && !_workspace.IsExclusiveSession(depth1Writer.File)
+                && !_workspace.HasParticipant(depth1Writer.File);
+            if (!inCompanionBatch && !deferNonEmptyAttachmentAutoNumber && counter.Increment == 1 && !s.HasCheckConstraints && !_workspace.InStatement && (_workspace.Depth == 0 || eagerPersistInDepth1Accdb) && _table.Writer is { } writer && _workspace.Publisher is not null && newTicket!.Value is >= int.MinValue and <= int.MaxValue)
             {
                 CompiledChange advance = writer.CompileAutoNumberAdvance(unchecked((uint)(int)newTicket.Value), _workspace.OverlayOf(writer.File));
                 if (advance.Change is not { } compiled)

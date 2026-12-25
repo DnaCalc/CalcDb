@@ -306,9 +306,15 @@ public sealed unsafe class Wave162Defect4UniqueIndexedLikeTests
         AssertCompileNotModelled("NOT (Code LIKE 'a*')", ascNonUnique);
         AssertCompileNotModelled("NOT (Code LIKE '*.JO')", ascNonUnique);
 
-        // NOT LIKE on non-unique ascending index stays refused
-        AssertCompileNotModelled("Code NOT LIKE 'NED*'", ascNonUnique);
-        AssertCompileNotModelled("Code NOT LIKE '*.JO'", ascNonUnique);
+        // NOT LIKE with literal patterns on a non-unique ascending index is admitted under GeneralLegacy Jet LIKE
+        // (evidence/r-q100-ready-gate/expr-agg-types-and-indexed-like-accdb c4f1f292cf.a1 calls 138, 174..198);
+        // unrecorded '**' and unsupported prefix characters stay refused.
+        Assert.NotNull(BoundExpression.Compile("Code NOT LIKE 'NED*'", new ExpressionSchema(ascNonUnique), QueryContext(), out ExpressionFailure? nonUniqueNotLikePrefixFail));
+        Assert.Null(nonUniqueNotLikePrefixFail);
+        Assert.NotNull(BoundExpression.Compile("Code NOT LIKE '*.JO'", new ExpressionSchema(ascNonUnique), QueryContext(), out ExpressionFailure? nonUniqueNotLikeSuffixFail));
+        Assert.Null(nonUniqueNotLikeSuffixFail);
+        AssertCompileNotModelled("Code NOT LIKE 'NED**'", ascNonUnique);
+        AssertCompileNotModelled("Code NOT LIKE 'a *'", ascNonUnique);
 
         // Non-literal patterns & consecutive '**' on unique index
         AssertCompileNotModelled("Code LIKE Other", ascUnique);

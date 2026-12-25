@@ -273,8 +273,13 @@ public sealed unsafe class Wave165MemoIndexOrderDistinctTests
             Assert.Equal("NotModelled.DistinctMemo", fail?.NotModelled);
         }
 
-        // 3. Derived-table with inner WHERE and duplicate full Memo values stays refused at open as NotModelled.DistinctMemo.
-        using (BoundSelect? dupWherePlan = BoundSelect.Prepare("SELECT DISTINCT M FROM (SELECT M FROM TEdge WHERE Id IN (1, 2)) AS sub", db, out SqlFailure? dupBind))
+        // 3. Derived-table with inner WHERE and <= 255-char duplicate Memo values preserves all rows in scan order
+        // (evidence/r-q100-ready-gate/sql-mixed-order-subquery-and-distinct-memo-accdb d1cd977115.a1 calls 189-192);
+        // duplicate > 255-char Memo values in this shape stay refused at open as NotModelled.DistinctMemo.
+        Assert.Equal<string?>((IEnumerable<string?>)["m2", "m2"], ReadNullableTexts(db, "SELECT DISTINCT M FROM (SELECT M FROM TEdge WHERE Id IN (1, 2)) AS sub"));
+        Assert.True(ActionExecutor.Execute($"INSERT INTO TEdge (Id, M) VALUES (4, '{new string('z', 260)}')", db, DbFailOnError).Succeeded);
+        Assert.True(ActionExecutor.Execute($"INSERT INTO TEdge (Id, M) VALUES (5, '{new string('z', 260)}')", db, DbFailOnError).Succeeded);
+        using (BoundSelect? dupWherePlan = BoundSelect.Prepare("SELECT DISTINCT M FROM (SELECT M FROM TEdge WHERE Id IN (4, 5)) AS sub", db, out SqlFailure? dupBind))
         {
             Assert.Null(dupBind);
             Assert.Null(SelectCursor.Open(dupWherePlan!, db, ResultKind.Snapshot, out SqlFailure? dupOpen));

@@ -430,6 +430,21 @@ public sealed unsafe class Wave117SqlSpillCrosstabGuidSafetyTests
             Assert.Equal(MoveOutcome.ReachedBoundary, dCur.MoveNext());
         }
 
+        // 1c. Base-table SELECT DISTINCT Binary and GUID are recorded in
+        // evidence/r-q100-ready-gate/sql-mixed-order-subquery-and-distinct-memo-accdb (d1cd977115.a1 calls 145, 154).
+        using (BoundSelect? distinctBinPlan = BoundSelect.Prepare("SELECT DISTINCT B FROM DTest", db, out SqlFailure? dbf))
+        {
+            Assert.Null(dbf);
+            Assert.NotNull(distinctBinPlan);
+            Assert.Equal(9, distinctBinPlan!.Columns[0].FieldType);
+        }
+        using (BoundSelect? distinctGuidPlan = BoundSelect.Prepare("SELECT DISTINCT G FROM DTest", db, out SqlFailure? dgf))
+        {
+            Assert.Null(dgf);
+            Assert.NotNull(distinctGuidPlan);
+            Assert.Equal(15, distinctGuidPlan!.Columns[0].FieldType);
+        }
+
         // 2. Unrecorded non-grouped derived-table (*), saved-view, and scalar-subquery Memo/Binary/OLE/GUID stay refused (never silently admitted).
         var viewDb = new SavedViewSqlDatabase(db, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
@@ -441,8 +456,6 @@ public sealed unsafe class Wave117SqlSpillCrosstabGuidSafetyTests
 
         (string Sql, string ExpectedRefusal)[] refused =
         [
-            ("SELECT DISTINCT B FROM DTest", "NotModelled.DistinctLongBinary"),
-            ("SELECT DISTINCT G FROM DTest", "NotModelled.DistinctGuid"),
             ("SELECT DISTINCT * FROM (SELECT M FROM DTest) AS S", "NotModelled.DistinctMemo"),
             ("SELECT DISTINCT * FROM (SELECT B FROM DTest) AS S", "NotModelled.DistinctLongBinary"),
             ("SELECT DISTINCT * FROM (SELECT O FROM DTest) AS S", "NotModelled.DistinctLongBinary"),

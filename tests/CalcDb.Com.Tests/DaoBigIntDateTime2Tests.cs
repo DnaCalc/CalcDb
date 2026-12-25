@@ -575,16 +575,18 @@ public sealed unsafe class DaoBigIntDateTime2Tests : IDisposable
             Assert.Null(Method(qUnprobed, "Close").Failure);
         }
 
-        // 5. Group 5 mixed SUM+MIN/MAX over BIGINT (r-q48-ado-batch-edits/bi-agg-g5-isolate-accdb):
-        // G=3 {0, 2^31} succeeds; G=4 {-1} and isolated G=5 {MaxValue} refuse NotModelled.BigIntMixedAggregateThreshold;
+        // 5. Group 5 mixed SUM+MIN/MAX over BIGINT (r-q48-ado-batch-edits/bi-agg-g5-isolate-accdb;
+        // r-q100-ready-gate/expr-agg-types-and-indexed-like-accdb calls 86-88):
+        // G=3 {0, 2^31} and G=4 {-1} both lie inside recorded passing range [-50, 3000000000] and succeed;
+        // isolated G=5 {MaxValue} refuses NotModelled.BigIntMixedAggregateThreshold;
         // G=1 {MaxValue first, MinValue second} still fails 6 regardless of scan order!
         SelectRecordsetObject qG3 = Recover<SelectRecordsetObject>(Method(db, "OpenRecordset", "SELECT SUM(B) AS s, MIN(B) AS mn FROM TB WHERE G = 3", DbOpenSnapshot));
         Assert.Equal(2147483648.0, DoubleOf(Get(Recover<SelectFieldObject>(Get(Recover<SelectFieldsObject>(Get(qG3, "Fields")), "Item", "s")), "Value")));
         Assert.Null(Method(qG3, "Close").Failure);
 
-        Failure? fNeg = Method(db, "OpenRecordset", "SELECT SUM(B) AS s, MIN(B) AS mn FROM TB WHERE G = 4", DbOpenSnapshot).Failure;
-        Assert.Equal(FailureKind.NotModelled, fNeg?.Kind);
-        Assert.Contains("NotModelled.BigIntMixedAggregateThreshold", fNeg!.Description);
+        SelectRecordsetObject qG4 = Recover<SelectRecordsetObject>(Method(db, "OpenRecordset", "SELECT SUM(B) AS s, MIN(B) AS mn FROM TB WHERE G = 4", DbOpenSnapshot));
+        Assert.Equal(-1.0, DoubleOf(Get(Recover<SelectFieldObject>(Get(Recover<SelectFieldsObject>(Get(qG4, "Fields")), "Item", "s")), "Value")));
+        Assert.Null(Method(qG4, "Close").Failure);
 
         Failure? fMaxOnly = Method(db, "OpenRecordset", "SELECT SUM(B) AS s, MIN(B) AS mn FROM TB WHERE G = 5", DbOpenSnapshot).Failure;
         Assert.Equal(FailureKind.NotModelled, fMaxOnly?.Kind);

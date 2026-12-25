@@ -2385,6 +2385,8 @@ public sealed class BoundSelect : IDisposable
 
         public bool AllowBangTableQualifier { get; set; }
 
+        public bool AllowDerivedDistinctBinaryGuid { get; set; }
+
         private HashSet<int>? _foreignParameterMarkerOffsets;
 
         public int ForeignParameterMarkerCount => _foreignParameterMarkerOffsets?.Count ?? 0;
@@ -2505,7 +2507,16 @@ public sealed class BoundSelect : IDisposable
             {
                 sources[sourceIndex].ReferencedColumns![colIndex] = true;
                 bool isBool = col!.FieldType == 1 || col.Program.Type == StaticType.Boolean;
-                return new SlotBinding(EncodeDerivedSlot(sourceIndex, colIndex), isBool ? VarType.Bool : DeclaredVarTypeOfFieldType(col.FieldType), isBool ? StaticType.Boolean : StaticType.Value, OperandOrigin.Derived, col.FieldType == 26, IsGuid: col.FieldType == 15);
+                bool isDerivedBaseColumn = col.Origin == ColumnOrigin.BaseColumn && col.SourceColumn?.Column.CalculatedResultType is null;
+                return new SlotBinding(
+                    EncodeDerivedSlot(sourceIndex, colIndex),
+                    isBool ? VarType.Bool : DeclaredVarTypeOfFieldType(col.FieldType),
+                    isBool ? StaticType.Boolean : StaticType.Value,
+                    OperandOrigin.Derived,
+                    col.FieldType == 26,
+                    IsGuid: col.FieldType == 15,
+                    AllowBareBinary: AllowDerivedDistinctBinaryGuid && isDerivedBaseColumn && col.FieldType == 9,
+                    AllowBareGuid: AllowDerivedDistinctBinaryGuid && isDerivedBaseColumn && col.FieldType == 15);
             }
             if (bindComplexProperty?.Invoke(node) is { } complexSlot)
             {
@@ -2827,13 +2838,15 @@ public sealed class BoundSelect : IDisposable
             if (slot < keys.Count)
             {
                 bool isGuid = IsGuidKey(slot);
-                return (keyTypes[slot].Declared, IsExtendedDateTimeKey(slot), isGuid, false, isGuid);
+                bool isBinary = IsBinaryKey(slot);
+                return (keyTypes[slot].Declared, IsExtendedDateTimeKey(slot), isGuid, isBinary, isGuid);
             }
             if (slot < OuterSlot0)
             {
                 AggregateSpec agg = aggregates[slot - keys.Count];
                 bool isGuidAgg = agg.FieldType == 15;
-                return (agg.Result, agg.FieldType == 26, isGuidAgg, false, isGuidAgg);
+                bool isBinaryAgg = agg.FieldType == 9;
+                return (agg.Result, agg.FieldType == 26, isGuidAgg, isBinaryAgg, isGuidAgg);
             }
             return input.SlotMetadata(slot);
         }
@@ -2889,6 +2902,10 @@ public sealed class BoundSelect : IDisposable
             keyFields[slot]?.Column.TypeCode == NativeTypes.ExtendedDateTime
             || keyStaticTypes[slot].FieldType == 26;
 
+        private bool IsBinaryKey(int slot) =>
+            keyFields[slot]?.Column.TypeCode == NativeTypes.Binary
+            || keyStaticTypes[slot].FieldType == 9;
+
         private bool IsGuidKey(int slot) =>
             keyFields[slot]?.Column.TypeCode == NativeTypes.Guid
             || keyStaticTypes[slot].FieldType == 15;
@@ -2896,6 +2913,7 @@ public sealed class BoundSelect : IDisposable
         private SlotBinding GroupKeySlot(int slot)
         {
             bool isGuid = IsGuidKey(slot);
+            bool isBinary = IsBinaryKey(slot);
             return new SlotBinding(
                 slot,
                 keyTypes[slot].Declared,
@@ -2903,7 +2921,31 @@ public sealed class BoundSelect : IDisposable
                 OperandOrigin.Field,
                 IsExtendedDateTime: IsExtendedDateTimeKey(slot),
                 IsGuid: isGuid,
+                AllowBareBinary: isBinary,
                 AllowBareGuid: isGuid);
+        }
+
+        public bool IsBareBinarySlot(SyntaxNode node)
+        {
+            for (int i = 0; i < keys.Count; i++)
+            {
+                if (SameExpression(node, keys[i]))
+                {
+                    return IsBinaryKey(i);
+                }
+            }
+            if (node is { Kind: SyntaxKind.Name, Text: { } keyName } && FindKeySlot(keyName) is int keySlot and >= 0)
+            {
+                return IsBinaryKey(keySlot);
+            }
+            for (int i = 0; i < aggregates.Count; i++)
+            {
+                if (ReferenceEquals(aggregates[i].Node, node))
+                {
+                    return aggregates[i].FieldType == 9;
+                }
+            }
+            return false;
         }
 
         public bool IsBareGuidSlot(SyntaxNode node)
@@ -2950,7 +2992,8 @@ public sealed class BoundSelect : IDisposable
                 if (ReferenceEquals(aggregates[i].Node, node))
                 {
                     bool isGuidAgg = aggregates[i].FieldType == 15;
-                    return new SlotBinding(keys.Count + i, aggregates[i].Result, StaticType.Value, OperandOrigin.Field, aggregates[i].FieldType == 26, IsGuid: isGuidAgg, AllowBareGuid: isGuidAgg);
+                    bool isBinaryAgg = aggregates[i].FieldType == 9;
+                    return new SlotBinding(keys.Count + i, aggregates[i].Result, StaticType.Value, OperandOrigin.Field, aggregates[i].FieldType == 26, IsGuid: isGuidAgg, AllowBareBinary: isBinaryAgg, AllowBareGuid: isGuidAgg);
                 }
             }
             if (node is { Kind: SyntaxKind.Name, Text: { } name } && input.TryDerivedColumn(name, out _, out _, out _, out _))
@@ -3527,14 +3570,8 @@ public sealed class BoundSelect : IDisposable
                         // r-sql-2-3/dr-long-values #17: SELECT DISTINCT AM.Bn FROM AM fails ACE 3114.
                         return SqlFailure.Ace(SqlPhase.Bind, 3114, $"Cannot include Memo, OLE, or Hyperlink Object when you select unique values ({c.Root?.Text ?? c.Name}).");
                     }
-                    if (g.Column.TypeCode == NativeTypes.Binary)
-                    {
-                        return Open("NotModelled.DistinctLongBinary", "DISTINCT over a Binary field (only OLE 3114 is recorded)");
-                    }
-                }
-                if (c.Program.BareField is { } guidField && guidField.Column.TypeCode == NativeTypes.Guid)
-                {
-                    return Open("NotModelled.DistinctGuid", "DISTINCT over a GUID field");
+                    // evidence/r-q100-ready-gate/sql-mixed-order-subquery-and-distinct-memo-accdb (d1cd977115.a1 calls 145-162):
+                    // SELECT DISTINCT over bare Binary (VARBINARY(32)) and GUID columns are admitted.
                 }
                 if (bound.Grouped)
                 {
@@ -3563,11 +3600,29 @@ public sealed class BoundSelect : IDisposable
                         }
                         return Open("NotModelled.DistinctMemo", "SELECT DISTINCT over a Memo column or expression from a derived table, view, or subquery");
                     }
-                    if (c.FieldType is 9 or 11 || c.SourceColumn?.Column.TypeCode is NativeTypes.Ole or NativeTypes.Binary)
+                    bool isRecordedDerivedDistinct = c.Origin == ColumnOrigin.DerivedColumn
+                        && bound.SourceList.Count == 1
+                        && bound.SourceList[0].Subquery is { } derivedDistSubq
+                        && bound.SourceList[0].SavedQueryName is null
+                        && !syntax.Items.Any(i => i.Star)
+                        && c.Program.BareSlot is int distDerivedSlot
+                        && distDerivedSlot >= DerivedSlot0
+                        && distDerivedSlot < ComplexSlot0
+                        && DecodeDerivedSlot(distDerivedSlot) is (0, int distInnerColIdx)
+                        && distInnerColIdx < derivedDistSubq.Columns.Count
+                        && derivedDistSubq.Columns[distInnerColIdx].Origin == ColumnOrigin.BaseColumn
+                        && derivedDistSubq.Columns[distInnerColIdx].SourceColumn?.Column.CalculatedResultType is null;
+                    bool isBareOrDerivedBinary = c.FieldType == 9
+                        && (c.Origin == ColumnOrigin.BaseColumn || isRecordedDerivedDistinct);
+                    if (!isBareOrDerivedBinary
+                        && (c.FieldType is 9 or 11 || c.SourceColumn?.Column.TypeCode is NativeTypes.Ole or NativeTypes.Binary))
                     {
                         return Open("NotModelled.DistinctLongBinary", "DISTINCT over an OLE or Binary column or expression");
                     }
-                    if (c.FieldType == 15 || c.SourceColumn?.Column.TypeCode == NativeTypes.Guid)
+                    bool isBareOrDerivedGuid = c.FieldType == 15
+                        && (c.Origin == ColumnOrigin.BaseColumn || isRecordedDerivedDistinct);
+                    if (!isBareOrDerivedGuid
+                        && (c.FieldType == 15 || c.SourceColumn?.Column.TypeCode == NativeTypes.Guid))
                     {
                         return Open("NotModelled.DistinctGuid", "DISTINCT over a GUID column or expression");
                     }
@@ -5271,8 +5326,15 @@ public sealed class BoundSelect : IDisposable
                     && item.Alias is null
                     && effectiveRoot is { Kind: SyntaxKind.Name, Text: { } bangCandidate }
                     && bangCandidate.Contains('!');
+                _scope.AllowDerivedDistinctBinaryGuid = syntax.Predicate == SelectPredicate.Distinct
+                    && syntax.GroupBy.Count == 0
+                    && bound.SourceList.Count == 1
+                    && bound.SourceList[0].Subquery is not null
+                    && bound.SourceList[0].SavedQueryName is null
+                    && effectiveRoot is { Kind: SyntaxKind.Name };
                 SqlFailure? programFailure = Program(effectiveRoot, item.Expression!, _scope, out BoundExpression? program, allowBareBinary: true, allowBareGuid: true, allowBareComplex: true);
                 _scope.AllowBangTableQualifier = false;
+                _scope.AllowDerivedDistinctBinaryGuid = false;
                 if (programFailure is not null)
                 {
                     return programFailure;
@@ -5483,7 +5545,7 @@ public sealed class BoundSelect : IDisposable
                         return Open("NotModelled.LongValueOrder", "ORDER BY over a Memo expression, OLE or Binary expression (r-sql-13b/memo-order-scope; R-SORT-3 Length510)");
                     }
                 }
-                bool coerceToText = IsMixedTextIIf(keyRoot);
+                bool coerceToText = IsMixedTextOrderConditional(keyRoot);
                 bool isGuid = key.BareField?.Column.TypeCode == NativeTypes.Guid || derivedFieldType == 15 || complexFieldType == 15;
                 bound.Order.Add(new OrderKey(key!, o.Descending, memoPrefix, coerceToText, isGuid, outputColumnIndex));
             }
@@ -5721,9 +5783,35 @@ public sealed class BoundSelect : IDisposable
             root is { Kind: SyntaxKind.Binary, Operation: ScalarOperation.Concatenate, Left: { Kind: SyntaxKind.Name }, Right: { Kind: SyntaxKind.Literal, Literal: LiteralKind.Text, Text: "" } };
 
         /// <summary>
-        /// <c>IIf(cond, a, b)</c> with one Text literal branch and one numeric literal branch has static Text type
-        /// (r-sql-13b/order-expression-forms #85: ORDER BY IIf(id = 1, 'a', 1), id; r-expr-1b/cond-iif-forms #51/#55).
+        /// <c>IIf</c>/<c>Switch</c> ORDER BY key that coerces mixed runtime values to text for General-collation sorting:
+        /// direct mixed Text+Number <c>IIf</c> (r-sql-13b/order-expression-forms #85), nested mixed-Text <c>IIf</c>
+        /// (evidence/r-q100-ready-gate/sql-mixed-order-subquery-and-distinct-memo-accdb d1cd977115.a1 calls 67-79 mo2/mo2d),
+        /// mixed-Text <c>Switch</c> (calls 80-88 mo3), and non-Text+Null <c>Switch</c> whose Field.Type is 9 (dbBinary) yet
+        /// ORDER BY sorts as General-collation text (calls 89-106 mo4/mo4b).
         /// </summary>
+        private bool IsMixedTextOrderConditional(SyntaxNode root)
+        {
+            if (IsMixedTextIIf(root))
+            {
+                return true;
+            }
+            if (root is not { Kind: SyntaxKind.Call, Text: { } fn })
+            {
+                return false;
+            }
+            if (fn.Equals("IIf", StringComparison.OrdinalIgnoreCase))
+            {
+                StaticTypeResult st = StaticTypeOf(root, null);
+                return st.FieldType == 10 && !st.InnerMatchesDao;
+            }
+            if (fn.Equals("Switch", StringComparison.OrdinalIgnoreCase))
+            {
+                StaticTypeResult st = StaticTypeOf(root, null);
+                return st.FieldType is 10 or 9 && !st.InnerMatchesDao;
+            }
+            return false;
+        }
+
         private static bool IsMixedTextIIf(SyntaxNode root)
         {
             if (root is not { Kind: SyntaxKind.Call, Text: { } fn, Items.Count: 3 }
@@ -6468,12 +6556,15 @@ public sealed class BoundSelect : IDisposable
             int step = kind == ConditionalKind.Switch ? 2 : 1;
             OperandKind? firstKind = null;
             OperandKind? secondKind = null;
+            List<OperandKind>? extraKinds = null;
+            bool hasNullValueArm = false;
             bool innerMatches = true;
             for (int i = 1; i < root.Items.Count; i += step)
             {
                 SyntaxNode arm = root.Items[i];
                 if (IsNullLiteral(arm))
                 {
+                    hasNullValueArm = true;
                     continue;
                 }
                 StaticTypeResult armType = OperandOf(arm, group);
@@ -6493,8 +6584,11 @@ public sealed class BoundSelect : IDisposable
                 }
                 else
                 {
-                    // No retained record decides >2 distinct non-Null arm kinds in Switch/Choose; refuse rather than fold left-to-right.
-                    return StaticTypeResult.Unknown;
+                    extraKinds ??= [];
+                    if (!extraKinds.Contains(k))
+                    {
+                        extraKinds.Add(k);
+                    }
                 }
             }
             if (firstKind is null)
@@ -6504,6 +6598,46 @@ public sealed class BoundSelect : IDisposable
                 return kind is ConditionalKind.Switch or ConditionalKind.Choose
                     ? new(OperandKind.Unknown, 0, true)
                     : StaticTypeResult.Unknown;
+            }
+            if (kind == ConditionalKind.Switch && hasNullValueArm)
+            {
+                // evidence/r-q100-ready-gate/sql-mixed-order-subquery-and-distinct-memo-accdb (d1cd977115.a1 calls 80-106):
+                // Switch with a Null value arm alongside mixed Text + Long/Date arms (mo3) projects Field.Type = 10
+                // (dbText, coerced to VT_BSTR); Switch with a Null value arm alongside non-Text arms in
+                // {Long, Date, DecimalLiteral, BooleanLiteral} (mo4, mo4b) projects Field.Type = 9 (dbBinary, raw VARIANT payload bytes).
+                bool hasText = firstKind == OperandKind.Text
+                    || secondKind == OperandKind.Text
+                    || (extraKinds is not null && extraKinds.Contains(OperandKind.Text));
+                if (hasText)
+                {
+                    if (secondKind is null && extraKinds is null)
+                    {
+                        return new(OperandKind.Text, 10, true);
+                    }
+                    static bool IsSwitchNullTextCompatible(OperandKind ok) =>
+                        ok is OperandKind.Text or OperandKind.Long or OperandKind.Date;
+                    if (IsSwitchNullTextCompatible(firstKind.Value)
+                        && (secondKind is null || IsSwitchNullTextCompatible(secondKind.Value))
+                        && (extraKinds is null || extraKinds.All(IsSwitchNullTextCompatible)))
+                    {
+                        return new(OperandKind.Text, 10, false);
+                    }
+                    return StaticTypeResult.Unknown;
+                }
+                static bool IsSwitchNullBinaryCompatible(OperandKind ok) =>
+                    ok is OperandKind.Long or OperandKind.Date or OperandKind.DecimalLiteral or OperandKind.BooleanLiteral;
+                if (IsSwitchNullBinaryCompatible(firstKind.Value)
+                    && (secondKind is null || IsSwitchNullBinaryCompatible(secondKind.Value))
+                    && (extraKinds is null || extraKinds.All(IsSwitchNullBinaryCompatible)))
+                {
+                    return new(OperandKind.Unknown, 9, false);
+                }
+                return StaticTypeResult.Unknown;
+            }
+            if (extraKinds is not null)
+            {
+                // No retained record decides >2 distinct non-Null arm kinds outside Null-bearing Switch above.
+                return StaticTypeResult.Unknown;
             }
             if (secondKind is { } second)
             {
@@ -7276,8 +7410,10 @@ public sealed class BoundSelect : IDisposable
                     // r-sql-13b/group-aggregate-placement call 105: SELECT g, Sum(v) AS s FROM GA GROUP BY g, Sum(v) -> 3098.
                     return SqlFailure.Ace(SqlPhase.Bind, 3098, $"Cannot have aggregate function in GROUP BY clause ({CompactExpressionQuote(k.Text(syntax.Source).Trim())}).");
                 }
+                bool allowBareBinaryKey = Field(k.Syntax.Root!) is { TypeCode: NativeTypes.Binary };
+                bool allowBareGuidKey = Field(k.Syntax.Root!) is { TypeCode: NativeTypes.Guid };
                 _scope.TreatAliasesAsParameters = true;
-                SqlFailure? kf = Program(k, _scope, out BoundExpression? key);
+                SqlFailure? kf = Program(k, _scope, out BoundExpression? key, allowBareBinary: allowBareBinaryKey, allowBareGuid: allowBareGuidKey);
                 _scope.TreatAliasesAsParameters = false;
                 if (kf is not null)
                 {
@@ -7285,11 +7421,13 @@ public sealed class BoundSelect : IDisposable
                 }
                 if (key!.BareField is { } field)
                 {
-                    if (EffectiveType(field.Column) is NativeTypes.Ole or NativeTypes.Binary)
+                    if (EffectiveType(field.Column) == NativeTypes.Ole)
                     {
                         key.Dispose();
-                        return Open("NotModelled.GroupByLongValue", "GROUP BY an OLE or Binary field");
+                        return Open("NotModelled.GroupByLongValue", "GROUP BY an OLE field");
                     }
+                    // evidence/r-q100-ready-gate/sql-mixed-order-subquery-and-distinct-memo-accdb (d1cd977115.a1 calls 172-175):
+                    // GROUP BY bare Binary (VARBINARY(32)) compares stored bytes unsigned lexicographically.
                     bound.Keys.Add(key);
                     bound.KeyMemoPrefix.Add(EffectiveType(field.Column) == NativeTypes.Memo);
                     bound.KeyReferenced.Add(false);
@@ -7310,6 +7448,7 @@ public sealed class BoundSelect : IDisposable
                         && fn.Equals("DatePart", StringComparison.OrdinalIgnoreCase)
                         && st.FieldType == 4;
                     bool knownProjected = st.FieldType is int ft and (3 or 4 or 10) && (st.InnerMatchesDao || isDatePart) && !key.UsesSlots;
+                    bool derivedMemoPrefix = false;
                     if (!knownProjected
                         && key.BareSlot is int derivedSlot
                         && derivedSlot >= DerivedSlot0
@@ -7332,9 +7471,20 @@ public sealed class BoundSelect : IDisposable
                             st = new StaticTypeResult(OperandKind.Long, 4, true);
                             knownProjected = true;
                         }
+                        // evidence/r-q100-ready-gate/sql-mixed-order-subquery-and-distinct-memo-accdb (d1cd977115.a1 calls 201-204):
+                        // grouping by and projecting a plain stored Memo base column from a derived subquery truncates at 255 chars (Type 12, Size 0).
+                        else if (inner.TypeRule == ColumnTypeRule.Bound
+                            && inner.FieldType == 12
+                            && inner.Origin == ColumnOrigin.BaseColumn
+                            && inner.SourceColumn?.Column.CalculatedResultType is null)
+                        {
+                            st = new StaticTypeResult(OperandKind.Memo, 12, true);
+                            knownProjected = true;
+                            derivedMemoPrefix = true;
+                        }
                     }
                     bound.Keys.Add(key);
-                    bound.KeyMemoPrefix.Add(false);
+                    bound.KeyMemoPrefix.Add(derivedMemoPrefix);
                     bound.KeyReferenced.Add(false);
                     keys.Add(k.Syntax.Root!);
                     keyTypes.Add((knownProjected ? (st.FieldType switch { 3 => VarType.I2, 4 => VarType.I4, 7 => VarType.R8, _ => VarType.Bstr }) : VarType.Empty, StaticType.Value));
@@ -7398,11 +7548,17 @@ public sealed class BoundSelect : IDisposable
                         && bound.SourceList[mSrc].Subquery is { } keySubq)
                     {
                         // r-sql-13b/pivot-clause-forms #155, r-sql-13b/memo-distinct-scope #15,
-                        // r-fix-expr-sql/eq-decimal-bigint-groups #76..#130:
+                        // r-fix-expr-sql/eq-decimal-bigint-groups #76..#130,
+                        // evidence/r-q100-ready-gate/sql-mixed-order-subquery-and-distinct-memo-accdb (d1cd977115.a1 calls 201-204):
                         // a GROUP BY key drawn directly from a derived table inherits its derived column's type and size
-                        // for recorded scalar types only (Memo/OLE/Binary/unprobed types stay refused).
+                        // for recorded scalar types and base-column Memo (OLE/Binary/unprobed types stay refused).
                         ResultColumn innerCol = keySubq.Columns[mCol];
-                        if (innerCol.TypeRule != ColumnTypeRule.Bound || innerCol.FieldType is not (3 or 4 or 5 or 7 or 10 or 20))
+                        bool isRecordedDerivedGroupKey = innerCol.TypeRule == ColumnTypeRule.Bound
+                            && (innerCol.FieldType is (3 or 4 or 5 or 7 or 10 or 20)
+                                || (innerCol.FieldType == 12
+                                    && innerCol.Origin == ColumnOrigin.BaseColumn
+                                    && innerCol.SourceColumn?.Column.CalculatedResultType is null));
+                        if (!isRecordedDerivedGroupKey)
                         {
                             return Open("NotModelled.GroupByExpression", $"a projected derived-table GROUP BY key of type {innerCol.FieldType?.ToString() ?? "unrecorded"}");
                         }
@@ -7566,11 +7722,12 @@ public sealed class BoundSelect : IDisposable
                     orderExpr = o.Expression;
                 }
                 SyntaxNode orderRoot = orderExpr.Syntax.Root!;
+                bool isBinaryOrder = output.IsBareBinarySlot(orderRoot);
                 bool isGuidOrder = output.IsBareGuidSlot(orderRoot);
                 output.Item = orderExpr.Text(syntax.Source);
                 _scope.TreatAliasesAsParameters = true;
                 bool[] savedKeyRefs = [.. bound.KeyReferenced];
-                SqlFailure? of = Program(orderExpr, output, out BoundExpression? key, allowBareGuid: isGuidOrder);
+                SqlFailure? of = Program(orderExpr, output, out BoundExpression? key, allowBareBinary: isBinaryOrder, allowBareGuid: isGuidOrder);
                 _scope.TreatAliasesAsParameters = false;
                 if (of is not null)
                 {
@@ -7640,7 +7797,7 @@ public sealed class BoundSelect : IDisposable
                 output.Item = item.Alias is { } itemAlias && item.Expression!.Syntax.Root is { Kind: SyntaxKind.Name }
                     ? itemAlias
                     : item.Expression!.Text(syntax.Source);
-                if (Program(item.Expression, output, out BoundExpression? program, allowBareGuid: true) is { } f)
+                if (Program(item.Expression, output, out BoundExpression? program, allowBareBinary: true, allowBareGuid: true) is { } f)
                 {
                     return f;
                 }
@@ -7996,6 +8153,7 @@ public sealed class BoundSelect : IDisposable
             6 => 4,
             7 => 8,
             8 => 8,
+            9 => 0,
             10 => 0,
             12 => 0,
             15 => 16,
@@ -8032,7 +8190,8 @@ public sealed class BoundSelect : IDisposable
                 // r-sql-13b/agg-expression-composition calls 115, 125: Sum(Sum(v)) and Max(Count(*)) fail 3095.
                 return SqlFailure.Ace(SqlPhase.Bind, 3095, $"Cannot have aggregate function in expression ({CallText(node, fragment)}).");
             }
-            if (Program(node.Items[0], fragment, _scope, out BoundExpression? argument, allowBareGuid: node.Items[0].Kind == SyntaxKind.Name) is { } f)
+            bool allowBareBinaryArg = kind != AggregateKind.Count && Field(node.Items[0]) is { TypeCode: NativeTypes.Binary };
+            if (Program(node.Items[0], fragment, _scope, out BoundExpression? argument, allowBareBinary: allowBareBinaryArg, allowBareGuid: node.Items[0].Kind == SyntaxKind.Name) is { } f)
             {
                 return f;
             }
@@ -8052,10 +8211,13 @@ public sealed class BoundSelect : IDisposable
                 return null;
             }
             byte t = field.Column.CalculatedResultType ?? field.Column.TypeCode;
-            if (t is NativeTypes.Memo or NativeTypes.Ole && kind is AggregateKind.Sum or AggregateKind.Avg or AggregateKind.Min or AggregateKind.Max)
+            if ((t is NativeTypes.Memo or NativeTypes.Ole && kind is AggregateKind.Sum or AggregateKind.Avg or AggregateKind.Min or AggregateKind.Max)
+                || (t == NativeTypes.Memo && kind is AggregateKind.StDev or AggregateKind.Var))
             {
                 argument.Dispose();
-                // qualified.md SQL-AGG: Min/Max/Sum(Memo) fail 3115 (r-sql-13b/agg-yesno-memo-guid).
+                // qualified.md SQL-AGG: Min/Max/Sum(Memo) fail 3115 (r-sql-13b/agg-yesno-memo-guid);
+                // evidence/r-q100-ready-gate/expr-agg-types-and-indexed-like-accdb (c4f1f292cf.a1 calls 108-113):
+                // Sum/Avg/Min/Max/StDev/Var(Memo) fail 3115.
                 return SqlFailure.Ace(SqlPhase.Bind, 3115, $"Cannot have Memo, OLE, or Hyperlink Object fields in aggregate argument ({node.Items[0].Text}).");
             }
             if (t == NativeTypes.ExtendedDateTime && kind is AggregateKind.Sum or AggregateKind.Avg)
@@ -8064,10 +8226,18 @@ public sealed class BoundSelect : IDisposable
                 // evidence/r-q49-dt2-draftprops/dt2-select-aggregates-dao-ado-accdb: SUM(D) and AVG(D) fail 3464.
                 return SqlFailure.Ace(SqlPhase.Bind, 3464, SqlMessages.DataTypeMismatch);
             }
-            if (t == NativeTypes.Guid && kind == AggregateKind.Sum)
+            if (t == NativeTypes.Binary && kind is AggregateKind.Sum or AggregateKind.Avg or AggregateKind.StDev or AggregateKind.Var)
             {
                 argument.Dispose();
-                // r-sql-13b/agg-yesno-memo-guid #85: Sum(gd) fails ACE 3600 ("Aggregation expressions cannot use GUIDs.").
+                // evidence/r-q100-ready-gate/expr-agg-types-and-indexed-like-accdb (c4f1f292cf.a1 calls 130-133):
+                // Sum/Avg/StDev/Var(VARBINARY(32)) fail 3464.
+                return SqlFailure.Ace(SqlPhase.Bind, 3464, SqlMessages.DataTypeMismatch);
+            }
+            if (t == NativeTypes.Guid && kind is AggregateKind.Sum or AggregateKind.Avg or AggregateKind.StDev or AggregateKind.Var)
+            {
+                argument.Dispose();
+                // r-sql-13b/agg-yesno-memo-guid #85 & evidence/r-q100-ready-gate/expr-agg-types-and-indexed-like-accdb (c4f1f292cf.a1 calls 120-123):
+                // Sum/Avg/StDev/Var(GUID) fail ACE 3600 ("Aggregation expressions cannot use GUIDs.").
                 return SqlFailure.Ace(SqlPhase.Bind, 3600, "Aggregation expressions cannot use GUIDs.");
             }
             if (t == NativeTypes.Numeric && field.Column.CalculatedResultType is null && field.Column.NumericPrecision <= 28
@@ -8082,6 +8252,7 @@ public sealed class BoundSelect : IDisposable
             (VarType result, int type)? rule = kind switch
             {
                 AggregateKind.Sum or AggregateKind.Avg when t is NativeTypes.Boolean or NativeTypes.Byte or NativeTypes.Integer or NativeTypes.Long or NativeTypes.BigInt or NativeTypes.Single or NativeTypes.DateTime or NativeTypes.Double => (VarType.R8, 7),
+                AggregateKind.Sum or AggregateKind.Avg when t == NativeTypes.Text && field.Column.CalculatedResultType is null => (VarType.R8, 7),
                 // qualified.md R-SQL-1 SQL-AGG, SQL-AGG-NUMERIC, R-PAR-1 PAR-FOLD:
                 // Var, VarP, StDev and StDevP return Double (Field.Type 7, Size 8) across Byte, Integer, Long, Single,
                 // Currency, Double, DateTime, Yes/No, Text (parsed as Double, 3464 on non-numeric), and Decimal (p <= 28, scale <= 4 or 20)
@@ -8091,6 +8262,9 @@ public sealed class BoundSelect : IDisposable
                 AggregateKind.Var or AggregateKind.VarP or AggregateKind.StDev or AggregateKind.StDevP
                     when t is NativeTypes.Boolean or NativeTypes.Byte or NativeTypes.Integer or NativeTypes.Long
                         or NativeTypes.Single or NativeTypes.Currency or NativeTypes.Double or NativeTypes.DateTime or NativeTypes.Text => (VarType.R8, 7),
+                // evidence/r-q100-ready-gate/expr-agg-types-and-indexed-like-accdb (c4f1f292cf.a1 calls 86-88):
+                // StDev(BigInt) and Var(BigInt) return Double (Field.Type 7, Size 8); StDevP/VarP(BigInt) stay refused.
+                AggregateKind.Var or AggregateKind.StDev when t == NativeTypes.BigInt => (VarType.R8, 7),
                 AggregateKind.Var or AggregateKind.VarP or AggregateKind.StDev or AggregateKind.StDevP
                     when t == NativeTypes.Numeric && field.Column.CalculatedResultType is null && field.Column.NumericPrecision <= 28 => (VarType.R8, 7),
                 AggregateKind.Sum when t is NativeTypes.Currency => (VarType.Currency, 5),
@@ -8113,12 +8287,18 @@ public sealed class BoundSelect : IDisposable
                 AggregateKind.Sum or AggregateKind.Min or AggregateKind.Max
                     when t == NativeTypes.Numeric && field.Column.CalculatedResultType is null && field.Column.NumericPrecision == 38 && field.Column.NumericScale == 0 => (VarType.Decimal, 20),
                 AggregateKind.Min or AggregateKind.Max when t is NativeTypes.Byte => (VarType.I4, 4),
-                AggregateKind.Min or AggregateKind.Max when t is NativeTypes.BigInt => (VarType.I8, 16),
+                // evidence/r-q100-ready-gate/expr-agg-types-and-indexed-like-accdb (c4f1f292cf.a1 calls 86-88):
+                // Min, Max, First, Last over BigInt return BigInt (Type 16, Size 8).
+                AggregateKind.Min or AggregateKind.Max or AggregateKind.First or AggregateKind.Last when t is NativeTypes.BigInt => (VarType.I8, 16),
                 AggregateKind.Min or AggregateKind.Max when t is NativeTypes.ExtendedDateTime => (VarType.Array | VarType.UI1, 26),
                 AggregateKind.Min or AggregateKind.Max or AggregateKind.First or AggregateKind.Last when t is NativeTypes.Boolean => (VarType.I2, 3),
                 AggregateKind.First or AggregateKind.Last when t is NativeTypes.Memo => (VarType.Bstr, 12),
-                // r-sql-13b/agg-yesno-memo-guid #75..#79: Min, Max, First over GUID return Type 15, Size 16 ("{guid {...}}").
-                AggregateKind.Min or AggregateKind.Max or AggregateKind.First when t is NativeTypes.Guid => (VarType.Bstr, 15),
+                // r-sql-13b/agg-yesno-memo-guid #75..#79 & evidence/r-q100-ready-gate/expr-agg-types-and-indexed-like-accdb (c4f1f292cf.a1 calls 114-116):
+                // Min, Max, First, Last over GUID return Type 15, Size 16 ("{guid {...}}").
+                AggregateKind.Min or AggregateKind.Max or AggregateKind.First or AggregateKind.Last when t is NativeTypes.Guid => (VarType.Bstr, 15),
+                // evidence/r-q100-ready-gate/expr-agg-types-and-indexed-like-accdb (c4f1f292cf.a1 calls 124-126):
+                // Min, Max, First, Last over Binary (VARBINARY(32)) return Type 9, Size 0 (VT_ARRAY|VT_UI1).
+                AggregateKind.Min or AggregateKind.Max or AggregateKind.First or AggregateKind.Last when t is NativeTypes.Binary => (VarType.Array | VarType.UI1, 9),
                 AggregateKind.Min or AggregateKind.Max or AggregateKind.First or AggregateKind.Last when t is NativeTypes.Integer or NativeTypes.Long or NativeTypes.Currency
                     or NativeTypes.Single or NativeTypes.Double or NativeTypes.DateTime or NativeTypes.Text => (Declared(field.Column), t),
                 _ => null,
