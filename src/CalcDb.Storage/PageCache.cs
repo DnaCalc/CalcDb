@@ -479,6 +479,16 @@ public sealed partial class PageCache
     public ExternalInvalidationReceipt RefreshFromFile(IReadOnlyCollection<ulong>? pages = null) =>
         InvalidatePagesCore(pages, protectedCertificate: null, trackExternalState: false);
 
+    /// <summary>True when the current committed image of <paramref name="pageNumber"/> is resident in a cache frame.</summary>
+    public bool IsPageResident(ulong pageNumber)
+    {
+        lock (_latch)
+        {
+            ImageId current = _pages.TryGetValue(pageNumber, out PageEntry? entry) ? entry.Current : DefaultImage(pageNumber);
+            return _directory.TryGetValue(current, out ImageRecord? record) && record.Ready.HasValue;
+        }
+    }
+
     /// <summary>
     /// Close ordinary admission (new views, publications, ordinary pins) while keeping reserved cleanup I/O and the
     /// owning resolution attempt alive until teardown completes (II-09 §31, T-LOCK-56).

@@ -1405,6 +1405,12 @@ internal sealed unsafe class WorkspaceObject : DaoObject
     private Dictionary<ExplicitFrame, List<(ComDatabaseSession Session, ulong Page)>>? _txnExternalPageLocksByFrame;
     private HashSet<(ComDatabaseSession Session, ulong Page)>? _txnLockedPages;
     private Dictionary<ExplicitFrame, List<(ComDatabaseSession Session, ulong Page)>>? _txnLockedPagesByFrame;
+    private HashSet<(ComDatabaseSession Session, ulong TableDefPage)>? _txnDmlTableHolds;
+    private Dictionary<ExplicitFrame, List<(ComDatabaseSession Session, ulong TableDefPage)>>? _txnDmlTableHoldsByFrame;
+    private HashSet<(ComDatabaseSession Session, ulong TableDefPage)>? _txnDdlTableLocks;
+    private Dictionary<ExplicitFrame, List<(ComDatabaseSession Session, ulong TableDefPage)>>? _txnDdlTableLocksByFrame;
+    private Dictionary<ExplicitFrame, List<(ComDatabaseSession Session, ulong TableDefPage)>>? _txnExternalTableOpenLocksByFrame;
+    private Dictionary<ExplicitFrame, List<(ComDatabaseSession Session, ulong TableDefPage)>>? _txnExternalTableExclusiveLocksByFrame;
 
     internal bool TryReserveTxnEditLocks(int count)
     {
@@ -1519,6 +1525,100 @@ internal sealed unsafe class WorkspaceObject : DaoObject
         list.Add((session, page));
     }
 
+    /// <summary>
+    /// Whether this Workspace currently holds an uncommitted DML-first table hold on <paramref name="tableDefPage"/>
+    /// (<c>evidence/r-lock-3-4-txn/write-ddl-vs-open-transaction</c> <c>bc9e5dc345.a1</c> calls 13, 18:
+    /// same-transaction DDL after DML on a pre-existing table fails DAO <c>3211</c>).
+    /// </summary>
+    internal bool HasTxnDmlTableHold(ComDatabaseSession session, ulong tableDefPage) =>
+        Transactions.Depth > 0
+        && tableDefPage != 0
+        && _txnDmlTableHolds is { Count: > 0 } holds
+        && holds.Contains((session, tableDefPage));
+
+    internal bool HasTxnDdlTableLock(ComDatabaseSession session, ulong tableDefPage) =>
+        Transactions.Depth > 0
+        && tableDefPage != 0
+        && _txnDdlTableLocks is { Count: > 0 } locks
+        && locks.Contains((session, tableDefPage));
+
+    /// <summary>
+    /// Record an uncommitted DML hold on <paramref name="tableDefPage"/> inside the active transaction, acquiring an
+    /// external OS table-open lock so concurrent processes' DDL fails DAO <c>3262</c> while <c>SELECT</c> stays admitted
+    /// (<c>evidence/r-lock-3-4-txn/write-ddl-vs-open-transaction</c> <c>bc9e5dc345.a1</c> calls 13, 18, b:6, b:11, b:16).
+    /// Skipped when DDL already ran first on <paramref name="tableDefPage"/> in this transaction
+    /// (<c>evidence/r-fix-cat-txn/write-ddl-vs-open-transaction-ddl-first</c> <c>b883d321ff.a1</c>).
+    /// </summary>
+    internal void TrackTxnDmlTableHold(ComDatabaseSession session, ulong tableDefPage)
+    {
+        if (Transactions.Depth == 0 || tableDefPage == 0 || HasTxnDdlTableLock(session, tableDefPage))
+        {
+            return;
+        }
+        _txnDmlTableHolds ??= [];
+        if (!_txnDmlTableHolds.Add((session, tableDefPage)))
+        {
+            return;
+        }
+        ExplicitFrame frame = Transactions.Frames[^1];
+        _txnDmlTableHoldsByFrame ??= [];
+        if (!_txnDmlTableHoldsByFrame.TryGetValue(frame, out List<(ComDatabaseSession Session, ulong TableDefPage)>? holds))
+        {
+            _txnDmlTableHoldsByFrame[frame] = holds = [];
+        }
+        holds.Add((session, tableDefPage));
+
+        if (session.HasExternalLockFile && session.AcquireExternalTableOpenLock(tableDefPage))
+        {
+            _txnExternalTableOpenLocksByFrame ??= [];
+            if (!_txnExternalTableOpenLocksByFrame.TryGetValue(frame, out List<(ComDatabaseSession Session, ulong TableDefPage)>? ext))
+            {
+                _txnExternalTableOpenLocksByFrame[frame] = ext = [];
+            }
+            ext.Add((session, tableDefPage));
+        }
+    }
+
+    /// <summary>
+    /// Record a DDL-first exclusive table lock on <paramref name="tableDefPage"/> inside the active transaction
+    /// (transferring any acquired external OS exclusive lock until transaction resolution).
+    /// </summary>
+    internal void TrackTxnDdlTableLock(ComDatabaseSession session, ulong tableDefPage, bool holdsExternalExclusiveLock)
+    {
+        if (tableDefPage == 0)
+        {
+            return;
+        }
+        if (Transactions.Depth == 0)
+        {
+            if (holdsExternalExclusiveLock)
+            {
+                session.ReleaseExternalTableExclusiveLock(tableDefPage);
+            }
+            return;
+        }
+        ExplicitFrame frame = Transactions.Frames[^1];
+        _txnDdlTableLocks ??= [];
+        if (_txnDdlTableLocks.Add((session, tableDefPage)))
+        {
+            _txnDdlTableLocksByFrame ??= [];
+            if (!_txnDdlTableLocksByFrame.TryGetValue(frame, out List<(ComDatabaseSession Session, ulong TableDefPage)>? ddlList))
+            {
+                _txnDdlTableLocksByFrame[frame] = ddlList = [];
+            }
+            ddlList.Add((session, tableDefPage));
+        }
+        if (holdsExternalExclusiveLock)
+        {
+            _txnExternalTableExclusiveLocksByFrame ??= [];
+            if (!_txnExternalTableExclusiveLocksByFrame.TryGetValue(frame, out List<(ComDatabaseSession Session, ulong TableDefPage)>? ext))
+            {
+                _txnExternalTableExclusiveLocksByFrame[frame] = ext = [];
+            }
+            ext.Add((session, tableDefPage));
+        }
+    }
+
     private void CommitInnerTxnLockFrame(ExplicitFrame inner)
     {
         ExplicitFrame? parent = Transactions.Depth > 0 ? Transactions.Frames[^1] : null;
@@ -1531,26 +1631,28 @@ internal sealed unsafe class WorkspaceObject : DaoObject
         {
             _txnEditLocksByFrame[parent] = _txnEditLocksByFrame.GetValueOrDefault(parent) + innerCount;
         }
-        if (_txnLockedPagesByFrame is not null && _txnLockedPagesByFrame.Remove(inner, out List<(ComDatabaseSession Session, ulong Page)>? innerPages) && innerPages.Count > 0)
+        MergeInnerFrameEntries(_txnLockedPagesByFrame, inner, parent);
+        MergeInnerFrameEntries(_txnExternalPageLocksByFrame, inner, parent);
+        MergeInnerFrameEntries(_txnDmlTableHoldsByFrame, inner, parent);
+        MergeInnerFrameEntries(_txnDdlTableLocksByFrame, inner, parent);
+        MergeInnerFrameEntries(_txnExternalTableOpenLocksByFrame, inner, parent);
+        MergeInnerFrameEntries(_txnExternalTableExclusiveLocksByFrame, inner, parent);
+    }
+
+    private static void MergeInnerFrameEntries(
+        Dictionary<ExplicitFrame, List<(ComDatabaseSession Session, ulong Page)>>? map,
+        ExplicitFrame inner,
+        ExplicitFrame parent)
+    {
+        if (map is not null && map.Remove(inner, out List<(ComDatabaseSession Session, ulong Page)>? innerItems) && innerItems.Count > 0)
         {
-            if (!_txnLockedPagesByFrame.TryGetValue(parent, out List<(ComDatabaseSession Session, ulong Page)>? parentPages))
+            if (!map.TryGetValue(parent, out List<(ComDatabaseSession Session, ulong Page)>? parentItems))
             {
-                _txnLockedPagesByFrame[parent] = innerPages;
+                map[parent] = innerItems;
             }
             else
             {
-                parentPages.AddRange(innerPages);
-            }
-        }
-        if (_txnExternalPageLocksByFrame is not null && _txnExternalPageLocksByFrame.Remove(inner, out List<(ComDatabaseSession Session, ulong Page)>? innerExt) && innerExt.Count > 0)
-        {
-            if (!_txnExternalPageLocksByFrame.TryGetValue(parent, out List<(ComDatabaseSession Session, ulong Page)>? parentExt))
-            {
-                _txnExternalPageLocksByFrame[parent] = innerExt;
-            }
-            else
-            {
-                parentExt.AddRange(innerExt);
+                parentItems.AddRange(innerItems);
             }
         }
     }
@@ -1578,6 +1680,40 @@ internal sealed unsafe class WorkspaceObject : DaoObject
                 innerExt[i].Session.ReleaseExternalPageLock(innerExt[i].Page);
             }
         }
+        if (_txnDmlTableHoldsByFrame is not null && _txnDmlTableHoldsByFrame.Remove(inner, out List<(ComDatabaseSession Session, ulong TableDefPage)>? innerDmlHolds))
+        {
+            if (_txnDmlTableHolds is not null)
+            {
+                foreach ((ComDatabaseSession Session, ulong TableDefPage) item in innerDmlHolds)
+                {
+                    _txnDmlTableHolds.Remove(item);
+                }
+            }
+        }
+        if (_txnDdlTableLocksByFrame is not null && _txnDdlTableLocksByFrame.Remove(inner, out List<(ComDatabaseSession Session, ulong TableDefPage)>? innerDdlLocks))
+        {
+            if (_txnDdlTableLocks is not null)
+            {
+                foreach ((ComDatabaseSession Session, ulong TableDefPage) item in innerDdlLocks)
+                {
+                    _txnDdlTableLocks.Remove(item);
+                }
+            }
+        }
+        if (_txnExternalTableOpenLocksByFrame is not null && _txnExternalTableOpenLocksByFrame.Remove(inner, out List<(ComDatabaseSession Session, ulong TableDefPage)>? innerTableOpens))
+        {
+            for (int i = innerTableOpens.Count - 1; i >= 0; i--)
+            {
+                innerTableOpens[i].Session.ReleaseExternalTableOpenLock(innerTableOpens[i].TableDefPage);
+            }
+        }
+        if (_txnExternalTableExclusiveLocksByFrame is not null && _txnExternalTableExclusiveLocksByFrame.Remove(inner, out List<(ComDatabaseSession Session, ulong TableDefPage)>? innerTableExcl))
+        {
+            for (int i = innerTableExcl.Count - 1; i >= 0; i--)
+            {
+                innerTableExcl[i].Session.ReleaseExternalTableExclusiveLock(innerTableExcl[i].TableDefPage);
+            }
+        }
     }
 
     internal void ResetTxnLockState()
@@ -1586,6 +1722,10 @@ internal sealed unsafe class WorkspaceObject : DaoObject
         _txnEditLocksByFrame?.Clear();
         _txnLockedPages?.Clear();
         _txnLockedPagesByFrame?.Clear();
+        _txnDmlTableHolds?.Clear();
+        _txnDmlTableHoldsByFrame?.Clear();
+        _txnDdlTableLocks?.Clear();
+        _txnDdlTableLocksByFrame?.Clear();
         if (_txnExternalPageLocksByFrame is { Count: > 0 } byFrame)
         {
             foreach (List<(ComDatabaseSession Session, ulong Page)> held in byFrame.Values)
@@ -1596,6 +1736,28 @@ internal sealed unsafe class WorkspaceObject : DaoObject
                 }
             }
             byFrame.Clear();
+        }
+        if (_txnExternalTableOpenLocksByFrame is { Count: > 0 } openByFrame)
+        {
+            foreach (List<(ComDatabaseSession Session, ulong TableDefPage)> held in openByFrame.Values)
+            {
+                for (int i = held.Count - 1; i >= 0; i--)
+                {
+                    held[i].Session.ReleaseExternalTableOpenLock(held[i].TableDefPage);
+                }
+            }
+            openByFrame.Clear();
+        }
+        if (_txnExternalTableExclusiveLocksByFrame is { Count: > 0 } exclByFrame)
+        {
+            foreach (List<(ComDatabaseSession Session, ulong TableDefPage)> held in exclByFrame.Values)
+            {
+                for (int i = held.Count - 1; i >= 0; i--)
+                {
+                    held[i].Session.ReleaseExternalTableExclusiveLock(held[i].TableDefPage);
+                }
+            }
+            exclByFrame.Clear();
         }
     }
     private short _isolateOdbcTrans;
