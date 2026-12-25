@@ -1962,17 +1962,18 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 return OpenLinkedTableRecordset(linkedEntry, type, options.Value, lockEdit);
             }
             string trimmed = name.TrimStart();
-            // evidence/r-lock-3-4-txn/write-timing-optimistic-seechanges (234b7b14d3.a1 call 7):
-            // ACCDB SELECT dynaset (type 2) with dbSeeChanges (512) and dbOptimistic (3) is admitted.
+            // evidence/r-lock-3-4-txn/write-timing-optimistic-seechanges (234b7b14d3.a1 call 7),
+            // evidence/r-q99-ready-gate/lock-xproc-pessimistic-seechanges-ddl-accdb-mdb (b54d52d4a0.a1 calls 28, 121):
+            // ACCDB and Jet 4 MDB SELECT dynaset (type 2) with dbSeeChanges (512) and dbOptimistic (3) are admitted.
             bool recordedQueryLockEdit = type == 2
                 && trimmed.StartsWith("SELECT", StringComparison.OrdinalIgnoreCase)
                 && ((lockEdit is 2 or 3 && options == 0)
-                    || (Profile.IsAce && lockEdit == 3 && options == 512));
+                    || ((Profile.IsAce || Profile.Format == FileFormat.Jet4) && lockEdit == 3 && options == 512));
             if (lockEdit is not null && !recordedQueryLockEdit)
             {
                 return CallResult.Fail(Failure.NotModelled(
                     "NotModelled.OpenRecordsetQueryLockEdit",
-                    $"OpenRecordset of a query with LockEdit {lockEdit} and Options {options} (only local-table LockEdit, SELECT dynaset LockEdit 2/3 with Options=0, and ACCDB SELECT dynaset LockEdit 3 with dbSeeChanges 512 are recorded)"));
+                    $"OpenRecordset of a query with LockEdit {lockEdit} and Options {options} (only local-table LockEdit, SELECT dynaset LockEdit 2/3 with Options=0, and ACCDB/Jet 4 MDB SELECT dynaset LockEdit 3 with dbSeeChanges 512 are recorded)"));
             }
             if (type != 1 && IsDirectSelectOrCrosstabSql(trimmed))
             {
@@ -2026,6 +2027,29 @@ internal sealed unsafe class DatabaseObject : DaoObject
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.SystemTableOpenRecordset",
                 $"OpenRecordset on system table '{entry.Name}' (fromTableDef={fromTableDef}) with Type={type?.ToString() ?? "(omitted)"}, Options={options}, LockEdit={lockEdit?.ToString() ?? "(omitted)"} is not recorded"));
+        }
+        if (_session.HasExternalLockFile
+            && entry.Id > 0
+            && !_session.TryProbeExternalTableNotExclusivelyLocked((ulong)(uint)entry.Id, Engine.LockWait, out string preExclUser, out string preExclMachine))
+        {
+            return Fail(3261, DaoErrors.TableExclusivelyLockedByUser(entry.Name, preExclUser, preExclMachine));
+        }
+        if (!fromTableDef
+            && !ReadOnly
+            && _workspace.Transactions.Depth == 0
+            && !Exclusive
+            && _session.HasExternalLockFile
+            && SharedHold(entry.Name) == TableHold.None
+            && entry.Id > 0)
+        {
+            if (_session.RefreshTableDefForOpen((uint)entry.Id, entry.Name, out bool tableDefMissing))
+            {
+                _sql?.Forget();
+            }
+            if (tableDefMissing)
+            {
+                return Fail(3011, DaoErrors.ObjectNotFound(entry.Name));
+            }
         }
         if (Definition(entry, out string? viewFailure) is not { } table)
         {
@@ -4811,7 +4835,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
             return precheck;
         }
         if (property == FieldMetadataProperty.DefaultValue
-            && FieldValidationRuleValidator.ValidateDefaultValue(tableDef.Name, column, defaultValue!, CreateExpressionContext(ExpressionUse.DefaultValue)) is { } validationFailure)
+            && FieldValidationRuleValidator.ValidateDefaultValue(tableDef.Name, column, defaultValue!, CreateExpressionContext(ExpressionUse.DefaultValue), isAccdb: Profile.IsAce) is { } validationFailure)
         {
             return CallResult.Fail(validationFailure);
         }
@@ -6670,12 +6694,15 @@ internal sealed unsafe class DatabaseObject : DaoObject
         // Only Table-type (1) and Dynaset (2) recordsets hold OS table-open locks (matching SharedHold TableHold.Locked,
         // evidence/w-10-readers-only/lock-ranges-shared-readonly 34110f93a8.a1 event 15, and
         // evidence/r-q96-ready-gate/lock-multiprocess-laccdb-conflicts-and-timeouts-accdb-mdb 95ab69ba01.a1).
+        // Blocking on a peer's exclusive DDL table lock fails DAO 3261
+        // (evidence/r-fix-cat-txn/write-ddl-vs-open-transaction-ddl-first b883d321ff.a1 call b:40;
+        // evidence/r-q99-ready-gate/lock-xproc-pessimistic-seechanges-ddl-accdb-mdb b54d52d4a0.a1 calls b:47, b:133).
         List<ulong>? pages = null;
         if (recordset is RecordsetObject rs && rs.RecordsetType is 1 or 2 && !rs.IsLinked && rs.TableDefPage > 0)
         {
-            if (!_session.TryAcquireExternalTableOpenLock(rs.TableDefPage, out string holderUser, out string holderMachine))
+            if (!_session.TryAcquireExternalTableOpenLock(rs.TableDefPage, Engine.LockWait, out string holderUser, out string holderMachine))
             {
-                failure = Fail(3262, DaoErrors.TableLockedByUser(rs.TableName, holderUser, holderMachine));
+                failure = Fail(3261, DaoErrors.TableExclusivelyLockedByUser(rs.TableName, holderUser, holderMachine));
                 return false;
             }
             pages = [rs.TableDefPage];
@@ -6688,7 +6715,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 {
                     continue;
                 }
-                if (!_session.TryAcquireExternalTableOpenLock(page, out string holderUser, out string holderMachine))
+                if (!_session.TryAcquireExternalTableOpenLock(page, Engine.LockWait, out string holderUser, out string holderMachine))
                 {
                     if (pages is not null)
                     {
@@ -6698,7 +6725,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
                         }
                     }
                     string tableName = srs.Plan.Sources.FirstOrDefault(s => s.Table?.FirstPage == page)?.TableName ?? "";
-                    failure = Fail(3262, DaoErrors.TableLockedByUser(tableName, holderUser, holderMachine));
+                    failure = Fail(3261, DaoErrors.TableExclusivelyLockedByUser(tableName, holderUser, holderMachine));
                     return false;
                 }
                 (pages ??= []).Add(page);
@@ -7749,6 +7776,8 @@ internal sealed unsafe class DatabaseObject : DaoObject
         return trimmed.StartsWith("SELECT", StringComparison.OrdinalIgnoreCase)
             && (trimmed.Length == 6 || (!char.IsLetterOrDigit(trimmed[6]) && trimmed[6] != '_'));
     }
+
+    internal void ForgetSqlCache() => _sql?.Forget();
 }
 
 /// <summary>

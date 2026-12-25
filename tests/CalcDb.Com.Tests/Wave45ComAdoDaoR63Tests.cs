@@ -364,8 +364,7 @@ public sealed unsafe class Wave45ComAdoDaoR63Tests : IDisposable
 
         // Host-clock Now()/Date()/Time() are admitted on LONG (evidence/r-q93-ready-gate/expr-financial-math-bitexact-and-notmodelled-accdb b4ce3ced09.a1 calls 184..195, 225..231)
         // and on SHORT (Integer), DOUBLE, and CURRENCY (evidence/r-q95-ready-gate/calcvba-shared-values-format-coercion-and-errors-accdb bf094a5daa.a1 calls 153..277):
-        // SHORT Date()/Now() overflow Int16 -> DAO 6 (0x800A0006, "Overflow", DAO.Field, no IErrorInfo), while SHORT Time() succeeds;
-        // unrecorded non-admitted numeric types (BYTE, SINGLE) keep NotModelled.Function.
+        // SHORT Date()/Now() overflow Int16 -> DAO 6 (0x800A0006, "Overflow", DAO.Field, no IErrorInfo), while SHORT Time() succeeds.
         Ok(Put(fBad, "DefaultValue", "Now()"));
         Assert.Equal("Now()", TextValue(Ok(Get(fBad, "DefaultValue"))));
 
@@ -405,14 +404,21 @@ public sealed unsafe class Wave45ComAdoDaoR63Tests : IDisposable
         Ok(Put(fShort, "DefaultValue", "=Time()"));
         Assert.Equal("=Time()", TextValue(Ok(Get(fShort, "DefaultValue"))));
 
-        // Unrecorded BYTE, SINGLE, and DATETIME2 columns retain their named NotModelled refusals for host-clock defaults.
+        // evidence/r-q99-ready-gate/expr-clock-default-and-find-accdb (c68b9d07f5.a1 calls 53-313):
+        // BYTE + Now() fails DAO 6 Overflow (DAO.Field, HelpFile=null, HelpContext=-1), SINGLE + Now() succeeds,
+        // while unrecorded DATETIME2 retains NotModelled.ExtendedDateTimeClockDefault.
         Failure nowOnByte = Fail(Put(FieldObj(td, "DBadByte"), "DefaultValue", "Now()"));
-        Assert.Equal(FailureKind.NotModelled, nowOnByte.Kind);
-        Assert.StartsWith("NotModelled.Function:", nowOnByte.Description);
+        Assert.Equal(FailureKind.Dao, nowOnByte.Kind);
+        Assert.Equal(6, nowOnByte.Number);
+        Assert.Equal(unchecked((int)0x800A0006), nowOnByte.Scode);
+        Assert.Equal("DAO.Field", nowOnByte.Source);
+        Assert.Equal("Overflow", nowOnByte.Description);
+        Assert.Null(nowOnByte.HelpFile);
+        Assert.Equal(-1, nowOnByte.HelpContext);
+        Assert.False(nowOnByte.PublishesErrorInfo);
 
-        Failure nowOnSingle = Fail(Put(FieldObj(td, "DBadSng"), "DefaultValue", "Now()"));
-        Assert.Equal(FailureKind.NotModelled, nowOnSingle.Kind);
-        Assert.StartsWith("NotModelled.Function:", nowOnSingle.Description);
+        Ok(Put(FieldObj(td, "DBadSng"), "DefaultValue", "Now()"));
+        Assert.Equal("Now()", TextValue(Ok(Get(FieldObj(td, "DBadSng"), "DefaultValue"))));
 
         CalcDb.Format.ColumnDescriptor dt2Col = dtCol with
         {

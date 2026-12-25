@@ -2179,56 +2179,8 @@ public sealed class ComDatabaseSession : IPublicationTarget
         }
     }
 
-    public bool TryAcquireExternalTableOpenLock(ulong tableDefPage, out string holderUser, out string holderMachine)
-    {
-        holderUser = "admin";
-        holderMachine = Environment.MachineName;
-        if (Exclusive || tableDefPage == 0)
-        {
-            return true;
-        }
-        lock (_nativeLockGate)
-        {
-            if (_lockFile is not { } lf || _nativeLocks is not { } adapter)
-            {
-                return true;
-            }
-            if (_tableOpenLocks.TryGetValue(tableDefPage, out var existing))
-            {
-                _tableOpenLocks[tableDefPage] = (existing.RefCount + 1, existing.ReadGrant, existing.IntentGrant);
-                return true;
-            }
-            ulong readOffset = LockFile.TableReadLockOffset(tableDefPage, lf.Slot);
-            ulong intentOffset = LockFile.TableWriteIntentLockOffset(tableDefPage, lf.Slot);
-            NativeGrant? readGrant = null;
-            if (!_tableExclusiveLocks.ContainsKey(tableDefPage))
-            {
-                NativeRangeAcquireResult readRes = adapter.Acquire(CreateLockFileRequest(readOffset, 1UL, NativeLockMode.Exclusive));
-                if (!readRes.Granted || readRes.Grant is null)
-                {
-                    TryReadExternalLockHolder(out holderUser, out holderMachine);
-                    return false;
-                }
-                readGrant = readRes.Grant;
-            }
-            NativeRangeAcquireResult intentRes = adapter.Acquire(CreateLockFileRequest(intentOffset, 1UL, NativeLockMode.Exclusive));
-            if (!intentRes.Granted || intentRes.Grant is null)
-            {
-                if (readGrant is not null)
-                {
-                    adapter.Release(readGrant);
-                }
-                TryReadExternalLockHolder(out holderUser, out holderMachine);
-                return false;
-            }
-            _tableOpenLocks[tableDefPage] = (1, readGrant, intentRes.Grant);
-            if (_fullPath.Length > 0 && !_tableExclusiveLocks.ContainsKey(tableDefPage))
-            {
-                SameThreadOsLockTracker.Register(this, _fullPath, isTable: true, tableDefPage);
-            }
-            return true;
-        }
-    }
+    public bool TryAcquireExternalTableOpenLock(ulong tableDefPage, out string holderUser, out string holderMachine) =>
+        TryAcquireExternalTableOpenLock(tableDefPage, default, out holderUser, out holderMachine);
 
     internal static int ActiveSameThreadLockCountForTest(string fullPath) =>
         SameThreadOsLockTracker.ActiveCount(fullPath);
@@ -2351,6 +2303,325 @@ public sealed class ComDatabaseSession : IPublicationTarget
                 }
             }
         }
+    }
+
+    public bool TryAcquireExternalTableOpenLock(
+        ulong tableDefPage,
+        LockWaitPolicy waitPolicy,
+        out string holderUser,
+        out string holderMachine)
+    {
+        holderUser = "admin";
+        holderMachine = Environment.MachineName;
+        if (Exclusive || tableDefPage == 0)
+        {
+            return true;
+        }
+        LockFile? lf;
+        WindowsNativeRangeAdapter? adapter;
+        string fullPath;
+        bool alreadyHoldsExclusive;
+        lock (_nativeLockGate)
+        {
+            if (_lockFile is null || _nativeLocks is null)
+            {
+                return true;
+            }
+            if (_tableOpenLocks.TryGetValue(tableDefPage, out var existing))
+            {
+                _tableOpenLocks[tableDefPage] = (existing.RefCount + 1, existing.ReadGrant, existing.IntentGrant);
+                return true;
+            }
+            lf = _lockFile;
+            adapter = _nativeLocks;
+            fullPath = _fullPath;
+            alreadyHoldsExclusive = _tableExclusiveLocks.ContainsKey(tableDefPage);
+        }
+        ulong readOffset = LockFile.TableReadLockOffset(tableDefPage, lf.Slot);
+        ulong intentOffset = LockFile.TableWriteIntentLockOffset(tableDefPage, lf.Slot);
+        int retries = Math.Max(0, waitPolicy.Retries);
+        int delayMs = Math.Max(0, (int)waitPolicy.Delay.TotalMilliseconds);
+        for (int attempt = 0; ; attempt++)
+        {
+            NativeGrant? readGrant = null;
+            bool blocked = false;
+            if (!alreadyHoldsExclusive)
+            {
+                NativeRangeAcquireResult readRes = adapter.Acquire(CreateLockFileRequest(readOffset, 1UL, NativeLockMode.Exclusive));
+                if (!readRes.Granted || readRes.Grant is null)
+                {
+                    blocked = true;
+                }
+                else
+                {
+                    readGrant = readRes.Grant;
+                }
+            }
+            NativeGrant? intentGrant = null;
+            if (!blocked)
+            {
+                NativeRangeAcquireResult intentRes = adapter.Acquire(CreateLockFileRequest(intentOffset, 1UL, NativeLockMode.Exclusive));
+                if (!intentRes.Granted || intentRes.Grant is null)
+                {
+                    if (readGrant is not null)
+                    {
+                        adapter.Release(readGrant);
+                        readGrant = null;
+                    }
+                    blocked = true;
+                }
+                else
+                {
+                    intentGrant = intentRes.Grant;
+                }
+            }
+            if (!blocked && intentGrant is not null)
+            {
+                lock (_nativeLockGate)
+                {
+                    if (_lockFile is null || _nativeLocks is null)
+                    {
+                        adapter.Release(intentGrant);
+                        if (readGrant is not null)
+                        {
+                            adapter.Release(readGrant);
+                        }
+                        return true;
+                    }
+                    if (_tableOpenLocks.TryGetValue(tableDefPage, out var raced))
+                    {
+                        adapter.Release(intentGrant);
+                        if (readGrant is not null)
+                        {
+                            adapter.Release(readGrant);
+                        }
+                        _tableOpenLocks[tableDefPage] = (raced.RefCount + 1, raced.ReadGrant, raced.IntentGrant);
+                    }
+                    else
+                    {
+                        _tableOpenLocks[tableDefPage] = (1, readGrant, intentGrant);
+                        if (fullPath.Length > 0 && !_tableExclusiveLocks.ContainsKey(tableDefPage))
+                        {
+                            SameThreadOsLockTracker.Register(this, fullPath, isTable: true, tableDefPage);
+                        }
+                    }
+                }
+                return true;
+            }
+            if (attempt >= retries
+                || (fullPath.Length > 0 && SameThreadOsLockTracker.IsHeldByOtherOnCurrentThread(this, fullPath, isTable: true, tableDefPage)))
+            {
+                if (lf.TryFindTableLockHolder(tableDefPage, out string? u, out string? m) && u is not null && m is not null)
+                {
+                    holderUser = u;
+                    holderMachine = m;
+                }
+                else
+                {
+                    TryReadExternalLockHolder(out holderUser, out holderMachine);
+                }
+                return false;
+            }
+            if (delayMs > 0)
+            {
+                Thread.Sleep(delayMs);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Transiently probe the per-slot table-read lock on <paramref name="tableDefPage"/> to verify no peer session
+    /// holds an exclusive DDL table lock across all slots
+    /// (<c>evidence/r-fix-cat-txn/write-ddl-vs-open-transaction-ddl-first</c> <c>b883d321ff.a1</c> call b:40;
+    /// <c>evidence/r-q99-ready-gate/lock-xproc-pessimistic-seechanges-ddl-accdb-mdb</c> <c>b54d52d4a0.a1</c>
+    /// calls b:47, b:133: peer <c>SELECT</c> / <c>OpenRecordset</c> fails DAO <c>3261</c> while DML-touched tables
+    /// succeed). Immediately releases the probe grant so snapshot/forward-only opens hold no table lock.
+    /// </summary>
+    public bool TryProbeExternalTableNotExclusivelyLocked(
+        ulong tableDefPage,
+        LockWaitPolicy waitPolicy,
+        out string holderUser,
+        out string holderMachine)
+    {
+        holderUser = "admin";
+        holderMachine = Environment.MachineName;
+        if (Exclusive || tableDefPage == 0)
+        {
+            return true;
+        }
+        LockFile? lf;
+        WindowsNativeRangeAdapter? adapter;
+        string fullPath;
+        lock (_nativeLockGate)
+        {
+            if (_lockFile is null || _nativeLocks is null)
+            {
+                return true;
+            }
+            if (_tableExclusiveLocks.ContainsKey(tableDefPage) || _tableOpenLocks.ContainsKey(tableDefPage))
+            {
+                return true;
+            }
+            lf = _lockFile;
+            adapter = _nativeLocks;
+            fullPath = _fullPath;
+        }
+        ulong readOffset = LockFile.TableReadLockOffset(tableDefPage, lf.Slot);
+        int retries = Math.Max(0, waitPolicy.Retries);
+        int delayMs = Math.Max(0, (int)waitPolicy.Delay.TotalMilliseconds);
+        for (int attempt = 0; ; attempt++)
+        {
+            NativeRangeAcquireResult res = adapter.Acquire(CreateLockFileRequest(readOffset, 1UL, NativeLockMode.Exclusive));
+            if (res.Granted && res.Grant is not null)
+            {
+                adapter.Release(res.Grant);
+                return true;
+            }
+            if (attempt >= retries
+                || (fullPath.Length > 0 && SameThreadOsLockTracker.IsHeldByOtherOnCurrentThread(this, fullPath, isTable: true, tableDefPage)))
+            {
+                if (lf.TryFindTableLockHolder(tableDefPage, out string? u, out string? m) && u is not null && m is not null)
+                {
+                    holderUser = u;
+                    holderMachine = m;
+                }
+                else
+                {
+                    TryReadExternalLockHolder(out holderUser, out holderMachine);
+                }
+                return false;
+            }
+            if (delayMs > 0)
+            {
+                Thread.Sleep(delayMs);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Refresh a single local table's TableDef chain (and its metadata/index pages if schema/index DDL modified the
+    /// TableDef on disk) before opening a new recordset on a shared session without disturbing cached data pages or
+    /// held <c>TableDef</c>/<c>QueryDef</c> descriptors (<c>evidence/r-lock-3-4-txn/read-schema-index-held-cursor</c>
+    /// <c>8acc9e0d99.a1</c> calls 33-46; <c>evidence/r-lock-3-4-txn/read-schema-held-descriptors</c>
+    /// <c>f506c177f9.a1</c> call 74). Sets <paramref name="tableDefMissing"/> when a peer dropped the table at
+    /// <paramref name="tableDefPage"/> while this session's catalog stayed cached (failing DAO <c>3011</c>).
+    /// </summary>
+    public bool RefreshTableDefForOpen(uint tableDefPage, string tableName, out bool tableDefMissing)
+    {
+        tableDefMissing = false;
+        if (Exclusive || _file is not { } file || tableDefPage == 0)
+        {
+            return false;
+        }
+        ulong diskExtent = Math.Max(_extentPages, _fileCoordinator?.DiskExtentPages ?? 0UL);
+        bool externalWriteDetected = DetectExternalOsWrite(file, ref diskExtent);
+        bool hasPendingExternal = externalWriteDetected || TrySnapshotPendingExternalRefreshEpoch(out _);
+        bool hasInProcessExternal = _fileCoordinator is not null
+            && (_fileCoordinator.IsTableExternallyDropped(this, tableName)
+                || _fileCoordinator.HasPendingExternalPages(this, [tableDefPage])
+                || HasPendingExternalCatalogWrites());
+        if (!hasPendingExternal && !hasInProcessExternal)
+        {
+            return false;
+        }
+        if (diskExtent > _extentPages)
+        {
+            _extentPages = diskExtent;
+            Cache.NoteExtent(diskExtent);
+            _relationshipContext = null;
+        }
+
+        if (_fileCoordinator is not null && _fileCoordinator.IsTableExternallyDropped(this, tableName))
+        {
+            tableDefMissing = true;
+            return false;
+        }
+
+        // Probe on-disk MSysObjects via a short-lived read-only cache (zero mutation of this.Cache or this.Catalog)
+        // when catalog writes occurred externally so a dropped (or dropped-and-recreated) table at tableDefPage
+        // reports tableDefMissing = true while held TableDef/QueryDef descriptors stay untouched.
+        if (hasPendingExternal || HasPendingExternalCatalogWrites())
+        {
+            IPageSource diskSource = _encryptedFile ?? (IPageSource)new FilePageSource(file, (uint)Format.PageSize, 0xFFFFFF, uint.MaxValue);
+            var probeCache = new PageCache(diskSource, file.Incarnation, Format.PageSize, 32);
+            if (CatalogBootstrap.Open(probeCache, Format, PageCount, out _, readProperties: false) is { } diskCatalog
+                && !diskCatalog.LocalTables(Format).Any(e => e.Id == (int)tableDefPage && string.Equals(e.Name, tableName, StringComparison.OrdinalIgnoreCase)))
+            {
+                tableDefMissing = true;
+                return false;
+            }
+        }
+
+        byte[]? beforeTdef = null;
+        if (Cache.IsPageResident(tableDefPage))
+        {
+            using PagePin? beforePin = Cache.Pin(tableDefPage).Pin;
+            if (beforePin is not null && beforePin.Bytes.Length == Format.PageSize)
+            {
+                beforeTdef = beforePin.Bytes.ToArray();
+            }
+        }
+
+        bool refreshed = RefreshTableDefChain(tableDefPage);
+        byte[]? afterTdef = null;
+        using (PagePin? afterPin = Cache.Pin(tableDefPage).Pin)
+        {
+            if (afterPin is null || afterPin.Bytes.Length != Format.PageSize || afterPin.Bytes[Format.DataPage.Kind.Offset] != 0x02)
+            {
+                tableDefMissing = true;
+                return false;
+            }
+            afterTdef = afterPin.Bytes.ToArray();
+        }
+
+        // Only refresh usage-map and physical-index pages when TableDef schema/index bytes past the 0x18 header
+        // counters actually changed (peer DDL such as CREATE INDEX / DROP INDEX / ALTER TABLE), leaving DML-only
+        // row-count updates untouched so cached data pages keep dbPageTimeout staleness.
+        bool schemaBytesChanged = beforeTdef is null
+            ? refreshed
+            : !beforeTdef.AsSpan(0x18).SequenceEqual(afterTdef.AsSpan(0x18));
+        if (!schemaBytesChanged)
+        {
+            return refreshed;
+        }
+
+        if (Catalog.LocalTables(Format).FirstOrDefault(e => e.Id == (int)tableDefPage) is { } entry
+            && Definition(entry, out _) is { } table)
+        {
+            var metaPages = CollectTableMetadataPages(table);
+            RefreshExternallyModifiedPages(metaPages);
+
+            var source = new PageSource(Cache);
+            var indirectBitmapPages = new HashSet<ulong>();
+            CollectUsageMapBitmapPages(source, table.OwnedMap, indirectBitmapPages);
+            CollectUsageMapBitmapPages(source, table.FreeMap, indirectBitmapPages);
+            foreach (PhysicalIndex ix in table.PhysicalIndexes)
+            {
+                if (ix.OwnedMap.Page != 0)
+                {
+                    CollectUsageMapBitmapPages(source, ix.OwnedMap, indirectBitmapPages);
+                }
+            }
+            if (indirectBitmapPages.Count > 0)
+            {
+                RefreshExternallyModifiedPages(indirectBitmapPages);
+            }
+
+            var indexPages = new HashSet<ulong>();
+            foreach (PhysicalIndex ix in table.PhysicalIndexes)
+            {
+                if (ix.OwnedMap.Page != 0)
+                {
+                    AddUsageMapPages(source, ix.OwnedMap, indexPages);
+                }
+            }
+            if (indexPages.Count > 0)
+            {
+                RefreshExternallyModifiedPages(indexPages);
+            }
+            RetireEditContext(entry.Id);
+        }
+        return true;
     }
 }
 

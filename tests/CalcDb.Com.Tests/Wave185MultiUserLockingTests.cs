@@ -85,11 +85,15 @@ public sealed unsafe class Wave185MultiUserLockingTests : ComManagedTestBase
         Assert.Equal(2, ReadSingleInt32(dbCheck, "SELECT N FROM U WHERE ID = 1"));
         Ok(Method(dbCheck, "Close"));
 
-        // Negative boundary: Jet 4 MDB (2, 512, 3) has no retained record and stays refused by name.
+        // Jet 4 MDB (2, 512, 3) is admitted identically to ACCDB (evidence/r-q99-ready-gate/lock-xproc-pessimistic-seechanges-ddl-accdb-mdb
+        // b54d52d4a0.a1 calls 121-150), while unrecorded MDB LockEdit neighbours (2, 512, 2) and (2, 512, 4) stay refused by name.
         string mdbPath = CopyFixture(RLock34TxnMainMdbSha, "w185-seechanges.mdb");
         DBEngineObject engMdb = CreateDaoEngine(fresh: true);
         DatabaseObject dbMdb = OpenDaoPath(mdbPath, exclusive: false, readOnly: false, engine: engMdb);
-        AssertNotModelled(Method(dbMdb, "OpenRecordset", "SELECT * FROM T WHERE ID = 1", 2, 512, 3), "NotModelled.OpenRecordsetQueryLockEdit");
+        DispatchObject raMdb = Recover<DispatchObject>(Ok(Method(dbMdb, "OpenRecordset", "SELECT * FROM T WHERE ID = 1", 2, 512, 3)));
+        Ok(Method(raMdb, "Close"));
+        AssertNotModelled(Method(dbMdb, "OpenRecordset", "SELECT * FROM T WHERE ID = 1", 2, 512, 2), "NotModelled.OpenRecordsetQueryLockEdit");
+        AssertNotModelled(Method(dbMdb, "OpenRecordset", "SELECT * FROM T WHERE ID = 1", 2, 512, 4), "NotModelled.OpenRecordsetQueryLockEdit");
         Ok(Method(dbMdb, "Close"));
     }
 

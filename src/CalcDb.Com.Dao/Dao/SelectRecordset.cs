@@ -4472,7 +4472,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             // evidence/r-fix-cat-txn/txn-view-readers-late (e1bba430ef.a1 calls b:80-90),
             // evidence/r-q-cat-txn-lock/txn-view-refresh-boundary (02e7d081f1.a1 calls b:75-83):
-            // Dynaset Move(0) after dbPageTimeout (5000 ms) refreshes externally committed disk pages before
+            // On ACCDB, Dynaset Move(0) after dbPageTimeout (5000 ms) refreshes externally committed disk pages before
             // re-reading the current row, while Snapshot and ForwardOnly keep their frozen ReadView.
             Database.RefreshIfPageTimeoutExpired();
         }
@@ -5237,10 +5237,16 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             return Fail(3246, DaoErrors.NotSupportedInTransactions);
         }
-        bool allowSingleTableNoOrderDynaset = !IsMdb && !Database.ReadOnly && RecordsetType == 2 && _isSingleTableRowSelect && !_hasOrderBy && _openLevels.Length <= 1;
+        // evidence/r-q99-ready-gate/lock-xproc-slot-reuse-and-refresh-ladder-accdb-mdb (4445970ffd.a1 calls b:87, b:92, b:196, b:201):
+        // single-table no-ORDER-BY dynaset Requery() at depth 0 succeeds on both ACCDB and Jet 4 MDB (depth 1 recorded on ACCDB).
+        bool allowSingleTableNoOrderDynaset = !Database.ReadOnly
+            && RecordsetType == 2
+            && _isSingleTableRowSelect
+            && !_hasOrderBy
+            && (!IsMdb ? _openLevels.Length <= 1 : _openLevels.Length == 0);
         bool allowKnownNonUpdatableNoOrderDynaset = !IsMdb && !Database.ReadOnly && RecordsetType == 2 && IsKnownNonUpdatable && !_hasOrderBy && !_appendOnly && Plan.Parameters.Count == 0 && _openLevels.Length <= 1 && Database.Workspace.Transactions.Depth == _openLevels.Length;
         bool allowUpdatableJoinDynaset = !IsMdb && !Database.ReadOnly && RecordsetType == 2 && _isUpdatableJoin && !_isDerived && Plan.Parameters.Count == 0 && Database.Workspace.Transactions.Depth == _openLevels.Length && _openLevels.Length <= 1;
-        bool allowNoOrderByDynasetAfterEdit = allowSingleTableNoOrderDynaset && _frame is { Mode: EditMode.Edit };
+        bool allowNoOrderByDynasetAfterEdit = !IsMdb && allowSingleTableNoOrderDynaset && _frame is { Mode: EditMode.Edit };
         // evidence/r-q68-ready-gate/cursor-percent-partial-and-requery-accdb (0e40d843b2.a1 calls 114-129, 141-153):
         // Parameterized single-table ACCDB dynasets/snapshots opened on a ReadOnly or read-write database (with or without ORDER BY)
         // support Requery() / Requery(Missing), reusing open-time bound parameter values.
@@ -5390,6 +5396,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             frame.Discard();
         }
+        ReleaseExternalEditLock(transferToTransaction: false);
         if (_joinFrames is not null)
         {
             _joinFrames[0]?.Discard();
@@ -9316,6 +9323,18 @@ internal sealed unsafe class SelectFieldObject : DaoObject
         if (recordset.IsAppendOnly)
         {
             return recordset.ReadAppendOnlyField(ordinal, fromCollect);
+        }
+        if (!recordset.IsMdb
+            && recordset.RecordsetType == 2
+            && !recordset.HasPendingEdit
+            && !recordset.Database.ReadOnly
+            && recordset.Database.Workspace.Transactions.Depth == 0
+            && ReferenceEquals(recordset.PrimarySession, recordset.Database.Session))
+        {
+            // evidence/r-lock-3-4-txn/read-refresh-elapsed (98d338940d.a1 call 34):
+            // on ACCDB, dynaset Field.Value / Collect refreshes externally committed disk pages once dbPageTimeout (5000 ms)
+            // elapses even without Move(0) or DBEngine.Idle(8), while Snapshot keeps its materialized view.
+            recordset.Database.RefreshIfPageTimeoutExpired();
         }
         NativeVariant value;
         SqlFailure? failure;
