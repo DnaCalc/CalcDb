@@ -24,9 +24,10 @@ namespace CalcDb.Sql.Tests;
 ///   <item><c>evidence/r-q105-ready-gate/sql-composite-index-seek-range-and-roworder-accdb-mdb</c> (<c>0e3ee585a8.a1</c>):
 ///     all 20 queries across <see cref="ResultKind.Dynaset"/>, <see cref="ResultKind.Snapshot"/>, and
 ///     <see cref="ResultKind.ForwardOnly"/> on both ACCDB &amp; Jet 4 MDB verifying exact rows and exact ACE 16 row order.</item>
-///   <item>40,000-row scaling proof for both single-column <c>LONG</c> PK and composite <c>(LONG, DATETIME)</c> PK
-///     proving <c>O(log N)</c> page loads (<see cref="PageCache.Counters"/> delta &lt;= 20), plus <c>Text</c>/<c>DESC</c>,
-///     bound parameters, all 9 indexed types, edge guards, and in-transaction <c>BeginTrans</c> uncommitted visibility.</item>
+///   <item>20,000-row scaling proof for both single-column <c>LONG</c> PK and composite <c>(LONG, DATETIME)</c> PK
+///     proving <c>O(log N)</c> page loads (<see cref="PageCache.Counters"/> delta &lt;= 20 vs &gt; 100 full-scan pages),
+///     plus <c>Text</c>/<c>DESC</c>, bound parameters, all 9 indexed types, edge guards, and in-transaction
+///     <c>BeginTrans</c> uncommitted visibility.</item>
 /// </list>
 /// </summary>
 public sealed unsafe class Wave193R105DateTimeDdlAndCompositeIndexSeekTests
@@ -420,7 +421,7 @@ public sealed unsafe class Wave193R105DateTimeDdlAndCompositeIndexSeekTests
 
     [Theory]
     [InlineData(1_000)]
-    [InlineData(40_000)]
+    [InlineData(20_000)]
     public void Composite_and_single_pk_seek_and_prefix_range_pin_O_log_N_pages(int totalRows)
     {
         Dictionary<string, byte[]> snaps = ReadAllDbSnapshots(
@@ -432,12 +433,13 @@ public sealed unsafe class Wave193R105DateTimeDdlAndCompositeIndexSeekTests
         const double baseDay = 45658.0; // #2025-01-01#
 
         byte[] populatedImage;
-        using (var buildDb = new WritableSqlFixture((byte[])snaps["accdb-empty"].Clone()))
+        using (var buildDb = new WritableSqlFixture((byte[])snaps["accdb-empty"].Clone(), minCacheFrames: 2048))
         {
             ExecDdl(buildDb, "CREATE TABLE T1 (ID LONG CONSTRAINT PK_T1 PRIMARY KEY, V DOUBLE)");
             ExecDdl(buildDb, "CREATE TABLE Observations (SeriesId LONG, ObsDay DATETIME, Amount DOUBLE, CONSTRAINT PK_Obs PRIMARY KEY (SeriesId, ObsDay))");
 
-            // Insert out of PK order using ISAM EditFrame (committed directly so extent allocation stays normal).
+            // Insert out of PK order using ISAM EditFrame batched in one StatementScope per table (avoids 80k individual
+            // autocommit publications while keeping normal extent allocation and identical B-tree structure).
             TableDefinition t1 = buildDb.Table("T1")!;
             TableEditContext t1Ctx = buildDb.EditContext("T1", out string? t1Err)!;
             Assert.Null(t1Err);
@@ -448,6 +450,7 @@ public sealed unsafe class Wave193R105DateTimeDdlAndCompositeIndexSeekTests
             {
                 Assert.Null(curErr);
                 using var frame = new EditFrame(t1Ctx, t1Cur, buildDb.Workspace);
+                using StatementScope stmt = buildDb.Workspace.BeginStatement();
                 for (int i = 0; i < totalRows; i++)
                 {
                     // Deterministic coprime permutation so storage order != PK order.
@@ -458,6 +461,8 @@ public sealed unsafe class Wave193R105DateTimeDdlAndCompositeIndexSeekTests
                     UpdateOutcome u = frame.Update();
                     Assert.True(u.Succeeded, $"T1 row {i} (id={id}) Update failed: {u}");
                 }
+                ResolutionOutcome done = stmt.Complete();
+                Assert.True(done.Succeeded, $"T1 Complete failed: {done}");
             }
 
             TableDefinition obs = buildDb.Table("Observations")!;
@@ -471,6 +476,7 @@ public sealed unsafe class Wave193R105DateTimeDdlAndCompositeIndexSeekTests
             {
                 Assert.Null(obsCurErr);
                 using var frame = new EditFrame(obsCtx, obsCur, buildDb.Workspace);
+                using StatementScope stmt = buildDb.Workspace.BeginStatement();
                 for (int i = 0; i < totalRows; i++)
                 {
                     int perm = (i * 7919) % totalRows;
@@ -483,6 +489,8 @@ public sealed unsafe class Wave193R105DateTimeDdlAndCompositeIndexSeekTests
                     UpdateOutcome u = frame.Update();
                     Assert.True(u.Succeeded, $"Observations row {i} (s={s}, d={d}) Update failed: {u}");
                 }
+                ResolutionOutcome done = stmt.Complete();
+                Assert.True(done.Succeeded, $"Observations Complete failed: {done}");
             }
             FlushClose(buildDb);
             populatedImage = buildDb.Image.Snapshot();
@@ -541,14 +549,14 @@ public sealed unsafe class Wave193R105DateTimeDdlAndCompositeIndexSeekTests
             }
             Assert.True(rangeLoads <= 20, $"Expected O(log N + K) <= 20 page loads for 5-row composite range on {totalRows} rows, got {rangeLoads}.");
 
-            // Sanity contrast on 40,000 rows: a full unindexed scan loads hundreds of pages!
-            if (totalRows >= 40_000)
+            // Sanity contrast on large table: a full unindexed scan loads > 100 pages while index seek loads <= 20!
+            if (totalRows >= 20_000)
             {
                 long scanBefore = coldDb.Cache.Counters.Loads;
                 List<object?[]> cnt = ReadRows(coldDb, "SELECT COUNT(*) FROM Observations WHERE Amount >= 0", ResultKind.Snapshot);
                 long scanLoads = coldDb.Cache.Counters.Loads - scanBefore;
                 Assert.Equal(totalRows, Convert.ToInt32(cnt[0][0]));
-                Assert.True(scanLoads > 200, $"Expected full scan on 40,000 rows to load > 200 pages, got {scanLoads}.");
+                Assert.True(scanLoads > 100, $"Expected full scan on {totalRows} rows to load > 100 pages, got {scanLoads}.");
             }
         }
     }

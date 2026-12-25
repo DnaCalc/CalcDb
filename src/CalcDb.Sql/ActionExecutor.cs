@@ -1249,6 +1249,7 @@ public static unsafe class ActionExecutor
                     sourceHasBigInt[c] = ColumnUsesBigInt(plan.SourceSelect, c);
                 }
                 var converted = new NativeVariant[plan.InsertColumns.Count];
+                SqlFailure? explicitAutoIncrementOpen = CheckExplicitAutoNumberIncrement(plan.InsertColumns, editContext!);
                 try
                 {
                     for (int r = 0; r < sourceRows.Count; r++)
@@ -1301,7 +1302,7 @@ public static unsafe class ActionExecutor
                             }
                         }
 
-                        if (CheckExplicitAutoNumberIncrement(plan.InsertColumns, editContext!) is { } reseedOpen)
+                        if (explicitAutoIncrementOpen is { } reseedOpen)
                         {
                             ClearAll(converted);
                             return FailWithRollback(database.Workspace, ref txnStarted, reseedOpen, acceptsFailure);

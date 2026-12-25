@@ -2487,13 +2487,33 @@ public sealed unsafe partial class BoundExpression : IDisposable
         bool isInStr,
         SharpSMode sharpS,
         out int matchIndex,
+        out int matchLength) =>
+        TrySearchText(
+            slice,
+            needle,
+            textOrder,
+            isInStr,
+            sharpS,
+            CountVariableLengthCollationChars(slice),
+            ContainsVariableLengthCollationChar(needle),
+            ContainsHalfwidthOrFullwidth(slice) || ContainsHalfwidthOrFullwidth(needle),
+            out matchIndex,
+            out matchLength);
+
+    private static TextSearchStatus TrySearchText(
+        ReadOnlySpan<char> slice,
+        ReadOnlySpan<char> needle,
+        TextCollation textOrder,
+        bool isInStr,
+        SharpSMode sharpS,
+        int sliceVarChars,
+        bool needleHasVarChars,
+        bool checkWidthFold,
+        out int matchIndex,
         out int matchLength)
     {
         matchIndex = -1;
         matchLength = 0;
-        int sliceVarChars = CountVariableLengthCollationChars(slice);
-        bool needleHasVarChars = ContainsVariableLengthCollationChar(needle);
-        bool checkWidthFold = ContainsHalfwidthOrFullwidth(slice) || ContainsHalfwidthOrFullwidth(needle);
         if (sliceVarChars == 0 && !needleHasVarChars)
         {
             for (int i = 0; i + needle.Length <= slice.Length; i++)

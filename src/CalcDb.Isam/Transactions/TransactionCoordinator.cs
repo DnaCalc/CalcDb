@@ -769,6 +769,8 @@ public sealed class ExplicitFrame
 
     public IReadOnlyList<AcceptedRowChange> AcceptedChanges => Changes;
 
+    internal HashSet<PageCache>? GlobalMapAllocatedCaches { get; set; }
+
     internal StatementFrameCheckpoint CaptureCheckpoint() => new(
         Changes.Count,
         UnwrittenCount,
@@ -779,6 +781,7 @@ public sealed class ExplicitFrame
         HasAutoNumberTarget,
         HasGeneratedAutoNumber,
         RolledBackGlobalMapAllocations is { Count: > 0 } ? [.. RolledBackGlobalMapAllocations] : null,
+        GlobalMapAllocatedCaches is { Count: > 0 } ? [.. GlobalMapAllocatedCaches] : null,
         InitialExplicitCounters is { Count: > 0 } ? new Dictionary<AutoNumberCounter, long>(InitialExplicitCounters, ReferenceEqualityComparer.Instance) : null,
         PendingCounterReseed,
         LockedDataPages is { Count: > 0 } ? [.. LockedDataPages] : null);
@@ -799,6 +802,7 @@ public sealed class ExplicitFrame
         HasAutoNumberTarget = checkpoint.HasAutoNumberTarget;
         HasGeneratedAutoNumber = checkpoint.HasGeneratedAutoNumber;
         RolledBackGlobalMapAllocations = checkpoint.RolledBackGlobalMapAllocations is null ? null : [.. checkpoint.RolledBackGlobalMapAllocations];
+        GlobalMapAllocatedCaches = checkpoint.GlobalMapAllocatedCaches is null ? null : [.. checkpoint.GlobalMapAllocatedCaches];
         InitialExplicitCounters = checkpoint.InitialExplicitCounters is null
             ? null
             : new Dictionary<AutoNumberCounter, long>(checkpoint.InitialExplicitCounters, ReferenceEqualityComparer.Instance);
@@ -817,6 +821,7 @@ internal sealed record StatementFrameCheckpoint(
     bool HasAutoNumberTarget,
     bool HasGeneratedAutoNumber,
     HashSet<PageCache>? RolledBackGlobalMapAllocations,
+    HashSet<PageCache>? GlobalMapAllocatedCaches,
     Dictionary<AutoNumberCounter, long>? InitialExplicitCounters,
     (AutoNumberCounter Counter, long Value)? PendingCounterReseed,
     HashSet<(PageCache Cache, ulong Page)>? LockedDataPages);
@@ -861,6 +866,9 @@ internal readonly record struct AutoNumberMark(
 /// </summary>
 public sealed class FileParticipant : IDisposable
 {
+    private ulong _maxOverlayExtent;
+    private bool _maxOverlayExtentValid = true;
+
     internal FileParticipant(PageCache cache, PrivateOverlay overlay)
     {
         Cache = cache;
@@ -872,7 +880,59 @@ public sealed class FileParticipant : IDisposable
     public PrivateOverlay Overlay { get; }
 
     /// <summary>Apply an accepted page delta in the open scope (II-03 §5.1 BeginPageEdit through the overlay).</summary>
-    public EditResult Edit(ulong page, IPageDelta delta) => Overlay.Edit(page, delta);
+    public EditResult Edit(ulong page, IPageDelta delta)
+    {
+        EditResult result = Overlay.Edit(page, delta);
+        if (result.Succeeded && _maxOverlayExtentValid && page + 1UL > _maxOverlayExtent)
+        {
+            _maxOverlayExtent = page + 1UL;
+        }
+        return result;
+    }
+
+    internal void RollbackScope()
+    {
+        PrivateOverlay overlay = Overlay;
+        overlay.RollbackScope();
+        _maxOverlayExtentValid = false;
+    }
+
+    internal void Rollback()
+    {
+        PrivateOverlay overlay = Overlay;
+        overlay.Rollback();
+        _maxOverlayExtent = 0;
+        _maxOverlayExtentValid = true;
+    }
+
+    internal bool DiscardPage(ulong pageNumber)
+    {
+        PrivateOverlay overlay = Overlay;
+        bool discarded = overlay.DiscardPage(pageNumber);
+        if (discarded)
+        {
+            _maxOverlayExtentValid = false;
+        }
+        return discarded;
+    }
+
+    internal ulong MaxOverlayExtent()
+    {
+        if (!_maxOverlayExtentValid)
+        {
+            ulong max = 0;
+            foreach (ulong page in Overlay.ChangedPages)
+            {
+                if (page + 1UL > max)
+                {
+                    max = page + 1UL;
+                }
+            }
+            _maxOverlayExtent = max;
+            _maxOverlayExtentValid = true;
+        }
+        return _maxOverlayExtent;
+    }
 
     public void Dispose() => Overlay.Dispose();
 }
@@ -2466,6 +2526,24 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         return _participants.TryGetValue(cache, out FileParticipant? p) ? p.Overlay : null;
     }
 
+    internal ulong OverlayExtentOf(PageCache cache, ulong baseExtent)
+    {
+        if (_operation is { DeferredSingle: not null })
+        {
+            PromoteDeferredSingle(_operation);
+        }
+        ulong extent = Math.Max(baseExtent, cache.KnownExtentPages);
+        if (_participants.TryGetValue(cache, out FileParticipant? p))
+        {
+            ulong overlayExtent = p.MaxOverlayExtent();
+            if (overlayExtent > extent)
+            {
+                extent = overlayExtent;
+            }
+        }
+        return extent;
+    }
+
     /// <summary>True when this Workspace has already published global-map activity on <paramref name="cache"/> prior to the current explicit transaction.</summary>
     public bool HasPublishedGlobalMapActivity(PageCache cache) =>
         _allocatedGlobalMap.Contains(cache)
@@ -2796,7 +2874,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         {
             foreach (FileParticipant p in _participants.Values)
             {
-                p.Overlay.RollbackScope();
+                p.RollbackScope();
             }
         }
         else
@@ -2971,7 +3049,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             {
                 for (int si = 0; si < stagedScoped.Count; si++)
                 {
-                    stagedScoped[si].Overlay.RollbackScope();
+                    stagedScoped[si].RollbackScope();
                 }
                 for (int ni = 0; ni < stagedNewParticipants.Count; ni++)
                 {
@@ -3158,6 +3236,10 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             // into the parent, which keeps its own earlier before-images (F-54: A17=7 survives, B21=100 is adopted).
             ExplicitFrame parent = _frames[^1];
             parent.Changes.AddRange(top.Changes);
+            if (top.GlobalMapAllocatedCaches is { Count: > 0 } childGlobalAllocs)
+            {
+                (parent.GlobalMapAllocatedCaches ??= []).UnionWith(childGlobalAllocs);
+            }
             parent.UnwrittenCount += top.UnwrittenCount;
             parent.StatementCount += top.StatementCount;
             parent.HasNonInsertSelectWork |= top.HasNonInsertSelectWork;
@@ -4350,7 +4432,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                         }
                         if (needCounterEdit)
                         {
-                            EditResult p0Edit = p.Overlay.Edit(0, new CommitCounterDelta(d, exclusive, secondary));
+                            EditResult p0Edit = p.Edit(0, new CommitCounterDelta(d, exclusive, secondary));
                             if (!p0Edit.Succeeded)
                             {
                                 AbandonPreparedPlans(preparedPlans, p0Edit.Detail ?? "page 0 commit counter edit failed");
@@ -5609,7 +5691,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                 _frames[^1].MergeAutoNumbersFrom(top);
                 foreach (FileParticipant p in _participants.Values)
                 {
-                    p.Overlay.RollbackScope();
+                    p.RollbackScope();
                 }
                 FormatDescriptor d = FormatDescriptor.Jet4Family;
                 FileParticipant parent = EnsureParticipant(nestedCounters.File);
@@ -5668,7 +5750,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                 top.RestoreExplicitCounters();
                 foreach (FileParticipant p in _participants.Values)
                 {
-                    p.Overlay.RollbackScope();
+                    p.RollbackScope();
                 }
             }
             foreach (EditFrame e in _edits.ToArray())
@@ -6628,17 +6710,9 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         return null;
     }
 
-    private static bool TookGlobalMapPage(ExplicitFrame frame, PageCache cache)
-    {
-        for (int i = 0; i < frame.Changes.Count; i++)
-        {
-            if (frame.Changes[i].Physical is { } physical && ReferenceEquals(physical.File, cache) && AllocatesGlobalMapPage(physical))
-            {
-                return true;
-            }
-        }
-        return frame.RolledBackGlobalMapAllocations?.Contains(cache) == true;
-    }
+    private static bool TookGlobalMapPage(ExplicitFrame frame, PageCache cache) =>
+        frame.GlobalMapAllocatedCaches?.Contains(cache) == true
+        || frame.RolledBackGlobalMapAllocations?.Contains(cache) == true;
 
     /// <summary>
     /// The Rollback's commit: each TableDef's AutoNumber word (+1 on page 0), plus page 1 unchanged and a Close commit
@@ -6720,7 +6794,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             _frames[^1].MergeAutoNumbersFrom(top, preserveExplicitReseed ? null : "a SQL statement whose own level was rolled back");
             foreach (FileParticipant p in _participants.Values)
             {
-                p.Overlay.RollbackScope();
+                p.RollbackScope();
             }
             if (limitation is not null)
             {
@@ -7623,7 +7697,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                 {
                     if (_participants.TryGetValue(p.Cache, out FileParticipant? current) && ReferenceEquals(current, p))
                     {
-                        p.Overlay.RollbackScope();
+                        p.RollbackScope();
                     }
                 }
             }
@@ -7633,7 +7707,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                 {
                     if (_participants.TryGetValue(p.Cache, out FileParticipant? current) && ReferenceEquals(current, p))
                     {
-                        p.Overlay.RollbackScope();
+                        p.RollbackScope();
                     }
                 }
             }
@@ -7649,7 +7723,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             {
                 if (_participants.TryGetValue(p.Cache, out FileParticipant? current) && ReferenceEquals(current, p))
                 {
-                    p.Overlay.RollbackScope();
+                    p.RollbackScope();
                 }
             }
         }
@@ -8339,7 +8413,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                         EditResult carryEdited = depth0Participant.Edit(key.cPage, new TableDefCountsDelta(rcDelta, autoNumberFloor: null, uqIncrements, dCarry));
                         if (!carryEdited.Succeeded)
                         {
-                            depth0Participant.Overlay.RollbackScope();
+                            depth0Participant.RollbackScope();
                             carryScoped = false;
                             depth0CarryRemovals = null;
                             break;
@@ -8372,7 +8446,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             {
                 if (carryScoped && !carryCommitted)
                 {
-                    depth0Participant.Overlay.RollbackScope();
+                    depth0Participant.RollbackScope();
                 }
                 throw;
             }
@@ -8502,7 +8576,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         {
             return false;
         }
-        participant.Overlay.DiscardPage(tdefPage);
+        participant.DiscardPage(tdefPage);
         top.FlushedTableDefOnPeerConflict = true;
         return true;
     }
@@ -8809,12 +8883,12 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                     }
                     else
                     {
-                        p.Overlay.RollbackScope();
+                        p.RollbackScope();
                     }
                 }
                 else if (!commit)
                 {
-                    p.Overlay.Rollback();
+                    p.Rollback();
                     if (_frames.Count == 0 && !_statementHasSideEffect && !_pending.Exists(c => ReferenceEquals(c.Physical?.File, p.Cache)))
                     {
                         p.Dispose();
@@ -8923,6 +8997,10 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         {
             ExplicitFrame frame = _frames[^1];
             frame.Changes.Add(change);
+            if (change.Physical is { } changePhys && AllocatesGlobalMapPage(changePhys))
+            {
+                (frame.GlobalMapAllocatedCaches ??= []).Add(changePhys.File);
+            }
             if (_statement is null)
             {
                 frame.HasNonInsertSelectWork = true;
@@ -9103,7 +9181,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             {
                 if (_participants.TryGetValue(p.Cache, out FileParticipant? current) && ReferenceEquals(current, p))
                 {
-                    p.Overlay.RollbackScope();
+                    p.RollbackScope();
                 }
             }
             if (keepScoped is { Count: > 0 })

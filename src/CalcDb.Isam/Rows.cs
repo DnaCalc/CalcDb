@@ -1,5 +1,7 @@
 using CalcDb.Format;
 using CalcDb.Storage;
+using System.Buffers.Binary;
+using System.Numerics;
 
 namespace CalcDb.Isam;
 
@@ -255,10 +257,10 @@ public static class UsageMaps
     {
         failure = null;
         var at = RowId.From(map);
-        byte[] declaration;
-        using (PagePin? pin = cache.Pin(map.Page).Pin)
+        MapDeclaration? decl;
+        using (PinLeaseResult pin = cache.PinLease(map.Page))
         {
-            if (pin is null)
+            if (!pin.Succeeded)
             {
                 failure = new TraversalFailure($"map page {map.Page} could not be pinned", at);
                 return null;
@@ -269,28 +271,21 @@ public static class UsageMaps
                 failure = new TraversalFailure("map declaration: " + slotFailure, at);
                 return null;
             }
-            declaration = pin.Bytes.Slice(s.Start, s.Length).ToArray();
-        }
-        MapDeclaration? decl = MapDeclaration.Decode(declaration, d, out string? declFailure);
-        if (decl is null)
-        {
-            failure = new TraversalFailure("map declaration: " + declFailure, at);
-            return null;
+            decl = MapDeclaration.Decode(pin.Bytes.Slice(s.Start, s.Length), d, out string? declFailure);
+            if (decl is null)
+            {
+                failure = new TraversalFailure("map declaration: " + declFailure, at);
+                return null;
+            }
         }
         var pages = new List<uint>();
         if (decl.IsInline)
         {
-            for (long bit = 0; bit < decl.InlineBitmap.Length * 8L; bit++)
-            {
-                if ((decl.InlineBitmap[bit / 8] & (1 << (int)(bit % 8))) != 0 && (ulong)(decl.InlineBase + bit) < pageCount)
-                {
-                    pages.Add((uint)(decl.InlineBase + bit));
-                }
-            }
+            AppendBitmapPages(decl.InlineBitmap, decl.InlineBase, pageCount, pages);
             return pages;
         }
         long perBitmap = (long)(d.PageSize - d.Map.BitmapPageBodyOffset) * 8;
-        var seenBitmaps = new HashSet<uint>();
+        HashSet<uint>? seenBitmaps = decl.BitmapPages.Count > 1 ? [] : null;
         for (int block = 0; block < decl.BitmapPages.Count; block++)
         {
             uint bitmapPage = decl.BitmapPages[block];
@@ -303,7 +298,7 @@ public static class UsageMaps
                 failure = new TraversalFailure($"usage map references its own map page {bitmapPage} as a bitmap page", at);
                 return null;
             }
-            if (!seenBitmaps.Add(bitmapPage))
+            if (seenBitmaps is not null && !seenBitmaps.Add(bitmapPage))
             {
                 failure = new TraversalFailure($"usage map references duplicate bitmap page {bitmapPage}", at);
                 return null;
@@ -313,8 +308,8 @@ public static class UsageMaps
                 failure = new TraversalFailure($"bitmap page {bitmapPage} is beyond the file", at);
                 return null;
             }
-            using PagePin? pin = cache.Pin(bitmapPage).Pin;
-            if (pin is null)
+            using PinLeaseResult pin = cache.PinLease(bitmapPage);
+            if (!pin.Succeeded)
             {
                 failure = new TraversalFailure($"bitmap page {bitmapPage} could not be pinned", at);
                 return null;
@@ -324,21 +319,61 @@ public static class UsageMaps
                 failure = new TraversalFailure($"bitmap page {bitmapPage} does not carry a valid 0x05/0x01 usage-map bitmap header", at);
                 return null;
             }
-            ReadOnlySpan<byte> body = pin.Bytes[d.Map.BitmapPageBodyOffset..];
-            for (long bit = 0; bit < perBitmap; bit++)
+            AppendBitmapPages(pin.Bytes[d.Map.BitmapPageBodyOffset..], block * perBitmap, pageCount, pages);
+        }
+        return pages;
+    }
+
+    private static void AppendBitmapPages(ReadOnlySpan<byte> bitmap, long basePage, ulong pageCount, List<uint> pages)
+    {
+        if (basePage < 0 || (ulong)basePage >= pageCount)
+        {
+            return;
+        }
+        long maxBits = bitmap.Length * 8L;
+        ulong available = pageCount - (ulong)basePage;
+        long limitBits = available < (ulong)maxBits ? (long)available : maxBits;
+        int fullBytes = (int)((limitBits + 7) / 8);
+        int byteIdx = 0;
+        while (byteIdx + 8 <= fullBytes)
+        {
+            ulong word = BinaryPrimitives.ReadUInt64LittleEndian(bitmap.Slice(byteIdx, 8));
+            if (word != 0)
             {
-                long page = (block * perBitmap) + bit;
-                if (page >= (long)pageCount)
+                long wordBase = basePage + (byteIdx * 8L);
+                while (word != 0)
                 {
-                    break;
-                }
-                if ((body[(int)(bit / 8)] & (1 << (int)(bit % 8))) != 0)
-                {
+                    int tz = BitOperations.TrailingZeroCount(word);
+                    long page = wordBase + tz;
+                    if ((ulong)page >= pageCount)
+                    {
+                        return;
+                    }
                     pages.Add((uint)page);
+                    word &= word - 1;
+                }
+            }
+            byteIdx += 8;
+        }
+        for (; byteIdx < fullBytes; byteIdx++)
+        {
+            uint b = bitmap[byteIdx];
+            if (b != 0)
+            {
+                long byteBase = basePage + (byteIdx * 8L);
+                while (b != 0)
+                {
+                    int tz = BitOperations.TrailingZeroCount(b);
+                    long page = byteBase + tz;
+                    if ((ulong)page >= pageCount)
+                    {
+                        return;
+                    }
+                    pages.Add((uint)page);
+                    b &= b - 1;
                 }
             }
         }
-        return pages;
     }
 
     /// <summary>

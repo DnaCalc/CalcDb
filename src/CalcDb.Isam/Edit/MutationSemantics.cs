@@ -221,6 +221,24 @@ public sealed class MutationSemantics : IDisposable
         CheckConstraintsNotAdmitted = checkConstraintsNotAdmitted;
         CheckConstraintsOrderDisagrees = checkConstraintsOrderDisagrees;
         Indexes = indexes;
+        IndexesByPhysical = indexes.Length <= 1 ? indexes : [.. indexes.OrderBy(static x => x.Physical.Number)];
+        if (indexes.Length <= 1)
+        {
+            DistinctPhysicalIndexes = indexes;
+        }
+        else
+        {
+            var distinct = new List<IndexCheck>(indexes.Length);
+            var seenPhys = new HashSet<int>();
+            for (int i = 0; i < indexes.Length; i++)
+            {
+                if (seenPhys.Add(indexes[i].Physical.Number))
+                {
+                    distinct.Add(indexes[i]);
+                }
+            }
+            DistinctPhysicalIndexes = distinct.ToArray();
+        }
         AutoNumber = Array.Find(columns, c => c.Column.IsAutoNumber)?.Column;
         HasCalculatedColumns = calculatedEvaluationOrder.Length > 0;
         HasAppendOnlyColumns = Array.Exists(columns, c => c.AppendOnly);
@@ -266,6 +284,12 @@ public sealed class MutationSemantics : IDisposable
     public bool HasCheckConstraints => CheckConstraints.Count > 0 || CheckConstraintsNotAdmitted is not null;
 
     public IReadOnlyList<IndexCheck> Indexes { get; }
+
+    /// <summary>Indexes ordered by ascending <see cref="PhysicalIndex.Number"/> (pre-sorted to avoid per-row LINQ allocation).</summary>
+    internal IReadOnlyList<IndexCheck> IndexesByPhysical { get; }
+
+    /// <summary>First <see cref="IndexCheck"/> per distinct <see cref="PhysicalIndex.Number"/> in declaration order.</summary>
+    internal IReadOnlyList<IndexCheck> DistinctPhysicalIndexes { get; }
 
     /// <summary>The table's incrementing AutoNumber column, if it has one.</summary>
     public ColumnDescriptor? AutoNumber { get; }
