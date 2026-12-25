@@ -123,23 +123,24 @@ internal static unsafe class OleDbSchemaRowsets
             return HResults.E_NOINTERFACE;
         }
 
+        SchemaCatalogSource source = SchemaCatalogSource.FromSession(db.Session, session.Sql);
         OleDbColumnSchema[] columns;
         List<NativeValue[]> rows;
         if (schemaGuid == OleDbSchemaGuids.Tables)
         {
-            (columns, rows) = BuildTablesSchema(db, restrictionCount, restrictions, effectiveProps.Bookmarks);
+            (columns, rows) = BuildTablesSchema(source, restrictionCount, restrictions, effectiveProps.Bookmarks);
         }
         else if (schemaGuid == OleDbSchemaGuids.Columns)
         {
-            (columns, rows) = BuildColumnsSchema(db, restrictionCount, restrictions, effectiveProps.Bookmarks);
+            (columns, rows) = BuildColumnsSchema(source, restrictionCount, restrictions, effectiveProps.Bookmarks);
         }
         else if (schemaGuid == OleDbSchemaGuids.Indexes)
         {
-            (columns, rows) = BuildIndexesSchema(db, restrictionCount, restrictions, effectiveProps.Bookmarks);
+            (columns, rows) = BuildIndexesSchema(source, restrictionCount, restrictions, effectiveProps.Bookmarks);
         }
         else if (schemaGuid == OleDbSchemaGuids.PrimaryKeys)
         {
-            (columns, rows) = BuildPrimaryKeysSchema(db, restrictionCount, restrictions, effectiveProps.Bookmarks);
+            (columns, rows) = BuildPrimaryKeysSchema(source, restrictionCount, restrictions, effectiveProps.Bookmarks);
         }
         else
         {
@@ -263,7 +264,7 @@ internal static unsafe class OleDbSchemaRowsets
     private static NativeValue DateVal(ulong bits) => bits == 0 ? NativeValue.Null : new NativeValue(NativeKind.DateTime) { Bits = bits };
 
     private static (OleDbColumnSchema[], List<NativeValue[]>) BuildTablesSchema(
-        OleDbOpenDatabase db,
+        SchemaCatalogSource source,
         uint restrictionCount,
         NativeVariant* restrictions,
         bool includeBookmark)
@@ -299,16 +300,15 @@ internal static unsafe class OleDbSchemaRowsets
             }
         }
 
-        var rows = new List<NativeValue[]>();
-        foreach (CatalogEntry entry in db.Session.Catalog.LocalTables(db.Format).OrderBy(e => e.Name, StringComparer.OrdinalIgnoreCase))
+        SchemaCatalogMetadata.TryBuildTables(source, refuseOdbcLinkedTables: false, out List<SchemaTableEntry> entries, out _);
+        var rows = new List<NativeValue[]>(entries.Count);
+        foreach (SchemaTableEntry entry in entries)
         {
-            bool isSys = (entry.Flags & unchecked((int)0x80000002)) != 0 || entry.Name.StartsWith("MSys", StringComparison.OrdinalIgnoreCase);
-            string tableType = isSys ? "SYSTEM TABLE" : "TABLE";
             if (filterName is not null && !string.Equals(entry.Name, filterName, StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }
-            if (allowedTypes is not null && !allowedTypes.Contains(tableType))
+            if (allowedTypes is not null && !allowedTypes.Contains(entry.TableType))
             {
                 continue;
             }
@@ -318,52 +318,20 @@ internal static unsafe class OleDbSchemaRowsets
                 NativeValue.Null,
                 NativeValue.Null,
                 TextOrNull(entry.Name),
-                TextOrNull(tableType),
+                TextOrNull(entry.TableType),
                 NativeValue.Null,
-                NativeValue.Null,
+                TextOrNull(entry.Description),
                 NativeValue.Null,
                 DateVal(entry.DateCreateBits ?? 0),
                 DateVal(entry.DateUpdateBits ?? 0),
             ]);
         }
 
-        // Also expose zero-parameter SELECT queries as VIEW rows (matching r-oledb-odbc/schema-tables).
-        if (db.Session.Queries is { } queries)
-        {
-            foreach (SavedQuery q in queries.Queries.OrderBy(q => q.Name, StringComparer.OrdinalIgnoreCase))
-            {
-                if (q.Family != QueryFamily.Select || q.Role(QueryAttributes.Parameter).Any())
-                {
-                    continue;
-                }
-                if (filterName is not null && !string.Equals(q.Name, filterName, StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-                if (allowedTypes is not null && !allowedTypes.Contains("VIEW"))
-                {
-                    continue;
-                }
-                rows.Add(
-                [
-                    NativeValue.Null,
-                    NativeValue.Null,
-                    TextOrNull(q.Name),
-                    TextOrNull("VIEW"),
-                    NativeValue.Null,
-                    NativeValue.Null,
-                    NativeValue.Null,
-                    NativeValue.Null,
-                    NativeValue.Null,
-                ]);
-            }
-        }
-
         return (schema, rows);
     }
 
     private static (OleDbColumnSchema[], List<NativeValue[]>) BuildColumnsSchema(
-        OleDbOpenDatabase db,
+        SchemaCatalogSource source,
         uint restrictionCount,
         NativeVariant* restrictions,
         bool includeBookmark)
@@ -398,59 +366,48 @@ internal static unsafe class OleDbSchemaRowsets
 
         string? filterTable = TryReadRestrictionString(restrictionCount, restrictions, 2);
         string? filterCol = TryReadRestrictionString(restrictionCount, restrictions, 3);
+        bool includeSystem = filterTable is not null && filterTable.StartsWith("MSys", StringComparison.OrdinalIgnoreCase);
 
-        var rows = new List<NativeValue[]>();
-        foreach (CatalogEntry entry in db.Session.Catalog.LocalTables(db.Format).OrderBy(e => e.Name, StringComparer.OrdinalIgnoreCase))
+        var options = new SchemaColumnsOptions(
+            IncludeSystemTables: includeSystem,
+            IncludeViews: true,
+            StrictAdoRefusals: false,
+            FilterTableName: filterTable,
+            FilterColumnName: filterCol);
+        SchemaCatalogMetadata.TryBuildColumns(source, options, out List<SchemaColumnEntry> entries, out _);
+
+        var rows = new List<NativeValue[]>(entries.Count);
+        foreach (SchemaColumnEntry c in entries)
         {
-            if (filterTable is not null && !string.Equals(entry.Name, filterTable, StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-            if (db.Session.Definition(entry, out _) is not { } table)
-            {
-                continue;
-            }
-            OleDbColumnSchema[] cols = OleDbColumnSchema.Build(table, includeBookmark: false, writable: !db.IsReadOnly);
-            for (int i = 0; i < cols.Length; i++)
-            {
-                OleDbColumnSchema c = cols[i];
-                if (filterCol is not null && !string.Equals(c.Name, filterCol, StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-                bool isCharOrBin = c.DbType is OleDbConstants.DBTYPE_WSTR or OleDbConstants.DBTYPE_STR or OleDbConstants.DBTYPE_BYTES;
-                bool isNum = c.Precision > 0;
-                bool isNullable = (c.Flags & OleDbConstants.DBCOLUMNFLAGS_ISNULLABLE) != 0;
-                rows.Add(
-                [
-                    NativeValue.Null,
-                    NativeValue.Null,
-                    TextOrNull(entry.Name),
-                    TextOrNull(c.Name),
-                    NativeValue.Null,
-                    NativeValue.Null,
-                    I4Val((int)c.Ordinal),
-                    BoolVal(false),
-                    NativeValue.Null,
-                    I4Val(unchecked((int)c.Flags)),
-                    BoolVal(isNullable),
-                    I2Val(unchecked((short)c.DbType)),
-                    NativeValue.Null,
-                    isCharOrBin ? I4Val((int)Math.Min(c.ColumnSize, int.MaxValue)) : NativeValue.Null,
-                    isCharOrBin ? I4Val((int)Math.Min(c.DbType == OleDbConstants.DBTYPE_WSTR ? c.ColumnSize * 2 : c.ColumnSize, int.MaxValue)) : NativeValue.Null,
-                    isNum ? I2Val(c.Precision) : NativeValue.Null,
-                    isNum ? I2Val(c.Scale) : NativeValue.Null,
-                    c.DbType == OleDbConstants.DBTYPE_DATE ? I4Val(0) : NativeValue.Null,
-                    NativeValue.Null,
-                ]);
-            }
+            rows.Add(
+            [
+                NativeValue.Null,
+                NativeValue.Null,
+                TextOrNull(c.TableName),
+                TextOrNull(c.ColumnName),
+                NativeValue.Null,
+                NativeValue.Null,
+                I4Val(c.OrdinalPosition),
+                BoolVal(c.HasDefault),
+                TextOrNull(c.DefaultText),
+                I4Val(c.ColumnFlags),
+                BoolVal(c.IsNullable),
+                I2Val(unchecked((short)c.DataType)),
+                NativeValue.Null,
+                c.CharacterMaximumLength is ulong cm ? I4Val((int)Math.Min(cm, int.MaxValue)) : NativeValue.Null,
+                c.CharacterOctetLength is ulong co ? I4Val((int)Math.Min(co, int.MaxValue)) : NativeValue.Null,
+                c.NumericPrecision is ushort np ? I2Val(unchecked((short)np)) : NativeValue.Null,
+                c.NumericScale is short ns ? I2Val(ns) : NativeValue.Null,
+                c.DateTimePrecision is uint dp ? I4Val(unchecked((int)dp)) : NativeValue.Null,
+                TextOrNull(c.Description),
+            ]);
         }
 
         return (schema, rows);
     }
 
     private static (OleDbColumnSchema[], List<NativeValue[]>) BuildIndexesSchema(
-        OleDbOpenDatabase db,
+        SchemaCatalogSource source,
         uint restrictionCount,
         NativeVariant* restrictions,
         bool includeBookmark)
@@ -489,60 +446,41 @@ internal static unsafe class OleDbSchemaRowsets
         string? filterIndex = TryReadRestrictionString(restrictionCount, restrictions, 2);
         string? filterTable = TryReadRestrictionString(restrictionCount, restrictions, 4);
 
-        var rows = new List<NativeValue[]>();
-        foreach (CatalogEntry entry in db.Session.Catalog.LocalTables(db.Format).OrderBy(e => e.Name, StringComparer.OrdinalIgnoreCase))
+        SchemaCatalogMetadata.TryBuildIndexes(
+            source,
+            strictAdoRefusals: false,
+            out List<SchemaIndexEntry> entries,
+            out _,
+            filterTableName: filterTable,
+            filterIndexName: filterIndex);
+
+        var rows = new List<NativeValue[]>(entries.Count);
+        foreach (SchemaIndexEntry ix in entries)
         {
-            if (filterTable is not null && !string.Equals(entry.Name, filterTable, StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-            if (db.Session.Definition(entry, out _) is not { } table)
-            {
-                continue;
-            }
-            foreach (LogicalIndex logical in table.LogicalIndexes)
-            {
-                if (filterIndex is not null && !string.Equals(logical.Name, filterIndex, StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-                PhysicalIndex? physical = table.PhysicalIndexes.FirstOrDefault(p => p.Number == logical.PhysicalNumber);
-                if (physical is null)
-                {
-                    continue;
-                }
-                bool isPk = logical.IndexType == db.Format.IndexDescriptor.PrimaryKeyType;
-                bool isUnique = isPk || physical.Unique(db.Format.IndexDescriptor);
-                for (int c = 0; c < physical.Columns.Count; c++)
-                {
-                    IndexColumn ic = physical.Columns[c];
-                    string colName = table.Columns.FirstOrDefault(col => col.PhysicalNumber == ic.PhysicalNumber)?.Name ?? string.Empty;
-                    rows.Add(
-                    [
-                        NativeValue.Null,
-                        NativeValue.Null,
-                        TextOrNull(entry.Name),
-                        NativeValue.Null,
-                        NativeValue.Null,
-                        TextOrNull(logical.Name),
-                        BoolVal(isPk),
-                        BoolVal(isUnique),
-                        BoolVal(false),
-                        I2Val(1), // DBPROPVAL_IT_BTREE
-                        I4Val(c + 1),
-                        TextOrNull(colName),
-                        I2Val(ic.Ascending ? (short)1 : (short)2), // DB_COLLATION_ASC / DESC
-                        I8Val(physical.UniqueEntryCount),
-                    ]);
-                }
-            }
+            rows.Add(
+            [
+                NativeValue.Null,
+                NativeValue.Null,
+                TextOrNull(ix.TableName),
+                NativeValue.Null,
+                NativeValue.Null,
+                TextOrNull(ix.IndexName),
+                BoolVal(ix.IsPrimaryKey),
+                BoolVal(ix.IsUnique),
+                BoolVal(false),
+                I2Val(1), // DBPROPVAL_IT_BTREE
+                I4Val(ix.OrdinalPosition),
+                TextOrNull(ix.ColumnName),
+                I2Val(ix.Collation), // DB_COLLATION_ASC / DESC
+                I8Val(ix.Cardinality),
+            ]);
         }
 
         return (schema, rows);
     }
 
     private static (OleDbColumnSchema[], List<NativeValue[]>) BuildPrimaryKeysSchema(
-        OleDbOpenDatabase db,
+        SchemaCatalogSource source,
         uint restrictionCount,
         NativeVariant* restrictions,
         bool includeBookmark)
@@ -566,45 +504,27 @@ internal static unsafe class OleDbSchemaRowsets
 
         string? filterTable = TryReadRestrictionString(restrictionCount, restrictions, 2);
 
-        var rows = new List<NativeValue[]>();
-        foreach (CatalogEntry entry in db.Session.Catalog.LocalTables(db.Format).OrderBy(e => e.Name, StringComparer.OrdinalIgnoreCase))
+        SchemaCatalogMetadata.TryBuildPrimaryKeys(
+            source,
+            strictAdoRefusals: false,
+            out List<SchemaPrimaryKeyEntry> entries,
+            out _,
+            filterTableName: filterTable);
+
+        var rows = new List<NativeValue[]>(entries.Count);
+        foreach (SchemaPrimaryKeyEntry pk in entries)
         {
-            if (filterTable is not null && !string.Equals(entry.Name, filterTable, StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-            if (db.Session.Definition(entry, out _) is not { } table)
-            {
-                continue;
-            }
-            foreach (LogicalIndex logical in table.LogicalIndexes)
-            {
-                if (logical.IndexType != db.Format.IndexDescriptor.PrimaryKeyType)
-                {
-                    continue;
-                }
-                PhysicalIndex? physical = table.PhysicalIndexes.FirstOrDefault(p => p.Number == logical.PhysicalNumber);
-                if (physical is null)
-                {
-                    continue;
-                }
-                for (int c = 0; c < physical.Columns.Count; c++)
-                {
-                    IndexColumn ic = physical.Columns[c];
-                    string colName = table.Columns.FirstOrDefault(col => col.PhysicalNumber == ic.PhysicalNumber)?.Name ?? string.Empty;
-                    rows.Add(
-                    [
-                        NativeValue.Null,
-                        NativeValue.Null,
-                        TextOrNull(entry.Name),
-                        TextOrNull(colName),
-                        NativeValue.Null,
-                        NativeValue.Null,
-                        I4Val(c + 1),
-                        TextOrNull(logical.Name),
-                    ]);
-                }
-            }
+            rows.Add(
+            [
+                NativeValue.Null,
+                NativeValue.Null,
+                TextOrNull(pk.TableName),
+                TextOrNull(pk.ColumnName),
+                NativeValue.Null,
+                NativeValue.Null,
+                I4Val(pk.Ordinal),
+                TextOrNull(pk.PkName),
+            ]);
         }
 
         return (schema, rows);

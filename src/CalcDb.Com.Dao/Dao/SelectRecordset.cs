@@ -6706,11 +6706,72 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             return Fail(3021, DaoErrors.NoCurrentRecord);
         }
-        _editReader!.Position(rowId);
-        UpdateOutcome outcome = frame.Delete();
+        UpdateOutcome outcome;
+        if (frame.Table.Semantics.Table.Columns.Any(static c => c.TypeCode == NativeTypes.Complex))
+        {
+            // R-COMPLEX-1 (evidence/r-q101-ready-gate/edit-complex-row-delete-accdb c0d0f99ec8.a1 steps 339-366):
+            // EditFrame.Delete admits PopulationCursor (not raw RowReader) for single-table SELECT dynaset complex row
+            // deletion (both depth-0 autocommit and depth-1 BeginTrans Rollback/CommitTrans over the Wave 188 complex
+            // backing delete path). Verify the row is not already deleted, then position a PopulationCursor on rowId.
+            _editReader!.Position(rowId);
+            if (frame.Table.Semantics.Table.Columns.Count > 0
+                && _editReader.Read(frame.Table.Semantics.Table.Columns[0]).Failure == CursorFailure.DeletedRecord)
+            {
+                return Fail(MutationError.RecordDeleted, DaoErrors.RecordDeleted);
+            }
+            if (Database.Sql.IsLinkedTargetTable(frame.Table.Semantics.Table))
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.Edit.ComplexRowDelete",
+                    $"Delete on linked complex table '{frame.Table.Semantics.TableName}' is not recorded"));
+            }
+            ComDatabaseSession targetSession = SessionOfSource(0, out _);
+            ulong deleteExtent = PageAllocator.ExtentOf(
+                targetSession.Cache,
+                targetSession.PageCount,
+                Database.Workspace.Transactions.OverlayOf(targetSession.Cache));
+            var pageSource = new PageSource(targetSession.Cache, Database.Workspace.Transactions);
+            using PopulationCursor? popCursor = PopulationCursor.Open(
+                pageSource,
+                targetSession.Format,
+                frame.Table.Semantics.Table,
+                deleteExtent,
+                forwardOnly: false,
+                out TraversalFailure? popFail,
+                bookmarkBase: null);
+            if (popCursor is null)
+            {
+                return CallResult.Fail(Failure.NotImplemented($"Delete when complex table '{frame.Table.Semantics.TableName}' cursor cannot be opened: {popFail?.Predicate}"));
+            }
+            bool positioned = false;
+            for (MoveOutcome move = popCursor.MoveFirst(); move == MoveOutcome.Moved; move = popCursor.MoveNext())
+            {
+                if (popCursor.CurrentRow == rowId)
+                {
+                    positioned = true;
+                    break;
+                }
+            }
+            if (!positioned)
+            {
+                return Fail(3021, DaoErrors.NoCurrentRecord);
+            }
+            using var popFrame = new EditFrame(frame.Table, popCursor, Database.Workspace.Transactions, updatable: true)
+            {
+                LockEdits = _pessimistic,
+                AllowExplicitTxnReedit = true,
+            };
+            outcome = popFrame.Delete();
+        }
+        else
+        {
+            _editReader!.Position(rowId);
+            outcome = frame.Delete();
+        }
         CallResult result = EditPublication.Of(outcome, Database);
         if (result.Failure is null)
         {
+            DiscardComplexChildStage();
             if (Database.Workspace.Transactions.Depth > 0
                 && Plan.Sources.Count > 0
                 && Plan.Sources[0].Table is { FirstPage: > 0 } delTable

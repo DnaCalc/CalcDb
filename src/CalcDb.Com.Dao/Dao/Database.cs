@@ -26,8 +26,6 @@ namespace CalcDb.Com.Dao;
 /// </summary>
 internal sealed unsafe class DatabaseObject : DaoObject
 {
-    private const int CachePages = 16_384;
-
     private static readonly InterfaceDecl Decl = DaoTypes.Database;
     private static readonly nint Vtable = DualEntries.Build(Decl);
     private static readonly OperationTable Operations = new OperationTable(Decl)
@@ -976,7 +974,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         }
         InProcessFileCoordinator coordinator = FileSessionPool.GetOrCreateCoordinator(full);
         ulong pages = file.GetExtent() / (ulong)format.PageSize;
-        var cache = file.CreateCache(format.PageSize, CachePages, coordinator.Locks, cipher, out EncryptedDatabaseFile encryptedFile);
+        var cache = file.CreateCache(format.PageSize, workspace.Engine.CacheFrames, coordinator.Locks, cipher, out EncryptedDatabaseFile encryptedFile);
         CatalogSnapshot? catalog = CatalogBootstrap.Open(cache, format, pages, out CatalogFailure? failure, readProperties: true);
         if (catalog is null)
         {
@@ -1272,7 +1270,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
 
             ulong pageCount = (ulong)synthesizedPages.Length;
             DatabaseProtection.TryAuthenticate(synthesizedPages[0], request.Password, out _, out IFormatPageCipher cipher, out _, format);
-            var cache = file.CreateCache(format.PageSize, CachePages, locks: null, cipher, out EncryptedDatabaseFile encryptedFile);
+            var cache = file.CreateCache(format.PageSize, workspace.Engine.CacheFrames, locks: null, cipher, out EncryptedDatabaseFile encryptedFile);
             CatalogSnapshot? catalog = CatalogBootstrap.Open(cache, format, pageCount, out CatalogFailure? failure, readProperties: true);
             if (catalog is null)
             {
@@ -3027,7 +3025,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         }
         InProcessFileCoordinator coordinator = FileSessionPool.GetOrCreateCoordinator(fullPath);
         ulong pages = file.GetExtent() / (ulong)format.PageSize;
-        PageCache cache = file.CreateCache(format.PageSize, CachePages, coordinator.Locks, cipher, out EncryptedDatabaseFile encryptedFile);
+        PageCache cache = file.CreateCache(format.PageSize, Engine.CacheFrames, coordinator.Locks, cipher, out EncryptedDatabaseFile encryptedFile);
         CatalogSnapshot? catalog = CatalogBootstrap.Open(cache, format, pages, out CatalogFailure? catFail, readProperties: true);
         if (catalog is null)
         {
@@ -3256,7 +3254,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 ? (null, null, LinkedTargetError.ObjectNotFound, $"target table '{sourceTableName}' not found", fullPath)
                 : (s.Definition(ent, out string? defFail), s.Blob(ent, out _), LinkedTargetError.None, defFail, fullPath);
         }
-        if (!TryInspectLinkedTargetFile(fullPath, password, sourceTableName, out _, out TableDefinition? def, out PropertyBlob? blob, out _, out LinkedTargetError err, out _, out string? openFail))
+        if (!TryInspectLinkedTargetFile(fullPath, password, sourceTableName, Engine.CacheFrames, out _, out TableDefinition? def, out PropertyBlob? blob, out _, out LinkedTargetError err, out _, out string? openFail))
         {
             return (null, null, err, openFail ?? $"Could not open linked database '{fullPath}'", fullPath);
         }
@@ -3428,6 +3426,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
             fullPath,
             password,
             sourceTableName,
+            Engine.CacheFrames,
             out entry,
             out definition,
             out blob,
@@ -3441,6 +3440,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         string fullPath,
         string? password,
         string sourceTableName,
+        int cacheFrames,
         out CatalogEntry? entry,
         out TableDefinition? definition,
         out PropertyBlob? blob,
@@ -3508,7 +3508,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 return false;
             }
             ulong pageCount = file.GetExtent() / (ulong)format.PageSize;
-            PageCache cache = file.CreateCache(format.PageSize, CachePages, null, cipher, out EncryptedDatabaseFile encFile);
+            PageCache cache = file.CreateCache(format.PageSize, cacheFrames, null, cipher, out EncryptedDatabaseFile encFile);
             using (encFile)
             {
                 CatalogSnapshot? catalog = CatalogBootstrap.Open(cache, format, pageCount, out CatalogFailure? catFail, readProperties: true);
@@ -4244,9 +4244,9 @@ internal sealed unsafe class DatabaseObject : DaoObject
             return CallResult.Fail(Failure.NotImplemented("TableDef.Fields.Delete on a system table (not recorded)"));
         }
         TransactionCoordinator workspace = _workspace.Transactions;
-        if (workspace.Depth > 0)
+        if (workspace.Depth > 1)
         {
-            return CallResult.Fail(Failure.NotImplemented("TableDef.Fields.Delete inside a transaction is not recorded"));
+            return CallResult.Fail(Failure.NotImplemented("TableDef.Fields.Delete inside nested BeginTrans (depth > 1) is not recorded"));
         }
         if (SharedHold(tableDef.Name) != TableHold.None)
         {
@@ -4286,7 +4286,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
             {
                 return CallResult.Fail(Failure.NotImplemented(staleRefused));
             }
-            if (refused.Error is null && tableDef.Definition is { } mdbDef)
+            if (refused.Error is null && workspace.Depth == 0 && tableDef.Definition is { } mdbDef)
             {
                 if (targetCol is null)
                 {
@@ -4305,13 +4305,17 @@ internal sealed unsafe class DatabaseObject : DaoObject
             };
         }
         AcceptOutcome accepted = outcome.Accepted;
-        if (outcome.PublishedAny)
+        if (workspace.Depth == 0 && outcome.PublishedAny)
         {
             _session.LastDeferredFieldAppendPage = null;
             if (SchemaPublished(outcome.ExtentPages) is { } stale)
             {
                 return CallResult.Fail(Failure.NotImplemented(stale));
             }
+        }
+        else if (workspace.Depth > 0 && accepted.Accepted)
+        {
+            ClearSameWorkspaceOverlaySchemaCaches();
         }
         else if (accepted.Accepted)
         {

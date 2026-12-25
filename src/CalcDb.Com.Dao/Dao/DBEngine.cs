@@ -334,8 +334,35 @@ internal sealed class EngineState(HostBinding binding) : IPublicationTarget
     /// <summary>ACE default <c>dbMaxLocksPerFile</c> (evidence/r-q94-ready-gate/maxlocksperfile-and-copyfromrecordset-shape-accdb 53113f13f1.a1 call 132).</summary>
     internal const int DefaultMaxLocksPerFile = 9500;
 
+    /// <summary>Default <see cref="PageCache"/> frame cap (16,384 × 4 KiB = 64 MiB demand-allocated slabs).</summary>
+    internal const int DefaultMaxBufferFrames = 16_384;
+
+    /// <summary>Minimum <see cref="PageCache"/> frame cap (64 × 4 KiB = 256 KiB) when configured via <c>dbMaxBufferSize</c>.</summary>
+    internal const int MinMaxBufferFrames = 64;
+
+    /// <summary>Maximum <see cref="PageCache"/> frame cap (131,072 × 4 KiB = 512 MiB) when configured via <c>dbMaxBufferSize</c>.</summary>
+    internal const int MaxMaxBufferFrames = 131_072;
+
     /// <summary>Current per-file lock limit configured via <c>DBEngine.SetOption(dbMaxLocksPerFile=62, value)</c>.</summary>
     public int MaxLocksPerFile { get; private set; } = DefaultMaxLocksPerFile;
+
+    /// <summary>Current <c>dbMaxBufferSize</c> value in KiB (<c>0</c> = default), configured via <c>DBEngine.SetOption(dbMaxBufferSize=8, value)</c>.</summary>
+    public int MaxBufferSizeKb { get; private set; }
+
+    /// <summary>
+    /// Effective <see cref="PageCache"/> frame cap for newly opened DAO sessions, derived from <see cref="MaxBufferSizeKb"/>:
+    /// <c>0</c> restores <see cref="DefaultMaxBufferFrames"/> (16,384 frames = 64 MiB); positive KiB maps to
+    /// <c>Math.Clamp(kb / 4, 64, 131_072)</c> frames.
+    /// </summary>
+    public int CacheFrames => MaxBufferSizeKb > 0
+        ? Math.Clamp(MaxBufferSizeKb / 4, MinMaxBufferFrames, MaxMaxBufferFrames)
+        : DefaultMaxBufferFrames;
+
+    /// <summary>
+    /// Set <c>dbMaxBufferSize</c> (option 8, in KiB) for newly opened DAO sessions; non-positive values (<c>&lt;= 0</c>)
+    /// restore the default (<see cref="DefaultMaxBufferFrames"/>).
+    /// </summary>
+    public void SetMaxBufferSizeKb(int value) => MaxBufferSizeKb = value > 0 ? value : 0;
 
     /// <summary>Set <c>dbMaxLocksPerFile</c> on this engine and on every Workspace's coordinator (those made later included); non-positive values restore ACE's default (<see cref="DefaultMaxLocksPerFile"/>).</summary>
     public void SetMaxLocksPerFile(int value)
@@ -1229,6 +1256,10 @@ internal sealed unsafe class DBEngineObject : DaoObject
                     else if (option.Value == MaxLocksPerFileOption)
                     {
                         Engine.SetMaxLocksPerFile(value);
+                    }
+                    else if (option.Value == MaxBufferSizeOption)
+                    {
+                        Engine.SetMaxBufferSizeKb(value);
                     }
                     return CallResult.Nothing;
                 }

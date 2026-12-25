@@ -156,125 +156,43 @@ internal static class AdoSchema
         }
     }
 
-    private static bool IsSystemTable(CatalogEntry entry) =>
-        (entry.Flags & unchecked((int)0x80000002)) != 0
-        || entry.Name.StartsWith("MSys", StringComparison.OrdinalIgnoreCase);
+    private static SchemaCatalogSource CreateCatalogSource(AdoOpenSession session) =>
+        new()
+        {
+            Catalog = session.Catalog,
+            Format = session.Format,
+            Queries = session.Queries,
+            ResolveDefinition = entry => (session.Definition(entry, out string? err), err),
+            ResolveBlob = entry => session.Blob(entry, out _),
+            FindSavedQuery = session.FindSavedQuery,
+            SqlWithViews = session.SqlWithViews,
+        };
 
-    internal static string ClassifyLocalTableType(CatalogEntry entry)
-    {
-        if ((entry.Flags & unchecked((int)0x80000000)) != 0)
-        {
-            return "SYSTEM TABLE";
-        }
-        if ((entry.Flags & 0x02) != 0)
-        {
-            return "ACCESS TABLE";
-        }
-        return entry.Name.StartsWith("MSys", StringComparison.OrdinalIgnoreCase)
-            ? "SYSTEM TABLE"
-            : "TABLE";
-    }
+    internal static string ClassifyLocalTableType(CatalogEntry entry) =>
+        SchemaCatalogMetadata.ClassifyLocalTableType(entry);
 
-    private static bool IsComplexBackingIndex(TableDefinition def, PhysicalIndex phys)
-    {
-        if ((phys.ExtendedFlags & 0x02) != 0)
-        {
-            return true;
-        }
-        foreach (IndexColumn ixCol in phys.Columns)
-        {
-            foreach (ColumnDescriptor col in def.Columns)
-            {
-                if (col.PhysicalNumber == ixCol.PhysicalNumber && col.TypeCode == NativeTypes.Complex)
-                {
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
+    private static bool IsComplexBackingIndex(TableDefinition def, PhysicalIndex phys) =>
+        SchemaCatalogMetadata.IsComplexBackingIndex(def, phys);
 
     private static bool IsSelectViewCandidate(SavedQuery query) =>
-        query.Family == QueryFamily.Select && query.DeclaredParameters.Count == 0;
+        SchemaCatalogMetadata.IsSelectViewCandidate(query);
 
-    internal static bool IsZeroParamView(AdoOpenSession session, SavedQuery query)
-    {
-        if (!IsSelectViewCandidate(query))
-        {
-            return false;
-        }
-        RenderedSql rendered = QuerySql.Render(query);
-        if (rendered.Text is not { } sql)
-        {
-            return false;
-        }
-        using BoundSelect? plan = BoundSelect.Prepare(sql, session.SqlWithViews, out _, ansi92Like: true);
-        return plan is not null && plan.Parameters.Count == 0;
-    }
+    internal static bool IsZeroParamView(AdoOpenSession session, SavedQuery query) =>
+        SchemaCatalogMetadata.IsZeroParamView(CreateCatalogSource(session), query);
 
-    private static string? ReadObjectDescription(AdoOpenSession session, CatalogEntry entry)
-    {
-        PropertyBlob? blob = session.Blob(entry, out _);
-        if (blob?.ObjectMap is not { } map)
-        {
-            return null;
-        }
-        StoredProperty? prop = map.Properties.FirstOrDefault(p => string.Equals(p.Name, "Description", StringComparison.OrdinalIgnoreCase));
-        if (prop is null)
-        {
-            return null;
-        }
-        PropertyValue val = PropertyBlob.Decode(prop);
-        return val.Failure is null ? val.Text : null;
-    }
+    private static string? ReadObjectDescription(AdoOpenSession session, CatalogEntry entry) =>
+        SchemaCatalogMetadata.ReadObjectDescription(CreateCatalogSource(session), entry);
 
     internal static (bool HasDefault, string? DefaultText, bool Required, string? Description) ReadColumnProps(
         PropertyBlob? blob,
         string columnName)
     {
-        if (blob?.Map(PropertySectionKind.ColumnValues, columnName) is not { } map)
-        {
-            return (false, null, false, null);
-        }
-        bool hasDefault = false;
-        string? defaultText = null;
-        bool required = false;
-        string? description = null;
-        foreach (StoredProperty prop in map.Properties)
-        {
-            if (string.Equals(prop.Name, "DefaultValue", StringComparison.OrdinalIgnoreCase))
-            {
-                PropertyValue v = PropertyBlob.Decode(prop);
-                if (v.Failure is null && !string.IsNullOrEmpty(v.Text))
-                {
-                    hasDefault = true;
-                    defaultText = v.Text;
-                }
-            }
-            else if (string.Equals(prop.Name, "Required", StringComparison.OrdinalIgnoreCase))
-            {
-                PropertyValue v = PropertyBlob.Decode(prop);
-                if (v.Failure is null && v.Boolean)
-                {
-                    required = true;
-                }
-            }
-            else if (string.Equals(prop.Name, "Description", StringComparison.OrdinalIgnoreCase))
-            {
-                PropertyValue v = PropertyBlob.Decode(prop);
-                if (v.Failure is null && v.Text is not null)
-                {
-                    description = v.Text;
-                }
-            }
-        }
-        return (hasDefault, defaultText, required, description);
+        SchemaColumnProperties props = SchemaCatalogMetadata.ReadColumnProperties(blob, columnName);
+        return (props.HasDefault, props.DefaultText, props.Required, props.Description);
     }
 
     private static List<CatalogEntry> GetUserTables(AdoOpenSession session) =>
-        [.. session.Catalog.LocalTables(session.Format)
-            .Where(e => !IsSystemTable(e))
-            .OrderBy(e => e.Name, StringComparer.OrdinalIgnoreCase)];
+        SchemaCatalogMetadata.GetUserTables(CreateCatalogSource(session));
 
     // -------------------------------------------------------------------------
     // 1. adSchemaTables (20) — 9 columns
@@ -295,63 +213,22 @@ internal static class AdoSchema
 
     private static MemoryRowSource? BuildTables(AdoOpenSession session, out Failure? refusal)
     {
-        refusal = null;
-        var entries = new List<(string Name, string TableType, CatalogEntry Entry)>();
-        if (session.Catalog.TablesContainer is int container)
+        if (!SchemaCatalogMetadata.TryBuildTables(CreateCatalogSource(session), refuseOdbcLinkedTables: true, out List<SchemaTableEntry> entries, out refusal))
         {
-            foreach (CatalogEntry entry in session.Catalog.Entries)
-            {
-                if (entry.ParentId != container)
-                {
-                    continue;
-                }
-                if (entry.Type == session.Format.Catalog.LocalTableType)
-                {
-                    // MSysComplexType_* system tables carry ComplexTypeObjectFlag (0x00030000) and are omitted from
-                    // adSchemaTables (r-q54-excl-ddl-ix-cmd/ado-openschema-accdb, r-oledb-odbc/schema-tables).
-                    if ((entry.Flags & 0x00030000) == 0x00030000)
-                    {
-                        continue;
-                    }
-                    string tableType = ClassifyLocalTableType(entry);
-                    entries.Add((entry.Name, tableType, entry));
-                }
-                else if (entry.Type == 6)
-                {
-                    // r-enc-link/public-views: native linked table (Type 6) has TABLE_TYPE = "LINK".
-                    entries.Add((entry.Name, "LINK", entry));
-                }
-                else if (entry.Type == 4)
-                {
-                    refusal = Failure.NotModelled(
-                        "NotModelled.AdoOpenSchemaOdbcLinkedTable",
-                        $"adSchemaTables on ODBC linked table '{entry.Name}' (MSysObjects Type=4) is not recorded");
-                    return null;
-                }
-                else if (entry.Type == 5)
-                {
-                    if (session.FindSavedQuery(entry.Name) is { } sq && IsZeroParamView(session, sq))
-                    {
-                        entries.Add((entry.Name, "VIEW", entry));
-                    }
-                }
-            }
+            return null;
         }
 
-        entries.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name));
-
         var rows = new List<MemoryCell[]>(entries.Count);
-        foreach ((string name, string tableType, CatalogEntry entry) in entries)
+        foreach (SchemaTableEntry entry in entries)
         {
-            string? descr = ReadObjectDescription(session, entry);
             rows.Add(
             [
                 CellNull(),
                 CellNull(),
-                CellText(name),
-                CellText(tableType),
+                CellText(entry.Name),
+                CellText(entry.TableType),
                 CellNull(),
-                CellText(descr),
+                CellText(entry.Description),
                 CellNull(),
                 CellDateBits(entry.DateCreateBits),
                 CellDateBits(entry.DateUpdateBits),
@@ -398,263 +275,51 @@ internal static class AdoSchema
 
     private static MemoryRowSource? BuildColumns(AdoOpenSession session, out Failure? refusal)
     {
-        refusal = null;
-        using var builder = new SchemaRowsetBuilder();
-        var items = new List<(string TableName, string ColumnName, MemoryCell[] Row)>();
-
-        // Local user tables
-        foreach (CatalogEntry entry in GetUserTables(session))
+        var options = new SchemaColumnsOptions(
+            IncludeSystemTables: false,
+            IncludeViews: true,
+            StrictAdoRefusals: true);
+        if (!SchemaCatalogMetadata.TryBuildColumns(CreateCatalogSource(session), options, out List<SchemaColumnEntry> entries, out refusal))
         {
-            if (session.Definition(entry, out string? defErr) is not { } def)
-            {
-                refusal = Failure.NotModelled(
-                    "NotModelled.AdoOpenSchemaColumns",
-                    defErr ?? $"adSchemaColumns could not read definition for '{entry.Name}'");
-                return null;
-            }
-            PropertyBlob? blob = session.Blob(entry, out _);
-            int ordinalOneBased = 0;
-            for (int i = 0; i < def.Columns.Count; i++)
-            {
-                ColumnDescriptor col = def.Columns[i];
-                if (col.TypeCode == NativeTypes.Complex && (col.ExtendedFlags & 0x20) != 0)
-                {
-                    // Skip hidden internal complex version-history backing columns (matching TableDefObject.IsVisibleTableDefColumn / AdoxTablesObject.IsVisibleTableColumn).
-                    continue;
-                }
-                ordinalOneBased++;
-                (bool hasDefault, string? defaultText, bool required, string? descr) = ReadColumnProps(blob, col.Name);
-                MemoryCell[]? row = BuildColumnRow(
-                    entry.Name,
-                    col.Name,
-                    ordinalOneBased: ordinalOneBased,
-                    col,
-                    isView: false,
-                    hasDefault,
-                    defaultText,
-                    required,
-                    descr,
-                    out refusal);
-                if (row is null)
-                {
-                    return null;
-                }
-                items.Add((entry.Name, col.Name, builder.Track(row)));
-            }
-        }
-
-        // Views (saved zero-parameter SELECT queries; UNION queries excluded per BUG-HRV-011)
-        if (session.Queries is not null)
-        {
-            foreach (SavedQuery sq in session.Queries.Queries)
-            {
-                if (!IsSelectViewCandidate(sq))
-                {
-                    continue;
-                }
-                RenderedSql rendered = QuerySql.Render(sq);
-                if (rendered.Text is not { } sql)
-                {
-                    continue;
-                }
-                using BoundSelect? plan = BoundSelect.Prepare(sql, session.SqlWithViews, out _, ansi92Like: true);
-                if (plan is null || plan.Parameters.Count > 0)
-                {
-                    continue;
-                }
-                for (int i = 0; i < plan.Columns.Count; i++)
-                {
-                    ResultColumn rc = plan.Columns[i];
-                    if (ResolveViewColumnDescriptor(session, rc) is not { } colDesc)
-                    {
-                        refusal = Failure.NotModelled(
-                            "NotModelled.AdoOpenSchemaViewExpressionColumn",
-                            $"adSchemaColumns for computed view column '{sq.Name}.{rc.Name}' is not recorded");
-                        return null;
-                    }
-                    MemoryCell[]? row = BuildColumnRow(
-                        sq.Name,
-                        rc.Name,
-                        ordinalOneBased: i + 1,
-                        colDesc,
-                        isView: true,
-                        hasDefault: false,
-                        defaultText: null,
-                        required: false,
-                        description: null,
-                        out refusal);
-                    if (row is null)
-                    {
-                        return null;
-                    }
-                    items.Add((sq.Name, rc.Name, builder.Track(row)));
-                }
-            }
-        }
-
-        items.Sort((a, b) =>
-        {
-            int cmp = StringComparer.OrdinalIgnoreCase.Compare(a.TableName, b.TableName);
-            return cmp != 0 ? cmp : StringComparer.OrdinalIgnoreCase.Compare(a.ColumnName, b.ColumnName);
-        });
-
-        var rows = new List<MemoryCell[]>(items.Count);
-        foreach (var item in items)
-        {
-            rows.Add(item.Row);
-        }
-        return builder.Commit(ColumnsSchemaColumns, rows);
-    }
-
-    private static MemoryCell[]? BuildColumnRow(
-        string tableName,
-        string columnName,
-        int ordinalOneBased,
-        ColumnDescriptor col,
-        bool isView,
-        bool hasDefault,
-        string? defaultText,
-        bool required,
-        string? description,
-        out Failure? refusal)
-    {
-        refusal = null;
-        byte typeCode = col.CalculatedResultType ?? col.TypeCode;
-        if (typeCode == NativeTypes.Text && col.IsFixed)
-        {
-            refusal = Failure.NotModelled(
-                "NotModelled.AdoOpenSchemaColumnFixedChar",
-                $"OpenSchema(adSchemaColumns) for fixed-length NCHAR column '{col.Name}' is not recorded");
             return null;
         }
-        bool isNullable = typeCode != NativeTypes.Boolean && !col.IsAutoNumber && (!required || isView);
 
-        bool isLong = typeCode is NativeTypes.Memo or NativeTypes.Ole;
-        bool isVar = typeCode is NativeTypes.Text or NativeTypes.Binary;
-        // DBCOLUMNFLAGS (r-oledb-odbc/schema-columns, r-q54-excl-ddl-ix-cmd/ado-openschema-accdb, ado-openschema-mdb):
-        // Base table: Fixed nullable=122, Fixed non-null=90, Var nullable=106, Var non-null=74, Long nullable=234, Long non-null=202
-        // View: Fixed nullable=118, Fixed non-null Boolean=86 (AutoNumber=90), Var nullable=102, Long nullable=230
-        int flags;
-        if (isLong)
+        var rows = new List<MemoryCell[]>(entries.Count);
+        foreach (SchemaColumnEntry c in entries)
         {
-            flags = isNullable ? (isView ? 230 : 234) : 202;
+            rows.Add(
+            [
+                CellNull(),                                                                      // 0 TABLE_CATALOG
+                CellNull(),                                                                      // 1 TABLE_SCHEMA
+                CellText(c.TableName),                                                           // 2 TABLE_NAME
+                CellText(c.ColumnName),                                                          // 3 COLUMN_NAME
+                CellNull(),                                                                      // 4 COLUMN_GUID
+                CellNull(),                                                                      // 5 COLUMN_PROPID
+                CellDouble(c.OrdinalPosition),                                                   // 6 ORDINAL_POSITION (declared 19, runtime VT_R8)
+                CellBool(c.HasDefault),                                                          // 7 COLUMN_HASDEFAULT
+                CellText(c.DefaultText),                                                         // 8 COLUMN_DEFAULT
+                CellDouble(c.ColumnFlags),                                                       // 9 COLUMN_FLAGS (declared 19, runtime VT_R8)
+                CellBool(c.IsNullable),                                                          // 10 IS_NULLABLE
+                CellInt32(c.DataType),                                                           // 11 DATA_TYPE (declared 18, runtime VT_I4)
+                CellNull(),                                                                      // 12 TYPE_GUID
+                c.CharacterMaximumLength is ulong cm ? CellDouble(cm) : CellNull(),              // 13 CHARACTER_MAXIMUM_LENGTH (declared 19, runtime VT_R8)
+                c.CharacterOctetLength is ulong co ? CellDouble(co) : CellNull(),                // 14 CHARACTER_OCTET_LENGTH (declared 19, runtime VT_R8)
+                c.NumericPrecision is ushort np ? CellInt32(np) : CellNull(),                    // 15 NUMERIC_PRECISION (declared 18, runtime VT_I4)
+                c.NumericScale is short ns ? CellInt16(ns) : CellNull(),                         // 16 NUMERIC_SCALE (declared 2, runtime VT_I2)
+                c.DateTimePrecision is uint dp ? CellDouble(dp) : CellNull(),                    // 17 DATETIME_PRECISION (declared 19, runtime VT_R8)
+                CellNull(),                                                                      // 18 CHARACTER_SET_CATALOG
+                CellNull(),                                                                      // 19 CHARACTER_SET_SCHEMA
+                CellNull(),                                                                      // 20 CHARACTER_SET_NAME
+                CellNull(),                                                                      // 21 COLLATION_CATALOG
+                CellNull(),                                                                      // 22 COLLATION_SCHEMA
+                CellNull(),                                                                      // 23 COLLATION_NAME
+                CellNull(),                                                                      // 24 DOMAIN_CATALOG
+                CellNull(),                                                                      // 25 DOMAIN_SCHEMA
+                CellNull(),                                                                      // 26 DOMAIN_NAME
+                CellText(c.Description),                                                         // 27 DESCRIPTION
+            ]);
         }
-        else if (isVar)
-        {
-            flags = isNullable ? (isView ? 102 : 106) : 74;
-        }
-        else
-        {
-            flags = isNullable ? (isView ? 118 : 122) : (isView && !col.IsAutoNumber ? 86 : 90);
-        }
-
-        int dataType;
-        MemoryCell? charMax = null;
-        MemoryCell? charOctet = null;
-        MemoryCell? numPrec = null;
-        MemoryCell? numScale = null;
-        MemoryCell? dtPrec = null;
-
-        switch (typeCode)
-        {
-            case NativeTypes.Boolean:
-                dataType = 11;
-                charMax = CellDouble(2);
-                break;
-            case NativeTypes.Byte:
-                dataType = 17;
-                numPrec = CellInt32(3);
-                break;
-            case NativeTypes.Integer:
-                dataType = 2;
-                numPrec = CellInt32(5);
-                break;
-            case NativeTypes.Long:
-                dataType = 3;
-                numPrec = CellInt32(10);
-                break;
-            case NativeTypes.Single:
-                dataType = 4;
-                numPrec = CellInt32(7);
-                break;
-            case NativeTypes.Double:
-                dataType = 5;
-                numPrec = CellInt32(15);
-                break;
-            case NativeTypes.Currency:
-                dataType = 6;
-                numPrec = CellInt32(19);
-                break;
-            case NativeTypes.DateTime:
-                dataType = 7;
-                dtPrec = CellDouble(0);
-                break;
-            case NativeTypes.Guid:
-                dataType = 72;
-                break;
-            case NativeTypes.Numeric:
-                dataType = 131;
-                numPrec = CellInt32(col.NumericPrecision);
-                numScale = CellInt16(col.NumericScale);
-                break;
-            case NativeTypes.Text:
-                dataType = 130; // DBTYPE_WSTR
-                charMax = CellDouble(col.Length / 2);
-                charOctet = CellDouble(col.Length);
-                break;
-            case NativeTypes.Memo:
-                dataType = 130;
-                charMax = CellDouble(0);
-                charOctet = CellDouble(0);
-                break;
-            case NativeTypes.Binary:
-                dataType = 128; // DBTYPE_BYTES
-                charMax = CellDouble(col.Length);
-                charOctet = CellDouble(col.Length);
-                break;
-            case NativeTypes.Ole:
-                dataType = 128;
-                charMax = CellDouble(0);
-                charOctet = CellDouble(0);
-                break;
-            default:
-                refusal = Failure.NotModelled(
-                    "NotModelled.AdoOpenSchemaColumnType",
-                    $"adSchemaColumns for column '{tableName}.{columnName}' with native type code {typeCode} is not recorded");
-                return null;
-        }
-
-        return
-        [
-            CellNull(),                          // 0 TABLE_CATALOG
-            CellNull(),                          // 1 TABLE_SCHEMA
-            CellText(tableName),                 // 2 TABLE_NAME
-            CellText(columnName),                // 3 COLUMN_NAME
-            CellNull(),                          // 4 COLUMN_GUID
-            CellNull(),                          // 5 COLUMN_PROPID
-            CellDouble(ordinalOneBased),         // 6 ORDINAL_POSITION (declared 19, runtime VT_R8)
-            CellBool(hasDefault),                // 7 COLUMN_HASDEFAULT
-            CellText(defaultText),               // 8 COLUMN_DEFAULT
-            CellDouble(flags),                   // 9 COLUMN_FLAGS (declared 19, runtime VT_R8)
-            CellBool(isNullable),                // 10 IS_NULLABLE
-            CellInt32(dataType),                 // 11 DATA_TYPE (declared 18, runtime VT_I4)
-            CellNull(),                          // 12 TYPE_GUID
-            charMax ?? CellNull(),               // 13 CHARACTER_MAXIMUM_LENGTH (declared 19, runtime VT_R8)
-            charOctet ?? CellNull(),             // 14 CHARACTER_OCTET_LENGTH (declared 19, runtime VT_R8)
-            numPrec ?? CellNull(),               // 15 NUMERIC_PRECISION (declared 18, runtime VT_I4)
-            numScale ?? CellNull(),              // 16 NUMERIC_SCALE (declared 2, runtime VT_I2)
-            dtPrec ?? CellNull(),                // 17 DATETIME_PRECISION (declared 19, runtime VT_R8)
-            CellNull(),                          // 18 CHARACTER_SET_CATALOG
-            CellNull(),                          // 19 CHARACTER_SET_SCHEMA
-            CellNull(),                          // 20 CHARACTER_SET_NAME
-            CellNull(),                          // 21 COLLATION_CATALOG
-            CellNull(),                          // 22 COLLATION_SCHEMA
-            CellNull(),                          // 23 COLLATION_NAME
-            CellNull(),                          // 24 DOMAIN_CATALOG
-            CellNull(),                          // 25 DOMAIN_SCHEMA
-            CellNull(),                          // 26 DOMAIN_NAME
-            CellText(description),               // 27 DESCRIPTION
-        ];
+        return MemoryRowSource.FromRows(ColumnsSchemaColumns, rows);
     }
 
     // -------------------------------------------------------------------------
@@ -692,110 +357,44 @@ internal static class AdoSchema
 
     private static MemoryRowSource? BuildIndexes(AdoOpenSession session, out Failure? refusal)
     {
-        refusal = null;
-        using var builder = new SchemaRowsetBuilder();
-        var items = new List<(bool IsPk, bool IsUnique, string TableName, string IndexName, int Ordinal, MemoryCell[] Row)>();
-        IndexDescriptorRules ixRules = session.Format.IndexDescriptor;
-
-        foreach (CatalogEntry entry in GetUserTables(session))
+        if (!SchemaCatalogMetadata.TryBuildIndexes(CreateCatalogSource(session), strictAdoRefusals: true, out List<SchemaIndexEntry> entries, out refusal))
         {
-            if (session.Definition(entry, out string? defErr) is not { } def)
-            {
-                refusal = Failure.NotModelled(
-                    "NotModelled.AdoOpenSchemaIndexes",
-                    defErr ?? $"adSchemaIndexes could not read definition for '{entry.Name}'");
-                return null;
-            }
-            var physByNum = def.PhysicalIndexes.ToDictionary(static p => p.Number);
-            var colByPhys = def.Columns.ToDictionary(static c => c.PhysicalNumber);
-
-            foreach (LogicalIndex logical in def.LogicalIndexes)
-            {
-                // Skip internal parent-side FK back-reference indexes (e.g. ".rD"; r-q54-excl-ddl-ix-cmd/ado-openschema-mdb, r-oledb-odbc/schema-keys-indexes).
-                if (logical.Name.StartsWith('.'))
-                {
-                    continue;
-                }
-                if (!physByNum.TryGetValue(logical.PhysicalNumber, out PhysicalIndex? phys))
-                {
-                    continue;
-                }
-                if (IsComplexBackingIndex(def, phys))
-                {
-                    continue;
-                }
-                if (phys.IgnoreNulls(ixRules))
-                {
-                    refusal = Failure.NotModelled(
-                        "NotModelled.AdoOpenSchemaIndexIgnoreNulls",
-                        $"adSchemaIndexes NULLS flag for IgnoreNulls index '{entry.Name}.{logical.Name}' is not recorded");
-                    return null;
-                }
-                bool isPk = logical.IndexType == ixRules.PrimaryKeyType;
-                bool isUnique = phys.Unique(ixRules);
-                int nullsVal = phys.Required(ixRules) ? 1 : 0;
-
-                for (int k = 0; k < phys.Columns.Count; k++)
-                {
-                    IndexColumn ixCol = phys.Columns[k];
-                    string colName = colByPhys.TryGetValue(ixCol.PhysicalNumber, out ColumnDescriptor? cd) ? cd.Name : "";
-                    short collation = ixCol.Ascending ? (short)1 : (short)2;
-                    int ord = k + 1;
-
-                    MemoryCell[] row = builder.Track(
-                    [
-                        CellNull(),                          // 0 TABLE_CATALOG
-                        CellNull(),                          // 1 TABLE_SCHEMA
-                        CellText(entry.Name),                // 2 TABLE_NAME
-                        CellNull(),                          // 3 INDEX_CATALOG
-                        CellNull(),                          // 4 INDEX_SCHEMA
-                        CellText(logical.Name),              // 5 INDEX_NAME
-                        CellBool(isPk),                      // 6 PRIMARY_KEY
-                        CellBool(isUnique),                  // 7 UNIQUE
-                        CellBool(false),                     // 8 CLUSTERED
-                        CellInt32(1),                        // 9 TYPE (DBPROPVAL_IT_BTREE, declared 18, runtime VT_I4)
-                        CellInt32(100),                      // 10 FILL_FACTOR
-                        CellInt32(4096),                     // 11 INITIAL_SIZE
-                        CellInt32(nullsVal),                 // 12 NULLS (1=DISALLOW on PK/Required, 0=ALLOW)
-                        CellBool(false),                     // 13 SORT_BOOKMARKS
-                        CellBool(true),                      // 14 AUTO_UPDATE
-                        CellInt32(4),                        // 15 NULL_COLLATION (DBPROPVAL_NC_LOW)
-                        CellDouble(ord),                     // 16 ORDINAL_POSITION (declared 19, runtime VT_R8)
-                        CellText(colName),                   // 17 COLUMN_NAME
-                        CellNull(),                          // 18 COLUMN_GUID
-                        CellNull(),                          // 19 COLUMN_PROPID
-                        CellInt16(collation),                // 20 COLLATION (1=ASC, 2=DESC)
-                        CellDecimalUInt(phys.UniqueEntryCount), // 21 CARDINALITY (declared 21, runtime VT_DECIMAL scale 0)
-                        CellInt32(1),                        // 22 PAGES
-                        CellNull(),                          // 23 FILTER_CONDITION
-                        CellBool(true),                      // 24 INTEGRATED
-                    ]);
-                    items.Add((isPk, isUnique, entry.Name, logical.Name, ord, row));
-                }
-            }
+            return null;
         }
 
-        // Ordering (BUG-SMP-007 / lab-smp-b2, r-oledb-odbc/schema-keys-indexes):
-        // PRIMARY_KEY desc, UNIQUE desc, INDEX_NAME asc, TABLE_NAME asc, ORDINAL_POSITION asc.
-        items.Sort((a, b) =>
+        var rows = new List<MemoryCell[]>(entries.Count);
+        foreach (SchemaIndexEntry ix in entries)
         {
-            int cmp = b.IsPk.CompareTo(a.IsPk);
-            if (cmp != 0) return cmp;
-            cmp = b.IsUnique.CompareTo(a.IsUnique);
-            if (cmp != 0) return cmp;
-            cmp = StringComparer.OrdinalIgnoreCase.Compare(a.IndexName, b.IndexName);
-            if (cmp != 0) return cmp;
-            cmp = StringComparer.OrdinalIgnoreCase.Compare(a.TableName, b.TableName);
-            if (cmp != 0) return cmp;
-            return a.Ordinal.CompareTo(b.Ordinal);
-        });
-
-        var rows = new List<MemoryCell[]>(items.Count);
-        foreach (var item in items)
-        {
-            rows.Add(item.Row);
+            rows.Add(
+            [
+                CellNull(),                               // 0 TABLE_CATALOG
+                CellNull(),                               // 1 TABLE_SCHEMA
+                CellText(ix.TableName),                   // 2 TABLE_NAME
+                CellNull(),                               // 3 INDEX_CATALOG
+                CellNull(),                               // 4 INDEX_SCHEMA
+                CellText(ix.IndexName),                   // 5 INDEX_NAME
+                CellBool(ix.IsPrimaryKey),                // 6 PRIMARY_KEY
+                CellBool(ix.IsUnique),                    // 7 UNIQUE
+                CellBool(false),                          // 8 CLUSTERED
+                CellInt32(1),                             // 9 TYPE (DBPROPVAL_IT_BTREE, declared 18, runtime VT_I4)
+                CellInt32(100),                           // 10 FILL_FACTOR
+                CellInt32(4096),                          // 11 INITIAL_SIZE
+                CellInt32(ix.IsRequired ? 1 : 0),         // 12 NULLS (1=DISALLOW on PK/Required, 0=ALLOW)
+                CellBool(false),                          // 13 SORT_BOOKMARKS
+                CellBool(true),                           // 14 AUTO_UPDATE
+                CellInt32(4),                             // 15 NULL_COLLATION (DBPROPVAL_NC_LOW)
+                CellDouble(ix.OrdinalPosition),           // 16 ORDINAL_POSITION (declared 19, runtime VT_R8)
+                CellText(ix.ColumnName),                  // 17 COLUMN_NAME
+                CellNull(),                               // 18 COLUMN_GUID
+                CellNull(),                               // 19 COLUMN_PROPID
+                CellInt16(ix.Collation),                  // 20 COLLATION (1=ASC, 2=DESC)
+                CellDecimalUInt(ix.Cardinality),          // 21 CARDINALITY (declared 21, runtime VT_DECIMAL scale 0)
+                CellInt32(1),                             // 22 PAGES
+                CellNull(),                               // 23 FILTER_CONDITION
+                CellBool(true),                           // 24 INTEGRATED
+            ]);
         }
-        return builder.Commit(IndexesColumns, rows);
+        return MemoryRowSource.FromRows(IndexesColumns, rows);
     }
 
     // -------------------------------------------------------------------------
@@ -816,64 +415,27 @@ internal static class AdoSchema
 
     private static MemoryRowSource? BuildPrimaryKeys(AdoOpenSession session, out Failure? refusal)
     {
-        refusal = null;
-        using var builder = new SchemaRowsetBuilder();
-        var items = new List<(string TableName, string ColumnName, int Ordinal, MemoryCell[] Row)>();
-        byte pkType = session.Format.IndexDescriptor.PrimaryKeyType;
-
-        foreach (CatalogEntry entry in GetUserTables(session))
+        if (!SchemaCatalogMetadata.TryBuildPrimaryKeys(CreateCatalogSource(session), strictAdoRefusals: true, out List<SchemaPrimaryKeyEntry> entries, out refusal))
         {
-            if (session.Definition(entry, out string? defErr) is not { } def)
-            {
-                refusal = Failure.NotModelled(
-                    "NotModelled.AdoOpenSchemaPrimaryKeys",
-                    defErr ?? $"adSchemaPrimaryKeys could not read definition for '{entry.Name}'");
-                return null;
-            }
-            LogicalIndex? pk = def.LogicalIndexes.FirstOrDefault(ix => ix.IndexType == pkType);
-            if (pk is null)
-            {
-                continue;
-            }
-            PhysicalIndex? phys = def.PhysicalIndexes.FirstOrDefault(p => p.Number == pk.PhysicalNumber);
-            if (phys is null)
-            {
-                continue;
-            }
-            var colByPhys = def.Columns.ToDictionary(static c => c.PhysicalNumber);
-            for (int k = 0; k < phys.Columns.Count; k++)
-            {
-                string colName = colByPhys.TryGetValue(phys.Columns[k].PhysicalNumber, out ColumnDescriptor? cd) ? cd.Name : "";
-                int ord = k + 1;
-                items.Add((entry.Name, colName, ord, builder.Track(
-                [
-                    CellNull(),
-                    CellNull(),
-                    CellText(entry.Name),
-                    CellText(colName),
-                    CellNull(),
-                    CellNull(),
-                    CellDouble(ord),
-                    CellText(pk.Name),
-                ])));
-            }
+            return null;
         }
 
-        // BUG-SMP-007 (lab-smp-b2 / OLE DB DBSCHEMA_PRIMARY_KEYS): ordered by (TABLE_NAME ASC, COLUMN_NAME ASC).
-        items.Sort((a, b) =>
+        var rows = new List<MemoryCell[]>(entries.Count);
+        foreach (SchemaPrimaryKeyEntry pk in entries)
         {
-            int cmp = StringComparer.OrdinalIgnoreCase.Compare(a.TableName, b.TableName);
-            if (cmp != 0) return cmp;
-            cmp = StringComparer.OrdinalIgnoreCase.Compare(a.ColumnName, b.ColumnName);
-            return cmp != 0 ? cmp : a.Ordinal.CompareTo(b.Ordinal);
-        });
-
-        var rows = new List<MemoryCell[]>(items.Count);
-        foreach (var item in items)
-        {
-            rows.Add(item.Row);
+            rows.Add(
+            [
+                CellNull(),
+                CellNull(),
+                CellText(pk.TableName),
+                CellText(pk.ColumnName),
+                CellNull(),
+                CellNull(),
+                CellDouble(pk.Ordinal),
+                CellText(pk.PkName),
+            ]);
         }
-        return builder.Commit(PrimaryKeysColumns, rows);
+        return MemoryRowSource.FromRows(PrimaryKeysColumns, rows);
     }
 
     // -------------------------------------------------------------------------
@@ -1915,32 +1477,4 @@ internal static class AdoSchema
         return MemoryRowSource.FromRows(TablesInfoColumns, rows);
     }
 
-    private static ColumnDescriptor? ResolveViewColumnDescriptor(AdoOpenSession session, ResultColumn rc)
-    {
-        if (rc.SourceColumn is { } src)
-        {
-            return src.Column;
-        }
-        // Only direct base-column pass-throughs through nested saved views carry a bound DaoType, non-null stored Size,
-        // and base SourceTable/SourceField; single-column computed expressions (e.g. CStr(ID), ID + 1) set Size == null
-        // in SqlBinder.Computed and must stay refused as NotModelled.AdoOpenSchemaViewExpressionColumn.
-        if (rc.Origin == ColumnOrigin.DerivedColumn
-            && rc.TypeRule == ColumnTypeRule.Bound
-            && rc.Size is int colSize
-            && !string.IsNullOrEmpty(rc.SourceTable)
-            && !string.IsNullOrEmpty(rc.SourceField)
-            && session.SqlWithViews.Table(rc.SourceTable) is { } baseTable)
-        {
-            foreach (ColumnDescriptor col in baseTable.Columns)
-            {
-                if (string.Equals(col.Name, rc.SourceField, StringComparison.OrdinalIgnoreCase)
-                    && ColumnFacts.DaoType(col) == rc.FieldType
-                    && ColumnFacts.Size(col) == colSize)
-                {
-                    return col;
-                }
-            }
-        }
-        return null;
-    }
 }
