@@ -1613,6 +1613,15 @@ internal static class ActionRoute
                             }
                             return boundLockRefusal;
                         }
+                        if (ExternalTableDenyRefusal(database, caller, plan) is { } externalTableRefusal)
+                        {
+                            recordsAffected.Fail();
+                            if (ReferenceEquals(caller, database))
+                            {
+                                database.ClearDdlRecordsAffectedOverride();
+                            }
+                            return externalTableRefusal;
+                        }
                         if (!database.ReadOnly && database.FlushPendingDeferredTableDefForExecute() is { } dmlDeferredOpen)
                         {
                             return dmlDeferredOpen;
@@ -1901,7 +1910,7 @@ internal static class ActionRoute
                 }
                 return true;
             }
-            if (!database.Session.TryAcquireExternalPageLock(page, database.Engine.LockWait, out string holderUser, out string holderMachine))
+            if (!database.Session.TryAcquireExternalPageLock(page, database.Engine.LockWait, out string holderUser, out string holderMachine, out ExternalPageLockConflict pageConflict))
             {
                 for (int i = held.Count - 1; i >= 0; i--)
                 {
@@ -1919,8 +1928,12 @@ internal static class ActionRoute
                         database.ClearDdlRecordsAffectedOverride();
                     }
                     // evidence/r-q96-ready-gate/lock-multiprocess-laccdb-conflicts-and-timeouts-accdb-mdb (95ab69ba01.a1 calls b:20, b:90):
-                    // Execute("UPDATE ...", dbFailOnError) on an externally locked page fails DAO 3260 from DAO.Database.
-                    failure = caller.Fail(3260, DaoErrors.RecordLockedByUser(holderUser, holderMachine));
+                    // Execute("UPDATE ...", dbFailOnError) on an externally page-locked page fails DAO 3260 from DAO.Database;
+                    // evidence/r-lock-3-4-txn/write-timing-ado-lock-mode-row (7d99a0f7bf.a1 calls b:6, b:11):
+                    // against a peer row-level lock (ADO Database Locking Mode = 1), it fails DAO 3218 ("Could not update; currently locked.").
+                    failure = pageConflict == ExternalPageLockConflict.RowLocked
+                        ? caller.Fail(3218, DaoErrors.RecordLocked)
+                        : caller.Fail(3260, DaoErrors.RecordLockedByUser(holderUser, holderMachine));
                     return false;
                 }
                 // evidence/r-lock-3-4-txn/txn-stmt-blocked-in-txn (3f3c4fb253.a1 calls b:12-16) and
@@ -2053,6 +2066,35 @@ internal static class ActionRoute
         if (plan.SourceSelect is { } src && DenyReadBoundSelect(database, src) is { } readDenied)
         {
             return caller.Fail(3008, DaoErrors.TableAlreadyOpenedExclusively(readDenied));
+        }
+        return null;
+    }
+
+    private static CallResult? ExternalTableDenyRefusal(DatabaseObject database, DaoObject caller, BoundAction plan)
+    {
+        if (!database.Session.HasExternalLockFile)
+        {
+            return null;
+        }
+        if (plan.TargetTable is { FirstPage: > 0 } targetTable
+            && !database.Sql.IsLinkedTargetTable(targetTable)
+            && !database.Session.TryProbeExternalTableForWrite(targetTable.FirstPage, database.Engine.LockWait, out ExternalTableLockConflict conflict, out string holderUser, out string holderMachine))
+        {
+            return conflict == ExternalTableLockConflict.Exclusive
+                ? caller.Fail(3261, DaoErrors.TableExclusivelyLockedByUser(plan.TargetName, holderUser, holderMachine))
+                : caller.Fail(3262, DaoErrors.TableLockedByUser(plan.TargetName, holderUser, holderMachine));
+        }
+        if (plan.SourceSelect is { } src)
+        {
+            foreach (SourceSlot slot in src.Sources)
+            {
+                if (slot.Table is { FirstPage: > 0 } srcTbl
+                    && !database.Sql.IsLinkedTargetTable(srcTbl)
+                    && !database.Session.TryProbeExternalTableNotExclusivelyLocked(srcTbl.FirstPage, database.Engine.LockWait, out string srcUser, out string srcMachine))
+                {
+                    return caller.Fail(3261, DaoErrors.TableExclusivelyLockedByUser(slot.TableName, srcUser, srcMachine));
+                }
+            }
         }
         return null;
     }

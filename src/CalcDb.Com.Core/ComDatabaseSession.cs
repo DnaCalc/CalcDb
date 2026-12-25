@@ -12,6 +12,33 @@ using CalcDb.Values.Windows;
 
 namespace CalcDb.Com;
 
+/// <summary>Classification of an external OS <c>.laccdb</c>/<c>.ldb</c> page/row lock conflict.</summary>
+public enum ExternalPageLockConflict
+{
+    None,
+    PageLocked,
+    RowLocked,
+}
+
+/// <summary>Classification of an external OS <c>.laccdb</c>/<c>.ldb</c> table lock conflict.</summary>
+public enum ExternalTableLockConflict
+{
+    None,
+    Exclusive,
+    InUse,
+}
+
+/// <summary>External OS table lock grants held on behalf of a single open recordset.</summary>
+[Flags]
+public enum ExternalTableHold
+{
+    None = 0,
+    Read = 1,
+    Intent = 2,
+    DenyWrite = 4,
+    DenyRead = 8,
+}
+
 /// <summary>
 /// Native database session core shared by DAO and ADO:
 /// owns the positioned file, optional lock file, page cache, format profile, decoded header, committed catalog snapshot,
@@ -47,10 +74,24 @@ public sealed class ComDatabaseSession : IPublicationTarget
     private LockFile? _writerLockFile;
     private readonly Lock _nativeLockGate = new();
     private readonly Lock _externalRefreshGate = new();
+    private const ulong RowLockBase = 0x3000_0000;
+
+    private static ulong RowLockOffset(ulong pageNumber, int rowSlot) =>
+        checked(RowLockBase + (pageNumber << 9) + (ulong)(uint)rowSlot);
+
+    private static ulong TableWriteIntentExclusiveRangeOffset(ulong tableDefPage) =>
+        checked(LockFile.TableWriteIntentLockBase + (tableDefPage << 9) + 1UL);
+
+    private static ulong RowTrackerKey(ulong pageNumber, int rowSlot) =>
+        checked((pageNumber << 9) + (ulong)(uint)rowSlot);
+
     private WindowsNativeRangeAdapter? _nativeLocks;
-    private readonly Dictionary<ulong, (int RefCount, NativeGrant? ReadGrant, NativeGrant IntentGrant)> _tableOpenLocks = [];
+    private readonly Dictionary<ulong, (int ReadRefCount, int IntentRefCount, NativeGrant? ReadGrant, NativeGrant? IntentGrant)> _tableOpenLocks = [];
+    private readonly Dictionary<ulong, (int RefCount, NativeGrant Grant)> _tableDenyWriteLocks = [];
     private readonly Dictionary<ulong, (int RefCount, NativeGrant Grant)> _tableExclusiveLocks = [];
     private readonly Dictionary<ulong, (int RefCount, NativeGrant Grant)> _pageEditLocks = [];
+    private readonly Dictionary<ulong, (int RefCount, NativeGrant Grant)> _pageSharedRowLocks = [];
+    private readonly Dictionary<(ulong Page, int Row), (int RefCount, NativeGrant Grant)> _rowEditLocks = [];
     private readonly HashSet<ulong> _externalConflictPages = [];
     private readonly HashSet<ulong> _refreshedExternalOsPages = [];
     private ulong _nextNativeLockRequestId;
@@ -144,7 +185,8 @@ public sealed class ComDatabaseSession : IPublicationTarget
     /// in-process contention from cross-process OS locks.
     /// </summary>
     public bool IsExternalPageLockHeldInProcessByOther(ulong pageNumber, EngineKind? requiredHolderKind = null) =>
-        !Exclusive && _fullPath.Length > 0 && SameThreadOsLockTracker.IsHeldByOtherInProcess(this, _fullPath, isTable: false, pageNumber, requiredHolderKind);
+        !Exclusive && _fullPath.Length > 0
+        && SameThreadOsLockTracker.IsHeldByOtherInProcess(this, _fullPath, OsLockKind.PageExclusive, pageNumber, requiredHolderKind);
 
     /// <summary>Read the user and machine name of another active session in the companion lock file.</summary>
     public bool TryReadExternalLockHolder(out string user, out string machine)
@@ -168,9 +210,13 @@ public sealed class ComDatabaseSession : IPublicationTarget
         TryAcquireExternalTableOpenLock(tableDefPage, out _, out _);
 
     /// <summary>Release one ref-count of the OS table-open locks on <paramref name="tableDefPage"/>.</summary>
-    public void ReleaseExternalTableOpenLock(ulong tableDefPage)
+    public void ReleaseExternalTableOpenLock(ulong tableDefPage) =>
+        ReleaseExternalTableOpenLock(tableDefPage, releaseRead: true, releaseIntent: true);
+
+    /// <summary>Release specific ref-counted OS table-open lock components on <paramref name="tableDefPage"/>.</summary>
+    public void ReleaseExternalTableOpenLock(ulong tableDefPage, bool releaseRead, bool releaseIntent)
     {
-        if (tableDefPage == 0)
+        if (tableDefPage == 0 || (!releaseRead && !releaseIntent))
         {
             return;
         }
@@ -180,25 +226,220 @@ public sealed class ComDatabaseSession : IPublicationTarget
             {
                 return;
             }
-            if (existing.RefCount > 1)
+            int nextRead = releaseRead ? Math.Max(0, existing.ReadRefCount - 1) : existing.ReadRefCount;
+            int nextIntent = releaseIntent ? Math.Max(0, existing.IntentRefCount - 1) : existing.IntentRefCount;
+            NativeGrant? readGrant = existing.ReadGrant;
+            NativeGrant? intentGrant = existing.IntentGrant;
+            if (nextRead == 0 && readGrant is not null)
             {
-                _tableOpenLocks[tableDefPage] = (existing.RefCount - 1, existing.ReadGrant, existing.IntentGrant);
-                return;
+                _nativeLocks?.Release(readGrant);
+                readGrant = null;
             }
-            _tableOpenLocks.Remove(tableDefPage);
-            if (_fullPath.Length > 0 && !_tableExclusiveLocks.ContainsKey(tableDefPage))
+            if (nextIntent == 0 && intentGrant is not null)
             {
-                SameThreadOsLockTracker.Unregister(this, _fullPath, isTable: true, tableDefPage);
-            }
-            if (_nativeLocks is { } adapter)
-            {
-                adapter.Release(existing.IntentGrant);
-                if (existing.ReadGrant is { } readGrant)
+                _nativeLocks?.Release(intentGrant);
+                intentGrant = null;
+                if (_fullPath.Length > 0)
                 {
-                    adapter.Release(readGrant);
+                    SameThreadOsLockTracker.Unregister(this, _fullPath, OsLockKind.TableOpenIntent, tableDefPage);
+                }
+            }
+            if (nextRead == 0 && nextIntent == 0)
+            {
+                _tableOpenLocks.Remove(tableDefPage);
+                if (_fullPath.Length > 0)
+                {
+                    SameThreadOsLockTracker.Unregister(this, _fullPath, OsLockKind.TableOpen, tableDefPage);
+                }
+            }
+            else
+            {
+                _tableOpenLocks[tableDefPage] = (nextRead, nextIntent, readGrant, intentGrant);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Acquire a ref-counted external OS <c>dbDenyWrite</c> lock across all slots of the write-intent band
+    /// (<c>0x5000_0000</c>) plus this session's read slot (<c>0x4000_0000</c>) on <paramref name="tableDefPage"/>
+    /// (<c>evidence/r-q100-ready-gate/lock-xproc-pessimistic-page-vs-row-and-timeout-accdb-mdb</c> <c>9e1e971ea2.a1</c>
+    /// calls a:74, a:92, b:66..80, a:194, b:203..217; <c>evidence/r-lock-3-4-txn/write-deny-options</c> <c>01b104a62c.a1</c>).
+    /// Blocks peer table-type opens, <c>UPDATE</c>, and second <c>dbDenyWrite</c> with DAO <c>3262</c>, while allowing
+    /// snapshots, <c>dbReadOnly</c> dynasets, and read-only-downgraded rw dynasets (<c>Edit</c> fails <c>3027</c>).
+    /// </summary>
+    public bool TryAcquireExternalTableDenyWriteLock(
+        ulong tableDefPage,
+        LockWaitPolicy waitPolicy,
+        out ExternalTableLockConflict conflict,
+        out string holderUser,
+        out string holderMachine)
+    {
+        conflict = ExternalTableLockConflict.None;
+        holderUser = "admin";
+        holderMachine = Environment.MachineName;
+        if (Exclusive || tableDefPage == 0)
+        {
+            return true;
+        }
+        if (!TryAcquireExternalTableOpenLock(tableDefPage, waitPolicy, readOnly: true, isTableType: false, out _, out conflict, out holderUser, out holderMachine))
+        {
+            return false;
+        }
+        LockFile? lf;
+        WindowsNativeRangeAdapter? adapter;
+        string fullPath;
+        bool temporarilyReleasedOwnIntent = false;
+        lock (_nativeLockGate)
+        {
+            if (_lockFile is null || _nativeLocks is null)
+            {
+                return true;
+            }
+            if (_tableDenyWriteLocks.TryGetValue(tableDefPage, out var existing))
+            {
+                _tableDenyWriteLocks[tableDefPage] = (existing.RefCount + 1, existing.Grant);
+                return true;
+            }
+            if (_tableOpenLocks.TryGetValue(tableDefPage, out var existingOpen) && existingOpen.IntentGrant is { } ownIntent)
+            {
+                _nativeLocks.Release(ownIntent);
+                _tableOpenLocks[tableDefPage] = (existingOpen.ReadRefCount, existingOpen.IntentRefCount, existingOpen.ReadGrant, null);
+                if (_fullPath.Length > 0)
+                {
+                    SameThreadOsLockTracker.Unregister(this, _fullPath, OsLockKind.TableOpenIntent, tableDefPage);
+                }
+                temporarilyReleasedOwnIntent = true;
+            }
+            lf = _lockFile;
+            adapter = _nativeLocks;
+            fullPath = _fullPath;
+        }
+        ulong offset = TableWriteIntentExclusiveRangeOffset(tableDefPage);
+        int retries = Math.Max(0, waitPolicy.Retries);
+        int delayMs = Math.Max(0, (int)waitPolicy.Delay.TotalMilliseconds);
+        for (int attempt = 0; ; attempt++)
+        {
+            NativeRangeAcquireResult res = adapter.Acquire(CreateLockFileRequest(offset, LockFile.MaxSlots, NativeLockMode.Exclusive));
+            if (res.Granted && res.Grant is not null)
+            {
+                lock (_nativeLockGate)
+                {
+                    if (_lockFile is null || _nativeLocks is null)
+                    {
+                        adapter.Release(res.Grant);
+                        return true;
+                    }
+                    if (_tableDenyWriteLocks.TryGetValue(tableDefPage, out var raced))
+                    {
+                        adapter.Release(res.Grant);
+                        _tableDenyWriteLocks[tableDefPage] = (raced.RefCount + 1, raced.Grant);
+                    }
+                    else
+                    {
+                        _tableDenyWriteLocks[tableDefPage] = (1, res.Grant);
+                        if (fullPath.Length > 0)
+                        {
+                            SameThreadOsLockTracker.Register(this, fullPath, OsLockKind.TableDenyWrite, tableDefPage);
+                        }
+                    }
+                }
+                return true;
+            }
+            if (attempt >= retries
+                || (fullPath.Length > 0
+                    && (SameThreadOsLockTracker.IsHeldByOtherOnCurrentThread(this, fullPath, OsLockKind.TableDenyWrite, tableDefPage)
+                        || SameThreadOsLockTracker.IsHeldByOtherOnCurrentThread(this, fullPath, OsLockKind.TableOpenIntent, tableDefPage))))
+            {
+                if (temporarilyReleasedOwnIntent)
+                {
+                    lock (_nativeLockGate)
+                    {
+                        if (_nativeLocks is { } restoreAdapter
+                            && _lockFile is { } restoreLf
+                            && !_tableDenyWriteLocks.ContainsKey(tableDefPage)
+                            && _tableOpenLocks.TryGetValue(tableDefPage, out var restoreOpen)
+                            && restoreOpen.IntentRefCount > 0
+                            && restoreOpen.IntentGrant is null)
+                        {
+                            ulong intentOffset = LockFile.TableWriteIntentLockOffset(tableDefPage, restoreLf.Slot);
+                            NativeRangeAcquireResult restoreRes = restoreAdapter.Acquire(CreateLockFileRequest(intentOffset, 1UL, NativeLockMode.Exclusive));
+                            if (restoreRes.Granted && restoreRes.Grant is not null)
+                            {
+                                _tableOpenLocks[tableDefPage] = (restoreOpen.ReadRefCount, restoreOpen.IntentRefCount, restoreOpen.ReadGrant, restoreRes.Grant);
+                                if (fullPath.Length > 0)
+                                {
+                                    SameThreadOsLockTracker.Register(this, fullPath, OsLockKind.TableOpenIntent, tableDefPage);
+                                }
+                            }
+                        }
+                    }
+                }
+                ReleaseExternalTableOpenLock(tableDefPage, releaseRead: true, releaseIntent: false);
+                conflict = ExternalTableLockConflict.InUse;
+                if (lf.TryFindTableLockHolder(tableDefPage, out string? u, out string? m) && u is not null && m is not null)
+                {
+                    holderUser = u;
+                    holderMachine = m;
+                }
+                else
+                {
+                    TryReadExternalLockHolder(out holderUser, out holderMachine);
+                }
+                return false;
+            }
+            if (delayMs > 0)
+            {
+                Thread.Sleep(delayMs);
+            }
+        }
+    }
+
+    /// <summary>Release one ref-count of a <c>dbDenyWrite</c> lock acquired by <see cref="TryAcquireExternalTableDenyWriteLock"/>.</summary>
+    public void ReleaseExternalTableDenyWriteLock(ulong tableDefPage)
+    {
+        if (tableDefPage == 0)
+        {
+            return;
+        }
+        lock (_nativeLockGate)
+        {
+            if (_tableDenyWriteLocks.TryGetValue(tableDefPage, out var existing))
+            {
+                if (existing.RefCount > 1)
+                {
+                    _tableDenyWriteLocks[tableDefPage] = (existing.RefCount - 1, existing.Grant);
+                }
+                else
+                {
+                    _tableDenyWriteLocks.Remove(tableDefPage);
+                    if (_fullPath.Length > 0)
+                    {
+                        SameThreadOsLockTracker.Unregister(this, _fullPath, OsLockKind.TableDenyWrite, tableDefPage);
+                    }
+                    if (_nativeLocks is { } adapter)
+                    {
+                        adapter.Release(existing.Grant);
+                        if (_lockFile is { } lf
+                            && _tableOpenLocks.TryGetValue(tableDefPage, out var deferredOpen)
+                            && deferredOpen.IntentRefCount > 0
+                            && deferredOpen.IntentGrant is null)
+                        {
+                            ulong intentOffset = LockFile.TableWriteIntentLockOffset(tableDefPage, lf.Slot);
+                            NativeRangeAcquireResult intentRes = adapter.Acquire(CreateLockFileRequest(intentOffset, 1UL, NativeLockMode.Exclusive));
+                            if (intentRes.Granted && intentRes.Grant is not null)
+                            {
+                                _tableOpenLocks[tableDefPage] = (deferredOpen.ReadRefCount, deferredOpen.IntentRefCount, deferredOpen.ReadGrant, intentRes.Grant);
+                                if (_fullPath.Length > 0)
+                                {
+                                    SameThreadOsLockTracker.Register(this, _fullPath, OsLockKind.TableOpenIntent, tableDefPage);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
+        ReleaseExternalTableOpenLock(tableDefPage, releaseRead: true, releaseIntent: false);
     }
 
     /// <summary>
@@ -265,9 +506,9 @@ public sealed class ComDatabaseSession : IPublicationTarget
                     else
                     {
                         _tableExclusiveLocks[tableDefPage] = (1, res.Grant);
-                        if (fullPath.Length > 0 && !_tableOpenLocks.ContainsKey(tableDefPage))
+                        if (fullPath.Length > 0)
                         {
-                            SameThreadOsLockTracker.Register(this, fullPath, isTable: true, tableDefPage);
+                            SameThreadOsLockTracker.Register(this, fullPath, OsLockKind.TableExclusive, tableDefPage);
                         }
                     }
                 }
@@ -275,7 +516,9 @@ public sealed class ComDatabaseSession : IPublicationTarget
                 return true;
             }
             if (attempt >= retries
-                || (fullPath.Length > 0 && SameThreadOsLockTracker.IsHeldByOtherOnCurrentThread(this, fullPath, isTable: true, tableDefPage)))
+                || (fullPath.Length > 0
+                    && (SameThreadOsLockTracker.IsHeldByOtherOnCurrentThread(this, fullPath, OsLockKind.TableOpen, tableDefPage)
+                        || SameThreadOsLockTracker.IsHeldByOtherOnCurrentThread(this, fullPath, OsLockKind.TableExclusive, tableDefPage))))
             {
                 if (lf.TryFindTableLockHolder(tableDefPage, out string? u, out string? m) && u is not null && m is not null)
                 {
@@ -314,22 +557,23 @@ public sealed class ComDatabaseSession : IPublicationTarget
                 return;
             }
             _tableExclusiveLocks.Remove(tableDefPage);
-            if (_fullPath.Length > 0 && !_tableOpenLocks.ContainsKey(tableDefPage))
+            if (_fullPath.Length > 0)
             {
-                SameThreadOsLockTracker.Unregister(this, _fullPath, isTable: true, tableDefPage);
+                SameThreadOsLockTracker.Unregister(this, _fullPath, OsLockKind.TableExclusive, tableDefPage);
             }
             if (_nativeLocks is { } adapter)
             {
                 adapter.Release(existing.Grant);
                 if (_lockFile is { } lf
                     && _tableOpenLocks.TryGetValue(tableDefPage, out var deferredOpen)
+                    && deferredOpen.ReadRefCount > 0
                     && deferredOpen.ReadGrant is null)
                 {
                     ulong readOffset = LockFile.TableReadLockOffset(tableDefPage, lf.Slot);
                     NativeRangeAcquireResult readRes = adapter.Acquire(CreateLockFileRequest(readOffset, 1UL, NativeLockMode.Exclusive));
                     if (readRes.Granted && readRes.Grant is not null)
                     {
-                        _tableOpenLocks[tableDefPage] = (deferredOpen.RefCount, readRes.Grant, deferredOpen.IntentGrant);
+                        _tableOpenLocks[tableDefPage] = (deferredOpen.ReadRefCount, deferredOpen.IntentRefCount, readRes.Grant, deferredOpen.IntentGrant);
                     }
                 }
             }
@@ -345,8 +589,24 @@ public sealed class ComDatabaseSession : IPublicationTarget
         ulong pageNumber,
         LockWaitPolicy waitPolicy,
         out string holderUser,
-        out string holderMachine)
+        out string holderMachine) =>
+        TryAcquireExternalPageLock(pageNumber, waitPolicy, out holderUser, out holderMachine, out _);
+
+    /// <summary>
+    /// Acquire a ref-counted live OS exclusive page lock on <paramref name="pageNumber"/> and distinguish a peer
+    /// exclusive page lock (<see cref="ExternalPageLockConflict.PageLocked"/>, DAO <c>3260</c>) from a peer shared
+    /// row-level page lock (<see cref="ExternalPageLockConflict.RowLocked"/>, DAO <c>3218</c>;
+    /// <c>evidence/r-lock-3-4-txn/write-timing-ado-lock-mode-page</c>, <c>write-timing-ado-lock-mode-row</c>,
+    /// <c>evidence/r-q100-ready-gate/lock-xproc-pessimistic-page-vs-row-and-timeout-accdb-mdb</c>).
+    /// </summary>
+    public bool TryAcquireExternalPageLock(
+        ulong pageNumber,
+        LockWaitPolicy waitPolicy,
+        out string holderUser,
+        out string holderMachine,
+        out ExternalPageLockConflict conflict)
     {
+        conflict = ExternalPageLockConflict.None;
         holderUser = "admin";
         holderMachine = Environment.MachineName;
         if (Exclusive)
@@ -397,15 +657,27 @@ public sealed class ComDatabaseSession : IPublicationTarget
                         _pageEditLocks[pageNumber] = (1, res.Grant);
                         if (fullPath.Length > 0)
                         {
-                            SameThreadOsLockTracker.Register(this, fullPath, isTable: false, pageNumber);
+                            SameThreadOsLockTracker.Register(this, fullPath, OsLockKind.PageExclusive, pageNumber);
                         }
                     }
                 }
                 return true;
             }
             if (attempt >= retries
-                || (fullPath.Length > 0 && SameThreadOsLockTracker.IsHeldByOtherOnCurrentThread(this, fullPath, isTable: false, pageNumber)))
+                || (fullPath.Length > 0
+                    && (SameThreadOsLockTracker.IsHeldByOtherOnCurrentThread(this, fullPath, OsLockKind.PageExclusive, pageNumber)
+                        || SameThreadOsLockTracker.IsHeldByOtherOnCurrentThread(this, fullPath, OsLockKind.PageShared, pageNumber))))
             {
+                NativeRangeAcquireResult sharedProbe = adapter.Acquire(CreateLockFileRequest(offset, 1UL, NativeLockMode.Shared));
+                if (sharedProbe.Granted && sharedProbe.Grant is not null)
+                {
+                    adapter.Release(sharedProbe.Grant);
+                    conflict = ExternalPageLockConflict.RowLocked;
+                }
+                else
+                {
+                    conflict = ExternalPageLockConflict.PageLocked;
+                }
                 EngineKind? inProcessExcludedKind = _attachedEngineKind == EngineKind.Ado ? null : EngineKind.Ado;
                 if (!IsExternalPageLockHeldInProcessByOther(pageNumber, inProcessExcludedKind))
                 {
@@ -445,9 +717,239 @@ public sealed class ComDatabaseSession : IPublicationTarget
             _pageEditLocks.Remove(pageNumber);
             if (_fullPath.Length > 0)
             {
-                SameThreadOsLockTracker.Unregister(this, _fullPath, isTable: false, pageNumber);
+                SameThreadOsLockTracker.Unregister(this, _fullPath, OsLockKind.PageExclusive, pageNumber);
             }
             _nativeLocks?.Release(existing.Grant);
+        }
+    }
+
+    /// <summary>
+    /// Acquire a ref-counted live OS row-level edit lock (<c>Jet OLEDB:Database Locking Mode = 1</c>) on
+    /// (<paramref name="pageNumber"/>, <paramref name="rowSlot"/>): holds a SHARED lock on
+    /// <see cref="LockFile.PageLockOffset"/> (compatible with other row-level editors on different rows of the same
+    /// page, incompatible with page-level writers/DAO) plus an EXCLUSIVE 1-byte lock at <see cref="RowLockOffset"/>
+    /// (<c>evidence/r-q100-ready-gate/lock-xproc-pessimistic-page-vs-row-and-timeout-accdb-mdb</c> <c>9e1e971ea2.a1</c>
+    /// calls a:59, b:49..52, a:179, b:186..189; <c>evidence/r-lock-3-4-txn/write-timing-ado-lock-mode-row</c>).
+    /// </summary>
+    public bool TryAcquireExternalRowLock(
+        ulong pageNumber,
+        int rowSlot,
+        LockWaitPolicy waitPolicy,
+        out string holderUser,
+        out string holderMachine,
+        out ExternalPageLockConflict conflict)
+    {
+        conflict = ExternalPageLockConflict.None;
+        holderUser = "Admin";
+        holderMachine = Environment.MachineName;
+        if (Exclusive)
+        {
+            return true;
+        }
+        if ((uint)rowSlot >= 512U)
+        {
+            return TryAcquireExternalPageLock(pageNumber, waitPolicy, out holderUser, out holderMachine, out conflict);
+        }
+        WindowsNativeRangeAdapter? adapter;
+        string fullPath;
+        bool needSharedPageLock;
+        bool reservedSharedPageRef = false;
+        lock (_nativeLockGate)
+        {
+            if (_lockFile is null || _nativeLocks is null)
+            {
+                return true;
+            }
+            if (_rowEditLocks.TryGetValue((pageNumber, rowSlot), out var existingRow))
+            {
+                _rowEditLocks[(pageNumber, rowSlot)] = (existingRow.RefCount + 1, existingRow.Grant);
+                if (_pageSharedRowLocks.TryGetValue(pageNumber, out var existingShared))
+                {
+                    _pageSharedRowLocks[pageNumber] = (existingShared.RefCount + 1, existingShared.Grant);
+                }
+                return true;
+            }
+            adapter = _nativeLocks;
+            fullPath = _fullPath;
+            if (_pageSharedRowLocks.TryGetValue(pageNumber, out var heldShared))
+            {
+                // Reserve an extra ref-count while holding _nativeLockGate so a concurrent thread cannot release
+                // the shared page grant before we finish acquiring rowOffset (Gate 4 Finding #3).
+                _pageSharedRowLocks[pageNumber] = (heldShared.RefCount + 1, heldShared.Grant);
+                reservedSharedPageRef = true;
+                needSharedPageLock = false;
+            }
+            else
+            {
+                needSharedPageLock = true;
+            }
+        }
+
+        ulong pageOffset = LockFile.PageLockOffset(pageNumber);
+        ulong rowOffset = RowLockOffset(pageNumber, rowSlot);
+        ulong rowKey = RowTrackerKey(pageNumber, rowSlot);
+        int retries = Math.Max(0, waitPolicy.Retries);
+        int delayMs = Math.Max(0, (int)waitPolicy.Delay.TotalMilliseconds);
+
+        NativeGrant? newSharedPageGrant = null;
+        if (needSharedPageLock)
+        {
+            for (int attempt = 0; ; attempt++)
+            {
+                NativeRangeAcquireResult pageRes = adapter.Acquire(CreateLockFileRequest(pageOffset, 1UL, NativeLockMode.Shared));
+                if (pageRes.Granted && pageRes.Grant is not null)
+                {
+                    newSharedPageGrant = pageRes.Grant;
+                    break;
+                }
+                if (attempt >= retries
+                    || (fullPath.Length > 0 && SameThreadOsLockTracker.IsHeldByOtherOnCurrentThread(this, fullPath, OsLockKind.PageExclusive, pageNumber)))
+                {
+                    conflict = ExternalPageLockConflict.PageLocked;
+                    TryReadExternalLockHolder(out holderUser, out holderMachine);
+                    return false;
+                }
+                if (delayMs > 0)
+                {
+                    Thread.Sleep(delayMs);
+                }
+            }
+        }
+
+        for (int attempt = 0; ; attempt++)
+        {
+            NativeRangeAcquireResult rowRes = adapter.Acquire(CreateLockFileRequest(rowOffset, 1UL, NativeLockMode.Exclusive));
+            if (rowRes.Granted && rowRes.Grant is not null)
+            {
+                lock (_nativeLockGate)
+                {
+                    if (_lockFile is null || _nativeLocks is null)
+                    {
+                        adapter.Release(rowRes.Grant);
+                        if (newSharedPageGrant is not null)
+                        {
+                            adapter.Release(newSharedPageGrant);
+                        }
+                        return true;
+                    }
+                    if (!reservedSharedPageRef)
+                    {
+                        if (_pageSharedRowLocks.TryGetValue(pageNumber, out var existingShared))
+                        {
+                            if (newSharedPageGrant is not null)
+                            {
+                                adapter.Release(newSharedPageGrant);
+                            }
+                            _pageSharedRowLocks[pageNumber] = (existingShared.RefCount + 1, existingShared.Grant);
+                        }
+                        else if (newSharedPageGrant is not null)
+                        {
+                            _pageSharedRowLocks[pageNumber] = (1, newSharedPageGrant);
+                            if (fullPath.Length > 0)
+                            {
+                                SameThreadOsLockTracker.Register(this, fullPath, OsLockKind.PageShared, pageNumber);
+                            }
+                        }
+                    }
+                    if (_rowEditLocks.TryGetValue((pageNumber, rowSlot), out var racedRow))
+                    {
+                        adapter.Release(rowRes.Grant);
+                        _rowEditLocks[(pageNumber, rowSlot)] = (racedRow.RefCount + 1, racedRow.Grant);
+                    }
+                    else
+                    {
+                        _rowEditLocks[(pageNumber, rowSlot)] = (1, rowRes.Grant);
+                        if (fullPath.Length > 0)
+                        {
+                            SameThreadOsLockTracker.Register(this, fullPath, OsLockKind.RowExclusive, rowKey);
+                        }
+                    }
+                }
+                return true;
+            }
+            if (attempt >= retries
+                || (fullPath.Length > 0 && SameThreadOsLockTracker.IsHeldByOtherOnCurrentThread(this, fullPath, OsLockKind.RowExclusive, rowKey)))
+            {
+                if (reservedSharedPageRef)
+                {
+                    lock (_nativeLockGate)
+                    {
+                        if (_pageSharedRowLocks.TryGetValue(pageNumber, out var heldShared))
+                        {
+                            if (heldShared.RefCount > 1)
+                            {
+                                _pageSharedRowLocks[pageNumber] = (heldShared.RefCount - 1, heldShared.Grant);
+                            }
+                            else
+                            {
+                                _pageSharedRowLocks.Remove(pageNumber);
+                                if (fullPath.Length > 0)
+                                {
+                                    SameThreadOsLockTracker.Unregister(this, fullPath, OsLockKind.PageShared, pageNumber);
+                                }
+                                _nativeLocks?.Release(heldShared.Grant);
+                            }
+                        }
+                    }
+                }
+                else if (newSharedPageGrant is not null)
+                {
+                    adapter.Release(newSharedPageGrant);
+                }
+                conflict = ExternalPageLockConflict.RowLocked;
+                TryReadExternalLockHolder(out holderUser, out holderMachine);
+                return false;
+            }
+            if (delayMs > 0)
+            {
+                Thread.Sleep(delayMs);
+            }
+        }
+    }
+
+    /// <summary>Release one ref-count of the live OS row lock acquired by <see cref="TryAcquireExternalRowLock"/>.</summary>
+    public void ReleaseExternalRowLock(ulong pageNumber, int rowSlot)
+    {
+        if ((uint)rowSlot >= 512U)
+        {
+            ReleaseExternalPageLock(pageNumber);
+            return;
+        }
+        lock (_nativeLockGate)
+        {
+            if (!_rowEditLocks.TryGetValue((pageNumber, rowSlot), out var existingRow))
+            {
+                return;
+            }
+            if (existingRow.RefCount > 1)
+            {
+                _rowEditLocks[(pageNumber, rowSlot)] = (existingRow.RefCount - 1, existingRow.Grant);
+            }
+            else
+            {
+                _rowEditLocks.Remove((pageNumber, rowSlot));
+                if (_fullPath.Length > 0)
+                {
+                    SameThreadOsLockTracker.Unregister(this, _fullPath, OsLockKind.RowExclusive, RowTrackerKey(pageNumber, rowSlot));
+                }
+                _nativeLocks?.Release(existingRow.Grant);
+            }
+            if (_pageSharedRowLocks.TryGetValue(pageNumber, out var existingShared))
+            {
+                if (existingShared.RefCount > 1)
+                {
+                    _pageSharedRowLocks[pageNumber] = (existingShared.RefCount - 1, existingShared.Grant);
+                }
+                else
+                {
+                    _pageSharedRowLocks.Remove(pageNumber);
+                    if (_fullPath.Length > 0)
+                    {
+                        SameThreadOsLockTracker.Unregister(this, _fullPath, OsLockKind.PageShared, pageNumber);
+                    }
+                    _nativeLocks?.Release(existingShared.Grant);
+                }
+            }
         }
     }
 
@@ -1712,25 +2214,41 @@ public sealed class ComDatabaseSession : IPublicationTarget
             fullPath = _fullPath;
             if (fullPath.Length > 0)
             {
-                foreach (ulong tablePage in _tableOpenLocks.Keys)
+                foreach (KeyValuePair<ulong, (int ReadRefCount, int IntentRefCount, NativeGrant? ReadGrant, NativeGrant? IntentGrant)> entry in _tableOpenLocks)
                 {
-                    SameThreadOsLockTracker.Unregister(this, fullPath, isTable: true, tablePage);
+                    SameThreadOsLockTracker.Unregister(this, fullPath, OsLockKind.TableOpen, entry.Key);
+                    if (entry.Value.IntentGrant is not null)
+                    {
+                        SameThreadOsLockTracker.Unregister(this, fullPath, OsLockKind.TableOpenIntent, entry.Key);
+                    }
+                }
+                foreach (ulong tablePage in _tableDenyWriteLocks.Keys)
+                {
+                    SameThreadOsLockTracker.Unregister(this, fullPath, OsLockKind.TableDenyWrite, tablePage);
                 }
                 foreach (ulong tablePage in _tableExclusiveLocks.Keys)
                 {
-                    if (!_tableOpenLocks.ContainsKey(tablePage))
-                    {
-                        SameThreadOsLockTracker.Unregister(this, fullPath, isTable: true, tablePage);
-                    }
+                    SameThreadOsLockTracker.Unregister(this, fullPath, OsLockKind.TableExclusive, tablePage);
                 }
                 foreach (ulong page in _pageEditLocks.Keys)
                 {
-                    SameThreadOsLockTracker.Unregister(this, fullPath, isTable: false, page);
+                    SameThreadOsLockTracker.Unregister(this, fullPath, OsLockKind.PageExclusive, page);
+                }
+                foreach (ulong page in _pageSharedRowLocks.Keys)
+                {
+                    SameThreadOsLockTracker.Unregister(this, fullPath, OsLockKind.PageShared, page);
+                }
+                foreach ((ulong page, int row) in _rowEditLocks.Keys)
+                {
+                    SameThreadOsLockTracker.Unregister(this, fullPath, OsLockKind.RowExclusive, RowTrackerKey(page, row));
                 }
             }
             _tableOpenLocks.Clear();
+            _tableDenyWriteLocks.Clear();
             _tableExclusiveLocks.Clear();
             _pageEditLocks.Clear();
+            _pageSharedRowLocks.Clear();
+            _rowEditLocks.Clear();
             _externalConflictPages.Clear();
             writerLock = _writerLockFile;
             _writerLockFile = null;
@@ -2059,20 +2577,31 @@ public sealed class ComDatabaseSession : IPublicationTarget
         return refreshedAny;
     }
 
+    private enum OsLockKind : byte
+    {
+        TableOpen,
+        TableOpenIntent,
+        TableDenyWrite,
+        TableExclusive,
+        PageExclusive,
+        PageShared,
+        RowExclusive,
+    }
+
     /// <summary>
-    /// Tracks active OS <c>.laccdb</c>/<c>.ldb</c> table and page locks held by sessions in this process by managed
-    /// thread so a single-threaded caller with two unpooled sessions does not sleep through <see cref="LockWaitPolicy"/>
-    /// waiting on itself while multi-thread and multi-process contenders wait normally.
+    /// Tracks active OS <c>.laccdb</c>/<c>.ldb</c> table, page, and row locks held by sessions in this process by
+    /// managed thread so a single-threaded caller with two unpooled sessions does not sleep through
+    /// <see cref="LockWaitPolicy"/> waiting on itself while multi-thread and multi-process contenders wait normally.
     /// </summary>
     private static class SameThreadOsLockTracker
     {
         private readonly record struct HolderEntry(ComDatabaseSession Session, int ThreadId);
         private static readonly Lock Gate = new();
-        private static readonly Dictionary<(string FullPath, bool IsTable, ulong Key), List<HolderEntry>> Active = new(KeyComparer.Instance);
+        private static readonly Dictionary<(string FullPath, OsLockKind Kind, ulong Key), List<HolderEntry>> Active = new(KeyComparer.Instance);
 
-        public static void Register(ComDatabaseSession session, string fullPath, bool isTable, ulong key)
+        public static void Register(ComDatabaseSession session, string fullPath, OsLockKind kind, ulong key)
         {
-            var dictKey = (fullPath, isTable, key);
+            var dictKey = (fullPath, kind, key);
             var entry = new HolderEntry(session, Environment.CurrentManagedThreadId);
             lock (Gate)
             {
@@ -2084,9 +2613,9 @@ public sealed class ComDatabaseSession : IPublicationTarget
             }
         }
 
-        public static void Unregister(ComDatabaseSession session, string fullPath, bool isTable, ulong key)
+        public static void Unregister(ComDatabaseSession session, string fullPath, OsLockKind kind, ulong key)
         {
-            var dictKey = (fullPath, isTable, key);
+            var dictKey = (fullPath, kind, key);
             lock (Gate)
             {
                 if (!Active.TryGetValue(dictKey, out List<HolderEntry>? list))
@@ -2108,12 +2637,12 @@ public sealed class ComDatabaseSession : IPublicationTarget
             }
         }
 
-        public static bool IsHeldByOtherOnCurrentThread(ComDatabaseSession requester, string fullPath, bool isTable, ulong key)
+        public static bool IsHeldByOtherOnCurrentThread(ComDatabaseSession requester, string fullPath, OsLockKind kind, ulong key)
         {
             int threadId = Environment.CurrentManagedThreadId;
             lock (Gate)
             {
-                if (!Active.TryGetValue((fullPath, isTable, key), out List<HolderEntry>? list))
+                if (!Active.TryGetValue((fullPath, kind, key), out List<HolderEntry>? list))
                 {
                     return false;
                 }
@@ -2128,11 +2657,11 @@ public sealed class ComDatabaseSession : IPublicationTarget
             }
         }
 
-        public static bool IsHeldByOtherInProcess(ComDatabaseSession requester, string fullPath, bool isTable, ulong key, EngineKind? requiredHolderKind = null)
+        public static bool IsHeldByOtherInProcess(ComDatabaseSession requester, string fullPath, OsLockKind kind, ulong key, EngineKind? requiredHolderKind = null)
         {
             lock (Gate)
             {
-                if (!Active.TryGetValue((fullPath, isTable, key), out List<HolderEntry>? list))
+                if (!Active.TryGetValue((fullPath, kind, key), out List<HolderEntry>? list))
                 {
                     return false;
                 }
@@ -2154,7 +2683,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
             int total = 0;
             lock (Gate)
             {
-                foreach (KeyValuePair<(string FullPath, bool IsTable, ulong Key), List<HolderEntry>> kv in Active)
+                foreach (KeyValuePair<(string FullPath, OsLockKind Kind, ulong Key), List<HolderEntry>> kv in Active)
                 {
                     if (StringComparer.OrdinalIgnoreCase.Equals(kv.Key.FullPath, fullPath))
                     {
@@ -2165,17 +2694,17 @@ public sealed class ComDatabaseSession : IPublicationTarget
             return total;
         }
 
-        private sealed class KeyComparer : IEqualityComparer<(string FullPath, bool IsTable, ulong Key)>
+        private sealed class KeyComparer : IEqualityComparer<(string FullPath, OsLockKind Kind, ulong Key)>
         {
             public static readonly KeyComparer Instance = new();
 
-            public bool Equals((string FullPath, bool IsTable, ulong Key) x, (string FullPath, bool IsTable, ulong Key) y) =>
-                x.IsTable == y.IsTable
+            public bool Equals((string FullPath, OsLockKind Kind, ulong Key) x, (string FullPath, OsLockKind Kind, ulong Key) y) =>
+                x.Kind == y.Kind
                 && x.Key == y.Key
                 && StringComparer.OrdinalIgnoreCase.Equals(x.FullPath, y.FullPath);
 
-            public int GetHashCode((string FullPath, bool IsTable, ulong Key) obj) =>
-                HashCode.Combine(StringComparer.OrdinalIgnoreCase.GetHashCode(obj.FullPath), obj.IsTable, obj.Key);
+            public int GetHashCode((string FullPath, OsLockKind Kind, ulong Key) obj) =>
+                HashCode.Combine(StringComparer.OrdinalIgnoreCase.GetHashCode(obj.FullPath), obj.Kind, obj.Key);
         }
     }
 
@@ -2309,8 +2838,40 @@ public sealed class ComDatabaseSession : IPublicationTarget
         ulong tableDefPage,
         LockWaitPolicy waitPolicy,
         out string holderUser,
+        out string holderMachine) =>
+        TryAcquireExternalTableOpenLock(
+            tableDefPage,
+            waitPolicy,
+            readOnly: false,
+            isTableType: true,
+            out _,
+            out _,
+            out holderUser,
+            out holderMachine);
+
+    /// <summary>
+    /// Acquire ref-counted per-slot OS table-open locks on <paramref name="tableDefPage"/> honoring <c>dbReadOnly</c>,
+    /// <c>dbDenyWrite</c>, and <c>dbDenyRead</c> semantics
+    /// (<c>evidence/r-q100-ready-gate/lock-xproc-pessimistic-page-vs-row-and-timeout-accdb-mdb</c> <c>9e1e971ea2.a1</c>
+    /// calls b:66..86, b:203..223; <c>evidence/r-lock-3-4-txn/write-deny-options</c> <c>01b104a62c.a1</c>).
+    /// When a peer holds <c>dbDenyWrite</c>:
+    /// - Table-type (<paramref name="isTableType"/> = true) fails with <see cref="ExternalTableLockConflict.InUse"/> (<c>3262</c>);
+    /// - <paramref name="readOnly"/> dynaset succeeds without acquiring write-intent;
+    /// - Writable dynaset (<paramref name="isTableType"/> = false, <paramref name="readOnly"/> = false) succeeds with
+    ///   <paramref name="downgradedReadOnly"/> = true so subsequent <c>Edit</c> fails <c>3027</c>.
+    /// </summary>
+    public bool TryAcquireExternalTableOpenLock(
+        ulong tableDefPage,
+        LockWaitPolicy waitPolicy,
+        bool readOnly,
+        bool isTableType,
+        out bool downgradedReadOnly,
+        out ExternalTableLockConflict conflict,
+        out string holderUser,
         out string holderMachine)
     {
+        downgradedReadOnly = false;
+        conflict = ExternalTableLockConflict.None;
         holderUser = "admin";
         holderMachine = Environment.MachineName;
         if (Exclusive || tableDefPage == 0)
@@ -2321,112 +2882,342 @@ public sealed class ComDatabaseSession : IPublicationTarget
         WindowsNativeRangeAdapter? adapter;
         string fullPath;
         bool alreadyHoldsExclusive;
+        bool alreadyHoldsDenyWrite;
+        bool wantIntent = isTableType || !readOnly;
+        bool needReadGrant;
+        bool needIntentGrant;
+        bool reservedReadRef = false;
         lock (_nativeLockGate)
         {
             if (_lockFile is null || _nativeLocks is null)
             {
                 return true;
             }
+            alreadyHoldsExclusive = _tableExclusiveLocks.ContainsKey(tableDefPage);
+            alreadyHoldsDenyWrite = _tableDenyWriteLocks.ContainsKey(tableDefPage);
             if (_tableOpenLocks.TryGetValue(tableDefPage, out var existing))
             {
-                _tableOpenLocks[tableDefPage] = (existing.RefCount + 1, existing.ReadGrant, existing.IntentGrant);
+                bool hasRead = existing.ReadGrant is not null || alreadyHoldsExclusive;
+                bool hasIntent = !wantIntent || existing.IntentGrant is not null || alreadyHoldsDenyWrite;
+                if (hasRead && hasIntent)
+                {
+                    _tableOpenLocks[tableDefPage] = (
+                        existing.ReadRefCount + 1,
+                        wantIntent ? existing.IntentRefCount + 1 : existing.IntentRefCount,
+                        existing.ReadGrant,
+                        existing.IntentGrant);
+                    return true;
+                }
+                needReadGrant = !hasRead;
+                needIntentGrant = wantIntent && !hasIntent;
+                if (!needReadGrant && existing.ReadGrant is not null)
+                {
+                    // Reserve ReadRefCount before releasing _nativeLockGate so a concurrent release cannot drop
+                    // ReadGrant while we wait on intentOffset (Gate 4 Finding #3).
+                    _tableOpenLocks[tableDefPage] = (existing.ReadRefCount + 1, existing.IntentRefCount, existing.ReadGrant, existing.IntentGrant);
+                    reservedReadRef = true;
+                }
+            }
+            else
+            {
+                needReadGrant = !alreadyHoldsExclusive;
+                needIntentGrant = wantIntent && !alreadyHoldsDenyWrite;
+            }
+            lf = _lockFile;
+            adapter = _nativeLocks;
+            fullPath = _fullPath;
+        }
+
+        ulong readOffset = LockFile.TableReadLockOffset(tableDefPage, lf.Slot);
+        ulong intentOffset = LockFile.TableWriteIntentLockOffset(tableDefPage, lf.Slot);
+        int retries = Math.Max(0, waitPolicy.Retries);
+        int delayMs = Math.Max(0, (int)waitPolicy.Delay.TotalMilliseconds);
+
+        NativeGrant? readGrant = null;
+        if (needReadGrant)
+        {
+            for (int attempt = 0; ; attempt++)
+            {
+                NativeRangeAcquireResult readRes = adapter.Acquire(CreateLockFileRequest(readOffset, 1UL, NativeLockMode.Exclusive));
+                if (readRes.Granted && readRes.Grant is not null)
+                {
+                    readGrant = readRes.Grant;
+                    break;
+                }
+                if (attempt >= retries
+                    || (fullPath.Length > 0 && SameThreadOsLockTracker.IsHeldByOtherOnCurrentThread(this, fullPath, OsLockKind.TableExclusive, tableDefPage)))
+                {
+                    conflict = ExternalTableLockConflict.Exclusive;
+                    if (lf.TryFindTableLockHolder(tableDefPage, out string? u, out string? m) && u is not null && m is not null)
+                    {
+                        holderUser = u;
+                        holderMachine = m;
+                    }
+                    else
+                    {
+                        TryReadExternalLockHolder(out holderUser, out holderMachine);
+                    }
+                    return false;
+                }
+                if (delayMs > 0)
+                {
+                    Thread.Sleep(delayMs);
+                }
+            }
+        }
+
+        NativeGrant? intentGrant = null;
+        bool acquiredIntent = wantIntent;
+        if (needIntentGrant)
+        {
+            int intentRetries = isTableType ? retries : 0;
+            int intentDelayMs = isTableType ? delayMs : 0;
+            for (int attempt = 0; ; attempt++)
+            {
+                NativeRangeAcquireResult intentRes = adapter.Acquire(CreateLockFileRequest(intentOffset, 1UL, NativeLockMode.Exclusive));
+                if (intentRes.Granted && intentRes.Grant is not null)
+                {
+                    intentGrant = intentRes.Grant;
+                    break;
+                }
+                if (attempt >= intentRetries
+                    || (fullPath.Length > 0 && SameThreadOsLockTracker.IsHeldByOtherOnCurrentThread(this, fullPath, OsLockKind.TableDenyWrite, tableDefPage)))
+                {
+                    if (!isTableType)
+                    {
+                        // Peer holds dbDenyWrite: rw dynaset still opens, downgraded to read-only (Edit fails 3027;
+                        // evidence/r-q100-ready-gate/lock-xproc-pessimistic-page-vs-row-and-timeout-accdb-mdb b:75-76, b:212-213).
+                        downgradedReadOnly = true;
+                        acquiredIntent = false;
+                        break;
+                    }
+                    if (readGrant is not null)
+                    {
+                        adapter.Release(readGrant);
+                    }
+                    if (reservedReadRef)
+                    {
+                        ReleaseExternalTableOpenLock(tableDefPage, releaseRead: true, releaseIntent: false);
+                    }
+                    conflict = ExternalTableLockConflict.InUse;
+                    if (lf.TryFindTableLockHolder(tableDefPage, out string? u, out string? m) && u is not null && m is not null)
+                    {
+                        holderUser = u;
+                        holderMachine = m;
+                    }
+                    else
+                    {
+                        TryReadExternalLockHolder(out holderUser, out holderMachine);
+                    }
+                    return false;
+                }
+                if (intentDelayMs > 0)
+                {
+                    Thread.Sleep(intentDelayMs);
+                }
+            }
+        }
+
+        lock (_nativeLockGate)
+        {
+            if (_lockFile is null || _nativeLocks is null)
+            {
+                if (intentGrant is not null)
+                {
+                    adapter.Release(intentGrant);
+                }
+                if (readGrant is not null)
+                {
+                    adapter.Release(readGrant);
+                }
+                return true;
+            }
+            if (_tableOpenLocks.TryGetValue(tableDefPage, out var raced))
+            {
+                NativeGrant? finalRead = raced.ReadGrant ?? readGrant;
+                if (raced.ReadGrant is not null && readGrant is not null)
+                {
+                    adapter.Release(readGrant);
+                }
+                else if (finalRead is null && !_tableExclusiveLocks.ContainsKey(tableDefPage))
+                {
+                    NativeRangeAcquireResult fallbackRead = adapter.Acquire(CreateLockFileRequest(readOffset, 1UL, NativeLockMode.Exclusive));
+                    if (fallbackRead.Granted && fallbackRead.Grant is not null)
+                    {
+                        finalRead = fallbackRead.Grant;
+                    }
+                }
+                bool hadIntentGrant = raced.IntentGrant is not null;
+                NativeGrant? finalIntent = raced.IntentGrant ?? intentGrant;
+                if (raced.IntentGrant is not null && intentGrant is not null)
+                {
+                    adapter.Release(intentGrant);
+                }
+                else if (acquiredIntent && finalIntent is null && !_tableDenyWriteLocks.ContainsKey(tableDefPage))
+                {
+                    NativeRangeAcquireResult fallbackIntent = adapter.Acquire(CreateLockFileRequest(intentOffset, 1UL, NativeLockMode.Exclusive));
+                    if (fallbackIntent.Granted && fallbackIntent.Grant is not null)
+                    {
+                        finalIntent = fallbackIntent.Grant;
+                    }
+                }
+                if (!hadIntentGrant && finalIntent is not null && fullPath.Length > 0)
+                {
+                    SameThreadOsLockTracker.Register(this, fullPath, OsLockKind.TableOpenIntent, tableDefPage);
+                }
+                _tableOpenLocks[tableDefPage] = (
+                    reservedReadRef ? raced.ReadRefCount : raced.ReadRefCount + 1,
+                    acquiredIntent ? raced.IntentRefCount + 1 : raced.IntentRefCount,
+                    finalRead,
+                    finalIntent);
+            }
+            else
+            {
+                if (readGrant is null && !_tableExclusiveLocks.ContainsKey(tableDefPage))
+                {
+                    NativeRangeAcquireResult fallbackRead = adapter.Acquire(CreateLockFileRequest(readOffset, 1UL, NativeLockMode.Exclusive));
+                    if (fallbackRead.Granted && fallbackRead.Grant is not null)
+                    {
+                        readGrant = fallbackRead.Grant;
+                    }
+                }
+                if (acquiredIntent && intentGrant is null && !_tableDenyWriteLocks.ContainsKey(tableDefPage))
+                {
+                    NativeRangeAcquireResult fallbackIntent = adapter.Acquire(CreateLockFileRequest(intentOffset, 1UL, NativeLockMode.Exclusive));
+                    if (fallbackIntent.Granted && fallbackIntent.Grant is not null)
+                    {
+                        intentGrant = fallbackIntent.Grant;
+                    }
+                }
+                _tableOpenLocks[tableDefPage] = (1, acquiredIntent ? 1 : 0, readGrant, intentGrant);
+                if (fullPath.Length > 0)
+                {
+                    SameThreadOsLockTracker.Register(this, fullPath, OsLockKind.TableOpen, tableDefPage);
+                    if (intentGrant is not null)
+                    {
+                        SameThreadOsLockTracker.Register(this, fullPath, OsLockKind.TableOpenIntent, tableDefPage);
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// Transiently probe the per-slot table-read and table-write-intent locks on <paramref name="tableDefPage"/>
+    /// before executing DML (<c>UPDATE</c>/<c>DELETE</c>/<c>INSERT</c>), failing <see cref="ExternalTableLockConflict.Exclusive"/>
+    /// (<c>3261</c>) under peer <c>dbDenyRead</c> / DDL exclusive lock and <see cref="ExternalTableLockConflict.InUse"/>
+    /// (<c>3262</c>) under peer <c>dbDenyWrite</c>
+    /// (<c>evidence/r-q100-ready-gate/lock-xproc-pessimistic-page-vs-row-and-timeout-accdb-mdb</c> <c>9e1e971ea2.a1</c>
+    /// calls b:79, b:86, b:216, b:223; <c>evidence/r-lock-3-4-txn/write-deny-options</c> <c>01b104a62c.a1</c> calls b:10, b:46).
+    /// </summary>
+    public bool TryProbeExternalTableForWrite(
+        ulong tableDefPage,
+        LockWaitPolicy waitPolicy,
+        out ExternalTableLockConflict conflict,
+        out string holderUser,
+        out string holderMachine)
+    {
+        conflict = ExternalTableLockConflict.None;
+        holderUser = "admin";
+        holderMachine = Environment.MachineName;
+        if (Exclusive || tableDefPage == 0)
+        {
+            return true;
+        }
+        LockFile? lf;
+        WindowsNativeRangeAdapter? adapter;
+        string fullPath;
+        bool checkRead;
+        bool checkIntent;
+        lock (_nativeLockGate)
+        {
+            if (_lockFile is null || _nativeLocks is null)
+            {
+                return true;
+            }
+            bool hasOwnOpen = _tableOpenLocks.TryGetValue(tableDefPage, out var open);
+            checkRead = !_tableExclusiveLocks.ContainsKey(tableDefPage) && !(hasOwnOpen && open.ReadGrant is not null);
+            checkIntent = !_tableDenyWriteLocks.ContainsKey(tableDefPage) && !(hasOwnOpen && open.IntentGrant is not null);
+            if (!checkRead && !checkIntent)
+            {
                 return true;
             }
             lf = _lockFile;
             adapter = _nativeLocks;
             fullPath = _fullPath;
-            alreadyHoldsExclusive = _tableExclusiveLocks.ContainsKey(tableDefPage);
         }
-        ulong readOffset = LockFile.TableReadLockOffset(tableDefPage, lf.Slot);
-        ulong intentOffset = LockFile.TableWriteIntentLockOffset(tableDefPage, lf.Slot);
+
         int retries = Math.Max(0, waitPolicy.Retries);
         int delayMs = Math.Max(0, (int)waitPolicy.Delay.TotalMilliseconds);
-        for (int attempt = 0; ; attempt++)
+
+        if (checkRead)
         {
-            NativeGrant? readGrant = null;
-            bool blocked = false;
-            if (!alreadyHoldsExclusive)
+            ulong readOffset = LockFile.TableReadLockOffset(tableDefPage, lf.Slot);
+            for (int attempt = 0; ; attempt++)
             {
-                NativeRangeAcquireResult readRes = adapter.Acquire(CreateLockFileRequest(readOffset, 1UL, NativeLockMode.Exclusive));
-                if (!readRes.Granted || readRes.Grant is null)
+                NativeRangeAcquireResult res = adapter.Acquire(CreateLockFileRequest(readOffset, 1UL, NativeLockMode.Exclusive));
+                if (res.Granted && res.Grant is not null)
                 {
-                    blocked = true;
+                    adapter.Release(res.Grant);
+                    break;
                 }
-                else
+                if (attempt >= retries
+                    || (fullPath.Length > 0 && SameThreadOsLockTracker.IsHeldByOtherOnCurrentThread(this, fullPath, OsLockKind.TableExclusive, tableDefPage)))
                 {
-                    readGrant = readRes.Grant;
-                }
-            }
-            NativeGrant? intentGrant = null;
-            if (!blocked)
-            {
-                NativeRangeAcquireResult intentRes = adapter.Acquire(CreateLockFileRequest(intentOffset, 1UL, NativeLockMode.Exclusive));
-                if (!intentRes.Granted || intentRes.Grant is null)
-                {
-                    if (readGrant is not null)
+                    conflict = ExternalTableLockConflict.Exclusive;
+                    if (lf.TryFindTableLockHolder(tableDefPage, out string? u, out string? m) && u is not null && m is not null)
                     {
-                        adapter.Release(readGrant);
-                        readGrant = null;
-                    }
-                    blocked = true;
-                }
-                else
-                {
-                    intentGrant = intentRes.Grant;
-                }
-            }
-            if (!blocked && intentGrant is not null)
-            {
-                lock (_nativeLockGate)
-                {
-                    if (_lockFile is null || _nativeLocks is null)
-                    {
-                        adapter.Release(intentGrant);
-                        if (readGrant is not null)
-                        {
-                            adapter.Release(readGrant);
-                        }
-                        return true;
-                    }
-                    if (_tableOpenLocks.TryGetValue(tableDefPage, out var raced))
-                    {
-                        adapter.Release(intentGrant);
-                        if (readGrant is not null)
-                        {
-                            adapter.Release(readGrant);
-                        }
-                        _tableOpenLocks[tableDefPage] = (raced.RefCount + 1, raced.ReadGrant, raced.IntentGrant);
+                        holderUser = u;
+                        holderMachine = m;
                     }
                     else
                     {
-                        _tableOpenLocks[tableDefPage] = (1, readGrant, intentGrant);
-                        if (fullPath.Length > 0 && !_tableExclusiveLocks.ContainsKey(tableDefPage))
-                        {
-                            SameThreadOsLockTracker.Register(this, fullPath, isTable: true, tableDefPage);
-                        }
+                        TryReadExternalLockHolder(out holderUser, out holderMachine);
                     }
+                    return false;
                 }
-                return true;
-            }
-            if (attempt >= retries
-                || (fullPath.Length > 0 && SameThreadOsLockTracker.IsHeldByOtherOnCurrentThread(this, fullPath, isTable: true, tableDefPage)))
-            {
-                if (lf.TryFindTableLockHolder(tableDefPage, out string? u, out string? m) && u is not null && m is not null)
+                if (delayMs > 0)
                 {
-                    holderUser = u;
-                    holderMachine = m;
+                    Thread.Sleep(delayMs);
                 }
-                else
-                {
-                    TryReadExternalLockHolder(out holderUser, out holderMachine);
-                }
-                return false;
-            }
-            if (delayMs > 0)
-            {
-                Thread.Sleep(delayMs);
             }
         }
+
+        if (checkIntent)
+        {
+            ulong intentOffset = LockFile.TableWriteIntentLockOffset(tableDefPage, lf.Slot);
+            for (int attempt = 0; ; attempt++)
+            {
+                NativeRangeAcquireResult res = adapter.Acquire(CreateLockFileRequest(intentOffset, 1UL, NativeLockMode.Exclusive));
+                if (res.Granted && res.Grant is not null)
+                {
+                    adapter.Release(res.Grant);
+                    break;
+                }
+                if (attempt >= retries
+                    || (fullPath.Length > 0 && SameThreadOsLockTracker.IsHeldByOtherOnCurrentThread(this, fullPath, OsLockKind.TableDenyWrite, tableDefPage)))
+                {
+                    conflict = ExternalTableLockConflict.InUse;
+                    if (lf.TryFindTableLockHolder(tableDefPage, out string? u, out string? m) && u is not null && m is not null)
+                    {
+                        holderUser = u;
+                        holderMachine = m;
+                    }
+                    else
+                    {
+                        TryReadExternalLockHolder(out holderUser, out holderMachine);
+                    }
+                    return false;
+                }
+                if (delayMs > 0)
+                {
+                    Thread.Sleep(delayMs);
+                }
+            }
+        }
+
+        return true;
     }
 
     /// <summary>
@@ -2478,7 +3269,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
                 return true;
             }
             if (attempt >= retries
-                || (fullPath.Length > 0 && SameThreadOsLockTracker.IsHeldByOtherOnCurrentThread(this, fullPath, isTable: true, tableDefPage)))
+                || (fullPath.Length > 0 && SameThreadOsLockTracker.IsHeldByOtherOnCurrentThread(this, fullPath, OsLockKind.TableExclusive, tableDefPage)))
             {
                 if (lf.TryFindTableLockHolder(tableDefPage, out string? u, out string? m) && u is not null && m is not null)
                 {

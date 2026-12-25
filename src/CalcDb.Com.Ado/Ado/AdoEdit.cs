@@ -115,6 +115,9 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
     private LogicalIndex? _activeLogicalIndex;
     private PhysicalIndex? _activePhysicalIndex;
     private Dictionary<RowId, int>? _rowIdToIndex;
+    private ulong _externalLockedPage;
+    private int _externalLockedRowSlot = -1;
+    private bool _externalLockIsRowLevel;
 
     private KeysetRowSource(
         AdoOpenSession session,
@@ -152,7 +155,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             _frame = new EditFrame(editContext, _cursor, session.Transactions, updatable: true)
             {
                 ConflictSource = MutationErrorSource.Database,
-                LockEdits = lockPessimistic,
+                LockEdits = lockPessimistic && (session.LockingMode == 0 || !session.Core.HasExternalLockFile),
                 UseAdoOleDbDateTime2Timestamp = true,
             };
         }
@@ -1222,9 +1225,15 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         bool startedImplicitEdit = false;
         if (_frame.Mode == EditMode.None)
         {
+            if (!TryAcquireExternalEditLockForCurrentRow(out providerError))
+            {
+                DisposeFetchedRow();
+                return false;
+            }
             EditOutcome editRes = _frame.Edit();
             if (!editRes.Succeeded)
             {
+                ReleaseExternalEditLock(transferToTransaction: false);
                 DisposeFetchedRow();
                 MapEditOutcome(editRes, isAccdbOptimistic: IsOptimisticKeyset, out providerError, out refusal);
                 return false;
@@ -1307,6 +1316,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             if (startedImplicitEdit)
             {
                 _frame.Discard();
+                ReleaseExternalEditLock(transferToTransaction: false);
                 DisposeOriginalSnapshot();
             }
             providerError = AdoSqlErrors.OddUnicodeStringLength();
@@ -1339,6 +1349,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
                 if (startedImplicitEdit)
                 {
                     _frame.Discard();
+                    ReleaseExternalEditLock(transferToTransaction: false);
                     DisposeOriginalSnapshot();
                 }
                 providerError = AdoSqlErrors.TypeMismatchOn(errorIid);
@@ -1386,6 +1397,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
                     if (startedImplicitEdit)
                     {
                         _frame.Discard();
+                        ReleaseExternalEditLock(transferToTransaction: false);
                         DisposeOriginalSnapshot();
                     }
                     refusal = Failure.NotModelled(
@@ -1416,6 +1428,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
                     if (startedImplicitEdit)
                     {
                         _frame.Discard();
+                        ReleaseExternalEditLock(transferToTransaction: false);
                         DisposeOriginalSnapshot();
                     }
                     providerError = AdoSqlErrors.DecimalPrecisionTooSmall();
@@ -1453,6 +1466,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             if (startedImplicitEdit)
             {
                 _frame.Discard();
+                ReleaseExternalEditLock(transferToTransaction: false);
                 DisposeOriginalSnapshot();
             }
             if (assignRes.Error is { } mutErr)
@@ -1735,6 +1749,12 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         {
             _session.Core.RefreshExternallyModifiedPages(filterPages: null);
         }
+        else if (!wasAddNew && _lockPessimistic && _externalLockedPage != 0 && _session.Transactions.Depth == 0)
+        {
+            // Refresh the edited page before writing our row delta so concurrent row-level commits
+            // on sibling rows of the same 4 KB page survive (r-q100-ready-gate/lock-xproc-pessimistic-page-vs-row-and-timeout-accdb-mdb).
+            _session.Core.RefreshExternallyModifiedPages([0UL, _externalLockedPage]);
+        }
         UpdateOutcome res = _frame.Update();
         if (!res.Succeeded)
         {
@@ -1776,6 +1796,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             return false;
         }
 
+        ReleaseExternalEditLock(transferToTransaction: true);
         DisposeOriginalSnapshot();
         DisposeFetchedRow();
         ClearAppendChunkState();
@@ -1825,6 +1846,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         {
             _frame.CancelUpdate();
         }
+        ReleaseExternalEditLock(transferToTransaction: false);
         DisposeOriginalSnapshot();
         DisposeFetchedRow();
         ClearAppendChunkState();
@@ -1875,6 +1897,8 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             return false;
         }
         // r-oledb-odbc/rowlife-clone-delete-requery #24-25: self-Delete sets Status = 262144 (adRecDBDeleted).
+        // Release any active pessimistic OS edit lock (or transfer to transaction) if Delete() ran during EditMode=1.
+        ReleaseExternalEditLock(transferToTransaction: true);
         _pendingDateTime2BstrColumns?.Clear();
         _deletedCurrent = true;
         _removedFromMembership = false;
@@ -1982,6 +2006,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         if (newDepth == 0)
         {
             // TransactionCoordinator.Rollback() already dropped active EditFrames at outer rollback (and refuses inner rollback with a pending edit).
+            ReleaseExternalEditLock(transferToTransaction: false);
             DisposeOriginalSnapshot();
             DisposeFetchedRow();
             ClearAppendChunkState();
@@ -2012,6 +2037,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         }
         _membership.Peers.Remove(this);
         OnPeerRowRemovedAt = null;
+        ReleaseExternalEditLock(transferToTransaction: false);
         ClearAppendChunkState();
         DisposeOriginalSnapshot();
         DisposeFetchedRow();
@@ -2683,6 +2709,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
                 if (startedBinEdit)
                 {
                     _frame.Discard();
+                    ReleaseExternalEditLock(transferToTransaction: false);
                     DisposeOriginalSnapshot();
                 }
                 MapAppendChunkAssignFailure(binRes, in *binVar.Pointer, col, errorIid, out providerError, out refusal);
@@ -2741,9 +2768,15 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         {
             return true;
         }
+        if (!TryAcquireExternalEditLockForCurrentRow(out providerError))
+        {
+            DisposeFetchedRow();
+            return false;
+        }
         EditOutcome editRes = _frame.Edit();
         if (!editRes.Succeeded)
         {
+            ReleaseExternalEditLock(transferToTransaction: false);
             DisposeFetchedRow();
             MapEditOutcome(editRes, isAccdbOptimistic: IsOptimisticKeyset, out providerError, out refusal);
             return false;
@@ -2794,6 +2827,93 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         else
         {
             refusal = AdoEditErrors.MapOpen(assignRes.Open, assignRes.Detail);
+        }
+    }
+
+    private bool TryAcquireExternalEditLockForCurrentRow(out MappedProviderError? providerError)
+    {
+        providerError = null;
+        if (!_lockPessimistic
+            || !_session.Core.HasExternalLockFile
+            || _externalLockedPage != 0
+            || _deletedCurrent
+            || _currentIndex < 0
+            || _currentIndex >= _rowIds.Count)
+        {
+            return true;
+        }
+
+        RowId row = _rowIds[_currentIndex];
+        ulong page = row.Page;
+        if (_session.LockingMode == 0)
+        {
+            // evidence/r-q100-ready-gate/lock-xproc-pessimistic-page-vs-row-and-timeout-accdb-mdb (9e1e971ea2.a1
+            // calls a:30, b:20, b:22, a:151, b:157, b:159): Jet OLEDB:Database Locking Mode = 0 holds a page-level lock
+            // on the edited row's 4 KB page; peer pessimistic edits on the same page fail 0x80004005 / 5003218 / IID_IRowset
+            // with holder user and machine.
+            if (!_session.Core.TryAcquireExternalPageLock(page, LockWaitPolicy.Default, out string holderUser, out string holderMachine, out ExternalPageLockConflict conflict))
+            {
+                providerError = conflict == ExternalPageLockConflict.RowLocked
+                    ? AdoSqlErrors.CurrentlyLockedOnRowsetEdit(null, null)
+                    : AdoSqlErrors.CurrentlyLockedOnRowsetEdit(holderUser, holderMachine);
+                return false;
+            }
+            _externalLockedPage = page;
+            _externalLockedRowSlot = -1;
+            _externalLockIsRowLevel = false;
+            return true;
+        }
+
+        // evidence/r-q100-ready-gate/lock-xproc-pessimistic-page-vs-row-and-timeout-accdb-mdb (9e1e971ea2.a1
+        // calls a:59, b:49..52, a:179, b:186..189): Jet OLEDB:Database Locking Mode = 1 (and default) holds a row-level
+        // lock on (page, rowSlot) plus a shared lock on the page; peer row-level edits on another row of the same page
+        // succeed while editing the same row fails 0x80004005 / 5003218 / IID_IRowset bare "Could not update; currently locked.".
+        if (!_session.Core.TryAcquireExternalRowLock(page, row.Row, LockWaitPolicy.Default, out string rowHolderUser, out string rowHolderMachine, out ExternalPageLockConflict rowConflict))
+        {
+            providerError = rowConflict == ExternalPageLockConflict.RowLocked
+                ? AdoSqlErrors.CurrentlyLockedOnRowsetEdit(null, null)
+                : AdoSqlErrors.CurrentlyLockedOnRowsetEdit(rowHolderUser, rowHolderMachine);
+            return false;
+        }
+        _externalLockedPage = page;
+        _externalLockedRowSlot = row.Row;
+        _externalLockIsRowLevel = true;
+        return true;
+    }
+
+    private void ReleaseExternalEditLock(bool transferToTransaction)
+    {
+        if (_externalLockedPage == 0)
+        {
+            return;
+        }
+        ulong page = _externalLockedPage;
+        int rowSlot = _externalLockedRowSlot;
+        bool isRowLevel = _externalLockIsRowLevel;
+        _externalLockedPage = 0;
+        _externalLockedRowSlot = -1;
+        _externalLockIsRowLevel = false;
+
+        if (transferToTransaction && _session.Transactions.Depth > 0)
+        {
+            if (isRowLevel)
+            {
+                _session.TrackTxnExternalRowLock(page, rowSlot);
+            }
+            else
+            {
+                _session.TrackTxnExternalPageLock(page);
+            }
+            return;
+        }
+
+        if (isRowLevel)
+        {
+            _session.Core.ReleaseExternalRowLock(page, rowSlot);
+        }
+        else
+        {
+            _session.Core.ReleaseExternalPageLock(page);
         }
     }
 }

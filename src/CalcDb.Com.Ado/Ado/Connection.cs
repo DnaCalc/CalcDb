@@ -321,7 +321,7 @@ internal sealed class AdoOpenSession : ISqlSessionHost
     private List<MutationSemantics>? _retiredOverlaySemantics;
     private CatalogRelationshipContext? _overlayRelationshipContext;
     private ExpressionRuleBinder? _overlayRuleBinder;
-    private Dictionary<ExplicitFrame, List<ulong>>? _txnExternalPageLocksByFrame;
+    private Dictionary<ExplicitFrame, List<(ulong Page, int RowSlot)>>? _txnExternalPageLocksByFrame;
     private bool _released;
 
     public AdoOpenSession(
@@ -730,20 +730,36 @@ internal sealed class AdoOpenSession : ISqlSessionHost
         }
     }
 
-    public void TrackTxnExternalPageLock(ulong page)
+    public void TrackTxnExternalPageLock(ulong page) => TrackTxnExternalLock(page, rowSlot: -1);
+
+    public void TrackTxnExternalRowLock(ulong page, int rowSlot) => TrackTxnExternalLock(page, rowSlot);
+
+    private void TrackTxnExternalLock(ulong page, int rowSlot)
     {
         if (Transactions.Depth == 0)
         {
-            _shared.Core.ReleaseExternalPageLock(page);
+            ReleaseTrackedExternalLock(page, rowSlot);
             return;
         }
         ExplicitFrame frame = Transactions.Frames[^1];
         _txnExternalPageLocksByFrame ??= [];
-        if (!_txnExternalPageLocksByFrame.TryGetValue(frame, out List<ulong>? list))
+        if (!_txnExternalPageLocksByFrame.TryGetValue(frame, out List<(ulong Page, int RowSlot)>? list))
         {
             _txnExternalPageLocksByFrame[frame] = list = [];
         }
-        list.Add(page);
+        list.Add((page, rowSlot));
+    }
+
+    private void ReleaseTrackedExternalLock(ulong page, int rowSlot)
+    {
+        if (rowSlot >= 0)
+        {
+            _shared.Core.ReleaseExternalRowLock(page, rowSlot);
+        }
+        else
+        {
+            _shared.Core.ReleaseExternalPageLock(page);
+        }
     }
 
     public void CommitInnerTxnExternalPageLocks(ExplicitFrame inner)
@@ -755,10 +771,10 @@ internal sealed class AdoOpenSession : ISqlSessionHost
             return;
         }
         if (_txnExternalPageLocksByFrame is not null
-            && _txnExternalPageLocksByFrame.Remove(inner, out List<ulong>? innerExt)
+            && _txnExternalPageLocksByFrame.Remove(inner, out List<(ulong Page, int RowSlot)>? innerExt)
             && innerExt.Count > 0)
         {
-            if (!_txnExternalPageLocksByFrame.TryGetValue(parent, out List<ulong>? parentExt))
+            if (!_txnExternalPageLocksByFrame.TryGetValue(parent, out List<(ulong Page, int RowSlot)>? parentExt))
             {
                 _txnExternalPageLocksByFrame[parent] = innerExt;
             }
@@ -772,11 +788,11 @@ internal sealed class AdoOpenSession : ISqlSessionHost
     public void RollbackInnerTxnExternalPageLocks(ExplicitFrame inner)
     {
         if (_txnExternalPageLocksByFrame is not null
-            && _txnExternalPageLocksByFrame.Remove(inner, out List<ulong>? innerExt))
+            && _txnExternalPageLocksByFrame.Remove(inner, out List<(ulong Page, int RowSlot)>? innerExt))
         {
             for (int i = innerExt.Count - 1; i >= 0; i--)
             {
-                _shared.Core.ReleaseExternalPageLock(innerExt[i]);
+                ReleaseTrackedExternalLock(innerExt[i].Page, innerExt[i].RowSlot);
             }
         }
     }
@@ -787,11 +803,11 @@ internal sealed class AdoOpenSession : ISqlSessionHost
         {
             return;
         }
-        foreach (List<ulong> list in _txnExternalPageLocksByFrame.Values)
+        foreach (List<(ulong Page, int RowSlot)> list in _txnExternalPageLocksByFrame.Values)
         {
             for (int i = list.Count - 1; i >= 0; i--)
             {
-                _shared.Core.ReleaseExternalPageLock(list[i]);
+                ReleaseTrackedExternalLock(list[i].Page, list[i].RowSlot);
             }
         }
         _txnExternalPageLocksByFrame.Clear();
@@ -3110,13 +3126,30 @@ internal sealed unsafe class ConnectionObject : AdoObject
             int? lockingMode;
             if (!profile.IsAce)
             {
-                if (lockingModeExplicit || (effectiveMode != 1 && effectiveMode != 3 && effectiveMode != 12 && !(effectiveMode == 16 && defaultMode)))
+                if (lockingModeExplicit)
                 {
-                    AdoFilePool.CancelAcquire(shared);
-                    DisposeValues(initValues);
-                    return new AsyncOpenOutcome { Kind = AsyncOpenOutcomeKind.Refusal, Refusal = Failure.NotImplemented($"Connection.Open of an MDB with Mode={effectiveMode} and explicitLocking={lockingModeExplicit} (only Mode=1, Mode=3, Mode=12, and default Mode=16 without explicit Database Locking Mode are recorded)") };
+                    int explicitLocking = ReadInt32(initValues["Jet OLEDB:Database Locking Mode"], -1);
+                    // evidence/r-q100-ready-gate/lock-xproc-pessimistic-page-vs-row-and-timeout-accdb-mdb (9e1e971ea2.a1
+                    // calls a:140-145, a:169-174, b:145-148, b:174-177): Jet 4 MDB opens with default Mode and explicit
+                    // Jet OLEDB:Database Locking Mode = 0 (page) or 1 (row) and reports the configured locking mode.
+                    if (!defaultMode || explicitLocking is not (0 or 1))
+                    {
+                        AdoFilePool.CancelAcquire(shared);
+                        DisposeValues(initValues);
+                        return new AsyncOpenOutcome { Kind = AsyncOpenOutcomeKind.Refusal, Refusal = Failure.NotImplemented($"Connection.Open of an MDB with explicit Jet OLEDB:Database Locking Mode={explicitLocking} and Mode={effectiveMode} (only 0 or 1 with default Mode is recorded)") };
+                    }
+                    lockingMode = explicitLocking;
                 }
-                lockingMode = effectiveMode == 1 ? 0 : null;
+                else
+                {
+                    if (effectiveMode != 1 && effectiveMode != 3 && effectiveMode != 12 && !(effectiveMode == 16 && defaultMode))
+                    {
+                        AdoFilePool.CancelAcquire(shared);
+                        DisposeValues(initValues);
+                        return new AsyncOpenOutcome { Kind = AsyncOpenOutcomeKind.Refusal, Refusal = Failure.NotImplemented($"Connection.Open of an MDB with Mode={effectiveMode} and explicitLocking={lockingModeExplicit} (only Mode=1, Mode=3, Mode=12, and default Mode=16 without explicit Database Locking Mode are recorded)") };
+                    }
+                    lockingMode = effectiveMode == 1 ? 0 : null;
+                }
             }
             else if (lockingModeExplicit)
             {
@@ -4868,7 +4901,10 @@ internal sealed unsafe class ConnectionObject : AdoObject
         {
             // In-process contention is handled by ActionExecutor / FileSessionCoordinator so DAO vs ADO
             // attribution (3260 vs 3218; evidence/r-txn-1/local-dao-ado-two-rows) stays exact.
-            if (session.Core.IsExternalPageLockHeldInProcessByOther(page))
+            // In explicit page-locking mode (Mode = 0), let ADO-vs-ADO OS page locks surface peer user/machine
+            // identically to cross-process (r-q100-ready-gate/lock-xproc-pessimistic-page-vs-row-and-timeout-accdb-mdb).
+            EngineKind? inProcessDeferKind = session.LockingMode == 0 ? EngineKind.Dao : null;
+            if (session.Core.IsExternalPageLockHeldInProcessByOther(page, inProcessDeferKind))
             {
                 for (int i = held.Count - 1; i >= 0; i--)
                 {
@@ -4876,21 +4912,25 @@ internal sealed unsafe class ConnectionObject : AdoObject
                 }
                 return true;
             }
-            if (!session.Core.TryAcquireExternalPageLock(page, waitPolicy, out _, out _))
+            if (!session.Core.TryAcquireExternalPageLock(page, waitPolicy, out string holderUser, out string holderMachine, out ExternalPageLockConflict pageConflict))
             {
                 for (int i = held.Count - 1; i >= 0; i--)
                 {
                     session.Core.ReleaseExternalPageLock(held[i]);
                 }
-                if (session.Core.IsExternalPageLockHeldInProcessByOther(page))
+                if (session.Core.IsExternalPageLockHeldInProcessByOther(page, inProcessDeferKind))
                 {
                     return true;
                 }
+                // evidence/r-q100-ready-gate/lock-xproc-pessimistic-page-vs-row-and-timeout-accdb-mdb (9e1e971ea2.a1
+                // calls b:23, b:160): in page-locking mode (Mode = 0), cross-process page-lock conflict on ADO
+                // Connection.Execute UPDATE reports peer user & machine on 0x80004005 / 5003218 / IID_ICommand;
                 // evidence/r-q2-ado-misc/results-timeout-lock-wait (2e260b57a7.a1 calls 14-58),
                 // evidence/r-oledb-odbc/txn-two-process (5e012e129f.a1 calls b:13-24):
-                // Cross-process .laccdb/.ldb page lock on ADO Connection.Execute / Command.Execute UPDATE fails
-                // 0x80004005 (3218 "Could not update; currently locked.", SQLState "3218", NativeError -72156238, IID_ICommand).
-                MappedProviderError lockErr = AdoSqlErrors.CurrentlyLockedOnCommand(session: null);
+                // default row-locking mode reports bare "Could not update; currently locked." on 0x80004005 / 5003218 / IID_ICommand.
+                MappedProviderError lockErr = pageConflict == ExternalPageLockConflict.PageLocked && session.LockingMode == 0
+                    ? AdoSqlErrors.CurrentlyLockedOnCommandByUser(holderUser, holderMachine)
+                    : AdoSqlErrors.CurrentlyLockedOnCommand(session: null);
                 SetProviderError(lockErr.ErrorEntry);
                 EmitFailedExecuteComplete(noRecords, explicitCommand);
                 failure = CallResult.Fail(lockErr.ComFailure);

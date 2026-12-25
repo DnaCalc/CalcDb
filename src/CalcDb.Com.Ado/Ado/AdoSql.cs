@@ -291,6 +291,43 @@ internal static class AdoSqlErrors
             AdoObject.IidRowsetUpdate);
     }
 
+    /// <summary>
+    /// External OS lock conflict on server keyset pessimistic <c>Field.Value</c> put
+    /// (<c>evidence/r-q100-ready-gate/lock-xproc-pessimistic-page-vs-row-and-timeout-accdb-mdb</c> <c>9e1e971ea2.a1</c>
+    /// calls b:20, b:22, b:52, b:157, b:159, b:189): <c>0x80004005</c>, <c>helpContext = 5003218</c>, <c>IID_IRowset</c>,
+    /// with peer user &amp; machine for page-level locks (<c>Mode = 0</c>) and bare <c>"Could not update; currently locked."</c>
+    /// for row-level locks (<c>Mode = 1</c>).
+    /// </summary>
+    public static MappedProviderError CurrentlyLockedOnRowsetEdit(string? holderUser, string? holderMachine) =>
+        holderUser is not null && holderMachine is not null
+            ? Make(
+                AdoObject.HResultFail,
+                $"Could not update; currently locked by user '{holderUser}' on machine '{holderMachine}'.",
+                5003218,
+                "3260",
+                -533791822,
+                AdoObject.IidRowset)
+            : Make(
+                AdoObject.HResultFail,
+                "Could not update; currently locked.",
+                5003218,
+                "3218",
+                -72156238,
+                AdoObject.IidRowset);
+
+    /// <summary>
+    /// External OS page-level lock conflict on <c>Connection.Execute</c> / <c>Command.Execute</c> <c>UPDATE</c>
+    /// (<c>evidence/r-q100-ready-gate/lock-xproc-pessimistic-page-vs-row-and-timeout-accdb-mdb</c> <c>9e1e971ea2.a1</c>
+    /// calls b:23, b:160): <c>0x80004005</c>, <c>helpContext = 5003218</c>, <c>IID_ICommand</c>, with peer user &amp; machine.
+    /// </summary>
+    public static MappedProviderError CurrentlyLockedOnCommandByUser(string holderUser, string holderMachine) => Make(
+        AdoObject.HResultFail,
+        $"Could not update; currently locked by user '{holderUser}' on machine '{holderMachine}'.",
+        5003218,
+        "3260",
+        -533791822,
+        AdoObject.IidCommand);
+
     /// <summary>Lock conflict on Connection.Execute / Command.Execute (3218 vs peer ADO, 3260 vs DAO; r-ado-1b/errors-lock-timeout #45, r-q50-jk44-ddl-vis/vis-cross-conflict-accdb, vis-two-ado-txn-accdb).</summary>
     public static MappedProviderError CurrentlyLockedOnCommand(ComDatabaseSession? session = null)
     {

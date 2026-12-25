@@ -425,8 +425,15 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         : _staleEditModeAfterCloneCloseAbort ? (short)EditMode.Edit
         : (short)EditMode.None;
 
+    internal int Options => _options;
+
+    internal bool IsReadOnlyOption => _readOnlyByLockEdit || (_options & 4) != 0;
+
+    /// <summary>Set when opening a writable dynaset against a peer session's <c>dbDenyWrite</c> lock downgrades it to read-only (<c>Edit</c> fails <c>3027</c>).</summary>
+    internal bool ReadOnlyByExternalDenyWrite { get; set; }
+
     /// <summary>Updatable (R-CURSOR-1 CUR-PROV with the option matrix of r-fix-cursor-dao/option-flags-rw): <see cref="RecordsetOptions.Updatable"/>.</summary>
-    public bool Updatable => !_readOnlyByLockEdit && RecordsetOptions.Updatable(RecordsetType, _options, Database.ReadOnly);
+    public bool Updatable => !_readOnlyByLockEdit && !ReadOnlyByExternalDenyWrite && RecordsetOptions.Updatable(RecordsetType, _options, Database.ReadOnly);
 
     /// <summary>
     /// A table-type or dynaset recordset that dbReadOnly alone makes not updatable, on a writable open
@@ -434,7 +441,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     /// DAO.Recordset without an IErrorInfo, a Value put from DAO.Field with one, 3027 on a dynaset and 3020 on
     /// table-type, Update and CancelUpdate 3020, no edit being pending).
     /// </summary>
-    public bool ReadOnlyByOption => RecordsetType is 1 or 2 && !Database.ReadOnly && (_readOnlyByLockEdit || RecordsetOptions.ReadOnlyOnly(_options));
+    public bool ReadOnlyByOption => RecordsetType is 1 or 2 && !Database.ReadOnly && (_readOnlyByLockEdit || ReadOnlyByExternalDenyWrite || RecordsetOptions.ReadOnlyOnly(_options));
 
     public bool DeniesWrite(string table) => !Closed && (_options & 1) != 0 && string.Equals(TableName, table, StringComparison.OrdinalIgnoreCase);
 
@@ -2075,7 +2082,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             && _externalEditLockPage != currentRow.Page
             && !TargetSession.IsExternalPageLockHeldInProcessByOther(currentRow.Page, EngineKind.Ado))
         {
-            if (!TargetSession.TryAcquireExternalPageLock(currentRow.Page, Database.Engine.LockWait, out string holderUser, out string holderMachine))
+            if (!TargetSession.TryAcquireExternalPageLock(currentRow.Page, Database.Engine.LockWait, out string holderUser, out string holderMachine, out ExternalPageLockConflict lockConflict))
             {
                 if (!TargetSession.IsExternalPageLockHeldInProcessByOther(currentRow.Page, EngineKind.Ado))
                 {
@@ -2083,7 +2090,9 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
                     {
                         Database.Workspace.ReleaseTxnEditLocks(editLockDelta);
                     }
-                    return Fail(3260, DaoErrors.RecordLockedByUser(holderUser, holderMachine));
+                    return lockConflict == ExternalPageLockConflict.RowLocked
+                        ? Fail(3218, DaoErrors.RecordLocked)
+                        : Fail(3260, DaoErrors.RecordLockedByUser(holderUser, holderMachine));
                 }
             }
             else
@@ -2187,11 +2196,13 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
                     && TargetSession.HasExternalLockFile
                     && !TargetSession.IsExternalPageLockHeldInProcessByOther(optRow.Page, EngineKind.Ado))
                 {
-                    if (!TargetSession.TryAcquireExternalPageLock(optRow.Page, Database.Engine.LockWait, out string holderUser, out string holderMachine))
+                    if (!TargetSession.TryAcquireExternalPageLock(optRow.Page, Database.Engine.LockWait, out string holderUser, out string holderMachine, out ExternalPageLockConflict optLockConflict))
                     {
                         if (!TargetSession.IsExternalPageLockHeldInProcessByOther(optRow.Page, EngineKind.Ado))
                         {
-                            return Fail(3260, DaoErrors.RecordLockedByUser(holderUser, holderMachine));
+                            return optLockConflict == ExternalPageLockConflict.RowLocked
+                                ? Fail(3218, DaoErrors.RecordLocked)
+                                : Fail(3260, DaoErrors.RecordLockedByUser(holderUser, holderMachine));
                         }
                     }
                     else

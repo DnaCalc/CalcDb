@@ -6682,7 +6682,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
 
     private RecordsetsObject RecordsetsCollection() => _recordsetsCollection ??= new RecordsetsObject(this);
 
-    private Dictionary<IDatabaseRecordset, List<ulong>>? _externalTableLocks;
+    private Dictionary<IDatabaseRecordset, List<(ulong Page, ExternalTableHold Flags)>>? _externalTableLocks;
 
     private bool TryAcquireExternalTableLocksForRecordset(IDatabaseRecordset recordset, out CallResult failure)
     {
@@ -6692,60 +6692,136 @@ internal sealed unsafe class DatabaseObject : DaoObject
             return true;
         }
         // Only Table-type (1) and Dynaset (2) recordsets hold OS table-open locks (matching SharedHold TableHold.Locked,
-        // evidence/w-10-readers-only/lock-ranges-shared-readonly 34110f93a8.a1 event 15, and
-        // evidence/r-q96-ready-gate/lock-multiprocess-laccdb-conflicts-and-timeouts-accdb-mdb 95ab69ba01.a1).
-        // Blocking on a peer's exclusive DDL table lock fails DAO 3261
-        // (evidence/r-fix-cat-txn/write-ddl-vs-open-transaction-ddl-first b883d321ff.a1 call b:40;
-        // evidence/r-q99-ready-gate/lock-xproc-pessimistic-seechanges-ddl-accdb-mdb b54d52d4a0.a1 calls b:47, b:133).
-        List<ulong>? pages = null;
+        // evidence/w-10-readers-only/lock-ranges-shared-readonly 34110f93a8.a1 event 15,
+        // evidence/r-q96-ready-gate/lock-multiprocess-laccdb-conflicts-and-timeouts-accdb-mdb 95ab69ba01.a1,
+        // evidence/r-q100-ready-gate/lock-xproc-pessimistic-page-vs-row-and-timeout-accdb-mdb 9e1e971ea2.a1,
+        // evidence/r-lock-3-4-txn/write-deny-options 01b104a62c.a1).
+        // Blocking on a peer's exclusive DDL / dbDenyRead table lock fails DAO 3261; blocking on a peer's dbDenyWrite
+        // fails DAO 3262 on table-type or second dbDenyWrite and downgrades a writable dynaset to read-only (Edit -> 3027).
+        List<(ulong Page, ExternalTableHold Flags)>? held = null;
         if (recordset is RecordsetObject rs && rs.RecordsetType is 1 or 2 && !rs.IsLinked && rs.TableDefPage > 0)
         {
-            if (!_session.TryAcquireExternalTableOpenLock(rs.TableDefPage, Engine.LockWait, out string holderUser, out string holderMachine))
+            if (rs.RecordsetType == 1 && (rs.Options & 2) != 0)
             {
-                failure = Fail(3261, DaoErrors.TableExclusivelyLockedByUser(rs.TableName, holderUser, holderMachine));
-                return false;
+                if (!_session.TryAcquireExternalTableExclusiveLock(rs.TableDefPage, Engine.LockWait, out _, out string holderUser, out string holderMachine))
+                {
+                    failure = Fail(3262, DaoErrors.TableLockedByUser(rs.TableName, holderUser, holderMachine));
+                    return false;
+                }
+                held = [(rs.TableDefPage, ExternalTableHold.DenyRead)];
             }
-            pages = [rs.TableDefPage];
+            else if ((rs.Options & 1) != 0)
+            {
+                if (!_session.TryAcquireExternalTableDenyWriteLock(rs.TableDefPage, Engine.LockWait, out ExternalTableLockConflict conflict, out string holderUser, out string holderMachine))
+                {
+                    failure = conflict == ExternalTableLockConflict.Exclusive
+                        ? Fail(3261, DaoErrors.TableExclusivelyLockedByUser(rs.TableName, holderUser, holderMachine))
+                        : Fail(3262, DaoErrors.TableLockedByUser(rs.TableName, holderUser, holderMachine));
+                    return false;
+                }
+                held = [(rs.TableDefPage, ExternalTableHold.DenyWrite)];
+            }
+            else
+            {
+                bool isReadOnly = ReadOnly || rs.IsReadOnlyOption;
+                bool isTableType = rs.RecordsetType == 1;
+                if (!_session.TryAcquireExternalTableOpenLock(rs.TableDefPage, Engine.LockWait, isReadOnly, isTableType, out bool downgradedReadOnly, out ExternalTableLockConflict conflict, out string holderUser, out string holderMachine))
+                {
+                    failure = conflict == ExternalTableLockConflict.Exclusive
+                        ? Fail(3261, DaoErrors.TableExclusivelyLockedByUser(rs.TableName, holderUser, holderMachine))
+                        : Fail(3262, DaoErrors.TableLockedByUser(rs.TableName, holderUser, holderMachine));
+                    return false;
+                }
+                if (downgradedReadOnly)
+                {
+                    rs.ReadOnlyByExternalDenyWrite = true;
+                }
+                bool acquiredIntent = isTableType || (!isReadOnly && !downgradedReadOnly);
+                ExternalTableHold flags = ExternalTableHold.Read | (acquiredIntent ? ExternalTableHold.Intent : ExternalTableHold.None);
+                held = [(rs.TableDefPage, flags)];
+            }
         }
         else if (recordset is SelectRecordsetObject srs && srs.RecordsetType == 2)
         {
+            bool hasDenyWrite = (srs.Options & 1) != 0;
+            bool isReadOnly = srs.IsKnownNonUpdatable;
             foreach (ulong page in srs.LocalSourceTableDefPages())
             {
                 if (page == 0)
                 {
                     continue;
                 }
-                if (!_session.TryAcquireExternalTableOpenLock(page, Engine.LockWait, out string holderUser, out string holderMachine))
+                string tableName = srs.Plan.Sources.FirstOrDefault(s => s.Table?.FirstPage == page)?.TableName ?? "";
+                if (hasDenyWrite)
                 {
-                    if (pages is not null)
+                    if (!_session.TryAcquireExternalTableDenyWriteLock(page, Engine.LockWait, out ExternalTableLockConflict conflict, out string holderUser, out string holderMachine))
                     {
-                        for (int i = pages.Count - 1; i >= 0; i--)
-                        {
-                            _session.ReleaseExternalTableOpenLock(pages[i]);
-                        }
+                        ReleaseExternalTableHoldList(held);
+                        failure = conflict == ExternalTableLockConflict.Exclusive
+                            ? Fail(3261, DaoErrors.TableExclusivelyLockedByUser(tableName, holderUser, holderMachine))
+                            : Fail(3262, DaoErrors.TableLockedByUser(tableName, holderUser, holderMachine));
+                        return false;
                     }
-                    string tableName = srs.Plan.Sources.FirstOrDefault(s => s.Table?.FirstPage == page)?.TableName ?? "";
-                    failure = Fail(3261, DaoErrors.TableExclusivelyLockedByUser(tableName, holderUser, holderMachine));
-                    return false;
+                    (held ??= []).Add((page, ExternalTableHold.DenyWrite));
                 }
-                (pages ??= []).Add(page);
+                else
+                {
+                    if (!_session.TryAcquireExternalTableOpenLock(page, Engine.LockWait, isReadOnly, isTableType: false, out bool downgradedReadOnly, out ExternalTableLockConflict conflict, out string holderUser, out string holderMachine))
+                    {
+                        ReleaseExternalTableHoldList(held);
+                        failure = conflict == ExternalTableLockConflict.Exclusive
+                            ? Fail(3261, DaoErrors.TableExclusivelyLockedByUser(tableName, holderUser, holderMachine))
+                            : Fail(3262, DaoErrors.TableLockedByUser(tableName, holderUser, holderMachine));
+                        return false;
+                    }
+                    if (downgradedReadOnly)
+                    {
+                        srs.ReadOnlyByExternalDenyWrite = true;
+                    }
+                    ExternalTableHold flags = ExternalTableHold.Read | (!isReadOnly && !downgradedReadOnly ? ExternalTableHold.Intent : ExternalTableHold.None);
+                    (held ??= []).Add((page, flags));
+                }
             }
         }
-        if (pages is { Count: > 0 })
+        if (held is { Count: > 0 })
         {
-            (_externalTableLocks ??= new Dictionary<IDatabaseRecordset, List<ulong>>(ReferenceEqualityComparer.Instance))[recordset] = pages;
+            (_externalTableLocks ??= new Dictionary<IDatabaseRecordset, List<(ulong Page, ExternalTableHold Flags)>>(ReferenceEqualityComparer.Instance))[recordset] = held;
         }
         return true;
     }
 
+    private void ReleaseExternalTableHoldList(List<(ulong Page, ExternalTableHold Flags)>? held)
+    {
+        if (held is null)
+        {
+            return;
+        }
+        for (int i = held.Count - 1; i >= 0; i--)
+        {
+            (ulong page, ExternalTableHold flags) = held[i];
+            if ((flags & ExternalTableHold.DenyRead) != 0)
+            {
+                _session.ReleaseExternalTableExclusiveLock(page);
+            }
+            if ((flags & ExternalTableHold.DenyWrite) != 0)
+            {
+                _session.ReleaseExternalTableDenyWriteLock(page);
+            }
+            if ((flags & (ExternalTableHold.Read | ExternalTableHold.Intent)) != 0)
+            {
+                _session.ReleaseExternalTableOpenLock(
+                    page,
+                    releaseRead: (flags & ExternalTableHold.Read) != 0,
+                    releaseIntent: (flags & ExternalTableHold.Intent) != 0);
+            }
+        }
+    }
+
     private void ReleaseExternalTableLocksForRecordset(IDatabaseRecordset recordset)
     {
-        if (_externalTableLocks is not null && _externalTableLocks.Remove(recordset, out List<ulong>? pages))
+        if (_externalTableLocks is not null && _externalTableLocks.Remove(recordset, out List<(ulong Page, ExternalTableHold Flags)>? held))
         {
-            foreach (ulong page in pages)
-            {
-                _session.ReleaseExternalTableOpenLock(page);
-            }
+            ReleaseExternalTableHoldList(held);
         }
     }
 
@@ -6755,12 +6831,9 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             return;
         }
-        foreach (List<ulong> pages in map.Values)
+        foreach (List<(ulong Page, ExternalTableHold Flags)> held in map.Values)
         {
-            foreach (ulong page in pages)
-            {
-                _session.ReleaseExternalTableOpenLock(page);
-            }
+            ReleaseExternalTableHoldList(held);
         }
         map.Clear();
     }

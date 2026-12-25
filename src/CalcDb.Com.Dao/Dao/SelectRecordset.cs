@@ -762,8 +762,12 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
 
     internal int Options => _options;
 
+    /// <summary>Set when opening a writable dynaset against a peer session's <c>dbDenyWrite</c> lock downgrades it to read-only (<c>Edit</c> fails <c>3027</c>; <c>evidence/r-q100-ready-gate/lock-xproc-pessimistic-page-vs-row-and-timeout-accdb-mdb</c> b:75-76, b:212-213).</summary>
+    internal bool ReadOnlyByExternalDenyWrite { get; set; }
+
     internal bool IsKnownNonUpdatable =>
         Database.ReadOnly
+        || ReadOnlyByExternalDenyWrite
         || !RecordsetOptions.Updatable(RecordsetType, _options, readOnlyDatabase: false)
         || Cursor.Updatable == false
         || string.Equals(Cursor.UpdatableOpen, "NotModelled.QueryUpdatable.UngroupedAggregate", StringComparison.Ordinal);
@@ -6287,7 +6291,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             && _externalEditLockPage != targetRow.Page
             && !Database.Session.IsExternalPageLockHeldInProcessByOther(targetRow.Page, EngineKind.Ado))
         {
-            if (!Database.Session.TryAcquireExternalPageLock(targetRow.Page, Database.Engine.LockWait, out string holderUser, out string holderMachine))
+            if (!Database.Session.TryAcquireExternalPageLock(targetRow.Page, Database.Engine.LockWait, out string holderUser, out string holderMachine, out ExternalPageLockConflict lockConflict))
             {
                 if (!Database.Session.IsExternalPageLockHeldInProcessByOther(targetRow.Page, EngineKind.Ado))
                 {
@@ -6295,7 +6299,9 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                     {
                         Database.Workspace.ReleaseTxnEditLocks(editLockDelta);
                     }
-                    return Fail(3260, DaoErrors.RecordLockedByUser(holderUser, holderMachine));
+                    return lockConflict == ExternalPageLockConflict.RowLocked
+                        ? Fail(3218, DaoErrors.RecordLocked)
+                        : Fail(3260, DaoErrors.RecordLockedByUser(holderUser, holderMachine));
                 }
             }
             else
@@ -7043,11 +7049,13 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                     && Database.Session.HasExternalLockFile
                     && !Database.Session.IsExternalPageLockHeldInProcessByOther(optRow.Page, EngineKind.Ado))
                 {
-                    if (!Database.Session.TryAcquireExternalPageLock(optRow.Page, Database.Engine.LockWait, out string holderUser, out string holderMachine))
+                    if (!Database.Session.TryAcquireExternalPageLock(optRow.Page, Database.Engine.LockWait, out string holderUser, out string holderMachine, out ExternalPageLockConflict optLockConflict))
                     {
                         if (!Database.Session.IsExternalPageLockHeldInProcessByOther(optRow.Page, EngineKind.Ado))
                         {
-                            return Fail(3260, DaoErrors.RecordLockedByUser(holderUser, holderMachine));
+                            return optLockConflict == ExternalPageLockConflict.RowLocked
+                                ? Fail(3218, DaoErrors.RecordLocked)
+                                : Fail(3260, DaoErrors.RecordLockedByUser(holderUser, holderMachine));
                         }
                     }
                     else
@@ -9401,7 +9409,12 @@ internal sealed unsafe class SelectFieldObject : DaoObject
             {
                 return CallResult.Fail(Failure.NotModelled("NotModelled.CollectCalculatedError", $"Recordset.Collect on calculated error {failure.Number} (not recorded)"));
             }
-            return CallResult.Fail(Failure.Dao(failure.Number, "DAO.Field", failure.Message) with { PublishesErrorInfo = true });
+            // evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb (fdba6a3bc4.a1 calls 51, 55, 59, 74, 82, 97..102, 110..115, 119..124):
+            // Recordset.Collect expression evaluation failures (3464, 94, 3071) report source "DAO.Recordset" without IErrorInfo,
+            // whereas Field.Value reports source "DAO.Field" with IErrorInfo.
+            return fromCollect
+                ? CallResult.Fail(Failure.Dao(failure.Number, "DAO.Recordset", failure.Message))
+                : CallResult.Fail(Failure.Dao(failure.Number, "DAO.Field", failure.Message) with { PublishesErrorInfo = true });
         }
         ResultColumn readColumn = recordset.Cursor.Columns[ordinal];
         bool isByteArray = (VarType)value.Vt == (VarType.Array | VarType.UI1);

@@ -179,6 +179,9 @@ internal static class DaoErrors
     public static string RecordLockedByUser(string user, string machine) =>
         $"Could not update; currently locked by user '{user}' on machine '{machine}'.";
 
+    /// <summary>3218 (evidence/r-lock-3-4-txn/write-timing-ado-lock-mode-row 7d99a0f7bf.a1 calls b:6, b:11): row-level lock conflict against a peer session in row-locking mode.</summary>
+    public const string RecordLocked = "Could not update; currently locked.";
+
     /// <summary>3033 (r-q60-ready-gate/rename-variants-and-enum-mutation-accdb call 60: TableDef.Name put on MSysObjects).</summary>
     public static string NoPermissions(string name) =>
         $"You do not have the necessary permissions to use the '{name}' object. Have your system administrator or the person who created this object establish the appropriate permissions for you.";
