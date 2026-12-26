@@ -1201,7 +1201,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
         void Cancel(out Failure? failure);
     }
 
-    private sealed record AsyncActionOutcome(ActionOutcome Outcome, bool Canceled);
+    private sealed record AsyncActionOutcome(ActionOutcome Outcome, bool Canceled, MappedProviderError? ExternalLockError = null);
 
     private sealed class AsyncActionOperation(
         ConnectionObject connection,
@@ -1238,6 +1238,13 @@ internal sealed unsafe class ConnectionObject : AdoObject
             {
                 connection.ClearErrors();
                 return true;
+            }
+            if (result.ExternalLockError is { } extLockErr)
+            {
+                connection.SetProviderError(extLockErr.ErrorEntry);
+                connection.EmitFailedExecuteComplete(noRecords: true, explicitCommand: null);
+                failure = extLockErr.ComFailure;
+                return false;
             }
             return connection.ApplyAsyncActionOutcome(session, effectiveSql, editContext, result.Outcome, out failure);
         }
@@ -4848,6 +4855,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
             }
         }
         string? targetTableName = parsed?.TargetName;
+        bool isUpdateAction = parsed is { Kind: ActionKind.Update };
         if (WriteRecordsAffected(recordsAffectedArg, 0) is { } byRefFail)
         {
             return CallResult.Fail(byRefFail);
@@ -4864,18 +4872,66 @@ internal sealed unsafe class ConnectionObject : AdoObject
             AdoAsyncTestHooks.WaitIfPaused(cts.Token);
             const double AsyncLockWaitMs = 2150.0;
             long waitStart = op.StartTimestamp;
-            ActionOutcome outcome;
+            ActionOutcome outcome = default;
+            MappedProviderError? lastExternalLockError = null;
             while (true)
             {
+                if (cts.IsCancellationRequested)
+                {
+                    return new AsyncActionOutcome(default, Canceled: true);
+                }
                 session.Sql.ClearLastLinkedError();
-                outcome = ActionExecutor.Execute(
-                    effectiveSql,
-                    session.Sql,
-                    128,
-                    null,
-                    ActionErrorSource.Ado,
-                    acceptsFailure: f => TryMapActionFailure(session, effectiveSql, editContext, f, allowAdoConnectionExecute: true, out _, isAsync: true) is not null,
-                    cancellationToken: cts.Token);
+                List<ulong>? acquiredExternalPages = null;
+                if (canRetryLock
+                    && isUpdateAction
+                    && !session.ReadOnly
+                    && session.Core.HasExternalLockFile)
+                {
+                    // evidence/r-q2-ado-misc/async-lock-wait-cancel (fbc13f5702.a1 calls 14-55):
+                    // async adExecuteNoRecords UPDATE waits ~2.15 s against a peer cross-process .laccdb page lock,
+                    // keeping Connection.State = 5 (adStateOpen|adStateExecuting), canceling immediately on Connection.Cancel(),
+                    // and surfacing 0x80004005 / SQLState 3218 / NativeError -72156238 / IID_ICommand on timeout.
+                    using BoundAction? updatePlan = BoundAction.Prepare(effectiveSql, session.Sql, out _);
+                    if (updatePlan is not null
+                        && !TryAcquireAdoUpdateExternalPages(
+                            session,
+                            updatePlan,
+                            values: null,
+                            LockWaitPolicy.NoWait,
+                            out acquiredExternalPages,
+                            out MappedProviderError? extLockErr))
+                    {
+                        lastExternalLockError = extLockErr;
+                        if (cts.IsCancellationRequested || ElapsedMs(waitStart) >= AsyncLockWaitMs)
+                        {
+                            break;
+                        }
+                        if (cts.Token.WaitHandle.WaitOne(40))
+                        {
+                            return new AsyncActionOutcome(default, Canceled: true);
+                        }
+                        session.Core.RefreshTableBeforeWrite(targetTableName);
+                        continue;
+                    }
+                }
+                lastExternalLockError = null;
+                bool executed = false;
+                try
+                {
+                    outcome = ActionExecutor.Execute(
+                        effectiveSql,
+                        session.Sql,
+                        128,
+                        null,
+                        ActionErrorSource.Ado,
+                        acceptsFailure: f => TryMapActionFailure(session, effectiveSql, editContext, f, allowAdoConnectionExecute: true, out _, isAsync: true) is not null,
+                        cancellationToken: cts.Token);
+                    executed = true;
+                }
+                finally
+                {
+                    SettleAdoUpdateExternalLocks(session, acquiredExternalPages, executed && outcome.Succeeded);
+                }
                 if (!canRetryLock
                     || outcome.Succeeded
                     || outcome.Failure is not { IsNotModelled: false, Number: 3188 or 3218 }
@@ -4890,7 +4946,11 @@ internal sealed unsafe class ConnectionObject : AdoObject
                 }
                 session.Core.RefreshTableBeforeWrite(targetTableName);
             }
-            return new AsyncActionOutcome(outcome, cts.IsCancellationRequested);
+            if (cts.IsCancellationRequested)
+            {
+                return new AsyncActionOutcome(default, Canceled: true);
+            }
+            return new AsyncActionOutcome(outcome, Canceled: false, ExternalLockError: lastExternalLockError);
         }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
         return Results.NullObject;
     }
@@ -5327,125 +5387,15 @@ internal sealed unsafe class ConnectionObject : AdoObject
         out List<ulong>? acquiredPages,
         out CallResult? failure)
     {
-        acquiredPages = null;
         failure = null;
-        if (session.ReadOnly
-            || !session.Core.HasExternalLockFile
-            || plan.Kind != ActionKind.Update
-            || plan.UpdateSelect is not null
-            || session.Sql.IsLinkedTargetTable(plan.TargetTable))
+        if (TryAcquireAdoUpdateExternalPages(session, plan, values, waitPolicy, out acquiredPages, out MappedProviderError? lockErr))
         {
             return true;
         }
-        if (plan.Parameters.Count > 0 && (values is null || values.Count < plan.Parameters.Count))
-        {
-            return true;
-        }
-
-        HashSet<ulong> targetPages = [];
-        using (TableCursor? cursor = session.Sql.OpenCursor(plan.TargetTable, out _))
-        {
-            if (cursor is null)
-            {
-                return true;
-            }
-            AdoUpdatePredicateRow? rowAdapter = plan.Where is not null ? new AdoUpdatePredicateRow(cursor, values) : null;
-            for (MoveOutcome step = cursor.MoveFirst(); step == MoveOutcome.Moved; step = cursor.MoveNext())
-            {
-                if (plan.Where is not null)
-                {
-                    RowTest verdict = plan.Where.Test(rowAdapter!);
-                    if (verdict == RowTest.Failed)
-                    {
-                        // Defer expression/subquery failures to ActionExecutor.Execute.
-                        return true;
-                    }
-                    if (verdict == RowTest.NoMatch)
-                    {
-                        continue;
-                    }
-                }
-                if (cursor.CurrentRow is { } current)
-                {
-                    targetPages.Add(current.Page);
-                }
-            }
-        }
-
-        if (targetPages.Count == 0)
-        {
-            return true;
-        }
-
-        List<ulong> sortedPages = [.. targetPages];
-        sortedPages.Sort();
-        List<ulong> held = new(sortedPages.Count);
-        foreach (ulong page in sortedPages)
-        {
-            // In-process contention is handled by ActionExecutor / FileSessionCoordinator so DAO vs ADO
-            // attribution (3260 vs 3218; evidence/r-txn-1/local-dao-ado-two-rows) stays exact.
-            // In explicit page-locking mode (Mode = 0), let ADO-vs-ADO OS page locks surface peer user/machine
-            // identically to cross-process (r-q100-ready-gate/lock-xproc-pessimistic-page-vs-row-and-timeout-accdb-mdb).
-            EngineKind? inProcessDeferKind = session.LockingMode == 0 ? EngineKind.Dao : null;
-            if (session.Core.IsExternalPageLockHeldInProcessByOther(page, inProcessDeferKind))
-            {
-                for (int i = held.Count - 1; i >= 0; i--)
-                {
-                    session.Core.ReleaseExternalPageLock(held[i]);
-                }
-                return true;
-            }
-            if (!session.Core.TryAcquireExternalPageLock(page, waitPolicy, out string holderUser, out string holderMachine, out ExternalPageLockConflict pageConflict))
-            {
-                for (int i = held.Count - 1; i >= 0; i--)
-                {
-                    session.Core.ReleaseExternalPageLock(held[i]);
-                }
-                if (session.Core.IsExternalPageLockHeldInProcessByOther(page, inProcessDeferKind))
-                {
-                    return true;
-                }
-                // evidence/r-q100-ready-gate/lock-xproc-pessimistic-page-vs-row-and-timeout-accdb-mdb (9e1e971ea2.a1
-                // calls b:23, b:160) & evidence/r-q103-ready-gate/lock-xproc-3proc-slots-and-ado-dao-interop-accdb-mdb
-                // (312b016bb8.a1 calls b:109..110, b:282..283): when the database's active locking mode is page-level
-                // (established by DAO or ADO Mode = 0), cross-process page-lock conflict on ADO Connection.Execute UPDATE
-                // reports peer user & machine on 0x80004005 / 5003218 / IID_ICommand;
-                // evidence/r-q2-ado-misc/results-timeout-lock-wait (2e260b57a7.a1 calls 14-58),
-                // evidence/r-oledb-odbc/txn-two-process (5e012e129f.a1 calls b:13-24):
-                // when an ADO row-level opener established row-locking mode on the database, Execute UPDATE reports
-                // bare "Could not update; currently locked." on 0x80004005 / 5003218 / IID_ICommand.
-                MappedProviderError lockErr = pageConflict == ExternalPageLockConflict.PageLocked
-                    && !session.Core.IsDatabaseRowLockModeActive()
-                    ? AdoSqlErrors.CurrentlyLockedOnCommandByUser(holderUser, holderMachine)
-                    : AdoSqlErrors.CurrentlyLockedOnCommand(session: null);
-                SetProviderError(lockErr.ErrorEntry);
-                EmitFailedExecuteComplete(noRecords, explicitCommand);
-                failure = CallResult.Fail(lockErr.ComFailure);
-                return false;
-            }
-            held.Add(page);
-        }
-
-        ulong[] refreshTargets = new ulong[held.Count + 1];
-        refreshTargets[0] = 0UL;
-        for (int i = 0; i < held.Count; i++)
-        {
-            refreshTargets[i + 1] = held[i];
-        }
-        try
-        {
-            session.Core.RefreshExternallyModifiedPages(refreshTargets);
-        }
-        catch
-        {
-            for (int i = held.Count - 1; i >= 0; i--)
-            {
-                session.Core.ReleaseExternalPageLock(held[i]);
-            }
-            throw;
-        }
-        acquiredPages = held;
-        return true;
+        SetProviderError(lockErr!.Value.ErrorEntry);
+        EmitFailedExecuteComplete(noRecords, explicitCommand);
+        failure = CallResult.Fail(lockErr.Value.ComFailure);
+        return false;
     }
 
     private static void SettleAdoUpdateExternalLocks(
@@ -6084,6 +6034,133 @@ internal sealed unsafe class ConnectionObject : AdoObject
 
     private static bool HasNonDefaultOleDbServices(AdoOpenSession session) =>
         ReadInt32(session.OpenInitValues["OLE DB Services"], -6) != -6;
+
+    private static bool TryAcquireAdoUpdateExternalPages(
+        AdoOpenSession session,
+        BoundAction plan,
+        IReadOnlyList<NativeVariant?>? values,
+        LockWaitPolicy waitPolicy,
+        out List<ulong>? acquiredPages,
+        out MappedProviderError? lockError)
+    {
+        acquiredPages = null;
+        lockError = null;
+        if (session.ReadOnly
+            || !session.Core.HasExternalLockFile
+            || plan.Kind != ActionKind.Update
+            || plan.UpdateSelect is not null
+            || session.Sql.IsLinkedTargetTable(plan.TargetTable))
+        {
+            return true;
+        }
+        if (plan.Parameters.Count > 0 && (values is null || values.Count < plan.Parameters.Count))
+        {
+            return true;
+        }
+
+        HashSet<ulong> targetPages = [];
+        using (TableCursor? cursor = session.Sql.OpenCursor(plan.TargetTable, out _))
+        {
+            if (cursor is null)
+            {
+                return true;
+            }
+            AdoUpdatePredicateRow? rowAdapter = plan.Where is not null ? new AdoUpdatePredicateRow(cursor, values) : null;
+            for (MoveOutcome step = cursor.MoveFirst(); step == MoveOutcome.Moved; step = cursor.MoveNext())
+            {
+                if (plan.Where is not null)
+                {
+                    RowTest verdict = plan.Where.Test(rowAdapter!);
+                    if (verdict == RowTest.Failed)
+                    {
+                        // Defer expression/subquery failures to ActionExecutor.Execute.
+                        return true;
+                    }
+                    if (verdict == RowTest.NoMatch)
+                    {
+                        continue;
+                    }
+                }
+                if (cursor.CurrentRow is { } current)
+                {
+                    targetPages.Add(current.Page);
+                }
+            }
+        }
+
+        if (targetPages.Count == 0)
+        {
+            return true;
+        }
+
+        List<ulong> sortedPages = [.. targetPages];
+        sortedPages.Sort();
+        List<ulong> held = new(sortedPages.Count);
+        foreach (ulong page in sortedPages)
+        {
+            // In-process contention is handled by ActionExecutor / FileSessionCoordinator so DAO vs ADO
+            // attribution (3260 vs 3218; evidence/r-txn-1/local-dao-ado-two-rows) stays exact.
+            // In explicit page-locking mode (Mode = 0), let ADO-vs-ADO OS page locks surface peer user/machine
+            // identically to cross-process (r-q100-ready-gate/lock-xproc-pessimistic-page-vs-row-and-timeout-accdb-mdb).
+            EngineKind? inProcessDeferKind = session.LockingMode == 0 ? EngineKind.Dao : null;
+            if (session.Core.IsExternalPageLockHeldInProcessByOther(page, inProcessDeferKind))
+            {
+                for (int i = held.Count - 1; i >= 0; i--)
+                {
+                    session.Core.ReleaseExternalPageLock(held[i]);
+                }
+                return true;
+            }
+            if (!session.Core.TryAcquireExternalPageLock(page, waitPolicy, out string holderUser, out string holderMachine, out ExternalPageLockConflict pageConflict))
+            {
+                for (int i = held.Count - 1; i >= 0; i--)
+                {
+                    session.Core.ReleaseExternalPageLock(held[i]);
+                }
+                if (session.Core.IsExternalPageLockHeldInProcessByOther(page, inProcessDeferKind))
+                {
+                    return true;
+                }
+                // evidence/r-q100-ready-gate/lock-xproc-pessimistic-page-vs-row-and-timeout-accdb-mdb (9e1e971ea2.a1
+                // calls b:23, b:160) & evidence/r-q103-ready-gate/lock-xproc-3proc-slots-and-ado-dao-interop-accdb-mdb
+                // (312b016bb8.a1 calls b:109..110, b:282..283): when the database's active locking mode is page-level
+                // (established by DAO or ADO Mode = 0), cross-process page-lock conflict on ADO Connection.Execute UPDATE
+                // reports peer user & machine on 0x80004005 / 5003218 / IID_ICommand;
+                // evidence/r-q2-ado-misc/results-timeout-lock-wait (2e260b57a7.a1 calls 14-58),
+                // evidence/r-q2-ado-misc/async-lock-wait-cancel (fbc13f5702.a1 calls 14-33),
+                // evidence/r-oledb-odbc/txn-two-process (5e012e129f.a1 calls b:13-24):
+                // when an ADO row-level opener established row-locking mode on the database, Execute UPDATE reports
+                // bare "Could not update; currently locked." on 0x80004005 / 5003218 / IID_ICommand.
+                lockError = pageConflict == ExternalPageLockConflict.PageLocked
+                    && !session.Core.IsDatabaseRowLockModeActive()
+                    ? AdoSqlErrors.CurrentlyLockedOnCommandByUser(holderUser, holderMachine)
+                    : AdoSqlErrors.CurrentlyLockedOnCommand(session: null);
+                return false;
+            }
+            held.Add(page);
+        }
+
+        ulong[] refreshTargets = new ulong[held.Count + 1];
+        refreshTargets[0] = 0UL;
+        for (int i = 0; i < held.Count; i++)
+        {
+            refreshTargets[i + 1] = held[i];
+        }
+        try
+        {
+            session.Core.RefreshExternallyModifiedPages(refreshTargets);
+        }
+        catch
+        {
+            for (int i = held.Count - 1; i >= 0; i--)
+            {
+                session.Core.ReleaseExternalPageLock(held[i]);
+            }
+            throw;
+        }
+        acquiredPages = held;
+        return true;
+    }
 }
 
 /// <summary>ADO DataTypeEnum values and the VARTYPE a value of each is held in (II-02 values; ADO-PARAM, ADO-PROPS).</summary>

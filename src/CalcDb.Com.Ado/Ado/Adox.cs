@@ -1388,7 +1388,7 @@ internal sealed unsafe class AdoxColumnObject : AdoObject
             {
                 // r-q74-lab-ready-gate/adox-types-create-views-delete-and-parentcatalog-accdb 8cfe58fbd6.a1 calls 48-68:
                 // accessing Column.Properties before ParentCatalog is bound permanently binds an empty 0-item Properties handle.
-                _properties = new PropertiesObject([], static () => { }, static _ => { });
+                _properties = new PropertiesObject([], static () => { }, static _ => { }, useAdoxDecl: true);
             }
             else
             {
@@ -1407,7 +1407,7 @@ internal sealed unsafe class AdoxColumnObject : AdoObject
                         _slots[i] = new PropertySlot(new PropertyDescriptor(propName, propType, ReadWriteAttr), OwnedVariant.Empty(), PropertySlotKind.ClosedInit);
                     }
                 }
-                _properties = new PropertiesObject(_slots, static () => { }, static _ => { });
+                _properties = new PropertiesObject(_slots, static () => { }, static _ => { }, useAdoxDecl: true);
             }
         }
         return Object(_properties);

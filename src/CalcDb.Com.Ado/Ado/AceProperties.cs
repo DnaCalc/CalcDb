@@ -796,7 +796,16 @@ internal sealed class PropertiesObject : AdoObject
 {
     private static readonly InterfaceDecl Decl = AdoTypes.Properties;
     private static readonly nint Vtable = DualEntries.Build(Decl);
-    private static readonly OperationTable Operations = new OperationTable(Decl)
+    private static readonly OperationTable Operations = BuildOperations(Decl);
+    // evidence/r-q2-fmt-sort/adox-autogenerate-accdb (683bf498b2.a1 seq 27, 44),
+    // evidence/r-q74-lab-ready-gate/adox-types-create-views-delete-and-parentcatalog-accdb (8cfe58fbd6.a1):
+    // ADOX.Column.Properties shares IID {00000504-...} with ADODB.Properties but dispatches Count on DISPID 1610743808
+    // (Refresh 1610743810) and Property.Name/Type/Attributes on DISPID 1/2/3 per AdoxTypes (msadox.dll).
+    private static readonly InterfaceDecl AdoxDecl = AdoxRegistration.Use(AdoxTypes.Properties);
+    private static readonly nint AdoxVtable = DualEntries.Build(AdoxDecl);
+    private static readonly OperationTable AdoxOperations = BuildOperations(AdoxDecl);
+
+    private static OperationTable BuildOperations(InterfaceDecl decl) => new OperationTable(decl)
         .Get("Count", (self, args) => ((PropertiesObject)self).GetCount())
         .Get("Item", (self, args) => ((PropertiesObject)self).Item(args[0]))
         .Method("Refresh", (self, args) => ((PropertiesObject)self).Refresh());
@@ -805,6 +814,7 @@ internal sealed class PropertiesObject : AdoObject
     private readonly Action<AdoErrorEntry[]> _onReadOnlyPropertyPut;
     private readonly PropertiesMode _mode;
     private readonly bool _allowStringMiss;
+    private readonly bool _useAdoxDecl;
     private bool _restrictInventoryToNamedLookup;
     private bool _pendingRestrictInventoryToNamedLookup;
     private PropertySlot[] _slots;
@@ -820,7 +830,8 @@ internal sealed class PropertiesObject : AdoObject
         Action<AdoErrorEntry[]> onReadOnlyPropertyPut,
         PropertiesMode mode = PropertiesMode.Connection,
         bool allowStringMiss = false,
-        bool restrictInventoryToNamedLookup = false) : base(Decl, Vtable, "ADODB.Properties")
+        bool restrictInventoryToNamedLookup = false,
+        bool useAdoxDecl = false) : base(useAdoxDecl ? AdoxDecl : Decl, useAdoxDecl ? AdoxVtable : Vtable, "ADODB.Properties")
     {
         _slots = initialSlots;
         _wrappers = new PropertyObject?[initialSlots.Length];
@@ -829,11 +840,14 @@ internal sealed class PropertiesObject : AdoObject
         _onReadOnlyPropertyPut = onReadOnlyPropertyPut;
         _mode = mode;
         _allowStringMiss = allowStringMiss;
+        _useAdoxDecl = useAdoxDecl;
         _restrictInventoryToNamedLookup = restrictInventoryToNamedLookup;
         _pendingRestrictInventoryToNamedLookup = restrictInventoryToNamedLookup;
     }
 
-    protected override OperationTable Table => Operations;
+    protected override OperationTable Table => _useAdoxDecl ? AdoxOperations : Operations;
+
+    private PropertyObject WrapSlot(PropertySlot slot) => new(slot, _onReadOnlyPropertyPut, _useAdoxDecl);
 
     /// <summary>
     /// Schedule a phase transition (Open, Close, or failed-Open reset) without immediately invalidating held Property
@@ -1036,7 +1050,7 @@ internal sealed class PropertiesObject : AdoObject
                             PropertySlot readOnlySlot = new(_slots[i].Descriptor, _slots[i].Value.CopyPreservingReference(), PropertySlotKind.ClientRecordsetRecordedRead);
                             _slots[i].Value.Dispose();
                             _slots[i] = readOnlySlot;
-                            _wrappers[i] = new PropertyObject(_slots[i], _onReadOnlyPropertyPut);
+                            _wrappers[i] = WrapSlot(_slots[i]);
                         }
                         return Object(_wrappers[i]!);
                     }
@@ -1055,7 +1069,7 @@ internal sealed class PropertiesObject : AdoObject
                 {
                     if (string.Equals(_names[i], mdbName, StringComparison.OrdinalIgnoreCase))
                     {
-                        return Object(_wrappers[i] ??= new PropertyObject(_slots[i], _onReadOnlyPropertyPut));
+                        return Object(_wrappers[i] ??= WrapSlot(_slots[i]));
                     }
                 }
             }
@@ -1070,7 +1084,7 @@ internal sealed class PropertiesObject : AdoObject
                 int clientOrd = indexVt == VarType.I2 ? (short)deref.Int64 : (int)deref.Int64;
                 if (clientOrd >= 0 && clientOrd < _slots.Length)
                 {
-                    return Object(_wrappers[clientOrd] ??= new PropertyObject(_slots[clientOrd], _onReadOnlyPropertyPut));
+                    return Object(_wrappers[clientOrd] ??= WrapSlot(_slots[clientOrd]));
                 }
             }
             else if (indexVt == VarType.Bstr)
@@ -1080,7 +1094,7 @@ internal sealed class PropertiesObject : AdoObject
                 {
                     if (string.Equals(_names[i], clientName, StringComparison.OrdinalIgnoreCase))
                     {
-                        return Object(_wrappers[i] ??= new PropertyObject(_slots[i], _onReadOnlyPropertyPut));
+                        return Object(_wrappers[i] ??= WrapSlot(_slots[i]));
                     }
                 }
                 return NotImplemented($"Client Recordset.Properties.Item('{clientName}') miss (not recorded)");
@@ -1104,7 +1118,7 @@ internal sealed class PropertiesObject : AdoObject
                 {
                     if (string.Equals(_names[i], roName, StringComparison.OrdinalIgnoreCase))
                     {
-                        return Object(_wrappers[i] ??= new PropertyObject(_slots[i], _onReadOnlyPropertyPut));
+                        return Object(_wrappers[i] ??= WrapSlot(_slots[i]));
                     }
                 }
             }
@@ -1126,7 +1140,7 @@ internal sealed class PropertiesObject : AdoObject
                 int ord = indexVt == VarType.I2 ? (short)deref.Int64 : (int)deref.Int64;
                 if (ord >= 0 && ord < _slots.Length)
                 {
-                    return Object(_wrappers[ord] ??= new PropertyObject(_slots[ord], _onReadOnlyPropertyPut));
+                    return Object(_wrappers[ord] ??= WrapSlot(_slots[ord]));
                 }
             }
             else if (indexVt == VarType.Bstr)
@@ -1136,7 +1150,7 @@ internal sealed class PropertiesObject : AdoObject
                 {
                     if (string.Equals(_names[i], propName, StringComparison.OrdinalIgnoreCase))
                     {
-                        return Object(_wrappers[i] ??= new PropertyObject(_slots[i], _onReadOnlyPropertyPut));
+                        return Object(_wrappers[i] ??= WrapSlot(_slots[i]));
                     }
                 }
                 // evidence/r-q81-ready-gate/ado-server-rs-and-field-properties-accdb (3d1ef04b43.a1 calls 43, 46[0]-46[2]):
@@ -1164,7 +1178,7 @@ internal sealed class PropertiesObject : AdoObject
         switch (AdoLookup.Find(index, _names, out int ordinal))
         {
             case AdoLookup.Outcome.Found:
-                return Object(_wrappers[ordinal] ??= new PropertyObject(_slots[ordinal], _onReadOnlyPropertyPut));
+                return Object(_wrappers[ordinal] ??= WrapSlot(_slots[ordinal]));
             case AdoLookup.Outcome.NotFound:
                 // r-q-cursor-dao/errado-clear-by-operation, r-oledb-odbc/act-provider-identity, prop-jet-options j3:
                 // Properties.Item lookup miss clears Connection.Errors and omits IErrorInfo in both closed and open phases.
@@ -1210,7 +1224,12 @@ internal sealed unsafe class PropertyObject : AdoObject
 {
     private static readonly InterfaceDecl Decl = AdoTypes.Property;
     private static readonly nint Vtable = DualEntries.Build(Decl);
-    private static readonly OperationTable Operations = new OperationTable(Decl)
+    private static readonly OperationTable Operations = BuildOperations(Decl);
+    private static readonly InterfaceDecl AdoxDecl = AdoxRegistration.Use(AdoxTypes.Property);
+    private static readonly nint AdoxVtable = DualEntries.Build(AdoxDecl);
+    private static readonly OperationTable AdoxOperations = BuildOperations(AdoxDecl);
+
+    private static OperationTable BuildOperations(InterfaceDecl decl) => new OperationTable(decl)
         .Get("Name", (self, args) => ((PropertyObject)self).Live(p => Text(p._slot.Descriptor.Name)))
         .Get("Type", (self, args) => ((PropertyObject)self).Live(p => p.GetTypeValue()))
         .Get("Attributes", (self, args) => ((PropertyObject)self).Live(p => p.GetAttributes()))
@@ -1223,15 +1242,18 @@ internal sealed unsafe class PropertyObject : AdoObject
 
     private readonly PropertySlot _slot;
     private readonly Action<AdoErrorEntry[]> _onReadOnlyPropertyPut;
+    private readonly bool _useAdoxDecl;
     private bool _invalid;
 
-    public PropertyObject(PropertySlot slot, Action<AdoErrorEntry[]> onReadOnlyPropertyPut) : base(Decl, Vtable, "ADODB.Property")
+    public PropertyObject(PropertySlot slot, Action<AdoErrorEntry[]> onReadOnlyPropertyPut, bool useAdoxDecl = false)
+        : base(useAdoxDecl ? AdoxDecl : Decl, useAdoxDecl ? AdoxVtable : Vtable, "ADODB.Property")
     {
         _slot = slot;
         _onReadOnlyPropertyPut = onReadOnlyPropertyPut;
+        _useAdoxDecl = useAdoxDecl;
     }
 
-    protected override OperationTable Table => Operations;
+    protected override OperationTable Table => _useAdoxDecl ? AdoxOperations : Operations;
 
     public void Invalidate() => _invalid = true;
 
