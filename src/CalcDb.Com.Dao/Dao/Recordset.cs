@@ -4562,6 +4562,9 @@ internal sealed unsafe class FieldObject : DaoObject
                 $"Field.AppendChunk on a non-updatable type {Recordset.RecordsetType} table recordset (not recorded)"));
         }
         int daoType = ColumnFacts.DaoType(Column) ?? 0;
+        ExtendedDateTimeWriteMode dt2Mode = Recordset.RecordsetType == 2
+            ? ExtendedDateTimeWriteMode.SqlUpdateOrDynaset
+            : ExtendedDateTimeWriteMode.DaoTable;
         return DaoLongValueChunks.AppendChunk(
             frame,
             Column,
@@ -4570,7 +4573,7 @@ internal sealed unsafe class FieldObject : DaoObject
             () => Recordset.MarkChunkAppend(_ordinal),
             value,
             (code, msg) => Fail(code, msg),
-            ExtendedDateTimeWriteMode.DaoTable);
+            dt2Mode);
     }
 
     /// <summary>
@@ -4604,6 +4607,12 @@ internal sealed unsafe class FieldObject : DaoObject
             // direct scalar put on a complex field (e.g. Tags.Value = "direct" / Null) fails 0x800AFAE0 with null EXCEPINFO strings, no IErrorInfo.
             return CallResult.Fail(new Failure(FailureKind.Ado, unchecked((int)0x800AFAE0), "", "", null, 0) { NullExcepStrings = true });
         }
+        // Table-opened dynasets (RecordsetType == 2) encode DATETIME2 with scale-0 (%019:%019:0\0) matching SQL/SELECT dynasets,
+        // whereas dbOpenTable (RecordsetType == 1) encodes scale-7 (%015:%019:7\0)
+        // (evidence/r-q104-ready-gate/dao-recordcount-fetchfailure-and-fieldtype-edges-accdb-mdb db321fee93.a1 calls 26-83, page 50).
+        ExtendedDateTimeWriteMode dt2Mode = recordset.RecordsetType == 2
+            ? ExtendedDateTimeWriteMode.SqlUpdateOrDynaset
+            : ExtendedDateTimeWriteMode.DaoTable;
         NativeVariant incoming = ByRefValues.Dereference(Args.Cell(value));
         if (frame.Updatable
             && frame.Mode != EditMode.None
@@ -4622,7 +4631,7 @@ internal sealed unsafe class FieldObject : DaoObject
                 try
                 {
                     var emptyVar = new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = emptyBstr };
-                    _ = frame.Assign(column, emptyVar, allowEmptyBstrBinaryNull: true, allowDaoConversions: true);
+                    _ = frame.Assign(column, emptyVar, dt2Mode, allowEmptyBstrBinaryNull: true, allowDaoConversions: true);
                 }
                 finally
                 {
@@ -4636,12 +4645,12 @@ internal sealed unsafe class FieldObject : DaoObject
         {
             using (binaryWrapped)
             {
-                outcome = frame.Assign(column, *binaryWrapped!.Pointer, allowEmptyBstrBinaryNull: true, allowDaoConversions: true);
+                outcome = frame.Assign(column, *binaryWrapped!.Pointer, dt2Mode, allowEmptyBstrBinaryNull: true, allowDaoConversions: true);
             }
         }
         else
         {
-            outcome = frame.Assign(column, incoming, allowEmptyBstrBinaryNull: true, allowDaoConversions: true);
+            outcome = frame.Assign(column, incoming, dt2Mode, allowEmptyBstrBinaryNull: true, allowDaoConversions: true);
         }
         if (outcome.Error is { Number: MutationError.ExtendedDateTimeInvalid })
         {

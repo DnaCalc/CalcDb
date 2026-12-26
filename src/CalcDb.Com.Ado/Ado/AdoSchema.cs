@@ -526,7 +526,7 @@ internal static class AdoSchema
     {
         refusal = null;
         using var builder = new SchemaRowsetBuilder();
-        var items = new List<(string FkTable, string FkName, int Ordinal, MemoryCell[] Row)>();
+        var items = new List<(string FkName, int Ordinal, MemoryCell[] Row)>();
         if (session.Relationships(out string? relErr) is not { } rels)
         {
             refusal = Failure.NotModelled(
@@ -552,17 +552,20 @@ internal static class AdoSchema
 
             foreach (Relationship rel in rels)
             {
-                // Only plain enforced NO ACTION relationships are recorded (r-q54-excl-ddl-ix-cmd/ado-openschema-accdb,
-                // r-q54-excl-ddl-ix-cmd/ado-openschema-mdb, r-oledb-odbc/schema-keys-indexes); refuse DontEnforce/CASCADE/SET NULL.
-                if ((rel.Attributes & (2 | 256 | 4096 | 0x2000)) != 0)
+                // Enforced NO ACTION (0) and CASCADE (dbRelationUpdateCascade = 256 / dbRelationDeleteCascade = 4096;
+                // Attributes = 4352 = 0x1100) relationships are recorded in r-q54-excl-ddl-ix-cmd/ado-openschema-accdb,
+                // r-q54-excl-ddl-ix-cmd/ado-openschema-mdb, r-oledb-odbc/schema-keys-indexes, and
+                // evidence/r-q107-ready-gate/ddl-fk-multi-unnamed-and-notnull-accdb-mdb (193db78bf7.a1 seq 107 ACCDB, seq 532 MDB).
+                // Refuse DontEnforce (2) and DeleteSetNull (0x2000) by name.
+                if ((rel.Attributes & (2 | 0x2000)) != 0)
                 {
                     refusal = Failure.NotModelled(
                         "NotModelled.AdoOpenSchemaForeignKeyAttributes",
                         $"adSchemaForeignKeys for relationship '{rel.Name}' with attributes 0x{rel.Attributes:X} is not recorded");
                     return null;
                 }
-                const string updateRule = "NO ACTION";
-                const string deleteRule = "NO ACTION";
+                string updateRule = (rel.Attributes & 256) != 0 ? "CASCADE" : "NO ACTION";
+                string deleteRule = (rel.Attributes & 4096) != 0 ? "CASCADE" : "NO ACTION";
                 string? pkName = parentDefs.TryGetValue(rel.Table, out TableDefinition? parentDef)
                     ? ResolveReferencedUniqueIndexName(parentDef, rel, ixRules)
                     : null;
@@ -571,7 +574,7 @@ internal static class AdoSchema
                 {
                     RelationshipColumn col = rel.Columns[k];
                     int ord = k + 1;
-                    items.Add((rel.ForeignTable, rel.Name, ord, builder.Track(
+                    items.Add((rel.Name, ord, builder.Track(
                     [
                         CellNull(),                  // 0 PK_TABLE_CATALOG
                         CellNull(),                  // 1 PK_TABLE_SCHEMA
@@ -596,12 +599,12 @@ internal static class AdoSchema
             }
         }
 
-        // BUG-SMP-007 (lab-smp-b2): ordered by (FK_TABLE_NAME ASC, FK_NAME ASC, ORDINAL ASC).
+        // evidence/r-q107-ready-gate/ddl-fk-multi-unnamed-and-notnull-accdb-mdb (193db78bf7.a1 seq 107 ACCDB, seq 532 MDB):
+        // ordered by (FK_NAME ASC, ORDINAL ASC), matching MSysRelationships primary-key order (FK_CCA on C_Comb_Ado
+        // precedes FK_CCBA on C_CasBoth_Ado, and unnamed Rel_* constraints sort by FK_NAME regardless of FK_TABLE_NAME).
         items.Sort((a, b) =>
         {
-            int cmp = StringComparer.OrdinalIgnoreCase.Compare(a.FkTable, b.FkTable);
-            if (cmp != 0) return cmp;
-            cmp = StringComparer.OrdinalIgnoreCase.Compare(a.FkName, b.FkName);
+            int cmp = StringComparer.OrdinalIgnoreCase.Compare(a.FkName, b.FkName);
             if (cmp != 0) return cmp;
             return a.Ordinal.CompareTo(b.Ordinal);
         });
