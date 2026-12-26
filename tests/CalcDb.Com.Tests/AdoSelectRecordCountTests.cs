@@ -456,9 +456,9 @@ public sealed unsafe class AdoSelectRecordCountTests
         }
 
         // Writable MDB plain single-table SELECT on server ForwardOnly (2, 0, 1 -> -1), Keyset (2, 1, 1 -> N),
-        // Dynamic->Static (2, 2, 1 -> -1), Static (2, 3, 1 -> N), and TableDirect Keyset (2, 1, 1, 512 -> N) are recorded by
+        // Dynamic->Static (2, 2, 1 -> -1), Static (2, 3, 1 -> N), and non-binary TableDirect Keyset (2, 1, 1, 512 -> N) are recorded by
         // evidence/r-q110-ready-gate/edit-coercions-linked-and-ado-recordcount-edges-accdb-mdb (44e0dc019b.a1 calls 536-608);
-        // unrecorded MDB shapes (e.g. GROUP BY) stay refused as NotModelled.AdoRecordCount.Mdb.
+        // unrecorded MDB shapes (e.g. binary-column TableDirect "Items" or GROUP BY) stay refused as NotModelled.AdoRecordCount.Mdb.
         nint cnWrite = OpenAceConnection(mdbPath);
         try
         {
@@ -466,7 +466,8 @@ public sealed unsafe class AdoSelectRecordCountTests
             AssertRecordedCount(cnWrite, 2, 1, 1, 1, "SELECT ID FROM Items ORDER BY ID", 5);
             AssertRecordedCount(cnWrite, 2, 2, 1, 1, "SELECT ID FROM Items ORDER BY ID", -1);
             AssertRecordedCount(cnWrite, 2, 3, 1, 1, "SELECT ID FROM Items ORDER BY ID", 5);
-            AssertRecordedCount(cnWrite, 2, 1, 1, 512, "Items", 5);
+            AssertRecordedCount(cnWrite, 2, 1, 1, 512, "Child", 2);
+            AssertRecordCountRefusal(cnWrite, 2, 1, 1, 512, "Items", "NotModelled.AdoRecordCount.Mdb");
             AssertRecordCountRefusal(cnWrite, 2, 3, 1, 1, "SELECT ID, Count(*) AS c FROM Items GROUP BY ID", "NotModelled.AdoRecordCount.Mdb");
         }
         finally
