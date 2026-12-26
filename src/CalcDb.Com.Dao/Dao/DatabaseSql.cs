@@ -273,7 +273,9 @@ internal static unsafe class SelectRoute
                     : null;
             string? resolvedName = name ?? (sql.Length <= 256 ? sql : null);
             bool hasFixedCrosstabPivotIn = plan.IsCrosstab && HasFixedCrosstabPivotIn(sql);
-            var recordset = new SelectRecordsetObject(database, plan, cursor, recordsetType, singleTableRowSelect, hasOrderBy, snapshotView, snapshotOverlay, options, database.Engine.NextSequence(), joinKeys, hasGroupBy, derivedSpec, name: resolvedName, pessimistic: pessimistic, queryEntry: queryEntry, initialParameterValues: values, fromTempQueryDef: fromTempQueryDef, hasFixedCrosstabPivotIn: hasFixedCrosstabPivotIn, linkedSnapshotScope: linkedSnapshotScope, hasWhere: syntax.Where is not null);
+            bool isRecordedMdbR109RecordCountShape = database.Profile.Format == FileFormat.Jet4
+                && IsRecordedMdbR109RecordCountShape(syntax, plan, recordsetType, hasFixedCrosstabPivotIn);
+            var recordset = new SelectRecordsetObject(database, plan, cursor, recordsetType, singleTableRowSelect, hasOrderBy, snapshotView, snapshotOverlay, options, database.Engine.NextSequence(), joinKeys, hasGroupBy, derivedSpec, name: resolvedName, pessimistic: pessimistic, queryEntry: queryEntry, initialParameterValues: values, fromTempQueryDef: fromTempQueryDef, hasFixedCrosstabPivotIn: hasFixedCrosstabPivotIn, linkedSnapshotScope: linkedSnapshotScope, hasWhere: syntax.Where is not null, isRecordedMdbR109RecordCountShape: isRecordedMdbR109RecordCountShape);
             if (recordsetType == 4)
             {
                 database.Workspace.Transactions.EndLazyBurst(recordset.PrimarySession.Cache);
@@ -724,6 +726,213 @@ internal static unsafe class SelectRoute
         && plan.Predicate is SelectPredicate.All or SelectPredicate.DistinctRow
         && plan.Top is null
         && plan.TryUpdatable(ResultKind.Dynaset, out _) == true;
+
+    /// <summary>
+    /// True when a Jet 4 MDB DAO SELECT query matches one of the shapes whose <c>RecordCount</c> lifecycle is
+    /// explicitly recorded on Jet 4 MDB in
+    /// <c>evidence/r-q109-ready-gate/vba-dao-ado-idioms-and-recordcount-matrix-accdb-mdb</c> (<c>765275189b.a1</c>
+    /// calls 471..664). Unrecorded MDB shapes (unordered ForwardOnly, 2-arm distinct UNION without ORDER BY, plain
+    /// GROUP BY ORDER BY without TOP/DISTINCT, plain single-table TOP without GROUP BY, LEFT JOIN ORDER BY without
+    /// WHERE, INNER JOIN ORDER BY, RIGHT JOIN, TOP PERCENT, HAVING, etc.) return false so
+    /// <see cref="SelectRecordsetObject"/> keeps them refused as <c>NotModelled.QueryRecordCount.Mdb</c>.
+    /// </summary>
+    private static bool IsRecordedMdbR109RecordCountShape(
+        SelectSyntax syntax,
+        BoundSelect plan,
+        int recordsetType,
+        bool hasFixedCrosstabPivotIn)
+    {
+        static bool IsPlainSingleTableClauses(SelectSyntax s, bool allowOuterUnion) =>
+            (allowOuterUnion || !s.IsUnion)
+            && !s.IsCrosstab
+            && s.From is [NamedSource]
+            && s.GroupBy.Count == 0
+            && s.Having is null
+            && s.Predicate == SelectPredicate.All
+            && s.Top is null;
+
+        static bool IsPlainDerived(SelectSyntax s, BoundSelect p)
+        {
+            if (s.IsUnion
+                || s.IsCrosstab
+                || s.From is not [SubquerySource { Query: var inner }]
+                || p.Sources.Count != 1
+                || p.IsGrouped
+                || s.GroupBy.Count != 0
+                || s.Having is not null
+                || s.Predicate != SelectPredicate.All
+                || s.Top is not null
+                || s.Where is not null
+                || s.OrderBy.Count != 0
+                || !IsPlainSingleTableClauses(inner, allowOuterUnion: false)
+                || inner.Where is not null
+                || inner.OrderBy.Count != 0)
+            {
+                return false;
+            }
+            BoundSelect? child = null;
+            int childCount = 0;
+            foreach (BoundSelect c in p.ChildSelects())
+            {
+                child = c;
+                childCount++;
+            }
+            return childCount == 1
+                && child is not null
+                && child.Sources.Count == 1
+                && child.Sources[0].Table is not null
+                && !child.IsGrouped
+                && !child.ChildSelects().Any();
+        }
+
+        static bool IsPlainNoFrom(SelectSyntax s, BoundSelect p) =>
+            !s.IsUnion
+            && !s.IsCrosstab
+            && s.From.Count == 0
+            && p.Sources.Count == 0
+            && !p.IsGrouped
+            && !p.ChildSelects().Any()
+            && s.GroupBy.Count == 0
+            && s.Having is null
+            && s.Predicate == SelectPredicate.All
+            && s.Top is null
+            && s.Where is null
+            && s.OrderBy.Count == 0;
+
+        if (recordsetType == 8)
+        {
+            // ForwardOnly (8): plain single-table ORDER BY without WHERE (calls 471..476),
+            // plain derived table (calls 543..548), or plain FROM-less SELECT (calls 563..566).
+            bool plainOrderBy = IsPlainSingleTableClauses(syntax, allowOuterUnion: false)
+                && !plan.IsGrouped
+                && !plan.ChildSelects().Any()
+                && plan.Sources.Count == 1
+                && plan.Sources[0].Table is not null
+                && syntax.Where is null
+                && syntax.OrderBy.Count > 0;
+            return plainOrderBy || IsPlainDerived(syntax, plan) || IsPlainNoFrom(syntax, plan);
+        }
+
+        if (recordsetType is not (2 or 4))
+        {
+            return false;
+        }
+
+        // TRANSFORM Sum(V) SELECT [DISTINCT] K FROM TX GROUP BY K PIVOT P (calls 633..664)
+        if (plan.IsCrosstab)
+        {
+            return !hasFixedCrosstabPivotIn
+                && plan.Predicate is SelectPredicate.All or SelectPredicate.Distinct
+                && syntax.From is [NamedSource]
+                && plan.Sources.Count == 1
+                && plan.Sources[0].Table is not null
+                && syntax.Where is null
+                && syntax.Having is null
+                && syntax.Top is null
+                && !plan.ChildSelects().Any();
+        }
+
+        // UNION shapes recorded on MDB:
+        // - 2-arm plain UNION ALL without ORDER BY (calls 479..494)
+        // - 2-arm plain distinct UNION WITH ORDER BY (calls 495..510)
+        // - 3-arm plain distinct UNION WITHOUT ORDER BY (calls 511..526)
+        // Note: 2-arm distinct UNION WITHOUT ORDER BY is NOT recorded on MDB (kept refused as NotModelled.QueryRecordCount.Mdb).
+        if (syntax.IsUnion && plan.IsUnion)
+        {
+            if (!IsPlainSingleTableClauses(syntax, allowOuterUnion: true)
+                || syntax.OrderBy.Count != 0
+                || !syntax.Unions.All(static arm => IsPlainSingleTableClauses(arm.Select, allowOuterUnion: false) && arm.Select.OrderBy.Count == 0))
+            {
+                return false;
+            }
+            int expectedArmCount = syntax.Unions.Count + 1;
+            int boundArmCount = 0;
+            foreach (BoundSelect arm in plan.ChildSelects())
+            {
+                if (arm.Sources.Count != 1
+                    || arm.Sources[0].Table is null
+                    || arm.IsGrouped
+                    || arm.ChildSelects().Any())
+                {
+                    return false;
+                }
+                boundArmCount++;
+            }
+            if (boundArmCount != expectedArmCount)
+            {
+                return false;
+            }
+            bool anyAll = syntax.Unions.Any(static arm => arm.All);
+            bool allAll = syntax.Unions.Count > 0 && syntax.Unions.All(static arm => arm.All);
+            if (anyAll)
+            {
+                return allAll && syntax.Unions.Count == 1 && syntax.UnionOrderBy.Count == 0;
+            }
+            return (syntax.Unions.Count == 1 && syntax.UnionOrderBy.Count > 0)
+                || (syntax.Unions.Count == 2 && syntax.UnionOrderBy.Count == 0);
+        }
+
+        // Plain derived table: SELECT * FROM (SELECT ID, V FROM T) AS D (calls 527..542)
+        if (syntax.From is [SubquerySource])
+        {
+            return IsPlainDerived(syntax, plan);
+        }
+
+        // Plain FROM-less SELECT: SELECT 1 AS X (calls 551..562)
+        if (syntax.From.Count == 0)
+        {
+            return IsPlainNoFrom(syntax, plan);
+        }
+
+        // Join shapes recorded on MDB:
+        // - Two-table INNER JOIN without WHERE/ORDER BY/GROUP BY/DISTINCT/TOP (calls 569..584)
+        // - Two-table LEFT JOIN ... WHERE ... ORDER BY without GROUP BY/DISTINCT/TOP (calls 585..600)
+        if (syntax.From is [JoinSource { Left: NamedSource, Right: NamedSource } join]
+            && plan.Sources.Count == 2
+            && plan.Sources[0].Table is not null
+            && plan.Sources[1].Table is not null
+            && !plan.IsGrouped
+            && !plan.ChildSelects().Any()
+            && syntax.GroupBy.Count == 0
+            && syntax.Having is null
+            && syntax.Predicate == SelectPredicate.All
+            && syntax.Top is null)
+        {
+            if (join.Kind == JoinKind.Inner && syntax.Where is null && syntax.OrderBy.Count == 0)
+            {
+                return true;
+            }
+            if (join.Kind == JoinKind.Left && syntax.Where is not null && syntax.OrderBy.Count > 0)
+            {
+                return true;
+            }
+            return false;
+        }
+
+        // GROUP BY shapes recorded on MDB (calls 601..632):
+        // - Single-table SELECT TOP n ... GROUP BY ... ORDER BY (non-PERCENT, without HAVING/DISTINCT)
+        // - Single-table SELECT DISTINCT ... GROUP BY (without ORDER BY/HAVING/TOP)
+        // Note: plain GROUP BY ... ORDER BY without TOP or DISTINCT is NOT recorded on MDB.
+        if (plan.IsGrouped
+            && !plan.ChildSelects().Any()
+            && syntax.GroupBy.Count > 0
+            && syntax.Having is null
+            && syntax.From is [NamedSource]
+            && plan.Sources.Count == 1
+            && plan.Sources[0].Table is not null)
+        {
+            if (syntax.Predicate == SelectPredicate.All && syntax.Top is { Percent: false } && syntax.OrderBy.Count > 0)
+            {
+                return true;
+            }
+            if (syntax.Predicate == SelectPredicate.Distinct && syntax.Top is null && syntax.OrderBy.Count == 0)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     internal static JoinKeys? ExtractJoinKeys(SelectSyntax syntax, BoundSelect plan)
     {

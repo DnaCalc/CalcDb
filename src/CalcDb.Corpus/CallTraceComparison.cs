@@ -47,9 +47,9 @@ public static partial class CallTraceComparison
             new(LegacyComArrayElementsNormalization, "Worker BUG-CRB-106 upgraded Dispatch.CaptureElements to capture VT_DISPATCH (9) and VT_UNKNOWN (13) SAFEARRAY elements, making new candidate captures strictly more informative than older retained 2026-11 oracle SinkCallEvent captures that recorded only elementVt, bounds, and the legacy unsupported message (evidence/r-q2-cursor-dao/errnest-ado-recordset-event-error, evidence/r-q2-wire/events-ado-recordset, evidence/r-q64-ready-gate/dao-ado-event-sinks-and-activation-accdb, evidence/r-q2-ado-misc/ado-events-recordset-edit, evidence/r-q2-ado-misc/ado-events-recordset-batch).",
                 "On matching SinkCallEvent SAFEARRAY arguments whose outer vt, elementVt (9 or 13), and bounds match exactly, when the oracle capture omitted array.elements and array.elementOrder with the exact legacy element-wise refusal and the candidate captured every element cleanly with vt == elementVt (and elementOrder absent or \"dim1-fastest\") without refusals, the extra candidate elements/elementOrder and legacy oracle unsupported marker are set aside before held-identity renumbering.",
                 "All scalar, BSTR, DECIMAL, and VARIANT SAFEARRAY element comparisons, any array whose oracle capture lacks the exact legacy refusal or already includes elements/elementOrder, any outer vt/elementVt/dimensions/bounds/elementOrder mismatch, any cross-type/non-COM or refused candidate element, and every other SinkCallEvent field remain strictly compared.", ["II-15 §12", "W-01/corpus-comparison"]),
-            new(GeneratedConstraintNamesNormalization, "ACE generates a random 64-bit hex suffix when SQL DDL creates an unnamed PRIMARY KEY, UNIQUE, FOREIGN KEY, or table-level CHECK constraint (Index_<8HEX>_<4HEX>_<4HEX>, Rel_<8HEX>_<4HEX>_<4HEX>, or Check_<8HEX>_<4HEX>_<4HEX>; evidence/r-q55-cat-pct/ddl-unnamed-pk-accdb, evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb, evidence/r-def-expr-sql/ddl-column-clauses, evidence/r-q89-ready-gate/ddl-char-fixed-and-zero-col-fk-ref-accdb-mdb, evidence/r-q106-ready-gate/ddl-check-constraints-and-syntax-accdb-mdb). Because DAO Relations enumerates in alphabetical Name order, consecutive unnamed Rel_<GUID> items also appear in random-GUID order across live runs. This is ACE's own nondeterminism, not a CalcDb difference.",
-                "Within DAO _Relation ({00000089-0000-0010-8000-00AA006D2EA4}) item-loops, any maximal contiguous run of >= 2 items whose Name is a generated Rel_<8HEX>_<4HEX>_<4HEX> is canonically ordered by its full structural tuple (Table, ForeignTable, Attributes, Fields, etc., excluding Name, loop index, seq, and COM identity) before ordinal assignment. Standalone BSTR values matching the exact uppercase shape Index_<8HEX>_<4HEX>_<4HEX> (24 chars), Rel_<8HEX>_<4HEX>_<4HEX> (22 chars), or Check_<8HEX>_<4HEX>_<4HEX> (24 chars) — plus ACE's exact CHECK violation error description sentence ('One or more values are prohibited by the validation rule ''Check_<8HEX>_<4HEX>_<4HEX>'' set for ...') in excepInfo/errorInfo description fields — are then replaced per capture by first-seen ordinal (Index_<generated#N> / Rel_<generated#N> / Check_<generated#N>) in bytes, byteLength, and text together.",
-                "All user-authored or named index/relation/CHECK constraint names (never reordered), non-_Relation collections (TableDefs/Fields/Indexes/QueryDefs), lowercase or malformed hex suffixes, names embedded inside arbitrary strings outside ACE's exact CHECK violation error description sentence, every Table/ForeignTable/Attributes/Fields/ForeignName/CHECK_CLAUSE property, and within-capture identity consistency between an unnamed foreign index and its MSysRelationships relation or between an unnamed CHECK constraint's OpenSchema name and its violation error description remain strictly compared.", ["II-15 §12", "R-CAT-1", "R-SQL-2"]),
+            new(GeneratedConstraintNamesNormalization, "ACE generates a random 64-bit hex suffix when SQL DDL creates an unnamed PRIMARY KEY, UNIQUE, FOREIGN KEY, or table-level CHECK constraint (Index_<8HEX>_<4HEX>_<4HEX>, Rel_<8HEX>_<4HEX>_<4HEX>, or Check_<8HEX>_<4HEX>_<4HEX>; evidence/r-q55-cat-pct/ddl-unnamed-pk-accdb, evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb, evidence/r-def-expr-sql/ddl-column-clauses, evidence/r-q89-ready-gate/ddl-char-fixed-and-zero-col-fk-ref-accdb-mdb, evidence/r-q106-ready-gate/ddl-check-constraints-and-syntax-accdb-mdb, evidence/r-q107-ready-gate/ddl-fk-multi-unnamed-and-notnull-accdb-mdb). Because DAO Relations and ADO OpenSchema(27/8/10) enumerate in alphabetical Name/FK_NAME/CONSTRAINT_NAME order, consecutive unnamed Rel_<GUID> items/rows also appear in random-GUID order across live runs. This is ACE's own nondeterminism, not a CalcDb difference.",
+                "Within DAO _Relation ({00000089-0000-0010-8000-00AA006D2EA4}) item-loops, any maximal contiguous run of >= 2 items whose Name is a generated Rel_<8HEX>_<4HEX>_<4HEX> is canonically ordered by its full structural tuple (Table, ForeignTable, Attributes, Fields, etc., excluding Name, loop index, seq, and COM identity) before ordinal assignment. Within 2D SAFEARRAY GetRows results of ADO OpenSchema(27 adSchemaForeignKeys / 8 adSchemaKeyColumnUsage / 10 adSchemaTableConstraints), any maximal contiguous run of >= 2 distinct generated Rel_<8HEX>_<4HEX>_<4HEX> constraint groups (ordered in strictly ascending FK_NAME/CONSTRAINT_NAME order) is canonically ordered by its non-GUID column tuple before ordinal assignment. Standalone BSTR values matching the exact uppercase shape Index_<8HEX>_<4HEX>_<4HEX> (24 chars), Rel_<8HEX>_<4HEX>_<4HEX> (22 chars), or Check_<8HEX>_<4HEX>_<4HEX> (24 chars) — plus ACE's exact CHECK violation error description sentence ('One or more values are prohibited by the validation rule ''Check_<8HEX>_<4HEX>_<4HEX>'' set for ...') in excepInfo/errorInfo description fields — are then replaced per capture by first-seen ordinal (Index_<generated#N> / Rel_<generated#N> / Check_<generated#N>) in bytes, byteLength, and text together.",
+                "All user-authored or named index/relation/CHECK constraint names (never reordered, and named/unnamed boundaries are never crossed), non-_Relation collections (TableDefs/Fields/Indexes/QueryDefs), non-OpenSchema(27/8/10) GetRows results, unsorted Rel_<GUID> runs, lowercase or malformed hex suffixes, names embedded inside arbitrary strings outside ACE's exact CHECK violation error description sentence, every Table/ForeignTable/Attributes/Fields/ForeignName/PK/FK/ORDINAL/UPDATE_RULE/DELETE_RULE/CHECK_CLAUSE property, and within-capture identity consistency across Database.Relations, TableDef.Indexes, and OpenSchema or between an unnamed CHECK constraint's OpenSchema name and its violation error description remain strictly compared.", ["II-15 §12", "R-CAT-1", "R-SQL-2"]),
             new(ClockNormalization, "ACE writes its clock into a file it creates or changes, so two ACE runs of one question give files and kept pages that differ there and nowhere else (ACE 2007: r-fmt-1/create-accdb-empty a1/a3, r-q11-ddl-closure/create-one-long, r-q13-new-file-interop/ace-created a2/a3, r-q28-schema-write-open/pair-dao-Aa-aA, dao-fields-7, dao-long30-26, r-q39-querydef-bytes/action-update-accdb, pause-open-accdb, union-accdb, sql-put-type-change-accdb; Jet 4: r-fmt-1-mdb-empty/r-cat-1-mdb-empty/r-cat-1-accdb-ext-v40, r-q30-sql-check/mdb-viol-ado-exec, r-q31-sql-check-2/mdb-*, r-q34-ddl-sweep/*-mdb-* including nn-two-cols-mdb-dao, r-q38-mdb-new-image/eng-general-full, r-q38-mdb-new-image/eng-langid-only, r-q38-mdb-new-image/ws-general-full, r-q39-querydef-bytes/delete-querydef-mdb; ACE 2010: r-fmt-1/create-accdb-calculated a1/a2; ACE 2016: r-fmt-1/create-accdb-bigint a1/a2; ACE 2019: r-fmt-1/create-accdb-datetime2 a1/a2). This is ACE's own nondeterminism, not a CalcDb difference.",
                 "Revision 8 (task c4rv), revision 10 (task 4t24), revision 11 (task 6qw5), revision 12 (task q3mv), revision 13 (task tpjw), and revision 14 (task t9vc): where the SHA-256 of a file observation differs and both files' bytes are available — directly or reconstructed from the capture's kept nativeRead pages (covering the whole file directly with no base file, or overlaid onto an earlier retained file or the other side's verified full file, from an adjacent HandleEvent block or forward across only ReleaseEvents and same-file same-length same-SHA-256 FilesEvents as in r-q38-mdb-new-image/eng-general-full, eng-langid-only and ws-general-full) and verified against its recorded SHA-256 — the files are compared byte for byte outside the clock fields each file's own structure locates (AceClockFields, Jet 4 and ACE 2007/2010/2016/2019 profiles); kept page-aligned nativeRead observations are compared by the same rule from each capture's own kept pages and input. Across all five profiles, the page-0 creation DATE and live MSysObjects DateCreate and DateUpdate are set aside, and the page-0 password and 2-byte SIDs of MSysObjects.Owner and MSysACEs.SID are compared with each file's creation day and SID keystream removed. Across all five profiles (ACE 2007 dao-fields-7, r-q39-querydef-bytes/action-update-accdb, r-q45-querydef-stream-rollback/qd-put-name-accdb, r-q51-codecs-props-compact/prop-errors-accdb, r-q54-excl-ddl-ix-cmd/qd-deferred-then-ddl-accdb; Jet 4 nn-two-cols-mdb-dao, r-q39-querydef-bytes/delete-querydef-mdb, qd-put-name-mdb, prop-errors-mdb, qd-deferred-then-ddl-mdb; ACE 2010 create-accdb-calculated; ACE 2016 r-q47-bigint-expr-edges/bi-dao-createfield-addnew-accdb, bi-params-ado-cmd-accdb, bi-params-dao-querydef-accdb; ACE 2019 r-q49-dt2-draftprops/dt2-dao-createfield-addnew-accdb, dt2-params-ado-cmd-accdb), vacated MSysObjects prefix copies (including renamed or truncated copies down to DateCreate) — recognised by C, Id, ParentId, Type without Flags (which remains unmasked and compared) — are normalized; intact and truncated deleted MSysObjects rows are normalized on ACE 2007, Jet 4, ACE 2016, and ACE 2019 (pair-dao-Aa-aA, r-q39-querydef-bytes/delete-querydef-accdb, delete-querydef-mdb, r-q44-ddl-alter-types/dropcon-check-accdb-ado, dropcon-check-mdb-ado, r-q47-bigint-expr-edges/bi-select-into-accdb, r-q49-dt2-draftprops/dt2-select-into-accdb, draft-props-errors-accdb, draft-props-errors-mdb); for ACE 2007 and Jet 4, a chained long value's tick stamp (its definition's word and its first LVAL page's stamp, where they agree and are not zero, including freed data/LVAL page pairs left after DROP TABLE as in r-q54-excl-ddl-ix-cmd/drop-populated-indexed-lval-accdb and drop-populated-indexed-lval-mdb) is set aside; and for ACE 2007, Jet 4, ACE 2016, and ACE 2019, compiled query plans in MSysObjects.Lv (Type 5 rows' descriptor length and non-zero chained stamp, and compiled-plan LVAL pages identified by their 10-byte magic header as in r-q50-jk44-ddl-vis/ddl-proc-create-exec-drop-accdb, ddl-proc-create-exec-drop-mdb, r-q54-excl-ddl-ix-cmd/ado-cmd-exec-noparam-accdb, ado-cmd-exec-noparam-mdb, r-q47-bigint-expr-edges/bi-params-dao-querydef-accdb, and r-q49-dt2-draftprops/dt2-params-dao-querydef-accdb) are set aside. Each kind of field whose bytes differed is a note; refused or mismatched profiles stay strict, named in the comparison note.",
                 "Any other byte (including Flags in vacated or live MSysObjects rows, uninitialized DAO trailing bytes such as r-q49-dt2-draftprops/dt2-index-keys-asc-desc-accdb page 46 offset 0x289, Lv flags/(slot, page) pointers, and compiled-plan LVAL page kind/marker/rowCount), a different list of clock fields, a different length, a cross-profile mismatch, deleted MSysObjects rows or compiled-plan LVALs on ACE 2010, chained long-value stamps on ACE 2010, ACE 2016 or ACE 2019, any unrecognized/refused profile, a non-page-aligned or non-MSysObjects/non-compiled-plan kept read difference, kept nativeRead pages separated from the observation by an InvokeEvent/CreateEvent/other non-release step or a FilesEvent whose file changed or is absent, kept nativeRead pages that do not cover the whole file when no base file verifies, and a file whose bytes are not available or do not hash to its recorded SHA-256 (compared by SHA-256, with a note) still differ.",
@@ -2973,6 +2973,7 @@ public static partial class CallTraceComparison
     }
 
     private const string DaoRelationIid = "{00000089-0000-0010-8000-00AA006D2EA4}";
+    private const string AdoRecordsetIid = "{00001556-0000-0010-8000-00AA006D2EA4}";
 
     /// <summary>
     /// Canonicalize ACE's random-hex unnamed constraint names (<c>Index_&lt;8HEX&gt;_&lt;4HEX&gt;_&lt;4HEX&gt;</c>,
@@ -2983,16 +2984,17 @@ public static partial class CallTraceComparison
     /// (excluding <c>Name</c>, loop index, <c>seq</c>, and COM <c>identity</c>) because ACE enumerates <c>Relations</c>
     /// alphabetically by random-GUID name (<c>evidence/r-q89-ready-gate/ddl-char-fixed-and-zero-col-fk-ref-accdb-mdb</c>
     /// <c>f7209ae831.a1</c> calls <c>61[0..2]</c>, <c>144[0..2]</c>).</item>
+    /// <item>Canonically order maximal contiguous runs of <c>&gt;= 2</c> distinct generated <c>Rel_...</c> constraint
+    /// groups inside 2D <c>SAFEARRAY</c> <c>GetRows</c> results of ADO <c>OpenSchema(27)</c> (<c>adSchemaForeignKeys</c>),
+    /// <c>OpenSchema(8)</c> (<c>adSchemaKeyColumnUsage</c>), and <c>OpenSchema(10)</c> (<c>adSchemaTableConstraints</c>)
+    /// by their non-GUID column tuple because ACE orders those rowsets by <c>FK_NAME ASC</c>/<c>CONSTRAINT_NAME ASC</c>
+    /// (<c>evidence/r-q107-ready-gate/ddl-fk-multi-unnamed-and-notnull-accdb-mdb</c> <c>193db78bf7.a1</c> calls
+    /// <c>52</c>, <c>178</c>).</item>
     /// <item>Replace each standalone generated name — plus ACE's exact CHECK violation error description sentence in
     /// <c>excepInfo</c>/<c>errorInfo</c> <c>description</c> fields — by first-seen capture-local ordinal
     /// (<c>Index_&lt;generated#N&gt;</c> / <c>Rel_&lt;generated#N&gt;</c> / <c>Check_&lt;generated#N&gt;</c>), preserving
-    /// exact non-generated names and verifying within-capture name identity (e.g. an unnamed FK index and its
-    /// <c>MSysRelationships</c> relation sharing one <c>Rel_...</c> name in
-    /// <c>evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb</c> calls <c>95[0].0</c> and
-    /// <c>100[1].0</c>, <c>r-q89</c> calls <c>61[0..2].0</c> vs <c>66[0].0</c>/<c>71[0].0</c>/<c>76[0].0</c>, and an
-    /// unnamed CHECK constraint's <c>OpenSchema</c> name vs its violation description in
-    /// <c>evidence/r-q106-ready-gate/ddl-check-constraints-and-syntax-accdb-mdb</c> <c>09167f3967.a1</c> calls
-    /// <c>52</c>, <c>59</c>, <c>129</c>).</item>
+    /// exact non-generated names and verifying within-capture name identity across <c>OpenSchema</c>,
+    /// <c>Database.Relations</c>, <c>TableDef.Indexes</c>, and CHECK violation error descriptions.</item>
     /// </list>
     /// </summary>
     private static void CanonicalizeGeneratedConstraintNames(
@@ -3004,11 +3006,17 @@ public static partial class CallTraceComparison
     {
         int expectedReordered = CanonicalizeGeneratedRelationLoopsInCapture(expectedEvents, expectedNodes);
         int actualReordered = CanonicalizeGeneratedRelationLoopsInCapture(actualEvents, actualNodes);
+        int expectedSchemaReordered = CanonicalizeGeneratedOpenSchemaGetRowsInCapture(expectedEvents, expectedNodes);
+        int actualSchemaReordered = CanonicalizeGeneratedOpenSchemaGetRowsInCapture(actualEvents, actualNodes);
         int expectedReplaced = CanonicalizeGeneratedConstraintNamesInCapture(expectedNodes);
         int actualReplaced = CanonicalizeGeneratedConstraintNamesInCapture(actualNodes);
         if (expectedReordered > 0 || actualReordered > 0)
         {
             notes.Add($"{GeneratedConstraintNamesNormalization}: canonically ordered {expectedReordered}/{actualReordered} contiguous generated Rel_ Relations-loop item(s) by structural tuple");
+        }
+        if (expectedSchemaReordered > 0 || actualSchemaReordered > 0)
+        {
+            notes.Add($"{GeneratedConstraintNamesNormalization}: canonically ordered {expectedSchemaReordered}/{actualSchemaReordered} contiguous generated Rel_ OpenSchema GetRows row(s) by non-GUID tuple");
         }
         if (expectedReplaced > 0 || actualReplaced > 0)
         {
@@ -3214,28 +3222,315 @@ public static partial class CallTraceComparison
         return true;
     }
 
-    private static bool TryReadGeneratedRelNameFromValue(CapturedValue val, out string decodedRelName)
+    private static bool TryReadGeneratedRelNameFromValue(CapturedValue val, out string decodedRelName) =>
+        TryReadGeneratedConstraintNameFromValue(val, GeneratedConstraintKind.Relation, out decodedRelName);
+
+    private static bool TryReadGeneratedConstraintNameFromValue(
+        CapturedValue val,
+        GeneratedConstraintKind expectedKind,
+        out string decodedName)
     {
         if (val.Bytes is { } rawHex)
         {
             if (TryDecodeGeneratedConstraintNameHex(rawHex, out string decoded, out GeneratedConstraintKind kind)
-                && kind == GeneratedConstraintKind.Relation)
+                && kind == expectedKind)
             {
-                decodedRelName = decoded;
+                decodedName = decoded;
                 return true;
             }
-            decodedRelName = "";
+            decodedName = "";
             return false;
         }
         if (val.Text is { } text
             && TryClassifyGeneratedConstraintName(text, out GeneratedConstraintKind textKind)
-            && textKind == GeneratedConstraintKind.Relation)
+            && textKind == expectedKind)
         {
-            decodedRelName = text;
+            decodedName = text;
             return true;
         }
-        decodedRelName = "";
+        decodedName = "";
         return false;
+    }
+
+    private readonly record struct OpenSchemaRelRowGroup(
+        string RawRelName,
+        int StartRow,
+        int EndRow,
+        string SortKey);
+
+    private static bool TryGetOpenSchemaGeneratedRelLayout(int schemaId, out int columnCount, out int nameColumn)
+    {
+        switch (schemaId)
+        {
+            case 27: // adSchemaForeignKeys (18 cols, col 16 = FK_NAME, ordered by FK_NAME ASC, ORDINAL ASC)
+                columnCount = 18;
+                nameColumn = 16;
+                return true;
+            case 8: // adSchemaKeyColumnUsage (10 cols, col 2 = CONSTRAINT_NAME, ordered by CONSTRAINT_NAME ASC, TABLE_NAME ASC, ORDINAL_POSITION ASC)
+                columnCount = 10;
+                nameColumn = 2;
+                return true;
+            case 10: // adSchemaTableConstraints (10 cols, col 2 = CONSTRAINT_NAME, ordered by CONSTRAINT_NAME ASC, TABLE_NAME ASC, CONSTRAINT_TYPE ASC)
+                columnCount = 10;
+                nameColumn = 2;
+                return true;
+            default:
+                columnCount = 0;
+                nameColumn = -1;
+                return false;
+        }
+    }
+
+    private static int CanonicalizeGeneratedOpenSchemaGetRowsInCapture(CaptureEvent[] events, JsonNode[] nodes)
+    {
+        var openSchemaByBind = new Dictionary<string, int>(StringComparer.Ordinal);
+        int canonicalizedRows = 0;
+
+        for (int i = 0; i < events.Length; i++)
+        {
+            switch (events[i])
+            {
+                case CreateEvent create when !string.IsNullOrEmpty(create.Bind):
+                    openSchemaByBind.Remove(create.Bind);
+                    break;
+                case ReleaseEvent release when !string.IsNullOrEmpty(release.Target):
+                    openSchemaByBind.Remove(release.Target);
+                    break;
+                case InvokeEvent inv:
+                    if (!string.IsNullOrEmpty(inv.Bind))
+                    {
+                        if (string.Equals(inv.Member, "OpenSchema", StringComparison.OrdinalIgnoreCase)
+                            && string.Equals(inv.InvokeHresult, EvidenceSlim.SOk, StringComparison.OrdinalIgnoreCase)
+                            && inv.Args.Count >= 1
+                            && inv.Args[0].Vt is 2 or 3 or 20
+                            && int.TryParse(inv.Args[0].Integer, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int schemaId)
+                            && TryGetOpenSchemaGeneratedRelLayout(schemaId, out _, out _)
+                            && inv.Result is { TypeIid: { } typeIid }
+                            && string.Equals(typeIid, AdoRecordsetIid, StringComparison.OrdinalIgnoreCase))
+                        {
+                            openSchemaByBind[inv.Bind] = schemaId;
+                        }
+                        else
+                        {
+                            openSchemaByBind.Remove(inv.Bind);
+                        }
+                    }
+
+                    if ((string.Equals(inv.Member, "Close", StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(inv.Member, "Open", StringComparison.OrdinalIgnoreCase)
+                            || (string.Equals(inv.Member, "Sort", StringComparison.OrdinalIgnoreCase) && inv.Args.Count >= 1))
+                        && !string.IsNullOrEmpty(inv.Target))
+                    {
+                        openSchemaByBind.Remove(inv.Target);
+                    }
+                    else if (string.Equals(inv.Member, "GetRows", StringComparison.OrdinalIgnoreCase)
+                        && string.Equals(inv.InvokeHresult, EvidenceSlim.SOk, StringComparison.OrdinalIgnoreCase)
+                        && !string.IsNullOrEmpty(inv.Target)
+                        && openSchemaByBind.TryGetValue(inv.Target, out int activeSchemaId)
+                        && (inv.Args.Count < 3 || inv.Args[2].Vt is 0 or 10))
+                    {
+                        canonicalizedRows += TryCanonicalizeOpenSchemaGetRowsEvent(events, nodes, i, inv, activeSchemaId);
+                    }
+                    break;
+            }
+        }
+
+        return canonicalizedRows;
+    }
+
+    private static int TryCanonicalizeOpenSchemaGetRowsEvent(
+        CaptureEvent[] events,
+        JsonNode[] nodes,
+        int eventIndex,
+        InvokeEvent inv,
+        int schemaId)
+    {
+        if (!TryGetOpenSchemaGeneratedRelLayout(schemaId, out int expectedCols, out int nameCol))
+        {
+            return 0;
+        }
+        if (inv.Result is not { Vt: 8204, Unsupported: null, Array: { } arr }
+            || arr.ElementVt != 12
+            || arr.ElementOrder is not (null or "dim1-fastest")
+            || arr.Bounds.Count != 2
+            || arr.Bounds[0].LowerBound != 0
+            || arr.Bounds[0].Count != expectedCols
+            || arr.Bounds[1].LowerBound != 0
+            || arr.Bounds[1].Count < 2
+            || arr.Elements is null)
+        {
+            return 0;
+        }
+
+        int rowCount = checked((int)arr.Bounds[1].Count);
+        int expectedTotal = checked(expectedCols * rowCount);
+        if (arr.Elements.Count != expectedTotal)
+        {
+            return 0;
+        }
+
+        if (nodes[eventIndex] is not JsonObject nodeObj
+            || nodeObj["result"] is not JsonObject resObj
+            || resObj["array"] is not JsonObject arrObj
+            || arrObj["elements"] is not JsonArray elemNodes
+            || elemNodes.Count != expectedTotal)
+        {
+            return 0;
+        }
+
+        // Classify each row by whether its FK_NAME/CONSTRAINT_NAME column is an exact generated Rel_<8HEX>_<4HEX>_<4HEX>.
+        string?[] rowRelNames = new string?[rowCount];
+        for (int r = 0; r < rowCount; r++)
+        {
+            CapturedValue nameCell = arr.Elements[(r * expectedCols) + nameCol];
+            if (nameCell.Vt == 8 && TryReadGeneratedRelNameFromValue(nameCell, out string relName))
+            {
+                rowRelNames[r] = relName;
+            }
+        }
+
+        List<CapturedValue>? reorderedCaptured = null;
+        int canonicalizedRows = 0;
+        int runStart = 0;
+        while (runStart < rowCount)
+        {
+            if (rowRelNames[runStart] is null)
+            {
+                runStart++;
+                continue;
+            }
+
+            int runEnd = runStart + 1;
+            while (runEnd < rowCount && rowRelNames[runEnd] is not null)
+            {
+                runEnd++;
+            }
+
+            // Group consecutive rows sharing the exact same Rel_<GUID> so multi-column unnamed FKs stay intact.
+            var groups = new List<OpenSchemaRelRowGroup>();
+            int gStart = runStart;
+            while (gStart < runEnd)
+            {
+                string rawRel = rowRelNames[gStart]!;
+                int gEnd = gStart + 1;
+                while (gEnd < runEnd && string.Equals(rowRelNames[gEnd], rawRel, StringComparison.Ordinal))
+                {
+                    gEnd++;
+                }
+
+                string sortKey = BuildOpenSchemaRelGroupSortKey(arr.Elements, elemNodes, schemaId, expectedCols, nameCol, gStart, gEnd);
+                groups.Add(new OpenSchemaRelRowGroup(rawRel, gStart, gEnd, sortKey));
+                gStart = gEnd;
+            }
+
+            // Only canonicalize runs with >= 2 distinct Rel_<GUID> groups already in strictly ascending Rel_ name order
+            // so any OpenSchema sorting or grouping defect surfaces immediately.
+            if (groups.Count >= 2 && IsStrictlyIncreasingRelGroupOrder(groups))
+            {
+                var sorted = new List<OpenSchemaRelRowGroup>(groups);
+                sorted.Sort(static (a, b) =>
+                {
+                    int cmp = StringComparer.Ordinal.Compare(a.SortKey, b.SortKey);
+                    return cmp != 0 ? cmp : a.StartRow.CompareTo(b.StartRow);
+                });
+
+                int spanElems = (runEnd - runStart) * expectedCols;
+                var reorderedNodeSlice = new JsonNode?[spanElems];
+                reorderedCaptured ??= [.. arr.Elements];
+                var reorderedCapSlice = new CapturedValue[spanElems];
+
+                int writeElem = 0;
+                for (int g = 0; g < sorted.Count; g++)
+                {
+                    OpenSchemaRelRowGroup grp = sorted[g];
+                    for (int r = grp.StartRow; r < grp.EndRow; r++)
+                    {
+                        int srcBase = r * expectedCols;
+                        for (int c = 0; c < expectedCols; c++)
+                        {
+                            reorderedNodeSlice[writeElem] = elemNodes[srcBase + c]?.DeepClone();
+                            reorderedCapSlice[writeElem] = arr.Elements[srcBase + c];
+                            writeElem++;
+                        }
+                    }
+                }
+
+                int dstBase = runStart * expectedCols;
+                for (int k = 0; k < spanElems; k++)
+                {
+                    elemNodes[dstBase + k] = reorderedNodeSlice[k];
+                    reorderedCaptured[dstBase + k] = reorderedCapSlice[k];
+                }
+
+                canonicalizedRows += runEnd - runStart;
+            }
+
+            runStart = runEnd;
+        }
+
+        if (reorderedCaptured is not null)
+        {
+            events[eventIndex] = inv with
+            {
+                Result = inv.Result with
+                {
+                    Array = arr with { Elements = reorderedCaptured },
+                },
+            };
+        }
+
+        return canonicalizedRows;
+    }
+
+    private static bool IsStrictlyIncreasingRelGroupOrder(List<OpenSchemaRelRowGroup> groups)
+    {
+        for (int g = 1; g < groups.Count; g++)
+        {
+            if (StringComparer.Ordinal.Compare(groups[g - 1].RawRelName, groups[g].RawRelName) >= 0)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static string BuildOpenSchemaRelGroupSortKey(
+        IReadOnlyList<CapturedValue> capturedElements,
+        JsonArray elemNodes,
+        int schemaId,
+        int expectedCols,
+        int nameCol,
+        int startRow,
+        int endRow)
+    {
+        var keyRows = new JsonArray();
+        for (int r = startRow; r < endRow; r++)
+        {
+            var rowArr = new JsonArray();
+            int rowBase = r * expectedCols;
+            for (int c = 0; c < expectedCols; c++)
+            {
+                if (c == nameCol)
+                {
+                    rowArr.Add("<Rel_generated>");
+                }
+                else if (schemaId == 27
+                    && c == 15
+                    && capturedElements[rowBase + c].Vt == 8
+                    && TryReadGeneratedConstraintNameFromValue(capturedElements[rowBase + c], GeneratedConstraintKind.Index, out _))
+                {
+                    rowArr.Add("<Index_generated>");
+                }
+                else
+                {
+                    JsonNode? clone = elemNodes[rowBase + c]?.DeepClone();
+                    StripIdentitiesForSortKey(clone);
+                    rowArr.Add(clone);
+                }
+            }
+            keyRows.Add(rowArr);
+        }
+        return keyRows.ToJsonString();
     }
 
     private static void StripIdentitiesForSortKey(JsonNode? node)

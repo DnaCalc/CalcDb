@@ -251,9 +251,10 @@ public sealed unsafe class DaoSelectPopulationTests : IDisposable
         Ok(Method(mdbDyn, "Requery"));
         Ok(Method(mdbDyn, "Close"));
 
-        // ACCDB single-table ORDER BY ForwardOnly RecordCount is recorded
-        // (evidence/r-q104-ready-gate/dao-recordcount-fetchfailure-and-fieldtype-edges-accdb-mdb db321fee93.a1 calls 118-122);
-        // unordered ACCDB ForwardOnly RecordCount and MDB ForwardOnly RecordCount/Requery stay refused by name.
+        // Single-table ORDER BY ForwardOnly RecordCount is recorded on both ACCDB and Jet 4 MDB
+        // (evidence/r-q104-ready-gate/dao-recordcount-fetchfailure-and-fieldtype-edges-accdb-mdb db321fee93.a1 calls 118-122;
+        // evidence/r-q109-ready-gate/vba-dao-ado-idioms-and-recordcount-matrix-accdb-mdb 765275189b.a1 calls 53-58 ACCDB & 471-476 MDB);
+        // unordered ForwardOnly RecordCount (ACCDB/MDB) and MDB ForwardOnly Requery stay refused by name.
         SelectRecordsetObject fwd = OpenSelect(accdb, "SELECT ID, V FROM R ORDER BY ID", 8);
         Assert.Equal(1, IntValue(Ok(Get(fwd, "RecordCount"))));
         Ok(Method(fwd, "Requery"));
@@ -262,9 +263,19 @@ public sealed unsafe class DaoSelectPopulationTests : IDisposable
         AssertNotModelled(Get(fwdUnordered, "RecordCount"), "NotModelled.QueryRecordCount.ForwardOnly");
         Ok(Method(fwdUnordered, "Close"));
         SelectRecordsetObject mdbFwd = OpenSelect(mdb, "SELECT ID, V FROM R ORDER BY ID", 8);
-        AssertNotModelled(Get(mdbFwd, "RecordCount"), "NotModelled.QueryRecordCount.Mdb");
+        Assert.Equal(1, IntValue(Ok(Get(mdbFwd, "RecordCount"))));
+        Ok(Method(mdbFwd, "MoveNext"));
+        Assert.Equal(2, IntValue(Ok(Get(mdbFwd, "RecordCount"))));
+        while (!BoolValue(Ok(Get(mdbFwd, "EOF"))))
+        {
+            Ok(Method(mdbFwd, "MoveNext"));
+        }
+        Assert.Equal(-1, IntValue(Ok(Get(mdbFwd, "RecordCount"))));
         AssertNotModelled(Method(mdbFwd, "Requery"), "NotModelled.QueryRecordsetRequery");
         Ok(Method(mdbFwd, "Close"));
+        SelectRecordsetObject mdbFwdUnordered = OpenSelect(mdb, "SELECT ID, V FROM R", 8);
+        AssertNotModelled(Get(mdbFwdUnordered, "RecordCount"), "NotModelled.QueryRecordCount.Mdb");
+        Ok(Method(mdbFwdUnordered, "Close"));
 
         // Non-QueryDef Requery arguments raise 3421 (Data type conversion error); actual QueryDef argument remains refused by name
         // (evidence/r-q68-ready-gate/cursor-percent-partial-and-requery-accdb 0e40d843b2.a1 calls 130-132, 154).
@@ -417,6 +428,15 @@ public sealed unsafe class DaoSelectPopulationTests : IDisposable
         NativeVariant v = result.HasScalar ? result.Scalar : *result.Value!.Pointer;
         Assert.Equal(VarType.I4, (VarType)v.Vt);
         int value = unchecked((int)v.Int64);
+        result.ReleaseUntaken();
+        return value;
+    }
+
+    private static bool BoolValue(CallResult result)
+    {
+        NativeVariant v = result.HasScalar ? result.Scalar : *result.Value!.Pointer;
+        Assert.Equal(VarType.Bool, (VarType)v.Vt);
+        bool value = (short)v.Int64 != 0;
         result.ReleaseUntaken();
         return value;
     }

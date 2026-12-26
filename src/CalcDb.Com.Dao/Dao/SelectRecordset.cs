@@ -426,6 +426,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     private ulong _seeChangesSerial;
     private readonly DerivedSourceSpec? _derivedSpec;
     private readonly bool _isDerived;
+    private readonly bool _isRecordedMdbR109RecordCountShape;
     private readonly string _name;
     private string _filter = "";
     private string _sort = "";
@@ -514,7 +515,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         bool fromTempQueryDef = false,
         bool hasFixedCrosstabPivotIn = false,
         IDisposable? linkedSnapshotScope = null,
-        bool hasWhere = false) : base(Decl, Vtable, database.Engine, "DAO.Recordset", new ConnectionPointHub())
+        bool hasWhere = false,
+        bool isRecordedMdbR109RecordCountShape = false) : base(Decl, Vtable, database.Engine, "DAO.Recordset", new ConnectionPointHub())
     {
         Database = database;
         Plan = plan;
@@ -560,6 +562,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         _isSingleTableRowSelect = singleTableRowSelect;
         _hasOrderBy = hasOrderBy;
         _hasWhere = hasWhere;
+        _isRecordedMdbR109RecordCountShape = isRecordedMdbR109RecordCountShape;
         _isMaterializedSnapshot = recordsetType == 4 && IsMaterializedPlan(plan);
         bool isSingleTableUnorderedExprSnapshot = !singleTableRowSelect
             && plan.Sources.Count == 1
@@ -1343,8 +1346,10 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
 
     /// <summary>
     /// RecordCount: the rows populated so far (CUR-POP), or named where no retained ACE record decides the shape,
-    /// cursor kind, format, or partial-move state (<see cref="SelectCursor.TryRecordCount"/>; MDB is refused because
-    /// no retained MDB record reads RecordCount on a DAO SELECT).
+    /// cursor kind, format, or partial-move state (<see cref="SelectCursor.TryRecordCount"/>; Jet 4 MDB admits
+    /// single-table row/distinct shapes from <c>r-q53</c>/<c>r-q92</c>/<c>r-q104</c> and the exact Part A matrix in
+    /// <c>evidence/r-q109-ready-gate/vba-dao-ado-idioms-and-recordcount-matrix-accdb-mdb</c> <c>765275189b.a1</c>
+    /// calls 471..664, refusing unrecorded MDB shapes as <c>NotModelled.QueryRecordCount.Mdb</c>).
     /// </summary>
     private CallResult RecordCount()
     {
@@ -1361,7 +1366,13 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 ? CallResult.Fail(Failure.NotModelled("NotModelled.QueryRecordCount.AppendOnlyMoved", "RecordCount after moving a dbAppendOnly SELECT dynaset (not recorded)"))
                 : Int32(_appendOnlyRows!.Count);
         }
-        if (_isUpdatableJoin && _hasOrderBy && (_options & 256) == 0 && !_movedSinceOpen && !_keyset.HasAnyAddedSlots && Plan.Parameters.Count == 0)
+        if (_isUpdatableJoin
+            && _hasOrderBy
+            && (_options & 256) == 0
+            && (!IsMdb || _isRecordedMdbR109RecordCountShape)
+            && !_movedSinceOpen
+            && !_keyset.HasAnyAddedSlots
+            && Plan.Parameters.Count == 0)
         {
             ComDatabaseSession parentSession = PrimarySession;
             ComDatabaseSession childSession = SessionOfSource(_joinChildSource, out _);
@@ -1441,7 +1452,10 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             return Int32(Cursor.Bof && Cursor.Eof ? 0 : 1);
         }
         bool isSingleTableDistinctSelect = IsSingleTableDistinctSelect();
-        if (IsMdb && !((_options & 256) == 0 && (_isSingleTableRowSelect || isSingleTableDistinctSelect) && RecordsetType is 2 or 4))
+        if (IsMdb
+            && !((_options & 256) == 0
+                && (((_isSingleTableRowSelect || isSingleTableDistinctSelect) && RecordsetType is 2 or 4)
+                    || _isRecordedMdbR109RecordCountShape)))
         {
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.QueryRecordCount.Mdb",
@@ -1522,16 +1536,6 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 || (_familyPopulatedHere && _isUpdatableJoin && string.Equals(openName, "NotModelled.QueryRecordCount.JoinKind", StringComparison.Ordinal))
                 || (!IsMdb
                     && !_isDerived
-                    && RecordsetType == 8
-                    && (_options & 256) == 0
-                    && _isSingleTableRowSelect
-                    && _hasOrderBy
-                    && !Cursor.Bof
-                    && !Cursor.Eof
-                    && Cursor.FetchFailure is null
-                    && string.Equals(openName, "NotModelled.QueryRecordCount.ForwardOnly", StringComparison.Ordinal))
-                || (!IsMdb
-                    && !_isDerived
                     && _queryEntry is not null
                     && RecordsetType == 4
                     && _isSingleTableRowSelect
@@ -1546,6 +1550,12 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             {
                 return CallResult.Fail(Failure.NotModelled(openName!, "RecordCount: " + openDetail));
             }
+        }
+        if (RecordsetType == 8 && Cursor.Eof && count < 0)
+        {
+            // evidence/r-q109-ready-gate/vba-dao-ado-idioms-and-recordcount-matrix-accdb-mdb (765275189b.a1
+            // calls 58, 130, 148 ACCDB & 476, 548, 566 MDB): ForwardOnly (8) reports RecordCount = -1 at EOF.
+            return Int32((int)count);
         }
         long adjusted = count + _keyset.LiveAddedCount - _deletedBaseCount;
         return Int32((int)Math.Max(0, adjusted));
@@ -5181,7 +5191,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 _selectFamily,
                 _planRef,
                 linkedSnapshotScope: cloneLinkedScope,
-                hasWhere: _hasWhere);
+                hasWhere: _hasWhere,
+                isRecordedMdbR109RecordCountShape: _isRecordedMdbR109RecordCountShape);
             if (RecordsetType == 2 && _selectFamily.FullyPopulated)
             {
                 clone.EnsureFamilyPopulation();
