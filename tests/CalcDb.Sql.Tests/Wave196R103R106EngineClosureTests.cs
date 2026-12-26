@@ -17,13 +17,13 @@ namespace CalcDb.Sql.Tests;
 /// verifying step 342 (<c>CREATE TABLE TDup1 (A LONG, a LONG)</c> -> ACE 3380, never <c>NotModelled</c>),
 /// steps 343..356 (<c>TDup2</c>, <c>TAcc1</c>, <c>TAcc2</c>, <c>TRes</c>, <c>TLen64</c>, <c>TLen65</c>, <c>TSpc*</c>),
 /// and 0-finding <see cref="NativeImageComparison"/> parity against the kept <c>mdb-after-all</c> snapshot (52p),
-/// while keeping shared non-reserved and depth-1 transactional Jet 4 MDB SQL 3380 refused by name.</item>
+/// while keeping shared (both non-reserved and reserved-extent) and depth-1 transactional Jet 4 MDB SQL 3380 refused by name.</item>
 /// <item>Deliverable 3b engine closure (<c>evidence/r-q106-ready-gate/ddl-check-constraints-and-syntax-accdb-mdb</c>
 /// <c>09167f3967.a1</c> call 137): verifies <see cref="SchemaWriter.DropCheckConstraint"/> and
-/// <see cref="SchemaWriter.AddCheckConstraint"/> scope prior-publication checks to the active <see cref="PageCache"/>'s
-/// <see cref="PageCache.FileIncarnation"/> so a fresh <c>OpenDatabase</c> session sharing a <see cref="TransactionCoordinator"/>
-/// with previously closed sessions succeeds on multi-CHECK <c>ALTER TABLE ... DROP CONSTRAINT</c> while a prior
-/// non-allocating publication on the same session stays refused.</item>
+/// <see cref="SchemaWriter.AddCheckConstraint"/> scope prior-publication checks to <see cref="PageCache.Counters"/>
+/// (<see cref="CacheCounters.Publications"/>) so a fresh <c>OpenDatabase</c> session sharing a
+/// <see cref="TransactionCoordinator"/> with previously closed sessions succeeds on multi-CHECK
+/// <c>ALTER TABLE ... ADD/DROP CONSTRAINT</c>, while a prior non-allocating publication on the same session stays refused.</item>
 /// </list>
 /// </summary>
 public sealed class Wave196R103R106EngineClosureTests
@@ -123,7 +123,7 @@ public sealed class Wave196R103R106EngineClosureTests
     }
 
     [Fact]
-    public void Jet4_mdb_duplicate_field_3380_refuses_unrecorded_shared_non_reserved_and_in_transaction_neighbours()
+    public void Jet4_mdb_duplicate_field_3380_refuses_unrecorded_shared_and_in_transaction_neighbours()
     {
         byte[] empty = NewDatabaseSynthesizer.SynthesizeImage(NewDatabaseRequest.Jet4MdbGeneral(FixedNow), D);
 
@@ -136,7 +136,19 @@ public sealed class Wave196R103R106EngineClosureTests
             Assert.Equal("NotModelled.SchemaWriter", res.Failure?.NotModelled);
         }
 
-        // 2. Exclusive Jet 4 MDB inside BeginTrans (depth 1) still refuses by name.
+        // 2. Shared Jet 4 MDB WITH >= 2 reserved session pages (after an earlier CREATE TABLE) also refuses by name
+        //    (only exclusive-session Jet 4 MDB SQL 3380 is recorded in d0faa914be.a1 calls 276, 342).
+        using (var sharedReserved = new WritableSqlFixture(empty, exclusive: false))
+        {
+            AssertOk(ActionExecutor.Execute("CREATE TABLE TPrior (ID LONG)", sharedReserved, DbFailOnError));
+            Assert.True(sharedReserved.Workspace.SessionReservedPages(sharedReserved.Cache).Count >= 2);
+            ActionOutcome res = ActionExecutor.Execute("CREATE TABLE TDup1 (A LONG, a LONG)", sharedReserved, DbFailOnError);
+            Assert.False(res.Succeeded);
+            Assert.True(res.Failure?.IsNotModelled);
+            Assert.Equal("NotModelled.SchemaWriter", res.Failure?.NotModelled);
+        }
+
+        // 3. Exclusive Jet 4 MDB inside BeginTrans (depth 1) still refuses by name.
         using (var excl = new WritableSqlFixture(empty, exclusive: true))
         {
             Assert.Null(excl.Workspace.BeginTrans());
@@ -187,7 +199,7 @@ public sealed class Wave196R103R106EngineClosureTests
         // Now open accdb-after-dml in a fresh session (new PageCache FileIncarnation) sharing sharedWorkspace,
         // and execute call 137: DAO ALTER TABLE C2 DROP CONSTRAINT CK_C2_Pos.
         byte[] afterCall137;
-        using (var file = new MemoryDatabaseFile(beforeDrop, D.PageSize))
+        using (var file = new MemoryDatabaseFile([.. beforeDrop], D.PageSize))
         {
             var cache = new PageCache(file, file.Incarnation, D.PageSize, 128);
             publisher.Bind(cache, file);
@@ -223,6 +235,34 @@ public sealed class Wave196R103R106EngineClosureTests
             verdict.Status == ComparisonStatus.Matched && verdict.Findings.Count == 0,
             $"accdb-after-drop: NativeImageComparison {verdict.Status} ({verdict.Findings.Count} finding(s)): "
             + string.Join("; ", verdict.Findings.Take(10).Select(f => $"{f.View}/{f.Code}@{f.Path}: {f.Message}")));
+
+        // Fresh session sharing sharedWorkspace (which already has prior publications on other PageCaches) also
+        // succeeds on AddCheckConstraint onto an existing LvProp table (r-q106 call 46 C2 ADD CHECK).
+        using (var addFile = new MemoryDatabaseFile(snaps["accdb-after-create"], D.PageSize))
+        {
+            var addCache = new PageCache(addFile, addFile.Incarnation, D.PageSize, 128);
+            publisher.Bind(addCache, addFile);
+            CatalogSnapshot addCat = CatalogBootstrap.Open(addCache, D, addFile.PageCount, out _)!;
+            var addWriter = new SchemaWriter(addCache, D, addCat, addFile.PageCount, NewDatabaseRequest.GeneralLegacySort);
+            SchemaOutcome added = addWriter.AddCheckConstraint(
+                sharedWorkspace,
+                new AddCheckConstraintRequest("C2", "CK_C2_Pos", "Lo", "Lo >= 0", SchemaRoute.Ado),
+                SchemaWriter.DateBits(FixedNow),
+                SchemaWriter.DateBits(FixedNow));
+            Assert.True(added.Succeeded, added.Refused?.NotWritten ?? added.Accepted.Detail);
+        }
+
+        // Same-session non-allocating publication on the active PageCache STILL refuses DropCheckConstraint by name.
+        using (var sameSession = new WritableSqlFixture(beforeDrop))
+        {
+            AssertOk(ActionExecutor.Execute("UPDATE C2 SET Lo = 2 WHERE ID = 1", sameSession, DbFailOnError));
+            Assert.False(sameSession.Workspace.NeedsCloseCommit(sameSession.Cache));
+            Assert.True(sameSession.Cache.Counters.Publications > 0);
+            ActionOutcome refused = ActionExecutor.Execute("ALTER TABLE C2 DROP CONSTRAINT CK_C2_Pos", sameSession, DbFailOnError);
+            Assert.False(refused.Succeeded);
+            Assert.True(refused.Failure?.IsNotModelled == true, $"Expected NotModelled, got: {refused.Failure}");
+            Assert.Equal("NotModelled.SchemaWriter", refused.Failure?.NotModelled);
+        }
     }
 
     private static void AssertOk(ActionOutcome outcome) =>

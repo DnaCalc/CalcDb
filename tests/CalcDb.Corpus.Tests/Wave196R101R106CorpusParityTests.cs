@@ -202,6 +202,14 @@ public sealed class Wave196R101R106CorpusParityTests
         Assert.Equal(ComparisonStatus.Mismatched, badNamed.Status);
         Assert.Contains(badNamed.Findings, f => f.Code == "SchemaPropertyMismatch" && f.Path.Contains("CheckConstraints", StringComparison.Ordinal));
         Assert.Contains(badNamed.Findings, f => f.Code is "SchemaMissingCheckConstraint" or "SchemaExtraCheckConstraint");
+
+        // 3. Cross-view identity loophole guard (Gate 4 Finding #2): mutating Check_<GUID> in ONLY ONE catalog
+        //    location (ObjectValues.CheckConstraints LvProp only, leaving MSysObjects Type 9 with the original GUID)
+        //    MUST fail SchemaCheckConstraintPropertyMismatch even though both names are valid Check_<GUID> shapes.
+        byte[] candidateSplitGuid = ReplaceOnlyOneOccurrenceUtf16(oracle, oracleGenName, candidateGenName);
+        NativeImageVerdict splitVerdict = NativeImageComparison.Compare(oracle, candidateSplitGuid, FormatDescriptor.Jet4Family);
+        Assert.Equal(ComparisonStatus.Mismatched, splitVerdict.Status);
+        Assert.Contains(splitVerdict.Findings, f => f.Code == "SchemaCheckConstraintPropertyMismatch");
     }
 
     [Fact]
@@ -264,6 +272,20 @@ public sealed class Wave196R101R106CorpusParityTests
         // For NativeImageComparison on the real image, we mutate via SchemaWriter or verify keys on the real candidate below;
         // here rebuild MSysObjects index[0] key bytes for the mutated name by replacing the exact GeneralLegacy key weight bytes.
         ReplaceGeneralLegacyKeyBytes(copy, oldName, newName);
+        return copy;
+    }
+
+    private static byte[] ReplaceOnlyOneOccurrenceUtf16(byte[] source, string oldName, string newName)
+    {
+        Assert.Equal(oldName.Length, newName.Length);
+        byte[] copy = [.. source];
+        byte[] oldUtf16 = Encoding.Unicode.GetBytes(oldName);
+        byte[] newUtf16 = Encoding.Unicode.GetBytes(newName);
+        // Replace only the LAST UTF-16LE occurrence (C2U's ObjectValues.CheckConstraints LVAL page sits after MSysObjects page 17).
+        int lastPos = copy.AsSpan().LastIndexOf(oldUtf16);
+        int firstPos = copy.AsSpan().IndexOf(oldUtf16);
+        Assert.True(lastPos > firstPos && firstPos >= 0, $"Expected distinct MSysObjects and LvProp UTF-16LE occurrences of '{oldName}'.");
+        newUtf16.CopyTo(copy.AsSpan(lastPos, newUtf16.Length));
         return copy;
     }
 

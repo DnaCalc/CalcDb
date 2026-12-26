@@ -7,6 +7,7 @@ using System.Text.RegularExpressions;
 using CalcDb.Catalog;
 using CalcDb.Format;
 using CalcDb.Isam;
+using CalcDb.Isam.Edit;
 
 namespace CalcDb.Corpus;
 
@@ -231,7 +232,7 @@ public static partial class NativeImageComparison
             }
 
             CompareTableSchema(ot!, ct!, d, oracle.Profile!.IsAce && candidate.Profile!.IsAce, isCanonicalComplexFlat, oraclePageToName, candidatePageToName, addFinding);
-            ComparePropertyBlobs($"table[{ot!.Entry.Name}].Properties", ot.Properties, ct!.Properties, addFinding);
+            ComparePropertyBlobs($"table[{ot!.Entry.Name}].Properties", ot.Properties, ct!.Properties, addFinding, allowGeneratedCheckConstraints: true);
         }
 
         CompareComplexColumns(oracleComplex, candidateComplex, addFinding);
@@ -243,6 +244,8 @@ public static partial class NativeImageComparison
         CompareQueries(oracle.Queries, candidate.Queries, oracleComplex, candidateComplex, oracleHelpers, candidateHelpers, addFinding);
         CompareRelationships(oracle.Relationships, candidate.Relationships, oracleComplex, candidateComplex, addFinding);
         CompareCheckConstraints(oracle.CheckConstraints, candidate.CheckConstraints, addFinding);
+        VerifyGeneratedCheckConstraintCrossViewIdentity(oracle, "oracle.", addFinding);
+        VerifyGeneratedCheckConstraintCrossViewIdentity(candidate, "", addFinding);
         CompareSecurityDescriptors(oracle, candidate, oracleComplex, candidateComplex, oracleHelpers, candidateHelpers, addFinding, notes);
     }
 
@@ -2072,7 +2075,8 @@ public static partial class NativeImageComparison
         string path,
         PropertyBlob? oracle,
         PropertyBlob? candidate,
-        Action<StructuralFinding> addFinding)
+        Action<StructuralFinding> addFinding,
+        bool allowGeneratedCheckConstraints = false)
     {
         if (oracle is null && candidate is null)
         {
@@ -2156,6 +2160,7 @@ public static partial class NativeImageComparison
                 }
                 bool payloadsEqual = op!.Payload.AsSpan().SequenceEqual(cp!.Payload);
                 if (!payloadsEqual
+                    && allowGeneratedCheckConstraints
                     && op.Flags == cp.Flags
                     && op.NativeType == cp.NativeType
                     && key.Kind == PropertySectionKind.ObjectValues
@@ -2192,8 +2197,8 @@ public static partial class NativeImageComparison
     /// </summary>
     internal static bool AreCheckConstraintsPropertyPayloadsEquivalent(ReadOnlySpan<byte> oraclePayload, ReadOnlySpan<byte> candidatePayload)
     {
-        if (!TryParseCheckConstraintsPropertyPayload(oraclePayload, out List<(string Name, string Expression)> oraclePairs)
-            || !TryParseCheckConstraintsPropertyPayload(candidatePayload, out List<(string Name, string Expression)> candidatePairs))
+        if (!CheckConstraintsPayload.TryDecode(oraclePayload, out List<(string Name, string Expression)> oraclePairs, out _)
+            || !CheckConstraintsPayload.TryDecode(candidatePayload, out List<(string Name, string Expression)> candidatePairs, out _))
         {
             return false;
         }
@@ -2268,43 +2273,116 @@ public static partial class NativeImageComparison
         return true;
     }
 
-    private static bool TryParseCheckConstraintsPropertyPayload(ReadOnlySpan<byte> payload, out List<(string Name, string Expression)> pairs)
+    /// <summary>
+    /// Enforce within-image cross-view identity for every auto-generated <c>Check_&lt;8HEX&gt;_&lt;4HEX&gt;_&lt;4HEX&gt;</c>
+    /// constraint: the exact generated <c>(Name, Expression)</c> pairs in <c>MSysObjects</c> Type 9 for table <c>T</c>
+    /// must match the exact generated <c>(Name, Expression)</c> pairs in <c>table[T].Properties.ObjectValues.CheckConstraints</c>.
+    /// Prevents a buggy writer that emits two distinct random GUIDs across the two catalog locations from passing
+    /// structural normalization.
+    /// </summary>
+    private static void VerifyGeneratedCheckConstraintCrossViewIdentity(
+        NativeImageReport report,
+        string pathPrefix,
+        Action<StructuralFinding> addFinding)
     {
-        pairs = [];
-        if (payload.Length < 2 || (payload.Length & 1) != 0)
+        var type9ByTable = new Dictionary<string, List<(string Name, string Expression)>>(StringComparer.OrdinalIgnoreCase);
+        foreach (CheckConstraintCatalogEntry entry in report.CheckConstraints)
         {
-            return false;
+            if (!IsGeneratedUnnamedCheckConstraintName(entry.Name))
+            {
+                continue;
+            }
+            if (!type9ByTable.TryGetValue(entry.TableName, out List<(string Name, string Expression)>? list))
+            {
+                list = [];
+                type9ByTable[entry.TableName] = list;
+            }
+            list.Add((entry.Name, entry.Expression));
         }
-        string decoded = Encoding.Unicode.GetString(payload);
-        if (decoded[^1] != '\0')
+
+        var checkedTables = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (InspectedTable table in report.UserTables)
         {
-            return false;
+            List<(string Name, string Expression)> propGenerated = [];
+            bool propertyDecodeFailed = false;
+            if (table.Properties is { } blob)
+            {
+                foreach (PropertyMap map in blob.Maps)
+                {
+                    if (map.Kind != PropertySectionKind.ObjectValues || map.MapName.Length != 0)
+                    {
+                        continue;
+                    }
+                    foreach (StoredProperty prop in map.Properties)
+                    {
+                        if (!string.Equals(prop.Name, "CheckConstraints", StringComparison.Ordinal))
+                        {
+                            continue;
+                        }
+                        if (CheckConstraintsPayload.TryDecode(prop.Payload, out List<(string Name, string Expression)> pairs, out _))
+                        {
+                            foreach ((string name, string expr) in pairs)
+                            {
+                                if (IsGeneratedUnnamedCheckConstraintName(name))
+                                {
+                                    propGenerated.Add((name, expr));
+                                }
+                            }
+                        }
+                        else
+                        {
+                            propertyDecodeFailed = true;
+                        }
+                    }
+                }
+            }
+
+            type9ByTable.TryGetValue(table.Entry.Name, out List<(string Name, string Expression)>? type9Generated);
+            type9Generated ??= [];
+            if (propGenerated.Count == 0 && type9Generated.Count == 0)
+            {
+                continue;
+            }
+            checkedTables.Add(table.Entry.Name);
+
+            if (propertyDecodeFailed)
+            {
+                addFinding(new StructuralFinding(
+                    StructuralView.CatalogAndSchema,
+                    "SchemaCheckConstraintPropertyMismatch",
+                    $"{pathPrefix}table[{table.Entry.Name}].Properties.ObjectValues.CheckConstraints",
+                    $"Table '{table.Entry.Name}' has generated CHECK constraint(s) in MSysObjects Type 9, but its CheckConstraints property blob could not be decoded."));
+                continue;
+            }
+
+            string[] type9Sorted = [.. type9Generated.Select(p => $"{p.Name}={p.Expression}").Order(StringComparer.Ordinal)];
+            string[] propSorted = [.. propGenerated.Select(p => $"{p.Name}={p.Expression}").Order(StringComparer.Ordinal)];
+            if (!type9Sorted.SequenceEqual(propSorted, StringComparer.Ordinal))
+            {
+                addFinding(new StructuralFinding(
+                    StructuralView.CatalogAndSchema,
+                    "SchemaCheckConstraintPropertyMismatch",
+                    $"{pathPrefix}table[{table.Entry.Name}].Properties.ObjectValues.CheckConstraints",
+                    $"Generated CHECK constraint names/expressions disagree between MSysObjects Type 9 and table '{table.Entry.Name}' ObjectValues.CheckConstraints.",
+                    Expected: string.Join("; ", type9Sorted),
+                    Actual: string.Join("; ", propSorted)));
+            }
         }
-        int pos = 0;
-        while (pos < decoded.Length)
+
+        foreach ((string tableName, List<(string Name, string Expression)> orphanType9) in type9ByTable)
         {
-            if (decoded[pos] == '\0')
+            if (checkedTables.Contains(tableName))
             {
-                // Final empty-string terminator must sit at the exact end of the payload (no trailing garbage).
-                return pos == decoded.Length - 1 && pairs.Count > 0;
+                continue;
             }
-            int nameEnd = decoded.IndexOf('\0', pos);
-            if (nameEnd <= pos || nameEnd + 1 >= decoded.Length)
-            {
-                return false;
-            }
-            string name = decoded[pos..nameEnd];
-            pos = nameEnd + 1;
-            int exprEnd = decoded.IndexOf('\0', pos);
-            if (exprEnd <= pos || exprEnd >= decoded.Length)
-            {
-                return false;
-            }
-            string expr = decoded[pos..exprEnd];
-            pos = exprEnd + 1;
-            pairs.Add((name, expr));
+            addFinding(new StructuralFinding(
+                StructuralView.CatalogAndSchema,
+                "SchemaCheckConstraintPropertyMismatch",
+                $"{pathPrefix}check[{orphanType9[0].Name}]",
+                $"Generated CHECK constraint(s) in MSysObjects Type 9 reference '{tableName}', which has no matching user table ObjectValues.CheckConstraints.",
+                Expected: string.Join("; ", orphanType9.Select(p => $"{p.Name}={p.Expression}")),
+                Actual: "(absent)"));
         }
-        return false;
     }
 
     private static void CompareLogicalRowMultisets(

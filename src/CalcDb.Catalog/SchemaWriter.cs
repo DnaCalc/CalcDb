@@ -3278,7 +3278,7 @@ public sealed partial class SchemaWriter
                     workspace,
                     refused,
                     allowJet4Mdb: request.IsMakeTable,
-                    allowJet4MdbSql3380: refused.Error == 3380 && request.Route == SchemaRoute.Sql && !request.IsMakeTable);
+                    allowExclusiveJet4MdbSql: refused.Error == 3380 && request.Route == SchemaRoute.Sql && !request.IsMakeTable);
             }
             if (refused.Error == 3001 && request.Route is SchemaRoute.Sql or SchemaRoute.Ado)
             {
@@ -4365,19 +4365,15 @@ public sealed partial class SchemaWriter
     /// Note: the records capture <c>before-open</c> and <c>after-close</c> only, not an intermediate snapshot between
     /// <c>Execute</c> and <c>Close</c> (mid-session commit timing stays Open).
     /// </summary>
-    private SchemaOutcome CreateTableSqlAdoDuplicateRollback(TransactionCoordinator workspace, SchemaRefusal refused, bool allowJet4Mdb, bool allowJet4MdbSql3380 = false)
+    private SchemaOutcome CreateTableSqlAdoDuplicateRollback(TransactionCoordinator workspace, SchemaRefusal refused, bool allowJet4Mdb, bool allowExclusiveJet4MdbSql = false)
     {
         bool isJet4Mdb = IsJet4Mdb(PinCopy(0) ?? []);
         IReadOnlyList<uint> sessionReserved = workspace.SessionReservedPages(_cache);
         bool isExclusive = workspace.IsExclusiveSession(_cache);
-        bool sharedJet4MdbReserved = isJet4Mdb
-            && allowJet4MdbSql3380
-            && !isExclusive
-            && sessionReserved.Count >= 2;
         bool exclusiveJet4MdbSql = isJet4Mdb
-            && allowJet4MdbSql3380
+            && allowExclusiveJet4MdbSql
             && isExclusive;
-        if (!allowJet4Mdb && isJet4Mdb && !sharedJet4MdbReserved && !exclusiveJet4MdbSql)
+        if (!allowJet4Mdb && isJet4Mdb && !exclusiveJet4MdbSql)
         {
             return new SchemaOutcome(
                 new SchemaRefusal(null, "SQL/ADO CREATE TABLE with duplicate field in a Jet 4 MDB: page-0 and catalog-count writes are not recorded (evidence/r-q28-schema-write-open/pair-sql-*, pair-ado-* are ACCDB only; exclusive-session SQL 3380 is recorded in evidence/r-q103-ready-gate/sql-syntax-roworder-and-ddl-fieldname-pair-accdb-mdb d0faa914be.a1 calls 276, 342)"),
@@ -4391,7 +4387,7 @@ public sealed partial class SchemaWriter
                 default,
                 _pageCount);
         }
-        if ((!isJet4Mdb || sharedJet4MdbReserved) && !isExclusive && sessionReserved.Count >= 2)
+        if (!isJet4Mdb && !isExclusive && sessionReserved.Count >= 2)
         {
             if (SystemTable("MSysACEs", out string? acesFailure) is not { } aces)
             {

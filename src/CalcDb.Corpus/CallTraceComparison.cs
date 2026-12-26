@@ -69,7 +69,7 @@ public static partial class CallTraceComparison
     /// <summary>The normalization accepting candidate VT_DISPATCH/VT_UNKNOWN SAFEARRAY element capture against legacy element-omitted SinkCallEvent captures (W-01/corpus-comparison).</summary>
     public const string LegacyComArrayElementsNormalization = "legacy-com-array-elements";
 
-    /// <summary>The normalization canonicalizing ACE's random-hex unnamed constraint names (<c>Index_&lt;8HEX&gt;_&lt;4HEX&gt;_&lt;4HEX&gt;</c> and <c>Rel_&lt;8HEX&gt;_&lt;4HEX&gt;_&lt;4HEX&gt;</c>) by capture-local first-seen ordinal.</summary>
+    /// <summary>The normalization canonicalizing ACE's random-hex unnamed constraint names (<c>Index_&lt;8HEX&gt;_&lt;4HEX&gt;_&lt;4HEX&gt;</c>, <c>Rel_&lt;8HEX&gt;_&lt;4HEX&gt;_&lt;4HEX&gt;</c>, and <c>Check_&lt;8HEX&gt;_&lt;4HEX&gt;_&lt;4HEX&gt;</c>) by capture-local first-seen ordinal.</summary>
     public const string GeneratedConstraintNamesNormalization = "generated-constraint-names";
 
     /// <summary>The SHA-256 rendering of two files equal outside ACE's clock fields.</summary>
@@ -2975,19 +2975,24 @@ public static partial class CallTraceComparison
     private const string DaoRelationIid = "{00000089-0000-0010-8000-00AA006D2EA4}";
 
     /// <summary>
-    /// Canonicalize ACE's random-hex unnamed constraint names (<c>Index_&lt;8HEX&gt;_&lt;4HEX&gt;_&lt;4HEX&gt;</c> and
-    /// <c>Rel_&lt;8HEX&gt;_&lt;4HEX&gt;_&lt;4HEX&gt;</c>) independently per capture:
+    /// Canonicalize ACE's random-hex unnamed constraint names (<c>Index_&lt;8HEX&gt;_&lt;4HEX&gt;_&lt;4HEX&gt;</c>,
+    /// <c>Rel_&lt;8HEX&gt;_&lt;4HEX&gt;_&lt;4HEX&gt;</c>, and <c>Check_&lt;8HEX&gt;_&lt;4HEX&gt;_&lt;4HEX&gt;</c>) independently per capture:
     /// <list type="number">
     /// <item>Canonically order maximal contiguous runs of <c>&gt;= 2</c> generated <c>Rel_...</c> items inside DAO
     /// <c>_Relation</c> (<c>{00000089-0000-0010-8000-00AA006D2EA4}</c>) item-loops by their full structural tuple
     /// (excluding <c>Name</c>, loop index, <c>seq</c>, and COM <c>identity</c>) because ACE enumerates <c>Relations</c>
     /// alphabetically by random-GUID name (<c>evidence/r-q89-ready-gate/ddl-char-fixed-and-zero-col-fk-ref-accdb-mdb</c>
     /// <c>f7209ae831.a1</c> calls <c>61[0..2]</c>, <c>144[0..2]</c>).</item>
-    /// <item>Replace each standalone generated name by first-seen capture-local ordinal
-    /// (<c>Index_&lt;generated#N&gt;</c> / <c>Rel_&lt;generated#N&gt;</c>), preserving exact non-generated names
-    /// and verifying within-capture name identity (e.g. an unnamed FK index and its <c>MSysRelationships</c> relation
-    /// sharing one <c>Rel_...</c> name in <c>evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb</c>
-    /// calls <c>95[0].0</c> and <c>100[1].0</c>, and <c>r-q89</c> calls <c>61[0..2].0</c> vs <c>66[0].0</c>/<c>71[0].0</c>/<c>76[0].0</c>).</item>
+    /// <item>Replace each standalone generated name — plus ACE's exact CHECK violation error description sentence in
+    /// <c>excepInfo</c>/<c>errorInfo</c> <c>description</c> fields — by first-seen capture-local ordinal
+    /// (<c>Index_&lt;generated#N&gt;</c> / <c>Rel_&lt;generated#N&gt;</c> / <c>Check_&lt;generated#N&gt;</c>), preserving
+    /// exact non-generated names and verifying within-capture name identity (e.g. an unnamed FK index and its
+    /// <c>MSysRelationships</c> relation sharing one <c>Rel_...</c> name in
+    /// <c>evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb</c> calls <c>95[0].0</c> and
+    /// <c>100[1].0</c>, <c>r-q89</c> calls <c>61[0..2].0</c> vs <c>66[0].0</c>/<c>71[0].0</c>/<c>76[0].0</c>, and an
+    /// unnamed CHECK constraint's <c>OpenSchema</c> name vs its violation description in
+    /// <c>evidence/r-q106-ready-gate/ddl-check-constraints-and-syntax-accdb-mdb</c> <c>09167f3967.a1</c> calls
+    /// <c>52</c>, <c>59</c>, <c>129</c>).</item>
     /// </list>
     /// </summary>
     private static void CanonicalizeGeneratedConstraintNames(
