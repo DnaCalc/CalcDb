@@ -421,7 +421,7 @@ public sealed class Wave120EvidenceBrokerScheduleSafetyTests : IDisposable
         Assert.Contains("<DELETED>", content, StringComparison.Ordinal);
     }
 
-    [Fact]
+    [WindowsOnlyFact("Requires Windows pwsh to execute tools/landing-check.ps1.")]
     public void LandingCheck_ResolveProbeEvidenceSuites_scopes_new_probes_fixtures_collating_and_referenced_folders()
     {
         string scriptPath = Path.Combine(QuestionKeyStabilityTests.Repo(), "tools", "landing-check.ps1");
@@ -490,7 +490,7 @@ public sealed class Wave120EvidenceBrokerScheduleSafetyTests : IDisposable
         Assert.Empty(ReadArr(doc.RootElement, "emptyAvail"));
     }
 
-    [Fact]
+    [WindowsOnlyFact("Requires Windows pwsh to execute tools/landing-check.ps1.")]
     public void LandingCheck_GetScopedBuildProjects_scopes_by_default_and_falls_back_to_full_solution_when_required()
     {
         string scriptPath = Path.Combine(QuestionKeyStabilityTests.Repo(), "tools", "landing-check.ps1");
