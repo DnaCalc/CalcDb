@@ -185,7 +185,7 @@ public sealed class Wave178CatalogOledbCheckAndTxnDdlTests
             Assert.Equal(withSharedLval, exclDb.Image.Snapshot());
         }
 
-        // 2. Null MSysObjects.LvProp (Plain has no NOT NULL column) sharing FreeMap page -> refused by name, 0 bytes written (M2).
+        // 2. Null MSysObjects.LvProp (Plain has no NOT NULL column) sharing FreeMap page -> admitted per r-q106-ready-gate/ddl-check-constraints-and-syntax-accdb-mdb (09167f3967.a1 calls 46-47, 207-208).
         using (var nullLvDb = new WritableSqlFixture((byte[])withSharedLval.Clone(), exclusive: false))
         {
             ActionOutcome res = ActionExecutor.Execute(
@@ -193,9 +193,8 @@ public sealed class Wave178CatalogOledbCheckAndTxnDdlTests
                 nullLvDb,
                 DbFailOnError,
                 source: ActionErrorSource.Ado);
-            Assert.False(res.Succeeded);
-            Assert.Contains("null MSysObjects.LvProp", res.Failure?.Message ?? "", StringComparison.OrdinalIgnoreCase);
-            Assert.Equal(withSharedLval, nullLvDb.Image.Snapshot());
+            Assert.True(res.Succeeded, res.Failure?.Message);
+            AssertInspectClean(nullLvDb.Image.Snapshot());
         }
 
         // 3. Prior non-allocating publication in the session -> refused by name, 0 bytes written.
@@ -209,7 +208,7 @@ public sealed class Wave178CatalogOledbCheckAndTxnDdlTests
                 DbFailOnError,
                 source: ActionErrorSource.Ado);
             Assert.False(res.Succeeded);
-            Assert.Contains("non-fresh session", res.Failure?.Message ?? "", StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("prior non-folded publication", res.Failure?.Message ?? "", StringComparison.OrdinalIgnoreCase);
             Assert.Equal(afterCounter, priorPubDb.Image.Snapshot());
         }
 
@@ -225,7 +224,7 @@ public sealed class Wave178CatalogOledbCheckAndTxnDdlTests
                 DbFailOnError,
                 source: ActionErrorSource.Ado);
             Assert.False(res.Succeeded);
-            Assert.Contains("non-fresh session", res.Failure?.Message ?? "", StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("reserved/rollback Close state", res.Failure?.Message ?? "", StringComparison.OrdinalIgnoreCase);
             Assert.Equal(afterCreate, priorCloseDb.Image.Snapshot());
         }
 
