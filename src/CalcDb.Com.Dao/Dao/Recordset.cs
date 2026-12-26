@@ -2319,6 +2319,10 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.Edit.UnpublishedCounter", $"another Database of this engine issued AutoNumber values of '{_entry.Name}' that the file's counter does not hold yet (new rows are W-05/growth-structural-closure)"));
         }
+        if (frame.Updatable && !TargetSession.Exclusive && TargetSession.HasExternalLockFile)
+        {
+            TargetSession.RefreshBeforeWrite(allPages: false);
+        }
         EditOutcome outcome = frame.AddNew();
         CallResult addResult = EditPublication.Of(outcome);
         if (addResult.Failure is null)
@@ -2416,6 +2420,14 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
                     }
                     throw;
                 }
+            }
+            else if (mode == EditMode.AddNew)
+            {
+                // R-LOCK-4 WRITE-ALLOC (evidence/r-lock-3-4-txn/write-alloc-counter-rollback e2ab27fc67.a1 calls b:28,
+                // a:36, a:42-43): refresh the target table's data, index, LVAL, and usage-map pages before inserting
+                // a new row (without retiring the active EditFrame's TableEditContext) so AddNew+Update never writes
+                // onto a stale cached data page and clobbers a peer's committed insert.
+                TargetSession.RefreshTablePagesBeforeWrite(_entry.Name, targetDataPages: null, refreshExternalDataPages: true, retireEditContext: false);
             }
             else
             {

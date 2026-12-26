@@ -236,6 +236,7 @@ public sealed class InProcessFileCoordinator
             _sessions.Remove(session);
             _sessionVersions.Remove(session);
             _sessionPendingPages.Remove(session);
+            _sessionPendingSinceTickMs.Remove(session);
             _sessionExternallyDroppedTables.Remove(session);
             _conflictPendingPages.Remove(session);
             foreach (HashSet<ComDatabaseSession> watchers in _conflictWatchersByHolder.Values)
@@ -341,10 +342,15 @@ public sealed class InProcessFileCoordinator
                 _pageWrites[page] = new PageWriteEntry(version, writer);
             }
             _sessionVersions[writer] = version;
+            long writeTickMs = Environment.TickCount64;
             foreach ((ComDatabaseSession peer, HashSet<ulong> pending) in _sessionPendingPages)
             {
                 if (!ReferenceEquals(peer, writer))
                 {
+                    if (pages.Count > 0)
+                    {
+                        EnsurePendingSinceTickLocked(peer, writeTickMs);
+                    }
                     foreach (ulong page in pages)
                     {
                         pending.Add(page);
@@ -480,6 +486,7 @@ public sealed class InProcessFileCoordinator
                 {
                     pending.Remove(p);
                 }
+                ClearPendingSinceTickIfIdleLocked(reader);
             }
             return [.. entry.Pages];
         }
@@ -514,6 +521,60 @@ public sealed class InProcessFileCoordinator
     }
 
     private readonly Dictionary<ComDatabaseSession, HashSet<string>> _sessionExternallyDroppedTables = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<ComDatabaseSession, long> _sessionPendingSinceTickMs = new(ReferenceEqualityComparer.Instance);
+
+    /// <summary>
+    /// Return the <see cref="Environment.TickCount64"/> timestamp when the oldest unrefreshed in-process peer write
+    /// became pending for <paramref name="reader"/>, so <c>dbPageTimeout</c> measures elapsed time since the peer write
+    /// rather than since <paramref name="reader"/> opened the database
+    /// (<c>evidence/r-lock-3-4-txn/read-schema-held-descriptors</c> <c>f506c177f9.a1</c> calls 64, 74).
+    /// </summary>
+    public bool TryGetPendingExternalWriteTickMs(ComDatabaseSession reader, out long firstPendingTickMs)
+    {
+        lock (_gate)
+        {
+            bool hasPending = (_sessionPendingPages.TryGetValue(reader, out HashSet<ulong>? pending) && pending.Count > 0)
+                || (_sessionExternallyDroppedTables.TryGetValue(reader, out HashSet<string>? dropped) && dropped.Count > 0);
+            if (hasPending && _sessionPendingSinceTickMs.TryGetValue(reader, out firstPendingTickMs))
+            {
+                return true;
+            }
+            firstPendingTickMs = 0;
+            return false;
+        }
+    }
+
+    /// <summary>Move any pending in-process peer write timestamp backwards by <paramref name="elapsedMs"/> for tests.</summary>
+    internal bool AdvancePendingExternalWriteClockForTest(ComDatabaseSession reader, long elapsedMs)
+    {
+        lock (_gate)
+        {
+            if (_sessionPendingSinceTickMs.TryGetValue(reader, out long current))
+            {
+                _sessionPendingSinceTickMs[reader] = current - elapsedMs;
+                return true;
+            }
+            return false;
+        }
+    }
+
+    private void EnsurePendingSinceTickLocked(ComDatabaseSession peer, long tickMs)
+    {
+        if (!_sessionPendingSinceTickMs.ContainsKey(peer))
+        {
+            _sessionPendingSinceTickMs[peer] = tickMs;
+        }
+    }
+
+    private void ClearPendingSinceTickIfIdleLocked(ComDatabaseSession reader)
+    {
+        bool hasPages = _sessionPendingPages.TryGetValue(reader, out HashSet<ulong>? pending) && pending.Count > 0;
+        bool hasDropped = _sessionExternallyDroppedTables.TryGetValue(reader, out HashSet<string>? dropped) && dropped.Count > 0;
+        if (!hasPages && !hasDropped)
+        {
+            _sessionPendingSinceTickMs.Remove(reader);
+        }
+    }
 
     /// <summary>
     /// Record local tables dropped or created by <paramref name="writer"/> so peer in-process sessions whose catalog
@@ -569,6 +630,7 @@ public sealed class InProcessFileCoordinator
                 }
                 if (dropped is not null)
                 {
+                    EnsurePendingSinceTickLocked(peer, Environment.TickCount64);
                     foreach (string name in dropped)
                     {
                         peerDropped.Add(name);
@@ -580,6 +642,7 @@ public sealed class InProcessFileCoordinator
                     {
                         peerDropped.Remove(name);
                     }
+                    ClearPendingSinceTickIfIdleLocked(peer);
                 }
             }
         }
@@ -593,6 +656,7 @@ public sealed class InProcessFileCoordinator
             if (_sessionExternallyDroppedTables.TryGetValue(reader, out HashSet<string>? dropped))
             {
                 dropped.Clear();
+                ClearPendingSinceTickIfIdleLocked(reader);
             }
         }
     }
@@ -620,6 +684,7 @@ public sealed class InProcessFileCoordinator
         {
             if (_sessionPendingPages.TryGetValue(reader, out HashSet<ulong>? pending))
             {
+                EnsurePendingSinceTickLocked(reader, Environment.TickCount64);
                 foreach (ulong page in pages)
                 {
                     pending.Add(page);
@@ -659,6 +724,7 @@ public sealed class InProcessFileCoordinator
             _conflictPendingPages[reader] = entry;
             if (_sessionPendingPages.TryGetValue(reader, out HashSet<ulong>? pending))
             {
+                EnsurePendingSinceTickLocked(reader, Environment.TickCount64);
                 foreach (ulong page in pages)
                 {
                     pending.Add(page);
@@ -679,9 +745,13 @@ public sealed class InProcessFileCoordinator
             diskExtentPages = _diskExtentPages;
             if (!_sessionPendingPages.TryGetValue(reader, out HashSet<ulong>? pending) || pending.Count == 0)
             {
-                if (filterPages is null && _conflictPendingPages.Remove(reader, out (HashSet<ulong> Pages, ulong ExtentPages) orphanConflict) && orphanConflict.Pages.Count > 0)
+                if (filterPages is null)
                 {
-                    clearedConflictPages = orphanConflict.Pages;
+                    ClearPendingSinceTickIfIdleLocked(reader);
+                    if (_conflictPendingPages.Remove(reader, out (HashSet<ulong> Pages, ulong ExtentPages) orphanConflict) && orphanConflict.Pages.Count > 0)
+                    {
+                        clearedConflictPages = orphanConflict.Pages;
+                    }
                 }
                 return [];
             }
@@ -689,6 +759,7 @@ public sealed class InProcessFileCoordinator
             {
                 ulong[] all = [.. pending];
                 pending.Clear();
+                ClearPendingSinceTickIfIdleLocked(reader);
                 if (_conflictPendingPages.Remove(reader, out (HashSet<ulong> Pages, ulong ExtentPages) conflictEntry) && conflictEntry.Pages.Count > 0)
                 {
                     clearedConflictPages = conflictEntry.Pages;
@@ -704,6 +775,7 @@ public sealed class InProcessFileCoordinator
                     (matched ??= []).Add(page);
                 }
             }
+            ClearPendingSinceTickIfIdleLocked(reader);
             return matched is null ? [] : [.. matched];
         }
     }
