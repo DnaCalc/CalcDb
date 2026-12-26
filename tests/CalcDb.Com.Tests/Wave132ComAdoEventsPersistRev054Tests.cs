@@ -347,7 +347,8 @@ public sealed unsafe class Wave132ComAdoEventsPersistRev054Tests : ComManagedTes
                 Assert.False(holderExclusive);
                 Assert.False(holderReadOnly);
 
-                // In-process ADO exclusive (Mode=12) also detects the coordinator conflict and refuses to open.
+                // In-process ADO exclusive (Mode=12) also detects the coordinator conflict and fails with the recorded
+                // ACE conflict error (evidence/r-q109-ready-gate/lock-xproc-v12-and-adox-persist-edges-accdb-mdb 8efbd67ea8.a1 b:70-72).
                 AdoConnectionObject cnExcl = CreateAdoConnection();
                 Ok(Put(cnExcl, "Provider", "Microsoft.ACE.OLEDB.12.0"));
                 Ok(Put(cnExcl, "Mode", 12));
@@ -355,8 +356,9 @@ public sealed unsafe class Wave132ComAdoEventsPersistRev054Tests : ComManagedTes
                 DispatchObject ds = Recover<DispatchObject>(Ok(Get(props, "Item", "Data Source")));
                 Ok(Put(ds, "Value", dbPath));
                 Failure exclFail = Fail(Method(cnExcl, "Open"));
-                Assert.Equal(HResults.E_NOTIMPL, exclFail.Scode);
-                Assert.Contains("Mode=12", exclFail.Description, StringComparison.Ordinal);
+                Assert.Equal(unchecked((int)0x80004005), exclFail.Scode);
+                Assert.Equal(5003045, exclFail.HelpContext);
+                Assert.Contains("already opened by user 'admin'", exclFail.Description, StringComparison.Ordinal);
 
                 // (b) Calling AdmitWriter with a replacement LockFile disposes the prior _writerLockFile cleanly
                 // (leaving only one replacement slot active rather than leaking a handle), and same-reference is a no-op.
