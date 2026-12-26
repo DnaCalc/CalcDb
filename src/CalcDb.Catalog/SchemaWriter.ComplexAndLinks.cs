@@ -653,10 +653,6 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"setting Field.AppendOnly on non-Memo column '{entry.Name}.{col.Name}' (0x{col.TypeCode:X2}) is not recorded"), default, _pageCount);
         }
-        if (!TryValidateAppendSchemaState(entry, table, requireRoomForColumn: appendOnly, out TableDefSpec? baseSpec, out string? aoStateFail) || baseSpec is null)
-        {
-            return new SchemaOutcome(new SchemaRefusal(null, aoStateFail ?? $"table '{entry.Name}' TableDef cannot be updated cleanly for AppendOnly"), default, _pageCount);
-        }
         if (SystemTable("MSysComplexColumns", out string? complexColsFail) is not { } complexColsTable)
         {
             return new SchemaOutcome(new SchemaRefusal(null, complexColsFail), default, _pageCount);
@@ -677,6 +673,26 @@ public sealed partial class SchemaWriter
         if (existingComplexRows is null)
         {
             return new SchemaOutcome(new SchemaRefusal(null, "MSysComplexColumns: " + ccReadFail), default, _pageCount);
+        }
+        if (!appendOnly && TryCheckAppendOnlyAlreadyFalse(workspace, entry, col.Name, existingComplexRows, out bool alreadyFalse, out SchemaOutcome? earlyFail))
+        {
+            if (earlyFail is { } failOutcome)
+            {
+                return failOutcome with { PublishedAny = failOutcome.PublishedAny || flushedAoDaoDrop };
+            }
+            if (alreadyFalse)
+            {
+                // evidence/r-q110-ready-gate/ddl-compact-and-field-properties-edges-accdb-mdb (ac089f671a.a1
+                // calls 22..32 accdb-ao-init -> accdb-ao-false-to-false, call 108 accdb-ao-post-false-noop) and
+                // evidence/r-cplx-rebuild/history-toggle-delete (a6a7435cca.a1 call 24):
+                // setting Field.AppendOnly = False on a Memo column that is already AppendOnly=False (either absent
+                // or False in MSysObjects.LvProp, with no VersionHistory row in MSysComplexColumns) is a 0-byte no-op.
+                return new SchemaOutcome(null, new AcceptOutcome(true, null, MutationOpen.None, null), _pageCount, PublishedAny: flushedAoDaoDrop);
+            }
+        }
+        if (!TryValidateAppendSchemaState(entry, table, requireRoomForColumn: appendOnly, out TableDefSpec? baseSpec, out string? aoStateFail) || baseSpec is null)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, aoStateFail ?? $"table '{entry.Name}' TableDef cannot be updated cleanly for AppendOnly"), default, _pageCount);
         }
 
         SchemaOutcome aoOutcome = !appendOnly
@@ -880,6 +896,44 @@ public sealed partial class SchemaWriter
     /// pages on Page 1, and updates <c>MSysObjects.LvProp</c> (<c>AppendOnly = False</c>, clearing
     /// <c>ObjectValues("")</c> <c>AppendOnly</c> and shrinking to inline if <= 64 bytes).
     /// </summary>
+    private bool TryCheckAppendOnlyAlreadyFalse(
+        TransactionCoordinator workspace,
+        CatalogEntry entry,
+        string memoName,
+        IReadOnlyList<SystemRow> existingComplexRows,
+        out bool alreadyFalse,
+        out SchemaOutcome? failure)
+    {
+        alreadyFalse = false;
+        failure = null;
+        if (TryLoadEditableTableLvProp(entry, out _, out List<PropertyMap> baseMaps, EffectiveOverlay(workspace)) is { } lvFail)
+        {
+            failure = lvFail;
+            return true;
+        }
+        int colIdx = baseMaps.FindIndex(m => m.Kind == PropertySectionKind.ColumnValues && string.Equals(m.MapName, memoName, StringComparison.OrdinalIgnoreCase));
+        StoredProperty? aoProp = colIdx >= 0
+            ? baseMaps[colIdx].Properties.FirstOrDefault(p => string.Equals(p.Name, "AppendOnly", StringComparison.Ordinal))
+            : null;
+        bool propIsFalseOrAbsent = aoProp is null || aoProp.Payload is [0, 0, 0, 0];
+        if (!propIsFalseOrAbsent)
+        {
+            return false;
+        }
+        bool hasVhRow = existingComplexRows.Any(r =>
+            r[2].Kind == NativeKind.Long
+            && r[2].Integer == entry.Id
+            && r[4].Kind == NativeKind.Text
+            && r[4].Text is { } cname
+            && cname.StartsWith("VersionHistory_", StringComparison.Ordinal));
+        if (hasVhRow)
+        {
+            return false;
+        }
+        alreadyFalse = true;
+        return true;
+    }
+
     private SchemaOutcome ClearMemoAppendOnly(
         TransactionCoordinator workspace,
         CatalogEntry entry,

@@ -168,7 +168,7 @@ internal sealed class CollationLikePrefix
         {
             return IndexKeys.TryWriteField(dest, someCodec, ascending: true, KeyValue.OfText(text), out written, extent);
         }
-        return LocaleTextKeys.TryEncode(collation.Order, text.Span, ascending: true, dest, out written, extent);
+        return LocaleTextKeys.TryEncodeForwardSecondary(collation.Order, text.Span, ascending: true, dest, out written, extent);
     }
 
     /// <summary>Whether <paramref name="prefix"/> under <paramref name="collation"/> is in the recorded collation-prefix domain.</summary>
@@ -187,14 +187,40 @@ internal sealed class CollationLikePrefix
             }
             classSource = sort;
         }
-        else if (collation.Order is { Reserved: 0, Version: 0, Identifier: LocaleTextKeys.LithuanianId })
+        else if (collation.Order is
         {
-            // r-q65/61637487c6.a1 call 56: Lithuanian 0x0427 indexed LIKE 'a*' admits ASCII/Lithuanian letters.
+            Reserved: 0,
+            Version: 0,
+            Identifier: LocaleTextKeys.LithuanianId
+                    or LocaleTextKeys.GermanId
+                    or LocaleTextKeys.SpanishId
+                    or LocaleTextKeys.FrenchId
+                    or LocaleTextKeys.CzechId
+                    or LocaleTextKeys.SwedishId
+                    or LocaleTextKeys.TurkishId
+                    or LocaleTextKeys.JapaneseId,
+        })
+        {
+            // r-q65/61637487c6.a1 call 56 (0x0427 Lithuanian) and
+            // evidence/r-q109-ready-gate/sort-memo-indexing-and-collation-corners-accdb-mdb (88d96758fb.a1 calls 314..494:
+            // 0x0407 German, 0x040A Spanish, 0x040C French, 0x0405 Czech, 0x041D Swedish, 0x041F Turkish, 0x0411 Japanese):
+            // indexed LIKE '<prefix>*' uses collation-key prefix matching over each locale's recorded repertoire.
             classSource = SortDescriptors.GeneralLegacy;
             Span<byte> probe = stackalloc byte[LocaleTextKeys.MaxFieldBytesFor(prefix.Length)];
-            if (!LocaleTextKeys.TryEncode(collation.Order, prefix, ascending: true, probe, out _, TextKeyExtent.WholeSeekArgument))
+            if (!LocaleTextKeys.TryEncodeForwardSecondary(collation.Order, prefix, ascending: true, probe, out int probeLen, TextKeyExtent.WholeSeekArgument))
             {
                 return false;
+            }
+            if (collation.Order.Identifier == LocaleTextKeys.FrenchId && probeLen >= 3)
+            {
+                // evidence/r-q109-ready-gate/sort-memo-indexing-and-collation-corners-accdb-mdb (88d96758fb.a1 call 379):
+                // French (0x040C) reverses secondary weights in index keys; only unaccented prefixes ('co*', secLen == 0)
+                // are recorded for indexed LIKE. Refuse accented French prefixes until probed.
+                int pSep = probe[1..probeLen].IndexOf((byte)0x01);
+                if (pSep >= 0 && SecondaryLength(probe[(1 + pSep + 1)..probeLen]) > 0)
+                {
+                    return false;
+                }
             }
         }
         else
@@ -350,33 +376,49 @@ internal sealed class CollationLikePrefix
             }
         }
 
-        // Append a sentinel with non-placeholder secondary weight ('é' sec 0x0E for GeneralLegacy/UK English,
-        // 'ą' sec 0x0F for Lithuanian) so trailing 0x02 placeholders belonging to the prefix are preserved,
-        // then strip the sentinel's trailing secondary byte to obtain the exact unstripped secondary prefix.
-        string probe = prefix + (collation.Sort is not null ? "\u00E9" : "\u0105");
-        int maxBytes2 = codec is { } c2 ? c2.MaxFieldBytesFor(probe.Length) : LocaleTextKeys.MaxFieldBytesFor(probe.Length);
-        byte[] buf2 = new byte[maxBytes2];
-        if (!TryEncodePrefixKey(collation, codec, probe.AsMemory(), TextKeyExtent.WholeSeekArgument, buf2, out int len2)
-            || len2 < 3
-            || buf2[0] != 0x7F)
+        byte[] secondary;
+        if (collation.Sort is null && collation.Order.Identifier == LocaleTextKeys.TurkishId)
         {
-            return null;
+            // Every recorded Turkish 0x041F character (ASCII + ç/ğ/ı/İ/ö/ş/ü) has placeholder secondary 0x02;
+            // verify the prefix itself carries no non-placeholder secondary weights.
+            int secStartTr = 1 + pSep1 + 1;
+            int secLenTr = SecondaryLength(buf1.AsSpan(secStartTr, len1 - secStartTr));
+            if (secLenTr != 0)
+            {
+                return null;
+            }
+            secondary = [];
         }
-        int pSep2 = buf2.AsSpan(1, len2 - 1).IndexOf((byte)0x01);
-        if (pSep2 < 0)
+        else
         {
-            return null;
-        }
-        int secStart2 = 1 + pSep2 + 1;
-        int secLen2 = SecondaryLength(buf2.AsSpan(secStart2, len2 - secStart2));
-        if (secLen2 < 1)
-        {
-            return null;
-        }
-        byte[] secondary = buf2.AsSpan(secStart2, secLen2 - 1).ToArray();
-        if (HasTrailingSubPlaceholder(secondary))
-        {
-            return null;
+            // Append a sentinel with non-placeholder secondary weight ('é' sec 0x0E for General/German/Spanish/French/Czech/Swedish/Japanese,
+            // 'ą' sec 0x0F for Lithuanian) so trailing 0x02 placeholders belonging to the prefix are preserved,
+            // then strip the sentinel's trailing secondary byte to obtain the exact unstripped secondary prefix.
+            string probe = prefix + (collation.Sort is null && collation.Order.Identifier == LocaleTextKeys.LithuanianId ? "\u0105" : "\u00E9");
+            int maxBytes2 = codec is { } c2 ? c2.MaxFieldBytesFor(probe.Length) : LocaleTextKeys.MaxFieldBytesFor(probe.Length);
+            byte[] buf2 = new byte[maxBytes2];
+            if (!TryEncodePrefixKey(collation, codec, probe.AsMemory(), TextKeyExtent.WholeSeekArgument, buf2, out int len2)
+                || len2 < 3
+                || buf2[0] != 0x7F)
+            {
+                return null;
+            }
+            int pSep2 = buf2.AsSpan(1, len2 - 1).IndexOf((byte)0x01);
+            if (pSep2 < 0)
+            {
+                return null;
+            }
+            int secStart2 = 1 + pSep2 + 1;
+            int secLen2 = SecondaryLength(buf2.AsSpan(secStart2, len2 - secStart2));
+            if (secLen2 < 1)
+            {
+                return null;
+            }
+            secondary = buf2.AsSpan(secStart2, secLen2 - 1).ToArray();
+            if (HasTrailingSubPlaceholder(secondary))
+            {
+                return null;
+            }
         }
         return new CollationLikePrefix(collation, codec, primary, secondary, flags, offsetCount);
     }

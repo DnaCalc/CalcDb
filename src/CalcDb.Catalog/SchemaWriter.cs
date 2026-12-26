@@ -1448,7 +1448,29 @@ public sealed partial class SchemaWriter
             }
             if (lvalCount > 0)
             {
-                return new SchemaRefusal(null, "CREATE TABLE combining BIGINT/DATETIME2 with Memo/OLE columns is not recorded");
+                // evidence/r-q110-ready-gate/ddl-compact-and-field-properties-edges-accdb-mdb (ac089f671a.a1 call 403 accdb-excl-ddl TAgg):
+                // exclusive (CreateDatabase) ACCDB SQL CREATE TABLE combining 1-col PK + 1 Memo column (no OLE/calculated) + 1 BIGINT + 1 DATETIME2 (BIGINT before DATETIME2).
+                bool isRecordedSqlExtWithMemo = exclusiveSession
+                    && request.Route == SchemaRoute.Sql
+                    && !isJet4Mdb
+                    && !request.IsMakeTable
+                    && !request.IsAdox
+                    && lvalCount == 1
+                    && bigIntCount == 1
+                    && dateTime2Count == 1
+                    && !sawDateTime2BeforeBigInt
+                    && request.Fields.Any(static f => f.Type == NewFieldType.Memo)
+                    && !request.Fields.Any(static f => f.Type == NewFieldType.Ole || f.Expression is not null)
+                    && request.AllIndexes.Count == 1
+                    && request.AllIndexes[0].PrimaryKey
+                    && request.AllIndexes[0].Fields.Count == 1
+                    && !request.HasForeignKeys
+                    && request.CheckConstraint is null
+                    && requiredFields.Count == 0;
+                if (!isRecordedSqlExtWithMemo)
+                {
+                    return new SchemaRefusal(null, "CREATE TABLE combining BIGINT/DATETIME2 with Memo/OLE columns outside exclusive ACCDB SQL 1-col PK + Memo + BIGINT + DATETIME2 is not recorded (evidence/r-q110-ready-gate/ddl-compact-and-field-properties-edges-accdb-mdb)");
+                }
             }
         }
         if (request.Route == SchemaRoute.Sql && request.Fields.Any(static f => f.FixedLayout))
@@ -1922,11 +1944,13 @@ public sealed partial class SchemaWriter
                 {
                     return new SchemaRefusal(null, $"unnamed FOREIGN KEY '{fk.Name}' outside shared ACCDB/Jet 4 MDB SQL/ADO 1-col Long FK (without PK, or with 1-col PK) is not recorded (evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb, evidence/r-q89-ready-gate/ddl-char-fixed-and-zero-col-fk-ref-accdb-mdb, evidence/r-q107-ready-gate/ddl-fk-multi-unnamed-and-notnull-accdb-mdb)");
                 }
+                // evidence/r-q110-ready-gate/ddl-compact-and-field-properties-edges-accdb-mdb (ac089f671a.a1 calls 402 & 419
+                // accdb-excl-ddl / mdb-excl-ddl TDrop_Ado): SQL CREATE TABLE with 1-col PK + 1-col UNIQUE + 1-col named
+                // non-cascading non-self-ref FK is recorded on both shared and exclusive (CreateDatabase) ACCDB & Jet 4 MDB sessions.
                 bool isRecordedPkFkUnique = requestFks.Count == 1
                     && request.AllIndexes.Count == 2
                     && (request.Route == SchemaRoute.Ado
                         || (request.Route == SchemaRoute.Sql
-                            && !exclusiveSession
                             && lvalCount == 0
                             && request.CheckConstraint is null
                             && !hasDefault
@@ -2137,14 +2161,35 @@ public sealed partial class SchemaWriter
             NewForeignKey singleFk = requestFks[0];
             NewIndex idx0 = request.AllIndexes[0];
             NewIndex idx1 = request.AllIndexes[1];
-            bool fkOrdOk = singleFk.Fields.Count == 1
+            int fkColOrd = -1;
+            int uqColOrd = -1;
+            bool baseShapeOk = singleFk.Fields.Count == 1
                 && idx0.PrimaryKey && !idx1.PrimaryKey && idx1.Unique && idx1.Fields.Count == 1
-                && TryMatchFieldName(singleFk.Fields[0], fieldNames, out int fkColOrd, out _)
-                && TryMatchFieldName(idx1.Fields[0], fieldNames, out int uqColOrd, out _)
-                && fkColOrd >= 0 && uqColOrd >= 0 && fkColOrd < uqColOrd;
+                && TryMatchFieldName(singleFk.Fields[0], fieldNames, out fkColOrd, out _)
+                && TryMatchFieldName(idx1.Fields[0], fieldNames, out uqColOrd, out _)
+                && fkColOrd >= 0 && uqColOrd >= 0;
+            // evidence/r-q110-ready-gate/ddl-compact-and-field-properties-edges-accdb-mdb (ac089f671a.a1 calls 402 & 419
+            // TDrop_Ado on ACCDB & Jet 4 MDB): exclusive (CreateDatabase) named SQL 1-col PK + 1-col UNIQUE + 1-col non-cascading FK
+            // also records UNIQUE-before-FK declaration order (without LVAL, CHECK, DEFAULT, or NOT NULL).
+            bool uqBeforeFkOk = exclusiveSession
+                && baseShapeOk
+                && uqColOrd < fkColOrd
+                && request.Route == SchemaRoute.Sql
+                && !idx0.IsGeneratedName
+                && !idx1.IsGeneratedName
+                && !singleFk.IsGeneratedName
+                && !singleFk.OnDeleteCascade
+                && !singleFk.OnUpdateCascade
+                && !singleFk.Unique
+                && !singleFk.DontEnforce
+                && lvalCount == 0
+                && request.CheckConstraint is null
+                && !hasDefault
+                && requiredFields.Count == 0;
+            bool fkOrdOk = (baseShapeOk && fkColOrd < uqColOrd) || uqBeforeFkOk;
             if (!fkOrdOk)
             {
-                return new SchemaRefusal(null, $"{request.Route} CREATE TABLE combining FOREIGN KEY and UNIQUE outside single-column PK + FK-before-UNIQUE declaration order is not recorded (evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-accdb, ddl-multi-constraint-table-mdb, evidence/r-q107-ready-gate/ddl-fk-multi-unnamed-and-notnull-accdb-mdb)");
+                return new SchemaRefusal(null, $"{request.Route} CREATE TABLE combining FOREIGN KEY and UNIQUE outside single-column PK + FK-before-UNIQUE (or named SQL PK + UNIQUE-before-FK) declaration order is not recorded (evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-accdb, ddl-multi-constraint-table-mdb, evidence/r-q107-ready-gate/ddl-fk-multi-unnamed-and-notnull-accdb-mdb, evidence/r-q110-ready-gate/ddl-compact-and-field-properties-edges-accdb-mdb)");
             }
         }
         if (hasDefault)
@@ -15764,8 +15809,29 @@ public sealed partial class SchemaWriter
         // (r-q50-jk44-ddl-vis/ddl-multi-constraint-table-*: PK_Child on col 0, FK_Child_P on col 1, UQ_Child_Code on col 2;
         // evidence/r-q107-ready-gate/ddl-fk-multi-unnamed-and-notnull-accdb-mdb C_Comb_Dao, C_FkUq_Dao, C_Comb_Ado),
         // ACE allocates PK leaf, then attaches FK (allocating MSysRelationships data page + FK leaf, logical 1), then
-        // allocates and appends the trailing UNIQUE index (logical 2, map slot 4).
-        bool fkBeforeTrailingUnique = preparedFks.Count == 1 && request.Route is SchemaRoute.Sql or SchemaRoute.Ado && request.AllIndexes.Count == 2;
+        // allocates and appends the trailing UNIQUE index (logical 2, map slot 4). When UNIQUE precedes FK
+        // (evidence/r-q110-ready-gate/ddl-compact-and-field-properties-edges-accdb-mdb TDrop_Ado), PK & UNIQUE are
+        // allocated inline first and FK is attached afterwards.
+        bool fkBeforeTrailingUnique = false;
+        if (preparedFks.Count == 1 && request.Route is SchemaRoute.Sql or SchemaRoute.Ado && request.AllIndexes.Count == 2)
+        {
+            string fkFieldName = request.AllForeignKeys[0].Fields[0];
+            string uqFieldName = request.AllIndexes[1].Fields[0];
+            int fkOrd = -1;
+            int uqOrd = -1;
+            for (int fi = 0; fi < request.Fields.Count; fi++)
+            {
+                if (fkOrd < 0 && string.Equals(request.Fields[fi].Name, fkFieldName, StringComparison.OrdinalIgnoreCase))
+                {
+                    fkOrd = fi;
+                }
+                if (uqOrd < 0 && string.Equals(request.Fields[fi].Name, uqFieldName, StringComparison.OrdinalIgnoreCase))
+                {
+                    uqOrd = fi;
+                }
+            }
+            fkBeforeTrailingUnique = fkOrd >= 0 && uqOrd >= 0 && fkOrd < uqOrd;
+        }
         // evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-accdb (43e345d671.a1 after-parent p42..46),
         // evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-mdb (9aca92bcb7.a1 after-parent p19..23):
         // ADO CREATE TABLE with PK + UNIQUE and NOT NULL (no FK/DEFAULT/CHECK) allocates PK leaf (p44/p21),
