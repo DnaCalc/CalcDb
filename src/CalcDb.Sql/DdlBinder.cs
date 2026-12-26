@@ -869,9 +869,11 @@ public static class DdlBinder
                         {
                             return Fail(BindOpen("NotModelled.DdlUniqueConstraint", $"UNIQUE on {uqCol.DataType.Kind} column '{uqCol.Name}' is not recorded (evidence/r-q34-ddl-sweep/uq-* and lval-pk-uq-alltypes-* record columns after PRIMARY KEY)"), out failure);
                         }
-                        if (uqCol.Nullability == DdlNullability.NotNull && route != SchemaRoute.Ado)
+                        if (uqCol.Nullability == DdlNullability.NotNull
+                            && route != SchemaRoute.Ado
+                            && !(route == SchemaRoute.Sql && foreignKeys.Count > 0))
                         {
-                            return Fail(BindOpen("NotModelled.DdlColumnNotNull", $"NOT NULL on UNIQUE column '{uqCol.Name}' on {route} route is not recorded (evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-* records ADO)"), out failure);
+                            return Fail(BindOpen("NotModelled.DdlColumnNotNull", $"NOT NULL on UNIQUE column '{uqCol.Name}' on {route} route is not recorded (evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-* records ADO; r-q107-ready-gate/ddl-fk-multi-unnamed-and-notnull-accdb-mdb records SQL alongside FOREIGN KEY)"), out failure);
                         }
                         if (uqCol.WithCompression)
                         {
@@ -1000,138 +1002,253 @@ public static class DdlBinder
             indexes = [new NewIndex(resolvedUqName, uqBoundCols, PrimaryKey: false, Unique: true, IsGeneratedName: uqGenerated)];
         }
 
-        NewForeignKey? foreignKey = null;
+        List<NewForeignKey> boundForeignKeys = new(foreignKeys.Count);
         if (foreignKeys.Count > 0)
         {
-            if (foreignKeys.Count > 1)
+            if (foreignKeys.Count > 2)
             {
-                return Fail(BindOpen("NotModelled.DdlForeignKey", "multiple FOREIGN KEY constraints in one CREATE TABLE are not modelled in SchemaWriter"), out failure);
+                return Fail(BindOpen("NotModelled.DdlForeignKey", $"CREATE TABLE with {foreignKeys.Count} FOREIGN KEY constraints is not modelled in SchemaWriter (evidence/r-q107-ready-gate/ddl-fk-multi-unnamed-and-notnull-accdb-mdb records 1-2)"), out failure);
             }
-            (string? fkName, IReadOnlyList<string> fkCols, string refTableName, IReadOnlyList<string>? refCols, bool onDeleteCascade, bool onUpdateCascade) = foreignKeys[0];
-            bool isSelfRef = NamesEqual(stmt.TableName, refTableName);
-            bool isNoPkFk = primaryKeys.Count == 0
-                && indexes is null
-                && route == SchemaRoute.Sql
-                && uniqueConstraints.Count == 0
-                && !onDeleteCascade
-                && !onUpdateCascade
-                && !isSelfRef
-                && fkCols.Count == 1
-                && firstLvalIdx < 0
-                && !stmt.Columns.Any(c => c.Nullability == DdlNullability.NotNull);
-            if (!isNoPkFk && (primaryKeys.Count != 1 || indexes is null || indexes[0].Fields.Count != 1))
+            if (foreignKeys.Count == 2)
             {
-                return Fail(BindOpen("NotModelled.DdlForeignKey", "CREATE TABLE with FOREIGN KEY requires one single-column PRIMARY KEY (or single-column SQL Long FK without PK: evidence/r-q34-ddl-sweep/fk-*, evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb)"), out failure);
-            }
-            if (uniqueConstraints.Count > 0 && route != SchemaRoute.Ado)
-            {
-                return Fail(BindOpen("NotModelled.DdlForeignKey", "CREATE TABLE combining FOREIGN KEY with UNIQUE on non-ADO route is not recorded (evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-* records ADO)"), out failure);
-            }
-            if (stmt.Columns.Any(c => c.Nullability == DdlNullability.NotNull) && route != SchemaRoute.Ado)
-            {
-                return Fail(BindOpen("NotModelled.DdlForeignKey", "CREATE TABLE combining FOREIGN KEY with NOT NULL columns on non-ADO route is not recorded (evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-* records ADO)"), out failure);
-            }
-            if (fkName is null && !isNoPkFk)
-            {
-                return Fail(BindOpen("NotModelled.DdlForeignKey", "unnamed FOREIGN KEY constraint is not modelled in SchemaWriter"), out failure);
-            }
-            bool fkGenerated = fkName is null;
-            string resolvedFkName = fkName ?? SchemaWriter.GenerateUnnamedForeignKeyName();
-            if ((onDeleteCascade || onUpdateCascade) && route != SchemaRoute.Ado)
-            {
-                return Fail(BindOpen("NotModelled.DdlForeignKeyAction", "ON DELETE/UPDATE CASCADE is recorded only on the ADO route (evidence/r-q34-ddl-sweep/fk-cascade-*-ado, r-q50-jk44-ddl-vis/ddl-multi-constraint-table-*)"), out failure);
-            }
-            if (isSelfRef && route != SchemaRoute.Sql)
-            {
-                return Fail(BindOpen("NotModelled.DdlForeignKey", $"self-referencing FOREIGN KEY '{resolvedFkName}' on {route} route is not recorded"), out failure);
-            }
-            if (fkCols.Count is < 1 or > 2)
-            {
-                return Fail(BindOpen("NotModelled.DdlForeignKey", $"FOREIGN KEY with {fkCols.Count} columns is not modelled in SchemaWriter (evidence/r-q34-ddl-sweep/fk-* records 1-2 columns)"), out failure);
-            }
-            var fkBoundCols = new List<string>(fkCols.Count);
-            foreach (string fkColName in fkCols)
-            {
-                if (!TryResolveFieldName(fkColName, colNames, sortOrder, out int fkIdx, out SqlFailure? fkUndecided) || fkIdx < 0)
+                // evidence/r-q107-ready-gate/ddl-fk-multi-unnamed-and-notnull-accdb-mdb (193db78bf7.a1 calls 17, 18, 42, 146, 147, 171):
+                // 2 named single-column Long FKs referencing distinct parent tables alongside a single-column PK on SQL/ADO.
+                if (route is not (SchemaRoute.Sql or SchemaRoute.Ado)
+                    || primaryKeys.Count != 1
+                    || indexes is not { Count: 1 }
+                    || indexes[0].IsGeneratedName
+                    || indexes[0].Fields.Count != 1
+                    || uniqueConstraints.Count > 0
+                    || checkConstraints.Count > 0
+                    || firstLvalIdx >= 0
+                    || stmt.Columns.Any(c => c.Nullability == DdlNullability.NotNull || c.DefaultExpression is not null))
                 {
-                    return Fail(fkUndecided ?? BindAce(3409, SqlMessages.InvalidIndexOrRelationField(fkColName)), out failure);
+                    return Fail(BindOpen("NotModelled.DdlForeignKey", "multiple FOREIGN KEY constraints in CREATE TABLE are recorded only for 2 named single-column Long FKs alongside one single-column PK without UNIQUE/CHECK/NOT NULL/DEFAULT/LVAL (evidence/r-q107-ready-gate/ddl-fk-multi-unnamed-and-notnull-accdb-mdb)"), out failure);
                 }
-                DdlColumnDef fkCol = columns[fkIdx];
-                bool admittedSingleTextFk = fkCols.Count == 1
-                    && !isSelfRef
-                    && route == SchemaRoute.Sql
-                    && !onDeleteCascade
-                    && !onUpdateCascade
-                    && !fkGenerated
-                    && fkCol.DataType.Kind == DdlTypeKind.Text;
-                if (fkCol.DataType.Kind != DdlTypeKind.Long && !admittedSingleTextFk)
+                for (int fkEntryIdx = 0; fkEntryIdx < foreignKeys.Count; fkEntryIdx++)
                 {
-                    return Fail(BindOpen("NotModelled.DdlForeignKey", $"FOREIGN KEY on {fkCol.DataType.Kind} column '{fkCol.Name}' is not recorded (evidence/r-q34-ddl-sweep/fk-* records Long columns; evidence/r-q104-ready-gate/ddl-unique-fk-and-alter-constraints-accdb-mdb records single-column named SQL Text FK)"), out failure);
-                }
-                fkBoundCols.Add(fkCol.Name);
-            }
-            if (indexes is not null)
-            {
-                foreach (NewIndex existingIdx in indexes)
-                {
-                    switch (FieldNameComparison.ConstraintNameLookupClashOf(existingIdx.Name, resolvedFkName, sortOrder, out string? fkClashUndecided))
+                    (string? fkName, IReadOnlyList<string> fkCols, string refTableName, IReadOnlyList<string>? refCols, bool onDeleteCascade, bool onUpdateCascade) = foreignKeys[fkEntryIdx];
+                    if (onDeleteCascade || onUpdateCascade)
+                    {
+                        if (route == SchemaRoute.Sql)
+                        {
+                            return Fail(BindAce(3289, SqlMessages.ConstraintSyntaxError), out failure);
+                        }
+                        return Fail(BindOpen("NotModelled.DdlForeignKeyAction", "ON DELETE/UPDATE CASCADE with multiple FOREIGN KEY constraints in one CREATE TABLE is not recorded"), out failure);
+                    }
+                    if (fkName is null || fkCols.Count != 1 || NamesEqual(stmt.TableName, refTableName))
+                    {
+                        return Fail(BindOpen("NotModelled.DdlForeignKey", "multiple FOREIGN KEY constraints in CREATE TABLE require named single-column non-self-referencing Long FKs (evidence/r-q107-ready-gate/ddl-fk-multi-unnamed-and-notnull-accdb-mdb)"), out failure);
+                    }
+                    if (!TryResolveFieldName(fkCols[0], colNames, sortOrder, out int fkColIdx, out SqlFailure? fkUndecided) || fkColIdx < 0)
+                    {
+                        return Fail(fkUndecided ?? BindAce(3409, SqlMessages.InvalidIndexOrRelationField(fkCols[0])), out failure);
+                    }
+                    DdlColumnDef fkCol = columns[fkColIdx];
+                    if (fkCol.DataType.Kind != DdlTypeKind.Long)
+                    {
+                        return Fail(BindOpen("NotModelled.DdlForeignKey", $"multiple FOREIGN KEY constraints on {fkCol.DataType.Kind} column '{fkCol.Name}' are not recorded (evidence/r-q107-ready-gate/ddl-fk-multi-unnamed-and-notnull-accdb-mdb records Long columns)"), out failure);
+                    }
+                    switch (FieldNameComparison.ConstraintNameLookupClashOf(indexes[0].Name, fkName, sortOrder, out string? pkFkClashUndecided))
                     {
                         case FieldNameClash.Duplicate:
-                            return Fail(BindOpen("NotModelled.DdlForeignKey", $"FOREIGN KEY '{resolvedFkName}' clashes with {(existingIdx.PrimaryKey ? "PRIMARY KEY" : "UNIQUE constraint")} '{existingIdx.Name}' (duplicate constraint names in CREATE TABLE are not recorded)"), out failure);
+                            return Fail(BindOpen("NotModelled.DdlForeignKey", $"FOREIGN KEY '{fkName}' clashes with PRIMARY KEY '{indexes[0].Name}' (duplicate constraint names in CREATE TABLE are not recorded)"), out failure);
                         case FieldNameClash.Undecided:
-                            return Fail(BindOpen("NotModelled.DdlFieldNamePair", fkClashUndecided!), out failure);
+                            return Fail(BindOpen("NotModelled.DdlFieldNamePair", pkFkClashUndecided!), out failure);
                     }
-                    if (!existingIdx.PrimaryKey)
+                    foreach (NewForeignKey prevFk in boundForeignKeys)
                     {
-                        foreach (string fkCol in fkBoundCols)
+                        switch (FieldNameComparison.ConstraintNameLookupClashOf(prevFk.Name, fkName, sortOrder, out string? fkFkClashUndecided))
                         {
-                            foreach (string idxCol in existingIdx.Fields)
+                            case FieldNameClash.Duplicate:
+                                return Fail(BindOpen("NotModelled.DdlForeignKey", $"FOREIGN KEY '{fkName}' clashes with FOREIGN KEY '{prevFk.Name}' (duplicate constraint names in CREATE TABLE are not recorded)"), out failure);
+                            case FieldNameClash.Undecided:
+                                return Fail(BindOpen("NotModelled.DdlFieldNamePair", fkFkClashUndecided!), out failure);
+                        }
+                        switch (FieldNameComparison.FieldNameLookupClashOf(prevFk.Fields[0], fkCol.Name, sortOrder, out string? fkColOverlapUndecided))
+                        {
+                            case FieldNameClash.Duplicate:
+                                return Fail(BindOpen("NotModelled.DdlForeignKey", $"multiple FOREIGN KEY constraints on the same child column '{fkCol.Name}' are not recorded"), out failure);
+                            case FieldNameClash.Undecided:
+                                return Fail(BindOpen("NotModelled.DdlFieldNamePair", fkColOverlapUndecided!), out failure);
+                        }
+                        if (NamesEqual(prevFk.ReferencedTable, refTableName))
+                        {
+                            return Fail(BindOpen("NotModelled.DdlForeignKey", $"multiple FOREIGN KEY constraints referencing the same parent table '{refTableName}' in one CREATE TABLE are not recorded"), out failure);
+                        }
+                    }
+                    if (!TryResolveReferencedColumns(database, sortOrder, refTableName, refCols, out List<string>? refBoundCols, out SqlFailure? refFailure))
+                    {
+                        return Fail(refFailure!, out failure);
+                    }
+                    if (database is ISqlSchemaDatabase sdParentUse && sdParentUse.IsTableInUse(refTableName))
+                    {
+                        return Fail(BindOpen("NotModelled.DdlTableInUsePrecedence", $"held referenced parent table '{refTableName}' in CREATE TABLE FOREIGN KEY"), out failure);
+                    }
+                    boundForeignKeys.Add(new NewForeignKey(fkName, [fkCol.Name], refTableName, refBoundCols!, OnDeleteCascade: false, OnUpdateCascade: false, IsGeneratedName: false));
+                }
+            }
+            else
+            {
+                (string? fkName, IReadOnlyList<string> fkCols, string refTableName, IReadOnlyList<string>? refCols, bool onDeleteCascade, bool onUpdateCascade) = foreignKeys[0];
+                bool isSelfRef = NamesEqual(stmt.TableName, refTableName);
+                bool isNoPkFk = primaryKeys.Count == 0
+                    && indexes is null
+                    && route == SchemaRoute.Sql
+                    && uniqueConstraints.Count == 0
+                    && !onDeleteCascade
+                    && !onUpdateCascade
+                    && !isSelfRef
+                    && fkCols.Count == 1
+                    && firstLvalIdx < 0
+                    && !stmt.Columns.Any(c => c.Nullability == DdlNullability.NotNull);
+                if (!isNoPkFk && (primaryKeys.Count != 1 || indexes is null || indexes[0].Fields.Count != 1))
+                {
+                    return Fail(BindOpen("NotModelled.DdlForeignKey", "CREATE TABLE with FOREIGN KEY requires one single-column PRIMARY KEY (or single-column SQL Long FK without PK: evidence/r-q34-ddl-sweep/fk-*, evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb)"), out failure);
+                }
+                if (uniqueConstraints.Count > 0 && route is not (SchemaRoute.Sql or SchemaRoute.Ado))
+                {
+                    return Fail(BindOpen("NotModelled.DdlForeignKey", $"CREATE TABLE combining FOREIGN KEY with UNIQUE on {route} route is not recorded"), out failure);
+                }
+                if (stmt.Columns.Any(c => c.Nullability == DdlNullability.NotNull) && route is not (SchemaRoute.Sql or SchemaRoute.Ado))
+                {
+                    return Fail(BindOpen("NotModelled.DdlForeignKey", $"CREATE TABLE combining FOREIGN KEY with NOT NULL columns on {route} route is not recorded"), out failure);
+                }
+                if ((onDeleteCascade || onUpdateCascade) && route != SchemaRoute.Ado)
+                {
+                    if (route == SchemaRoute.Sql)
+                    {
+                        // evidence/r-q107-ready-gate/ddl-fk-multi-unnamed-and-notnull-accdb-mdb (193db78bf7.a1 calls 25-27, 154-156):
+                        // DAO ON DELETE/UPDATE CASCADE fails ACE 3289 ("Syntax error in CONSTRAINT clause.").
+                        return Fail(BindAce(3289, SqlMessages.ConstraintSyntaxError), out failure);
+                    }
+                    return Fail(BindOpen("NotModelled.DdlForeignKeyAction", "ON DELETE/UPDATE CASCADE is recorded only on the ADO route (evidence/r-q34-ddl-sweep/fk-cascade-*-ado, r-q50-jk44-ddl-vis/ddl-multi-constraint-table-*, r-q107-ready-gate/ddl-fk-multi-unnamed-and-notnull-accdb-mdb)"), out failure);
+                }
+                bool allowUnnamedWithPk = fkName is null
+                    && !isNoPkFk
+                    && !indexes![0].IsGeneratedName
+                    && route is SchemaRoute.Sql or SchemaRoute.Ado
+                    && fkCols.Count == 1
+                    && !isSelfRef
+                    && !onDeleteCascade
+                    && !onUpdateCascade
+                    && uniqueConstraints.Count == 0
+                    && checkConstraints.Count == 0
+                    && firstLvalIdx < 0
+                    && !stmt.Columns.Any(c => c.Nullability == DdlNullability.NotNull || c.DefaultExpression is not null);
+                if (fkName is null && !isNoPkFk && !allowUnnamedWithPk)
+                {
+                    return Fail(BindOpen("NotModelled.DdlForeignKey", "unnamed FOREIGN KEY constraint is only modelled for single-column Long FK without PK (SQL) or alongside one single-column PK (SQL/ADO: evidence/r-q107-ready-gate/ddl-fk-multi-unnamed-and-notnull-accdb-mdb)"), out failure);
+                }
+                bool fkGenerated = fkName is null;
+                string resolvedFkName = fkName ?? SchemaWriter.GenerateUnnamedForeignKeyName();
+                if (isSelfRef && route is not (SchemaRoute.Sql or SchemaRoute.Ado))
+                {
+                    return Fail(BindOpen("NotModelled.DdlForeignKey", $"self-referencing FOREIGN KEY '{resolvedFkName}' on {route} route is not recorded"), out failure);
+                }
+                if (isSelfRef
+                    && route == SchemaRoute.Ado
+                    && (fkCols.Count != 1
+                        || fkGenerated
+                        || onDeleteCascade
+                        || onUpdateCascade
+                        || uniqueConstraints.Count > 0
+                        || checkConstraints.Count > 0
+                        || firstLvalIdx >= 0
+                        || stmt.Columns.Any(c => c.Nullability == DdlNullability.NotNull || c.DefaultExpression is not null)))
+                {
+                    return Fail(BindOpen("NotModelled.DdlForeignKey", $"ADO self-referencing FOREIGN KEY '{resolvedFkName}' with extra constraints/clauses is not recorded (evidence/r-q107-ready-gate/ddl-fk-multi-unnamed-and-notnull-accdb-mdb)"), out failure);
+                }
+                if (fkCols.Count is < 1 or > 2)
+                {
+                    return Fail(BindOpen("NotModelled.DdlForeignKey", $"FOREIGN KEY with {fkCols.Count} columns is not modelled in SchemaWriter (evidence/r-q34-ddl-sweep/fk-* records 1-2 columns)"), out failure);
+                }
+                var fkBoundCols = new List<string>(fkCols.Count);
+                foreach (string fkColName in fkCols)
+                {
+                    if (!TryResolveFieldName(fkColName, colNames, sortOrder, out int fkIdx, out SqlFailure? fkUndecided) || fkIdx < 0)
+                    {
+                        return Fail(fkUndecided ?? BindAce(3409, SqlMessages.InvalidIndexOrRelationField(fkColName)), out failure);
+                    }
+                    DdlColumnDef fkCol = columns[fkIdx];
+                    bool admittedSingleTextFk = fkCols.Count == 1
+                        && !isSelfRef
+                        && route == SchemaRoute.Sql
+                        && !onDeleteCascade
+                        && !onUpdateCascade
+                        && !fkGenerated
+                        && fkCol.DataType.Kind == DdlTypeKind.Text;
+                    if (fkCol.DataType.Kind != DdlTypeKind.Long && !admittedSingleTextFk)
+                    {
+                        return Fail(BindOpen("NotModelled.DdlForeignKey", $"FOREIGN KEY on {fkCol.DataType.Kind} column '{fkCol.Name}' is not recorded (evidence/r-q34-ddl-sweep/fk-* records Long columns; evidence/r-q104-ready-gate/ddl-unique-fk-and-alter-constraints-accdb-mdb records single-column named SQL Text FK)"), out failure);
+                    }
+                    fkBoundCols.Add(fkCol.Name);
+                }
+                if (indexes is not null)
+                {
+                    foreach (NewIndex existingIdx in indexes)
+                    {
+                        switch (FieldNameComparison.ConstraintNameLookupClashOf(existingIdx.Name, resolvedFkName, sortOrder, out string? fkClashUndecided))
+                        {
+                            case FieldNameClash.Duplicate:
+                                return Fail(BindOpen("NotModelled.DdlForeignKey", $"FOREIGN KEY '{resolvedFkName}' clashes with {(existingIdx.PrimaryKey ? "PRIMARY KEY" : "UNIQUE constraint")} '{existingIdx.Name}' (duplicate constraint names in CREATE TABLE are not recorded)"), out failure);
+                            case FieldNameClash.Undecided:
+                                return Fail(BindOpen("NotModelled.DdlFieldNamePair", fkClashUndecided!), out failure);
+                        }
+                        if (!existingIdx.PrimaryKey)
+                        {
+                            foreach (string fkCol in fkBoundCols)
                             {
-                                switch (FieldNameComparison.FieldNameLookupClashOf(fkCol, idxCol, sortOrder, out string? overlapUndecided))
+                                foreach (string idxCol in existingIdx.Fields)
                                 {
-                                    case FieldNameClash.Duplicate:
-                                        return Fail(BindOpen("NotModelled.DdlForeignKey", $"CREATE TABLE 1-to-1 FOREIGN KEY '{resolvedFkName}' overlapping UNIQUE constraint '{existingIdx.Name}' on '{fkCol}' is not recorded"), out failure);
-                                    case FieldNameClash.Undecided:
-                                        return Fail(BindOpen("NotModelled.DdlFieldNamePair", overlapUndecided!), out failure);
+                                    switch (FieldNameComparison.FieldNameLookupClashOf(fkCol, idxCol, sortOrder, out string? overlapUndecided))
+                                    {
+                                        case FieldNameClash.Duplicate:
+                                            return Fail(BindOpen("NotModelled.DdlForeignKey", $"CREATE TABLE 1-to-1 FOREIGN KEY '{resolvedFkName}' overlapping UNIQUE constraint '{existingIdx.Name}' on '{fkCol}' is not recorded"), out failure);
+                                        case FieldNameClash.Undecided:
+                                            return Fail(BindOpen("NotModelled.DdlFieldNamePair", overlapUndecided!), out failure);
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            }
-            List<string>? refBoundCols;
-            if (isSelfRef)
-            {
-                if (refCols is null)
+                List<string>? refBoundCols;
+                if (isSelfRef)
                 {
-                    refBoundCols = [.. indexes![0].Fields];
+                    if (refCols is null)
+                    {
+                        refBoundCols = [.. indexes![0].Fields];
+                    }
+                    else
+                    {
+                        refBoundCols = new List<string>(refCols.Count);
+                        foreach (string rc in refCols)
+                        {
+                            if (!TryResolveFieldName(rc, colNames, sortOrder, out int rcIdx, out SqlFailure? rcUndecided) || rcIdx < 0)
+                            {
+                                return Fail(rcUndecided ?? BindAce(3409, SqlMessages.InvalidIndexOrRelationField(rc)), out failure);
+                            }
+                            refBoundCols.Add(columns[rcIdx].Name);
+                        }
+                    }
                 }
                 else
                 {
-                    refBoundCols = new List<string>(refCols.Count);
-                    foreach (string rc in refCols)
+                    if (!TryResolveReferencedColumns(database, sortOrder, refTableName, refCols, out refBoundCols, out SqlFailure? refFailure))
                     {
-                        if (!TryResolveFieldName(rc, colNames, sortOrder, out int rcIdx, out SqlFailure? rcUndecided) || rcIdx < 0)
-                        {
-                            return Fail(rcUndecided ?? BindAce(3409, SqlMessages.InvalidIndexOrRelationField(rc)), out failure);
-                        }
-                        refBoundCols.Add(columns[rcIdx].Name);
+                        return Fail(refFailure!, out failure);
+                    }
+                    if (database is ISqlSchemaDatabase sdParentUse && sdParentUse.IsTableInUse(refTableName))
+                    {
+                        return Fail(BindOpen("NotModelled.DdlTableInUsePrecedence", $"held referenced parent table '{refTableName}' in CREATE TABLE FOREIGN KEY"), out failure);
                     }
                 }
+                boundForeignKeys.Add(new NewForeignKey(resolvedFkName, fkBoundCols, refTableName, refBoundCols!, onDeleteCascade, onUpdateCascade, IsGeneratedName: fkGenerated));
             }
-            else
-            {
-                if (!TryResolveReferencedColumns(database, sortOrder, refTableName, refCols, out refBoundCols, out SqlFailure? refFailure))
-                {
-                    return Fail(refFailure!, out failure);
-                }
-                if (database is ISqlSchemaDatabase sdParentUse && sdParentUse.IsTableInUse(refTableName))
-                {
-                    return Fail(BindOpen("NotModelled.DdlTableInUsePrecedence", $"held referenced parent table '{refTableName}' in CREATE TABLE FOREIGN KEY"), out failure);
-                }
-            }
-            foreignKey = new NewForeignKey(resolvedFkName, fkBoundCols, refTableName, refBoundCols!, onDeleteCascade, onUpdateCascade, IsGeneratedName: fkGenerated);
         }
+        NewForeignKey? foreignKey = boundForeignKeys.Count == 1 ? boundForeignKeys[0] : null;
+        IReadOnlyList<NewForeignKey>? extraForeignKeys = boundForeignKeys.Count > 1 ? boundForeignKeys : null;
 
         NewCheckConstraint? checkConstraint = null;
         if (checkConstraints.Count > 0)
@@ -1177,7 +1294,7 @@ public static class DdlBinder
         }
 
         failure = null;
-        return new BoundDdl(stmt, BoundDdlKind.CreateTable, CreateTable: new CreateTableRequest(stmt.TableName, fields, route, indexes, foreignKey, CheckConstraint: checkConstraint));
+        return new BoundDdl(stmt, BoundDdlKind.CreateTable, CreateTable: new CreateTableRequest(stmt.TableName, fields, route, indexes, foreignKey, CheckConstraint: checkConstraint, ForeignKeys: extraForeignKeys));
     }
 
     private static bool TryBindCreateTableCheckColumn(
@@ -2280,7 +2397,15 @@ public static class DdlBinder
                     }
                     if (addCol.Nullability == DdlNullability.Null)
                     {
-                        return BindOpen("NotModelled.DdlAlterTable", $"ALTER TABLE ADD COLUMN '{addCol.Name}' with explicit NULL clause is not modelled in SchemaWriter");
+                        // evidence/r-q107-ready-gate/ddl-alter-column-and-constraint-edges-accdb-mdb (12d4695c51.a1 calls 56, 284):
+                        // DAO SQL ALTER TABLE ... ADD COLUMN C6 LONG NULL admits explicit NULL as a plain nullable LONG column.
+                        if (route != SchemaRoute.Sql
+                            || addCol.DataType.Kind != DdlTypeKind.Long
+                            || addCol.Constraints.Count > 0
+                            || addCol.DefaultExpression is not null)
+                        {
+                            return BindOpen("NotModelled.DdlAlterTable", $"ALTER TABLE ADD COLUMN '{addCol.Name}' with explicit NULL clause is not modelled in SchemaWriter (evidence/r-q107-ready-gate/ddl-alter-column-and-constraint-edges-accdb-mdb records SQL LONG NULL)");
+                        }
                     }
                     bool addRequired = addCol.Nullability == DdlNullability.NotNull;
                     NewIndex? inlineUniqueIndex = null;
@@ -2338,9 +2463,14 @@ public static class DdlBinder
                             return BindOpen("NotModelled.DdlAlterTable", $"ALTER TABLE ADD COLUMN '{addCol.Name}' with inline {inlineCon.Kind} constraint (named={inlineCon.Name is not null}, type={addCol.DataType.Kind}) is not modelled in SchemaWriter (evidence/r-q89-ready-gate/ddl-alter-col-datetime-drop-constraint-and-fk-accdb records unnamed TEXT UNIQUE and unnamed LONG REFERENCES Parent(Col))");
                         }
                     }
-                    if (addRequired && addCol.DataType.Kind is not (DdlTypeKind.Long or DdlTypeKind.Text))
+                    bool allowDoubleNotNull = addRequired
+                        && addCol.DataType.Kind == DdlTypeKind.Double
+                        && route == SchemaRoute.Sql
+                        && addCol.DefaultExpression is null
+                        && addCol.Constraints.Count == 0;
+                    if (addRequired && addCol.DataType.Kind is not (DdlTypeKind.Long or DdlTypeKind.Text) && !allowDoubleNotNull)
                     {
-                        return BindOpen("NotModelled.DdlAlterTable", $"ALTER TABLE ADD COLUMN '{addCol.Name}' {addCol.DataType.Kind} NOT NULL is not recorded (evidence/r-q44/add-notnull-*, add-text-notnull-empty-* and r-q49/ddl-default-alter-ado-* record LONG and TEXT NOT NULL only)");
+                        return BindOpen("NotModelled.DdlAlterTable", $"ALTER TABLE ADD COLUMN '{addCol.Name}' {addCol.DataType.Kind} NOT NULL is not recorded (evidence/r-q44/add-notnull-*, add-text-notnull-empty-*, r-q49/ddl-default-alter-ado-*, and r-q107-ready-gate/ddl-alter-column-and-constraint-edges-accdb-mdb record LONG, TEXT, and SQL DOUBLE NOT NULL only)");
                     }
                     if (addCol.DefaultExpression is not null && route != SchemaRoute.Ado)
                     {
@@ -2350,7 +2480,7 @@ public static class DdlBinder
                     switch (addCol.DataType.Kind)
                     {
                         case DdlTypeKind.Long:
-                            addField = new NewField(addCol.Name, NewFieldType.Long, Required: addRequired, DefaultValue: addCol.DefaultExpression);
+                            addField = new NewField(addCol.Name, NewFieldType.Long, Required: addRequired, DefaultValue: addCol.DefaultExpression, DefaultBeforeNotNull: addCol.DefaultBeforeNotNull);
                             break;
                         case DdlTypeKind.Counter when route == SchemaRoute.Sql && !addRequired && addCol.DefaultExpression is null && addCol.DataType.Seed is null && addCol.DataType.Increment is null:
                             // evidence/r-q88-ready-gate/ddl-add-counter-notnull-uq-tilde-numeric-accdb-mdb (6b9988aeca.a1
@@ -2363,10 +2493,12 @@ public static class DdlBinder
                             // ALTER TABLE ADD COLUMN SHORT (nullable, SQL).
                             addField = new NewField(addCol.Name, NewFieldType.Short);
                             break;
-                        case DdlTypeKind.Double when route == SchemaRoute.Sql && !addRequired && addCol.DefaultExpression is null:
+                        case DdlTypeKind.Double when route == SchemaRoute.Sql && addCol.DefaultExpression is null:
                             // evidence/r-q64-ready-gate/ddl-fieldnamepair-and-indexshape-remaining-accdb-mdb (7569501987.a1 call 120):
-                            // ALTER TABLE CH ADD COLUMN D DOUBLE (nullable, SQL/DAO).
-                            addField = new NewField(addCol.Name, NewFieldType.Double);
+                            // ALTER TABLE CH ADD COLUMN D DOUBLE (nullable, SQL/DAO);
+                            // evidence/r-q107-ready-gate/ddl-alter-column-and-constraint-edges-accdb-mdb (12d4695c51.a1 calls 54, 282):
+                            // ALTER TABLE TAddEmp_Dao ADD COLUMN C4 DOUBLE NOT NULL (empty, SQL/DAO).
+                            addField = new NewField(addCol.Name, NewFieldType.Double, Required: addRequired);
                             break;
                         case DdlTypeKind.Text:
                             {
@@ -2375,7 +2507,7 @@ public static class DdlBinder
                                 {
                                     return BindOpen("NotModelled.DdlTextZeroSize", $"TEXT(0) on ALTER TABLE ADD COLUMN '{addCol.Name}' is not modelled in SchemaWriter");
                                 }
-                                addField = new NewField(addCol.Name, NewFieldType.Text, Size: size, Required: addRequired, DefaultValue: addCol.DefaultExpression);
+                                addField = new NewField(addCol.Name, NewFieldType.Text, Size: size, Required: addRequired, DefaultValue: addCol.DefaultExpression, DefaultBeforeNotNull: addCol.DefaultBeforeNotNull);
                                 break;
                             }
                         case DdlTypeKind.DateTime:
@@ -2777,14 +2909,25 @@ public static class DdlBinder
                                 AlterModifyColumn: new AlterModifyColumnRequest(stmt.TableName, existing.Name, AlterColumnKind.SetRequired, Route: route));
                             return null;
                         }
+                        bool allowSameSizeTextNoOp = alterCol.Nullability == DdlNullability.Unspecified
+                            && route == SchemaRoute.Sql
+                            && existing.TypeCode == NativeTypes.Text
+                            && !existing.IsFixed;
+                        bool allowSameTypeDoubleAdoNoOp = alterCol.Nullability == DdlNullability.Unspecified
+                            && route == SchemaRoute.Ado
+                            && existing.TypeCode == NativeTypes.Double;
                         if (alterCol.Nullability == DdlNullability.Null
                             || (alterCol.Nullability == DdlNullability.Unspecified
                                 && route == SchemaRoute.Sql
                                 && existing.TypeCode == NativeTypes.Long
-                                && !existing.IsAutoNumber))
+                                && !existing.IsAutoNumber)
+                            || allowSameSizeTextNoOp
+                            || allowSameTypeDoubleAdoNoOp)
                         {
                             // evidence/r-q100-ready-gate/ddl-alter-and-multidrop-edges-accdb-mdb (d63ac5c958.a1 calls 97, 106, 285, 286):
-                            // ALTER COLUMN V LONG NULL and ALTER COLUMN V LONG (omitting NOT NULL) both leave Required unchanged (0-byte no-op).
+                            // ALTER COLUMN V LONG NULL and ALTER COLUMN V LONG (omitting NOT NULL) both leave Required unchanged (0-byte no-op);
+                            // evidence/r-q107-ready-gate/ddl-alter-column-and-constraint-edges-accdb-mdb (12d4695c51.a1 calls 106, 176, 322, 366):
+                            // SQL same-size TEXT(n) (empty nullable) and ADO same-type DOUBLE (nullable plain index) are 0-byte no-ops.
                             boundPlan = new BoundDdl(
                                 stmt,
                                 BoundDdlKind.AlterModifyColumn,
@@ -2793,7 +2936,10 @@ public static class DdlBinder
                                     existing.Name,
                                     AlterColumnKind.ClearRequiredNoOp,
                                     Route: route,
-                                    RequireExistingNotNull: alterCol.Nullability == DdlNullability.Unspecified));
+                                    RequireExistingNotNull: alterCol.Nullability == DdlNullability.Unspecified
+                                        && !allowSameSizeTextNoOp
+                                        && !allowSameTypeDoubleAdoNoOp,
+                                    ExplicitNull: alterCol.Nullability == DdlNullability.Null));
                             return null;
                         }
                         return BindOpen("NotModelled.DdlAlterTable", $"no-op ALTER TABLE ALTER COLUMN '{existing.Name}' with unchanged type/size and no NULL/NOT NULL clause is not recorded");
@@ -2803,9 +2949,15 @@ public static class DdlBinder
                         && alterCol.DefaultExpression is null
                         && existing.TypeCode == NativeTypes.Text
                         && !existing.IsFixed
+                        && targetType == NewFieldType.Text;
+                    bool allowNarrowingExplicitNull =
+                        alterCol.Nullability == DdlNullability.Null
+                        && alterCol.DefaultExpression is null
+                        && existing.TypeCode == NativeTypes.Text
+                        && !existing.IsFixed
                         && targetType == NewFieldType.Text
-                        && targetSize * 2 > existing.Length;
-                    if (alterCol.Nullability != DdlNullability.Unspecified && !allowCombinedNotNull)
+                        && targetSize * 2 < existing.Length;
+                    if (alterCol.Nullability != DdlNullability.Unspecified && !allowCombinedNotNull && !allowNarrowingExplicitNull)
                     {
                         return BindOpen("NotModelled.DdlAlterTable", $"ALTER TABLE ALTER COLUMN '{existing.Name}' combining a type/size change with {alterCol.Nullability} is not recorded");
                     }
@@ -2978,9 +3130,9 @@ public static class DdlBinder
                             {
                                 return BindOpen("NotModelled.DdlAlterTable", $"ALTER TABLE DROP CONSTRAINT on FK index '{idx.Name}' with RelatedTableType=0x{idx.RelatedTableType:X2} is not recorded");
                             }
-                            if (route != SchemaRoute.Sql)
+                            if (route is not (SchemaRoute.Sql or SchemaRoute.Ado))
                             {
-                                return BindOpen("NotModelled.DdlAlterTable", $"ALTER TABLE DROP CONSTRAINT (foreign key) on {route} route is not recorded (evidence/r-q44-ddl-alter-types/dropcon-fk-* records DAO/SQL only)");
+                                return BindOpen("NotModelled.DdlAlterTable", $"ALTER TABLE DROP CONSTRAINT (foreign key) on {route} route is not recorded");
                             }
                             boundPlan = new BoundDdl(
                                 stmt,
@@ -2993,9 +3145,9 @@ public static class DdlBinder
                             // r-def-expr-sql/ddl-drop-and-missing-objects -> 3281.
                             return BindAce(3281, SqlMessages.CannotDeleteRelatedObject);
                         }
-                        if (route != SchemaRoute.Sql)
+                        if (route is not (SchemaRoute.Sql or SchemaRoute.Ado))
                         {
-                            return BindOpen("NotModelled.DdlAlterTable", $"ALTER TABLE DROP CONSTRAINT (index/PK/UNIQUE) on {route} route is not recorded (evidence/r-q44-ddl-alter-types/dropcon-pk-*, dropcon-uq-* record DAO/SQL only)");
+                            return BindOpen("NotModelled.DdlAlterTable", $"ALTER TABLE DROP CONSTRAINT (index/PK/UNIQUE) on {route} route is not recorded");
                         }
                         boundPlan = new BoundDdl(
                             stmt,
@@ -3273,7 +3425,7 @@ public static class DdlExecutor
             // past page 510 until recorded.
             bool plainCreateTableShape = plan.Kind == BoundDdlKind.CreateTable
                 && database.Workspace.Depth == 0
-                && plan.CreateTable is { ForeignKey: null, CheckConstraint: null } createReq
+                && plan.CreateTable is { HasForeignKeys: false, CheckConstraint: null } createReq
                 && !createReq.Fields.Any(static f =>
                     f.DefaultValue is not null
                     || f.Required
@@ -3412,6 +3564,7 @@ public static class DdlExecutor
         3022 => SqlMessages.DuplicateIndexValue,
         3058 => SqlMessages.NullInIndex,
         3125 => SqlMessages.InvalidObjectName(plan.CreateTable?.Name ?? plan.CreateIndex?.Index.Name ?? plan.AddCheckConstraint?.ConstraintName ?? plan.AddForeignKey?.ForeignKey.Name ?? ""),
+        3163 => "The field is too small to accept the amount of data you attempted to add. Try inserting or pasting less data.",
         3259 => SqlMessages.InvalidFieldDataType,
         3280 => SqlMessages.CannotDeleteIndexedField,
         3281 => "Cannot delete this index or table. It is either the current index or is used in a relationship.",

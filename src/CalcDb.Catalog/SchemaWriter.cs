@@ -138,9 +138,15 @@ public sealed record CreateTableRequest(
     IMutationRuleBinder? RuleBinder = null,
     bool IsAdox = false,
     string? ValidationRule = null,
-    string? ValidationText = null)
+    string? ValidationText = null,
+    IReadOnlyList<NewForeignKey>? ForeignKeys = null)
 {
     public IReadOnlyList<NewIndex> AllIndexes => Indexes ?? [];
+
+    public IReadOnlyList<NewForeignKey> AllForeignKeys =>
+        ForeignKeys is { Count: > 0 } ? ForeignKeys : (ForeignKey is not null ? [ForeignKey] : []);
+
+    public bool HasForeignKeys => AllForeignKeys.Count > 0;
 }
 
 /// <summary>A typed CREATE INDEX request on an existing table (II-11 §28).</summary>
@@ -272,7 +278,8 @@ public sealed record AlterModifyColumnRequest(
     int? CounterIncrement = null,
     bool SetRequired = false,
     IMutationRuleBinder? RuleBinder = null,
-    bool RequireExistingNotNull = false);
+    bool RequireExistingNotNull = false,
+    bool ExplicitNull = false);
 
 /// <summary>
 /// A typed SQL/ADO <c>ALTER TABLE ... DROP COLUMN ...</c> request (W-07 / R-CAT-1;
@@ -801,22 +808,27 @@ public sealed partial class SchemaWriter
 
     private SchemaRefusal? CheckCore(
         CreateTableRequest request,
-        out PreparedForeignKey? preparedFk,
+        out IReadOnlyList<PreparedForeignKey> preparedFks,
         bool exclusiveSession = false,
         IReadOnlyList<uint>? sessionReserved = null,
         bool allowExclusiveMultiFieldRollbackPrefix = false) =>
-        CheckCore(request, out preparedFk, out _, exclusiveSession, sessionReserved, allowExclusiveMultiFieldRollbackPrefix);
+        CheckCore(request, out preparedFks, out _, exclusiveSession, sessionReserved, allowExclusiveMultiFieldRollbackPrefix);
 
     private SchemaRefusal? CheckCore(
         CreateTableRequest request,
-        out PreparedForeignKey? preparedFk,
+        out IReadOnlyList<PreparedForeignKey> preparedFks,
         out DaoDraftErrorInfo draftError,
         bool exclusiveSession = false,
         IReadOnlyList<uint>? sessionReserved = null,
         bool allowExclusiveMultiFieldRollbackPrefix = false)
     {
-        preparedFk = null;
+        preparedFks = [];
         draftError = default;
+        if (request.ForeignKey is not null && request.ForeignKeys is { Count: > 0 })
+        {
+            return new SchemaRefusal(null, "CreateTableRequest cannot specify both ForeignKey and ForeignKeys");
+        }
+        IReadOnlyList<NewForeignKey> requestFks = request.AllForeignKeys;
         if (FileRefusal(allowJet4Mdb: true, out bool isJet4Mdb) is { } file)
         {
             return file;
@@ -838,7 +850,7 @@ public sealed partial class SchemaWriter
                 || request.IsMakeTable
                 || request.IsAdox
                 || request.AllIndexes.Count > 0
-                || request.ForeignKey is not null
+                || request.HasForeignKeys
                 || request.CheckConstraint is not null
                 || request.ValidationRule is not null
                 || request.ValidationText is not null)
@@ -860,7 +872,7 @@ public sealed partial class SchemaWriter
             && request.Fields.Count >= 2
             && request.Fields[0].Type is NewFieldType.Counter or NewFieldType.Long
             && request.AllIndexes.Count == 0
-            && request.ForeignKey is null
+            && !request.HasForeignKeys
             && request.CheckConstraint is null
             && request.Fields.Skip(1).All(f =>
                 f.Expression is null
@@ -883,7 +895,7 @@ public sealed partial class SchemaWriter
         bool isExclLongWithDraftPk = !isJet4Mdb
             && request.Fields.Count >= 2
             && request.Fields[0].Type == NewFieldType.Long
-            && request.ForeignKey is null
+            && !request.HasForeignKeys
             && request.CheckConstraint is null
             && request.AllIndexes.Count == 1
             && request.AllIndexes[0] is { PrimaryKey: true, Unique: true }
@@ -899,7 +911,7 @@ public sealed partial class SchemaWriter
             && request.Fields[0].Type == NewFieldType.Counter
             && request.Fields[0].Seed is null
             && request.Fields[0].Increment is null
-            && request.ForeignKey is null
+            && !request.HasForeignKeys
             && request.CheckConstraint is null
             && request.ValidationRule is null
             && request.ValidationText is null
@@ -956,13 +968,13 @@ public sealed partial class SchemaWriter
                     return new SchemaRefusal(null, undecided);
             }
         }
-        if (request.IsAdox && (isJet4Mdb || request.Route != SchemaRoute.Ado || request.IsMakeTable || request.AllIndexes.Count > 0 || request.ForeignKey is not null || request.CheckConstraint is not null || exclusiveSession))
+        if (request.IsAdox && (isJet4Mdb || request.Route != SchemaRoute.Ado || request.IsMakeTable || request.AllIndexes.Count > 0 || request.HasForeignKeys || request.CheckConstraint is not null || exclusiveSession))
         {
-            return new SchemaRefusal(null, $"ADOX CreateTable {request.Name} (mdb={isJet4Mdb}, route={request.Route}, makeTable={request.IsMakeTable}, idx={request.AllIndexes.Count}, fk={request.ForeignKey is not null}, chk={request.CheckConstraint is not null}, excl={exclusiveSession}) is recorded only for plain shared ACCDB tables without draft constraints (r-q68-ready-gate/adox-autogenerate-and-ado-ddl-guid-accdb)");
+            return new SchemaRefusal(null, $"ADOX CreateTable {request.Name} (mdb={isJet4Mdb}, route={request.Route}, makeTable={request.IsMakeTable}, idx={request.AllIndexes.Count}, fk={request.HasForeignKeys}, chk={request.CheckConstraint is not null}, excl={exclusiveSession}) is recorded only for plain shared ACCDB tables without draft constraints (r-q68-ready-gate/adox-autogenerate-and-ado-ddl-guid-accdb)");
         }
         if (request.ValidationRule is not null || request.ValidationText is not null)
         {
-            if (request.Route != SchemaRoute.Dao || exclusiveSession || request.AllIndexes.Count > 0 || request.ForeignKey is not null
+            if (request.Route != SchemaRoute.Dao || exclusiveSession || request.AllIndexes.Count > 0 || request.HasForeignKeys
                 || request.Fields.Any(static f => f.Expression is not null)
                 || request.ValidationRule is null || request.ValidationRule.Length == 0 || request.ValidationRule.Contains('\0')
                 || (request.ValidationText is not null && (request.ValidationText.Length == 0 || request.ValidationText.Contains('\0'))))
@@ -973,7 +985,7 @@ public sealed partial class SchemaWriter
         bool anyOrdPos = request.Fields.Any(static f => f.OrdinalPosition is not null);
         if (anyOrdPos)
         {
-            if (request.Route != SchemaRoute.Dao || exclusiveSession || request.IsMakeTable || request.AllIndexes.Count > 0 || request.ForeignKey is not null
+            if (request.Route != SchemaRoute.Dao || exclusiveSession || request.IsMakeTable || request.AllIndexes.Count > 0 || request.HasForeignKeys
                 || request.Fields.Any(static f => f.Expression is not null))
             {
                 return new SchemaRefusal(null, "explicit Field.OrdinalPosition on CREATE TABLE is recorded only for shared ACCDB/MDB DAO non-indexed non-calculated TableDefs.Append (r-q49-dt2-draftprops/draft-field-attrs-ordpos-*)");
@@ -1012,7 +1024,7 @@ public sealed partial class SchemaWriter
         bool canRecordDaoDraftErrorRollback = request.Route == SchemaRoute.Dao
             && !exclusiveSession
             && request.AllIndexes.Count == 0
-            && request.ForeignKey is null
+            && !request.HasForeignKeys
             && !anyOrdPos
             && request.Fields.All(static x => x.Expression is null);
         int counterCount = 0;
@@ -1205,7 +1217,7 @@ public sealed partial class SchemaWriter
                             && !request.IsMakeTable
                             && !request.IsAdox
                             && request.AllIndexes.Count == 0
-                            && request.ForeignKey is null
+                            && !request.HasForeignKeys
                             && request.CheckConstraint is null
                             && !f.Required
                             && !f.UnicodeCompression
@@ -1213,7 +1225,7 @@ public sealed partial class SchemaWriter
                             && f.DefaultValue is null;
                         if (!admittedAdoFixedText && !admittedSqlFixedText)
                         {
-                            return new SchemaRefusal(null, $"fixed-layout Text field {f.Name} on {(isJet4Mdb ? "Jet 4 MDB" : "ACCDB")} {request.Route} (excl={exclusiveSession}, idx={request.AllIndexes.Count}, fk={request.ForeignKey is not null}, req={f.Required}, comp={f.UnicodeCompression}, def={f.DefaultValue is not null}) is not recorded (evidence/r-q77-lab-ready-gate/querydef-action-params-tabledefs-append-and-ansi92-ddl, evidence/r-q89-ready-gate/ddl-char-fixed-and-zero-col-fk-ref-accdb-mdb)");
+                            return new SchemaRefusal(null, $"fixed-layout Text field {f.Name} on {(isJet4Mdb ? "Jet 4 MDB" : "ACCDB")} {request.Route} (excl={exclusiveSession}, idx={request.AllIndexes.Count}, fk={request.HasForeignKeys}, req={f.Required}, comp={f.UnicodeCompression}, def={f.DefaultValue is not null}) is not recorded (evidence/r-q77-lab-ready-gate/querydef-action-params-tabledefs-append-and-ansi92-ddl, evidence/r-q89-ready-gate/ddl-char-fixed-and-zero-col-fk-ref-accdb-mdb)");
                         }
                         fixedBytes += f.Size * 2;
                     }
@@ -1222,7 +1234,21 @@ public sealed partial class SchemaWriter
                 case NewFieldType.VarBinary:
                     if (isJet4Mdb && f.Type == NewFieldType.VarBinary && request.Route == SchemaRoute.Ado)
                     {
-                        return new SchemaRefusal(null, $"VarBinary field {f.Name} in a Jet 4 MDB on {request.Route} route is not recorded (evidence/r-q51-codecs-props-compact/bin-desc-keys-mdb records VarBinary on SQL; evidence/r-q46-dao-ddl-multi/cf-binary16-mdb records variable Binary on DAO)");
+                        // evidence/r-q104-ready-gate/dao-recordcount-fetchfailure-and-fieldtype-edges-accdb-mdb (db321fee93.a1
+                        // step 280, mdb-seeded): Jet 4 MDB ADO CREATE TABLE admits plain nullable unindexed VARBINARY(n).
+                        bool admittedJet4MdbAdoVarBinary = !exclusiveSession
+                            && !request.IsMakeTable
+                            && !request.IsAdox
+                            && !request.HasForeignKeys
+                            && request.CheckConstraint is null
+                            && !f.Required
+                            && f.DefaultValue is null
+                            && f.Expression is null
+                            && !request.AllIndexes.Any(idx => idx.Fields.Any(col => FieldNameLookupClashOf(col, f.Name, _sortOrder, out _) != FieldNameClash.None));
+                        if (!admittedJet4MdbAdoVarBinary)
+                        {
+                            return new SchemaRefusal(null, $"VarBinary field {f.Name} in a Jet 4 MDB on {request.Route} route is not recorded (evidence/r-q51-codecs-props-compact/bin-desc-keys-mdb records VarBinary on SQL; evidence/r-q46-dao-ddl-multi/cf-binary16-mdb records variable Binary on DAO; evidence/r-q104-ready-gate/dao-recordcount-fetchfailure-and-fieldtype-edges-accdb-mdb records plain nullable unindexed VarBinary on ADO)");
+                        }
                     }
                     if (f.Size is < 1 or > 510)
                     {
@@ -1319,7 +1345,7 @@ public sealed partial class SchemaWriter
                             && request.Fields[0].DefaultValue is null && request.Fields[0].ValidationRule is null && request.Fields[0].ValidationText is null
                             && !f.Required && !f.AllowZeroLength
                             && f.DefaultValue is null && f.ValidationRule is null && f.ValidationText is null
-                            && request.AllIndexes.Count == 0 && request.ForeignKey is null)
+                            && request.AllIndexes.Count == 0 && !request.HasForeignKeys)
                         {
                             // r-q57-ready-gate/tdef-append-guid-autoincr-accdb (shared), r-q61-ready-gate/excl-guid-autoincr-3001-and-ddl-null-indexes-accdb (exclusive):
                             // fails 3001 after writing and dropping Fields[0].
@@ -1416,7 +1442,7 @@ public sealed partial class SchemaWriter
             {
                 return new SchemaRefusal(null, "CREATE TABLE combining BIGINT/DATETIME2 (FCMin*Ver LvProp) with NOT NULL column LvProp is not recorded");
             }
-            if (request.AllIndexes.Count > 1 || (request.AllIndexes.Count == 1 && !request.AllIndexes[0].PrimaryKey) || request.ForeignKey is not null)
+            if (request.AllIndexes.Count > 1 || (request.AllIndexes.Count == 1 && !request.AllIndexes[0].PrimaryKey) || request.HasForeignKeys)
             {
                 return new SchemaRefusal(null, "CREATE TABLE combining BIGINT/DATETIME2 with UNIQUE or FOREIGN KEY constraints is not recorded (r-q44-ddl-alter-types/ext-* and r-q36-publication-bytes/create-nullfix-ext-accdb record optional PRIMARY KEY only)");
             }
@@ -1440,10 +1466,10 @@ public sealed partial class SchemaWriter
         {
             return new SchemaRefusal(null, $"fixed column bytes ({fixedBytes}) exceed 16-bit FixedOffset range");
         }
-        int totalMapRows = 2 + request.AllIndexes.Count + (request.ForeignKey is not null ? 1 : 0) + (lvalCount * 2);
+        int totalMapRows = 2 + request.AllIndexes.Count + requestFks.Count + (lvalCount * 2);
         if (totalMapRows > MaxSinglePageMaps)
         {
-            return new SchemaRefusal(null, $"{totalMapRows} usage-map rows ({request.AllIndexes.Count + (request.ForeignKey is not null ? 1 : 0)} index(es) and {lvalCount} LVAL column(s)) exceed single-page map capacity ({MaxSinglePageMaps})");
+            return new SchemaRefusal(null, $"{totalMapRows} usage-map rows ({request.AllIndexes.Count + requestFks.Count} index(es) and {lvalCount} LVAL column(s)) exceed single-page map capacity ({MaxSinglePageMaps})");
         }
         (string Name, byte TypeCode, bool IsCalculated, bool IsFixedText)[] fieldTypes = [.. request.Fields.Select(f => (f.Name, NativeTypeOf(f.Type), f.Expression is not null, f.FixedLayout))];
         string[] fieldNames = [.. request.Fields.Select(f => f.Name)];
@@ -1460,7 +1486,7 @@ public sealed partial class SchemaWriter
                 || request.AllIndexes.Count > 3
                 || (request.AllIndexes.Count == 3
                     && (request.Route != SchemaRoute.Sql
-                        || request.ForeignKey is not null
+                        || request.HasForeignKeys
                         || request.CheckConstraint is not null
                         || firstLvalIdx >= 0
                         || requiredFields.Count > 0)))
@@ -1472,7 +1498,7 @@ public sealed partial class SchemaWriter
                 && !exclusiveSession
                 && request.Route == SchemaRoute.Sql
                 && request.AllIndexes.Count == 1
-                && request.ForeignKey is null
+                && !request.HasForeignKeys
                 && request.CheckConstraint is null
                 && firstLvalIdx < 0
                 && requiredFields.Count == 0
@@ -1488,7 +1514,7 @@ public sealed partial class SchemaWriter
                 && request.Route == SchemaRoute.Sql
                 && request.Fields.Count == 1
                 && request.AllIndexes.Count == 1
-                && request.ForeignKey is null
+                && !request.HasForeignKeys
                 && request.CheckConstraint is null
                 && firstLvalIdx < 0
                 && requiredFields.Count == 1
@@ -1541,7 +1567,7 @@ public sealed partial class SchemaWriter
                 {
                     return new SchemaRefusal(null, "CREATE TABLE with first index other than one SQL/ADO PRIMARY KEY constraint on 1-2 ascending Long, Counter, or (Text, Long) columns or a named 3-column ACCDB SQL PRIMARY KEY on (Long, Short, Text) columns (r-q11, r-q34, r-q61 NP3, r-q82 1eef0c664e.a1)");
                 }
-                if (pk.Fields.Count > 1 && (request.AllIndexes.Count > 1 || firstLvalIdx >= 0 || request.ForeignKey is not null || (requiredFields.Count > 0 && request.Route != SchemaRoute.Ado)))
+                if (pk.Fields.Count > 1 && (request.AllIndexes.Count > 1 || firstLvalIdx >= 0 || request.HasForeignKeys || (requiredFields.Count > 0 && request.Route != SchemaRoute.Ado)))
                 {
                     return new SchemaRefusal(null, "CREATE TABLE combining a multi-column PRIMARY KEY with UNIQUE, FOREIGN KEY, NOT NULL (non-ADO), or Memo/Ole columns is not recorded (evidence/r-q34-ddl-sweep/fk-table-2col-accdb-dao and evidence/r-q82-ready-gate/ddl-short-pk-3col-pk-and-notnull-double-accdb record standalone composite PRIMARY KEYs)");
                 }
@@ -1582,7 +1608,7 @@ public sealed partial class SchemaWriter
                         {
                             return new SchemaRefusal(null, $"unnamed PRIMARY KEY on GUID column '{request.Fields[pkIdx].Name}' is not recorded (evidence/r-q81-ready-gate/alter-table-add-fk-text-column-accdb 032a4b69bb.a1 call 11 records named GUID PRIMARY KEY)");
                         }
-                        if (request.AllIndexes.Count > 1 || firstLvalIdx >= 0 || request.ForeignKey is not null || requiredFields.Count > 0)
+                        if (request.AllIndexes.Count > 1 || firstLvalIdx >= 0 || request.HasForeignKeys || requiredFields.Count > 0)
                         {
                             return new SchemaRefusal(null, $"PRIMARY KEY index {pk.Name} on {request.Fields[pkIdx].Type} column '{request.Fields[pkIdx].Name}' combined with UNIQUE, FOREIGN KEY, NOT NULL, or Memo/Ole columns is not recorded");
                         }
@@ -1634,7 +1660,7 @@ public sealed partial class SchemaWriter
                             && uq.Fields.Count == 1
                             && (uq.Descending is null || !uq.Descending[0])
                             && firstLvalIdx < 0
-                            && request.ForeignKey is null
+                            && !request.HasForeignKeys
                             && request.CheckConstraint is null
                             && request.ValidationRule is null
                             && request.ValidationText is null
@@ -1649,7 +1675,7 @@ public sealed partial class SchemaWriter
                             && !uq.PrimaryKey && uq.Unique && !uq.DisallowNull && !uq.IgnoreNull
                             && uq.Fields.Count is >= 1 and <= 2
                             && (uq.Descending is null || uq.Descending.All(d => !d))
-                            && (!uq.IsGeneratedName || (request.Route == SchemaRoute.Sql && request.AllIndexes.Count == 2 && !isJet4Mdb && firstLvalIdx < 0 && request.ForeignKey is null && requiredFields.Count == 0));
+                            && (!uq.IsGeneratedName || (request.Route == SchemaRoute.Sql && request.AllIndexes.Count == 2 && !isJet4Mdb && firstLvalIdx < 0 && !request.HasForeignKeys && requiredFields.Count == 0));
                         if (!isRecordedDaoSecondDraftIndex && !isRecordedTrailingUnique)
                         {
                             return new SchemaRefusal(null, "CREATE TABLE with additional indexes other than 1–2 ascending UNIQUE constraints on 1-2 Long/Text columns after PRIMARY KEY (or ACCDB DAO TableDefs.Append with a 2nd named ascending non-unique Text index after a Counter PrimaryKey: evidence/r-q77-lab-ready-gate/querydef-action-params-tabledefs-append-and-ansi92-ddl) is not recorded (evidence/r-q34-ddl-sweep/uq-*, lval-pk-uq-alltypes-*, evidence/r-q104-ready-gate/ddl-unique-fk-and-alter-constraints-accdb-mdb)");
@@ -1672,12 +1698,14 @@ public sealed partial class SchemaWriter
                             {
                                 return new SchemaRefusal(null, $"UNIQUE index {uq.Name} on calculated column '{request.Fields[uqIdx].Name}' is not recorded");
                             }
-                            if (request.Fields[uqIdx].Required && request.Route != SchemaRoute.Ado)
+                            if (request.Fields[uqIdx].Required
+                                && request.Route != SchemaRoute.Ado
+                                && !(request.Route == SchemaRoute.Sql && !exclusiveSession && requestFks.Count == 1 && request.AllIndexes.Count == 2 && request.AllIndexes[0].PrimaryKey && request.AllIndexes[0].Fields.Count == 1 && uq.Fields.Count == 1 && firstLvalIdx < 0))
                             {
-                                return new SchemaRefusal(null, $"NOT NULL on UNIQUE column {request.Fields[uqIdx].Name} on {request.Route} route is not recorded (evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-* records ADO only)");
+                                return new SchemaRefusal(null, $"NOT NULL on UNIQUE column {request.Fields[uqIdx].Name} on {request.Route} route is not recorded (evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-* records ADO; evidence/r-q107-ready-gate/ddl-fk-multi-unnamed-and-notnull-accdb-mdb records shared SQL PK+FK+UNIQUE+NOT NULL)");
                             }
                             if (request.Fields[uqIdx].Type == NewFieldType.DateTime
-                                && (request.Route != SchemaRoute.Sql || uq.IsGeneratedName || firstLvalIdx >= 0 || request.ForeignKey is not null || requiredFields.Count > 0))
+                                && (request.Route != SchemaRoute.Sql || uq.IsGeneratedName || firstLvalIdx >= 0 || request.HasForeignKeys || requiredFields.Count > 0))
                             {
                                 return new SchemaRefusal(null, $"CREATE TABLE UNIQUE index {uq.Name} on DateTime column '{request.Fields[uqIdx].Name}' is recorded only for named SQL UNIQUE constraints without LVAL, FOREIGN KEY, or NOT NULL (evidence/r-q105-ready-gate/ddl-datetime-and-composite-pk-index-accdb-mdb)");
                             }
@@ -1717,123 +1745,240 @@ public sealed partial class SchemaWriter
                 }
             }
         }
-        if (request.ForeignKey is { } fk)
+        if (requestFks.Count > 0)
         {
-            if (firstLvalIdx >= 0)
+            if (requestFks.Count > 2)
             {
-                foreach (string fkCol in fk.Fields)
-                {
-                    int fkColIdx = -1;
-                    for (int i = 0; i < request.Fields.Count; i++)
-                    {
-                        if (FieldNameLookupClashOf(request.Fields[i].Name, fkCol, _sortOrder, out _) == FieldNameClash.Duplicate)
-                        {
-                            fkColIdx = i;
-                            break;
-                        }
-                    }
-                    if (fkColIdx >= firstLvalIdx)
-                    {
-                        return new SchemaRefusal(null, "CREATE TABLE with a Memo/Ole column declared before a FOREIGN KEY column is not recorded (evidence/r-q54-excl-ddl-ix-cmd/second-fk-negid-and-lvalchild-accdb and second-fk-negid-and-lvalchild-mdb declare LVAL columns after FK columns)");
-                    }
-                }
+                return new SchemaRefusal(null, $"CREATE TABLE with {requestFks.Count} FOREIGN KEY constraints is not recorded (evidence/r-q107-ready-gate/ddl-fk-multi-unnamed-and-notnull-accdb-mdb records up to 2)");
             }
             if (request.Route is not (SchemaRoute.Sql or SchemaRoute.Ado))
             {
                 return new SchemaRefusal(null, $"CREATE TABLE with FOREIGN KEY on {request.Route} route is not recorded (evidence/r-q34-ddl-sweep/fk-*)");
             }
-            // evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb (fe54e1aabd.a1 p1): shared ACCDB SQL named/unnamed 1-col Long FK without PK;
-            // evidence/r-q89-ready-gate/ddl-char-fixed-and-zero-col-fk-ref-accdb-mdb (f7209ae831.a1 mdb-p3 Cc29/Cc30/Cc31): shared Jet 4 MDB SQL unnamed 1-col Long FK without PK.
-            bool isRecordedNoPkFk = (!isJet4Mdb || fk.IsGeneratedName)
-                && !exclusiveSession
-                && request.Route == SchemaRoute.Sql
-                && request.AllIndexes.Count == 0
-                && fk.Fields.Count == 1
-                && !fk.OnDeleteCascade
-                && !fk.OnUpdateCascade
-                && !fk.Unique
-                && !fk.DontEnforce
-                && !CatalogRelationshipContext.NamesEqual(request.Name, fk.ReferencedTable)
-                && firstLvalIdx < 0
-                && requiredFields.Count == 0;
-            if (fk.IsGeneratedName && !isRecordedNoPkFk)
+            if (requestFks.Count == 2)
             {
-                return new SchemaRefusal(null, $"unnamed FOREIGN KEY '{fk.Name}' outside shared ACCDB/Jet 4 MDB SQL CREATE TABLE without PRIMARY KEY is not recorded (evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb, evidence/r-q89-ready-gate/ddl-char-fixed-and-zero-col-fk-ref-accdb-mdb)");
-            }
-            if (request.AllIndexes.Count != 1 && !(request.Route == SchemaRoute.Ado && request.AllIndexes.Count == 2) && !isRecordedNoPkFk)
-            {
-                return new SchemaRefusal(null, "CREATE TABLE with FOREIGN KEY requires one single-column PRIMARY KEY (or PRIMARY KEY + UNIQUE on ADO, or shared ACCDB SQL 1-col Long FK / unnamed Jet 4 MDB SQL 1-col Long FK without PK: evidence/r-q34-ddl-sweep/fk-*, evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-*, evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb, evidence/r-q89-ready-gate/ddl-char-fixed-and-zero-col-fk-ref-accdb-mdb)");
-            }
-            if (lvalCount > 0 && request.AllIndexes.Count > 1)
-            {
-                return new SchemaRefusal(null, "CREATE TABLE combining FOREIGN KEY, UNIQUE, and Memo/Ole columns is not recorded (evidence/r-q54-excl-ddl-ix-cmd/second-fk-negid-and-lvalchild-accdb and r-q54-excl-ddl-ix-cmd/second-fk-negid-and-lvalchild-mdb record PK + FK + Memo/LongBinary)");
-            }
-            if (requiredFields.Count > 0 && request.Route != SchemaRoute.Ado)
-            {
-                return new SchemaRefusal(null, "CREATE TABLE combining FOREIGN KEY with NOT NULL columns on non-ADO route is not recorded (evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-* records ADO)");
-            }
-            foreach (string fkField in fk.Fields)
-            {
-                if (TryMatchFieldName(fkField, fieldNames, out int fkIdx, out _) && fkIdx >= 0)
+                // evidence/r-q107-ready-gate/ddl-fk-multi-unnamed-and-notnull-accdb-mdb (193db78bf7.a1
+                // C_Multi_Dao, C_MultiT_Dao, C_Multi_Ado on ACCDB & Jet 4 MDB):
+                // shared SQL/ADO CREATE TABLE with 1-col PK + 2 named single-column Long FKs referencing distinct parents.
+                if (exclusiveSession
+                    || request.AllIndexes.Count != 1
+                    || !request.AllIndexes[0].PrimaryKey
+                    || request.AllIndexes[0].IsGeneratedName
+                    || request.AllIndexes[0].Fields.Count != 1
+                    || lvalCount > 0
+                    || requiredFields.Count > 0
+                    || request.CheckConstraint is not null
+                    || hasDefault)
                 {
-                    if (request.Fields[fkIdx].Expression is not null)
-                    {
-                        return new SchemaRefusal(null, $"FOREIGN KEY '{fk.Name}' on calculated column '{request.Fields[fkIdx].Name}' is not recorded");
-                    }
-                    bool isRecordedCreateTextFk = request.Route == SchemaRoute.Sql
-                        && fk.Fields.Count == 1
-                        && !fk.IsGeneratedName
-                        && !fk.OnDeleteCascade
-                        && !fk.OnUpdateCascade
-                        && !fk.Unique
-                        && !fk.DontEnforce
-                        && firstLvalIdx < 0
-                        && requiredFields.Count == 0
-                        && request.AllIndexes.Count == 1
-                        && request.AllIndexes[0].PrimaryKey
-                        && request.Fields[fkIdx].Type == NewFieldType.Text;
-                    if (request.Fields[fkIdx].Type != NewFieldType.Long && !isRecordedCreateTextFk)
-                    {
-                        return new SchemaRefusal(null, $"FOREIGN KEY '{fk.Name}' on {request.Fields[fkIdx].Type} column '{request.Fields[fkIdx].Name}' is not recorded (evidence/r-q34-ddl-sweep/fk-* records Long columns; evidence/r-q104-ready-gate/ddl-unique-fk-and-alter-constraints-accdb-mdb records named 1-col SQL Text FK)");
-                    }
+                    return new SchemaRefusal(null, "CREATE TABLE with 2 FOREIGN KEY constraints outside shared SQL/ADO 1-col PK + 2 named single-column Long FKs without UNIQUE/NOT NULL/DEFAULT/CHECK/LVAL is not recorded (evidence/r-q107-ready-gate/ddl-fk-multi-unnamed-and-notnull-accdb-mdb)");
+                }
+                if (FieldNameComparison.ConstraintNameLookupClashOf(requestFks[0].Name, requestFks[1].Name, _sortOrder, out string? dupFkUndecided) is var dupFkClash
+                    && dupFkClash != FieldNameClash.None)
+                {
+                    return new SchemaRefusal(null, dupFkUndecided ?? $"CREATE TABLE FOREIGN KEY '{requestFks[1].Name}' clashes with '{requestFks[0].Name}': duplicate constraint names in CREATE TABLE are not recorded");
+                }
+                if (CatalogRelationshipContext.NamesEqual(requestFks[0].ReferencedTable, requestFks[1].ReferencedTable))
+                {
+                    return new SchemaRefusal(null, $"CREATE TABLE with 2 FOREIGN KEY constraints referencing the same parent table '{requestFks[0].ReferencedTable}' is not recorded (evidence/r-q107-ready-gate/ddl-fk-multi-unnamed-and-notnull-accdb-mdb references distinct parent tables P and P2)");
                 }
             }
-            if (request.AllIndexes.Count >= 1)
+            var preparedFkList = new List<PreparedForeignKey>(requestFks.Count);
+            (string Name, byte TypeCode, bool IsAutoNumber)[] fkFieldInfos =
+                [.. request.Fields.Select(f => (f.Name, NativeTypeOf(f.Type), f.Type == NewFieldType.Counter))];
+            for (int fkIdx = 0; fkIdx < requestFks.Count; fkIdx++)
             {
-                foreach (NewIndex existingIdx in request.AllIndexes)
+                NewForeignKey fk = requestFks[fkIdx];
+                if (requestFks.Count == 2
+                    && (fk.IsGeneratedName
+                        || fk.Fields.Count != 1
+                        || fk.OnDeleteCascade
+                        || fk.OnUpdateCascade
+                        || fk.Unique
+                        || fk.DontEnforce
+                        || CatalogRelationshipContext.NamesEqual(request.Name, fk.ReferencedTable)))
                 {
-                    switch (FieldNameComparison.ConstraintNameLookupClashOf(existingIdx.Name, fk.Name, _sortOrder, out string? fkIdxUndecided))
+                    return new SchemaRefusal(null, $"CREATE TABLE with 2 FOREIGN KEY constraints requires named non-cascading single-column non-self-ref FKs (evidence/r-q107-ready-gate/ddl-fk-multi-unnamed-and-notnull-accdb-mdb)");
+                }
+                if (requestFks.Count == 2 && fkIdx == 1)
+                {
+                    if (FieldNameLookupClashOf(requestFks[0].Fields[0], fk.Fields[0], _sortOrder, out string? sameColUndecided) is var sameColClash
+                        && sameColClash != FieldNameClash.None)
                     {
-                        case FieldNameClash.Duplicate:
-                            return new SchemaRefusal(null, $"CREATE TABLE FOREIGN KEY '{fk.Name}' clashes with index '{existingIdx.Name}': duplicate constraint names in CREATE TABLE are not recorded");
-                        case FieldNameClash.Undecided:
-                            return new SchemaRefusal(null, fkIdxUndecided);
+                        return new SchemaRefusal(null, sameColUndecided ?? $"CREATE TABLE with 2 FOREIGN KEY constraints on the same column '{fk.Fields[0]}' is not recorded");
                     }
-                    if (!CanCompareLogicalIndexName(existingIdx.Name))
+                }
+                if (firstLvalIdx >= 0)
+                {
+                    foreach (string fkCol in fk.Fields)
                     {
-                        return new SchemaRefusal(null, $"CREATE TABLE index '{existingIdx.Name}': logical index name sort order is recorded only for ASCII [A-Za-z0-9_] names under supported sort orders (FMT1-INDEX-ENUM Open)");
-                    }
-                    foreach (string fkField in fk.Fields)
-                    {
-                        foreach (string idxField in existingIdx.Fields)
+                        int fkColIdx = -1;
+                        for (int i = 0; i < request.Fields.Count; i++)
                         {
-                            switch (FieldNameLookupClashOf(fkField, idxField, _sortOrder, out string? overlapUndecided))
+                            if (FieldNameLookupClashOf(request.Fields[i].Name, fkCol, _sortOrder, out _) == FieldNameClash.Duplicate)
                             {
-                                case FieldNameClash.Duplicate:
-                                    return new SchemaRefusal(null, $"CREATE TABLE 1-to-1 FOREIGN KEY '{fk.Name}' overlapping constraint '{existingIdx.Name}' on '{fkField}' is not recorded (evidence/r-q77-lab-ready-gate/compactor-complex-self-fk-insert-select-and-group-expr 354891b4ce.a1 records ALTER TABLE PK-overlapping 1-to-1 FK only)");
-                                case FieldNameClash.Undecided:
-                                    return new SchemaRefusal(null, overlapUndecided);
+                                fkColIdx = i;
+                                break;
+                            }
+                        }
+                        if (fkColIdx >= firstLvalIdx)
+                        {
+                            return new SchemaRefusal(null, "CREATE TABLE with a Memo/Ole column declared before a FOREIGN KEY column is not recorded (evidence/r-q54-excl-ddl-ix-cmd/second-fk-negid-and-lvalchild-accdb and second-fk-negid-and-lvalchild-mdb declare LVAL columns after FK columns)");
+                        }
+                    }
+                }
+                // evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb (fe54e1aabd.a1 p1): shared ACCDB SQL named/unnamed 1-col Long FK without PK;
+                // evidence/r-q89-ready-gate/ddl-char-fixed-and-zero-col-fk-ref-accdb-mdb (f7209ae831.a1 mdb-p3 Cc29/Cc30/Cc31): shared Jet 4 MDB SQL unnamed 1-col Long FK without PK.
+                bool isRecordedNoPkFk = requestFks.Count == 1
+                    && (!isJet4Mdb || fk.IsGeneratedName)
+                    && !exclusiveSession
+                    && request.Route == SchemaRoute.Sql
+                    && request.AllIndexes.Count == 0
+                    && fk.Fields.Count == 1
+                    && !fk.OnDeleteCascade
+                    && !fk.OnUpdateCascade
+                    && !fk.Unique
+                    && !fk.DontEnforce
+                    && !CatalogRelationshipContext.NamesEqual(request.Name, fk.ReferencedTable)
+                    && firstLvalIdx < 0
+                    && requiredFields.Count == 0;
+                // evidence/r-q107-ready-gate/ddl-fk-multi-unnamed-and-notnull-accdb-mdb (193db78bf7.a1
+                // C_UnnIn_Dao, C_UnnTb_Dao, C_UnnIn_Ado, C_UnnTb_Ado on ACCDB & Jet 4 MDB):
+                // shared SQL/ADO unnamed 1-col Long FK alongside 1-col PK.
+                bool isRecordedUnnamedPkFk = requestFks.Count == 1
+                    && !exclusiveSession
+                    && request.Route is SchemaRoute.Sql or SchemaRoute.Ado
+                    && request.AllIndexes.Count == 1
+                    && request.AllIndexes[0].PrimaryKey
+                    && !request.AllIndexes[0].IsGeneratedName
+                    && request.AllIndexes[0].Fields.Count == 1
+                    && fk.Fields.Count == 1
+                    && !fk.OnDeleteCascade
+                    && !fk.OnUpdateCascade
+                    && !fk.Unique
+                    && !fk.DontEnforce
+                    && !CatalogRelationshipContext.NamesEqual(request.Name, fk.ReferencedTable)
+                    && firstLvalIdx < 0
+                    && requiredFields.Count == 0
+                    && request.CheckConstraint is null
+                    && !hasDefault;
+                if (fk.IsGeneratedName && !isRecordedNoPkFk && !isRecordedUnnamedPkFk)
+                {
+                    return new SchemaRefusal(null, $"unnamed FOREIGN KEY '{fk.Name}' outside shared ACCDB/Jet 4 MDB SQL/ADO 1-col Long FK (without PK, or with 1-col PK) is not recorded (evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb, evidence/r-q89-ready-gate/ddl-char-fixed-and-zero-col-fk-ref-accdb-mdb, evidence/r-q107-ready-gate/ddl-fk-multi-unnamed-and-notnull-accdb-mdb)");
+                }
+                bool isRecordedPkFkUnique = requestFks.Count == 1
+                    && request.AllIndexes.Count == 2
+                    && (request.Route == SchemaRoute.Ado
+                        || (request.Route == SchemaRoute.Sql
+                            && !exclusiveSession
+                            && lvalCount == 0
+                            && request.CheckConstraint is null
+                            && !hasDefault
+                            && !fk.IsGeneratedName
+                            && !fk.OnDeleteCascade
+                            && !fk.OnUpdateCascade
+                            && !fk.Unique
+                            && !fk.DontEnforce
+                            && !CatalogRelationshipContext.NamesEqual(request.Name, fk.ReferencedTable)));
+                if (request.AllIndexes.Count != 1 && !isRecordedPkFkUnique && !isRecordedNoPkFk)
+                {
+                    return new SchemaRefusal(null, "CREATE TABLE with FOREIGN KEY requires one single-column PRIMARY KEY (or PRIMARY KEY + UNIQUE on ADO/shared SQL, or shared ACCDB SQL 1-col Long FK / unnamed Jet 4 MDB SQL 1-col Long FK without PK: evidence/r-q34-ddl-sweep/fk-*, evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-*, evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb, evidence/r-q89-ready-gate/ddl-char-fixed-and-zero-col-fk-ref-accdb-mdb, evidence/r-q107-ready-gate/ddl-fk-multi-unnamed-and-notnull-accdb-mdb)");
+                }
+                if (lvalCount > 0 && request.AllIndexes.Count > 1)
+                {
+                    return new SchemaRefusal(null, "CREATE TABLE combining FOREIGN KEY, UNIQUE, and Memo/Ole columns is not recorded (evidence/r-q54-excl-ddl-ix-cmd/second-fk-negid-and-lvalchild-accdb and r-q54-excl-ddl-ix-cmd/second-fk-negid-and-lvalchild-mdb record PK + FK + Memo/LongBinary)");
+                }
+                bool isRecordedSqlFkNotNull = request.Route == SchemaRoute.Sql
+                    && !exclusiveSession
+                    && requestFks.Count == 1
+                    && request.AllIndexes.Count is 1 or 2
+                    && request.AllIndexes[0].PrimaryKey
+                    && request.AllIndexes[0].Fields.Count == 1
+                    && lvalCount == 0
+                    && fk.Fields.Count == 1
+                    && !fk.Unique
+                    && !fk.DontEnforce
+                    && !fk.IsGeneratedName
+                    && !fk.OnDeleteCascade
+                    && !fk.OnUpdateCascade
+                    && !CatalogRelationshipContext.NamesEqual(request.Name, fk.ReferencedTable);
+                if (requiredFields.Count > 0 && request.Route != SchemaRoute.Ado && !isRecordedSqlFkNotNull)
+                {
+                    return new SchemaRefusal(null, "CREATE TABLE combining FOREIGN KEY with NOT NULL columns on non-ADO route outside shared SQL 1-col PK + named non-self-ref FK is not recorded (evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-*, evidence/r-q107-ready-gate/ddl-fk-multi-unnamed-and-notnull-accdb-mdb)");
+                }
+                foreach (string fkField in fk.Fields)
+                {
+                    if (TryMatchFieldName(fkField, fieldNames, out int fkColMatchIdx, out _) && fkColMatchIdx >= 0)
+                    {
+                        if (request.Fields[fkColMatchIdx].Expression is not null)
+                        {
+                            return new SchemaRefusal(null, $"FOREIGN KEY '{fk.Name}' on calculated column '{request.Fields[fkColMatchIdx].Name}' is not recorded");
+                        }
+                        bool isRecordedCreateTextFk = request.Route == SchemaRoute.Sql
+                            && requestFks.Count == 1
+                            && fk.Fields.Count == 1
+                            && !fk.IsGeneratedName
+                            && !fk.OnDeleteCascade
+                            && !fk.OnUpdateCascade
+                            && !fk.Unique
+                            && !fk.DontEnforce
+                            && firstLvalIdx < 0
+                            && requiredFields.Count == 0
+                            && request.AllIndexes.Count == 1
+                            && request.AllIndexes[0].PrimaryKey
+                            && request.Fields[fkColMatchIdx].Type == NewFieldType.Text;
+                        if (request.Fields[fkColMatchIdx].Type != NewFieldType.Long && !isRecordedCreateTextFk)
+                        {
+                            return new SchemaRefusal(null, $"FOREIGN KEY '{fk.Name}' on {request.Fields[fkColMatchIdx].Type} column '{request.Fields[fkColMatchIdx].Name}' is not recorded (evidence/r-q34-ddl-sweep/fk-* records Long columns; evidence/r-q104-ready-gate/ddl-unique-fk-and-alter-constraints-accdb-mdb records named 1-col SQL Text FK)");
+                        }
+                    }
+                }
+                if (request.AllIndexes.Count >= 1)
+                {
+                    foreach (NewIndex existingIdx in request.AllIndexes)
+                    {
+                        switch (FieldNameComparison.ConstraintNameLookupClashOf(existingIdx.Name, fk.Name, _sortOrder, out string? fkIdxUndecided))
+                        {
+                            case FieldNameClash.Duplicate:
+                                return new SchemaRefusal(null, $"CREATE TABLE FOREIGN KEY '{fk.Name}' clashes with index '{existingIdx.Name}': duplicate constraint names in CREATE TABLE are not recorded");
+                            case FieldNameClash.Undecided:
+                                return new SchemaRefusal(null, fkIdxUndecided);
+                        }
+                        if (!CanCompareLogicalIndexName(existingIdx.Name))
+                        {
+                            return new SchemaRefusal(null, $"CREATE TABLE index '{existingIdx.Name}': logical index name sort order is recorded only for ASCII [A-Za-z0-9_] names under supported sort orders (FMT1-INDEX-ENUM Open)");
+                        }
+                        foreach (string fkField in fk.Fields)
+                        {
+                            foreach (string idxField in existingIdx.Fields)
+                            {
+                                switch (FieldNameLookupClashOf(fkField, idxField, _sortOrder, out string? overlapUndecided))
+                                {
+                                    case FieldNameClash.Duplicate:
+                                        return new SchemaRefusal(null, $"CREATE TABLE 1-to-1 FOREIGN KEY '{fk.Name}' overlapping constraint '{existingIdx.Name}' on '{fkField}' is not recorded (evidence/r-q77-lab-ready-gate/compactor-complex-self-fk-insert-select-and-group-expr 354891b4ce.a1 records ALTER TABLE PK-overlapping 1-to-1 FK only)");
+                                    case FieldNameClash.Undecided:
+                                        return new SchemaRefusal(null, overlapUndecided);
+                                }
                             }
                         }
                     }
                 }
+                int? overrideNextRelId = null;
+                if (fkIdx > 0)
+                {
+                    int prevNegId = preparedFkList[fkIdx - 1].NextRelationshipObjectId;
+                    if (prevNegId == -1)
+                    {
+                        return new SchemaRefusal(null, "MSysObjects negative Id range exhausted (0xFFFFFFFF)");
+                    }
+                    overrideNextRelId = prevNegId + 1;
+                }
+                if (PrepareForeignKeyState(request.Name, childTable: null, fkFieldInfos, fk, isAlterTable: false, request.Route, out PreparedForeignKey? onePreparedFk, request.AllIndexes, overrideNextRelationshipId: overrideNextRelId) is { } fkRefusal)
+                {
+                    return fkRefusal;
+                }
+                preparedFkList.Add(onePreparedFk!);
             }
-            (string Name, byte TypeCode, bool IsAutoNumber)[] fkFieldInfos =
-                [.. request.Fields.Select(f => (f.Name, NativeTypeOf(f.Type), f.Type == NewFieldType.Counter))];
-            if (PrepareForeignKeyState(request.Name, childTable: null, fkFieldInfos, fk, isAlterTable: false, request.Route, out preparedFk, request.AllIndexes) is { } fkRefusal)
-            {
-                return fkRefusal;
-            }
+            preparedFks = preparedFkList;
         }
         if (request.CheckConstraint is { } chk)
         {
@@ -1849,12 +1994,12 @@ public sealed partial class SchemaWriter
             {
                 return new SchemaRefusal(null, "ADO CREATE TABLE combining CHECK with BIGINT/DATETIME2, Memo/OLE, or WITH COMPRESSION is not recorded (evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-accdb, ddl-multi-constraint-table-mdb)");
             }
-            bool isRecordedMultiShape = hasDefault && request.ForeignKey is not null && request.AllIndexes.Count == 2;
+            bool isRecordedMultiShape = hasDefault && requestFks.Count == 1 && request.AllIndexes.Count == 2;
             // evidence/r-q68-ready-gate/adox-autogenerate-and-ado-ddl-guid-accdb,
             // evidence/r-q106-ready-gate/ddl-check-constraints-and-syntax-accdb-mdb (09167f3967.a1 calls 29-31 ACCDB, 190-192 MDB):
             // ADO CREATE TABLE with 1-col PK + named/unnamed single- or 2-column CHECK on both ACCDB and Jet 4 MDB.
             bool isRecordedPkCheckShape = !hasDefault
-                && request.ForeignKey is null
+                && !request.HasForeignKeys
                 && requiredFields.Count == 0
                 && request.AllIndexes.Count == 1
                 && request.AllIndexes[0].PrimaryKey;
@@ -1930,18 +2075,19 @@ public sealed partial class SchemaWriter
                 return new SchemaRefusal(null, $"CHECK constraint '{chk.Name}' Connect field: {chkConnFail ?? "exceeds inline LVAL limit"}");
             }
         }
-        if (request.Route == SchemaRoute.Ado && request.ForeignKey is { } adoFk && request.AllIndexes.Count == 2)
+        if (request.Route is SchemaRoute.Sql or SchemaRoute.Ado && requestFks.Count == 1 && request.AllIndexes.Count == 2)
         {
+            NewForeignKey singleFk = requestFks[0];
             NewIndex idx0 = request.AllIndexes[0];
             NewIndex idx1 = request.AllIndexes[1];
-            bool fkOrdOk = adoFk.Fields.Count == 1
+            bool fkOrdOk = singleFk.Fields.Count == 1
                 && idx0.PrimaryKey && !idx1.PrimaryKey && idx1.Unique && idx1.Fields.Count == 1
-                && TryMatchFieldName(adoFk.Fields[0], fieldNames, out int fkColOrd, out _)
+                && TryMatchFieldName(singleFk.Fields[0], fieldNames, out int fkColOrd, out _)
                 && TryMatchFieldName(idx1.Fields[0], fieldNames, out int uqColOrd, out _)
                 && fkColOrd >= 0 && uqColOrd >= 0 && fkColOrd < uqColOrd;
             if (!fkOrdOk)
             {
-                return new SchemaRefusal(null, "ADO CREATE TABLE combining FOREIGN KEY and UNIQUE outside single-column PK + FK-before-UNIQUE declaration order is not recorded (evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-accdb, ddl-multi-constraint-table-mdb)");
+                return new SchemaRefusal(null, $"{request.Route} CREATE TABLE combining FOREIGN KEY and UNIQUE outside single-column PK + FK-before-UNIQUE declaration order is not recorded (evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-accdb, ddl-multi-constraint-table-mdb, evidence/r-q107-ready-gate/ddl-fk-multi-unnamed-and-notnull-accdb-mdb)");
             }
         }
         if (hasDefault)
@@ -2017,16 +2163,29 @@ public sealed partial class SchemaWriter
         {
             bool useMultiSteps = hasDefault || request.CheckConstraint is not null || request.IsAdox;
             bool allowSingleSqlPkLvProp = request.Route == SchemaRoute.Sql
-                && request.ForeignKey is null
+                && !request.HasForeignKeys
                 && (request.AllIndexes.Count == 0 || (request.AllIndexes.Count == 1 && request.AllIndexes[0].PrimaryKey && request.AllIndexes[0].Fields.Count == 1));
             // evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-accdb, ddl-multi-constraint-table-mdb (after-parent):
             // shared ADO CREATE TABLE with 1-col PK + 1-col UNIQUE and NOT NULL columns (no DEFAULT/FK/CHECK/LVAL/BIGINT/DATETIME2)
             // allocates PK leaf, writes MSysObjects.LvProp (spilling LvProp LVAL when > 64B), then attaches UNIQUE leaf.
             // Refuse unrecorded ADO PK + UNIQUE + NOT NULL neighbours here (before CheckLvPropSteps) so inline LvProp cannot bypass them.
             bool allowAdoPkUniqueNotNullLvProp = IsRecordedAdoPkUniqueNotNullShape(request, exclusiveSession);
+            // evidence/r-q107-ready-gate/ddl-fk-multi-unnamed-and-notnull-accdb-mdb (193db78bf7.a1 C_Comb_Dao, C_FkNN_Dao, C_Comb_Ado):
+            // shared SQL/ADO CREATE TABLE combining 1-col PK + 1-col FK (+ optional 1-col UNIQUE) + NOT NULL columns.
+            bool allowFkNotNullLvProp = !exclusiveSession
+                && !useMultiSteps
+                && requestFks.Count == 1
+                && request.Route is SchemaRoute.Sql or SchemaRoute.Ado
+                && request.AllIndexes.Count is 1 or 2
+                && request.AllIndexes[0].PrimaryKey
+                && request.AllIndexes[0].Fields.Count == 1
+                && requiredFields.Count > 0
+                && lvalCount == 0
+                && bigIntCount == 0
+                && dateTime2Count == 0;
             if (request.Route == SchemaRoute.Ado
                 && !useMultiSteps
-                && request.ForeignKey is null
+                && !request.HasForeignKeys
                 && request.AllIndexes.Count == 2
                 && requiredFields.Count > 0
                 && !allowAdoPkUniqueNotNullLvProp)
@@ -2038,7 +2197,7 @@ public sealed partial class SchemaWriter
                 : useMultiSteps
                     ? BuildSqlAdoPropertySteps(request.Fields, checkConstraint: request.CheckConstraint)
                     : BuildSinglePropertySteps(requiredFields, SqlFieldRequired);
-            if (CheckLvPropSteps(request, sqlSteps, allowMultiLvalWrite: useMultiSteps || sqlSteps.Count > 1, allowWithIndexesAndSharedLval: useMultiSteps || allowSingleSqlPkLvProp || allowAdoPkUniqueNotNullLvProp, sessionReserved: sessionReserved) is { } sqlLvRefusal)
+            if (CheckLvPropSteps(request, sqlSteps, allowMultiLvalWrite: useMultiSteps || sqlSteps.Count > 1, allowWithIndexesAndSharedLval: useMultiSteps || allowSingleSqlPkLvProp || allowAdoPkUniqueNotNullLvProp || allowFkNotNullLvProp, sessionReserved: sessionReserved) is { } sqlLvRefusal)
             {
                 return sqlLvRefusal;
             }
@@ -2075,7 +2234,7 @@ public sealed partial class SchemaWriter
         request.Route == SchemaRoute.Ado
         && !exclusiveSession
         && !request.IsAdox
-        && request.ForeignKey is null
+        && !request.HasForeignKeys
         && request.CheckConstraint is null
         && !request.Fields.Any(static f => f.DefaultValue is not null)
         && request.Fields.Any(static f => f.Required)
@@ -3237,7 +3396,7 @@ public sealed partial class SchemaWriter
     {
         bool exclusiveSession = workspace.IsExclusiveSession(_cache);
         IReadOnlyList<uint> sessionReserved = workspace.SessionReservedPages(_cache);
-        if (CheckCore(request, out PreparedForeignKey? preparedFk, out DaoDraftErrorInfo draftError, exclusiveSession, sessionReserved, allowExclusiveMultiFieldRollbackPrefix) is { } refused)
+        if (CheckCore(request, out IReadOnlyList<PreparedForeignKey> preparedFks, out DaoDraftErrorInfo draftError, exclusiveSession, sessionReserved, allowExclusiveMultiFieldRollbackPrefix) is { } refused)
         {
             if (draftError.Stage != DaoDraftFailStage.None && request.Route == SchemaRoute.Dao)
             {
@@ -3406,7 +3565,7 @@ public sealed partial class SchemaWriter
             bool allowReservedInTxn = !exclusiveSession
                 && request.Route is SchemaRoute.Sql or SchemaRoute.Dao or SchemaRoute.Ado
                 && !request.IsMakeTable
-                && preparedFk is null
+                && preparedFks.Count == 0
                 && request.CheckConstraint is null
                 && !hasExtendedType
                 && !hasDefault
@@ -3429,7 +3588,7 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, "SELECT ... INTO inside BeginTrans is not recorded (4nfc)"), default, _pageCount);
         }
-        if (preparedFk is not null && workspace.Depth > 0)
+        if (preparedFks.Count > 0 && workspace.Depth > 0)
         {
             return new SchemaOutcome(new SchemaRefusal(null, "CREATE TABLE with FOREIGN KEY inside BeginTrans is not recorded (evidence/r-q34-ddl-sweep/fk-* run outside BeginTrans)"), default, _pageCount);
         }
@@ -3495,7 +3654,7 @@ public sealed partial class SchemaWriter
                 || f.Type is NewFieldType.BigInt or NewFieldType.DateTime2);
         if (request.Route == SchemaRoute.Sql
             && !request.IsMakeTable
-            && preparedFk is null
+            && preparedFks.Count == 0
             && !hasExtendedType
             && workspace.TryPeekDeferredCatalogCommit(_cache, out DeferredCatalogCommit? sqlPriorDeferred)
             && ((!exclusiveSession
@@ -3531,7 +3690,7 @@ public sealed partial class SchemaWriter
                 if (exclusiveSession
                     || request.Fields.Count != 1
                     || request.AllIndexes.Count > 0
-                    || request.ForeignKey is not null
+                    || request.HasForeignKeys
                     || hasExtendedType
                     || daoSteps.Count != 1
                     || qdFirstBlob.Length > LongValuePlan.InlinePayloadMax)
@@ -3567,7 +3726,7 @@ public sealed partial class SchemaWriter
                     && !request.Fields.Any(f => f.Expression is not null)
                     && (request.AllIndexes.Count == 0
                         || (!IsJet4Mdb(PinCopy(0) ?? []) && request.AllIndexes.Count is 1 or 2 && !daoUpdatesObjectsCountsLive))
-                    && request.ForeignKey is null
+                    && !request.HasForeignKeys
                     && !request.Fields.Any(static f => f.Type == NewFieldType.DateTime2)
                     && (!request.Fields.Any(static f => f.Type == NewFieldType.BigInt)
                         || (priorDeferred.Kind == DeferredCatalogCommitKind.TableDefAppend
@@ -3642,7 +3801,7 @@ public sealed partial class SchemaWriter
                     byte[] firstBlob = PropertyBlob.Encode([new PropertyMap(PropertySectionKind.ColumnValues, request.Fields[0].Name, [DaoFieldRequired])]);
                     if (request.Fields.Count != 1
                         || request.AllIndexes.Count > 0
-                        || request.ForeignKey is not null
+                        || request.HasForeignKeys
                         || firstBlob.Length > LongValuePlan.InlinePayloadMax)
                     {
                         return new SchemaOutcome(
@@ -3741,18 +3900,18 @@ public sealed partial class SchemaWriter
             && !exclusiveSession
             && !isJet4MdbCreate
             && request.AllIndexes.Count == 0
-            && preparedFk is null
+            && preparedFks.Count == 0
             && !request.Fields.Any(static f => f.Expression is not null)
             && request.Fields.Any(static f => f.Type == NewFieldType.BigInt)
             && !request.Fields.Any(static f => f.Type == NewFieldType.DateTime2);
         bool allowedWithReserved =
             (request.Route is SchemaRoute.Sql or SchemaRoute.Ado && !request.IsMakeTable)
-            || (hasDefault && preparedFk is null && !hasExtendedType)
-            || (request.IsMakeTable && preparedFk is null && !request.Fields.Any(f => f.Required))
+            || (hasDefault && preparedFks.Count == 0 && !hasExtendedType)
+            || (request.IsMakeTable && preparedFks.Count == 0 && !request.Fields.Any(f => f.Required))
             || allowSharedDaoBigIntWithReserved
             || (request.Route == SchemaRoute.Dao
                 && !hasExtendedType
-                && preparedFk is null
+                && preparedFks.Count == 0
                 && (request.AllIndexes.Count == 0
                     || (deferDaoDraftIndexes
                         && (absorbedDeferred is { Kind: DeferredCatalogCommitKind.TableDefAppend or DeferredCatalogCommitKind.DraftTableDefIndexes } || flushedPriorDeferred))))
@@ -3760,7 +3919,7 @@ public sealed partial class SchemaWriter
         if (sessionReserved.Count > 0 && !allowedWithReserved)
         {
             return new SchemaOutcome(
-                new SchemaRefusal(null, $"CREATE TABLE {request.Name} (route={request.Route}, fk={preparedFk is not null}, ext={hasExtendedType}, required={request.Fields.Any(f => f.Required)}, default={hasDefault}) while a session page-1 extent reservation is pending is not recorded"),
+                new SchemaRefusal(null, $"CREATE TABLE {request.Name} (route={request.Route}, fk={preparedFks.Count > 0}, ext={hasExtendedType}, required={request.Fields.Any(f => f.Required)}, default={hasDefault}) while a session page-1 extent reservation is pending is not recorded"),
                 default,
                 effectivePageCount,
                 PublishedAny: flushedPriorDeferred);
@@ -3779,7 +3938,7 @@ public sealed partial class SchemaWriter
             && workspace.Depth == 0
             && request.Route == SchemaRoute.Sql
             && !request.IsMakeTable
-            && preparedFk is null
+            && preparedFks.Count == 0
             && request.CheckConstraint is null
             && !hasExtendedType
             && !request.Fields.Any(f => f.Required);
@@ -3794,7 +3953,7 @@ public sealed partial class SchemaWriter
             && sessionReserved.Count == 0
             && (((request.Route is SchemaRoute.Sql or SchemaRoute.Ado)
                     && (hasDefault
-                        || preparedFk is not null
+                        || preparedFks.Count > 0
                         || request.CheckConstraint is not null
                         || (!exclusiveSession
                             && (request.AllIndexes.Count == 0
@@ -3814,18 +3973,25 @@ public sealed partial class SchemaWriter
         uint tdefPage = 0;
         RowId objectRow = default;
         bool allowSqlSinglePkSharedLval = request.Route == SchemaRoute.Sql
-            && request.ForeignKey is null
+            && !request.HasForeignKeys
             && !hasDefault
             && request.CheckConstraint is null
             && (request.AllIndexes.Count == 0 || (request.AllIndexes.Count == 1 && request.AllIndexes[0].PrimaryKey && request.AllIndexes[0].Fields.Count == 1));
         bool allowAdoPkUniqueNotNullSharedLval = workspace.Depth == 0 && IsRecordedAdoPkUniqueNotNullShape(request, exclusiveSession);
+        bool allowFkNotNullSharedLval = workspace.Depth == 0
+            && !exclusiveSession
+            && preparedFks.Count == 1
+            && request.Route is SchemaRoute.Sql or SchemaRoute.Ado
+            && !hasDefault
+            && request.CheckConstraint is null
+            && request.Fields.Any(static f => f.Required);
         bool allowSql3010NonContiguousReserved = !isAdox
             && !exclusiveSession
             && !isJet4MdbCreate
             && workspace.Depth == 0
             && request.Route == SchemaRoute.Sql
             && !request.IsMakeTable
-            && preparedFk is null
+            && preparedFks.Count == 0
             && request.CheckConstraint is null
             && !hasExtendedType
             && !request.Fields.Any(f => f.Required)
@@ -3841,7 +4007,7 @@ public sealed partial class SchemaWriter
         AcceptOutcome accepted = workspace.AcceptSchemaChange(
             _cache,
             ObjectSemantics,
-            p => CompileCreateTable(p, compileRequest, preparedFk, dateCreateBits, dateUpdateBits, initialLvProp: null, firstDaoStep: request.Route == SchemaRoute.Dao && daoSteps.Count > 0 ? daoSteps[0] : null, out tdefPage, out _, out objectRow, out _, out extent, absorbedDeferred, sessionReserved, useSessionExtentReservation, deferCatalogCounts: deferCatalogCounts, allowNonContiguousReserved: allowSql3010NonContiguousReserved || allowAdoTxnDdlNonContiguousReserved || (!isAdox && workspace.AllowNonContiguousReserved(_cache) && (allowSharedRollbackExtent || (!request.IsMakeTable && !exclusiveSession && (workspace.Depth == 0 ? request.Route is SchemaRoute.Sql or SchemaRoute.Ado : (request.Route is SchemaRoute.Sql or SchemaRoute.Dao || (!isJet4MdbCreate && request.Route == SchemaRoute.Ado)))))), allowSharedLvalPage: request.Route == SchemaRoute.Dao || exclusiveSession || isAdox || allowSqlSinglePkSharedLval || allowAdoPkUniqueNotNullSharedLval, deferAcesCounts: deferAcesCounts, reusableExtentSession: !isAdox && workspace.Depth == 0 && !exclusiveSession && workspace.HasReusableExtentSession(_cache), allowPastExtentGap: !exclusiveSession, basePageCount: effectivePageCount),
+            p => CompileCreateTable(p, compileRequest, preparedFks, dateCreateBits, dateUpdateBits, initialLvProp: null, firstDaoStep: request.Route == SchemaRoute.Dao && daoSteps.Count > 0 ? daoSteps[0] : null, out tdefPage, out _, out objectRow, out _, out extent, absorbedDeferred, sessionReserved, useSessionExtentReservation, deferCatalogCounts: deferCatalogCounts, allowNonContiguousReserved: allowSql3010NonContiguousReserved || allowAdoTxnDdlNonContiguousReserved || (!isAdox && workspace.AllowNonContiguousReserved(_cache) && (allowSharedRollbackExtent || (!request.IsMakeTable && !exclusiveSession && (workspace.Depth == 0 ? request.Route is SchemaRoute.Sql or SchemaRoute.Ado : (request.Route is SchemaRoute.Sql or SchemaRoute.Dao || (!isJet4MdbCreate && request.Route == SchemaRoute.Ado)))))), allowSharedLvalPage: request.Route == SchemaRoute.Dao || exclusiveSession || isAdox || allowSqlSinglePkSharedLval || allowAdoPkUniqueNotNullSharedLval || allowFkNotNullSharedLval, deferAcesCounts: deferAcesCounts, reusableExtentSession: !isAdox && workspace.Depth == 0 && !exclusiveSession && workspace.HasReusableExtentSession(_cache), allowPastExtentGap: !exclusiveSession, basePageCount: effectivePageCount),
             allowPendingDeferredKind: absorbedDeferred?.Kind,
             baseExtentPages: effectivePageCount);
         if (!accepted.Accepted)
@@ -4080,7 +4246,7 @@ public sealed partial class SchemaWriter
         IReadOnlyList<uint> sessionReserved,
         SchemaRefusal refused)
     {
-        if (workspace.Depth > 0 || workspace.IsExclusiveSession(_cache) || request.AllIndexes.Count > 0 || request.ForeignKey is not null)
+        if (workspace.Depth > 0 || workspace.IsExclusiveSession(_cache) || request.AllIndexes.Count > 0 || request.HasForeignKeys)
         {
             return new SchemaOutcome(
                 new SchemaRefusal(null, $"DAO TableDefs.Append error {draftError.Error} rollback outside shared depth-0 non-indexed session is not recorded (r-q49-dt2-draftprops/draft-props-errors-*)"),
@@ -4268,7 +4434,7 @@ public sealed partial class SchemaWriter
                 p => CompileCreateTable(
                     p,
                     addedReq,
-                    preparedFk: null,
+                    preparedFks: [],
                     dateCreateBits,
                     dateUpdateBits,
                     initialLvProp: null,
@@ -4447,7 +4613,7 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"ADO CREATE TABLE {refused.Error} DEFAULT rollback inside BeginTrans is not recorded (evidence/r-q49-dt2-draftprops/ddl-default-eval-edge-ado-accdb, ddl-default-eval-edge-ado-mdb)"), default, _pageCount);
         }
-        if (request.AllIndexes.Count > 0 || request.ForeignKey is not null)
+        if (request.AllIndexes.Count > 0 || request.HasForeignKeys)
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"ADO CREATE TABLE {refused.Error} DEFAULT rollback on a table with indexes or FOREIGN KEY is not recorded (evidence/r-q49-dt2-draftprops/ddl-default-eval-edge-ado-accdb, ddl-default-eval-edge-ado-mdb records plain unindexed TE_BadType/TE_BadCol)"), default, _pageCount);
         }
@@ -4560,7 +4726,7 @@ public sealed partial class SchemaWriter
         AcceptOutcome createStep = workspace.AcceptSchemaChange(
             _cache,
             ObjectSemantics,
-            p => CompileCreateTable(p, firstOnly, preparedFk: null, dateCreateBits, dateUpdateBits, firstLvProp, firstDaoStep: null, out tdefPage, out mapPage, out objectRow, out aceRows, out extent));
+            p => CompileCreateTable(p, firstOnly, preparedFks: [], dateCreateBits, dateUpdateBits, firstLvProp, firstDaoStep: null, out tdefPage, out mapPage, out objectRow, out aceRows, out extent));
         if (!Published(createStep))
         {
             return new SchemaOutcome(null, createStep, _pageCount);
@@ -4622,7 +4788,7 @@ public sealed partial class SchemaWriter
             p => CompileCreateTable(
                 p,
                 firstOnly,
-                preparedFk: null,
+                preparedFks: [],
                 dateCreateBits,
                 dateUpdateBits,
                 firstLvProp,
@@ -4699,7 +4865,7 @@ public sealed partial class SchemaWriter
         byte[]? prefixLvProp = null;
         if (badIdx == 0)
         {
-            if (!workspace.IsExclusiveSession(_cache) || request.AllIndexes.Count > 0 || request.ForeignKey is not null)
+            if (!workspace.IsExclusiveSession(_cache) || request.AllIndexes.Count > 0 || request.HasForeignKeys)
             {
                 return new SchemaOutcome(new SchemaRefusal(null, "DAO TableDefs.Append failing 3859 on field 0 in a shared/indexed/FK session has no kept-page rollback record"), default, _pageCount);
             }
@@ -4758,7 +4924,7 @@ public sealed partial class SchemaWriter
                 p => CompileCreateTable(
                     p,
                     zeroField,
-                    preparedFk: null,
+                    preparedFks: [],
                     dateCreateBits,
                     dateUpdateBits,
                     initialLvProp: null,
@@ -4836,7 +5002,7 @@ public sealed partial class SchemaWriter
             p => CompileCreateTable(
                 p,
                 prefixRequest!,
-                preparedFk: null,
+                preparedFks: [],
                 dateCreateBits,
                 dateUpdateBits,
                 prefixLvProp,
@@ -5967,9 +6133,13 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(null, new AcceptOutcome(false, null, MutationOpen.Publication, "DeleteRelation while deferred RenameIndex/SetTableAttributes/SetFieldOrdinalPosition Close edits are pending is not recorded"), _pageCount);
         }
-        if (request.Route is not (SchemaRoute.Dao or SchemaRoute.Sql))
+        if (request.Route is not (SchemaRoute.Dao or SchemaRoute.Sql or SchemaRoute.Ado))
         {
-            return new SchemaOutcome(new SchemaRefusal(null, $"DeleteRelation on {request.Route} route is not recorded (only DAO Relations.Delete and SQL ALTER TABLE DROP CONSTRAINT FK are recorded)"), default, _pageCount);
+            return new SchemaOutcome(new SchemaRefusal(null, $"DeleteRelation on {request.Route} route is not recorded (only DAO Relations.Delete and SQL/ADO ALTER TABLE DROP CONSTRAINT FK are recorded)"), default, _pageCount);
+        }
+        if (request.Route == SchemaRoute.Ado && (workspace.Depth > 0 || workspace.IsExclusiveSession(_cache)))
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, "ADO ALTER TABLE DROP CONSTRAINT (foreign key) inside BeginTrans or an exclusive session is not recorded (evidence/r-q107-ready-gate/ddl-alter-column-and-constraint-edges-accdb-mdb)"), default, _pageCount);
         }
         if (RelationshipCatalog.Read(_cache, _d, _catalog, _pageCount, out string? relReadFailure, _overlay) is not { } existingRelationships)
         {
@@ -6053,6 +6223,10 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"DAO Relations.Delete of {targetRel.Columns.Count}-column{(isDontEnforce ? " DontEnforce" : "")} relation '{targetRel.Name}' on {(isJet4Mdb ? "Jet 4 MDB" : "ACCDB")} is not recorded (evidence/r-q47-bigint-expr-edges/reldel-* records 1-col ACCDB/MDB; evidence/r-cat-1b/rel-delete-relation records 2-col enforced ACCDB; evidence/r-q104-ready-gate/ddl-unique-fk-and-alter-constraints-accdb-mdb records 2-col SQL DROP CONSTRAINT on Jet 4 MDB)"), default, _pageCount);
         }
+        if (request.Route == SchemaRoute.Ado && (targetRel.Columns.Count != 1 || isDontEnforce))
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"ADO ALTER TABLE DROP CONSTRAINT on {targetRel.Columns.Count}-column{(isDontEnforce ? " DontEnforce" : "")} relation '{targetRel.Name}' is not recorded (evidence/r-q107-ready-gate/ddl-alter-column-and-constraint-edges-accdb-mdb records 1-col enforced)"), default, _pageCount);
+        }
         if (workspace.Depth == 1 && (isDontEnforce || targetRel.Columns.Count != 1))
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"DAO Relations.Delete of {targetRel.Columns.Count}-column{(isDontEnforce ? " DontEnforce" : "")} relation '{targetRel.Name}' inside BeginTrans is not recorded (evidence/r-q53-conv-abspos-subq-loc/dao-ddl-begintrans-* records 1-col enforced only)"), default, _pageCount);
@@ -6080,6 +6254,10 @@ public sealed partial class SchemaWriter
             if (isSelfRef)
             {
                 return new SchemaOutcome(new SchemaRefusal(null, $"DAO Relations.Delete of self-referencing relation '{targetRel.Name}' is not recorded (evidence/r-q47-bigint-expr-edges/reldel-*)"), default, _pageCount);
+            }
+            if (request.Route == SchemaRoute.Ado && childTable.RowCount > 0)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"ADO ALTER TABLE DROP CONSTRAINT on populated child table '{childEntry.Name}' ({childTable.RowCount} rows) is not recorded (evidence/r-q107-ready-gate/ddl-alter-column-and-constraint-edges-accdb-mdb records empty TDrop_Ado)"), default, _pageCount);
             }
             // evidence/r-q58-ready-gate/dao-delete-rel-and-tdef-in-txn-accdb records ACCDB DAO Relations.Delete on a populated child table (Child, 4 rows) outside BeginTrans.
             // evidence/r-q53-conv-abspos-subq-loc/dao-ddl-begintrans-mdb records depth-1 BeginTrans Jet 4 MDB DAO Relations.Delete on a populated child table.
@@ -6555,12 +6733,14 @@ public sealed partial class SchemaWriter
         {
             // evidence/r-q64-ready-gate/ddl-fieldnamepair-and-indexshape-remaining-accdb-mdb (7569501987.a1: empty ACCDB SQL),
             // evidence/r-fmt-1/create-accdb-renamed-dropped (707d415853.a1 call 18: exclusive populated ACCDB SQL),
-            // evidence/r-fmt-1/create-mdb-renamed-dropped (bcb57ae4a6.a1 call 18: exclusive populated Jet 4 MDB SQL).
-            bool allowedEmptyAccdbDouble = !isJet4Mdb && table.RowCount == 0;
-            bool allowedExclusivePopulatedDouble = workspace.IsExclusiveSession(_cache) && table.RowCount > 0;
-            if ((!allowedEmptyAccdbDouble && !allowedExclusivePopulatedDouble) || request.Route != SchemaRoute.Sql || f.Required || f.DefaultValue is not null)
+            // evidence/r-fmt-1/create-mdb-renamed-dropped (bcb57ae4a6.a1 call 18: exclusive populated Jet 4 MDB SQL),
+            // evidence/r-q107-ready-gate/ddl-alter-column-and-constraint-edges-accdb-mdb (12d4695c51.a1 calls 54, 282: empty ACCDB & Jet 4 MDB SQL DOUBLE NOT NULL).
+            bool allowedEmptyAccdbNullableDouble = !isJet4Mdb && table.RowCount == 0 && !f.Required;
+            bool allowedEmptySharedDoubleNotNull = !workspace.IsExclusiveSession(_cache) && table.RowCount == 0 && f.Required;
+            bool allowedExclusivePopulatedDouble = workspace.IsExclusiveSession(_cache) && table.RowCount > 0 && !f.Required;
+            if ((!allowedEmptyAccdbNullableDouble && !allowedEmptySharedDoubleNotNull && !allowedExclusivePopulatedDouble) || request.Route != SchemaRoute.Sql || f.DefaultValue is not null)
             {
-                return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ADD COLUMN DOUBLE on {(isJet4Mdb ? "Jet 4 MDB" : "ACCDB")} {request.Route} (excl={workspace.IsExclusiveSession(_cache)}, rows={table.RowCount}, required={f.Required}, default={f.DefaultValue is not null}) is not recorded (evidence/r-q64-ready-gate/ddl-fieldnamepair-and-indexshape-remaining-accdb-mdb, evidence/r-fmt-1/create-accdb-renamed-dropped, evidence/r-fmt-1/create-mdb-renamed-dropped)"), default, _pageCount);
+                return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ADD COLUMN DOUBLE on {(isJet4Mdb ? "Jet 4 MDB" : "ACCDB")} {request.Route} (excl={workspace.IsExclusiveSession(_cache)}, rows={table.RowCount}, required={f.Required}, default={f.DefaultValue is not null}) is not recorded (evidence/r-q64-ready-gate/ddl-fieldnamepair-and-indexshape-remaining-accdb-mdb, evidence/r-fmt-1/create-accdb-renamed-dropped, evidence/r-fmt-1/create-mdb-renamed-dropped, evidence/r-q107-ready-gate/ddl-alter-column-and-constraint-edges-accdb-mdb)"), default, _pageCount);
             }
         }
         else if (f.Type == NewFieldType.Short)
@@ -6608,12 +6788,13 @@ public sealed partial class SchemaWriter
         if (f.Required)
         {
             bool admittedRequired =
-                (f.Type == NewFieldType.Long && request.Route == SchemaRoute.Sql && f.DefaultValue is null && (!isJet4Mdb || table.RowCount == 0))
+                (f.Type == NewFieldType.Long && request.Route == SchemaRoute.Sql && f.DefaultValue is null && (!isJet4Mdb || table.RowCount == 0 || !workspace.IsExclusiveSession(_cache)))
+                || (f.Type == NewFieldType.Double && request.Route == SchemaRoute.Sql && f.DefaultValue is null && table.RowCount == 0 && !workspace.IsExclusiveSession(_cache))
                 || (f.Type == NewFieldType.Long && request.Route == SchemaRoute.Ado && f.DefaultValue is not null)
                 || (f.Type == NewFieldType.Text && f.DefaultValue is null && ((!isJet4Mdb && request.Route == SchemaRoute.Sql) || table.RowCount == 0));
             if (!admittedRequired)
             {
-                return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ADD COLUMN '{f.Name}' {f.Type} NOT NULL on {(isJet4Mdb ? "Jet 4 MDB" : "ACCDB")} {request.Route} (rows={table.RowCount}, default={f.DefaultValue is not null}) is not recorded (recorded: SQL Long NOT NULL, empty SQL/ADO Text NOT NULL, ADO Long NOT NULL DEFAULT)"), default, _pageCount);
+                return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ADD COLUMN '{f.Name}' {f.Type} NOT NULL on {(isJet4Mdb ? "Jet 4 MDB" : "ACCDB")} {request.Route} (rows={table.RowCount}, default={f.DefaultValue is not null}) is not recorded (recorded: SQL Long NOT NULL, empty SQL Double NOT NULL, empty SQL/ADO Text NOT NULL, ADO Long NOT NULL DEFAULT)"), default, _pageCount);
             }
         }
         if (f.DefaultValue is not null)
@@ -7204,7 +7385,17 @@ public sealed partial class SchemaWriter
                     return new SchemaOutcome(new SchemaRefusal(null, $"table '{entry.Name}' MSysObjects.LvProp already holds a ColumnValues section for '{f.Name}'"), default, _pageCount);
                 }
                 propSteps = BuildSqlAdoPropertySteps([f], baseNames, baseMaps);
-                if (propSteps.Count > 1 && !(oldPlan is { Form: LongValueForm.SingleRow } || (oldPlan is null && table.RowCount == 0)))
+                // evidence/r-q107-ready-gate/ddl-alter-column-and-constraint-edges-accdb-mdb (12d4695c51.a1 calls 68, 296 TAddPop_Ado):
+                // shared ADO ALTER TABLE ADD COLUMN LONG DEFAULT <val> NOT NULL on a populated table with null LvProp writes
+                // Required + DefaultValue into MSysObjects.LvProp and leaves existing rows NULL without backfilling.
+                bool admittedPopulatedAdoLongDefNotNull = oldPlan is null
+                    && !workspace.IsExclusiveSession(_cache)
+                    && request.Route == SchemaRoute.Ado
+                    && f.Type == NewFieldType.Long
+                    && f.Required
+                    && f.DefaultValue is not null
+                    && f.DefaultBeforeNotNull;
+                if (propSteps.Count > 1 && !(oldPlan is { Form: LongValueForm.SingleRow } || (oldPlan is null && table.RowCount == 0) || admittedPopulatedAdoLongDefNotNull))
                 {
                     return new SchemaOutcome(
                         new SchemaRefusal(null, $"ALTER TABLE ADD COLUMN '{f.Name}' combining NOT NULL and DEFAULT on '{entry.Name}' when MSysObjects.LvProp is not already SingleRow LVAL (or empty table null LvProp) is not recorded (evidence/r-q49-dt2-draftprops/ddl-default-alter-ado-accdb, ddl-default-alter-ado-mdb, r-q65-ready-gate/schemawriter-mdb-props-and-validation-accdb-mdb)"),
@@ -7632,13 +7823,59 @@ public sealed partial class SchemaWriter
 
         if (request.Kind == AlterColumnKind.ClearRequiredNoOp)
         {
-            if (request.Route != SchemaRoute.Sql
-                || (isJet4Mdb && (workspace.IsExclusiveSession(_cache) || table.RowCount == 0))
-                || (table.RowCount > 0 && workspace.IsExclusiveSession(_cache))
-                || ColumnIsIndexed(table, col)
-                || col.TypeCode != NativeTypes.Long)
+            // evidence/r-q107-ready-gate/ddl-alter-column-and-constraint-edges-accdb-mdb (12d4695c51.a1 calls 106, 322 TTxt_Emp
+            // and calls 176, 366 TNum_Idx): empty nullable SQL same-size Text -> Text and nullable ADO same-type Double -> Double
+            // on a plain single-column non-unique ascending index are 0-byte no-ops on both ACCDB and Jet 4 MDB.
+            bool admittedNoOpText = !workspace.IsExclusiveSession(_cache)
+                && request.Route == SchemaRoute.Sql
+                && !request.RequireExistingNotNull
+                && !request.ExplicitNull
+                && table.RowCount == 0
+                && !ColumnIsIndexed(table, col)
+                && col.TypeCode == NativeTypes.Text
+                && !col.IsFixed;
+            bool admittedNoOpAdoDouble = false;
+            if (!workspace.IsExclusiveSession(_cache)
+                && request.Route == SchemaRoute.Ado
+                && !request.RequireExistingNotNull
+                && !request.ExplicitNull
+                && col.TypeCode == NativeTypes.Double)
             {
-                return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN '{col.Name}' NULL on {(isJet4Mdb ? "Jet 4 MDB" : "ACCDB")} {request.Route} (rows={table.RowCount}, excl={workspace.IsExclusiveSession(_cache)}, type=0x{col.TypeCode:X2}) is not recorded (evidence/r-q44-ddl-alter-types/alt-notnull-toggle-accdb-dao, evidence/r-q90-ready-gate/ddl-alter-long-null-and-surrogate-tilde-accdb, evidence/r-q100-ready-gate/ddl-alter-and-multidrop-edges-accdb-mdb record ACCDB SQL Long and populated shared Jet 4 MDB SQL Long)"), default, _pageCount);
+                List<PhysicalIndex> doublePis = [.. table.PhysicalIndexes.Where(pi => pi.Columns.Any(ic => ic.PhysicalNumber == col.PhysicalNumber))];
+                if (doublePis.Count == 1)
+                {
+                    PhysicalIndex pi = doublePis[0];
+                    List<LogicalIndex> doubleLis = [.. table.LogicalIndexes.Where(li => li.PhysicalNumber == pi.Number)];
+                    admittedNoOpAdoDouble = doubleLis.Count == 1
+                        && doubleLis[0].IndexType == 0
+                        && pi.Flags == PlainIndexFlags
+                        && pi.Columns.Count == 1
+                        && pi.Columns[0].Ascending;
+                }
+            }
+            bool admittedNoOpLong = request.Route == SchemaRoute.Sql
+                && !(isJet4Mdb && (workspace.IsExclusiveSession(_cache) || table.RowCount == 0))
+                && !(table.RowCount > 0 && workspace.IsExclusiveSession(_cache))
+                && !ColumnIsIndexed(table, col)
+                && col.TypeCode == NativeTypes.Long;
+            if (!admittedNoOpLong && !admittedNoOpText && !admittedNoOpAdoDouble)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN '{col.Name}' NULL/no-op on {(isJet4Mdb ? "Jet 4 MDB" : "ACCDB")} {request.Route} (rows={table.RowCount}, excl={workspace.IsExclusiveSession(_cache)}, type=0x{col.TypeCode:X2}) is not recorded (evidence/r-q44-ddl-alter-types/alt-notnull-toggle-accdb-dao, evidence/r-q90-ready-gate/ddl-alter-long-null-and-surrogate-tilde-accdb, evidence/r-q100-ready-gate/ddl-alter-and-multidrop-edges-accdb-mdb, evidence/r-q107-ready-gate/ddl-alter-column-and-constraint-edges-accdb-mdb)"), default, _pageCount);
+            }
+            if (admittedNoOpText || admittedNoOpAdoDouble)
+            {
+                if (!TryReadTableLvProp(entry, out _, out _, out List<PropertyMap> noOpMaps, out SchemaRefusal? noOpLvRefusal, allowOverflowRow: true))
+                {
+                    return new SchemaOutcome(noOpLvRefusal, default, _pageCount);
+                }
+                bool isAlreadyRequired = noOpMaps.Any(m =>
+                    m.Kind == PropertySectionKind.ColumnValues
+                    && string.Equals(m.MapName, col.Name, StringComparison.OrdinalIgnoreCase)
+                    && m.Properties.Any(p => string.Equals(p.Name, "Required", StringComparison.Ordinal) && p.Payload.Length > 0 && p.Payload[0] != 0));
+                if (isAlreadyRequired)
+                {
+                    return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN '{col.Name}' no-op on Required=True column is not recorded (evidence/r-q107-ready-gate/ddl-alter-column-and-constraint-edges-accdb-mdb records nullable columns only)"), default, _pageCount);
+                }
             }
             if (request.RequireExistingNotNull)
             {
@@ -7780,19 +8017,62 @@ public sealed partial class SchemaWriter
         }
 
         // AlterColumnKind.ModifyTypeOrSize
-        if (ColumnIsIndexed(table, col))
-        {
-            return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN on indexed column '{col.Name}' is not recorded"), default, _pageCount);
-        }
-        if ((col.ExtendedFlags & 0x01) != 0)
-        {
-            return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN on compressed Text column '{col.Name}' is not recorded"), default, _pageCount);
-        }
         if (request.TargetType is not { } targetType)
         {
             return new SchemaOutcome(new SchemaRefusal(null, "ALTER TABLE ALTER COLUMN ModifyTypeOrSize requires a TargetType"), default, _pageCount);
         }
         bool isExclusive = workspace.IsExclusiveSession(_cache);
+        int indexedPhysIdx = -1;
+        bool isColIndexed = ColumnIsIndexed(table, col);
+        if (isColIndexed)
+        {
+            // evidence/r-q107-ready-gate/ddl-alter-column-and-constraint-edges-accdb-mdb (12d4695c51.a1 calls 153-155, 348-350
+            // TNum_IdxEmp, TNum_Idx, TNum_Pk on ACCDB & Jet 4 MDB):
+            // shared SQL ALTER COLUMN LONG -> DOUBLE admits a single-column ascending non-FK index (empty or populated) or
+            // empty single-column PK, replacing its map slot and rebuilding its single-page leaf with Double keys.
+            bool canTryIndexedLongToDouble = !isExclusive
+                && request.Route == SchemaRoute.Sql
+                && request.DefaultValue is null
+                && !request.SetRequired
+                && col.TypeCode == NativeTypes.Long
+                && targetType == NewFieldType.Double;
+            if (!canTryIndexedLongToDouble)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN on indexed column '{col.Name}' is not recorded"), default, _pageCount);
+            }
+            for (int pi = 0; pi < table.PhysicalIndexes.Count; pi++)
+            {
+                if (table.PhysicalIndexes[pi].Columns.Any(ic => ic.PhysicalNumber == col.PhysicalNumber))
+                {
+                    if (indexedPhysIdx >= 0)
+                    {
+                        return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN on column '{col.Name}' participating in multiple physical indexes is not recorded"), default, _pageCount);
+                    }
+                    indexedPhysIdx = pi;
+                }
+            }
+            PhysicalIndex targetPi = table.PhysicalIndexes[indexedPhysIdx];
+            List<LogicalIndex> logicalsOnPi = [.. table.LogicalIndexes.Where(li => li.PhysicalNumber == targetPi.Number)];
+            bool isRecordedPlainAscIndex = logicalsOnPi.Count == 1
+                && logicalsOnPi[0].IndexType == 0
+                && targetPi.Flags == PlainIndexFlags
+                && targetPi.Columns.Count == 1
+                && targetPi.Columns[0].Ascending;
+            bool isRecordedEmptyPkIndex = table.RowCount == 0
+                && logicalsOnPi.Count == 1
+                && logicalsOnPi[0].IndexType == _d.IndexDescriptor.PrimaryKeyType
+                && targetPi.Flags == PrimaryKeyIndexFlags
+                && targetPi.Columns.Count == 1
+                && targetPi.Columns[0].Ascending;
+            if (!isRecordedPlainAscIndex && !isRecordedEmptyPkIndex)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN LONG -> DOUBLE on indexed column '{col.Name}' (logicals={logicalsOnPi.Count}, flags=0x{targetPi.Flags:X2}, cols={targetPi.Columns.Count}, rows={table.RowCount}) is not recorded (evidence/r-q107-ready-gate/ddl-alter-column-and-constraint-edges-accdb-mdb records single-column plain ascending index 0x80 and empty PK 0x89)"), default, _pageCount);
+            }
+        }
+        if ((col.ExtendedFlags & 0x01) != 0)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN on compressed Text column '{col.Name}' is not recorded"), default, _pageCount);
+        }
         bool isSharedSqlNumericSuccess = !isExclusive
             && request.Route == SchemaRoute.Sql
             && request.DefaultValue is null
@@ -7813,8 +8093,35 @@ public sealed partial class SchemaWriter
             && col.TypeCode == NativeTypes.Long
             && (targetType == NewFieldType.Byte || (isJet4Mdb && targetType == NewFieldType.Short));
         bool isSharedSqlNumericChain = isSharedSqlNumericSuccess || isSharedSqlNumericOverflowOnly;
+        // evidence/r-q107-ready-gate/ddl-alter-column-and-constraint-edges-accdb-mdb (12d4695c51.a1 calls 119-122, 335-338
+        // TTxt_Ado, TTxt_WithNull; calls 175, 365 TNum_AdoPop):
+        // shared ADO admits Text widen+NOT NULL, Text narrow (failing ACE 3163 when any row exceeds TargetSize), and Long -> Double.
+        bool isAdoTextNarrowing3163Check = !isExclusive
+            && request.Route == SchemaRoute.Ado
+            && request.DefaultValue is null
+            && col.TypeCode == NativeTypes.Text
+            && !col.IsFixed
+            && targetType == NewFieldType.Text
+            && request.TargetSize * 2 < col.Length;
+        bool isAdoTextWidenNotNull = !isExclusive
+            && request.Route == SchemaRoute.Ado
+            && request.DefaultValue is null
+            && request.SetRequired
+            && col.TypeCode == NativeTypes.Text
+            && !col.IsFixed
+            && targetType == NewFieldType.Text
+            && request.TargetSize * 2 > col.Length;
+        bool isSharedAdoLongToDouble = !isExclusive
+            && request.Route == SchemaRoute.Ado
+            && request.DefaultValue is null
+            && !request.SetRequired
+            && col.TypeCode == NativeTypes.Long
+            && targetType == NewFieldType.Double;
         bool admittedTransition =
             isSharedSqlNumericChain
+            || isSharedAdoLongToDouble
+            || isAdoTextWidenNotNull
+            || isAdoTextNarrowing3163Check
             || (col.TypeCode == NativeTypes.Long && targetType == NewFieldType.Double && !isJet4Mdb && request.Route == SchemaRoute.Sql && request.DefaultValue is null && !request.SetRequired)
             || (col.TypeCode == NativeTypes.Long && targetType == NewFieldType.DateTime && !isJet4Mdb && !isExclusive && request.Route == SchemaRoute.Sql && request.DefaultValue is null && !request.SetRequired)
             || (col.TypeCode == NativeTypes.Boolean && targetType == NewFieldType.DateTime && !isJet4Mdb && !isExclusive && request.Route == SchemaRoute.Sql && request.DefaultValue is null && !request.SetRequired)
@@ -7829,7 +8136,7 @@ public sealed partial class SchemaWriter
                 && ((!isJet4Mdb && (request.Route == SchemaRoute.Sql || (request.Route == SchemaRoute.Ado && table.RowCount == 0))) || (isJet4Mdb && request.Route == SchemaRoute.Sql)))
             || (col.TypeCode == NativeTypes.Text && targetType == NewFieldType.Text && request.DefaultValue is null
                 && request.Route == SchemaRoute.Sql
-                && (request.SetRequired ? (!isJet4Mdb && !col.IsFixed && !isExclusive && request.TargetSize * 2 > col.Length) : (!isJet4Mdb || (!isExclusive && !col.IsFixed)) && request.TargetSize * 2 != col.Length))
+                && (request.SetRequired ? (!col.IsFixed && !isExclusive && request.TargetSize * 2 != col.Length) : (!isJet4Mdb || (!isExclusive && !col.IsFixed)) && request.TargetSize * 2 != col.Length))
             || (col.TypeCode == NativeTypes.Text && targetType == NewFieldType.Text && request.DefaultValue is not null && !request.SetRequired
                 && request.Route == SchemaRoute.Ado && request.TargetSize * 2 > col.Length);
         if (!admittedTransition)
@@ -7844,24 +8151,35 @@ public sealed partial class SchemaWriter
         List<string>? modNames = null;
         PropertyMap[]? modMaps = null;
         bool modSetDateUpdateBeforeSpill = false;
-        if (!TryReadTableLvProp(entry, out LongValuePlan? modOldPlan, out List<string> existingModNames, out List<PropertyMap> existingModMaps, out SchemaRefusal? modLvRefusal))
+        if (!TryReadTableLvProp(entry, out LongValuePlan? modOldPlan, out List<string> existingModNames, out List<PropertyMap> existingModMaps, out SchemaRefusal? modLvRefusal, allowOverflowRow: true))
         {
             return new SchemaOutcome(modLvRefusal, default, _pageCount);
         }
         if (request.SetRequired)
         {
-            if (modOldPlan is not null)
+            if (modOldPlan is { Form: LongValueForm.Chain } || existingModMaps.Any(m => m.Kind != PropertySectionKind.ColumnValues))
             {
-                return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN '{col.Name}' widening with NOT NULL when MSysObjects.LvProp already exists is not recorded (evidence/r-q85-ready-gate/alter-column-chained-on-populated-table-accdb records null LvProp -> inline Required)"), default, _pageCount);
+                return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN '{col.Name}' with NOT NULL when MSysObjects.LvProp holds chained or non-ColumnValues sections is not recorded"), default, _pageCount);
             }
-            UpsertColumnProperty(existingModNames, existingModMaps, col.Name, SqlFieldRequired);
-            int reqBlobLen = PropertyBlob.Encode(existingModNames, existingModMaps).Length;
-            if (reqBlobLen > LongValuePlan.InlinePayloadMax)
+            bool alreadyRequired = existingModMaps.Any(m =>
+                m.Kind == PropertySectionKind.ColumnValues
+                && string.Equals(m.MapName, col.Name, StringComparison.OrdinalIgnoreCase)
+                && m.Properties.Any(p => string.Equals(p.Name, "Required", StringComparison.Ordinal) && p.Payload.Length > 0 && p.Payload[0] != 0));
+            if (!alreadyRequired)
             {
-                return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN '{col.Name}' widening with NOT NULL whose MSysObjects.LvProp blob ({reqBlobLen} bytes) exceeds inline limit ({LongValuePlan.InlinePayloadMax} bytes) is not recorded"), default, _pageCount);
+                if (modOldPlan is not null)
+                {
+                    return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN '{col.Name}' with NOT NULL when MSysObjects.LvProp already exists for another column is not recorded"), default, _pageCount);
+                }
+                UpsertColumnProperty(existingModNames, existingModMaps, col.Name, SqlFieldRequired);
+                int reqBlobLen = PropertyBlob.Encode(existingModNames, existingModMaps).Length;
+                if (reqBlobLen > LongValuePlan.InlinePayloadMax)
+                {
+                    return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN '{col.Name}' with NOT NULL whose MSysObjects.LvProp blob ({reqBlobLen} bytes) exceeds inline limit ({LongValuePlan.InlinePayloadMax} bytes) is not recorded"), default, _pageCount);
+                }
+                modNames = existingModNames;
+                modMaps = [.. existingModMaps];
             }
-            modNames = existingModNames;
-            modMaps = [.. existingModMaps];
         }
         else if (request.DefaultValue is not null)
         {
@@ -7892,16 +8210,23 @@ public sealed partial class SchemaWriter
                 m.Kind == PropertySectionKind.ColumnValues
                 && m.Properties.All(p => string.Equals(p.Name, "Required", StringComparison.Ordinal)));
             bool preserveExistingTableLvProp =
-                request.Route == SchemaRoute.Sql
+                (request.Route == SchemaRoute.Ado
+                    && col.TypeCode == NativeTypes.Text
+                    && !col.IsFixed
+                    && targetType == NewFieldType.Text
+                    && request.TargetSize is int adoNarrowSize
+                    && adoNarrowSize * 2 < col.Length)
+                || (request.Route == SchemaRoute.Sql
                 && ((col.TypeCode == NativeTypes.Long && targetType == NewFieldType.Text)
                     || (col.TypeCode == NativeTypes.Double && targetType == NewFieldType.Text)
                     || (!isJet4Mdb && col.TypeCode == NativeTypes.Integer && targetType == NewFieldType.Long)
-                    || (!isJet4Mdb && col.TypeCode == NativeTypes.Text && targetType is NewFieldType.Long or NewFieldType.Text)
+                    || (!isJet4Mdb && col.TypeCode == NativeTypes.Text && targetType == NewFieldType.Long)
+                    || (col.TypeCode == NativeTypes.Text && !col.IsFixed && targetType == NewFieldType.Text)
                     || (requiredOnlyColumnValuesLvProp && !isJet4Mdb && !isExclusive && col.TypeCode == NativeTypes.Text && !col.IsFixed && targetType == NewFieldType.Memo)
                     || (requiredOnlyColumnValuesLvProp && !isJet4Mdb && !isExclusive && col.TypeCode == NativeTypes.Memo && targetType == NewFieldType.Double)
                     || (requiredOnlyColumnValuesLvProp && !isJet4Mdb && !isExclusive && col.TypeCode == NativeTypes.Double && targetType == NewFieldType.YesNo)
                     || (requiredOnlyColumnValuesLvProp && !isJet4Mdb && !isExclusive && col.TypeCode == NativeTypes.Boolean && targetType == NewFieldType.DateTime)
-                    || (requiredOnlyColumnValuesLvProp && !isJet4Mdb && !isExclusive && col.TypeCode == NativeTypes.Long && targetType == NewFieldType.DateTime));
+                    || (requiredOnlyColumnValuesLvProp && !isJet4Mdb && !isExclusive && col.TypeCode == NativeTypes.Long && targetType == NewFieldType.DateTime)));
             if (!preserveExistingTableLvProp)
             {
                 return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN '{col.Name}' type/size change without DEFAULT on '{entry.Name}' with existing MSysObjects.LvProp is not recorded"), default, _pageCount);
@@ -8186,6 +8511,43 @@ public sealed partial class SchemaWriter
         }
         byte[] newTdefBytes = EncodeTableDefPreservingTail(newSpec, storedTdef);
 
+        // Validate single-page index map replacement if altering an indexed Long -> Double column
+        // (evidence/r-q107-ready-gate/ddl-alter-column-and-constraint-edges-accdb-mdb TNum_IdxEmp, TNum_Idx, TNum_Pk).
+        RowLocator oldIdxMapLoc = default;
+        uint oldIdxRootPage = 0;
+        byte newIdxMapSlot = 0;
+        byte[]? rebuiltIdxLeafBytes = null;
+        uint rebuiltIdxEntryCount = 0;
+        uint rebuiltIdxUniqueCount = 0;
+        if (indexedPhysIdx >= 0)
+        {
+            PhysicalIndexSpec targetPiSpec = spec.PhysicalIndexes[indexedPhysIdx];
+            oldIdxMapLoc = targetPiSpec.OwnedMap;
+            oldIdxRootPage = targetPiSpec.RootPage;
+            if (oldIdxMapLoc.Page != table.OwnedMap.Page || PinCopy(table.OwnedMap.Page) is not { } idxMapPage)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"{entry.Name}'s index map is not on table map page {table.OwnedMap.Page}"), default, _pageCount);
+            }
+            if (DataPages.CheckedSlot(idxMapPage, oldIdxMapLoc.Row, _d, out _) is not { Deleted: false }
+                || MapPages.InlinePages(idxMapPage, oldIdxMapLoc.Row, _d, out _) is not { Count: 1 } oldIdxOwnedPages
+                || oldIdxOwnedPages[0] != oldIdxRootPage)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN '{col.Name}' over multi-page or unreadable index map is not recorded"), default, _pageCount);
+            }
+            ulong mapRowCount = _d.DataPage.RowCount.Read(idxMapPage);
+            if (mapRowCount + 1 > MaxSinglePageMaps)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"{entry.Name}'s map page holds {mapRowCount} maps: appending replacement index map exceeds single-page capacity ({MaxSinglePageMaps})"), default, _pageCount);
+            }
+            byte[] mapDryRun = idxMapPage.ToArray();
+            if (!DataPages.TryAppendRow(mapDryRun, MapDeclaration.EncodeInline(0, [0], _d), _d, out newIdxMapSlot, out string? idxMapAppFail)
+                || newIdxMapSlot != (byte)mapRowCount)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"{entry.Name}'s map page {table.OwnedMap.Page} cannot append replacement index map: {idxMapAppFail ?? $"unexpected slot {newIdxMapSlot}"}"), default, _pageCount);
+            }
+            rebuiltIdxLeafBytes = EmptyLeaf(table.FirstPage);
+        }
+
         List<(uint Page, byte Slot, byte[] Body)> rowRewrites = [];
         if (table.RowCount > 0)
         {
@@ -8196,6 +8558,9 @@ public sealed partial class SchemaWriter
                 return new SchemaOutcome(new SchemaRefusal(null, $"altered TableDef for '{entry.Name}' could not be decoded: {newStreamFail}"), default, _pageCount);
             }
             ColumnDescriptor newColDesc = newTable.Columns[colIdx];
+            IndexColumn[]? rebuiltIdxSpecs = indexedPhysIdx >= 0 ? [new IndexColumn(newPhys, Ascending: true, AscendingColumnFlags)] : null;
+            ColumnDescriptor[]? rebuiltIdxCols = indexedPhysIdx >= 0 ? [newColDesc] : null;
+            HashSet<byte[]>? rebuiltSeenKeys = indexedPhysIdx >= 0 ? new HashSet<byte[]>(ByteArrayEqualityComparer.Instance) : null;
             IReadOnlyList<uint>? ownedPages = UsageMaps.Pages(Source, _d, table.OwnedMap, _pageCount, out TraversalFailure? ownedFail);
             if (ownedPages is null)
             {
@@ -8240,7 +8605,17 @@ public sealed partial class SchemaWriter
                     {
                         return new SchemaOutcome(new SchemaRefusal(null, $"{entry.Name} row ({pageNum}, {slot}) column '{col.Name}': {oldVal.Failure}"), default, _pageCount);
                     }
-                    if (request.SetRequired && oldVal.Kind == NativeKind.Null)
+                    if (isAdoTextNarrowing3163Check
+                        && oldVal.Kind == NativeKind.Text
+                        && oldVal.Text is { Length: > 0 } adoTextVal
+                        && adoTextVal.Length > request.TargetSize)
+                    {
+                        // evidence/r-q107-ready-gate/ddl-alter-column-and-constraint-edges-accdb-mdb (12d4695c51.a1 calls 120, 121, 336, 337 TTxt_Ado):
+                        // ADO ALTER TABLE ALTER COLUMN narrowing TEXT below an existing row's length fails ACE 3163 with 0 bytes written.
+                        return new SchemaOutcome(new SchemaRefusal(3163, null, "The field is too small to accept the amount of data you attempted to add. Try inserting or pasting less data."), default, _pageCount, PublishedAny: false);
+                    }
+                    bool allowSetRequiredOverNullText = col.TypeCode == NativeTypes.Text && !col.IsFixed && targetType == NewFieldType.Text && !isExclusive;
+                    if (request.SetRequired && oldVal.Kind == NativeKind.Null && !allowSetRequiredOverNullText)
                     {
                         return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN '{col.Name}' widening with NOT NULL over an existing Null value at row ({pageNum}, {slot}) is not recorded (evidence/r-q85-ready-gate/alter-column-chained-on-populated-table-accdb records non-Null rows on Code TEXT(30) NOT NULL)"), default, _pageCount);
                     }
@@ -8272,6 +8647,24 @@ public sealed partial class SchemaWriter
                         }
                         return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN '{col.Name}' row ({pageNum}, {slot}): {convFail}"), default, _pageCount);
                     }
+                    if (indexedPhysIdx >= 0)
+                    {
+                        NativeValue newKeyVal = oldVal.Kind == NativeKind.Null
+                            ? NativeValue.Null
+                            : new NativeValue(NativeKind.Double) { Bits = BitConverter.DoubleToUInt64Bits((double)oldVal.Integer) };
+                        byte[]? encodedKey = IndexEntryInsert.EncodeKey(rebuiltIdxCols!, rebuiltIdxSpecs!, [newKeyVal], out string? keyFail);
+                        if (encodedKey is null)
+                        {
+                            return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN '{col.Name}' rebuilt index key: {keyFail}"), default, _pageCount);
+                        }
+                        rebuiltSeenKeys!.Add(encodedKey);
+                        byte[] entryBytes = IndexEntryInsert.EncodeEntry(encodedKey, new RowId(pageNum, (byte)slot));
+                        if (!IndexEntryInsert.TryApply(rebuiltIdxLeafBytes!, entryBytes, _d, out _, allowRecompress: false))
+                        {
+                            return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN '{col.Name}' rebuilt index exceeds one leaf page (multi-leaf rebuild is not recorded)"), default, _pageCount);
+                        }
+                        rebuiltIdxEntryCount++;
+                    }
                     if (!RowEncoder.TryRewriteAlteredColumn(rowView.Body, table, newTable, newColDesc, newEncoded, _d, workBuffer, out int writtenLen, out string? rewriteFail))
                     {
                         return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN '{col.Name}' row ({pageNum}, {slot}): {rewriteFail}"), default, _pageCount);
@@ -8289,6 +8682,14 @@ public sealed partial class SchemaWriter
             {
                 return new SchemaOutcome(new SchemaRefusal(null, $"{entry.Name} scan rewrote {rewrittenCount} live rows, but TableDef.RowCount is {table.RowCount}"), default, _pageCount);
             }
+            if (rebuiltSeenKeys is not null)
+            {
+                rebuiltIdxUniqueCount = (uint)rebuiltSeenKeys.Count;
+            }
+        }
+        if (isAdoTextNarrowing3163Check)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"ADO ALTER TABLE ALTER COLUMN '{col.Name}' narrowing TEXT({request.TargetSize}) without overflowing rows is not recorded (evidence/r-q107-ready-gate/ddl-alter-column-and-constraint-edges-accdb-mdb records 3163 overflow only)"), default, _pageCount);
         }
         if (isSharedSqlNumericOverflowOnly)
         {
@@ -8309,7 +8710,17 @@ public sealed partial class SchemaWriter
                 p,
                 entry,
                 table,
+                newSpec,
+                storedTdef,
                 newTdefBytes,
+                indexedPhysIdx,
+                oldIdxMapLoc,
+                oldIdxRootPage,
+                newIdxMapSlot,
+                newPhys,
+                rebuiltIdxLeafBytes,
+                rebuiltIdxEntryCount,
+                rebuiltIdxUniqueCount,
                 addLvalMaps,
                 lvalOwnedSlot,
                 lvalFreeSlot,
@@ -8402,7 +8813,17 @@ public sealed partial class SchemaWriter
         FileParticipant p,
         CatalogEntry entry,
         TableDefinition table,
+        TableDefSpec newSpec,
+        byte[] storedTdef,
         byte[] newTdefBytes,
+        int indexedPhysIdx,
+        RowLocator oldIdxMapLoc,
+        uint oldIdxRootPage,
+        byte newIdxMapSlot,
+        ushort newColPhysNum,
+        byte[]? rebuiltIdxLeafBytes,
+        uint rebuiltIdxEntryCount,
+        uint rebuiltIdxUniqueCount,
         bool addLvalMaps,
         byte lvalOwnedSlot,
         byte lvalFreeSlot,
@@ -8422,6 +8843,67 @@ public sealed partial class SchemaWriter
         var allocator = new PageAllocator(_cache, _d, _pageCount, sessionReserved);
         List<uint> releasedAtClose = [];
         List<uint> reservedExtentPages = [];
+        if (indexedPhysIdx >= 0)
+        {
+            if (!allocator.CanFree(p.Overlay, oldIdxRootPage, out string? idxFreeFail))
+            {
+                return NotWritten(idxFreeFail);
+            }
+            uint firstFreeBefore = 0;
+            byte[] globalMapBefore = [];
+            bool captureIdxExtent = useSessionExtentReservation && !allocator.HasSessionReservedPages;
+            if (captureIdxExtent && !allocator.TryCaptureGlobalFreeMap(p.Overlay, out firstFreeBefore, out globalMapBefore, out string? capFail, allowFreeInsideExtent: true))
+            {
+                return NotWritten(capFail);
+            }
+            if (work.Allocate(allocator) is not { } newIdxLeafPage)
+            {
+                return work.NotWritten();
+            }
+            if (newIdxLeafPage >= MapDeclaration.DefaultInlineBitmapBytes * 8)
+            {
+                work.Fail($"ALTER TABLE ALTER COLUMN rebuilt index leaf page {newIdxLeafPage} exceeds inline map capacity ({MapDeclaration.DefaultInlineBitmapBytes * 8}): rebased index map is not recorded");
+                return work.NotWritten();
+            }
+            if (!ApplyMapBit(work, p.Overlay, oldIdxMapLoc, oldIdxRootPage, member: false, out _)
+                || !work.Apply(new PageEdit(oldIdxMapLoc.Page, new DataPageDeleteDelta(oldIdxMapLoc.Row, _d), PageRole.Map))
+                || !work.Apply(new PageEdit(table.OwnedMap.Page, new DataPageAppendDelta(MapDeclaration.EncodeInline(0, [newIdxLeafPage], _d), newIdxMapSlot, _d), PageRole.Map))
+                || !work.Apply(new PageEdit(newIdxLeafPage, new WholePage(rebuiltIdxLeafBytes!), PageRole.Index)))
+            {
+                return work.NotWritten();
+            }
+            releasedAtClose.Add(oldIdxRootPage);
+            List<PhysicalIndexSpec> updatedPhysicals = [.. newSpec.PhysicalIndexes];
+            PhysicalIndexSpec oldPi = updatedPhysicals[indexedPhysIdx];
+            updatedPhysicals[indexedPhysIdx] = oldPi with
+            {
+                Columns = [new IndexColumn(newColPhysNum, Ascending: true, AscendingColumnFlags)],
+                OwnedMap = new RowLocator(table.OwnedMap.Page, newIdxMapSlot),
+                RootPage = newIdxLeafPage,
+                EntryCount = rebuiltIdxEntryCount,
+                UniqueEntryCount = rebuiltIdxUniqueCount,
+            };
+            newTdefBytes = EncodeTableDefPreservingTail(newSpec with { PhysicalIndexes = updatedPhysicals }, storedTdef);
+            if (captureIdxExtent && CanReserveWithinBlock(allocator, firstFreeBefore, globalMapBefore))
+            {
+                List<PageEdit> reserveEdits = [];
+                List<uint> reserved = [];
+                if (!allocator.TryReserveExtent(firstFreeBefore, globalMapBefore, reserveEdits, reserved, out string? reserveFail, allowCrossByteWithinBlock: true))
+                {
+                    work.Fail(reserveFail!);
+                    return work.NotWritten();
+                }
+                foreach (PageEdit edit in reserveEdits)
+                {
+                    if (!work.Apply(edit))
+                    {
+                        return work.NotWritten();
+                    }
+                }
+                reservedExtentPages.AddRange(reserved);
+                releasedAtClose.AddRange(reserved);
+            }
+        }
         if (lvalMapsToDelete is { } delMaps)
         {
             if (!work.Apply(new PageEdit(delMaps.MapPage, new DataPageDeleteDelta(delMaps.OwnedSlot, _d), PageRole.Map))
@@ -10105,6 +10587,8 @@ public sealed partial class SchemaWriter
         using RowView? resolved = pageBytesOverride.IsEmpty
             ? RowResolver.Resolve(new PageSource(_cache, _overlay), _d, entry.Root, out TraversalFailure? resolveFail)
             : null;
+        RowId targetRow = entry.Root;
+        bool isOverflowTarget = false;
         if (pageBytesOverride.IsEmpty)
         {
             if (resolved is not { } row)
@@ -10114,14 +10598,19 @@ public sealed partial class SchemaWriter
             }
             if (row.Data != row.Root)
             {
-                failure = $"MSysObjects row {entry.Root} is an overflow row: rewriting it is not recorded";
-                return false;
+                if (newLvPropField is not null)
+                {
+                    failure = $"MSysObjects row {entry.Root} is an overflow row: rewriting LvProp via TryBuildObjectRowUpdateEdit is not recorded";
+                    return false;
+                }
+                targetRow = row.Data;
+                isOverflowTarget = true;
             }
             body = row.Body;
-            pageCopy = PinCopy(entry.Root.Page);
+            pageCopy = PinCopy(targetRow.Page);
             if (pageCopy is null)
             {
-                failure = $"MSysObjects data page {entry.Root.Page} could not be pinned";
+                failure = $"MSysObjects data page {targetRow.Page} could not be pinned";
                 return false;
             }
         }
@@ -10204,6 +10693,21 @@ public sealed partial class SchemaWriter
             failure = $"MSysObjects row {entry.Root}: {encodeFailure}";
             return false;
         }
+        if (isOverflowTarget)
+        {
+            if (newRowBytes!.Length != body.Length)
+            {
+                failure = $"MSysObjects overflow target {targetRow} changed size ({body.Length} -> {newRowBytes.Length}): resizing an overflow target row is not recorded";
+                return false;
+            }
+            if (!TryReplaceSameSizeOverflowTargetRow(pageCopy, targetRow.Row, newRowBytes, _d, out string? ovRepFail))
+            {
+                failure = $"MSysObjects overflow target {targetRow}: {ovRepFail}";
+                return false;
+            }
+            edit = new PageEdit(targetRow.Page, new SameSizeOverflowTargetReplaceDelta(targetRow.Row, newRowBytes, _d), PageRole.Data);
+            return true;
+        }
         if (!DataPages.TryReplaceRow(pageCopy, entry.Root.Row, newRowBytes!, _d, out string? replaceFailure))
         {
             failure = $"MSysObjects data page {entry.Root.Page} has no room for the updated row ({newRowBytes!.Length} bytes): {replaceFailure}";
@@ -10243,9 +10747,13 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(null, new AcceptOutcome(false, null, MutationOpen.Publication, "DropIndex while deferred RenameIndex/SetTableAttributes/SetFieldOrdinalPosition Close edits are pending is not recorded"), _pageCount);
         }
-        if (request.Route is not (SchemaRoute.Sql or SchemaRoute.Dao))
+        if (request.Route is not (SchemaRoute.Sql or SchemaRoute.Dao or SchemaRoute.Ado))
         {
-            return new SchemaOutcome(new SchemaRefusal(null, $"DropIndex on {request.Route} route is not recorded (only SQL DROP INDEX and DAO Indexes.Delete are recorded: r-q44-ddl-alter-types/dropcon-*, r-q52-ddl-make-domain/dao-idx-delete-*)"), default, _pageCount);
+            return new SchemaOutcome(new SchemaRefusal(null, $"DropIndex on {request.Route} route is not recorded (only SQL/ADO DROP CONSTRAINT/INDEX and DAO Indexes.Delete are recorded: r-q44-ddl-alter-types/dropcon-*, r-q52-ddl-make-domain/dao-idx-delete-*, r-q107-ready-gate/ddl-alter-column-and-constraint-edges-accdb-mdb)"), default, _pageCount);
+        }
+        if (request.Route == SchemaRoute.Ado && (workspace.Depth > 0 || workspace.IsExclusiveSession(_cache)))
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, "ADO ALTER TABLE DROP CONSTRAINT (index/PK/UNIQUE) inside BeginTrans or an exclusive session is not recorded (evidence/r-q107-ready-gate/ddl-alter-column-and-constraint-edges-accdb-mdb)"), default, _pageCount);
         }
         if (request.Route == SchemaRoute.Dao && workspace.IsExclusiveSession(_cache))
         {
@@ -10262,6 +10770,10 @@ public sealed partial class SchemaWriter
         if (Table(entry, out string? tableFail) is not { } table)
         {
             return new SchemaOutcome(new SchemaRefusal(null, tableFail), default, _pageCount);
+        }
+        if (request.Route == SchemaRoute.Ado && table.RowCount > 0)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"ADO ALTER TABLE DROP CONSTRAINT on populated table '{entry.Name}' ({table.RowCount} rows) is not recorded (evidence/r-q107-ready-gate/ddl-alter-column-and-constraint-edges-accdb-mdb records empty TDrop_Ado)"), default, _pageCount);
         }
         if (TableDefEncoder.SpecOf(table, out string? specFailure) is not { } spec)
         {
@@ -10340,6 +10852,10 @@ public sealed partial class SchemaWriter
         }
         PhysicalIndexSpec removedPhys = remainingPhysicals[(int)removedPhysNum];
         bool isUniqueRemoved = (removedPhys.Flags & _d.IndexDescriptor.UniqueFlag) != 0;
+        if (request.Route == SchemaRoute.Ado && !isUniqueRemoved && targetLogical.IndexType != _d.IndexDescriptor.PrimaryKeyType)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"ADO DROP INDEX on non-PK/non-UNIQUE index '{targetLogical.Name}' is not recorded (evidence/r-q107-ready-gate/ddl-alter-column-and-constraint-edges-accdb-mdb records PK and UNIQUE constraints)"), default, _pageCount);
+        }
         if (removedPhysNum != remainingPhysicals.Count - 1
             && !workspace.IsExclusiveSession(_cache)
             && request.Route != SchemaRoute.Dao
@@ -10698,7 +11214,8 @@ public sealed partial class SchemaWriter
         out LongValuePlan? oldPlan,
         out PropertyBlob? decodedBlob,
         out int? objectId,
-        out SchemaRefusal? refusal)
+        out SchemaRefusal? refusal,
+        bool allowOverflowRow = false)
     {
         oldPlan = null;
         decodedBlob = null;
@@ -10714,7 +11231,7 @@ public sealed partial class SchemaWriter
             refusal = new SchemaRefusal(null, $"{objectLabel} MSysObjects row {objectRow} cannot be read: {objFailure?.Predicate ?? "deleted"}");
             return false;
         }
-        if (objRow.Data != objRow.Root)
+        if (objRow.Data != objRow.Root && !allowOverflowRow)
         {
             refusal = new SchemaRefusal(null, $"{objectLabel} MSysObjects row {objectRow} is an overflow row: rewriting it is not recorded");
             return false;
@@ -10787,7 +11304,8 @@ public sealed partial class SchemaWriter
         out List<string> names,
         out List<PropertyMap> maps,
         out SchemaRefusal? refusal,
-        PrivateOverlay? overlay = null)
+        PrivateOverlay? overlay = null,
+        bool allowOverflowRow = false)
     {
         names = [];
         maps = [];
@@ -10800,7 +11318,8 @@ public sealed partial class SchemaWriter
             out oldPlan,
             out PropertyBlob? existingBlob,
             out _,
-            out refusal))
+            out refusal,
+            allowOverflowRow: allowOverflowRow))
         {
             return false;
         }
@@ -15087,7 +15606,7 @@ public sealed partial class SchemaWriter
     private CompiledChange CompileCreateTable(
         FileParticipant p,
         CreateTableRequest request,
-        PreparedForeignKey? preparedFk,
+        IReadOnlyList<PreparedForeignKey> preparedFks,
         ulong dateCreateBits,
         ulong dateUpdateBits,
         byte[]? initialLvProp,
@@ -15126,7 +15645,7 @@ public sealed partial class SchemaWriter
             _d,
             initialExtent,
             sessionReserved,
-            allowNonContiguousReserved: hasDefault || preparedFk is not null || allowNonContiguousReserved,
+            allowNonContiguousReserved: hasDefault || preparedFks.Count > 0 || allowNonContiguousReserved,
             reusableExtentSession: reusableExtentSession,
             allowInteriorReserved: allowInteriorReserved,
             allowPastExtentGap: allowPastExtentGap);
@@ -15165,11 +15684,12 @@ public sealed partial class SchemaWriter
         }
         tdefPage = allocatedTdef;
         mapPage = allocatedMap;
-        // When ADO CREATE TABLE declares a FOREIGN KEY on an earlier column than a UNIQUE index
-        // (r-q50-jk44-ddl-vis/ddl-multi-constraint-table-*: PK_Child on col 0, FK_Child_P on col 1, UQ_Child_Code on col 2),
+        // When SQL/ADO CREATE TABLE declares a FOREIGN KEY on an earlier column than a UNIQUE index
+        // (r-q50-jk44-ddl-vis/ddl-multi-constraint-table-*: PK_Child on col 0, FK_Child_P on col 1, UQ_Child_Code on col 2;
+        // evidence/r-q107-ready-gate/ddl-fk-multi-unnamed-and-notnull-accdb-mdb C_Comb_Dao, C_FkUq_Dao, C_Comb_Ado),
         // ACE allocates PK leaf, then attaches FK (allocating MSysRelationships data page + FK leaf, logical 1), then
         // allocates and appends the trailing UNIQUE index (logical 2, map slot 4).
-        bool fkBeforeTrailingUnique = preparedFk is not null && request.Route == SchemaRoute.Ado && request.AllIndexes.Count == 2;
+        bool fkBeforeTrailingUnique = preparedFks.Count == 1 && request.Route is SchemaRoute.Sql or SchemaRoute.Ado && request.AllIndexes.Count == 2;
         // evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-accdb (43e345d671.a1 after-parent p42..46),
         // evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-mdb (9aca92bcb7.a1 after-parent p19..23):
         // ADO CREATE TABLE with PK + UNIQUE and NOT NULL (no FK/DEFAULT/CHECK) allocates PK leaf (p44/p21),
@@ -15397,41 +15917,50 @@ public sealed partial class SchemaWriter
                 return work.NotWritten();
             }
         }
-        if (preparedFk is not null)
+        if (preparedFks.Count > 0)
         {
             // evidence/r-q54-excl-ddl-ix-cmd/second-fk-negid-and-lvalchild-accdb, r-q54-excl-ddl-ix-cmd/second-fk-negid-and-lvalchild-mdb (C3 page 58 slot 7, C4 page 63 slot 5):
             // inline FK index map row is appended AFTER any trailing LVAL column (owned, free) map pairs.
-            byte fkMapSlot = (byte)(2 + initialIndexCount + (spec.LvalColumnMaps.Count * 2));
-            if (!CompileAttachForeignKey(
-                work,
-                p.Overlay,
-                allocator,
-                request.Name,
-                tdefPage,
-                mapPage,
-                fkMapSlot,
-                spec,
-                request.ForeignKey!,
-                preparedFk,
-                aces,
-                keystream,
-                dateCreateBits,
-                dateUpdateBits,
-                existingChildEntryForDateUpdate: null,
-                trailingIndex: fkBeforeTrailingUnique ? request.AllIndexes[1] : null))
+            // evidence/r-q107-ready-gate/ddl-fk-multi-unnamed-and-notnull-accdb-mdb (193db78bf7.a1 C_Multi_Dao, C_MultiT_Dao, C_Multi_Ado):
+            // multiple inline/table-level FKs attach sequentially in declaration order, incrementing map slot and logical index ID.
+            TableDefSpec currentSpec = spec;
+            IReadOnlyList<NewForeignKey> allFks = request.AllForeignKeys;
+            for (int fkIdx = 0; fkIdx < preparedFks.Count; fkIdx++)
             {
-                return work.NotWritten();
+                byte fkMapSlot = (byte)(2 + initialIndexCount + (spec.LvalColumnMaps.Count * 2) + fkIdx);
+                if (!CompileAttachForeignKey(
+                    work,
+                    p.Overlay,
+                    allocator,
+                    request.Name,
+                    tdefPage,
+                    mapPage,
+                    fkMapSlot,
+                    currentSpec,
+                    allFks[fkIdx],
+                    preparedFks[fkIdx],
+                    aces,
+                    keystream,
+                    dateCreateBits,
+                    dateUpdateBits,
+                    existingChildEntryForDateUpdate: null,
+                    trailingIndex: (fkIdx == preparedFks.Count - 1 && fkBeforeTrailingUnique) ? request.AllIndexes[1] : null,
+                    childSpecAfterFkOut: out currentSpec))
+                {
+                    return work.NotWritten();
+                }
             }
+            spec = currentSpec;
         }
         if (request.CheckConstraint is { } chk)
         {
             HashSet<int> usedNegIds = [.. _catalog.Entries.Where(e => e.Id < 0).Select(e => e.Id)];
-            if (preparedFk is not null)
+            foreach (PreparedForeignKey pFk in preparedFks)
             {
-                usedNegIds.Add(preparedFk.NextRelationshipObjectId);
+                usedNegIds.Add(pFk.NextRelationshipObjectId);
             }
-            int nextNegId = preparedFk is not null
-                ? preparedFk.NextRelationshipObjectId + 1
+            int nextNegId = preparedFks.Count > 0
+                ? preparedFks[^1].NextRelationshipObjectId + 1
                 : (usedNegIds.Count > 0 ? usedNegIds.Max() + 1 : int.MinValue);
             while (usedNegIds.Contains(nextNegId))
             {
@@ -15487,7 +16016,7 @@ public sealed partial class SchemaWriter
             // shared Jet 4 MDB SQL CREATE TABLE with a single-column PRIMARY KEY allocates 3 interior pages (TDEF, usage map, PK leaf) inside the file extent.
             bool allowMdbSqlSinglePkInterior = request.Route == SchemaRoute.Sql
                 && !IsVerifiedAccdb
-                && request.ForeignKey is null
+                && !request.HasForeignKeys
                 && request.CheckConstraint is null
                 && request.AllIndexes.Count == 1
                 && request.AllIndexes[0].PrimaryKey
@@ -16038,11 +16567,8 @@ public sealed partial class SchemaWriter
             work.Fail($"MSysObjects row {objectRow} cannot be read: {failure?.Predicate ?? "deleted"}");
             return false;
         }
-        if (row.Data != row.Root)
-        {
-            work.Fail($"MSysObjects row {objectRow} is an overflow row: rewriting it is not recorded");
-            return false;
-        }
+        RowId existingDataRow = row.Data;
+        bool wasOverflowed = existingDataRow != row.Root;
         ReadOnlySpan<byte> body = row.Body;
         if (!RowEnvelope.TryOpen(body, _d, out RowEnvelope envelope, out string? envFailure))
         {
@@ -16618,6 +17144,77 @@ public sealed partial class SchemaWriter
             work.Fail($"MSysObjects row {objectRow}: {encodeFailure}");
             return false;
         }
+        if (wasOverflowed)
+        {
+            if (isExclusiveSession)
+            {
+                work.Fail($"MSysObjects row {objectRow} -> {existingDataRow} un-overflow in an exclusive session is not recorded");
+                return false;
+            }
+            // evidence/r-q107-ready-gate/ddl-alter-column-and-constraint-edges-accdb-mdb (12d4695c51.a1 accdb-after-g1-addcol
+            // TAddPop_Ado step 2): when an overflowed MSysObjects row shrinks (e.g., LvProp moves to LVAL) so it fits back
+            // onto its root page, un-overflow it back onto row.Root and delete/release its emptied overflow-target page.
+            using (PagePin? rootPin = source.Pin(objectRow.Page).Pin)
+            {
+                if (rootPin is null)
+                {
+                    work.Fail($"MSysObjects root data page {objectRow.Page} could not be pinned");
+                    return false;
+                }
+                byte[] rootCopy = rootPin.Bytes.ToArray();
+                if (!TryUnoverflowRootRow(rootCopy, objectRow.Row, newRowBytes!, _d, out string? unoverflowFailure))
+                {
+                    work.Fail($"MSysObjects overflow row {objectRow} -> {existingDataRow} cannot un-overflow back to root page: {unoverflowFailure}");
+                    return false;
+                }
+            }
+            using (PagePin? targetPin = source.Pin(existingDataRow.Page).Pin)
+            {
+                if (targetPin is null)
+                {
+                    work.Fail($"MSysObjects overflow target page {existingDataRow.Page} could not be pinned");
+                    return false;
+                }
+                byte[] targetCopy = targetPin.Bytes.ToArray();
+                if (!TryDeleteOverflowTargetSlot(targetCopy, existingDataRow.Row, _d, out bool targetEmpty, out string? delFail))
+                {
+                    work.Fail($"MSysObjects overflow target {existingDataRow}: {delFail}");
+                    return false;
+                }
+                if (!targetEmpty)
+                {
+                    work.Fail($"MSysObjects overflow target page {existingDataRow.Page} still holds other live rows after un-overflowing {objectRow}: partial overflow page shrink is not recorded");
+                    return false;
+                }
+                if (!allocator.CanFree(overlay, existingDataRow.Page, out string? freeFail))
+                {
+                    work.Fail(freeFail!);
+                    return false;
+                }
+                ulong unovExtent = PageAllocator.ExtentOf(_cache, _pageCount, overlay);
+                IReadOnlyList<uint>? unovFreePages = UsageMaps.Pages(source, _d, objects.FreeMap, unovExtent, out TraversalFailure? unovFreeFail);
+                if (unovFreePages is null)
+                {
+                    work.Fail($"MSysObjects FreeMap cannot be read: {unovFreeFail?.Predicate}");
+                    return false;
+                }
+                if (!unovFreePages.Contains(existingDataRow.Page))
+                {
+                    work.Fail($"MSysObjects overflow target page {existingDataRow.Page} is not listed in MSysObjects.FreeMap: releasing a non-free overflow page is not recorded");
+                    return false;
+                }
+                if (!work.Apply(new PageEdit(objectRow.Page, new UnoverflowRootRowDelta(objectRow.Row, newRowBytes!, _d), PageRole.Data))
+                    || !work.Apply(new PageEdit(existingDataRow.Page, new OverflowTargetDeleteAndReleaseDelta(existingDataRow.Row, _d), PageRole.Data))
+                    || !ApplyMapBit(work, overlay, objects.OwnedMap, existingDataRow.Page, member: false, out _)
+                    || !ApplyMapBit(work, overlay, objects.FreeMap, existingDataRow.Page, member: false, out _))
+                {
+                    return false;
+                }
+                releasedAtClose.Add(existingDataRow.Page);
+                return true;
+            }
+        }
+        bool fitsInPlace;
         using (PagePin? objPagePin = source.Pin(objectRow.Page).Pin)
         {
             if (objPagePin is null)
@@ -16626,13 +17223,97 @@ public sealed partial class SchemaWriter
                 return false;
             }
             byte[] objPageCopy = objPagePin.Bytes.ToArray();
-            if (!DataPages.TryReplaceRow(objPageCopy, objectRow.Row, newRowBytes!, _d, out string? replaceFailure))
+            fitsInPlace = DataPages.TryReplaceRow(objPageCopy, objectRow.Row, newRowBytes!, _d, out _);
+        }
+        if (fitsInPlace)
+        {
+            return work.Apply(new PageEdit(objectRow.Page, new DataPageReplaceRowDelta(objectRow.Row, newRowBytes!, _d), PageRole.Data));
+        }
+        if (isExclusiveSession)
+        {
+            work.Fail($"MSysObjects data page {objectRow.Page} has no room for the updated LvProp row ({newRowBytes!.Length} bytes): overflowing an MSysObjects row in an exclusive session is not recorded");
+            return false;
+        }
+
+        // evidence/r-q107-ready-gate/ddl-alter-column-and-constraint-edges-accdb-mdb (12d4695c51.a1 accdb-after-g1-addcol
+        // TAddPop_Ado step 1; accdb-after-g2-text TTxt_NoNull & TTxt_Ado): when an MSysObjects data page has no room
+        // for the grown LvProp row, overflow the row onto an MSysObjects FreeMap page (clearing full candidates from
+        // FreeMap, including objectRow.Page) or a newly allocated MSysObjects data page, turning objectRow into a
+        // 4-byte overflow root pointer.
+        ulong objExtent = PageAllocator.ExtentOf(_cache, _pageCount, overlay);
+        IReadOnlyList<uint>? objFreePages = UsageMaps.Pages(source, _d, objects.FreeMap, objExtent, out TraversalFailure? objFreeFail);
+        if (objFreePages is null)
+        {
+            work.Fail($"MSysObjects FreeMap cannot be read: {objFreeFail?.Predicate}");
+            return false;
+        }
+        RowLocator? overflowTargetLoc = null;
+        foreach (uint candidate in objFreePages)
+        {
+            using (PagePin? candPin = source.Pin(candidate).Pin)
             {
-                work.Fail($"MSysObjects data page {objectRow.Page} has no room for the updated LvProp row ({newRowBytes!.Length} bytes): splitting an MSysObjects data page is not recorded (qualified.md r-q37 Open; {replaceFailure})");
+                if (candPin is not null
+                    && candPin.Bytes.Length == _d.PageSize
+                    && candPin.Bytes[_d.DataPage.Kind.Offset] == 0x01
+                    && !DataPages.IsLvalPage(candPin.Bytes, _d)
+                    && _d.DataPage.Owner.Read(candPin.Bytes) == objects.FirstPage)
+                {
+                    byte[] candCopy = candPin.Bytes.ToArray();
+                    if (DataPages.TryAppendRow(candCopy, newRowBytes!, _d, out byte candSlot, out _))
+                    {
+                        if (!work.Apply(new PageEdit(candidate, new DataPageAppendDelta(newRowBytes!, candSlot, _d, overflowTarget: true), PageRole.Data)))
+                        {
+                            return false;
+                        }
+                        overflowTargetLoc = new RowLocator(candidate, candSlot);
+                        break;
+                    }
+                }
+            }
+            if (!ApplyMapBit(work, overlay, objects.FreeMap, candidate, member: false, out _))
+            {
                 return false;
             }
         }
-        return work.Apply(new PageEdit(objectRow.Page, new DataPageReplaceRowDelta(objectRow.Row, newRowBytes!, _d), PageRole.Data));
+        if (overflowTargetLoc is null)
+        {
+            if (!AllocateLvalPages(
+                work,
+                overlay,
+                allocator,
+                1,
+                useSessionExtentReservation,
+                releasedAtClose,
+                reservedExtentPages,
+                out uint[] allocatedObjPages,
+                allowInteriorReserved: allowInteriorReservedPages,
+                allowFreeInsideExtent: true,
+                allowCrossByteWithinBlock: allowMultiPageChain || allowSingleRowToChain || allowInteriorReservedPages))
+            {
+                return false;
+            }
+            uint newObjPage = allocatedObjPages[0];
+            byte[] newObjBytes = new byte[_d.PageSize];
+            DataPages.Initialize(newObjBytes, objects.FirstPage, _d);
+            if (!DataPages.TryAppendRow(newObjBytes, newRowBytes!, _d, out byte firstSlot, out string? appFail))
+            {
+                work.Fail($"new MSysObjects overflow page {newObjPage}: {appFail}");
+                return false;
+            }
+            DataPages.MarkOverflowTarget(newObjBytes, firstSlot, _d);
+            int leftFree = (int)_d.DataPage.FreeCount.Read(newObjBytes);
+            if (!work.Apply(new PageEdit(newObjPage, new WholePage(newObjBytes), PageRole.Data))
+                || !ApplyMapBit(work, overlay, objects.OwnedMap, newObjPage, member: true, out _))
+            {
+                return false;
+            }
+            if (leftFree > 2040 && !ApplyMapBit(work, overlay, objects.FreeMap, newObjPage, member: true, out _))
+            {
+                return false;
+            }
+            overflowTargetLoc = new RowLocator(newObjPage, firstSlot);
+        }
+        return work.Apply(new PageEdit(objectRow.Page, new OverflowRootDelta(objectRow.Row, overflowTargetLoc.Value, _d), PageRole.Data));
     }
 
     private bool TryFindSharedFreeLvalPage(
@@ -17553,7 +18234,8 @@ public sealed partial class SchemaWriter
         out PreparedForeignKey? prepared,
         IReadOnlyList<NewIndex>? createTableIndexes = null,
         bool isAlterAddColumnInlineFk = false,
-        TableDefSpec? childSpecOverride = null)
+        TableDefSpec? childSpecOverride = null,
+        int? overrideNextRelationshipId = null)
     {
         prepared = null;
         bool isDao = route == SchemaRoute.Dao;
@@ -17615,9 +18297,18 @@ public sealed partial class SchemaWriter
             && fk.OnDeleteCascade
             && !fk.OnUpdateCascade
             && fk.Fields.Count == 1;
-        if (isSelfRef && !isDao && route != SchemaRoute.Sql && !isRecordedAdoSelfRefCascade)
+        // evidence/r-q107-ready-gate/ddl-fk-multi-unnamed-and-notnull-accdb-mdb (193db78bf7.a1 C_Self_Ado on ACCDB & Jet 4 MDB):
+        // ADO CREATE TABLE admits single-column named non-cascading self-referencing Long FK.
+        bool isRecordedAdoCreateSelfRef = isSelfRef
+            && !isAlterTable
+            && route == SchemaRoute.Ado
+            && !fk.IsGeneratedName
+            && !fk.OnDeleteCascade
+            && !fk.OnUpdateCascade
+            && fk.Fields.Count == 1;
+        if (isSelfRef && !isDao && route != SchemaRoute.Sql && !isRecordedAdoSelfRefCascade && !isRecordedAdoCreateSelfRef)
         {
-            return new SchemaRefusal(null, $"self-referencing FOREIGN KEY '{fk.Name}' on table '{childTableName}' is not recorded on {route} route (evidence/r-q47-bigint-expr-edges/rel-selfref-unique-* records DAO route; evidence/r-q77-lab-ready-gate/compactor-complex-self-fk-insert-select-and-group-expr 354891b4ce.a1 records SQL route; evidence/r-q104-ready-gate/ddl-unique-fk-and-alter-constraints-accdb-mdb records ADO ALTER TABLE ON DELETE CASCADE)");
+            return new SchemaRefusal(null, $"self-referencing FOREIGN KEY '{fk.Name}' on table '{childTableName}' is not recorded on {route} route (evidence/r-q47-bigint-expr-edges/rel-selfref-unique-* records DAO route; evidence/r-q77-lab-ready-gate/compactor-complex-self-fk-insert-select-and-group-expr 354891b4ce.a1 records SQL route; evidence/r-q104-ready-gate/ddl-unique-fk-and-alter-constraints-accdb-mdb records ADO ALTER TABLE ON DELETE CASCADE; evidence/r-q107-ready-gate/ddl-fk-multi-unnamed-and-notnull-accdb-mdb records ADO CREATE TABLE)");
         }
 
         string[] childColNames = [.. childColumns.Select(c => c.Name)];
@@ -17793,7 +18484,7 @@ public sealed partial class SchemaWriter
         {
             return new SchemaRefusal(null, "adding a FOREIGN KEY / Relation after deleting the sole/highest Relation (negative MSysObjects.Id reuse after deletion is not recorded; evidence/r-q47-bigint-expr-edges/rel-multi-parent-* deletes a middle relation only)");
         }
-        int nextId = maxNegativeId is int maxNeg ? maxNeg + 1 : int.MinValue;
+        int nextId = overrideNextRelationshipId ?? (maxNegativeId is int maxNeg ? maxNeg + 1 : int.MinValue);
 
         if (isSelfRef && childTable is null)
         {
@@ -18671,8 +19362,46 @@ public sealed partial class SchemaWriter
         ulong dateCreateBits,
         ulong dateUpdateBits,
         CatalogEntry? existingChildEntryForDateUpdate,
-        NewIndex? trailingIndex = null)
+        NewIndex? trailingIndex = null) =>
+        CompileAttachForeignKey(
+            work,
+            overlay,
+            allocator,
+            childTableName,
+            childTdefPage,
+            childMapPage,
+            childMapSlot,
+            childSpecBeforeFk,
+            fk,
+            prepared,
+            aces,
+            keystream,
+            dateCreateBits,
+            dateUpdateBits,
+            existingChildEntryForDateUpdate,
+            trailingIndex,
+            out _);
+
+    private bool CompileAttachForeignKey(
+        Work work,
+        PrivateOverlay overlay,
+        PageAllocator allocator,
+        string childTableName,
+        uint childTdefPage,
+        uint childMapPage,
+        byte childMapSlot,
+        TableDefSpec? childSpecBeforeFk,
+        NewForeignKey fk,
+        PreparedForeignKey prepared,
+        TableDefinition aces,
+        byte[] keystream,
+        ulong dateCreateBits,
+        ulong dateUpdateBits,
+        CatalogEntry? existingChildEntryForDateUpdate,
+        NewIndex? trailingIndex,
+        out TableDefSpec childSpecAfterFkOut)
     {
+        childSpecAfterFkOut = childSpecBeforeFk!;
         TableDefinition objects = _catalog.ObjectTable;
         NativeValue[] relObjRow = new NativeValue[objects.Columns.Count];
         Array.Fill(relObjRow, NativeValue.Null);
@@ -18791,6 +19520,7 @@ public sealed partial class SchemaWriter
             trailingLeaf = allocatedTrailing;
             childSpecAfterFk = WithIndex(childSpecAfterFk, trailingIndex, new RowLocator(childMapPage, trailingMapSlot), trailingLeaf);
         }
+        childSpecAfterFkOut = childSpecAfterFk;
 
         int maxSinglePage = _d.PageSize - _d.TableDef.ContinuationDataOffset;
         int childEncodedLen = EncodedTableDefLength(childSpecAfterFk);
@@ -22850,5 +23580,206 @@ public sealed partial class SchemaWriter
             }
         }
         return true;
+    }
+
+    private static bool TryUnoverflowRootRow(Span<byte> page, int slot, ReadOnlySpan<byte> body, FormatDescriptor d, out string? failure)
+    {
+        DataPageRules r = d.DataPage;
+        failure = null;
+        if (page.Length != d.PageSize || page[r.Kind.Offset] != 0x01 || DataPages.IsLvalPage(page, d))
+        {
+            failure = "page is not an ordinary data page";
+            return false;
+        }
+        if (body.IsEmpty)
+        {
+            failure = "empty row body";
+            return false;
+        }
+        if (DataPages.CheckedSlot(page, slot, d, out failure) is not { } target)
+        {
+            return false;
+        }
+        if (target.Deleted || !target.Overflow)
+        {
+            failure = $"slot {slot} is not an overflow root";
+            return false;
+        }
+        int growth = body.Length - target.Length;
+        int count = (int)r.RowCount.Read(page);
+        int minStart = d.PageSize;
+        for (int i = 0; i < count; i++)
+        {
+            if (DataPages.CheckedSlot(page, i, d, out failure) is not { } s)
+            {
+                return false;
+            }
+            minStart = s.Start;
+        }
+        int directoryEnd = r.SlotBase + (count * r.SlotEntryBytes);
+        int free = (int)r.FreeCount.Read(page);
+        if (free != minStart - directoryEnd)
+        {
+            failure = $"data page FreeCount {free} does not match free gap {minStart - directoryEnd}";
+            return false;
+        }
+        if (growth > free)
+        {
+            failure = $"un-overflowing grows slot by {growth} bytes and page has {free} free";
+            return false;
+        }
+        if (growth != 0 && target.Start > minStart)
+        {
+            page.Slice(minStart, target.Start - minStart).CopyTo(page.Slice(minStart - growth, target.Start - minStart));
+        }
+        int start = target.Start - growth;
+        body.CopyTo(page.Slice(start, body.Length));
+        int at = r.SlotBase + (slot * r.SlotEntryBytes);
+        page[at] = (byte)(start & 0xFF);
+        page[at + 1] = (byte)((start >> 8) & 0xFF);
+        ushort flagMask = (ushort)~r.RowOffsetMask;
+        for (int j = slot + 1; j < count; j++)
+        {
+            int pos = r.SlotBase + (j * r.SlotEntryBytes);
+            ushort raw = (ushort)(page[pos] | (page[pos + 1] << 8));
+            int shifted = (raw & r.RowOffsetMask) - growth;
+            ushort updated = (ushort)((raw & flagMask) | shifted);
+            page[pos] = (byte)(updated & 0xFF);
+            page[pos + 1] = (byte)((updated >> 8) & 0xFF);
+        }
+        r.FreeCount.Write(page, (ulong)(free - growth));
+        return true;
+    }
+
+    private static bool TryDeleteOverflowTargetSlot(Span<byte> page, int slot, FormatDescriptor d, out bool isEmpty, out string? failure)
+    {
+        DataPageRules r = d.DataPage;
+        isEmpty = false;
+        failure = null;
+        if (page.Length != d.PageSize || page[r.Kind.Offset] != 0x01 || DataPages.IsLvalPage(page, d))
+        {
+            failure = "page is not an ordinary data page";
+            return false;
+        }
+        if (DataPages.CheckedSlot(page, slot, d, out failure) is not { } target)
+        {
+            return false;
+        }
+        if (!target.Deleted || target.Overflow)
+        {
+            failure = $"slot {slot} is not an overflow target";
+            return false;
+        }
+        int count = (int)r.RowCount.Read(page);
+        int minStart = d.PageSize;
+        for (int i = 0; i < count; i++)
+        {
+            if (DataPages.CheckedSlot(page, i, d, out failure) is not { } s)
+            {
+                return false;
+            }
+            minStart = s.Start;
+        }
+        int directoryEnd = r.SlotBase + (count * r.SlotEntryBytes);
+        int free = (int)r.FreeCount.Read(page);
+        if (free != minStart - directoryEnd)
+        {
+            failure = $"data page FreeCount {free} does not match free gap {minStart - directoryEnd}";
+            return false;
+        }
+        int length = target.Length;
+        if (length > 0 && target.Start > minStart)
+        {
+            page.Slice(minStart, target.Start - minStart).CopyTo(page.Slice(minStart + length, target.Start - minStart));
+        }
+        int at = r.SlotBase + (slot * r.SlotEntryBytes);
+        ushort deletedWord = (ushort)(r.DeletedFlag | r.OverflowFlag | target.End);
+        page[at] = (byte)(deletedWord & 0xFF);
+        page[at + 1] = (byte)((deletedWord >> 8) & 0xFF);
+        ushort flagMask = (ushort)~r.RowOffsetMask;
+        for (int j = slot + 1; j < count; j++)
+        {
+            int pos = r.SlotBase + (j * r.SlotEntryBytes);
+            ushort raw = (ushort)(page[pos] | (page[pos + 1] << 8));
+            int shifted = (raw & r.RowOffsetMask) + length;
+            ushort updated = (ushort)((raw & flagMask) | shifted);
+            page[pos] = (byte)(updated & 0xFF);
+            page[pos + 1] = (byte)((updated >> 8) & 0xFF);
+        }
+        r.FreeCount.Write(page, (ulong)(free + length));
+        isEmpty = true;
+        ushort bothDeleted = (ushort)(r.DeletedFlag | r.OverflowFlag);
+        for (int i = 0; i < count; i++)
+        {
+            int pos = r.SlotBase + (i * r.SlotEntryBytes);
+            ushort raw = (ushort)(page[pos] | (page[pos + 1] << 8));
+            if ((raw & bothDeleted) != bothDeleted)
+            {
+                isEmpty = false;
+                break;
+            }
+        }
+        return true;
+    }
+
+    private sealed class UnoverflowRootRowDelta(byte slot, byte[] rowBytes, FormatDescriptor d) : IPageDelta
+    {
+        public void Apply(Span<byte> decodedPage)
+        {
+            if (!TryUnoverflowRootRow(decodedPage, slot, rowBytes, d, out string? failure))
+            {
+                throw new FormatViolationException($"MSysObjects un-overflow root row: {failure}");
+            }
+        }
+    }
+
+    private sealed class OverflowTargetDeleteAndReleaseDelta(byte slot, FormatDescriptor d) : IPageDelta
+    {
+        public void Apply(Span<byte> decodedPage)
+        {
+            if (!TryDeleteOverflowTargetSlot(decodedPage, slot, d, out _, out string? failure))
+            {
+                throw new FormatViolationException($"MSysObjects overflow target delete: {failure}");
+            }
+            DataPages.MarkReleased(decodedPage, d);
+        }
+    }
+
+    private static bool TryReplaceSameSizeOverflowTargetRow(Span<byte> page, int slot, ReadOnlySpan<byte> body, FormatDescriptor d, out string? failure)
+    {
+        DataPageRules r = d.DataPage;
+        failure = null;
+        if (page.Length != d.PageSize || page[r.Kind.Offset] != 0x01 || DataPages.IsLvalPage(page, d))
+        {
+            failure = "page is not an ordinary data page";
+            return false;
+        }
+        if (DataPages.CheckedSlot(page, slot, d, out failure) is not { } target)
+        {
+            return false;
+        }
+        if (!target.Deleted || target.Overflow)
+        {
+            failure = $"slot {slot} is not an overflow target";
+            return false;
+        }
+        if (body.Length != target.Length)
+        {
+            failure = $"overflow target slot {slot} length {target.Length} != replacement {body.Length}";
+            return false;
+        }
+        body.CopyTo(page.Slice(target.Start, target.Length));
+        return true;
+    }
+
+    private sealed class SameSizeOverflowTargetReplaceDelta(byte slot, byte[] rowBytes, FormatDescriptor d) : IPageDelta
+    {
+        public void Apply(Span<byte> decodedPage)
+        {
+            if (!TryReplaceSameSizeOverflowTargetRow(decodedPage, slot, rowBytes, d, out string? failure))
+            {
+                throw new FormatViolationException($"MSysObjects same-size overflow target replace: {failure}");
+            }
+        }
     }
 }

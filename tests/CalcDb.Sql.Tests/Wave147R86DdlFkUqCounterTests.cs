@@ -304,8 +304,11 @@ public sealed class Wave147R86DdlFkUqCounterTests
                 ActionExecutor.Execute("CREATE TABLE Fk2NoPk (A LONG, B LONG, CONSTRAINT FK_AB FOREIGN KEY (A, B) REFERENCES P2 (A, B))", db, DbFailOnError).Failure?.NotModelled);
             Assert.Equal("NotModelled.DdlForeignKey",
                 ActionExecutor.Execute("CREATE TABLE Fk2AnonNoPk (A LONG, B LONG, FOREIGN KEY (A, B) REFERENCES P2 (A, B))", db, DbFailOnError).Failure?.NotModelled);
+            // evidence/r-q107-ready-gate/ddl-fk-multi-unnamed-and-notnull-accdb-mdb (193db78bf7.a1 C_UnnIn_Dao):
+            // unnamed single-column Long FK alongside a named single-column PK now succeeds; unnamed 2-column FK with PK stays refused.
+            Assert.True(ActionExecutor.Execute("CREATE TABLE FkAnonWithPk (ID LONG CONSTRAINT PK_FkW PRIMARY KEY, B LONG REFERENCES P1 (A))", db, DbFailOnError).Succeeded);
             Assert.Equal("NotModelled.DdlForeignKey",
-                ActionExecutor.Execute("CREATE TABLE FkAnonWithPk (ID LONG CONSTRAINT PK_FkW PRIMARY KEY, B LONG REFERENCES P1 (A))", db, DbFailOnError).Failure?.NotModelled);
+                ActionExecutor.Execute("CREATE TABLE Fk2AnonWithPk (ID LONG CONSTRAINT PK_Fk2W PRIMARY KEY, A LONG, B LONG, FOREIGN KEY (A, B) REFERENCES P2 (A, B))", db, DbFailOnError).Failure?.NotModelled);
             // evidence/r-q88-ready-gate/ddl-add-counter-notnull-uq-tilde-numeric-accdb-mdb (6b9988aeca.a1 p3 Cc11):
             // inline single-column Long NOT NULL UNIQUE without PK succeeds; sibling NOT NULL, named/table-level NOT NULL UNIQUE,
             // and BIGINT/DATETIME2 combined with standalone UNIQUE stay refused.

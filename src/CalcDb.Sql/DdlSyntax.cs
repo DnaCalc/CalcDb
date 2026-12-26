@@ -903,9 +903,9 @@ public static class DdlParser
                     }
                     if (defaultExpression is not null)
                     {
-                        if (isAlter || !allowAdoCheck)
+                        if (!allowAdoCheck)
                         {
-                            failure = Open("NotModelled.DdlDefaultOrder", "NOT NULL after DEFAULT in ALTER TABLE ADD COLUMN is not recorded (evidence/r-q100-ready-gate/ddl-alter-and-multidrop-edges-accdb-mdb records ADO CREATE TABLE)");
+                            failure = Open("NotModelled.DdlDefaultOrder", "NOT NULL after DEFAULT on non-ADO route is not recorded (evidence/r-q100-ready-gate/ddl-alter-and-multidrop-edges-accdb-mdb, evidence/r-q107-ready-gate/ddl-alter-column-and-constraint-edges-accdb-mdb record ADO CREATE TABLE and ALTER TABLE ADD COLUMN)");
                             return null;
                         }
                         defaultBeforeNotNull = true;
