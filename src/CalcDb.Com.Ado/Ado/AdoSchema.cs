@@ -22,7 +22,9 @@ namespace CalcDb.Com.Ado;
 /// evidence/r-q54-excl-ddl-ix-cmd/ado-openschema-mdb, evidence/r-str-ado-act/ado-schema,
 /// evidence/r-oledb-odbc/schema-tables, evidence/r-oledb-odbc/schema-columns,
 /// evidence/r-oledb-odbc/schema-keys-indexes, evidence/r-oledb-odbc/schema-procedures-views,
-/// evidence/r-oledb-odbc/schema-others, evidence/r-q-ado-misc/schema-ids-no-restrictions).
+/// evidence/r-oledb-odbc/schema-others, evidence/r-q-ado-misc/schema-ids-no-restrictions,
+/// evidence/r-q107-ready-gate/ddl-fk-multi-unnamed-and-notnull-accdb-mdb,
+/// evidence/r-q111-ready-gate/ado-openschema-extended-and-command-refresh-accdb-mdb).
 /// </summary>
 internal static class AdoSchema
 {
@@ -552,24 +554,11 @@ internal static class AdoSchema
 
             foreach (Relationship rel in rels)
             {
-                // Exact recorded rel.Attributes for adSchemaForeignKeys (27):
-                // - 0 (plain enforced NO ACTION / NO ACTION; evidence/r-q54-excl-ddl-ix-cmd/ado-openschema-accdb,
-                //   evidence/r-q54-excl-ddl-ix-cmd/ado-openschema-mdb, evidence/r-oledb-odbc/schema-keys-indexes,
-                //   evidence/r-q107-ready-gate/ddl-fk-multi-unnamed-and-notnull-accdb-mdb 193db78bf7.a1)
-                // - 4352 = 0x1100 = 256 | 4096 (dbRelationUpdateCascade | dbRelationDeleteCascade -> CASCADE / CASCADE;
-                //   evidence/r-q107-ready-gate/ddl-fk-multi-unnamed-and-notnull-accdb-mdb 193db78bf7.a1 seq 107 ACCDB, seq 532 MDB).
-                // Unrecorded single-cascade masks (256 alone, 4096 alone), DontEnforce (2), DeleteSetNull (0x2000), and
-                // other attribute bits stay refused by name until a retained record probes them on adSchemaForeignKeys.
-                if (rel.Attributes is not (0 or (256 | 4096)))
+                if (!IsSupportedSchemaRelationship(rel, "adSchemaForeignKeys", out refusal))
                 {
-                    refusal = Failure.NotModelled(
-                        "NotModelled.AdoOpenSchemaForeignKeyAttributes",
-                        $"adSchemaForeignKeys for relationship '{rel.Name}' with attributes 0x{rel.Attributes:X} is not recorded");
                     return null;
                 }
-                bool isCascadeBoth = rel.Attributes == (256 | 4096);
-                string updateRule = isCascadeBoth ? "CASCADE" : "NO ACTION";
-                string deleteRule = isCascadeBoth ? "CASCADE" : "NO ACTION";
+                (string updateRule, string deleteRule) = ReferentialActionRules(rel.Attributes);
                 string? pkName = parentDefs.TryGetValue(rel.Table, out TableDefinition? parentDef)
                     ? ResolveReferencedUniqueIndexName(parentDef, rel, ixRules)
                     : null;
@@ -1040,7 +1029,20 @@ internal static class AdoSchema
 
     private static bool IsSupportedSchemaRelationship(Relationship rel, string schemaName, out Failure? refusal)
     {
-        if ((rel.Attributes & (2 | 256 | 4096 | 0x2000)) != 0)
+        // Exact recorded rel.Attributes across relationship-backed ADO schema rowsets
+        // (adSchemaConstraintColumnUsage(6), adSchemaKeyColumnUsage(8), adSchemaReferentialConstraints(9),
+        // adSchemaTableConstraints(10), adSchemaForeignKeys(27)):
+        // - 0 (plain enforced NO ACTION / NO ACTION; evidence/r-q54-excl-ddl-ix-cmd/ado-openschema-accdb,
+        //   evidence/r-q54-excl-ddl-ix-cmd/ado-openschema-mdb, evidence/r-oledb-odbc/schema-keys-indexes,
+        //   evidence/r-q62-ready-gate/ado-async-and-open-schema-edges-accdb b4f49df021.a1 calls 79-114,
+        //   evidence/r-q107-ready-gate/ddl-fk-multi-unnamed-and-notnull-accdb-mdb 193db78bf7.a1)
+        // - 4352 = 0x1100 = 256 | 4096 (dbRelationUpdateCascade | dbRelationDeleteCascade -> CASCADE / CASCADE;
+        //   evidence/r-q107-ready-gate/ddl-fk-multi-unnamed-and-notnull-accdb-mdb 193db78bf7.a1 seq 107/532 for 27,
+        //   evidence/r-q111-ready-gate/ado-openschema-extended-and-command-refresh-accdb-mdb 46c36f97ba.a1
+        //   calls 43-74 ACCDB and calls 211-242 Jet 4 MDB for 9, 10, 8, 6).
+        // Unrecorded masks (256 alone, 4096 alone, DontEnforce=2, Unique=1, DeleteSetNull=0x2000, and any other
+        // attribute bits) stay refused by name until a retained ACE record probes them.
+        if (rel.Attributes is not (0 or (256 | 4096)))
         {
             refusal = Failure.NotModelled(
                 "NotModelled.AdoOpenSchemaForeignKeyAttributes",
@@ -1314,6 +1316,7 @@ internal static class AdoSchema
             {
                 return null;
             }
+            (string updateRule, string deleteRule) = ReferentialActionRules(rel.Attributes);
             items.Add((rel.Name, builder.Track(
             [
                 CellNull(),
@@ -1323,8 +1326,8 @@ internal static class AdoSchema
                 CellNull(),
                 CellText(rel.Name),
                 CellText("FULL"),
-                CellText("NO ACTION"),
-                CellText("NO ACTION"),
+                CellText(updateRule),
+                CellText(deleteRule),
                 CellNull(),
             ])));
         }
@@ -1484,5 +1487,8 @@ internal static class AdoSchema
         }
         return MemoryRowSource.FromRows(TablesInfoColumns, rows);
     }
+
+    private static (string UpdateRule, string DeleteRule) ReferentialActionRules(int attributes) =>
+        attributes == (256 | 4096) ? ("CASCADE", "CASCADE") : ("NO ACTION", "NO ACTION");
 
 }

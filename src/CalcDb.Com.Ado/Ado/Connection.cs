@@ -4287,7 +4287,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
                     {
                         return NotImplemented($"{callerName} with adAsyncExecute on action query '{queryName}' (not recorded)");
                     }
-                    return ExecuteSavedAction(session, saved, cmdType, noRecords, recordsAffectedArg, explicitCommand, effectiveParams, parametersFromAppendedCollection, EmitWillExec);
+                    return ExecuteSavedAction(session, saved, cmdType, noRecords, options == AdoSqlText.AdCmdUnspecified, recordsAffectedArg, explicitCommand, effectiveParams, parametersFromAppendedCollection, EmitWillExec);
                 }
                 EmitWillExec();
                 return isAsyncExecute
@@ -4337,7 +4337,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
                     {
                         return NotImplemented($"{callerName} with adAsyncExecute on action query '{saved.Name}' (not recorded)");
                     }
-                    return ExecuteSavedAction(session, saved, cmdType, noRecords, recordsAffectedArg, explicitCommand, commandParameters, parametersFromAppendedCollection, EmitWillExec);
+                    return ExecuteSavedAction(session, saved, cmdType, noRecords, options == AdoSqlText.AdCmdUnspecified, recordsAffectedArg, explicitCommand, commandParameters, parametersFromAppendedCollection, EmitWillExec);
                 }
                 EmitWillExec();
                 return isAsyncExecute
@@ -4645,6 +4645,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
         SavedQuery query,
         int cmdType,
         bool noRecords,
+        bool optionsOmitted,
         nint recordsAffectedArg,
         CommandObject? explicitCommand,
         IReadOnlyList<AdoCommandParam>? commandParameters,
@@ -4665,7 +4666,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
         // calls 35-48 qUpdateScore, 49-65 qInsertDoc, 70-80 qDeleteDoc): ACCDB ADODB.Command with CommandType=4
         // (adCmdStoredProc), manually appended Parameters, and adExecuteNoRecords (128) executes parameterized
         // saved UPDATE/APPEND/DELETE queries, writes ByRef RecordsAffected, and returns null IDispatch.
-        bool isAccdbCommandStoredProcAction = explicitCommand is not null
+        bool isAccdbCommandStoredProcNoRecordsAction = explicitCommand is not null
             && session.Profile.Format != FileFormat.Jet4
             && cmdType == AdoSqlText.AdCmdStoredProc
             && noRecords
@@ -4673,8 +4674,26 @@ internal sealed unsafe class ConnectionObject : AdoObject
             && parametersFromAppendedCollection
             && family is QueryFamily.Update or QueryFamily.Append or QueryFamily.Delete
             && commandParameters is { Count: > 0 };
+        // evidence/r-q111-ready-gate/ado-openschema-extended-and-command-refresh-accdb-mdb (46c36f97ba.a1
+        // calls 141-150 ACCDB, calls 309-318 Jet 4 MDB): read-write server-cursor ADODB.Command with
+        // CommandType=4 (adCmdStoredProc), manually appended Parameters, and omitted Options (optionsOmitted=true,
+        // noRecords=false) executes parameterized saved UPDATE queries on both ACCDB and Jet 4 MDB, writes
+        // ByRef RecordsAffected, and returns a closed _Recordset. Unrecorded explicit Options (0, 4),
+        // CommandType!=adCmdStoredProc, read-only Mode=1, and adUseClient (3) neighbours remain refused.
+        bool isCommandStoredProcUpdateWithClosedRs = explicitCommand is not null
+            && !session.ReadOnly
+            && CursorLocationValue == 2
+            && explicitCommand.CommandTypeValue == AdoSqlText.AdCmdStoredProc
+            && cmdType == AdoSqlText.AdCmdStoredProc
+            && optionsOmitted
+            && !noRecords
+            && !explicitCommand.PreparedValue
+            && parametersFromAppendedCollection
+            && family == QueryFamily.Update
+            && commandParameters is { Count: > 0 };
+        bool isCommandStoredProcAction = isAccdbCommandStoredProcNoRecordsAction || isCommandStoredProcUpdateWithClosedRs;
 
-        if (explicitCommand is not null && !isAccdbCommandStoredProcAction && family is QueryFamily.Update or QueryFamily.Append or QueryFamily.Delete)
+        if (explicitCommand is not null && !isCommandStoredProcAction && family is QueryFamily.Update or QueryFamily.Append or QueryFamily.Delete)
         {
             RenderedSql rendered = QuerySql.Render(query);
             if (rendered.Text is { } sql)
@@ -4709,10 +4728,11 @@ internal sealed unsafe class ConnectionObject : AdoObject
                 }
             }
         }
-        if (isConnectionExecUpdate || isAccdbCommandStoredProcAction)
+        if (isConnectionExecUpdate || isCommandStoredProcAction)
         {
             // r-q50-jk44-ddl-vis/ddl-proc-create-exec-drop-accdb, ddl-proc-create-exec-drop-mdb (Connection.Execute EXEC UPDATE),
-            // and evidence/r-q84-ready-gate/ado-command-storedproc-action-and-appendchunk-accdb (ACCDB Command adCmdStoredProc).
+            // evidence/r-q84-ready-gate/ado-command-storedproc-action-and-appendchunk-accdb (ACCDB Command adCmdStoredProc, adExecuteNoRecords),
+            // and evidence/r-q111-ready-gate/ado-openschema-extended-and-command-refresh-accdb-mdb (ACCDB/MDB Command adCmdStoredProc UPDATE).
             RenderedSql rendered = QuerySql.Render(query);
             if (rendered.Text is not { } sql)
             {
@@ -4736,7 +4756,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
                 EmitFailedExecuteComplete(noRecords, explicitCommand);
                 return CallResult.Fail(mapped.Value.ComFailure);
             }
-            if (isAccdbCommandStoredProcAction && plan.Parameters.Count == 0)
+            if (isCommandStoredProcAction && plan.Parameters.Count == 0)
             {
                 return CallResult.Fail(Failure.NotModelled(
                     "NotModelled.AdoSavedActionQuery",

@@ -1965,12 +1965,15 @@ internal static unsafe class AdoCommandParameters
                 if (!isSavedQuery
                     && effectiveSql is not null
                     && (VarType)incoming.Vt == VarType.Bstr
-                    && TryFindSimpleEqualityTargetColumn(session, effectiveSql, qp.Name, requirePlainSelect: false, out longColType)
+                    && TryFindSimpleEqualityTargetColumn(session, effectiveSql, qp.Name, requirePlainSelect: false, out longColType, allowGreaterOrEqual: true)
                     && longColType == CalcDb.Format.NativeTypes.Long
                     && TryParseIntegerBstr(in incoming, out int parsedLong))
                 {
-                    // r-ado-1b/cmd-execute-args #26, r-ado-1b/param-mutate-after-append #45:
-                    // an ad-hoc SELECT ... FROM <table> WHERE <LongCol> = ? binds an integer VT_BSTR as VT_I4.
+                    // r-ado-1b/cmd-execute-args #26, r-ado-1b/param-mutate-after-append #45 (=),
+                    // evidence/r-q111-ready-gate/ado-openschema-extended-and-command-refresh-accdb-mdb
+                    // (46c36f97ba.a1 calls 156-164 ACCDB, calls 324-332 Jet 4 MDB, >=):
+                    // an ad-hoc SELECT ... FROM <table> WHERE <LongCol> = ? or <LongCol> >= ? binds an integer
+                    // VT_BSTR (e.g. from derived adVarWChar(202) Parameter.Value = 2) as VT_I4.
                     bound[i] = new NativeVariant { Vt = (ushort)VarType.I4, Int64 = (uint)parsedLong };
                 }
                 else
@@ -2002,14 +2005,21 @@ internal static unsafe class AdoCommandParameters
         string effectiveSql,
         string paramName,
         bool requirePlainSelect,
-        out byte columnTypeCode)
+        out byte columnTypeCode,
+        bool allowGreaterOrEqual = false)
     {
         columnTypeCode = 0;
         string paramKey = paramName is ['[', .., ']'] ? paramName[1..^1] : paramName;
         using CalcDb.Sql.SelectSyntax? syntax = CalcDb.Sql.SqlParser.Parse(effectiveSql, out _);
         if (syntax is not { From.Count: 1, Where: { } where }
             || syntax.From[0] is not CalcDb.Sql.NamedSource ts
-            || where.Syntax.Root is not { Kind: CalcDb.Expressions.SyntaxKind.Binary, Operation: CalcDb.Values.Scalar.ScalarOperation.Equal, Left: { Kind: CalcDb.Expressions.SyntaxKind.Name } left, Right: { Kind: CalcDb.Expressions.SyntaxKind.Name } right })
+            || where.Syntax.Root is not { Kind: CalcDb.Expressions.SyntaxKind.Binary, Left: { Kind: CalcDb.Expressions.SyntaxKind.Name } left, Right: { Kind: CalcDb.Expressions.SyntaxKind.Name } right } bin)
+        {
+            return false;
+        }
+        bool opMatches = bin.Operation == CalcDb.Values.Scalar.ScalarOperation.Equal
+            || (allowGreaterOrEqual && bin.Operation == CalcDb.Values.Scalar.ScalarOperation.GreaterOrEqual);
+        if (!opMatches)
         {
             return false;
         }
@@ -2023,7 +2033,8 @@ internal static unsafe class AdoCommandParameters
         {
             colName = left.Text;
         }
-        else if (string.Equals(left.Text, paramKey, StringComparison.OrdinalIgnoreCase))
+        else if (bin.Operation == CalcDb.Values.Scalar.ScalarOperation.Equal
+            && string.Equals(left.Text, paramKey, StringComparison.OrdinalIgnoreCase))
         {
             colName = right.Text;
         }
