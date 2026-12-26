@@ -410,7 +410,8 @@ public sealed unsafe class Wave65ComFixesTests : ComManagedTestBase
             Ok(Method(rsPks, "Close"));
             Assert.Equal(["ChildA", "ChildZ", "ParentA", "ParentB"], pks.Select(r => (string)r["TABLE_NAME"]!).ToArray());
 
-            // BUG-SMP-007 + BUG-CRB-083: adSchemaForeignKeys (27) -> FK_TABLE_NAME ASC, FK_NAME ASC, ORDINAL ASC.
+            // BUG-SMP-007 + BUG-CRB-083 + evidence/r-q107-ready-gate/ddl-fk-multi-unnamed-and-notnull-accdb-mdb
+            // (193db78bf7.a1 seq 107 ACCDB, seq 532 MDB): adSchemaForeignKeys (27) -> FK_NAME ASC, ORDINAL ASC.
             AdoRecordsetObject rsFks = Recover<AdoRecordsetObject>(Ok(Method(cn, "OpenSchema", 27)));
             List<Dictionary<string, object?>> fks = ReadAdoRows(rsFks);
             Ok(Method(rsFks, "Close"));

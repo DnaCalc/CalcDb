@@ -526,7 +526,7 @@ internal static class AdoSchema
     {
         refusal = null;
         using var builder = new SchemaRowsetBuilder();
-        var items = new List<(string FkTable, string FkName, int Ordinal, MemoryCell[] Row)>();
+        var items = new List<(string FkName, int Ordinal, MemoryCell[] Row)>();
         if (session.Relationships(out string? relErr) is not { } rels)
         {
             refusal = Failure.NotModelled(
@@ -552,17 +552,24 @@ internal static class AdoSchema
 
             foreach (Relationship rel in rels)
             {
-                // Only plain enforced NO ACTION relationships are recorded (r-q54-excl-ddl-ix-cmd/ado-openschema-accdb,
-                // r-q54-excl-ddl-ix-cmd/ado-openschema-mdb, r-oledb-odbc/schema-keys-indexes); refuse DontEnforce/CASCADE/SET NULL.
-                if ((rel.Attributes & (2 | 256 | 4096 | 0x2000)) != 0)
+                // Exact recorded rel.Attributes for adSchemaForeignKeys (27):
+                // - 0 (plain enforced NO ACTION / NO ACTION; evidence/r-q54-excl-ddl-ix-cmd/ado-openschema-accdb,
+                //   evidence/r-q54-excl-ddl-ix-cmd/ado-openschema-mdb, evidence/r-oledb-odbc/schema-keys-indexes,
+                //   evidence/r-q107-ready-gate/ddl-fk-multi-unnamed-and-notnull-accdb-mdb 193db78bf7.a1)
+                // - 4352 = 0x1100 = 256 | 4096 (dbRelationUpdateCascade | dbRelationDeleteCascade -> CASCADE / CASCADE;
+                //   evidence/r-q107-ready-gate/ddl-fk-multi-unnamed-and-notnull-accdb-mdb 193db78bf7.a1 seq 107 ACCDB, seq 532 MDB).
+                // Unrecorded single-cascade masks (256 alone, 4096 alone), DontEnforce (2), DeleteSetNull (0x2000), and
+                // other attribute bits stay refused by name until a retained record probes them on adSchemaForeignKeys.
+                if (rel.Attributes is not (0 or (256 | 4096)))
                 {
                     refusal = Failure.NotModelled(
                         "NotModelled.AdoOpenSchemaForeignKeyAttributes",
                         $"adSchemaForeignKeys for relationship '{rel.Name}' with attributes 0x{rel.Attributes:X} is not recorded");
                     return null;
                 }
-                const string updateRule = "NO ACTION";
-                const string deleteRule = "NO ACTION";
+                bool isCascadeBoth = rel.Attributes == (256 | 4096);
+                string updateRule = isCascadeBoth ? "CASCADE" : "NO ACTION";
+                string deleteRule = isCascadeBoth ? "CASCADE" : "NO ACTION";
                 string? pkName = parentDefs.TryGetValue(rel.Table, out TableDefinition? parentDef)
                     ? ResolveReferencedUniqueIndexName(parentDef, rel, ixRules)
                     : null;
@@ -571,7 +578,7 @@ internal static class AdoSchema
                 {
                     RelationshipColumn col = rel.Columns[k];
                     int ord = k + 1;
-                    items.Add((rel.ForeignTable, rel.Name, ord, builder.Track(
+                    items.Add((rel.Name, ord, builder.Track(
                     [
                         CellNull(),                  // 0 PK_TABLE_CATALOG
                         CellNull(),                  // 1 PK_TABLE_SCHEMA
@@ -596,12 +603,13 @@ internal static class AdoSchema
             }
         }
 
-        // BUG-SMP-007 (lab-smp-b2): ordered by (FK_TABLE_NAME ASC, FK_NAME ASC, ORDINAL ASC).
+        // evidence/r-q107-ready-gate/ddl-fk-multi-unnamed-and-notnull-accdb-mdb (193db78bf7.a1 seq 107 ACCDB, seq 532 MDB):
+        // ordered by (FK_NAME ASC, ORDINAL ASC) using OrdinalIgnoreCase (FK_CCA on C_Comb_Ado precedes FK_CCBA on
+        // C_CasBoth_Ado, and unnamed Rel_* constraints sort by FK_NAME regardless of FK_TABLE_NAME; punctuation-initial
+        // database-collation ordering has not been probed on adSchemaForeignKeys).
         items.Sort((a, b) =>
         {
-            int cmp = StringComparer.OrdinalIgnoreCase.Compare(a.FkTable, b.FkTable);
-            if (cmp != 0) return cmp;
-            cmp = StringComparer.OrdinalIgnoreCase.Compare(a.FkName, b.FkName);
+            int cmp = StringComparer.OrdinalIgnoreCase.Compare(a.FkName, b.FkName);
             if (cmp != 0) return cmp;
             return a.Ordinal.CompareTo(b.Ordinal);
         });
