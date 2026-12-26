@@ -846,6 +846,35 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
 
     public int KeysetCount => _rowIds.Count;
 
+    /// <summary>
+    /// True when the current row was deleted via this keyset and has not yet been removed from <see cref="_rowIds"/>
+    /// by <see cref="ConsumeDeletedCurrent"/> (<c>44e0dc019b.a1</c> calls 213-214, 586-587: <c>RecordCount</c>
+    /// immediately reflects the deletion before navigation).
+    /// </summary>
+    public bool HasUnconsumedDeletedCurrent => _deletedCurrent && !_removedFromMembership;
+
+    /// <summary>Snapshot unconsumed self-deleted row state so a failed Filter rebuild can restore it cleanly.</summary>
+    public void SaveDeletedCurrentState(out int deletedIndex, out int deletedAtDepth, out int recordStatus)
+    {
+        deletedIndex = _currentIndex;
+        deletedAtDepth = _deletedAtDepth;
+        recordStatus = _recordStatus;
+    }
+
+    /// <summary>Restore unconsumed self-deleted row state after a failed or aborted scan (no _rowIds/peer mutation).</summary>
+    public void RestoreDeletedCurrentState(int deletedIndex, int deletedAtDepth, int recordStatus)
+    {
+        DisposeOriginalSnapshot();
+        DisposeFetchedRow();
+        ClearAppendChunkState();
+        _currentIndex = deletedIndex;
+        _deletedCurrent = true;
+        _removedFromMembership = false;
+        _deletedAtDepth = deletedAtDepth;
+        _failedDelete = false;
+        _recordStatus = recordStatus;
+    }
+
     public bool HasKeysetShapeMutated => _hasKeysetShapeMutated || _deletedCurrent;
 
     public bool TrySeek(int index, out Failure? failure)

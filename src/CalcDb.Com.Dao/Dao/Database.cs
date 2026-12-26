@@ -2468,14 +2468,16 @@ internal sealed unsafe class DatabaseObject : DaoObject
     /// </summary>
     public void SqlSchemaPublished(ulong extentPages)
     {
-        _sessionIndexDistinctCounts?.Clear();
+        CatalogSnapshot before = Catalog;
         if (_workspace.Transactions.Depth > 0)
         {
             ClearSameWorkspaceOverlaySchemaCaches();
+            InvalidateChangedIndexDistinctCounts(before, Catalog);
             return;
         }
-        CatalogSnapshot before = _session.Catalog;
-        _session.SqlSchemaPublished(extentPages, IsTableHeld, () => OnSharedCatalogReloaded(before));
+        CatalogSnapshot sharedBefore = _session.Catalog;
+        _session.SqlSchemaPublished(extentPages, IsTableHeld, () => OnSharedCatalogReloaded(sharedBefore));
+        InvalidateChangedIndexDistinctCounts(sharedBefore, Catalog);
     }
 
     /// <summary>The reason a statement cannot run against this Database's current catalog, or null.</summary>
@@ -4475,6 +4477,11 @@ internal sealed unsafe class DatabaseObject : DaoObject
             {
                 index.Attach(tableDef, indexes, updatedDef, addedLogical);
                 indexes.RegisterHeld(addedLogical.Name, index);
+                // Wave 199 Open #2 (evidence/r-sort-3b/dao-index-flags seq 208[0].6,
+                // evidence/r-sort-3b/memo-index-ddl seq 140[6..7].6, evidence/r-dao-1b/index-create-readback):
+                // ACE caches DistinctCount = 0 on the open TableDef for a newly appended index
+                // until Indexes.Refresh(), TableDefs.Refresh(), or Database reopen.
+                CacheIndexDistinctCount(tableDef.Entry.Id, addedLogical.Name, 0);
             }
         }
         return accepted.Error is { } error ? EditPublication.Published(error)
@@ -4547,6 +4554,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
             {
                 return CallResult.Fail(Failure.NotImplemented(stale));
             }
+            RemoveCachedIndexDistinctCount(tableDef.Entry.Id, indexName);
             indexes.Relist();
         }
         return accepted.Error is { } error ? EditPublication.Published(error)
@@ -4639,6 +4647,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             index.Rebind(updatedDef, updatedLogical);
         }
+        RenameCachedIndexDistinctCount(tableDef.Entry.Id, oldName, newName);
         indexes.Relist(renamed: (oldName, newName));
         return CallResult.Nothing;
     }
@@ -4896,6 +4905,40 @@ internal sealed unsafe class DatabaseObject : DaoObject
     /// <see cref="SchemaWriter.SetFieldMetadata"/>, reloads the catalog and edit contexts, and refreshes the held
     /// <see cref="TableDefObject"/> and <see cref="DefinitionFieldObject"/>.
     /// </summary>
+    internal CallResult SetFieldAppendOnlyViaProperty(
+        TableDefObject tableDef,
+        DefinitionFieldObject field,
+        ColumnDescriptor column,
+        bool appendOnly,
+        bool propertyValueRead)
+    {
+        if (PrecheckFieldLvPropWrite(tableDef, nameof(FieldMetadataProperty.AppendOnly), out _, out _) is { } precheck)
+        {
+            return precheck;
+        }
+        if (!appendOnly
+            && Profile.IsAce
+            && !tableDef.IsSystem
+            && !tableDef.IsLinked
+            && !tableDef.HasBlobFailure
+            && column.TypeCode == NativeTypes.Memo
+            && column.CalculatedResultType is null)
+        {
+            bool currentlyAppendOnly = ColumnFacts.IsAppendOnly(tableDef.Blob, column);
+            // evidence/r-q110-ready-gate/ddl-compact-and-field-properties-edges-accdb-mdb (ac089f671a.a1):
+            // - calls 23, 109: Properties("AppendOnly").Value = False when already False is a no-op (0 pages changed).
+            // - calls 78-81: Properties("AppendOnly").Value = False on an unread Property wrapper when True is a no-op
+            //   (leaving AppendOnly = True), whereas after Value has been read (r-q65 18c6720253.a1 calls 231-232,
+            //   r-q-ado-misc/cx-history-appendonly-persist 22627f8f35.a1 calls 58-60) or via direct Field3.AppendOnly = False
+            //   (ac089f671a.a1 call 82), ACE clears AppendOnly via ClearMemoAppendOnly.
+            if (!currentlyAppendOnly || !propertyValueRead)
+            {
+                return CallResult.Nothing;
+            }
+        }
+        return SetFieldMetadata(tableDef, field, column, FieldMetadataProperty.AppendOnly, required: appendOnly, defaultValue: null);
+    }
+
     internal CallResult SetFieldMetadata(
         TableDefObject tableDef,
         DefinitionFieldObject field,
@@ -5401,6 +5444,51 @@ internal sealed unsafe class DatabaseObject : DaoObject
 
     internal void InvalidateIndexDistinctCounts(int entryId) =>
         _sessionIndexDistinctCounts?.Remove(entryId);
+
+    /// <summary>
+    /// Invalidate cached <c>Index.DistinctCount</c> entries only for tables dropped or schema-modified by SQL DDL,
+    /// leaving unrelated tables' cached counts intact (<c>evidence/r-sort-3b/dao-index-flags</c> <c>2189da1c72.a1</c>
+    /// seq 265 <c>208[0].6</c>: <c>CREATE TABLE DX2..DX7</c> preserves <c>DX1</c>'s cached <c>0</c> from
+    /// <c>DX1.Indexes.Append</c>).
+    /// </summary>
+    private void InvalidateChangedIndexDistinctCounts(CatalogSnapshot before, CatalogSnapshot after)
+    {
+        if (_sessionIndexDistinctCounts is not { Count: > 0 })
+        {
+            return;
+        }
+        foreach (int entryId in _sessionIndexDistinctCounts.Keys.ToArray())
+        {
+            CatalogEntry? oldEntry = before.LocalTables(Format).FirstOrDefault(e => e.Id == entryId);
+            CatalogEntry? newEntry = after.LocalTables(Format).FirstOrDefault(e => e.Id == entryId);
+            if (newEntry is null
+                || oldEntry is null
+                || oldEntry.DateUpdateBits != newEntry.DateUpdateBits
+                || !string.Equals(oldEntry.Name, newEntry.Name, StringComparison.OrdinalIgnoreCase))
+            {
+                _sessionIndexDistinctCounts.Remove(entryId);
+            }
+        }
+    }
+
+    internal void RemoveCachedIndexDistinctCount(int entryId, string indexName)
+    {
+        if (_sessionIndexDistinctCounts is not null
+            && _sessionIndexDistinctCounts.TryGetValue(entryId, out Dictionary<string, int>? tableCache))
+        {
+            tableCache.Remove(indexName);
+        }
+    }
+
+    internal void RenameCachedIndexDistinctCount(int entryId, string oldName, string newName)
+    {
+        if (_sessionIndexDistinctCounts is not null
+            && _sessionIndexDistinctCounts.TryGetValue(entryId, out Dictionary<string, int>? tableCache)
+            && tableCache.Remove(oldName, out int count))
+        {
+            tableCache[newName] = count;
+        }
+    }
 
     /// <summary>
     /// Verbatim <c>TableDef.Connect</c> string remembered for a linked table appended or refreshed on this open

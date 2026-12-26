@@ -736,6 +736,7 @@ internal sealed unsafe class PropertyObject : DaoObject
     private short _draftType;
     private byte[]? _draftPayload;
     private bool _deleted;
+    private bool _valueRead;
 
     public PropertyObject(PropertiesObject owner, int index, PropertySpec spec) : base(Decl, Vtable, owner.Engine, "DAO.Property")
     {
@@ -987,7 +988,12 @@ internal sealed unsafe class PropertyObject : DaoObject
         if (string.Equals(_spec!.Name, "AppendOnly", StringComparison.OrdinalIgnoreCase)
             && (owner as DefinitionFieldObject ?? (owner as NewFieldObject)?.AttachedField) is { } attachedField)
         {
-            return attachedField.PutAppendOnly(arg);
+            CallResult putRes = attachedField.PutAppendOnlyViaProperty(arg, _valueRead);
+            if (putRes.Failure is null && Args.TypeOf(arg) == Foundation.VarType.Bool && Args.Bool(arg, omitted: false) == true)
+            {
+                _valueRead = true;
+            }
+            return putRes;
         }
 
         return CallResult.Fail(Failure.NotModelled("NotModelled.BuiltInPropertyValuePut", $"Property.Value put on built-in property '{_spec.Name}' of {owner.Declaration.Name} is not recorded"));
@@ -1031,6 +1037,10 @@ internal sealed unsafe class PropertyObject : DaoObject
         // field-properties-enum, r-dao-1b/field-properties-enumerated, r-fix-fmt-sort/fmt2-scalar-admission-decimal); no
         // record shows another built-in's failure through Properties, so the others answer as their getter.
         CallResult result = owner.Run(getter, []);
+        if (result.Failure is null)
+        {
+            _valueRead = true;
+        }
         return owner is DefinitionFieldObject or NewFieldObject { AttachedField: not null } && _spec.Name == "Value" && result.Failure is { PublishesErrorInfo: true } failure
             ? CallResult.Fail(failure with { PublishesErrorInfo = false })
             : result;

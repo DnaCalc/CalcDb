@@ -87,8 +87,13 @@ public sealed unsafe class AdoSelectRecordCountTests
         Assert.Equal(FailureKind.NotModelled, fKeysetBadLock!.Kind);
         Assert.StartsWith("NotModelled.AdoRecordCount.CursorLock", fKeysetBadLock.Description, StringComparison.Ordinal);
 
+        // Server Dynamic+ReadOnly coerced to Static (2, 3, 1) without bookmarks is recorded by
+        // evidence/r-q110-ready-gate/edit-coercions-linked-and-ado-recordcount-edges-accdb-mdb (44e0dc019b.a1 as2e #58, as2p #125).
+        Assert.Null(RecordsetObject.ClassifyRecordCountRefusal(
+            isMdb: false, 2, 3, 1, hasBookmarks: false, AdoRecordCountSource.Select, AdoSelectShape.PlainSingleTable));
+
         Failure? fNonBookmarkBadCursor = RecordsetObject.ClassifyRecordCountRefusal(
-            isMdb: false, 2, 3, 1, hasBookmarks: false, AdoRecordCountSource.Select, AdoSelectShape.PlainSingleTable);
+            isMdb: false, 2, 3, 4, hasBookmarks: false, AdoRecordCountSource.Select, AdoSelectShape.PlainSingleTable);
         Assert.NotNull(fNonBookmarkBadCursor);
         Assert.Equal(FailureKind.NotModelled, fNonBookmarkBadCursor!.Kind);
         Assert.StartsWith("NotModelled.AdoRecordCount.CursorLock", fNonBookmarkBadCursor.Description, StringComparison.Ordinal);
@@ -420,8 +425,9 @@ public sealed unsafe class AdoSelectRecordCountTests
 
     private static void MdbAllCursorsRefuseRecordCount(string mdbPath)
     {
-        // Server MDB cursors and Connection.Execute remain refused; client static read-only (3, 3, 1) over
-        // plain single-table SELECT is recorded in evidence/r-q94-ready-gate/realworld-vba-dao-ado-idioms-accdb-mdb (19c4f19c1c.a1 call 345).
+        // Read-only (Mode=1) server MDB cursors and Connection.Execute remain refused; client static read-only (3, 3, 1)
+        // over plain single-table SELECT is recorded in evidence/r-q94-ready-gate/realworld-vba-dao-ado-idioms-accdb-mdb
+        // (19c4f19c1c.a1 call 345).
         nint cn = OpenAceConnection(mdbPath, mode: 1);
         try
         {
@@ -447,6 +453,26 @@ public sealed unsafe class AdoSelectRecordCountTests
         {
             Assert.Null(Call(cn, "Close").Failure);
             Release(cn);
+        }
+
+        // Writable MDB plain single-table SELECT on server ForwardOnly (2, 0, 1 -> -1), Keyset (2, 1, 1 -> N),
+        // Dynamic->Static (2, 2, 1 -> -1), Static (2, 3, 1 -> N), and TableDirect Keyset (2, 1, 1, 512 -> N) are recorded by
+        // evidence/r-q110-ready-gate/edit-coercions-linked-and-ado-recordcount-edges-accdb-mdb (44e0dc019b.a1 calls 536-608);
+        // unrecorded MDB shapes (e.g. GROUP BY) stay refused as NotModelled.AdoRecordCount.Mdb.
+        nint cnWrite = OpenAceConnection(mdbPath);
+        try
+        {
+            AssertRecordedCount(cnWrite, 2, 0, 1, 1, "SELECT ID FROM Items ORDER BY ID", -1);
+            AssertRecordedCount(cnWrite, 2, 1, 1, 1, "SELECT ID FROM Items ORDER BY ID", 5);
+            AssertRecordedCount(cnWrite, 2, 2, 1, 1, "SELECT ID FROM Items ORDER BY ID", -1);
+            AssertRecordedCount(cnWrite, 2, 3, 1, 1, "SELECT ID FROM Items ORDER BY ID", 5);
+            AssertRecordedCount(cnWrite, 2, 1, 1, 512, "Items", 5);
+            AssertRecordCountRefusal(cnWrite, 2, 3, 1, 1, "SELECT ID, Count(*) AS c FROM Items GROUP BY ID", "NotModelled.AdoRecordCount.Mdb");
+        }
+        finally
+        {
+            Assert.Null(Call(cnWrite, "Close").Failure);
+            Release(cnWrite);
         }
     }
 

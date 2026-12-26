@@ -511,7 +511,157 @@ public sealed class PosixLockFileAndRangeAdapterTests : IDisposable
         string orphanLock = PosixLockFile.PathFor(orphanDb);
         File.WriteAllBytes(orphanLock, PosixLockFile.Record("DEAD-HOST", "Admin"));
         Assert.False(PosixLockFile.TryReadActiveSharedHolder(orphanDb, out _, out _));
+
+        // 4a. Live Linux check: PathMatchesInode succeeds while holding PosixAdmission.Exclusive (zero sentinel lock self-conflict)
+        // and returns false once the path is unlinked and replaced with a new inode.
+        string exclProbePath = Path.Combine(_dir, "excl-inode-probe.laccdb");
+        File.WriteAllBytes(exclProbePath, PosixLockFile.Record("DEAD-HOST", "Admin"));
+        PosixOpenResult exclOpen = PosixFile.Open(exclProbePath, PosixAdmission.Exclusive);
+        Assert.True(exclOpen.Succeeded);
+        using (PosixFile exclFile = exclOpen.File!)
+        {
+            Assert.True(PosixLockFile.PathMatchesInode(exclProbePath, exclFile.Identity));
+            File.Delete(exclProbePath);
+            File.WriteAllBytes(exclProbePath, PosixLockFile.Record("NEW-HOST", "Admin"));
+            Assert.False(PosixLockFile.PathMatchesInode(exclProbePath, exclFile.Identity));
+        }
+
+        // 4b. TryDeleteOrphaned removes the orphaned .laccdb while holding PosixAdmission.Exclusive + sentinel lock.
         PosixLockFile.TryDeleteOrphaned(orphanDb);
         Assert.False(File.Exists(orphanLock));
+    }
+
+    [Fact]
+    public void Portable_PosixLockFile_PathMatchesInode_and_TryDeleteOrphaned_succeed_while_holding_Exclusive_admission()
+    {
+        var expectedIdentity = new FileIdentity("0000000000000011", "0000000000000022", "posix-dev-ino");
+        var mismatchedIdentity = new FileIdentity("0000000000000011", "0000000000000099", "posix-dev-ino");
+
+        // 1. PathMatchesInode compares (st_dev, st_ino) directly without taking any PosixAdmission locks.
+        Assert.True(PosixLockFile.PathMatchesInode(
+            "orphan.laccdb",
+            expectedIdentity,
+            static (string _, out LinuxStatInfo stat) =>
+            {
+                stat = new LinuxStatInfo(0x11UL, 0x22UL, 64L);
+                return true;
+            }));
+        Assert.False(PosixLockFile.PathMatchesInode(
+            "orphan.laccdb",
+            mismatchedIdentity,
+            static (string _, out LinuxStatInfo stat) =>
+            {
+                stat = new LinuxStatInfo(0x11UL, 0x22UL, 64L);
+                return true;
+            }));
+        Assert.False(PosixLockFile.PathMatchesInode(
+            "orphan.laccdb",
+            expectedIdentity,
+            static (string _, out LinuxStatInfo stat) =>
+            {
+                stat = default;
+                return false;
+            }));
+        Assert.False(PosixLockFile.PathMatchesInode("", expectedIdentity));
+        Assert.False(PosixLockFile.PathMatchesInode("bad\0path", expectedIdentity));
+
+        // 2. TryDeleteOrphanedCore holding PosixAdmission.Exclusive acquires [SlotLockBase, MaxSlots + 1),
+        // verifies inode via stat hook (zero admission locks), deletes the orphan path, and unlocks sentinel.
+        var fcntlOps = new List<(short Type, long Start, long Len)>();
+        bool deleted = false;
+        int statCalls = 0;
+
+        bool result = PosixLockFile.TryDeleteOrphanedCore(
+            "orphan.laccdb",
+            openExclusive: p =>
+            {
+                PosixFile fakeExclusive = PosixFile.CreateForTest(p, PosixAdmission.Exclusive, expectedIdentity);
+                fakeExclusive.FcntlForTest = (int _, int _, ref LinuxFlock fl) =>
+                {
+                    fcntlOps.Add((fl.Type, fl.Start, fl.Length));
+                    return (0, 0);
+                };
+                return new PosixOpenResult(fakeExclusive, NativeError: null, SharingViolation: false, AlreadyExists: false);
+            },
+            statForTest: (string _, out LinuxStatInfo stat) =>
+            {
+                statCalls++;
+                stat = new LinuxStatInfo(0x11UL, 0x22UL, 64L);
+                return true;
+            },
+            deletePath: _ => deleted = true);
+
+        Assert.True(result);
+        Assert.True(deleted);
+        Assert.Equal(1, statCalls);
+        Assert.Equal(2, fcntlOps.Count);
+        Assert.Equal((LinuxAbi.FWrlck, (long)PosixLockFile.SlotLockBase, PosixLockFile.MaxSlots + 1L), fcntlOps[0]);
+        Assert.Equal((LinuxAbi.FUnlck, (long)PosixLockFile.SlotLockBase, PosixLockFile.MaxSlots + 1L), fcntlOps[1]);
+
+        // 3. Inode mismatch (raced unlink/recreate) must NOT delete and must still unlock sentinel.
+        fcntlOps.Clear();
+        deleted = false;
+        bool mismatchResult = PosixLockFile.TryDeleteOrphanedCore(
+            "orphan.laccdb",
+            openExclusive: p =>
+            {
+                PosixFile fakeExclusive = PosixFile.CreateForTest(p, PosixAdmission.Exclusive, expectedIdentity);
+                fakeExclusive.FcntlForTest = (int _, int _, ref LinuxFlock fl) =>
+                {
+                    fcntlOps.Add((fl.Type, fl.Start, fl.Length));
+                    return (0, 0);
+                };
+                return new PosixOpenResult(fakeExclusive, NativeError: null, SharingViolation: false, AlreadyExists: false);
+            },
+            statForTest: (string _, out LinuxStatInfo stat) =>
+            {
+                stat = new LinuxStatInfo(0x11UL, 0x99UL, 64L);
+                return true;
+            },
+            deletePath: _ => deleted = true);
+
+        Assert.False(mismatchResult);
+        Assert.False(deleted);
+        Assert.Equal(2, fcntlOps.Count);
+        Assert.Equal(LinuxAbi.FUnlck, fcntlOps[1].Type);
+
+        // 4. Denied sentinel lock (active slot holder) must neither stat nor delete.
+        deleted = false;
+        statCalls = 0;
+        bool deniedSentinel = PosixLockFile.TryDeleteOrphanedCore(
+            "orphan.laccdb",
+            openExclusive: p =>
+            {
+                PosixFile fakeExclusive = PosixFile.CreateForTest(p, PosixAdmission.Exclusive, expectedIdentity);
+                fakeExclusive.FcntlForTest = (int _, int _, ref LinuxFlock _) => (-1, LinuxErrno.Eagain);
+                return new PosixOpenResult(fakeExclusive, NativeError: null, SharingViolation: false, AlreadyExists: false);
+            },
+            statForTest: (string _, out LinuxStatInfo stat) =>
+            {
+                statCalls++;
+                stat = new LinuxStatInfo(0x11UL, 0x22UL, 64L);
+                return true;
+            },
+            deletePath: _ => deleted = true);
+
+        Assert.False(deniedSentinel);
+        Assert.False(deleted);
+        Assert.Equal(0, statCalls);
+
+        // 5. Exclusive admission conflict (SharingViolation) must return false without touching disk.
+        bool sharingDenied = PosixLockFile.TryDeleteOrphanedCore(
+            "orphan.laccdb",
+            openExclusive: _ => new PosixOpenResult(null, LinuxErrno.Eagain, SharingViolation: true, AlreadyExists: false),
+            statForTest: (string _, out LinuxStatInfo stat) =>
+            {
+                statCalls++;
+                stat = default;
+                return false;
+            },
+            deletePath: _ => deleted = true);
+
+        Assert.False(sharingDenied);
+        Assert.False(deleted);
+        Assert.Equal(0, statCalls);
     }
 }

@@ -1,3 +1,5 @@
+using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Text;
 
 namespace CalcDb.Storage.Linux;
@@ -304,27 +306,43 @@ public sealed class PosixLockFile : IDisposable
         {
             return;
         }
-        PosixOpenResult opened = PosixFile.Open(lockPath, PosixAdmission.Exclusive);
+        _ = TryDeleteOrphanedCore(
+            lockPath,
+            static path => PosixFile.Open(path, PosixAdmission.Exclusive),
+            statForTest: null,
+            System.IO.File.Delete);
+    }
+
+    internal static bool TryDeleteOrphanedCore(
+        string lockPath,
+        Func<string, PosixOpenResult> openExclusive,
+        PathStatForTestDelegate? statForTest,
+        Action<string> deletePath)
+    {
+        PosixOpenResult opened = openExclusive(lockPath);
         if (opened.File is not { } file)
         {
-            return;
+            return false;
         }
         using (file)
         {
             PosixLockReceipt sentinel = file.TryLock(SlotLockBase, (ulong)(MaxSlots + 1), exclusive: true, wait: false);
             if (sentinel.Outcome != PosixLockOutcome.Granted)
             {
-                return;
+                return false;
             }
             try
             {
                 // Verify the path on disk still resolves to this exact inode while we hold the sentinel+all-slots
                 // exclusive OFD lock, matching Dispose() so we never unlink a live newly-created lock file.
-                if (PathMatchesInode(lockPath, file.Identity))
+                // PathMatchesInode opens O_RDONLY|O_CLOEXEC and calls fstat directly with zero PosixAdmission locks
+                // so it never conflicts with our own PosixAdmission.Exclusive sentinel lock.
+                if (PathMatchesInode(lockPath, file.Identity, statForTest))
                 {
                     try
                     {
-                        System.IO.File.Delete(lockPath);
+                        deletePath(lockPath);
+                        return true;
                     }
                     catch (IOException)
                     {
@@ -335,6 +353,7 @@ public sealed class PosixLockFile : IDisposable
                         // Read-only directory ACL: leave in place.
                     }
                 }
+                return false;
             }
             finally
             {
@@ -482,16 +501,76 @@ public sealed class PosixLockFile : IDisposable
         field[n] = 0;
     }
 
-    private static bool PathMatchesInode(string path, FileIdentity expectedIdentity)
+    internal delegate bool PathStatForTestDelegate(string path, out LinuxStatInfo stat);
+
+    /// <summary>
+    /// Verify that <paramref name="path"/> currently resolves to the same <c>(st_dev, st_ino)</c> as
+    /// <paramref name="expectedIdentity"/> by opening <c>O_RDONLY | O_CLOEXEC</c> and calling <c>fstat(2)</c>
+    /// directly without acquiring any <see cref="PosixAdmission"/> OFD locks (so callers holding
+    /// <see cref="PosixAdmission.Exclusive"/> never self-conflict on <see cref="PosixFile.ExclusiveGateOffset"/>).
+    /// </summary>
+    internal static bool PathMatchesInode(
+        string path,
+        FileIdentity expectedIdentity,
+        PathStatForTestDelegate? statForTest = null)
     {
-        PosixOpenResult verify = PosixFile.Open(path, PosixAdmission.SharedReadOnly);
-        if (verify.File is not { } verifyFile)
+        if (string.IsNullOrEmpty(path) || path.Contains('\0'))
         {
             return false;
         }
-        using (verifyFile)
+
+        LinuxStatInfo stat;
+        if (statForTest is not null)
         {
-            return verifyFile.Identity == expectedIdentity;
+            if (!statForTest(path, out stat))
+            {
+                return false;
+            }
+        }
+        else if (!TryReadPathStatNoLock(path, out stat))
+        {
+            return false;
+        }
+
+        var actualIdentity = new FileIdentity(
+            stat.Device.ToString("x16", CultureInfo.InvariantCulture),
+            stat.Inode.ToString("x16", CultureInfo.InvariantCulture),
+            "posix-dev-ino");
+        return actualIdentity == expectedIdentity;
+    }
+
+    private static bool TryReadPathStatNoLock(string path, out LinuxStatInfo stat)
+    {
+        stat = default;
+        if (!OperatingSystem.IsLinux() || !LinuxStatLayout.IsSupportedArchitecture(RuntimeInformation.ProcessArchitecture))
+        {
+            return false;
+        }
+
+        int fd;
+        while (true)
+        {
+            fd = LinuxLibc.Open(path, LinuxAbi.ORdonly | LinuxAbi.OCloexec, 0u);
+            if (fd >= 0)
+            {
+                break;
+            }
+            int err = Marshal.GetLastPInvokeError();
+            if (err == LinuxErrno.Eintr)
+            {
+                continue;
+            }
+            return false;
+        }
+
+        try
+        {
+            return LinuxLibc.ReadStat(fd, out stat, out _) == 0;
+        }
+        finally
+        {
+            // Per Linux close(2), close always releases the fd even on EINTR and must never be retried.
+            _ = LinuxLibc.Close(fd);
         }
     }
 
