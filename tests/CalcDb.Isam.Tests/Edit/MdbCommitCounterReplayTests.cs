@@ -590,34 +590,39 @@ public sealed class MdbCommitCounterReplayTests
             AssertBytesEqual("dml-delete-mdb/after-del3-close (pg6)", ace["pg6"], current);
         }
 
-        // Session 4: emptying a data page in an MDB file stays refused by the non-counter RowWriter gate
-        // (R-FMT-2 Overflow / deletion and Map ownership; file stays byte-identical on refusal).
+        // Session 4: emptying a data page in an MDB file inside an explicit BeginTrans stays refused by the
+        // non-counter RowWriter gate (autocommit depth-0 / dbFailOnError SQL DELETE emptying an MDB data page is
+        // recorded in evidence/r-q104-ready-gate/ddl-unique-fk-and-alter-constraints-accdb-mdb and
+        // evidence/r-q111-ready-gate/allocator-lval-replace-and-txn-rollback-pages-accdb-mdb; explicit BeginTrans
+        // stays refused and leaves the file byte-identical).
         using (var s = new MdbSession(current))
         {
             byte[] beforeEmpty = s.File.Snapshot();
-            using StatementScope stmt = s.Workspace.BeginStatement();
             Assert.Null(s.Workspace.BeginTrans());
-            (TableDefinition td, TableEditContext ctx, TableCursor cursor, EditFrame frame) = s.OpenTable("T");
-            using (ctx.Semantics)
-            using (cursor)
-            using (frame)
+            using (StatementScope stmt = s.Workspace.BeginStatement())
             {
-                List<byte[]> targets = [];
-                for (cursor.MoveFirst(); !cursor.Eof; cursor.MoveNext())
+                (TableDefinition td, TableEditContext ctx, TableCursor cursor, EditFrame frame) = s.OpenTable("T");
+                using (ctx.Semantics)
+                using (cursor)
+                using (frame)
                 {
-                    targets.Add(cursor.GetBookmark(out _)!);
+                    List<byte[]> targets = [];
+                    for (cursor.MoveFirst(); !cursor.Eof; cursor.MoveNext())
+                    {
+                        targets.Add(cursor.GetBookmark(out _)!);
+                    }
+                    Assert.Equal(2, targets.Count);
+                    Assert.Null(cursor.SetBookmark(targets[0]));
+                    Assert.True(frame.Delete().Succeeded);
+                    Assert.Null(cursor.SetBookmark(targets[1]));
+                    UpdateOutcome emptied = frame.Delete();
+                    Assert.False(emptied.Succeeded);
+                    Assert.Equal(MutationOpen.Publication, emptied.Open);
+                    Assert.Contains("emptying data page", emptied.Detail);
                 }
-                Assert.Equal(2, targets.Count);
-                Assert.Null(cursor.SetBookmark(targets[0]));
-                Assert.True(frame.Delete().Succeeded);
-                Assert.Null(cursor.SetBookmark(targets[1]));
-                UpdateOutcome emptied = frame.Delete();
-                Assert.False(emptied.Succeeded);
-                Assert.Equal(MutationOpen.Publication, emptied.Open);
-                Assert.Contains("emptying data page", emptied.Detail);
+                Assert.True(stmt.Complete().Succeeded);
             }
             Assert.True(s.Workspace.Rollback().Succeeded);
-            Assert.True(stmt.Complete().Succeeded);
             Assert.Equal(beforeEmpty, s.File.Snapshot());
         }
     }

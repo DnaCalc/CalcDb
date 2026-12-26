@@ -2919,8 +2919,10 @@ public sealed class EditFrame : IDisposable
                     allowComplexParentDelete: hasComplexColumns,
                     allowAppendOnlyParentDelete: s.HasAppendOnlyColumns && hasComplexColumns,
                     allowEmptyMemoSingleLvalReleaseAtClose: _workspace.InStatement && _workspace.IsExclusiveSession(writer.File) && !_workspace.InExplicitTransaction && _workspace.InAutocommitFailOnErrorStatementLevel,
-                    allowMdbEmptiedDataPageRelease: _workspace.InStatement && _workspace.Depth == 0 && _workspace.IsExclusiveSession(writer.File),
-                    allowMdbSinglePageEmpty: _workspace.InStatement && _workspace.Depth == 0)
+                    allowMdbEmptiedDataPageRelease: _workspace.InStatement
+                        && ((_workspace.Depth == 0 && _workspace.IsExclusiveSession(writer.File))
+                            || _workspace.InAutocommitFailOnErrorStatementLevel),
+                    allowMdbSinglePageEmpty: _workspace.InStatement && (_workspace.Depth == 0 || _workspace.InAutocommitFailOnErrorStatementLevel))
                 : new CompiledChange(null, "no physical compiler for this table");
             if (physical.Change is null && _table.Writer is not null)
             {

@@ -928,7 +928,28 @@ public sealed partial class SchemaWriter
             && request.Fields.Skip(1).All(static f =>
                 !f.AutoIncr
                 && f.Type is NewFieldType.Byte or NewFieldType.Short or NewFieldType.Double or NewFieldType.DateTime or NewFieldType.Text);
-        if (exclusiveSession && request.Route == SchemaRoute.Dao && !isExcl1Long && !isExclCounterText && !isExclCounterScalarProps && !isExclGuidAutoIncr && !isExclCalculated && !isExclLongWithDraftPk && !isExclCounterWithDraftIndexes && !allowExclusiveMultiFieldRollbackPrefix)
+        // evidence/r-q110-ready-gate/ddl-compact-and-field-properties-edges-accdb-mdb (ac089f671a.a1 calls 289-324, hfpm0 TFp):
+        // exclusive Jet 4 MDB DAO TableDefs.Append starting with Long plus non-indexed scalar Text/Currency/DateTime columns
+        // and draft field properties (Required, AllowZeroLength, DefaultValue, ValidationRule, ValidationText).
+        bool isExclJet4MdbLongScalarProps = isJet4Mdb
+            && request.Fields.Count >= 2
+            && request.Fields[0].Type == NewFieldType.Long
+            && !request.Fields[0].Required
+            && !request.Fields[0].AllowZeroLength
+            && request.Fields[0].DefaultValue is null
+            && request.Fields[0].ValidationRule is null
+            && request.Fields[0].ValidationText is null
+            && request.AllIndexes.Count == 0
+            && !request.HasForeignKeys
+            && request.CheckConstraint is null
+            && request.ValidationRule is null
+            && request.ValidationText is null
+            && request.Fields.Skip(1).All(static f =>
+                f.Expression is null
+                && !f.AutoIncr
+                && (f.Type == NewFieldType.Text
+                    || (f.Type is NewFieldType.Currency or NewFieldType.DateTime && f.DefaultValue is not null)));
+        if (exclusiveSession && request.Route == SchemaRoute.Dao && !isExcl1Long && !isExclCounterText && !isExclCounterScalarProps && !isExclJet4MdbLongScalarProps && !isExclGuidAutoIncr && !isExclCalculated && !isExclLongWithDraftPk && !isExclCounterWithDraftIndexes && !allowExclusiveMultiFieldRollbackPrefix)
         {
             return new SchemaRefusal(null, $"DAO TableDefs.Append with {request.Fields.Count} field(s) (first {request.Fields[0].Type}) in an exclusive session is not recorded (evidence/r-q41-create-session-counter/ddl-tabledefs-append-* records 1 Long field; r-q57-ready-gate/tdef-append-excl-counter-accdb records ACCDB Counter + Text; r-q61 records ACCDB calculated and GUID AutoIncr 3001; r-q77 records ACCDB Counter + scalar with 1-2 draft indexes)");
         }
@@ -1087,7 +1108,7 @@ public sealed partial class SchemaWriter
                 }
                 return new SchemaRefusal(null, $"AutoIncr flag on {f.Type} field {f.Name}: use NewFieldType.Counter for Long AutoNumber");
             }
-            bool bypassExclPropCheck = allowExclusiveMultiFieldRollbackPrefix || isExclCalculated || isExclCounterScalarProps;
+            bool bypassExclPropCheck = allowExclusiveMultiFieldRollbackPrefix || isExclCalculated || isExclCounterScalarProps || isExclJet4MdbLongScalarProps;
             if (f.AllowZeroLength)
             {
                 if (request.Route != SchemaRoute.Dao || (exclusiveSession && !bypassExclPropCheck) || f.Type is not (NewFieldType.Text or NewFieldType.Memo))
@@ -5184,9 +5205,19 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"CREATE INDEX on {request.Route} route (only SQL, ADO, and DAO Indexes.Append are recorded: r-q11, r-q21-ddl-types, r-q34-ddl-sweep, r-q52-ddl-make-domain)"), default, _pageCount);
         }
-        if (isJet4Mdb && request.Route == SchemaRoute.Ado)
+        bool isRecordedAdoMemoCreateIndex = request.Route == SchemaRoute.Ado
+            && !workspace.IsExclusiveSession(_cache)
+            && !request.FromAlterTableConstraint
+            && !request.Index.Unique
+            && !request.Index.PrimaryKey
+            && !request.Index.DisallowNull
+            && !request.Index.IgnoreNull
+            && !request.Index.IsGeneratedName
+            && request.Index.Fields.Count == 1
+            && (request.Index.Descending is null || request.Index.Descending.All(d => !d));
+        if (isJet4Mdb && request.Route == SchemaRoute.Ado && !isRecordedAdoMemoCreateIndex)
         {
-            return new SchemaOutcome(new SchemaRefusal(null, "CREATE INDEX on a Jet 4 MDB via ADO is not recorded (only DAO/SQL is recorded: evidence/r-q34-ddl-sweep/*-mdb-dao)"), default, _pageCount);
+            return new SchemaOutcome(new SchemaRefusal(null, "CREATE INDEX on a Jet 4 MDB via ADO is not recorded (only DAO/SQL is recorded: evidence/r-q34-ddl-sweep/*-mdb-dao; ADO single-column ascending non-unique Memo is recorded in evidence/r-q111-ready-gate/sort-multipage-len-series-and-memo-alter-keep-pages-accdb-mdb)"), default, _pageCount);
         }
         if (FindTable(request.Table) is not { } entry)
         {
@@ -5310,6 +5341,14 @@ public sealed partial class SchemaWriter
         bool hasNonCurrencyExtendedKeyType = false;
         bool field0IsText = false;
         bool field1IsDateTime = false;
+        bool isRecorded2ColMixedTextPartner = request.Route == SchemaRoute.Sql
+            && !request.FromAlterTableConstraint
+            && !index.Unique
+            && !index.PrimaryKey
+            && !index.DisallowNull
+            && !index.IgnoreNull
+            && (index.Descending is null || index.Descending.All(d => !d))
+            && index.Fields.Count == 2;
         string[] tableColNames = [.. table.Columns.Select(c => c.Name)];
         for (int fIdx = 0; fIdx < index.Fields.Count; fIdx++)
         {
@@ -5317,17 +5356,25 @@ public sealed partial class SchemaWriter
             if (TryMatchFieldName(fieldName, tableColNames, out int colIdx, out _) && colIdx >= 0)
             {
                 byte tc = table.Columns[colIdx].TypeCode;
-                if (fIdx == 0 && tc == NativeTypes.Text)
+                if (fIdx == 0)
                 {
-                    field0IsText = true;
+                    field0IsText = tc == NativeTypes.Text;
+                    if (!field0IsText)
+                    {
+                        isRecorded2ColMixedTextPartner = false;
+                    }
                 }
-                else if (fIdx == 1 && tc == NativeTypes.DateTime)
+                else if (fIdx == 1)
                 {
-                    field1IsDateTime = true;
+                    field1IsDateTime = tc == NativeTypes.DateTime;
+                    if (tc is not (NativeTypes.Double or NativeTypes.Currency or NativeTypes.DateTime or NativeTypes.Guid or NativeTypes.Boolean))
+                    {
+                        isRecorded2ColMixedTextPartner = false;
+                    }
                 }
                 if (tc is NativeTypes.Double or NativeTypes.DateTime or NativeTypes.Guid or NativeTypes.Memo
                     or NativeTypes.Numeric or NativeTypes.Binary or NativeTypes.BigInt or NativeTypes.ExtendedDateTime
-                    or NativeTypes.Currency)
+                    or NativeTypes.Currency or NativeTypes.Boolean)
                 {
                     isExtendedKeyType = true;
                     if (tc != NativeTypes.Memo)
@@ -5353,9 +5400,14 @@ public sealed partial class SchemaWriter
                 }
             }
         }
-        if (!hasNonCurrencyExtendedKeyType && isExtendedKeyType && (isJet4Mdb || request.Route != SchemaRoute.Sql || index.Unique || index.PrimaryKey || index.DisallowNull || index.IgnoreNull))
+        bool isRecordedAdoSingleMemoIndex = isRecordedAdoMemoCreateIndex && isExtendedKeyType && !hasNonMemoExtendedKeyType;
+        if (isJet4Mdb && request.Route == SchemaRoute.Ado && !isRecordedAdoSingleMemoIndex)
         {
-            return new SchemaOutcome(new SchemaRefusal(null, $"CREATE INDEX on Currency with {(isJet4Mdb ? "Jet 4 MDB" : $"{request.Route}/Unique/Primary/DisallowNull/IgnoreNull")} is not recorded (3b32fa1655.a1 records shared ACCDB SQL non-unique DESC only)"), default, _pageCount);
+            return new SchemaOutcome(new SchemaRefusal(null, "CREATE INDEX on a Jet 4 MDB via ADO is recorded only for single-column ascending non-unique Memo (evidence/r-q111-ready-gate/sort-multipage-len-series-and-memo-alter-keep-pages-accdb-mdb)"), default, _pageCount);
+        }
+        if (!hasNonCurrencyExtendedKeyType && isExtendedKeyType && !isRecorded2ColMixedTextPartner && (isJet4Mdb || request.Route != SchemaRoute.Sql || index.Unique || index.PrimaryKey || index.DisallowNull || index.IgnoreNull))
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"CREATE INDEX on Currency with {(isJet4Mdb ? "Jet 4 MDB" : $"{request.Route}/Unique/Primary/DisallowNull/IgnoreNull")} is not recorded (3b32fa1655.a1 records shared ACCDB SQL non-unique DESC only; evidence/r-q111-ready-gate/sort-multipage-len-series-and-memo-alter-keep-pages-accdb-mdb records 2-column ascending (Text, Currency) on ACCDB/MDB)"), default, _pageCount);
         }
         bool isSingleAscDaoAccdb = request.Route == SchemaRoute.Dao
             && !isJet4Mdb
@@ -5381,9 +5433,9 @@ public sealed partial class SchemaWriter
             && !index.DisallowNull
             && !index.IgnoreNull
             && TryFindMatchingPhysicalIndex(table, index, out _);
-        if (isExtendedKeyType && request.Route != SchemaRoute.Sql && !allowedDaoExtendedAccdb && !allowedDaoMemoMdb)
+        if (isExtendedKeyType && request.Route != SchemaRoute.Sql && !allowedDaoExtendedAccdb && !allowedDaoMemoMdb && !isRecordedAdoSingleMemoIndex)
         {
-            return new SchemaOutcome(new SchemaRefusal(null, $"CREATE INDEX via {request.Route} on extended key type is not recorded (evidence/r-q44, r-q47, r-q49, r-q51 record DAO/SQL only)"), default, _pageCount);
+            return new SchemaOutcome(new SchemaRefusal(null, $"CREATE INDEX via {request.Route} on extended key type is not recorded (evidence/r-q44, r-q47, r-q49, r-q51 record DAO/SQL; evidence/r-q111-ready-gate/sort-multipage-len-series-and-memo-alter-keep-pages-accdb-mdb records ADO single-column ascending non-unique Memo)"), default, _pageCount);
         }
         if (!hasNonMemoExtendedKeyType && isExtendedKeyType && (isJet4Mdb || workspace.IsExclusiveSession(_cache))
             && (request.FromAlterTableConstraint || index.Fields.Count != 1 || (index.Descending is not null && index.Descending.Any(d => d))))
@@ -5394,16 +5446,17 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, "CREATE INDEX on BigInt or DateTime2 on Jet 4 MDB is not valid (ACCDB-only types)"), default, _pageCount);
         }
-        if (table.LongValueMaps.Count > 0 && request.Route == SchemaRoute.Ado)
+        if (table.LongValueMaps.Count > 0 && request.Route == SchemaRoute.Ado && !isRecordedAdoSingleMemoIndex)
         {
-            return new SchemaOutcome(new SchemaRefusal(null, "CREATE INDEX via ADO on a table with LVAL column(s) is not recorded (only DAO/SQL is recorded: evidence/r-q21-ddl-types/ix-on-table-with-memo, evidence/r-q43-schema-lval-index/ix-lval-*)"), default, _pageCount);
+            return new SchemaOutcome(new SchemaRefusal(null, "CREATE INDEX via ADO on a table with LVAL column(s) is not recorded (only DAO/SQL is recorded: evidence/r-q21-ddl-types/ix-on-table-with-memo, evidence/r-q43-schema-lval-index/ix-lval-*; ADO single-column ascending non-unique Memo is recorded in evidence/r-q111-ready-gate/sort-multipage-len-series-and-memo-alter-keep-pages-accdb-mdb)"), default, _pageCount);
         }
         if (index.Fields.Count == 2
             && !hasNonDateTimeExtendedKeyType
             && isExtendedKeyType
+            && !isRecorded2ColMixedTextPartner
             && table.RowCount > 0)
         {
-            return new SchemaOutcome(new SchemaRefusal(null, $"CREATE INDEX '{index.Name}' on populated 2-column DateTime table '{entry.Name}' is not recorded (r-cplx-rebuild/create-rb-rich2-* and evidence/r-q105-ready-gate/ddl-datetime-and-composite-pk-index-accdb-mdb create 2-column DateTime indexes on empty tables only)"), default, _pageCount);
+            return new SchemaOutcome(new SchemaRefusal(null, $"CREATE INDEX '{index.Name}' on populated 2-column DateTime table '{entry.Name}' is not recorded (r-cplx-rebuild/create-rb-rich2-* and evidence/r-q105-ready-gate/ddl-datetime-and-composite-pk-index-accdb-mdb create 2-column DateTime indexes on empty tables only; evidence/r-q111-ready-gate/sort-multipage-len-series-and-memo-alter-keep-pages-accdb-mdb records populated ascending (Text, DateTime))"), default, _pageCount);
         }
         if (isJet4Mdb && table.RowCount > 0 && request.Route != SchemaRoute.Dao && !isExtendedKeyType
             && index.Descending is not null && index.Descending.Any(d => d)
@@ -8151,13 +8204,25 @@ public sealed partial class SchemaWriter
             // TNum_IdxEmp, TNum_Idx, TNum_Pk on ACCDB & Jet 4 MDB):
             // shared SQL ALTER COLUMN LONG -> DOUBLE admits a single-column ascending non-FK index (empty or populated) or
             // empty single-column PK, replacing its map slot and rebuilding its single-page leaf with Double keys.
+            // evidence/r-q111-ready-gate/sort-multipage-len-series-and-memo-alter-keep-pages-accdb-mdb (63802b5fea.a1 calls 201,
+            // 232, 280, 301 MM_Dao, MM_Ado on ACCDB & Jet 4 MDB):
+            // shared SQL ALTER COLUMN narrowing an indexed variable TEXT column (plain ascending single-column index 0x80)
+            // truncates rows and rebuilds the single-page leaf with truncated Text keys; ADO refuses ACE 3163 when any row exceeds TargetSize.
             bool canTryIndexedLongToDouble = !isExclusive
                 && request.Route == SchemaRoute.Sql
                 && request.DefaultValue is null
                 && !request.SetRequired
                 && col.TypeCode == NativeTypes.Long
                 && targetType == NewFieldType.Double;
-            if (!canTryIndexedLongToDouble)
+            bool canTryIndexedTextNarrow = !isExclusive
+                && request.Route is SchemaRoute.Sql or SchemaRoute.Ado
+                && request.DefaultValue is null
+                && !request.SetRequired
+                && col.TypeCode == NativeTypes.Text
+                && !col.IsFixed
+                && targetType == NewFieldType.Text
+                && request.TargetSize * 2 < col.Length;
+            if (!canTryIndexedLongToDouble && !canTryIndexedTextNarrow)
             {
                 return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN on indexed column '{col.Name}' is not recorded"), default, _pageCount);
             }
@@ -8179,7 +8244,8 @@ public sealed partial class SchemaWriter
                 && targetPi.Flags == PlainIndexFlags
                 && targetPi.Columns.Count == 1
                 && targetPi.Columns[0].Ascending;
-            bool isRecordedEmptyPkIndex = table.RowCount == 0
+            bool isRecordedEmptyPkIndex = canTryIndexedLongToDouble
+                && table.RowCount == 0
                 && logicalsOnPi.Count == 1
                 && logicalsOnPi[0].IndexType == _d.IndexDescriptor.PrimaryKeyType
                 && targetPi.Flags == PrimaryKeyIndexFlags
@@ -8187,7 +8253,7 @@ public sealed partial class SchemaWriter
                 && targetPi.Columns[0].Ascending;
             if (!isRecordedPlainAscIndex && !isRecordedEmptyPkIndex)
             {
-                return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN LONG -> DOUBLE on indexed column '{col.Name}' (logicals={logicalsOnPi.Count}, flags=0x{targetPi.Flags:X2}, cols={targetPi.Columns.Count}, rows={table.RowCount}) is not recorded (evidence/r-q107-ready-gate/ddl-alter-column-and-constraint-edges-accdb-mdb records single-column plain ascending index 0x80 and empty PK 0x89)"), default, _pageCount);
+                return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN on indexed column '{col.Name}' (logicals={logicalsOnPi.Count}, flags=0x{targetPi.Flags:X2}, cols={targetPi.Columns.Count}, rows={table.RowCount}) is not recorded (evidence/r-q107-ready-gate/ddl-alter-column-and-constraint-edges-accdb-mdb and evidence/r-q111-ready-gate/sort-multipage-len-series-and-memo-alter-keep-pages-accdb-mdb record single-column plain ascending index 0x80 and empty Long->Double PK 0x89)"), default, _pageCount);
             }
         }
         if ((col.ExtendedFlags & 0x01) != 0)
@@ -8215,15 +8281,16 @@ public sealed partial class SchemaWriter
             && (targetType == NewFieldType.Byte || (isJet4Mdb && targetType == NewFieldType.Short));
         bool isSharedSqlNumericChain = isSharedSqlNumericSuccess || isSharedSqlNumericOverflowOnly;
         // evidence/r-q107-ready-gate/ddl-alter-column-and-constraint-edges-accdb-mdb (12d4695c51.a1 calls 119-122, 335-338
-        // TTxt_Ado, TTxt_WithNull; calls 175, 365 TNum_AdoPop):
-        // shared ADO admits Text widen+NOT NULL, Text narrow (failing ACE 3163 when any row exceeds TargetSize), and Long -> Double.
+        // TTxt_Ado, TTxt_WithNull; calls 175, 365 TNum_AdoPop);
+        // evidence/r-q111-ready-gate/sort-multipage-len-series-and-memo-alter-keep-pages-accdb-mdb (63802b5fea.a1 calls 230,
+        // 232, 299, 301 MM2_Ado, MM_Ado on ACCDB & Jet 4 MDB):
+        // shared ADO admits Text widen+NOT NULL, Text/Memo narrow to Text (failing ACE 3163 when any row exceeds TargetSize), and Long -> Double.
         bool isAdoTextNarrowing3163Check = !isExclusive
             && request.Route == SchemaRoute.Ado
             && request.DefaultValue is null
-            && col.TypeCode == NativeTypes.Text
-            && !col.IsFixed
             && targetType == NewFieldType.Text
-            && request.TargetSize * 2 < col.Length;
+            && ((col.TypeCode == NativeTypes.Text && !col.IsFixed && request.TargetSize * 2 < col.Length)
+                || (!request.SetRequired && col.TypeCode == NativeTypes.Memo));
         bool isAdoTextWidenNotNull = !isExclusive
             && request.Route == SchemaRoute.Ado
             && request.DefaultValue is null
@@ -8410,9 +8477,14 @@ public sealed partial class SchemaWriter
             }
             if (targetType == NewFieldType.Text)
             {
-                if (lvOwned.Count > 1 || lvFree.Count > 1 || !lvFree.All(lvOwned.Contains))
+                // evidence/r-q100-ready-gate/ddl-alter-and-multidrop-edges-accdb-mdb (d63ac5c958.a1 accdb-after-g2-alter,
+                // mdb-after-g2-alter): 0 or 1 LVAL page;
+                // evidence/r-q111-ready-gate/sort-multipage-len-series-and-memo-alter-keep-pages-accdb-mdb (63802b5fea.a1
+                // hma0 -> hma1, hmm0 -> hmm1 MM2_Dao): multi-page LVAL chains + single-row LVAL pages are all released
+                // in page 1 at Close when converting Memo -> Text(255).
+                if (!lvFree.All(lvOwned.Contains))
                 {
-                    return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN '{col.Name}' from Memo to Text with multi-page or mismatched LVAL maps ({lvOwned.Count} owned, {lvFree.Count} free) is not recorded (evidence/r-q100-ready-gate/ddl-alter-and-multidrop-edges-accdb-mdb records 0 or 1 LVAL page)"), default, _pageCount);
+                    return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN '{col.Name}' from Memo to Text with mismatched LVAL maps ({lvOwned.Count} owned, {lvFree.Count} free) is not recorded"), default, _pageCount);
                 }
                 if (lvOwned.Count > 0)
                 {
@@ -8770,9 +8842,20 @@ public sealed partial class SchemaWriter
                     }
                     if (indexedPhysIdx >= 0)
                     {
-                        NativeValue newKeyVal = oldVal.Kind == NativeKind.Null
-                            ? NativeValue.Null
-                            : new NativeValue(NativeKind.Double) { Bits = BitConverter.DoubleToUInt64Bits((double)oldVal.Integer) };
+                        NativeValue newKeyVal;
+                        if (oldVal.Kind == NativeKind.Null)
+                        {
+                            newKeyVal = NativeValue.Null;
+                        }
+                        else if (targetType == NewFieldType.Double)
+                        {
+                            newKeyVal = new NativeValue(NativeKind.Double) { Bits = BitConverter.DoubleToUInt64Bits((double)oldVal.Integer) };
+                        }
+                        else
+                        {
+                            string rawKeyText = oldVal.Text ?? "";
+                            newKeyVal = new NativeValue(NativeKind.Text) { Text = rawKeyText.Length > request.TargetSize ? rawKeyText[..request.TargetSize] : rawKeyText };
+                        }
                         byte[]? encodedKey = IndexEntryInsert.EncodeKey(rebuiltIdxCols!, rebuiltIdxSpecs!, [newKeyVal], out string? keyFail);
                         if (encodedKey is null)
                         {
@@ -18779,10 +18862,11 @@ public sealed partial class SchemaWriter
 
         // Match parent target index: PRIMARY KEY or ascending non-PK UNIQUE index
         // (evidence/r-q47-bigint-expr-edges/rel-mismatch-3368-*: DAO UX_P_S on P.S TEXT(10);
-        // evidence/r-q104-ready-gate/ddl-unique-fk-and-alter-constraints-accdb-mdb: SQL CUniq -> PUniq(Code) & ADO CUniq2 -> PUniq(P1, P2)).
+        // evidence/r-q104-ready-gate/ddl-unique-fk-and-alter-constraints-accdb-mdb: SQL CUniq -> PUniq(Code) Text & ADO CUniq2 -> PUniq(P1, P2);
+        // evidence/r-q111-ready-gate/sort-multipage-len-series-and-memo-alter-keep-pages-accdb-mdb: SQL CSub -> PUq(Code) Long on ACCDB & Jet 4 MDB).
         bool allowSqlAdoUniqueTarget = !isDao
             && !isSelfRef
-            && ((route == SchemaRoute.Sql && !isAlterTable && fk.Fields.Count == 1 && matchedChildCols[0].TypeCode == NativeTypes.Text)
+            && ((route == SchemaRoute.Sql && !isAlterTable && fk.Fields.Count == 1 && matchedChildCols[0].TypeCode is NativeTypes.Text or NativeTypes.Long)
                 || (route == SchemaRoute.Ado && isAlterTable && !isJet4Mdb && fk.Fields.Count == 2 && fk.OnDeleteCascade && !fk.OnUpdateCascade && matchedChildCols.All(static c => c.TypeCode == NativeTypes.Long)));
         LogicalIndex? parentTargetLogical = null;
         PhysicalIndex? parentTargetPhys = null;
@@ -20580,6 +20664,8 @@ public sealed partial class SchemaWriter
                             && keyCols.All(c => c.TypeCode is NativeTypes.Long or NativeTypes.Text))
                         || (!index.Unique && keySpecs.All(k => k.Ascending)
                             && ((keyCols.Length == 2 && keyCols[0].TypeCode == NativeTypes.Double && keyCols[1].TypeCode == NativeTypes.Text)
+                                || (keyCols.Length == 2 && keyCols[0].TypeCode == NativeTypes.Text
+                                    && keyCols[1].TypeCode is NativeTypes.Double or NativeTypes.Currency or NativeTypes.DateTime or NativeTypes.Guid or NativeTypes.Boolean)
                                 || (keyCols.Length == 3 && keyCols[0].TypeCode == NativeTypes.Text && keyCols[1].TypeCode == NativeTypes.Long && keyCols[2].TypeCode == NativeTypes.Double)))
                         // r-sql-1/create-accdb-main (#462) & r-sql-1/create-mdb-main (#462): IX_AGI_gd ON AGI (g, d DESC)
                         // over populated 32-row table with 5 Null trailing d values (leading g always non-Null).
@@ -22585,7 +22671,7 @@ public sealed partial class SchemaWriter
             }
             if (allowExtendedCreateIndexTypes && tc is NativeTypes.Double or NativeTypes.DateTime or NativeTypes.Guid or NativeTypes.Memo
                 or NativeTypes.Numeric or NativeTypes.Binary or NativeTypes.BigInt or NativeTypes.ExtendedDateTime
-                or NativeTypes.Currency)
+                or NativeTypes.Currency or NativeTypes.Boolean)
             {
                 bool ascSingle = index.Fields.Count == 1 && !(index.Descending is { Count: > 0 } && index.Descending[0]);
                 bool allowedDoubleIgnoreNull = tc == NativeTypes.Double && index.IgnoreNull && !index.PrimaryKey && !index.DisallowNull && ascSingle
@@ -22622,10 +22708,17 @@ public sealed partial class SchemaWriter
                 bool allowedMixedTextMemo = tc == NativeTypes.Memo && index.Fields.Count == 2 && sqlNonUniqueAsc
                     && ((matchedFields[0].TypeCode == NativeTypes.Text && matchedFields[1].TypeCode == NativeTypes.Memo)
                         || (matchedFields[0].TypeCode == NativeTypes.Memo && matchedFields[1].TypeCode == NativeTypes.Text));
+                // evidence/r-q111-ready-gate/sort-multipage-len-series-and-memo-alter-keep-pages-accdb-mdb (63802b5fea.a1
+                // calls 321-325, 332-336, 378-382, 389-393; hxa, hxm):
+                // ACCDB & Jet 4 MDB SQL non-unique ascending 2-column CREATE INDEX on (Text, Double|Currency|DateTime|Guid|YesNo).
+                bool allowed2ColMixedTextPartner = index.Fields.Count == 2 && sqlNonUniqueAsc
+                    && matchedFields[0].TypeCode == NativeTypes.Text
+                    && matchedFields[1].TypeCode is NativeTypes.Double or NativeTypes.Currency or NativeTypes.DateTime or NativeTypes.Guid or NativeTypes.Boolean;
                 if (!allowedMixedLongDouble && !allowedTextAscDateTimeDesc && !allowedLongAscDateTimeDesc
                     && !allowedAlterLongDateTimeConstraint && !allowedDoubleTextAsc && !allowedMixedTextMemo
+                    && !allowed2ColMixedTextPartner
                     && !(tc == NativeTypes.Double && allowed3ColTextLongDouble)
-                    && (index.Fields.Count != 1 || index.PrimaryKey || index.DisallowNull || (index.IgnoreNull && !allowedDoubleIgnoreNull)))
+                    && (tc == NativeTypes.Boolean || index.Fields.Count != 1 || index.PrimaryKey || index.DisallowNull || (index.IgnoreNull && !allowedDoubleIgnoreNull)))
                 {
                     return new SchemaRefusal(null, $"index {index.Name} on field {fieldName} (0x{tc:X2}) with multi-column or PRIMARY/DISALLOW NULL/IGNORE NULL options is not recorded (r-q44/r-q47/r-q49/r-q51/r-q59/r-q61/r-q105/r-sort-3b record supported options only)");
                 }

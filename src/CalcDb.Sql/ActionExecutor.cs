@@ -2867,6 +2867,21 @@ public static unsafe class ActionExecutor
                             return true;
                         }
                     }
+                    if (column.TypeCode == NativeTypes.Ole && vt == VarType.Bstr)
+                    {
+                        // evidence/r-q111-ready-gate/allocator-lval-replace-and-txn-rollback-pages-accdb-mdb (f242ae3412.a1
+                        // calls 5-10, 22, 49, 65, 104, 121, 134-139, 147, 170-171, 202-203):
+                        // SQL INSERT/UPDATE of a non-empty BSTR (e.g. String(n, 'A')) into a LONGBINARY column stores
+                        // its raw bytes (LenB == 2 * Len); empty BSTR into LONGBINARY stays refused until probed.
+                        ReadOnlySpan<byte> rawBytes = Bstrs.Bytes(incoming.Pointer);
+                        if (rawBytes.Length > 0)
+                        {
+                            nint copy = SafeArrays.Create(VarType.UI1, (0, rawBytes.Length));
+                            rawBytes.CopyTo(new Span<byte>((byte*)SafeArrays.ElementPointer(copy, 0), rawBytes.Length));
+                            converted = new NativeVariant { Vt = (ushort)(VarType.Array | VarType.UI1), Pointer = copy };
+                            return true;
+                        }
+                    }
                     failure = SqlFailure.Open(SqlPhase.Execute, "NotModelled.ActionConversion", $"value of VarType {vt} into {(column.TypeCode == NativeTypes.Binary ? "BINARY" : "LONGBINARY")} column '{column.Name}'");
                     return false;
                 }
