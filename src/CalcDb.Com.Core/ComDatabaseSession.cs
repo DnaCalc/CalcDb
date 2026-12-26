@@ -2073,6 +2073,43 @@ public sealed class ComDatabaseSession : IPublicationTarget
     }
 
     /// <summary>
+    /// Whether <paramref name="context"/> is still the active (non-retired) <see cref="TableEditContext"/> cached
+    /// for <paramref name="tableId"/> on this session.
+    /// </summary>
+    public bool IsCurrentEditContext(int tableId, TableEditContext context) =>
+        _editContexts is not null
+        && _editContexts.TryGetValue(tableId, out TableEditContext? current)
+        && ReferenceEquals(current, context);
+
+    /// <summary>
+    /// Refresh page 0/1 and, when not already modified in an active transaction overlay, the TableDef segment chain of
+    /// <paramref name="targetTableName"/> before <c>Recordset.AddNew</c> so an already-open cursor sees a peer's
+    /// committed AutoNumber counter advance without refreshing unrelated tables or data pages prematurely
+    /// (<c>evidence/r-q108-ready-gate/expr-functions-contexts-and-complex-edges-accdb-mdb</c> <c>1e75b79cd3.a1</c>
+    /// calls a:1020-1035, b:10-12).
+    /// </summary>
+    public void RefreshTableDefBeforeAddNew(string? targetTableName, TransactionCoordinator? transactions = null)
+    {
+        Cache.LastConflictHolder = null;
+        if (_fileCoordinator is null)
+        {
+            return;
+        }
+        RefreshExternallyModifiedPages(filterPages: [0UL, 1UL]);
+        if (string.IsNullOrWhiteSpace(targetTableName)
+            || Catalog.LocalTables(Format).FirstOrDefault(e => CatalogRelationshipContext.NamesEqual(e.Name, targetTableName)) is not { } entry)
+        {
+            return;
+        }
+        PrivateOverlay? overlay = transactions?.OverlayOf(Cache);
+        if (overlay is not null && overlay.PrivateImage((ulong)(uint)entry.Id) is not null)
+        {
+            return;
+        }
+        RefreshTableDefChain((uint)entry.Id);
+    }
+
+    /// <summary>
     /// Refresh page 0/1 and the pages belonging to <paramref name="targetTableName"/> (its TableDef segment chain,
     /// usage maps, data pages, physical index pages, and Memo/OLE <see cref="TableDefinition.LongValueMaps"/>) before a
     /// targeted DML write, leaving unrelated tables' cached pages stale. Retires cached <see cref="TableEditContext"/>

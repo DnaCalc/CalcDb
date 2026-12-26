@@ -495,9 +495,21 @@ public sealed unsafe class DaoSharedSessionTests : IDisposable
         Ok(Method(db2, "Execute", "INSERT INTO T VALUES (99, 999, 'ro')", 128));
         Assert.Equal(1, Int32Result(Get(db2, "RecordsAffected")));
 
-        // Statement forms no record shows through an inherited handle stay named.
-        FailsNotModelled(Method(db2, "Execute", "UPDATE T SET V = 5 WHERE ID = 2", 128), "NotModelled.ReadOnlyAction");
-        FailsNotModelled(Method(db2, "Execute", "DELETE FROM T WHERE ID = 2", 128), "NotModelled.ReadOnlyAction");
+        // evidence/r-q108-ready-gate/ado-appendchunk-and-readonly-actions-accdb-mdb (1f936240d0.a1 calls 199-200 ACCDB,
+        // 473-474 Jet 4 MDB): same-Workspace inherited read-only handle admits UPDATE and DELETE with Options 128 while
+        // the writer is open; two-Workspace inherited UPDATE/DELETE and INSERT ... SELECT remain refused by name.
+        if (!twoWorkspaces)
+        {
+            Ok(Method(db2, "Execute", "INSERT INTO T VALUES (98, 980, 'tmp')", 128));
+            Ok(Method(db2, "Execute", "UPDATE T SET V = 981 WHERE ID = 98", 128));
+            Ok(Method(db2, "Execute", "DELETE FROM T WHERE ID = 98", 128));
+            FailsNotModelled(Method(db2, "Execute", "INSERT INTO T (ID, V, S) SELECT ID + 200, V, S FROM T WHERE ID = 1", 128), "NotModelled.ReadOnlyAction");
+        }
+        else
+        {
+            FailsNotModelled(Method(db2, "Execute", "UPDATE T SET V = 5 WHERE ID = 2", 128), "NotModelled.ReadOnlyAction");
+            FailsNotModelled(Method(db2, "Execute", "DELETE FROM T WHERE ID = 2", 128), "NotModelled.ReadOnlyAction");
+        }
 
         Ok(Method(db1, "Close"));
         Assert.True(BoolResult(Get(db2, "Updatable")));

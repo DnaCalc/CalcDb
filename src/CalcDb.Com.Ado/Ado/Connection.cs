@@ -4654,6 +4654,24 @@ internal sealed unsafe class ConnectionObject : AdoObject
                     EmitFailedExecuteComplete(noRecords, explicitCommand);
                     return CallResult.Fail(err.ComFailure);
                 }
+                // evidence/r-q108-ready-gate/ado-appendchunk-and-readonly-actions-accdb-mdb
+                // (1f936240d0.a1 calls 238-240 ACCDB, 512-514 Jet 4 MDB): Command.Execute with CommandType=4
+                // (adCmdStoredProc) on a non-parameterized saved Append query over a Mode=adModeRead (1) Connection
+                // fails 0x80004005 ("Operation must use an updateable query.", helpContext 5003073, IID_ICommand).
+                if (session.ReadOnly
+                    && cmdType == AdoSqlText.AdCmdStoredProc
+                    && !noRecords
+                    && !explicitCommand.PreparedValue
+                    && family == QueryFamily.Append
+                    && (commandParameters is null || commandParameters.Count == 0)
+                    && plan is { Parameters.Count: 0 })
+                {
+                    emitWillExec();
+                    MappedProviderError err = AdoSqlErrors.ReadOnlyAction();
+                    SetProviderError(err.ErrorEntry);
+                    EmitFailedExecuteComplete(noRecords, explicitCommand);
+                    return CallResult.Fail(err.ComFailure);
+                }
             }
         }
         if (isConnectionExecUpdate || isAccdbCommandStoredProcAction)

@@ -91,18 +91,54 @@ public sealed unsafe class Wave196ComplexGetRowsAndLockWave7Tests : ComManagedTe
                     // Negative boundary: GetRows at EOF stays refused by name.
                     AssertNotModelled(Method(qcxTv, "GetRows", 10), "NotModelled.ComplexChildGetRows");
 
-                    // Negative boundary: MoveFirst then unrecorded NumRows forms (omitted, 0, -1, string, > 1_000_000).
+                    // evidence/r-q108-ready-gate/expr-functions-contexts-and-complex-edges-accdb-mdb (1e75b79cd3.a1 calls 599-614):
+                    // Omitted NumRows defaults to 1 row; 0 and -1 fail DAO 3001; partial GetRows(1) and mid-cursor GetRows succeed;
+                    // unrecorded string, > 1_000_000, and ByRef NumRows stay refused by name.
                     Ok(Method(qcxTv, "MoveFirst"));
-                    AssertNotModelled(Method(qcxTv, "GetRows"), "NotModelled.ComplexChildGetRows");
-                    AssertNotModelled(Method(qcxTv, "GetRows", 0), "NotModelled.ComplexChildGetRows");
-                    AssertNotModelled(Method(qcxTv, "GetRows", -1), "NotModelled.ComplexChildGetRows");
+                    CallResult omittedRow = Ok(Method(qcxTv, "GetRows"));
+                    try
+                    {
+                        nint psa = omittedRow.Value!.Pointer->Pointer;
+                        Assert.Equal(1, GetRowsCount(psa));
+                        Assert.Equal("t6a", GetRowsText(psa, 0, 0));
+                    }
+                    finally
+                    {
+                        omittedRow.Value?.Dispose();
+                    }
+                    Assert.False(BoolValue(Ok(Get(qcxTv, "EOF"))));
+
+                    Ok(Method(qcxTv, "MoveFirst"));
+                    Assert.Equal(3001, Fail(Method(qcxTv, "GetRows", 0)).Number);
+                    Ok(Method(qcxTv, "MoveFirst"));
+                    Assert.Equal(3001, Fail(Method(qcxTv, "GetRows", -1)).Number);
                     AssertNotModelled(Method(qcxTv, "GetRows", "10"), "NotModelled.ComplexChildGetRows");
                     AssertNotModelled(Method(qcxTv, "GetRows", 1_000_001), "NotModelled.ComplexChildGetRows");
 
-                    // Negative boundaries: partial GetRows(1) and mid-cursor GetRows stay refused by name (Gate 4 Major #2).
-                    AssertNotModelled(Method(qcxTv, "GetRows", 1), "NotModelled.ComplexChildGetRows");
-                    Ok(Method(qcxTv, "MoveNext"));
-                    AssertNotModelled(Method(qcxTv, "GetRows", 10), "NotModelled.ComplexChildGetRows");
+                    CallResult partialRow = Ok(Method(qcxTv, "GetRows", 1));
+                    try
+                    {
+                        nint psa = partialRow.Value!.Pointer->Pointer;
+                        Assert.Equal(1, GetRowsCount(psa));
+                        Assert.Equal("t6a", GetRowsText(psa, 0, 0));
+                    }
+                    finally
+                    {
+                        partialRow.Value?.Dispose();
+                    }
+                    Assert.False(BoolValue(Ok(Get(qcxTv, "EOF"))));
+                    CallResult restRows = Ok(Method(qcxTv, "GetRows", 10));
+                    try
+                    {
+                        nint psa = restRows.Value!.Pointer->Pointer;
+                        Assert.Equal(1, GetRowsCount(psa));
+                        Assert.Equal("t6b", GetRowsText(psa, 0, 0));
+                    }
+                    finally
+                    {
+                        restRows.Value?.Dispose();
+                    }
+                    Assert.True(BoolValue(Ok(Get(qcxTv, "EOF"))));
 
                     // Negative boundary: ByRef NumRows stays refused by name (Gate 4 Major #2).
                     Ok(Method(qcxTv, "MoveFirst"));
@@ -152,8 +188,23 @@ public sealed unsafe class Wave196ComplexGetRowsAndLockWave7Tests : ComManagedTe
                     byte[] expectedFileData = Convert.FromHexString("140000000100000004000000620069006e000000776f726c642d32");
                     Assert.Equal(expectedFileData, ReadByteArray(Ok(Get(Item(qcxDvf, "FileData"), "Value"))));
 
-                    // Negative boundary: Attachment child GetRows stays refused by name.
-                    AssertNotModelled(Method(qcxDv, "GetRows", 10), "NotModelled.ComplexChildGetRows");
+                    // evidence/r-q108-ready-gate/expr-functions-contexts-and-complex-edges-accdb-mdb (1e75b79cd3.a1 calls 620-635):
+                    // Attachment child GetRows returns a 6-column [0+6, 0+N] SAFEARRAY.
+                    CallResult attRows = Ok(Method(qcxDv, "GetRows", 10));
+                    try
+                    {
+                        nint psa = attRows.Value!.Pointer->Pointer;
+                        (int Lower, int Count)[] shape = SafeArrays.Shape(psa);
+                        Assert.Equal(2, shape.Length);
+                        Assert.Equal(6, shape[0].Count);
+                        Assert.Equal(1, shape[1].Count);
+                        Assert.Equal("att2.bin", GetRowsText(psa, 2, 0));
+                        Assert.Equal("bin", GetRowsText(psa, 4, 0));
+                    }
+                    finally
+                    {
+                        attRows.Value?.Dispose();
+                    }
                 }
                 finally
                 {
@@ -170,7 +221,8 @@ public sealed unsafe class Wave196ComplexGetRowsAndLockWave7Tests : ComManagedTe
             Ok(Method(dbr, "Close"));
         }
 
-        // Negative boundary: GetRows on MVF child of an updatable dynaset parent stays refused by name.
+        // Negative boundary: GetRows on MVF child of an updatable dynaset parent stays refused by name
+        // (r-q108 1e75b79cd3.a1 call 573 opened adb read-only, so only non-updatable Snapshot/Dynaset/Table parents are recorded).
         DatabaseObject dbRw = OpenDaoPath(path, exclusive: false, readOnly: false, engine: eng);
         try
         {

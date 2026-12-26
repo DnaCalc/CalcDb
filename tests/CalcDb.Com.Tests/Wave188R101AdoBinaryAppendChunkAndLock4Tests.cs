@@ -240,11 +240,18 @@ public sealed unsafe class Wave188R101AdoBinaryAppendChunkAndLock4Tests : ComMan
         Ok(Method(rkM, "AppendChunk", "-ed-2"));
         Ok(Method(rk, "Update"));
 
-        // Negative boundaries on AppendChunk: unrecorded VarTypes, 1-byte odd BSTR, odd byte[] on Memo, non-BSTR ByRef.
+        // Negative boundaries on AppendChunk: unrecorded VarTypes, 0-byte UI1 on Memo, non-BSTR ByRef;
+        // odd byte[] on Memo over server keyset fails 0x80004005 (Provider "Unspecified error", helpContext 1240640;
+        // evidence/r-q108-ready-gate/ado-appendchunk-and-readonly-actions-accdb-mdb 1f936240d0.a1 call 69).
         Ok(Method(rk, "AddNew"));
         Ok(Put(rkId, "Value", 99));
         Assert.Contains("NotModelled.AdoFieldAppendChunkArg", Fail(Method(rkLb, "AppendChunk", 3.14)).Description);
-        Assert.Contains("NotModelled.AdoFieldAppendChunkArg", Fail(Method(rkM, "AppendChunk", new byte[] { 0x41, 0x00, 0x42 })).Description);
+        Assert.Contains("NotModelled.AdoFieldAppendChunkArg", Fail(Method(rkM, "AppendChunk", Array.Empty<byte>())).Description);
+        Failure oddMemoErr = Fail(Method(rkM, "AppendChunk", new byte[] { 0x41, 0x00, 0x42 }));
+        Assert.Equal(unchecked((int)0x80004005), oddMemoErr.Scode);
+        Assert.Equal("Provider", oddMemoErr.Source);
+        Assert.Equal("Unspecified error", oddMemoErr.Description);
+        Assert.Equal(1240640, oddMemoErr.HelpContext);
         int byRefI4Val = 7;
         NativeVariant byRefI4 = new() { Vt = (ushort)(VarType.ByRef | VarType.I4), Pointer = (nint)(&byRefI4Val) };
         Assert.Contains("NotModelled.AdoFieldAppendChunkArg", InvokeAppendChunkRaw(rkLb, &byRefI4, 1).ExcepDescription);

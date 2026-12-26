@@ -84,6 +84,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
     private Dictionary<int, string>? _chunkText;
     private HashSet<int>? _chunkNull;
     private HashSet<int>? _chunkEmpty;
+    private HashSet<int>? _chunkEmptyBstr;
     private HashSet<int>? _directPutColumns;
     internal Action<int>? OnPeerRowRemovedAt { get; set; }
     private RowReader? _reader;
@@ -266,6 +267,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         _chunkText?.Clear();
         _chunkNull?.Clear();
         _chunkEmpty?.Clear();
+        _chunkEmptyBstr?.Clear();
         _directPutColumns?.Clear();
     }
 
@@ -1239,7 +1241,8 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         if ((_chunkBinary is not null && _chunkBinary.ContainsKey(ordinal))
             || (_chunkText is not null && _chunkText.ContainsKey(ordinal))
             || (_chunkNull is not null && _chunkNull.Contains(ordinal))
-            || (_chunkEmpty is not null && _chunkEmpty.Contains(ordinal)))
+            || (_chunkEmpty is not null && _chunkEmpty.Contains(ordinal))
+            || (_chunkEmptyBstr is not null && _chunkEmptyBstr.Contains(ordinal)))
         {
             refusal = Failure.NotModelled(
                 "NotModelled.AdoFieldPutAfterAppendChunk",
@@ -1527,6 +1530,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         _chunkText?.Remove(ordinal);
         _chunkNull?.Remove(ordinal);
         _chunkEmpty?.Remove(ordinal);
+        _chunkEmptyBstr?.Remove(ordinal);
         (_directPutColumns ??= []).Add(ordinal);
         if (col.TypeCode == NativeTypes.ExtendedDateTime && incoming.Type == VarType.Bstr)
         {
@@ -2638,6 +2642,12 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkArg", "Field.AppendChunk with missing or null argument is not recorded");
             return false;
         }
+        bool isMdb = _session.Profile.Format == FileFormat.Jet4;
+        if (isMdb && _frame.Mode != EditMode.AddNew)
+        {
+            refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkExistingRow", "Field.AppendChunk on an existing row of a Jet 4 MDB server keyset is not recorded");
+            return false;
+        }
         NativeVariant* rawCell = Args.Cell(dataArg);
         VarType rawVt = rawCell->Type;
         NativeVariant derefCopy = default;
@@ -2645,6 +2655,11 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         VarType vt = rawVt;
         if ((rawVt & VarType.ByRef) != 0)
         {
+            if (isMdb)
+            {
+                refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkArg", $"Field.AppendChunk with ByRef argument ({rawVt}) on Jet 4 MDB is not recorded");
+                return false;
+            }
             if (_frame.Mode != EditMode.AddNew)
             {
                 refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkExistingRow", "Field.AppendChunk with ByRef argument on an existing row is not recorded");
@@ -2715,7 +2730,8 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
                 }
                 if ((_chunkBinary is not null && _chunkBinary.ContainsKey(ordinal))
                     || (_chunkNull is not null && _chunkNull.Contains(ordinal))
-                    || (_chunkEmpty is not null && _chunkEmpty.Contains(ordinal)))
+                    || (_chunkEmpty is not null && _chunkEmpty.Contains(ordinal))
+                    || (_chunkEmptyBstr is not null && _chunkEmptyBstr.Contains(ordinal)))
                 {
                     refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkNullAfterData", "Field.AppendChunk(Null) after a prior chunk in the same edit is not recorded");
                     return false;
@@ -2738,6 +2754,29 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
                     return false;
                 }
                 ReadOnlySpan<byte> bstrBytes = Bstrs.Bytes(cell->Pointer);
+                if (bstrBytes.Length == 0)
+                {
+                    if ((_chunkBinary is not null && _chunkBinary.ContainsKey(ordinal))
+                        || (_chunkNull is not null && _chunkNull.Contains(ordinal))
+                        || (_chunkEmpty is not null && _chunkEmpty.Contains(ordinal))
+                        || (_chunkEmptyBstr is not null && _chunkEmptyBstr.Contains(ordinal)))
+                    {
+                        refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkEmptyAfterData", "Field.AppendChunk(\"\") on LongBinary after a prior chunk in the same edit is not recorded");
+                        return false;
+                    }
+                    // evidence/r-q108-ready-gate/ado-appendchunk-and-readonly-actions-accdb-mdb (1f936240d0.a1 calls 86,
+                    // 89-90 ACCDB; 360, 363-364 Jet 4 MDB): AppendChunk(BSTR "") on LongBinary during AddNew stores
+                    // VT_NULL with ActualSize == 0.
+                    NativeVariant nullVar = new() { Vt = (ushort)VarType.Null };
+                    EditOutcome res = _frame.Assign(col, in nullVar);
+                    if (!res.Succeeded)
+                    {
+                        MapAppendChunkAssignFailure(res, in nullVar, col, errorIid, out providerError, out refusal);
+                        return false;
+                    }
+                    (_chunkEmptyBstr ??= []).Add(ordinal);
+                    return true;
+                }
                 int evenLen = bstrBytes.Length & ~1;
                 if (evenLen == 0)
                 {
@@ -2747,6 +2786,11 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
                 if (_chunkNull is not null && _chunkNull.Contains(ordinal))
                 {
                     refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkAfterNull", "Field.AppendChunk with non-empty data after Null chunk in the same edit is not recorded");
+                    return false;
+                }
+                if (_chunkEmptyBstr is not null && _chunkEmptyBstr.Contains(ordinal))
+                {
+                    refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkAfterEmpty", "Field.AppendChunk with non-empty data after empty BSTR on LongBinary in the same edit is not recorded");
                     return false;
                 }
                 if (!EnsureEditingForAppendChunk(out bool startedBstrEdit, out providerError, out refusal))
@@ -2770,6 +2814,11 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             int chunkLen = shape[0].Count;
             if (chunkLen == 0)
             {
+                if (isMdb)
+                {
+                    refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkArg", $"Field.AppendChunk on LongBinary column '{col.Name}' with 0-byte UI1 array on Jet 4 MDB is not recorded");
+                    return false;
+                }
                 if (_frame.Mode != EditMode.AddNew)
                 {
                     refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkExistingRow", "Field.AppendChunk(empty array) on an existing row is not recorded");
@@ -2777,7 +2826,8 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
                 }
                 if ((_chunkBinary is not null && _chunkBinary.ContainsKey(ordinal))
                     || (_chunkNull is not null && _chunkNull.Contains(ordinal))
-                    || (_chunkEmpty is not null && _chunkEmpty.Contains(ordinal)))
+                    || (_chunkEmpty is not null && _chunkEmpty.Contains(ordinal))
+                    || (_chunkEmptyBstr is not null && _chunkEmptyBstr.Contains(ordinal)))
                 {
                     refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkEmptyAfterData", "Field.AppendChunk(empty array) after a prior chunk in the same edit is not recorded");
                     return false;
@@ -2795,6 +2845,11 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             if (_chunkNull is not null && _chunkNull.Contains(ordinal))
             {
                 refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkAfterNull", "Field.AppendChunk with non-empty data after Null chunk in the same edit is not recorded");
+                return false;
+            }
+            if (_chunkEmptyBstr is not null && _chunkEmptyBstr.Contains(ordinal))
+            {
+                refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkAfterEmpty", "Field.AppendChunk with non-empty data after empty BSTR on LongBinary in the same edit is not recorded");
                 return false;
             }
             if (!EnsureEditingForAppendChunk(out bool startedBinEdit, out providerError, out refusal))
@@ -2868,6 +2923,11 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
                 refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkArg", $"Field.AppendChunk on Memo column '{col.Name}' with 1-byte BSTR is not recorded");
                 return false;
             }
+            if ((rawBytes.Length & 1) != 0 && isMdb)
+            {
+                refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkArg", $"Field.AppendChunk on Memo column '{col.Name}' with odd-byte ({rawBytes.Length}-byte) BSTR on Jet 4 MDB is not recorded");
+                return false;
+            }
             if ((rawBytes.Length & 1) != 0 && _frame.Mode != EditMode.AddNew)
             {
                 refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkExistingRow", "Field.AppendChunk with odd-byte BSTR on Memo on an existing row is not recorded");
@@ -2900,9 +2960,17 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
                 return false;
             }
             int byteLen = shape[0].Count;
-            if (byteLen == 0 || (byteLen & 1) != 0)
+            if (byteLen == 0)
             {
-                refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkArg", $"Field.AppendChunk on Memo column '{col.Name}' with {byteLen}-byte UI1 array is not recorded");
+                refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkArg", $"Field.AppendChunk on Memo column '{col.Name}' with 0-byte UI1 array is not recorded");
+                return false;
+            }
+            if ((byteLen & 1) != 0)
+            {
+                // evidence/r-q108-ready-gate/ado-appendchunk-and-readonly-actions-accdb-mdb (1f936240d0.a1 calls 69,
+                // 70-74 ACCDB; 343, 344-348 Jet 4 MDB): odd-byte VT_ARRAY|VT_UI1 on Memo over a server keyset fails
+                // 0x80004005 (E_FAIL, Provider "Unspecified error", helpContext 1240640, Field IID) without poisoning AddNew.
+                providerError = AdoSqlErrors.UnspecifiedErrorOn(errorIid);
                 return false;
             }
             if (_chunkNull is not null && _chunkNull.Contains(ordinal))

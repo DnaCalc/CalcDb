@@ -1681,12 +1681,20 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     /// Edit, AddNew, Update and CancelUpdate 3251, a put 3027; editmode-by-type, assign-without-edit-by-type). A table-type
     /// or dynaset recordset that is not updatable (dbReadOnly, a read-only Database) has no record of its edit errors.
     /// </summary>
-    public EditFrame? Frame(out CallResult refused)
+    public EditFrame? Frame(out CallResult refused, bool rebindIfRetired = false)
     {
         refused = default;
         if (_frame is { } frame)
         {
-            return frame;
+            if (rebindIfRetired && frame.Mode == EditMode.None && !_frameMayHaveDeferredCounts && !TargetSession.IsCurrentEditContext(_entry.Id, frame.Table))
+            {
+                frame.Dispose();
+                _frame = null;
+            }
+            else
+            {
+                return frame;
+            }
         }
         if (Database.InheritedWritable)
         {
@@ -1724,6 +1732,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
 
     private bool _explicitAutoNumberInAddNew;
     private bool _noCurrentAfterDeletedBookmark;
+    private bool _frameMayHaveDeferredCounts;
 
     internal bool NoCurrentAfterDeletedBookmark => _noCurrentAfterDeletedBookmark;
 
@@ -2311,17 +2320,20 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             return cloneRequeried;
         }
         _staleEditModeAfterCloneCloseAbort = false;
-        if (Frame(out CallResult refused) is not { } frame)
+        if (RecordsetType is 1 or 2 && Updatable && !Database.InheritedWritable && !TargetSession.Exclusive && TargetSession.HasExternalLockFile)
+        {
+            // Refresh page 0/1 and the TableDef segment chain BEFORE binding EditFrame/TableEditContext so an
+            // already-open Table/Dynaset Recordset sees peer committed AutoNumber advances without Rollback
+            // (evidence/r-q108-ready-gate/expr-functions-contexts-and-complex-edges-accdb-mdb 1e75b79cd3.a1).
+            TargetSession.RefreshTableDefBeforeAddNew(_entry.Name, Transactions);
+        }
+        if (Frame(out CallResult refused, rebindIfRetired: true) is not { } frame)
         {
             return refused;
         }
         if (frame.Updatable && frame.Table.Counter is { } counter && Database.Engine.Changes.CounterAhead(StorageDatabasePath, _entry.Name, counter))
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.Edit.UnpublishedCounter", $"another Database of this engine issued AutoNumber values of '{_entry.Name}' that the file's counter does not hold yet (new rows are W-05/growth-structural-closure)"));
-        }
-        if (frame.Updatable && !TargetSession.Exclusive && TargetSession.HasExternalLockFile)
-        {
-            TargetSession.RefreshBeforeWrite(allPages: false);
         }
         EditOutcome outcome = frame.AddNew();
         CallResult addResult = EditPublication.Of(outcome);
@@ -3065,6 +3077,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         CallResult result = EditPublication.Of(frame.Delete(), Database);
         if (result.Failure is null)
         {
+            _frameMayHaveDeferredCounts = true;
             ReleaseExternalEditLock(transferToTransaction: false);
             _readsNullAfterAddNewMoveZero = false;
             _noCurrentAfterDeletedBookmark = false;

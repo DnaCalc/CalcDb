@@ -1515,13 +1515,19 @@ internal sealed unsafe class AdoFieldObject : AdoObject
         {
             AdoFieldObject field = Recover<AdoFieldObject>(self);
             bool hasNamed = parameters is not null && parameters->NamedArgCount != 0;
-            if (dispId == 1107 && !hasNamed && field.IsValid && field._fields.Recordset is { IsOpen: true, IsRecordedAppendChunkKeyset: true })
+            if (dispId == 1107 && !hasNamed && field.IsValid && field._fields.Recordset is { IsOpen: true, IsRecordedAppendChunkCursor: true } acRs)
             {
                 // evidence/r-q101-ready-gate/ado-appendchunk-and-binary-cursor-accdb (ac0e9be10d.a1 calls 100-103):
-                // 0-arg, 2+-arg, and VT_ERROR(DISP_E_PARAMNOTFOUND) (Missing) on Field.AppendChunk return raw
-                // DISP_E_BADPARAMCOUNT (0x8002000E) with no EXCEPINFO and no IErrorInfo.
+                // 0-arg, 2+-arg, and VT_ERROR(DISP_E_PARAMNOTFOUND) (Missing) on ACCDB server keyset Field.AppendChunk
+                // return raw DISP_E_BADPARAMCOUNT (0x8002000E) with no EXCEPINFO and no IErrorInfo.
+                // evidence/r-q108-ready-gate/ado-appendchunk-and-readonly-actions-accdb-mdb (1f936240d0.a1 calls 113-116,
+                // 161-162, 387-390, 435-436): 0-arg and VT_ERROR(DISP_E_PARAMNOTFOUND) (Missing) on ACCDB/MDB server
+                // keyset (2,1,3) and client batch (3,3,4) return raw DISP_E_BADPARAMCOUNT (0x8002000E).
                 uint argCount = parameters is null ? 0 : parameters->ArgCount;
-                if (argCount != 1 || parameters->Args == 0 || TypedCall.IsMissing((NativeVariant*)parameters->Args))
+                bool badCount = !acRs.IsMdb && acRs.IsRecordedAppendChunkKeyset
+                    ? argCount != 1
+                    : argCount == 0;
+                if (badCount || (argCount == 1 && (parameters->Args == 0 || TypedCall.IsMissing((NativeVariant*)parameters->Args))))
                 {
                     return HResults.DISP_E_BADPARAMCOUNT;
                 }
