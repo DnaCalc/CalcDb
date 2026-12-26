@@ -1366,13 +1366,9 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 ? CallResult.Fail(Failure.NotModelled("NotModelled.QueryRecordCount.AppendOnlyMoved", "RecordCount after moving a dbAppendOnly SELECT dynaset (not recorded)"))
                 : Int32(_appendOnlyRows!.Count);
         }
-        if (_isUpdatableJoin
-            && _hasOrderBy
-            && (_options & 256) == 0
-            && (!IsMdb || _isRecordedMdbR109RecordCountShape)
-            && !_movedSinceOpen
-            && !_keyset.HasAnyAddedSlots
-            && Plan.Parameters.Count == 0)
+        // Pre-existing unmoved updatable-join shortcut (recorded on both ACCDB & Jet 4 MDB:
+        // evidence/r-q50-jk44-ddl-vis/dao-opt-join-seechanges-accdb, evidence/r-q50-jk44-ddl-vis/dao-opt-join-seechanges-mdb).
+        if (_isUpdatableJoin && _hasOrderBy && (_options & 256) == 0 && !_movedSinceOpen && !_keyset.HasAnyAddedSlots && Plan.Parameters.Count == 0)
         {
             ComDatabaseSession parentSession = PrimarySession;
             ComDatabaseSession childSession = SessionOfSource(_joinChildSource, out _);

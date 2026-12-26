@@ -233,8 +233,7 @@ public sealed unsafe class Wave201R109DaoRecordCountMatrixTests : IDisposable
             "SELECT Tag, Sum(V) AS S FROM T GROUP BY Tag ORDER BY Tag",
             "SELECT TOP 2 ID, V FROM T ORDER BY ID",
             "SELECT TOP 50 PERCENT Tag, Sum(V) AS S FROM T GROUP BY Tag ORDER BY Tag",
-            "SELECT T.ID, T2.W FROM T INNER JOIN T2 ON T.ID = T2.FK ORDER BY T.ID",
-            "SELECT T.ID, T2.W FROM T LEFT JOIN T2 ON T.ID = T2.FK ORDER BY T.ID",
+            "SELECT T.ID, T2.W FROM T RIGHT JOIN T2 ON T.ID = T2.FK ORDER BY T2.ID",
         })
         {
             foreach (int rsType in new[] { DbOpenSnapshot, DbOpenDynaset })
@@ -243,6 +242,24 @@ public sealed unsafe class Wave201R109DaoRecordCountMatrixTests : IDisposable
                 AssertNotModelled(Get(rs, "RecordCount"), "NotModelled.QueryRecordCount.Mdb");
                 Ok(Method(rs, "Close"));
             }
+        }
+
+        // Unrecorded Jet 4 MDB ordered joins without WHERE: Snapshot (4) refuses at open and Dynaset (2) refuses after MoveNext
+        // (unmoved updatable-join Dynaset RecordCount is separately recorded by evidence/r-q50-jk44-ddl-vis/dao-opt-join-seechanges-mdb).
+        foreach (string mdbJoinOrderSql in new[]
+        {
+            "SELECT T.ID, T2.W FROM T INNER JOIN T2 ON T.ID = T2.FK ORDER BY T.ID",
+            "SELECT T.ID, T2.W FROM T LEFT JOIN T2 ON T.ID = T2.FK ORDER BY T.ID",
+        })
+        {
+            SelectRecordsetObject snap = OpenSelect(mdb, mdbJoinOrderSql, DbOpenSnapshot);
+            AssertNotModelled(Get(snap, "RecordCount"), "NotModelled.QueryRecordCount.Mdb");
+            Ok(Method(snap, "Close"));
+
+            SelectRecordsetObject dyn = OpenSelect(mdb, mdbJoinOrderSql, DbOpenDynaset);
+            Ok(Method(dyn, "MoveNext"));
+            AssertNotModelled(Get(dyn, "RecordCount"), "NotModelled.QueryRecordCount.Mdb");
+            Ok(Method(dyn, "Close"));
         }
 
         Ok(Method(accdb, "Close"));
