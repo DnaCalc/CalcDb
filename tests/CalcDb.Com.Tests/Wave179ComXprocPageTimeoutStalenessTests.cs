@@ -52,21 +52,22 @@ public sealed unsafe class Wave179ComXprocPageTimeoutStalenessTests : ComManaged
         CommitExternalOsSql(secondPath, "UPDATE T2 SET N = N + 1000 WHERE ID = 1");
 
         // Within dbPageTimeout (< 5000 ms) and without Idle(8): OpenRecordset reads cached values 10 and 100.
-        dbMain.Session.AdvanceDiskRefreshClockForTest(4000);
-        dbSecond.Session.AdvanceDiskRefreshClockForTest(4000);
+        // Use 1000 ms advance so up to ~3.5 s of CommitExternalOsSql wall time under load still stays < 5000 ms.
+        dbMain.Session.AdvanceDiskRefreshClockForTest(1000);
+        dbSecond.Session.AdvanceDiskRefreshClockForTest(1000);
         Assert.Equal(10, ReadSingleInt32(dbMain, "SELECT N FROM T WHERE ID = 1"));
         Assert.Equal(100, ReadSingleInt32(dbSecond, "SELECT N FROM T2 WHERE ID = 1"));
 
         // Inside an active transaction (Depth > 0), OpenRecordset does not run depth-0 PageTimeout refresh.
         DispatchObject wsReader = Item(Recover<DispatchObject>(Ok(Get(engReader, "Workspaces"))), 0);
         Ok(Method(wsReader, "BeginTrans"));
-        dbMain.Session.AdvanceDiskRefreshClockForTest(3000); // total 7000 ms >= 5000 ms
+        dbMain.Session.AdvanceDiskRefreshClockForTest(4500); // total 5500 ms >= 5000 ms
         Assert.Equal(10, ReadSingleInt32(dbMain, "SELECT N FROM T WHERE ID = 1"));
         Ok(Method(wsReader, "Rollback"));
 
         // At depth 0 once dbPageTimeout (>= 5000 ms) has expired, OpenRecordset refreshes dbMain without Idle(8).
         Assert.Equal(1010, ReadSingleInt32(dbMain, "SELECT N FROM T WHERE ID = 1"));
-        // dbSecond is still at 4000 ms (< 5000 ms) -> stays 100 until DBEngine.Idle(8).
+        // dbSecond is still at 1000 ms (+ setup < 5000 ms) -> stays 100 until DBEngine.Idle(8).
         Assert.Equal(100, ReadSingleInt32(dbSecond, "SELECT N FROM T2 WHERE ID = 1"));
 
         // Explicit DBEngine.Idle(8) refreshes dbSecond immediately.

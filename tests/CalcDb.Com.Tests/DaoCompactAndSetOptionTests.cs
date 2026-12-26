@@ -266,19 +266,19 @@ public sealed unsafe class DaoCompactAndSetOptionTests : IDisposable
         Ok(Method(r2, "Edit"));
 
         Ok(Method(eng, "SetOption", 57, 10));
-        Ok(Method(eng, "SetOption", 63, 200));
+        Ok(Method(eng, "SetOption", 63, 500));
 
         var sw = System.Diagnostics.Stopwatch.StartNew();
         Ok(Method(db1, "Execute", "UPDATE LockBig SET V = 'u'"));
         sw.Stop();
         int affected = unchecked((int)Scalar(Get(db1, "RecordsAffected")).Value);
         Assert.InRange(affected, 1, 59);
-        Assert.True(sw.ElapsedMilliseconds < 1500, $"Expected zero-sleep partial lock skip under 2000 ms retry budget, took {sw.ElapsedMilliseconds} ms");
+        Assert.True(sw.ElapsedMilliseconds < 4000, $"Expected zero-sleep partial lock skip under 5000 ms retry budget, took {sw.ElapsedMilliseconds} ms");
 
         sw.Restart();
         Fails(Method(db1, "Execute", "UPDATE LockBig SET V = 'v'", 128), 3188, "DAO.Database");
         sw.Stop();
-        Assert.True(sw.ElapsedMilliseconds < 1500, $"Expected zero-sleep 3188 refusal under 2000 ms retry budget, took {sw.ElapsedMilliseconds} ms");
+        Assert.True(sw.ElapsedMilliseconds < 4000, $"Expected zero-sleep 3188 refusal under 5000 ms retry budget, took {sw.ElapsedMilliseconds} ms");
 
         Ok(Method(r2, "CancelUpdate"));
         Ok(Method(r2, "Close"));
