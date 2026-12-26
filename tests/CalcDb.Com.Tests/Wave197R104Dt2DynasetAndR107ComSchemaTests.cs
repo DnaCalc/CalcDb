@@ -280,10 +280,54 @@ public sealed unsafe class Wave197R104Dt2DynasetAndR107ComSchemaTests : ComManag
             }
             Ok(Method(fkRs, "Close"));
 
-            // Negative boundary: adSchemaReferentialConstraints(9) and adSchemaTableConstraints(10) were not recorded
-            // with CASCADE relationships in 193db78bf7.a1 and remain honestly refused by name.
-            AssertNotModelled(Method(cn, "OpenSchema", 9), "NotModelled.AdoOpenSchemaForeignKeyAttributes");
-            AssertNotModelled(Method(cn, "OpenSchema", 10), "NotModelled.AdoOpenSchemaForeignKeyAttributes");
+            // evidence/r-q111-ready-gate/ado-openschema-extended-and-command-refresh-accdb-mdb (46c36f97ba.a1
+            // calls 43-58 ACCDB, calls 211-226 Jet 4 MDB): adSchemaReferentialConstraints(9) and
+            // adSchemaTableConstraints(10) now admit Attributes = 4352 (0x1100, CASCADE/CASCADE) alongside 0.
+            DispatchObject rcRs = Recover<DispatchObject>(Ok(Method(cn, "OpenSchema", 9)));
+            CallResult rcRows = Ok(Method(rcRs, "GetRows", 50));
+            try
+            {
+                nint rcPsa = rcRows.Value!.Pointer->Pointer;
+                Assert.Equal(expectedRows.Length, GetRowsCount(rcPsa));
+                for (int i = 0; i < expectedRows.Length; i++)
+                {
+                    Assert.Equal(expectedRows[i].FkName, GetRowsText(rcPsa, 2, i));
+                    Assert.Equal(expectedRows[i].FkName, GetRowsText(rcPsa, 5, i));
+                    Assert.Equal("FULL", GetRowsText(rcPsa, 6, i));
+                    Assert.Equal(expectedRows[i].UpdRule, GetRowsText(rcPsa, 7, i));
+                    Assert.Equal(expectedRows[i].DelRule, GetRowsText(rcPsa, 8, i));
+                }
+            }
+            finally
+            {
+                rcRows.Value?.Dispose();
+            }
+            Ok(Method(rcRs, "Close"));
+
+            DispatchObject tcRs = Recover<DispatchObject>(Ok(Method(cn, "OpenSchema", 10)));
+            CallResult tcRows = Ok(Method(tcRs, "GetRows", 100));
+            try
+            {
+                nint tcPsa = tcRows.Value!.Pointer->Pointer;
+                int tcCount = GetRowsCount(tcPsa);
+                bool foundCasFk = false;
+                for (int i = 0; i < tcCount; i++)
+                {
+                    if (GetRowsText(tcPsa, 2, i) == "FK_CCBA")
+                    {
+                        Assert.Equal("C_CasBoth_Ado", GetRowsText(tcPsa, 5, i));
+                        Assert.Equal("FOREIGN KEY", GetRowsText(tcPsa, 6, i));
+                        foundCasFk = true;
+                        break;
+                    }
+                }
+                Assert.True(foundCasFk);
+            }
+            finally
+            {
+                tcRows.Value?.Dispose();
+            }
+            Ok(Method(tcRs, "Close"));
         }
         finally
         {
@@ -343,7 +387,10 @@ public sealed unsafe class Wave197R104Dt2DynasetAndR107ComSchemaTests : ComManag
         ConnectionObject cn = OpenAceConnection(path);
         try
         {
-            AssertNotModelled(Method(cn, "OpenSchema", 27), "NotModelled.AdoOpenSchemaForeignKeyAttributes");
+            foreach (int schemaId in new[] { 27, 9, 10, 8, 6 })
+            {
+                AssertNotModelled(Method(cn, "OpenSchema", schemaId), "NotModelled.AdoOpenSchemaForeignKeyAttributes");
+            }
         }
         finally
         {
