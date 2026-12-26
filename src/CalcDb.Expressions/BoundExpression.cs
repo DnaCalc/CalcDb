@@ -3447,7 +3447,44 @@ public sealed unsafe partial class BoundExpression : IDisposable
             return new Bound(isNot ? StaticType.Boolean : StaticType.Value, contract, operand.Depth);
         }
 
+        private bool CanFlattenLeftBinary(SyntaxNode cur) =>
+            cur.Left is { Kind: SyntaxKind.Binary } left
+            && schema.Substitute(left) is null
+            && !(cur.Operation == ScalarOperation.NotEqual && cur.Right is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Null })
+            && !(cur.Operation is ScalarOperation.Equal or ScalarOperation.NotEqual && IsGuidFieldNode(cur.Right!));
+
         private Bound Binary(SyntaxNode node, int at)
+        {
+            if (CanFlattenLeftBinary(node))
+            {
+                // Flatten deep left-associative binary chains (e.g. 300+ OR/AND/+ /& terms) iteratively so
+                // binding stays O(1) in call-stack depth while emitting the exact same instructions and MaxDepth.
+                var chain = new List<SyntaxNode>();
+                SyntaxNode current = node;
+                while (CanFlattenLeftBinary(current))
+                {
+                    chain.Add(current);
+                    current = current.Left!;
+                }
+                Bound left = BinarySingle(current, at);
+                MaxDepth = Math.Max(MaxDepth, at + Math.Max(left.Depth, 1));
+                for (int i = chain.Count - 1; i >= 0; i--)
+                {
+                    SyntaxNode step = chain[i];
+                    Bound right = Bind(step.Right!, at + 1);
+                    Program.Add(new Instruction(Op.Binary, 0, Descriptor(step.Operation, step.Offset, 2, left.Contract, right.Contract)));
+                    bool comparison = step.Operation is >= ScalarOperation.Equal and <= ScalarOperation.GreaterOrEqual;
+                    bool logical = step.Operation is >= ScalarOperation.And and <= ScalarOperation.Imp;
+                    OperandContract contract = comparison || logical ? BooleanExpression : OperandContract.Expression;
+                    left = new Bound(comparison || logical ? StaticType.Boolean : StaticType.Value, contract, Math.Max(left.Depth, right.Depth + 1));
+                    MaxDepth = Math.Max(MaxDepth, at + Math.Max(left.Depth, 1));
+                }
+                return left;
+            }
+            return BinarySingle(node, at);
+        }
+
+        private Bound BinarySingle(SyntaxNode node, int at)
         {
             if (node.Operation == ScalarOperation.NotEqual && node.Right is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Null })
             {

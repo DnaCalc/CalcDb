@@ -7182,17 +7182,50 @@ public sealed class BoundSelect : IDisposable
             };
         }
 
+        private static bool IsArithmeticBinary(SyntaxNode node) =>
+            node.Kind == SyntaxKind.Binary
+            && node.Operation is ScalarOperation.Add or ScalarOperation.Subtract or ScalarOperation.Multiply
+                or ScalarOperation.Divide or ScalarOperation.IntegerDivide or ScalarOperation.Modulo or ScalarOperation.Power;
+
         /// <summary>Static Field.Type of binary arithmetic operators (+, -, *, /, \, Mod, ^) for decided operand-type pairs.</summary>
         private StaticTypeResult StaticArithmetic(SyntaxNode root, GroupScope? group)
         {
-            StaticTypeResult left = OperandOf(root.Left!, group);
-            StaticTypeResult right = OperandOf(root.Right!, group);
+            if (root.Left is { } firstLeft
+                && IsArithmeticBinary(firstLeft)
+                && (group is null || (group.Aggregate(firstLeft) is null && group.KeyColumn(firstLeft) is null && group.KeyStaticType(firstLeft) is not { Kind: not OperandKind.Unknown })))
+            {
+                var chain = new List<SyntaxNode>();
+                SyntaxNode current = root;
+                while (current.Left is { } leftNode
+                    && IsArithmeticBinary(leftNode)
+                    && (group is null || (group.Aggregate(leftNode) is null && group.KeyColumn(leftNode) is null && group.KeyStaticType(leftNode) is not { Kind: not OperandKind.Unknown })))
+                {
+                    chain.Add(current);
+                    current = leftNode;
+                }
+                StaticTypeResult acc = StaticArithmeticStep(OperandOf(current.Left!, group), OperandOf(current.Right!, group), current.Operation);
+                for (int i = chain.Count - 1; i >= 0; i--)
+                {
+                    if (acc.Kind == OperandKind.Unknown)
+                    {
+                        return StaticTypeResult.Unknown;
+                    }
+                    SyntaxNode step = chain[i];
+                    acc = StaticArithmeticStep(acc, OperandOf(step.Right!, group), step.Operation);
+                }
+                return acc;
+            }
+            return StaticArithmeticStep(OperandOf(root.Left!, group), OperandOf(root.Right!, group), root.Operation);
+        }
+
+        private static StaticTypeResult StaticArithmeticStep(StaticTypeResult left, StaticTypeResult right, ScalarOperation operation)
+        {
             if (left.Kind == OperandKind.Unknown || right.Kind == OperandKind.Unknown)
             {
                 return StaticTypeResult.Unknown;
             }
             bool bothInner = left.InnerMatchesDao && right.InnerMatchesDao;
-            return root.Operation switch
+            return operation switch
             {
                 ScalarOperation.Power => StaticPower(left, right, bothInner),
                 ScalarOperation.Divide => StaticDivide(left, right, bothInner),

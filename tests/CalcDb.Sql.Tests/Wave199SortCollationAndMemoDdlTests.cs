@@ -615,4 +615,20 @@ public sealed class Wave199SortCollationAndMemoDdlTests
         Assert.Null(cur);
         Assert.Equal(expectedNotModelled, openFail?.NotModelled);
     }
+
+    [Fact]
+    public void Deep_left_associative_binary_chain_binds_without_stack_overflow()
+    {
+        using var db = new WritableSqlFixture(EmptyAccdbSha);
+        Assert.True(ActionExecutor.Execute("CREATE TABLE DeepBin (ID LONG CONSTRAINT PK_DB PRIMARY KEY)", db).Succeeded);
+        Assert.True(ActionExecutor.Execute("INSERT INTO DeepBin VALUES (1)", db).Succeeded);
+        Assert.True(ActionExecutor.Execute("INSERT INTO DeepBin VALUES (600)", db).Succeeded);
+
+        string whereOr = string.Join(" OR ", Enumerable.Range(1, 600).Select(static i => $"ID = {i}"));
+        string sumExpr = string.Join(" + ", Enumerable.Repeat("1", 600));
+        string sql = $"SELECT ID, {sumExpr} AS Total FROM DeepBin WHERE {whereOr} ORDER BY ID";
+
+        (int, int)[] rows = ReadIntPairs(db, sql, ResultKind.Snapshot);
+        Assert.Equal([(1, 600), (600, 600)], rows);
+    }
 }
