@@ -1665,6 +1665,14 @@ internal static class ActionRoute
                                 database.Cache.EvictUnpinnedCleanFramesIfNoActiveViews(unresidentTailPagesBefore);
                             }
                             SettleUpdateExternalLocks(database, externalUpdatePages, txnUpdatePages, succeeded: executedOk);
+                            if (!executedOk && outcome.Failure is { Number: 3035 } && externalUpdatePages is { Count: > 0 })
+                            {
+                                // R-LOCK-4 WRITE-PROMOTE (evidence/r-lock-3-4-txn/write-promote-bulk-update cdad26b040.a1
+                                // calls a:21, b:27, a:28, a:32-33): when bulk UPDATE fails DAO 3035 (dbMaxLocksPerFile),
+                                // evict clean frames scanned by TryPrepareUpdateLocks so a peer's subsequent committed
+                                // UPDATE on the released pages is read fresh after Rollback instead of stale cache.
+                                database.Cache.EvictUnpinnedCleanFramesIfNoActiveViews(externalUpdatePages);
+                            }
                         }
                         if (outcome.Failure is null
                             && outcome.RecordsAffected > 0

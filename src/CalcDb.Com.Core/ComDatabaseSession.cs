@@ -125,6 +125,8 @@ public sealed class ComDatabaseSession : IPublicationTarget
     private long _lastDiskRefreshTickMs;
     private long _externalOsWriteEpoch;
     private long _fullyRefreshedExternalOsEpoch;
+    private long _firstPendingExternalOsTickMs;
+    private long _testExternalWriteAdvanceMs;
 
     public ComDatabaseSession(
         SessionFile file,
@@ -175,17 +177,89 @@ public sealed class ComDatabaseSession : IPublicationTarget
 
     /// <summary>
     /// True when at least <paramref name="pageTimeoutMs"/> milliseconds have elapsed since this shared session
-    /// opened or last refreshed from disk (ACE default <c>dbPageTimeout</c> = 5000 ms;
-    /// <c>evidence/r-fix-cat-txn/cat-xproc-catalog-visibility</c> 8a01a7b908.a1 call 19).
+    /// opened or last refreshed from disk AND a pending external write (in-process peer or cross-process OS write)
+    /// is itself at least <paramref name="pageTimeoutMs"/> milliseconds old (ACE default <c>dbPageTimeout</c> = 5000 ms;
+    /// <c>evidence/r-fix-cat-txn/cat-xproc-catalog-visibility</c> 8a01a7b908.a1 call 19;
+    /// <c>evidence/r-lock-3-4-txn/read-schema-held-descriptors</c> f506c177f9.a1 calls 64, 74).
     /// </summary>
-    public bool IsPageTimeoutExpired(int pageTimeoutMs) =>
-        !Exclusive && pageTimeoutMs > 0 && Environment.TickCount64 - Volatile.Read(ref _lastDiskRefreshTickMs) >= pageTimeoutMs;
+    public bool IsPageTimeoutExpired(int pageTimeoutMs)
+    {
+        if (Exclusive || pageTimeoutMs <= 0)
+        {
+            return false;
+        }
+        long nowTick = Environment.TickCount64;
+        if (nowTick - Volatile.Read(ref _lastDiskRefreshTickMs) < pageTimeoutMs)
+        {
+            return false;
+        }
+        if (_fileCoordinator is { } coord && coord.TryGetPendingExternalWriteTickMs(this, out long inProcWriteTick))
+        {
+            if (nowTick - inProcWriteTick >= pageTimeoutMs)
+            {
+                return true;
+            }
+        }
+        if (_file is { } file)
+        {
+            ulong diskExtent = Math.Max(_extentPages, _fileCoordinator?.DiskExtentPages ?? 0UL);
+            DetectExternalOsWrite(file, ref diskExtent);
+            if (TrySnapshotPendingExternalRefreshEpoch(out _))
+            {
+                long testAdvanceMs = Volatile.Read(ref _testExternalWriteAdvanceMs);
+                DateTime diskWriteUtc = default;
+                try
+                {
+                    if (file.FullPath.Length > 0)
+                    {
+                        diskWriteUtc = File.GetLastWriteTimeUtc(file.FullPath);
+                    }
+                }
+                catch (IOException)
+                {
+                }
+                if (diskWriteUtc != default)
+                {
+                    double osAgeMs = (DateTime.UtcNow - diskWriteUtc).TotalMilliseconds + testAdvanceMs;
+                    if (osAgeMs >= pageTimeoutMs)
+                    {
+                        return true;
+                    }
+                }
+                long firstDetectedTick;
+                lock (_externalRefreshGate)
+                {
+                    firstDetectedTick = _firstPendingExternalOsTickMs;
+                }
+                if (firstDetectedTick != 0 && nowTick - firstDetectedTick + testAdvanceMs >= pageTimeoutMs)
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
 
     /// <summary>
-    /// Move the last-disk-refresh timestamp backwards by <paramref name="elapsedMs"/> so unit tests can exercise
-    /// <see cref="IsPageTimeoutExpired"/> without sleeping 5+ wall-clock seconds.
+    /// Move the last-disk-refresh timestamp (and any already-pending external write timestamp) backwards by
+    /// <paramref name="elapsedMs"/> so unit tests can exercise <see cref="IsPageTimeoutExpired"/> without sleeping
+    /// 5+ wall-clock seconds. When no external write is pending yet, only the session clock advances (simulating
+    /// idle time elapsed before a peer writes).
     /// </summary>
-    internal void AdvanceDiskRefreshClockForTest(long elapsedMs) => Interlocked.Add(ref _lastDiskRefreshTickMs, -elapsedMs);
+    internal void AdvanceDiskRefreshClockForTest(long elapsedMs)
+    {
+        Interlocked.Add(ref _lastDiskRefreshTickMs, -elapsedMs);
+        _fileCoordinator?.AdvancePendingExternalWriteClockForTest(this, elapsedMs);
+        if (!Exclusive && _file is { } file)
+        {
+            ulong diskExtent = Math.Max(_extentPages, _fileCoordinator?.DiskExtentPages ?? 0UL);
+            DetectExternalOsWrite(file, ref diskExtent);
+            if (TrySnapshotPendingExternalRefreshEpoch(out _))
+            {
+                Interlocked.Add(ref _testExternalWriteAdvanceMs, elapsedMs);
+            }
+        }
+    }
 
     /// <summary>True when this shared session holds a live companion <c>.laccdb</c>/<c>.ldb</c> lock file.</summary>
     public bool HasExternalLockFile => !Exclusive && _lockFile is not null && _nativeLocks is not null;
@@ -1126,6 +1200,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
         }
         ulong[] externalConflictPages = TakeExternalConflictPages();
         Volatile.Write(ref _lastDiskRefreshTickMs, Environment.TickCount64);
+        Volatile.Write(ref _testExternalWriteAdvanceMs, 0);
         ExternalInvalidationReceipt fullReceipt = Cache.RefreshFromFile(pages: null);
         if (!fullReceipt.SessionClosed)
         {
@@ -1581,6 +1656,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
         if (filterPages is null)
         {
             Volatile.Write(ref _lastDiskRefreshTickMs, Environment.TickCount64);
+            Volatile.Write(ref _testExternalWriteAdvanceMs, 0);
         }
 
         if (hasPendingExternal && filterPages is null)
@@ -1785,6 +1861,10 @@ public sealed class ComDatabaseSession : IPublicationTarget
                 if (diskPage0 is not null)
                 {
                     _lastObservedDiskPage0 = diskPage0;
+                }
+                if (_firstPendingExternalOsTickMs == 0)
+                {
+                    _firstPendingExternalOsTickMs = Environment.TickCount64;
                 }
                 _externalOsWriteEpoch++;
                 _refreshedExternalOsPages.Clear();
@@ -3079,6 +3159,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
             if (_externalOsWriteEpoch == refreshEpoch)
             {
                 _refreshedExternalOsPages.Clear();
+                _firstPendingExternalOsTickMs = 0;
             }
         }
     }
@@ -3644,11 +3725,18 @@ public sealed class ComDatabaseSession : IPublicationTarget
         {
             IPageSource diskSource = _encryptedFile ?? (IPageSource)new FilePageSource(file, (uint)Format.PageSize, 0xFFFFFF, uint.MaxValue);
             var probeCache = new PageCache(diskSource, file.Incarnation, Format.PageSize, 32);
-            if (CatalogBootstrap.Open(probeCache, Format, PageCount, out _, readProperties: false) is { } diskCatalog
-                && !diskCatalog.LocalTables(Format).Any(e => e.Id == (int)tableDefPage && string.Equals(e.Name, tableName, StringComparison.OrdinalIgnoreCase)))
+            if (CatalogBootstrap.Open(probeCache, Format, PageCount, out _, readProperties: false) is { } diskCatalog)
             {
-                tableDefMissing = true;
-                return false;
+                CatalogEntry? cachedEntry = Catalog.LocalTables(Format)
+                    .FirstOrDefault(e => e.Id == (int)tableDefPage && string.Equals(e.Name, tableName, StringComparison.OrdinalIgnoreCase));
+                CatalogEntry? diskEntry = diskCatalog.LocalTables(Format)
+                    .FirstOrDefault(e => e.Id == (int)tableDefPage && string.Equals(e.Name, tableName, StringComparison.OrdinalIgnoreCase));
+                if (diskEntry is null
+                    || (cachedEntry?.DateCreateBits is ulong cachedCreate && diskEntry.DateCreateBits is ulong diskCreate && diskCreate != cachedCreate))
+                {
+                    tableDefMissing = true;
+                    return false;
+                }
             }
         }
 

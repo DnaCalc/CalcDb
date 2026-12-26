@@ -2329,6 +2329,7 @@ internal sealed unsafe class WorkspaceObject : DaoObject
         }
         List<RecordsetObject>? pendingAddNew = null;
         List<SelectRecordsetObject>? pendingSelectAddNew = null;
+        List<(PageCache Cache, ulong[] Pages)>? rolledBackDirtyPages = null;
         if (level is { Level: 1 })
         {
             foreach (DatabaseObject d in _databases)
@@ -2336,6 +2337,10 @@ internal sealed unsafe class WorkspaceObject : DaoObject
                 if (d.Closed)
                 {
                     continue;
+                }
+                if (Transactions.OverlayOf(d.Cache) is { ChangedPages.Count: > 0 } dirtyOverlay)
+                {
+                    (rolledBackDirtyPages ??= []).Add((d.Cache, [.. dirtyOverlay.ChangedPages]));
                 }
                 foreach (IDatabaseRecordset r in d.OpenRecordsets)
                 {
@@ -2357,6 +2362,18 @@ internal sealed unsafe class WorkspaceObject : DaoObject
             if (level.Level == 1)
             {
                 ResetTxnLockState();
+                if (rolledBackDirtyPages is not null)
+                {
+                    // R-LOCK-4 (evidence/r-lock-3-4-txn/write-promote-bulk-update cdad26b040.a1 calls a:15, a:28, a:32-33;
+                    // evidence/r-lock-3-4-txn/write-alloc-counter-rollback e2ab27fc67.a1 calls a:23, a:42-43):
+                    // evicting clean frames of pages modified by an outermost rolled-back transaction leaves unrelated
+                    // tables and untouched far pages stale while preventing post-rollback reads from shadowing peer
+                    // writes to the released pages.
+                    foreach ((PageCache cache, ulong[] pages) in rolledBackDirtyPages)
+                    {
+                        cache.EvictUnpinnedCleanFramesIfNoActiveViews(pages);
+                    }
+                }
             }
             else
             {

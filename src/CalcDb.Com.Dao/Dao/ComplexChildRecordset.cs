@@ -46,6 +46,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         .Method("MoveNext", (self, args) => Live(self, r => r.MoveNext()))
         .Method("MovePrevious", (self, args) => Live(self, r => r.MovePrevious()))
         .Method("Move", (self, args) => { nint rowsArg = args.Length > 0 ? args[0] : 0; return Live(self, r => r.Move(rowsArg)); })
+        .Method("GetRows", (self, args) => { nint countArg = args.Length > 0 ? args[0] : 0; return Live(self, r => r.GetRows(countArg)); })
         .Method("AddNew", (self, args) => Live(self, r => r.AddNew()))
         .Method("Edit", (self, args) => Live(self, r => r.Edit()))
         .Method("Update", (self, args) => Live(self, r => r.Update()))
@@ -1658,6 +1659,125 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
                     }
                 }
             }
+        }
+    }
+
+    private CallResult GetRows(nint countArg)
+    {
+        // R-COMPLEX-1 (evidence/r-q101-ready-gate/edit-complex-row-delete-accdb c0d0f99ec8.a1 calls 426, 432):
+        // ACCDB MVF child Recordset2 (dbComplexText=109, dbComplexLong=104, and sibling single-Value MVF types 102..109)
+        // opened from a read-only parent snapshot admits GetRows(VT_I4 positive) while positioned on a live row,
+        // returning VT_ARRAY|VT_VARIANT [0+1, 0+rowCount] (column-major) and advancing past the read rows.
+        if (_info.DaoComplexType == 101 || _visibleColumns.Length != 1)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.ComplexChildGetRows",
+                $"GetRows on complex child field '{_info.ColumnName}' (type {_info.DaoComplexType}) is not recorded"));
+        }
+        if (_isParentUpdatable() || CurrentEditMode != 0)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.ComplexChildGetRows",
+                $"GetRows on updatable or editing complex child field '{_info.ColumnName}' is not recorded"));
+        }
+        if (countArg == 0)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.ComplexChildGetRows",
+                "GetRows with omitted NumRows on complex child Recordset2 is not recorded"));
+        }
+        NativeVariant* raw = Args.Cell(countArg);
+        if (((VarType)raw->Vt & VarType.ByRef) != 0 && raw->Pointer == 0)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.ComplexChildGetRows",
+                "GetRows with null ByRef NumRows on complex child Recordset2 is not recorded"));
+        }
+        NativeVariant deref = ByRefValues.Dereference(raw);
+        if ((VarType)deref.Vt != VarType.I4)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.ComplexChildGetRows",
+                $"GetRows with {(VarType)deref.Vt} NumRows on complex child Recordset2 is not recorded"));
+        }
+        int count = (int)deref.Int64;
+        if (count <= 0 || count > 1_000_000)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.ComplexChildGetRows",
+                $"GetRows({count}) on complex child Recordset2 is outside the recorded positive NumRows range"));
+        }
+        if (Bof || Eof || IsOnDeletedSlot)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.ComplexChildGetRows",
+                "GetRows at BOF/EOF or on a deleted row of complex child Recordset2 is not recorded"));
+        }
+        var cells = new List<NativeVariant>();
+        try
+        {
+            int rows = 0;
+            while (rows < count && !Eof)
+            {
+                if (IsOnDeletedSlot)
+                {
+                    int skip = _pos + 1;
+                    while (skip < _rows.Count && !_rows[skip].IsLive)
+                    {
+                        skip++;
+                    }
+                    _pos = skip;
+                    continue;
+                }
+                for (int c = 0; c < _visibleColumns.Length; c++)
+                {
+                    CallResult cell = ReadField(_visibleColumns[c]);
+                    if (cell.Failure is { } failure)
+                    {
+                        return failure.Kind == FailureKind.NotModelled
+                            ? cell
+                            : CallResult.Fail(Failure.NotModelled(
+                                "NotModelled.ComplexChildGetRows",
+                                "GetRows of a complex child cell Field.Value refuses: " + failure.Description));
+                    }
+                    cells.Add(RecordsetObject.TakeCell(cell));
+                }
+                rows++;
+                int next = _pos + 1;
+                while (next < _rows.Count && !_rows[next].IsLive)
+                {
+                    next++;
+                }
+                _pos = next;
+                if (_pos >= _rows.Count)
+                {
+                    _seenCount = LiveCount();
+                }
+                else if (_pos >= 0)
+                {
+                    _seenCount = Math.Max(_seenCount, LiveCountUpTo(_pos));
+                }
+            }
+            nint array = SafeArrays.Create(VarType.Variant, (0, _visibleColumns.Length), (0, rows));
+            try
+            {
+                NativeVariant* data = rows == 0 ? null : (NativeVariant*)SafeArrays.ElementPointer(array, 0, 0);
+                for (int i = 0; i < cells.Count; i++)
+                {
+                    data[i] = cells[i];
+                    cells[i] = default;
+                }
+                return CallResult.Of(OwnedVariant.TakeArray(array, VarType.Variant));
+            }
+            catch
+            {
+                OleAut.SafeArrayDestroy(array);
+                throw;
+            }
+        }
+        finally
+        {
+            RecordsetObject.ClearCells(cells, 0);
         }
     }
 }

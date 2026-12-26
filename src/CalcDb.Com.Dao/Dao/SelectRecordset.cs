@@ -6510,6 +6510,12 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 "NotModelled.Edit.UnpublishedCounter",
                 $"another Database of this engine issued AutoNumber values of '{Plan.Sources[0].TableName}' that the file's counter does not hold yet"));
         }
+        if (frame.Updatable && !Database.Exclusive && Database.Session.HasExternalLockFile)
+        {
+            // Detect peer external OS writes before AddNew persists an eager AutoNumber advance (updates disk mtime),
+            // so Update's RefreshTablePagesBeforeWrite sees the pending external write epoch (e2ab27fc67.a1).
+            Database.RefreshBeforeWrite(allPages: false);
+        }
         CallResult addResult = EditPublication.Of(frame.AddNew());
         if (addResult.Failure is null)
         {
@@ -7277,6 +7283,14 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                     }
                     throw;
                 }
+            }
+            else if (mode == EditMode.AddNew && !string.IsNullOrWhiteSpace(singleTargetName))
+            {
+                // R-LOCK-4 WRITE-ALLOC (evidence/r-lock-3-4-txn/write-alloc-counter-rollback e2ab27fc67.a1 calls b:28,
+                // a:36, a:42-43): refresh the target table's data, index, LVAL, and usage-map pages before inserting
+                // a new row (without retiring the active EditFrame's TableEditContext) so AddNew+Update never writes
+                // onto a stale cached data page and clobbers a peer's committed insert.
+                Database.RefreshTablePagesBeforeWrite(singleTargetName, targetDataPages: null, refreshExternalDataPages: true, retireEditContext: false);
             }
             else
             {
