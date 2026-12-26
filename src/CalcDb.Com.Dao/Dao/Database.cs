@@ -1719,27 +1719,30 @@ internal sealed unsafe class DatabaseObject : DaoObject
     internal void RefreshBeforeWrite(bool allPages = false) => _session.RefreshBeforeWrite(allPages);
 
     /// <summary>
-    /// Refresh page 0/1 on the owning session of <paramref name="targetTableName"/> (the linked backend session for an
-    /// attached table, or the local session otherwise) when that session is shared with an active external lock file.
+    /// Refresh page 0/1 and the TableDef segment chain of <paramref name="targetTableName"/> on its owning session
+    /// (local or linked backend) before <c>Recordset.AddNew</c> so an already-open cursor sees peer AutoNumber
+    /// advances (<c>evidence/r-q108-ready-gate/expr-functions-contexts-and-complex-edges-accdb-mdb</c>
+    /// <c>1e75b79cd3.a1</c> calls a:1020-1035, b:10-12).
     /// </summary>
-    internal void RefreshTargetBeforeWrite(string? targetTableName)
+    internal void RefreshTargetTableDefBeforeAddNew(string? targetTableName)
     {
         if (!string.IsNullOrWhiteSpace(targetTableName)
             && Catalog.TablesContainer is int container
-            && Catalog.Entries.FirstOrDefault(e => e.ParentId == container && e.Type == 6 && NamesEqual(e.Name, targetTableName)) is { Database: { } dbPath }
+            && Catalog.Entries.FirstOrDefault(e => e.ParentId == container && e.Type == 6 && NamesEqual(e.Name, targetTableName)) is { Database: { } dbPath, ForeignName: { } foreign }
             && !string.IsNullOrWhiteSpace(dbPath)
+            && !string.IsNullOrWhiteSpace(foreign)
             && _linkedSessions.TryGetValue(Path.GetFullPath(dbPath), out (PooledFileSession Pooled, bool IsOwnWriter) linked))
         {
             ComDatabaseSession backend = linked.Pooled.Session;
             if (!backend.Exclusive && backend.HasExternalLockFile)
             {
-                backend.RefreshBeforeWrite(allPages: false);
+                backend.RefreshTableDefBeforeAddNew(foreign, _workspace.Transactions);
             }
             return;
         }
         if (!Exclusive && _session.HasExternalLockFile)
         {
-            _session.RefreshBeforeWrite(allPages: false);
+            _session.RefreshTableDefBeforeAddNew(targetTableName, _workspace.Transactions);
         }
     }
 

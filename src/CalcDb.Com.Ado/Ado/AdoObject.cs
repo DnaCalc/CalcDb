@@ -214,6 +214,9 @@ internal abstract class AdoObject : DispatchObject
     /// <summary>0x80040E39 (ACE 3049 corrupt DATETIME2 read on ADO server cursor; r-q49-dt2-draftprops/dt2-ado-addnew-edit-accdb #210[2..7]).</summary>
     public const int HResultCorruptDateTime2 = unchecked((int)0x80040E39);
 
+    /// <summary>DB_SEC_E_PERMISSIONDENIED / 0x80040E09 (CREATE TABLE on Mode=adModeRead connection; evidence/r-q108-ready-gate/ado-appendchunk-and-readonly-actions-accdb-mdb 1f936240d0.a1 calls 232, 263, 506, 537).</summary>
+    public const int HResultPermissionDenied = unchecked((int)0x80040E09);
+
     /// <summary>DB_SEC_E_AUTH_FAILED / 0x80040E4D.</summary>
     public const int HResultAuthFailed = unchecked((int)0x80040E4D);
 

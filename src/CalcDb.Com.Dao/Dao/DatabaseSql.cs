@@ -2462,9 +2462,14 @@ internal static class ActionRoute
     /// Options 128 (<c>r-fix-cursor-dao/lock-readonly-db-insert-failonerror</c> call 17,
     /// <c>r-q46-dao-ddl-multi/mh-rwro-samews-accdb</c> call 54,
     /// <c>r-q47-bigint-expr-edges/mh-rwro-close-rw-first-accdb</c> calls 38 and 101).</item>
+    /// <item>Shared ACCDB or Jet 4 MDB, same Workspace, own writer open beside, depth 0: INSERT ... VALUES, UPDATE,
+    /// DELETE, and CREATE TABLE with Options 128 via <c>Database.Execute</c> and saved <c>QueryDef.Execute(128)</c>
+    /// (<c>evidence/r-q108-ready-gate/ado-appendchunk-and-readonly-actions-accdb-mdb</c> <c>1f936240d0.a1</c> calls
+    /// 198–210 ACCDB, 472–484 Jet 4 MDB).</item>
     /// </list>
-    /// Exclusive sessions, UPDATE, DELETE, ALTER TABLE, DROP INDEX, INSERT ... SELECT, other Options, MDB/two-WS DDL or
-    /// Options-0 INSERT, DDL after the writer closed, inside transactions, and QueryDef.Execute stay refused by name.
+    /// Exclusive sessions, ALTER TABLE, DROP INDEX, INSERT ... SELECT, other Options, MDB/two-WS Options-0 DDL or
+    /// Options-0 INSERT, DDL or UPDATE/DELETE/QueryDef after the writer closed or across two Workspaces, and inside
+    /// transactions stay refused by name.
     /// </summary>
     private static CallResult? InheritedRefusal(DatabaseObject database, string sql, bool ddl, int options, ActionErrorSource source)
     {
@@ -2474,18 +2479,23 @@ internal static class ActionRoute
         }
         bool sameWsWriter = database.HasOwnSameWorkspaceWriterBeside;
         bool shared = !database.Exclusive;
+        bool accdbOrMdb = database.Profile.IsAce || database.Profile.Format == FileFormat.Jet4;
         bool recorded = shared
             && source == ActionErrorSource.Database
             && database.Workspace.Transactions.Depth == 0
             && (ddl
-                ? database.Profile.IsAce && sameWsWriter && options == 0
-                    && DdlParser.Parse(sql, out _, allowAdoCheck: false) is CreateTableStatement or CreateIndexStatement or DropTableStatement { TableNames.Count: 1 }
-                : IsInsertValues(sql) && (options == 128 || (options == 0 && database.Profile.IsAce && sameWsWriter)));
+                ? sameWsWriter
+                    && ((database.Profile.IsAce && options == 0
+                            && DdlParser.Parse(sql, out _, allowAdoCheck: false) is CreateTableStatement or CreateIndexStatement or DropTableStatement { TableNames.Count: 1 })
+                        || (accdbOrMdb && options == 128
+                            && DdlParser.Parse(sql, out _, allowAdoCheck: false) is CreateTableStatement))
+                : (IsInsertValues(sql) && (options == 128 || (options == 0 && database.Profile.IsAce && sameWsWriter)))
+                    || (accdbOrMdb && sameWsWriter && options == 128 && IsRecordedInheritedDml(sql)));
         return recorded
             ? null
             : CallResult.Fail(Failure.NotModelled(
                 "NotModelled.ReadOnlyAction",
-                $"{(source == ActionErrorSource.Database ? "Database" : "QueryDef")}.Execute with Options {options} through a read-only handle that inherited read/write from the file's writable binding: only shared ACCDB same-Workspace DDL/INSERT with Options 0 while the writer is open, and shared ACCDB/MDB INSERT ... VALUES with Options 128, are recorded (r-q43-schema-lval-index/ro-ddl-disc-accdb, r-q46-dao-ddl-multi/mh-rwro-samews-accdb, r-q47-bigint-expr-edges/mh-rwro-close-rw-first-accdb)"));
+                $"{(source == ActionErrorSource.Database ? "Database" : "QueryDef")}.Execute with Options {options} through a read-only handle that inherited read/write from the file's writable binding: only recorded shared same-Workspace DDL/DML and INSERT ... VALUES with Options 128 are admitted (r-q43-schema-lval-index/ro-ddl-disc-accdb, r-q46-dao-ddl-multi/mh-rwro-samews-accdb, r-q47-bigint-expr-edges/mh-rwro-close-rw-first-accdb, r-q108-ready-gate/ado-appendchunk-and-readonly-actions-accdb-mdb)"));
     }
 
     /// <summary>Run a QueryDef's bound action plan with the QueryDef's parameter values (missing ones: 3061, SQL-B).</summary>
@@ -2501,7 +2511,21 @@ internal static class ActionRoute
         }
         if (database.InheritedWritable)
         {
-            return CallResult.Fail(Failure.NotModelled("NotModelled.ReadOnlyAction", "QueryDef.Execute through a read-only handle that inherited read/write from the file's writable binding is not recorded (r-q46-dao-ddl-multi/mh-rwro-* record Database.Execute only)"));
+            // evidence/r-q108-ready-gate/ado-appendchunk-and-readonly-actions-accdb-mdb (1f936240d0.a1 calls 204, 207, 210
+            // ACCDB; 478, 481, 484 Jet 4 MDB): saved QueryDef.Execute(128) for INSERT/UPDATE/DELETE through a read-only
+            // handle sharing a same-Workspace open writable handle succeeds at depth 0 across ACCDB & Jet 4 MDB.
+            bool recordedInheritedQueryDef = !database.Exclusive
+                && database.HasOwnSameWorkspaceWriterBeside
+                && database.Workspace.Transactions.Depth == 0
+                && (database.Profile.IsAce || database.Profile.Format == FileFormat.Jet4)
+                && options == 128
+                && caller is QueryDefObject { IsSaved: true }
+                && plan.Parameters.Count == 0
+                && plan.Kind is ActionKind.InsertValues or ActionKind.Update or ActionKind.Delete;
+            if (!recordedInheritedQueryDef)
+            {
+                return CallResult.Fail(Failure.NotModelled("NotModelled.ReadOnlyAction", "QueryDef.Execute through a read-only handle that inherited read/write from the file's writable binding: only shared ACCDB/Jet 4 MDB saved QueryDef.Execute(128) for INSERT/UPDATE/DELETE beside a same-Workspace open writer at depth 0 is recorded (r-q108-ready-gate/ado-appendchunk-and-readonly-actions-accdb-mdb)"));
+            }
         }
         if (!database.ReadOnly && database.FlushPendingDeferredTableDefForExecute() is { } deferredOpen)
         {
@@ -2545,7 +2569,7 @@ internal static class ActionRoute
             return linkedRefusal;
         }
         RecordsAffectedState state = default;
-        CallResult result = Published(database, caller, outcome, ActionErrorSource.QueryDef, options, isInsertValues: false, ref state);
+        CallResult result = Published(database, caller, outcome, ActionErrorSource.QueryDef, options, isInsertValues: false, ref state, isNonParameterizedQueryDef: plan.Parameters.Count == 0);
         if (result.Failure?.Kind != FailureKind.NotModelled)
         {
             recordsAffected = state.Current;
@@ -2652,7 +2676,7 @@ internal static class ActionRoute
         return result;
     }
 
-    private static CallResult Published(DatabaseObject database, DaoObject caller, ActionOutcome outcome, ActionErrorSource source, int options, bool isInsertValues, ref RecordsAffectedState recordsAffected)
+    private static CallResult Published(DatabaseObject database, DaoObject caller, ActionOutcome outcome, ActionErrorSource source, int options, bool isInsertValues, ref RecordsAffectedState recordsAffected, bool isNonParameterizedQueryDef = false)
     {
         if (outcome.Failure is not { } failure)
         {
@@ -2683,18 +2707,32 @@ internal static class ActionRoute
             // - DDL (3370: DROP/CREATE TABLE, CREATE INDEX, ALTER TABLE ADD COLUMN): shared open ACCDB options 0 / 128
             //   (ro-ddl-disc-accdb calls 11-14; 8d25b5407e.a1 calls 141, 145, 149, 153) and Jet 4 MDB options 128
             //   (8d25b5407e.a1 calls 309, 313, 317, 321).
+            // - Saved QueryDef.Execute(128) (QIns/QUpd -> 3073, QDel -> 3086, source="DAO.QueryDef"): shared ACCDB and
+            //   Jet 4 MDB alone (evidence/r-q108-ready-gate/ado-appendchunk-and-readonly-actions-accdb-mdb 1f936240d0.a1
+            //   calls 185, 188, 191 ACCDB; 459, 462, 465 Jet 4 MDB).
             // A read-only handle opened before a read/write binding of the same file (ACCDB and Jet 4 MDB, same and two
             // Workspaces): INSERT ... VALUES with options 128 is 3073 (W-05 6xzx, r-q46-dao-ddl-multi/mh-rwro-* call 102).
-            // Unrecorded cases (ReadOnlyInfo null, exclusive non-INSERT, QueryDef.Execute, Jet 4 MDB DDL options 0,
-            // other statements beside a writer) stay refused by name as NotModelled.ReadOnlyAction.
+            // Unrecorded cases (ReadOnlyInfo null, exclusive non-INSERT, QueryDef.Execute(0)/temporary/parameterized/beside-writer,
+            // Database.Execute("QUpd"), Jet 4 MDB DDL options 0, other statements beside a writer) stay refused by name
+            // as NotModelled.ReadOnlyAction.
+            bool recordedReadOnlyAloneQueryDef = source == ActionErrorSource.QueryDef
+                && caller is QueryDefObject { IsSaved: true }
+                && isNonParameterizedQueryDef
+                && !ReadWriteBeside(database)
+                && !database.EverHadWriterPeer
+                && !database.Exclusive
+                && (database.Profile.IsAce || database.Profile.Format == FileFormat.Jet4)
+                && options == 128
+                && failure.ReadOnlyInfo is { Number: 3073 or 3086 };
             if (failure.NotModelled == "NotModelled.ReadOnlyAction"
                 && failure.ReadOnlyInfo is { } readOnlyInfo
-                && source == ActionErrorSource.Database
                 && database.ReadOnly
-                && (ReadWriteBeside(database)
-                    ? isInsertValues && options == 128
-                    : !database.EverHadWriterPeer
-                        && IsRecordedReadOnlyAloneMode(database.Profile.IsAce, database.Exclusive, options, isInsertValues, readOnlyInfo.Number)))
+                && (recordedReadOnlyAloneQueryDef
+                    || (source == ActionErrorSource.Database
+                        && (ReadWriteBeside(database)
+                            ? isInsertValues && options == 128
+                            : !database.EverHadWriterPeer
+                                && IsRecordedReadOnlyAloneMode(database.Profile.IsAce, database.Exclusive, options, isInsertValues, readOnlyInfo.Number)))))
             {
                 recordsAffected.Fail();
                 if (ReferenceEquals(caller, database))
@@ -2736,6 +2774,12 @@ internal static class ActionRoute
     {
         using ActionSyntax? action = ActionParser.Parse(sql, out _);
         return action is { Kind: ActionKind.InsertValues };
+    }
+
+    private static bool IsRecordedInheritedDml(string sql)
+    {
+        using ActionSyntax? action = ActionParser.Parse(sql, out _);
+        return action is { Kind: ActionKind.InsertValues or ActionKind.Update or ActionKind.Delete };
     }
 
     /// <summary>Whether another open Database of the process has the same file open read/write.</summary>

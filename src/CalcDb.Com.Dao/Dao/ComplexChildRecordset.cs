@@ -1664,50 +1664,76 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
 
     private CallResult GetRows(nint countArg)
     {
-        // R-COMPLEX-1 (evidence/r-q101-ready-gate/edit-complex-row-delete-accdb c0d0f99ec8.a1 calls 426, 432):
-        // ACCDB MVF child Recordset2 (dbComplexText=109 Tags, dbComplexLong=104 Nums) opened from a dbOpenSnapshot (4)
-        // parent admits by-value positive VT_I4 GetRows from the initial live row exhausting all remaining rows,
-        // returning VT_ARRAY|VT_VARIANT [0+1, 0+rowCount] (column-major) and advancing cursor to EOF.
-        if (_info.DaoComplexType is not (104 or 109) || _visibleColumns.Length != 1)
+        // R-COMPLEX-1 (evidence/r-q101-ready-gate/edit-complex-row-delete-accdb c0d0f99ec8.a1 calls 426, 432;
+        // evidence/r-q108-ready-gate/expr-functions-contexts-and-complex-edges-accdb-mdb 1e75b79cd3.a1 calls 573-687):
+        // ACCDB complex child Recordset2 (dbAttachment=101 [6 cols], dbComplexLong=104 [1 col], dbComplexText=109 [1 col])
+        // opened from a non-updatable (read-only) Snapshot (4), Dynaset (2), or Table (1) parent admits full positive
+        // VT_I4 GetRows from the first row; Snapshot (4) additionally admits partial GetRows(1), mid-cursor GetRows,
+        // omitted/Missing NumRows (defaults to 1 row), and rejects NumRows <= 0 with DAO 3001 (0x800A0BB9).
+        bool recordedComplexShape = (_info.DaoComplexType == 101 && _visibleColumns.Length == 6)
+            || (_info.DaoComplexType is 104 or 109 && _visibleColumns.Length == 1);
+        if (!recordedComplexShape)
         {
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.ComplexChildGetRows",
-                $"GetRows on complex child field '{_info.ColumnName}' (type {_info.DaoComplexType}) is not recorded"));
+                $"GetRows on complex child field '{_info.ColumnName}' (type {_info.DaoComplexType}, cols={_visibleColumns.Length}) is not recorded"));
         }
         bool isSnapshotParent = _parentWeak is not null
             && _parentWeak.TryGetTarget(out DaoObject? parentObj)
             && parentObj is SelectRecordsetObject { RecordsetType: 4 } or RecordsetObject { RecordsetType: 4 };
-        if (!isSnapshotParent || _isParentUpdatable() || CurrentEditMode != 0)
+        bool isRecordedParent = isSnapshotParent
+            || (_parentWeak is not null
+                && _parentWeak.TryGetTarget(out DaoObject? nonSnapParent)
+                && nonSnapParent is SelectRecordsetObject { RecordsetType: 2 } or RecordsetObject { RecordsetType: 1 or 2 });
+        if (!isRecordedParent || _isParentUpdatable() || _isParentEditing() || CurrentEditMode != 0)
         {
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.ComplexChildGetRows",
-                $"GetRows on non-snapshot, updatable, or editing complex child field '{_info.ColumnName}' is not recorded"));
+                $"GetRows on updatable, editing, or unrecorded parent type complex child field '{_info.ColumnName}' is not recorded"));
         }
+        int count;
+        bool omittedOrMissing = false;
         if (countArg == 0)
         {
-            return CallResult.Fail(Failure.NotModelled(
-                "NotModelled.ComplexChildGetRows",
-                "GetRows with omitted NumRows on complex child Recordset2 is not recorded"));
+            count = 1;
+            omittedOrMissing = true;
         }
-        NativeVariant* raw = Args.Cell(countArg);
-        if (((VarType)raw->Vt & VarType.ByRef) != 0)
+        else
+        {
+            NativeVariant* raw = Args.Cell(countArg);
+            if (TypedCall.IsMissing(raw))
+            {
+                count = 1;
+                omittedOrMissing = true;
+            }
+            else if (((VarType)raw->Vt & VarType.ByRef) != 0)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.ComplexChildGetRows",
+                    "GetRows with ByRef NumRows on complex child Recordset2 is not recorded"));
+            }
+            else if ((VarType)raw->Vt != VarType.I4)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.ComplexChildGetRows",
+                    $"GetRows with {(VarType)raw->Vt} NumRows on complex child Recordset2 is not recorded"));
+            }
+            else
+            {
+                count = (int)raw->Int64;
+                if (count > 1_000_000)
+                {
+                    return CallResult.Fail(Failure.NotModelled(
+                        "NotModelled.ComplexChildGetRows",
+                        $"GetRows({count}) on complex child Recordset2 is outside the recorded positive NumRows range"));
+                }
+            }
+        }
+        if (omittedOrMissing && !isSnapshotParent)
         {
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.ComplexChildGetRows",
-                "GetRows with ByRef NumRows on complex child Recordset2 is not recorded"));
-        }
-        if ((VarType)raw->Vt != VarType.I4)
-        {
-            return CallResult.Fail(Failure.NotModelled(
-                "NotModelled.ComplexChildGetRows",
-                $"GetRows with {(VarType)raw->Vt} NumRows on complex child Recordset2 is not recorded"));
-        }
-        int count = (int)raw->Int64;
-        if (count <= 0 || count > 1_000_000)
-        {
-            return CallResult.Fail(Failure.NotModelled(
-                "NotModelled.ComplexChildGetRows",
-                $"GetRows({count}) on complex child Recordset2 is outside the recorded positive NumRows range"));
+                "GetRows with omitted/Missing NumRows on non-snapshot complex child Recordset2 is not recorded"));
         }
         if (Bof || Eof || IsOnDeletedSlot)
         {
@@ -1716,11 +1742,29 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
                 "GetRows at BOF/EOF or on a deleted row of complex child Recordset2 is not recorded"));
         }
         int liveCount = LiveCount();
-        if (_pos != 0 || liveCount != _rows.Count || count < liveCount)
+        if (liveCount != _rows.Count)
         {
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.ComplexChildGetRows",
-                $"Partial or mid-cursor GetRows({count}) on complex child Recordset2 (pos={_pos}, live={liveCount}) is not recorded"));
+                $"GetRows on complex child Recordset2 with deleted slots (live={liveCount}, total={_rows.Count}) is not recorded"));
+        }
+        if (count <= 0)
+        {
+            if (!isSnapshotParent)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.ComplexChildGetRows",
+                    $"GetRows({count}) on non-snapshot complex child Recordset2 is not recorded"));
+            }
+            // evidence/r-q108-ready-gate/expr-functions-contexts-and-complex-edges-accdb-mdb (1e75b79cd3.a1 calls
+            // 587, 589, 608, 610, 629, 631): GetRows(0) and GetRows(-1) fail DAO 3001 (0x800A0BB9, "Invalid argument.").
+            return Fail(3001, DaoErrors.InvalidArgument);
+        }
+        if (!isSnapshotParent && (_pos != 0 || count < liveCount))
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.ComplexChildGetRows",
+                $"Partial or mid-cursor GetRows({count}) on non-snapshot complex child Recordset2 (pos={_pos}, live={liveCount}) is not recorded"));
         }
         int savedPos = _pos;
         int savedSeen = _seenCount;
@@ -1757,7 +1801,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
                     data[i] = cells[i];
                     cells[i] = default;
                 }
-                _seenCount = liveCount;
+                _seenCount = Math.Max(_seenCount, _pos < _rows.Count ? _pos + 1 : _rows.Count);
                 return CallResult.Of(OwnedVariant.TakeArray(array, VarType.Variant));
             }
             catch

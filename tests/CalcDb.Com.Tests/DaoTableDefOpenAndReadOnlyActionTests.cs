@@ -422,11 +422,15 @@ public sealed unsafe class DaoTableDefOpenAndReadOnlyActionTests : IDisposable
         // r-err-1b/lock-readonly-db-insert call 16: duplicate PK INSERT without dbFailOnError succeeds with 0 errors.
         Ok(Method(dro, "Execute", "INSERT INTO T (ID, V) VALUES (50, 500)"));
 
+        // evidence/r-q108-ready-gate/ado-appendchunk-and-readonly-actions-accdb-mdb (1f936240d0.a1 call 201):
+        // CREATE TABLE with Options 128 succeeds beside an open same-Workspace writable handle.
+        Ok(Method(dro, "Execute", "CREATE TABLE U3 (ID LONG)", 128));
+
         // Unrecorded peer-RW neighbours keep NotModelled.ReadOnlyAction (never silently write or fabricate 3370/3073/3086).
         FailsNotModelled(Method(dro, "Execute", "UPDATE T SET V = 99"), "NotModelled.ReadOnlyAction");
         FailsNotModelled(Method(dro, "Execute", "DELETE FROM T"), "NotModelled.ReadOnlyAction");
         FailsNotModelled(Method(dro, "Execute", "ALTER TABLE T ADD COLUMN W LONG"), "NotModelled.ReadOnlyAction");
-        FailsNotModelled(Method(dro, "Execute", "CREATE TABLE U3 (ID LONG)", 128), "NotModelled.ReadOnlyAction");
+        FailsNotModelled(Method(dro, "Execute", "DROP TABLE U3", 128), "NotModelled.ReadOnlyAction");
         FailsNotModelled(Method(dro, "Execute", "INSERT INTO T (ID, V) SELECT ID + 100, V FROM T"), "NotModelled.ReadOnlyAction");
 
         // Closing dro leaves drw open and invalidates dro with 3420; closing drw flushes the shared session cleanly.

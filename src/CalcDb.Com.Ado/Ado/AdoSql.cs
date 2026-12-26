@@ -578,13 +578,27 @@ internal static class AdoSqlErrors
         null,
         AdoObject.IidRowset);
 
-    /// <summary>Operation must use an updateable query (3073; r-str-ado-act/ado-execute-results #125-134, r-ado-1b/rs-readonly-mode-edit #117-126).</summary>
+    /// <summary>Operation must use an updateable query (3073; r-str-ado-act/ado-execute-results #125-134, r-ado-1b/rs-readonly-mode-edit #117-126, evidence/r-q108-ready-gate/ado-appendchunk-and-readonly-actions-accdb-mdb 1f936240d0.a1 calls 230-231, 237, 240, 261-262, 268, 504-505, 511, 514, 535-536, 542).</summary>
     public static MappedProviderError ReadOnlyAction() => Make(
         AdoObject.HResultFail,
         "Operation must use an updateable query.",
         5003073,
         "3073",
         -198839259,
+        AdoObject.IidCommand);
+
+    /// <summary>
+    /// CREATE TABLE on a Mode=adModeRead (1) ADO Connection, alone or beside a writable connection
+    /// (evidence/r-q108-ready-gate/ado-appendchunk-and-readonly-actions-accdb-mdb 1f936240d0.a1 calls 232, 263, 506, 537):
+    /// 0x80040E09 (DB_SEC_E_PERMISSIONDENIED), helpContext 5003027, IID_ICommand; SQLState and NativeError are not
+    /// observed in the record (null).
+    /// </summary>
+    public static MappedProviderError ReadOnlyCreateTable(string tableName) => Make(
+        AdoObject.HResultPermissionDenied,
+        SqlMessages.CannotModifyTableDesign(tableName),
+        5003027,
+        null,
+        null,
         AdoObject.IidCommand);
 
     /// <summary>Command.Execute with VT_EMPTY scalar parameter for ? marker or Prepared saved query with missing parameter (r-q54-excl-ddl-ix-cmd/ado-cmd-exec-params-accdb #152, r-ado-1b/param-refresh-after-text-change #52).</summary>
@@ -684,7 +698,22 @@ internal static class AdoSqlErrors
         {
             if (failure.NotModelled == "NotModelled.ReadOnlyAction")
             {
-                // r-str-ado-act/ado-execute-results #125-134: DML on Mode=1 connection fails 3073.
+                if (sql is not null && DdlParser.IsDdlLeadingKeyword(sql))
+                {
+                    if (isConnectionExecuteAction
+                        && DdlParser.Parse(sql, out _, allowAdoCheck: true) is CreateTableStatement ct
+                        && (session is null
+                            || !session.Catalog.LocalTables(session.Format).Any(e => Catalog.CatalogRelationshipContext.NamesEqual(e.Name, ct.TableName))))
+                    {
+                        unmodelled = null;
+                        return ReadOnlyCreateTable(ct.TableName);
+                    }
+                    unmodelled = Failure.NotModelled(failure.NotModelled!, failure.Message);
+                    return null;
+                }
+                // r-str-ado-act/ado-execute-results #125-134, evidence/r-q108-ready-gate/ado-appendchunk-and-readonly-actions-accdb-mdb
+                // (1f936240d0.a1 calls 230-231, 237, 240, 261-262, 268, 504-505, 511, 514, 535-536, 542):
+                // DML on Mode=1 connection fails 3073 (0x80004005, helpContext 5003073, IID_ICommand).
                 unmodelled = null;
                 return ReadOnlyAction();
             }

@@ -695,7 +695,9 @@ public sealed unsafe class Wave173ComAdoOledbClosuresTests : IDisposable
         OkVoid(Method(rsMdb, "Open", "SELECT ID, Code, B, M FROM T ORDER BY ID", cnMdb, 1, 3, 1));
         Assert.Equal(HResults.E_NOTIMPL, Fail(Method(rsMdb, "Clone")).Scode);
         AdoFieldObject fbMdb = As<AdoFieldObject>(Get(As<AdoFieldsObject>(Get(rsMdb, "Fields")), "Item", "B"));
-        Assert.Contains("NotModelled.AdoFieldAppendChunkCursor", Fail(Method(fbMdb, "AppendChunk", new byte[] { 1 })).Description);
+        // evidence/r-q108-ready-gate/ado-appendchunk-and-readonly-actions-accdb-mdb (1f936240d0.a1 calls 309-391):
+        // Jet 4 MDB server keyset (2,1,3) AppendChunk is recorded on AddNew; existing-row AppendChunk stays refused by name.
+        Assert.Contains("NotModelled.AdoFieldAppendChunkExistingRow", Fail(Method(fbMdb, "AppendChunk", new byte[] { 1 })).Description);
         OkVoid(Method(rsMdb, "Close"));
         OkVoid(Method(cnMdb, "Close"));
 

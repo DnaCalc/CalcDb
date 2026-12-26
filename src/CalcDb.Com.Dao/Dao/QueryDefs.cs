@@ -185,6 +185,8 @@ internal sealed unsafe class QueryDefObject : DaoObject
         _ => "",
     };
 
+    internal bool IsSaved => _mode == QueryDefMode.Saved;
+
     private string CurrentConnect => _mode == QueryDefMode.Saved
         ? (_query!.Family == QueryFamily.PassThrough ? _query.TypeRow?.Name1 ?? "" : "")
         : _connect;

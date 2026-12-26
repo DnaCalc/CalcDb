@@ -5988,7 +5988,25 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             if (_frame is { } existing)
             {
-                return existing;
+                if (member == "AddNew" && existing.Mode == EditMode.None && !_frameMayHaveDeferredCounts)
+                {
+                    ComDatabaseSession existingSession = SessionOfSource(sourceIndex, out CatalogEntry? existingEntry);
+                    if (existingEntry is not null && !existingSession.IsCurrentEditContext(existingEntry.Id, existing.Table))
+                    {
+                        existing.Dispose();
+                        _frame = null;
+                        _editReader?.Dispose();
+                        _editReader = null;
+                    }
+                    else
+                    {
+                        return existing;
+                    }
+                }
+                else
+                {
+                    return existing;
+                }
             }
         }
         else if (_joinFrames?[sourceIndex] is { } existingJoin)
@@ -6011,7 +6029,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             return null;
         }
         ulong editExtent = PageAllocator.ExtentOf(session.Cache, session.PageCount, Database.Workspace.Transactions.OverlayOf(session.Cache));
-        if (RowReader.Open(new PageSource(session.Cache, Database.Workspace.Transactions), session.Format, table, editExtent, out TraversalFailure? openFailure) is not { } reader)
+        if (RowReader.Open(new PageSource(session.Cache, Database.Workspace.Transactions), session.Format, context.Semantics.Table, editExtent, out TraversalFailure? openFailure) is not { } reader)
         {
             refused = CallResult.Fail(Failure.NotImplemented($"{member} when table '{source.TableName}' cannot be opened for edit: {openFailure?.Predicate}"));
             return null;
@@ -6499,6 +6517,15 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 "NotModelled.QueryRecordsetAppendOnlyTransaction",
                 "AddNew on a dbAppendOnly SELECT dynaset inside an active transaction (not recorded)"));
         }
+        if (RecordsetType == 2 && !IsKnownNonUpdatable && !Database.InheritedWritable && _isSingleTableRowSelect && Plan.Sources.Count > 0)
+        {
+            // Refresh page 0/1 and the target TableDef segment chain BEFORE binding EditFrame/TableEditContext so an
+            // already-open Dynaset sees peer committed AutoNumber advances without Rollback (evidence/r-q108-ready-gate/
+            // expr-functions-contexts-and-complex-edges-accdb-mdb 1e75b79cd3.a1 calls a:1020-1035, b:10-12) and Update's
+            // RefreshTablePagesBeforeWrite sees the pending external write epoch (evidence/r-lock-3-4-txn/
+            // write-alloc-counter-rollback e2ab27fc67.a1).
+            Database.RefreshTargetTableDefBeforeAddNew(Plan.Sources[0].TableName);
+        }
         if (EditFrameForSource("AddNew", 0, out CallResult refused) is not { } frame)
         {
             return refused;
@@ -6509,13 +6536,6 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.Edit.UnpublishedCounter",
                 $"another Database of this engine issued AutoNumber values of '{Plan.Sources[0].TableName}' that the file's counter does not hold yet"));
-        }
-        if (frame.Updatable)
-        {
-            // Detect peer external OS writes on the target session (local or linked backend) before AddNew persists an
-            // eager AutoNumber advance (updates disk mtime), so Update's RefreshTablePagesBeforeWrite sees the pending
-            // external write epoch (evidence/r-lock-3-4-txn/write-alloc-counter-rollback e2ab27fc67.a1).
-            Database.RefreshTargetBeforeWrite(Plan.Sources.Count > 0 ? Plan.Sources[0].TableName : null);
         }
         CallResult addResult = EditPublication.Of(frame.AddNew());
         if (addResult.Failure is null)
@@ -6534,6 +6554,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     internal void MarkChunkAppend(int ordinal) => (_chunkAppendOrdinals ??= []).Add(ordinal);
 
     private bool _explicitAutoNumberInAddNew;
+    private bool _frameMayHaveDeferredCounts;
 
     internal void MarkExplicitAutoNumberInAddNew() => _explicitAutoNumberInAddNew = true;
 
@@ -6815,6 +6836,10 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         CallResult result = EditPublication.Of(outcome, Database);
         if (result.Failure is null)
         {
+            if (ReferenceEquals(frame, _frame))
+            {
+                _frameMayHaveDeferredCounts = true;
+            }
             DiscardComplexChildStage();
             if (Database.Workspace.Transactions.Depth > 0
                 && Plan.Sources.Count > 0
@@ -7306,6 +7331,10 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             outcome = frame.Update(type: 1, force: false);
             result = EditPublication.Of(outcome, Database);
             updateSucceeded = result.Failure is null && frame.Mode == EditMode.None;
+            if (updateSucceeded && mode == EditMode.AddNew && frame.DeferInsertTableDefCounts && ReferenceEquals(frame, _frame))
+            {
+                _frameMayHaveDeferredCounts = true;
+            }
         }
         finally
         {

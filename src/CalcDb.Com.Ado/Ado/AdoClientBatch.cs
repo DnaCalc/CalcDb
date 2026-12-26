@@ -99,6 +99,36 @@ internal sealed class ClientRow : IDisposable
     /// <summary>Monotonic sequence assigned when a row enters pending state (for staging-order <c>UpdateBatch</c>).</summary>
     public long StagingOrder { get; set; }
 
+    /// <summary>Accumulated <c>Field.AppendChunk</c> binary buffers keyed by column ordinal during an unposted <c>AddNew</c>.</summary>
+    public Dictionary<int, byte[]>? ChunkBinary { get; set; }
+
+    /// <summary>Accumulated <c>Field.AppendChunk</c> text buffers keyed by column ordinal during an unposted <c>AddNew</c>.</summary>
+    public Dictionary<int, string>? ChunkText { get; set; }
+
+    /// <summary>Column ordinals on this row that received <c>Field.AppendChunk(VT_NULL)</c> during the current <c>AddNew</c>.</summary>
+    public HashSet<int>? ChunkNullOrdinals { get; set; }
+
+    /// <summary>Column ordinals on this row that staged an unrecorded readback/persistence chunk (e.g. odd-byte <c>VT_UI1</c> on Memo or <c>VT_NULL</c> on LongBinary/Memo).</summary>
+    public HashSet<int>? UnrecordedAppendChunkOrdinals { get; set; }
+
+    /// <summary>Column ordinals on this row modified via direct <c>Field.Value</c> put during the current <c>AddNew</c>.</summary>
+    public HashSet<int>? DirectPutColumns { get; set; }
+
+    public bool HasAppendChunkState(int ordinal) =>
+        (ChunkBinary is not null && ChunkBinary.ContainsKey(ordinal))
+        || (ChunkText is not null && ChunkText.ContainsKey(ordinal))
+        || (ChunkNullOrdinals is not null && ChunkNullOrdinals.Contains(ordinal))
+        || (UnrecordedAppendChunkOrdinals is not null && UnrecordedAppendChunkOrdinals.Contains(ordinal));
+
+    public void ClearAppendChunkState()
+    {
+        ChunkBinary?.Clear();
+        ChunkText?.Clear();
+        ChunkNullOrdinals?.Clear();
+        UnrecordedAppendChunkOrdinals?.Clear();
+        DirectPutColumns?.Clear();
+    }
+
     public bool IsPending => State is ClientRowState.New or ClientRowState.Modified or ClientRowState.Deleted;
 
     public int StatusValue => State switch
@@ -155,6 +185,7 @@ internal sealed class ClientRow : IDisposable
         ImmediateOk = false;
         IsPersistedNew = false;
         StagingOrder = 0;
+        ClearAppendChunkState();
     }
 
     public void AcceptCurrentAsClean(bool immediateOk)
@@ -174,6 +205,7 @@ internal sealed class ClientRow : IDisposable
         ImmediateOk = immediateOk;
         IsPersistedNew = false;
         StagingOrder = 0;
+        ClearAppendChunkState();
     }
 
     /// <summary>
@@ -198,6 +230,7 @@ internal sealed class ClientRow : IDisposable
         ImmediateOk = false;
         IsPersistedNew = false;
         StagingOrder = 0;
+        ClearAppendChunkState();
     }
 
     private void DisposeVariants()
@@ -932,6 +965,13 @@ internal sealed unsafe class ClientRowBuffer
         }
 
         ColumnDescriptor col = _columnMap[ordinal];
+        if (row.HasAppendChunkState(ordinal))
+        {
+            refusal = Failure.NotModelled(
+                "NotModelled.AdoFieldPutAfterAppendChunk",
+                $"Field.Value assignment on '{col.Name}' after Field.AppendChunk in the same edit is not recorded");
+            return false;
+        }
         if (col.IsAutoNumber)
         {
             if (row.State == ClientRowState.New)
@@ -953,6 +993,10 @@ internal sealed unsafe class ClientRowBuffer
         }
 
         row.SetCurrent(ordinal, coerced);
+        if (row.HasUnpostedAdd)
+        {
+            (row.DirectPutColumns ??= []).Add(ordinal);
+        }
         row.ModifiedColumns[ordinal] = true;
         row.HasUnpostedPut = true;
         row.ImmediateOk = false;
@@ -961,6 +1005,218 @@ internal sealed unsafe class ClientRowBuffer
             row.State = ClientRowState.Modified;
             row.StagingOrder = ++_nextStagingOrder;
         }
+        return true;
+    }
+
+    /// <summary>
+    /// Stage <c>Field.AppendChunk(Data)</c> on an unposted <c>AddNew</c> row of a live Client Batch (<c>3, 3, 4</c>)
+    /// SQL SELECT cursor across ACCDB and Jet 4 MDB
+    /// (<c>evidence/r-q108-ready-gate/ado-appendchunk-and-readonly-actions-accdb-mdb</c> <c>1f936240d0.a1</c> calls
+    /// 131–163 ACCDB, 405–437 Jet 4 MDB):
+    /// <list type="bullet">
+    /// <item>LongBinary (205): chained non-empty 1-D zero-based <c>VT_ARRAY|VT_UI1</c>, non-empty even-byte
+    /// <c>VT_BSTR</c> (UTF-16LE bytes), and <c>VT_NULL</c> (clears/resets); <c>VT_I4</c> fails <c>0x800A0BB9</c>
+    /// (<c>ADODB.Field</c>, helpContext <c>1240641</c>) without disturbing prior chunks.</item>
+    /// <item>Memo (203): chained non-empty even-byte <c>VT_BSTR</c>, even-byte <c>VT_ARRAY|VT_UI1</c> (UTF-16LE),
+    /// odd-byte <c>VT_ARRAY|VT_UI1</c> (admitted on client batch staging; persistence refuses if not reset/cancelled),
+    /// and <c>VT_NULL</c>; <c>VT_I4</c> fails <c>0x800A0BB9</c> without disturbing prior chunks.</item>
+    /// </list>
+    /// </summary>
+    public bool TryStageAppendChunk(
+        ClientRow row,
+        int ordinal,
+        nint rawArg,
+        in Guid errorIid,
+        out MappedProviderError? providerError,
+        out Failure? refusal)
+    {
+        providerError = null;
+        refusal = null;
+        if (row.State is ClientRowState.Deleted or ClientRowState.Purged)
+        {
+            providerError = AdoSqlErrors.ClientDeletedRowHandle();
+            return false;
+        }
+        if (!row.HasUnpostedAdd || row.State != ClientRowState.New)
+        {
+            refusal = Failure.NotModelled(
+                "NotModelled.AdoFieldAppendChunkExistingRow",
+                "Field.AppendChunk on an existing or already-posted row of a Client Batch cursor is not recorded");
+            return false;
+        }
+        if (row.DirectPutColumns is not null && row.DirectPutColumns.Contains(ordinal))
+        {
+            refusal = Failure.NotModelled(
+                "NotModelled.AdoFieldAppendChunkAfterPut",
+                $"Field.AppendChunk after Field.Value put on '{_columns[ordinal].Name}' in the same edit is not recorded");
+            return false;
+        }
+        if (rawArg == 0 || TypedCall.IsMissing(Args.Cell(rawArg)))
+        {
+            refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkArg", "Field.AppendChunk with missing or null argument is not recorded");
+            return false;
+        }
+        NativeVariant* cell = Args.Cell(rawArg);
+        VarType vt = cell->Type;
+        if ((vt & VarType.ByRef) != 0)
+        {
+            refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkArg", $"Field.AppendChunk with ByRef argument ({vt}) on Client Batch is not recorded");
+            return false;
+        }
+        AdoFieldDescriptor desc = _columns[ordinal];
+        if (desc.AdoType is not (203 or 205))
+        {
+            refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkType", $"Field.AppendChunk on field '{desc.Name}' (AdoType={desc.AdoType}) on Client Batch is not recorded");
+            return false;
+        }
+        if (vt == VarType.I4)
+        {
+            // evidence/r-q108-ready-gate/ado-appendchunk-and-readonly-actions-accdb-mdb (1f936240d0.a1 calls 157-158, 431-432):
+            // AppendChunk(VT_I4) on Client Batch fails 0x800A0BB9 (ADODB.Field, helpContext 1240641, Field IID).
+            refusal = AdoObject.AdoFailure(AdoErrors.ArgumentsWrongType, "ADODB.Field", errorIid);
+            return false;
+        }
+        if (desc.AdoType == 205)
+        {
+            if (vt == VarType.Null)
+            {
+                row.ChunkBinary?.Remove(ordinal);
+                row.SetCurrent(ordinal, OwnedVariant.Null());
+                // evidence/r-q108-ready-gate/ado-appendchunk-and-readonly-actions-accdb-mdb (1f936240d0.a1 calls 159, 163, 433, 437):
+                // AppendChunk(VT_NULL) on Client Batch LongBinary succeeds before CancelBatch; readback, persistence, and
+                // subsequent non-null chunks after VT_NULL are unrecorded.
+                (row.ChunkNullOrdinals ??= []).Add(ordinal);
+                (row.UnrecordedAppendChunkOrdinals ??= []).Add(ordinal);
+                row.ModifiedColumns[ordinal] = true;
+                row.HasUnpostedPut = true;
+                return true;
+            }
+            if (row.ChunkNullOrdinals is not null && row.ChunkNullOrdinals.Contains(ordinal))
+            {
+                refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkAfterNull", "Field.AppendChunk with non-empty data after Null chunk on Client Batch is not recorded");
+                return false;
+            }
+            ReadOnlySpan<byte> piece;
+            if (vt == (VarType.Array | VarType.UI1) && cell->Pointer != 0)
+            {
+                (int Lower, int Count)[] shape = SafeArrays.Shape(cell->Pointer);
+                if (shape.Length != 1 || shape[0].Lower != 0)
+                {
+                    refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkArg", $"Field.AppendChunk on LongBinary '{desc.Name}' with {shape.Length}-D array (lower={(shape.Length > 0 ? shape[0].Lower : 0)}) is not recorded");
+                    return false;
+                }
+                if (shape[0].Count == 0)
+                {
+                    refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkArg", $"Field.AppendChunk on LongBinary '{desc.Name}' with 0-byte UI1 array on Client Batch is not recorded");
+                    return false;
+                }
+                piece = new ReadOnlySpan<byte>(SafeArrays.ElementPointer(cell->Pointer, 0), shape[0].Count);
+            }
+            else if (vt == VarType.Bstr)
+            {
+                ReadOnlySpan<byte> bstrBytes = Bstrs.Bytes(cell->Pointer);
+                if (bstrBytes.Length == 0 || (bstrBytes.Length & 1) != 0)
+                {
+                    refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkArg", $"Field.AppendChunk on LongBinary '{desc.Name}' with {bstrBytes.Length}-byte BSTR on Client Batch is not recorded");
+                    return false;
+                }
+                piece = bstrBytes;
+            }
+            else
+            {
+                refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkArg", $"Field.AppendChunk on LongBinary '{desc.Name}' with VarType {vt} on Client Batch is not recorded");
+                return false;
+            }
+
+            byte[] combined;
+            if (row.ChunkBinary is not null && row.ChunkBinary.TryGetValue(ordinal, out byte[]? prior))
+            {
+                combined = new byte[checked(prior.Length + piece.Length)];
+                prior.CopyTo(combined, 0);
+                piece.CopyTo(combined.AsSpan(prior.Length));
+            }
+            else
+            {
+                combined = piece.ToArray();
+            }
+            nint psa = SafeArrays.Create(VarType.UI1, (0, combined.Length));
+            combined.CopyTo(new Span<byte>(SafeArrays.ElementPointer(psa, 0), combined.Length));
+            row.SetCurrent(ordinal, OwnedVariant.TakeArray(psa, VarType.UI1));
+            (row.ChunkBinary ??= [])[ordinal] = combined;
+            row.ModifiedColumns[ordinal] = true;
+            row.HasUnpostedPut = true;
+            return true;
+        }
+
+        // Memo (203)
+        if (vt == VarType.Null)
+        {
+            row.ChunkText?.Remove(ordinal);
+            row.SetCurrent(ordinal, OwnedVariant.Null());
+            // evidence/r-q108-ready-gate/ado-appendchunk-and-readonly-actions-accdb-mdb (1f936240d0.a1 calls 160, 163, 434, 437):
+            // AppendChunk(VT_NULL) on Client Batch Memo succeeds before CancelBatch; readback/persistence ("" vs NULL)
+            // and subsequent non-null chunks after VT_NULL are unrecorded.
+            (row.ChunkNullOrdinals ??= []).Add(ordinal);
+            (row.UnrecordedAppendChunkOrdinals ??= []).Add(ordinal);
+            row.ModifiedColumns[ordinal] = true;
+            row.HasUnpostedPut = true;
+            return true;
+        }
+        if (row.ChunkNullOrdinals is not null && row.ChunkNullOrdinals.Contains(ordinal))
+        {
+            refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkAfterNull", "Field.AppendChunk with non-empty data after Null chunk on Client Batch is not recorded");
+            return false;
+        }
+        string textPiece;
+        bool isOddByteUi1 = false;
+        if (vt == VarType.Bstr)
+        {
+            ReadOnlySpan<byte> bstrBytes = Bstrs.Bytes(cell->Pointer);
+            if (bstrBytes.Length == 0 || (bstrBytes.Length & 1) != 0)
+            {
+                refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkArg", $"Field.AppendChunk on Memo '{desc.Name}' with {bstrBytes.Length}-byte BSTR on Client Batch is not recorded");
+                return false;
+            }
+            textPiece = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, char>(bstrBytes).ToString();
+        }
+        else if (vt == (VarType.Array | VarType.UI1) && cell->Pointer != 0)
+        {
+            (int Lower, int Count)[] shape = SafeArrays.Shape(cell->Pointer);
+            if (shape.Length != 1 || shape[0].Lower != 0)
+            {
+                refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkArg", $"Field.AppendChunk on Memo '{desc.Name}' with {shape.Length}-D array (lower={(shape.Length > 0 ? shape[0].Lower : 0)}) is not recorded");
+                return false;
+            }
+            int byteLen = shape[0].Count;
+            if (byteLen == 0)
+            {
+                refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkArg", $"Field.AppendChunk on Memo '{desc.Name}' with 0-byte UI1 array on Client Batch is not recorded");
+                return false;
+            }
+            ReadOnlySpan<byte> bytesSpan = new(SafeArrays.ElementPointer(cell->Pointer, 0), byteLen);
+            int evenLen = byteLen & ~1;
+            isOddByteUi1 = (byteLen & 1) != 0;
+            textPiece = evenLen == 0
+                ? ""
+                : System.Runtime.InteropServices.MemoryMarshal.Cast<byte, char>(bytesSpan[..evenLen]).ToString();
+        }
+        else
+        {
+            refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkArg", $"Field.AppendChunk on Memo '{desc.Name}' with VarType {vt} on Client Batch is not recorded");
+            return false;
+        }
+
+        string combinedText = row.ChunkText is not null && row.ChunkText.TryGetValue(ordinal, out string? priorText)
+            ? priorText + textPiece
+            : textPiece;
+        row.SetCurrent(ordinal, OwnedVariant.FromText(combinedText));
+        (row.ChunkText ??= [])[ordinal] = combinedText;
+        if (isOddByteUi1)
+        {
+            (row.UnrecordedAppendChunkOrdinals ??= []).Add(ordinal);
+        }
+        row.ModifiedColumns[ordinal] = true;
+        row.HasUnpostedPut = true;
         return true;
     }
 
@@ -1328,6 +1584,12 @@ internal sealed unsafe class ClientRowBuffer
 
     private BatchRowOutcome ApplyInsert(ClientRow row, int updateResync, bool isImmediate)
     {
+        if (row.UnrecordedAppendChunkOrdinals is { Count: > 0 })
+        {
+            return new BatchRowOutcome(row, false, null, Failure.NotModelled(
+                "NotModelled.AdoFieldAppendChunkArg",
+                "Persisting an unrecorded Client Batch AppendChunk (odd-byte UI1 Memo or VT_NULL) via UpdateBatch is not recorded"));
+        }
         AdoOpenSession session = _session!;
         TableDefinition table = _table!;
         TableEditContext editContext = _editContext!;
@@ -2762,7 +3024,14 @@ internal sealed class ClientBatchRowSource : IAdoRowSource
             failure = AdoSqlErrors.ClientDeletedRowHandle().ComFailure;
             return null;
         }
-        if (_buffer.IsLiveBinaryGuard && (!_isBatchOptimistic || _buffer.IsMdb) && _buffer.Columns[ordinal].AdoType is 204 or 205)
+        if (row.UnrecordedAppendChunkOrdinals is not null && row.UnrecordedAppendChunkOrdinals.Contains(ordinal))
+        {
+            failure = Failure.NotModelled(
+                "NotModelled.AdoFieldAppendChunkArg",
+                $"Reading field '{_buffer.Columns[ordinal].Name}' after unrecorded Client Batch AppendChunk is not recorded");
+            return null;
+        }
+        if (_buffer.IsLiveBinaryGuard && (!_isBatchOptimistic || (_buffer.IsMdb && _buffer.Columns[ordinal].AdoType != 205)) && _buffer.Columns[ordinal].AdoType is 204 or 205)
         {
             failure = Failure.NotModelled(
                 "NotModelled.AdoSqlBinaryCursor",
@@ -2786,7 +3055,14 @@ internal sealed class ClientBatchRowSource : IAdoRowSource
             failure = AdoSqlErrors.ClientDeletedRowHandle().ComFailure;
             return default;
         }
-        if (_buffer.IsLiveBinaryGuard && (!_isBatchOptimistic || _buffer.IsMdb) && _buffer.Columns[ordinal].AdoType is 204 or 205)
+        if (row.UnrecordedAppendChunkOrdinals is not null && row.UnrecordedAppendChunkOrdinals.Contains(ordinal))
+        {
+            failure = Failure.NotModelled(
+                "NotModelled.AdoFieldAppendChunkArg",
+                $"Reading field '{_buffer.Columns[ordinal].Name}' after unrecorded Client Batch AppendChunk is not recorded");
+            return default;
+        }
+        if (_buffer.IsLiveBinaryGuard && (!_isBatchOptimistic || (_buffer.IsMdb && _buffer.Columns[ordinal].AdoType != 205)) && _buffer.Columns[ordinal].AdoType is 204 or 205)
         {
             failure = Failure.NotModelled(
                 "NotModelled.AdoSqlBinaryCursor",
