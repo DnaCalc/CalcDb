@@ -1,0 +1,539 @@
+using System.Text;
+
+namespace CalcDb.Storage.Linux;
+
+/// <summary>
+/// Linux Open File Description (<c>F_OFD_SETLK</c>/<c>F_OFD_GETLK</c>) implementation of the ACE <c>.laccdb</c>/<c>.ldb</c>
+/// companion lock-file slot protocol (W-10/native-readers-only, W-11/W-12, II-09 §§3, 20–28; mirrors
+/// <c>CalcDb.Storage.Windows.LockFile</c>):
+/// <list type="bullet">
+///   <item>Companion path beside the database: <c>.ldb</c> for Jet 4 MDB/MDE, <c>.laccdb</c> for ACE 12+ ACCDB/ACCDE
+///     (sniffed from the database file's page-0 header when readable, else extension fallback).</item>
+///   <item>64-byte slot record at <c>(slot - 1) * 64</c>: 32-byte machine name + 32-byte user name, each NUL-terminated
+///     Latin1 and space-padded to 32 bytes.</item>
+///   <item>One-byte exclusive OFD lock at <see cref="SlotLockBase"/> + <c>slot</c> (<c>1..255</c>), lowest free slot
+///     reused when a prior session departs; departed records remain in the file until overwritten.</item>
+///   <item>On <see cref="Dispose"/>, acquires an exclusive sentinel+all-slots OFD lock covering
+///     <c>[SlotLockBase, SlotLockBase + MaxSlots + 1)</c> and verifies path inode identity before unlinking so a
+///     departing holder never deletes an active peer's lock file under POSIX <c>unlink(2)</c> semantics.</item>
+/// </list>
+/// </summary>
+public sealed class PosixLockFile : IDisposable
+{
+    public const ulong SlotLockBase = 0x1000_0000;
+
+    /// <summary>CalcDb-to-CalcDb multi-process per-page edit/write lock base (<see cref="PageLockBase"/> + pageNumber, 1 byte exclusive; W-12).</summary>
+    public const ulong PageLockBase = 0x2000_0000;
+
+    /// <summary>Per-slot table-open read lock base (<c>0x4000_0000 + (tableDefPage &lt;&lt; 9) + slot</c>; mirrors Windows <c>LockFile</c>).</summary>
+    public const ulong TableReadLockBase = 0x4000_0000;
+
+    /// <summary>Per-slot table-open write-intent lock base (<c>0x5000_0000 + (tableDefPage &lt;&lt; 9) + slot</c>; mirrors Windows <c>LockFile</c>).</summary>
+    public const ulong TableWriteIntentLockBase = 0x5000_0000;
+
+    public const int RecordBytes = 64;
+    public const int NameBytes = 32;
+
+    /// <summary>The slots a session may take (1-based, 1..255, matching Windows <c>LockFile.MaxSlots</c>).</summary>
+    public const int MaxSlots = 255;
+
+    private const int MaxJoinRetries = 64;
+
+    public static ulong TableReadLockOffset(ulong tableDefPage, int slot) =>
+        checked(TableReadLockBase + (tableDefPage << 9) + (ulong)slot);
+
+    public static ulong TableWriteIntentLockOffset(ulong tableDefPage, int slot) =>
+        checked(TableWriteIntentLockBase + (tableDefPage << 9) + (ulong)slot);
+
+    public static ulong TableExclusiveRangeOffset(ulong tableDefPage) =>
+        checked(TableReadLockBase + (tableDefPage << 9) + 1UL);
+
+    public static ulong PageLockOffset(ulong pageNumber) =>
+        checked(PageLockBase + pageNumber);
+
+    private readonly PosixFile _file;
+    private readonly PosixLockReceipt _slotLock;
+    private int _disposed;
+
+    private PosixLockFile(string path, PosixFile file, int slot, PosixLockReceipt slotLock)
+    {
+        Path = path;
+        _file = file;
+        Slot = slot;
+        _slotLock = slotLock;
+    }
+
+    public string Path { get; }
+
+    /// <summary>The underlying <see cref="PosixFile"/> descriptor holding this session's OFD lock-file slot.</summary>
+    public PosixFile File => _file;
+
+    /// <summary>The slot this session holds, from 1.</summary>
+    public int Slot { get; }
+
+    /// <summary>
+    /// Companion lock-file path beside <paramref name="databasePath"/> (<c>.ldb</c> for Jet 4 MDB/MDE, <c>.laccdb</c>
+    /// for ACE 12+ ACCDB/ACCDE; R-LOCK-2, II-09 §3, BUG-REV-006;
+    /// <c>evidence/r-q80-ready-gate/lockfile-extension-mde-accde-and-custom-ext</c> <c>d3d754280a.a1</c>).
+    /// </summary>
+    public static string PathFor(string databasePath) =>
+        PathFor(
+            databasePath,
+            isJet4: TrySniffIsJet4Header(databasePath, out bool isJet4)
+                ? isJet4
+                : databasePath.EndsWith(".mdb", StringComparison.OrdinalIgnoreCase)
+                    || databasePath.EndsWith(".mde", StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>Companion lock-file path beside <paramref name="databasePath"/> for an already-known format.</summary>
+    public static string PathFor(string databasePath, bool isJet4) =>
+        System.IO.Path.ChangeExtension(databasePath, isJet4 ? ".ldb" : ".laccdb");
+
+    private static bool TrySniffIsJet4Header(string databasePath, out bool isJet4)
+    {
+        isJet4 = false;
+        if (string.IsNullOrEmpty(databasePath) || !System.IO.File.Exists(databasePath))
+        {
+            return false;
+        }
+        try
+        {
+            using var stream = new FileStream(databasePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            Span<byte> header = stackalloc byte[24];
+            int total = 0;
+            while (total < header.Length)
+            {
+                int read = stream.Read(header[total..]);
+                if (read == 0)
+                {
+                    return false;
+                }
+                total += read;
+            }
+            if (!header[..4].SequenceEqual("\0\x01\0\0"u8))
+            {
+                return false;
+            }
+            ReadOnlySpan<byte> signature = header.Slice(4, 16);
+            byte version = header[20];
+            if (signature.SequenceEqual("Standard Jet DB\0"u8) && version == 1)
+            {
+                isJet4 = true;
+                return true;
+            }
+            if (signature.SequenceEqual("Standard ACE DB\0"u8) && version is 2 or 3 or 5 or 6)
+            {
+                isJet4 = false;
+                return true;
+            }
+            return false;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Probe the companion lock file for an actively locked slot (<see cref="SlotLockBase"/> + 1..<see cref="MaxSlots"/>)
+    /// and return its recorded user and machine name. Returns false if the lock file is absent, unreadable, or stale.
+    /// </summary>
+    public static bool TryReadActiveSharedHolder(string databasePath, out string? user, out string? machine)
+    {
+        user = null;
+        machine = null;
+        string lockPath = PathFor(databasePath);
+        if (!System.IO.File.Exists(lockPath))
+        {
+            return false;
+        }
+        PosixOpenResult opened = PosixFile.Open(lockPath, PosixAdmission.SharedReadOnly);
+        if (opened.File is not { } file)
+        {
+            return false;
+        }
+        using (file)
+        {
+            ulong extent = file.GetExtent();
+            int maxReadableSlots = (int)Math.Min((ulong)MaxSlots, extent / RecordBytes);
+            if (maxReadableSlots <= 0)
+            {
+                return false;
+            }
+            byte[] slotRecord = new byte[RecordBytes];
+            for (int slot = 1; slot <= maxReadableSlots; slot++)
+            {
+                // Shared fail-immediately OFD probe (F_RDLCK on O_RDONLY) collides with any live exclusive slot lock.
+                PosixLockReceipt probe = file.TryLock(SlotLockBase + (ulong)slot, 1, exclusive: false, wait: false);
+                if (probe.Outcome == PosixLockOutcome.Granted)
+                {
+                    file.Unlock(probe);
+                    continue;
+                }
+                if (probe.Outcome != PosixLockOutcome.Denied)
+                {
+                    continue;
+                }
+                TransferReceipt read = file.ReadAt((ulong)((slot - 1) * RecordBytes), slotRecord);
+                if (read.Status != TransferStatus.Complete || read.ProvenPrefixBytes < RecordBytes)
+                {
+                    continue;
+                }
+                if (TryParseSlotRecord(slotRecord, out user, out machine))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    /// <summary>Parse a 64-byte <c>.laccdb</c>/<c>.ldb</c> slot record (32-byte machine + 32-byte user, NUL-terminated Latin1).</summary>
+    public static bool TryParseSlotRecord(ReadOnlySpan<byte> slotRecord, out string? user, out string? machine)
+    {
+        user = null;
+        machine = null;
+        if (slotRecord.Length < RecordBytes || slotRecord[0] == 0)
+        {
+            return false;
+        }
+        int machineEnd = slotRecord[..NameBytes].IndexOf((byte)0);
+        int userEnd = slotRecord.Slice(NameBytes, NameBytes).IndexOf((byte)0);
+        string m = Encoding.Latin1.GetString(slotRecord[..(machineEnd < 0 ? NameBytes : machineEnd)]).Trim();
+        string u = Encoding.Latin1.GetString(slotRecord.Slice(NameBytes, userEnd < 0 ? NameBytes : userEnd)).Trim();
+        if (m.Length > 0 && u.Length > 0)
+        {
+            machine = m;
+            user = u;
+            return true;
+        }
+        return false;
+    }
+
+    /// <summary>Read the recorded user and machine name at 1-based <paramref name="slot"/> from this open lock file.</summary>
+    public bool TryReadSlotRecord(int slot, out string? user, out string? machine)
+    {
+        user = null;
+        machine = null;
+        if (Volatile.Read(ref _disposed) != 0 || slot < 1 || slot > MaxSlots)
+        {
+            return false;
+        }
+        byte[] slotRecord = new byte[RecordBytes];
+        TransferReceipt read = _file.ReadAt((ulong)((slot - 1) * RecordBytes), slotRecord);
+        return read.Status == TransferStatus.Complete
+            && read.ProvenPrefixBytes >= RecordBytes
+            && TryParseSlotRecord(slotRecord, out user, out machine);
+    }
+
+    /// <summary>
+    /// Probe the companion lock file for another actively locked session slot (skipping <see cref="Slot"/>)
+    /// and return its recorded user and machine name.
+    /// </summary>
+    public bool TryReadOtherActiveHolder(out string? user, out string? machine)
+    {
+        user = null;
+        machine = null;
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return false;
+        }
+        ulong extent = _file.GetExtent();
+        int maxReadableSlots = (int)Math.Min((ulong)MaxSlots, extent / RecordBytes);
+        for (int slot = 1; slot <= maxReadableSlots; slot++)
+        {
+            if (slot == Slot)
+            {
+                continue;
+            }
+            PosixLockReceipt probe = _file.TryLock(SlotLockBase + (ulong)slot, 1, exclusive: false, wait: false);
+            if (probe.Outcome == PosixLockOutcome.Granted)
+            {
+                _file.Unlock(probe);
+                continue;
+            }
+            if (probe.Outcome == PosixLockOutcome.Denied && TryReadSlotRecord(slot, out user, out machine))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Probe per-slot table open locks on <paramref name="tableDefPage"/> (skipping <see cref="Slot"/>) to identify
+    /// the peer session holding that table open for DAO <c>3262</c> attribution.
+    /// </summary>
+    public bool TryFindTableLockHolder(ulong tableDefPage, out string? user, out string? machine)
+    {
+        user = null;
+        machine = null;
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return false;
+        }
+        ulong extent = _file.GetExtent();
+        int maxReadableSlots = (int)Math.Min((ulong)MaxSlots, extent / RecordBytes);
+        for (int slot = 1; slot <= maxReadableSlots; slot++)
+        {
+            if (slot == Slot)
+            {
+                continue;
+            }
+            PosixLockReceipt probe = _file.TryLock(TableReadLockOffset(tableDefPage, slot), 1, exclusive: true, wait: false);
+            if (probe.Outcome == PosixLockOutcome.Granted)
+            {
+                _file.Unlock(probe);
+                continue;
+            }
+            if (probe.Outcome == PosixLockOutcome.Denied && TryReadSlotRecord(slot, out user, out machine))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Delete an orphaned companion <c>.laccdb</c>/<c>.ldb</c> lock file beside <paramref name="databasePath"/>
+    /// only when it exists and no live OFD holder owns any admission or slot lock on it.
+    /// </summary>
+    public static void TryDeleteOrphaned(string databasePath)
+    {
+        string lockPath = PathFor(databasePath);
+        if (!System.IO.File.Exists(lockPath))
+        {
+            return;
+        }
+        PosixOpenResult opened = PosixFile.Open(lockPath, PosixAdmission.Exclusive);
+        if (opened.File is not { } file)
+        {
+            return;
+        }
+        using (file)
+        {
+            PosixLockReceipt sentinel = file.TryLock(SlotLockBase, (ulong)(MaxSlots + 1), exclusive: true, wait: false);
+            if (sentinel.Outcome != PosixLockOutcome.Granted)
+            {
+                return;
+            }
+            try
+            {
+                // Verify the path on disk still resolves to this exact inode while we hold the sentinel+all-slots
+                // exclusive OFD lock, matching Dispose() so we never unlink a live newly-created lock file.
+                if (PathMatchesInode(lockPath, file.Identity))
+                {
+                    try
+                    {
+                        System.IO.File.Delete(lockPath);
+                    }
+                    catch (IOException)
+                    {
+                        // Another opener raced or directory prevented deletion: keep file.
+                    }
+                    catch (UnauthorizedAccessException)
+                    {
+                        // Read-only directory ACL: leave in place.
+                    }
+                }
+            }
+            finally
+            {
+                file.Unlock(sentinel);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Join the database's lock file: open or create it, take the lowest free slot (<c>1..255</c>), verify the path
+    /// still resolves to the locked inode (preventing Linux <c>unlink</c> races against a concurrent last-holder
+    /// <see cref="Dispose"/>), and write this session's 64-byte record at <c>(slot - 1) * 64</c>.
+    /// </summary>
+    public static PosixLockFile? Join(string databasePath, string computerName, string userName, out int? nativeError)
+    {
+        nativeError = null;
+        string path = PathFor(databasePath);
+
+        for (int attempt = 0; attempt < MaxJoinRetries; attempt++)
+        {
+            PosixOpenResult opened = PosixFile.OpenOrCreate(path, PosixAdmission.SharedReadWrite);
+            if (opened.File is not { } file)
+            {
+                nativeError = opened.NativeError;
+                return null;
+            }
+
+            bool unlinkedRace = false;
+            bool hardError = false;
+            int? hardErrno = null;
+
+            // Fast-path sentinel probe: if a departing last holder currently owns the exclusive Dispose/orphan
+            // sentinel at SlotLockBase, avoid scanning all 255 slots and retry after backoff.
+            PosixLockReceipt initialSentinel = file.TryLock(SlotLockBase, 1, exclusive: false, wait: false);
+            if (initialSentinel.Outcome == PosixLockOutcome.Granted)
+            {
+                file.Unlock(initialSentinel);
+            }
+            else if (initialSentinel.Outcome == PosixLockOutcome.Denied)
+            {
+                unlinkedRace = true;
+            }
+            else
+            {
+                hardError = true;
+                hardErrno = initialSentinel.NativeError ?? -1;
+            }
+
+            if (!unlinkedRace && !hardError)
+            {
+                for (int slot = 1; slot <= MaxSlots; slot++)
+                {
+                    PosixLockReceipt receipt = file.TryLock(SlotLockBase + (ulong)slot, 1, exclusive: true, wait: false);
+                    if (receipt.Outcome == PosixLockOutcome.Denied)
+                    {
+                        continue;
+                    }
+                    if (receipt.Outcome != PosixLockOutcome.Granted)
+                    {
+                        hardError = true;
+                        hardErrno = receipt.NativeError ?? -1;
+                        break;
+                    }
+
+                    // Verify the path on disk still resolves to this exact inode while we hold our slot lock;
+                    // once confirmed, no concurrent PosixLockFile.Dispose can acquire [SlotLockBase, MaxSlots + 1) to unlink it.
+                    if (!PathMatchesInode(path, file.Identity))
+                    {
+                        file.Unlock(receipt);
+                        unlinkedRace = true;
+                        break;
+                    }
+
+                    byte[] record = Record(computerName, userName);
+                    TransferReceipt written = file.WriteAt((ulong)((slot - 1) * RecordBytes), record);
+                    if (written.Status != TransferStatus.Complete || written.ProvenPrefixBytes < RecordBytes)
+                    {
+                        file.Unlock(receipt);
+                        file.Dispose();
+                        nativeError = written.NativeError ?? -1;
+                        return null;
+                    }
+                    return new PosixLockFile(path, file, slot, receipt);
+                }
+            }
+
+            if (hardError)
+            {
+                file.Dispose();
+                nativeError = hardErrno;
+                return null;
+            }
+
+            if (!unlinkedRace)
+            {
+                // If SlotLockBase (the Dispose unlink sentinel) became locked mid-scan, a departing last holder is
+                // currently unlinking this inode; retry on the path rather than reporting all 255 slots full.
+                PosixLockReceipt sentinelProbe = file.TryLock(SlotLockBase, 1, exclusive: false, wait: false);
+                if (sentinelProbe.Outcome == PosixLockOutcome.Granted)
+                {
+                    file.Unlock(sentinelProbe);
+                }
+                else if (sentinelProbe.Outcome == PosixLockOutcome.Denied)
+                {
+                    unlinkedRace = true;
+                }
+            }
+
+            file.Dispose();
+            if (!unlinkedRace)
+            {
+                nativeError = -1;
+                return null;
+            }
+
+            if (attempt < 4)
+            {
+                Thread.Yield();
+            }
+            else
+            {
+                Thread.Sleep(1);
+            }
+        }
+
+        nativeError = LinuxErrno.Eagain;
+        return null;
+    }
+
+    /// <summary>The 64-byte record: two NUL-terminated ANSI names, each space-padded to 32 bytes (longer names are cut).</summary>
+    public static byte[] Record(string computerName, string userName)
+    {
+        byte[] record = new byte[RecordBytes];
+        Array.Fill(record, (byte)' ');
+        Field(record.AsSpan(0, NameBytes), computerName);
+        Field(record.AsSpan(NameBytes, NameBytes), userName);
+        return record;
+    }
+
+    private static void Field(Span<byte> field, string name)
+    {
+        byte[] bytes = Encoding.Latin1.GetBytes(name);
+        int n = Math.Min(bytes.Length, field.Length - 1);
+        bytes.AsSpan(0, n).CopyTo(field);
+        field[n] = 0;
+    }
+
+    private static bool PathMatchesInode(string path, FileIdentity expectedIdentity)
+    {
+        PosixOpenResult verify = PosixFile.Open(path, PosixAdmission.SharedReadOnly);
+        if (verify.File is not { } verifyFile)
+        {
+            return false;
+        }
+        using (verifyFile)
+        {
+            return verifyFile.Identity == expectedIdentity;
+        }
+    }
+
+    /// <summary>
+    /// Leave: release the slot lock; when an exclusive sentinel+all-slots OFD probe proves no other holder exists on
+    /// this inode and the path still points to this inode, unlink the companion file while holding that lock, then close.
+    /// </summary>
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        _file.Unlock(_slotLock);
+        PosixLockReceipt allSlots = _file.TryLock(SlotLockBase, (ulong)(MaxSlots + 1), exclusive: true, wait: false);
+        if (allSlots.Outcome == PosixLockOutcome.Granted)
+        {
+            try
+            {
+                if (PathMatchesInode(Path, _file.Identity))
+                {
+                    try
+                    {
+                        System.IO.File.Delete(Path);
+                    }
+                    catch (IOException)
+                    {
+                        // Concurrent deletion or filesystem restriction: leave cleanly.
+                    }
+                    catch (UnauthorizedAccessException)
+                    {
+                        // Read-only folder ACL: leave in place (T-LOCK-11, EX-PERM).
+                    }
+                }
+            }
+            finally
+            {
+                _file.Unlock(allSlots);
+            }
+        }
+
+        _file.Dispose();
+    }
+}

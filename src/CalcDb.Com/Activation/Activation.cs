@@ -63,6 +63,8 @@ internal static unsafe class ActivationProfile
 
     public static readonly ClassDescriptor CompatibilityColumn = new(new Guid("0000061B-0000-0010-8000-00AA006D2EA4"), "ADOX.Column", ActivationRole.Compatibility, AdoxColumnObject.Create);
 
+    public static readonly ClassDescriptor CompatibilityKey = new(new Guid("00000621-0000-0010-8000-00AA006D2EA4"), "ADOX.Key", ActivationRole.Compatibility, AdoxKeyObject.Create);
+
     /// <summary>CalcDb's own OLE DB provider data-source class (W-L5/factory-rowset, <c>mzxs</c>; II-14 §27, §30).</summary>
     public static readonly ClassDescriptor OwnOleDbProvider = new(OleDbDataSourceObject.OwnClsid, OleDbDataSourceObject.OwnProgId, ActivationRole.Own, OleDbDataSourceObject.CreateOwn);
 
@@ -74,7 +76,7 @@ internal static unsafe class ActivationProfile
         OwnDBEngine, CompatibilityDBEngine,
         OwnConnection, OwnRecordset, OwnCommand, OwnStream, OwnRecord,
         CompatibilityConnection, CompatibilityRecordset, CompatibilityCommand, CompatibilityStream, CompatibilityRecord,
-        CompatibilityCatalog, CompatibilityTable, CompatibilityColumn,
+        CompatibilityCatalog, CompatibilityTable, CompatibilityColumn, CompatibilityKey,
         OwnOleDbProvider, CompatibilityOleDbProvider,
     ];
 

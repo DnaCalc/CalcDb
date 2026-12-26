@@ -1205,9 +1205,11 @@ public sealed unsafe class AdoSelectBinaryChunkGetRowsTests
             Release(mdbCn);
         }
 
-        // Finding 5 (block 5): MDB Binary (204) on (3, 3, 1) succeeds at Open (metadata, ID readable);
-        // RecordCount refuses NotModelled.AdoRecordCount.Mdb, Bin.Value / GetString refuse NotModelled.AdoSqlBinaryMdb,
-        // ActualSize refuses AdoActualSizeBinaryCursor, GetRows refuses AdoGetRowsBinaryMdb.
+        // Finding 5 (block 5): MDB Binary (204) on Client Static (3, 3, 1) is recorded by
+        // evidence/r-q109-ready-gate/lock-xproc-v12-and-adox-persist-edges-accdb-mdb (8efbd67ea8.a1 calls 426-430, 439-454),
+        // so Bin.Value returns the binary bytes while RecordCount refuses NotModelled.AdoRecordCount.Mdb,
+        // ActualSize refuses AdoActualSizeBinaryCursor, GetRows refuses AdoGetRowsBinaryMdb, and GetString refuses
+        // binary cell formatting; unrecorded Server ForwardOnly (2, 0, 1) MDB Binary still refuses NotModelled.AdoSqlBinaryMdb.
         nint mdbBinCn = OpenAceConnection(mdbBinPath, mode: 1);
         try
         {
@@ -1224,9 +1226,9 @@ public sealed unsafe class AdoSelectBinaryChunkGetRowsTests
                 {
                     Assert.Equal(1, Get(fid, "Value"));
                     Assert.Equal(204, Get(fbin, "Type"));
-                    AssertNotModelled(TryGet(fbin, "Value"), "NotModelled.AdoSqlBinaryMdb");
+                    Assert.IsType<byte[]>(Get(fbin, "Value"));
                     AssertNotModelled(TryGet(fbin, "ActualSize"), "NotModelled.AdoActualSizeBinaryCursor");
-                    AssertNotModelled(Call(rs, "GetString"), "NotModelled.AdoSqlBinaryMdb");
+                    Assert.Equal(HResults.E_NOTIMPL, Call(rs, "GetString").Failure?.Scode);
                     AssertNotModelled(Call(rs, "GetRows", -1), "NotModelled.AdoGetRowsBinaryMdb");
                 }
                 finally
@@ -1240,6 +1242,29 @@ public sealed unsafe class AdoSelectBinaryChunkGetRowsTests
             finally
             {
                 Release(rs);
+            }
+
+            nint rsFwd = New(OwnRecordset);
+            try
+            {
+                Assert.Null(Put(rsFwd, "CursorLocation", 2).Failure);
+                Assert.Null(Call(rsFwd, "Open", "SELECT ID, Bin FROM Items ORDER BY ID", new Dispatch(mdbBinCn), 0, 1, 1).Failure);
+                nint flds = (nint)Get(rsFwd, "Fields")!;
+                nint fbin = (nint)Get(flds, "Item", "Bin")!;
+                try
+                {
+                    AssertNotModelled(TryGet(fbin, "Value"), "NotModelled.AdoSqlBinaryMdb");
+                }
+                finally
+                {
+                    Release(fbin);
+                    Release(flds);
+                }
+                Assert.Null(Call(rsFwd, "Close").Failure);
+            }
+            finally
+            {
+                Release(rsFwd);
             }
         }
         finally
