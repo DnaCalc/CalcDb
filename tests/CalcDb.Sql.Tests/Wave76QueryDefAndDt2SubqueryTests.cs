@@ -155,10 +155,12 @@ public sealed class Wave76QueryDefAndDt2SubqueryTests
         Assert.Equal("1", db.ReadSelect("SELECT Day((SELECT D FROM TDT2 WHERE Id = 1)) AS Dy FROM TDT2 WHERE Id = 1")[0][0].Integer);
         Assert.Equal("9999", db.ReadSelect("SELECT Year((SELECT D FROM TDT2 WHERE Id = 4)) AS Y FROM TDT2 WHERE Id = 4")[0][0].Integer);
 
-        // Unprobed IN / ANY / ALL subqueries over DATETIME2 refuse cleanly at bind time (Gate 4 Finding 3).
+        // DATETIME2 IN subquery is now admitted (evidence/r-q108-ready-gate/sql-aggregates-mixed-order-and-subquery-types-accdb-mdb
+        // 3ea204a5af.a1 call 1416); unprobed NOT IN / ANY / ALL subqueries over DATETIME2 stay refused cleanly at bind time.
+        Assert.Equal([], ReadIds(db, "SELECT Id FROM TDT2 WHERE D IN (SELECT D FROM TDT2 WHERE Id = 999)"));
         foreach (string unprobedSql in new[]
         {
-            "SELECT Id FROM TDT2 WHERE D IN (SELECT D FROM TDT2 WHERE Id = 999)",
+            "SELECT Id FROM TDT2 WHERE D NOT IN (SELECT D FROM TDT2 WHERE Id = 999)",
             "SELECT Id FROM TDT2 WHERE D = ANY (SELECT D FROM TDT2 WHERE Id = 1)",
         })
         {

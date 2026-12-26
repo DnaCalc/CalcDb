@@ -77,18 +77,23 @@ public sealed class Wave140SwitchAndTrigFinancialTests
         AssertBindOpen(switch38, "NotModelled.SwitchArityLimit", QueryContext);
         AssertBindAce(switch40, 3075, QueryContext, ExpressionMessages.ExpressionTooComplex);
 
-        // Negative boundary (Entry 101): non-Query contexts (Find/ValidationRule/DefaultValue) and CalculatedColumn
-        // stay capped at 6 args (NotModelled.SwitchArityLimit).
+        // Negative boundary (Entry 101): non-Query contexts (Find/ValidationRule/DefaultValue) stay capped at 6 args
+        // (NotModelled.SwitchArityLimit); CalculatedColumn fails ACE 3859 (evidence/r-q108-ready-gate/
+        // expr-functions-contexts-and-complex-edges-accdb-mdb 1e75b79cd3.a1 call 355).
         string switch8 = "Switch(False, 1, False, 2, False, 3, True, 4)";
         AssertBindOpen(switch8, "NotModelled.SwitchArityLimit", FindContext);
         AssertBindOpen(switch8, "NotModelled.SwitchArityLimit", ValidationContext);
         AssertBindOpen(switch8, "NotModelled.SwitchArityLimit", DefaultContext);
         using BoundExpression? calcSwitch = BoundExpression.CompileCalculated(switch8, Schema, ValidationContext, out ExpressionFailure? calcSwitchFail);
         Assert.Null(calcSwitch);
-        Assert.Equal("NotModelled.SwitchArityLimit", calcSwitchFail?.NotModelled);
+        Assert.NotNull(calcSwitchFail);
+        Assert.False(calcSwitchFail!.IsNotModelled);
+        Assert.Equal(3859, calcSwitchFail.Number);
         using BoundExpression? calcSwitchQueryCtx = BoundExpression.CompileCalculated(switch8, Schema, QueryContext, out ExpressionFailure? calcSwitchQueryFail);
         Assert.Null(calcSwitchQueryCtx);
-        Assert.Equal("NotModelled.SwitchArityLimit", calcSwitchQueryFail?.NotModelled);
+        Assert.NotNull(calcSwitchQueryFail);
+        Assert.False(calcSwitchQueryFail!.IsNotModelled);
+        Assert.Equal(3859, calcSwitchQueryFail.Number);
     }
 
     [Fact]
@@ -181,11 +186,25 @@ public sealed class Wave140SwitchAndTrigFinancialTests
             AssertBindAce(badArity, 3075);
         }
 
-        // Negative boundary (Entry 101): unprobed contexts (Find, ValidationRule, DefaultValue, CalculatedColumn)
-        // stay refused as NotModelled.Function for Sin, Cos, and Tan.
-        foreach (string call in new[] { "Sin(0.5)", "Cos(0.5)", "Tan(0.5)" })
+        // evidence/r-q108-ready-gate/expr-functions-contexts-and-complex-edges-accdb-mdb (1e75b79cd3.a1):
+        // Sin admits Query, Find, ValidationRule, DefaultValue, and CalculatedColumn;
+        // Cos/Tan admit Query and Find, while ValidationRule, DefaultValue, and CalculatedColumn stay NotModelled.Function.
+        foreach (ExpressionContext ctx in new[] { FindContext, ValidationContext, DefaultContext })
         {
-            AssertBindOpen(call, "NotModelled.Function", FindContext);
+            using BoundExpression? sinBound = BoundExpression.Compile("Sin(0.5)", Schema, ctx, out ExpressionFailure? sinFail);
+            Assert.Null(sinFail);
+            Assert.NotNull(sinBound);
+        }
+        using (BoundExpression? sinCalc = BoundExpression.CompileCalculated("Sin(0.5)", Schema, ValidationContext, out ExpressionFailure? sinCalcFail))
+        {
+            Assert.Null(sinCalcFail);
+            Assert.NotNull(sinCalc);
+        }
+        foreach (string call in new[] { "Cos(0.5)", "Tan(0.5)" })
+        {
+            using BoundExpression? findBound = BoundExpression.Compile(call, Schema, FindContext, out ExpressionFailure? findFail);
+            Assert.Null(findFail);
+            Assert.NotNull(findBound);
             AssertBindOpen(call, "NotModelled.Function", ValidationContext);
             AssertBindOpen(call, "NotModelled.Function", DefaultContext);
             using BoundExpression? calcVal = BoundExpression.CompileCalculated(call, Schema, ValidationContext, out ExpressionFailure? calcValFail);

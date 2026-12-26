@@ -181,20 +181,20 @@ public sealed unsafe class Wave162Defect4UniqueIndexedLikeTests
             MakeIndex(0, IdxRules.UniqueFlag, (0, true)),
             MakeIndex(1, (byte)(IdxRules.UniqueFlag | IdxRules.IgnoreNullsFlag), (0, true)));
         Assert.Equal(IndexedTextLikeKind.Unrecorded, ExpressionSchema.ClassifyIndexedTextLike(twoUnique, twoUnique.Columns[0]));
-        // Compound unique & non-unique indexes
+        // Compound unique stays Unrecorded; ascending non-unique compound Text index is AscendingCompoundNonUnique (r-q107).
         TableDefinition compoundUnique = MakeTable(NativeTypes.Text, MakeIndex(0, IdxRules.UniqueFlag, (0, true), (1, true)));
         Assert.Equal(IndexedTextLikeKind.Unrecorded, ExpressionSchema.ClassifyIndexedTextLike(compoundUnique, compoundUnique.Columns[0]));
 
         TableDefinition compoundNonUnique = MakeTable(NativeTypes.Text, MakeIndex(0, 0, (0, true), (1, true)));
-        Assert.Equal(IndexedTextLikeKind.Unrecorded, ExpressionSchema.ClassifyIndexedTextLike(compoundNonUnique, compoundNonUnique.Columns[0]));
+        Assert.Equal(IndexedTextLikeKind.AscendingCompoundNonUnique, ExpressionSchema.ClassifyIndexedTextLike(compoundNonUnique, compoundNonUnique.Columns[0]));
 
-        // Indexed Memo (unique & non-unique)
+        // Indexed Memo (unique stays Unrecorded)
         TableDefinition indexedMemo = MakeTable(NativeTypes.Memo, MakeIndex(0, IdxRules.UniqueFlag, (0, true)));
         Assert.Equal(IndexedTextLikeKind.Unrecorded, ExpressionSchema.ClassifyIndexedTextLike(indexedMemo, indexedMemo.Columns[0]));
 
-        // Non-unique IgnoreNulls (ascending & descending)
+        // Non-unique IgnoreNulls: ascending is AscendingNonUniqueIgnoreNulls (r-q107), descending stays Unrecorded.
         TableDefinition ascNonUniqueIgn = MakeTable(NativeTypes.Text, MakeIndex(0, IdxRules.IgnoreNullsFlag, (0, true)));
-        Assert.Equal(IndexedTextLikeKind.Unrecorded, ExpressionSchema.ClassifyIndexedTextLike(ascNonUniqueIgn, ascNonUniqueIgn.Columns[0]));
+        Assert.Equal(IndexedTextLikeKind.AscendingNonUniqueIgnoreNulls, ExpressionSchema.ClassifyIndexedTextLike(ascNonUniqueIgn, ascNonUniqueIgn.Columns[0]));
 
         TableDefinition descNonUniqueIgn = MakeTable(NativeTypes.Text, MakeIndex(0, IdxRules.IgnoreNullsFlag, (0, false)));
         Assert.Equal(IndexedTextLikeKind.Unrecorded, ExpressionSchema.ClassifyIndexedTextLike(descNonUniqueIgn, descNonUniqueIgn.Columns[0]));
@@ -299,8 +299,10 @@ public sealed unsafe class Wave162Defect4UniqueIndexedLikeTests
         AssertCompileNotModelled("Code NOT LIKE Other", ascUnique);
         AssertCompileNotModelled("Code NOT LIKE '**.JO'", ascUnique);
 
-        // Unary NOT (<indexed Text> LIKE ...) stays refused on both unique and non-unique ascending indexes
-        AssertCompileNotModelled("NOT (Code LIKE 'NED*')", ascUnique);
+        // Unary NOT (<indexed Text> LIKE <prefix>) is now admitted on unique (r-q107 4d1cb69a5a.a1 calls 58, 252, 349, 496),
+        // while suffix NOT (Code LIKE '*.JO') and non-unique NOT (Code LIKE ...) stay refused.
+        Assert.Equal((short)0, (short)EvalCode("NOT (Code LIKE 'NED*')", ascUnique, "NED.JO").Int64);
+        Assert.Equal((short)-1, (short)EvalCode("NOT (Code LIKE 'NED*')", ascUnique, "Bank1").Int64);
         AssertCompileNotModelled("NOT (Code LIKE '*.JO')", ascUnique);
         AssertCompileNotModelled("NOT (NOT (Code LIKE '*.JO'))", ascUnique);
         AssertCompileNotModelled("NOT (Code LIKE 'a*')", ascNonUnique);
@@ -316,32 +318,41 @@ public sealed unsafe class Wave162Defect4UniqueIndexedLikeTests
         AssertCompileNotModelled("Code NOT LIKE 'NED**'", ascNonUnique);
         AssertCompileNotModelled("Code NOT LIKE 'a *'", ascNonUnique);
 
-        // Non-literal patterns & consecutive '**' on unique index
-        AssertCompileNotModelled("Code LIKE Other", ascUnique);
+        // Non-literal column pattern is admitted on unique (r-q107 call 74); expression patterns & leading/trailing '**' stay refused.
+        Assert.NotNull(BoundExpression.Compile("Code LIKE Other", new ExpressionSchema(ascUnique), QueryContext(), out ExpressionFailure? colPatternFail));
+        Assert.Null(colPatternFail);
         AssertCompileNotModelled("Code LIKE '*' & '.JO'", ascUnique);
         AssertCompileNotModelled("Code LIKE '**.JO'", ascUnique);
         AssertCompileNotModelled("Code LIKE 'NED**'", ascUnique);
 
-        // ANSI-92 / ALIKE on unique index (unrecorded in 38d083008c.a1)
+        // ANSI-92 / ALIKE on unique index: prefix ALIKE and ANSI-92 NOT LIKE suffix are admitted (r-q107 calls 86, 240..252);
+        // ALIKE suffix and positive ANSI-92 suffix LIKE stay refused (Gate 4 Finding 4).
         AssertCompileNotModelled("Code ALIKE '%.JO'", ascUnique);
-        AssertCompileNotModelled("Code ALIKE 'NED%'", ascUnique);
+        Assert.Equal((short)-1, (short)EvalCode("Code ALIKE 'NED%'", ascUnique, "NED.JO").Int64);
         AssertCompileNotModelled("Code LIKE '%.JO'", ascUnique, QueryContext(ansi92Like: true));
-        AssertCompileNotModelled("Code NOT LIKE '%.JO'", ascUnique, QueryContext(ansi92Like: true));
+        Assert.NotNull(BoundExpression.Compile("Code NOT LIKE '%.JO'", new ExpressionSchema(ascUnique), QueryContext(ansi92Like: true), out ExpressionFailure? ansiNotSuffixFail));
+        Assert.Null(ansiNotSuffixFail);
+        AssertCompileNotModelled("NOT (NOT (Code LIKE 'NED*'))", ascUnique);
+        AssertCompileNotModelled("NOT (Code LIKE '\u00E9*')", ascUnique);
 
-        // Unsupported collations refuse ALL LIKE / NOT LIKE on unique index (not only prefix LIKE)
+        // General (1033/1) is now admitted (r-q107 calls 337..435); unsupported collations (General97, Lithuanian) refuse ALL LIKE/NOT LIKE on unique index.
         var generalCollation = new DatabaseCollation(SortDescriptors.General, "1033/1");
-        AssertCompileNotModelled("Code LIKE 'NED*'", ascUnique, QueryContext(generalCollation));
-        AssertCompileNotModelled("Code LIKE '*.JO'", ascUnique, QueryContext(generalCollation));
-        AssertCompileNotModelled("Code LIKE '*bank*'", ascUnique, QueryContext(generalCollation));
-        AssertCompileNotModelled("Code NOT LIKE '*.JO'", ascUnique, QueryContext(generalCollation));
+        Assert.NotNull(BoundExpression.Compile("Code LIKE 'NED*'", new ExpressionSchema(ascUnique), QueryContext(generalCollation), out ExpressionFailure? genFail));
+        Assert.Null(genFail);
+        var general97Collation = new DatabaseCollation(SortDescriptors.General97, "1033/General97");
+        AssertCompileNotModelled("Code LIKE 'NED*'", ascUnique, QueryContext(general97Collation));
+        AssertCompileNotModelled("Code LIKE '*.JO'", ascUnique, QueryContext(general97Collation));
+        AssertCompileNotModelled("Code LIKE '*bank*'", ascUnique, QueryContext(general97Collation));
+        AssertCompileNotModelled("Code NOT LIKE '*.JO'", ascUnique, QueryContext(general97Collation));
         DatabaseCollation? lithuanianCollation = DatabaseCollation.For(new TextSortOrder(0x0427, 0, 0));
         Assert.NotNull(lithuanianCollation);
         AssertCompileNotModelled("Code LIKE 'NED*'", ascUnique, QueryContext(lithuanianCollation));
         AssertCompileNotModelled("Code LIKE '*.JO'", ascUnique, QueryContext(lithuanianCollation));
         AssertCompileNotModelled("Code NOT LIKE '*.JO'", ascUnique, QueryContext(lithuanianCollation));
 
-        // Non-ASCII patterns and unsupported prefix characters refuse on unique index
-        AssertCompileNotModelled("Code LIKE '\u00E9*'", ascUnique);
+        // Non-ASCII prefix ('é*') is now admitted (r-q107 calls 78, 365, 516); non-ASCII contains/NOT LIKE and unsupported prefix chars stay refused.
+        Assert.NotNull(BoundExpression.Compile("Code LIKE '\u00E9*'", new ExpressionSchema(ascUnique), QueryContext(), out ExpressionFailure? nonAsciiPrefixFail));
+        Assert.Null(nonAsciiPrefixFail);
         AssertCompileNotModelled("Code LIKE '*\u00E9*'", ascUnique);
         AssertCompileNotModelled("Code NOT LIKE '*\u00E9'", ascUnique);
         AssertCompileNotModelled("Code LIKE 'a *'", ascUnique);
@@ -352,9 +363,9 @@ public sealed unsafe class Wave162Defect4UniqueIndexedLikeTests
         TableDefinition compound = MakeTable(NativeTypes.Text, MakeIndex(0, IdxRules.UniqueFlag, (0, true), (1, true)));
         TableDefinition memo = MakeTable(NativeTypes.Memo, MakeIndex(0, IdxRules.UniqueFlag, (0, true)));
         TableDefinition descUnique = MakeTable(NativeTypes.Text, MakeIndex(0, IdxRules.UniqueFlag, (0, false)));
-        TableDefinition nonUniqueIgn = MakeTable(NativeTypes.Text, MakeIndex(0, IdxRules.IgnoreNullsFlag, (0, true)));
+        TableDefinition descNonUniqueIgn = MakeTable(NativeTypes.Text, MakeIndex(0, IdxRules.IgnoreNullsFlag, (0, false)));
 
-        foreach (TableDefinition t in new[] { compound, memo, descUnique, nonUniqueIgn })
+        foreach (TableDefinition t in new[] { compound, memo, descUnique, descNonUniqueIgn })
         {
             AssertCompileNotModelled("Code LIKE '*.JO'", t);
             AssertCompileNotModelled("Code LIKE 'NED*'", t);

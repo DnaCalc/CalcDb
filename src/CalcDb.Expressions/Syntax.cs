@@ -355,6 +355,18 @@ public sealed unsafe class ExpressionSyntax : IDisposable
                     form = FieldRuleForm.Literal;
                     return $"{field} = ({rule})";
                 }
+                if (!state.HasLogical && !state.HasParen && !state.HasNotPrefix
+                    && root is { Kind: SyntaxKind.Call, Bracketed: false }
+                    && string.Equals(root.Text, "Switch", StringComparison.OrdinalIgnoreCase)
+                    && ReferencesFieldName(root, field))
+                {
+                    // evidence/r-q108-ready-gate/expr-functions-contexts-and-complex-edges-accdb-mdb (1e75b79cd3.a1 calls 179, 252, 256
+                    // ACCDB & 723, 796, 800 MDB): bare field ValidationRule `Switch([X]>0, True, True, False)` with no top-level
+                    // comparison operator and referencing its target field expands to `[X] = (Switch([X]>0, True, True, False))`
+                    // (rejecting X=5 and X=-1 with 3317); 0-field bare Switch(True, 1) stays unexpanded so it refuses NotModelled.FieldRuleForm.
+                    form = FieldRuleForm.SingleImplied;
+                    return $"{field} = ({rule})";
+                }
                 form = FieldRuleForm.Direct;
                 return rule;
             }
@@ -386,6 +398,42 @@ public sealed unsafe class ExpressionSyntax : IDisposable
         finally
         {
             parser.FreeTexts();
+        }
+    }
+
+    private static bool ReferencesFieldName(SyntaxNode? node, string bracketedField)
+    {
+        if (node is null)
+        {
+            return false;
+        }
+        string bare = bracketedField.Length >= 2 && bracketedField[0] == '[' && bracketedField[^1] == ']'
+            ? bracketedField[1..^1].Replace("]]", "]")
+            : bracketedField;
+        return ReferencesBareName(node, bare);
+
+        static bool ReferencesBareName(SyntaxNode? n, string name)
+        {
+            if (n is null)
+            {
+                return false;
+            }
+            if (n.Kind == SyntaxKind.Name && n.Text is not null && string.Equals(n.Text, name, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            if (ReferencesBareName(n.Left, name) || ReferencesBareName(n.Right, name))
+            {
+                return true;
+            }
+            foreach (SyntaxNode item in n.Items)
+            {
+                if (ReferencesBareName(item, name))
+                {
+                    return true;
+                }
+            }
+            return false;
         }
     }
 
