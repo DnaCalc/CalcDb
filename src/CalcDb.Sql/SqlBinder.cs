@@ -1118,6 +1118,9 @@ public sealed class BoundSelect : IDisposable
 
     /// <summary>For each GROUP BY key, whether it is a Memo column (compared on the first 255 UTF-16 units, R-SORT-3 Length510).</summary>
     internal List<bool> KeyMemoPrefix { get; } = [];
+
+    /// <summary>For each GROUP BY key, whether mixed-type conditional runtime values coerce to text for grouping/projection (r-q108).</summary>
+    internal List<bool> KeyCoerceToText { get; } = [];
     /// <summary>
     /// Recorded derived-table <c>SELECT DISTINCT M FROM (SELECT M FROM T [WHERE ...]) AS sub [ORDER BY M]</c> shape
     /// (<c>r-q76</c> call 172; <c>r-q94</c> calls 20, 24, 28, 36 ACCDB &amp; 109, 113, 117, 125 Jet 4 MDB).
@@ -2087,6 +2090,7 @@ public sealed class BoundSelect : IDisposable
         ColumnList.Clear();
         Keys.Clear();
         KeyMemoPrefix.Clear();
+        KeyCoerceToText.Clear();
         KeyReferenced.Clear();
         Aggregates.Clear();
         Order.Clear();
@@ -2346,7 +2350,8 @@ public sealed class BoundSelect : IDisposable
                     cached.IsExtendedDateTime,
                     IsGuid: cached.IsGuid,
                     AllowBareBinary: cached.AllowBareBinary,
-                    AllowBareGuid: cached.AllowBareGuid);
+                    AllowBareGuid: cached.AllowBareGuid,
+                    IsOuterCorrelated: true);
             }
             if (_failures.TryGetValue(name, out ExpressionFailure? cachedFailure))
             {
@@ -2415,7 +2420,8 @@ public sealed class BoundSelect : IDisposable
                 isExtDt,
                 IsGuid: isGuid,
                 AllowBareBinary: allowBareBinary,
-                AllowBareGuid: allowBareGuid);
+                AllowBareGuid: allowBareGuid,
+                IsOuterCorrelated: true);
         }
     }
 
@@ -2431,7 +2437,8 @@ public sealed class BoundSelect : IDisposable
         OuterScopeChain? outerChain = null,
         Func<SyntaxNode, ExpressionSchema, OperandContract, (SubqueryBinding? Binding, ExpressionFailure? Failure)>? bindSubquery = null,
         Func<SyntaxNode, SlotBinding?>? bindComplexProperty = null,
-        IReadOnlyList<ComplexValueExpansion>? complexExpansions = null) : ExpressionSchema
+        IReadOnlyList<ComplexValueExpansion>? complexExpansions = null,
+        Func<SyntaxNode, ExpressionSchema, OperandContract, bool, bool, bool, (SubqueryBinding? Binding, ExpressionFailure? Failure)>? bindSubqueryWithOptions = null) : ExpressionSchema
     {
         /// <summary>
         /// Whether the WHERE is being bound: only there can a source's index decide the rows (R-SORT-3 LIKE-RANGE-01/05), so
@@ -2517,6 +2524,24 @@ public sealed class BoundSelect : IDisposable
             (SubqueryBinding? binding, ExpressionFailure? err) = bindSubquery(node, this, leftContract);
             failure = err;
             return binding;
+        }
+
+        public override SubqueryBinding? BindSubquery(
+            SyntaxNode node,
+            OperandContract leftContract,
+            bool leftIsGuid,
+            bool leftIsExtendedDateTime,
+            bool allowGuidScalar,
+            out ExpressionFailure? failure)
+        {
+            if (bindSubqueryWithOptions is not null)
+            {
+                (SubqueryBinding? binding, ExpressionFailure? err) = bindSubqueryWithOptions(
+                    node, this, leftContract, leftIsGuid, leftIsExtendedDateTime, allowGuidScalar);
+                failure = err;
+                return binding;
+            }
+            return BindSubquery(node, leftContract, out failure);
         }
 
         public bool IsDeclaredParameter(string name) => parameters.Any(p => p.Declared && p.Is(name));
@@ -3250,7 +3275,7 @@ public sealed class BoundSelect : IDisposable
                     aliases.Add(a);
                 }
             }
-            _scope = new SourceScope(bound.SourceList, aliases, bound.ParameterList, syntax.Source, outerChain, BindEmbeddedSubquery, TryBindComplexProperty, bound.ComplexExpansionList);
+            _scope = new SourceScope(bound.SourceList, aliases, bound.ParameterList, syntax.Source, outerChain, BindEmbeddedSubquery, TryBindComplexProperty, bound.ComplexExpansionList, BindEmbeddedSubquery);
             // Unqualified uses bind to a declared parameter before same-named source columns (SourceScope.Substitute),
             // while qualified names (e.g. TG.R) still bind to the table column (SourceScope.Resolve):
             // evidence/r-q77-lab-ready-gate/sql-replace-default-dt2-forms-and-guid-where (c92cc58be8.a1 calls 173-180).
@@ -3412,7 +3437,7 @@ public sealed class BoundSelect : IDisposable
             {
                 return sourceFailure;
             }
-            _scope = new SourceScope(bound.SourceList, [], bound.ParameterList, syntax.Source, outerChain, BindEmbeddedSubquery, TryBindComplexProperty, bound.ComplexExpansionList);
+            _scope = new SourceScope(bound.SourceList, [], bound.ParameterList, syntax.Source, outerChain, BindEmbeddedSubquery, TryBindComplexProperty, bound.ComplexExpansionList, BindEmbeddedSubquery);
             if (bound.Tree is { } tree)
             {
                 if (JoinChecks(tree) is { } joinFailure)
@@ -3662,6 +3687,12 @@ public sealed class BoundSelect : IDisposable
             }
             foreach (ResultColumn c in bound.ColumnList)
             {
+                if (c.Root is not null && IsThreeWayMixedIIf(c.Root))
+                {
+                    // evidence/r-q108-ready-gate/sql-aggregates-mixed-order-and-subquery-types-accdb-mdb (3ea204a5af.a1
+                    // calls 1349 ACCDB & 2438 MDB): SELECT DISTINCT over 3-way nested IIf (Long + Text + Date) fails 3464.
+                    return SqlFailure.Ace(SqlPhase.Bind, 3464, SqlMessages.DataTypeMismatch);
+                }
                 if (c.Program.BareField is { } g)
                 {
                     if (g.Column.TypeCode == NativeTypes.Ole)
@@ -5706,6 +5737,16 @@ public sealed class BoundSelect : IDisposable
                         return Open("NotModelled.LongValueOrder", "ORDER BY over a Memo expression, OLE or Binary expression (r-sql-13b/memo-order-scope; R-SORT-3 Length510)");
                     }
                 }
+                if (IsThreeWayMixedIIf(keyRoot))
+                {
+                    // evidence/r-q108-ready-gate/sql-aggregates-mixed-order-and-subquery-types-accdb-mdb (3ea204a5af.a1
+                    // calls 1259, 1268 ACCDB & 2348, 2357 MDB): ORDER BY over 3-way nested IIf (Long + Text + Date) fails 3464.
+                    if (outputColumnIndex < 0)
+                    {
+                        key.Dispose();
+                    }
+                    return SqlFailure.Ace(SqlPhase.Bind, 3464, SqlMessages.DataTypeMismatch);
+                }
                 bool coerceToText = IsMixedTextOrderConditional(keyRoot);
                 bool isGuid = key.BareField?.Column.TypeCode == NativeTypes.Guid || derivedFieldType == 15 || complexFieldType == 15;
                 bound.Order.Add(new OrderKey(key!, o.Descending, memoPrefix, coerceToText, isGuid, outputColumnIndex));
@@ -5994,6 +6035,58 @@ public sealed class BoundSelect : IDisposable
                 return st.FieldType is 10 or 9 && !st.InnerMatchesDao;
             }
             return false;
+        }
+
+        /// <summary>
+        /// Whether <paramref name="root"/> is a nested <c>IIf</c> whose flattened non-Null value arms span all three
+        /// recorded incompatible families (Long, Text, and Date), which fails ACE 3464 in ORDER BY, GROUP BY, and DISTINCT
+        /// (<c>evidence/r-q108-ready-gate/sql-aggregates-mixed-order-and-subquery-types-accdb-mdb</c>
+        /// <c>3ea204a5af.a1</c> calls 1259, 1268, 1340, 1349 ACCDB &amp; 2348, 2357, 2429, 2438 MDB).
+        /// </summary>
+        private bool IsThreeWayMixedIIf(SyntaxNode root)
+        {
+            if (root is not { Kind: SyntaxKind.Call, Text: { } fn, Items.Count: 3 }
+                || !fn.Equals("IIf", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+            bool hasLong = false;
+            bool hasText = false;
+            bool hasDate = false;
+            bool hasOther = false;
+            CollectIIfArmKinds(root, ref hasLong, ref hasText, ref hasDate, ref hasOther);
+            return hasLong && hasText && hasDate && !hasOther;
+        }
+
+        private void CollectIIfArmKinds(SyntaxNode node, ref bool hasLong, ref bool hasText, ref bool hasDate, ref bool hasOther)
+        {
+            if (node is { Kind: SyntaxKind.Call, Text: { } fn, Items.Count: 3 }
+                && fn.Equals("IIf", StringComparison.OrdinalIgnoreCase))
+            {
+                CollectIIfArmKinds(node.Items[1], ref hasLong, ref hasText, ref hasDate, ref hasOther);
+                CollectIIfArmKinds(node.Items[2], ref hasLong, ref hasText, ref hasDate, ref hasOther);
+                return;
+            }
+            if (node is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Null })
+            {
+                return;
+            }
+            OperandKind kind = OperandOf(node, null).Kind;
+            switch (kind)
+            {
+                case OperandKind.Long or OperandKind.LongLiteral:
+                    hasLong = true;
+                    break;
+                case OperandKind.Text:
+                    hasText = true;
+                    break;
+                case OperandKind.Date:
+                    hasDate = true;
+                    break;
+                default:
+                    hasOther = true;
+                    break;
+            }
         }
 
         private static bool IsMixedTextIIf(SyntaxNode root)
@@ -6912,6 +7005,13 @@ public sealed class BoundSelect : IDisposable
                     fieldType = 5;
                     preservesInner = false;
                     return true;
+                // evidence/r-q108-ready-gate/sql-aggregates-mixed-order-and-subquery-types-accdb-mdb (3ea204a5af.a1
+                // calls 1319..1331 ACCDB & 2408..2420 MDB): IIf(ID<=2, C, D) is 5 (Currency, VT_CY).
+                case (OperandKind.Currency, OperandKind.Double) when kind == ConditionalKind.IIf:
+                    combined = OperandKind.Currency;
+                    fieldType = 5;
+                    preservesInner = false;
+                    return true;
                 // r-expr-1b/cond-iif-forms (#8/#14, #508/#514), meta-conversion-field-types (#392/#397),
                 // cond-switch-choose-forms (#489/#495), r-fix-expr-sql/stored-null-iif (#1740/#1759),
                 // r-q-expr-sql/e-row-arms (#8/#27, #74/#93, #338/#357, #404/#423, #470/#489, #602/#621):
@@ -7753,6 +7853,7 @@ public sealed class BoundSelect : IDisposable
                     // GROUP BY bare Binary (VARBINARY(32)) compares stored bytes unsigned lexicographically.
                     bound.Keys.Add(key);
                     bound.KeyMemoPrefix.Add(EffectiveType(field.Column) == NativeTypes.Memo);
+                    bound.KeyCoerceToText.Add(false);
                     bound.KeyReferenced.Add(false);
                     keys.Add(k.Syntax.Root!);
                     keyTypes.Add((Declared(field.Column), EffectiveType(field.Column) == NativeTypes.Boolean ? StaticType.Boolean : StaticType.Value));
@@ -7761,6 +7862,13 @@ public sealed class BoundSelect : IDisposable
                 }
                 else if (!key.UsesSubqueries)
                 {
+                    if (IsThreeWayMixedIIf(k.Syntax.Root!))
+                    {
+                        // evidence/r-q108-ready-gate/sql-aggregates-mixed-order-and-subquery-types-accdb-mdb (3ea204a5af.a1
+                        // calls 1340 ACCDB & 2429 MDB): GROUP BY over 3-way nested IIf (Long + Text + Date) fails 3464.
+                        key.Dispose();
+                        return SqlFailure.Ace(SqlPhase.Bind, 3464, SqlMessages.DataTypeMismatch);
+                    }
                     // r-q53-conv-abspos-subq-loc/groupby-expr-decagg-dao-*, subq-grp-decagg-ado-*,
                     // r-sql-13b/group-expression-forms (v Mod 2, UCase(h), g & '', IIf(...), v > 5, 'k', 1 + 1, Null, r, 1, g + 0):
                     // admit non-subquery GROUP BY expressions; projected static-type check runs only if the key is projected in SELECT.
@@ -7770,7 +7878,12 @@ public sealed class BoundSelect : IDisposable
                     bool isDatePart = k.Syntax.Root is { Kind: SyntaxKind.Call, Text: { } fn }
                         && fn.Equals("DatePart", StringComparison.OrdinalIgnoreCase)
                         && st.FieldType == 4;
-                    bool knownProjected = st.FieldType is int ft and (3 or 4 or 10) && (st.InnerMatchesDao || isDatePart) && !key.UsesSlots;
+                    // evidence/r-q108-ready-gate/sql-aggregates-mixed-order-and-subquery-types-accdb-mdb (3ea204a5af.a1
+                    // calls 1358 ACCDB & 2447 MDB): GROUP BY IIf(ID<=2, 10, 'abc') coerces group keys to Text (FieldType 10).
+                    bool isMixedTextGroupKey = IsMixedTextIIf(k.Syntax.Root!) && st.FieldType == 10;
+                    bool knownProjected = st.FieldType is int ft and (3 or 4 or 10)
+                        && (st.InnerMatchesDao || isDatePart || isMixedTextGroupKey)
+                        && !key.UsesSlots;
                     bool derivedMemoPrefix = false;
                     if (!knownProjected
                         && key.BareSlot is int derivedSlot
@@ -7808,6 +7921,7 @@ public sealed class BoundSelect : IDisposable
                     }
                     bound.Keys.Add(key);
                     bound.KeyMemoPrefix.Add(derivedMemoPrefix);
+                    bound.KeyCoerceToText.Add(isMixedTextGroupKey);
                     bound.KeyReferenced.Add(false);
                     keys.Add(k.Syntax.Root!);
                     keyTypes.Add((knownProjected ? (st.FieldType switch { 3 => VarType.I2, 4 => VarType.I4, 7 => VarType.R8, _ => VarType.Bstr }) : VarType.Empty, StaticType.Value));
@@ -8567,32 +8681,37 @@ public sealed class BoundSelect : IDisposable
             }
             byte t = field.Column.CalculatedResultType ?? field.Column.TypeCode;
             if ((t is NativeTypes.Memo or NativeTypes.Ole && kind is AggregateKind.Sum or AggregateKind.Avg or AggregateKind.Min or AggregateKind.Max)
-                || (t == NativeTypes.Memo && kind is AggregateKind.StDev or AggregateKind.Var))
+                || (t == NativeTypes.Memo && kind is AggregateKind.StDev or AggregateKind.StDevP or AggregateKind.Var or AggregateKind.VarP))
             {
                 argument.Dispose();
                 // qualified.md SQL-AGG: Min/Max/Sum(Memo) fail 3115 (r-sql-13b/agg-yesno-memo-guid);
-                // evidence/r-q100-ready-gate/expr-agg-types-and-indexed-like-accdb (c4f1f292cf.a1 calls 108-113):
-                // Sum/Avg/Min/Max/StDev/Var(Memo) fail 3115.
+                // evidence/r-q100-ready-gate/expr-agg-types-and-indexed-like-accdb (c4f1f292cf.a1 calls 108-113) and
+                // evidence/r-q108-ready-gate/sql-aggregates-mixed-order-and-subquery-types-accdb-mdb (3ea204a5af.a1):
+                // Sum/Avg/Min/Max/StDev/StDevP/Var/VarP(Memo) fail 3115.
                 return SqlFailure.Ace(SqlPhase.Bind, 3115, $"Cannot have Memo, OLE, or Hyperlink Object fields in aggregate argument ({node.Items[0].Text}).");
             }
-            if (t == NativeTypes.ExtendedDateTime && kind is AggregateKind.Sum or AggregateKind.Avg)
+            if (t == NativeTypes.ExtendedDateTime && kind is AggregateKind.Sum or AggregateKind.Avg or AggregateKind.StDev or AggregateKind.StDevP or AggregateKind.Var or AggregateKind.VarP)
             {
                 argument.Dispose();
-                // evidence/r-q49-dt2-draftprops/dt2-select-aggregates-dao-ado-accdb: SUM(D) and AVG(D) fail 3464.
+                // evidence/r-q49-dt2-draftprops/dt2-select-aggregates-dao-ado-accdb and
+                // evidence/r-q108-ready-gate/sql-aggregates-mixed-order-and-subquery-types-accdb-mdb (3ea204a5af.a1):
+                // SUM/AVG/STDEV/STDEVP/VAR/VARP(DT2) fail 3464.
                 return SqlFailure.Ace(SqlPhase.Bind, 3464, SqlMessages.DataTypeMismatch);
             }
-            if (t == NativeTypes.Binary && kind is AggregateKind.Sum or AggregateKind.Avg or AggregateKind.StDev or AggregateKind.Var)
+            if (t == NativeTypes.Binary && kind is AggregateKind.Sum or AggregateKind.Avg or AggregateKind.StDev or AggregateKind.StDevP or AggregateKind.Var or AggregateKind.VarP)
             {
                 argument.Dispose();
-                // evidence/r-q100-ready-gate/expr-agg-types-and-indexed-like-accdb (c4f1f292cf.a1 calls 130-133):
-                // Sum/Avg/StDev/Var(VARBINARY(32)) fail 3464.
+                // evidence/r-q100-ready-gate/expr-agg-types-and-indexed-like-accdb (c4f1f292cf.a1 calls 130-133) and
+                // evidence/r-q108-ready-gate/sql-aggregates-mixed-order-and-subquery-types-accdb-mdb (3ea204a5af.a1):
+                // Sum/Avg/StDev/StDevP/Var/VarP(Binary) fail 3464.
                 return SqlFailure.Ace(SqlPhase.Bind, 3464, SqlMessages.DataTypeMismatch);
             }
-            if (t == NativeTypes.Guid && kind is AggregateKind.Sum or AggregateKind.Avg or AggregateKind.StDev or AggregateKind.Var)
+            if (t == NativeTypes.Guid && kind is AggregateKind.Sum or AggregateKind.Avg or AggregateKind.StDev or AggregateKind.StDevP or AggregateKind.Var or AggregateKind.VarP)
             {
                 argument.Dispose();
-                // r-sql-13b/agg-yesno-memo-guid #85 & evidence/r-q100-ready-gate/expr-agg-types-and-indexed-like-accdb (c4f1f292cf.a1 calls 120-123):
-                // Sum/Avg/StDev/Var(GUID) fail ACE 3600 ("Aggregation expressions cannot use GUIDs.").
+                // r-sql-13b/agg-yesno-memo-guid #85, evidence/r-q100-ready-gate/expr-agg-types-and-indexed-like-accdb (c4f1f292cf.a1 calls 120-123), and
+                // evidence/r-q108-ready-gate/sql-aggregates-mixed-order-and-subquery-types-accdb-mdb (3ea204a5af.a1):
+                // Sum/Avg/StDev/StDevP/Var/VarP(GUID) fail ACE 3600 ("Aggregation expressions cannot use GUIDs.").
                 return SqlFailure.Ace(SqlPhase.Bind, 3600, "Aggregation expressions cannot use GUIDs.");
             }
             if (t == NativeTypes.Numeric && field.Column.CalculatedResultType is null && field.Column.NumericPrecision <= 28
@@ -8617,9 +8736,10 @@ public sealed class BoundSelect : IDisposable
                 AggregateKind.Var or AggregateKind.VarP or AggregateKind.StDev or AggregateKind.StDevP
                     when t is NativeTypes.Boolean or NativeTypes.Byte or NativeTypes.Integer or NativeTypes.Long
                         or NativeTypes.Single or NativeTypes.Currency or NativeTypes.Double or NativeTypes.DateTime or NativeTypes.Text => (VarType.R8, 7),
-                // evidence/r-q100-ready-gate/expr-agg-types-and-indexed-like-accdb (c4f1f292cf.a1 calls 86-88):
-                // StDev(BigInt) and Var(BigInt) return Double (Field.Type 7, Size 8); StDevP/VarP(BigInt) stay refused.
-                AggregateKind.Var or AggregateKind.StDev when t == NativeTypes.BigInt => (VarType.R8, 7),
+                // evidence/r-q100-ready-gate/expr-agg-types-and-indexed-like-accdb (c4f1f292cf.a1 calls 86-88) and
+                // evidence/r-q108-ready-gate/sql-aggregates-mixed-order-and-subquery-types-accdb-mdb (3ea204a5af.a1):
+                // StDev/StDevP/Var/VarP(BigInt) return Double (Field.Type 7, Size 8).
+                AggregateKind.Var or AggregateKind.VarP or AggregateKind.StDev or AggregateKind.StDevP when t == NativeTypes.BigInt => (VarType.R8, 7),
                 AggregateKind.Var or AggregateKind.VarP or AggregateKind.StDev or AggregateKind.StDevP
                     when t == NativeTypes.Numeric && field.Column.CalculatedResultType is null && field.Column.NumericPrecision <= 28 => (VarType.R8, 7),
                 AggregateKind.Sum when t is NativeTypes.Currency => (VarType.Currency, 5),
@@ -8645,7 +8765,10 @@ public sealed class BoundSelect : IDisposable
                 // evidence/r-q100-ready-gate/expr-agg-types-and-indexed-like-accdb (c4f1f292cf.a1 calls 86-88):
                 // Min, Max, First, Last over BigInt return BigInt (Type 16, Size 8).
                 AggregateKind.Min or AggregateKind.Max or AggregateKind.First or AggregateKind.Last when t is NativeTypes.BigInt => (VarType.I8, 16),
-                AggregateKind.Min or AggregateKind.Max when t is NativeTypes.ExtendedDateTime => (VarType.Array | VarType.UI1, 26),
+                // evidence/r-q49-dt2-draftprops/dt2-select-aggregates-dao-ado-accdb and
+                // evidence/r-q108-ready-gate/sql-aggregates-mixed-order-and-subquery-types-accdb-mdb (3ea204a5af.a1):
+                // Min, Max, First, Last over DateTime2 return DateTime2 (Type 26, Size 42).
+                AggregateKind.Min or AggregateKind.Max or AggregateKind.First or AggregateKind.Last when t is NativeTypes.ExtendedDateTime => (VarType.Array | VarType.UI1, 26),
                 AggregateKind.Min or AggregateKind.Max or AggregateKind.First or AggregateKind.Last when t is NativeTypes.Boolean => (VarType.I2, 3),
                 AggregateKind.First or AggregateKind.Last when t is NativeTypes.Memo => (VarType.Bstr, 12),
                 // r-sql-13b/agg-yesno-memo-guid #75..#79 & evidence/r-q100-ready-gate/expr-agg-types-and-indexed-like-accdb (c4f1f292cf.a1 calls 114-116):
@@ -8683,13 +8806,35 @@ public sealed class BoundSelect : IDisposable
             return fragment.Text(syntax.Source).Trim();
         }
 
-        private (SubqueryBinding? Binding, ExpressionFailure? Failure) BindEmbeddedSubquery(SyntaxNode node, ExpressionSchema enclosingScope, OperandContract leftContract)
+        private (SubqueryBinding? Binding, ExpressionFailure? Failure) BindEmbeddedSubquery(SyntaxNode node, ExpressionSchema enclosingScope, OperandContract leftContract) =>
+            BindEmbeddedSubquery(node, enclosingScope, leftContract, leftIsGuid: false, leftIsExtendedDateTime: false, allowGuidScalar: false);
+
+        private (SubqueryBinding? Binding, ExpressionFailure? Failure) BindEmbeddedSubquery(
+            SyntaxNode node,
+            ExpressionSchema enclosingScope,
+            OperandContract leftContract,
+            bool leftIsGuid,
+            bool leftIsExtendedDateTime,
+            bool allowGuidScalar)
         {
             CorrelatedExistsTopPlacement existsTopPlacement =
                 _topLevelWhereExists is { } target && ReferenceEquals(target.Node, node)
                     ? target.Placement
                     : CorrelatedExistsTopPlacement.None;
-            return BindEmbeddedSubqueryCore(node, enclosingScope, leftContract, bound.ParameterList, bound.Subqueries, database, _context.Ansi92Like, _hostContext, _bindContext, existsTopPlacement);
+            return BindEmbeddedSubqueryCore(
+                node,
+                enclosingScope,
+                leftContract,
+                bound.ParameterList,
+                bound.Subqueries,
+                database,
+                _context.Ansi92Like,
+                _hostContext,
+                _bindContext,
+                existsTopPlacement,
+                leftIsGuid,
+                leftIsExtendedDateTime,
+                allowGuidScalar);
         }
 
         /// <summary>
@@ -8813,6 +8958,9 @@ public sealed class BoundSelect : IDisposable
             StaticTypeResult s = StaticTypeOf(root, null);
             return (kind, s.FieldType) switch
             {
+                // evidence/r-q108-ready-gate/sql-aggregates-mixed-order-and-subquery-types-accdb-mdb (3ea204a5af.a1
+                // calls 1249 ACCDB & 2338 MDB): Sum(Null) returns Double (Type 7, Size 8, VT_NULL).
+                (AggregateKind.Sum, null) when root is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Null } => (VarType.R8, 7, false, false),
                 // r-sql-1/agg-arg-kinds call 6: Sum(True) -> Double (7), Sum(2.5) -> Decimal (20), Sum('3') -> Double (7).
                 (AggregateKind.Sum, 3) when s.InnerMatchesDao && s.Kind == OperandKind.BooleanLiteral => (VarType.R8, 7, false, false),
                 // r-sql-1/agg-arg-kinds call 6 (Sum(2.5) -> Decimal 20):
@@ -8998,7 +9146,10 @@ public sealed class BoundSelect : IDisposable
         bool ansi92Like = false,
         ExpressionHostContext? hostContext = null,
         SqlBindContext? bindContext = null,
-        CorrelatedExistsTopPlacement existsTopPlacement = CorrelatedExistsTopPlacement.None)
+        CorrelatedExistsTopPlacement existsTopPlacement = CorrelatedExistsTopPlacement.None,
+        bool leftIsGuid = false,
+        bool leftIsExtendedDateTime = false,
+        bool allowGuidScalar = false)
     {
         if (node.Subquery is not SelectSyntax subSyntax)
         {
@@ -9056,20 +9207,29 @@ public sealed class BoundSelect : IDisposable
             // r-sql-13b/memo-compare-scope #612, #629: Memo/OLE column in non-EXISTS subquery fails 3342.
             return (null, ExpressionFailure.Ace(ExpressionPhase.Bind, 3342, $"Invalid Memo, OLE, or Hyperlink Object in subquery '{colName}'.") with { Site = node.Offset });
         }
-        if (kind != SubqueryKind.Exists
+        bool subIsGuid = kind != SubqueryKind.Exists
             && (subPlan.Columns[0].FieldType == 15
-                || subPlan.Columns[0].SourceColumn?.Column.TypeCode == NativeTypes.Guid))
+                || subPlan.Columns[0].SourceColumn?.Column.TypeCode == NativeTypes.Guid);
+        if (subIsGuid)
         {
-            string colName = subPlan.Columns[0].Name;
-            subPlan.Dispose();
-            foreach (OuterBinding ob in outerBindings)
+            // evidence/r-q108-ready-gate/sql-aggregates-mixed-order-and-subquery-types-accdb-mdb (3ea204a5af.a1
+            // calls 1398..1414 ACCDB & 2487..2503 MDB): admit GUID IN (SELECT G ...) when left is a GUID field,
+            // and GUID scalar subquery strictly inside WHERE <guid> = (<scalar>); NOT IN, ANY, ALL, and non-WHERE
+            // GUID scalar subqueries stay NotModelled.FieldType.
+            bool admittedGuidSubquery = (kind == SubqueryKind.In && leftIsGuid)
+                || (kind == SubqueryKind.Scalar && allowGuidScalar);
+            if (!admittedGuidSubquery)
             {
-                ob.Expression.Dispose();
+                string colName = subPlan.Columns[0].Name;
+                subPlan.Dispose();
+                foreach (OuterBinding ob in outerBindings)
+                {
+                    ob.Expression.Dispose();
+                }
+                return (null, ExpressionFailure.Open(ExpressionPhase.Bind, "NotModelled.FieldType", $"GUID field '{colName}' in a subquery") with { Site = node.Offset });
             }
-            return (null, ExpressionFailure.Open(ExpressionPhase.Bind, "NotModelled.FieldType", $"GUID field '{colName}' in a subquery") with { Site = node.Offset });
         }
-        if (kind is SubqueryKind.In or SubqueryKind.NotIn or SubqueryKind.Any or SubqueryKind.All
-            && (subPlan.Columns[0].FieldType == 26 || leftContract.Declared == (VarType.Array | VarType.UI1)))
+        else if (leftIsGuid && kind != SubqueryKind.Exists)
         {
             string colName = subPlan.Columns[0].Name;
             subPlan.Dispose();
@@ -9077,7 +9237,25 @@ public sealed class BoundSelect : IDisposable
             {
                 ob.Expression.Dispose();
             }
-            return (null, ExpressionFailure.Open(ExpressionPhase.Bind, "NotModelled.FieldType", $"DATETIME2 operand or column '{colName}' in a {kind} subquery") with { Site = node.Offset });
+            return (null, ExpressionFailure.Open(ExpressionPhase.Bind, "NotModelled.FieldType", $"GUID left operand against non-GUID column '{colName}' in a {kind} subquery") with { Site = node.Offset });
+        }
+        bool subIsDt2 = kind != SubqueryKind.Exists && subPlan.Columns[0].FieldType == 26;
+        if (kind is SubqueryKind.In or SubqueryKind.NotIn or SubqueryKind.Any or SubqueryKind.All
+            && (subIsDt2 || leftContract.Declared == (VarType.Array | VarType.UI1)))
+        {
+            // evidence/r-q108-ready-gate/sql-aggregates-mixed-order-and-subquery-types-accdb-mdb (3ea204a5af.a1 call 1416 ACCDB):
+            // admit DATETIME2 IN (SELECT DT2 ...) when both sides are DATETIME2; NOT IN, ANY, ALL, and mixed types stay refused.
+            bool admittedDt2In = kind == SubqueryKind.In && subIsDt2 && leftIsExtendedDateTime;
+            if (!admittedDt2In)
+            {
+                string colName = subPlan.Columns[0].Name;
+                subPlan.Dispose();
+                foreach (OuterBinding ob in outerBindings)
+                {
+                    ob.Expression.Dispose();
+                }
+                return (null, ExpressionFailure.Open(ExpressionPhase.Bind, "NotModelled.FieldType", $"DATETIME2 operand or column '{colName}' in a {kind} subquery") with { Site = node.Offset });
+            }
         }
         DecorrelatedExistsTop? decorrelatedTop = null;
         if (kind == SubqueryKind.Exists && outerBindings.Count > 0 && subPlan.Top is not null)
@@ -9132,7 +9310,8 @@ public sealed class BoundSelect : IDisposable
             ? (isScalarBool ? StaticType.Boolean : StaticType.Value)
             : StaticType.Value;
         bool isScalarDt2 = kind == SubqueryKind.Scalar && subPlan.Columns[0].FieldType == 26;
-        return (new SubqueryBinding(id, resultDeclared, staticType, isBooleanResult, IsExtendedDateTime: isScalarDt2), null);
+        bool isScalarGuid = kind == SubqueryKind.Scalar && subIsGuid;
+        return (new SubqueryBinding(id, resultDeclared, staticType, isBooleanResult, IsExtendedDateTime: isScalarDt2, IsGuid: isScalarGuid), null);
     }
 
     /// <summary>

@@ -266,13 +266,17 @@ public sealed class IndexedLikeAndDerivedSortTests(ITestOutputHelper output)
         Assert.True(ActionExecutor.Execute("CREATE INDEX IX_A_K ON A (K)", db).Succeeded);
         Assert.True(ActionExecutor.Execute("INSERT INTO A (ID, K, P) VALUES (1, 'a-b', 'a*')", db).Succeeded);
 
-        // Single-column ascending unique Text index (r-q92) and single-column ascending non-unique Memo index (r-q93)
-        // admit prefix LIKE, while prefix NOT LIKE on U/M and compound indexes (C) refuse at bind time with NotModelled.IndexedLike.
+        // Single-column ascending unique Text (r-q92), compound non-unique ascending Text (r-q107), and
+        // single-column ascending non-unique Memo (r-q93/r-q107) admit recorded prefix LIKE; prefix NOT LIKE on U
+        // and compound UNIQUE index (CU) stay refused at bind time with NotModelled.IndexedLike.
+        Assert.True(ActionExecutor.Execute("CREATE TABLE CU (ID LONG CONSTRAINT PK_CU PRIMARY KEY, K TEXT(20), N LONG)", db).Succeeded);
+        Assert.True(ActionExecutor.Execute("CREATE UNIQUE INDEX UX_CU_KN ON CU (K, N)", db).Succeeded);
         Assert.Equal([], ReadIds(db, "SELECT ID FROM U WHERE K LIKE 'a*'", ResultKind.Snapshot));
         AssertBindNotModelled(db, "SELECT ID FROM U WHERE K NOT LIKE 'a*'", "NotModelled.IndexedLike");
-        AssertBindNotModelled(db, "SELECT ID FROM C WHERE K LIKE 'a*'", "NotModelled.IndexedLike");
+        Assert.Equal([], ReadIds(db, "SELECT ID FROM C WHERE K LIKE 'a*'", ResultKind.Snapshot));
+        AssertBindNotModelled(db, "SELECT ID FROM CU WHERE K LIKE 'a*'", "NotModelled.IndexedLike");
         Assert.Equal([], ReadIds(db, "SELECT ID FROM M WHERE K LIKE 'a*'", ResultKind.Snapshot));
-        AssertBindNotModelled(db, "SELECT ID FROM M WHERE K NOT LIKE 'a*'", "NotModelled.IndexedLike");
+        Assert.Equal([], ReadIds(db, "SELECT ID FROM M WHERE K NOT LIKE 'a*'", ResultKind.Snapshot));
 
         // Single-column non-unique ascending Text index admits literal NOT LIKE under GeneralLegacy Jet LIKE
         // (evidence/r-q100-ready-gate/expr-agg-types-and-indexed-like-accdb c4f1f292cf.a1 calls 138, 174..198);
@@ -324,7 +328,8 @@ public sealed class IndexedLikeAndDerivedSortTests(ITestOutputHelper output)
             Assert.True(abOpenFail!.IsNotModelled, abOpenFail.ToString());
         }
 
-        // TextSortFamily.General (1033/1) is unrecorded and refuses at bind time with NotModelled.IndexedLike (F1).
+        // TextSortFamily.General (1033/1) is unrecorded for plain single-column non-unique ascending Text (A)
+        // and refuses at bind time with NotModelled.IndexedLike (Gate 4 Finding 1; r-q107 probed TU/TC/TI/TM only).
         TableDefinition? tableA = db.Table("A");
         Assert.NotNull(tableA);
         var schema = new ExpressionSchema(tableA!);

@@ -231,15 +231,18 @@ public sealed class Wave162Defect4UniqueIndexedLikeSqlTests
         Assert.True(ActionExecutor.Execute("CREATE UNIQUE INDEX UX_TMultiU1 ON TMultiU (Code)", db, DbFailOnError).Succeeded);
         Assert.True(ActionExecutor.Execute("CREATE UNIQUE INDEX UX_TMultiU2 ON TMultiU (Code) WITH IGNORE NULL", db, DbFailOnError).Succeeded);
 
-        // Unrecorded index shapes refuse with NotModelled.IndexedLike.
+        // Unrecorded index shapes refuse with NotModelled.IndexedLike; single-column ascending non-unique IgnoreNulls (TNonUniqIgn)
+        // is now admitted (r-q107 4d1cb69a5a.a1 calls 134..174, 385..389, 540..552).
         AssertBindNotModelled(db, "SELECT Code FROM TCmp WHERE Code LIKE '*.JO'", "NotModelled.IndexedLike");
         AssertBindNotModelled(db, "SELECT Code FROM TMemo WHERE Code LIKE '*.JO'", "NotModelled.IndexedLike");
         AssertBindNotModelled(db, "SELECT Code FROM TDescU WHERE Code LIKE '*.JO'", "NotModelled.IndexedLike");
-        AssertBindNotModelled(db, "SELECT Code FROM TNonUniqIgn WHERE Code LIKE '*.JO'", "NotModelled.IndexedLike");
+        Assert.Equal([], ReadStrings(db, "SELECT Code FROM TNonUniqIgn WHERE Code LIKE '*.JO'", ResultKind.Snapshot));
         AssertBindNotModelled(db, "SELECT Code FROM TDisallow WHERE Code LIKE '*.JO'", "NotModelled.IndexedLike");
         AssertBindNotModelled(db, "SELECT Code FROM TMultiU WHERE Code LIKE '*.JO'", "NotModelled.IndexedLike");
 
         // Unrecorded pattern/operator forms on Master (ascending unique Text index) refuse with NotModelled.IndexedLike.
+        // Non-ASCII prefix ('é*'), NOT (Code LIKE 'NED*'), column pattern (Code LIKE Name), and prefix ALIKE ('NED%')
+        // are now admitted (r-q107 4d1cb69a5a.a1 calls 58, 74, 78, 86).
         AssertBindNotModelled(db, "SELECT Code FROM Master WHERE Code LIKE '*'", "NotModelled.IndexedLike");
         AssertBindNotModelled(db, "SELECT Code FROM Master WHERE Code LIKE ''", "NotModelled.IndexedLike");
         AssertBindNotModelled(db, "SELECT Code FROM Master WHERE Code LIKE 'NED.JO'", "NotModelled.IndexedLike");
@@ -247,7 +250,7 @@ public sealed class Wave162Defect4UniqueIndexedLikeSqlTests
         AssertBindNotModelled(db, "SELECT Code FROM Master WHERE Code LIKE 'a*b'", "NotModelled.IndexedLike");
         AssertBindNotModelled(db, "SELECT Code FROM Master WHERE Code LIKE '[a-c]*'", "NotModelled.IndexedLike");
         AssertBindNotModelled(db, "SELECT Code FROM Master WHERE Code LIKE '*a?b*'", "NotModelled.IndexedLike");
-        AssertBindNotModelled(db, "SELECT Code FROM Master WHERE Code LIKE '\u00E9*'", "NotModelled.IndexedLike");
+        Assert.Equal([], ReadStrings(db, "SELECT Code FROM Master WHERE Code LIKE '\u00E9*'", ResultKind.Snapshot));
         AssertBindNotModelled(db, "SELECT Code FROM Master WHERE Code LIKE '*\u00E9*'", "NotModelled.IndexedLike");
         AssertBindNotModelled(db, "SELECT Code FROM Master WHERE Code NOT LIKE 'NED*'", "NotModelled.IndexedLike");
         AssertBindNotModelled(db, "SELECT Code FROM Master WHERE Code NOT LIKE '*bank*'", "NotModelled.IndexedLike");
@@ -257,14 +260,26 @@ public sealed class Wave162Defect4UniqueIndexedLikeSqlTests
         AssertBindNotModelled(db, "SELECT Code FROM Master WHERE Code NOT LIKE '*?'", "NotModelled.IndexedLike");
         AssertBindNotModelled(db, "SELECT Code FROM Master WHERE Code NOT LIKE '*[a-z]'", "NotModelled.IndexedLike");
         AssertBindNotModelled(db, "SELECT Code FROM Master WHERE Code NOT LIKE '*\u00E9'", "NotModelled.IndexedLike");
-        AssertBindNotModelled(db, "SELECT Code FROM Master WHERE NOT (Code LIKE 'NED*')", "NotModelled.IndexedLike");
+        using (BoundSelect? notPrefixPlan = BoundSelect.Prepare("SELECT Code FROM Master WHERE NOT (Code LIKE 'NED*')", db, out SqlFailure? notPrefixFail))
+        {
+            Assert.Null(notPrefixFail);
+            Assert.NotNull(notPrefixPlan);
+        }
         AssertBindNotModelled(db, "SELECT Code FROM Master WHERE NOT (Code LIKE '*.JO')", "NotModelled.IndexedLike");
-        AssertBindNotModelled(db, "SELECT Code FROM Master WHERE Code LIKE Name", "NotModelled.IndexedLike");
+        using (BoundSelect? colPatPlan = BoundSelect.Prepare("SELECT Code FROM Master WHERE Code LIKE Name", db, out SqlFailure? colPatFail))
+        {
+            Assert.Null(colPatFail);
+            Assert.NotNull(colPatPlan);
+        }
         AssertBindNotModelled(db, "SELECT Code FROM Master WHERE Code LIKE '*' & '.JO'", "NotModelled.IndexedLike");
         AssertBindNotModelled(db, "SELECT Code FROM Master WHERE Code LIKE '**.JO'", "NotModelled.IndexedLike");
         AssertBindNotModelled(db, "SELECT Code FROM Master WHERE Code NOT LIKE '**.JO'", "NotModelled.IndexedLike");
         AssertBindNotModelled(db, "SELECT Code FROM Master WHERE Code ALIKE '%.JO'", "NotModelled.IndexedLike");
-        AssertBindNotModelled(db, "SELECT Code FROM Master WHERE Code ALIKE 'NED%'", "NotModelled.IndexedLike");
+        using (BoundSelect? alikePrefixPlan = BoundSelect.Prepare("SELECT Code FROM Master WHERE Code ALIKE 'NED%'", db, out SqlFailure? alikePrefixFail))
+        {
+            Assert.Null(alikePrefixFail);
+            Assert.NotNull(alikePrefixPlan);
+        }
         AssertBindNotModelled(db, "SELECT Code FROM Master WHERE Code LIKE 'a *'", "NotModelled.IndexedLike");
         AssertBindNotModelled(db, "SELECT Code FROM Master WHERE Code LIKE 'a-b*'", "NotModelled.IndexedLike");
     }

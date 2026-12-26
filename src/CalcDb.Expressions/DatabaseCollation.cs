@@ -181,7 +181,7 @@ internal sealed class CollationLikePrefix
         SortDescriptor classSource;
         if (collation.Sort is { } sort)
         {
-            if (sort.Family != TextSortFamily.GeneralLegacy)
+            if (sort.Family is not (TextSortFamily.GeneralLegacy or TextSortFamily.General))
             {
                 return false;
             }

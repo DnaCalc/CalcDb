@@ -184,14 +184,16 @@ public sealed unsafe class Wave165MemoIndexOrderDistinctTests
         Assert.Equal([8, 9, 10], ReadInts(db, "SELECT ID FROM TM WHERE M LIKE '*tail' ORDER BY ID"));
         Assert.Equal([7], ReadInts(db, "SELECT ID FROM TM WHERE M LIKE '*tailA' ORDER BY ID"));
 
-        // 5. Unrecorded indexed-Memo LIKE neighbours stay refused by name (NotModelled.IndexedLike).
+        // 5. Unrecorded indexed-Memo LIKE neighbours stay refused by name (NotModelled.IndexedLike);
+        // non-ASCII prefix 'é*' is now admitted (r-q107 4d1cb69a5a.a1 calls 210, 401, 576).
+        Assert.Equal([], ReadInts(db, "SELECT ID FROM TM WHERE M LIKE 'é*' ORDER BY ID"));
         string[] refusedIndexedMemoLike =
         [
             "SELECT ID FROM TM WHERE M NOT LIKE '*tail' ORDER BY ID",
             "SELECT ID FROM TM WHERE NOT (M LIKE '*tail') ORDER BY ID",
             "SELECT ID FROM TM WHERE M ALIKE '%tail' ORDER BY ID",
             "SELECT ID FROM TM WHERE M LIKE '*tai*' ORDER BY ID",
-            "SELECT ID FROM TM WHERE M LIKE 'é*' ORDER BY ID",
+            "SELECT ID FROM TM WHERE M LIKE '*é*' ORDER BY ID",
         ];
         foreach (string badLike in refusedIndexedMemoLike)
         {
@@ -528,9 +530,16 @@ public sealed unsafe class Wave165MemoIndexOrderDistinctTests
             AssertPrepareNotModelled(db, "SELECT ID FROM TM WHERE M LIKE 'a-b*'", "NotModelled.IndexedLike");
             AssertPrepareNotModelled(db, "SELECT ID FROM TM WHERE M LIKE 'a''b*'", "NotModelled.IndexedLike");
             AssertPrepareNotModelled(db, "SELECT ID FROM TM WHERE M LIKE 'a *'", "NotModelled.IndexedLike");
+            // >255-char prefix and NOT (M LIKE '<prefix>*') are now admitted (r-q107 4d1cb69a5a.a1 calls 190, 218, 222, 409, 568, 584, 588);
+            // NOT (M LIKE '*tail'), double negation, non-ASCII NOT LIKE, and <=255-char collation-divergent Memo prefix stay refused (Gate 4 Findings 2 & 4).
             string over255 = new string('a', 256) + "*";
-            AssertPrepareNotModelled(db, $"SELECT ID FROM TM WHERE M LIKE '{over255}'", "NotModelled.IndexedLike");
-            AssertPrepareNotModelled(db, "SELECT ID FROM TM WHERE NOT (M LIKE 'al*')", "NotModelled.IndexedLike");
+            Assert.Equal([6, 7, 10], ReadInts(db, $"SELECT ID FROM TM WHERE M LIKE '{over255}' ORDER BY ID"));
+            Assert.NotEmpty(ReadInts(db, "SELECT ID FROM TM WHERE NOT (M LIKE 'al*') ORDER BY ID"));
+            AssertPrepareNotModelled(db, "SELECT ID FROM TM WHERE NOT (M LIKE '*tail')", "NotModelled.IndexedLike");
+            AssertPrepareNotModelled(db, "SELECT ID FROM TM WHERE NOT (M LIKE 'ß*')", "NotModelled.IndexedLike");
+            AssertPrepareNotModelled(db, "SELECT ID FROM TM WHERE M LIKE [p]", "NotModelled.IndexedLike");
+            Assert.True(ActionExecutor.Execute("INSERT INTO TM VALUES (99, 'sseta2')", db, DbFailOnError).Succeeded);
+            AssertOpenNotModelled(db, "SELECT ID FROM TM WHERE M LIKE 'ß*'", "NotModelled.IndexedLike", ResultKind.Snapshot);
 
             // (e) M-3: Projected GROUP BY plain Memo > 255 chars on non-Snapshot (Dynaset) stays refused as NotModelled.GroupByLongValue.
             AssertOpenNotModelled(db, "SELECT M, Count(*) AS C FROM TM GROUP BY M", "NotModelled.GroupByLongValue", ResultKind.Dynaset);

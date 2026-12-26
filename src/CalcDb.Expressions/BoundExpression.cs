@@ -33,7 +33,7 @@ public readonly record struct ColumnBinding(int Source, ColumnDescriptor Column)
 /// result, W-06/parser-binder-scan): its slot in <see cref="IExpressionRow.Slot"/>, its declared type, its static type,
 /// and its operand origin.
 /// </summary>
-public readonly record struct SlotBinding(int Slot, VarType Declared, StaticType Type, OperandOrigin Origin = OperandOrigin.Field, bool IsExtendedDateTime = false, bool IsGuid = false, bool AllowBareBinary = false, bool IsDeclaredParameter = false, bool AllowBareGuid = false);
+public readonly record struct SlotBinding(int Slot, VarType Declared, StaticType Type, OperandOrigin Origin = OperandOrigin.Field, bool IsExtendedDateTime = false, bool IsGuid = false, bool AllowBareBinary = false, bool IsDeclaredParameter = false, bool AllowBareGuid = false, bool IsOuterCorrelated = false);
 
 /// <summary>The 12 SQL domain aggregate functions (II-10 §27; qualified.md R-EXPR-1 DomainFunction; r-def-expr-sql/expr-domain-aggregate-values).</summary>
 public enum DomainFunction : byte
@@ -56,7 +56,7 @@ public enum DomainFunction : byte
 /// A bound embedded SQL subquery in an expression (R-SQL-1 SQL-SUB-03/04): its index in the enclosing plan's
 /// subquery list, its declared VARIANT type, its static type, and whether its runtime value is a Boolean (-1/0/Null).
 /// </summary>
-public readonly record struct SubqueryBinding(int Id, VarType Declared, StaticType Type, bool IsBooleanResult, bool IsExtendedDateTime = false);
+public readonly record struct SubqueryBinding(int Id, VarType Declared, StaticType Type, bool IsBooleanResult, bool IsExtendedDateTime = false, bool IsGuid = false);
 
 [System.Runtime.CompilerServices.InlineArray(3)]
 file struct DomainArgsBuffer
@@ -125,17 +125,31 @@ public enum IndexedTextLikeKind : byte
     /// <summary>
     /// At least one single-column ascending unique (non-PK plain unique, PK, or non-PK unique IgnoreNulls) Text index,
     /// with exactly one leading index on the column
-    /// (evidence/r-q92-ready-gate/sql-like-on-unique-text-index-accdb-mdb).
+    /// (evidence/r-q92-ready-gate/sql-like-on-unique-text-index-accdb-mdb,
+    /// evidence/r-q107-ready-gate/expr-indexed-like-memo-and-unique-accdb-mdb).
     /// </summary>
     AscendingSingleUnique,
 
     /// <summary>
+    /// Single leading ascending non-unique non-IgnoreNulls non-Required compound Text index (e.g. <c>(T, ID)</c>;
+    /// evidence/r-q107-ready-gate/expr-indexed-like-memo-and-unique-accdb-mdb).
+    /// </summary>
+    AscendingCompoundNonUnique,
+
+    /// <summary>
+    /// Single-column ascending non-unique <c>IgnoreNulls</c> non-Required Text index
+    /// (evidence/r-q107-ready-gate/expr-indexed-like-memo-and-unique-accdb-mdb).
+    /// </summary>
+    AscendingNonUniqueIgnoreNulls,
+
+    /// <summary>
     /// Single-column ascending non-unique non-IgnoreNulls non-Required Memo index (possibly aliased by multiple logical indexes;
-    /// evidence/r-q93-ready-gate/memo-index-and-order-by-memo-accdb-mdb): full-text unit-by-unit LIKE for recorded ASCII prefix/suffix patterns.
+    /// evidence/r-q93-ready-gate/memo-index-and-order-by-memo-accdb-mdb,
+    /// evidence/r-q107-ready-gate/expr-indexed-like-memo-and-unique-accdb-mdb): full-text unit-by-unit LIKE.
     /// </summary>
     AscendingSingleNonUniqueMemo,
 
-    /// <summary>Unrecorded index shape (compound, non-unique IgnoreNulls, descending unique/IgnoreNulls, non-PK DisallowNull/0x8B unique, multiple/mixed unique, or other indexed Memo shapes): refuse with <c>NotModelled.IndexedLike</c>.</summary>
+    /// <summary>Unrecorded index shape (compound unique/descending/IgnoreNulls/Memo, descending unique/IgnoreNulls, non-PK DisallowNull/0x8B unique, multiple/mixed unique, or other indexed Memo shapes): refuse with <c>NotModelled.IndexedLike</c>.</summary>
     Unrecorded,
 }
 
@@ -189,6 +203,8 @@ public class ExpressionSchema
         bool hasAny = false;
         bool hasAscendingNonUnique = false;
         int ascendingUniqueCount = 0;
+        int ascendingCompoundNonUniqueCount = 0;
+        int ascendingNonUniqueIgnoreNullsCount = 0;
         bool hasDescendingNonUnique = false;
         foreach (PhysicalIndex pi in table.PhysicalIndexes)
         {
@@ -197,21 +213,35 @@ public class ExpressionSchema
                 continue;
             }
             hasAny = true;
-            if (pi.Columns.Count > 1)
-            {
-                return IndexedTextLikeKind.Unrecorded;
-            }
             bool unique = pi.Unique(idxRules);
             bool ignoreNulls = pi.IgnoreNulls(idxRules);
+            bool required = pi.Required(idxRules);
+            if (pi.Columns.Count > 1)
+            {
+                // evidence/r-q107-ready-gate/expr-indexed-like-memo-and-unique-accdb-mdb (4d1cb69a5a.a1):
+                // TC (`CREATE INDEX IX_TC ON TC (T, ID)`): ascending non-unique non-IgnoreNulls non-Required compound plain Text index.
+                if (column.TypeCode == NativeTypes.Text
+                    && column.CalculatedResultType is null
+                    && pi.Columns[0].Ascending
+                    && !unique
+                    && !ignoreNulls
+                    && !required)
+                {
+                    ascendingCompoundNonUniqueCount++;
+                    continue;
+                }
+                return IndexedTextLikeKind.Unrecorded;
+            }
             if (column.TypeCode == NativeTypes.Memo)
             {
-                // evidence/r-q93-ready-gate/memo-index-and-order-by-memo-accdb-mdb (75e53236cb.a1 #75/#79/#83 ACCDB & #170/#174/#178 MDB):
+                // evidence/r-q93-ready-gate/memo-index-and-order-by-memo-accdb-mdb (75e53236cb.a1 #75/#79/#83 ACCDB & #170/#174/#178 MDB)
+                // and evidence/r-q107-ready-gate/expr-indexed-like-memo-and-unique-accdb-mdb (4d1cb69a5a.a1):
                 // single-column ascending non-unique non-IgnoreNulls non-Required plain Memo index evaluates LIKE over full Memo text.
                 if (column.CalculatedResultType is not null
                     || !pi.Columns[0].Ascending
                     || unique
                     || ignoreNulls
-                    || pi.Required(idxRules))
+                    || required)
                 {
                     return IndexedTextLikeKind.Unrecorded;
                 }
@@ -234,7 +264,6 @@ public class ExpressionSchema
                 // 1. non-PK plain unique (Master: Unique=-1, Primary=0, IgnoreNulls=0, Required=false),
                 // 2. primary key (MasterPk: Unique=-1, Primary=-1, IgnoreNulls=0, Required=true),
                 // 3. non-PK unique WITH IGNORE NULL (MasterIgn: Unique=-1, Primary=0, IgnoreNulls=-1, Required=false).
-                bool required = pi.Required(idxRules);
                 bool isPrimary = false;
                 foreach (LogicalIndex li in table.LogicalIndexes)
                 {
@@ -255,7 +284,13 @@ public class ExpressionSchema
             }
             else if (ignoreNulls)
             {
-                return IndexedTextLikeKind.Unrecorded;
+                // evidence/r-q107-ready-gate/expr-indexed-like-memo-and-unique-accdb-mdb (4d1cb69a5a.a1):
+                // TI (`CREATE INDEX IX_TI ON TI (T) WITH IGNORE NULL`): single-column ascending non-unique IgnoreNulls non-Required plain Text index.
+                if (column.CalculatedResultType is not null || required)
+                {
+                    return IndexedTextLikeKind.Unrecorded;
+                }
+                ascendingNonUniqueIgnoreNullsCount++;
             }
             else
             {
@@ -268,9 +303,21 @@ public class ExpressionSchema
         }
         if (ascendingUniqueCount > 0)
         {
-            return (ascendingUniqueCount > 1 || hasAscendingNonUnique || hasDescendingNonUnique)
+            return (ascendingUniqueCount > 1 || hasAscendingNonUnique || hasDescendingNonUnique || ascendingCompoundNonUniqueCount > 0 || ascendingNonUniqueIgnoreNullsCount > 0)
                 ? IndexedTextLikeKind.Unrecorded
                 : IndexedTextLikeKind.AscendingSingleUnique;
+        }
+        if (ascendingCompoundNonUniqueCount > 0)
+        {
+            return (ascendingCompoundNonUniqueCount > 1 || hasAscendingNonUnique || hasDescendingNonUnique || ascendingNonUniqueIgnoreNullsCount > 0)
+                ? IndexedTextLikeKind.Unrecorded
+                : IndexedTextLikeKind.AscendingCompoundNonUnique;
+        }
+        if (ascendingNonUniqueIgnoreNullsCount > 0)
+        {
+            return (ascendingNonUniqueIgnoreNullsCount > 1 || hasAscendingNonUnique || hasDescendingNonUnique)
+                ? IndexedTextLikeKind.Unrecorded
+                : IndexedTextLikeKind.AscendingNonUniqueIgnoreNulls;
         }
         return hasAscendingNonUnique
             ? (column.TypeCode == NativeTypes.Memo ? IndexedTextLikeKind.AscendingSingleNonUniqueMemo : IndexedTextLikeKind.AscendingSingleNonUnique)
@@ -318,6 +365,19 @@ public class ExpressionSchema
         failure = ExpressionFailure.Open(ExpressionPhase.Bind, "NotModelled.Subquery", "a subquery is not supported in this scope");
         return null;
     }
+
+    /// <summary>
+    /// Context-aware overload of <see cref="BindSubquery(SyntaxNode, OperandContract, out ExpressionFailure?)"/>
+    /// carrying left-operand GUID/DATETIME2 and <c>WHERE GUID = scalar</c> admission flags.
+    /// </summary>
+    public virtual SubqueryBinding? BindSubquery(
+        SyntaxNode node,
+        OperandContract leftContract,
+        bool leftIsGuid,
+        bool leftIsExtendedDateTime,
+        bool allowGuidScalar,
+        out ExpressionFailure? failure) =>
+        BindSubquery(node, leftContract, out failure);
 }
 
 /// <summary>
@@ -509,6 +569,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
         Unary,
         Binary,
         GuidTextParamEqual,
+        GuidScalarSubqueryEqual,
         LongUndeclaredParamEqual,
         NumericLiteralUndeclaredParamEqual,
         Ternary,
@@ -519,6 +580,9 @@ public sealed unsafe partial class BoundExpression : IDisposable
 
         /// <summary>Indexed Text <c>K LIKE '&lt;prefix&gt;*'</c> collation-order prefix match (R-SORT-3 LIKE-RANGE-01/05).</summary>
         LikeCollationPrefix,
+
+        /// <summary>Indexed Memo <c>&lt;= 255</c>-char prefix LIKE guarded against unit-vs-collation divergence (Gate 4 Finding 2).</summary>
+        LikeMemoPrefixChecked,
 
         /// <summary>x In (n values): Equal per value, combined with Or.</summary>
         In,
@@ -998,7 +1062,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
                         if (desc.Operation is >= ScalarOperation.Equal and <= ScalarOperation.GreaterOrEqual
                             && (stack[sp - 2].ExtendedDateTimeTag || stack[sp - 1].ExtendedDateTimeTag))
                         {
-                            r = CompareExtendedDateTime(desc, stack[sp - 2], stack[sp - 1]);
+                            r = CompareExtendedDateTime(desc, stack[sp - 2], stack[sp - 1], propagateNull: ins.Flag);
                         }
                         else
                         {
@@ -1094,6 +1158,60 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     sp--;
                     // EvalLikeCollationPrefix returns VT_BOOL directly, so VarType/TypeName already report 11/"Boolean".
                     break;
+                case Op.LikeMemoPrefixChecked:
+                    {
+                        if (stack[sp - 1].ExtendedDateTimeTag)
+                        {
+                            LastFailure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.ExtendedDateTimeLike", "DATETIME2 value as LIKE operand is not recorded");
+                            Unwind(sp);
+                            return false;
+                        }
+                        NativeVariant subj = stack[sp - 1].Value;
+                        if (subj.Vt == (ushort)VarType.Null)
+                        {
+                            r = ScalarOutcome.Of(ScalarLiterals.Null);
+                            Release(ref stack[sp - 1]);
+                            sp--;
+                            break;
+                        }
+                        ScalarOutcome unitOutcome = ScalarKernel.Match(
+                            ScalarDescriptor.Binary(ScalarOperation.Like, 0, OperandContract.Expression, OperandContract.Literal),
+                            subj,
+                            _patterns[ins.Operand]!,
+                            _active);
+                        if (!unitOutcome.Succeeded)
+                        {
+                            r = unitOutcome;
+                            Release(ref stack[sp - 1]);
+                            sp--;
+                            break;
+                        }
+                        if (!EvalLikeCollationPrefix(subj, ins.Descriptor, out ScalarOutcome colOutcome))
+                        {
+                            Release(ref stack[sp - 1]);
+                            Unwind(sp - 1);
+                            return false;
+                        }
+                        Release(ref stack[sp - 1]);
+                        sp--;
+                        if (unitOutcome.Value.Vt == (ushort)VarType.I2 && colOutcome.Succeeded && colOutcome.Value.Vt == (ushort)VarType.Bool)
+                        {
+                            bool unitMatch = (short)unitOutcome.Value.Int64 != 0;
+                            bool colMatch = (short)colOutcome.Value.Int64 != 0;
+                            if (unitMatch != colMatch)
+                            {
+                                LastFailure = ExpressionFailure.Open(
+                                    ExpressionPhase.Evaluate,
+                                    "NotModelled.IndexedLike",
+                                    "indexed Memo <=255-char LIKE prefix where collation-range and unit-by-unit match diverge is not recorded");
+                                Unwind(sp);
+                                return false;
+                            }
+                        }
+                        r = unitOutcome;
+                        booleanTag = r.Succeeded && r.Value.Vt == (ushort)VarType.I2;
+                        break;
+                    }
                 case Op.In:
                     r = In(ref sp, ins);
                     break;
@@ -1345,6 +1463,22 @@ public sealed unsafe partial class BoundExpression : IDisposable
                             return false;
                         }
                         r = guidIsNull
+                            ? ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Null })
+                            : ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.I2, Int64 = 0 });
+                        break;
+                    }
+                case Op.GuidScalarSubqueryEqual:
+                    {
+                        // evidence/r-q108-ready-gate/sql-aggregates-mixed-order-and-subquery-types-accdb-mdb (3ea204a5af.a1
+                        // calls 1406, 1410 ACCDB & 2495, 2499 MDB): WHERE G = (SELECT Min(G) ...) and
+                        // WHERE G = (SELECT TOP 1 G ...) open cleanly and return 0 rows (both sides already evaluated,
+                        // so >1-row 3354 fires during Op.Subquery before reaching here).
+                        bool anyNull = stack[sp - 1].Value.Vt == (ushort)VarType.Null
+                            || stack[sp - 2].Value.Vt == (ushort)VarType.Null;
+                        Release(ref stack[sp - 1]);
+                        Release(ref stack[sp - 2]);
+                        sp -= 2;
+                        r = anyNull
                             ? ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Null })
                             : ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.I2, Int64 = 0 });
                         break;
@@ -1619,11 +1753,11 @@ public sealed unsafe partial class BoundExpression : IDisposable
     /// <c>BSTR</c> or <c>VT_DATE</c> chronologically; refuse unparseable values with 3464.</item>
     /// </list>
     /// </summary>
-    private ScalarOutcome CompareExtendedDateTime(in ScalarDescriptor desc, in Slot left, in Slot right)
+    private ScalarOutcome CompareExtendedDateTime(in ScalarDescriptor desc, in Slot left, in Slot right, bool propagateNull = false)
     {
         bool leftNull = left.Value.Vt == (ushort)VarType.Null;
         bool rightNull = right.Value.Vt == (ushort)VarType.Null;
-        if (left.ExtendedDateTimeTag && right.ExtendedDateTimeTag)
+        if (left.ExtendedDateTimeTag && right.ExtendedDateTimeTag && !propagateNull)
         {
             if (leftNull || rightNull)
             {
@@ -3244,9 +3378,13 @@ public sealed unsafe partial class BoundExpression : IDisposable
         /// </summary>
         private BindError WrongArity(string name, int arity, int site) => Query
             ? new BindError(ExpressionFailure.Ace(ExpressionPhase.Bind, 3075, ExpressionMessages.WrongArgumentCount) with { Site = site, Subject = name })
-            : use == ExpressionUse.Find && name.Equals("Timer", StringComparison.OrdinalIgnoreCase)
+            : use == ExpressionUse.Find
+                && (name.Equals("Timer", StringComparison.OrdinalIgnoreCase)
+                    || name.Equals("CDec", StringComparison.OrdinalIgnoreCase))
                 ? new BindError(ExpressionFailure.Ace(ExpressionPhase.Bind, 3077, ExpressionMessages.WrongArgumentCount) with { Site = site, Subject = name })
-                : Open("NotModelled.FunctionArity", $"{name} with {arity} arguments in a criteria (ACE's message there is not recorded)");
+                : use == ExpressionUse.ValidationRule && name.Equals("CDec", StringComparison.OrdinalIgnoreCase)
+                    ? new BindError(ExpressionFailure.Ace(ExpressionPhase.Bind, 3320, "Wrong number of arguments used with function in table-level validation expression.") with { Site = site, Subject = name })
+                    : Open("NotModelled.FunctionArity", $"{name} with {arity} arguments in a criteria (ACE's message there is not recorded)");
 
         private static readonly OperandContract BooleanExpression = OperandContract.BooleanExpression;
 
@@ -3255,15 +3393,41 @@ public sealed unsafe partial class BoundExpression : IDisposable
             if (Query && node.Operation == ScalarOperation.Not)
             {
                 SyntaxNode? inner = node.Left;
-                while (inner is { Kind: SyntaxKind.Unary, Operation: ScalarOperation.Not })
-                {
-                    inner = inner.Left;
-                }
                 if (inner is { Kind: SyntaxKind.Like, Left: { Kind: SyntaxKind.Name } likeName }
                     && Indexed(likeName) is { } indexedCol
-                    && schema.QueryIndexedLike(indexedCol) != IndexedTextLikeKind.None)
+                    && schema.QueryIndexedLike(indexedCol) is var queryIndexed
+                    && queryIndexed != IndexedTextLikeKind.None)
                 {
-                    throw Open("NotModelled.IndexedLike", "NOT (<indexed Text/Memo> LIKE ...) is not recorded, in a query");
+                    // evidence/r-q107-ready-gate/expr-indexed-like-memo-and-unique-accdb-mdb (4d1cb69a5a.a1 calls 58, 106, 150, 190,
+                    // 252, 349, 496, 548, 568): single NOT (<indexed Text/Memo> LIKE '<ascii-prefix>*'/'<ascii-prefix>%')
+                    // on TU, TC, TI, TM under GeneralLegacy (1033/0) and General (1033/1).
+                    bool recordedNotPrefixLike = !inner.Negated
+                        && !inner.Alike
+                        && queryIndexed is IndexedTextLikeKind.AscendingSingleUnique
+                            or IndexedTextLikeKind.AscendingCompoundNonUnique
+                            or IndexedTextLikeKind.AscendingNonUniqueIgnoreNulls
+                            or IndexedTextLikeKind.AscendingSingleNonUniqueMemo
+                        && databaseOrder is DatabaseCollation { Sort.Family: TextSortFamily.GeneralLegacy or TextSortFamily.General }
+                        && inner.Right is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Text, Text: { } innerText }
+                        && System.Text.Ascii.IsValid(innerText)
+                        && IsCollationPrefixPattern(innerText, ansi92Like, out _);
+                    if (!recordedNotPrefixLike)
+                    {
+                        throw Open("NotModelled.IndexedLike", "NOT (<indexed Text/Memo> LIKE ...) is not recorded, in a query");
+                    }
+                }
+                else
+                {
+                    while (inner is { Kind: SyntaxKind.Unary, Operation: ScalarOperation.Not })
+                    {
+                        inner = inner.Left;
+                    }
+                    if (inner is { Kind: SyntaxKind.Like, Left: { Kind: SyntaxKind.Name } nestedLikeName }
+                        && Indexed(nestedLikeName) is { } nestedIndexedCol
+                        && schema.QueryIndexedLike(nestedIndexedCol) != IndexedTextLikeKind.None)
+                    {
+                        throw Open("NotModelled.IndexedLike", "NOT (<indexed Text/Memo> LIKE ...) is not recorded, in a query");
+                    }
                 }
             }
             if (node.Operation == ScalarOperation.Negate
@@ -3313,10 +3477,49 @@ public sealed unsafe partial class BoundExpression : IDisposable
             {
                 bool leftGuid = IsGuidFieldNode(node.Left!);
                 bool rightGuid = IsGuidFieldNode(node.Right!);
+                if (node.Operation == ScalarOperation.Equal && leftGuid && rightGuid && schema.IsWhereContext)
+                {
+                    // evidence/r-q108-ready-gate/sql-aggregates-mixed-order-and-subquery-types-accdb-mdb (3ea204a5af.a1
+                    // calls 1414 ACCDB & 2503 MDB): correlated WHERE TSub2.G = TSub.G inside EXISTS compares a local
+                    // GUID field against an outer-correlated GUID slot; same-table R = R stays NotModelled.FieldType.
+                    bool localVsOuterGuid =
+                        (HasFieldTypeCode(node.Left!, NativeTypes.Guid)
+                            && schema.Substitute(node.Right!) is { IsGuid: true, AllowBareGuid: true, IsOuterCorrelated: true })
+                        || (HasFieldTypeCode(node.Right!, NativeTypes.Guid)
+                            && schema.Substitute(node.Left!) is { IsGuid: true, AllowBareGuid: true, IsOuterCorrelated: true });
+                    if (localVsOuterGuid)
+                    {
+                        Bound leftG = Bind(node.Left!, at, allowGuid: true);
+                        Bound rightG = Bind(node.Right!, at + 1, allowGuid: true);
+                        Program.Add(new Instruction(Op.Binary, 0, Descriptor(ScalarOperation.Equal, node.Offset, 2, leftG.Contract, rightG.Contract)));
+                        return new Bound(StaticType.Boolean, BooleanExpression, Math.Max(leftG.Depth, rightG.Depth + 1));
+                    }
+                }
                 if (leftGuid != rightGuid)
                 {
                     SyntaxNode guidNode = leftGuid ? node.Left! : node.Right!;
                     SyntaxNode other = leftGuid ? node.Right! : node.Left!;
+                    if (schema.IsWhereContext && node.Operation == ScalarOperation.Equal && other is { Kind: SyntaxKind.Subquery })
+                    {
+                        // evidence/r-q108-ready-gate/sql-aggregates-mixed-order-and-subquery-types-accdb-mdb (3ea204a5af.a1
+                        // calls 1406, 1410 ACCDB & 2495, 2499 MDB): WHERE G = (SELECT Min(G)/TOP 1 G ...) opens cleanly
+                        // and returns 0 rows.
+                        bool leftSubIsGuid = false;
+                        bool rightSubIsGuid = false;
+                        Bound leftG = leftGuid
+                            ? Bind(node.Left!, at, allowGuid: true)
+                            : BindSubquery(node.Left!, hasLeft: false, at, allowGuidScalar: true, out leftSubIsGuid);
+                        Bound rightG = rightGuid
+                            ? Bind(node.Right!, at + 1, allowGuid: true)
+                            : BindSubquery(node.Right!, hasLeft: false, at + 1, allowGuidScalar: true, out rightSubIsGuid);
+                        bool subIsGuid = leftGuid ? rightSubIsGuid : leftSubIsGuid;
+                        if (!subIsGuid)
+                        {
+                            throw Open("NotModelled.FieldType", "comparing a GUID column against a non-GUID scalar subquery in WHERE");
+                        }
+                        Program.Add(new Instruction(Op.GuidScalarSubqueryEqual, 0, -1));
+                        return new Bound(StaticType.Boolean, BooleanExpression, Math.Max(leftG.Depth, rightG.Depth + 1));
+                    }
                     if (other is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Guid })
                     {
                         Bound leftG = Bind(node.Left!, at, allowGuid: true);
@@ -3430,9 +3633,15 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     }
                 }
             }
+            bool correlatedDt2NullPropagate = schema.IsWhereContext
+                && node.Operation == ScalarOperation.Equal
+                && ((HasFieldTypeCode(node.Left!, NativeTypes.ExtendedDateTime)
+                        && schema.Substitute(node.Right!) is { IsExtendedDateTime: true, IsOuterCorrelated: true })
+                    || (HasFieldTypeCode(node.Right!, NativeTypes.ExtendedDateTime)
+                        && schema.Substitute(node.Left!) is { IsExtendedDateTime: true, IsOuterCorrelated: true }));
             Bound left = Bind(node.Left!, at);
             Bound right = Bind(node.Right!, at + 1);
-            Program.Add(new Instruction(Op.Binary, 0, Descriptor(node.Operation, node.Offset, 2, left.Contract, right.Contract)));
+            Program.Add(new Instruction(Op.Binary, 0, Descriptor(node.Operation, node.Offset, 2, left.Contract, right.Contract), Flag: correlatedDt2NullPropagate));
             bool comparison = node.Operation is >= ScalarOperation.Equal and <= ScalarOperation.GreaterOrEqual;
             bool logical = node.Operation is >= ScalarOperation.And and <= ScalarOperation.Imp;
             OperandContract contract = comparison || logical ? BooleanExpression : OperandContract.Expression;
@@ -3498,96 +3707,165 @@ public sealed unsafe partial class BoundExpression : IDisposable
             }
             if (queryIndexed == IndexedTextLikeKind.AscendingSingleNonUniqueMemo)
             {
-                // evidence/r-q93-ready-gate/memo-index-and-order-by-memo-accdb-mdb (75e53236cb.a1 calls 75, 79, 83 ACCDB & 170, 174, 178 MDB):
-                // single-column ascending non-unique Memo index evaluates Jet LIKE ('<ascii>*' prefix and '*<ascii>' suffix)
-                // over the full >4000-char Memo text via Op.LikeConstant (never truncated at 255 chars).
-                if (effectiveAnsi92)
-                {
-                    throw Open("NotModelled.IndexedLike", "ANSI-92/ALIKE on an indexed Memo field is not recorded, in a query");
-                }
-                if (node.Negated)
-                {
-                    throw Open("NotModelled.IndexedLike", "NOT LIKE on an indexed Memo field is not recorded, in a query");
-                }
+                // evidence/r-q93-ready-gate/memo-index-and-order-by-memo-accdb-mdb (75e53236cb.a1 calls 75, 79, 83 ACCDB & 170, 174, 178 MDB)
+                // and evidence/r-q107-ready-gate/expr-indexed-like-memo-and-unique-accdb-mdb (4d1cb69a5a.a1 calls 178..226, 280..292,
+                // 393..409, 435, 556..588, 622..630):
+                // single-column ascending non-unique Memo index under GeneralLegacy (1033/0) or General (1033/1) evaluates
+                // full-value LIKE via Op.LikeConstant/Op.LikeValue (never truncated at 255 chars).
                 if (databaseOrder is not DatabaseCollation memoCollation
-                    || memoCollation.Sort?.Family != TextSortFamily.GeneralLegacy)
+                    || memoCollation.Sort?.Family is not (TextSortFamily.GeneralLegacy or TextSortFamily.General))
                 {
                     throw Open("NotModelled.IndexedLike", "LIKE on an indexed Memo field with unrecorded collation, in a query");
                 }
-                if (pattern is not { Kind: SyntaxKind.Literal, Literal: LiteralKind.Text, Text: { } literalText })
+                if (pattern is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Null })
                 {
-                    throw Open("NotModelled.IndexedLike", "LIKE with a non-literal pattern on an indexed Memo field is not recorded, in a query");
-                }
-                if (!System.Text.Ascii.IsValid(literalText))
-                {
-                    throw Open("NotModelled.IndexedLike", "LIKE with a non-ASCII pattern on an indexed Memo field is not recorded, in a query");
-                }
-                if (literalText.Contains("**", StringComparison.Ordinal))
-                {
-                    throw Open("NotModelled.IndexedLike", "LIKE with consecutive '*' wildcards on an indexed Memo field is not recorded, in a query");
-                }
-                if (IsCollationPrefixPattern(literalText, ansi92Like: false, out string memoPrefix))
-                {
-                    if (!CollationLikePrefix.IsSupportedPrefix(memoCollation, memoPrefix)
-                        || HasCollationIgnoredChar(memoCollation.Sort!, memoPrefix))
+                    if (effectiveAnsi92)
                     {
-                        throw Open("NotModelled.IndexedLike", "LIKE prefix on an indexed Memo field with >255 chars, trailing space, or collation-ignored characters is not recorded, in a query");
+                        throw Open("NotModelled.IndexedLike", "ANSI-92/ALIKE Null on an indexed Memo field is not recorded, in a query");
                     }
                 }
-                else if (!IsLeadingStarSuffixLiteral(literalText))
+                else if (pattern is { Kind: SyntaxKind.Name, Text: { } memoPatName }
+                    && schema.Substitute(pattern) is null
+                    && schema.Resolve(memoPatName, out _) is not null)
                 {
-                    throw Open("NotModelled.IndexedLike", "LIKE pattern outside recorded '<prefix>*' or '*<literal>' on an indexed Memo field, in a query");
+                    if (node.Negated || effectiveAnsi92)
+                    {
+                        throw Open("NotModelled.IndexedLike", "NOT LIKE or ANSI-92/ALIKE with a column pattern on an indexed Memo field is not recorded, in a query");
+                    }
+                }
+                else if (pattern is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Text, Text: { } literalText })
+                {
+                    if (!node.Negated && !effectiveAnsi92 && IsInteriorConsecutiveWildcardLiteral(literalText, ansi92Like: false))
+                    {
+                        // Recorded: M LIKE 'a**b' (4d1cb69a5a.a1 calls 202, 572).
+                    }
+                    else if (literalText.Contains(effectiveAnsi92 ? "%%" : "**", StringComparison.Ordinal))
+                    {
+                        throw Open("NotModelled.IndexedLike", $"LIKE with consecutive '{(effectiveAnsi92 ? '%' : '*')}' wildcards on an indexed Memo field is not recorded, in a query");
+                    }
+                    else if (IsCollationPrefixPattern(literalText, effectiveAnsi92, out string memoPrefix))
+                    {
+                        if (HasDisallowedMemoLikePrefixChar(memoCollation.Sort!, memoPrefix))
+                        {
+                            throw Open("NotModelled.IndexedLike", "LIKE prefix on an indexed Memo field with trailing space or collation-ignored/unprintable characters is not recorded, in a query");
+                        }
+                        if (node.Negated && (node.Alike || !System.Text.Ascii.IsValid(literalText)))
+                        {
+                            throw Open("NotModelled.IndexedLike", "NOT LIKE with ALIKE or non-ASCII prefix on an indexed Memo field is not recorded, in a query");
+                        }
+                        if (node.Alike && !System.Text.Ascii.IsValid(literalText))
+                        {
+                            throw Open("NotModelled.IndexedLike", "ALIKE with non-ASCII prefix on an indexed Memo field is not recorded, in a query");
+                        }
+                        if (memoPrefix.Length <= 255 && CollationLikePrefix.IsSupportedPrefix(memoCollation, memoPrefix))
+                        {
+                            // Gate 4 Finding 2: r-q107 TM has no collation-divergent pairs ('sseta2' vs 'ß*'), so <=255-char
+                            // indexed Memo prefixes guard unit-by-unit vs collation-range agreement at runtime.
+                            Bound memoSubject = Bind(node.Left!, at);
+                            int patIdx = Patterns.Count;
+                            Patterns.Add(LikePattern.Compile(literalText, effectiveAnsi92));
+                            int colIdx = CollationLikePrefixes.Count;
+                            CollationLikePrefixes.Add(memoPrefix);
+                            Program.Add(new Instruction(Op.LikeMemoPrefixChecked, patIdx, colIdx));
+                            if (node.Negated)
+                            {
+                                Program.Add(new Instruction(Op.Unary, 0, Descriptor(ScalarOperation.Not, node.Offset, 1, OperandContract.Expression, default)));
+                            }
+                            return new Bound(StaticType.Boolean, BooleanExpression, memoSubject.Depth);
+                        }
+                    }
+                    else if (!node.Negated && !effectiveAnsi92 && System.Text.Ascii.IsValid(literalText) && IsLeadingStarSuffixLiteral(literalText))
+                    {
+                        // Recorded: M LIKE '*cd' / '*tail'.
+                    }
+                    else
+                    {
+                        throw Open("NotModelled.IndexedLike", "LIKE pattern outside recorded forms on an indexed Memo field, in a query");
+                    }
+                }
+                else
+                {
+                    throw Open("NotModelled.IndexedLike", "LIKE with a non-literal expression pattern on an indexed Memo field is not recorded, in a query");
                 }
             }
-            else if (queryIndexed == IndexedTextLikeKind.AscendingSingleUnique)
+            else if (queryIndexed is IndexedTextLikeKind.AscendingSingleUnique
+                or IndexedTextLikeKind.AscendingCompoundNonUnique
+                or IndexedTextLikeKind.AscendingNonUniqueIgnoreNulls)
             {
-                // evidence/r-q92-ready-gate/sql-like-on-unique-text-index-accdb-mdb (38d083008c.a1):
-                // recorded only for DAO Jet LIKE (*) under GeneralLegacy (1033/0) with pure-ASCII literal patterns:
-                // - positive prefix '<ascii>*' ('NED*', 'NOPE*') via Op.LikeCollationPrefix,
-                // - positive suffix '*<ascii>' ('*.JO') and contains '*<ascii>*' ('*bank*') via Op.LikeConstant,
-                // - negated suffix NOT LIKE '*<ascii>' ('*.JO') via Op.LikeConstant + Op.Unary(Not).
-                if (effectiveAnsi92)
+                // evidence/r-q92-ready-gate/sql-like-on-unique-text-index-accdb-mdb (38d083008c.a1) and
+                // evidence/r-q107-ready-gate/expr-indexed-like-memo-and-unique-accdb-mdb (4d1cb69a5a.a1 calls 42..174, 240..276,
+                // 337..389, 423..431, 480..552, 602..618):
+                // unique ascending (TU), compound ascending non-unique (TC), and single-column ascending non-unique IgnoreNulls (TI)
+                // under GeneralLegacy (1033/0) and General (1033/1).
+                if (databaseOrder is not DatabaseCollation textCollation
+                    || textCollation.Sort?.Family is not (TextSortFamily.GeneralLegacy or TextSortFamily.General))
                 {
-                    throw Open("NotModelled.IndexedLike", "ANSI-92/ALIKE on a Text field that leads a unique ascending index, in a query");
+                    throw Open("NotModelled.IndexedLike", "LIKE on an indexed Text field with unrecorded collation, in a query");
                 }
-                if (databaseOrder is not DatabaseCollation uniqueCollation
-                    || uniqueCollation.Sort?.Family != TextSortFamily.GeneralLegacy)
+                if (pattern is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Null })
                 {
-                    throw Open("NotModelled.IndexedLike", "LIKE on a Text field that leads a unique ascending index with unrecorded collation, in a query");
-                }
-                if (pattern is not { Kind: SyntaxKind.Literal, Literal: LiteralKind.Text, Text: { } literalText })
-                {
-                    throw Open("NotModelled.IndexedLike", "LIKE with a non-literal pattern on a Text field that leads a unique ascending index, in a query");
-                }
-                if (!System.Text.Ascii.IsValid(literalText))
-                {
-                    throw Open("NotModelled.IndexedLike", "LIKE with a non-ASCII pattern on a Text field that leads a unique ascending index, in a query");
-                }
-                if (literalText.Contains("**", StringComparison.Ordinal))
-                {
-                    throw Open("NotModelled.IndexedLike", "LIKE with consecutive '*' wildcards on a Text field that leads a unique ascending index, in a query");
-                }
-                if (node.Negated)
-                {
-                    if (!IsLeadingStarSuffixLiteral(literalText))
+                    // evidence/r-q107-ready-gate/expr-indexed-like-memo-and-unique-accdb-mdb (4d1cb69a5a.a1):
+                    // positive LIKE Null is recorded for DAO Jet (calls 62, 110, 154, 353, 500, 552) and ADO ANSI-92 (call 260);
+                    // NOT LIKE Null is recorded for DAO Jet only (calls 66, 114, 158, 504); ALIKE Null stays refused.
+                    if (node.Alike || (node.Negated && effectiveAnsi92))
                     {
-                        throw Open("NotModelled.IndexedLike", "NOT LIKE pattern outside recorded '*<literal>' suffix on a Text field that leads a unique ascending index, in a query");
+                        throw Open("NotModelled.IndexedLike", "ALIKE Null or ANSI-92 NOT LIKE Null on an indexed Text field is not recorded, in a query");
                     }
                 }
-                else if (IsCollationPrefixPattern(literalText, ansi92Like: false, out string prefix))
+                else if (pattern is { Kind: SyntaxKind.Name, Text: { } textPatName }
+                    && schema.Substitute(pattern) is null
+                    && schema.Resolve(textPatName, out _) is not null)
                 {
-                    if (!CollationLikePrefix.IsSupportedPrefix(uniqueCollation, prefix))
+                    if (node.Negated || effectiveAnsi92)
                     {
-                        throw Open("NotModelled.IndexedLike", "LIKE prefix on an indexed Text field with unrecorded collation or prefix characters, in a query");
+                        throw Open("NotModelled.IndexedLike", "NOT LIKE or ANSI-92/ALIKE with a column pattern on an indexed Text field is not recorded, in a query");
                     }
-                    Bound indexedSubject = Bind(node.Left!, at);
-                    Program.Add(new Instruction(Op.LikeCollationPrefix, CollationLikePrefixes.Count, Descriptor(ScalarOperation.Like, node.Offset, 2, indexedSubject.Contract, OperandContract.Literal)));
-                    CollationLikePrefixes.Add(prefix);
-                    return new Bound(StaticType.Boolean, BooleanExpression, indexedSubject.Depth);
                 }
-                else if (!IsLeadingStarSuffixLiteral(literalText) && !IsContainsStarLiteral(literalText))
+                else if (pattern is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Text, Text: { } literalText })
                 {
-                    throw Open("NotModelled.IndexedLike", "LIKE pattern outside recorded '<prefix>*', '*<literal>', or '*<literal>*' on a Text field that leads a unique ascending index, in a query");
+                    if (!node.Negated && !node.Alike && IsInteriorConsecutiveWildcardLiteral(literalText, effectiveAnsi92))
+                    {
+                        // Recorded: T LIKE 'a**b' (DAO) and T LIKE 'a%%b' (ADO ANSI-92).
+                    }
+                    else if (literalText.Contains(effectiveAnsi92 ? "%%" : "**", StringComparison.Ordinal))
+                    {
+                        throw Open("NotModelled.IndexedLike", $"LIKE with consecutive '{(effectiveAnsi92 ? '%' : '*')}' wildcards on an indexed Text field, in a query");
+                    }
+                    else if (node.Negated)
+                    {
+                        if (node.Alike
+                            || !System.Text.Ascii.IsValid(literalText)
+                            || !IsLeadingWildcardSuffixLiteral(literalText, effectiveAnsi92))
+                        {
+                            throw Open("NotModelled.IndexedLike", "NOT LIKE pattern outside recorded ASCII suffix on an indexed Text field, in a query");
+                        }
+                    }
+                    else if (IsCollationPrefixPattern(literalText, effectiveAnsi92, out string prefix))
+                    {
+                        if (!CollationLikePrefix.IsSupportedPrefix(textCollation, prefix))
+                        {
+                            throw Open("NotModelled.IndexedLike", "LIKE prefix on an indexed Text field with unrecorded collation or prefix characters, in a query");
+                        }
+                        Bound indexedSubject = Bind(node.Left!, at);
+                        Program.Add(new Instruction(Op.LikeCollationPrefix, CollationLikePrefixes.Count, Descriptor(ScalarOperation.Like, node.Offset, 2, indexedSubject.Contract, OperandContract.Literal)));
+                        CollationLikePrefixes.Add(prefix);
+                        return new Bound(StaticType.Boolean, BooleanExpression, indexedSubject.Depth);
+                    }
+                    else if (!effectiveAnsi92
+                        && System.Text.Ascii.IsValid(literalText)
+                        && (IsLeadingStarSuffixLiteral(literalText)
+                            || IsContainsStarLiteral(literalText)))
+                    {
+                        // Recorded: positive DAO Jet ASCII suffix ('*cd') and positive DAO Jet ASCII contains ('*bc*').
+                    }
+                    else
+                    {
+                        throw Open("NotModelled.IndexedLike", "LIKE pattern outside recorded '<prefix>*', '*<literal>', or '*<literal>*' on an indexed Text field, in a query");
+                    }
+                }
+                else
+                {
+                    throw Open("NotModelled.IndexedLike", "LIKE with a non-literal expression pattern on an indexed Text field, in a query");
                 }
             }
             else if (queryIndexed == IndexedTextLikeKind.AscendingSingleNonUnique)
@@ -3628,7 +3906,9 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     }
                     if (IsCollationPrefixPattern(literalText, effectiveAnsi92, out string prefix))
                     {
-                        if (databaseOrder is not DatabaseCollation collation || !CollationLikePrefix.IsSupportedPrefix(collation, prefix))
+                        if (databaseOrder is not DatabaseCollation collation
+                            || collation.Sort?.Family == TextSortFamily.General
+                            || !CollationLikePrefix.IsSupportedPrefix(collation, prefix))
                         {
                             throw Open("NotModelled.IndexedLike", "LIKE prefix on an indexed Text field with unrecorded collation or prefix characters, in a query");
                         }
@@ -3684,9 +3964,29 @@ public sealed unsafe partial class BoundExpression : IDisposable
         }
 
         private static bool IsLeadingStarSuffixLiteral(string pattern) =>
-            pattern.Length >= 2
-            && pattern[0] == '*'
-            && pattern.AsSpan(1).IndexOfAny("*?#[") < 0;
+            IsLeadingWildcardSuffixLiteral(pattern, ansi92Like: false);
+
+        private static bool IsLeadingWildcardSuffixLiteral(string pattern, bool ansi92Like)
+        {
+            char wildcard = ansi92Like ? '%' : '*';
+            string wilds = ansi92Like ? "%_[" : "*?#[";
+            return pattern.Length >= 2
+                && pattern[0] == wildcard
+                && pattern.AsSpan(1).IndexOfAny(wilds) < 0;
+        }
+
+        private static bool IsInteriorConsecutiveWildcardLiteral(string pattern, bool ansi92Like)
+        {
+            char wildcard = ansi92Like ? '%' : '*';
+            string otherWilds = ansi92Like ? "_[" : "?#[";
+            string pair = ansi92Like ? "%%" : "**";
+            return pattern.Length >= 4
+                && System.Text.Ascii.IsValid(pattern)
+                && pattern[0] != wildcard
+                && pattern[^1] != wildcard
+                && pattern.Contains(pair, StringComparison.Ordinal)
+                && pattern.AsSpan().IndexOfAny(otherWilds) < 0;
+        }
 
         private static bool IsContainsStarLiteral(string pattern) =>
             pattern.Length >= 3
@@ -3739,20 +4039,31 @@ public sealed unsafe partial class BoundExpression : IDisposable
             return new Bound(StaticType.Boolean, BooleanExpression, Math.Max(x.Depth, Math.Max(low.Depth + 1, high.Depth + 2)));
         }
 
-        private Bound BindSubquery(SyntaxNode node, bool hasLeft, int at)
+        private Bound BindSubquery(SyntaxNode node, bool hasLeft, int at) =>
+            BindSubquery(node, hasLeft, at, allowGuidScalar: false, out _);
+
+        private Bound BindSubquery(SyntaxNode node, bool hasLeft, int at, bool allowGuidScalar, out bool isGuidResult)
         {
             OperandContract leftContract = default;
             int depth = 1;
+            bool leftIsGuid = false;
+            bool leftIsExtendedDateTime = false;
             if (hasLeft)
             {
-                Bound left = Bind(node.Left!, at);
+                bool allowLeftGuid = node.Kind == SyntaxKind.InSubquery && !node.Negated && IsGuidFieldNode(node.Left!);
+                leftIsGuid = allowLeftGuid;
+                leftIsExtendedDateTime = node.Kind == SyntaxKind.InSubquery
+                    && !node.Negated
+                    && HasFieldTypeCode(node.Left!, NativeTypes.ExtendedDateTime);
+                Bound left = Bind(node.Left!, at, allowGuid: allowLeftGuid);
                 leftContract = left.Contract;
                 depth = Math.Max(depth, left.Depth);
             }
-            if (schema.BindSubquery(node, leftContract, out ExpressionFailure? failure) is not { } binding)
+            if (schema.BindSubquery(node, leftContract, leftIsGuid, leftIsExtendedDateTime, allowGuidScalar, out ExpressionFailure? failure) is not { } binding)
             {
                 throw new BindError((failure ?? ExpressionFailure.Open(ExpressionPhase.Bind, "NotModelled.Subquery", "subquery binding failed")) with { Site = node.Offset });
             }
+            isGuidResult = binding.IsGuid;
             UsesSubqueries = true;
             Program.Add(new Instruction(
                 hasLeft ? Op.SubqueryWithLeft : Op.Subquery,
@@ -3883,11 +4194,12 @@ public sealed unsafe partial class BoundExpression : IDisposable
         {
             // Non-deterministic / host-state functions refused 3859 (calc-admission: Now(); calc-text-date: Date()).
             "NOW" or "DATE" or "TIME" or "TIMER" or "RND" or "GENGUID" => true,
-            // Locale / formatting / string-conversion / calendar-arithmetic functions refused 3859
+            // Locale / formatting / string-conversion / calendar-arithmetic / conditional-branching functions refused 3859
             // (r-q59, calc-dependency-accdb, calc-types-accdb, calc-text-date-accdb: CStr, Format, DateAdd;
-            // evidence/r-q76-lab-ready-gate/calc-decimal00-avg-currency-and-joined-delete call 41: CCur).
+            // evidence/r-q76-lab-ready-gate/calc-decimal00-avg-currency-and-joined-delete call 41: CCur;
+            // evidence/r-q108-ready-gate/expr-functions-contexts-and-complex-edges-accdb-mdb 1e75b79cd3.a1 calls 355, 371: Switch, Replace).
             "CCUR" or "CSTR" or "FORMAT" or "FORMAT$" or "FORMATNUMBER" or "FORMATCURRENCY" or "FORMATPERCENT"
-                or "FORMATDATETIME" or "DATEADD" or "DATEDIFF" or "DATEPART" => true,
+                or "FORMATDATETIME" or "DATEADD" or "DATEDIFF" or "DATEPART" or "SWITCH" or "REPLACE" => true,
             _ => false,
         };
 
@@ -3916,6 +4228,12 @@ public sealed unsafe partial class BoundExpression : IDisposable
                 }
                 if (node.Bracketed)
                 {
+                    if (use == ExpressionUse.Find && hostContext is null && display.Equals("[Abs]", StringComparison.OrdinalIgnoreCase))
+                    {
+                        // evidence/r-q108-ready-gate/expr-functions-contexts-and-complex-edges-accdb-mdb (1e75b79cd3.a1
+                        // calls 85, 145 ACCDB & 655, 691 MDB): bracketed [Abs](-1) in FindFirst fails 3072 "Unknown function name".
+                        throw Fail(3072, ExpressionMessages.UnknownFunction);
+                    }
                     throw Open("NotModelled.Function", $"bracketed function '{display}' is not recorded");
                 }
             }
@@ -4005,12 +4323,14 @@ public sealed unsafe partial class BoundExpression : IDisposable
             {
                 throw Open("NotModelled.CalculatedColumnFunction", $"function '{node.Text}' in a calculated column");
             }
-            if (fn is ExprFunction.Sin or ExprFunction.Cos or ExprFunction.Tan && (!Query || calculatedColumn))
+            if (fn is ExprFunction.Cos or ExprFunction.Tan && (use is not (ExpressionUse.Query or ExpressionUse.Find) || calculatedColumn))
             {
                 // evidence/r-expr-1b/num-sqr-exp-log-trig, evidence/r-q84-ready-gate/switch-arity-and-tan-fv-pv-sln-accdb,
-                // evidence/r-q85-ready-gate/sin-cos-tan-bit-exact-and-range-accdb: Sin/Cos/Tan are proved in Query only;
-                // Find, ValidationRule, DefaultValue, and CalculatedColumn stay NotModelled.Function.
-                throw Open("NotModelled.Function", $"{node.Text}: only standalone Query expressions are recorded");
+                // evidence/r-q85-ready-gate/sin-cos-tan-bit-exact-and-range-accdb,
+                // evidence/r-q108-ready-gate/expr-functions-contexts-and-complex-edges-accdb-mdb (1e75b79cd3.a1):
+                // Sin is proved across Query, Find, ValidationRule, DefaultValue, and CalculatedColumn;
+                // Cos and Tan are proved in Query and Find (ValidationRule, DefaultValue, and CalculatedColumn stay NotModelled.Function).
+                throw Open("NotModelled.Function", $"{node.Text}: only Query and Find expressions are recorded");
             }
             if (fn == ExprFunction.GenGUID && use != ExpressionUse.DefaultValue)
             {
@@ -4782,11 +5102,16 @@ public sealed unsafe partial class BoundExpression : IDisposable
             }
         }
 
-        private static bool HasCollationIgnoredChar(SortDescriptor sort, string text)
+        private static bool HasDisallowedMemoLikePrefixChar(SortDescriptor sort, string text)
         {
+            if (text.Length == 0 || text[^1] == ' ')
+            {
+                return true;
+            }
             foreach (char c in text)
             {
-                if (sort.ClassOf(c) == TextRecordClass.Ignored)
+                if (sort.ClassOf(c) is TextRecordClass.Ignored or TextRecordClass.Unprintable
+                    || c is '\u30FC' or '\uFF70')
                 {
                     return true;
                 }

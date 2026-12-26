@@ -339,9 +339,27 @@ public sealed class ExpressionFunctionsTests
         AssertEvalAce("Sin(1E22)", 5);
         AssertEvalAce("Cos(1E22)", 5);
         AssertEvalAce("Tan(1E22)", 5);
-        AssertBindOpen("Sin(0)", "NotModelled.Function", context: FindContext);
-        AssertBindOpen("Cos(0)", "NotModelled.Function", context: FindContext);
-        AssertBindOpen("Tan(0)", "NotModelled.Function", context: FindContext);
+        // evidence/r-q108-ready-gate/expr-functions-contexts-and-complex-edges-accdb-mdb (1e75b79cd3.a1 calls 29..41, 94..106):
+        // Sin/Cos/Tan admit Find; Cos/Tan stay NotModelled.Function in ValidationRule/DefaultValue/CalculatedColumn.
+        var emptySchema = new EmptySchema();
+        using (BoundExpression? sinFind = BoundExpression.Compile("Sin(0)", emptySchema, FindContext, out ExpressionFailure? sinFindFail))
+        {
+            Assert.Null(sinFindFail);
+            Assert.NotNull(sinFind);
+        }
+        using (BoundExpression? cosFind = BoundExpression.Compile("Cos(0)", emptySchema, FindContext, out ExpressionFailure? cosFindFail))
+        {
+            Assert.Null(cosFindFail);
+            Assert.NotNull(cosFind);
+        }
+        using (BoundExpression? tanFind = BoundExpression.Compile("Tan(0)", emptySchema, FindContext, out ExpressionFailure? tanFindFail))
+        {
+            Assert.Null(tanFindFail);
+            Assert.NotNull(tanFind);
+        }
+        var validationContext = new ExpressionContext(FindContext.Lcid, FindContext.Compare, FindContext.DatabaseOrder, ExpressionUse.ValidationRule);
+        AssertBindOpen("Cos(0)", "NotModelled.Function", context: validationContext);
+        AssertBindOpen("Tan(0)", "NotModelled.Function", context: validationContext);
     }
 
     [Theory]

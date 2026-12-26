@@ -462,12 +462,22 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
             return false;
         }
         return (IsZeroArgTimerCall(node.Left) && IsNumericLiteralExpr(node.Right))
-            || (IsZeroArgTimerCall(node.Right) && IsNumericLiteralExpr(node.Left));
+            || (IsZeroArgTimerCall(node.Right) && IsNumericLiteralExpr(node.Left))
+            || (IsZeroArgDateOrNowCall(node.Left) && IsDateLiteralExpr(node.Right))
+            || (IsZeroArgDateOrNowCall(node.Right) && IsDateLiteralExpr(node.Left));
     }
 
     private static bool IsZeroArgTimerCall(SyntaxNode? node) =>
         node is { Kind: SyntaxKind.Call, Bracketed: false, Items.Count: 0 }
         && string.Equals(node.Text, "Timer", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsZeroArgDateOrNowCall(SyntaxNode? node) =>
+        node is { Kind: SyntaxKind.Call, Bracketed: false, Items.Count: 0 }
+        && (string.Equals(node.Text, "Date", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(node.Text, "Now", StringComparison.OrdinalIgnoreCase));
+
+    private static bool IsDateLiteralExpr(SyntaxNode? node) =>
+        node is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Date };
 
     private static bool IsNumericLiteralExpr(SyntaxNode? node) => node switch
     {

@@ -2000,6 +2000,47 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             if (leftOperand.Vt == (ushort)(VarType.Array | VarType.UI1))
             {
+                // evidence/r-q108-ready-gate/sql-aggregates-mixed-order-and-subquery-types-accdb-mdb (3ea204a5af.a1 call 1416 ACCDB):
+                // WHERE DT2 IN (SELECT DT2 FROM TSub2) compares 42-byte ExtendedDateTime payloads chronologically.
+                if (sub.Kind == SubqueryKind.In
+                    && sub.Plan.Columns[0].FieldType == 26
+                    && TryReadExtendedDateTimePayload(leftOperand, out ExtendedDateTimeValue leftDt2))
+                {
+                    bool sawDt2Null = false;
+                    while (!child.Eof)
+                    {
+                        if (!child.Read(0, out NativeVariant elem, out SqlFailure? rf, anyOrder: true, out _))
+                        {
+                            failure = ToExpressionFailure(rf!, sub.Site);
+                            return false;
+                        }
+                        if (elem.Vt == (ushort)VarType.Null)
+                        {
+                            sawDt2Null = true;
+                        }
+                        else if (TryReadExtendedDateTimePayload(elem, out ExtendedDateTimeValue elemDt2))
+                        {
+                            if (leftDt2.CompareTo(elemDt2) == 0)
+                            {
+                                result = ScalarLiterals.Boolean(true);
+                                return true;
+                            }
+                        }
+                        else
+                        {
+                            failure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.FieldType", $"non-DATETIME2 value in {sub.Kind} subquery") with { Site = sub.Site };
+                            return false;
+                        }
+                        child.MoveNext();
+                        if (child.FetchFailure is { } ff)
+                        {
+                            failure = ToExpressionFailure(ff, sub.Site);
+                            return false;
+                        }
+                    }
+                    result = sawDt2Null ? ScalarLiterals.Null : ScalarLiterals.Boolean(false);
+                    return true;
+                }
                 failure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.FieldType", $"byte-array or DATETIME2 left operand in {sub.Kind} subquery") with { Site = sub.Site };
                 return false;
             }
@@ -2063,6 +2104,23 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             result = sawNull ? ScalarLiterals.Null : ScalarLiterals.Boolean(sub.Kind is SubqueryKind.NotIn or SubqueryKind.All);
             return true;
         }
+    }
+
+    private static unsafe bool TryReadExtendedDateTimePayload(in NativeVariant v, out ExtendedDateTimeValue dt2)
+    {
+        dt2 = default;
+        if (v.Vt != (ushort)(VarType.Array | VarType.UI1) || v.Pointer == 0)
+        {
+            return false;
+        }
+        if (!SafeArrays.TryGetShape(v.Pointer, out (int Lower, int Count)[] shape, out _, out _)
+            || shape.Length != 1
+            || shape[0].Count != ExtendedDateTimeCodec.PayloadBytes)
+        {
+            return false;
+        }
+        ReadOnlySpan<byte> bytes = new(SafeArrays.ElementPointer(v.Pointer, shape[0].Lower), ExtendedDateTimeCodec.PayloadBytes);
+        return ExtendedDateTimeCodec.TryDecode(bytes, out dt2);
     }
 
     private static ExpressionFailure ToExpressionFailure(SqlFailure sf, int site) =>
@@ -9954,6 +10012,17 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             failure = At(key.LastFailure!);
                             return null;
                         }
+                        if (plan.KeyCoerceToText[k] && (key.ValueIsExtendedDateTime || key.Value.Vt is not (ushort)VarType.Null and not (ushort)VarType.Bstr))
+                        {
+                            if (!TryProjectValue(key.Value, 10, plan.Context, SqlPhase.Open, out NativeVariant asText, out failure, key.ValueIsExtendedDateTime))
+                            {
+                                ClearProbe(probe, k);
+                                failure ??= SqlFailure.Open(SqlPhase.Open, "NotModelled.MixedOrderTypes", "GROUP BY text coercion failed");
+                                return null;
+                            }
+                            probe[k] = asText;
+                            continue;
+                        }
                         if (plan.KeyMemoPrefix[k] && key.Value.Vt == (ushort)VarType.Bstr && Bstrs.Chars(key.Value.Pointer).Length > 255)
                         {
                             bool isCalculatedMemo = key.BareField?.Column is { } memoCol && memoCol.CalculatedResultType == NativeTypes.Memo;
@@ -10216,6 +10285,17 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             ClearProbe(probe, k);
                             failure = At(key.LastFailure!);
                             return null;
+                        }
+                        if (plan.KeyCoerceToText[k] && (key.ValueIsExtendedDateTime || key.Value.Vt is not (ushort)VarType.Null and not (ushort)VarType.Bstr))
+                        {
+                            if (!TryProjectValue(key.Value, 10, plan.Context, SqlPhase.Open, out NativeVariant asText, out failure, key.ValueIsExtendedDateTime))
+                            {
+                                ClearProbe(probe, k);
+                                failure ??= SqlFailure.Open(SqlPhase.Open, "NotModelled.MixedOrderTypes", "GROUP BY text coercion failed");
+                                return null;
+                            }
+                            probe[k] = asText;
+                            continue;
                         }
                         if (plan.KeyMemoPrefix[k] && key.Value.Vt == (ushort)VarType.Bstr && Bstrs.Chars(key.Value.Pointer).Length > 255)
                         {
@@ -10685,6 +10765,17 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             ClearProbe(probe, k);
                             failure = At(key.LastFailure!);
                             return null;
+                        }
+                        if (plan.KeyCoerceToText[k] && (key.ValueIsExtendedDateTime || key.Value.Vt is not (ushort)VarType.Null and not (ushort)VarType.Bstr))
+                        {
+                            if (!TryProjectValue(key.Value, 10, plan.Context, SqlPhase.Open, out NativeVariant asText, out failure, key.ValueIsExtendedDateTime))
+                            {
+                                ClearProbe(probe, k);
+                                failure ??= SqlFailure.Open(SqlPhase.Open, "NotModelled.MixedOrderTypes", "GROUP BY text coercion failed");
+                                return null;
+                            }
+                            probe[k] = asText;
+                            continue;
                         }
                         if (plan.KeyMemoPrefix[k] && plan.KeyReferenced[k] && key.Value.Vt == (ushort)VarType.Bstr && Bstrs.Chars(key.Value.Pointer).Length > 255)
                         {

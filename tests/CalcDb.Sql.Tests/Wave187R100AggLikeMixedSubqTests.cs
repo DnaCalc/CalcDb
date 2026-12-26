@@ -66,14 +66,24 @@ public sealed class Wave187R100AggLikeMixedSubqTests
             "r-q100-ready-gate.expr-agg-types-and-indexed-like-accdb.c4f1f292cf.a1.json");
         using var db1 = new WritableSqlFixture(ReadKeptSnapshot(p1Path, "q100-p1-agg-like.accdb"));
 
-        // Unrecorded BigInt / GUID / Binary / Text aggregate neighbours stay refused by name:
-        AssertPrepareNotModelled(db1, "SELECT StDevP(B) AS x FROM A", "NotModelled.AggregateArgumentType");
-        AssertPrepareNotModelled(db1, "SELECT VarP(B) AS x FROM A", "NotModelled.AggregateArgumentType");
-        AssertPrepareNotModelled(db1, "SELECT StDevP(G) AS x FROM A", "NotModelled.AggregateArgumentType");
-        AssertPrepareNotModelled(db1, "SELECT VarP(G) AS x FROM A", "NotModelled.AggregateArgumentType");
-        // evidence/r-q104-ready-gate/dao-recordcount-fetchfailure-and-fieldtype-edges-accdb-mdb (db321fee93.a1 calls 426-435, 591-592):
-        // COUNT(Bin) is now admitted on ACCDB and Jet 4 MDB; StDevP(Bin) / VarP(Bin) stay refused by name.
-        AssertPrepareNotModelled(db1, "SELECT StDevP(Bin) AS x FROM A", "NotModelled.AggregateArgumentType");
+        // evidence/r-q108-ready-gate/sql-aggregates-mixed-order-and-subquery-types-accdb-mdb (3ea204a5af.a1):
+        // StDevP/VarP(BigInt) return Double (Type 7); StDevP/VarP(GUID) fail ACE 3600; StDevP/VarP(Binary) fail ACE 3464.
+        using (BoundSelect? sdpB = BoundSelect.Prepare("SELECT StDevP(B) AS x FROM A", db1, out SqlFailure? sdpBFail))
+        {
+            Assert.Null(sdpBFail);
+            Assert.Equal(7, sdpB!.Columns[0].FieldType);
+        }
+        using (BoundSelect? vpB = BoundSelect.Prepare("SELECT VarP(B) AS x FROM A", db1, out SqlFailure? vpBFail))
+        {
+            Assert.Null(vpBFail);
+            Assert.Equal(7, vpB!.Columns[0].FieldType);
+        }
+        Assert.Null(BoundSelect.Prepare("SELECT StDevP(G) AS x FROM A", db1, out SqlFailure? sdpGFail));
+        Assert.Equal(3600, sdpGFail?.Number);
+        Assert.Null(BoundSelect.Prepare("SELECT VarP(G) AS x FROM A", db1, out SqlFailure? vpGFail));
+        Assert.Equal(3600, vpGFail?.Number);
+        Assert.Null(BoundSelect.Prepare("SELECT StDevP(Bin) AS x FROM A", db1, out SqlFailure? sdpBinFail));
+        Assert.Equal(3464, sdpBinFail?.Number);
 
         // Sum(Text) / Avg(Text) over numeric-only Text stays refused at open as NotModelled.AggregateArgumentType
         // (only non-numeric -> ACE 3464 is recorded in c4f1f292cf.a1 calls 98-99).
