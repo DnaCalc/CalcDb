@@ -1145,7 +1145,6 @@ public static class DdlBinder
                 return Fail(BindOpen("NotModelled.DdlCreateTableCheck", "multiple CHECK constraints in one CREATE TABLE are not recorded (evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-* records one)"), out failure);
             }
             (string? rawChkName, string chkExpr) = checkConstraints[0];
-            bool chkGenerated = rawChkName is null;
             string chkName = rawChkName ?? SchemaWriter.GenerateUnnamedCheckConstraintName();
             if (!TryBindCreateTableCheckColumn(chkExpr, columns, colNames, sortOrder, out string? chkColName, out string? chkCol2Name, out SqlFailure? chkFail))
             {
@@ -1174,7 +1173,7 @@ public static class DdlBinder
                         return Fail(BindOpen("NotModelled.DdlFieldNamePair", chkFkClashUndecided!), out failure);
                 }
             }
-            checkConstraint = new NewCheckConstraint(chkName, chkColName!, chkExpr.Trim(), chkCol2Name, chkGenerated);
+            checkConstraint = new NewCheckConstraint(chkName, chkColName!, chkExpr.Trim(), chkCol2Name);
         }
 
         failure = null;

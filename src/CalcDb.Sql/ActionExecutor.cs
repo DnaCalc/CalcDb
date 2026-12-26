@@ -1503,6 +1503,7 @@ public static unsafe class ActionExecutor
                 && database.Workspace.Depth == 0
                 && editContext!.Semantics.HasCheckConstraints,
             AllowMdbCheckUpdate = errorSource == ActionErrorSource.Database
+                && failOnError
                 && candidates.Count == 1
                 && database.Workspace.Depth == 0
                 && editContext!.Semantics.HasCheckConstraints,

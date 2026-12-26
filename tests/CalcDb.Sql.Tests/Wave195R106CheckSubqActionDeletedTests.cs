@@ -480,6 +480,70 @@ public sealed unsafe class Wave195R106CheckSubqActionDeletedTests
             string.Join("\n", verdict.Findings.Select(f => $"  [{f.Code}] {f}")));
     }
 
+    [Fact]
+    public void Gate4_regression_guards_multi_check_drop_mdb_nofail_and_nested_derived_deleted_skip()
+    {
+        Dictionary<string, byte[]> snaps = ReadSnapshots("r-q106-ready-gate", "ddl-check-constraints-and-syntax-accdb-mdb");
+
+        // Finding 2: dropping 1 of 2 CHECKs after a prior non-allocating publication in a fresh session refuses without writing.
+        byte[] twoCheckAccdb;
+        using (var setup = new WritableSqlFixture(snaps["accdb-empty"]))
+        {
+            Assert.True(ActionExecutor.Execute("CREATE TABLE T (ID LONG CONSTRAINT PK_T PRIMARY KEY, V LONG, CONSTRAINT CK_A CHECK (V >= 0))", setup, source: ActionErrorSource.Ado).Succeeded);
+            Assert.True(ActionExecutor.Execute("ALTER TABLE T ADD CONSTRAINT CK_B CHECK (V <= 100)", setup, source: ActionErrorSource.Ado).Succeeded);
+            Assert.True(ActionExecutor.Execute("INSERT INTO T (ID, V) VALUES (1, 10)", setup).Succeeded);
+            CloseSession(setup);
+            twoCheckAccdb = setup.Image.Snapshot();
+        }
+        using (var fresh = new WritableSqlFixture(twoCheckAccdb))
+        {
+            // Non-allocating UPDATE advances Publications without setting NeedsCloseCommit.
+            Assert.True(ActionExecutor.Execute("UPDATE T SET V = 20 WHERE ID = 1", fresh).Succeeded);
+            Assert.False(fresh.Workspace.NeedsCloseCommit(fresh.Cache));
+            byte[] snap = fresh.Image.Snapshot();
+            ActionOutcome dropAfterNonAlloc = ActionExecutor.Execute("ALTER TABLE T DROP CONSTRAINT CK_B", fresh, source: ActionErrorSource.Ado);
+            Assert.False(dropAfterNonAlloc.Succeeded);
+            Assert.True(dropAfterNonAlloc.Failure?.IsNotModelled);
+            Assert.StartsWith("NotModelled.SchemaWriter", dropAfterNonAlloc.Failure!.NotModelled!, StringComparison.Ordinal);
+            Assert.Equal(snap, fresh.Image.Snapshot());
+        }
+
+        // Finding 3: Jet 4 MDB violating CHECK UPDATE without dbFailOnError (options: 0) refuses by name instead of swallowing 3317.
+        byte[] mdbCheck;
+        using (var setupMdb = new WritableSqlFixture(snaps["mdb-empty"]))
+        {
+            Assert.True(ActionExecutor.Execute("CREATE TABLE C1 (ID LONG CONSTRAINT PK_C1 PRIMARY KEY, Age LONG, CONSTRAINT CK_Age CHECK (Age >= 0 AND Age <= 150))", setupMdb, source: ActionErrorSource.Ado).Succeeded);
+            Assert.True(ActionExecutor.Execute("INSERT INTO C1 (ID, Age) VALUES (1, 25)", setupMdb, options: DbFailOnError).Succeeded);
+            CloseSession(setupMdb);
+            mdbCheck = setupMdb.Image.Snapshot();
+        }
+        using (var mdb = new WritableSqlFixture(mdbCheck))
+        {
+            byte[] snap = mdb.Image.Snapshot();
+            ActionOutcome noFail = ActionExecutor.Execute("UPDATE C1 SET Age = 200 WHERE ID = 1", mdb, options: 0);
+            Assert.False(noFail.Succeeded);
+            Assert.True(noFail.Failure?.IsNotModelled);
+            Assert.Equal("NotModelled.Edit.Rule", noFail.Failure!.NotModelled);
+            Assert.Equal(snap, mdb.Image.Snapshot());
+        }
+
+        // Finding 4: INSERT INTO ... SELECT ... FROM (SELECT ... FROM T) AS d skips committed peer-deleted rows cleanly.
+        using (var db = new WritableSqlFixture(snaps["accdb-empty"]))
+        using (var peer = new PeerSqlDatabase(db))
+        {
+            Assert.True(ActionExecutor.Execute("CREATE TABLE Src (ID LONG CONSTRAINT PK_S PRIMARY KEY, V LONG)", db).Succeeded);
+            Assert.True(ActionExecutor.Execute("CREATE TABLE Dst (ID LONG, V LONG)", db).Succeeded);
+            Assert.True(ActionExecutor.Execute("INSERT INTO Src (ID, V) VALUES (1, 10)", db).Succeeded);
+            Assert.True(ActionExecutor.Execute("INSERT INTO Src (ID, V) VALUES (2, 20)", db).Succeeded);
+            Assert.True(ActionExecutor.Execute("DELETE FROM Src WHERE ID = 1", peer, options: DbFailOnError).Succeeded);
+
+            ActionOutcome ins = ActionExecutor.Execute("INSERT INTO Dst (ID, V) SELECT d.ID, d.V FROM (SELECT ID, V FROM Src) AS d", db, options: DbFailOnError);
+            Assert.True(ins.Succeeded, ins.Failure?.ToString());
+            Assert.Equal(1, ins.RecordsAffected);
+            AssertRowsEqual([[2, 20]], ReadSelectWithNames(db, "SELECT ID, V FROM Dst ORDER BY ID").Rows);
+        }
+    }
+
     private static (string[] Columns, List<object?[]> Rows) ReadSelectWithNames(ISqlDatabase db, string sql)
     {
         using BoundSelect? plan = BoundSelect.Prepare(sql, db, out SqlFailure? bf);

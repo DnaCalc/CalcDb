@@ -124,8 +124,7 @@ public sealed record NewCheckConstraint(
     string Name,
     string ColumnName,
     string Expression,
-    string? SecondColumnName = null,
-    bool IsGeneratedName = false);
+    string? SecondColumnName = null);
 
 /// <summary>A typed CREATE TABLE request over the catalog mutation service (II-11 §28, F-114; II-06 catalog mutation).</summary>
 public sealed record CreateTableRequest(
@@ -10634,6 +10633,10 @@ public sealed partial class SchemaWriter
         }
 
         int publicationsBefore = workspace.Publications.Count;
+        if (remainingMaps.Length > 0 && !workspace.NeedsCloseCommit(_cache) && publicationsBefore > 0)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, "dropping one of multiple CHECK constraints after an earlier non-allocating publication is not recorded (evidence/r-q106-ready-gate/ddl-check-constraints-and-syntax-accdb-mdb records fresh-session and post-allocating sessions only)"), default, _pageCount);
+        }
         AcceptOutcome accepted = workspace.AcceptSchemaChange(
             _cache,
             ObjectSemantics,

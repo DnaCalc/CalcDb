@@ -373,9 +373,9 @@ public sealed class DdlAlterAndDefaultReplayTests
         ExpectRefused("ALTER TABLE T ALTER COLUMN V SET DEFAULT 5", "NotModelled.SchemaWriter", ActionErrorSource.Ado); // LvProp not SingleRow LVAL
         ExpectRefused("ALTER TABLE T ALTER COLUMN V DROP DEFAULT", "NotModelled.SchemaWriter", ActionErrorSource.Ado); // no existing DefaultValue
 
-        // Unrecorded DROP COLUMN / DROP CONSTRAINT shapes:
+        // Unrecorded DROP COLUMN / DROP CONSTRAINT shapes (DAO DROP CONSTRAINT on CHECK is now admitted per
+        // evidence/r-q106-ready-gate/ddl-check-constraints-and-syntax-accdb-mdb (09167f3967.a1 calls 137, 239)):
         ExpectRefused("ALTER TABLE T DROP COLUMN V, COLUMN S", "NotModelled.DdlAlterTable");
-        ExpectRefused("ALTER TABLE TEmpty DROP CONSTRAINT CK_1", "NotModelled.DdlAlterTable", ActionErrorSource.Database); // DAO DROP CHECK not recorded
         ExpectRefused("ALTER TABLE T DROP CONSTRAINT PK_T", "NotModelled.DdlAlterTable", ActionErrorSource.Ado); // ADO DROP PK not recorded
 
         // Unrecorded DEFAULT expressions, order & types:
