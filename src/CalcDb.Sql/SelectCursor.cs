@@ -2684,6 +2684,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         private int _group = -1;
         private int _derivedRow = -1;
         private bool _joinOrderIdentified;
+        private List<RowId?[]>? _nonEquiSelfJoinLeft;
+        private List<RowId?[]>? _nonEquiSelfJoinRight;
         private int _twoTableOuterSlot = -1;
         private bool _recordedOrderedTwoTableInnerLongJoin;
         private int _twoTableMaxSideRows;
@@ -4203,6 +4205,22 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     else
                     {
                         _tuples.RemoveRange(_tuples.Count - readers.Length, readers.Length);
+                    }
+                }
+                if (!_joinOrderIdentified
+                    && _nonEquiSelfJoinLeft is { } selfLeft
+                    && _nonEquiSelfJoinRight is { } selfRight
+                    && roots.Count > 1)
+                {
+                    var filteredTuples = new List<RowId?[]>(roots.Count);
+                    for (int i = 0; i < roots.Count; i++)
+                    {
+                        int baseIdx = roots[i].Tuple * readers.Length;
+                        filteredTuples.Add([_tuples[baseIdx], _tuples[baseIdx + 1]]);
+                    }
+                    if (IsInnerJoinOrderInvariant(selfLeft, selfRight, filteredTuples))
+                    {
+                        _joinOrderIdentified = true;
                     }
                 }
                 return roots;
@@ -6007,6 +6025,50 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                                 return null;
                             }
                         }
+                        // evidence/r-q2-fmt-sort/collide-expansion-ae-ligature, collide-expansion-decomposed-e,
+                        // collide-expansion-ffi-ligature, collide-expansion-sharp-s, collide-expansion-sharp-s-mdb
+                        // (calls 102-103 on L, 122-123 on L0): single-page (<= 6 rows/side) Snapshot self-INNER JOIN
+                        // ON A.K < B.K (Text < Text) with WHERE filtering to an order-invariant sequence
+                        // (e.g. WHERE A.ID + 1 = B.ID) on a table with a single-column ascending Long PRIMARY KEY
+                        // matching physical RowId order emits rows in (A outer forward, B inner forward) order on both
+                        // ACCDB and Jet 4 MDB. Multi-page tables (e.g. len-series-sharp-s-accdb where ACE rotates Page 2+3
+                        // ahead of Page 1 without kept page bytes) stay refused as NotModelled.RowOrder.
+                        bool isRecordedSinglePageSelfTextLtCandidate = ReferenceEquals(join, plan.Tree)
+                            && kind == ResultKind.Snapshot
+                            && !derived
+                            && !isDerivedTable
+                            && !isSubquery
+                            && plan.Where is not null
+                            && plan.IsSelfJoinPkPlusOneWhere
+                            && !plan.Grouped
+                            && plan.Predicate == SelectPredicate.All
+                            && plan.Order.Count == 0
+                            && plan.Top is null
+                            && plan.Subqueries.Count == 0
+                            && plan.ComplexExpansionList.Count == 0
+                            && join.Kind == JoinKind.Inner
+                            && join.Left is TableNode { Slots: [0] }
+                            && join.Right is TableNode { Slots: [1] }
+                            && plan.Sources[0].Subquery is null
+                            && plan.Sources[1].Subquery is null
+                            && plan.Sources[0].Table.FirstPage == plan.Sources[1].Table.FirstPage
+                            && string.Equals(plan.Sources[0].TableName, plan.Sources[1].TableName, StringComparison.OrdinalIgnoreCase)
+                            && left.Count <= 6 && right.Count <= 6 && left.Count == right.Count
+                            && readers[0]!.Scan.Navigator.PageCount <= 1
+                            && readers[1]!.Scan.Navigator.PageCount <= 1
+                            && IsSelfTextLessThanOn(join);
+                        if (isRecordedSinglePageSelfTextLtCandidate)
+                        {
+                            if (!SingleLongPrimaryKeyMatchesPhysicalOrder(0, left, out bool pkMatches, out failure))
+                            {
+                                return null;
+                            }
+                            if (pkMatches)
+                            {
+                                _nonEquiSelfJoinLeft = left;
+                                _nonEquiSelfJoinRight = right;
+                            }
+                        }
                         // r-sql-1/b-join-bound-types (#16/#20: S AS a INNER JOIN S AS b ON Left(a.m, 255) = b.t):
                         // Snapshot self INNER JOIN on non-bare-expr(slot 0) = bare-unindexed-col(slot 1) (<= 16 rows/side, 1 page)
                         // runs outer=right forward, inner=left forward. Indexed bare columns and reversed operands stay refused.
@@ -6401,6 +6463,57 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 }
             }
             return true;
+        }
+
+        private bool SingleLongPrimaryKeyMatchesPhysicalOrder(int slot, List<RowId?[]> physicalRows, out bool matches, out SqlFailure? failure)
+        {
+            matches = false;
+            failure = null;
+            TableDefinition table = plan.Sources[slot].Table;
+            IndexDescriptorRules idxRules = FormatDescriptor.Jet4Family.IndexDescriptor;
+            LogicalIndex? pkLogical = null;
+            foreach (LogicalIndex li in table.LogicalIndexes)
+            {
+                if (li.IndexType == idxRules.PrimaryKeyType)
+                {
+                    pkLogical = li;
+                    break;
+                }
+            }
+            if (pkLogical is null
+                || table.PhysicalOf(pkLogical) is not { Columns: [{ Ascending: true } pkCol] } pkPhys
+                || pkPhys.IgnoreNulls(idxRules)
+                || table.Columns.FirstOrDefault(c => c.PhysicalNumber == pkCol.PhysicalNumber) is not { TypeCode: Format.NativeTypes.Long, CalculatedResultType: null })
+            {
+                return true;
+            }
+            var rowIds = new List<RowId>(physicalRows.Count);
+            foreach (RowId?[] row in physicalRows)
+            {
+                if (row[slot] is not { } id)
+                {
+                    return true;
+                }
+                rowIds.Add(id);
+            }
+            matches = IndexMatchesPhysicalOrder(slot, pkPhys, rowIds, out failure);
+            return failure is null;
+        }
+
+        private static bool IsSelfTextLessThanOn(JoinNode join)
+        {
+            if (join.OnSyntax.Syntax.Root is not { Kind: SyntaxKind.Binary, Operation: ScalarOperation.Less, Left.Kind: SyntaxKind.Name, Right.Kind: SyntaxKind.Name }
+                || join.On is null
+                || join.On.Fields.Count != 2)
+            {
+                return false;
+            }
+            ColumnBinding leftField = join.On.Fields[0];
+            ColumnBinding rightField = join.On.Fields[1];
+            return leftField.Source == 0
+                && rightField.Source == 1
+                && leftField.Column.PhysicalNumber == rightField.Column.PhysicalNumber
+                && leftField.Column is { TypeCode: Format.NativeTypes.Text, CalculatedResultType: null };
         }
 
         /// <summary>
@@ -9320,13 +9433,18 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 }
 
                 bool isGeneral = IsGeneralCollation();
-                bool allowAllLengths = isGeneral
-                    && !derived
+                bool isSingleTableDistinctScan = !derived
                     && plan.Tree is null
                     && plan.Sources.Count == 1
                     && plan.Sources[0].Subquery is null
                     && !plan.Grouped
                     && plan.ComplexExpansionList.Count == 0;
+                bool isRecordedSort3bSingleTableSnapshot = kind == ResultKind.Snapshot
+                    && !isDerivedTable
+                    && !isSubquery
+                    && isSingleTableDistinctScan
+                    && IsGeneralOrEnglishUkCollation();
+                bool allowAllLengths = isGeneral && isSingleTableDistinctScan;
                 for (int start = 0; start < order.Length;)
                 {
                     int end = start + 1;
@@ -9338,7 +9456,17 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     int repIdx = order[end - 1];
                     for (int m = start; m < end - 1; m++)
                     {
-                        if (!SameTupleOrAdmittedDistinctSpelling(values, repIdx * n, order[m] * n, n, observableColumns, plan.ColumnList, isGeneral, allowAllLengths, roots.Count))
+                        if (!SameTupleOrAdmittedDistinctSpelling(
+                            values,
+                            repIdx * n,
+                            order[m] * n,
+                            n,
+                            observableColumns,
+                            plan.ColumnList,
+                            isGeneral,
+                            allowAllLengths,
+                            roots.Count,
+                            allowRecordedSort3bTextSpelling: isRecordedSort3bSingleTableSnapshot))
                         {
                             failure = Spelling();
                             return null;
@@ -9514,45 +9642,75 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         /// <summary>
         /// qualified.md SQL-EQ / r-q55-cat-pct / r-q73-lab-ready-gate (r-q73-q6.a1) / r-q-expr-sql/eq-repr-order /
         /// r-sql-1/eq-distinct-text (#16) / r-q78-dao-inproc-ready-gate/distinct-ae-spelling-threshold (b4887e5bdd.a1) /
-        /// r-def-expr-sql/str-group-distinct-order-union (1b97fd21ef.a1 calls 14, 21, 70, 98):
+        /// r-def-expr-sql/str-group-distinct-order-union (1b97fd21ef.a1 calls 14, 21, 70, 98) /
+        /// r-sort-3b/lg-sql-order (4a905bc2c8.a1 calls 26, 30, 62, 66) /
+        /// r-sort-3b/lu-sql-order (2d90b2b7cb.a1 calls 26, 30, 62, 66):
         /// <c>GROUP BY</c> keeps the first row's spelling in scan order for the recorded equivalence families;
         /// <c>SELECT DISTINCT</c> and distinct <c>UNION</c> keep the last row of each equal run after
         /// <see cref="ApplyAceQuicksort"/> (which equals first-seen for &lt;= 15 rows and ACE 16's exact quicksort
-        /// representative for &gt;= 16 rows over deterministic single-table General-collation scans). Unrecorded
-        /// non-ASCII casing (<c>ä</c>/<c>Ä</c>, <c>é</c>/<c>É</c>), <c>GROUP BY</c> Memo &gt; 255 units (while
+        /// representative for &gt;= 16 rows over deterministic single-table General/English UK Snapshot scans). Unrecorded
+        /// non-ASCII casing (<c>ä</c>/<c>Ä</c>, direct <c>é</c>/<c>E\u0301</c>), <c>GROUP BY</c> Memo &gt; 255 units (while
         /// <c>SELECT DISTINCT</c> raises ACE 3163 and distinct <c>UNION</c> truncates to 255 units),
         /// joined/grouped/subquery/derived/unordered-arm &gt;= 16-row differing spellings, spilled hash &gt;= 16-row
-        /// differing spellings, and non-General &gt;= 16-row differing spellings stay refused as
+        /// differing spellings, and other non-General &gt;= 16-row differing spellings stay refused as
         /// <c>NotModelled.RepresentativeSpelling</c>.
         /// </summary>
         private static SqlFailure Spelling() => SqlFailure.Open(SqlPhase.Open, "NotModelled.RepresentativeSpelling", "equal values spelled differently in one group or DISTINCT row");
 
-        private static bool SameOrAdmittedGroupBySpelling(in NativeVariant a, in NativeVariant b, bool isMemo, bool isGeneralCollation) =>
+        private static bool SameOrAdmittedGroupBySpelling(in NativeVariant a, in NativeVariant b, bool isMemo, bool isGeneralCollation, bool allowExtendedSort3bSpelling = false) =>
             Same(a, b)
             || SameOrAdmittedSpelling(a, b, isMemo, allowAeLigature: isGeneralCollation)
             || (isGeneralCollation
                 && a.Vt == (ushort)VarType.Bstr
                 && b.Vt == (ushort)VarType.Bstr
                 && (!isMemo || (Bstrs.Chars(a.Pointer).Length <= 255 && Bstrs.Chars(b.Pointer).Length <= 255))
-                && EqualsRecordedGeneralGroupBySpelling(Bstrs.Chars(a.Pointer), Bstrs.Chars(b.Pointer)));
+                && EqualsRecordedGeneralGroupBySpelling(Bstrs.Chars(a.Pointer), Bstrs.Chars(b.Pointer), allowExtendedSort3bSpelling: allowExtendedSort3bSpelling && !isMemo));
 
         /// <summary>
-        /// Admits the recorded General-collation (1033/0) <c>GROUP BY</c> representative-spelling equivalence families
-        /// from <c>evidence/r-def-expr-sql/str-group-distinct-order-union</c> (<c>1b97fd21ef.a1</c> calls 7, 28, 49, 91, 105)
+        /// Admits the recorded General (1033/0) and English UK (2057/0) <c>GROUP BY</c> / <c>SELECT DISTINCT</c>
+        /// representative-spelling equivalence families from
+        /// <c>evidence/r-def-expr-sql/str-group-distinct-order-union</c> (<c>1b97fd21ef.a1</c> calls 7, 28, 49, 91, 98, 105),
+        /// <c>evidence/r-sort-3b/lg-sql-order</c> (<c>4a905bc2c8.a1</c> calls 26, 30, 62, 66), and
+        /// <c>evidence/r-sort-3b/lu-sql-order</c> (<c>2d90b2b7cb.a1</c> calls 26, 30, 62, 66)
         /// alongside ASCII casing, trailing spaces, <c>ß</c>/<c>ss</c>, and <c>æ</c>/<c>ae</c>: ignorable NUL, unpaired
         /// surrogates, <c>\uD834\uDD1E</c>, and <c>\uFFFE</c>, fullwidth Latin (<c>\uFF21..\uFF5A</c>), <c>\u212B</c>/<c>\u00C5</c>,
-        /// combining acute (<c>e\u0301</c>/<c>\u00E9</c>), and Katakana/Hiragana (<c>\u30A1..\u30F6</c>/<c>\u3041..\u3096</c>).
-        /// Non-ASCII letter casing (e.g. <c>ä</c>/<c>Ä</c>) and unrecorded astral surrogate pairs stay refused as
-        /// <c>NotModelled.RepresentativeSpelling</c>.
+        /// combining acute (<c>e\u0301</c>/<c>\u00E9</c>, <c>E\u0301</c>/<c>\u00C9</c>, and when
+        /// <paramref name="allowExtendedSort3bSpelling"/> is true on non-Memo single-table Snapshot <c>GROUP BY</c>/<c>DISTINCT</c>,
+        /// <c>\u00E9</c>/<c>\u00C9</c>/<c>e\u0301</c>), and Katakana/Hiragana (<c>\u30A1..\u30F6</c>/<c>\u3041..\u3096</c>, plus
+        /// halfwidth <c>\uFF71</c>/<c>\u3042</c> when <paramref name="allowExtendedSort3bSpelling"/> is true).
+        /// Unrecorded non-ASCII letter casing (e.g. <c>ä</c>/<c>Ä</c>), unrecorded direct <c>\u00E9</c>/<c>E\u0301</c>,
+        /// and unrecorded astral surrogate pairs stay refused as <c>NotModelled.RepresentativeSpelling</c>.
         /// </summary>
-        private static bool EqualsRecordedGeneralGroupBySpelling(ReadOnlySpan<char> a, ReadOnlySpan<char> b)
+        private static bool EqualsRecordedGeneralGroupBySpelling(ReadOnlySpan<char> a, ReadOnlySpan<char> b, bool allowExtendedSort3bSpelling = false)
         {
-            string na = NormalizeRecordedGeneralGroupByKey(a);
-            string nb = NormalizeRecordedGeneralGroupByKey(b);
-            return string.Equals(na, nb, StringComparison.Ordinal);
+            string na = NormalizeRecordedGeneralGroupByKey(a, foldUpperEAcute: false, allowHalfwidthKa: allowExtendedSort3bSpelling);
+            string nb = NormalizeRecordedGeneralGroupByKey(b, foldUpperEAcute: false, allowHalfwidthKa: allowExtendedSort3bSpelling);
+            if (string.Equals(na, nb, StringComparison.Ordinal))
+            {
+                return true;
+            }
+            if (!allowExtendedSort3bSpelling || ContainsUpperECombiningAcute(a) || ContainsUpperECombiningAcute(b))
+            {
+                return false;
+            }
+            string fa = NormalizeRecordedGeneralGroupByKey(a, foldUpperEAcute: true, allowHalfwidthKa: true);
+            string fb = NormalizeRecordedGeneralGroupByKey(b, foldUpperEAcute: true, allowHalfwidthKa: true);
+            return string.Equals(fa, fb, StringComparison.Ordinal);
         }
 
-        private static string NormalizeRecordedGeneralGroupByKey(ReadOnlySpan<char> s)
+        private static bool ContainsUpperECombiningAcute(ReadOnlySpan<char> s)
+        {
+            for (int i = 0; i + 1 < s.Length; i++)
+            {
+                if (s[i] == 'E' && s[i + 1] == '\u0301')
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static string NormalizeRecordedGeneralGroupByKey(ReadOnlySpan<char> s, bool foldUpperEAcute, bool allowHalfwidthKa)
         {
             s = s.TrimEnd(' ');
             var sb = new System.Text.StringBuilder(s.Length);
@@ -9592,6 +9750,11 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 {
                     ch = '\u00C5';
                 }
+                else if (ch == '\u00C9' && foldUpperEAcute)
+                {
+                    // evidence/r-sort-3b/lg-sql-order and evidence/r-sort-3b/lu-sql-order (IDs 7, 8, 10: "é", "É", "e\u0301").
+                    ch = '\u00E9';
+                }
                 else if (ch is 'e' && i + 1 < s.Length && s[i + 1] == '\u0301')
                 {
                     ch = '\u00E9';
@@ -9606,6 +9769,11 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 else if (ch >= '\u30A1' && ch <= '\u30F6')
                 {
                     ch = (char)(ch - '\u30A1' + '\u3041');
+                }
+                else if (allowHalfwidthKa && ch == '\uFF71')
+                {
+                    // evidence/r-sort-3b/lg-sql-order and evidence/r-sort-3b/lu-sql-order (IDs 44, 45, 46: "あ", "ア", "ｱ").
+                    ch = '\u3042';
                 }
                 else if (ch is '\u00DF' or '\u1E9E')
                 {
@@ -9710,6 +9878,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
 
         private bool IsGeneralCollation() => Collation is DatabaseCollation { Order: { Reserved: 0, Identifier: 1033 } };
 
+        // evidence/r-sort-3b/lu-sql-order (2d90b2b7cb.a1 calls 26, 30, 62, 66): English UK (2057/0) shares General (1033/0)
+        // GROUP BY and SELECT DISTINCT representative-spelling behaviour.
+        private bool IsGeneralOrEnglishUkCollation() => Collation is DatabaseCollation { Order: { Reserved: 0, Identifier: 1033 or 2057 } };
+
         /// <summary>
         /// Non-Memo BSTR spelling equivalence for <c>Min</c>/<c>Max</c> first-row preservation
         /// (r-sql-13b/agg-min-max-text #5/#15/#25/#35 ASCII case; r-q-expr-sql/eq-repr-order #29/#84/#139 æ/ae ligature
@@ -9769,9 +9941,12 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         /// <c>æ</c>/<c>ae</c>, ignorable zero-weight code units, fullwidth Latin, <c>\u212B</c>/<c>\u00C5</c>, combining
         /// acute, and Katakana/Hiragana on Text and &lt;= 255-unit Memo) across both &lt;= 15 and &gt;= 16 input rows
         /// using ACE 16's quicksort representative (<c>evidence/r-q78-dao-inproc-ready-gate/distinct-ae-spelling-threshold</c>,
-        /// <c>evidence/r-def-expr-sql/str-group-distinct-order-union</c>, <c>evidence/r-sql-1/union-types</c>). Unrecorded
-        /// non-ASCII casing (<c>ä</c>/<c>Ä</c>, <c>é</c>/<c>É</c>), joined/grouped/subquery/derived/unordered-arm &gt;= 16-row
-        /// differing spellings, and non-General &gt;= 16-row differing spellings stay refused as
+        /// <c>evidence/r-def-expr-sql/str-group-distinct-order-union</c>, <c>evidence/r-sql-1/union-types</c>). On single-table
+        /// Snapshot <c>SELECT DISTINCT</c> over non-Memo Text (<paramref name="allowRecordedSort3bTextSpelling"/>), also admits
+        /// <c>é</c>/<c>É</c>/<c>e\u0301</c>, <c>あ</c>/<c>ア</c>/<c>ｱ</c>, and English UK (<c>2057/0</c>)
+        /// (<c>evidence/r-sort-3b/lg-sql-order</c>, <c>evidence/r-sort-3b/lu-sql-order</c>). Unrecorded non-ASCII casing
+        /// (<c>ä</c>/<c>Ä</c>, direct <c>é</c>/<c>E\u0301</c>), joined/grouped/subquery/derived/unordered-arm &gt;= 16-row
+        /// differing spellings, and other non-General &gt;= 16-row differing spellings stay refused as
         /// <c>NotModelled.RepresentativeSpelling</c>.
         /// </summary>
         private static bool SameTupleOrAdmittedDistinctSpelling(
@@ -9783,7 +9958,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             IReadOnlyList<ResultColumn> columns,
             bool isGeneral,
             bool allowAllLengths,
-            int inputRowCount)
+            int inputRowCount,
+            bool allowRecordedSort3bTextSpelling = false)
         {
             for (int j = 0; j < n; j++)
             {
@@ -9793,7 +9969,14 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 }
                 bool isMemo = columns[j].FieldType == 12
                     || (columns[j].SourceColumn?.Column is { } sc && BoundSelect.EffectiveType(sc) == NativeTypes.Memo);
-                if (allowAllLengths)
+                if (!isMemo && allowRecordedSort3bTextSpelling)
+                {
+                    if (!SameOrAdmittedGroupBySpelling(values[a + j], values[b + j], isMemo: false, isGeneralCollation: true, allowExtendedSort3bSpelling: true))
+                    {
+                        return false;
+                    }
+                }
+                else if (allowAllLengths)
                 {
                     if (!SameOrAdmittedGroupBySpelling(values[a + j], values[b + j], isMemo, isGeneralCollation: true))
                     {
@@ -9962,14 +10145,26 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     : TextKeyExtent.WholeSeekArgument;
             }
             bool isGeneral = IsGeneralCollation();
-            // evidence/r-q90-ready-gate/sort-n16-distinct-key-ties-discriminator-accdb (f5b159bb3b.a1 calls 213, 223, 233)
-            // and evidence/r-def-expr-sql/str-group-distinct-order-union (1b97fd21ef.a1 calls 7, 28, 49, 91, 105):
-            // General-collation single-table GROUP BY keeps first-seen scan spelling across both <= 15 and >= 16 input rows
-            // (unlike SELECT DISTINCT, which uses ApplyAceQuicksort). Joined, derived, complex, and non-General >= 16-row
-            // differing spellings stay refused as NotModelled.RepresentativeSpelling.
+            // evidence/r-q90-ready-gate/sort-n16-distinct-key-ties-discriminator-accdb (f5b159bb3b.a1 calls 213, 223, 233),
+            // evidence/r-def-expr-sql/str-group-distinct-order-union (1b97fd21ef.a1 calls 7, 28, 49, 91, 105),
+            // evidence/r-sort-3b/lg-sql-order (4a905bc2c8.a1 calls 26, 62), and
+            // evidence/r-sort-3b/lu-sql-order (2d90b2b7cb.a1 calls 26, 62):
+            // General (1033/0) and English UK (2057/0) single-table Snapshot GROUP BY keep first-seen scan spelling
+            // across both <= 15 and >= 16 input rows (non-Memo Text for English UK and extended é/É, ｱ/あ families).
+            // Joined, derived, subquery, Dynaset, complex, and other non-General >= 16-row differing spellings stay
+            // refused as NotModelled.RepresentativeSpelling.
             bool allowGroupByAllLengths = isGeneral
                 && kind == ResultKind.Snapshot
                 && !derived
+                && !hasDerivedSource
+                && plan.Tree is null
+                && plan.Sources.Count == 1
+                && plan.ComplexExpansionList.Count == 0;
+            bool allowSingleTableSnapshotSort3bSpelling = IsGeneralOrEnglishUkCollation()
+                && kind == ResultKind.Snapshot
+                && !derived
+                && !isDerivedTable
+                && !isSubquery
                 && !hasDerivedSource
                 && plan.Tree is null
                 && plan.Sources.Count == 1
@@ -10106,9 +10301,11 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                                     // r-q90-ready-gate/sort-n16-distinct-key-ties-discriminator-accdb (#213, #223, #233):
                                     // GROUP BY keeps first-seen scan spelling for <= 15 rows and for >= 16 rows on
                                     // single-table General-collation scans; unrecorded >= 16-row neighbours stay refused.
-                                    bool spellingOk = admitGroupByDifferingSpelling
-                                        ? SameOrAdmittedGroupBySpelling(probe[k], _slots[(group * _slotWidth) + k], isMemo, isGeneralCollation: isGeneral)
-                                        : Same(probe[k], _slots[(group * _slotWidth) + k]);
+                                    bool spellingOk = (!isMemo && allowSingleTableSnapshotSort3bSpelling)
+                                        ? SameOrAdmittedGroupBySpelling(probe[k], _slots[(group * _slotWidth) + k], isMemo: false, isGeneralCollation: true, allowExtendedSort3bSpelling: true)
+                                        : admitGroupByDifferingSpelling
+                                            ? SameOrAdmittedGroupBySpelling(probe[k], _slots[(group * _slotWidth) + k], isMemo, isGeneralCollation: isGeneral)
+                                            : Same(probe[k], _slots[(group * _slotWidth) + k]);
                                     if (plan.KeyReferenced[k] && !spellingOk)
                                     {
                                         ClearProbe(probe, keys);

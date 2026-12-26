@@ -1961,12 +1961,14 @@ public sealed class DdlTests
             Assert.True(ActionExecutor.Execute("CREATE INDEX IX_M ON AllIx (M)", db).Succeeded);
             Assert.True(ActionExecutor.Execute("CREATE UNIQUE INDEX UQ_M ON AllIx (M)", db).Succeeded);
 
-            // Refusals: OLE -> 3409; Memo DESC, ADO Double, 2-col Double, ALTER TABLE ADD CONSTRAINT on Double -> NotModelled.DdlIndexKeyType;
+            // Refusals: OLE -> 3409; UNIQUE Memo DESC, ADO Double, 2-col Double, ALTER TABLE ADD CONSTRAINT on Double -> NotModelled.DdlIndexKeyType;
+            // non-unique ACCDB SQL Memo DESC succeeds (evidence/r-sort-3b/memo-index-ddl 0507afe592.a1 call 64 IX_MKD);
             // ALTER TABLE ADD COLUMN BIGINT succeeds on empty ACCDB DAO (r-q44/ext-bigint-alter-accdb-dao) and empty ACCDB ADO
             // (evidence/r-q77-lab-ready-gate/compactor-complex-self-fk-insert-select-and-group-expr 354891b4ce.a1 call 174);
             // ALTER TABLE ADD COLUMN DATETIME2 refuses on ADO; LARGEINT -> 3292.
             AssertAceError(db, "CREATE INDEX IX_O ON AllIx (O)", 3409);
-            AssertNotModelled(db, "CREATE INDEX IX_MD ON AllIx (M DESC)", "NotModelled.DdlIndexKeyType");
+            Assert.True(ActionExecutor.Execute("CREATE INDEX IX_MD ON AllIx (M DESC)", db).Succeeded);
+            AssertNotModelled(db, "CREATE UNIQUE INDEX UQ_MD ON AllIx (M DESC)", "NotModelled.DdlIndexKeyType");
             AssertNotModelled(db, "CREATE INDEX IX_AdoV ON AllIx (V)", "NotModelled.DdlIndexKeyType", ActionErrorSource.Ado);
             AssertNotModelled(db, "CREATE INDEX IX_2V ON AllIx (ID, V)", "NotModelled.DdlIndexKeyType");
             AssertNotModelled(db, "ALTER TABLE AllIx ADD CONSTRAINT UQ_AltV UNIQUE (V)", "NotModelled.DdlIndexKeyType");

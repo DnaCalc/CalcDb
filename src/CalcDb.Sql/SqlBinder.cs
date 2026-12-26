@@ -1524,6 +1524,10 @@ public sealed class BoundSelect : IDisposable
 
     internal void SetTwoWaySelfCrossSlot0PkRangeWhere() => IsTwoWaySelfCrossSlot0PkRangeWhere = true;
 
+    internal bool IsSelfJoinPkPlusOneWhere { get; private set; }
+
+    internal void SetSelfJoinPkPlusOneWhere() => IsSelfJoinPkPlusOneWhere = true;
+
     internal bool IsThreeWaySelfCrossWhere { get; private set; }
 
     internal void SetThreeWaySelfCrossWhere() => IsThreeWaySelfCrossWhere = true;
@@ -4125,6 +4129,14 @@ public sealed class BoundSelect : IDisposable
             {
                 if (!TryTwoTableEquality(join.OnSyntax.Syntax.Root!, out ColumnDescriptor? leftKey, out ColumnDescriptor? rightKey))
                 {
+                    if (join.Kind == JoinKind.Inner
+                        && syntax.Where is { Syntax.Root: { } selfWhere }
+                        && bound.SourceList[0].Table.FirstPage == bound.SourceList[1].Table.FirstPage
+                        && string.Equals(bound.SourceList[0].TableName, bound.SourceList[1].TableName, StringComparison.OrdinalIgnoreCase)
+                        && IsRecordedSelfJoinPkPlusOneWhere(selfWhere, bound.SourceList[0].Table))
+                    {
+                        bound.SetSelfJoinPkPlusOneWhere();
+                    }
                     return;
                 }
                 TwoTableJoinForm form = join.Kind switch
@@ -4179,6 +4191,53 @@ public sealed class BoundSelect : IDisposable
                 }
                 bound.SetTwoTable(new TwoTableJoin(TwoTableJoinForm.Cross, null, null, null, null, false, false, touchesIndexed, HasExtraWhere: syntax.Where is not null, IsCommaJoin: true));
             }
+        }
+
+        /// <summary>
+        /// Recognizes <c>WHERE A.&lt;pk&gt; + 1 = B.&lt;pk&gt;</c> over a self-joined table with a single ascending
+        /// non-IgnoreNulls Long PRIMARY KEY (<c>evidence/r-q2-fmt-sort/collide-expansion-ae-ligature</c>,
+        /// <c>collide-expansion-decomposed-e</c>, <c>collide-expansion-ffi-ligature</c>,
+        /// <c>collide-expansion-sharp-s</c>, <c>collide-expansion-sharp-s-mdb</c>).
+        /// </summary>
+        private bool IsRecordedSelfJoinPkPlusOneWhere(SyntaxNode root, TableDefinition table)
+        {
+            IndexDescriptorRules idxRules = FormatDescriptor.Jet4Family.IndexDescriptor;
+            LogicalIndex? pkLogical = null;
+            foreach (LogicalIndex li in table.LogicalIndexes)
+            {
+                if (li.IndexType == idxRules.PrimaryKeyType)
+                {
+                    pkLogical = li;
+                    break;
+                }
+            }
+            if (pkLogical is null
+                || table.PhysicalOf(pkLogical) is not { Columns: [{ Ascending: true } pkCol] } pkPhys
+                || pkPhys.IgnoreNulls(idxRules)
+                || table.Columns.FirstOrDefault(c => c.PhysicalNumber == pkCol.PhysicalNumber) is not { TypeCode: NativeTypes.Long, CalculatedResultType: null } pkDesc)
+            {
+                return false;
+            }
+            if (root is not
+                {
+                    Kind: SyntaxKind.Binary,
+                    Operation: ScalarOperation.Equal,
+                    Left:
+                    {
+                        Kind: SyntaxKind.Binary,
+                        Operation: ScalarOperation.Add,
+                        Left: { Kind: SyntaxKind.Name, Text: { } leftName },
+                        Right: { Kind: SyntaxKind.Literal, Literal: LiteralKind.Number, Text: "1" },
+                    },
+                    Right: { Kind: SyntaxKind.Name, Text: { } rightName },
+                })
+            {
+                return false;
+            }
+            return _scope.Resolve(leftName, out _) is { Source: 0 } lb
+                && _scope.Resolve(rightName, out _) is { Source: 1 } rb
+                && lb.Column.PhysicalNumber == pkDesc.PhysicalNumber
+                && rb.Column.PhysicalNumber == pkDesc.PhysicalNumber;
         }
 
         private bool IsRecordedMemoSelfJoinWhere(SyntaxNode root)
@@ -7123,17 +7182,50 @@ public sealed class BoundSelect : IDisposable
             };
         }
 
+        private static bool IsArithmeticBinary(SyntaxNode node) =>
+            node.Kind == SyntaxKind.Binary
+            && node.Operation is ScalarOperation.Add or ScalarOperation.Subtract or ScalarOperation.Multiply
+                or ScalarOperation.Divide or ScalarOperation.IntegerDivide or ScalarOperation.Modulo or ScalarOperation.Power;
+
         /// <summary>Static Field.Type of binary arithmetic operators (+, -, *, /, \, Mod, ^) for decided operand-type pairs.</summary>
         private StaticTypeResult StaticArithmetic(SyntaxNode root, GroupScope? group)
         {
-            StaticTypeResult left = OperandOf(root.Left!, group);
-            StaticTypeResult right = OperandOf(root.Right!, group);
+            if (root.Left is { } firstLeft
+                && IsArithmeticBinary(firstLeft)
+                && (group is null || (group.Aggregate(firstLeft) is null && group.KeyColumn(firstLeft) is null && group.KeyStaticType(firstLeft) is not { Kind: not OperandKind.Unknown })))
+            {
+                var chain = new List<SyntaxNode>();
+                SyntaxNode current = root;
+                while (current.Left is { } leftNode
+                    && IsArithmeticBinary(leftNode)
+                    && (group is null || (group.Aggregate(leftNode) is null && group.KeyColumn(leftNode) is null && group.KeyStaticType(leftNode) is not { Kind: not OperandKind.Unknown })))
+                {
+                    chain.Add(current);
+                    current = leftNode;
+                }
+                StaticTypeResult acc = StaticArithmeticStep(OperandOf(current.Left!, group), OperandOf(current.Right!, group), current.Operation);
+                for (int i = chain.Count - 1; i >= 0; i--)
+                {
+                    if (acc.Kind == OperandKind.Unknown)
+                    {
+                        return StaticTypeResult.Unknown;
+                    }
+                    SyntaxNode step = chain[i];
+                    acc = StaticArithmeticStep(acc, OperandOf(step.Right!, group), step.Operation);
+                }
+                return acc;
+            }
+            return StaticArithmeticStep(OperandOf(root.Left!, group), OperandOf(root.Right!, group), root.Operation);
+        }
+
+        private static StaticTypeResult StaticArithmeticStep(StaticTypeResult left, StaticTypeResult right, ScalarOperation operation)
+        {
             if (left.Kind == OperandKind.Unknown || right.Kind == OperandKind.Unknown)
             {
                 return StaticTypeResult.Unknown;
             }
             bool bothInner = left.InnerMatchesDao && right.InnerMatchesDao;
-            return root.Operation switch
+            return operation switch
             {
                 ScalarOperation.Power => StaticPower(left, right, bothInner),
                 ScalarOperation.Divide => StaticDivide(left, right, bothInner),

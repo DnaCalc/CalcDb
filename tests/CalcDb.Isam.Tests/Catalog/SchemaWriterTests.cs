@@ -1750,8 +1750,8 @@ public sealed partial class SchemaWriterTests
             session.Create(new("E", [Long("ID"), Long("K")], SchemaRoute.Sql), 1, 1);
             byte[] before = session.File.Snapshot();
 
-            // Descending Memo index is unrecorded (evidence/r-q44-ddl-alter-types/ixtype-memo-* records ascending Memo only).
-            SchemaOutcome memoColIndex = session.Writer().CreateIndex(session.Workspace, new("T", new("IX_M", ["M"], PrimaryKey: false, Descending: [true]), SchemaRoute.Sql), 2);
+            // UNIQUE descending Memo index is unrecorded (evidence/r-sort-3b/memo-index-ddl records non-unique single-column SQL Memo DESC only).
+            SchemaOutcome memoColIndex = session.Writer().CreateIndex(session.Workspace, new("T", new("UQ_MD", ["M"], PrimaryKey: false, Unique: true, Descending: [true]), SchemaRoute.Sql), 2);
             Assert.False(memoColIndex.Succeeded);
             Assert.False(memoColIndex.PublishedAny);
             Assert.Contains("descending", memoColIndex.Refused?.NotWritten, StringComparison.OrdinalIgnoreCase);
@@ -3455,12 +3455,12 @@ public sealed partial class SchemaWriterTests
         Assert.Null(session.Workspace.Rollback().Error);
         Assert.Equal(before, session.File.Snapshot());
 
-        // Unrecorded CREATE INDEX neighbours: Memo DESC, 2-col Double, ADO Double.
+        // Unrecorded CREATE INDEX neighbours: UNIQUE Memo DESC (non-unique SQL Memo DESC is admitted per evidence/r-sort-3b/memo-index-ddl), 2-col Double, ADO Double.
         session.Create(new("IxT", [Long("ID"), new("V", NewFieldType.Double), new("M", NewFieldType.Memo)], SchemaRoute.Sql, [new("PK", ["ID"], PrimaryKey: true)]), 1, 1);
         byte[] afterCreate = session.File.Snapshot();
         CreateIndexRequest[] badIndexes =
         [
-            new("IxT", new("IX_MD", ["M"], PrimaryKey: false, Descending: [true]), SchemaRoute.Sql),
+            new("IxT", new("UQ_MD", ["M"], PrimaryKey: false, Unique: true, Descending: [true]), SchemaRoute.Sql),
             new("IxT", new("IX_2", ["ID", "V"], PrimaryKey: false), SchemaRoute.Sql),
             new("IxT", new("IX_Ado", ["V"], PrimaryKey: false), SchemaRoute.Ado),
             new("IxT", new("IX_DN", ["V"], PrimaryKey: false, DisallowNull: true), SchemaRoute.Sql),

@@ -150,7 +150,7 @@ public sealed record CreateTableRequest(
 }
 
 /// <summary>A typed CREATE INDEX request on an existing table (II-11 §28).</summary>
-public sealed record CreateIndexRequest(string Table, NewIndex Index, SchemaRoute Route);
+public sealed record CreateIndexRequest(string Table, NewIndex Index, SchemaRoute Route, bool FromAlterTableConstraint = false);
 
 /// <summary>A typed DROP TABLE request (II-11 §28).</summary>
 public sealed record DropTableRequest(string Table, SchemaRoute Route);
@@ -1525,14 +1525,42 @@ public sealed partial class SchemaWriter
                 && pk.IsGeneratedName
                 && pk.Fields.Count == 1
                 && (pk.Descending is null || !pk.Descending[0]);
-            if (isRecordedStandaloneSqlUnique || isRecordedStandaloneNotNullSqlUnique)
+            // evidence/r-sort-3b/memo-index-ddl (0507afe592.a1 call 74 MI4; frozen r-sort-3b-memo-index-ddl.accdb p56):
+            // shared ACCDB SQL single-column Memo table with a named ascending UNIQUE constraint (no PK).
+            bool isRecordedStandaloneSqlMemoUnique = !isJet4Mdb
+                && !exclusiveSession
+                && request.Route == SchemaRoute.Sql
+                && !request.IsAdox
+                && !request.IsMakeTable
+                && request.ValidationRule is null
+                && request.ValidationText is null
+                && request.Fields.Count == 1
+                && request.Fields[0].Type == NewFieldType.Memo
+                && !request.Fields[0].AllowZeroLength
+                && request.Fields[0].DefaultValue is null
+                && request.Fields[0].ValidationRule is null
+                && request.Fields[0].ValidationText is null
+                && request.AllIndexes.Count == 1
+                && !request.HasForeignKeys
+                && request.CheckConstraint is null
+                && requiredFields.Count == 0
+                && !pk.PrimaryKey
+                && pk.Unique
+                && !pk.DisallowNull
+                && !pk.IgnoreNull
+                && !pk.IsGeneratedName
+                && pk.Fields.Count == 1
+                && (pk.Descending is null || !pk.Descending[0]);
+            if (isRecordedStandaloneSqlUnique || isRecordedStandaloneNotNullSqlUnique || isRecordedStandaloneSqlMemoUnique)
             {
                 // evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb (fe54e1aabd.a1 p2 UqAnon, p3 UqNamed):
                 // 1-column named/unnamed ascending nullable Long UNIQUE without PK;
                 // evidence/r-q87-ready-gate/ddl-multi-add-col-and-2col-unique-accdb (ce8b1c4425.a1 p2 Cc9):
                 // 2-column unnamed ascending nullable Long UNIQUE without PK (flags=0x81);
                 // evidence/r-q88-ready-gate/ddl-add-counter-notnull-uq-tilde-numeric-accdb-mdb (6b9988aeca.a1 p3 Cc11):
-                // 1-column unnamed ascending NOT NULL Long UNIQUE without PK on ACCDB and Jet 4 MDB.
+                // 1-column unnamed ascending NOT NULL Long UNIQUE without PK on ACCDB and Jet 4 MDB;
+                // evidence/r-sort-3b/memo-index-ddl (0507afe592.a1 call 74 MI4; frozen r-sort-3b-memo-index-ddl.accdb p56):
+                // 1-column named ascending Memo UNIQUE without PK on shared ACCDB SQL.
                 if (IndexRefusal(pk, fieldTypes, allowText: false, route: request.Route) is { } uqAloneRefused)
                 {
                     return uqAloneRefused;
@@ -1545,9 +1573,12 @@ public sealed partial class SchemaWriter
                     }
                     NewField uqAloneField = request.Fields[uqAloneIdx];
                     bool requiredMismatch = isRecordedStandaloneNotNullSqlUnique ? !uqAloneField.Required : uqAloneField.Required;
-                    if (uqAloneField.Expression is not null || uqAloneField.Type != NewFieldType.Long || requiredMismatch || uqAloneField.UnicodeCompression)
+                    bool expectedTypeMatch = isRecordedStandaloneSqlMemoUnique
+                        ? uqAloneField.Type == NewFieldType.Memo
+                        : uqAloneField.Type == NewFieldType.Long;
+                    if (uqAloneField.Expression is not null || !expectedTypeMatch || requiredMismatch || uqAloneField.UnicodeCompression)
                     {
-                        return new SchemaRefusal(null, $"standalone UNIQUE index {pk.Name} on {uqAloneField.Type} column '{uqAloneField.Name}' with Required={uqAloneField.Required} is not recorded (evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb, r-q87-ready-gate/ddl-multi-add-col-and-2col-unique-accdb, and r-q88-ready-gate/ddl-add-counter-notnull-uq-tilde-numeric-accdb-mdb)");
+                        return new SchemaRefusal(null, $"standalone UNIQUE index {pk.Name} on {uqAloneField.Type} column '{uqAloneField.Name}' with Required={uqAloneField.Required} is not recorded (evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb, r-q87-ready-gate/ddl-multi-add-col-and-2col-unique-accdb, r-q88-ready-gate/ddl-add-counter-notnull-uq-tilde-numeric-accdb-mdb, and evidence/r-sort-3b/memo-index-ddl)");
                     }
                 }
             }
@@ -1739,7 +1770,33 @@ public sealed partial class SchemaWriter
                         }
                     }
                 }
-                if (firstLvalIdx >= 0 && firstLvalIdx <= lastIndexedIdx)
+                // evidence/r-sort-3b/memo-index-ddl (0507afe592.a1 calls 72 MI3, 76 MI5; frozen r-sort-3b-memo-index-ddl.accdb p53, p59):
+                // shared ACCDB SQL single-column Memo table with a named ascending PRIMARY KEY.
+                bool isRecordedSingleMemoSqlPk = !isJet4Mdb
+                    && !exclusiveSession
+                    && request.Route == SchemaRoute.Sql
+                    && !request.IsAdox
+                    && !request.IsMakeTable
+                    && request.ValidationRule is null
+                    && request.ValidationText is null
+                    && request.Fields.Count == 1
+                    && request.Fields[0].Type == NewFieldType.Memo
+                    && !request.Fields[0].AllowZeroLength
+                    && request.Fields[0].DefaultValue is null
+                    && request.Fields[0].ValidationRule is null
+                    && request.Fields[0].ValidationText is null
+                    && request.AllIndexes.Count == 1
+                    && !request.HasForeignKeys
+                    && request.CheckConstraint is null
+                    && requiredFields.Count == 0
+                    && pk.PrimaryKey
+                    && !pk.Unique
+                    && !pk.DisallowNull
+                    && !pk.IgnoreNull
+                    && !pk.IsGeneratedName
+                    && pk.Fields.Count == 1
+                    && (pk.Descending is null || !pk.Descending[0]);
+                if (firstLvalIdx >= 0 && firstLvalIdx <= lastIndexedIdx && !isRecordedSingleMemoSqlPk)
                 {
                     return new SchemaRefusal(null, "CREATE TABLE with a Memo/Ole column declared before an indexed column is not recorded (evidence/r-q34-ddl-sweep/lval-pk-memo-accdb-dao and lval-pk-uq-alltypes-accdb-dao declare every LVAL column after every indexed column)");
                 }
@@ -3596,6 +3653,10 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, "CREATE TABLE with UNIQUE constraint without PRIMARY KEY inside BeginTrans is not recorded (evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb)"), default, _pageCount);
         }
+        if (IsSingleMemoIndexedTable(request) && workspace.Depth > 0)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, "CREATE TABLE with Memo PRIMARY KEY or UNIQUE constraint inside BeginTrans is not recorded (evidence/r-sort-3b/memo-index-ddl MI3/MI4/MI5 run at depth 0 only)"), default, _pageCount);
+        }
         if (request.CheckConstraint is not null && workspace.Depth > 0)
         {
             return new SchemaOutcome(new SchemaRefusal(null, "CREATE TABLE with CHECK constraint inside BeginTrans is not recorded (evidence/r-q34-ddl-sweep/alt-check-empty-accdb-ado, evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-accdb)"), default, _pageCount);
@@ -5279,6 +5340,11 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"CREATE INDEX via {request.Route} on extended key type is not recorded (evidence/r-q44, r-q47, r-q49, r-q51 record DAO/SQL only)"), default, _pageCount);
         }
+        if (!hasNonMemoExtendedKeyType && isExtendedKeyType && (isJet4Mdb || workspace.IsExclusiveSession(_cache))
+            && (request.FromAlterTableConstraint || index.Fields.Count != 1 || (index.Descending is not null && index.Descending.Any(d => d))))
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"CREATE INDEX / ALTER TABLE constraint '{index.Name}' on Memo with {(request.FromAlterTableConstraint ? "ALTER TABLE ADD CONSTRAINT" : index.Fields.Count != 1 ? $"{index.Fields.Count} columns" : "DESC")} on {(isJet4Mdb ? "Jet 4 MDB" : "exclusive session")} is not recorded (evidence/r-sort-3b/memo-index-ddl records shared ACCDB SQL only)"), default, _pageCount);
+        }
         if (isAccdbOnlyExtendedKeyType && isJet4Mdb)
         {
             return new SchemaOutcome(new SchemaRefusal(null, "CREATE INDEX on BigInt or DateTime2 on Jet 4 MDB is not valid (ACCDB-only types)"), default, _pageCount);
@@ -5583,6 +5649,16 @@ public sealed partial class SchemaWriter
                     _pageCount);
             }
             return new SchemaOutcome(null, new AcceptOutcome(false, null, MutationOpen.Publication, buildFailure), _pageCount);
+        }
+        if (request.FromAlterTableConstraint && !hasNonMemoExtendedKeyType && isExtendedKeyType)
+        {
+            // evidence/r-sort-3b/memo-index-ddl (0507afe592.a1 call 70 UQ_MK): only the 3022 duplicate-prefix refusal
+            // path is recorded for ALTER TABLE ADD CONSTRAINT UNIQUE (Memo); succeeding empty/non-colliding creation
+            // is not recorded and stays honestly refused.
+            return new SchemaOutcome(
+                new SchemaRefusal(null, $"succeeding ALTER TABLE ADD CONSTRAINT UNIQUE '{index.Name}' on Memo column without colliding 255-char prefixes is not recorded (evidence/r-sort-3b/memo-index-ddl call 70 records 3022 collision only)"),
+                default,
+                _pageCount);
         }
         if (index.IsGeneratedName && !index.PrimaryKey && index.Unique)
         {
@@ -15714,9 +15790,13 @@ public sealed partial class SchemaWriter
             adjustedCols[^1] = adjustedCols[^1] with { ColumnId = 0 };
             spec = spec with { Columns = adjustedCols };
         }
+        bool lvalMapsBeforeIndex = IsSingleMemoIndexedTable(request);
         for (int i = 0; i < initialIndexCount; i++)
         {
-            spec = WithIndex(spec, request.AllIndexes[i], new RowLocator(mapPage, (byte)(2 + i)), leaves[i]);
+            byte indexMapRow = lvalMapsBeforeIndex
+                ? (byte)(2 + (spec.LvalColumnMaps.Count * 2) + i)
+                : (byte)(2 + i);
+            spec = WithIndex(spec, request.AllIndexes[i], new RowLocator(mapPage, indexMapRow), leaves[i]);
         }
         int tdefLen = TableDefEncoder.EncodedLength(spec, _d);
         int tdefPageCount = TableDefEncoder.RequiredPageCount(tdefLen, _d);
@@ -15734,15 +15814,22 @@ public sealed partial class SchemaWriter
         byte[][] tdefPages = [.. Enumerable.Range(0, tdefPageCount).Select(_ => new byte[_d.PageSize])];
         TableDefEncoder.EncodePages(tdefPages, tdefPageNumbers, spec, _d);
         byte[] map = new byte[_d.PageSize];
-        // Map page rows: 0 = table owned, 1 = table free, then 1 map per inline index (r-q11 create-primary-key,
-        // r-q34-ddl-sweep/lval-pk-*), then 2 empty maps per LVAL column (r-q21 col-memo/ole, r-q34-ddl-sweep/lval-pk-*).
-        uint[][] mapRows =
-        [
-            [],
-            [],
-            .. leaves.Select(l => new[] { l }),
-            .. Enumerable.Repeat<uint[]>([], spec.LvalColumnMaps.Count * 2),
-        ];
+        // Map page rows: 0 = table owned, 1 = table free. For single-column Memo PK/UNIQUE tables
+        // (evidence/r-sort-3b/memo-index-ddl MI3 p53, MI4 p56, MI5 p59), LVAL (owned, free) occupy rows 2..3 and
+        // the index map occupies row 4; otherwise inline index maps precede LVAL pairs (r-q34-ddl-sweep/lval-pk-*).
+        uint[][] mapRows = lvalMapsBeforeIndex
+            ? [
+                [],
+                [],
+                .. Enumerable.Repeat<uint[]>([], spec.LvalColumnMaps.Count * 2),
+                .. leaves.Select(l => new[] { l }),
+            ]
+            : [
+                [],
+                [],
+                .. leaves.Select(l => new[] { l }),
+                .. Enumerable.Repeat<uint[]>([], spec.LvalColumnMaps.Count * 2),
+            ];
         if (!TryInitializeMapPage(map, mapRows, out string? mapInitFail))
         {
             return NotWritten($"{request.Name} map page initialization failed: {mapInitFail}");
@@ -21536,8 +21623,12 @@ public sealed partial class SchemaWriter
                         byte extFlags = f.Type == NewFieldType.Memo && f.UnicodeCompression ? (byte)0x01 : (byte)0x00;
                         columns.Add(new ColumnSpec(f.Name, typeCode, (ushort)i, variables, colId, typeInfo, VariableColumnFlags, extFlags, 0, 0));
                         variables++;
-                        // Inline constraint index maps take rows 2..2+I-1; LVAL (owned, free) pairs follow (evidence/r-q34-ddl-sweep/lval-pk-*).
-                        byte ownedRow = (byte)(2 + request.AllIndexes.Count + (lvalMaps.Count * 2));
+                        // Inline constraint index maps take rows 2..2+I-1; LVAL (owned, free) pairs follow (evidence/r-q34-ddl-sweep/lval-pk-*),
+                        // except for single-column Memo PK/UNIQUE tables (evidence/r-sort-3b/memo-index-ddl MI3 p53, MI4 p56, MI5 p59)
+                        // where ACE places the Memo column's LVAL (owned, free) maps at rows 2..3 before the index map at row 4.
+                        byte ownedRow = IsSingleMemoIndexedTable(request)
+                            ? (byte)(2 + (lvalMaps.Count * 2))
+                            : (byte)(2 + request.AllIndexes.Count + (lvalMaps.Count * 2));
                         byte freeRow = (byte)(ownedRow + 1);
                         lvalMaps.Add(new LvalColumnMapSpec((ushort)i, new RowLocator(mapPage, ownedRow), new RowLocator(mapPage, freeRow)));
                         break;
@@ -22411,6 +22502,21 @@ public sealed partial class SchemaWriter
                     continue;
                 }
             }
+            if (tc == NativeTypes.Memo
+                && !allowExtendedCreateIndexTypes
+                && route == SchemaRoute.Sql
+                && index.Fields.Count == 1
+                && !index.IsGeneratedName
+                && !index.DisallowNull
+                && !index.IgnoreNull
+                && allAsc
+                && (index.PrimaryKey != index.Unique)
+                && fields.Count == 1)
+            {
+                // evidence/r-sort-3b/memo-index-ddl (0507afe592.a1 calls 72 MI3, 74 MI4, 76 MI5; frozen r-sort-3b-memo-index-ddl.accdb p53, p56, p59):
+                // shared ACCDB SQL single-column Memo CREATE TABLE with named ascending PRIMARY KEY or UNIQUE constraint.
+                continue;
+            }
             if (allowExtendedCreateIndexTypes && tc is NativeTypes.Double or NativeTypes.DateTime or NativeTypes.Guid or NativeTypes.Memo
                 or NativeTypes.Numeric or NativeTypes.Binary or NativeTypes.BigInt or NativeTypes.ExtendedDateTime
                 or NativeTypes.Currency)
@@ -22445,17 +22551,22 @@ public sealed partial class SchemaWriter
                 bool allowedDoubleTextAsc = tc == NativeTypes.Double && index.Fields.Count == 2 && sqlNonUniqueAsc
                     && matchedFields[0].TypeCode == NativeTypes.Double
                     && matchedFields[1].TypeCode == NativeTypes.Text;
+                // evidence/r-sort-3b/memo-index-ddl (0507afe592.a1 calls 66 IX_TKMK, 68 IX_MKTK; frozen r-sort-3b-memo-index-ddl.accdb p50, p51):
+                // ACCDB SQL non-unique ascending 2-column (Text, Memo) and (Memo, Text) CREATE INDEX.
+                bool allowedMixedTextMemo = tc == NativeTypes.Memo && index.Fields.Count == 2 && sqlNonUniqueAsc
+                    && ((matchedFields[0].TypeCode == NativeTypes.Text && matchedFields[1].TypeCode == NativeTypes.Memo)
+                        || (matchedFields[0].TypeCode == NativeTypes.Memo && matchedFields[1].TypeCode == NativeTypes.Text));
                 if (!allowedMixedLongDouble && !allowedTextAscDateTimeDesc && !allowedLongAscDateTimeDesc
-                    && !allowedAlterLongDateTimeConstraint && !allowedDoubleTextAsc
+                    && !allowedAlterLongDateTimeConstraint && !allowedDoubleTextAsc && !allowedMixedTextMemo
                     && !(tc == NativeTypes.Double && allowed3ColTextLongDouble)
                     && (index.Fields.Count != 1 || index.PrimaryKey || index.DisallowNull || (index.IgnoreNull && !allowedDoubleIgnoreNull)))
                 {
-                    return new SchemaRefusal(null, $"index {index.Name} on field {fieldName} (0x{tc:X2}) with multi-column or PRIMARY/DISALLOW NULL/IGNORE NULL options is not recorded (r-q44/r-q47/r-q49/r-q51/r-q59/r-q61/r-q105 record supported options only)");
+                    return new SchemaRefusal(null, $"index {index.Name} on field {fieldName} (0x{tc:X2}) with multi-column or PRIMARY/DISALLOW NULL/IGNORE NULL options is not recorded (r-q44/r-q47/r-q49/r-q51/r-q59/r-q61/r-q105/r-sort-3b record supported options only)");
                 }
                 bool desc = index.Descending is not null && index.Descending[i];
-                if (tc == NativeTypes.Memo && desc)
+                if (tc == NativeTypes.Memo && desc && (route != SchemaRoute.Sql || index.Unique || index.PrimaryKey || index.DisallowNull || index.IgnoreNull || index.Fields.Count != 1))
                 {
-                    return new SchemaRefusal(null, $"descending index {index.Name} on Memo field {fieldName} is not recorded (evidence/r-q44-ddl-alter-types/ixtype-memo-* records ascending only)");
+                    return new SchemaRefusal(null, $"descending index {index.Name} on Memo field {fieldName} outside non-unique single-column ACCDB SQL CREATE INDEX is not recorded (evidence/r-sort-3b/memo-index-ddl records non-unique single-column DESC only)");
                 }
                 if (tc is NativeTypes.Numeric or NativeTypes.Binary or NativeTypes.BigInt && index.Unique)
                 {
@@ -22478,6 +22589,12 @@ public sealed partial class SchemaWriter
         }
         return null;
     }
+
+    private static bool IsSingleMemoIndexedTable(CreateTableRequest request) =>
+        request.Route == SchemaRoute.Sql
+        && request.Fields.Count == 1
+        && request.Fields[0].Type == NewFieldType.Memo
+        && request.AllIndexes.Count == 1;
 
     private bool TryMatchFieldName(string candidate, IReadOnlyList<string> available, out int matchedIndex, out string? undecided)
     {
