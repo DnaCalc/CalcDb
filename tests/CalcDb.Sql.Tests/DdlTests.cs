@@ -1341,9 +1341,11 @@ public sealed class DdlTests
         AssertAceError(db, "ALTER TABLE T ADD CONSTRAINT CK_N CHECK (id > 0)", 3289);
         AssertAceError(db, "CREATE TABLE Ck (n LONG CHECK (n > 0))", 3292, ActionErrorSource.Ado);
         AssertAceError(db, "CREATE TABLE TC (ID INTEGER, W INTEGER CHECK (W > 0))", 3292, ActionErrorSource.Ado);
+        // evidence/r-q106-ready-gate/ddl-check-constraints-and-syntax-accdb-mdb (09167f3967.a1 calls 27, 189):
+        // named column-level CHECK in ADO CREATE TABLE fails ACE 3292; unnamed table-level CHECK without PK reaches SchemaWriter and refuses by name.
         AssertNotModelled(db, "CREATE TABLE Ck (n LONG, CONSTRAINT CK_N CHECK (n > 0))", "NotModelled.SchemaWriter", ActionErrorSource.Ado);
-        AssertNotModelled(db, "CREATE TABLE Ck (n LONG CONSTRAINT CK_N CHECK (n > 0))", "NotModelled.DdlCreateTableCheck", ActionErrorSource.Ado);
-        AssertNotModelled(db, "CREATE TABLE Ck (n LONG, CHECK (n > 0))", "NotModelled.DdlCreateTableCheck", ActionErrorSource.Ado);
+        AssertAceError(db, "CREATE TABLE Ck (n LONG CONSTRAINT CK_N CHECK (n > 0))", 3292, ActionErrorSource.Ado);
+        AssertNotModelled(db, "CREATE TABLE Ck (n LONG, CHECK (n > 0))", "NotModelled.SchemaWriter", ActionErrorSource.Ado);
         AssertNotModelled(db, "CREATE TABLE Fk (id LONG PRIMARY KEY, n LONG REFERENCES T (id))", "NotModelled.DdlForeignKey");
         Assert.Equal(before, db.Image.Snapshot());
 

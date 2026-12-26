@@ -3591,9 +3591,10 @@ public sealed class BoundSelect : IDisposable
                 {
                     continue;
                 }
-                bool unaliasedQualifiedOrStar = group.All(c => BareSourceOf(c) is not null
+                bool unaliasedQualifiedOrStar = group.All(c => BareSourceOf(c) is int srcIdx
                     && (c.Root is null
-                        || (c.Root is { Kind: SyntaxKind.Name, Text: { } t } && t.Contains('.')
+                        ? bound.SourceList[srcIdx].ScopeName.Length > 0
+                        : (c.Root is { Kind: SyntaxKind.Name, Text: { } t } && t.Contains('.')
                             && !syntax.Items.Any(i => i.Alias is { } a && ReferenceEquals(i.Expression?.Syntax.Root, c.Root)))));
                 if (unaliasedQualifiedOrStar && group.Select(BareSourceOf).Distinct().Count() == group.Count)
                 {
@@ -3848,11 +3849,15 @@ public sealed class BoundSelect : IDisposable
                 }
                 items.Add(node!);
             }
-            // evidence/r-q75-lab-ready-gate/maketable-computed-join-aggs-and-derived-join-accdb (f3a72f48de.a1 calls 61-66):
-            // admit explicit JOIN trees containing derived subqueries or expanded saved aggregate queries; comma lists stay refused.
-            if (bound.SourceList.Count > 1 && bound.SourceList.Any(s => s.Subquery is not null) && (syntax.From.Count > 1 || items is not [JoinNode]))
+            // evidence/r-q75-lab-ready-gate/maketable-computed-join-aggs-and-derived-join-accdb (f3a72f48de.a1 calls 61-66),
+            // evidence/r-q106-ready-gate/sql-derived-tables-and-action-subqueries-accdb-mdb (a3cf534d2f.a1 calls 28-68, 133-152):
+            // admit explicit JOIN trees and aliased comma-FROM lists containing derived subqueries; unaliased derived
+            // tables in multi-source comma FROM stay refused by name.
+            if (bound.SourceList.Count > 1
+                && syntax.From.Count > 1
+                && bound.SourceList.Any(static s => s.Subquery is not null && s.ScopeName.Length == 0))
             {
-                return Open("NotModelled.Subquery", "a derived table combined with another FROM source");
+                return Open("NotModelled.Subquery", "an unaliased derived table combined with another FROM source");
             }
             if (bound.SourceList.Count > 32)
             {
@@ -4077,7 +4082,11 @@ public sealed class BoundSelect : IDisposable
                     return;
                 }
             }
-            if (bound.SourceList.Count != 2 || bound.Tree is null || bound.ComplexExpansionList.Count > 0)
+            if (bound.SourceList.Count != 2
+                || bound.Tree is null
+                || bound.ComplexExpansionList.Count > 0
+                || bound.SourceList[0].Subquery is not null
+                || bound.SourceList[1].Subquery is not null)
             {
                 return;
             }
@@ -7656,17 +7665,15 @@ public sealed class BoundSelect : IDisposable
                 }
                 if (s.Subquery is { } sub)
                 {
-                    if (bound.SourceList.Count != 1)
-                    {
-                        return Open("NotModelled.Subquery", "* over a derived table in a multi-source FROM");
-                    }
-                    // r-sql-13b/union-syntax-forms call 125: SELECT * FROM (SELECT a FROM JA UNION SELECT b FROM JB) AS u WHERE u.a > 1.
+                    // r-sql-13b/union-syntax-forms call 125: SELECT * FROM (SELECT a FROM JA UNION SELECT b FROM JB) AS u WHERE u.a > 1;
+                    // evidence/r-q106-ready-gate/sql-derived-tables-and-action-subqueries-accdb-mdb (a3cf534d2f.a1 calls 50-68, 141-152):
+                    // SELECT d.*, T2.* and SELECT * over a derived table joined or comma-listed with another FROM source.
                     for (int i = 0; i < sub.Columns.Count; i++)
                     {
                         ResultColumn innerCol = sub.Columns[i];
                         s.ReferencedColumns![i] = true;
                         bool isBool = innerCol.FieldType == 1 || innerCol.Program.Type == StaticType.Boolean;
-                        var slotBinding = new SlotBinding(DerivedSlot0 + i, isBool ? VarType.Bool : DeclaredVarTypeOfFieldType(innerCol.FieldType), isBool ? StaticType.Boolean : StaticType.Value, OperandOrigin.Derived, innerCol.FieldType == 26, IsGuid: innerCol.FieldType == 15, AllowBareBinary: innerCol.FieldType is 9 or 11);
+                        var slotBinding = new SlotBinding(EncodeDerivedSlot(s.Index, i), isBool ? VarType.Bool : DeclaredVarTypeOfFieldType(innerCol.FieldType), isBool ? StaticType.Boolean : StaticType.Value, OperandOrigin.Derived, innerCol.FieldType == 26, IsGuid: innerCol.FieldType == 15, AllowBareBinary: innerCol.FieldType is 9 or 11);
                         var schema = new FixedDerivedSlot(slotBinding);
                         BoundExpression program = BoundExpression.Bind(new SyntaxNode { Kind = SyntaxKind.Name, Text = innerCol.Name }, schema, _context, _hostContext, out ExpressionFailure? failure, allowBareBinary: true, allowBareGuid: true)!;
                         if (failure is not null)

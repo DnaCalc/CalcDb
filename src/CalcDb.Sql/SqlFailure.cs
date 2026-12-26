@@ -252,6 +252,9 @@ public static class SqlMessages
     /// <summary>3289 for malformed CONSTRAINT clause such as CHECK, ON DELETE/UPDATE, DESC in PK (r-def-expr-sql/ddl-column-clauses, ddl-fk-actions, r-sql-2-3/act-ddl-columns-indexes).</summary>
     public const string ConstraintSyntaxError = "Syntax error in CONSTRAINT clause.";
 
+    /// <summary>3765 for malformed ADO CHECK constraint clause such as missing/empty/unterminated parens or literals (evidence/r-q106-ready-gate/ddl-check-constraints-and-syntax-accdb-mdb 09167f3967.a1 calls 62-70, 72-76, 217-222).</summary>
+    public const string CheckConstraintSyntaxError = "Syntax error in CHECK constraint clause.";
+
     /// <summary>3290 for malformed CREATE TABLE or unsupported CREATE object statement (r-def-expr-sql/ddl-column-clauses, ddl-reserved-table-names, ddl-index-forms, r-sql-2-3/act-ddl-objects).</summary>
     public const string CreateTableSyntaxError = "Syntax error in CREATE TABLE statement.";
 

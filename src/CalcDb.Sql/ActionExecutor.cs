@@ -432,7 +432,7 @@ public static unsafe class ActionExecutor
         var convertedRows = new List<NativeVariant[]>();
         try
         {
-            using (SelectCursor? source = SelectCursor.OpenCore(plan.SourceSelect!, database, ResultKind.Snapshot, nullableParams, observableColumns: null, out SqlFailure? selectFail, queryTextRoundTrip: false))
+            using (SelectCursor? source = SelectCursor.OpenCore(plan.SourceSelect!, database, ResultKind.Snapshot, nullableParams, observableColumns: null, out SqlFailure? selectFail, queryTextRoundTrip: false, skipDeletedRows: true))
             {
                 if (source is null)
                 {
@@ -444,6 +444,7 @@ public static unsafe class ActionExecutor
                     var row = new NativeVariant[width];
                     var rowIsGuid = new bool[width];
                     bool rowHadError = false;
+                    bool rowDeleted = false;
                     for (int c = 0; c < width; c++)
                     {
                         if (!source.Read(c, out NativeVariant v, out SqlFailure? readFail))
@@ -452,6 +453,14 @@ public static unsafe class ActionExecutor
                             {
                                 ClearAll(row);
                                 return ActionOutcome.Fail(readFail);
+                            }
+                            if (readFail.Number == 3167)
+                            {
+                                // evidence/r-q106-ready-gate/action-deleted-record-and-multiuser-lock-edges-accdb-mdb
+                                // (c25c5afc7d.a1 calls 60, 103 ACCDB; 255, 290 MDB): SELECT ... INTO skips peer-deleted rows cleanly.
+                                ClearAll(row);
+                                rowDeleted = true;
+                                break;
                             }
                             SqlFailure mapped = MapSelectReadFailure(readFail);
                             if (mapped.IsNotModelled)
@@ -484,15 +493,17 @@ public static unsafe class ActionExecutor
                         row[c] = SelectValues.Copy(v);
                         rowIsGuid[c] = source.LastReadIsGuid;
                     }
+                    if (rowDeleted)
+                    {
+                        continue;
+                    }
                     sourceRows.Add(row);
                     sourceIsGuid.Add(rowIsGuid);
                     sourceRowHadError.Add(rowHadError);
                 }
                 if (source.FetchFailure is { } fetchFail)
                 {
-                    return ActionOutcome.Fail(fetchFail.Number == 3167
-                        ? SqlFailure.Open(SqlPhase.Execute, "NotModelled.ActionDeletedRecord", "deleted row encountered while scanning SELECT ... INTO source (not recorded)")
-                        : fetchFail);
+                    return ActionOutcome.Fail(fetchFail);
                 }
             }
 
@@ -1034,7 +1045,7 @@ public static unsafe class ActionExecutor
             ResultKind sourceKind = ShouldUseInsertSelectDynasetScan(plan.SourceSelect)
                 ? ResultKind.Dynaset
                 : ResultKind.Snapshot;
-            using (SelectCursor? source = SelectCursor.OpenCore(plan.SourceSelect, database, sourceKind, nullableParams, observableColumns: null, out SqlFailure? selectFail, forInsertSelect: true))
+            using (SelectCursor? source = SelectCursor.OpenCore(plan.SourceSelect, database, sourceKind, nullableParams, observableColumns: null, out SqlFailure? selectFail, forInsertSelect: true, skipDeletedRows: true))
             {
                 if (source is null)
                 {
@@ -1047,6 +1058,7 @@ public static unsafe class ActionExecutor
                     var rowIsGuid = new bool[width];
                     bool readFailed = false;
                     bool rowHadError = false;
+                    bool rowDeleted = false;
                     for (int c = 0; c < width; c++)
                     {
                         if (!source.Read(c, out NativeVariant v, out SqlFailure? readFail))
@@ -1055,6 +1067,14 @@ public static unsafe class ActionExecutor
                             {
                                 ClearAll(row);
                                 return ActionOutcome.Fail(readFail);
+                            }
+                            if (readFail.Number == 3167)
+                            {
+                                // evidence/r-q106-ready-gate/action-deleted-record-and-multiuser-lock-edges-accdb-mdb
+                                // (c25c5afc7d.a1 calls 58, 101 ACCDB; 253, 288 MDB): INSERT ... SELECT skips peer-deleted rows cleanly.
+                                ClearAll(row);
+                                rowDeleted = true;
+                                break;
                             }
                             SqlFailure mapped = MapSelectReadFailure(readFail);
                             if (mapped.IsNotModelled)
@@ -1091,15 +1111,17 @@ public static unsafe class ActionExecutor
                     {
                         break;
                     }
+                    if (rowDeleted)
+                    {
+                        continue;
+                    }
                     sourceRows.Add(row);
                     sourceIsGuid.Add(rowIsGuid);
                     sourceRowHadError.Add(rowHadError);
                 }
                 if (lateReadFailure is null && source.FetchFailure is { } fetchFail)
                 {
-                    return ActionOutcome.Fail(fetchFail.Number == 3167
-                        ? SqlFailure.Open(SqlPhase.Execute, "NotModelled.ActionDeletedRecord", "deleted row encountered while scanning INSERT SELECT source (not recorded)")
-                        : fetchFail);
+                    return ActionOutcome.Fail(fetchFail);
                 }
             }
 
@@ -1480,6 +1502,11 @@ public static unsafe class ActionExecutor
                 && candidates.Count == 1
                 && database.Workspace.Depth == 0
                 && editContext!.Semantics.HasCheckConstraints,
+            AllowMdbCheckUpdate = errorSource == ActionErrorSource.Database
+                && failOnError
+                && candidates.Count == 1
+                && database.Workspace.Depth == 0
+                && editContext!.Semantics.HasCheckConstraints,
         })
         {
             var evalRow = new ActionRowContext(cursor, paramValues, plan.Subqueries, database, plan.HostContext);
@@ -1514,9 +1541,13 @@ public static unsafe class ActionExecutor
 
                     // R-SQL-2 ACT-UPD-01 (r-sql-2-3/act-upd-assign): evaluate EVERY SET RHS against the original stored
                     // row before calling Edit/Assign so `SET V = W, W = V` swaps cleanly in either textual order.
-                    if (!EvaluateUpdateRow(plan, evalRow, errorSource, failOnError, evaluated, out bool rowConvertedToNull, out SqlFailure? evalFail))
+                    if (!EvaluateUpdateRow(plan, evalRow, errorSource, failOnError, evaluated, out bool rowConvertedToNull, out bool rowDeleted, out SqlFailure? evalFail))
                     {
                         ClearAll(evaluated);
+                        if (rowDeleted)
+                        {
+                            continue;
+                        }
                         return ActionOutcome.Fail(evalFail!);
                     }
 
@@ -1582,7 +1613,8 @@ public static unsafe class ActionExecutor
             observableColumns: null,
             out SqlFailure? joinFail,
             derived: true,
-            queryTextRoundTrip: false);
+            queryTextRoundTrip: false,
+            skipDeletedRows: true);
         if (joinCursor is null)
         {
             return ActionOutcome.Fail(joinFail!);
@@ -1699,6 +1731,10 @@ public static unsafe class ActionExecutor
                     }
                     if (test == RowTest.Failed)
                     {
+                        if (!where.LastFailure!.IsNotModelled && where.LastFailure.Number == 3167)
+                        {
+                            continue;
+                        }
                         return ActionOutcome.Fail(MapWhereFailure(plan, where.LastFailure!));
                     }
                 }
@@ -1763,9 +1799,13 @@ public static unsafe class ActionExecutor
                         liveOverlayByRow.TryGetValue(rowIds[0], out Dictionary<int, NativeValue>? rowOverrides) ? rowOverrides : null);
                 }
                 var evaluated = new NativeVariant[plan.Assignments.Count];
-                if (!EvaluateUpdateRow(plan, joinedRow, errorSource, failOnError, evaluated, out bool rowConvertedToNull, out SqlFailure? evalFail))
+                if (!EvaluateUpdateRow(plan, joinedRow, errorSource, failOnError, evaluated, out bool rowConvertedToNull, out bool rowDeleted, out SqlFailure? evalFail))
                 {
                     ClearAll(evaluated);
+                    if (rowDeleted)
+                    {
+                        continue;
+                    }
                     return ActionOutcome.Fail(evalFail!);
                 }
                 if (liveOverlayByRow is not null)
@@ -1789,9 +1829,7 @@ public static unsafe class ActionExecutor
             }
             if (joinCursor.FetchFailure is { } fetchFail)
             {
-                return ActionOutcome.Fail(fetchFail.Number == 3167
-                    ? SqlFailure.Open(SqlPhase.Execute, "NotModelled.ActionDeletedRecord", "deleted row encountered while scanning joined UPDATE source (not recorded)")
-                    : fetchFail);
+                return ActionOutcome.Fail(fetchFail);
             }
             if (deferredDuplicateTargetRefusal)
             {
@@ -1987,15 +2025,26 @@ public static unsafe class ActionExecutor
         bool failOnError,
         NativeVariant[] evaluated,
         out bool rowConvertedToNull,
+        out bool rowDeleted,
         out SqlFailure? failure)
     {
         rowConvertedToNull = false;
+        rowDeleted = false;
         for (int i = 0; i < plan.Assignments.Count; i++)
         {
             BoundAssignment assign = plan.Assignments[i];
             if (!assign.Value.Evaluate(evalRow))
             {
-                SqlFailure ef = MapExpressionFailure(assign.Value.LastFailure!, plan.Source, assign.Syntax);
+                ExpressionFailure rawFail = assign.Value.LastFailure!;
+                if (!rawFail.IsNotModelled && rawFail.Number == 3167)
+                {
+                    // evidence/r-q106-ready-gate/action-deleted-record-and-multiuser-lock-edges-accdb-mdb
+                    // (c25c5afc7d.a1 calls 52-55, 95-98 ACCDB; 247-250, 282-285 MDB): UPDATE skips peer-deleted rows cleanly.
+                    rowDeleted = true;
+                    failure = null;
+                    return false;
+                }
+                SqlFailure ef = MapExpressionFailure(rawFail, plan.Source, assign.Syntax);
                 if (ef.IsNotModelled || failOnError)
                 {
                     failure = ef;
@@ -2276,7 +2325,8 @@ public static unsafe class ActionExecutor
             observableColumns: null,
             out SqlFailure? joinFail,
             derived: true,
-            queryTextRoundTrip: false);
+            queryTextRoundTrip: false,
+            skipDeletedRows: true);
         if (joinCursor is null)
         {
             return ActionOutcome.Fail(joinFail!);
@@ -2301,6 +2351,10 @@ public static unsafe class ActionExecutor
                 }
                 if (test == RowTest.Failed)
                 {
+                    if (!where.LastFailure!.IsNotModelled && where.LastFailure.Number == 3167)
+                    {
+                        continue;
+                    }
                     return ActionOutcome.Fail(MapWhereFailure(plan, where.LastFailure!));
                 }
             }
@@ -2320,9 +2374,7 @@ public static unsafe class ActionExecutor
         }
         if (joinCursor.FetchFailure is { } fetchFail)
         {
-            return ActionOutcome.Fail(fetchFail.Number == 3167
-                ? SqlFailure.Open(SqlPhase.Execute, "NotModelled.ActionDeletedRecord", "deleted row encountered while scanning joined DELETE source (not recorded)")
-                : fetchFail);
+            return ActionOutcome.Fail(fetchFail);
         }
         if (hasDuplicateTarget && !failOnError)
         {
@@ -2604,6 +2656,12 @@ public static unsafe class ActionExecutor
                     case RowTest.NoMatch:
                         break;
                     case RowTest.Failed:
+                        if (!plan.Where.LastFailure!.IsNotModelled && plan.Where.LastFailure.Number == 3167)
+                        {
+                            // evidence/r-q106-ready-gate/action-deleted-record-and-multiuser-lock-edges-accdb-mdb
+                            // (c25c5afc7d.a1 calls 52-57, 95-100 ACCDB; 247-252, 282-287 MDB): UPDATE/DELETE skip peer-deleted rows cleanly.
+                            break;
+                        }
                         failure = MapWhereFailure(plan, plan.Where.LastFailure!);
                         return null;
                 }
@@ -2625,7 +2683,7 @@ public static unsafe class ActionExecutor
                 // r-fix-expr-sql/delete-forms-reseeded call 720: DELETE FROM Dm WHERE ID = (SELECT ID FROM Dm) -> 3354.
                 ? SqlFailure.Ace(SqlPhase.Execute, 3354, SqlMessages.SubqueryMultipleRows)
             : wf.Number == 3167
-                ? SqlFailure.Open(SqlPhase.Execute, "NotModelled.ActionDeletedRecord", "deleted row encountered while evaluating action WHERE (not recorded)")
+                ? SqlFailure.Ace(SqlPhase.Execute, 3167, ExpressionMessages.RecordDeleted)
                 : SqlFailure.Open(SqlPhase.Execute, "NotModelled.ActionWhereError", $"WHERE expression failed during {plan.Kind}: {wf}");
 
     private static bool OpenTarget(
@@ -3220,10 +3278,12 @@ public static unsafe class ActionExecutor
         {
             return SqlFailure.Open(SqlPhase.Execute, f.NotModelled!, f.Message);
         }
-        // A deleted row met during an action statement is unrecorded and stays refused by name.
+        // evidence/r-q106-ready-gate/action-deleted-record-and-multiuser-lock-edges-accdb-mdb (c25c5afc7d.a1):
+        // action scan/eval loops skip peer-deleted rows cleanly before mapping; if 3167 reaches this helper directly,
+        // preserve ACE 3167 rather than refusing NotModelled.ActionDeletedRecord.
         if (f.Number == 3167)
         {
-            return SqlFailure.Open(SqlPhase.Execute, "NotModelled.ActionDeletedRecord", "deleted row encountered while evaluating action expression (not recorded)");
+            return SqlFailure.Ace(SqlPhase.Execute, 3167, ExpressionMessages.RecordDeleted);
         }
         // r-q-expr-sql/fail-late-candidate: CLng('x') in UPDATE SET fails 3464 ("Data type mismatch in criteria expression.").
         if (f.Number is AceError.TypeMismatch or 13)
@@ -3246,7 +3306,7 @@ public static unsafe class ActionExecutor
     {
         if (readFail.Number == 3167)
         {
-            return SqlFailure.Open(SqlPhase.Execute, "NotModelled.ActionDeletedRecord", "deleted row encountered while reading INSERT SELECT source (not recorded)");
+            return SqlFailure.Ace(SqlPhase.Execute, 3167, ExpressionMessages.RecordDeleted);
         }
         if (readFail.Number is AceError.TypeMismatch or 13)
         {
@@ -3263,6 +3323,13 @@ public static unsafe class ActionExecutor
             return true;
         }
         MutationError err = outcome.Error!.Value;
+        if (err.Number == MutationError.RecordDeleted)
+        {
+            // evidence/r-q106-ready-gate/action-deleted-record-and-multiuser-lock-edges-accdb-mdb (c25c5afc7d.a1):
+            // peer-deleted row encountered at Edit skips cleanly with zero 3167.
+            failure = null;
+            return false;
+        }
         if (!failOnError && IsSkippableRowError(err.Number))
         {
             failure = null;
@@ -3280,6 +3347,14 @@ public static unsafe class ActionExecutor
             return true;
         }
         MutationError err = outcome.Error!.Value;
+        if (err.Number == MutationError.RecordDeleted)
+        {
+            // evidence/r-q106-ready-gate/action-deleted-record-and-multiuser-lock-edges-accdb-mdb (c25c5afc7d.a1):
+            // peer-deleted row encountered at Delete/Update skips cleanly with zero 3167 (duplicate-target joined
+            // DELETE checks deletedInBatch before calling Delete, preserving 3167 for r-q102).
+            failure = null;
+            return false;
+        }
         if (!failOnError && IsSkippableRowError(err.Number))
         {
             failure = null;

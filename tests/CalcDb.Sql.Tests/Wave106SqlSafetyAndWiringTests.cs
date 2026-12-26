@@ -511,10 +511,14 @@ public sealed unsafe class Wave106SqlSafetyAndWiringTests
         DdlTableConstraint ck2 = Assert.Single(ct2.TableConstraints, c => c.Kind == DdlConstraintKind.Check);
         Assert.Equal("Tag <> \"\"\"a)b\"\"\"", ck2.CheckExpression);
 
+        // evidence/r-q106-ready-gate/ddl-check-constraints-and-syntax-accdb-mdb (09167f3967.a1 calls 67, 72):
+        // unterminated double-quoted string literal in ADO CHECK fails ACE 3765 ("Syntax error in CHECK constraint clause.").
         DdlStatement? stmtUnterm = DdlParser.Parse("CREATE TABLE T (Tag TEXT(20), CONSTRAINT CK_Tag CHECK (Tag <> \")", out SqlFailure? fUnterm, allowAdoCheck: true);
         Assert.Null(stmtUnterm);
         Assert.NotNull(fUnterm);
-        Assert.Equal("NotModelled.DdlCheckSyntax", fUnterm!.NotModelled);
+        Assert.False(fUnterm!.IsNotModelled);
+        Assert.Equal(3765, fUnterm.Number);
+        Assert.Equal(SqlMessages.CheckConstraintSyntaxError, fUnterm.Message);
 
         // Date literals (#...#) are also skipped consistently with other SQL lexical scanners.
         DdlStatement? stmtDate = DdlParser.Parse("CREATE TABLE T (D DATETIME, CONSTRAINT CK_D CHECK (D >= #2025-01-01#))", out SqlFailure? fDate, allowAdoCheck: true);
@@ -523,10 +527,14 @@ public sealed unsafe class Wave106SqlSafetyAndWiringTests
         DdlTableConstraint ckDate = Assert.Single(ctDate.TableConstraints, c => c.Kind == DdlConstraintKind.Check);
         Assert.Equal("D >= #2025-01-01#", ckDate.CheckExpression);
 
+        // evidence/r-q106-ready-gate/ddl-check-constraints-and-syntax-accdb-mdb (09167f3967.a1 calls 70, 75, 222):
+        // unterminated date literal in ADO CHECK fails ACE 3765 ("Syntax error in CHECK constraint clause.").
         DdlStatement? stmtUntermDate = DdlParser.Parse("CREATE TABLE T (D DATETIME, CONSTRAINT CK_D CHECK (D >= #2025-01-01))", out SqlFailure? fUntermDate, allowAdoCheck: true);
         Assert.Null(stmtUntermDate);
         Assert.NotNull(fUntermDate);
-        Assert.Equal("NotModelled.DdlCheckSyntax", fUntermDate!.NotModelled);
+        Assert.False(fUntermDate!.IsNotModelled);
+        Assert.Equal(3765, fUntermDate.Number);
+        Assert.Equal(SqlMessages.CheckConstraintSyntaxError, fUntermDate.Message);
     }
 
     // =================================================================================================================

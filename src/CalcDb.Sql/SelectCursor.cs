@@ -191,6 +191,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
     private readonly NativeVariant[]? _subqueryCells;
     private readonly bool[]? _cachedValid;
     private readonly bool _isSubquery;
+    private readonly bool _skipDeletedRows;
     private readonly IOrderedSource<ResultRow> _producer;
     private readonly OccurrenceStore<ResultRow> _store;
     private readonly PositionState<int> _position;
@@ -233,7 +234,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
     /// <summary>Whether <c>TOP n ... ORDER BY</c> expanded ties past the requested cutoff count.</summary>
     internal bool TopExpandedTies { get; }
 
-    private SelectCursor(BoundSelect plan, RowReader?[] readers, Prepared prepared, ResultKind kind)
+    private SelectCursor(BoundSelect plan, RowReader?[] readers, Prepared prepared, ResultKind kind, bool skipDeletedRows = false)
     {
         _plan = plan;
         _database = prepared.Database;
@@ -249,6 +250,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         _subqueryCells = prepared.SubqueryCells;
         _cachedValid = prepared.CachedValid;
         _isSubquery = prepared.IsSubquery;
+        _skipDeletedRows = skipDeletedRows;
         _constants = prepared.Constants;
         _constantIsGuid = prepared.ConstantIsGuid;
         _columns = prepared.Columns;
@@ -727,7 +729,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         && (fn.Equals("VarType", StringComparison.OrdinalIgnoreCase) || fn.Equals("TypeName", StringComparison.OrdinalIgnoreCase))
         && IsParameterName(root.Items[0], parameter);
 
-    internal static SelectCursor? OpenCore(BoundSelect plan, ISqlDatabase database, ResultKind kind, IReadOnlyList<NativeVariant?>? parameters, bool[]? observableColumns, out SqlFailure? failure, bool derived = false, bool queryTextRoundTrip = true, SqlExecutionOptions? executionOptions = null, bool elideOrderBy = false, bool isDerivedTable = false, bool allowRecordedDaoBigIntParameters = false, int? derivedRowLimit = null, bool forInsertSelect = false, CancellationToken cancellationToken = default)
+    internal static SelectCursor? OpenCore(BoundSelect plan, ISqlDatabase database, ResultKind kind, IReadOnlyList<NativeVariant?>? parameters, bool[]? observableColumns, out SqlFailure? failure, bool derived = false, bool queryTextRoundTrip = true, SqlExecutionOptions? executionOptions = null, bool elideOrderBy = false, bool isDerivedTable = false, bool allowRecordedDaoBigIntParameters = false, int? derivedRowLimit = null, bool forInsertSelect = false, bool skipDeletedRows = false, CancellationToken cancellationToken = default)
     {
         if (!CheckOwnerAccessAndParametersFailure(plan, out failure))
         {
@@ -841,7 +843,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 HashOperatorId = executionOptions.HashOperatorId,
             }
             : executionOptions;
-        var preparing = new Preparer(plan, readers, kind, values, database, observableColumns, outerValues: [], isSubquery: false, derived, effectiveOptions, elideOrderBy, isDerivedTable, forceEmptyRows, derivedRowLimit, forInsertSelect, cancellationToken);
+        var preparing = new Preparer(plan, readers, kind, values, database, observableColumns, outerValues: [], isSubquery: false, derived, effectiveOptions, elideOrderBy, isDerivedTable, forceEmptyRows, derivedRowLimit, forInsertSelect, skipDeletedRows, cancellationToken);
         Prepared? prepared = preparing.Run(out failure);
         if (prepared is null)
         {
@@ -849,7 +851,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             Close(readers, values, []);
             return null;
         }
-        var cursor = new SelectCursor(plan, readers, prepared, kind);
+        var cursor = new SelectCursor(plan, readers, prepared, kind, skipDeletedRows);
         failure = cursor.FetchFailure;
         if (failure is not null)
         {
@@ -2415,6 +2417,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             _emittedCount++;
                             return new ResultRow(r, -1, -1);
                         case RowTest.Failed:
+                            if (owner._skipDeletedRows && !candFail!.IsNotModelled && candFail.Number == 3167)
+                            {
+                                continue;
+                            }
                             SqlFailure fail = owner._isSubquery || owner._plan.IsDomainAggregate || where.LastFailureWasSubqueryOrDomain
                                 ? SqlFailure.Of(candFail!, SqlPhase.Open, owner._plan.Source, 0, owner._plan.Source.Length)
                                 : SqlFailure.Of(candFail!, SqlPhase.Fetch, owner._plan.Source, 0, owner._plan.Source.Length);
@@ -2441,6 +2447,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         _emittedCount++;
                         return new ResultRow(r, -1, -1);
                     case RowTest.Failed:
+                        if (owner._skipDeletedRows && !scanFail!.IsNotModelled && scanFail.Number == 3167)
+                        {
+                            continue;
+                        }
                         SqlFailure fail = owner._isSubquery || owner._plan.IsDomainAggregate || where.LastFailureWasSubqueryOrDomain
                             ? SqlFailure.Of(scanFail!, SqlPhase.Open, owner._plan.Source, 0, owner._plan.Source.Length)
                             : SqlFailure.Of(scanFail!, SqlPhase.Fetch, owner._plan.Source, 0, owner._plan.Source.Length);
@@ -2519,6 +2529,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         _emittedCount++;
                         return new ResultRow(p.Row, -1, -1);
                     case RowTest.Failed:
+                        if (owner._skipDeletedRows && !ixFail!.IsNotModelled && ixFail.Number == 3167)
+                        {
+                            continue;
+                        }
                         SqlFailure fail = owner._isSubquery || owner._plan.IsDomainAggregate || where.LastFailureWasSubqueryOrDomain
                             ? SqlFailure.Of(ixFail!, SqlPhase.Open, owner._plan.Source, 0, owner._plan.Source.Length)
                             : SqlFailure.Of(ixFail!, SqlPhase.Fetch, owner._plan.Source, 0, owner._plan.Source.Length);
@@ -2572,6 +2586,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         bool forceEmptyRows = false,
         int? derivedRowLimit = null,
         bool forInsertSelect = false,
+        bool skipDeletedRows = false,
         CancellationToken cancellationToken = default) : IExpressionRow
     {
         private bool UseSpill => executionOptions is not null && (executionOptions.Budget is not null || executionOptions.TempStore is not null);
@@ -4012,7 +4027,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     && sub.ArmAll.All(static all => all)
                         ? (int)Math.Floor(topLimit.Count)
                         : null;
-                SelectCursor? child = OpenCore(sub, database, ResultKind.Snapshot, CopyNullableParameters(), referenced, out failure, executionOptions: executionOptions, elideOrderBy: elideInnerOrder, isDerivedTable: true, derivedRowLimit: subRowLimit, cancellationToken: cancellationToken);
+                SelectCursor? child = OpenCore(sub, database, ResultKind.Snapshot, CopyNullableParameters(), referenced, out failure, executionOptions: executionOptions, elideOrderBy: elideInnerOrder, isDerivedTable: true, derivedRowLimit: subRowLimit, skipDeletedRows: skipDeletedRows, cancellationToken: cancellationToken);
                 if (child is null)
                 {
                     return null;
@@ -4030,6 +4045,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         }
                         int derivedIdx = anyReferenced ? _derivedSlots.Count / _derivedWidth : 0;
                         bool thisRowUnordered = false;
+                        bool rowDeleted = false;
+                        int slotsBefore = _derivedSlots.Count;
                         if (anyReferenced)
                         {
                             for (int c = 0; c < referenced.Length; c++)
@@ -4041,6 +4058,11 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                                 }
                                 if (!child.Read(c, out NativeVariant v, out SqlFailure? read, anyOrder: true, out bool rowUnordered))
                                 {
+                                    if (skipDeletedRows && read is { IsNotModelled: false, Number: 3167 })
+                                    {
+                                        rowDeleted = true;
+                                        break;
+                                    }
                                     failure = read! with { Phase = SqlPhase.Open };
                                     return null;
                                 }
@@ -4051,6 +4073,18 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         else if (child._ambiguity is not null)
                         {
                             thisRowUnordered = true;
+                        }
+                        if (rowDeleted)
+                        {
+                            while (_derivedSlots.Count > slotsBefore)
+                            {
+                                int at = _derivedSlots.Count - 1;
+                                NativeVariant tmp = _derivedSlots[at];
+                                SelectValues.Clear(ref tmp);
+                                _derivedSlots.RemoveAt(at);
+                            }
+                            child.MoveNext();
+                            continue;
                         }
                         var row = new ResultRow(default, -1, roots.Count, derivedIdx);
                         if (Where(row, out failure) is not bool keep)
@@ -5056,6 +5090,12 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             if (t == RowTest.Failed)
             {
                 ExpressionFailure wf = domainWhereFailure ?? where.LastFailure!;
+                if (skipDeletedRows && !wf.IsNotModelled && wf.Number == 3167)
+                {
+                    // evidence/r-q106-ready-gate/action-deleted-record-and-multiuser-lock-edges-accdb-mdb (c25c5afc7d.a1
+                    // calls 52-61, 95-104 ACCDB; 247-256, 282-291 MDB): action scans skip peer-deleted rows cleanly.
+                    return false;
+                }
                 if (wf.IsNotModelled || isSubquery || plan.IsDomainAggregate || where.LastFailureWasSubqueryOrDomain)
                 {
                     failure = At(wf);
@@ -6607,7 +6647,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 return cached;
             }
             bool[] referenced = plan.Sources[sourceIndex].ReferencedColumns!;
-            SelectCursor? child = OpenCore(sub, database, ResultKind.Snapshot, CopyNullableParameters(), referenced, out failure, executionOptions: executionOptions, isDerivedTable: true, cancellationToken: cancellationToken);
+            SelectCursor? child = OpenCore(sub, database, ResultKind.Snapshot, CopyNullableParameters(), referenced, out failure, executionOptions: executionOptions, isDerivedTable: true, skipDeletedRows: skipDeletedRows, cancellationToken: cancellationToken);
             if (child is null)
             {
                 return null;
@@ -6625,6 +6665,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         return null;
                     }
                     var row = new NativeVariant[referenced.Length];
+                    bool rowDeleted = false;
                     for (int c = 0; c < referenced.Length; c++)
                     {
                         if (!referenced[c])
@@ -6637,11 +6678,21 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             {
                                 SelectValues.Clear(ref row[clean]);
                             }
+                            if (skipDeletedRows && read is { IsNotModelled: false, Number: 3167 })
+                            {
+                                rowDeleted = true;
+                                break;
+                            }
                             failure = read! with { Phase = SqlPhase.Open };
                             return null;
                         }
                         childUnordered |= rowUnordered;
                         row[c] = Copy(v);
+                    }
+                    if (rowDeleted)
+                    {
+                        child.MoveNext();
+                        continue;
                     }
                     subRows.Add(row);
                     child.MoveNext();
@@ -6814,7 +6865,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 {
                     break;
                 }
-                SelectCursor? cursor = OpenCore(arms[a], database, ResultKind.Snapshot, values, observableColumns: null, out failure, executionOptions: executionOptions, isDerivedTable: isDerivedTable, cancellationToken: cancellationToken);
+                SelectCursor? cursor = OpenCore(arms[a], database, ResultKind.Snapshot, values, observableColumns: null, out failure, executionOptions: executionOptions, isDerivedTable: isDerivedTable, skipDeletedRows: skipDeletedRows, cancellationToken: cancellationToken);
                 if (cursor is null)
                 {
                     return null;
@@ -6836,10 +6887,17 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             return null;
                         }
                         int row = _slots.Count / width;
+                        int slotsBefore = _slots.Count;
+                        bool rowDeleted = false;
                         for (int c = 0; c < width; c++)
                         {
                             if (!cursor.Read(c, out NativeVariant value, out SqlFailure? read, anyOrder: true, out bool rowUnordered))
                             {
+                                if (skipDeletedRows && read is { IsNotModelled: false, Number: 3167 })
+                                {
+                                    rowDeleted = true;
+                                    break;
+                                }
                                 if (!read!.IsNotModelled
                                     && read.Number == AceError.TypeMismatch
                                     && kind == ResultKind.Snapshot
@@ -6891,6 +6949,18 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                                 return null;
                             }
                             _slots.Add(converted);
+                        }
+                        if (rowDeleted)
+                        {
+                            while (_slots.Count > slotsBefore)
+                            {
+                                int at = _slots.Count - 1;
+                                NativeVariant tmp = _slots[at];
+                                SelectValues.Clear(ref tmp);
+                                _slots.RemoveAt(at);
+                            }
+                            cursor.MoveNext();
+                            continue;
                         }
                         current.Add(row);
                         if (derivedRowLimit is int postLimit && current.Count >= postLimit)

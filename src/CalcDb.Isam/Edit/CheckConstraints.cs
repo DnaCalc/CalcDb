@@ -14,11 +14,12 @@ public enum CheckComparisonOp : byte
     Ge,
 }
 
-/// <summary>Literal kind admitted for a single-column SQL <c>CHECK</c> constraint.</summary>
+/// <summary>Literal kind admitted for a SQL <c>CHECK</c> constraint (or <see cref="Column"/> for a recorded 2-column comparison).</summary>
 public enum CheckLiteralKind : byte
 {
     Long,
     Text,
+    Column,
 }
 
 /// <summary>
@@ -45,7 +46,8 @@ public sealed record CheckConstraintExpression(
     CheckLiteralKind LiteralKind,
     int LongValue = 0,
     string? TextValue = null,
-    CheckConstraintExpression? AndRight = null)
+    CheckConstraintExpression? AndRight = null,
+    string? RightColumnName = null)
 {
     private static readonly HashSet<string> DisallowedKeywords = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -59,7 +61,7 @@ public sealed record CheckConstraintExpression(
     /// <c>evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-accdb</c>,
     /// <c>evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-mdb</c>).
     /// </summary>
-    public static bool TryParse(string expression, out CheckConstraintExpression? parsed, out string? reason, bool allowCompoundAnd = false)
+    public static bool TryParse(string expression, out CheckConstraintExpression? parsed, out string? reason, bool allowCompoundAnd = false, bool allowTwoColumn = false)
     {
         parsed = null;
         ReadOnlySpan<char> span = expression.AsSpan().Trim();
@@ -217,7 +219,40 @@ public sealed record CheckConstraintExpression(
             return true;
         }
 
-        reason = "only a bare column compared against a signed 32-bit integer or single-quoted Latin-1 string literal is recorded for ADD CONSTRAINT CHECK";
+        // Case 3: bare column compared against a second distinct bare column (evidence/r-q106-ready-gate/ddl-check-constraints-and-syntax-accdb-mdb
+        // 09167f3967.a1 calls 30-31, 191-192: Lo <= Hi and A <> B on Long columns in CREATE TABLE).
+        if (allowTwoColumn && (char.IsLetter(span[pos]) || span[pos] == '_'))
+        {
+            if (!TryReadBareIdentifier(span, ref pos, out string rhsCol, out reason))
+            {
+                return false;
+            }
+            if (pos != span.Length)
+            {
+                reason = "only a two-column comparison (<=, <>) or single-column literal comparison is recorded for CHECK";
+                return false;
+            }
+            if (string.Equals(lhsCol, rhsCol, StringComparison.OrdinalIgnoreCase))
+            {
+                reason = $"self-column CHECK comparison '{lhsCol} {OpText(op)} {rhsCol}' is not recorded (MSysObjects.Database column list count is unrecorded)";
+                return false;
+            }
+            if (op is not (CheckComparisonOp.Le or CheckComparisonOp.Ne))
+            {
+                reason = $"two-column CHECK operator '{OpText(op)}' is not recorded (evidence/r-q106-ready-gate/ddl-check-constraints-and-syntax-accdb-mdb records '<=' and '<>')";
+                return false;
+            }
+            parsed = new CheckConstraintExpression(
+                trimmed,
+                lhsCol,
+                op,
+                CheckLiteralKind.Column,
+                RightColumnName: rhsCol);
+            reason = null;
+            return true;
+        }
+
+        reason = "only a bare column compared against a signed 32-bit integer, single-quoted Latin-1 string literal, or second bare column (<=, <>) is recorded for CHECK";
         return false;
     }
 

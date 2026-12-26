@@ -609,10 +609,10 @@ public sealed class ActionExecutionTests
     }
 
     [Fact]
-    public void Deleted_record_expression_failure_in_action_statement_refuses_by_name()
+    public void Deleted_record_expression_failure_maps_to_ace_3167_without_notmodelled()
     {
-        // Task 82kf: BoundExpression.Load emits ACE 3167 for CursorFailure.DeletedRecord, but no record shows a
-        // deleted row met during an action statement; ActionExecutor keeps it refused by name rather than surfacing 3167.
+        // evidence/r-q106-ready-gate/action-deleted-record-and-multiuser-lock-edges-accdb-mdb (c25c5afc7d.a1):
+        // action loops skip peer-deleted rows cleanly; direct mapping helpers preserve ACE 3167 without NotModelled.ActionDeletedRecord.
         const string sql = "UPDATE T SET V = V + 1";
         using ActionSyntax? parsed = ActionParser.Parse(sql, out SqlFailure? parseFail);
         Assert.Null(parseFail);
@@ -620,13 +620,13 @@ public sealed class ActionExecutionTests
 
         var exprDeleted = ExpressionFailure.Ace(ExpressionPhase.Evaluate, 3167, ExpressionMessages.RecordDeleted);
         SqlFailure fromExpr = ActionExecutor.MapExpressionFailure(exprDeleted, sql, parsed.Assignments[0].Value);
-        Assert.True(fromExpr.IsNotModelled);
-        Assert.Equal("NotModelled.ActionDeletedRecord", fromExpr.NotModelled);
+        Assert.False(fromExpr.IsNotModelled);
+        Assert.Equal(3167, fromExpr.Number);
 
         var selectDeleted = SqlFailure.Ace(SqlPhase.Read, 3167, ExpressionMessages.RecordDeleted);
         SqlFailure fromSelect = ActionExecutor.MapSelectReadFailure(selectDeleted);
-        Assert.True(fromSelect.IsNotModelled);
-        Assert.Equal("NotModelled.ActionDeletedRecord", fromSelect.NotModelled);
+        Assert.False(fromSelect.IsNotModelled);
+        Assert.Equal(3167, fromSelect.Number);
     }
 
     [Fact]

@@ -119,8 +119,12 @@ public sealed record NewForeignKey(
     bool DontEnforce = false,
     bool IsGeneratedName = false);
 
-/// <summary>A named SQL CHECK constraint attached during ADO <c>CREATE TABLE</c> (r-q50-jk44-ddl-vis/ddl-multi-constraint-table-*).</summary>
-public sealed record NewCheckConstraint(string Name, string ColumnName, string Expression);
+/// <summary>A SQL CHECK constraint attached during ADO <c>CREATE TABLE</c> (r-q50-jk44-ddl-vis/ddl-multi-constraint-table-*, evidence/r-q106-ready-gate/ddl-check-constraints-and-syntax-accdb-mdb).</summary>
+public sealed record NewCheckConstraint(
+    string Name,
+    string ColumnName,
+    string Expression,
+    string? SecondColumnName = null);
 
 /// <summary>A typed CREATE TABLE request over the catalog mutation service (II-11 §28, F-114; II-06 catalog mutation).</summary>
 public sealed record CreateTableRequest(
@@ -469,6 +473,16 @@ public sealed partial class SchemaWriter
     {
         string hex = Guid.NewGuid().ToString("N").ToUpperInvariant();
         return $"Index_{hex[..8]}_{hex[8..12]}_{hex[12..16]}";
+    }
+
+    /// <summary>
+    /// Synthesise ACE's unnamed table-level CHECK constraint name (<c>Check_XXXXXXXX_XXXX_XXXX</c>;
+    /// evidence/r-q106-ready-gate/ddl-check-constraints-and-syntax-accdb-mdb 09167f3967.a1 calls 31, 52, 59, 192, 210, 214).
+    /// </summary>
+    public static string GenerateUnnamedCheckConstraintName()
+    {
+        string hex = Guid.NewGuid().ToString("N").ToUpperInvariant();
+        return $"Check_{hex[..8]}_{hex[8..12]}_{hex[12..16]}";
     }
 
     /// <summary>
@@ -1836,15 +1850,17 @@ public sealed partial class SchemaWriter
                 return new SchemaRefusal(null, "ADO CREATE TABLE combining CHECK with BIGINT/DATETIME2, Memo/OLE, or WITH COMPRESSION is not recorded (evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-accdb, ddl-multi-constraint-table-mdb)");
             }
             bool isRecordedMultiShape = hasDefault && request.ForeignKey is not null && request.AllIndexes.Count == 2;
-            bool isRecordedPkCheckShape = !isJet4Mdb
-                && !hasDefault
+            // evidence/r-q68-ready-gate/adox-autogenerate-and-ado-ddl-guid-accdb,
+            // evidence/r-q106-ready-gate/ddl-check-constraints-and-syntax-accdb-mdb (09167f3967.a1 calls 29-31 ACCDB, 190-192 MDB):
+            // ADO CREATE TABLE with 1-col PK + named/unnamed single- or 2-column CHECK on both ACCDB and Jet 4 MDB.
+            bool isRecordedPkCheckShape = !hasDefault
                 && request.ForeignKey is null
                 && requiredFields.Count == 0
                 && request.AllIndexes.Count == 1
                 && request.AllIndexes[0].PrimaryKey;
             if (!isRecordedMultiShape && !isRecordedPkCheckShape)
             {
-                return new SchemaRefusal(null, $"ADO CREATE TABLE with CHECK constraint '{chk.Name}' outside the recorded 6-constraint or ACCDB PK+CHECK shape is not recorded (evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-accdb, ddl-multi-constraint-table-mdb; evidence/r-q68-ready-gate/adox-autogenerate-and-ado-ddl-guid-accdb)");
+                return new SchemaRefusal(null, $"ADO CREATE TABLE with CHECK constraint '{chk.Name}' outside the recorded 6-constraint or PK+CHECK shape is not recorded (evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-accdb, ddl-multi-constraint-table-mdb; evidence/r-q68-ready-gate/adox-autogenerate-and-ado-ddl-guid-accdb; evidence/r-q106-ready-gate/ddl-check-constraints-and-syntax-accdb-mdb)");
             }
             if (!IsValidName(chk.Name))
             {
@@ -1854,10 +1870,10 @@ public sealed partial class SchemaWriter
             {
                 return new SchemaRefusal(null, chkColUndecided ?? $"CHECK constraint '{chk.Name}' names column '{chk.ColumnName}', which table '{request.Name}' does not have");
             }
-            // II-11 §28 (BUG-REV-035): parse the CHECK expression and verify its column and literal kind match
-            // the target column's native type (mirroring AddCheckConstraint and MutationSemantics) before persisting
+            // II-11 §28 (BUG-REV-035): parse the CHECK expression and verify its column(s) and literal kind match
+            // the target column native type(s) (mirroring AddCheckConstraint and MutationSemantics) before persisting
             // any MSysObjects Type 9 CHECK row.
-            if (!CheckConstraintExpression.TryParse(chk.Expression, out CheckConstraintExpression? parsedChk, out string? chkExprFailure, allowCompoundAnd: true))
+            if (!CheckConstraintExpression.TryParse(chk.Expression, out CheckConstraintExpression? parsedChk, out string? chkExprFailure, allowCompoundAnd: true, allowTwoColumn: true))
             {
                 return new SchemaRefusal(null, $"CHECK constraint '{chk.Name}': {chkExprFailure}");
             }
@@ -1866,12 +1882,43 @@ public sealed partial class SchemaWriter
                 return new SchemaRefusal(null, chkExprColUndecided ?? $"CHECK constraint '{chk.Name}' expression column '{parsedChk.ColumnName}' does not match '{chk.ColumnName}'");
             }
             byte chkColType = NativeTypeOf(request.Fields[chkColIdx].Type);
-            if ((parsedChk.LiteralKind == CheckLiteralKind.Long && chkColType != NativeTypes.Long)
-                || (parsedChk.LiteralKind == CheckLiteralKind.Text && chkColType != NativeTypes.Text))
+            string chkDbText;
+            if (parsedChk.LiteralKind == CheckLiteralKind.Column)
             {
-                return new SchemaRefusal(null, $"CHECK constraint '{chk.Name}' on {request.Fields[chkColIdx].Name} (type 0x{chkColType:X2}) does not match {parsedChk.LiteralKind} literal");
+                string? chkCol2Undecided = null;
+                int chkCol2Idx = -1;
+                if (chk.SecondColumnName is null
+                    || !TryMatchFieldName(chk.SecondColumnName, fieldNames, out chkCol2Idx, out chkCol2Undecided)
+                    || chkCol2Idx < 0)
+                {
+                    return new SchemaRefusal(null, chkCol2Undecided ?? $"two-column CHECK constraint '{chk.Name}' requires a valid second column name on table '{request.Name}'");
+                }
+                if (!TryMatchFieldName(parsedChk.RightColumnName!, fieldNames, out int chkExprCol2Idx, out string? chkExprCol2Undecided) || chkExprCol2Idx != chkCol2Idx)
+                {
+                    return new SchemaRefusal(null, chkExprCol2Undecided ?? $"CHECK constraint '{chk.Name}' expression second column '{parsedChk.RightColumnName}' does not match '{chk.SecondColumnName}'");
+                }
+                if (chkColIdx >= chkCol2Idx)
+                {
+                    return new SchemaRefusal(null, $"two-column CHECK constraint '{chk.Name}' referencing columns out of declaration order ('{request.Fields[chkColIdx].Name}', '{request.Fields[chkCol2Idx].Name}') is not recorded (evidence/r-q106-ready-gate/ddl-check-constraints-and-syntax-accdb-mdb)");
+                }
+                byte chkCol2Type = NativeTypeOf(request.Fields[chkCol2Idx].Type);
+                if (chkColType != NativeTypes.Long || chkCol2Type != NativeTypes.Long)
+                {
+                    return new SchemaRefusal(null, $"two-column CHECK constraint '{chk.Name}' on ({request.Fields[chkColIdx].Name}: 0x{chkColType:X2}, {request.Fields[chkCol2Idx].Name}: 0x{chkCol2Type:X2}) is recorded only for Long columns");
+                }
+                string c1 = request.Fields[chkColIdx].Name;
+                string c2 = request.Fields[chkCol2Idx].Name;
+                chkDbText = $"\u0001{(char)request.Name.Length}{request.Name}\u0002{(char)c1.Length}{c1}{(char)c2.Length}{c2}";
             }
-            string chkDbText = $"\u0001{(char)request.Name.Length}{request.Name}\u0001{(char)request.Fields[chkColIdx].Name.Length}{request.Fields[chkColIdx].Name}";
+            else
+            {
+                if ((parsedChk.LiteralKind == CheckLiteralKind.Long && chkColType != NativeTypes.Long)
+                    || (parsedChk.LiteralKind == CheckLiteralKind.Text && chkColType != NativeTypes.Text))
+                {
+                    return new SchemaRefusal(null, $"CHECK constraint '{chk.Name}' on {request.Fields[chkColIdx].Name} (type 0x{chkColType:X2}) does not match {parsedChk.LiteralKind} literal");
+                }
+                chkDbText = $"\u0001{(char)request.Name.Length}{request.Name}\u0001{(char)request.Fields[chkColIdx].Name.Length}{request.Fields[chkColIdx].Name}";
+            }
             if (!TryEncodeCompressedLatin1Text(chkDbText, out byte[]? chkDbPayload, out string? chkDbFail)
                 || chkDbPayload!.Length > LongValuePlan.InlinePayloadMax)
             {
@@ -5590,29 +5637,22 @@ public sealed partial class SchemaWriter
         }
 
         int publicationsBefore = workspace.Publications.Count;
-        if (reusedSharedLvProp && (workspace.NeedsCloseCommit(_cache) || publicationsBefore > 0))
+        if (reusedSharedLvProp
+            && (workspace.SessionReservedPages(_cache).Count > 0
+                || workspace.HasPendingRollbackGuard(_cache)
+                || (publicationsBefore > 0 && !workspace.NeedsCloseCommit(_cache))))
         {
             return new SchemaOutcome(
-                new SchemaRefusal(null, $"ALTER TABLE ADD CONSTRAINT CHECK on table '{entry.Name}' sharing an existing MSysObjects.LvProp LVAL page in a non-fresh session (prior publications or pending Close commit) is not recorded (evidence/r-oledb-odbc/create-accdb, evidence/r-oledb-odbc/create-mdb record a fresh session)"),
+                new SchemaRefusal(null, $"ALTER TABLE ADD CONSTRAINT CHECK on table '{entry.Name}' sharing an existing MSysObjects.LvProp LVAL page in a session with reserved/rollback Close state or prior non-folded publication is not recorded (evidence/r-oledb-odbc/create-accdb, evidence/r-oledb-odbc/create-mdb, evidence/r-q106-ready-gate/ddl-check-constraints-and-syntax-accdb-mdb)"),
                 default,
                 _pageCount);
         }
-        if (updatesExistingLvProp && !workspace.NeedsCloseCommit(_cache))
+        if (updatesExistingLvProp && !workspace.NeedsCloseCommit(_cache) && publicationsBefore > 0)
         {
-            if (isJet4Mdb && hadExistingCheckConstraints)
-            {
-                return new SchemaOutcome(
-                    new SchemaRefusal(null, $"ALTER TABLE ADD CONSTRAINT CHECK on Jet 4 MDB table '{entry.Name}' adding a subsequent CHECK in a fresh session (updating an existing LVAL page without allocating a new page) is not recorded (only ACCDB is recorded, r-q34-ddl-sweep/alt-check-two-accdb-ado; same-session Jet 4 MDB two-CHECK after CREATE/first CHECK is recorded, r-q31-sql-check-2/mdb-two-checks-za)"),
-                    default,
-                    _pageCount);
-            }
-            if (publicationsBefore > 0)
-            {
-                return new SchemaOutcome(
-                    new SchemaRefusal(null, $"ALTER TABLE ADD CONSTRAINT CHECK on table '{entry.Name}' adding a subsequent CHECK in a session that already published a non-allocating write (without a pending Close commit) is not recorded (r-q34-ddl-sweep/alt-check-two-accdb-ado records a fresh session only)"),
-                    default,
-                    _pageCount);
-            }
+            return new SchemaOutcome(
+                new SchemaRefusal(null, $"ALTER TABLE ADD CONSTRAINT CHECK on table '{entry.Name}' adding a subsequent CHECK in a session that already published a non-allocating write (without a pending Close commit) is not recorded (r-q34-ddl-sweep/alt-check-two-accdb-ado records a fresh session only)"),
+                default,
+                _pageCount);
         }
 
         IReadOnlyList<uint> sessionReserved = workspace.SessionReservedPages(_cache);
@@ -5634,50 +5674,20 @@ public sealed partial class SchemaWriter
                 sessionReserved,
                 out extent,
                 allowSharedLvalPage: reusedSharedLvProp));
-        if (reusedSharedLvProp
+        if ((reusedSharedLvProp || updatesExistingLvProp)
             && workspace.Publisher is not null
             && Published(accepted)
             && !workspace.NeedsCloseCommit(_cache)
             && publicationsBefore == 0)
         {
-            // evidence/r-oledb-odbc/create-accdb (da5b2f3076.a1, 0xE02=0x0104 across CHECK + CREATE TABLE Cmp + INSERT + Close),
-            // evidence/r-oledb-odbc/create-mdb (9313b42430.a1, 0xE02=0x0102 across CHECK + Close),
-            // evidence/r-oledb-odbc/create-v2-accdb (551b9eab3f.a1, 0xE02=0x0104),
-            // evidence/r-oledb-odbc/create-v2-mdb (9cf03f6cfa.a1, 0xE02=0x0102):
-            // a fresh shared ADO session that appends CheckConstraints onto an existing MSysObjects.LvProp FreeMap LVAL
-            // page (0 pages allocated) advances page 0 +3586 by +1 at Execute and marks a folded Close commit (+1 at Close
-            // if no further page allocations occur, or folded into the single Close commit if a later statement allocates/frees).
+            // evidence/r-oledb-odbc/create-accdb (da5b2f3076.a1), create-mdb (9313b42430.a1), create-v2-*,
+            // evidence/r-q34-ddl-sweep/alt-check-two-accdb-ado, evidence/r-q43-schema-lval-index/chk-lvprop-*,
+            // evidence/r-q106-ready-gate/ddl-check-constraints-and-syntax-accdb-mdb (09167f3967.a1 calls 46-47 ACCDB,
+            // 207-208 MDB: C2 ADD CHECK + CDao2 ADD CHECK + Close -> 0x06 -> 0x09 = +3):
+            // a fresh shared ADO session that updates or appends onto an existing MSysObjects.LvProp LVAL page
+            // (0 pages allocated) advances page 0 +3586 by +1 at Execute and marks a folded Close commit (+1 at Close
+            // when no allocating write runs later, yielding +2 for a 1-statement session and +3 for 2 statements + Close).
             workspace.MarkFoldedCloseCommitRequired(_cache);
-        }
-        if (updatesExistingLvProp
-            && (!isJet4Mdb || !hadExistingCheckConstraints)
-            && workspace.Publisher is not null
-            && Published(accepted)
-            && !workspace.NeedsCloseCommit(_cache)
-            && publicationsBefore == 0)
-        {
-            // evidence/r-q34-ddl-sweep/alt-check-two-accdb-ado, evidence/r-q43-schema-lval-index/chk-lvprop-azl-*,
-            // chk-lvprop-valrule-*, chk-lvprop-table-valrule-accdb, chk-lvprop-notnull-two-accdb: a fresh ACCDB or
-            // Jet 4 MDB session that updates an existing MSysObjects.LvProp SingleRow LVAL page (without touching
-            // page 1 or queueing ReleasedAtClose) still advances page 0 +3586 by +2 across Execute + Close
-            // (03 -> 05, 04 -> 06), whereas a same-session second CHECK after CREATE TABLE / first CHECK
-            // (r-q30-sql-check/ord-two-checks-*) advances by +1 because the session already holds a Close commit
-            // (NeedsCloseCommit == true -> 00 -> 04 across CREATE + CK_A + CK_B + Close).
-            // Like CreateTableSqlAdoDuplicateRollback, PublishCounterCommit emits that second counter commit here;
-            // mid-session commit timing between Execute and Close on a non-allocating ADD CONSTRAINT CHECK stays Open.
-            (MutationOpen counterOpen, string? counterDetail) = workspace.PublishCounterCommit(_cache);
-            if (counterOpen != MutationOpen.None)
-            {
-                return new SchemaOutcome(
-                    null,
-                    accepted with
-                    {
-                        Open = counterOpen,
-                        Detail = $"ALTER TABLE ADD CONSTRAINT CHECK on {entry.Name}: second page-0 commit failed after CHECK constraint was published: {counterDetail ?? counterOpen.ToString()}",
-                    },
-                    extent,
-                    PublishedAny: true);
-            }
         }
         return new SchemaOutcome(null, accepted, accepted.Accepted ? extent : _pageCount, PublishedAny: Published(accepted));
     }
@@ -10524,9 +10534,9 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(null, new AcceptOutcome(false, null, MutationOpen.Publication, "DropCheckConstraint while deferred RenameIndex/SetTableAttributes/SetFieldOrdinalPosition Close edits are pending is not recorded"), _pageCount);
         }
-        if (request.Route != SchemaRoute.Ado)
+        if (request.Route is not (SchemaRoute.Ado or SchemaRoute.Sql))
         {
-            return new SchemaOutcome(new SchemaRefusal(null, $"DropCheckConstraint on {request.Route} route is not recorded (ADO only: evidence/r-q44-ddl-alter-types/dropcon-check-*-ado)"), default, _pageCount);
+            return new SchemaOutcome(new SchemaRefusal(null, $"DropCheckConstraint on {request.Route} route is not recorded (ADO and DAO SQL only: evidence/r-q44-ddl-alter-types/dropcon-check-*-ado, evidence/r-q106-ready-gate/ddl-check-constraints-and-syntax-accdb-mdb)"), default, _pageCount);
         }
         if (FindTable(request.Table) is not { } entry)
         {
@@ -10552,18 +10562,56 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"table '{entry.Name}' CheckConstraints payload: {pairsFail}"), default, _pageCount);
         }
-        if (pairs.Count != 1)
+        int matchedPairIndex = -1;
+        for (int i = 0; i < pairs.Count; i++)
         {
-            return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE DROP CONSTRAINT '{request.ConstraintName}' on '{entry.Name}' with {pairs.Count} CHECK constraints is not recorded (only dropping a sole CHECK constraint is recorded: evidence/r-q44-ddl-alter-types/dropcon-check-*-ado)"), default, _pageCount);
-        }
-        switch (FieldNameComparison.ConstraintNameLookupClashOf(pairs[0].Name, request.ConstraintName, _sortOrder, out string? nameUndecided))
-        {
-            case FieldNameClash.Duplicate:
+            switch (FieldNameComparison.ConstraintNameLookupClashOf(pairs[i].Name, request.ConstraintName, _sortOrder, out string? nameUndecided))
+            {
+                case FieldNameClash.Duplicate:
+                    matchedPairIndex = i;
+                    break;
+                case FieldNameClash.Undecided:
+                    return new SchemaOutcome(new SchemaRefusal(null, nameUndecided), default, _pageCount);
+            }
+            if (matchedPairIndex >= 0)
+            {
                 break;
-            case FieldNameClash.Undecided:
-                return new SchemaOutcome(new SchemaRefusal(null, nameUndecided), default, _pageCount);
-            default:
-                return new SchemaOutcome(new SchemaRefusal(3755, null), default, _pageCount);
+            }
+        }
+        if (matchedPairIndex < 0)
+        {
+            return new SchemaOutcome(new SchemaRefusal(3755, null), default, _pageCount);
+        }
+        string matchedPairName = pairs[matchedPairIndex].Name;
+        PropertyMap[] remainingMaps = [];
+        if (pairs.Count > 1)
+        {
+            // evidence/r-q106-ready-gate/ddl-check-constraints-and-syntax-accdb-mdb (09167f3967.a1 calls 137 ACCDB, 239 MDB):
+            // dropping one CHECK constraint while others remain updates the table's SingleRow CheckConstraints LvProp on its LVAL page.
+            List<(string Name, string Expression)> remainingPairs = [.. pairs];
+            remainingPairs.RemoveAt(matchedPairIndex);
+            byte[] remainingPayload = CheckConstraintsPayload.Encode(remainingPairs);
+            remainingMaps = [new PropertyMap(PropertySectionKind.ObjectValues, "", [new StoredProperty("CheckConstraints", 0x01, NativeTypes.Memo, remainingPayload)])];
+            byte[] newBlob = PropertyBlob.Encode(["CheckConstraints"], remainingMaps);
+            if (newBlob.Length <= LongValuePlan.InlinePayloadMax || newBlob.Length > LongValuePlan.SingleRowPayloadMax)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"remaining CheckConstraints property blob ({newBlob.Length} bytes) on '{entry.Name}' is outside the recorded SingleRow LVAL range"), default, _pageCount);
+            }
+            var drySource = new PageSource(_cache, dropCheckOverlay);
+            byte[]? oldPageCopy = PinCopy(drySource, oldPlan.First.Page);
+            if (oldPageCopy is null)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"MSysObjects.LvProp LVAL page {oldPlan.First.Page} could not be pinned"), default, _pageCount);
+            }
+            int freeBytes = (int)_d.DataPage.FreeCount.Read(oldPageCopy);
+            int rowCount = (int)_d.DataPage.RowCount.Read(oldPageCopy);
+            if (freeBytes < newBlob.Length + _d.DataPage.SlotEntryBytes || rowCount >= _d.DataPage.WriterSlotLimit
+                || !DataPages.TryAppendRow(oldPageCopy, newBlob, _d, out _, out string? dryAppendFail, lval: true)
+                || !DataPages.TryDeleteSlot(oldPageCopy, oldPlan.First.Row, _d, out dryAppendFail, lval: true)
+                || (int)_d.DataPage.FreeCount.Read(oldPageCopy) < LvalFreeMapStaysAtOrAbove)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"MSysObjects.LvProp LVAL page {oldPlan.First.Page} cannot update remaining CheckConstraints in place"), default, _pageCount);
+            }
         }
 
         IReadOnlyList<SystemRow>? objRows = SystemTables.Read(_cache, _d, _catalog, dropCheckExtent, "MSysObjects",
@@ -10576,7 +10624,7 @@ public sealed partial class SchemaWriter
             r[0].Kind == NativeKind.Long && (int)r[0].Integer == CheckConstraintCatalog.RecordedParentId
             && r[2].Kind == NativeKind.Integer && r[2].Integer == CheckConstraintCatalog.ObjectType
             && r[1].Kind == NativeKind.Text && r[1].Text is { } n
-            && FieldNameComparison.ConstraintNameLookupClashOf(n, pairs[0].Name, _sortOrder, out _) == FieldNameClash.Duplicate
+            && FieldNameComparison.ConstraintNameLookupClashOf(n, matchedPairName, _sortOrder, out _) == FieldNameClash.Duplicate
             && r[3].Kind == NativeKind.Text && r[3].Text is { } fn
             && FieldNameLookupClashOf(fn.TrimEnd('\0'), entry.Name, _sortOrder, out _) == FieldNameClash.Duplicate);
         if (checkRow is null)
@@ -10584,10 +10632,26 @@ public sealed partial class SchemaWriter
             return new SchemaOutcome(new SchemaRefusal(null, $"MSysObjects Type 9 row for CHECK constraint '{request.ConstraintName}' on '{entry.Name}' was not found"), default, _pageCount);
         }
 
+        int publicationsBefore = workspace.Publications.Count;
+        if (remainingMaps.Length > 0 && !workspace.NeedsCloseCommit(_cache) && publicationsBefore > 0)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, "dropping one of multiple CHECK constraints after an earlier non-allocating publication is not recorded (evidence/r-q106-ready-gate/ddl-check-constraints-and-syntax-accdb-mdb records fresh-session and post-allocating sessions only)"), default, _pageCount);
+        }
         AcceptOutcome accepted = workspace.AcceptSchemaChange(
             _cache,
             ObjectSemantics,
-            p => CompileDropCheckConstraint(p, entry.Root, checkRow.Root, dateUpdateBits));
+            p => CompileDropCheckConstraint(p, entry.Root, checkRow.Root, remainingMaps, dateUpdateBits));
+        if (remainingMaps.Length > 0
+            && workspace.Publisher is not null
+            && Published(accepted)
+            && !workspace.NeedsCloseCommit(_cache)
+            && publicationsBefore == 0)
+        {
+            // evidence/r-q106-ready-gate/ddl-check-constraints-and-syntax-accdb-mdb (09167f3967.a1 calls 137 ACCDB:
+            // adb3 DROP CONSTRAINT CK_C2_Pos + Close -> +2 page-0 commits): non-allocating in-place LvProp update
+            // advances page 0 +3586 by +1 at Execute and folds +1 at Close.
+            workspace.MarkFoldedCloseCommitRequired(_cache);
+        }
         return new SchemaOutcome(null, accepted, _pageCount, PublishedAny: Published(accepted));
     }
 
@@ -10595,14 +10659,16 @@ public sealed partial class SchemaWriter
         FileParticipant p,
         RowId tableObjectRow,
         RowId checkObjectRow,
+        PropertyMap[] remainingMaps,
         ulong dateUpdateBits)
     {
         var work = new Work(p);
         var allocator = new PageAllocator(_cache, _d, _pageCount);
         List<uint> releasedAtClose = [];
-        // evidence/r-q44-ddl-alter-types/dropcon-check-accdb-ado & dropcon-check-mdb-ado (page 17):
-        // delete the Type 9 MSysObjects row FIRST, then shrink the table's MSysObjects.LvProp to the 40-byte
-        // Names-only inline blob so vacated bytes on page 17 match ACE byte-for-byte.
+        // evidence/r-q44-ddl-alter-types/dropcon-check-accdb-ado & dropcon-check-mdb-ado (page 17),
+        // evidence/r-q106-ready-gate/ddl-check-constraints-and-syntax-accdb-mdb (09167f3967.a1 calls 137, 148, 239, 254):
+        // delete the Type 9 MSysObjects row FIRST, then either shrink the table's MSysObjects.LvProp to the 40-byte
+        // Names-only inline blob (sole CHECK) or rewrite the remaining CheckConstraints pairs in place on its LVAL page.
         if (!work.Delete(this, _catalog.ObjectTable, checkObjectRow, catalogDelete: true, releasedAtClose: releasedAtClose))
         {
             return work.NotWritten();
@@ -10612,11 +10678,11 @@ public sealed partial class SchemaWriter
             p.Overlay,
             allocator,
             tableObjectRow,
-            [],
+            remainingMaps,
             dateUpdateBits,
             releasedAtClose,
             explicitNames: ["CheckConstraints"],
-            allowShrinkToInline: true))
+            allowShrinkToInline: remainingMaps.Length == 0))
         {
             return work.NotWritten();
         }
@@ -15378,7 +15444,21 @@ public sealed partial class SchemaWriter
                 return work.NotWritten();
             }
             string canonicalChkCol = request.Fields[chkColIdx].Name;
-            string dbText = $"\u0001{(char)request.Name.Length}{request.Name}\u0001{(char)canonicalChkCol.Length}{canonicalChkCol}";
+            string dbText;
+            if (chk.SecondColumnName is not null)
+            {
+                if (!TryMatchFieldName(chk.SecondColumnName, fieldNames, out int chkCol2Idx, out string? chkCol2Undecided) || chkCol2Idx < 0)
+                {
+                    work.Fail(chkCol2Undecided ?? $"CHECK constraint '{chk.Name}' names second column '{chk.SecondColumnName}', which table '{request.Name}' does not have");
+                    return work.NotWritten();
+                }
+                string canonicalChkCol2 = request.Fields[chkCol2Idx].Name;
+                dbText = $"\u0001{(char)request.Name.Length}{request.Name}\u0002{(char)canonicalChkCol.Length}{canonicalChkCol}{(char)canonicalChkCol2.Length}{canonicalChkCol2}";
+            }
+            else
+            {
+                dbText = $"\u0001{(char)request.Name.Length}{request.Name}\u0001{(char)canonicalChkCol.Length}{canonicalChkCol}";
+            }
             string? connFail = null;
             if (!TryEncodeCompressedLatin1Text(dbText, out byte[]? dbPayload, out string? dbFail)
                 || !TryEncodeCompressedLatin1Text(chk.Expression.Trim(), out byte[]? connPayload, out connFail))
@@ -17040,14 +17120,12 @@ public sealed partial class SchemaWriter
                 // evidence/r-oledb-odbc/create-accdb (da5b2f3076.a1, page 46 row 6),
                 // evidence/r-oledb-odbc/create-mdb (9313b42430.a1, page 23 row 6),
                 // evidence/r-oledb-odbc/create-v2-accdb (551b9eab3f.a1, page 46 row 6),
-                // evidence/r-oledb-odbc/create-v2-mdb (9cf03f6cfa.a1, page 23 row 6):
-                // in a shared ADO session, when a table with Inline MSysObjects.LvProp appends CheckConstraints and
-                // MSysObjects.LvProp FreeMap holds 1 existing LVAL page with room, ACE appends onto that shared LVAL page
-                // without allocating a new page.
-                if (oldPlan is null)
-                {
-                    return new SchemaRefusal(null, $"ALTER TABLE ADD CONSTRAINT CHECK on table '{entry.Name}' with null MSysObjects.LvProp sharing LVAL page {freePages[0]} is not recorded (evidence/r-oledb-odbc/create-accdb, evidence/r-oledb-odbc/create-mdb record Inline MSysObjects.LvProp)");
-                }
+                // evidence/r-oledb-odbc/create-v2-mdb (9cf03f6cfa.a1, page 23 row 6),
+                // evidence/r-q106-ready-gate/ddl-check-constraints-and-syntax-accdb-mdb (09167f3967.a1 calls 47 ACCDB,
+                // 208 MDB: CDao2 has null LvProp and appends CheckConstraints onto shared LVAL page 48/25):
+                // in a shared ADO session, when a table with null or Inline MSysObjects.LvProp appends CheckConstraints
+                // and MSysObjects.LvProp FreeMap holds 1 existing LVAL page with room, ACE appends onto that shared LVAL
+                // page without allocating a new page.
                 if (isExclusiveSession)
                 {
                     return new SchemaRefusal(null, $"ALTER TABLE ADD CONSTRAINT CHECK sharing MSysObjects.LvProp LVAL page {freePages[0]} in an exclusive session is not recorded (evidence/r-oledb-odbc/create-accdb, evidence/r-oledb-odbc/create-mdb record shared ADO sessions)");
