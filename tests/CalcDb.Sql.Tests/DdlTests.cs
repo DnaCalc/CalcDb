@@ -1333,8 +1333,9 @@ public sealed class DdlTests
 
         byte[] before = db.Image.Snapshot();
         // out-of-scope DDL forms stay refused by name (or ACE 3289 for DAO CHECK) without writing.
-        // ADO DROP CONSTRAINT on PK is unrecorded (DAO PK drop is recorded in r-q44/dropcon-pk-empty-accdb-dao).
-        AssertNotModelled(db, "ALTER TABLE T DROP CONSTRAINT PK_T", "NotModelled.DdlAlterTable", ActionErrorSource.Ado);
+        // Shared depth-0 empty-table ADO DROP CONSTRAINT on PK/UNIQUE/FK is recorded in evidence/r-q107-ready-gate/ddl-alter-column-and-constraint-edges-accdb-mdb (12d4695c51.a1);
+        // populated / non-last ADO DROP CONSTRAINT on PK stays refused in SchemaWriter.
+        AssertNotModelled(db, "ALTER TABLE T DROP CONSTRAINT PK_T", "NotModelled.SchemaWriter", ActionErrorSource.Ado);
         // Populated self-referencing ALTER TABLE FK reaches SchemaWriter and refuses by name (only empty SelfB is recorded in 354891b4ce.a1).
         AssertNotModelled(db, "ALTER TABLE T ADD CONSTRAINT FK_T FOREIGN KEY (id) REFERENCES T (id)", "NotModelled.SchemaWriter");
         AssertAceError(db, "CREATE TABLE Ck (n LONG, CONSTRAINT CK_N CHECK (n > 0))", 3289);
@@ -1581,9 +1582,8 @@ public sealed class DdlTests
         AssertNotModelled(db, "ALTER TABLE TUq ADD CONSTRAINT FK_TU_U FOREIGN KEY (U) REFERENCES P2(ID)", "NotModelled.SchemaWriter");
         // Second FK referencing the same parent P is now recorded in evidence/r-q54-excl-ddl-ix-cmd/second-fk-negid-and-lvalchild-accdb and second-fk-negid-and-lvalchild-mdb.
         AssertAceError(db, "ALTER TABLE T2 ADD CONSTRAINT FK_T2_P2 FOREIGN KEY (K) REFERENCES P2(ID)", 3379);
-        // ADO DROP CONSTRAINT on FK is unrecorded (DAO FK drop is recorded in r-q44/dropcon-fk-accdb-dao & mdb-dao),
-        // and held parent table refuses DROP CONSTRAINT FK by name before rewriting the parent TableDef.
-        AssertNotModelled(db, "ALTER TABLE C DROP CONSTRAINT FK_C_P", "NotModelled.DdlAlterTable", ActionErrorSource.Ado);
+        // Shared depth-0 ADO DROP CONSTRAINT on FK is now recorded in evidence/r-q107-ready-gate/ddl-alter-column-and-constraint-edges-accdb-mdb (12d4695c51.a1);
+        // held parent table refuses DROP CONSTRAINT FK by name before rewriting the parent TableDef.
         var lockedFkParent = new LockedTableDatabase(db, "P");
         AssertNotModelled(lockedFkParent, "ALTER TABLE C DROP CONSTRAINT FK_C_P", "NotModelled.DdlTableInUsePrecedence");
         Assert.Equal(beforeRefusals, db.Image.Snapshot());

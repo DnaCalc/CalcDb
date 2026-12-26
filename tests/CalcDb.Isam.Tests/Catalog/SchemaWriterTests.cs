@@ -1474,12 +1474,14 @@ public sealed partial class SchemaWriterTests
             // draft Decimal on Jet 4 MDB DAO route stays refused by name.
             Assert.Null(w.Check(new("T", [Long("n")], SchemaRoute.Dao)));
             Assert.NotNull(w.Check(new("T", [new("D", NewFieldType.Decimal, Precision: 18, Scale: 2)], SchemaRoute.Dao))?.NotWritten);
-            // Unrecorded Jet 4 MDB column types (COUNTER(seed, inc), ADO VARBINARY, bare DECIMAL) stay refused by name;
-            // explicit ADO DECIMAL(p, s) (evidence/r-q36-publication-bytes/create-nullfix-mdb) and SQL VARBINARY
-            // (evidence/r-q51-codecs-props-compact/bin-desc-keys-mdb, seek-args-binary-mdb) are recorded on Jet 4 MDB.
+            // Unrecorded Jet 4 MDB column types (COUNTER(seed, inc), bare DECIMAL, and ADO VARBINARY with Required/DEFAULT) stay refused by name;
+            // explicit ADO DECIMAL(p, s) (evidence/r-q36-publication-bytes/create-nullfix-mdb), SQL VARBINARY
+            // (evidence/r-q51-codecs-props-compact/bin-desc-keys-mdb, seek-args-binary-mdb), and plain nullable unindexed ADO VARBINARY
+            // (evidence/r-q104-ready-gate/dao-recordcount-fetchfailure-and-fieldtype-edges-accdb-mdb db321fee93.a1 step 280) are recorded on Jet 4 MDB.
             Assert.Contains("Jet 4 MDB", w.Check(new("T", [new("ID", NewFieldType.Counter, Seed: 100, Increment: 5)], SchemaRoute.Sql))?.NotWritten);
             Assert.Null(w.Check(new("T", [new("B", NewFieldType.VarBinary, Size: 16)], SchemaRoute.Sql)));
-            Assert.Contains("Jet 4 MDB", w.Check(new("T", [new("B", NewFieldType.VarBinary, Size: 16)], SchemaRoute.Ado))?.NotWritten);
+            Assert.Null(w.Check(new("T", [new("B", NewFieldType.VarBinary, Size: 16)], SchemaRoute.Ado)));
+            Assert.Contains("Jet 4 MDB", w.Check(new("T", [new("B", NewFieldType.VarBinary, Size: 16)], SchemaRoute.Ado, Indexes: [new("IX_B", ["B"], PrimaryKey: false, Unique: true)]))?.NotWritten);
             Assert.Null(w.Check(new("T", [new("D", NewFieldType.Decimal, Precision: 18, Scale: 2)], SchemaRoute.Ado)));
             Assert.Contains("Jet 4 MDB", w.Check(new("T", [new("B", NewFieldType.Decimal, Precision: 18, Scale: 0, ImplicitDecimalPrecision: true)], SchemaRoute.Ado))?.NotWritten);
             // Duplicate-field 3380 rollback on MDB stays refused by name (no writes).
@@ -2324,13 +2326,14 @@ public sealed partial class SchemaWriterTests
             Assert.False(alterCascade.PublishedAny);
             Assert.NotNull(alterCascade.Refused?.NotWritten);
 
-            // Self-reference on ADO CREATE TABLE remains unrecorded (SQL CREATE TABLE and ALTER TABLE self-ref are recorded in 354891b4ce.a1).
-            SchemaOutcome selfCreateAdo = session.Writer().CreateTable(
+            // Self-reference on ADO CREATE TABLE is now recorded in evidence/r-q107-ready-gate/ddl-fk-multi-unnamed-and-notnull-accdb-mdb (193db78bf7.a1 C_Self_Ado);
+            // ADO self-reference with ON DELETE CASCADE remains unrecorded and refuses without writing.
+            SchemaOutcome selfCreateAdoCascade = session.Writer().CreateTable(
                 session.Workspace,
-                new("S1", [Long("ID"), Long("K")], SchemaRoute.Ado, [new("PK_S1", ["ID"], PrimaryKey: true)], new NewForeignKey("FK_S1", ["K"], "S1", ["ID"])),
+                new("S1", [Long("ID"), Long("K")], SchemaRoute.Ado, [new("PK_S1", ["ID"], PrimaryKey: true)], new NewForeignKey("FK_S1", ["K"], "S1", ["ID"], OnDeleteCascade: true)),
                 2, 2);
-            Assert.False(selfCreateAdo.Succeeded);
-            Assert.False(selfCreateAdo.PublishedAny);
+            Assert.False(selfCreateAdoCascade.Succeeded);
+            Assert.False(selfCreateAdoCascade.PublishedAny);
 
             // Non-Long FK column, non-PK UNIQUE parent target, 0-PK child CREATE TABLE, and duplicate name on child refuse without writing.
             SchemaOutcome textFk = session.Writer().AddForeignKey(

@@ -154,9 +154,10 @@ public sealed class Wave46TrackASqlTests
                 Assert.Equal("NotModelled.SchemaWriter", addDblExec.Failure?.NotModelled);
             }
 
-            // Unrecorded ADD COLUMN DOUBLE combinations (NOT NULL, DEFAULT, ADO) stay refused in DdlBinder.
-            Assert.Null(DdlBinder.Prepare("ALTER TABLE CH ADD COLUMN D2 DOUBLE NOT NULL", db, out SqlFailure? nnDblFail));
-            Assert.Equal("NotModelled.DdlAlterTable", nnDblFail?.NotModelled);
+            // Unrecorded ADD COLUMN DOUBLE combinations (ADO, DEFAULT) and SINGLE NOT NULL stay refused in DdlBinder;
+            // SQL ADD COLUMN DOUBLE NOT NULL is now recorded in evidence/r-q107-ready-gate/ddl-alter-column-and-constraint-edges-accdb-mdb (12d4695c51.a1 calls 54, 239).
+            Assert.Null(DdlBinder.Prepare("ALTER TABLE CH ADD COLUMN D2 SINGLE NOT NULL", db, out SqlFailure? nnSngFail));
+            Assert.Equal("NotModelled.DdlAlterTable", nnSngFail?.NotModelled);
             Assert.Null(DdlBinder.Prepare("ALTER TABLE CH ADD COLUMN D2 DOUBLE", db, out SqlFailure? adoDblFail, SchemaRoute.Ado));
             Assert.Equal("NotModelled.DdlAlterTable", adoDblFail?.NotModelled);
         }

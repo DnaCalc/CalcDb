@@ -186,14 +186,16 @@ public sealed class Wave143R85ChainedAlterColumnTests
         ExpectRefused(db, "ALTER TABLE TFixedTxt ALTER COLUMN FixCode MEMO", "NotModelled.SchemaWriter"); // fixed-width NCHAR -> MEMO
         ExpectRefused(db, "ALTER TABLE TDelMap ALTER COLUMN [Note] MEMO", "NotModelled.SchemaWriter"); // map page with deleted slot + TEXT -> MEMO
 
-        // Unrecorded narrowing / combined NOT NULL / LvProp-boundary neighbours (SQL DOUBLE -> LONG is now admitted per evidence/r-q100-ready-gate/ddl-alter-and-multidrop-edges-accdb-mdb):
+        // Unrecorded narrowing / combined NOT NULL / LvProp-boundary neighbours (SQL DOUBLE -> LONG is admitted per
+        // evidence/r-q100-ready-gate/ddl-alter-and-multidrop-edges-accdb-mdb; SQL TEXT narrow + NOT NULL, ADO TEXT widen + NOT NULL,
+        // and existing Required-only LvProp / Null rows on TEXT widen + NOT NULL are admitted per
+        // evidence/r-q107-ready-gate/ddl-alter-column-and-constraint-edges-accdb-mdb 12d4695c51.a1):
         ExpectRefused(db, "ALTER TABLE T ALTER COLUMN D LONG", "NotModelled.SchemaWriter", ActionErrorSource.Ado); // ADO DOUBLE -> LONG
-        ExpectRefused(db, "ALTER TABLE T ALTER COLUMN Code TEXT(5) NOT NULL", "NotModelled.DdlAlterTable"); // TEXT narrow + NOT NULL
         ExpectRefused(db, "ALTER TABLE T ALTER COLUMN Code TEXT(30) NULL", "NotModelled.DdlAlterTable"); // TEXT widen + NULL
-        ExpectRefused(db, "ALTER TABLE T ALTER COLUMN Code TEXT(30) NOT NULL", "NotModelled.SchemaWriter", ActionErrorSource.Ado); // ADO TEXT widen + NOT NULL
+        ExpectRefused(db, "ALTER TABLE T ALTER COLUMN Code TEXT(5) NULL", "NotModelled.SchemaWriter", ActionErrorSource.Ado); // ADO non-overflowing TEXT narrow + NULL
         ExpectRefused(db, "ALTER TABLE T ALTER COLUMN LongName TEXT(30) NOT NULL", "NotModelled.SchemaWriter"); // 8-char column name => 65-byte LvProp (> inline 64)
-        ExpectRefused(db, "ALTER TABLE TLv ALTER COLUMN Code TEXT(30) NOT NULL", "NotModelled.SchemaWriter"); // existing LvProp + widen NOT NULL
-        ExpectRefused(db, "ALTER TABLE TNullCode ALTER COLUMN Code TEXT(30) NOT NULL", "NotModelled.SchemaWriter"); // existing Null row + widen NOT NULL (Finding #1)
+        ExpectRefused(db, "ALTER TABLE TLv ALTER COLUMN Code TEXT(30) NOT NULL", "NotModelled.SchemaWriter"); // existing LvProp for another column + widen NOT NULL
+        ExpectRefused(db, "ALTER TABLE TChk ALTER COLUMN Code TEXT(30) NOT NULL", "NotModelled.SchemaWriter"); // existing ObjectValues (CHECK) LvProp + widen NOT NULL
         ExpectRefused(db, "ALTER TABLE TFixedTxt ALTER COLUMN FixCode TEXT(30) NOT NULL", "NotModelled.DdlAlterTable"); // fixed-width NCHAR + widen NOT NULL (Finding #3)
 
         // Unrecorded DOUBLE NOT NULL neighbours:
@@ -215,13 +217,14 @@ public sealed class Wave143R85ChainedAlterColumnTests
             Assert.Equal(before65, db65.Image.Snapshot());
         }
 
-        // Jet 4 MDB neighbours stay cleanly refused (SQL TEXT -> MEMO is now recorded by r-q100 calls 269, 279; ADO stays refused):
+        // Jet 4 MDB neighbours stay cleanly refused (SQL TEXT -> MEMO is recorded by r-q100 calls 269, 279;
+        // shared MDB SQL/ADO TEXT widen + NOT NULL is recorded by r-q107 12d4695c51.a1; ADO non-overflowing TEXT narrow stays refused):
         using (var mdb = new WritableSqlFixture(EmptyMdbSha))
         {
             Assert.True(ActionExecutor.Execute("CREATE TABLE TM (ID LONG CONSTRAINT PK_TM PRIMARY KEY, Code TEXT(10), Amt DOUBLE, [Note] TEXT(20))", mdb).Succeeded);
             byte[] mdbSnap = mdb.Image.Snapshot();
             ExpectRefused(mdb, "ALTER TABLE TM ALTER COLUMN [Note] MEMO", "NotModelled.SchemaWriter", ActionErrorSource.Ado);
-            ExpectRefused(mdb, "ALTER TABLE TM ALTER COLUMN Code TEXT(30) NOT NULL", "NotModelled.SchemaWriter");
+            ExpectRefused(mdb, "ALTER TABLE TM ALTER COLUMN Code TEXT(5) NOT NULL", "NotModelled.SchemaWriter", ActionErrorSource.Ado);
             ExpectRefused(mdb, "ALTER TABLE TM ALTER COLUMN Amt DOUBLE NOT NULL", "NotModelled.SchemaWriter");
             Assert.Equal(mdbSnap, mdb.Image.Snapshot());
         }
