@@ -549,4 +549,28 @@ public sealed unsafe class DaoFieldValidationPutTests : IDisposable
             Marshal.FreeBSTR(excep.HelpFile);
         }
     }
+
+    [Theory]
+    [InlineData(DbVersion120)]
+    [InlineData(64)]
+    public void Attached_field_ValidationRule_put_CDec_wrong_arity_returns_dao_3320(int version)
+    {
+        // evidence/r-q108-ready-gate/expr-functions-contexts-and-complex-edges-accdb-mdb (1e75b79cd3.a1
+        // calls 193 ACCDB & 737 MDB): `f.ValidationRule = "CDec([X]) > 0"` fails DAO 3320 (0x800A0CF8, DAO.Field).
+        string ext = version == DbVersion120 ? "accdb" : "mdb";
+        string path = Path.Combine(_dir, $"val-cdec-3320.{ext}");
+        DBEngineObject eng = CreateEngine();
+        DatabaseObject db = Recover<DatabaseObject>(Method(eng, "CreateDatabase", path, DbLangGeneral, version));
+        Assert.Null(Method(db, "Execute", "CREATE TABLE T (ID LONG CONSTRAINT PK_T PRIMARY KEY, X DOUBLE)", DbFailOnError).Failure);
+        TableDefObject td = Recover<TableDefObject>(Get(Recover<DefinitionCollection>(Get(db, "TableDefs")), "Item", "T"));
+        DefinitionFieldObject fx = Recover<DefinitionFieldObject>(Get(Recover<DefinitionCollection>(Get(td, "Fields")), "Item", "X"));
+
+        CallResult put = Put(fx, "ValidationRule", "CDec([X]) > 0");
+        Assert.NotNull(put.Failure);
+        Assert.Equal(FailureKind.Dao, put.Failure!.Kind);
+        Assert.Equal(unchecked((int)0x800A0CF8), put.Failure.Scode);
+        Assert.Equal("DAO.Field", put.Failure.Source);
+        Assert.Equal("Wrong number of arguments used with function in table-level validation expression.", put.Failure.Description);
+        Assert.Null(Method(db, "Close").Failure);
+    }
 }

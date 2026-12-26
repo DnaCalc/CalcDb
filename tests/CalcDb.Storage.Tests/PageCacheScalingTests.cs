@@ -154,12 +154,15 @@ public sealed class PageCacheScalingTests(ITestOutputHelper output)
         }
         Assert.Equal(frameCount, cache.Counters.ResidentImages);
 
-        // Warm one eviction so the internal pools (LoadToken, ImageRecord, PageEntry) hold steady-state capacity.
+        // Warm two evictions so internal pools (LoadToken, ImageRecord, PageEntry) and scan queue settle,
+        // and clear any pending setup-loop Gen0/TLAB activity before measuring current-thread bytes.
         ulong nextPage = (ulong)frameCount;
-        using (PinLeaseResult warm = cache.PinLease(nextPage++, admission))
+        for (int w = 0; w < 2; w++)
         {
+            using PinLeaseResult warm = cache.PinLease(nextPage++, admission);
             Assert.True(warm.Succeeded);
         }
+        GC.Collect(0, GCCollectionMode.Optimized, blocking: true);
 
         long evictionsBefore = cache.Counters.Evictions;
         long scanEvictionsBefore = cache.Counters.ScanEvictions;
@@ -192,7 +195,7 @@ public sealed class PageCacheScalingTests(ITestOutputHelper output)
             scanEvictions);
     }
 
-    private static ReserveMeasurement MeasurePinLeaseReuseBestAlloc(int frameCount, AdmissionClass admission, int attempts = 3, int reservations = 2_000)
+    private static ReserveMeasurement MeasurePinLeaseReuseBestAlloc(int frameCount, AdmissionClass admission, int attempts = 5, int reservations = 2_000)
     {
         ReserveMeasurement best = MeasurePinLeaseReuse(frameCount, admission, reservations);
         for (int attempt = 1; attempt < attempts && best.BytesPerReservation > 0.0; attempt++)

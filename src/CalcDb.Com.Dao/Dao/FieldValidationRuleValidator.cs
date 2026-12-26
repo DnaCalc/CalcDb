@@ -132,6 +132,12 @@ internal static class FieldValidationRuleValidator
                     "DAO.Field",
                     $"Unknown function '{unknownFunction}' in validation expression or default value on '{tableName}.{column.Name}'.");
             }
+            if (bindFailure is { Phase: ExpressionPhase.Bind, Number: 3320 })
+            {
+                // evidence/r-q108-ready-gate/expr-functions-contexts-and-complex-edges-accdb-mdb (1e75b79cd3.a1
+                // calls 193 ACCDB & 737 MDB): `CDec([X]) > 0` fails DAO 3320 (0x800A0CF8, DAO.Field).
+                return Failure.Dao(3320, "DAO.Field", bindFailure.Message);
+            }
             return Failure.NotImplemented($"Field.ValidationRule put that fails binding ({bindFailure?.Number}: {bindFailure?.Message}; not recorded in r-q37-valrule-put)");
         }
 
