@@ -956,11 +956,13 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
         refusal = null;
         if (_context.IsMdb)
         {
-            // evidence/r-ado-1b/fields-meta-mdb: MDB SQL SELECT records OLE (205) only on Recordset.Open
+            // evidence/r-ado-1b/fields-meta-mdb: MDB SQL SELECT records OLE (205) on Recordset.Open
             // Server ForwardOnly ReadOnly (2, 0, 1) and Client Static ReadOnly (3, 3, 1).
-            if (adoType == 205
-                && _context.Route == AdoSelectRoute.RecordsetOpenSql
-                && (_context.CursorLocation, _context.CursorType, _context.LockType) is (2, 0, 1) or (3, 3, 1))
+            // evidence/r-q109-ready-gate/lock-xproc-v12-and-adox-persist-edges-accdb-mdb (8efbd67ea8.a1
+            // calls 426-430, 439-454): MDB SQL SELECT records Binary (204) on Recordset.Open Client Static ReadOnly (3, 3, 1).
+            if (_context.Route == AdoSelectRoute.RecordsetOpenSql
+                && ((adoType == 205 && (_context.CursorLocation, _context.CursorType, _context.LockType) is (2, 0, 1) or (3, 3, 1))
+                    || (adoType == 204 && (_context.CursorLocation, _context.CursorType, _context.LockType) is (3, 3, 1))))
             {
                 return true;
             }

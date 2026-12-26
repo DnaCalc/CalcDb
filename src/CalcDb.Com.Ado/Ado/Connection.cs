@@ -1148,8 +1148,8 @@ internal sealed unsafe class ConnectionObject : AdoObject
         return ErrorPublication.ToExcepInfo(f, info);
     }
 
-    /// <summary>Mode values accepted on a closed Connection in the records (prop-modes, error-open-failures, r-q41-create-session-counter/excl-open-ado-*, evidence/r-q104-ready-gate/lock-xproc-compact-and-ddl-under-ado-accdb-mdb 41c3afcc2c.a1 calls b:61, b:188); 99 is refused 0x800A0C93.</summary>
-    private static readonly int[] AskedModes = [1, 2, 3, 5, 11, 12, 15, 16, 19];
+    /// <summary>Mode values accepted on a closed Connection in the records (prop-modes, error-open-failures, r-q41-create-session-counter/excl-open-ado-*, evidence/r-q104-ready-gate/lock-xproc-compact-and-ddl-under-ado-accdb-mdb 41c3afcc2c.a1 calls b:61, b:188, evidence/r-q109-ready-gate/lock-xproc-v12-and-adox-persist-edges-accdb-mdb 8efbd67ea8.a1 calls b:80, b:91, b:186, b:197); 99 is refused 0x800A0C93.</summary>
+    private static readonly int[] AskedModes = [1, 2, 3, 4, 5, 8, 11, 12, 15, 16, 19];
 
     private static readonly OperationTable Operations = new OperationTable(Decl)
         .Get("State", (self, args) => ((ConnectionObject)self).GetState())
@@ -3186,7 +3186,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
 
             bool defaultMode = csMode is null && request.ModeSnapshot == 0 && !request.PropsModeModified;
             int effectiveMode = csMode ?? (request.ModeSnapshot != 0 ? request.ModeSnapshot : request.PropsModeModified ? request.PropsModeValue : 16);
-            if (effectiveMode is 2 or 5 or 11 or 15)
+            if (effectiveMode is 2 or 4 or 5 or 11 or 15)
             {
                 DisposeValues(initValues);
                 return new AsyncOpenOutcome
@@ -3197,7 +3197,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
                     Description = MultipleStepDescription,
                 };
             }
-            if (effectiveMode is not (1 or 3 or 12 or 16 or 19))
+            if (effectiveMode is not (1 or 3 or 8 or 12 or 16 or 19))
             {
                 DisposeValues(initValues);
                 return new AsyncOpenOutcome { Kind = AsyncOpenOutcomeKind.Refusal, Refusal = Failure.NotImplemented($"Connection.Open with Mode={effectiveMode} (not asked)") };
@@ -3378,25 +3378,53 @@ internal sealed unsafe class ConnectionObject : AdoObject
             }
 
             bool exclusive = effectiveMode == 12;
+            bool shareDenyWrite = effectiveMode == 8;
             bool readOnly = effectiveMode == 1;
             if (FileSessionPool.FindCoordinator(full) is { } existingCoord
-                && existingCoord.HasExclusiveConflict(EngineKind.Ado, exclusive, readOnly, out EngineKind holderKind, out bool holderExclusive, out bool holderReadOnly, out FileFormat? conflictFormat))
+                && existingCoord.HasExclusiveConflict(EngineKind.Ado, exclusive || shareDenyWrite, readOnly, out EngineKind holderKind, out bool holderExclusive, out bool holderReadOnly, out FileFormat? conflictFormat))
             {
                 DisposeValues(initValues);
-                return BuildExclusiveConflictOutcome(dataSource, exclusive, readOnly, persistSecurityInfo, holderKind, holderExclusive, holderReadOnly, conflictFormat);
+                return BuildExclusiveConflictOutcome(dataSource, full, exclusive, shareDenyWrite, readOnly, persistSecurityInfo, holderKind, holderExclusive, holderReadOnly, conflictFormat);
             }
 
-            Admission admission = (exclusive, readOnly) switch
+            Admission admission = (exclusive, shareDenyWrite, readOnly) switch
             {
-                (true, false) => Admission.Exclusive,
-                (true, true) => Admission.ReaderOnly,
-                (false, false) => Admission.SharedReadWrite,
-                (false, true) => Admission.SharedReadOnly,
+                (true, _, false) => Admission.Exclusive,
+                (true, _, true) => Admission.ReaderOnly,
+                (false, true, _) => Admission.SingleWriterShareRead,
+                (false, false, false) => Admission.SharedReadWrite,
+                (false, false, true) => Admission.SharedReadOnly,
             };
             if (SessionFile.Open(full, admission, out OpenResult opened) is not { } file)
             {
                 DisposeValues(initValues);
+                if ((exclusive || shareDenyWrite)
+                    && opened.SharingViolation
+                    && LockFile.TryReadActiveSharedHolder(full, out string? lockUser, out string? lockMachine))
+                {
+                    // evidence/r-q109-ready-gate/lock-xproc-v12-and-adox-persist-edges-accdb-mdb (8efbd67ea8.a1
+                    // calls b:70, b:92 ACCDB; b:176, b:198 Jet 4 MDB): ADO Mode=12 (adModeShareExclusive) and
+                    // Mode=8 (adModeShareDenyWrite) against a live cross-process DAO shared RW holder fail
+                    // 0x80004005 (helpContext=5003045, IID_IDBInitialize). Classify ACCDB vs Jet 4 MDB by reading
+                    // the 4096-byte header under SharedReadOnly (which shares with a DAO RW holder), falling back
+                    // to the lockfile extension only if the OS sharing mode also blocks read-only inspection.
+                    bool isAccdb = TryClassifyIsAceHeader(full)
+                        ?? LockFile.PathFor(full).EndsWith(".laccdb", StringComparison.OrdinalIgnoreCase);
+                    return BuildSharedHolderConflictOutcome(isAccdb, lockUser!, lockMachine!, persistSecurityInfo);
+                }
                 return new AsyncOpenOutcome { Kind = AsyncOpenOutcomeKind.Refusal, Refusal = Failure.NotImplemented($"Connection.Open when the file cannot be opened for reading (Win32 {opened.NativeError}, sharing violation {opened.SharingViolation})") };
+            }
+            if (shareDenyWrite)
+            {
+                file.Dispose();
+                DisposeValues(initValues);
+                return new AsyncOpenOutcome
+                {
+                    Kind = AsyncOpenOutcomeKind.Refusal,
+                    Refusal = Failure.NotModelled(
+                        "NotModelled.AdoModeShareDenyWriteUnheld",
+                        "Connection.Open with Mode=8 (adModeShareDenyWrite) on an unheld file is not recorded"),
+                };
             }
 
             byte[] headerBytes = new byte[4096];
@@ -3496,7 +3524,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
                 freshCore.DisposeAll();
                 FileSessionPool.ReleaseCoordinatorIfEmpty(coordinator);
                 DisposeValues(initValues);
-                return BuildExclusiveConflictOutcome(dataSource, exclusive, readOnly, persistSecurityInfo, raceHolderKind, raceHolderExclusive, raceHolderReadOnly, raceConflictFormat);
+                return BuildExclusiveConflictOutcome(dataSource, full, exclusive, shareDenyWrite, readOnly, persistSecurityInfo, raceHolderKind, raceHolderExclusive, raceHolderReadOnly, raceConflictFormat);
             }
             SharedComSession shared = AdoFilePool.Register(full, freshCore);
 
@@ -5918,9 +5946,49 @@ internal sealed unsafe class ConnectionObject : AdoObject
         map[key] = value;
     }
 
+    private static bool? TryClassifyIsAceHeader(string fullPath)
+    {
+        if (SessionFile.Open(fullPath, Admission.SharedReadOnly, out _) is not { } peekFile)
+        {
+            return null;
+        }
+        using (peekFile)
+        {
+            byte[] header = new byte[4096];
+            if (peekFile.GetExtent() < (ulong)header.Length
+                || peekFile.ReadAt(0, header).Status != TransferStatus.Complete)
+            {
+                return null;
+            }
+            return ProfileSelector.Select(header, out FileProfile? profile) == ProfileRefusal.None && profile is not null
+                ? profile.IsAce
+                : null;
+        }
+    }
+
+    private static AsyncOpenOutcome BuildSharedHolderConflictOutcome(
+        bool isAccdb,
+        string lockUser,
+        string lockMachine,
+        bool persistSecurityInfo) =>
+        new()
+        {
+            Kind = AsyncOpenOutcomeKind.FailAce,
+            PersistSecurityInfo = persistSecurityInfo,
+            Scode = HResultFail,
+            Description = isAccdb
+                ? $"You attempted to open a database that is already opened by user '{lockUser}' on machine '{lockMachine}'. Try again when the database is available."
+                : "Could not use ''; file already in use.",
+            HelpContext = 5003045,
+            SqlState = "3045",
+            NativeError = isAccdb ? -534643712 : -67044352,
+        };
+
     private static AsyncOpenOutcome BuildExclusiveConflictOutcome(
         string dataSource,
+        string fullPath,
         bool exclusive,
+        bool shareDenyWrite,
         bool readOnly,
         bool persistSecurityInfo,
         EngineKind holderKind,
@@ -5928,7 +5996,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
         bool holderReadOnly,
         FileFormat? conflictFormat)
     {
-        if (holderKind == EngineKind.Dao && holderExclusive && !holderReadOnly && !exclusive && !readOnly)
+        if (holderKind == EngineKind.Dao && holderExclusive && !holderReadOnly && !exclusive && !shareDenyWrite && !readOnly)
         {
             bool isAceConflict = conflictFormat != FileFormat.Jet4;
             return new AsyncOpenOutcome
@@ -5942,11 +6010,23 @@ internal sealed unsafe class ConnectionObject : AdoObject
                 NativeError = isAceConflict ? -534643712 : -67044352,
             };
         }
+        if (holderKind == EngineKind.Dao
+            && !holderExclusive
+            && !holderReadOnly
+            && (exclusive || shareDenyWrite)
+            && LockFile.TryReadActiveSharedHolder(fullPath, out string? lockUser, out string? lockMachine))
+        {
+            // evidence/r-q109-ready-gate/lock-xproc-v12-and-adox-persist-edges-accdb-mdb (8efbd67ea8.a1
+            // calls b:70, b:92 ACCDB; b:176, b:198 Jet 4 MDB): ADO Mode=12 or Mode=8 against an active
+            // DAO shared RW holder fails 0x80004005 (helpContext=5003045, IID_IDBInitialize).
+            bool isAccdb = conflictFormat != FileFormat.Jet4;
+            return BuildSharedHolderConflictOutcome(isAccdb, lockUser!, lockMachine!, persistSecurityInfo);
+        }
         return new AsyncOpenOutcome
         {
             Kind = AsyncOpenOutcomeKind.Refusal,
-            Refusal = Failure.NotImplemented(exclusive
-                ? "Connection.Open with Mode=12 while the file is already open in this process (conflict not recorded)"
+            Refusal = Failure.NotImplemented(exclusive || shareDenyWrite
+                ? $"Connection.Open with Mode={(shareDenyWrite ? 8 : 12)} while the file is already open in this process (conflict not recorded)"
                 : "Connection.Open while the file is already open exclusively in this process (conflict not recorded)"),
         };
     }
