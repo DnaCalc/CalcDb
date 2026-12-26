@@ -406,13 +406,19 @@ public sealed unsafe class Wave142AdoTableDirectSeekAbsPageFabricatedTests : IDi
         Assert.Equal(unchecked((int)0x800A0CB3), Fail(Put(rsFwd, "AbsolutePage", 1)).Scode);
         OkVoid(Method(rsFwd, "Close"));
 
-        // Server TableDirect read-only (2, 1, 1, 512) refuses Index/Seek (only (2, 1, 3, 512) is recorded in c092001e29.a1).
+        // Server TableDirect read-only (2, 1, 1, 512): Index put and Seek are recorded in evidence/r-sort-3/ado-order-seek-accdb
+        // (cc19e0a086.a1 seq 30-247); Index get on (2, 1, 1, 512) remains unrecorded (E_NOTIMPL).
         AdoRecordsetObject rsTdRo = CreateRecordset();
         OkVoid(Method(rsTdRo, "Open", "Items", cn, AdOpenKeyset, AdLockReadOnly, AdCmdTableDirect));
         Assert.Equal(HResults.E_NOTIMPL, Fail(Get(rsTdRo, "Index")).Scode);
-        Assert.Equal(HResults.E_NOTIMPL, Fail(Put(rsTdRo, "Index", "ix_code")).Scode);
-        Assert.Equal(HResults.E_NOTIMPL, Fail(Method(rsTdRo, "Seek", "A", AdSeekFirstEQ)).Scode);
+        OkVoid(Put(rsTdRo, "Index", "ix_code"));
+        OkVoid(Method(rsTdRo, "Seek", "A", AdSeekFirstEQ));
+        Assert.False(BoolVal(Get(rsTdRo, "EOF")));
         OkVoid(Method(rsTdRo, "Close"));
+
+        // Server TableDirect pessimistic (2, 1, 2, 512) refuses at Open by name.
+        AdoRecordsetObject rsTdPess = CreateRecordset();
+        AssertNotModelled(Method(rsTdPess, "Open", "Items", cn, AdOpenKeyset, 2, AdCmdTableDirect), "NotModelled.AdoCursorLock");
 
         // Server TableDirect (2, 1, 3, 512) negative boundaries on ACCDB.
         AdoRecordsetObject rsTd = CreateRecordset();

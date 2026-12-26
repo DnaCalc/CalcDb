@@ -3667,13 +3667,15 @@ internal sealed unsafe class RecordsetObject : AdoObject
             // non-TableDirect (adCmdText) Index put fails 0x800A0CB3 (ADODB.Recordset) without adding to Connection.Errors.
             return FailAdo(AdoErrors.IndexNotSupported);
         }
+        // evidence/r-q85-ready-gate/ado-tabledirect-index-seek-and-absolutepage-accdb (c092001e29.a1): (2, 1, 3, 512);
+        // evidence/r-sort-3/ado-order-seek-accdb (cc19e0a086.a1 seq 30-31): (2, 1, 1, 512) read-only TableDirect.
         if (_openedCommandType != AdoSqlText.AdCmdTableDirect
             || _effectiveCursorLocation != 2
             || _effectiveCursorType != 1
-            || _effectiveLockType != 3
+            || _effectiveLockType is not (1 or 3)
             || _rows is not KeysetRowSource ks)
         {
-            return NotImplemented("Recordset.Index put (only ACCDB server TableDirect (2, 1, 3, 512) and adCmdText (2, 1, 3, 1) are recorded)");
+            return NotImplemented("Recordset.Index put (only ACCDB server TableDirect (2, 1, 1|3, 512) and adCmdText (2, 1, 3, 1) are recorded)");
         }
         if (_viewMap is not null)
         {
@@ -3767,13 +3769,15 @@ internal sealed unsafe class RecordsetObject : AdoObject
             // non-TableDirect (adCmdText) Seek fails 0x800A0CB3 (ADODB.Recordset) without adding to Connection.Errors.
             return FailAdo(AdoErrors.IndexNotSupported);
         }
+        // evidence/r-q85-ready-gate/ado-tabledirect-index-seek-and-absolutepage-accdb (c092001e29.a1): (2, 1, 3, 512);
+        // evidence/r-sort-3/ado-order-seek-accdb (cc19e0a086.a1 seq 30-247): (2, 1, 1, 512) read-only TableDirect.
         if (_openedCommandType != AdoSqlText.AdCmdTableDirect
             || _effectiveCursorLocation != 2
             || _effectiveCursorType != 1
-            || _effectiveLockType != 3
+            || _effectiveLockType is not (1 or 3)
             || _rows is not KeysetRowSource ks)
         {
-            return NotImplemented("Recordset.Seek (only ACCDB server TableDirect (2, 1, 3, 512) and adCmdText (2, 1, 3, 1) are recorded)");
+            return NotImplemented("Recordset.Seek (only ACCDB server TableDirect (2, 1, 1|3, 512) and adCmdText (2, 1, 3, 1) are recorded)");
         }
         if (_viewMap is not null)
         {
