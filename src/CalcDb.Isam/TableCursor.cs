@@ -2288,14 +2288,6 @@ internal sealed class PopulationFamily : IDisposable
             navByPhys[pi.Number] = nav;
             trueDistinctByPhys[pi.Number] = trueDistinct;
         }
-        foreach ((LogicalIndex _, PhysicalIndex pi) in candidates)
-        {
-            if (pi.EntryCount > 0 && pi.UniqueEntryCount != trueDistinctByPhys[pi.Number])
-            {
-                failure = new TraversalFailure("NotModelled.DynasetOrder.DistinctCountMetric: index built after rows with stale DistinctCount counter (Open: qualified.md R-CURSOR-1 CUR-POP, PAR-ORDER)", null);
-                return false;
-            }
-        }
         var unique = candidates.Where(c => c.Physical.Unique(idxRules)).ToList();
         if (unique.Count > 0 && unique.Count < candidates.Count)
         {
@@ -2309,12 +2301,22 @@ internal sealed class PopulationFamily : IDisposable
                     return false;
                 }
             }
+            // evidence/r-q109-ready-gate/vba-dao-ado-idioms-and-recordcount-matrix-accdb-mdb (765275189b.a1 calls 274..275 ACCDB, 692..693 MDB):
+            // a single unique index (UX) wins over an equally distinct non-unique index (IX) even when rows were inserted after CREATE INDEX.
             candidates = unique;
         }
         if (candidates.Count == 1)
         {
             chosen = navByPhys[candidates[0].Physical.Number];
             return true;
+        }
+        foreach ((LogicalIndex _, PhysicalIndex pi) in candidates)
+        {
+            if (pi.EntryCount > 0 && pi.UniqueEntryCount != trueDistinctByPhys[pi.Number])
+            {
+                failure = new TraversalFailure("NotModelled.DynasetOrder.DistinctCountMetric: index built after rows with stale DistinctCount counter (Open: qualified.md R-CURSOR-1 CUR-POP, PAR-ORDER)", null);
+                return false;
+            }
         }
         (LogicalIndex Logical, PhysicalIndex Physical) byCounter = PickBestDynasetIndex(candidates, c => c.Physical.UniqueEntryCount, databaseOrder, out bool counterDisagrees);
         (LogicalIndex Logical, PhysicalIndex Physical) byTrue = PickBestDynasetIndex(candidates, c => trueDistinctByPhys[c.Physical.Number], databaseOrder, out bool trueDisagrees);

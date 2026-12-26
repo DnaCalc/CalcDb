@@ -328,8 +328,9 @@ public sealed class IndexedLikeAndDerivedSortTests(ITestOutputHelper output)
             Assert.True(abOpenFail!.IsNotModelled, abOpenFail.ToString());
         }
 
-        // TextSortFamily.General (1033/1) is unrecorded for plain single-column non-unique ascending Text (A)
-        // and refuses at bind time with NotModelled.IndexedLike (Gate 4 Finding 1; r-q107 probed TU/TC/TI/TM only).
+        // TextSortFamily.General (1033/1) is recorded for Jet prefix LIKE ('ab*'/'ß*'/'café*') and pure-ASCII prefix NOT LIKE ('ab*')
+        // on plain single-column non-unique ascending Text (evidence/r-q109-ready-gate/sort-memo-indexing-and-collation-corners-accdb-mdb
+        // 88d96758fb.a1 calls 191..205); non-prefix NOT LIKE and ANSI-92 ALIKE stay refused as NotModelled.IndexedLike.
         TableDefinition? tableA = db.Table("A");
         Assert.NotNull(tableA);
         var schema = new ExpressionSchema(tableA!);
@@ -338,8 +339,15 @@ public sealed class IndexedLikeAndDerivedSortTests(ITestOutputHelper output)
             db.Context.Compare,
             new DatabaseCollation(SortDescriptors.General, "1033/1"),
             CalcDb.Values.Scalar.ExpressionUse.Query);
-        Assert.Null(BoundExpression.Compile("K LIKE 'a*'", schema, generalContext, out ExpressionFailure? generalFail));
-        Assert.Equal("NotModelled.IndexedLike", generalFail?.NotModelled);
+        using (BoundExpression? generalLike = BoundExpression.Compile("K LIKE 'a*'", schema, generalContext, out ExpressionFailure? generalLikeFail))
+        {
+            Assert.NotNull(generalLike);
+            Assert.Null(generalLikeFail);
+        }
+        Assert.Null(BoundExpression.Compile("K NOT LIKE '*a*'", schema, generalContext, out ExpressionFailure? generalNonPrefixNotLikeFail));
+        Assert.Equal("NotModelled.IndexedLike", generalNonPrefixNotLikeFail?.NotModelled);
+        Assert.Null(BoundExpression.Compile("K ALIKE 'a%'", schema, generalContext, out ExpressionFailure? generalAlikeFail));
+        Assert.Equal("NotModelled.IndexedLike", generalAlikeFail?.NotModelled);
 
         // DAO FindCriteria admits recorded 'LIKE *' as false constant (NoMatch -1, r-cursor-1b/find-like-patterns #276)
         // and keeps unrecorded non-ASCII 'LIKE' patterns refused as NotModelled.FindIndexedText.

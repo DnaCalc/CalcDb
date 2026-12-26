@@ -5286,7 +5286,7 @@ public sealed class StoredUniqueProbe : IUniqueProbe
                 {
                     needed += k.Kind switch
                     {
-                        KeyValueKind.Text => codec.MaxFieldBytesFor(k.Text.Length),
+                        KeyValueKind.Text => codec.MaxFieldBytesFor(Math.Min(k.Text.Length, 255)),
                         KeyValueKind.Bytes => IndexKeys.ChunkedFieldBytes(Math.Max(k.Bytes.Length, 1)),
                         _ => codec.MaxFieldBytes,
                     };
@@ -5296,7 +5296,7 @@ public sealed class StoredUniqueProbe : IUniqueProbe
                     && LocaleTextKeys.IsSupported(textSort))
                 {
                     needed += k.Kind == KeyValueKind.Text
-                        ? LocaleTextKeys.MaxFieldBytesFor(k.Text.Length)
+                        ? LocaleTextKeys.MaxFieldBytesFor(Math.Min(k.Text.Length, 255))
                         : 1;
                 }
                 else if (plan.Refusals[i] == KeyCodecRefusal.SortOrderNotModelled)
@@ -5319,9 +5319,11 @@ public sealed class StoredUniqueProbe : IUniqueProbe
                 {
                     KeyValue kv = key.Length == 1 ? v0 : rentedValues![i];
                     int written;
+                    // Uniqueness is enforced on the stored B-tree key (TextKeyExtent.IndexedPrefix: 255-char prefix for Memo,
+                    // matching RowWriter and ACE 3022 in evidence/r-q109-ready-gate/sort-memo-indexing-and-collation-corners-accdb-mdb).
                     if (plan.Codecs[i] is { } codec)
                     {
-                        if (!IndexKeys.TryWriteField(buffer[length..], codec, plan.Physical.Columns[i].Ascending, kv, out written, TextKeyExtent.WholeSeekArgument))
+                        if (!IndexKeys.TryWriteField(buffer[length..], codec, plan.Physical.Columns[i].Ascending, kv, out written, TextKeyExtent.IndexedPrefix))
                         {
                             return UniqueAnswer.NotModelled;
                         }
@@ -5333,7 +5335,7 @@ public sealed class StoredUniqueProbe : IUniqueProbe
                         {
                             return UniqueAnswer.NotModelled;
                         }
-                        if (!LocaleTextKeys.TryEncodeField(textSort, kv, plan.Physical.Columns[i].Ascending, buffer[length..], out written, TextKeyExtent.WholeSeekArgument))
+                        if (!LocaleTextKeys.TryEncodeField(textSort, kv, plan.Physical.Columns[i].Ascending, buffer[length..], out written, TextKeyExtent.IndexedPrefix))
                         {
                             CostCounters.Current.SortOrderTextSeekRefusals++;
                             return UniqueAnswer.NotModelled;

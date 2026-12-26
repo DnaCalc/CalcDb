@@ -4582,7 +4582,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
     /// nothing; UPDATE: <c>lv-free-timing-update-chain-*</c>, <c>lv-op-chain-*</c>, where <see cref="RewrittenRow"/>
     /// also takes the 4-byte page-1 reservation returned at Close).</item>
     /// </list>
-    /// Refused by name (the notes' Open items): MDB files, deleting a non-top single LVAL row, emptying an LVAL page,
+    /// Refused by name (the notes' Open items): MDB non-Memo non-top single LVAL row deletion, emptying an LVAL page,
     /// removing a single LVAL row from a page not in the LV free map, and chain pages that are shared, not in the LV
     /// owned map, or in the LV free map.
     /// </summary>
@@ -4649,7 +4649,10 @@ public sealed class SameWidthWriter(TableFootprints footprints)
             {
                 return false;
             }
-            if (!catalogDelete && !isAccdb && target.End != _d.PageSize)
+            // evidence/r-q109-ready-gate/sort-memo-indexing-and-collation-corners-accdb-mdb (88d96758fb.a1 h64_0 -> h64_1
+            // page 30 slot 1): Jet 4 MDB Memo UPDATE/DELETE also deletes a non-top single-row LVAL slot in-place via
+            // DataPages.TryDeleteSlot (leaving the surrounding slots untouched and keeping the page in the LV free map).
+            if (!catalogDelete && !isAccdb && c.TypeCode != NativeTypes.Memo && target.End != _d.PageSize)
             {
                 failure = $"single-row LVAL slot {loc.Row} on page {loc.Page} is not the top row (end {target.End} != {_d.PageSize}): deleting a non-top single LVAL row is not recorded (R-FMT-2 LV form selection and Overflow / deletion Open)";
                 return false;

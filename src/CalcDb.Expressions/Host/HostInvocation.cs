@@ -1949,9 +1949,13 @@ public static unsafe class HostInvocation
             SandboxAdmissionCause.MissingHostContext or SandboxAdmissionCause.PolicyDenied or SandboxAdmissionCause.MissingOrAmbiguousIdentity or SandboxAdmissionCause.EntryRevokedOrChanged or SandboxAdmissionCause.UnknownCapabilityMetadata =>
                 route == HostExpressionRoute.AccessApplicationEval
                     ? ExpressionFailure.Ace(ExpressionPhase.Bind, 2425, "The expression you entered has a function name that Microsoft Access can't find.") with { Subject = name }
-                    : use == ExpressionUse.Find
-                        ? ExpressionFailure.Ace(ExpressionPhase.Bind, 3072, ExpressionMessages.UnknownFunction) with { Subject = name }
-                        : ExpressionFailure.Ace(ExpressionPhase.Bind, 3085, ExpressionMessages.UndefinedFunction(name)) with { Subject = name },
+                    : use is ExpressionUse.DefaultValue or ExpressionUse.ValidationRule && route != HostExpressionRoute.OptInDnaHost
+                        ? ExpressionFailure.Ace(ExpressionPhase.Bind, 3388, $"Unknown function '{name}' in validation expression or default value.") with { Subject = name }
+                        : use == ExpressionUse.Find
+                            ? ExpressionFailure.Ace(ExpressionPhase.Bind, 3072, ExpressionMessages.UnknownFunction) with { Subject = name }
+                            : ExpressionFailure.Ace(ExpressionPhase.Bind, 3085, ExpressionMessages.UndefinedFunction(name)) with { Subject = name },
+            SandboxAdmissionCause.HostUnavailableOrUnsupportedRoute when use is ExpressionUse.DefaultValue or ExpressionUse.ValidationRule && route != HostExpressionRoute.OptInDnaHost =>
+                ExpressionFailure.Ace(ExpressionPhase.Bind, 3388, $"Unknown function '{name}' in validation expression or default value.") with { Subject = name },
             _ => ExpressionFailure.Open(ExpressionPhase.Admit, "NotModelled.HostAdmission", detail ?? $"{name}: host admission failed ({cause})"),
         };
     }

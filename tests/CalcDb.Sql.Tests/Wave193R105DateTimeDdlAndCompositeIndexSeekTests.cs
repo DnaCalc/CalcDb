@@ -605,11 +605,15 @@ public sealed unsafe class Wave193R105DateTimeDdlAndCompositeIndexSeekTests
                 Assert.Equal(45659.0, rows[1][1]);
             }
 
-            // Unordered Dynaset with >= 2 rows -> NotModelled.DynasetOrder.ParameterRange (Gate 4 Finding 3)
-            using (SelectCursor? dynGuard = SelectCursor.Open(plan!, db, ResultKind.Dynaset, [pSer, pFrom, pTo], out SqlFailure? dynGuardFail))
+            // evidence/r-q109-ready-gate/vba-dao-ado-idioms-and-recordcount-matrix-accdb-mdb (765275189b.a1
+            // calls 266..267 ACCDB, 684..685 MDB): parameterized composite PK WHERE on unordered Dynaset yields PK order.
+            using (SelectCursor? dynOrd = SelectCursor.Open(plan!, db, ResultKind.Dynaset, [pSer, pFrom, pTo], out SqlFailure? dynOrdFail))
             {
-                Assert.Null(dynGuard);
-                Assert.Equal("NotModelled.DynasetOrder.ParameterRange", dynGuardFail?.NotModelled);
+                Assert.Null(dynOrdFail);
+                List<object?[]> dynRows = DrainCursor(dynOrd!);
+                Assert.Equal(2, dynRows.Count);
+                Assert.Equal(45659.0, dynRows[0][1]);
+                Assert.Equal(45661.0, dynRows[1][1]);
             }
 
             // Unordered Dynaset with <= 1 qualifying row succeeds
@@ -641,7 +645,8 @@ public sealed unsafe class Wave193R105DateTimeDdlAndCompositeIndexSeekTests
             Assert.Equal(45661.0, rows[1][1]);
         }
 
-        // Unordered Dynaset reversed BETWEEN on composite PK -> NotModelled.DynasetOrder.RangeShape (Gate 4 Finding 3)
+        // evidence/r-q109-ready-gate/vba-dao-ado-idioms-and-recordcount-matrix-accdb-mdb (765275189b.a1
+        // calls 251..252 ACCDB, 669..670 MDB): reversed BETWEEN on ascending composite PK yields PK order on unordered Dynaset.
         using (BoundSelect? revBetPlan = BoundSelect.Prepare(
             "SELECT SeriesId, ObsDay FROM Obs WHERE SeriesId = 1 AND ObsDay BETWEEN #2025-01-04# AND #2025-01-02#",
             db,
@@ -649,11 +654,15 @@ public sealed unsafe class Wave193R105DateTimeDdlAndCompositeIndexSeekTests
         {
             Assert.Null(revBetBind);
             using SelectCursor? revBetDyn = SelectCursor.Open(revBetPlan!, db, ResultKind.Dynaset, null, out SqlFailure? revBetFail);
-            Assert.Null(revBetDyn);
-            Assert.Equal("NotModelled.DynasetOrder.RangeShape", revBetFail?.NotModelled);
+            Assert.Null(revBetFail);
+            List<object?[]> revRows = DrainCursor(revBetDyn!);
+            Assert.Equal(2, revRows.Count);
+            Assert.Equal(45659.0, revRows[0][1]);
+            Assert.Equal(45661.0, revRows[1][1]);
         }
 
-        // Unordered Dynaset leading-column-only range on compound PK -> NotModelled.DynasetOrder.CompoundIndex (Gate 4 Finding 3)
+        // evidence/r-q109-ready-gate/vba-dao-ado-idioms-and-recordcount-matrix-accdb-mdb (765275189b.a1
+        // calls 255..256 ACCDB, 673..674 MDB): leading-column range on ascending compound PK yields PK order on unordered Dynaset.
         using (BoundSelect? leadRngPlan = BoundSelect.Prepare(
             "SELECT SeriesId, ObsDay FROM Obs WHERE SeriesId >= 1 AND SeriesId >= 1",
             db,
@@ -661,8 +670,13 @@ public sealed unsafe class Wave193R105DateTimeDdlAndCompositeIndexSeekTests
         {
             Assert.Null(leadRngBind);
             using SelectCursor? leadRngDyn = SelectCursor.Open(leadRngPlan!, db, ResultKind.Dynaset, null, out SqlFailure? leadRngFail);
-            Assert.Null(leadRngDyn);
-            Assert.Equal("NotModelled.DynasetOrder.CompoundIndex", leadRngFail?.NotModelled);
+            Assert.Null(leadRngFail);
+            List<object?[]> leadRows = DrainCursor(leadRngDyn!);
+            Assert.Equal(4, leadRows.Count);
+            Assert.Equal(45659.0, leadRows[0][1]);
+            Assert.Equal(45661.0, leadRows[1][1]);
+            Assert.Equal(45663.0, leadRows[2][1]);
+            Assert.Equal(45660.0, leadRows[3][1]);
         }
 
         // Aliased table: qualifier must match ScopeName (`o`), NOT TableName (`Obs`), so `Obs.SeriesId` is a parameter (Gate 4 Finding 4).

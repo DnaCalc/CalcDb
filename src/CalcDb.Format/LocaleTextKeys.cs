@@ -98,7 +98,31 @@ public static class LocaleTextKeys
         bool ascending,
         Span<byte> destination,
         out int written,
-        TextKeyExtent extent = TextKeyExtent.IndexedPrefix)
+        TextKeyExtent extent = TextKeyExtent.IndexedPrefix) =>
+        TryEncodeCore(order, text, ascending, destination, out written, extent, reverseFrenchSecondary: true);
+
+    /// <summary>
+    /// Write marker (0x7F/0x80) + collation payload with forward (unreversed) secondary weights even for French
+    /// (<c>0x040C</c>), for indexed <c>LIKE '&lt;prefix&gt;*'</c> prefix matching
+    /// (<c>evidence/r-q109-ready-gate/sort-memo-indexing-and-collation-corners-accdb-mdb</c> <c>88d96758fb.a1</c> call 380).
+    /// </summary>
+    public static bool TryEncodeForwardSecondary(
+        TextSortOrder order,
+        ReadOnlySpan<char> text,
+        bool ascending,
+        Span<byte> destination,
+        out int written,
+        TextKeyExtent extent = TextKeyExtent.IndexedPrefix) =>
+        TryEncodeCore(order, text, ascending, destination, out written, extent, reverseFrenchSecondary: false);
+
+    private static bool TryEncodeCore(
+        TextSortOrder order,
+        ReadOnlySpan<char> text,
+        bool ascending,
+        Span<byte> destination,
+        out int written,
+        TextKeyExtent extent,
+        bool reverseFrenchSecondary)
     {
         written = 0;
         if (SortDescriptors.For(order, out _) is { } general)
@@ -120,7 +144,7 @@ public static class LocaleTextKeys
         if (destination.Length >= needed)
         {
             destination[0] = ascending ? (byte)0x7F : (byte)0x80;
-            int payloadLen = TextKeys.EncodeLocale(order, units, ascending, destination[1..]);
+            int payloadLen = TextKeys.EncodeLocale(order, units, ascending, destination[1..], reverseFrenchSecondary);
             written = 1 + payloadLen;
             return true;
         }
@@ -130,7 +154,7 @@ public static class LocaleTextKeys
         try
         {
             scratch[0] = ascending ? (byte)0x7F : (byte)0x80;
-            int actualLen = 1 + TextKeys.EncodeLocale(order, units, ascending, scratch[1..]);
+            int actualLen = 1 + TextKeys.EncodeLocale(order, units, ascending, scratch[1..], reverseFrenchSecondary);
             if (actualLen > destination.Length)
             {
                 return false;
@@ -260,7 +284,9 @@ public static class LocaleTextKeys
         {
             foreach (char c in units)
             {
-                if (c >= 0x80 && !(IsRecordedExtendedRepertoire(c) || c is 'á' or 'Á' or 'ô' or 'Ô' or 'ë' or 'Ë' || (id == FrenchId && c == 'ê')))
+                // evidence/r-q109-ready-gate/sort-memo-indexing-and-collation-corners-accdb-mdb (88d96758fb.a1 call 370):
+                // French 0x040C also admits 'æ' (GeneralLegacy expansion to 'ae').
+                if (c >= 0x80 && !(IsRecordedExtendedRepertoire(c) || c is 'á' or 'Á' or 'ô' or 'Ô' or 'ë' or 'Ë' || (id == FrenchId && c is 'ê' or 'æ')))
                 {
                     return false;
                 }

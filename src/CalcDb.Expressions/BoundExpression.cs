@@ -3929,12 +3929,20 @@ public sealed unsafe partial class BoundExpression : IDisposable
                         // evidence/r-q100-ready-gate/expr-agg-types-and-indexed-like-accdb (c4f1f292cf.a1 calls 138, 174..198):
                         // NOT LIKE with pure-ASCII literal Jet patterns ('a*', '[a-c]*', '[!a-c]*', 'a?c', 'a#c', '*b*', '') on an ascending
                         // single-column non-unique Text index (or dual ASC+DESC non-unique) under GeneralLegacy returns the
-                        // complement of matching non-Null rows; ANSI-92/ALIKE, non-GeneralLegacy collations, and non-ASCII patterns stay refused.
-                        if (effectiveAnsi92
-                            || databaseOrder is not DatabaseCollation { Sort.Family: TextSortFamily.GeneralLegacy }
-                            || !System.Text.Ascii.IsValid(literalText))
+                        // complement of matching non-Null rows.
+                        // evidence/r-q109-ready-gate/sort-memo-indexing-and-collation-corners-accdb-mdb (88d96758fb.a1 call 204):
+                        // General (1033/1) admits pure-ASCII Jet prefix NOT LIKE ('ab*'); non-prefix NOT LIKE under General (1033/1),
+                        // ANSI-92/ALIKE, other collations, and non-ASCII patterns stay refused.
+                        bool allowedGeneralPrefixNotLike = databaseOrder is DatabaseCollation { Sort.Family: TextSortFamily.General }
+                            && !effectiveAnsi92
+                            && System.Text.Ascii.IsValid(literalText)
+                            && IsCollationPrefixPattern(literalText, false, out _);
+                        if (!allowedGeneralPrefixNotLike
+                            && (effectiveAnsi92
+                                || databaseOrder is not DatabaseCollation { Sort.Family: TextSortFamily.GeneralLegacy }
+                                || !System.Text.Ascii.IsValid(literalText)))
                         {
-                            throw Open("NotModelled.IndexedLike", "NOT LIKE on a Text field that leads an ascending index with ANSI-92, non-GeneralLegacy collation, or non-ASCII pattern, in a query");
+                            throw Open("NotModelled.IndexedLike", "NOT LIKE on a Text field that leads an ascending index with ANSI-92, unrecorded collation, or non-ASCII pattern, in a query");
                         }
                     }
                     if (literalText.Contains(effectiveAnsi92 ? "%%" : "**", StringComparison.Ordinal))
@@ -3943,11 +3951,14 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     }
                     if (IsCollationPrefixPattern(literalText, effectiveAnsi92, out string prefix))
                     {
+                        // evidence/r-q109-ready-gate/sort-memo-indexing-and-collation-corners-accdb-mdb (88d96758fb.a1 calls 191..205, 314..494):
+                        // admits Jet LIKE prefix ('*') on General (1033/1) and recorded non-General locales via CollationLikePrefix;
+                        // ANSI-92 '%' / ALIKE prefix on collations outside GeneralLegacy stays refused until probed.
                         if (databaseOrder is not DatabaseCollation collation
-                            || collation.Sort?.Family == TextSortFamily.General
+                            || (effectiveAnsi92 && collation.Sort is not { Family: TextSortFamily.GeneralLegacy })
                             || !CollationLikePrefix.IsSupportedPrefix(collation, prefix))
                         {
-                            throw Open("NotModelled.IndexedLike", "LIKE prefix on an indexed Text field with unrecorded collation or prefix characters, in a query");
+                            throw Open("NotModelled.IndexedLike", "LIKE prefix on an indexed Text field with unrecorded collation, ANSI-92 mode, or prefix characters, in a query");
                         }
                         Bound indexedSubject = Bind(node.Left!, at);
                         Program.Add(new Instruction(Op.LikeCollationPrefix, CollationLikePrefixes.Count, Descriptor(ScalarOperation.Like, node.Offset, 2, indexedSubject.Contract, OperandContract.Literal)));
@@ -4522,6 +4533,16 @@ public sealed unsafe partial class BoundExpression : IDisposable
                 HostResolutionResult res = reg.Resolve(name, use, hostContext.Route, out HostInvokerLease? lease, HostMemberKind.Function);
                 if (res.Status == HostResolutionStatus.Resolved)
                 {
+                    if (use is ExpressionUse.DefaultValue or ExpressionUse.ValidationRule
+                        && hostContext.Route != HostExpressionRoute.OptInDnaHost)
+                    {
+                        // evidence/r-access-host/udf-callbacks-groupby-orderby-and-reentrancy-accdb (833ba76187.a1 calls 45, 47):
+                        // Access/DAO host UDFs cannot be used in Field.DefaultValue or Field.ValidationRule; ACE fails 3388
+                        // ("Unknown function ..."), while CalcDb's OptInDnaHost route continues to admit DNA extensions.
+                        lease?.Dispose();
+                        AdmissionCause = SandboxAdmissionCause.HostUnavailableOrUnsupportedRoute;
+                        throw new BindError(HostInvocation.MapAdmissionDenial(name, AdmissionCause, hostContext.Route, res.Detail, use) with { Site = node.Offset });
+                    }
                     return AdmitAndBindHostFunction(node, res, lease!, at, isPropertyGet: false);
                 }
                 lease?.Dispose();
@@ -4584,6 +4605,15 @@ public sealed unsafe partial class BoundExpression : IDisposable
             else if (maybeEntry is { Availability: FunctionAvailability.Domain } && hostContext.Route == HostExpressionRoute.AccessApplicationEval)
             {
                 AdmissionCause = SandboxAdmissionCause.MissingHostContext;
+            }
+            else if (use is ExpressionUse.DefaultValue or ExpressionUse.ValidationRule
+                && hostContext.Route != HostExpressionRoute.OptInDnaHost
+                && meta is null
+                && (maybeEntry is null || maybeEntry.Value.Availability == FunctionAvailability.NotAvailableInQuery))
+            {
+                // Preserve NotModelled.Function for unregistered uninventored / NotAvailableInQuery names on DefaultValue/ValidationRule
+                // (only registered host UDFs and FunctionAvailability.Unknown names map to ACE 3388).
+                throw Open("NotModelled.Function", $"function {name} is not in CalcDb's inventory yet");
             }
             else
             {

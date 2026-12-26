@@ -107,9 +107,10 @@ public sealed unsafe class Wave110SqlDdlSpillSafetyTests
             }
             Assert.Equal(4, count);
 
-            // ClassifyPopulation does not misclassify crosstab DISTINCT RecordCount as LazyOpenAndComplete.
-            Assert.False(cur.TryRecordCount(out _, out string? openName, out _));
-            Assert.Equal("NotModelled.QueryRecordCount.CrosstabDistinct", openName);
+            // evidence/r-q109-ready-gate/vba-dao-ado-idioms-and-recordcount-matrix-accdb-mdb (765275189b.a1
+            // calls 231..246 ACCDB & 649..664 MDB): TRANSFORM ... SELECT DISTINCT steps 1 -> 2 -> full.
+            Assert.True(cur.TryRecordCount(out long rc, out _, out _));
+            Assert.Equal(4, rc);
         }
 
         // Unprojected GROUP BY key (S is in GROUP BY but not projected in SELECT) must refuse explicitly instead of

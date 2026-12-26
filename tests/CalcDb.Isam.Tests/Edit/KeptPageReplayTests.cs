@@ -2738,7 +2738,8 @@ public sealed class KeptPageReplayTests
 
         // 4. Deleting a non-top single LVAL row (ID=2 holds slot 1 on page 45, end 3,996 != 4,096):
         // ACCDB succeeds (returns page to LV free map if >= 264B free, evidence/r-q75-lab-ready-gate/mdb-readonly-rollback-large-dynaset-and-lval-accdb 1ca78a405e.a1 pa2/pa3);
-        // Jet 4 MDB remains refused by name.
+        // Jet 4 MDB Memo also succeeds (evidence/r-q109-ready-gate/sort-memo-indexing-and-collation-corners-accdb-mdb 88d96758fb.a1 h64_0 -> h64_1 page 30 slot 1),
+        // while Jet 4 MDB OLE stays refused by name.
         byte[] mdbHdr = ArtifactStore.ForRepository(ReplayFixture.Root()).ReadAll(Jet4MdbFixture).AsSpan(0, D.PageSize).ToArray();
         using (var s = new Session(SeedGrowthOpen("lv-op-single-larger")))
         {
@@ -2751,9 +2752,8 @@ public sealed class KeptPageReplayTests
             mdbHdr.CopyTo(mdbSingle, 0);
             using var s = new Session(mdbSingle);
             UpdateOutcome r = TryDeleteById(s, 2);
-            Assert.False(r.Succeeded);
-            Assert.Equal(MutationOpen.Publication, r.Open);
-            Assert.Contains("not the top row", r.Detail);
+            Assert.True(r.Succeeded, r.Detail);
+            Assert.Empty(Inspector.Inspect(s.File.Snapshot(), D).Problems);
         }
 
         // 5. Emptying an LVAL page by removing its sole single row (lv-single-2002 after insert 1).

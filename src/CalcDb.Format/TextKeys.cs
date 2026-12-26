@@ -878,8 +878,8 @@ internal static class TextKeys
             : EncodeGeneral(sort, units, ascending, dest);
     }
 
-    internal static int EncodeLocale(TextSortOrder localeOrder, ReadOnlySpan<char> units, bool ascending, Span<byte> dest) =>
-        EncodeGeneral(SortDescriptors.GeneralLegacy, units, ascending, dest, localeOrder);
+    internal static int EncodeLocale(TextSortOrder localeOrder, ReadOnlySpan<char> units, bool ascending, Span<byte> dest, bool reverseFrenchSecondary = true) =>
+        EncodeGeneral(SortDescriptors.GeneralLegacy, units, ascending, dest, localeOrder, reverseFrenchSecondary);
 
     /// <summary>Stack scratch up to this many bytes; a longer Seek argument rents it, so no BSTR length overflows the stack.</summary>
     private const int StackScratchBytes = 8192;
@@ -890,7 +890,7 @@ internal static class TextKeys
     /// a positional section), 01 and the positional entries; then 00. Descending complements that whole payload and
     /// appends an uncomplemented 00.
     /// </summary>
-    private static int EncodeGeneral(SortDescriptor sort, ReadOnlySpan<char> units, bool ascending, Span<byte> dest, TextSortOrder? localeOrder = null)
+    private static int EncodeGeneral(SortDescriptor sort, ReadOnlySpan<char> units, bool ascending, Span<byte> dest, TextSortOrder? localeOrder = null, bool reverseFrenchSecondary = true)
     {
         int secondaryBytes = units.Length * SecondaryPerUnit(sort), positionalBytes = units.Length * PositionalEntryBytes(sort, units.Length);
         int scratchBytes = secondaryBytes + units.Length + positionalBytes;
@@ -898,7 +898,7 @@ internal static class TextKeys
         Span<byte> scratch = rented is null ? stackalloc byte[scratchBytes] : rented.AsSpan(0, scratchBytes);
         try
         {
-            return EncodeGeneral(sort, units, ascending, dest, scratch[..secondaryBytes], scratch.Slice(secondaryBytes, units.Length), scratch[(secondaryBytes + units.Length)..], localeOrder);
+            return EncodeGeneral(sort, units, ascending, dest, scratch[..secondaryBytes], scratch.Slice(secondaryBytes, units.Length), scratch[(secondaryBytes + units.Length)..], localeOrder, reverseFrenchSecondary);
         }
         finally
         {
@@ -909,7 +909,7 @@ internal static class TextKeys
         }
     }
 
-    private static int EncodeGeneral(SortDescriptor sort, ReadOnlySpan<char> units, bool ascending, Span<byte> dest, Span<byte> secondary, Span<byte> flags, Span<byte> positional, TextSortOrder? localeOrder = null)
+    private static int EncodeGeneral(SortDescriptor sort, ReadOnlySpan<char> units, bool ascending, Span<byte> dest, Span<byte> secondary, Span<byte> flags, Span<byte> positional, TextSortOrder? localeOrder = null, bool reverseFrenchSecondary = true)
     {
         int p = 0, s = 0, f = 0, u = 0;
 
@@ -1063,7 +1063,7 @@ internal static class TextKeys
         }
 
         dest[p++] = Level;
-        if (localeOrder is { Identifier: LocaleTextKeys.FrenchId } && s > 1)
+        if (reverseFrenchSecondary && localeOrder is { Identifier: LocaleTextKeys.FrenchId } && s > 1)
         {
             // r-q63-ready-gate/sort-non-general-collation-keys-accdb (0185fad55b.a1 fr-040C P53/P54): French reverses
             // the secondary stream before trimming trailing 0x02 placeholders.

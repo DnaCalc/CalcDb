@@ -173,28 +173,31 @@ internal static unsafe class CompositeIndexSeek
             return false;
         }
 
-        // evidence/r-q105-ready-gate/sql-composite-index-seek-range-and-roworder-accdb-mdb (0e3ee585a8.a1):
-        // - Unordered Dynaset on pure PK seek/prefix/range (no residual non-indexed predicate) yields PK order.
+        // evidence/r-q105-ready-gate/sql-composite-index-seek-range-and-roworder-accdb-mdb (0e3ee585a8.a1) &
+        // evidence/r-q109-ready-gate/vba-dao-ado-idioms-and-recordcount-matrix-accdb-mdb (765275189b.a1 calls 247..268 ACCDB, 665..686 MDB):
+        // - Unordered Dynaset on pure PK seek/prefix/range (including ascending composite PK with reversed BETWEEN,
+        //   leading-column range, and equality-prefix parameterized range) yields PK order.
         // - Unordered Dynaset single-column range (requiredIndex) yields that ascending index's order.
-        // - Unrecorded unordered-Dynaset pure-PK shapes (parameterized bounds, reversed BETWEEN, or range-only on
-        //   leading column of a compound PK) stay guarded by name when >= 2 rows qualify (r-q14-dynaset-order).
+        // - Unrecorded unordered-Dynaset pure-PK shapes (single-column parameterized bounds, single-column or DESC-PK
+        //   reversed BETWEEN, or leading-column range on a non-all-ascending compound PK) stay guarded by name when >= 2 rows qualify.
         // - Snapshot, ForwardOnly, ORDER BY/GROUP BY inputs, secondary-index predicates, and queries with residual
         //   non-indexed predicates yield storage (Page, Row) order.
         if (requiredIndex is null && preserveIndexOrderIfPurePk && best.IsPrimaryKey && !best.HasResidual && matched.Count >= 2)
         {
-            if (best.UsedParameter)
+            bool isAllAscendingCompoundPk = best.Index.Columns.Count > 1 && best.Index.Columns.All(static c => c.Ascending);
+            if (best.UsedParameter && !(isAllAscendingCompoundPk && best.EqualityCount >= 1 && best.RangeSides > 0 && !best.UsedReversedBetween))
             {
-                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.DynasetOrder.ParameterRange", "parameterized composite PK WHERE on unordered dynaset (Open: qualified.md R-CURSOR-1 CUR-POP, PAR-ORDER)");
+                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.DynasetOrder.ParameterRange", "parameterized PK WHERE outside recorded ascending composite PK equality+range on unordered dynaset (Open: qualified.md R-CURSOR-1 CUR-POP, PAR-ORDER)");
                 return false;
             }
-            if (best.UsedReversedBetween)
+            if (best.UsedReversedBetween && !(isAllAscendingCompoundPk && best.EqualityCount >= 1))
             {
-                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.DynasetOrder.RangeShape", "reversed BETWEEN bounds on composite PK WHERE on unordered dynaset (Open: qualified.md R-CURSOR-1 CUR-POP, PAR-ORDER)");
+                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.DynasetOrder.RangeShape", "reversed BETWEEN bounds outside recorded ascending composite PK equality+BETWEEN on unordered dynaset (Open: qualified.md R-CURSOR-1 CUR-POP, PAR-ORDER)");
                 return false;
             }
-            if (best.Index.Columns.Count > 1 && best.EqualityCount == 0)
+            if (best.Index.Columns.Count > 1 && best.EqualityCount == 0 && !isAllAscendingCompoundPk)
             {
-                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.DynasetOrder.CompoundIndex", "range-only leading-column predicate on compound PK on unordered dynaset (Open: qualified.md R-CURSOR-1 CUR-POP, PAR-ORDER)");
+                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.DynasetOrder.CompoundIndex", "range-only leading-column predicate on compound PK with descending column on unordered dynaset (Open: qualified.md R-CURSOR-1 CUR-POP, PAR-ORDER)");
                 return false;
             }
         }
