@@ -27,9 +27,9 @@ public sealed class Wave159N16QSortRowOrderTests
         { "r-sort-3/order-sql-mdb/r-sort-3.order-sql-mdb.2b9bebb59a.a1.json", true, true },
         { "r-sort-3/keys-order-sql-accdb/r-sort-3.keys-order-sql-accdb.17cc8c6be3.a1.json", true, true },
         { "r-sort-3/keys-order-sql-mdb/r-sort-3.keys-order-sql-mdb.6eeeebf669.a1.json", true, true },
-        // lg-sql-order / lu-sql-order: all ORDER BY ties match (0 RowOrder open); q26 GROUP BY K keeps non-ASCII RepresentativeSpelling refusal.
-        { "r-sort-3b/lg-sql-order/r-sort-3b.lg-sql-order.4a905bc2c8.a1.json", true, false },
-        { "r-sort-3b/lu-sql-order/r-sort-3b.lu-sql-order.2d90b2b7cb.a1.json", true, false },
+        // lg-sql-order / lu-sql-order: all ORDER BY ties, GROUP BY K, and SELECT DISTINCT K match (0 RowOrder open, 0 RepresentativeSpelling open).
+        { "r-sort-3b/lg-sql-order/r-sort-3b.lg-sql-order.4a905bc2c8.a1.json", true, true },
+        { "r-sort-3b/lu-sql-order/r-sort-3b.lu-sql-order.2d90b2b7cb.a1.json", true, true },
         // memo-order-sql: single-key Memo ORDER BY (MK / MK DESC) preserves storage order (+1) for ties (r-sort-3b/memo-order-sql, r-q93).
         { "r-sort-3b/memo-order-sql/r-sort-3b.memo-order-sql.b21d54e6b3.a1.json", true, true },
         { "r-sort-3b/mix-order-c/r-sort-3b.mix-order-c.4f01f1e3a2.a1.json", true, true },
@@ -259,7 +259,8 @@ public sealed class Wave159N16QSortRowOrderTests
         }
         AssertOpenNotModelled(db, "SELECT DISTINCT D1.S FROM D1 INNER JOIN D2 ON D1.K = D2.K", "NotModelled.RepresentativeSpelling");
 
-        // 6. Non-ASCII casing ('ä'/'Ä', 'é'/'É', and 'é'/'E\u0301') stays refused as NotModelled.RepresentativeSpelling even at >= 16 rows.
+        // 6. Unrecorded non-ASCII casing ('ä'/'Ä' and direct 'é'/'E\u0301') stays refused as NotModelled.RepresentativeSpelling even at >= 16 rows;
+        // 'é'/'É' is recorded by evidence/r-sort-3b/lg-sql-order and evidence/r-sort-3b/lu-sql-order (calls 26, 30, 62, 66).
         Assert.True(ActionExecutor.Execute("CREATE TABLE Uml (ID LONG CONSTRAINT PK_Uml PRIMARY KEY, S TEXT(10))", db).Succeeded);
         for (int i = 1; i <= 16; i++)
         {
@@ -274,7 +275,12 @@ public sealed class Wave159N16QSortRowOrderTests
             string s = i == 1 ? "\u00E9" : i == 2 ? "\u00C9" : $"e{i:00}";
             Assert.True(ActionExecutor.Execute($"INSERT INTO ECase VALUES ({i}, '{s}')", db).Succeeded);
         }
-        AssertOpenNotModelled(db, "SELECT DISTINCT S FROM ECase", "NotModelled.RepresentativeSpelling");
+        using (BoundSelect eCasePlan = Prepare(db, "SELECT DISTINCT S FROM ECase"))
+        {
+            using SelectCursor? eCaseCur = SelectCursor.Open(eCasePlan, db, ResultKind.Snapshot, parameters: null, out SqlFailure? eCaseFail);
+            Assert.Null(eCaseFail);
+            Assert.NotNull(eCaseCur);
+        }
 
         Assert.True(ActionExecutor.Execute("CREATE TABLE ECombCase (ID LONG CONSTRAINT PK_ECC PRIMARY KEY, S TEXT(10))", db).Succeeded);
         for (int i = 1; i <= 16; i++)

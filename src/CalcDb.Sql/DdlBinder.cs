@@ -805,6 +805,19 @@ public static class DdlBinder
                 && route == SchemaRoute.Sql
                 && pkBoundTypes[0] == DdlTypeKind.Text
                 && pkBoundTypes[1] == DdlTypeKind.Long;
+            // evidence/r-sort-3b/memo-index-ddl (0507afe592.a1 calls 72 MI3, 76 MI5; frozen r-sort-3b-memo-index-ddl.accdb p53, p59):
+            // SQL CREATE TABLE on ACCDB records single-column Memo tables with a named ascending PRIMARY KEY (inline or table-level).
+            bool isRecordedSingleMemoPk = columns.Count == 1
+                && pkCols.Count == 1
+                && route == SchemaRoute.Sql
+                && !pkGenerated
+                && pkBoundTypes[0] == DdlTypeKind.Memo
+                && uniqueConstraints.Count == 0
+                && foreignKeys.Count == 0
+                && columns[0].Nullability != DdlNullability.NotNull
+                && !columns[0].WithCompression
+                && columns[0].DefaultExpression is null
+                && checkConstraints.Count == 0;
             bool isRecorded3ColSqlPkTypes = isRecorded3ColSqlPk
                 && pkBoundTypes.All(static t => t is DdlTypeKind.Long or DdlTypeKind.Short or DdlTypeKind.Text);
             if (isRecorded3ColSqlPk && !isRecorded3ColSqlPkTypes)
@@ -817,6 +830,7 @@ public static class DdlBinder
                 return Fail(BindOpen("NotModelled.DdlPrimaryKeyShape", $"PRIMARY KEY on {pkBoundTypes[0]} column '{pkBoundCols[0]}' combined with UNIQUE, FOREIGN KEY, NOT NULL, or Memo/LongBinary columns is not modelled in SchemaWriter"), out failure);
             }
             if (!isRecordedSingleTextPk && !isRecordedSingleShortPk && !isRecordedSingleGuidPk && !isRecordedSingleDateTimePk
+                && !isRecordedSingleMemoPk
                 && !isRecordedTextLongPairPk && !isRecordedLongDateTimePairPk && !isRecordedTextDateTimePairPk && !isRecorded3ColSqlPkTypes)
             {
                 for (int i = 0; i < pkBoundTypes.Count; i++)
@@ -925,7 +939,7 @@ public static class DdlBinder
                 }
             }
 
-            if (firstLvalIdx >= 0)
+            if (firstLvalIdx >= 0 && !isRecordedSingleMemoPk)
             {
                 if (!pkIsInline)
                 {
@@ -952,6 +966,17 @@ public static class DdlBinder
             {
                 return Fail(BindOpen("NotModelled.DdlUniqueConstraint", $"UNIQUE constraint without PRIMARY KEY with {uqCols.Count} column(s) (named={uqName is not null}) is not modelled in SchemaWriter (evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb records 1-column named/unnamed; evidence/r-q87-ready-gate/ddl-multi-add-col-and-2col-unique-accdb records 2-column unnamed)"), out failure);
             }
+            // evidence/r-sort-3b/memo-index-ddl (0507afe592.a1 call 74 MI4; frozen r-sort-3b-memo-index-ddl.accdb p56):
+            // shared ACCDB SQL CREATE TABLE with a single Memo column and a table-level named ascending UNIQUE constraint (no PK).
+            bool isRecordedSingleMemoUnique = columns.Count == 1
+                && uqCols.Count == 1
+                && uqName is not null
+                && !uniqueIsInline[0]
+                && columns[0].DataType.Kind == DdlTypeKind.Memo
+                && columns[0].Nullability != DdlNullability.NotNull
+                && !columns[0].WithCompression
+                && columns[0].DefaultExpression is null
+                && checkConstraints.Count == 0;
             var uqBoundCols = new List<string>(uqCols.Count);
             foreach (string uqColName in uqCols)
             {
@@ -960,7 +985,7 @@ public static class DdlBinder
                     return Fail(uqUndecided ?? BindAce(3409, SqlMessages.InvalidIndexOrRelationField(uqColName)), out failure);
                 }
                 DdlColumnDef uqCol = columns[uqIdx];
-                if (uqCol.DataType.Kind != DdlTypeKind.Long)
+                if (uqCol.DataType.Kind != DdlTypeKind.Long && !isRecordedSingleMemoUnique)
                 {
                     return Fail(BindOpen("NotModelled.DdlUniqueConstraint", $"UNIQUE without PRIMARY KEY on {uqCol.DataType.Kind} column '{uqCol.Name}' is not recorded (evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb and evidence/r-q87-ready-gate/ddl-multi-add-col-and-2col-unique-accdb record Long only)"), out failure);
                 }
@@ -993,7 +1018,7 @@ public static class DdlBinder
             {
                 return Fail(BindOpen("NotModelled.DdlColumnNotNull", $"CREATE TABLE combining UNIQUE without PRIMARY KEY with NOT NULL column on {route} route is not recorded"), out failure);
             }
-            if (firstLvalIdx >= 0)
+            if (firstLvalIdx >= 0 && !isRecordedSingleMemoUnique)
             {
                 return Fail(BindOpen("NotModelled.DdlLvalWithInlineConstraint", "UNIQUE without PRIMARY KEY alongside Memo/LongBinary columns is not recorded"), out failure);
             }
@@ -1936,7 +1961,12 @@ public static class DdlBinder
                             && boundCols[1].TypeCode == NativeTypes.DateTime && stmt.Columns[1].Descending)
                         // evidence/r-q105-ready-gate/ddl-datetime-and-composite-pk-index-accdb-mdb (eec9a5ae3a.a1 calls 21, 142 IX_Ser_Day_Desc):
                         || (boundCols[0].TypeCode == NativeTypes.Long && !stmt.Columns[0].Descending
-                            && boundCols[1].TypeCode == NativeTypes.DateTime && stmt.Columns[1].Descending))));
+                            && boundCols[1].TypeCode == NativeTypes.DateTime && stmt.Columns[1].Descending)
+                        // evidence/r-sort-3b/memo-index-ddl (0507afe592.a1 calls 66 IX_TKMK, 68 IX_MKTK; frozen r-sort-3b-memo-index-ddl.accdb p50, p51):
+                        || (boundCols[0].TypeCode == NativeTypes.Text && !stmt.Columns[0].Descending
+                            && boundCols[1].TypeCode == NativeTypes.Memo && !stmt.Columns[1].Descending)
+                        || (boundCols[0].TypeCode == NativeTypes.Memo && !stmt.Columns[0].Descending
+                            && boundCols[1].TypeCode == NativeTypes.Text && !stmt.Columns[1].Descending))));
         for (int i = 0; i < boundCols!.Count; i++)
         {
             ColumnDescriptor col = boundCols[i];
@@ -1951,14 +1981,18 @@ public static class DdlBinder
                 bool allowedDoubleIgnoreNull = col.TypeCode == NativeTypes.Double && ignoreNull && !primary && !stmt.Unique && !disallowNull && stmt.Columns.Count == 1;
                 bool allowedMixedDouble = col.TypeCode == NativeTypes.Double && (hasExtendedTwoColMix || allowedThreeColMixedFr);
                 bool allowedMixedDateTime = col.TypeCode == NativeTypes.DateTime && hasExtendedTwoColMix;
+                bool allowedMixedMemo = col.TypeCode == NativeTypes.Memo && hasExtendedTwoColMix;
                 bool allowedCurrency = col.TypeCode == NativeTypes.Currency && !primary && !stmt.Unique && !disallowNull && !ignoreNull && stmt.Columns.Count == 1;
-                if (route != SchemaRoute.Sql || (!allowedMixedDouble && !allowedMixedDateTime && !allowedCurrency && (stmt.Columns.Count != 1 || primary || disallowNull || (ignoreNull && !allowedDoubleIgnoreNull))))
+                if (route != SchemaRoute.Sql || (!allowedMixedDouble && !allowedMixedDateTime && !allowedMixedMemo && !allowedCurrency && (stmt.Columns.Count != 1 || primary || disallowNull || (ignoreNull && !allowedDoubleIgnoreNull))))
                 {
                     return Fail(BindOpen("NotModelled.DdlIndexKeyType", $"CREATE INDEX on native type 0x{col.TypeCode:X2} via {route} with {stmt.Columns.Count} column(s) or PRIMARY/DISALLOW NULL/IGNORE NULL options is not recorded (r-q44/r-q47/r-q49/r-q51/r-q59 record supported options only)"), out failure);
                 }
-                if (col.TypeCode == NativeTypes.Memo && stmt.Columns[i].Descending)
+                // evidence/r-sort-3b/memo-index-ddl (0507afe592.a1 call 64 IX_MKD; frozen r-sort-3b-memo-index-ddl.accdb p49):
+                // non-unique ACCDB SQL descending CREATE INDEX on Memo (0x0C) is recorded (Jet 4 MDB gated in SchemaWriter);
+                // UNIQUE descending Memo stays refused.
+                if (col.TypeCode == NativeTypes.Memo && stmt.Columns[i].Descending && (stmt.Unique || stmt.Columns.Count != 1))
                 {
-                    return Fail(BindOpen("NotModelled.DdlIndexKeyType", "descending CREATE INDEX on Memo (0x0C) is not recorded (evidence/r-q44-ddl-alter-types/ixtype-memo-* records ascending only)"), out failure);
+                    return Fail(BindOpen("NotModelled.DdlIndexKeyType", "descending UNIQUE or multi-column CREATE INDEX on Memo (0x0C) is not recorded (evidence/r-sort-3b/memo-index-ddl records single-column non-unique DESC only)"), out failure);
                 }
                 if (stmt.Unique && col.TypeCode is NativeTypes.Numeric or NativeTypes.Binary or NativeTypes.BigInt)
                 {
@@ -2764,13 +2798,23 @@ public static class DdlBinder
                         && !boundCols[0].IsAutoNumber
                         && boundCols[0].TypeCode == NativeTypes.Long
                         && boundCols[1].TypeCode == NativeTypes.DateTime;
+                    // evidence/r-sort-3b/memo-index-ddl (0507afe592.a1 call 70 UQ_MK):
+                    // named ACCDB SQL ALTER TABLE ADD CONSTRAINT UNIQUE (Memo) enforces 255-char Memo prefix uniqueness (3022 on collision).
+                    bool isRecordedAlterMemoUniqueConstraint = tc.Name is not null
+                        && tc.Kind == DdlConstraintKind.Unique
+                        && route == SchemaRoute.Sql
+                        && boundCols.Count == 1
+                        && boundCols[0].TypeCode == NativeTypes.Memo
+                        && database is ISqlSchemaDatabase alterMemoSchemaDb
+                        && alterMemoSchemaDb.OpenSchemaWriter(out _) is { IsVerifiedAccdb: true };
                     foreach (ColumnDescriptor col in boundCols)
                     {
                         if (col.TypeCode is not (NativeTypes.Long or NativeTypes.Text)
                             && !isRecordedUnnamedUniqueDateTime
-                            && !isRecordedAlterLongDateTimeConstraint)
+                            && !isRecordedAlterLongDateTimeConstraint
+                            && !isRecordedAlterMemoUniqueConstraint)
                         {
-                            return BindOpen("NotModelled.DdlIndexKeyType", $"ALTER TABLE ADD CONSTRAINT on native type 0x{col.TypeCode:X2} is not modelled in SchemaWriter (r-q11/r-q21/r-q34 record Long and Text; evidence/r-q105-ready-gate/ddl-datetime-and-composite-pk-index-accdb-mdb records named SQL (Long, DateTime) PK/UNIQUE)");
+                            return BindOpen("NotModelled.DdlIndexKeyType", $"ALTER TABLE ADD CONSTRAINT on native type 0x{col.TypeCode:X2} is not modelled in SchemaWriter (r-q11/r-q21/r-q34 record Long and Text; evidence/r-q105-ready-gate/ddl-datetime-and-composite-pk-index-accdb-mdb records named SQL (Long, DateTime) PK/UNIQUE; evidence/r-sort-3b/memo-index-ddl records named ACCDB SQL UNIQUE (Memo))");
                         }
                     }
                     var newIndex = new NewIndex(
@@ -2782,7 +2826,7 @@ public static class DdlBinder
                     boundPlan = new BoundDdl(
                         stmt,
                         BoundDdlKind.CreateIndex,
-                        CreateIndex: new CreateIndexRequest(stmt.TableName, newIndex, route));
+                        CreateIndex: new CreateIndexRequest(stmt.TableName, newIndex, route, FromAlterTableConstraint: true));
                     return null;
                 }
 

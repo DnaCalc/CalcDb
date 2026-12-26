@@ -1524,6 +1524,10 @@ public sealed class BoundSelect : IDisposable
 
     internal void SetTwoWaySelfCrossSlot0PkRangeWhere() => IsTwoWaySelfCrossSlot0PkRangeWhere = true;
 
+    internal bool IsSelfJoinPkPlusOneWhere { get; private set; }
+
+    internal void SetSelfJoinPkPlusOneWhere() => IsSelfJoinPkPlusOneWhere = true;
+
     internal bool IsThreeWaySelfCrossWhere { get; private set; }
 
     internal void SetThreeWaySelfCrossWhere() => IsThreeWaySelfCrossWhere = true;
@@ -4125,6 +4129,14 @@ public sealed class BoundSelect : IDisposable
             {
                 if (!TryTwoTableEquality(join.OnSyntax.Syntax.Root!, out ColumnDescriptor? leftKey, out ColumnDescriptor? rightKey))
                 {
+                    if (join.Kind == JoinKind.Inner
+                        && syntax.Where is { Syntax.Root: { } selfWhere }
+                        && bound.SourceList[0].Table.FirstPage == bound.SourceList[1].Table.FirstPage
+                        && string.Equals(bound.SourceList[0].TableName, bound.SourceList[1].TableName, StringComparison.OrdinalIgnoreCase)
+                        && IsRecordedSelfJoinPkPlusOneWhere(selfWhere, bound.SourceList[0].Table))
+                    {
+                        bound.SetSelfJoinPkPlusOneWhere();
+                    }
                     return;
                 }
                 TwoTableJoinForm form = join.Kind switch
@@ -4179,6 +4191,53 @@ public sealed class BoundSelect : IDisposable
                 }
                 bound.SetTwoTable(new TwoTableJoin(TwoTableJoinForm.Cross, null, null, null, null, false, false, touchesIndexed, HasExtraWhere: syntax.Where is not null, IsCommaJoin: true));
             }
+        }
+
+        /// <summary>
+        /// Recognizes <c>WHERE A.&lt;pk&gt; + 1 = B.&lt;pk&gt;</c> over a self-joined table with a single ascending
+        /// non-IgnoreNulls Long PRIMARY KEY (<c>evidence/r-q2-fmt-sort/collide-expansion-ae-ligature</c>,
+        /// <c>collide-expansion-decomposed-e</c>, <c>collide-expansion-ffi-ligature</c>,
+        /// <c>collide-expansion-sharp-s</c>, <c>collide-expansion-sharp-s-mdb</c>).
+        /// </summary>
+        private bool IsRecordedSelfJoinPkPlusOneWhere(SyntaxNode root, TableDefinition table)
+        {
+            IndexDescriptorRules idxRules = FormatDescriptor.Jet4Family.IndexDescriptor;
+            LogicalIndex? pkLogical = null;
+            foreach (LogicalIndex li in table.LogicalIndexes)
+            {
+                if (li.IndexType == idxRules.PrimaryKeyType)
+                {
+                    pkLogical = li;
+                    break;
+                }
+            }
+            if (pkLogical is null
+                || table.PhysicalOf(pkLogical) is not { Columns: [{ Ascending: true } pkCol] } pkPhys
+                || pkPhys.IgnoreNulls(idxRules)
+                || table.Columns.FirstOrDefault(c => c.PhysicalNumber == pkCol.PhysicalNumber) is not { TypeCode: NativeTypes.Long, CalculatedResultType: null } pkDesc)
+            {
+                return false;
+            }
+            if (root is not
+                {
+                    Kind: SyntaxKind.Binary,
+                    Operation: ScalarOperation.Equal,
+                    Left:
+                    {
+                        Kind: SyntaxKind.Binary,
+                        Operation: ScalarOperation.Add,
+                        Left: { Kind: SyntaxKind.Name, Text: { } leftName },
+                        Right: { Kind: SyntaxKind.Literal, Literal: LiteralKind.Number, Text: "1" },
+                    },
+                    Right: { Kind: SyntaxKind.Name, Text: { } rightName },
+                })
+            {
+                return false;
+            }
+            return _scope.Resolve(leftName, out _) is { Source: 0 } lb
+                && _scope.Resolve(rightName, out _) is { Source: 1 } rb
+                && lb.Column.PhysicalNumber == pkDesc.PhysicalNumber
+                && rb.Column.PhysicalNumber == pkDesc.PhysicalNumber;
         }
 
         private bool IsRecordedMemoSelfJoinWhere(SyntaxNode root)
