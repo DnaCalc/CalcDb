@@ -6510,11 +6510,12 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 "NotModelled.Edit.UnpublishedCounter",
                 $"another Database of this engine issued AutoNumber values of '{Plan.Sources[0].TableName}' that the file's counter does not hold yet"));
         }
-        if (frame.Updatable && !Database.Exclusive && Database.Session.HasExternalLockFile)
+        if (frame.Updatable)
         {
-            // Detect peer external OS writes before AddNew persists an eager AutoNumber advance (updates disk mtime),
-            // so Update's RefreshTablePagesBeforeWrite sees the pending external write epoch (e2ab27fc67.a1).
-            Database.RefreshBeforeWrite(allPages: false);
+            // Detect peer external OS writes on the target session (local or linked backend) before AddNew persists an
+            // eager AutoNumber advance (updates disk mtime), so Update's RefreshTablePagesBeforeWrite sees the pending
+            // external write epoch (evidence/r-lock-3-4-txn/write-alloc-counter-rollback e2ab27fc67.a1).
+            Database.RefreshTargetBeforeWrite(Plan.Sources.Count > 0 ? Plan.Sources[0].TableName : null);
         }
         CallResult addResult = EditPublication.Of(frame.AddNew());
         if (addResult.Failure is null)

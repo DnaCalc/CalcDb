@@ -35,7 +35,7 @@ public sealed unsafe class Wave196ComplexGetRowsAndLockWave7Tests : ComManagedTe
     private const string RLock34TxnMainAccdbSha = "d13aa3a9aa41e0498f91377b1d936ddef59367392f9827944b37c17c0a7a6a44";
 
     // =========================================================================
-    // 1. r-q101/edit-complex-row-delete-accdb (c0d0f99ec8.a1) calls 422-455
+    // 1. evidence/r-q101-ready-gate/edit-complex-row-delete-accdb (c0d0f99ec8.a1) calls 422-455
     // =========================================================================
 
     [Fact]
@@ -99,31 +99,18 @@ public sealed unsafe class Wave196ComplexGetRowsAndLockWave7Tests : ComManagedTe
                     AssertNotModelled(Method(qcxTv, "GetRows", "10"), "NotModelled.ComplexChildGetRows");
                     AssertNotModelled(Method(qcxTv, "GetRows", 1_000_001), "NotModelled.ComplexChildGetRows");
 
-                    // Partial positive GetRows(1) followed by GetRows(1) advances cleanly.
-                    CallResult firstTag = Ok(Method(qcxTv, "GetRows", 1));
-                    try
-                    {
-                        nint psa = firstTag.Value!.Pointer->Pointer;
-                        Assert.Equal(1, GetRowsCount(psa));
-                        Assert.Equal("t6a", GetRowsText(psa, 0, 0));
-                    }
-                    finally
-                    {
-                        firstTag.Value?.Dispose();
-                    }
-                    Assert.False(BoolValue(Ok(Get(qcxTv, "EOF"))));
-                    CallResult secondTag = Ok(Method(qcxTv, "GetRows", 1));
-                    try
-                    {
-                        nint psa = secondTag.Value!.Pointer->Pointer;
-                        Assert.Equal(1, GetRowsCount(psa));
-                        Assert.Equal("t6b", GetRowsText(psa, 0, 0));
-                    }
-                    finally
-                    {
-                        secondTag.Value?.Dispose();
-                    }
-                    Assert.True(BoolValue(Ok(Get(qcxTv, "EOF"))));
+                    // Negative boundaries: partial GetRows(1) and mid-cursor GetRows stay refused by name (Gate 4 Major #2).
+                    AssertNotModelled(Method(qcxTv, "GetRows", 1), "NotModelled.ComplexChildGetRows");
+                    Ok(Method(qcxTv, "MoveNext"));
+                    AssertNotModelled(Method(qcxTv, "GetRows", 10), "NotModelled.ComplexChildGetRows");
+
+                    // Negative boundary: ByRef NumRows stays refused by name (Gate 4 Major #2).
+                    Ok(Method(qcxTv, "MoveFirst"));
+                    int byRefCount = 10;
+                    NativeVariant byRefArg = new() { Vt = (ushort)(VarType.ByRef | VarType.I4), Pointer = (nint)(&byRefCount) };
+                    AssertNotModelled(
+                        qcxTv.Run(qcxTv.Declaration.Member("GetRows", CalcDb.Com.Declarations.InvokeKind.Method), [(nint)(&byRefArg)]),
+                        "NotModelled.ComplexChildGetRows");
                 }
                 finally
                 {

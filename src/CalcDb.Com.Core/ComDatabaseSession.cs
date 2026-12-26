@@ -126,6 +126,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
     private long _externalOsWriteEpoch;
     private long _fullyRefreshedExternalOsEpoch;
     private long _firstPendingExternalOsTickMs;
+    private DateTime _firstPendingExternalOsWriteUtc;
     private long _testExternalWriteAdvanceMs;
 
     public ComDatabaseSession(
@@ -218,18 +219,23 @@ public sealed class ComDatabaseSession : IPublicationTarget
                 catch (IOException)
                 {
                 }
-                if (diskWriteUtc != default)
+                long firstDetectedTick;
+                DateTime firstExternalWriteUtc;
+                lock (_externalRefreshGate)
                 {
-                    double osAgeMs = (DateTime.UtcNow - diskWriteUtc).TotalMilliseconds + testAdvanceMs;
+                    firstDetectedTick = _firstPendingExternalOsTickMs;
+                    firstExternalWriteUtc = _firstPendingExternalOsWriteUtc;
+                }
+                DateTime effectiveWriteUtc = firstExternalWriteUtc != default && (diskWriteUtc == default || firstExternalWriteUtc < diskWriteUtc)
+                    ? firstExternalWriteUtc
+                    : diskWriteUtc;
+                if (effectiveWriteUtc != default)
+                {
+                    double osAgeMs = (DateTime.UtcNow - effectiveWriteUtc).TotalMilliseconds + testAdvanceMs;
                     if (osAgeMs >= pageTimeoutMs)
                     {
                         return true;
                     }
-                }
-                long firstDetectedTick;
-                lock (_externalRefreshGate)
-                {
-                    firstDetectedTick = _firstPendingExternalOsTickMs;
                 }
                 if (firstDetectedTick != 0 && nowTick - firstDetectedTick + testAdvanceMs >= pageTimeoutMs)
                 {
@@ -1866,6 +1872,10 @@ public sealed class ComDatabaseSession : IPublicationTarget
                 {
                     _firstPendingExternalOsTickMs = Environment.TickCount64;
                 }
+                if (_firstPendingExternalOsWriteUtc == default && diskWriteUtc != default)
+                {
+                    _firstPendingExternalOsWriteUtc = diskWriteUtc;
+                }
                 _externalOsWriteEpoch++;
                 _refreshedExternalOsPages.Clear();
             }
@@ -3160,6 +3170,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
             {
                 _refreshedExternalOsPages.Clear();
                 _firstPendingExternalOsTickMs = 0;
+                _firstPendingExternalOsWriteUtc = default;
             }
         }
     }

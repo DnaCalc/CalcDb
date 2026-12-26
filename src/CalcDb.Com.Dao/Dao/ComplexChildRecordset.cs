@@ -1665,20 +1665,23 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
     private CallResult GetRows(nint countArg)
     {
         // R-COMPLEX-1 (evidence/r-q101-ready-gate/edit-complex-row-delete-accdb c0d0f99ec8.a1 calls 426, 432):
-        // ACCDB MVF child Recordset2 (dbComplexText=109, dbComplexLong=104, and sibling single-Value MVF types 102..109)
-        // opened from a read-only parent snapshot admits GetRows(VT_I4 positive) while positioned on a live row,
-        // returning VT_ARRAY|VT_VARIANT [0+1, 0+rowCount] (column-major) and advancing past the read rows.
-        if (_info.DaoComplexType == 101 || _visibleColumns.Length != 1)
+        // ACCDB MVF child Recordset2 (dbComplexText=109 Tags, dbComplexLong=104 Nums) opened from a dbOpenSnapshot (4)
+        // parent admits by-value positive VT_I4 GetRows from the initial live row exhausting all remaining rows,
+        // returning VT_ARRAY|VT_VARIANT [0+1, 0+rowCount] (column-major) and advancing cursor to EOF.
+        if (_info.DaoComplexType is not (104 or 109) || _visibleColumns.Length != 1)
         {
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.ComplexChildGetRows",
                 $"GetRows on complex child field '{_info.ColumnName}' (type {_info.DaoComplexType}) is not recorded"));
         }
-        if (_isParentUpdatable() || CurrentEditMode != 0)
+        bool isSnapshotParent = _parentWeak is not null
+            && _parentWeak.TryGetTarget(out DaoObject? parentObj)
+            && parentObj is SelectRecordsetObject { RecordsetType: 4 } or RecordsetObject { RecordsetType: 4 };
+        if (!isSnapshotParent || _isParentUpdatable() || CurrentEditMode != 0)
         {
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.ComplexChildGetRows",
-                $"GetRows on updatable or editing complex child field '{_info.ColumnName}' is not recorded"));
+                $"GetRows on non-snapshot, updatable, or editing complex child field '{_info.ColumnName}' is not recorded"));
         }
         if (countArg == 0)
         {
@@ -1687,20 +1690,19 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
                 "GetRows with omitted NumRows on complex child Recordset2 is not recorded"));
         }
         NativeVariant* raw = Args.Cell(countArg);
-        if (((VarType)raw->Vt & VarType.ByRef) != 0 && raw->Pointer == 0)
+        if (((VarType)raw->Vt & VarType.ByRef) != 0)
         {
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.ComplexChildGetRows",
-                "GetRows with null ByRef NumRows on complex child Recordset2 is not recorded"));
+                "GetRows with ByRef NumRows on complex child Recordset2 is not recorded"));
         }
-        NativeVariant deref = ByRefValues.Dereference(raw);
-        if ((VarType)deref.Vt != VarType.I4)
+        if ((VarType)raw->Vt != VarType.I4)
         {
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.ComplexChildGetRows",
-                $"GetRows with {(VarType)deref.Vt} NumRows on complex child Recordset2 is not recorded"));
+                $"GetRows with {(VarType)raw->Vt} NumRows on complex child Recordset2 is not recorded"));
         }
-        int count = (int)deref.Int64;
+        int count = (int)raw->Int64;
         if (count <= 0 || count > 1_000_000)
         {
             return CallResult.Fail(Failure.NotModelled(
@@ -1713,27 +1715,28 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
                 "NotModelled.ComplexChildGetRows",
                 "GetRows at BOF/EOF or on a deleted row of complex child Recordset2 is not recorded"));
         }
+        int liveCount = LiveCount();
+        if (_pos != 0 || liveCount != _rows.Count || count < liveCount)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.ComplexChildGetRows",
+                $"Partial or mid-cursor GetRows({count}) on complex child Recordset2 (pos={_pos}, live={liveCount}) is not recorded"));
+        }
+        int savedPos = _pos;
+        int savedSeen = _seenCount;
         var cells = new List<NativeVariant>();
         try
         {
             int rows = 0;
             while (rows < count && !Eof)
             {
-                if (IsOnDeletedSlot)
-                {
-                    int skip = _pos + 1;
-                    while (skip < _rows.Count && !_rows[skip].IsLive)
-                    {
-                        skip++;
-                    }
-                    _pos = skip;
-                    continue;
-                }
                 for (int c = 0; c < _visibleColumns.Length; c++)
                 {
                     CallResult cell = ReadField(_visibleColumns[c]);
                     if (cell.Failure is { } failure)
                     {
+                        _pos = savedPos;
+                        _seenCount = savedSeen;
                         return failure.Kind == FailureKind.NotModelled
                             ? cell
                             : CallResult.Fail(Failure.NotModelled(
@@ -1743,34 +1746,24 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
                     cells.Add(RecordsetObject.TakeCell(cell));
                 }
                 rows++;
-                int next = _pos + 1;
-                while (next < _rows.Count && !_rows[next].IsLive)
-                {
-                    next++;
-                }
-                _pos = next;
-                if (_pos >= _rows.Count)
-                {
-                    _seenCount = LiveCount();
-                }
-                else if (_pos >= 0)
-                {
-                    _seenCount = Math.Max(_seenCount, LiveCountUpTo(_pos));
-                }
+                _pos++;
             }
             nint array = SafeArrays.Create(VarType.Variant, (0, _visibleColumns.Length), (0, rows));
             try
             {
-                NativeVariant* data = rows == 0 ? null : (NativeVariant*)SafeArrays.ElementPointer(array, 0, 0);
+                NativeVariant* data = (NativeVariant*)SafeArrays.ElementPointer(array, 0, 0);
                 for (int i = 0; i < cells.Count; i++)
                 {
                     data[i] = cells[i];
                     cells[i] = default;
                 }
+                _seenCount = liveCount;
                 return CallResult.Of(OwnedVariant.TakeArray(array, VarType.Variant));
             }
             catch
             {
+                _pos = savedPos;
+                _seenCount = savedSeen;
                 OleAut.SafeArrayDestroy(array);
                 throw;
             }

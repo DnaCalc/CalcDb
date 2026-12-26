@@ -1718,6 +1718,31 @@ internal sealed unsafe class DatabaseObject : DaoObject
     /// <summary>Refresh page 0 (and a target table's pages when <paramref name="targetTableName"/> is given) before a write/publication.</summary>
     internal void RefreshBeforeWrite(bool allPages = false) => _session.RefreshBeforeWrite(allPages);
 
+    /// <summary>
+    /// Refresh page 0/1 on the owning session of <paramref name="targetTableName"/> (the linked backend session for an
+    /// attached table, or the local session otherwise) when that session is shared with an active external lock file.
+    /// </summary>
+    internal void RefreshTargetBeforeWrite(string? targetTableName)
+    {
+        if (!string.IsNullOrWhiteSpace(targetTableName)
+            && Catalog.TablesContainer is int container
+            && Catalog.Entries.FirstOrDefault(e => e.ParentId == container && e.Type == 6 && NamesEqual(e.Name, targetTableName)) is { Database: { } dbPath }
+            && !string.IsNullOrWhiteSpace(dbPath)
+            && _linkedSessions.TryGetValue(Path.GetFullPath(dbPath), out (PooledFileSession Pooled, bool IsOwnWriter) linked))
+        {
+            ComDatabaseSession backend = linked.Pooled.Session;
+            if (!backend.Exclusive && backend.HasExternalLockFile)
+            {
+                backend.RefreshBeforeWrite(allPages: false);
+            }
+            return;
+        }
+        if (!Exclusive && _session.HasExternalLockFile)
+        {
+            _session.RefreshBeforeWrite(allPages: false);
+        }
+    }
+
     /// <summary>Refresh page 0/1 and <paramref name="targetTableName"/>'s pages before a targeted DML write, preserving staleness on unrelated tables.</summary>
     internal void RefreshTableBeforeWrite(string? targetTableName)
     {

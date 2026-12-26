@@ -2329,7 +2329,7 @@ internal sealed unsafe class WorkspaceObject : DaoObject
         }
         List<RecordsetObject>? pendingAddNew = null;
         List<SelectRecordsetObject>? pendingSelectAddNew = null;
-        List<(PageCache Cache, ulong[] Pages)>? rolledBackDirtyPages = null;
+        Dictionary<PageCache, ulong[]>? rolledBackDirtyPages = null;
         if (level is { Level: 1 })
         {
             foreach (DatabaseObject d in _databases)
@@ -2338,9 +2338,13 @@ internal sealed unsafe class WorkspaceObject : DaoObject
                 {
                     continue;
                 }
-                if (Transactions.OverlayOf(d.Cache) is { ChangedPages.Count: > 0 } dirtyOverlay)
+                foreach (ComDatabaseSession session in d.OpenSessions())
                 {
-                    (rolledBackDirtyPages ??= []).Add((d.Cache, [.. dirtyOverlay.ChangedPages]));
+                    if ((rolledBackDirtyPages is null || !rolledBackDirtyPages.ContainsKey(session.Cache))
+                        && Transactions.OverlayOf(session.Cache) is { ChangedPages.Count: > 0 } dirtyOverlay)
+                    {
+                        (rolledBackDirtyPages ??= new Dictionary<PageCache, ulong[]>(ReferenceEqualityComparer.Instance))[session.Cache] = [.. dirtyOverlay.ChangedPages];
+                    }
                 }
                 foreach (IDatabaseRecordset r in d.OpenRecordsets)
                 {
