@@ -176,7 +176,9 @@ public sealed class Wave191R103SqlDdlAndR99R101CatalogTests
             ? NewDatabaseSynthesizer.SynthesizeImage(NewDatabaseRequest.Jet4MdbGeneral(FixedNow), D)
             : NewDatabaseSynthesizer.SynthesizeImage(NewDatabaseRequest.AccdbGeneral(FixedNow), D);
 
-        using var db = new WritableSqlFixture(empty);
+        // Jet 4 MDB replay opens exclusively matching eng.CreateDatabase(..., 64) in d0faa914be.a1 call 276;
+        // ACCDB keeps shared session to also cover the shared-ACCDB TDaoSpc 3125 check below.
+        using var db = new WritableSqlFixture(empty, exclusive: isJet4Mdb);
 
         AssertOk(ActionExecutor.Execute("CREATE TABLE TP (ID LONG CONSTRAINT PK_TP PRIMARY KEY, Cat TEXT(10), Grp TEXT(10), Score LONG, Val LONG)", db, DbFailOnError));
         AssertOk(ActionExecutor.Execute("INSERT INTO TP VALUES (1, 'A', 'X', 100, 10)", db, DbFailOnError));

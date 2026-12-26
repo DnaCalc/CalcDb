@@ -7,6 +7,7 @@ using System.Text.RegularExpressions;
 using CalcDb.Catalog;
 using CalcDb.Format;
 using CalcDb.Isam;
+using CalcDb.Isam.Edit;
 
 namespace CalcDb.Corpus;
 
@@ -231,7 +232,7 @@ public static partial class NativeImageComparison
             }
 
             CompareTableSchema(ot!, ct!, d, oracle.Profile!.IsAce && candidate.Profile!.IsAce, isCanonicalComplexFlat, oraclePageToName, candidatePageToName, addFinding);
-            ComparePropertyBlobs($"table[{ot!.Entry.Name}].Properties", ot.Properties, ct!.Properties, addFinding);
+            ComparePropertyBlobs($"table[{ot!.Entry.Name}].Properties", ot.Properties, ct!.Properties, addFinding, allowGeneratedCheckConstraints: true);
         }
 
         CompareComplexColumns(oracleComplex, candidateComplex, addFinding);
@@ -243,6 +244,8 @@ public static partial class NativeImageComparison
         CompareQueries(oracle.Queries, candidate.Queries, oracleComplex, candidateComplex, oracleHelpers, candidateHelpers, addFinding);
         CompareRelationships(oracle.Relationships, candidate.Relationships, oracleComplex, candidateComplex, addFinding);
         CompareCheckConstraints(oracle.CheckConstraints, candidate.CheckConstraints, addFinding);
+        VerifyGeneratedCheckConstraintCrossViewIdentity(oracle, "oracle.", addFinding);
+        VerifyGeneratedCheckConstraintCrossViewIdentity(candidate, "", addFinding);
         CompareSecurityDescriptors(oracle, candidate, oracleComplex, candidateComplex, oracleHelpers, candidateHelpers, addFinding, notes);
     }
 
@@ -1130,6 +1133,32 @@ public static partial class NativeImageComparison
         return true;
     }
 
+    /// <summary>
+    /// Generated unnamed table-level CHECK constraint name:
+    /// <c>Check_&lt;8HEX&gt;_&lt;4HEX&gt;_&lt;4HEX&gt;</c> (uppercase hex;
+    /// <c>evidence/r-q106-ready-gate/ddl-check-constraints-and-syntax-accdb-mdb</c> <c>09167f3967.a1</c> <c>C2U</c>).
+    /// </summary>
+    internal static bool IsGeneratedUnnamedCheckConstraintName(string name)
+    {
+        if (name.Length != 24 || !name.StartsWith("Check_", StringComparison.Ordinal) || name[14] != '_' || name[19] != '_')
+        {
+            return false;
+        }
+        for (int i = 6; i < 24; i++)
+        {
+            if (i == 14 || i == 19)
+            {
+                continue;
+            }
+            char c = name[i];
+            if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F')))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private static string CanonicalRelationshipName(Relationship r, ComplexCatalogMap complex)
     {
         if (IsGeneratedUnnamedForeignKeyName(r.Name))
@@ -1885,15 +1914,55 @@ public static partial class NativeImageComparison
         IReadOnlyList<CheckConstraintCatalogEntry> candidate,
         Action<StructuralFinding> addFinding)
     {
-        var oByName = ToSafeLookup(oracle, c => c.Name, StringComparer.OrdinalIgnoreCase,
+        var oAll = ToSafeLookup(oracle, c => c.Name, StringComparer.OrdinalIgnoreCase,
             dup => addFinding(new StructuralFinding(StructuralView.CatalogAndSchema, "SchemaDuplicateCheckConstraint", $"oracle.check[{dup.Name}]", $"Oracle catalog contains duplicate CHECK constraint '{dup.Name}'.")));
-        var cByName = ToSafeLookup(candidate, c => c.Name, StringComparer.OrdinalIgnoreCase,
+        var cAll = ToSafeLookup(candidate, c => c.Name, StringComparer.OrdinalIgnoreCase,
             dup => addFinding(new StructuralFinding(StructuralView.CatalogAndSchema, "SchemaDuplicateCheckConstraint", $"check[{dup.Name}]", $"Candidate catalog contains duplicate CHECK constraint '{dup.Name}'.")));
 
-        foreach (string name in oByName.Keys.Union(cByName.Keys, StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase))
+        var oNamed = new Dictionary<string, CheckConstraintCatalogEntry>(StringComparer.OrdinalIgnoreCase);
+        var cNamed = new Dictionary<string, CheckConstraintCatalogEntry>(StringComparer.OrdinalIgnoreCase);
+        var oGenerated = new Dictionary<string, List<CheckConstraintCatalogEntry>>(StringComparer.Ordinal);
+        var cGenerated = new Dictionary<string, List<CheckConstraintCatalogEntry>>(StringComparer.Ordinal);
+
+        foreach (CheckConstraintCatalogEntry oc in oAll.Values)
         {
-            bool hasO = oByName.TryGetValue(name, out CheckConstraintCatalogEntry? oc);
-            bool hasC = cByName.TryGetValue(name, out CheckConstraintCatalogEntry? cc);
+            if (IsGeneratedUnnamedCheckConstraintName(oc.Name))
+            {
+                string sig = GeneratedCheckConstraintSignature(oc);
+                if (!oGenerated.TryGetValue(sig, out List<CheckConstraintCatalogEntry>? list))
+                {
+                    list = [];
+                    oGenerated[sig] = list;
+                }
+                list.Add(oc);
+            }
+            else
+            {
+                oNamed[oc.Name] = oc;
+            }
+        }
+        foreach (CheckConstraintCatalogEntry cc in cAll.Values)
+        {
+            if (IsGeneratedUnnamedCheckConstraintName(cc.Name))
+            {
+                string sig = GeneratedCheckConstraintSignature(cc);
+                if (!cGenerated.TryGetValue(sig, out List<CheckConstraintCatalogEntry>? list))
+                {
+                    list = [];
+                    cGenerated[sig] = list;
+                }
+                list.Add(cc);
+            }
+            else
+            {
+                cNamed[cc.Name] = cc;
+            }
+        }
+
+        foreach (string name in oNamed.Keys.Union(cNamed.Keys, StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase))
+        {
+            bool hasO = oNamed.TryGetValue(name, out CheckConstraintCatalogEntry? oc);
+            bool hasC = cNamed.TryGetValue(name, out CheckConstraintCatalogEntry? cc);
             if (!hasO)
             {
                 addFinding(new StructuralFinding(
@@ -1930,12 +1999,51 @@ public static partial class NativeImageComparison
                     Actual: actSig));
             }
         }
+
+        foreach (string sig in oGenerated.Keys.Union(cGenerated.Keys, StringComparer.Ordinal).Order(StringComparer.Ordinal))
+        {
+            int oCount = oGenerated.TryGetValue(sig, out List<CheckConstraintCatalogEntry>? oList) ? oList.Count : 0;
+            int cCount = cGenerated.TryGetValue(sig, out List<CheckConstraintCatalogEntry>? cList) ? cList.Count : 0;
+            if (oCount > cCount)
+            {
+                for (int i = cCount; i < oCount; i++)
+                {
+                    CheckConstraintCatalogEntry missing = oList![i];
+                    addFinding(new StructuralFinding(
+                        StructuralView.CatalogAndSchema,
+                        "SchemaMissingCheckConstraint",
+                        $"check[{missing.Name}]",
+                        $"Candidate is missing unnamed CHECK constraint on '{missing.TableName}'.",
+                        Expected: sig,
+                        Actual: "(absent)"));
+                }
+            }
+            else if (cCount > oCount)
+            {
+                for (int i = oCount; i < cCount; i++)
+                {
+                    CheckConstraintCatalogEntry extra = cList![i];
+                    addFinding(new StructuralFinding(
+                        StructuralView.CatalogAndSchema,
+                        "SchemaExtraCheckConstraint",
+                        $"check[{extra.Name}]",
+                        $"Candidate contains extra unnamed CHECK constraint on '{extra.TableName}'.",
+                        Expected: "(absent)",
+                        Actual: sig));
+                }
+            }
+        }
     }
 
     private static string CheckConstraintSignature(CheckConstraintCatalogEntry c) =>
         string.Create(
             CultureInfo.InvariantCulture,
             $"name={c.Name};table={c.TableName};expr={c.Expression};flags=0x{unchecked((uint)c.Flags):X8};parent=0x{unchecked((uint)c.ParentId):X8};notAdmitted={NormalizeCheckNotAdmitted(c.NotAdmitted)}");
+
+    private static string GeneratedCheckConstraintSignature(CheckConstraintCatalogEntry c) =>
+        string.Create(
+            CultureInfo.InvariantCulture,
+            $"name=<Check_generated>;table={c.TableName};expr={c.Expression};flags=0x{unchecked((uint)c.Flags):X8};parent=0x{unchecked((uint)c.ParentId):X8};notAdmitted={NormalizeCheckNotAdmitted(c.NotAdmitted)}");
 
     private static string NormalizeCheckNotAdmitted(string? notAdmitted)
     {
@@ -1967,7 +2075,8 @@ public static partial class NativeImageComparison
         string path,
         PropertyBlob? oracle,
         PropertyBlob? candidate,
-        Action<StructuralFinding> addFinding)
+        Action<StructuralFinding> addFinding,
+        bool allowGeneratedCheckConstraints = false)
     {
         if (oracle is null && candidate is null)
         {
@@ -2049,7 +2158,18 @@ public static partial class NativeImageComparison
                         Actual: "(absent)"));
                     continue;
                 }
-                if (op!.Flags != cp!.Flags || op.NativeType != cp.NativeType || !op.Payload.AsSpan().SequenceEqual(cp.Payload))
+                bool payloadsEqual = op!.Payload.AsSpan().SequenceEqual(cp!.Payload);
+                if (!payloadsEqual
+                    && allowGeneratedCheckConstraints
+                    && op.Flags == cp.Flags
+                    && op.NativeType == cp.NativeType
+                    && key.Kind == PropertySectionKind.ObjectValues
+                    && key.MapName.Length == 0
+                    && string.Equals(propName, "CheckConstraints", StringComparison.Ordinal))
+                {
+                    payloadsEqual = AreCheckConstraintsPropertyPayloadsEquivalent(op.Payload, cp.Payload);
+                }
+                if (op.Flags != cp.Flags || op.NativeType != cp.NativeType || !payloadsEqual)
                 {
                     addFinding(new StructuralFinding(
                         StructuralView.CatalogAndSchema,
@@ -2065,6 +2185,205 @@ public static partial class NativeImageComparison
 
     private static string PropertySummary(StoredProperty p) =>
         $"flags=0x{p.Flags:X2};type={p.NativeType};bytes={Convert.ToHexStringLower(p.Payload)}";
+
+    /// <summary>
+    /// Structurally compare <c>ObjectValues.CheckConstraints</c> UTF-16LE NUL-separated <c>(name, expression)</c>
+    /// payloads when at least one side contains an ACE auto-generated unnamed CHECK name
+    /// (<c>Check_&lt;8HEX&gt;_&lt;4HEX&gt;_&lt;4HEX&gt;</c>;
+    /// <c>evidence/r-q106-ready-gate/ddl-check-constraints-and-syntax-accdb-mdb</c> <c>09167f3967.a1</c> <c>C2U</c>).
+    /// Explicitly named CHECK constraints must match by exact <c>(Name, Expression)</c>; auto-generated CHECK
+    /// constraints are compared by exact expression multiset and count; named and auto-generated entries never match
+    /// across categories. Purely named payloads are never relaxed here and require exact byte equality.
+    /// </summary>
+    internal static bool AreCheckConstraintsPropertyPayloadsEquivalent(ReadOnlySpan<byte> oraclePayload, ReadOnlySpan<byte> candidatePayload)
+    {
+        if (!CheckConstraintsPayload.TryDecode(oraclePayload, out List<(string Name, string Expression)> oraclePairs, out _)
+            || !CheckConstraintsPayload.TryDecode(candidatePayload, out List<(string Name, string Expression)> candidatePairs, out _))
+        {
+            return false;
+        }
+        if (oraclePairs.Count != candidatePairs.Count)
+        {
+            return false;
+        }
+
+        var oracleNamed = new List<(string Name, string Expression)>();
+        var oracleGeneratedExprs = new List<string>();
+        var oracleSeenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach ((string name, string expr) in oraclePairs)
+        {
+            if (!oracleSeenNames.Add(name))
+            {
+                return false;
+            }
+            if (IsGeneratedUnnamedCheckConstraintName(name))
+            {
+                oracleGeneratedExprs.Add(expr);
+            }
+            else
+            {
+                oracleNamed.Add((name, expr));
+            }
+        }
+
+        var candidateNamed = new List<(string Name, string Expression)>();
+        var candidateGeneratedExprs = new List<string>();
+        var candidateSeenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach ((string name, string expr) in candidatePairs)
+        {
+            if (!candidateSeenNames.Add(name))
+            {
+                return false;
+            }
+            if (IsGeneratedUnnamedCheckConstraintName(name))
+            {
+                candidateGeneratedExprs.Add(expr);
+            }
+            else
+            {
+                candidateNamed.Add((name, expr));
+            }
+        }
+
+        if (oracleGeneratedExprs.Count == 0 && candidateGeneratedExprs.Count == 0)
+        {
+            return false;
+        }
+        if (oracleNamed.Count != candidateNamed.Count || oracleGeneratedExprs.Count != candidateGeneratedExprs.Count)
+        {
+            return false;
+        }
+        for (int i = 0; i < oracleNamed.Count; i++)
+        {
+            if (!string.Equals(oracleNamed[i].Name, candidateNamed[i].Name, StringComparison.Ordinal)
+                || !string.Equals(oracleNamed[i].Expression, candidateNamed[i].Expression, StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+        oracleGeneratedExprs.Sort(StringComparer.Ordinal);
+        candidateGeneratedExprs.Sort(StringComparer.Ordinal);
+        for (int i = 0; i < oracleGeneratedExprs.Count; i++)
+        {
+            if (!string.Equals(oracleGeneratedExprs[i], candidateGeneratedExprs[i], StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// Enforce within-image cross-view identity for every auto-generated <c>Check_&lt;8HEX&gt;_&lt;4HEX&gt;_&lt;4HEX&gt;</c>
+    /// constraint: the exact generated <c>(Name, Expression)</c> pairs in <c>MSysObjects</c> Type 9 for table <c>T</c>
+    /// must match the exact generated <c>(Name, Expression)</c> pairs in <c>table[T].Properties.ObjectValues.CheckConstraints</c>.
+    /// Prevents a buggy writer that emits two distinct random GUIDs across the two catalog locations from passing
+    /// structural normalization.
+    /// </summary>
+    private static void VerifyGeneratedCheckConstraintCrossViewIdentity(
+        NativeImageReport report,
+        string pathPrefix,
+        Action<StructuralFinding> addFinding)
+    {
+        var type9ByTable = new Dictionary<string, List<(string Name, string Expression)>>(StringComparer.OrdinalIgnoreCase);
+        foreach (CheckConstraintCatalogEntry entry in report.CheckConstraints)
+        {
+            if (!IsGeneratedUnnamedCheckConstraintName(entry.Name))
+            {
+                continue;
+            }
+            if (!type9ByTable.TryGetValue(entry.TableName, out List<(string Name, string Expression)>? list))
+            {
+                list = [];
+                type9ByTable[entry.TableName] = list;
+            }
+            list.Add((entry.Name, entry.Expression));
+        }
+
+        var checkedTables = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (InspectedTable table in report.UserTables)
+        {
+            List<(string Name, string Expression)> propGenerated = [];
+            bool propertyDecodeFailed = false;
+            if (table.Properties is { } blob)
+            {
+                foreach (PropertyMap map in blob.Maps)
+                {
+                    if (map.Kind != PropertySectionKind.ObjectValues || map.MapName.Length != 0)
+                    {
+                        continue;
+                    }
+                    foreach (StoredProperty prop in map.Properties)
+                    {
+                        if (!string.Equals(prop.Name, "CheckConstraints", StringComparison.Ordinal))
+                        {
+                            continue;
+                        }
+                        if (CheckConstraintsPayload.TryDecode(prop.Payload, out List<(string Name, string Expression)> pairs, out _))
+                        {
+                            foreach ((string name, string expr) in pairs)
+                            {
+                                if (IsGeneratedUnnamedCheckConstraintName(name))
+                                {
+                                    propGenerated.Add((name, expr));
+                                }
+                            }
+                        }
+                        else
+                        {
+                            propertyDecodeFailed = true;
+                        }
+                    }
+                }
+            }
+
+            type9ByTable.TryGetValue(table.Entry.Name, out List<(string Name, string Expression)>? type9Generated);
+            type9Generated ??= [];
+            if (propGenerated.Count == 0 && type9Generated.Count == 0)
+            {
+                continue;
+            }
+            checkedTables.Add(table.Entry.Name);
+
+            if (propertyDecodeFailed)
+            {
+                addFinding(new StructuralFinding(
+                    StructuralView.CatalogAndSchema,
+                    "SchemaCheckConstraintPropertyMismatch",
+                    $"{pathPrefix}table[{table.Entry.Name}].Properties.ObjectValues.CheckConstraints",
+                    $"Table '{table.Entry.Name}' has generated CHECK constraint(s) in MSysObjects Type 9, but its CheckConstraints property blob could not be decoded."));
+                continue;
+            }
+
+            string[] type9Sorted = [.. type9Generated.Select(p => $"{p.Name}={p.Expression}").Order(StringComparer.Ordinal)];
+            string[] propSorted = [.. propGenerated.Select(p => $"{p.Name}={p.Expression}").Order(StringComparer.Ordinal)];
+            if (!type9Sorted.SequenceEqual(propSorted, StringComparer.Ordinal))
+            {
+                addFinding(new StructuralFinding(
+                    StructuralView.CatalogAndSchema,
+                    "SchemaCheckConstraintPropertyMismatch",
+                    $"{pathPrefix}table[{table.Entry.Name}].Properties.ObjectValues.CheckConstraints",
+                    $"Generated CHECK constraint names/expressions disagree between MSysObjects Type 9 and table '{table.Entry.Name}' ObjectValues.CheckConstraints.",
+                    Expected: string.Join("; ", type9Sorted),
+                    Actual: string.Join("; ", propSorted)));
+            }
+        }
+
+        foreach ((string tableName, List<(string Name, string Expression)> orphanType9) in type9ByTable)
+        {
+            if (checkedTables.Contains(tableName))
+            {
+                continue;
+            }
+            addFinding(new StructuralFinding(
+                StructuralView.CatalogAndSchema,
+                "SchemaCheckConstraintPropertyMismatch",
+                $"{pathPrefix}check[{orphanType9[0].Name}]",
+                $"Generated CHECK constraint(s) in MSysObjects Type 9 reference '{tableName}', which has no matching user table ObjectValues.CheckConstraints.",
+                Expected: string.Join("; ", orphanType9.Select(p => $"{p.Name}={p.Expression}")),
+                Actual: "(absent)"));
+        }
+    }
 
     private static void CompareLogicalRowMultisets(
         NativeImageReport oracle,

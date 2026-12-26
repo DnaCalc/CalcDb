@@ -1613,12 +1613,13 @@ public static class NativeImageInspector
                 keyColumns[c] = col;
                 if (unmodelledCodecReason is null && IndexKeys.CodecFor(col, out KeyCodecRefusal codecRefusal, phys.Columns[c].Ascending) is null)
                 {
-                    // Supported LocaleTextKeys version-0 sort orders encode via LocaleTextKeys.TryEncodeField inside
+                    // Supported LocaleTextKeys version-0 sort orders (including 0xFFFF InvalidId whose ASCII
+                    // MSysObjects keys match ACE 16 byte-for-byte in r-q101 6c8cade405.a1 after-bad-ffff-accdb/mdb
+                    // and r-dao-1-err-1/create-workspace-route) encode via LocaleTextKeys.TryEncodeField inside
                     // IndexEntryInsert.EncodeKey; any unrecorded character in a row value resolves below as
                     // NotModelled.SortOrder (Unresolved) rather than a false fault.
                     bool supportedLocale = codecRefusal == KeyCodecRefusal.SortOrderNotModelled
                         && col.TextSort is { Version: 0 } localeSort
-                        && localeSort.Identifier != LocaleTextKeys.InvalidId
                         && LocaleTextKeys.IsSupported(localeSort);
                     if (!supportedLocale)
                     {
@@ -1821,7 +1822,6 @@ public static class NativeImageInspector
                 || IndexKeys.CodecFor(col, out KeyCodecRefusal refusal, ascending: true) is not null
                 || refusal != KeyCodecRefusal.SortOrderNotModelled
                 || col.TextSort is not { Version: 0 } sortOrder
-                || sortOrder.Identifier == LocaleTextKeys.InvalidId
                 || !LocaleTextKeys.IsSupported(sortOrder))
             {
                 continue;
