@@ -1966,7 +1966,13 @@ public static class DdlBinder
                         || (boundCols[0].TypeCode == NativeTypes.Text && !stmt.Columns[0].Descending
                             && boundCols[1].TypeCode == NativeTypes.Memo && !stmt.Columns[1].Descending)
                         || (boundCols[0].TypeCode == NativeTypes.Memo && !stmt.Columns[0].Descending
-                            && boundCols[1].TypeCode == NativeTypes.Text && !stmt.Columns[1].Descending))));
+                            && boundCols[1].TypeCode == NativeTypes.Text && !stmt.Columns[1].Descending)
+                        // evidence/r-q111-ready-gate/sort-multipage-len-series-and-memo-alter-keep-pages-accdb-mdb (63802b5fea.a1
+                        // calls 321-325, 332-336, 378-382, 389-393; hxa, hxm):
+                        // ACCDB & Jet 4 MDB SQL non-unique ascending 2-column CREATE INDEX on (Text, Double|Currency|DateTime|Guid|YesNo).
+                        || (boundCols[0].TypeCode == NativeTypes.Text && !stmt.Columns[0].Descending
+                            && !stmt.Columns[1].Descending
+                            && boundCols[1].TypeCode is NativeTypes.Double or NativeTypes.Currency or NativeTypes.DateTime or NativeTypes.Guid or NativeTypes.Boolean))));
         for (int i = 0; i < boundCols!.Count; i++)
         {
             ColumnDescriptor col = boundCols[i];
@@ -1976,14 +1982,24 @@ public static class DdlBinder
             }
             if (col.TypeCode is NativeTypes.Double or NativeTypes.DateTime or NativeTypes.Guid or NativeTypes.Memo
                 or NativeTypes.Numeric or NativeTypes.Binary or NativeTypes.BigInt or NativeTypes.ExtendedDateTime
-                or NativeTypes.Currency)
+                or NativeTypes.Currency or NativeTypes.Boolean)
             {
                 bool allowedDoubleIgnoreNull = col.TypeCode == NativeTypes.Double && ignoreNull && !primary && !stmt.Unique && !disallowNull && stmt.Columns.Count == 1;
                 bool allowedMixedDouble = col.TypeCode == NativeTypes.Double && (hasExtendedTwoColMix || allowedThreeColMixedFr);
                 bool allowedMixedDateTime = col.TypeCode == NativeTypes.DateTime && hasExtendedTwoColMix;
                 bool allowedMixedMemo = col.TypeCode == NativeTypes.Memo && hasExtendedTwoColMix;
+                bool allowedMixedCurrencyGuidYesNo = col.TypeCode is NativeTypes.Currency or NativeTypes.Guid or NativeTypes.Boolean && hasExtendedTwoColMix;
                 bool allowedCurrency = col.TypeCode == NativeTypes.Currency && !primary && !stmt.Unique && !disallowNull && !ignoreNull && stmt.Columns.Count == 1;
-                if (route != SchemaRoute.Sql || (!allowedMixedDouble && !allowedMixedDateTime && !allowedMixedMemo && !allowedCurrency && (stmt.Columns.Count != 1 || primary || disallowNull || (ignoreNull && !allowedDoubleIgnoreNull))))
+                // evidence/r-q111-ready-gate/sort-multipage-len-series-and-memo-alter-keep-pages-accdb-mdb (63802b5fea.a1
+                // calls 231, 300 IX_MK2_A): ADO non-unique single-column ascending CREATE INDEX on Memo (ACCDB & Jet 4 MDB).
+                bool allowedAdoSingleAscMemo = route == SchemaRoute.Ado
+                    && col.TypeCode == NativeTypes.Memo
+                    && !stmt.Unique && !primary && !disallowNull && !ignoreNull
+                    && stmt.Columns.Count == 1
+                    && !stmt.Columns[0].Descending;
+                if ((route != SchemaRoute.Sql && !allowedAdoSingleAscMemo)
+                    || (!allowedMixedDouble && !allowedMixedDateTime && !allowedMixedMemo && !allowedMixedCurrencyGuidYesNo && !allowedCurrency
+                        && (col.TypeCode == NativeTypes.Boolean || stmt.Columns.Count != 1 || primary || disallowNull || (ignoreNull && !allowedDoubleIgnoreNull))))
                 {
                     return Fail(BindOpen("NotModelled.DdlIndexKeyType", $"CREATE INDEX on native type 0x{col.TypeCode:X2} via {route} with {stmt.Columns.Count} column(s) or PRIMARY/DISALLOW NULL/IGNORE NULL options is not recorded (r-q44/r-q47/r-q49/r-q51/r-q59 record supported options only)"), out failure);
                 }

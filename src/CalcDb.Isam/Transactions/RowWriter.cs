@@ -2069,7 +2069,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         if (rewrite)
         {
             allocator = CreateAllocator();
-            if (RewrittenRow(row, envelope, values, stored, allocator, seen, inStatement, inExplicitTransaction, hasPriorGlobalMapActivity, hasUnpublishedGlobalMapActivity, out chainExtentCapture, out string? rewriteFailure) is not { } rewritten)
+            if (RewrittenRow(row, envelope, values, stored, allocator, seen, inStatement, inExplicitTransaction, hasPriorGlobalMapActivity, hasUnpublishedGlobalMapActivity, ref releasedAtClose, out chainExtentCapture, out string? rewriteFailure) is not { } rewritten)
             {
                 return NotWritten(rewriteFailure!);
             }
@@ -2711,20 +2711,19 @@ public sealed class SameWidthWriter(TableFootprints footprints)
             }
             releasePage = freePages.Any(q => q < root.Page);
             using PagePin? page0 = Seen(seen).Pin(0).Pin;
-            // evidence/r-cplx-rebuild/create-rb-bloat-mdb (26774ada63.a1 call 19, r-cplx-rebuild-rb-bloat-mdb.mdb pages
-            // 143, 260, 377, 494, 611, 730, 847, 964): emptying a Jet 4 MDB data page with a lower FreeMap page
-            // (releasePage == true) in an exclusive depth-0 SQL DELETE releases it (kind 01 -> 09, cleared from
-            // OwnedMap and FreeMap, freed in page 1 at Database.Close), matching ACCDB;
-            // evidence/r-q104-ready-gate/ddl-unique-fk-and-alter-constraints-accdb-mdb (6ff0510799.a1 calls 211 & 219,
-            // mdb-after-fks pages 47, 50, 58, 59): emptying a single-page Jet 4 MDB user table (owned.Count == 1,
-            // releasePage == false) in a depth-0 SQL DELETE keeps the page owned (kind 01) and in FreeMap, matching ACCDB;
-            // multi-page releasePage == false, transactional, and non-SQL MDB emptied data pages remain refused by name.
-            bool isRecordedMdbSinglePageEmpty = !releasePage && allowMdbSinglePageEmpty && owned.Count == 1;
+            // evidence/r-cplx-rebuild/create-rb-bloat-mdb (26774ada63.a1 call 19),
+            // evidence/r-q104-ready-gate/ddl-unique-fk-and-alter-constraints-accdb-mdb (6ff0510799.a1 calls 211 & 219),
+            // evidence/r-q111-ready-gate/allocator-lval-replace-and-txn-rollback-pages-accdb-mdb (f242ae3412.a1 hbm0 -> hbm1 -> hbm2):
+            // emptying a Jet 4 MDB data page in a depth-0 SQL DELETE releases it when a lower FreeMap page exists
+            // (releasePage == true: kind 01 -> 09, cleared from OwnedMap/FreeMap, freed in page 1 at Close), and keeps it
+            // owned (kind 01) in FreeMap when it is the lowest page (releasePage == false), matching ACCDB;
+            // transactional and non-SQL MDB emptied data pages remain refused by name.
+            bool isRecordedMdbSqlEmptyKeep = !releasePage && allowMdbSinglePageEmpty;
             if (page0 is not null
                 && !DatabaseHeader.IsAccdb(page0.Bytes, _d)
                 && !(releasePage && allowMdbEmptiedDataPageRelease)
                 && !(catalogDelete && !releasePage)
-                && !isRecordedMdbSinglePageEmpty)
+                && !isRecordedMdbSqlEmptyKeep)
             {
                 return NotWritten($"emptying data page {root.Page} in an MDB file is not recorded (R-FMT-2 Overflow / deletion and Map ownership)");
             }
@@ -3606,7 +3605,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
     /// unchanged inline long value or choosing spill order across two or more &lt;= 64-byte long-value columns, and
     /// replacing a stored long value when the rewritten row overflows its data page.
     /// </summary>
-    private List<PageEdit>? RewrittenRow(RowView row, RowEnvelope envelope, IReadOnlyList<NativeValue> values, NativeValue[] stored, PageAllocator allocator, PrivateOverlay? seen, bool inStatement, bool inExplicitTransaction, bool hasPriorGlobalMapActivity, bool hasUnpublishedGlobalMapActivity, out ChainExtentReserveCapture? chainExtentCapture, out string? failure)
+    private List<PageEdit>? RewrittenRow(RowView row, RowEnvelope envelope, IReadOnlyList<NativeValue> values, NativeValue[] stored, PageAllocator allocator, PrivateOverlay? seen, bool inStatement, bool inExplicitTransaction, bool hasPriorGlobalMapActivity, bool hasUnpublishedGlobalMapActivity, ref List<uint>? releasedAtClose, out ChainExtentReserveCapture? chainExtentCapture, out string? failure)
     {
         failure = null;
         chainExtentCapture = null;
@@ -3617,6 +3616,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         HashSet<uint> clearedFreeLvalPages = [];
         int oldChainCount = 0;
         int oldChainColIndex = -1;
+        HashSet<int>? oldChainColIndices = null;
         if (row.Data != row.Root)
         {
             failure = $"row {row.Root} is an overflow row: rewriting its target is not written (W-05/growth-structural-closure)";
@@ -3696,9 +3696,9 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                 }
                 if (oldPlan.Form == LongValueForm.Chain)
                 {
-                    if (c.TypeCode != NativeTypes.Memo && !IsCalculatedMemo(c))
+                    if (c.TypeCode is not (NativeTypes.Memo or NativeTypes.Ole) && !IsCalculatedMemo(c))
                     {
-                        failure = $"field {c.Name} of row {row.Root}: freeing a chained Long Binary (OLE) long value is not recorded (R-FMT-2 LV form selection and Overflow / deletion Open; all lv-op-* and lv-free-timing-* records use Memo)";
+                        failure = $"field {c.Name} of row {row.Root}: freeing a chained long value on column type 0x{c.TypeCode:X2} is not recorded";
                         return null;
                     }
                     if (inExplicitTransaction)
@@ -3713,11 +3713,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                     }
                     oldChainCount++;
                     oldChainColIndex = i;
-                    if (oldChainCount > 1)
-                    {
-                        failure = $"field {c.Name} of row {row.Root}: freeing two or more chained long values in one UPDATE is not recorded";
-                        return null;
-                    }
+                    (oldChainColIndices ??= []).Add(i);
                 }
                 oldLongValues.Add((c, oldBytes));
             }
@@ -3814,9 +3810,12 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         }
         if (oldChainCount > 0)
         {
-            if (oldLongValues.Count > 1
-                || newLongValues.Count > 1
-                || (newLongValues.Count == 1 && newLongValues[0].ColumnIndex != oldChainColIndex))
+            // evidence/r-q111-ready-gate/allocator-lval-replace-and-txn-rollback-pages-accdb-mdb (f242ae3412.a1
+            // hla0->hla1, hla2->hla3, hlm0->hlm1, hlm2->hlm3): updating multiple LV columns (M and B) in one UPDATE
+            // is recorded when every replaced LV column frees a chain and every newly written LV column is one of those
+            // chain columns; mixed chain+single or cross-column chain-free + fresh-column LV write stays refused by name.
+            if (oldLongValues.Count > oldChainCount
+                || newLongValues.Any(n => oldChainColIndices is null || !oldChainColIndices.Contains(n.ColumnIndex)))
             {
                 failure = $"row {row.Root}: updating multiple long-value columns in one UPDATE that frees a chained long value is not recorded (R-FMT-2 LV form selection and Overflow / deletion Open)";
                 return null;
@@ -3838,7 +3837,8 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                     // (7675cf8363.a1) calls 48-50: subsequent chain-to-chain SQL UPDATEs in a session that already
                     // holds a reusable 32-page page-1 reservation consume from the reserved extent and free the old
                     // chain immediately; chain-to-single or chain-to-null under an active reservation stay refused.
-                    bool isChainReplacement = newLongValues.Count == 1
+                    bool isChainReplacement = oldChainCount == 1
+                        && newLongValues.Count == 1
                         && !newLongValues[0].LongValue.IsInlineCandidate
                         && ExternalLongValuePayload(newLongValues[0].Column, newLongValues[0].LongValue, spilled: false).Length > LongValuePlan.SingleRowPayloadMax;
                     if (!isChainReplacement)
@@ -3851,15 +3851,18 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         }
         uint firstFreeBefore = 0;
         byte[]? globalMapBefore = null;
+        ulong extentBefore = ExtentOf(seen);
         bool captureChainExtent = oldChainCount > 0 && inStatement && !allocator.HadSessionReservedPages;
-        if (captureChainExtent && !allocator.TryCaptureGlobalFreeMap(seen, out firstFreeBefore, out globalMapBefore, out failure))
+        if (captureChainExtent && !allocator.TryCaptureGlobalFreeMap(seen, out firstFreeBefore, out globalMapBefore, out failure, allowFreeInsideExtent: true))
         {
             failure = $"row {row.Root}: {failure}";
             return null;
         }
         // Place the new long value before removing any old long value (evidence/r-fmt-2b/mm-null-to-1page,
         // evidence/r-q19-growth-open/lv-op-single-larger, lv-op-single-smaller, lv-op-chain-larger, lv-op-chain-smaller,
-        // lv-op-chain-to-single; evidence/r-q22-lv-open/lv-free-timing-update-chain-*).
+        // lv-op-chain-to-single; evidence/r-q22-lv-open/lv-free-timing-update-chain-*;
+        // evidence/r-q111-ready-gate/allocator-lval-replace-and-txn-rollback-pages-accdb-mdb f242ae3412.a1).
+        HashSet<int>? newChainPhysicalCols = null;
         for (int lvIndex = 0; lvIndex < newLongValues.Count; lvIndex++)
         {
             (int colIndex, ColumnDescriptor c, PreparedLongValue prepared) = newLongValues[lvIndex];
@@ -3869,15 +3872,28 @@ public sealed class SameWidthWriter(TableFootprints footprints)
             }
             bool spilled = lvIndex == spilledInlineIndex;
             byte[] externalPayload = ExternalLongValuePayload(c, prepared, spilled);
+            if (externalPayload.Length > LongValuePlan.SingleRowPayloadMax)
+            {
+                (newChainPhysicalCols ??= []).Add(c.PhysicalNumber);
+            }
             int allocatedBefore = allocator.AllocatedCount;
+            bool hadExistingFreeLvalBefore = oldChainCount > 0
+                && inStatement
+                && externalPayload.Length <= LongValuePlan.SingleRowPayloadMax
+                && _table.LongValueMaps.FirstOrDefault(m => m.PhysicalNumber == c.PhysicalNumber) is { } lvMapsBefore
+                && UsageMaps.Pages(Seen(seen), _d, lvMapsBefore.FreeMap, ExtentOf(seen), out _) is { Count: > 0 };
             if (PlaceExternalLongValue(c, externalPayload, allocator, seen, longValueEdits, out failure, clearedFreeLvalPages, spilled) is not { } reference)
             {
                 failure = $"field {c.Name}: {failure}";
                 return null;
             }
-            if (oldChainCount > 0 && inStatement && externalPayload.Length <= LongValuePlan.SingleRowPayloadMax && allocator.AllocatedCount > allocatedBefore)
+            // evidence/r-q111-ready-gate/allocator-lval-replace-and-txn-rollback-pages-accdb-mdb (f242ae3412.a1
+            // hla0->hla1, hlm0->hlm1): allocating the table's first single-row LVAL page when its LV FreeMap is empty
+            // during a chain-freeing SQL UPDATE is recorded; spilling past an existing LV free page to allocate a new
+            // LVAL page remains refused by name.
+            if (hadExistingFreeLvalBefore && allocator.AllocatedCount > allocatedBefore)
             {
-                failure = $"field {c.Name} of row {row.Root}: replacing a chained long value by a single-row long value that allocates a new LVAL page is not recorded (only landing on an existing LV free page is recorded: evidence/r-q22-lv-open/lv-free-timing-update-chain-to-single)";
+                failure = $"field {c.Name} of row {row.Root}: replacing a chained long value by a single-row long value that allocates a new LVAL page is not recorded (only landing on an existing LV free page is recorded: evidence/r-q22-lv-open/lv-free-timing-update-chain-to-single; allocating into an empty LV free map is recorded: evidence/r-q111-ready-gate/allocator-lval-replace-and-txn-rollback-pages-accdb-mdb)";
                 return null;
             }
             fields[colIndex] = EncodedField.OfBytes(reference);
@@ -3901,15 +3917,25 @@ public sealed class SameWidthWriter(TableFootprints footprints)
             failure = $"row {row.Root}: replacing a stored long value that overflows its data page is not recorded (R-FMT-2 LV form selection and Overflow / deletion Open)";
             return null;
         }
+        if (captureChainExtent && firstFreeBefore < extentBefore && allocator.AllocatedCount > 0)
+        {
+            failure = $"row {row.Root}: allocating {allocator.AllocatedCount} page(s) during a chain-freeing SQL UPDATE while interior free page {firstFreeBefore} exists (< extent {extentBefore}) is not recorded (evidence/r-q111-ready-gate/allocator-lval-replace-and-txn-rollback-pages-accdb-mdb records 0-allocation chain-freeing over interior free pages only)";
+            return null;
+        }
         foreach ((ColumnDescriptor oldColumn, byte[] oldField) in oldLongValues)
         {
-            if (!RemoveLongValue(oldColumn, oldField, allocator, seen, longValueEdits, clearedFreeLvalPages, out failure))
+            releasedAtClose ??= [];
+            bool replacedByChain = newChainPhysicalCols is not null && newChainPhysicalCols.Contains(oldColumn.PhysicalNumber);
+            if (!RemoveLongValue(oldColumn, oldField, allocator, seen, longValueEdits, clearedFreeLvalPages, out failure, releasedAtClose: releasedAtClose, allowEmptyUpdateSingleLvalReleaseAtClose: inStatement && !inExplicitTransaction && replacedByChain, allowChainedOleFree: true))
             {
                 failure = $"field {oldColumn.Name} of row {row.Root}: {failure}";
                 return null;
             }
         }
-        if (captureChainExtent)
+        // evidence/r-q111-ready-gate/allocator-lval-replace-and-txn-rollback-pages-accdb-mdb (f242ae3412.a1 hla2->hla3, hlm2->hlm3):
+        // when a 0-allocation chain-freeing UPDATE runs over interior free pages (firstFreeBefore < extentBefore),
+        // freeing the old chains writes only page 1/map/data without taking a past-extent reservation block.
+        if (captureChainExtent && firstFreeBefore >= extentBefore)
         {
             chainExtentCapture = new ChainExtentReserveCapture(firstFreeBefore, globalMapBefore!);
         }
@@ -4598,7 +4624,9 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         List<uint>? releasedAtClose = null,
         bool allowChainedCatalogOleReleaseAtClose = false,
         bool allowEmptySingleLvalReleaseAtClose = false,
-        bool allowEmptyMemoSingleLvalReleaseAtClose = false)
+        bool allowEmptyMemoSingleLvalReleaseAtClose = false,
+        bool allowEmptyUpdateSingleLvalReleaseAtClose = false,
+        bool allowChainedOleFree = false)
     {
         if (LongValuePlan.Inspect(storedField, out failure) is not { } plan)
         {
@@ -4650,9 +4678,14 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                 return false;
             }
             // evidence/r-q109-ready-gate/sort-memo-indexing-and-collation-corners-accdb-mdb (88d96758fb.a1 h64_0 -> h64_1
-            // page 30 slot 1): Jet 4 MDB Memo UPDATE/DELETE also deletes a non-top single-row LVAL slot in-place via
-            // DataPages.TryDeleteSlot (leaving the surrounding slots untouched and keeping the page in the LV free map).
-            if (!catalogDelete && !isAccdb && c.TypeCode != NativeTypes.Memo && target.End != _d.PageSize)
+            // page 30 slot 1): Jet 4 MDB Memo UPDATE/DELETE deletes a non-top single-row LVAL slot in-place via
+            // DataPages.TryDeleteSlot;
+            // evidence/r-q111-ready-gate/allocator-lval-replace-and-txn-rollback-pages-accdb-mdb (f242ae3412.a1
+            // hlm1 -> hlm2 page 80 slot 1): Jet 4 MDB LongBinary chain-replacing SQL UPDATE deletes the final non-top
+            // single-row LVAL slot only when it empties and retires the FreeMap LVAL page (surviving-page non-top MDB
+            // LongBinary deletion stays refused by name).
+            bool nonTopMdbOle = !catalogDelete && !isAccdb && c.TypeCode == NativeTypes.Ole && target.End != _d.PageSize;
+            if (!catalogDelete && !isAccdb && c.TypeCode is not (NativeTypes.Memo or NativeTypes.Ole) && target.End != _d.PageSize)
             {
                 failure = $"single-row LVAL slot {loc.Row} on page {loc.Page} is not the top row (end {target.End} != {_d.PageSize}): deleting a non-top single LVAL row is not recorded (R-FMT-2 LV form selection and Overflow / deletion Open)";
                 return false;
@@ -4661,7 +4694,13 @@ public sealed class SameWidthWriter(TableFootprints footprints)
             {
                 return false;
             }
-            if (DataPages.IsEmpty(copy, _d, lval: true))
+            bool emptiedAfterDelete = DataPages.IsEmpty(copy, _d, lval: true);
+            if (nonTopMdbOle && !(emptiedAfterDelete && allowEmptyUpdateSingleLvalReleaseAtClose && inFreeMap))
+            {
+                failure = $"single-row LVAL slot {loc.Row} on page {loc.Page} is not the top row (end {target.End} != {_d.PageSize}): deleting a non-top single LVAL row is not recorded (R-FMT-2 LV form selection and Overflow / deletion Open)";
+                return false;
+            }
+            if (emptiedAfterDelete)
             {
                 // R-CAT-1 CAT-Q r-q39 (evidence/r-q39-querydef-bytes/delete-querydef-accdb, evidence/r-q39-querydef-bytes/delete-querydef-mdb),
                 // R-COMPLEX-1 / R-SQL-2 (evidence/r-q80-ready-gate/complex-row-sql-delete-pages-accdb c83dc94e25.a1
@@ -4670,11 +4709,18 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                 // an emptied catalog LVAL page, ACCDB complex attachment LVAL page, or ACCDB/Jet 4 MDB SQL DELETE Memo
                 // single-row LVAL page with a lower LV free-map page (q < loc.Page) becomes kind 0x09 (slots 0xD000),
                 // leaves its owned and free maps immediately, and returns its bit in page 1 at Database.Close.
+                // evidence/r-q111-ready-gate/allocator-lval-replace-and-txn-rollback-pages-accdb-mdb (f242ae3412.a1
+                // hla1 -> hla2 pages 102, 103; hlm1 -> hlm2 pages 79, 80):
+                // replacing a single-row Memo/LongBinary LVAL on UPDATE (ACCDB & Jet 4 MDB) that empties a FreeMap LVAL
+                // page retires it (kind 0x09, cleared from OwnedMap & FreeMap, freed on page 1 at Database.Close).
                 bool allowMemoRelease = allowEmptyMemoSingleLvalReleaseAtClose
                     && c.TypeCode == NativeTypes.Memo
                     && inFreeMap
                     && free.Any(q => q < loc.Page);
-                if (releasedAtClose is null || !(catalogDelete || (allowEmptySingleLvalReleaseAtClose && isAccdb) || allowMemoRelease))
+                bool allowUpdateLvalRelease = allowEmptyUpdateSingleLvalReleaseAtClose
+                    && c.TypeCode is NativeTypes.Memo or NativeTypes.Ole
+                    && inFreeMap;
+                if (releasedAtClose is null || !(catalogDelete || (allowEmptySingleLvalReleaseAtClose && isAccdb) || allowMemoRelease || allowUpdateLvalRelease))
                 {
                     failure = $"removing single-row LVAL slot {loc.Row} empties LVAL page {loc.Page}: retiring an emptied LVAL page is not recorded (R-FMT-2 LV form selection and Overflow / deletion Open)";
                     return false;
@@ -4732,9 +4778,10 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                 && releasedAtClose is not null
                 && c.TypeCode == NativeTypes.Ole
                 && IsAccdb(seen);
-            if (c.TypeCode != NativeTypes.Memo && c.CalculatedResultType != NativeTypes.Memo && !isRecordedCatalogOleChainRelease)
+            bool isRecordedOleChainFree = c.TypeCode == NativeTypes.Ole && allowChainedOleFree;
+            if (c.TypeCode != NativeTypes.Memo && c.CalculatedResultType != NativeTypes.Memo && !isRecordedCatalogOleChainRelease && !isRecordedOleChainFree)
             {
-                failure = "freeing a chained Long Binary (OLE) long value is not recorded (R-FMT-2 LV form selection and Overflow / deletion Open; all lv-op-* and lv-free-timing-* records use Memo)";
+                failure = "freeing a chained Long Binary (OLE) long value is not recorded (R-FMT-2 LV form selection and Overflow / deletion Open; DELETE of chained OLE is not recorded)";
                 return false;
             }
             List<uint>? chainPages = LongValueReader.ChainPages(plan, Seen(seen), _d, out TraversalFailure? chainFailure);

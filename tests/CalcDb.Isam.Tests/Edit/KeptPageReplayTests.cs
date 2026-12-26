@@ -2074,7 +2074,9 @@ public sealed class KeptPageReplayTests
             Assert.Equal(before, s.File.Snapshot());
         }
 
-        // 6b. Long Binary (OLE) chain removal on SQL UPDATE and DELETE: refused by name without modifying the file.
+        // 6b. Long Binary (OLE) chain removal: SQL UPDATE is now recorded by
+        // evidence/r-q111-ready-gate/allocator-lval-replace-and-txn-rollback-pages-accdb-mdb (f242ae3412.a1
+        // hla0->hla1, hla2->hla3, hlm0->hlm1, hlm2->hlm3) and succeeds cleanly; chained OLE DELETE stays refused by name.
         {
             byte[] seed = SeedGrowthOpen("lv-chain-3-pages", "r-q22-lv-open");
             byte[] p1 = seed.AsSpan(D.PageSize, D.PageSize).ToArray();
@@ -2099,15 +2101,16 @@ public sealed class KeptPageReplayTests
                 using (StatementScope stmt = sUpd.Workspace.BeginStatement())
                 {
                     Assert.True(frame.Edit().Succeeded);
-                    Assert.True(frame.Assign(t.Columns[1], new NativeVariant { Vt = (ushort)VarType.Null }).Succeeded);
-                    UpdateOutcome refused = frame.Update();
-                    Assert.False(refused.Succeeded, "chained OLE UPDATE should refuse");
-                    Assert.Equal(MutationOpen.Publication, refused.Open);
-                    Assert.Contains("chained Long Binary (OLE)", refused.Detail);
-                    Assert.True(frame.CancelUpdate().Succeeded);
-                    stmt.Complete();
+                    NativeVariant oleVal = MakeLvVariant(memo: false, 100, out _);
+                    using (OwnedVariant _ = OwnedVariant.TakeArray(oleVal.Pointer, VarType.UI1))
+                    {
+                        Assert.True(frame.Assign(t.Columns[1], oleVal).Succeeded);
+                        UpdateOutcome ok = frame.Update();
+                        Assert.True(ok.Succeeded && ok.Change?.Physical is not null, $"{ok} / {ok.Change?.NotWritten}");
+                    }
+                    Assert.Equal(MutationOpen.None, stmt.Complete().Open);
                 }
-                Assert.Equal(oleImg, sUpd.File.Snapshot());
+                Assert.Empty(Inspector.Inspect(sUpd.File.Snapshot(), D).Problems);
             }
 
             using (var sDel = new Session(oleImg))
