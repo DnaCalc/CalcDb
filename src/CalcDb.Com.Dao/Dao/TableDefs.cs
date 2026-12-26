@@ -1277,6 +1277,7 @@ internal sealed unsafe class TableDefObject : DaoObject
             ClosedSource = "DAO.TableDef", // 3420 after Close from the owner (r-dao-1-err-1/life-database-workspace-close)
             ObjectIndexFailure = (3421, DaoErrors.ConversionError), // r-q-cursor-dao/errorder-dispatch-ordinal-by-collection call 36
             Membership = () => IndexesMembership(reload: true),
+            BeforeRefresh = _ => _owner.Database.InvalidateIndexDistinctCounts(_entry.Id),
             Refreshed = static (_, held) =>
             {
                 foreach ((string _, DaoObject wrapper) in held)
@@ -1309,7 +1310,6 @@ internal sealed unsafe class TableDefObject : DaoObject
     {
         if (reload)
         {
-            _owner.Database.InvalidateIndexDistinctCounts(_entry.Id);
             if (!_suppressReloadOnRelist)
             {
                 Refresh();
@@ -2260,6 +2260,17 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
         }
         bool appendOnly = Args.Bool(valueArg, omitted: false)!.Value;
         return _owner.Database.SetFieldMetadata(t, this, _column, FieldMetadataProperty.AppendOnly, required: appendOnly, defaultValue: null);
+    });
+
+    internal CallResult PutAppendOnlyViaProperty(nint valueArg, bool propertyValueRead) => OfTable(t =>
+    {
+        Foundation.VarType vt = Args.TypeOf(valueArg);
+        if (vt != Foundation.VarType.Bool)
+        {
+            return CallResult.Fail(Failure.NotImplemented($"Field.AppendOnly put of variant type {vt} (not recorded)"));
+        }
+        bool appendOnly = Args.Bool(valueArg, omitted: false)!.Value;
+        return _owner.Database.SetFieldAppendOnlyViaProperty(t, this, _column, appendOnly, propertyValueRead);
     });
 
     private CallResult CreateComplexTypeObject(TableDefObject t)
