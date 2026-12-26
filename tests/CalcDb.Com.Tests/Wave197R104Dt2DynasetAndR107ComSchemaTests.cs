@@ -47,7 +47,7 @@ public sealed unsafe class Wave197R104Dt2DynasetAndR107ComSchemaTests : ComManag
     private const int HResultDao3755 = unchecked((int)0x800A0EAB);
 
     // =========================================================================
-    // 1. r-q104/dao-recordcount-fetchfailure-and-fieldtype-edges-accdb-mdb (db321fee93.a1)
+    // 1. evidence/r-q104-ready-gate/dao-recordcount-fetchfailure-and-fieldtype-edges-accdb-mdb (db321fee93.a1)
     // =========================================================================
 
     [Fact]
@@ -86,7 +86,7 @@ public sealed unsafe class Wave197R104Dt2DynasetAndR107ComSchemaTests : ComManag
         Ok(Put(fD2, "Value", "2025-01-02 03:04:05.0000001"));
         Ok(Method(rsDyn, "Update"));
 
-        // Also verify Edit + Update on a table-opened dynaset writes scale-0.
+        // Edit + Update on the same table-opened dynaset shares FieldObject.AssignValue (SqlUpdateOrDynaset).
         Ok(Method(rsDyn, "AddNew"));
         Ok(Put(fId, "Value", 4));
         Ok(Put(fB, "Value", DbNull()));
@@ -132,7 +132,7 @@ public sealed unsafe class Wave197R104Dt2DynasetAndR107ComSchemaTests : ComManag
     }
 
     // =========================================================================
-    // 2. r-q101/sort-remaining-locales-and-collations-accdb-mdb (6c8cade405.a1)
+    // 2. evidence/r-q101-ready-gate/sort-remaining-locales-and-collations-accdb-mdb (6c8cade405.a1)
     // =========================================================================
 
     [Fact]
@@ -204,7 +204,7 @@ public sealed unsafe class Wave197R104Dt2DynasetAndR107ComSchemaTests : ComManag
     }
 
     // =========================================================================
-    // 3. r-q107/ddl-fk-multi-unnamed-and-notnull-accdb-mdb (193db78bf7.a1)
+    // 3. evidence/r-q107-ready-gate/ddl-fk-multi-unnamed-and-notnull-accdb-mdb (193db78bf7.a1)
     // =========================================================================
 
     [Theory]
@@ -320,72 +320,39 @@ public sealed unsafe class Wave197R104Dt2DynasetAndR107ComSchemaTests : ComManag
         }
     }
 
-    [Fact]
-    public void OpenSchema_adSchemaForeignKeys_admits_single_cascade_bits_and_refuses_dontEnforce()
+    [Theory]
+    [InlineData(256)]   // dbRelationUpdateCascade alone (unrecorded on OpenSchema(27))
+    [InlineData(4096)]  // dbRelationDeleteCascade alone (unrecorded on OpenSchema(27))
+    [InlineData(2)]     // dbRelationDontEnforce (unrecorded on OpenSchema(27))
+    [InlineData(1)]     // dbRelationUnique (unrecorded on OpenSchema(27))
+    public void OpenSchema_adSchemaForeignKeys_refuses_unrecorded_attribute_masks(int attributes)
     {
-        // Verifies orthogonal CASCADE bits (256=UpdateCascade, 4096=DeleteCascade) and negative boundary
-        // refusal for dbRelationDontEnforce (2) on OpenSchema(adSchemaForeignKeys=27).
+        // Negative boundary (evidence/r-q107-ready-gate/ddl-fk-multi-unnamed-and-notnull-accdb-mdb 193db78bf7.a1):
+        // only Attributes == 0 (NO ACTION/NO ACTION) and Attributes == 4352 (0x1100 = 256 | 4096, CASCADE/CASCADE)
+        // are recorded on adSchemaForeignKeys (27); single-cascade masks and all other attribute bits refuse by name.
         string path = TempPath(".accdb");
         DBEngineObject eng = CreateDaoEngine(fresh: true);
         DatabaseObject db = Recover<DatabaseObject>(Ok(Method(eng, "CreateDatabase", path, DbLangGeneral, DbVersion120)));
         Ok(Method(db, "Execute", "CREATE TABLE P (ID LONG CONSTRAINT PK_P PRIMARY KEY)", 128));
-        Ok(Method(db, "Execute", "CREATE TABLE CUpd (ID LONG CONSTRAINT PK_CU PRIMARY KEY, PID LONG)", 128));
-        Ok(Method(db, "Execute", "CREATE TABLE CDel (ID LONG CONSTRAINT PK_CD PRIMARY KEY, PID LONG)", 128));
+        Ok(Method(db, "Execute", "CREATE TABLE C (ID LONG CONSTRAINT PK_C PRIMARY KEY, PID LONG)", 128));
 
         DispatchObject rels = Recover<DispatchObject>(Ok(Get(db, "Relations")));
-        AppendSimpleRelation(db, rels, "FK_Upd", "P", "CUpd", 256);
-        AppendSimpleRelation(db, rels, "FK_Del", "P", "CDel", 4096);
+        AppendSimpleRelation(db, rels, "FK_Unrec", "P", "C", attributes);
         Ok(Method(db, "Close"));
 
         ConnectionObject cn = OpenAceConnection(path);
         try
         {
-            DispatchObject fkRs = Recover<DispatchObject>(Ok(Method(cn, "OpenSchema", 27)));
-            CallResult rows = Ok(Method(fkRs, "GetRows", 10));
-            try
-            {
-                nint psa = rows.Value!.Pointer->Pointer;
-                Assert.Equal(2, GetRowsCount(psa));
-                // Ordered by FK_NAME ASC: FK_Del before FK_Upd.
-                Assert.Equal("FK_Del", GetRowsText(psa, 16, 0));
-                Assert.Equal("NO ACTION", GetRowsText(psa, 13, 0));
-                Assert.Equal("CASCADE", GetRowsText(psa, 14, 0));
-
-                Assert.Equal("FK_Upd", GetRowsText(psa, 16, 1));
-                Assert.Equal("CASCADE", GetRowsText(psa, 13, 1));
-                Assert.Equal("NO ACTION", GetRowsText(psa, 14, 1));
-            }
-            finally
-            {
-                rows.Value?.Dispose();
-            }
-            Ok(Method(fkRs, "Close"));
+            AssertNotModelled(Method(cn, "OpenSchema", 27), "NotModelled.AdoOpenSchemaForeignKeyAttributes");
         }
         finally
         {
             Ok(Method(cn, "Close"));
         }
-
-        // Adding a dbRelationDontEnforce (2) relationship keeps OpenSchema(27) refused by name.
-        DatabaseObject db2 = Recover<DatabaseObject>(Ok(Method(eng, "OpenDatabase", path, false, false)));
-        Ok(Method(db2, "Execute", "CREATE TABLE CNoEnf (ID LONG CONSTRAINT PK_CN PRIMARY KEY, PID LONG)", 128));
-        DispatchObject rels2 = Recover<DispatchObject>(Ok(Get(db2, "Relations")));
-        AppendSimpleRelation(db2, rels2, "FK_NoEnf", "P", "CNoEnf", 2);
-        Ok(Method(db2, "Close"));
-
-        ConnectionObject cn2 = OpenAceConnection(path);
-        try
-        {
-            AssertNotModelled(Method(cn2, "OpenSchema", 27), "NotModelled.AdoOpenSchemaForeignKeyAttributes");
-        }
-        finally
-        {
-            Ok(Method(cn2, "Close"));
-        }
     }
 
     // =========================================================================
-    // 4. r-q107 COM error-mapping alignment (193db78bf7.a1 & 12d4695c51.a1)
+    // 4. evidence/r-q107-ready-gate COM error-mapping alignment (193db78bf7.a1 & 12d4695c51.a1)
     // =========================================================================
 
     [Theory]
@@ -494,8 +461,6 @@ public sealed unsafe class Wave197R104Dt2DynasetAndR107ComSchemaTests : ComManag
                 "Cannot delete this index or table. It is either the current index or is used in a relationship.",
                 5003281,
                 AdoObject.IidCommand);
-            Assert.Equal("3281", mapped3281.Value.ErrorEntry.SqlState);
-            Assert.Equal(-68813851, mapped3281.Value.ErrorEntry.NativeError);
 
             MappedProviderError? mapped3755 = AdoSqlErrors.TryMap(
                 SqlFailure.Ace(SqlPhase.Bind, 3755, "CHECK constraint 'NoSuchCon' does not exist."),

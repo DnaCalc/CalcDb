@@ -552,20 +552,24 @@ internal static class AdoSchema
 
             foreach (Relationship rel in rels)
             {
-                // Enforced NO ACTION (0) and CASCADE (dbRelationUpdateCascade = 256 / dbRelationDeleteCascade = 4096;
-                // Attributes = 4352 = 0x1100) relationships are recorded in r-q54-excl-ddl-ix-cmd/ado-openschema-accdb,
-                // r-q54-excl-ddl-ix-cmd/ado-openschema-mdb, r-oledb-odbc/schema-keys-indexes, and
-                // evidence/r-q107-ready-gate/ddl-fk-multi-unnamed-and-notnull-accdb-mdb (193db78bf7.a1 seq 107 ACCDB, seq 532 MDB).
-                // Refuse DontEnforce (2) and DeleteSetNull (0x2000) by name.
-                if ((rel.Attributes & (2 | 0x2000)) != 0)
+                // Exact recorded rel.Attributes for adSchemaForeignKeys (27):
+                // - 0 (plain enforced NO ACTION / NO ACTION; evidence/r-q54-excl-ddl-ix-cmd/ado-openschema-accdb,
+                //   evidence/r-q54-excl-ddl-ix-cmd/ado-openschema-mdb, evidence/r-oledb-odbc/schema-keys-indexes,
+                //   evidence/r-q107-ready-gate/ddl-fk-multi-unnamed-and-notnull-accdb-mdb 193db78bf7.a1)
+                // - 4352 = 0x1100 = 256 | 4096 (dbRelationUpdateCascade | dbRelationDeleteCascade -> CASCADE / CASCADE;
+                //   evidence/r-q107-ready-gate/ddl-fk-multi-unnamed-and-notnull-accdb-mdb 193db78bf7.a1 seq 107 ACCDB, seq 532 MDB).
+                // Unrecorded single-cascade masks (256 alone, 4096 alone), DontEnforce (2), DeleteSetNull (0x2000), and
+                // other attribute bits stay refused by name until a retained record probes them on adSchemaForeignKeys.
+                if (rel.Attributes is not (0 or (256 | 4096)))
                 {
                     refusal = Failure.NotModelled(
                         "NotModelled.AdoOpenSchemaForeignKeyAttributes",
                         $"adSchemaForeignKeys for relationship '{rel.Name}' with attributes 0x{rel.Attributes:X} is not recorded");
                     return null;
                 }
-                string updateRule = (rel.Attributes & 256) != 0 ? "CASCADE" : "NO ACTION";
-                string deleteRule = (rel.Attributes & 4096) != 0 ? "CASCADE" : "NO ACTION";
+                bool isCascadeBoth = rel.Attributes == (256 | 4096);
+                string updateRule = isCascadeBoth ? "CASCADE" : "NO ACTION";
+                string deleteRule = isCascadeBoth ? "CASCADE" : "NO ACTION";
                 string? pkName = parentDefs.TryGetValue(rel.Table, out TableDefinition? parentDef)
                     ? ResolveReferencedUniqueIndexName(parentDef, rel, ixRules)
                     : null;
@@ -600,8 +604,9 @@ internal static class AdoSchema
         }
 
         // evidence/r-q107-ready-gate/ddl-fk-multi-unnamed-and-notnull-accdb-mdb (193db78bf7.a1 seq 107 ACCDB, seq 532 MDB):
-        // ordered by (FK_NAME ASC, ORDINAL ASC), matching MSysRelationships primary-key order (FK_CCA on C_Comb_Ado
-        // precedes FK_CCBA on C_CasBoth_Ado, and unnamed Rel_* constraints sort by FK_NAME regardless of FK_TABLE_NAME).
+        // ordered by (FK_NAME ASC, ORDINAL ASC) using OrdinalIgnoreCase (FK_CCA on C_Comb_Ado precedes FK_CCBA on
+        // C_CasBoth_Ado, and unnamed Rel_* constraints sort by FK_NAME regardless of FK_TABLE_NAME; punctuation-initial
+        // database-collation ordering has not been probed on adSchemaForeignKeys).
         items.Sort((a, b) =>
         {
             int cmp = StringComparer.OrdinalIgnoreCase.Compare(a.FkName, b.FkName);

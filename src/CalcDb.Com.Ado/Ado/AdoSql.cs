@@ -776,7 +776,7 @@ internal static class AdoSqlErrors
             3755 when !isSavedQuery && isConnectionExecuteAction && sql is not null && IsAlterTableSql(sql) =>
                 Make(AdoObject.HResultFail, failure.Message, 5003755, null, null, AdoObject.IidCommand),
             3755 => FailUnmodelledDetail(
-                "ADO OLE DB error detail for ACE error 3755 on this route or statement is not recorded (only ad-hoc Connection.Execute ALTER TABLE is recorded in evidence/r-q106-ready-gate/ddl-check-constraints-and-syntax-accdb-mdb)",
+                "ADO OLE DB error detail for ACE error 3755 on this route or statement is not recorded (only ad-hoc Connection.Execute ALTER TABLE is recorded in evidence/r-q106-ready-gate/ddl-check-constraints-and-syntax-accdb-mdb and evidence/r-q107-ready-gate/ddl-alter-column-and-constraint-edges-accdb-mdb)",
                 out unmodelled),
             // r-fix-wire-ado/fields-refresh-ddl-keyset-only #27-35, r-ado-1b/fields-refresh-ddl #29-37:
             // ADO 3211 error tuple is recorded only for ALTER TABLE ADD COLUMN on a held table; DROP TABLE and other DDL
@@ -835,12 +835,12 @@ internal static class AdoSqlErrors
             3464 when !isSavedQuery && isSelect => Make(AdoObject.HResultCantConvertValue, failure.Message, 5003071, "3464", -539888598, AdoObject.IidCommand),
             // r-q2-expr-sql/demand-ado-events-failing-row #48: Division by zero in aggregate SELECT fails 0x80040E14 on Open.
             11 when !isSavedQuery && isSelect => Make(AdoObject.HResultErrorsInCommand, failure.Message, 5003071, null, null, AdoObject.IidCommand),
-            // r-oledb-odbc/error-record-channels #193-203,
-            // evidence/r-q107-ready-gate/ddl-alter-column-and-constraint-edges-accdb-mdb (12d4695c51.a1 calls 160, 161, 382, 383):
+            // evidence/r-oledb-odbc/error-record-channels #193-203 (EXCEPINFO + Connection.Errors SQLState "3163" / NativeError -68551703),
+            // evidence/r-q107-ready-gate/ddl-alter-column-and-constraint-edges-accdb-mdb (12d4695c51.a1 calls 160, 161, 382, 383; EXCEPINFO/IErrorInfo only):
             // field too small on Connection.Execute (DML or ALTER TABLE ALTER COLUMN narrowing) -> 0x80040E57, helpContext 5003163, IID_ICommand.
             3163 when !isSavedQuery && isConnectionExecuteAction => Make(AdoObject.HResultDataOverflow, failure.Message, 5003163, "3163", -68551703, AdoObject.IidCommand),
-            // r-oledb-odbc/error-record-channels #253-263,
-            // evidence/r-q107-ready-gate/ddl-alter-column-and-constraint-edges-accdb-mdb (12d4695c51.a1 calls 234, 430):
+            // evidence/r-oledb-odbc/error-record-channels #253-263 (EXCEPINFO + Connection.Errors SQLState "3281" / NativeError -68813851),
+            // evidence/r-q107-ready-gate/ddl-alter-column-and-constraint-edges-accdb-mdb (12d4695c51.a1 calls 234, 430; EXCEPINFO/IErrorInfo only):
             // DROP TABLE / ALTER TABLE DROP CONSTRAINT on index used in a relationship -> 0x80004005, helpContext 5003281, IID_ICommand.
             3281 when !isSavedQuery && isConnectionExecuteAction => Make(AdoObject.HResultFail, failure.Message, 5003281, "3281", -68813851, AdoObject.IidCommand),
             // r-q42-field-rule-and/azl-explicit-false-accdb, azl-explicit-false-mdb (calls 51, 95):
