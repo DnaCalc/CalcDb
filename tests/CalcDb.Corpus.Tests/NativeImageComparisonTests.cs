@@ -1157,7 +1157,7 @@ public sealed class NativeImageComparisonTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public void Uk_english_0809_locale_spellings_fixture_validates_cleanly_while_invalid_0xffff_remains_unresolved()
+    public void Uk_english_0809_and_invalid_0xffff_sentinel_fixtures_validate_cleanly_while_unrecorded_locale_remains_unresolved()
     {
         // evidence/r-sort-3/create-locale-spellings: r-sort-3-locale-4.accdb (;LANGID=0x0809, UkEnglishId 2057) encodes via full GeneralLegacy.
         byte[] ukAccdb = Bytes("46f8344560e2cf2b7cac377043bc4358fe309c7978eae8eac443e928f50ee34c");
@@ -1165,12 +1165,42 @@ public sealed class NativeImageComparisonTests(ITestOutputHelper output)
         Assert.True(ukReport.IsValid, string.Join("; ", ukReport.Findings.Select(f => $"{f.Code}@{f.Path}: {f.Message}")));
         Assert.Empty(ukReport.Findings);
 
-        // evidence/r-dao-1-err-1/create-workspace-route: r-dao-1-err-1-badlocale.accdb (;LANGID=0xFFFF) leaves InvalidId 65535/0 cleanly Unresolved (not Fault).
+        // evidence/r-dao-1-err-1/create-workspace-route: r-dao-1-err-1-badlocale.accdb (;LANGID=0xFFFF) and
+        // evidence/r-q101-ready-gate/sort-remaining-locales-and-collations-accdb-mdb (6c8cade405.a1 after-bad-ffff-accdb/mdb):
+        // InvalidId 65535/0 ASCII MSysObjects keys match ACE 16 byte-for-byte via LocaleTextKeys and validate cleanly.
         byte[] badLocale = Bytes("4c9af0872fad7eacb15feaddd8a42f82102e2cf10cbe158ba3373acb21cf0ccd");
         NativeImageReport badReport = NativeImageInspector.VerifyStandalone(badLocale);
-        Assert.DoesNotContain(badReport.Findings, f => f.Severity == StructuralSeverity.Fault);
-        Assert.Contains(badReport.Findings, f => f.Severity == StructuralSeverity.Unresolved && f.Code == "NotModelled.SortOrder");
-        Assert.False(badReport.IsValid);
+        Assert.True(badReport.IsValid, string.Join("; ", badReport.Findings.Select(f => $"{f.Severity}:{f.Code}@{f.Path}: {f.Message}")));
+        Assert.Empty(badReport.Findings);
+
+        // Mutating page 2's MSysObjects Text/Memo column sort orders from 0xFFFF/0 to an unrecorded locale (0x9999/0)
+        // still resolves cleanly as NotModelled.SortOrder (Unresolved), never a false Fault.
+        byte[] unrecordedLocale = [.. badLocale];
+        FormatDescriptor d = FormatDescriptor.Jet4Family;
+        Span<byte> pg2 = unrecordedLocale.AsSpan(2 * d.PageSize, d.PageSize);
+        int realIndexCount = (int)d.TableDef.RealIndexCount.Read(pg2);
+        int columnCount = (int)d.TableDef.ColumnCount.Read(pg2);
+        int colBase = d.TableDef.RealIndexRecordsOffset + (realIndexCount * d.TableDef.RealIndexRecordBytes);
+        int patched = 0;
+        int sortIdOff = d.Column.SortIdentifier.Offset;
+        for (int c = 0; c < columnCount; c++)
+        {
+            int entryOff = colBase + (c * d.Column.BlockBytes);
+            byte typeCode = pg2[entryOff];
+            if (typeCode is NativeTypes.Text or NativeTypes.Memo
+                && pg2[entryOff + sortIdOff] == 0xFF && pg2[entryOff + sortIdOff + 1] == 0xFF
+                && pg2[entryOff + sortIdOff + 2] == 0x00 && pg2[entryOff + sortIdOff + 3] == 0x00)
+            {
+                pg2[entryOff + sortIdOff] = 0x99;
+                pg2[entryOff + sortIdOff + 1] = 0x99;
+                patched++;
+            }
+        }
+        Assert.True(patched > 0);
+        NativeImageReport unrecordedReport = NativeImageInspector.VerifyStandalone(unrecordedLocale);
+        Assert.DoesNotContain(unrecordedReport.Findings, f => f.Severity == StructuralSeverity.Fault);
+        Assert.Contains(unrecordedReport.Findings, f => f.Severity == StructuralSeverity.Unresolved && f.Code == "NotModelled.SortOrder");
+        Assert.False(unrecordedReport.IsValid);
     }
 
     [Fact]

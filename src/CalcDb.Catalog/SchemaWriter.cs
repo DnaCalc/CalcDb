@@ -3278,7 +3278,7 @@ public sealed partial class SchemaWriter
                     workspace,
                     refused,
                     allowJet4Mdb: request.IsMakeTable,
-                    allowSharedJet4MdbReservedSql: refused.Error == 3380 && request.Route == SchemaRoute.Sql && !request.IsMakeTable);
+                    allowJet4MdbSql3380: refused.Error == 3380 && request.Route == SchemaRoute.Sql && !request.IsMakeTable);
             }
             if (refused.Error == 3001 && request.Route is SchemaRoute.Sql or SchemaRoute.Ado)
             {
@@ -4365,18 +4365,22 @@ public sealed partial class SchemaWriter
     /// Note: the records capture <c>before-open</c> and <c>after-close</c> only, not an intermediate snapshot between
     /// <c>Execute</c> and <c>Close</c> (mid-session commit timing stays Open).
     /// </summary>
-    private SchemaOutcome CreateTableSqlAdoDuplicateRollback(TransactionCoordinator workspace, SchemaRefusal refused, bool allowJet4Mdb, bool allowSharedJet4MdbReservedSql = false)
+    private SchemaOutcome CreateTableSqlAdoDuplicateRollback(TransactionCoordinator workspace, SchemaRefusal refused, bool allowJet4Mdb, bool allowJet4MdbSql3380 = false)
     {
         bool isJet4Mdb = IsJet4Mdb(PinCopy(0) ?? []);
         IReadOnlyList<uint> sessionReserved = workspace.SessionReservedPages(_cache);
+        bool isExclusive = workspace.IsExclusiveSession(_cache);
         bool sharedJet4MdbReserved = isJet4Mdb
-            && allowSharedJet4MdbReservedSql
-            && !workspace.IsExclusiveSession(_cache)
+            && allowJet4MdbSql3380
+            && !isExclusive
             && sessionReserved.Count >= 2;
-        if (!allowJet4Mdb && isJet4Mdb && !sharedJet4MdbReserved)
+        bool exclusiveJet4MdbSql = isJet4Mdb
+            && allowJet4MdbSql3380
+            && isExclusive;
+        if (!allowJet4Mdb && isJet4Mdb && !sharedJet4MdbReserved && !exclusiveJet4MdbSql)
         {
             return new SchemaOutcome(
-                new SchemaRefusal(null, "SQL/ADO CREATE TABLE with duplicate field in a Jet 4 MDB: page-0 and catalog-count writes are not recorded (evidence/r-q28-schema-write-open/pair-sql-*, pair-ado-* are ACCDB only; shared-session reserved-extent SQL 3380 is recorded in evidence/r-q103-ready-gate/sql-syntax-roworder-and-ddl-fieldname-pair-accdb-mdb)"),
+                new SchemaRefusal(null, "SQL/ADO CREATE TABLE with duplicate field in a Jet 4 MDB: page-0 and catalog-count writes are not recorded (evidence/r-q28-schema-write-open/pair-sql-*, pair-ado-* are ACCDB only; exclusive-session SQL 3380 is recorded in evidence/r-q103-ready-gate/sql-syntax-roworder-and-ddl-fieldname-pair-accdb-mdb d0faa914be.a1 calls 276, 342)"),
                 default,
                 _pageCount);
         }
@@ -4387,7 +4391,7 @@ public sealed partial class SchemaWriter
                 default,
                 _pageCount);
         }
-        if ((!isJet4Mdb || sharedJet4MdbReserved) && !workspace.IsExclusiveSession(_cache) && sessionReserved.Count >= 2)
+        if ((!isJet4Mdb || sharedJet4MdbReserved) && !isExclusive && sessionReserved.Count >= 2)
         {
             if (SystemTable("MSysACEs", out string? acesFailure) is not { } aces)
             {
@@ -5636,7 +5640,7 @@ public sealed partial class SchemaWriter
             return new SchemaOutcome(checkRefusal, default, _pageCount);
         }
 
-        int publicationsBefore = workspace.Publications.Count;
+        long publicationsBefore = _cache.Counters.Publications;
         if (reusedSharedLvProp
             && (workspace.SessionReservedPages(_cache).Count > 0
                 || workspace.HasPendingRollbackGuard(_cache)
@@ -10632,7 +10636,7 @@ public sealed partial class SchemaWriter
             return new SchemaOutcome(new SchemaRefusal(null, $"MSysObjects Type 9 row for CHECK constraint '{request.ConstraintName}' on '{entry.Name}' was not found"), default, _pageCount);
         }
 
-        int publicationsBefore = workspace.Publications.Count;
+        long publicationsBefore = _cache.Counters.Publications;
         if (remainingMaps.Length > 0 && !workspace.NeedsCloseCommit(_cache) && publicationsBefore > 0)
         {
             return new SchemaOutcome(new SchemaRefusal(null, "dropping one of multiple CHECK constraints after an earlier non-allocating publication is not recorded (evidence/r-q106-ready-gate/ddl-check-constraints-and-syntax-accdb-mdb records fresh-session and post-allocating sessions only)"), default, _pageCount);
