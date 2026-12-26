@@ -8288,10 +8288,9 @@ public sealed partial class SchemaWriter
         bool isAdoTextNarrowing3163Check = !isExclusive
             && request.Route == SchemaRoute.Ado
             && request.DefaultValue is null
-            && !request.SetRequired
             && targetType == NewFieldType.Text
             && ((col.TypeCode == NativeTypes.Text && !col.IsFixed && request.TargetSize * 2 < col.Length)
-                || col.TypeCode == NativeTypes.Memo);
+                || (!request.SetRequired && col.TypeCode == NativeTypes.Memo));
         bool isAdoTextWidenNotNull = !isExclusive
             && request.Route == SchemaRoute.Ado
             && request.DefaultValue is null
