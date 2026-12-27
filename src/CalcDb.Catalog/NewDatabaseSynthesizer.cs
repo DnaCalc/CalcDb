@@ -126,6 +126,9 @@ public sealed record NewDatabaseRequest(
     /// <summary>Invalid-locale sentinel sort order (<c>65535, 0, 0</c>, <c>0xFFFF</c>, CP 0; <c>r-q62-ready-gate/create-locale-remaining-and-lu-accdb</c> <c>bad-ffff-cp1</c>).</summary>
     public static TextSortOrder InvalidLocaleSort { get; } = new(0xFFFF, 0, 0);
 
+    /// <summary>Unsupported-locale sentinel sort order (<c>39321, 0, 0</c>, <c>0x9999</c>, CP 0; <c>evidence/r-q109-ready-gate/sort-memo-indexing-and-collation-corners-accdb-mdb</c> <c>88d96758fb.a1</c> <c>lang-9999.accdb</c>).</summary>
+    public static TextSortOrder UnsupportedLang9999Sort { get; } = new(0x9999, 0, 0);
+
     public const ushort WesternCodePage = 1252;
 
     /// <summary>Whether <paramref name="order"/> is one of the recorded Western-1252 creation/compact sort orders (<c>0x0409</c>, <c>0x040A</c>, <c>0x041D</c>, <c>0x0407</c>, <c>0x040C</c>).</summary>
@@ -224,7 +227,7 @@ public sealed record NewDatabaseRequest(
         if (order == HebrewSort) { codePage = 1255; return true; }
         if (order == ArabicSort) { codePage = 1256; return true; }
         if (order == LithuanianSort || order == EstonianSort || order == LatvianSort) { codePage = 1257; return true; }
-        if (order == InvalidLocaleSort) { codePage = 0; return true; }
+        if (order == InvalidLocaleSort || order == UnsupportedLang9999Sort) { codePage = 0; return true; }
         codePage = 0;
         return false;
     }

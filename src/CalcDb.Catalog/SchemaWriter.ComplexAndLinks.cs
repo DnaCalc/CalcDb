@@ -1787,7 +1787,9 @@ public sealed partial class SchemaWriter
             }
         }
 
-        // 4. Update T's MSysObjects.LvProp with AllowZeroLength=False, Required=False, AppendOnly=True on memoName
+        // 4. Update T's MSysObjects.LvProp with AppendOnly=True on memoName (plus AllowZeroLength=False, Required=False
+        //    only when isNewMemoColumn; existing DAO-added columns preserve their AllowZeroLength/Required while
+        //    SQL-created Memo columns emit only AppendOnly=True per r-q110 ac089f671a.a1 hao2, r-q65, r-q68)
         //    and AppendOnly=True on ObjectValues("") (complex-fields-and-column-history-accdb page 58), and set host
         //    complex bit 0x00040000 on T's MSysObjects.Flags (r-fix-cat-txn/create-cx-history-accdb, r-q65 pgh0->pgh1, r-q68 pgh0->pgh1).
         UpdateAppendOnlyPropertyMaps(baseNames, baseMaps, memoName, isNewMemoColumn);
@@ -2358,7 +2360,18 @@ public sealed partial class SchemaWriter
 
     private static void UpdateAppendOnlyPropertyMaps(List<string> names, List<PropertyMap> maps, string memoName, bool appendOnlyFirst)
     {
-        foreach (string n in new[] { "AllowZeroLength", "Required", "AppendOnly" })
+        // evidence/r-q63-ready-gate/complex-fields-and-column-history-accdb (NotesPre, appendOnlyFirst=true):
+        // DAO Fields.Append of a brand-new Memo field with AppendOnly=True writes AppendOnly=True, AllowZeroLength=False, Required=False.
+        // evidence/r-q65-ready-gate/complex-fields-bookmark-and-appendonly-edges-accdb (q65-hist.accdb page 54),
+        // evidence/r-q68-ready-gate/edit-pub-and-cx-history-persist-accdb (q68-hist.accdb page 54), and
+        // evidence/r-q110-ready-gate/ddl-compact-and-field-properties-edges-accdb-mdb (ac089f671a.a1 accdb-ao-true page 53):
+        // setting AppendOnly=True on an existing Memo column adds only AppendOnly=True (preserving any prior DAO
+        // AllowZeroLength/Required properties on that column, e.g. r-fix-cat-txn/create-cx-history-accdb, without
+        // synthesizing AllowZeroLength/Required when the column was created by SQL CREATE TABLE).
+        ReadOnlySpan<string> requiredNames = appendOnlyFirst
+            ? ["AllowZeroLength", "Required", "AppendOnly"]
+            : ["AppendOnly"];
+        foreach (string n in requiredNames)
         {
             if (!names.Contains(n, StringComparer.Ordinal))
             {
@@ -2375,31 +2388,45 @@ public sealed partial class SchemaWriter
         }
         else
         {
-            SetOrAddProp(colProps, DaoFieldAllowZeroLengthFalse);
-            SetOrAddProp(colProps, DaoFieldRequired);
             SetOrAddProp(colProps, DaoAppendOnlyTrue);
-        }
-        if (colIdx >= 0)
-        {
-            maps[colIdx] = new PropertyMap(PropertySectionKind.ColumnValues, maps[colIdx].MapName, colProps);
-        }
-        else
-        {
-            maps.Add(new PropertyMap(PropertySectionKind.ColumnValues, memoName, colProps));
         }
 
         int objIdx = maps.FindIndex(m => m.Kind == PropertySectionKind.ObjectValues && m.MapName.Length == 0);
         List<StoredProperty> objProps = objIdx >= 0 ? [.. maps[objIdx].Properties] : [];
         SetOrAddProp(objProps, DaoAppendOnlyTrue);
         var objMap = new PropertyMap(PropertySectionKind.ObjectValues, "", objProps);
-        if (objIdx >= 0)
+
+        if (colIdx >= 0)
         {
-            maps[objIdx] = objMap;
+            maps[colIdx] = new PropertyMap(PropertySectionKind.ColumnValues, maps[colIdx].MapName, colProps);
+            if (objIdx >= 0)
+            {
+                maps[objIdx] = objMap;
+            }
+            else
+            {
+                maps.Insert(colIdx + 1, objMap);
+            }
+        }
+        else if (!appendOnlyFirst && objIdx < 0)
+        {
+            // When setting AppendOnly=True on an existing SQL-created Memo column with no prior ColumnValues or
+            // ObjectValues("") map, ACE writes ObjectValues("") before ColumnValues(memoName) (q110-ao page 53,
+            // q65-hist page 54, q68-hist page 54).
+            maps.Add(objMap);
+            maps.Add(new PropertyMap(PropertySectionKind.ColumnValues, memoName, colProps));
         }
         else
         {
-            int insertAt = colIdx >= 0 ? colIdx + 1 : maps.Count;
-            maps.Insert(insertAt, objMap);
+            maps.Add(new PropertyMap(PropertySectionKind.ColumnValues, memoName, colProps));
+            if (objIdx >= 0)
+            {
+                maps[objIdx] = objMap;
+            }
+            else
+            {
+                maps.Add(objMap);
+            }
         }
     }
 

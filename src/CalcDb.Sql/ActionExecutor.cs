@@ -836,6 +836,44 @@ public static unsafe class ActionExecutor
 
     // ---- INSERT INTO ... VALUES (...) ----------------------------------------------------------------------------------
 
+    private static bool IsUnsupportedLang9999IndexedTextColumn(TableDefinition table, int physicalNumber)
+    {
+        for (int i = 0; i < table.PhysicalIndexes.Count; i++)
+        {
+            PhysicalIndex pi = table.PhysicalIndexes[i];
+            for (int c = 0; c < pi.Columns.Count; c++)
+            {
+                if (pi.Columns[c].PhysicalNumber != physicalNumber)
+                {
+                    continue;
+                }
+                for (int k = 0; k < table.Columns.Count; k++)
+                {
+                    ColumnDescriptor col = table.Columns[k];
+                    if (col.PhysicalNumber == physicalNumber
+                        && col.TypeCode == NativeTypes.Text
+                        && col.TextSort is { Identifier: LocaleTextKeys.UnsupportedLang9999Id, Reserved: 0, Version: 0 })
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private static bool HasUnsupportedLang9999TextIndex(TableDefinition table)
+    {
+        for (int i = 0; i < table.Columns.Count; i++)
+        {
+            if (IsUnsupportedLang9999IndexedTextColumn(table, table.Columns[i].PhysicalNumber))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static ActionOutcome ExecuteInsertValues(
         BoundAction plan,
         ISqlActionDatabase database,
@@ -961,6 +999,37 @@ public static unsafe class ActionExecutor
                         converted[i] = new NativeVariant { Vt = (ushort)VarType.Null };
                         rowConvertedToNull = true;
                     }
+                }
+
+                if (HasUnsupportedLang9999TextIndex(plan.TargetTable))
+                {
+                    // evidence/r-q109-ready-gate/sort-memo-indexing-and-collation-corners-accdb-mdb (88d96758fb.a1 calls 10-13):
+                    // autocommit DAO Database.Execute INSERT INTO T9 VALUES (1..4, <non-null text>) with dbFailOnError (128)
+                    // on a table with an indexed Text column under LANGID=0x9999 fails ACE 3228 ("Selected collating sequence
+                    // not supported by the operating system.") without mutating pages. NULL/omitted text values, ADO,
+                    // BeginTrans, non-dbFailOnError, and INSERT..SELECT under LANGID=0x9999 are not recorded.
+                    bool hasNonNullLang9999Value = false;
+                    for (int i = 0; i < plan.InsertColumns.Count; i++)
+                    {
+                        if (converted[i].Vt is not ((ushort)VarType.Null or (ushort)VarType.Empty)
+                            && IsUnsupportedLang9999IndexedTextColumn(plan.TargetTable, plan.InsertColumns[i].PhysicalNumber))
+                        {
+                            hasNonNullLang9999Value = true;
+                            break;
+                        }
+                    }
+                    if (isInsertValues
+                        && failOnError
+                        && errorSource == ActionErrorSource.Database
+                        && database.Workspace.Depth == 0
+                        && hasNonNullLang9999Value)
+                    {
+                        return ActionOutcome.Fail(SqlFailure.Ace(SqlPhase.Execute, 3228, "Selected collating sequence not supported by the operating system."));
+                    }
+                    return ActionOutcome.Fail(SqlFailure.Open(
+                        SqlPhase.Execute,
+                        "NotModelled.SortOrder",
+                        "INSERT on an indexed Text column under LANGID=0x9999 outside autocommit DAO Database.Execute INSERT ... VALUES with dbFailOnError and non-Null text value is not recorded"));
                 }
 
                 if (CheckExplicitAutoNumberIncrement(plan.InsertColumns, editContext!, allowSingleRowDaoUnindexedAccdbAutoNumber) is { } reseedOpen)

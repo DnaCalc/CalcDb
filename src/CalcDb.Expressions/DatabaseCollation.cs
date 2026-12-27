@@ -52,7 +52,9 @@ public sealed class DatabaseCollation : TextCollation
             // UK English (0x0809), Russian (0x0419), and Greek (0x0408) share GeneralLegacy (1033/0) weights.
             return new DatabaseCollation(SortDescriptors.GeneralLegacy, order, order.ToString());
         }
-        if (order.Identifier != LocaleTextKeys.InvalidId && LocaleTextKeys.IsSupported(order))
+        if (order.Identifier != LocaleTextKeys.InvalidId
+            && !LocaleTextKeys.IsCatalogOnlyUnsupportedSentinel(order)
+            && LocaleTextKeys.IsSupported(order))
         {
             // Admit all remaining recorded non-General locales supported by LocaleTextKeys (II-05 §§4–5, R-SORT-3,
             // r-q60, r-q62, r-q63, r-q73, r-q75, r-q77); LocaleTextKeys.TryEncode enforces each locale's exact

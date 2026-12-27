@@ -283,12 +283,16 @@ public sealed class Wave154VersionHistoryComparisonTests
         // Zero VersionHistory schema findings across MSysComplexTypeVH_*, f_*_VersionHistory_*, host VersionHistory_*
         // column/index, MSysComplexColumns, MSysACEs, and Owner across distinct MSysComplexTypeVH & flat GUIDs!
         // The only View 1 differences left are the synthetic empty-SQL-Notes setup vs oracle's 3-row DAO-AddField Notes
-        // (table[T].AutoNumber, table[T].ComplexAutoNumber, table[T].col[3:Notes] sort 1033/0/0 vs 0/0/0).
+        // (table[T].AutoNumber, table[T].ComplexAutoNumber, table[T].col[3:Notes] sort 1033/0/0 vs 0/0/0, plus
+        // AllowZeroLength/Required on Notes which DAO AddField writes and SQL-created AppendOnly Memo omits per
+        // evidence/r-q110-ready-gate/ddl-compact-and-field-properties-edges-accdb-mdb ac089f671a.a1 hao1->hao2).
         StructuralFinding[] schemaFindings = [.. verdict.Findings.Where(f => f.View == StructuralView.CatalogAndSchema)];
-        Assert.Equal(3, schemaFindings.Length);
+        Assert.Equal(5, schemaFindings.Length);
         Assert.Contains(schemaFindings, f => f.Code == "SchemaAutoNumberMismatch" && f.Path == "table[T].AutoNumber");
         Assert.Contains(schemaFindings, f => f.Code == "SchemaComplexAutoNumberMismatch" && f.Path == "table[T].ComplexAutoNumber");
         Assert.Contains(schemaFindings, f => f.Code == "SchemaColumnMismatch" && f.Path == "table[T].col[3:Notes]");
+        Assert.Contains(schemaFindings, f => f.Code == "SchemaMissingProperty" && f.Path == "table[T].Properties.ColumnValues[Notes].AllowZeroLength");
+        Assert.Contains(schemaFindings, f => f.Code == "SchemaMissingProperty" && f.Path == "table[T].Properties.ColumnValues[Notes].Required");
 
         // Missing logical rows (oracle has rows in T / f_*_VersionHistory_*, synthetic candidate is empty) still fail View 2 honestly.
         Assert.Contains(verdict.Findings, f => f.View == StructuralView.LogicalRows && f.Severity == StructuralSeverity.Fault);
