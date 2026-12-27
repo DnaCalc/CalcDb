@@ -137,18 +137,15 @@ public sealed unsafe class Wave125SqlDomainDt2Tests
     }
 
     [Theory]
-    [InlineData("SELECT DLookup('D', 'T', 'ID = 3') AS v FROM One", "NotModelled.ExtendedDateTimeProjection")]
-    [InlineData("SELECT DLookup('D', 'T', 'ID = 5') AS v FROM One", "NotModelled.ExtendedDateTimeProjection")]
-    [InlineData("SELECT DLookup('D', 'T', 'ID = 999') AS v FROM One", "NotModelled.ExtendedDateTimeProjection")]
-    [InlineData("SELECT DLookup('D', 'T', 'ID = ' & One.ID) AS v FROM One ORDER BY 1", "NotModelled.ExtendedDateTimeProjection")]
-    [InlineData("SELECT DISTINCT DLookup('D', 'T', 'ID = ' & One.ID) AS v FROM One", "NotModelled.ExtendedDateTimeProjection")]
     [InlineData("SELECT DSum('D', 'T') AS v FROM One", "NotModelled.DomainExtendedDateTimeAggregate")]
     [InlineData("SELECT DAvg('D', 'T') AS v FROM One", "NotModelled.DomainExtendedDateTimeAggregate")]
-    [InlineData("SELECT DMin('D', 'T') AS v FROM One", "NotModelled.DomainExtendedDateTimeAggregate")]
-    [InlineData("SELECT DMax('D', 'T') AS v FROM One", "NotModelled.DomainExtendedDateTimeAggregate")]
     [InlineData("SELECT DStDev('D', 'T') AS v FROM One", "NotModelled.DomainExtendedDateTimeAggregate")]
     [InlineData("SELECT DVar('D', 'T') AS v FROM One", "NotModelled.DomainExtendedDateTimeAggregate")]
     [InlineData("SELECT DLookup(D, 'T') AS v FROM T WHERE ID = 3", "NotModelled.ExtendedDateTimeDomainArg")]
+    [InlineData("SELECT DLookup('D', 'T', 'ID = ' & One.ID) AS v FROM One ORDER BY 1", "NotModelled.ExtendedDateTimeProjection")]
+    [InlineData("SELECT DISTINCT DLookup('D', 'T', 'ID = ' & One.ID) AS v FROM One", "NotModelled.ExtendedDateTimeProjection")]
+    [InlineData("SELECT DISTINCT DLookup('D', 'T', 'ID = 3') AS v FROM One", "NotModelled.ExtendedDateTimeProjection")]
+    [InlineData("SELECT Count(*) AS c FROM One GROUP BY DLookup('D', 'T', 'ID = ' & One.ID)", "NotModelled.ExtendedDateTimeProjection")]
     public void DomainEvaluator_refuses_unrecorded_DateTime2_projection_aggregates_and_domain_args(string sql, string expectedNotModelled)
     {
         using WritableSqlFixture db = CreateDt2Fixture();
@@ -191,5 +188,66 @@ public sealed unsafe class Wave125SqlDomainDt2Tests
         ActionOutcome upd = ActionExecutor.Execute("UPDATE BinT SET B = DLookup('D', 'T', 'ID = 3') WHERE ID = 1", db, options: 128);
         Assert.False(upd.Succeeded);
         Assert.Equal("NotModelled.ExtendedDateTimeConversion", upd.Failure?.NotModelled);
+    }
+
+    [Theory]
+    [InlineData("SELECT DLookup('D', 'T', 'ID = 3') AS v FROM One", "03/05/2026 13:45:01.1234567")]
+    [InlineData("SELECT DLookup('D', 'T', 'ID = 5') AS v FROM One", null)]
+    [InlineData("SELECT DLookup('D', 'T', 'ID = 999') AS v FROM One", null)]
+    [InlineData("SELECT DMin('D', 'T') AS v FROM One", "01/01/0001 00:00:00.0000000")]
+    [InlineData("SELECT DMax('D', 'T') AS v FROM One", "12/31/9999 23:59:59.9999999")]
+    public void DomainEvaluator_projects_DateTime2_DLookup_DMin_DMax_as_US_BSTR_matching_b2_domain_complex_types(string sql, string? expected)
+    {
+        using WritableSqlFixture db = CreateDt2Fixture();
+        using BoundSelect? plan = BoundSelect.Prepare(sql, db, out SqlFailure? bf);
+        Assert.Null(bf);
+        using SelectCursor? cur = SelectCursor.Open(plan!, db, ResultKind.Snapshot, out SqlFailure? of);
+        Assert.Null(of);
+        Assert.Equal(MoveOutcome.Moved, cur!.MoveFirst());
+        Assert.True(cur.Read(0, out NativeVariant v, out SqlFailure? rf), rf?.ToString());
+        if (expected is null)
+        {
+            Assert.Equal((ushort)VarType.Null, v.Vt);
+        }
+        else
+        {
+            Assert.Equal((ushort)VarType.Bstr, v.Vt);
+            Assert.Equal(expected, Bstrs.Chars(v.Pointer).ToString());
+        }
+    }
+
+    [Fact]
+    public void Non_domain_mixed_Text_and_DateTime2_IIf_still_refuses_ExtendedDateTimeProjection_and_Null_OrderBy_stays_Null()
+    {
+        // Gate 4 regression (F2): US-BSTR DATETIME2 projection (Field.Type 10) is gated strictly to direct domain-function
+        // calls; non-domain mixed IIf('x', D) must keep refusing NotModelled.ExtendedDateTimeProjection on non-Null DT2 rows,
+        // and Null DT2 rows under CoerceToText ORDER BY must pass as Null without hitting NotModelled.MixedOrderTypes.
+        using WritableSqlFixture db = CreateDt2Fixture();
+
+        using (BoundSelect? plan = BoundSelect.Prepare("SELECT IIf(ID = 1, 'x', D) AS v FROM T WHERE ID IN (1, 2) ORDER BY ID", db, out SqlFailure? bf))
+        {
+            Assert.Null(bf);
+            using SelectCursor? cur = SelectCursor.Open(plan!, db, ResultKind.Snapshot, out SqlFailure? of);
+            Assert.Null(of);
+            Assert.Equal(MoveOutcome.Moved, cur!.MoveFirst());
+            Assert.True(cur.Read(0, out NativeVariant v1, out SqlFailure? rf1), rf1?.ToString());
+            Assert.Equal((ushort)VarType.Bstr, v1.Vt);
+            Assert.Equal("x", Bstrs.Chars(v1.Pointer).ToString());
+
+            Assert.Equal(MoveOutcome.Moved, cur.MoveNext());
+            Assert.False(cur.Read(0, out _, out SqlFailure? rf2));
+            Assert.Equal("NotModelled.ExtendedDateTimeProjection", rf2?.NotModelled);
+        }
+
+        using (BoundSelect? plan = BoundSelect.Prepare("SELECT ID FROM T WHERE ID = 5 ORDER BY IIf(ID = 1, 'x', D)", db, out SqlFailure? bf))
+        {
+            Assert.Null(bf);
+            using SelectCursor? cur = SelectCursor.Open(plan!, db, ResultKind.Snapshot, out SqlFailure? of);
+            Assert.Null(of);
+            Assert.Equal(MoveOutcome.Moved, cur!.MoveFirst());
+            Assert.True(cur.Read(0, out NativeVariant vId, out SqlFailure? rf), rf?.ToString());
+            Assert.Equal((ushort)VarType.I4, vId.Vt);
+            Assert.Equal(5, (int)vId.Int64);
+        }
     }
 }

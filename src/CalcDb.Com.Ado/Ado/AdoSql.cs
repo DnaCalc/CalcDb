@@ -862,6 +862,16 @@ internal static class AdoSqlErrors
             // r-q47-bigint-expr-edges/meta-dollar-str-dao-ado-accdb, meta-fmt-date-strconv-dao-ado-accdb,
             // r-q49-dt2-draftprops/dt2-params-ado-cmd-accdb #156/#236/#296, dt2-select-aggregates-dao-ado-accdb #114/#127
             3464 when !isSavedQuery && isSelect => Make(AdoObject.HResultCantConvertValue, failure.Message, 5003071, "3464", -539888598, AdoObject.IidCommand),
+            // evidence/r-access-udf-context/domain-functions-complex-and-types-accdb (b2-domain-complex-types.a1.json calls 269, 273):
+            // ACCDB ad-hoc SELECT DMin/DMax on a Memo column (ACE 3115) fails 0x80040E21 (DB_E_ERRORSOCCURRED),
+            // helpContext 5003169, IID_ICommand; Connection.Errors SQLState/NativeError were not observed.
+            // Jet 4 MDB and non-domain/saved-query routes have no ADO 3115 record and refuse honestly.
+            3115 when !isSavedQuery && isSelect && failure.FromDomainFunction
+                && session is { Profile.Format: not CalcDb.Format.FileFormat.Jet4 } =>
+                Make(AdoObject.HResultErrorsOccurred, failure.Message, 5003169, null, null, AdoObject.IidCommand),
+            3115 => FailUnmodelledDetail(
+                "ADO OLE DB error detail for ACE error 3115 on this format or route is not recorded (only ACCDB ad-hoc domain SELECT DMin/DMax on Memo is recorded in evidence/r-access-udf-context/domain-functions-complex-and-types-accdb)",
+                out unmodelled),
             // r-q2-expr-sql/demand-ado-events-failing-row #48: Division by zero in aggregate SELECT fails 0x80040E14 on Open.
             11 when !isSavedQuery && isSelect => Make(AdoObject.HResultErrorsInCommand, failure.Message, 5003071, null, null, AdoObject.IidCommand),
             // evidence/r-oledb-odbc/error-record-channels #193-203 (EXCEPINFO + Connection.Errors SQLState "3163" / NativeError -68551703),

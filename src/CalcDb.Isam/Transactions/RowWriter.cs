@@ -6226,39 +6226,62 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
                 if (childCount == 1)
                 {
                     uint soleChild = tail != 0 ? tail : ChildOf(pEntries[0]);
-                    byte[]? soleRaw = ReadEffectivePage(soleChild, seen, edits);
-                    if (soleRaw is null)
+                    byte[]? collapsedRoot = null;
+                    for (int depth = 0; depth < 8; depth++)
                     {
-                        failure = $"sole child page {soleChild} cannot be read";
-                        RollbackUnlink();
-                        return false;
-                    }
-                    // BUG-CRB-089: strip any redundant peer BytePatch targeting soleChild emitted by this unlink
-                    // before unowning soleChild and collapsing its contents into RootPage.
-                    for (int i = edits.Count - 1; i >= editsStart; i--)
-                    {
-                        if (edits[i].Page == soleChild && edits[i].Role == PageRole.Index && edits[i].Delta is BytePatch)
+                        byte[]? soleRaw = ReadEffectivePage(soleChild, seen, edits);
+                        if (soleRaw is null)
                         {
-                            edits.RemoveAt(i);
+                            failure = $"sole child page {soleChild} cannot be read";
+                            RollbackUnlink();
+                            return false;
                         }
+                        // BUG-CRB-089: strip any redundant peer BytePatch targeting soleChild emitted by this unlink
+                        // before unowning soleChild and collapsing its contents into RootPage.
+                        for (int i = edits.Count - 1; i >= editsStart; i--)
+                        {
+                            if (edits[i].Page == soleChild && edits[i].Role == PageRole.Index && edits[i].Delta is BytePatch)
+                            {
+                                edits.RemoveAt(i);
+                            }
+                        }
+                        if (!TryApplyMapBit(physical.OwnedMap, soleChild, seen, edits, allocator: null, out failure, member: false))
+                        {
+                            RollbackUnlink();
+                            return false;
+                        }
+                        if (releasedAtCloseList is not null && !releasedAtCloseList.Contains(soleChild))
+                        {
+                            releasedAtCloseList.Add(soleChild);
+                        }
+                        // evidence/r-q114-engine-edges/index-interior-underflow-accdb (f9c896d211.a1.json):
+                        // if soleChild is a 0-fence single-child interior page (Count == 0, TailChild != 0),
+                        // keep collapsing through it so RootPage never stalls as a single-child interior root.
+                        if (IndexPages.Decode(soleRaw, _d, out _) is { } soleDecoded
+                            && !soleDecoded.IsLeaf
+                            && soleDecoded.Count == 0
+                            && soleDecoded.TailChild != 0)
+                        {
+                            soleChild = soleDecoded.TailChild;
+                            continue;
+                        }
+                        collapsedRoot = soleRaw.ToArray();
+                        IndexPages.SetPeers(collapsedRoot, 0, 0, _d);
+                        break;
                     }
-                    byte[] collapsedRoot = soleRaw.ToArray();
-                    IndexPages.SetPeers(collapsedRoot, 0, 0, _d);
-                    if (!TryApplyMapBit(physical.OwnedMap, soleChild, seen, edits, allocator: null, out failure, member: false))
+                    if (collapsedRoot is null)
                     {
+                        failure = $"root collapse under {physical.RootPage} exceeded maximum depth";
                         RollbackUnlink();
                         return false;
-                    }
-                    if (releasedAtCloseList is not null && !releasedAtCloseList.Contains(soleChild))
-                    {
-                        releasedAtCloseList.Add(soleChild);
                     }
                     edits.Add(new PageEdit(physical.RootPage, new WholePage(collapsedRoot), PageRole.Index));
                     failure = null;
                     return true;
                 }
                 byte[] updatedRoot = parentRaw.ToArray();
-                if (!IndexPages.TryMakeInterior(updatedRoot, pEntries, tail, parent.Level, _d, out failure))
+                int rootPrefix = pEntries.Count > 1 ? parent.PrefixLength : 0;
+                if (!IndexPages.TryMakeInterior(updatedRoot, pEntries, tail, parent.Level, _d, out failure, rootPrefix))
                 {
                     RollbackUnlink();
                     return false;
@@ -6291,19 +6314,21 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
                 continue;
             }
 
-            if (childCount == 1)
+            // evidence/r-q114-engine-edges/index-interior-underflow-accdb (f9c896d211.a1.json):
+            // a non-root interior page with childCount == 1 keeps its level and peers as a 0-fence interior page
+            // (Count == 0, TailChild == soleChild) until either a child split inserts a fence or its sole child empties
+            // and triggers parent unlinking (and root collapse when the root drops to 1 child).
+            if (childCount == 1 && tail == 0 && pEntries.Count == 1)
             {
-                // BUG-CRB-089: never write a 0-fence (Count == 0, TailChild != 0) non-root interior page;
-                // non-root interior single-child underflow / redistribution is not recorded.
-                failure = $"NotModelled.Index.NonRootInteriorSingleChildUnderflow: unlinking child {childToRemove} leaves non-root interior page {parentPage} with a single child; interior redistribution/merge is not recorded";
-                RollbackUnlink();
-                return false;
+                tail = ChildOf(pEntries[0]);
+                pEntries.Clear();
             }
 
             byte[] updatedInterior = parentRaw.ToArray();
             uint prevPeer = parent.PreviousPeer;
             uint nextPeer = parent.NextPeer;
-            if (!IndexPages.TryMakeInterior(updatedInterior, pEntries, tail, parent.Level, _d, out failure))
+            int interiorPrefix = pEntries.Count > 1 ? parent.PrefixLength : 0;
+            if (!IndexPages.TryMakeInterior(updatedInterior, pEntries, tail, parent.Level, _d, out failure, interiorPrefix))
             {
                 RollbackUnlink();
                 return false;
