@@ -2,13 +2,11 @@
 
 **CalcDb** is a clean-room, MIT-licensed, ACE/Jet-compatible Access database engine (`.accdb` and `.mdb`) exposing full 64-bit COM **DAO** and **ADO** object models.
 
-This release bundle is designed for **safe side-by-side installation** on 64-bit Windows (`HKCU` per-user registration only — no administrator rights required, never modifies `HKLM`, and never interferes with Microsoft Access or ACE).
+`CalcDb 1.1 DAO Object Library` (`CalcDb.Dao.tlb`) is a **complete, standalone DAO object library** containing every DAO type, interface, enum, and constant (`DBEngine`, `Workspace`, `Database`, `Recordset`, `TableDef`, `QueryDef`, `Field`, `Index`, `Relation`, `dbOpenSnapshot`, `dbFailOnError`, `dbLangGeneral`, `dbVersion120`, etc.). You do **not** need Microsoft Access or ACE installed to use it, and installing CalcDb registers per-user (`HKCU` only — no admin rights, never modifies `HKLM`, and never interferes with Office or ACE).
 
 ---
 
-## Quick Start (Excel VBA — Recommended Explicit / Parallel Route)
-
-The recommended way to use CalcDb in 64-bit Excel VBA is via **Tools -> References -> `CalcDb 1.1 DAO Object Library`** (library name `CalcDbDAO`), NOT in-place COM replacement of Microsoft ACE.
+## Installation (64-bit Windows / 64-bit Excel)
 
 1. **Extract** this archive to a permanent local folder, for example:
    ```text
@@ -20,15 +18,9 @@ The recommended way to use CalcDb in 64-bit Excel VBA is via **Tools -> Referenc
    ```powershell
    .\install.ps1
    ```
-   *(If your PowerShell execution policy blocks local scripts, run: `powershell -ExecutionPolicy Bypass -File .\install.ps1`)*
+   *(If PowerShell blocks local scripts, run: `powershell -ExecutionPolicy Bypass -File .\install.ps1`)*
 
-3. **Add the VBA reference in 64-bit Excel:**
-   - Open Excel and press `Alt+F11` to open the VBA Editor.
-   - Go to **Tools -> References...**
-   - Check **`CalcDb 1.1 DAO Object Library`** (library identifier: `CalcDbDAO`).
-   - *(Optional, for ADO)* Check **`CalcDb 1.1 ActiveX Data Objects Library`** (library identifier: `CalcDbADODB`).
-
-4. **Check status or uninstall cleanly at any time:**
+3. **Check status or uninstall cleanly at any time:**
    ```powershell
    .\install.ps1 -Status
    .\uninstall.ps1
@@ -36,27 +28,75 @@ The recommended way to use CalcDb in 64-bit Excel VBA is via **Tools -> Referenc
 
 ---
 
-## Four Ways to Use CalcDb from Excel VBA
+## Scenario 1: Trying CalcDb in an Existing ACE DAO Project
 
-### 1. Explicit Migration (`CalcDbDAO` only)
+How much you need to change depends on how your existing VBA code references DAO:
 
-Replace `DAO` with `CalcDbDAO` (or centralize creation behind a tiny helper function so switching engines is a one-line change):
+### A. Your code uses unqualified DAO names (`Database`, `Recordset`, `DBEngine`, `dbOpenSnapshot`) — **0 code changes**
+
+1. Open the VBA Editor (`Alt+F11`) → **Tools → References…**
+2. **Uncheck** `Microsoft Office 16.0 Access database engine Object Library`.
+3. **Check** **`CalcDb 1.1 DAO Object Library`**.
+
+Because `CalcDbDAO.DBEngine` carries the same global application-object flags as ACE's `DAO.DBEngine`, unqualified `Database`, `Recordset`, `TableDef`, `QueryDef`, `db*` constants, `DBEngine.OpenDatabase(...)`, and `OpenDatabase(...)` all resolve to CalcDb automatically with **no source edits** — and the workbook no longer depends on Microsoft ACE.
+
+### B. Your code uses `DAO.` prefixes everywhere (`DAO.Database`, `DAO.Recordset`, …) — **1-line swap** (fastest trial when ACE is installed)
+
+Because CalcDb implements the **exact same COM interface IIDs and vtables** as ACE DAO, a CalcDb engine assigns directly into an existing `DAO.DBEngine` variable. Every `Database`, `Recordset`, `TableDef`, `QueryDef`, and `Field` it creates runs inside `CalcDb.dll` at full early-bound speed (`ACEDAO.DLL` is never loaded), while every `DAO.*` declaration in your project stays untouched.
+
+- Keep `Microsoft Office 16.0 Access database engine Object Library` checked.
+- Change **only where the engine is created**:
+
+```vba
+' Before:
+Dim eng As DAO.DBEngine
+Set eng = New DAO.DBEngine          ' or CreateObject("DAO.DBEngine.120")
+
+' After (no extra VBA reference required):
+Dim eng As DAO.DBEngine
+Set eng = CreateObject("CalcDb.DBEngine")
+```
+
+If your code calls the global `DBEngine` singleton directly (`DBEngine.OpenDatabase(...)`, `DBEngine.Workspaces(0)`, `DBEngine.CompactDatabase(...)`) across many modules, you can intercept all of them without editing existing modules by adding one small standard module:
 
 ```vba
 Option Explicit
 
-Private Function GetDaoEngine() As CalcDbDAO.DBEngine
-    Set GetDaoEngine = New CalcDbDAO.DBEngine
-End Function
+Private mEngine As DAO.DBEngine
+
+Public Property Get DBEngine() As DAO.DBEngine
+    If mEngine Is Nothing Then Set mEngine = CreateObject("CalcDb.DBEngine")
+    Set DBEngine = mEngine
+End Property
+```
+
+*(Note: this keeps the compile-time ACE type-library reference, so it is for machines that have ACE installed. Bare global `OpenDatabase(...)` without `DBEngine.`, explicit `DAO.DBEngine` / `New DAO.DBEngine` / `New DAO.TableDef`, and `CreateObject("DAO.DBEngine.120")` still need to go through your `DBEngine` helper.)*
+
+### C. Your code uses `DAO.` prefixes and you want **zero ACE dependency** (runs on ACE-free PCs)
+
+1. In **Tools → References…**, uncheck `Microsoft Office 16.0 Access database engine Object Library` and check **`CalcDb 1.1 DAO Object Library`**.
+2. Run one VBA Editor Find & Replace (`Ctrl+H`, Scope: **Current Project**):
+   - Find: `DAO.` → Replace with: `CalcDbDAO.`
+   - *(If any late-bound creation exists, replace `"DAO.DBEngine.120"` with `"CalcDb.DBEngine"`.)*
+
+---
+
+## Scenario 2: Starting a New Project with CalcDb (Easy to Switch to ACE DAO Later)
+
+If you are starting a new Excel VBA project on CalcDb and want the option to switch back to Microsoft ACE DAO cleanly if you ever hit a snag:
+
+1. In **Tools → References…**, check **only** **`CalcDb 1.1 DAO Object Library`** (do not check ACE DAO).
+2. Write **unqualified DAO types and constants** (`Database`, `Recordset`, `DBEngine`, `dbOpenSnapshot`, `dbFailOnError`, `dbLangGeneral`, `dbVersion120`):
+
+```vba
+Option Explicit
 
 Public Sub ReadOrders()
-    Dim eng As CalcDbDAO.DBEngine
-    Dim db As CalcDbDAO.Database
-    Dim rs As CalcDbDAO.Recordset
+    Dim db As Database
+    Dim rs As Recordset
 
-    Set eng = GetDaoEngine()
-    Set db = eng.OpenDatabase("C:\Data\Orders.accdb", False, True)
-    Set rs = db.OpenRecordset("SELECT OrderId, Customer, Total FROM Orders ORDER BY OrderId", CalcDbDAO.dbOpenSnapshot)
+    Set db = DBEngine.OpenDatabase("C:\Data\Orders.accdb", False, True)
+    Set rs = db.OpenRecordset("SELECT OrderId, Customer, Total FROM Orders ORDER BY OrderId", dbOpenSnapshot)
 
     ActiveSheet.Range("A2").CopyFromRecordset rs
 
@@ -65,46 +105,15 @@ Public Sub ReadOrders()
 End Sub
 ```
 
-This works on machines **with or without** Microsoft Access / ACE installed.
+3. **Switching to ACE DAO later takes 0 code changes:** simply uncheck `CalcDb 1.1 DAO Object Library` and check `Microsoft Office 16.0 Access database engine Object Library` in **Tools → References…**.
 
-### 2. Parallel Side-by-Side Coexistence (`DAO` + `CalcDbDAO` together)
+*(Tip: if the same workbook also references `ADODB` — which defines its own `Recordset` and `Field` — either place `CalcDb 1.1 DAO Object Library` above `ADODB` in the References priority list, or qualify with `CalcDbDAO.` and switch back later with a single `Ctrl+H` from `CalcDbDAO.` to `DAO.`.)*
 
-`CalcDb.Dao.tlb` uses CalcDb's own LIBID and coclass CLSIDs while preserving **100% identical DAO interface IIDs**. You can check **both**:
+---
 
-- `Microsoft Office 16.0 Access database engine Object Library` (`DAO`)
-- `CalcDb 1.1 DAO Object Library` (`CalcDbDAO`)
+## Other Usage Modes
 
-in the **same** VBA project to compare results or migrate one procedure at a time:
-
-```vba
-Option Explicit
-
-Public Sub CompareAceAndCalcDb()
-    Dim aceEng As New DAO.DBEngine
-    Dim calcEng As New CalcDbDAO.DBEngine
-
-    Dim aceDb As DAO.Database
-    Dim calcDb As CalcDbDAO.Database
-    Dim aceRs As DAO.Recordset
-    Dim calcRs As CalcDbDAO.Recordset
-
-    Set aceDb = aceEng.OpenDatabase("C:\Data\Orders.accdb", False, True)
-    Set calcDb = calcEng.OpenDatabase("C:\Data\Orders.accdb", False, True)
-
-    Set aceRs = aceDb.OpenRecordset("SELECT COUNT(*) FROM Orders", DAO.dbOpenSnapshot)
-    Set calcRs = calcDb.OpenRecordset("SELECT COUNT(*) FROM Orders", CalcDbDAO.dbOpenSnapshot)
-
-    Debug.Print "ACE count    =", aceRs.Fields(0).Value
-    Debug.Print "CalcDb count =", calcRs.Fields(0).Value
-
-    aceRs.Close: aceDb.Close
-    calcRs.Close: calcDb.Close
-End Sub
-```
-
-Because the underlying COM interface IIDs are identical, `Range.CopyFromRecordset` works identically on `CalcDbDAO.Recordset` and `DAO.Recordset`, and you can even pass a `CalcDbDAO.Recordset` into existing helper procedures typed as `DAO.Recordset`.
-
-### 3. Late Binding (Zero VBA References Required)
+### Late Binding (Zero VBA References Required)
 
 ```vba
 Option Explicit
@@ -128,9 +137,9 @@ Public Sub LateBoundExample()
 End Sub
 ```
 
-### 4. Explicit ADO (`CalcDbADODB` or Late-Bound `CalcDb.Connection`)
+### Explicit ADO (`CalcDbADODB` or Late-Bound `CalcDb.Connection`)
 
-Check **`CalcDb 1.1 ActiveX Data Objects Library`** (`CalcDbADODB`) in **Tools -> References...** (or use `CreateObject("CalcDb.Connection")` for late binding):
+Check **`CalcDb 1.1 ActiveX Data Objects Library`** (`CalcDbADODB`) in **Tools → References…** (or use `CreateObject("CalcDb.Connection")` for late binding):
 
 ```vba
 Option Explicit
@@ -150,11 +159,38 @@ End Sub
 
 *(CalcDb's ADO accepts `Provider=Microsoft.ACE.OLEDB.12.0`, `Provider=Microsoft.ACE.OLEDB.16.0`, `Provider=MSPersist`, and connectionless Recordsets/Streams.)*
 
+### Running CalcDb and ACE DAO Side-by-Side (A/B Comparison)
+
+Because `CalcDb.Dao.tlb` uses CalcDb's own LIBID and coclass CLSIDs while sharing identical DAO interface IIDs, you can also check both `Microsoft Office 16.0 Access database engine Object Library` (`DAO`) and `CalcDb 1.1 DAO Object Library` (`CalcDbDAO`) in the same VBA project to compare results side-by-side:
+
+```vba
+Option Explicit
+
+Public Sub CompareAceAndCalcDb()
+    Dim aceEng As New DAO.DBEngine
+    Dim calcEng As New CalcDbDAO.DBEngine
+    Dim aceDb As DAO.Database, calcDb As CalcDbDAO.Database
+    Dim aceRs As DAO.Recordset, calcRs As CalcDbDAO.Recordset
+
+    Set aceDb = aceEng.OpenDatabase("C:\Data\Orders.accdb", False, True)
+    Set calcDb = calcEng.OpenDatabase("C:\Data\Orders.accdb", False, True)
+
+    Set aceRs = aceDb.OpenRecordset("SELECT COUNT(*) FROM Orders", DAO.dbOpenSnapshot)
+    Set calcRs = calcDb.OpenRecordset("SELECT COUNT(*) FROM Orders", CalcDbDAO.dbOpenSnapshot)
+
+    Debug.Print "ACE count    =", aceRs.Fields(0).Value
+    Debug.Print "CalcDb count =", calcRs.Fields(0).Value
+
+    aceRs.Close: aceDb.Close
+    calcRs.Close: calcDb.Close
+End Sub
+```
+
 ---
 
 ## Importing and Running the Included VBA Examples
 
-Three ready-to-import VBA modules are included in `examples\`:
+Three ready-to-import VBA modules are included in `examples\` (they use explicit `CalcDbDAO.` / `CalcDbADODB.` qualifiers so they compile cleanly even in workbooks that also reference `DAO` or `ADODB`):
 
 | File | VBA Reference Needed | What It Demonstrates |
 | --- | --- | --- |
@@ -165,8 +201,8 @@ Three ready-to-import VBA modules are included in `examples\`:
 To import a module into Excel:
 
 1. Press `Alt+F11` in 64-bit Excel.
-2. Add the required reference via **Tools -> References...**
-3. Choose **File -> Import File...** and select a `.bas` file from `examples\`.
+2. Add the required reference via **Tools → References…**
+3. Choose **File → Import File…** and select a `.bas` file from `examples\`.
 4. Open the Immediate Window (`Ctrl+G`) and run a macro via `Alt+F8` (or `F5` inside a `Sub`).
 
 ---
@@ -175,7 +211,7 @@ To import a module into Excel:
 
 ### Type Libraries (`HKCU\Software\Classes\TypeLib`)
 
-| File | Library Name | LIBID | Version | VBA `Tools -> References` Display Name |
+| File | Library Name | LIBID | Version | VBA `Tools → References` Display Name |
 | --- | --- | --- | --- | --- |
 | `CalcDb.Dao.tlb` | `CalcDbDAO` | `{8F1A6C2E-9D41-4E53-B712-3A94D0C8E601}` | `12.0` (`c.0`) | `CalcDb 1.1 DAO Object Library` |
 | `CalcDb.Adodb.tlb` | `CalcDbADODB` | `{8F1A6C2E-9D41-4E53-B712-3A94D0C8E602}` | `6.1` (`6.1`) | `CalcDb 1.1 ActiveX Data Objects Library` |
@@ -198,13 +234,13 @@ All classes use `ThreadingModel = Apartment` (STA). `DBEngine.Version` reports `
 
 ## Optional Files in This Bundle (Not Registered by `install.ps1`)
 
-The archive also includes `CalcDb.Dao.compat.tlb`, `CalcDb.Adodb.compat.tlb`, `CalcDb.Own.manifest`, and `CalcDb.Compat.manifest`. These are provided **only** for advanced registration-free SxS manifest activation and host-embedding scenarios (such as DNA Calc). They are **not** registered by `install.ps1`.
+The archive also includes `CalcDb.Dao.compat.tlb`, `CalcDb.Adodb.compat.tlb`, `CalcDb.Own.manifest`, and `CalcDb.Compat.manifest`. These are provided only for advanced registration-free SxS manifest activation and host-embedding scenarios (such as DNA Calc). They are **not** registered by `install.ps1`.
 
 ---
 
 ## Troubleshooting
 
-- **64-bit Excel is required.** `CalcDb.dll` is a native Windows x64 (`amd64`) module. 32-bit Office / 32-bit Excel cannot load 64-bit in-process COM DLLs. Check **File -> Account -> About Excel** to confirm 64-bit Excel.
+- **64-bit Excel is required.** `CalcDb.dll` is a native Windows x64 (`amd64`) module. 32-bit Office / 32-bit Excel cannot load 64-bit in-process COM DLLs. Check **File → Account → About Excel** to confirm 64-bit Excel.
 - **Keep the extracted folder in place.** Per-user registration records the full path to `CalcDb.dll`, `CalcDb.Dao.tlb`, and `CalcDb.Adodb.tlb`. If you move the folder, run `.\install.ps1` again from the new location (it replaces the previous recorded registration cleanly).
 - **Restart Excel after installing, moving, or uninstalling.** An already-running `EXCEL.EXE` caches loaded type libraries and DLLs until it is closed and restarted.
 - **Verify file integrity.** Every file in this bundle is listed in `SHA256SUMS.txt`. You can verify hashes in PowerShell with `Get-FileHash <file> -Algorithm SHA256`.
