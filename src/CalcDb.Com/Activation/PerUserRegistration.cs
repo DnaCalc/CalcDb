@@ -204,10 +204,10 @@ internal static class PerUserRegistration
                 }
             }
         }
-        keys.Add(new(@"CLSID\" + clsid, [(null, c.ProgId)]));
+        keys.Add(new(@"CLSID\" + clsid, [(null, c.Description)]));
         keys.Add(new(@"CLSID\" + clsid + @"\InprocServer32", [(null, module), ("ThreadingModel", "Apartment")]));
         keys.Add(new(@"CLSID\" + clsid + @"\ProgID", [(null, c.ProgId)]));
-        keys.Add(new(c.ProgId, [(null, c.ProgId)]));
+        keys.Add(new(c.ProgId, [(null, c.Description)]));
         keys.Add(new(c.ProgId + @"\CLSID", [(null, clsid)]));
     }
 

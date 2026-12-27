@@ -1,6 +1,13 @@
 <Project>
   <!-- One build configuration for all CalcDb C# projects (The Plan §2.2, §3: .NET 11). -->
   <PropertyGroup>
+    <Version>1.1.0</Version>
+    <AssemblyVersion>1.1.0.0</AssemblyVersion>
+    <FileVersion>1.1.0.0</FileVersion>
+    <Product>CalcDb</Product>
+    <Company>DNAKode</Company>
+    <Description>CalcDb — Clean-room ACE/Jet-compatible Access database engine (ACCDB/MDB)</Description>
+    <Copyright>Copyright (c) DNAKode. MIT License.</Copyright>
     <TargetFramework>net11.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>

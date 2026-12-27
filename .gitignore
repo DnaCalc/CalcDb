@@ -12,4 +12,6 @@ TestResults/
 /.oracle-runs/
 # roscli's daemon state (RoslynSkills task vr3g).
 /.roslynskills/
+# Generated Windows release bundles (tools/package-release.ps1)
+/release/
 

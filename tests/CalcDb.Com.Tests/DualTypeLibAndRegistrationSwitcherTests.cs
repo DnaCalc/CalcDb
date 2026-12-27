@@ -4,6 +4,7 @@ using CalcDb.Com.Com;
 using CalcDb.Com.Declarations;
 using CalcDb.Com.Host;
 using Microsoft.Win32;
+using System.Xml.Linq;
 
 namespace CalcDb.Com.Tests;
 
@@ -53,7 +54,17 @@ public sealed unsafe partial class DualTypeLibAndRegistrationSwitcherTests
                 DaoTypes.Library,
                 expectedOwnLibId: TypeLibrary.OwnDaoLibId,
                 expectedOwnName: "CalcDbDAO",
-                expectedOwnHelp: "CalcDb DAO 12.0 Object Library",
+                expectedOwnHelp: "CalcDb 1.1 DAO Object Library",
+                expectedCompatHelp: "Microsoft Office 16.0 Access database engine Object Library",
+                expectedOwnTypeHelp: new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["DBEngine"] = "CalcDb 1.1 DAO Database Engine",
+                    ["PrivDBEngine"] = "CalcDb 1.1 DAO Private Database Engine",
+                },
+                expectedCompatTypeHelp: new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["PrivDBEngine"] = "DAO 3.0 DBEngine (private)",
+                },
                 expectedCreatableClsids: new Dictionary<string, Guid>(StringComparer.Ordinal)
                 {
                     ["DBEngine"] = ActivationProfile.OwnDBEngine.Clsid,
@@ -65,7 +76,17 @@ public sealed unsafe partial class DualTypeLibAndRegistrationSwitcherTests
                 AdoTypes.Library,
                 expectedOwnLibId: TypeLibrary.OwnAdodbLibId,
                 expectedOwnName: "CalcDbADODB",
-                expectedOwnHelp: "CalcDb ActiveX Data Objects 6.1 Library",
+                expectedOwnHelp: "CalcDb 1.1 ActiveX Data Objects Library",
+                expectedCompatHelp: "Microsoft ActiveX Data Objects 6.1 Library",
+                expectedOwnTypeHelp: new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["Connection"] = "CalcDb 1.1 ADO Connection",
+                    ["Recordset"] = "CalcDb 1.1 ADO Recordset",
+                    ["Command"] = "CalcDb 1.1 ADO Command",
+                    ["Stream"] = "CalcDb 1.1 ADO Stream",
+                    ["Record"] = "CalcDb 1.1 ADO Record",
+                },
+                expectedCompatTypeHelp: new Dictionary<string, string>(StringComparer.Ordinal),
                 expectedCreatableClsids: new Dictionary<string, Guid>(StringComparer.Ordinal)
                 {
                     ["Connection"] = ActivationProfile.OwnConnection.Clsid,
@@ -369,6 +390,9 @@ public sealed unsafe partial class DualTypeLibAndRegistrationSwitcherTests
         Guid expectedOwnLibId,
         string expectedOwnName,
         string expectedOwnHelp,
+        string expectedCompatHelp,
+        Dictionary<string, string> expectedOwnTypeHelp,
+        Dictionary<string, string> expectedCompatTypeHelp,
         Dictionary<string, Guid> expectedCreatableClsids)
     {
         Assert.Equal(HResults.S_OK, LoadTypeLibEx(ownPath, 2 /* REGKIND_NONE */, out nint ownLib));
@@ -384,7 +408,8 @@ public sealed unsafe partial class DualTypeLibAndRegistrationSwitcherTests
             Assert.Equal((compatSysKind, compatMajor, compatMinor, compatFlags), (ownSysKind, ownMajor, ownMinor, ownFlags));
 
             Assert.Equal((expectedOwnName, expectedOwnHelp), GetDocumentation(ownLib, -1));
-            Assert.Equal((compatDecl.Name, compatDecl.Image.HelpString), GetDocumentation(compatLib, -1));
+            Assert.Equal((compatDecl.Name, expectedCompatHelp), GetDocumentation(compatLib, -1));
+            Assert.Equal(expectedCompatHelp, compatDecl.Image.HelpString);
 
             uint ownCount = ((delegate* unmanaged<nint, uint>)Vt(ownLib)[3])(ownLib);
             uint compatCount = ((delegate* unmanaged<nint, uint>)Vt(compatLib)[3])(compatLib);
@@ -392,14 +417,30 @@ public sealed unsafe partial class DualTypeLibAndRegistrationSwitcherTests
 
             var ownCoclassGuids = new HashSet<Guid>();
             var compatCoclassGuids = new HashSet<Guid>();
+            var seenOwnTypeHelp = new HashSet<string>(StringComparer.Ordinal);
+            var seenCompatTypeHelp = new HashSet<string>(StringComparer.Ordinal);
             int interfaceCount = 0;
             int coclassCount = 0;
 
             for (uint k = 0; k < ownCount; k++)
             {
-                (string? ownName, _) = GetDocumentation(ownLib, (int)k);
-                (string? compatName, _) = GetDocumentation(compatLib, (int)k);
+                (string? ownName, string? ownHelp) = GetDocumentation(ownLib, (int)k);
+                (string? compatName, string? compatHelp) = GetDocumentation(compatLib, (int)k);
                 Assert.Equal(compatName, ownName);
+
+                string? expectedOwnDoc = ownName is not null && expectedOwnTypeHelp.TryGetValue(ownName, out string? oh) ? oh : null;
+                if (expectedOwnDoc is not null && ownName is not null)
+                {
+                    seenOwnTypeHelp.Add(ownName);
+                }
+                Assert.Equal(expectedOwnDoc, ownHelp);
+
+                string? expectedCompatDoc = compatName is not null && expectedCompatTypeHelp.TryGetValue(compatName, out string? ch) ? ch : null;
+                if (expectedCompatDoc is not null && compatName is not null)
+                {
+                    seenCompatTypeHelp.Add(compatName);
+                }
+                Assert.Equal(expectedCompatDoc, compatHelp);
 
                 (Guid ownTypeGuid, int ownKind) = GetTypeGuidAndKind(ownLib, k);
                 (Guid compatTypeGuid, int compatKind) = GetTypeGuidAndKind(compatLib, k);
@@ -424,6 +465,8 @@ public sealed unsafe partial class DualTypeLibAndRegistrationSwitcherTests
                 }
             }
 
+            Assert.Equal(expectedOwnTypeHelp.Count, seenOwnTypeHelp.Count);
+            Assert.Equal(expectedCompatTypeHelp.Count, seenCompatTypeHelp.Count);
             Assert.Equal(compatDecl.Coclasses.Count, coclassCount);
             Assert.Empty(ownCoclassGuids.Intersect(compatCoclassGuids));
             Assert.True(interfaceCount > 0);
@@ -557,10 +600,19 @@ public sealed unsafe partial class DualTypeLibAndRegistrationSwitcherTests
     private static void AssertClassRegistered(RegistryKey classes, ClassDescriptor c, string module)
     {
         string clsid = c.Clsid.ToString("B").ToUpperInvariant();
+        using RegistryKey? clsidKey = classes.OpenSubKey($@"CLSID\{clsid}");
+        Assert.NotNull(clsidKey);
+        Assert.Equal(c.Description, clsidKey.GetValue(""));
         using RegistryKey? server = classes.OpenSubKey($@"CLSID\{clsid}\InprocServer32");
         Assert.NotNull(server);
         Assert.Equal(module, server.GetValue(""));
         Assert.Equal("Apartment", server.GetValue("ThreadingModel"));
+        using RegistryKey? clsidProgId = classes.OpenSubKey($@"CLSID\{clsid}\ProgID");
+        Assert.NotNull(clsidProgId);
+        Assert.Equal(c.ProgId, clsidProgId.GetValue(""));
+        using RegistryKey? progKey = classes.OpenSubKey(c.ProgId);
+        Assert.NotNull(progKey);
+        Assert.Equal(c.Description, progKey.GetValue(""));
         using RegistryKey? progClsid = classes.OpenSubKey($@"{c.ProgId}\CLSID");
         Assert.NotNull(progClsid);
         Assert.Equal(clsid, progClsid.GetValue(""));
@@ -618,5 +670,40 @@ public sealed unsafe partial class DualTypeLibAndRegistrationSwitcherTests
                 Registry.CurrentUser.DeleteSubKey(SandboxParent, throwOnMissingSubKey: false);
             }
         }
+    }
+
+    [Fact]
+    public void Deployment_manifests_and_assembly_versions_match_v1_1_class_descriptions()
+    {
+        string root = DeclarationGenerationTests.Root();
+        XNamespace asm = "urn:schemas-microsoft-com:asm.v1";
+
+        XDocument ownDoc = XDocument.Load(Path.Combine(root, "src", "CalcDb.Com", "deploy", "CalcDb.Own.manifest"));
+        XDocument compatDoc = XDocument.Load(Path.Combine(root, "src", "CalcDb.Com", "deploy", "CalcDb.Compat.manifest"));
+
+        Assert.Equal("1.1.0.0", (string?)ownDoc.Root?.Element(asm + "assemblyIdentity")?.Attribute("version"));
+        Assert.Equal("1.1.0.0", (string?)compatDoc.Root?.Element(asm + "assemblyIdentity")?.Attribute("version"));
+
+        Dictionary<Guid, (string ProgId, string Description)> ownManifest = ownDoc
+            .Descendants(asm + "comClass")
+            .ToDictionary(
+                e => Guid.Parse((string)e.Attribute("clsid")!),
+                e => ((string)e.Attribute("progid")!, (string)e.Attribute("description")!));
+        Dictionary<Guid, (string ProgId, string Description)> compatManifest = compatDoc
+            .Descendants(asm + "comClass")
+            .ToDictionary(
+                e => Guid.Parse((string)e.Attribute("clsid")!),
+                e => ((string)e.Attribute("progid")!, (string)e.Attribute("description")!));
+
+        foreach (ClassDescriptor c in ActivationProfile.Classes)
+        {
+            Dictionary<Guid, (string ProgId, string Description)> map = c.Role == ActivationRole.Own ? ownManifest : compatManifest;
+            Assert.True(map.TryGetValue(c.Clsid, out (string ProgId, string Description) entry), $"Missing manifest entry for {c.ProgId}");
+            Assert.Equal(c.ProgId, entry.ProgId);
+            Assert.Equal(c.Description, entry.Description);
+        }
+
+        Assert.Equal(new Version(1, 1, 0, 0), typeof(TypeLibrary).Assembly.GetName().Version);
+        Assert.Equal(new Version(1, 1, 0, 0), typeof(ActivationProfile).Assembly.GetName().Version);
     }
 }

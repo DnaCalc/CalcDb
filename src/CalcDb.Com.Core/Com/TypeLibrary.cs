@@ -113,10 +113,31 @@ public static unsafe partial class TypeLibrary
     /// </summary>
     public static LibraryDecl OwnDeclaration(LibraryDecl compat)
     {
-        (string ownName, Guid ownLibId, string ownHelp, Dictionary<string, Guid> coclassMap) = compat.Name switch
+        (string ownName, Guid ownLibId, string ownHelp, Dictionary<string, Guid> coclassMap, IReadOnlyList<(string Type, string HelpString)> ownTypeHelp) = compat.Name switch
         {
-            "DAO" => ("CalcDbDAO", OwnDaoLibId, "CalcDb DAO 12.0 Object Library", OwnDaoCoclassClsids),
-            "ADODB" => ("CalcDbADODB", OwnAdodbLibId, "CalcDb ActiveX Data Objects 6.1 Library", OwnAdodbCoclassClsids),
+            "DAO" => (
+                "CalcDbDAO",
+                OwnDaoLibId,
+                "CalcDb 1.1 DAO Object Library",
+                OwnDaoCoclassClsids,
+                new (string Type, string HelpString)[]
+                {
+                    ("DBEngine", "CalcDb 1.1 DAO Database Engine"),
+                    ("PrivDBEngine", "CalcDb 1.1 DAO Private Database Engine"),
+                }),
+            "ADODB" => (
+                "CalcDbADODB",
+                OwnAdodbLibId,
+                "CalcDb 1.1 ActiveX Data Objects Library",
+                OwnAdodbCoclassClsids,
+                new (string Type, string HelpString)[]
+                {
+                    ("Connection", "CalcDb 1.1 ADO Connection"),
+                    ("Recordset", "CalcDb 1.1 ADO Recordset"),
+                    ("Command", "CalcDb 1.1 ADO Command"),
+                    ("Stream", "CalcDb 1.1 ADO Stream"),
+                    ("Record", "CalcDb 1.1 ADO Record"),
+                }),
             _ => throw new ArgumentException($"Library '{compat.Name}' does not have an own standalone identity.", nameof(compat)),
         };
         var ownCoclasses = new CoclassDecl[compat.Coclasses.Count];
@@ -133,7 +154,7 @@ public static unsafe partial class TypeLibrary
         {
             Name = ownName,
             Guid = ownLibId,
-            Image = compat.Image with { HelpString = ownHelp },
+            Image = compat.Image with { HelpString = ownHelp, TypeHelp = ownTypeHelp },
             Coclasses = ownCoclasses,
         };
     }
