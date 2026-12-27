@@ -128,6 +128,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
     private long _firstPendingExternalOsTickMs;
     private DateTime _firstPendingExternalOsWriteUtc;
     private long _testExternalWriteAdvanceMs;
+    private volatile string? _recoveryQuarantineReason;
 
     public ComDatabaseSession(
         SessionFile file,
@@ -478,7 +479,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
         conflict = ExternalTableLockConflict.None;
         holderUser = "admin";
         holderMachine = Environment.MachineName;
-        if (Exclusive || tableDefPage == 0)
+        if (Exclusive || ReadOnly || tableDefPage == 0)
         {
             return true;
         }
@@ -494,7 +495,8 @@ public sealed class ComDatabaseSession : IPublicationTarget
         {
             if (_lockFile is null || _nativeLocks is null)
             {
-                return true;
+                conflict = ExternalTableLockConflict.InUse;
+                return false;
             }
             if (_tableDenyWriteLocks.TryGetValue(tableDefPage, out var existing))
             {
@@ -528,7 +530,8 @@ public sealed class ComDatabaseSession : IPublicationTarget
                     if (_lockFile is null || _nativeLocks is null)
                     {
                         adapter.Release(res.Grant);
-                        return true;
+                        conflict = ExternalTableLockConflict.InUse;
+                        return false;
                     }
                     if (_tableDenyWriteLocks.TryGetValue(tableDefPage, out var raced))
                     {
@@ -661,7 +664,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
         acquiredLock = false;
         holderUser = "admin";
         holderMachine = Environment.MachineName;
-        if (Exclusive || tableDefPage == 0)
+        if (Exclusive || ReadOnly || tableDefPage == 0)
         {
             return true;
         }
@@ -672,7 +675,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
         {
             if (_lockFile is null || _nativeLocks is null)
             {
-                return true;
+                return false;
             }
             if (_tableExclusiveLocks.TryGetValue(tableDefPage, out var existing))
             {
@@ -697,7 +700,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
                     if (_lockFile is null || _nativeLocks is null)
                     {
                         adapter.Release(res.Grant);
-                        return true;
+                        return false;
                     }
                     if (_tableExclusiveLocks.TryGetValue(tableDefPage, out var raced))
                     {
@@ -810,7 +813,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
         conflict = ExternalPageLockConflict.None;
         holderUser = "admin";
         holderMachine = Environment.MachineName;
-        if (Exclusive)
+        if (Exclusive || ReadOnly)
         {
             return true;
         }
@@ -821,7 +824,10 @@ public sealed class ComDatabaseSession : IPublicationTarget
         {
             if (_lockFile is null || _nativeLocks is null)
             {
-                return true;
+                // BUG-PEER-LOCK-ADMISSION (W-11/W-12/W-L5/W-L6): a writable shared session without a companion
+                // lock file / native range adapter must NEVER silently report external page-lock acquisition success.
+                conflict = ExternalPageLockConflict.PageLocked;
+                return false;
             }
             if (_pageEditLocks.TryGetValue(pageNumber, out var existing))
             {
@@ -846,7 +852,8 @@ public sealed class ComDatabaseSession : IPublicationTarget
                     if (_lockFile is null || _nativeLocks is null)
                     {
                         adapter.Release(res.Grant);
-                        return true;
+                        conflict = ExternalPageLockConflict.PageLocked;
+                        return false;
                     }
                     if (_pageEditLocks.TryGetValue(pageNumber, out var raced))
                     {
@@ -943,7 +950,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
         conflict = ExternalPageLockConflict.None;
         holderUser = "Admin";
         holderMachine = Environment.MachineName;
-        if (Exclusive)
+        if (Exclusive || ReadOnly)
         {
             return true;
         }
@@ -959,7 +966,8 @@ public sealed class ComDatabaseSession : IPublicationTarget
         {
             if (_lockFile is null || _nativeLocks is null)
             {
-                return true;
+                conflict = ExternalPageLockConflict.PageLocked;
+                return false;
             }
             if (_rowEditLocks.TryGetValue((pageNumber, rowSlot), out var existingRow))
             {
@@ -1031,7 +1039,8 @@ public sealed class ComDatabaseSession : IPublicationTarget
                         {
                             adapter.Release(newSharedPageGrant);
                         }
-                        return true;
+                        conflict = ExternalPageLockConflict.PageLocked;
+                        return false;
                     }
                     if (!reservedSharedPageRef)
                     {
@@ -1349,12 +1358,37 @@ public sealed class ComDatabaseSession : IPublicationTarget
     /// </summary>
     public void AdmitWriter(LockFile? writerSlot)
     {
-        ReadOnly = false;
         LockFile? prior = null;
-        if (!ReferenceEquals(_writerLockFile, writerSlot))
+        bool promotedPrimaryLockFile = false;
+        lock (_nativeLockGate)
         {
-            prior = _writerLockFile;
-            _writerLockFile = writerSlot;
+            if (_file is null)
+            {
+                writerSlot?.Dispose();
+                throw new ObjectDisposedException(nameof(ComDatabaseSession));
+            }
+            if (!Exclusive && _lockFile is null)
+            {
+                if (writerSlot is null)
+                {
+                    throw new InvalidOperationException("A non-exclusive writable session requires a companion lock file (.laccdb/.ldb).");
+                }
+                var adapter = new WindowsNativeRangeAdapter();
+                adapter.RegisterLockFile(writerSlot, "session", disposeWithAdapter: false);
+                _lockFile = writerSlot;
+                _nativeLocks = adapter;
+                promotedPrimaryLockFile = true;
+            }
+            else if (!ReferenceEquals(_writerLockFile, writerSlot))
+            {
+                prior = _writerLockFile;
+                _writerLockFile = writerSlot;
+            }
+            ReadOnly = false;
+        }
+        if (promotedPrimaryLockFile)
+        {
+            ConfigureDatabaseLockMode(preferRowLevel: false);
         }
         _fileCoordinator?.UpdateSessionReadOnly(this, readOnly: false);
         prior?.Dispose();
@@ -1467,6 +1501,22 @@ public sealed class ComDatabaseSession : IPublicationTarget
     public ExpressionContext CreateExpressionContext(ExpressionUse use) =>
         new(SessionLocale.Lcid, TextCompareMode.Database, Collation, use, WindowsTextCollation.For(SessionLocale.Lcid));
 
+    /// <summary>True when an unresolved recovery failure (e.g. failed ACCDB <c>NewPassword</c> rollback) has quarantined this session against further ordinary mutations (<c>BUG-REKEY-RESTORE</c> / <c>R-ENC-1 ENC-FAIL</c>).</summary>
+    public bool IsRecoveryQuarantined => _recoveryQuarantineReason is not null;
+
+    /// <summary>Diagnostic reason this session is quarantined after an unresolved recovery failure, or null.</summary>
+    public string? RecoveryQuarantineReason => _recoveryQuarantineReason;
+
+    /// <summary>Quarantine this session and its <see cref="PageCache"/> against further ordinary mutation after an unresolved recovery failure.</summary>
+    public void QuarantineUnresolvedRecovery(string reason)
+    {
+        string normalized = string.IsNullOrWhiteSpace(reason)
+            ? "the session is quarantined after an unresolved recovery failure"
+            : reason;
+        Interlocked.CompareExchange(ref _recoveryQuarantineReason, normalized, null);
+        Cache.CloseOrdinaryAdmission();
+    }
+
     /// <summary>
     /// The session's writable file for a publication of this session's cache (W-05/same-width-mutation;
     /// <see cref="SessionFile.TakeWriterLease"/>): a read-only session never writes; otherwise the writer lease is taken
@@ -1474,6 +1524,11 @@ public sealed class ComDatabaseSession : IPublicationTarget
     /// </summary>
     public IPositionedFile? Writable(IReadOnlyCollection<ulong> pages, out string? failure)
     {
+        if (_recoveryQuarantineReason is { } quarantineReason)
+        {
+            failure = quarantineReason;
+            return null;
+        }
         if (_file is not { } file)
         {
             failure = $"the {_ownerLabel} is closed";
@@ -1482,6 +1537,11 @@ public sealed class ComDatabaseSession : IPublicationTarget
         if (ReadOnly)
         {
             failure = $"the {_ownerLabel} was opened read-only";
+            return null;
+        }
+        if (!Exclusive && !HasExternalLockFile)
+        {
+            failure = $"the shared writable {_ownerLabel} has no companion lock file (.laccdb/.ldb)";
             return null;
         }
         failure = file.TakeWriterLease(Cache, pages, _encryptedFile?.ActiveCipher);
@@ -3329,7 +3389,12 @@ public sealed class ComDatabaseSession : IPublicationTarget
         {
             if (_lockFile is null || _nativeLocks is null)
             {
-                return true;
+                if (ReadOnly)
+                {
+                    return true;
+                }
+                conflict = ExternalTableLockConflict.InUse;
+                return false;
             }
             alreadyHoldsExclusive = _tableExclusiveLocks.ContainsKey(tableDefPage);
             alreadyHoldsDenyWrite = _tableDenyWriteLocks.ContainsKey(tableDefPage);
@@ -3468,7 +3533,12 @@ public sealed class ComDatabaseSession : IPublicationTarget
                 {
                     adapter.Release(readGrant);
                 }
-                return true;
+                if (ReadOnly)
+                {
+                    return true;
+                }
+                conflict = ExternalTableLockConflict.InUse;
+                return false;
             }
             if (_tableOpenLocks.TryGetValue(tableDefPage, out var raced))
             {
@@ -3572,7 +3642,12 @@ public sealed class ComDatabaseSession : IPublicationTarget
         {
             if (_lockFile is null || _nativeLocks is null)
             {
-                return true;
+                if (ReadOnly)
+                {
+                    return true;
+                }
+                conflict = ExternalTableLockConflict.InUse;
+                return false;
             }
             bool hasOwnOpen = _tableOpenLocks.TryGetValue(tableDefPage, out var open);
             checkRead = !_tableExclusiveLocks.ContainsKey(tableDefPage) && !(hasOwnOpen && open.ReadGrant is not null);
@@ -3685,7 +3760,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
         {
             if (_lockFile is null || _nativeLocks is null)
             {
-                return true;
+                return ReadOnly;
             }
             if (_tableExclusiveLocks.ContainsKey(tableDefPage) || _tableOpenLocks.ContainsKey(tableDefPage))
             {

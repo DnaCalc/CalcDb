@@ -9,15 +9,62 @@ using CalcDb.Storage;
 
 namespace CalcDb.Catalog;
 
-/// <summary>Result of <see cref="DatabasePasswordService.ChangePassword"/> (<c>Database.NewPassword</c>, <c>R-ENC-1 ENC-PASSWORD</c>).</summary>
+/// <summary>Phase of rollback restoration where a secondary I/O fault occurred (<c>W-L1</c> / <c>R-ENC-1 ENC-FAIL</c> / <c>II-08</c>).</summary>
+public enum PasswordRestorePhase
+{
+    None = 0,
+    PartialPageWrite = 1,
+    ReadBack = 2,
+    WriteBack = 3,
+    Flush = 4,
+}
+
+/// <summary>Per-page accounting for an attempted ACCDB <c>NewPassword</c> rollback restoration (<c>W-L1</c> / <c>R-ENC-1 ENC-FAIL</c>).</summary>
+public sealed record PasswordPageRestoreEntry(
+    ulong PageNumber,
+    bool Restored,
+    PasswordRestorePhase FailurePhase = PasswordRestorePhase.None,
+    TransferStatus? TransferStatus = null,
+    ulong? ProvenPrefixBytes = null,
+    int? NativeError = null,
+    string? Detail = null);
+
+/// <summary>
+/// Structured restoration receipt retained whenever an ACCDB <c>NewPassword</c> forward rewrite aborts and attempts
+/// to restore rewritten pages back to the prior cipher (<c>W-L1</c> / <c>R-ENC-1 ENC-FAIL</c> / <c>II-08</c>).
+/// </summary>
+public sealed record PasswordRestoreReceipt(
+    string TriggerFailure,
+    ulong LastForwardWrittenPage,
+    ulong? PartialForwardPage,
+    IReadOnlyList<PasswordPageRestoreEntry> Pages,
+    bool FlushAttempted,
+    bool FlushSucceeded,
+    int? FlushNativeError,
+    string? FlushOperation,
+    bool Unresolved,
+    string? UnresolvedDetail)
+{
+    public bool Clean => !Unresolved;
+}
+
+/// <summary>Result of <see cref="DatabasePasswordService.ChangePassword"/> (<c>Database.NewPassword</c>, <c>R-ENC-1 ENC-PASSWORD</c>, <c>ENC-FAIL</c>).</summary>
 public sealed record NewPasswordOutcome(
     int? ErrorNumber,
     string? ErrorDescription,
     string? NotModelledTag = null,
     string? NotModelledDetail = null,
-    AcceptOutcome Accepted = default)
+    AcceptOutcome Accepted = default,
+    PasswordRestoreReceipt? RestorationReceipt = null,
+    bool RecoveryUnresolved = false)
 {
-    public bool Succeeded => ErrorNumber is null && NotModelledTag is null && Accepted.Accepted && Accepted.Error is null && Accepted.Open == MutationOpen.None;
+    public bool Succeeded =>
+        ErrorNumber is null
+        && NotModelledTag is null
+        && !RecoveryUnresolved
+        && Accepted.Accepted
+        && Accepted.Error is null
+        && Accepted.Open == MutationOpen.None;
 }
 
 /// <summary>
@@ -64,6 +111,17 @@ public static class DatabasePasswordService
         if (!DatabaseProtection.IsValidNewPassword(newPassword))
         {
             return new NewPasswordOutcome(3031, "Not a valid password.");
+        }
+        if (cache.IsOrdinaryAdmissionClosed)
+        {
+            return new NewPasswordOutcome(
+                null,
+                null,
+                Accepted: new AcceptOutcome(
+                    false,
+                    null,
+                    MutationOpen.Publication,
+                    "ordinary admission is closed; the session is quarantined after an unresolved recovery failure"));
         }
 
         byte[] currentPage0;
@@ -404,8 +462,19 @@ public static class DatabasePasswordService
                 {
                     if (pin is null)
                     {
-                        RestoreDiskPages(encryptedFile.InnerFile, pageSize, lastWrittenPage, newCipher, oldCipher);
-                        return new NewPasswordOutcome(3043, $"Disk or network error. (could not read page {pg} during ACCDB NewPassword)");
+                        string trigger = $"could not read page {pg} during ACCDB NewPassword";
+                        PasswordRestoreReceipt restore = RestoreDiskPages(
+                            trigger,
+                            encryptedFile.InnerFile,
+                            pageSize,
+                            lastWrittenPage,
+                            partialPage: null,
+                            partialPlain: default,
+                            newCipher,
+                            oldCipher);
+                        return restore.Unresolved
+                            ? UnresolvedRecoveryOutcome(cache, restore)
+                            : new NewPasswordOutcome(3043, $"Disk or network error. ({trigger})", RestorationReceipt: restore);
                     }
                     pin.Bytes[..pageSize].CopyTo(plainBuf);
                 }
@@ -420,14 +489,22 @@ public static class DatabasePasswordService
                 }
 
                 TransferReceipt receipt = encryptedFile.InnerFile.WriteAt(pg * (ulong)pageSize, encodedBuf.AsMemory(0, pageSize));
-                if (receipt.Status != TransferStatus.Complete)
+                if (receipt.Status != TransferStatus.Complete || receipt.ProvenPrefixBytes != (ulong)pageSize)
                 {
-                    if (receipt.ProvenPrefixBytes > 0 || receipt.PossibleEffect is not null)
-                    {
-                        RestoreSinglePlainPage(encryptedFile.InnerFile, pg, pageSize, plainBuf.AsSpan(0, pageSize), oldCipher);
-                    }
-                    RestoreDiskPages(encryptedFile.InnerFile, pageSize, lastWrittenPage, newCipher, oldCipher);
-                    return new NewPasswordOutcome(3043, $"Disk or network error. (writing re-keyed page {pg} failed: {receipt.Status})");
+                    string trigger = $"writing re-keyed page {pg} failed: {receipt.Status} (proven={receipt.ProvenPrefixBytes}/{pageSize}, err={receipt.NativeError})";
+                    ulong? partialPage = (receipt.ProvenPrefixBytes > 0 || receipt.PossibleEffect is not null) ? pg : null;
+                    PasswordRestoreReceipt restore = RestoreDiskPages(
+                        trigger,
+                        encryptedFile.InnerFile,
+                        pageSize,
+                        lastWrittenPage,
+                        partialPage,
+                        partialPage.HasValue ? plainBuf.AsSpan(0, pageSize) : default,
+                        newCipher,
+                        oldCipher);
+                    return restore.Unresolved
+                        ? UnresolvedRecoveryOutcome(cache, restore)
+                        : new NewPasswordOutcome(3043, $"Disk or network error. ({trigger})", RestorationReceipt: restore);
                 }
                 lastWrittenPage = pg;
             }
@@ -435,8 +512,19 @@ public static class DatabasePasswordService
             FileOperationResult flushPages = encryptedFile.InnerFile.Flush();
             if (!flushPages.Succeeded)
             {
-                RestoreDiskPages(encryptedFile.InnerFile, pageSize, lastWrittenPage, newCipher, oldCipher);
-                return new NewPasswordOutcome(3043, $"Disk or network error. (flushing re-keyed pages failed: {flushPages.Operation} err={flushPages.NativeError})");
+                string trigger = $"flushing re-keyed pages failed: {flushPages.Operation} err={flushPages.NativeError}";
+                PasswordRestoreReceipt restore = RestoreDiskPages(
+                    trigger,
+                    encryptedFile.InnerFile,
+                    pageSize,
+                    lastWrittenPage,
+                    partialPage: null,
+                    partialPlain: default,
+                    newCipher,
+                    oldCipher);
+                return restore.Unresolved
+                    ? UnresolvedRecoveryOutcome(cache, restore)
+                    : new NewPasswordOutcome(3043, $"Disk or network error. ({trigger})", RestorationReceipt: restore);
             }
 
             encryptedFile.SwapCipher(newCipher);
@@ -480,6 +568,7 @@ public static class DatabasePasswordService
                     && !ReferenceEquals(currentReceipt, priorReceipt)
                     && currentReceipt.LogicalScopeOutcome == ResolutionLogicalOutcome.Committed;
                 bool canSafelyRevertToOldCipher = false;
+                TransferReceipt? page0VerifyRead = null;
                 if (!workspace.UnresolvedAttempts.ContainsKey(cache)
                     && !thisAttemptCommitted)
                 {
@@ -487,6 +576,7 @@ public static class DatabasePasswordService
                     try
                     {
                         TransferReceipt read0 = encryptedFile.InnerFile.ReadAt(0, diskPage0.AsMemory(0, pageSize));
+                        page0VerifyRead = read0;
                         canSafelyRevertToOldCipher = read0.Status == TransferStatus.Complete
                             && read0.ProvenPrefixBytes == (ulong)pageSize
                             && diskPage0.AsSpan(0, pageSize).SequenceEqual(currentPage0);
@@ -503,7 +593,49 @@ public static class DatabasePasswordService
                         workspace.DiscardUnpublishedDepth0Participant(cache);
                     }
                     encryptedFile.SwapCipher(oldCipher);
-                    RestoreDiskPages(encryptedFile.InnerFile, pageSize, lastWrittenPage, newCipher, oldCipher);
+                    string trigger = $"page-0 schema change failed ({accepted.Open}: {accepted.Detail ?? accepted.Error?.Describe()})";
+                    PasswordRestoreReceipt restore = RestoreDiskPages(
+                        trigger,
+                        encryptedFile.InnerFile,
+                        pageSize,
+                        lastWrittenPage,
+                        partialPage: null,
+                        partialPlain: default,
+                        newCipher,
+                        oldCipher);
+                    if (restore.Unresolved)
+                    {
+                        return UnresolvedRecoveryOutcome(cache, restore);
+                    }
+                    return new NewPasswordOutcome(null, null, Accepted: accepted, RestorationReceipt: restore);
+                }
+                if (page0VerifyRead is { } verifyRead)
+                {
+                    string trigger = $"page-0 schema change failed ({accepted.Open}: {accepted.Detail ?? accepted.Error?.Describe()})";
+                    bool readFailed = verifyRead.Status != TransferStatus.Complete || verifyRead.ProvenPrefixBytes != (ulong)pageSize;
+                    string p0Detail = readFailed
+                        ? $"reading page 0 to verify rollback safety failed ({verifyRead.Status}, proven={verifyRead.ProvenPrefixBytes}/{pageSize}, err={verifyRead.NativeError})"
+                        : "disk page 0 diverged from pre-operation bytes without a committed resolution receipt; cannot safely revert pages 1..N";
+                    var p0Entry = new PasswordPageRestoreEntry(
+                        0,
+                        Restored: false,
+                        FailurePhase: PasswordRestorePhase.ReadBack,
+                        TransferStatus: verifyRead.Status,
+                        ProvenPrefixBytes: verifyRead.ProvenPrefixBytes,
+                        NativeError: verifyRead.NativeError,
+                        Detail: p0Detail);
+                    var uncertainReceipt = new PasswordRestoreReceipt(
+                        TriggerFailure: trigger,
+                        LastForwardWrittenPage: lastWrittenPage,
+                        PartialForwardPage: null,
+                        Pages: [p0Entry],
+                        FlushAttempted: false,
+                        FlushSucceeded: false,
+                        FlushNativeError: null,
+                        FlushOperation: null,
+                        Unresolved: true,
+                        UnresolvedDetail: $"ACCDB NewPassword rollback is unresolved after {trigger}: {p0Detail}");
+                    return UnresolvedRecoveryOutcome(cache, uncertainReceipt);
                 }
                 return new NewPasswordOutcome(null, null, Accepted: accepted);
             }
@@ -516,7 +648,24 @@ public static class DatabasePasswordService
         }
     }
 
-    private static void RestoreSinglePlainPage(
+    private static NewPasswordOutcome UnresolvedRecoveryOutcome(PageCache cache, PasswordRestoreReceipt receipt)
+    {
+        // BUG-REKEY-RESTORE (W-L1 / R-ENC-1 ENC-FAIL / II-08): quarantine the cache against further ordinary
+        // mutation whenever rollback restoration hits a secondary read/write/flush fault.
+        cache.CloseOrdinaryAdmission();
+        return new NewPasswordOutcome(
+            ErrorNumber: null,
+            ErrorDescription: null,
+            Accepted: new AcceptOutcome(
+                Accepted: false,
+                Error: null,
+                Open: MutationOpen.Publication,
+                Detail: receipt.UnresolvedDetail ?? $"ACCDB NewPassword rollback restoration is unresolved after {receipt.TriggerFailure}"),
+            RestorationReceipt: receipt,
+            RecoveryUnresolved: true);
+    }
+
+    private static PasswordPageRestoreEntry RestoreSinglePlainPage(
         IPositionedFile innerFile,
         ulong pageNumber,
         int pageSize,
@@ -535,7 +684,19 @@ public static class DatabasePasswordService
             {
                 plain.CopyTo(dst);
             }
-            _ = innerFile.WriteAt(pageNumber * (ulong)pageSize, buf.AsMemory(0, pageSize));
+            TransferReceipt write = innerFile.WriteAt(pageNumber * (ulong)pageSize, buf.AsMemory(0, pageSize));
+            if (write.Status == TransferStatus.Complete && write.ProvenPrefixBytes == (ulong)pageSize)
+            {
+                return new PasswordPageRestoreEntry(pageNumber, Restored: true);
+            }
+            return new PasswordPageRestoreEntry(
+                pageNumber,
+                Restored: false,
+                FailurePhase: PasswordRestorePhase.PartialPageWrite,
+                TransferStatus: write.Status,
+                ProvenPrefixBytes: write.ProvenPrefixBytes,
+                NativeError: write.NativeError,
+                Detail: $"restoring partially written page {pageNumber} failed ({write.Status}, proven={write.ProvenPrefixBytes}/{pageSize}, err={write.NativeError})");
         }
         finally
         {
@@ -543,57 +704,138 @@ public static class DatabasePasswordService
         }
     }
 
-    private static void RestoreDiskPages(
+    private static PasswordRestoreReceipt RestoreDiskPages(
+        string triggerFailure,
         IPositionedFile innerFile,
         int pageSize,
         ulong lastWrittenPage,
+        ulong? partialPage,
+        ReadOnlySpan<byte> partialPlain,
         IFormatPageCipher writtenCipher,
         IFormatPageCipher restoreCipher)
     {
-        if (lastWrittenPage == 0)
-        {
-            return;
-        }
-        byte[] diskBuf = ArrayPool<byte>.Shared.Rent(pageSize);
-        byte[] plainBuf = ArrayPool<byte>.Shared.Rent(pageSize);
-        try
-        {
-            for (ulong rp = 1; rp <= lastWrittenPage; rp++)
-            {
-                ulong offset = rp * (ulong)pageSize;
-                TransferReceipt read = innerFile.ReadAt(offset, diskBuf.AsMemory(0, pageSize));
-                if (read.Status != TransferStatus.Complete)
-                {
-                    continue;
-                }
-                ReadOnlySpan<byte> plain;
-                if (writtenCipher.Transforms(rp))
-                {
-                    writtenCipher.Decode(rp, diskBuf.AsSpan(0, pageSize), plainBuf.AsSpan(0, pageSize));
-                    plain = plainBuf.AsSpan(0, pageSize);
-                }
-                else
-                {
-                    plain = diskBuf.AsSpan(0, pageSize);
-                }
+        var entries = new List<PasswordPageRestoreEntry>();
+        var failureNotes = new List<string>();
 
-                if (restoreCipher.Transforms(rp))
-                {
-                    restoreCipher.Encode(rp, plain, diskBuf.AsSpan(0, pageSize));
-                }
-                else if (writtenCipher.Transforms(rp))
-                {
-                    plain.CopyTo(diskBuf.AsSpan(0, pageSize));
-                }
-                _ = innerFile.WriteAt(offset, diskBuf.AsMemory(0, pageSize));
-            }
-            _ = innerFile.Flush();
-        }
-        finally
+        if (partialPage is { } partialPg)
         {
-            ArrayPool<byte>.Shared.Return(diskBuf, clearArray: true);
-            ArrayPool<byte>.Shared.Return(plainBuf, clearArray: true);
+            PasswordPageRestoreEntry partialEntry = RestoreSinglePlainPage(innerFile, partialPg, pageSize, partialPlain, restoreCipher);
+            entries.Add(partialEntry);
+            if (!partialEntry.Restored && partialEntry.Detail is not null)
+            {
+                failureNotes.Add(partialEntry.Detail);
+            }
         }
+
+        if (lastWrittenPage > 0)
+        {
+            byte[] diskBuf = ArrayPool<byte>.Shared.Rent(pageSize);
+            byte[] plainBuf = ArrayPool<byte>.Shared.Rent(pageSize);
+            try
+            {
+                for (ulong rp = 1; rp <= lastWrittenPage; rp++)
+                {
+                    ulong offset = rp * (ulong)pageSize;
+                    TransferReceipt read = innerFile.ReadAt(offset, diskBuf.AsMemory(0, pageSize));
+                    if (read.Status != TransferStatus.Complete || read.ProvenPrefixBytes != (ulong)pageSize)
+                    {
+                        string detail = $"reading page {rp} during rollback failed ({read.Status}, proven={read.ProvenPrefixBytes}/{pageSize}, err={read.NativeError})";
+                        entries.Add(new PasswordPageRestoreEntry(
+                            rp,
+                            Restored: false,
+                            FailurePhase: PasswordRestorePhase.ReadBack,
+                            TransferStatus: read.Status,
+                            ProvenPrefixBytes: read.ProvenPrefixBytes,
+                            NativeError: read.NativeError,
+                            Detail: detail));
+                        failureNotes.Add(detail);
+                        continue;
+                    }
+
+                    // Never alias decoded and stored spans (AccdbAgilePageCipher forbids in-place transforms;
+                    // Gate 4 Finding 1: rolling back encrypted -> unencrypted has !writtenCipher.Transforms && restoreCipher.Transforms).
+                    ReadOnlyMemory<byte> toWrite;
+                    if (writtenCipher.Transforms(rp))
+                    {
+                        writtenCipher.Decode(rp, diskBuf.AsSpan(0, pageSize), plainBuf.AsSpan(0, pageSize));
+                        if (restoreCipher.Transforms(rp))
+                        {
+                            restoreCipher.Encode(rp, plainBuf.AsSpan(0, pageSize), diskBuf.AsSpan(0, pageSize));
+                            toWrite = diskBuf.AsMemory(0, pageSize);
+                        }
+                        else
+                        {
+                            toWrite = plainBuf.AsMemory(0, pageSize);
+                        }
+                    }
+                    else if (restoreCipher.Transforms(rp))
+                    {
+                        restoreCipher.Encode(rp, diskBuf.AsSpan(0, pageSize), plainBuf.AsSpan(0, pageSize));
+                        toWrite = plainBuf.AsMemory(0, pageSize);
+                    }
+                    else
+                    {
+                        toWrite = diskBuf.AsMemory(0, pageSize);
+                    }
+
+                    TransferReceipt write = innerFile.WriteAt(offset, toWrite);
+                    if (write.Status != TransferStatus.Complete || write.ProvenPrefixBytes != (ulong)pageSize)
+                    {
+                        string detail = $"writing restored page {rp} failed ({write.Status}, proven={write.ProvenPrefixBytes}/{pageSize}, err={write.NativeError})";
+                        entries.Add(new PasswordPageRestoreEntry(
+                            rp,
+                            Restored: false,
+                            FailurePhase: PasswordRestorePhase.WriteBack,
+                            TransferStatus: write.Status,
+                            ProvenPrefixBytes: write.ProvenPrefixBytes,
+                            NativeError: write.NativeError,
+                            Detail: detail));
+                        failureNotes.Add(detail);
+                        continue;
+                    }
+
+                    entries.Add(new PasswordPageRestoreEntry(rp, Restored: true));
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(diskBuf, clearArray: true);
+                ArrayPool<byte>.Shared.Return(plainBuf, clearArray: true);
+            }
+        }
+
+        bool flushAttempted = entries.Count > 0;
+        bool flushSucceeded = true;
+        int? flushNativeError = null;
+        string? flushOperation = null;
+        if (flushAttempted)
+        {
+            FileOperationResult flush = innerFile.Flush();
+            flushSucceeded = flush.Succeeded;
+            flushNativeError = flush.NativeError;
+            flushOperation = flush.Operation;
+            if (!flushSucceeded)
+            {
+                failureNotes.Add($"flushing restored pages failed ({flush.Operation}, err={flush.NativeError})");
+            }
+        }
+
+        bool unresolved = failureNotes.Count > 0;
+        string? unresolvedDetail = unresolved
+            ? $"ACCDB NewPassword rollback restoration is unresolved after {triggerFailure}: {string.Join("; ", failureNotes)}"
+            : null;
+
+        return new PasswordRestoreReceipt(
+            TriggerFailure: triggerFailure,
+            LastForwardWrittenPage: lastWrittenPage,
+            PartialForwardPage: partialPage,
+            Pages: entries,
+            FlushAttempted: flushAttempted,
+            FlushSucceeded: flushSucceeded,
+            FlushNativeError: flushNativeError,
+            FlushOperation: flushOperation,
+            Unresolved: unresolved,
+            UnresolvedDetail: unresolvedDetail);
     }
 
     private sealed class PageRangeCollection(ulong count) : IReadOnlyCollection<ulong>
