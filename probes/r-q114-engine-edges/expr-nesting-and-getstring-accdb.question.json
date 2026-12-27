@@ -1,0 +1,149 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q114-engine-edges/expr-nesting-and-getstring-accdb",
+  "bookRefs": [
+    "II-10",
+    "II-12",
+    "R-EXPR-1",
+    "R-ADO-1"
+  ],
+  "description": "P1.4 Expression nesting/arity boundaries + ADODB.Recordset.GetString: Tests ACE 16 SQL IIf nesting depths (7, 13, 14, 15, 16, 20), Switch arity/odd-args/no-match/eager-vs-lazy (1/0), Choose index boundaries/arity/eager-vs-lazy (1/0), and ADODB.Recordset.GetString(2, -1, '', '', '') plus partial NumRows, NULL formatting, and empty recordset.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    { "op": "observeModules", "label": "before-create" },
+    { "op": "create", "progId": "DAO.DBEngine.120", "bind": "eng" },
+    { "op": "observeModules", "label": "after-create" },
+
+    { "op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{ "type": "outputPath", "fileName": "expr-getstr.accdb" }, { "type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0" }, { "type": "i4", "value": 128 }], "bind": "db" },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "CREATE TABLE T (ID LONG CONSTRAINT PK_T PRIMARY KEY, A LONG, B TEXT(20))" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO T VALUES (1, 10, 'alpha')" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO T VALUES (2, 20, NULL)" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO T VALUES (3, 30, 'gamma')" }, { "type": "i4", "value": 128 }] },
+
+    { "op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT IIf(ID=99,1,IIf(ID=98,2,IIf(ID=97,3,IIf(ID=96,4,IIf(ID=95,5,IIf(ID=94,6,IIf(ID=1,7,0))))))) FROM T WHERE ID=1" }, { "type": "i4", "value": 4 }], "bind": "ri7" },
+    { "op": "invoke", "target": "ri7", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "f" },
+    { "op": "invoke", "target": "f", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "i4", "value": 0 }], "bind": "f0" },
+    { "op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": [] },
+    { "op": "release", "target": "f0" }, { "op": "release", "target": "f" }, { "op": "invoke", "target": "ri7", "member": "Close", "kind": "method", "args": [] }, { "op": "release", "target": "ri7" },
+
+    { "op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT IIf(ID=99,1,IIf(ID=98,2,IIf(ID=97,3,IIf(ID=96,4,IIf(ID=95,5,IIf(ID=94,6,IIf(ID=93,7,IIf(ID=92,8,IIf(ID=91,9,IIf(ID=90,10,IIf(ID=89,11,IIf(ID=88,12,IIf(ID=1,13,0))))))))))))) FROM T WHERE ID=1" }, { "type": "i4", "value": 4 }], "bind": "ri13" },
+    { "op": "invoke", "target": "ri13", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "f" },
+    { "op": "invoke", "target": "f", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "i4", "value": 0 }], "bind": "f0" },
+    { "op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": [] },
+    { "op": "release", "target": "f0" }, { "op": "release", "target": "f" }, { "op": "invoke", "target": "ri13", "member": "Close", "kind": "method", "args": [] }, { "op": "release", "target": "ri13" },
+
+    { "op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT IIf(ID=99,1,IIf(ID=98,2,IIf(ID=97,3,IIf(ID=96,4,IIf(ID=95,5,IIf(ID=94,6,IIf(ID=93,7,IIf(ID=92,8,IIf(ID=91,9,IIf(ID=90,10,IIf(ID=89,11,IIf(ID=88,12,IIf(ID=87,13,IIf(ID=1,14,0)))))))))))))) FROM T WHERE ID=1" }, { "type": "i4", "value": 4 }], "bind": "ri14" },
+    { "op": "invoke", "target": "ri14", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "f" },
+    { "op": "invoke", "target": "f", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "i4", "value": 0 }], "bind": "f0" },
+    { "op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": [] },
+    { "op": "release", "target": "f0" }, { "op": "release", "target": "f" }, { "op": "invoke", "target": "ri14", "member": "Close", "kind": "method", "args": [] }, { "op": "release", "target": "ri14" },
+
+    { "op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT IIf(ID=99,1,IIf(ID=98,2,IIf(ID=97,3,IIf(ID=96,4,IIf(ID=95,5,IIf(ID=94,6,IIf(ID=93,7,IIf(ID=92,8,IIf(ID=91,9,IIf(ID=90,10,IIf(ID=89,11,IIf(ID=88,12,IIf(ID=87,13,IIf(ID=86,14,IIf(ID=1,15,0))))))))))))))) FROM T WHERE ID=1" }, { "type": "i4", "value": 4 }], "bind": "ri15" },
+    { "op": "invoke", "target": "ri15", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "f" },
+    { "op": "invoke", "target": "f", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "i4", "value": 0 }], "bind": "f0" },
+    { "op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": [] },
+    { "op": "release", "target": "f0" }, { "op": "release", "target": "f" }, { "op": "invoke", "target": "ri15", "member": "Close", "kind": "method", "args": [] }, { "op": "release", "target": "ri15" },
+
+    { "op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT IIf(ID=99,1,IIf(ID=98,2,IIf(ID=97,3,IIf(ID=96,4,IIf(ID=95,5,IIf(ID=94,6,IIf(ID=93,7,IIf(ID=92,8,IIf(ID=91,9,IIf(ID=90,10,IIf(ID=89,11,IIf(ID=88,12,IIf(ID=87,13,IIf(ID=86,14,IIf(ID=85,15,IIf(ID=1,16,0)))))))))))))))) FROM T WHERE ID=1" }, { "type": "i4", "value": 4 }], "bind": "ri16" },
+    { "op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e_i16" },
+    { "op": "forEachItem", "target": "e_i16", "bind": "e", "maxItems": 4, "body": [{ "op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "e_i16" },
+    { "op": "invoke", "target": "ri16", "member": "Close", "kind": "method", "args": [] }, { "op": "release", "target": "ri16" },
+
+    { "op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT Switch(ID=1,10,ID=2,20), Switch(ID=99,1,ID=98,2), Choose(0,'a','b'), Choose(1,'a','b'), Choose(2,'a','b'), Choose(3,'a','b'), Choose(Null,'a','b') FROM T WHERE ID=1" }, { "type": "i4", "value": 4 }], "bind": "rsc" },
+    { "op": "invoke", "target": "rsc", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "f" },
+    { "op": "forEachItem", "target": "f", "bind": "fi", "maxItems": 12, "body": [{ "op": "invoke", "target": "fi", "member": "Value", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "f" }, { "op": "invoke", "target": "rsc", "member": "Close", "kind": "method", "args": [] }, { "op": "release", "target": "rsc" },
+
+    { "op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT Switch(ID=1,10,ID=2,1/0) FROM T WHERE ID=1" }, { "type": "i4", "value": 4 }], "bind": "rsw_div0" },
+    { "op": "invoke", "target": "rsw_div0", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "f" },
+    { "op": "invoke", "target": "f", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "i4", "value": 0 }], "bind": "f0" },
+    { "op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": [] },
+    { "op": "release", "target": "f0" }, { "op": "release", "target": "f" }, { "op": "invoke", "target": "rsw_div0", "member": "Close", "kind": "method", "args": [] }, { "op": "release", "target": "rsw_div0" },
+
+    { "op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT Choose(1,10,1/0) FROM T WHERE ID=1" }, { "type": "i4", "value": 4 }], "bind": "rch_div0" },
+    { "op": "invoke", "target": "rch_div0", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "f" },
+    { "op": "invoke", "target": "f", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "i4", "value": 0 }], "bind": "f0" },
+    { "op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": [] },
+    { "op": "release", "target": "f0" }, { "op": "release", "target": "f" }, { "op": "invoke", "target": "rch_div0", "member": "Close", "kind": "method", "args": [] }, { "op": "release", "target": "rch_div0" },
+
+    { "op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT Choose(13,1,2,3,4,5,6,7,8,9,10,11,12,13), Choose(14,1,2,3,4,5,6,7,8,9,10,11,12,13,14) FROM T WHERE ID=1" }, { "type": "i4", "value": 4 }], "bind": "rch14" },
+    { "op": "invoke", "target": "rch14", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "f" },
+    { "op": "forEachItem", "target": "f", "bind": "fi", "maxItems": 4, "body": [{ "op": "invoke", "target": "fi", "member": "Value", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "f" }, { "op": "invoke", "target": "rch14", "member": "Close", "kind": "method", "args": [] }, { "op": "release", "target": "rch14" },
+
+    { "op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT Choose(28,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28) FROM T WHERE ID=1" }, { "type": "i4", "value": 4 }], "bind": "rch28" },
+    { "op": "invoke", "target": "rch28", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "f" },
+    { "op": "invoke", "target": "f", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "i4", "value": 0 }], "bind": "f0" },
+    { "op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": [] },
+    { "op": "release", "target": "f0" }, { "op": "release", "target": "f" }, { "op": "invoke", "target": "rch28", "member": "Close", "kind": "method", "args": [] }, { "op": "release", "target": "rch28" },
+
+    { "op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT Switch(ID=1,1,ID=2) FROM T WHERE ID=1" }, { "type": "i4", "value": 4 }], "bind": "rsw_odd" },
+    { "op": "invoke", "target": "rsw_odd", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "f" },
+    { "op": "invoke", "target": "f", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "i4", "value": 0 }], "bind": "f0" },
+    { "op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": [] },
+    { "op": "release", "target": "f0" }, { "op": "release", "target": "f" }, { "op": "invoke", "target": "rsw_odd", "member": "Close", "kind": "method", "args": [] }, { "op": "release", "target": "rsw_odd" },
+
+    { "op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT Switch(ID=91,1,ID=92,2,ID=93,3,ID=94,4,ID=95,5,ID=96,6,ID=97,7,ID=98,8,ID=99,9,ID=100,10,ID=101,11,ID=102,12,ID=103,13,ID=1,14) FROM T WHERE ID=1" }, { "type": "i4", "value": 4 }], "bind": "rsw14" },
+    { "op": "invoke", "target": "rsw14", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "f" },
+    { "op": "invoke", "target": "f", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "i4", "value": 0 }], "bind": "f0" },
+    { "op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": [] },
+    { "op": "release", "target": "f0" }, { "op": "release", "target": "f" }, { "op": "invoke", "target": "rsw14", "member": "Close", "kind": "method", "args": [] }, { "op": "release", "target": "rsw14" },
+
+    { "op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT Switch(ID=91,1,ID=92,2,ID=93,3,ID=94,4,ID=95,5,ID=96,6,ID=97,7,ID=98,8,ID=99,9,ID=100,10,ID=101,11,ID=102,12,ID=103,13,ID=104,14,ID=1,15) FROM T WHERE ID=1" }, { "type": "i4", "value": 4 }], "bind": "rsw15" },
+    { "op": "invoke", "target": "rsw15", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "f" },
+    { "op": "invoke", "target": "f", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "i4", "value": 0 }], "bind": "f0" },
+    { "op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": [] },
+    { "op": "release", "target": "f0" }, { "op": "release", "target": "f" }, { "op": "invoke", "target": "rsw15", "member": "Close", "kind": "method", "args": [] }, { "op": "release", "target": "rsw15" },
+
+    { "op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT Choose(15,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29), Choose(30,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30) FROM T WHERE ID=1" }, { "type": "i4", "value": 4 }], "bind": "rch30" },
+    { "op": "invoke", "target": "rch30", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "f" },
+    { "op": "forEachItem", "target": "f", "bind": "fi", "maxItems": 4, "body": [{ "op": "invoke", "target": "fi", "member": "Value", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "f" }, { "op": "invoke", "target": "rch30", "member": "Close", "kind": "method", "args": [] }, { "op": "release", "target": "rch30" },
+
+    { "op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "db" },
+
+    { "op": "create", "progId": "ADODB.Connection", "bind": "cn" },
+    { "op": "invoke", "target": "cn", "member": "Provider", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "Microsoft.ACE.OLEDB.12.0" }] },
+    { "op": "invoke", "target": "cn", "member": "Properties", "kind": "propertyGet", "args": [], "bind": "pr" },
+    { "op": "invoke", "target": "pr", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "bstr", "text": "Data Source" }], "bind": "ds" },
+    { "op": "invoke", "target": "ds", "member": "Value", "kind": "propertyPut", "args": [{ "type": "outputPath", "fileName": "expr-getstr.accdb" }] },
+    { "op": "release", "target": "ds" }, { "op": "release", "target": "pr" },
+    { "op": "invoke", "target": "cn", "member": "Open", "kind": "method", "args": [] },
+
+    { "op": "create", "progId": "ADODB.Recordset", "bind": "ars" },
+    { "op": "invoke", "target": "ars", "member": "Open", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT ID, A, B FROM T ORDER BY ID" }, { "type": "object", "name": "cn" }, { "type": "i4", "value": 3 }, { "type": "i4", "value": 1 }] },
+    { "op": "invoke", "target": "ars", "member": "GetString", "kind": "method", "args": [{ "type": "i4", "value": 2 }, { "type": "i4", "value": -1 }, { "type": "bstr", "text": "" }, { "type": "bstr", "text": "" }, { "type": "bstr", "text": "" }] },
+    { "op": "invoke", "target": "ars", "member": "EOF", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "ars", "member": "MoveFirst", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "ars", "member": "GetString", "kind": "method", "args": [{ "type": "i4", "value": 2 }, { "type": "i4", "value": 2 }, { "type": "bstr", "text": "|" }, { "type": "bstr", "text": ";" }, { "type": "bstr", "text": "<NULL>" }] },
+    { "op": "invoke", "target": "ars", "member": "EOF", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "ars", "member": "GetString", "kind": "method", "args": [{ "type": "i4", "value": 2 }, { "type": "i4", "value": -1 }, { "type": "bstr", "text": "|" }, { "type": "bstr", "text": ";" }, { "type": "bstr", "text": "<NULL>" }] },
+    { "op": "invoke", "target": "ars", "member": "EOF", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "ars", "member": "GetString", "kind": "method", "args": [{ "type": "i4", "value": 2 }, { "type": "i4", "value": -1 }, { "type": "bstr", "text": "" }, { "type": "bstr", "text": "" }, { "type": "bstr", "text": "" }] },
+    { "op": "invoke", "target": "ars", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "ars" },
+
+    { "op": "create", "progId": "ADODB.Recordset", "bind": "arse" },
+    { "op": "invoke", "target": "arse", "member": "Open", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT ID, A, B FROM T WHERE 1=0" }, { "type": "object", "name": "cn" }, { "type": "i4", "value": 3 }, { "type": "i4", "value": 1 }] },
+    { "op": "invoke", "target": "arse", "member": "GetString", "kind": "method", "args": [{ "type": "i4", "value": 2 }, { "type": "i4", "value": -1 }, { "type": "bstr", "text": "" }, { "type": "bstr", "text": "" }, { "type": "bstr", "text": "" }] },
+    { "op": "invoke", "target": "arse", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "arse" },
+
+    { "op": "invoke", "target": "cn", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "cn" },
+    { "op": "release", "target": "eng" },
+    { "op": "observeModules", "label": "after-close" },
+    { "op": "observeFiles", "label": "after-close", "keep": false }
+  ]
+}

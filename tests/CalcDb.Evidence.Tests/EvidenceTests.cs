@@ -95,6 +95,26 @@ public class QuestionKeyTests
     }
 
     [Fact]
+    public void Pause_pumpMessages_and_advise_crossApartmentPumpedSta_change_key_only_when_true()
+    {
+        Question plainPause = With() with { Program = [new Pause(100)] };
+        Question explicitFalsePause = With() with { Program = [new Pause(100) { PumpMessages = false }] };
+        Question pumpedPause = With() with { Program = [new Pause(100) { PumpMessages = true }] };
+        Assert.Equal(plainPause.Key(), explicitFalsePause.Key());
+        Assert.DoesNotContain("pumpMessages", EvidenceJson.Serialize(plainPause), StringComparison.Ordinal);
+        Assert.NotEqual(plainPause.Key(), pumpedPause.Key());
+        Assert.Equal(pumpedPause.Key(), EvidenceJson.Deserialize<Question>(EvidenceJson.Serialize(pumpedPause)).Key());
+
+        Question plainAdvise = With() with { Program = [new Advise("cn", "{00001400-0000-0010-8000-00AA006D2EA4}", "ev")] };
+        Question explicitFalseAdvise = With() with { Program = [new Advise("cn", "{00001400-0000-0010-8000-00AA006D2EA4}", "ev") { CrossApartmentPumpedSta = false }] };
+        Question crossAdvise = With() with { Program = [new Advise("cn", "{00001400-0000-0010-8000-00AA006D2EA4}", "ev") { CrossApartmentPumpedSta = true }] };
+        Assert.Equal(plainAdvise.Key(), explicitFalseAdvise.Key());
+        Assert.DoesNotContain("crossApartmentPumpedSta", EvidenceJson.Serialize(plainAdvise), StringComparison.Ordinal);
+        Assert.NotEqual(plainAdvise.Key(), crossAdvise.Key());
+        Assert.Equal(crossAdvise.Key(), EvidenceJson.Deserialize<Question>(EvidenceJson.Serialize(crossAdvise)).Key());
+    }
+
+    [Fact]
     public void Omitted_argument_differs_from_empty_string_and_from_no_argument()
     {
         string missing = With(new MissingArg()).Key();
@@ -726,10 +746,31 @@ public sealed class SealerTests : IDisposable
 
     internal static EnvironmentReceipt TestEnvironment() => new()
     {
-        WorkerPath = "w", WorkerSha256 = "0", ToolingRevision = "rev", BookRevision = "book", Runtime = "r", RuntimeVersion = "v",
-        OsDescription = "os", OsVersion = "v", ProcessArchitecture = "X64", ProcessId = 1, ThreadId = 1, ApartmentType = "STA",
-        UserDefaultLcid = 1033, ThreadLocale = 1033, AnsiCodePage = 1252, OemCodePage = 437, CurrentCulture = "en-US", TempPath = "t",
-        AttemptDirectory = "a", WindowStation = "WinSta0", Desktop = "Default", SessionId = 1, UserLabel = "h", MachineLabel = "h", Elevated = false,
+        WorkerPath = "w",
+        WorkerSha256 = "0",
+        ToolingRevision = "rev",
+        BookRevision = "book",
+        Runtime = "r",
+        RuntimeVersion = "v",
+        OsDescription = "os",
+        OsVersion = "v",
+        ProcessArchitecture = "X64",
+        ProcessId = 1,
+        ThreadId = 1,
+        ApartmentType = "STA",
+        UserDefaultLcid = 1033,
+        ThreadLocale = 1033,
+        AnsiCodePage = 1252,
+        OemCodePage = 437,
+        CurrentCulture = "en-US",
+        TempPath = "t",
+        AttemptDirectory = "a",
+        WindowStation = "WinSta0",
+        Desktop = "Default",
+        SessionId = 1,
+        UserLabel = "h",
+        MachineLabel = "h",
+        Elevated = false,
     };
 
     public void Dispose()

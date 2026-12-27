@@ -56,6 +56,18 @@ internal struct FileIdInfo
     public ulong FileIdHigh;
 }
 
+[StructLayout(LayoutKind.Sequential)]
+internal struct Win32Msg
+{
+    public nint Hwnd;
+    public uint Message;
+    public nuint WParam;
+    public nint LParam;
+    public uint Time;
+    public int PtX;
+    public int PtY;
+}
+
 internal static unsafe partial class Native
 {
     public const uint CoInitApartmentThreaded = 0x2;
@@ -96,6 +108,31 @@ internal static unsafe partial class Native
     public const uint Synchronize = 0x00100000u;
     public const uint TimerModifyState = 0x0002u;
     public const uint Infinite = 0xFFFFFFFFu;
+    public const uint PmRemove = 0x0001u;
+    public const uint WmQuit = 0x0012u;
+    public const uint QsAllInput = 0x04FFu;
+    public const uint MwmoAlertable = 0x0002u;
+    public const uint MwmoInputAvailable = 0x0004u;
+
+    [LibraryImport("ole32.dll")]
+    public static partial int CoMarshalInterThreadInterfaceInStream(in Guid riid, nint pUnk, out nint ppStm);
+
+    [LibraryImport("ole32.dll")]
+    public static partial int CoGetInterfaceAndReleaseStream(nint pStm, in Guid riid, out nint ppv);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool PeekMessageW(out Win32Msg lpMsg, nint hWnd, uint wMsgFilterMin, uint wMsgFilterMax, uint wRemoveMsg);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool TranslateMessage(in Win32Msg lpMsg);
+
+    [LibraryImport("user32.dll")]
+    public static partial nint DispatchMessageW(in Win32Msg lpMsg);
+
+    [LibraryImport("user32.dll", SetLastError = true)]
+    public static partial uint MsgWaitForMultipleObjectsEx(uint nCount, nint* pHandles, uint dwMilliseconds, uint dwWakeMask, uint dwFlags);
 
     [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
     public static partial nint CreateWaitableTimerExW(nint timerAttributes, string? timerName, uint flags, uint desiredAccess);

@@ -1,0 +1,97 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q114-engine-edges/global-map-multiblock-promotion-accdb",
+  "bookRefs": [
+    "II-04",
+    "R-FMT-1",
+    "W-03",
+    "W-13"
+  ],
+  "description": "P1.4 GlobalMap.MultiBlockInlinePromotion & multi-block growth: Grows a fresh ACE 16 .accdb via Memo doubling to (1) ~31,600 pages (still below Page 1's 32,000-page inline Type 0x00 ceiling), (2) ~32,150 pages (just past 32,000 -> Page 1 promoted to Type 0x01 with Block 0 bitmap), and (3) ~33,100 pages (just past 32,736 -> Block 1 bitmap allocated and multi-block owner map promotion). Keeps Page 0, Page 1, table Big TableDef/UsageMap (pages 42-43), and bitmap pages (32000, 32736) before and after each boundary.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    { "op": "observeModules", "label": "before-create" },
+    { "op": "create", "progId": "DAO.DBEngine.120", "bind": "eng" },
+    { "op": "observeModules", "label": "after-create" },
+    { "op": "invoke", "target": "eng", "member": "SetOption", "kind": "method", "args": [{ "type": "i4", "value": 62 }, { "type": "i4", "value": 500000 }] },
+
+    { "op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{ "type": "outputPath", "fileName": "gmap-promo.accdb" }, { "type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0" }, { "type": "i4", "value": 128 }], "bind": "db" },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "CREATE TABLE Big (ID AUTOINCREMENT CONSTRAINT PK_Big PRIMARY KEY, M MEMO)" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "CREATE TABLE Chunk1P (ID LONG CONSTRAINT PK_C1 PRIMARY KEY, M MEMO)" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO Chunk1P (ID, M) VALUES (1, '0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF')" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "UPDATE Chunk1P SET M = M & M" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "UPDATE Chunk1P SET M = M & M" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "UPDATE Chunk1P SET M = M & M" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "UPDATE Chunk1P SET M = M & M" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "UPDATE Chunk1P SET M = M & M" }, { "type": "i4", "value": 128 }] },
+
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO Big (M) SELECT M FROM Chunk1P" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "UPDATE Big SET M = M & M" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "UPDATE Big SET M = M & M" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "UPDATE Big SET M = M & M" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "UPDATE Big SET M = M & M" }, { "type": "i4", "value": 128 }] },
+
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO Big (M) SELECT M FROM Big" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO Big (M) SELECT M FROM Big" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO Big (M) SELECT M FROM Big" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO Big (M) SELECT M FROM Big" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO Big (M) SELECT M FROM Big" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO Big (M) SELECT M FROM Big" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO Big (M) SELECT M FROM Big" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO Big (M) SELECT M FROM Big" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO Big (M) SELECT M FROM Big" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO Big (M) SELECT M FROM Big" }, { "type": "i4", "value": 128 }] },
+
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO Big (M) SELECT M FROM Big WHERE ID <= 820" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "db" },
+
+    { "op": "observeFiles", "label": "before-32000", "keep": false },
+    { "op": "nativeOpen", "bind": "h1", "file": "work:gmap-promo.accdb", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "h1", "offset": 0, "count": 4096, "keep": true },
+    { "op": "nativeRead", "handle": "h1", "offset": 4096, "count": 4096, "keep": true },
+    { "op": "nativeRead", "handle": "h1", "offset": 172032, "count": 4096, "keep": true },
+    { "op": "nativeRead", "handle": "h1", "offset": 176128, "count": 4096, "keep": true },
+    { "op": "nativeClose", "handle": "h1" },
+
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "outputPath", "fileName": "gmap-promo.accdb" }, { "type": "bool", "value": false }, { "type": "bool", "value": false }], "bind": "db2" },
+    { "op": "invoke", "target": "db2", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO Big (M) SELECT M FROM Big WHERE ID <= 50" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db2", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "db2" },
+
+    { "op": "observeFiles", "label": "after-32000-before-32736", "keep": false },
+    { "op": "nativeOpen", "bind": "h2", "file": "work:gmap-promo.accdb", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "h2", "offset": 0, "count": 4096, "keep": true },
+    { "op": "nativeRead", "handle": "h2", "offset": 4096, "count": 4096, "keep": true },
+    { "op": "nativeRead", "handle": "h2", "offset": 176128, "count": 4096, "keep": true },
+    { "op": "nativeRead", "handle": "h2", "offset": 131072000, "count": 4096, "keep": true },
+    { "op": "nativeClose", "handle": "h2" },
+
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "outputPath", "fileName": "gmap-promo.accdb" }, { "type": "bool", "value": false }, { "type": "bool", "value": false }], "bind": "db3" },
+    { "op": "invoke", "target": "db3", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO Big (M) SELECT M FROM Big WHERE ID <= 60" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db3", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "db3" },
+
+    { "op": "observeFiles", "label": "after-32736-block1", "keep": false },
+    { "op": "nativeOpen", "bind": "h3", "file": "work:gmap-promo.accdb", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "h3", "offset": 0, "count": 4096, "keep": true },
+    { "op": "nativeRead", "handle": "h3", "offset": 4096, "count": 4096, "keep": true },
+    { "op": "nativeRead", "handle": "h3", "offset": 176128, "count": 4096, "keep": true },
+    { "op": "nativeRead", "handle": "h3", "offset": 131072000, "count": 4096, "keep": true },
+    { "op": "nativeRead", "handle": "h3", "offset": 134086656, "count": 4096, "keep": true },
+    { "op": "nativeClose", "handle": "h3" },
+
+    { "op": "release", "target": "eng" },
+    { "op": "observeModules", "label": "after-close" },
+    { "op": "observeFiles", "label": "after-close", "keep": false }
+  ]
+}

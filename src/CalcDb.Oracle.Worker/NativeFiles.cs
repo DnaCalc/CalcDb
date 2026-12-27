@@ -49,22 +49,68 @@ internal static class Sync
     /// <summary>
     /// Wait <paramref name="ms"/> milliseconds within about 1 ms using a high-resolution waitable timer
     /// (<c>CREATE_WAITABLE_TIMER_HIGH_RESOLUTION</c>) and a short <see cref="Stopwatch"/> spin, without calling
-    /// <c>timeBeginPeriod</c> (which would alter the machine-wide timer). Records the measured elapsed time in
-    /// <see cref="SyncEvent.WaitedMs"/>.
+    /// <c>timeBeginPeriod</c> (which would alter the machine-wide timer). When <paramref name="pumpMessages"/> is
+    /// true, pumps the thread's Windows message queue (<c>PeekMessageW</c>/<c>TranslateMessage</c>/<c>DispatchMessageW</c>
+    /// + <c>MsgWaitForMultipleObjectsEx</c>) for the wait duration so STA COM callbacks can be delivered. Records the
+    /// measured elapsed time in <see cref="SyncEvent.WaitedMs"/>.
     /// </summary>
-    public static SyncEvent DoPause(int seq, string path, int ms)
+    public static SyncEvent DoPause(int seq, string path, int ms, bool pumpMessages = false)
     {
-        TimeSpan elapsed = WaitPrecise(ms);
+        TimeSpan elapsed = pumpMessages ? WaitPumpingMessages(ms) : WaitPrecise(ms);
         long waitedMs = (long)Math.Round(elapsed.TotalMilliseconds, MidpointRounding.AwayFromZero);
         return new SyncEvent
         {
             Seq = seq,
             ProgramPath = path,
             Kind = "pause",
-            Name = ms.ToString(CultureInfo.InvariantCulture) + " ms",
+            Name = pumpMessages
+                ? ms.ToString(CultureInfo.InvariantCulture) + " ms (pumped)"
+                : ms.ToString(CultureInfo.InvariantCulture) + " ms",
             WaitedMs = waitedMs,
             AtUtc = DateTimeOffset.UtcNow,
         };
+    }
+
+    internal static unsafe TimeSpan WaitPumpingMessages(int ms)
+    {
+        long start = Stopwatch.GetTimestamp();
+        if (ms <= 0)
+        {
+            PumpPendingMessages();
+            return Stopwatch.GetElapsedTime(start);
+        }
+        TimeSpan target = TimeSpan.FromMilliseconds(ms);
+        while (true)
+        {
+            if (PumpPendingMessages())
+            {
+                break;
+            }
+            TimeSpan remaining = target - Stopwatch.GetElapsedTime(start);
+            if (remaining <= TimeSpan.Zero)
+            {
+                break;
+            }
+            uint waitMs = (uint)Math.Clamp((long)Math.Ceiling(remaining.TotalMilliseconds), 1, 50);
+            _ = Native.MsgWaitForMultipleObjectsEx(0, null, waitMs, Native.QsAllInput, Native.MwmoAlertable | Native.MwmoInputAvailable);
+        }
+        _ = PumpPendingMessages();
+        return Stopwatch.GetElapsedTime(start);
+    }
+
+    /// <summary>Drains all queued Win32 messages on the current thread. Returns true if <c>WM_QUIT</c> was seen.</summary>
+    internal static bool PumpPendingMessages()
+    {
+        while (Native.PeekMessageW(out Win32Msg msg, 0, 0, 0, Native.PmRemove))
+        {
+            if (msg.Message == Native.WmQuit)
+            {
+                return true;
+            }
+            _ = Native.TranslateMessage(in msg);
+            _ = Native.DispatchMessageW(in msg);
+        }
+        return false;
     }
 
     internal static TimeSpan WaitPrecise(int ms)

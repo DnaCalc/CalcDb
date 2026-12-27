@@ -1,0 +1,105 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-large-1-supplement/lfm-limit-exact-wall-ado-accdb",
+  "bookRefs": [
+    "W-13",
+    "RQ-LARGE-01",
+    "RQ-LARGE-02",
+    "R-LARGE-1",
+    "LFM-LIMIT",
+    "LFM-PAGE1"
+  ],
+  "description": "P1.5 R-LARGE-1 LFM-LIMIT (Exact-Wall ADO INSERT): Starts directly on an already 2,147,479,552-byte (524,287-page, exact ACE hard ceiling) .accdb produced deterministically by r-large-1/lfm-limit-exact-wall-accdb, and runs the smallest allocation-requiring ADODB.Connection.Execute INSERT (single 1-page Chunk1P Memo INSERT into Big, single-row INSERT into Near2G + ADODB.Recordset.AddNew/Update on Near2G, and CREATE TABLE OverflowAdo). Records exact ADO HRESULT, Errors (Number, NativeError, SQLState, Description), kept Page 0/1/523776, unchanged length 2,147,479,552, and clean reopen.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "main",
+      "fileName": "exact-wall-2g.accdb",
+      "sha256": "be7132871cff1c16421a98fc39fa5af344e416b11c1ce72bb41a04abbf33bfb9",
+      "length": 2147479552,
+      "provenance": "ephemeral deterministic output of r-large-1/lfm-limit-exact-wall-accdb (exact 2,147,479,552 B = 524,287 pages; not frozen per 2 GiB hygiene rule; recipe in probes/r-large-1-supplement/README.md)"
+    }
+  ],
+  "program": [
+    { "op": "observeFiles", "label": "before-ado", "keep": false },
+    { "op": "observeModules", "label": "before-create" },
+    { "op": "create", "progId": "DAO.DBEngine.120", "bind": "eng" },
+    { "op": "observeModules", "label": "after-create" },
+
+    { "op": "create", "progId": "ADODB.Connection", "bind": "cn" },
+    { "op": "invoke", "target": "cn", "member": "Provider", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "Microsoft.ACE.OLEDB.12.0" }] },
+    { "op": "invoke", "target": "cn", "member": "Properties", "kind": "propertyGet", "args": [], "bind": "pr" },
+    { "op": "invoke", "target": "pr", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "bstr", "text": "Data Source" }], "bind": "ds" },
+    { "op": "invoke", "target": "ds", "member": "Value", "kind": "propertyPut", "args": [{ "type": "inputPath", "role": "main" }] },
+    { "op": "release", "target": "ds" }, { "op": "release", "target": "pr" },
+    { "op": "invoke", "target": "cn", "member": "Open", "kind": "method", "args": [] },
+
+    { "op": "invoke", "target": "cn", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO Big (M) SELECT M FROM Chunk1P" }] },
+    { "op": "invoke", "target": "cn", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e1" },
+    { "op": "forEachItem", "target": "e1", "bind": "e", "maxItems": 8, "body": [{ "op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "NativeError", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "SQLState", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": [] }] },
+    { "op": "invoke", "target": "e1", "member": "Clear", "kind": "method", "args": [] },
+    { "op": "release", "target": "e1" },
+
+    { "op": "invoke", "target": "cn", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO Near2G (ID, V) VALUES (901, 'ADO-EXACT-WALL-901-XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX')" }] },
+    { "op": "invoke", "target": "cn", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e2" },
+    { "op": "forEachItem", "target": "e2", "bind": "e", "maxItems": 8, "body": [{ "op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "NativeError", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "SQLState", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": [] }] },
+    { "op": "invoke", "target": "e2", "member": "Clear", "kind": "method", "args": [] },
+    { "op": "release", "target": "e2" },
+
+    { "op": "create", "progId": "ADODB.Recordset", "bind": "rs" },
+    { "op": "invoke", "target": "rs", "member": "Open", "kind": "method", "args": [{ "type": "bstr", "text": "Near2G" }, { "type": "object", "name": "cn" }, { "type": "i4", "value": 1 }, { "type": "i4", "value": 3 }, { "type": "i4", "value": 2 }] },
+    { "op": "invoke", "target": "rs", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl" },
+    { "op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "bstr", "text": "ID" }], "bind": "fid" },
+    { "op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "bstr", "text": "V" }], "bind": "fv" },
+    { "op": "invoke", "target": "rs", "member": "AddNew", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "fid", "member": "Value", "kind": "propertyPut", "args": [{ "type": "i4", "value": 902 }] },
+    { "op": "invoke", "target": "fv", "member": "Value", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "ADO-ADDNEW-EXACT-WALL-902-XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX" }] },
+    { "op": "invoke", "target": "rs", "member": "Update", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "cn", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e3" },
+    { "op": "forEachItem", "target": "e3", "bind": "e", "maxItems": 8, "body": [{ "op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "NativeError", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "SQLState", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": [] }] },
+    { "op": "invoke", "target": "e3", "member": "Clear", "kind": "method", "args": [] },
+    { "op": "release", "target": "e3" },
+    { "op": "invoke", "target": "rs", "member": "CancelUpdate", "kind": "method", "args": [] },
+    { "op": "release", "target": "fv" }, { "op": "release", "target": "fid" }, { "op": "release", "target": "fl" },
+    { "op": "invoke", "target": "rs", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rs" },
+
+    { "op": "invoke", "target": "cn", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "CREATE TABLE OverflowAdo (ID LONG CONSTRAINT PK_OA PRIMARY KEY)" }] },
+    { "op": "invoke", "target": "cn", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e4" },
+    { "op": "forEachItem", "target": "e4", "bind": "e", "maxItems": 8, "body": [{ "op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "NativeError", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "SQLState", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "e4" },
+
+    { "op": "invoke", "target": "cn", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "cn" },
+
+    { "op": "observeFiles", "label": "after-ado-wall", "keep": false },
+    { "op": "nativeOpen", "bind": "hw", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "hw", "offset": 0, "count": 4096, "keep": true },
+    { "op": "nativeRead", "handle": "hw", "offset": 4096, "count": 4096, "keep": true },
+    { "op": "nativeRead", "handle": "hw", "offset": 2145386496, "count": 4096, "keep": true },
+    { "op": "nativeClose", "handle": "hw" },
+
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "main" }, { "type": "bool", "value": false }, { "type": "bool", "value": true }], "bind": "dv" },
+    { "op": "invoke", "target": "dv", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT COUNT(*) FROM Near2G" }, { "type": "i4", "value": 4 }], "bind": "rv1" },
+    { "op": "invoke", "target": "rv1", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fv1" },
+    { "op": "forEachItem", "target": "fv1", "bind": "f", "maxItems": 4, "body": [{ "op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "fv1" }, { "op": "invoke", "target": "rv1", "member": "Close", "kind": "method", "args": [] }, { "op": "release", "target": "rv1" },
+    { "op": "invoke", "target": "dv", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT COUNT(*) FROM Big" }, { "type": "i4", "value": 4 }], "bind": "rv2" },
+    { "op": "invoke", "target": "rv2", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fv2" },
+    { "op": "forEachItem", "target": "fv2", "bind": "f", "maxItems": 4, "body": [{ "op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "fv2" }, { "op": "invoke", "target": "rv2", "member": "Close", "kind": "method", "args": [] }, { "op": "release", "target": "rv2" },
+    { "op": "invoke", "target": "dv", "member": "Close", "kind": "method", "args": [] }, { "op": "release", "target": "dv" },
+
+    { "op": "release", "target": "eng" },
+    { "op": "observeModules", "label": "after-close" },
+    { "op": "observeFiles", "label": "after-close", "keep": false }
+  ]
+}

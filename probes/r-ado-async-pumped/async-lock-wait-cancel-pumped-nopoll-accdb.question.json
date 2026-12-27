@@ -1,0 +1,109 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-ado-async-pumped/async-lock-wait-cancel-pumped-nopoll-accdb",
+  "bookRefs": [
+    "R-ADO-1",
+    "ADO-ASYNC",
+    "ADO-EVENT",
+    "ADO-RESULTS"
+  ],
+  "description": "P0.3 Control 2 (Pumping STA without polling State during waits) for blocked async UPDATE + Cancel + unblocked async UPDATE + reopen row verification: peer b holds an open DAO transaction updating K row 1; participant a has ConnectionEvents sink advised on main STA and pumps Win32 messages (pumpMessages: true) without polling State during each wait, then checks State/Errors and verifies committed K.L on reopen.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "main",
+      "fileName": "r-q2-ado-misc-main.accdb",
+      "sha256": "dfe5bf3ce6e08aeb6e9f3b4edb71b33feda26e2cd4b1380709b9bfb6ef642c5b",
+      "length": 200704,
+      "provenance": "r-q2-ado-misc.create-main.3640810e22.a1 qk1-3640810e2233e545b71eb891d498bd8497e5cb62a2101a065684f2192480b9d3 output:r-q2-ado-misc-main.accdb"
+    }
+  ],
+  "program": [
+    { "op": "observeFiles", "label": "before-open", "keep": false },
+    { "op": "create", "progId": "DAO.DBEngine.120", "bind": "eng" },
+    { "op": "observeModules", "label": "after-create" },
+
+    { "op": "create", "progId": "ADODB.Connection", "bind": "cn" },
+    { "op": "advise", "target": "cn", "eventIid": "{00001400-0000-0010-8000-00AA006D2EA4}", "name": "evcn" },
+    { "op": "invoke", "target": "cn", "member": "Provider", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "Microsoft.ACE.OLEDB.12.0" }] },
+    { "op": "invoke", "target": "cn", "member": "Properties", "kind": "propertyGet", "args": [], "bind": "pr" },
+    { "op": "invoke", "target": "pr", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "bstr", "text": "Data Source" }], "bind": "ds" },
+    { "op": "invoke", "target": "ds", "member": "Value", "kind": "propertyPut", "args": [{ "type": "inputPath", "role": "main" }] },
+    { "op": "release", "target": "ds" },
+    { "op": "release", "target": "pr" },
+    { "op": "invoke", "target": "cn", "member": "Open", "kind": "method", "args": [] },
+
+    { "op": "signal", "name": "a-ready" },
+    { "op": "await", "name": "locked", "timeoutMs": 60000 },
+
+    { "op": "invoke", "target": "cn", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "UPDATE K SET L = L + 10 WHERE ID = 1" }, { "type": "missing" }, { "type": "i4", "value": 145 }] },
+    { "op": "pause", "ms": 3000, "pumpMessages": true },
+    { "op": "invoke", "target": "cn", "member": "State", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "cn", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e1" },
+    { "op": "forEachItem", "target": "e1", "bind": "e", "maxItems": 8, "body": [{ "op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "NativeError", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": [] }] },
+    { "op": "invoke", "target": "e1", "member": "Clear", "kind": "method", "args": [] },
+    { "op": "release", "target": "e1" },
+
+    { "op": "invoke", "target": "cn", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "UPDATE K SET L = L + 20 WHERE ID = 1" }, { "type": "missing" }, { "type": "i4", "value": 145 }] },
+    { "op": "pause", "ms": 100, "pumpMessages": true },
+    { "op": "invoke", "target": "cn", "member": "Cancel", "kind": "method", "args": [] },
+    { "op": "pause", "ms": 1000, "pumpMessages": true },
+    { "op": "invoke", "target": "cn", "member": "State", "kind": "propertyGet", "args": [] },
+
+    { "op": "signal", "name": "go" },
+    { "op": "await", "name": "b-done", "timeoutMs": 60000 },
+    { "op": "pause", "ms": 300, "pumpMessages": true },
+
+    { "op": "invoke", "target": "cn", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "UPDATE K SET L = L + 30 WHERE ID = 1" }, { "type": "missing" }, { "type": "i4", "value": 145 }] },
+    { "op": "pause", "ms": 1000, "pumpMessages": true },
+    { "op": "invoke", "target": "cn", "member": "State", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "cn", "member": "Close", "kind": "method", "args": [] },
+    { "op": "pause", "ms": 100, "pumpMessages": true },
+    { "op": "unadvise", "name": "evcn" },
+    { "op": "release", "target": "cn" },
+
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "main" }, { "type": "bool", "value": false }, { "type": "bool", "value": true }], "bind": "dv" },
+    { "op": "invoke", "target": "dv", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT L FROM K WHERE ID = 1" }, { "type": "i4", "value": 4 }], "bind": "rv" },
+    { "op": "invoke", "target": "rv", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fv" },
+    { "op": "invoke", "target": "fv", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "i4", "value": 0 }], "bind": "f0" },
+    { "op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": [] },
+    { "op": "release", "target": "f0" },
+    { "op": "release", "target": "fv" },
+    { "op": "invoke", "target": "rv", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rv" },
+    { "op": "invoke", "target": "dv", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "dv" },
+
+    { "op": "release", "target": "eng" },
+    { "op": "observeModules", "label": "after-close" },
+    { "op": "observeFiles", "label": "after-close", "keep": true }
+  ],
+  "participants": [
+    {
+      "name": "b",
+      "program": [
+        { "op": "create", "progId": "DAO.DBEngine.120", "bind": "eng" },
+        { "op": "observeModules", "label": "after-create" },
+        { "op": "await", "name": "a-ready", "timeoutMs": 60000 },
+        { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "main" }, { "type": "bool", "value": false }, { "type": "bool", "value": false }], "bind": "db" },
+        { "op": "invoke", "target": "eng", "member": "Workspaces", "kind": "propertyGet", "args": [], "bind": "ws" },
+        { "op": "invoke", "target": "ws", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "i4", "value": 0 }], "bind": "w0" },
+        { "op": "invoke", "target": "w0", "member": "BeginTrans", "kind": "method", "args": [] },
+        { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "UPDATE K SET L = L + 1 WHERE ID = 1" }, { "type": "i4", "value": 128 }] },
+        { "op": "signal", "name": "locked" },
+        { "op": "await", "name": "go", "timeoutMs": 60000 },
+        { "op": "invoke", "target": "w0", "member": "Rollback", "kind": "method", "args": [] },
+        { "op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": [] },
+        { "op": "signal", "name": "b-done" }
+      ]
+    }
+  ]
+}

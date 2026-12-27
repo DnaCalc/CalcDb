@@ -1,0 +1,137 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q114-engine-edges/compact-multipage-tdef-and-calcmemo-accdb",
+  "bookRefs": [
+    "II-04",
+    "II-06",
+    "II-14",
+    "R-FMT-1",
+    "W-03"
+  ],
+  "description": "P1.4 CompactDatabase edges: (1) CompactMultiPageTableDef (170-column WideT producing a 3-page TableDef, with 2 dropped columns), (2) CompactCalculatedMemo (CalcMemoT with Calculated Memo column ResultType=12 and Calculated Text column), and (3) CompactDroppedColumns combined with FK relationship and column-level MR2 LvProp Description property. Keeps full database before and after CompactDatabase and verifies schema, expressions, and rows on reopen.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    { "op": "observeModules", "label": "before-create" },
+    { "op": "create", "progId": "DAO.DBEngine.120", "bind": "eng" },
+    { "op": "observeModules", "label": "after-create" },
+
+    { "op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{ "type": "outputPath", "fileName": "compact-edges-src.accdb" }, { "type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0" }, { "type": "i4", "value": 128 }], "bind": "db" },
+
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "CREATE TABLE WideT (ID LONG CONSTRAINT PK_WideT PRIMARY KEY, C001 TEXT(20), C002 LONG, C003 TEXT(20), C004 LONG, C005 TEXT(20), C006 LONG, C007 TEXT(20), C008 LONG, C009 TEXT(20), C010 LONG, C011 TEXT(20), C012 LONG, C013 TEXT(20), C014 LONG, C015 TEXT(20), C016 LONG, C017 TEXT(20), C018 LONG, C019 TEXT(20), C020 LONG, C021 TEXT(20), C022 LONG, C023 TEXT(20), C024 LONG, C025 TEXT(20), C026 LONG, C027 TEXT(20), C028 LONG, C029 TEXT(20), C030 LONG, C031 TEXT(20), C032 LONG, C033 TEXT(20), C034 LONG, C035 TEXT(20), C036 LONG, C037 TEXT(20), C038 LONG, C039 TEXT(20), C040 LONG, C041 TEXT(20), C042 LONG, C043 TEXT(20), C044 LONG, C045 TEXT(20), C046 LONG, C047 TEXT(20), C048 LONG, C049 TEXT(20), C050 LONG, C051 TEXT(20), C052 LONG, C053 TEXT(20), C054 LONG, C055 TEXT(20), C056 LONG, C057 TEXT(20), C058 LONG, C059 TEXT(20), C060 LONG, C061 TEXT(20), C062 LONG, C063 TEXT(20), C064 LONG, C065 TEXT(20), C066 LONG, C067 TEXT(20), C068 LONG, C069 TEXT(20), C070 LONG, C071 TEXT(20), C072 LONG, C073 TEXT(20), C074 LONG, C075 TEXT(20), C076 LONG, C077 TEXT(20), C078 LONG, C079 TEXT(20), C080 LONG, C081 TEXT(20), C082 LONG, C083 TEXT(20), C084 LONG, C085 TEXT(20), C086 LONG, C087 TEXT(20), C088 LONG, C089 TEXT(20), C090 LONG, C091 TEXT(20), C092 LONG, C093 TEXT(20), C094 LONG, C095 TEXT(20), C096 LONG, C097 TEXT(20), C098 LONG, C099 TEXT(20), C100 LONG, C101 TEXT(20), C102 LONG, C103 TEXT(20), C104 LONG, C105 TEXT(20), C106 LONG, C107 TEXT(20), C108 LONG, C109 TEXT(20), C110 LONG, C111 TEXT(20), C112 LONG, C113 TEXT(20), C114 LONG, C115 TEXT(20), C116 LONG, C117 TEXT(20), C118 LONG, C119 TEXT(20), C120 LONG, C121 TEXT(20), C122 LONG, C123 TEXT(20), C124 LONG, C125 TEXT(20), C126 LONG, C127 TEXT(20), C128 LONG, C129 TEXT(20), C130 LONG, C131 TEXT(20), C132 LONG, C133 TEXT(20), C134 LONG, C135 TEXT(20), C136 LONG, C137 TEXT(20), C138 LONG, C139 TEXT(20), C140 LONG, C141 TEXT(20), C142 LONG, C143 TEXT(20), C144 LONG, C145 TEXT(20), C146 LONG, C147 TEXT(20), C148 LONG, C149 TEXT(20), C150 LONG, C151 TEXT(20), C152 LONG, C153 TEXT(20), C154 LONG, C155 TEXT(20), C156 LONG, C157 TEXT(20), C158 LONG, C159 TEXT(20), C160 LONG, C161 TEXT(20), C162 LONG, C163 TEXT(20), C164 LONG, C165 TEXT(20), C166 LONG, C167 TEXT(20), C168 LONG, C169 TEXT(20))" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO WideT (ID, C001, C002, C085, C169) VALUES (1, 'first', 42, 'mid', 'last')" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO WideT (ID, C001, C002, C085, C169) VALUES (2, 'two', 84, 'mid2', 'end2')" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "ALTER TABLE WideT DROP COLUMN C002" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "ALTER TABLE WideT DROP COLUMN C085" }, { "type": "i4", "value": 128 }] },
+
+    { "op": "invoke", "target": "db", "member": "CreateTableDef", "kind": "method", "args": [{ "type": "bstr", "text": "CalcMemoT" }], "bind": "tcm" },
+    { "op": "invoke", "target": "tcm", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fcm" },
+    { "op": "invoke", "target": "tcm", "member": "CreateField", "kind": "method", "args": [{ "type": "bstr", "text": "ID" }, { "type": "i4", "value": 4 }], "bind": "fc_id" },
+    { "op": "invoke", "target": "fcm", "member": "Append", "kind": "method", "args": [{ "type": "object", "name": "fc_id" }] },
+    { "op": "invoke", "target": "tcm", "member": "CreateField", "kind": "method", "args": [{ "type": "bstr", "text": "A" }, { "type": "i4", "value": 10 }, { "type": "i4", "value": 50 }], "bind": "fc_a" },
+    { "op": "invoke", "target": "fcm", "member": "Append", "kind": "method", "args": [{ "type": "object", "name": "fc_a" }] },
+    { "op": "invoke", "target": "tcm", "member": "CreateField", "kind": "method", "args": [{ "type": "bstr", "text": "CM" }, { "type": "i4", "value": 12 }], "bind": "fc_cm" },
+    { "op": "invoke", "target": "fc_cm", "member": "Expression", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "[A] & \"-\" & [A]" }] },
+    { "op": "invoke", "target": "fcm", "member": "Append", "kind": "method", "args": [{ "type": "object", "name": "fc_cm" }] },
+    { "op": "invoke", "target": "db", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "tdfs" },
+    { "op": "invoke", "target": "tdfs", "member": "Append", "kind": "method", "args": [{ "type": "object", "name": "tcm" }] },
+    { "op": "release", "target": "tdfs" },
+    { "op": "release", "target": "fc_cm" },
+    { "op": "release", "target": "fc_a" },
+    { "op": "release", "target": "fc_id" },
+    { "op": "release", "target": "fcm" },
+    { "op": "release", "target": "tcm" },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO CalcMemoT (ID, A) VALUES (1, 'hello')" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO CalcMemoT (ID, A) VALUES (2, 'world')" }, { "type": "i4", "value": 128 }] },
+
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "CREATE TABLE ParentT (PID LONG CONSTRAINT PK_ParentT PRIMARY KEY)" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO ParentT VALUES (10)" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "CREATE TABLE DropPropT (ID LONG CONSTRAINT PK_DropPropT PRIMARY KEY, KeepCol TEXT(30), DropMe LONG, FkRef LONG CONSTRAINT FK_DropProp REFERENCES ParentT(PID))" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "tdfs2" },
+    { "op": "invoke", "target": "tdfs2", "member": "Refresh", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "tdfs2", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "bstr", "text": "DropPropT" }], "bind": "tdp" },
+    { "op": "invoke", "target": "tdp", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fdp" },
+    { "op": "invoke", "target": "fdp", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "bstr", "text": "KeepCol" }], "bind": "fkc" },
+    { "op": "invoke", "target": "fkc", "member": "Properties", "kind": "propertyGet", "args": [], "bind": "pkc" },
+    { "op": "invoke", "target": "fkc", "member": "CreateProperty", "kind": "method", "args": [{ "type": "bstr", "text": "Description" }, { "type": "i4", "value": 10 }, { "type": "bstr", "text": "kept column note" }], "bind": "prdesc" },
+    { "op": "invoke", "target": "pkc", "member": "Append", "kind": "method", "args": [{ "type": "object", "name": "prdesc" }] },
+    { "op": "release", "target": "prdesc" },
+    { "op": "release", "target": "pkc" },
+    { "op": "release", "target": "fkc" },
+    { "op": "release", "target": "fdp" },
+    { "op": "release", "target": "tdp" },
+    { "op": "release", "target": "tdfs2" },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO DropPropT VALUES (1, 'kept', 777, 10)" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "ALTER TABLE DropPropT DROP COLUMN DropMe" }, { "type": "i4", "value": 128 }] },
+
+    { "op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "db" },
+    { "op": "observeFiles", "label": "before-compact", "keep": true },
+
+    { "op": "invoke", "target": "eng", "member": "CompactDatabase", "kind": "method", "args": [{ "type": "outputPath", "fileName": "compact-edges-src.accdb" }, { "type": "outputPath", "fileName": "compact-edges-dst.accdb" }] },
+    { "op": "observeFiles", "label": "after-compact", "keep": true },
+
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "outputPath", "fileName": "compact-edges-dst.accdb" }, { "type": "bool", "value": false }, { "type": "bool", "value": true }], "bind": "dr" },
+    { "op": "invoke", "target": "dr", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT ID, C001, C169 FROM WideT ORDER BY ID" }, { "type": "i4", "value": 4 }], "bind": "rw" },
+    {
+      "op": "loopUntil",
+      "target": "rw",
+      "member": "EOF",
+      "maxIterations": 8,
+      "body": [
+        { "op": "invoke", "target": "rw", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl" },
+        { "op": "forEachItem", "target": "fl", "bind": "f", "maxItems": 4, "body": [{ "op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": [] }] },
+        { "op": "release", "target": "fl" },
+        { "op": "invoke", "target": "rw", "member": "MoveNext", "kind": "method", "args": [] }
+      ]
+    },
+    { "op": "invoke", "target": "rw", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rw" },
+
+    { "op": "invoke", "target": "dr", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT ID, A, CM FROM CalcMemoT ORDER BY ID" }, { "type": "i4", "value": 4 }], "bind": "rcm" },
+    {
+      "op": "loopUntil",
+      "target": "rcm",
+      "member": "EOF",
+      "maxIterations": 8,
+      "body": [
+        { "op": "invoke", "target": "rcm", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl" },
+        { "op": "forEachItem", "target": "fl", "bind": "f", "maxItems": 4, "body": [{ "op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": [] }] },
+        { "op": "release", "target": "fl" },
+        { "op": "invoke", "target": "rcm", "member": "MoveNext", "kind": "method", "args": [] }
+      ]
+    },
+    { "op": "invoke", "target": "rcm", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rcm" },
+
+    { "op": "invoke", "target": "dr", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT ID, KeepCol, FkRef FROM DropPropT ORDER BY ID" }, { "type": "i4", "value": 4 }], "bind": "rdp" },
+    {
+      "op": "loopUntil",
+      "target": "rdp",
+      "member": "EOF",
+      "maxIterations": 8,
+      "body": [
+        { "op": "invoke", "target": "rdp", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl" },
+        { "op": "forEachItem", "target": "fl", "bind": "f", "maxItems": 4, "body": [{ "op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": [] }] },
+        { "op": "release", "target": "fl" },
+        { "op": "invoke", "target": "rdp", "member": "MoveNext", "kind": "method", "args": [] }
+      ]
+    },
+    { "op": "invoke", "target": "rdp", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rdp" },
+
+    { "op": "invoke", "target": "dr", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "dr" },
+    { "op": "release", "target": "eng" },
+    { "op": "observeModules", "label": "after-close" },
+    { "op": "observeFiles", "label": "after-close", "keep": false }
+  ]
+}

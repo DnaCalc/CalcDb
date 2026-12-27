@@ -1,0 +1,97 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-ado-async-pumped/async-execute-cross-apt-pumped-accdb",
+  "bookRefs": [
+    "R-ADO-1",
+    "ADO-ASYNC",
+    "ADO-EVENT",
+    "R-ACT-1"
+  ],
+  "description": "P0.3 Control 4 (Cross-apartment marshaled sink on a dedicated pumping STA): Advises ConnectionEvents and RecordsetEvents sinks created on a dedicated pumping STA and marshaled across apartments via CoMarshalInterThreadInterfaceInStream/CoGetInterfaceAndReleaseStream (crossApartmentPumpedSta: true). Tests both (a) Connection on main STA (STA->STA marshaled sink) and (b) Connection on an MTA thread via onThread(mta) (MTA->STA marshaled sink) for slow adAsyncExecute + adAsyncFetch.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "main",
+      "fileName": "r-q2-ado-misc-main.accdb",
+      "sha256": "dfe5bf3ce6e08aeb6e9f3b4edb71b33feda26e2cd4b1380709b9bfb6ef642c5b",
+      "length": 200704,
+      "provenance": "r-q2-ado-misc.create-main.3640810e22.a1 qk1-3640810e2233e545b71eb891d498bd8497e5cb62a2101a065684f2192480b9d3 output:r-q2-ado-misc-main.accdb"
+    }
+  ],
+  "program": [
+    { "op": "observeFiles", "label": "before-open", "keep": false },
+    { "op": "create", "progId": "DAO.DBEngine.120", "bind": "eng" },
+    { "op": "observeModules", "label": "after-create" },
+
+    { "op": "create", "progId": "ADODB.Connection", "bind": "cn1" },
+    { "op": "advise", "target": "cn1", "eventIid": "{00001400-0000-0010-8000-00AA006D2EA4}", "name": "ev_sta_to_sta", "crossApartmentPumpedSta": true },
+    { "op": "invoke", "target": "cn1", "member": "Provider", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "Microsoft.ACE.OLEDB.12.0" }] },
+    { "op": "invoke", "target": "cn1", "member": "Properties", "kind": "propertyGet", "args": [], "bind": "p1" },
+    { "op": "invoke", "target": "p1", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "bstr", "text": "Data Source" }], "bind": "d1" },
+    { "op": "invoke", "target": "d1", "member": "Value", "kind": "propertyPut", "args": [{ "type": "inputPath", "role": "main" }] },
+    { "op": "release", "target": "d1" },
+    { "op": "release", "target": "p1" },
+    { "op": "invoke", "target": "cn1", "member": "Open", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "cn1", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT COUNT(*) AS Cnt FROM K AS a, K AS b, K AS c, K AS d, K AS e, K AS f, K AS g" }, { "type": "missing" }, { "type": "i4", "value": 17 }], "bind": "r1" },
+    { "op": "pause", "ms": 7000, "pumpMessages": true },
+    { "op": "invoke", "target": "cn1", "member": "State", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "r1", "member": "State", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "r1", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "r1" },
+    { "op": "invoke", "target": "cn1", "member": "Close", "kind": "method", "args": [] },
+    { "op": "pause", "ms": 200, "pumpMessages": true },
+    { "op": "unadvise", "name": "ev_sta_to_sta" },
+    { "op": "release", "target": "cn1" },
+
+    {
+      "op": "onThread",
+      "apartment": "mta",
+      "body": [
+        { "op": "create", "progId": "ADODB.Connection", "bind": "cn2" },
+        { "op": "advise", "target": "cn2", "eventIid": "{00001400-0000-0010-8000-00AA006D2EA4}", "name": "ev_mta_to_sta", "crossApartmentPumpedSta": true },
+        { "op": "invoke", "target": "cn2", "member": "Provider", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "Microsoft.ACE.OLEDB.12.0" }] },
+        { "op": "invoke", "target": "cn2", "member": "Properties", "kind": "propertyGet", "args": [], "bind": "p2" },
+        { "op": "invoke", "target": "p2", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "bstr", "text": "Data Source" }], "bind": "d2" },
+        { "op": "invoke", "target": "d2", "member": "Value", "kind": "propertyPut", "args": [{ "type": "inputPath", "role": "main" }] },
+        { "op": "release", "target": "d2" },
+        { "op": "release", "target": "p2" },
+        { "op": "invoke", "target": "cn2", "member": "Open", "kind": "method", "args": [] },
+        { "op": "invoke", "target": "cn2", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT COUNT(*) AS Cnt FROM K AS a, K AS b, K AS c, K AS d, K AS e, K AS f, K AS g" }, { "type": "missing" }, { "type": "i4", "value": 17 }], "bind": "r2" },
+        { "op": "pause", "ms": 7000 },
+        { "op": "invoke", "target": "cn2", "member": "State", "kind": "propertyGet", "args": [] },
+        { "op": "invoke", "target": "r2", "member": "State", "kind": "propertyGet", "args": [] },
+        { "op": "invoke", "target": "r2", "member": "Close", "kind": "method", "args": [] },
+        { "op": "release", "target": "r2" },
+
+        { "op": "create", "progId": "ADODB.Recordset", "bind": "rfm" },
+        { "op": "advise", "target": "rfm", "eventIid": "{00001266-0000-0010-8000-00AA006D2EA4}", "name": "ev_rf_mta_to_sta", "crossApartmentPumpedSta": true },
+        { "op": "invoke", "target": "rfm", "member": "CursorLocation", "kind": "propertyPut", "args": [{ "type": "i4", "value": 3 }] },
+        { "op": "invoke", "target": "rfm", "member": "Open", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT a.ID AS x FROM K AS a, K AS b, K AS c, K AS d, K AS e, K AS f" }, { "type": "object", "name": "cn2" }, { "type": "i4", "value": 3 }, { "type": "i4", "value": 1 }, { "type": "i4", "value": 33 }] },
+        { "op": "pause", "ms": 4000 },
+        { "op": "invoke", "target": "rfm", "member": "State", "kind": "propertyGet", "args": [] },
+        { "op": "invoke", "target": "rfm", "member": "RecordCount", "kind": "propertyGet", "args": [] },
+        { "op": "invoke", "target": "rfm", "member": "Close", "kind": "method", "args": [] },
+        { "op": "pause", "ms": 200 },
+        { "op": "unadvise", "name": "ev_rf_mta_to_sta" },
+        { "op": "release", "target": "rfm" },
+
+        { "op": "invoke", "target": "cn2", "member": "Close", "kind": "method", "args": [] },
+        { "op": "pause", "ms": 200 },
+        { "op": "unadvise", "name": "ev_mta_to_sta" },
+        { "op": "release", "target": "cn2" }
+      ]
+    },
+
+    { "op": "release", "target": "eng" },
+    { "op": "observeModules", "label": "after-close" },
+    { "op": "observeFiles", "label": "after-close", "keep": false }
+  ]
+}
