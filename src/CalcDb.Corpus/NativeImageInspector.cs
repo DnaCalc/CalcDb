@@ -488,7 +488,7 @@ public static class NativeImageInspector
 
             // View 3: Verify every B-tree index on this table.
             VerifyTableIndexes(
-                bytes, source, d, pageCount, table, entry.Name, decodedRows, pageOwnership, verifiedSlotPages, findings);
+                bytes, source, d, profile.Format, pageCount, table, entry.Name, decodedRows, pageOwnership, verifiedSlotPages, findings);
 
             var inspected = new InspectedTable(entry, table, tableProps, decodedRows, isSystem);
             if (isSystem)
@@ -1490,6 +1490,7 @@ public static class NativeImageInspector
         ReadOnlySpan<byte> bytes,
         PageSource source,
         FormatDescriptor d,
+        FileFormat format,
         int pageCount,
         TableDefinition table,
         string tableName,
@@ -1598,8 +1599,10 @@ public static class NativeImageInspector
             }
 
             // Check index column codecs.
+            bool isAce2007 = format == FileFormat.Ace2007;
             bool isMSysObjects = table.FirstPage == MSysObjectsPage;
             bool isEmptyIndex = decodedRows.Count == 0 && leavesInOrder.All(static l => l.Entries.Length == 0);
+            bool allowCatalogUnsupportedSentinel = isAce2007 && isMSysObjects;
             var keyColumns = new ColumnDescriptor[phys.Columns.Count];
             bool allColumnsValid = true;
             string? unmodelledCodecCode = null;
@@ -1622,13 +1625,14 @@ public static class NativeImageInspector
                     // NotModelled.SortOrder (Unresolved) rather than a false fault.
                     // evidence/r-q109-ready-gate/sort-memo-indexing-and-collation-corners-accdb-mdb (88d96758fb.a1
                     // h9999 lang-9999.accdb): 0x9999/0 (IsCatalogOnlyUnsupportedSentinel) is admitted only on
-                    // MSysObjects (whose ASCII ParentIdName keys use General-Legacy weights) and on empty indexes
-                    // (e.g., T9.IX_S whose INSERTs all failed ACE 3228); non-empty user-table text indexes under
-                    // 0x9999/0 stay refused as NotModelled.SortOrder (Unresolved).
+                    // ACCDB 2007 MSysObjects (whose ASCII ParentIdName keys use General-Legacy weights) and on
+                    // empty ACCDB 2007 indexes (e.g., T9.IX_S whose INSERTs all failed ACE 3228); Jet 4 MDB and
+                    // non-empty user-table text indexes under 0x9999/0 stay refused as NotModelled.SortOrder (Unresolved).
                     bool supportedLocale = codecRefusal == KeyCodecRefusal.SortOrderNotModelled
                         && col.TextSort is { Version: 0 } localeSort
                         && (LocaleTextKeys.IsSupported(localeSort)
-                            || (LocaleTextKeys.IsCatalogOnlyUnsupportedSentinel(localeSort)
+                            || (isAce2007
+                                && LocaleTextKeys.IsCatalogOnlyUnsupportedSentinel(localeSort)
                                 && (isMSysObjects || isEmptyIndex)));
                     if (!supportedLocale)
                     {
@@ -1730,10 +1734,10 @@ public static class NativeImageInspector
                             rowValues,
                             out string? keyFail,
                             valuesByColumnOrdinal: true,
-                            allowCatalogUnsupportedSentinel: isMSysObjects);
+                            allowCatalogUnsupportedSentinel: allowCatalogUnsupportedSentinel);
                         if (expectedKey is null)
                         {
-                            if (TryDescribeUnrecordedLocaleKeyValue(keyColumns, rowValues, isMSysObjects, out string? sortReason))
+                            if (TryDescribeUnrecordedLocaleKeyValue(keyColumns, rowValues, allowCatalogUnsupportedSentinel, out string? sortReason))
                             {
                                 if (!reportedUnrecordedSortValue)
                                 {

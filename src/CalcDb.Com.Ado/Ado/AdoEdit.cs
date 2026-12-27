@@ -944,7 +944,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         {
             failure = Failure.NotModelled(
                 "NotModelled.AdoFieldAppendChunkArg",
-                $"Field.Value read on Memo column '{col.Name}' during AddNew after a failed odd-byte UI1 AppendChunk is not recorded");
+                $"Field.Value/ActualSize read on Memo column '{col.Name}' during AddNew after a failed odd-byte UI1 AppendChunk is not recorded");
             return null;
         }
         if (!editing && !isClientCursor && IsOptimisticKeyset)
@@ -2752,6 +2752,11 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkType", $"Field.AppendChunk on column '{col.Name}' (type {col.TypeCode}) is not recorded");
             return false;
         }
+        if (col.TypeCode == NativeTypes.Memo && _chunkFailedOddMemo is not null && _chunkFailedOddMemo.Contains(ordinal))
+        {
+            refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkArg", "Field.AppendChunk on Memo after a failed odd-byte UI1 AppendChunk in the same edit is not recorded");
+            return false;
+        }
         if (vt is VarType.Empty or VarType.I4)
         {
             if (_frame.Mode != EditMode.AddNew)
@@ -2909,11 +2914,6 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         }
 
         // NativeTypes.Memo
-        if (_chunkFailedOddMemo is not null && _chunkFailedOddMemo.Contains(ordinal))
-        {
-            refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkArg", "Field.AppendChunk on Memo after a failed odd-byte UI1 AppendChunk in the same edit is not recorded");
-            return false;
-        }
         if (vt == VarType.Null)
         {
             if (_frame.Mode != EditMode.AddNew)

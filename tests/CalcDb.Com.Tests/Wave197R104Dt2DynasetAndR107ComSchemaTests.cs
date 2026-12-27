@@ -27,8 +27,10 @@ namespace CalcDb.Com.Tests;
 /// <item><c>evidence/r-q101-ready-gate/sort-remaining-locales-and-collations-accdb-mdb</c>
 /// (<c>6c8cade405.a1</c> calls 28–31, 447): exact DAO error tuples and zero on-disk file creation for invalid
 /// <c>CreateDatabase</c> locales (<c>;BOGUS=1</c> 3424, <c>;LANGID=0x0000</c> 3228, <c>;LANGID=BAD</c> 3001) and
-/// <c>CompactDatabase</c> <c>0xFFFF</c> (3228 from <c>DAO.DbEngine</c>), while <c>;LANGID=0x9999</c> (which succeeds
-/// in ACE without kept page bytes in <c>6c8cade405.a1</c>) remains refused as <c>NotModelled.CreateLocale</c>.</item>
+/// <c>CompactDatabase</c> <c>0xFFFF</c> (3228 from <c>DAO.DbEngine</c>), plus <c>;LANGID=0x9999;CP=1252;COUNTRY=0</c>
+/// ACCDB 2007 (<c>Version="12.0"</c>, <c>CollatingOrder=39065</c>; backed by kept <c>h9999</c> in
+/// <c>evidence/r-q109-ready-gate/sort-memo-indexing-and-collation-corners-accdb-mdb</c> <c>88d96758fb.a1</c>) while
+/// keeping unrecorded <c>0x8888</c> and neighbouring <c>0x9999</c> spellings/options refused as <c>NotModelled.CreateLocale</c>.</item>
 /// <item><c>evidence/r-q107-ready-gate/ddl-fk-multi-unnamed-and-notnull-accdb-mdb</c> (<c>193db78bf7.a1</c>) and
 /// <c>evidence/r-q107-ready-gate/ddl-alter-column-and-constraint-edges-accdb-mdb</c> (<c>12d4695c51.a1</c>):
 /// <c>adSchemaForeignKeys(27)</c> <c>CASCADE</c> (<c>Attributes = 4352 = 0x1100</c>) rules and
@@ -136,7 +138,7 @@ public sealed unsafe class Wave197R104Dt2DynasetAndR107ComSchemaTests : ComManag
     // =========================================================================
 
     [Fact]
-    public void CreateDatabase_and_CompactDatabase_invalid_locales_match_r_q101_errors_and_keep_0x9999_refused()
+    public void CreateDatabase_and_CompactDatabase_locales_match_r_q101_errors_and_lang9999_sentinel()
     {
         // evidence/r-q101-ready-gate/sort-remaining-locales-and-collations-accdb-mdb (6c8cade405.a1 calls 28-31, 447).
         DBEngineObject eng = CreateDaoEngine(fresh: true);
@@ -755,19 +757,32 @@ public sealed unsafe class Wave197R104Dt2DynasetAndR107ComSchemaTests : ComManag
                 errorInfo: false);
             AssertSingleEngineError(eng, 3228, "DAO.Database", DaoErrors.CollatingSequenceNotSupported);
 
-            // Field.CollatingOrder on 0x9999 is not recorded in 88d96758fb.a1 or 6c8cade405.a1 and stays refused.
+            // Field.CollatingOrder on 0x9999 (both base column and computed expression column) is unrecorded and stays refused.
             DispatchObject tdefs = Recover<DispatchObject>(Ok(Get(db, "TableDefs")));
             DispatchObject t9 = Recover<DispatchObject>(Ok(Get(tdefs, "Item", "T9")));
             DispatchObject flds = Recover<DispatchObject>(Ok(Get(t9, "Fields")));
             DispatchObject fS = Recover<DispatchObject>(Ok(Get(flds, "Item", "S")));
             AssertNotModelled(Get(fS, "CollatingOrder"), "NotModelled.FieldCollatingOrder");
+
+            DispatchObject rsExpr = Recover<DispatchObject>(Ok(Method(db, "OpenRecordset", "SELECT 'x' AS E FROM T9", 4)));
+            try
+            {
+                DispatchObject exprFields = Recover<DispatchObject>(Ok(Get(rsExpr, "Fields")));
+                DispatchObject fE = Recover<DispatchObject>(Ok(Get(exprFields, "Item", "E")));
+                AssertNotModelled(Get(fE, "CollatingOrder"), "NotModelled.FieldCollatingOrder");
+            }
+            finally
+            {
+                Ok(Method(rsExpr, "Close"));
+            }
         }
         finally
         {
             Ok(Method(db, "Close"));
         }
 
-        // Negative boundaries: Jet 4 MDB (64), Option=256, password, unrecorded 0x8888, and CompactDatabase 0x9999 stay refused.
+        // Negative boundaries: Jet 4 MDB (64), Option=256, omitted Option, non-exact spelling (decimal/lowercase/extra key),
+        // password, and CompactDatabase 0x9999 stay refused.
         string mdb9999 = TempPath(".mdb");
         AssertNotModelled(Method(eng, "CreateDatabase", mdb9999, ";LANGID=0x9999;CP=1252;COUNTRY=0", DbVersion40), "NotModelled.CreateLocale");
         Assert.False(File.Exists(mdb9999));
@@ -775,6 +790,18 @@ public sealed unsafe class Wave197R104Dt2DynasetAndR107ComSchemaTests : ComManag
         string v256 = TempPath(".accdb");
         AssertNotModelled(Method(eng, "CreateDatabase", v256, ";LANGID=0x9999;CP=1252;COUNTRY=0", 256), "NotModelled.CreateLocale");
         Assert.False(File.Exists(v256));
+
+        string omittedOpt = TempPath(".accdb");
+        AssertNotModelled(Method(eng, "CreateDatabase", omittedOpt, ";LANGID=0x9999;CP=1252;COUNTRY=0"), "NotModelled.CreateLocale");
+        Assert.False(File.Exists(omittedOpt));
+
+        string decLang = TempPath(".accdb");
+        AssertNotModelled(Method(eng, "CreateDatabase", decLang, ";LANGID=39321;CP=1252;COUNTRY=0", DbVersion120), "NotModelled.CreateLocale");
+        Assert.False(File.Exists(decLang));
+
+        string extraKey = TempPath(".accdb");
+        AssertNotModelled(Method(eng, "CreateDatabase", extraKey, ";LANGID=0x9999;CP=1252;COUNTRY=0;FOO=bar", DbVersion120), "NotModelled.CreateLocale");
+        Assert.False(File.Exists(extraKey));
 
         string pwd9999 = TempPath(".accdb");
         AssertNotModelled(Method(eng, "CreateDatabase", pwd9999, ";LANGID=0x9999;CP=1252;COUNTRY=0;PWD=secret", DbVersion120), "NotModelled.CreateLocale");

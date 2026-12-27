@@ -1894,6 +1894,32 @@ public sealed class NativeImageComparisonTests(ITestOutputHelper output)
         Assert.DoesNotContain(nonEmptyReport.Findings, f => f.Severity == StructuralSeverity.Fault);
         Assert.Contains(nonEmptyReport.Findings, f => f.Severity == StructuralSeverity.Unresolved && f.Code == "NotModelled.SortOrder");
         Assert.False(nonEmptyReport.IsValid);
+
+        // Negative boundary (Gate 4 Finding #2): Jet 4 MDB with MSysObjects patched to 0x9999/0 MUST remain NotModelled.SortOrder (Unresolved).
+        byte[] mdbLang9999 = [.. Bytes(MdbCatEmpty)];
+        Span<byte> mdbPg2 = mdbLang9999.AsSpan(2 * d.PageSize, d.PageSize);
+        int mdbRIdx = (int)d.TableDef.RealIndexCount.Read(mdbPg2);
+        int mdbCols = (int)d.TableDef.ColumnCount.Read(mdbPg2);
+        int mdbColBase = d.TableDef.RealIndexRecordsOffset + (mdbRIdx * d.TableDef.RealIndexRecordBytes);
+        int mdbSortOff = d.Column.SortIdentifier.Offset;
+        int mdbPatched = 0;
+        for (int c = 0; c < mdbCols; c++)
+        {
+            int entryOff = mdbColBase + (c * d.Column.BlockBytes);
+            if (mdbPg2[entryOff] is NativeTypes.Text or NativeTypes.Memo)
+            {
+                mdbPg2[entryOff + mdbSortOff] = 0x99;
+                mdbPg2[entryOff + mdbSortOff + 1] = 0x99;
+                mdbPg2[entryOff + mdbSortOff + 2] = 0x00;
+                mdbPg2[entryOff + mdbSortOff + 3] = 0x00;
+                mdbPatched++;
+            }
+        }
+        Assert.True(mdbPatched > 0);
+        NativeImageReport mdbReport = NativeImageInspector.VerifyStandalone(mdbLang9999);
+        Assert.DoesNotContain(mdbReport.Findings, f => f.Severity == StructuralSeverity.Fault);
+        Assert.Contains(mdbReport.Findings, f => f.Severity == StructuralSeverity.Unresolved && f.Code == "NotModelled.SortOrder");
+        Assert.False(mdbReport.IsValid);
     }
 
     [Theory]

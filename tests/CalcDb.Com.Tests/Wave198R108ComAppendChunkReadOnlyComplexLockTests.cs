@@ -302,7 +302,19 @@ public sealed unsafe class Wave198R108ComAppendChunkReadOnlyComplexLockTests : C
             {
                 DispatchObject flds = Recover<DispatchObject>(Ok(Get(rkNeg, "Fields")));
                 AdoFieldObject fId = Recover<AdoFieldObject>(Ok(Get(flds, "Item", "ID")));
+                AdoFieldObject fB = Recover<AdoFieldObject>(Ok(Get(flds, "Item", "B")));
                 AdoFieldObject fM = Recover<AdoFieldObject>(Ok(Get(flds, "Item", "M")));
+
+                // Move to row 4 (ID=4, M=""): GetChunk on empty Memo without prior OLE GetChunk refuses AdoGetChunkMemoFirstOnRow;
+                // after OLE GetChunk, first Memo GetChunk returns VT_NULL, and a second GetChunk refuses AdoGetChunkMemoFullOrOverread.
+                while (Int32Value(Ok(Get(fId, "Value"))) != 4)
+                {
+                    Ok(Method(rkNeg, "MoveNext"));
+                }
+                AssertNotModelled(Method(fM, "GetChunk", 16), "NotModelled.AdoGetChunkMemoFirstOnRow");
+                Assert.Equal(new byte[] { 0x41, 0x42 }, BytesValue(Ok(Method(fB, "GetChunk", 16))));
+                AssertIsNull(Ok(Method(fM, "GetChunk", 16)));
+                AssertNotModelled(Method(fM, "GetChunk", 16), "NotModelled.AdoGetChunkMemoFullOrOverread");
 
                 // Move to row 6 (ID=6, M=NULL): GetChunk on a truly NULL Memo stays refused by name.
                 while (Int32Value(Ok(Get(fId, "Value"))) != 6)
@@ -311,14 +323,16 @@ public sealed unsafe class Wave198R108ComAppendChunkReadOnlyComplexLockTests : C
                 }
                 AssertNotModelled(Method(fM, "GetChunk", 16), "NotModelled.AdoGetChunkMemoNullOrEmpty");
 
-                // Odd-byte UI1 Memo failure during AddNew refuses mid-edit Value read, Value put, and subsequent AppendChunk.
+                // Odd-byte UI1 Memo failure during AddNew refuses mid-edit Value/ActualSize read, Value put, and ANY subsequent AppendChunk (including VT_I4 / VT_EMPTY).
                 Ok(Method(rkNeg, "AddNew"));
                 Ok(Put(fId, "Value", 99));
                 Failure oddErr = Fail(Method(fM, "AppendChunk", new byte[] { 0x41, 0x00, 0x42 }));
                 Assert.Equal(HResultFail, oddErr.Scode);
                 AssertNotModelled(Get(fM, "Value"), "NotModelled.AdoFieldAppendChunkArg");
+                AssertNotModelled(Get(fM, "ActualSize"), "NotModelled.AdoFieldAppendChunkArg");
                 AssertNotModelled(Put(fM, "Value", "x"), "NotModelled.AdoFieldPutAfterAppendChunk");
                 AssertNotModelled(Method(fM, "AppendChunk", "x"), "NotModelled.AdoFieldAppendChunkArg");
+                AssertNotModelled(Method(fM, "AppendChunk", 42), "NotModelled.AdoFieldAppendChunkArg");
                 Ok(Method(rkNeg, "CancelUpdate"));
 
                 // Odd-byte UI1 Memo after a prior valid chunk stays refused by name.

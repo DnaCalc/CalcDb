@@ -2137,6 +2137,19 @@ internal sealed unsafe class WorkspaceObject : DaoObject
     /// </summary>
     internal static bool IsRecordedAccdbByRefOption(ReadOnlySpan<nint> args)
     {
+        if (args.Length > 1 && args[1] != 0)
+        {
+            NativeVariant rawLoc = ByRefValues.Dereference(Args.Cell(args[1]));
+            if (rawLoc.Type == VarType.Bstr && rawLoc.Pointer != 0)
+            {
+                ReadOnlySpan<char> locText = Bstrs.Chars(rawLoc.Pointer);
+                if (locText.Contains("9999", StringComparison.OrdinalIgnoreCase)
+                    || locText.Contains("39321", StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+            }
+        }
         if (args.Length <= 2 || args[2] == 0)
         {
             return true;
@@ -2780,19 +2793,26 @@ internal sealed unsafe class WorkspaceObject : DaoObject
                 "NotModelled.CreateLocale",
                 $"CreateDatabase with invalid-locale sentinel 0xFFFF and Option=256 ('{locale}') is not recorded"));
         }
-        if (sortOrder == NewDatabaseRequest.UnsupportedLang9999Sort
-            && (format != FileFormat.Ace2007
-                || requestedOption256
-                || password is not null
-                || encryptJet4
-                || !hasCodePage
-                || !hasCountry
-                || parsedCodePage != NewDatabaseRequest.WesternCodePage
-                || parsedCountry != 0))
+        if (sortOrder == NewDatabaseRequest.UnsupportedLang9999Sort)
         {
-            return CallResult.Fail(Failure.NotModelled(
-                "NotModelled.CreateLocale",
-                $"CreateDatabase with unsupported-OS sentinel locale '{locale}': only ACCDB Option=128/omitted ';LANGID=0x9999;CP=1252;COUNTRY=0' without password is recorded"));
+            // evidence/r-q109-ready-gate/sort-memo-indexing-and-collation-corners-accdb-mdb (88d96758fb.a1 call 6) &
+            // evidence/r-q101-ready-gate/sort-remaining-locales-and-collations-accdb-mdb (6c8cade405.a1 call 31):
+            // only exact ';LANGID=0x9999;CP=1252;COUNTRY=0' with explicit VT_I4 Option=128 on ACCDB 2007 is recorded.
+            bool isExplicitI4Option128 = args.Length > 2
+                && args[2] != 0
+                && (VarType)Args.Cell(args[2])->Vt == VarType.I4
+                && (int)Args.Cell(args[2])->Int64 == 128;
+            if (format != FileFormat.Ace2007
+                || requestedOption256
+                || !isExplicitI4Option128
+                || !string.Equals(locale, ";LANGID=0x9999;CP=1252;COUNTRY=0", StringComparison.Ordinal)
+                || password is not null
+                || encryptJet4)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.CreateLocale",
+                    $"CreateDatabase with unsupported-OS sentinel locale '{locale}': only ACCDB 2007 exact ';LANGID=0x9999;CP=1252;COUNTRY=0' with explicit VT_I4 Option=128 without password is recorded"));
+            }
         }
         if (sortOrder == NewDatabaseRequest.GermanPhonebookSort
             && (requestedOption256 || !hasCodePage || !hasCountry || parsedCodePage != 1252 || parsedCountry != 0))
