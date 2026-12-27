@@ -7,6 +7,9 @@ namespace CalcDb.Corpus;
 
 public static partial class CallTraceComparison
 {
+    private const string AdoConnectionIid = "{00001550-0000-0010-8000-00AA006D2EA4}";
+    private const string AdoPropertiesIid = "{00000504-0000-0010-8000-00AA006D2EA4}";
+    private const string AdoPropertyIid = "{00000503-0000-0010-8000-00AA006D2EA4}";
     private const string AdoFieldsIid = "{00001564-0000-0010-8000-00AA006D2EA4}";
     private const string AdoFieldIid = "{00001569-0000-0010-8000-00AA006D2EA4}";
     private const string AdoxCatalogIid = "{00000603-0000-0010-8000-00AA006D2EA4}";
@@ -14,11 +17,16 @@ public static partial class CallTraceComparison
     private const string AdoxViewsIid = "{00000614-0000-0010-8000-00AA006D2EA4}";
     private const string AdoxProceduresIid = "{00000626-0000-0010-8000-00AA006D2EA4}";
 
+    private const string DaoDatabaseIid = "{00000071-0000-0010-8000-00AA006D2EA4}";
     private const string DaoTableDefIid = "{00000049-0000-0010-8000-00AA006D2EA4}";
     private const string DaoTableDefsIid = "{0000004B-0000-0010-8000-00AA006D2EA4}";
     private const string DaoQueryDefIid = "{00000079-0000-0010-8000-00AA006D2EA4}";
     private const string DaoQueryDefsIid = "{0000007B-0000-0010-8000-00AA006D2EA4}";
+    private const string DaoContainersIid = "{00000095-0000-0010-8000-00AA006D2EA4}";
+    private const string DaoContainerIid = "{00000091-0000-0010-8000-00AA006D2EA4}";
+    private const string DaoDocumentsIid = "{0000009B-0000-0010-8000-00AA006D2EA4}";
     private const string DaoDocumentIid = "{00000099-0000-0010-8000-00AA006D2EA4}";
+    private const string DaoPropertiesIid = "{00000029-0000-0010-8000-00AA006D2EA4}";
     private const string DaoPropertyIid = "{00000027-0000-0010-8000-00AA006D2EA4}";
     private const string DaoFieldsIid = "{00000053-0000-0010-8000-00AA006D2EA4}";
     private const string DaoFieldIid = "{00000051-0000-0010-8000-00AA006D2EA4}";
@@ -48,32 +56,34 @@ public static partial class CallTraceComparison
     /// Normalize live wall-clock <c>VT_DATE</c> (<c>vt == 7</c>) call results whose bits necessarily differ between
     /// runs (<see cref="LiveClockValuesNormalization"/>):
     /// <list type="number">
-    /// <item>ADO <c>OpenSchema(16)</c> (<c>adSchemaProcedures</c>), <c>OpenSchema(20)</c> (<c>adSchemaTables</c>), and
-    /// <c>OpenSchema(23)</c> (<c>adSchemaViews</c>) <c>DATE_CREATED</c> and <c>DATE_MODIFIED</c> values (via
-    /// <c>Field.Value</c> or <c>GetRows</c>) when the capture created a database or catalog object earlier in the run
+    /// <item>ADO <c>OpenSchema(16)</c> (<c>adSchemaProcedures</c>), <c>OpenSchema(20)</c> (<c>adSchemaTables</c>;
+    /// 9-column <c>DATE_CREATED</c>/<c>DATE_MODIFIED</c> layout in <c>evidence/r-q54-excl-ddl-ix-cmd/ado-openschema-accdb</c>),
+    /// and <c>OpenSchema(23)</c> (<c>adSchemaViews</c>) <c>DATE_CREATED</c> and <c>DATE_MODIFIED</c> values (via
+    /// <c>Field.Value</c> or <c>GetRows</c>) on a database created or catalog-mutated earlier in the run
     /// (<c>evidence/r-q111-ready-gate/ado-openschema-extended-and-command-refresh-accdb-mdb</c> <c>46c36f97ba.a1</c>
     /// calls <c>87</c>/<c>92[0..1].1[6..7].0</c>, <c>95</c>/<c>100[0].1[7..8].0</c>, <c>255</c>/<c>260[0..1].1[6..7].0</c>,
     /// <c>263</c>/<c>268[0].1[7..8].0</c>).</item>
-    /// <item>DAO <c>DateCreated</c> and <c>LastUpdated</c> property values (via <c>Property.Value</c> or direct
-    /// <c>_TableDef</c>/<c>_QueryDef</c>/<c>Document</c> getter) when the capture created a database or catalog object
-    /// earlier in the run (<c>evidence/r-q-fmt-sort/query-props-accdb</c> <c>06338a8d15.a1</c> calls
-    /// <c>65[0..7].5[1..2].2</c>).</item>
-    /// <item>SQL <c>SELECT ..., Now() [AS alias] ...</c> projection column <c>Field.Value</c> results
-    /// (<c>evidence/r-ado-1b/fields-meta-expressions</c> <c>79b112b382.a1</c> calls <c>15</c>/<c>21[0].1[17].0</c>,
-    /// <c>32</c>/<c>38[0].1[17].0</c>).</item>
+    /// <item>DAO <c>DateCreated</c> and <c>LastUpdated</c> property values on <c>_TableDef</c>/<c>_QueryDef</c>/<c>Document</c>
+    /// (via <c>Property.Value</c> or direct getter) for a database created or catalog-mutated earlier in the run
+    /// (<c>evidence/r-q-fmt-sort/query-props-accdb</c> <c>06338a8d15.a1</c> calls <c>65[0..7].5[1..2].2</c>).</item>
+    /// <item>SQL <c>SELECT ..., Now() [AS alias] ...</c> (non-<c>UNION</c>, non-shadowed) projection column
+    /// <c>Field.Value</c> results (<c>evidence/r-ado-1b/fields-meta-expressions</c> <c>79b112b382.a1</c> calls
+    /// <c>15</c>/<c>21[0].1[17].0</c>, <c>32</c>/<c>38[0].1[17].0</c>).</item>
     /// </list>
-    /// Both captures must independently prove the exact live-clock slot and return valid finite modern <c>VT_DATE</c>
-    /// values (<c>[36526.0, 73051.0]</c>) with <c>hr=0x00000000</c>.
+    /// Both captures must independently prove the exact live-clock slot (scoped per database path for catalog dates)
+    /// and return valid finite modern <c>VT_DATE</c> values (<c>[36526.0, 73051.0]</c>) with <c>hr=0x00000000</c>.
     /// </summary>
     private static void NormalizeLiveClockValues(
         CaptureEvent[] expectedEvents,
         CaptureEvent[] actualEvents,
         JsonNode[] expectedNodes,
         JsonNode[] actualNodes,
+        string oracleAttemptDirectory,
+        string candidateAttemptDirectory,
         List<string> notes)
     {
-        var expTracker = new LiveClockCaptureTracker();
-        var actTracker = new LiveClockCaptureTracker();
+        var expTracker = new LiveClockCaptureTracker(oracleAttemptDirectory);
+        var actTracker = new LiveClockCaptureTracker(candidateAttemptDirectory);
         int openSchemaNormalized = 0;
         int daoPropNormalized = 0;
         int sqlNowNormalized = 0;
@@ -81,8 +91,8 @@ public static partial class CallTraceComparison
         int minLen = Math.Min(expectedEvents.Length, actualEvents.Length);
         for (int i = 0; i < minLen; i++)
         {
-            LiveClockValueKind expKind = expTracker.Observe(expectedEvents[i], out int expSchemaId);
-            LiveClockValueKind actKind = actTracker.Observe(actualEvents[i], out int actSchemaId);
+            LiveClockValueKind expKind = expTracker.Observe(expectedEvents, i, out int expSchemaId);
+            LiveClockValueKind actKind = actTracker.Observe(actualEvents, i, out int actSchemaId);
 
             if (expKind == LiveClockValueKind.None || expKind != actKind)
             {
@@ -360,9 +370,12 @@ public static partial class CallTraceComparison
     private static bool IsIdentChar(char c) => char.IsLetterOrDigit(c) || c == '_';
 
     /// <summary>
-    /// Extracts 0-based column ordinals and optional aliases of bare <c>Now()</c> projection items from a top-level
-    /// <c>SELECT ... [FROM ...]</c> query (<c>evidence/r-ado-1b/fields-meta-expressions</c> <c>79b112b382.a1</c>
-    /// calls <c>15</c>, <c>32</c>). Returns <c>false</c> for non-SELECT SQL or queries with no bare <c>Now()</c> item.
+    /// Extracts 0-based column ordinals and non-shadowed aliases of bare <c>Now()</c> projection items from a
+    /// non-<c>UNION</c>, non-<c>INTO</c> top-level <c>SELECT ... [FROM ...]</c> query
+    /// (<c>evidence/r-ado-1b/fields-meta-expressions</c> <c>79b112b382.a1</c> calls <c>15</c>, <c>32</c>).
+    /// Returns <c>false</c> for non-<c>SELECT</c>, <c>UNION</c>, <c>SELECT ... INTO</c>, or queries with no bare
+    /// <c>Now()</c> item; refuses alias lookup whenever an earlier non-<c>Now()</c> column or wildcard (<c>*</c>)
+    /// could shadow the alias.
     /// </summary>
     private static bool TryFindNowSelectColumns(string sql, out NowColumnSet columns)
     {
@@ -397,12 +410,13 @@ public static partial class CallTraceComparison
             break;
         }
 
-        // Split top-level projection items until top-level FROM, INTO, UNION, or ';'.
+        // Split top-level projection items until top-level FROM or ';'; immediately reject INTO / UNION.
         var items = new List<string>();
         int itemStart = pos;
         int depth = 0;
         char quote = '\0';
         bool inBracket = false;
+        bool stoppedAtFrom = false;
         while (pos < span.Length)
         {
             char ch = span[pos];
@@ -470,12 +484,17 @@ public static partial class CallTraceComparison
                 {
                     break;
                 }
-                if ((pos == itemStart || !IsIdentChar(span[pos - 1]))
-                    && (StartsWithKeyword(span[pos..], "FROM")
-                        || StartsWithKeyword(span[pos..], "INTO")
-                        || StartsWithKeyword(span[pos..], "UNION")))
+                if (pos == itemStart || !IsIdentChar(span[pos - 1]))
                 {
-                    break;
+                    if (StartsWithKeyword(span[pos..], "INTO") || StartsWithKeyword(span[pos..], "UNION"))
+                    {
+                        return false;
+                    }
+                    if (StartsWithKeyword(span[pos..], "FROM"))
+                    {
+                        stoppedAtFrom = true;
+                        break;
+                    }
                 }
             }
             pos++;
@@ -487,8 +506,16 @@ public static partial class CallTraceComparison
         }
         items.Add(span[itemStart..pos].ToString());
 
+        // Gate 4 Finding 1: scan past FROM so any top-level UNION branch (whose later rows may carry deterministic
+        // dates) disqualifies the entire query from live-clock Now() normalization.
+        if (stoppedAtFrom && ContainsTopLevelUnion(span[pos..]))
+        {
+            return false;
+        }
+
         HashSet<int>? ordinals = null;
         HashSet<string>? aliases = null;
+        var earlierNonNowNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         bool sawWildcard = false;
 
         for (int idx = 0; idx < items.Count; idx++)
@@ -507,15 +534,29 @@ public static partial class CallTraceComparison
             SplitSelectItemAlias(item, out ReadOnlySpan<char> expr, out string? alias);
             if (IsBareNowCall(expr))
             {
-                ordinals ??= [];
-                aliases ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                if (!sawWildcard)
+                // Gate 4 Finding 4: once a wildcard appeared earlier, neither ordinal nor alias is safe (unknown table
+                // columns may shadow the alias); also skip aliases already claimed by an earlier non-Now() column.
+                if (sawWildcard)
                 {
-                    ordinals.Add(idx);
+                    continue;
                 }
+                ordinals ??= [];
+                ordinals.Add(idx);
+                if (!string.IsNullOrEmpty(alias) && !earlierNonNowNames.Contains(alias))
+                {
+                    aliases ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    aliases.Add(alias);
+                }
+            }
+            else
+            {
                 if (!string.IsNullOrEmpty(alias))
                 {
-                    aliases.Add(alias);
+                    earlierNonNowNames.Add(alias);
+                }
+                else if (TryExtractSimpleColumnName(expr, out string colName))
+                {
+                    earlierNonNowNames.Add(colName);
                 }
             }
         }
@@ -525,6 +566,98 @@ public static partial class CallTraceComparison
             return false;
         }
         columns = new NowColumnSet(ordinals, aliases ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+        return true;
+    }
+
+    private static bool ContainsTopLevelUnion(ReadOnlySpan<char> tail)
+    {
+        int depth = 0;
+        char quote = '\0';
+        bool inBracket = false;
+        for (int i = 0; i < tail.Length; i++)
+        {
+            char ch = tail[i];
+            if (quote != '\0')
+            {
+                if (ch == quote)
+                {
+                    if (i + 1 < tail.Length && tail[i + 1] == quote)
+                    {
+                        i++;
+                        continue;
+                    }
+                    quote = '\0';
+                }
+                continue;
+            }
+            if (inBracket)
+            {
+                if (ch == ']')
+                {
+                    inBracket = false;
+                }
+                continue;
+            }
+            if (ch is '\'' or '"' or '#')
+            {
+                quote = ch;
+                continue;
+            }
+            if (ch == '[')
+            {
+                inBracket = true;
+                continue;
+            }
+            if (ch == '(')
+            {
+                depth++;
+                continue;
+            }
+            if (ch == ')')
+            {
+                if (depth > 0)
+                {
+                    depth--;
+                }
+                continue;
+            }
+            if (depth == 0
+                && (i == 0 || !IsIdentChar(tail[i - 1]))
+                && StartsWithKeyword(tail[i..], "UNION"))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool TryExtractSimpleColumnName(ReadOnlySpan<char> expr, out string name)
+    {
+        expr = expr.Trim();
+        int lastDot = expr.LastIndexOf('.');
+        if (lastDot >= 0 && lastDot + 1 < expr.Length)
+        {
+            expr = expr[(lastDot + 1)..].Trim();
+        }
+        if (expr.Length >= 2 && expr[0] == '[' && expr[^1] == ']')
+        {
+            name = expr[1..^1].ToString();
+            return name.Length > 0;
+        }
+        if (expr.Length == 0)
+        {
+            name = "";
+            return false;
+        }
+        for (int i = 0; i < expr.Length; i++)
+        {
+            if (!IsIdentChar(expr[i]))
+            {
+                name = "";
+                return false;
+            }
+        }
+        name = expr.ToString();
         return true;
     }
 
@@ -638,22 +771,74 @@ public static partial class CallTraceComparison
         return tail.Length >= 2 && tail[0] == '(' && tail[^1] == ')' && tail[1..^1].Trim().IsEmpty;
     }
 
-    private sealed class LiveClockCaptureTracker
+    private static string? TryExtractDataSourceFromConnectionString(string connStr)
     {
+        ReadOnlySpan<char> span = connStr.AsSpan();
+        int pos = 0;
+        while (pos < span.Length)
+        {
+            int semi = span[pos..].IndexOf(';');
+            ReadOnlySpan<char> part = semi < 0 ? span[pos..] : span.Slice(pos, semi);
+            int eq = part.IndexOf('=');
+            if (eq > 0)
+            {
+                ReadOnlySpan<char> key = part[..eq].Trim();
+                if (key.Equals("Data Source", StringComparison.OrdinalIgnoreCase)
+                    || key.Equals("DBQ", StringComparison.OrdinalIgnoreCase))
+                {
+                    ReadOnlySpan<char> val = part[(eq + 1)..].Trim();
+                    if (val.Length >= 2 && ((val[0] == '"' && val[^1] == '"') || (val[0] == '\'' && val[^1] == '\'')))
+                    {
+                        val = val[1..^1].Trim();
+                    }
+                    return val.IsEmpty ? null : val.ToString();
+                }
+            }
+            if (semi < 0)
+            {
+                break;
+            }
+            pos += semi + 1;
+        }
+        return null;
+    }
+
+    private sealed class LiveClockCaptureTracker(string attemptDirectory)
+    {
+        private readonly string _attemptBackslash = attemptDirectory.TrimEnd('\\', '/').Replace('/', '\\');
+        private readonly string _attemptForward = attemptDirectory.TrimEnd('\\', '/').Replace('\\', '/');
+
         private readonly Dictionary<string, string> _bindTypeIid = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, string> _dbPathByBind = new(StringComparer.Ordinal);
+        private readonly HashSet<string> _liveCatalogWriteDbPaths = new(StringComparer.OrdinalIgnoreCase);
+
+        // ADO Connection -> Properties -> Property("Data Source") parent chain for extracting the connection's DB path.
+        private readonly Dictionary<string, string> _adoPropsOwnerConn = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, string> _adoDataSourcePropOwnerConn = new(StringComparer.Ordinal);
+
+        // OpenSchema(16/20/23) tracking + Recordset -> Fields -> Field parent chain for cascading invalidation.
         private readonly Dictionary<string, int> _openSchemaByRsBind = new(StringComparer.Ordinal);
         private readonly Dictionary<string, int> _openSchemaByFieldsBind = new(StringComparer.Ordinal);
         private readonly HashSet<string> _openSchemaDateFieldBinds = new(StringComparer.Ordinal);
+
+        // DAO TableDef/QueryDef/Document -> Properties -> Property("DateCreated"/"LastUpdated") chain.
+        private readonly HashSet<string> _daoCatalogPropsBinds = new(StringComparer.Ordinal);
+        private readonly HashSet<string> _daoCatalogPropBinds = new(StringComparer.Ordinal);
         private readonly HashSet<string> _daoLiveClockPropBinds = new(StringComparer.Ordinal);
+
+        // SQL SELECT Now() tracking + Recordset -> Fields -> Field parent chain.
         private readonly Dictionary<string, NowColumnSet> _nowColsByRsBind = new(StringComparer.Ordinal);
         private readonly Dictionary<string, NowColumnSet> _nowColsByFieldsBind = new(StringComparer.Ordinal);
         private readonly HashSet<string> _nowFieldBinds = new(StringComparer.Ordinal);
 
-        private bool _hasLiveCatalogWrite;
+        // Parent-child links so Close / Open / Release / rebind cascade-invalidate child Fields / Field bindings.
+        private readonly Dictionary<string, string> _fieldsOwnerRs = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, string> _fieldOwnerFields = new(StringComparer.Ordinal);
 
-        public LiveClockValueKind Observe(CaptureEvent e, out int schemaId)
+        public LiveClockValueKind Observe(CaptureEvent[] events, int index, out int schemaId)
         {
             schemaId = 0;
+            CaptureEvent e = events[index];
             switch (e)
             {
                 case CreateEvent create when !string.IsNullOrEmpty(create.Bind):
@@ -666,6 +851,25 @@ public static partial class CallTraceComparison
 
                 case ReleaseEvent release when !string.IsNullOrEmpty(release.Target):
                     ClearBind(release.Target);
+                    return LiveClockValueKind.None;
+
+                case EnumEvent en when en.ProgramPath.EndsWith(".next", StringComparison.Ordinal)
+                    && en.Steps.Count > 0
+                    && en.Steps[0].Op == "Next"
+                    && en.Steps[0].Hresult == EvidenceSlim.SOk
+                    && en.Steps[0].Fetched > 0:
+                    if (TryFindEnumItemReleaseBind(events, index, en.ProgramPath) is { } enumBind)
+                    {
+                        ClearBind(enumBind);
+                        if (en.Steps[0].Item?.TypeIid is { Length: > 0 } itemIid)
+                        {
+                            _bindTypeIid[enumBind] = itemIid;
+                        }
+                        if (_dbPathByBind.TryGetValue(en.Target, out string? enumParentDb))
+                        {
+                            _dbPathByBind[enumBind] = enumParentDb;
+                        }
+                    }
                     return LiveClockValueKind.None;
 
                 case InvokeEvent inv:
@@ -682,6 +886,7 @@ public static partial class CallTraceComparison
             bool ok = string.Equals(inv.InvokeHresult, EvidenceSlim.SOk, StringComparison.OrdinalIgnoreCase);
             string target = inv.Target ?? "";
             _bindTypeIid.TryGetValue(target, out string? targetIid);
+            _dbPathByBind.TryGetValue(target, out string? targetDbPath);
 
             LiveClockValueKind resultKind = LiveClockValueKind.None;
 
@@ -690,11 +895,11 @@ public static partial class CallTraceComparison
             {
                 if (string.Equals(inv.Member, "Value", StringComparison.OrdinalIgnoreCase) && inv.Args.Count == 0)
                 {
-                    if (_hasLiveCatalogWrite && _openSchemaDateFieldBinds.Contains(target))
+                    if (_openSchemaDateFieldBinds.Contains(target) && IsLiveCatalogWritePath(targetDbPath))
                     {
                         resultKind = LiveClockValueKind.OpenSchemaDateField;
                     }
-                    else if (_hasLiveCatalogWrite && _daoLiveClockPropBinds.Contains(target))
+                    else if (_daoLiveClockPropBinds.Contains(target) && IsLiveCatalogWritePath(targetDbPath))
                     {
                         resultKind = LiveClockValueKind.DaoCatalogDateProperty;
                     }
@@ -704,8 +909,8 @@ public static partial class CallTraceComparison
                     }
                 }
                 else if (string.Equals(inv.Member, "GetRows", StringComparison.OrdinalIgnoreCase)
-                    && _hasLiveCatalogWrite
                     && _openSchemaByRsBind.TryGetValue(target, out int activeSchema)
+                    && IsLiveCatalogWritePath(targetDbPath)
                     && (inv.Args.Count < 3 || inv.Args[2].Vt is 0 or 10))
                 {
                     schemaId = activeSchema;
@@ -714,39 +919,90 @@ public static partial class CallTraceComparison
                 else if (IsDaoLiveClockPropertyName(inv.Member)
                     && inv.Flags == 2
                     && inv.Args.Count == 0
-                    && _hasLiveCatalogWrite
+                    && IsLiveCatalogWritePath(targetDbPath)
                     && targetIid is not null
-                    && (string.Equals(targetIid, DaoTableDefIid, StringComparison.OrdinalIgnoreCase)
-                        || string.Equals(targetIid, DaoQueryDefIid, StringComparison.OrdinalIgnoreCase)
-                        || string.Equals(targetIid, DaoDocumentIid, StringComparison.OrdinalIgnoreCase)))
+                    && IsDaoCatalogObjectIid(targetIid))
                 {
                     resultKind = LiveClockValueKind.DaoCatalogDateProperty;
                 }
             }
 
-            // 2. Update live-catalog-write flag from successful DDL / creation calls.
-            if (ok && !_hasLiveCatalogWrite)
+            // 2. Track per-database paths and per-database live catalog writes.
+            string? createdOrOpenedDbPath = null;
+            if (ok)
             {
                 if (string.Equals(inv.Member, "CreateDatabase", StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(inv.Member, "CreateQueryDef", StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(inv.Member, "CreateTableDef", StringComparison.OrdinalIgnoreCase))
+                    && inv.Args.Count >= 1
+                    && TryReadCapturedBstr(inv.Args[0], out string rawCreatePath))
                 {
-                    _hasLiveCatalogWrite = true;
+                    createdOrOpenedDbPath = NormalizeDbPath(rawCreatePath);
+                    _liveCatalogWriteDbPaths.Add(createdOrOpenedDbPath);
+                }
+                else if (string.Equals(inv.Member, "OpenDatabase", StringComparison.OrdinalIgnoreCase)
+                    && inv.Args.Count >= 1
+                    && TryReadCapturedBstr(inv.Args[0], out string rawOpenPath))
+                {
+                    createdOrOpenedDbPath = NormalizeDbPath(rawOpenPath);
                 }
                 else if (string.Equals(inv.Member, "Create", StringComparison.OrdinalIgnoreCase)
                     && targetIid is not null
-                    && string.Equals(targetIid, AdoxCatalogIid, StringComparison.OrdinalIgnoreCase))
+                    && string.Equals(targetIid, AdoxCatalogIid, StringComparison.OrdinalIgnoreCase)
+                    && inv.Args.Count >= 1
+                    && TryReadCapturedBstr(inv.Args[0], out string catConn))
                 {
-                    _hasLiveCatalogWrite = true;
+                    string rawPath = TryExtractDataSourceFromConnectionString(catConn) ?? catConn;
+                    if (!string.IsNullOrWhiteSpace(rawPath))
+                    {
+                        createdOrOpenedDbPath = NormalizeDbPath(rawPath);
+                        _liveCatalogWriteDbPaths.Add(createdOrOpenedDbPath);
+                        _dbPathByBind[target] = createdOrOpenedDbPath;
+                    }
+                }
+                else if (string.Equals(inv.Member, "ConnectionString", StringComparison.OrdinalIgnoreCase)
+                    && targetIid is not null
+                    && string.Equals(targetIid, AdoConnectionIid, StringComparison.OrdinalIgnoreCase)
+                    && inv.Args.Count >= 1
+                    && TryReadCapturedBstr(inv.Args[0], out string cnStr)
+                    && TryExtractDataSourceFromConnectionString(cnStr) is { } cnDs)
+                {
+                    _dbPathByBind[target] = NormalizeDbPath(cnDs);
+                }
+                else if (string.Equals(inv.Member, "Value", StringComparison.OrdinalIgnoreCase)
+                    && inv.Args.Count >= 1
+                    && _adoDataSourcePropOwnerConn.TryGetValue(target, out string? ownerConn)
+                    && TryReadCapturedBstr(inv.Args[0], out string propDs)
+                    && !string.IsNullOrWhiteSpace(propDs))
+                {
+                    _dbPathByBind[ownerConn] = NormalizeDbPath(propDs);
+                }
+                else if (string.Equals(inv.Member, "Open", StringComparison.OrdinalIgnoreCase)
+                    && targetIid is not null
+                    && string.Equals(targetIid, AdoConnectionIid, StringComparison.OrdinalIgnoreCase)
+                    && inv.Args.Count >= 1
+                    && TryReadCapturedBstr(inv.Args[0], out string openConnStr)
+                    && TryExtractDataSourceFromConnectionString(openConnStr) is { } openDs)
+                {
+                    _dbPathByBind[target] = NormalizeDbPath(openDs);
+                }
+                else if (string.Equals(inv.Member, "CreateQueryDef", StringComparison.OrdinalIgnoreCase)
+                    && targetDbPath is not null
+                    && inv.Args.Count >= 1
+                    && TryReadCapturedBstr(inv.Args[0], out string qdName)
+                    && !string.IsNullOrWhiteSpace(qdName))
+                {
+                    // Gate 4 Finding 3: only persisted (named) QueryDefs write to MSysObjects; unnamed "" drafts do not.
+                    _liveCatalogWriteDbPaths.Add(targetDbPath);
                 }
                 else if (string.Equals(inv.Member, "Execute", StringComparison.OrdinalIgnoreCase)
+                    && targetDbPath is not null
                     && inv.Args.Count >= 1
                     && TryReadCapturedBstr(inv.Args[0], out string execSql)
                     && IsLeadingCreateCatalogDdl(execSql))
                 {
-                    _hasLiveCatalogWrite = true;
+                    _liveCatalogWriteDbPaths.Add(targetDbPath);
                 }
                 else if (string.Equals(inv.Member, "Append", StringComparison.OrdinalIgnoreCase)
+                    && targetDbPath is not null
                     && targetIid is not null
                     && (string.Equals(targetIid, DaoTableDefsIid, StringComparison.OrdinalIgnoreCase)
                         || string.Equals(targetIid, DaoQueryDefsIid, StringComparison.OrdinalIgnoreCase)
@@ -754,20 +1010,21 @@ public static partial class CallTraceComparison
                         || string.Equals(targetIid, AdoxViewsIid, StringComparison.OrdinalIgnoreCase)
                         || string.Equals(targetIid, AdoxProceduresIid, StringComparison.OrdinalIgnoreCase)))
                 {
-                    _hasLiveCatalogWrite = true;
+                    _liveCatalogWriteDbPaths.Add(targetDbPath);
                 }
             }
 
-            // 3. Update target state on Close / Open / Name.
+            // Refresh targetDbPath in case Connection.Open / Catalog.Create just updated it.
+            _dbPathByBind.TryGetValue(target, out targetDbPath);
+
+            // 3. Update target state on Close / Open / Name (with cascading child invalidation for Recordset reuse).
             if (string.Equals(inv.Member, "Close", StringComparison.OrdinalIgnoreCase))
             {
-                _openSchemaByRsBind.Remove(target);
-                _nowColsByRsBind.Remove(target);
+                InvalidateRecordsetState(target);
             }
             else if (string.Equals(inv.Member, "Open", StringComparison.OrdinalIgnoreCase))
             {
-                _openSchemaByRsBind.Remove(target);
-                _nowColsByRsBind.Remove(target);
+                InvalidateRecordsetState(target);
                 if (ok
                     && targetIid is not null
                     && string.Equals(targetIid, AdoRecordsetIid, StringComparison.OrdinalIgnoreCase)
@@ -781,9 +1038,9 @@ public static partial class CallTraceComparison
             else if (ok
                 && string.Equals(inv.Member, "Name", StringComparison.OrdinalIgnoreCase)
                 && inv.Args.Count == 0
-                && targetIid is not null
-                && string.Equals(targetIid, DaoPropertyIid, StringComparison.OrdinalIgnoreCase))
+                && _daoCatalogPropBinds.Contains(target))
             {
+                // Gate 4 Finding 6: only DAO Properties originating from _TableDef/_QueryDef/Document qualify.
                 if (inv.Result is { } nameRes
                     && TryReadCapturedBstr(nameRes, out string propName)
                     && IsDaoLiveClockPropertyName(propName))
@@ -805,6 +1062,40 @@ public static partial class CallTraceComparison
                 {
                     _bindTypeIid[bind] = resIid;
 
+                    // Propagate database path from created/opened DB or parent object.
+                    string? boundDbPath = createdOrOpenedDbPath ?? targetDbPath;
+                    if (boundDbPath is not null && IsDbPathPropagatingIid(resIid))
+                    {
+                        _dbPathByBind[bind] = boundDbPath;
+                    }
+
+                    // Track ADO Connection -> Properties -> Property("Data Source") to capture Data Source assignment.
+                    if (string.Equals(inv.Member, "Properties", StringComparison.OrdinalIgnoreCase)
+                        && string.Equals(resIid, AdoPropertiesIid, StringComparison.OrdinalIgnoreCase)
+                        && targetIid is not null
+                        && string.Equals(targetIid, AdoConnectionIid, StringComparison.OrdinalIgnoreCase))
+                    {
+                        _adoPropsOwnerConn[bind] = target;
+                    }
+                    else if (string.Equals(inv.Member, "Item", StringComparison.OrdinalIgnoreCase)
+                        && string.Equals(resIid, AdoPropertyIid, StringComparison.OrdinalIgnoreCase)
+                        && _adoPropsOwnerConn.TryGetValue(target, out string? dsOwnerConn)
+                        && inv.Args.Count >= 1
+                        && TryReadCapturedBstr(inv.Args[0], out string adoPropName)
+                        && string.Equals(adoPropName, "Data Source", StringComparison.OrdinalIgnoreCase))
+                    {
+                        _adoDataSourcePropOwnerConn[bind] = dsOwnerConn;
+                    }
+
+                    // Track DAO _TableDef/_QueryDef/Document -> Properties -> Property chain.
+                    if (string.Equals(inv.Member, "Properties", StringComparison.OrdinalIgnoreCase)
+                        && string.Equals(resIid, DaoPropertiesIid, StringComparison.OrdinalIgnoreCase)
+                        && targetIid is not null
+                        && IsDaoCatalogObjectIid(targetIid))
+                    {
+                        _daoCatalogPropsBinds.Add(bind);
+                    }
+
                     if (string.Equals(inv.Member, "OpenSchema", StringComparison.OrdinalIgnoreCase)
                         && string.Equals(resIid, AdoRecordsetIid, StringComparison.OrdinalIgnoreCase)
                         && inv.Args.Count >= 1
@@ -825,6 +1116,7 @@ public static partial class CallTraceComparison
                     else if (string.Equals(inv.Member, "Fields", StringComparison.OrdinalIgnoreCase)
                         && IsFieldsIid(resIid))
                     {
+                        _fieldsOwnerRs[bind] = target;
                         if (_openSchemaByRsBind.TryGetValue(target, out int parentSchema))
                         {
                             _openSchemaByFieldsBind[bind] = parentSchema;
@@ -836,6 +1128,10 @@ public static partial class CallTraceComparison
                     }
                     else if (string.Equals(inv.Member, "Item", StringComparison.OrdinalIgnoreCase) && inv.Args.Count >= 1)
                     {
+                        if (IsFieldIid(resIid))
+                        {
+                            _fieldOwnerFields[bind] = target;
+                        }
                         if (string.Equals(resIid, AdoFieldIid, StringComparison.OrdinalIgnoreCase)
                             && _openSchemaByFieldsBind.TryGetValue(target, out int fieldsSchema)
                             && TryGetOpenSchemaDateLayout(fieldsSchema, out _, out int dc1, out int dc2)
@@ -852,10 +1148,14 @@ public static partial class CallTraceComparison
                             _nowFieldBinds.Add(bind);
                         }
                         if (string.Equals(resIid, DaoPropertyIid, StringComparison.OrdinalIgnoreCase)
-                            && TryReadCapturedBstr(inv.Args[0], out string itemPropName)
-                            && IsDaoLiveClockPropertyName(itemPropName))
+                            && _daoCatalogPropsBinds.Contains(target))
                         {
-                            _daoLiveClockPropBinds.Add(bind);
+                            _daoCatalogPropBinds.Add(bind);
+                            if (TryReadCapturedBstr(inv.Args[0], out string itemPropName)
+                                && IsDaoLiveClockPropertyName(itemPropName))
+                            {
+                                _daoLiveClockPropBinds.Add(bind);
+                            }
                         }
                     }
                 }
@@ -864,17 +1164,130 @@ public static partial class CallTraceComparison
             return resultKind;
         }
 
+        private bool IsLiveCatalogWritePath(string? dbPath) =>
+            dbPath is not null && _liveCatalogWriteDbPaths.Contains(dbPath);
+
+        private string NormalizeDbPath(string rawPath)
+        {
+            string trimmed = rawPath.Trim();
+            if (_attemptBackslash.Length > 0 && ContainsDirectory(trimmed, _attemptBackslash, _attemptForward))
+            {
+                trimmed = Replace(trimmed, _attemptBackslash, _attemptForward);
+            }
+            return trimmed.Replace('/', '\\');
+        }
+
+        private void InvalidateRecordsetState(string rsBind)
+        {
+            _openSchemaByRsBind.Remove(rsBind);
+            _nowColsByRsBind.Remove(rsBind);
+
+            // Gate 4 Finding 2: cascade-invalidate any held child Fields and Field bindings when rs closes/reopens/releases.
+            List<string>? childFields = null;
+            foreach (KeyValuePair<string, string> kv in _fieldsOwnerRs)
+            {
+                if (string.Equals(kv.Value, rsBind, StringComparison.Ordinal))
+                {
+                    childFields ??= [];
+                    childFields.Add(kv.Key);
+                }
+            }
+            if (childFields is not null)
+            {
+                foreach (string fb in childFields)
+                {
+                    InvalidateFieldsState(fb);
+                }
+            }
+        }
+
+        private void InvalidateFieldsState(string fieldsBind)
+        {
+            _openSchemaByFieldsBind.Remove(fieldsBind);
+            _nowColsByFieldsBind.Remove(fieldsBind);
+            _fieldsOwnerRs.Remove(fieldsBind);
+
+            List<string>? childFieldBinds = null;
+            foreach (KeyValuePair<string, string> kv in _fieldOwnerFields)
+            {
+                if (string.Equals(kv.Value, fieldsBind, StringComparison.Ordinal))
+                {
+                    childFieldBinds ??= [];
+                    childFieldBinds.Add(kv.Key);
+                }
+            }
+            if (childFieldBinds is not null)
+            {
+                foreach (string f in childFieldBinds)
+                {
+                    _openSchemaDateFieldBinds.Remove(f);
+                    _nowFieldBinds.Remove(f);
+                    _fieldOwnerFields.Remove(f);
+                }
+            }
+        }
+
         private void ClearBind(string bind)
         {
+            InvalidateRecordsetState(bind);
+            InvalidateFieldsState(bind);
+
             _bindTypeIid.Remove(bind);
-            _openSchemaByRsBind.Remove(bind);
-            _openSchemaByFieldsBind.Remove(bind);
+            _dbPathByBind.Remove(bind);
+            _adoPropsOwnerConn.Remove(bind);
+            _adoDataSourcePropOwnerConn.Remove(bind);
             _openSchemaDateFieldBinds.Remove(bind);
+            _daoCatalogPropsBinds.Remove(bind);
+            _daoCatalogPropBinds.Remove(bind);
             _daoLiveClockPropBinds.Remove(bind);
-            _nowColsByRsBind.Remove(bind);
-            _nowColsByFieldsBind.Remove(bind);
             _nowFieldBinds.Remove(bind);
+            _fieldOwnerFields.Remove(bind);
         }
+
+        private static string? TryFindEnumItemReleaseBind(CaptureEvent[] events, int enumIndex, string progPath)
+        {
+            string itemPrefix = progPath[..^"next".Length];
+            string expectedReleasePath = itemPrefix + "release";
+            for (int j = enumIndex + 1; j < events.Length; j++)
+            {
+                string nextPath = events[j].ProgramPath;
+                if (!nextPath.StartsWith(itemPrefix, StringComparison.Ordinal))
+                {
+                    break;
+                }
+                if (nextPath == expectedReleasePath && events[j] is ReleaseEvent rel && !string.IsNullOrEmpty(rel.Target))
+                {
+                    return rel.Target;
+                }
+            }
+            return null;
+        }
+
+        private static bool IsDaoCatalogObjectIid(string iid) =>
+            string.Equals(iid, DaoTableDefIid, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(iid, DaoQueryDefIid, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(iid, DaoDocumentIid, StringComparison.OrdinalIgnoreCase);
+
+        private static bool IsDbPathPropagatingIid(string iid) =>
+            string.Equals(iid, DaoDatabaseIid, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(iid, DaoTableDefsIid, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(iid, DaoTableDefIid, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(iid, DaoQueryDefsIid, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(iid, DaoQueryDefIid, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(iid, DaoContainersIid, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(iid, DaoContainerIid, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(iid, DaoDocumentsIid, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(iid, DaoDocumentIid, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(iid, DaoPropertiesIid, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(iid, DaoPropertyIid, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(iid, AdoConnectionIid, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(iid, AdoRecordsetIid, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(iid, AdoFieldsIid, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(iid, AdoFieldIid, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(iid, AdoxCatalogIid, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(iid, AdoxTablesIid, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(iid, AdoxViewsIid, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(iid, AdoxProceduresIid, StringComparison.OrdinalIgnoreCase);
 
         private static bool IsRecordsetIid(string iid) =>
             string.Equals(iid, AdoRecordsetIid, StringComparison.OrdinalIgnoreCase)

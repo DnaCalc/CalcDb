@@ -150,6 +150,13 @@ public sealed unsafe class Wave202Track2Tests : ComManagedTestBase
         Assert.Equal(FailureKind.NotModelled, res.Failure!.Kind);
         Assert.StartsWith("NotModelled.Function:", res.Failure.Description, StringComparison.Ordinal);
 
+        // Gate 4 Finding 5: compound expression where Date() precedes Timer() in AST pre-order must still refuse Timer().
+        CallResult compound = Put(f, "DefaultValue", "=Date() + Timer()");
+        Assert.NotNull(compound.Failure);
+        Assert.Equal(FailureKind.NotModelled, compound.Failure!.Kind);
+        Assert.StartsWith("NotModelled.Function:", compound.Failure.Description, StringComparison.Ordinal);
+        Assert.Contains("Timer()", compound.Failure.Description, StringComparison.Ordinal);
+
         Ok(Method(db, "Close"));
     }
 }

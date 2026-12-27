@@ -20,11 +20,17 @@ namespace CalcDb.Corpus.Tests;
 public sealed class Wave202LiveClockValuesComparisonTests
 {
     private const string CalcDbModule = "CalcDb.dll";
+    private const string AdoConnectionIid = "{00001550-0000-0010-8000-00AA006D2EA4}";
     private const string AdoRecordsetIid = "{00001556-0000-0010-8000-00AA006D2EA4}";
     private const string AdoFieldsIid = "{00001564-0000-0010-8000-00AA006D2EA4}";
     private const string AdoFieldIid = "{00001569-0000-0010-8000-00AA006D2EA4}";
+    private const string DaoDatabaseIid = "{00000071-0000-0010-8000-00AA006D2EA4}";
+    private const string DaoTableDefsIid = "{0000004B-0000-0010-8000-00AA006D2EA4}";
     private const string DaoTableDefIid = "{00000049-0000-0010-8000-00AA006D2EA4}";
+    private const string DaoQueryDefIid = "{00000079-0000-0010-8000-00AA006D2EA4}";
+    private const string DaoPropertiesIid = "{00000029-0000-0010-8000-00AA006D2EA4}";
     private const string DaoPropertyIid = "{00000027-0000-0010-8000-00AA006D2EA4}";
+    private const string DaoField3Iid = "{00000057-0000-0010-8000-00AA006D2EA4}";
 
     private const string Q111RecordRelPath =
         "evidence/r-q111-ready-gate/ado-openschema-extended-and-command-refresh-accdb-mdb/r-q111-ready-gate.ado-openschema-extended-and-command-refresh-accdb-mdb.46c36f97ba.a1.json";
@@ -343,31 +349,45 @@ public sealed class Wave202LiveClockValuesComparisonTests
                 Seq = 1, ProgramPath = "1", Target = "eng", Member = "CreateDatabase", Flags = 1,
                 Args = [Bstr(attemptDir + @"\t.accdb"), Bstr(";LANGID=0x0409;CP=1252;COUNTRY=0"), new CapturedValue { Vt = 3, Integer = "128" }],
                 InvokeHresult = "0x00000000", Bind = "db",
-                Result = new CapturedValue { Vt = 9, Identity = "u1", TypeName = "Database", TypeIid = "{00000071-0000-0010-8000-00AA006D2EA4}" },
+                Result = new CapturedValue { Vt = 9, Identity = "u1", TypeName = "Database", TypeIid = DaoDatabaseIid },
+            },
+            new CreateEvent
+            {
+                Seq = 2, ProgramPath = "2", ProgId = "ADODB.Connection", Clsid = "{00000514-0000-0010-8000-00AA006D2EA4}",
+                ClsidFromProgIdHresult = "0x00000000", CoCreateInstanceHresult = "0x00000000", Bind = "cn",
+                Object = new CapturedValue { Vt = 9, Identity = "u2", TypeName = "_Connection", TypeIid = AdoConnectionIid },
+                Registration = new RegistrationView("test"),
             },
             new InvokeEvent
             {
-                Seq = 2, ProgramPath = "2", Target = "cn", Member = "OpenSchema", Flags = 1,
+                Seq = 3, ProgramPath = "3", Target = "cn", Member = "Open", Flags = 1,
+                Args = [Bstr("Provider=Microsoft.ACE.OLEDB.12.0;Data Source=" + attemptDir + @"\t.accdb")],
+                InvokeHresult = "0x00000000",
+                Result = new CapturedValue { Vt = 0 },
+            },
+            new InvokeEvent
+            {
+                Seq = 4, ProgramPath = "4", Target = "cn", Member = "OpenSchema", Flags = 1,
                 Args = [new CapturedValue { Vt = 3, Integer = "16" }],
                 InvokeHresult = "0x00000000", Bind = "rs",
-                Result = new CapturedValue { Vt = 9, Identity = "u2", TypeName = "_Recordset", TypeIid = AdoRecordsetIid },
+                Result = new CapturedValue { Vt = 9, Identity = "u3", TypeName = "_Recordset", TypeIid = AdoRecordsetIid },
             },
             new InvokeEvent
             {
-                Seq = 3, ProgramPath = "3", Target = "rs", Member = "Fields", Flags = 2, Args = [],
+                Seq = 5, ProgramPath = "5", Target = "rs", Member = "Fields", Flags = 2, Args = [],
                 InvokeHresult = "0x00000000", Bind = "fl",
-                Result = new CapturedValue { Vt = 9, Identity = "u3", TypeName = "Fields", TypeIid = AdoFieldsIid },
+                Result = new CapturedValue { Vt = 9, Identity = "u4", TypeName = "Fields", TypeIid = AdoFieldsIid },
             },
             new InvokeEvent
             {
-                Seq = 4, ProgramPath = "4", Target = "fl", Member = "Item", Flags = 3,
+                Seq = 6, ProgramPath = "6", Target = "fl", Member = "Item", Flags = 3,
                 Args = [Bstr("DATE_CREATED")],
                 InvokeHresult = "0x00000000", Bind = "f",
-                Result = new CapturedValue { Vt = 9, Identity = "u4", TypeName = "Field", TypeIid = AdoFieldIid },
+                Result = new CapturedValue { Vt = 9, Identity = "u5", TypeName = "Field", TypeIid = AdoFieldIid },
             },
             new InvokeEvent
             {
-                Seq = 5, ProgramPath = "5", Target = "f", Member = "Value", Flags = 2, Args = [],
+                Seq = 7, ProgramPath = "7", Target = "f", Member = "Value", Flags = 2, Args = [],
                 InvokeHresult = "0x00000000",
                 Result = dateResult,
             },
@@ -380,7 +400,7 @@ public sealed class Wave202LiveClockValuesComparisonTests
         Assert.Equal(ComparisonStatus.Matched,
             CallTraceComparison.Compare("valid-date", "o", oracle, "c", validCand, CalcDbModule).Status);
 
-        // VT_NULL, VT_DATE 0 (1899-12-30), pre-2000 VT_DATE (1999-12-31 = 36525.0), and VT_BSTR must ALL fail at step 5.
+        // VT_NULL, VT_DATE 0 (1899-12-30), pre-2000 VT_DATE (1999-12-31 = 36525.0), and VT_BSTR must ALL fail at step 7.
         CapturedValue[] invalidCandidates = [NullVal(), DateVal(0.0), DateVal(36525.0), Bstr("2026-12-27")];
         foreach (CapturedValue bad in invalidCandidates)
         {
@@ -388,7 +408,7 @@ public sealed class Wave202LiveClockValuesComparisonTests
             ComparisonRecord verdict = CallTraceComparison.Compare("invalid-date", "o", oracle, "c", cand, CalcDbModule);
             Assert.Equal(ComparisonStatus.Mismatched, verdict.Status);
             Assert.NotNull(verdict.FirstDifference);
-            Assert.StartsWith("5 ", verdict.FirstDifference!.Path, StringComparison.Ordinal);
+            Assert.StartsWith("7 ", verdict.FirstDifference!.Path, StringComparison.Ordinal);
         }
     }
 
@@ -410,18 +430,32 @@ public sealed class Wave202LiveClockValuesComparisonTests
                     Seq = 1, ProgramPath = "1", Target = "eng", Member = "CreateDatabase", Flags = 1,
                     Args = [Bstr(attemptDir + @"\t.accdb"), Bstr(";LANGID=0x0409;CP=1252;COUNTRY=0"), new CapturedValue { Vt = 3, Integer = "128" }],
                     InvokeHresult = "0x00000000", Bind = "db",
-                    Result = new CapturedValue { Vt = 9, Identity = "u1", TypeName = "Database", TypeIid = "{00000071-0000-0010-8000-00AA006D2EA4}" },
+                    Result = new CapturedValue { Vt = 9, Identity = "u1", TypeName = "Database", TypeIid = DaoDatabaseIid },
+                },
+                new CreateEvent
+                {
+                    Seq = 2, ProgramPath = "2", ProgId = "ADODB.Connection", Clsid = "{00000514-0000-0010-8000-00AA006D2EA4}",
+                    ClsidFromProgIdHresult = "0x00000000", CoCreateInstanceHresult = "0x00000000", Bind = "cn",
+                    Object = new CapturedValue { Vt = 9, Identity = "u2", TypeName = "_Connection", TypeIid = AdoConnectionIid },
+                    Registration = new RegistrationView("test"),
                 },
                 new InvokeEvent
                 {
-                    Seq = 2, ProgramPath = "2", Target = "cn", Member = "OpenSchema", Flags = 1,
+                    Seq = 3, ProgramPath = "3", Target = "cn", Member = "Open", Flags = 1,
+                    Args = [Bstr("Provider=Microsoft.ACE.OLEDB.12.0;Data Source=" + attemptDir + @"\t.accdb")],
+                    InvokeHresult = "0x00000000",
+                    Result = new CapturedValue { Vt = 0 },
+                },
+                new InvokeEvent
+                {
+                    Seq = 4, ProgramPath = "4", Target = "cn", Member = "OpenSchema", Flags = 1,
                     Args = [new CapturedValue { Vt = 3, Integer = "20" }],
                     InvokeHresult = "0x00000000", Bind = "rs",
-                    Result = new CapturedValue { Vt = 9, Identity = "u2", TypeName = "_Recordset", TypeIid = AdoRecordsetIid },
+                    Result = new CapturedValue { Vt = 9, Identity = "u3", TypeName = "_Recordset", TypeIid = AdoRecordsetIid },
                 },
                 new InvokeEvent
                 {
-                    Seq = 3, ProgramPath = "3", Target = "rs", Member = "GetRows", Flags = 1,
+                    Seq = 5, ProgramPath = "5", Target = "rs", Member = "GetRows", Flags = 1,
                     Args = [new CapturedValue { Vt = 3, Integer = "10" }],
                     InvokeHresult = "0x00000000",
                     Result = new CapturedValue
@@ -436,14 +470,20 @@ public sealed class Wave202LiveClockValuesComparisonTests
                 },
                 new InvokeEvent
                 {
-                    Seq = 4, ProgramPath = "4", Target = "tds", Member = "Item", Flags = 3,
-                    Args = [Bstr("T")],
-                    InvokeHresult = "0x00000000", Bind = "td",
-                    Result = new CapturedValue { Vt = 9, Identity = "u3", TypeName = "_TableDef", TypeIid = DaoTableDefIid },
+                    Seq = 6, ProgramPath = "6", Target = "db", Member = "TableDefs", Flags = 2, Args = [],
+                    InvokeHresult = "0x00000000", Bind = "tds",
+                    Result = new CapturedValue { Vt = 9, Identity = "u4", TypeName = "TableDefs", TypeIid = DaoTableDefsIid },
                 },
                 new InvokeEvent
                 {
-                    Seq = 5, ProgramPath = "5", Target = "td", Member = "DateCreated", Flags = 2, Args = [],
+                    Seq = 7, ProgramPath = "7", Target = "tds", Member = "Item", Flags = 3,
+                    Args = [Bstr("T")],
+                    InvokeHresult = "0x00000000", Bind = "td",
+                    Result = new CapturedValue { Vt = 9, Identity = "u5", TypeName = "_TableDef", TypeIid = DaoTableDefIid },
+                },
+                new InvokeEvent
+                {
+                    Seq = 8, ProgramPath = "8", Target = "td", Member = "DateCreated", Flags = 2, Args = [],
                     InvokeHresult = "0x00000000",
                     Result = DateVal(tdDateCreatedOa),
                 },
@@ -457,11 +497,256 @@ public sealed class Wave202LiveClockValuesComparisonTests
         Assert.Contains(matched.Notes, n => n.Contains($"{CallTraceComparison.LiveClockValuesNormalization}: normalized 2 run-created OpenSchema", StringComparison.Ordinal));
         Assert.Contains(matched.Notes, n => n.Contains($"{CallTraceComparison.LiveClockValuesNormalization}: normalized 1 run-created DAO DateCreated/LastUpdated", StringComparison.Ordinal));
 
-        // Negative: non-date column TABLE_NAME mismatch must still fail at step 3.
+        // Negative: non-date column TABLE_NAME mismatch must still fail at step 5.
         Capture candWrongName = MakeCapture(@"C:\c", "calcdb", MakeEvents(@"C:\c", "Other", 46383.25, 46383.25, 46383.25));
         ComparisonRecord wrongName = CallTraceComparison.Compare("getrows-wrong-name", "o", oracle, "c", candWrongName, CalcDbModule);
         Assert.Equal(ComparisonStatus.Mismatched, wrongName.Status);
         Assert.NotNull(wrongName.FirstDifference);
-        Assert.StartsWith("3 ", wrongName.FirstDifference!.Path, StringComparison.Ordinal);
+        Assert.StartsWith("5 ", wrongName.FirstDifference!.Path, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Gate4_Union_reused_Fields_shadowed_Now_mixed_db_and_Field_custom_property_stay_strict()
+    {
+        // 1. Finding 1: UNION query with Now() in leg 1 and deterministic date in leg 2 must stay Mismatched.
+        CaptureEvent[] MakeSqlNowCapture(string sql, CapturedValue itemArg, double dateValue) =>
+        [
+            new CreateEvent
+            {
+                Seq = 1, ProgramPath = "1", ProgId = "ADODB.Recordset", Clsid = "{00000535-0000-0010-8000-00AA006D2EA4}",
+                ClsidFromProgIdHresult = "0x00000000", CoCreateInstanceHresult = "0x00000000", Bind = "rs",
+                Object = new CapturedValue { Vt = 9, Identity = "u1", TypeName = "_Recordset", TypeIid = AdoRecordsetIid },
+                Registration = new RegistrationView("test"),
+            },
+            new InvokeEvent
+            {
+                Seq = 2, ProgramPath = "2", Target = "rs", Member = "Open", Flags = 1,
+                Args = [Bstr(sql)],
+                InvokeHresult = "0x00000000",
+                Result = new CapturedValue { Vt = 0 },
+            },
+            new InvokeEvent
+            {
+                Seq = 3, ProgramPath = "3", Target = "rs", Member = "Fields", Flags = 2, Args = [],
+                InvokeHresult = "0x00000000", Bind = "fl",
+                Result = new CapturedValue { Vt = 9, Identity = "u2", TypeName = "Fields", TypeIid = AdoFieldsIid },
+            },
+            new InvokeEvent
+            {
+                Seq = 4, ProgramPath = "4", Target = "fl", Member = "Item", Flags = 3,
+                Args = [itemArg],
+                InvokeHresult = "0x00000000", Bind = "f",
+                Result = new CapturedValue { Vt = 9, Identity = "u3", TypeName = "Field", TypeIid = AdoFieldIid },
+            },
+            new InvokeEvent
+            {
+                Seq = 5, ProgramPath = "5", Target = "f", Member = "Value", Flags = 2, Args = [],
+                InvokeHresult = "0x00000000",
+                Result = DateVal(dateValue),
+            },
+        ];
+
+        string unionSql = "SELECT Now() AS d FROM T UNION ALL SELECT #2024-01-02# AS d FROM T";
+        Assert.Equal(ComparisonStatus.Mismatched,
+            CallTraceComparison.Compare("union-now", "o",
+                MakeCapture(@"C:\o", null, MakeSqlNowCapture(unionSql, new CapturedValue { Vt = 3, Integer = "0" }, 45293.0)),
+                "c",
+                MakeCapture(@"C:\c", "calcdb", MakeSqlNowCapture(unionSql, new CapturedValue { Vt = 3, Integer = "0" }, 45294.0)),
+                CalcDbModule).Status);
+
+        // 2. Finding 4: duplicate alias shadowing and wildcard shadowing must stay Mismatched on Fields.Item("d").
+        string dupAliasSql = "SELECT #2024-01-02# AS d, Now() AS d FROM T";
+        Assert.Equal(ComparisonStatus.Mismatched,
+            CallTraceComparison.Compare("shadowed-alias", "o",
+                MakeCapture(@"C:\o", null, MakeSqlNowCapture(dupAliasSql, Bstr("d"), 45293.0)),
+                "c",
+                MakeCapture(@"C:\c", "calcdb", MakeSqlNowCapture(dupAliasSql, Bstr("d"), 45294.0)),
+                CalcDbModule).Status);
+
+        string wildcardSql = "SELECT *, Now() AS d FROM T";
+        Assert.Equal(ComparisonStatus.Mismatched,
+            CallTraceComparison.Compare("wildcard-alias", "o",
+                MakeCapture(@"C:\o", null, MakeSqlNowCapture(wildcardSql, Bstr("d"), 45293.0)),
+                "c",
+                MakeCapture(@"C:\c", "calcdb", MakeSqlNowCapture(wildcardSql, Bstr("d"), 45294.0)),
+                CalcDbModule).Status);
+
+        // 3. Finding 2: holding Fields across rs.Close() + rs.Open(deterministic SQL) must invalidate stale Now() state.
+        CaptureEvent[] MakeReusedFieldsCapture(double secondDateValue) =>
+        [
+            new CreateEvent
+            {
+                Seq = 1, ProgramPath = "1", ProgId = "ADODB.Recordset", Clsid = "{00000535-0000-0010-8000-00AA006D2EA4}",
+                ClsidFromProgIdHresult = "0x00000000", CoCreateInstanceHresult = "0x00000000", Bind = "rs",
+                Object = new CapturedValue { Vt = 9, Identity = "u1", TypeName = "_Recordset", TypeIid = AdoRecordsetIid },
+                Registration = new RegistrationView("test"),
+            },
+            new InvokeEvent
+            {
+                Seq = 2, ProgramPath = "2", Target = "rs", Member = "Open", Flags = 1,
+                Args = [Bstr("SELECT Now() AS d FROM T")],
+                InvokeHresult = "0x00000000", Result = new CapturedValue { Vt = 0 },
+            },
+            new InvokeEvent
+            {
+                Seq = 3, ProgramPath = "3", Target = "rs", Member = "Fields", Flags = 2, Args = [],
+                InvokeHresult = "0x00000000", Bind = "fl",
+                Result = new CapturedValue { Vt = 9, Identity = "u2", TypeName = "Fields", TypeIid = AdoFieldsIid },
+            },
+            new InvokeEvent
+            {
+                Seq = 4, ProgramPath = "4", Target = "rs", Member = "Close", Flags = 1, Args = [],
+                InvokeHresult = "0x00000000", Result = new CapturedValue { Vt = 0 },
+            },
+            new InvokeEvent
+            {
+                Seq = 5, ProgramPath = "5", Target = "rs", Member = "Open", Flags = 1,
+                Args = [Bstr("SELECT #2024-01-02# AS d FROM T")],
+                InvokeHresult = "0x00000000", Result = new CapturedValue { Vt = 0 },
+            },
+            new InvokeEvent
+            {
+                Seq = 6, ProgramPath = "6", Target = "fl", Member = "Item", Flags = 3,
+                Args = [new CapturedValue { Vt = 3, Integer = "0" }],
+                InvokeHresult = "0x00000000", Bind = "f",
+                Result = new CapturedValue { Vt = 9, Identity = "u3", TypeName = "Field", TypeIid = AdoFieldIid },
+            },
+            new InvokeEvent
+            {
+                Seq = 7, ProgramPath = "7", Target = "f", Member = "Value", Flags = 2, Args = [],
+                InvokeHresult = "0x00000000",
+                Result = DateVal(secondDateValue),
+            },
+        ];
+
+        Assert.Equal(ComparisonStatus.Mismatched,
+            CallTraceComparison.Compare("reused-fields-after-close", "o",
+                MakeCapture(@"C:\o", null, MakeReusedFieldsCapture(45293.0)),
+                "c",
+                MakeCapture(@"C:\c", "calcdb", MakeReusedFieldsCapture(45294.0)),
+                CalcDbModule).Status);
+
+        // 4. Finding 3: mixed multi-DB capture (scratch created, fixed opened with draft CreateTableDef + unnamed CreateQueryDef(""))
+        // must NOT normalize fixed.accdb OpenSchema(16) DATE_CREATED.
+        CaptureEvent[] MakeMixedDbCapture(string attemptDir, double fixedDateValue) =>
+        [
+            new InvokeEvent
+            {
+                Seq = 1, ProgramPath = "1", Target = "eng", Member = "CreateDatabase", Flags = 1,
+                Args = [Bstr(attemptDir + @"\work\scratch.accdb"), Bstr(";LANGID=0x0409;CP=1252;COUNTRY=0"), new CapturedValue { Vt = 3, Integer = "128" }],
+                InvokeHresult = "0x00000000", Bind = "dbScratch",
+                Result = new CapturedValue { Vt = 9, Identity = "u1", TypeName = "Database", TypeIid = DaoDatabaseIid },
+            },
+            new InvokeEvent
+            {
+                Seq = 2, ProgramPath = "2", Target = "eng", Member = "OpenDatabase", Flags = 1,
+                Args = [Bstr(attemptDir + @"\inputs\fixed.accdb")],
+                InvokeHresult = "0x00000000", Bind = "dbFixed",
+                Result = new CapturedValue { Vt = 9, Identity = "u2", TypeName = "Database", TypeIid = DaoDatabaseIid },
+            },
+            new InvokeEvent
+            {
+                Seq = 3, ProgramPath = "3", Target = "dbFixed", Member = "CreateTableDef", Flags = 1,
+                Args = [Bstr("Unappended")],
+                InvokeHresult = "0x00000000", Bind = "tdDraft",
+                Result = new CapturedValue { Vt = 9, Identity = "u3", TypeName = "_TableDef", TypeIid = DaoTableDefIid },
+            },
+            new InvokeEvent
+            {
+                Seq = 4, ProgramPath = "4", Target = "dbFixed", Member = "CreateQueryDef", Flags = 1,
+                Args = [Bstr(""), Bstr("SELECT 1")],
+                InvokeHresult = "0x00000000", Bind = "qdTemp",
+                Result = new CapturedValue { Vt = 9, Identity = "u4", TypeName = "_QueryDef", TypeIid = DaoQueryDefIid },
+            },
+            new CreateEvent
+            {
+                Seq = 5, ProgramPath = "5", ProgId = "ADODB.Connection", Clsid = "{00000514-0000-0010-8000-00AA006D2EA4}",
+                ClsidFromProgIdHresult = "0x00000000", CoCreateInstanceHresult = "0x00000000", Bind = "cnFixed",
+                Object = new CapturedValue { Vt = 9, Identity = "u5", TypeName = "_Connection", TypeIid = AdoConnectionIid },
+                Registration = new RegistrationView("test"),
+            },
+            new InvokeEvent
+            {
+                Seq = 6, ProgramPath = "6", Target = "cnFixed", Member = "Open", Flags = 1,
+                Args = [Bstr("Provider=Microsoft.ACE.OLEDB.12.0;Data Source=" + attemptDir + @"\inputs\fixed.accdb")],
+                InvokeHresult = "0x00000000", Result = new CapturedValue { Vt = 0 },
+            },
+            new InvokeEvent
+            {
+                Seq = 7, ProgramPath = "7", Target = "cnFixed", Member = "OpenSchema", Flags = 1,
+                Args = [new CapturedValue { Vt = 3, Integer = "16" }],
+                InvokeHresult = "0x00000000", Bind = "rsFixed",
+                Result = new CapturedValue { Vt = 9, Identity = "u6", TypeName = "_Recordset", TypeIid = AdoRecordsetIid },
+            },
+            new InvokeEvent
+            {
+                Seq = 8, ProgramPath = "8", Target = "rsFixed", Member = "Fields", Flags = 2, Args = [],
+                InvokeHresult = "0x00000000", Bind = "flFixed",
+                Result = new CapturedValue { Vt = 9, Identity = "u7", TypeName = "Fields", TypeIid = AdoFieldsIid },
+            },
+            new InvokeEvent
+            {
+                Seq = 9, ProgramPath = "9", Target = "flFixed", Member = "Item", Flags = 3,
+                Args = [new CapturedValue { Vt = 3, Integer = "6" }],
+                InvokeHresult = "0x00000000", Bind = "fFixed",
+                Result = new CapturedValue { Vt = 9, Identity = "u8", TypeName = "Field", TypeIid = AdoFieldIid },
+            },
+            new InvokeEvent
+            {
+                Seq = 10, ProgramPath = "10", Target = "fFixed", Member = "Value", Flags = 2, Args = [],
+                InvokeHresult = "0x00000000", Result = DateVal(fixedDateValue),
+            },
+        ];
+
+        Assert.Equal(ComparisonStatus.Mismatched,
+            CallTraceComparison.Compare("mixed-db-fixed", "o",
+                MakeCapture(@"C:\o", null, MakeMixedDbCapture(@"C:\o", 46382.5)),
+                "c",
+                MakeCapture(@"C:\c", "calcdb", MakeMixedDbCapture(@"C:\c", 46383.5)),
+                CalcDbModule).Status);
+
+        // 5. Finding 6: custom DAO Property("DateCreated") on a Field (not _TableDef/_QueryDef/Document) stays Mismatched.
+        CaptureEvent[] MakeFieldCustomPropCapture(string attemptDir, double customDateValue) =>
+        [
+            new InvokeEvent
+            {
+                Seq = 1, ProgramPath = "1", Target = "eng", Member = "CreateDatabase", Flags = 1,
+                Args = [Bstr(attemptDir + @"\t.accdb"), Bstr(";LANGID=0x0409;CP=1252;COUNTRY=0"), new CapturedValue { Vt = 3, Integer = "128" }],
+                InvokeHresult = "0x00000000", Bind = "db",
+                Result = new CapturedValue { Vt = 9, Identity = "u1", TypeName = "Database", TypeIid = DaoDatabaseIid },
+            },
+            new InvokeEvent
+            {
+                Seq = 2, ProgramPath = "2", Target = "flds", Member = "Item", Flags = 3,
+                Args = [Bstr("C1")],
+                InvokeHresult = "0x00000000", Bind = "fld",
+                Result = new CapturedValue { Vt = 9, Identity = "u2", TypeName = "Field3", TypeIid = DaoField3Iid },
+            },
+            new InvokeEvent
+            {
+                Seq = 3, ProgramPath = "3", Target = "fld", Member = "Properties", Flags = 2, Args = [],
+                InvokeHresult = "0x00000000", Bind = "fprops",
+                Result = new CapturedValue { Vt = 9, Identity = "u3", TypeName = "Properties", TypeIid = DaoPropertiesIid },
+            },
+            new InvokeEvent
+            {
+                Seq = 4, ProgramPath = "4", Target = "fprops", Member = "Item", Flags = 3,
+                Args = [Bstr("DateCreated")],
+                InvokeHresult = "0x00000000", Bind = "fp",
+                Result = new CapturedValue { Vt = 9, Identity = "u4", TypeName = "Property", TypeIid = DaoPropertyIid },
+            },
+            new InvokeEvent
+            {
+                Seq = 5, ProgramPath = "5", Target = "fp", Member = "Value", Flags = 2, Args = [],
+                InvokeHresult = "0x00000000", Result = DateVal(customDateValue),
+            },
+        ];
+
+        Assert.Equal(ComparisonStatus.Mismatched,
+            CallTraceComparison.Compare("field-custom-datecreated", "o",
+                MakeCapture(@"C:\o", null, MakeFieldCustomPropCapture(@"C:\o", 46382.5)),
+                "c",
+                MakeCapture(@"C:\c", "calcdb", MakeFieldCustomPropCapture(@"C:\c", 46383.5)),
+                CalcDbModule).Status);
     }
 }

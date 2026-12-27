@@ -228,7 +228,8 @@ internal static class FieldValidationRuleValidator
                     "NotModelled.ExtendedDateTimeClockDefault",
                     $"host-clock function {hostClockFn}() in DefaultValue on DATETIME2 column '{tableName}.{column.Name}'");
             }
-            bool isTimer = string.Equals(hostClockFn, "Timer", StringComparison.OrdinalIgnoreCase);
+            bool hasTimer = string.Equals(hostClockFn, "Timer", StringComparison.OrdinalIgnoreCase)
+                || ContainsCall(syntax.Root, "Timer");
             bool isNewlyRecordedAccdbType = column.TypeCode is NativeTypes.Byte or NativeTypes.Boolean or NativeTypes.Single
                 or NativeTypes.Numeric or NativeTypes.BigInt;
             bool isRecordedBaseType = column.TypeCode is NativeTypes.DateTime or NativeTypes.Text or NativeTypes.Memo
@@ -238,12 +239,13 @@ internal static class FieldValidationRuleValidator
                 && column.NumericScale == 4;
             bool admitted = isAccdb
                 ? (isRecordedBaseType || (isNewlyRecordedAccdbType && (column.TypeCode != NativeTypes.Numeric || isRecordedDecimalShape)))
-                : (isTimer ? column.TypeCode == NativeTypes.Double : isRecordedBaseType);
+                : (hasTimer ? column.TypeCode == NativeTypes.Double : isRecordedBaseType);
             if (!admitted)
             {
+                string refusedFn = !isAccdb && hasTimer && column.TypeCode != NativeTypes.Double ? "Timer" : hostClockFn;
                 return Failure.NotModelled(
                     "NotModelled.Function",
-                    $"host-clock function {hostClockFn}() in DefaultValue on {(isAccdb ? "ACCDB" : "MDB")} column '{tableName}.{column.Name}' (native type 0x{column.TypeCode:X2}, p={column.NumericPrecision}, s={column.NumericScale})");
+                    $"host-clock function {refusedFn}() in DefaultValue on {(isAccdb ? "ACCDB" : "MDB")} column '{tableName}.{column.Name}' (native type 0x{column.TypeCode:X2}, p={column.NumericPrecision}, s={column.NumericScale})");
             }
         }
 
