@@ -74,11 +74,14 @@ public sealed class ExpressionFunctionsTests
             return s;
         }
 
-        // r-expr-1b/cond-iif-forms: 10 succeeds, 20 fails 3075 "Expression too complex", 11..19 named.
+        // r-expr-1b/cond-iif-forms & evidence/r-q114-engine-edges/expr-nesting-and-getstring-accdb (97bcd163cb.a1):
+        // SQL Query admits IIf nesting up to depth 14 and fails ACE 3075 ("Expression too complex") at depth >= 15.
+        // Non-Query (Find) stays capped at depth 10 (11+ -> NotModelled.IIfNestingDepth).
         AssertInt32(Nested(10), 1);
-        AssertBindOpen(Nested(11), "NotModelled.IIfNestingDepth");
-        AssertBindOpen(Nested(19), "NotModelled.IIfNestingDepth");
+        AssertInt32(Nested(14), 1);
+        AssertBindAce(Nested(15), 3075, ExpressionMessages.ExpressionTooComplex);
         AssertBindAce(Nested(20), 3075, ExpressionMessages.ExpressionTooComplex);
+        AssertBindOpen(Nested(11), "NotModelled.IIfNestingDepth", FindContext);
     }
 
     [Theory]
@@ -596,12 +599,16 @@ public sealed class ExpressionFunctionsTests
         AssertEvalAce("Switch(True, 1, False, 1 / 0)", 11);
         AssertBindAce("Switch(True)", 3075);
         AssertBindAce("Switch(True, 1, 2)", 3075);
-        // evidence/r-q84-ready-gate/switch-arity-and-tan-fv-pv-sln-accdb (380a351e88.a1 calls 17..28):
-        // Switch in Query admits even arity 2..12 (1..6 pairs); 14..38 in Query and >6 in Find stay NotModelled.SwitchArityLimit.
+        // evidence/r-q84-ready-gate/switch-arity-and-tan-fv-pv-sln-accdb (380a351e88.a1) &
+        // evidence/r-q114-engine-edges/expr-nesting-and-getstring-accdb (97bcd163cb.a1):
+        // Switch in Query admits even arity 2..28 (1..14 pairs) and fails ACE 3075 ("Expression too complex") at >= 30;
+        // >6 args in Find stays NotModelled.SwitchArityLimit.
         AssertInt32("Switch(False, 1, False, 2, False, 3, True, 4)", 4);
         AssertBindOpen("Switch(False, 1, False, 2, False, 3, True, 4)", "NotModelled.SwitchArityLimit", FindContext);
-        string switch14 = "Switch(" + string.Join(", ", Enumerable.Range(1, 7).Select(i => $"False, {i}")) + ")";
-        AssertBindOpen(switch14, "NotModelled.SwitchArityLimit");
+        string switch28 = "Switch(" + string.Join(", ", Enumerable.Range(1, 13).Select(i => $"False, {i}")) + ", True, 14)";
+        AssertInt32(switch28, 14);
+        string switch30 = "Switch(" + string.Join(", ", Enumerable.Range(1, 15).Select(i => $"False, {i}")) + ")";
+        AssertBindAce(switch30, 3075, ExpressionMessages.ExpressionTooComplex);
         string switch40 = "Switch(" + string.Join(", ", Enumerable.Range(1, 20).Select(i => $"False, {i}")) + ")";
         AssertBindAce(switch40, 3075, ExpressionMessages.ExpressionTooComplex);
 
@@ -618,8 +625,12 @@ public sealed class ExpressionFunctionsTests
         AssertBindAce("Choose(1)", 3075);
         string choose21 = "Choose(20, " + string.Join(", ", Enumerable.Range(1, 20).Select(i => $"'c{i}'")) + ")";
         AssertText(choose21, "c20");
+        string choose29 = "Choose(28, " + string.Join(", ", Enumerable.Range(1, 28).Select(i => $"'c{i}'")) + ")";
+        AssertText(choose29, "c28");
+        string choose30 = "Choose(29, " + string.Join(", ", Enumerable.Range(1, 29).Select(i => $"'c{i}'")) + ")";
+        AssertBindAce(choose30, 3075, ExpressionMessages.ExpressionTooComplex);
         string choose22 = "Choose(21, " + string.Join(", ", Enumerable.Range(1, 21).Select(i => $"'c{i}'")) + ")";
-        AssertBindOpen(choose22, "NotModelled.ChooseArityLimit");
+        AssertBindOpen(choose22, "NotModelled.ChooseArityLimit", FindContext);
         string choose101 = "Choose(100, " + string.Join(", ", Enumerable.Range(1, 100).Select(i => $"'c{i}'")) + ")";
         AssertBindAce(choose101, 3075, ExpressionMessages.ExpressionTooComplex);
     }

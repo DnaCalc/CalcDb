@@ -4714,13 +4714,27 @@ public sealed unsafe partial class BoundExpression : IDisposable
             if (_iifDepth == 0)
             {
                 int maxNested = MaxIIfDepth(node);
-                if (maxNested >= 20)
+                // evidence/r-q114-engine-edges/expr-nesting-and-getstring-accdb (97bcd163cb.a1 calls 8..45):
+                // SQL Query IIf nesting succeeds up to depth 14 and fails ACE 3075 ("Expression too complex") at depth >= 15.
+                // Non-Query and CalculatedColumn contexts remain capped at the prior recorded depth 10.
+                bool allowQueryIIf14 = Query && !calculatedColumn;
+                if (allowQueryIIf14)
                 {
-                    throw TooComplex(node.Text!, node.Offset, "NotModelled.IIfNestingDepth", $"IIf nested {maxNested} deep in a criteria");
+                    if (maxNested >= 15)
+                    {
+                        throw TooComplex(node.Text!, node.Offset, "NotModelled.IIfNestingDepth", $"IIf nested {maxNested} deep in a criteria");
+                    }
                 }
-                if (maxNested > 10)
+                else
                 {
-                    throw Open("NotModelled.IIfNestingDepth", $"IIf nested {maxNested} deep (10 succeeds and 20 fails 3075 in r-expr-1b/cond-iif-forms)");
+                    if (maxNested >= 20)
+                    {
+                        throw TooComplex(node.Text!, node.Offset, "NotModelled.IIfNestingDepth", $"IIf nested {maxNested} deep in a criteria");
+                    }
+                    if (maxNested > 10)
+                    {
+                        throw Open("NotModelled.IIfNestingDepth", $"IIf nested {maxNested} deep (10 succeeds in criteria/non-query; 14 succeeds and 15 fails 3075 in SQL Query per r-q114 97bcd163cb.a1)");
+                    }
                 }
             }
             _iifDepth++;
@@ -4794,17 +4808,27 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     {
                         throw WrongArity(node.Text!, n, node.Offset);
                     }
-                    if (n >= 40)
-                    {
-                        throw TooComplex(node.Text!, node.Offset, "NotModelled.SwitchArityLimit", $"Switch with {n} arguments in a criteria");
-                    }
+                    // evidence/r-q114-engine-edges/expr-nesting-and-getstring-accdb (97bcd163cb.a1 calls 82..105):
+                    // SQL Query Switch admits up to 14 pairs (28 args) and fails ACE 3075 ("Expression too complex")
+                    // at >= 15 pairs (>= 30 args); non-Query contexts stay capped at 6 args (3 pairs).
                     bool allowExpandedSwitch = Query && !calculatedColumn;
-                    int maxRecordedSwitchArgs = allowExpandedSwitch ? 12 : 6;
-                    if (n > maxRecordedSwitchArgs)
+                    if (allowExpandedSwitch)
                     {
-                        throw Open("NotModelled.SwitchArityLimit", allowExpandedSwitch
-                            ? $"Switch with {n} arguments (up to 12 succeeds in r-expr-1b/cond-switch-choose-forms and r-q84-ready-gate/switch-arity-and-tan-fv-pv-sln-accdb; 40 fails 3075)"
-                            : $"Switch with {n} arguments in criteria (up to 6 succeeds in r-expr-1b/cond-switch-choose-forms)");
+                        if (n >= 30)
+                        {
+                            throw TooComplex(node.Text!, node.Offset, "NotModelled.SwitchArityLimit", $"Switch with {n} arguments in a criteria");
+                        }
+                    }
+                    else
+                    {
+                        if (n >= 40)
+                        {
+                            throw TooComplex(node.Text!, node.Offset, "NotModelled.SwitchArityLimit", $"Switch with {n} arguments in a criteria");
+                        }
+                        if (n > 6)
+                        {
+                            throw Open("NotModelled.SwitchArityLimit", $"Switch with {n} arguments in criteria (up to 6 succeeds in r-expr-1b/cond-switch-choose-forms)");
+                        }
                     }
                     break;
                 case ExprFunction.Choose:
@@ -4812,13 +4836,27 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     {
                         throw WrongArity(node.Text!, n, node.Offset);
                     }
-                    if (n >= 101)
+                    // evidence/r-q114-engine-edges/expr-nesting-and-getstring-accdb (97bcd163cb.a1 calls 68..81, 106..111):
+                    // SQL Query Choose admits up to 28 choices (29 args) and fails ACE 3075 ("Expression too complex")
+                    // at >= 29 choices (>= 30 args); non-Query contexts stay capped at 21 args.
+                    bool allowExpandedChoose = Query && !calculatedColumn;
+                    if (allowExpandedChoose)
                     {
-                        throw TooComplex(node.Text!, node.Offset, "NotModelled.ChooseArityLimit", $"Choose with {n} arguments in a criteria");
+                        if (n >= 30)
+                        {
+                            throw TooComplex(node.Text!, node.Offset, "NotModelled.ChooseArityLimit", $"Choose with {n} arguments in a criteria");
+                        }
                     }
-                    if (n > 21)
+                    else
                     {
-                        throw Open("NotModelled.ChooseArityLimit", $"Choose with {n} arguments (up to 21 succeeds and 101 fails 3075 in r-expr-1b/cond-switch-choose-forms)");
+                        if (n >= 101)
+                        {
+                            throw TooComplex(node.Text!, node.Offset, "NotModelled.ChooseArityLimit", $"Choose with {n} arguments in a criteria");
+                        }
+                        if (n > 21)
+                        {
+                            throw Open("NotModelled.ChooseArityLimit", $"Choose with {n} arguments (up to 21 succeeds in criteria/non-query; 29 succeeds and 30 fails 3075 in SQL Query per r-q114 97bcd163cb.a1)");
+                        }
                     }
                     break;
                 case ExprFunction.InStr or ExprFunction.InStrB or ExprFunction.InStrRev:

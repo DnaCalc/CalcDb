@@ -158,18 +158,20 @@ public static class DatabaseCompactor
             return CompactResult.Fail(CompactFailureKind.UnrecognizedFormat, "unrecognized database header");
         }
         bool srcIsAgileFlagged = srcProfile.Format == FileFormat.Ace2010 && srcPage0[d.Header.Version.Offset + 1] == 0x01;
-        if (request.TargetFormat == FileFormat.Ace2010 && !srcIsAgileFlagged)
+        bool srcIsPlaintextAce2010 = srcProfile.Format == FileFormat.Ace2010 && !srcIsAgileFlagged;
+        if (request.TargetFormat == FileFormat.Ace2010 && !srcIsAgileFlagged && !srcIsPlaintextAce2010)
         {
             return CompactResult.Fail(
                 CompactFailureKind.NotModelled,
                 $"CompactDatabase target format {request.TargetFormat} is not recorded",
                 "NotModelled.CompactTargetFormat");
         }
-        // evidence/r-q97-ready-gate/compact-repair-and-encrypted-compact-kept-pages-accdb-mdb (b99afe390d.a1 call 59,
-        // accdb-before-compact -> accdb-after-plain-compact): plaintext Ace2010 (03 00) with all calculated/complex columns
-        // dropped compacts cleanly to Ace2007 (128, 02 00); remaining calculated/complex/modern/backing columns are refused below.
+        // evidence/r-q97-ready-gate/compact-repair-and-encrypted-compact-kept-pages-accdb-mdb (b99afe390d.a1 call 59):
+        // plaintext Ace2010 (03 00) with all calculated/complex columns dropped compacts cleanly to Ace2007 (128, 02 00);
+        // evidence/r-q114-engine-edges/compact-multipage-tdef-and-calcmemo-accdb (3786ef449a.a1 call 50):
+        // plaintext Ace2010 (03 00) with Calculated Memo column(s) compacts cleanly to plaintext Ace2010 (Options=0, 03 00).
         bool srcIsAce2010Allowed = srcProfile.Format == FileFormat.Ace2010
-            && (request.TargetFormat is FileFormat.Jet4 or FileFormat.Ace2007 || srcIsAgileFlagged);
+            && (request.TargetFormat is FileFormat.Jet4 or FileFormat.Ace2007 or FileFormat.Ace2010);
         if (srcProfile.Format is not (FileFormat.Ace2007 or FileFormat.Jet4) && !srcIsAce2010Allowed)
         {
             return CompactResult.Fail(
@@ -248,7 +250,7 @@ public static class DatabaseCompactor
         List<SourceRawRow> srcComplexCols = [];
         TableDefinition? srcComplexColsDef = null;
         bool srcIsAccdb = srcProfile.Format is FileFormat.Ace2007 or FileFormat.Ace2010;
-        bool dstIsAccdb = request.TargetFormat == FileFormat.Ace2007 || (request.TargetFormat == FileFormat.Ace2010 && srcIsAgileFlagged);
+        bool dstIsAccdb = request.TargetFormat == FileFormat.Ace2007 || (request.TargetFormat == FileFormat.Ace2010 && srcProfile.Format == FileFormat.Ace2010);
         bool isMdbToAccdb = !srcIsAccdb && dstIsAccdb;
         bool isAccdbToMdb = srcIsAccdb && !dstIsAccdb;
 
@@ -284,14 +286,15 @@ public static class DatabaseCompactor
             }
             if (tdef!.Segments.Count != 1)
             {
-                // BUG-HRV-144; evidence/r-q84-ready-gate/compact-and-alter-multipage-tabledef-accdb (8615c973d3.a1
-                // before-compact -> after-compact): 2-page ACCDB ordinary user TableDefs compact into a chained
-                // 2-page TableDef on ACCDB -> ACCDB. Jet 4 MDB, cross-format, >=3-page, and non-ordinary tables stay gated.
+                // BUG-HRV-144; evidence/r-q84-ready-gate/compact-and-alter-multipage-tabledef-accdb (8615c973d3.a1) and
+                // evidence/r-q114-engine-edges/compact-multipage-tdef-and-calcmemo-accdb (3786ef449a.a1 WideT: 170 cols ->
+                // 168 cols after 2 drops = 6,051 bytes = 2 pages): 2-page ACCDB ordinary user TableDefs (with or without
+                // dropped columns) compact into a chained 2-page TableDef on ACCDB -> ACCDB. Jet 4 MDB, cross-format,
+                // >=3-page, and non-ordinary/backing tables stay gated.
                 bool admittedTwoPageAccdb = srcIsAccdb
                     && dstIsAccdb
                     && tdef.Segments.Count == 2
                     && tdef.TableType == 0x4E
-                    && tdef.MaxColumns == tdef.Columns.Count
                     && !CatalogObjectClassifier.IsComplexBackingTableName(obj.Name);
                 if (!admittedTwoPageAccdb)
                 {
@@ -345,7 +348,7 @@ public static class DatabaseCompactor
                     "NotModelled.CompactOrphanComplexBackingToJet4");
             }
         }
-        if (srcProfile.Format == FileFormat.Ace2010 && request.TargetFormat == FileFormat.Ace2007 && !srcIsAgileFlagged)
+        if (srcIsPlaintextAce2010 && request.TargetFormat == FileFormat.Ace2007)
         {
             // evidence/r-q97-ready-gate/compact-repair-and-encrypted-compact-kept-pages-accdb-mdb (b99afe390d.a1 call 59):
             // plaintext Ace2010 (03 00) -> Ace2007 (128, 02 00) is recorded only after calculated/complex columns have been dropped.
@@ -360,7 +363,37 @@ public static class DatabaseCompactor
                     "NotModelled.CompactSourceFormat");
             }
         }
+        if (srcIsPlaintextAce2010 && request.TargetFormat == FileFormat.Ace2010)
+        {
+            // evidence/r-q114-engine-edges/compact-multipage-tdef-and-calcmemo-accdb (3786ef449a.a1 call 50):
+            // plaintext Ace2010 (03 00) -> plaintext Ace2010 (Options=0, 03 00, no password/encryption) is recorded
+            // for databases containing Calculated Memo column(s) (ResultType=12) without complex, modern, backing,
+            // or other calculated types.
+            bool hasCalcMemo = userTables.Any(ut => ut.Definition.Columns.Any(c =>
+                c.CalculatedResultType == NativeTypes.Memo
+                || (ScalarCodecs.IsCalculated(c, d.Payload) && (c.TypeCode == NativeTypes.Memo || ut.Definition.LongValueMaps.Any(m => m.PhysicalNumber == c.PhysicalNumber)))));
+            bool hasOtherCalcOrComplex = srcComplexCols.Count > 0
+                || userTables.Any(HasModernAceOnlyColumn)
+                || userTables.Any(static ut => CatalogObjectClassifier.IsComplexBackingTableName(ut.Object.Name))
+                || userTables.Any(ut => ut.Definition.Columns.Any(c =>
+                    c.TypeCode == ComplexColumnTypeCode
+                    || ((c.CalculatedResultType is not null || ScalarCodecs.IsCalculated(c, d.Payload))
+                        && c.CalculatedResultType != NativeTypes.Memo
+                        && c.TypeCode != NativeTypes.Memo
+                        && !ut.Definition.LongValueMaps.Any(m => m.PhysicalNumber == c.PhysicalNumber))));
+            if (!hasCalcMemo
+                || hasOtherCalcOrComplex
+                || srcProtection!.Kind != DatabaseProtectionKind.None
+                || request.TargetPassword is { Length: > 0 })
+            {
+                return CompactResult.Fail(
+                    CompactFailureKind.NotModelled,
+                    $"CompactDatabase source format {srcProfile.Format} -> {request.TargetFormat} without recorded plaintext Calculated Memo schema is not recorded",
+                    "NotModelled.CompactSourceFormat");
+            }
+        }
         FileFormat effectiveTargetFormat = dstIsAccdb && srcIsAgileFlagged ? FileFormat.Ace2010 : request.TargetFormat;
+        bool dstAce2010AgileFlag = srcIsAgileFlagged;
 
         string? dstPassword = request.TargetPassword is { Length: > 0 }
             ? request.TargetPassword
@@ -407,7 +440,8 @@ public static class DatabaseCompactor
             srcComplexColsDef,
             srcComplexCols,
             userTables,
-            request.ResolveRelativeLinks);
+            request.ResolveRelativeLinks,
+            dstAce2010AgileFlag);
     }
 
     internal static CompactResult BuildImageFromModel(
@@ -433,7 +467,8 @@ public static class DatabaseCompactor
         TableDefinition? srcComplexColsDef,
         List<SourceRawRow> srcComplexCols,
         List<SourceUserTable> userTables,
-        bool resolveRelativeLinks = true)
+        bool resolveRelativeLinks = true,
+        bool dstAce2010AgileFlag = true)
     {
         if (isMdbToAccdb && srcObjects.Any(static o => o.ParentId == TablesContainerId && o.Name.Equals("MSysCompactError", StringComparison.OrdinalIgnoreCase)))
         {
@@ -495,7 +530,7 @@ public static class DatabaseCompactor
 
         // Page 0: Target header + target SID keystream.
         byte[] dstSidKeystream = new byte[2];
-        DatabaseHeaderEncoder.Encode(pages[0], effectiveTargetFormat, targetSort, targetCodePage, creationDateBits, d, dstSidKeystream);
+        DatabaseHeaderEncoder.Encode(pages[0], effectiveTargetFormat, targetSort, targetCodePage, creationDateBits, d, dstSidKeystream, ace2010AgileFlag: dstAce2010AgileFlag);
         IFormatPageCipher? dstCipher = null;
         if (!dstIsAccdb && dstJet4EncKey is not null)
         {
@@ -546,10 +581,15 @@ public static class DatabaseCompactor
         var idMap = new Dictionary<int, int>();
         var logicalIndexMap = new Dictionary<(int OldTableId, uint OldLogical), uint>();
         var builtUserTables = new List<BuiltUserTable>(userTables.Count);
+        bool allowCalculatedMemo = srcIsAccdb
+            && dstIsAccdb
+            && effectiveTargetFormat == FileFormat.Ace2010
+            && !dstAce2010AgileFlag
+            && dstPassword is not { Length: > 0 };
         foreach (SourceUserTable ut in userTables)
         {
             CompactResult? tableFail = BuildUserTable(
-                ut, pages, targetSort, sortTypeInfo, d, srcIsAccdb, dstIsAccdb,
+                ut, pages, targetSort, sortTypeInfo, d, srcIsAccdb, dstIsAccdb, allowCalculatedMemo,
                 out BuiltUserTable? built);
             if (tableFail is not null)
             {
@@ -1048,6 +1088,7 @@ public static class DatabaseCompactor
         FormatDescriptor d,
         bool srcIsAccdb,
         bool dstIsAccdb,
+        bool allowCalculatedMemo,
         out BuiltUserTable? built)
     {
         built = null;
@@ -1059,8 +1100,6 @@ public static class DatabaseCompactor
             // ACCDB -> ACCDB compaction of ordinary tables with dropped/altered columns (including Memo LVALs and
             // secondary indexes) renumbers live columns to PhysicalNumber=0..N-1, compacts VariableIndex and FixedOffset,
             // sets MaxColumns=N and VariableColumns=liveVarCount, and remaps PhysicalIndex and LongValueMaps.
-            // Keep Jet 4 MDB, complex/calculated columns, FK/relationship tables, MR2 LvProp tables, empty column lists,
-            // and non-contiguous ColumnIds gated as unrecorded.
             if (!srcIsAccdb || !dstIsAccdb)
             {
                 return CompactResult.Fail(
@@ -1068,33 +1107,39 @@ public static class DatabaseCompactor
                     $"table '{source.Object.Name}' has dropped/altered columns (Columns={srcDef.Columns.Count}, MaxColumns={srcDef.MaxColumns}) on Jet 4 MDB (only ACCDB -> ACCDB is recorded in evidence/r-q83-ready-gate/compact-dropped-and-altered-columns-accdb)",
                     "NotModelled.CompactDroppedColumns");
             }
-            // evidence/r-q97-ready-gate/compact-repair-and-encrypted-compact-kept-pages-accdb-mdb (b99afe390d.a1 call 59):
-            // after dropping Tags/CalcV, table T retains an MR2 LvProp blob with table-level ObjectValues only (0 column/index
-            // maps, 0 opaque sections), which ACE preserves verbatim on compact. Tables with column/index/opaque MR2 LvProps
-            // combined with dropped columns remain refused as unrecorded.
+            // evidence/r-q97-ready-gate/compact-repair-and-encrypted-compact-kept-pages-accdb-mdb (b99afe390d.a1 call 59)
+            // and evidence/r-q114-engine-edges/compact-multipage-tdef-and-calcmemo-accdb (3786ef449a.a1 DropPropT):
+            // ACCDB -> ACCDB compaction of dropped-column tables preserves MR2 LvProp blobs containing table-level
+            // ObjectValues and/or live-column ColumnValues (e.g. Description/Required on kept columns) as well as FK
+            // relationships (remapped via PhysicalNumber + idMap/logicalIndexMap). Opaque/index/stale-dropped-column
+            // MR2 LvProp sections, empty column lists, and complex/calculated columns stay refused as unrecorded.
             bool hasUnrecordedLvProps = source.Object.LvPropPayload is { Length: > 0 } lvPropBytes
                 && (PropertyBlob.Read(lvPropBytes, out _) is not { } propBlob
                     || propBlob.OpaqueSections != 0
-                    || propBlob.Maps.Any(static m => m.Kind != PropertySectionKind.ObjectValues));
+                    || propBlob.Maps.Any(m =>
+                        m.Kind != PropertySectionKind.ObjectValues
+                        && !(m.Kind == PropertySectionKind.ColumnValues
+                             && srcDef.Columns.Any(c => string.Equals(c.Name, m.MapName, StringComparison.OrdinalIgnoreCase)))));
             if (srcDef.Columns.Count == 0
                 || HasComplexOrCalculatedColumn(source)
-                || srcDef.LogicalIndexes.Any(static l => l.RelatedTable != 0)
                 || hasUnrecordedLvProps)
             {
                 return CompactResult.Fail(
                     CompactFailureKind.NotModelled,
-                    $"table '{source.Object.Name}' has dropped/altered columns (Columns={srcDef.Columns.Count}, MaxColumns={srcDef.MaxColumns}) combined with complex/calculated columns, relationships, or non-table-only MR2 LvProp properties (not recorded)",
+                    $"table '{source.Object.Name}' has dropped/altered columns (Columns={srcDef.Columns.Count}, MaxColumns={srcDef.MaxColumns}) combined with complex/calculated columns or unrecorded MR2 LvProp sections (not recorded)",
                     "NotModelled.CompactDroppedColumns");
             }
+            int prevColId = -1;
             for (int i = 0; i < srcDef.Columns.Count; i++)
             {
-                if (srcDef.Columns[i].ColumnId != i)
+                if (srcDef.Columns[i].ColumnId <= prevColId)
                 {
                     return CompactResult.Fail(
                         CompactFailureKind.NotModelled,
-                        $"table '{source.Object.Name}' has dropped/altered columns with non-contiguous ColumnId {srcDef.Columns[i].ColumnId} at ordinal {i} (not recorded)",
+                        $"table '{source.Object.Name}' has dropped/altered columns with non-monotonic ColumnId {srcDef.Columns[i].ColumnId} at ordinal {i} (not recorded)",
                         "NotModelled.CompactDroppedColumns");
                 }
+                prevColId = srcDef.Columns[i].ColumnId;
             }
         }
         ColumnDescriptor? srcAutoCol = srcDef.Columns.FirstOrDefault(c => c.IsAutoNumber && c.TypeCode == NativeTypes.Long);
@@ -1105,12 +1150,13 @@ public static class DatabaseCompactor
                 $"table '{source.Object.Name}' has AutoNumberIncrement={srcDef.AutoNumberIncrement} (only increment 1 is recorded for CompactDatabase)",
                 "NotModelled.CompactAutoNumberIncrement");
         }
-        if (srcDef.Columns.Any(c => c.CalculatedResultType == NativeTypes.Memo
+        if (!allowCalculatedMemo
+            && srcDef.Columns.Any(c => c.CalculatedResultType == NativeTypes.Memo
                 || (ScalarCodecs.IsCalculated(c, d.Payload) && (c.TypeCode == NativeTypes.Memo || srcDef.LongValueMaps.Any(m => m.PhysicalNumber == c.PhysicalNumber)))))
         {
             return CompactResult.Fail(
                 CompactFailureKind.NotModelled,
-                $"table '{source.Object.Name}' has a Calculated Memo column (CompactDatabase of Calculated Memo TableDef/LVAL layout is not recorded)",
+                $"table '{source.Object.Name}' has a Calculated Memo column (CompactDatabase of Calculated Memo is recorded only for plaintext Ace2010 -> Ace2010)",
                 "NotModelled.CompactCalculatedMemo");
         }
 
@@ -1177,11 +1223,10 @@ public static class DatabaseCompactor
                     c.TypeCode,
                     (ushort)i,
                     newVarIdx,
-                    (ushort)c.ColumnId,
-                    // Update TypeInfo on Text columns and non-zero Memo columns; preserve TypeInfo=0 on DAO/VersionHistory Memo columns
-                    // (evidence/r-q77-lab-ready-gate/compactor-complex-self-fk-insert-select-and-group-expr 354891b4ce.a1
-                    // after-cx-compact page 60 TCx.Notes and page 47 f_*_VersionHistory_*.Notes keep TypeInfo=0x0000).
-                    c.TypeCode == NativeTypes.Text || (c.TypeCode == NativeTypes.Memo && c.TypeInfo != 0) ? sortTypeInfo : c.TypeInfo,
+                    hasDroppedColumns ? (ushort)i : (ushort)c.ColumnId,
+                    // Update TypeInfo on ordinary Text columns and non-zero Memo columns; preserve TypeInfo=0 on
+                    // Calculated columns (SchemaWriter: TypeInfo=0) and DAO/VersionHistory Memo columns.
+                    !ScalarCodecs.IsCalculated(c, d.Payload) && (c.TypeCode == NativeTypes.Text || (c.TypeCode == NativeTypes.Memo && c.TypeInfo != 0)) ? sortTypeInfo : c.TypeInfo,
                     c.Flags,
                     c.ExtendedFlags,
                     newFixedOff,
@@ -1215,10 +1260,9 @@ public static class DatabaseCompactor
                     (ushort)c.PhysicalNumber,
                     (ushort)c.VariableIndex,
                     (ushort)c.ColumnId,
-                    // Update TypeInfo on Text columns and non-zero Memo columns; preserve TypeInfo=0 on DAO/VersionHistory Memo columns
-                    // (evidence/r-q77-lab-ready-gate/compactor-complex-self-fk-insert-select-and-group-expr 354891b4ce.a1
-                    // after-cx-compact page 60 TCx.Notes and page 47 f_*_VersionHistory_*.Notes keep TypeInfo=0x0000).
-                    c.TypeCode == NativeTypes.Text || (c.TypeCode == NativeTypes.Memo && c.TypeInfo != 0) ? sortTypeInfo : c.TypeInfo,
+                    // Update TypeInfo on ordinary Text columns and non-zero Memo columns; preserve TypeInfo=0 on
+                    // Calculated columns (SchemaWriter: TypeInfo=0) and DAO/VersionHistory Memo columns.
+                    !ScalarCodecs.IsCalculated(c, d.Payload) && (c.TypeCode == NativeTypes.Text || (c.TypeCode == NativeTypes.Memo && c.TypeInfo != 0)) ? sortTypeInfo : c.TypeInfo,
                     c.Flags,
                     c.ExtendedFlags,
                     (ushort)c.FixedOffset,
@@ -1261,7 +1305,8 @@ public static class DatabaseCompactor
             var inferredLval = new List<ushort>();
             for (int i = 0; i < srcDef.Columns.Count; i++)
             {
-                if (srcDef.Columns[i].UsesLongValueStorage)
+                if (srcDef.Columns[i].UsesLongValueStorage
+                    || srcDef.Columns[i].CalculatedResultType == NativeTypes.Memo)
                 {
                     inferredLval.Add(colSpecs[i].PhysicalNumber);
                 }
@@ -1385,9 +1430,10 @@ public static class DatabaseCompactor
         int tdefPageCount = TableDefEncoder.RequiredPageCount(provisionalLen, d);
         if (tdefPageCount > 1)
         {
-            // BUG-HRV-144; evidence/r-q84-ready-gate/compact-and-alter-multipage-tabledef-accdb (8615c973d3.a1
-            // before-compact -> after-compact): only 2-page ACCDB -> ACCDB ordinary TableDefs within the recorded
-            // final continuation free-space boundary are admitted.
+            // BUG-HRV-144; evidence/r-q84-ready-gate/compact-and-alter-multipage-tabledef-accdb (8615c973d3.a1) and
+            // evidence/r-q114-engine-edges/compact-multipage-tdef-and-calcmemo-accdb (3786ef449a.a1 WideT: 2 pages,
+            // 170 -> 168 cols after drops): only 2-page ACCDB -> ACCDB ordinary TableDefs within the recorded final
+            // continuation free-space boundary are admitted.
             bool admittedMultiPage = srcIsAccdb
                 && dstIsAccdb
                 && srcDef.Segments.Count == 2

@@ -79,7 +79,8 @@ public static class DatabaseHeaderEncoder
         ushort codePage,
         ulong creationDateBits,
         FormatDescriptor d,
-        Span<byte> sidKeystream)
+        Span<byte> sidKeystream,
+        bool ace2010AgileFlag = true)
     {
         if (format is not (FileFormat.Jet4 or FileFormat.Ace2007 or FileFormat.Ace2010))
         {
@@ -108,9 +109,10 @@ public static class DatabaseHeaderEncoder
             _ => throw new NotSupportedException($"Unsupported format {format}."),
         };
         h.Version.Write(page, versionCode);
-        if (format == FileFormat.Ace2010)
+        if (format == FileFormat.Ace2010 && ace2010AgileFlag)
         {
             // r-q60-ready-gate/locale-v256-and-extra-locales-accdb (v256-empty p0+0x14): 03 01 00 00.
+            // Plaintext Ace2010 with Calculated columns (r-q114 3786ef449a.a1) keeps 03 00 00 00 (ace2010AgileFlag: false).
             page[h.Version.Offset + 1] = 0x01;
         }
 
