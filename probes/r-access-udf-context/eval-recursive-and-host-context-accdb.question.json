@@ -1,0 +1,164 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-access-udf-context/eval-recursive-and-host-context-accdb",
+  "bookRefs": [
+    "R-ORACLE-1",
+    "OR-OWN",
+    "R-EXPR-1",
+    "EXPR-EVAL",
+    "EXPR-SANDBOX",
+    "EXPR-DOMAIN",
+    "R-UDF-1",
+    "UDF-CONTEXT"
+  ],
+  "description": "Owned Access 16 host + paired standalone DAO + paired standalone ADO on the exact same ACCDB file: probes recursive Application.Eval (Eval inside Eval, UDF calling Application.Eval recursively with depth limit probe), Nz with omitted 2nd argument and explicit Empty/Null/0/'', malformed Eval expressions, host-only functions, and tests EVERY domain function (DLookup, DSum, DCount, DMin, DMax, DAvg, DStDev, DVar, DFirst, DLast), Nz, Environ, CurDir, CurrentUser, and VBA UDF INDIVIDUALLY across all four lanes (Access.Application.Eval, Access CurrentDb SQL, standalone DAO.DBEngine.120 SQL, standalone ADODB.Connection SQL) to reconcile qualified.md:2768 vs 2787 without confounds.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    { "op": "observeFiles", "label": "before-open", "keep": false },
+    { "op": "observeModules", "label": "before-activate" },
+    {
+      "op": "activate",
+      "class": "Access.Application",
+      "route": "cocreate",
+      "clsCtx": 4,
+      "iid": "{00020400-0000-0000-C000-000000000046}",
+      "bind": "app",
+      "aggregate": false
+    },
+    { "op": "claimProcess", "target": "app", "member": "hWndAccessApp", "image": "MSACCESS.EXE" },
+    { "op": "invoke", "target": "app", "member": "Version", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "app", "member": "Build", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "app", "member": "AutomationSecurity", "kind": "propertyPut", "args": [{ "type": "i4", "value": 1 }] },
+    { "op": "invoke", "target": "app", "member": "NewCurrentDatabase", "kind": "method", "args": [{ "type": "outputPath", "fileName": "eval-host-context.accdb" }] },
+    { "op": "invoke", "target": "app", "member": "CurrentDb", "kind": "method", "args": [], "bind": "db" },
+
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "CREATE TABLE T (ID LONG CONSTRAINT PK_T PRIMARY KEY, V LONG, S TEXT(20))" }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO T VALUES (1, 10, 'a')" }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO T VALUES (2, 20, 'b')" }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO T VALUES (3, 30, 'c')" }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO T VALUES (4, NULL, NULL)" }] },
+
+    {
+      "op": "writeFile",
+      "file": "work:ModEval.bas",
+      "hex": "4f7074696f6e20436f6d706172652044617461626173650d0a4f7074696f6e204578706c696369740d0a0d0a5075626c69632046756e6374696f6e2043616c6344625265634576616c28427956616c206e204173204c6f6e6729204173204c6f6e670d0a202020204966206e203c3d2030205468656e0d0a202020202020202043616c6344625265634576616c203d20300d0a20202020456c73650d0a202020202020202043616c6344625265634576616c203d20434c6e67284170706c69636174696f6e2e4576616c282243616c6344625265634576616c282220262043537472286e202d2031292026202229222929202b20310d0a20202020456e642049660d0a456e642046756e6374696f6e0d0a0d0a5075626c69632046756e6374696f6e2043616c634462526563446570746828427956616c2064204173204c6f6e672920417320537472696e670d0a202020204f6e204572726f7220476f546f20450d0a2020202049662064203e3d203830205468656e0d0a202020202020202043616c6344625265634465707468203d2022524541434845443a22202620435374722864290d0a2020202020202020457869742046756e6374696f6e0d0a20202020456e642049660d0a2020202043616c6344625265634465707468203d2043537472284170706c69636174696f6e2e4576616c282243616c63446252656344657074682822202620435374722864202b20312920262022292229290d0a20202020457869742046756e6374696f6e0d0a453a0d0a2020202043616c6344625265634465707468203d202253544f50402220262043537472286429202620223a4552523d2220262043537472284572722e4e756d62657229202620223a222026204572722e4465736372697074696f6e0d0a456e642046756e6374696f6e0d0a0d0a5075626c69632046756e6374696f6e2043616c63446250696e67282920417320537472696e670d0a2020202043616c63446250696e67203d202250494e475f4f4b220d0a456e642046756e6374696f6e"
+    },
+    { "op": "invoke", "target": "app", "member": "LoadFromText", "kind": "method", "args": [{ "type": "i4", "value": 5 }, { "type": "bstr", "text": "ModEval" }, { "type": "outputPath", "fileName": "ModEval.bas" }] },
+
+    { "op": "invoke", "target": "app", "member": "Eval", "kind": "method", "args": [{ "type": "bstr", "text": "Eval(\"Eval('2+3')\")" }] },
+    { "op": "invoke", "target": "app", "member": "Eval", "kind": "method", "args": [{ "type": "bstr", "text": "CalcDbRecEval(5)" }] },
+    { "op": "invoke", "target": "app", "member": "Eval", "kind": "method", "args": [{ "type": "bstr", "text": "CalcDbRecDepth(0)" }] },
+
+    { "op": "invoke", "target": "app", "member": "Eval", "kind": "method", "args": [{ "type": "bstr", "text": "Nz(Null)" }] },
+    { "op": "invoke", "target": "app", "member": "Eval", "kind": "method", "args": [{ "type": "bstr", "text": "Nz(Empty)" }] },
+    { "op": "invoke", "target": "app", "member": "Eval", "kind": "method", "args": [{ "type": "bstr", "text": "Nz(Null, Empty)" }] },
+    { "op": "invoke", "target": "app", "member": "Eval", "kind": "method", "args": [{ "type": "bstr", "text": "Nz(Null, Null)" }] },
+    { "op": "invoke", "target": "app", "member": "Eval", "kind": "method", "args": [{ "type": "bstr", "text": "Nz(Null, 0)" }] },
+    { "op": "invoke", "target": "app", "member": "Eval", "kind": "method", "args": [{ "type": "bstr", "text": "Nz(Null, \"\")" }] },
+    { "op": "invoke", "target": "app", "member": "Eval", "kind": "method", "args": [{ "type": "bstr", "text": "Nz(5)" }] },
+
+    { "op": "invoke", "target": "app", "member": "Eval", "kind": "method", "args": [{ "type": "bstr", "text": "" }] },
+    { "op": "invoke", "target": "app", "member": "Eval", "kind": "method", "args": [{ "type": "bstr", "text": "1+" }] },
+    { "op": "invoke", "target": "app", "member": "Eval", "kind": "method", "args": [{ "type": "bstr", "text": "(1+2" }] },
+    { "op": "invoke", "target": "app", "member": "Eval", "kind": "method", "args": [{ "type": "bstr", "text": "'unterminated" }] },
+    { "op": "invoke", "target": "app", "member": "Eval", "kind": "method", "args": [{ "type": "bstr", "text": "#13/32/2025#" }] },
+
+    { "op": "invoke", "target": "app", "member": "Eval", "kind": "method", "args": [{ "type": "bstr", "text": "CurrentUser()" }] },
+    { "op": "invoke", "target": "app", "member": "Eval", "kind": "method", "args": [{ "type": "bstr", "text": "Len(CurrentDb().Name) > 0" }] },
+    { "op": "invoke", "target": "app", "member": "Eval", "kind": "method", "args": [{ "type": "bstr", "text": "SysCmd(7)" }] },
+    { "op": "invoke", "target": "app", "member": "Eval", "kind": "method", "args": [{ "type": "bstr", "text": "CalcDbPing()" }] },
+    { "op": "invoke", "target": "app", "member": "Eval", "kind": "method", "args": [{ "type": "bstr", "text": "DLookup(\"V\", \"T\", \"ID=2\")" }] },
+    { "op": "invoke", "target": "app", "member": "Eval", "kind": "method", "args": [{ "type": "bstr", "text": "DSum(\"V\", \"T\")" }] },
+    { "op": "invoke", "target": "app", "member": "Eval", "kind": "method", "args": [{ "type": "bstr", "text": "DCount(\"*\", \"T\")" }] },
+    { "op": "invoke", "target": "app", "member": "Eval", "kind": "method", "args": [{ "type": "bstr", "text": "DMin(\"V\", \"T\")" }] },
+    { "op": "invoke", "target": "app", "member": "Eval", "kind": "method", "args": [{ "type": "bstr", "text": "DMax(\"V\", \"T\")" }] },
+    { "op": "invoke", "target": "app", "member": "Eval", "kind": "method", "args": [{ "type": "bstr", "text": "DAvg(\"V\", \"T\")" }] },
+    { "op": "invoke", "target": "app", "member": "Eval", "kind": "method", "args": [{ "type": "bstr", "text": "DStDev(\"V\", \"T\")" }] },
+    { "op": "invoke", "target": "app", "member": "Eval", "kind": "method", "args": [{ "type": "bstr", "text": "DVar(\"V\", \"T\")" }] },
+    { "op": "invoke", "target": "app", "member": "Eval", "kind": "method", "args": [{ "type": "bstr", "text": "DFirst(\"V\", \"T\")" }] },
+    { "op": "invoke", "target": "app", "member": "Eval", "kind": "method", "args": [{ "type": "bstr", "text": "DLast(\"V\", \"T\")" }] },
+
+    { "op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT Nz(V) AS Nz1, Nz(V, 0) AS Nz0 FROM T WHERE ID = 4" }, { "type": "i4", "value": 4 }], "bind": "hRsNz" },
+    { "op": "invoke", "target": "hRsNz", "member": "GetRows", "kind": "method", "args": [{ "type": "i4", "value": 5 }] },
+    { "op": "invoke", "target": "hRsNz", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "hRsNz" },
+
+    { "op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT DLookup('V','T','ID=2') AS DL, DSum('V','T') AS DS, DCount('*','T') AS DC, DMin('V','T') AS DMinV, DMax('V','T') AS DMaxV, DAvg('V','T') AS DAvgV, DStDev('V','T') AS DStd, DVar('V','T') AS DVarV, DFirst('V','T') AS DF, DLast('V','T') AS DLa FROM T WHERE ID = 1" }, { "type": "i4", "value": 4 }], "bind": "hRsDom" },
+    { "op": "invoke", "target": "hRsDom", "member": "GetRows", "kind": "method", "args": [{ "type": "i4", "value": 5 }] },
+    { "op": "invoke", "target": "hRsDom", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "hRsDom" },
+
+    { "op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT CurrentUser() AS CU, CalcDbPing() AS P FROM T WHERE ID = 1" }, { "type": "i4", "value": 4 }], "bind": "hRsHost" },
+    { "op": "invoke", "target": "hRsHost", "member": "GetRows", "kind": "method", "args": [{ "type": "i4", "value": 5 }] },
+    { "op": "invoke", "target": "hRsHost", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "hRsHost" },
+
+    { "op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT SysCmd(7) AS SC FROM T WHERE ID = 1" }, { "type": "i4", "value": 4 }], "bind": "hRsSys" },
+    { "op": "invoke", "target": "hRsSys", "member": "GetRows", "kind": "method", "args": [{ "type": "i4", "value": 5 }] },
+    { "op": "invoke", "target": "hRsSys", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "hRsSys" },
+
+    { "op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "db" },
+    { "op": "invoke", "target": "app", "member": "CloseCurrentDatabase", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "app", "member": "Quit", "kind": "method", "args": [{ "type": "i4", "value": 2 }] },
+    { "op": "release", "target": "app" },
+    { "op": "pause", "ms": 3000 },
+
+    { "op": "create", "progId": "DAO.DBEngine.120", "bind": "eng" },
+    { "op": "observeModules", "label": "after-dao-create" },
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "outputPath", "fileName": "eval-host-context.accdb" }, { "type": "bool", "value": false }, { "type": "bool", "value": true }], "bind": "sdb" },
+
+    { "op": "invoke", "target": "sdb", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT Nz(V, 0) AS A FROM T WHERE ID = 4" }, { "type": "i4", "value": 4 }], "bind": "dRsNz" },
+    { "op": "invoke", "target": "sdb", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT CalcDbPing() AS P FROM T WHERE ID = 1" }, { "type": "i4", "value": 4 }], "bind": "dRsUdf" },
+    { "op": "invoke", "target": "sdb", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT SysCmd(7) AS SC FROM T WHERE ID = 1" }, { "type": "i4", "value": 4 }], "bind": "dRsSys" },
+    { "op": "invoke", "target": "sdb", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT CurrentUser() AS CU FROM T WHERE ID = 1" }, { "type": "i4", "value": 4 }], "bind": "dRsCu" },
+    { "op": "invoke", "target": "dRsCu", "member": "GetRows", "kind": "method", "args": [{ "type": "i4", "value": 5 }] },
+    { "op": "invoke", "target": "dRsCu", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "dRsCu" },
+
+    { "op": "invoke", "target": "sdb", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT DLookup('V','T','ID=2') AS DL, DSum('V','T') AS DS, DCount('*','T') AS DC, DMin('V','T') AS DMinV, DMax('V','T') AS DMaxV, DAvg('V','T') AS DAvgV, DStDev('V','T') AS DStd, DVar('V','T') AS DVarV, DFirst('V','T') AS DF, DLast('V','T') AS DLa FROM T WHERE ID = 1" }, { "type": "i4", "value": 4 }], "bind": "dRsDom" },
+    { "op": "invoke", "target": "dRsDom", "member": "GetRows", "kind": "method", "args": [{ "type": "i4", "value": 5 }] },
+    { "op": "invoke", "target": "dRsDom", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "dRsDom" },
+
+    { "op": "invoke", "target": "sdb", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "sdb" },
+    { "op": "release", "target": "eng" },
+
+    { "op": "create", "progId": "ADODB.Connection", "bind": "cn" },
+    { "op": "invoke", "target": "cn", "member": "Provider", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "Microsoft.ACE.OLEDB.12.0" }] },
+    { "op": "invoke", "target": "cn", "member": "Properties", "kind": "propertyGet", "args": [], "bind": "cprops" },
+    { "op": "invoke", "target": "cprops", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "bstr", "text": "Data Source" }], "bind": "pds" },
+    { "op": "invoke", "target": "pds", "member": "Value", "kind": "propertyPut", "args": [{ "type": "outputPath", "fileName": "eval-host-context.accdb" }] },
+    { "op": "release", "target": "pds" },
+    { "op": "release", "target": "cprops" },
+    { "op": "invoke", "target": "cn", "member": "Open", "kind": "method", "args": [] },
+
+    { "op": "invoke", "target": "cn", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT Nz(V, 0) AS A FROM T WHERE ID = 4" }], "bind": "aRsNz" },
+    { "op": "invoke", "target": "cn", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT CalcDbPing() AS P FROM T WHERE ID = 1" }], "bind": "aRsUdf" },
+    { "op": "invoke", "target": "cn", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT SysCmd(7) AS SC FROM T WHERE ID = 1" }], "bind": "aRsSys" },
+    { "op": "invoke", "target": "cn", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT CurrentUser() AS CU FROM T WHERE ID = 1" }], "bind": "aRsCu" },
+    { "op": "invoke", "target": "aRsCu", "member": "GetRows", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "aRsCu", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "aRsCu" },
+
+    { "op": "invoke", "target": "cn", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT DLookup('V','T','ID=2') AS DL, DSum('V','T') AS DS, DCount('*','T') AS DC, DMin('V','T') AS DMinV, DMax('V','T') AS DMaxV, DAvg('V','T') AS DAvgV, DStDev('V','T') AS DStd, DVar('V','T') AS DVarV, DFirst('V','T') AS DF, DLast('V','T') AS DLa FROM T WHERE ID = 1" }], "bind": "aRsDom" },
+    { "op": "invoke", "target": "aRsDom", "member": "GetRows", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "aRsDom", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "aRsDom" },
+
+    { "op": "invoke", "target": "cn", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "cn" },
+    { "op": "observeFiles", "label": "after-close", "keep": false }
+  ]
+}

@@ -1,0 +1,149 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-access-udf-context/udf-byref-optional-and-ownership-accdb",
+  "bookRefs": [
+    "R-ORACLE-1",
+    "OR-OWN",
+    "R-UDF-1",
+    "UDF-BYREF",
+    "UDF-OWNERSHIP",
+    "UDF-SIGNATURE"
+  ],
+  "description": "Owned Access 16 host (main desktop, AutomationSecurity=1, dialogPolicy End): probes ByVal vs ByRef writeback through Application.Run (typed and Variant ByRef, normal return, handled error, and unhandled error), SQL ByRef field/literal/same-field-twice aliasing (MutTwoByRef(V, V)), Optional missing vs default arguments across Run/Eval/SQL, Empty/Null/CVErr/Array argument marshalling, and return values (Empty, Null, CVErr, Array, BSTR, Date, Currency, Decimal) across Run, Eval, and CurrentDb SQL (recording exact DAO Field.Type and VARIANT subtypes).",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    { "op": "observeFiles", "label": "before-open", "keep": false },
+    { "op": "observeModules", "label": "before-activate" },
+    {
+      "op": "activate",
+      "class": "Access.Application",
+      "route": "cocreate",
+      "clsCtx": 4,
+      "iid": "{00020400-0000-0000-C000-000000000046}",
+      "bind": "app",
+      "aggregate": false
+    },
+    { "op": "claimProcess", "target": "app", "member": "hWndAccessApp", "image": "MSACCESS.EXE" },
+    { "op": "invoke", "target": "app", "member": "Version", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "app", "member": "Build", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "app", "member": "AutomationSecurity", "kind": "propertyPut", "args": [{ "type": "i4", "value": 1 }] },
+    { "op": "invoke", "target": "app", "member": "NewCurrentDatabase", "kind": "method", "args": [{ "type": "outputPath", "fileName": "udf-byref-ownership.accdb" }] },
+    { "op": "invoke", "target": "app", "member": "CurrentDb", "kind": "method", "args": [], "bind": "db" },
+
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "CREATE TABLE T (ID LONG CONSTRAINT PK_T PRIMARY KEY, V LONG, S TEXT(20))" }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO T VALUES (1, 10, 'hi')" }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO T VALUES (2, NULL, NULL)" }] },
+
+    {
+      "op": "writeFile",
+      "file": "work:ModByRef.bas",
+      "hex": "4f7074696f6e20436f6d706172652044617461626173650d0a4f7074696f6e204578706c696369740d0a0d0a5075626c69632046756e6374696f6e204d7574427952656628427952656620782041732056617269616e74292041732056617269616e740d0a2020202044696d207072657620417320537472696e670d0a2020202070726576203d20547970654e616d65287829202620223d2220262043537472284e7a28782c20224e756c6c2229290d0a2020202078203d203939390d0a202020204d75744279526566203d2022494e3a2220262070726576202620227c41465445523a22202620435374722878290d0a456e642046756e6374696f6e0d0a0d0a5075626c69632046756e6374696f6e204d7574427956616c28427956616c20782041732056617269616e74292041732056617269616e740d0a2020202078203d203838380d0a202020204d7574427956616c203d202256414c3a22202620435374722878290d0a456e642046756e6374696f6e0d0a0d0a5075626c69632046756e6374696f6e204d757454776f427952656628427952656620612041732056617269616e742c20427952656620622041732056617269616e74292041732056617269616e740d0a2020202061203d203131310d0a202020204d757454776f4279526566203d2022425f41465445525f413d2220262043537472284e7a28622c20224e756c6c2229290d0a2020202062203d203232320d0a456e642046756e6374696f6e0d0a0d0a5075626c69632046756e6374696f6e204f707444657461696c284f7074696f6e616c20427956616c20612041732056617269616e742c204f7074696f6e616c20427956616c2062204173204c6f6e67203d2034322c204f7074696f6e616c20427956616c206320417320537472696e67203d2022646566222920417320537472696e670d0a202020204f707444657461696c203d20435374722849734d697373696e6728612929202620227c22202620547970654e616d65286129202620227c2220262043537472286229202620227c22202620630d0a456e642046756e6374696f6e0d0a0d0a5075626c69632046756e6374696f6e20496e737065637441726728427956616c20782041732056617269616e742920417320537472696e670d0a20202020496e7370656374417267203d20547970654e616d65287829202620222f2220262043537472285661725479706528782929202620222f4172723d2220262043537472284973417272617928782929202620222f4572723d22202620435374722849734572726f7228782929202620222f456d703d2220262043537472284973456d70747928782929202620222f4e756c3d22202620435374722849734e756c6c287829290d0a456e642046756e6374696f6e0d0a0d0a5075626c69632046756e6374696f6e20526574456d70747928292041732056617269616e740d0a456e642046756e6374696f6e0d0a0d0a5075626c69632046756e6374696f6e205265744e756c6c28292041732056617269616e740d0a202020205265744e756c6c203d204e756c6c0d0a456e642046756e6374696f6e0d0a0d0a5075626c69632046756e6374696f6e20526574435645727228292041732056617269616e740d0a202020205265744356457272203d2043564572722832303037290d0a456e642046756e6374696f6e0d0a0d0a5075626c69632046756e6374696f6e20526574417272617928292041732056617269616e740d0a202020205265744172726179203d2041727261792831302c202274776f222c204e756c6c290d0a456e642046756e6374696f6e0d0a0d0a5075626c69632046756e6374696f6e2052657442737472282920417320537472696e670d0a2020202052657442737472203d202268656c6c6f2d62737472220d0a456e642046756e6374696f6e0d0a0d0a5075626c69632046756e6374696f6e2052657444617465282920417320446174650d0a2020202052657444617465203d2023352f312f323032352031323a33303a303020504d230d0a456e642046756e6374696f6e0d0a0d0a5075626c69632046756e6374696f6e2052657443757272656e637928292041732043757272656e63790d0a2020202052657443757272656e6379203d2043437572283132332e3435290d0a456e642046756e6374696f6e0d0a0d0a5075626c69632046756e6374696f6e20526574446563696d616c28292041732056617269616e740d0a20202020526574446563696d616c203d20434465632822313233343536373839302e313233343522290d0a456e642046756e6374696f6e0d0a0d0a5075626c69632046756e6374696f6e204d75745468656e48616e646c656445727228427952656620782041732056617269616e74292041732056617269616e740d0a202020204f6e204572726f7220526573756d65204e6578740d0a2020202078203d203737370d0a202020204572722e52616973652076624f626a6563744572726f72202b203630302c20224d6f644279526566222c202268616e646c6564220d0a202020204d75745468656e48616e646c6564457272203d202248414e444c45443a2220262043537472284572722e4e756d626572290d0a202020204572722e436c6561720d0a456e642046756e6374696f6e0d0a0d0a5075626c69632046756e6374696f6e204d75745468656e556e68616e646c656445727228427952656620782041732056617269616e74292041732056617269616e740d0a2020202078203d203535350d0a202020204572722e52616973652076624f626a6563744572726f72202b203630312c20224d6f644279526566222c202261667465722d62797265662d6d7574220d0a202020204d75745468656e556e68616e646c6564457272203d20224e45564552220d0a456e642046756e6374696f6e"
+    },
+    { "op": "invoke", "target": "app", "member": "LoadFromText", "kind": "method", "args": [{ "type": "i4", "value": 5 }, { "type": "bstr", "text": "ModByRef" }, { "type": "outputPath", "fileName": "ModByRef.bas" }] },
+
+    { "op": "invoke", "target": "app", "member": "Run", "kind": "method", "args": [{ "type": "bstr", "text": "MutByRef" }, { "type": "byref", "typed": false, "inner": { "type": "i4", "value": 10 } }] },
+    { "op": "invoke", "target": "app", "member": "Run", "kind": "method", "args": [{ "type": "bstr", "text": "MutByRef" }, { "type": "byref", "typed": true, "inner": { "type": "i4", "value": 11 } }] },
+    { "op": "invoke", "target": "app", "member": "Run", "kind": "method", "args": [{ "type": "bstr", "text": "MutByVal" }, { "type": "byref", "typed": false, "inner": { "type": "i4", "value": 12 } }] },
+    { "op": "invoke", "target": "app", "member": "Run", "kind": "method", "args": [{ "type": "bstr", "text": "MutThenHandledErr" }, { "type": "byref", "typed": false, "inner": { "type": "i4", "value": 13 } }] },
+
+    { "op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT ID, V, MutByRef(V) AS M1, V AS VAfter, MutByRef(10 + 5) AS MLit, MutTwoByRef(V, V) AS AliasCheck FROM T ORDER BY ID" }, { "type": "i4", "value": 4 }], "bind": "rsByRef" },
+    { "op": "invoke", "target": "rsByRef", "member": "GetRows", "kind": "method", "args": [{ "type": "i4", "value": 10 }] },
+    { "op": "invoke", "target": "rsByRef", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rsByRef" },
+
+    { "op": "invoke", "target": "app", "member": "Run", "kind": "method", "args": [{ "type": "bstr", "text": "OptDetail" }] },
+    { "op": "invoke", "target": "app", "member": "Run", "kind": "method", "args": [{ "type": "bstr", "text": "OptDetail" }, { "type": "missing" }, { "type": "i4", "value": 9 }] },
+    { "op": "invoke", "target": "app", "member": "Run", "kind": "method", "args": [{ "type": "bstr", "text": "OptDetail" }, { "type": "null" }] },
+    { "op": "invoke", "target": "app", "member": "Run", "kind": "method", "args": [{ "type": "bstr", "text": "OptDetail" }, { "type": "empty" }, { "type": "i4", "value": 5 }, { "type": "bstr", "text": "x" }] },
+    { "op": "invoke", "target": "app", "member": "Eval", "kind": "method", "args": [{ "type": "bstr", "text": "OptDetail()" }] },
+    { "op": "invoke", "target": "app", "member": "Eval", "kind": "method", "args": [{ "type": "bstr", "text": "OptDetail(, 9)" }] },
+    { "op": "invoke", "target": "app", "member": "Eval", "kind": "method", "args": [{ "type": "bstr", "text": "OptDetail(Null)" }] },
+    { "op": "invoke", "target": "app", "member": "Eval", "kind": "method", "args": [{ "type": "bstr", "text": "OptDetail(Empty, 5, 'x')" }] },
+    { "op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT OptDetail() AS O0, OptDetail(Null) AS ONul, OptDetail(V, 7, 'sql') AS OSql FROM T WHERE ID = 1" }, { "type": "i4", "value": 4 }], "bind": "rsOpt" },
+    { "op": "invoke", "target": "rsOpt", "member": "GetRows", "kind": "method", "args": [{ "type": "i4", "value": 10 }] },
+    { "op": "invoke", "target": "rsOpt", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rsOpt" },
+
+    { "op": "invoke", "target": "app", "member": "Run", "kind": "method", "args": [{ "type": "bstr", "text": "InspectArg" }, { "type": "empty" }] },
+    { "op": "invoke", "target": "app", "member": "Run", "kind": "method", "args": [{ "type": "bstr", "text": "InspectArg" }, { "type": "null" }] },
+    { "op": "invoke", "target": "app", "member": "Run", "kind": "method", "args": [{ "type": "bstr", "text": "InspectArg" }, { "type": "bytes", "hex": "010203" }] },
+    { "op": "invoke", "target": "app", "member": "Eval", "kind": "method", "args": [{ "type": "bstr", "text": "InspectArg(Empty)" }] },
+    { "op": "invoke", "target": "app", "member": "Eval", "kind": "method", "args": [{ "type": "bstr", "text": "InspectArg(Null)" }] },
+    { "op": "invoke", "target": "app", "member": "Eval", "kind": "method", "args": [{ "type": "bstr", "text": "InspectArg(RetCVErr())" }] },
+    { "op": "invoke", "target": "app", "member": "Eval", "kind": "method", "args": [{ "type": "bstr", "text": "InspectArg(RetArray())" }] },
+    { "op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT InspectArg(RetEmpty()) AS IE, InspectArg(RetNull()) AS INul, InspectArg(RetCVErr()) AS ICv FROM T WHERE ID = 1" }, { "type": "i4", "value": 4 }], "bind": "rsInsp" },
+    { "op": "invoke", "target": "rsInsp", "member": "GetRows", "kind": "method", "args": [{ "type": "i4", "value": 10 }] },
+    { "op": "invoke", "target": "rsInsp", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rsInsp" },
+    { "op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT InspectArg(RetArray()) AS IArr FROM T WHERE ID = 1" }, { "type": "i4", "value": 4 }], "bind": "rsInspArr" },
+    { "op": "invoke", "target": "rsInspArr", "member": "GetRows", "kind": "method", "args": [{ "type": "i4", "value": 10 }] },
+    { "op": "invoke", "target": "rsInspArr", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rsInspArr" },
+
+    { "op": "invoke", "target": "app", "member": "Run", "kind": "method", "args": [{ "type": "bstr", "text": "RetEmpty" }] },
+    { "op": "invoke", "target": "app", "member": "Run", "kind": "method", "args": [{ "type": "bstr", "text": "RetNull" }] },
+    { "op": "invoke", "target": "app", "member": "Run", "kind": "method", "args": [{ "type": "bstr", "text": "RetCVErr" }] },
+    { "op": "invoke", "target": "app", "member": "Run", "kind": "method", "args": [{ "type": "bstr", "text": "RetArray" }] },
+    { "op": "invoke", "target": "app", "member": "Run", "kind": "method", "args": [{ "type": "bstr", "text": "RetBstr" }] },
+    { "op": "invoke", "target": "app", "member": "Run", "kind": "method", "args": [{ "type": "bstr", "text": "RetDate" }] },
+    { "op": "invoke", "target": "app", "member": "Run", "kind": "method", "args": [{ "type": "bstr", "text": "RetCurrency" }] },
+    { "op": "invoke", "target": "app", "member": "Run", "kind": "method", "args": [{ "type": "bstr", "text": "RetDecimal" }] },
+
+    { "op": "invoke", "target": "app", "member": "Eval", "kind": "method", "args": [{ "type": "bstr", "text": "RetEmpty()" }] },
+    { "op": "invoke", "target": "app", "member": "Eval", "kind": "method", "args": [{ "type": "bstr", "text": "RetNull()" }] },
+    { "op": "invoke", "target": "app", "member": "Eval", "kind": "method", "args": [{ "type": "bstr", "text": "RetCVErr()" }] },
+    { "op": "invoke", "target": "app", "member": "Eval", "kind": "method", "args": [{ "type": "bstr", "text": "RetArray()" }] },
+    { "op": "invoke", "target": "app", "member": "Eval", "kind": "method", "args": [{ "type": "bstr", "text": "RetBstr()" }] },
+    { "op": "invoke", "target": "app", "member": "Eval", "kind": "method", "args": [{ "type": "bstr", "text": "RetDate()" }] },
+    { "op": "invoke", "target": "app", "member": "Eval", "kind": "method", "args": [{ "type": "bstr", "text": "RetCurrency()" }] },
+    { "op": "invoke", "target": "app", "member": "Eval", "kind": "method", "args": [{ "type": "bstr", "text": "RetDecimal()" }] },
+
+    { "op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT RetEmpty() AS RE, RetNull() AS RN, RetBstr() AS RB, RetDate() AS RD, RetCurrency() AS RY, RetDecimal() AS RM FROM T WHERE ID = 1" }, { "type": "i4", "value": 4 }], "bind": "rsRet" },
+    { "op": "invoke", "target": "rsRet", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "rflds" },
+    {
+      "op": "forEachItem",
+      "target": "rflds",
+      "bind": "rf",
+      "maxItems": 16,
+      "body": [
+        { "op": "invoke", "target": "rf", "member": "Name", "kind": "propertyGet", "args": [] },
+        { "op": "invoke", "target": "rf", "member": "Type", "kind": "propertyGet", "args": [] },
+        { "op": "invoke", "target": "rf", "member": "Value", "kind": "propertyGet", "args": [] }
+      ]
+    },
+    { "op": "release", "target": "rflds" },
+    { "op": "invoke", "target": "rsRet", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rsRet" },
+
+    { "op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT RetCVErr() AS RC FROM T WHERE ID = 1" }, { "type": "i4", "value": 4 }], "bind": "rsRetCv" },
+    { "op": "invoke", "target": "rsRetCv", "member": "GetRows", "kind": "method", "args": [{ "type": "i4", "value": 10 }] },
+    { "op": "invoke", "target": "rsRetCv", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rsRetCv" },
+
+    { "op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT RetArray() AS RA FROM T WHERE ID = 1" }, { "type": "i4", "value": 4 }], "bind": "rsRetArr" },
+    { "op": "invoke", "target": "rsRetArr", "member": "GetRows", "kind": "method", "args": [{ "type": "i4", "value": 10 }] },
+    { "op": "invoke", "target": "rsRetArr", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rsRetArr" },
+
+    { "op": "invoke", "target": "app", "member": "Run", "kind": "method", "args": [{ "type": "bstr", "text": "MutThenUnhandledErr" }, { "type": "byref", "typed": false, "inner": { "type": "i4", "value": 14 } }] },
+
+    { "op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "db" },
+    { "op": "invoke", "target": "app", "member": "CloseCurrentDatabase", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "app", "member": "Quit", "kind": "method", "args": [{ "type": "i4", "value": 2 }] },
+    { "op": "release", "target": "app" },
+    { "op": "observeFiles", "label": "after-close", "keep": false }
+  ],
+  "dialogPolicy": [
+    { "title": "Microsoft Visual Basic", "press": "End", "text": "Run-time error" }
+  ]
+}

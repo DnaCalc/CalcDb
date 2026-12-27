@@ -1,0 +1,139 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-access-udf-context/udf-name-shadowing-and-modules-accdb",
+  "bookRefs": [
+    "R-ORACLE-1",
+    "OR-OWN",
+    "R-UDF-1",
+    "UDF-NAME",
+    "UDF-CONTEXT",
+    "R-EXPR-1",
+    "EXPR-EVAL"
+  ],
+  "description": "Owned Access 16 host (AutomationSecurity=1, generated modules ModA and ModB): probes built-in (UCase) and column-name (UCase, MyCol) shadowing by a VBA Public Function in Eval, Run, and CurrentDb SQL; ambiguous SharedFn across ModA and ModB vs module-qualified ModA.SharedFn/ModB.SharedFn and distinct UniqueA/UniqueB; replacing ModA via LoadFromText while a saved QueryDef QUdfSaved exists and re-executing both the held QueryDef object and a fresh open; and removing ModB via DoCmd.DeleteObject to resolve ambiguity.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    { "op": "observeFiles", "label": "before-open", "keep": false },
+    { "op": "observeModules", "label": "before-activate" },
+    {
+      "op": "activate",
+      "class": "Access.Application",
+      "route": "cocreate",
+      "clsCtx": 4,
+      "iid": "{00020400-0000-0000-C000-000000000046}",
+      "bind": "app",
+      "aggregate": false
+    },
+    { "op": "claimProcess", "target": "app", "member": "hWndAccessApp", "image": "MSACCESS.EXE" },
+    { "op": "invoke", "target": "app", "member": "Version", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "app", "member": "Build", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "app", "member": "AutomationSecurity", "kind": "propertyPut", "args": [{ "type": "i4", "value": 1 }] },
+    { "op": "invoke", "target": "app", "member": "NewCurrentDatabase", "kind": "method", "args": [{ "type": "outputPath", "fileName": "udf-name-shadowing.accdb" }] },
+    { "op": "invoke", "target": "app", "member": "CurrentDb", "kind": "method", "args": [], "bind": "db" },
+
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "CREATE TABLE T (ID LONG CONSTRAINT PK_T PRIMARY KEY, UCase LONG, MyCol LONG)" }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO T VALUES (1, 100, 10)" }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO T VALUES (2, 200, 20)" }] },
+
+    {
+      "op": "writeFile",
+      "file": "work:ModA.bas",
+      "hex": "4f7074696f6e20436f6d706172652044617461626173650d0a4f7074696f6e204578706c696369740d0a0d0a5075626c69632046756e6374696f6e20554361736528427956616c20782041732056617269616e74292041732056617269616e740d0a202020205543617365203d20225544465f55434153453a2220262043537472284e7a28782c20224e756c6c2229290d0a456e642046756e6374696f6e0d0a0d0a5075626c69632046756e6374696f6e204d79436f6c28427956616c20782041732056617269616e74292041732056617269616e740d0a202020204d79436f6c203d20225544465f4d59434f4c3a2220262043537472284e7a28782c20224e756c6c2229290d0a456e642046756e6374696f6e0d0a0d0a5075626c69632046756e6374696f6e20536861726564466e28427956616c20782041732056617269616e74292041732056617269616e740d0a20202020536861726564466e203d20224d6f64413a2220262043537472284e7a28782c20224e756c6c2229290d0a456e642046756e6374696f6e0d0a0d0a5075626c69632046756e6374696f6e2056657273696f6e6564466e28427956616c20782041732056617269616e74292041732056617269616e740d0a2020202056657273696f6e6564466e203d202256313a2220262043537472284e7a28782c20224e756c6c2229290d0a456e642046756e6374696f6e0d0a0d0a5075626c69632046756e6374696f6e20556e697175654128427956616c20782041732056617269616e74292041732056617269616e740d0a20202020556e6971756541203d202255413a2220262043537472284e7a28782c20224e756c6c2229290d0a456e642046756e6374696f6e"
+    },
+    {
+      "op": "writeFile",
+      "file": "work:ModB.bas",
+      "hex": "4f7074696f6e20436f6d706172652044617461626173650d0a4f7074696f6e204578706c696369740d0a0d0a5075626c69632046756e6374696f6e20536861726564466e28427956616c20782041732056617269616e74292041732056617269616e740d0a20202020536861726564466e203d20224d6f64423a2220262043537472284e7a28782c20224e756c6c2229290d0a456e642046756e6374696f6e0d0a0d0a5075626c69632046756e6374696f6e20556e697175654228427956616c20782041732056617269616e74292041732056617269616e740d0a20202020556e6971756542203d202255423a2220262043537472284e7a28782c20224e756c6c2229290d0a456e642046756e6374696f6e"
+    },
+    {
+      "op": "writeFile",
+      "file": "work:ModA_v2.bas",
+      "hex": "4f7074696f6e20436f6d706172652044617461626173650d0a4f7074696f6e204578706c696369740d0a0d0a5075626c69632046756e6374696f6e20554361736528427956616c20782041732056617269616e74292041732056617269616e740d0a202020205543617365203d20225544465f55434153453a2220262043537472284e7a28782c20224e756c6c2229290d0a456e642046756e6374696f6e0d0a0d0a5075626c69632046756e6374696f6e204d79436f6c28427956616c20782041732056617269616e74292041732056617269616e740d0a202020204d79436f6c203d20225544465f4d59434f4c3a2220262043537472284e7a28782c20224e756c6c2229290d0a456e642046756e6374696f6e0d0a0d0a5075626c69632046756e6374696f6e20536861726564466e28427956616c20782041732056617269616e74292041732056617269616e740d0a20202020536861726564466e203d20224d6f64413a2220262043537472284e7a28782c20224e756c6c2229290d0a456e642046756e6374696f6e0d0a0d0a5075626c69632046756e6374696f6e2056657273696f6e6564466e28427956616c20782041732056617269616e74292041732056617269616e740d0a2020202056657273696f6e6564466e203d202256323a2220262043537472284e7a28782c20224e756c6c2229290d0a456e642046756e6374696f6e0d0a0d0a5075626c69632046756e6374696f6e20556e697175654128427956616c20782041732056617269616e74292041732056617269616e740d0a20202020556e6971756541203d202255413a2220262043537472284e7a28782c20224e756c6c2229290d0a456e642046756e6374696f6e"
+    },
+    { "op": "invoke", "target": "app", "member": "LoadFromText", "kind": "method", "args": [{ "type": "i4", "value": 5 }, { "type": "bstr", "text": "ModA" }, { "type": "outputPath", "fileName": "ModA.bas" }] },
+    { "op": "invoke", "target": "app", "member": "LoadFromText", "kind": "method", "args": [{ "type": "i4", "value": 5 }, { "type": "bstr", "text": "ModB" }, { "type": "outputPath", "fileName": "ModB.bas" }] },
+
+    { "op": "invoke", "target": "app", "member": "Eval", "kind": "method", "args": [{ "type": "bstr", "text": "UCase('abc')" }] },
+    { "op": "invoke", "target": "app", "member": "Eval", "kind": "method", "args": [{ "type": "bstr", "text": "ModA.UCase('abc')" }] },
+    { "op": "invoke", "target": "app", "member": "Run", "kind": "method", "args": [{ "type": "bstr", "text": "UCase" }, { "type": "bstr", "text": "abc" }] },
+    { "op": "invoke", "target": "app", "member": "Run", "kind": "method", "args": [{ "type": "bstr", "text": "ModA.UCase" }, { "type": "bstr", "text": "abc" }] },
+
+    { "op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT ID, UCase('abc') AS BuiltinOrUdf, UCase([UCase]) AS UCaseOfCol, [UCase] AS ColUCase, MyCol(ID) AS UdfMyCol, [MyCol] AS ColMyCol FROM T ORDER BY ID" }, { "type": "i4", "value": 4 }], "bind": "rs1" },
+    { "op": "invoke", "target": "rs1", "member": "GetRows", "kind": "method", "args": [{ "type": "i4", "value": 10 }] },
+    { "op": "invoke", "target": "rs1", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rs1" },
+
+    { "op": "invoke", "target": "app", "member": "Run", "kind": "method", "args": [{ "type": "bstr", "text": "SharedFn" }, { "type": "i4", "value": 5 }] },
+    { "op": "invoke", "target": "app", "member": "Run", "kind": "method", "args": [{ "type": "bstr", "text": "ModA.SharedFn" }, { "type": "i4", "value": 5 }] },
+    { "op": "invoke", "target": "app", "member": "Run", "kind": "method", "args": [{ "type": "bstr", "text": "ModB.SharedFn" }, { "type": "i4", "value": 5 }] },
+    { "op": "invoke", "target": "app", "member": "Eval", "kind": "method", "args": [{ "type": "bstr", "text": "SharedFn(5)" }] },
+    { "op": "invoke", "target": "app", "member": "Eval", "kind": "method", "args": [{ "type": "bstr", "text": "ModA.SharedFn(5)" }] },
+    { "op": "invoke", "target": "app", "member": "Eval", "kind": "method", "args": [{ "type": "bstr", "text": "ModB.SharedFn(5)" }] },
+
+    { "op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT ID, SharedFn(ID) AS S FROM T ORDER BY ID" }, { "type": "i4", "value": 4 }], "bind": "rsAmb" },
+    { "op": "invoke", "target": "rsAmb", "member": "GetRows", "kind": "method", "args": [{ "type": "i4", "value": 10 }] },
+    { "op": "invoke", "target": "rsAmb", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rsAmb" },
+
+    { "op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT ID, ModA.SharedFn(ID) AS S FROM T ORDER BY ID" }, { "type": "i4", "value": 4 }], "bind": "rsQual" },
+    { "op": "invoke", "target": "rsQual", "member": "GetRows", "kind": "method", "args": [{ "type": "i4", "value": 10 }] },
+    { "op": "invoke", "target": "rsQual", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rsQual" },
+
+    { "op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT ID, UniqueA(ID) AS A, UniqueB(ID) AS B FROM T ORDER BY ID" }, { "type": "i4", "value": 4 }], "bind": "rsUniq" },
+    { "op": "invoke", "target": "rsUniq", "member": "GetRows", "kind": "method", "args": [{ "type": "i4", "value": 10 }] },
+    { "op": "invoke", "target": "rsUniq", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rsUniq" },
+
+    { "op": "invoke", "target": "db", "member": "CreateQueryDef", "kind": "method", "args": [{ "type": "bstr", "text": "QUdfSaved" }, { "type": "bstr", "text": "SELECT ID, VersionedFn(MyCol) AS R FROM T ORDER BY ID" }], "bind": "qd" },
+    { "op": "invoke", "target": "qd", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "i4", "value": 4 }], "bind": "rsV1" },
+    { "op": "invoke", "target": "rsV1", "member": "GetRows", "kind": "method", "args": [{ "type": "i4", "value": 10 }] },
+    { "op": "invoke", "target": "rsV1", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rsV1" },
+
+    { "op": "invoke", "target": "app", "member": "LoadFromText", "kind": "method", "args": [{ "type": "i4", "value": 5 }, { "type": "bstr", "text": "ModA" }, { "type": "outputPath", "fileName": "ModA_v2.bas" }] },
+    { "op": "invoke", "target": "qd", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "i4", "value": 4 }], "bind": "rsV2Held" },
+    { "op": "invoke", "target": "rsV2Held", "member": "GetRows", "kind": "method", "args": [{ "type": "i4", "value": 10 }] },
+    { "op": "invoke", "target": "rsV2Held", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rsV2Held" },
+    { "op": "invoke", "target": "qd", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "qd" },
+
+    { "op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "QUdfSaved" }, { "type": "i4", "value": 4 }], "bind": "rsV2Fresh" },
+    { "op": "invoke", "target": "rsV2Fresh", "member": "GetRows", "kind": "method", "args": [{ "type": "i4", "value": 10 }] },
+    { "op": "invoke", "target": "rsV2Fresh", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rsV2Fresh" },
+
+    { "op": "invoke", "target": "app", "member": "DoCmd", "kind": "propertyGet", "args": [], "bind": "docmd" },
+    { "op": "invoke", "target": "docmd", "member": "DeleteObject", "kind": "method", "args": [{ "type": "i4", "value": 5 }, { "type": "bstr", "text": "ModB" }] },
+    { "op": "release", "target": "docmd" },
+
+    { "op": "invoke", "target": "app", "member": "Run", "kind": "method", "args": [{ "type": "bstr", "text": "SharedFn" }, { "type": "i4", "value": 5 }] },
+    { "op": "invoke", "target": "app", "member": "Eval", "kind": "method", "args": [{ "type": "bstr", "text": "SharedFn(5)" }] },
+    { "op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT ID, SharedFn(ID) AS S FROM T ORDER BY ID" }, { "type": "i4", "value": 4 }], "bind": "rsPostDel" },
+    { "op": "invoke", "target": "rsPostDel", "member": "GetRows", "kind": "method", "args": [{ "type": "i4", "value": 10 }] },
+    { "op": "invoke", "target": "rsPostDel", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rsPostDel" },
+
+    { "op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "db" },
+    { "op": "invoke", "target": "app", "member": "CloseCurrentDatabase", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "app", "member": "Quit", "kind": "method", "args": [{ "type": "i4", "value": 2 }] },
+    { "op": "release", "target": "app" },
+    { "op": "pause", "ms": 3000 },
+    { "op": "observeFiles", "label": "after-close", "keep": false }
+  ],
+  "dialogPolicy": [
+    { "title": "Microsoft Visual Basic", "press": "End", "text": "Run-time error" },
+    { "title": "Microsoft Visual Basic", "press": "OK", "text": "Ambiguous" }
+  ]
+}

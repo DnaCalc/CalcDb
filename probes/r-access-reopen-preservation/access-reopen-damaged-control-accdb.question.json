@@ -1,0 +1,120 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-access-reopen-preservation/access-reopen-damaged-control-accdb",
+  "bookRefs": [
+    "R-ORACLE-1",
+    "OR-OWN",
+    "OR-REPAIR",
+    "RB-FAIL"
+  ],
+  "description": "OR-REPAIR & RB-FAIL positive control: derives two deliberately damaged copies of frozen r-access-reopen-rich.accdb via ADODB.Stream (damaged-truncated.accdb truncated to 8192 bytes, and damaged-page2.accdb full 499712 bytes with MSysObjects TDEF page 2 bytes 8192..8255 overwritten with 0xFF), probes standalone DAO.DBEngine.120.OpenDatabase on both, and then probes live Access 16 OpenCurrentDatabase on both with UIA dialog capture to record the exact ACE/Access error codes and repair/failure dialog trees.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "main",
+      "fileName": "r-access-reopen-rich.accdb",
+      "sha256": "33519a561116521c68db8fa37ffa049fdb2a023d7fa13ccfb1f41d81557dae8a",
+      "length": 499712
+    }
+  ],
+  "dialogPolicy": [
+    { "title": "Microsoft Access", "text": "repair", "press": "No" },
+    { "title": "Microsoft Access", "press": "OK" },
+    { "title": "Microsoft Access", "press": "No" },
+    { "title": "Microsoft Access", "press": "Cancel" }
+  ],
+  "program": [
+    { "op": "observeFiles", "label": "before-damage", "keep": false },
+    { "op": "observeModules", "label": "before-activate" },
+
+    { "op": "writeFile", "file": "work:ff64.bin", "hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" },
+
+    { "op": "create", "progId": "ADODB.Stream", "bind": "stSrc" },
+    { "op": "invoke", "target": "stSrc", "member": "Type", "kind": "propertyPut", "args": [{ "type": "i4", "value": 1 }] },
+    { "op": "invoke", "target": "stSrc", "member": "Open", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "stSrc", "member": "LoadFromFile", "kind": "method", "args": [{ "type": "inputPath", "role": "main" }] },
+
+    { "op": "create", "progId": "ADODB.Stream", "bind": "stTrunc" },
+    { "op": "invoke", "target": "stTrunc", "member": "Type", "kind": "propertyPut", "args": [{ "type": "i4", "value": 1 }] },
+    { "op": "invoke", "target": "stTrunc", "member": "Open", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "stSrc", "member": "CopyTo", "kind": "method", "args": [{ "type": "object", "name": "stTrunc" }, { "type": "i4", "value": 8192 }] },
+    { "op": "invoke", "target": "stTrunc", "member": "SaveToFile", "kind": "method", "args": [{ "type": "outputPath", "fileName": "damaged-truncated.accdb" }, { "type": "i4", "value": 2 }] },
+    { "op": "invoke", "target": "stTrunc", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "stTrunc" },
+
+    { "op": "create", "progId": "ADODB.Stream", "bind": "stPatch" },
+    { "op": "invoke", "target": "stPatch", "member": "Type", "kind": "propertyPut", "args": [{ "type": "i4", "value": 1 }] },
+    { "op": "invoke", "target": "stPatch", "member": "Open", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "stPatch", "member": "LoadFromFile", "kind": "method", "args": [{ "type": "outputPath", "fileName": "ff64.bin" }] },
+
+    { "op": "invoke", "target": "stSrc", "member": "Position", "kind": "propertyPut", "args": [{ "type": "i4", "value": 8192 }] },
+    { "op": "invoke", "target": "stPatch", "member": "CopyTo", "kind": "method", "args": [{ "type": "object", "name": "stSrc" }, { "type": "i4", "value": 64 }] },
+    { "op": "invoke", "target": "stSrc", "member": "SaveToFile", "kind": "method", "args": [{ "type": "outputPath", "fileName": "damaged-page2.accdb" }, { "type": "i4", "value": 2 }] },
+    { "op": "invoke", "target": "stPatch", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "stPatch" },
+    { "op": "invoke", "target": "stSrc", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "stSrc" },
+
+    { "op": "observeFiles", "label": "after-damage", "keep": true },
+
+    {
+      "op": "activate",
+      "class": "DAO.DBEngine.120",
+      "route": "cocreate",
+      "clsCtx": 1,
+      "iid": "{00020400-0000-0000-C000-000000000046}",
+      "bind": "dbe",
+      "aggregate": false
+    },
+    { "op": "invoke", "target": "dbe", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "outputPath", "fileName": "damaged-truncated.accdb" }], "bind": "dbTrunc" },
+    { "op": "release", "target": "dbTrunc" },
+    { "op": "invoke", "target": "dbe", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "outputPath", "fileName": "damaged-page2.accdb" }], "bind": "dbPage2" },
+    { "op": "release", "target": "dbPage2" },
+    { "op": "invoke", "target": "dbe", "member": "CompactDatabase", "kind": "method", "args": [{ "type": "outputPath", "fileName": "damaged-truncated.accdb" }, { "type": "outputPath", "fileName": "repair-trunc.accdb" }] },
+    { "op": "invoke", "target": "dbe", "member": "CompactDatabase", "kind": "method", "args": [{ "type": "outputPath", "fileName": "damaged-page2.accdb" }, { "type": "outputPath", "fileName": "repair-page2.accdb" }] },
+    { "op": "release", "target": "dbe" },
+
+    {
+      "op": "activate",
+      "class": "Access.Application",
+      "route": "cocreate",
+      "clsCtx": 4,
+      "iid": "{00020400-0000-0000-C000-000000000046}",
+      "bind": "app",
+      "aggregate": false
+    },
+    { "op": "claimProcess", "target": "app", "member": "hWndAccessApp", "image": "MSACCESS.EXE" },
+    { "op": "invoke", "target": "app", "member": "Version", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "app", "member": "Build", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "app", "member": "AutomationSecurity", "kind": "propertyPut", "args": [{ "type": "i4", "value": 1 }] },
+
+    { "op": "invoke", "target": "app", "member": "OpenCurrentDatabase", "kind": "method", "args": [{ "type": "outputPath", "fileName": "damaged-truncated.accdb" }] },
+    { "op": "invoke", "target": "app", "member": "CurrentDb", "kind": "method", "args": [], "bind": "cdb1" },
+    { "op": "release", "target": "cdb1" },
+    { "op": "invoke", "target": "app", "member": "CurrentProject", "kind": "propertyGet", "args": [], "bind": "cp1" },
+    { "op": "invoke", "target": "cp1", "member": "Name", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "cp1", "member": "FullName", "kind": "propertyGet", "args": [] },
+    { "op": "release", "target": "cp1" },
+
+    { "op": "invoke", "target": "app", "member": "OpenCurrentDatabase", "kind": "method", "args": [{ "type": "outputPath", "fileName": "damaged-page2.accdb" }] },
+    { "op": "invoke", "target": "app", "member": "CurrentDb", "kind": "method", "args": [], "bind": "cdb2" },
+    { "op": "release", "target": "cdb2" },
+    { "op": "invoke", "target": "app", "member": "CurrentProject", "kind": "propertyGet", "args": [], "bind": "cp2" },
+    { "op": "invoke", "target": "cp2", "member": "Name", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "cp2", "member": "FullName", "kind": "propertyGet", "args": [] },
+    { "op": "release", "target": "cp2" },
+
+    { "op": "invoke", "target": "app", "member": "Quit", "kind": "method", "args": [{ "type": "i4", "value": 2 }] },
+    { "op": "release", "target": "app" },
+    { "op": "pause", "ms": 500 },
+    { "op": "observeFiles", "label": "after-close", "keep": false }
+  ]
+}
