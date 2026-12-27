@@ -713,6 +713,7 @@ try {
                                 [bool](Get-ChildItem (Join-Path $work "evidence\$folder") -Filter $q -Directory -ErrorAction SilentlyContinue | Select-Object -First 1)
                             } else {
                                 (Test-Path (Join-Path $work "probes\$folder\$q.question.json") -PathType Leaf) -or
+                                (Test-Path (Join-Path $work "probes\$folder\$q") -PathType Leaf) -or
                                 (Test-Path (Join-Path $work "evidence\$folder\$q") -PathType Container) -or
                                 (Test-Path (Join-Path $work "evidence\$folder\$q.json") -PathType Leaf)
                             }
