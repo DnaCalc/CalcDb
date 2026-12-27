@@ -1,18 +1,18 @@
 # II-04. Format, rows, long values and allocation
 
-Book **v1.1** · 2026-11-16 · [Release record](00-book-release.md).
+Book **v1.2** · 2026-12-27 · [Release record](00-book-release.md).
 
 This chapter specifies the physical layer that turns a checked page image into a row, a field or a long value, and turns an accepted logical change into complete native page images and reference changes. **The preferred design is a compiled format description, raw-preserving row edits and an allocator that plans the complete map/reference change before publishing it.** Concrete Jet 4/ACE structures drive that design below. II-03 supplies page identity, pins, positioned I/O and phase-image execution; it does not decide what a field or allocation bit means.
 
-**Requirement trace:** §§1–6 satisfy RQ-FMT-01/02/03 and the native Jet 4/ACE boundary in RQ-PROD-03; §§7–10 supply long values, allocation and RQ-STORE-03/RQ-PROD-05 preservation; §12 supplies RQ-PROD-04's normal-write interoperability and T-COMPACT-1’s per-write acceptance direction. RQ-TYPE-01 and RQ-VAL-01/03 use II-02's real platform VARIANT/BSTR boundary. RQ-STORE-01/02/04/05 use the existing transaction/crash design; RQ-LATE-01/03/04 retain codec, complex-value and rebuild hooks without making those later capabilities prerequisites for ordinary native writes. Front-end payloads remain readable and unexecuted under RQ-OUT-01/02. Full scope text is in I-16.
+**Requirement trace:** §§1–6 satisfy RQ-FMT-01/02/03 and the native Jet 4/ACE boundary in RQ-PROD-03; §§7–10 supply long values, allocation and RQ-STORE-03/RQ-PROD-05 preservation; §12 supplies RQ-PROD-04's normal-write interoperability and `T-COMPACT-1` / `calls.structural@2` four-view verification. `RQ-TYPE-01` (closed empirically in §5.5) and RQ-VAL-01/03 use II-02's real platform VARIANT/BSTR boundary. RQ-STORE-01/02/04/05 use the existing transaction/crash design; RQ-LATE-01/03/04 (encryption, complex/calculated/history, and compact/repair — promoted into v1.2 scope) reuse the codec, complex-value and rebuild seams below. Front-end payloads remain readable and unexecuted under RQ-OUT-01/02. Full scope text is in I-16.
 
-**Evidence boundary.** The numeric layouts are observations of permitted Jackcess material at commit `be0a2139b087a227d14cafd4ea231306a5a3a862`, with exact file hashes, inspected passages and licence-header checks in A-01. Microsoft documents support the separately identified API/type facts. All shown database bytes are constructed hypotheses, independently checked arithmetically; none is an ACE capture. The user-reported first oracle remains ACEDAO.DLL **16.0.20527.20016**. R-FMT-1/2 must confirm or change each proposed native profile on that build. The CalcDb pseudocode is original design, with no reference code port or adoption of Java coercion, damaged-file handling or write ordering.[^authority][^fmt]
+**Evidence boundary.** The starting numeric layouts originated from permitted Jackcess material at commit `be0a2139b087a227d14cafd4ea231306a5a3a862` (exact file hashes, inspected passages and Apache-2.0 checks in A-01) and Microsoft API/type documentation. By v1.2, `R-FMT-1`, `R-FMT-2`, and `R-PRESERVE-1` have been executed and sealed against real Windows x64 Office Click-to-Run ACE 16 builds (`16.0.20527.20196` → `16.0.20729.20116`, `evidence/r-fmt-1/`, `r-fmt-2*`, `r-preserve-1/`, `r-q-fmt-sort/`, `r-q44`–`r-q113`), overriding reference layouts where ACE differs (such as §5.5 `DATETIME2` and §5.6 `ResultType`). Constructed worked fixtures (Figures F-23–F-28) remain explicitly labelled as constructed arithmetic illustrations. The language-neutral CalcDb pseudocode (targeting C#/.NET 11 and Rust as peer implementations) is original design, with no Java code port.[^authority][^fmt]
 
 ## 1. One physical description, compiled for the actual schema
 
 ### 1.1 Rules and their evidence
 
-**D-FMT-1 — Recommended. D-OPAQUE-1 — Recommended.** Retain one source of physical layout rules, but compile small checked readers and emitters for the selected file profile and schema. A DAO field access should use a bound column descriptor and a few loads, not interpret a general schema language. A raw-preserving writer needs the same coordinates as the reader; an inspector needs their explanation; a fuzzer needs both valid constructors and ways to violate particular constraints.
+**D-FMT-1 — Observed / Decided. D-OPAQUE-1 — Observed / Decided.** Retain one source of physical layout rules, but compile small checked readers and emitters for the selected file profile and schema. A DAO field access should use a bound column descriptor and a few loads, not interpret a general schema language. A raw-preserving writer needs the same coordinates as the reader; an inspector needs their explanation; a fuzzer needs both valid constructors and ways to violate particular constraints.
 
 The description covers every native structure consumed by the storage engine. These are parts of one source, compiled into one immutable `FormatDescriptor`; they are not independently maintained reader and writer constant sets.
 
@@ -473,34 +473,37 @@ Decode the first three numerical components by their specified widths and leave 
 
 ### 5.5 Date/Time Extended: 42 bytes and 100 ns units
 
-Pinned ColumnImpl supplies a concrete 42-byte reference layout:
+Sealed ACE 16 captures (`evidence/r-sort-3/create-nums-accdb/`, `evidence/r-q-fmt-sort/dt2-ticks-accdb/`, `evidence/r-q49-dt2-draftprops/dt2-*`, `evidence/r-q104-ready-gate/`, `evidence/r-q108-ready-gate/`) close `RQ-TYPE-01` and show that ACE 16's 42-byte `DATETIME2` (`TypeCode = 0x14`, `Length = 42`, fixed `Flags = 0x03`, format version bump to `0x06` with `FCMin*Ver = "16.0.12600.10000"`) uses **three route-specific stored layouts** rather than the single layout in pinned `ColumnImpl`:
+
+1. **Table-type DAO `Field.Value` put (15 day digits, scale 7):**
 
 | Offset / length | Encoding | Meaning |
 | --- | --- | --- |
-| `0 / 19` | ASCII decimal digits, zero-padded | Day count since 0001-01-01, with that date represented by 0 |
-| `19 / 1` | `3A` | Colon separator |
-| `20 / 12` | ASCII decimal digits, zero-padded | Whole seconds since midnight |
-| `32 / 7` | ASCII decimal digits | Fraction of a second in units of 10^−7 seconds |
-| `39 / 3` | `3A 37 00` | `:7` plus zero terminator |
+| `0 / 15` | ASCII decimal digits, zero-padded | Day count since `0001-01-01` (`0001-01-01` = `0`) |
+| `15 / 1` | `3A` | Colon separator |
+| `16 / 12` | ASCII decimal digits, zero-padded | Whole seconds since midnight |
+| `28 / 7` | ASCII decimal digits | Fraction of a second in 100-nanosecond units (`10^-7` s) |
+| `35 / 2` | `3A 37` | `:7` scale suffix |
+| `37 / 5` | Five zero/slack bytes | NUL terminator plus trailing slack (byte 40 may carry non-deterministic slack across repeats) |
 
-There is no separator between the 12-digit second count and the 7-digit fraction. For 0001-01-02 01:02:03.1234567, the complete byte string is:
+Observed ACE 16 examples (`evidence/r-sort-3/create-nums-accdb/`): `000000000693594:0000000432000000000:7` (`1899-12-30 12:00:00`) and `000000000730119:0000000432005000000:7` (`2000-01-01 12:00:00.5`).
 
-```text
-0000000000000000001:0000000037231234567:7\0
-```
+2. **SQL `INSERT` literal (19 day digits, scale 7 — `%019:%019:7\0`):** matches the pinned 42-byte reference layout (`0 / 19` day digits, `19 / 1` colon `3A`, `20 / 12` whole seconds, `32 / 7` fraction, `39 / 3` `3A 37 00`; e.g., `0000000000000000001:0000000037231234567:7\0` for `0001-01-02 01:02:03.1234567`).
+3. **SQL `UPDATE` and table-opened DAO Dynaset `Edit` (19 day digits, scale 0 — `%019:%019:0\0`):** stores `19` day digits, `:`, `12` whole seconds + `7` zero fraction digits, `:0\0`, truncating fractional seconds to `.0000000` (`evidence/r-q49-dt2-draftprops/dt2-update-invalid-accdb/`, `evidence/r-q104-ready-gate/dao-recordcount-fetchfailure-and-fieldtype-edges-accdb-mdb/` page 50).
 
-Its length is 42; the visible `\0` denotes one zero byte, not two printed characters. The corresponding day/second/tick tuple is `(1, 3723, 1234567)`. The seven fractional digits represent **100-nanosecond increments**, by direct arithmetic. [^col]
+Because ACE frames all 42 raw row bytes directly into its 55-byte II-05 index key (five 8-byte chunks separated by `09`, then 2 bytes + six `00` + `02`), `'0'` (`0x30`) sorts before `':'` (`0x3A`) at byte 15, explaining why SQL-inserted 19-digit rows order ahead of equal or later table-type DAO 15-digit rows in native index scans (`evidence/r-q-fmt-sort/dt2-ticks-accdb/`).
 
-Microsoft independently documents a 42-byte encoded string, the range 0001-01-01 through 9999-12-31 23:59:59.9999999, and seven fractional digits. Its same article calls the accuracy “1 nanosecond,” which conflicts with that decimal precision and the pinned layout; record this source inconsistency rather than promising single-nanosecond storage. Its input guidance says excess digits are rounded; the pinned source writer truncates nanoseconds to 100 ns. **CalcDb must measure the target's actual rounding for each public path.** [^extended]
+**Observed rounding, bounds, and public surface (`dt2-ticks-accdb`, `r-q49`, `r-q108`):**
+- Seven fractional decimal digits (100 ns increments; Microsoft's "1 nanosecond" doc phrasing conflicts with actual 100 ns storage). The 8th fractional digit rounds **half up** (not half-to-even, and not truncated): `.00000005 -> .0000001`, `.12345665 -> .1234567`, `.99999995` carries into the next second; `9999-12-31 23:59:59.99999995` is accepted and reads back as `"12/31/9999 24:00:00.0000000"`.
+- Year `0` (`0000-12-31 23:59:59.9999999`) and year `10000` are refused: a DAO recordset put fails `0x80020009` (row stays `Null`) and a SQL literal fails `3464`.
+- DAO exposes `Field.Type = 26`, `Size = 42`, `Attributes = 1`, reads `VT_BSTR` `"MM/DD/YYYY HH:MM:SS.fffffff"` (ISO/date-only/time-only strings, `#date#`, `VT_DATE`, and `Null` accepted on put), and `CStr(V)` on a `DATETIME2` value fails with `0x800A0BFF`. ADO exposes `Field.Type = 135`, `DefinedSize = 42`, `Precision = 255`, `Scale = 255`, and refuses non-Null reads/puts (`0x80040E21`/`0x80020005`/`0x80040E39`).
 
-The exact physical view should retain the day count, seconds, fraction and all 42 original bytes. A checked fresh-value decoder requires exact length, digits in the numeric runs, the evidenced separators/trailer, days in the admitted range, whole seconds below 86400 and fraction below 10^7. For the documented date range, the maximum day count is independently calculated as 3,652,058. Parse digits using checked arithmetic or range-bounded accumulation; a 19-digit field is not permission to overflow a machine integer. Alternate trailer scales, noncanonical padding and malformed values are explicit probes, not silently normalized on read.
-
-Internally, conversion to a single count of 100 ns ticks is also possible with checked arithmetic; keeping the tuple makes the origin/range and precision visible. At a public boundary, use the actual observed DAO/ADO/provider exposure and the II-02 shared semantic service. An extended value must not travel through `Double`, ordinary `DATE`, or a millisecond timestamp as its only representation. If the exact Automation projection is unresolved, retain and inspect the native view while the **R-FMT-2 / I-FOUNDATION-1 / R-DAO-1** probe closes it; this is an integration task, not removal of the type from scope.
+The exact physical decoder recognizes both 15-digit (`:` at 15) and 19-digit (`:` at 19) forms and both `:7` and `:0` scale trailers while retaining the original 42 raw bytes for untouched relocation and index-key emission. Parse digits using checked arithmetic; valid day counts run `0..3,652,058`, whole seconds `< 86400` (plus the observed carry-to-`24:00:00` boundary), and fraction `< 10^7`. An extended value never travels through `Double`, ordinary `DATE`, or a millisecond timestamp as its storage representation.[^col][^extended]
 
 
 ### 5.6 Calculated fields change the physical envelope and scalar dispatch
 
-This is a normal descriptor-dependent native codec case, not a separate deferred row engine. Pinned `ColumnImpl` recognizes calculated columns with `(extFlags & 0xC0) != 0`, reads the named column's **ResultType property** when present, and resolves the effective kind from that property before dispatch. The property reader is consequently a narrow prerequisite for decoding those columns, not for all ordinary fields. Its writer records nominal length 39 for calculated fixed-result or scale/precision kinds; for calculated Text it adds 23 to the ordinary descriptor length. It does not enable Unicode compression there. These writer choices are reference facts to qualify, not fresh evidence from the selected ACE build. [^col]
+This is a normal descriptor-dependent native codec case, not a separate deferred row engine. Pinned `ColumnImpl` recognizes calculated columns with `(extFlags & 0xC0) != 0`, reads the named column's **ResultType property** when present, and resolves the effective kind from that property before dispatch. Sealed ACE 16 evidence (`evidence/r-cplx-rebuild/calc-schema-change/`, `r-cplx-rebuild-cx-calc.accdb`, `evidence/r-q113-ready-gate/msys-objects-lvprop-shared-spill-accdb/`) establishes three concrete native rules: (1) `ResultType` is a `Byte` holding the **native column type code** (`0x01` Boolean, `0x0A` Text/Memo, `0x10` Decimal/NUMERIC — **not** DAO `dbDecimal` `20`); (2) the column definition block's stored type code need not match `ResultType` (for example, `C_bool` stores `0x03` and `C_dec` stores `0x07` in their column blocks); and (3) an empty result payload reads as `Null` for every fixed result type (preserving `-0` and the calculated Decimal's own inline scale). Furthermore, creating a calculated Memo column writes `TypeCode = 0x0A` (`Length = 0`) together with trailing LVAL usage maps (`CTM1` page 51 in `r-q113/msys-objects-lvprop-shared-spill-accdb`, `calc-text-date-accdb` seq 819). The property reader is consequently a narrow prerequisite for decoding those columns, not for all ordinary fields. Pinned `ColumnImpl` records nominal length 39 for calculated fixed-result or scale/precision kinds and adds 23 to the ordinary descriptor length for calculated Text without enabling Unicode compression. [^col]
 
 The inspected `CalculatedColumnUtil.java` defines this wrapper around the stored result:
 
@@ -627,7 +630,7 @@ For calculated Memo (§5.6), the assembled LV payload includes the calculated-re
 
 The length counts **payload bytes only**. It excludes the twelve-byte definition and every four-byte chained-row locator. For Long Text this is the encoded byte count; it is not a BSTR code-unit count. Reassemble or stream encoded bytes through the text codec with state retained across chunk boundaries. A storage chunk need not end at a text-codec state boundary. [^long]
 
-Do not turn reference **writer choices** into universal format rejection limits. The structural 256-slot reader bound and provisional 255-slot creator limit in II-03 are another instance of this distinction. For Jet4-family constants, the inspected writer chooses inline only when payload is at most 64 bytes **and** the enclosing row has room for twelve definition bytes plus that payload. Otherwise it chooses one external row for payload at most 4076 bytes, and chained rows for longer payloads. The 64-byte threshold is not evidence that every larger inline value is forbidden by ACE. Likewise, the reader must not reject a valid alternative partition of a chained value merely because this writer would choose fuller chunks. [^long][^fmt]
+Do not turn reference **writer choices** into universal format rejection limits. The structural 256-slot reader bound and provisional 255-slot creator limit in II-03 are another instance of this distinction. Sealed ACE 16 observations (`evidence/r-fmt-2*`) confirm the writer form-selection thresholds: inline when payload is at most `64` bytes **and** the enclosing row stays within `4,060` bytes (the `64`-byte bound is per column); a single external LVAL row for `65..3,816` bytes; and chained external LVAL rows from `3,817` bytes upward, with each full chain page carrying up to `4,072` payload bytes (the pinned writer's `4,076`-byte single-row bound is not ACE's actual single-to-chain cutover). Likewise, the reader must not reject a valid alternative partition of a chained value merely because a writer chooses fuller chunks. [^long][^fmt]
 
 Preserve an existing definition's opaque bytes unless an evidenced mutation rule authorizes replacing them. Zero in a newly constructed reference fixture means exactly that; it does not establish an ACE checksum, commit stamp, transaction sequence or general reset rule.
 
@@ -913,7 +916,7 @@ For an owner whose native map roles have been validated, preflight checks `Avail
 
 An inline map has type byte `00`, a little-endian four-byte base page at `+1`, then low-bit-first membership bits at `+5`. The represented capacity is derived from the **actual declaration-row extent**: `(row_length − 5) × 8`. The Jet4 creator uses 64 bitmap bytes, making a 69-byte declaration and a 512-page window. A reference declaration has type byte `01` followed by little-endian four-byte bitmap-page numbers at `+1`; its capacity is derived from `floor((row_length − 1) / 4)`. [^maps][^fmt]
 
-A bitmap page is kind `05`; the creator emits `05 01 00 00`, and bits begin at byte 4. Thus one 4096-byte bitmap covers `(4096 − 4) × 8 = 32736` database page numbers. A 69-byte reference declaration holds 17 pointers, representing 556512 pages. This arithmetic is a bitmap representation capacity, not permission to exceed the selected format's file-size limit.
+A bitmap page is kind `05`; the creator emits `05 01 00 00`, and bits begin at byte 4. Thus one 4096-byte bitmap covers `(4096 − 4) × 8 = 32736` database page numbers. A 69-byte reference declaration holds 17 pointers, representing 556512 pages. On native `.accdb`, ACE 16's observed hard ceiling is `524,287` pages (`2,147,479,552` bytes = `2 GiB - 4 KiB`, `DAO 3049`; Block `16` bitmap page `523,776` leaves page `524,287` and tail bits unallocatable, `evidence/r-large-1/lfm-limit-and-page1-accdb/`); the opt-in `64 GiB` Large-File Mode extension (UsageMap relocation, Page 0 `0x80` seal, `MSysDb.LvProp` `"CalcDbLargeMode"`) is specified separately in Extension Addendum [A-04](A-04-large-file-mode.md).
 
 For page number `p`, a reference map selects pointer index `p / 32736`; inside that bitmap, bit position is `p % 32736`, byte offset `4 + floor(bit / 8)`, mask `1 << (bit % 8)`. For an inline map use `p − base` instead. Object and global maps must retain separate missing-block/implicit-bit semantics. In the reference, absent object blocks mean no members, whereas newly created global blocks are initialized with free bits set. A zero pointer is not permission to read page zero.
 
@@ -998,7 +1001,12 @@ Three transitions deserve separate fixtures:
 | Allocate new owner page | Global allocated state, complete page contents, applicable owner-map membership, available-space membership and incoming logical reference. | Publish an LV descriptor before its target or owner exists. |
 | Retire last live content on page | Remove every relevant incoming native reference; retain required immutable old images; apply evidenced owner/global/page-header transition; establish reuse timing. | Free each page encountered while deleting one value, even though another row/chunk or snapshot still needs it. |
 
-The inspected `PageChannel.deallocatePage` overwrites only its invalid-header prefix and adds the global free bit; it does not wipe the entire page. Existing payload remnants are therefore not evidence that the page is live, and zeroing the rest is not automatically a compatibility-preserving change. Conversely, source append-only behavior does not remove page reuse from CalcDb's full implementation scope. Measure ACE reuse, tombstone behavior, page/slot retention, tail truncation and repair effects in R-FMT-2; qualify persistence cuts with R-CRASH-1.
+The inspected `PageChannel.deallocatePage` overwrites only its invalid-header prefix and adds the global free bit; it does not wipe the entire page. Existing payload remnants are therefore not evidence that the page is live, and zeroing the rest is not automatically a compatibility-preserving change. Sealed ACE 16 captures (`evidence/r-q111-ready-gate/`, `r-q112-ready-gate/`, `r-q113-ready-gate/`) establish two concrete LVAL reclamation and spill rules:
+
+- **Jet 4 MDB full-LVAL-page return (`evidence/r-q112-ready-gate/mdb-lv-replace-full-page-committed-mdb/`):** when a chain-replacing SQL `UPDATE` removes the top slot (`0xD000`) from a full LVAL page that had been cleared from the column's LV `FreeMap` (`!inFreeMap`, e.g., page `23` `free=74 -> 1074`), ACE compacts remaining slots upward and **sets that page's bit back in the LV `FreeMap`** while adding the new chained pages to the LV `OwnedMap` (implicit and `CommitTrans` byte-identical; `Rollback` writes zero data/LVAL/map/Page-1 bytes).
+- **ACCDB `MSysObjects.LvProp` shared page-44 spill and 2-page `FreeMap` thresholds (`evidence/r-q113-ready-gate/msys-objects-lvprop-shared-spill-accdb/`):** when `MSysObjects.LvProp` spills from shared LVAL page `44` to a second LVAL page, ACE sets the second LVAL page in both `OwnedMap` and `FreeMap` while retaining page `44` in `FreeMap` (leaving page `44` when remaining free space is `<= 235` bytes, staying/rejoining at `>= 264` bytes; with two `FreeMap` pages, selecting the lowest page at `<= 252` bytes and highest at `>= 261` bytes), and retires emptied single-slot LVAL pages (`0x09 0x01`) back to `Page 1` on close.
+
+Conversely, source append-only behavior does not remove page reuse from CalcDb's full implementation scope; hardware power-loss persistence cuts remain open under `R-CRASH-1`.
 
 The provisional CalcDb direction remains I-08’s prepared mutation. Retain required old sources, initialize new targets, then provisionally publish changed data, final index and catalog references, final existing ownership/free-space maps, any permitted tail change, and native resolution/flush work. A combined map’s allocation and retirement bits make its ordering an explicit R-CRASH-1 question. This section supplies the concrete vertices—LVAL descriptors and chunk rows, overflow roots and targets, declaration rows, bitmap pages and owner/free-space bits—without treating source-code write order as ACE crash evidence.
 
@@ -1092,7 +1100,7 @@ Bulk SQL can read batches of row locators and field views over retained page run
 
 ### 12.1 Designed tests
 
-The following are acceptance specifications for implementation, not reported executions. The constructed row, scalar, LVAL and map examples in this chapter have been checked with independent arithmetic. None establishes native compatibility by itself.
+The following acceptance checks cover the format layer. By v1.2, `R-FMT-1`, `R-FMT-2`, and `R-PRESERVE-1` fixtures and the corresponding format/storage checks have been executed against sealed ACE 16 captures (`evidence/r-fmt-1/`, `r-fmt-2*`, `r-preserve-1/`, `r-q-fmt-sort/`, `r-q44`–`r-q113`) in the C#/.NET 11 implementation; constructed worked examples (Figures F-23–F-28) remain explicitly labelled as arithmetic witnesses, and hardware power-loss cuts under `T-FMT-20` remain unexecuted.
 
 | Test | Fixture and required result |
 | --- | --- |
@@ -1103,7 +1111,7 @@ The following are acceptance specifications for implementation, not reported exe
 | T-FMT-05 Historical counts | Old fixed-only rows and rows across mask-byte boundaries survive column additions/deletions; needed absent columns do not cause a trailer read. |
 | T-FMT-06 Malformed row | Mask/trailer underflow, invalid j, descending needed offsets and inconsistent fixed extents produce bounded typed failures without leaked pins or over-allocation. |
 | T-FMT-07 Scalar bytes | Width/sign/endian witnesses decode and re-emit exactly; NUMERIC word order and GUID component order are checked independently. |
-| T-FMT-08 Precision | Decimal28 and one-tick Extended Date/Time survive untouched relocation without a Double/millisecond round trip; public projections match their native lane. |
+| T-FMT-08 Precision | Decimal28 and one-tick Extended Date/Time (`DATETIME2`: 15-digit DAO put, 19-digit SQL `INSERT`, 19-digit `:0` SQL `UPDATE`/Dynaset `Edit`, half-up 8th-digit rounding, year `0`/`10000` refusals, `CStr` `0x800A0BFF`) survive untouched relocation without a Double/millisecond round trip; public projections match their native lane (`RQ-TYPE-01` closed). |
 | T-FMT-09 Text grammar | Latin-1, mixed mode, NUL, leading FEFF, zero-valued wide bytes and surrogate cases distinguish accepted encoding, accepted input and exact preservation. |
 | T-FMT-10 Wrapper and binary | Ordinary Boolean mask0=False; calculated presence1 plus wrapped00/FF=False/True, while clear/absent presence=Null under the candidate rule. Check numeric inline scale and4/8-byte groups, actual versus nominal wrapper length, Memo unwrapping after LV resolution, and exact Binary/OLE bytes. |
 | T-FMT-11 LV forms | Inline, single and 4080-byte two-chunk fixtures agree on payload length, locator order, slot extents and free counters. |
