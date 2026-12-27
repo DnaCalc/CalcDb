@@ -3485,46 +3485,64 @@ internal sealed unsafe class ConnectionObject : AdoObject
                 return new AsyncOpenOutcome { Kind = AsyncOpenOutcomeKind.Refusal, Refusal = Failure.NotImplemented($"Connection.Open of a database with sort identifier {decodedHeader.SortOrder.Identifier} (only General 1033 was asked)") };
             }
 
-            InProcessFileCoordinator coordinator = FileSessionPool.GetOrCreateCoordinator(full);
-            ulong pages = file.GetExtent() / (ulong)format.PageSize;
-            var cache = file.CreateCache(format.PageSize, CachePages, coordinator.Locks, cipher, out EncryptedDatabaseFile encryptedFile);
-            CatalogSnapshot? catalog = CatalogBootstrap.Open(cache, format, pages, out CatalogFailure? catalogFailure, readProperties: true);
-            if (catalog is null)
-            {
-                encryptedFile.Dispose();
-                file.Dispose();
-                FileSessionPool.ReleaseCoordinatorIfEmpty(coordinator);
-                DisposeValues(initValues);
-                return new AsyncOpenOutcome
-                {
-                    Kind = AsyncOpenOutcomeKind.Refusal,
-                    Refusal = Failure.NotImplemented(catalogFailure?.Kind == CatalogFailureKind.NotPlaintext
-                        ? "Connection.Open of an encrypted database (W-L1)"
-                        : "Connection.Open when the catalog cannot be read: " + catalogFailure),
-                };
-            }
-
+            // BUG-PEER-LOCK-ADMISSION (W-11/W-12): join companion .laccdb/.ldb BEFORE catalog bootstrap so peers
+            // see this shared ADO session throughout bootstrap, and release the slot cleanly if bootstrap fails.
             LockFile? lockFile = null;
             if (!exclusive)
             {
                 lockFile = LockFile.Join(full, Environment.MachineName, "Admin", out int? lockError);
                 if (lockFile is null)
                 {
-                    encryptedFile.Dispose();
                     file.Dispose();
-                    FileSessionPool.ReleaseCoordinatorIfEmpty(coordinator);
                     DisposeValues(initValues);
                     return new AsyncOpenOutcome { Kind = AsyncOpenOutcomeKind.Refusal, Refusal = Failure.NotImplemented($"Connection.Open when the lock file cannot be joined (Win32 {lockError})") };
                 }
             }
 
-            var freshCore = new ComDatabaseSession(file, lockFile, cache, profile, decodedHeader, pages, catalog, readOnly: readOnly, "ADO session", exclusive: exclusive, encryptedFile: encryptedFile);
-            if (!freshCore.TryAttachFileCoordinator(coordinator, EngineKind.Ado, out EngineKind raceHolderKind, out bool raceHolderExclusive, out bool raceHolderReadOnly, out FileFormat? raceConflictFormat))
+            InProcessFileCoordinator coordinator = FileSessionPool.GetOrCreateCoordinator(full);
+            ulong pages = file.GetExtent() / (ulong)format.PageSize;
+            bool kept = false;
+            EncryptedDatabaseFile? encryptedFile = null;
+            ComDatabaseSession? freshCore = null;
+            try
             {
-                freshCore.DisposeAll();
-                FileSessionPool.ReleaseCoordinatorIfEmpty(coordinator);
-                DisposeValues(initValues);
-                return BuildExclusiveConflictOutcome(dataSource, full, exclusive, shareDenyWrite, readOnly, persistSecurityInfo, raceHolderKind, raceHolderExclusive, raceHolderReadOnly, raceConflictFormat);
+                PageCache cache = file.CreateCache(format.PageSize, CachePages, coordinator.Locks, cipher, out encryptedFile);
+                CatalogSnapshot? catalog = CatalogBootstrap.Open(cache, format, pages, out CatalogFailure? catalogFailure, readProperties: true);
+                if (catalog is null)
+                {
+                    return new AsyncOpenOutcome
+                    {
+                        Kind = AsyncOpenOutcomeKind.Refusal,
+                        Refusal = Failure.NotImplemented(catalogFailure?.Kind == CatalogFailureKind.NotPlaintext
+                            ? "Connection.Open of an encrypted database (W-L1)"
+                            : "Connection.Open when the catalog cannot be read: " + catalogFailure),
+                    };
+                }
+
+                freshCore = new ComDatabaseSession(file, lockFile, cache, profile, decodedHeader, pages, catalog, readOnly: readOnly, "ADO session", exclusive: exclusive, encryptedFile: encryptedFile);
+                if (!freshCore.TryAttachFileCoordinator(coordinator, EngineKind.Ado, out EngineKind raceHolderKind, out bool raceHolderExclusive, out bool raceHolderReadOnly, out FileFormat? raceConflictFormat))
+                {
+                    return BuildExclusiveConflictOutcome(dataSource, full, exclusive, shareDenyWrite, readOnly, persistSecurityInfo, raceHolderKind, raceHolderExclusive, raceHolderReadOnly, raceConflictFormat);
+                }
+                kept = true;
+            }
+            finally
+            {
+                if (!kept)
+                {
+                    if (freshCore is not null)
+                    {
+                        freshCore.DisposeAll();
+                    }
+                    else
+                    {
+                        lockFile?.Dispose();
+                        encryptedFile?.Dispose();
+                        file.Dispose();
+                    }
+                    FileSessionPool.ReleaseCoordinatorIfEmpty(coordinator);
+                    DisposeValues(initValues);
+                }
             }
             SharedComSession shared = AdoFilePool.Register(full, freshCore);
 

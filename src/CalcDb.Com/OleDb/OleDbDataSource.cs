@@ -234,7 +234,8 @@ internal sealed unsafe class OleDbDataSourceObject : ComObject
         {
             (true, false) => Admission.Exclusive,
             (true, true) => Admission.ReaderOnly,
-            (false, _) => Admission.SharedReadOnly,
+            (false, false) => Admission.SharedReadWrite,
+            (false, true) => Admission.SharedReadOnly,
         };
         if (SessionFile.Open(fullPath, admission, out _) is not { } file)
         {
@@ -242,6 +243,7 @@ internal sealed unsafe class OleDbDataSourceObject : ComObject
         }
 
         bool kept = false;
+        LockFile? lockFile = null;
         EncryptedDatabaseFile? encryptedFile = null;
         ComDatabaseSession? session = null;
         try
@@ -275,6 +277,24 @@ internal sealed unsafe class OleDbDataSourceObject : ComObject
                 return OleDbHResults.DB_SEC_E_AUTH_FAILED;
             }
 
+            // BUG-PEER-LOCK-ADMISSION (W-11/W-12/W-L5): shared writable OLE DB opens MUST acquire a companion
+            // .laccdb/.ldb lock slot before catalog bootstrap; shared read-only opens join when permitted and
+            // continue without a lock file only when the directory/lock file is access-denied or write-protected.
+            if (!isExclusive)
+            {
+                string lockUser = string.IsNullOrEmpty(_properties.UserId) ? "Admin" : _properties.UserId;
+                lockFile = LockFile.Join(fullPath, Environment.MachineName, lockUser, out int? lockError);
+                if (lockFile is null && (!isReadOnly || lockError is not (5 or 19)))
+                {
+                    OleDbErrorPublisher.PublishSingle(
+                        OleDbHResults.E_FAIL,
+                        OleDbIids.IDBInitialize,
+                        $"Could not lock file '{LockFile.PathFor(fullPath)}' (Win32 {lockError}).",
+                        clsid: IdentityInfo.Clsid);
+                    return OleDbHResults.E_FAIL;
+                }
+            }
+
             DatabaseHeader header = DatabaseHeader.Decode(headerBytes, format);
             ulong pageCount = file.GetExtent() / (ulong)format.PageSize;
             var locks = new LocalLockManager();
@@ -288,7 +308,7 @@ internal sealed unsafe class OleDbDataSourceObject : ComObject
 
             session = new ComDatabaseSession(
                 file,
-                lockFile: null,
+                lockFile,
                 cache,
                 profile,
                 header,
@@ -298,6 +318,10 @@ internal sealed unsafe class OleDbDataSourceObject : ComObject
                 ownerLabel: "OLE DB provider",
                 exclusive: isExclusive,
                 encryptedFile: encryptedFile);
+            if (lockFile is not null)
+            {
+                session.ConfigureDatabaseLockMode(preferRowLevel: true);
+            }
 
             // r-oledb-odbc/prop-jet-options: Engine Type reads back 6 for ACCDB, 5 for Jet 4 MDB regardless of requested Engine Type.
             _properties.EffectiveEngineType = profile.Format == FileFormat.Jet4 ? 5 : 6;
@@ -315,6 +339,7 @@ internal sealed unsafe class OleDbDataSourceObject : ComObject
                 }
                 else
                 {
+                    lockFile?.Dispose();
                     encryptedFile?.Dispose();
                     file.Dispose();
                 }

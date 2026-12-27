@@ -289,28 +289,14 @@ public sealed class SessionFile : IPositionedFile
                     return null;
                 }
                 Admission previousAdmission = _handle.Admission;
-                Admission targetAdmission = previousAdmission == Admission.SharedReadOnly
-                    ? Admission.SharedReadWrite
-                    : Admission.SingleWriterShareRead;
                 if (previousAdmission == Admission.SharedReadOnly)
                 {
-                    // Open SharedReadWrite before closing SharedReadOnly so there is no gap for an external exclusive opener.
-                    OpenResult writer = OpenHandle(_fullPath, targetAdmission);
-                    if (writer.File is not { } upgraded)
-                    {
-                        return writer.SharingViolation
-                            ? "another open of the file excludes shared read/write admission (FILE_SHARE_READ | FILE_SHARE_WRITE)"
-                            : $"the file cannot be opened for writing (Win32 {writer.NativeError})";
-                    }
-                    if (!MatchesIdentity(upgraded.Identity))
-                    {
-                        upgraded.Dispose();
-                        return "the path names another file object than the session's";
-                    }
-                    _handle.Dispose();
-                    _handle = upgraded;
+                    // BUG-PEER-LOCK-ADMISSION (W-11/W-12/W-L5/W-L6): never silently self-upgrade a SharedReadOnly
+                    // handle to SharedReadWrite without explicit companion lock-file admission
+                    // (TryOpenSharedReadWriteCandidate + LockFile.Join + CommitSharedReadWriteUpgrade).
+                    return "a SharedReadOnly handle cannot upgrade to SharedReadWrite without companion lock admission";
                 }
-                else
+                Admission targetAdmission = Admission.SingleWriterShareRead;
                 {
                     _handle.Dispose();
                     _handle = null;

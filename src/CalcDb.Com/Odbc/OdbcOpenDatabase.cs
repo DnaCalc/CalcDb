@@ -261,7 +261,8 @@ internal sealed class OdbcOpenDatabase : ISqlSessionHost, IDisposable
             return false;
         }
 
-        if (SessionFile.Open(fullPath, Admission.SharedReadOnly, out var openResult) is not { } file)
+        Admission admission = isReadOnly ? Admission.SharedReadOnly : Admission.SharedReadWrite;
+        if (SessionFile.Open(fullPath, admission, out var openResult) is not { } file)
         {
             sqlState = "HY000";
             nativeError = -1032;
@@ -270,6 +271,7 @@ internal sealed class OdbcOpenDatabase : ISqlSessionHost, IDisposable
         }
 
         bool kept = false;
+        LockFile? lockFile = null;
         EncryptedDatabaseFile? encryptedFile = null;
         OdbcPathCoordinator? coordinator = null;
         ComDatabaseSession? session = null;
@@ -319,6 +321,18 @@ internal sealed class OdbcOpenDatabase : ISqlSessionHost, IDisposable
                 return false;
             }
 
+            // BUG-PEER-LOCK-ADMISSION (W-11/W-12/W-L6): shared writable ODBC opens MUST acquire a companion
+            // .laccdb/.ldb lock slot before catalog bootstrap; shared read-only opens join when permitted and
+            // continue without a lock file only when the directory/lock file is access-denied or write-protected.
+            lockFile = LockFile.Join(fullPath, Environment.MachineName, "Admin", out int? lockError);
+            if (lockFile is null && (!isReadOnly || lockError is not (5 or 19)))
+            {
+                sqlState = "HY000";
+                nativeError = -1032;
+                message = $"Could not lock file '{LockFile.PathFor(fullPath)}' (Win32 {lockError}).";
+                return false;
+            }
+
             DatabaseHeader header = DatabaseHeader.Decode(headerBytes, format);
             ulong pageCount = file.GetExtent() / (ulong)format.PageSize;
             coordinator = OdbcPathCoordinator.Acquire(fullPath);
@@ -334,7 +348,7 @@ internal sealed class OdbcOpenDatabase : ISqlSessionHost, IDisposable
 
             session = new ComDatabaseSession(
                 file,
-                lockFile: null,
+                lockFile,
                 cache,
                 profile,
                 header,
@@ -344,6 +358,10 @@ internal sealed class OdbcOpenDatabase : ISqlSessionHost, IDisposable
                 ownerLabel: "ODBC connection",
                 exclusive: false,
                 encryptedFile: encryptedFile);
+            if (lockFile is not null)
+            {
+                session.ConfigureDatabaseLockMode(preferRowLevel: false);
+            }
 
             LockerId locker = ComDatabaseSession.NextLocker();
             transactions = new TransactionCoordinator(locker)
@@ -370,6 +388,7 @@ internal sealed class OdbcOpenDatabase : ISqlSessionHost, IDisposable
                 }
                 else
                 {
+                    lockFile?.Dispose();
                     file.Dispose();
                 }
                 encryptedFile?.Dispose();

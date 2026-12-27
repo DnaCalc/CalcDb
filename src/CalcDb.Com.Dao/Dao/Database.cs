@@ -981,28 +981,15 @@ internal sealed unsafe class DatabaseObject : DaoObject
             }
             return workspace.Fail(3031, "Not a valid password.");
         }
-        InProcessFileCoordinator coordinator = FileSessionPool.GetOrCreateCoordinator(full);
-        ulong pages = file.GetExtent() / (ulong)format.PageSize;
-        var cache = file.CreateCache(format.PageSize, workspace.Engine.CacheFrames, coordinator.Locks, cipher, out EncryptedDatabaseFile encryptedFile);
-        CatalogSnapshot? catalog = CatalogBootstrap.Open(cache, format, pages, out CatalogFailure? failure, readProperties: true);
-        if (catalog is null)
-        {
-            encryptedFile.Dispose();
-            file.Dispose();
-            FileSessionPool.ReleaseCoordinatorIfEmpty(coordinator);
-            return CallResult.Fail(Failure.NotImplemented(failure?.Kind == CatalogFailureKind.NotPlaintext
-                ? "OpenDatabase of an encrypted database (W-L1)"
-                : "OpenDatabase when the catalog cannot be read: " + failure));
-        }
+        // BUG-PEER-LOCK-ADMISSION (W-11/W-12): join companion .laccdb/.ldb BEFORE catalog bootstrap so peers
+        // see this shared session throughout bootstrap, and dispose the slot cleanly if bootstrap fails.
         LockFile? lockFile = null;
         if (!exclusive)
         {
             lockFile = LockFile.Join(full, Environment.MachineName, workspace.UserName, out int? lockError);
             if (lockFile is null)
             {
-                encryptedFile.Dispose();
                 file.Dispose();
-                FileSessionPool.ReleaseCoordinatorIfEmpty(coordinator);
                 if (lockError == 5)
                 {
                     // R-LOCK-1 EX-PERM, R-LOCK-2 RO-PERM: evidence/r-lock-perm/accdb-readonly-lockfile-all-modes,
@@ -1016,33 +1003,65 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 return CallResult.Fail(Failure.NotImplemented($"OpenDatabase when the lock file cannot be joined (Win32 {lockError}; folder and lock-file permissions are T-LOCK-11)"));
             }
         }
-        EngineState openEngine = workspace.Engine;
-        var session = new ComDatabaseSession(
-            file,
-            lockFile,
-            cache,
-            profile,
-            DatabaseHeader.Decode(header, format),
-            pages,
-            catalog,
-            readOnly,
-            "Database",
-            (ctx, ent, tbl) => RegisterEditContextChanges(openEngine, full, cache, ctx, ent, tbl),
-            exclusive: exclusive,
-            encryptedFile: encryptedFile);
-        if (!session.TryAttachFileCoordinator(coordinator, EngineKind.Dao, out EngineKind raceHolderKind, out bool raceHolderExclusive, out _, out FileFormat? raceFormat))
+        InProcessFileCoordinator coordinator = FileSessionPool.GetOrCreateCoordinator(full);
+        ulong pages = file.GetExtent() / (ulong)format.PageSize;
+        bool kept = false;
+        EncryptedDatabaseFile? encryptedFile = null;
+        ComDatabaseSession? session = null;
+        try
         {
-            session.DisposeAll();
-            FileSessionPool.ReleaseCoordinatorIfEmpty(coordinator);
-            return OpenDatabaseExclusiveConflictFailure(workspace, name, full, exclusive, raceHolderKind, raceHolderExclusive, raceFormat ?? profile.Format);
+            PageCache cache = file.CreateCache(format.PageSize, workspace.Engine.CacheFrames, coordinator.Locks, cipher, out encryptedFile);
+            CatalogSnapshot? catalog = CatalogBootstrap.Open(cache, format, pages, out CatalogFailure? failure, readProperties: true);
+            if (catalog is null)
+            {
+                return CallResult.Fail(Failure.NotImplemented(failure?.Kind == CatalogFailureKind.NotPlaintext
+                    ? "OpenDatabase of an encrypted database (W-L1)"
+                    : "OpenDatabase when the catalog cannot be read: " + failure));
+            }
+            EngineState openEngine = workspace.Engine;
+            session = new ComDatabaseSession(
+                file,
+                lockFile,
+                cache,
+                profile,
+                DatabaseHeader.Decode(header, format),
+                pages,
+                catalog,
+                readOnly,
+                "Database",
+                (ctx, ent, tbl) => RegisterEditContextChanges(openEngine, full, cache, ctx, ent, tbl),
+                exclusive: exclusive,
+                encryptedFile: encryptedFile);
+            if (!session.TryAttachFileCoordinator(coordinator, EngineKind.Dao, out EngineKind raceHolderKind, out bool raceHolderExclusive, out _, out FileFormat? raceFormat))
+            {
+                return OpenDatabaseExclusiveConflictFailure(workspace, name, full, exclusive, raceHolderKind, raceHolderExclusive, raceFormat ?? profile.Format);
+            }
+            session.ConfigureDatabaseLockMode(preferRowLevel: false);
+            // evidence/r-lock-1-2/accdb-alias-inproc-upper (1357241a98.a1 call 32),
+            // evidence/r-lock-1-2/mdb-alias-inproc-upper (5bf781ab53.a1 call 32):
+            // a fresh open preserves caller directory casing from GetFullPath while resolving the leaf filename to its on-disk casing.
+            string displayFull = ResolveOnDiskFileName(full);
+            database = new DatabaseObject(workspace, displayFull, readOnly, exclusive, session, coordinator);
+            kept = true;
+            return CallResult.Nothing;
         }
-        session.ConfigureDatabaseLockMode(preferRowLevel: false);
-        // evidence/r-lock-1-2/accdb-alias-inproc-upper (1357241a98.a1 call 32),
-        // evidence/r-lock-1-2/mdb-alias-inproc-upper (5bf781ab53.a1 call 32):
-        // a fresh open preserves caller directory casing from GetFullPath while resolving the leaf filename to its on-disk casing.
-        string displayFull = ResolveOnDiskFileName(full);
-        database = new DatabaseObject(workspace, displayFull, readOnly, exclusive, session, coordinator);
-        return CallResult.Nothing;
+        finally
+        {
+            if (!kept)
+            {
+                if (session is not null)
+                {
+                    session.DisposeAll();
+                }
+                else
+                {
+                    lockFile?.Dispose();
+                    encryptedFile?.Dispose();
+                    file.Dispose();
+                }
+                FileSessionPool.ReleaseCoordinatorIfEmpty(coordinator);
+            }
+        }
     }
 
     private static string ResolveOnDiskFileName(string fullPath)
@@ -1375,6 +1394,18 @@ internal sealed unsafe class DatabaseObject : DaoObject
             newPassword,
             encryptedFile: _session.EncryptedFile,
             ensureWritable: pages => _session.Writable(pages, out string? wFail) is null ? wFail : null);
+        if (outcome.RecoveryUnresolved)
+        {
+            // BUG-REKEY-RESTORE (W-L1 / R-ENC-1 ENC-FAIL / II-08): quarantine the session against further
+            // ordinary mutation and propagate the unresolved recovery failure explicitly.
+            string reason = outcome.RestorationReceipt?.UnresolvedDetail
+                ?? outcome.Accepted.Detail
+                ?? "ACCDB NewPassword rollback restoration is unresolved";
+            _session.QuarantineUnresolvedRecovery(reason);
+            return EditPublication.Open(
+                outcome.Accepted.Open != MutationOpen.None ? outcome.Accepted.Open : MutationOpen.Publication,
+                reason);
+        }
         if (outcome.ErrorNumber is { } errNo)
         {
             return Fail(errNo, outcome.ErrorDescription!);
@@ -3062,73 +3093,91 @@ internal sealed unsafe class DatabaseObject : DaoObject
             failure = $"linked database '{fullPath}' could not be authenticated";
             return null;
         }
-        InProcessFileCoordinator coordinator = FileSessionPool.GetOrCreateCoordinator(fullPath);
-        ulong pages = file.GetExtent() / (ulong)format.PageSize;
-        PageCache cache = file.CreateCache(format.PageSize, Engine.CacheFrames, coordinator.Locks, cipher, out EncryptedDatabaseFile encryptedFile);
-        CatalogSnapshot? catalog = CatalogBootstrap.Open(cache, format, pages, out CatalogFailure? catFail, readProperties: true);
-        if (catalog is null)
-        {
-            encryptedFile.Dispose();
-            file.Dispose();
-            FileSessionPool.ReleaseCoordinatorIfEmpty(coordinator);
-            error = LinkedTargetError.ReadFailure;
-            failure = $"linked database '{fullPath}' catalog unreadable: {catFail}";
-            return null;
-        }
+        // BUG-PEER-LOCK-ADMISSION (W-11/W-12): join companion .laccdb/.ldb BEFORE catalog bootstrap so peers
+        // see this shared linked target open throughout bootstrap, and release the slot if bootstrap fails.
         LockFile? lockFile = null;
         if (!exclusive)
         {
             lockFile = LockFile.Join(fullPath, Environment.MachineName, _workspace.UserName, out int? lfErr);
             if (lockFile is null)
             {
-                encryptedFile.Dispose();
                 file.Dispose();
-                FileSessionPool.ReleaseCoordinatorIfEmpty(coordinator);
                 error = LinkedTargetError.ReadFailure;
                 failure = $"linked database '{fullPath}' lock file could not be joined (Win32 {lfErr})";
                 return null;
             }
         }
-        bool ownWriter = !ReadOnly;
-        string targetPath = fullPath;
+        InProcessFileCoordinator coordinator = FileSessionPool.GetOrCreateCoordinator(fullPath);
+        ulong pages = file.GetExtent() / (ulong)format.PageSize;
+        bool kept = false;
+        EncryptedDatabaseFile? encryptedFile = null;
         ComDatabaseSession? createdSession = null;
-        createdSession = new ComDatabaseSession(
-            file,
-            lockFile,
-            cache,
-            profile,
-            DatabaseHeader.Decode(header, format),
-            pages,
-            catalog,
-            ReadOnly,
-            "Database",
-            (ctx, ent, tbl) =>
-            {
-                Engine.Changes.Register(ctx.Semantics, targetPath);
-                if (ctx.Counter is { } counter && createdSession is not null)
-                {
-                    Engine.Changes.Register(targetPath, ent.Name, counter, tbl.AutoNumber, createdSession.Cache, tbl.FirstPage);
-                }
-            },
-            exclusive: exclusive,
-            encryptedFile: encryptedFile);
-        // Atomic conflict check + registration under coordinator._gate
-        // (evidence/r-q50-jk44-ddl-vis/vis-dao-ado-admit-accdb, vis-dao-ado-admit-mdb, evidence/r-def-cat-txn/link-xproc-attach-exclusive-source).
-        if (!createdSession.TryAttachFileCoordinator(coordinator, EngineKind.Dao, out _, out _, out _, out _))
+        try
         {
-            createdSession.DisposeAll();
-            FileSessionPool.ReleaseCoordinatorIfEmpty(coordinator);
-            error = LinkedTargetError.FileInUse;
-            failure = DaoErrors.FileAlreadyInUse(fullPath);
-            return null;
+            PageCache cache = file.CreateCache(format.PageSize, Engine.CacheFrames, coordinator.Locks, cipher, out encryptedFile);
+            CatalogSnapshot? catalog = CatalogBootstrap.Open(cache, format, pages, out CatalogFailure? catFail, readProperties: true);
+            if (catalog is null)
+            {
+                error = LinkedTargetError.ReadFailure;
+                failure = $"linked database '{fullPath}' catalog unreadable: {catFail}";
+                return null;
+            }
+            bool ownWriter = !ReadOnly;
+            string targetPath = fullPath;
+            createdSession = new ComDatabaseSession(
+                file,
+                lockFile,
+                cache,
+                profile,
+                DatabaseHeader.Decode(header, format),
+                pages,
+                catalog,
+                ReadOnly,
+                "Database",
+                (ctx, ent, tbl) =>
+                {
+                    Engine.Changes.Register(ctx.Semantics, targetPath);
+                    if (ctx.Counter is { } counter && createdSession is not null)
+                    {
+                        Engine.Changes.Register(targetPath, ent.Name, counter, tbl.AutoNumber, createdSession.Cache, tbl.FirstPage);
+                    }
+                },
+                exclusive: exclusive,
+                encryptedFile: encryptedFile);
+            // Atomic conflict check + registration under coordinator._gate
+            // (evidence/r-q50-jk44-ddl-vis/vis-dao-ado-admit-accdb, vis-dao-ado-admit-mdb, evidence/r-def-cat-txn/link-xproc-attach-exclusive-source).
+            if (!createdSession.TryAttachFileCoordinator(coordinator, EngineKind.Dao, out _, out _, out _, out _))
+            {
+                error = LinkedTargetError.FileInUse;
+                failure = DaoErrors.FileAlreadyInUse(fullPath);
+                return null;
+            }
+            createdSession.ConfigureDatabaseLockMode(preferRowLevel: false);
+            coordinator.RegisterLocker(_workspace.Transactions.Locker, EngineKind.Dao, _workspace.UserName, createdSession);
+            PooledFileSession pooled = FileSessionPool.Register(fullPath, Engine.Binding.Identity, createdSession, new FileBinding(exclusive, ReadOnly, _workspace.UserName));
+            pooled.AttachCoordinator(_workspace.Transactions);
+            _linkedSessions[fullPath] = (pooled, ownWriter);
+            kept = true;
+            error = LinkedTargetError.None;
+            return createdSession;
         }
-        createdSession.ConfigureDatabaseLockMode(preferRowLevel: false);
-        coordinator.RegisterLocker(_workspace.Transactions.Locker, EngineKind.Dao, _workspace.UserName, createdSession);
-        PooledFileSession pooled = FileSessionPool.Register(fullPath, Engine.Binding.Identity, createdSession, new FileBinding(exclusive, ReadOnly, _workspace.UserName));
-        pooled.AttachCoordinator(_workspace.Transactions);
-        _linkedSessions[fullPath] = (pooled, ownWriter);
-        error = LinkedTargetError.None;
-        return createdSession;
+        finally
+        {
+            if (!kept)
+            {
+                if (createdSession is not null)
+                {
+                    createdSession.DisposeAll();
+                }
+                else
+                {
+                    lockFile?.Dispose();
+                    encryptedFile?.Dispose();
+                    file.Dispose();
+                }
+                FileSessionPool.ReleaseCoordinatorIfEmpty(coordinator);
+            }
+        }
     }
 
     private CallResult OpenLinkedTableRecordset(CatalogEntry linkedEntry, int? type, int options, int? lockEdit)
