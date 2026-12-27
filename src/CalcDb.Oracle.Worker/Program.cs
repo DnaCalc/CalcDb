@@ -87,7 +87,7 @@ internal sealed unsafe partial class Run : IDisposable
 
         public List<string> BindOrder { get; } = [];
 
-        public Dictionary<string, (nint Point, uint Cookie, NativeObjects.Sink Sink)> Connections { get; } = new(StringComparer.Ordinal);
+        public Dictionary<string, (nint Point, uint Cookie, NativeObjects.Sink Sink, CrossStaSinkHost? Host)> Connections { get; } = new(StringComparer.Ordinal);
     }
 
     private readonly string _attemptDir;
@@ -394,7 +394,7 @@ internal sealed unsafe partial class Run : IDisposable
                     DoOnThread(onThread, path);
                     break;
                 case Pause pause:
-                    RecordEvent(Sync.DoPause(NextSeq(), path, pause.Ms));
+                    RecordEvent(Sync.DoPause(NextSeq(), path, pause.Ms, pause.PumpMessages));
                     break;
                 case SetThreadLocale locale:
                     int set = Native.SetThreadLocale(locale.Lcid);

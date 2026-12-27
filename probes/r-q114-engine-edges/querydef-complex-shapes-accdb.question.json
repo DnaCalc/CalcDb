@@ -1,0 +1,131 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q114-engine-edges/querydef-complex-shapes-accdb",
+  "bookRefs": [
+    "II-06",
+    "II-11",
+    "R-SQL-2",
+    "R-CAT-1"
+  ],
+  "description": "P1.4 Complex QueryDef shapes (QueryDefHaving without GROUP BY, QueryDefMixedStar, QueryDefSubquery in FROM/SELECT/WHERE, QueryDefJoinedUpdate without DISTINCTROW and LEFT JOIN, QueryDefUnionParameters, QueryDefCrosstabParameters with multi-params & PIVOT IN): Creates each QueryDef via DAO CreateQueryDef, reads back SQL/Type/Parameters, executes/opens each, queries MSysQueries rows, and keeps before/after database images.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    { "op": "observeModules", "label": "before-create" },
+    { "op": "create", "progId": "DAO.DBEngine.120", "bind": "eng" },
+    { "op": "observeModules", "label": "after-create" },
+
+    { "op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{ "type": "outputPath", "fileName": "qd-complex.accdb" }, { "type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0" }, { "type": "i4", "value": 128 }], "bind": "db" },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "CREATE TABLE T1 (ID LONG CONSTRAINT PK_T1 PRIMARY KEY, G LONG, V LONG, Cat TEXT(10), Tag TEXT(20))" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "CREATE TABLE T2 (ID LONG CONSTRAINT PK_T2 PRIMARY KEY, B LONG)" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO T1 VALUES (1, 10, 100, 'A', 'x')" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO T1 VALUES (2, 10, 200, 'B', 'x')" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO T1 VALUES (3, 20, 300, 'A', 'y')" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO T2 VALUES (1, 15)" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO T2 VALUES (2, 25)" }, { "type": "i4", "value": 128 }] },
+
+    { "op": "invoke", "target": "db", "member": "CreateQueryDef", "kind": "method", "args": [{ "type": "bstr", "text": "QHavingNoGroup" }, { "type": "bstr", "text": "SELECT COUNT(*) AS C FROM T1 HAVING COUNT(*) > 0" }], "bind": "q1" },
+    { "op": "invoke", "target": "q1", "member": "SQL", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "q1", "member": "Type", "kind": "propertyGet", "args": [] },
+    { "op": "release", "target": "q1" },
+
+    { "op": "invoke", "target": "db", "member": "CreateQueryDef", "kind": "method", "args": [{ "type": "bstr", "text": "QHavingGroup" }, { "type": "bstr", "text": "SELECT G, COUNT(*) AS C FROM T1 GROUP BY G HAVING COUNT(*) > 1" }], "bind": "q2" },
+    { "op": "invoke", "target": "q2", "member": "SQL", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "q2", "member": "Type", "kind": "propertyGet", "args": [] },
+    { "op": "release", "target": "q2" },
+
+    { "op": "invoke", "target": "db", "member": "CreateQueryDef", "kind": "method", "args": [{ "type": "bstr", "text": "QMixedStarJoin" }, { "type": "bstr", "text": "SELECT T1.*, T2.B FROM T1 INNER JOIN T2 ON T1.ID = T2.ID" }], "bind": "q3" },
+    { "op": "invoke", "target": "q3", "member": "SQL", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "q3", "member": "Type", "kind": "propertyGet", "args": [] },
+    { "op": "release", "target": "q3" },
+
+    { "op": "invoke", "target": "db", "member": "CreateQueryDef", "kind": "method", "args": [{ "type": "bstr", "text": "QMixedStarExpr" }, { "type": "bstr", "text": "SELECT *, ID + 1 AS X FROM T1" }], "bind": "q4" },
+    { "op": "invoke", "target": "q4", "member": "SQL", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "q4", "member": "Type", "kind": "propertyGet", "args": [] },
+    { "op": "release", "target": "q4" },
+
+    { "op": "invoke", "target": "db", "member": "CreateQueryDef", "kind": "method", "args": [{ "type": "bstr", "text": "QMixedStarWhere" }, { "type": "bstr", "text": "SELECT T1.*, * FROM T1 WHERE ID > 0" }], "bind": "q5" },
+    { "op": "invoke", "target": "q5", "member": "SQL", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "q5", "member": "Type", "kind": "propertyGet", "args": [] },
+    { "op": "release", "target": "q5" },
+
+    { "op": "invoke", "target": "db", "member": "CreateQueryDef", "kind": "method", "args": [{ "type": "bstr", "text": "QSubqFrom" }, { "type": "bstr", "text": "SELECT s.ID FROM (SELECT ID FROM T1 WHERE V > 0) AS s" }], "bind": "q6" },
+    { "op": "invoke", "target": "q6", "member": "SQL", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "q6", "member": "Type", "kind": "propertyGet", "args": [] },
+    { "op": "release", "target": "q6" },
+
+    { "op": "invoke", "target": "db", "member": "CreateQueryDef", "kind": "method", "args": [{ "type": "bstr", "text": "QSubqJoined" }, { "type": "bstr", "text": "SELECT s.ID, T2.B FROM (SELECT ID FROM T1 WHERE V > 0) AS s INNER JOIN T2 ON s.ID = T2.ID" }], "bind": "q7" },
+    { "op": "invoke", "target": "q7", "member": "SQL", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "q7", "member": "Type", "kind": "propertyGet", "args": [] },
+    { "op": "release", "target": "q7" },
+
+    { "op": "invoke", "target": "db", "member": "CreateQueryDef", "kind": "method", "args": [{ "type": "bstr", "text": "QSubqScalarIn" }, { "type": "bstr", "text": "SELECT ID, (SELECT MAX(B) FROM T2 WHERE T2.ID = T1.ID) AS MB FROM T1 WHERE ID IN (SELECT ID FROM T2 WHERE B > 0)" }], "bind": "q8" },
+    { "op": "invoke", "target": "q8", "member": "SQL", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "q8", "member": "Type", "kind": "propertyGet", "args": [] },
+    { "op": "release", "target": "q8" },
+
+    { "op": "invoke", "target": "db", "member": "CreateQueryDef", "kind": "method", "args": [{ "type": "bstr", "text": "QJoinedUpd" }, { "type": "bstr", "text": "UPDATE T1 INNER JOIN T2 ON T1.ID = T2.ID SET T1.V = T2.B WHERE T2.B > 10" }], "bind": "q9" },
+    { "op": "invoke", "target": "q9", "member": "SQL", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "q9", "member": "Type", "kind": "propertyGet", "args": [] },
+    { "op": "release", "target": "q9" },
+
+    { "op": "invoke", "target": "db", "member": "CreateQueryDef", "kind": "method", "args": [{ "type": "bstr", "text": "QJoinedUpdLeft" }, { "type": "bstr", "text": "UPDATE T1 LEFT JOIN T2 ON T1.ID = T2.ID SET T1.V = 99 WHERE T2.B IS NULL" }], "bind": "q10" },
+    { "op": "invoke", "target": "q10", "member": "SQL", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "q10", "member": "Type", "kind": "propertyGet", "args": [] },
+    { "op": "release", "target": "q10" },
+
+    { "op": "invoke", "target": "db", "member": "CreateQueryDef", "kind": "method", "args": [{ "type": "bstr", "text": "QUnionParams" }, { "type": "bstr", "text": "PARAMETERS [p1] LONG; SELECT ID, V FROM T1 WHERE V > [p1] UNION SELECT ID, B FROM T2 WHERE B > [p1]" }], "bind": "q11" },
+    { "op": "invoke", "target": "q11", "member": "SQL", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "q11", "member": "Type", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "q11", "member": "Parameters", "kind": "propertyGet", "args": [], "bind": "qp11" },
+    { "op": "forEachItem", "target": "qp11", "bind": "p", "maxItems": 8, "body": [{ "op": "invoke", "target": "p", "member": "Name", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "p", "member": "Type", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "qp11" },
+    { "op": "release", "target": "q11" },
+
+    { "op": "invoke", "target": "db", "member": "CreateQueryDef", "kind": "method", "args": [{ "type": "bstr", "text": "QCrosstabParams" }, { "type": "bstr", "text": "PARAMETERS [pMin] LONG, [pTag] TEXT(20); TRANSFORM SUM(V) SELECT G FROM T1 WHERE V >= [pMin] AND Tag = [pTag] GROUP BY G PIVOT Cat IN ('A', 'B')" }], "bind": "q12" },
+    { "op": "invoke", "target": "q12", "member": "SQL", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "q12", "member": "Type", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "q12", "member": "Parameters", "kind": "propertyGet", "args": [], "bind": "qp12" },
+    { "op": "forEachItem", "target": "qp12", "bind": "p", "maxItems": 8, "body": [{ "op": "invoke", "target": "p", "member": "Name", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "p", "member": "Type", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "qp12" },
+    { "op": "release", "target": "q12" },
+
+    { "op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "db" },
+    { "op": "observeFiles", "label": "after-create-qds", "keep": true },
+
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "outputPath", "fileName": "qd-complex.accdb" }, { "type": "bool", "value": false }, { "type": "bool", "value": true }], "bind": "dr" },
+    { "op": "invoke", "target": "dr", "member": "QueryDefs", "kind": "propertyGet", "args": [], "bind": "qds" },
+    { "op": "forEachItem", "target": "qds", "bind": "q", "maxItems": 20, "body": [{ "op": "invoke", "target": "q", "member": "Name", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "q", "member": "SQL", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "q", "member": "Type", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "qds" },
+    { "op": "invoke", "target": "dr", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT o.Name, q.Attribute, q.Flag, q.Name1, q.Name2, q.Expression FROM MSysQueries AS q INNER JOIN MSysObjects AS o ON q.ObjectId = o.Id ORDER BY o.Name, q.Attribute, q.Flag, q.Name1, q.Name2" }, { "type": "i4", "value": 4 }], "bind": "rsq" },
+    {
+      "op": "loopUntil",
+      "target": "rsq",
+      "member": "EOF",
+      "maxIterations": 200,
+      "body": [
+        { "op": "invoke", "target": "rsq", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl" },
+        { "op": "forEachItem", "target": "fl", "bind": "f", "maxItems": 8, "body": [{ "op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": [] }] },
+        { "op": "release", "target": "fl" },
+        { "op": "invoke", "target": "rsq", "member": "MoveNext", "kind": "method", "args": [] }
+      ]
+    },
+    { "op": "invoke", "target": "rsq", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rsq" },
+    { "op": "invoke", "target": "dr", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "dr" },
+
+    { "op": "release", "target": "eng" },
+    { "op": "observeModules", "label": "after-close" },
+    { "op": "observeFiles", "label": "after-close", "keep": false }
+  ]
+}

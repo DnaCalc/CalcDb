@@ -1,0 +1,97 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-large-1-supplement/lfm-largecapable-near2g-compact-accdb",
+  "bookRefs": [
+    "W-13",
+    "RQ-LARGE-02",
+    "RQ-LARGE-04",
+    "D-LARGE-2",
+    "D-LARGE-5",
+    "R-LARGE-1",
+    "LFM-PROP",
+    "LFM-MAP"
+  ],
+  "description": "P1.5 R-LARGE-1 LargeCapable near-2 GiB CompactDatabase: Compacts an ephemeral ~2.00 GiB (524,021-page, 2,146,390,016-byte) LargeCapable ACE 16 .accdb marked with MSysDb.LvProp CalcDbLargeMode=True (dbBoolean), containing chained long values (Big.M), primary and secondary indexes (PK_Big, PK_Near2G, IX_Near2G_V), and a relocated UsageMap (Near2G.FreeMap on dedicated page 524,020 owner=0). Verifies CalcDbLargeMode before compact, runs DAO.CompactDatabase, keeps Page 0/1/17 of compacted output, and verifies CalcDbLargeMode survival, row counts, index scan, and clean reopen.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "main",
+      "fileName": "near2g-marked-reloc.accdb",
+      "sha256": "942a746eddeba6b4c7ff977641600c2143e8a2d36209a66889d75d01f13116a5",
+      "length": 2146390016,
+      "provenance": "ephemeral deterministic patch of near2g-marked.accdb (0e52896626a2...): relocated Near2G.FreeMap from page 507126 slot 1 to dedicated page 524020 slot 0 (owner=0), patched Near2G TableDef 507125[59..62]=(0,524020), cleared bit 244 in Block 16 bitmap page 523776 (not frozen per 2 GiB hygiene rule; recipe in probes/r-large-1-supplement/README.md)"
+    }
+  ],
+  "program": [
+    { "op": "observeModules", "label": "before-create" },
+    { "op": "create", "progId": "DAO.DBEngine.120", "bind": "eng" },
+    { "op": "observeModules", "label": "after-create" },
+
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "main" }, { "type": "bool", "value": false }, { "type": "bool", "value": true }], "bind": "d0" },
+    { "op": "invoke", "target": "d0", "member": "Properties", "kind": "propertyGet", "args": [], "bind": "ps0" },
+    { "op": "invoke", "target": "ps0", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "bstr", "text": "CalcDbLargeMode" }], "bind": "pr0" },
+    { "op": "invoke", "target": "pr0", "member": "Type", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "pr0", "member": "Value", "kind": "propertyGet", "args": [] },
+    { "op": "release", "target": "pr0" }, { "op": "release", "target": "ps0" },
+    { "op": "invoke", "target": "d0", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT COUNT(*) FROM Big" }, { "type": "i4", "value": 4 }], "bind": "rb0" },
+    { "op": "invoke", "target": "rb0", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fb0" },
+    { "op": "invoke", "target": "fb0", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "i4", "value": 0 }], "bind": "fb0i" },
+    { "op": "invoke", "target": "fb0i", "member": "Value", "kind": "propertyGet", "args": [] },
+    { "op": "release", "target": "fb0i" }, { "op": "release", "target": "fb0" },
+    { "op": "invoke", "target": "rb0", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rb0" },
+    { "op": "invoke", "target": "d0", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "d0" },
+
+    { "op": "invoke", "target": "eng", "member": "CompactDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "main" }, { "type": "outputPath", "fileName": "compact-near2g.accdb" }] },
+    { "op": "observeFiles", "label": "after-compact", "keep": false },
+    { "op": "nativeOpen", "bind": "hc", "file": "work:compact-near2g.accdb", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "hc", "offset": 0, "count": 4096, "keep": true },
+    { "op": "nativeRead", "handle": "hc", "offset": 4096, "count": 4096, "keep": true },
+    { "op": "nativeRead", "handle": "hc", "offset": 69632, "count": 4096, "keep": true },
+    { "op": "nativeClose", "handle": "hc" },
+
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "outputPath", "fileName": "compact-near2g.accdb" }, { "type": "bool", "value": false }, { "type": "bool", "value": true }], "bind": "d1" },
+    { "op": "invoke", "target": "d1", "member": "Properties", "kind": "propertyGet", "args": [], "bind": "ps1" },
+    { "op": "invoke", "target": "ps1", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "bstr", "text": "CalcDbLargeMode" }], "bind": "pr1" },
+    { "op": "invoke", "target": "pr1", "member": "Type", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "pr1", "member": "Value", "kind": "propertyGet", "args": [] },
+    { "op": "release", "target": "pr1" }, { "op": "release", "target": "ps1" },
+    { "op": "invoke", "target": "d1", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT COUNT(*) FROM Big" }, { "type": "i4", "value": 4 }], "bind": "rb1" },
+    { "op": "invoke", "target": "rb1", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fb1" },
+    { "op": "invoke", "target": "fb1", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "i4", "value": 0 }], "bind": "fb1i" },
+    { "op": "invoke", "target": "fb1i", "member": "Value", "kind": "propertyGet", "args": [] },
+    { "op": "release", "target": "fb1i" }, { "op": "release", "target": "fb1" },
+    { "op": "invoke", "target": "rb1", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rb1" },
+    { "op": "invoke", "target": "d1", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT ID, Left(V, 20) FROM Near2G ORDER BY V" }, { "type": "i4", "value": 4 }], "bind": "rn1" },
+    {
+      "op": "loopUntil",
+      "target": "rn1",
+      "member": "EOF",
+      "maxIterations": 16,
+      "body": [
+        { "op": "invoke", "target": "rn1", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fn1" },
+        { "op": "forEachItem", "target": "fn1", "bind": "f", "maxItems": 4, "body": [{ "op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": [] }] },
+        { "op": "release", "target": "fn1" },
+        { "op": "invoke", "target": "rn1", "member": "MoveNext", "kind": "method", "args": [] }
+      ]
+    },
+    { "op": "invoke", "target": "rn1", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rn1" },
+    { "op": "invoke", "target": "d1", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "d1" },
+
+    { "op": "release", "target": "eng" },
+    { "op": "observeModules", "label": "after-close" },
+    { "op": "observeFiles", "label": "after-close", "keep": false }
+  ]
+}

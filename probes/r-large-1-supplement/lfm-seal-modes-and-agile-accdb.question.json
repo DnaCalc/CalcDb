@@ -1,0 +1,172 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-large-1-supplement/lfm-seal-modes-and-agile-accdb",
+  "bookRefs": [
+    "W-13",
+    "RQ-LARGE-03",
+    "D-LARGE-3",
+    "R-LARGE-1",
+    "LFM-SEAL"
+  ],
+  "description": "P1.5 R-LARGE-1 LFM-SEAL supplement: Extends lfm-seal-accdb with (1) explicit OpenDatabase (Exclusive=True,ReadOnly=False), (False,True), and (True,True) on sealed plaintext 0x82/0x85/0x86, plus (2) legitimate Agile-encrypted modern-format Ace2016 (0x85) and Ace2019 (0x86) fixtures tested with correct (;pwd=secret), wrong (;pwd=wrong), and omitted passwords across DAO OpenDatabase (all modes) and ADODB.Connection.Open. Verifies exact errors and zero bytes written via before/after SHA-256.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "s82",
+      "fileName": "r-large-1-seal-82.accdb",
+      "sha256": "c8e82de8a53ca98e65b953063ea328b300983a946a36bc6f3215d71cb6092267",
+      "length": 192512,
+      "provenance": "synthetic patch of r-large-1-base-ace2007.accdb (0861773f36a1a9462b7ffa8e9f87a94ec10d0ab87ff09b53b3c4b8f9e7838a02): page0[20]=0x02 -> 0x82"
+    },
+    {
+      "role": "s85",
+      "fileName": "r-large-1-seal-85.accdb",
+      "sha256": "5c67487b761f9321c8c3c9702164f810a6b52c48653659626fa9bab338d8da04",
+      "length": 192512,
+      "provenance": "synthetic patch of r-large-1-base-ace2016.accdb (89ab86067f44cb0639a2f10c2d216fc352e2e491ecf02245045c5b76b58f4a93): page0[20]=0x05 -> 0x85"
+    },
+    {
+      "role": "s86",
+      "fileName": "r-large-1-seal-86.accdb",
+      "sha256": "c4a7efff983e597a761049179f764858d1e23205c40f2525e77fd7dde9c97660",
+      "length": 192512,
+      "provenance": "synthetic patch of r-large-1-base-ace2019.accdb (30893172e8e6b78d8e8bcebb930c22e27f446d9d88791b9d4935f89a67f26d60): page0[20]=0x06 -> 0x86"
+    },
+    {
+      "role": "s85e",
+      "fileName": "r-large-1-supplement-seal-85-enc.accdb",
+      "sha256": "afdb5539a2b73a9d2f5f414a894d967f06be2b462d072c64a704645e911cb930",
+      "length": 192512,
+      "provenance": "synthetic patch of r-large-1-supplement-base-ace2016-enc.accdb (6736b64f413270d1bfc48ffdc6fdddb6248b62d5df09f42f68161c853169c001): page0[20]=0x05 -> 0x85"
+    },
+    {
+      "role": "s86e",
+      "fileName": "r-large-1-supplement-seal-86-enc.accdb",
+      "sha256": "2cbfd4ff5dfd42a286b0a013e168fff78f5169ae4b53224e21595057da89e843",
+      "length": 192512,
+      "provenance": "synthetic patch of r-large-1-supplement-base-ace2019-enc.accdb (6be99f6b0a27a6fa816b5707f1207b62bf8ef6f4ce041b985ba52a8b2f832164): page0[20]=0x06 -> 0x86"
+    }
+  ],
+  "program": [
+    { "op": "observeFiles", "label": "before", "keep": false },
+    { "op": "observeModules", "label": "before-create" },
+    { "op": "create", "progId": "DAO.DBEngine.120", "bind": "eng" },
+    { "op": "observeModules", "label": "after-create" },
+
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "s82" }, { "type": "bool", "value": true }, { "type": "bool", "value": false }], "bind": "d82_tf" },
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "s82" }, { "type": "bool", "value": false }, { "type": "bool", "value": true }], "bind": "d82_ft" },
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "s82" }, { "type": "bool", "value": true }, { "type": "bool", "value": true }], "bind": "d82_tt" },
+
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "s85" }, { "type": "bool", "value": true }, { "type": "bool", "value": false }], "bind": "d85_tf" },
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "s85" }, { "type": "bool", "value": false }, { "type": "bool", "value": true }], "bind": "d85_ft" },
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "s85" }, { "type": "bool", "value": true }, { "type": "bool", "value": true }], "bind": "d85_tt" },
+
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "s86" }, { "type": "bool", "value": true }, { "type": "bool", "value": false }], "bind": "d86_tf" },
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "s86" }, { "type": "bool", "value": false }, { "type": "bool", "value": true }], "bind": "d86_ft" },
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "s86" }, { "type": "bool", "value": true }, { "type": "bool", "value": true }], "bind": "d86_tt" },
+
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "s85e" }, { "type": "bool", "value": false }, { "type": "bool", "value": false }, { "type": "bstr", "text": ";pwd=secret" }], "bind": "d85e_ok_ff" },
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "s85e" }, { "type": "bool", "value": true }, { "type": "bool", "value": false }, { "type": "bstr", "text": ";pwd=secret" }], "bind": "d85e_ok_tf" },
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "s85e" }, { "type": "bool", "value": false }, { "type": "bool", "value": true }, { "type": "bstr", "text": ";pwd=secret" }], "bind": "d85e_ok_ft" },
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "s85e" }, { "type": "bool", "value": true }, { "type": "bool", "value": true }, { "type": "bstr", "text": ";pwd=secret" }], "bind": "d85e_ok_tt" },
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "s85e" }, { "type": "bool", "value": false }, { "type": "bool", "value": false }, { "type": "bstr", "text": ";pwd=wrong" }], "bind": "d85e_bad" },
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "s85e" }, { "type": "bool", "value": false }, { "type": "bool", "value": false }], "bind": "d85e_none" },
+
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "s86e" }, { "type": "bool", "value": false }, { "type": "bool", "value": false }, { "type": "bstr", "text": ";pwd=secret" }], "bind": "d86e_ok_ff" },
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "s86e" }, { "type": "bool", "value": true }, { "type": "bool", "value": false }, { "type": "bstr", "text": ";pwd=secret" }], "bind": "d86e_ok_tf" },
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "s86e" }, { "type": "bool", "value": false }, { "type": "bool", "value": true }, { "type": "bstr", "text": ";pwd=secret" }], "bind": "d86e_ok_ft" },
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "s86e" }, { "type": "bool", "value": true }, { "type": "bool", "value": true }, { "type": "bstr", "text": ";pwd=secret" }], "bind": "d86e_ok_tt" },
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "s86e" }, { "type": "bool", "value": false }, { "type": "bool", "value": false }, { "type": "bstr", "text": ";pwd=wrong" }], "bind": "d86e_bad" },
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "s86e" }, { "type": "bool", "value": false }, { "type": "bool", "value": false }], "bind": "d86e_none" },
+
+    { "op": "create", "progId": "ADODB.Connection", "bind": "a85ok" },
+    { "op": "invoke", "target": "a85ok", "member": "Provider", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "Microsoft.ACE.OLEDB.12.0" }] },
+    { "op": "invoke", "target": "a85ok", "member": "Properties", "kind": "propertyGet", "args": [], "bind": "p" },
+    { "op": "invoke", "target": "p", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "bstr", "text": "Data Source" }], "bind": "d" },
+    { "op": "invoke", "target": "d", "member": "Value", "kind": "propertyPut", "args": [{ "type": "inputPath", "role": "s85e" }] },
+    { "op": "release", "target": "d" },
+    { "op": "invoke", "target": "p", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "bstr", "text": "Jet OLEDB:Database Password" }], "bind": "pw" },
+    { "op": "invoke", "target": "pw", "member": "Value", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "secret" }] },
+    { "op": "release", "target": "pw" }, { "op": "release", "target": "p" },
+    { "op": "invoke", "target": "a85ok", "member": "Open", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "a85ok", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "ae" },
+    { "op": "forEachItem", "target": "ae", "bind": "e", "maxItems": 4, "body": [{ "op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "NativeError", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "ae" }, { "op": "release", "target": "a85ok" },
+
+    { "op": "create", "progId": "ADODB.Connection", "bind": "a85bad" },
+    { "op": "invoke", "target": "a85bad", "member": "Provider", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "Microsoft.ACE.OLEDB.12.0" }] },
+    { "op": "invoke", "target": "a85bad", "member": "Properties", "kind": "propertyGet", "args": [], "bind": "p" },
+    { "op": "invoke", "target": "p", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "bstr", "text": "Data Source" }], "bind": "d" },
+    { "op": "invoke", "target": "d", "member": "Value", "kind": "propertyPut", "args": [{ "type": "inputPath", "role": "s85e" }] },
+    { "op": "release", "target": "d" },
+    { "op": "invoke", "target": "p", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "bstr", "text": "Jet OLEDB:Database Password" }], "bind": "pw" },
+    { "op": "invoke", "target": "pw", "member": "Value", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "wrong" }] },
+    { "op": "release", "target": "pw" }, { "op": "release", "target": "p" },
+    { "op": "invoke", "target": "a85bad", "member": "Open", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "a85bad", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "ae" },
+    { "op": "forEachItem", "target": "ae", "bind": "e", "maxItems": 4, "body": [{ "op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "NativeError", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "ae" }, { "op": "release", "target": "a85bad" },
+
+    { "op": "create", "progId": "ADODB.Connection", "bind": "a85none" },
+    { "op": "invoke", "target": "a85none", "member": "Provider", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "Microsoft.ACE.OLEDB.12.0" }] },
+    { "op": "invoke", "target": "a85none", "member": "Properties", "kind": "propertyGet", "args": [], "bind": "p" },
+    { "op": "invoke", "target": "p", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "bstr", "text": "Data Source" }], "bind": "d" },
+    { "op": "invoke", "target": "d", "member": "Value", "kind": "propertyPut", "args": [{ "type": "inputPath", "role": "s85e" }] },
+    { "op": "release", "target": "d" }, { "op": "release", "target": "p" },
+    { "op": "invoke", "target": "a85none", "member": "Open", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "a85none", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "ae" },
+    { "op": "forEachItem", "target": "ae", "bind": "e", "maxItems": 4, "body": [{ "op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "NativeError", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "ae" }, { "op": "release", "target": "a85none" },
+
+    { "op": "create", "progId": "ADODB.Connection", "bind": "a86ok" },
+    { "op": "invoke", "target": "a86ok", "member": "Provider", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "Microsoft.ACE.OLEDB.12.0" }] },
+    { "op": "invoke", "target": "a86ok", "member": "Properties", "kind": "propertyGet", "args": [], "bind": "p" },
+    { "op": "invoke", "target": "p", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "bstr", "text": "Data Source" }], "bind": "d" },
+    { "op": "invoke", "target": "d", "member": "Value", "kind": "propertyPut", "args": [{ "type": "inputPath", "role": "s86e" }] },
+    { "op": "release", "target": "d" },
+    { "op": "invoke", "target": "p", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "bstr", "text": "Jet OLEDB:Database Password" }], "bind": "pw" },
+    { "op": "invoke", "target": "pw", "member": "Value", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "secret" }] },
+    { "op": "release", "target": "pw" }, { "op": "release", "target": "p" },
+    { "op": "invoke", "target": "a86ok", "member": "Open", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "a86ok", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "ae" },
+    { "op": "forEachItem", "target": "ae", "bind": "e", "maxItems": 4, "body": [{ "op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "NativeError", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "ae" }, { "op": "release", "target": "a86ok" },
+
+    { "op": "create", "progId": "ADODB.Connection", "bind": "a86bad" },
+    { "op": "invoke", "target": "a86bad", "member": "Provider", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "Microsoft.ACE.OLEDB.12.0" }] },
+    { "op": "invoke", "target": "a86bad", "member": "Properties", "kind": "propertyGet", "args": [], "bind": "p" },
+    { "op": "invoke", "target": "p", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "bstr", "text": "Data Source" }], "bind": "d" },
+    { "op": "invoke", "target": "d", "member": "Value", "kind": "propertyPut", "args": [{ "type": "inputPath", "role": "s86e" }] },
+    { "op": "release", "target": "d" },
+    { "op": "invoke", "target": "p", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "bstr", "text": "Jet OLEDB:Database Password" }], "bind": "pw" },
+    { "op": "invoke", "target": "pw", "member": "Value", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "wrong" }] },
+    { "op": "release", "target": "pw" }, { "op": "release", "target": "p" },
+    { "op": "invoke", "target": "a86bad", "member": "Open", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "a86bad", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "ae" },
+    { "op": "forEachItem", "target": "ae", "bind": "e", "maxItems": 4, "body": [{ "op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "NativeError", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "ae" }, { "op": "release", "target": "a86bad" },
+
+    { "op": "create", "progId": "ADODB.Connection", "bind": "a86none" },
+    { "op": "invoke", "target": "a86none", "member": "Provider", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "Microsoft.ACE.OLEDB.12.0" }] },
+    { "op": "invoke", "target": "a86none", "member": "Properties", "kind": "propertyGet", "args": [], "bind": "p" },
+    { "op": "invoke", "target": "p", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "bstr", "text": "Data Source" }], "bind": "d" },
+    { "op": "invoke", "target": "d", "member": "Value", "kind": "propertyPut", "args": [{ "type": "inputPath", "role": "s86e" }] },
+    { "op": "release", "target": "d" }, { "op": "release", "target": "p" },
+    { "op": "invoke", "target": "a86none", "member": "Open", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "a86none", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "ae" },
+    { "op": "forEachItem", "target": "ae", "bind": "e", "maxItems": 4, "body": [{ "op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "NativeError", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "ae" }, { "op": "release", "target": "a86none" },
+
+    { "op": "release", "target": "eng" },
+    { "op": "observeModules", "label": "after-close" },
+    { "op": "observeFiles", "label": "after", "keep": false }
+  ]
+}

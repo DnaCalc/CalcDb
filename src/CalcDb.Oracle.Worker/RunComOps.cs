@@ -394,6 +394,115 @@ internal sealed unsafe partial class Run
         RecordEvent(seq => new ActivationEvent { Seq = seq, ProgramPath = path, Route = "typecreate", Class = t.Clsid, Clsid = t.Clsid, Iid = t.Iid, Steps = steps, Object = captured, Bind = bound });
     }
 
+    /// <summary>
+    /// Hosts a recording <see cref="NativeObjects.Sink"/> on a dedicated pumping STA thread and marshals it into the
+    /// caller's apartment via <c>CoMarshalInterThreadInterfaceInStream</c> so cross-apartment COM callbacks (for
+    /// example <c>ADO-ASYNC</c> events) are delivered through COM proxy/stub marshaling onto the pumping STA.
+    /// </summary>
+    internal sealed class CrossStaSinkHost : IDisposable
+    {
+        private readonly ManualResetEvent _stopEvent = new(initialState: false);
+        private readonly ManualResetEventSlim _ready = new(initialState: false);
+        private readonly Thread _thread;
+        private int _coInitHr;
+        private int _marshalHr;
+        private nint _stream;
+        private NativeObjects.Sink? _sink;
+        private int _stopped;
+
+        public CrossStaSinkHost(Guid eventIid, Action<int, ushort, nint> onInvoke, Action<int, Exception> onError)
+        {
+            _thread = new Thread(() => RunLoop(eventIid, onInvoke, onError))
+            {
+                IsBackground = true,
+                Name = "CalcDb.Oracle.CrossStaSink",
+            };
+            _thread.SetApartmentState(ApartmentState.STA);
+            _thread.Start();
+            _ready.Wait();
+        }
+
+        public int CoInitHr => _coInitHr;
+
+        public int MarshalHr => _marshalHr;
+
+        public nint Stream => _stream;
+
+        public NativeObjects.Sink? Sink => _sink;
+
+        private unsafe void RunLoop(Guid eventIid, Action<int, ushort, nint> onInvoke, Action<int, Exception> onError)
+        {
+            _coInitHr = Native.CoInitializeEx(0, Native.CoInitApartmentThreaded);
+            if (_coInitHr < 0)
+            {
+                _ready.Set();
+                return;
+            }
+            try
+            {
+                var sink = new NativeObjects.Sink(eventIid, onInvoke, onError);
+                _sink = sink;
+                _marshalHr = Native.CoMarshalInterThreadInterfaceInStream(in eventIid, sink.Pointer, out nint stream);
+                _stream = stream;
+                _ready.Set();
+                if (_marshalHr < 0)
+                {
+                    return;
+                }
+
+                bool addedRef = false;
+                var safeHandle = _stopEvent.SafeWaitHandle;
+                try
+                {
+                    safeHandle.DangerousAddRef(ref addedRef);
+                    nint stopHandle = safeHandle.DangerousGetHandle();
+                    while (true)
+                    {
+                        if (Sync.PumpPendingMessages())
+                        {
+                            break;
+                        }
+                        if (_stopEvent.WaitOne(0))
+                        {
+                            break;
+                        }
+                        uint wait = Native.MsgWaitForMultipleObjectsEx(1, &stopHandle, 50, Native.QsAllInput, Native.MwmoAlertable | Native.MwmoInputAvailable);
+                        if (wait == 0)
+                        {
+                            break;
+                        }
+                    }
+                    _ = Sync.PumpPendingMessages();
+                }
+                finally
+                {
+                    if (addedRef)
+                    {
+                        safeHandle.DangerousRelease();
+                    }
+                }
+            }
+            finally
+            {
+                Native.CoUninitialize();
+            }
+        }
+
+        public void Dispose() => Stop();
+
+        public void Stop()
+        {
+            if (Interlocked.Exchange(ref _stopped, 1) != 0)
+            {
+                return;
+            }
+            _stopEvent.Set();
+            _ = _thread.Join(TimeSpan.FromSeconds(5));
+            _ready.Dispose();
+            _stopEvent.Dispose();
+        }
+    }
+
     private void DoAdvise(Advise a, string path)
     {
         var steps = new List<string>();
@@ -416,24 +525,83 @@ internal sealed unsafe partial class Run
         }
         if (hr >= 0 && point != 0)
         {
-            var sink = new NativeObjects.Sink(
-                eventIid,
-                (dispId, flags, parameters) => RecordSinkCall(a.Name, dispId, flags, (DispParams*)parameters),
-                (dispId, ex) => RecordCaptureError($"Sink '{a.Name}' recording failed for dispId {dispId}: {ex}"));
-            hr = ((delegate* unmanaged[Stdcall]<nint, nint, uint*, int>)(*(nint**)point)[5])(point, sink.Pointer, &cookie);
-            steps.Add("Advise " + Native.Hr(hr));
-            if (hr >= 0)
+            NativeObjects.Sink? sink = null;
+            CrossStaSinkHost? host = null;
+            nint advisePtr = 0;
+            bool releaseAdvisePtr = false;
+
+            if (a.CrossApartmentPumpedSta)
             {
-                bool hadExisting = _scope.Connections.Remove(a.Name, out var existing);
-                _scope.Connections[a.Name] = (point, cookie, sink);
-                if (hadExisting)
+                host = new CrossStaSinkHost(
+                    eventIid,
+                    (dispId, flags, parameters) => RecordSinkCall(a.Name, dispId, flags, (DispParams*)parameters),
+                    (dispId, ex) => RecordCaptureError($"Sink '{a.Name}' recording failed for dispId {dispId}: {ex}"));
+                steps.Add("CrossStaCoInitializeEx " + Native.Hr(host.CoInitHr));
+                if (host.CoInitHr < 0)
                 {
-                    CleanupConnection(existing);
+                    hr = host.CoInitHr;
+                }
+                else
+                {
+                    sink = host.Sink;
+                    steps.Add("CoMarshalInterThreadInterfaceInStream " + Native.Hr(host.MarshalHr));
+                    if (host.MarshalHr < 0)
+                    {
+                        hr = host.MarshalHr;
+                    }
+                    else
+                    {
+                        hr = Native.CoGetInterfaceAndReleaseStream(host.Stream, in eventIid, out nint proxy);
+                        steps.Add("CoGetInterfaceAndReleaseStream " + Native.Hr(hr));
+                        if (hr >= 0 && proxy != 0)
+                        {
+                            advisePtr = proxy;
+                            releaseAdvisePtr = true;
+                        }
+                    }
                 }
             }
             else
             {
-                sink.Detach();
+                sink = new NativeObjects.Sink(
+                    eventIid,
+                    (dispId, flags, parameters) => RecordSinkCall(a.Name, dispId, flags, (DispParams*)parameters),
+                    (dispId, ex) => RecordCaptureError($"Sink '{a.Name}' recording failed for dispId {dispId}: {ex}"));
+                advisePtr = sink.Pointer;
+            }
+
+            if (hr >= 0 && advisePtr != 0 && sink is not null)
+            {
+                hr = ((delegate* unmanaged[Stdcall]<nint, nint, uint*, int>)(*(nint**)point)[5])(point, advisePtr, &cookie);
+                steps.Add("Advise " + Native.Hr(hr));
+                if (releaseAdvisePtr)
+                {
+                    Native.Release(advisePtr);
+                }
+                if (hr >= 0)
+                {
+                    bool hadExisting = _scope.Connections.Remove(a.Name, out var existing);
+                    _scope.Connections[a.Name] = (point, cookie, sink, host);
+                    if (hadExisting)
+                    {
+                        CleanupConnection(existing);
+                    }
+                }
+                else
+                {
+                    sink.Detach();
+                    host?.Stop();
+                    Native.Release(point);
+                }
+            }
+            else
+            {
+                if (releaseAdvisePtr && advisePtr != 0)
+                {
+                    Native.Release(advisePtr);
+                }
+                sink?.Detach();
+                host?.Stop();
                 Native.Release(point);
             }
         }
@@ -491,13 +659,14 @@ internal sealed unsafe partial class Run
         }
         finally
         {
-            c.Sink.Detach();
             Native.Release(c.Point);
+            c.Host?.Stop();
+            c.Sink.Detach();
         }
         RecordEvent(seq => new ConnectionEvent { Seq = seq, ProgramPath = path, Op = "unadvise", Name = u.Name, Steps = ["Unadvise " + Native.Hr(hr)], Cookie = c.Cookie, CallsRecorded = c.Sink.Calls });
     }
 
-    private static void CleanupConnection((nint Point, uint Cookie, NativeObjects.Sink Sink) c)
+    private static void CleanupConnection((nint Point, uint Cookie, NativeObjects.Sink Sink, CrossStaSinkHost? Host) c)
     {
         try
         {
@@ -505,8 +674,9 @@ internal sealed unsafe partial class Run
         }
         finally
         {
-            c.Sink.Detach();
             Native.Release(c.Point);
+            c.Host?.Stop();
+            c.Sink.Detach();
         }
     }
 

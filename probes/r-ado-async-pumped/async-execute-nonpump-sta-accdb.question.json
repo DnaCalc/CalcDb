@@ -1,0 +1,85 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-ado-async-pumped/async-execute-nonpump-sta-accdb",
+  "bookRefs": [
+    "R-ADO-1",
+    "ADO-ASYNC",
+    "ADO-EVENT"
+  ],
+  "description": "P0.3 Control 1 (Non-pumping STA baseline): ConnectionEvents + RecordsetEvents sinks on main STA without message pumping during pauses. Exercises (a) slow 7-way cross join Connection.Execute(..., adCmdText|adAsyncExecute=17), (b) client-cursor Recordset.Open(..., adCmdText|adAsyncFetch=33) over 6-way cross join, and (c) slow adAsyncExecute immediately followed by cn.Cancel().",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "main",
+      "fileName": "r-q2-ado-misc-main.accdb",
+      "sha256": "dfe5bf3ce6e08aeb6e9f3b4edb71b33feda26e2cd4b1380709b9bfb6ef642c5b",
+      "length": 200704,
+      "provenance": "r-q2-ado-misc.create-main.3640810e22.a1 qk1-3640810e2233e545b71eb891d498bd8497e5cb62a2101a065684f2192480b9d3 output:r-q2-ado-misc-main.accdb"
+    }
+  ],
+  "program": [
+    { "op": "observeFiles", "label": "before-open", "keep": false },
+    { "op": "create", "progId": "DAO.DBEngine.120", "bind": "eng" },
+    { "op": "observeModules", "label": "after-create" },
+
+    { "op": "create", "progId": "ADODB.Connection", "bind": "cn" },
+    { "op": "advise", "target": "cn", "eventIid": "{00001400-0000-0010-8000-00AA006D2EA4}", "name": "evcn" },
+    { "op": "invoke", "target": "cn", "member": "Provider", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "Microsoft.ACE.OLEDB.12.0" }] },
+    { "op": "invoke", "target": "cn", "member": "Properties", "kind": "propertyGet", "args": [], "bind": "pr" },
+    { "op": "invoke", "target": "pr", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "bstr", "text": "Data Source" }], "bind": "ds" },
+    { "op": "invoke", "target": "ds", "member": "Value", "kind": "propertyPut", "args": [{ "type": "inputPath", "role": "main" }] },
+    { "op": "release", "target": "ds" },
+    { "op": "release", "target": "pr" },
+    { "op": "invoke", "target": "cn", "member": "Open", "kind": "method", "args": [] },
+
+    { "op": "invoke", "target": "cn", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT COUNT(*) AS Cnt FROM K AS a, K AS b, K AS c, K AS d, K AS e, K AS f, K AS g" }, { "type": "missing" }, { "type": "i4", "value": 17 }], "bind": "ra" },
+    { "op": "invoke", "target": "cn", "member": "State", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "ra", "member": "State", "kind": "propertyGet", "args": [] },
+    { "op": "pause", "ms": 6000 },
+    { "op": "invoke", "target": "cn", "member": "State", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "ra", "member": "State", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "ra", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "flds" },
+    { "op": "invoke", "target": "flds", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "i4", "value": 0 }], "bind": "f0" },
+    { "op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": [] },
+    { "op": "release", "target": "f0" },
+    { "op": "release", "target": "flds" },
+    { "op": "invoke", "target": "ra", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "ra" },
+
+    { "op": "create", "progId": "ADODB.Recordset", "bind": "rf" },
+    { "op": "advise", "target": "rf", "eventIid": "{00001266-0000-0010-8000-00AA006D2EA4}", "name": "evrf" },
+    { "op": "invoke", "target": "rf", "member": "CursorLocation", "kind": "propertyPut", "args": [{ "type": "i4", "value": 3 }] },
+    { "op": "invoke", "target": "rf", "member": "Open", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT a.ID AS x FROM K AS a, K AS b, K AS c, K AS d, K AS e, K AS f" }, { "type": "object", "name": "cn" }, { "type": "i4", "value": 3 }, { "type": "i4", "value": 1 }, { "type": "i4", "value": 33 }] },
+    { "op": "invoke", "target": "rf", "member": "State", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "rf", "member": "RecordCount", "kind": "propertyGet", "args": [] },
+    { "op": "pause", "ms": 3000 },
+    { "op": "invoke", "target": "rf", "member": "State", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "rf", "member": "RecordCount", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "rf", "member": "Close", "kind": "method", "args": [] },
+    { "op": "unadvise", "name": "evrf" },
+    { "op": "release", "target": "rf" },
+
+    { "op": "invoke", "target": "cn", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT COUNT(*) AS Cnt FROM K AS a, K AS b, K AS c, K AS d, K AS e, K AS f, K AS g" }, { "type": "missing" }, { "type": "i4", "value": 17 }], "bind": "rc" },
+    { "op": "invoke", "target": "cn", "member": "State", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "cn", "member": "Cancel", "kind": "method", "args": [] },
+    { "op": "pause", "ms": 500 },
+    { "op": "invoke", "target": "cn", "member": "State", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "rc", "member": "State", "kind": "propertyGet", "args": [] },
+    { "op": "release", "target": "rc" },
+
+    { "op": "invoke", "target": "cn", "member": "Close", "kind": "method", "args": [] },
+    { "op": "unadvise", "name": "evcn" },
+    { "op": "release", "target": "cn" },
+    { "op": "release", "target": "eng" },
+    { "op": "observeModules", "label": "after-close" },
+    { "op": "observeFiles", "label": "after-close", "keep": false }
+  ]
+}

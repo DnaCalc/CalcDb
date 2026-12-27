@@ -457,7 +457,23 @@ public sealed record NativeClose(string Handle) : Operation
 /// <summary>Wait a fixed time (only between barriers; order is never inferred from timing).</summary>
 public sealed record Pause(int Ms) : Operation
 {
-    internal override void Write(CanonicalWriter w) => w.Begin("pause").Int32("ms", Ms);
+    /// <summary>
+    /// When true on a Windows STA, pump queued window/COM messages (<c>MsgWaitForMultipleObjectsEx</c> +
+    /// <c>PeekMessageW</c>/<c>TranslateMessage</c>/<c>DispatchMessageW</c>) while waiting so cross-apartment COM
+    /// callbacks (such as <c>ADO-ASYNC</c> event sinks) can be delivered. Omitted from JSON and the canonical key
+    /// when false so all existing question keys stay unchanged.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public bool PumpMessages { get; init; }
+
+    internal override void Write(CanonicalWriter w)
+    {
+        w.Begin("pause").Int32("ms", Ms);
+        if (PumpMessages)
+        {
+            w.Bool("pumpMessages", true);
+        }
+    }
 }
 
 /// <summary>
@@ -595,7 +611,23 @@ public sealed record TypeCreate(string Target, string Clsid, string Iid, string 
 /// </summary>
 public sealed record Advise(string Target, string EventIid, string Name) : Operation
 {
-    internal override void Write(CanonicalWriter w) => w.Begin("advise").Text("target", Target).Text("eventIid", EventIid).Text("name", Name);
+    /// <summary>
+    /// When true, create the recording sink on a dedicated pumping STA thread and marshal it into the caller's
+    /// apartment via <c>CoMarshalInterThreadInterfaceInStream</c> / <c>CoGetInterfaceAndReleaseStream</c>, pumping
+    /// Windows messages on that STA until <see cref="Unadvise"/> (R-ADO-1 ADO-ASYNC cross-apartment marshaled sink
+    /// control). Omitted from JSON and the canonical key when false so all existing question keys stay unchanged.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public bool CrossApartmentPumpedSta { get; init; }
+
+    internal override void Write(CanonicalWriter w)
+    {
+        w.Begin("advise").Text("target", Target).Text("eventIid", EventIid).Text("name", Name);
+        if (CrossApartmentPumpedSta)
+        {
+            w.Bool("crossApartmentPumpedSta", true);
+        }
+    }
 }
 
 /// <summary>Disconnect the sink connected as <see cref="Name"/>.</summary>

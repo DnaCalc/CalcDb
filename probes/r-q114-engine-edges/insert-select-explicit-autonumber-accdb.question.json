@@ -1,0 +1,95 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q114-engine-edges/insert-select-explicit-autonumber-accdb",
+  "bookRefs": [
+    "II-06",
+    "II-07",
+    "II-08",
+    "R-TXN-1"
+  ],
+  "description": "P1.4 INSERT ... SELECT with explicit AutoNumber values below current counter: Tests (1) committed multi-row INSERT...SELECT with explicit IDs all below current counter, (2) rolled-back multi-row INSERT...SELECT with explicit IDs below current counter, (3) rolled-back and committed mixed below+above counter INSERT...SELECT, and next auto-generated ID after each case. Keeps database images after each phase.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    { "op": "observeModules", "label": "before-create" },
+    { "op": "create", "progId": "DAO.DBEngine.120", "bind": "eng" },
+    { "op": "observeModules", "label": "after-create" },
+
+    { "op": "invoke", "target": "eng", "member": "Workspaces", "kind": "propertyGet", "args": [], "bind": "ws" },
+    { "op": "invoke", "target": "ws", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "i4", "value": 0 }], "bind": "w0" },
+    { "op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{ "type": "outputPath", "fileName": "ins-sel-auto.accdb" }, { "type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0" }, { "type": "i4", "value": 128 }], "bind": "db" },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "CREATE TABLE T (ID AUTOINCREMENT CONSTRAINT PK_T PRIMARY KEY, V LONG)" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "CREATE TABLE SrcBelow (ID LONG CONSTRAINT PK_SB PRIMARY KEY, V LONG)" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "CREATE TABLE SrcBelowRb (ID LONG CONSTRAINT PK_SBR PRIMARY KEY, V LONG)" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "CREATE TABLE SrcMixed (ID LONG CONSTRAINT PK_SM PRIMARY KEY, V LONG)" }, { "type": "i4", "value": 128 }] },
+
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO T (ID, V) VALUES (100, 1)" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO T (V) VALUES (2)" }, { "type": "i4", "value": 128 }] },
+
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO SrcBelow VALUES (10, 110)" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO SrcBelow VALUES (20, 120)" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO SrcBelow VALUES (30, 130)" }, { "type": "i4", "value": 128 }] },
+
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO SrcBelowRb VALUES (40, 140)" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO SrcBelowRb VALUES (50, 150)" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO SrcBelowRb VALUES (60, 160)" }, { "type": "i4", "value": 128 }] },
+
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO SrcMixed VALUES (15, 115)" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO SrcMixed VALUES (200, 2000)" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO SrcMixed VALUES (25, 125)" }, { "type": "i4", "value": 128 }] },
+
+    { "op": "invoke", "target": "w0", "member": "BeginTrans", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO T (ID, V) SELECT ID, V FROM SrcBelow ORDER BY ID" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "w0", "member": "CommitTrans", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO T (V) VALUES (901)" }, { "type": "i4", "value": 128 }] },
+    { "op": "observeFiles", "label": "after-below-commit", "keep": true },
+
+    { "op": "invoke", "target": "w0", "member": "BeginTrans", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO T (ID, V) SELECT ID, V FROM SrcBelowRb ORDER BY ID" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "w0", "member": "Rollback", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO T (V) VALUES (902)" }, { "type": "i4", "value": 128 }] },
+    { "op": "observeFiles", "label": "after-below-rollback", "keep": true },
+
+    { "op": "invoke", "target": "w0", "member": "BeginTrans", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO T (ID, V) SELECT ID, V FROM SrcMixed ORDER BY ID" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "w0", "member": "Rollback", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO T (V) VALUES (903)" }, { "type": "i4", "value": 128 }] },
+    { "op": "observeFiles", "label": "after-mixed-rollback", "keep": true },
+
+    { "op": "invoke", "target": "w0", "member": "BeginTrans", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO T (ID, V) SELECT ID, V FROM SrcMixed ORDER BY ID" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "w0", "member": "CommitTrans", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO T (V) VALUES (904)" }, { "type": "i4", "value": 128 }] },
+
+    { "op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT ID, V FROM T ORDER BY ID" }, { "type": "i4", "value": 4 }], "bind": "rs" },
+    {
+      "op": "loopUntil",
+      "target": "rs",
+      "member": "EOF",
+      "maxIterations": 32,
+      "body": [
+        { "op": "invoke", "target": "rs", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl" },
+        { "op": "forEachItem", "target": "fl", "bind": "f", "maxItems": 4, "body": [{ "op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": [] }] },
+        { "op": "release", "target": "fl" },
+        { "op": "invoke", "target": "rs", "member": "MoveNext", "kind": "method", "args": [] }
+      ]
+    },
+    { "op": "invoke", "target": "rs", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rs" },
+    { "op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "db" },
+    { "op": "release", "target": "w0" },
+    { "op": "release", "target": "ws" },
+    { "op": "release", "target": "eng" },
+    { "op": "observeModules", "label": "after-close" },
+    { "op": "observeFiles", "label": "after-close", "keep": true }
+  ]
+}

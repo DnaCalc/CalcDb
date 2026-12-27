@@ -367,7 +367,7 @@ public sealed class CompareSetTests
         Assert.DoesNotContain("r-crash-1-midcall", folderSet);
         Assert.DoesNotContain("r-txn-flush", folderSet);
 
-        Assert.Equal(36, def.NotComparable.Count);
+        Assert.Equal(39, def.NotComparable.Count);
         var ncIds = new HashSet<string>(StringComparer.Ordinal);
         Assert.All(def.NotComparable, nc =>
         {

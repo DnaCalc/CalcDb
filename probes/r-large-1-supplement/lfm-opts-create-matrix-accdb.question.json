@@ -1,0 +1,118 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-large-1-supplement/lfm-opts-create-matrix-accdb",
+  "bookRefs": [
+    "W-13",
+    "RQ-LARGE-01",
+    "D-LARGE-4",
+    "R-LARGE-1",
+    "LFM-OPTS"
+  ],
+  "description": "P1.5 R-LARGE-1 LFM-OPTS supplement: Tests ACE 16 CreateDatabase with (1) ;LANGID=...;CalcDbLargeFile=0, (2) standalone ;CalcDbLargeFile=1 (no LANGID), (3) standalone ;CalcDbLargeFile=0 (no LANGID), (4) duplicate/conflicting tokens (;CalcDbLargeFile=1;CalcDbLargeFile=0, ;CalcDbLargeFile=0;CalcDbLargeFile=1, ;CalcDbLargeFile=2, ;CalcDbLargeFile=1;CalcDbLargeFile=1), (5) 0x20000000 option independently and combined with 128/192/64/0x40000000, plus CompactDatabase with conflicting tokens and 0x60000000. Keeps Page 0 of every successfully created output.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "src",
+      "fileName": "r-large-1-base-ace2007.accdb",
+      "sha256": "0861773f36a1a9462b7ffa8e9f87a94ec10d0ab87ff09b53b3c4b8f9e7838a02",
+      "length": 192512,
+      "provenance": "r-large-1.create-base-fixtures.92eaba9618.a1 qk1-92eaba9618431dadb3fc0b1d5420de5e372d503d9b7482fde82334e38c0982e1 output:r-large-1-base-ace2007.accdb"
+    }
+  ],
+  "program": [
+    { "op": "observeModules", "label": "before-create" },
+    { "op": "create", "progId": "DAO.DBEngine.120", "bind": "eng" },
+    { "op": "observeModules", "label": "after-create" },
+
+    { "op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{ "type": "outputPath", "fileName": "cr-lang-tok0.accdb" }, { "type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0;CalcDbLargeFile=0" }, { "type": "i4", "value": 128 }], "bind": "d1" },
+    { "op": "invoke", "target": "d1", "member": "Version", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "d1", "member": "CollatingOrder", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "d1", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "d1" },
+    { "op": "nativeOpen", "bind": "h1", "file": "work:cr-lang-tok0.accdb", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "h1", "offset": 0, "count": 4096, "keep": true },
+    { "op": "nativeClose", "handle": "h1" },
+
+    { "op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{ "type": "outputPath", "fileName": "cr-standalone-tok1.accdb" }, { "type": "bstr", "text": ";CalcDbLargeFile=1" }, { "type": "i4", "value": 128 }], "bind": "d2" },
+    { "op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e2" },
+    { "op": "forEachItem", "target": "e2", "bind": "e", "maxItems": 4, "body": [{ "op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "e2" },
+    { "op": "invoke", "target": "d2", "member": "CollatingOrder", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "d2", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "d2" },
+
+    { "op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{ "type": "outputPath", "fileName": "cr-standalone-tok0.accdb" }, { "type": "bstr", "text": ";CalcDbLargeFile=0" }, { "type": "i4", "value": 128 }], "bind": "d3" },
+    { "op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e3" },
+    { "op": "forEachItem", "target": "e3", "bind": "e", "maxItems": 4, "body": [{ "op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "e3" },
+    { "op": "invoke", "target": "d3", "member": "CollatingOrder", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "d3", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "d3" },
+
+    { "op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{ "type": "outputPath", "fileName": "cr-conflict-10.accdb" }, { "type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0;CalcDbLargeFile=1;CalcDbLargeFile=0" }, { "type": "i4", "value": 128 }], "bind": "d4" },
+    { "op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e4" },
+    { "op": "forEachItem", "target": "e4", "bind": "e", "maxItems": 4, "body": [{ "op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "e4" },
+    { "op": "invoke", "target": "d4", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "d4" },
+
+    { "op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{ "type": "outputPath", "fileName": "cr-conflict-01.accdb" }, { "type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0;CalcDbLargeFile=0;CalcDbLargeFile=1" }, { "type": "i4", "value": 128 }], "bind": "d5" },
+    { "op": "invoke", "target": "d5", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "d5" },
+
+    { "op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{ "type": "outputPath", "fileName": "cr-dup-11.accdb" }, { "type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0;CalcDbLargeFile=1;CalcDbLargeFile=1" }, { "type": "i4", "value": 128 }], "bind": "d6" },
+    { "op": "invoke", "target": "d6", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "d6" },
+
+    { "op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{ "type": "outputPath", "fileName": "cr-badval-2.accdb" }, { "type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0;CalcDbLargeFile=2" }, { "type": "i4", "value": 128 }], "bind": "d7" },
+    { "op": "invoke", "target": "d7", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "d7" },
+
+    { "op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{ "type": "outputPath", "fileName": "cr-opt-20-only.accdb" }, { "type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0" }, { "type": "i4", "value": 536870912 }], "bind": "d8" },
+    { "op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e8" },
+    { "op": "forEachItem", "target": "e8", "bind": "e", "maxItems": 4, "body": [{ "op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "e8" },
+
+    { "op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{ "type": "outputPath", "fileName": "cr-opt-128-20.accdb" }, { "type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0" }, { "type": "i4", "value": 536871040 }], "bind": "d9" },
+    { "op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e9" },
+    { "op": "forEachItem", "target": "e9", "bind": "e", "maxItems": 4, "body": [{ "op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "e9" },
+
+    { "op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{ "type": "outputPath", "fileName": "cr-opt-192-20.accdb" }, { "type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0" }, { "type": "i4", "value": 536871104 }], "bind": "d10" },
+    { "op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e10" },
+    { "op": "forEachItem", "target": "e10", "bind": "e", "maxItems": 4, "body": [{ "op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "e10" },
+
+    { "op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{ "type": "outputPath", "fileName": "cr-opt-64-20.mdb" }, { "type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0" }, { "type": "i4", "value": 536870976 }], "bind": "d11" },
+    { "op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e11" },
+    { "op": "forEachItem", "target": "e11", "bind": "e", "maxItems": 4, "body": [{ "op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "e11" },
+
+    { "op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{ "type": "outputPath", "fileName": "cr-opt-128-60.accdb" }, { "type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0" }, { "type": "i4", "value": 1610612864 }], "bind": "d12" },
+    { "op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e12" },
+    { "op": "forEachItem", "target": "e12", "bind": "e", "maxItems": 4, "body": [{ "op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "e12" },
+
+    { "op": "invoke", "target": "eng", "member": "CompactDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "src" }, { "type": "outputPath", "fileName": "cmp-conflict-tok.accdb" }, { "type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0;CalcDbLargeFile=1;CalcDbLargeFile=0" }] },
+    { "op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e13" },
+    { "op": "forEachItem", "target": "e13", "bind": "e", "maxItems": 4, "body": [{ "op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "e13" },
+
+    { "op": "invoke", "target": "eng", "member": "CompactDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "src" }, { "type": "outputPath", "fileName": "cmp-opt-60.accdb" }, { "type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0" }, { "type": "i4", "value": 1610612736 }] },
+    { "op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e14" },
+    { "op": "forEachItem", "target": "e14", "bind": "e", "maxItems": 4, "body": [{ "op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "e14" },
+
+    { "op": "release", "target": "eng" },
+    { "op": "observeModules", "label": "after-close" },
+    { "op": "observeFiles", "label": "after-close", "keep": false }
+  ]
+}

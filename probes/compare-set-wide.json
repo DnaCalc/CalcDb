@@ -172,12 +172,15 @@
     "r-q111-ready-gate",
     "r-q112-ready-gate",
     "r-q113-ready-gate",
+    "r-q114-engine-edges",
+    "r-ado-async-pumped",
     "r-sample-rec",
     "r-sort-3c",
     "r-sort-3d",
     "r-sql-1",
     "r-sql-13b",
     "r-large-1",
+    "r-large-1-supplement",
     "r-sql-2-3",
     "r-text-fffe",
     "r-txn-1",
@@ -246,6 +249,18 @@
     {
       "caseId": "r-large-1/lfm-over2g-accdb",
       "reason": "Book v1.2 W-13 over-2 GiB probe using ephemeral 2.05 GiB inputs not frozen into evidence/artifacts/"
+    },
+    {
+      "caseId": "r-large-1-supplement/lfm-largecapable-near2g-compact-accdb",
+      "reason": "Book v1.2 W-13 P1.5 near-2 GiB LargeCapable compaction probe using an ephemeral 2.00 GiB input not frozen into evidence/artifacts/"
+    },
+    {
+      "caseId": "r-large-1-supplement/lfm-limit-exact-wall-ado-accdb",
+      "reason": "Book v1.2 W-13 P1.5 exact-wall ADO probe using an ephemeral 2,147,479,552-byte input not frozen into evidence/artifacts/"
+    },
+    {
+      "caseId": "r-large-1-supplement/lfm-lock-near2g-ado-row-vs-page-accdb",
+      "reason": "Book v1.2 W-13 P1.5 near-2 GiB ADO row-vs-page lock probe using an ephemeral 2.00 GiB input not frozen into evidence/artifacts/"
     },
     {
       "caseId": "r-oledb-odbc/act-describe-companion-libraries",
