@@ -1,6 +1,5 @@
 using System.Globalization;
 using System.Runtime.InteropServices;
-using System.Text;
 
 namespace CalcDb.Storage.Linux;
 
@@ -20,38 +19,38 @@ namespace CalcDb.Storage.Linux;
 ///     departing holder never deletes an active peer's lock file under POSIX <c>unlink(2)</c> semantics.</item>
 /// </list>
 /// </summary>
-public sealed class PosixLockFile : IDisposable
+public sealed class PosixLockFile : ICompanionLockFile
 {
-    public const ulong SlotLockBase = 0x1000_0000;
+    public const ulong SlotLockBase = CompanionLockOffsets.SlotLockBase;
 
     /// <summary>CalcDb-to-CalcDb multi-process per-page edit/write lock base (<see cref="PageLockBase"/> + pageNumber, 1 byte exclusive; W-12).</summary>
-    public const ulong PageLockBase = 0x2000_0000;
+    public const ulong PageLockBase = CompanionLockOffsets.PageLockBase;
 
     /// <summary>Per-slot table-open read lock base (<c>0x4000_0000 + (tableDefPage &lt;&lt; 9) + slot</c>; mirrors Windows <c>LockFile</c>).</summary>
-    public const ulong TableReadLockBase = 0x4000_0000;
+    public const ulong TableReadLockBase = CompanionLockOffsets.TableReadLockBase;
 
     /// <summary>Per-slot table-open write-intent lock base (<c>0x5000_0000 + (tableDefPage &lt;&lt; 9) + slot</c>; mirrors Windows <c>LockFile</c>).</summary>
-    public const ulong TableWriteIntentLockBase = 0x5000_0000;
+    public const ulong TableWriteIntentLockBase = CompanionLockOffsets.TableWriteIntentLockBase;
 
-    public const int RecordBytes = 64;
-    public const int NameBytes = 32;
+    public const int RecordBytes = CompanionLockOffsets.RecordBytes;
+    public const int NameBytes = CompanionLockOffsets.NameBytes;
 
     /// <summary>The slots a session may take (1-based, 1..255, matching Windows <c>LockFile.MaxSlots</c>).</summary>
-    public const int MaxSlots = 255;
+    public const int MaxSlots = CompanionLockOffsets.MaxSlots;
 
     private const int MaxJoinRetries = 64;
 
     public static ulong TableReadLockOffset(ulong tableDefPage, int slot) =>
-        checked(TableReadLockBase + (tableDefPage << 9) + (ulong)slot);
+        CompanionLockOffsets.TableReadLockOffset(tableDefPage, slot);
 
     public static ulong TableWriteIntentLockOffset(ulong tableDefPage, int slot) =>
-        checked(TableWriteIntentLockBase + (tableDefPage << 9) + (ulong)slot);
+        CompanionLockOffsets.TableWriteIntentLockOffset(tableDefPage, slot);
 
     public static ulong TableExclusiveRangeOffset(ulong tableDefPage) =>
-        checked(TableReadLockBase + (tableDefPage << 9) + 1UL);
+        CompanionLockOffsets.TableExclusiveRangeOffset(tableDefPage);
 
     public static ulong PageLockOffset(ulong pageNumber) =>
-        checked(PageLockBase + pageNumber);
+        CompanionLockOffsets.PageLockOffset(pageNumber);
 
     private readonly PosixFile _file;
     private readonly PosixLockReceipt _slotLock;
@@ -70,8 +69,19 @@ public sealed class PosixLockFile : IDisposable
     /// <summary>The underlying <see cref="PosixFile"/> descriptor holding this session's OFD lock-file slot.</summary>
     public PosixFile File => _file;
 
+    /// <inheritdoc />
+    public IPositionedFile BackingFile => _file;
+
     /// <summary>The slot this session holds, from 1.</summary>
     public int Slot { get; }
+
+    /// <inheritdoc />
+    public INativeRangeAdapter CreateRangeAdapter(string targetHandleOwner = "session", bool disposeLockFileWithAdapter = false)
+    {
+        var adapter = new PosixNativeRangeAdapter();
+        adapter.RegisterLockFile(this, targetHandleOwner, disposeWithAdapter: disposeLockFileWithAdapter);
+        return adapter;
+    }
 
     /// <summary>
     /// Companion lock-file path beside <paramref name="databasePath"/> (<c>.ldb</c> for Jet 4 MDB/MDE, <c>.laccdb</c>
@@ -111,23 +121,7 @@ public sealed class PosixLockFile : IDisposable
                 }
                 total += read;
             }
-            if (!header[..4].SequenceEqual("\0\x01\0\0"u8))
-            {
-                return false;
-            }
-            ReadOnlySpan<byte> signature = header.Slice(4, 16);
-            byte version = header[20];
-            if (signature.SequenceEqual("Standard Jet DB\0"u8) && version == 1)
-            {
-                isJet4 = true;
-                return true;
-            }
-            if (signature.SequenceEqual("Standard ACE DB\0"u8) && version is 2 or 3 or 5 or 6)
-            {
-                isJet4 = false;
-                return true;
-            }
-            return false;
+            return CompanionLockOffsets.TrySniffIsJet4Header(header, out isJet4);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {
@@ -190,26 +184,8 @@ public sealed class PosixLockFile : IDisposable
     }
 
     /// <summary>Parse a 64-byte <c>.laccdb</c>/<c>.ldb</c> slot record (32-byte machine + 32-byte user, NUL-terminated Latin1).</summary>
-    public static bool TryParseSlotRecord(ReadOnlySpan<byte> slotRecord, out string? user, out string? machine)
-    {
-        user = null;
-        machine = null;
-        if (slotRecord.Length < RecordBytes || slotRecord[0] == 0)
-        {
-            return false;
-        }
-        int machineEnd = slotRecord[..NameBytes].IndexOf((byte)0);
-        int userEnd = slotRecord.Slice(NameBytes, NameBytes).IndexOf((byte)0);
-        string m = Encoding.Latin1.GetString(slotRecord[..(machineEnd < 0 ? NameBytes : machineEnd)]).Trim();
-        string u = Encoding.Latin1.GetString(slotRecord.Slice(NameBytes, userEnd < 0 ? NameBytes : userEnd)).Trim();
-        if (m.Length > 0 && u.Length > 0)
-        {
-            machine = m;
-            user = u;
-            return true;
-        }
-        return false;
-    }
+    public static bool TryParseSlotRecord(ReadOnlySpan<byte> slotRecord, out string? user, out string? machine) =>
+        CompanionLockOffsets.TryParseSlotRecord(slotRecord, out user, out machine);
 
     /// <summary>Read the recorded user and machine name at 1-based <paramref name="slot"/> from this open lock file.</summary>
     public bool TryReadSlotRecord(int slot, out string? user, out string? machine)
@@ -484,22 +460,8 @@ public sealed class PosixLockFile : IDisposable
     }
 
     /// <summary>The 64-byte record: two NUL-terminated ANSI names, each space-padded to 32 bytes (longer names are cut).</summary>
-    public static byte[] Record(string computerName, string userName)
-    {
-        byte[] record = new byte[RecordBytes];
-        Array.Fill(record, (byte)' ');
-        Field(record.AsSpan(0, NameBytes), computerName);
-        Field(record.AsSpan(NameBytes, NameBytes), userName);
-        return record;
-    }
-
-    private static void Field(Span<byte> field, string name)
-    {
-        byte[] bytes = Encoding.Latin1.GetBytes(name);
-        int n = Math.Min(bytes.Length, field.Length - 1);
-        bytes.AsSpan(0, n).CopyTo(field);
-        field[n] = 0;
-    }
+    public static byte[] Record(string computerName, string userName) =>
+        CompanionLockOffsets.EncodeSlotRecord(computerName, userName);
 
     internal delegate bool PathStatForTestDelegate(string path, out LinuxStatInfo stat);
 

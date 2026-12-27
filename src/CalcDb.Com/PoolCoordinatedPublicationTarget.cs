@@ -4,10 +4,10 @@ using CalcDb.Storage;
 namespace CalcDb.Com;
 
 /// <summary>
-/// Wraps a standalone OLE DB or ODBC <see cref="IPublicationTarget"/> so a writable session opened under
-/// <c>Admission.SharedReadOnly</c> (for concurrent read coexistence beside DAO/ADO <c>SharedReadWrite</c>)
-/// never silently upgrades and publishes uncoordinated writes over a separate <see cref="PageCache"/> while
-/// an in-process DAO/ADO <see cref="FileSessionPool"/> coordinator holds the same database file.
+/// Wraps a standalone OLE DB or ODBC <see cref="IPublicationTarget"/> (whose shared writable session opened under
+/// <c>Admission.SharedReadWrite</c> with a mandatory companion lock file via <c>LockFile.Join</c>; Wave 206
+/// <c>BUG-PEER-LOCK-ADMISSION</c>) so it never publishes uncoordinated writes over a separate <see cref="PageCache"/>
+/// while an in-process DAO/ADO <see cref="FileSessionPool"/> coordinator holds the same database file.
 /// </summary>
 internal sealed class PoolCoordinatedPublicationTarget(string fullPath, IPublicationTarget inner, string providerLabel) : IPublicationTarget
 {

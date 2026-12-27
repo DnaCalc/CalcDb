@@ -92,6 +92,9 @@ internal sealed unsafe class OleDbSessionObject : ComObject
     private readonly TransactionCoordinator _transactions;
     private readonly ComSqlDatabase _sql;
     private readonly List<WeakReference<OleDbRowsetObject>> _rowsets = [];
+    private readonly Lock _txnLockGate = new();
+    private List<ulong>? _txnExternalDdlLocks;
+    private List<ulong>? _txnExternalPageLocks;
 
     private int _autoCommitIsolationLevel = OleDbConstants.ISOLATIONLEVEL_READCOMMITTED;
     private int _activeTransactionLevel;
@@ -158,6 +161,56 @@ internal sealed unsafe class OleDbSessionObject : ComObject
     public int ActiveTransactionLevel => _activeTransactionLevel;
     public bool HasUnresolvedOutcome => _hasUnresolvedOutcome;
     public string? LastRefusalReason { get; private set; }
+
+    /// <summary>
+    /// Retain external companion DDL exclusive table locks for the lifetime of an active OLE DB manual transaction
+    /// (<c>ITransactionLocal</c>, Gate 4 Finding #1). Released on outermost <c>Commit</c>/<c>Abort</c> or final release.
+    /// </summary>
+    internal void TrackTxnExternalDdlLocks(List<ulong>? tableDefPages)
+    {
+        if (tableDefPages is null || tableDefPages.Count == 0)
+        {
+            return;
+        }
+        lock (_txnLockGate)
+        {
+            (_txnExternalDdlLocks ??= []).AddRange(tableDefPages);
+        }
+    }
+
+    /// <summary>
+    /// Retain external companion DML page write locks for the lifetime of an active OLE DB manual transaction
+    /// (<c>ITransactionLocal</c>, Gate 4 Finding #1). Released on outermost <c>Commit</c>/<c>Abort</c> or final release.
+    /// </summary>
+    internal void TrackTxnExternalPageLocks(List<ulong>? dataPages)
+    {
+        if (dataPages is null || dataPages.Count == 0)
+        {
+            return;
+        }
+        lock (_txnLockGate)
+        {
+            (_txnExternalPageLocks ??= []).AddRange(dataPages);
+        }
+    }
+
+    internal void ReleaseAllTxnExternalLocks()
+    {
+        List<ulong>? pageLocks;
+        List<ulong>? ddlLocks;
+        lock (_txnLockGate)
+        {
+            pageLocks = _txnExternalPageLocks;
+            _txnExternalPageLocks = null;
+            ddlLocks = _txnExternalDdlLocks;
+            _txnExternalDdlLocks = null;
+        }
+        if (_dataSource.Database is { } db)
+        {
+            ExternalSqlLockGuard.ReleasePageLocks(db.Session, pageLocks);
+            ExternalSqlLockGuard.ReleaseDdlLocks(db.Session, ddlLocks);
+        }
+    }
 
     internal PageSource CurrentPageSource()
     {
@@ -275,6 +328,7 @@ internal sealed unsafe class OleDbSessionObject : ComObject
         }
         finally
         {
+            ReleaseAllTxnExternalLocks();
             _sql.Dispose();
             _transactions.Dispose();
             _dataSource.UnregisterSession();
@@ -498,6 +552,7 @@ internal sealed unsafe class OleDbSessionObject : ComObject
         // Settled commit receipt: transition rowsets according to DBPROP_COMMITPRESERVE before returning (T-PLAT-55/56).
         _hasUnresolvedOutcome = false;
         _activeTransactionLevel = 0;
+        ReleaseAllTxnExternalLocks();
         _sql.Forget();
         NotifyRowsetsTransactionCompleted(committed: true);
 
@@ -541,6 +596,10 @@ internal sealed unsafe class OleDbSessionObject : ComObject
             ResolutionReceipt rbReceipt = _transactions.ResolveLiveRollback(cancellation: CancellationToken.None);
             _hasUnresolvedOutcome = rbReceipt.LogicalScopeOutcome != ResolutionLogicalOutcome.RolledBack;
             _activeTransactionLevel = _transactions.Depth;
+            if (!_hasUnresolvedOutcome && _activeTransactionLevel == 0)
+            {
+                ReleaseAllTxnExternalLocks();
+            }
             _sql.Forget();
             NotifyRowsetsTransactionCompleted(committed: false);
             if (_hasUnresolvedOutcome)
@@ -582,6 +641,7 @@ internal sealed unsafe class OleDbSessionObject : ComObject
         }
 
         _activeTransactionLevel = 0;
+        ReleaseAllTxnExternalLocks();
         _sql.Forget();
         NotifyRowsetsTransactionCompleted(committed: false);
 

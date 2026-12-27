@@ -819,21 +819,54 @@ internal sealed unsafe class OleDbCommandObject : ComObject
             OleDbErrorPublisher.PublishSingle(OleDbHResults.DB_E_CANCELED, OleDbIids.ICommand, "DDL command canceled.", clsid: _session.DataSource.IdentityInfo.Clsid);
             return OleDbHResults.DB_E_CANCELED;
         }
-        // OLE DB / ADO actions always fail on constraint/integrity errors (dbFailOnError = 128; r-oledb-odbc/update-errors).
-        ActionOutcome outcome = ActionExecutor.Execute(rewrittenSql, _session.Sql, options: 128, parameters: null, source: ActionErrorSource.Ado, cancellationToken: ct);
-        if (ct.IsCancellationRequested)
+        OleDbOpenDatabase? openDb = _session.DataSource.Database;
+        List<ulong>? ddlLocks = null;
+        if (openDb is not null && !openDb.IsReadOnly)
         {
-            OleDbErrorPublisher.PublishSingle(OleDbHResults.DB_E_CANCELED, OleDbIids.ICommand, "DDL command canceled.", clsid: _session.DataSource.IdentityInfo.Clsid);
-            return OleDbHResults.DB_E_CANCELED;
+            if (!ExternalSqlLockGuard.TryAcquireForDdl(
+                    openDb.Session,
+                    rewrittenSql,
+                    parsedDdl: null,
+                    _session.Transactions.WaitPolicy,
+                    out ddlLocks,
+                    out SqlFailure? lockFailure,
+                    onCatalogReloaded: () => _session.Sql.Forget()))
+            {
+                int lockHr = MapSqlFailureToHr(lockFailure);
+                PublishSqlFailure(lockHr, OleDbIids.ICommand, lockFailure, "DDL execution failed: table is locked.");
+                return lockHr;
+            }
         }
-        if (!outcome.Succeeded)
+        try
         {
-            int hr = MapSqlFailureToHr(outcome.Failure);
-            PublishSqlFailure(hr, OleDbIids.ICommand, outcome.Failure, "DDL execution failed.");
-            return hr;
+            // OLE DB / ADO actions always fail on constraint/integrity errors (dbFailOnError = 128; r-oledb-odbc/update-errors).
+            ActionOutcome outcome = ActionExecutor.Execute(rewrittenSql, _session.Sql, options: 128, parameters: null, source: ActionErrorSource.Ado, cancellationToken: ct);
+            if (ct.IsCancellationRequested)
+            {
+                OleDbErrorPublisher.PublishSingle(OleDbHResults.DB_E_CANCELED, OleDbIids.ICommand, "DDL command canceled.", clsid: _session.DataSource.IdentityInfo.Clsid);
+                return OleDbHResults.DB_E_CANCELED;
+            }
+            if (!outcome.Succeeded)
+            {
+                int hr = MapSqlFailureToHr(outcome.Failure);
+                PublishSqlFailure(hr, OleDbIids.ICommand, outcome.Failure, "DDL execution failed.");
+                return hr;
+            }
+            if (_session.Transactions.Depth > 0 && ddlLocks is not null)
+            {
+                _session.TrackTxnExternalDdlLocks(ddlLocks);
+                ddlLocks = null;
+            }
+            if (pcRowsAffected is not null) *pcRowsAffected = 0;
+            return HResults.S_OK;
         }
-        if (pcRowsAffected is not null) *pcRowsAffected = 0;
-        return HResults.S_OK;
+        finally
+        {
+            if (openDb is not null)
+            {
+                ExternalSqlLockGuard.ReleaseDdlLocks(openDb.Session, ddlLocks);
+            }
+        }
     }
 
     private int ExecuteActionCommand(
@@ -867,8 +900,50 @@ internal sealed unsafe class OleDbCommandObject : ComObject
 
             try
             {
-                // OLE DB / ADO actions always fail on constraint/integrity errors (dbFailOnError = 128; r-oledb-odbc/update-errors).
-                ActionOutcome outcome = ActionExecutor.Execute(plan, _session.Sql, options: 128, parameters: boundVariants, source: ActionErrorSource.Ado, cancellationToken: ct);
+                OleDbOpenDatabase? openDb = _session.DataSource.Database;
+                List<ulong>? pageLocks = null;
+                if (openDb is not null && !openDb.IsReadOnly)
+                {
+                    if (!ExternalSqlLockGuard.TryAcquireForAction(
+                            openDb.Session,
+                            _session.Sql,
+                            plan,
+                            boundVariants,
+                            _session.Transactions.OverlayOf(openDb.Cache),
+                            _session.Transactions.WaitPolicy,
+                            out pageLocks,
+                            out SqlFailure? lockFailure))
+                    {
+                        failedSets++;
+                        int lockHr = MapSqlFailureToHr(lockFailure);
+                        (errors ??= []).Add(new OleDbErrorRecordEntry(
+                            hrError: lockHr,
+                            minor: (uint)(lockFailure?.Number ?? 0),
+                            clsid: _session.DataSource.IdentityInfo.Clsid,
+                            iid: OleDbIids.ICommand,
+                            source: OleDbDataSourceObject.OwnProgId,
+                            description: $"Parameter set {s}: {lockFailure?.Message ?? "Action query blocked by external lock."}"));
+                        continue;
+                    }
+                }
+                ActionOutcome outcome;
+                try
+                {
+                    // OLE DB / ADO actions always fail on constraint/integrity errors (dbFailOnError = 128; r-oledb-odbc/update-errors).
+                    outcome = ActionExecutor.Execute(plan, _session.Sql, options: 128, parameters: boundVariants, source: ActionErrorSource.Ado, cancellationToken: ct);
+                    if (outcome.Succeeded && !ct.IsCancellationRequested && _session.Transactions.Depth > 0 && pageLocks is not null)
+                    {
+                        _session.TrackTxnExternalPageLocks(pageLocks);
+                        pageLocks = null;
+                    }
+                }
+                finally
+                {
+                    if (openDb is not null)
+                    {
+                        ExternalSqlLockGuard.ReleasePageLocks(openDb.Session, pageLocks);
+                    }
+                }
                 if (ct.IsCancellationRequested)
                 {
                     if (outcome.Succeeded)
@@ -948,20 +1023,66 @@ internal sealed unsafe class OleDbCommandObject : ComObject
         }
         try
         {
-            ActionOutcome outcome = ActionExecutor.Execute(rewrittenSql, _session.Sql, options: 128, parameters: boundVariants, source: ActionErrorSource.Ado, cancellationToken: ct);
-            if (ct.IsCancellationRequested)
+            OleDbOpenDatabase? openDb = _session.DataSource.Database;
+            List<ulong>? ddlLocks = null;
+            List<ulong>? pageLocks = null;
+            if (openDb is not null && !openDb.IsReadOnly)
             {
-                OleDbErrorPublisher.PublishSingle(OleDbHResults.DB_E_CANCELED, OleDbIids.ICommand, "Command canceled.", clsid: _session.DataSource.IdentityInfo.Clsid);
-                return OleDbHResults.DB_E_CANCELED;
+                if (!ExternalSqlLockGuard.TryAcquireForAdhocSql(
+                        openDb.Session,
+                        _session.Sql,
+                        rewrittenSql,
+                        boundVariants,
+                        _session.Transactions.OverlayOf(openDb.Cache),
+                        _session.Transactions.WaitPolicy,
+                        out ddlLocks,
+                        out pageLocks,
+                        out SqlFailure? lockFailure,
+                        onCatalogReloaded: () => _session.Sql.Forget()))
+                {
+                    int lockHr = MapSqlFailureToHr(lockFailure);
+                    PublishSqlFailure(lockHr, OleDbIids.ICommand, lockFailure, "Command execution failed: external lock conflict.");
+                    return lockHr;
+                }
             }
-            if (!outcome.Succeeded)
+            try
             {
-                int hr = MapSqlFailureToHr(outcome.Failure);
-                PublishSqlFailure(hr, OleDbIids.ICommand, outcome.Failure, "Command execution failed.");
-                return hr;
+                ActionOutcome outcome = ActionExecutor.Execute(rewrittenSql, _session.Sql, options: 128, parameters: boundVariants, source: ActionErrorSource.Ado, cancellationToken: ct);
+                if (ct.IsCancellationRequested)
+                {
+                    OleDbErrorPublisher.PublishSingle(OleDbHResults.DB_E_CANCELED, OleDbIids.ICommand, "Command canceled.", clsid: _session.DataSource.IdentityInfo.Clsid);
+                    return OleDbHResults.DB_E_CANCELED;
+                }
+                if (!outcome.Succeeded)
+                {
+                    int hr = MapSqlFailureToHr(outcome.Failure);
+                    PublishSqlFailure(hr, OleDbIids.ICommand, outcome.Failure, "Command execution failed.");
+                    return hr;
+                }
+                if (_session.Transactions.Depth > 0)
+                {
+                    if (pageLocks is not null)
+                    {
+                        _session.TrackTxnExternalPageLocks(pageLocks);
+                        pageLocks = null;
+                    }
+                    if (ddlLocks is not null)
+                    {
+                        _session.TrackTxnExternalDdlLocks(ddlLocks);
+                        ddlLocks = null;
+                    }
+                }
+                if (pcRowsAffected is not null) *pcRowsAffected = outcome.RecordsAffected;
+                return HResults.S_OK;
             }
-            if (pcRowsAffected is not null) *pcRowsAffected = outcome.RecordsAffected;
-            return HResults.S_OK;
+            finally
+            {
+                if (openDb is not null)
+                {
+                    ExternalSqlLockGuard.ReleasePageLocks(openDb.Session, pageLocks);
+                    ExternalSqlLockGuard.ReleaseDdlLocks(openDb.Session, ddlLocks);
+                }
+            }
         }
         finally
         {
