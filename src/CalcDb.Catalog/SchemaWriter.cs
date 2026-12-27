@@ -438,10 +438,24 @@ public sealed partial class SchemaWriter
     /// <summary>
     /// Remaining-free-space band matching <see cref="SameWidthWriter"/> / <c>RowWriter</c> (R-FMT-2 "LV form selection
     /// and Map ownership" Open; tightened by <c>evidence/r-q102-ready-gate/querydef-mvf-join-delimited-and-params-accdb</c>
-    /// <c>3ecc609562.a1</c> <c>after-mvf-qd</c> page 68): &lt;= 228 leaves the LV free map, &gt;= 264 stays, and 229..263 is undecided and refused.
+    /// <c>3ecc609562.a1</c> <c>after-mvf-qd</c> page 68 and <c>evidence/r-q113-ready-gate/msys-objects-lvprop-shared-spill-accdb</c>
+    /// <c>r-q113-msys-objects-lvprop-spill-v2.a1.json</c> <c>PT17</c> step 3 page 44 free 235 B):
+    /// &lt;= 235 leaves the LV free map, &gt;= 264 stays/rejoins, and 236..263 is undecided and refused.
     /// </summary>
-    private const int LvalFreeMapLeavesAtOrBelow = 228;
+    private const int LvalFreeMapLeavesAtOrBelow = 235;
     private const int LvalFreeMapStaysAtOrAbove = 264;
+
+    /// <summary>
+    /// Two-page <c>MSysObjects.LvProp</c> LV free-map placement bounds (R-FMT-2 / R-CAT-1):
+    /// payloads &lt;= 252 B pick the lowest free-map page with room (<c>evidence/r-q22-lv-open/lv-two-free-lower-looser-100</c>,
+    /// <c>evidence/r-q22-lv-open/lv-two-free-lower-looser-250</c>, <c>evidence/r-q113-ready-gate/msys-objects-lvprop-shared-spill-accdb</c>
+    /// <c>r-q113-msys-objects-lvprop-spill-v2.a1.json</c> <c>CTD6</c> steps 2..7 up to 252 B, <c>PT17..PT20</c>);
+    /// payloads &gt;= 261 B pick the highest free-map page with room (<c>CTD6</c> steps 8..11 261..465 B, <c>CTD4</c>
+    /// steps 9..11 369..499 B, <c>evidence/r-q22-lv-open/lv-two-free-lower-looser-400</c>, <c>lv-two-free-lower-looser-1400</c>,
+    /// <c>lv-two-free-lower-looser</c>). Payloads in 253..260 B stay undecided and refused by name.
+    /// </summary>
+    private const int LvalMultiFreeLowestAtOrBelow = 252;
+    private const int LvalMultiFreeHighestAtOrAbove = 261;
 
     /// <summary>Exclusive upper page bound for inline usage maps anchored at page 0 (64 bitmap bytes * 8 bits = 512 pages).</summary>
     private const uint InlineMapPageLimit = 512;
@@ -811,8 +825,9 @@ public sealed partial class SchemaWriter
         out IReadOnlyList<PreparedForeignKey> preparedFks,
         bool exclusiveSession = false,
         IReadOnlyList<uint>? sessionReserved = null,
-        bool allowExclusiveMultiFieldRollbackPrefix = false) =>
-        CheckCore(request, out preparedFks, out _, exclusiveSession, sessionReserved, allowExclusiveMultiFieldRollbackPrefix);
+        bool allowExclusiveMultiFieldRollbackPrefix = false,
+        bool inTransaction = false) =>
+        CheckCore(request, out preparedFks, out _, exclusiveSession, sessionReserved, allowExclusiveMultiFieldRollbackPrefix, inTransaction);
 
     private SchemaRefusal? CheckCore(
         CreateTableRequest request,
@@ -820,7 +835,8 @@ public sealed partial class SchemaWriter
         out DaoDraftErrorInfo draftError,
         bool exclusiveSession = false,
         IReadOnlyList<uint>? sessionReserved = null,
-        bool allowExclusiveMultiFieldRollbackPrefix = false)
+        bool allowExclusiveMultiFieldRollbackPrefix = false,
+        bool inTransaction = false)
     {
         preparedFks = [];
         draftError = default;
@@ -2268,7 +2284,7 @@ public sealed partial class SchemaWriter
                 return exprRefusal;
             }
             List<DaoPropertyStep> daoSteps = BuildDaoPropertySteps(request.Fields, tableValidationRule: request.ValidationRule, tableValidationText: request.ValidationText);
-            if (daoSteps.Count > 0 && CheckLvPropSteps(request, daoSteps, allowMultiLvalWrite: true, allowWithIndexesAndSharedLval: exclusiveSession || request.AllIndexes.Count > 0, sessionReserved: sessionReserved, allowSharedLval: true) is { } daoLvRefusal)
+            if (daoSteps.Count > 0 && CheckLvPropSteps(request, daoSteps, allowMultiLvalWrite: true, allowWithIndexesAndSharedLval: exclusiveSession || request.AllIndexes.Count > 0, sessionReserved: sessionReserved, allowSharedLval: true, allowSharedLvalSpill: !inTransaction && !isJet4Mdb && request.AllIndexes.Count == 0) is { } daoLvRefusal)
             {
                 return daoLvRefusal;
             }
@@ -2389,6 +2405,13 @@ public sealed partial class SchemaWriter
     /// </summary>
     private static byte CalculatedCreateTableTypeCode(NewField field, IReadOnlyList<NewField> allFields)
     {
+        if (field.Type == NewFieldType.Memo)
+        {
+            // evidence/r-q113-ready-gate/msys-objects-lvprop-shared-spill-accdb (r-q113-msys-objects-lvprop-spill-v2.a1.json
+            // calc-after-ctd1-open CTM1 page 51 offset 0x00A2 = 0x0A, Length = 0, LVAL maps rows 2..3):
+            // DAO TableDefs.Append of a calculated Memo (ResultType=12) writes TypeCode=0x0A (Text), matching Fields.Append.
+            return NativeTypes.Text;
+        }
         if (field.Type == NewFieldType.Decimal && field.Expression is { } rawExpr)
         {
             ReadOnlySpan<char> expr = rawExpr.AsSpan().Trim();
@@ -3279,7 +3302,8 @@ public sealed partial class SchemaWriter
         bool allowMultiLvalWrite,
         bool allowWithIndexesAndSharedLval = false,
         IReadOnlyList<uint>? sessionReserved = null,
-        bool allowSharedLval = false)
+        bool allowSharedLval = false,
+        bool allowSharedLvalSpill = false)
     {
         int pageDataCapacity = _d.PageSize - _d.DataPage.SlotBase;
         bool hasLval = false;
@@ -3323,96 +3347,264 @@ public sealed partial class SchemaWriter
         {
             return new SchemaRefusal(null, $"MSysObjects.LvProp free map cannot be read: {freeMapFailure?.Predicate}");
         }
-        bool reusingSharedLval = false;
-        int sharedOtherLiveBytes = 0;
-        if (freePages.Count > 0)
+        if (allowSharedLvalSpill)
         {
-            if (!allowWithIndexesAndSharedLval && !allowSharedLval)
+            // ACCDB DAO TableDefs.Append multi-page FreeMap placement and shared LVAL spill
+            // (evidence/r-q113-ready-gate/msys-objects-lvprop-shared-spill-accdb r-q113-msys-objects-lvprop-spill-v2.a1.json,
+            // evidence/r-q67-ready-gate/calc-recompute-and-text-date-accdb 69ae3fe147.a1.json):
+            // simulate each incremental LvProp step across all FreeMap LVAL pages, tracking FreeMap leave/rejoin
+            // (<= 235 leaves, >= 264 stays/rejoins, 236..263 refused) and 2-page selection (<= 252 lowest, >= 261 highest,
+            // 253..260 and >= 3 fitting pages refused).
+            List<SimLvalPage> simPages = [];
+            foreach (uint fp in freePages)
             {
-                return new SchemaRefusal(null, $"MSysObjects.LvProp free map already holds {freePages.Count} page(s) ({string.Join(", ", freePages)}): sharing an MSysObjects.LvProp LVAL page with another table is not recorded");
-            }
-            if (freePages.Count > 1)
-            {
-                return new SchemaRefusal(null, $"MSysObjects.LvProp free map holds {freePages.Count} pages ({string.Join(", ", freePages)}): choosing among multiple free MSysObjects.LvProp LVAL pages is not recorded");
-            }
-            byte[]? sharedBytes = PinCopy(freePages[0]);
-            if (sharedBytes is null || !DataPages.IsLvalPage(sharedBytes, _d))
-            {
-                return new SchemaRefusal(null, $"MSysObjects.LvProp shared LVAL page {freePages[0]} could not be read");
-            }
-            reusingSharedLval = true;
-            lvalSlots = (int)_d.DataPage.RowCount.Read(sharedBytes);
-            lvalFree = (int)_d.DataPage.FreeCount.Read(sharedBytes);
-            sharedOtherLiveBytes = pageDataCapacity - (lvalSlots * _d.DataPage.SlotEntryBytes) - lvalFree;
-        }
-
-        for (int k = 0; k < steps.Count; k++)
-        {
-            DaoPropertyStep step = steps[k];
-            int blobBytes = PropertyBlob.Encode(step.Names, step.Maps).Length;
-            if (blobBytes <= LongValuePlan.InlinePayloadMax)
-            {
-                if (hasLval)
+                byte[]? sharedBytes = PinCopy(fp);
+                if (sharedBytes is null || !DataPages.IsLvalPage(sharedBytes, _d))
                 {
-                    return new SchemaRefusal(null, "MSysObjects.LvProp shrinking from SingleRow to inline is not recorded");
+                    return new SchemaRefusal(null, $"MSysObjects.LvProp shared LVAL page {fp} could not be read");
                 }
-                continue;
+                int slots = (int)_d.DataPage.RowCount.Read(sharedBytes);
+                int free = (int)_d.DataPage.FreeCount.Read(sharedBytes);
+                int otherLive = pageDataCapacity - (slots * _d.DataPage.SlotEntryBytes) - free;
+                simPages.Add(new SimLvalPage(fp, isExisting: true, inFreeMap: true, slots, free, otherLive));
             }
-            int needed = blobBytes + _d.DataPage.SlotEntryBytes;
-            if (!hasLval)
+            int currentPageIdx = -1;
+            for (int k = 0; k < steps.Count; k++)
             {
-                if (reusingSharedLval)
+                DaoPropertyStep step = steps[k];
+                int blobBytes = PropertyBlob.Encode(step.Names, step.Maps).Length;
+                if (blobBytes <= LongValuePlan.InlinePayloadMax)
                 {
-                    if (lvalFree < needed || lvalSlots >= _d.DataPage.WriterSlotLimit)
+                    if (currentPageIdx >= 0)
                     {
-                        return new SchemaRefusal(null, $"MSysObjects.LvProp shared LVAL page {freePages[0]} lacks room for {routeLabel} step {k + 1} ({step.FieldName}, {blobBytes} bytes)");
+                        return new SchemaRefusal(null, "MSysObjects.LvProp shrinking from SingleRow to inline is not recorded");
                     }
-                    hasLval = true;
-                    lvalSlots++;
-                    lvalFree -= needed;
+                    continue;
+                }
+                int needed = blobBytes + _d.DataPage.SlotEntryBytes;
+                List<int> inFreeIndices = [];
+                List<int> withRoom = [];
+                for (int i = 0; i < simPages.Count; i++)
+                {
+                    SimLvalPage sp = simPages[i];
+                    if (sp.Retired || !sp.InFreeMap)
+                    {
+                        continue;
+                    }
+                    inFreeIndices.Add(i);
+                    if (sp.Free >= needed && sp.Slots < _d.DataPage.WriterSlotLimit)
+                    {
+                        withRoom.Add(i);
+                    }
+                }
+                inFreeIndices.Sort((a, b) => simPages[a].Page.CompareTo(simPages[b].Page));
+                withRoom.Sort((a, b) => simPages[a].Page.CompareTo(simPages[b].Page));
+
+                int targetIdx = -1;
+                if (withRoom.Count >= 3)
+                {
+                    return new SchemaRefusal(null, $"MSysObjects.LvProp free map has {withRoom.Count} pages with room for {routeLabel} step {k + 1} ({step.FieldName}): choosing among 3 or more free MSysObjects.LvProp LVAL pages is not recorded");
+                }
+                if (withRoom.Count == 2)
+                {
+                    if (blobBytes <= LvalMultiFreeLowestAtOrBelow)
+                    {
+                        targetIdx = withRoom[0];
+                    }
+                    else if (blobBytes >= LvalMultiFreeHighestAtOrAbove)
+                    {
+                        targetIdx = withRoom[1];
+                    }
+                    else
+                    {
+                        return new SchemaRefusal(null, $"MSysObjects.LvProp blob ({blobBytes} bytes) for {routeLabel} step {k + 1} ({step.FieldName}) with 2 free-map pages having room falls in the undecided {LvalMultiFreeLowestAtOrBelow + 1}..{LvalMultiFreeHighestAtOrAbove - 1}-byte band");
+                    }
+                }
+                else if (withRoom.Count == 1)
+                {
+                    int only = withRoom[0];
+                    if (inFreeIndices.Count > 1)
+                    {
+                        bool expectedLowest = blobBytes <= LvalMultiFreeLowestAtOrBelow && only == inFreeIndices[0];
+                        bool expectedHighest = blobBytes >= LvalMultiFreeHighestAtOrAbove && only == inFreeIndices[^1];
+                        if (!expectedLowest && !expectedHighest)
+                        {
+                            return new SchemaRefusal(null, $"MSysObjects.LvProp LVAL page {simPages[inFreeIndices[0]].Page} lacks room and page {simPages[only].Page} follows for {routeLabel} step {k + 1} ({step.FieldName}, {blobBytes} bytes): walking past a non-fitting MSysObjects.LvProp LVAL page is not recorded");
+                        }
+                    }
+                    targetIdx = only;
+                }
+
+                if (targetIdx < 0)
+                {
+                    int freshFree = pageDataCapacity - needed;
+                    if (freshFree < LvalFreeMapStaysAtOrAbove)
+                    {
+                        return new SchemaRefusal(null, $"MSysObjects.LvProp new LVAL page after step {k + 1} ({step.FieldName}) would keep {freshFree} free bytes (< {LvalFreeMapStaysAtOrAbove}): leaving or uncertain MSysObjects.LvProp free map is not recorded");
+                    }
+                    lvalPagesNeeded++;
+                    // Synthetic page numbers sort strictly above all existing pages and in ascending allocation order.
+                    uint syntheticPage = (uint)InlineMapPageLimit + (uint)lvalPagesNeeded;
+                    SimLvalPage added = new(syntheticPage, isExisting: false, inFreeMap: true, slots: 1, free: freshFree, otherLiveBytes: 0)
+                    {
+                        CurrentRowBytes = blobBytes,
+                    };
+                    simPages.Add(added);
+                    targetIdx = simPages.Count - 1;
+                }
+                else if (targetIdx == currentPageIdx)
+                {
+                    SimLvalPage cur = simPages[targetIdx];
+                    cur.Slots++;
+                    cur.Free = pageDataCapacity - (cur.Slots * _d.DataPage.SlotEntryBytes) - cur.OtherLiveBytes - blobBytes;
+                    cur.CurrentRowBytes = blobBytes;
+                    if (cur.Free <= LvalFreeMapLeavesAtOrBelow)
+                    {
+                        cur.InFreeMap = false;
+                    }
+                    else if (cur.Free < LvalFreeMapStaysAtOrAbove)
+                    {
+                        return new SchemaRefusal(null, $"MSysObjects.LvProp LVAL page after step {k + 1} ({step.FieldName}) would keep {cur.Free} free bytes (between {LvalFreeMapLeavesAtOrBelow + 1} and {LvalFreeMapStaysAtOrAbove - 1}): whether it leaves the long-value free map is not recorded (R-FMT-2 LV form selection Open)");
+                    }
                 }
                 else
                 {
+                    SimLvalPage dst = simPages[targetIdx];
+                    dst.Slots++;
+                    dst.Free -= needed;
+                    dst.CurrentRowBytes = blobBytes;
+                    if (dst.Free <= LvalFreeMapLeavesAtOrBelow)
+                    {
+                        dst.InFreeMap = false;
+                    }
+                    else if (dst.Free < LvalFreeMapStaysAtOrAbove)
+                    {
+                        return new SchemaRefusal(null, $"MSysObjects.LvProp LVAL page after step {k + 1} ({step.FieldName}) would keep {dst.Free} free bytes (between {LvalFreeMapLeavesAtOrBelow + 1} and {LvalFreeMapStaysAtOrAbove - 1}): whether it leaves the long-value free map is not recorded (R-FMT-2 LV form selection Open)");
+                    }
+                }
+
+                if (currentPageIdx >= 0 && targetIdx != currentPageIdx)
+                {
+                    SimLvalPage old = simPages[currentPageIdx];
+                    if (!old.IsExisting && old.OtherLiveBytes == 0)
+                    {
+                        old.Retired = true;
+                        old.InFreeMap = false;
+                        old.CurrentRowBytes = 0;
+                    }
+                    else
+                    {
+                        old.Free += old.CurrentRowBytes;
+                        old.CurrentRowBytes = 0;
+                        if (!old.InFreeMap)
+                        {
+                            if (old.Free >= LvalFreeMapStaysAtOrAbove)
+                            {
+                                old.InFreeMap = true;
+                            }
+                            else if (old.Free > LvalFreeMapLeavesAtOrBelow)
+                            {
+                                return new SchemaRefusal(null, $"MSysObjects.LvProp LVAL page {old.Page} after step {k + 1} ({step.FieldName}) deletion would keep {old.Free} free bytes (between {LvalFreeMapLeavesAtOrBelow + 1} and {LvalFreeMapStaysAtOrAbove - 1}): whether it rejoins the long-value free map is not recorded (R-FMT-2 LV form selection Open)");
+                            }
+                        }
+                    }
+                }
+                currentPageIdx = targetIdx;
+            }
+        }
+        else
+        {
+            bool reusingSharedLval = false;
+            int sharedOtherLiveBytes = 0;
+            if (freePages.Count > 0)
+            {
+                if (!allowWithIndexesAndSharedLval && !allowSharedLval)
+                {
+                    return new SchemaRefusal(null, $"MSysObjects.LvProp free map already holds {freePages.Count} page(s) ({string.Join(", ", freePages)}): sharing an MSysObjects.LvProp LVAL page with another table is not recorded");
+                }
+                if (freePages.Count > 1)
+                {
+                    return new SchemaRefusal(null, $"MSysObjects.LvProp free map holds {freePages.Count} pages ({string.Join(", ", freePages)}): choosing among multiple free MSysObjects.LvProp LVAL pages is not recorded");
+                }
+                byte[]? sharedBytes = PinCopy(freePages[0]);
+                if (sharedBytes is null || !DataPages.IsLvalPage(sharedBytes, _d))
+                {
+                    return new SchemaRefusal(null, $"MSysObjects.LvProp shared LVAL page {freePages[0]} could not be read");
+                }
+                reusingSharedLval = true;
+                lvalSlots = (int)_d.DataPage.RowCount.Read(sharedBytes);
+                lvalFree = (int)_d.DataPage.FreeCount.Read(sharedBytes);
+                sharedOtherLiveBytes = pageDataCapacity - (lvalSlots * _d.DataPage.SlotEntryBytes) - lvalFree;
+            }
+
+            for (int k = 0; k < steps.Count; k++)
+            {
+                DaoPropertyStep step = steps[k];
+                int blobBytes = PropertyBlob.Encode(step.Names, step.Maps).Length;
+                if (blobBytes <= LongValuePlan.InlinePayloadMax)
+                {
+                    if (hasLval)
+                    {
+                        return new SchemaRefusal(null, "MSysObjects.LvProp shrinking from SingleRow to inline is not recorded");
+                    }
+                    continue;
+                }
+                int needed = blobBytes + _d.DataPage.SlotEntryBytes;
+                if (!hasLval)
+                {
+                    if (reusingSharedLval)
+                    {
+                        if (lvalFree < needed || lvalSlots >= _d.DataPage.WriterSlotLimit)
+                        {
+                            return new SchemaRefusal(null, $"MSysObjects.LvProp shared LVAL page {freePages[0]} lacks room for {routeLabel} step {k + 1} ({step.FieldName}, {blobBytes} bytes)");
+                        }
+                        hasLval = true;
+                        lvalSlots++;
+                        lvalFree -= needed;
+                    }
+                    else
+                    {
+                        lvalPagesNeeded++;
+                        hasLval = true;
+                        lvalSlots = 1;
+                        lvalFree = pageDataCapacity - needed;
+                    }
+                }
+                else if (lvalFree < needed || lvalSlots >= _d.DataPage.WriterSlotLimit)
+                {
+                    if (reusingSharedLval)
+                    {
+                        return new SchemaRefusal(null, $"MSysObjects.LvProp shared LVAL page {freePages[0]} lacks room for {routeLabel} step {k + 1} ({step.FieldName}): spilling from a shared MSysObjects LVAL page is not recorded");
+                    }
                     lvalPagesNeeded++;
-                    hasLval = true;
+                    if (!allowMultiLvalWrite && lvalPagesNeeded > 1)
+                    {
+                        return new SchemaRefusal(null, $"{routeLabel} would require more than one MSysObjects.LvProp LVAL page (retiring a newly allocated LVAL page inside one SQL/ADO commit is not recorded)");
+                    }
+                    if (allowWithIndexesAndSharedLval && lvalPagesNeeded > 1)
+                    {
+                        return new SchemaRefusal(null, $"{routeLabel} would require more than one MSysObjects.LvProp LVAL page inside one CREATE TABLE commit (not recorded)");
+                    }
                     lvalSlots = 1;
                     lvalFree = pageDataCapacity - needed;
                 }
-            }
-            else if (lvalFree < needed || lvalSlots >= _d.DataPage.WriterSlotLimit)
-            {
-                if (reusingSharedLval)
+                else
                 {
-                    return new SchemaRefusal(null, $"MSysObjects.LvProp shared LVAL page {freePages[0]} lacks room for {routeLabel} step {k + 1} ({step.FieldName}): spilling from a shared MSysObjects LVAL page is not recorded");
+                    lvalSlots++;
+                    if (!allowMultiLvalWrite && lvalSlots > 1)
+                    {
+                        return new SchemaRefusal(null, $"{routeLabel} after step {k + 1} ({step.FieldName}) would write a second MSysObjects.LvProp LVAL slot inside one commit (in-page LVAL compaction inside one SQL/ADO commit is not recorded)");
+                    }
+                    lvalFree = pageDataCapacity - (lvalSlots * _d.DataPage.SlotEntryBytes) - sharedOtherLiveBytes - blobBytes;
                 }
-                lvalPagesNeeded++;
-                if (!allowMultiLvalWrite && lvalPagesNeeded > 1)
+                if (lvalFree <= LvalFreeMapLeavesAtOrBelow)
                 {
-                    return new SchemaRefusal(null, $"{routeLabel} would require more than one MSysObjects.LvProp LVAL page (retiring a newly allocated LVAL page inside one SQL/ADO commit is not recorded)");
+                    return new SchemaRefusal(null, $"MSysObjects.LvProp LVAL page after step {k + 1} ({step.FieldName}) would keep {lvalFree} free bytes (<= {LvalFreeMapLeavesAtOrBelow}): leaving MSysObjects.LvProp's free map is not recorded");
                 }
-                if (allowWithIndexesAndSharedLval && lvalPagesNeeded > 1)
+                if (lvalFree < LvalFreeMapStaysAtOrAbove)
                 {
-                    return new SchemaRefusal(null, $"{routeLabel} would require more than one MSysObjects.LvProp LVAL page inside one CREATE TABLE commit (not recorded)");
+                    return new SchemaRefusal(null, $"MSysObjects.LvProp LVAL page after step {k + 1} ({step.FieldName}) would keep {lvalFree} free bytes (between {LvalFreeMapLeavesAtOrBelow + 1} and {LvalFreeMapStaysAtOrAbove - 1}): whether it leaves the long-value free map is not recorded (R-FMT-2 LV form selection Open)");
                 }
-                lvalSlots = 1;
-                lvalFree = pageDataCapacity - needed;
-            }
-            else
-            {
-                lvalSlots++;
-                if (!allowMultiLvalWrite && lvalSlots > 1)
-                {
-                    return new SchemaRefusal(null, $"{routeLabel} after step {k + 1} ({step.FieldName}) would write a second MSysObjects.LvProp LVAL slot inside one commit (in-page LVAL compaction inside one SQL/ADO commit is not recorded)");
-                }
-                lvalFree = pageDataCapacity - (lvalSlots * _d.DataPage.SlotEntryBytes) - sharedOtherLiveBytes - blobBytes;
-            }
-            if (lvalFree <= LvalFreeMapLeavesAtOrBelow)
-            {
-                return new SchemaRefusal(null, $"MSysObjects.LvProp LVAL page after step {k + 1} ({step.FieldName}) would keep {lvalFree} free bytes (<= {LvalFreeMapLeavesAtOrBelow}): leaving MSysObjects.LvProp's free map is not recorded");
-            }
-            if (lvalFree < LvalFreeMapStaysAtOrAbove)
-            {
-                return new SchemaRefusal(null, $"MSysObjects.LvProp LVAL page after step {k + 1} ({step.FieldName}) would keep {lvalFree} free bytes (between {LvalFreeMapLeavesAtOrBelow + 1} and {LvalFreeMapStaysAtOrAbove - 1}): whether it leaves the long-value free map is not recorded (R-FMT-2 LV form selection Open)");
             }
         }
 
@@ -3519,7 +3711,7 @@ public sealed partial class SchemaWriter
     {
         bool exclusiveSession = workspace.IsExclusiveSession(_cache);
         IReadOnlyList<uint> sessionReserved = workspace.SessionReservedPages(_cache);
-        if (CheckCore(request, out IReadOnlyList<PreparedForeignKey> preparedFks, out DaoDraftErrorInfo draftError, exclusiveSession, sessionReserved, allowExclusiveMultiFieldRollbackPrefix) is { } refused)
+        if (CheckCore(request, out IReadOnlyList<PreparedForeignKey> preparedFks, out DaoDraftErrorInfo draftError, exclusiveSession, sessionReserved, allowExclusiveMultiFieldRollbackPrefix, inTransaction: workspace.Depth > 0) is { } refused)
         {
             if (draftError.Stage != DaoDraftFailStage.None && request.Route == SchemaRoute.Dao)
             {
@@ -4131,10 +4323,11 @@ public sealed partial class SchemaWriter
             && request.Route == SchemaRoute.Ado
             && !request.IsMakeTable
             && workspace.HasPendingTxnDdlReservedGap(_cache);
+        bool allowDaoSharedLvalSpill = workspace.Depth == 0 && !isJet4MdbCreate && request.Route == SchemaRoute.Dao && request.AllIndexes.Count == 0;
         AcceptOutcome accepted = workspace.AcceptSchemaChange(
             _cache,
             ObjectSemantics,
-            p => CompileCreateTable(p, compileRequest, preparedFks, dateCreateBits, dateUpdateBits, initialLvProp: null, firstDaoStep: request.Route == SchemaRoute.Dao && daoSteps.Count > 0 ? daoSteps[0] : null, out tdefPage, out _, out objectRow, out _, out extent, absorbedDeferred, sessionReserved, useSessionExtentReservation, deferCatalogCounts: deferCatalogCounts, allowNonContiguousReserved: allowSql3010NonContiguousReserved || allowAdoTxnDdlNonContiguousReserved || (!isAdox && workspace.AllowNonContiguousReserved(_cache) && (allowSharedRollbackExtent || (!request.IsMakeTable && !exclusiveSession && (workspace.Depth == 0 ? request.Route is SchemaRoute.Sql or SchemaRoute.Ado : (request.Route is SchemaRoute.Sql or SchemaRoute.Dao || (!isJet4MdbCreate && request.Route == SchemaRoute.Ado)))))), allowSharedLvalPage: request.Route == SchemaRoute.Dao || exclusiveSession || isAdox || allowSqlSinglePkSharedLval || allowAdoPkUniqueNotNullSharedLval || allowFkNotNullSharedLval, deferAcesCounts: deferAcesCounts, reusableExtentSession: !isAdox && workspace.Depth == 0 && !exclusiveSession && workspace.HasReusableExtentSession(_cache), allowPastExtentGap: !exclusiveSession, basePageCount: effectivePageCount),
+            p => CompileCreateTable(p, compileRequest, preparedFks, dateCreateBits, dateUpdateBits, initialLvProp: null, firstDaoStep: request.Route == SchemaRoute.Dao && daoSteps.Count > 0 ? daoSteps[0] : null, out tdefPage, out _, out objectRow, out _, out extent, absorbedDeferred, sessionReserved, useSessionExtentReservation, deferCatalogCounts: deferCatalogCounts, allowNonContiguousReserved: allowSql3010NonContiguousReserved || allowAdoTxnDdlNonContiguousReserved || (!isAdox && workspace.AllowNonContiguousReserved(_cache) && (allowSharedRollbackExtent || (!request.IsMakeTable && !exclusiveSession && (workspace.Depth == 0 ? request.Route is SchemaRoute.Sql or SchemaRoute.Ado : (request.Route is SchemaRoute.Sql or SchemaRoute.Dao || (!isJet4MdbCreate && request.Route == SchemaRoute.Ado)))))), allowSharedLvalPage: request.Route == SchemaRoute.Dao || exclusiveSession || isAdox || allowSqlSinglePkSharedLval || allowAdoPkUniqueNotNullSharedLval || allowFkNotNullSharedLval, deferAcesCounts: deferAcesCounts, reusableExtentSession: !isAdox && workspace.Depth == 0 && !exclusiveSession && workspace.HasReusableExtentSession(_cache), allowPastExtentGap: !exclusiveSession, basePageCount: effectivePageCount, allowSharedLvalSpill: allowDaoSharedLvalSpill),
             allowPendingDeferredKind: absorbedDeferred?.Kind,
             baseExtentPages: effectivePageCount);
         if (!accepted.Accepted)
@@ -4183,7 +4376,7 @@ public sealed partial class SchemaWriter
             AcceptOutcome step = workspace.AcceptSchemaChange(
                 _cache,
                 ObjectSemantics,
-                p => CompileDaoPropertyStep(p, objectRow, propStep, dateUpdateBits, published, sessionReserved: stepReserved, useSessionExtentReservation: false, allowSharedLvalPage: request.Route == SchemaRoute.Dao || exclusiveSession || daoWithDraftIndexes || isAdox, out extent));
+                p => CompileDaoPropertyStep(p, objectRow, propStep, dateUpdateBits, published, sessionReserved: stepReserved, useSessionExtentReservation: false, allowSharedLvalPage: request.Route == SchemaRoute.Dao || exclusiveSession || daoWithDraftIndexes || isAdox, out extent, allowSharedLvalSpill: allowDaoSharedLvalSpill));
             bool stepOk = workspace.Depth > 0 ? step.Accepted : Published(step);
             if (!stepOk)
             {
@@ -12699,10 +12892,14 @@ public sealed partial class SchemaWriter
         };
         bool unrecordedLvSection = dropLvMaps.Any(m =>
             m.Kind != PropertySectionKind.ColumnValues
-            && !(hasComplexColumns
-                && m.Kind == PropertySectionKind.ObjectValues
+            && !(m.Kind == PropertySectionKind.ObjectValues
                 && m.MapName.Length == 0
-                && m.Properties.All(p => string.Equals(p.Name, "AppendOnly", StringComparison.Ordinal))));
+                && m.Properties.All(p =>
+                    (hasComplexColumns && string.Equals(p.Name, "AppendOnly", StringComparison.Ordinal))
+                    || (!isJet4Mdb
+                        && workspace.Depth == 0
+                        && request.Route == SchemaRoute.Sql
+                        && string.Equals(p.Name, "Description", StringComparison.Ordinal)))));
         if (externalLvalBlocked || unrecordedLvSection)
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"DROP TABLE of '{entry.Name}' with external MSysObjects.LvProp LVAL pages or non-ColumnValues LvProp sections (e.g. CheckConstraints) is not recorded"), default, _pageCount);
@@ -15830,7 +16027,8 @@ public sealed partial class SchemaWriter
         bool reusableExtentSession = false,
         bool allowPastExtentGap = false,
         bool unfinalizedLastColumnId = false,
-        ulong? basePageCount = null)
+        ulong? basePageCount = null,
+        bool allowSharedLvalSpill = false)
     {
         tdefPage = 0;
         mapPage = 0;
@@ -16042,7 +16240,7 @@ public sealed partial class SchemaWriter
         List<uint> releasedAtClose = [];
         if (request.Route == SchemaRoute.Dao && initialLvProp is null && firstDaoStep is { } daoStep)
         {
-            if (!ApplyObjectProperties(work, p.Overlay, allocator, objectRow, daoStep.Maps, dateUpdateBits, releasedAtClose, explicitNames: daoStep.Names, allowSharedLvalPage: allowSharedLvalPage))
+            if (!ApplyObjectProperties(work, p.Overlay, allocator, objectRow, daoStep.Maps, dateUpdateBits, releasedAtClose, explicitNames: daoStep.Names, allowSharedLvalPage: allowSharedLvalPage, allowSharedLvalSpill: allowSharedLvalSpill))
             {
                 return work.NotWritten();
             }
@@ -16594,7 +16792,8 @@ public sealed partial class SchemaWriter
         IReadOnlyList<uint> sessionReserved,
         bool useSessionExtentReservation,
         bool allowSharedLvalPage,
-        out ulong extent)
+        out ulong extent,
+        bool allowSharedLvalSpill = false)
     {
         extent = currentExtent;
         var work = new Work(p);
@@ -16612,7 +16811,8 @@ public sealed partial class SchemaWriter
             explicitNames: propStep.Names,
             useSessionExtentReservation: useSessionExtentReservation,
             reservedExtentPages: reservedExtentPages,
-            allowSharedLvalPage: allowSharedLvalPage))
+            allowSharedLvalPage: allowSharedLvalPage,
+            allowSharedLvalSpill: allowSharedLvalSpill))
         {
             return work.NotWritten();
         }
@@ -16793,7 +16993,8 @@ public sealed partial class SchemaWriter
         List<uint>? retiredChainPages = null,
         bool isExclusiveSession = false,
         bool allowFreeInsideExtent = false,
-        int? updatedFlags = null)
+        int? updatedFlags = null,
+        bool allowSharedLvalSpill = false)
     {
         TableDefinition objects = _catalog.ObjectTable;
         var source = new PageSource(_cache, overlay);
@@ -16945,76 +17146,40 @@ public sealed partial class SchemaWriter
             {
                 uint oldPage = single.First.Page;
                 byte oldSlot = single.First.Row;
-                uint? movedSharedPage = null;
-                byte movedSharedSlot = 0;
-                if (allowSharedLvalPage
-                    && !TryFindSharedFreeLvalPage(work, source, overlay, lvMaps, blob, needed, oldPage, out movedSharedPage, out movedSharedSlot))
+                if (allowSharedLvalSpill)
                 {
-                    return false;
-                }
-                using PagePin? oldPin = source.Pin(oldPage).Pin;
-                if (oldPin is null)
-                {
-                    work.Fail($"MSysObjects.LvProp LVAL page {oldPage} could not be pinned");
-                    return false;
-                }
-                if (movedSharedPage is { } lowerSharedPage)
-                {
-                    byte[] oldCopy = oldPin.Bytes.ToArray();
-                    if (!DataPages.TryDeleteSlot(oldCopy, oldSlot, _d, out string? delFailure, lval: true))
-                    {
-                        work.Fail($"MSysObjects.LvProp LVAL page {oldPage} slot {oldSlot}: {delFailure}");
-                        return false;
-                    }
-                    if (DataPages.IsEmpty(oldCopy, _d, lval: true))
-                    {
-                        if (!allocator.CanFree(overlay, oldPage, out string? freeFailure))
-                        {
-                            work.Fail(freeFailure!);
-                            return false;
-                        }
-                        if (!work.Apply(new PageEdit(oldPage, new LvalDeleteAndReleaseDelta(oldSlot, _d), PageRole.Data))
-                            || !ApplyMapBit(work, overlay, lvMaps.OwnedMap, oldPage, member: false, out _)
-                            || !ApplyMapBit(work, overlay, lvMaps.FreeMap, oldPage, member: false, out _))
-                        {
-                            return false;
-                        }
-                        releasedAtClose.Add(oldPage);
-                    }
-                    else if (!work.Apply(new PageEdit(oldPage, new LvalDeleteDelta(oldSlot, _d), PageRole.Data)))
+                    if (!TrySelectSharedSpillTargetPage(work, source, overlay, lvMaps, blob.Length, needed, out uint? targetPage, out bool wasOldInFreeMap, oldPage))
                     {
                         return false;
                     }
-                    newLvPropField = LongValuePlan.EncodeReference(LongValueForm.SingleRow, (uint)blob.Length, new RowLocator(lowerSharedPage, movedSharedSlot), 0);
-                }
-                else
-                {
-                    int freeBytes = (int)_d.DataPage.FreeCount.Read(oldPin.Bytes);
-                    int rowCount = (int)_d.DataPage.RowCount.Read(oldPin.Bytes);
-                    if (freeBytes >= needed && rowCount < _d.DataPage.WriterSlotLimit)
+                    if (targetPage == oldPage)
                     {
-                        if (allowShrinkToInline || allowSharedLvalPage)
+                        using PagePin? oldPin = source.Pin(oldPage).Pin;
+                        if (oldPin is null)
                         {
-                            byte[] dryCopy = oldPin.Bytes.ToArray();
-                            if (!DataPages.TryAppendRow(dryCopy, blob, _d, out _, out string? dryFail, lval: true)
-                                || !DataPages.TryDeleteSlot(dryCopy, oldSlot, _d, out dryFail, lval: true))
-                            {
-                                work.Fail($"MSysObjects.LvProp LVAL page {oldPage} dry-run update: {dryFail}");
-                                return false;
-                            }
-                            int compactedFree = (int)_d.DataPage.FreeCount.Read(dryCopy);
-                            if (compactedFree < LvalFreeMapStaysAtOrAbove)
-                            {
-                                work.Fail($"MSysObjects.LvProp LVAL page {oldPage} would keep {compactedFree} free bytes (< {LvalFreeMapStaysAtOrAbove}): leaving or uncertain MSysObjects.LvProp free map is not recorded");
-                                return false;
-                            }
+                            work.Fail($"MSysObjects.LvProp LVAL page {oldPage} could not be pinned");
+                            return false;
                         }
-                        // Fits beside oldSlot on oldPage: append at slot rowCount, then delete oldSlot (compacts live slot
-                        // to the top of the page, leaving an unzeroed copy below it: dao-fields-5..20, dao-long30-24..25,
-                        // r-q37-valrule-put).
-                        byte newSlot = (byte)rowCount;
+                        byte[] dryCopy = oldPin.Bytes.ToArray();
+                        if (!DataPages.TryAppendRow(dryCopy, blob, _d, out byte newSlot, out string? dryFail, lval: true)
+                            || !DataPages.TryDeleteSlot(dryCopy, oldSlot, _d, out dryFail, lval: true))
+                        {
+                            work.Fail($"MSysObjects.LvProp LVAL page {oldPage} dry-run update: {dryFail}");
+                            return false;
+                        }
+                        int compactedFree = (int)_d.DataPage.FreeCount.Read(dryCopy);
+                        if (compactedFree > LvalFreeMapLeavesAtOrBelow && compactedFree < LvalFreeMapStaysAtOrAbove)
+                        {
+                            work.Fail($"MSysObjects.LvProp LVAL page {oldPage} would keep {compactedFree} free bytes (between {LvalFreeMapLeavesAtOrBelow + 1} and {LvalFreeMapStaysAtOrAbove - 1}): leaving or uncertain MSysObjects.LvProp free map is not recorded");
+                            return false;
+                        }
                         if (!work.Apply(new PageEdit(oldPage, new LvalAppendDelta(blob, newSlot, _d), PageRole.Data))
                             || !work.Apply(new PageEdit(oldPage, new LvalDeleteDelta(oldSlot, _d), PageRole.Data)))
+                        {
+                            return false;
+                        }
+                        if (compactedFree <= LvalFreeMapLeavesAtOrBelow && wasOldInFreeMap
+                            && !ApplyMapBit(work, overlay, lvMaps.FreeMap, oldPage, member: false, out _))
                         {
                             return false;
                         }
@@ -17022,48 +17187,239 @@ public sealed partial class SchemaWriter
                     }
                     else
                     {
-                        // Spill to a new LVAL page (evidence/r-q28-schema-write-open/dao-long30-26, dao-long30-27;
-                        // evidence/r-q37-valrule-put/long-rule-spill-lval-*):
-                        // verify deleting oldSlot empties oldPage (a shared page with other live rows is not recorded).
+                        uint writtenPage;
+                        byte writtenSlot;
+                        if (targetPage is { } dstPage)
+                        {
+                            using PagePin? dstPin = source.Pin(dstPage).Pin;
+                            if (dstPin is null)
+                            {
+                                work.Fail($"MSysObjects.LvProp LVAL page {dstPage} could not be pinned");
+                                return false;
+                            }
+                            byte[] dstCopy = dstPin.Bytes.ToArray();
+                            if (!DataPages.TryAppendRow(dstCopy, blob, _d, out byte dstSlot, out string? dstFail, lval: true))
+                            {
+                                work.Fail($"MSysObjects.LvProp LVAL page {dstPage}: {dstFail}");
+                                return false;
+                            }
+                            int dstRemainingFree = (int)_d.DataPage.FreeCount.Read(dstCopy);
+                            if (dstRemainingFree > LvalFreeMapLeavesAtOrBelow && dstRemainingFree < LvalFreeMapStaysAtOrAbove)
+                            {
+                                work.Fail($"MSysObjects.LvProp LVAL page {dstPage} would keep {dstRemainingFree} free bytes (between {LvalFreeMapLeavesAtOrBelow + 1} and {LvalFreeMapStaysAtOrAbove - 1}): leaving or uncertain MSysObjects.LvProp free map is not recorded");
+                                return false;
+                            }
+                            if (!work.Apply(new PageEdit(dstPage, new LvalAppendDelta(blob, dstSlot, _d), PageRole.Data)))
+                            {
+                                return false;
+                            }
+                            if (dstRemainingFree <= LvalFreeMapLeavesAtOrBelow
+                                && !ApplyMapBit(work, overlay, lvMaps.FreeMap, dstPage, member: false, out _))
+                            {
+                                return false;
+                            }
+                            writtenPage = dstPage;
+                            writtenSlot = dstSlot;
+                        }
+                        else
+                        {
+                            if (!AllocateLvalPages(work, overlay, allocator, 1, useSessionExtentReservation, releasedAtClose, reservedExtentPages, out uint[] allocated))
+                            {
+                                return false;
+                            }
+                            uint newPage = allocated[0];
+                            byte[] newLvalBytes = new byte[_d.PageSize];
+                            DataPages.InitializeLval(newLvalBytes, stamp: 0, _d);
+                            if (!DataPages.TryAppendRow(newLvalBytes, blob, _d, out byte newSlot, out string? appendFailure, lval: true))
+                            {
+                                work.Fail($"new MSysObjects.LvProp LVAL page {newPage}: {appendFailure}");
+                                return false;
+                            }
+                            if (!work.Apply(new PageEdit(newPage, new WholePage(newLvalBytes), PageRole.Data))
+                                || !ApplyMapBit(work, overlay, lvMaps.OwnedMap, newPage, member: true, out _)
+                                || !ApplyMapBit(work, overlay, lvMaps.FreeMap, newPage, member: true, out _))
+                            {
+                                return false;
+                            }
+                            writtenPage = newPage;
+                            writtenSlot = newSlot;
+                        }
+
+                        using PagePin? oldPin = source.Pin(oldPage).Pin;
+                        if (oldPin is null)
+                        {
+                            work.Fail($"MSysObjects.LvProp LVAL page {oldPage} could not be pinned");
+                            return false;
+                        }
                         byte[] oldCopy = oldPin.Bytes.ToArray();
                         if (!DataPages.TryDeleteSlot(oldCopy, oldSlot, _d, out string? delFailure, lval: true))
                         {
                             work.Fail($"MSysObjects.LvProp LVAL page {oldPage} slot {oldSlot}: {delFailure}");
                             return false;
                         }
-                        if (!DataPages.IsEmpty(oldCopy, _d, lval: true))
+                        if (DataPages.IsEmpty(oldCopy, _d, lval: true))
                         {
-                            work.Fail($"MSysObjects.LvProp LVAL page {oldPage} still holds other live slots after deleting slot {oldSlot}: spilling from a shared MSysObjects LVAL page is not recorded");
+                            if (!allocator.CanFree(overlay, oldPage, out string? freeFailure))
+                            {
+                                work.Fail(freeFailure!);
+                                return false;
+                            }
+                            if (!work.Apply(new PageEdit(oldPage, new LvalDeleteAndReleaseDelta(oldSlot, _d), PageRole.Data))
+                                || !ApplyMapBit(work, overlay, lvMaps.OwnedMap, oldPage, member: false, out _)
+                                || (wasOldInFreeMap && !ApplyMapBit(work, overlay, lvMaps.FreeMap, oldPage, member: false, out _)))
+                            {
+                                return false;
+                            }
+                            releasedAtClose.Add(oldPage);
+                        }
+                        else
+                        {
+                            int oldRemainingFree = (int)_d.DataPage.FreeCount.Read(oldCopy);
+                            if (!work.Apply(new PageEdit(oldPage, new LvalDeleteDelta(oldSlot, _d), PageRole.Data)))
+                            {
+                                return false;
+                            }
+                            if (!wasOldInFreeMap)
+                            {
+                                if (oldRemainingFree >= LvalFreeMapStaysAtOrAbove)
+                                {
+                                    if (!ApplyMapBit(work, overlay, lvMaps.FreeMap, oldPage, member: true, out _))
+                                    {
+                                        return false;
+                                    }
+                                }
+                                else if (oldRemainingFree > LvalFreeMapLeavesAtOrBelow)
+                                {
+                                    work.Fail($"MSysObjects.LvProp LVAL page {oldPage} after slot deletion would keep {oldRemainingFree} free bytes (between {LvalFreeMapLeavesAtOrBelow + 1} and {LvalFreeMapStaysAtOrAbove - 1}): whether it rejoins the long-value free map is not recorded");
+                                    return false;
+                                }
+                            }
+                        }
+                        newLvPropField = LongValuePlan.EncodeReference(LongValueForm.SingleRow, (uint)blob.Length, new RowLocator(writtenPage, writtenSlot), 0);
+                    }
+                }
+                else
+                {
+                    uint? movedSharedPage = null;
+                    byte movedSharedSlot = 0;
+                    if (allowSharedLvalPage
+                        && !TryFindSharedFreeLvalPage(work, source, overlay, lvMaps, blob, needed, oldPage, out movedSharedPage, out movedSharedSlot))
+                    {
+                        return false;
+                    }
+                    using PagePin? oldPin = source.Pin(oldPage).Pin;
+                    if (oldPin is null)
+                    {
+                        work.Fail($"MSysObjects.LvProp LVAL page {oldPage} could not be pinned");
+                        return false;
+                    }
+                    if (movedSharedPage is { } lowerSharedPage)
+                    {
+                        byte[] oldCopy = oldPin.Bytes.ToArray();
+                        if (!DataPages.TryDeleteSlot(oldCopy, oldSlot, _d, out string? delFailure, lval: true))
+                        {
+                            work.Fail($"MSysObjects.LvProp LVAL page {oldPage} slot {oldSlot}: {delFailure}");
                             return false;
                         }
-                        if (!allocator.CanFree(overlay, oldPage, out string? freeFailure))
+                        if (DataPages.IsEmpty(oldCopy, _d, lval: true))
                         {
-                            work.Fail(freeFailure!);
-                            return false;
+                            if (!allocator.CanFree(overlay, oldPage, out string? freeFailure))
+                            {
+                                work.Fail(freeFailure!);
+                                return false;
+                            }
+                            if (!work.Apply(new PageEdit(oldPage, new LvalDeleteAndReleaseDelta(oldSlot, _d), PageRole.Data))
+                                || !ApplyMapBit(work, overlay, lvMaps.OwnedMap, oldPage, member: false, out _)
+                                || !ApplyMapBit(work, overlay, lvMaps.FreeMap, oldPage, member: false, out _))
+                            {
+                                return false;
+                            }
+                            releasedAtClose.Add(oldPage);
                         }
-                        if (!AllocateLvalPages(work, overlay, allocator, 1, useSessionExtentReservation, releasedAtClose, reservedExtentPages, out uint[] allocated))
-                        {
-                            return false;
-                        }
-                        uint newPage = allocated[0];
-                        byte[] newLvalBytes = new byte[_d.PageSize];
-                        DataPages.InitializeLval(newLvalBytes, stamp: 0, _d);
-                        if (!DataPages.TryAppendRow(newLvalBytes, blob, _d, out byte newSlot, out string? appendFailure, lval: true))
-                        {
-                            work.Fail($"new MSysObjects.LvProp LVAL page {newPage}: {appendFailure}");
-                            return false;
-                        }
-                        if (!work.Apply(new PageEdit(newPage, new WholePage(newLvalBytes), PageRole.Data))
-                            || !work.Apply(new PageEdit(oldPage, new LvalDeleteAndReleaseDelta(oldSlot, _d), PageRole.Data))
-                            || !ApplyMapBit(work, overlay, lvMaps.OwnedMap, oldPage, member: false, out _)
-                            || !ApplyMapBit(work, overlay, lvMaps.FreeMap, oldPage, member: false, out _)
-                            || !ApplyMapBit(work, overlay, lvMaps.OwnedMap, newPage, member: true, out _)
-                            || !ApplyMapBit(work, overlay, lvMaps.FreeMap, newPage, member: true, out _))
+                        else if (!work.Apply(new PageEdit(oldPage, new LvalDeleteDelta(oldSlot, _d), PageRole.Data)))
                         {
                             return false;
                         }
-                        releasedAtClose.Add(oldPage);
-                        newLvPropField = LongValuePlan.EncodeReference(LongValueForm.SingleRow, (uint)blob.Length, new RowLocator(newPage, newSlot), 0);
+                        newLvPropField = LongValuePlan.EncodeReference(LongValueForm.SingleRow, (uint)blob.Length, new RowLocator(lowerSharedPage, movedSharedSlot), 0);
+                    }
+                    else
+                    {
+                        int freeBytes = (int)_d.DataPage.FreeCount.Read(oldPin.Bytes);
+                        int rowCount = (int)_d.DataPage.RowCount.Read(oldPin.Bytes);
+                        if (freeBytes >= needed && rowCount < _d.DataPage.WriterSlotLimit)
+                        {
+                            if (allowShrinkToInline || allowSharedLvalPage)
+                            {
+                                byte[] dryCopy = oldPin.Bytes.ToArray();
+                                if (!DataPages.TryAppendRow(dryCopy, blob, _d, out _, out string? dryFail, lval: true)
+                                    || !DataPages.TryDeleteSlot(dryCopy, oldSlot, _d, out dryFail, lval: true))
+                                {
+                                    work.Fail($"MSysObjects.LvProp LVAL page {oldPage} dry-run update: {dryFail}");
+                                    return false;
+                                }
+                                int compactedFree = (int)_d.DataPage.FreeCount.Read(dryCopy);
+                                if (compactedFree < LvalFreeMapStaysAtOrAbove)
+                                {
+                                    work.Fail($"MSysObjects.LvProp LVAL page {oldPage} would keep {compactedFree} free bytes (< {LvalFreeMapStaysAtOrAbove}): leaving or uncertain MSysObjects.LvProp free map is not recorded");
+                                    return false;
+                                }
+                            }
+                            // Fits beside oldSlot on oldPage: append at slot rowCount, then delete oldSlot (compacts live slot
+                            // to the top of the page, leaving an unzeroed copy below it: dao-fields-5..20, dao-long30-24..25,
+                            // r-q37-valrule-put).
+                            byte newSlot = (byte)rowCount;
+                            if (!work.Apply(new PageEdit(oldPage, new LvalAppendDelta(blob, newSlot, _d), PageRole.Data))
+                                || !work.Apply(new PageEdit(oldPage, new LvalDeleteDelta(oldSlot, _d), PageRole.Data)))
+                            {
+                                return false;
+                            }
+                            newLvPropField = LongValuePlan.EncodeReference(LongValueForm.SingleRow, (uint)blob.Length, new RowLocator(oldPage, newSlot), 0);
+                        }
+                        else
+                        {
+                            // Spill to a new LVAL page (evidence/r-q28-schema-write-open/dao-long30-26, dao-long30-27;
+                            // evidence/r-q37-valrule-put/long-rule-spill-lval-*):
+                            // verify deleting oldSlot empties oldPage (a shared page with other live rows is not recorded).
+                            byte[] oldCopy = oldPin.Bytes.ToArray();
+                            if (!DataPages.TryDeleteSlot(oldCopy, oldSlot, _d, out string? delFailure, lval: true))
+                            {
+                                work.Fail($"MSysObjects.LvProp LVAL page {oldPage} slot {oldSlot}: {delFailure}");
+                                return false;
+                            }
+                            if (!DataPages.IsEmpty(oldCopy, _d, lval: true))
+                            {
+                                work.Fail($"MSysObjects.LvProp LVAL page {oldPage} still holds other live slots after deleting slot {oldSlot}: spilling from a shared MSysObjects LVAL page is not recorded");
+                                return false;
+                            }
+                            if (!allocator.CanFree(overlay, oldPage, out string? freeFailure))
+                            {
+                                work.Fail(freeFailure!);
+                                return false;
+                            }
+                            if (!AllocateLvalPages(work, overlay, allocator, 1, useSessionExtentReservation, releasedAtClose, reservedExtentPages, out uint[] allocated))
+                            {
+                                return false;
+                            }
+                            uint newPage = allocated[0];
+                            byte[] newLvalBytes = new byte[_d.PageSize];
+                            DataPages.InitializeLval(newLvalBytes, stamp: 0, _d);
+                            if (!DataPages.TryAppendRow(newLvalBytes, blob, _d, out byte newSlot, out string? appendFailure, lval: true))
+                            {
+                                work.Fail($"new MSysObjects.LvProp LVAL page {newPage}: {appendFailure}");
+                                return false;
+                            }
+                            if (!work.Apply(new PageEdit(newPage, new WholePage(newLvalBytes), PageRole.Data))
+                                || !work.Apply(new PageEdit(oldPage, new LvalDeleteAndReleaseDelta(oldSlot, _d), PageRole.Data))
+                                || !ApplyMapBit(work, overlay, lvMaps.OwnedMap, oldPage, member: false, out _)
+                                || !ApplyMapBit(work, overlay, lvMaps.FreeMap, oldPage, member: false, out _)
+                                || !ApplyMapBit(work, overlay, lvMaps.OwnedMap, newPage, member: true, out _)
+                                || !ApplyMapBit(work, overlay, lvMaps.FreeMap, newPage, member: true, out _))
+                            {
+                                return false;
+                            }
+                            releasedAtClose.Add(oldPage);
+                            newLvPropField = LongValuePlan.EncodeReference(LongValueForm.SingleRow, (uint)blob.Length, new RowLocator(newPage, newSlot), 0);
+                        }
                     }
                 }
             }
@@ -17073,7 +17429,7 @@ public sealed partial class SchemaWriter
                 byte reusedSlot = 0;
                 if (allowSharedLvalPage)
                 {
-                    if (!TryFindSharedFreeLvalPage(work, source, overlay, lvMaps, blob, needed, maxPageExclusive: null, out reusedLvalPage, out reusedSlot))
+                    if (!TryFindSharedFreeLvalPage(work, source, overlay, lvMaps, blob, needed, maxPageExclusive: null, out reusedLvalPage, out reusedSlot, allowSharedLvalSpill: allowSharedLvalSpill))
                     {
                         return false;
                     }
@@ -17561,10 +17917,52 @@ public sealed partial class SchemaWriter
         int needed,
         uint? maxPageExclusive,
         out uint? reusedLvalPage,
-        out byte reusedSlot)
+        out byte reusedSlot,
+        bool allowSharedLvalSpill = false)
     {
         reusedLvalPage = null;
         reusedSlot = 0;
+        if (allowSharedLvalSpill)
+        {
+            if (!TrySelectSharedSpillTargetPage(work, source, overlay, lvMaps, blob.Length, needed, out uint? selected, out _, oldPage: null))
+            {
+                return false;
+            }
+            if (selected is not { } candidate)
+            {
+                return true;
+            }
+            using PagePin? pin = source.Pin(candidate).Pin;
+            if (pin is null)
+            {
+                work.Fail($"MSysObjects.LvProp LVAL page {candidate} could not be pinned");
+                return false;
+            }
+            byte[] copy = pin.Bytes.ToArray();
+            if (!DataPages.TryAppendRow(copy, blob, _d, out byte appendedSlot, out string? appendFailure, lval: true))
+            {
+                work.Fail($"MSysObjects.LvProp LVAL page {candidate}: {appendFailure}");
+                return false;
+            }
+            int remainingFree = (int)_d.DataPage.FreeCount.Read(copy);
+            if (remainingFree > LvalFreeMapLeavesAtOrBelow && remainingFree < LvalFreeMapStaysAtOrAbove)
+            {
+                work.Fail($"MSysObjects.LvProp LVAL page {candidate} would keep {remainingFree} free bytes (between {LvalFreeMapLeavesAtOrBelow + 1} and {LvalFreeMapStaysAtOrAbove - 1}): leaving or uncertain MSysObjects.LvProp free map on a shared LVAL page is not recorded");
+                return false;
+            }
+            if (!work.Apply(new PageEdit(candidate, new LvalAppendDelta(blob, appendedSlot, _d), PageRole.Data)))
+            {
+                return false;
+            }
+            if (remainingFree <= LvalFreeMapLeavesAtOrBelow
+                && !ApplyMapBit(work, overlay, lvMaps.FreeMap, candidate, member: false, out _))
+            {
+                return false;
+            }
+            reusedLvalPage = candidate;
+            reusedSlot = appendedSlot;
+            return true;
+        }
         ulong currentExtent = PageAllocator.ExtentOf(_cache, _pageCount, overlay);
         IReadOnlyList<uint>? freePages = UsageMaps.Pages(source, _d, lvMaps.FreeMap, currentExtent, out TraversalFailure? freeMapFailure);
         if (freePages is null)
@@ -24057,5 +24455,96 @@ public sealed partial class SchemaWriter
                 throw new FormatViolationException($"MSysObjects same-size overflow target replace: {failure}");
             }
         }
+    }
+
+    private sealed class SimLvalPage(uint page, bool isExisting, bool inFreeMap, int slots, int free, int otherLiveBytes)
+    {
+        public uint Page { get; } = page;
+        public bool IsExisting { get; } = isExisting;
+        public bool InFreeMap { get; set; } = inFreeMap;
+        public int Slots { get; set; } = slots;
+        public int Free { get; set; } = free;
+        public int OtherLiveBytes { get; } = otherLiveBytes;
+        public int CurrentRowBytes { get; set; }
+        public bool Retired { get; set; }
+    }
+
+    private bool TrySelectSharedSpillTargetPage(
+        Work work,
+        PageSource source,
+        PrivateOverlay overlay,
+        LvalColumnMapSpec lvMaps,
+        int blobLength,
+        int needed,
+        out uint? targetPage,
+        out bool wasOldInFreeMap,
+        uint? oldPage)
+    {
+        targetPage = null;
+        wasOldInFreeMap = false;
+        ulong currentExtent = PageAllocator.ExtentOf(_cache, _pageCount, overlay);
+        IReadOnlyList<uint>? freePages = UsageMaps.Pages(source, _d, lvMaps.FreeMap, currentExtent, out TraversalFailure? freeMapFailure);
+        if (freePages is null)
+        {
+            work.Fail($"MSysObjects.LvProp free map cannot be read: {freeMapFailure?.Predicate}");
+            return false;
+        }
+        List<uint> lvalFree = [];
+        List<(uint Page, int FreeBytes)> withRoom = [];
+        foreach (uint candidate in freePages)
+        {
+            if (oldPage is { } op && candidate == op)
+            {
+                wasOldInFreeMap = true;
+            }
+            using PagePin? pin = source.Pin(candidate).Pin;
+            if (pin is not null && DataPages.IsLvalPage(pin.Bytes, _d))
+            {
+                lvalFree.Add(candidate);
+                int freeBytes = (int)_d.DataPage.FreeCount.Read(pin.Bytes);
+                int rowCount = (int)_d.DataPage.RowCount.Read(pin.Bytes);
+                if (freeBytes >= needed && rowCount < _d.DataPage.WriterSlotLimit)
+                {
+                    withRoom.Add((candidate, freeBytes));
+                }
+            }
+        }
+        if (withRoom.Count >= 3)
+        {
+            work.Fail($"{withRoom.Count} MSysObjects.LvProp LVAL free-map pages have room ({string.Join(", ", withRoom.Select(p => $"page {p.Page}: {p.FreeBytes}B"))}): choosing among 3 or more free MSysObjects.LvProp LVAL pages is not recorded");
+            return false;
+        }
+        if (withRoom.Count == 2)
+        {
+            if (blobLength <= LvalMultiFreeLowestAtOrBelow)
+            {
+                targetPage = withRoom[0].Page;
+                return true;
+            }
+            if (blobLength >= LvalMultiFreeHighestAtOrAbove)
+            {
+                targetPage = withRoom[1].Page;
+                return true;
+            }
+            work.Fail($"MSysObjects.LvProp blob ({blobLength} bytes) with 2 free-map pages having room ({string.Join(", ", withRoom.Select(p => $"page {p.Page}: {p.FreeBytes}B"))}) falls in the undecided {LvalMultiFreeLowestAtOrBelow + 1}..{LvalMultiFreeHighestAtOrAbove - 1}-byte band");
+            return false;
+        }
+        if (withRoom.Count == 1)
+        {
+            uint candidate = withRoom[0].Page;
+            if (lvalFree.Count > 1)
+            {
+                bool expectedLowest = blobLength <= LvalMultiFreeLowestAtOrBelow && candidate == lvalFree[0];
+                bool expectedHighest = blobLength >= LvalMultiFreeHighestAtOrAbove && candidate == lvalFree[^1];
+                if (!expectedLowest && !expectedHighest)
+                {
+                    work.Fail($"MSysObjects.LvProp LVAL page {lvalFree[0]} lacks room and page {candidate} follows ({blobLength} bytes): walking past a non-fitting MSysObjects.LvProp LVAL page is not recorded");
+                    return false;
+                }
+            }
+            targetPage = candidate;
+            return true;
+        }
+        return true;
     }
 }

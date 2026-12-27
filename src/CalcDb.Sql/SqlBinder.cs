@@ -7264,9 +7264,10 @@ public sealed class BoundSelect : IDisposable
             // r-expr-1b/meta-conversion-field-types, r-expr-1/b-intdiv-mod, r-expr-1b/arith-overflow-promotion, r-expr-1b/op-precedence,
             // r-expr-1/e-failure-phase, r-expr-1/e-eager-failures, r-q-expr-sql/e-row-arms, r-sql-13b/agg-expression-composition,
             // r-expr-1/b-fixed-point-fidelity, r-fix-expr-sql/dec-fixed-point-fidelity, r-expr-1b/op-plus-amp-precedence-and-types,
-            // r-def-expr-sql/expr-operator-spellings: / is 7 (Double).
+            // r-def-expr-sql/expr-operator-spellings, r-cplx-rebuild/calc-admission (#375-#376 [A]/0): / is 7 (Double).
             (OperandKind.LongLiteral, OperandKind.LongLiteral)
                 or (OperandKind.LongLiteral, OperandKind.Long)
+                or (OperandKind.Long, OperandKind.LongLiteral)
                 or (OperandKind.Double, OperandKind.LongLiteral)
                 or (OperandKind.Double, OperandKind.Long)
                 or (OperandKind.Double, OperandKind.Double)
