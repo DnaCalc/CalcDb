@@ -199,7 +199,7 @@ public sealed unsafe class Wave205ComLooseEndsTests : ComManagedTestBase
             Assert.Equal(0, v.Pointer);
         });
 
-        // Control neighbour 1: standalone unset ADOX.Key also yields a null BSTR pointer.
+        // Inferred neighbour: standalone unset ADOX.Key also returns a null BSTR pointer before PutRelatedTable.
         AdoxKeyObject draftKey = CreateAdoxKey();
         ReadRawVariant(Get(draftKey, "RelatedTable"), v =>
         {
