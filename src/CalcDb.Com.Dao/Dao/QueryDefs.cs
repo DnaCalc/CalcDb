@@ -526,9 +526,11 @@ internal sealed unsafe class QueryDefObject : DaoObject
 
     private CallResult ReadType()
     {
-        // r-cat-1b/qd-view-*, r-cat-1b/qd-sql-change-type-tracking, r-q39/sql-put-type-change-accdb:
-        // a QueryDef created in the current session reads Type = 0 until reopen; a saved QueryDef whose SQL changes
-        // family keeps its pre-change session Type until the database is closed and reopened.
+        // r-cat-1b/qd-view-*, r-cat-1b/qd-sql-change-type-tracking, r-q39/sql-put-type-change-accdb,
+        // evidence/r-q-fmt-sort/query-props-accdb (06338a8d15.a1 calls 51..53, 63, 65[4].0..1):
+        // the QueryDef wrapper returned by CreateQueryDef / QueryDefs.Append keeps Type = 0 while held, and a saved
+        // QueryDef whose SQL/Connect changes family keeps its pre-change session Type until reopen; a fresh QueryDef
+        // materialized from db.QueryDefs after the created wrapper is released reads the saved MSysQueries family.
         if (_mode == QueryDefMode.Saved && _sessionTypeOverride is int sessionType)
         {
             return Int16(sessionType);

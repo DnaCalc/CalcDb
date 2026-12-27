@@ -94,8 +94,11 @@ public sealed unsafe class Wave27ComQdPctBehTests : IDisposable
         Assert.Equal("QReleasedBad", TextValue(Ok(Get(freshBad, "Name"))));
         AssertDaoError(Method(freshBad, "OpenRecordset", 4), 3078, "DAO.Database", errorInfo: false);
 
+        // evidence/r-q-fmt-sort/query-props-accdb (06338a8d15.a1 calls 51..53, 63, 65[4].0..1):
+        // after the created UPDATE QueryDef wrapper is released, a fresh wrapper materialized from db.QueryDefs
+        // in the same session reports Type = 48 (dbQUpdate).
         QueryDefObject freshAction = Recover<QueryDefObject>(Ok(Get(qdfs, "Item", "QReleasedAction")));
-        Assert.Equal(0, Int16Value(Ok(Get(freshAction, "Type"))));
+        Assert.Equal(48, Int16Value(Ok(Get(freshAction, "Type"))));
         Assert.Contains("UPDATE", TextValue(Ok(Get(freshAction, "SQL"))), StringComparison.OrdinalIgnoreCase);
 
         Ok(Method(db, "Close"));
