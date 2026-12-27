@@ -4124,7 +4124,7 @@ internal sealed unsafe class FieldObject : DaoObject
         .Get("ValidationText", (self, args) => Live(self, f => f.Stored("ValidationText", Text(""))))
         .Get("CollatingOrder", (self, args) => Live(self, f => ColumnFacts.TryCollatingOrder(f.Column, out int co)
             ? Int32(co)
-            : CallResult.Fail(Failure.NotModelled("NotModelled.FieldCollatingOrder", $"Field.CollatingOrder of column '{f.Column.Name}' with sort TypeInfo 0x{f.Column.TypeInfo:X8} (non-zero Reserved byte is not recorded)"))))
+            : CallResult.Fail(Failure.NotModelled("NotModelled.FieldCollatingOrder", $"Field.CollatingOrder of column '{f.Column.Name}' with sort TypeInfo 0x{f.Column.TypeInfo:X8} (sort order is not recorded)"))))
         .Get("CollectionIndex", (self, args) => Live(self, f => Int16(f._ordinal)))
         .Get("SourceField", (self, args) => Live(self, f => Text(f.Column.Name)))
         .Get("SourceTable", (self, args) => Live(self, f => Text(f.Recordset.TableName)))

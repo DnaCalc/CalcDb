@@ -27,8 +27,10 @@ namespace CalcDb.Com.Tests;
 /// <item><c>evidence/r-q101-ready-gate/sort-remaining-locales-and-collations-accdb-mdb</c>
 /// (<c>6c8cade405.a1</c> calls 28–31, 447): exact DAO error tuples and zero on-disk file creation for invalid
 /// <c>CreateDatabase</c> locales (<c>;BOGUS=1</c> 3424, <c>;LANGID=0x0000</c> 3228, <c>;LANGID=BAD</c> 3001) and
-/// <c>CompactDatabase</c> <c>0xFFFF</c> (3228 from <c>DAO.DbEngine</c>), while <c>;LANGID=0x9999</c> (which succeeds
-/// in ACE without kept page bytes in <c>6c8cade405.a1</c>) remains refused as <c>NotModelled.CreateLocale</c>.</item>
+/// <c>CompactDatabase</c> <c>0xFFFF</c> (3228 from <c>DAO.DbEngine</c>), plus <c>;LANGID=0x9999;CP=1252;COUNTRY=0</c>
+/// ACCDB 2007 (<c>Version="12.0"</c>, <c>CollatingOrder=39065</c>; backed by kept <c>h9999</c> in
+/// <c>evidence/r-q109-ready-gate/sort-memo-indexing-and-collation-corners-accdb-mdb</c> <c>88d96758fb.a1</c>) while
+/// keeping unrecorded <c>0x8888</c> and neighbouring <c>0x9999</c> spellings/options refused as <c>NotModelled.CreateLocale</c>.</item>
 /// <item><c>evidence/r-q107-ready-gate/ddl-fk-multi-unnamed-and-notnull-accdb-mdb</c> (<c>193db78bf7.a1</c>) and
 /// <c>evidence/r-q107-ready-gate/ddl-alter-column-and-constraint-edges-accdb-mdb</c> (<c>12d4695c51.a1</c>):
 /// <c>adSchemaForeignKeys(27)</c> <c>CASCADE</c> (<c>Attributes = 4352 = 0x1100</c>) rules and
@@ -136,7 +138,7 @@ public sealed unsafe class Wave197R104Dt2DynasetAndR107ComSchemaTests : ComManag
     // =========================================================================
 
     [Fact]
-    public void CreateDatabase_and_CompactDatabase_invalid_locales_match_r_q101_errors_and_keep_0x9999_refused()
+    public void CreateDatabase_and_CompactDatabase_locales_match_r_q101_errors_and_lang9999_sentinel()
     {
         // evidence/r-q101-ready-gate/sort-remaining-locales-and-collations-accdb-mdb (6c8cade405.a1 calls 28-31, 447).
         DBEngineObject eng = CreateDaoEngine(fresh: true);
@@ -180,11 +182,25 @@ public sealed unsafe class Wave197R104Dt2DynasetAndR107ComSchemaTests : ComManag
         AssertSingleEngineError(eng, 3001, "DAO.Workspace", DaoErrors.InvalidArgument);
         Assert.False(File.Exists(badStr));
 
-        // Call 31: ;LANGID=0x9999;CP=1252;COUNTRY=0 succeeds in ACE (CollatingOrder=39065) but 6c8cade405.a1 kept
-        // no page bytes for bad-lang-9999.accdb; keep it honestly refused as NotModelled.CreateLocale with no file.
-        string bad9999 = TempPath(".accdb");
-        AssertNotModelled(Method(eng, "CreateDatabase", bad9999, ";LANGID=0x9999;CP=1252;COUNTRY=0", DbVersion120), "NotModelled.CreateLocale");
-        Assert.False(File.Exists(bad9999));
+        // Call 31-33 (r-q101 6c8cade405.a1) & calls 6-15 (r-q109 88d96758fb.a1):
+        // ;LANGID=0x9999;CP=1252;COUNTRY=0 on ACCDB (dbVersion120=128) succeeds with Version="12.0" and CollatingOrder=39065 (0x9899).
+        string lang9999Path = TempPath(".accdb");
+        DatabaseObject db9999 = Recover<DatabaseObject>(Ok(Method(eng, "CreateDatabase", lang9999Path, ";LANGID=0x9999;CP=1252;COUNTRY=0", DbVersion120)));
+        try
+        {
+            Assert.Equal("12.0", TextValue(Ok(Get(db9999, "Version"))));
+            Assert.Equal(39065, Int32Value(Ok(Get(db9999, "CollatingOrder"))));
+        }
+        finally
+        {
+            Ok(Method(db9999, "Close"));
+        }
+        Assert.True(File.Exists(lang9999Path));
+
+        // Companion negative boundary: unrecorded ;LANGID=0x8888;CP=1252;COUNTRY=0 stays refused with no file created.
+        string bad8888 = TempPath(".accdb");
+        AssertNotModelled(Method(eng, "CreateDatabase", bad8888, ";LANGID=0x8888;CP=1252;COUNTRY=0", DbVersion120), "NotModelled.CreateLocale");
+        Assert.False(File.Exists(bad8888));
 
         // Call 447: CompactDatabase(..., ";LANGID=0xFFFF;CP=1252;COUNTRY=0", 128) -> DAO 3228 from DAO.DbEngine, no file.
         string srcPath = TempPath(".accdb");
@@ -693,5 +709,106 @@ public sealed unsafe class Wave197R104Dt2DynasetAndR107ComSchemaTests : ComManag
             }
         }
         throw new InvalidOperationException($"Handle '{handleName}' nativeRead bytes not found in {fullPath}.");
+    }
+
+    [Fact]
+    public void CreateDatabase_lang9999_matches_r_q109_collating_order_ddl_and_ace_3228_and_refuses_unrecorded_neighbours()
+    {
+        // evidence/r-q109-ready-gate/sort-memo-indexing-and-collation-corners-accdb-mdb (88d96758fb.a1 calls 6-15):
+        // CreateDatabase(";LANGID=0x9999;CP=1252;COUNTRY=0", 128) -> Version="12.0", CollatingOrder=39065,
+        // CREATE TABLE T9 + CREATE INDEX IX_S succeed, INSERT INTO T9 VALUES(..., <text>) with dbFailOnError=128
+        // and OpenRecordset("SELECT ID, S FROM T9 ORDER BY S, ID", 4) fail DAO 3228 (0x800A0C9C) from DAO.Database.
+        DBEngineObject eng = CreateDaoEngine(fresh: true);
+        string path = TempPath(".accdb");
+        DatabaseObject db = Recover<DatabaseObject>(Ok(Method(eng, "CreateDatabase", path, ";LANGID=0x9999;CP=1252;COUNTRY=0", DbVersion120)));
+        try
+        {
+            Assert.Equal("12.0", TextValue(Ok(Get(db, "Version"))));
+            Assert.Equal(39065, Int32Value(Ok(Get(db, "CollatingOrder"))));
+            Ok(Method(db, "Execute", "CREATE TABLE T9 (ID LONG CONSTRAINT PK_T9 PRIMARY KEY, S TEXT(20))", 128));
+            Ok(Method(db, "Execute", "CREATE INDEX IX_S ON T9 (S)", 128));
+
+            foreach (string sql in new[]
+            {
+                "INSERT INTO T9 VALUES (1, 'b')",
+                "INSERT INTO T9 VALUES (2, 'A')",
+                "INSERT INTO T9 VALUES (3, 'a')",
+                "INSERT INTO T9 VALUES (4, 'é')",
+            })
+            {
+                AssertDaoError(
+                    Fail(Method(db, "Execute", sql, 128)),
+                    3228,
+                    HResultDao3228,
+                    "DAO.Database",
+                    DaoErrors.CollatingSequenceNotSupported,
+                    5003228,
+                    errorInfo: false);
+                AssertSingleEngineError(eng, 3228, "DAO.Database", DaoErrors.CollatingSequenceNotSupported);
+            }
+
+            AssertDaoError(
+                Fail(Method(db, "OpenRecordset", "SELECT ID, S FROM T9 ORDER BY S, ID", 4)),
+                3228,
+                HResultDao3228,
+                "DAO.Database",
+                DaoErrors.CollatingSequenceNotSupported,
+                5003228,
+                errorInfo: false);
+            AssertSingleEngineError(eng, 3228, "DAO.Database", DaoErrors.CollatingSequenceNotSupported);
+
+            // Field.CollatingOrder on 0x9999 (both base column and computed expression column) is unrecorded and stays refused.
+            DispatchObject tdefs = Recover<DispatchObject>(Ok(Get(db, "TableDefs")));
+            DispatchObject t9 = Recover<DispatchObject>(Ok(Get(tdefs, "Item", "T9")));
+            DispatchObject flds = Recover<DispatchObject>(Ok(Get(t9, "Fields")));
+            DispatchObject fS = Recover<DispatchObject>(Ok(Get(flds, "Item", "S")));
+            AssertNotModelled(Get(fS, "CollatingOrder"), "NotModelled.FieldCollatingOrder");
+
+            DispatchObject rsExpr = Recover<DispatchObject>(Ok(Method(db, "OpenRecordset", "SELECT 'x' AS E FROM T9", 4)));
+            try
+            {
+                DispatchObject exprFields = Recover<DispatchObject>(Ok(Get(rsExpr, "Fields")));
+                DispatchObject fE = Recover<DispatchObject>(Ok(Get(exprFields, "Item", "E")));
+                AssertNotModelled(Get(fE, "CollatingOrder"), "NotModelled.FieldCollatingOrder");
+            }
+            finally
+            {
+                Ok(Method(rsExpr, "Close"));
+            }
+        }
+        finally
+        {
+            Ok(Method(db, "Close"));
+        }
+
+        // Negative boundaries: Jet 4 MDB (64), Option=256, omitted Option, non-exact spelling (decimal/lowercase/extra key),
+        // password, and CompactDatabase 0x9999 stay refused.
+        string mdb9999 = TempPath(".mdb");
+        AssertNotModelled(Method(eng, "CreateDatabase", mdb9999, ";LANGID=0x9999;CP=1252;COUNTRY=0", DbVersion40), "NotModelled.CreateLocale");
+        Assert.False(File.Exists(mdb9999));
+
+        string v256 = TempPath(".accdb");
+        AssertNotModelled(Method(eng, "CreateDatabase", v256, ";LANGID=0x9999;CP=1252;COUNTRY=0", 256), "NotModelled.CreateLocale");
+        Assert.False(File.Exists(v256));
+
+        string omittedOpt = TempPath(".accdb");
+        AssertNotModelled(Method(eng, "CreateDatabase", omittedOpt, ";LANGID=0x9999;CP=1252;COUNTRY=0"), "NotModelled.CreateLocale");
+        Assert.False(File.Exists(omittedOpt));
+
+        string decLang = TempPath(".accdb");
+        AssertNotModelled(Method(eng, "CreateDatabase", decLang, ";LANGID=39321;CP=1252;COUNTRY=0", DbVersion120), "NotModelled.CreateLocale");
+        Assert.False(File.Exists(decLang));
+
+        string extraKey = TempPath(".accdb");
+        AssertNotModelled(Method(eng, "CreateDatabase", extraKey, ";LANGID=0x9999;CP=1252;COUNTRY=0;FOO=bar", DbVersion120), "NotModelled.CreateLocale");
+        Assert.False(File.Exists(extraKey));
+
+        string pwd9999 = TempPath(".accdb");
+        AssertNotModelled(Method(eng, "CreateDatabase", pwd9999, ";LANGID=0x9999;CP=1252;COUNTRY=0;PWD=secret", DbVersion120), "NotModelled.CreateLocale");
+        Assert.False(File.Exists(pwd9999));
+
+        string cmpDst = TempPath(".accdb");
+        AssertNotModelled(Method(eng, "CompactDatabase", path, cmpDst, ";LANGID=0x9999;CP=1252;COUNTRY=0", DbVersion120), "NotModelled.CompactLocale");
+        Assert.False(File.Exists(cmpDst));
     }
 }

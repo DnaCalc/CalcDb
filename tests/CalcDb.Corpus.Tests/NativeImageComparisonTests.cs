@@ -1173,7 +1173,7 @@ public sealed class NativeImageComparisonTests(ITestOutputHelper output)
         Assert.True(badReport.IsValid, string.Join("; ", badReport.Findings.Select(f => $"{f.Severity}:{f.Code}@{f.Path}: {f.Message}")));
         Assert.Empty(badReport.Findings);
 
-        // Mutating page 2's MSysObjects Text/Memo column sort orders from 0xFFFF/0 to an unrecorded locale (0x9999/0)
+        // Mutating page 2's MSysObjects Text/Memo column sort orders from 0xFFFF/0 to an unrecorded locale (0x8888/0)
         // still resolves cleanly as NotModelled.SortOrder (Unresolved), never a false Fault.
         byte[] unrecordedLocale = [.. badLocale];
         FormatDescriptor d = FormatDescriptor.Jet4Family;
@@ -1191,8 +1191,8 @@ public sealed class NativeImageComparisonTests(ITestOutputHelper output)
                 && pg2[entryOff + sortIdOff] == 0xFF && pg2[entryOff + sortIdOff + 1] == 0xFF
                 && pg2[entryOff + sortIdOff + 2] == 0x00 && pg2[entryOff + sortIdOff + 3] == 0x00)
             {
-                pg2[entryOff + sortIdOff] = 0x99;
-                pg2[entryOff + sortIdOff + 1] = 0x99;
+                pg2[entryOff + sortIdOff] = 0x88;
+                pg2[entryOff + sortIdOff + 1] = 0x88;
                 patched++;
             }
         }
@@ -1786,5 +1786,264 @@ public sealed class NativeImageComparisonTests(ITestOutputHelper output)
             failure = null;
             return file;
         }
+    }
+
+    [Fact]
+    public void R_q109_lang9999_accdb_verifies_standalone_and_matches_synthesized_schema_with_zero_findings()
+    {
+        // evidence/r-q109-ready-gate/sort-memo-indexing-and-collation-corners-accdb-mdb (88d96758fb.a1 calls 6-15, h9999):
+        // lang-9999.accdb has 0x9999/0 MSysObjects (populated ASCII keys) and empty user table T9 with indexed S TEXT(20).
+        string recordPath = Path.Combine(
+            RepoRoot(),
+            "evidence",
+            "r-q109-ready-gate",
+            "sort-memo-indexing-and-collation-corners-accdb-mdb",
+            "r-q109-ready-gate.sort-memo-indexing-and-collation-corners-accdb-mdb.88d96758fb.a1.json");
+        EvidenceRecord record = EvidenceJson.Read<EvidenceRecord>(recordPath);
+        HandleEvent kept = record.Capture!.Events.OfType<HandleEvent>().Last(h =>
+            h.Op == "read" && h.Handle == "h9999" && h.Success && h.Bytes is not null);
+        byte[] oracle = Convert.FromHexString(kept.Bytes!);
+
+        NativeImageReport oracleReport = NativeImageInspector.VerifyStandalone(oracle);
+        Assert.True(
+            oracleReport.IsValid && oracleReport.Findings.Count == 0,
+            string.Join("; ", oracleReport.Findings.Select(f => $"{f.Severity}:{f.Code}@{f.Path}: {f.Message}")));
+
+        // Build an equivalent lang-9999.accdb via NewDatabaseSynthesizer + SchemaWriter (T9 + PK_T9 + IX_S).
+        FormatDescriptor d = FormatDescriptor.Jet4Family;
+        var localTs = new DateTime(2026, 12, 26, 10, 0, 0, DateTimeKind.Utc);
+        ulong ts = BitConverter.DoubleToUInt64Bits(localTs.ToOADate());
+        byte[] img = NewDatabaseSynthesizer.SynthesizeImage(
+            NewDatabaseRequest.Accdb(NewDatabaseRequest.UnsupportedLang9999Sort, codePage: 0) with { CreationDateBits = ts },
+            d);
+        using var file = new MemoryDatabaseFile(img, d.PageSize);
+        var cache = new PageCache(file, file.Incarnation, d.PageSize, 256);
+        var pub = new DirectPublicationTarget(file);
+        using var ws = new TransactionCoordinator(new LockerId(1)) { Publisher = pub, Clock = static () => TimeSpan.Zero };
+
+        ulong pages = file.PageCount;
+        CatalogSnapshot cat0 = CatalogBootstrap.Open(cache, d, pages, out _)!;
+        var writer0 = new SchemaWriter(cache, d, cat0, pages, NewDatabaseRequest.UnsupportedLang9999Sort);
+        SchemaOutcome createOut = writer0.CreateTable(
+            ws,
+            new CreateTableRequest(
+                "T9",
+                [new NewField("ID", NewFieldType.Long), new NewField("S", NewFieldType.Text, Size: 20)],
+                SchemaRoute.Sql,
+                Indexes: [new NewIndex("PK_T9", ["ID"], PrimaryKey: true)]),
+            ts,
+            ts);
+        Assert.True(createOut.Succeeded, createOut.Refused?.NotWritten ?? createOut.Accepted.Detail);
+        pages = createOut.ExtentPages;
+
+        CatalogSnapshot cat1 = CatalogBootstrap.Open(cache, d, pages, out _)!;
+        var writer1 = new SchemaWriter(cache, d, cat1, pages, NewDatabaseRequest.UnsupportedLang9999Sort);
+        SchemaOutcome idxOut = writer1.CreateIndex(
+            ws,
+            new CreateIndexRequest("T9", new NewIndex("IX_S", ["S"], PrimaryKey: false), SchemaRoute.Sql),
+            ts);
+        Assert.True(idxOut.Succeeded, idxOut.Refused?.NotWritten ?? idxOut.Accepted.Detail);
+        if (ws.NeedsCloseCommit(cache))
+        {
+            Assert.Equal(MutationOpen.None, ws.PublishCloseCommit(cache).Open);
+        }
+        byte[] candidate = file.Snapshot();
+
+        NativeImageVerdict verdict = NativeImageComparison.Compare(oracle, candidate, d);
+        Assert.True(
+            verdict.Status == ComparisonStatus.Matched && verdict.Findings.Count == 0,
+            $"status={verdict.Status}; findings={string.Join("; ", verdict.Findings.Select(f => $"{f.Severity}:{f.Code}@{f.Path}: {f.Message}"))}");
+
+        // Negative boundary: a non-empty user table with an indexed 0x9999/0 Text column MUST remain NotModelled.SortOrder (Unresolved).
+        byte[] nonEmptyUser = [.. Bytes(Ado1bMain)];
+        NativeImageReport adoInspected = NativeImageInspector.VerifyStandalone(nonEmptyUser, d);
+        bool patchedUser = false;
+        foreach (InspectedTable t in adoInspected.UserTables)
+        {
+            if (t.Rows.Count == 0)
+            {
+                continue;
+            }
+            var indexedCols = t.Definition.PhysicalIndexes.SelectMany(p => p.Columns).Select(c => c.PhysicalNumber).ToHashSet();
+            Span<byte> tdefPage = nonEmptyUser.AsSpan((int)t.Definition.FirstPage * d.PageSize, d.PageSize);
+            int rIdxCount = (int)d.TableDef.RealIndexCount.Read(tdefPage);
+            int cCount = (int)d.TableDef.ColumnCount.Read(tdefPage);
+            int cBase = d.TableDef.RealIndexRecordsOffset + (rIdxCount * d.TableDef.RealIndexRecordBytes);
+            int sortOff = d.Column.SortIdentifier.Offset;
+            for (int c = 0; c < cCount; c++)
+            {
+                int entryOff = cBase + (c * d.Column.BlockBytes);
+                byte tc = tdefPage[entryOff];
+                ushort physNum = BinaryPrimitives.ReadUInt16LittleEndian(tdefPage.Slice(entryOff + 5, 2));
+                if (tc == NativeTypes.Text && indexedCols.Contains(physNum))
+                {
+                    tdefPage[entryOff + sortOff] = 0x99;
+                    tdefPage[entryOff + sortOff + 1] = 0x99;
+                    tdefPage[entryOff + sortOff + 2] = 0x00;
+                    tdefPage[entryOff + sortOff + 3] = 0x00;
+                    patchedUser = true;
+                }
+            }
+            if (patchedUser)
+            {
+                break;
+            }
+        }
+        Assert.True(patchedUser);
+        NativeImageReport nonEmptyReport = NativeImageInspector.VerifyStandalone(nonEmptyUser);
+        Assert.DoesNotContain(nonEmptyReport.Findings, f => f.Severity == StructuralSeverity.Fault);
+        Assert.Contains(nonEmptyReport.Findings, f => f.Severity == StructuralSeverity.Unresolved && f.Code == "NotModelled.SortOrder");
+        Assert.False(nonEmptyReport.IsValid);
+
+        // Negative boundary (Gate 4 Finding #2): Jet 4 MDB with MSysObjects patched to 0x9999/0 MUST remain NotModelled.SortOrder (Unresolved).
+        byte[] mdbLang9999 = [.. Bytes(MdbCatEmpty)];
+        Span<byte> mdbPg2 = mdbLang9999.AsSpan(2 * d.PageSize, d.PageSize);
+        int mdbRIdx = (int)d.TableDef.RealIndexCount.Read(mdbPg2);
+        int mdbCols = (int)d.TableDef.ColumnCount.Read(mdbPg2);
+        int mdbColBase = d.TableDef.RealIndexRecordsOffset + (mdbRIdx * d.TableDef.RealIndexRecordBytes);
+        int mdbSortOff = d.Column.SortIdentifier.Offset;
+        int mdbPatched = 0;
+        for (int c = 0; c < mdbCols; c++)
+        {
+            int entryOff = mdbColBase + (c * d.Column.BlockBytes);
+            if (mdbPg2[entryOff] is NativeTypes.Text or NativeTypes.Memo)
+            {
+                mdbPg2[entryOff + mdbSortOff] = 0x99;
+                mdbPg2[entryOff + mdbSortOff + 1] = 0x99;
+                mdbPg2[entryOff + mdbSortOff + 2] = 0x00;
+                mdbPg2[entryOff + mdbSortOff + 3] = 0x00;
+                mdbPatched++;
+            }
+        }
+        Assert.True(mdbPatched > 0);
+        NativeImageReport mdbReport = NativeImageInspector.VerifyStandalone(mdbLang9999);
+        Assert.DoesNotContain(mdbReport.Findings, f => f.Severity == StructuralSeverity.Fault);
+        Assert.Contains(mdbReport.Findings, f => f.Severity == StructuralSeverity.Unresolved && f.Code == "NotModelled.SortOrder");
+        Assert.False(mdbReport.IsValid);
+    }
+
+    [Theory]
+    [InlineData("ha0", "ha1", "ha2")]
+    [InlineData("hm0", "hm1", "hm2")]
+    public void R_q108_appendchunk_kept_snapshots_verify_standalone_and_match_row4_empty_memo_structurally(
+        string setupHandle,
+        string afterAppendHandle,
+        string afterReadOnlyHandle)
+    {
+        // evidence/r-q108-ready-gate/ado-appendchunk-and-readonly-actions-accdb-mdb (1f936240d0.a1):
+        // ha0/ha1/ha2 (ACCDB) and hm0/hm1/hm2 (Jet 4 MDB) all verify standalone with 0 findings;
+        // Row 4 (ID=4, failed odd-byte VT_UI1 AppendChunk on Memo) persists M="" (empty string, NOT NULL).
+        string recordPath = Path.Combine(
+            RepoRoot(),
+            "evidence",
+            "r-q108-ready-gate",
+            "ado-appendchunk-and-readonly-actions-accdb-mdb",
+            "r-q108-ready-gate.ado-appendchunk-and-readonly-actions-accdb-mdb.1f936240d0.a1.json");
+        EvidenceRecord record = EvidenceJson.Read<EvidenceRecord>(recordPath);
+        byte[] ReadHandle(string hName)
+        {
+            HandleEvent ev = record.Capture!.Events.OfType<HandleEvent>().Last(h =>
+                h.Op == "read" && h.Handle == hName && h.Success && h.Bytes is not null);
+            return Convert.FromHexString(ev.Bytes!);
+        }
+
+        byte[] setupBytes = ReadHandle(setupHandle);
+        byte[] afterAppendBytes = ReadHandle(afterAppendHandle);
+        byte[] afterRoBytes = ReadHandle(afterReadOnlyHandle);
+        FormatDescriptor d = FormatDescriptor.Jet4Family;
+
+        foreach ((string label, byte[] img) in new[] { (setupHandle, setupBytes), (afterAppendHandle, afterAppendBytes), (afterReadOnlyHandle, afterRoBytes) })
+        {
+            NativeImageReport rep = NativeImageInspector.VerifyStandalone(img, d);
+            Assert.True(
+                rep.IsValid && rep.Findings.Count == 0,
+                $"{label}: {string.Join("; ", rep.Findings.Select(f => $"{f.Severity}:{f.Code}@{f.Path}: {f.Message}"))}");
+        }
+
+        // Verify Row 4 in ACE's kept after-appendchunk snapshot has M == "" (Text) rather than Null.
+        NativeImageReport afterRep = NativeImageInspector.VerifyStandalone(afterAppendBytes, d);
+        InspectedTable tableT = Assert.Single(afterRep.UserTables, t => string.Equals(t.Entry.Name, "T", StringComparison.OrdinalIgnoreCase));
+        Assert.Equal(10, tableT.Rows.Count);
+        InspectedRow row4 = Assert.Single(tableT.Rows, r => r.Values[0].Kind == NativeKind.Long && r.Values[0].Integer == 4);
+        Assert.Equal(NativeKind.LongBinary, row4.Values[1].Kind);
+        Assert.Equal(new byte[] { 0x41, 0x42 }, row4.Values[1].Bytes);
+        Assert.Equal(NativeKind.Text, row4.Values[2].Kind);
+        Assert.Equal("", row4.Values[2].Text);
+
+        byte[] BuildWithRow4Memo(string? row4Memo)
+        {
+            using var file = new MemoryDatabaseFile([.. setupBytes], d.PageSize);
+            var cache = new PageCache(file, file.Incarnation, d.PageSize, 256);
+            var pub = new DirectPublicationTarget(file);
+            using var ws = new TransactionCoordinator(new LockerId(1)) { Publisher = pub, Clock = static () => TimeSpan.Zero };
+
+            (int Id, byte[]? B, string? M)[] rows =
+            [
+                (1, [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07], "Hello World"),
+                (2, [0x41, 0x00, 0x42, 0x00, 0x43, 0x00, 0x44, 0x00], "X"),
+                (3, [0x41, 0x00, 0x42, 0x00, 0x43, 0x00], "AB"),
+                (4, [0x41, 0x42], row4Memo),
+                (5, null, ""),
+                (6, null, null),
+                (7, null, null),
+                (8, null, null),
+                (20, [0xAA, 0x55, 0xCC, 0xDD], "Cli Batch"),
+                (21, [0x41, 0x00, 0x42, 0x00, 0x43, 0x00, 0x44, 0x00], "AB"),
+            ];
+
+            foreach ((int id, byte[]? b, string? m) in rows)
+            {
+                ulong extent = Math.Max(file.PageCount, cache.KnownExtentPages);
+                CatalogSnapshot cat = CatalogBootstrap.Open(cache, d, extent, out _, readProperties: true)!;
+                CatalogEntry entryT = cat.Entries.Single(e => string.Equals(e.Name, "T", StringComparison.OrdinalIgnoreCase));
+                TableDefSegmentView view = TableDefSegmentView.Open((uint)entryT.Id, pg =>
+                {
+                    using PagePin? p = cache.Pin(pg).Pin;
+                    return p?.Bytes.ToArray();
+                }, d, (int)extent, out _)!;
+                TableDefinition tdT = TableDefDecoder.Decode(view, (uint)entryT.Id, d, out _)!;
+                var blobSource = new PageSource(cache, overlay: null);
+                PropertyBlob? props = entryT.Properties is { Length: > 0 } raw ? PropertyBlob.Read(raw, out _) : null;
+                using MutationSemantics sem = MutationSemantics.Compile(entryT.Name, tdT, props, NoRules.Instance, d.IndexDescriptor);
+                var editCtx = new TableEditContext(sem, new StoredUniqueProbe(cache, d, tdT, extent), 1033, hasRelationships: false, new TableFootprints(cache, d, tdT, extent));
+                using TableCursor cursor = TableCursor.Open(blobSource, d, tdT, extent, 0, out _)!;
+                using var frame = new EditFrame(editCtx, cursor, ws);
+                Assert.True(frame.AddNew().Succeeded);
+                Assert.True(frame.AssignNative(tdT.Columns[0], new NativeValue(NativeKind.Long) { Integer = id }).Succeeded);
+                if (b is not null)
+                {
+                    Assert.True(frame.AssignNative(tdT.Columns[1], new NativeValue(NativeKind.LongBinary) { Bytes = b }).Succeeded);
+                }
+                if (m is not null)
+                {
+                    Assert.True(frame.AssignNative(tdT.Columns[2], new NativeValue(NativeKind.Text) { Text = m }).Succeeded);
+                }
+                UpdateOutcome upd = frame.Update();
+                Assert.True(upd.Succeeded, upd.Detail);
+            }
+            return file.Snapshot();
+        }
+
+        // Exact 10 rows with ID=4 M="" matches ACE's kept snapshot with 0 findings.
+        byte[] matchedCandidate = BuildWithRow4Memo("");
+        NativeImageVerdict matched = NativeImageComparison.Compare(afterAppendBytes, matchedCandidate, d);
+        Assert.True(
+            matched.Status == ComparisonStatus.Matched && matched.Findings.Count == 0,
+            $"{afterAppendHandle}: status={matched.Status}; findings={string.Join("; ", matched.Findings.Select(f => $"{f.Severity}:{f.Code}@{f.Path}: {f.Message}"))}");
+
+        // Negative control: ID=4 with M=NULL reproduces the RowExcessInCandidate/RowMissingInCandidate fault on table[T].rows.
+        byte[] nullRow4Candidate = BuildWithRow4Memo(null);
+        NativeImageVerdict mismatched = NativeImageComparison.Compare(afterAppendBytes, nullRow4Candidate, d);
+        Assert.Equal(ComparisonStatus.Mismatched, mismatched.Status);
+        Assert.Contains(mismatched.Findings, f => f.Code == "RowExcessInCandidate" && f.Path == "table[T].rows");
+        Assert.Contains(mismatched.Findings, f => f.Code == "RowMissingInCandidate" && f.Path == "table[T].rows");
+    }
+
+    private sealed class NoRules : IMutationRuleBinder
+    {
+        public static readonly NoRules Instance = new();
+        public IFieldDefault? BindDefault(TableDefinition table, ColumnDescriptor column, string text, out string? notAdmitted) { notAdmitted = "no-default"; return null; }
+        public IMutationRule? BindFieldRule(TableDefinition table, ColumnDescriptor column, string text, out string? notAdmitted) { notAdmitted = "no-field-rule"; return null; }
+        public IMutationRule? BindTableRule(TableDefinition table, string text, out string? notAdmitted) { notAdmitted = "no-table-rule"; return null; }
     }
 }

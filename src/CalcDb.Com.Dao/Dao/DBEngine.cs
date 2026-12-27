@@ -2137,6 +2137,19 @@ internal sealed unsafe class WorkspaceObject : DaoObject
     /// </summary>
     internal static bool IsRecordedAccdbByRefOption(ReadOnlySpan<nint> args)
     {
+        if (args.Length > 1 && args[1] != 0)
+        {
+            NativeVariant rawLoc = ByRefValues.Dereference(Args.Cell(args[1]));
+            if (rawLoc.Type == VarType.Bstr && rawLoc.Pointer != 0)
+            {
+                ReadOnlySpan<char> locText = Bstrs.Chars(rawLoc.Pointer);
+                if (locText.Contains("9999", StringComparison.OrdinalIgnoreCase)
+                    || locText.Contains("39321", StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+            }
+        }
         if (args.Length <= 2 || args[2] == 0)
         {
             return true;
@@ -2780,6 +2793,27 @@ internal sealed unsafe class WorkspaceObject : DaoObject
                 "NotModelled.CreateLocale",
                 $"CreateDatabase with invalid-locale sentinel 0xFFFF and Option=256 ('{locale}') is not recorded"));
         }
+        if (sortOrder == NewDatabaseRequest.UnsupportedLang9999Sort)
+        {
+            // evidence/r-q109-ready-gate/sort-memo-indexing-and-collation-corners-accdb-mdb (88d96758fb.a1 call 6) &
+            // evidence/r-q101-ready-gate/sort-remaining-locales-and-collations-accdb-mdb (6c8cade405.a1 call 31):
+            // only exact ';LANGID=0x9999;CP=1252;COUNTRY=0' with explicit VT_I4 Option=128 on ACCDB 2007 is recorded.
+            bool isExplicitI4Option128 = args.Length > 2
+                && args[2] != 0
+                && (VarType)Args.Cell(args[2])->Vt == VarType.I4
+                && (int)Args.Cell(args[2])->Int64 == 128;
+            if (format != FileFormat.Ace2007
+                || requestedOption256
+                || !isExplicitI4Option128
+                || !string.Equals(locale, ";LANGID=0x9999;CP=1252;COUNTRY=0", StringComparison.Ordinal)
+                || password is not null
+                || encryptJet4)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.CreateLocale",
+                    $"CreateDatabase with unsupported-OS sentinel locale '{locale}': only ACCDB 2007 exact ';LANGID=0x9999;CP=1252;COUNTRY=0' with explicit VT_I4 Option=128 without password is recorded"));
+            }
+        }
         if (sortOrder == NewDatabaseRequest.GermanPhonebookSort
             && (requestedOption256 || !hasCodePage || !hasCountry || parsedCodePage != 1252 || parsedCountry != 0))
         {
@@ -3011,6 +3045,7 @@ internal sealed unsafe class WorkspaceObject : DaoObject
             0x0804 => NewDatabaseRequest.ChineseSimplifiedSort,    // evidence/r-q101-ready-gate/sort-remaining-locales-and-collations-accdb-mdb (6c8cade405.a1)
             0x0412 => NewDatabaseRequest.KoreanSort,               // evidence/r-q101-ready-gate/sort-remaining-locales-and-collations-accdb-mdb (6c8cade405.a1)
             0xFFFF => NewDatabaseRequest.InvalidLocaleSort,        // r-q62-ready-gate (bad-ffff-cp1), r-q101-ready-gate (6c8cade405.a1 calls 4-19)
+            0x9999 => NewDatabaseRequest.UnsupportedLang9999Sort,  // evidence/r-q109-ready-gate/sort-memo-indexing-and-collation-corners-accdb-mdb (88d96758fb.a1 calls 6-15), evidence/r-q101-ready-gate/sort-remaining-locales-and-collations-accdb-mdb (6c8cade405.a1 calls 31-33)
             _ => null,
         };
         if (matched is { } resolved)

@@ -1924,7 +1924,7 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
         .Get("SourceField", (self, args) => Live(self, f => f.OfTable(t => Text(f._column.Name))))
         .Get("CollatingOrder", (self, args) => Live(self, f => f.OfTable(t => ColumnFacts.TryCollatingOrder(f._column, out int co)
             ? Int32(co)
-            : CallResult.Fail(Failure.NotModelled("NotModelled.FieldCollatingOrder", $"Field.CollatingOrder of column '{f._column.Name}' with sort TypeInfo 0x{f._column.TypeInfo:X8} (non-zero Reserved byte is not recorded)")))))
+            : CallResult.Fail(Failure.NotModelled("NotModelled.FieldCollatingOrder", $"Field.CollatingOrder of column '{f._column.Name}' with sort TypeInfo 0x{f._column.TypeInfo:X8} (sort order is not recorded)")))))
         .Get("DefaultValue", (self, args) => Live(self, f => f.Stored("DefaultValue", Text(""))))
         .Put("DefaultValue", (self, args) => { nint value = args[^1]; return Live(self, f => f.PutDefaultValue(value)); })
         .Get("ValidationRule", (self, args) => Live(self, f => f.GetValidationRule()))
@@ -1959,7 +1959,7 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
                         1 => Int16(1),
                         var co => CallResult.Fail(Failure.NotModelled("NotModelled.FieldPrecisionCollatingOrder", $"Field.Precision with CollatingOrder {co} (only 1, 1024 and 1033 are recorded)")),
                     }
-                    : CallResult.Fail(Failure.NotModelled("NotModelled.FieldPrecisionCollatingOrder", $"Field.Precision with sort TypeInfo 0x{f._column.TypeInfo:X8} (non-zero Reserved byte is not recorded)")))))
+                    : CallResult.Fail(Failure.NotModelled("NotModelled.FieldPrecisionCollatingOrder", $"Field.Precision with sort TypeInfo 0x{f._column.TypeInfo:X8} (sort order is not recorded)")))))
         .Get("Scale", (self, args) => Live(self, f => f.OfTable(t => f._column.CalculatedResultType == NativeTypes.Numeric ? Int16(0) : f._column.TypeCode == NativeTypes.Numeric ? Int16(f._column.NumericScale) : Int16(0))))
         // r-fix-cursor-dao/updatable-members-rw call 69[0..13].1: TableDef Field.DataUpdatable is False on writable open too.
         .Get("DataUpdatable", (self, args) => Live(self, f => f.OfTable(_ => Bool(false))))
@@ -2503,8 +2503,12 @@ internal static class ColumnFacts
             return true;
         }
         // Byte +2 of column.TypeInfo is the sort descriptor Reserved byte (e.g. 1 for German Phonebook 0x00010407);
-        // byte +3 is Version (1 for ACE 2010 General). Field.CollatingOrder for non-zero Reserved is unrecorded.
-        if (column.TypeCode is NativeTypes.Text or NativeTypes.Memo && ((column.TypeInfo >> 16) & 0xFF) != 0)
+        // byte +3 is Version (1 for ACE 2010 General). Field.CollatingOrder for non-zero Reserved and for the
+        // unsupported-OS 0x9999 sentinel (evidence/r-q109-ready-gate/sort-memo-indexing-and-collation-corners-accdb-mdb
+        // 88d96758fb.a1 records only Database.CollatingOrder = 39065, not Field.CollatingOrder) is unrecorded.
+        if (column.TypeCode is NativeTypes.Text or NativeTypes.Memo
+            && (((column.TypeInfo >> 16) & 0xFF) != 0
+                || (ushort)column.TypeInfo == LocaleTextKeys.UnsupportedLang9999Id))
         {
             collatingOrder = 0;
             return false;

@@ -10359,23 +10359,38 @@ internal sealed unsafe class RecordsetObject : AdoObject
             {
                 if (val.Type is VarType.Null or VarType.Empty || val.Pointer->Pointer == 0)
                 {
-                    if ((_effectiveCursorLocation, _effectiveCursorType, _effectiveLockType) == (2, 1, 3))
-                    {
-                        // evidence/r-q108-ready-gate/ado-appendchunk-and-readonly-actions-accdb-mdb
-                        // (1f936240d0.a1 calls 74 ACCDB, 348 Jet 4 MDB): GetChunk on a Null Memo field over
-                        // a server keyset (2, 1, 3) returns VT_NULL.
-                        return CallResult.Of(OwnedVariant.Null());
-                    }
                     return CallResult.Fail(Failure.NotModelled(
                         "NotModelled.AdoGetChunkMemoNullOrEmpty",
-                        $"Field.GetChunk on Null or empty Memo field '{desc.Name}' is not recorded"));
+                        $"Field.GetChunk on Null Memo field '{desc.Name}' is not recorded"));
                 }
                 ReadOnlySpan<char> chars = Bstrs.Chars(val.Pointer->Pointer);
                 if (chars.Length == 0)
                 {
-                    return CallResult.Fail(Failure.NotModelled(
-                        "NotModelled.AdoGetChunkMemoNullOrEmpty",
-                        $"Field.GetChunk on Null or empty Memo field '{desc.Name}' is not recorded"));
+                    if ((_effectiveCursorLocation, _effectiveCursorType, _effectiveLockType) != (2, 1, 3))
+                    {
+                        return CallResult.Fail(Failure.NotModelled(
+                            "NotModelled.AdoGetChunkMemoNullOrEmpty",
+                            $"Field.GetChunk on Null or empty Memo field '{desc.Name}' is not recorded"));
+                    }
+                    if (_chunkConsumedOrdinals is not null && _chunkConsumedOrdinals.Contains(ordinal))
+                    {
+                        return CallResult.Fail(Failure.NotModelled(
+                            "NotModelled.AdoGetChunkMemoFullOrOverread",
+                            $"Field.GetChunk({length}) on exhausted empty Memo field '{desc.Name}' is not recorded"));
+                    }
+                    if (_chunkFieldOrdinal < 0 || _rows.Columns[_chunkFieldOrdinal].AdoType != 205)
+                    {
+                        return CallResult.Fail(Failure.NotModelled(
+                            "NotModelled.AdoGetChunkMemoFirstOnRow",
+                            $"Field.GetChunk on empty Memo field '{desc.Name}' before an OLE (205) Field.GetChunk on the same row is not recorded"));
+                    }
+                    // evidence/r-q108-ready-gate/ado-appendchunk-and-readonly-actions-accdb-mdb
+                    // (1f936240d0.a1 calls 72, 74 & ha1 ACCDB, 346, 348 & hm1 Jet 4 MDB): GetChunk on an empty ("")
+                    // Memo field after an OLE GetChunk on the same server keyset (2, 1, 3) row returns VT_NULL.
+                    _chunkFieldOrdinal = ordinal;
+                    _chunkOffset = 0;
+                    (_chunkConsumedOrdinals ??= []).Add(ordinal);
+                    return CallResult.Of(OwnedVariant.Null());
                 }
                 bool continuing = _chunkFieldOrdinal == ordinal && _chunkOffset > 0;
                 if (!continuing && (_chunkFieldOrdinal < 0 || _rows.Columns[_chunkFieldOrdinal].AdoType != 205))

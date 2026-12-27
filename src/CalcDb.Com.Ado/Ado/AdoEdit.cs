@@ -85,6 +85,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
     private HashSet<int>? _chunkNull;
     private HashSet<int>? _chunkEmpty;
     private HashSet<int>? _chunkEmptyBstr;
+    private HashSet<int>? _chunkFailedOddMemo;
     private HashSet<int>? _directPutColumns;
     internal Action<int>? OnPeerRowRemovedAt { get; set; }
     private RowReader? _reader;
@@ -268,6 +269,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         _chunkNull?.Clear();
         _chunkEmpty?.Clear();
         _chunkEmptyBstr?.Clear();
+        _chunkFailedOddMemo?.Clear();
         _directPutColumns?.Clear();
     }
 
@@ -938,6 +940,13 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         }
         ColumnDescriptor col = _columnMap[ordinal];
         bool editing = _frame is not null && _frame.Mode != EditMode.None;
+        if (editing && _chunkFailedOddMemo is not null && _chunkFailedOddMemo.Contains(ordinal))
+        {
+            failure = Failure.NotModelled(
+                "NotModelled.AdoFieldAppendChunkArg",
+                $"Field.Value/ActualSize read on Memo column '{col.Name}' during AddNew after a failed odd-byte UI1 AppendChunk is not recorded");
+            return null;
+        }
         if (!editing && !isClientCursor && IsOptimisticKeyset)
         {
             if (TryReadBufferedFetchedVariant(ordinal, out OwnedVariant? bufferedVal))
@@ -1009,6 +1018,13 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         }
         ColumnDescriptor col = _columnMap[ordinal];
         bool editing = _frame is not null && _frame.Mode != EditMode.None;
+        if (editing && _chunkFailedOddMemo is not null && _chunkFailedOddMemo.Contains(ordinal))
+        {
+            failure = Failure.NotModelled(
+                "NotModelled.AdoFieldAppendChunkArg",
+                $"Field.Value read on Memo column '{col.Name}' during AddNew after a failed odd-byte UI1 AppendChunk is not recorded");
+            return default;
+        }
         if (!editing && !isClientCursor && IsOptimisticKeyset)
         {
             if (TryReadBufferedFetchedVariant(ordinal, out OwnedVariant? bufferedVal))
@@ -1271,7 +1287,8 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             || (_chunkText is not null && _chunkText.ContainsKey(ordinal))
             || (_chunkNull is not null && _chunkNull.Contains(ordinal))
             || (_chunkEmpty is not null && _chunkEmpty.Contains(ordinal))
-            || (_chunkEmptyBstr is not null && _chunkEmptyBstr.Contains(ordinal)))
+            || (_chunkEmptyBstr is not null && _chunkEmptyBstr.Contains(ordinal))
+            || (_chunkFailedOddMemo is not null && _chunkFailedOddMemo.Contains(ordinal)))
         {
             refusal = Failure.NotModelled(
                 "NotModelled.AdoFieldPutAfterAppendChunk",
@@ -1560,6 +1577,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         _chunkNull?.Remove(ordinal);
         _chunkEmpty?.Remove(ordinal);
         _chunkEmptyBstr?.Remove(ordinal);
+        _chunkFailedOddMemo?.Remove(ordinal);
         (_directPutColumns ??= []).Add(ordinal);
         if (col.TypeCode == NativeTypes.ExtendedDateTime && incoming.Type == VarType.Bstr)
         {
@@ -2734,6 +2752,11 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkType", $"Field.AppendChunk on column '{col.Name}' (type {col.TypeCode}) is not recorded");
             return false;
         }
+        if (col.TypeCode == NativeTypes.Memo && _chunkFailedOddMemo is not null && _chunkFailedOddMemo.Contains(ordinal))
+        {
+            refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkArg", "Field.AppendChunk on Memo after a failed odd-byte UI1 AppendChunk in the same edit is not recorded");
+            return false;
+        }
         if (vt is VarType.Empty or VarType.I4)
         {
             if (_frame.Mode != EditMode.AddNew)
@@ -2996,9 +3019,26 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             }
             if ((byteLen & 1) != 0)
             {
+                if ((_chunkText is not null && _chunkText.ContainsKey(ordinal))
+                    || (_chunkNull is not null && _chunkNull.Contains(ordinal))
+                    || (_chunkEmpty is not null && _chunkEmpty.Contains(ordinal)))
+                {
+                    refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkArg", "Field.AppendChunk with odd-byte UI1 array on Memo after a prior chunk in the same edit is not recorded");
+                    return false;
+                }
                 // evidence/r-q108-ready-gate/ado-appendchunk-and-readonly-actions-accdb-mdb (1f936240d0.a1 calls 69,
-                // 70-74 ACCDB; 343, 344-348 Jet 4 MDB): odd-byte VT_ARRAY|VT_UI1 on Memo over a server keyset fails
-                // 0x80004005 (E_FAIL, Provider "Unspecified error", helpContext 1240640, Field IID) without poisoning AddNew.
+                // 70-74 & ha1 ACCDB; 343, 344-348 & hm1 Jet 4 MDB): odd-byte VT_ARRAY|VT_UI1 on a fresh Memo field
+                // during AddNew over a server keyset initializes the Memo field to empty string "" (persisted on
+                // subsequent Update() as a 0-byte empty string, NOT NULL) and fails 0x80004005 (E_FAIL, Provider
+                // "Unspecified error", helpContext 1240640, Field IID) without poisoning AddNew.
+                using OwnedVariant emptyText = OwnedVariant.FromText("");
+                EditOutcome initRes = _frame.Assign(col, in *emptyText.Pointer);
+                if (!initRes.Succeeded)
+                {
+                    MapAppendChunkAssignFailure(initRes, in *emptyText.Pointer, col, errorIid, out providerError, out refusal);
+                    return false;
+                }
+                (_chunkFailedOddMemo ??= []).Add(ordinal);
                 providerError = AdoSqlErrors.UnspecifiedErrorOn(errorIid);
                 return false;
             }

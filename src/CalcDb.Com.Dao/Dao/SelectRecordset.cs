@@ -8980,7 +8980,10 @@ internal sealed unsafe class SelectFieldObject : DaoObject
         {
             return ColumnFacts.TryCollatingOrder(sc.Column, out int co) ? co : null;
         }
-        return Recordset.Database.Header.SortOrder.Reserved == 0 ? Recordset.Database.Header.SortOrder.Identifier : null;
+        TextSortOrder dbSort = Recordset.Database.Header.SortOrder;
+        return dbSort.Reserved == 0 && dbSort != NewDatabaseRequest.UnsupportedLang9999Sort
+            ? dbSort.Identifier
+            : null;
     }
 
     private static PropertySpec[] BuildPropertySpecs(short fieldType)
@@ -9133,15 +9136,16 @@ internal sealed unsafe class SelectFieldObject : DaoObject
                 ? Int32(co)
                 : CallResult.Fail(Failure.NotModelled(
                     "NotModelled.FieldCollatingOrder",
-                    $"Field.CollatingOrder of column '{sc.Column.Name}' with sort TypeInfo 0x{sc.Column.TypeInfo:X8} (non-zero Reserved byte is not recorded)"));
+                    $"Field.CollatingOrder of column '{sc.Column.Name}' with sort TypeInfo 0x{sc.Column.TypeInfo:X8} (sort order is not recorded)"));
         }
-        if (Recordset.Database.Header.SortOrder.Reserved == 0)
+        TextSortOrder dbSort = Recordset.Database.Header.SortOrder;
+        if (dbSort.Reserved == 0 && dbSort != NewDatabaseRequest.UnsupportedLang9999Sort)
         {
-            return Int32(Recordset.Database.Header.SortOrder.Identifier);
+            return Int32(dbSort.Identifier);
         }
         return CallResult.Fail(Failure.NotModelled(
-            "NotModelled.FieldProperties.CollatingOrder",
-            $"Field.CollatingOrder of {Column.Name} (not recorded)"));
+            "NotModelled.FieldCollatingOrder",
+            $"Field.CollatingOrder of {Column.Name} with sort order {dbSort} (not recorded)"));
     }
 
     private CallResult DirectPrecision()

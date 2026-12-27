@@ -660,7 +660,16 @@ internal sealed unsafe class DatabaseObject : DaoObject
     {
         if (Header.SortOrder.Reserved == 0)
         {
-            return Int32(Header.SortOrder == NewDatabaseRequest.InvalidLocaleSort ? 65279 : Header.SortOrder.Identifier);
+            // evidence/r-q62-ready-gate/create-locale-remaining-and-lu-accdb & evidence/r-q101-ready-gate/sort-remaining-locales-and-collations-accdb-mdb (6c8cade405.a1 calls 5, 13):
+            // 0xFFFF reports 65279 (0xFEFF).
+            // evidence/r-q109-ready-gate/sort-memo-indexing-and-collation-corners-accdb-mdb (88d96758fb.a1 call 8) &
+            // evidence/r-q101-ready-gate/sort-remaining-locales-and-collations-accdb-mdb (6c8cade405.a1 call 32):
+            // 0x9999 reports 39065 (0x9899).
+            return Int32(Header.SortOrder == NewDatabaseRequest.InvalidLocaleSort
+                ? 65279
+                : Header.SortOrder == NewDatabaseRequest.UnsupportedLang9999Sort
+                    ? 39065
+                    : Header.SortOrder.Identifier);
         }
         if (Header.SortOrder == NewDatabaseRequest.GermanPhonebookSort)
         {
