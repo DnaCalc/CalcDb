@@ -129,7 +129,8 @@ public sealed class Wave139CompactAndCatalogR81R83Tests
         Assert.False(accdbToMdb.Succeeded);
         Assert.Equal("NotModelled.CompactDroppedColumns", accdbToMdb.NotModelledTag);
 
-        // 3. ACCDB table with dropped column AND MR2 LvProp (NOT NULL) -> NotModelled.CompactDroppedColumns.
+        // 3. ACCDB table with dropped column AND live-column MR2 LvProp (NOT NULL on kept Id) now compacts cleanly
+        //    (evidence/r-q114-engine-edges/compact-multipage-tdef-and-calcmemo-accdb 3786ef449a.a1 DropPropT).
         byte[] accdbLvPropDrop = RunSchema(accdbBase, s =>
         {
             s.Exec((w, ws, _) => w.CreateTable(ws, new CreateTableRequest(
@@ -139,10 +140,33 @@ public sealed class Wave139CompactAndCatalogR81R83Tests
             s.Exec((w, ws, _) => w.AlterDropColumn(ws, new AlterDropColumnRequest("T", "DropMe", SchemaRoute.Sql), FixedDateBits));
         });
         CompactResult lvPropRes = DatabaseCompactor.Compact(accdbLvPropDrop, new CompactRequest(FileFormat.Ace2007, CreationDateBits: FixedDateBits), D);
-        Assert.False(lvPropRes.Succeeded);
-        Assert.Equal("NotModelled.CompactDroppedColumns", lvPropRes.NotModelledTag);
+        Assert.True(lvPropRes.Succeeded, $"{lvPropRes.FailureKind} {lvPropRes.NotModelledTag} {lvPropRes.Detail}");
+        Assert.Empty(Inspector.Inspect(lvPropRes.Image!, D).Problems);
 
-        // 4. ACCDB table with dropped column AND FK relationship -> NotModelled.CompactDroppedColumns.
+        // 3b. ACCDB table with dropped column AND a stale ColumnValues MR2 LvProp map naming a non-live column
+        //     stays refused as NotModelled.CompactDroppedColumns (only live-column ColumnValues and ObjectValues
+        //     are recorded in 3786ef449a.a1 DropPropT / b99afe390d.a1).
+        byte[] accdbStaleLvPropDrop = (byte[])accdbLvPropDrop.Clone();
+        {
+            using var staleFile = new MemoryDatabaseFile(accdbStaleLvPropDrop, D.PageSize);
+            var staleCache = new PageCache(staleFile, staleFile.Incarnation, D.PageSize, 64);
+            CatalogSnapshot staleCat = CatalogBootstrap.Open(staleCache, D, staleFile.PageCount, out _, readProperties: true)!;
+            CatalogEntry tEntry = staleCat.Entries.Single(e => e.Name == "T");
+            Assert.NotNull(tEntry.Properties);
+            int blobOffset = accdbStaleLvPropDrop.AsSpan().IndexOf(tEntry.Properties);
+            Assert.True(blobOffset > 0);
+            byte[] idUtf16 = System.Text.Encoding.Unicode.GetBytes("Id");
+            byte[] staleUtf16 = System.Text.Encoding.Unicode.GetBytes("Zz");
+            int nameRel = accdbStaleLvPropDrop.AsSpan(blobOffset, tEntry.Properties.Length).IndexOf(idUtf16);
+            Assert.True(nameRel >= 0);
+            staleUtf16.CopyTo(accdbStaleLvPropDrop.AsSpan(blobOffset + nameRel, staleUtf16.Length));
+        }
+        Assert.Empty(Inspector.Inspect(accdbStaleLvPropDrop, D).Problems);
+        CompactResult staleLvPropRes = DatabaseCompactor.Compact(accdbStaleLvPropDrop, new CompactRequest(FileFormat.Ace2007, CreationDateBits: FixedDateBits), D);
+        Assert.False(staleLvPropRes.Succeeded);
+        Assert.Equal("NotModelled.CompactDroppedColumns", staleLvPropRes.NotModelledTag);
+
+        // 4. ACCDB table with dropped column AND FK relationship now compacts cleanly (3786ef449a.a1 DropPropT).
         byte[] accdbFkDrop = RunSchema(accdbBase, s =>
         {
             s.Exec((w, ws, _) => w.CreateTable(ws, new CreateTableRequest(
@@ -159,8 +183,8 @@ public sealed class Wave139CompactAndCatalogR81R83Tests
             s.Exec((w, ws, _) => w.AlterDropColumn(ws, new AlterDropColumnRequest("C", "DropMe", SchemaRoute.Sql), FixedDateBits));
         });
         CompactResult fkRes = DatabaseCompactor.Compact(accdbFkDrop, new CompactRequest(FileFormat.Ace2007, CreationDateBits: FixedDateBits), D);
-        Assert.False(fkRes.Succeeded);
-        Assert.Equal("NotModelled.CompactDroppedColumns", fkRes.NotModelledTag);
+        Assert.True(fkRes.Succeeded, $"{fkRes.FailureKind} {fkRes.NotModelledTag} {fkRes.Detail}");
+        Assert.Empty(Inspector.Inspect(fkRes.Image!, D).Problems);
 
         // 5. ACCDB table with dropped column AND calculated column: attached calculated Fields.Append upgrades
         //    page 0 offset 0x14 to Ace2010 (0x03; evidence/r-q97-ready-gate/compact-repair-and-encrypted-compact-kept-pages-accdb-mdb

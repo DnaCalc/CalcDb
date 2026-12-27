@@ -2991,11 +2991,14 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         if (_statement is not null
             && _statementHasOwnLevel
             && _frames.Count > _statementExternalDepth
-            && top.ConsumedAutoNumbers?.Values.Any(m => m.Reseed) == true)
+            && top.ConsumedAutoNumbers?.Values.Any(m => m.Reseed) == true
+            && !IsRecordedDepth1AccdbExplicitInsertSelectStatement(top))
         {
-            // No record observes a committed multi-row INSERT ... SELECT with explicit AutoNumber values below the
-            // counter (r-q27 exp-gap-5/10 are single-row INSERT VALUES; r-q29 exp-sel-below-* and r-q45
-            // rb-exp-an-begintrans-* all roll back their statement level on 3022).
+            // Committed multi-row INSERT ... SELECT with explicit AutoNumber values below the counter is recorded for
+            // depth-1 BeginTrans on existing ACCDB pages under unit increment
+            // (evidence/r-q114-engine-edges/insert-select-explicit-autonumber-accdb 5a57fa00d9.a1 calls 22..39).
+            // Autocommit depth-0 multi-row below-counter commits, Jet 4 MDB, new-page, non-unit increment, and nested
+            // depth >= 2 remain refused by name.
             return DiscardRefusedFrame(
                 top,
                 MutationOpen.AutoNumberReseed,
@@ -3318,7 +3321,12 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             parent.StatementCount += top.StatementCount;
             parent.HasNonInsertSelectWork |= top.HasNonInsertSelectWork;
             parent.HasAutoNumberTarget |= top.HasAutoNumberTarget;
-            bool cleanExplicitStatement = _statement is not null
+            // evidence/r-q114-engine-edges/insert-select-explicit-autonumber-accdb (5a57fa00d9.a1 calls 22..39):
+            // depth-1 BeginTrans ACCDB multi-row explicit AutoNumber INSERT ... SELECT on existing pages preserves its
+            // reached AutoNumber mark into level 1 so both outer CommitTrans and outer Rollback persist last_explicit + 1.
+            bool preserveRecordedExplicitStatement = IsRecordedDepth1AccdbExplicitInsertSelectStatement(top);
+            bool cleanExplicitStatement = !preserveRecordedExplicitStatement
+                && _statement is not null
                 && _statementHasOwnLevel
                 && top.ConsumedAutoNumbers?.Values.Any(m => m.Explicit) == true;
             parent.MergeAutoNumbersFrom(top, cleanExplicitStatement ? "an explicit AutoNumber" : null);
@@ -3789,6 +3797,31 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                 callback(cache, (uint)page, (uint)d.TableDef.AutoNumber.Read(pin.Bytes));
             }
         }
+    }
+
+    private bool IsRecordedDepth1AccdbExplicitInsertSelectStatement(ExplicitFrame top)
+    {
+        if (_statement is null
+            || !_statementHasOwnLevel
+            || _statementExternalDepth != 1
+            || top.HasGeneratedAutoNumber
+            || top.Changes.Count <= 1
+            || top.ConsumedAutoNumbers is not { Count: > 0 } marks)
+        {
+            return false;
+        }
+        foreach (((PageCache cache, _), AutoNumberMark mark) in marks)
+        {
+            if (AccdbHeader(cache) is not true
+                || mark.Increment != 1
+                || !mark.Explicit
+                || mark.Unrecorded is not null
+                || TookGlobalMapPage(top, cache))
+            {
+                return false;
+            }
+        }
+        return true;
     }
 
     /// <summary>

@@ -2509,6 +2509,15 @@ internal sealed unsafe class RecordsetObject : AdoObject
         }
     }
 
+    internal bool IsAtEof
+    {
+        get
+        {
+            SyncClientBatchPosition();
+            return _eof;
+        }
+    }
+
     internal int CurrentViewPosition
     {
         get

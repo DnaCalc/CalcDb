@@ -314,8 +314,11 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         }
     }
 
+    private bool _lockEditsChangedDuringEdit;
+
     private void DiscardEditFrame()
     {
+        _lockEditsChangedDuringEdit = false;
         _frame?.Discard();
         ReleaseExternalEditLock(transferToTransaction: false);
     }
@@ -2732,13 +2735,20 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.Edit.LockEditsType", $"LockEdits put on a type {RecordsetType} SELECT recordset (not recorded)"));
         }
-        if (HasPendingEdit)
+        if (HasPendingEdit && (_joinFrames is not null || _distinctRowEditSource >= 0 || _isUpdatableJoin))
         {
-            return CallResult.Fail(Failure.NotModelled("NotModelled.Edit.LockEditsDuringEdit", "LockEdits put with an edit pending on a SELECT recordset (not recorded)"));
+            return CallResult.Fail(Failure.NotModelled("NotModelled.Edit.LockEditsDuringEdit", "LockEdits put with an edit pending on a multi-table SELECT recordset (not recorded)"));
         }
         if (Args.TypeOf(value) != VarType.Bool || Args.Bool(value, omitted: false) is not bool pessimistic)
         {
             return CallResult.Fail(Failure.NotImplemented("LockEdits put of a value that is not Boolean"));
+        }
+        // evidence/r-q114-engine-edges/dao-getrows-unshrunk-and-lockedits-accdb (f7d888ee03.a1 calls 38..60):
+        // Single-table SELECT dynaset (type 2) accepts Boolean LockEdits puts during active Edit and AddNew,
+        // preserving EditMode (1 or 2) and allowing AddNew + LockEdits change + Update to succeed.
+        if (_frame is { Mode: EditMode.Edit } && pessimistic != _pessimistic)
+        {
+            _lockEditsChangedDuringEdit = true;
         }
         _pessimistic = pessimistic;
         if (_frame is { } frame)
@@ -5441,6 +5451,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     /// <summary>MoveFirst/MoveLast/MoveNext/MovePrevious/Move discard any pending Edit or AddNew (CUR-EDIT, option-join-addnew-delete #33).</summary>
     private CallResult? DiscardPendingEdit()
     {
+        _lockEditsChangedDuringEdit = false;
         if (_frame is { } frame)
         {
             frame.Discard();
@@ -6423,6 +6434,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         CallResult editRes = EditPublication.Of(frame.Edit(), Database);
         if (editRes.Failure is null)
         {
+            _lockEditsChangedDuringEdit = false;
             if (acquiredExternalPage is ulong newlyLocked)
             {
                 ReleaseExternalEditLock(transferToTransaction: false);
@@ -7241,6 +7253,12 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             return refused;
         }
         EditMode mode = frame.Mode;
+        if (mode == EditMode.Edit && _lockEditsChangedDuringEdit)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.Edit.UpdateAfterLockEditsChange",
+                "Update after changing LockEdits during a pending Edit on a SELECT dynaset (not recorded; r-q114-engine-edges/dao-getrows-unshrunk-and-lockedits-accdb ends Edit with CancelUpdate)"));
+        }
         if (_appendOnly && mode == EditMode.AddNew && Database.Workspace.Transactions.Depth > 0)
         {
             return CallResult.Fail(Failure.NotModelled(
@@ -7610,6 +7628,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         CallResult result = EditPublication.Of(frame.CancelUpdate());
         if (result.Failure is null)
         {
+            _lockEditsChangedDuringEdit = false;
             ReleaseExternalEditLock(transferToTransaction: false);
             DiscardComplexChildStage();
             _pendingEditSurvivedCommit = false;

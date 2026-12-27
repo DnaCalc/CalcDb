@@ -69,12 +69,13 @@ public sealed class Wave140SwitchAndTrigFinancialTests
         AssertBindAce("Switch(False, 1, False, 2, False, 3, False, 4, False, 5, False, 6, True)", 3075);
         AssertEvalAce("Switch()", 5);
 
-        // 14..38 args in Query keep NotModelled.SwitchArityLimit; 40 args keeps 3075 Expression too complex.
-        string switch14 = "Switch(" + string.Join(", ", Enumerable.Range(1, 7).Select(i => $"False, {i}")) + ")";
-        string switch38 = "Switch(" + string.Join(", ", Enumerable.Range(1, 19).Select(i => $"False, {i}")) + ")";
+        // evidence/r-q114-engine-edges/expr-nesting-and-getstring-accdb (97bcd163cb.a1 calls 90..105):
+        // Switch in Query admits up to 14 pairs (28 args) and fails 3075 Expression too complex at >= 15 pairs (30+ args).
+        string switch28 = "Switch(" + string.Join(", ", Enumerable.Range(1, 13).Select(i => $"False, 'S{i}'")) + ", True, 'S14')";
+        string switch30 = "Switch(" + string.Join(", ", Enumerable.Range(1, 15).Select(i => $"False, {i}")) + ")";
         string switch40 = "Switch(" + string.Join(", ", Enumerable.Range(1, 20).Select(i => $"False, {i}")) + ")";
-        AssertBindOpen(switch14, "NotModelled.SwitchArityLimit", QueryContext);
-        AssertBindOpen(switch38, "NotModelled.SwitchArityLimit", QueryContext);
+        AssertText(switch28, "S14");
+        AssertBindAce(switch30, 3075, QueryContext, ExpressionMessages.ExpressionTooComplex);
         AssertBindAce(switch40, 3075, QueryContext, ExpressionMessages.ExpressionTooComplex);
 
         // Negative boundary (Entry 101): non-Query contexts (Find/ValidationRule/DefaultValue) stay capped at 6 args

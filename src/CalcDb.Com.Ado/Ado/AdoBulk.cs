@@ -305,9 +305,15 @@ internal static unsafe class AdoBulk
             return CallResult.Fail(delimFail!);
         }
 
+        if (rs.IsAtEof)
+        {
+            // evidence/r-q114-engine-edges/expr-nesting-and-getstring-accdb (97bcd163cb.a1 calls 131, 136):
+            // GetString at EOF after reading all rows or on an empty recordset (WHERE 1=0) fails 0x800A0BCD (NoCurrentRecord).
+            return rs.FailNoCurrentRecord();
+        }
         if (rs.IsAtBofOrEof)
         {
-            return CallResult.Fail(Failure.NotImplemented("Recordset.GetString at BOF/EOF (not recorded)"));
+            return CallResult.Fail(Failure.NotImplemented("Recordset.GetString at BOF without EOF (not recorded)"));
         }
 
         int startIndex = rs.CurrentViewPosition;
@@ -439,10 +445,9 @@ internal static unsafe class AdoBulk
         {
             // Early-bound ADODB._Recordset::GetString declares defaultvalue("") for ColumnDelimeter, RowDelimeter,
             // and NullExpr (Ado.g.cs:317, from evidence/r-str-ado-act/ado-describe): empty or null BSTR selects ADO's
-            // default ("\t", "\r", ""), matching DispInvoke's filling of omitted arguments
-            // (evidence/r-str-ado-act/ado-bulk call 23, evidence/r-fix-wire-ado/ado-bulk-elements call 44).
-            // Note: explicit late-bound GetString(2, -1, "", "", "") is unprobed separately, but routes through the
-            // same dual vtable entry in msado15.dll.
+            // default ("\t", "\r", ""), matching both omitted arguments (evidence/r-str-ado-act/ado-bulk call 23,
+            // evidence/r-fix-wire-ado/ado-bulk-elements call 44) and explicit late-bound GetString(2, -1, "", "", "")
+            // (evidence/r-q114-engine-edges/expr-nesting-and-getstring-accdb 97bcd163cb.a1 call 124).
             if (deref.Pointer == 0)
             {
                 return true;

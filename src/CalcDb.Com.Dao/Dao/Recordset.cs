@@ -1756,10 +1756,10 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         {
             return Fail(3251, DaoErrors.NotSupportedForType);
         }
-        if (_frame is { Mode: EditMode.AddNew })
-        {
-            return CallResult.Fail(Failure.NotModelled("NotModelled.Edit.LockEditsDuringAddNew", "LockEdits put during AddNew (not recorded)"));
-        }
+        // evidence/r-def-cursor-dao/lockedits-put-after-open and
+        // evidence/r-q114-engine-edges/dao-getrows-unshrunk-and-lockedits-accdb (f7d888ee03.a1 calls 65..74):
+        // Table-type (1) and dynaset (2) accept Boolean LockEdits puts both before and during active Edit or AddNew,
+        // updating _pessimistic and EditFrame.LockEdits while preserving EditMode (1 or 2).
         if (Args.Bool(value, omitted: true) is not bool pessimistic)
         {
             return CallResult.Fail(Failure.NotImplemented("LockEdits put of a value that is not Boolean"));
