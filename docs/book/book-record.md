@@ -1,19 +1,18 @@
 # The Book of CalcDb — working record
 
-Book **v1.1** · 2026-11-16 · [Release record](00-book-release.md).
+Book **v1.2** · 2026-12-27 · [Release record](00-book-release.md).
 
 ## Current state
 
-- **v1.1 design manuscript:** current scope, contracts, mechanisms, sources and experiment specifications; native/runtime experiments remain unexecuted.
-- Scope: [00-scope.md](00-scope.md), §§S1–S7; PRD-01–09 and PRW-01–58 accepted, PRW-37 dropped; current OWNERACCESS/MSPersist corrections govern.
-- Baseline: released v1.0; current scope/decisions/work-list identities are in A-01, including updated work.md PRW-01–58.
-- Oracle reports: ACEDAO.DLL **16.0.20527.20016** originally; PRD-02 separately reports Office C2R **16.0.20527.20150** Apartment registration; actual loaded identities remain capture inputs. [U-OWNER-ACE, U-PRD-01-09]
-- Windows x64; installed **.NET Framework 4.8-family** and **.NET 10 LTS** are separate client lanes. [U-OWNER-NET]
-- Shared value: current platform Automation VARIANT and real BSTR; **24-byte VARIANT on Windows x64**, also used by CalcVBA.
-- Figures are rendered by the PDF build; hypotheses/constructed examples retain their technical evidence labels; no native experiment is run during book revision.
-- First implementation evidence remains W-01/R-ORACLE-1; external inputs and purposes are in II-16 §24.
-- Provenance: owner facts cite A-01 owner-input rows, scope, decisions or work. U, U-V11-PLAN and U-V11-R2 are retired; conversation text is not a source.
-- Verification: A-03 records the v1.1 reconciliation of 83 requirements, nine criteria, 23 review-named gaps and all 58 PRW dispositions, with PRW-37 dropped. RQ-TYPE-01 remains a named design gap; ADO-ASYNC retains its possible blocking-call conflict; criteria 6 and 7 retain the PRD-07/08 acceptance and unexpanded-selector limits. The supplied A-04 remains a review of v1.0.
+- **v1.2 empirically grounded design manuscript:** language-neutral systems-language specification targeting **C#/.NET 11** and **Rust** as peer implementation targets. Core Part I/II chapters (32 chapters) remain a 100% pure ACE-compatible specification, with brief seam pointers to the formally demarcated Extension Addendum [A-04](A-04-large-file-mode.md) (64 GiB `.accdb` Large-File Mode).
+- Scope: [00-scope.md](00-scope.md), §§S1–S7; v1.1 `PRD-01–09` / `PRW-01–58` (PRW-37 dropped) and v1.2 `PRD-v1.2-01–08` / `CR-v1.2-01–38` govern. `W-11`/`W-12` (full multi-user `.laccdb`/`.ldb` + Linux `F_OFD_*`), Linux x64, and `W-L1`–`W-L6` are promoted into v1.2 scope; WASM (`wasm32`, `R-WASM-1`) remains an active v1.2 target (NetWasm for C#/.NET; native `wasm32` for Rust).
+- Sealed empirical baseline: **`5,438` sealed JSON ACE 16 captures across `186` folders** (`evidence/`), including all `12/12` `R-LARGE-1` probes + live-peer seal discriminator (`evidence/r-large-1/`), captured against real Windows x64 Office Click-to-Run ACE 16 module builds (`ACEDAO`/`ACECORE`/`ACEES`/`ACEWSTR` `16.0.20527.20196` → `16.0.20729.20116`, `ACEERR` `16.0.20527.20016`, `ACEINTL` `16.0.20326.20022`, plus live Access 16 `16.0.20729.20116` for `R-UDF-1`). All `81/81` v1.1 slices have working realizations in C#/.NET 11 (`CalcDb v1.1.0` verified in Excel 16 x64 and Linux x64 `.NET 11`).
+- Explicitly still unexecuted experiments: live browser `R-WASM-1` (OPFS/SAB/Web Locks), live `odbc32.dll` Driver Manager `R-ODBC-1`, and hardware power-loss / kernel-driver `R-CRASH-1` cuts (process-kill and write/flush reconstruction are executed).
+- Platforms and client lanes: Windows x64 (`.NET Framework 4.8`-family, modern `.NET 10 LTS / 11`, Excel/Access VBA, x64 `.xll`), Linux x64 (`pread`/`pwrite` + `F_OFD_SETLK`), and `wasm32` (NetWasm for C#, native `wasm32` for Rust).
+- Shared value: platform Automation `VARIANT` and real `BSTR` (**24-byte `VARIANT` on Windows x64**; target-ABI `16-byte` ILP32 on `wasm32`), also used by CalcVBA; Windows C# uses `oleaut32.dll` directly, backed off Windows by the CalcVBA shared `oleaut32`-compatible subset brief. Transcendentals match ACE 16 SSE2 bit patterns via MIT-licensed `AMD win-libm`.
+- COM registration & adapters: DAO, ADO, OLE DB and ODBC are **permanent peer adapters** over common core/metadata services. Windows activation uses **dual-pair TypeLibs** (`CalcDb.Dao.tlb`/`CalcDb.Adodb.tlb` Own default + `.compat.tlb` for SxS/host-intercept/HKCU switcher).
+- Closed v1.1 gaps: `RQ-TYPE-01` (`DATETIME2` 42-byte layout, scale-0 dynaset form, ISO BSTR, `CStr` `0x800A0BFF`, year bounds), `ADO-ASYNC` under `D-CALL-1` (synchronous calls block; explicit `adAsync*` returns `adStateExecuting` with `Cancel()` and `ExecuteComplete`), and `II-09 §2` default DAO open lease (superseded by full `.laccdb`/`.ldb` shared admission).
+- Verification: [A-03](A-03-reconciliation-audit.md) reconciles all `83` core ACE requirement rows + `6` demarcated `RQ-LARGE-01`–`06` extension rows, the nine criteria, `RC-01`–`39` (preserved) + `RC-40`–`56` (appended), and mechanical verification via `tools/verify-book.ps1` + `book-manifest.v1.2.json`. The supplied `A-04-review.claude-fable-5.2.v1.0.md` remains a historical review of v1.0.
 - Version policy: generic patch/minor/major manuscript rules; stable IDs and short release entries ([policy](00-book-release.md)).
 
 ## Contents and estimates
@@ -43,7 +42,7 @@ Part I ≈ **68.3 pages**; Part II ≈ **560.3**. Appendices separate: A-01 sour
 
 ## Scope owner index
 
-All **83** stable IDs retained; owner applies to I and II. Full behavior/phase/support map: I-16. Exact owning sections and recorded audit results: [A-03](A-03-reconciliation-audit.md). Its current outcomes distinguish supplied designs and scope boundaries from the retained Date/Time Extended gap, ADO-ASYNC conflict and implementation-defined crash/completed-write acceptance. Native/runtime experiments remain unexecuted.
+All **83** stable core ACE requirement IDs are retained (owner applies to I and II); the **6** opt-in Large-File Mode extension requirements (`RQ-LARGE-01`–`06`) are owned by Extension Addendum [A-04](A-04-large-file-mode.md). Full behavior/phase/support map: [I-16](I-16-development.md). Exact owning sections and recorded audit results: [A-03](A-03-reconciliation-audit.md). In v1.2, `RQ-TYPE-01` (`DATETIME2`) and `ADO-ASYNC` are empirically closed; `5,438` ACE 16 captures are sealed while `R-WASM-1`, `R-ODBC-1` Driver Manager, and power-loss `R-CRASH-1` remain unexecuted.
 
 | Owner | Requirement IDs |
 | --- | --- |
@@ -63,6 +62,7 @@ All **83** stable IDs retained; owner applies to I and II. Full behavior/phase/s
 | 14 | RQ-PROD-06, RQ-LATE-01, RQ-LATE-02, RQ-LATE-03, RQ-LATE-04, RQ-LATE-05, RQ-LATE-06 |
 | 15 | RQ-SRC-03, RQ-ORACLE-01, RQ-ORACLE-02, RQ-ORACLE-03, RQ-ORACLE-04, RQ-SIM-01, RQ-SIM-02, RQ-PERF-01, RQ-PERF-02, RQ-LEDGER-01, RQ-ORACLE-05, RQ-TEST-01 |
 | 16 | RQ-PROCESS-01, RQ-DEV-01, RQ-DEV-02 |
+| A-04 *(Extension Addendum)* | RQ-LARGE-01, RQ-LARGE-02, RQ-LARGE-03, RQ-LARGE-04, RQ-LARGE-05, RQ-LARGE-06 |
 
 
 ## Decisions
@@ -72,35 +72,36 @@ Status labels match chapters; reasons/conditions/reopening rules live there and 
 | ID | Status | Current choice / next probe | Owners |
 | --- | --- | --- | --- |
 | D-ARCH-1 | Decided | One format, ISAM, evaluator, oracle and harness. | 01,07,11,12 |
-| D-VALUE-1 | Decided representation; provisional package | Current platform VARIANT/BSTR; 24-byte Windows x64; structural copies and actual services checked by I-FOUNDATION-1. | 02,10,13 |
-| D-STRING-1 | Provisional | Pinned fields; owned BSTR results; direct output versus bounded decode reuse, R-STRING-1. | 02,03,07,12 |
-| D-FMT-1 | Recommended | One page/row/value/map/index/key/catalog/property description and creation recipes; R-FMT-1/2/CAT-NEW. | 04,06 |
-| D-OPAQUE-1 | Recommended | Preserve unknown bytes and references; preflight unsafe relocation before mutation. | 04,06,14 |
-| D-PAGER-1 | Recommended | Buffered positioned VFS; image keys/source permits, stable pins, private images and bounded spill. | 03,08,09 |
-| D-SORT-1 | Decided inventory; provisional encoder | General family; exact Jackcess/derived tables and native checks; other indexed Text key paths refused. | 05,10,11 |
-| D-INDEX-1 | Provisional | High fences, stable root, byte-balanced split and empty-only removal; R-FMT/CURSOR/CRASH. | 03,04,05,07,08,16 |
-| D-CATALOG-1 | Recommended | Typed native catalog, preserved property/query records and synthesized initial images; R-CAT-1/CAT-NEW. | 06,11,12 |
-| D-CURSOR-1 | Provisional | Root/occurrence identity, explicit cursor policies, family bookmarks and owned edit/constraint work; R-CURSOR branches. | 07,12 |
-| D-TXN-1 | Provisional | Concurrent local lockers, finite native conflicts and fresh-base resolution; private rollback preserves siblings. | 08,12 |
-| D-WRITE-1 | Provisional | One final image/page first; DATA/INDEX/map-order and COMMIT/OP/BEHIND branches; REPEAT fallback. | 03,04,08,09,16 |
+| D-VALUE-1 | Decided | Platform VARIANT/BSTR (24 B Windows x64; target-ABI `16 B` wasm32); Windows C# uses `oleaut32.dll`, backed off Windows by CalcVBA shared subset; `DATETIME2` 42-byte layout & `AMD win-libm` transcendentals empirically qualified. | 02,10,13 |
+| D-STRING-1 | Observed / Decided | Pinned fields; owned BSTR results; direct output with bounded decode reuse verified on DAO read loop (`R-STRING-1`). | 02,03,07,12 |
+| D-FMT-1 | Observed / Decided | One page/row/value/map/index/key/catalog/property description and creation recipes (`R-FMT-1/2`, `CAT-NEW`, `134`+ fixtures); `0x6E..0x71` sort descriptor and `ResultType` native type codes qualified. | 04,06 |
+| D-OPAQUE-1 | Observed / Decided | Preserve unknown bytes and references; preflight unsafe relocation before mutation (`R-PRESERVE-1`, `calls.structural@2`). | 04,06,14 |
+| D-PAGER-1 | Observed / Decided | Buffered positioned VFS (`Win32` + Linux `pread`/`pwrite`); demand-allocated `PageCache` (`64`-frame lazy blocks, `dbMaxBufferSize`), stable pins, private images and bounded spill. | 03,08,09 |
+| D-SORT-1 | Decided | General family + 15+ empirically verified international collations + `;LANGID=0x9999` + Memo 255-unit prefix indexing; exact Jackcess/derived tables; full-byte long-key CRC; unmodelled orders refuse `NotModelled.SortOrder`. | 05,10,11 |
+| D-INDEX-1 | Observed / Decided | High fences, stable root, byte-balanced split, empty-only removal, native short-prefix selection (`F-58` constructed prefixes vs native leaves), and `3022` split-rollback 2-page holes (`r-q113`). | 03,04,05,07,08,16 |
+| D-CATALOG-1 | Observed / Decided | Typed native catalog, preserved property/query records, `MSysObjects.LvProp` spill rules (`r-q113`), and synthesized initial images (`R-CAT-1/CAT-NEW`). | 06,11,12 |
+| D-CURSOR-1 | Observed / Decided | Root/body/occurrence identity; plain-table snapshot incremental whole-row population (`r-q12`), `Move*` clears `NoMatch` (`c1/pos-find`), composite index seek pushdown (`r-q105`), `GetRows` large blocks (`65,536`). | 07,12 |
+| D-TXN-1 | Observed / Decided | Concurrent local lockers, finite native conflicts and fresh-base resolution; private rollback preserves siblings; `750 ms` shared ACCDB burst (`r-q113`). | 08,12 |
+| D-WRITE-1 | Observed (process-kill); power-loss open | One final image/page per publication unit; `calls.structural@2` 4-view verification + `verify-ace`; process-kill & write/flush reconstruction executed, hardware power-loss open. | 03,04,08,09,16 |
 | D-UNDO-1 | Decided | ACE-first baseline and exact conditional recovery predicate retained as U-OWNER-RECOVERY; no planned optional implementation. | 03,08,09,15,16 |
 | D-UNDO-2 | Retired | Unplanned idea only; protocol/card/slice removed; reconsider after real programs show a useful window. | 03,08,15,16 |
-| D-LOCK-1 | Decided scope; provisional protocol | Four steps fixed; authority-bound coarse leases, then captured read/publication profiles; R-LOCK-1/2/3/4. | 03,08,09 |
-| D-SNAPSHOT-1 | Decided target; provisional mechanism | ACE in-process semantics; separate lockers, native conflicts/retries and fresh-base rebase; external roles later. | 03,07,08,09 |
-| D-CALL-1 | Decided | Blocking calls; ordinary COM/provider delivery; no internal latch across foreign code; work settles by its lifetime. | 09,10,12,13 |
-| D-EXPR-1 | Recommended | Shared typed nodes and resumable demand/coercion policies; fault-preserving patterns; R-EXPR-1. | 10,11 |
-| D-UDF-1 | Provisional | Supplied provider reference, retained capability/aliases and boundary revalidation; no CalcVBA-specific thread policy. | 10,13 |
-| D-SQL-1 | Recommended | Scalar-demand graph; full-row DISTINCTROW, exact state/frontier spill and separate crosstab schema; R-SQL-1/3. | 10,11 |
-| D-ACTION-1 | Provisional | Protected action membership; settled SkipCandidate versus StopAction; default-Admin OWNERACCESS; R-SQL-2 decides policy. | 07,08,11 |
+| D-LOCK-1 | Observed / Decided | All four process-sharing steps in v1.2 core via `.laccdb`/`.ldb` (`r-lock-1-2`, `r-lock-perm`, `r-lock-3-4-txn`, `r-q96`–`r-q109`) + Linux `F_OFD_SETLK` (`PosixLockFile`); Step 1/2 retained as read-only-directory fallback. | 03,08,09,14 |
+| D-SNAPSHOT-1 | Observed / Decided | ACE in-process semantics + live external `.laccdb`/`.ldb` shared read/write (`W-11`/`W-12`); separate lockers, native conflicts/retries, `Idle(8)` refresh ladder and fresh-base rebase. | 03,07,08,09 |
+| D-CALL-1 | Decided | Synchronous public calls block with no async runtime required; explicit ADO `adAsync*` opt-in returns `adStateExecuting`, supports `Cancel()` & lock-wait polling, and fires `ExecuteComplete` (`r-str-ado-act/ado-async`, `r-q109`). | 09,10,12,13 |
+| D-EXPR-1 | Observed / Decided | Shared typed nodes, resumable demand/coercion, `ValidationRule` `Null` admits (`EXPR-MUTATION`), `IIf` short-circuiting (`r-access-host`), `Min(Text) == "" -> VT_NULL` (`r-ado-1b`). | 10,11 |
+| D-UDF-1 | Observed / Decided | Supplied provider reference, Access 16 `R-UDF-1` callbacks across `GROUP BY`/`HAVING`/`ORDER BY`, re-entrant `CurrentDb.OpenRecordset`, `3388` refusal in `DefaultValue`/`ValidationRule`. | 10,13 |
+| D-SQL-1 | Observed / Decided | Scalar-demand graph, composite index seek pushdown (`r-q105`), full-row `DISTINCTROW`, exact state/frontier spill, separate crosstab schema, `CHECK` constraints (`r-q100`). | 10,11 |
+| D-ACTION-1 | Observed / Decided | Protected action membership, predicate-free `DELETE FROM T` table-page release (`r-q17`/`r-q19`/`r-q20`), `SQL-CONTINUE`, default-Admin `OWNERACCESS`. | 07,08,11 |
 | D-PAR-1 | Decided | Workers must preserve accepted serial rows, Double folds, effects and errors. | 09,10,11 |
-| D-OBJECT-1 | Recommended | DAO priority; ACE ADO plus connectionless MSPersist; default-Admin/refusal scope and real interfaces. | 07,12,13 |
-| D-ACT-1 | Decided threading; provisional activation | Apartment on Windows; scoped side-by-side activation; host ADODB routing outside CalcDb. | 13 |
-| D-HOST-1 | Provisional | Retained bootstrap/provider capabilities; host implementation/thread policy stays outside CalcDb. | 13 |
-| D-WASM-1 | Provisional | Actual shared portable domain; exact response echoes; independent failure supervisor; initial EndSession, guarded ReturnError alternative; D-UNDO-2 unplanned. | 03,13,14 |
-| D-EVIDENCE-1 | Recommended | Exact evidence classes and executed-prefix accounting; PRD-07/08 directions with precise acceptance settled during implementation. | 04,09,11,15 |
-| D-ORACLE-1 | Decided | One capture service; distinguish supplied DLL20016 and Office20150 reports; capture actual identities. | 15,16 |
-| D-PERF-1 | Recommended | Actual DAO loops > bulk SQL > WASM; semantic twins, exact/sampled counters, paired costs and negative results. | 02,03,07,11,15 |
-| D-LATER-1 | Recommended | Native codec/source/child/rebuild and genuine provider seams; six cards, feature-specific prerequisites. | 03–14,16 |
+| D-OBJECT-1 | Decided | Permanent peer adapters (DAO, ADO, OLE DB, ODBC) over shared core/metadata services (ADO not routed through OLE DB); DAO priority; ACE ADO + MSPersist; default-Admin/refusal scope. | 07,12,13,14 |
+| D-ACT-1 | Decided | Windows `Apartment` registration (ADO deliberately `Apartment` vs ACE FTM as named difference); dual-pair TypeLibs (`CalcDb.Dao.tlb`/`CalcDb.Adodb.tlb` Own + `.compat.tlb`), saved disk TLBs, HKCU switcher, host ADODB routing outside CalcDb. | 13 |
+| D-HOST-1 | Observed / Decided | Retained bootstrap/provider capabilities; host policy (`PreferAce`/ACE-absent/`PreferCalcDb`) outside CalcDb; `ISupportErrorInfo` on all DAO/ADO objects. | 13 |
+| D-WASM-1 | Provisional (NetWasm / Rust wasm32 active target) | Active v1.2 target via NetWasm (C#) and native `wasm32` (Rust); portable 8-layer core compiles/runs on NetWasm (`netwasm-status-2026-12-24.md`); live browser `R-WASM-1` (OPFS/SAB/Web Locks, `Wasm32Ilp32` ABI, `oleaut32` shared subset) remains unexecuted. | 03,13,14 |
+| D-EVIDENCE-1 | Observed / Decided | Exact evidence classes, `calls.structural@2` 4-view verification + `verify-ace`, long-lived named-pipe oracle broker (`oracle-service.md`), executed-prefix accounting, and blocked-removal 1-minimality (`F-201`). | 04,09,11,15 |
+| D-ORACLE-1 | Observed / Decided | One capture service; multi-module Office C2R ACE 16 identities captured per run (`16.0.20527.20196` → `16.0.20729.20116`, `ACEERR`, `ACEINTL`, Access 16 `16.0.20729.20116`). | 15,16 |
+| D-PERF-1 | Decided | Actual DAO loops > bulk SQL > WASM; semantic twins, composite index seek pushdown, demand-allocated `PageCache`, paired costs and negative results. | 02,03,07,11,15 |
+| D-LATER-1 | Observed / Decided (v1.2 scope) | `W-L1`–`W-L6` promoted into v1.2 scope (encryption, links, complex/calculated/history, compact/repair, OLE DB, ODBC); `R-ODBC-1` Driver Manager remains unexecuted. | 03–14,16 |
+| D-LARGE-1..6 *(A-04)* | Oracle-Qualified (`R-LARGE-1` 12/12) | Opt-in 64 GiB `.accdb` Large-File Mode extension: 3-state lifecycle (`524,287`-page wall / `DAO 3049`), `63`-byte inline `MSysDb.LvProp` `"CalcDbLargeMode"` (`0xFF`), mandatory Page 0 `0x80` seal (`DAO 3956`/`3343`, `0` B written), exclusive OS file admission (`FILE_SHARE_NONE`) for Phase 1 seal, UsageMap relocation (`owner = 0`), split-band 64-bit locks, streaming `CompactFile`. | A-04 |
 
 ## Shared contracts
 
@@ -131,7 +132,7 @@ Status labels match chapters; reasons/conditions/reopening rules live there and 
 
 ## Research and integration tasks
 
-**34 card IDs remain reserved: 33 active and R-CRASH-2 retired.** Ordinary failures are rehomed to R-TXN-1 and R-CRASH-1; all experiments remain planned/unexecuted. Current conditions and branches: A-02; T-COMPACT-1 is within R-ORACLE-1.
+**35 card IDs are reserved in v1.2:** `33` active core ACE cards, `1` retired core card (`R-CRASH-2`), plus `1` Extension Addendum card (`R-LARGE-1`, 12 probes + live-peer seal discriminator, Complete & Sealed in `evidence/r-large-1/`). Of the `34` active cards, `31` have sealed ACE 16 / Access 16 captures (`5,438` records across `186` folders); `R-WASM-1`, `R-ODBC-1` (Driver Manager), and hardware power-loss `R-CRASH-1` cuts remain explicitly unexecuted. Current conditions and branches: [A-02](A-02-experiments.md); `T-COMPACT-1` remains within `R-ORACLE-1`.
 
 | Task | Next result | Owner / size |
 | --- | --- | --- |
@@ -168,13 +169,14 @@ Status labels match chapters; reasons/conditions/reopening rules live there and 
 | R-COMPLEX-1 | Parent/child identity, attachment grammar and calculated/history policy | 14 / L |
 | R-REBUILD-1 | Typed relocation, destination publication and conservative salvage | 14 / L |
 | R-OLEDB-1 | Actual provider properties, accessor buffers and retained rows/errors | 14 / L |
-| R-ODBC-1 | Driver Manager states, descriptor buffers and staged execution | 14 / L |
+| R-ODBC-1 | Driver Manager states, descriptor buffers and staged execution (still unexecuted) | 14 / L |
+| R-LARGE-1 *(A-04)* | 12 Large-File Mode ACE 16 probes + live-peer seal discriminator (Complete & Sealed, `evidence/r-large-1/`) | A-04 / M |
 
-Active affected test counts / retained IDs: T-PAGER **18/18**, T-LOCK **67/67**, T-TXN **44/54**, T-SQL **85/86**, T-OBJ **77/78**, T-EVID **44/45**, T-PLAT **64/65**; retired T-TXN-43–52, T-SQL-77, T-OBJ-26, T-EVID-30 and T-PLAT-21 remain reserved. New T-SQL-85/86 and T-OBJ-77/78 retain the current default-Admin/refusal, password and action witnesses; active coverage excludes the retired families.
+Active affected test counts / retained IDs: T-PAGER **18/18**, T-LOCK **67/67**, T-TXN **44/54**, T-SQL **85/86**, T-OBJ **77/78**, T-EVID **44/45**, T-PLAT **64/65** (core ACE); plus **T-LARGE-01..18** (`18/18`, Extension Addendum [A-04](A-04-large-file-mode.md)); retired T-TXN-43–52, T-SQL-77, T-OBJ-26, T-EVID-30 and T-PLAT-21 remain reserved. New T-SQL-85/86 and T-OBJ-77/78 retain the current default-Admin/refusal, password and action witnesses; active coverage excludes the retired families.
 
 ## Development tasks
 
-Package identities remain; II-16 has 81 active construction slices and a 24-node selected native observation graph, including FOUND-SDK. Every construction row names acceptance families and deciding branches. The three added rows name shared cache, row/catalog and cursor algorithms consumed by the native and browser realizations; they add no product capability or platform completion split. The two inventory rows are defined, and early unread-page preservation remains W-03/private-images-coherence with explicit consumers. Document coverage and native acceptance remain separate claims.
+All `19` core ACE package identities (`81` active slices + retired `W-05/optional-undo`) remain intact and have working realizations in C#/.NET 11; v1.2 adds Extension Addendum package **`W-13`** (`5` slices in [A-04](A-04-large-file-mode.md), with `W-13/large-file-oracle` Complete & Sealed). Every construction row names acceptance families and deciding branches. Document coverage and implementation qualification remain separate claims.
 
 | Work | Result | Size |
 | --- | --- | --- |
@@ -187,30 +189,33 @@ Package identities remain; II-16 has 81 active construction slices and a 24-node
 | W-06 | Read-only SELECT and shared expression service | L |
 | W-07 | Actions, DDL, native QueryDefs and new-database image synthesis | XL |
 | W-08 | DAO activation/host, native read/edit and actual portable-client slices | XL |
-| W-09 | Effective ACE/MSPersist routes, counted other/default-provider refusals and separable ADO/persistence | L |
-| W-10 | Reader-only process admission and ACE in-process visibility; local rebase is initial work | L |
-| W-11 | Reading beside ACE writer | L |
-| W-12 | Full shared writing with ACE | XL |
-| W-L1 | Native encryption and credential/conversion operations | L |
-| W-L2 | Native links and source-specific execution | XL |
-| W-L3 | Multivalue, attachment, calculated and history preservation | XL |
-| W-L4 | Native compaction, publication and conservative repair | XL |
-| W-L5 | Genuine OLE DB provider and real consumers | XL |
-| W-L6 | ODBC driver and actual Driver Manager clients | L |
+| W-09 | Effective ACE/MSPersist routes, counted other/default-provider refusals and peer-adapter ADO/persistence | L |
+| W-10 | Reader-only process admission and ACE in-process visibility; local rebase is core work | L |
+| W-11 | Reading beside ACE writer (promoted into v1.2 core) | L |
+| W-12 | Full shared writing with ACE + Linux `F_OFD_*` (promoted into v1.2 core) | XL |
+| W-L1 | Native encryption and credential/conversion operations (promoted into v1.2 scope) | L |
+| W-L2 | Native links and source-specific execution (promoted into v1.2 scope) | XL |
+| W-L3 | Multivalue, attachment, calculated and history preservation (promoted into v1.2 scope) | XL |
+| W-L4 | Native compaction, publication and conservative repair (promoted into v1.2 scope) | XL |
+| W-L5 | Genuine OLE DB peer adapter and real consumers (promoted into v1.2 scope) | XL |
+| W-L6 | ODBC driver peer adapter and actual Driver Manager clients (promoted into v1.2 scope; `R-ODBC-1` open) | L |
+| W-13 *(A-04)* | Opt-in 64 GiB `.accdb` Large-File Mode extension (`5` slices; `W-13/large-file-oracle` Complete & Sealed) | XL |
 
 ## Reconciled inventories
 
-These are document definitions, not executed test cases. The full counting method, per-family table and retirement list are in [A-03](A-03-reconciliation-audit.md).
+These are document definitions reconciled by `tools/verify-book.ps1`, not executed test counts. The full counting method, per-family table and retirement list are in [A-03](A-03-reconciliation-audit.md).
 
-| Inventory | v1.1 count |
+| Inventory | v1.2 count (core ACE + A-04 extension) |
 | --- | --- |
-| Numbered test families | 677 retained IDs: 663 active, 14 retired; T-COMPACT-1 is counted separately. |
-| Research/integration cards | 34 retained IDs: 33 active, R-CRASH-2 retired; T-COMPACT-1 remains within R-ORACLE-1. |
-| Work packages and construction slices | 19 active packages; 81 active slices and retired W-05/optional-undo: 82 retained slice names. |
-| Construction edges | 147 start + 35 completion additions = 182 unconditional edges; 41 named conditional edges; 223 typed edges, 221 distinct prerequisite/consumer pairs. Five conditional selectors remain unexpanded. |
-| Selected observation graph | 24 nodes, 30 edges. |
-| Sources | 618 active rows: 593 Fact, 19 Concept, 6 Code reuse; 10 retired IDs remain reserved, making 628 retained source identities. |
-| Figures | 227 reserved IDs: 224 active, 3 retired; 226 active captions. |
+| Requirements (`RQ-*`) | `83` core ACE active + `6` Extension Addendum (`RQ-LARGE-01`–`06`) = `89` active. |
+| Decisions (`D-*`) | `29` core active + `1` retired (`D-UNDO-2`) + `6` Extension Addendum (`D-LARGE-1`–`6`) = `35` active, `1` retired. |
+| Numbered test families | `677` core retained (`663` active, `14` retired; `T-COMPACT-1` counted separately) + `18` Extension Addendum (`T-LARGE-01`–`18`) = `695` retained (`681` active, `14` retired). |
+| Research/integration cards | `34` core retained (`33` active, `R-CRASH-2` retired) + `1` Extension Addendum (`R-LARGE-1`, Complete & Sealed) = `35` retained (`34` active, `1` retired). |
+| Work packages and construction slices | `19` core packages (`81` active slices + retired `W-05/optional-undo` = `82` core names) + `1` Extension Addendum package `W-13` (`5` slices) = `20` packages, `86` active slices (`87` retained names). |
+| Construction edges (core `II-16`) | `147` start + `35` completion additions = `182` unconditional edges; `41` named conditional edges; `223` typed edges, `221` distinct prerequisite/consumer pairs. Five conditional selectors remain unexpanded. |
+| Selected observation graph | `24` nodes, `30` edges. |
+| Sources (`A-01`) | Reconciled in `A-01` and verified by `tools/verify-book.ps1` (v1.1 `618` active + v1.2 additions for `AMD win-libm`, captured ACE 16 builds, `PRD-v1.2-01`–`08`, and `A-04` reviews; `10` retired IDs preserved). |
+| Figures | `227` reserved core IDs: `224` active, `3` retired (`F-64`–`F-66`); `226` active captions. |
 
 The named construction graphs and the selected observation graph are acyclic. Unexpanded selectors and actual native/portable qualification remain outside that document check.
 
@@ -227,7 +232,7 @@ The named construction graphs and the selected observation graph are acyclic. Un
 | Canonical Variant | Current platform Automation VARIANT shared with CalcVBA, real BSTR; 24 bytes on Windows x64. |
 | Borrowed view | Non-owning field/page/string access whose pin/buffer/generation lifetime is explicit. |
 | Serial equivalence | Worker result equals the selected serial path, including row order and Double sums. |
-| Observed | Supported by an identified execution/capture. Native/runtime experiments in this manuscript are specified and unexecuted. |
+| Observed | Supported by an identified, sealed execution/capture in `evidence/` (`5,438` records across `186` folders in v1.2). Experiments still unexecuted (`R-WASM-1`, `R-ODBC-1` Driver Manager, power-loss `R-CRASH-1`) remain explicitly labelled unexecuted. |
 | Documented | A named public reference states it; target-build verification may still be required. |
 | Qualified | The implementer accepts the named implementation, profile, caller and failure context against its deciding experiment branch and acceptance families. The branch result record links the decision, captures/comparison and limits through its evidence manifest; the implementation profile records the selected policy. Qualification applies only within that recorded scope. |
 | Established | The implementer records a supported conclusion from named documentary evidence or repeatable controlled observations, together with its scope, contrary evidence and unresolved limits in the branch result record. A native-behavior conclusion requires native evidence; documentation alone does not establish parity. |
@@ -327,32 +332,20 @@ In this design manuscript, qualification and establishment name evidence obligat
 
 ## Open issues / next actions
 
+Most v1.1 native ACE 16 probe items (`R-ORACLE-1`, `R-STRING-1`, `R-FMT-1/2`, `R-PRESERVE-1`, `R-SORT-3`, `R-CAT-1`, `R-CURSOR-1`, `R-TXN-1`, `R-LOCK-1..4`, `R-EXPR-1`, `R-UDF-1`, `R-SQL-1..3`, `R-DAO-1`, `R-ADO-1`, `R-ERR-1`, `R-ACT-1`, `R-ENC-1`, `R-LINK-1`, `R-COMPLEX-1`, `R-REBUILD-1`, `R-OLEDB-1`, and `R-LARGE-1`) are now empirically observed and sealed in `evidence/` (`5,438` records across `186` folders), closing `O-FOUNDATION` (`RQ-TYPE-01`) and `O-ADO-ASYNC`. The remaining active open issues for v1.2 are:
+
 | ID | Next action | Owners |
 | --- | --- | --- |
-| O-STRING | R-STRING-1: measure direct BSTR/decode reuse on the first real DAO read loop. | 02 |
-| O-FOUNDATION | I-FOUNDATION-1: verify FOUND-SDK, actual shared/portable services and all three structural-copy branches with partial cleanup/reentry. RQ-TYPE-01 remains open: R-FMT-2 and R-DAO-1/R-ADO-1 must establish the exact Date/Time Extended public projection; I-FOUNDATION-1 specifies any required shared representation/operation extension without silent narrowing. | 02,04,12,13 |
-| O-UDF | R-UDF-1/I-HOST-1: provider-reference routing, aliases, admission and continuation under ordinary COM rules. | 10,13 |
-| O-ACTIVATION | R-ACT-1: seven ACT-THREAD cases under both .NET families, actual entry/release attribution, activation and implementation provenance. | 13 |
-| O-HOST | I-HOST-1: qualify explicit Active bootstrap, standalone selection, both runtime families, known/Unknown origin, waits and residual code/allocator lifetime. | 13 |
-| O-UNDO | D-UNDO-2/R-CRASH-2 retired; required failures rehomed. Reconsider only after real writes show a useful window. | 03,08 |
-| O-ORACLES | R-ORACLE-1: actual loaded identities, owned desktop/UI, stateful reset, active-value capture and silent-repair controls. R-CRASH-1 and T-COMPACT-1 must complete the PRD-07/08 classification, per-write list and precise pass conditions during implementation; all native lanes remain unexecuted. | 08,15 |
-| O-FORMAT | R-FMT-1/2: qualify row/LV/map and index mask/prefix/fence/root/peer/count rules; R-PRESERVE-1 covers opaque references. | 04–06 |
-| O-CATALOG | R-CAT-1/CAT-NEW: qualify synthesis and creation outcomes; property/query and default-Admin OWNERACCESS policy follows its named branches. | 06,11,12 |
-| O-KEYS | R-SORT-3/SORT-DERIVE and SORT-CHECK: compare licensed/derived General-family tables and keys; other Text seeks/key writes get NotModelled.SortOrder. | 05,10,11 |
-| O-CURSOR | R-CURSOR-1: qualify membership/Seek/bookmark/edit/provenance/GetRows/lifetime branches and constraint/cascade outcomes. | 07,08,11,12 |
-| O-TXN | R-TXN-1: distinct local lockers, visibility/retry conflicts, nested force, rollback and participant outcomes. | 08,12 |
-| O-POLICY | R-DAO/ADO/ERR and CUR/TXN/SQL: capture family identity/collection, batch/event and diagnostic transitions, including documentation conflicts. | 07–12 |
-| O-LOCK | R-LOCK-1/2 for process leases; initial local rebase/rollback under PRD-01, external roles remain later. | 09 |
-| O-WASM | R-WASM-1: actual runtime/storage composition; WASM-MAILBOX stale echoes/failure races; WASM-BROKER-LOSS supervision, EndSession, residual effects and lease intervals; readers and durability. | 03,13,14 |
-| O-LATER | Six II-14 cards: native codec/complex/rebuild profiles, link/source semantics and genuine provider/driver consumers; dependencies stay feature-specific. | 14 |
-| O-VIEW | Qualify view-admission waits, external input retention and caller/Close ownership through CUR/TXN/UDF/HOST cases. | 03,07,08,09,13 |
-| O-EXPR | R-EXPR-1: qualify declaration/type and demand/error rules, field/table acceptance, function manifest and finite text profiles; range proof joins R-SORT-3. | 10,11 |
-| O-SQL | R-SQL-1/2/3: qualify relational/crosstab policy, SQL-CONTINUE receipts/counts and default-Admin SQL-OWNERACCESS. | 11,12 |
-| O-OBJECT | Capture default-Admin member behavior, protected bytes and named security refusals; T-OBJ-26/T-SQL-77 are retired. | 12,13 |
-| O-ADO | Capture effective ACE/provider refusals, MSPersist routes and MS-ADTG conformance plus two-way interchange. | 12,13 |
-| O-ADO-ASYNC | R-ADO-1: run ADO-ASYNC first; delayed-work/sink captures decide native option handling or the D-CALL-1 conflict. | 12,13 |
+| O-FOUNDATION-OFFWIN | Complete the shared cross-platform `oleaut32`-compatible subset with CalcVBA so non-Windows targets (Linux and `wasm32`) replace the remaining `CalcDb.Values/Temporary/StandIns*` gaps (`CCur`/`CDbl`/`CDate`/`Format` under non-invariant LCIDs). | 02,10,13,14 |
+| O-WASM | Execute live browser `R-WASM-1` (`NetWasm` C# and native Rust `wasm32`): OPFS/SAB/Web Locks dynamic acquisition, `Wasm32Ilp32` 16-byte `VARIANT` FFI boundary, `WASM-MAILBOX`/`WASM-BROKER-LOSS`, and `NetWasm` full-R/W `wasm-opt -Oz` build scaling. | 03,13,14 |
+| O-ODBC | Execute live `odbc32.dll` Driver Manager captures (`R-ODBC-1`) and verify `CalcDb.Com.Odbc` against real Driver Manager consumers. | 14,15 |
+| O-CRASH-POWER | Extend `R-CRASH-1` beyond executed process-kill / write-flush reconstruction to hardware power-loss / kernel-driver cut verification (`PRD-07`). | 08,15 |
+| O-UNDO | `D-UNDO-2`/`R-CRASH-2` remain retired; reconsider only if real write programs show a useful recovery window. | 03,08 |
+| O-LARGE-IMPL *(A-04)* | Implement `W-13/large-file-{core,compact,com-and-lock,perf-and-stress}` against the `12/12` sealed `R-LARGE-1` records and `T-LARGE-01`–`18`. | A-04,16 |
+| O-RUST-PEER | Port the v1.2 specification to the peer Rust target alongside the C#/.NET 11 implementation, sharing the CalcVBA Automation/math substrate cleanly on native and `wasm32`. | 01,02,14,16 |
 
 ## Short changelog
 
+- **v1.2 · 2026-12-27:** Empirically grounded language-neutral revision (`PRD-v1.2-01`–`08`, `CR-v1.2-01`–`38`, `5,438` sealed ACE 16 captures across `186` folders). Lists C#/.NET 11 and Rust as peer targets; promotes `W-11`/`W-12`, Linux x64, and `W-L1`–`W-L6` into v1.2 scope while keeping WASM (`NetWasm` C# + native Rust `wasm32`) an active v1.2 target; adopts permanent peer adapters (DAO/ADO/OLE DB/ODBC), dual-pair TypeLibs + HKCU switcher, `oleaut32`/CalcVBA Automation boundary, and MIT `AMD win-libm`; closes `RQ-TYPE-01`, `ADO-ASYNC`, and `II-09 §2` open-lease workaround; promotes all `book-proposals.md` and major `qualified.md` empirical discoveries; adds formally demarcated Extension Addendum [A-04](A-04-large-file-mode.md) (`RQ-LARGE-01`–`06`, `R-LARGE-1` 12/12 sealed, `W-13`) while keeping the 32 Part I/II chapters 100% pure ACE. Verified by `tools/verify-book.ps1` + `book-manifest.v1.2.json` and independent review.
 - v1.1 · 2026-11-16: Post-review scope and mechanisms; browser failure/generation protocol, evidence directions and construction index; classified sources, explicit evidence terminology and current companion instructions. The final audit reconciles all 83 requirements, nine criteria, 23 review-named gaps and 58 PRW dispositions; counts and retirement records agree. RC-01–14 are retained and RC-15–39 appended. Native/runtime experiments are unexecuted.
 - v1.0 · 2026-11-14: First tracked manuscript, 83-row/nine-criterion author audit and RC-01–14; independent A-04 review now supplies the accepted revision work.
