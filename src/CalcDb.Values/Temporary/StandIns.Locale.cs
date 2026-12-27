@@ -1290,7 +1290,7 @@ internal static unsafe partial class StandIns
                     day = 1;
                     return OleAut.S_OK;
                 }
-                year = DateTime.Today.Year;
+                year = PortableClock.Today.Year;
                 month = wordMonth;
                 day = v;
                 return OleAut.S_OK;
@@ -1345,7 +1345,7 @@ internal static unsafe partial class StandIns
                 day = 1;
                 return TryExpandYear(s2, out year) ? OleAut.S_OK : OleAut.DISP_E_TYPEMISMATCH;
             }
-            year = DateTime.Today.Year;
+            year = PortableClock.Today.Year;
             if (profile.DateOrder == LocaleDateOrder.DayMonthYear)
             {
                 (day, month) = v2 > 12 && v1 <= 12 ? (v2, v1) : (v1, v2);

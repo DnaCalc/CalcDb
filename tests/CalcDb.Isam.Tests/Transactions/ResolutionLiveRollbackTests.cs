@@ -721,7 +721,7 @@ public sealed class ResolutionLiveRollbackTests
         string outDir = Path.Combine(Path.GetTempPath(), "calcdb-isam41-" + Guid.NewGuid().ToString("N"));
         try
         {
-            CrashCutExportManifest manifest = CrashCutExporter.ExportToDirectory(enumeration, outDir);
+            TestCrashCutExportResult manifest = HostEffectTestHelpers.ExportCrashCutsToDirectory(enumeration, outDir);
             Assert.NotEmpty(manifest.ImageFiles);
 
             bool sawInitialCounter = false;

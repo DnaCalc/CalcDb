@@ -21,7 +21,7 @@ namespace CalcDb.Isam.Tests;
 /// <c>evidence/r-q79-ready-gate/compact-complex-autonumber-discriminator</c> (<c>c152f0be3f.a1</c>),
 /// <c>evidence/r-q80-ready-gate/compact-complex-all-deleted-rows-accdb</c> (<c>d1d4396056.a1</c>), and
 /// <c>evidence/r-q77-lab-ready-gate/compactor-complex-self-fk-insert-select-and-group-expr</c> (<c>354891b4ce.a1</c>).</item>
-/// <item><c>R-COMPLEX-1</c>: <see cref="AttachmentBlobCodec.EncodeFromFile"/> emits ACE 16's <c>0x78 0x5E</c>
+/// <item><c>R-COMPLEX-1</c>: <see cref="AttachmentBlobCodec.EncodeFromStream"/> emits ACE 16's <c>0x78 0x5E</c>
 /// (<c>FLEVEL=1</c>) ZLib header and round-trips recorded attachment payloads from
 /// <c>evidence/r-q79-ready-gate/complex-child-delete-and-attachment-put</c> (<c>f910b433a2.a1</c>) and
 /// <c>evidence/r-q80-ready-gate/complex-row-sql-delete-pages-accdb</c> (<c>c83dc94e25.a1</c>).</item>
@@ -275,7 +275,7 @@ public sealed class Wave135ComplexCompactAndAttachmentTests
             byte[] noteRaw = Encoding.ASCII.GetBytes("hello");
             File.WriteAllBytes(notePath, noteRaw);
 
-            byte[] encoded = AttachmentBlobCodec.EncodeFromFile(notePath, out string fileName, out string fileType);
+            byte[] encoded = HostEffectTestHelpers.EncodeAttachmentFromFile(notePath, out string fileName, out string fileType);
             Assert.Equal("note.txt", fileName);
             Assert.Equal("txt", fileType);
             Assert.True(encoded.Length >= 14);

@@ -177,14 +177,14 @@ public sealed unsafe partial class BoundExpression
                 return true;
             case ExprFunction.Date:
                 {
-                    DateTime now = s_localClock.Value?.Invoke() ?? DateTime.Now;
+                    DateTime now = s_localClock.Value?.Invoke() ?? PortableClock.LocalNow;
                     result = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Date, Double = now.Date.ToOADate() });
                     return true;
                 }
             case ExprFunction.Now:
                 {
                     // evidence/r-wire/expr-clock-random calls 5/10: ACE Now() drops sub-second ticks (whole-second VT_DATE).
-                    DateTime now = s_localClock.Value?.Invoke() ?? DateTime.Now;
+                    DateTime now = s_localClock.Value?.Invoke() ?? PortableClock.LocalNow;
                     var wholeSecond = new DateTime(now.Year, now.Month, now.Day, now.Hour, now.Minute, now.Second);
                     result = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Date, Double = wholeSecond.ToOADate() });
                     return true;
@@ -192,7 +192,7 @@ public sealed unsafe partial class BoundExpression
             case ExprFunction.Time:
                 {
                     // evidence/r-wire/expr-clock-random calls 5/10: ACE Time() drops sub-second ticks (whole-second VT_DATE).
-                    DateTime now = s_localClock.Value?.Invoke() ?? DateTime.Now;
+                    DateTime now = s_localClock.Value?.Invoke() ?? PortableClock.LocalNow;
                     var wholeTime = new TimeSpan(now.Hour, now.Minute, now.Second);
                     result = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Date, Double = wholeTime.TotalDays });
                     return true;
@@ -202,7 +202,7 @@ public sealed unsafe partial class BoundExpression
                     // r-expr-1b/info-result-vartype-text-date #184 (VarType=4, TypeName="Single"), r-wire/expr-clock-random
                     // #5/#10 (Single-quantized VT_R8 in SELECT), r-q72-q4 #87/#92 (VT_R4 DefaultValue on Single):
                     // seconds since local midnight as Single (VT_R4).
-                    DateTime now = s_localClock.Value?.Invoke() ?? DateTime.Now;
+                    DateTime now = s_localClock.Value?.Invoke() ?? PortableClock.LocalNow;
                     float seconds = (float)now.TimeOfDay.TotalSeconds;
                     result = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R4, Int64 = BitConverter.SingleToUInt32Bits(seconds) });
                     return true;

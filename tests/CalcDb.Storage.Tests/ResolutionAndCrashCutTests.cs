@@ -442,7 +442,7 @@ public sealed class ResolutionAndCrashCutTests
         string tempDir = Path.Combine(Path.GetTempPath(), "calcdb-crashcuts-" + Guid.NewGuid().ToString("N"));
         try
         {
-            CrashCutExportManifest manifest = CrashCutExporter.ExportToDirectory(liveCuts, tempDir);
+            TestCrashCutExportResult manifest = CrashCutHostExportHelper.ExportToDirectory(liveCuts, tempDir);
             Assert.Equal(liveCuts.Cuts.Count, manifest.TotalStateCount);
             Assert.Equal(liveCuts.DistinctArtifacts.Count, manifest.DistinctImageCount);
             Assert.Equal(liveCuts.DistinctArtifacts.Count, manifest.ImageFiles.Count);

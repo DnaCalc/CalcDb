@@ -7,6 +7,7 @@ using CalcDb.Isam;
 using CalcDb.Isam.Edit;
 using CalcDb.Isam.Transactions;
 using CalcDb.Storage;
+using CalcDb.Foundation;
 
 namespace CalcDb.Catalog;
 
@@ -287,89 +288,142 @@ public static class AttachmentBlobCodec
     public const int MaxDecompressedBytes = 64 * 1024 * 1024;
 
     /// <summary>
-    /// Encodes a file into an ACCDB attachment <c>FileData</c> blob, enforcing the same
+    /// Encodes raw file bytes into an ACCDB attachment <c>FileData</c> blob, enforcing the same
     /// <see cref="MaxDecompressedBytes"/> (64 MiB) decoded-payload ceiling as <see cref="TryDecodeForDaoValue"/>
-    /// before reading or staging file bytes (R-COMPLEX-1, BUG-ATTACHMENT-ROUNDTRIP).
+    /// (R-COMPLEX-1, RQ-PORT-01, BUG-ATTACHMENT-ROUNDTRIP).
     /// </summary>
-    public static byte[] EncodeFromFile(string filePath, out string fileName, out string fileType)
+    public static byte[] EncodeBytes(ReadOnlySpan<byte> rawFile, string fileName, string fileType)
     {
-        fileName = Path.GetFileName(filePath);
-        fileType = Path.GetExtension(filePath).TrimStart('.');
+        ArgumentNullException.ThrowIfNull(fileName);
+        ArgumentNullException.ThrowIfNull(fileType);
 
+        int headerLen = ValidateHeaderLength(fileName, fileType, out long headerLenLong);
+        int maxRawBytes = MaxDecompressedBytes - headerLen;
+        if (rawFile.Length > maxRawBytes)
+        {
+            ulong declaredUncompressed = (ulong)headerLenLong + (ulong)rawFile.Length;
+            throw new AttachmentBlobCorruptionException(
+                $"NotModelled.AttachmentBlobTooLarge: attachment '{fileName}' uncompressed length ({declaredUncompressed} bytes) exceeds maximum {MaxDecompressedBytes} bytes");
+        }
+
+        byte[] uncompressed = new byte[headerLen + rawFile.Length];
+        rawFile.CopyTo(uncompressed.AsSpan(headerLen));
+        return FinalizeEncodedBlob(uncompressed, headerLen, fileType);
+    }
+
+    /// <summary>
+    /// Encodes a readable <see cref="Stream"/> into an ACCDB attachment <c>FileData</c> blob, enforcing the same
+    /// <see cref="MaxDecompressedBytes"/> (64 MiB) decoded-payload ceiling as <see cref="TryDecodeForDaoValue"/>
+    /// before allocating payload memory on seekable streams and guarding against concurrent growth
+    /// (R-COMPLEX-1, RQ-PORT-01, BUG-ATTACHMENT-ROUNDTRIP).
+    /// </summary>
+    public static byte[] EncodeFromStream(Stream stream, string fileName, string fileType)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+        ArgumentNullException.ThrowIfNull(fileName);
+        ArgumentNullException.ThrowIfNull(fileType);
+
+        int headerLen = ValidateHeaderLength(fileName, fileType, out long headerLenLong);
+        int maxRawBytes = MaxDecompressedBytes - headerLen;
+
+        byte[] uncompressed;
+        if (stream.CanSeek)
+        {
+            long remainingLength = Math.Max(0L, stream.Length - stream.Position);
+            if (remainingLength > maxRawBytes)
+            {
+                ulong declaredUncompressed = (ulong)headerLenLong + (ulong)remainingLength;
+                throw new AttachmentBlobCorruptionException(
+                    $"NotModelled.AttachmentBlobTooLarge: attachment '{fileName}' uncompressed length ({declaredUncompressed} bytes) exceeds maximum {MaxDecompressedBytes} bytes");
+            }
+
+            int expectedRaw = (int)remainingLength;
+            uncompressed = new byte[headerLen + expectedRaw];
+            int totalRead = 0;
+            while (totalRead < expectedRaw)
+            {
+                int read = stream.Read(uncompressed, headerLen + totalRead, expectedRaw - totalRead);
+                if (read == 0)
+                {
+                    break;
+                }
+                totalRead += read;
+            }
+
+            // Guard against concurrent stream/file growth past initialLength (strictly bounded at maxRawBytes).
+            int extraByte = stream.ReadByte();
+            if (extraByte != -1)
+            {
+                if (totalRead >= maxRawBytes)
+                {
+                    throw new AttachmentBlobCorruptionException(
+                        $"NotModelled.AttachmentBlobTooLarge: attachment '{fileName}' uncompressed length exceeds maximum {MaxDecompressedBytes} bytes");
+                }
+                using var grown = new MemoryStream(Math.Min(headerLen + totalRead + 4096, MaxDecompressedBytes));
+                grown.Write(uncompressed, 0, headerLen + totalRead);
+                grown.WriteByte((byte)extraByte);
+                totalRead++;
+                ReadBoundedInto(stream, grown, fileName, maxRawBytes, ref totalRead);
+                uncompressed = grown.ToArray();
+            }
+            else if (totalRead < expectedRaw)
+            {
+                Array.Resize(ref uncompressed, headerLen + totalRead);
+            }
+        }
+        else
+        {
+            using var msRead = new MemoryStream(Math.Min(headerLen + 4096, MaxDecompressedBytes));
+            msRead.SetLength(headerLen);
+            msRead.Position = headerLen;
+            int totalRead = 0;
+            ReadBoundedInto(stream, msRead, fileName, maxRawBytes, ref totalRead);
+            uncompressed = msRead.ToArray();
+        }
+
+        return FinalizeEncodedBlob(uncompressed, headerLen, fileType);
+    }
+
+    private static int ValidateHeaderLength(string fileName, string fileType, out long headerLenLong)
+    {
         long extCharsWithNul = (long)fileType.Length + 1L;
-        long headerLenLong = 12L + (extCharsWithNul * 2L);
+        headerLenLong = 12L + (extCharsWithNul * 2L);
         if (headerLenLong > MaxDecompressedBytes)
         {
             throw new AttachmentBlobCorruptionException(
                 $"NotModelled.AttachmentBlobTooLarge: attachment '{fileName}' header length ({headerLenLong} bytes) exceeds maximum {MaxDecompressedBytes} bytes");
         }
-        int headerLen = (int)headerLenLong;
-        int maxRawBytes = MaxDecompressedBytes - headerLen;
+        return (int)headerLenLong;
+    }
 
-        // Open with FileShare.Read (matching File.ReadAllBytes) and validate stream length BEFORE allocating payload memory.
-        using var stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read);
-        long initialLength = stream.Length;
-        if (initialLength > maxRawBytes)
+    private static void ReadBoundedInto(Stream stream, MemoryStream destination, string fileName, int maxRawBytes, ref int totalRead)
+    {
+        byte[] chunk = new byte[8192];
+        while (true)
         {
-            long declaredUncompressed = headerLenLong + initialLength;
-            throw new AttachmentBlobCorruptionException(
-                $"NotModelled.AttachmentBlobTooLarge: attachment '{fileName}' uncompressed length ({declaredUncompressed} bytes) exceeds maximum {MaxDecompressedBytes} bytes");
-        }
-
-        int expectedRaw = (int)initialLength;
-        byte[] uncompressed = new byte[headerLen + expectedRaw];
-        int totalRead = 0;
-        while (totalRead < expectedRaw)
-        {
-            int read = stream.Read(uncompressed, headerLen + totalRead, expectedRaw - totalRead);
+            int remaining = maxRawBytes - totalRead;
+            int toRead = Math.Min(chunk.Length, remaining + 1);
+            int read = stream.Read(chunk, 0, toRead);
             if (read == 0)
             {
                 break;
             }
-            totalRead += read;
-        }
-
-        // Guard against concurrent file growth past initialLength (and strictly bound at maxRawBytes).
-        int extraByte = stream.ReadByte();
-        if (extraByte != -1)
-        {
-            if (totalRead >= maxRawBytes)
+            if (read > remaining)
             {
                 throw new AttachmentBlobCorruptionException(
                     $"NotModelled.AttachmentBlobTooLarge: attachment '{fileName}' uncompressed length exceeds maximum {MaxDecompressedBytes} bytes");
             }
-            using var grown = new MemoryStream(Math.Min(headerLen + totalRead + 4096, MaxDecompressedBytes));
-            grown.Write(uncompressed, 0, headerLen + totalRead);
-            grown.WriteByte((byte)extraByte);
-            totalRead++;
-            byte[] chunk = new byte[8192];
-            while (true)
-            {
-                int remaining = maxRawBytes - totalRead;
-                int toRead = Math.Min(chunk.Length, remaining + 1);
-                int read = stream.Read(chunk, 0, toRead);
-                if (read == 0)
-                {
-                    break;
-                }
-                if (read > remaining)
-                {
-                    throw new AttachmentBlobCorruptionException(
-                        $"NotModelled.AttachmentBlobTooLarge: attachment '{fileName}' uncompressed length exceeds maximum {MaxDecompressedBytes} bytes");
-                }
-                grown.Write(chunk, 0, read);
-                totalRead += read;
-            }
-            uncompressed = grown.ToArray();
+            destination.Write(chunk, 0, read);
+            totalRead += read;
         }
-        else if (totalRead < expectedRaw)
-        {
-            Array.Resize(ref uncompressed, headerLen + totalRead);
-        }
+    }
 
+    private static byte[] FinalizeEncodedBlob(byte[] uncompressed, int headerLen, string fileType)
+    {
+        uint extCharsWithNul = (uint)(fileType.Length + 1);
         BinaryPrimitives.WriteUInt32LittleEndian(uncompressed.AsSpan(0, 4), (uint)headerLen);
         BinaryPrimitives.WriteUInt32LittleEndian(uncompressed.AsSpan(4, 4), 1u);
-        BinaryPrimitives.WriteUInt32LittleEndian(uncompressed.AsSpan(8, 4), (uint)extCharsWithNul);
+        BinaryPrimitives.WriteUInt32LittleEndian(uncompressed.AsSpan(8, 4), extCharsWithNul);
         if (fileType.Length > 0)
         {
             Encoding.Unicode.GetBytes(fileType, uncompressed.AsSpan(12, fileType.Length * 2));
@@ -750,7 +804,7 @@ public static class ComplexVersionHistory
         {
             ulong dateBits = nowDateBits is not null
                 ? nowDateBits()
-                : BitConverter.DoubleToUInt64Bits(DateTime.Now.ToOADate());
+                : BitConverter.DoubleToUInt64Bits(PortableClock.LocalNow.ToOADate());
             EditOutcome modAssign = vhFrame.AssignNative(modCol, new NativeValue(NativeKind.DateTime) { Bits = dateBits });
             if (!modAssign.Succeeded)
             {

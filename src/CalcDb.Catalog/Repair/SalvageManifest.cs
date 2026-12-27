@@ -41,7 +41,7 @@ public enum DamageClass
 }
 
 /// <summary>
-/// Non-corruption transport or file-access failure kind (T-PLAT-50).
+/// Non-corruption transport, file-access, or capacity-limit failure kind (T-PLAT-50, W-L4/bounded-repair, M-03).
 /// </summary>
 public enum AccessFailureKind
 {
@@ -51,18 +51,27 @@ public enum AccessFailureKind
     ExternalReplacement,
     InterruptedRead,
     IoFailure,
+    CapacityExceeded,
 }
 
 /// <summary>
-/// Bounded policy parameters controlling deterministic conservative salvage (II-14 §25).
+/// Bounded policy parameters controlling deterministic conservative salvage (II-14 §25, W-L4/bounded-repair, M-03).
 /// </summary>
 public sealed record RepairPolicy
 {
+    /// <summary>Default maximum addressable Jet 4 / ACCDB source file extent (2 GiB).</summary>
+    public const long DefaultMaxSourceBytes = 2L * 1024 * 1024 * 1024;
+
+    /// <summary>Default maximum pages held in the bounded streaming salvage page cache (256 pages = 1 MiB).</summary>
+    public const int DefaultMaxCachedPages = 256;
+
     public static RepairPolicy Default { get; } = new();
 
     public int MaxLvalChainPages { get; init; } = 4096;
     public int MaxBTreeDepth { get; init; } = 64;
     public long MaxTotalSalvageBytes { get; init; } = 64L * 1024 * 1024;
+    public long MaxSourceBytes { get; init; } = DefaultMaxSourceBytes;
+    public int MaxCachedPages { get; init; } = DefaultMaxCachedPages;
     public bool AllowIndexRebuildOnVerifiedRows { get; init; } = true;
     public bool PreserveOpaqueFrontEndBytes { get; init; } = true;
 
@@ -79,6 +88,14 @@ public sealed record RepairPolicy
         if (MaxTotalSalvageBytes <= 0)
         {
             throw new ArgumentOutOfRangeException(nameof(MaxTotalSalvageBytes), "MaxTotalSalvageBytes must be positive.");
+        }
+        if (MaxSourceBytes <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(MaxSourceBytes), "MaxSourceBytes must be positive.");
+        }
+        if (MaxCachedPages <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(MaxCachedPages), "MaxCachedPages must be positive.");
         }
     }
 }

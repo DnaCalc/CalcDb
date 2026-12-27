@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using CalcDb.Format;
+using CalcDb.Foundation;
 
 namespace CalcDb.Catalog;
 
@@ -279,7 +280,7 @@ public sealed record NewDatabaseRequest(
     /// <summary>Create an ACCDB 2007 (<c>dbVersion120</c>) request for a recorded sort order and local timestamp (pass <c>0</c> codePage to select the locale's native ANSI code page).</summary>
     public static NewDatabaseRequest Accdb(TextSortOrder sortOrder, ushort codePage = 0, DateTime? localTimestamp = null)
     {
-        DateTime ts = localTimestamp ?? DateTime.Now;
+        DateTime ts = localTimestamp ?? PortableClock.LocalNow;
         ulong oaBits = BitConverter.DoubleToUInt64Bits(ts.ToOADate());
         ushort resolvedCp = codePage != 0 ? codePage : (TryGetNativeCodePage(sortOrder, out ushort nativeCp) ? nativeCp : WesternCodePage);
         return new NewDatabaseRequest(FileFormat.Ace2007, sortOrder, resolvedCp, oaBits);
@@ -288,7 +289,7 @@ public sealed record NewDatabaseRequest(
     /// <summary>Create an ACCDB 2010 (<c>dbVersion140</c>, option 256, <c>r-q60-ready-gate/locale-v256-and-extra-locales-accdb</c>) request for the given local timestamp.</summary>
     public static NewDatabaseRequest Accdb2010(DateTime? localTimestamp = null)
     {
-        DateTime ts = localTimestamp ?? DateTime.Now;
+        DateTime ts = localTimestamp ?? PortableClock.LocalNow;
         ulong oaBits = BitConverter.DoubleToUInt64Bits(ts.ToOADate());
         return new NewDatabaseRequest(FileFormat.Ace2010, GeneralSort, WesternCodePage, oaBits);
     }
@@ -296,7 +297,7 @@ public sealed record NewDatabaseRequest(
     /// <summary>Create a Jet 4 MDB (<c>dbVersion40</c>, option 64) request for a recorded sort order and local timestamp.</summary>
     public static NewDatabaseRequest Jet4Mdb(TextSortOrder sortOrder, ushort codePage = WesternCodePage, DateTime? localTimestamp = null)
     {
-        DateTime ts = localTimestamp ?? DateTime.Now;
+        DateTime ts = localTimestamp ?? PortableClock.LocalNow;
         ulong oaBits = BitConverter.DoubleToUInt64Bits(ts.ToOADate());
         return new NewDatabaseRequest(FileFormat.Jet4, sortOrder, codePage, oaBits, IncrementComplexTypeUpdateUlp: false);
     }

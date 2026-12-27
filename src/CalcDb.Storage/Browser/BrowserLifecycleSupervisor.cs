@@ -713,7 +713,7 @@ public sealed class BrowserLifecycleSupervisor
                 ObservationKind = observationKind,
                 ObservedFailureRequest = observedReq == BrowserFailureRequestReason.None ? null : observedReq,
                 Detail = detail,
-                ObservedAtUtc = DateTimeOffset.UtcNow,
+                ObservedAtUtc = TimeProvider.System.GetUtcNow(),
                 FailedCellStored = failedCellStored,
                 CallerTerminationRequested = requestTerminations,
                 BrokerTerminationRequested = requestTerminations,

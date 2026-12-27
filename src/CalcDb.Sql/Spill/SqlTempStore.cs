@@ -480,6 +480,7 @@ public class PositionedFileSqlTempStore : ISqlTempStore
         Func<ulong, string, (IPositionedFile? File, SqlFailure? Failure)> createBackend,
         Func<TempFileOwner, IPositionedFile, SqlFailure?>? deleteBackend)
     {
+        ArgumentNullException.ThrowIfNull(createBackend);
         _createBackend = createBackend;
         _deleteBackend = deleteBackend;
     }
@@ -1024,82 +1025,31 @@ public sealed class StreamPositionedFile : IPositionedFile
 }
 
 /// <summary>
-/// Portable file-backed or <see cref="Stream"/>-backed <see cref="ISqlTempStore"/> (uses standard .NET
-/// <see cref="FileStream"/> / <see cref="Stream"/>, zero Windows P/Invokes).
+/// Portable <see cref="Stream"/>-backed or host-factory-backed <see cref="ISqlTempStore"/> (RQ-PORT-01, II-11 §21;
+/// zero direct OS filesystem calls inside <c>CalcDb.Sql</c>). Host adapters supply temp-file creation and deferred
+/// deletion callbacks through the factory constructor while retaining full <c>BUG-REV-011</c> retryable cleanup.
 /// </summary>
 public sealed class StreamSqlTempStore : PositionedFileSqlTempStore
 {
-    public StreamSqlTempStore(string directoryPath)
-        : this(CreateTempDirectoryFactory(directoryPath, out ConcurrentDictionary<ulong, string> paths), DeleteTempFile(paths))
-    {
-    }
-
     public StreamSqlTempStore(Func<ulong, string, Stream> streamFactory)
         : base(
             (inc, role) =>
             {
+                ArgumentNullException.ThrowIfNull(streamFactory);
                 Stream s = streamFactory(inc, role);
                 return (new StreamPositionedFile(s, inc, $"{role}-{inc}"), null);
             },
             null)
     {
+        ArgumentNullException.ThrowIfNull(streamFactory);
     }
 
-    private StreamSqlTempStore(
-        Func<ulong, string, (IPositionedFile? File, SqlFailure? Failure)> create,
-        Func<TempFileOwner, IPositionedFile, SqlFailure?> delete)
-        : base(create, delete)
+    public StreamSqlTempStore(
+        Func<ulong, string, (IPositionedFile? File, SqlFailure? Failure)> createBackend,
+        Func<TempFileOwner, IPositionedFile, SqlFailure?>? deleteBackend = null)
+        : base(createBackend, deleteBackend)
     {
     }
-
-    private static Func<ulong, string, (IPositionedFile? File, SqlFailure? Failure)> CreateTempDirectoryFactory(
-        string directoryPath,
-        out ConcurrentDictionary<ulong, string> paths)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(directoryPath);
-        Directory.CreateDirectory(directoryPath);
-        var map = new ConcurrentDictionary<ulong, string>();
-        paths = map;
-        return (inc, role) =>
-        {
-            string safeRole = string.Concat(role.Select(c => char.IsLetterOrDigit(c) ? c : '_'));
-            string path = Path.Combine(directoryPath, $"calcdb-spill-{safeRole}-{inc}-{Guid.NewGuid():N}.tmp");
-            try
-            {
-                var fs = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 4096, FileOptions.None);
-                map[inc] = path;
-                return (new StreamPositionedFile(fs, inc, path, ownsStream: true), null);
-            }
-            catch (Exception ex)
-            {
-                return (null, SqlFailure.TempWork(SqlPhase.Open, "TempWork.CreateFailed", $"cannot create temp file '{path}': {ex.Message}"));
-            }
-        };
-    }
-
-    private static Func<TempFileOwner, IPositionedFile, SqlFailure?> DeleteTempFile(ConcurrentDictionary<ulong, string> paths) =>
-        (owner, _) =>
-        {
-            // BUG-REV-011 (II-03 §5.2, W-06/relational-spill): keep the path tracked while File.Delete fails
-            // so retries (TryCloseAndDelete / CancelAndSettle / Dispose) genuinely re-attempt deletion until
-            // the file is deleted or no longer exists.
-            if (paths.TryGetValue(owner.Incarnation, out string? path))
-            {
-                if (File.Exists(path))
-                {
-                    try
-                    {
-                        File.Delete(path);
-                    }
-                    catch (Exception ex)
-                    {
-                        return SqlFailure.TempWork(SqlPhase.Open, "TempWork.DeleteDeferred", $"deleting temp file '{path}' failed: {ex.Message}");
-                    }
-                }
-                paths.TryRemove(owner.Incarnation, out string? _);
-            }
-            return null;
-        };
 }
 
 /// <summary>

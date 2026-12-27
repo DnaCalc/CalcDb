@@ -395,7 +395,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
     /// <summary>
     /// Overrides the local wall clock used by <c>Date()</c>, <c>Now()</c>, <c>Time()</c>, and <c>Timer()</c> on the
     /// current async flow so evidence replay runs deterministically against historical capture dates/times without
-    /// changing production calls (<see cref="DateTime.Now"/>).
+    /// changing production calls (<see cref="PortableClock.LocalNow"/>).
     /// </summary>
     public static IDisposable PushClock(Func<DateTime> localNow)
     {

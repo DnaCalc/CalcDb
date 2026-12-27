@@ -256,7 +256,7 @@ public sealed class CooperatingLockGrant : IBrowserLease
         if (Interlocked.Exchange(ref _released, 1) == 0)
         {
             ReaderSource?.Invalidate("Cooperating Web Lock grant released (II-14 §9).");
-            ReleasedAtUtc = DateTimeOffset.UtcNow;
+            ReleasedAtUtc = TimeProvider.System.GetUtcNow();
             _coordinator.ReleaseGrant(this);
         }
     }

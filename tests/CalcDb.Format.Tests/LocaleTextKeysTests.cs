@@ -505,4 +505,142 @@ public sealed class LocaleTextKeysTests
             }
         }
     }
+
+    [Fact]
+    public void GetCoverage_and_HasExplicitWeightOverrides_truthfully_match_actual_encoder_behavior_for_every_sort_order()
+    {
+        // W-04/international-key-domain (H-08): cross-check every recorded locale tier, sentinel, General descriptor,
+        // and unrecorded neighbor against actual TryEncode / GeneralLegacy behavior so coverage metadata cannot drift.
+        TextSortOrder generalLegacy = new(1033, 0, 0);
+        TextSortOrder generalV256 = new(1033, 0, 1);
+        Assert.Equal(LocaleTextKeyCoverage.GeneralFullTable, LocaleTextKeys.GetCoverage(generalLegacy));
+        Assert.Equal(LocaleTextKeyCoverage.GeneralFullTable, LocaleTextKeys.GetCoverage(generalV256));
+        Assert.True(LocaleTextKeys.IsUserTableSupported(generalLegacy));
+        Assert.True(LocaleTextKeys.IsUserTableSupported(generalV256));
+        Assert.False(LocaleTextKeys.HasExplicitWeightOverrides(generalLegacy));
+        Assert.False(LocaleTextKeys.HasExplicitWeightOverrides(generalV256));
+
+        // 0x9999/0 catalog-only unsupported-OS sentinel (ACE 3228): IsSupported == false, IsUserTableSupported == false, IsCatalogSupported == true.
+        TextSortOrder lang9999 = new(LocaleTextKeys.UnsupportedLang9999Id, 0, 0);
+        Assert.Equal(LocaleTextKeyCoverage.CatalogOnlyUnsupportedSentinel, LocaleTextKeys.GetCoverage(lang9999));
+        Assert.False(LocaleTextKeys.IsSupported(lang9999));
+        Assert.False(LocaleTextKeys.IsUserTableSupported(lang9999));
+        Assert.True(LocaleTextKeys.IsCatalogSupported(lang9999));
+        Assert.False(LocaleTextKeys.HasExplicitWeightOverrides(lang9999));
+        Assert.Equal(EncodeLocale(generalLegacy, "MSysObjects"), EncodeLocale(lang9999, "MSysObjects"));
+        byte[] probeBuf = new byte[64];
+        Assert.False(LocaleTextKeys.TryEncode(lang9999, "ä", true, probeBuf, out _));
+
+        // 0xFFFF/0 invalid-LANGID corpus-validation sentinel (r-q62/r-q101): IsSupported == true for corpus validation,
+        // IsUserTableSupported == false, ASCII-only.
+        TextSortOrder invalidFfff = new(LocaleTextKeys.InvalidId, 0, 0);
+        Assert.Equal(LocaleTextKeyCoverage.InvalidSentinelAsciiOnly, LocaleTextKeys.GetCoverage(invalidFfff));
+        Assert.True(LocaleTextKeys.IsSupported(invalidFfff));
+        Assert.False(LocaleTextKeys.IsUserTableSupported(invalidFfff));
+        Assert.True(LocaleTextKeys.IsCatalogSupported(invalidFfff));
+        Assert.False(LocaleTextKeys.HasExplicitWeightOverrides(invalidFfff));
+        Assert.Equal(EncodeLocale(generalLegacy, "Alpha"), EncodeLocale(invalidFfff, "Alpha"));
+        Assert.False(LocaleTextKeys.TryEncode(invalidFfff, "ä", true, probeBuf, out _));
+
+        // Unrecorded locales, versions, and reserved bytes -> Unsupported & fail closed.
+        TextSortOrder[] unrecordedOrders =
+        [
+            new(0x0416, 0, 0), // Portuguese (unrecorded)
+            new(0x0407, 2, 0), // German reserved=2 (unrecorded)
+            new(LocaleTextKeys.FrenchId, 0, 1), // non-General version=1 (unrecorded)
+            new(LocaleTextKeys.UnsupportedLang9999Id, 0, 1),
+        ];
+        foreach (TextSortOrder u in unrecordedOrders)
+        {
+            Assert.Equal(LocaleTextKeyCoverage.Unsupported, LocaleTextKeys.GetCoverage(u));
+            Assert.False(LocaleTextKeys.IsSupported(u));
+            Assert.False(LocaleTextKeys.IsCatalogSupported(u));
+            Assert.False(LocaleTextKeys.IsUserTableSupported(u));
+            Assert.False(LocaleTextKeys.HasExplicitWeightOverrides(u));
+            Assert.False(LocaleTextKeys.TryEncode(u, "a", true, probeBuf, out _));
+        }
+
+        // Strictly ASCII-only recorded locale: Latvian (0x0426).
+        TextSortOrder lv = new(LocaleTextKeys.LatvianId, 0, 0);
+        Assert.Equal(LocaleTextKeyCoverage.AsciiOnlyRecorded, LocaleTextKeys.GetCoverage(lv));
+        Assert.True(LocaleTextKeys.IsSupported(lv));
+        Assert.True(LocaleTextKeys.IsUserTableSupported(lv));
+        Assert.False(LocaleTextKeys.HasExplicitWeightOverrides(lv));
+        Assert.Equal(EncodeLocale(generalLegacy, "Latvia"), EncodeLocale(lv, "Latvia"));
+        foreach (string nonAscii in new[] { "ā", "č", "ä", "é", "א", "一", "가" })
+        {
+            Assert.False(LocaleTextKeys.TryEncode(lv, nonAscii, true, probeBuf, out _));
+        }
+
+        // Full GeneralLegacy base-table recorded locales: UK English, Russian, Greek.
+        foreach (ushort id in new[] { LocaleTextKeys.UkEnglishId, LocaleTextKeys.RussianId, LocaleTextKeys.GreekId })
+        {
+            TextSortOrder order = new(id, 0, 0);
+            Assert.Equal(LocaleTextKeyCoverage.GeneralLegacyFullTableRecorded, LocaleTextKeys.GetCoverage(order));
+            Assert.True(LocaleTextKeys.IsSupported(order));
+            Assert.True(LocaleTextKeys.IsUserTableSupported(order));
+            Assert.False(LocaleTextKeys.HasExplicitWeightOverrides(order));
+            foreach (string text in new[] { "Alpha", "я", "α", "☃" })
+            {
+                Assert.Equal(EncodeLocale(generalLegacy, text), EncodeLocale(order, text));
+            }
+        }
+
+        // RecordedSampledNonAscii locales WITH explicit weight/digraph/secondary overrides (19 locales):
+        // every entry MUST differ from GeneralLegacy on its recorded override witness AND refuse unrecorded '☃'.
+        (TextSortOrder Order, string OverrideWitness)[] explicitOverrideLocales =
+        [
+            (new(LocaleTextKeys.GermanId, LocaleTextKeys.GermanPhonebookReserved, 0), "ä"),
+            (new(LocaleTextKeys.FrenchId, 0, 0), "côté"),
+            (new(LocaleTextKeys.SwedishId, 0, 0), "å"),
+            (new(LocaleTextKeys.CzechId, 0, 0), "ch"),
+            (new(LocaleTextKeys.JapaneseId, 0, 0), "亜"),
+            (new(LocaleTextKeys.SpanishId, 0, 0), "ñ"),
+            (new(LocaleTextKeys.SpanishModernId, 0, 0), "ñ"),
+            (new(LocaleTextKeys.TurkishId, 0, 0), "ı"),
+            (new(LocaleTextKeys.LithuanianId, 0, 0), "y"),
+            (new(LocaleTextKeys.HungarianId, 0, 0), "cs"),
+            (new(LocaleTextKeys.DanishId, 0, 0), "æ"),
+            (new(LocaleTextKeys.NorwegianId, 0, 0), "æ"),
+            (new(LocaleTextKeys.EstonianId, 0, 0), "õ"),
+            (new(LocaleTextKeys.FinnishId, 0, 0), "å"),
+            (new(LocaleTextKeys.IcelandicId, 0, 0), "ð"),
+            (new(LocaleTextKeys.PolishId, 0, 0), "ą"),
+            (new(LocaleTextKeys.SlovenianId, 0, 0), "č"),
+            (new(LocaleTextKeys.ChineseSimplifiedId, 0, 0), "国"),
+            (new(LocaleTextKeys.KoreanId, 0, 0), "가"),
+        ];
+        foreach ((TextSortOrder order, string witness) in explicitOverrideLocales)
+        {
+            Assert.Equal(LocaleTextKeyCoverage.RecordedSampledNonAscii, LocaleTextKeys.GetCoverage(order));
+            Assert.True(LocaleTextKeys.IsSupported(order));
+            Assert.True(LocaleTextKeys.IsUserTableSupported(order));
+            Assert.True(LocaleTextKeys.HasExplicitWeightOverrides(order), $"Expected HasExplicitWeightOverrides == true for {order}");
+            byte[] locBytes = EncodeLocale(order, witness);
+            byte[] genBytes = EncodeLocale(generalLegacy, witness);
+            Assert.NotEqual(genBytes, locBytes);
+            Assert.False(LocaleTextKeys.TryEncode(order, "☃", true, probeBuf, out _), $"{order} must fail closed on unrecorded '☃'");
+        }
+
+        // RecordedSampledNonAscii locales verified identical to GeneralLegacy on their sampled non-ASCII repertoire (6 locales):
+        // every entry MUST match GeneralLegacy on its recorded non-ASCII witness AND refuse unrecorded '☃'.
+        (TextSortOrder Order, string RecordedWitness)[] generalBaseSampledLocales =
+        [
+            (new(LocaleTextKeys.GermanId, 0, 0), "ä"),
+            (new(LocaleTextKeys.ItalianId, 0, 0), "à"),
+            (new(LocaleTextKeys.DutchId, 0, 0), "ë"),
+            (new(LocaleTextKeys.HebrewId, 0, 0), "א"),
+            (new(LocaleTextKeys.ArabicId, 0, 0), "ا"),
+            (new(LocaleTextKeys.ThaiId, 0, 0), "ก"),
+        ];
+        foreach ((TextSortOrder order, string witness) in generalBaseSampledLocales)
+        {
+            Assert.Equal(LocaleTextKeyCoverage.RecordedSampledNonAscii, LocaleTextKeys.GetCoverage(order));
+            Assert.True(LocaleTextKeys.IsSupported(order));
+            Assert.True(LocaleTextKeys.IsUserTableSupported(order));
+            Assert.False(LocaleTextKeys.HasExplicitWeightOverrides(order), $"Expected HasExplicitWeightOverrides == false for {order}");
+            Assert.Equal(EncodeLocale(generalLegacy, witness), EncodeLocale(order, witness));
+            Assert.False(LocaleTextKeys.TryEncode(order, "☃", true, probeBuf, out _), $"{order} must fail closed on unrecorded '☃'");
+        }
+    }
 }

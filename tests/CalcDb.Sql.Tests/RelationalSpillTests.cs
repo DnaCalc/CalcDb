@@ -490,7 +490,7 @@ public sealed unsafe class RelationalSpillTests
         string tempDir = Path.Combine(Path.GetTempPath(), $"calcdb-spill-test-{Guid.NewGuid():N}");
         try
         {
-            using (var streamStore = new StreamSqlTempStore(tempDir))
+            using (var streamStore = HostSpillTestHelpers.CreateDirectoryTempStore(tempDir))
             {
                 var budget = new SqlExecutionBudget(512, 4096);
                 using var sorter = new ExternalMergeSort(new SqlKeyComparer(GeneralCollation), 1, 1, budget, streamStore);

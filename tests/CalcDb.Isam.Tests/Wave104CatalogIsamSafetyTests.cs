@@ -341,7 +341,7 @@ public sealed class Wave104CatalogIsamSafetyTests
         try
         {
             File.WriteAllBytes(tempFile, raw);
-            byte[] encoded = AttachmentBlobCodec.EncodeFromFile(tempFile, out string fileName, out string fileType);
+            byte[] encoded = HostEffectTestHelpers.EncodeAttachmentFromFile(tempFile, out string fileName, out string fileType);
             Assert.Equal(Path.GetFileName(tempFile), fileName);
             Assert.Equal("txt", fileType);
 
@@ -459,7 +459,7 @@ public sealed class Wave104CatalogIsamSafetyTests
                 fs.SetLength(maxRawForTxt + 1L);
             }
             AttachmentBlobCorruptionException exTxt = Assert.Throws<AttachmentBlobCorruptionException>(
-                () => AttachmentBlobCodec.EncodeFromFile(overByOneTxt, out _, out _));
+                () => HostEffectTestHelpers.EncodeAttachmentFromFile(overByOneTxt, out _, out _));
             Assert.Contains("NotModelled.AttachmentBlobTooLarge", exTxt.Message);
 
             // 2. Uncompressed ".zip" attachment exceeding ceiling by 1 byte must also be refused before reading.
@@ -469,7 +469,7 @@ public sealed class Wave104CatalogIsamSafetyTests
                 fs.SetLength(maxRawForTxt + 1L);
             }
             AttachmentBlobCorruptionException exZip = Assert.Throws<AttachmentBlobCorruptionException>(
-                () => AttachmentBlobCodec.EncodeFromFile(overByOneZip, out _, out _));
+                () => HostEffectTestHelpers.EncodeAttachmentFromFile(overByOneZip, out _, out _));
             Assert.Contains("NotModelled.AttachmentBlobTooLarge", exZip.Message);
 
             // 3. Exact ceiling (header + raw == MaxDecompressedBytes) succeeds and round-trips cleanly through TryDecodeForDaoValue!
@@ -478,7 +478,7 @@ public sealed class Wave104CatalogIsamSafetyTests
             {
                 fs.SetLength(maxRawForTxt);
             }
-            byte[] encoded = AttachmentBlobCodec.EncodeFromFile(exactMaxTxt, out string encName, out string encType);
+            byte[] encoded = HostEffectTestHelpers.EncodeAttachmentFromFile(exactMaxTxt, out string encName, out string encType);
             Assert.Equal("exact_max.txt", encName);
             Assert.Equal("txt", encType);
             Assert.Equal((uint)AttachmentBlobCodec.MaxDecompressedBytes, BinaryPrimitives.ReadUInt32LittleEndian(encoded.AsSpan(4, 4)));

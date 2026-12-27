@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 
 namespace CalcDb.Storage;
@@ -158,7 +159,16 @@ public sealed record CrashCutEnumeration
     public bool ReorderingTruncated { get; init; }
 }
 
-public sealed record CrashCutExportManifest(string OutputDirectory, string ManifestPath, IReadOnlyList<string> ImageFiles, int DistinctImageCount, int TotalStateCount);
+/// <summary>One portable file artifact produced by <see cref="CrashCutExporter.BuildExportBundle"/> (RQ-PORT-01, T-TXN-39).</summary>
+public sealed record CrashCutExportFile(string FileName, ReadOnlyMemory<byte> Image);
+
+/// <summary>Pure portable crash-cut export bundle containing serialized JSON manifest and deduplicated cut images (RQ-PORT-01, T-TXN-39).</summary>
+public sealed record CrashCutExportBundle(
+    string ManifestFileName,
+    string ManifestJson,
+    IReadOnlyList<CrashCutExportFile> ImageFiles,
+    int DistinctImageCount,
+    int TotalStateCount);
 
 /// <summary>
 /// Enumerates and exports crash-cut images and state metadata from compiled <see cref="NativeProgram"/> instances for
@@ -259,22 +269,20 @@ public static class CrashCutExporter
     }
 
     /// <summary>
-    /// Write every distinct cut image once (keyed by SHA-256) and a JSON manifest retaining all state keys and
-    /// declared model assumptions into <paramref name="outputDirectory"/> (T-TXN-39, T-ISAM-41).
+    /// Build a pure portable export bundle containing every distinct cut image once (keyed by SHA-256) and a JSON
+    /// manifest retaining all state keys and declared model assumptions without performing OS filesystem I/O
+    /// (RQ-PORT-01, T-TXN-39, T-ISAM-41).
     /// </summary>
-    public static CrashCutExportManifest ExportToDirectory(CrashCutEnumeration enumeration, string outputDirectory, string fileExtension = ".accdb")
+    public static CrashCutExportBundle BuildExportBundle(CrashCutEnumeration enumeration, string fileExtension = ".accdb")
     {
         ArgumentNullException.ThrowIfNull(enumeration);
-        ArgumentException.ThrowIfNullOrWhiteSpace(outputDirectory);
-        Directory.CreateDirectory(outputDirectory);
+        ArgumentNullException.ThrowIfNull(fileExtension);
 
-        List<string> imageFiles = [];
+        List<CrashCutExportFile> imageFiles = new(enumeration.DistinctArtifacts.Count);
         foreach (ExportedCutArtifact artifact in enumeration.DistinctArtifacts)
         {
             string fileName = artifact.ImageSha256 + fileExtension;
-            string fullPath = Path.Combine(outputDirectory, fileName);
-            File.WriteAllBytes(fullPath, artifact.Image);
-            imageFiles.Add(fullPath);
+            imageFiles.Add(new CrashCutExportFile(fileName, artifact.Image));
         }
 
         var manifestPayload = new
@@ -304,9 +312,28 @@ public static class CrashCutExporter
             }),
         };
 
-        string manifestPath = Path.Combine(outputDirectory, "manifest.json");
-        File.WriteAllText(manifestPath, JsonSerializer.Serialize(manifestPayload, s_jsonOptions));
-        return new CrashCutExportManifest(outputDirectory, manifestPath, imageFiles, enumeration.DistinctArtifacts.Count, enumeration.Cuts.Count);
+        string manifestJson = JsonSerializer.Serialize(manifestPayload, s_jsonOptions);
+        return new CrashCutExportBundle("manifest.json", manifestJson, imageFiles, enumeration.DistinctArtifacts.Count, enumeration.Cuts.Count);
+    }
+
+    /// <summary>
+    /// Materialize a <see cref="CrashCutEnumeration"/> through a host-supplied <paramref name="writeFile"/> sink
+    /// (invoked once per distinct cut image file name and once for <c>manifest.json</c>) with zero direct OS
+    /// filesystem calls inside <c>CalcDb.Storage</c> (RQ-PORT-01, T-TXN-39, T-ISAM-41).
+    /// </summary>
+    public static CrashCutExportBundle Export(
+        CrashCutEnumeration enumeration,
+        Action<string, ReadOnlyMemory<byte>> writeFile,
+        string fileExtension = ".accdb")
+    {
+        ArgumentNullException.ThrowIfNull(writeFile);
+        CrashCutExportBundle bundle = BuildExportBundle(enumeration, fileExtension);
+        foreach (CrashCutExportFile imageFile in bundle.ImageFiles)
+        {
+            writeFile(imageFile.FileName, imageFile.Image);
+        }
+        writeFile(bundle.ManifestFileName, Encoding.UTF8.GetBytes(bundle.ManifestJson));
+        return bundle;
     }
 
     private static void EnumerateSingleProgram(
