@@ -1,0 +1,220 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-access-udf-context/create-domain-types-accdb",
+  "bookRefs": [
+    "R-EXPR-1",
+    "EXPR-DOMAIN",
+    "R-ORACLE-1"
+  ],
+  "description": "Fixture r-access-udf-domain-types: ACCDB with TDom covering Long, Text (with embedded apostrophes and wildcard characters), Nullable Long, All-Null Long, All-Empty-String Text, Memo, Currency, Decimal(10,2), GUID, DateTime, and DATETIME2 (ExtendedDateTime), plus empty table TEmpty and saved query QDomainSrc. Used by domain-functions-complex-and-types-accdb across Access Eval, CurrentDb SQL, standalone DAO, and standalone ADO.",
+  "createsFixture": true,
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    { "op": "observeModules", "label": "before-create" },
+    { "op": "create", "progId": "DAO.DBEngine.120", "bind": "eng" },
+    { "op": "observeModules", "label": "after-create" },
+    { "op": "invoke", "target": "eng", "member": "Version", "kind": "propertyGet", "args": [] },
+    {
+      "op": "invoke",
+      "target": "eng",
+      "member": "CreateDatabase",
+      "kind": "method",
+      "args": [
+        { "type": "outputPath", "fileName": "r-access-udf-domain-types.accdb" },
+        { "type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0" },
+        { "type": "i4", "value": 128 }
+      ],
+      "bind": "db"
+    },
+    { "op": "invoke", "target": "db", "member": "Version", "kind": "propertyGet", "args": [] },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "Execute",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CREATE TABLE TDom (ID LONG CONSTRAINT PK_TDom PRIMARY KEY, G TEXT(20), Name TEXT(50), N LONG, AllNull LONG, EmptyStr TEXT(20), M MEMO, Cur CURRENCY, Gid GUID, Dt DATETIME, Dt2 DATETIME2)"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "Execute",
+      "kind": "method",
+      "args": [
+        { "type": "bstr", "text": "CREATE TABLE TEmpty (ID LONG CONSTRAINT PK_TEmpty PRIMARY KEY, V LONG)" }
+      ]
+    },
+    { "op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "db" },
+
+    { "op": "create", "progId": "ADODB.Connection", "bind": "cn" },
+    { "op": "invoke", "target": "cn", "member": "Provider", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "Microsoft.ACE.OLEDB.12.0" }] },
+    { "op": "invoke", "target": "cn", "member": "Properties", "kind": "propertyGet", "args": [], "bind": "cprops" },
+    { "op": "invoke", "target": "cprops", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "bstr", "text": "Data Source" }], "bind": "pds" },
+    { "op": "invoke", "target": "pds", "member": "Value", "kind": "propertyPut", "args": [{ "type": "outputPath", "fileName": "r-access-udf-domain-types.accdb" }] },
+    { "op": "release", "target": "pds" },
+    { "op": "release", "target": "cprops" },
+    { "op": "invoke", "target": "cn", "member": "Open", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "cn", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "ALTER TABLE TDom ADD COLUMN DecV DECIMAL(10,2)" }] },
+    { "op": "invoke", "target": "cn", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "cn" },
+
+    {
+      "op": "invoke",
+      "target": "eng",
+      "member": "OpenDatabase",
+      "kind": "method",
+      "args": [
+        { "type": "outputPath", "fileName": "r-access-udf-domain-types.accdb" }
+      ],
+      "bind": "db"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        { "type": "bstr", "text": "TDom" },
+        { "type": "i4", "value": 1 }
+      ],
+      "bind": "rs"
+    },
+    { "op": "invoke", "target": "rs", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl" },
+    { "op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "bstr", "text": "ID" }], "bind": "fId" },
+    { "op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "bstr", "text": "G" }], "bind": "fG" },
+    { "op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "bstr", "text": "Name" }], "bind": "fName" },
+    { "op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "bstr", "text": "N" }], "bind": "fN" },
+    { "op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "bstr", "text": "AllNull" }], "bind": "fAllNull" },
+    { "op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "bstr", "text": "EmptyStr" }], "bind": "fEmptyStr" },
+    { "op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "bstr", "text": "M" }], "bind": "fM" },
+    { "op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "bstr", "text": "Cur" }], "bind": "fCur" },
+    { "op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "bstr", "text": "DecV" }], "bind": "fDecV" },
+    { "op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "bstr", "text": "Gid" }], "bind": "fGid" },
+    { "op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "bstr", "text": "Dt" }], "bind": "fDt" },
+    { "op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "bstr", "text": "Dt2" }], "bind": "fDt2" },
+
+    { "op": "invoke", "target": "rs", "member": "AddNew", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "fId", "member": "Value", "kind": "propertyPut", "args": [{ "type": "i4", "value": 1 }] },
+    { "op": "invoke", "target": "fG", "member": "Value", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "grp1" }] },
+    { "op": "invoke", "target": "fName", "member": "Value", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "O'Brien" }] },
+    { "op": "invoke", "target": "fN", "member": "Value", "kind": "propertyPut", "args": [{ "type": "i4", "value": 10 }] },
+    { "op": "invoke", "target": "fAllNull", "member": "Value", "kind": "propertyPut", "args": [{ "type": "null" }] },
+    { "op": "invoke", "target": "fEmptyStr", "member": "Value", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "" }] },
+    { "op": "invoke", "target": "fM", "member": "Value", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "zeta memo" }] },
+    { "op": "invoke", "target": "fCur", "member": "Value", "kind": "propertyPut", "args": [{ "type": "cy", "scaled": 102500 }] },
+    { "op": "invoke", "target": "fDecV", "member": "Value", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "10.25" }] },
+    { "op": "invoke", "target": "fGid", "member": "Value", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "{11111111-1111-1111-1111-111111111111}" }] },
+    { "op": "invoke", "target": "fDt", "member": "Value", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "2025-01-15" }] },
+    { "op": "invoke", "target": "fDt2", "member": "Value", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "2025-01-15 10:20:30.1234567" }] },
+    { "op": "invoke", "target": "rs", "member": "Update", "kind": "method", "args": [] },
+
+    { "op": "invoke", "target": "rs", "member": "AddNew", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "fId", "member": "Value", "kind": "propertyPut", "args": [{ "type": "i4", "value": 2 }] },
+    { "op": "invoke", "target": "fG", "member": "Value", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "grp1" }] },
+    { "op": "invoke", "target": "fName", "member": "Value", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "alpha_1" }] },
+    { "op": "invoke", "target": "fN", "member": "Value", "kind": "propertyPut", "args": [{ "type": "i4", "value": 20 }] },
+    { "op": "invoke", "target": "fAllNull", "member": "Value", "kind": "propertyPut", "args": [{ "type": "null" }] },
+    { "op": "invoke", "target": "fEmptyStr", "member": "Value", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "" }] },
+    { "op": "invoke", "target": "fM", "member": "Value", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "alpha memo" }] },
+    { "op": "invoke", "target": "fCur", "member": "Value", "kind": "propertyPut", "args": [{ "type": "cy", "scaled": 207500 }] },
+    { "op": "invoke", "target": "fDecV", "member": "Value", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "20.75" }] },
+    { "op": "invoke", "target": "fGid", "member": "Value", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "{22222222-2222-2222-2222-222222222222}" }] },
+    { "op": "invoke", "target": "fDt", "member": "Value", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "2025-06-20" }] },
+    { "op": "invoke", "target": "fDt2", "member": "Value", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "2025-06-20 12:00:00.0000001" }] },
+    { "op": "invoke", "target": "rs", "member": "Update", "kind": "method", "args": [] },
+
+    { "op": "invoke", "target": "rs", "member": "AddNew", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "fId", "member": "Value", "kind": "propertyPut", "args": [{ "type": "i4", "value": 3 }] },
+    { "op": "invoke", "target": "fG", "member": "Value", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "grp1" }] },
+    { "op": "invoke", "target": "fName", "member": "Value", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "beta%2" }] },
+    { "op": "invoke", "target": "fN", "member": "Value", "kind": "propertyPut", "args": [{ "type": "null" }] },
+    { "op": "invoke", "target": "fAllNull", "member": "Value", "kind": "propertyPut", "args": [{ "type": "null" }] },
+    { "op": "invoke", "target": "fEmptyStr", "member": "Value", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "" }] },
+    { "op": "invoke", "target": "fM", "member": "Value", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "mid memo" }] },
+    { "op": "invoke", "target": "fCur", "member": "Value", "kind": "propertyPut", "args": [{ "type": "cy", "scaled": 305000 }] },
+    { "op": "invoke", "target": "fDecV", "member": "Value", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "30.50" }] },
+    { "op": "invoke", "target": "fGid", "member": "Value", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "{00000001-0000-0000-0000-000000000001}" }] },
+    { "op": "invoke", "target": "fDt", "member": "Value", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "2025-12-31" }] },
+    { "op": "invoke", "target": "fDt2", "member": "Value", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "2025-12-31 23:59:59.9999999" }] },
+    { "op": "invoke", "target": "rs", "member": "Update", "kind": "method", "args": [] },
+
+    { "op": "invoke", "target": "rs", "member": "AddNew", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "fId", "member": "Value", "kind": "propertyPut", "args": [{ "type": "i4", "value": 4 }] },
+    { "op": "invoke", "target": "fG", "member": "Value", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "grp2" }] },
+    { "op": "invoke", "target": "fName", "member": "Value", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "O'Connor" }] },
+    { "op": "invoke", "target": "fN", "member": "Value", "kind": "propertyPut", "args": [{ "type": "null" }] },
+    { "op": "invoke", "target": "fAllNull", "member": "Value", "kind": "propertyPut", "args": [{ "type": "null" }] },
+    { "op": "invoke", "target": "fEmptyStr", "member": "Value", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "" }] },
+    { "op": "invoke", "target": "fM", "member": "Value", "kind": "propertyPut", "args": [{ "type": "null" }] },
+    { "op": "invoke", "target": "fCur", "member": "Value", "kind": "propertyPut", "args": [{ "type": "null" }] },
+    { "op": "invoke", "target": "fDecV", "member": "Value", "kind": "propertyPut", "args": [{ "type": "null" }] },
+    { "op": "invoke", "target": "fGid", "member": "Value", "kind": "propertyPut", "args": [{ "type": "null" }] },
+    { "op": "invoke", "target": "fDt", "member": "Value", "kind": "propertyPut", "args": [{ "type": "null" }] },
+    { "op": "invoke", "target": "fDt2", "member": "Value", "kind": "propertyPut", "args": [{ "type": "null" }] },
+    { "op": "invoke", "target": "rs", "member": "Update", "kind": "method", "args": [] },
+
+    { "op": "invoke", "target": "rs", "member": "AddNew", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "fId", "member": "Value", "kind": "propertyPut", "args": [{ "type": "i4", "value": 5 }] },
+    { "op": "invoke", "target": "fG", "member": "Value", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "grp3" }] },
+    { "op": "invoke", "target": "fName", "member": "Value", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "delta" }] },
+    { "op": "invoke", "target": "fN", "member": "Value", "kind": "propertyPut", "args": [{ "type": "i4", "value": 40 }] },
+    { "op": "invoke", "target": "fAllNull", "member": "Value", "kind": "propertyPut", "args": [{ "type": "null" }] },
+    { "op": "invoke", "target": "fEmptyStr", "member": "Value", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "" }] },
+    { "op": "invoke", "target": "fM", "member": "Value", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "short" }] },
+    { "op": "invoke", "target": "fCur", "member": "Value", "kind": "propertyPut", "args": [{ "type": "cy", "scaled": 400000 }] },
+    { "op": "invoke", "target": "fDecV", "member": "Value", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "40.00" }] },
+    { "op": "invoke", "target": "fGid", "member": "Value", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "{33333333-3333-3333-3333-333333333333}" }] },
+    { "op": "invoke", "target": "fDt", "member": "Value", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "2026-03-01" }] },
+    { "op": "invoke", "target": "fDt2", "member": "Value", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "2026-03-01 08:15:00.5000000" }] },
+    { "op": "invoke", "target": "rs", "member": "Update", "kind": "method", "args": [] },
+
+    { "op": "release", "target": "fId" },
+    { "op": "release", "target": "fG" },
+    { "op": "release", "target": "fName" },
+    { "op": "release", "target": "fN" },
+    { "op": "release", "target": "fAllNull" },
+    { "op": "release", "target": "fEmptyStr" },
+    { "op": "release", "target": "fM" },
+    { "op": "release", "target": "fCur" },
+    { "op": "release", "target": "fDecV" },
+    { "op": "release", "target": "fGid" },
+    { "op": "release", "target": "fDt" },
+    { "op": "release", "target": "fDt2" },
+    { "op": "release", "target": "fl" },
+    { "op": "invoke", "target": "rs", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rs" },
+
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "CreateQueryDef",
+      "kind": "method",
+      "args": [
+        { "type": "bstr", "text": "QDomainSrc" },
+        { "type": "bstr", "text": "SELECT ID, G, Name, N, Cur, DecV, M, Gid, Dt, Dt2 FROM TDom WHERE ID <= 3" }
+      ],
+      "bind": "qd"
+    },
+    { "op": "invoke", "target": "qd", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "qd" },
+
+    { "op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "db" },
+    { "op": "release", "target": "eng" },
+    { "op": "observeFiles", "label": "after-close", "keep": true }
+  ]
+}

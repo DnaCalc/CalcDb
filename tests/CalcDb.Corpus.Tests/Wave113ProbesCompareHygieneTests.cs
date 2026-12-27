@@ -16,6 +16,8 @@ public sealed class Wave113ProbesCompareHygieneTests
     {
         "r-access-host",
         "r-access-dialog",
+        "r-access-udf-context",
+        "r-access-reopen-preservation",
         "r-crash-1-midcall",
         "r-txn-flush",
     };

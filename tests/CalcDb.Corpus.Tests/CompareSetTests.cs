@@ -361,9 +361,11 @@ public sealed class CompareSetTests
         Assert.Contains("r-q25-nz-3141", folderSet);
         Assert.Contains("r-q26-column-order", folderSet);
 
-        // Owned Access front-end host, modal UI dialogs, and all-killParticipant folders stay out by construction.
+        // Owned Access front-end host, UDF/reopen suites, modal UI dialogs, and all-killParticipant folders stay out by construction.
         Assert.DoesNotContain("r-access-host", folderSet);
         Assert.DoesNotContain("r-access-dialog", folderSet);
+        Assert.DoesNotContain("r-access-udf-context", folderSet);
+        Assert.DoesNotContain("r-access-reopen-preservation", folderSet);
         Assert.DoesNotContain("r-crash-1-midcall", folderSet);
         Assert.DoesNotContain("r-txn-flush", folderSet);
 

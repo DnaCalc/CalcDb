@@ -27,6 +27,20 @@
     "length": 200704,
     "provenance": "r-q13-new-file-interop.ace-created.80e49fb24b.a3 qk1-80e49fb24bbff34aae0c9c257cbf111ad155804b0662be19b2e1fcd6fb143743 output:compacted.accdb"
   },
+  "r-access-reopen-rich": {
+    "role": "main",
+    "fileName": "r-access-reopen-rich.accdb",
+    "sha256": "33519a561116521c68db8fa37ffa049fdb2a023d7fa13ccfb1f41d81557dae8a",
+    "length": 499712,
+    "provenance": "b2-create-reopen-rich-v2.a1 qk1-0b40bd4fb389f9fbcba85e8662908232879e1acd7163a47b23cf2ffdc6bc30c5 output:r-access-reopen-rich.accdb"
+  },
+  "r-access-udf-domain-types": {
+    "role": "main",
+    "fileName": "r-access-udf-domain-types.accdb",
+    "sha256": "b999a08a5bcbc40cb9800730df0b3f72d6135ce908c4db9dc8c2d203d3ddcab4",
+    "length": 208896,
+    "provenance": "b2-create-domain-types-v2.a1 qk1-53b1eafc700f35a07910ebbc2717dbcb20fbc2a7065b7f28cef054e365a9a601 output:r-access-udf-domain-types.accdb"
+  },
   "r-ado-1b-main": {
     "role": "main",
     "fileName": "r-ado-1b-main.accdb",

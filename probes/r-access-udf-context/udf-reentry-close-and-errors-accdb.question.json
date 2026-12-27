@@ -1,0 +1,140 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-access-udf-context/udf-reentry-close-and-errors-accdb",
+  "bookRefs": [
+    "R-ORACLE-1",
+    "OR-OWN",
+    "OR-DESKTOP",
+    "R-UDF-1",
+    "UDF-REENTRY",
+    "UDF-CLOSE",
+    "UDF-ERROR",
+    "UDF-THREAD"
+  ],
+  "description": "Owned Access 16 host (main desktop, AutomationSecurity=1, dialogPolicy End): probes UDF callbacks performing (a) nested CurrentDb.OpenRecordset read + DLookup, (b) nested INSERT into another table (TLog) and nested UPDATE/INSERT mutating the queried table T itself, (c) nested BeginTrans/CommitTrans and BeginTrans/Rollback during outer scan, (d) handled (On Error GoTo) vs unhandled Err.Raise during query fetch and Application.Eval, and (e) callback closing the module-stored parent Recordset and QueryDef mid-iteration (both Snapshot=4 and Dynaset=2), verifying exact continuation errors and surviving host/database objects.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    { "op": "observeFiles", "label": "before-open", "keep": false },
+    { "op": "observeModules", "label": "before-activate" },
+    {
+      "op": "activate",
+      "class": "Access.Application",
+      "route": "cocreate",
+      "clsCtx": 4,
+      "iid": "{00020400-0000-0000-C000-000000000046}",
+      "bind": "app",
+      "aggregate": false
+    },
+    { "op": "claimProcess", "target": "app", "member": "hWndAccessApp", "image": "MSACCESS.EXE" },
+    { "op": "invoke", "target": "app", "member": "Version", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "app", "member": "Build", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "app", "member": "AutomationSecurity", "kind": "propertyPut", "args": [{ "type": "i4", "value": 1 }] },
+    { "op": "invoke", "target": "app", "member": "NewCurrentDatabase", "kind": "method", "args": [{ "type": "outputPath", "fileName": "udf-reentry-close.accdb" }] },
+    { "op": "invoke", "target": "app", "member": "CurrentDb", "kind": "method", "args": [], "bind": "db" },
+
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "CREATE TABLE T (ID LONG CONSTRAINT PK_T PRIMARY KEY, V LONG)" }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO T VALUES (1, 10)" }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO T VALUES (2, 20)" }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO T VALUES (3, 30)" }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO T VALUES (4, 40)" }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "CREATE TABLE TLog (Seq COUNTER CONSTRAINT PK_TLog PRIMARY KEY, Msg TEXT(80))" }] },
+
+    {
+      "op": "writeFile",
+      "file": "work:ModReentry.bas",
+      "hex": "4f7074696f6e20436f6d706172652044617461626173650d0a4f7074696f6e204578706c696369740d0a0d0a50726976617465206d4f757465725273204173204f626a6563740d0a50726976617465206d4f757465725164204173204f626a6563740d0a50726976617465206d4c6f6720417320537472696e670d0a0d0a5075626c69632046756e6374696f6e204c6f675265736574282920417320537472696e670d0a202020204c6f675265736574203d206d4c6f670d0a202020206d4c6f67203d2022220d0a456e642046756e6374696f6e0d0a0d0a5075626c69632046756e6374696f6e204c6f6752656164282920417320537472696e670d0a202020204c6f6752656164203d206d4c6f670d0a456e642046756e6374696f6e0d0a0d0a5075626c69632046756e6374696f6e205265656e74657252656164416e64444c6f6f6b757028427956616c20696456616c204173204c6f6e672920417320537472696e670d0a2020202044696d207273204173204f626a6563740d0a2020202044696d2076312041732056617269616e740d0a2020202044696d2076322041732056617269616e740d0a20202020536574207273203d2043757272656e7444622e4f70656e5265636f7264736574282253454c45435420562046524f4d2054205748455245204944203d20222026204353747228696456616c292c2034290d0a2020202049662072732e454f46205468656e207631203d204e756c6c20456c7365207631203d2072732e4669656c64732830292e56616c75650d0a2020202072732e436c6f73650d0a20202020536574207273203d204e6f7468696e670d0a202020207632203d20444c6f6f6b7570282256222c202254222c20224944203d20222026204353747228696456616c29290d0a202020205265656e74657252656164416e64444c6f6f6b7570203d202252533d2220262043537472284e7a2876312c20224e756c6c222929202620227c444c3d2220262043537472284e7a2876322c20224e756c6c2229290d0a456e642046756e6374696f6e0d0a0d0a5075626c69632046756e6374696f6e205265656e7465724d75746174654f7468657228427956616c20696456616c204173204c6f6e672920417320537472696e670d0a202020204f6e204572726f7220476f546f20450d0a2020202043757272656e7444622e457865637574652022494e5345525420494e544f20544c6f6720284d7367292056414c5545532028276f746865722d222026204353747228696456616c29202620222729222c203132380d0a202020205265656e7465724d75746174654f74686572203d20224f4b3a222026204353747228696456616c290d0a20202020457869742046756e6374696f6e0d0a453a0d0a202020205265656e7465724d75746174654f74686572203d20224552523a2220262043537472284572722e4e756d62657229202620223a222026204572722e4465736372697074696f6e0d0a456e642046756e6374696f6e0d0a0d0a5075626c69632046756e6374696f6e205265656e7465724d757461746553616d6528427956616c20696456616c204173204c6f6e672920417320537472696e670d0a202020204f6e204572726f7220476f546f20450d0a2020202043757272656e7444622e4578656375746520225550444154452054205345542056203d2056202b20313030205748455245204944203d20222026204353747228696456616c292c203132380d0a20202020496620696456616c203d2032205468656e0d0a202020202020202043757272656e7444622e457865637574652022494e5345525420494e544f2054202849442c2056292056414c554553202839392c2039393929222c203132380d0a20202020456e642049660d0a202020205265656e7465724d757461746553616d65203d20224f4b3a222026204353747228696456616c290d0a20202020457869742046756e6374696f6e0d0a453a0d0a202020205265656e7465724d757461746553616d65203d20224552523a2220262043537472284572722e4e756d62657229202620223a222026204572722e4465736372697074696f6e0d0a456e642046756e6374696f6e0d0a0d0a5075626c69632046756e6374696f6e205265656e74657254786e28427956616c20696456616c204173204c6f6e672c20427956616c20646f436f6d6d6974204173204c6f6e672920417320537472696e670d0a202020204f6e204572726f7220476f546f20450d0a2020202044696d207773204173204f626a6563740d0a20202020536574207773203d204442456e67696e652e576f726b7370616365732830290d0a2020202077732e426567696e5472616e730d0a2020202043757272656e7444622e457865637574652022494e5345525420494e544f20544c6f6720284d7367292056414c55455320282774786e2d222026204353747228696456616c29202620222d222026204353747228646f436f6d6d697429202620222729222c203132380d0a20202020496620646f436f6d6d6974203c3e2030205468656e0d0a202020202020202077732e436f6d6d69745472616e730d0a20202020202020205265656e74657254786e203d2022434f4d4d49543a222026204353747228696456616c290d0a20202020456c73650d0a202020202020202077732e526f6c6c6261636b0d0a20202020202020205265656e74657254786e203d2022524f4c4c4241434b3a222026204353747228696456616c290d0a20202020456e642049660d0a20202020457869742046756e6374696f6e0d0a453a0d0a202020205265656e74657254786e203d20224552523a2220262043537472284572722e4e756d62657229202620223a222026204572722e4465736372697074696f6e0d0a456e642046756e6374696f6e0d0a0d0a5075626c69632046756e6374696f6e2048616e646c656445727255646628427956616c20696456616c204173204c6f6e67292041732056617269616e740d0a202020204f6e204572726f7220476f546f20480d0a20202020496620696456616c203d2032205468656e204572722e52616973652076624f626a6563744572726f72202b203730302c20224d6f645265656e747279222c202268616e646c65642d657272220d0a2020202048616e646c6564457272556466203d20224f4b3a222026204353747228696456616c290d0a20202020457869742046756e6374696f6e0d0a483a0d0a2020202048616e646c6564457272556466203d20224341554748543a2220262043537472284572722e4e756d626572290d0a456e642046756e6374696f6e0d0a0d0a5075626c69632046756e6374696f6e20556e68616e646c656445727255646628427956616c20696456616c204173204c6f6e67292041732056617269616e740d0a20202020496620696456616c203d2032205468656e204572722e52616973652076624f626a6563744572726f72202b203730312c20224d6f645265656e747279222c2022756e68616e646c65642d657272220d0a20202020556e68616e646c6564457272556466203d20224f4b3a222026204353747228696456616c290d0a456e642046756e6374696f6e0d0a0d0a5075626c69632046756e6374696f6e20436c6f73654f75746572436228427956616c20696456616c204173204c6f6e6729204173204c6f6e670d0a202020204f6e204572726f7220526573756d65204e6578740d0a202020206d4c6f67203d206d4c6f6720262022434228222026204353747228696456616c2920262022293b220d0a20202020496620696456616c203d2032205468656e0d0a20202020202020204966204e6f74206d4f757465725273204973204e6f7468696e67205468656e0d0a2020202020202020202020206d4f7574657252732e436c6f73650d0a2020202020202020202020206d4c6f67203d206d4c6f67202620225253436c6f73654572723d2220262043537472284572722e4e756d62657229202620223b220d0a2020202020202020202020204572722e436c6561720d0a2020202020202020456e642049660d0a20202020202020204966204e6f74206d4f757465725164204973204e6f7468696e67205468656e0d0a2020202020202020202020206d4f7574657251642e436c6f73650d0a2020202020202020202020206d4c6f67203d206d4c6f67202620225144436c6f73654572723d2220262043537472284572722e4e756d62657229202620223b220d0a2020202020202020202020204572722e436c6561720d0a2020202020202020456e642049660d0a20202020456e642049660d0a20202020436c6f73654f757465724362203d20696456616c202a2031300d0a456e642046756e6374696f6e0d0a0d0a5075626c69632046756e6374696f6e2052756e436c6f73654f757465725465737428427956616c20727354797065204173204c6f6e672920417320537472696e670d0a202020204f6e204572726f7220526573756d65204e6578740d0a2020202044696d206462204173204f626a6563740d0a2020202044696d207649642041732056617269616e740d0a2020202044696d207643622041732056617269616e740d0a2020202044696d20737465704e204173204c6f6e670d0a2020202044696d206973456f6620417320426f6f6c65616e0d0a202020206d4c6f67203d2022220d0a20202020536574206462203d2043757272656e7444620d0a20202020536574206d4f757465725164203d2064622e517565727944656673282251436c6f73655465737422290d0a20202020536574206d4f757465725273203d206d4f7574657251642e4f70656e5265636f726473657428727354797065290d0a202020206d4c6f67203d206d4c6f67202620224f70656e4572723d2220262043537472284572722e4e756d62657229202620223b220d0a202020204572722e436c6561720d0a20202020446f205768696c6520737465704e203c2031300d0a20202020202020206973456f66203d206d4f7574657252732e454f460d0a20202020202020204966204572722e4e756d626572203c3e2030205468656e0d0a2020202020202020202020206d4c6f67203d206d4c6f6720262022454f464572723d2220262043537472284572722e4e756d62657229202620223a222026204572722e4465736372697074696f6e202620223b220d0a2020202020202020202020204572722e436c6561720d0a2020202020202020202020204578697420446f0d0a2020202020202020456e642049660d0a20202020202020204966206973456f66205468656e204578697420446f0d0a2020202020202020764964203d206d4f7574657252732e4669656c64732830292e56616c75650d0a20202020202020204966204572722e4e756d626572203c3e2030205468656e0d0a2020202020202020202020206d4c6f67203d206d4c6f672026202246304572723d2220262043537472284572722e4e756d62657229202620223b220d0a2020202020202020202020204572722e436c6561720d0a2020202020202020456e642049660d0a2020202020202020764362203d206d4f7574657252732e4669656c64732831292e56616c75650d0a20202020202020204966204572722e4e756d626572203c3e2030205468656e0d0a2020202020202020202020206d4c6f67203d206d4c6f672026202246314572723d2220262043537472284572722e4e756d62657229202620223b220d0a2020202020202020202020204572722e436c6561720d0a2020202020202020456e642049660d0a20202020202020206d4c6f67203d206d4c6f6720262022526f77282220262043537472284e7a287649642c20224e222929202620222c2220262043537472284e7a287643622c20224e22292920262022293b220d0a20202020202020206d4f7574657252732e4d6f76654e6578740d0a20202020202020204966204572722e4e756d626572203c3e2030205468656e0d0a2020202020202020202020206d4c6f67203d206d4c6f67202620224d6f76654572723d2220262043537472284572722e4e756d62657229202620223a222026204572722e4465736372697074696f6e202620223b220d0a2020202020202020202020204572722e436c6561720d0a2020202020202020202020204578697420446f0d0a2020202020202020456e642049660d0a2020202020202020737465704e203d20737465704e202b20310d0a202020204c6f6f700d0a20202020536574206d4f757465725273203d204e6f7468696e670d0a20202020536574206d4f757465725164203d204e6f7468696e670d0a2020202052756e436c6f73654f7574657254657374203d206d4c6f670d0a456e642046756e6374696f6e"
+    },
+    { "op": "invoke", "target": "app", "member": "LoadFromText", "kind": "method", "args": [{ "type": "i4", "value": 5 }, { "type": "bstr", "text": "ModReentry" }, { "type": "outputPath", "fileName": "ModReentry.bas" }] },
+
+    { "op": "invoke", "target": "db", "member": "CreateQueryDef", "kind": "method", "args": [{ "type": "bstr", "text": "QCloseTest" }, { "type": "bstr", "text": "SELECT ID, CloseOuterCb(ID) AS C FROM T ORDER BY ID" }], "bind": "qdc" },
+    { "op": "invoke", "target": "qdc", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "qdc" },
+
+    { "op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT ID, ReenterReadAndDLookup(ID) AS R FROM T ORDER BY ID" }, { "type": "i4", "value": 4 }], "bind": "rsA" },
+    { "op": "invoke", "target": "rsA", "member": "GetRows", "kind": "method", "args": [{ "type": "i4", "value": 10 }] },
+    { "op": "invoke", "target": "rsA", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rsA" },
+
+    { "op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT ID, ReenterMutateOther(ID) AS R FROM T ORDER BY ID" }, { "type": "i4", "value": 4 }], "bind": "rsB1" },
+    { "op": "invoke", "target": "rsB1", "member": "GetRows", "kind": "method", "args": [{ "type": "i4", "value": 10 }] },
+    { "op": "invoke", "target": "rsB1", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rsB1" },
+
+    { "op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT ID, V, ReenterMutateSame(ID) AS R FROM T ORDER BY ID" }, { "type": "i4", "value": 4 }], "bind": "rsB2" },
+    { "op": "invoke", "target": "rsB2", "member": "GetRows", "kind": "method", "args": [{ "type": "i4", "value": 10 }] },
+    { "op": "invoke", "target": "rsB2", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rsB2" },
+
+    { "op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT ID, V FROM T ORDER BY ID" }, { "type": "i4", "value": 4 }], "bind": "rsTAfter" },
+    { "op": "invoke", "target": "rsTAfter", "member": "GetRows", "kind": "method", "args": [{ "type": "i4", "value": 10 }] },
+    { "op": "invoke", "target": "rsTAfter", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rsTAfter" },
+
+    { "op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT ID, ReenterTxn(ID, IIf(ID <= 2, 1, 0)) AS R FROM T WHERE ID <= 4 ORDER BY ID" }, { "type": "i4", "value": 4 }], "bind": "rsC" },
+    { "op": "invoke", "target": "rsC", "member": "GetRows", "kind": "method", "args": [{ "type": "i4", "value": 10 }] },
+    { "op": "invoke", "target": "rsC", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rsC" },
+
+    { "op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT Seq, Msg FROM TLog ORDER BY Seq" }, { "type": "i4", "value": 4 }], "bind": "rsLog" },
+    { "op": "invoke", "target": "rsLog", "member": "GetRows", "kind": "method", "args": [{ "type": "i4", "value": 20 }] },
+    { "op": "invoke", "target": "rsLog", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rsLog" },
+
+    { "op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT ID, HandledErrUdf(ID) AS R FROM T WHERE ID <= 3 ORDER BY ID" }, { "type": "i4", "value": 4 }], "bind": "rsD1" },
+    { "op": "invoke", "target": "rsD1", "member": "GetRows", "kind": "method", "args": [{ "type": "i4", "value": 10 }] },
+    { "op": "invoke", "target": "rsD1", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rsD1" },
+
+    { "op": "invoke", "target": "app", "member": "Run", "kind": "method", "args": [{ "type": "bstr", "text": "RunCloseOuterTest" }, { "type": "i4", "value": 4 }] },
+    { "op": "invoke", "target": "app", "member": "Run", "kind": "method", "args": [{ "type": "bstr", "text": "RunCloseOuterTest" }, { "type": "i4", "value": 2 }] },
+
+    { "op": "invoke", "target": "app", "member": "Eval", "kind": "method", "args": [{ "type": "bstr", "text": "DCount('*', 'T')" }] },
+    { "op": "invoke", "target": "app", "member": "Eval", "kind": "method", "args": [{ "type": "bstr", "text": "DCount('*', 'TLog')" }] },
+
+    { "op": "invoke", "target": "app", "member": "Eval", "kind": "method", "args": [{ "type": "bstr", "text": "UnhandledErrUdf(2)" }] },
+
+    { "op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT ID, UnhandledErrUdf(ID) AS R FROM T WHERE ID <= 3 ORDER BY ID" }, { "type": "i4", "value": 4 }], "bind": "rsD2" },
+    {
+      "op": "loopUntil",
+      "target": "rsD2",
+      "member": "EOF",
+      "maxIterations": 10,
+      "body": [
+        { "op": "invoke", "target": "rsD2", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "dflds" },
+        {
+          "op": "forEachItem",
+          "target": "dflds",
+          "bind": "df",
+          "maxItems": 8,
+          "body": [
+            { "op": "invoke", "target": "df", "member": "Value", "kind": "propertyGet", "args": [] }
+          ]
+        },
+        { "op": "release", "target": "dflds" },
+        { "op": "invoke", "target": "rsD2", "member": "MoveNext", "kind": "method", "args": [] }
+      ]
+    },
+    { "op": "invoke", "target": "rsD2", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rsD2" },
+
+    { "op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "db" },
+    { "op": "invoke", "target": "app", "member": "CloseCurrentDatabase", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "app", "member": "Quit", "kind": "method", "args": [{ "type": "i4", "value": 2 }] },
+    { "op": "release", "target": "app" },
+    { "op": "pause", "ms": 1000 },
+    { "op": "observeFiles", "label": "after-close", "keep": false }
+  ],
+  "dialogPolicy": [
+    { "title": "Microsoft Visual Basic", "press": "End", "text": "Run-time error" }
+  ]
+}
