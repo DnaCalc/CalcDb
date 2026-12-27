@@ -1,0 +1,104 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-large-1/lfm-over2g-accdb",
+  "bookRefs": [
+    "W-13",
+    "RQ-LARGE-03",
+    "D-LARGE-3",
+    "R-LARGE-1",
+    "LFM-OVER2G",
+    "LFM-SEAL"
+  ],
+  "description": "R-LARGE-1 LFM-OVER2G & LFM-SEAL (>2 GiB): Tests ACE 16 DAO.OpenDatabase, DAO.CompactDatabase, and ADODB.Connection.Open on two ephemeral structurally valid 2.05 GiB (537,600-page, 2,202,009,600-byte) .accdb files synthesized deterministically from r-large-1-base-ace2007 (0861773f36a1...) with Page 1 promoted to ACE's exact 17-pointer Type 0x01 global map (32000, 32736, ..., 523776) and 0x05 bitmap pages written at each pointer (not frozen in evidence/artifacts per 2 GiB hygiene rule): Copy A unsealed (Page 0[20]=0x02) and Copy B sealed (Page 0[20]=0x82). Verifies exact DAO/ADO error codes and before/after SHA-256 (whether 0 bytes were modified).",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "unsealed",
+      "fileName": "over2g-unsealed.accdb",
+      "sha256": "fb25dc7d3f5b2560996db3d7edaa4e97c1d5ba236c1044a1c78cccf1219dedaa",
+      "length": 2202009600,
+      "provenance": "ephemeral deterministic 537600-page synthesis from r-large-1-base-ace2007 (0861773f36a1a9462b7ffa8e9f87a94ec10d0ab87ff09b53b3c4b8f9e7838a02): Page 1 Type 0x01 17 ptrs (32000,32736..523776) + 0x05 bitmaps, Page 0[20]=0x02 (not frozen)"
+    },
+    {
+      "role": "sealed",
+      "fileName": "over2g-sealed.accdb",
+      "sha256": "4d8df68aba6550b33bf7c74baefb8942ef295b96c075c4d54824fe26f75dcf00",
+      "length": 2202009600,
+      "provenance": "ephemeral deterministic 537600-page synthesis from r-large-1-base-ace2007 (0861773f36a1a9462b7ffa8e9f87a94ec10d0ab87ff09b53b3c4b8f9e7838a02): Page 1 Type 0x01 17 ptrs (32000,32736..523776) + 0x05 bitmaps, Page 0[20]=0x82 (not frozen)"
+    }
+  ],
+  "program": [
+    { "op": "observeFiles", "label": "before", "keep": false },
+    { "op": "observeModules", "label": "before-create" },
+    { "op": "create", "progId": "DAO.DBEngine.120", "bind": "eng" },
+    { "op": "observeModules", "label": "after-create" },
+
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "unsealed" }, { "type": "bool", "value": false }, { "type": "bool", "value": false }], "bind": "du" },
+    { "op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "eu_open" },
+    { "op": "forEachItem", "target": "eu_open", "bind": "e", "maxItems": 8, "body": [{ "op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "eu_open" },
+    { "op": "invoke", "target": "du", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT COUNT(*) FROM T" }, { "type": "i4", "value": 4 }], "bind": "rsu" },
+    { "op": "invoke", "target": "rsu", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fu" },
+    { "op": "forEachItem", "target": "fu", "bind": "f", "maxItems": 4, "body": [{ "op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "fu" },
+    { "op": "invoke", "target": "rsu", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rsu" },
+    { "op": "invoke", "target": "du", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "du" },
+
+    { "op": "invoke", "target": "eng", "member": "CompactDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "unsealed" }, { "type": "outputPath", "fileName": "cmp-unsealed.accdb" }] },
+    { "op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "eu_cmp" },
+    { "op": "forEachItem", "target": "eu_cmp", "bind": "e", "maxItems": 8, "body": [{ "op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "eu_cmp" },
+
+    { "op": "create", "progId": "ADODB.Connection", "bind": "cu" },
+    { "op": "invoke", "target": "cu", "member": "Provider", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "Microsoft.ACE.OLEDB.12.0" }] },
+    { "op": "invoke", "target": "cu", "member": "Properties", "kind": "propertyGet", "args": [], "bind": "pu" },
+    { "op": "invoke", "target": "pu", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "bstr", "text": "Data Source" }], "bind": "pdu" },
+    { "op": "invoke", "target": "pdu", "member": "Value", "kind": "propertyPut", "args": [{ "type": "inputPath", "role": "unsealed" }] },
+    { "op": "release", "target": "pdu" },
+    { "op": "release", "target": "pu" },
+    { "op": "invoke", "target": "cu", "member": "Open", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "cu", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "aeu" },
+    { "op": "forEachItem", "target": "aeu", "bind": "e", "maxItems": 8, "body": [{ "op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "NativeError", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "aeu" },
+    { "op": "invoke", "target": "cu", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "cu" },
+
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "sealed" }, { "type": "bool", "value": false }, { "type": "bool", "value": false }], "bind": "ds" },
+    { "op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "es_open" },
+    { "op": "forEachItem", "target": "es_open", "bind": "e", "maxItems": 8, "body": [{ "op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "es_open" },
+
+    { "op": "invoke", "target": "eng", "member": "CompactDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "sealed" }, { "type": "outputPath", "fileName": "cmp-sealed.accdb" }] },
+    { "op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "es_cmp" },
+    { "op": "forEachItem", "target": "es_cmp", "bind": "e", "maxItems": 8, "body": [{ "op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "es_cmp" },
+
+    { "op": "create", "progId": "ADODB.Connection", "bind": "cs" },
+    { "op": "invoke", "target": "cs", "member": "Provider", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "Microsoft.ACE.OLEDB.12.0" }] },
+    { "op": "invoke", "target": "cs", "member": "Properties", "kind": "propertyGet", "args": [], "bind": "ps" },
+    { "op": "invoke", "target": "ps", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "bstr", "text": "Data Source" }], "bind": "pds" },
+    { "op": "invoke", "target": "pds", "member": "Value", "kind": "propertyPut", "args": [{ "type": "inputPath", "role": "sealed" }] },
+    { "op": "release", "target": "pds" },
+    { "op": "release", "target": "ps" },
+    { "op": "invoke", "target": "cs", "member": "Open", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "cs", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "aes" },
+    { "op": "forEachItem", "target": "aes", "bind": "e", "maxItems": 8, "body": [{ "op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "NativeError", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "aes" },
+    { "op": "invoke", "target": "cs", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "cs" },
+
+    { "op": "release", "target": "eng" },
+    { "op": "observeModules", "label": "after-close" },
+    { "op": "observeFiles", "label": "after", "keep": false }
+  ]
+}

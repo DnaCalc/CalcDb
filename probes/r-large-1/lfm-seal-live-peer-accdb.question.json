@@ -1,0 +1,80 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-large-1/lfm-seal-live-peer-accdb",
+  "bookRefs": [
+    "W-13",
+    "RQ-LARGE-03",
+    "RQ-LARGE-05",
+    "R-LARGE-1",
+    "LFM-OPEN-ORDER",
+    "LFM-SEAL"
+  ],
+  "description": "R-LARGE-1 LFM-OPEN-ORDER / LFM-SEAL live-peer admission discriminator: Participant a opens r-large-1-base-ace2007.accdb shared RW (False, False) and reads table T; while a holds the file open, Participant b tests (1) native CreateFile(GENERIC_READ|WRITE, share=0) and (2) DAO.OpenDatabase(Exclusive=True, ReadOnly=False), confirming both are cleanly refused (Win32 32 ERROR_SHARING_VIOLATION and DAO 3356). After Participant a closes, Participant b retries both and succeeds, confirming exclusive-file admission hermetically excludes any live or mid-open ACE process (closing the pre-.laccdb p0-p15 read TOCTOU window found in lfm-open-order-rw-accdb).",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "main",
+      "fileName": "r-large-1-base-ace2007.accdb",
+      "sha256": "0861773f36a1a9462b7ffa8e9f87a94ec10d0ab87ff09b53b3c4b8f9e7838a02",
+      "length": 192512,
+      "provenance": "r-large-1.create-base-fixtures.92eaba9618.a1 qk1-92eaba9618431dadb3fc0b1d5420de5e372d503d9b7482fde82334e38c0982e1 output:r-large-1-base-ace2007.accdb"
+    }
+  ],
+  "program": [
+    { "op": "observeModules", "label": "before-create" },
+    { "op": "create", "progId": "DAO.DBEngine.120", "bind": "eng" },
+    { "op": "observeModules", "label": "after-create" },
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "main" }, { "type": "bool", "value": false }, { "type": "bool", "value": false }], "bind": "db" },
+    { "op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT COUNT(*) FROM T" }, { "type": "i4", "value": 4 }], "bind": "rs" },
+    { "op": "invoke", "target": "rs", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "flds" },
+    { "op": "forEachItem", "target": "flds", "bind": "f", "maxItems": 4, "body": [{ "op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "flds" },
+    { "op": "invoke", "target": "rs", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rs" },
+
+    { "op": "signal", "name": "a-open" },
+    { "op": "await", "name": "b-probed-while-open", "timeoutMs": 30000 },
+
+    { "op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "db" },
+    { "op": "signal", "name": "a-closed" },
+    { "op": "await", "name": "b-done", "timeoutMs": 30000 },
+
+    { "op": "release", "target": "eng" },
+    { "op": "observeModules", "label": "after-close" },
+    { "op": "observeFiles", "label": "after-close", "keep": false }
+  ],
+  "participants": [
+    {
+      "name": "b",
+      "program": [
+        { "op": "create", "progId": "DAO.DBEngine.120", "bind": "eng_b" },
+        { "op": "await", "name": "a-open", "timeoutMs": 30000 },
+
+        { "op": "nativeOpen", "bind": "h_excl_busy", "file": "input:main", "access": 3221225472, "share": 0, "disposition": 3 },
+        { "op": "invoke", "target": "eng_b", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "main" }, { "type": "bool", "value": true }, { "type": "bool", "value": false }], "bind": "db_excl_busy" },
+        { "op": "invoke", "target": "eng_b", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e_busy" },
+        { "op": "forEachItem", "target": "e_busy", "bind": "e", "maxItems": 8, "body": [{ "op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": [] }] },
+        { "op": "release", "target": "e_busy" },
+        { "op": "signal", "name": "b-probed-while-open" },
+
+        { "op": "await", "name": "a-closed", "timeoutMs": 30000 },
+        { "op": "nativeOpen", "bind": "h_excl_ok", "file": "input:main", "access": 3221225472, "share": 0, "disposition": 3 },
+        { "op": "nativeClose", "handle": "h_excl_ok" },
+        { "op": "invoke", "target": "eng_b", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "main" }, { "type": "bool", "value": true }, { "type": "bool", "value": false }], "bind": "db_excl_ok" },
+        { "op": "invoke", "target": "db_excl_ok", "member": "Close", "kind": "method", "args": [] },
+        { "op": "release", "target": "db_excl_ok" },
+        { "op": "release", "target": "eng_b" },
+        { "op": "signal", "name": "b-done" }
+      ]
+    }
+  ]
+}

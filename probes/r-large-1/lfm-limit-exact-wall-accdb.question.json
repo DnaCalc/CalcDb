@@ -1,0 +1,183 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-large-1/lfm-limit-exact-wall-accdb",
+  "bookRefs": [
+    "W-13",
+    "RQ-LARGE-01",
+    "RQ-LARGE-02",
+    "R-LARGE-1",
+    "LFM-LIMIT",
+    "LFM-PAGE1"
+  ],
+  "description": "R-LARGE-1 LFM-LIMIT (Exact Wall): Starts from the ephemeral 2,146,381,824-byte (524,019-page, 269 pages below 2 GiB) ACE 16 .accdb produced by lfm-limit-and-page1-accdb (not frozen in evidence/artifacts due to 2 GiB size; reproducible from lfm-limit-and-page1-accdb), steps in 7xBig + 1-page Chunk1P increments right up to ACE's exact hard ceiling, and tests (a) Memo LVAL Chunk1P append, (b) DAO AddNew/Update on Near2G (exhausting page 507,128 then allocating a new page), (c) SQL INSERT INTO Near2G, (d) CREATE TABLE OverflowT2, and (e) ADODB.Connection.Execute at the exact wall. Keeps Page 0, Page 1, and Block 16 bitmap page 523,776 and verifies post-failure reopen validity.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "main",
+      "fileName": "big-near2g.accdb",
+      "sha256": "a9729ace5f4de0933da72d447ed93d7973df0c591bad4ee23b542082a7dc2efe",
+      "length": 2146381824,
+      "provenance": "ephemeral output:big.accdb from r-large-1.lfm-limit-and-page1-accdb.93b3baee6f.a1 (not frozen in evidence/artifacts per 2 GiB hygiene rule)"
+    }
+  ],
+  "program": [
+    { "op": "observeModules", "label": "before-create" },
+    { "op": "create", "progId": "DAO.DBEngine.120", "bind": "eng" },
+    { "op": "observeModules", "label": "after-create" },
+    { "op": "invoke", "target": "eng", "member": "SetOption", "kind": "method", "args": [{ "type": "i4", "value": 62 }, { "type": "i4", "value": 1000000 }] },
+
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "main" }, { "type": "bool", "value": false }, { "type": "bool", "value": false }], "bind": "db" },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO Big (M) SELECT M FROM Big WHERE ID <= 7" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO Big (M) SELECT M FROM Chunk1P" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO Big (M) SELECT M FROM Chunk1P" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO Big (M) SELECT M FROM Chunk1P" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO Big (M) SELECT M FROM Chunk1P" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO Big (M) SELECT M FROM Chunk1P" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO Big (M) SELECT M FROM Chunk1P" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO Big (M) SELECT M FROM Chunk1P" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO Big (M) SELECT M FROM Chunk1P" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO Big (M) SELECT M FROM Chunk1P" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO Big (M) SELECT M FROM Chunk1P" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO Big (M) SELECT M FROM Chunk1P" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO Big (M) SELECT M FROM Chunk1P" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO Big (M) SELECT M FROM Chunk1P" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO Big (M) SELECT M FROM Chunk1P" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO Big (M) SELECT M FROM Chunk1P" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO Big (M) SELECT M FROM Chunk1P" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO Big (M) SELECT M FROM Chunk1P" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO Big (M) SELECT M FROM Chunk1P" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO Big (M) SELECT M FROM Chunk1P" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO Big (M) SELECT M FROM Chunk1P" }, { "type": "i4", "value": 128 }] },
+
+    { "op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e_c1" },
+    { "op": "forEachItem", "target": "e_c1", "bind": "e", "maxItems": 8, "body": [{ "op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "Source", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "e_c1" },
+
+    { "op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "Near2G" }, { "type": "i4", "value": 1 }], "bind": "rs" },
+    { "op": "invoke", "target": "rs", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "flds" },
+    { "op": "invoke", "target": "flds", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "bstr", "text": "ID" }], "bind": "fid" },
+    { "op": "invoke", "target": "flds", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "bstr", "text": "V" }], "bind": "fv" },
+
+    { "op": "invoke", "target": "rs", "member": "AddNew", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "fid", "member": "Value", "kind": "propertyPut", "args": [{ "type": "i4", "value": 201 }] },
+    { "op": "invoke", "target": "fv", "member": "Value", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX" }] },
+    { "op": "invoke", "target": "rs", "member": "Update", "kind": "method", "args": [] },
+
+    { "op": "invoke", "target": "rs", "member": "AddNew", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "fid", "member": "Value", "kind": "propertyPut", "args": [{ "type": "i4", "value": 202 }] },
+    { "op": "invoke", "target": "fv", "member": "Value", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX" }] },
+    { "op": "invoke", "target": "rs", "member": "Update", "kind": "method", "args": [] },
+
+    { "op": "invoke", "target": "rs", "member": "AddNew", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "fid", "member": "Value", "kind": "propertyPut", "args": [{ "type": "i4", "value": 203 }] },
+    { "op": "invoke", "target": "fv", "member": "Value", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX" }] },
+    { "op": "invoke", "target": "rs", "member": "Update", "kind": "method", "args": [] },
+
+    { "op": "invoke", "target": "rs", "member": "AddNew", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "fid", "member": "Value", "kind": "propertyPut", "args": [{ "type": "i4", "value": 204 }] },
+    { "op": "invoke", "target": "fv", "member": "Value", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX" }] },
+    { "op": "invoke", "target": "rs", "member": "Update", "kind": "method", "args": [] },
+
+    { "op": "invoke", "target": "rs", "member": "AddNew", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "fid", "member": "Value", "kind": "propertyPut", "args": [{ "type": "i4", "value": 205 }] },
+    { "op": "invoke", "target": "fv", "member": "Value", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX" }] },
+    { "op": "invoke", "target": "rs", "member": "Update", "kind": "method", "args": [] },
+
+    { "op": "invoke", "target": "rs", "member": "AddNew", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "fid", "member": "Value", "kind": "propertyPut", "args": [{ "type": "i4", "value": 206 }] },
+    { "op": "invoke", "target": "fv", "member": "Value", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX" }] },
+    { "op": "invoke", "target": "rs", "member": "Update", "kind": "method", "args": [] },
+
+    { "op": "invoke", "target": "rs", "member": "AddNew", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "fid", "member": "Value", "kind": "propertyPut", "args": [{ "type": "i4", "value": 207 }] },
+    { "op": "invoke", "target": "fv", "member": "Value", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX" }] },
+    { "op": "invoke", "target": "rs", "member": "Update", "kind": "method", "args": [] },
+
+    { "op": "invoke", "target": "rs", "member": "AddNew", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "fid", "member": "Value", "kind": "propertyPut", "args": [{ "type": "i4", "value": 208 }] },
+    { "op": "invoke", "target": "fv", "member": "Value", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX" }] },
+    { "op": "invoke", "target": "rs", "member": "Update", "kind": "method", "args": [] },
+
+    { "op": "invoke", "target": "rs", "member": "AddNew", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "fid", "member": "Value", "kind": "propertyPut", "args": [{ "type": "i4", "value": 209 }] },
+    { "op": "invoke", "target": "fv", "member": "Value", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX" }] },
+    { "op": "invoke", "target": "rs", "member": "Update", "kind": "method", "args": [] },
+
+    { "op": "invoke", "target": "rs", "member": "AddNew", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "fid", "member": "Value", "kind": "propertyPut", "args": [{ "type": "i4", "value": 210 }] },
+    { "op": "invoke", "target": "fv", "member": "Value", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX" }] },
+    { "op": "invoke", "target": "rs", "member": "Update", "kind": "method", "args": [] },
+
+    { "op": "invoke", "target": "rs", "member": "AddNew", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "fid", "member": "Value", "kind": "propertyPut", "args": [{ "type": "i4", "value": 211 }] },
+    { "op": "invoke", "target": "fv", "member": "Value", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX" }] },
+    { "op": "invoke", "target": "rs", "member": "Update", "kind": "method", "args": [] },
+
+    { "op": "invoke", "target": "rs", "member": "AddNew", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "fid", "member": "Value", "kind": "propertyPut", "args": [{ "type": "i4", "value": 212 }] },
+    { "op": "invoke", "target": "fv", "member": "Value", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX" }] },
+    { "op": "invoke", "target": "rs", "member": "Update", "kind": "method", "args": [] },
+
+    { "op": "invoke", "target": "rs", "member": "AddNew", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "fid", "member": "Value", "kind": "propertyPut", "args": [{ "type": "i4", "value": 213 }] },
+    { "op": "invoke", "target": "fv", "member": "Value", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX" }] },
+    { "op": "invoke", "target": "rs", "member": "Update", "kind": "method", "args": [] },
+
+    { "op": "invoke", "target": "rs", "member": "AddNew", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "fid", "member": "Value", "kind": "propertyPut", "args": [{ "type": "i4", "value": 214 }] },
+    { "op": "invoke", "target": "fv", "member": "Value", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX" }] },
+    { "op": "invoke", "target": "rs", "member": "Update", "kind": "method", "args": [] },
+
+    { "op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e_add" },
+    { "op": "forEachItem", "target": "e_add", "bind": "e", "maxItems": 8, "body": [{ "op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "Source", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "e_add" },
+
+    { "op": "invoke", "target": "rs", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "fv" },
+    { "op": "release", "target": "fid" },
+    { "op": "release", "target": "flds" },
+    { "op": "release", "target": "rs" },
+
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO Near2G (ID, V) VALUES (900, 'SQL-INSERT-AT-WALL-XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX')" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e_ins" },
+    { "op": "forEachItem", "target": "e_ins", "bind": "e", "maxItems": 8, "body": [{ "op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "Source", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "e_ins" },
+
+    { "op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "CREATE TABLE OverflowT2 (ID LONG CONSTRAINT PK_Ovf2 PRIMARY KEY, V TEXT(50))" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e_ddl" },
+    { "op": "forEachItem", "target": "e_ddl", "bind": "e", "maxItems": 8, "body": [{ "op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "Source", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "e_ddl" },
+
+    { "op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "db" },
+
+    { "op": "observeFiles", "label": "exact-wall", "keep": false },
+    { "op": "nativeOpen", "bind": "hw", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "hw", "offset": 0, "count": 4096, "keep": true },
+    { "op": "nativeRead", "handle": "hw", "offset": 4096, "count": 4096, "keep": true },
+    { "op": "nativeRead", "handle": "hw", "offset": 2145386496, "count": 4096, "keep": true },
+    { "op": "nativeClose", "handle": "hw" },
+
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "main" }, { "type": "bool", "value": false }, { "type": "bool", "value": true }], "bind": "dv" },
+    { "op": "invoke", "target": "dv", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT COUNT(*) FROM Near2G" }, { "type": "i4", "value": 4 }], "bind": "rv1" },
+    { "op": "invoke", "target": "rv1", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fv1" },
+    { "op": "forEachItem", "target": "fv1", "bind": "f", "maxItems": 4, "body": [{ "op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "fv1" },
+    { "op": "invoke", "target": "rv1", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rv1" },
+    { "op": "invoke", "target": "dv", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "dv" },
+
+    { "op": "release", "target": "eng" },
+    { "op": "observeModules", "label": "after-close" },
+    { "op": "observeFiles", "label": "after-close", "keep": false }
+  ]
+}

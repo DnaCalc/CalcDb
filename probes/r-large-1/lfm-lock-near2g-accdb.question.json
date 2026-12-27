@@ -1,0 +1,83 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-large-1/lfm-lock-near2g-accdb",
+  "bookRefs": [
+    "W-13",
+    "RQ-LARGE-05",
+    "R-LARGE-1",
+    "LFM-LOCK"
+  ],
+  "description": "R-LARGE-1 LFM-LOCK: Two-participant probe on a genuine ~2.00 GiB (524,019-page) ACE 16 .accdb where table Near2G has TableDef page 507,125 (0x7BCFD) and Data page 507,128 (0x7BD00). Participant a opens shared RW and signals Participant b while holding (1) shared table-type OpenRecordset('Near2G', dbOpenTable), (2) pessimistic Edit on row 1 of Near2G (dbOpenDynaset, LockEdits=True), and (3) exclusive table lock (dbOpenTable, dbDenyRead+dbDenyWrite). Participant b runs full-range [0, 2^62) nativeLockScan on .laccdb at each barrier to confirm exact 32-bit lock band offsets near 2 GiB (< 524,288).",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "main",
+      "fileName": "big-near2g.accdb",
+      "sha256": "a9729ace5f4de0933da72d447ed93d7973df0c591bad4ee23b542082a7dc2efe",
+      "length": 2146381824,
+      "provenance": "ephemeral output:big.accdb from r-large-1.lfm-limit-and-page1-accdb.93b3baee6f.a1 (not frozen in evidence/artifacts per 2 GiB hygiene rule)"
+    }
+  ],
+  "program": [
+    { "op": "observeModules", "label": "before-create" },
+    { "op": "create", "progId": "DAO.DBEngine.120", "bind": "eng" },
+    { "op": "observeModules", "label": "after-create" },
+
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "main" }, { "type": "bool", "value": false }, { "type": "bool", "value": false }], "bind": "db" },
+
+    { "op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "Near2G" }, { "type": "i4", "value": 1 }], "bind": "rs1" },
+    { "op": "signal", "name": "s1-shared-read" },
+    { "op": "await", "name": "b1-done", "timeoutMs": 30000 },
+    { "op": "invoke", "target": "rs1", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rs1" },
+
+    { "op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT ID, V FROM Near2G ORDER BY ID" }, { "type": "i4", "value": 2 }], "bind": "rs2" },
+    { "op": "invoke", "target": "rs2", "member": "LockEdits", "kind": "propertyPut", "args": [{ "type": "bool", "value": true }] },
+    { "op": "invoke", "target": "rs2", "member": "Edit", "kind": "method", "args": [] },
+    { "op": "signal", "name": "s2-pessimistic-edit" },
+    { "op": "await", "name": "b2-done", "timeoutMs": 30000 },
+    { "op": "invoke", "target": "rs2", "member": "CancelUpdate", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "rs2", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rs2" },
+
+    { "op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "Near2G" }, { "type": "i4", "value": 1 }, { "type": "i4", "value": 3 }], "bind": "rs3" },
+    { "op": "signal", "name": "s3-exclusive-table" },
+    { "op": "await", "name": "b3-done", "timeoutMs": 30000 },
+    { "op": "invoke", "target": "rs3", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rs3" },
+
+    { "op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "db" },
+    { "op": "release", "target": "eng" },
+    { "op": "observeModules", "label": "after-close" },
+    { "op": "observeFiles", "label": "after-close", "keep": false }
+  ],
+  "participants": [
+    {
+      "name": "b",
+      "program": [
+        { "op": "await", "name": "s1-shared-read", "timeoutMs": 30000 },
+        { "op": "nativeOpen", "bind": "lk", "file": "lock:main", "access": 2147483648, "share": 7, "disposition": 3 },
+        { "op": "nativeLockScan", "handle": "lk", "start": 0, "length": 4611686018427387904, "maxProbes": 20000 },
+        { "op": "signal", "name": "b1-done" },
+
+        { "op": "await", "name": "s2-pessimistic-edit", "timeoutMs": 30000 },
+        { "op": "nativeLockScan", "handle": "lk", "start": 0, "length": 4611686018427387904, "maxProbes": 20000 },
+        { "op": "signal", "name": "b2-done" },
+
+        { "op": "await", "name": "s3-exclusive-table", "timeoutMs": 30000 },
+        { "op": "nativeLockScan", "handle": "lk", "start": 0, "length": 4611686018427387904, "maxProbes": 20000 },
+        { "op": "nativeClose", "handle": "lk" },
+        { "op": "signal", "name": "b3-done" }
+      ]
+    }
+  ]
+}
