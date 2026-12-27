@@ -4293,6 +4293,10 @@ public sealed partial class SchemaWriter
                                 || request.Fields.Any(f => f.Required || f.Type == NewFieldType.Guid)
                                 || (request.Route == SchemaRoute.Sql && isJet4MdbCreate)
                                 || workspace.ReleasesAtClose(_cache)))
+                        // evidence/r-q112-ready-gate/len-series-sharp-s-owned-map-and-order-accdb
+                        // (r-q112-len-series-sharp-s-v2.a1.json) & evidence/r-fix-cat-txn/create-catalog-accdb
+                        // (f64d431c1e.a1): exclusive ACCDB first-table SQL CREATE TABLE ... PRIMARY KEY reserves
+                        // the initial 32-page aligned session extent (pages 42..71) and releases unused tail at Close.
                         || (exclusiveSession
                             && !isJet4MdbCreate
                             && request.Route == SchemaRoute.Sql

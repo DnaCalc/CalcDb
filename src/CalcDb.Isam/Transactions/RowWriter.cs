@@ -1141,11 +1141,26 @@ public sealed class IndexEntryInsert(byte[] newEntry, FormatDescriptor d) : IPag
         out bool canApply,
         out bool keyPresentKnown,
         out bool keyPresent,
+        out string? failure) =>
+        TryAnalyzeLeafInsert(page, newEntry, newKey, expectedOwner, d, out canApply, out keyPresentKnown, out keyPresent, out _, out failure);
+
+    [SkipLocalsInit]
+    internal static bool TryAnalyzeLeafInsert(
+        ReadOnlySpan<byte> page,
+        ReadOnlySpan<byte> newEntry,
+        ReadOnlySpan<byte> newKey,
+        uint expectedOwner,
+        FormatDescriptor d,
+        out bool canApply,
+        out bool keyPresentKnown,
+        out bool keyPresent,
+        out bool payloadOverflow,
         out string? failure)
     {
         canApply = false;
         keyPresentKnown = false;
         keyPresent = false;
+        payloadOverflow = false;
         IndexPageRules r = d.IndexPage;
         if (newEntry.Length > 0
             && TryCheckAppendAtEnd(page, newEntry, d, out int fastPrefix, out int fastOldUsed, out int fastPrevEnd, out _, out int fastTrailer))
@@ -1303,6 +1318,7 @@ public sealed class IndexEntryInsert(byte[] newEntry, FormatDescriptor d) : IPag
                 return true;
             }
         }
+        payloadOverflow = true;
         failure = $"{newUsed} payload bytes do not fit the {r.EntryAreaBytes}-byte entry area";
         return true;
     }
@@ -2287,7 +2303,8 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
         bool allowInteriorReserved = false,
         bool allowPastExtentGap = false,
         uint? complexAutoNumberFloor = null,
-        ulong? precomputedExtent = null)
+        ulong? precomputedExtent = null,
+        IReadOnlyCollection<uint>? allowedInteriorFreePages = null)
     {
         if (_pageCount == 0)
         {
@@ -2401,7 +2418,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
         // unclosed shared session holds a page-1 extent reservation (evidence/r-dec-read/{accdb,mdb}-{dao-put,sql-literal},
         // r-q62-ready-gate/cross-session-refresh-cache-idle8-accdb), allowPastExtentGap permits allocating at candidate > ExtentPages.
         ulong extent = precomputedExtent ?? ExtentOf(seen);
-        PageAllocator allocator = externalAllocator ?? new PageAllocator(_cache, _d, extent, sessionReservedPages, allowNonContiguousReserved: allowNonContiguousReserved, reusableExtentSession: reusableExtentSession, allowInteriorReserved: allowInteriorReserved, allowPastExtentGap: allowPastExtentGap);
+        PageAllocator allocator = externalAllocator ?? new PageAllocator(_cache, _d, extent, sessionReservedPages, allowNonContiguousReserved: allowNonContiguousReserved, reusableExtentSession: reusableExtentSession, allowInteriorReserved: allowInteriorReserved, allowPastExtentGap: allowPastExtentGap, allowedInteriorFreePages: allowedInteriorFreePages);
         List<PageEdit> edits = [];
         for (int lvIndex = 0; lvIndex < longValues.Count; lvIndex++)
         {
@@ -3369,21 +3386,26 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
                     out bool canApply,
                     out _,
                     out _,
+                    out bool payloadOverflow,
                     out string? refInsertFailure))
                 {
                     return NotWritten($"{refusingIndex.Logical.Name}: page {targetLeaf}: {refInsertFailure}");
                 }
-                if (!canApply)
+                if (!canApply && payloadOverflow)
                 {
-                    if (targetLeaf != refusingIndex.Physical.RootPage
+                    ulong extent = ExtentOf(seen);
+                    if (refusingPhysicalNumber <= 0
+                        || targetLeaf != refusingIndex.Physical.RootPage
                         || IndexPages.Decode(leafPin.Bytes, _d, out _) is not { IsLeaf: true }
-                        || sessionReservedPages is not { Count: >= 2 })
+                        || sessionReservedPages is not { Count: >= 2 }
+                        || sessionReservedPages[0] != extent
+                        || sessionReservedPages[1] != sessionReservedPages[0] + 1)
                     {
-                        return NotWritten($"refused 3022 unique insert on {refusingIndex.Logical.Name} requiring a non-root leaf split or with fewer than 2 active session reserved pages is not recorded (evidence/r-q113-ready-gate/unique-3022-split-rollback-holes-and-rover-accdb)");
+                        return NotWritten($"refused 3022 unique insert on {refusingIndex.Logical.Name} requiring a leaf split outside recorded secondary-index root-leaf contiguous tail reservation is not recorded (evidence/r-q113-ready-gate/unique-3022-split-rollback-holes-and-rover-accdb)");
                     }
                     uint hole0 = sessionReservedPages[0];
                     uint hole1 = sessionReservedPages[1];
-                    var freeAllocator = new PageAllocator(_cache, _d, ExtentOf(seen));
+                    var freeAllocator = new PageAllocator(_cache, _d, extent);
                     if (freeAllocator.Free(seen, hole0, out string? freeFail0) is not { } edit0)
                     {
                         return NotWritten($"refused 3022 split-rollback freeing page {hole0}: {freeFail0}");

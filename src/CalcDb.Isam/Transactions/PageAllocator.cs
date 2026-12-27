@@ -44,6 +44,7 @@ public sealed class PageAllocator
     private readonly bool _hadSessionReservedPages;
     private readonly bool _allowInteriorReserved;
     private readonly bool _allowPastExtentGap;
+    private readonly HashSet<uint>? _allowedInteriorFreePages;
     private readonly HashSet<uint> _handedOut = [];
     private readonly HashSet<uint> _reservedBlockPages = [];
     private readonly List<uint> _sessionReservedPages = [];
@@ -76,13 +77,18 @@ public sealed class PageAllocator
         bool reusableExtentSession = false,
         bool allowInteriorReserved = false,
         bool allowPastExtentGap = false,
-        IReadOnlyCollection<uint>? skipFreePages = null)
+        IReadOnlyCollection<uint>? skipFreePages = null,
+        IReadOnlyCollection<uint>? allowedInteriorFreePages = null)
         : this(cache, d, extentPages, allowPendingRollbackExtent: false)
     {
         _allowNonContiguousReserved = allowNonContiguousReserved;
         _hadSessionReservedPages = reusableExtentSession;
         _allowInteriorReserved = allowInteriorReserved;
         _allowPastExtentGap = allowPastExtentGap;
+        if (allowedInteriorFreePages is not null)
+        {
+            _allowedInteriorFreePages = [.. allowedInteriorFreePages];
+        }
         if (sessionReservedPages is { Count: > 0 })
         {
             _hadSessionReservedPages = true;
@@ -149,12 +155,22 @@ public sealed class PageAllocator
         {
             if ((_allowInteriorReserved || allowInteriorReserved) && candidate < ExtentPages)
             {
+                if (_allowedInteriorFreePages is not null && !_allowedInteriorFreePages.Contains(candidate))
+                {
+                    failure = $"interior reserved page {candidate} outside recorded 3022 split-rollback holes is not recorded (evidence/r-q113-ready-gate/unique-3022-split-rollback-holes-and-rover-accdb)";
+                    return false;
+                }
             }
             else if (_allowNonContiguousReserved && candidate > ExtentPages)
             {
                 for (ulong gap = ExtentPages; gap < candidate; gap++)
                 {
                     uint gapPage = (uint)gap;
+                    if (_allowedInteriorFreePages is not null && !_allowedInteriorFreePages.Contains(gapPage))
+                    {
+                        failure = $"skipped gap page {gapPage} outside recorded 3022 split-rollback holes is not recorded (evidence/r-q113-ready-gate/unique-3022-split-rollback-holes-and-rover-accdb)";
+                        return false;
+                    }
                     if (!_handedOut.Contains(gapPage) && !_zeroGapPages.Contains(gapPage))
                     {
                         _zeroGapPages.Add(gapPage);
@@ -302,6 +318,11 @@ public sealed class PageAllocator
             if (_handedOut.Contains(p) || _reservedBlockPages.Contains(p))
             {
                 continue;
+            }
+            if (p < ExtentPages && _allowedInteriorFreePages is not null && !_allowedInteriorFreePages.Contains(p))
+            {
+                failure = $"interior free page {p} outside recorded 3022 split-rollback holes is not recorded (evidence/r-q113-ready-gate/unique-3022-split-rollback-holes-and-rover-accdb)";
+                return false;
             }
             clearByOffset[offset] = (byte)(clearByOffset.GetValueOrDefault(offset) | mask);
             if (p != firstFree)

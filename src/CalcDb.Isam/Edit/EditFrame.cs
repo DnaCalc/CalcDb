@@ -2447,7 +2447,14 @@ public sealed class EditFrame : IDisposable
                 acceptedAutoFloor = AutoNumberFloor(autoVal, reseed: reseedAcceptedAuto);
             }
             bool deferInsertCounts = DeferInsertTableDefCounts && !_workspace.InStatement && _workspace.Depth == 0;
-            bool allow3022Gap = !_workspace.InStatement && _workspace.Depth == 0 && _workspace.Has3022SplitRollbackGap(insertWriter.File);
+            IReadOnlyList<uint>? pending3022Holes = !_workspace.InStatement
+                && _workspace.Depth == 0
+                && s.AutoNumber is null
+                && !s.Table.Columns.Any(static c => c.UsesLongValueStorage)
+                && insertWriter.IsAccdb(_workspace.OverlayOf(insertWriter.File))
+                ? _workspace.Pending3022SplitHoles(insertWriter.File)
+                : null;
+            bool allow3022Gap = pending3022Holes is { Count: > 0 };
             physical = insertWriter.CompileInsert(
                 s,
                 values,
@@ -2461,7 +2468,8 @@ public sealed class EditFrame : IDisposable
                 allowInteriorReserved: _workspace.InStatement || allow3022Gap,
                 allowPastExtentGap: !_workspace.IsExclusiveSession(insertWriter.File),
                 complexAutoNumberFloor: complexAutoFloor,
-                precomputedExtent: _workspace.OverlayExtentOf(insertWriter.File, insertWriter.BasePageCount));
+                precomputedExtent: _workspace.OverlayExtentOf(insertWriter.File, insertWriter.BasePageCount),
+                allowedInteriorFreePages: allow3022Gap ? pending3022Holes : null);
         }
         else
         {

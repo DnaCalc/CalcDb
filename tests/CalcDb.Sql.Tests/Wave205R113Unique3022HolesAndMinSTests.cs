@@ -16,12 +16,14 @@ namespace CalcDb.Sql.Tests;
 /// <summary>
 /// Wave 205 Track 1 (R-SQL-1 / R-EXPR-1 / R-SORT-3 / R-TXN-1 / R-FMT-2):
 /// <list type="bullet">
-/// <item><b>Deliverable 1</b> (<c>evidence/r-ado-1b/fields-meta-expressions</c>, <c>79b112b382.a1</c> seq 49..55 x1s
-/// &amp; 66..72 x1c; <c>evidence/r-sql-13b/agg-min-max-text</c>, <c>3c20621bb8.a1</c>;
+/// <item><b>Deliverable 1</b> (<c>evidence/r-ado-1b/fields-meta-expressions</c>,
+/// <c>r-ado-1b.fields-meta-expressions.79b112b382.a1.json</c> seq 586 <c>programPath "55[0].1[3].0"</c> x1s
+/// &amp; seq 716 <c>programPath "72[0].1[3].0"</c> x1c; <c>evidence/r-sql-13b/agg-min-max-text</c>, <c>3c20621bb8.a1</c>;
 /// <c>evidence/r-def-expr-sql/str-group-distinct-order-union</c>, <c>1b97fd21ef.a1</c>):
-/// <c>Min(Text)</c> returns <c>VT_NULL</c> when its winning minimum non-Null value is zero-length <c>""</c>, while
-/// keeping non-empty minima (<c>"alpha"</c>), <c>"" -&gt; " "</c> (<c>r-sql-13b</c>), <c>"\u0000"</c> (<c>r-def-expr-sql</c>),
-/// and direct column reads of <c>""</c> intact.</item>
+/// ungrouped <c>Min(Text)</c> over a bare non-calculated Text column returns <c>VT_NULL</c> when its winning minimum
+/// non-Null value is zero-length <c>""</c>, while keeping non-empty minima (<c>"alpha"</c>), <c>"" -&gt; " "</c>
+/// (<c>r-sql-13b</c>), <c>"\u0000"</c> (<c>r-def-expr-sql</c>), and direct column reads of <c>""</c> intact, and
+/// refusing unrecorded neighbours (<c>GROUP BY</c>, Text expressions, derived tables) as <c>NotModelled.MinEmptyText</c>.</item>
 /// <item><b>Deliverable 2</b> (<c>evidence/r-q113-ready-gate/unique-3022-split-rollback-holes-and-rover-accdb</c>,
 /// <c>r-q113-unique-3022-holes-rover-v3.a1.json</c>;
 /// <c>evidence/r-q112-ready-gate/len-series-sharp-s-owned-map-and-order-accdb</c>, <c>r-q112-len-series-sharp-s-v2.a1.json</c>;
@@ -273,8 +275,9 @@ public sealed unsafe class Wave205R113Unique3022HolesAndMinSTests
     [Fact]
     public void Deliverable1_MinText_returns_Null_when_minimum_is_empty_string_preserving_nonempty_space_and_nul_controls()
     {
-        // evidence/r-ado-1b/fields-meta-expressions (79b112b382.a1 seq 49..55 x1s, 66..72 x1c):
-        // T.S holds {'alpha', 'Beta', 'gamma', 'alpha', Null, "it's", ''}; Min(S) AS a4 returns VT_NULL.
+        // evidence/r-ado-1b/fields-meta-expressions (79b112b382.a1 seq 586 programPath "55[0].1[3].0" x1s,
+        // seq 716 programPath "72[0].1[3].0" x1c):
+        // T.S holds {'alpha', 'Beta', 'gamma', 'alpha', Null, "it's", ''}; ungrouped Min(S) AS a4 returns VT_NULL.
         var ado1b = new SqlFixture(Ado1bMainSha);
         List<object?[]> agg = RunSelect(
             ado1b,
@@ -315,6 +318,22 @@ public sealed unsafe class Wave205R113Unique3022HolesAndMinSTests
         Assert.Single(txMin);
         Assert.Equal("\0", txMin[0][0]);
         Assert.Equal("\u30A2", txMin[0][1]);
+
+        // Negative boundaries (Gate 4 Finding 1): unrecorded Min(Text) == "" neighbours refuse as NotModelled.MinEmptyText.
+        foreach (string unrecordedSql in new[]
+        {
+            "SELECT Code, Min(S) AS m FROM T WHERE Code = 'g7' GROUP BY Code",
+            "SELECT Min(UCase(S)) AS m FROM T",
+            "SELECT Min(S) AS m FROM (SELECT S FROM T) AS D",
+        })
+        {
+            using BoundSelect? plan = BoundSelect.Prepare(unrecordedSql, ado1b, out SqlFailure? prepFail);
+            Assert.Null(prepFail);
+            using SelectCursor? cur = SelectCursor.Open(plan!, ado1b, ResultKind.Snapshot, out SqlFailure? openFail);
+            Assert.Null(cur);
+            Assert.NotNull(openFail);
+            Assert.Equal("NotModelled.MinEmptyText", openFail!.NotModelled);
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -387,6 +406,9 @@ public sealed unsafe class Wave205R113Unique3022HolesAndMinSTests
         });
         now += TimeSpan.FromMilliseconds(750);
         AssertSnapshotMatches("after-ld-all-open", snaps["after-ld-all-open"], db.Image.Snapshot(), expectedPages: 72, expectedP0Counter: 0x010D);
+
+        // Once LD consumes all 4 3022-freed hole pages ({62, 63, 65, 66}), the pending 3022 split-hole tracker clears cleanly.
+        Assert.False(db.Workspace.Has3022SplitRollbackGap(db.Cache));
 
         // Verify LD OwnedMap = {65, 66, 71} and exact scan + self-join order matching seq 509 and 513.
         TableDefinition ld = db.Table("LD")!;
@@ -553,7 +575,31 @@ public sealed unsafe class Wave205R113Unique3022HolesAndMinSTests
             }
         }
 
-        // 2. Exclusive ACCDB AddNew pause at 750 ms still refuses CommitBurstGap.
+        // 1c. Shared ACCDB Edit -> 750 ms -> AddNew still refuses CommitBurstGap (750 ms is recorded only for Insert -> Insert).
+        byte[] freshEditThenInsert = NewDatabaseSynthesizer.SynthesizeImage(NewDatabaseRequest.AccdbGeneral(ts));
+        TimeSpan nowEditIns = TimeSpan.Zero;
+        using (var db = new WritableSqlFixture(freshEditThenInsert, exclusive: false))
+        {
+            db.Workspace.Clock = () => nowEditIns;
+            ExecuteDdl(db, "CREATE TABLE T (ID LONG CONSTRAINT PK_T PRIMARY KEY, K TEXT(50))");
+            ExecuteDdl(db, "INSERT INTO T VALUES (1, 'a')");
+            (TableDefinition t, _, TableCursor cursor, EditFrame frame) = OpenTableFrame(db, "T");
+            using (cursor)
+            using (frame)
+            {
+                Assert.Equal(MoveOutcome.Moved, cursor.MoveFirst());
+                Assert.True(frame.Edit().Succeeded);
+                Assert.True(AssignText(frame, t.Columns[1], "a2").Succeeded);
+                Assert.True(frame.Update().Succeeded);
+
+                nowEditIns += TimeSpan.FromMilliseconds(750);
+                UpdateOutcome insAfterEdit = AddRow2(frame, t, 2, "b");
+                Assert.False(insAfterEdit.Succeeded);
+                Assert.Equal(MutationOpen.CommitBurstGap, insAfterEdit.Open);
+            }
+        }
+
+        // 2a. Exclusive ACCDB AddNew pause at 750 ms still refuses CommitBurstGap.
         byte[] freshExcl = NewDatabaseSynthesizer.SynthesizeImage(NewDatabaseRequest.AccdbGeneral(ts));
         TimeSpan nowExcl = TimeSpan.Zero;
         using (var db = new WritableSqlFixture(freshExcl, exclusive: true))
@@ -572,8 +618,28 @@ public sealed unsafe class Wave205R113Unique3022HolesAndMinSTests
             }
         }
 
+        // 2b. Shared Jet 4 MDB AddNew pause at 750 ms still refuses CommitBurstGap.
+        byte[] freshMdb = NewDatabaseSynthesizer.SynthesizeImage(NewDatabaseRequest.Jet4MdbGeneral(ts));
+        TimeSpan nowMdb = TimeSpan.Zero;
+        using (var db = new WritableSqlFixture(freshMdb, exclusive: false))
+        {
+            db.Workspace.Clock = () => nowMdb;
+            ExecuteDdl(db, "CREATE TABLE T (ID LONG CONSTRAINT PK_T PRIMARY KEY, K TEXT(50))");
+            (TableDefinition t, _, TableCursor cursor, EditFrame frame) = OpenTableFrame(db, "T");
+            using (cursor)
+            using (frame)
+            {
+                Assert.True(AddRow2(frame, t, 1, "a").Succeeded);
+                nowMdb += TimeSpan.FromMilliseconds(750);
+                UpdateOutcome mdbGap750 = AddRow2(frame, t, 2, "b");
+                Assert.False(mdbGap750.Succeeded);
+                Assert.Equal(MutationOpen.CommitBurstGap, mdbGap750.Open);
+            }
+        }
+
         // 3. Refused 3022 unique insert requiring a root-leaf split WITHOUT an active session extent reservation
-        //    (reopened DB, 0 session reserved pages) refuses honestly as MutationOpen.Publication.
+        //    (reopened DB, 0 session reserved pages) or with interior / non-contiguous session reserved pages
+        //    refuses honestly as MutationOpen.Publication / NotWritten.
         byte[] freshReopen = NewDatabaseSynthesizer.SynthesizeImage(NewDatabaseRequest.AccdbGeneral(ts));
         byte[] seeded;
         using (var dbSetup = new WritableSqlFixture(freshReopen, exclusive: false))
@@ -597,16 +663,38 @@ public sealed unsafe class Wave205R113Unique3022HolesAndMinSTests
         }
         using (var dbReopened = new WritableSqlFixture(seeded, exclusive: false))
         {
-            (TableDefinition lb, _, TableCursor cursor, EditFrame frame) = OpenTableFrame(dbReopened, "LB");
+            (TableDefinition lb, TableEditContext ctx, TableCursor cursor, EditFrame frame) = OpenTableFrame(dbReopened, "LB");
             using (cursor)
             using (frame)
             {
                 UpdateOutcome noReserve = AddRow3(frame, lb, 83, SharpS(255), 1);
                 Assert.False(noReserve.Succeeded);
                 Assert.Equal(MutationOpen.Publication, noReserve.Open);
-                Assert.Contains("fewer than 2 active session reserved pages", noReserve.Detail, StringComparison.Ordinal);
+                Assert.Contains("outside recorded secondary-index root-leaf contiguous tail reservation", noReserve.Detail, StringComparison.Ordinal);
                 Assert.True(frame.CancelUpdate().Succeeded);
             }
+
+            // Direct SameWidthWriter negative guards: interior hole0 (< extent) and non-contiguous pair refuse honestly.
+            SameWidthWriter writer = (SameWidthWriter)ctx.Writer!;
+            NativeValue[] dupVals =
+            [
+                new NativeValue(NativeKind.Long) { Integer = 83 },
+                new NativeValue(NativeKind.Text) { Text = SharpS(255) },
+                new NativeValue(NativeKind.Long) { Integer = 1 },
+            ];
+            uint ext = (uint)dbReopened.Image.PageCount;
+
+            CompiledChange interiorRefused = writer.CompileRefusedUniqueInsert(
+                ctx.Semantics!, dupVals, refusingPhysicalNumber: 1, autoNumberFloor: null, seen: null, reseedAutoNumber: false,
+                sessionReservedPages: [ext - 2, ext - 1], checkSplitRollback: true);
+            Assert.Null(interiorRefused.Change);
+            Assert.Contains("outside recorded secondary-index root-leaf contiguous tail reservation", interiorRefused.NotWritten, StringComparison.Ordinal);
+
+            CompiledChange nonContigRefused = writer.CompileRefusedUniqueInsert(
+                ctx.Semantics!, dupVals, refusingPhysicalNumber: 1, autoNumberFloor: null, seen: null, reseedAutoNumber: false,
+                sessionReservedPages: [ext, ext + 2], checkSplitRollback: true);
+            Assert.Null(nonContigRefused.Change);
+            Assert.Contains("outside recorded secondary-index root-leaf contiguous tail reservation", nonContigRefused.NotWritten, StringComparison.Ordinal);
         }
     }
 
