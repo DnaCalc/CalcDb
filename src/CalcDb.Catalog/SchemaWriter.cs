@@ -3355,6 +3355,10 @@ public sealed partial class SchemaWriter
             // simulate each incremental LvProp step across all FreeMap LVAL pages, tracking FreeMap leave/rejoin
             // (<= 235 leaves, >= 264 stays/rejoins, 236..263 refused) and 2-page selection (<= 252 lowest, >= 261 highest,
             // 253..260 and >= 3 fitting pages refused).
+            if (freePages.Count >= 3)
+            {
+                return new SchemaRefusal(null, $"MSysObjects.LvProp free map holds {freePages.Count} pages ({string.Join(", ", freePages)}): choosing among 3+ free MSysObjects.LvProp LVAL pages is not recorded");
+            }
             List<SimLvalPage> simPages = [];
             foreach (uint fp in freePages)
             {
