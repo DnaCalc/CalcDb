@@ -215,8 +215,10 @@ internal static class FieldValidationRuleValidator
         // evidence/r-q63-ready-gate/edit-publication-remaining-accdb-mdb c7b9842800.a1 calls 251..255;
         // evidence/r-q93-ready-gate/expr-financial-math-bitexact-and-notmodelled-accdb b4ce3ced09.a1 calls 184..195, 225..231;
         // evidence/r-q95-ready-gate/calcvba-shared-values-format-coercion-and-errors-accdb bf094a5daa.a1 calls 153..277;
-        // evidence/r-q99-ready-gate/expr-clock-default-and-find-accdb c68b9d07f5.a1 calls 28..313);
-        // unrecorded column types (ExtendedDateTime, Binary, Ole, Guid, Complex) keep NotModelled refusals.
+        // evidence/r-q99-ready-gate/expr-clock-default-and-find-accdb c68b9d07f5.a1 calls 28..313;
+        // evidence/r-q108-ready-gate/expr-functions-contexts-and-complex-edges-accdb-mdb 1e75b79cd3.a1 calls 336 ACCDB, 880 MDB:
+        // TD.C6 DOUBLE DefaultValue = "=Timer()");
+        // unrecorded column types (ExtendedDateTime, Binary, Ole, Guid, Complex, and non-DOUBLE MDB Timer()) keep NotModelled refusals.
         string? hostClockFn = FindHostClockFunction(syntax.Root);
         if (hostClockFn is not null)
         {
@@ -236,7 +238,7 @@ internal static class FieldValidationRuleValidator
                 && column.NumericScale == 4;
             bool admitted = isAccdb
                 ? (isRecordedBaseType || (isNewlyRecordedAccdbType && (column.TypeCode != NativeTypes.Numeric || isRecordedDecimalShape)))
-                : (!isTimer && isRecordedBaseType);
+                : (isTimer ? column.TypeCode == NativeTypes.Double : isRecordedBaseType);
             if (!admitted)
             {
                 return Failure.NotModelled(
