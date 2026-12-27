@@ -1036,6 +1036,6 @@ The full experiment cards and branch dependencies are in A-02; they now include 
 
 [^method]: L-FRANK-3; L-ASYNC-2 — Supplied `frankensqlite-report.stage1-part3.md` §8 and `asupersync-report.stage1-part2.md` §§7–8, previously read in full and revisited for the named concepts. Bounded buffers, exact baseline comparison and reproducible differential evidence only; no external repositories inspected.
 
-[^authority]: [B-SCOPE-11, C, U-PRD-01-09, U-PRW-01-58, A, B] [Scope and context](00-scope.md), §§S2, S5 and S6, governs native keys, publication and permitted evidence. Compatible charter elaboration, the assignment and current record remain subordinate to settled scope. No native observation is inferred.
+[^authority]: [B-SCOPE-12, C, U-PRD-01-09, U-PRW-01-58, A, B] [Scope and context](00-scope.md), §§S2, S5 and S6, governs native keys, publication and permitted evidence. Compatible charter elaboration, the assignment and current record remain subordinate to settled scope. No native observation is inferred.
 
-[^scope]: B-SCOPE-11; U-PRD-01-09; U-PRW-01-58; PRD-v1.2-01–08 — [Scope and context](00-scope.md), §S2; PRD-05, PRW-11–14/48 and v1.2 empirical promotions settle the verified General-family + 15+ international collation inventory, Memo 255-unit indexing, exact resource inputs and counted unmodelled-sort refusals.
+[^scope]: B-SCOPE-12; U-PRD-01-09; U-PRW-01-58; U-PRD-V12-01-08 — [Scope and context](00-scope.md), §S2; PRD-05, PRW-11–14/48 and v1.2 empirical promotions settle the verified General-family + 15+ international collation inventory, Memo 255-unit indexing, exact resource inputs and counted unmodelled-sort refusals.

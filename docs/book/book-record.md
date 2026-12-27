@@ -11,13 +11,13 @@ Book **v1.2** · 2026-12-27 · [Release record](00-book-release.md).
 - Platforms and client lanes: Windows x64 (`.NET Framework 4.8`-family, modern `.NET 10 LTS / 11`, Excel/Access VBA, x64 `.xll`), Linux x64 (`pread`/`pwrite` + `F_OFD_SETLK`), and `wasm32` (NetWasm for C#, native `wasm32` for Rust).
 - Shared value: platform Automation `VARIANT` and real `BSTR` (**24-byte `VARIANT` on Windows x64**; target-ABI `16-byte` ILP32 on `wasm32`), also used by CalcVBA; Windows C# uses `oleaut32.dll` directly, backed off Windows by the CalcVBA shared `oleaut32`-compatible subset brief. Transcendentals match ACE 16 SSE2 bit patterns via MIT-licensed `AMD win-libm`.
 - COM registration & adapters: DAO, ADO, OLE DB and ODBC are **permanent peer adapters** over common core/metadata services. Windows activation uses **dual-pair TypeLibs** (`CalcDb.Dao.tlb`/`CalcDb.Adodb.tlb` Own default + `.compat.tlb` for SxS/host-intercept/HKCU switcher).
-- Closed v1.1 gaps: `RQ-TYPE-01` (`DATETIME2` 42-byte layout, scale-0 dynaset form, ISO BSTR, `CStr` `0x800A0BFF`, year bounds), `ADO-ASYNC` under `D-CALL-1` (synchronous calls block; explicit `adAsync*` returns `adStateExecuting` with `Cancel()` and `ExecuteComplete`), and `II-09 §2` default DAO open lease (superseded by full `.laccdb`/`.ldb` shared admission).
+- Closed v1.1 gaps: `RQ-TYPE-01` (`DATETIME2` 42-byte layout, scale-0 dynaset form, `VT_BSTR` `"MM/DD/YYYY HH:MM:SS.fffffff"` projection accepting ISO strings as inputs, `CStr` `0x800A0BFF`, year bounds), `ADO-ASYNC` under `D-CALL-1` (synchronous calls block; explicit `adAsync*` returns `adStateExecuting` (`5`), fires `WillExecute` synchronously on entry, transitions back to `adStateOpen` (`1`) upon completion, and supports `Cancel()` & external `.laccdb` lock-wait polling, while asynchronous `ExecuteComplete`/`FetchProgress`/`FetchComplete` sink delivery on a message-pumping STA remains an open/unobserved edge), and `II-09 §2` default DAO open lease (superseded by full `.laccdb`/`.ldb` shared admission).
 - Verification: [A-03](A-03-reconciliation-audit.md) reconciles all `83` core ACE requirement rows + `6` demarcated `RQ-LARGE-01`–`06` extension rows, the nine criteria, `RC-01`–`39` (preserved) + `RC-40`–`56` (appended), and mechanical verification via `tools/verify-book.ps1` + `book-manifest.v1.2.json`. The supplied `A-04-review.claude-fable-5.2.v1.0.md` remains a historical review of v1.0.
 - Version policy: generic patch/minor/major manuscript rules; stable IDs and short release entries ([policy](00-book-release.md)).
 
 ## Contents and estimates
 
-Original page guidance is descriptive. The retained v1.0 estimates use 600 prose words/page plus table/code/diagram allowance; they are not PDF page counts or length targets. Current scope: 00-scope/I-16; source identity and reading order: the v1.1 release manifest.
+Original page guidance is descriptive. The retained v1.0 estimates use 600 prose words/page plus table/code/diagram allowance; they are not PDF page counts or length targets. Current scope: 00-scope/I-16; source identity and reading order: the v1.2 release manifest (`book-manifest.v1.2.json`).
 
 | No. | Section / matching II chapter | Original I / II pages | Estimated written I / II | State |
 | --- | --- | --- | --- | --- |
@@ -34,11 +34,11 @@ Original page guidance is descriptive. The retained v1.0 estimates use 600 prose
 | 11 | Access SQL and execution | 2 / 12 | 3.8 / 45.9 | Action continuation, General-family planning and default-Admin SQL/refusals |
 | 12 | DAO, ADO and observable object behavior | 1.5 / 8 | 4.7 / 46.4 | DAO/security, effective ADO providers, MS-ADTG and public action outcomes |
 | 13 | COM, activation and DNA Calc integration | 1 / 5 | 6.1 / 42.9 | COM delivery/lifetime and external ADODB routing/inventory boundary |
-| 14 | WASM and later capabilities | 0.75 / 4 | 4.5 / 44.4 | Creation/security/provider boundaries, broker supervision, echoes and failure exits |
+| 14 | Platforms, WASM and extended v1.2 capabilities | 0.75 / 4 | 4.5 / 44.4 | Linux x64, active NetWasm/Rust WASM, promoted W-L1–W-L6, broker supervision, echoes and failure exits |
 | 15 | Oracle, corpus, tests and performance | 1.25 / 5 | 5.8 / 45.8 | Crash/completed-write witnesses, SDK/thread probes and executed-prefix accounting |
 | 16 | Research and development sequence | 1 / 4 | 12.6 / 40.3 | Construction acceptance/branch columns, inventory definitions and shared results |
 
-Part I ≈ **68.3 pages**; Part II ≈ **560.3**. Appendices separate: A-01 sources ≈ **118.8**, A-02 experiments ≈ **98.6**, A-03 audit ≈ **18.5**; retained estimates, not final v1.1 page counts.
+Part I ≈ **68.3 pages**; Part II ≈ **560.3**. Appendices separate: A-01 sources ≈ **118.8**, A-02 experiments ≈ **98.6**, A-03 audit ≈ **18.5**, plus demarcated Extension Addendum [A-04](A-04-large-file-mode.md); retained v1.0 estimates, not final v1.2 page counts.
 
 ## Scope owner index
 
@@ -87,7 +87,7 @@ Status labels match chapters; reasons/conditions/reopening rules live there and 
 | D-UNDO-2 | Retired | Unplanned idea only; protocol/card/slice removed; reconsider after real programs show a useful window. | 03,08,15,16 |
 | D-LOCK-1 | Observed / Decided | All four process-sharing steps in v1.2 core via `.laccdb`/`.ldb` (`r-lock-1-2`, `r-lock-perm`, `r-lock-3-4-txn`, `r-q96`–`r-q109`) + Linux `F_OFD_SETLK` (`PosixLockFile`); Step 1/2 retained as read-only-directory fallback. | 03,08,09,14 |
 | D-SNAPSHOT-1 | Observed / Decided | ACE in-process semantics + live external `.laccdb`/`.ldb` shared read/write (`W-11`/`W-12`); separate lockers, native conflicts/retries, `Idle(8)` refresh ladder and fresh-base rebase. | 03,07,08,09 |
-| D-CALL-1 | Decided | Synchronous public calls block with no async runtime required; explicit ADO `adAsync*` opt-in returns `adStateExecuting`, supports `Cancel()` & lock-wait polling, and fires `ExecuteComplete` (`r-str-ado-act/ado-async`, `r-q109`). | 09,10,12,13 |
+| D-CALL-1 | Decided | Synchronous public calls block with no async runtime required; explicit ADO `adAsync*` opt-in returns `adStateExecuting` (`5`), fires `WillExecute` synchronously on entry, transitions back to `adStateOpen` (`1`) upon completion, and supports `Cancel()` & external `.laccdb` lock-wait polling (`r-str-ado-act/ado-async`, `r-q2-ado-misc/ado-events-async-execute` `e1d912d59c.a1`, `r-q2-ado-misc/async-lock-wait-cancel` `fbc13f5702.a1`, `r-q62-ready-gate/ado-async-and-open-schema-edges-accdb` `b4f49df021.a1`); async `ExecuteComplete`/`FetchProgress`/`FetchComplete` sink delivery on a message-pumping STA remains an open/unobserved edge. | 09,10,12,13 |
 | D-EXPR-1 | Observed / Decided | Shared typed nodes, resumable demand/coercion, `ValidationRule` `Null` admits (`EXPR-MUTATION`), `IIf` short-circuiting (`r-access-host`), `Min(Text) == "" -> VT_NULL` (`r-ado-1b`). | 10,11 |
 | D-UDF-1 | Observed / Decided | Supplied provider reference, Access 16 `R-UDF-1` callbacks across `GROUP BY`/`HAVING`/`ORDER BY`, re-entrant `CurrentDb.OpenRecordset`, `3388` refusal in `DefaultValue`/`ValidationRule`. | 10,13 |
 | D-SQL-1 | Observed / Decided | Scalar-demand graph, composite index seek pushdown (`r-q105`), full-row `DISTINCTROW`, exact state/frontier spill, separate crosstab schema, `CHECK` constraints (`r-q100`). | 10,11 |
@@ -157,7 +157,7 @@ Status labels match chapters; reasons/conditions/reopening rules live there and 
 | R-SQL-2 | Protected actions, SQL-CONTINUE counts/receipts and default-Admin SQL-OWNERACCESS | 11 / L |
 | R-SQL-3 | DISTINCTROW classes/provenance, TOP and independent schema/population timing | 11 / L |
 | R-DAO-1 | Default-Admin DAO, protected bytes, named security refusals and member lifecycle | 12 / XL |
-| R-ADO-1 | ADO-ASYNC first; effective provider/refusal, MS-ADTG and two-way persistence | 12 / L |
+| R-ADO-1 | Effective provider/refusal, MS-ADTG two-way persistence, and explicit `adAsync*` state/cancel/lock-wait captures (async STA `ExecuteComplete`/`Fetch*` sink delivery remains open) | 12 / L |
 | R-ACT-1 | Apartment activation/lifetime and ACT-ADO-SCOPE with external routing inputs | 13 / M |
 | R-PAR-1 | Serial semantic frontier, bounded worker ownership and measured benefit | 11 / M |
 | R-WASM-1 | Actual portable domain, exact mailbox echoes, supervised failure exits, dynamic storage and readers | 14 / M |
@@ -223,7 +223,7 @@ The named construction graphs and the selected observation graph are acyclic. Un
 
 | Term | Current meaning |
 | --- | --- |
-| Initial scope | Scope §§S1–S6, including full ACE in-process semantics and process exclusion/reader-only sharing. |
+| Initial / Core v1.2 scope | Scope §§S1–S6, including full ACE in-process semantics, all four process-sharing steps (`.laccdb`/`.ldb` + Linux `F_OFD_SETLK`), Linux x64, active `wasm32`, and promoted `W-L1`–`W-L6`. |
 | Sharing step | One of four external process protocols; separate from ACE in-process locker/visibility behavior. |
 | Exclusive fast path | Simplification under genuine external file exclusion; other local lockers may still exist. |
 | Snapshot | A particular visibility/view mechanism; ACE object behavior decides where it applies. |
@@ -289,7 +289,7 @@ The named construction graphs and the selected observation graph are acyclic. Un
 | Question / attempt / comparison | Exact reproducible input, one owned execution, and one versioned interpretation of immutable captures. |
 | Fault plan | Prerequisite faults and controlling schedule plus the next typed site; coverage is contextual, not just a site count. |
 
-In this design manuscript, qualification and establishment name evidence obligations, not completed native results. Consequential uses point to the deciding branch or to a local section-to-branch map; II-16 records the construction consequences. PRD-07 leaves the attainable crash classification and exact comparison rule to implementation, and PRD-08 does the same for the completed-write closed list and precise pass condition. These terms do not decide either matter in advance. Ordinary expressions such as name-qualified or incarnation-qualified refer to identity, not evidence status.
+In this design manuscript, qualification and establishment name evidence obligations as distinct from bare prose claims: by v1.2, `5,438` sealed ACE 16 / Access 16 records across `186` folders (`evidence/`) anchor the core engine and `R-LARGE-1` (`12/12`), while three experiment domains remain explicitly unexecuted (`R-WASM-1`, `R-ODBC-1` Driver Manager, and hardware power-loss / kernel-driver `R-CRASH-1` cuts). Consequential uses point to the deciding branch or to a local section-to-branch map; II-16 records the construction consequences. PRD-07 leaves the attainable hardware power-loss crash classification and exact comparison rule to implementation, and PRD-08 does the same for the completed-write closed list and precise pass condition (calibrated by `calls.structural@2` + `verify-ace`). Ordinary expressions such as name-qualified or incarnation-qualified refer to identity, not evidence status.
 
 ## Sources
 

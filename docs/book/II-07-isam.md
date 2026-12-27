@@ -280,7 +280,7 @@ PositionCursor(cursor, request, call_budget) -> PublicOutcome:
     apply policy's outcome transition:
         Found: install owned position/pin, update flags and population observation
         End: install the correct boundary, retain any required anchor
-        NotFound: install undefined position and the search NoMatch transition
+        NotFound: preserve the current position and set NoMatch = True (observed ACE 16 rule, §7 / F-47)
         Failure: apply this operation/phase's measured failure policy
     release obsolete pins and tentative state without replacing the public error
     return resulting public outcome
@@ -345,7 +345,7 @@ For a key update or local index mutation while a table cursor is open, the navig
 
 ## 9. Find: result order, predicates and safe acceleration
 
-Find operates on eligible dynaset/snapshot result occurrences. The criteria is an Access expression context analogous to a WHERE restriction without its keyword. Its parser/coercion/date/wildcard rules come from the expression/SQL service; locale-sensitive client string formatting is not a second criteria dialect. The method reference distinguishes first/last/next/previous search origins and reports undefined position plus NoMatch on failure.[^c-s9-findfirst]
+Find operates on eligible dynaset/snapshot result occurrences. The criteria is an Access expression context analogous to a WHERE restriction without its keyword. Its parser/coercion/date/wildcard rules come from the expression/SQL service; locale-sensitive client string formatting is not a second criteria dialect. The method reference distinguishes first/last/next/previous search origins and reports undefined position plus NoMatch on failure, whereas sealed ACE 16 captures (`evidence/c1/pos-find`) preserve the current position on a failed `Find` or `Seek` and set `NoMatch = True` (cleared by a subsequent `Move*`).[^c-s9-findfirst]
 
 The preferred FindNext/FindPrevious traversal excludes the current occurrence, preventing repeated calls from returning the same match indefinitely. The public wording calls the origin the current record without explicitly spelling out inclusivity; qualify this preferred rule using consecutive matching rows, a singleton result, a changed criterion and recovery after a failed Find. `FindFirst`/`FindLast` start at the result's ends; reverse search may need to complete population first. A current row's base identity is insufficient to locate the next occurrence when a join produces duplicates.[^c-s9-findnext][^c-s9-findprevious]
 
@@ -1009,6 +1009,6 @@ R-CURSOR-1 qualifies CUR-POS/POP/ID/SEEK/EDIT/PROV/BULK/LIFE branches independen
 [^r-s9-cachesize]: [S-MS-DAO-CACHESIZE] Microsoft, [Recordset.CacheSize property (DAO)](https://learn.microsoft.com/en-us/office/client-developer/access/desktop-database-reference/recordset-cachesize-property-dao), updated 2021-09-14; syntax/remarks inspected 2026-11-13. ODBC source scope; not the native page cache.
 [^r-s9-cachestart]: [S-MS-DAO-CACHESTART] Microsoft, [Recordset.CacheStart property (DAO)](https://learn.microsoft.com/en-us/office/client-developer/access/desktop-database-reference/recordset-cachestart-property-dao), updated 2021-09-14; syntax/remarks inspected 2026-11-13. Provider-cache bookmark/window and refresh behavior.
 [^r-s9-fillcache]: [S-MS-DAO-FILLCACHE] Microsoft, [Recordset.FillCache method (DAO)](https://learn.microsoft.com/en-us/office/client-developer/access/desktop-database-reference/recordset-fillcache-method-dao), accessed 2026-11-13; signature/parameters/remarks inspected. Bounded cache-window filling and concurrent visibility; sample not reused.
-[^authority]: [B-SCOPE-11, C, U-PRD-01-09, U-PRW-01-58, U-OWNER-ACE, U-OWNER-NET, A, B] [Scope and context](00-scope.md), §§S1–S6, governs the common ISAM, object behavior, local concurrency and writes. A-01 records the initial ACEDAO.DLL report and managed-client targets as owner inputs. Compatible charter, owner decisions, assignment and current record supply design authority; constructed witnesses are not ACE executions.
+[^authority]: [B-SCOPE-12, C, U-PRD-01-09, U-PRW-01-58, U-OWNER-ACE, U-OWNER-NET, A, B] [Scope and context](00-scope.md), §§S1–S6, governs the common ISAM, object behavior, local concurrency and writes. A-01 records the initial ACEDAO.DLL report and managed-client targets as owner inputs. Compatible charter, owner decisions, assignment and current record supply design authority; constructed witnesses are not ACE executions.
 
-[^scope-boundary]: [B-SCOPE-11, U-PRD-01-09, U-PRW-01-58] PRD-04 and PRW-10/52; [Scope and context](00-scope.md), §S2. Cursor updateability consumes the same default-Admin/preservation/refusal boundary as II-12; it does not restore a secured-workgroup capability.
+[^scope-boundary]: [B-SCOPE-12, U-PRD-01-09, U-PRW-01-58] PRD-04 and PRW-10/52; [Scope and context](00-scope.md), §S2. Cursor updateability consumes the same default-Admin/preservation/refusal boundary as II-12; it does not restore a secured-workgroup capability.

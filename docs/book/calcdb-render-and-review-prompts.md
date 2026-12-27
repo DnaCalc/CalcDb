@@ -6,7 +6,7 @@ Book **v1.2** · 2026-12-27 · PDF and independent-review companion.
 
 The v1.2 manuscript contains **40 book-content Markdown files plus this companion: 41 Markdown files**. The scope preamble, `00-scope.md`, follows the release record, and the formally demarcated Extension Addendum `A-04-large-file-mode.md` follows `A-03-reconciliation-audit.md` so the 32 Part I/II chapters remain a 100% pure ACE-compatible specification. A packaged edition also has `book-manifest.v1.2.json`; the manifest is the forty-second archive member, not a chapter. Use the supplied v1.2 sources as the baseline and read `00-book-release.md` for the version policy.
 
-`A-03-reconciliation-audit.md` is the v1.2 author reconciliation. It records all **83 core ACE requirement outcomes** plus the **6 demarcated Extension Addendum outcomes (`RQ-LARGE-01`–`06`)** owned by `A-04-large-file-mode.md`, nine completion criteria, closure of v1.1's `RQ-TYPE-01` (`DATETIME2`) and `ADO-ASYNC` named gaps, preserved historical `RC-01`–`39`, and appended `RC-40`–`56`. Challenge its stated closures, gaps and limits as well as its covered designs; document completion does not substitute for independent verification. The separately supplied `A-04-review.claude-fable-5.2.v1.0.md` remains the external historical independent review of v1.0, distinct from Book v1.2's Extension Addendum `A-04-large-file-mode.md`. It is a historical revision input, not a review of v1.2, and is not overwritten by the new review described here (`A-05-review.claude-fable-5.2.v1.2.md`).
+`A-03-reconciliation-audit.md` is the v1.2 author reconciliation. It records all **83 core ACE requirement outcomes** plus the **6 demarcated Extension Addendum outcomes (`RQ-LARGE-01`–`06`)** owned by `A-04-large-file-mode.md`, nine completion criteria, closure of v1.1's `RQ-TYPE-01` (`DATETIME2`) and `ADO-ASYNC` named gaps, preserved historical `RC-01`–`39`, and appended `RC-40`–`56`. Challenge its stated closures, gaps and limits as well as its covered designs; document completion does not substitute for independent verification. The separately supplied `A-04-review.claude-fable-5.2.v1.0.md` remains the external historical independent review of v1.0, distinct from Book v1.2's Extension Addendum `A-04-large-file-mode.md`. It is a historical revision input, not a review of v1.2, and is not overwritten by the new review described here (`A-05-review.v1.2.md`).
 
 **Evidence boundary.** Unlike v1.0 and v1.1 (where native experiments were unexecuted), Book v1.2 rests on **`5,438` sealed JSON ACE 16 / Access 16 black-box captures across `186` folders** (`evidence/`, including all `12/12` `R-LARGE-1` probes plus the live-peer seal discriminator in `evidence/r-large-1/`) and `81/81` implemented core construction slices in the C#/.NET 11 target. Three experiment domains remain **explicitly specified and unexecuted** in v1.2: live browser `R-WASM-1` (OPFS/SAB/Web Locks), live `odbc32.dll` Driver Manager `R-ODBC-1`, and hardware power-loss / kernel-driver `R-CRASH-1` cuts (process-kill and write/flush reconstruction are executed). Figures are rendered by the PDF build. The rendering report records the pages and assets actually inspected; a version update does not establish visual inspection or close the three remaining unexecuted domains.
 
@@ -185,9 +185,9 @@ The original scope source remains in A-01 as provenance. Use `00-scope.md`, sect
 
 The nine first-stage files are `frankensqlite-report.stage1-part1.md` through `frankensqlite-report.stage1-part3.md`, and `asupersync-report.stage1-part1.md` through `asupersync-report.stage1-part6.md`. Do not assume the book archive contains these original inputs. A missing permitted report must be recorded as a limitation, not replaced by excluded online source material.
 
-A-03's conclusions apply only to the edition and evidence it names. The independent reviewer checks the current v1.2 files and tests the audit's applicable conclusions rather than treating an earlier edition's result as current proof. The reviewer writes a separate v1.2 review appendix (`A-05-review.claude-fable-5.2.v1.2.md`) and leaves `A-03`, Extension Addendum `A-04-large-file-mode.md`, and the historical v1.0 review `A-04-review.claude-fable-5.2.v1.0.md` unchanged.
+A-03's conclusions apply only to the edition and evidence it names. The independent reviewer checks the current v1.2 files and tests the audit's applicable conclusions rather than treating an earlier edition's result as current proof. The reviewer writes a separate v1.2 review appendix (`A-05-review.v1.2.md`) and leaves `A-03`, Extension Addendum `A-04-large-file-mode.md`, and the historical v1.0 review `A-04-review.claude-fable-5.2.v1.0.md` unchanged.
 
-Keep an untouched archive elsewhere. Use genuine read-only permissions or a read-only mount where practical, plus a before/after hash comparison. Give the reviewer a writable output location for `A-05-review.claude-fable-5.2.v1.2.md`. Temporary analysis files may live outside the source tree; the sole final review deliverable is that appendix.
+Keep an untouched archive elsewhere. Use genuine read-only permissions or a read-only mount where practical, plus a before/after hash comparison. Give the reviewer a writable output location for `A-05-review.v1.2.md`. Temporary analysis files may live outside the source tree; the sole final review deliverable is that appendix.
 
 ### If using claude.ai instead
 
@@ -208,7 +208,7 @@ Conduct an independent technical review of The Book of CalcDb, baseline
 Book v1.2, using Claude Fable 5.2.
 
 Your sole final deliverable is one new Markdown review appendix:
-A-05-review.claude-fable-5.2.v1.2.md
+A-05-review.v1.2.md
 
 WRITE AUTHORITY
 
@@ -328,12 +328,16 @@ Apply these settled v1.2 premises:
    empirically closed in v1.2; verify its consistency across II-02, II-04,
    II-12 and A-03.
 
-9. Synchronous public object calls block (D-CALL-1); explicit ADO
-   adAsyncConnect/adAsyncExecute/adAsyncFetch opt-in is empirically
-   resolved (returning with State = adStateExecuting, supporting Cancel()
-   and external lock-wait polling, and firing ExecuteComplete). Windows
-   activation uses dual-pair TypeLibs (CalcDb.Dao.tlb / CalcDb.Adodb.tlb
-   Own default + .compat.tlb for SxS/host-intercept/HKCU switcher) and
+9. Synchronous public object calls block with no async runtime required
+   (D-CALL-1); explicit ADO adAsyncConnect/adAsyncExecute/adAsyncFetch
+   opt-in returns early with State = adStateExecuting (5), fires
+   WillExecute synchronously on entry, transitions back to adStateOpen
+   (1) upon completion, and supports Connection.Cancel/Command.Cancel
+   and external lock-wait polling (asynchronous ExecuteComplete/
+   FetchProgress/FetchComplete sink delivery on a message-pumping STA
+   remains an open/unobserved edge, qualified.md). Windows activation
+   uses dual-pair TypeLibs (CalcDb.Dao.tlb / CalcDb.Adodb.tlb Own
+   default + .compat.tlb for SxS/host-intercept/HKCU switcher) and
    Apartment registration (ADO deliberately Apartment vs ACE FTM as an
    owner-approved named difference). No internal latch spans foreign code.
 
@@ -443,7 +447,7 @@ Trace complete operations across chapters, including:
   enumeration, predicate-free DELETE FROM T page release, spill/failure
   and exactly which effects are accepted or may be repeated.
 - Activation through dual-pair TypeLibs (Own vs Compat, HKCU switcher),
-  VBA/.xll/managed/portable callers, ADO adAsync* Cancel()/ExecuteComplete
+  VBA/.xll/managed/portable callers, ADO adAsync* State/Cancel()/lock-wait
   and final lifetime retirement.
 - Browser storage acquisition/spill (NetWasm / native Rust wasm32),
   model versus target-qualified exact prefixes, sticky broker failure with
@@ -523,7 +527,7 @@ unchanged. Do not apply recommendations to the book.
 
 ```text
 Continue the independent v1.2 review from the coverage table and open
-cross-references in A-05-review.claude-fable-5.2.v1.2.md. Preserve the
+cross-references in A-05-review.v1.2.md. Preserve the
 baseline, approved corrections, source restrictions and appendix-only
 write rule. Read the next unreviewed material in full, update this same
 appendix, and continue the cross-book checks. Do not restart, create
@@ -535,7 +539,7 @@ it.
 ### Prompt 5: challenge the findings before final delivery
 
 ```text
-Perform the final challenge pass on A-05-review.claude-fable-5.2.v1.2.md.
+Perform the final challenge pass on A-05-review.v1.2.md.
 Re-read the complete source context behind every retained major or
 critical finding. Look for false positives caused by ignored corrections,
 provisional status, experiment conditions, cross-chapter resolutions or the

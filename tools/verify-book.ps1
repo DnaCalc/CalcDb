@@ -368,8 +368,9 @@ if ($ii16ActiveSlices -ne 81) {
     Add-Err "II-16 core active construction slice count = $ii16ActiveSlices, expected 81"
 }
 
-# 7. Check A-04-large-file-mode.md contains RQ-LARGE-01..06, D-LARGE-1..6, T-LARGE-01..18, W-13/large-file-*
+# 7. Check A-04-large-file-mode.md contains RQ-LARGE-01..06, D-LARGE-1..6, T-LARGE-01..18, W-13/large-file-* (5 slices) and aligns RQ-LARGE topics with I-16/A-03
 $a04Text = $fileTextCache['A-04-large-file-mode.md']
+$a04Lines = $fileLinesCache['A-04-large-file-mode.md']
 for ($i = 1; $i -le 6; $i++) {
     $rq = "RQ-LARGE-{0:D2}" -f $i
     if ($a04Text -notmatch [regex]::Escape($rq)) { Add-Err "A-04-large-file-mode.md: missing $rq" }
@@ -380,13 +381,114 @@ for ($i = 1; $i -le 18; $i++) {
     $tf = "T-LARGE-{0:D2}" -f $i
     if ($a04Text -notmatch [regex]::Escape($tf)) { Add-Err "A-04-large-file-mode.md: missing $tf" }
 }
+$w13Slices = @('W-13/large-file-oracle', 'W-13/large-file-core', 'W-13/large-file-compact', 'W-13/large-file-com-and-lock', 'W-13/large-file-perf-and-stress')
+foreach ($ws in $w13Slices) {
+    if ($a04Text -notmatch [regex]::Escape($ws)) { Add-Err "A-04-large-file-mode.md: missing slice $ws" }
+}
+# Verify RQ-LARGE-04 is Compaction/CompactDatabase and RQ-LARGE-05 is Multi-process locking in I-16 & A-03 (guarding against C-1 swap)
+if ($i16Rq.Rows.Contains('RQ-LARGE-04') -and $i16Rq.Rows['RQ-LARGE-04'].Behavior -notmatch 'Compact') {
+    Add-Err "I-16 RQ-LARGE-04 does not describe reversible compaction (misaligned with A-04 §1.3)"
+}
+if ($i16Rq.Rows.Contains('RQ-LARGE-05') -and $i16Rq.Rows['RQ-LARGE-05'].Behavior -notmatch 'lock|laccdb|F_OFD') {
+    Add-Err "I-16 RQ-LARGE-05 does not describe multi-process locking (misaligned with A-04 §1.3)"
+}
 
-# 8. Pure-ACE main body check: Part I/II chapters 01..15 should not define RQ-LARGE-* or D-LARGE-* tables
+# 8. Pure-ACE main body check (line-by-line): Part I/II chapters 01..15 must not define RQ-LARGE-*, D-LARGE-*, or T-LARGE-* tables
 foreach ($entry in $allFiles) {
     if ($entry.name -match '^I{1,2}-(0[1-9]|1[0-5])-') {
-        $t = $fileTextCache[$entry.name]
-        if ($t -match '^\|\s*RQ-LARGE-\d+') {
-            Add-Err "$($entry.name): core ACE chapter contains RQ-LARGE table row (should live only in A-04/I-16/A-03)"
+        $lineNo = 0
+        foreach ($line in $fileLinesCache[$entry.name]) {
+            $lineNo++
+            if ($line -match '^\|\s*(?:RQ|D|T)-LARGE-\d+') {
+                Add-Err "$($entry.name):$lineNo core ACE chapter contains Large-File Mode table row (must live only in A-04/I-16/A-03)"
+            }
+        }
+    }
+}
+
+# 8b. Check bracketed A-01 source tags for known-bad patterns and stale B-SCOPE-11 in active v1.2 files
+$knownBadTags = @('S-AMD-WINLIBM-\*', '\[PRD-v1\.2-01')
+foreach ($entry in $allFiles) {
+    if ($entry.name -in @('00-stage0-plan.md', '00-book-release.md', 'A-01-sources.md')) { continue }
+    $lineNo = 0
+    foreach ($line in $fileLinesCache[$entry.name]) {
+        $lineNo++
+        foreach ($pat in $knownBadTags) {
+            if ($line -match $pat) {
+                Add-Err "$($entry.name):$lineNo invalid A-01 source tag matching '$pat'"
+            }
+        }
+        # Flag stale B-SCOPE-11 outside historical RC-01..39 / PRW-01..58 / v1.1 history lines
+        if ($line -match '\bB-SCOPE-11\b' -and $line -notmatch '^\| (RC-(0[1-9]|[123]\d)|PRW-)') {
+            Add-Err "$($entry.name):$lineNo stale B-SCOPE-11 citation (expected B-SCOPE-12)"
+        }
+    }
+}
+
+# 8c. Stale v1.1 regression phrase check across active v1.2 prose (excluding historical 00-stage0-plan.md and historical RC/PRW rows)
+$stalePhrases = @(
+    'All native experiments remain planned and unexecuted',
+    'every native result remains unexecuted',
+    'No slice is reported implemented',
+    'whole-book v1\.1 closure',
+    'the v1\.1 release manifest',
+    'separable for the later OLE DB provider',
+    'separable for the later CalcDb OLE DB provider',
+    'r-q109/async-lock-wait-cancel'
+)
+foreach ($entry in $allFiles) {
+    if ($entry.name -eq '00-stage0-plan.md') { continue }
+    $lineNo = 0
+    foreach ($line in $fileLinesCache[$entry.name]) {
+        $lineNo++
+        if ($line -match '^\| (RC-(0[1-9]|[123]\d)|PRW-|v1\.0|v1\.1)\b') { continue }
+        foreach ($phrase in $stalePhrases) {
+            if ($line -match $phrase) {
+                Add-Err "$($entry.name):$lineNo stale v1.1 / invalid phrase: '$phrase'"
+            }
+        }
+    }
+}
+
+# 8d. Check no unexpected extra .md files exist in docs/book and companion guide matches manifest review filename
+$expectedMdSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+foreach ($entry in $allFiles) { [void]$expectedMdSet.Add($entry.name) }
+foreach ($diskMd in (Get-ChildItem -LiteralPath $BookDir -Filter '*.md' -File)) {
+    if (-not $expectedMdSet.Contains($diskMd.Name)) {
+        Add-Err "Unexpected extra Markdown file in docs/book: $($diskMd.Name)"
+    }
+}
+$expectedReviewFile = 'A-05-review.v1.2.md'
+if ($fileTextCache['calcdb-render-and-review-prompts.md'] -notmatch [regex]::Escape($expectedReviewFile)) {
+    Add-Err "calcdb-render-and-review-prompts.md does not reference expected review deliverable '$expectedReviewFile'"
+}
+if ($fileTextCache['calcdb-render-and-review-prompts.md'] -match 'A-05-review\.claude-fable-5\.2\.v1\.2\.md') {
+    Add-Err "calcdb-render-and-review-prompts.md still references mismatched 'A-05-review.claude-fable-5.2.v1.2.md'"
+}
+
+# 8e. Check A-03 quoted Part I headings exist in the cited Part I chapter (supporting multi-chapter cells)
+foreach ($line in $fileLinesCache['A-03-reconciliation-audit.md']) {
+    if ($line -match '^\|\s*RQ-[A-Z0-9-]+\s*\|') {
+        $cols = ($line.Trim('|') -split '\|') | ForEach-Object { $_.Trim() }
+        if ($cols.Count -lt 6 -or $cols[1] -match '^\d{3}:') { continue }
+        $p1Cell = $cols[3]
+        $segMatches = [regex]::Matches($p1Cell, '\[(I-\d\d)\]\((I-\d\d-[a-z-]+\.md)\):')
+        for ($s = 0; $s -lt $segMatches.Count; $s++) {
+            $m = $segMatches[$s]
+            $p1File = $m.Groups[2].Value
+            $startIdx = $m.Index + $m.Length
+            $endIdx = if ($s + 1 -lt $segMatches.Count) { $segMatches[$s + 1].Index } else { $p1Cell.Length }
+            $segment = $p1Cell.Substring($startIdx, $endIdx - $startIdx)
+            $quotes = [regex]::Matches($segment, '“([^”]+)”')
+            if ($fileTextCache.ContainsKey($p1File)) {
+                $p1Text = $fileTextCache[$p1File]
+                foreach ($q in $quotes) {
+                    $heading = $q.Groups[1].Value
+                    if ($p1Text -notmatch "(?m)^#{1,4}\s+$([regex]::Escape($heading))\s*$") {
+                        Add-Err "A-03 quoted Part I heading '$heading' not found in $p1File"
+                    }
+                }
+            }
         }
     }
 }

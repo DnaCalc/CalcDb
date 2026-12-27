@@ -106,7 +106,7 @@ Plan validity is a dependency test, separate from whether statistics are fresh. 
 
 ## 4. One operator interface serves incremental calls and bounded batches
 
-**D-SQL-1 — Recommended; RQ-SQL-01, RQ-ISAM-01, RQ-VAL-02, RQ-PLAN-01.** Use one installed operator graph with a scalar demand interface and optional bounded batch implementations of the same transitions. A DAO caller moving one row should not allocate a task, cross a worker boundary or materialize the whole result merely because bulk SQL benefits from batching. Microsoft documents that a dynaset/snapshot RecordCount can reflect records accessed before full population; this makes population progress an observable part of the adapter, not merely an executor performance detail. The exact query/open/movement boundaries remain R-CURSOR-1/R-SQL-3 captures.[^p-count]
+**D-SQL-1 — Observed / Decided; RQ-SQL-01, RQ-ISAM-01, RQ-VAL-02, RQ-PLAN-01.** Use one installed operator graph with a scalar demand interface and optional bounded batch implementations of the same transitions. A DAO caller moving one row should not allocate a task, cross a worker boundary or materialize the whole result merely because bulk SQL benefits from batching. Microsoft documents that a dynaset/snapshot RecordCount can reflect records accessed before full population; this makes population progress an observable part of the adapter, not merely an executor performance detail. The exact query/open/movement boundaries remain R-CURSOR-1/R-SQL-3 captures.[^p-count]
 
 Represent each installed operator with immutable metadata and a separate execution state. The metadata contains operator ID, child IDs, schema, expression IDs, key descriptors, source and result provenance rules, output-order properties, demand/effect policy, resource needs and dependency token. Execution state contains cursor positions, accepted expression occurrences, partially completed input/output transitions, retained row owners, spill handles and counters. A cached description can be shared; mutable execution cells and accepted occurrences cannot be shared between independent recordsets.
 
@@ -1149,7 +1149,7 @@ The examples' inputs and intended relationships are included in the chapter. Con
 
 Exact versions, inspected extents, permitted use and citation locations are in [A-01-sources.md](A-01-sources.md). Full R-SQL-1/2/3/R-PAR-1 cards, sealed ACE 16 / Access 16 evidence folders and still-unexecuted branches are in [A-02-experiments.md](A-02-experiments.md).
 
-[^authority]: [B-SCOPE-11, C, V, A, B, U-PRD-01-09, U-PRW-01-58, U-OWNER-ACE, U-OWNER-NET] [Scope and context](00-scope.md), §§S3–S6, the final decisions and closed work list govern this chapter. A-01 records the initial DLL report and managed-client targets as owner inputs. Shared platform values, one native storage/evaluator path, COM-delivered provider calls and exact serial behavior remain the requirements.
+[^authority]: [B-SCOPE-12, C, V, A, B, U-PRD-01-09, U-PRW-01-58, U-OWNER-ACE, U-OWNER-NET] [Scope and context](00-scope.md), §§S3–S6, the final decisions and closed work list govern this chapter. A-01 records the initial DLL report and managed-client targets as owner inputs. Shared platform values, one native storage/evaluator path, COM-delivered provider calls and exact serial behavior remain the requirements.
 
 [^r-select]: [S-MS-SQL-SELECT] Microsoft, [SELECT statement](https://learn.microsoft.com/en-us/office/client-developer/access/desktop-database-reference/select-statement-microsoft-access-sql), updated 2022-03-22; syntax and remarks inspected 2026-11-13. Documentary structure/result-name baseline; examples are not a complete parser specification.
 
@@ -1259,4 +1259,4 @@ Exact versions, inspected extents, permitted use and citation locations are in [
 
 [^worker-threading]: [U-PRD-01-09, U-PRW-01-58] PRD-02 and PRW-05/32/46. II-02/06 define structural capture; II-10 defines the retained invocation and accepted effects; II-13 defines COM delivery. Worker admission cannot change those boundaries.
 
-[^scope-boundary]: [U-PRD-01-09, U-PRW-01-58, B-SCOPE-11] PRD-04/05 and PRW-10/48/52; [Scope and context](00-scope.md), §§S2, S5 and S7. MDB workgroup-security success is excluded; default-Admin OWNERACCESS behaviour, byte preservation, named refusals and the existing database-password/encryption capabilities remain.
+[^scope-boundary]: [U-PRD-01-09, U-PRW-01-58, B-SCOPE-12] PRD-04/05 and PRW-10/48/52; [Scope and context](00-scope.md), §§S2, S5 and S7. MDB workgroup-security success is excluded; default-Admin OWNERACCESS behaviour, byte preservation, named refusals and the existing database-password/encryption capabilities remain.

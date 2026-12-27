@@ -115,7 +115,7 @@ The lazy row cache is keyed by source identity, row/edit generation, descriptor 
 
 ## 5. The scalar operation needs a typed context, not another value representation
 
-The preferred implementation of **D-EXPR-1 — Recommended** is a small evaluator whose bound nodes call the shared CalcVBA conversion and function service. This develops **RQ-VAL-02**, **RQ-SEM-01**, **RQ-TYPE-01** and **RQ-SIM-01**. Every materialized semantic value remains a real platform Automation VARIANT, with real BSTR ownership. Windows x64 uses the 24-byte layout from II-02. A node's source category, expected result shape and error site are metadata surrounding that value; they do not add a CalcDb tag or change a VARIANT's stride.
+The preferred implementation of **D-EXPR-1 — Observed / Decided** is a small evaluator whose bound nodes call the shared CalcVBA conversion and function service. This develops **RQ-VAL-02**, **RQ-SEM-01**, **RQ-TYPE-01** and **RQ-SIM-01**. Every materialized semantic value remains a real platform Automation VARIANT, with real BSTR ownership. Windows x64 uses the 24-byte layout from II-02. A node's source category, expected result shape and error site are metadata surrounding that value; they do not add a CalcDb tag or change a VARIANT's stride.
 
 The distinction matters because a runtime tag does not describe the entire expression. VBA's documented comparison rules distinguish a declared numeric operand from a numeric value held in a Variant. Two Variant operands, one numeric and one textual, have a documented category ordering; a declared numeric operand paired with a convertible textual Variant instead selects a numeric comparison. These are different operations over potentially identical payloads.[^sc-compare] The query binder therefore supplies an **operand contract**: field/parameter/literal/function-result origin, declared database or language type where known, possible runtime tags, Null possibility and conversion context. R-EXPR-1 decides the corresponding Access query contract rather than assuming that every SQL field behaves like a VBA Variant variable.
 
@@ -1058,7 +1058,7 @@ Implementation completion for a required expression/context profile requires imp
 
 Exact versions, read extents, permitted use and citation locations are in [A-01-sources.md](A-01-sources.md). Full R-EXPR-1/R-UDF-1 cards and the R-SORT-3/I-FOUNDATION-1/I-HOST-1 extensions are in [A-02-experiments.md](A-02-experiments.md). Designed acceptance families are not executed compatibility coverage.
 
-[^authority]: [B-SCOPE-11, C, V, A, B, U-PRD-01-09, U-PRW-01-58, U-OWNER-ACE, U-OWNER-NET] [Scope and context](00-scope.md), §§S3–S6, the final decisions and closed work list govern this chapter. A-01 records the initial DLL report and managed-client targets as owner inputs. PRD-02 governs COM delivery; PRW-43 states the current platform VARIANT/BSTR. No owner input is presented as a native experiment.
+[^authority]: [B-SCOPE-12, C, V, A, B, U-PRD-01-09, U-PRW-01-58, U-OWNER-ACE, U-OWNER-NET] [Scope and context](00-scope.md), §§S3–S6, the final decisions and closed work list govern this chapter. A-01 records the initial DLL report and managed-client targets as owner inputs. PRD-02 governs COM delivery; PRW-43 states the current platform VARIANT/BSTR. No owner input is presented as a native experiment.
 
 [^r-concepts]: [L-FRANK-2, L-ASYNC-2, L-ASYNC-4, L-ASYNC-6] User-cleared `frankensqlite-report.stage1-part2.md` §5 and registry/cache/dispatch-counter lessons; `asupersync-report.stage1-part2.md`, `asupersync-report.stage1-part4.md`, `asupersync-report.stage1-part6.md` ownership/generation/evidence lessons. Concept input only, not requirements or source adaptation; no excluded repository/source accessed.
 
@@ -1162,7 +1162,7 @@ Exact versions, read extents, permitted use and citation locations are in [A-01-
 
 [^pat-pattern-error]: S-MS-PATTERN-ERROR93 — Microsoft, [Invalid pattern string (Error 93)](https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/invalid-pattern-string-error-93), updated 2022-02-08; complete error description read 2026-11-13. Missing closing bracket is the documented example; ACE boundary projection remains an experiment.
 
-[^h-integration]: [V, B-SCOPE-11, U-PRD-01-09, U-PRW-01-58] The supplied integration note contributes the shared foundation and host boundary. [Scope and context](00-scope.md), §§S3–S4, PRD-02 and PRW-43 state the current value and threading requirements. No CalcVBA implementation source or private ABI was inspected.
+[^h-integration]: [V, B-SCOPE-12, U-PRD-01-09, U-PRW-01-58] The supplied integration note contributes the shared foundation and host boundary. [Scope and context](00-scope.md), §§S3–S4, PRD-02 and PRW-43 state the current value and threading requirements. No CalcVBA implementation source or private ABI was inspected.
 
 [^h-sandbox]: [S-MS-SANDBOX] Microsoft, [Functions and properties in Access blocked by sandbox mode](https://support.microsoft.com/en-us/access/functions-and-properties-in-access-blocked-by-sandbox-mode), live reference accessed 2026-11-13; selected trust/mode descriptions and allowed/blocked tables. No policy-change procedure is adopted.
 
