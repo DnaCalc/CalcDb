@@ -35,11 +35,13 @@ public static partial class CallTraceComparison
     /// <summary>
     /// Canonicalize random freshly generated AutoNumber GUID values (<see cref="GeneratedAutonumberGuidsNormalization"/>)
     /// when both captures independently create/alter a table with an auto-generated GUID column (SQL DDL
-    /// <c>UNIQUEIDENTIFIER`/`GUID` DEFAULT GenGUID()</c> or <c>AUTOINCREMENT</c>, ADOX <c>adGUID (72)</c> with
-    /// <c>Jet OLEDB:AutoGenerate</c>/<c>Autoincrement</c>, or DAO <c>dbGUID (15)</c> with <c>dbAutoIncrField (16)</c>
-    /// or <c>DefaultValue="GenGUID()"</c>), auto-populate rows via <c>INSERT</c> or <c>AddNew</c> without supplying an
-    /// explicit GUID literal, and read valid non-empty GUIDs in matching wire format (<c>{guid {HEX...}}</c> BSTR,
-    /// <c>{HEX...}</c> BSTR, or 16-byte <c>VT_ARRAY|VT_UI1</c>).
+    /// <c>UNIQUEIDENTIFIER</c>/<c>GUID</c> <c>DEFAULT GenGUID()</c> or <c>AUTOINCREMENT</c>, ADOX <c>adGUID (72)</c>
+    /// with <c>Jet OLEDB:AutoGenerate</c>/<c>Autoincrement</c>, or DAO <c>dbGUID (15)</c> with
+    /// <c>DefaultValue="GenGUID()"</c>; note ACE refuses <c>dbGUID + dbAutoIncrField (16)</c> on
+    /// <c>TableDefs.Append</c> with DAO <c>3001</c> in <c>evidence/r-q-fmt-sort/auto-guid-random-accdb</c>),
+    /// auto-populate rows via <c>INSERT</c> or <c>AddNew</c> without supplying an explicit GUID literal, and read valid
+    /// non-empty GUIDs in matching wire format (<c>{guid {HEX...}}</c> BSTR, <c>{HEX...}</c> BSTR, or 16-byte
+    /// <c>VT_ARRAY|VT_UI1</c>).
     /// Preserves within-capture GUID identity via capture-local 1-based ordinals (same GUID read twice maps to the same
     /// ordinal; distinct rows map to distinct ordinals), while keeping literal/explicitly inserted GUIDs, empty GUIDs,
     /// failed DDL, and non-GUID columns strictly compared.
@@ -331,9 +333,18 @@ public static partial class CallTraceComparison
                 ? $"{{guid {{<generated-guid#{ordinal}>}}}}"
                 : $"{{<generated-guid#{ordinal}>}}";
             byte[] utf16 = Encoding.Unicode.GetBytes(canonical);
-            resultNode["text"] = canonical;
-            resultNode["byteLength"] = utf16.Length;
-            resultNode["bytes"] = Convert.ToHexStringLower(utf16);
+            if (resultNode.ContainsKey("text"))
+            {
+                resultNode["text"] = canonical;
+            }
+            if (resultNode.ContainsKey("byteLength"))
+            {
+                resultNode["byteLength"] = utf16.Length;
+            }
+            if (resultNode.ContainsKey("bytes"))
+            {
+                resultNode["bytes"] = Convert.ToHexStringLower(utf16);
+            }
         }
         else if (format == GuidWireFormat.Ui1Array16 && resultNode["array"] is JsonObject arrObj)
         {
@@ -756,10 +767,16 @@ public static partial class CallTraceComparison
 
     private sealed class DraftDaoFieldState(string name, bool isGuid)
     {
-        public string Name { get; } = name;
-        public bool IsGuid { get; } = isGuid;
+        public string Name { get; set; } = name;
+        public bool IsGuid { get; set; } = isGuid;
         public bool IsAutoGuid { get; set; }
     }
+
+    private sealed record RecordsetTargetTableInfo(
+        string DbPath,
+        string TableName,
+        IReadOnlyList<string?> ProjectedCols,
+        Dictionary<string, string?> AliasToBaseCol);
 
     private sealed class AutoGuidCaptureTracker(string attemptDirectory)
     {
@@ -799,11 +816,15 @@ public static partial class CallTraceComparison
         private readonly Dictionary<string, DraftDaoFieldState> _draftDaoFieldByBind = new(StringComparer.Ordinal);
         private readonly Dictionary<string, DraftDaoFieldState> _draftDaoFieldByIdentity = new(StringComparer.Ordinal);
 
+        // Committed TableDef / ADOX.Table schema-mutation invalidation tracking (Gate 4 Major 2).
+        private readonly Dictionary<string, (string DbPath, string TableName)> _committedTableByBind = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, (string DbPath, string TableName)> _committedColsOwnerByBind = new(StringComparer.Ordinal);
+
         // Recordset -> Fields -> Field tracking + AddNew tracking.
         private readonly Dictionary<string, AutoGuidSelectColumns> _autoColsByRsBind = new(StringComparer.Ordinal);
         private readonly Dictionary<string, AutoGuidSelectColumns> _autoColsByFieldsBind = new(StringComparer.Ordinal);
         private readonly HashSet<string> _autoGuidFieldBinds = new(StringComparer.Ordinal);
-        private readonly Dictionary<string, (string DbPath, string TableName, IReadOnlyList<string?> ProjectedCols)> _rsTargetTableByBind = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, RecordsetTargetTableInfo> _rsTargetTableByBind = new(StringComparer.Ordinal);
         private readonly Dictionary<string, HashSet<string>> _rsAddNewAssignedCols = new(StringComparer.Ordinal);
         private readonly Dictionary<string, string> _fieldsOwnerRs = new(StringComparer.Ordinal);
         private readonly Dictionary<string, (string FieldsBind, string? ColName, int? ColOrdinal)> _fieldMetaByBind = new(StringComparer.Ordinal);
@@ -966,12 +987,7 @@ public static partial class CallTraceComparison
                     }
                     else if (_standaloneAdoxColByBind.TryGetValue(target, out DraftDaoFieldState? saCol))
                     {
-                        var renamed = new DraftDaoFieldState(objName, saCol.IsGuid) { IsAutoGuid = saCol.IsAutoGuid };
-                        _standaloneAdoxColByBind[target] = renamed;
-                        if (_bindIdentity.TryGetValue(target, out string? colId))
-                        {
-                            _standaloneAdoxColByIdentity[colId] = renamed;
-                        }
+                        saCol.Name = objName;
                     }
                 }
                 else if (string.Equals(inv.Member, "Type", StringComparison.OrdinalIgnoreCase)
@@ -979,11 +995,10 @@ public static partial class CallTraceComparison
                     && TryReadCapturedInt32(inv.Args[0], out int colType)
                     && _standaloneAdoxColByBind.TryGetValue(target, out DraftDaoFieldState? typedSaCol))
                 {
-                    var updated = new DraftDaoFieldState(typedSaCol.Name, isGuid: colType == 72) { IsAutoGuid = typedSaCol.IsAutoGuid && colType == 72 };
-                    _standaloneAdoxColByBind[target] = updated;
-                    if (_bindIdentity.TryGetValue(target, out string? colId))
+                    typedSaCol.IsGuid = colType == 72;
+                    if (!typedSaCol.IsGuid)
                     {
-                        _standaloneAdoxColByIdentity[colId] = updated;
+                        typedSaCol.IsAutoGuid = false;
                     }
                 }
                 else if (string.Equals(inv.Member, "Attributes", StringComparison.OrdinalIgnoreCase)
@@ -1032,11 +1047,19 @@ public static partial class CallTraceComparison
                         RecordExplicitLiteralGuidFromValue(inv.Args[0]);
                         if (_fieldsOwnerRs.TryGetValue(fldMeta.FieldsBind, out string? ownerRs)
                             && _rsAddNewAssignedCols.TryGetValue(ownerRs, out HashSet<string>? assigned)
-                            && _rsTargetTableByBind.TryGetValue(ownerRs, out (string DbPath, string TableName, IReadOnlyList<string?> ProjectedCols) rsTarget))
+                            && _rsTargetTableByBind.TryGetValue(ownerRs, out RecordsetTargetTableInfo? rsTarget))
                         {
                             if (!string.IsNullOrEmpty(fldMeta.ColName))
                             {
-                                assigned.Add(fldMeta.ColName);
+                                if (rsTarget.AliasToBaseCol.TryGetValue(fldMeta.ColName, out string? mappedBase)
+                                    && !string.IsNullOrEmpty(mappedBase))
+                                {
+                                    assigned.Add(mappedBase);
+                                }
+                                else
+                                {
+                                    assigned.Add(fldMeta.ColName);
+                                }
                             }
                             else if (fldMeta.ColOrdinal is int ord
                                 && ord >= 0
@@ -1044,6 +1067,10 @@ public static partial class CallTraceComparison
                                 && rsTarget.ProjectedCols[ord] is { Length: > 0 } projColName)
                             {
                                 assigned.Add(projColName);
+                            }
+                            else
+                            {
+                                assigned.Add("*");
                             }
                         }
                     }
@@ -1073,6 +1100,10 @@ public static partial class CallTraceComparison
                             colsOwner.Schema.AddColumn(appendedDaoFld.Name, appendedDaoFld.IsGuid, appendedDaoFld.IsAutoGuid);
                         }
                     }
+                    else if (_committedColsOwnerByBind.TryGetValue(target, out (string DbPath, string TableName) committedColsOwner))
+                    {
+                        InvalidateTrackedTableSchema(committedColsOwner.DbPath, committedColsOwner.TableName);
+                    }
                     else if (targetDbPath is not null
                         && targetIid is not null
                         && (string.Equals(targetIid, AdoxTablesIid, StringComparison.OrdinalIgnoreCase)
@@ -1082,6 +1113,21 @@ public static partial class CallTraceComparison
                         && !string.IsNullOrWhiteSpace(committedDraft.Name))
                     {
                         GetOrCreateDbTables(targetDbPath)[committedDraft.Name] = committedDraft.Schema.Clone();
+                    }
+                }
+                else if (string.Equals(inv.Member, "Delete", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (_committedColsOwnerByBind.TryGetValue(target, out (string DbPath, string TableName) delColsOwner))
+                    {
+                        InvalidateTrackedTableSchema(delColsOwner.DbPath, delColsOwner.TableName);
+                    }
+                    else if (targetDbPath is not null
+                        && targetIid is not null
+                        && (string.Equals(targetIid, AdoxTablesIid, StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(targetIid, DaoTableDefsIid, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        string delTbl = inv.Args.Count >= 1 && TryReadCapturedBstr(inv.Args[0], out string tn) ? tn : "";
+                        InvalidateTrackedTableSchema(targetDbPath, delTbl);
                     }
                 }
                 else if (string.Equals(inv.Member, "Execute", StringComparison.OrdinalIgnoreCase)
@@ -1096,20 +1142,31 @@ public static partial class CallTraceComparison
                 {
                     _rsAddNewAssignedCols[target] = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 }
-                else if (string.Equals(inv.Member, "CancelUpdate", StringComparison.OrdinalIgnoreCase))
+                else if (string.Equals(inv.Member, "CancelUpdate", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(inv.Member, "Edit", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(inv.Member, "MoveFirst", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(inv.Member, "MoveNext", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(inv.Member, "MovePrevious", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(inv.Member, "MoveLast", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(inv.Member, "Move", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(inv.Member, "Requery", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(inv.Member, "Resync", StringComparison.OrdinalIgnoreCase))
                 {
                     _rsAddNewAssignedCols.Remove(target);
                 }
                 else if (string.Equals(inv.Member, "Update", StringComparison.OrdinalIgnoreCase)
                     && _rsAddNewAssignedCols.Remove(target, out HashSet<string>? assignedCols)
-                    && _rsTargetTableByBind.TryGetValue(target, out (string DbPath, string TableName, IReadOnlyList<string?> ProjectedCols) addTarget)
+                    && _rsTargetTableByBind.TryGetValue(target, out RecordsetTargetTableInfo? addTarget)
                     && TryGetTableSchema(addTarget.DbPath, addTarget.TableName, out AutoGuidTableSchema? addSchema))
                 {
-                    foreach (string autoCol in addSchema.AutoGuidColumns)
+                    if (!assignedCols.Contains("*"))
                     {
-                        if (!assignedCols.Contains(autoCol))
+                        foreach (string autoCol in addSchema.AutoGuidColumns)
                         {
-                            addSchema.AutoPopulatedColumns.Add(autoCol);
+                            if (!assignedCols.Contains(autoCol))
+                            {
+                                addSchema.AutoPopulatedColumns.Add(autoCol);
+                            }
                         }
                     }
                 }
@@ -1193,10 +1250,25 @@ public static partial class CallTraceComparison
                         }
                     }
                     else if (string.Equals(inv.Member, "Columns", StringComparison.OrdinalIgnoreCase)
-                        && string.Equals(resIid, AdoxColumnsIid, StringComparison.OrdinalIgnoreCase)
-                        && _draftTableByBind.TryGetValue(target, out DraftTableState? adoxOwner))
+                        && string.Equals(resIid, AdoxColumnsIid, StringComparison.OrdinalIgnoreCase))
                     {
-                        _draftColsOwnerByBind[bind] = adoxOwner;
+                        if (_draftTableByBind.TryGetValue(target, out DraftTableState? adoxOwner))
+                        {
+                            _draftColsOwnerByBind[bind] = adoxOwner;
+                        }
+                        else if (_committedTableByBind.TryGetValue(target, out (string DbPath, string TableName) committedAdoxOwner))
+                        {
+                            _committedColsOwnerByBind[bind] = committedAdoxOwner;
+                        }
+                    }
+                    else if ((string.Equals(inv.Member, "TableDefs", StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(inv.Member, "Tables", StringComparison.OrdinalIgnoreCase))
+                        && (string.Equals(resIid, DaoTableDefIid, StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(resIid, AdoxTableIid, StringComparison.OrdinalIgnoreCase))
+                        && boundDbPath is not null)
+                    {
+                        string tblName = inv.Args.Count >= 1 && TryReadCapturedBstr(inv.Args[0], out string tn) ? tn : "";
+                        _committedTableByBind[bind] = (boundDbPath, tblName);
                     }
                     else if (string.Equals(inv.Member, "CreateTableDef", StringComparison.OrdinalIgnoreCase)
                         && string.Equals(resIid, DaoTableDefIid, StringComparison.OrdinalIgnoreCase))
@@ -1241,6 +1313,10 @@ public static partial class CallTraceComparison
                         {
                             _draftColsOwnerByBind[bind] = daoTdOwner;
                         }
+                        else if (_committedTableByBind.TryGetValue(target, out (string DbPath, string TableName) committedDaoOwner))
+                        {
+                            _committedColsOwnerByBind[bind] = committedDaoOwner;
+                        }
                         else
                         {
                             _fieldsOwnerRs[bind] = target;
@@ -1252,7 +1328,17 @@ public static partial class CallTraceComparison
                     }
                     else if (string.Equals(inv.Member, "Item", StringComparison.OrdinalIgnoreCase) && inv.Args.Count >= 1)
                     {
-                        if (string.Equals(resIid, AdoPropertyIid, StringComparison.OrdinalIgnoreCase))
+                        if ((string.Equals(resIid, DaoTableDefIid, StringComparison.OrdinalIgnoreCase)
+                                || string.Equals(resIid, AdoxTableIid, StringComparison.OrdinalIgnoreCase))
+                            && targetIid is not null
+                            && (string.Equals(targetIid, DaoTableDefsIid, StringComparison.OrdinalIgnoreCase)
+                                || string.Equals(targetIid, AdoxTablesIid, StringComparison.OrdinalIgnoreCase))
+                            && boundDbPath is not null)
+                        {
+                            string tblName = TryReadCapturedBstr(inv.Args[0], out string tn) ? tn : "";
+                            _committedTableByBind[bind] = (boundDbPath, tblName);
+                        }
+                        else if (string.Equals(resIid, AdoPropertyIid, StringComparison.OrdinalIgnoreCase))
                         {
                             if (_adoPropsOwnerConn.TryGetValue(target, out string? dsOwnerConn)
                                 && TryReadCapturedBstr(inv.Args[0], out string adoPropName)
@@ -1373,6 +1459,14 @@ public static partial class CallTraceComparison
                     {
                         return;
                     }
+                    // Gate 4 Major 2: multi-column ADD (`ALTER TABLE T ADD COLUMN A LONG, B TEXT(10)`)
+                    // shifts/extends schema ordinals beyond a single column; fail closed by invalidating.
+                    List<string>? addItems = SplitTopLevelCommaItems(span[pos..].Trim().TrimEnd(';'));
+                    if (addItems is null || addItems.Count != 1)
+                    {
+                        InvalidateTrackedTableSchema(dbPath, tableName);
+                        return;
+                    }
                     TryConsumeKeyword(span, ref pos, "COLUMN");
                     if (TryReadSqlIdentifier(span, ref pos, out string colName)
                         && TryReadSqlIdentifier(span, ref pos, out string typeName))
@@ -1381,6 +1475,10 @@ public static partial class CallTraceComparison
                             || string.Equals(typeName, "GUID", StringComparison.OrdinalIgnoreCase);
                         bool isAuto = isGuid && ColumnDefHasDefaultGenGuidOrAutoIncrement(span[pos..]);
                         schema.AddColumn(colName, isGuid, isAuto);
+                    }
+                    else
+                    {
+                        InvalidateTrackedTableSchema(dbPath, tableName);
                     }
                 }
                 else if (TryConsumeKeyword(span, ref pos, "ALTER"))
@@ -1405,6 +1503,14 @@ public static partial class CallTraceComparison
                     else if (TryConsumeKeyword(span, ref pos, "DROP") && TryConsumeKeyword(span, ref pos, "DEFAULT"))
                     {
                         schema.AutoGuidColumns.Remove(colName);
+                    }
+                    else
+                    {
+                        // Gate 4 Major 2: `ALTER TABLE T ALTER COLUMN G <new-type>` without SET/DROP DEFAULT
+                        // can change the column away from auto-GUID; fail closed on that column.
+                        schema.GuidColumns.Remove(colName);
+                        schema.AutoGuidColumns.Remove(colName);
+                        schema.AutoPopulatedColumns.Remove(colName);
                     }
                 }
                 else if (TryConsumeKeyword(span, ref pos, "DROP"))
@@ -1473,16 +1579,26 @@ public static partial class CallTraceComparison
 
                 if (insertCols is not null)
                 {
-                    foreach (string autoCol in schema.AutoGuidColumns)
+                    foreach (string autoCol in schema.AutoGuidColumns.ToArray())
                     {
                         int colIdx = insertCols.FindIndex(c => string.Equals(c, autoCol, StringComparison.OrdinalIgnoreCase));
                         if (colIdx < 0)
                         {
                             schema.AutoPopulatedColumns.Add(autoCol);
                         }
-                        else if (valuesList is not null && colIdx < valuesList.Count && IsBareGenGuidCall(valuesList[colIdx].AsSpan()))
+                        else if (valuesList is not null && colIdx < valuesList.Count)
                         {
-                            schema.AutoPopulatedColumns.Add(autoCol);
+                            if (IsBareGenGuidCall(valuesList[colIdx].AsSpan()))
+                            {
+                                schema.AutoPopulatedColumns.Add(autoCol);
+                            }
+                        }
+                        else
+                        {
+                            // Gate 4 Minor 7: `INSERT INTO T (..., G) SELECT ...` copies non-literal GUIDs
+                            // whose values cannot be observed in SQL text; fail closed on that column.
+                            schema.AutoGuidColumns.Remove(autoCol);
+                            schema.AutoPopulatedColumns.Remove(autoCol);
                         }
                     }
                 }
@@ -1494,6 +1610,64 @@ public static partial class CallTraceComparison
                             && IsBareGenGuidCall(valuesList[ci].AsSpan()))
                         {
                             schema.AutoPopulatedColumns.Add(schema.Columns[ci]);
+                        }
+                    }
+                }
+                else if (valuesList is null)
+                {
+                    // `INSERT INTO T SELECT ...` without a column list can populate every column with
+                    // non-literal fixture GUIDs; fail closed.
+                    schema.AutoGuidColumns.Clear();
+                    schema.AutoPopulatedColumns.Clear();
+                }
+                return;
+            }
+
+            pos = 0;
+            if (TryConsumeKeyword(span, ref pos, "UPDATE")
+                && TryReadSqlIdentifier(span, ref pos, out string updTableName)
+                && TryGetTableSchema(dbPath, updTableName, out AutoGuidTableSchema? updSchema)
+                && updSchema.AutoGuidColumns.Count > 0)
+            {
+                // Gate 4 Minor 7: if UPDATE assigns an auto-GUID column from a non-literal expression
+                // (e.g. another column), fail closed on that column.
+                int setPos = FindTopLevelKeyword(span[pos..], "SET");
+                if (setPos >= 0)
+                {
+                    ReadOnlySpan<char> afterSet = span[(pos + setPos + 3)..];
+                    int wherePos = FindTopLevelKeyword(afterSet, "WHERE");
+                    ReadOnlySpan<char> assignmentsSpan = (wherePos >= 0 ? afterSet[..wherePos] : afterSet).Trim().TrimEnd(';');
+                    if (SplitTopLevelCommaItems(assignmentsSpan) is { } assignments)
+                    {
+                        foreach (string rawAssign in assignments)
+                        {
+                            ReadOnlySpan<char> assign = rawAssign.AsSpan().Trim();
+                            int ap = 0;
+                            if (!TryReadSqlIdentifier(assign, ref ap, out string targetCol))
+                            {
+                                continue;
+                            }
+                            if (ap < assign.Length && assign[ap] == '.')
+                            {
+                                ap++;
+                                if (!TryReadSqlIdentifier(assign, ref ap, out targetCol))
+                                {
+                                    continue;
+                                }
+                            }
+                            if (!updSchema.AutoGuidColumns.Contains(targetCol))
+                            {
+                                continue;
+                            }
+                            if (ap < assign.Length && assign[ap] == '=')
+                            {
+                                ReadOnlySpan<char> rhs = assign[(ap + 1)..].Trim();
+                                if (!ContainsGuidLiteral(rhs) && !IsBareGenGuidCall(rhs))
+                                {
+                                    updSchema.AutoGuidColumns.Remove(targetCol);
+                                    updSchema.AutoPopulatedColumns.Remove(targetCol);
+                                }
+                            }
                         }
                     }
                 }
@@ -1510,7 +1684,12 @@ public static partial class CallTraceComparison
             if (TryGetTableSchema(dbPath, trimmed.Trim('[', ']'), out AutoGuidTableSchema? directSchema))
             {
                 string tblName = trimmed.Trim('[', ']');
-                _rsTargetTableByBind[rsBind] = (dbPath, tblName, [.. directSchema.Columns]);
+                var directAliasMap = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+                foreach (string c in directSchema.Columns)
+                {
+                    directAliasMap.TryAdd(c, c);
+                }
+                _rsTargetTableByBind[rsBind] = new RecordsetTargetTableInfo(dbPath, tblName, [.. directSchema.Columns], directAliasMap);
                 if (directSchema.AutoPopulatedColumns.Count > 0)
                 {
                     var ords = new HashSet<int>();
@@ -1531,11 +1710,21 @@ public static partial class CallTraceComparison
                 return;
             }
 
-            if (TryResolveSelectAutoGuidColumns(dbPath, trimmed, out string? singleTable, out IReadOnlyList<string?>? projectedCols, out AutoGuidSelectColumns? selectCols))
+            if (TryResolveSelectAutoGuidColumns(
+                dbPath,
+                trimmed,
+                out string? singleTable,
+                out IReadOnlyList<string?>? projectedCols,
+                out Dictionary<string, string?>? aliasToBaseCol,
+                out AutoGuidSelectColumns? selectCols))
             {
                 if (singleTable is not null)
                 {
-                    _rsTargetTableByBind[rsBind] = (dbPath, singleTable, projectedCols ?? []);
+                    _rsTargetTableByBind[rsBind] = new RecordsetTargetTableInfo(
+                        dbPath,
+                        singleTable,
+                        projectedCols ?? [],
+                        aliasToBaseCol ?? new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase));
                 }
                 if (selectCols is not null)
                 {
@@ -1549,10 +1738,12 @@ public static partial class CallTraceComparison
             string sql,
             out string? singleTableName,
             out IReadOnlyList<string?>? projectedCols,
+            out Dictionary<string, string?>? aliasToBaseCol,
             out AutoGuidSelectColumns? columns)
         {
             singleTableName = null;
             projectedCols = null;
+            aliasToBaseCol = null;
             columns = null;
             ReadOnlySpan<char> span = sql.AsSpan().TrimStart();
             if (!StartsWithKeyword(span, "SELECT"))
@@ -1728,6 +1919,7 @@ public static partial class CallTraceComparison
             var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var earlierNonAutoNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var projList = new List<string?>();
+            var aliasMap = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
             int outOrdinal = 0;
 
             foreach (string rawItem in items)
@@ -1743,6 +1935,7 @@ public static partial class CallTraceComparison
                     foreach (string col in schema.Columns)
                     {
                         projList.Add(col);
+                        aliasMap.TryAdd(col, col);
                         if (schema.AutoPopulatedColumns.Contains(col))
                         {
                             ordinals.Add(outOrdinal);
@@ -1764,10 +1957,11 @@ public static partial class CallTraceComparison
                 if (TryMatchBareTableColumn(expr, tableName, tableAlias, out string? bareCol))
                 {
                     projList.Add(bareCol);
+                    string effectiveName = !string.IsNullOrEmpty(alias) ? alias : bareCol!;
+                    aliasMap.TryAdd(effectiveName, bareCol);
                     if (schema.AutoPopulatedColumns.Contains(bareCol!))
                     {
                         ordinals.Add(outOrdinal);
-                        string effectiveName = !string.IsNullOrEmpty(alias) ? alias : bareCol!;
                         if (!earlierNonAutoNames.Contains(effectiveName))
                         {
                             names.Add(effectiveName);
@@ -1775,7 +1969,7 @@ public static partial class CallTraceComparison
                     }
                     else
                     {
-                        earlierNonAutoNames.Add(!string.IsNullOrEmpty(alias) ? alias : bareCol!);
+                        earlierNonAutoNames.Add(effectiveName);
                     }
                 }
                 else
@@ -1783,17 +1977,24 @@ public static partial class CallTraceComparison
                     projList.Add(null);
                     if (!string.IsNullOrEmpty(alias))
                     {
+                        aliasMap.TryAdd(alias, null);
                         earlierNonAutoNames.Add(alias);
                     }
                     else if (TryExtractSimpleColumnName(expr, out string nonAutoCol))
                     {
+                        aliasMap.TryAdd(nonAutoCol, null);
                         earlierNonAutoNames.Add(nonAutoCol);
+                    }
+                    else
+                    {
+                        earlierNonAutoNames.Add($"Expr{1000 + outOrdinal}");
                     }
                 }
                 outOrdinal++;
             }
 
             projectedCols = projList;
+            aliasToBaseCol = aliasMap;
             if (ordinals.Count > 0)
             {
                 columns = new AutoGuidSelectColumns(ordinals, names, tableName, dbPath);
@@ -1896,6 +2097,97 @@ public static partial class CallTraceComparison
             else if (TryReadGeneratedGuidValue(val, out Guid g, out _))
             {
                 _explicitLiteralGuids.Add(g);
+            }
+        }
+
+        private static bool ContainsGuidLiteral(ReadOnlySpan<char> span)
+        {
+            for (int i = 0; i + 36 <= span.Length; i++)
+            {
+                if (span[i + 8] == '-'
+                    && span[i + 13] == '-'
+                    && span[i + 18] == '-'
+                    && span[i + 23] == '-'
+                    && Guid.TryParseExact(span.Slice(i, 36), "D", out _))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static int FindTopLevelKeyword(ReadOnlySpan<char> span, string keyword)
+        {
+            int depth = 0;
+            char quote = '\0';
+            bool inBracket = false;
+            for (int i = 0; i < span.Length; i++)
+            {
+                char ch = span[i];
+                if (quote != '\0')
+                {
+                    if (ch == quote)
+                    {
+                        if (i + 1 < span.Length && span[i + 1] == quote)
+                        {
+                            i++;
+                            continue;
+                        }
+                        quote = '\0';
+                    }
+                    continue;
+                }
+                if (inBracket)
+                {
+                    if (ch == ']')
+                    {
+                        inBracket = false;
+                    }
+                    continue;
+                }
+                if (ch is '\'' or '"' or '#')
+                {
+                    quote = ch;
+                    continue;
+                }
+                if (ch == '[')
+                {
+                    inBracket = true;
+                    continue;
+                }
+                if (ch == '(')
+                {
+                    depth++;
+                    continue;
+                }
+                if (ch == ')' && depth > 0)
+                {
+                    depth--;
+                    continue;
+                }
+                if (depth == 0
+                    && (i == 0 || !IsIdentChar(span[i - 1]))
+                    && StartsWithKeyword(span[i..], keyword))
+                {
+                    return i;
+                }
+            }
+            return -1;
+        }
+
+        private void InvalidateTrackedTableSchema(string dbPath, string tableName)
+        {
+            if (!_tablesByDb.TryGetValue(dbPath, out Dictionary<string, AutoGuidTableSchema>? tables))
+            {
+                return;
+            }
+            if (string.IsNullOrEmpty(tableName))
+            {
+                tables.Clear();
+            }
+            else
+            {
+                tables.Remove(tableName);
             }
         }
 
@@ -2010,6 +2302,8 @@ public static partial class CallTraceComparison
             _standaloneAdoxColPropsByBind.Remove(bind);
             _standaloneAdoxAutoGenPropByBind.Remove(bind);
             _draftDaoFieldByBind.Remove(bind);
+            _committedTableByBind.Remove(bind);
+            _committedColsOwnerByBind.Remove(bind);
             _autoGuidFieldBinds.Remove(bind);
             _fieldMetaByBind.Remove(bind);
         }

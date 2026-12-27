@@ -77,9 +77,11 @@ public static partial class CallTraceComparison
     /// <item>DAO <c>DateCreated</c> and <c>LastUpdated</c> property values on <c>_TableDef</c>/<c>_QueryDef</c>/<c>Document</c>
     /// (via <c>Property.Value</c> or direct getter) for a database created or catalog-mutated earlier in the run
     /// (<c>evidence/r-q-fmt-sort/query-props-accdb</c> <c>06338a8d15.a1</c> calls <c>65[0..7].5[1..2].2</c>).</item>
-    /// <item>SQL <c>SELECT ..., Now() [AS alias] ...</c> (non-<c>UNION</c>, non-shadowed) projection column
-    /// <c>Field.Value</c> results (<c>evidence/r-ado-1b/fields-meta-expressions</c> <c>79b112b382.a1</c> calls
-    /// <c>15</c>/<c>21[0].1[17].0</c>, <c>32</c>/<c>38[0].1[17].0</c>).</item>
+    /// <item>SQL <c>SELECT ..., Now() [AS alias] ...</c> and <c>SELECT ..., Date() [AS alias] ...</c> (non-<c>UNION</c>,
+    /// non-shadowed) projection column <c>Field.Value</c> results (<c>evidence/r-ado-1b/fields-meta-expressions</c>
+    /// <c>79b112b382.a1</c> calls <c>15</c>/<c>21[0].1[17].0</c>, <c>32</c>/<c>38[0].1[17].0</c>;
+    /// <c>evidence/r-cplx-rebuild/calc-admission</c> <c>5dd6393f7b.a1</c> calls <c>27</c>-<c>28</c> and
+    /// <c>56</c>-<c>57</c>).</item>
     /// </list>
     /// Both captures must independently prove the exact live-clock slot (scoped per database path for catalog dates)
     /// and return valid finite modern <c>VT_DATE</c> values (<c>[36526.0, 73051.0]</c>) with <c>hr=0x00000000</c>.
@@ -587,6 +589,10 @@ public static partial class CallTraceComparison
                 {
                     earlierNonClockNames.Add(colName);
                 }
+                else
+                {
+                    earlierNonClockNames.Add($"Expr{1000 + idx}");
+                }
             }
         }
 
@@ -709,8 +715,18 @@ public static partial class CallTraceComparison
         return false;
     }
 
+    private enum SelectItemTokenKind
+    {
+        Ident,
+        Quoted,
+        Bracketed,
+        Paren,
+        Punct,
+    }
+
     private static void SplitSelectItemAlias(ReadOnlySpan<char> item, out ReadOnlySpan<char> expr, out string? alias)
     {
+        item = item.Trim();
         expr = item;
         alias = null;
         int depth = 0;
@@ -764,7 +780,7 @@ public static partial class CallTraceComparison
             }
             if (depth == 0
                 && i > 0
-                && char.IsWhiteSpace(item[i - 1])
+                && (char.IsWhiteSpace(item[i - 1]) || (!IsIdentChar(item[i - 1]) && item[i - 1] != '.'))
                 && i + 2 < item.Length
                 && item[i..].StartsWith("AS", StringComparison.OrdinalIgnoreCase)
                 && char.IsWhiteSpace(item[i + 2]))
@@ -776,18 +792,203 @@ public static partial class CallTraceComparison
         if (lastAsPos > 0)
         {
             expr = item[..lastAsPos].Trim();
-            ReadOnlySpan<char> rawAlias = item[(lastAsPos + 2)..].Trim();
-            if (rawAlias.Length >= 2 && rawAlias[0] == '[' && rawAlias[^1] == ']')
+            alias = UnwrapSelectAliasToken(item[(lastAsPos + 2)..].Trim());
+            return;
+        }
+
+        // Gate 4 Major 1: Jet/ACE SQL also allows whitespace-separated implicit aliases without AS
+        // (e.g. `SELECT #2024-01-01# X, Date() AS X` or `SELECT OtherGuid G, G`). Tokenize top-level
+        // spans so a trailing implicit alias is recognized and cannot bypass shadowing protection.
+        var tokens = new List<(int Start, int End, SelectItemTokenKind Kind)>();
+        int pos = 0;
+        while (pos < item.Length)
+        {
+            while (pos < item.Length && char.IsWhiteSpace(item[pos]))
             {
-                rawAlias = rawAlias[1..^1];
+                pos++;
             }
-            else if (rawAlias.Length >= 2 && rawAlias[0] == '"' && rawAlias[^1] == '"')
+            if (pos >= item.Length)
             {
-                rawAlias = rawAlias[1..^1];
+                break;
             }
-            alias = rawAlias.ToString();
+            int start = pos;
+            char ch = item[pos];
+            if (ch is '\'' or '"' or '#')
+            {
+                char q = ch;
+                pos++;
+                while (pos < item.Length)
+                {
+                    if (item[pos] == q)
+                    {
+                        if (pos + 1 < item.Length && item[pos + 1] == q)
+                        {
+                            pos += 2;
+                            continue;
+                        }
+                        pos++;
+                        break;
+                    }
+                    pos++;
+                }
+                tokens.Add((start, pos, SelectItemTokenKind.Quoted));
+            }
+            else if (ch == '[')
+            {
+                pos++;
+                while (pos < item.Length && item[pos] != ']')
+                {
+                    pos++;
+                }
+                if (pos < item.Length)
+                {
+                    pos++;
+                }
+                tokens.Add((start, pos, SelectItemTokenKind.Bracketed));
+            }
+            else if (ch == '(')
+            {
+                int pDepth = 1;
+                pos++;
+                char pQuote = '\0';
+                bool pBracket = false;
+                while (pos < item.Length && pDepth > 0)
+                {
+                    char pc = item[pos];
+                    if (pQuote != '\0')
+                    {
+                        if (pc == pQuote)
+                        {
+                            if (pos + 1 < item.Length && item[pos + 1] == pQuote)
+                            {
+                                pos += 2;
+                                continue;
+                            }
+                            pQuote = '\0';
+                        }
+                    }
+                    else if (pBracket)
+                    {
+                        if (pc == ']')
+                        {
+                            pBracket = false;
+                        }
+                    }
+                    else if (pc is '\'' or '"' or '#')
+                    {
+                        pQuote = pc;
+                    }
+                    else if (pc == '[')
+                    {
+                        pBracket = true;
+                    }
+                    else if (pc == '(')
+                    {
+                        pDepth++;
+                    }
+                    else if (pc == ')')
+                    {
+                        pDepth--;
+                    }
+                    pos++;
+                }
+                tokens.Add((start, pos, SelectItemTokenKind.Paren));
+            }
+            else if (IsIdentChar(ch))
+            {
+                pos++;
+                while (pos < item.Length && IsIdentChar(item[pos]))
+                {
+                    pos++;
+                }
+                tokens.Add((start, pos, SelectItemTokenKind.Ident));
+            }
+            else
+            {
+                pos++;
+                tokens.Add((start, pos, SelectItemTokenKind.Punct));
+            }
+        }
+
+        if (tokens.Count >= 2)
+        {
+            (int Start, int End, SelectItemTokenKind Kind) last = tokens[^1];
+            (int Start, int End, SelectItemTokenKind Kind) prev = tokens[^2];
+            if (last.Start > prev.End
+                && CanEndSqlExpr(item[prev.Start..prev.End], prev.Kind)
+                && IsImplicitAliasCandidate(item[last.Start..last.End], last.Kind))
+            {
+                expr = item[..last.Start].Trim();
+                alias = UnwrapSelectAliasToken(item[last.Start..last.End]);
+            }
         }
     }
+
+    private static string UnwrapSelectAliasToken(ReadOnlySpan<char> rawAlias)
+    {
+        if (rawAlias.Length >= 2 && rawAlias[0] == '[' && rawAlias[^1] == ']')
+        {
+            rawAlias = rawAlias[1..^1];
+        }
+        else if (rawAlias.Length >= 2 && rawAlias[0] == '"' && rawAlias[^1] == '"')
+        {
+            rawAlias = rawAlias[1..^1];
+        }
+        return rawAlias.ToString();
+    }
+
+    private static bool CanEndSqlExpr(ReadOnlySpan<char> token, SelectItemTokenKind kind)
+    {
+        if (kind is SelectItemTokenKind.Quoted or SelectItemTokenKind.Bracketed or SelectItemTokenKind.Paren)
+        {
+            return true;
+        }
+        if (kind != SelectItemTokenKind.Ident)
+        {
+            return false;
+        }
+        return !IsSqlOperatorKeyword(token);
+    }
+
+    private static bool IsImplicitAliasCandidate(ReadOnlySpan<char> token, SelectItemTokenKind kind)
+    {
+        if (kind == SelectItemTokenKind.Bracketed)
+        {
+            return token.Length >= 3 && token[0] == '[' && token[^1] == ']';
+        }
+        if (kind == SelectItemTokenKind.Quoted)
+        {
+            return token.Length >= 3 && token[0] == '"' && token[^1] == '"';
+        }
+        if (kind != SelectItemTokenKind.Ident || token.IsEmpty)
+        {
+            return false;
+        }
+        char first = token[0];
+        if (!char.IsLetter(first) && first != '_')
+        {
+            return false;
+        }
+        return !IsSqlOperatorKeyword(token)
+            && !token.Equals("NULL", StringComparison.OrdinalIgnoreCase)
+            && !token.Equals("TRUE", StringComparison.OrdinalIgnoreCase)
+            && !token.Equals("FALSE", StringComparison.OrdinalIgnoreCase)
+            && !token.Equals("ASC", StringComparison.OrdinalIgnoreCase)
+            && !token.Equals("DESC", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsSqlOperatorKeyword(ReadOnlySpan<char> token) =>
+        token.Equals("AND", StringComparison.OrdinalIgnoreCase)
+        || token.Equals("OR", StringComparison.OrdinalIgnoreCase)
+        || token.Equals("NOT", StringComparison.OrdinalIgnoreCase)
+        || token.Equals("XOR", StringComparison.OrdinalIgnoreCase)
+        || token.Equals("EQV", StringComparison.OrdinalIgnoreCase)
+        || token.Equals("IMP", StringComparison.OrdinalIgnoreCase)
+        || token.Equals("MOD", StringComparison.OrdinalIgnoreCase)
+        || token.Equals("IS", StringComparison.OrdinalIgnoreCase)
+        || token.Equals("IN", StringComparison.OrdinalIgnoreCase)
+        || token.Equals("LIKE", StringComparison.OrdinalIgnoreCase)
+        || token.Equals("BETWEEN", StringComparison.OrdinalIgnoreCase);
 
     private static SqlClockExprKind ClassifyBareClockCall(ReadOnlySpan<char> expr)
     {

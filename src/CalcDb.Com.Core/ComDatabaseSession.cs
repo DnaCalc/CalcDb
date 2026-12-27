@@ -3874,7 +3874,8 @@ public sealed class ComDatabaseSession : IPublicationTarget
             return false;
         }
         var source = new PageSource(Cache, overlay);
-        if (UsageMaps.Pages(source, Format, table.FreeMap, PageCount, out _) is { Count: > 0 } freePages)
+        ulong extent = overlay is null ? PageCount : PageAllocator.ExtentOf(Cache, PageCount, overlay);
+        if (UsageMaps.Pages(source, Format, table.FreeMap, extent, out _) is { Count: > 0 } freePages)
         {
             pageNumber = freePages[0];
             return pageNumber != 0;

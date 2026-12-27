@@ -538,4 +538,491 @@ public sealed class Wave203GeneratedAutonumberGuidsAndCalcAdmissionTests
         Assert.Equal(ComparisonStatus.Mismatched, litWrongVerdict.Status);
         Assert.StartsWith("10 ", litWrongVerdict.FirstDifference!.Path, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public void Gate4_ImplicitAliases_ShadowBothLiveClockAndGeneratedGuidLookups()
+    {
+        // Gate 4 Major 1a: `SELECT #2024-01-01# X, Date() AS X FROM T` — column 0 has implicit alias X.
+        // Reading Fields("X").Value reads column 0 (deterministic #2024-01-01#), NOT Date(); MUST stay Mismatched!
+        CaptureEvent[] MakeImplicitDateAliasCapture(string attemptDir, double col0Val) =>
+        [
+            new InvokeEvent
+            {
+                Seq = 1, ProgramPath = "1", Target = "eng", Member = "OpenDatabase", Flags = 1,
+                Args = [Bstr(attemptDir + @"\t.accdb")],
+                InvokeHresult = "0x00000000", Bind = "db",
+                Result = new CapturedValue { Vt = 9, Identity = "u1", TypeName = "Database", TypeIid = DaoDatabaseIid },
+            },
+            new InvokeEvent
+            {
+                Seq = 2, ProgramPath = "2", Target = "db", Member = "OpenRecordset", Flags = 1,
+                Args = [Bstr("SELECT #2024-01-01# X, Date() AS X FROM T"), new CapturedValue { Vt = 3, Integer = "4" }],
+                InvokeHresult = "0x00000000", Bind = "rs",
+                Result = new CapturedValue { Vt = 9, Identity = "u2", TypeName = "Recordset2", TypeIid = DaoRecordset2Iid },
+            },
+            new InvokeEvent
+            {
+                Seq = 3, ProgramPath = "3", Target = "rs", Member = "Fields", Flags = 2, Args = [],
+                InvokeHresult = "0x00000000", Bind = "fl",
+                Result = new CapturedValue { Vt = 9, Identity = "u3", TypeName = "Fields", TypeIid = DaoFieldsIid },
+            },
+            new InvokeEvent
+            {
+                Seq = 4, ProgramPath = "4", Target = "fl", Member = "Item", Flags = 3,
+                Args = [Bstr("X")],
+                InvokeHresult = "0x00000000", Bind = "fx",
+                Result = new CapturedValue { Vt = 9, Identity = "u4", TypeName = "Field3", TypeIid = DaoField3Iid },
+            },
+            new InvokeEvent
+            {
+                Seq = 5, ProgramPath = "5", Target = "fx", Member = "Value", Flags = 2, Args = [],
+                InvokeHresult = "0x00000000", Result = DateVal(col0Val),
+            },
+        ];
+
+        Capture dOracle = MakeCapture(@"C:\o", null, MakeImplicitDateAliasCapture(@"C:\o", 45292.0));
+        Capture dCand = MakeCapture(@"C:\c", "calcdb", MakeImplicitDateAliasCapture(@"C:\c", 45293.0));
+        ComparisonRecord dVerdict = CallTraceComparison.Compare("g4-implicit-date-shadow", "o", dOracle, "c", dCand, CalcDbModule);
+        Assert.Equal(ComparisonStatus.Mismatched, dVerdict.Status);
+        Assert.StartsWith("5 ", dVerdict.FirstDifference!.Path, StringComparison.Ordinal);
+
+        // Gate 4 Major 1b: `SELECT OtherGuid G, G FROM G2` — column 0 has implicit alias G.
+        // Reading Fields("G").Value reads column 0 (non-auto OtherGuid), MUST stay Mismatched!
+        Guid og = Guid.Parse("A1111111-1111-4111-8111-111111111111");
+        Guid cg = Guid.Parse("B1111111-1111-4111-8111-111111111111");
+        CaptureEvent[] MakeImplicitGuidAliasCapture(string attemptDir, Guid readVal) =>
+        [
+            new InvokeEvent
+            {
+                Seq = 1, ProgramPath = "1", Target = "eng", Member = "CreateDatabase", Flags = 1,
+                Args = [Bstr(attemptDir + @"\g.accdb"), Bstr(";LANGID=0x0409;CP=1252;COUNTRY=0"), new CapturedValue { Vt = 3, Integer = "128" }],
+                InvokeHresult = "0x00000000", Bind = "db",
+                Result = new CapturedValue { Vt = 9, Identity = "u1", TypeName = "Database", TypeIid = DaoDatabaseIid },
+            },
+            new InvokeEvent
+            {
+                Seq = 2, ProgramPath = "2", Target = "db", Member = "Execute", Flags = 1,
+                Args = [Bstr("CREATE TABLE G2 (OtherGuid UNIQUEIDENTIFIER, G UNIQUEIDENTIFIER DEFAULT GenGUID())")],
+                InvokeHresult = "0x00000000", Result = new CapturedValue { Vt = 0 },
+            },
+            new InvokeEvent
+            {
+                Seq = 3, ProgramPath = "3", Target = "db", Member = "Execute", Flags = 1,
+                Args = [Bstr("INSERT INTO G2 (OtherGuid) VALUES (NULL)")],
+                InvokeHresult = "0x00000000", Result = new CapturedValue { Vt = 0 },
+            },
+            new InvokeEvent
+            {
+                Seq = 4, ProgramPath = "4", Target = "db", Member = "OpenRecordset", Flags = 1,
+                Args = [Bstr("SELECT OtherGuid G, G FROM G2"), new CapturedValue { Vt = 3, Integer = "4" }],
+                InvokeHresult = "0x00000000", Bind = "rs",
+                Result = new CapturedValue { Vt = 9, Identity = "u2", TypeName = "Recordset2", TypeIid = DaoRecordset2Iid },
+            },
+            new InvokeEvent
+            {
+                Seq = 5, ProgramPath = "5", Target = "rs", Member = "Fields", Flags = 2, Args = [],
+                InvokeHresult = "0x00000000", Bind = "fl",
+                Result = new CapturedValue { Vt = 9, Identity = "u3", TypeName = "Fields", TypeIid = DaoFieldsIid },
+            },
+            new InvokeEvent
+            {
+                Seq = 6, ProgramPath = "6", Target = "fl", Member = "Item", Flags = 3,
+                Args = [Bstr("G")],
+                InvokeHresult = "0x00000000", Bind = "fg",
+                Result = new CapturedValue { Vt = 9, Identity = "u4", TypeName = "Field3", TypeIid = DaoField3Iid },
+            },
+            new InvokeEvent
+            {
+                Seq = 7, ProgramPath = "7", Target = "fg", Member = "Value", Flags = 2, Args = [],
+                InvokeHresult = "0x00000000", Result = DaoGuidBstr(readVal),
+            },
+        ];
+
+        Capture gOracle = MakeCapture(@"C:\o", null, MakeImplicitGuidAliasCapture(@"C:\o", og));
+        Capture gCand = MakeCapture(@"C:\c", "calcdb", MakeImplicitGuidAliasCapture(@"C:\c", cg));
+        ComparisonRecord gVerdict = CallTraceComparison.Compare("g4-implicit-guid-shadow", "o", gOracle, "c", gCand, CalcDbModule);
+        Assert.Equal(ComparisonStatus.Mismatched, gVerdict.Status);
+        Assert.StartsWith("7 ", gVerdict.FirstDifference!.Path, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Gate4_SchemaMutations_RetypeMultiAddAndCommittedDelete_FailClosed()
+    {
+        Guid og = Guid.Parse("A1111111-1111-4111-8111-111111111111");
+        Guid cg = Guid.Parse("B1111111-1111-4111-8111-111111111111");
+
+        CaptureEvent[] MakeSqlMutationCapture(string attemptDir, string mutationSql, Guid readVal) =>
+        [
+            new InvokeEvent
+            {
+                Seq = 1, ProgramPath = "1", Target = "eng", Member = "CreateDatabase", Flags = 1,
+                Args = [Bstr(attemptDir + @"\m.accdb"), Bstr(";LANGID=0x0409;CP=1252;COUNTRY=0"), new CapturedValue { Vt = 3, Integer = "128" }],
+                InvokeHresult = "0x00000000", Bind = "db",
+                Result = new CapturedValue { Vt = 9, Identity = "u1", TypeName = "Database", TypeIid = DaoDatabaseIid },
+            },
+            new InvokeEvent
+            {
+                Seq = 2, ProgramPath = "2", Target = "db", Member = "Execute", Flags = 1,
+                Args = [Bstr("CREATE TABLE G2 (ID LONG, G UNIQUEIDENTIFIER DEFAULT GenGUID())")],
+                InvokeHresult = "0x00000000", Result = new CapturedValue { Vt = 0 },
+            },
+            new InvokeEvent
+            {
+                Seq = 3, ProgramPath = "3", Target = "db", Member = "Execute", Flags = 1,
+                Args = [Bstr("INSERT INTO G2 (ID) VALUES (1)")],
+                InvokeHresult = "0x00000000", Result = new CapturedValue { Vt = 0 },
+            },
+            new InvokeEvent
+            {
+                Seq = 4, ProgramPath = "4", Target = "db", Member = "Execute", Flags = 1,
+                Args = [Bstr(mutationSql)],
+                InvokeHresult = "0x00000000", Result = new CapturedValue { Vt = 0 },
+            },
+            new InvokeEvent
+            {
+                Seq = 5, ProgramPath = "5", Target = "db", Member = "OpenRecordset", Flags = 1,
+                Args = [Bstr("SELECT * FROM G2"), new CapturedValue { Vt = 3, Integer = "4" }],
+                InvokeHresult = "0x00000000", Bind = "rs",
+                Result = new CapturedValue { Vt = 9, Identity = "u2", TypeName = "Recordset2", TypeIid = DaoRecordset2Iid },
+            },
+            new InvokeEvent
+            {
+                Seq = 6, ProgramPath = "6", Target = "rs", Member = "Fields", Flags = 2, Args = [],
+                InvokeHresult = "0x00000000", Bind = "fl",
+                Result = new CapturedValue { Vt = 9, Identity = "u3", TypeName = "Fields", TypeIid = DaoFieldsIid },
+            },
+            new InvokeEvent
+            {
+                Seq = 7, ProgramPath = "7", Target = "fl", Member = "Item", Flags = 3,
+                Args = [new CapturedValue { Vt = 3, Integer = "1" }],
+                InvokeHresult = "0x00000000", Bind = "f1",
+                Result = new CapturedValue { Vt = 9, Identity = "u4", TypeName = "Field3", TypeIid = DaoField3Iid },
+            },
+            new InvokeEvent
+            {
+                Seq = 8, ProgramPath = "8", Target = "f1", Member = "Value", Flags = 2, Args = [],
+                InvokeHresult = "0x00000000", Result = DaoGuidBstr(readVal),
+            },
+        ];
+
+        // 1. Retyping G (`ALTER TABLE G2 ALTER COLUMN G TEXT(50)`) disqualifies G.
+        Assert.Equal(
+            ComparisonStatus.Mismatched,
+            CallTraceComparison.Compare(
+                "g4-retype",
+                "o", MakeCapture(@"C:\o", null, MakeSqlMutationCapture(@"C:\o", "ALTER TABLE G2 ALTER COLUMN G TEXT(50)", og)),
+                "c", MakeCapture(@"C:\c", "calcdb", MakeSqlMutationCapture(@"C:\c", "ALTER TABLE G2 ALTER COLUMN G TEXT(50)", cg)),
+                CalcDbModule).Status);
+
+        // 2. Multi-column ADD (`ALTER TABLE G2 ADD COLUMN A LONG, B TEXT(10)`) invalidates cached schema.
+        Assert.Equal(
+            ComparisonStatus.Mismatched,
+            CallTraceComparison.Compare(
+                "g4-multi-add",
+                "o", MakeCapture(@"C:\o", null, MakeSqlMutationCapture(@"C:\o", "ALTER TABLE G2 ADD COLUMN A LONG, B TEXT(10)", og)),
+                "c", MakeCapture(@"C:\c", "calcdb", MakeSqlMutationCapture(@"C:\c", "ALTER TABLE G2 ADD COLUMN A LONG, B TEXT(10)", cg)),
+                CalcDbModule).Status);
+
+        // 3. `INSERT INTO G2 (ID, G) SELECT ID, FixtureG FROM Src` disqualifies G (Gate 4 Minor 7).
+        Assert.Equal(
+            ComparisonStatus.Mismatched,
+            CallTraceComparison.Compare(
+                "g4-insert-select",
+                "o", MakeCapture(@"C:\o", null, MakeSqlMutationCapture(@"C:\o", "INSERT INTO G2 (ID, G) SELECT ID, FixtureG FROM Src", og)),
+                "c", MakeCapture(@"C:\c", "calcdb", MakeSqlMutationCapture(@"C:\c", "INSERT INTO G2 (ID, G) SELECT ID, FixtureG FROM Src", cg)),
+                CalcDbModule).Status);
+
+        // 4. Committed-table DAO `db.TableDefs.Item("G2").Fields.Delete "ID"` invalidates cached ordinals.
+        CaptureEvent[] MakeCommittedDeleteCapture(string attemptDir, Guid readVal) =>
+        [
+            new InvokeEvent
+            {
+                Seq = 1, ProgramPath = "1", Target = "eng", Member = "CreateDatabase", Flags = 1,
+                Args = [Bstr(attemptDir + @"\cd.accdb"), Bstr(";LANGID=0x0409;CP=1252;COUNTRY=0"), new CapturedValue { Vt = 3, Integer = "128" }],
+                InvokeHresult = "0x00000000", Bind = "db",
+                Result = new CapturedValue { Vt = 9, Identity = "u1", TypeName = "Database", TypeIid = DaoDatabaseIid },
+            },
+            new InvokeEvent
+            {
+                Seq = 2, ProgramPath = "2", Target = "db", Member = "Execute", Flags = 1,
+                Args = [Bstr("CREATE TABLE G2 (ID LONG, G UNIQUEIDENTIFIER DEFAULT GenGUID(), PlainG UNIQUEIDENTIFIER)")],
+                InvokeHresult = "0x00000000", Result = new CapturedValue { Vt = 0 },
+            },
+            new InvokeEvent
+            {
+                Seq = 3, ProgramPath = "3", Target = "db", Member = "Execute", Flags = 1,
+                Args = [Bstr("INSERT INTO G2 (ID) VALUES (1)")],
+                InvokeHresult = "0x00000000", Result = new CapturedValue { Vt = 0 },
+            },
+            new InvokeEvent
+            {
+                Seq = 4, ProgramPath = "4", Target = "db", Member = "TableDefs", Flags = 2, Args = [],
+                InvokeHresult = "0x00000000", Bind = "tds",
+                Result = new CapturedValue { Vt = 9, Identity = "u2", TypeName = "TableDefs", TypeIid = DaoTableDefsIid },
+            },
+            new InvokeEvent
+            {
+                Seq = 5, ProgramPath = "5", Target = "tds", Member = "Item", Flags = 3,
+                Args = [Bstr("G2")],
+                InvokeHresult = "0x00000000", Bind = "td",
+                Result = new CapturedValue { Vt = 9, Identity = "u3", TypeName = "TableDef", TypeIid = DaoTableDefIid },
+            },
+            new InvokeEvent
+            {
+                Seq = 6, ProgramPath = "6", Target = "td", Member = "Fields", Flags = 2, Args = [],
+                InvokeHresult = "0x00000000", Bind = "tfl",
+                Result = new CapturedValue { Vt = 9, Identity = "u4", TypeName = "Fields", TypeIid = DaoFieldsIid },
+            },
+            new InvokeEvent
+            {
+                Seq = 7, ProgramPath = "7", Target = "tfl", Member = "Delete", Flags = 1,
+                Args = [Bstr("ID")],
+                InvokeHresult = "0x00000000", Result = new CapturedValue { Vt = 0 },
+            },
+            new InvokeEvent
+            {
+                Seq = 8, ProgramPath = "8", Target = "db", Member = "OpenRecordset", Flags = 1,
+                Args = [Bstr("SELECT * FROM G2"), new CapturedValue { Vt = 3, Integer = "4" }],
+                InvokeHresult = "0x00000000", Bind = "rs",
+                Result = new CapturedValue { Vt = 9, Identity = "u5", TypeName = "Recordset2", TypeIid = DaoRecordset2Iid },
+            },
+            new InvokeEvent
+            {
+                Seq = 9, ProgramPath = "9", Target = "rs", Member = "Fields", Flags = 2, Args = [],
+                InvokeHresult = "0x00000000", Bind = "fl",
+                Result = new CapturedValue { Vt = 9, Identity = "u6", TypeName = "Fields", TypeIid = DaoFieldsIid },
+            },
+            new InvokeEvent
+            {
+                Seq = 10, ProgramPath = "10", Target = "fl", Member = "Item", Flags = 3,
+                Args = [new CapturedValue { Vt = 3, Integer = "1" }],
+                InvokeHresult = "0x00000000", Bind = "f1",
+                Result = new CapturedValue { Vt = 9, Identity = "u7", TypeName = "Field3", TypeIid = DaoField3Iid },
+            },
+            new InvokeEvent
+            {
+                Seq = 11, ProgramPath = "11", Target = "f1", Member = "Value", Flags = 2, Args = [],
+                InvokeHresult = "0x00000000", Result = DaoGuidBstr(readVal),
+            },
+        ];
+
+        Assert.Equal(
+            ComparisonStatus.Mismatched,
+            CallTraceComparison.Compare(
+                "g4-committed-delete",
+                "o", MakeCapture(@"C:\o", null, MakeCommittedDeleteCapture(@"C:\o", og)),
+                "c", MakeCapture(@"C:\c", "calcdb", MakeCommittedDeleteCapture(@"C:\c", cg)),
+                CalcDbModule).Status);
+    }
+
+    [Fact]
+    public void Gate4_AddNewAliasAndAbandon_AndBstrBytesKeyPreservation()
+    {
+        Guid og = Guid.Parse("A1111111-1111-4111-8111-111111111111");
+        Guid cg = Guid.Parse("B1111111-1111-4111-8111-111111111111");
+
+        // 1. Gate 4 Minor 4a: assigning aliased Field("AliasG").Value = Null during AddNew must suppress
+        // marking G in AutoPopulatedColumns.
+        CaptureEvent[] MakeAliasedAddNewCapture(string attemptDir, Guid readVal) =>
+        [
+            new InvokeEvent
+            {
+                Seq = 1, ProgramPath = "1", Target = "eng", Member = "CreateDatabase", Flags = 1,
+                Args = [Bstr(attemptDir + @"\aa.accdb"), Bstr(";LANGID=0x0409;CP=1252;COUNTRY=0"), new CapturedValue { Vt = 3, Integer = "128" }],
+                InvokeHresult = "0x00000000", Bind = "db",
+                Result = new CapturedValue { Vt = 9, Identity = "u1", TypeName = "Database", TypeIid = DaoDatabaseIid },
+            },
+            new InvokeEvent
+            {
+                Seq = 2, ProgramPath = "2", Target = "db", Member = "Execute", Flags = 1,
+                Args = [Bstr("CREATE TABLE G2 (ID LONG, G UNIQUEIDENTIFIER DEFAULT GenGUID())")],
+                InvokeHresult = "0x00000000", Result = new CapturedValue { Vt = 0 },
+            },
+            new InvokeEvent
+            {
+                Seq = 3, ProgramPath = "3", Target = "db", Member = "OpenRecordset", Flags = 1,
+                Args = [Bstr("SELECT ID, G AS AliasG FROM G2"), new CapturedValue { Vt = 3, Integer = "2" }],
+                InvokeHresult = "0x00000000", Bind = "rs",
+                Result = new CapturedValue { Vt = 9, Identity = "u2", TypeName = "Recordset2", TypeIid = DaoRecordset2Iid },
+            },
+            new InvokeEvent
+            {
+                Seq = 4, ProgramPath = "4", Target = "rs", Member = "Fields", Flags = 2, Args = [],
+                InvokeHresult = "0x00000000", Bind = "fl",
+                Result = new CapturedValue { Vt = 9, Identity = "u3", TypeName = "Fields", TypeIid = DaoFieldsIid },
+            },
+            new InvokeEvent
+            {
+                Seq = 5, ProgramPath = "5", Target = "fl", Member = "Item", Flags = 3,
+                Args = [Bstr("AliasG")],
+                InvokeHresult = "0x00000000", Bind = "fg",
+                Result = new CapturedValue { Vt = 9, Identity = "u4", TypeName = "Field3", TypeIid = DaoField3Iid },
+            },
+            new InvokeEvent { Seq = 6, ProgramPath = "6", Target = "rs", Member = "AddNew", Flags = 1, Args = [], InvokeHresult = "0x00000000", Result = new CapturedValue { Vt = 0 } },
+            new InvokeEvent { Seq = 7, ProgramPath = "7", Target = "fg", Member = "Value", Flags = 4, Args = [new CapturedValue { Vt = 1 }], InvokeHresult = "0x00000000", Result = new CapturedValue { Vt = 0 } },
+            new InvokeEvent { Seq = 8, ProgramPath = "8", Target = "rs", Member = "Update", Flags = 1, Args = [], InvokeHresult = "0x00000000", Result = new CapturedValue { Vt = 0 } },
+            new InvokeEvent
+            {
+                Seq = 9, ProgramPath = "9", Target = "db", Member = "OpenRecordset", Flags = 1,
+                Args = [Bstr("SELECT ID, G FROM G2"), new CapturedValue { Vt = 3, Integer = "4" }],
+                InvokeHresult = "0x00000000", Bind = "rs2",
+                Result = new CapturedValue { Vt = 9, Identity = "u5", TypeName = "Recordset2", TypeIid = DaoRecordset2Iid },
+            },
+            new InvokeEvent
+            {
+                Seq = 10, ProgramPath = "10", Target = "rs2", Member = "Fields", Flags = 2, Args = [],
+                InvokeHresult = "0x00000000", Bind = "fl2",
+                Result = new CapturedValue { Vt = 9, Identity = "u6", TypeName = "Fields", TypeIid = DaoFieldsIid },
+            },
+            new InvokeEvent
+            {
+                Seq = 11, ProgramPath = "11", Target = "fl2", Member = "Item", Flags = 3,
+                Args = [Bstr("G")],
+                InvokeHresult = "0x00000000", Bind = "fg2",
+                Result = new CapturedValue { Vt = 9, Identity = "u7", TypeName = "Field3", TypeIid = DaoField3Iid },
+            },
+            new InvokeEvent { Seq = 12, ProgramPath = "12", Target = "fg2", Member = "Value", Flags = 2, Args = [], InvokeHresult = "0x00000000", Result = DaoGuidBstr(readVal) },
+        ];
+
+        Assert.Equal(
+            ComparisonStatus.Mismatched,
+            CallTraceComparison.Compare(
+                "g4-addnew-alias-assigned",
+                "o", MakeCapture(@"C:\o", null, MakeAliasedAddNewCapture(@"C:\o", og)),
+                "c", MakeCapture(@"C:\c", "calcdb", MakeAliasedAddNewCapture(@"C:\c", cg)),
+                CalcDbModule).Status);
+
+        // 2. Gate 4 Minor 4b: abandoned AddNew (MoveFirst before Edit+Update) must NOT mark G auto-populated.
+        CaptureEvent[] MakeAbandonedAddNewCapture(string attemptDir, Guid readVal) =>
+        [
+            new InvokeEvent
+            {
+                Seq = 1, ProgramPath = "1", Target = "eng", Member = "CreateDatabase", Flags = 1,
+                Args = [Bstr(attemptDir + @"\ab.accdb"), Bstr(";LANGID=0x0409;CP=1252;COUNTRY=0"), new CapturedValue { Vt = 3, Integer = "128" }],
+                InvokeHresult = "0x00000000", Bind = "db",
+                Result = new CapturedValue { Vt = 9, Identity = "u1", TypeName = "Database", TypeIid = DaoDatabaseIid },
+            },
+            new InvokeEvent
+            {
+                Seq = 2, ProgramPath = "2", Target = "db", Member = "Execute", Flags = 1,
+                Args = [Bstr("CREATE TABLE G2 (ID LONG, G UNIQUEIDENTIFIER DEFAULT GenGUID())")],
+                InvokeHresult = "0x00000000", Result = new CapturedValue { Vt = 0 },
+            },
+            new InvokeEvent
+            {
+                Seq = 3, ProgramPath = "3", Target = "db", Member = "OpenRecordset", Flags = 1,
+                Args = [Bstr("G2"), new CapturedValue { Vt = 3, Integer = "2" }],
+                InvokeHresult = "0x00000000", Bind = "rs",
+                Result = new CapturedValue { Vt = 9, Identity = "u2", TypeName = "Recordset2", TypeIid = DaoRecordset2Iid },
+            },
+            new InvokeEvent { Seq = 4, ProgramPath = "4", Target = "rs", Member = "AddNew", Flags = 1, Args = [], InvokeHresult = "0x00000000", Result = new CapturedValue { Vt = 0 } },
+            new InvokeEvent { Seq = 5, ProgramPath = "5", Target = "rs", Member = "MoveFirst", Flags = 1, Args = [], InvokeHresult = "0x00000000", Result = new CapturedValue { Vt = 0 } },
+            new InvokeEvent { Seq = 6, ProgramPath = "6", Target = "rs", Member = "Edit", Flags = 1, Args = [], InvokeHresult = "0x00000000", Result = new CapturedValue { Vt = 0 } },
+            new InvokeEvent { Seq = 7, ProgramPath = "7", Target = "rs", Member = "Update", Flags = 1, Args = [], InvokeHresult = "0x00000000", Result = new CapturedValue { Vt = 0 } },
+            new InvokeEvent
+            {
+                Seq = 8, ProgramPath = "8", Target = "db", Member = "OpenRecordset", Flags = 1,
+                Args = [Bstr("SELECT ID, G FROM G2"), new CapturedValue { Vt = 3, Integer = "4" }],
+                InvokeHresult = "0x00000000", Bind = "rs2",
+                Result = new CapturedValue { Vt = 9, Identity = "u5", TypeName = "Recordset2", TypeIid = DaoRecordset2Iid },
+            },
+            new InvokeEvent
+            {
+                Seq = 9, ProgramPath = "9", Target = "rs2", Member = "Fields", Flags = 2, Args = [],
+                InvokeHresult = "0x00000000", Bind = "fl2",
+                Result = new CapturedValue { Vt = 9, Identity = "u6", TypeName = "Fields", TypeIid = DaoFieldsIid },
+            },
+            new InvokeEvent
+            {
+                Seq = 10, ProgramPath = "10", Target = "fl2", Member = "Item", Flags = 3,
+                Args = [Bstr("G")],
+                InvokeHresult = "0x00000000", Bind = "fg2",
+                Result = new CapturedValue { Vt = 9, Identity = "u7", TypeName = "Field3", TypeIid = DaoField3Iid },
+            },
+            new InvokeEvent { Seq = 11, ProgramPath = "11", Target = "fg2", Member = "Value", Flags = 2, Args = [], InvokeHresult = "0x00000000", Result = DaoGuidBstr(readVal) },
+        ];
+
+        Assert.Equal(
+            ComparisonStatus.Mismatched,
+            CallTraceComparison.Compare(
+                "g4-addnew-abandoned",
+                "o", MakeCapture(@"C:\o", null, MakeAbandonedAddNewCapture(@"C:\o", og)),
+                "c", MakeCapture(@"C:\c", "calcdb", MakeAbandonedAddNewCapture(@"C:\c", cg)),
+                CalcDbModule).Status);
+
+        // 3. Gate 4 Minor 6: RewriteGuidJsonNode must NOT inject "bytes" when absent on one side.
+        CapturedValue DaoGuidBstrNoBytes(Guid g)
+        {
+            string text = $"{{guid {{{g.ToString("D").ToUpperInvariant()}}}}}";
+            return new CapturedValue
+            {
+                Vt = 8,
+                ByteLength = Encoding.Unicode.GetByteCount(text),
+                Bytes = null,
+                Text = text,
+            };
+        }
+
+        CaptureEvent[] MakeBytesCheckCapture(string attemptDir, CapturedValue readVal) =>
+        [
+            new InvokeEvent
+            {
+                Seq = 1, ProgramPath = "1", Target = "eng", Member = "CreateDatabase", Flags = 1,
+                Args = [Bstr(attemptDir + @"\bk.accdb"), Bstr(";LANGID=0x0409;CP=1252;COUNTRY=0"), new CapturedValue { Vt = 3, Integer = "128" }],
+                InvokeHresult = "0x00000000", Bind = "db",
+                Result = new CapturedValue { Vt = 9, Identity = "u1", TypeName = "Database", TypeIid = DaoDatabaseIid },
+            },
+            new InvokeEvent
+            {
+                Seq = 2, ProgramPath = "2", Target = "db", Member = "Execute", Flags = 1,
+                Args = [Bstr("CREATE TABLE G2 (ID LONG, G UNIQUEIDENTIFIER DEFAULT GenGUID())")],
+                InvokeHresult = "0x00000000", Result = new CapturedValue { Vt = 0 },
+            },
+            new InvokeEvent
+            {
+                Seq = 3, ProgramPath = "3", Target = "db", Member = "Execute", Flags = 1,
+                Args = [Bstr("INSERT INTO G2 (ID) VALUES (1)")],
+                InvokeHresult = "0x00000000", Result = new CapturedValue { Vt = 0 },
+            },
+            new InvokeEvent
+            {
+                Seq = 4, ProgramPath = "4", Target = "db", Member = "OpenRecordset", Flags = 1,
+                Args = [Bstr("SELECT ID, G FROM G2"), new CapturedValue { Vt = 3, Integer = "4" }],
+                InvokeHresult = "0x00000000", Bind = "rs",
+                Result = new CapturedValue { Vt = 9, Identity = "u2", TypeName = "Recordset2", TypeIid = DaoRecordset2Iid },
+            },
+            new InvokeEvent
+            {
+                Seq = 5, ProgramPath = "5", Target = "rs", Member = "Fields", Flags = 2, Args = [],
+                InvokeHresult = "0x00000000", Bind = "fl",
+                Result = new CapturedValue { Vt = 9, Identity = "u3", TypeName = "Fields", TypeIid = DaoFieldsIid },
+            },
+            new InvokeEvent
+            {
+                Seq = 6, ProgramPath = "6", Target = "fl", Member = "Item", Flags = 3,
+                Args = [Bstr("G")],
+                InvokeHresult = "0x00000000", Bind = "fg",
+                Result = new CapturedValue { Vt = 9, Identity = "u4", TypeName = "Field3", TypeIid = DaoField3Iid },
+            },
+            new InvokeEvent { Seq = 7, ProgramPath = "7", Target = "fg", Member = "Value", Flags = 2, Args = [], InvokeHresult = "0x00000000", Result = readVal },
+        ];
+
+        // Both omit "bytes" -> Matched!
+        Assert.Equal(
+            ComparisonStatus.Matched,
+            CallTraceComparison.Compare(
+                "g4-both-no-bytes",
+                "o", MakeCapture(@"C:\o", null, MakeBytesCheckCapture(@"C:\o", DaoGuidBstrNoBytes(og))),
+                "c", MakeCapture(@"C:\c", "calcdb", MakeBytesCheckCapture(@"C:\c", DaoGuidBstrNoBytes(cg))),
+                CalcDbModule).Status);
+
+        // One omits "bytes" and the other includes "bytes" -> MUST stay Mismatched!
+        Assert.Equal(
+            ComparisonStatus.Mismatched,
+            CallTraceComparison.Compare(
+                "g4-bytes-presence-mismatch",
+                "o", MakeCapture(@"C:\o", null, MakeBytesCheckCapture(@"C:\o", DaoGuidBstrNoBytes(og))),
+                "c", MakeCapture(@"C:\c", "calcdb", MakeBytesCheckCapture(@"C:\c", DaoGuidBstr(cg))),
+                CalcDbModule).Status);
+    }
 }
