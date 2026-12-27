@@ -4292,7 +4292,13 @@ public sealed partial class SchemaWriter
                                     && _catalog.LocalTables(_d).All(e => (e.Flags & unchecked((int)0x80000002)) != 0 || e.Name.StartsWith("MSys", StringComparison.OrdinalIgnoreCase)))
                                 || request.Fields.Any(f => f.Required || f.Type == NewFieldType.Guid)
                                 || (request.Route == SchemaRoute.Sql && isJet4MdbCreate)
-                                || workspace.ReleasesAtClose(_cache)))))
+                                || workspace.ReleasesAtClose(_cache)))
+                        || (exclusiveSession
+                            && !isJet4MdbCreate
+                            && request.Route == SchemaRoute.Sql
+                            && request.AllIndexes.Count > 0
+                            && request.AllIndexes.All(i => i.PrimaryKey)
+                            && _catalog.LocalTables(_d).All(e => (e.Flags & unchecked((int)0x80000002)) != 0 || e.Name.StartsWith("MSys", StringComparison.OrdinalIgnoreCase)))))
                 || (request.Route == SchemaRoute.Dao && !exclusiveSession && (!daoWithDraftIndexes || deferDaoDraftIndexes))
                 || deferCatalogCountsAfterQueryDef);
         if (daoWithDraftIndexes && workspace.IsExclusiveSession(_cache) && isJet4MdbCreate)

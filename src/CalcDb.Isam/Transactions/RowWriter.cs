@@ -3283,7 +3283,15 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
     /// so page 0 offset 3586 still bumps +1 (<c>exp-pk-dup-10</c>); otherwise returns empty edits when no TableDef word
     /// changes.
     /// </summary>
-    public CompiledChange CompileRefusedUniqueInsert(MutationSemantics semantics, IReadOnlyList<NativeValue> values, int refusingPhysicalNumber, uint? autoNumberFloor, PrivateOverlay? seen = null, bool reseedAutoNumber = false)
+    public CompiledChange CompileRefusedUniqueInsert(
+        MutationSemantics semantics,
+        IReadOnlyList<NativeValue> values,
+        int refusingPhysicalNumber,
+        uint? autoNumberFloor,
+        PrivateOverlay? seen = null,
+        bool reseedAutoNumber = false,
+        IReadOnlyList<uint>? sessionReservedPages = null,
+        bool checkSplitRollback = false)
     {
         values = NormalizeMaskBooleans(values);
         List<int> incrementUnique = [];
@@ -3324,6 +3332,83 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
                 incrementUnique.Add(physical.Number);
             }
         }
+        List<PageEdit> splitRollbackEdits = [];
+        List<uint> splitRollbackHoles = [];
+        if (checkSplitRollback)
+        {
+            // evidence/r-q113-ready-gate/unique-3022-split-rollback-holes-and-rover-accdb (r-q113-unique-3022-holes-rover-v3.a1.json
+            // LB row 83 UX_KN -> {62,63}, LC row 44 UX_K -> {65,66}) and
+            // evidence/r-q112-ready-gate/len-series-sharp-s-owned-map-and-order-accdb (r-q112-len-series-sharp-s-v2.a1.json):
+            // when a depth-0 non-AutoNumber ACCDB Recordset AddNew hits 3022 after its refusing unique root leaf
+            // cannot fit the entry, ACE allocates 2 split pages from the session reserved pool, rolls back the split,
+            // and frees those 2 pages directly back to Page 1 while advancing the session reserved cursor past them.
+            IndexCheck? refusingIndex = semantics.DistinctPhysicalIndexes.FirstOrDefault(x => x.Physical.Number == refusingPhysicalNumber);
+            if (refusingIndex is not null)
+            {
+                byte[]? refKey = Key(refusingIndex, values, out string? refKeyFailure);
+                if (refKey is null)
+                {
+                    return NotWritten($"{refusingIndex.Logical.Name}: {refKeyFailure}");
+                }
+                byte[] refEntry = EncodeEntry(refKey, default);
+                if (LeafForInsert(refusingIndex.Physical, refEntry, seen, out string? refDescentFailure) is not { } targetLeaf)
+                {
+                    return NotWritten($"{refusingIndex.Logical.Name}: {refDescentFailure}");
+                }
+                using PinLeaseResult leafPin = Seen(seen).PinLease(targetLeaf);
+                if (!leafPin.Succeeded)
+                {
+                    return NotWritten($"{refusingIndex.Logical.Name}: leaf {targetLeaf} could not be pinned");
+                }
+                if (!IndexEntryInsert.TryAnalyzeLeafInsert(
+                    leafPin.Bytes,
+                    refEntry,
+                    refKey,
+                    _table.FirstPage,
+                    _d,
+                    out bool canApply,
+                    out _,
+                    out _,
+                    out string? refInsertFailure))
+                {
+                    return NotWritten($"{refusingIndex.Logical.Name}: page {targetLeaf}: {refInsertFailure}");
+                }
+                if (!canApply)
+                {
+                    if (targetLeaf != refusingIndex.Physical.RootPage
+                        || IndexPages.Decode(leafPin.Bytes, _d, out _) is not { IsLeaf: true }
+                        || sessionReservedPages is not { Count: >= 2 })
+                    {
+                        return NotWritten($"refused 3022 unique insert on {refusingIndex.Logical.Name} requiring a non-root leaf split or with fewer than 2 active session reserved pages is not recorded (evidence/r-q113-ready-gate/unique-3022-split-rollback-holes-and-rover-accdb)");
+                    }
+                    uint hole0 = sessionReservedPages[0];
+                    uint hole1 = sessionReservedPages[1];
+                    var freeAllocator = new PageAllocator(_cache, _d, ExtentOf(seen));
+                    if (freeAllocator.Free(seen, hole0, out string? freeFail0) is not { } edit0)
+                    {
+                        return NotWritten($"refused 3022 split-rollback freeing page {hole0}: {freeFail0}");
+                    }
+                    if (freeAllocator.Free(seen, hole1, out string? freeFail1) is not { } edit1)
+                    {
+                        return NotWritten($"refused 3022 split-rollback freeing page {hole1}: {freeFail1}");
+                    }
+                    if (edit0.Page == edit1.Page
+                        && edit0.Delta is BitDelta b0
+                        && edit1.Delta is BitDelta b1
+                        && b0.Offset == b1.Offset)
+                    {
+                        splitRollbackEdits.Add(new PageEdit(edit0.Page, new BitDelta(b0.Offset, (byte)(b0.Set | b1.Set), (byte)(b0.Clear | b1.Clear)), PageRole.Map));
+                    }
+                    else
+                    {
+                        splitRollbackEdits.Add(edit0);
+                        splitRollbackEdits.Add(edit1);
+                    }
+                    splitRollbackHoles.Add(hole0);
+                    splitRollbackHoles.Add(hole1);
+                }
+            }
+        }
         using PagePin? tdefPin = Seen(seen).Pin(_table.FirstPage).Pin;
         if (tdefPin is null)
         {
@@ -3334,14 +3419,28 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
         {
             return NotWritten($"TableDef {_table.FirstPage}: {tdefFailure}");
         }
-        if (!(reseedAutoNumber && autoNumberFloor is not null) && tdefCopy.AsSpan().SequenceEqual(tdefPin.Bytes))
+        bool tdefChanged = (reseedAutoNumber && autoNumberFloor is not null) || !tdefCopy.AsSpan().SequenceEqual(tdefPin.Bytes);
+        if (!tdefChanged && splitRollbackEdits.Count == 0)
         {
             return new CompiledChange(new PhysicalChange(_cache, [], []), null);
         }
-        return new CompiledChange(new PhysicalChange(
-            _cache,
-            [new PageEdit(_table.FirstPage, new TableDefCountsDelta(0, autoNumberFloor, [.. incrementUnique], [], _d, reseedAutoNumber), PageRole.Catalog)],
-            [new LockResource(_table.FirstPage, LockPurpose.TableDef)]), null);
+        List<PageEdit> edits = [];
+        List<LockResource> footprint = [];
+        if (tdefChanged)
+        {
+            edits.Add(new PageEdit(_table.FirstPage, new TableDefCountsDelta(0, autoNumberFloor, [.. incrementUnique], [], _d, reseedAutoNumber), PageRole.Catalog));
+            footprint.Add(new LockResource(_table.FirstPage, LockPurpose.TableDef));
+        }
+        for (int i = 0; i < splitRollbackEdits.Count; i++)
+        {
+            PageEdit edit = splitRollbackEdits[i];
+            edits.Add(edit);
+            AddUnique(footprint, new LockResource(edit.Page, LockPurpose.Map));
+        }
+        return new CompiledChange(new PhysicalChange(_cache, edits, footprint)
+        {
+            ConsumedReservedPages = splitRollbackHoles.Count > 0 ? [.. splitRollbackHoles] : [],
+        }, null);
     }
 
     private static byte[] EncodeEntry(byte[] key, RowId root) => IndexEntryInsert.EncodeEntry(key, root);
@@ -6314,7 +6413,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
     /// <summary>One new leaf page: allocated, in the index's owned map; its map edits are appended to <paramref name="edits"/>.</summary>
     private uint? NewLeaf(PhysicalIndex physical, PageAllocator allocator, PrivateOverlay? seen, List<PageEdit> edits, out string? failure)
     {
-        if (!AllocatePageList(allocator, seen, edits, out uint page, out failure))
+        if (!AllocatePageList(allocator, seen, edits, out uint page, out failure, allowInteriorNextExtent: allocator.AllowInteriorReserved))
         {
             failure = $"no page can be allocated: {failure}";
             return null;

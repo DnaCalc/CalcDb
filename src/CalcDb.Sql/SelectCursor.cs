@@ -12924,6 +12924,17 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     }
                     NativeVariant v = s.Value;
                     s.Value = default;
+                    if (a.Kind == AggregateKind.Min
+                        && a.FieldType == 10
+                        && v.Vt == (ushort)VarType.Bstr
+                        && Bstrs.Chars(v.Pointer).IsEmpty)
+                    {
+                        // evidence/r-ado-1b/fields-meta-expressions (79b112b382.a1 seq 49..55 x1s, 66..72 x1c):
+                        // Min(S) over a Text column whose minimum non-Null value is zero-length "" returns VT_NULL
+                        // (consistent with r-sql-13b/agg-min-max-text #5/#25/#35 where "" is replaced by " " in Min).
+                        SelectValues.Clear(ref v);
+                        return ScalarLiterals.Null;
+                    }
                     if (a.Result == VarType.I4 && v.Vt == (ushort)VarType.UI1)
                     {
                         v = new NativeVariant { Vt = (ushort)VarType.I4, Int64 = (byte)v.Int64 };
