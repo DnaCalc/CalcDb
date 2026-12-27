@@ -516,7 +516,7 @@ public sealed class ProductionEffectsStorageTests
         string exportDir = Path.Combine(Path.GetTempPath(), "calcdb-w53-cuts-" + Guid.NewGuid().ToString("N"));
         try
         {
-            CrashCutExportManifest manifest = CrashCutExporter.ExportToDirectory(cuts, exportDir);
+            TestCrashCutExportResult manifest = CrashCutHostExportHelper.ExportToDirectory(cuts, exportDir);
             Assert.True(File.Exists(manifest.ManifestPath));
             Assert.Equal(cuts.DistinctArtifacts.Count, manifest.DistinctImageCount);
             // Source fixture bytes were never mutated by export.

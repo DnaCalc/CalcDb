@@ -281,7 +281,7 @@ public sealed class BrowserQueryWriteSeam : IBrowserQueryWriteSeam
 
         ulong dateBits = request.CreationDateBitsProvider?.Invoke()
             ?? _options.DateBitsProvider?.Invoke()
-            ?? BitConverter.DoubleToUInt64Bits(DateTime.Now.ToOADate());
+            ?? BitConverter.DoubleToUInt64Bits(PortableClock.LocalNow.ToOADate());
 
         ushort nativeCp = NewDatabaseRequest.TryGetNativeCodePage(sortOrder, out ushort cp)
             ? cp
@@ -889,7 +889,7 @@ internal sealed class BrowserSqlDatabaseSession : ISqlSchemaDatabase, IBrowserDa
         ReloadCatalogCore(PageCount);
     }
 
-    public ulong NowDateBits() => _options.DateBitsProvider?.Invoke() ?? SchemaWriter.DateBits(DateTime.Now);
+    public ulong NowDateBits() => _options.DateBitsProvider?.Invoke() ?? SchemaWriter.DateBits(PortableClock.LocalNow);
 
     public bool IsLinkedTable(string name) =>
         _catalog.TablesContainer is int container

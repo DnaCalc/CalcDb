@@ -82,35 +82,60 @@ public static class DamageClassifier
         RepairPolicy? policy = null,
         FormatDescriptor? descriptor = null)
     {
+        FormatDescriptor d = descriptor ?? FormatDescriptor.Jet4Family;
+        return Audit(new MemoryRepairPageSource(sourceImage, d.PageSize), policy, d);
+    }
+
+    internal static DamageAuditReport Audit(
+        IRepairPageSource sourceImage,
+        RepairPolicy? policy = null,
+        FormatDescriptor? descriptor = null)
+    {
         policy ??= RepairPolicy.Default;
         policy.Validate();
         FormatDescriptor d = descriptor ?? FormatDescriptor.Jet4Family;
 
-        ReadOnlySpan<byte> bytes = sourceImage.Span;
-        string sha256 = Convert.ToHexStringLower(SHA256.HashData(bytes));
+        long sourceLength = sourceImage.SourceLength;
+        string sha256 = sourceImage.SourceSha256;
         var entries = new List<SalvageEntry>();
         int rebuiltIndexCount = 0;
         int suppressedObjectCount = 0;
 
         // 1. Header and file-extent bounds (CorruptHeaderOrPageBounds).
-        if (bytes.Length < d.PageSize)
+        if (sourceLength < d.PageSize)
         {
             entries.Add(new SalvageEntry(
                 StartOffset: 0,
-                Length: bytes.Length,
-                PageNumbers: bytes.Length > 0 ? [0u] : [],
+                Length: sourceLength,
+                PageNumbers: sourceLength > 0 ? [0u] : [],
                 NativeObjectId: null,
                 ObjectName: null,
                 DamageClass: DamageClass.CorruptHeaderOrPageBounds,
                 OutcomeKind: SalvageOutcomeKind.EvidencedLoss,
                 RecoveryAction: "RefuseTruncatedHeader",
                 DestinationAssociation: null,
-                DefectEvidence: $"Source length {bytes.Length} is shorter than one {d.PageSize}-byte page."));
-            return UnrecoverableReport(null, bytes.Length, sha256, 0, isEncrypted: false, entries, suppressedObjectCount);
+                DefectEvidence: $"Source length {sourceLength} is shorter than one {d.PageSize}-byte page."));
+            return UnrecoverableReport(null, sourceLength, sha256, 0, isEncrypted: false, entries, suppressedObjectCount);
         }
 
-        uint pageCount = (uint)(bytes.Length / d.PageSize);
-        int trailingBytes = bytes.Length % d.PageSize;
+        ulong pageCountLong = (ulong)(sourceLength / d.PageSize);
+        if (pageCountLong > uint.MaxValue)
+        {
+            entries.Add(new SalvageEntry(
+                StartOffset: 0,
+                Length: sourceLength,
+                PageNumbers: [],
+                NativeObjectId: null,
+                ObjectName: null,
+                DamageClass: DamageClass.CorruptHeaderOrPageBounds,
+                OutcomeKind: SalvageOutcomeKind.EvidencedLoss,
+                RecoveryAction: "RefuseUnaddressablePageCount",
+                DestinationAssociation: null,
+                DefectEvidence: $"Source page count {pageCountLong} exceeds maximum addressable 32-bit page number ({uint.MaxValue})."));
+            return UnrecoverableReport(null, sourceLength, sha256, 0, isEncrypted: false, entries, suppressedObjectCount);
+        }
+        uint pageCount = (uint)pageCountLong;
+        int trailingBytes = (int)(sourceLength % d.PageSize);
         if (trailingBytes != 0)
         {
             long trailingOffset = (long)pageCount * d.PageSize;
@@ -127,7 +152,7 @@ public static class DamageClassifier
                 DefectEvidence: $"Source has {trailingBytes} trailing bytes past page {pageCount - 1}."));
         }
 
-        ReadOnlySpan<byte> srcPage0 = bytes[..d.PageSize];
+        ReadOnlySpan<byte> srcPage0 = sourceImage.GetPage(0).Span;
         ProfileRefusal refusal = ProfileSelector.Select(srcPage0, out FileProfile? profile, d);
         if (refusal != ProfileRefusal.None || profile is null)
         {
@@ -142,7 +167,7 @@ public static class DamageClassifier
                 RecoveryAction: "RefuseUnrecognizedHeader",
                 DestinationAssociation: null,
                 DefectEvidence: $"Header profile selection failed: {refusal}."));
-            return UnrecoverableReport(null, bytes.Length, sha256, pageCount, isEncrypted: false, entries, suppressedObjectCount);
+            return UnrecoverableReport(null, sourceLength, sha256, pageCount, isEncrypted: false, entries, suppressedObjectCount);
         }
 
         if (profile.Format != FileFormat.Jet4 && !profile.IsAce)
@@ -158,7 +183,7 @@ public static class DamageClassifier
                 RecoveryAction: "RefuseUnsupportedFormatProfile",
                 DestinationAssociation: null,
                 DefectEvidence: $"Format profile {profile.Format} is outside the plaintext ACCDB / Jet 4 audit boundary."));
-            return UnrecoverableReport(profile.Format, bytes.Length, sha256, pageCount, isEncrypted: false, entries, suppressedObjectCount);
+            return UnrecoverableReport(profile.Format, sourceLength, sha256, pageCount, isEncrypted: false, entries, suppressedObjectCount);
         }
 
         DatabaseProtectionInfo? protection = DatabaseProtection.Inspect(srcPage0, d);
@@ -175,7 +200,7 @@ public static class DamageClassifier
                 RecoveryAction: "RefuseEncryptedOrProtectedSource",
                 DestinationAssociation: null,
                 DefectEvidence: protection?.FailureDetail ?? $"Source uses protection mode {protection?.Kind}; plaintext/decrypted input is required."));
-            return UnrecoverableReport(profile.Format, bytes.Length, sha256, pageCount, isEncrypted: true, entries, suppressedObjectCount);
+            return UnrecoverableReport(profile.Format, sourceLength, sha256, pageCount, isEncrypted: true, entries, suppressedObjectCount);
         }
 
         DatabaseHeader srcHeader = DatabaseHeader.Decode(srcPage0, d);
@@ -190,7 +215,7 @@ public static class DamageClassifier
         {
             entries.Add(new SalvageEntry(
                 StartOffset: 0,
-                Length: bytes.Length,
+                Length: sourceLength,
                 PageNumbers: [0u],
                 NativeObjectId: (int)catalogRoot,
                 ObjectName: "MSysObjects",
@@ -199,10 +224,10 @@ public static class DamageClassifier
                 RecoveryAction: "RefuseMissingCatalogRoot",
                 DestinationAssociation: null,
                 DefectEvidence: $"File has only {pageCount} pages; catalog root page {catalogRoot} is missing."));
-            return UnrecoverableReport(profile.Format, bytes.Length, sha256, pageCount, isEncrypted: false, entries, suppressedObjectCount);
+            return UnrecoverableReport(profile.Format, sourceLength, sha256, pageCount, isEncrypted: false, entries, suppressedObjectCount);
         }
 
-        ReadOnlySpan<byte> page2Span = PageSpan(bytes, catalogRoot, d);
+        ReadOnlySpan<byte> page2Span = PageSpan(sourceImage, catalogRoot, d);
         if (page2Span[d.DataPage.Kind.Offset] != 0x02)
         {
             entries.Add(new SalvageEntry(
@@ -216,7 +241,7 @@ public static class DamageClassifier
                 RecoveryAction: "RefuseNonPlaintextOrCorruptCatalogRoot",
                 DestinationAssociation: null,
                 DefectEvidence: $"Catalog root page {catalogRoot} has kind 0x{page2Span[d.DataPage.Kind.Offset]:X2}, expected 0x02 (TableDef)."));
-            return UnrecoverableReport(profile.Format, bytes.Length, sha256, pageCount, isEncrypted: false, entries, suppressedObjectCount);
+            return UnrecoverableReport(profile.Format, sourceLength, sha256, pageCount, isEncrypted: false, entries, suppressedObjectCount);
         }
 
         // Physical page ownership map: every page -> all competing owner claims (deduplicated).
@@ -266,7 +291,7 @@ public static class DamageClassifier
                 DestinationAssociation: null,
                 DefectEvidence: $"MSysObjects TableDef decode failed: {objTdefFail}."));
             AuditOrphanPages(sourceImage, pageCount, d, claimedPages: [0u, 1u, catalogRoot, .. globalMapBitmaps], globalFreePages, entries, ref suppressedObjectCount);
-            return UnrecoverableReport(profile.Format, bytes.Length, sha256, pageCount, isEncrypted: false, entries, suppressedObjectCount);
+            return UnrecoverableReport(profile.Format, sourceLength, sha256, pageCount, isEncrypted: false, entries, suppressedObjectCount);
         }
 
         // Record ownership of MSysObjects and audit its rows (handling per-row/LVAL damage conservatively).
@@ -288,7 +313,7 @@ public static class DamageClassifier
         if (!msysObjectsReadable)
         {
             AuditOrphanPages(sourceImage, pageCount, d, [.. pageOwnership.Keys], globalFreePages, entries, ref suppressedObjectCount);
-            return UnrecoverableReport(profile.Format, bytes.Length, sha256, pageCount, isEncrypted: false, entries, suppressedObjectCount);
+            return UnrecoverableReport(profile.Format, sourceLength, sha256, pageCount, isEncrypted: false, entries, suppressedObjectCount);
         }
 
         // 4. Audit remaining core system tables: MSysACEs (3), MSysQueries (4), MSysRelationships (5), MSysComplexColumns (18).
@@ -308,14 +333,14 @@ public static class DamageClassifier
                 RecoveryAction: "RefuseCorruptSystemTableDef",
                 DestinationAssociation: null,
                 DefectEvidence: $"MSysACEs TableDef invalid: {acesTdefFail ?? acesColFail}."));
-            return UnrecoverableReport(profile.Format, bytes.Length, sha256, pageCount, isEncrypted: false, entries, suppressedObjectCount);
+            return UnrecoverableReport(profile.Format, sourceLength, sha256, pageCount, isEncrypted: false, entries, suppressedObjectCount);
         }
         if (!AuditCoreSystemTable(
                 sourceImage, pageCount, acesDef, 3, "MSysACEs", srcHeader.SortOrder, policy, d,
                 ref totalSalvageBudget, AddClaim, entries, out List<(DatabaseCompactor.SourceRawRow Row, RowId Root)> aceRawRows,
                 ref rebuiltIndexCount, out bool acesIndexRebuilt))
         {
-            return UnrecoverableReport(profile.Format, bytes.Length, sha256, pageCount, isEncrypted: false, entries, suppressedObjectCount);
+            return UnrecoverableReport(profile.Format, sourceLength, sha256, pageCount, isEncrypted: false, entries, suppressedObjectCount);
         }
         if (acesIndexRebuilt) systemIndexNeedsRebuild = true;
         PopulateSourceAces(acesDef, aceRawRows, srcSidKeystream, srcAces);
@@ -336,7 +361,7 @@ public static class DamageClassifier
                 RecoveryAction: "SuppressDamagedSystemQueriesTable",
                 DestinationAssociation: null,
                 DefectEvidence: $"MSysQueries TableDef invalid: {qTdefFail ?? qColFail}."));
-            return UnrecoverableReport(profile.Format, bytes.Length, sha256, pageCount, isEncrypted: false, entries, suppressedObjectCount);
+            return UnrecoverableReport(profile.Format, sourceLength, sha256, pageCount, isEncrypted: false, entries, suppressedObjectCount);
         }
         AuditMSysQueriesTable(
             sourceImage, pageCount, queriesDef, srcHeader.SortOrder, policy, d,
@@ -360,14 +385,14 @@ public static class DamageClassifier
                 RecoveryAction: "RefuseCorruptSystemRelationshipsTable",
                 DestinationAssociation: null,
                 DefectEvidence: $"MSysRelationships TableDef invalid: {rTdefFail ?? rColFail}."));
-            return UnrecoverableReport(profile.Format, bytes.Length, sha256, pageCount, isEncrypted: false, entries, suppressedObjectCount);
+            return UnrecoverableReport(profile.Format, sourceLength, sha256, pageCount, isEncrypted: false, entries, suppressedObjectCount);
         }
         if (!AuditCoreSystemTable(
                 sourceImage, pageCount, relsDef, 5, "MSysRelationships", srcHeader.SortOrder, policy, d,
                 ref totalSalvageBudget, AddClaim, entries, out List<(DatabaseCompactor.SourceRawRow Row, RowId Root)> relRawRows,
                 ref rebuiltIndexCount, out bool relIndexRebuilt))
         {
-            return UnrecoverableReport(profile.Format, bytes.Length, sha256, pageCount, isEncrypted: false, entries, suppressedObjectCount);
+            return UnrecoverableReport(profile.Format, sourceLength, sha256, pageCount, isEncrypted: false, entries, suppressedObjectCount);
         }
         if (relIndexRebuilt) systemIndexNeedsRebuild = true;
         foreach ((DatabaseCompactor.SourceRawRow r, _) in relRawRows)
@@ -556,7 +581,7 @@ public static class DamageClassifier
                 DestinationAssociation: null,
                 DefectEvidence: $"Core system table(s) [{coreNames}] have contested physical page ownership; first traversal order is not trusted and contested system rows cannot be safely published (F-175)."));
             AuditOrphanPages(sourceImage, pageCount, d, [.. pageOwnership.Keys], globalFreePages, entries, ref suppressedObjectCount);
-            return UnrecoverableReport(profile.Format, bytes.Length, sha256, pageCount, isEncrypted: false, entries, suppressedObjectCount);
+            return UnrecoverableReport(profile.Format, sourceLength, sha256, pageCount, isEncrypted: false, entries, suppressedObjectCount);
         }
 
         // 7. Decide damaged index rebuilds ONLY when AllRowsVerifiedComplete && !HasDataDamage && !HasOwnershipConflict on table data!
@@ -686,7 +711,7 @@ public static class DamageClassifier
             CodePage = srcCodePage,
             CreationDateBits = creationDateBits,
             SidKeystream = srcSidKeystream,
-            SourceLength = bytes.Length,
+            SourceLength = sourceLength,
             SourceSha256 = sha256,
             PageCount = pageCount,
             IsUnrecoverable = false,
@@ -733,8 +758,8 @@ public static class DamageClassifier
             SuppressedObjectCount = suppressedObjectCount,
         };
 
-    private static ReadOnlySpan<byte> PageSpan(ReadOnlySpan<byte> bytes, uint pageNumber, FormatDescriptor d) =>
-        bytes.Slice((int)((long)pageNumber * d.PageSize), d.PageSize);
+    private static ReadOnlySpan<byte> PageSpan(IRepairPageSource source, uint pageNumber, FormatDescriptor d) =>
+        source.GetPage(pageNumber).Span;
 
     private static bool HasRequiredUniqueColumns(TableDefinition table, out string? failure, params string[] requiredNames)
     {
@@ -779,14 +804,14 @@ public static class DamageClassifier
     }
 
     private static bool AuditGlobalAllocationMap(
-        ReadOnlyMemory<byte> image,
+        IRepairPageSource image,
         uint pageCount,
         FormatDescriptor d,
         HashSet<uint> freePages,
         HashSet<uint> bitmapPages,
         List<SalvageEntry> entries)
     {
-        ReadOnlySpan<byte> page1 = PageSpan(image.Span, d.Map.GlobalMapPage, d);
+        ReadOnlySpan<byte> page1 = PageSpan(image,  d.Map.GlobalMapPage, d);
         if (page1[d.DataPage.Kind.Offset] != 0x01 || DataPages.IsLvalPage(page1, d) || d.DataPage.Owner.Read(page1) != 1)
         {
             entries.Add(new SalvageEntry(
@@ -831,7 +856,7 @@ public static class DamageClassifier
     }
 
     private static bool ResolveUsageMap(
-        ReadOnlyMemory<byte> image,
+        IRepairPageSource image,
         RowLocator locator,
         uint pageCount,
         FormatDescriptor d,
@@ -850,8 +875,7 @@ public static class DamageClassifier
             return false;
         }
 
-        ReadOnlySpan<byte> bytes = image.Span;
-        ReadOnlySpan<byte> mapPage = PageSpan(bytes, locator.Page, d);
+        ReadOnlySpan<byte> mapPage = PageSpan(image,  locator.Page, d);
         if (mapPage[d.DataPage.Kind.Offset] != 0x01 || DataPages.IsLvalPage(mapPage, d))
         {
             failure = $"map page {locator.Page} is not a map/data page (kind 0x{mapPage[d.DataPage.Kind.Offset]:X2})";
@@ -906,7 +930,7 @@ public static class DamageClassifier
                 failure = $"reference bitmap page {bmpPageNum} is referenced more than once (cycle/duplicate)";
                 return false;
             }
-            ReadOnlySpan<byte> bmp = PageSpan(bytes, bmpPageNum, d);
+            ReadOnlySpan<byte> bmp = PageSpan(image,  bmpPageNum, d);
             if (bmp[d.DataPage.Kind.Offset] != 0x05 || bmp[1] != 0x01)
             {
                 failure = $"bitmap page {bmpPageNum} has kind/subtype 0x{bmp[0]:X2} 0x{bmp[1]:X2}, expected 0x05 0x01";
@@ -934,7 +958,7 @@ public static class DamageClassifier
     }
 
     private static TableDefinition? TryDecodeTableDef(
-        ReadOnlyMemory<byte> image,
+        IRepairPageSource image,
         uint tdefPage,
         uint pageCount,
         FormatDescriptor d,
@@ -945,7 +969,7 @@ public static class DamageClassifier
             failure = $"TableDef page {tdefPage} is outside [1, {pageCount})";
             return null;
         }
-        ReadOnlyMemory<byte>? PageAt(uint p) => p < pageCount ? image.Slice((int)((long)p * d.PageSize), d.PageSize) : null;
+        ReadOnlyMemory<byte>? PageAt(uint p) => p < pageCount ? image.GetPage(p) : null;
         TableDefSegmentView? view = TableDefSegmentView.Open(tdefPage, PageAt, d, 64, out failure);
         if (view is null)
         {
@@ -955,7 +979,7 @@ public static class DamageClassifier
     }
 
     private static bool AuditMSysObjectsTable(
-        ReadOnlyMemory<byte> image,
+        IRepairPageSource image,
         uint pageCount,
         TableDefinition table,
         TextSortOrder sortOrder,
@@ -977,7 +1001,6 @@ public static class DamageClassifier
         RegisterTableDefAndMapOwnership(image, pageCount, table, (int)table.FirstPage, "MSysObjects", addClaim, entries, d,
             out List<uint> dataOwnedPages, out HashSet<uint> lvalOwnedPages, out _);
 
-        ReadOnlySpan<byte> bytes = image.Span;
         ColumnDescriptor? FindCol(string name) => table.Columns.SingleOrDefault(c => c.Name == name);
         ColumnDescriptor? colId = FindCol("Id");
         ColumnDescriptor? colParent = FindCol("ParentId");
@@ -1031,7 +1054,7 @@ public static class DamageClassifier
                 allRowsVerified = false;
                 continue;
             }
-            ReadOnlySpan<byte> page = PageSpan(bytes, dp, d);
+            ReadOnlySpan<byte> page = PageSpan(image,  dp, d);
             byte kind = page[d.DataPage.Kind.Offset];
             if (kind == 0x01 && DataPages.IsLvalPage(page, d) && lvalOwnedPages.Contains(dp))
             {
@@ -1423,7 +1446,7 @@ public static class DamageClassifier
         || name.StartsWith("MSysIMEX", StringComparison.OrdinalIgnoreCase);
 
     private static bool AuditCoreSystemTable(
-        ReadOnlyMemory<byte> image,
+        IRepairPageSource image,
         uint pageCount,
         TableDefinition table,
         int objectId,
@@ -1500,7 +1523,7 @@ public static class DamageClassifier
     }
 
     private static void AuditMSysQueriesTable(
-        ReadOnlyMemory<byte> image,
+        IRepairPageSource image,
         uint pageCount,
         TableDefinition table,
         TextSortOrder sortOrder,
@@ -1633,7 +1656,7 @@ public static class DamageClassifier
     }
 
     private static AuditedTable AuditUserTable(
-        ReadOnlyMemory<byte> image,
+        IRepairPageSource image,
         uint pageCount,
         DatabaseCompactor.SourceObjectRow obj,
         TextSortOrder sortOrder,
@@ -1665,7 +1688,7 @@ public static class DamageClassifier
             return result;
         }
 
-        ReadOnlySpan<byte> tdefPageSpan = PageSpan(image.Span, (uint)obj.Id, d);
+        ReadOnlySpan<byte> tdefPageSpan = PageSpan(image,  (uint)obj.Id, d);
         if (tdefPageSpan[d.DataPage.Kind.Offset] != 0x02)
         {
             result.IsSuppressed = true;
@@ -1767,7 +1790,7 @@ public static class DamageClassifier
     }
 
     private static void RegisterTableDefAndMapOwnership(
-        ReadOnlyMemory<byte> image,
+        IRepairPageSource image,
         uint pageCount,
         TableDefinition table,
         int objectId,
@@ -2033,7 +2056,7 @@ public static class DamageClassifier
     }
 
     private static bool ReadTableDataRows(
-        ReadOnlyMemory<byte> image,
+        IRepairPageSource image,
         uint pageCount,
         TableDefinition table,
         int objectId,
@@ -2050,7 +2073,6 @@ public static class DamageClassifier
         Action<Dictionary<int, DatabaseCompactor.SourceFieldData>>? onDamagedRowFields = null)
     {
         anyRowOrPageFailed = false;
-        ReadOnlySpan<byte> bytes = image.Span;
         var lvalPhysCols = new HashSet<int>(table.LongValueMaps.Select(static m => (int)m.PhysicalNumber));
         var indexOwnedGuess = new HashSet<uint>();
         foreach (PhysicalIndex phys in table.PhysicalIndexes)
@@ -2068,7 +2090,7 @@ public static class DamageClassifier
                 anyRowOrPageFailed = true;
                 continue;
             }
-            ReadOnlySpan<byte> page = PageSpan(bytes, dp, d);
+            ReadOnlySpan<byte> page = PageSpan(image,  dp, d);
             byte kind = page[d.DataPage.Kind.Offset];
             if (kind == 0x01 && DataPages.IsLvalPage(page, d) && lvalOwnedPages.Contains(dp))
             {
@@ -2274,7 +2296,7 @@ public static class DamageClassifier
     }
 
     private static bool TryResolveRowBody(
-        ReadOnlyMemory<byte> image,
+        IRepairPageSource image,
         uint pageCount,
         uint tableDefPage,
         RowId root,
@@ -2289,7 +2311,6 @@ public static class DamageClassifier
         overflowPages = [];
         failure = null;
 
-        ReadOnlySpan<byte> bytes = image.Span;
         Span<RowId> seen = stackalloc RowId[RowResolver.MaxOverflowHops + 1];
         RowId at = root;
         bool atRoot = true;
@@ -2308,7 +2329,7 @@ public static class DamageClassifier
                 failure = $"overflow target page {at.Page} outside [1, {pageCount})";
                 return false;
             }
-            ReadOnlySpan<byte> page = PageSpan(bytes, at.Page, d);
+            ReadOnlySpan<byte> page = PageSpan(image,  at.Page, d);
             if (atRoot && page[d.DataPage.Kind.Offset] == d.DataPage.ReleasedDataKind)
             {
                 deleted = true;
@@ -2358,7 +2379,7 @@ public static class DamageClassifier
     }
 
     private static bool AuditLongValue(
-        ReadOnlyMemory<byte> image,
+        IRepairPageSource image,
         uint pageCount,
         ReadOnlySpan<byte> fieldSlice,
         RepairPolicy policy,
@@ -2400,7 +2421,6 @@ public static class DamageClassifier
             return true;
         }
 
-        ReadOnlySpan<byte> bytes = image.Span;
         if (plan.Form == LongValueForm.SingleRow)
         {
             uint p = plan.First.Page;
@@ -2410,7 +2430,7 @@ public static class DamageClassifier
                 return false;
             }
             visitedPages.Add(p);
-            ReadOnlySpan<byte> page = PageSpan(bytes, p, d);
+            ReadOnlySpan<byte> page = PageSpan(image,  p, d);
             if (page[d.DataPage.Kind.Offset] != 0x01 || !DataPages.IsLvalPage(page, d))
             {
                 failure = $"page {p} is not an LVAL page (kind 0x{page[d.DataPage.Kind.Offset]:X2})";
@@ -2461,7 +2481,7 @@ public static class DamageClassifier
             }
             visitedPages.Add(at.Page);
 
-            ReadOnlySpan<byte> page = PageSpan(bytes, at.Page, d);
+            ReadOnlySpan<byte> page = PageSpan(image,  at.Page, d);
             if (page[d.DataPage.Kind.Offset] != 0x01 || !DataPages.IsLvalPage(page, d))
             {
                 failure = $"chained LVAL page {at.Page} is not an LVAL page (kind 0x{page[d.DataPage.Kind.Offset]:X2}) after {accumulated.Count} of {plan.Length} bytes";
@@ -2552,7 +2572,7 @@ public static class DamageClassifier
     }
 
     private static bool AuditPhysicalIndex(
-        ReadOnlyMemory<byte> image,
+        IRepairPageSource image,
         uint pageCount,
         TableDefinition table,
         PhysicalIndex phys,
@@ -2575,13 +2595,12 @@ public static class DamageClassifier
             return false;
         }
 
-        ReadOnlySpan<byte> bytes = image.Span;
         var visited = new HashSet<uint>();
         var leafEntries = new List<(byte[] Key, RowId Row)>();
         var leavesInOrder = new List<(uint Page, IndexPage Decoded, byte[][] FullEntries)>();
 
         if (!TraverseIndexSubtree(
-            bytes, pageCount, table, phys.RootPage, depth: 0, expectedLevel: null,
+            image, pageCount, table, phys.RootPage, depth: 0, expectedLevel: null,
             policy, d, visited, visitedPages, leavesInOrder, leafEntries,
             out _, out _, out failingPage, out failure))
         {
@@ -2683,7 +2702,7 @@ public static class DamageClassifier
     }
 
     private static bool TraverseIndexSubtree(
-        ReadOnlySpan<byte> bytes,
+        IRepairPageSource image,
         uint pageCount,
         TableDefinition table,
         uint pg,
@@ -2722,7 +2741,7 @@ public static class DamageClassifier
             failure = $"index page {pg} is outside [1, {pageCount})";
             return false;
         }
-        IndexPage? decoded = IndexPages.Decode(PageSpan(bytes, pg, d), d, out string? decFail);
+        IndexPage? decoded = IndexPages.Decode(PageSpan(image,  pg, d), d, out string? decFail);
         if (decoded is null)
         {
             failure = $"index page {pg} decode failed: {decFail}";
@@ -2752,7 +2771,7 @@ public static class DamageClassifier
                 failure = $"index page {pg} PreviousPeer {decoded.PreviousPeer} out of bounds";
                 return false;
             }
-            IndexPage? prev = IndexPages.Decode(PageSpan(bytes, decoded.PreviousPeer, d), d, out string? pf);
+            IndexPage? prev = IndexPages.Decode(PageSpan(image,  decoded.PreviousPeer, d), d, out string? pf);
             if (prev is null || prev.Owner != table.FirstPage || prev.Level != decoded.Level || prev.NextPeer != pg)
             {
                 failure = $"index page {pg} PreviousPeer {decoded.PreviousPeer} invalid or non-reciprocal ({pf})";
@@ -2766,7 +2785,7 @@ public static class DamageClassifier
                 failure = $"index page {pg} NextPeer {decoded.NextPeer} out of bounds";
                 return false;
             }
-            IndexPage? next = IndexPages.Decode(PageSpan(bytes, decoded.NextPeer, d), d, out string? nf);
+            IndexPage? next = IndexPages.Decode(PageSpan(image,  decoded.NextPeer, d), d, out string? nf);
             if (next is null || next.Owner != table.FirstPage || next.Level != decoded.Level || next.PreviousPeer != pg)
             {
                 failure = $"index page {pg} NextPeer {decoded.NextPeer} invalid or non-reciprocal ({nf})";
@@ -2804,7 +2823,7 @@ public static class DamageClassifier
                     failure = $"index leaf {pg} entry {i} references out-of-range data page {dataPg}";
                     return false;
                 }
-                ReadOnlySpan<byte> dataPageSpan = PageSpan(bytes, dataPg, d);
+                ReadOnlySpan<byte> dataPageSpan = PageSpan(image,  dataPg, d);
                 if (dataPageSpan[d.DataPage.Kind.Offset] != 0x01 || DataPages.IsLvalPage(dataPageSpan, d)
                     || (uint)d.DataPage.Owner.Read(dataPageSpan) != table.FirstPage)
                 {
@@ -2850,7 +2869,7 @@ public static class DamageClassifier
                 return false;
             }
             if (!TraverseIndexSubtree(
-                bytes, pageCount, table, child, depth + 1, childLevel,
+                image, pageCount, table, child, depth + 1, childLevel,
                 policy, d, visited, visitedPages, leavesInOrder, leafEntries,
                 out byte[]? cMin, out byte[]? cMax, out uint childFailPage, out failure))
             {
@@ -2883,7 +2902,7 @@ public static class DamageClassifier
         }
 
         if (!TraverseIndexSubtree(
-            bytes, pageCount, table, decoded.TailChild, depth + 1, childLevel,
+            image, pageCount, table, decoded.TailChild, depth + 1, childLevel,
             policy, d, visited, visitedPages, leavesInOrder, leafEntries,
             out byte[]? tailMin, out byte[]? tailMax, out uint tailFailPage, out failure))
         {
@@ -3096,7 +3115,7 @@ public static class DamageClassifier
     }
 
     private static void AuditOrphanPages(
-        ReadOnlyMemory<byte> image,
+        IRepairPageSource image,
         uint pageCount,
         FormatDescriptor d,
         HashSet<uint> claimedPages,
@@ -3104,7 +3123,6 @@ public static class DamageClassifier
         List<SalvageEntry> entries,
         ref int suppressedObjectCount)
     {
-        ReadOnlySpan<byte> bytes = image.Span;
         var orphanTdefPages = new List<uint>();
         var orphanClaimedSubPages = new HashSet<uint>();
 
@@ -3114,7 +3132,7 @@ public static class DamageClassifier
         bool IsOrphanOwnedDataOrIndexPage(uint sub, uint ownerTdef)
         {
             if (!CanClaimUnclaimed(sub)) return false;
-            ReadOnlySpan<byte> subPage = PageSpan(image.Span, sub, d);
+            ReadOnlySpan<byte> subPage = PageSpan(image,  sub, d);
             byte subKind = subPage[d.DataPage.Kind.Offset];
             if (subKind == 0x01 && !DataPages.IsLvalPage(subPage, d))
             {
@@ -3130,7 +3148,7 @@ public static class DamageClassifier
         bool IsOrphanOwnedIndexPage(uint sub, uint ownerTdef)
         {
             if (!CanClaimUnclaimed(sub)) return false;
-            ReadOnlySpan<byte> subPage = PageSpan(image.Span, sub, d);
+            ReadOnlySpan<byte> subPage = PageSpan(image,  sub, d);
             byte subKind = subPage[d.DataPage.Kind.Offset];
             return subKind is 0x03 or 0x04 && (uint)d.IndexPage.Owner.Read(subPage) == ownerTdef;
         }
@@ -3138,7 +3156,7 @@ public static class DamageClassifier
         bool IsOrphanMapContainerPage(uint sub)
         {
             if (!CanClaimUnclaimed(sub)) return false;
-            ReadOnlySpan<byte> subPage = PageSpan(image.Span, sub, d);
+            ReadOnlySpan<byte> subPage = PageSpan(image,  sub, d);
             return subPage[d.DataPage.Kind.Offset] == 0x01
                 && !DataPages.IsLvalPage(subPage, d)
                 && (uint)d.DataPage.Owner.Read(subPage) == 0;
@@ -3147,14 +3165,14 @@ public static class DamageClassifier
         bool IsOrphanLvalPage(uint sub)
         {
             if (!CanClaimUnclaimed(sub)) return false;
-            ReadOnlySpan<byte> subPage = PageSpan(image.Span, sub, d);
+            ReadOnlySpan<byte> subPage = PageSpan(image,  sub, d);
             return subPage[d.DataPage.Kind.Offset] == 0x01 && DataPages.IsLvalPage(subPage, d);
         }
 
         bool IsOrphanBitmapPage(uint sub)
         {
             if (!CanClaimUnclaimed(sub)) return false;
-            ReadOnlySpan<byte> subPage = PageSpan(image.Span, sub, d);
+            ReadOnlySpan<byte> subPage = PageSpan(image,  sub, d);
             return subPage.Length >= d.Map.BitmapPageBodyOffset && subPage[0] == 0x05 && subPage[1] == 0x01;
         }
 
@@ -3162,7 +3180,7 @@ public static class DamageClassifier
         for (uint p = 2; p < pageCount; p++)
         {
             if (claimedPages.Contains(p) || globalFreePages.Contains(p)) continue;
-            ReadOnlySpan<byte> page = PageSpan(bytes, p, d);
+            ReadOnlySpan<byte> page = PageSpan(image,  p, d);
             if (page[d.DataPage.Kind.Offset] != 0x02) continue;
 
             TableDefinition? orphanDef = TryDecodeTableDef(image, p, pageCount, d, out _);
@@ -3174,7 +3192,7 @@ public static class DamageClassifier
                 foreach (StreamSegment seg in orphanDef.Segments)
                 {
                     if (seg.Page == p
-                        || (CanClaimUnclaimed(seg.Page) && PageSpan(bytes, seg.Page, d)[d.DataPage.Kind.Offset] == 0x02))
+                        || (CanClaimUnclaimed(seg.Page) && PageSpan(image,  seg.Page, d)[d.DataPage.Kind.Offset] == 0x02))
                     {
                         pagesForOrphan.Add(seg.Page);
                         orphanClaimedSubPages.Add(seg.Page);
@@ -3278,7 +3296,7 @@ public static class DamageClassifier
             {
                 continue;
             }
-            ReadOnlySpan<byte> page = PageSpan(bytes, p, d);
+            ReadOnlySpan<byte> page = PageSpan(image,  p, d);
             byte kind = page[d.DataPage.Kind.Offset];
             if (kind == 0x01 && !DataPages.IsLvalPage(page, d))
             {

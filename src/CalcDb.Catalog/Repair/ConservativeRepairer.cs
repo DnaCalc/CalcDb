@@ -18,7 +18,6 @@ public sealed record ConservativeRepairResult(byte[]? DestinationImage, SalvageM
 /// </summary>
 public static class ConservativeRepairer
 {
-    private const int ReadChunkBytes = 64 * 1024;
     private const ulong FallbackCreationDateBits = 0x40E6000000000000UL;
 
     // Win32 / POSIX error codes mapped to T-PLAT-50 AccessFailureKind.
@@ -44,7 +43,22 @@ public static class ConservativeRepairer
         policy ??= RepairPolicy.Default;
         policy.Validate();
         FormatDescriptor d = descriptor ?? FormatDescriptor.Jet4Family;
+        if (sourceImage.Length > policy.MaxSourceBytes)
+        {
+            return TransportFailure(
+                sourceImage.Length,
+                AccessFailureKind.CapacityExceeded,
+                $"Source extent {sourceImage.Length} bytes exceeds repairer maximum source limit of {policy.MaxSourceBytes} bytes.");
+        }
+        var pageSource = new MemoryRepairPageSource(sourceImage, d.PageSize);
+        return SalvageCore(pageSource, policy, d);
+    }
 
+    private static ConservativeRepairResult SalvageCore(
+        IRepairPageSource sourceImage,
+        RepairPolicy policy,
+        FormatDescriptor d)
+    {
         DamageAuditReport audit = DamageClassifier.Audit(sourceImage, policy, d);
         if (audit.IsUnrecoverable)
         {
@@ -66,7 +80,8 @@ public static class ConservativeRepairer
             ? audit.CreationDateBits
             : FallbackCreationDateBits;
 
-        // Clean valid source -> separate destination built via DatabaseCompactor.Compact without touching source bytes.
+        // Clean valid source -> separate destination built via DatabaseCompactor.CompactFromSource without touching
+        // source bytes or allocating a whole-file contiguous copy (W-L4/bounded-repair, M-03).
         if (!audit.HasAnyDamage)
         {
             var cleanReq = new CompactRequest(
@@ -75,7 +90,13 @@ public static class ConservativeRepairer
                 TargetCodePage: audit.CodePage == 0 ? NewDatabaseRequest.WesternCodePage : audit.CodePage,
                 CreationDateBits: deterministicCreationBits,
                 ResolveRelativeLinks: false);
-            CompactResult cleanCompact = DatabaseCompactor.Compact(sourceImage.ToArray(), cleanReq, d);
+            CompactResult cleanCompact = DatabaseCompactor.CompactFromSource(
+                sourceImage.AsPositionedFile,
+                sourceImage,
+                checked((ulong)sourceImage.SourceLength),
+                cleanReq,
+                d,
+                maxCachePages: policy.MaxCachedPages);
             if (cleanCompact.Succeeded && cleanCompact.Image is not null)
             {
                 SalvageManifest cleanManifest = SalvageManifest.Create(
@@ -402,8 +423,8 @@ public static class ConservativeRepairer
         // Modern ACCDB formats whose destination header synthesis is not recorded (Ace2016, Ace2019, or non-agile Ace2010)
         // return an explicit capability refusal preserving the real audit entries rather than claiming corrupt headers (BUG-CRB-085).
         bool srcIsAgileFlaggedAce2010 = audit.Format == FileFormat.Ace2010
-            && sourceImage.Length > d.Header.Version.Offset + 1
-            && sourceImage.Span[d.Header.Version.Offset + 1] == 0x01;
+            && sourceImage.SourceLength >= d.PageSize
+            && sourceImage.GetPage(0).Span[d.Header.Version.Offset + 1] == 0x01;
         bool canSynthesizeTarget = audit.Format is FileFormat.Jet4 or FileFormat.Ace2007 || srcIsAgileFlaggedAce2010;
         if (!canSynthesizeTarget)
         {
@@ -509,10 +530,13 @@ public static class ConservativeRepairer
     }
 
     /// <summary>
-    /// Read a source file through <see cref="IPositionedFile"/> verifying initial and final <see cref="FileIdentity"/>,
-    /// incarnation, and extent before and after reading (T-PLAT-50). Any access, sharing, permission, replacement,
-    /// or short-read transport failure returns <see cref="RepairStatus.AccessOrTransportFailure"/> with
-    /// <c>DestinationImage == null</c> and zero corruption diagnoses.
+    /// Read and conservatively salvage a source file through <see cref="IPositionedFile"/> using bounded streaming
+    /// hashing and a bounded LRU page cache (W-L4/bounded-repair, M-03, T-PLAT-50), verifying initial and final
+    /// <see cref="FileIdentity"/>, incarnation, and extent before, during, and after reading. Never allocates a
+    /// whole-file contiguous <c>byte[]</c> buffer. Any extent exceeding <see cref="RepairPolicy.MaxSourceBytes"/>
+    /// returns <see cref="RepairStatus.AccessOrTransportFailure"/> with <see cref="AccessFailureKind.CapacityExceeded"/>;
+    /// any access, sharing, permission, replacement, or short-read transport failure returns
+    /// <see cref="RepairStatus.AccessOrTransportFailure"/> with <c>DestinationImage == null</c> and zero corruption diagnoses.
     /// </summary>
     public static ConservativeRepairResult SalvageFile(
         IPositionedFile sourceFile,
@@ -522,6 +546,7 @@ public static class ConservativeRepairer
         ArgumentNullException.ThrowIfNull(sourceFile);
         policy ??= RepairPolicy.Default;
         policy.Validate();
+        FormatDescriptor d = descriptor ?? FormatDescriptor.Jet4Family;
 
         long knownLength = 0;
         try
@@ -529,72 +554,34 @@ public static class ConservativeRepairer
             FileIdentity initialIdentity = sourceFile.Identity;
             ulong initialIncarnation = sourceFile.Incarnation;
             ulong initialExtent = sourceFile.GetExtent();
-            if (initialExtent > int.MaxValue)
+            ulong maxAddressable = Math.Min((ulong)policy.MaxSourceBytes, (ulong)uint.MaxValue * (ulong)d.PageSize);
+            if (initialExtent > maxAddressable)
             {
-                return TransportFailure(0, AccessFailureKind.IoFailure, $"Source extent {initialExtent} bytes exceeds maximum single-buffer read size.");
+                long reportedLength = initialExtent <= (ulong)long.MaxValue ? (long)initialExtent : long.MaxValue;
+                return TransportFailure(
+                    reportedLength,
+                    AccessFailureKind.CapacityExceeded,
+                    $"Source extent {initialExtent} bytes exceeds repairer maximum addressable source limit of {maxAddressable} bytes.");
             }
             knownLength = (long)initialExtent;
 
-            byte[] buffer = new byte[knownLength];
-            ulong offset = 0;
-            while (offset < initialExtent)
-            {
-                int toRead = (int)Math.Min(ReadChunkBytes, initialExtent - offset);
-                TransferReceipt receipt = sourceFile.ReadAt(offset, buffer.AsMemory((int)offset, toRead));
+            BoundedPositionedRepairPageSource boundedSource = BoundedPositionedRepairPageSource.OpenAndVerifyHash(
+                sourceFile,
+                d.PageSize,
+                policy.MaxCachedPages,
+                initialIdentity,
+                initialIncarnation,
+                initialExtent,
+                MapNativeError,
+                MapIoException);
 
-                if (receipt.FileIncarnation != initialIncarnation)
-                {
-                    return TransportFailure(knownLength, AccessFailureKind.ExternalReplacement,
-                        $"File incarnation changed mid-read from {initialIncarnation} to {receipt.FileIncarnation}.");
-                }
-
-                switch (receipt.Status)
-                {
-                    case TransferStatus.Complete:
-                        if (receipt.ProvenPrefixBytes < (ulong)toRead)
-                        {
-                            return TransportFailure(knownLength, AccessFailureKind.InterruptedRead,
-                                $"Interrupted short read at offset 0x{offset:X}: proven {receipt.ProvenPrefixBytes} of {toRead} bytes.");
-                        }
-                        break;
-
-                    case TransferStatus.Cancelled:
-                        return TransportFailure(knownLength, AccessFailureKind.InterruptedRead,
-                            $"Read cancelled at offset 0x{offset:X}.");
-
-                    case TransferStatus.EndOfFile:
-                        {
-                            ulong currentExtent = sourceFile.GetExtent();
-                            FileIdentity currentIdentity = sourceFile.Identity;
-                            if (currentExtent != initialExtent || !Equals(currentIdentity, initialIdentity))
-                            {
-                                return TransportFailure(knownLength, AccessFailureKind.ExternalReplacement,
-                                    $"Source replaced or truncated mid-read (extent {initialExtent} -> {currentExtent}).");
-                            }
-                            return TransportFailure(knownLength, AccessFailureKind.InterruptedRead,
-                                $"Unexpected EndOfFile at offset 0x{offset:X} before declared extent {initialExtent} (proven {receipt.ProvenPrefixBytes} bytes).");
-                        }
-
-                    case TransferStatus.Failed:
-                    default:
-                        AccessFailureKind mapped = MapNativeError(receipt.NativeError);
-                        return TransportFailure(knownLength, mapped,
-                            $"Positioned read failed at offset 0x{offset:X} (status={receipt.Status}, nativeError={receipt.NativeError?.ToString() ?? "none"}).");
-                }
-
-                offset += (ulong)toRead;
-            }
-
-            FileIdentity afterIdentity = sourceFile.Identity;
-            ulong afterIncarnation = sourceFile.Incarnation;
-            ulong afterExtent = sourceFile.GetExtent();
-            if (!Equals(afterIdentity, initialIdentity) || afterIncarnation != initialIncarnation || afterExtent != initialExtent)
-            {
-                return TransportFailure(knownLength, AccessFailureKind.ExternalReplacement,
-                    $"Source identity or extent changed during read (extent {initialExtent} -> {afterExtent}, incarnation {initialIncarnation} -> {afterIncarnation}).");
-            }
-
-            return Salvage(buffer, policy, descriptor);
+            ConservativeRepairResult result = SalvageCore(boundedSource, policy, d);
+            boundedSource.VerifyFinalConsistency();
+            return result;
+        }
+        catch (RepairTransportException ex)
+        {
+            return TransportFailure(knownLength, ex.Kind, ex.Message);
         }
         catch (UnauthorizedAccessException ex)
         {

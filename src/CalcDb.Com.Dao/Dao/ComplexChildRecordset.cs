@@ -1376,7 +1376,10 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         string fileType;
         try
         {
-            encoded = AttachmentBlobCodec.EncodeFromFile(filePath, out fileName, out fileType);
+            fileName = Path.GetFileName(filePath);
+            fileType = Path.GetExtension(filePath).TrimStart('.');
+            using var stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            encoded = AttachmentBlobCodec.EncodeFromStream(stream, fileName, fileType);
         }
         catch (IOException ex) when (ex.HResult == unchecked((int)0x80070020))
         {

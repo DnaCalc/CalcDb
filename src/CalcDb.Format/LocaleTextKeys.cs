@@ -1,6 +1,51 @@
 namespace CalcDb.Format;
 
 /// <summary>
+/// Truthful coverage tier of a <see cref="TextSortOrder"/> in <see cref="LocaleTextKeys"/> (W-04/international-key-domain,
+/// H-08, II-05 §§4–5, R-SORT-3). Distinguishes full General descriptors, sentinel sort orders, sampled non-ASCII
+/// locales, and ASCII-only recorded locales without overclaiming unprobed code points.
+/// </summary>
+public enum LocaleTextKeyCoverage
+{
+    /// <summary>Unrecorded sort order; fails closed as <c>NotModelled.SortOrder</c>.</summary>
+    Unsupported = 0,
+
+    /// <summary>General / General-Legacy sort order backed by the full <see cref="SortDescriptors"/> weight table.</summary>
+    GeneralFullTable,
+
+    /// <summary>
+    /// Recorded catalog-only unsupported-OS LANGID sentinel (<c>0x9999/0</c>): <c>MSysObjects</c> ASCII keys use
+    /// General-Legacy weights while user-table collation/indexing is unsupported by the OS (ACE 3228).
+    /// </summary>
+    CatalogOnlyUnsupportedSentinel,
+
+    /// <summary>
+    /// Recorded invalid-LANGID corpus-validation sentinel (<c>0xFFFF/0</c>, <c>r-q62</c>/<c>r-q101</c>): ASCII-only
+    /// over General-Legacy base weights; all non-ASCII code units fail closed.
+    /// </summary>
+    InvalidSentinelAsciiOnly,
+
+    /// <summary>
+    /// Recorded non-General locale whose recorded sampled non-ASCII repertoire is verified (either via explicit
+    /// weight/digraph/secondary override rules or verified General-Legacy base weights on sampled non-ASCII code units),
+    /// while unrecorded non-ASCII code units still fail closed as <c>NotModelled.SortOrder</c>.
+    /// </summary>
+    RecordedSampledNonAscii,
+
+    /// <summary>
+    /// Recorded non-General locale that currently uses General-Legacy ASCII weights only with no non-ASCII repertoire
+    /// recorded yet (Latvian <c>0x0426</c>); all non-ASCII code units fail closed as <c>NotModelled.SortOrder</c>.
+    /// </summary>
+    AsciiOnlyRecorded,
+
+    /// <summary>
+    /// Recorded non-General locale verified to use the full <see cref="SortDescriptors.GeneralLegacy"/> weight table
+    /// without locale overrides (UK English <c>0x0809</c>, Russian <c>0x0419</c>, Greek <c>0x0408</c>).
+    /// </summary>
+    GeneralLegacyFullTableRecorded,
+}
+
+/// <summary>
 /// Text index-key weight encoding for recorded non-General sort orders over the <see cref="SortDescriptors.GeneralLegacy"/>
 /// base table (II-05 §4–5; R-SORT-3): Spanish 0x040A, German 0x0407, French 0x040C, Czech 0x0405, Swedish 0x041D,
 /// Japanese 0x0411, plus the single-token locales recorded in <c>r-q60</c> and <c>r-q62</c>. Unrecorded locales or
@@ -62,6 +107,60 @@ public static class LocaleTextKeys
                 IcelandicId or ItalianId or PolishId or SlovenianId or HebrewId or ArabicId or
                 ThaiId or ChineseSimplifiedId or KoreanId or InvalidId)
             || (order.Identifier == GermanId && order.Reserved == GermanPhonebookReserved));
+
+    /// <summary>
+    /// Whether <paramref name="order"/> is admitted for user-table text indexing/collation (excludes both the
+    /// catalog-only unsupported-OS sentinel <c>0x9999/0</c> and the invalid-LANGID corpus sentinel <c>0xFFFF/0</c>).
+    /// </summary>
+    public static bool IsUserTableSupported(TextSortOrder order) =>
+        SortDescriptors.For(order, out _) is not null
+        || (IsSupported(order) && order.Identifier != InvalidId);
+
+    /// <summary>
+    /// Returns the truthful coverage tier for <paramref name="order"/> matching the exact admission and override rules
+    /// implemented by <see cref="LocaleTextKeys"/> and <see cref="SortDescriptors"/> (W-04/international-key-domain, H-08).
+    /// </summary>
+    public static LocaleTextKeyCoverage GetCoverage(TextSortOrder order)
+    {
+        if (SortDescriptors.For(order, out _) is not null)
+        {
+            return LocaleTextKeyCoverage.GeneralFullTable;
+        }
+        if (IsCatalogOnlyUnsupportedSentinel(order))
+        {
+            return LocaleTextKeyCoverage.CatalogOnlyUnsupportedSentinel;
+        }
+        if (!IsSupported(order))
+        {
+            return LocaleTextKeyCoverage.Unsupported;
+        }
+        if (order.Identifier == InvalidId)
+        {
+            return LocaleTextKeyCoverage.InvalidSentinelAsciiOnly;
+        }
+        if (order.Identifier == LatvianId)
+        {
+            return LocaleTextKeyCoverage.AsciiOnlyRecorded;
+        }
+        if (order.Identifier is UkEnglishId or RussianId or GreekId)
+        {
+            return LocaleTextKeyCoverage.GeneralLegacyFullTableRecorded;
+        }
+        return LocaleTextKeyCoverage.RecordedSampledNonAscii;
+    }
+
+    /// <summary>
+    /// Whether <paramref name="order"/> defines explicit locale-specific weight/digraph/modifier overrides in
+    /// <see cref="LocaleTextKeys"/> or French backward-secondary reversal in <see cref="TextKeys"/> (as distinct from
+    /// locales whose recorded repertoire encodes identically to <see cref="SortDescriptors.GeneralLegacy"/>).
+    /// </summary>
+    public static bool HasExplicitWeightOverrides(TextSortOrder order) =>
+        order.Version == 0
+        && ((order.Identifier == GermanId && order.Reserved == GermanPhonebookReserved)
+            || (order.Reserved == 0 && order.Identifier is
+                FrenchId or SwedishId or CzechId or JapaneseId or SpanishId or SpanishModernId or
+                TurkishId or LithuanianId or HungarianId or DanishId or NorwegianId or EstonianId or
+                FinnishId or IcelandicId or PolishId or SlovenianId or ChineseSimplifiedId or KoreanId));
 
     /// <summary>Upper bound on payload bytes (excluding field marker) for <paramref name="units"/> key units.</summary>
     public static int MaxPayloadBytes(int units = TextKeys.MaxIndexedUnits) =>

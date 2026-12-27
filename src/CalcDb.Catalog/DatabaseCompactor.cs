@@ -3,6 +3,7 @@ using System.Text;
 using CalcDb.Format;
 using CalcDb.Isam;
 using CalcDb.Storage;
+using CalcDb.Foundation;
 
 namespace CalcDb.Catalog;
 
@@ -111,6 +112,27 @@ public static class DatabaseCompactor
     public static CompactResult Compact(byte[] sourceBytes, CompactRequest request, FormatDescriptor? descriptor = null)
     {
         FormatDescriptor d = descriptor ?? FormatDescriptor.Jet4Family;
+        if (sourceBytes.Length < d.PageSize || (sourceBytes.Length % d.PageSize) != 0)
+        {
+            return CompactResult.Fail(CompactFailureKind.UnrecognizedFormat, "source file is shorter than one page or not page-aligned");
+        }
+        using var memFile = new MemoryDatabaseFile(sourceBytes, d.PageSize);
+        return CompactFromSource(memFile, memFile, (ulong)sourceBytes.Length, request, d);
+    }
+
+    /// <summary>
+    /// Compact a database through a page-oriented <see cref="IPositionedFile"/> + <see cref="IPageSource"/> without
+    /// requiring a whole-file contiguous <c>byte[]</c> allocation (W-L4/bounded-repair, M-03).
+    /// </summary>
+    internal static CompactResult CompactFromSource(
+        IPositionedFile sourceFile,
+        IPageSource pageSource,
+        ulong sourceLength,
+        CompactRequest request,
+        FormatDescriptor? descriptor = null,
+        int? maxCachePages = null)
+    {
+        FormatDescriptor d = descriptor ?? FormatDescriptor.Jet4Family;
         if (request.TargetFormat is not (FileFormat.Ace2007 or FileFormat.Jet4 or FileFormat.Ace2010))
         {
             return CompactResult.Fail(
@@ -120,11 +142,17 @@ public static class DatabaseCompactor
         }
 
         // 1. Validate source page 0 and detect unrecognized vs encrypted/password-protected files.
-        if (sourceBytes.Length < d.PageSize || (sourceBytes.Length % d.PageSize) != 0)
+        if (sourceLength < (ulong)d.PageSize || (sourceLength % (ulong)d.PageSize) != 0)
         {
             return CompactResult.Fail(CompactFailureKind.UnrecognizedFormat, "source file is shorter than one page or not page-aligned");
         }
-        ReadOnlySpan<byte> srcPage0 = sourceBytes.AsSpan(0, d.PageSize);
+        byte[] srcPage0Buf = new byte[d.PageSize];
+        PageLoad page0Load = pageSource.Load(new ImageId(new PageObject(sourceFile.Incarnation, 0, 0), 0), srcPage0Buf, CancellationToken.None);
+        if (!page0Load.Succeeded)
+        {
+            return CompactResult.Fail(CompactFailureKind.Malformed, page0Load.Failure ?? "failed to read source header page 0");
+        }
+        ReadOnlySpan<byte> srcPage0 = srcPage0Buf;
         if (ProfileSelector.Select(srcPage0, out FileProfile? srcProfile, d) != ProfileRefusal.None || srcProfile is null)
         {
             return CompactResult.Fail(CompactFailureKind.UnrecognizedFormat, "unrecognized database header");
@@ -179,11 +207,14 @@ public static class DatabaseCompactor
                 "NotModelled.SortOrder");
         }
 
-        // 2. Open source in-memory cache and read catalog.
-        ulong srcPageCount = (ulong)(sourceBytes.Length / d.PageSize);
-        using var memFile = new MemoryDatabaseFile(sourceBytes, d.PageSize);
-        var encryptedSrcFile = new EncryptedDatabaseFile(memFile, memFile, d.PageSize, srcCipher);
-        var cache = new PageCache(encryptedSrcFile, 1, d.PageSize, Math.Max(64, Math.Min((int)srcPageCount + 8, 4096)));
+        // 2. Open source page cache over the caller-supplied page source and read catalog.
+        ulong srcPageCount = sourceLength / (ulong)d.PageSize;
+        int defaultCap = Math.Max(64, (int)Math.Min(srcPageCount + 8, 4096UL));
+        int cacheCapacity = maxCachePages is int cap && cap > 0
+            ? Math.Max(16, Math.Min(cap, defaultCap))
+            : defaultCap;
+        var encryptedSrcFile = new EncryptedDatabaseFile(sourceFile, pageSource, d.PageSize, srcCipher);
+        var cache = new PageCache(encryptedSrcFile, sourceFile.Incarnation, d.PageSize, cacheCapacity);
 
         CatalogSnapshot? catalog = CatalogBootstrap.Open(cache, d, srcPageCount, out CatalogFailure? catalogFail, readProperties: true);
         if (catalog is null)
@@ -347,7 +378,7 @@ public static class DatabaseCompactor
         // 6. Initialize target page list and build destination image.
         ulong creationDateBits = request.CreationDateBits != 0
             ? request.CreationDateBits
-            : unchecked((ulong)BitConverter.DoubleToInt64Bits(DateTime.Now.ToOADate()));
+            : unchecked((ulong)BitConverter.DoubleToInt64Bits(PortableClock.LocalNow.ToOADate()));
 
         byte[]? dstJet4EncKey = !dstIsAccdb && (dstPassword is { Length: > 0 } || dstJet4Encrypt)
             ? (dstJet4Encrypt ? (request.Jet4EncodingKey ?? DatabaseProtection.CreateRandomEncodingKey()) : [])

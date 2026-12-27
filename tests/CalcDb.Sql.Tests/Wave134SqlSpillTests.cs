@@ -88,7 +88,7 @@ public sealed unsafe class Wave134SqlSpillTests
         string? createdPath = null;
         try
         {
-            using var store = new StreamSqlTempStore(tempDir);
+            using var store = HostSpillTestHelpers.CreateDirectoryTempStore(tempDir);
             TempFileOwner owner = store.RegisterFile("sort-run");
             Assert.True(store.TryCreateFile(owner, out SqlFailure? createFail));
             Assert.Null(createFail);

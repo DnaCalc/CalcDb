@@ -666,7 +666,7 @@ public sealed class NetworkFeatureCombinationsTests
         try
         {
             File.WriteAllText(attPath, "Encrypted shared attachment payload for W-12/W-L3/W-L1!");
-            encodedAttachment = AttachmentBlobCodec.EncodeFromFile(attPath, out string fileName, out string fileType);
+            encodedAttachment = HostEffectTestHelpers.EncodeAttachmentFromFile(attPath, out string fileName, out string fileType);
             Assert.Equal("txt", fileType);
             Assert.EndsWith(".txt", fileName, StringComparison.OrdinalIgnoreCase);
         }

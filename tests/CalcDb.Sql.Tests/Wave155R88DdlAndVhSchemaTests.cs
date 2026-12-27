@@ -624,7 +624,7 @@ public sealed class Wave155R88DdlAndVhSchemaTests
 
     private static void AppendAttachmentChildRow(WritableSqlFixture db, string hostTable, string complexColName, int parentComplexKey, string filePath)
     {
-        byte[] encoded = AttachmentBlobCodec.EncodeFromFile(filePath, out string fileName, out string fileType);
+        byte[] encoded = HostSpillTestHelpers.EncodeAttachmentFromFile(filePath, out string fileName, out string fileType);
         CatalogSnapshot cat = OpenCatalog(db);
         CatalogEntry hostEntry = cat.LocalTables(D).Single(e => string.Equals(e.Name, hostTable, StringComparison.OrdinalIgnoreCase));
         ComplexColumnInfo cxInfo = ComplexColumnsCatalog.ReadForTable(db.Cache, D, cat, db.PageCount, hostEntry.Id, out _)!

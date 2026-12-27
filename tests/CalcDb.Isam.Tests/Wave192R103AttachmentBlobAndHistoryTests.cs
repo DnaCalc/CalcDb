@@ -69,7 +69,7 @@ public sealed class Wave192R103AttachmentBlobAndHistoryTests
 
             string zipPath = Path.Combine(tempDir, "raw.zip");
             File.WriteAllBytes(zipPath, rawZipPayload);
-            byte[] reencodedZip = AttachmentBlobCodec.EncodeFromFile(zipPath, out string encZipName, out string encZipType);
+            byte[] reencodedZip = HostEffectTestHelpers.EncodeAttachmentFromFile(zipPath, out string encZipName, out string encZipType);
             Assert.Equal("raw.zip", encZipName);
             Assert.Equal("zip", encZipType);
             Assert.Equal(aceZipBlob, reencodedZip);
@@ -84,7 +84,7 @@ public sealed class Wave192R103AttachmentBlobAndHistoryTests
                 byte[] rawBytes = AttachmentBlobCodec.ExtractRawPayload(aceBlob);
                 string filePath = Path.Combine(tempDir, fname);
                 File.WriteAllBytes(filePath, rawBytes);
-                byte[] reencoded = AttachmentBlobCodec.EncodeFromFile(filePath, out string encName, out _);
+                byte[] reencoded = HostEffectTestHelpers.EncodeAttachmentFromFile(filePath, out string encName, out _);
                 Assert.Equal(fname, encName);
                 Assert.Equal(1u, BinaryPrimitives.ReadUInt32LittleEndian(reencoded.AsSpan(0, 4)));
                 Assert.Equal((byte)0x78, reencoded[8]);

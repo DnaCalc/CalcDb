@@ -17,7 +17,7 @@ namespace CalcDb.Com.Tests;
 /// Wave 206 Track 2 regression tests covering:
 /// <list type="bullet">
 /// <item><c>BUG-ATTACHMENT-ROUNDTRIP</c> &amp; <c>BUG-ATTACHMENT-EXPORT</c> (<c>W-L3</c> / <c>R-COMPLEX-1</c>):
-/// symmetric 64 MiB admission in <see cref="AttachmentBlobCodec.EncodeFromFile"/> &amp; DAO <c>LoadFromFile</c>,
+/// symmetric 64 MiB admission in <see cref="AttachmentBlobCodec.EncodeFromStream"/> &amp; DAO <c>LoadFromFile</c>,
 /// plus clean separation of <see cref="FileMode.CreateNew"/> destination collisions (DAO 3839) from post-create
 /// write/flush/close I/O failures (<c>NotModelled.AttachmentFileIo</c> + partial-file cleanup).</item>
 /// <item><c>BUG-ODBC-ATTR-EFFECTS</c> (<c>W-L6</c> / <c>R-ODBC-1</c>): explicit <c>SQL_ERROR</c> / <c>HYC00</c>

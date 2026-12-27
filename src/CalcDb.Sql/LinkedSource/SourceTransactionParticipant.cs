@@ -2,6 +2,7 @@ using System.Collections.ObjectModel;
 
 using CalcDb.Isam.Edit;
 using CalcDb.Isam.Transactions;
+using CalcDb.Foundation;
 
 namespace CalcDb.Sql.LinkedSource;
 
@@ -763,7 +764,7 @@ public sealed class CancellableSourceOperation
                 chunksAccepted,
                 externalMutationIdentity,
                 ReplayBlocked: true,
-                DateTimeOffset.UtcNow);
+                PortableClock.UtcNow);
         }
     }
 
@@ -787,7 +788,7 @@ public sealed class CancellableSourceOperation
                     0,
                     null,
                     ReplayBlocked: true,
-                    DateTimeOffset.UtcNow);
+                    PortableClock.UtcNow);
             }
             Operation.MarkCanceled(reason);
             // Critically: _sessionRetained stays true until DrainAndRelease completes outside latches!
