@@ -434,9 +434,9 @@ entries (NativeTextKeyTests: 15,097 of 15,133 match, the rest the kana residual 
   proprietary extension for `.accdb` files raising the ceiling to **64 GiB** ($16,777,216 \times 4,096$ bytes,
   preserving the 4-byte `RowLocator`, 4 KiB page size, and COM ABI), keeping `<= 2 GiB` opted-in files (`LargeCapable`)
   100% ACE-compatible and reversible back to `Standard` via streaming `CompactDatabase`.
-- **Standalone Book Addendum (review-hardened by Gemini Carbon High):**
+- **Standalone Book Addendum (double-audited by Gemini Carbon High [`20bd50c1`] & Gemini Neon XHigh [`186ae564`]):**
   See [docs/book-addenda/A-04-large-file-mode-v1.2.md](../book-addenda/A-04-large-file-mode-v1.2.md) for the complete
-  specification (`RQ-LARGE-01..06`, `D-LARGE-1..6`, 11 ACE 16 oracle probes `R-LARGE-1`, full component-by-component
-  CalcDb impact, 14 scaling/operational risks `P1..P14`, sparse-file test families `T-LARGE-01..16`, and phased roadmap
-  `W-13`).
+  specification (`RQ-LARGE-01..06`, `D-LARGE-1..6`, 12 ACE 16 oracle probes `R-LARGE-1`, full component-by-component
+  CalcDb impact, 18 scaling/operational risks `P1..P18`, 7 core optimizations `O1..O7`, sparse-file test families
+  `T-LARGE-01..18`, and phased roadmap `W-13`).
 
