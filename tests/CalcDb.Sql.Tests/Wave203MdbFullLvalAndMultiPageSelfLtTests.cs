@@ -332,12 +332,42 @@ public sealed class Wave203MdbFullLvalAndMultiPageSelfLtTests
             ActionOutcome delRes = ActionExecutor.Execute("DELETE FROM TEmpty WHERE ID = 1", dbFullEmpty, options: 128);
             Assert.False(delRes.Succeeded);
             Assert.Equal(SqlFailureKind.NotModelled, delRes.Failure?.Kind);
-            Assert.Contains("empties", delRes.Failure!.Message, StringComparison.Ordinal);
+            Assert.Contains("not in the long-value free map", delRes.Failure!.Message, StringComparison.Ordinal);
 
             ActionOutcome updRes = ActionExecutor.Execute("UPDATE TEmpty SET M = String(40000, 'L') WHERE ID = 1", dbFullEmpty, options: 128);
             Assert.False(updRes.Succeeded);
             Assert.Equal(SqlFailureKind.NotModelled, updRes.Failure?.Kind);
             Assert.Contains("empties", updRes.Failure!.Message, StringComparison.Ordinal);
+        }
+
+        // 2b. Gate 4 Findings 1 & 2 on r-q112-mdb-lv-replace before-open (page 23 full !inFreeMap):
+        //     - DELETE, non-chain UPDATE (NULL, inline, single-to-single), and non-top slot UPDATE (ID = 2, slot 1) stay refused.
+        {
+            Dictionary<string, byte[]> snaps = ReadKeptSnapshots("r-q112-ready-gate", "mdb-lv-replace-full-page-committed-mdb");
+            byte[] beforeOpen = snaps["h0"];
+            foreach (string unrecordedSql in new[]
+            {
+                "DELETE FROM T WHERE ID = 1",
+                "UPDATE T SET M = NULL WHERE ID = 1",
+                "UPDATE T SET M = 'short inline' WHERE ID = 1",
+                "UPDATE T SET M = String(500, 's') WHERE ID = 1",
+            })
+            {
+                using var db = new WritableSqlFixture(beforeOpen);
+                ActionOutcome r = ActionExecutor.Execute(unrecordedSql, db, options: 128);
+                Assert.False(r.Succeeded, $"Expected refusal for: {unrecordedSql}");
+                Assert.Equal(SqlFailureKind.NotModelled, r.Failure?.Kind);
+                Assert.Contains("not in the long-value free map", r.Failure!.Message, StringComparison.Ordinal);
+            }
+
+            // Non-top slot (ID = 2 -> slot 1 on full page 23, target.End != 4096) stays refused by name.
+            using (var dbNonTop = new WritableSqlFixture(beforeOpen))
+            {
+                ActionOutcome r = ActionExecutor.Execute("UPDATE T SET M = String(40000, 'L') WHERE ID = 2", dbNonTop, options: 128);
+                Assert.False(r.Succeeded);
+                Assert.Equal(SqlFailureKind.NotModelled, r.Failure?.Kind);
+                Assert.Contains("not the top row", r.Failure!.Message, StringComparison.Ordinal);
+            }
         }
 
         // 3. Jet 4 MDB !inFreeMap Memo removal leaving remainingFree < 264 (both <= 228 and 229..263) stays refused by name.
@@ -539,7 +569,7 @@ public sealed class Wave203MdbFullLvalAndMultiPageSelfLtTests
         }
         AssertRowOrderRefused(db, "SELECT A.ID, B.ID FROM TNum AS A INNER JOIN TNum AS B ON A.N < B.N WHERE A.ID + 1 = B.ID", ResultKind.Snapshot);
 
-        // 5. Composite PK and non-Long PK stay refused.
+        // 5. Composite PK and non-Long PK (SHORT PK) stay refused.
         Assert.True(ActionExecutor.Execute("CREATE TABLE TComp (ID LONG, G LONG, K TEXT(50), CONSTRAINT PK_TC PRIMARY KEY (ID, G))", db, options: 128).Succeeded);
         for (int i = 1; i <= 5; i++)
         {
@@ -547,12 +577,44 @@ public sealed class Wave203MdbFullLvalAndMultiPageSelfLtTests
         }
         AssertRowOrderRefused(db, "SELECT A.ID, B.ID FROM TComp AS A INNER JOIN TComp AS B ON A.K < B.K WHERE A.ID + 1 = B.ID", ResultKind.Snapshot);
 
-        // 6. > 24 rows (even within 1 page) and > 3 pages stay refused.
+        Assert.True(ActionExecutor.Execute("CREATE TABLE TShortPk (ID SHORT CONSTRAINT PK_TSP PRIMARY KEY, K TEXT(50))", db, options: 128).Succeeded);
+        for (int i = 1; i <= 5; i++)
+        {
+            Assert.True(ActionExecutor.Execute($"INSERT INTO TShortPk VALUES ({i}, '{(char)('a' + i - 1)}')", db, options: 128).Succeeded);
+        }
+        AssertRowOrderRefused(db, "SELECT A.ID, B.ID FROM TShortPk AS A INNER JOIN TShortPk AS B ON A.K < B.K WHERE A.ID + 1 = B.ID", ResultKind.Snapshot);
+
+        // 6. > 24 rows (within 1 page) AND > 3 pages (within <= 24 rows) both stay refused independently.
         Assert.True(ActionExecutor.Execute("CREATE TABLE T25 (ID LONG CONSTRAINT PK_T25 PRIMARY KEY, K TEXT(20))", db, options: 128).Succeeded);
         for (int i = 1; i <= 25; i++)
         {
             Assert.True(ActionExecutor.Execute($"INSERT INTO T25 VALUES ({i}, 'k{i:00}')", db, options: 128).Succeeded);
         }
+        Assert.Single(UsageMaps.Pages(new PageSource(db.Cache), D, db.Table("T25")!.OwnedMap, db.Image.PageCount, out _)!);
         AssertRowOrderRefused(db, "SELECT A.ID, B.ID FROM T25 AS A INNER JOIN T25 AS B ON A.K < B.K WHERE A.ID + 1 = B.ID", ResultKind.Snapshot);
+
+        Assert.True(ActionExecutor.Execute("CREATE TABLE T4P (ID LONG CONSTRAINT PK_T4P PRIMARY KEY, K TEXT(255))", db, options: 128).Succeeded);
+        string pad4p = new('a', 250);
+        for (int i = 1; i <= 24; i++)
+        {
+            Assert.True(ActionExecutor.Execute($"INSERT INTO T4P VALUES ({i}, '{pad4p}{i:00}')", db, options: 128).Succeeded);
+        }
+        Assert.True(UsageMaps.Pages(new PageSource(db.Cache), D, db.Table("T4P")!.OwnedMap, db.Image.PageCount, out _)!.Count > 3);
+        AssertRowOrderRefused(db, "SELECT A.ID, B.ID FROM T4P AS A INNER JOIN T4P AS B ON A.K < B.K WHERE A.ID + 1 = B.ID", ResultKind.Snapshot);
+
+        // 7. INSERT INTO ... SELECT (forInsertSelect: true) stays refused.
+        Assert.True(ActionExecutor.Execute("CREATE TABLE TInsSrc (ID LONG CONSTRAINT PK_TIS PRIMARY KEY, K TEXT(50))", db, options: 128).Succeeded);
+        Assert.True(ActionExecutor.Execute("CREATE TABLE TInsDst (A LONG, B LONG)", db, options: 128).Succeeded);
+        for (int i = 1; i <= 5; i++)
+        {
+            Assert.True(ActionExecutor.Execute($"INSERT INTO TInsSrc VALUES ({i}, '{(char)('a' + i - 1)}')", db, options: 128).Succeeded);
+        }
+        ActionOutcome insRes = ActionExecutor.Execute(
+            "INSERT INTO TInsDst (A, B) SELECT A.ID, B.ID FROM TInsSrc AS A INNER JOIN TInsSrc AS B ON A.K < B.K WHERE A.ID + 1 = B.ID",
+            db,
+            options: 128);
+        Assert.False(insRes.Succeeded);
+        Assert.Equal(SqlFailureKind.NotModelled, insRes.Failure?.Kind);
+        Assert.Equal("NotModelled.RowOrder", insRes.Failure?.NotModelled);
     }
 }

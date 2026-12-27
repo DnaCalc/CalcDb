@@ -6267,6 +6267,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             && !derived
                             && !isDerivedTable
                             && !isSubquery
+                            && !forInsertSelect
                             && plan.Where is not null
                             && plan.IsSelfJoinPkPlusOneWhere
                             && !plan.Grouped
@@ -6288,7 +6289,14 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             && IsSelfTextLessThanOn(join);
                         if (isRecordedSelfTextLtCandidate)
                         {
-                            _isRecordedSelfTextLtJoin = true;
+                            if (!SingleLongPrimaryKeyMatchesWithinEachPage(0, left, join.On!.Fields[0].Column.PhysicalNumber, out bool pkWithinPagesOk, out failure))
+                            {
+                                return null;
+                            }
+                            if (pkWithinPagesOk)
+                            {
+                                _isRecordedSelfTextLtJoin = true;
+                            }
                         }
                         // r-sql-1/b-join-bound-types (#16/#20: S AS a INNER JOIN S AS b ON Left(a.m, 255) = b.t):
                         // Snapshot self INNER JOIN on non-bare-expr(slot 0) = bare-unindexed-col(slot 1) (<= 16 rows/side, 1 page)
@@ -6683,6 +6691,100 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     return false;
                 }
             }
+            return true;
+        }
+
+        private bool SingleLongPrimaryKeyMatchesWithinEachPage(
+            int slot,
+            List<RowId?[]> physicalRows,
+            int joinColPhysicalNumber,
+            out bool matches,
+            out SqlFailure? failure)
+        {
+            matches = false;
+            failure = null;
+            TableDefinition table = plan.Sources[slot].Table;
+            IndexDescriptorRules idxRules = FormatDescriptor.Jet4Family.IndexDescriptor;
+            LogicalIndex? pkLogical = null;
+            foreach (LogicalIndex li in table.LogicalIndexes)
+            {
+                if (li.IndexType == idxRules.PrimaryKeyType)
+                {
+                    pkLogical = li;
+                    break;
+                }
+            }
+            if (pkLogical is null
+                || table.PhysicalOf(pkLogical) is not { Columns: [{ Ascending: true } pkCol] } pkPhys
+                || pkPhys.IgnoreNulls(idxRules)
+                || table.Columns.FirstOrDefault(c => c.PhysicalNumber == pkCol.PhysicalNumber) is not { TypeCode: Format.NativeTypes.Long, CalculatedResultType: null })
+            {
+                return true;
+            }
+            if (physicalRows.Count <= 1)
+            {
+                matches = true;
+                return true;
+            }
+            if (!WalkIndexRows(slot, pkPhys, physicalRows.Count, out List<RowId>? indexRows, out failure))
+            {
+                return failure is null;
+            }
+            if (indexRows is null || indexRows.Count != physicalRows.Count)
+            {
+                return true;
+            }
+            var pkRank = new Dictionary<RowId, int>(indexRows.Count);
+            for (int i = 0; i < indexRows.Count; i++)
+            {
+                pkRank[indexRows[i]] = i;
+            }
+            uint? currentPage = null;
+            int prevPageRank = -1;
+            int prevGlobalRank = -1;
+            bool globalAscending = true;
+            foreach (RowId?[] row in physicalRows)
+            {
+                if (row[slot] is not { } id || !pkRank.TryGetValue(id, out int rank))
+                {
+                    return true;
+                }
+                if (currentPage != id.Page)
+                {
+                    currentPage = id.Page;
+                    prevPageRank = rank;
+                }
+                else if (rank <= prevPageRank)
+                {
+                    return true;
+                }
+                else
+                {
+                    prevPageRank = rank;
+                }
+                if (rank <= prevGlobalRank)
+                {
+                    globalAscending = false;
+                }
+                prevGlobalRank = rank;
+            }
+            if (!globalAscending)
+            {
+                bool hasLeadingJoinColIndex = false;
+                foreach (PhysicalIndex pi in table.PhysicalIndexes)
+                {
+                    if (pi.Columns.Count > 0 && pi.Columns[0].PhysicalNumber == joinColPhysicalNumber)
+                    {
+                        hasLeadingJoinColIndex = true;
+                        break;
+                    }
+                }
+                if (!hasLeadingJoinColIndex)
+                {
+                    return true;
+                }
+            }
+            matches = true;
             return true;
         }
 

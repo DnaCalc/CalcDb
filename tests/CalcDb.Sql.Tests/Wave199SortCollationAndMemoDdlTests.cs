@@ -157,17 +157,16 @@ public sealed class Wave199SortCollationAndMemoDdlTests
         }
         AssertRowOrderRefused(db, "SELECT A.ID, B.ID FROM LDesc AS A INNER JOIN LDesc AS B ON A.K > B.K WHERE A.ID + 1 = B.ID", ResultKind.Snapshot);
         AssertRowOrderRefused(db, "SELECT A.ID, B.ID FROM LDesc AS A INNER JOIN LDesc AS B ON B.K < A.K WHERE A.ID + 1 = B.ID", ResultKind.Snapshot);
-        // 9. Table whose PK order diverges from physical RowId order emits ascending physical OwnedMap scan order
-        //    (evidence/r-q112-ready-gate/len-series-sharp-s-owned-map-and-order-accdb full-after-close proves ACE scans A
-        //    in physical OwnedMap order even when OwnedMap order diverges from PK order).
+        // 9. Table whose intra-page PK order diverges from physical RowId order stays refused
+        //    (evidence/r-q112-ready-gate/len-series-sharp-s-owned-map-and-order-accdb records inter-page non-monotonic
+        //    OwnedMap {65, 66, 71} with strictly ascending PK within each page, not intra-page reverse PK).
         Assert.True(ActionExecutor.Execute("CREATE TABLE RevPk (ID LONG CONSTRAINT PK_RP PRIMARY KEY, K TEXT(255))", db).Succeeded);
         Assert.True(ActionExecutor.Execute("INSERT INTO RevPk VALUES (5, 'e')", db).Succeeded);
         Assert.True(ActionExecutor.Execute("INSERT INTO RevPk VALUES (4, 'd')", db).Succeeded);
         Assert.True(ActionExecutor.Execute("INSERT INTO RevPk VALUES (3, 'c')", db).Succeeded);
         Assert.True(ActionExecutor.Execute("INSERT INTO RevPk VALUES (2, 'b')", db).Succeeded);
         Assert.True(ActionExecutor.Execute("INSERT INTO RevPk VALUES (1, 'a')", db).Succeeded);
-        (int, int)[] revPairs = ReadIntPairs(db, "SELECT A.ID, B.ID FROM RevPk AS A INNER JOIN RevPk AS B ON A.K < B.K WHERE A.ID + 1 = B.ID", ResultKind.Snapshot);
-        Assert.Equal([(4, 5), (3, 4), (2, 3), (1, 2)], revPairs);
+        AssertRowOrderRefused(db, "SELECT A.ID, B.ID FROM RevPk AS A INNER JOIN RevPk AS B ON A.K < B.K WHERE A.ID + 1 = B.ID", ResultKind.Snapshot);
     }
 
     [Theory]
