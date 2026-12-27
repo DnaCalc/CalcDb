@@ -1,6 +1,6 @@
 # The Book of CalcDb — scope and planning reference
 
-Book **v1.1** · 2026-11-16 · [Release record](00-book-release.md).
+Book **v1.2** · 2026-12-27 · [Release record](00-book-release.md) *(historical Stage 0 planning reference preserved intact from v1.0/v1.1; see [00-scope.md](00-scope.md) and [book-record.md](book-record.md) for current v1.2 state)*.
 
 **Audit provenance:** the supplied A-04 reviews v1.0. [A-03](A-03-reconciliation-audit.md) identifies the version and scope of its author audit; historical v1.0 results are not v1.1 completion claims. Each released version has its own manifest and source identity.
 
