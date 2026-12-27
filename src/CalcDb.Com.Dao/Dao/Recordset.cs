@@ -4344,17 +4344,24 @@ internal sealed unsafe class FieldObject : DaoObject
     /// </summary>
     public static CallResult ReadValue(RecordsetObject recordset, ColumnDescriptor column, bool fromCollect = false, bool fromGetRows = false)
     {
-        switch (recordset.AfterRollback)
+        if (recordset.AfterRollback != RecordsetAfterRollback.Valid)
         {
+            if (fromCollect)
+            {
+                return FieldsObject.AfterRollbackNamed("Recordset.Collect");
+            }
             // TXN-CLOSE: from DAO.Field with an IErrorInfo (r-cursor-1/edit-rollback-no-change 3420, edit-rollback-opened-before 3021).
-            case RecordsetAfterRollback.Invalid:
-                return FieldFailure(3420, DaoErrors.ObjectInvalid);
-            case RecordsetAfterRollback.LostCurrentRecord:
-            case RecordsetAfterRollback.LostCurrentPureNavigation:
-                return FieldFailure(3021, DaoErrors.NoCurrentRecord);
-            case RecordsetAfterRollback.NotRecorded:
-            case RecordsetAfterRollback.EditedBeforeMoveFirst:
-                return FieldsObject.AfterRollbackNamed("Field.Value");
+            switch (recordset.AfterRollback)
+            {
+                case RecordsetAfterRollback.Invalid:
+                    return FieldFailure(3420, DaoErrors.ObjectInvalid);
+                case RecordsetAfterRollback.LostCurrentRecord:
+                case RecordsetAfterRollback.LostCurrentPureNavigation:
+                    return FieldFailure(3021, DaoErrors.NoCurrentRecord);
+                case RecordsetAfterRollback.NotRecorded:
+                case RecordsetAfterRollback.EditedBeforeMoveFirst:
+                    return FieldsObject.AfterRollbackNamed("Field.Value");
+            }
         }
         if (column.TypeCode == NativeTypes.Complex)
         {
@@ -4377,7 +4384,9 @@ internal sealed unsafe class FieldObject : DaoObject
                 FieldResult read = recordset.Cursor.Read(column);
                 if (read.Failure == CursorFailure.NoCurrentRecord)
                 {
-                    return FieldFailure(3021, DaoErrors.NoCurrentRecord);
+                    return fromCollect
+                        ? CallResult.Fail(Failure.Dao(3021, "DAO.Recordset", DaoErrors.NoCurrentRecord))
+                        : FieldFailure(3021, DaoErrors.NoCurrentRecord);
                 }
                 if (read.Failure == CursorFailure.DeletedRecord)
                 {
@@ -4436,7 +4445,9 @@ internal sealed unsafe class FieldObject : DaoObject
         }
         if (recordset.NoCurrentAfterDeletedBookmark)
         {
-            return FieldFailure(3021, DaoErrors.NoCurrentRecord);
+            return fromCollect
+                ? CallResult.Fail(Failure.Dao(3021, "DAO.Recordset", DaoErrors.NoCurrentRecord))
+                : FieldFailure(3021, DaoErrors.NoCurrentRecord);
         }
         if (recordset.ReadsNullAfterAddNewMoveZero)
         {
@@ -4788,7 +4799,12 @@ internal sealed unsafe class FieldObject : DaoObject
     {
         if (read.Failure == CursorFailure.NoCurrentRecord)
         {
-            return FieldFailure(3021, DaoErrors.NoCurrentRecord);
+            // evidence/r-q109-ready-gate/sort-memo-indexing-and-collation-corners-accdb-mdb (88d96758fb.a1 calls 80, 161, 268):
+            // Recordset.Collect on no current record (e.g., after Seek NoMatch) fails 3021 ("No current record.") from
+            // "DAO.Recordset" without IErrorInfo, whereas Field.Value fails 3021 from "DAO.Field" with IErrorInfo.
+            return fromCollect
+                ? CallResult.Fail(Failure.Dao(3021, "DAO.Recordset", DaoErrors.NoCurrentRecord))
+                : FieldFailure(3021, DaoErrors.NoCurrentRecord);
         }
         if (read.Failure == CursorFailure.DeletedRecord)
         {

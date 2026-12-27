@@ -1702,7 +1702,7 @@ internal sealed unsafe class AdoxKeyObject : AdoObject
         .Put("Name", static (self, args) => ((AdoxKeyObject)self).PutName(args[0]))
         .Get("Type", static (self, _) => Int32(((AdoxKeyObject)self).KeyType))
         .Put("Type", static (self, args) => ((AdoxKeyObject)self).PutType(args[0]))
-        .Get("RelatedTable", static (self, _) => Text(((AdoxKeyObject)self).RelatedTable))
+        .Get("RelatedTable", static (self, _) => ((AdoxKeyObject)self).GetRelatedTable())
         .Put("RelatedTable", static (self, args) => ((AdoxKeyObject)self).PutRelatedTable(args[0]))
         .Get("DeleteRule", static (self, _) => Int32(((AdoxKeyObject)self).DeleteRule))
         .Put("DeleteRule", static (self, args) => ((AdoxKeyObject)self).PutDeleteRule(args[0]))
@@ -1761,6 +1761,12 @@ internal sealed unsafe class AdoxKeyObject : AdoObject
         _type = keyType;
         return CallResult.Nothing;
     }
+
+    private CallResult GetRelatedTable() =>
+        // evidence/r-q109-ready-gate/lock-xproc-v12-and-adox-persist-edges-accdb-mdb (8efbd67ea8.a1 calls 238[0].2, 383[0].2):
+        // on ACCDB and Jet 4 MDB, ADOX.Key.RelatedTable on an existing non-FK key (PK_Rich, Type = 1 adKeyPrimary)
+        // returns VT_BSTR with a null BSTR pointer (bstrVal == 0), not an allocated empty BSTR "".
+        string.IsNullOrEmpty(_relatedTable) ? CallResult.OfOwnedBstr(0) : Text(_relatedTable);
 
     private CallResult PutRelatedTable(nint arg)
     {

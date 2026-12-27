@@ -472,7 +472,13 @@ public sealed unsafe class Wave200R109LockAdoxPersistAndVbaIdiomsTests : ComMana
         DispatchObject rKey = Item(rKeys, 0);
         Assert.Equal("PK_Rich", TextValue(Ok(Get(rKey, "Name"))));
         Assert.Equal(1, Int32Value(Ok(Get(rKey, "Type"))));
-        Assert.Equal("", TextValue(Ok(Get(rKey, "RelatedTable"))));
+        // evidence/r-q109-ready-gate/lock-xproc-v12-and-adox-persist-edges-accdb-mdb (8efbd67ea8.a1 calls 238[0].2, 383[0].2):
+        // ADOX.Key.RelatedTable on PK_Rich returns VT_BSTR with a null BSTR pointer (bstrVal == 0), not an allocated "".
+        ReadRawVariant(Get(rKey, "RelatedTable"), v =>
+        {
+            Assert.Equal((ushort)VarType.Bstr, v.Vt);
+            Assert.Equal(0, v.Pointer);
+        });
 
         DispatchObject views = Recover<DispatchObject>(Ok(Get(cat, "Views")));
         Assert.Equal(1, Int32Value(Ok(Get(views, "Count"))));

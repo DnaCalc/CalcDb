@@ -6371,7 +6371,11 @@ internal sealed unsafe class DatabaseObject : DaoObject
             return CallResult.Fail(Failure.NotImplemented("CreateQueryDef published the query, but it could not be read back from MSysQueries: " + _queriesFailure));
         }
 
-        _sessionQueryTypeOverrides[savedQuery.Entry.Id] = 0;
+        // evidence/r-q-fmt-sort/query-props-accdb (06338a8d15.a1 calls 51..53, 63, 65[4].0..1):
+        // The returned/appended QueryDef wrapper keeps Type = 0 via its own _sessionTypeOverride while held
+        // (r-cat-1b/qd-view-*), but once released, a fresh QueryDef materialized from db.QueryDefs in the same
+        // session reads the saved query's true MSysQueries family (e.g. 48 dbQUpdate for Q5).
+        _sessionQueryTypeOverrides.Remove(savedQuery.Entry.Id);
         _sessionSavedSqlOverrides.Remove(savedQuery.Entry.Id);
         SqlSchemaGeneration++;
         if (_queryDefs is not null)

@@ -415,11 +415,12 @@ public sealed unsafe class DaoCreateQueryDefTests : IDisposable
         Assert.Equal(createdPtr, lookedPtr);
         Assert.Equal(0, IntOf(Get(looked, "Type")));
 
-        // Release both refs to QUpd; re-fetching in the same session still reports Type = 0 (r-cat-1b/qd-view-update).
+        // Release both refs to QUpd; re-fetching a fresh wrapper in the same session reads the saved MSysQueries family
+        // (48 = dbQUpdate), matching evidence/r-q-fmt-sort/query-props-accdb (06338a8d15.a1 calls 51..53, 63, 65[4].0..1).
         ReleaseHeld(lookedPtr);
         ReleaseHeld(createdPtr);
         QueryDefObject refetched = Recover<QueryDefObject>(Get(qdfs, "Item", "QUpd"));
-        Assert.Equal(0, IntOf(Get(refetched, "Type")));
+        Assert.Equal(48, IntOf(Get(refetched, "Type")));
 
         // While the deferred 5th commit is pending, BeginTrans still refuses cleanly while interleaved DML/DDL flushes cleanly (0d71580177.a1).
         CallResult beginTrans = Method(eng, "BeginTrans");
