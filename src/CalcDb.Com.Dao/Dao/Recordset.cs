@@ -2372,6 +2372,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         }
         EditMode mode = frame.Mode;
         ulong? acquiredOptimisticExternalPage = null;
+        ulong? acquiredAddNewExternalPage = null;
         int acquiredOptimisticExternalRowSlot = -1;
         bool acquiredOptimisticExternalIsRowLevel = false;
         if (frame.Updatable && mode != EditMode.None)
@@ -2435,18 +2436,47 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             }
             else if (mode == EditMode.AddNew)
             {
-                // R-LOCK-4 WRITE-ALLOC (evidence/r-lock-3-4-txn/write-alloc-counter-rollback e2ab27fc67.a1 calls b:28,
-                // a:36, a:42-43): refresh the target table's data, index, LVAL, and usage-map pages before inserting
-                // a new row (without retiring the active EditFrame's TableEditContext) so AddNew+Update never writes
-                // onto a stale cached data page and clobbers a peer's committed insert.
+                // R-LOCK-4 WRITE-ALLOC (evidence/r-lock-3-4-txn/write-alloc-counter-rollback e2ab27fc67.a1 calls a:15, b:13,
+                // a:23, b:28, a:36, a:42-43): refresh the target table's data, index, LVAL, and usage-map pages before inserting
+                // a new row (without retiring the active EditFrame's TableEditContext), and acquire an external page lock on
+                // the candidate FreeMap append page so concurrent AddNew+Update collides with DAO 3260 while a peer holds
+                // an uncommitted BeginTrans insert on the same page.
                 TargetSession.RefreshTablePagesBeforeWrite(_entry.Name, targetDataPages: null, refreshExternalDataPages: true, retireEditContext: false);
+                if (!IsLinked
+                    && TargetSession.HasExternalLockFile
+                    && !TargetSession.IsDatabaseRowLockModeActive()
+                    && TargetSession.TryFindFirstFreeDataPage(frame.Table.Semantics.Table, Database.Workspace.Transactions.OverlayOf(TargetSession.Cache), out ulong appendPage)
+                    && !TargetSession.IsExternalPageLockHeldInProcessByOther(appendPage, EngineKind.Ado))
+                {
+                    if (!TargetSession.TryAcquireExternalPageLock(appendPage, Database.Engine.LockWait, out string holderUser, out string holderMachine, out ExternalPageLockConflict addLockConflict))
+                    {
+                        if (addLockConflict == ExternalPageLockConflict.PageLocked
+                            && !TargetSession.IsExternalPageLockHeldInProcessByOther(appendPage, EngineKind.Ado))
+                        {
+                            return Fail(3260, DaoErrors.RecordLockedByUser(holderUser, holderMachine));
+                        }
+                    }
+                    else
+                    {
+                        acquiredAddNewExternalPage = appendPage;
+                        try
+                        {
+                            TargetSession.RefreshTablePagesBeforeWrite(_entry.Name, targetDataPages: null, refreshExternalDataPages: true, retireEditContext: false);
+                        }
+                        catch
+                        {
+                            TargetSession.ReleaseExternalPageLock(appendPage);
+                            throw;
+                        }
+                    }
+                }
             }
             else
             {
                 Database.RefreshBeforeWrite(allPages: false);
             }
         }
-        UpdateOutcome outcome;
+        UpdateOutcome outcome = default;
         CallResult result;
         bool updateSucceeded = false;
         try
@@ -2477,6 +2507,42 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
                 else
                 {
                     TargetSession.ReleaseExternalPageLock(optLockedPage);
+                }
+            }
+            if (acquiredAddNewExternalPage is ulong addLockedPage)
+            {
+                if (updateSucceeded && Database.Workspace.Transactions.Depth > 0)
+                {
+                    if (outcome.Change?.Inserted is { Page: > 0 } insRow && insRow.Page != addLockedPage)
+                    {
+                        TargetSession.ReleaseExternalPageLock(addLockedPage);
+                        if (TargetSession.TryAcquireExternalPageLock(insRow.Page, new LockWaitPolicy(0, TimeSpan.Zero), out _, out _, out _))
+                        {
+                            Database.Workspace.TrackTxnExternalPageLock(TargetSession, insRow.Page);
+                        }
+                    }
+                    else
+                    {
+                        Database.Workspace.TrackTxnExternalPageLock(TargetSession, addLockedPage);
+                    }
+                }
+                else
+                {
+                    TargetSession.ReleaseExternalPageLock(addLockedPage);
+                }
+            }
+            else if (updateSucceeded
+                && mode == EditMode.AddNew
+                && Database.Workspace.Transactions.Depth > 0
+                && !IsLinked
+                && TargetSession.HasExternalLockFile
+                && !TargetSession.IsDatabaseRowLockModeActive()
+                && outcome.Change?.Inserted is { Page: > 0 } allocatedRow
+                && !TargetSession.IsExternalPageLockHeldInProcessByOther(allocatedRow.Page, EngineKind.Ado))
+            {
+                if (TargetSession.TryAcquireExternalPageLock(allocatedRow.Page, new LockWaitPolicy(0, TimeSpan.Zero), out _, out _, out _))
+                {
+                    Database.Workspace.TrackTxnExternalPageLock(TargetSession, allocatedRow.Page);
                 }
             }
         }

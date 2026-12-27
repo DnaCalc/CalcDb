@@ -3859,6 +3859,28 @@ public sealed class ComDatabaseSession : IPublicationTarget
         }
         return true;
     }
+
+    /// <summary>
+    /// Return the first candidate data page listed in <paramref name="table"/>'s <see cref="TableDefinition.FreeMap"/>
+    /// (reading through <paramref name="overlay"/> when inside an explicit transaction) so <c>Recordset.AddNew</c>+
+    /// <c>Update</c> can acquire and hold an external <c>.laccdb</c>/<c>.ldb</c> page lock on the target append page
+    /// (<c>evidence/r-lock-3-4-txn/write-alloc-counter-rollback</c> <c>e2ab27fc67.a1</c> calls a:15, b:13, a:23, b:28).
+    /// </summary>
+    public bool TryFindFirstFreeDataPage(TableDefinition table, PrivateOverlay? overlay, out ulong pageNumber)
+    {
+        pageNumber = 0;
+        if (table.FreeMap.Page == 0)
+        {
+            return false;
+        }
+        var source = new PageSource(Cache, overlay);
+        if (UsageMaps.Pages(source, Format, table.FreeMap, PageCount, out _) is { Count: > 0 } freePages)
+        {
+            pageNumber = freePages[0];
+            return pageNumber != 0;
+        }
+        return false;
+    }
 }
 
 /// <summary>

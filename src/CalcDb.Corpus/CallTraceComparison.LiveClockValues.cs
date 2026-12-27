@@ -40,6 +40,7 @@ public static partial class CallTraceComparison
     private const double MinLiveClockOaDate = 36526.0;
     private const double MaxLiveClockOaDate = 73051.0;
     private const string LiveClockDatePlaceholder = "<live-clock-date>";
+    private const string LiveClockDateOnlyPlaceholder = "<live-clock-date-only>";
 
     private enum LiveClockValueKind
     {
@@ -48,9 +49,19 @@ public static partial class CallTraceComparison
         OpenSchemaGetRows = 2,
         DaoCatalogDateProperty = 3,
         SqlNowColumn = 4,
+        SqlDateColumn = 5,
     }
 
-    private sealed record NowColumnSet(HashSet<int> Ordinals, HashSet<string> Aliases);
+    private enum SqlClockExprKind
+    {
+        None = 0,
+        Now = 1,
+        Date = 2,
+    }
+
+    private sealed record LiveClockSelectColumnSet(
+        Dictionary<int, SqlClockExprKind> Ordinals,
+        Dictionary<string, SqlClockExprKind> Aliases);
 
     /// <summary>
     /// Normalize live wall-clock <c>VT_DATE</c> (<c>vt == 7</c>) call results whose bits necessarily differ between
@@ -87,6 +98,7 @@ public static partial class CallTraceComparison
         int openSchemaNormalized = 0;
         int daoPropNormalized = 0;
         int sqlNowNormalized = 0;
+        int sqlDateNormalized = 0;
 
         int minLen = Math.Min(expectedEvents.Length, actualEvents.Length);
         for (int i = 0; i < minLen; i++)
@@ -124,9 +136,14 @@ public static partial class CallTraceComparison
             {
                 continue;
             }
-            if (!TryReadModernLiveClockDate(expRes, out _)
-                || !TryReadModernLiveClockDate(actRes, out _)
+            if (!TryReadModernLiveClockDate(expRes, out double expOaDate)
+                || !TryReadModernLiveClockDate(actRes, out double actOaDate)
                 || string.Equals(expRes.Bits, actRes.Bits, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+            if (expKind == LiveClockValueKind.SqlDateColumn
+                && (Math.Truncate(expOaDate) != expOaDate || Math.Truncate(actOaDate) != actOaDate))
             {
                 continue;
             }
@@ -136,8 +153,11 @@ public static partial class CallTraceComparison
                 continue;
             }
 
-            NormalizeDateJsonNode(expResNode);
-            NormalizeDateJsonNode(actResNode);
+            string placeholder = expKind == LiveClockValueKind.SqlDateColumn
+                ? LiveClockDateOnlyPlaceholder
+                : LiveClockDatePlaceholder;
+            NormalizeDateJsonNode(expResNode, placeholder);
+            NormalizeDateJsonNode(actResNode, placeholder);
 
             switch (expKind)
             {
@@ -149,6 +169,9 @@ public static partial class CallTraceComparison
                     break;
                 case LiveClockValueKind.SqlNowColumn:
                     sqlNowNormalized++;
+                    break;
+                case LiveClockValueKind.SqlDateColumn:
+                    sqlDateNormalized++;
                     break;
             }
         }
@@ -165,14 +188,18 @@ public static partial class CallTraceComparison
         {
             notes.Add($"{LiveClockValuesNormalization}: normalized {sqlNowNormalized} SQL SELECT Now() VT_DATE value(s)");
         }
+        if (sqlDateNormalized > 0)
+        {
+            notes.Add($"{LiveClockValuesNormalization}: normalized {sqlDateNormalized} SQL SELECT Date() VT_DATE value(s)");
+        }
     }
 
-    private static void NormalizeDateJsonNode(JsonObject dateNode)
+    private static void NormalizeDateJsonNode(JsonObject dateNode, string placeholder = LiveClockDatePlaceholder)
     {
-        dateNode["bits"] = LiveClockDatePlaceholder;
+        dateNode["bits"] = placeholder;
         if (dateNode.ContainsKey("display"))
         {
-            dateNode["display"] = LiveClockDatePlaceholder;
+            dateNode["display"] = placeholder;
         }
     }
 
@@ -370,14 +397,15 @@ public static partial class CallTraceComparison
     private static bool IsIdentChar(char c) => char.IsLetterOrDigit(c) || c == '_';
 
     /// <summary>
-    /// Extracts 0-based column ordinals and non-shadowed aliases of bare <c>Now()</c> projection items from a
-    /// non-<c>UNION</c>, non-<c>INTO</c> top-level <c>SELECT ... [FROM ...]</c> query
-    /// (<c>evidence/r-ado-1b/fields-meta-expressions</c> <c>79b112b382.a1</c> calls <c>15</c>, <c>32</c>).
+    /// Extracts 0-based column ordinals and non-shadowed aliases of bare <c>Now()</c> and <c>Date()</c> projection
+    /// items from a non-<c>UNION</c>, non-<c>INTO</c> top-level <c>SELECT ... [FROM ...]</c> query
+    /// (<c>evidence/r-ado-1b/fields-meta-expressions</c> <c>79b112b382.a1</c> calls <c>15</c>, <c>32</c>;
+    /// <c>evidence/r-cplx-rebuild/calc-admission</c> <c>5dd6393f7b.a1</c> calls <c>27</c>, <c>56</c>).
     /// Returns <c>false</c> for non-<c>SELECT</c>, <c>UNION</c>, <c>SELECT ... INTO</c>, or queries with no bare
-    /// <c>Now()</c> item; refuses alias lookup whenever an earlier non-<c>Now()</c> column or wildcard (<c>*</c>)
+    /// <c>Now()</c>/<c>Date()</c> item; refuses alias lookup whenever an earlier non-clock column or wildcard (<c>*</c>)
     /// could shadow the alias.
     /// </summary>
-    private static bool TryFindNowSelectColumns(string sql, out NowColumnSet columns)
+    private static bool TryFindLiveClockSelectColumns(string sql, out LiveClockSelectColumnSet columns)
     {
         columns = default!;
         ReadOnlySpan<char> span = sql.AsSpan().TrimStart();
@@ -513,9 +541,9 @@ public static partial class CallTraceComparison
             return false;
         }
 
-        HashSet<int>? ordinals = null;
-        HashSet<string>? aliases = null;
-        var earlierNonNowNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        Dictionary<int, SqlClockExprKind>? ordinals = null;
+        Dictionary<string, SqlClockExprKind>? aliases = null;
+        var earlierNonClockNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         bool sawWildcard = false;
 
         for (int idx = 0; idx < items.Count; idx++)
@@ -532,31 +560,32 @@ public static partial class CallTraceComparison
             }
 
             SplitSelectItemAlias(item, out ReadOnlySpan<char> expr, out string? alias);
-            if (IsBareNowCall(expr))
+            SqlClockExprKind clockKind = ClassifyBareClockCall(expr);
+            if (clockKind != SqlClockExprKind.None)
             {
                 // Gate 4 Finding 4: once a wildcard appeared earlier, neither ordinal nor alias is safe (unknown table
-                // columns may shadow the alias); also skip aliases already claimed by an earlier non-Now() column.
+                // columns may shadow the alias); also skip aliases already claimed by an earlier non-clock column.
                 if (sawWildcard)
                 {
                     continue;
                 }
                 ordinals ??= [];
-                ordinals.Add(idx);
-                if (!string.IsNullOrEmpty(alias) && !earlierNonNowNames.Contains(alias))
+                ordinals[idx] = clockKind;
+                if (!string.IsNullOrEmpty(alias) && !earlierNonClockNames.Contains(alias))
                 {
-                    aliases ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                    aliases.Add(alias);
+                    aliases ??= new Dictionary<string, SqlClockExprKind>(StringComparer.OrdinalIgnoreCase);
+                    aliases.TryAdd(alias, clockKind);
                 }
             }
             else
             {
                 if (!string.IsNullOrEmpty(alias))
                 {
-                    earlierNonNowNames.Add(alias);
+                    earlierNonClockNames.Add(alias);
                 }
                 else if (TryExtractSimpleColumnName(expr, out string colName))
                 {
-                    earlierNonNowNames.Add(colName);
+                    earlierNonClockNames.Add(colName);
                 }
             }
         }
@@ -565,7 +594,7 @@ public static partial class CallTraceComparison
         {
             return false;
         }
-        columns = new NowColumnSet(ordinals, aliases ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+        columns = new LiveClockSelectColumnSet(ordinals, aliases ?? new Dictionary<string, SqlClockExprKind>(StringComparer.OrdinalIgnoreCase));
         return true;
     }
 
@@ -760,15 +789,26 @@ public static partial class CallTraceComparison
         }
     }
 
-    private static bool IsBareNowCall(ReadOnlySpan<char> expr)
+    private static SqlClockExprKind ClassifyBareClockCall(ReadOnlySpan<char> expr)
     {
         expr = expr.Trim();
-        if (!expr.StartsWith("Now", StringComparison.OrdinalIgnoreCase))
+        if (expr.StartsWith("Now", StringComparison.OrdinalIgnoreCase))
         {
-            return false;
+            ReadOnlySpan<char> tail = expr[3..].Trim();
+            if (tail.Length >= 2 && tail[0] == '(' && tail[^1] == ')' && tail[1..^1].Trim().IsEmpty)
+            {
+                return SqlClockExprKind.Now;
+            }
         }
-        ReadOnlySpan<char> tail = expr[3..].Trim();
-        return tail.Length >= 2 && tail[0] == '(' && tail[^1] == ')' && tail[1..^1].Trim().IsEmpty;
+        else if (expr.StartsWith("Date", StringComparison.OrdinalIgnoreCase))
+        {
+            ReadOnlySpan<char> tail = expr[4..].Trim();
+            if (tail.Length >= 2 && tail[0] == '(' && tail[^1] == ')' && tail[1..^1].Trim().IsEmpty)
+            {
+                return SqlClockExprKind.Date;
+            }
+        }
+        return SqlClockExprKind.None;
     }
 
     private static string? TryExtractDataSourceFromConnectionString(string connStr)
@@ -826,10 +866,10 @@ public static partial class CallTraceComparison
         private readonly HashSet<string> _daoCatalogPropBinds = new(StringComparer.Ordinal);
         private readonly HashSet<string> _daoLiveClockPropBinds = new(StringComparer.Ordinal);
 
-        // SQL SELECT Now() tracking + Recordset -> Fields -> Field parent chain.
-        private readonly Dictionary<string, NowColumnSet> _nowColsByRsBind = new(StringComparer.Ordinal);
-        private readonly Dictionary<string, NowColumnSet> _nowColsByFieldsBind = new(StringComparer.Ordinal);
-        private readonly HashSet<string> _nowFieldBinds = new(StringComparer.Ordinal);
+        // SQL SELECT Now()/Date() tracking + Recordset -> Fields -> Field parent chain.
+        private readonly Dictionary<string, LiveClockSelectColumnSet> _clockColsByRsBind = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, LiveClockSelectColumnSet> _clockColsByFieldsBind = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, SqlClockExprKind> _clockFieldBinds = new(StringComparer.Ordinal);
 
         // Parent-child links so Close / Open / Release / rebind cascade-invalidate child Fields / Field bindings.
         private readonly Dictionary<string, string> _fieldsOwnerRs = new(StringComparer.Ordinal);
@@ -903,9 +943,11 @@ public static partial class CallTraceComparison
                     {
                         resultKind = LiveClockValueKind.DaoCatalogDateProperty;
                     }
-                    else if (_nowFieldBinds.Contains(target))
+                    else if (_clockFieldBinds.TryGetValue(target, out SqlClockExprKind fieldClockKind))
                     {
-                        resultKind = LiveClockValueKind.SqlNowColumn;
+                        resultKind = fieldClockKind == SqlClockExprKind.Date
+                            ? LiveClockValueKind.SqlDateColumn
+                            : LiveClockValueKind.SqlNowColumn;
                     }
                 }
                 else if (string.Equals(inv.Member, "GetRows", StringComparison.OrdinalIgnoreCase)
@@ -1030,9 +1072,9 @@ public static partial class CallTraceComparison
                     && string.Equals(targetIid, AdoRecordsetIid, StringComparison.OrdinalIgnoreCase)
                     && inv.Args.Count >= 1
                     && TryReadCapturedBstr(inv.Args[0], out string openSql)
-                    && TryFindNowSelectColumns(openSql, out NowColumnSet openNowCols))
+                    && TryFindLiveClockSelectColumns(openSql, out LiveClockSelectColumnSet openClockCols))
                 {
-                    _nowColsByRsBind[target] = openNowCols;
+                    _clockColsByRsBind[target] = openClockCols;
                 }
             }
             else if (ok
@@ -1109,9 +1151,9 @@ public static partial class CallTraceComparison
                         && IsRecordsetIid(resIid)
                         && inv.Args.Count >= 1
                         && TryReadCapturedBstr(inv.Args[0], out string rsSql)
-                        && TryFindNowSelectColumns(rsSql, out NowColumnSet rsNowCols))
+                        && TryFindLiveClockSelectColumns(rsSql, out LiveClockSelectColumnSet rsClockCols))
                     {
-                        _nowColsByRsBind[bind] = rsNowCols;
+                        _clockColsByRsBind[bind] = rsClockCols;
                     }
                     else if (string.Equals(inv.Member, "Fields", StringComparison.OrdinalIgnoreCase)
                         && IsFieldsIid(resIid))
@@ -1121,9 +1163,9 @@ public static partial class CallTraceComparison
                         {
                             _openSchemaByFieldsBind[bind] = parentSchema;
                         }
-                        if (_nowColsByRsBind.TryGetValue(target, out NowColumnSet? parentNowCols))
+                        if (_clockColsByRsBind.TryGetValue(target, out LiveClockSelectColumnSet? parentClockCols))
                         {
-                            _nowColsByFieldsBind[bind] = parentNowCols;
+                            _clockColsByFieldsBind[bind] = parentClockCols;
                         }
                     }
                     else if (string.Equals(inv.Member, "Item", StringComparison.OrdinalIgnoreCase) && inv.Args.Count >= 1)
@@ -1141,11 +1183,18 @@ public static partial class CallTraceComparison
                             _openSchemaDateFieldBinds.Add(bind);
                         }
                         if (IsFieldIid(resIid)
-                            && _nowColsByFieldsBind.TryGetValue(target, out NowColumnSet? nowCols)
-                            && ((TryReadCapturedInt32(inv.Args[0], out int nowOrd) && nowCols.Ordinals.Contains(nowOrd))
-                                || (TryReadCapturedBstr(inv.Args[0], out string nowName) && nowCols.Aliases.Contains(nowName))))
+                            && _clockColsByFieldsBind.TryGetValue(target, out LiveClockSelectColumnSet? clockCols))
                         {
-                            _nowFieldBinds.Add(bind);
+                            if (TryReadCapturedInt32(inv.Args[0], out int clockOrd)
+                                && clockCols.Ordinals.TryGetValue(clockOrd, out SqlClockExprKind ordClockKind))
+                            {
+                                _clockFieldBinds[bind] = ordClockKind;
+                            }
+                            else if (TryReadCapturedBstr(inv.Args[0], out string clockName)
+                                && clockCols.Aliases.TryGetValue(clockName, out SqlClockExprKind nameClockKind))
+                            {
+                                _clockFieldBinds[bind] = nameClockKind;
+                            }
                         }
                         if (string.Equals(resIid, DaoPropertyIid, StringComparison.OrdinalIgnoreCase)
                             && _daoCatalogPropsBinds.Contains(target))
@@ -1180,7 +1229,7 @@ public static partial class CallTraceComparison
         private void InvalidateRecordsetState(string rsBind)
         {
             _openSchemaByRsBind.Remove(rsBind);
-            _nowColsByRsBind.Remove(rsBind);
+            _clockColsByRsBind.Remove(rsBind);
 
             // Gate 4 Finding 2: cascade-invalidate any held child Fields and Field bindings when rs closes/reopens/releases.
             List<string>? childFields = null;
@@ -1204,7 +1253,7 @@ public static partial class CallTraceComparison
         private void InvalidateFieldsState(string fieldsBind)
         {
             _openSchemaByFieldsBind.Remove(fieldsBind);
-            _nowColsByFieldsBind.Remove(fieldsBind);
+            _clockColsByFieldsBind.Remove(fieldsBind);
             _fieldsOwnerRs.Remove(fieldsBind);
 
             List<string>? childFieldBinds = null;
@@ -1221,7 +1270,7 @@ public static partial class CallTraceComparison
                 foreach (string f in childFieldBinds)
                 {
                     _openSchemaDateFieldBinds.Remove(f);
-                    _nowFieldBinds.Remove(f);
+                    _clockFieldBinds.Remove(f);
                     _fieldOwnerFields.Remove(f);
                 }
             }
@@ -1240,7 +1289,7 @@ public static partial class CallTraceComparison
             _daoCatalogPropsBinds.Remove(bind);
             _daoCatalogPropBinds.Remove(bind);
             _daoLiveClockPropBinds.Remove(bind);
-            _nowFieldBinds.Remove(bind);
+            _clockFieldBinds.Remove(bind);
             _fieldOwnerFields.Remove(bind);
         }
 
