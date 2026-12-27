@@ -1400,6 +1400,10 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
             }
             return CallResult.Fail(Failure.Dao(3024, "DAO.Field", DaoErrors.FileNotFound(displayPath)));
         }
+        catch (AttachmentBlobCorruptionException ex)
+        {
+            return CallResult.Fail(AttachmentFailure(ex.Message, $"LoadFromFile('{displayPath}') failed"));
+        }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException or ArgumentException or NotSupportedException)
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.AttachmentFileIo", $"LoadFromFile('{displayPath}') failed with {ex.GetType().Name}: {ex.Message}"));
@@ -1492,26 +1496,91 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         {
             return CallResult.Fail(AttachmentFailure(extractFailure, "Attachment payload could not be extracted"));
         }
+        return WriteExportPayloadToFile(filePath, rawPayload!);
+    }
+
+    /// <summary>
+    /// Creates <paramref name="filePath"/> exclusively with <see cref="FileMode.CreateNew"/> and writes
+    /// <paramref name="rawPayload"/>, cleanly separating genuine pre-create destination collisions (DAO 3839)
+    /// from post-create write/flush/close I/O failures (<c>NotModelled.AttachmentFileIo</c> + partial-file cleanup;
+    /// R-COMPLEX-1, BUG-ATTACHMENT-EXPORT).
+    /// </summary>
+    internal static CallResult WriteExportPayloadToFile(
+        string filePath,
+        byte[] rawPayload,
+        Func<string, Stream>? createNewStream = null)
+    {
+        Stream? stream = null;
+        bool createdNewFile = false;
         try
         {
-            using var fs = new FileStream(filePath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-            fs.Write(rawPayload!, 0, rawPayload!.Length);
-        }
-        catch (IOException) when (File.Exists(filePath))
-        {
-            return CallResult.Fail(new Failure(
-                FailureKind.Dao,
-                unchecked((int)0x800A0EFF),
-                "DAO.Field",
-                "The specified file exists already.",
-                HelpFile: null,
-                HelpContext: -1));
+            try
+            {
+                stream = createNewStream is not null
+                    ? createNewStream(filePath)
+                    : new FileStream(filePath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                createdNewFile = true;
+            }
+            catch (IOException ex) when (IsFileAlreadyExistsIoException(ex, filePath))
+            {
+                // Genuine FileMode.CreateNew collision BEFORE this call created the destination file:
+                // report DAO 3839 without touching or deleting the pre-existing file.
+                return CallResult.Fail(new Failure(
+                    FailureKind.Dao,
+                    unchecked((int)0x800A0EFF),
+                    "DAO.Field",
+                    "The specified file exists already.",
+                    HelpFile: null,
+                    HelpContext: -1));
+            }
+
+            stream.Write(rawPayload, 0, rawPayload.Length);
+            stream.Flush();
+            Stream closing = stream;
+            stream = null;
+            closing.Dispose();
+            createdNewFile = false;
+            return CallResult.Nothing;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException or ArgumentException or NotSupportedException)
         {
+            if (stream is not null)
+            {
+                try
+                {
+                    stream.Dispose();
+                }
+                catch
+                {
+                    // Preserve the original write/flush failure.
+                }
+                stream = null;
+            }
+            if (createdNewFile)
+            {
+                TryDeletePartialExportFile(filePath);
+            }
             return CallResult.Fail(Failure.NotModelled("NotModelled.AttachmentFileIo", $"SaveToFile('{filePath}') failed with {ex.GetType().Name}: {ex.Message}"));
         }
-        return CallResult.Nothing;
+    }
+
+    private static bool IsFileAlreadyExistsIoException(IOException ex, string filePath) =>
+        ex.HResult is unchecked((int)0x80070050) or unchecked((int)0x800700B7)
+        || File.Exists(filePath);
+
+    private static void TryDeletePartialExportFile(string filePath)
+    {
+        try
+        {
+            if (File.Exists(filePath))
+            {
+                File.Delete(filePath);
+            }
+        }
+        catch
+        {
+            // Best-effort cleanup of partial file after a post-create export failure.
+        }
     }
 
     private static Failure AttachmentFailure(string? failure, string fallbackDetail)

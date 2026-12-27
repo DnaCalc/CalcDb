@@ -437,6 +437,60 @@ public sealed class Wave104CatalogIsamSafetyTests
         Assert.Throws<AttachmentBlobCorruptionException>(() => AttachmentBlobCodec.DecodeForDaoValue(emptyZlib));
     }
 
+    [Fact]
+    public void AttachmentBlobCodec_EncodeFromFile_enforces_MaxDecompressedBytes_symmetrically_before_reading()
+    {
+        // W-L3 / R-COMPLEX-1 / BUG-ATTACHMENT-ROUNDTRIP:
+        // EncodeFromFile must refuse any file whose (wrapper header + raw bytes) exceeds MaxDecompressedBytes (64 MiB)
+        // BEFORE reading/allocating the file, and must admit + round-trip an exact-ceiling payload.
+        string dir = Path.Combine(Path.GetTempPath(), $"calcdb-w206-att-limit-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        try
+        {
+            // For ".txt" (3 chars + NUL = 4 UTF-16 chars = 8 bytes): headerLen = 12 + 8 = 20 bytes.
+            const int txtHeaderLen = 20;
+            int maxRawForTxt = AttachmentBlobCodec.MaxDecompressedBytes - txtHeaderLen;
+
+            // 1. Raw file size = MaxDecompressedBytes - headerLen + 1 (still < 64 MiB raw, but header + raw == 64 MiB + 1):
+            //    must be rejected before allocating/reading.
+            string overByOneTxt = Path.Combine(dir, "over_by_one.txt");
+            using (var fs = new FileStream(overByOneTxt, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                fs.SetLength(maxRawForTxt + 1L);
+            }
+            AttachmentBlobCorruptionException exTxt = Assert.Throws<AttachmentBlobCorruptionException>(
+                () => AttachmentBlobCodec.EncodeFromFile(overByOneTxt, out _, out _));
+            Assert.Contains("NotModelled.AttachmentBlobTooLarge", exTxt.Message);
+
+            // 2. Uncompressed ".zip" attachment exceeding ceiling by 1 byte must also be refused before reading.
+            string overByOneZip = Path.Combine(dir, "over_by_one.zip");
+            using (var fs = new FileStream(overByOneZip, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                fs.SetLength(maxRawForTxt + 1L);
+            }
+            AttachmentBlobCorruptionException exZip = Assert.Throws<AttachmentBlobCorruptionException>(
+                () => AttachmentBlobCodec.EncodeFromFile(overByOneZip, out _, out _));
+            Assert.Contains("NotModelled.AttachmentBlobTooLarge", exZip.Message);
+
+            // 3. Exact ceiling (header + raw == MaxDecompressedBytes) succeeds and round-trips cleanly through TryDecodeForDaoValue!
+            string exactMaxTxt = Path.Combine(dir, "exact_max.txt");
+            using (var fs = new FileStream(exactMaxTxt, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                fs.SetLength(maxRawForTxt);
+            }
+            byte[] encoded = AttachmentBlobCodec.EncodeFromFile(exactMaxTxt, out string encName, out string encType);
+            Assert.Equal("exact_max.txt", encName);
+            Assert.Equal("txt", encType);
+            Assert.Equal((uint)AttachmentBlobCodec.MaxDecompressedBytes, BinaryPrimitives.ReadUInt32LittleEndian(encoded.AsSpan(4, 4)));
+            Assert.True(AttachmentBlobCodec.TryDecodeForDaoValue(encoded, out byte[]? decoded, out string? decodeFail), decodeFail);
+            Assert.Equal(AttachmentBlobCodec.MaxDecompressedBytes, decoded!.Length);
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Item 4 (BUG-CRB-037): Deferred WholePage TableDef close-edit clobber guards
     // -------------------------------------------------------------------------

@@ -259,22 +259,23 @@ public sealed class CounterAndLandingTests
             Assert.Equal(0x02, afterCarry[D.Header.CommitCounter.Offset + 1]);
         }
 
-        // 3. Overflow at 65535 (0xFFFF): refused by name, file unchanged (never wraps to 0)
+        // 3. ACCDB wrap at 65535 (0xFFFF): wraps 0xFFFF -> 0x0100 (00 01; evidence/r-large-1/lfm-counter-wrap-accdb 50a4cdfd93.a1).
         using (var rig3 = new Rig(EditFixture))
         {
             byte[] page0 = rig3.File.Image.Snapshot().AsSpan(0, D.PageSize).ToArray();
             D.Header.CommitCounter.Write(page0, ushort.MaxValue);
             WriteRawPage(rig3.File, 0, page0);
-            byte[] beforeOverflow = rig3.File.Image.Snapshot();
             (TableDefinition g3, _) = rig3.Table("G");
             (EditFrame frame3, TableCursor cursor3) = rig3.OpenTable("G");
             SeekRowById(cursor3, g3, 1);
             Assert.True(frame3.Edit().Succeeded);
             Assert.True(frame3.Assign(Col(g3, "N"), I4(58)).Succeeded);
-            UpdateOutcome overflow = frame3.Update();
-            Assert.Equal(MutationOpen.Publication, overflow.Open);
-            Assert.Contains("65535", overflow.Detail, StringComparison.Ordinal);
-            Assert.Equal(beforeOverflow, rig3.File.Image.Snapshot());
+            UpdateOutcome wrapped = frame3.Update();
+            Assert.True(wrapped.Succeeded, wrapped.Detail);
+            byte[] afterWrap = rig3.File.Image.Snapshot();
+            Assert.Equal(0x0100UL, D.Header.CommitCounter.Read(afterWrap.AsSpan(0, D.PageSize)));
+            Assert.Equal(0x00, afterWrap[D.Header.CommitCounter.Offset]);
+            Assert.Equal(0x01, afterWrap[D.Header.CommitCounter.Offset + 1]);
         }
 
         // 4. Jet 4 MDB: page 0 [3586, 3588) steps as u16LE (+1, carry 0x01FF -> 0x0200, refuse 0xFFFF; evidence/r-q40-mdb-counter)

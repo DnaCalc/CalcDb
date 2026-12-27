@@ -317,11 +317,15 @@ public sealed class PublicationSliceTests
         Assert.Equal((byte)0x00, accdb[D.Header.CommitCounter.Offset]);
         Assert.Equal((byte)0x06, accdb[D.Header.CommitCounter.Offset + 1]);
 
+        // ACCDB wraps 0xFFFF -> 0x0100 -> 0x0101 (evidence/r-large-1/lfm-counter-wrap-accdb 50a4cdfd93.a1).
         D.Header.CommitCounter.Write(accdb, ushort.MaxValue);
-        Assert.Throws<FormatViolationException>(() => delta.Apply(accdb));
+        delta.Apply(accdb);
+        Assert.Equal(0x0100UL, D.Header.CommitCounter.Read(accdb));
+        delta.Apply(accdb);
+        Assert.Equal(0x0101UL, D.Header.CommitCounter.Read(accdb));
 
         // Jet 4 MDB carries across 255 as u16LE (evidence/r-q40-mdb-counter/carry-u16-mdb: 0x01FE -> 0x01FF -> 0x0200 -> 0x0201)
-        // and refuses at 0xFFFF (wrap past 65,535 is unobserved).
+        // and refuses at 0xFFFF (Jet 4 MDB wrap past 65,535 is unobserved).
         byte[] mdb = new byte[D.PageSize];
         D.Header.MagicBytes.CopyTo(mdb);
         D.Header.JetSignature.CopyTo(mdb.AsSpan(D.Header.SignatureOffset));

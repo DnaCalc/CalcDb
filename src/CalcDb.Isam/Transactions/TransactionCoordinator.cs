@@ -3553,10 +3553,12 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         if (incrementPage0)
         {
             FieldRule rule = CommitCounterRule(cache);
-            ulong current = CommitCounterAt(cache, rule);
-            if (current >= ushort.MaxValue)
+            (bool isAce, ulong current) = CommitCounterStateAt(cache, rule);
+            // ACCDB wraps 0xFFFF -> 0x0100 across all 3 counter slots (evidence/r-large-1/lfm-counter-wrap-accdb
+            // 50a4cdfd93.a1, R-LARGE-1 LFM-COUNTER-WRAP); Jet 4 MDB wrap past 65,535 remains unobserved.
+            if (!isAce && current >= ushort.MaxValue)
             {
-                return (MutationOpen.Publication, $"page-0 commit counter at offset {rule.Offset} is already {ushort.MaxValue}: wrap past {ushort.MaxValue} is not observed (evidence/r-q19-growth-open/split-uncovered-right-leaf-below, evidence/r-q40-mdb-counter/carry-u16-mdb, evidence/r-q41-create-session-counter/carry-u16-create-accdb)");
+                return (MutationOpen.Publication, $"page-0 commit counter at offset {rule.Offset} is already {ushort.MaxValue}: Jet 4 MDB wrap past {ushort.MaxValue} is not observed (evidence/r-q40-mdb-counter/carry-u16-mdb, evidence/r-q41-create-session-counter/carry-u16-create-mdb)");
             }
         }
         return (MutationOpen.None, null);
@@ -3821,10 +3823,15 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
 
     private FieldRule CommitCounterRule(PageCache cache) => FormatDescriptor.Jet4Family.Header.CommitCounterFor(IsExclusive(cache), IsSecondarySlot(cache));
 
-    private static ulong CommitCounterAt(PageCache cache, FieldRule rule)
+    private static (bool IsAce, ulong Current) CommitCounterStateAt(PageCache cache, FieldRule rule)
     {
         using PagePin? page0 = cache.Pin(0).Pin;
-        return page0 is null ? 0 : rule.Read(page0.Bytes);
+        if (page0 is null)
+        {
+            return (false, 0);
+        }
+        bool isAce = DatabaseHeader.IsAccdb(page0.Bytes, FormatDescriptor.Jet4Family);
+        return (isAce, rule.Read(page0.Bytes));
     }
 
     /// <summary>

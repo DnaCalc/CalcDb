@@ -221,6 +221,13 @@ public sealed record DatabaseHeader(TextSortOrder SortOrder)
         TryIncrementCommitCounter(page0, d, exclusive: false, out failure);
 
     /// <summary>
+    /// Base epoch written when an ACCDB page-0 u16LE commit counter wraps past <see cref="ushort.MaxValue"/>
+    /// (<c>0xFFFF -&gt; 0x0100</c>, period 65,280, skipping <c>0x0000..0x00FF</c>;
+    /// <c>evidence/r-large-1/lfm-counter-wrap-accdb</c> <c>50a4cdfd93.a1</c>, <c>R-LARGE-1</c> <c>LFM-COUNTER-WRAP</c>).
+    /// </summary>
+    public const ushort CommitCounterWrapEpoch = 0x0100;
+
+    /// <summary>
     /// Increment the Jet 4 MDB / ACCDB page-0 commit counter for the session kind by 1:
     /// <see cref="HeaderRules.ExclusiveCommitCounter"/> (u16LE at [3584, 3586)) for exclusive sessions
     /// (evidence/r-q41-create-session-counter, evidence/r-q40-mdb-counter/create-first-write-accdb,
@@ -229,7 +236,8 @@ public sealed record DatabaseHeader(TextSortOrder SortOrder)
     /// evidence/r-q19-growth-open/split-uncovered-right-leaf-below, evidence/r-q40-mdb-counter/carry-u16-mdb), and
     /// <see cref="HeaderRules.ReadOnlyFirstCommitCounter"/> (u16LE at [3588, 3590)) when the first open was shared ReadOnly
     /// (<c>evidence/r-q52-ddl-make-domain/mh-rofirst-dynaset-edit-*</c>).
-    /// Refuses unsupported headers and overflow past 65,535 (wrap past 65,535 is unobserved).
+    /// ACCDB wraps <c>0xFFFF -&gt; 0x0100</c> across all three slots (<c>evidence/r-large-1/lfm-counter-wrap-accdb</c>
+    /// <c>50a4cdfd93.a1</c>); Jet 4 MDB wrap past 65,535 remains unobserved and is refused.
     /// </summary>
     public static bool TryIncrementCommitCounter(Span<byte> page0, FormatDescriptor d, bool exclusive, out string? failure) =>
         TryIncrementCommitCounter(page0, d, exclusive, secondarySlot: false, out failure);
@@ -242,8 +250,8 @@ public sealed record DatabaseHeader(TextSortOrder SortOrder)
             failure = $"page 0 is {page0.Length} bytes, not {d.PageSize}";
             return false;
         }
-        ProfileRefusal refusal = ProfileSelector.Select(page0, out _, d);
-        if (refusal != ProfileRefusal.None)
+        ProfileRefusal refusal = ProfileSelector.Select(page0, out FileProfile? profile, d);
+        if (refusal != ProfileRefusal.None || profile is null)
         {
             failure = $"page 0 is not a supported Jet 4 MDB or ACCDB database header ({refusal})";
             return false;
@@ -252,7 +260,15 @@ public sealed record DatabaseHeader(TextSortOrder SortOrder)
         ulong current = rule.Read(page0);
         if (current >= ushort.MaxValue)
         {
-            failure = $"page 0 commit counter at offset {rule.Offset} is {current}: wrap past {ushort.MaxValue} is not observed (R-CRASH-1)";
+            if (profile.IsAce)
+            {
+                // evidence/r-large-1/lfm-counter-wrap-accdb (50a4cdfd93.a1; R-LARGE-1 LFM-COUNTER-WRAP):
+                // all three ACCDB Page 0 u16LE commit counters (0x0E00 excl, 0x0E02 shared RW, 0x0E04 shared RO-first)
+                // wrap 0xFFFF -> 0x0100 (base epoch 0x0100, period 65,280, skipping 0x0000..0x00FF).
+                rule.Write(page0, CommitCounterWrapEpoch);
+                return true;
+            }
+            failure = $"page 0 commit counter at offset {rule.Offset} is {current}: Jet 4 MDB wrap past {ushort.MaxValue} is not observed (R-CRASH-1; ACCDB wrap proved in r-large-1/lfm-counter-wrap-accdb 50a4cdfd93.a1)";
             return false;
         }
         rule.Write(page0, current + 1);

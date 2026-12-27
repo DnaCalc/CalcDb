@@ -690,13 +690,20 @@ public sealed class NativeRowAndDataPageTests
         Assert.Equal(0x00, accdb[D.Header.CommitCounter.Offset]);
         Assert.Equal(0x02, accdb[D.Header.CommitCounter.Offset + 1]);
 
-        // Overflow past 65,535 (0xFFFF) is refused and never wraps to 0
-        D.Header.CommitCounter.Write(accdb, ushort.MaxValue);
-        Assert.False(DatabaseHeader.TryIncrementCommitCounter(accdb, D, out string? overflowErr));
-        Assert.Contains("65535", overflowErr);
-        Assert.Equal((ulong)ushort.MaxValue, D.Header.CommitCounter.Read(accdb));
+        // ACCDB wraps 0xFFFE -> 0xFFFF -> 0x0100 -> 0x0101 across all 3 counter slots
+        // (evidence/r-large-1/lfm-counter-wrap-accdb 50a4cdfd93.a1, R-LARGE-1 LFM-COUNTER-WRAP).
+        D.Header.CommitCounter.Write(accdb, 0xFFFE);
+        Assert.True(DatabaseHeader.TryIncrementCommitCounter(accdb, D, out err), err);
+        Assert.Equal(0xFFFFUL, D.Header.CommitCounter.Read(accdb));
+        Assert.True(DatabaseHeader.TryIncrementCommitCounter(accdb, D, out err), err);
+        Assert.Equal(0x0100UL, D.Header.CommitCounter.Read(accdb));
+        Assert.Equal(0x00, accdb[D.Header.CommitCounter.Offset]);
+        Assert.Equal(0x01, accdb[D.Header.CommitCounter.Offset + 1]);
+        Assert.True(DatabaseHeader.TryIncrementCommitCounter(accdb, D, out err), err);
+        Assert.Equal(0x0101UL, D.Header.CommitCounter.Read(accdb));
 
         // Jet 4 MDB uses the same u16LE counter rule (evidence/r-q40-mdb-counter/carry-u16-mdb: 0x01FE -> 0x01FF -> 0x0200 -> 0x0201)
+        // while Jet 4 MDB wrap past 65,535 remains unobserved and is refused.
         byte[] mdb = new byte[D.PageSize];
         D.Header.MagicBytes.CopyTo(mdb);
         D.Header.JetSignature.CopyTo(mdb.AsSpan(D.Header.SignatureOffset));
@@ -771,13 +778,56 @@ public sealed class NativeRowAndDataPageTests
             Assert.Equal(0x0201UL, D.Header.ExclusiveCommitCounter.Read(page0));
             Assert.Equal(0x0101UL, D.Header.CommitCounter.Read(page0));
 
-            // Refuses overflow past 65,535 at exclusive slot 3584 without modifying either slot
-            D.Header.ExclusiveCommitCounter.Write(page0, ushort.MaxValue);
-            Assert.False(DatabaseHeader.TryIncrementCommitCounter(page0, D, exclusive: true, out string? overflowErr));
-            Assert.Contains("3584", overflowErr);
-            Assert.Contains("65535", overflowErr);
-            Assert.Equal((ulong)ushort.MaxValue, D.Header.ExclusiveCommitCounter.Read(page0));
-            Assert.Equal(0x0101UL, D.Header.CommitCounter.Read(page0));
+            if (isAccdb)
+            {
+                // ACCDB wraps 0xFFFE -> 0xFFFF -> 0x0100 -> 0x0101 on all 3 slots without disturbing adjacent slots
+                // (evidence/r-large-1/lfm-counter-wrap-accdb 50a4cdfd93.a1, R-LARGE-1 LFM-COUNTER-WRAP).
+                FieldRule roFirstRule = D.Header.CommitCounterFor(exclusive: false, secondarySlot: true);
+                Assert.Equal(3588, roFirstRule.Offset);
+                D.Header.ExclusiveCommitCounter.Write(page0, 0xFFFE);
+                D.Header.CommitCounter.Write(page0, 0xFFFE);
+                roFirstRule.Write(page0, 0xFFFE);
+
+                // 0x0E00 exclusive slot
+                Assert.True(DatabaseHeader.TryIncrementCommitCounter(page0, D, exclusive: true, out err), err);
+                Assert.Equal(0xFFFFUL, D.Header.ExclusiveCommitCounter.Read(page0));
+                Assert.True(DatabaseHeader.TryIncrementCommitCounter(page0, D, exclusive: true, out err), err);
+                Assert.Equal(0x0100UL, D.Header.ExclusiveCommitCounter.Read(page0));
+                Assert.True(DatabaseHeader.TryIncrementCommitCounter(page0, D, exclusive: true, out err), err);
+                Assert.Equal(0x0101UL, D.Header.ExclusiveCommitCounter.Read(page0));
+                Assert.Equal(0xFFFEUL, D.Header.CommitCounter.Read(page0));
+                Assert.Equal(0xFFFEUL, roFirstRule.Read(page0));
+
+                // 0x0E02 shared RW slot
+                Assert.True(DatabaseHeader.TryIncrementCommitCounter(page0, D, exclusive: false, secondarySlot: false, out err), err);
+                Assert.Equal(0xFFFFUL, D.Header.CommitCounter.Read(page0));
+                Assert.True(DatabaseHeader.TryIncrementCommitCounter(page0, D, exclusive: false, secondarySlot: false, out err), err);
+                Assert.Equal(0x0100UL, D.Header.CommitCounter.Read(page0));
+                Assert.True(DatabaseHeader.TryIncrementCommitCounter(page0, D, exclusive: false, secondarySlot: false, out err), err);
+                Assert.Equal(0x0101UL, D.Header.CommitCounter.Read(page0));
+                Assert.Equal(0x0101UL, D.Header.ExclusiveCommitCounter.Read(page0));
+                Assert.Equal(0xFFFEUL, roFirstRule.Read(page0));
+
+                // 0x0E04 shared RO-first slot
+                Assert.True(DatabaseHeader.TryIncrementCommitCounter(page0, D, exclusive: false, secondarySlot: true, out err), err);
+                Assert.Equal(0xFFFFUL, roFirstRule.Read(page0));
+                Assert.True(DatabaseHeader.TryIncrementCommitCounter(page0, D, exclusive: false, secondarySlot: true, out err), err);
+                Assert.Equal(0x0100UL, roFirstRule.Read(page0));
+                Assert.True(DatabaseHeader.TryIncrementCommitCounter(page0, D, exclusive: false, secondarySlot: true, out err), err);
+                Assert.Equal(0x0101UL, roFirstRule.Read(page0));
+                Assert.Equal(0x0101UL, D.Header.ExclusiveCommitCounter.Read(page0));
+                Assert.Equal(0x0101UL, D.Header.CommitCounter.Read(page0));
+            }
+            else
+            {
+                // Jet 4 MDB refuses unprobed overflow past 65,535 at exclusive slot 3584 without modifying either slot.
+                D.Header.ExclusiveCommitCounter.Write(page0, ushort.MaxValue);
+                Assert.False(DatabaseHeader.TryIncrementCommitCounter(page0, D, exclusive: true, out string? overflowErr));
+                Assert.Contains("3584", overflowErr);
+                Assert.Contains("65535", overflowErr);
+                Assert.Equal((ulong)ushort.MaxValue, D.Header.ExclusiveCommitCounter.Read(page0));
+                Assert.Equal(0x0101UL, D.Header.CommitCounter.Read(page0));
+            }
         }
 
         // Jet 3 refused without modifying offset 3584

@@ -29,94 +29,94 @@ internal static unsafe class OdbcDriver
         switch (handleType)
         {
             case SQL_HANDLE_ENV:
-            {
-                if (inputHandle != SQL_NULL_HANDLE)
                 {
-                    return SQL_INVALID_HANDLE;
+                    if (inputHandle != SQL_NULL_HANDLE)
+                    {
+                        return SQL_INVALID_HANDLE;
+                    }
+                    OdbcEnvironmentHandle env = new(Handles.AllocateValue(SQL_HANDLE_ENV));
+                    Handles.Register(env);
+                    *outputHandlePtr = env.HandleValue;
+                    return SQL_SUCCESS;
                 }
-                OdbcEnvironmentHandle env = new(Handles.AllocateValue(SQL_HANDLE_ENV));
-                Handles.Register(env);
-                *outputHandlePtr = env.HandleValue;
-                return SQL_SUCCESS;
-            }
 
             case SQL_HANDLE_DBC:
-            {
-                if (!Handles.TryGet(SQL_HANDLE_ENV, inputHandle, out OdbcEnvironmentHandle? env) || env is null)
                 {
-                    return SQL_INVALID_HANDLE;
-                }
-                env.Diagnostics.Clear();
-                env.LastRefusalReason = null;
+                    if (!Handles.TryGet(SQL_HANDLE_ENV, inputHandle, out OdbcEnvironmentHandle? env) || env is null)
+                    {
+                        return SQL_INVALID_HANDLE;
+                    }
+                    env.Diagnostics.Clear();
+                    env.LastRefusalReason = null;
 
-                if (env.OdbcVersion is null)
-                {
-                    return env.Diagnostics.PostError(
-                        "HY010",
-                        0,
-                        "Function sequence error: SQL_ATTR_ODBC_VERSION must be set before allocating a connection handle.");
-                }
+                    if (env.OdbcVersion is null)
+                    {
+                        return env.Diagnostics.PostError(
+                            "HY010",
+                            0,
+                            "Function sequence error: SQL_ATTR_ODBC_VERSION must be set before allocating a connection handle.");
+                    }
 
-                OdbcConnectionHandle dbc = new(Handles.AllocateValue(SQL_HANDLE_DBC), env);
-                Handles.Register(dbc);
-                env.RegisterConnection(dbc);
-                *outputHandlePtr = dbc.HandleValue;
-                return SQL_SUCCESS;
-            }
+                    OdbcConnectionHandle dbc = new(Handles.AllocateValue(SQL_HANDLE_DBC), env);
+                    Handles.Register(dbc);
+                    env.RegisterConnection(dbc);
+                    *outputHandlePtr = dbc.HandleValue;
+                    return SQL_SUCCESS;
+                }
 
             case SQL_HANDLE_STMT:
-            {
-                if (!Handles.TryGet(SQL_HANDLE_DBC, inputHandle, out OdbcConnectionHandle? dbc) || dbc is null)
                 {
-                    return SQL_INVALID_HANDLE;
-                }
-                dbc.Diagnostics.Clear();
-                dbc.LastRefusalReason = null;
+                    if (!Handles.TryGet(SQL_HANDLE_DBC, inputHandle, out OdbcConnectionHandle? dbc) || dbc is null)
+                    {
+                        return SQL_INVALID_HANDLE;
+                    }
+                    dbc.Diagnostics.Clear();
+                    dbc.LastRefusalReason = null;
 
-                if (dbc.State == OdbcConnectionState.Allocated)
-                {
-                    return dbc.Diagnostics.PostError("08003", 0, "Connection not open.");
-                }
-                if (dbc.State == OdbcConnectionState.Unresolved)
-                {
-                    return dbc.Diagnostics.PostError("HY010", 0, "Function sequence error: connection is in an unresolved state.");
-                }
+                    if (dbc.State == OdbcConnectionState.Allocated)
+                    {
+                        return dbc.Diagnostics.PostError("08003", 0, "Connection not open.");
+                    }
+                    if (dbc.State == OdbcConnectionState.Unresolved)
+                    {
+                        return dbc.Diagnostics.PostError("HY010", 0, "Function sequence error: connection is in an unresolved state.");
+                    }
 
-                OdbcStatementHandle stmt = new(Handles.AllocateValue(SQL_HANDLE_STMT), dbc, Handles);
-                Handles.Register(stmt);
-                dbc.RegisterStatement(stmt);
-                *outputHandlePtr = stmt.HandleValue;
-                return SQL_SUCCESS;
-            }
+                    OdbcStatementHandle stmt = new(Handles.AllocateValue(SQL_HANDLE_STMT), dbc, Handles);
+                    Handles.Register(stmt);
+                    dbc.RegisterStatement(stmt);
+                    *outputHandlePtr = stmt.HandleValue;
+                    return SQL_SUCCESS;
+                }
 
             case SQL_HANDLE_DESC:
-            {
-                if (!Handles.TryGet(SQL_HANDLE_DBC, inputHandle, out OdbcConnectionHandle? dbc) || dbc is null)
                 {
-                    return SQL_INVALID_HANDLE;
-                }
-                dbc.Diagnostics.Clear();
-                dbc.LastRefusalReason = null;
+                    if (!Handles.TryGet(SQL_HANDLE_DBC, inputHandle, out OdbcConnectionHandle? dbc) || dbc is null)
+                    {
+                        return SQL_INVALID_HANDLE;
+                    }
+                    dbc.Diagnostics.Clear();
+                    dbc.LastRefusalReason = null;
 
-                if (dbc.State == OdbcConnectionState.Allocated)
-                {
-                    return dbc.Diagnostics.PostError("08003", 0, "Connection not open.");
-                }
-                if (dbc.State == OdbcConnectionState.Unresolved)
-                {
-                    return dbc.Diagnostics.PostError("HY010", 0, "Function sequence error: connection is in an unresolved state.");
-                }
+                    if (dbc.State == OdbcConnectionState.Allocated)
+                    {
+                        return dbc.Diagnostics.PostError("08003", 0, "Connection not open.");
+                    }
+                    if (dbc.State == OdbcConnectionState.Unresolved)
+                    {
+                        return dbc.Diagnostics.PostError("HY010", 0, "Function sequence error: connection is in an unresolved state.");
+                    }
 
-                OdbcDescriptorHandle desc = new(
-                    Handles.AllocateValue(SQL_HANDLE_DESC),
-                    dbc,
-                    ownerStatement: null,
-                    OdbcDescriptorKind.ExplicitApp);
-                Handles.Register(desc);
-                dbc.RegisterExplicitDescriptor(desc);
-                *outputHandlePtr = desc.HandleValue;
-                return SQL_SUCCESS;
-            }
+                    OdbcDescriptorHandle desc = new(
+                        Handles.AllocateValue(SQL_HANDLE_DESC),
+                        dbc,
+                        ownerStatement: null,
+                        OdbcDescriptorKind.ExplicitApp);
+                    Handles.Register(desc);
+                    dbc.RegisterExplicitDescriptor(desc);
+                    *outputHandlePtr = desc.HandleValue;
+                    return SQL_SUCCESS;
+                }
 
             default:
                 return SQL_INVALID_HANDLE;
@@ -128,87 +128,87 @@ internal static unsafe class OdbcDriver
         switch (handleType)
         {
             case SQL_HANDLE_ENV:
-            {
-                if (!Handles.TryGet(SQL_HANDLE_ENV, handle, out OdbcEnvironmentHandle? env) || env is null)
                 {
-                    return SQL_INVALID_HANDLE;
+                    if (!Handles.TryGet(SQL_HANDLE_ENV, handle, out OdbcEnvironmentHandle? env) || env is null)
+                    {
+                        return SQL_INVALID_HANDLE;
+                    }
+                    env.Diagnostics.Clear();
+                    if (env.HasLiveConnections)
+                    {
+                        return env.Diagnostics.PostError(
+                            "HY010",
+                            0,
+                            "Function sequence error: environment still has allocated connection handles.");
+                    }
+                    Handles.Unregister(env);
+                    return SQL_SUCCESS;
                 }
-                env.Diagnostics.Clear();
-                if (env.HasLiveConnections)
-                {
-                    return env.Diagnostics.PostError(
-                        "HY010",
-                        0,
-                        "Function sequence error: environment still has allocated connection handles.");
-                }
-                Handles.Unregister(env);
-                return SQL_SUCCESS;
-            }
 
             case SQL_HANDLE_DBC:
-            {
-                if (!Handles.TryGet(SQL_HANDLE_DBC, handle, out OdbcConnectionHandle? dbc) || dbc is null)
                 {
-                    return SQL_INVALID_HANDLE;
+                    if (!Handles.TryGet(SQL_HANDLE_DBC, handle, out OdbcConnectionHandle? dbc) || dbc is null)
+                    {
+                        return SQL_INVALID_HANDLE;
+                    }
+                    dbc.Diagnostics.Clear();
+                    if (dbc.State != OdbcConnectionState.Allocated)
+                    {
+                        return dbc.Diagnostics.PostError(
+                            "HY010",
+                            0,
+                            "Function sequence error: connection is still open; call SQLDisconnect before SQLFreeHandle.");
+                    }
+                    if (dbc.HasLiveChildren)
+                    {
+                        return dbc.Diagnostics.PostError(
+                            "HY010",
+                            0,
+                            "Function sequence error: connection still has allocated child handles.");
+                    }
+                    dbc.ParentEnvironment.UnregisterConnection(dbc);
+                    Handles.Unregister(dbc);
+                    return SQL_SUCCESS;
                 }
-                dbc.Diagnostics.Clear();
-                if (dbc.State != OdbcConnectionState.Allocated)
-                {
-                    return dbc.Diagnostics.PostError(
-                        "HY010",
-                        0,
-                        "Function sequence error: connection is still open; call SQLDisconnect before SQLFreeHandle.");
-                }
-                if (dbc.HasLiveChildren)
-                {
-                    return dbc.Diagnostics.PostError(
-                        "HY010",
-                        0,
-                        "Function sequence error: connection still has allocated child handles.");
-                }
-                dbc.ParentEnvironment.UnregisterConnection(dbc);
-                Handles.Unregister(dbc);
-                return SQL_SUCCESS;
-            }
 
             case SQL_HANDLE_STMT:
-            {
-                if (!Handles.TryGet(SQL_HANDLE_STMT, handle, out OdbcStatementHandle? stmt) || stmt is null)
                 {
-                    return SQL_INVALID_HANDLE;
+                    if (!Handles.TryGet(SQL_HANDLE_STMT, handle, out OdbcStatementHandle? stmt) || stmt is null)
+                    {
+                        return SQL_INVALID_HANDLE;
+                    }
+                    stmt.Diagnostics.Clear();
+                    if (stmt.State == OdbcStatementState.SuspendedUnresolved || stmt.HasActiveOperation)
+                    {
+                        return stmt.Diagnostics.PostError(
+                            "HY010",
+                            0,
+                            "Function sequence error: statement has an active or unresolved operation.");
+                    }
+                    stmt.ParentConnection.UnregisterStatement(stmt);
+                    stmt.FreeOwnedResources(Handles);
+                    return SQL_SUCCESS;
                 }
-                stmt.Diagnostics.Clear();
-                if (stmt.State == OdbcStatementState.SuspendedUnresolved || stmt.HasActiveOperation)
-                {
-                    return stmt.Diagnostics.PostError(
-                        "HY010",
-                        0,
-                        "Function sequence error: statement has an active or unresolved operation.");
-                }
-                stmt.ParentConnection.UnregisterStatement(stmt);
-                stmt.FreeOwnedResources(Handles);
-                return SQL_SUCCESS;
-            }
 
             case SQL_HANDLE_DESC:
-            {
-                if (!Handles.TryGet(SQL_HANDLE_DESC, handle, out OdbcDescriptorHandle? desc) || desc is null)
                 {
-                    return SQL_INVALID_HANDLE;
+                    if (!Handles.TryGet(SQL_HANDLE_DESC, handle, out OdbcDescriptorHandle? desc) || desc is null)
+                    {
+                        return SQL_INVALID_HANDLE;
+                    }
+                    desc.Diagnostics.Clear();
+                    if (desc.IsAutomatic)
+                    {
+                        return desc.Diagnostics.PostError(
+                            "HY017",
+                            0,
+                            "Invalid use of an automatically allocated descriptor handle.");
+                    }
+                    desc.RevertAllAssociatedStatements();
+                    desc.ParentConnection.UnregisterExplicitDescriptor(desc);
+                    Handles.Unregister(desc);
+                    return SQL_SUCCESS;
                 }
-                desc.Diagnostics.Clear();
-                if (desc.IsAutomatic)
-                {
-                    return desc.Diagnostics.PostError(
-                        "HY017",
-                        0,
-                        "Invalid use of an automatically allocated descriptor handle.");
-                }
-                desc.RevertAllAssociatedStatements();
-                desc.ParentConnection.UnregisterExplicitDescriptor(desc);
-                Handles.Unregister(desc);
-                return SQL_SUCCESS;
-            }
 
             default:
                 return SQL_INVALID_HANDLE;
@@ -1332,6 +1332,8 @@ internal static unsafe class OdbcDriver
                 return SQL_SUCCESS;
 
             // Cursor / statement attributes (cannot change cursor configuration while a cursor is open).
+            // W-L6 / R-ODBC-1 / BUG-ODBC-ATTR-EFFECTS: refuse non-default values for unimplemented statement
+            // attributes with HYC00 (Optional feature not implemented) rather than silently storing them.
             case SQL_ATTR_CURSOR_TYPE:
                 if (stmt.State == OdbcStatementState.CursorOpen)
                 {
@@ -1341,6 +1343,14 @@ internal static unsafe class OdbcDriver
                     cursorType is not (SQL_CURSOR_FORWARD_ONLY or SQL_CURSOR_KEYSET_DRIVEN or SQL_CURSOR_DYNAMIC or SQL_CURSOR_STATIC))
                 {
                     return stmt.Diagnostics.PostError("HY024", 0, $"Invalid SQL_ATTR_CURSOR_TYPE value {rawULen}.");
+                }
+                if (cursorType is SQL_CURSOR_KEYSET_DRIVEN or SQL_CURSOR_DYNAMIC)
+                {
+                    stmt.LastRefusalReason = $"NotModelled.OdbcStmtAttrCursorType({cursorType})";
+                    return stmt.Diagnostics.PostError(
+                        "HYC00",
+                        0,
+                        $"SQL_ATTR_CURSOR_TYPE value {cursorType} is not implemented; only SQL_CURSOR_FORWARD_ONLY and SQL_CURSOR_STATIC are supported.");
                 }
                 stmt.CursorType = cursorType;
                 stmt.CursorScrollable = cursorType == SQL_CURSOR_FORWARD_ONLY ? SQL_NONSCROLLABLE : SQL_SCROLLABLE;
@@ -1370,7 +1380,15 @@ internal static unsafe class OdbcDriver
                 {
                     return stmt.Diagnostics.PostError("HY024", 0, $"Invalid SQL_ATTR_CURSOR_SENSITIVITY value {rawULen}.");
                 }
-                stmt.CursorSensitivity = sensitivity;
+                if (sensitivity != SQL_UNSPECIFIED)
+                {
+                    stmt.LastRefusalReason = $"NotModelled.OdbcStmtAttrCursorSensitivity({sensitivity})";
+                    return stmt.Diagnostics.PostError(
+                        "HYC00",
+                        0,
+                        $"SQL_ATTR_CURSOR_SENSITIVITY value {sensitivity} is not implemented; only SQL_UNSPECIFIED is supported.");
+                }
+                stmt.CursorSensitivity = SQL_UNSPECIFIED;
                 return SQL_SUCCESS;
 
             case SQL_ATTR_CONCURRENCY:
@@ -1383,7 +1401,15 @@ internal static unsafe class OdbcDriver
                 {
                     return stmt.Diagnostics.PostError("HY024", 0, $"Invalid SQL_ATTR_CONCURRENCY value {rawULen}.");
                 }
-                stmt.Concurrency = concurrency;
+                if (concurrency != SQL_CONCUR_READ_ONLY)
+                {
+                    stmt.LastRefusalReason = $"NotModelled.OdbcStmtAttrConcurrency({concurrency})";
+                    return stmt.Diagnostics.PostError(
+                        "HYC00",
+                        0,
+                        $"SQL_ATTR_CONCURRENCY value {concurrency} is not implemented; only SQL_CONCUR_READ_ONLY is supported.");
+                }
+                stmt.Concurrency = SQL_CONCUR_READ_ONLY;
                 return SQL_SUCCESS;
 
             case SQL_ATTR_MAX_ROWS:
@@ -1391,7 +1417,15 @@ internal static unsafe class OdbcDriver
                 return SQL_SUCCESS;
 
             case SQL_ATTR_MAX_LENGTH:
-                stmt.MaxLength = rawULen;
+                if (rawULen != 0)
+                {
+                    stmt.LastRefusalReason = $"NotModelled.OdbcStmtAttrMaxLength({rawULen})";
+                    return stmt.Diagnostics.PostError(
+                        "HYC00",
+                        0,
+                        $"Non-zero SQL_ATTR_MAX_LENGTH ({rawULen}) is not implemented; only 0 (no limit) is supported.");
+                }
+                stmt.MaxLength = 0;
                 return SQL_SUCCESS;
 
             case SQL_ATTR_NOSCAN:
@@ -1400,11 +1434,27 @@ internal static unsafe class OdbcDriver
                 {
                     return stmt.Diagnostics.PostError("HY024", 0, $"Invalid SQL_ATTR_NOSCAN value {rawULen}.");
                 }
-                stmt.Noscan = noscan;
+                if (noscan == SQL_NOSCAN_ON)
+                {
+                    stmt.LastRefusalReason = "NotModelled.OdbcStmtAttrNoscan";
+                    return stmt.Diagnostics.PostError(
+                        "HYC00",
+                        0,
+                        "SQL_ATTR_NOSCAN = SQL_NOSCAN_ON is not implemented; only SQL_NOSCAN_OFF is supported.");
+                }
+                stmt.Noscan = SQL_NOSCAN_OFF;
                 return SQL_SUCCESS;
 
             case SQL_ATTR_QUERY_TIMEOUT:
-                stmt.QueryTimeout = rawULen;
+                if (rawULen != 0)
+                {
+                    stmt.LastRefusalReason = $"NotModelled.OdbcStmtAttrQueryTimeout({rawULen})";
+                    return stmt.Diagnostics.PostError(
+                        "HYC00",
+                        0,
+                        $"Non-zero SQL_ATTR_QUERY_TIMEOUT ({rawULen}) is not implemented; only 0 (no timeout) is supported.");
+                }
+                stmt.QueryTimeout = 0;
                 return SQL_SUCCESS;
 
             case SQL_ATTR_RETRIEVE_DATA:
@@ -1426,7 +1476,15 @@ internal static unsafe class OdbcDriver
                 {
                     return stmt.Diagnostics.PostError("HY024", 0, $"Invalid SQL_ATTR_USE_BOOKMARKS value {rawULen}.");
                 }
-                stmt.UseBookmarks = useBookmarks;
+                if (useBookmarks != SQL_UB_OFF)
+                {
+                    stmt.LastRefusalReason = $"NotModelled.OdbcStmtAttrUseBookmarks({useBookmarks})";
+                    return stmt.Diagnostics.PostError(
+                        "HYC00",
+                        0,
+                        $"SQL_ATTR_USE_BOOKMARKS value {useBookmarks} is not implemented; only SQL_UB_OFF is supported.");
+                }
+                stmt.UseBookmarks = SQL_UB_OFF;
                 return SQL_SUCCESS;
 
             case SQL_ATTR_ENABLE_AUTO_IPD:
@@ -1470,11 +1528,27 @@ internal static unsafe class OdbcDriver
                 return stmt.Diagnostics.PostError("HY024", 0, $"Invalid SQL_ATTR_ASYNC_ENABLE value {asyncEnable}.");
 
             case SQL_ATTR_FETCH_BOOKMARK_PTR:
-                stmt.FetchBookmarkPtr = rawPtr;
+                if (rawPtr != 0)
+                {
+                    stmt.LastRefusalReason = "NotModelled.OdbcStmtAttrFetchBookmarkPtr";
+                    return stmt.Diagnostics.PostError(
+                        "HYC00",
+                        0,
+                        "Non-null SQL_ATTR_FETCH_BOOKMARK_PTR is not implemented; bookmark fetch is not supported.");
+                }
+                stmt.FetchBookmarkPtr = 0;
                 return SQL_SUCCESS;
 
             case SQL_ATTR_KEYSET_SIZE:
-                stmt.KeysetSize = rawULen;
+                if (rawULen != 0)
+                {
+                    stmt.LastRefusalReason = $"NotModelled.OdbcStmtAttrKeysetSize({rawULen})";
+                    return stmt.Diagnostics.PostError(
+                        "HYC00",
+                        0,
+                        $"Non-zero SQL_ATTR_KEYSET_SIZE ({rawULen}) is not implemented; keyset cursors are not supported.");
+                }
+                stmt.KeysetSize = 0;
                 return SQL_SUCCESS;
 
             case SQL_ATTR_SIMULATE_CURSOR:
@@ -1487,7 +1561,15 @@ internal static unsafe class OdbcDriver
                 {
                     return stmt.Diagnostics.PostError("HY024", 0, $"Invalid SQL_ATTR_SIMULATE_CURSOR value {rawULen}.");
                 }
-                stmt.SimulateCursor = simCursor;
+                if (simCursor != SQL_SC_NON_UNIQUE)
+                {
+                    stmt.LastRefusalReason = $"NotModelled.OdbcStmtAttrSimulateCursor({simCursor})";
+                    return stmt.Diagnostics.PostError(
+                        "HYC00",
+                        0,
+                        $"SQL_ATTR_SIMULATE_CURSOR value {simCursor} is not implemented; only SQL_SC_NON_UNIQUE is supported.");
+                }
+                stmt.SimulateCursor = SQL_SC_NON_UNIQUE;
                 return SQL_SUCCESS;
 
             case SQL_ATTR_ROW_NUMBER:

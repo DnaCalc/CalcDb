@@ -1311,8 +1311,10 @@ internal sealed class MemoryRowSource : IAdoRowSource
     private bool _consumedDeferredSeekError;
     private List<MemoryCell[]>? _pendingRows;
     private CancellationTokenSource? _fetchCts;
+    private ExecutionContext? _capturedContext;
     private Task? _fetchTask;
     private bool _fetchComplete = true;
+    private bool _observedFetchingState;
     private readonly IReadOnlyList<string> _heldTables;
     private readonly PersistedColumn[]? _persistColumns;
     private int _current = -1;
@@ -1357,9 +1359,8 @@ internal sealed class MemoryRowSource : IAdoRowSource
         {
             _pendingRows = pendingAsyncRows;
             _fetchComplete = false;
-            var cts = new CancellationTokenSource();
-            _fetchCts = cts;
-            _fetchTask = Task.Run(() => CompleteAsyncFetch(cts.Token));
+            _observedFetchingState = false;
+            _capturedContext = ExecutionContext.Capture();
         }
     }
 
@@ -1374,6 +1375,58 @@ internal sealed class MemoryRowSource : IAdoRowSource
         }
     }
 
+    /// <summary>
+    /// Deterministic progress observation for <c>Recordset.State</c> (<c>W-09/async-operation-semantics</c>):
+    /// returns <see langword="true"/> on the initial read so callers observe <c>adStateFetching (9)</c> without
+    /// racing an immediate <c>RecordCount</c> probe or parking any ThreadPool thread; a subsequent <c>State</c>
+    /// read without an intervening <c>RecordCount</c> completes deterministically unless paused by
+    /// <see cref="AdoAsyncTestHooks"/>.
+    /// </summary>
+    public bool ObserveFetchingState()
+    {
+        lock (_fetchGate)
+        {
+            if (_fetchComplete)
+            {
+                return false;
+            }
+            if (!_observedFetchingState)
+            {
+                _observedFetchingState = true;
+                return true;
+            }
+            if (_fetchTask is null)
+            {
+                if (AdoAsyncTestHooks.IsPaused)
+                {
+                    StartBackgroundMergeLocked();
+                    return true;
+                }
+                MergePendingRowsLocked();
+                return false;
+            }
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Deterministic progress observation for <c>Recordset.RecordCount</c> (<c>W-09/async-operation-semantics</c>):
+    /// returns the currently fetched row count and lazily schedules the background merge of remaining rows without
+    /// any wall-clock sleep or eagerly parked ThreadPool thread.
+    /// </summary>
+    public int ObserveRecordCount()
+    {
+        lock (_fetchGate)
+        {
+            int count = _rows.Count;
+            if (!_fetchComplete && _fetchTask is null)
+            {
+                StartBackgroundMergeLocked();
+            }
+            return count;
+        }
+    }
+
     public void EnsureFetchComplete()
     {
         Task? task;
@@ -1383,35 +1436,84 @@ internal sealed class MemoryRowSource : IAdoRowSource
             {
                 return;
             }
+            if (_fetchTask is null && !AdoAsyncTestHooks.IsPaused)
+            {
+                MergePendingRowsLocked();
+                return;
+            }
+            StartBackgroundMergeLocked();
             task = _fetchTask;
         }
         task?.GetAwaiter().GetResult();
+    }
+
+    private void StartBackgroundMergeLocked()
+    {
+        if (_fetchComplete || _fetchTask is not null)
+        {
+            return;
+        }
+        var cts = new CancellationTokenSource();
+        ExecutionContext? captured = _capturedContext;
+        _capturedContext = null;
+        _fetchCts = cts;
+        _fetchTask = Task.Run(() =>
+        {
+            try
+            {
+                if (captured is not null)
+                {
+                    ExecutionContext.Run(captured, static state =>
+                    {
+                        (MemoryRowSource self, CancellationToken token) = ((MemoryRowSource, CancellationToken))state!;
+                        self.CompleteAsyncFetch(token);
+                    }, (this, cts.Token));
+                }
+                else
+                {
+                    CompleteAsyncFetch(cts.Token);
+                }
+            }
+            finally
+            {
+                captured?.Dispose();
+            }
+        });
+    }
+
+    private void MergePendingRowsLocked()
+    {
+        if (_pendingRows is { Count: > 0 } remaining)
+        {
+            _rows.AddRange(remaining);
+            remaining.Clear();
+            _pendingRows = null;
+        }
+        _fetchComplete = true;
+        _capturedContext?.Dispose();
+        _capturedContext = null;
     }
 
     private void CompleteAsyncFetch(CancellationToken ct)
     {
         try
         {
-            // Yield long enough that an immediate Recordset.State / RecordCount probe observes adStateFetching (9)
-            // and partial fetched count, then complete cleanly well within oracle's 200ms pause window.
-            if (!AdoAsyncTestHooks.WaitIfPaused(ct))
-            {
-                ct.WaitHandle.WaitOne(35);
-            }
+            AdoAsyncTestHooks.WaitIfPaused(ct);
             if (ct.IsCancellationRequested)
             {
                 return;
             }
             lock (_fetchGate)
             {
-                if (!_fetchComplete && _pendingRows is { Count: > 0 } remaining)
+                if (ct.IsCancellationRequested || _fetchComplete)
                 {
-                    _rows.AddRange(remaining);
-                    remaining.Clear();
-                    _pendingRows = null;
+                    return;
                 }
-                _fetchComplete = true;
+                MergePendingRowsLocked();
             }
+        }
+        catch (OperationCanceledException)
+        {
         }
         catch (ObjectDisposedException)
         {
@@ -1798,12 +1900,15 @@ internal sealed class MemoryRowSource : IAdoRowSource
     {
         CancellationTokenSource? cts;
         Task? task;
+        ExecutionContext? captured;
         lock (_fetchGate)
         {
             cts = _fetchCts;
             task = _fetchTask;
+            captured = _capturedContext;
             _fetchCts = null;
             _fetchTask = null;
+            _capturedContext = null;
         }
         if (cts is not null)
         {
@@ -1811,6 +1916,7 @@ internal sealed class MemoryRowSource : IAdoRowSource
             task?.GetAwaiter().GetResult();
             cts.Dispose();
         }
+        captured?.Dispose();
         lock (_fetchGate)
         {
             DisposeRows(_rows);
@@ -2975,7 +3081,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         {
             return stillExecuting ? Int32(4) : CallResult.Fail(failure!);
         }
-        if (IsOpen && _rows is MemoryRowSource { IsFetching: true })
+        if (IsOpen && _rows is MemoryRowSource mem && mem.ObserveFetchingState())
         {
             return Int32(1 | 8);
         }
@@ -7047,7 +7153,17 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 "NotModelled.AdoDeferredRowErrorBookmarkOrCount",
                 "Reading RecordCount on a server static Recordset with deferred WHERE row errors has no retained ACE record"));
         }
-        int count = (_hasBookmarks || _schemaExactRecordCount) && ViewKnownCount >= 0 ? ViewKnownCount : -1;
+        int count = -1;
+        if (_hasBookmarks || _schemaExactRecordCount)
+        {
+            int knownCount = _viewMap is null && _rows is MemoryRowSource memCount
+                ? memCount.ObserveRecordCount()
+                : ViewKnownCount;
+            if (knownCount >= 0)
+            {
+                count = knownCount;
+            }
+        }
         if (count > 0 && _rows is KeysetRowSource { HasUnconsumedDeletedCurrent: true } ksDeleted
             && (_viewMap is null || Array.IndexOf(_viewMap, ksDeleted.CurrentIndex) >= 0))
         {

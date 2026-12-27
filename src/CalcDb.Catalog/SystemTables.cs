@@ -286,15 +286,87 @@ public static class AttachmentBlobCodec
     /// <summary>Strict upper bound (64 MiB) on decompressed attachment payloads (R-COMPLEX-1, R-MALFORMED-1, BUG-CRB-033).</summary>
     public const int MaxDecompressedBytes = 64 * 1024 * 1024;
 
+    /// <summary>
+    /// Encodes a file into an ACCDB attachment <c>FileData</c> blob, enforcing the same
+    /// <see cref="MaxDecompressedBytes"/> (64 MiB) decoded-payload ceiling as <see cref="TryDecodeForDaoValue"/>
+    /// before reading or staging file bytes (R-COMPLEX-1, BUG-ATTACHMENT-ROUNDTRIP).
+    /// </summary>
     public static byte[] EncodeFromFile(string filePath, out string fileName, out string fileType)
     {
-        byte[] rawFile = File.ReadAllBytes(filePath);
         fileName = Path.GetFileName(filePath);
         fileType = Path.GetExtension(filePath).TrimStart('.');
 
-        int extCharsWithNul = fileType.Length + 1;
-        int headerLen = 12 + (extCharsWithNul * 2);
-        byte[] uncompressed = new byte[headerLen + rawFile.Length];
+        long extCharsWithNul = (long)fileType.Length + 1L;
+        long headerLenLong = 12L + (extCharsWithNul * 2L);
+        if (headerLenLong > MaxDecompressedBytes)
+        {
+            throw new AttachmentBlobCorruptionException(
+                $"NotModelled.AttachmentBlobTooLarge: attachment '{fileName}' header length ({headerLenLong} bytes) exceeds maximum {MaxDecompressedBytes} bytes");
+        }
+        int headerLen = (int)headerLenLong;
+        int maxRawBytes = MaxDecompressedBytes - headerLen;
+
+        // Open with FileShare.Read (matching File.ReadAllBytes) and validate stream length BEFORE allocating payload memory.
+        using var stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        long initialLength = stream.Length;
+        if (initialLength > maxRawBytes)
+        {
+            long declaredUncompressed = headerLenLong + initialLength;
+            throw new AttachmentBlobCorruptionException(
+                $"NotModelled.AttachmentBlobTooLarge: attachment '{fileName}' uncompressed length ({declaredUncompressed} bytes) exceeds maximum {MaxDecompressedBytes} bytes");
+        }
+
+        int expectedRaw = (int)initialLength;
+        byte[] uncompressed = new byte[headerLen + expectedRaw];
+        int totalRead = 0;
+        while (totalRead < expectedRaw)
+        {
+            int read = stream.Read(uncompressed, headerLen + totalRead, expectedRaw - totalRead);
+            if (read == 0)
+            {
+                break;
+            }
+            totalRead += read;
+        }
+
+        // Guard against concurrent file growth past initialLength (and strictly bound at maxRawBytes).
+        int extraByte = stream.ReadByte();
+        if (extraByte != -1)
+        {
+            if (totalRead >= maxRawBytes)
+            {
+                throw new AttachmentBlobCorruptionException(
+                    $"NotModelled.AttachmentBlobTooLarge: attachment '{fileName}' uncompressed length exceeds maximum {MaxDecompressedBytes} bytes");
+            }
+            using var grown = new MemoryStream(Math.Min(headerLen + totalRead + 4096, MaxDecompressedBytes));
+            grown.Write(uncompressed, 0, headerLen + totalRead);
+            grown.WriteByte((byte)extraByte);
+            totalRead++;
+            byte[] chunk = new byte[8192];
+            while (true)
+            {
+                int remaining = maxRawBytes - totalRead;
+                int toRead = Math.Min(chunk.Length, remaining + 1);
+                int read = stream.Read(chunk, 0, toRead);
+                if (read == 0)
+                {
+                    break;
+                }
+                if (read > remaining)
+                {
+                    throw new AttachmentBlobCorruptionException(
+                        $"NotModelled.AttachmentBlobTooLarge: attachment '{fileName}' uncompressed length exceeds maximum {MaxDecompressedBytes} bytes");
+                }
+                grown.Write(chunk, 0, read);
+                totalRead += read;
+            }
+            uncompressed = grown.ToArray();
+        }
+        else if (totalRead < expectedRaw)
+        {
+            Array.Resize(ref uncompressed, headerLen + totalRead);
+        }
+
         BinaryPrimitives.WriteUInt32LittleEndian(uncompressed.AsSpan(0, 4), (uint)headerLen);
         BinaryPrimitives.WriteUInt32LittleEndian(uncompressed.AsSpan(4, 4), 1u);
         BinaryPrimitives.WriteUInt32LittleEndian(uncompressed.AsSpan(8, 4), (uint)extCharsWithNul);
@@ -303,7 +375,6 @@ public static class AttachmentBlobCodec
             Encoding.Unicode.GetBytes(fileType, uncompressed.AsSpan(12, fileType.Length * 2));
         }
         // Final 2 bytes of header are already 0 (UTF-16LE NUL).
-        rawFile.CopyTo(uncompressed.AsSpan(headerLen));
 
         if (fileType.Equals("zip", StringComparison.OrdinalIgnoreCase))
         {
