@@ -38,8 +38,19 @@ public static class LocaleTextKeys
     public const ushort FrenchId = 1036;      // 0x040C
     public const ushort DutchId = 1043;       // 0x0413
     public const ushort InvalidId = 0xFFFF;
+    public const ushort UnsupportedLang9999Id = 0x9999;
 
     internal readonly record struct OverrideWeight(byte Primary0, byte Primary1, byte PrimaryLength, byte Secondary, int AdvanceChars, byte Primary2 = 0, byte SecondaryCount = 1);
+
+    /// <summary>
+    /// Whether <paramref name="order"/> is the recorded catalog-only unsupported-OS LANGID sentinel (<c>0x9999/0</c> in
+    /// <c>evidence/r-q109-ready-gate/sort-memo-indexing-and-collation-corners-accdb-mdb</c> <c>88d96758fb.a1</c>
+    /// <c>lang-9999.accdb</c>) whose <c>MSysObjects</c> ASCII keys use General-Legacy weights while user-table
+    /// collation/indexing is unsupported by the operating system (ACE 3228). (<c>0xFFFF/0</c> remains in
+    /// <see cref="IsSupported"/> for <c>r-q62</c>/<c>r-q101</c> corpus validation.)
+    /// </summary>
+    public static bool IsCatalogOnlyUnsupportedSentinel(TextSortOrder order) =>
+        order is { Reserved: 0, Version: 0, Identifier: UnsupportedLang9999Id };
 
     /// <summary>Whether <paramref name="order"/> is one of the recorded version-0 non-General sort orders.</summary>
     public static bool IsSupported(TextSortOrder order) =>
@@ -129,7 +140,7 @@ public static class LocaleTextKeys
         {
             return IndexKeys.TryWriteField(destination, new FieldKeyCodec(NativeTypes.Text, general), ascending, KeyValue.OfText(text.ToArray()), out written, extent);
         }
-        if (!IsSupported(order))
+        if (!IsCatalogSupported(order))
         {
             return false;
         }
@@ -900,4 +911,14 @@ public static class LocaleTextKeys
             or 'm' or 'M' or 'n' or 'N' or 'o' or 'O' or 'p' or 'P' or 'q' or 'Q'
             or 'r' or 'R' or 's' or 'S' or 't' or 'T' or 'u' or 'U' or 'x' or 'X'
             or 'y' or 'Y';
+
+    /// <summary>
+    /// Whether <paramref name="order"/> can encode ASCII catalog keys (<c>MSysObjects.ParentIdName</c>, logical index
+    /// name ordering): includes <see cref="IsSupported"/> plus the unsupported-OS-locale sentinel <c>0x9999/0</c>
+    /// (<c>evidence/r-q109-ready-gate/sort-memo-indexing-and-collation-corners-accdb-mdb</c> <c>88d96758fb.a1</c>
+    /// <c>lang-9999.accdb</c> page 7). User-table text indexing/sorting remains excluded via
+    /// <see cref="IsCatalogOnlyUnsupportedSentinel"/>.
+    /// </summary>
+    public static bool IsCatalogSupported(TextSortOrder order) =>
+        IsSupported(order) || IsCatalogOnlyUnsupportedSentinel(order);
 }

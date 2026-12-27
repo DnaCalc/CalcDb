@@ -5295,6 +5295,7 @@ public sealed class StoredUniqueProbe : IUniqueProbe
                 }
                 else if (plan.Refusals[i] == KeyCodecRefusal.SortOrderNotModelled
                     && plan.KeyColumns[i]?.TextSort is { } textSort
+                    && !LocaleTextKeys.IsCatalogOnlyUnsupportedSentinel(textSort)
                     && LocaleTextKeys.IsSupported(textSort))
                 {
                     needed += k.Kind == KeyValueKind.Text

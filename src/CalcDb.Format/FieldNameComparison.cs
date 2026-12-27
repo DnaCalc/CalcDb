@@ -37,7 +37,7 @@ public static class FieldNameComparison
     // Hebrew 0x040D, Arabic 0x0401, Thai 0x041E, Chinese Simplified 0x0804, and Korean 0x0412).
     private static bool IsRecordedExtraLocale(TextSortOrder order) =>
         (order is { Reserved: 0, Version: 0 }
-            && order.Identifier is 1025 or 1029 or 1030 or 1032 or 1034 or 1035 or 1036 or 1037 or 1038 or 1039 or 1040 or 1041 or 1042 or 1043 or 1044 or 1045 or 1049 or 1053 or 1054 or 1055 or 1060 or 1061 or 1063 or 2052 or 2057 or 3082)
+            && order.Identifier is 1025 or 1029 or 1030 or 1032 or 1034 or 1035 or 1036 or 1037 or 1038 or 1039 or 1040 or 1041 or 1042 or 1043 or 1044 or 1045 or 1049 or 1053 or 1054 or 1055 or 1060 or 1061 or 1063 or 2052 or 2057 or 3082 or LocaleTextKeys.UnsupportedLang9999Id)
         || order is { Identifier: 1031, Reserved: 1, Version: 0 };
 
     private static bool IsRecordedLocaleNonAsciiClash(string a, string b, TextSortOrder so, out bool isDuplicate)
@@ -175,6 +175,15 @@ public static class FieldNameComparison
         }
         if (sortOrder.Identifier == 1055 && IsTurkishICaseConflict(existing, candidate))
         {
+            undecided = true;
+            return false;
+        }
+        if (sortOrder.Identifier == LocaleTextKeys.UnsupportedLang9999Id
+            && !string.Equals(existing, candidate, StringComparison.Ordinal)
+            && string.Equals(existing, candidate, StringComparison.OrdinalIgnoreCase))
+        {
+            // evidence/r-q109-ready-gate/sort-memo-indexing-and-collation-corners-accdb-mdb (88d96758fb.a1 calls 8-9):
+            // only distinct ASCII names (ID/S, PK_T9/IX_S) are recorded under LANGID=0x9999; case-only ASCII clashes are unrecorded.
             undecided = true;
             return false;
         }

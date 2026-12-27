@@ -764,6 +764,7 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
                 }
                 else if (refusal == KeyCodecRefusal.SortOrderNotModelled
                     && keyColumns[i]?.TextSort is { } textSort
+                    && !LocaleTextKeys.IsCatalogOnlyUnsupportedSentinel(textSort)
                     && LocaleTextKeys.IsSupported(textSort))
                 {
                     keyBytes += LocaleTextKeys.MaxFieldBytesFor(255);
@@ -841,6 +842,7 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
             }
             else if (_keyRefusals[i] == KeyCodecRefusal.SortOrderNotModelled
                 && _keyColumns[i]?.TextSort is { } textSort
+                && !LocaleTextKeys.IsCatalogOnlyUnsupportedSentinel(textSort)
                 && LocaleTextKeys.IsSupported(textSort))
             {
                 needed += keys[i].Value.Kind == KeyValueKind.Text

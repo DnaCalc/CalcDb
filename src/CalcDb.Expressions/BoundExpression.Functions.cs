@@ -1277,6 +1277,23 @@ public sealed unsafe partial class BoundExpression
             {
                 return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Null });
             }
+            if (v.Vt == (ushort)(VarType.Array | VarType.UI1)
+                && _stack[first].StoredFieldTag
+                && !_stack[first].ExtendedDateTimeTag
+                && !_stack[first].ByteLiteralTag)
+            {
+                // evidence/r-q111-ready-gate/allocator-lval-replace-and-txn-rollback-pages-accdb-mdb (f242ae3412.a1 calls 11-12, 38-39, 66-67, 122-123 ACCDB & 204-205 MDB):
+                // LenB(B) on a stored LONGBINARY 0-based 1D VT_ARRAY|VT_UI1 returns its byte count as VT_I4;
+                // byte literals (0x...), parameters, DATETIME2 (ExtendedDateTimeTag), and non-zero lower bounds stay refused.
+                if (v.Pointer == 0
+                    || !SafeArrays.TryGetShape(v.Pointer, out (int Lower, int Count)[] shape, out _, out _)
+                    || shape.Length != 1
+                    || shape[0].Lower != 0)
+                {
+                    return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.UnsupportedOperandType, _descriptors[d].Site, ScalarOperation.CStr));
+                }
+                return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.I4, Int64 = (uint)shape[0].Count });
+            }
             if (v.Vt != (ushort)VarType.Bstr)
             {
                 conv = ScalarKernel.Apply(_descriptors[d], v, _active);

@@ -467,7 +467,8 @@ public sealed class IndexEntryInsert(byte[] newEntry, FormatDescriptor d) : IPag
         IReadOnlyList<IndexColumn> keyColumns,
         IReadOnlyList<NativeValue> values,
         out string? failure,
-        bool valuesByColumnOrdinal = false)
+        bool valuesByColumnOrdinal = false,
+        bool allowCatalogUnsupportedSentinel = false)
     {
         failure = null;
         int colCount = columns.Count;
@@ -492,7 +493,9 @@ public sealed class IndexEntryInsert(byte[] newEntry, FormatDescriptor d) : IPag
             }
             else if (refusal == KeyCodecRefusal.SortOrderNotModelled
                 && columns[i].TextSort is { } localeOrder
-                && LocaleTextKeys.IsSupported(localeOrder))
+                && (allowCatalogUnsupportedSentinel
+                    ? LocaleTextKeys.IsCatalogSupported(localeOrder)
+                    : (!LocaleTextKeys.IsCatalogOnlyUnsupportedSentinel(localeOrder) && LocaleTextKeys.IsSupported(localeOrder))))
             {
                 if (colCount == 1)
                 {
@@ -1824,7 +1827,7 @@ public sealed class CommitCounterDelta(FormatDescriptor d, bool exclusive = fals
 /// stored prefix, an emptied non-root leaf, calculated column, overflow-body delete or rewrite, dropped columns,
 /// partial-Null IgnoreNulls key) is refused with a named reason.
 /// </summary>
-public sealed class SameWidthWriter(TableFootprints footprints)
+public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalogUnsupportedSentinel = false)
 {
     private readonly PageCache _cache = footprints.File;
     private readonly FormatDescriptor _d = footprints.Format;
@@ -3543,8 +3546,14 @@ public sealed class SameWidthWriter(TableFootprints footprints)
     }
 
     /// <summary>The stored key of one tree for a row's values (II-05 §§4–6: each field's contribution, then the long-key finish).</summary>
-    private static byte[]? Key(IndexCheck index, IReadOnlyList<NativeValue> values, out string? failure) =>
-        IndexEntryInsert.EncodeKey(index.Columns, index.Physical.Columns, values, out failure, valuesByColumnOrdinal: true);
+    private byte[]? Key(IndexCheck index, IReadOnlyList<NativeValue> values, out string? failure) =>
+        IndexEntryInsert.EncodeKey(
+            index.Columns,
+            index.Physical.Columns,
+            values,
+            out failure,
+            valuesByColumnOrdinal: true,
+            allowCatalogUnsupportedSentinel: allowCatalogUnsupportedSentinel);
 
     /// <summary>
     /// Whether the replacement stays inside its leaf (null) or why not: on a leaf that is not the root, the new entry must

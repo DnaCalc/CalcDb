@@ -753,10 +753,54 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         && (fn.Equals("VarType", StringComparison.OrdinalIgnoreCase) || fn.Equals("TypeName", StringComparison.OrdinalIgnoreCase))
         && IsParameterName(root.Items[0], parameter);
 
+    private static bool TryClassifyUnsupportedLang9999OrderBy(BoundSelect plan, out bool allAscendingBare)
+    {
+        bool found = false;
+        allAscendingBare = true;
+        for (int i = 0; i < plan.Order.Count; i++)
+        {
+            OrderKey ord = plan.Order[i];
+            if (ord.Program.BareField?.Column is { TypeCode: NativeTypes.Text, TextSort: { Identifier: LocaleTextKeys.UnsupportedLang9999Id, Reserved: 0, Version: 0 } })
+            {
+                found = true;
+                if (ord.Descending)
+                {
+                    allAscendingBare = false;
+                }
+            }
+        }
+        return found;
+    }
+
     internal static SelectCursor? OpenCore(BoundSelect plan, ISqlDatabase database, ResultKind kind, IReadOnlyList<NativeVariant?>? parameters, bool[]? observableColumns, out SqlFailure? failure, bool derived = false, bool queryTextRoundTrip = true, SqlExecutionOptions? executionOptions = null, bool elideOrderBy = false, bool isDerivedTable = false, bool allowRecordedDaoBigIntParameters = false, int? derivedRowLimit = null, bool forInsertSelect = false, bool skipDeletedRows = false, CancellationToken cancellationToken = default)
     {
         if (!CheckOwnerAccessAndParametersFailure(plan, out failure))
         {
+            return null;
+        }
+        if (TryClassifyUnsupportedLang9999OrderBy(plan, out bool allAscBareLang9999))
+        {
+            // evidence/r-q109-ready-gate/sort-memo-indexing-and-collation-corners-accdb-mdb (88d96758fb.a1 call 14):
+            // Plain single-table Snapshot SELECT ... ORDER BY S (ascending bare Text column, no WHERE/GROUP/DISTINCT/TOP/JOIN/UNION)
+            // under LANGID=0x9999 fails ACE 3228 at OpenRecordset even when empty. Other cursor kinds or query shapes stay refused.
+            if (allAscBareLang9999
+                && !derived
+                && !isDerivedTable
+                && kind == ResultKind.Snapshot
+                && !plan.IsUnion
+                && !plan.IsCrosstab
+                && !plan.Grouped
+                && plan.Predicate == SelectPredicate.All
+                && plan.Top is null
+                && plan.Where is null
+                && plan.Tree is null
+                && plan.Sources.Count == 1
+                && plan.Sources[0].Subquery is null)
+            {
+                failure = SqlFailure.Ace(SqlPhase.Open, 3228, "Selected collating sequence not supported by the operating system.");
+                return null;
+            }
+            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.SortOrder", $"SELECT {kind} ORDER BY under LANGID=0x9999 outside plain single-table Snapshot ascending bare-column ORDER BY is not recorded");
             return null;
         }
         if (!derived && database is ISqlActionDatabase actionDb && actionDb.Workspace.Depth > TransactionCoordinator.MaxWriteDepth)
@@ -4420,6 +4464,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 return null;
             }
             RowReader reader = readers[0]!;
+            if (TryHandleIndexedScalarSubqueryTextOverflow(reader, out List<ResultRow>? overflowSubqRows, out failure))
+            {
+                return overflowSubqRows;
+            }
             bool hasComplex = plan.ComplexExpansionList.Count > 0;
             for (RowId? root = reader.Scan.Next(null); root is { } r; root = reader.Scan.Next(r))
             {
@@ -8508,6 +8556,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
 
         private const int RecordedJoinCollisionMatchMaxEncodedBytes = 604; // <= 200 x U+FB03 + 'x'/'y' (collide-expansion-ffi-ligature IDs 3, 4; ffi-cutoff IDs 1, 2)
         private const int RecordedJoinCollisionCeaseMaxEncodedBytes = 610; // >= 202 x U+FB03 + 'x'/'y' (ffi-join-collision-cutoff-accdb IDs 5..18; L254 766 B)
+        private const int RecordedScalarSubqueryMatchMaxEncodedBytes = 512; // <= 254 x 'ß'/'æ' + 'x' (collide-expansion-sharp-s[-mdb], collide-expansion-ae-ligature, collide-expansion-decomposed-e q106)
+        private const int RecordedScalarSubqueryEmptyMinEncodedBytes = 766; // >= 254 x U+FB03 + 'x' (collide-expansion-ffi-ligature q106-107)
 
         private RowTest TestTwoTableJoinCondition(JoinNode join, TwoTableJoin two, out SqlFailure? failure)
         {
@@ -8680,6 +8730,147 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             finally
             {
                 ArrayPool<char>.Shared.Return(leftCharsBuf);
+            }
+        }
+
+        /// <summary>
+        /// R-SORT-3 (<c>evidence/r-q2-fmt-sort/collide-expansion-ffi-ligature</c> calls 106-107 vs 126-127;
+        /// <c>evidence/r-q2-fmt-sort/collide-expansion-ae-ligature</c>,
+        /// <c>evidence/r-q2-fmt-sort/collide-expansion-decomposed-e</c>,
+        /// <c>evidence/r-q2-fmt-sort/collide-expansion-sharp-s</c>,
+        /// <c>evidence/r-q2-fmt-sort/collide-expansion-sharp-s-mdb</c> calls 106-107):
+        /// on a non-empty plain single-table Snapshot <c>WHERE K = (SELECT ...)</c> where <c>K</c> holds a single-column
+        /// ascending Text index under a General-family <see cref="DatabaseCollation"/> and the uncorrelated scalar subquery
+        /// yields a non-Null <c>VT_BSTR</c>, ACE 16's SQL index lookup returns 0 rows (<c>EOF = -1</c>) at
+        /// <see cref="RecordedScalarSubqueryEmptyMinEncodedBytes"/> (766 B; <c>254 x U+FB03 + 'x'</c> in
+        /// <c>collide-expansion-ffi-ligature</c> q106), matches normally up to
+        /// <see cref="RecordedScalarSubqueryMatchMaxEncodedBytes"/> (512 B across the 4 sibling records), and
+        /// keeps the unprobed 513..765 B band refused as <c>NotModelled.IndexedScalarSubqueryCollisionUpperLength</c>.
+        /// </summary>
+        private bool TryHandleIndexedScalarSubqueryTextOverflow(RowReader reader, out List<ResultRow>? emptyRows, out SqlFailure? failure)
+        {
+            emptyRows = null;
+            failure = null;
+            if (kind != ResultKind.Snapshot
+                || derived
+                || isDerivedTable
+                || isSubquery
+                || plan.Grouped
+                || plan.IsCrosstab
+                || plan.Predicate != SelectPredicate.All
+                || plan.Top is not null
+                || plan.Sources.Count != 1
+                || plan.Sources[0].Subquery is not null
+                || plan.Sources[0].Table is not { } table
+                || plan.Tree is not null
+                || plan.ComplexExpansionList.Count > 0
+                || plan.Subqueries.Count != 1
+                || Collation is not DatabaseCollation { Sort: { } sort })
+            {
+                return false;
+            }
+            if (reader.Scan.Next(null) is null)
+            {
+                return false;
+            }
+            BoundSubquery sub = plan.Subqueries[0];
+            if (sub.Kind != SubqueryKind.Scalar || sub.OuterBindings.Count != 0)
+            {
+                return false;
+            }
+            if (plan.Syntax.Where?.Syntax.Root is not { Kind: SyntaxKind.Binary, Operation: ScalarOperation.Equal, Left: { } eqLeft, Right: { } eqRight })
+            {
+                return false;
+            }
+            SyntaxNode? colNode;
+            if (eqLeft.Kind == SyntaxKind.Name && eqRight.Kind == SyntaxKind.Subquery)
+            {
+                colNode = eqLeft;
+            }
+            else if (eqRight.Kind == SyntaxKind.Name && eqLeft.Kind == SyntaxKind.Subquery)
+            {
+                colNode = eqRight;
+            }
+            else
+            {
+                return false;
+            }
+            string rawColName = colNode.Text ?? "";
+            int dot = rawColName.LastIndexOf('.');
+            string colName = dot >= 0 ? rawColName[(dot + 1)..] : rawColName;
+            if (dot >= 0)
+            {
+                string qualifier = rawColName[..dot];
+                if (!string.Equals(qualifier, plan.Sources[0].TableName, StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(qualifier, plan.Sources[0].ScopeName, StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+            }
+            ColumnDescriptor? col = plan.Sources[0].Column(colName);
+            if (col is not { TypeCode: NativeTypes.Text, CalculatedResultType: null })
+            {
+                return false;
+            }
+            bool hasSingleAscIndex = false;
+            for (int i = 0; i < table.PhysicalIndexes.Count; i++)
+            {
+                PhysicalIndex pi = table.PhysicalIndexes[i];
+                if (pi.Columns.Count == 1 && pi.Columns[0].Ascending && pi.Columns[0].PhysicalNumber == col.PhysicalNumber)
+                {
+                    hasSingleAscIndex = true;
+                    break;
+                }
+            }
+            if (!hasSingleAscIndex)
+            {
+                return false;
+            }
+
+            if (!SelectCursor.EvaluateSubquery(sub, this, parameters, database, leftOperand: default, out NativeVariant subVal, out ExpressionFailure? subFail))
+            {
+                failure = At(subFail!);
+                return true;
+            }
+            try
+            {
+                if (subVal.Vt != (ushort)VarType.Bstr)
+                {
+                    return false;
+                }
+                ReadOnlySpan<char> chars = Bstrs.Chars(subVal.Pointer);
+                var codec = new FieldKeyCodec(NativeTypes.Text, sort);
+                int maxBytes = Math.Max(IndexKeys.MaxUnshortenedKey + 16, codec.MaxFieldBytesFor(chars.Length));
+                byte[] buf = ArrayPool<byte>.Shared.Rent(maxBytes);
+                try
+                {
+                    if (!IndexKeys.TryWriteField(buf.AsSpan(0, maxBytes), codec, ascending: true, KeyValue.OfText(chars.ToArray()), out int encodedLen, TextKeyExtent.IndexedPrefix))
+                    {
+                        return false;
+                    }
+                    if (encodedLen >= RecordedScalarSubqueryEmptyMinEncodedBytes)
+                    {
+                        emptyRows = [];
+                        return true;
+                    }
+                    if (encodedLen > RecordedScalarSubqueryMatchMaxEncodedBytes)
+                    {
+                        failure = SqlFailure.Open(
+                            SqlPhase.Open,
+                            "NotModelled.IndexedScalarSubqueryCollisionUpperLength",
+                            "indexed Text scalar-subquery equality over colliding 513..765-byte encoded keys has no decided rule");
+                        return true;
+                    }
+                    return false;
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(buf);
+                }
+            }
+            finally
+            {
+                SelectValues.Clear(ref subVal);
             }
         }
 

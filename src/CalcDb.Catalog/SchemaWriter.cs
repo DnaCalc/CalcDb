@@ -22203,7 +22203,7 @@ public sealed partial class SchemaWriter
 
     private bool SupportsLogicalIndexNameSortOrder() =>
         GeneralIndexNameSort() is not null
-        || LocaleTextKeys.IsSupported(_sortOrder);
+        || LocaleTextKeys.IsCatalogSupported(_sortOrder);
 
     private bool CanEncodeForLogicalIndexSort(string name)
     {
@@ -22211,7 +22211,7 @@ public sealed partial class SchemaWriter
         {
             return true;
         }
-        if (!LocaleTextKeys.IsSupported(_sortOrder))
+        if (!LocaleTextKeys.IsCatalogSupported(_sortOrder))
         {
             return false;
         }
@@ -22338,7 +22338,7 @@ public sealed partial class SchemaWriter
         {
             return koreanCmp;
         }
-        if (LocaleTextKeys.IsSupported(_sortOrder))
+        if (LocaleTextKeys.IsCatalogSupported(_sortOrder))
         {
             byte[] bufA = new byte[LocaleTextKeys.MaxFieldBytesFor(left.Length)];
             byte[] bufB = new byte[LocaleTextKeys.MaxFieldBytesFor(right.Length)];
@@ -22948,7 +22948,7 @@ public sealed partial class SchemaWriter
     private static CompiledChange NotWritten(string? why) => new(null, why ?? "the catalog change could not be compiled");
 
     private SameWidthWriter Writer(TableDefinition table, ulong? extent = null) =>
-        new(new TableFootprints(_cache, _d, table, extent ?? _pageCount));
+        new(new TableFootprints(_cache, _d, table, extent ?? _pageCount), allowCatalogUnsupportedSentinel: table.FirstPage == _catalog.ObjectTable.FirstPage);
 
     /// <summary>
     /// Update <c>RowCount</c> (by <paramref name="rowCountDelta"/>) and increment <c>UniqueEntryCount</c> (<c>word1</c>)

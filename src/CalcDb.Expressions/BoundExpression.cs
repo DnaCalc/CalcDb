@@ -4424,9 +4424,12 @@ public sealed unsafe partial class BoundExpression : IDisposable
             // evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb (fdba6a3bc4.a1 calls 198-199):
             // CStr(U) and Val(G) over a bare GUID column are admitted in SQL queries.
             bool allowGuidArg = Query && !calculatedColumn && op is ScalarOperation.CStr or ScalarOperation.Val && n == 1 && HasFieldTypeCode(node.Items[0], NativeTypes.Guid);
+            // evidence/r-q111-ready-gate/allocator-lval-replace-and-txn-rollback-pages-accdb-mdb (f242ae3412.a1 call 93):
+            // IsNull(B) over a bare LONGBINARY (NativeTypes.Ole) column is admitted in SQL queries; fixed BINARY(n) stays refused.
+            bool allowBinaryArg = Query && !calculatedColumn && op == ScalarOperation.IsNull && n == 1 && HasFieldTypeCode(node.Items[0], NativeTypes.Ole);
             for (int i = 0; i < n; i++)
             {
-                Bound arg = Bind(node.Items[i], at + i, allowGuid: allowGuidArg);
+                Bound arg = Bind(node.Items[i], at + i, allowBinary: allowBinaryArg, allowGuid: allowGuidArg);
                 contracts[i] = arg.Contract;
                 depth = Math.Max(depth, arg.Depth + i);
             }
@@ -4945,7 +4948,10 @@ public sealed unsafe partial class BoundExpression : IDisposable
             int depth = 1;
             for (int i = 0; i < n; i++)
             {
-                Bound arg = Bind(node.Items[i], at + i);
+                // evidence/r-q111-ready-gate/allocator-lval-replace-and-txn-rollback-pages-accdb-mdb (f242ae3412.a1 calls 11, 38, 66, 122 ACCDB & 204 MDB):
+                // LenB(B) over a bare LONGBINARY (NativeTypes.Ole) column is admitted in SQL queries; fixed BINARY(n) stays refused.
+                bool allowArgBinary = fn == ExprFunction.LenB && i == 0 && Query && !calculatedColumn && HasFieldTypeCode(node.Items[0], NativeTypes.Ole);
+                Bound arg = Bind(node.Items[i], at + i, allowBinary: allowArgBinary);
                 contracts[i] = arg.Contract;
                 depth = Math.Max(depth, arg.Depth + i);
             }
