@@ -1,0 +1,48 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-oledb-1-native/oledb-params-update-and-txn-accdb",
+  "bookRefs": [
+    "P0.2",
+    "OLE-PARAM",
+    "OLE-UPDATE",
+    "OLE-TXN"
+  ],
+  "description": "Real Windows x64 ACEOLEDB.DLL: ICommandWithParameters (SetParameterInfo/GetParameterInfo positional & QMulti, multi-parameter-set on action INSERT vs row-returning SELECT settling NotModelled.OleDbMultiSetSelect), IRowsetChange/IRowsetUpdate (InsertRow, Undo/DeleteRows, Update, before/after file images kept), and ITransactionLocal (isolation levels CHAOS/READUNCOMMITTED/READCOMMITTED/REPEATABLEREAD/SERIALIZABLE/UNSPECIFIED, nested StartTransaction, and Commit/Abort grfTC & fRetaining options settling NotModelled.OleDbIsolationLevel/NestedTransaction/TransactionOptions).",
+  "callerSurface": "native-oledb-com/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "nativeApiProbe",
+    "modules"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "accdb",
+      "fileName": "r-oledb-odbc-v2-accdb.accdb",
+      "sha256": "3616122cce29bd4b057713e17102cbcde53bad9f8f4f28fb479849313e87615e",
+      "length": 319488,
+      "provenance": "r-oledb-odbc.create-v2-accdb.551b9eab3f.a1 qk1-551b9eab3f01867d0425a9cf0bbaaacdcae9434bde42dfaf0499dbd826624272 output:r-oledb-odbc-v2-accdb.accdb"
+    }
+  ],
+  "program": [
+    {
+      "op": "observeFiles",
+      "label": "before-oledb-params-update-txn",
+      "keep": true
+    },
+    {
+      "op": "nativeApiProbe",
+      "surface": "oledb-com",
+      "scenario": "params-update-txn"
+    },
+    {
+      "op": "observeFiles",
+      "label": "after-oledb-params-update-txn",
+      "keep": true
+    },
+    {
+      "op": "observeModules",
+      "label": "after-oledb-params-update-txn"
+    }
+  ]
+}

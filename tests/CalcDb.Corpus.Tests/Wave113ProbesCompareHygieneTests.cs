@@ -20,6 +20,8 @@ public sealed class Wave113ProbesCompareHygieneTests
         "r-access-reopen-preservation",
         "r-crash-1-midcall",
         "r-txn-flush",
+        "r-odbc-1-dm",
+        "r-oledb-1-native",
     };
 
     [Fact]

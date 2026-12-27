@@ -1,0 +1,36 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-odbc-1-dm/odbc-system-data-odbc-client-accdb",
+  "bookRefs": [
+    "P0.1",
+    "ODBC-CLIENT"
+  ],
+  "description": "Genuine x64 .NET Framework 4.8 System.Data.Odbc client (OdbcConnection, OdbcCommand, OdbcDataReader across all 16 Items columns, OdbcDataAdapter.Fill, GetSchema Tables/Columns/Indexes/Views/Procedures, OdbcParameter, OdbcTransaction rollback & commit, OdbcException SQLState/NativeError, and loaded module identities) against real ACEODBC.DLL.",
+  "callerSurface": "net48-system-data-odbc/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "nativeApiProbe",
+    "modules"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "accdb",
+      "fileName": "r-oledb-odbc-v2-accdb.accdb",
+      "sha256": "3616122cce29bd4b057713e17102cbcde53bad9f8f4f28fb479849313e87615e",
+      "length": 319488,
+      "provenance": "r-oledb-odbc.create-v2-accdb.551b9eab3f.a1 qk1-551b9eab3f01867d0425a9cf0bbaaacdcae9434bde42dfaf0499dbd826624272 output:r-oledb-odbc-v2-accdb.accdb"
+    }
+  ],
+  "program": [
+    {
+      "op": "nativeApiProbe",
+      "surface": "net48-odbc",
+      "scenario": "system-data-odbc"
+    },
+    {
+      "op": "observeModules",
+      "label": "after-net48-odbc"
+    }
+  ]
+}

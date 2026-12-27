@@ -115,6 +115,24 @@ public class QuestionKeyTests
     }
 
     [Fact]
+    public void NativeApiProbe_round_trips_validates_surface_and_is_refused_by_pooled_admission()
+    {
+        Question q = With() with { Program = [new NativeApiProbe("odbc32", "load-info-state")] };
+        q.Validate();
+        Question back = EvidenceJson.Deserialize<Question>(EvidenceJson.Serialize(q));
+        Assert.Equal(q.Key(), back.Key());
+        Assert.DoesNotContain("parameters", EvidenceJson.Serialize(q), StringComparison.Ordinal);
+
+        Question withParam = With() with { Program = [new NativeApiProbe("oledb-com", "act-props-schema") { Parameters = new Dictionary<string, string> { ["k"] = "v" } }] };
+        Assert.NotEqual(q.Key(), withParam.Key());
+        Assert.Equal(withParam.Key(), EvidenceJson.Deserialize<Question>(EvidenceJson.Serialize(withParam)).Key());
+
+        Question badSurface = With() with { Program = [new NativeApiProbe("bogus", "s")] };
+        Assert.Throws<EvidenceFormatException>(() => badSurface.Validate());
+        Assert.Contains("nativeApiProbe", PooledAdmission.Refusal(q, PooledAdmission.NativeEnvironment) ?? "", StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void Omitted_argument_differs_from_empty_string_and_from_no_argument()
     {
         string missing = With(new MissingArg()).Key();

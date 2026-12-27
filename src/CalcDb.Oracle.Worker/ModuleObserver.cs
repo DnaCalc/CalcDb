@@ -177,7 +177,8 @@ internal static unsafe class ModuleObserver
             || name.StartsWith("ACE", StringComparison.OrdinalIgnoreCase)
             || name.Contains("DAO", StringComparison.OrdinalIgnoreCase)
             || name.StartsWith("msado", StringComparison.OrdinalIgnoreCase)
-            || name.StartsWith("oledb", StringComparison.OrdinalIgnoreCase);
+            || name.StartsWith("oledb", StringComparison.OrdinalIgnoreCase)
+            || name.StartsWith("odbc", StringComparison.OrdinalIgnoreCase);
     }
 
     private static ModuleIdentity Identify(string loaderPath, string? mappedPath)

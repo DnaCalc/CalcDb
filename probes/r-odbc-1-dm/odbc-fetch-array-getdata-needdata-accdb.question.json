@@ -1,0 +1,39 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-odbc-1-dm/odbc-fetch-array-getdata-needdata-accdb",
+  "bookRefs": [
+    "P0.1",
+    "ODBC-FETCH",
+    "ODBC-ARRAY",
+    "ODBC-GETDATA",
+    "ODBC-NEEDDATA"
+  ],
+  "description": "Real Windows x64 odbc32.dll + ACEODBC.DLL: SQLBindCol + SQLFetch, SQLFetchScroll (NEXT/PRIOR/FIRST/LAST/ABSOLUTE/RELATIVE) + bookmarks, column-wise & row-wise fetch arrays + bind offset + partial final batch, SQLGetData matrix (0/1/7/10-byte, 3-byte chunking 01004, long Memo, zero-len buffer, NULL, out-of-order, post-exhaustion SQL_NO_DATA, block rowset with/without SQLSetPos), and SQL_DATA_AT_EXEC / SQLParamData / SQLPutData + output parameter probe.",
+  "callerSurface": "native-odbc32/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "nativeApiProbe",
+    "modules"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "accdb",
+      "fileName": "r-oledb-odbc-v2-accdb.accdb",
+      "sha256": "3616122cce29bd4b057713e17102cbcde53bad9f8f4f28fb479849313e87615e",
+      "length": 319488,
+      "provenance": "r-oledb-odbc.create-v2-accdb.551b9eab3f.a1 qk1-551b9eab3f01867d0425a9cf0bbaaacdcae9434bde42dfaf0499dbd826624272 output:r-oledb-odbc-v2-accdb.accdb"
+    }
+  ],
+  "program": [
+    {
+      "op": "nativeApiProbe",
+      "surface": "odbc32",
+      "scenario": "fetch-array-getdata-needdata"
+    },
+    {
+      "op": "observeModules",
+      "label": "after-odbc-fetch-array-getdata-needdata"
+    }
+  ]
+}

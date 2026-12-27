@@ -272,6 +272,7 @@ public static class PooledAdmission
             string? why = op switch
             {
                 ClaimProcess => "claimProcess starts an out-of-process server",
+                NativeApiProbe => "nativeApiProbe runs native ODBC/OLE DB/client probes in a fresh attempt",
                 TerminateSelf => "terminateSelf ends the worker",
                 KillParticipant or SuspendParticipant or ResumeParticipant => "participant control needs further participants",
                 Signal or Await => "signal and await order further participants",

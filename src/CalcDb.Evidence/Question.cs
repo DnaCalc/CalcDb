@@ -226,6 +226,7 @@ public enum DispatchKind
 [JsonDerivedType(typeof(SuspendParticipant), "suspendParticipant")]
 [JsonDerivedType(typeof(ResumeParticipant), "resumeParticipant")]
 [JsonDerivedType(typeof(ClaimProcess), "claimProcess")]
+[JsonDerivedType(typeof(NativeApiProbe), "nativeApiProbe")]
 public abstract record Operation
 {
     internal abstract void Write(CanonicalWriter w);
@@ -663,6 +664,41 @@ public sealed record ResumeParticipant(string Name) : Operation
 public sealed record ClaimProcess(string Target, string Member, string Image) : Operation
 {
     internal override void Write(CanonicalWriter w) => w.Begin("claimProcess").Text("target", Target).Text("member", Member).Text("image", Image);
+}
+
+/// <summary>
+/// Direct native Windows x64 API oracle probe (<c>odbc32</c> Driver Manager + <c>ACEODBC.DLL</c>, direct COM
+/// <c>oledb-com</c> vtables against <c>ACEOLEDB.DLL</c>, or genuine .NET Framework 4.8 <c>net48-odbc</c> /
+/// <c>net48-oledb</c> clients; Book v1.2 P0.1/P0.2). Strictly opt-in; never alters existing question keys.
+/// </summary>
+public sealed record NativeApiProbe(string Surface, string Scenario) : Operation
+{
+    public static readonly IReadOnlyList<string> ValidSurfaces = ["odbc32", "oledb-com", "net48-odbc", "net48-oledb"];
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyDictionary<string, string>? Parameters { get; init; }
+
+    internal override void Write(CanonicalWriter w)
+    {
+        w.Begin("nativeApiProbe").Text("surface", Surface).Text("scenario", Scenario);
+        if (Parameters is { Count: > 0 })
+        {
+            var ordered = Parameters.OrderBy(kv => kv.Key, StringComparer.Ordinal).ToList();
+            w.List("parameters", ordered, (cw, kv) => cw.Begin("param").Text("k", kv.Key).Text("v", kv.Value));
+        }
+    }
+
+    internal override void Validate(IReadOnlySet<string> inputRoles)
+    {
+        if (!ValidSurfaces.Contains(Surface))
+        {
+            throw new EvidenceFormatException($"NativeApiProbe surface '{Surface}': use {string.Join(", ", ValidSurfaces)}.");
+        }
+        if (string.IsNullOrWhiteSpace(Scenario))
+        {
+            throw new EvidenceFormatException("NativeApiProbe scenario must be non-empty.");
+        }
+    }
 }
 
 /// <summary>A typed argument. The tag is part of the question key (T-EVID-01).</summary>

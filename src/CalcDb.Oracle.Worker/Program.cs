@@ -329,6 +329,9 @@ internal sealed unsafe partial class Run : IDisposable
                 case ClaimProcess claim:
                     DoClaim(claim, path);
                     break;
+                case NativeApiProbe nativeProbe:
+                    DoNativeApiProbe(nativeProbe, path);
+                    break;
                 case CreateObject create:
                     DoCreate(create, path);
                     break;
@@ -407,6 +410,19 @@ internal sealed unsafe partial class Run : IDisposable
                     throw new InvalidOperationException($"Unknown operation {program[i].GetType().Name}.");
             }
         }
+    }
+
+    private void DoNativeApiProbe(NativeApiProbe probe, string path)
+    {
+        Trace(path, $"nativeApiProbe:{probe.Surface}/{probe.Scenario}");
+        NativeProbeEvent ev = probe.Surface switch
+        {
+            "odbc32" => NativeOdbcProbes.Run(NextSeq(), path, probe, _attemptDir, _question),
+            "oledb-com" => NativeOleDbProbes.Run(NextSeq(), path, probe, _attemptDir, _question),
+            "net48-odbc" or "net48-oledb" => Net48ClientProbes.Run(NextSeq(), path, probe, _attemptDir, _question),
+            _ => throw new InvalidOperationException($"Unsupported NativeApiProbe surface '{probe.Surface}'."),
+        };
+        RecordEvent(ev);
     }
 
     /// <summary>

@@ -368,6 +368,8 @@ public sealed class CompareSetTests
         Assert.DoesNotContain("r-access-reopen-preservation", folderSet);
         Assert.DoesNotContain("r-crash-1-midcall", folderSet);
         Assert.DoesNotContain("r-txn-flush", folderSet);
+        Assert.DoesNotContain("r-odbc-1-dm", folderSet);
+        Assert.DoesNotContain("r-oledb-1-native", folderSet);
 
         Assert.Equal(39, def.NotComparable.Count);
         var ncIds = new HashSet<string>(StringComparer.Ordinal);

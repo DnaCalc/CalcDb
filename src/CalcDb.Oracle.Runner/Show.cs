@@ -117,6 +117,13 @@ internal static class Show
                 case ClaimEvent cl:
                     sb.AppendLine($"claim {cl.Target}.{cl.Member} window {cl.Window} -> pid {cl.ProcessId} {cl.ImagePath} {cl.ImageFileVersion} started {cl.StartedUtc:O}: {cl.Outcome}");
                     break;
+                case NativeProbeEvent np:
+                    sb.AppendLine($"nativeProbe {np.Surface}/{np.Scenario}: {np.Steps.Count} steps");
+                    foreach (NativeProbeStep st in np.Steps)
+                    {
+                        sb.AppendLine($"{"",22}{st.Name}: {st.Status}{(st.Hresult is { } hr ? " " + hr : "")}{(st.ReturnCode is { } rc ? $" ({rc})" : "")}{(st.Detail is { } dt ? " - " + dt : "")}");
+                    }
+                    break;
                 case ConnectionEvent ce:
                     sb.AppendLine($"{ce.Op} {ce.Name} {ce.Target} {ce.EventIid}: {string.Join("; ", ce.Steps)}{(ce.Cookie is { } ck ? $" cookie {ck}" : "")}{(ce.CallsRecorded is { } calls ? $", {calls} calls recorded" : "")}");
                     break;

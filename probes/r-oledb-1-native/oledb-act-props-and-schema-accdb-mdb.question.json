@@ -1,0 +1,52 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-oledb-1-native/oledb-act-props-and-schema-accdb-mdb",
+  "bookRefs": [
+    "P0.2",
+    "OLE-ACT",
+    "OLE-PROP",
+    "OLE-ERROR"
+  ],
+  "description": "Real Windows x64 Microsoft.ACE.OLEDB.12.0 (ACEOLEDB.DLL & oledb32.dll MSDAINITIALIZE): direct IDBInitialize::Initialize, IDBProperties::SetProperties/GetProperties (DBPROPSTATUS & effective values for DBINIT, Jet OLEDB, DATASOURCEINFO), IDataInitialize services & password DB, IDBCreateSession, IDBSchemaRowset::GetSchemas + GetRowset (TABLES, COLUMNS, INDEXES, PRIMARY_KEYS, FOREIGN_KEYS, PROCEDURES, VIEWS, PROVIDER_TYPES, unsupported GUID) on both ACCDB and MDB, and IErrorInfo/IErrorRecords/ISQLErrorInfo.",
+  "callerSurface": "native-oledb-com/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "nativeApiProbe",
+    "modules"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "accdb",
+      "fileName": "r-oledb-odbc-v2-accdb.accdb",
+      "sha256": "3616122cce29bd4b057713e17102cbcde53bad9f8f4f28fb479849313e87615e",
+      "length": 319488,
+      "provenance": "r-oledb-odbc.create-v2-accdb.551b9eab3f.a1 qk1-551b9eab3f01867d0425a9cf0bbaaacdcae9434bde42dfaf0499dbd826624272 output:r-oledb-odbc-v2-accdb.accdb"
+    },
+    {
+      "role": "mdb",
+      "fileName": "r-oledb-odbc-v2-mdb.mdb",
+      "sha256": "7bd7ceb48b5ea4897446fa758617b0f44b31a4aa4fe744c07dcb05ddbc8a523c",
+      "length": 208896,
+      "provenance": "r-oledb-odbc.create-v2-mdb.9cf03f6cfa.a1 qk1-9cf03f6cfac25c4af9e21a00a0c4fef3dbc60077be5c9e4a651b9c0bf71a0f45 output:r-oledb-odbc-v2-mdb.mdb"
+    },
+    {
+      "role": "pwd",
+      "fileName": "r-enc-link-enc-accdb-pwd.accdb",
+      "sha256": "a600315c68381483bc92930fd03bec53617bea16c059f904e3132f298815b610",
+      "length": 749568,
+      "provenance": "r-enc-link.create-enc-accdb-pwd.662616842c.a1 qk1-662616842cd052600d0b2401ce7b044be05e1bb8a99f009dfdc5ad8289136c24 output:r-enc-link-enc-accdb-pwd.accdb"
+    }
+  ],
+  "program": [
+    {
+      "op": "nativeApiProbe",
+      "surface": "oledb-com",
+      "scenario": "act-props-schema"
+    },
+    {
+      "op": "observeModules",
+      "label": "after-oledb-act-props-schema"
+    }
+  ]
+}

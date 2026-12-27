@@ -1,0 +1,37 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-odbc-1-dm/odbc-abi-desc-and-stmt-attrs-accdb",
+  "bookRefs": [
+    "P0.1",
+    "ODBC-ABI",
+    "ODBC-DESC"
+  ],
+  "description": "Real Windows x64 odbc32.dll + ACEODBC.DLL: guarded x64 SQLLEN/SQLULEN (8B) and SQLUSMALLINT (2B) ABI canary check, ARD/APD/IRD/IPD descriptor handles via SQLGetStmtAttrW, SQLGetDescFieldW, SQLGetDescRecW, SQLDescribeColW, SQLSetDescFieldW, SQLCopyDesc, and full statement attribute acceptance/substitution/refusal matrix settling all NotModelled.OdbcStmtAttr* assumptions.",
+  "callerSurface": "native-odbc32/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "nativeApiProbe",
+    "modules"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "accdb",
+      "fileName": "r-oledb-odbc-v2-accdb.accdb",
+      "sha256": "3616122cce29bd4b057713e17102cbcde53bad9f8f4f28fb479849313e87615e",
+      "length": 319488,
+      "provenance": "r-oledb-odbc.create-v2-accdb.551b9eab3f.a1 qk1-551b9eab3f01867d0425a9cf0bbaaacdcae9434bde42dfaf0499dbd826624272 output:r-oledb-odbc-v2-accdb.accdb"
+    }
+  ],
+  "program": [
+    {
+      "op": "nativeApiProbe",
+      "surface": "odbc32",
+      "scenario": "abi-desc-stmt-attrs"
+    },
+    {
+      "op": "observeModules",
+      "label": "after-odbc-abi-desc-stmt-attrs"
+    }
+  ]
+}

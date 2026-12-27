@@ -1,0 +1,40 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-oledb-1-native/oledb-accessor-rowset-and-stream-accdb",
+  "bookRefs": [
+    "P0.2",
+    "OLE-ACCESS",
+    "OLE-BUFFER",
+    "OLE-FETCH",
+    "OLE-ROWLIFE",
+    "OLE-STREAM"
+  ],
+  "description": "Real Windows x64 ACEOLEDB.DLL: IOpenRowset, IColumnsInfo, IAccessor::CreateAccessor (DBPART_STATUS|LENGTH|VALUE, 6-byte WSTR DBSTATUS_S_TRUNCATED, DBMEMOWNER_PROVIDEROWNED vs CLIENTOWNED, BYREF/VECTOR/ARRAY, invalid ordinal 999), IRowset GetNextRows/GetData/AddRefRows/ReleaseRows/RestartPosition, IRowsetLocate bookmarks (Compare/GetRowsByBookmark/GetRowsAt), and DBTYPE_IUNKNOWN / ISequentialStream read & write on Memo and LongBinary.",
+  "callerSurface": "native-oledb-com/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "nativeApiProbe",
+    "modules"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "accdb",
+      "fileName": "r-oledb-odbc-v2-accdb.accdb",
+      "sha256": "3616122cce29bd4b057713e17102cbcde53bad9f8f4f28fb479849313e87615e",
+      "length": 319488,
+      "provenance": "r-oledb-odbc.create-v2-accdb.551b9eab3f.a1 qk1-551b9eab3f01867d0425a9cf0bbaaacdcae9434bde42dfaf0499dbd826624272 output:r-oledb-odbc-v2-accdb.accdb"
+    }
+  ],
+  "program": [
+    {
+      "op": "nativeApiProbe",
+      "surface": "oledb-com",
+      "scenario": "accessor-rowset-stream"
+    },
+    {
+      "op": "observeModules",
+      "label": "after-oledb-accessor-rowset-stream"
+    }
+  ]
+}

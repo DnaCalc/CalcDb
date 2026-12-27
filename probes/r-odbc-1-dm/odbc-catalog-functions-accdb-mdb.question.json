@@ -1,0 +1,43 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-odbc-1-dm/odbc-catalog-functions-accdb-mdb",
+  "bookRefs": [
+    "P0.1",
+    "ODBC-CATALOG"
+  ],
+  "description": "Real Windows x64 odbc32.dll + ACEODBC.DLL: all 9 mandatory ODBC catalog functions (SQLTablesW, SQLColumnsW, SQLStatisticsW, SQLPrimaryKeysW, SQLForeignKeysW, SQLGetTypeInfoW, SQLSpecialColumnsW, SQLProceduresW, SQLProcedureColumnsW) capturing column schemas, row counts, and exact rows on both ACCDB and Jet 4 MDB.",
+  "callerSurface": "native-odbc32/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "nativeApiProbe",
+    "modules"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "accdb",
+      "fileName": "r-oledb-odbc-v2-accdb.accdb",
+      "sha256": "3616122cce29bd4b057713e17102cbcde53bad9f8f4f28fb479849313e87615e",
+      "length": 319488,
+      "provenance": "r-oledb-odbc.create-v2-accdb.551b9eab3f.a1 qk1-551b9eab3f01867d0425a9cf0bbaaacdcae9434bde42dfaf0499dbd826624272 output:r-oledb-odbc-v2-accdb.accdb"
+    },
+    {
+      "role": "mdb",
+      "fileName": "r-oledb-odbc-v2-mdb.mdb",
+      "sha256": "7bd7ceb48b5ea4897446fa758617b0f44b31a4aa4fe744c07dcb05ddbc8a523c",
+      "length": 208896,
+      "provenance": "r-oledb-odbc.create-v2-mdb.9cf03f6cfa.a1 qk1-9cf03f6cfac25c4af9e21a00a0c4fef3dbc60077be5c9e4a651b9c0bf71a0f45 output:r-oledb-odbc-v2-mdb.mdb"
+    }
+  ],
+  "program": [
+    {
+      "op": "nativeApiProbe",
+      "surface": "odbc32",
+      "scenario": "catalog-functions"
+    },
+    {
+      "op": "observeModules",
+      "label": "after-odbc-catalog-functions"
+    }
+  ]
+}

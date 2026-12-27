@@ -1,0 +1,47 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-odbc-1-dm/odbc-txn-cancel-and-dml-accdb",
+  "bookRefs": [
+    "P0.1",
+    "ODBC-TXN",
+    "ODBC-CANCEL"
+  ],
+  "description": "Real Windows x64 odbc32.dll + ACEODBC.DLL: SQL_ATTR_AUTOCOMMIT OFF/ON, SQLEndTran at DBC and ENV scope (commit, rollback, independent reopen verification, before/after file images kept), two-connection visibility and conflict, SQLCancel on active cursor and mid-SQL_NEED_DATA, and parameter array with middle unique-key conflict.",
+  "callerSurface": "native-odbc32/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "nativeApiProbe",
+    "modules"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "accdb",
+      "fileName": "r-oledb-odbc-v2-accdb.accdb",
+      "sha256": "3616122cce29bd4b057713e17102cbcde53bad9f8f4f28fb479849313e87615e",
+      "length": 319488,
+      "provenance": "r-oledb-odbc.create-v2-accdb.551b9eab3f.a1 qk1-551b9eab3f01867d0425a9cf0bbaaacdcae9434bde42dfaf0499dbd826624272 output:r-oledb-odbc-v2-accdb.accdb"
+    }
+  ],
+  "program": [
+    {
+      "op": "observeFiles",
+      "label": "before-odbc-txn",
+      "keep": true
+    },
+    {
+      "op": "nativeApiProbe",
+      "surface": "odbc32",
+      "scenario": "txn-cancel-dml"
+    },
+    {
+      "op": "observeFiles",
+      "label": "after-odbc-txn",
+      "keep": true
+    },
+    {
+      "op": "observeModules",
+      "label": "after-odbc-txn-cancel-dml"
+    }
+  ]
+}

@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Text.Json.Serialization;
 
 namespace CalcDb.Evidence;
@@ -64,6 +65,7 @@ public sealed record ArtifactRef(string Role, string Kind, string RelativePath, 
 [JsonDerivedType(typeof(ConnectionEvent), "connection")]
 [JsonDerivedType(typeof(SinkCallEvent), "sinkCall")]
 [JsonDerivedType(typeof(ClaimEvent), "claim")]
+[JsonDerivedType(typeof(NativeProbeEvent), "nativeProbe")]
 public abstract record CaptureEvent
 {
     /// <summary>Monotonic sequence number within the attempt.</summary>
@@ -212,6 +214,38 @@ public sealed record ClaimEvent : CaptureEvent
     public DateTimeOffset? StartedUtc { get; init; }
 
     public required string Outcome { get; init; }
+}
+
+/// <summary>
+/// Structured observation from a <see cref="NativeApiProbe"/> step (real Windows x64 <c>odbc32.dll</c> +
+/// <c>ACEODBC.DLL</c>, direct COM <c>ACEOLEDB.DLL</c> vtables, or .NET Framework 4.8 <c>System.Data.Odbc</c>/
+/// <c>System.Data.OleDb</c> client).
+/// </summary>
+public sealed record NativeProbeEvent : CaptureEvent
+{
+    public required string Surface { get; init; }
+
+    public required string Scenario { get; init; }
+
+    public required IReadOnlyList<NativeProbeStep> Steps { get; init; }
+
+    public IReadOnlyList<string>? Notes { get; init; }
+}
+
+/// <summary>One measured API call or sub-check recorded inside a <see cref="NativeProbeEvent"/>.</summary>
+public sealed record NativeProbeStep
+{
+    public required string Name { get; init; }
+
+    public required string Status { get; init; }
+
+    public int? ReturnCode { get; init; }
+
+    public string? Hresult { get; init; }
+
+    public string? Detail { get; init; }
+
+    public JsonElement? Data { get; init; }
 }
 
 /// <summary>R-ADO-1 ADO-EVENT: connecting or disconnecting the worker's recording sink.</summary>
