@@ -426,3 +426,17 @@ entries (NativeTextKeyTests: 15,097 of 15,133 match, the rest the kana residual 
      schema rowset builders and Jet/ACE property/connection-string helpers), while keeping OLE DB as a peer adapter for
      direct OLE DB consumers (`System.Data.OleDb`, native OLE DB clients, or Windows `msado15.dll` pointed at
      `CalcDb.OLEDB.12.0`).
+
+## Book v1.2 Addendum A-04: Proprietary Large-File Mode (64 GiB `.accdb`, owner decision, 2026-12-27)
+
+- **Book v1.1.** Keeps ACE's 2 GiB file-size ceiling and forbids proprietary format extensions (`00-scope.md` S1, S5).
+- **Decision (owner, 2026-12-27).** Incorporate **Large-File Mode** into Book v1.2 as an explicit, per-file opt-in
+  proprietary extension for `.accdb` files raising the ceiling to **64 GiB** ($16,777,216 \times 4,096$ bytes,
+  preserving the 4-byte `RowLocator`, 4 KiB page size, and COM ABI), keeping `<= 2 GiB` opted-in files (`LargeCapable`)
+  100% ACE-compatible and reversible back to `Standard` via streaming `CompactDatabase`.
+- **Standalone Book Addendum (review-hardened by Gemini Carbon High):**
+  See [docs/book-addenda/A-04-large-file-mode-v1.2.md](../book-addenda/A-04-large-file-mode-v1.2.md) for the complete
+  specification (`RQ-LARGE-01..06`, `D-LARGE-1..6`, 11 ACE 16 oracle probes `R-LARGE-1`, full component-by-component
+  CalcDb impact, 14 scaling/operational risks `P1..P14`, sparse-file test families `T-LARGE-01..16`, and phased roadmap
+  `W-13`).
+
