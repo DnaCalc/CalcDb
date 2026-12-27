@@ -167,6 +167,14 @@ try {
         Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $bundleDir $_.Name) -Recurse
     }
 
+    # Ensure VBA .bas modules always ship with CRLF line endings for clean Excel VBE7 import.
+    $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+    Get-ChildItem -LiteralPath $bundleDir -Filter '*.bas' -File -Recurse | ForEach-Object {
+        $text = [System.IO.File]::ReadAllText($_.FullName)
+        $crlf = ($text -replace "`r`n", "`n" -replace "`r", "`n") -replace "`n", "`r`n"
+        [System.IO.File]::WriteAllText($_.FullName, $crlf, $utf8NoBom)
+    }
+
     # 5. Generate deterministic SHA256SUMS.txt (ordinal sorted relative paths).
     $bundlePrefix = $bundleDir.TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
     $bundleFiles = @(Get-ChildItem -LiteralPath $bundleDir -File -Recurse | ForEach-Object {
@@ -184,7 +192,6 @@ try {
         $sumLines.Add("$hash  $($item.RelPath)")
     }
     $sumsPath = Join-Path $bundleDir 'SHA256SUMS.txt'
-    $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
     [System.IO.File]::WriteAllText($sumsPath, ($sumLines -join "`r`n") + "`r`n", $utf8NoBom)
 
     # 6. Create release zip archive.

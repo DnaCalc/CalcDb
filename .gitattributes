@@ -1,5 +1,7 @@
 # LF in every working copy: the book manifest hashes the exact LF bytes.
 * text=auto eol=lf
+# VBA modules require CRLF line endings for clean Excel VBE7 import.
+*.bas text eol=crlf
 *.pdf binary
 *.zip binary
 *.accdb binary
