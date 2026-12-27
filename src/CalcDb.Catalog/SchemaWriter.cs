@@ -6013,20 +6013,35 @@ public sealed partial class SchemaWriter
             && isExtendedKeyType
             && !hasNonDateTimeExtendedKeyType
             && index.Descending is [false, true];
+        // evidence/r-q112-ready-gate/len-series-sharp-s-owned-map-and-order-accdb (r-q112-len-series-sharp-s-v2.a1.json
+        // hf1 & hl1) and evidence/r-q-fmt-sort/len-series-sharp-s-accdb: exclusive ACCDB first-table empty SQL
+        // CREATE [UNIQUE] INDEX starts the session's 32-page aligned page-1 reservation (same block end 72 as the
+        // initial CREATE TABLE on page 42, releasing unused tail at Close) without leaving a warm reservation on
+        // plain exclusive CREATE TABLE ... PRIMARY KEY sessions that subsequently enter BeginTrans.
+        bool exclusiveFirstTableEmptySqlIndex = workspace.IsExclusiveSession(_cache)
+            && !isJet4Mdb
+            && request.Route == SchemaRoute.Sql
+            && table.RowCount == 0
+            && !index.PrimaryKey
+            && sessionReserved.Count == 0
+            && !workspace.ReleasesAtClose(_cache)
+            && !workspace.HasReusableExtentSession(_cache)
+            && _catalog.LocalTables(_d).Count(e => (e.Flags & unchecked((int)0x80000002)) == 0 && !e.Name.StartsWith("MSys", StringComparison.OrdinalIgnoreCase)) == 1;
         bool useSessionExtentReservation =
             workspace.Depth == 0
-            && !workspace.IsExclusiveSession(_cache)
-            && (request.Route == SchemaRoute.Dao
-                || index.IgnoreNull
-                || index.DisallowNull
-                || index.PrimaryKey
-                || isRecordedTextAscDateTimeDescExtent
-                || ((!isExtendedKeyType || (!isJet4Mdb && request.Route == SchemaRoute.Sql && !index.Unique && (!hasNonDoubleExtendedKeyType || !hasNonCurrencyExtendedKeyType)))
-                    && (index.Unique
-                        || (request.Route == SchemaRoute.Sql
-                            && (!isJet4Mdb || (index.Descending is not null && index.Descending.Any(d => d)))))))
-            && !workspace.HasGlobalMapAllocationOrReservation(_cache)
-            && sessionReserved.Count == 0;
+            && (((!workspace.IsExclusiveSession(_cache)
+                    && (request.Route == SchemaRoute.Dao
+                        || index.IgnoreNull
+                        || index.DisallowNull
+                        || index.PrimaryKey
+                        || isRecordedTextAscDateTimeDescExtent
+                        || ((!isExtendedKeyType || (!isJet4Mdb && request.Route == SchemaRoute.Sql && !index.Unique && (!hasNonDoubleExtendedKeyType || !hasNonCurrencyExtendedKeyType)))
+                            && (index.Unique
+                                || (request.Route == SchemaRoute.Sql
+                                    && (!isJet4Mdb || (index.Descending is not null && index.Descending.Any(d => d)))))))
+                    && !workspace.HasGlobalMapAllocationOrReservation(_cache)
+                    && sessionReserved.Count == 0))
+                || exclusiveFirstTableEmptySqlIndex);
         // evidence/r-q86-ready-gate/ddl-10col-index-and-32index-multipage-accdb (7eededa746.a1 p1 -> p2: X32 IX_X29..IX_X32):
         // 1-page -> 2-page TableDef overflow (IX_X29: page 46 -> 77) and 2-page -> 2-page continuation reallocation
         // (IX_X30..IX_X32: 77 -> 79 -> 81 -> 83, freeing prior continuation pages in page-1 global map at Close)

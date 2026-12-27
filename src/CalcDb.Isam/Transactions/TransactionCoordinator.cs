@@ -366,6 +366,7 @@ public sealed class PooledCloseObligations
 
     public bool PendingSql3010ReservedGap { get; set; }
     public bool PendingTxnDdlReservedGap { get; set; }
+    public List<uint> Pending3022SplitHoles { get; } = [];
 
     public bool Jet4MdbRollbackPending { get; set; }
 
@@ -396,6 +397,7 @@ public sealed class PooledCloseObligations
         || PendingReservedGap
         || PendingSql3010ReservedGap
         || PendingTxnDdlReservedGap
+        || Pending3022SplitHoles.Count > 0
         || Jet4MdbRollbackPending
         || RollbackExtentPending
         || SessionReservedExtent.Count > 0
@@ -418,6 +420,7 @@ public sealed class PooledCloseObligations
         PendingReservedGap = false;
         PendingSql3010ReservedGap = false;
         PendingTxnDdlReservedGap = false;
+        Pending3022SplitHoles.Clear();
         Jet4MdbRollbackPending = false;
         RollbackExtentPending = false;
         SessionReservedExtent.Clear();
@@ -1129,6 +1132,14 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
     /// </summary>
     public static readonly TimeSpan ObservedDeleteNewBurstMin = TimeSpan.FromMilliseconds(650);
 
+    /// <summary>
+    /// The shortest pause observed after a shared ACCDB automatic AddNew/Update insert to start a new burst: 750 ms
+    /// (<c>evidence/r-q113-ready-gate/unique-3022-split-rollback-holes-and-rover-accdb</c>,
+    /// <c>r-q113-unique-3022-holes-rover-v3.a1.json</c> seq 111-&gt;124, 247-&gt;258, 389-&gt;400, 450-&gt;459:
+    /// 0x0109 -&gt; 0x010A -&gt; 0x010B -&gt; 0x010C -&gt; 0x010D).
+    /// </summary>
+    public static readonly TimeSpan ObservedSharedAccdbInsertNewBurstMin = TimeSpan.FromMilliseconds(750);
+
     private sealed class TableAcceptedIndex
     {
         public int TotalCount;
@@ -1148,6 +1159,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
     private readonly Dictionary<PageCache, List<PhysicalChange>> _unpublishedExtentChanges = [];
     private readonly HashSet<PageCache> _locked = [];
     private readonly Dictionary<PageCache, TimeSpan> _lazyBursts = [];
+    private readonly HashSet<PageCache> _lastLazyBurstWasInsert = [];
     private readonly Dictionary<PageCache, List<uint>> _releaseAtClose = [];
     private readonly HashSet<PageCache> _allocatedGlobalMap = [];
     private readonly HashSet<PageCache> _reservedExtent = [];
@@ -1223,6 +1235,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
     private readonly HashSet<PageCache> _pendingReservedGap = [];
     private readonly HashSet<PageCache> _pendingSql3010ReservedGap = [];
     private readonly HashSet<PageCache> _pendingTxnDdlReservedGap = [];
+    private readonly Dictionary<PageCache, List<uint>> _pending3022SplitHoles = [];
     private readonly Dictionary<PageCache, List<uint>> _pendingRetiredChainPages = [];
     private readonly Dictionary<(PageCache Cache, ulong Page), PageRole> _sideEffectRoles = [];
     private readonly HashSet<PageCache> _pendingCloseCommit = [];
@@ -1516,6 +1529,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         {
             target.PendingTxnDdlReservedGap = true;
         }
+        AppendDistinct(_pending3022SplitHoles, cache, target.Pending3022SplitHoles);
         foreach ((PageCache Cache, uint Page) key in _pendingDdlRollbackRowCountDeltas.Keys.Where(k => ReferenceEquals(k.Cache, cache)).ToArray())
         {
             int delta = _pendingDdlRollbackRowCountDeltas[key];
@@ -1599,6 +1613,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         {
             _pendingTxnDdlReservedGap.Add(cache);
         }
+        RestoreDistinct(source.Pending3022SplitHoles, _pending3022SplitHoles, cache);
         foreach ((uint page, int delta) in source.PendingDdlRollbackRowCountDeltas)
         {
             if (delta == 0)
@@ -1854,6 +1869,61 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
     /// <c>evidence/r-q63-ready-gate/ado-batch-and-cursor-visibility-accdb</c>).
     /// </summary>
     public bool HasPendingTxnDdlReservedGap(PageCache cache) => _pendingTxnDdlReservedGap.Contains(cache);
+
+    /// <summary>
+    /// True when a depth-0 non-AutoNumber ACCDB Recordset AddNew 3022 unique-key refusal freed 2 rolled-back root-split
+    /// pages back to Page 1 from the session reserved pool that have not yet been consumed by a subsequent refill
+    /// (<c>evidence/r-q113-ready-gate/unique-3022-split-rollback-holes-and-rover-accdb</c>,
+    /// <c>evidence/r-q112-ready-gate/len-series-sharp-s-owned-map-and-order-accdb</c>).
+    /// </summary>
+    public bool Has3022SplitRollbackGap(PageCache cache) =>
+        _pending3022SplitHoles.TryGetValue(cache, out List<uint>? holes) && holes.Count > 0;
+
+    /// <summary>
+    /// Snapshot of the exact unconsumed Page 1 hole pages freed by depth-0 non-AutoNumber ACCDB Recordset AddNew 3022
+    /// unique-key root-leaf split rollbacks on <paramref name="cache"/>, or null when none remain.
+    /// </summary>
+    public IReadOnlyList<uint>? Pending3022SplitHoles(PageCache cache) =>
+        _pending3022SplitHoles.TryGetValue(cache, out List<uint>? holes) && holes.Count > 0
+            ? [.. holes]
+            : null;
+
+    /// <summary>
+    /// Advance the session reserved extent past <paramref name="freedPages"/> after a refused 3022 unique-key split
+    /// rollback freed those pages directly back to Page 1, removing them from the reserved pool and Close-release list.
+    /// </summary>
+    public void Record3022SplitRollbackHoles(PageCache cache, IReadOnlyList<uint> freedPages)
+    {
+        if (freedPages.Count == 0)
+        {
+            return;
+        }
+        if (_sessionReservedExtent.TryGetValue(cache, out List<uint>? reservedPool))
+        {
+            for (int i = 0; i < freedPages.Count; i++)
+            {
+                reservedPool.Remove(freedPages[i]);
+            }
+            if (reservedPool.Count == 0)
+            {
+                _sessionReservedExtent.Remove(cache);
+            }
+        }
+        SharedSessionExtent.Remove(cache, freedPages);
+        RemoveReleasedAtClose(cache, freedPages);
+        if (!_pending3022SplitHoles.TryGetValue(cache, out List<uint>? holes))
+        {
+            holes = [];
+            _pending3022SplitHoles[cache] = holes;
+        }
+        for (int i = 0; i < freedPages.Count; i++)
+        {
+            if (!holes.Contains(freedPages[i]))
+            {
+                holes.Add(freedPages[i]);
+            }
+        }
+    }
 
     /// <summary>Remove pages already freed mid-session from <paramref name="cache"/>'s Close-time release list.</summary>
     public void RemoveReleasedAtClose(PageCache cache, IReadOnlyList<uint> freedPages)
@@ -2514,7 +2584,11 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
     /// End any active lazy-burst window for <paramref name="cache"/> (evidence/r-q10-commit-counter-edits: opening a
     /// Snapshot recordset ends the current burst so the next lazy write increments page 0 offset 3586).
     /// </summary>
-    public void EndLazyBurst(PageCache cache) => _lazyBursts.Remove(cache);
+    public void EndLazyBurst(PageCache cache)
+    {
+        _lazyBursts.Remove(cache);
+        _lastLazyBurstWasInsert.Remove(cache);
+    }
 
     /// <summary>This Workspace's private overlay of <paramref name="cache"/>, if it has changed the file.</summary>
     public PrivateOverlay? OverlayOf(PageCache cache)
@@ -3411,7 +3485,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
     /// evidence/r-q41-create-session-counter). Unsupported headers and synthetic caches without a database header
     /// leave page 0 untouched.
     /// </summary>
-    private (MutationOpen Open, string? Detail) DecideCommitCounter(PageCache cache, CommitMode mode, out bool incrementPage0, out bool trackLazyBurst, bool isDelete = false)
+    private (MutationOpen Open, string? Detail) DecideCommitCounter(PageCache cache, CommitMode mode, out bool incrementPage0, out bool trackLazyBurst, bool isDelete = false, bool isInsert = false)
     {
         incrementPage0 = false;
         trackLazyBurst = false;
@@ -3434,7 +3508,16 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             {
                 TimeSpan elapsed = Clock() - last;
                 bool isExclusive = IsExclusive(cache);
-                TimeSpan minNewBurst = isDelete ? ObservedDeleteNewBurstMin : ObservedNewBurstMin;
+                bool isSharedAccdbInsert = !isDelete
+                    && isInsert
+                    && !isExclusive
+                    && !Jet4MdbHeader(cache)
+                    && _lastLazyBurstWasInsert.Contains(cache);
+                TimeSpan minNewBurst = isDelete
+                    ? ObservedDeleteNewBurstMin
+                    : isSharedAccdbInsert
+                        ? ObservedSharedAccdbInsertNewBurstMin
+                        : ObservedNewBurstMin;
                 bool sameBurst = isDelete
                     ? elapsed <= ObservedDeleteSameBurstMax
                     : isExclusive
@@ -3458,9 +3541,11 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                     bool inclusiveLower = !isDelete && !isExclusive;
                     string citation = isDelete
                         ? "evidence/r-q65-ready-gate/edit-publication-counter-and-rules-accdb-mdb; evidence/r-q67-ready-gate/sort3-np-and-delete-burst-accdb"
-                        : isExclusive
-                            ? "evidence/r-q41-create-session-counter/rs-burst-500ms-accdb; evidence/r-q41-create-session-counter/rs-burst-500ms-mdb; evidence/r-q41-create-session-counter/rs-burst-550ms-mdb; evidence/r-q41-create-session-counter/rs-burst-600ms-accdb"
-                            : "evidence/r-q8-header-counter";
+                        : isSharedAccdbInsert
+                            ? "evidence/r-q113-ready-gate/unique-3022-split-rollback-holes-and-rover-accdb"
+                            : isExclusive
+                                ? "evidence/r-q41-create-session-counter/rs-burst-500ms-accdb; evidence/r-q41-create-session-counter/rs-burst-500ms-mdb; evidence/r-q41-create-session-counter/rs-burst-550ms-mdb; evidence/r-q41-create-session-counter/rs-burst-600ms-accdb"
+                                : "evidence/r-q8-header-counter";
                     return (MutationOpen.CommitBurstGap, $"elapsed {elapsed.TotalSeconds:F3} s since the previous lazy write falls in the unobserved {(inclusiveLower ? "[" : "(")}{maxSameBurst.TotalSeconds:F3} s, {minNewBurst.TotalSeconds:F2} s) commit-counter burst gap ({citation})");
                 }
             }
@@ -3483,15 +3568,24 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
     /// than before I/O, matching ACE's write-behind window which ends about 0.5 s after the return
     /// (R-TXN-1 TXN-FLUSH-BEHIND; ETW background writer delay 500–545 ms).
     /// </summary>
-    private void RecordBurst(PageCache cache, CommitMode mode, bool trackLazyBurst, bool keepBurstWindow = false)
+    private void RecordBurst(PageCache cache, CommitMode mode, bool trackLazyBurst, bool keepBurstWindow = false, bool isInsert = false)
     {
         if (mode == CommitMode.Immediate && !keepBurstWindow)
         {
             _lazyBursts.Remove(cache);
+            _lastLazyBurstWasInsert.Remove(cache);
         }
         else if (trackLazyBurst || keepBurstWindow)
         {
             _lazyBursts[cache] = Clock();
+            if (isInsert)
+            {
+                _lastLazyBurstWasInsert.Add(cache);
+            }
+            else
+            {
+                _lastLazyBurstWasInsert.Remove(cache);
+            }
         }
     }
 
@@ -3515,7 +3609,8 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         bool allowPendingDeferredCatalogCommit = false,
         bool allowBesideParticipants = false,
         bool useTransientOverlay = false,
-        bool allowPendingDeferredWholePage = false)
+        bool allowPendingDeferredWholePage = false,
+        bool isInsert = false)
     {
         error = null;
         if (Publisher is not { } publisher)
@@ -3566,14 +3661,14 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                 return (MutationOpen.Publication, PendingRollbackExtentWriteDetail);
             }
         }
-        (MutationOpen counterOpen, string? counterDetail) = DecideCommitCounter(cache, mode, out bool incrementPage0, out bool trackLazyBurst);
+        (MutationOpen counterOpen, string? counterDetail) = DecideCommitCounter(cache, mode, out bool incrementPage0, out bool trackLazyBurst, isInsert: isInsert);
         if (counterOpen != MutationOpen.None)
         {
             return (counterOpen, counterDetail);
         }
         if (edits.Count == 0 && !incrementPage0)
         {
-            RecordBurst(cache, mode, trackLazyBurst);
+            RecordBurst(cache, mode, trackLazyBurst, isInsert: isInsert);
             return (MutationOpen.None, null);
         }
         if (!allowBesideParticipants && _participants.ContainsKey(cache))
@@ -3657,7 +3752,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                 _publications.Add(new PublicationReceipt(0, attempt.Program!));
             }
             NotifyPublishedAutoNumbers(cache, roles);
-            RecordBurst(cache, mode, trackLazyBurst);
+            RecordBurst(cache, mode, trackLazyBurst, isInsert: isInsert);
             return (MutationOpen.None, null);
         }
         finally
@@ -3997,6 +4092,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             _sideEffectRoles.Clear();
             _pendingCloseCommit.Clear();
             _lazyBursts.Clear();
+            _lastLazyBurstWasInsert.Clear();
             ReleaseLocks(LockLifetime.Transaction);
             ReleaseParticipants();
             foreach (PopulationFamily pop in _populations)
@@ -4235,8 +4331,8 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
     /// native effect leaves the set as it was; one that stops after an effect keeps the attempt as resolution owner
     /// (the cache restricts admission) and is named.
     /// </summary>
-    private (MutationOpen Open, string? Detail) Publish(bool forceFlush, CommitMode mode, bool keepBurstWindow = false, bool skipCommitCounter = false, bool isDelete = false) =>
-        ResolveOutermostCore(forceFlush, mode, keepBurstWindow, skipCommitCounter, isDelete, policy: null, classify: null, cancellation: default);
+    private (MutationOpen Open, string? Detail) Publish(bool forceFlush, CommitMode mode, bool keepBurstWindow = false, bool skipCommitCounter = false, bool isDelete = false, bool isInsert = false) =>
+        ResolveOutermostCore(forceFlush, mode, keepBurstWindow, skipCommitCounter, isDelete, policy: null, classify: null, cancellation: default, isInsert: isInsert);
 
     private sealed record PreparedParticipantPlan(
         FileParticipant Participant,
@@ -4256,7 +4352,8 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         bool isDelete,
         ProgramPolicy? policy,
         CancellationClassifier? classify,
-        CancellationToken cancellation)
+        CancellationToken cancellation,
+        bool isInsert = false)
     {
         ProgramPolicy basePolicy = policy ?? (forceFlush ? PublicationPolicy.Forced : PublicationPolicy.Ordinary);
         if (!TryClaimResolution(frameId: 0, basePolicy.Name, forceFlush, out ResolutionAttempt? attempt, out string? claimFailure))
@@ -4337,7 +4434,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                     bool trackLazyBurst = false;
                     if (!skipCommitCounter)
                     {
-                        (MutationOpen counterOpen, string? counterDetail) = DecideCommitCounter(p.Cache, mode, out incrementPage0, out trackLazyBurst, isDelete);
+                        (MutationOpen counterOpen, string? counterDetail) = DecideCommitCounter(p.Cache, mode, out incrementPage0, out trackLazyBurst, isDelete, isInsert);
                         if (counterOpen != MutationOpen.None)
                         {
                             AbandonPreparedPlans(preparedPlans, counterDetail ?? "commit counter preflight failed");
@@ -4597,7 +4694,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                         {
                             plan.Participant.Cache.NoteExtent(plan.PublishedExtent);
                         }
-                        RecordBurst(plan.Participant.Cache, mode, plan.TrackLazyBurst, keepBurstWindow);
+                        RecordBurst(plan.Participant.Cache, mode, plan.TrackLazyBurst, keepBurstWindow, isInsert: isInsert);
                         CompletePublishedParticipant(plan.Participant.Cache);
                         nextPlanIndex = i + 1;
 
@@ -5177,6 +5274,34 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                 {
                     _releaseAtClose.Remove(physical.File);
                 }
+            }
+            if (_pending3022SplitHoles.TryGetValue(physical.File, out List<uint>? pending3022))
+            {
+                for (int ci2 = 0; ci2 < physical.ConsumedReservedPages.Count; ci2++)
+                {
+                    pending3022.Remove(physical.ConsumedReservedPages[ci2]);
+                }
+                if (pending3022.Count == 0)
+                {
+                    _pending3022SplitHoles.Remove(physical.File);
+                }
+            }
+        }
+        if (physical.AllocatedNextExtent && _pending3022SplitHoles.TryGetValue(physical.File, out List<uint>? refilled3022))
+        {
+            // When TryAllocateNextExtent refills from Page 1, the first free interior hole (firstFree) is handed out
+            // directly without appearing in ReservedExtentPages or ConsumedReservedPages; drop any hole not carried
+            // forward in ReservedExtentPages so _pending3022SplitHoles empties once all 3022 holes are consumed.
+            for (int hi = refilled3022.Count - 1; hi >= 0; hi--)
+            {
+                if (!physical.ReservedExtentPages.Contains(refilled3022[hi]))
+                {
+                    refilled3022.RemoveAt(hi);
+                }
+            }
+            if (refilled3022.Count == 0)
+            {
+                _pending3022SplitHoles.Remove(physical.File);
             }
         }
         if (physical.HasReservedExtent || physical.ReservedExtentPages.Count > 0)
@@ -7456,6 +7581,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             e.DropForRollback();
         }
         _lazyBursts.Clear();
+        _lastLazyBurstWasInsert.Clear();
         _sideEffectRoles.Clear();
         _stagedCommitRemovals.Clear();
         _pendingCloseCommit.Clear();
@@ -8106,6 +8232,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         }
         int acceptedCount;
         bool isDelete;
+        bool isInsert;
         if (op.DeferredSingle is { } single)
         {
             op.DeferredSingle = null;
@@ -8127,12 +8254,14 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             op.Complete(single);
             acceptedCount = 1;
             isDelete = single.Kind == RowChangeKind.Delete;
+            isInsert = single.Kind == RowChangeKind.Insert;
         }
         else if (accepted is not null)
         {
             op.CompleteBatch(accepted);
             acceptedCount = accepted.Count;
             isDelete = accepted.Count > 0 && accepted.All(static c => c.Kind == RowChangeKind.Delete);
+            isInsert = accepted.Count > 0 && accepted.All(static c => c.Kind == RowChangeKind.Insert);
         }
         else if (op.PromotedSingle is { } promoted)
         {
@@ -8140,12 +8269,14 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             op.Complete(promoted);
             acceptedCount = 1;
             isDelete = promoted.Kind == RowChangeKind.Delete;
+            isInsert = promoted.Kind == RowChangeKind.Insert;
         }
         else
         {
             op.Complete(null);
             acceptedCount = 0;
             isDelete = false;
+            isInsert = false;
         }
         if (_statement is not null && _frames.Count == 0)
         {
@@ -8157,8 +8288,9 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         }
         // A recordset's automatic operation: lazy burst (qualified.md the page-0 counter: recordset edits gather into one
         // lazy commit per burst, evidence/r-q8-header-counter two-deletes-*ms-apart; Delete > 500 ms starts a new burst by 650 ms,
-        // evidence/r-q65-ready-gate/edit-publication-counter-and-rules-accdb-mdb q65-burst-del.accdb calls 274-304).
-        (MutationOpen open, string? detail) = Publish(forceFlush: false, CommitMode.LazyBurst, isDelete: isDelete);
+        // evidence/r-q65-ready-gate/edit-publication-counter-and-rules-accdb-mdb q65-burst-del.accdb calls 274-304;
+        // shared ACCDB AddNew/Update starts a new burst by 750 ms, evidence/r-q113-ready-gate/unique-3022-split-rollback-holes-and-rover-accdb).
+        (MutationOpen open, string? detail) = Publish(forceFlush: false, CommitMode.LazyBurst, isDelete: isDelete, isInsert: isInsert);
         return new AcceptOutcome(true, null, open, detail);
     }
 
@@ -8589,16 +8721,18 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         }
         if (_deferredCatalogCommit.TryGetValue(cache, out DeferredCatalogCommit? pendingDeferred))
         {
-            // evidence/r-fix-cat-txn/create-catalog-accdb (f64d431c1e.a1) & evidence/r-fix-cat-txn/create-catalog-mdb
-            // (9f4fcccda2.a1): in an exclusive session, Database.Close combines a pending DeferredCatalogCommitKind.QueryDef
-            // (MSysQueries counts) with disjoint deferred Close edits (e.g. SetTableAttributes Flags |= 1) into a single
-            // Close commit (+1 on 0xE00: 0x010E -> 0x010F) when no pages are released at Close.
+            // evidence/r-fix-cat-txn/create-catalog-accdb (f64d431c1e.a1, 8b9d7477... 60p 0x010F) &
+            // evidence/r-fix-cat-txn/create-catalog-mdb (9f4fcccda2.a1): in an exclusive session, Database.Close
+            // combines a pending DeferredCatalogCommitKind.QueryDef (MSysQueries counts), disjoint deferred Close
+            // edits (e.g. SetTableAttributes Flags |= 1), and any remaining session-reserved Page 1 release into a
+            // single Close commit (+1 on 0xE00: 0x010E -> 0x010F).
             List<PageEdit>? exclCloseEdits = null;
             bool canCombineExclusiveQueryDefAndCloseEdits = IsExclusive(cache)
                 && pendingDeferred.Kind == DeferredCatalogCommitKind.QueryDef
+                && !_closeCommitRequired.Contains(cache)
                 && !_splitDeferredCloseEdits.Contains(cache)
                 && !_rollbackExtentPending.Contains(cache)
-                && (!_releaseAtClose.TryGetValue(cache, out List<uint>? relCheck) || relCheck.Count == 0)
+                && (!Jet4MdbHeader(cache) || !_releaseAtClose.TryGetValue(cache, out List<uint>? relCheck) || relCheck.Count == 0)
                 && (!_pendingRolledBackPages.TryGetValue(cache, out List<uint>? rbCheck) || rbCheck.Count == 0)
                 && _deferredCloseEdits.TryGetValue(cache, out exclCloseEdits)
                 && exclCloseEdits.Count > 0
@@ -8613,6 +8747,41 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                     if (lockedPages.Add(edit.Page))
                     {
                         combinedFootprint.Add(new LockResource(edit.Page, LockPurpose.TableDef));
+                    }
+                }
+                if (_releaseAtClose.TryGetValue(cache, out List<uint>? exclRelease) && exclRelease.Count > 0)
+                {
+                    List<uint> exclReleasePages = [];
+                    foreach (uint page in exclRelease)
+                    {
+                        if (!SharedSessionExtent.IsConsumed(cache, page) && !exclReleasePages.Contains(page))
+                        {
+                            exclReleasePages.Add(page);
+                        }
+                    }
+                    if (exclReleasePages.Count > 0)
+                    {
+                        if (cache.HasOtherRollbackExtentOwner(Locker))
+                        {
+                            return (MutationOpen.Publication, OtherWorkspaceRollbackExtentDetail);
+                        }
+                        var exclAllocator = new PageAllocator(cache, FormatDescriptor.Jet4Family, cache.KnownExtentPages, allowPendingRollbackExtent: true);
+                        foreach (uint page in exclReleasePages)
+                        {
+                            if (exclAllocator.Free(null, page, out string? freeFail) is not { } free)
+                            {
+                                return (MutationOpen.Publication, $"the combined closing commit cannot free released page {page}: {freeFail}");
+                            }
+                            if (pendingDeferred.Edits.Any(pe => pe.Page == free.Page) || exclCloseEdits!.Any(ce => ce.Page == free.Page))
+                            {
+                                return (MutationOpen.Publication, $"the combined closing commit cannot merge overlapping map page {free.Page}");
+                            }
+                            combinedEdits.Add(free);
+                            if (lockedPages.Add(free.Page))
+                            {
+                                combinedFootprint.Add(new LockResource(free.Page, LockPurpose.Map));
+                            }
+                        }
                     }
                 }
                 (MutationOpen combOpen, string? combDetail) = PublishNonTransactional(
@@ -8832,6 +9001,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         _pendingReservedGap.Remove(cache);
         _pendingSql3010ReservedGap.Remove(cache);
         _pendingTxnDdlReservedGap.Remove(cache);
+        _pending3022SplitHoles.Remove(cache);
         _pendingRetiredChainPages.Remove(cache);
         cache.UnregisterRollbackExtentOwner(Locker);
         if (ownedRollbackExtent && !cache.HasPendingRollbackExtent)
@@ -9264,6 +9434,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         if (clearLazyBurstsWhenNoBaseline)
         {
             _lazyBursts.Clear();
+            _lastLazyBurstWasInsert.Clear();
         }
     }
 

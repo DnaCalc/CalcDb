@@ -12924,6 +12924,30 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     }
                     NativeVariant v = s.Value;
                     s.Value = default;
+                    if (a.Kind == AggregateKind.Min
+                        && a.FieldType == 10
+                        && v.Vt == (ushort)VarType.Bstr
+                        && Bstrs.Chars(v.Pointer).IsEmpty)
+                    {
+                        // evidence/r-ado-1b/fields-meta-expressions (r-ado-1b.fields-meta-expressions.79b112b382.a1.json
+                        // seq 586 programPath "55[0].1[3].0" x1s, seq 716 programPath "72[0].1[3].0" x1c):
+                        // ungrouped Min(S) over a bare non-calculated Text column whose minimum non-Null value is
+                        // zero-length "" returns VT_NULL (consistent with r-sql-13b/agg-min-max-text where "" is
+                        // replaced by " " in Min). Neighbours (GROUP BY, TRANSFORM, Text expressions, derived/calculated
+                        // Text) have no record where "" wins Min and stay refused by name.
+                        SelectValues.Clear(ref v);
+                        if (plan.Keys.Count == 0
+                            && plan.Crosstab is null
+                            && a.SourceColumn is { TypeCode: NativeTypes.Text, CalculatedResultType: null })
+                        {
+                            return ScalarLiterals.Null;
+                        }
+                        failure = SqlFailure.Open(
+                            SqlPhase.Open,
+                            "NotModelled.MinEmptyText",
+                            "Min() returning empty string outside an ungrouped bare Text column is not recorded (evidence/r-ado-1b/fields-meta-expressions)");
+                        return ScalarLiterals.Null;
+                    }
                     if (a.Result == VarType.I4 && v.Vt == (ushort)VarType.UI1)
                     {
                         v = new NativeVariant { Vt = (ushort)VarType.I4, Int64 = (byte)v.Int64 };

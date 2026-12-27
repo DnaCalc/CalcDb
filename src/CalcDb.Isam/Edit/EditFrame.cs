@@ -1526,7 +1526,22 @@ public sealed class EditFrame : IDisposable
                 }
                 else
                 {
-                    CompiledChange sideEffect = refuseWriter.CompileRefusedUniqueInsert(s, candidateValues, refPhys, autoFloor, _workspace.OverlayOf(refuseWriter.File), reseedRefuseAuto);
+                    bool check3022SplitRollback = !_workspace.InStatement
+                        && _workspace.Depth == 0
+                        && s.AutoNumber is null
+                        && refuseWriter.IsAccdb(_workspace.OverlayOf(refuseWriter.File));
+                    IReadOnlyList<uint>? splitReserved = check3022SplitRollback
+                        ? _workspace.SessionReservedPages(refuseWriter.File)
+                        : null;
+                    CompiledChange sideEffect = refuseWriter.CompileRefusedUniqueInsert(
+                        s,
+                        candidateValues,
+                        refPhys,
+                        autoFloor,
+                        _workspace.OverlayOf(refuseWriter.File),
+                        reseedRefuseAuto,
+                        sessionReservedPages: splitReserved,
+                        checkSplitRollback: check3022SplitRollback);
                     if (sideEffect.Change is not { } sideCompiled)
                     {
                         return new UpdateOutcome(null, MutationOpen.Publication, sideEffect.NotWritten);
@@ -1582,13 +1597,22 @@ public sealed class EditFrame : IDisposable
                     }
                     else
                     {
+                        // evidence/r-q113-ready-gate/unique-3022-split-rollback-holes-and-rover-accdb (r-q113-unique-3022-holes-rover-v3.a1.json
+                        // LB 0x010A, LC 0x010B) & evidence/r-q112-ready-gate/len-series-sharp-s-owned-map-and-order-accdb
+                        // (full-after-close 0x010B, lcld-after-close 0x0107): non-AutoNumber depth-0 ACCDB Recordset AddNew
+                        // 3022 side effects coalesce into the active LazyBurst (while AutoNumber tables and Jet 4 MDB keep
+                        // Immediate per r-q10).
+                        CommitMode refuseMode = check3022SplitRollback
+                            ? CommitMode.LazyBurst
+                            : CommitMode.Immediate;
                         (open, detail) = _workspace.PublishNonTransactional(
                             refuseWriter.File,
                             sideCompiled.Edits,
                             sideCompiled.Footprint,
-                            CommitMode.Immediate,
+                            refuseMode,
                             ConflictSource,
-                            out pubError);
+                            out pubError,
+                            isInsert: true);
                     }
                     if (pubError is not null)
                     {
@@ -1597,6 +1621,10 @@ public sealed class EditFrame : IDisposable
                     if (open != MutationOpen.None)
                     {
                         return new UpdateOutcome(null, open, detail);
+                    }
+                    if (!_workspace.InStatement && sideCompiled.ConsumedReservedPages.Count > 0)
+                    {
+                        _workspace.Record3022SplitRollbackHoles(refuseWriter.File, sideCompiled.ConsumedReservedPages);
                     }
                 }
                 if (s.AutoNumber is { } autoCol2 && _table.Counter is { } refuseCounter && candidateValues[autoCol2.Ordinal].Kind == NativeKind.Long)
@@ -2419,6 +2447,14 @@ public sealed class EditFrame : IDisposable
                 acceptedAutoFloor = AutoNumberFloor(autoVal, reseed: reseedAcceptedAuto);
             }
             bool deferInsertCounts = DeferInsertTableDefCounts && !_workspace.InStatement && _workspace.Depth == 0;
+            IReadOnlyList<uint>? pending3022Holes = !_workspace.InStatement
+                && _workspace.Depth == 0
+                && s.AutoNumber is null
+                && !s.Table.Columns.Any(static c => c.UsesLongValueStorage)
+                && insertWriter.IsAccdb(_workspace.OverlayOf(insertWriter.File))
+                ? _workspace.Pending3022SplitHoles(insertWriter.File)
+                : null;
+            bool allow3022Gap = pending3022Holes is { Count: > 0 };
             physical = insertWriter.CompileInsert(
                 s,
                 values,
@@ -2428,11 +2464,12 @@ public sealed class EditFrame : IDisposable
                 deferTableDefCountUpdate: deferInsertCounts,
                 sessionReservedPages: _workspace.SessionReservedPages(insertWriter.File, includeSharedRollbackExtent: _workspace.InStatement),
                 reusableExtentSession: _workspace.HasReusableExtentSession(insertWriter.File),
-                allowNonContiguousReserved: _workspace.InStatement && _workspace.AllowNonContiguousReserved(insertWriter.File),
-                allowInteriorReserved: _workspace.InStatement,
+                allowNonContiguousReserved: (_workspace.InStatement && _workspace.AllowNonContiguousReserved(insertWriter.File)) || allow3022Gap,
+                allowInteriorReserved: _workspace.InStatement || allow3022Gap,
                 allowPastExtentGap: !_workspace.IsExclusiveSession(insertWriter.File),
                 complexAutoNumberFloor: complexAutoFloor,
-                precomputedExtent: _workspace.OverlayExtentOf(insertWriter.File, insertWriter.BasePageCount));
+                precomputedExtent: _workspace.OverlayExtentOf(insertWriter.File, insertWriter.BasePageCount),
+                allowedInteriorFreePages: allow3022Gap ? pending3022Holes : null);
         }
         else
         {
