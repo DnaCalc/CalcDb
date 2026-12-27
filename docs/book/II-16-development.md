@@ -997,7 +997,7 @@ This revision retains the **`83` core ACE requirement IDs**, **`19` core work pa
 | Work packages and construction slices | `19` core packages (`81` active slices + retired `W-05/optional-undo` = `82` core names) + `1` Extension Addendum package `W-13` (`5` slices) = `20` packages, `86` active slices (`87` retained names). |
 | Construction edges (core `II-16`) | `147` start + `35` completion additions = `182` unconditional edges; `41` named conditional edges; `223` typed edges, `221` distinct prerequisite/consumer pairs. Five conditional selectors remain unexpanded. |
 | Selected observation graph | `24` nodes, `30` edges. |
-| Sources (`A-01`) | Reconciled in `A-01` and verified by `tools/verify-book.ps1` (`10` retired IDs preserved). |
+| Sources (`A-01`) | `629` active rows: `601` Fact, `21` Concept, `7` Code reuse; `10` retired IDs remain reserved, making `639` retained source identities. |
 | Figures | `227` reserved core IDs: `224` active, `3` retired (`F-64`–`F-66`); `226` active captions. |
 
 The 182 unconditional edges are distinct pairs. The 41 named conditional edges add 39 more distinct pairs: the conditional relational-spill and new-database-image inputs to W-08/browser-query-write also appear in that row's completion additions. Both typed counts and the 221-pair union are therefore retained. The named start, completion, unconditional-union and all-named-conditional-union graphs are acyclic; five unexpanded selectors are outside that check. The 24-node/30-edge graph is the selected observation starter, not a graph of all external deliverables.

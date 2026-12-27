@@ -197,7 +197,7 @@ The counts below are document definitions verified by `tools/verify-book.ps1`, n
 | Work packages and construction slices | `19` core packages (`81` active slices + retired `W-05/optional-undo` = `82` core names) + `1` Extension Addendum package `W-13` (`5` slices) = `20` packages, `86` active slices (`87` retained names). |
 | Construction edges (core `II-16`) | `147` start + `35` completion additions = `182` unconditional edges; `41` named conditional edges; `223` typed edges, `221` distinct prerequisite/consumer pairs. Five conditional selectors remain unexpanded. |
 | Selected observation graph | `24` nodes, `30` edges. |
-| Sources (`A-01`) | Reconciled in `A-01` and verified by `tools/verify-book.ps1` (`10` retired IDs preserved). |
+| Sources (`A-01`) | `629` active rows: `601` Fact, `21` Concept, `7` Code reuse; `10` retired IDs remain reserved, making `639` retained source identities. |
 | Figures | `227` reserved core IDs: `224` active, `3` retired (`F-64`–`F-66`); `226` active captions. |
 
 The named start, completion and combined graphs are acyclic, including the union of the named conditional edges. That check does not expand the five selectors or qualify a target implementation. The two conditional edges also present unconditionally explain the difference between 223 typed edges and 221 distinct pairs.

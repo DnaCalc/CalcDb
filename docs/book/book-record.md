@@ -214,7 +214,7 @@ These are document definitions reconciled by `tools/verify-book.ps1`, not execut
 | Work packages and construction slices | `19` core packages (`81` active slices + retired `W-05/optional-undo` = `82` core names) + `1` Extension Addendum package `W-13` (`5` slices) = `20` packages, `86` active slices (`87` retained names). |
 | Construction edges (core `II-16`) | `147` start + `35` completion additions = `182` unconditional edges; `41` named conditional edges; `223` typed edges, `221` distinct prerequisite/consumer pairs. Five conditional selectors remain unexpanded. |
 | Selected observation graph | `24` nodes, `30` edges. |
-| Sources (`A-01`) | Reconciled in `A-01` and verified by `tools/verify-book.ps1` (v1.1 `618` active + v1.2 additions for `AMD win-libm`, captured ACE 16 builds, `PRD-v1.2-01`–`08`, and `A-04` reviews; `10` retired IDs preserved). |
+| Sources (`A-01`) | `629` active rows: `601` Fact, `21` Concept, `7` Code reuse; `10` retired IDs remain reserved, making `639` retained source identities. |
 | Figures | `227` reserved core IDs: `224` active, `3` retired (`F-64`–`F-66`); `226` active captions. |
 
 The named construction graphs and the selected observation graph are acyclic. Unexpanded selectors and actual native/portable qualification remain outside that document check.
@@ -293,7 +293,7 @@ In this design manuscript, qualification and establishment name evidence obligat
 
 ## Sources
 
-**618 active source/provenance rows**; complete exact material/version/read extent/licence and citation locations: [A-01-sources.md](A-01-sources.md). Supplied concept-report filenames and reading inventory: [planning reference](00-stage0-plan.md). No source/sample code port is claimed.
+**629 active source/provenance rows** (`601` Fact, `21` Concept, `7` Code reuse; `10` retired IDs preserved); complete exact material/version/read extent/licence and citation locations: [A-01-sources.md](A-01-sources.md). Supplied concept-report filenames and reading inventory: [planning reference](00-stage0-plan.md). Selected Apache-2.0 Jackcess sort resources (`6`) and MIT `AMD win-libm` transcendentals (`1`) are recorded under `Code reuse`.
 
 ## Figures
 
