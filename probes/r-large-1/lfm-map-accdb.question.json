@@ -1,0 +1,166 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-large-1/lfm-map-accdb",
+  "bookRefs": [
+    "W-13",
+    "D-LARGE-5",
+    "R-LARGE-1",
+    "LFM-MAP"
+  ],
+  "description": "R-LARGE-1 LFM-MAP: Tests ACE 16 OpenDatabase, SELECT * FROM T, INSERT INTO T VALUES (3, 30), and CompactDatabase on 3 small (<200 KiB) synthetically patched ACCDBs: (a) relocated T.FreeMap on a separate UsageMap data page (owner=0), (b) Type 0x01 T.OwnedMap with 18 pointers (73 bytes, ptr[0]=page 47 0x05 bitmap, ptr[1..17]=0), and (c) T.OwnedMap behind a 0x4000 data-page overflow stub pointing to page 47 slot 0.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "reloc",
+      "fileName": "r-large-1-map-relocated.accdb",
+      "sha256": "574c02ac1bb454f1d5f36feca5f2cb1458bca213306ba093c537645ff8a8f232",
+      "length": 196608,
+      "provenance": "synthetic patch of r-large-1-base-ace2007 (0861773f36a1a9462b7ffa8e9f87a94ec10d0ab87ff09b53b3c4b8f9e7838a02): relocated T.FreeMap to fresh data page 47 slot 0 (owner=0), deleted page 43 slot 1, patched TableDef[59..62]=(0,47)"
+    },
+    {
+      "role": "ptrs18",
+      "fileName": "r-large-1-map-18ptrs.accdb",
+      "sha256": "7f21c5b0d31ed4a12d24e10542dce637b9a88c8c6e065bc46a38128746dafe30",
+      "length": 196608,
+      "provenance": "synthetic patch of r-large-1-base-ace2007 (0861773f36a1a9462b7ffa8e9f87a94ec10d0ab87ff09b53b3c4b8f9e7838a02): promoted T.OwnedMap (page 43 slot 0) to 73-byte Type 0x01 with 18 pointers (ptr[0]=page 47 0x05 bitmap, ptr[1..17]=0)"
+    },
+    {
+      "role": "ovf",
+      "fileName": "r-large-1-map-overflow.accdb",
+      "sha256": "75b11f02235f6f390503fa5206d618f3e07b9e603c7762a3b773788940329a2f",
+      "length": 196608,
+      "provenance": "synthetic patch of r-large-1-base-ace2007 (0861773f36a1a9462b7ffa8e9f87a94ec10d0ab87ff09b53b3c4b8f9e7838a02): replaced T.OwnedMap (page 43 slot 0) with 0x4000 overflow root pointing to page 47 slot 0 (0x8000 target holding 69-byte inline map)"
+    }
+  ],
+  "program": [
+    { "op": "observeFiles", "label": "before", "keep": false, "pageSize": 4096 },
+    { "op": "observeModules", "label": "before-create" },
+    { "op": "create", "progId": "DAO.DBEngine.120", "bind": "eng" },
+    { "op": "observeModules", "label": "after-create" },
+
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "reloc" }, { "type": "bool", "value": false }, { "type": "bool", "value": false }], "bind": "d_reloc" },
+    { "op": "invoke", "target": "d_reloc", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT ID, V FROM T ORDER BY ID" }, { "type": "i4", "value": 4 }], "bind": "rs_r1" },
+    {
+      "op": "loopUntil",
+      "target": "rs_r1",
+      "member": "EOF",
+      "maxIterations": 8,
+      "body": [
+        { "op": "invoke", "target": "rs_r1", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "flds" },
+        { "op": "forEachItem", "target": "flds", "bind": "f", "maxItems": 4, "body": [{ "op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": [] }] },
+        { "op": "release", "target": "flds" },
+        { "op": "invoke", "target": "rs_r1", "member": "MoveNext", "kind": "method", "args": [] }
+      ]
+    },
+    { "op": "invoke", "target": "rs_r1", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rs_r1" },
+    { "op": "invoke", "target": "d_reloc", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO T VALUES (3, 30)" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "d_reloc", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT COUNT(*) FROM T" }, { "type": "i4", "value": 4 }], "bind": "rs_r2" },
+    { "op": "invoke", "target": "rs_r2", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "flds" },
+    { "op": "forEachItem", "target": "flds", "bind": "f", "maxItems": 4, "body": [{ "op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "flds" },
+    { "op": "invoke", "target": "rs_r2", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rs_r2" },
+    { "op": "invoke", "target": "d_reloc", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "d_reloc" },
+    { "op": "observeFiles", "label": "after-reloc-write", "keep": false, "pageSize": 4096 },
+    { "op": "invoke", "target": "eng", "member": "CompactDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "reloc" }, { "type": "outputPath", "fileName": "cmp-reloc.accdb" }] },
+    { "op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e_rc" },
+    { "op": "forEachItem", "target": "e_rc", "bind": "e", "maxItems": 8, "body": [{ "op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "e_rc" },
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "outputPath", "fileName": "cmp-reloc.accdb" }, { "type": "bool", "value": false }, { "type": "bool", "value": true }], "bind": "d_rc" },
+    { "op": "invoke", "target": "d_rc", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT COUNT(*) FROM T" }, { "type": "i4", "value": 4 }], "bind": "rs_rc" },
+    { "op": "invoke", "target": "rs_rc", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "flds" },
+    { "op": "forEachItem", "target": "flds", "bind": "f", "maxItems": 4, "body": [{ "op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "flds" },
+    { "op": "invoke", "target": "rs_rc", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rs_rc" },
+    { "op": "invoke", "target": "d_rc", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "d_rc" },
+
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "ptrs18" }, { "type": "bool", "value": false }, { "type": "bool", "value": false }], "bind": "d_18" },
+    { "op": "invoke", "target": "d_18", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT ID, V FROM T ORDER BY ID" }, { "type": "i4", "value": 4 }], "bind": "rs_18_1" },
+    {
+      "op": "loopUntil",
+      "target": "rs_18_1",
+      "member": "EOF",
+      "maxIterations": 8,
+      "body": [
+        { "op": "invoke", "target": "rs_18_1", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "flds" },
+        { "op": "forEachItem", "target": "flds", "bind": "f", "maxItems": 4, "body": [{ "op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": [] }] },
+        { "op": "release", "target": "flds" },
+        { "op": "invoke", "target": "rs_18_1", "member": "MoveNext", "kind": "method", "args": [] }
+      ]
+    },
+    { "op": "invoke", "target": "rs_18_1", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rs_18_1" },
+    { "op": "invoke", "target": "d_18", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO T VALUES (3, 30)" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "d_18", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT COUNT(*) FROM T" }, { "type": "i4", "value": 4 }], "bind": "rs_18_2" },
+    { "op": "invoke", "target": "rs_18_2", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "flds" },
+    { "op": "forEachItem", "target": "flds", "bind": "f", "maxItems": 4, "body": [{ "op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "flds" },
+    { "op": "invoke", "target": "rs_18_2", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rs_18_2" },
+    { "op": "invoke", "target": "d_18", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "d_18" },
+    { "op": "observeFiles", "label": "after-18ptrs-write", "keep": false, "pageSize": 4096 },
+    { "op": "invoke", "target": "eng", "member": "CompactDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "ptrs18" }, { "type": "outputPath", "fileName": "cmp-18ptrs.accdb" }] },
+    { "op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e_18c" },
+    { "op": "forEachItem", "target": "e_18c", "bind": "e", "maxItems": 8, "body": [{ "op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "e_18c" },
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "outputPath", "fileName": "cmp-18ptrs.accdb" }, { "type": "bool", "value": false }, { "type": "bool", "value": true }], "bind": "d_18c" },
+    { "op": "invoke", "target": "d_18c", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT COUNT(*) FROM T" }, { "type": "i4", "value": 4 }], "bind": "rs_18c" },
+    { "op": "invoke", "target": "rs_18c", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "flds" },
+    { "op": "forEachItem", "target": "flds", "bind": "f", "maxItems": 4, "body": [{ "op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "flds" },
+    { "op": "invoke", "target": "rs_18c", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rs_18c" },
+    { "op": "invoke", "target": "d_18c", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "d_18c" },
+
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "ovf" }, { "type": "bool", "value": false }, { "type": "bool", "value": false }], "bind": "d_ovf" },
+    { "op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e_ovf_open" },
+    { "op": "forEachItem", "target": "e_ovf_open", "bind": "e", "maxItems": 8, "body": [{ "op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "e_ovf_open" },
+    { "op": "invoke", "target": "d_ovf", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT ID, V FROM T ORDER BY ID" }, { "type": "i4", "value": 4 }], "bind": "rs_ovf1" },
+    { "op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e_ovf_sel" },
+    { "op": "forEachItem", "target": "e_ovf_sel", "bind": "e", "maxItems": 8, "body": [{ "op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "e_ovf_sel" },
+    {
+      "op": "loopUntil",
+      "target": "rs_ovf1",
+      "member": "EOF",
+      "maxIterations": 8,
+      "body": [
+        { "op": "invoke", "target": "rs_ovf1", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "flds" },
+        { "op": "forEachItem", "target": "flds", "bind": "f", "maxItems": 4, "body": [{ "op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": [] }] },
+        { "op": "release", "target": "flds" },
+        { "op": "invoke", "target": "rs_ovf1", "member": "MoveNext", "kind": "method", "args": [] }
+      ]
+    },
+    { "op": "invoke", "target": "rs_ovf1", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rs_ovf1" },
+    { "op": "invoke", "target": "d_ovf", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO T VALUES (3, 30)" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e_ovf_ins" },
+    { "op": "forEachItem", "target": "e_ovf_ins", "bind": "e", "maxItems": 8, "body": [{ "op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "e_ovf_ins" },
+    { "op": "invoke", "target": "d_ovf", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "d_ovf" },
+    { "op": "invoke", "target": "eng", "member": "CompactDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "ovf" }, { "type": "outputPath", "fileName": "cmp-ovf.accdb" }] },
+    { "op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e_ovf_cmp" },
+    { "op": "forEachItem", "target": "e_ovf_cmp", "bind": "e", "maxItems": 8, "body": [{ "op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "e_ovf_cmp" },
+
+    { "op": "release", "target": "eng" },
+    { "op": "observeModules", "label": "after-close" },
+    { "op": "observeFiles", "label": "after-close", "keep": false }
+  ]
+}

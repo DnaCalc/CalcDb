@@ -1203,6 +1203,125 @@
     "length": 327680,
     "provenance": "r-fmt-2b.create-w-mdb.46514a4f89.a1 qk1-46514a4f89e75ccc67311b1ec8dbc0dc915047efedccd2eb45a5805c56b034b2 output:r-fmt-2b-w-mdb.mdb"
   },
+  "r-large-1-base-ace2007": {
+    "role": "main",
+    "fileName": "r-large-1-base-ace2007.accdb",
+    "sha256": "0861773f36a1a9462b7ffa8e9f87a94ec10d0ab87ff09b53b3c4b8f9e7838a02",
+    "length": 192512,
+    "provenance": "r-large-1.create-base-fixtures.92eaba9618.a1 qk1-92eaba9618431dadb3fc0b1d5420de5e372d503d9b7482fde82334e38c0982e1 output:r-large-1-base-ace2007.accdb"
+  },
+  "r-large-1-base-ace2010-enc": {
+    "role": "main",
+    "fileName": "r-large-1-base-ace2010-enc.accdb",
+    "sha256": "f5c1dce0e4aca46489e2bb058ea81a71745c967f815cac5120f5febda21b9d55",
+    "length": 188416,
+    "provenance": "r-large-1.create-base-fixtures.92eaba9618.a1 qk1-92eaba9618431dadb3fc0b1d5420de5e372d503d9b7482fde82334e38c0982e1 output:r-large-1-base-ace2010-enc.accdb"
+  },
+  "r-large-1-base-ace2010-plain": {
+    "role": "main",
+    "fileName": "r-large-1-base-ace2010-plain.accdb",
+    "sha256": "f11b73922b898fc8bc134bf2cb7976c14bd7724a2d07f8f03ba8683343956a37",
+    "length": 188416,
+    "provenance": "r-large-1.create-base-fixtures.92eaba9618.a1 qk1-92eaba9618431dadb3fc0b1d5420de5e372d503d9b7482fde82334e38c0982e1 output:r-large-1-base-ace2010-plain.accdb"
+  },
+  "r-large-1-base-ace2016": {
+    "role": "main",
+    "fileName": "r-large-1-base-ace2016.accdb",
+    "sha256": "89ab86067f44cb0639a2f10c2d216fc352e2e491ecf02245045c5b76b58f4a93",
+    "length": 192512,
+    "provenance": "r-large-1.create-base-fixtures.92eaba9618.a1 qk1-92eaba9618431dadb3fc0b1d5420de5e372d503d9b7482fde82334e38c0982e1 output:r-large-1-base-ace2016.accdb"
+  },
+  "r-large-1-base-ace2019": {
+    "role": "main",
+    "fileName": "r-large-1-base-ace2019.accdb",
+    "sha256": "30893172e8e6b78d8e8bcebb930c22e27f446d9d88791b9d4935f89a67f26d60",
+    "length": 192512,
+    "provenance": "r-large-1.create-base-fixtures.92eaba9618.a1 qk1-92eaba9618431dadb3fc0b1d5420de5e372d503d9b7482fde82334e38c0982e1 output:r-large-1-base-ace2019.accdb"
+  },
+  "r-large-1-base-counter": {
+    "role": "main",
+    "fileName": "r-large-1-base-counter.accdb",
+    "sha256": "51905c6acd12a717001a2563181ba4683251b38393f7e432c58fbd2410848032",
+    "length": 184320,
+    "provenance": "r-large-1.create-base-fixtures.92eaba9618.a1 qk1-92eaba9618431dadb3fc0b1d5420de5e372d503d9b7482fde82334e38c0982e1 output:r-large-1-base-counter.accdb"
+  },
+  "r-large-1-be-sealed-82": {
+    "role": "main",
+    "fileName": "r-large-1-be-sealed-82.accdb",
+    "sha256": "14814b958ef1c609512905c0d5697184614e702568ff542805e2dfc89c68c7ab",
+    "length": 188416,
+    "provenance": "synthetic patch of r-large-1-be-unsealed.accdb (3b5ed7b7f22bd820073d5ece82028d1fe65821677aba2ad0de384cb2288b56a0): page0[20]=0x02 -\u003E 0x82"
+  },
+  "r-large-1-be-unsealed": {
+    "role": "main",
+    "fileName": "r-large-1-be-unsealed.accdb",
+    "sha256": "3b5ed7b7f22bd820073d5ece82028d1fe65821677aba2ad0de384cb2288b56a0",
+    "length": 188416,
+    "provenance": "r-large-1.create-base-fixtures.92eaba9618.a1 qk1-92eaba9618431dadb3fc0b1d5420de5e372d503d9b7482fde82334e38c0982e1 output:r-large-1-be-unsealed.accdb"
+  },
+  "r-large-1-counter-fffe": {
+    "role": "main",
+    "fileName": "r-large-1-counter-fffe.accdb",
+    "sha256": "ac104fc05fb3c5487cd19fe804827c200b3630145be096698faf73fdb327c2eb",
+    "length": 184320,
+    "provenance": "synthetic patch of r-large-1-base-counter (51905c6acd12a717001a2563181ba4683251b38393f7e432c58fbd2410848032): page0[0x0E00..0x0E05]=FE FF FE FF FE FF (0xFFFE)"
+  },
+  "r-large-1-map-18ptrs": {
+    "role": "main",
+    "fileName": "r-large-1-map-18ptrs.accdb",
+    "sha256": "7f21c5b0d31ed4a12d24e10542dce637b9a88c8c6e065bc46a38128746dafe30",
+    "length": 196608,
+    "provenance": "synthetic patch of r-large-1-base-ace2007 (0861773f36a1a9462b7ffa8e9f87a94ec10d0ab87ff09b53b3c4b8f9e7838a02): promoted T.OwnedMap (page 43 slot 0) to 73-byte Type 0x01 with 18 pointers (ptr[0]=page 47 0x05 bitmap, ptr[1..17]=0)"
+  },
+  "r-large-1-map-overflow": {
+    "role": "main",
+    "fileName": "r-large-1-map-overflow.accdb",
+    "sha256": "75b11f02235f6f390503fa5206d618f3e07b9e603c7762a3b773788940329a2f",
+    "length": 196608,
+    "provenance": "synthetic patch of r-large-1-base-ace2007 (0861773f36a1a9462b7ffa8e9f87a94ec10d0ab87ff09b53b3c4b8f9e7838a02): replaced T.OwnedMap (page 43 slot 0) with 0x4000 overflow root pointing to page 47 slot 0 (0x8000 target holding 69-byte inline map)"
+  },
+  "r-large-1-map-relocated": {
+    "role": "main",
+    "fileName": "r-large-1-map-relocated.accdb",
+    "sha256": "574c02ac1bb454f1d5f36feca5f2cb1458bca213306ba093c537645ff8a8f232",
+    "length": 196608,
+    "provenance": "synthetic patch of r-large-1-base-ace2007 (0861773f36a1a9462b7ffa8e9f87a94ec10d0ab87ff09b53b3c4b8f9e7838a02): relocated T.FreeMap to fresh data page 47 slot 0 (owner=0), deleted page 43 slot 1, patched TableDef[59..62]=(0,47)"
+  },
+  "r-large-1-seal-82": {
+    "role": "main",
+    "fileName": "r-large-1-seal-82.accdb",
+    "sha256": "c8e82de8a53ca98e65b953063ea328b300983a946a36bc6f3215d71cb6092267",
+    "length": 192512,
+    "provenance": "synthetic patch of r-large-1-base-ace2007.accdb (0861773f36a1a9462b7ffa8e9f87a94ec10d0ab87ff09b53b3c4b8f9e7838a02): page0[20]=0x02 -\u003E 0x82"
+  },
+  "r-large-1-seal-83-enc": {
+    "role": "main",
+    "fileName": "r-large-1-seal-83-enc.accdb",
+    "sha256": "20ee33e660b98adc7c0549fb08b06bd79cf9272d03783db4a2c27e45a795da41",
+    "length": 188416,
+    "provenance": "synthetic patch of r-large-1-base-ace2010-enc.accdb (f5c1dce0e4aca46489e2bb058ea81a71745c967f815cac5120f5febda21b9d55): page0[20]=0x03 -\u003E 0x83"
+  },
+  "r-large-1-seal-83-plain": {
+    "role": "main",
+    "fileName": "r-large-1-seal-83-plain.accdb",
+    "sha256": "8ff033ab4ba991dab12c04e9dae194daf51913c5296175fbac1375e020de9691",
+    "length": 188416,
+    "provenance": "synthetic patch of r-large-1-base-ace2010-plain.accdb (f11b73922b898fc8bc134bf2cb7976c14bd7724a2d07f8f03ba8683343956a37): page0[20]=0x03 -\u003E 0x83"
+  },
+  "r-large-1-seal-85": {
+    "role": "main",
+    "fileName": "r-large-1-seal-85.accdb",
+    "sha256": "5c67487b761f9321c8c3c9702164f810a6b52c48653659626fa9bab338d8da04",
+    "length": 192512,
+    "provenance": "synthetic patch of r-large-1-base-ace2016.accdb (89ab86067f44cb0639a2f10c2d216fc352e2e491ecf02245045c5b76b58f4a93): page0[20]=0x05 -\u003E 0x85"
+  },
+  "r-large-1-seal-86": {
+    "role": "main",
+    "fileName": "r-large-1-seal-86.accdb",
+    "sha256": "c4a7efff983e597a761049179f764858d1e23205c40f2525e77fd7dde9c97660",
+    "length": 192512,
+    "provenance": "synthetic patch of r-large-1-base-ace2019.accdb (30893172e8e6b78d8e8bcebb930c22e27f446d9d88791b9d4935f89a67f26d60): page0[20]=0x06 -\u003E 0x86"
+  },
   "r-lock-1-2-accdb": {
     "role": "main",
     "fileName": "r-lock-1-2-accdb.accdb",

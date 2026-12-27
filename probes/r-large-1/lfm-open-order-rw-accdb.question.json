@@ -1,0 +1,71 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-large-1/lfm-open-order-rw-accdb",
+  "bookRefs": [
+    "W-13",
+    "RQ-LARGE-03",
+    "RQ-LARGE-05",
+    "R-LARGE-1",
+    "LFM-OPEN-ORDER"
+  ],
+  "description": "R-LARGE-1 LFM-OPEN-ORDER (RW): Records ETW kernel file-I/O trace of ACE 16 shared DAO.OpenDatabase(f, False, False) + Close and ADODB.Connection.Open + Close on a normal writable directory to establish the exact chronological order of Create, Read (Page 0), Write, Flush, and Cleanup events on .accdb vs .laccdb.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo",
+    "etwFileIo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "dao_db",
+      "fileName": "dao-rw.accdb",
+      "sha256": "0861773f36a1a9462b7ffa8e9f87a94ec10d0ab87ff09b53b3c4b8f9e7838a02",
+      "length": 192512,
+      "provenance": "r-large-1.create-base-fixtures.92eaba9618.a1 qk1-92eaba9618431dadb3fc0b1d5420de5e372d503d9b7482fde82334e38c0982e1 output:r-large-1-base-ace2007.accdb"
+    },
+    {
+      "role": "ado_db",
+      "fileName": "ado-rw.accdb",
+      "sha256": "0861773f36a1a9462b7ffa8e9f87a94ec10d0ab87ff09b53b3c4b8f9e7838a02",
+      "length": 192512,
+      "provenance": "r-large-1.create-base-fixtures.92eaba9618.a1 qk1-92eaba9618431dadb3fc0b1d5420de5e372d503d9b7482fde82334e38c0982e1 output:r-large-1-base-ace2007.accdb"
+    }
+  ],
+  "program": [
+    { "op": "observeFiles", "label": "before", "keep": false },
+    { "op": "observeModules", "label": "before-create" },
+    { "op": "create", "progId": "DAO.DBEngine.120", "bind": "eng" },
+    { "op": "observeModules", "label": "after-create" },
+
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "dao_db" }, { "type": "bool", "value": false }, { "type": "bool", "value": false }], "bind": "db" },
+    { "op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT COUNT(*) FROM T" }, { "type": "i4", "value": 4 }], "bind": "rs" },
+    { "op": "invoke", "target": "rs", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "flds" },
+    { "op": "forEachItem", "target": "flds", "bind": "f", "maxItems": 4, "body": [{ "op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "flds" },
+    { "op": "invoke", "target": "rs", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rs" },
+    { "op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "db" },
+
+    { "op": "pause", "ms": 250 },
+
+    { "op": "create", "progId": "ADODB.Connection", "bind": "cn" },
+    { "op": "invoke", "target": "cn", "member": "Provider", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "Microsoft.ACE.OLEDB.12.0" }] },
+    { "op": "invoke", "target": "cn", "member": "Properties", "kind": "propertyGet", "args": [], "bind": "pr" },
+    { "op": "invoke", "target": "pr", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "bstr", "text": "Data Source" }], "bind": "pd" },
+    { "op": "invoke", "target": "pd", "member": "Value", "kind": "propertyPut", "args": [{ "type": "inputPath", "role": "ado_db" }] },
+    { "op": "release", "target": "pd" },
+    { "op": "release", "target": "pr" },
+    { "op": "invoke", "target": "cn", "member": "Open", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "cn", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "cn" },
+
+    { "op": "release", "target": "eng" },
+    { "op": "observeModules", "label": "after-close" },
+    { "op": "observeFiles", "label": "after-close", "keep": false }
+  ]
+}

@@ -1,0 +1,125 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-large-1/lfm-linked-seal-accdb",
+  "bookRefs": [
+    "W-13",
+    "RQ-LARGE-03",
+    "D-LARGE-3",
+    "R-LARGE-1",
+    "LFM-LINKED-SEAL"
+  ],
+  "description": "R-LARGE-1 LFM-LINKED-SEAL: Tests ACE 16 front-end linked-table (TableDefs.Append, TableDef.RefreshLink) and direct external SQL (SELECT ... IN / [;DATABASE=...].T) behavior against Page-0-sealed back-ends: 0x82 (Ace2007), 0x83 (Ace2010 plaintext), and 0x83 (Ace2010 Agile-encrypted ;PWD=secret), alongside an unsealed Ace2007 control that succeeds. Verifies exact DAO error numbers/messages and zero bytes written to every sealed back-end via before/after SHA-256.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "be_ok",
+      "fileName": "r-large-1-be-unsealed.accdb",
+      "sha256": "3b5ed7b7f22bd820073d5ece82028d1fe65821677aba2ad0de384cb2288b56a0",
+      "length": 188416,
+      "provenance": "r-large-1.create-base-fixtures.92eaba9618.a1 qk1-92eaba9618431dadb3fc0b1d5420de5e372d503d9b7482fde82334e38c0982e1 output:r-large-1-be-unsealed.accdb"
+    },
+    {
+      "role": "be_82",
+      "fileName": "r-large-1-be-sealed-82.accdb",
+      "sha256": "14814b958ef1c609512905c0d5697184614e702568ff542805e2dfc89c68c7ab",
+      "length": 188416,
+      "provenance": "synthetic patch of r-large-1-be-unsealed.accdb (3b5ed7b7f22bd820073d5ece82028d1fe65821677aba2ad0de384cb2288b56a0): page0[20]=0x02 -> 0x82"
+    },
+    {
+      "role": "be_83p",
+      "fileName": "r-large-1-seal-83-plain.accdb",
+      "sha256": "8ff033ab4ba991dab12c04e9dae194daf51913c5296175fbac1375e020de9691",
+      "length": 188416,
+      "provenance": "synthetic patch of r-large-1-base-ace2010-plain.accdb (f11b73922b898fc8bc134bf2cb7976c14bd7724a2d07f8f03ba8683343956a37): page0[20]=0x03 -> 0x83"
+    },
+    {
+      "role": "be_83e",
+      "fileName": "r-large-1-seal-83-enc.accdb",
+      "sha256": "20ee33e660b98adc7c0549fb08b06bd79cf9272d03783db4a2c27e45a795da41",
+      "length": 188416,
+      "provenance": "synthetic patch of r-large-1-base-ace2010-enc.accdb (f5c1dce0e4aca46489e2bb058ea81a71745c967f815cac5120f5febda21b9d55): page0[20]=0x03 -> 0x83"
+    }
+  ],
+  "program": [
+    { "op": "observeFiles", "label": "before", "keep": false },
+    { "op": "observeModules", "label": "before-create" },
+    { "op": "create", "progId": "DAO.DBEngine.120", "bind": "eng" },
+    { "op": "observeModules", "label": "after-create" },
+
+    { "op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{ "type": "outputPath", "fileName": "fe-fresh.accdb" }, { "type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0" }, { "type": "i4", "value": 128 }], "bind": "df" },
+    { "op": "invoke", "target": "df", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "tds" },
+
+    { "op": "invoke", "target": "df", "member": "CreateTableDef", "kind": "method", "args": [{ "type": "bstr", "text": "LinkedOk" }, { "type": "i4", "value": 0 }, { "type": "bstr", "text": "T" }, { "type": "bstr", "text": ";DATABASE=inputs\\r-large-1-be-unsealed.accdb" }], "bind": "td_ok" },
+    { "op": "invoke", "target": "tds", "member": "Append", "kind": "method", "args": [{ "type": "object", "name": "td_ok" }] },
+    { "op": "invoke", "target": "df", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT ID, V FROM LinkedOk" }, { "type": "i4", "value": 4 }], "bind": "rs_ok" },
+    { "op": "invoke", "target": "rs_ok", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "flds_ok" },
+    { "op": "forEachItem", "target": "flds_ok", "bind": "f", "maxItems": 4, "body": [{ "op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "flds_ok" },
+    { "op": "invoke", "target": "rs_ok", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rs_ok" },
+
+    { "op": "invoke", "target": "td_ok", "member": "Connect", "kind": "propertyPut", "args": [{ "type": "bstr", "text": ";DATABASE=inputs\\r-large-1-be-sealed-82.accdb" }] },
+    { "op": "invoke", "target": "td_ok", "member": "RefreshLink", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e_ref82" },
+    { "op": "forEachItem", "target": "e_ref82", "bind": "e", "maxItems": 8, "body": [{ "op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "e_ref82" },
+
+    { "op": "invoke", "target": "td_ok", "member": "Connect", "kind": "propertyPut", "args": [{ "type": "bstr", "text": ";DATABASE=inputs\\r-large-1-seal-83-enc.accdb;PWD=secret" }] },
+    { "op": "invoke", "target": "td_ok", "member": "RefreshLink", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e_ref83e" },
+    { "op": "forEachItem", "target": "e_ref83e", "bind": "e", "maxItems": 8, "body": [{ "op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "e_ref83e" },
+    { "op": "release", "target": "td_ok" },
+
+    { "op": "invoke", "target": "df", "member": "CreateTableDef", "kind": "method", "args": [{ "type": "bstr", "text": "Linked82" }, { "type": "i4", "value": 0 }, { "type": "bstr", "text": "T" }, { "type": "bstr", "text": ";DATABASE=inputs\\r-large-1-be-sealed-82.accdb" }], "bind": "td_82" },
+    { "op": "invoke", "target": "tds", "member": "Append", "kind": "method", "args": [{ "type": "object", "name": "td_82" }] },
+    { "op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e_app82" },
+    { "op": "forEachItem", "target": "e_app82", "bind": "e", "maxItems": 8, "body": [{ "op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "e_app82" },
+    { "op": "release", "target": "td_82" },
+
+    { "op": "invoke", "target": "df", "member": "CreateTableDef", "kind": "method", "args": [{ "type": "bstr", "text": "Linked83" }, { "type": "i4", "value": 0 }, { "type": "bstr", "text": "T" }, { "type": "bstr", "text": ";DATABASE=inputs\\r-large-1-seal-83-plain.accdb" }], "bind": "td_83" },
+    { "op": "invoke", "target": "tds", "member": "Append", "kind": "method", "args": [{ "type": "object", "name": "td_83" }] },
+    { "op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e_app83" },
+    { "op": "forEachItem", "target": "e_app83", "bind": "e", "maxItems": 8, "body": [{ "op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "e_app83" },
+    { "op": "release", "target": "td_83" },
+
+    { "op": "invoke", "target": "df", "member": "CreateTableDef", "kind": "method", "args": [{ "type": "bstr", "text": "Linked83Enc" }, { "type": "i4", "value": 131072 }, { "type": "bstr", "text": "T" }, { "type": "bstr", "text": ";DATABASE=inputs\\r-large-1-seal-83-enc.accdb;PWD=secret" }], "bind": "td_83e" },
+    { "op": "invoke", "target": "tds", "member": "Append", "kind": "method", "args": [{ "type": "object", "name": "td_83e" }] },
+    { "op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e_app83e" },
+    { "op": "forEachItem", "target": "e_app83e", "bind": "e", "maxItems": 8, "body": [{ "op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "e_app83e" },
+    { "op": "release", "target": "td_83e" },
+    { "op": "release", "target": "tds" },
+
+    { "op": "invoke", "target": "df", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT * FROM T IN 'inputs\\r-large-1-be-sealed-82.accdb'" }, { "type": "i4", "value": 4 }], "bind": "rs_in82" },
+    { "op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e_in82" },
+    { "op": "forEachItem", "target": "e_in82", "bind": "e", "maxItems": 8, "body": [{ "op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "e_in82" },
+
+    { "op": "invoke", "target": "df", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT * FROM [;DATABASE=inputs\\r-large-1-seal-83-plain.accdb].T" }, { "type": "i4", "value": 4 }], "bind": "rs_in83" },
+    { "op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e_in83" },
+    { "op": "forEachItem", "target": "e_in83", "bind": "e", "maxItems": 8, "body": [{ "op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "e_in83" },
+
+    { "op": "invoke", "target": "df", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT * FROM [;DATABASE=inputs\\r-large-1-seal-83-enc.accdb;PWD=secret].T" }, { "type": "i4", "value": 4 }], "bind": "rs_in83e" },
+    { "op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e_in83e" },
+    { "op": "forEachItem", "target": "e_in83e", "bind": "e", "maxItems": 8, "body": [{ "op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": [] }, { "op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "e_in83e" },
+
+    { "op": "invoke", "target": "df", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "df" },
+    { "op": "release", "target": "eng" },
+    { "op": "observeModules", "label": "after-close" },
+    { "op": "observeFiles", "label": "after", "keep": false }
+  ]
+}

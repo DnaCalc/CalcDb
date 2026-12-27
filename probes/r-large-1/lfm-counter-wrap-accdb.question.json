@@ -1,0 +1,166 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-large-1/lfm-counter-wrap-accdb",
+  "bookRefs": [
+    "W-13",
+    "RQ-LARGE-06",
+    "R-LARGE-1",
+    "LFM-COUNTER-WRAP"
+  ],
+  "description": "R-LARGE-1 LFM-COUNTER-WRAP: Starts from ACE-created r-large-1-counter-fffe.accdb with Page 0 u16LE commit counters at 0x0E00, 0x0E02, and 0x0E04 patched to 0xFFFE (leaving 0x0E06..0x0FFF untouched at ACE default 00 01). Runs (a) Exclusive (3 separate open/insert/close cycles AND 1 exclusive session with 3 inserts separated by 1100ms), (b) Shared RW (3 inserts separated by 1100ms), and (c) Shared RO-first then RW (3 inserts separated by 1100ms), keeping Page 0 (0..4096) after every commit and after Close.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "excl",
+      "fileName": "counter-excl.accdb",
+      "sha256": "ac104fc05fb3c5487cd19fe804827c200b3630145be096698faf73fdb327c2eb",
+      "length": 184320,
+      "provenance": "synthetic patch of r-large-1-base-counter (51905c6acd12a717001a2563181ba4683251b38393f7e432c58fbd2410848032): page0[0x0E00..0x0E05]=FE FF FE FF FE FF (0xFFFE)"
+    },
+    {
+      "role": "excl_single",
+      "fileName": "counter-excl-single.accdb",
+      "sha256": "ac104fc05fb3c5487cd19fe804827c200b3630145be096698faf73fdb327c2eb",
+      "length": 184320,
+      "provenance": "synthetic patch of r-large-1-base-counter (51905c6acd12a717001a2563181ba4683251b38393f7e432c58fbd2410848032): page0[0x0E00..0x0E05]=FE FF FE FF FE FF (0xFFFE)"
+    },
+    {
+      "role": "shared",
+      "fileName": "counter-shared.accdb",
+      "sha256": "ac104fc05fb3c5487cd19fe804827c200b3630145be096698faf73fdb327c2eb",
+      "length": 184320,
+      "provenance": "synthetic patch of r-large-1-base-counter (51905c6acd12a717001a2563181ba4683251b38393f7e432c58fbd2410848032): page0[0x0E00..0x0E05]=FE FF FE FF FE FF (0xFFFE)"
+    },
+    {
+      "role": "rofirst",
+      "fileName": "counter-rofirst.accdb",
+      "sha256": "ac104fc05fb3c5487cd19fe804827c200b3630145be096698faf73fdb327c2eb",
+      "length": 184320,
+      "provenance": "synthetic patch of r-large-1-base-counter (51905c6acd12a717001a2563181ba4683251b38393f7e432c58fbd2410848032): page0[0x0E00..0x0E05]=FE FF FE FF FE FF (0xFFFE)"
+    }
+  ],
+  "program": [
+    { "op": "observeFiles", "label": "before", "keep": false, "pageSize": 4096 },
+    { "op": "nativeOpen", "bind": "h0", "file": "input:excl", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "h0", "offset": 0, "count": 4096, "keep": true },
+    { "op": "nativeClose", "handle": "h0" },
+
+    { "op": "observeModules", "label": "before-create" },
+    { "op": "create", "progId": "DAO.DBEngine.120", "bind": "eng" },
+    { "op": "observeModules", "label": "after-create" },
+
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "excl" }, { "type": "bool", "value": true }, { "type": "bool", "value": false }], "bind": "de1" },
+    { "op": "invoke", "target": "de1", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO T VALUES (1, 10)" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "de1", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "de1" },
+    { "op": "observeFiles", "label": "excl-after-1", "keep": false, "pageSize": 4096 },
+    { "op": "nativeOpen", "bind": "he1", "file": "input:excl", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "he1", "offset": 0, "count": 4096, "keep": true },
+    { "op": "nativeClose", "handle": "he1" },
+
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "excl" }, { "type": "bool", "value": true }, { "type": "bool", "value": false }], "bind": "de2" },
+    { "op": "invoke", "target": "de2", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO T VALUES (2, 20)" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "de2", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "de2" },
+    { "op": "observeFiles", "label": "excl-after-2", "keep": false, "pageSize": 4096 },
+    { "op": "nativeOpen", "bind": "he2", "file": "input:excl", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "he2", "offset": 0, "count": 4096, "keep": true },
+    { "op": "nativeClose", "handle": "he2" },
+
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "excl" }, { "type": "bool", "value": true }, { "type": "bool", "value": false }], "bind": "de3" },
+    { "op": "invoke", "target": "de3", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO T VALUES (3, 30)" }, { "type": "i4", "value": 128 }] },
+    { "op": "invoke", "target": "de3", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "de3" },
+    { "op": "observeFiles", "label": "excl-after-3", "keep": false, "pageSize": 4096 },
+    { "op": "nativeOpen", "bind": "he3", "file": "input:excl", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "he3", "offset": 0, "count": 4096, "keep": true },
+    { "op": "nativeClose", "handle": "he3" },
+
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "excl_single" }, { "type": "bool", "value": true }, { "type": "bool", "value": false }], "bind": "des" },
+    { "op": "invoke", "target": "des", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO T VALUES (1, 10)" }, { "type": "i4", "value": 128 }] },
+    { "op": "pause", "ms": 1100 },
+    { "op": "invoke", "target": "des", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO T VALUES (2, 20)" }, { "type": "i4", "value": 128 }] },
+    { "op": "pause", "ms": 1100 },
+    { "op": "invoke", "target": "des", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO T VALUES (3, 30)" }, { "type": "i4", "value": 128 }] },
+    { "op": "pause", "ms": 1100 },
+    { "op": "invoke", "target": "des", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "des" },
+    { "op": "observeFiles", "label": "excl-single-after-close", "keep": false, "pageSize": 4096 },
+    { "op": "nativeOpen", "bind": "hes", "file": "input:excl_single", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "hes", "offset": 0, "count": 4096, "keep": true },
+    { "op": "nativeClose", "handle": "hes" },
+
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "shared" }, { "type": "bool", "value": false }, { "type": "bool", "value": false }], "bind": "ds" },
+    { "op": "invoke", "target": "ds", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO T VALUES (1, 10)" }, { "type": "i4", "value": 128 }] },
+    { "op": "pause", "ms": 1100 },
+    { "op": "observeFiles", "label": "shared-after-1", "keep": false, "pageSize": 4096 },
+    { "op": "nativeOpen", "bind": "hs1", "file": "input:shared", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "hs1", "offset": 0, "count": 4096, "keep": true },
+    { "op": "nativeClose", "handle": "hs1" },
+
+    { "op": "invoke", "target": "ds", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO T VALUES (2, 20)" }, { "type": "i4", "value": 128 }] },
+    { "op": "pause", "ms": 1100 },
+    { "op": "observeFiles", "label": "shared-after-2", "keep": false, "pageSize": 4096 },
+    { "op": "nativeOpen", "bind": "hs2", "file": "input:shared", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "hs2", "offset": 0, "count": 4096, "keep": true },
+    { "op": "nativeClose", "handle": "hs2" },
+
+    { "op": "invoke", "target": "ds", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO T VALUES (3, 30)" }, { "type": "i4", "value": 128 }] },
+    { "op": "pause", "ms": 1100 },
+    { "op": "observeFiles", "label": "shared-after-3", "keep": false, "pageSize": 4096 },
+    { "op": "nativeOpen", "bind": "hs3", "file": "input:shared", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "hs3", "offset": 0, "count": 4096, "keep": true },
+    { "op": "nativeClose", "handle": "hs3" },
+
+    { "op": "invoke", "target": "ds", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "ds" },
+    { "op": "observeFiles", "label": "shared-after-close", "keep": false, "pageSize": 4096 },
+    { "op": "nativeOpen", "bind": "hsc", "file": "input:shared", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "hsc", "offset": 0, "count": 4096, "keep": true },
+    { "op": "nativeClose", "handle": "hsc" },
+
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "rofirst" }, { "type": "bool", "value": false }, { "type": "bool", "value": true }], "bind": "dro" },
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "rofirst" }, { "type": "bool", "value": false }, { "type": "bool", "value": false }], "bind": "drw" },
+    { "op": "invoke", "target": "drw", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO T VALUES (1, 10)" }, { "type": "i4", "value": 128 }] },
+    { "op": "pause", "ms": 1100 },
+    { "op": "observeFiles", "label": "rofirst-after-1", "keep": false, "pageSize": 4096 },
+    { "op": "nativeOpen", "bind": "hr1", "file": "input:rofirst", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "hr1", "offset": 0, "count": 4096, "keep": true },
+    { "op": "nativeClose", "handle": "hr1" },
+
+    { "op": "invoke", "target": "drw", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO T VALUES (2, 20)" }, { "type": "i4", "value": 128 }] },
+    { "op": "pause", "ms": 1100 },
+    { "op": "observeFiles", "label": "rofirst-after-2", "keep": false, "pageSize": 4096 },
+    { "op": "nativeOpen", "bind": "hr2", "file": "input:rofirst", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "hr2", "offset": 0, "count": 4096, "keep": true },
+    { "op": "nativeClose", "handle": "hr2" },
+
+    { "op": "invoke", "target": "drw", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO T VALUES (3, 30)" }, { "type": "i4", "value": 128 }] },
+    { "op": "pause", "ms": 1100 },
+    { "op": "observeFiles", "label": "rofirst-after-3", "keep": false, "pageSize": 4096 },
+    { "op": "nativeOpen", "bind": "hr3", "file": "input:rofirst", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "hr3", "offset": 0, "count": 4096, "keep": true },
+    { "op": "nativeClose", "handle": "hr3" },
+
+    { "op": "invoke", "target": "drw", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "drw" },
+    { "op": "invoke", "target": "dro", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "dro" },
+    { "op": "observeFiles", "label": "rofirst-after-close", "keep": false, "pageSize": 4096 },
+    { "op": "nativeOpen", "bind": "hrc", "file": "input:rofirst", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "hrc", "offset": 0, "count": 4096, "keep": true },
+    { "op": "nativeClose", "handle": "hrc" },
+
+    { "op": "release", "target": "eng" },
+    { "op": "observeModules", "label": "after-close" },
+    { "op": "observeFiles", "label": "after-close", "keep": false }
+  ]
+}

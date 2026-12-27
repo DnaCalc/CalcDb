@@ -1,0 +1,118 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-large-1/lfm-encrypt-ver-accdb",
+  "bookRefs": [
+    "W-13",
+    "D-LARGE-3",
+    "R-LARGE-1",
+    "LFM-ENCRYPT-VER"
+  ],
+  "description": "R-LARGE-1 LFM-ENCRYPT-VER: Tests what exact Page 0 offset 20 version byte ACE 16 writes when encrypting an Ace2016 (0x05, BIGINT) and Ace2019 (0x06, DATETIME2) .accdb via (a) CompactDatabase with ';LANGID=0x0409;CP=1252;COUNTRY=0;pwd=secret', (b) CompactDatabase with ';pwd=secret' (no LANGID), and (c) exclusive Database.NewPassword('', 'secret'). Keeps Page 0 before and after every operation and reopens each encrypted output with ';pwd=secret' to verify data survival.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "v2016",
+      "fileName": "r-large-1-base-ace2016.accdb",
+      "sha256": "89ab86067f44cb0639a2f10c2d216fc352e2e491ecf02245045c5b76b58f4a93",
+      "length": 192512,
+      "provenance": "r-large-1.create-base-fixtures.92eaba9618.a1 qk1-92eaba9618431dadb3fc0b1d5420de5e372d503d9b7482fde82334e38c0982e1 output:r-large-1-base-ace2016.accdb"
+    },
+    {
+      "role": "v2019",
+      "fileName": "r-large-1-base-ace2019.accdb",
+      "sha256": "30893172e8e6b78d8e8bcebb930c22e27f446d9d88791b9d4935f89a67f26d60",
+      "length": 192512,
+      "provenance": "r-large-1.create-base-fixtures.92eaba9618.a1 qk1-92eaba9618431dadb3fc0b1d5420de5e372d503d9b7482fde82334e38c0982e1 output:r-large-1-base-ace2019.accdb"
+    }
+  ],
+  "program": [
+    { "op": "observeFiles", "label": "before-2016", "keep": false, "pageSize": 4096 },
+    { "op": "nativeOpen", "bind": "hb16", "file": "input:v2016", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "hb16", "offset": 0, "count": 4096, "keep": true },
+    { "op": "nativeClose", "handle": "hb16" },
+    { "op": "observeFiles", "label": "before-2019", "keep": false, "pageSize": 4096 },
+    { "op": "nativeOpen", "bind": "hb19", "file": "input:v2019", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "hb19", "offset": 0, "count": 4096, "keep": true },
+    { "op": "nativeClose", "handle": "hb19" },
+
+    { "op": "observeModules", "label": "before-create" },
+    { "op": "create", "progId": "DAO.DBEngine.120", "bind": "eng" },
+    { "op": "observeModules", "label": "after-create" },
+
+    { "op": "invoke", "target": "eng", "member": "CompactDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "v2016" }, { "type": "outputPath", "fileName": "cmp-2016-lang.accdb" }, { "type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0;pwd=secret" }] },
+    { "op": "observeFiles", "label": "after-cmp-2016-lang", "keep": false, "pageSize": 4096 },
+    { "op": "nativeOpen", "bind": "hc16l", "file": "work:cmp-2016-lang.accdb", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "hc16l", "offset": 0, "count": 4096, "keep": true },
+    { "op": "nativeClose", "handle": "hc16l" },
+
+    { "op": "invoke", "target": "eng", "member": "CompactDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "v2019" }, { "type": "outputPath", "fileName": "cmp-2019-lang.accdb" }, { "type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0;pwd=secret" }] },
+    { "op": "observeFiles", "label": "after-cmp-2019-lang", "keep": false, "pageSize": 4096 },
+    { "op": "nativeOpen", "bind": "hc19l", "file": "work:cmp-2019-lang.accdb", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "hc19l", "offset": 0, "count": 4096, "keep": true },
+    { "op": "nativeClose", "handle": "hc19l" },
+
+    { "op": "invoke", "target": "eng", "member": "CompactDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "v2016" }, { "type": "outputPath", "fileName": "cmp-2016-pwdonly.accdb" }, { "type": "bstr", "text": ";pwd=secret" }] },
+    { "op": "observeFiles", "label": "after-cmp-2016-pwdonly", "keep": false, "pageSize": 4096 },
+    { "op": "nativeOpen", "bind": "hc16p", "file": "work:cmp-2016-pwdonly.accdb", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "hc16p", "offset": 0, "count": 4096, "keep": true },
+    { "op": "nativeClose", "handle": "hc16p" },
+
+    { "op": "invoke", "target": "eng", "member": "CompactDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "v2019" }, { "type": "outputPath", "fileName": "cmp-2019-pwdonly.accdb" }, { "type": "bstr", "text": ";pwd=secret" }] },
+    { "op": "observeFiles", "label": "after-cmp-2019-pwdonly", "keep": false, "pageSize": 4096 },
+    { "op": "nativeOpen", "bind": "hc19p", "file": "work:cmp-2019-pwdonly.accdb", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "hc19p", "offset": 0, "count": 4096, "keep": true },
+    { "op": "nativeClose", "handle": "hc19p" },
+
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "v2016" }, { "type": "bool", "value": true }, { "type": "bool", "value": false }], "bind": "d16" },
+    { "op": "invoke", "target": "d16", "member": "NewPassword", "kind": "method", "args": [{ "type": "bstr", "text": "" }, { "type": "bstr", "text": "secret" }] },
+    { "op": "invoke", "target": "d16", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "d16" },
+    { "op": "observeFiles", "label": "after-newpwd-2016", "keep": false, "pageSize": 4096 },
+    { "op": "nativeOpen", "bind": "hn16", "file": "input:v2016", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "hn16", "offset": 0, "count": 4096, "keep": true },
+    { "op": "nativeClose", "handle": "hn16" },
+
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "v2019" }, { "type": "bool", "value": true }, { "type": "bool", "value": false }], "bind": "d19" },
+    { "op": "invoke", "target": "d19", "member": "NewPassword", "kind": "method", "args": [{ "type": "bstr", "text": "" }, { "type": "bstr", "text": "secret" }] },
+    { "op": "invoke", "target": "d19", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "d19" },
+    { "op": "observeFiles", "label": "after-newpwd-2019", "keep": false, "pageSize": 4096 },
+    { "op": "nativeOpen", "bind": "hn19", "file": "input:v2019", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "hn19", "offset": 0, "count": 4096, "keep": true },
+    { "op": "nativeClose", "handle": "hn19" },
+
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "v2016" }, { "type": "bool", "value": false }, { "type": "bool", "value": true }, { "type": "bstr", "text": ";pwd=secret" }], "bind": "r16" },
+    { "op": "invoke", "target": "r16", "member": "Version", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "r16", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT COUNT(*) FROM T" }, { "type": "i4", "value": 4 }], "bind": "rs16" },
+    { "op": "invoke", "target": "rs16", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "f16" },
+    { "op": "forEachItem", "target": "f16", "bind": "f", "maxItems": 4, "body": [{ "op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "f16" },
+    { "op": "invoke", "target": "rs16", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rs16" },
+    { "op": "invoke", "target": "r16", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "r16" },
+
+    { "op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{ "type": "inputPath", "role": "v2019" }, { "type": "bool", "value": false }, { "type": "bool", "value": true }, { "type": "bstr", "text": ";pwd=secret" }], "bind": "r19" },
+    { "op": "invoke", "target": "r19", "member": "Version", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "r19", "member": "OpenRecordset", "kind": "method", "args": [{ "type": "bstr", "text": "SELECT COUNT(*) FROM T" }, { "type": "i4", "value": 4 }], "bind": "rs19" },
+    { "op": "invoke", "target": "rs19", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "f19" },
+    { "op": "forEachItem", "target": "f19", "bind": "f", "maxItems": 4, "body": [{ "op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": [] }] },
+    { "op": "release", "target": "f19" },
+    { "op": "invoke", "target": "rs19", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rs19" },
+    { "op": "invoke", "target": "r19", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "r19" },
+
+    { "op": "release", "target": "eng" },
+    { "op": "observeModules", "label": "after-close" },
+    { "op": "observeFiles", "label": "after-close", "keep": false }
+  ]
+}

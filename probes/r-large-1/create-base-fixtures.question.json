@@ -1,0 +1,318 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-large-1/create-base-fixtures",
+  "bookRefs": [
+    "W-13",
+    "R-LARGE-1",
+    "LFM-COUNTER-WRAP",
+    "LFM-SEAL",
+    "LFM-LINKED-SEAL",
+    "LFM-ENCRYPT-VER",
+    "LFM-MAP",
+    "LFM-OPEN-ORDER"
+  ],
+  "description": "R-LARGE-1 fixture builder: creates clean ACE 16 base .accdb files across all four ACE formats (Ace2007 0x02, Ace2010 plaintext 0x03 via Option=256, Ace2010 Agile-encrypted 0x03 via ;pwd=secret, Ace2016 0x05 via BIGINT, Ace2019 0x06 via DATETIME2), plus an empty-table counter base and a linked-table back-end base. Keeps Page 0 of each created file to verify version bytes.",
+  "createsFixture": true,
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    { "op": "observeModules", "label": "before-create" },
+    { "op": "create", "progId": "DAO.DBEngine.120", "bind": "eng" },
+    { "op": "observeModules", "label": "after-create" },
+
+    {
+      "op": "invoke",
+      "target": "eng",
+      "member": "CreateDatabase",
+      "kind": "method",
+      "args": [
+        { "type": "outputPath", "fileName": "r-large-1-base-counter.accdb" },
+        { "type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0" },
+        { "type": "i4", "value": 128 }
+      ],
+      "bind": "d_cnt"
+    },
+    {
+      "op": "invoke",
+      "target": "d_cnt",
+      "member": "Execute",
+      "kind": "method",
+      "args": [
+        { "type": "bstr", "text": "CREATE TABLE T (ID LONG CONSTRAINT PK_T PRIMARY KEY, V LONG)" },
+        { "type": "i4", "value": 128 }
+      ]
+    },
+    { "op": "invoke", "target": "d_cnt", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "d_cnt" },
+    { "op": "observeFiles", "label": "after-base-counter", "keep": false, "pageSize": 4096 },
+    { "op": "nativeOpen", "bind": "h_cnt", "file": "work:r-large-1-base-counter.accdb", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "h_cnt", "offset": 0, "count": 4096, "keep": true },
+    { "op": "nativeClose", "handle": "h_cnt" },
+
+    {
+      "op": "invoke",
+      "target": "eng",
+      "member": "CreateDatabase",
+      "kind": "method",
+      "args": [
+        { "type": "outputPath", "fileName": "r-large-1-base-ace2007.accdb" },
+        { "type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0" },
+        { "type": "i4", "value": 128 }
+      ],
+      "bind": "d_2007"
+    },
+    {
+      "op": "invoke",
+      "target": "d_2007",
+      "member": "Execute",
+      "kind": "method",
+      "args": [
+        { "type": "bstr", "text": "CREATE TABLE T (ID LONG CONSTRAINT PK_T PRIMARY KEY, V LONG)" },
+        { "type": "i4", "value": 128 }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "d_2007",
+      "member": "Execute",
+      "kind": "method",
+      "args": [
+        { "type": "bstr", "text": "CREATE INDEX IX_V ON T (V)" },
+        { "type": "i4", "value": 128 }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "d_2007",
+      "member": "Execute",
+      "kind": "method",
+      "args": [
+        { "type": "bstr", "text": "INSERT INTO T VALUES (1, 10)" },
+        { "type": "i4", "value": 128 }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "d_2007",
+      "member": "Execute",
+      "kind": "method",
+      "args": [
+        { "type": "bstr", "text": "INSERT INTO T VALUES (2, 20)" },
+        { "type": "i4", "value": 128 }
+      ]
+    },
+    { "op": "invoke", "target": "d_2007", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "d_2007" },
+    { "op": "observeFiles", "label": "after-base-ace2007", "keep": false, "pageSize": 4096 },
+    { "op": "nativeOpen", "bind": "h_2007", "file": "work:r-large-1-base-ace2007.accdb", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "h_2007", "offset": 0, "count": 4096, "keep": true },
+    { "op": "nativeClose", "handle": "h_2007" },
+
+    {
+      "op": "invoke",
+      "target": "eng",
+      "member": "CreateDatabase",
+      "kind": "method",
+      "args": [
+        { "type": "outputPath", "fileName": "r-large-1-base-ace2010-plain.accdb" },
+        { "type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0" },
+        { "type": "i4", "value": 256 }
+      ],
+      "bind": "d_2010p"
+    },
+    {
+      "op": "invoke",
+      "target": "d_2010p",
+      "member": "Execute",
+      "kind": "method",
+      "args": [
+        { "type": "bstr", "text": "CREATE TABLE T (ID LONG CONSTRAINT PK_T PRIMARY KEY, V TEXT(20))" },
+        { "type": "i4", "value": 128 }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "d_2010p",
+      "member": "Execute",
+      "kind": "method",
+      "args": [
+        { "type": "bstr", "text": "INSERT INTO T VALUES (1, 'hello2010')" },
+        { "type": "i4", "value": 128 }
+      ]
+    },
+    { "op": "invoke", "target": "d_2010p", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "d_2010p" },
+    { "op": "observeFiles", "label": "after-base-ace2010-plain", "keep": false, "pageSize": 4096 },
+    { "op": "nativeOpen", "bind": "h_2010p", "file": "work:r-large-1-base-ace2010-plain.accdb", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "h_2010p", "offset": 0, "count": 4096, "keep": true },
+    { "op": "nativeClose", "handle": "h_2010p" },
+
+    {
+      "op": "invoke",
+      "target": "eng",
+      "member": "CreateDatabase",
+      "kind": "method",
+      "args": [
+        { "type": "outputPath", "fileName": "r-large-1-base-ace2010-enc.accdb" },
+        { "type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0;pwd=secret" },
+        { "type": "i4", "value": 128 }
+      ],
+      "bind": "d_2010e"
+    },
+    {
+      "op": "invoke",
+      "target": "d_2010e",
+      "member": "Execute",
+      "kind": "method",
+      "args": [
+        { "type": "bstr", "text": "CREATE TABLE T (ID LONG CONSTRAINT PK_T PRIMARY KEY, V LONG)" },
+        { "type": "i4", "value": 128 }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "d_2010e",
+      "member": "Execute",
+      "kind": "method",
+      "args": [
+        { "type": "bstr", "text": "INSERT INTO T VALUES (1, 10)" },
+        { "type": "i4", "value": 128 }
+      ]
+    },
+    { "op": "invoke", "target": "d_2010e", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "d_2010e" },
+    { "op": "observeFiles", "label": "after-base-ace2010-enc", "keep": false, "pageSize": 4096 },
+    { "op": "nativeOpen", "bind": "h_2010e", "file": "work:r-large-1-base-ace2010-enc.accdb", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "h_2010e", "offset": 0, "count": 4096, "keep": true },
+    { "op": "nativeClose", "handle": "h_2010e" },
+
+    {
+      "op": "invoke",
+      "target": "eng",
+      "member": "CreateDatabase",
+      "kind": "method",
+      "args": [
+        { "type": "outputPath", "fileName": "r-large-1-base-ace2016.accdb" },
+        { "type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0" },
+        { "type": "i4", "value": 128 }
+      ],
+      "bind": "d_2016"
+    },
+    {
+      "op": "invoke",
+      "target": "d_2016",
+      "member": "Execute",
+      "kind": "method",
+      "args": [
+        { "type": "bstr", "text": "CREATE TABLE T (ID LONG CONSTRAINT PK_T PRIMARY KEY, B BIGINT)" },
+        { "type": "i4", "value": 128 }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "d_2016",
+      "member": "Execute",
+      "kind": "method",
+      "args": [
+        { "type": "bstr", "text": "INSERT INTO T VALUES (1, 5000000000)" },
+        { "type": "i4", "value": 128 }
+      ]
+    },
+    { "op": "invoke", "target": "d_2016", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "d_2016" },
+    { "op": "observeFiles", "label": "after-base-ace2016", "keep": false, "pageSize": 4096 },
+    { "op": "nativeOpen", "bind": "h_2016", "file": "work:r-large-1-base-ace2016.accdb", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "h_2016", "offset": 0, "count": 4096, "keep": true },
+    { "op": "nativeClose", "handle": "h_2016" },
+
+    {
+      "op": "invoke",
+      "target": "eng",
+      "member": "CreateDatabase",
+      "kind": "method",
+      "args": [
+        { "type": "outputPath", "fileName": "r-large-1-base-ace2019.accdb" },
+        { "type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0" },
+        { "type": "i4", "value": 128 }
+      ],
+      "bind": "d_2019"
+    },
+    {
+      "op": "invoke",
+      "target": "d_2019",
+      "member": "Execute",
+      "kind": "method",
+      "args": [
+        { "type": "bstr", "text": "CREATE TABLE T (ID LONG CONSTRAINT PK_T PRIMARY KEY, D DATETIME2)" },
+        { "type": "i4", "value": 128 }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "d_2019",
+      "member": "Execute",
+      "kind": "method",
+      "args": [
+        { "type": "bstr", "text": "INSERT INTO T VALUES (1, '2026-03-05 13:45:01.1234567')" },
+        { "type": "i4", "value": 128 }
+      ]
+    },
+    { "op": "invoke", "target": "d_2019", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "d_2019" },
+    { "op": "observeFiles", "label": "after-base-ace2019", "keep": false, "pageSize": 4096 },
+    { "op": "nativeOpen", "bind": "h_2019", "file": "work:r-large-1-base-ace2019.accdb", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "h_2019", "offset": 0, "count": 4096, "keep": true },
+    { "op": "nativeClose", "handle": "h_2019" },
+
+    {
+      "op": "invoke",
+      "target": "eng",
+      "member": "CreateDatabase",
+      "kind": "method",
+      "args": [
+        { "type": "outputPath", "fileName": "r-large-1-be-unsealed.accdb" },
+        { "type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0" },
+        { "type": "i4", "value": 128 }
+      ],
+      "bind": "d_be"
+    },
+    {
+      "op": "invoke",
+      "target": "d_be",
+      "member": "Execute",
+      "kind": "method",
+      "args": [
+        { "type": "bstr", "text": "CREATE TABLE T (ID LONG CONSTRAINT PK_T PRIMARY KEY, V TEXT(20))" },
+        { "type": "i4", "value": 128 }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "d_be",
+      "member": "Execute",
+      "kind": "method",
+      "args": [
+        { "type": "bstr", "text": "INSERT INTO T VALUES (1, 'hello-be')" },
+        { "type": "i4", "value": 128 }
+      ]
+    },
+    { "op": "invoke", "target": "d_be", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "d_be" },
+    { "op": "observeFiles", "label": "after-be-unsealed", "keep": false, "pageSize": 4096 },
+    { "op": "nativeOpen", "bind": "h_be", "file": "work:r-large-1-be-unsealed.accdb", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "h_be", "offset": 0, "count": 4096, "keep": true },
+    { "op": "nativeClose", "handle": "h_be" },
+
+    { "op": "release", "target": "eng" },
+    { "op": "observeModules", "label": "after-close" },
+    { "op": "observeFiles", "label": "after-close", "keep": false }
+  ]
+}
