@@ -7251,6 +7251,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         string? singleTargetName = Plan.Sources.Count > 0 ? Plan.Sources[0].TableName : null;
         bool singleTargetIsLinked = singleTargetTable is not null && Database.Sql.IsLinkedTargetTable(singleTargetTable);
         ulong? acquiredOptimisticExternalPage = null;
+        ulong? acquiredAddNewExternalPage = null;
         int acquiredOptimisticExternalRowSlot = -1;
         bool acquiredOptimisticExternalIsRowLevel = false;
         if (frame.Updatable && mode != EditMode.None)
@@ -7319,18 +7320,48 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             }
             else if (mode == EditMode.AddNew && !string.IsNullOrWhiteSpace(singleTargetName))
             {
-                // R-LOCK-4 WRITE-ALLOC (evidence/r-lock-3-4-txn/write-alloc-counter-rollback e2ab27fc67.a1 calls b:28,
-                // a:36, a:42-43): refresh the target table's data, index, LVAL, and usage-map pages before inserting
-                // a new row (without retiring the active EditFrame's TableEditContext) so AddNew+Update never writes
-                // onto a stale cached data page and clobbers a peer's committed insert.
+                // R-LOCK-4 WRITE-ALLOC (evidence/r-lock-3-4-txn/write-alloc-counter-rollback e2ab27fc67.a1 calls a:15, b:13,
+                // a:23, b:28, a:36, a:42-43): refresh the target table's data, index, LVAL, and usage-map pages before inserting
+                // a new row (without retiring the active EditFrame's TableEditContext), and acquire an external page lock on
+                // the candidate FreeMap append page so concurrent AddNew+Update collides with DAO 3260 while a peer holds
+                // an uncommitted BeginTrans insert on the same page.
                 Database.RefreshTablePagesBeforeWrite(singleTargetName, targetDataPages: null, refreshExternalDataPages: true, retireEditContext: false);
+                if (!singleTargetIsLinked
+                    && singleTargetTable is not null
+                    && Database.Session.HasExternalLockFile
+                    && !Database.Session.IsDatabaseRowLockModeActive()
+                    && Database.Session.TryFindFirstFreeDataPage(singleTargetTable, Database.Workspace.Transactions.OverlayOf(Database.Cache), out ulong appendPage)
+                    && !Database.Session.IsExternalPageLockHeldInProcessByOther(appendPage, EngineKind.Ado))
+                {
+                    if (!Database.Session.TryAcquireExternalPageLock(appendPage, Database.Engine.LockWait, out string holderUser, out string holderMachine, out ExternalPageLockConflict addLockConflict))
+                    {
+                        if (addLockConflict == ExternalPageLockConflict.PageLocked
+                            && !Database.Session.IsExternalPageLockHeldInProcessByOther(appendPage, EngineKind.Ado))
+                        {
+                            return Fail(3260, DaoErrors.RecordLockedByUser(holderUser, holderMachine));
+                        }
+                    }
+                    else
+                    {
+                        acquiredAddNewExternalPage = appendPage;
+                        try
+                        {
+                            Database.RefreshTablePagesBeforeWrite(singleTargetName, targetDataPages: null, refreshExternalDataPages: true, retireEditContext: false);
+                        }
+                        catch
+                        {
+                            Database.Session.ReleaseExternalPageLock(appendPage);
+                            throw;
+                        }
+                    }
+                }
             }
             else
             {
                 Database.RefreshBeforeWrite(allPages: false);
             }
         }
-        UpdateOutcome outcome;
+        UpdateOutcome outcome = default;
         CallResult result;
         bool updateSucceeded = false;
         try
@@ -7365,6 +7396,42 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 else
                 {
                     Database.Session.ReleaseExternalPageLock(optLockedPage);
+                }
+            }
+            if (acquiredAddNewExternalPage is ulong addLockedPage)
+            {
+                if (updateSucceeded && Database.Workspace.Transactions.Depth > 0)
+                {
+                    if (outcome.Change?.Inserted is { Page: > 0 } insRow && insRow.Page != addLockedPage)
+                    {
+                        Database.Session.ReleaseExternalPageLock(addLockedPage);
+                        if (Database.Session.TryAcquireExternalPageLock(insRow.Page, new LockWaitPolicy(0, TimeSpan.Zero), out _, out _, out _))
+                        {
+                            Database.Workspace.TrackTxnExternalPageLock(Database.Session, insRow.Page);
+                        }
+                    }
+                    else
+                    {
+                        Database.Workspace.TrackTxnExternalPageLock(Database.Session, addLockedPage);
+                    }
+                }
+                else
+                {
+                    Database.Session.ReleaseExternalPageLock(addLockedPage);
+                }
+            }
+            else if (updateSucceeded
+                && mode == EditMode.AddNew
+                && Database.Workspace.Transactions.Depth > 0
+                && !singleTargetIsLinked
+                && Database.Session.HasExternalLockFile
+                && !Database.Session.IsDatabaseRowLockModeActive()
+                && outcome.Change?.Inserted is { Page: > 0 } allocatedRow
+                && !Database.Session.IsExternalPageLockHeldInProcessByOther(allocatedRow.Page, EngineKind.Ado))
+            {
+                if (Database.Session.TryAcquireExternalPageLock(allocatedRow.Page, new LockWaitPolicy(0, TimeSpan.Zero), out _, out _, out _))
+                {
+                    Database.Workspace.TrackTxnExternalPageLock(Database.Session, allocatedRow.Page);
                 }
             }
         }
