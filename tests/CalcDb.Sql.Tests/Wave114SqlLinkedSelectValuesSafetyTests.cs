@@ -696,7 +696,7 @@ public sealed class Wave114SqlLinkedSelectValuesSafetyTests
         AssertOpenAce(db, "SELECT DAvg('Left(Descr, 5)', 'Items', '1 = 0') FROM Groups WHERE Gid = 1", 3464);
         AssertSingleNull(db, "SELECT DMin('UCase(Descr)', 'Items', '1 = 0') FROM Groups WHERE Gid = 1");
         AssertOpenNotModelled(db, "SELECT DSum('(Descr)', 'Items', '1 = 0') FROM Groups WHERE Gid = 1", "NotModelled.DomainMemoAggregate");
-        AssertOpenNotModelled(db, "SELECT DMin('Descr', 'Items', '1 = 0') FROM Groups WHERE Gid = 1", "NotModelled.DomainMemoAggregate");
+        AssertOpenAce(db, "SELECT DMin('Descr', 'Items', '1 = 0') FROM Groups WHERE Gid = 1", 3115);
 
         // Numeric non-bare expression on 0 rows still yields Null cleanly.
         AssertSingleNull(db, "SELECT DSum('Qty * 2', 'Items', '1 = 0') FROM Groups WHERE Gid = 1");
@@ -719,12 +719,15 @@ public sealed class Wave114SqlLinkedSelectValuesSafetyTests
         Assert.True(ActionExecutor.Execute($"INSERT INTO G (ID, U) VALUES (2, {gMax})", guidDb).Succeeded);
         Assert.True(ActionExecutor.Execute($"INSERT INTO G (ID, U) VALUES (3, {gMin})", guidDb).Succeeded);
 
+        const string gMinBare = "{00000001-0000-0000-0000-000000000003}";
+        const string gMidBare = "{88888888-0000-0000-0000-000000000002}";
+        const string gMaxBare = "{FFFFFFFF-0000-0000-0000-000000000001}";
         Assert.Equal(3, ReadSingleInt(guidDb, "SELECT DCount('U', 'G')"));
-        Assert.Equal(gMid, ReadSingleText(guidDb, "SELECT DLookup('U', 'G', 'ID = 1')"), ignoreCase: true);
-        Assert.Equal(ReadSingleText(guidDb, "SELECT Min(U) FROM G"), ReadSingleText(guidDb, "SELECT DMin('U', 'G')"), ignoreCase: true);
-        Assert.Equal(ReadSingleText(guidDb, "SELECT Max(U) FROM G"), ReadSingleText(guidDb, "SELECT DMax('U', 'G')"), ignoreCase: true);
-        Assert.Equal(gMin, ReadSingleText(guidDb, "SELECT DMin('U', 'G')"), ignoreCase: true);
-        Assert.Equal(gMax, ReadSingleText(guidDb, "SELECT DMax('U', 'G')"), ignoreCase: true);
+        Assert.Equal(gMidBare, ReadSingleText(guidDb, "SELECT DLookup('U', 'G', 'ID = 1')"), ignoreCase: true);
+        Assert.Equal(gMin, ReadSingleText(guidDb, "SELECT Min(U) FROM G"), ignoreCase: true);
+        Assert.Equal(gMax, ReadSingleText(guidDb, "SELECT Max(U) FROM G"), ignoreCase: true);
+        Assert.Equal(gMinBare, ReadSingleText(guidDb, "SELECT DMin('U', 'G')"), ignoreCase: true);
+        Assert.Equal(gMaxBare, ReadSingleText(guidDb, "SELECT DMax('U', 'G')"), ignoreCase: true);
 
         // Arithmetic/stat domain aggregates over bare GUID refuse honestly (NotModelled.DomainGuidAggregate) on 0 and >0 rows.
         AssertOpenNotModelled(guidDb, "SELECT DSum('U', 'G', '1 = 0')", "NotModelled.DomainGuidAggregate");

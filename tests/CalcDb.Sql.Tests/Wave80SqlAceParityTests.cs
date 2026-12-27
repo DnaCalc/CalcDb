@@ -398,10 +398,22 @@ public sealed unsafe class Wave80SqlAceParityTests
         Assert.Equal(3075, barFail!.Number);
         Assert.Equal("Invalid use of vertical bars in query expression ''a' || 'b''.", barFail.Message);
 
-        // DVar on Currency column stays honestly refused (NotModelled.DomainStatCurrencyDecimal).
+        // evidence/r-access-udf-context/domain-functions-complex-and-types-accdb (b2-domain-complex-types.a1.json):
+        // DVar on Currency returns VT_NULL for 1 row and VT_R8 sample variance for >= 2 rows; DVarP remains unrecorded.
         Assert.True(ActionExecutor.Execute("CREATE TABLE CurT (ID LONG, C CURRENCY)", db, options: 128).Succeeded);
         Assert.True(ActionExecutor.Execute("INSERT INTO CurT (ID, C) VALUES (1, 10)", db, options: 128).Succeeded);
         using (BoundSelect? plan = BoundSelect.Prepare("SELECT DVar('C', 'CurT') AS v FROM One", db, out SqlFailure? bf))
+        {
+            Assert.Null(bf);
+            using SelectCursor? rs = SelectCursor.Open(plan!, db, ResultKind.Snapshot, out SqlFailure? of);
+            Assert.Null(of);
+            Assert.False(rs!.Eof);
+            Assert.True(rs.Read(0, out NativeVariant v, out SqlFailure? rf), rf?.ToString());
+            Assert.Equal((ushort)VarType.Null, v.Vt);
+        }
+        Assert.True(ActionExecutor.Execute("INSERT INTO CurT (ID, C) VALUES (2, 20)", db, options: 128).Succeeded);
+        AssertScalarDouble(db, "SELECT DVar('C', 'CurT') AS v FROM One", 50.0);
+        using (BoundSelect? plan = BoundSelect.Prepare("SELECT DVarP('C', 'CurT') AS v FROM One", db, out SqlFailure? bf))
         {
             Assert.Null(bf);
             using SelectCursor? rs = SelectCursor.Open(plan!, db, ResultKind.Snapshot, out SqlFailure? of);

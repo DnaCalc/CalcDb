@@ -1248,9 +1248,9 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 $"reading bare Decimal column '{col.SourceColumn!.Column.Name}' of precision {col.SourceColumn.Column.NumericPrecision} > 28");
             return false;
         }
-        if (col.Origin == ColumnOrigin.Expression)
+        if (col.Origin == ColumnOrigin.Expression && !(_plan.SuppressUnboundExpressionProjection && col.TypeRule != ColumnTypeRule.Bound))
         {
-            if (TryProjectValue(rawValue, _types[column], _plan.Context, SqlPhase.Read, out NativeVariant projected, out SqlFailure? projFailure, rawIsExtDt, col.IsExtendedDateTimeIIf))
+            if (TryProjectValue(rawValue, _types[column], _plan.Context, SqlPhase.Read, out NativeVariant projected, out SqlFailure? projFailure, rawIsExtDt, col.IsExtendedDateTimeIIf, allowDomainExtendedDateTimeText: col.IsDomainFunctionCall))
             {
                 SelectValues.Clear(ref _projected[column]);
                 _projected[column] = projected;
@@ -1393,7 +1393,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
     /// Returns false when no conversion was needed (caller uses <paramref name="source"/> directly) or on failure
     /// (with <paramref name="failure"/> set); returns true with an owned <paramref name="converted"/> on conversion.
     /// </summary>
-    private static bool TryProjectValue(in NativeVariant source, int? fieldType, ExpressionContext context, SqlPhase phase, out NativeVariant converted, out SqlFailure? failure, bool valueIsExtendedDateTime = false, bool isExtendedDateTimeIIf = false)
+    private static bool TryProjectValue(in NativeVariant source, int? fieldType, ExpressionContext context, SqlPhase phase, out NativeVariant converted, out SqlFailure? failure, bool valueIsExtendedDateTime = false, bool isExtendedDateTimeIIf = false, bool allowDomainExtendedDateTimeText = false)
     {
         converted = default;
         failure = null;
@@ -1403,6 +1403,26 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         }
         if (valueIsExtendedDateTime && ft != 26)
         {
+            if (ft == 10 && allowDomainExtendedDateTimeText)
+            {
+                if (source.Vt is (ushort)VarType.Null or (ushort)VarType.Empty || source.Vt == (ushort)VarType.Bstr)
+                {
+                    return false;
+                }
+                if (RelationalOrder.TryReadExtendedDateTimePayload(source, out ExtendedDateTimeValue dt2))
+                {
+                    // evidence/r-access-udf-context/domain-functions-complex-and-types-accdb (b2-domain-complex-types.a1.json
+                    // calls 211, 215, 219, 227, 231, 239, 306..334): standalone DAO and ADO project DATETIME2 domain-function
+                    // results as Text (Field.Type = 10) formatted "MM/dd/yyyy HH:mm:ss.fffffff".
+                    dt2.ToComponents(out int y, out int m, out int d, out int h, out int min, out int s, out int frac7);
+                    string formatted = string.Create(
+                        System.Globalization.CultureInfo.InvariantCulture,
+                        $"{m:D2}/{d:D2}/{y:D4} {h:D2}:{min:D2}:{s:D2}.{frac7:D7}");
+                    nint bstr = Bstrs.FromUnits(formatted.Length, formatted, static (dest, str) => str.AsSpan().CopyTo(dest));
+                    converted = new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = bstr };
+                    return true;
+                }
+            }
             failure = SqlFailure.Open(
                 phase,
                 "NotModelled.ExtendedDateTimeProjection",
@@ -1720,10 +1740,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         EvaluateSubquery(_plan.Subqueries[subqueryId], this, _parameters, _database, leftOperand, out result, out failure);
 
     bool IExpressionRow.EvaluateDomain(DomainFunction function, ReadOnlySpan<NativeVariant> args, int site, out NativeVariant result, out ExpressionFailure? failure) =>
-        DomainEvaluator.Evaluate(_database, function, args, site, out result, out failure, _plan.HostContext);
+        DomainEvaluator.Evaluate(_database, function, args, site, out result, out failure, _plan.HostContext, _plan.Ansi92Like);
 
     bool IExpressionRow.EvaluateDomain(DomainFunction function, ReadOnlySpan<NativeVariant> args, int site, out NativeVariant result, out bool isExtendedDateTime, out ExpressionFailure? failure) =>
-        DomainEvaluator.Evaluate(_database, function, args, site, out result, out isExtendedDateTime, out failure, _plan.HostContext);
+        DomainEvaluator.Evaluate(_database, function, args, site, out result, out isExtendedDateTime, out failure, _plan.HostContext, _plan.Ansi92Like);
 
     internal static bool EvaluateSubquery(
         BoundSubquery sub,
@@ -2072,7 +2092,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 // WHERE DT2 IN (SELECT DT2 FROM TSub2) compares 42-byte ExtendedDateTime payloads chronologically.
                 if (sub.Kind == SubqueryKind.In
                     && sub.Plan.Columns[0].FieldType == 26
-                    && TryReadExtendedDateTimePayload(leftOperand, out ExtendedDateTimeValue leftDt2))
+                    && RelationalOrder.TryReadExtendedDateTimePayload(leftOperand, out ExtendedDateTimeValue leftDt2))
                 {
                     bool sawDt2Null = false;
                     while (!child.Eof)
@@ -2086,7 +2106,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         {
                             sawDt2Null = true;
                         }
-                        else if (TryReadExtendedDateTimePayload(elem, out ExtendedDateTimeValue elemDt2))
+                        else if (RelationalOrder.TryReadExtendedDateTimePayload(elem, out ExtendedDateTimeValue elemDt2))
                         {
                             if (leftDt2.CompareTo(elemDt2) == 0)
                             {
@@ -2174,23 +2194,6 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         }
     }
 
-    private static unsafe bool TryReadExtendedDateTimePayload(in NativeVariant v, out ExtendedDateTimeValue dt2)
-    {
-        dt2 = default;
-        if (v.Vt != (ushort)(VarType.Array | VarType.UI1) || v.Pointer == 0)
-        {
-            return false;
-        }
-        if (!SafeArrays.TryGetShape(v.Pointer, out (int Lower, int Count)[] shape, out _, out _)
-            || shape.Length != 1
-            || shape[0].Count != ExtendedDateTimeCodec.PayloadBytes)
-        {
-            return false;
-        }
-        ReadOnlySpan<byte> bytes = new(SafeArrays.ElementPointer(v.Pointer, shape[0].Lower), ExtendedDateTimeCodec.PayloadBytes);
-        return ExtendedDateTimeCodec.TryDecode(bytes, out dt2);
-    }
-
     private static ExpressionFailure ToExpressionFailure(SqlFailure sf, int site) =>
         sf.IsNotModelled
             ? ExpressionFailure.Open(ExpressionPhase.Evaluate, sf.NotModelled!, sf.Message) with { Site = site, FromDomainFunction = sf.FromDomainFunction }
@@ -2209,10 +2212,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             SelectCursor.EvaluateSubquery(plan.Subqueries[subqueryId], this, parameters, database, leftOperand, out result, out failure);
 
         public bool EvaluateDomain(DomainFunction function, ReadOnlySpan<NativeVariant> args, int site, out NativeVariant result, out ExpressionFailure? failure) =>
-            DomainEvaluator.Evaluate(database, function, args, site, out result, out failure, plan.HostContext);
+            DomainEvaluator.Evaluate(database, function, args, site, out result, out failure, plan.HostContext, plan.Ansi92Like);
 
         public bool EvaluateDomain(DomainFunction function, ReadOnlySpan<NativeVariant> args, int site, out NativeVariant result, out bool isExtendedDateTime, out ExpressionFailure? failure) =>
-            DomainEvaluator.Evaluate(database, function, args, site, out result, out isExtendedDateTime, out failure, plan.HostContext);
+            DomainEvaluator.Evaluate(database, function, args, site, out result, out isExtendedDateTime, out failure, plan.HostContext, plan.Ansi92Like);
     }
 
     public void Dispose()
@@ -2831,10 +2834,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         }
 
         bool IExpressionRow.EvaluateDomain(DomainFunction function, ReadOnlySpan<NativeVariant> args, int site, out NativeVariant result, out ExpressionFailure? failure) =>
-            DomainEvaluator.Evaluate(database, function, args, site, out result, out failure, plan.HostContext);
+            DomainEvaluator.Evaluate(database, function, args, site, out result, out failure, plan.HostContext, plan.Ansi92Like);
 
         bool IExpressionRow.EvaluateDomain(DomainFunction function, ReadOnlySpan<NativeVariant> args, int site, out NativeVariant result, out bool isExtendedDateTime, out ExpressionFailure? failure) =>
-            DomainEvaluator.Evaluate(database, function, args, site, out result, out isExtendedDateTime, out failure, plan.HostContext);
+            DomainEvaluator.Evaluate(database, function, args, site, out result, out isExtendedDateTime, out failure, plan.HostContext, plan.Ansi92Like);
 
         public void Release()
         {
@@ -2906,7 +2909,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             if (col.Origin == ColumnOrigin.Expression)
             {
-                if (TryProjectValue(raw, _types[column], plan.Context, SqlPhase.Read, out NativeVariant projected, out SqlFailure? projFailure, valueIsExtendedDateTime, col.IsExtendedDateTimeIIf))
+                if (TryProjectValue(raw, _types[column], plan.Context, SqlPhase.Read, out NativeVariant projected, out SqlFailure? projFailure, valueIsExtendedDateTime, col.IsExtendedDateTimeIIf, allowDomainExtendedDateTimeText: col.IsDomainFunctionCall))
                 {
                     owned = projected;
                     return true;
@@ -3126,9 +3129,9 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         continue;
                     }
                 }
-                if (c.Origin == ColumnOrigin.Expression)
+                if (c.Origin == ColumnOrigin.Expression && !(plan.SuppressUnboundExpressionProjection && c.TypeRule != ColumnTypeRule.Bound))
                 {
-                    if (TryProjectValue(c.Program.Value, _types[i], plan.Context, SqlPhase.Read, out NativeVariant projected, out SqlFailure? projFailure, c.Program.ValueIsExtendedDateTime))
+                    if (TryProjectValue(c.Program.Value, _types[i], plan.Context, SqlPhase.Read, out NativeVariant projected, out SqlFailure? projFailure, c.Program.ValueIsExtendedDateTime, allowDomainExtendedDateTimeText: c.IsDomainFunctionCall && plan.Predicate != SelectPredicate.Distinct && !plan.IsUnion))
                     {
                         _constants[i] = projected;
                     }
@@ -8101,7 +8104,18 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         kv = key.Program.Value;
                         kvIsDt2 = key.Program.ValueIsExtendedDateTime;
                     }
-                    if (key.CoerceToText && (kvIsDt2 || kv.Vt is not (ushort)VarType.Null and not (ushort)VarType.Bstr))
+                    if (kvIsDt2 && !key.CoerceToText
+                        && ((oc >= 0 && oc < plan.ColumnList.Count && plan.ColumnList[oc].IsDomainFunctionCall)
+                            || key.Program.UsesDomainFunctions))
+                    {
+                        ClearSortCaches(sortRawKeyCache, sortProjectedCache);
+                        failure = SqlFailure.Open(
+                            SqlPhase.Open,
+                            "NotModelled.ExtendedDateTimeProjection",
+                            "ORDER BY over a DATETIME2 domain-function expression is not recorded");
+                        return null;
+                    }
+                    if (key.CoerceToText && kv.Vt is not (ushort)VarType.Null and not (ushort)VarType.Empty && (kvIsDt2 || kv.Vt != (ushort)VarType.Bstr))
                     {
                         if (!TryProjectValue(kv, 10, plan.Context, SqlPhase.Open, out NativeVariant asText, out failure, kvIsDt2))
                         {
@@ -8332,7 +8346,18 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             kv = key.Program.Value;
                             kvIsDt2 = key.Program.ValueIsExtendedDateTime;
                         }
-                        if (key.CoerceToText && (kvIsDt2 || kv.Vt is not (ushort)VarType.Null and not (ushort)VarType.Bstr))
+                        if (kvIsDt2 && !key.CoerceToText
+                            && ((oc >= 0 && oc < plan.ColumnList.Count && plan.ColumnList[oc].IsDomainFunctionCall)
+                                || key.Program.UsesDomainFunctions))
+                        {
+                            ClearProbe(keyRow, j);
+                            failure = SqlFailure.Open(
+                                SqlPhase.Open,
+                                "NotModelled.ExtendedDateTimeProjection",
+                                "ORDER BY over a DATETIME2 domain-function expression is not recorded");
+                            return null;
+                        }
+                        if (key.CoerceToText && kv.Vt is not (ushort)VarType.Null and not (ushort)VarType.Empty && (kvIsDt2 || kv.Vt != (ushort)VarType.Bstr))
                         {
                             if (!TryProjectValue(kv, 10, plan.Context, SqlPhase.Open, out NativeVariant asText, out failure, kvIsDt2))
                             {
@@ -10832,7 +10857,16 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             failure = At(key.LastFailure!);
                             return null;
                         }
-                        if (plan.KeyCoerceToText[k] && (key.ValueIsExtendedDateTime || key.Value.Vt is not (ushort)VarType.Null and not (ushort)VarType.Bstr))
+                        if (key.ValueIsExtendedDateTime && key.UsesDomainFunctions)
+                        {
+                            ClearProbe(probe, k);
+                            failure = SqlFailure.Open(
+                                SqlPhase.Open,
+                                "NotModelled.ExtendedDateTimeProjection",
+                                "GROUP BY over a DATETIME2 domain-function expression is not recorded");
+                            return null;
+                        }
+                        if (plan.KeyCoerceToText[k] && key.Value.Vt is not (ushort)VarType.Null and not (ushort)VarType.Empty && (key.ValueIsExtendedDateTime || key.Value.Vt != (ushort)VarType.Bstr))
                         {
                             if (!TryProjectValue(key.Value, 10, plan.Context, SqlPhase.Open, out NativeVariant asText, out failure, key.ValueIsExtendedDateTime))
                             {
@@ -11108,7 +11142,16 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             failure = At(key.LastFailure!);
                             return null;
                         }
-                        if (plan.KeyCoerceToText[k] && (key.ValueIsExtendedDateTime || key.Value.Vt is not (ushort)VarType.Null and not (ushort)VarType.Bstr))
+                        if (key.ValueIsExtendedDateTime && key.UsesDomainFunctions)
+                        {
+                            ClearProbe(probe, k);
+                            failure = SqlFailure.Open(
+                                SqlPhase.Open,
+                                "NotModelled.ExtendedDateTimeProjection",
+                                "GROUP BY over a DATETIME2 domain-function expression is not recorded");
+                            return null;
+                        }
+                        if (plan.KeyCoerceToText[k] && key.Value.Vt is not (ushort)VarType.Null and not (ushort)VarType.Empty && (key.ValueIsExtendedDateTime || key.Value.Vt != (ushort)VarType.Bstr))
                         {
                             if (!TryProjectValue(key.Value, 10, plan.Context, SqlPhase.Open, out NativeVariant asText, out failure, key.ValueIsExtendedDateTime))
                             {
@@ -11588,7 +11631,16 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             failure = At(key.LastFailure!);
                             return null;
                         }
-                        if (plan.KeyCoerceToText[k] && (key.ValueIsExtendedDateTime || key.Value.Vt is not (ushort)VarType.Null and not (ushort)VarType.Bstr))
+                        if (key.ValueIsExtendedDateTime && key.UsesDomainFunctions)
+                        {
+                            ClearProbe(probe, k);
+                            failure = SqlFailure.Open(
+                                SqlPhase.Open,
+                                "NotModelled.ExtendedDateTimeProjection",
+                                "GROUP BY over a DATETIME2 domain-function expression is not recorded");
+                            return null;
+                        }
+                        if (plan.KeyCoerceToText[k] && key.Value.Vt is not (ushort)VarType.Null and not (ushort)VarType.Empty && (key.ValueIsExtendedDateTime || key.Value.Vt != (ushort)VarType.Bstr))
                         {
                             if (!TryProjectValue(key.Value, 10, plan.Context, SqlPhase.Open, out NativeVariant asText, out failure, key.ValueIsExtendedDateTime))
                             {
