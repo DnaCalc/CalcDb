@@ -398,19 +398,19 @@ public sealed unsafe class Wave21DaoErrLifeTests : IDisposable
             }
         }
 
-        // Unrecorded query shapes refuse by name on AbsolutePosition/PercentPosition (including at EOF) instead of returning -1/3021.
-        SelectRecordsetObject ij = Recover<SelectRecordsetObject>(Ok(Method(
+        // Unrecorded query shapes (RIGHT JOIN ... ORDER BY) refuse by name on AbsolutePosition/PercentPosition (including at EOF) instead of returning -1/3021.
+        SelectRecordsetObject rj = Recover<SelectRecordsetObject>(Ok(Method(
             db,
             "OpenRecordset",
-            "SELECT PA.ID AS PAID, CH.ID AS CHID FROM PA INNER JOIN CH ON PA.ID = CH.PID ORDER BY PA.ID, CH.ID",
+            "SELECT PA.ID AS PAID, CH.ID AS CHID FROM PA RIGHT JOIN CH ON PA.ID = CH.PID ORDER BY CH.ID",
             4)));
-        AssertNotModelled(Get(ij, "AbsolutePosition"), "NotModelled.QueryRecordCount.JoinKind");
-        AssertNotModelled(Get(ij, "PercentPosition"), "NotModelled.QueryRecordCount.JoinKind");
-        Ok(Method(ij, "MoveLast"));
-        Ok(Method(ij, "MoveNext"));
-        AssertNotModelled(Get(ij, "AbsolutePosition"), "NotModelled.QueryRecordCount.JoinKind");
-        AssertNotModelled(Get(ij, "PercentPosition"), "NotModelled.QueryRecordCount.JoinKind");
-        Ok(Method(ij, "Close"));
+        AssertNotModelled(Get(rj, "AbsolutePosition"), "NotModelled.QueryRecordCount.JoinKind");
+        AssertNotModelled(Get(rj, "PercentPosition"), "NotModelled.QueryRecordCount.JoinKind");
+        Ok(Method(rj, "MoveLast"));
+        Ok(Method(rj, "MoveNext"));
+        AssertNotModelled(Get(rj, "AbsolutePosition"), "NotModelled.QueryRecordCount.JoinKind");
+        AssertNotModelled(Get(rj, "PercentPosition"), "NotModelled.QueryRecordCount.JoinKind");
+        Ok(Method(rj, "Close"));
     }
 
     [Fact]

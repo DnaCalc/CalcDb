@@ -885,8 +885,10 @@ internal static unsafe class SelectRoute
         }
 
         // Join shapes recorded on MDB:
-        // - Two-table INNER JOIN without WHERE/ORDER BY/GROUP BY/DISTINCT/TOP (calls 569..584)
-        // - Two-table LEFT JOIN ... WHERE ... ORDER BY without GROUP BY/DISTINCT/TOP (calls 585..600)
+        // - Two-table INNER JOIN without WHERE/ORDER BY/GROUP BY/DISTINCT/TOP (r-q109 calls 569..584)
+        // - Two-table LEFT JOIN ... WHERE ... ORDER BY without GROUP BY/DISTINCT/TOP (r-q109 calls 585..600)
+        // - Two-table INNER JOIN ... ORDER BY (with or without WHERE, base tables or grouped single-table derived subquery
+        //   INNER JOIN base table; evidence/r-q115-tbo-recordcount-roworder/tbo-recordcount-and-roworder-accdb-mdb)
         if (syntax.From is [JoinSource { Left: NamedSource, Right: NamedSource } join]
             && plan.Sources.Count == 2
             && plan.Sources[0].Table is not null
@@ -902,11 +904,47 @@ internal static unsafe class SelectRoute
             {
                 return true;
             }
+            if (join.Kind == JoinKind.Inner && syntax.OrderBy.Count > 0)
+            {
+                return true;
+            }
             if (join.Kind == JoinKind.Left && syntax.Where is not null && syntax.OrderBy.Count > 0)
             {
                 return true;
             }
             return false;
+        }
+        if (syntax.From is [JoinSource { Kind: JoinKind.Inner, Left: SubquerySource { Query: var innerSub }, Right: NamedSource }]
+            && plan.Sources.Count == 2
+            && plan.Sources[1].Table is not null
+            && !plan.IsGrouped
+            && syntax.GroupBy.Count == 0
+            && syntax.Having is null
+            && syntax.Predicate == SelectPredicate.All
+            && syntax.Top is null
+            && syntax.Where is null
+            && syntax.OrderBy.Count > 0
+            && !innerSub.IsUnion
+            && !innerSub.IsCrosstab
+            && innerSub.From is [NamedSource]
+            && innerSub.GroupBy.Count > 0
+            && innerSub.Predicate == SelectPredicate.All
+            && innerSub.Top is null)
+        {
+            BoundSelect? child = null;
+            int childCount = 0;
+            foreach (BoundSelect c in plan.ChildSelects())
+            {
+                child = c;
+                childCount++;
+            }
+            if (childCount == 1
+                && child is { IsGrouped: true, Sources.Count: 1 }
+                && child.Sources[0].Table is not null
+                && !child.ChildSelects().Any())
+            {
+                return true;
+            }
         }
 
         // GROUP BY shapes recorded on MDB (calls 601..632):
