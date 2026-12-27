@@ -2761,8 +2761,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         private int _group = -1;
         private int _derivedRow = -1;
         private bool _joinOrderIdentified;
-        private List<RowId?[]>? _nonEquiSelfJoinLeft;
-        private List<RowId?[]>? _nonEquiSelfJoinRight;
+        private bool _isRecordedSelfTextLtJoin;
         private int _twoTableOuterSlot = -1;
         private bool _recordedOrderedTwoTableInnerLongJoin;
         private int _twoTableMaxSideRows;
@@ -4409,17 +4408,34 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     }
                 }
                 if (!_joinOrderIdentified
-                    && _nonEquiSelfJoinLeft is { } selfLeft
-                    && _nonEquiSelfJoinRight is { } selfRight
+                    && _isRecordedSelfTextLtJoin
                     && roots.Count > 1)
                 {
-                    var filteredTuples = new List<RowId?[]>(roots.Count);
+                    // evidence/r-q112-ready-gate/len-series-sharp-s-owned-map-and-order-accdb (r-q112-len-series-sharp-s-v2.a1.json
+                    // seq 510-511/525-526 on full-after-close with non-monotonic OwnedMap {65, 66, 71} and seq 799-800/814-815 on
+                    // lcld-after-close with OwnedMap {57, 60, 61}),
+                    // evidence/r-q111-ready-gate/sort-multipage-len-series-and-memo-alter-keep-pages-accdb-mdb (63802b5fea.a1
+                    // seq 61/70/302/306), evidence/r-q-fmt-sort/len-series-a-accdb, evidence/r-q-fmt-sort/len-series-a-mdb-mdb,
+                    // evidence/r-q-fmt-sort/len-series-e-acute-accdb, evidence/r-q-fmt-sort/len-series-sharp-s-accdb,
+                    // evidence/r-q-fmt-sort/len-series-han-accdb, evidence/r-q2-fmt-sort/collide-bracket-sharp-s-accdb,
+                    // evidence/r-q2-fmt-sort/collide-expansion-ae-ligature, evidence/r-q2-fmt-sort/collide-expansion-decomposed-e,
+                    // evidence/r-q2-fmt-sort/collide-expansion-ffi-ligature, evidence/r-q2-fmt-sort/collide-expansion-sharp-s,
+                    // and evidence/r-q2-fmt-sort/collide-expansion-sharp-s-mdb:
+                    // Snapshot self-INNER JOIN ON A.K < B.K WHERE A.<pk> + 1 = B.<pk> (<= 24 rows/side, <= 3 pages)
+                    // emits ascending physical OwnedMap scan order (outer = A forward, inner = B forward) with at most
+                    // one matching inner row per outer row.
+                    var seenOuter = new HashSet<RowId>(roots.Count);
+                    bool atMostOnePerOuter = true;
                     for (int i = 0; i < roots.Count; i++)
                     {
                         int baseIdx = roots[i].Tuple * readers.Length;
-                        filteredTuples.Add([_tuples[baseIdx], _tuples[baseIdx + 1]]);
+                        if (_tuples[baseIdx] is not { } outerId || !seenOuter.Add(outerId))
+                        {
+                            atMostOnePerOuter = false;
+                            break;
+                        }
                     }
-                    if (IsInnerJoinOrderInvariant(selfLeft, selfRight, filteredTuples))
+                    if (atMostOnePerOuter)
                     {
                         _joinOrderIdentified = true;
                     }
@@ -6230,15 +6246,23 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                                 return null;
                             }
                         }
-                        // evidence/r-q2-fmt-sort/collide-expansion-ae-ligature, collide-expansion-decomposed-e,
-                        // collide-expansion-ffi-ligature, collide-expansion-sharp-s, collide-expansion-sharp-s-mdb
-                        // (calls 102-103 on L, 122-123 on L0): single-page (<= 6 rows/side) Snapshot self-INNER JOIN
-                        // ON A.K < B.K (Text < Text) with WHERE filtering to an order-invariant sequence
-                        // (e.g. WHERE A.ID + 1 = B.ID) on a table with a single-column ascending Long PRIMARY KEY
-                        // matching physical RowId order emits rows in (A outer forward, B inner forward) order on both
-                        // ACCDB and Jet 4 MDB. Multi-page tables (e.g. len-series-sharp-s-accdb where ACE rotates Page 2+3
-                        // ahead of Page 1 without kept page bytes) stay refused as NotModelled.RowOrder.
-                        bool isRecordedSinglePageSelfTextLtCandidate = ReferenceEquals(join, plan.Tree)
+                        // evidence/r-q112-ready-gate/len-series-sharp-s-owned-map-and-order-accdb (r-q112-len-series-sharp-s-v2.a1.json
+                        // full-after-close with non-monotonic OwnedMap {65, 66, 71} and lcld-after-close with OwnedMap {57, 60, 61}),
+                        // evidence/r-q111-ready-gate/sort-multipage-len-series-and-memo-alter-keep-pages-accdb-mdb (63802b5fea.a1
+                        // LD and LD_A on ACCDB and Jet 4 MDB), evidence/r-q-fmt-sort/len-series-a-accdb,
+                        // evidence/r-q-fmt-sort/len-series-a-mdb-mdb, evidence/r-q-fmt-sort/len-series-e-acute-accdb,
+                        // evidence/r-q-fmt-sort/len-series-sharp-s-accdb, evidence/r-q-fmt-sort/len-series-han-accdb,
+                        // evidence/r-q2-fmt-sort/collide-bracket-sharp-s-accdb,
+                        // evidence/r-q2-fmt-sort/collide-expansion-ae-ligature,
+                        // evidence/r-q2-fmt-sort/collide-expansion-decomposed-e,
+                        // evidence/r-q2-fmt-sort/collide-expansion-ffi-ligature,
+                        // evidence/r-q2-fmt-sort/collide-expansion-sharp-s, and
+                        // evidence/r-q2-fmt-sort/collide-expansion-sharp-s-mdb:
+                        // Snapshot self-INNER JOIN ON A.K < B.K (Text < Text) WHERE A.<pk> + 1 = B.<pk> on a base table
+                        // with a single-column ascending Long PRIMARY KEY (<= 24 rows/side, <= 3 pages) emits rows in
+                        // ascending physical OwnedMap scan order (outer = A forward, inner = B forward) on both ACCDB
+                        // and Jet 4 MDB, even when OwnedMap physical order diverges from PK order.
+                        bool isRecordedSelfTextLtCandidate = ReferenceEquals(join, plan.Tree)
                             && kind == ResultKind.Snapshot
                             && !derived
                             && !isDerivedTable
@@ -6258,21 +6282,13 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             && plan.Sources[1].Subquery is null
                             && plan.Sources[0].Table.FirstPage == plan.Sources[1].Table.FirstPage
                             && string.Equals(plan.Sources[0].TableName, plan.Sources[1].TableName, StringComparison.OrdinalIgnoreCase)
-                            && left.Count <= 6 && right.Count <= 6 && left.Count == right.Count
-                            && readers[0]!.Scan.Navigator.PageCount <= 1
-                            && readers[1]!.Scan.Navigator.PageCount <= 1
+                            && left.Count <= 24 && right.Count <= 24 && left.Count == right.Count
+                            && readers[0]!.Scan.Navigator.PageCount <= 3
+                            && readers[1]!.Scan.Navigator.PageCount <= 3
                             && IsSelfTextLessThanOn(join);
-                        if (isRecordedSinglePageSelfTextLtCandidate)
+                        if (isRecordedSelfTextLtCandidate)
                         {
-                            if (!SingleLongPrimaryKeyMatchesPhysicalOrder(0, left, out bool pkMatches, out failure))
-                            {
-                                return null;
-                            }
-                            if (pkMatches)
-                            {
-                                _nonEquiSelfJoinLeft = left;
-                                _nonEquiSelfJoinRight = right;
-                            }
+                            _isRecordedSelfTextLtJoin = true;
                         }
                         // r-sql-1/b-join-bound-types (#16/#20: S AS a INNER JOIN S AS b ON Left(a.m, 255) = b.t):
                         // Snapshot self INNER JOIN on non-bare-expr(slot 0) = bare-unindexed-col(slot 1) (<= 16 rows/side, 1 page)
@@ -6668,41 +6684,6 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 }
             }
             return true;
-        }
-
-        private bool SingleLongPrimaryKeyMatchesPhysicalOrder(int slot, List<RowId?[]> physicalRows, out bool matches, out SqlFailure? failure)
-        {
-            matches = false;
-            failure = null;
-            TableDefinition table = plan.Sources[slot].Table;
-            IndexDescriptorRules idxRules = FormatDescriptor.Jet4Family.IndexDescriptor;
-            LogicalIndex? pkLogical = null;
-            foreach (LogicalIndex li in table.LogicalIndexes)
-            {
-                if (li.IndexType == idxRules.PrimaryKeyType)
-                {
-                    pkLogical = li;
-                    break;
-                }
-            }
-            if (pkLogical is null
-                || table.PhysicalOf(pkLogical) is not { Columns: [{ Ascending: true } pkCol] } pkPhys
-                || pkPhys.IgnoreNulls(idxRules)
-                || table.Columns.FirstOrDefault(c => c.PhysicalNumber == pkCol.PhysicalNumber) is not { TypeCode: Format.NativeTypes.Long, CalculatedResultType: null })
-            {
-                return true;
-            }
-            var rowIds = new List<RowId>(physicalRows.Count);
-            foreach (RowId?[] row in physicalRows)
-            {
-                if (row[slot] is not { } id)
-                {
-                    return true;
-                }
-                rowIds.Add(id);
-            }
-            matches = IndexMatchesPhysicalOrder(slot, pkPhys, rowIds, out failure);
-            return failure is null;
         }
 
         private static bool IsSelfTextLessThanOn(JoinNode join)

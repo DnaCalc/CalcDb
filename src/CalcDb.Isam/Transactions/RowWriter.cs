@@ -4663,7 +4663,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
             }
             bool clearedInSameOp = clearedFreeLvalPages is not null && clearedFreeLvalPages.Contains(loc.Page);
             bool inFreeMap = free.Contains(loc.Page) && !clearedInSameOp;
-            if (!inFreeMap && (catalogDelete || !isAccdb || clearedInSameOp))
+            if (!inFreeMap && (catalogDelete || clearedInSameOp || (!isAccdb && (c.TypeCode != NativeTypes.Memo || c.CalculatedResultType is not null))))
             {
                 failure = $"single-row LVAL page {loc.Page} is not in the long-value free map: whether removing a row returns it to the free map is not recorded (R-FMT-2 LV form selection and Overflow / deletion Open)";
                 return false;
@@ -4753,18 +4753,26 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
                 failure = null;
                 return true;
             }
-            if (!catalogDelete && isAccdb && !inFreeMap)
+            if (!catalogDelete && !inFreeMap)
             {
                 int remainingFree = (int)_d.DataPage.FreeCount.Read(copy);
                 if (remainingFree >= LvalFreeMapStaysAtOrAbove)
                 {
-                    // evidence/r-q75-lab-ready-gate/mdb-readonly-rollback-large-dynaset-and-lval-accdb (1ca78a405e.a1 pa2 page 43/46):
-                    // deleting non-top single-row LVAL slot(s) from a full ACCDB LVAL page returns the page to the LV free map once >= 264B are free.
+                    // evidence/r-q75-lab-ready-gate/mdb-readonly-rollback-large-dynaset-and-lval-accdb (1ca78a405e.a1 pa2 page 43/46)
+                    // and evidence/r-q112-ready-gate/mdb-lv-replace-full-page-committed-mdb (r-q112-mdb-lv-replace.a1.json
+                    // after-close / commit-after-close page 20 offset 3758 00->80, page 23 free 74->1074):
+                    // deleting a non-emptying single-row LVAL slot from a full ACCDB LVAL page or a full Jet 4 MDB Memo
+                    // LVAL page returns the page to the LV free map once >= 264B are free.
                     if (!TryApplyMapBit(maps.FreeMap, loc.Page, seen, edits, allocator: null, out failure, member: true))
                     {
                         failure = $"the long-value free map: {failure}";
                         return false;
                     }
+                }
+                else if (!isAccdb)
+                {
+                    failure = $"LVAL page {loc.Page} after slot deletion would keep {remainingFree} free bytes (< {LvalFreeMapStaysAtOrAbove}): whether a full Jet 4 MDB Memo LVAL page with fewer than {LvalFreeMapStaysAtOrAbove} free bytes rejoins or stays out of the long-value free map is not recorded (R-FMT-2 LV form selection and Map ownership Open)";
+                    return false;
                 }
                 else if (remainingFree > LvalFreeMapLeavesAtOrBelow)
                 {
