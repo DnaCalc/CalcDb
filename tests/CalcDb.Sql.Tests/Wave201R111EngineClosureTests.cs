@@ -402,12 +402,21 @@ public sealed class Wave201R111EngineClosureTests
             Assert.Equal([82, 81, 71, 72, 61, 62, 51, 52, 41, 42, 31, 32, 21, 22, 11, 12, 13, 23, 33, 43, 53, 63, 73, 83], walkIds);
         }
 
-        // Multi-page A.K < B.K WHERE A.ID + 1 = B.ID stays honestly refused as NotModelled.RowOrder because
-        // len-series-sharp-s-accdb q751 rotates [Page 2 (52..72), Page 3 (73..83), Page 1 (11..51)] without kept page bytes.
-        using BoundSelect ltPlan = Prepare(db, "SELECT A.ID, B.ID FROM LD AS A INNER JOIN LD AS B ON A.K < B.K WHERE A.ID + 1 = B.ID");
-        using SelectCursor ltCur = Open(ltPlan, db, ResultKind.Snapshot);
-        Assert.False(ltCur.Read(0, out _, out SqlFailure? ltFail));
-        Assert.Equal("NotModelled.RowOrder", ltFail?.NotModelled);
+        // Multi-page A.K < B.K WHERE A.ID + 1 = B.ID emits ascending physical OwnedMap scan order on both LD and LD_A
+        // (evidence/r-q111-ready-gate/sort-multipage-len-series-and-memo-alter-keep-pages-accdb-mdb 63802b5fea.a1 calls
+        // 61/70/302/306 and evidence/r-q112-ready-gate/len-series-sharp-s-owned-map-and-order-accdb).
+        (int, int)[] expectedLt =
+        [
+            (11, 12), (12, 13), (21, 22), (22, 23), (31, 32), (32, 33), (41, 42), (42, 43),
+            (51, 52), (52, 53), (61, 62), (62, 63), (71, 72), (72, 73), (81, 82), (82, 83),
+        ];
+        foreach (string tblName in new[] { "LD", "LD_A" })
+        {
+            using BoundSelect ltPlan = Prepare(db, $"SELECT A.ID, B.ID FROM {tblName} AS A INNER JOIN {tblName} AS B ON A.K < B.K WHERE A.ID + 1 = B.ID");
+            using SelectCursor ltCur = Open(ltPlan, db, ResultKind.Snapshot);
+            (int, int)[] actualLt = [.. Drain(ltCur).Select(r => ((int)r[0]!, (int)r[1]!))];
+            Assert.Equal(expectedLt, actualLt);
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -415,22 +424,23 @@ public sealed class Wave201R111EngineClosureTests
     // -------------------------------------------------------------------------
 
     [Fact]
-    public void R_crash_1_kill_mdb_lv_replace_seq12_stays_honestly_refused_until_committed_bytes_are_probed()
+    public void R_crash_1_kill_mdb_lv_replace_seq12_matches_r_q112_committed_bytes()
     {
-        // Gate 4 honesty check: evidence/r-crash-1-kill/mdb-kill-lv-replace-ace-first (8df8a49cec.a1) and
-        // evidence/r-crash-1-kill/mdb-kill-lv-replace-compact-first (90bb102222.a1) terminate before ACE flushes
-        // dirty pages (files[before-open] == files[before-kill] == 8fd13bd956e2), so zero post-UPDATE bytes exist
-        // for Jet 4 MDB full-LVAL-page (!inFreeMap) removal on page 23. Keep refused by name until probed.
-        const string sha = "8fd13bd956e292f2dba1f452d943ab502dde06e9a00ad2d65c847680eb8d3741";
-        byte[] mdbBytes = ArtifactStore.ForRepository(SqlFixture.Root()).ReadAll(sha);
-        using var db = new WritableSqlFixture(mdbBytes);
-        byte[] before = db.Image.Snapshot();
+        // evidence/r-q112-ready-gate/mdb-lv-replace-full-page-committed-mdb (r-q112-mdb-lv-replace.a1.json):
+        // committed Jet 4 MDB full-LVAL-page (!inFreeMap) Memo replacement removes slot 0 from page 23
+        // (free 74 -> 1074 >= 264), returns page 23 to LV FreeMap (page 20 offset 3758: 00 -> 80), and
+        // chains pages 49..68 into LV OwnedMap.
+        Dictionary<string, byte[]> snaps = ReadKeptSnapshots("r-q112-ready-gate", "mdb-lv-replace-full-page-committed-mdb");
+        using var db = new WritableSqlFixture(snaps["h0"]);
         string big = new('L', 40000);
         ActionOutcome res = ActionExecutor.Execute($"UPDATE T SET M = '{big}' WHERE ID = 1", db, options: 128);
-        Assert.False(res.Succeeded);
-        Assert.Equal(SqlFailureKind.NotModelled, res.Failure?.Kind);
-        Assert.Contains("not in the long-value free map", res.Failure!.Message, StringComparison.Ordinal);
-        Assert.Equal(before, db.Image.Snapshot());
+        Assert.True(res.Succeeded, res.Failure?.ToString());
+        (MutationOpen closeOpen, string? closeDetail) = db.Workspace.PublishCloseCommit(db.Cache);
+        Assert.Equal(MutationOpen.None, closeOpen);
+        Assert.Null(closeDetail);
+
+        NativeImageVerdict verdict = NativeImageComparison.Compare(snaps["h2"], db.Image.Snapshot(), D);
+        Assert.True(verdict.Findings.Count == 0, $"r-q112-mdb-lv-replace h2 findings: {string.Join("; ", verdict.Findings)}");
     }
 
     [Theory]

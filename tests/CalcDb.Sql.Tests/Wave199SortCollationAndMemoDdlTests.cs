@@ -98,6 +98,7 @@ public sealed class Wave199SortCollationAndMemoDdlTests
         Assert.True(ActionExecutor.Execute("CREATE TABLE L2 (ID LONG CONSTRAINT PK_L2 PRIMARY KEY, K TEXT(255))", db).Succeeded);
         Assert.True(ActionExecutor.Execute("CREATE TABLE NoPk (ID LONG, K TEXT(255))", db).Succeeded);
         Assert.True(ActionExecutor.Execute("CREATE TABLE MultiPage (ID LONG CONSTRAINT PK_MP PRIMARY KEY, K TEXT(255))", db).Succeeded);
+        Assert.True(ActionExecutor.Execute("CREATE TABLE FourPage (ID LONG CONSTRAINT PK_FP PRIMARY KEY, K TEXT(255))", db).Succeeded);
 
         for (int i = 1; i <= 5; i++)
         {
@@ -106,15 +107,26 @@ public sealed class Wave199SortCollationAndMemoDdlTests
             Assert.True(ActionExecutor.Execute($"INSERT INTO L2 VALUES ({i}, '{k}')", db).Succeeded);
             Assert.True(ActionExecutor.Execute($"INSERT INTO NoPk VALUES ({i}, '{k}')", db).Succeeded);
         }
-        // Populate MultiPage past 1 data page (24 x 255-char rows -> 3 pages, matching len-series LD).
-        string pad = new('a', 250);
+        // Populate MultiPage to 3 data pages / 24 rows (recorded by r-q111/r-q112 len-series LD) and
+        // FourPage past 3 pages / 24 rows (unrecorded neighbour).
+        string pad3 = new('a', 190);
         for (int i = 1; i <= 24; i++)
         {
-            Assert.True(ActionExecutor.Execute($"INSERT INTO MultiPage VALUES ({i}, '{pad}{i:00}')", db).Succeeded);
+            Assert.True(ActionExecutor.Execute($"INSERT INTO MultiPage VALUES ({i}, '{pad3}{i:00}')", db).Succeeded);
+        }
+        string pad4 = new('a', 250);
+        for (int i = 1; i <= 30; i++)
+        {
+            Assert.True(ActionExecutor.Execute($"INSERT INTO FourPage VALUES ({i}, '{pad4}{i:00}')", db).Succeeded);
         }
 
-        // 1. Multi-page (> 1 page) stays refused (len-series-sharp-s-accdb empirically rotates Page 2+3 ahead of Page 1).
-        AssertRowOrderRefused(db, "SELECT A.ID, B.ID FROM MultiPage AS A INNER JOIN MultiPage AS B ON A.K < B.K WHERE A.ID + 1 = B.ID", ResultKind.Snapshot);
+        // 1. Multi-page <= 3 pages / <= 24 rows is admitted in ascending physical OwnedMap scan order
+        //    (evidence/r-q112-ready-gate/len-series-sharp-s-owned-map-and-order-accdb), while > 3 pages / > 24 rows stays refused.
+        Assert.Equal(3, UsageMaps.Pages(new PageSource(db.Cache), FormatDescriptor.Jet4Family, db.Table("MultiPage")!.OwnedMap, db.Image.PageCount, out _)!.Count);
+        Assert.True(UsageMaps.Pages(new PageSource(db.Cache), FormatDescriptor.Jet4Family, db.Table("FourPage")!.OwnedMap, db.Image.PageCount, out _)!.Count > 3);
+        (int, int)[] mpPairs = ReadIntPairs(db, "SELECT A.ID, B.ID FROM MultiPage AS A INNER JOIN MultiPage AS B ON A.K < B.K WHERE A.ID + 1 = B.ID", ResultKind.Snapshot);
+        Assert.Equal(Enumerable.Range(1, 23).Select(i => (i, i + 1)).ToArray(), mpPairs);
+        AssertRowOrderRefused(db, "SELECT A.ID, B.ID FROM FourPage AS A INNER JOIN FourPage AS B ON A.K < B.K WHERE A.ID + 1 = B.ID", ResultKind.Snapshot);
         // 2. Dynaset stays refused.
         AssertRowOrderRefused(db, "SELECT A.ID, B.ID FROM L AS A INNER JOIN L AS B ON A.K < B.K WHERE A.ID + 1 = B.ID", ResultKind.Dynaset);
         // 3. Non-invariant WHERE (multiple matches per outer row where (A,B) != (B,A) order) stays refused.
@@ -145,7 +157,9 @@ public sealed class Wave199SortCollationAndMemoDdlTests
         }
         AssertRowOrderRefused(db, "SELECT A.ID, B.ID FROM LDesc AS A INNER JOIN LDesc AS B ON A.K > B.K WHERE A.ID + 1 = B.ID", ResultKind.Snapshot);
         AssertRowOrderRefused(db, "SELECT A.ID, B.ID FROM LDesc AS A INNER JOIN LDesc AS B ON B.K < A.K WHERE A.ID + 1 = B.ID", ResultKind.Snapshot);
-        // 9. Table whose PK order diverges from physical RowId order stays refused.
+        // 9. Table whose intra-page PK order diverges from physical RowId order stays refused
+        //    (evidence/r-q112-ready-gate/len-series-sharp-s-owned-map-and-order-accdb records inter-page non-monotonic
+        //    OwnedMap {65, 66, 71} with strictly ascending PK within each page, not intra-page reverse PK).
         Assert.True(ActionExecutor.Execute("CREATE TABLE RevPk (ID LONG CONSTRAINT PK_RP PRIMARY KEY, K TEXT(255))", db).Succeeded);
         Assert.True(ActionExecutor.Execute("INSERT INTO RevPk VALUES (5, 'e')", db).Succeeded);
         Assert.True(ActionExecutor.Execute("INSERT INTO RevPk VALUES (4, 'd')", db).Succeeded);

@@ -3935,7 +3935,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
         {
             releasedAtClose ??= [];
             bool replacedByChain = newChainPhysicalCols is not null && newChainPhysicalCols.Contains(oldColumn.PhysicalNumber);
-            if (!RemoveLongValue(oldColumn, oldField, allocator, seen, longValueEdits, clearedFreeLvalPages, out failure, releasedAtClose: releasedAtClose, allowEmptyUpdateSingleLvalReleaseAtClose: inStatement && !inExplicitTransaction && replacedByChain, allowChainedOleFree: true))
+            if (!RemoveLongValue(oldColumn, oldField, allocator, seen, longValueEdits, clearedFreeLvalPages, out failure, releasedAtClose: releasedAtClose, allowEmptyUpdateSingleLvalReleaseAtClose: inStatement && !inExplicitTransaction && replacedByChain, allowChainedOleFree: true, allowMdbFullMemoFreeMapReturn: inStatement && replacedByChain))
             {
                 failure = $"field {oldColumn.Name} of row {row.Root}: {failure}";
                 return null;
@@ -4617,9 +4617,11 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
     /// nothing; UPDATE: <c>lv-free-timing-update-chain-*</c>, <c>lv-op-chain-*</c>, where <see cref="RewrittenRow"/>
     /// also takes the 4-byte page-1 reservation returned at Close).</item>
     /// </list>
-    /// Refused by name (the notes' Open items): MDB non-Memo non-top single LVAL row deletion, emptying an LVAL page,
-    /// removing a single LVAL row from a page not in the LV free map, and chain pages that are shared, not in the LV
-    /// owned map, or in the LV free map.
+    /// Refused by name (the notes' Open items): MDB non-Memo non-top single LVAL row deletion, MDB non-top single LVAL
+    /// row deletion from a full (!inFreeMap) page, emptying a full (!inFreeMap) LVAL page, removing a single LVAL row
+    /// from a page not in the LV free map outside recorded ACCDB (<c>evidence/r-q75-lab-ready-gate/mdb-readonly-rollback-large-dynaset-and-lval-accdb</c>)
+    /// and Jet 4 MDB chain-replacing SQL UPDATE top-slot Memo (<c>evidence/r-q112-ready-gate/mdb-lv-replace-full-page-committed-mdb</c>)
+    /// cases, and chain pages that are shared, not in the LV owned map, or in the LV free map.
     /// </summary>
     private bool RemoveLongValue(
         ColumnDescriptor c,
@@ -4635,7 +4637,8 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
         bool allowEmptySingleLvalReleaseAtClose = false,
         bool allowEmptyMemoSingleLvalReleaseAtClose = false,
         bool allowEmptyUpdateSingleLvalReleaseAtClose = false,
-        bool allowChainedOleFree = false)
+        bool allowChainedOleFree = false,
+        bool allowMdbFullMemoFreeMapReturn = false)
     {
         if (LongValuePlan.Inspect(storedField, out failure) is not { } plan)
         {
@@ -4663,7 +4666,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
             }
             bool clearedInSameOp = clearedFreeLvalPages is not null && clearedFreeLvalPages.Contains(loc.Page);
             bool inFreeMap = free.Contains(loc.Page) && !clearedInSameOp;
-            if (!inFreeMap && (catalogDelete || !isAccdb || clearedInSameOp))
+            if (!inFreeMap && (catalogDelete || clearedInSameOp || (!isAccdb && (!allowMdbFullMemoFreeMapReturn || c.TypeCode != NativeTypes.Memo || c.CalculatedResultType is not null))))
             {
                 failure = $"single-row LVAL page {loc.Page} is not in the long-value free map: whether removing a row returns it to the free map is not recorded (R-FMT-2 LV form selection and Overflow / deletion Open)";
                 return false;
@@ -4684,6 +4687,11 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
             }
             if (DataPages.CheckedSlot(copy, loc.Row, _d, out failure) is not { } target)
             {
+                return false;
+            }
+            if (!catalogDelete && !isAccdb && !inFreeMap && target.End != _d.PageSize)
+            {
+                failure = $"single-row LVAL slot {loc.Row} on full page {loc.Page} is not the top row (end {target.End} != {_d.PageSize}): deleting a non-top single LVAL row from a full Jet 4 MDB page outside the long-value free map is not recorded (R-FMT-2 LV form selection and Overflow / deletion Open)";
                 return false;
             }
             // evidence/r-q109-ready-gate/sort-memo-indexing-and-collation-corners-accdb-mdb (88d96758fb.a1 h64_0 -> h64_1
@@ -4753,18 +4761,26 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
                 failure = null;
                 return true;
             }
-            if (!catalogDelete && isAccdb && !inFreeMap)
+            if (!catalogDelete && !inFreeMap)
             {
                 int remainingFree = (int)_d.DataPage.FreeCount.Read(copy);
                 if (remainingFree >= LvalFreeMapStaysAtOrAbove)
                 {
-                    // evidence/r-q75-lab-ready-gate/mdb-readonly-rollback-large-dynaset-and-lval-accdb (1ca78a405e.a1 pa2 page 43/46):
-                    // deleting non-top single-row LVAL slot(s) from a full ACCDB LVAL page returns the page to the LV free map once >= 264B are free.
+                    // evidence/r-q75-lab-ready-gate/mdb-readonly-rollback-large-dynaset-and-lval-accdb (1ca78a405e.a1 pa2 page 43/46)
+                    // and evidence/r-q112-ready-gate/mdb-lv-replace-full-page-committed-mdb (r-q112-mdb-lv-replace.a1.json
+                    // after-close / commit-after-close page 20 offset 3758 00->80, page 23 free 74->1074):
+                    // deleting a non-emptying single-row LVAL slot from a full ACCDB LVAL page or a full Jet 4 MDB Memo
+                    // LVAL page returns the page to the LV free map once >= 264B are free.
                     if (!TryApplyMapBit(maps.FreeMap, loc.Page, seen, edits, allocator: null, out failure, member: true))
                     {
                         failure = $"the long-value free map: {failure}";
                         return false;
                     }
+                }
+                else if (!isAccdb)
+                {
+                    failure = $"LVAL page {loc.Page} after slot deletion would keep {remainingFree} free bytes (< {LvalFreeMapStaysAtOrAbove}): whether a full Jet 4 MDB Memo LVAL page with fewer than {LvalFreeMapStaysAtOrAbove} free bytes rejoins or stays out of the long-value free map is not recorded (R-FMT-2 LV form selection and Map ownership Open)";
+                    return false;
                 }
                 else if (remainingFree > LvalFreeMapLeavesAtOrBelow)
                 {
