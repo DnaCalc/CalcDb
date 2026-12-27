@@ -1219,33 +1219,37 @@ public sealed partial class SchemaWriterTests
 
         // 1. MSysObjects.LvProp free map: after one 2-field DAO table claims page 44, a second 2-field DAO
         //    table reuses that 1 free LVAL page (evidence/r-q49-dt2-draftprops/draft-field-defaults-accdb),
-        //    whereas a free map holding 2+ pages is refused in Check before Commit 1 and writes zero bytes.
+        //    and up to 2 concurrent free LVAL pages are admitted (evidence/r-q113-ready-gate/msys-objects-lvprop-shared-spill-accdb),
+        //    whereas a free map holding 3+ pages is refused in Check before Commit 1 and writes zero bytes.
         using (var session = new Session(fixture))
         {
             session.Create(new("T1", [Long("a"), Long("b")], SchemaRoute.Dao), 1, 2);
             session.Create(new("T2", [Long("a"), Long("b")], SchemaRoute.Dao), 3, 4);
             Assert.Equal(47 * D.PageSize, session.File.Snapshot().Length);
 
-            byte[] twoFree = session.File.Snapshot();
+            byte[] threeFree = session.File.Snapshot();
             CatalogSnapshot cat = CatalogBootstrap.Open(session.Cache, D, session.Pages, out _)!;
             ColumnDescriptor lvPropCol = cat.ObjectTable.Columns.Single(c => c.Name == "LvProp");
             var lvMaps = cat.ObjectTable.LongValueMaps.Single(m => m.PhysicalNumber == lvPropCol.PhysicalNumber);
-            Span<byte> mapPage = twoFree.AsSpan((int)lvMaps.FreeMap.Page * D.PageSize, D.PageSize);
+            Span<byte> mapPage = threeFree.AsSpan((int)lvMaps.FreeMap.Page * D.PageSize, D.PageSize);
             SlotView mapSlot = DataPages.CheckedSlot(mapPage, lvMaps.FreeMap.Row, D, out _)!.Value;
             Span<byte> mapDecl = mapPage.Slice(mapSlot.Start, mapSlot.Length);
             uint firstPage = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(mapDecl.Slice(1, 4));
-            int extraBit = (int)(45u - firstPage);
-            mapDecl[D.Map.InlineBitmapOffset + (extraBit / 8)] |= (byte)(1 << (extraBit % 8));
+            foreach (uint extraPage in (uint[])[45u, 46u])
+            {
+                int extraBit = (int)(extraPage - firstPage);
+                mapDecl[D.Map.InlineBitmapOffset + (extraBit / 8)] |= (byte)(1 << (extraBit % 8));
+            }
 
-            using var twoFreeSession = new Session(twoFree);
-            SchemaRefusal? check = twoFreeSession.Writer().Check(new("T3", [Long("a"), Long("b")], SchemaRoute.Dao));
+            using var threeFreeSession = new Session(threeFree);
+            SchemaRefusal? check = threeFreeSession.Writer().Check(new("T3", [Long("a"), Long("b")], SchemaRoute.Dao));
             Assert.NotNull(check);
             Assert.Null(check.Value.Error);
             Assert.Contains("free map", check.Value.NotWritten);
-            SchemaOutcome third = twoFreeSession.Writer().CreateTable(twoFreeSession.Workspace, new("T3", [Long("a"), Long("b")], SchemaRoute.Dao), 5, 6);
+            SchemaOutcome third = threeFreeSession.Writer().CreateTable(threeFreeSession.Workspace, new("T3", [Long("a"), Long("b")], SchemaRoute.Dao), 5, 6);
             Assert.False(third.PublishedAny);
             Assert.NotNull(third.Refused?.NotWritten);
-            Assert.Equal(twoFree, twoFreeSession.File.Snapshot());
+            Assert.Equal(threeFree, threeFreeSession.File.Snapshot());
         }
 
         // 2. Worst-case allocation reaching page 512 (inline map limit): point page 1's global free map at
