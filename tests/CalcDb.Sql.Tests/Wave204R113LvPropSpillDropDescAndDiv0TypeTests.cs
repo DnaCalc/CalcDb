@@ -352,6 +352,20 @@ public sealed class Wave204R113LvPropSpillDropDescAndDiv0TypeTests
             Assert.NotNull(txnSpillRef.Refused?.NotWritten);
             Assert.Contains("choosing among multiple free MSysObjects.LvProp LVAL pages", txnSpillRef.Refused.Value.NotWritten);
             db.Workspace.Rollback();
+            // 1f. Spilling past 2 concurrent non-fitting FreeMap pages (allocating a 3rd FreeMap LVAL page) stays refused by name.
+            // Page 44 has 554 B free and page 59 has 3575 B free; around field 36 the live prior step (~1850 B) leaves ~1723 B free on page 59
+            // (both pages stay in FreeMap) while the next step (~1900 B <= 3816 B) fits neither page.
+            var thirdPageFields = Enumerable.Range(1, 40)
+                .Select(n => new NewField($"ColThirdPage_{n:000}", NewFieldType.Long, Size: 4, Required: false))
+                .ToArray();
+            SchemaOutcome thirdPageRef = db.OpenSchemaWriter(out _)!.CreateTable(
+                db.Workspace,
+                new CreateTableRequest("ThirdFreeMap", thirdPageFields, Route: SchemaRoute.Dao),
+                oaBits,
+                oaBits);
+            Assert.False(thirdPageRef.Succeeded);
+            Assert.NotNull(thirdPageRef.Refused?.NotWritten);
+            Assert.Contains("3rd concurrent MSysObjects.LvProp LVAL page is not recorded", thirdPageRef.Refused.Value.NotWritten);
         }
 
         // 2. Jet 4 MDB shared MSysObjects.LvProp LVAL page spill stays refused by name.

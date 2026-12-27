@@ -3366,6 +3366,10 @@ public sealed partial class SchemaWriter
                 int slots = (int)_d.DataPage.RowCount.Read(sharedBytes);
                 int free = (int)_d.DataPage.FreeCount.Read(sharedBytes);
                 int otherLive = pageDataCapacity - (slots * _d.DataPage.SlotEntryBytes) - free;
+                if (otherLive <= 0)
+                {
+                    return new SchemaRefusal(null, $"MSysObjects.LvProp shared LVAL page {fp} holds no live bytes ({otherLive}): reusing an empty free-map LVAL page is not recorded");
+                }
                 simPages.Add(new SimLvalPage(fp, isExisting: true, inFreeMap: true, slots, free, otherLive));
             }
             int currentPageIdx = -1;
@@ -3401,9 +3405,13 @@ public sealed partial class SchemaWriter
                 withRoom.Sort((a, b) => simPages[a].Page.CompareTo(simPages[b].Page));
 
                 int targetIdx = -1;
-                if (withRoom.Count >= 3)
+                if (inFreeIndices.Count >= 3)
                 {
-                    return new SchemaRefusal(null, $"MSysObjects.LvProp free map has {withRoom.Count} pages with room for {routeLabel} step {k + 1} ({step.FieldName}): choosing among 3 or more free MSysObjects.LvProp LVAL pages is not recorded");
+                    return new SchemaRefusal(null, $"MSysObjects.LvProp free map holds {inFreeIndices.Count} pages for {routeLabel} step {k + 1} ({step.FieldName}): choosing among 3 or more free MSysObjects.LvProp LVAL pages is not recorded");
+                }
+                if (withRoom.Count == 0 && inFreeIndices.Count >= 2)
+                {
+                    return new SchemaRefusal(null, $"MSysObjects.LvProp free map already holds {inFreeIndices.Count} non-fitting pages for {routeLabel} step {k + 1} ({step.FieldName}): allocating a 3rd concurrent MSysObjects.LvProp LVAL page is not recorded");
                 }
                 if (withRoom.Count == 2)
                 {
@@ -3486,7 +3494,7 @@ public sealed partial class SchemaWriter
                 if (currentPageIdx >= 0 && targetIdx != currentPageIdx)
                 {
                     SimLvalPage old = simPages[currentPageIdx];
-                    if (!old.IsExisting && old.OtherLiveBytes == 0)
+                    if (old.OtherLiveBytes == 0)
                     {
                         old.Retired = true;
                         old.InFreeMap = false;
@@ -4376,7 +4384,7 @@ public sealed partial class SchemaWriter
             AcceptOutcome step = workspace.AcceptSchemaChange(
                 _cache,
                 ObjectSemantics,
-                p => CompileDaoPropertyStep(p, objectRow, propStep, dateUpdateBits, published, sessionReserved: stepReserved, useSessionExtentReservation: false, allowSharedLvalPage: request.Route == SchemaRoute.Dao || exclusiveSession || daoWithDraftIndexes || isAdox, out extent, allowSharedLvalSpill: allowDaoSharedLvalSpill));
+                p => CompileDaoPropertyStep(p, objectRow, propStep, dateUpdateBits, published, sessionReserved: stepReserved, useSessionExtentReservation: false, allowSharedLvalPage: request.Route == SchemaRoute.Dao || exclusiveSession || daoWithDraftIndexes || isAdox, out extent, allowSharedLvalSpill: allowDaoSharedLvalSpill, reusableExtentSession: !isAdox && workspace.Depth == 0 && !exclusiveSession && workspace.HasReusableExtentSession(_cache)));
             bool stepOk = workspace.Depth > 0 ? step.Accepted : Published(step);
             if (!stepOk)
             {
@@ -12890,16 +12898,20 @@ public sealed partial class SchemaWriter
             { Form: LongValueForm.SingleRow } => workspace.Depth > 0,
             _ => true,
         };
+        // evidence/r-lock-3-4-txn/read-schema-held-descriptors (f506c177f9.a1.json participant b calls 35-37, 44):
+        // ACCDB depth-0 SQL DROP TABLE on a plain non-complex table with ObjectValues("") containing user Description succeeds.
         bool unrecordedLvSection = dropLvMaps.Any(m =>
             m.Kind != PropertySectionKind.ColumnValues
             && !(m.Kind == PropertySectionKind.ObjectValues
                 && m.MapName.Length == 0
-                && m.Properties.All(p =>
-                    (hasComplexColumns && string.Equals(p.Name, "AppendOnly", StringComparison.Ordinal))
-                    || (!isJet4Mdb
+                && m.Properties.Count > 0
+                && ((hasComplexColumns
+                        && m.Properties.All(p => string.Equals(p.Name, "AppendOnly", StringComparison.Ordinal)))
+                    || (!hasComplexColumns
+                        && !isJet4Mdb
                         && workspace.Depth == 0
                         && request.Route == SchemaRoute.Sql
-                        && string.Equals(p.Name, "Description", StringComparison.Ordinal)))));
+                        && m.Properties.All(p => string.Equals(p.Name, "Description", StringComparison.Ordinal))))));
         if (externalLvalBlocked || unrecordedLvSection)
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"DROP TABLE of '{entry.Name}' with external MSysObjects.LvProp LVAL pages or non-ColumnValues LvProp sections (e.g. CheckConstraints) is not recorded"), default, _pageCount);
@@ -16793,11 +16805,12 @@ public sealed partial class SchemaWriter
         bool useSessionExtentReservation,
         bool allowSharedLvalPage,
         out ulong extent,
-        bool allowSharedLvalSpill = false)
+        bool allowSharedLvalSpill = false,
+        bool reusableExtentSession = false)
     {
         extent = currentExtent;
         var work = new Work(p);
-        var allocator = new PageAllocator(_cache, _d, currentExtent, sessionReserved);
+        var allocator = new PageAllocator(_cache, _d, currentExtent, sessionReserved, reusableExtentSession: reusableExtentSession);
         List<uint> releasedAtClose = [];
         List<uint> reservedExtentPages = [];
         if (!ApplyObjectProperties(
@@ -16815,6 +16828,11 @@ public sealed partial class SchemaWriter
             allowSharedLvalSpill: allowSharedLvalSpill))
         {
             return work.NotWritten();
+        }
+        if (allocator.NewlyReservedExtentPages.Count > 0)
+        {
+            reservedExtentPages.AddRange(allocator.NewlyReservedExtentPages);
+            releasedAtClose.AddRange(allocator.NewlyReservedExtentPages);
         }
         extent = PageAllocator.ExtentOf(_cache, Math.Max(currentExtent, allocator.ExtentPages), p.Overlay);
         return work.Change(
@@ -24509,9 +24527,14 @@ public sealed partial class SchemaWriter
                 }
             }
         }
-        if (withRoom.Count >= 3)
+        if (lvalFree.Count >= 3)
         {
-            work.Fail($"{withRoom.Count} MSysObjects.LvProp LVAL free-map pages have room ({string.Join(", ", withRoom.Select(p => $"page {p.Page}: {p.FreeBytes}B"))}): choosing among 3 or more free MSysObjects.LvProp LVAL pages is not recorded");
+            work.Fail($"MSysObjects.LvProp LVAL free map holds {lvalFree.Count} pages ({string.Join(", ", lvalFree)}): choosing among 3 or more free MSysObjects.LvProp LVAL pages is not recorded");
+            return false;
+        }
+        if (withRoom.Count == 0 && lvalFree.Count >= 2)
+        {
+            work.Fail($"MSysObjects.LvProp LVAL free map already holds {lvalFree.Count} non-fitting pages ({string.Join(", ", lvalFree)}): allocating a 3rd concurrent MSysObjects.LvProp LVAL page is not recorded");
             return false;
         }
         if (withRoom.Count == 2)
