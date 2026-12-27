@@ -2780,6 +2780,20 @@ internal sealed unsafe class WorkspaceObject : DaoObject
                 "NotModelled.CreateLocale",
                 $"CreateDatabase with invalid-locale sentinel 0xFFFF and Option=256 ('{locale}') is not recorded"));
         }
+        if (sortOrder == NewDatabaseRequest.UnsupportedLang9999Sort
+            && (format != FileFormat.Ace2007
+                || requestedOption256
+                || password is not null
+                || encryptJet4
+                || !hasCodePage
+                || !hasCountry
+                || parsedCodePage != NewDatabaseRequest.WesternCodePage
+                || parsedCountry != 0))
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.CreateLocale",
+                $"CreateDatabase with unsupported-OS sentinel locale '{locale}': only ACCDB Option=128/omitted ';LANGID=0x9999;CP=1252;COUNTRY=0' without password is recorded"));
+        }
         if (sortOrder == NewDatabaseRequest.GermanPhonebookSort
             && (requestedOption256 || !hasCodePage || !hasCountry || parsedCodePage != 1252 || parsedCountry != 0))
         {
@@ -3011,6 +3025,7 @@ internal sealed unsafe class WorkspaceObject : DaoObject
             0x0804 => NewDatabaseRequest.ChineseSimplifiedSort,    // evidence/r-q101-ready-gate/sort-remaining-locales-and-collations-accdb-mdb (6c8cade405.a1)
             0x0412 => NewDatabaseRequest.KoreanSort,               // evidence/r-q101-ready-gate/sort-remaining-locales-and-collations-accdb-mdb (6c8cade405.a1)
             0xFFFF => NewDatabaseRequest.InvalidLocaleSort,        // r-q62-ready-gate (bad-ffff-cp1), r-q101-ready-gate (6c8cade405.a1 calls 4-19)
+            0x9999 => NewDatabaseRequest.UnsupportedLang9999Sort,  // evidence/r-q109-ready-gate/sort-memo-indexing-and-collation-corners-accdb-mdb (88d96758fb.a1 calls 6-15), evidence/r-q101-ready-gate/sort-remaining-locales-and-collations-accdb-mdb (6c8cade405.a1 calls 31-33)
             _ => null,
         };
         if (matched is { } resolved)

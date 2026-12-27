@@ -2503,8 +2503,12 @@ internal static class ColumnFacts
             return true;
         }
         // Byte +2 of column.TypeInfo is the sort descriptor Reserved byte (e.g. 1 for German Phonebook 0x00010407);
-        // byte +3 is Version (1 for ACE 2010 General). Field.CollatingOrder for non-zero Reserved is unrecorded.
-        if (column.TypeCode is NativeTypes.Text or NativeTypes.Memo && ((column.TypeInfo >> 16) & 0xFF) != 0)
+        // byte +3 is Version (1 for ACE 2010 General). Field.CollatingOrder for non-zero Reserved and for the
+        // unsupported-OS 0x9999 sentinel (evidence/r-q109-ready-gate/sort-memo-indexing-and-collation-corners-accdb-mdb
+        // 88d96758fb.a1 records only Database.CollatingOrder = 39065, not Field.CollatingOrder) is unrecorded.
+        if (column.TypeCode is NativeTypes.Text or NativeTypes.Memo
+            && (((column.TypeInfo >> 16) & 0xFF) != 0
+                || (ushort)column.TypeInfo == LocaleTextKeys.UnsupportedLang9999Id))
         {
             collatingOrder = 0;
             return false;

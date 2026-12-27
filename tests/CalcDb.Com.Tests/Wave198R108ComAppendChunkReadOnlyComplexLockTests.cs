@@ -2,6 +2,7 @@ using CalcDb.Com.Ado;
 using CalcDb.Com.Com;
 using CalcDb.Com.Dao;
 using CalcDb.Com.Declarations;
+using CalcDb.Evidence;
 using CalcDb.Foundation;
 using CalcDb.Values;
 using System.Runtime.InteropServices;
@@ -286,6 +287,55 @@ public sealed unsafe class Wave198R108ComAppendChunkReadOnlyComplexLockTests : C
         finally
         {
             Ok(Method(cn, "Close"));
+        }
+
+        AssertTableTRowsMatchKeptSnapshot(path, isMdb ? "hm1" : "ha1");
+
+        // Negative boundaries for server keyset Memo odd-byte UI1 failure and truly-NULL Memo GetChunk:
+        ConnectionObject cnNeg = OpenAce(path);
+        try
+        {
+            AdoRecordsetObject rkNeg = CreateAdoRecordset();
+            Ok(Put(rkNeg, "CursorLocation", 2));
+            Ok(Method(rkNeg, "Open", "SELECT ID, B, M FROM T ORDER BY ID", cnNeg, 1, 3, 1));
+            try
+            {
+                DispatchObject flds = Recover<DispatchObject>(Ok(Get(rkNeg, "Fields")));
+                AdoFieldObject fId = Recover<AdoFieldObject>(Ok(Get(flds, "Item", "ID")));
+                AdoFieldObject fM = Recover<AdoFieldObject>(Ok(Get(flds, "Item", "M")));
+
+                // Move to row 6 (ID=6, M=NULL): GetChunk on a truly NULL Memo stays refused by name.
+                while (Int32Value(Ok(Get(fId, "Value"))) != 6)
+                {
+                    Ok(Method(rkNeg, "MoveNext"));
+                }
+                AssertNotModelled(Method(fM, "GetChunk", 16), "NotModelled.AdoGetChunkMemoNullOrEmpty");
+
+                // Odd-byte UI1 Memo failure during AddNew refuses mid-edit Value read, Value put, and subsequent AppendChunk.
+                Ok(Method(rkNeg, "AddNew"));
+                Ok(Put(fId, "Value", 99));
+                Failure oddErr = Fail(Method(fM, "AppendChunk", new byte[] { 0x41, 0x00, 0x42 }));
+                Assert.Equal(HResultFail, oddErr.Scode);
+                AssertNotModelled(Get(fM, "Value"), "NotModelled.AdoFieldAppendChunkArg");
+                AssertNotModelled(Put(fM, "Value", "x"), "NotModelled.AdoFieldPutAfterAppendChunk");
+                AssertNotModelled(Method(fM, "AppendChunk", "x"), "NotModelled.AdoFieldAppendChunkArg");
+                Ok(Method(rkNeg, "CancelUpdate"));
+
+                // Odd-byte UI1 Memo after a prior valid chunk stays refused by name.
+                Ok(Method(rkNeg, "AddNew"));
+                Ok(Put(fId, "Value", 100));
+                Ok(Method(fM, "AppendChunk", "Hi"));
+                AssertNotModelled(Method(fM, "AppendChunk", new byte[] { 0x41, 0x00, 0x42 }), "NotModelled.AdoFieldAppendChunkArg");
+                Ok(Method(rkNeg, "CancelUpdate"));
+            }
+            finally
+            {
+                _ = Method(rkNeg, "Close");
+            }
+        }
+        finally
+        {
+            Ok(Method(cnNeg, "Close"));
         }
     }
 
@@ -1157,5 +1207,93 @@ public sealed unsafe class Wave198R108ComAppendChunkReadOnlyComplexLockTests : C
         Failure f = Fail(res);
         Assert.Equal(FailureKind.NotModelled, f.Kind);
         Assert.Contains(expectedName, f.Description, StringComparison.Ordinal);
+    }
+
+    private void AssertTableTRowsMatchKeptSnapshot(string candidatePath, string handleName)
+    {
+        string recordPath = Path.Combine(
+            FindRepoRoot(),
+            "evidence",
+            "r-q108-ready-gate",
+            "ado-appendchunk-and-readonly-actions-accdb-mdb",
+            "r-q108-ready-gate.ado-appendchunk-and-readonly-actions-accdb-mdb.1f936240d0.a1.json");
+        EvidenceRecord record = EvidenceJson.Read<EvidenceRecord>(recordPath);
+        HandleEvent kept = record.Capture!.Events.OfType<HandleEvent>().Last(h =>
+            h.Op == "read" && h.Handle == handleName && h.Success && h.Bytes is not null);
+        string oraclePath = TempPath(Path.GetExtension(candidatePath));
+        File.WriteAllBytes(oraclePath, Convert.FromHexString(kept.Bytes!));
+
+        List<string> oracleRows = ReadTableTRows(oraclePath);
+        List<string> candidateRows = ReadTableTRows(candidatePath);
+        Assert.Equal(oracleRows, candidateRows);
+    }
+
+    private List<string> ReadTableTRows(string dbPath)
+    {
+        var rows = new List<string>();
+        DBEngineObject eng = CreateDaoEngine(fresh: true);
+        DatabaseObject db = Recover<DatabaseObject>(Ok(Method(eng, "OpenDatabase", dbPath, false, true)));
+        try
+        {
+            DispatchObject rs = Recover<DispatchObject>(Ok(Method(db, "OpenRecordset", "SELECT ID, B, M FROM T ORDER BY ID", 4)));
+            try
+            {
+                DispatchObject fields = Recover<DispatchObject>(Ok(Get(rs, "Fields")));
+                DispatchObject fId = Recover<DispatchObject>(Ok(Get(fields, "Item", "ID")));
+                DispatchObject fB = Recover<DispatchObject>(Ok(Get(fields, "Item", "B")));
+                DispatchObject fM = Recover<DispatchObject>(Ok(Get(fields, "Item", "M")));
+                while (!BoolValue(Ok(Get(rs, "EOF"))))
+                {
+                    int id = Int32Value(Ok(Get(fId, "Value")));
+                    CallResult bRes = Ok(Get(fB, "Value"));
+                    VarType bVt = bRes.HasScalar ? (VarType)bRes.Scalar.Vt : bRes.Value!.Type;
+                    string bDesc;
+                    if (bVt == VarType.Null)
+                    {
+                        bRes.Value?.Dispose();
+                        bDesc = "NULL";
+                    }
+                    else
+                    {
+                        bDesc = "0x" + Convert.ToHexStringLower(BytesValue(bRes));
+                    }
+                    CallResult mRes = Ok(Get(fM, "Value"));
+                    VarType mVt = mRes.HasScalar ? (VarType)mRes.Scalar.Vt : mRes.Value!.Type;
+                    string mDesc;
+                    if (mVt == VarType.Null)
+                    {
+                        mRes.Value?.Dispose();
+                        mDesc = "NULL";
+                    }
+                    else
+                    {
+                        mDesc = $"\"{TextValue(mRes)}\"";
+                    }
+                    rows.Add($"ID={id} B={bDesc} M={mDesc}");
+                    Ok(Method(rs, "MoveNext"));
+                }
+            }
+            finally
+            {
+                _ = Method(rs, "Close");
+            }
+        }
+        finally
+        {
+            Ok(Method(db, "Close"));
+        }
+        return rows;
+    }
+
+    private static string FindRepoRoot()
+    {
+        for (string? dir = AppContext.BaseDirectory; dir is not null; dir = Path.GetDirectoryName(dir))
+        {
+            if (File.Exists(Path.Combine(dir, "CalcDb.slnx")))
+            {
+                return dir;
+            }
+        }
+        throw new InvalidOperationException("Repository root not found.");
     }
 }

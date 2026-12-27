@@ -1598,6 +1598,8 @@ public static class NativeImageInspector
             }
 
             // Check index column codecs.
+            bool isMSysObjects = table.FirstPage == MSysObjectsPage;
+            bool isEmptyIndex = decodedRows.Count == 0 && leavesInOrder.All(static l => l.Entries.Length == 0);
             var keyColumns = new ColumnDescriptor[phys.Columns.Count];
             bool allColumnsValid = true;
             string? unmodelledCodecCode = null;
@@ -1618,9 +1620,16 @@ public static class NativeImageInspector
                     // and r-dao-1-err-1/create-workspace-route) encode via LocaleTextKeys.TryEncodeField inside
                     // IndexEntryInsert.EncodeKey; any unrecorded character in a row value resolves below as
                     // NotModelled.SortOrder (Unresolved) rather than a false fault.
+                    // evidence/r-q109-ready-gate/sort-memo-indexing-and-collation-corners-accdb-mdb (88d96758fb.a1
+                    // h9999 lang-9999.accdb): 0x9999/0 (IsCatalogOnlyUnsupportedSentinel) is admitted only on
+                    // MSysObjects (whose ASCII ParentIdName keys use General-Legacy weights) and on empty indexes
+                    // (e.g., T9.IX_S whose INSERTs all failed ACE 3228); non-empty user-table text indexes under
+                    // 0x9999/0 stay refused as NotModelled.SortOrder (Unresolved).
                     bool supportedLocale = codecRefusal == KeyCodecRefusal.SortOrderNotModelled
                         && col.TextSort is { Version: 0 } localeSort
-                        && LocaleTextKeys.IsSupported(localeSort);
+                        && (LocaleTextKeys.IsSupported(localeSort)
+                            || (LocaleTextKeys.IsCatalogOnlyUnsupportedSentinel(localeSort)
+                                && (isMSysObjects || isEmptyIndex)));
                     if (!supportedLocale)
                     {
                         unmodelledCodecCode = codecRefusal == KeyCodecRefusal.SortOrderNotModelled
@@ -1715,10 +1724,16 @@ public static class NativeImageInspector
 
                     if (unmodelledCodecReason is null)
                     {
-                        byte[]? expectedKey = IndexEntryInsert.EncodeKey(keyColumns, phys.Columns, rowValues, out string? keyFail, valuesByColumnOrdinal: true);
+                        byte[]? expectedKey = IndexEntryInsert.EncodeKey(
+                            keyColumns,
+                            phys.Columns,
+                            rowValues,
+                            out string? keyFail,
+                            valuesByColumnOrdinal: true,
+                            allowCatalogUnsupportedSentinel: isMSysObjects);
                         if (expectedKey is null)
                         {
-                            if (TryDescribeUnrecordedLocaleKeyValue(keyColumns, rowValues, out string? sortReason))
+                            if (TryDescribeUnrecordedLocaleKeyValue(keyColumns, rowValues, isMSysObjects, out string? sortReason))
                             {
                                 if (!reportedUnrecordedSortValue)
                                 {
@@ -1812,7 +1827,11 @@ public static class NativeImageInspector
         }
     }
 
-    private static bool TryDescribeUnrecordedLocaleKeyValue(ColumnDescriptor[] keyColumns, NativeValue[] rowValues, out string? reason)
+    private static bool TryDescribeUnrecordedLocaleKeyValue(
+        ColumnDescriptor[] keyColumns,
+        NativeValue[] rowValues,
+        bool allowCatalogUnsupportedSentinel,
+        out string? reason)
     {
         byte[] probe = new byte[1 + LocaleTextKeys.MaxPayloadBytes()];
         for (int c = 0; c < keyColumns.Length; c++)
@@ -1822,7 +1841,7 @@ public static class NativeImageInspector
                 || IndexKeys.CodecFor(col, out KeyCodecRefusal refusal, ascending: true) is not null
                 || refusal != KeyCodecRefusal.SortOrderNotModelled
                 || col.TextSort is not { Version: 0 } sortOrder
-                || !LocaleTextKeys.IsSupported(sortOrder))
+                || !(allowCatalogUnsupportedSentinel ? LocaleTextKeys.IsCatalogSupported(sortOrder) : LocaleTextKeys.IsSupported(sortOrder)))
             {
                 continue;
             }

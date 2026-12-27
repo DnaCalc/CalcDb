@@ -10359,20 +10359,20 @@ internal sealed unsafe class RecordsetObject : AdoObject
             {
                 if (val.Type is VarType.Null or VarType.Empty || val.Pointer->Pointer == 0)
                 {
-                    if ((_effectiveCursorLocation, _effectiveCursorType, _effectiveLockType) == (2, 1, 3))
-                    {
-                        // evidence/r-q108-ready-gate/ado-appendchunk-and-readonly-actions-accdb-mdb
-                        // (1f936240d0.a1 calls 74 ACCDB, 348 Jet 4 MDB): GetChunk on a Null Memo field over
-                        // a server keyset (2, 1, 3) returns VT_NULL.
-                        return CallResult.Of(OwnedVariant.Null());
-                    }
                     return CallResult.Fail(Failure.NotModelled(
                         "NotModelled.AdoGetChunkMemoNullOrEmpty",
-                        $"Field.GetChunk on Null or empty Memo field '{desc.Name}' is not recorded"));
+                        $"Field.GetChunk on Null Memo field '{desc.Name}' is not recorded"));
                 }
                 ReadOnlySpan<char> chars = Bstrs.Chars(val.Pointer->Pointer);
                 if (chars.Length == 0)
                 {
+                    if ((_effectiveCursorLocation, _effectiveCursorType, _effectiveLockType) == (2, 1, 3))
+                    {
+                        // evidence/r-q108-ready-gate/ado-appendchunk-and-readonly-actions-accdb-mdb
+                        // (1f936240d0.a1 calls 74 & ha1 ACCDB, 348 & hm1 Jet 4 MDB): GetChunk on an empty ("")
+                        // Memo field over a server keyset (2, 1, 3) returns VT_NULL.
+                        return CallResult.Of(OwnedVariant.Null());
+                    }
                     return CallResult.Fail(Failure.NotModelled(
                         "NotModelled.AdoGetChunkMemoNullOrEmpty",
                         $"Field.GetChunk on Null or empty Memo field '{desc.Name}' is not recorded"));
