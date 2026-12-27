@@ -305,7 +305,6 @@ public sealed class SelectPopulationTests(SelectPopulationTests.Fixtures fixture
     [InlineData("SELECT DISTINCT ID FROM T UNION SELECT ID FROM T", ResultKind.Dynaset, "NotModelled.QueryRecordCount.UnionCombined")]
     [InlineData("SELECT ID FROM (SELECT ID FROM T) AS S ORDER BY ID", ResultKind.Dynaset, "NotModelled.QueryRecordCount.Subquery")]
     [InlineData("SELECT PA.ID AS PAID, CH.ID AS CHID FROM PA LEFT JOIN CH ON PA.ID = CH.PID", ResultKind.Dynaset, "NotModelled.QueryRecordCount.JoinWithoutOrderBy")]
-    [InlineData("SELECT PA.ID AS PAID, CH.ID AS CHID FROM PA INNER JOIN CH ON PA.ID = CH.PID ORDER BY PA.ID", ResultKind.Dynaset, "NotModelled.QueryRecordCount.JoinKind")]
     [InlineData("SELECT PA.ID AS PAID, CH.ID AS CHID FROM PA RIGHT JOIN CH ON PA.ID = CH.PID ORDER BY CH.ID", ResultKind.Snapshot, "NotModelled.QueryRecordCount.JoinKind")]
     [InlineData("SELECT PA.ID AS PAID, CH.ID AS CHID FROM PA, CH ORDER BY PA.ID, CH.ID", ResultKind.Dynaset, "NotModelled.QueryRecordCount.JoinKind")]
     [InlineData("SELECT DISTINCT PA.ID AS PAID FROM PA LEFT JOIN CH ON PA.ID = CH.PID ORDER BY PA.ID", ResultKind.Dynaset, "NotModelled.QueryRecordCount.JoinCombined")]

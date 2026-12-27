@@ -173,6 +173,7 @@
     "r-q112-ready-gate",
     "r-q113-ready-gate",
     "r-q114-engine-edges",
+    "r-q115-tbo-recordcount-roworder",
     "r-ado-async-pumped",
     "r-sample-rec",
     "r-sort-3c",

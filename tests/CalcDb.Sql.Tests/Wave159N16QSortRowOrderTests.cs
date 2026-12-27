@@ -290,9 +290,10 @@ public sealed class Wave159N16QSortRowOrderTests
         }
         AssertOpenNotModelled(db, "SELECT DISTINCT S FROM ECombCase", "NotModelled.RepresentativeSpelling");
 
-        // 7. Unordered derived table ORDER BY, non-TOP unindexed >= 16 distinct-key Dynaset, and derived rs.Sort >= 16 Snapshot stay refused as NotModelled.RowOrder (Gate 4 Findings 1 & 2).
+        // 7. Unordered derived table ORDER BY and derived rs.Sort >= 16 Snapshot stay refused as NotModelled.RowOrder (Gate 4 Findings 1 & 2);
+        //    non-TOP unindexed >= 16 distinct-key Dynaset is now admitted by evidence/r-q115-tbo-recordcount-roworder and matches Snapshot verbatim.
         AssertRowOrderRefused(db, "SELECT ID FROM (SELECT J1.ID, J1.K FROM J1 INNER JOIN J2 ON J1.K = J2.K) AS sub ORDER BY K", ResultKind.Snapshot);
-        AssertRowOrderRefused(db, "SELECT ID FROM J1 ORDER BY K", ResultKind.Dynaset);
+        Assert.Equal(ReadInts(db, "SELECT ID FROM J1 ORDER BY K", ResultKind.Snapshot), ReadInts(db, "SELECT ID FROM J1 ORDER BY K", ResultKind.Dynaset));
         using (BoundSelect derivedPlan = Prepare(db, "SELECT ID FROM J1 ORDER BY K"))
         {
             using SelectCursor? derivedCur = SelectCursor.Open(derivedPlan, db, ResultKind.Snapshot, parameters: null, out SqlFailure? derivedOpenFail, derived: true);

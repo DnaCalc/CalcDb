@@ -2764,6 +2764,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         private bool _isRecordedSelfTextLtJoin;
         private int _twoTableOuterSlot = -1;
         private bool _recordedOrderedTwoTableInnerLongJoin;
+        private bool _recordedOrderedTwoTableInnerJoin;
         private int _twoTableMaxSideRows;
         private int _distinctRowSource = -1;
         private string? _joinOrderOpenReason;
@@ -3423,6 +3424,34 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             && plan.Where is null
             && plan.Order.Count == 0;
 
+        private static bool IsRecordedDerivedInnerJoinOrderBy(BoundSelect plan)
+        {
+            if (plan.Sources.Count != 2
+                || plan.Tree is not JoinNode { Kind: JoinKind.Inner, Left: TableNode, Right: TableNode, PreservedOnFilter: null }
+                || plan.Grouped
+                || plan.IsUnion
+                || plan.IsCrosstab
+                || plan.Predicate != SelectPredicate.All
+                || plan.Top is not null
+                || plan.Where is not null
+                || plan.Order.Count == 0)
+            {
+                return false;
+            }
+            return plan.Sources[0].Subquery is { } leftSub
+                && plan.Sources[0].SavedQueryName is null
+                && plan.Sources[1].Subquery is null
+                && leftSub.Grouped
+                && leftSub.Keys.Count > 0
+                && leftSub.Sources.Count == 1
+                && leftSub.Sources[0].Subquery is null
+                && leftSub.Tree is null
+                && !leftSub.IsUnion
+                && !leftSub.IsCrosstab
+                && leftSub.Predicate == SelectPredicate.All
+                && leftSub.Top is null;
+        }
+
         private static (PopulationMode Mode, string? OpenName, string? OpenDetail) ClassifyPopulation(BoundSelect plan, ResultKind kind, bool hasDerivedTable)
         {
             if (kind == ResultKind.ForwardOnly)
@@ -3533,11 +3562,18 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     }
                     return (PopulationMode.Unrecorded, "NotModelled.QueryRecordCount.JoinWithoutOrderBy", "join SELECT without ORDER BY RecordCount is not recorded (CUR-POP)");
                 }
-                if (plan.Sources.Count == 2 && plan.Tree is JoinNode { Kind: JoinKind.Left, Left: TableNode, Right: TableNode, PreservedOnFilter: null })
+                if (plan.Sources.Count == 2
+                    && plan.Tree is JoinNode { Kind: JoinKind.Left or JoinKind.Inner, Left: TableNode, Right: TableNode, PreservedOnFilter: null } joinNode
+                    && (joinNode.Kind == JoinKind.Left
+                        || (plan.Sources[0].Subquery is null && plan.Sources[1].Subquery is null)
+                        || IsRecordedDerivedInnerJoinOrderBy(plan)))
                 {
+                    // evidence/r-q115-tbo-recordcount-roworder/tbo-recordcount-and-roworder-accdb-mdb (r-q115-tbo-recordcount-roworder-v3.a1):
+                    // two-table INNER JOIN ... ORDER BY (base tables with or without WHERE, and grouped single-table derived table
+                    // INNER JOIN base table ... ORDER BY) is complete at open on both Dynaset (2) and Snapshot (4) across ACCDB and MDB.
                     return (PopulationMode.CompleteAtOpen, null, null);
                 }
-                return (PopulationMode.Unrecorded, "NotModelled.QueryRecordCount.JoinKind", "join SELECT RecordCount with ORDER BY is only recorded for two-table LEFT JOIN ... ORDER BY (CUR-POP)");
+                return (PopulationMode.Unrecorded, "NotModelled.QueryRecordCount.JoinKind", "join SELECT RecordCount with ORDER BY is only recorded for two-table LEFT JOIN or INNER JOIN ... ORDER BY (CUR-POP)");
             }
             if (plan.Grouped)
             {
@@ -3609,7 +3645,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             // - Snapshot with ORDER BY: complete at open (r-q-cursor-dao/pop-frontier-snapshot-big,
             //   r-q2-cursor-dao/pop-snapshot-orderby-small, r-txn-1b/rs-types-after-rollback bs,
             //   r-def-cursor-dao/querydef-maxrecords-effect, delete-by-other-cursor-current-row).
-            // - Dynaset with ORDER BY and Snapshot without ORDER BY: 1 at open, +500 on first move, jump-to-row beyond
+            // - Dynaset with unindexed single-column ORDER BY (no WHERE): ACE sorts eagerly at open, so complete at open
+            //   on both ACCDB and Jet 4 MDB (evidence/r-q115-tbo-recordcount-roworder/tbo-recordcount-and-roworder-accdb-mdb
+            //   calls 153..262 ACCDB & 654..763 MDB; r-q92 MDB heap ORDER BY).
+            // - Dynaset with indexed ORDER BY and Snapshot without ORDER BY: 1 at open, +500 on first move, jump-to-row beyond
             //   frontier, full at MoveLast (r-q-cursor-dao/pop-frontier-dynaset-big,
             //   r-q2-cursor-dao/pop-snapshot-select-noorder-big, r-txn-1b/rs-position-after-rollback).
             // - Dynaset without ORDER BY: recorded at open (1) only (r-cursor-1b/open-argument-shapes,
@@ -3620,9 +3659,13 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     ? (PopulationMode.CompleteAtOpen, null, null)
                     : (PopulationMode.LazyChunk500, null, null);
             }
-            return plan.Order.Count > 0
-                ? (PopulationMode.LazyChunk500, null, null)
-                : (PopulationMode.LazyOpenOnly, "NotModelled.QueryRecordCount.UnorderedDynasetMove", "RecordCount after moving an unordered SELECT dynaset is not recorded (CUR-POP)");
+            if (plan.Order.Count > 0)
+            {
+                return IsUnindexedSingleColumnOrder(plan)
+                    ? (PopulationMode.CompleteAtOpen, null, null)
+                    : (PopulationMode.LazyChunk500, null, null);
+            }
+            return (PopulationMode.LazyOpenOnly, "NotModelled.QueryRecordCount.UnorderedDynasetMove", "RecordCount after moving an unordered SELECT dynaset is not recorded (CUR-POP)");
         }
 
         /// <summary>
@@ -5698,6 +5741,25 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     isRecordedMultiPagePkTwoTableLongJoin = false;
                 }
             }
+            bool isNonCalcTextEquality = two.LeftKey!.TypeCode == Format.NativeTypes.Text
+                && two.RightKey!.TypeCode == Format.NativeTypes.Text
+                && two.LeftKey!.CalculatedResultType is null
+                && two.RightKey!.CalculatedResultType is null;
+            bool isRecordedOrderedTwoTableInnerUnindexedTextSinglePage = kind is ResultKind.Snapshot or ResultKind.Dynaset
+                && !derived
+                && !plan.Grouped
+                && plan.Predicate == SelectPredicate.All
+                && plan.Order.Count > 0
+                && !plan.Order.Any(static o => o.MemoPrefix)
+                && plan.Top is null
+                && plan.Tree is JoinNode { Kind: JoinKind.Inner }
+                && two.Form == TwoTableJoinForm.InnerEquality
+                && !two.WhereTouchesBothOrIndexed
+                && isNonCalcTextEquality
+                && count0 != count1
+                && singlePage
+                && two.LeftIndex is null
+                && two.RightIndex is null;
             List<RowId> innerRows;
             bool innerOrderKnown;
             bool unindexedInnerTempSorted = false;
@@ -5790,6 +5852,72 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     innerOrderKnown = true;
                 }
             }
+            else if (isRecordedOrderedTwoTableInnerUnindexedTextSinglePage
+                && innerStorage.Count >= 16
+                && Collation is { } textCollation)
+            {
+                // evidence/r-q115-tbo-recordcount-roworder/tbo-recordcount-and-roworder-accdb-mdb (r-q115-tbo-recordcount-roworder-v3.a1
+                // calls a_pln_nopk_d/s ACCDB & m_pln_nopk_d/s MDB: Holdings (56 rows) INNER JOIN ShareholdersNoPk (20 rows)):
+                // for an unindexed >= 16-row inner side of a Text equality join, ACE 16 builds its temp index on the
+                // inner join key with ApplyAceQuicksort before probing.
+                ColumnDescriptor innerKeyCol = innerSlot == 0 ? two.LeftKey! : two.RightKey!;
+                RowReader innerReader = readers[innerSlot]!;
+                var innerKeys = new string[innerStorage.Count];
+                bool allNonNullText = true;
+                for (int r = 0; r < innerStorage.Count; r++)
+                {
+                    innerReader.Position(innerStorage[r]);
+                    FieldResult kr = innerReader.Read(innerKeyCol);
+                    if (!kr.Succeeded || kr.Value.Kind != NativeKind.Text)
+                    {
+                        allNonNullText = false;
+                        break;
+                    }
+                    innerKeys[r] = kr.Value.Text ?? "";
+                }
+                if (allNonNullText)
+                {
+                    int[] innerOrder = new int[innerStorage.Count];
+                    for (int r = 0; r < innerOrder.Length; r++)
+                    {
+                        innerOrder[r] = r;
+                    }
+                    bool cmpFailed = false;
+                    ApplyAceQuicksort(innerOrder, (int x, int y, ref bool r) =>
+                    {
+                        if (!textCollation.TryCompare(innerKeys[x], innerKeys[y], out int c))
+                        {
+                            r = true;
+                            return 0;
+                        }
+                        return c;
+                    }, ref cmpFailed);
+                    if (!cmpFailed)
+                    {
+                        innerRows = new List<RowId>(innerStorage.Count);
+                        for (int r = 0; r < innerOrder.Length; r++)
+                        {
+                            innerRows.Add(innerStorage[innerOrder[r]]);
+                        }
+                        innerOrderKnown = true;
+                        unindexedInnerTempSorted = true;
+                    }
+                    else
+                    {
+                        isRecordedOrderedTwoTableInnerUnindexedTextSinglePage = false;
+                        innerStorage.Reverse();
+                        innerRows = innerStorage;
+                        innerOrderKnown = true;
+                    }
+                }
+                else
+                {
+                    isRecordedOrderedTwoTableInnerUnindexedTextSinglePage = false;
+                    innerStorage.Reverse();
+                    innerRows = innerStorage;
+                    innerOrderKnown = true;
+                }
+            }
             else
             {
                 innerStorage.Reverse();
@@ -5797,6 +5925,32 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 innerOrderKnown = true;
             }
             _recordedOrderedTwoTableInnerLongJoin = isRecordedOrderedTwoTableInnerLongJoin && innerOrderKnown;
+            // evidence/r-q115-tbo-recordcount-roworder/tbo-recordcount-and-roworder-accdb-mdb (r-q115-tbo-recordcount-roworder-v3.a1
+            // calls a_apr_*/a_may_*/a_idx_*/a_pln_pk_*/a_pln_nopk_* ACCDB & m_apr_*/m_may_*/m_idx_*/m_pln_pk_*/m_pln_nopk_* MDB):
+            // two-table INNER equality join with ORDER BY (Dynaset 2 and Snapshot 4, ACCDB and Jet 4 MDB) where either
+            // (a) inner has an ascending non-IgnoreNulls single-column index (e.g. PK on Shareholders.Code) and outer is
+            //     unindexed on the join key (with or without outer-only WHERE, single-page or multi-page), or
+            // (b) both sides are unindexed single-page with non-calc Text equality keys and distinct table sizes:
+            // reverses ties (-1) for <= 15 rows and uses ACE 16's ApplyAceQuicksort for >= 16 rows.
+            bool outerOnlyWhere = plan.Where is null || plan.Where.Fields.All(f => f.Source == outerSlot);
+            bool isRecordedOrderedTwoTableInnerTextOrLongPkJoin = kind is ResultKind.Snapshot or ResultKind.Dynaset
+                && !derived
+                && !plan.Grouped
+                && plan.Predicate == SelectPredicate.All
+                && plan.Order.Count > 0
+                && !plan.Order.Any(static o => o.MemoPrefix)
+                && plan.Top is null
+                && plan.Tree is JoinNode { Kind: JoinKind.Inner }
+                && two.Form == TwoTableJoinForm.InnerEquality
+                && outerOnlyWhere
+                && (isNonCalcTextEquality || isNonCalcLongEquality)
+                && outerIndex is null
+                && innerIndexValidAsc
+                && innerOrderKnown;
+            bool isRecordedOrderedTwoTableInnerUnindexedSinglePage = isRecordedOrderedTwoTableInnerUnindexedTextSinglePage
+                && innerOrderKnown;
+            _recordedOrderedTwoTableInnerJoin = isRecordedOrderedTwoTableInnerTextOrLongPkJoin
+                || isRecordedOrderedTwoTableInnerUnindexedSinglePage;
 
             bool textUnindexedSnapshot = kind == ResultKind.Snapshot
                 && two.Form is TwoTableJoinForm.InnerEquality or TwoTableJoinForm.LeftEquality
@@ -6453,6 +6607,32 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                                     }
                                 }
                             }
+                        }
+                        if (ReferenceEquals(join, plan.Tree)
+                            && kind is ResultKind.Snapshot or ResultKind.Dynaset
+                            && !derived
+                            && !plan.Grouped
+                            && plan.Predicate == SelectPredicate.All
+                            && plan.Where is null
+                            && plan.Order.Count > 0
+                            && !plan.Order.Any(static o => o.MemoPrefix)
+                            && plan.Top is null
+                            && join.Kind == JoinKind.Inner
+                            && isEqualityOn
+                            && join.PreservedOnFilter is null
+                            && join.Left is TableNode leftOrdTable
+                            && join.Right is TableNode rightOrdTable
+                            && plan.Sources[leftOrdTable.Slots[0]].Subquery is { Grouped: true, Keys.Count: > 0, Sources: [{ Subquery: null }], Tree: null, IsUnion: false, IsCrosstab: false }
+                            && _joinedDerivedOrdered is not null
+                            && _joinedDerivedOrdered[leftOrdTable.Slots[0]]
+                            && plan.Sources[rightOrdTable.Slots[0]].Subquery is null
+                            && maxMatchesPerOuter <= 1)
+                        {
+                            // evidence/r-q115-tbo-recordcount-roworder/tbo-recordcount-and-roworder-accdb-mdb (r-q115-tbo-recordcount-roworder-v3.a1
+                            // calls a_lrg6_d/s, a_lrg18_d/s ACCDB & m_lrg6_d/s, m_lrg18_d/s MDB):
+                            // grouped single-table derived subquery INNER JOIN base table (<= 1 match per outer row) ... ORDER BY
+                            // emits rows in ascending GROUP BY key order, reversing ties (-1) for <= 15 rows and running ApplyAceQuicksort for >= 16 rows.
+                            _recordedOrderedTwoTableInnerJoin = true;
                         }
                         return list;
                     }
@@ -9026,6 +9206,16 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     // ApplyAceQuicksort temp index or both indexed via ascending index) feeds ApplyAceQuicksort for ORDER BY / TOP.
                     return (1, TieDisposition.AceQuicksortOrRefuse, null);
                 }
+                if (_recordedOrderedTwoTableInnerJoin)
+                {
+                    // evidence/r-q115-tbo-recordcount-roworder/tbo-recordcount-and-roworder-accdb-mdb (r-q115-tbo-recordcount-roworder-v3.a1):
+                    // two-table INNER equality join (indexed inner or unindexed single-page, or grouped single-table derived
+                    // table INNER JOIN base table) ... ORDER BY on Dynaset (2) and Snapshot (4) across ACCDB and Jet 4 MDB
+                    // reverses ties (-1) for <= 15 rows and uses ACE 16's ApplyAceQuicksort for >= 16 rows.
+                    return count <= 15
+                        ? (-1, TieDisposition.StorageOrder, null)
+                        : (1, TieDisposition.AceQuicksortOrRefuse, null);
+                }
                 return (1, TieDisposition.OpenRefusal, "the order of tied joined or union rows is not recorded");
             }
             if (_derivedTableUnordered)
@@ -9142,12 +9332,14 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             if (!derived && kind == ResultKind.Dynaset && IsUnindexedSingleColumnOrder())
             {
-                // evidence/r-q62-ready-gate/roworder-snapshot-ties-and-top-accdb (3366f553c4.a1 T16U):
-                // non-TOP unindexed single-column Dynaset <= 15 reverses ties (-1) and >= 16 all-equal uses ACE quicksort;
-                // >= 16 distinct-key non-TOP unindexed Dynaset has no sealed record and stays refused.
+                // evidence/r-q62-ready-gate/roworder-snapshot-ties-and-top-accdb (3366f553c4.a1 T16U)
+                // and evidence/r-q115-tbo-recordcount-roworder/tbo-recordcount-and-roworder-accdb-mdb (r-q115-tbo-recordcount-roworder-v3.a1
+                // calls 153..262 ACCDB & 654..763 MDB: NicePK 20, NiceHeap 20, Nice16 ASC & DESC):
+                // non-TOP unindexed single-column Dynaset <= 15 reverses ties (-1) and >= 16 (both all-equal and distinct keys,
+                // PK-on-other-column and heap, ACCDB and Jet 4 MDB) uses ACE 16's in-memory Hoare quicksort + final insertion sort.
                 return count <= 15
                     ? (-1, TieDisposition.StorageOrder, null)
-                    : (1, TieDisposition.AceQuicksortOrRefuse, "a non-TOP unindexed dynaset of >= 16 rows with distinct ORDER BY keys uses an unrecorded tie permutation");
+                    : (1, TieDisposition.AceQuicksortOrRefuse, null);
             }
             if (derived && kind is ResultKind.Snapshot or ResultKind.ForwardOnly)
             {
@@ -9232,7 +9424,9 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             return false;
         }
 
-        private bool IsUnindexedSingleColumnOrder()
+        private bool IsUnindexedSingleColumnOrder() => IsUnindexedSingleColumnOrder(plan);
+
+        private static bool IsUnindexedSingleColumnOrder(BoundSelect plan)
         {
             if (plan.Order.Count != 1
                 || plan.Sources.Count != 1

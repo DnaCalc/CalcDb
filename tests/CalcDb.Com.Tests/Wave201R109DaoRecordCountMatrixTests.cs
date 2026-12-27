@@ -244,11 +244,11 @@ public sealed unsafe class Wave201R109DaoRecordCountMatrixTests : IDisposable
             }
         }
 
-        // Unrecorded Jet 4 MDB ordered joins without WHERE: Snapshot (4) refuses at open and Dynaset (2) refuses after MoveNext
-        // (unmoved updatable-join Dynaset RecordCount is separately recorded by evidence/r-q50-jk44-ddl-vis/dao-opt-join-seechanges-mdb).
+        // Unrecorded Jet 4 MDB ordered LEFT JOIN without WHERE: Snapshot (4) refuses at open and Dynaset (2) refuses after MoveNext
+        // (unmoved updatable-join Dynaset RecordCount is separately recorded by evidence/r-q50-jk44-ddl-vis/dao-opt-join-seechanges-mdb;
+        // MDB INNER JOIN ... ORDER BY is now recorded by evidence/r-q115-tbo-recordcount-roworder).
         foreach (string mdbJoinOrderSql in new[]
         {
-            "SELECT T.ID, T2.W FROM T INNER JOIN T2 ON T.ID = T2.FK ORDER BY T.ID",
             "SELECT T.ID, T2.W FROM T LEFT JOIN T2 ON T.ID = T2.FK ORDER BY T.ID",
         })
         {
