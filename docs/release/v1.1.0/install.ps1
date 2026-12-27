@@ -74,6 +74,14 @@ if (-not (Test-Path -LiteralPath $rundll32 -PathType Leaf)) {
     throw "System rundll32.exe not found at $rundll32"
 }
 
+$previousId = $null
+if (Test-Path $regPath) {
+    $prevProps = Get-ItemProperty -Path $regPath
+    if ($null -ne $prevProps.PSObject.Properties['Id']) {
+        $previousId = [string]$prevProps.Id
+    }
+}
+
 Write-Host "Registering CalcDb v1.1.0 per-user (HKCU own mode)..."
 Write-Host "  Module: $dllPath"
 
@@ -87,6 +95,9 @@ if (-not (Test-Path $regPath)) {
 }
 
 $record = Get-ItemProperty -Path $regPath
+if ($null -ne $previousId -and ([string]$record.Id -ceq $previousId)) {
+    throw "Registration record Id in $regPath did not change ($previousId). rundll32 may have failed to execute CalcDbRegisterPerUser or hit a conflicting HKCU key."
+}
 if ($record.Mode -ne 'own') {
     throw "Expected Mode = 'own' in $regPath, found '$($record.Mode)'."
 }

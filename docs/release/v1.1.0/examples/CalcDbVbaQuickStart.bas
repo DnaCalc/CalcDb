@@ -199,11 +199,12 @@ Cleanup:
 End Sub
 
 ' -----------------------------------------------------------------------------
-' 3. Late-bound usage: works with ZERO VBA References checked.
+' 3. Late-bound usage: works with ZERO VBA References checked (when copied into
+'    a standalone module without the early-bound CalcDbDAO procedures above).
 ' -----------------------------------------------------------------------------
 Public Sub QuickStart_LateBound()
     Const dbLangGeneral As String = ";LANGID=0x0409;CP=1252;COUNTRY=0"
-    Const dbVersion120 As Long = 64
+    Const dbVersion120 As Long = 128
     Const dbOpenSnapshot As Long = 4
     Const dbFailOnError As Long = 128
 

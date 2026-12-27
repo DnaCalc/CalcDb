@@ -17,6 +17,9 @@ if (-not [Environment]::Is64BitOperatingSystem) {
 if (-not [Environment]::Is64BitProcess) {
     throw 'Please run uninstall.ps1 from a 64-bit PowerShell prompt (32-bit rundll32 cannot load 64-bit CalcDb.dll).'
 }
+if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') {
+    throw "CalcDb native COM binaries target Windows x64 (AMD64); detected '$env:PROCESSOR_ARCHITECTURE'."
+}
 
 $regPath = 'HKCU:\Software\CalcDb\Registration'
 $localDll = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot 'CalcDb.dll'))

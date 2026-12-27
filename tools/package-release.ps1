@@ -33,10 +33,11 @@ $releaseDocsDir = Join-Path $repoRoot (Join-Path 'docs\release' "v$Version")
 $licensePath = Join-Path $repoRoot 'LICENSE'
 $comProject = Join-Path $repoRoot 'src\CalcDb.Com\CalcDb.Com.csproj'
 
-if ($Version -notmatch '^(\d+\.\d+)\.\d+([.-][0-9A-Za-z.-]+)?$') {
+if ($Version -notmatch '^((\d+\.\d+)\.\d+)([.-][0-9A-Za-z.-]+)?$') {
     throw "Version '$Version' must be a semantic version such as '1.1.0'."
 }
-$majorMinor = $Matches[1]
+$numericVersion = $Matches[1]
+$majorMinor = $Matches[2]
 
 if (-not (Test-Path -LiteralPath $releaseDocsDir -PathType Container)) {
     throw "Release template directory not found: $releaseDocsDir"
@@ -70,14 +71,19 @@ public static class CalcDbReleaseTypeLibProbe
 
     public static string GetLibraryHelpString(string tlbPath)
     {
-        int hr = LoadTypeLibEx(tlbPath, REGKIND_NONE, out ITypeLib typeLib);
+        ITypeLib typeLib;
+        int hr = LoadTypeLibEx(tlbPath, REGKIND_NONE, out typeLib);
         if (hr < 0 || typeLib == null)
         {
-            throw new COMException($"LoadTypeLibEx failed for '{tlbPath}' with HRESULT 0x{hr:X8}.", hr);
+            throw new COMException(string.Format("LoadTypeLibEx failed for '{0}' with HRESULT 0x{1:X8}.", tlbPath, hr), hr);
         }
         try
         {
-            typeLib.GetDocumentation(-1, out string _, out string docString, out int _, out string _);
+            string libName;
+            string docString;
+            int helpContext;
+            string helpFile;
+            typeLib.GetDocumentation(-1, out libName, out docString, out helpContext, out helpFile);
             return docString ?? string.Empty;
         }
         finally
@@ -118,8 +124,8 @@ try {
     # 2. Verify CalcDb.dll PE VersionInfo.
     $dllPath = Join-Path $effectiveNativeDir 'CalcDb.dll'
     $vi = (Get-Item -LiteralPath $dllPath).VersionInfo
-    if ([string]::IsNullOrEmpty($vi.FileVersion) -or -not $vi.FileVersion.StartsWith($Version, [StringComparison]::Ordinal)) {
-        throw "CalcDb.dll FileVersion mismatch: expected prefix '$Version', got '$($vi.FileVersion)'."
+    if ([string]::IsNullOrEmpty($vi.FileVersion) -or -not $vi.FileVersion.StartsWith($numericVersion, [StringComparison]::Ordinal)) {
+        throw "CalcDb.dll FileVersion mismatch: expected prefix '$numericVersion', got '$($vi.FileVersion)'."
     }
     if ($vi.ProductName -cne 'CalcDb') {
         throw "CalcDb.dll ProductName mismatch: expected 'CalcDb', got '$($vi.ProductName)'."

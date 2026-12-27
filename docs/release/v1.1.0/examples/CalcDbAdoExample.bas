@@ -7,7 +7,8 @@ Option Explicit
 ' Reference required for AdoExample_EarlyBound (Tools -> References...):
 '   [x] CalcDb 1.1 ActiveX Data Objects Library   (Library name: CalcDbADODB)
 '
-' AdoExample_LateBound requires ZERO VBA References.
+' AdoExample_LateBound requires ZERO VBA References (when copied into a
+' standalone module without the early-bound CalcDbADODB procedure below).
 ' Open the Immediate Window (Ctrl+G) to view output.
 ' =============================================================================
 
@@ -27,7 +28,7 @@ End Sub
 
 Private Sub CreateEmptyAccdb(ByVal dbPath As String)
     Const dbLangGeneral As String = ";LANGID=0x0409;CP=1252;COUNTRY=0"
-    Const dbVersion120 As Long = 64
+    Const dbVersion120 As Long = 128
     Dim eng As Object
     Dim db As Object
 
