@@ -70,11 +70,10 @@ public sealed class ComDatabaseSession : IPublicationTarget
     private SessionFile? _file;
     private readonly string _fullPath;
     private readonly EncryptedDatabaseFile? _encryptedFile;
-    private LockFile? _lockFile;
-    private LockFile? _writerLockFile;
+    private ICompanionLockFile? _lockFile;
+    private ICompanionLockFile? _writerLockFile;
     private readonly Lock _nativeLockGate = new();
     private readonly Lock _externalRefreshGate = new();
-    private const ulong RowLockBase = 0x3000_0000;
     // Dedicated database-level lock-mode sentinel band in .laccdb/.ldb (non-overlapping with 0x1000_0000 slots,
     // 0x2000_0000 pages, 0x3000_0000 rows up to 2 GB, and 0x4000_0000/0x5000_0000 table locks): the first shared
     // opener establishes page-level (DAO or ADO Jet OLEDB:Database Locking Mode = 0) vs row-level (ADO default /
@@ -85,15 +84,15 @@ public sealed class ComDatabaseSession : IPublicationTarget
     private const ulong DatabaseRowModeSentinelOffset = 0x6000_0002;
 
     private static ulong RowLockOffset(ulong pageNumber, int rowSlot) =>
-        checked(RowLockBase + (pageNumber << 9) + (ulong)(uint)rowSlot);
+        CompanionLockOffsets.RowLockOffset(pageNumber, rowSlot);
 
     private static ulong TableWriteIntentExclusiveRangeOffset(ulong tableDefPage) =>
-        checked(LockFile.TableWriteIntentLockBase + (tableDefPage << 9) + 1UL);
+        CompanionLockOffsets.TableWriteIntentExclusiveRangeOffset(tableDefPage);
 
     private static ulong RowTrackerKey(ulong pageNumber, int rowSlot) =>
         checked((pageNumber << 9) + (ulong)(uint)rowSlot);
 
-    private WindowsNativeRangeAdapter? _nativeLocks;
+    private INativeRangeAdapter? _nativeLocks;
     private NativeGrant? _databaseLockModeGrant;
     private bool _databaseRowLockModeActive;
     private readonly Dictionary<ulong, (int ReadRefCount, int IntentRefCount, NativeGrant? ReadGrant, NativeGrant? IntentGrant)> _tableOpenLocks = [];
@@ -132,7 +131,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
 
     public ComDatabaseSession(
         SessionFile file,
-        LockFile? lockFile,
+        ICompanionLockFile? lockFile,
         PageCache cache,
         FileProfile profile,
         DatabaseHeader header,
@@ -150,8 +149,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
         _lockFile = lockFile;
         if (lockFile is not null)
         {
-            _nativeLocks = new WindowsNativeRangeAdapter();
-            _nativeLocks.RegisterLockFile(lockFile, "session", disposeWithAdapter: false);
+            _nativeLocks = lockFile.CreateRangeAdapter("session", disposeLockFileWithAdapter: false);
         }
         Cache = cache;
         Profile = profile;
@@ -292,7 +290,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
             {
                 return;
             }
-            WindowsNativeRangeAdapter adapter = _nativeLocks;
+            INativeRangeAdapter adapter = _nativeLocks;
             ulong preferredOffset = preferRowLevel ? DatabaseRowModeSentinelOffset : DatabasePageModeSentinelOffset;
             ulong otherOffset = preferRowLevel ? DatabasePageModeSentinelOffset : DatabaseRowModeSentinelOffset;
 
@@ -359,7 +357,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
             {
                 return false;
             }
-            WindowsNativeRangeAdapter adapter = _nativeLocks;
+            INativeRangeAdapter adapter = _nativeLocks;
             NativeGrant? initMutex = AcquireDatabaseLockModeInitMutex(adapter);
             try
             {
@@ -487,8 +485,8 @@ public sealed class ComDatabaseSession : IPublicationTarget
         {
             return false;
         }
-        LockFile? lf;
-        WindowsNativeRangeAdapter? adapter;
+        ICompanionLockFile? lf;
+        INativeRangeAdapter? adapter;
         string fullPath;
         bool temporarilyReleasedOwnIntent = false;
         lock (_nativeLockGate)
@@ -522,7 +520,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
         int delayMs = Math.Max(0, (int)waitPolicy.Delay.TotalMilliseconds);
         for (int attempt = 0; ; attempt++)
         {
-            NativeRangeAcquireResult res = adapter.Acquire(CreateLockFileRequest(offset, LockFile.MaxSlots, NativeLockMode.Exclusive));
+            NativeRangeAcquireResult res = adapter.Acquire(CreateLockFileRequest(offset, CompanionLockOffsets.MaxSlots, NativeLockMode.Exclusive));
             if (res.Granted && res.Grant is not null)
             {
                 lock (_nativeLockGate)
@@ -565,7 +563,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
                             && restoreOpen.IntentRefCount > 0
                             && restoreOpen.IntentGrant is null)
                         {
-                            ulong intentOffset = LockFile.TableWriteIntentLockOffset(tableDefPage, restoreLf.Slot);
+                            ulong intentOffset = CompanionLockOffsets.TableWriteIntentLockOffset(tableDefPage, restoreLf.Slot);
                             NativeRangeAcquireResult restoreRes = restoreAdapter.Acquire(CreateLockFileRequest(intentOffset, 1UL, NativeLockMode.Exclusive));
                             if (restoreRes.Granted && restoreRes.Grant is not null)
                             {
@@ -628,7 +626,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
                             && deferredOpen.IntentRefCount > 0
                             && deferredOpen.IntentGrant is null)
                         {
-                            ulong intentOffset = LockFile.TableWriteIntentLockOffset(tableDefPage, lf.Slot);
+                            ulong intentOffset = CompanionLockOffsets.TableWriteIntentLockOffset(tableDefPage, lf.Slot);
                             NativeRangeAcquireResult intentRes = adapter.Acquire(CreateLockFileRequest(intentOffset, 1UL, NativeLockMode.Exclusive));
                             if (intentRes.Granted && intentRes.Grant is not null)
                             {
@@ -668,8 +666,8 @@ public sealed class ComDatabaseSession : IPublicationTarget
         {
             return true;
         }
-        LockFile? lf;
-        WindowsNativeRangeAdapter? adapter;
+        ICompanionLockFile? lf;
+        INativeRangeAdapter? adapter;
         string fullPath;
         lock (_nativeLockGate)
         {
@@ -687,12 +685,12 @@ public sealed class ComDatabaseSession : IPublicationTarget
             adapter = _nativeLocks;
             fullPath = _fullPath;
         }
-        ulong offset = LockFile.TableExclusiveRangeOffset(tableDefPage);
+        ulong offset = CompanionLockOffsets.TableExclusiveRangeOffset(tableDefPage);
         int retries = Math.Max(0, waitPolicy.Retries);
         int delayMs = Math.Max(0, (int)waitPolicy.Delay.TotalMilliseconds);
         for (int attempt = 0; ; attempt++)
         {
-            NativeRangeAcquireResult res = adapter.Acquire(CreateLockFileRequest(offset, LockFile.MaxSlots, NativeLockMode.Exclusive));
+            NativeRangeAcquireResult res = adapter.Acquire(CreateLockFileRequest(offset, CompanionLockOffsets.MaxSlots, NativeLockMode.Exclusive));
             if (res.Granted && res.Grant is not null)
             {
                 lock (_nativeLockGate)
@@ -773,7 +771,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
                     && deferredOpen.ReadRefCount > 0
                     && deferredOpen.ReadGrant is null)
                 {
-                    ulong readOffset = LockFile.TableReadLockOffset(tableDefPage, lf.Slot);
+                    ulong readOffset = CompanionLockOffsets.TableReadLockOffset(tableDefPage, lf.Slot);
                     NativeRangeAcquireResult readRes = adapter.Acquire(CreateLockFileRequest(readOffset, 1UL, NativeLockMode.Exclusive));
                     if (readRes.Granted && readRes.Grant is not null)
                     {
@@ -817,8 +815,8 @@ public sealed class ComDatabaseSession : IPublicationTarget
         {
             return true;
         }
-        LockFile? lf;
-        WindowsNativeRangeAdapter? adapter;
+        ICompanionLockFile? lf;
+        INativeRangeAdapter? adapter;
         string fullPath;
         lock (_nativeLockGate)
         {
@@ -839,7 +837,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
             fullPath = _fullPath;
         }
 
-        ulong offset = LockFile.PageLockOffset(pageNumber);
+        ulong offset = CompanionLockOffsets.PageLockOffset(pageNumber);
         int retries = Math.Max(0, waitPolicy.Retries);
         int delayMs = Math.Max(0, (int)waitPolicy.Delay.TotalMilliseconds);
         for (int attempt = 0; ; attempt++)
@@ -934,7 +932,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
     /// <summary>
     /// Acquire a ref-counted live OS row-level edit lock (<c>Jet OLEDB:Database Locking Mode = 1</c>) on
     /// (<paramref name="pageNumber"/>, <paramref name="rowSlot"/>): holds a SHARED lock on
-    /// <see cref="LockFile.PageLockOffset"/> (compatible with other row-level editors on different rows of the same
+    /// <see cref="CompanionLockOffsets.PageLockOffset"/> (compatible with other row-level editors on different rows of the same
     /// page, incompatible with page-level writers/DAO) plus an EXCLUSIVE 1-byte lock at <see cref="RowLockOffset"/>
     /// (<c>evidence/r-q100-ready-gate/lock-xproc-pessimistic-page-vs-row-and-timeout-accdb-mdb</c> <c>9e1e971ea2.a1</c>
     /// calls a:59, b:49..52, a:179, b:186..189; <c>evidence/r-lock-3-4-txn/write-timing-ado-lock-mode-row</c>).
@@ -958,7 +956,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
         {
             return TryAcquireExternalPageLock(pageNumber, waitPolicy, out holderUser, out holderMachine, out conflict);
         }
-        WindowsNativeRangeAdapter? adapter;
+        INativeRangeAdapter? adapter;
         string fullPath;
         bool needSharedPageLock;
         bool reservedSharedPageRef = false;
@@ -994,7 +992,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
             }
         }
 
-        ulong pageOffset = LockFile.PageLockOffset(pageNumber);
+        ulong pageOffset = CompanionLockOffsets.PageLockOffset(pageNumber);
         ulong rowOffset = RowLockOffset(pageNumber, rowSlot);
         ulong rowKey = RowTrackerKey(pageNumber, rowSlot);
         int retries = Math.Max(0, waitPolicy.Retries);
@@ -1163,7 +1161,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
         }
     }
 
-    private NativeGrant? AcquireDatabaseLockModeInitMutex(WindowsNativeRangeAdapter adapter)
+    private NativeGrant? AcquireDatabaseLockModeInitMutex(INativeRangeAdapter adapter)
     {
         for (int attempt = 0; attempt < 50; attempt++)
         {
@@ -1356,9 +1354,9 @@ public sealed class ComDatabaseSession : IPublicationTarget
     /// (the <c>.laccdb</c>/<c>.ldb</c> grows 64 to 128 B at that open), held here as <paramref name="writerSlot"/> until the
     /// session's lock file is released. The writer lease is taken at the first publication as for any writable session.
     /// </summary>
-    public void AdmitWriter(LockFile? writerSlot)
+    public void AdmitWriter(ICompanionLockFile? writerSlot)
     {
-        LockFile? prior = null;
+        ICompanionLockFile? prior = null;
         bool promotedPrimaryLockFile = false;
         lock (_nativeLockGate)
         {
@@ -1373,8 +1371,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
                 {
                     throw new InvalidOperationException("A non-exclusive writable session requires a companion lock file (.laccdb/.ldb).");
                 }
-                var adapter = new WindowsNativeRangeAdapter();
-                adapter.RegisterLockFile(writerSlot, "session", disposeWithAdapter: false);
+                INativeRangeAdapter adapter = writerSlot.CreateRangeAdapter("session", disposeLockFileWithAdapter: false);
                 _lockFile = writerSlot;
                 _nativeLocks = adapter;
                 promotedPrimaryLockFile = true;
@@ -2697,15 +2694,54 @@ public sealed class ComDatabaseSession : IPublicationTarget
 
     public void DisposeLockFile()
     {
-        WindowsNativeRangeAdapter? nativeLocks;
-        LockFile? writerLock;
-        LockFile? lockFile;
+        INativeRangeAdapter? nativeLocks;
+        ICompanionLockFile? writerLock;
+        ICompanionLockFile? lockFile;
         string fullPath;
+        List<NativeGrant>? grantsToRelease = null;
         lock (_nativeLockGate)
         {
             nativeLocks = _nativeLocks;
             _nativeLocks = null;
             fullPath = _fullPath;
+            if (nativeLocks is not null)
+            {
+                if (_databaseLockModeGrant is { } modeGrant)
+                {
+                    (grantsToRelease ??= []).Add(modeGrant);
+                }
+                foreach (var entry in _rowEditLocks.Values)
+                {
+                    (grantsToRelease ??= []).Add(entry.Grant);
+                }
+                foreach (var entry in _pageSharedRowLocks.Values)
+                {
+                    (grantsToRelease ??= []).Add(entry.Grant);
+                }
+                foreach (var entry in _pageEditLocks.Values)
+                {
+                    (grantsToRelease ??= []).Add(entry.Grant);
+                }
+                foreach (var entry in _tableExclusiveLocks.Values)
+                {
+                    (grantsToRelease ??= []).Add(entry.Grant);
+                }
+                foreach (var entry in _tableDenyWriteLocks.Values)
+                {
+                    (grantsToRelease ??= []).Add(entry.Grant);
+                }
+                foreach (var entry in _tableOpenLocks.Values)
+                {
+                    if (entry.IntentGrant is not null)
+                    {
+                        (grantsToRelease ??= []).Add(entry.IntentGrant);
+                    }
+                    if (entry.ReadGrant is not null)
+                    {
+                        (grantsToRelease ??= []).Add(entry.ReadGrant);
+                    }
+                }
+            }
             if (fullPath.Length > 0)
             {
                 foreach (KeyValuePair<ulong, (int ReadRefCount, int IntentRefCount, NativeGrant? ReadGrant, NativeGrant? IntentGrant)> entry in _tableOpenLocks)
@@ -2753,15 +2789,31 @@ public sealed class ComDatabaseSession : IPublicationTarget
         }
 
         Exception? firstFailure = null;
-        if (nativeLocks is not null)
+        if (nativeLocks is not null && grantsToRelease is not null)
+        {
+            // Release every tracked grant explicitly before disposal so non-IDisposable INativeRangeAdapter
+            // implementations (e.g. PortableNativeRangeAdapter) never leak active grants (Gate 4 Finding #3).
+            foreach (NativeGrant grant in grantsToRelease)
+            {
+                try
+                {
+                    nativeLocks.Release(grant);
+                }
+                catch (Exception ex)
+                {
+                    firstFailure = firstFailure is null ? ex : new AggregateException(firstFailure, ex);
+                }
+            }
+        }
+        if (nativeLocks is IDisposable disposableNativeLocks)
         {
             try
             {
-                nativeLocks.Dispose();
+                disposableNativeLocks.Dispose();
             }
             catch (Exception ex)
             {
-                firstFailure = ex;
+                firstFailure = firstFailure is null ? ex : new AggregateException(firstFailure, ex);
             }
         }
         if (writerLock is not null)
@@ -3376,8 +3428,8 @@ public sealed class ComDatabaseSession : IPublicationTarget
         {
             return true;
         }
-        LockFile? lf;
-        WindowsNativeRangeAdapter? adapter;
+        ICompanionLockFile? lf;
+        INativeRangeAdapter? adapter;
         string fullPath;
         bool alreadyHoldsExclusive;
         bool alreadyHoldsDenyWrite;
@@ -3431,8 +3483,8 @@ public sealed class ComDatabaseSession : IPublicationTarget
             fullPath = _fullPath;
         }
 
-        ulong readOffset = LockFile.TableReadLockOffset(tableDefPage, lf.Slot);
-        ulong intentOffset = LockFile.TableWriteIntentLockOffset(tableDefPage, lf.Slot);
+        ulong readOffset = CompanionLockOffsets.TableReadLockOffset(tableDefPage, lf.Slot);
+        ulong intentOffset = CompanionLockOffsets.TableWriteIntentLockOffset(tableDefPage, lf.Slot);
         int retries = Math.Max(0, waitPolicy.Retries);
         int delayMs = Math.Max(0, (int)waitPolicy.Delay.TotalMilliseconds);
 
@@ -3633,8 +3685,8 @@ public sealed class ComDatabaseSession : IPublicationTarget
         {
             return true;
         }
-        LockFile? lf;
-        WindowsNativeRangeAdapter? adapter;
+        ICompanionLockFile? lf;
+        INativeRangeAdapter? adapter;
         string fullPath;
         bool checkRead;
         bool checkIntent;
@@ -3666,7 +3718,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
 
         if (checkRead)
         {
-            ulong readOffset = LockFile.TableReadLockOffset(tableDefPage, lf.Slot);
+            ulong readOffset = CompanionLockOffsets.TableReadLockOffset(tableDefPage, lf.Slot);
             for (int attempt = 0; ; attempt++)
             {
                 NativeRangeAcquireResult res = adapter.Acquire(CreateLockFileRequest(readOffset, 1UL, NativeLockMode.Exclusive));
@@ -3699,7 +3751,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
 
         if (checkIntent)
         {
-            ulong intentOffset = LockFile.TableWriteIntentLockOffset(tableDefPage, lf.Slot);
+            ulong intentOffset = CompanionLockOffsets.TableWriteIntentLockOffset(tableDefPage, lf.Slot);
             for (int attempt = 0; ; attempt++)
             {
                 NativeRangeAcquireResult res = adapter.Acquire(CreateLockFileRequest(intentOffset, 1UL, NativeLockMode.Exclusive));
@@ -3753,8 +3805,8 @@ public sealed class ComDatabaseSession : IPublicationTarget
         {
             return true;
         }
-        LockFile? lf;
-        WindowsNativeRangeAdapter? adapter;
+        ICompanionLockFile? lf;
+        INativeRangeAdapter? adapter;
         string fullPath;
         lock (_nativeLockGate)
         {
@@ -3770,7 +3822,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
             adapter = _nativeLocks;
             fullPath = _fullPath;
         }
-        ulong readOffset = LockFile.TableReadLockOffset(tableDefPage, lf.Slot);
+        ulong readOffset = CompanionLockOffsets.TableReadLockOffset(tableDefPage, lf.Slot);
         int retries = Math.Max(0, waitPolicy.Retries);
         int delayMs = Math.Max(0, (int)waitPolicy.Delay.TotalMilliseconds);
         for (int attempt = 0; ; attempt++)

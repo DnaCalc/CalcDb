@@ -3,6 +3,7 @@
        T-EVID-37) and, on Windows, the native adapter, the executor on real files and the spill file. -->
   <PropertyGroup>
     <IsPackable>false</IsPackable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <NoWarn>$(NoWarn);CA1707;CA2201;CA5392;CA1001</NoWarn>
   </PropertyGroup>
   <ItemGroup>

@@ -135,6 +135,9 @@ internal sealed class OdbcOpenDatabase : ISqlSessionHost, IDisposable
     private readonly ComSqlDatabase _sqlDatabase;
     private readonly Func<string, bool>? _isTableInUse;
     private readonly Lock _externalRefreshGate = new();
+    private readonly Lock _txnLockGate = new();
+    private List<ulong>? _txnExternalDdlLocks;
+    private List<ulong>? _txnExternalPageLocks;
     private readonly HashSet<ulong> _pendingExternalPages = [];
     private ulong _pendingExternalExtent;
     private bool _pendingExternalSchemaReload;
@@ -202,6 +205,7 @@ internal sealed class OdbcOpenDatabase : ISqlSessionHost, IDisposable
     public bool ReadOnly => IsReadOnly;
     public ISqlDatabase SqlDatabase => _sqlDatabase;
     public ISqlSchemaDatabase SqlSchemaDatabase => _sqlDatabase;
+    internal ComSqlDatabase ComSql => _sqlDatabase;
 
     public QueryCatalog? Queries
     {
@@ -679,6 +683,45 @@ internal sealed class OdbcOpenDatabase : ISqlSessionHost, IDisposable
         _session.RefreshBeforeWrite(allPages);
     }
 
+    internal void TrackTxnExternalDdlLocks(List<ulong>? tableDefPages)
+    {
+        if (tableDefPages is null || tableDefPages.Count == 0)
+        {
+            return;
+        }
+        lock (_txnLockGate)
+        {
+            (_txnExternalDdlLocks ??= []).AddRange(tableDefPages);
+        }
+    }
+
+    internal void TrackTxnExternalPageLocks(List<ulong>? dataPages)
+    {
+        if (dataPages is null || dataPages.Count == 0)
+        {
+            return;
+        }
+        lock (_txnLockGate)
+        {
+            (_txnExternalPageLocks ??= []).AddRange(dataPages);
+        }
+    }
+
+    internal void ReleaseAllTxnExternalLocks()
+    {
+        List<ulong>? pageLocks;
+        List<ulong>? ddlLocks;
+        lock (_txnLockGate)
+        {
+            pageLocks = _txnExternalPageLocks;
+            _txnExternalPageLocks = null;
+            ddlLocks = _txnExternalDdlLocks;
+            _txnExternalDdlLocks = null;
+        }
+        ExternalSqlLockGuard.ReleasePageLocks(_session, pageLocks);
+        ExternalSqlLockGuard.ReleaseDdlLocks(_session, ddlLocks);
+    }
+
     internal void RecordExternalDiskWrite(IReadOnlyCollection<ulong> pages, ulong extentPages)
     {
         lock (_externalRefreshGate)
@@ -743,6 +786,7 @@ internal sealed class OdbcOpenDatabase : ISqlSessionHost, IDisposable
         }
         finally
         {
+            ReleaseAllTxnExternalLocks();
             ClearOverlaySchemaCache(forceDisposeAll: true);
             _sqlDatabase.Dispose();
             Transactions.Dispose();

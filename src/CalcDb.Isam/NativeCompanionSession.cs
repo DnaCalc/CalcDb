@@ -1,0 +1,1216 @@
+using CalcDb.Format;
+using CalcDb.Isam.Transactions;
+using CalcDb.Storage;
+
+namespace CalcDb.Isam;
+
+/// <summary>Classification of an external OS companion lock-file table conflict for <see cref="NativeCompanionSession"/>.</summary>
+public enum CompanionTableLockConflict
+{
+    None,
+    Exclusive,
+    InUse,
+}
+
+/// <summary>
+/// Portable native shared database session (<c>W-12/portable-companion-session</c>, <c>H-01</c>, <c>H5</c>;
+/// <c>II-09 §§3, 20–28</c>): wires an <see cref="IPositionedFile"/> database file, optional
+/// <see cref="ICompanionLockFile"/> and <see cref="INativeRangeAdapter"/>, <see cref="PageCache"/>,
+/// <see cref="TransactionCoordinator"/>, companion byte-range locks (page write, table open, table exclusive),
+/// and wrap-aware Page 0 commit-counter peer-change detection (<see cref="CommitCounterMath"/>,
+/// <c>0xFFFF -&gt; 0x0100</c>) with zero platform-specific file or OS dependencies.
+/// <para>
+/// Runs identically over <c>CalcDb.Storage.Windows</c> (<c>WindowsFile</c> + <c>LockFile</c> + <c>LockFileEx</c>)
+/// and <c>CalcDb.Storage.Linux</c> (<c>PosixFile</c> + <c>PosixLockFile</c> + <c>F_OFD_SETLK</c>).
+/// Enforces the Wave 206 fail-closed invariant (<c>BUG-PEER-LOCK-ADMISSION</c>): non-exclusive writable sessions
+/// MUST hold a live <see cref="ICompanionLockFile"/> and <see cref="INativeRangeAdapter"/>.
+/// </para>
+/// </summary>
+public sealed class NativeCompanionSession : IPublicationTarget, IDisposable
+{
+    private static long s_lockers;
+
+    private readonly IPositionedFile _databaseFile;
+    private readonly ICompanionLockFile? _lockFile;
+    private readonly INativeRangeAdapter? _nativeLocks;
+    private readonly bool _ownsHandles;
+    private readonly Lock _nativeLockGate = new();
+    private readonly Lock _refreshGate = new();
+
+    private readonly Dictionary<ulong, (int ReadRefCount, int IntentRefCount, NativeGrant? ReadGrant, NativeGrant? IntentGrant)> _tableOpenLocks = [];
+    private readonly Dictionary<ulong, (int RefCount, NativeGrant Grant)> _tableExclusiveLocks = [];
+    private readonly Dictionary<ulong, (int RefCount, NativeGrant Grant)> _pageWriteLocks = [];
+    private ulong _nextLockRequestId;
+
+    private ulong _extentPages;
+    private byte[] _lastObservedPage0;
+    private Page0CommitCounters _lastObservedCounters;
+    private long _localWriteGeneration;
+    private int _disposed;
+
+    private NativeCompanionSession(
+        IPositionedFile databaseFile,
+        ICompanionLockFile? lockFile,
+        INativeRangeAdapter? nativeLocks,
+        PageCache cache,
+        TransactionCoordinator transactions,
+        FileProfile profile,
+        DatabaseHeader header,
+        ulong extentPages,
+        byte[] initialPage0,
+        Page0CommitCounters initialCounters,
+        bool readOnly,
+        bool exclusive,
+        LockerId locker,
+        bool ownsHandles)
+    {
+        _databaseFile = databaseFile;
+        _lockFile = lockFile;
+        _nativeLocks = nativeLocks;
+        Cache = cache;
+        Transactions = transactions;
+        Profile = profile;
+        Header = header;
+        _extentPages = extentPages;
+        _lastObservedPage0 = initialPage0;
+        _lastObservedCounters = initialCounters;
+        ReadOnly = readOnly;
+        Exclusive = exclusive;
+        Locker = locker;
+        _ownsHandles = ownsHandles;
+    }
+
+    public IPositionedFile DatabaseFile => _databaseFile;
+
+    public ICompanionLockFile? LockFile => _lockFile;
+
+    public PageCache Cache { get; }
+
+    public TransactionCoordinator Transactions { get; }
+
+    public FileProfile Profile { get; }
+
+    public FormatDescriptor Format => Profile.Descriptor;
+
+    public DatabaseHeader Header { get; }
+
+    public bool ReadOnly { get; }
+
+    public bool Exclusive { get; }
+
+    public LockerId Locker { get; }
+
+    /// <summary>True when this non-exclusive session holds a live <see cref="ICompanionLockFile"/> and <see cref="INativeRangeAdapter"/>.</summary>
+    public bool HasExternalLockFile =>
+        Volatile.Read(ref _disposed) == 0 && !Exclusive && _lockFile is not null && _nativeLocks is not null;
+
+    /// <summary>Current database extent in pages (the maximum of the last observed disk extent and cache-allocated pages).</summary>
+    public ulong PageCount
+    {
+        get
+        {
+            ulong diskExtent;
+            lock (_refreshGate)
+            {
+                diskExtent = _extentPages;
+            }
+            return Math.Max(diskExtent, Cache.KnownExtentPages);
+        }
+    }
+
+    /// <summary>Last observed Page 0 commit-counter snapshot (<c>0x0E00</c>/<c>0x0E02</c>/<c>0x0E04</c>).</summary>
+    public Page0CommitCounters LastObservedCounters
+    {
+        get
+        {
+            lock (_refreshGate)
+            {
+                return _lastObservedCounters;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Open a <see cref="NativeCompanionSession"/> over platform-opened <paramref name="handles"/>.
+    /// On failure, <paramref name="session"/> is null and caller retains ownership of <paramref name="handles"/>.
+    /// </summary>
+    public static bool TryOpen(
+        CompanionSessionHandles handles,
+        out NativeCompanionSession? session,
+        out string? failure,
+        int cachePages = 256,
+        LocalLockManager? localLocks = null,
+        LockerId? locker = null,
+        bool ownsHandles = true)
+    {
+        ArgumentNullException.ThrowIfNull(handles);
+        return TryOpen(
+            handles.DatabaseFile,
+            handles.LockFile,
+            handles.ReadOnly,
+            handles.Exclusive,
+            out session,
+            out failure,
+            cachePages,
+            localLocks,
+            locker,
+            ownsHandles);
+    }
+
+    /// <summary>
+    /// Open a <see cref="NativeCompanionSession"/> over an open <paramref name="databaseFile"/> and optional
+    /// <paramref name="lockFile"/>. Non-exclusive writable opens fail closed when <paramref name="lockFile"/> is null.
+    /// On failure, <paramref name="session"/> is null and caller-supplied handles are not disposed.
+    /// </summary>
+    public static bool TryOpen(
+        IPositionedFile databaseFile,
+        ICompanionLockFile? lockFile,
+        bool readOnly,
+        bool exclusive,
+        out NativeCompanionSession? session,
+        out string? failure,
+        int cachePages = 256,
+        LocalLockManager? localLocks = null,
+        LockerId? locker = null,
+        bool ownsHandles = true)
+    {
+        ArgumentNullException.ThrowIfNull(databaseFile);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(cachePages);
+
+        session = null;
+        failure = null;
+
+        if (!exclusive && !readOnly && lockFile is null)
+        {
+            failure = "Non-exclusive writable NativeCompanionSession requires a live ICompanionLockFile (BUG-PEER-LOCK-ADMISSION).";
+            return false;
+        }
+
+        ulong extentBytes = databaseFile.GetExtent();
+        byte[] page0 = new byte[FormatDescriptor.Jet4Family.PageSize];
+        if (extentBytes < (ulong)page0.Length)
+        {
+            failure = $"Database file extent {extentBytes} bytes is smaller than page 0 ({page0.Length} bytes).";
+            return false;
+        }
+
+        TransferReceipt read0 = databaseFile.ReadAt(0, page0);
+        if (read0.Status != TransferStatus.Complete || read0.ProvenPrefixBytes < (ulong)page0.Length)
+        {
+            failure = $"Failed to read page 0 from database file (status={read0.Status}, bytes={read0.ProvenPrefixBytes}).";
+            return false;
+        }
+
+        ProfileRefusal refusal = ProfileSelector.Select(page0, out FileProfile? profile);
+        if (refusal != ProfileRefusal.None || profile is null)
+        {
+            failure = $"Unsupported or unrecognized database format on page 0 ({refusal}).";
+            return false;
+        }
+
+        if (!DatabaseHeader.TryDecode(page0, profile.Descriptor, out DatabaseHeader? header, out string? decodeFailure) || header is null)
+        {
+            failure = decodeFailure ?? "Failed to decode database header on page 0.";
+            return false;
+        }
+
+        DatabaseProtectionInfo? protection = DatabaseProtection.Inspect(page0, profile.Descriptor);
+        if (protection is not null && protection.Kind != DatabaseProtectionKind.None)
+        {
+            failure = $"Protected/encrypted database ({protection.Kind}) requires an authenticated cipher wrapper before opening NativeCompanionSession.";
+            return false;
+        }
+
+        INativeRangeAdapter? adapter = null;
+        if (!exclusive && lockFile is not null)
+        {
+            adapter = lockFile.CreateRangeAdapter("session", disposeLockFileWithAdapter: false);
+            if (!readOnly && adapter is null)
+            {
+                failure = "ICompanionLockFile.CreateRangeAdapter returned null for a writable shared session.";
+                return false;
+            }
+        }
+
+        try
+        {
+            ulong extentPages = extentBytes / (ulong)profile.Descriptor.PageSize;
+            Page0CommitCounters counters = Page0CommitCounters.Read(page0, profile.Descriptor);
+            var pageSource = new FilePageSource(databaseFile, (uint)profile.Descriptor.PageSize, 0xFFFFFF, uint.MaxValue);
+            var cache = new PageCache(pageSource, databaseFile.Incarnation, profile.Descriptor.PageSize, cachePages, locks: localLocks);
+            cache.NoteExtent(extentPages);
+
+            LockerId effectiveLocker = locker ?? new LockerId((ulong)Interlocked.Increment(ref s_lockers));
+            var transactions = new TransactionCoordinator(effectiveLocker)
+            {
+                WaitPolicy = LockWaitPolicy.NoWait,
+            };
+
+            var created = new NativeCompanionSession(
+                databaseFile,
+                lockFile,
+                adapter,
+                cache,
+                transactions,
+                profile,
+                header,
+                extentPages,
+                page0,
+                counters,
+                readOnly,
+                exclusive,
+                effectiveLocker,
+                ownsHandles);
+
+            if (!readOnly)
+            {
+                transactions.Publisher = created;
+            }
+
+            session = created;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            if (adapter is IDisposable disposableAdapter)
+            {
+                disposableAdapter.Dispose();
+            }
+            failure = ex.Message;
+            return false;
+        }
+    }
+
+    /// <summary>Read the user and machine name of another active session in the companion lock file.</summary>
+    public bool TryReadOtherActiveHolder(out string? user, out string? machine)
+    {
+        if (Volatile.Read(ref _disposed) == 0 && _lockFile is { } lf)
+        {
+            return lf.TryReadOtherActiveHolder(out user, out machine);
+        }
+        user = null;
+        machine = null;
+        return false;
+    }
+
+    /// <summary>
+    /// Acquire a ref-counted exclusive companion byte-range write lock on <paramref name="pageNumber"/>
+    /// (<see cref="CompanionLockOffsets.PageLockOffset"/>). Fails closed if this non-exclusive writable session
+    /// holds no companion lock file or range adapter.
+    /// </summary>
+    public bool TryAcquirePageWriteLock(
+        ulong pageNumber,
+        LockWaitPolicy waitPolicy,
+        out string holderUser,
+        out string holderMachine)
+    {
+        holderUser = "Admin";
+        holderMachine = string.Empty;
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return false;
+        }
+        if (Exclusive || ReadOnly)
+        {
+            return true;
+        }
+
+        INativeRangeAdapter adapter;
+        lock (_nativeLockGate)
+        {
+            if (_lockFile is null || _nativeLocks is null)
+            {
+                return false;
+            }
+            if (_pageWriteLocks.TryGetValue(pageNumber, out var existing))
+            {
+                _pageWriteLocks[pageNumber] = (existing.RefCount + 1, existing.Grant);
+                return true;
+            }
+            adapter = _nativeLocks;
+        }
+
+        ulong offset = CompanionLockOffsets.PageLockOffset(pageNumber);
+        int retries = Math.Max(0, waitPolicy.Retries);
+        int delayMs = Math.Max(0, (int)waitPolicy.Delay.TotalMilliseconds);
+
+        for (int attempt = 0; ; attempt++)
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return false;
+            }
+            NativeRangeAcquireResult res = adapter.Acquire(CreateLockFileRequest(offset, 1UL, NativeLockMode.Exclusive));
+            if (res.Granted && res.Grant is not null)
+            {
+                lock (_nativeLockGate)
+                {
+                    if (Volatile.Read(ref _disposed) != 0 || _lockFile is null || _nativeLocks is null)
+                    {
+                        adapter.Release(res.Grant);
+                        return false;
+                    }
+                    if (_pageWriteLocks.TryGetValue(pageNumber, out var raced))
+                    {
+                        adapter.Release(res.Grant);
+                        _pageWriteLocks[pageNumber] = (raced.RefCount + 1, raced.Grant);
+                    }
+                    else
+                    {
+                        _pageWriteLocks[pageNumber] = (1, res.Grant);
+                    }
+                }
+                return true;
+            }
+            if (attempt >= retries)
+            {
+                PopulateFallbackHolder(out holderUser, out holderMachine);
+                return false;
+            }
+            if (delayMs > 0)
+            {
+                Thread.Sleep(delayMs);
+            }
+        }
+    }
+
+    /// <summary>Release one ref-count of the companion page-write lock on <paramref name="pageNumber"/>.</summary>
+    public void ReleasePageWriteLock(ulong pageNumber)
+    {
+        lock (_nativeLockGate)
+        {
+            if (!_pageWriteLocks.TryGetValue(pageNumber, out var existing))
+            {
+                return;
+            }
+            if (existing.RefCount > 1)
+            {
+                _pageWriteLocks[pageNumber] = (existing.RefCount - 1, existing.Grant);
+                return;
+            }
+            _pageWriteLocks.Remove(pageNumber);
+            _nativeLocks?.Release(existing.Grant);
+        }
+    }
+
+    /// <summary>
+    /// Acquire ref-counted per-slot companion table-open locks (<see cref="CompanionLockOffsets.TableReadLockOffset"/>
+    /// and optionally <see cref="CompanionLockOffsets.TableWriteIntentLockOffset"/>) on <paramref name="tableDefPage"/>.
+    /// </summary>
+    public bool TryAcquireTableOpenLock(
+        ulong tableDefPage,
+        LockWaitPolicy waitPolicy,
+        bool readOnly,
+        bool isTableType,
+        out bool downgradedReadOnly,
+        out CompanionTableLockConflict conflict,
+        out string holderUser,
+        out string holderMachine)
+    {
+        downgradedReadOnly = false;
+        conflict = CompanionTableLockConflict.None;
+        holderUser = "Admin";
+        holderMachine = string.Empty;
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            conflict = CompanionTableLockConflict.InUse;
+            return false;
+        }
+        if (Exclusive || tableDefPage == 0)
+        {
+            return true;
+        }
+
+        ICompanionLockFile lf;
+        INativeRangeAdapter adapter;
+        bool wantIntent = isTableType || !readOnly;
+        bool needReadGrant;
+        bool needIntentGrant;
+        bool reservedReadRef = false;
+
+        lock (_nativeLockGate)
+        {
+            if (_lockFile is null || _nativeLocks is null)
+            {
+                if (ReadOnly)
+                {
+                    return true;
+                }
+                conflict = CompanionTableLockConflict.InUse;
+                return false;
+            }
+            bool alreadyHoldsExclusive = _tableExclusiveLocks.ContainsKey(tableDefPage);
+            if (_tableOpenLocks.TryGetValue(tableDefPage, out var existing))
+            {
+                bool hasRead = existing.ReadGrant is not null || alreadyHoldsExclusive;
+                bool hasIntent = !wantIntent || existing.IntentGrant is not null;
+                if (hasRead && hasIntent)
+                {
+                    _tableOpenLocks[tableDefPage] = (
+                        existing.ReadRefCount + 1,
+                        wantIntent ? existing.IntentRefCount + 1 : existing.IntentRefCount,
+                        existing.ReadGrant,
+                        existing.IntentGrant);
+                    return true;
+                }
+                needReadGrant = !hasRead;
+                needIntentGrant = wantIntent && !hasIntent;
+                if (!needReadGrant && existing.ReadGrant is not null)
+                {
+                    _tableOpenLocks[tableDefPage] = (existing.ReadRefCount + 1, existing.IntentRefCount, existing.ReadGrant, existing.IntentGrant);
+                    reservedReadRef = true;
+                }
+            }
+            else
+            {
+                needReadGrant = !alreadyHoldsExclusive;
+                needIntentGrant = wantIntent;
+            }
+            lf = _lockFile;
+            adapter = _nativeLocks;
+        }
+
+        ulong readOffset = CompanionLockOffsets.TableReadLockOffset(tableDefPage, lf.Slot);
+        ulong intentOffset = CompanionLockOffsets.TableWriteIntentLockOffset(tableDefPage, lf.Slot);
+        int retries = Math.Max(0, waitPolicy.Retries);
+        int delayMs = Math.Max(0, (int)waitPolicy.Delay.TotalMilliseconds);
+
+        NativeGrant? readGrant = null;
+        if (needReadGrant)
+        {
+            for (int attempt = 0; ; attempt++)
+            {
+                if (Volatile.Read(ref _disposed) != 0)
+                {
+                    conflict = CompanionTableLockConflict.InUse;
+                    return false;
+                }
+                NativeRangeAcquireResult readRes = adapter.Acquire(CreateLockFileRequest(readOffset, 1UL, NativeLockMode.Exclusive));
+                if (readRes.Granted && readRes.Grant is not null)
+                {
+                    readGrant = readRes.Grant;
+                    break;
+                }
+                if (attempt >= retries)
+                {
+                    conflict = CompanionTableLockConflict.Exclusive;
+                    PopulateTableHolder(lf, tableDefPage, out holderUser, out holderMachine);
+                    return false;
+                }
+                if (delayMs > 0)
+                {
+                    Thread.Sleep(delayMs);
+                }
+            }
+        }
+
+        NativeGrant? intentGrant = null;
+        bool acquiredIntent = wantIntent;
+        if (needIntentGrant)
+        {
+            int intentRetries = isTableType ? retries : 0;
+            int intentDelayMs = isTableType ? delayMs : 0;
+            for (int attempt = 0; ; attempt++)
+            {
+                if (Volatile.Read(ref _disposed) != 0)
+                {
+                    if (readGrant is not null)
+                    {
+                        adapter.Release(readGrant);
+                    }
+                    if (reservedReadRef)
+                    {
+                        ReleaseTableOpenLock(tableDefPage, releaseRead: true, releaseIntent: false);
+                    }
+                    conflict = CompanionTableLockConflict.InUse;
+                    return false;
+                }
+                NativeRangeAcquireResult intentRes = adapter.Acquire(CreateLockFileRequest(intentOffset, 1UL, NativeLockMode.Exclusive));
+                if (intentRes.Granted && intentRes.Grant is not null)
+                {
+                    intentGrant = intentRes.Grant;
+                    break;
+                }
+                if (attempt >= intentRetries)
+                {
+                    if (!isTableType)
+                    {
+                        downgradedReadOnly = true;
+                        acquiredIntent = false;
+                        break;
+                    }
+                    if (readGrant is not null)
+                    {
+                        adapter.Release(readGrant);
+                    }
+                    if (reservedReadRef)
+                    {
+                        ReleaseTableOpenLock(tableDefPage, releaseRead: true, releaseIntent: false);
+                    }
+                    conflict = CompanionTableLockConflict.InUse;
+                    PopulateTableHolder(lf, tableDefPage, out holderUser, out holderMachine);
+                    return false;
+                }
+                if (intentDelayMs > 0)
+                {
+                    Thread.Sleep(intentDelayMs);
+                }
+            }
+        }
+
+        lock (_nativeLockGate)
+        {
+            if (Volatile.Read(ref _disposed) != 0 || _lockFile is null || _nativeLocks is null)
+            {
+                if (intentGrant is not null) adapter.Release(intentGrant);
+                if (readGrant is not null) adapter.Release(readGrant);
+                conflict = CompanionTableLockConflict.InUse;
+                return false;
+            }
+            if (_tableOpenLocks.TryGetValue(tableDefPage, out var raced))
+            {
+                NativeGrant? finalRead = raced.ReadGrant ?? readGrant;
+                if (raced.ReadGrant is not null && readGrant is not null)
+                {
+                    adapter.Release(readGrant);
+                }
+                NativeGrant? finalIntent = raced.IntentGrant ?? intentGrant;
+                if (raced.IntentGrant is not null && intentGrant is not null)
+                {
+                    adapter.Release(intentGrant);
+                }
+                _tableOpenLocks[tableDefPage] = (
+                    reservedReadRef ? raced.ReadRefCount : raced.ReadRefCount + 1,
+                    acquiredIntent ? raced.IntentRefCount + 1 : raced.IntentRefCount,
+                    finalRead,
+                    finalIntent);
+            }
+            else
+            {
+                _tableOpenLocks[tableDefPage] = (1, acquiredIntent ? 1 : 0, readGrant, intentGrant);
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>Release one ref-count of companion table-open lock components on <paramref name="tableDefPage"/>.</summary>
+    public void ReleaseTableOpenLock(ulong tableDefPage, bool releaseRead = true, bool releaseIntent = true)
+    {
+        if (tableDefPage == 0 || (!releaseRead && !releaseIntent))
+        {
+            return;
+        }
+        lock (_nativeLockGate)
+        {
+            if (!_tableOpenLocks.TryGetValue(tableDefPage, out var existing))
+            {
+                return;
+            }
+            int nextRead = releaseRead ? Math.Max(0, existing.ReadRefCount - 1) : existing.ReadRefCount;
+            int nextIntent = releaseIntent ? Math.Max(0, existing.IntentRefCount - 1) : existing.IntentRefCount;
+            NativeGrant? readGrant = existing.ReadGrant;
+            NativeGrant? intentGrant = existing.IntentGrant;
+            if (nextRead == 0 && readGrant is not null)
+            {
+                _nativeLocks?.Release(readGrant);
+                readGrant = null;
+            }
+            if (nextIntent == 0 && intentGrant is not null)
+            {
+                _nativeLocks?.Release(intentGrant);
+                intentGrant = null;
+            }
+            if (nextRead == 0 && nextIntent == 0)
+            {
+                _tableOpenLocks.Remove(tableDefPage);
+            }
+            else
+            {
+                _tableOpenLocks[tableDefPage] = (nextRead, nextIntent, readGrant, intentGrant);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Acquire a ref-counted exclusive companion table lock across all 255 slots of <paramref name="tableDefPage"/>
+    /// (<see cref="CompanionLockOffsets.TableExclusiveRangeOffset"/>) for DDL or exclusive table access.
+    /// </summary>
+    public bool TryAcquireTableExclusiveLock(
+        ulong tableDefPage,
+        LockWaitPolicy waitPolicy,
+        out bool acquiredLock,
+        out string holderUser,
+        out string holderMachine)
+    {
+        acquiredLock = false;
+        holderUser = "Admin";
+        holderMachine = string.Empty;
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return false;
+        }
+        if (Exclusive || ReadOnly || tableDefPage == 0)
+        {
+            return true;
+        }
+
+        ICompanionLockFile lf;
+        INativeRangeAdapter adapter;
+        lock (_nativeLockGate)
+        {
+            if (_lockFile is null || _nativeLocks is null)
+            {
+                return false;
+            }
+            if (_tableExclusiveLocks.TryGetValue(tableDefPage, out var existing))
+            {
+                _tableExclusiveLocks[tableDefPage] = (existing.RefCount + 1, existing.Grant);
+                acquiredLock = true;
+                return true;
+            }
+            lf = _lockFile;
+            adapter = _nativeLocks;
+        }
+
+        ulong offset = CompanionLockOffsets.TableExclusiveRangeOffset(tableDefPage);
+        int retries = Math.Max(0, waitPolicy.Retries);
+        int delayMs = Math.Max(0, (int)waitPolicy.Delay.TotalMilliseconds);
+
+        for (int attempt = 0; ; attempt++)
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return false;
+            }
+            NativeRangeAcquireResult res = adapter.Acquire(CreateLockFileRequest(offset, CompanionLockOffsets.MaxSlots, NativeLockMode.Exclusive));
+            if (res.Granted && res.Grant is not null)
+            {
+                lock (_nativeLockGate)
+                {
+                    if (Volatile.Read(ref _disposed) != 0 || _lockFile is null || _nativeLocks is null)
+                    {
+                        adapter.Release(res.Grant);
+                        return false;
+                    }
+                    if (_tableExclusiveLocks.TryGetValue(tableDefPage, out var raced))
+                    {
+                        adapter.Release(res.Grant);
+                        _tableExclusiveLocks[tableDefPage] = (raced.RefCount + 1, raced.Grant);
+                    }
+                    else
+                    {
+                        _tableExclusiveLocks[tableDefPage] = (1, res.Grant);
+                    }
+                }
+                acquiredLock = true;
+                return true;
+            }
+            if (attempt >= retries)
+            {
+                PopulateTableHolder(lf, tableDefPage, out holderUser, out holderMachine);
+                return false;
+            }
+            if (delayMs > 0)
+            {
+                Thread.Sleep(delayMs);
+            }
+        }
+    }
+
+    /// <summary>Release one ref-count of the exclusive companion table lock on <paramref name="tableDefPage"/>.</summary>
+    public void ReleaseTableExclusiveLock(ulong tableDefPage)
+    {
+        if (tableDefPage == 0)
+        {
+            return;
+        }
+        lock (_nativeLockGate)
+        {
+            if (!_tableExclusiveLocks.TryGetValue(tableDefPage, out var existing))
+            {
+                return;
+            }
+            if (existing.RefCount > 1)
+            {
+                _tableExclusiveLocks[tableDefPage] = (existing.RefCount - 1, existing.Grant);
+                return;
+            }
+            _tableExclusiveLocks.Remove(tableDefPage);
+            if (_nativeLocks is { } adapter)
+            {
+                adapter.Release(existing.Grant);
+                // Gate 4 Finding #4: restore per-slot read lock for any table-open hold that deferred ReadGrant while
+                // this session held the 255-slot exclusive table lock (mirrors ComDatabaseSession.ReleaseExternalTableExclusiveLock).
+                if (_lockFile is { } lf
+                    && _tableOpenLocks.TryGetValue(tableDefPage, out var deferredOpen)
+                    && deferredOpen.ReadRefCount > 0
+                    && deferredOpen.ReadGrant is null)
+                {
+                    ulong readOffset = CompanionLockOffsets.TableReadLockOffset(tableDefPage, lf.Slot);
+                    NativeRangeAcquireResult readRes = adapter.Acquire(CreateLockFileRequest(readOffset, 1UL, NativeLockMode.Exclusive));
+                    if (readRes.Granted && readRes.Grant is not null)
+                    {
+                        _tableOpenLocks[tableDefPage] = (deferredOpen.ReadRefCount, deferredOpen.IntentRefCount, readRes.Grant, deferredOpen.IntentGrant);
+                    }
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Transiently probe the per-slot table-read and table-write-intent ranges on <paramref name="tableDefPage"/>
+    /// before executing DML writes.
+    /// </summary>
+    public bool TryProbeTableForWrite(
+        ulong tableDefPage,
+        LockWaitPolicy waitPolicy,
+        out CompanionTableLockConflict conflict,
+        out string holderUser,
+        out string holderMachine)
+    {
+        conflict = CompanionTableLockConflict.None;
+        holderUser = "Admin";
+        holderMachine = string.Empty;
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            conflict = CompanionTableLockConflict.InUse;
+            return false;
+        }
+        if (Exclusive || tableDefPage == 0)
+        {
+            return true;
+        }
+
+        ICompanionLockFile lf;
+        INativeRangeAdapter adapter;
+        bool checkRead;
+        bool checkIntent;
+        lock (_nativeLockGate)
+        {
+            if (_lockFile is null || _nativeLocks is null)
+            {
+                if (ReadOnly)
+                {
+                    return true;
+                }
+                conflict = CompanionTableLockConflict.InUse;
+                return false;
+            }
+            bool hasOwnOpen = _tableOpenLocks.TryGetValue(tableDefPage, out var open);
+            checkRead = !_tableExclusiveLocks.ContainsKey(tableDefPage) && !(hasOwnOpen && open.ReadGrant is not null);
+            checkIntent = !(hasOwnOpen && open.IntentGrant is not null);
+            if (!checkRead && !checkIntent)
+            {
+                return true;
+            }
+            lf = _lockFile;
+            adapter = _nativeLocks;
+        }
+
+        int retries = Math.Max(0, waitPolicy.Retries);
+        int delayMs = Math.Max(0, (int)waitPolicy.Delay.TotalMilliseconds);
+
+        if (checkRead)
+        {
+            ulong readOffset = CompanionLockOffsets.TableReadLockOffset(tableDefPage, lf.Slot);
+            for (int attempt = 0; ; attempt++)
+            {
+                if (Volatile.Read(ref _disposed) != 0)
+                {
+                    conflict = CompanionTableLockConflict.InUse;
+                    return false;
+                }
+                NativeRangeAcquireResult res = adapter.Acquire(CreateLockFileRequest(readOffset, 1UL, NativeLockMode.Exclusive));
+                if (res.Granted && res.Grant is not null)
+                {
+                    adapter.Release(res.Grant);
+                    break;
+                }
+                if (attempt >= retries)
+                {
+                    conflict = CompanionTableLockConflict.Exclusive;
+                    PopulateTableHolder(lf, tableDefPage, out holderUser, out holderMachine);
+                    return false;
+                }
+                if (delayMs > 0)
+                {
+                    Thread.Sleep(delayMs);
+                }
+            }
+        }
+
+        if (checkIntent)
+        {
+            ulong intentOffset = CompanionLockOffsets.TableWriteIntentLockOffset(tableDefPage, lf.Slot);
+            for (int attempt = 0; ; attempt++)
+            {
+                if (Volatile.Read(ref _disposed) != 0)
+                {
+                    conflict = CompanionTableLockConflict.InUse;
+                    return false;
+                }
+                NativeRangeAcquireResult res = adapter.Acquire(CreateLockFileRequest(intentOffset, 1UL, NativeLockMode.Exclusive));
+                if (res.Granted && res.Grant is not null)
+                {
+                    adapter.Release(res.Grant);
+                    break;
+                }
+                if (attempt >= retries)
+                {
+                    conflict = CompanionTableLockConflict.InUse;
+                    PopulateTableHolder(lf, tableDefPage, out holderUser, out holderMachine);
+                    return false;
+                }
+                if (delayMs > 0)
+                {
+                    Thread.Sleep(delayMs);
+                }
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Inspect the backing database file's extent and Page 0 commit counters (<c>0x0E00</c>/<c>0x0E02</c>/<c>0x0E04</c>)
+    /// using wrap-aware comparison (<see cref="CommitCounterMath.HasChanged"/> / <see cref="Page0CommitCounters.DiffersFrom"/>,
+    /// handling ACCDB <c>0xFFFF -&gt; 0x0100</c> cleanly without raw <c>&lt;</c>/<c>&gt;</c> ordering).
+    /// </summary>
+    public bool DetectPeerChange(
+        out Page0CommitCounters currentCounters,
+        out bool countersChanged,
+        out bool extentGrew,
+        out bool rawPage0Changed)
+    {
+        return DetectPeerChangeCore(out currentCounters, out countersChanged, out extentGrew, out rawPage0Changed, out _, out _);
+    }
+
+    /// <summary>
+    /// Refresh clean cached pages from disk when an external peer has advanced Page 0 commit counters (including across
+    /// the ACCDB <c>0xFFFF -&gt; 0x0100</c> wrap boundary), modified Page 0 bytes, or grown the file extent.
+    /// Returns <see langword="true"/> when a peer change was detected and <see cref="PageCache.RefreshFromFile"/> ran.
+    /// </summary>
+    public bool RefreshIfPeerChanged(IReadOnlyCollection<ulong>? pages = null)
+    {
+        if (Volatile.Read(ref _disposed) != 0 || Exclusive)
+        {
+            return false;
+        }
+
+        long localGenBefore;
+        lock (_refreshGate)
+        {
+            localGenBefore = _localWriteGeneration;
+        }
+
+        if (!DetectPeerChangeCore(out Page0CommitCounters currentCounters, out _, out _, out _, out ulong diskExtentPages, out byte[]? diskPage0))
+        {
+            return false;
+        }
+
+        Cache.NoteExtent(diskExtentPages);
+
+        ExternalInvalidationReceipt receipt = Cache.RefreshFromFile(pages);
+        if (receipt.SessionClosed)
+        {
+            return false;
+        }
+
+        // Advance the last-observed baseline and extent only on a complete full-cache refresh with no skipped active
+        // loads and no concurrent local writes during the refresh (Gate 4 Finding #8).
+        if (pages is null && receipt.SkippedActiveLoadPages.Count == 0 && diskPage0 is not null)
+        {
+            lock (_refreshGate)
+            {
+                if (_localWriteGeneration == localGenBefore)
+                {
+                    if (diskExtentPages > _extentPages)
+                    {
+                        _extentPages = diskExtentPages;
+                    }
+                    _lastObservedPage0 = diskPage0;
+                    _lastObservedCounters = currentCounters;
+                }
+            }
+        }
+
+        return true;
+    }
+
+    public IPositionedFile? Writable(PageCache cache, IReadOnlyCollection<ulong> pages, out string? failure)
+    {
+        failure = null;
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            failure = "NativeCompanionSession is disposed.";
+            return null;
+        }
+        if (ReadOnly)
+        {
+            failure = "NativeCompanionSession is read-only.";
+            return null;
+        }
+        if (!Exclusive && (_lockFile is null || _nativeLocks is null))
+        {
+            failure = "Non-exclusive writable NativeCompanionSession requires a live ICompanionLockFile and INativeRangeAdapter (BUG-PEER-LOCK-ADMISSION).";
+            return null;
+        }
+        return new LocalWriteTrackingFile(this, _databaseFile);
+    }
+
+    public bool IsExclusiveSession(PageCache cache) => Exclusive;
+
+    public bool IsSecondaryCommitSlot(PageCache cache) => false;
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        Exception? firstFailure = null;
+        lock (_nativeLockGate)
+        {
+            if (_nativeLocks is { } adapter)
+            {
+                foreach (var entry in _pageWriteLocks.Values)
+                {
+                    adapter.Release(entry.Grant);
+                }
+                foreach (var entry in _tableExclusiveLocks.Values)
+                {
+                    adapter.Release(entry.Grant);
+                }
+                foreach (var entry in _tableOpenLocks.Values)
+                {
+                    if (entry.IntentGrant is not null)
+                    {
+                        adapter.Release(entry.IntentGrant);
+                    }
+                    if (entry.ReadGrant is not null)
+                    {
+                        adapter.Release(entry.ReadGrant);
+                    }
+                }
+            }
+            _pageWriteLocks.Clear();
+            _tableExclusiveLocks.Clear();
+            _tableOpenLocks.Clear();
+        }
+
+        try
+        {
+            Transactions.Dispose();
+        }
+        catch (Exception ex)
+        {
+            firstFailure = ex;
+        }
+
+        if (_nativeLocks is IDisposable disposableAdapter)
+        {
+            try
+            {
+                disposableAdapter.Dispose();
+            }
+            catch (Exception ex)
+            {
+                firstFailure = firstFailure is null ? ex : new AggregateException(firstFailure, ex);
+            }
+        }
+
+        if (_ownsHandles)
+        {
+            if (_lockFile is not null)
+            {
+                try
+                {
+                    _lockFile.Dispose();
+                }
+                catch (Exception ex)
+                {
+                    firstFailure = firstFailure is null ? ex : new AggregateException(firstFailure, ex);
+                }
+            }
+            try
+            {
+                _databaseFile.Dispose();
+            }
+            catch (Exception ex)
+            {
+                firstFailure = firstFailure is null ? ex : new AggregateException(firstFailure, ex);
+            }
+        }
+
+        if (firstFailure is not null)
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(firstFailure).Throw();
+        }
+    }
+
+    private bool DetectPeerChangeCore(
+        out Page0CommitCounters currentCounters,
+        out bool countersChanged,
+        out bool extentGrew,
+        out bool rawPage0Changed,
+        out ulong diskExtentPages,
+        out byte[]? diskPage0)
+    {
+        lock (_refreshGate)
+        {
+            currentCounters = _lastObservedCounters;
+            diskExtentPages = _extentPages;
+        }
+        countersChanged = false;
+        extentGrew = false;
+        rawPage0Changed = false;
+        diskPage0 = null;
+
+        if (Volatile.Read(ref _disposed) != 0 || Exclusive)
+        {
+            return false;
+        }
+
+        ulong extentBytes = _databaseFile.GetExtent();
+        ulong fileExtentPages = extentBytes / (ulong)Format.PageSize;
+        if (fileExtentPages > diskExtentPages)
+        {
+            diskExtentPages = fileExtentPages;
+            extentGrew = true;
+        }
+
+        byte[] page0 = new byte[Format.PageSize];
+        TransferReceipt read0 = _databaseFile.ReadAt(0, page0);
+        if (read0.Status == TransferStatus.Complete && read0.ProvenPrefixBytes >= (ulong)page0.Length)
+        {
+            diskPage0 = page0;
+            currentCounters = Page0CommitCounters.Read(page0, Format);
+            lock (_refreshGate)
+            {
+                countersChanged = currentCounters.DiffersFrom(_lastObservedCounters);
+                rawPage0Changed = !_lastObservedPage0.AsSpan().SequenceEqual(page0);
+            }
+        }
+
+        return countersChanged || extentGrew || rawPage0Changed;
+    }
+
+    private void NoteLocalDiskWrite(ulong offset, ReadOnlySpan<byte> written)
+    {
+        if (written.IsEmpty)
+        {
+            return;
+        }
+        ulong endBytes = checked(offset + (ulong)written.Length);
+        ulong pageSize = (ulong)Format.PageSize;
+        ulong endPages = (endBytes + pageSize - 1UL) / pageSize;
+
+        lock (_refreshGate)
+        {
+            _localWriteGeneration++;
+            if (endPages > _extentPages)
+            {
+                _extentPages = endPages;
+            }
+            if (offset < pageSize)
+            {
+                int start = (int)offset;
+                int count = (int)Math.Min((ulong)written.Length, pageSize - offset);
+                written[..count].CopyTo(_lastObservedPage0.AsSpan(start, count));
+                _lastObservedCounters = Page0CommitCounters.Read(_lastObservedPage0, Format);
+            }
+        }
+    }
+
+    private void NoteLocalExtent(ulong extentBytes)
+    {
+        ulong pages = extentBytes / (ulong)Format.PageSize;
+        lock (_refreshGate)
+        {
+            _localWriteGeneration++;
+            if (pages > _extentPages)
+            {
+                _extentPages = pages;
+            }
+        }
+    }
+
+    private NativeRangeRequest CreateLockFileRequest(ulong offset, ulong length, NativeLockMode mode) => new()
+    {
+        RequestId = Interlocked.Increment(ref _nextLockRequestId),
+        Generation = 1,
+        LogicalOwnerId = Locker,
+        FileSessionIncarnation = _databaseFile.Incarnation,
+        TargetHandleOwner = "session",
+        ResourceNamespace = NativeResourceNamespace.LockFile,
+        Offset = offset,
+        Length = length,
+        SharedOrExclusive = mode,
+        WaitIntent = NativeWaitIntent.Immediate,
+    };
+
+    private void PopulateFallbackHolder(out string holderUser, out string holderMachine)
+    {
+        if (_lockFile is { } lf && lf.TryReadOtherActiveHolder(out string? u, out string? m) && u is not null && m is not null)
+        {
+            holderUser = u;
+            holderMachine = m;
+            return;
+        }
+        holderUser = "Admin";
+        holderMachine = string.Empty;
+    }
+
+    private void PopulateTableHolder(ICompanionLockFile lf, ulong tableDefPage, out string holderUser, out string holderMachine)
+    {
+        if (lf.TryFindTableLockHolder(tableDefPage, out string? u, out string? m) && u is not null && m is not null)
+        {
+            holderUser = u;
+            holderMachine = m;
+            return;
+        }
+        PopulateFallbackHolder(out holderUser, out holderMachine);
+    }
+
+    private sealed class LocalWriteTrackingFile(NativeCompanionSession owner, IPositionedFile inner) : IPositionedFile
+    {
+        public ulong Incarnation => inner.Incarnation;
+
+        public FileIdentity Identity => inner.Identity;
+
+        public TransferReceipt ReadAt(ulong offset, Memory<byte> buffer, CancellationToken cancellation = default) =>
+            inner.ReadAt(offset, buffer, cancellation);
+
+        public TransferReceipt WriteAt(ulong offset, ReadOnlyMemory<byte> buffer, CancellationToken cancellation = default)
+        {
+            TransferReceipt receipt = inner.WriteAt(offset, buffer, cancellation);
+            if (receipt.ProvenPrefixBytes > 0)
+            {
+                int writtenBytes = (int)Math.Min((ulong)buffer.Length, receipt.ProvenPrefixBytes);
+                owner.NoteLocalDiskWrite(offset, buffer.Span[..writtenBytes]);
+            }
+            return receipt;
+        }
+
+        public FileOperationResult Flush() => inner.Flush();
+
+        public ulong GetExtent() => inner.GetExtent();
+
+        public FileOperationResult SetExtent(ulong extent)
+        {
+            FileOperationResult result = inner.SetExtent(extent);
+            if (result.Succeeded)
+            {
+                owner.NoteLocalExtent(extent);
+            }
+            return result;
+        }
+
+        public void Dispose()
+        {
+            // Borrowed handle owned by NativeCompanionSession.
+        }
+    }
+}

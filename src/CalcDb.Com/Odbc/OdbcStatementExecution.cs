@@ -2576,13 +2576,43 @@ internal static unsafe class OdbcStatementExecutor
                 return RetireCanceledOperation(stmt, opOwner, dynFn, dynCode, clearBeforePost: true);
             }
 
+            // Gate 4 Finding #2: refresh external writes & catalog BEFORE resolving DDL target tableDefPages.
             db.RefreshBeforeWrite(allPages: false);
-            ActionOutcome outcome = ActionExecutor.Execute(
-                plan.NormalizedDdlSql!,
-                db.SqlSchemaDatabase,
-                options: 128,
-                source: ActionErrorSource.Database,
-                cancellationToken: opOwner.Token);
+
+            if (!ExternalSqlLockGuard.TryAcquireForDdl(
+                    db.Session,
+                    plan.NormalizedDdlSql!,
+                    plan.ParsedDdl,
+                    db.Transactions.WaitPolicy,
+                    out List<ulong>? ddlLocks,
+                    out SqlFailure? lockFailure,
+                    onCatalogReloaded: db.InvalidateSqlCache))
+            {
+                opOwner.SettleFailed();
+                stmt.LastRowCount = 0;
+                stmt.CloseToPostExecutionState();
+                return PostSqlFailure(stmt, lockFailure!);
+            }
+
+            ActionOutcome outcome;
+            try
+            {
+                outcome = ActionExecutor.Execute(
+                    plan.NormalizedDdlSql!,
+                    db.SqlSchemaDatabase,
+                    options: 128,
+                    source: ActionErrorSource.Database,
+                    cancellationToken: opOwner.Token);
+                if (outcome.Succeeded && db.Transactions.Depth > 0 && ddlLocks is not null)
+                {
+                    db.TrackTxnExternalDdlLocks(ddlLocks);
+                    ddlLocks = null;
+                }
+            }
+            finally
+            {
+                ExternalSqlLockGuard.ReleaseDdlLocks(db.Session, ddlLocks);
+            }
 
             if (!outcome.Succeeded)
             {
@@ -2793,15 +2823,48 @@ internal static unsafe class OdbcStatementExecutor
                     }
                 }
 
+                if (!ExternalSqlLockGuard.TryAcquireForAction(
+                        db.Session,
+                        db.ComSql,
+                        boundAction,
+                        boundParams,
+                        db.Transactions.OverlayOf(db.Cache),
+                        db.Transactions.WaitPolicy,
+                        out List<ulong>? pageLocks,
+                        out SqlFailure? lockFailure))
+                {
+                    failedSets++;
+                    string mappedLockState = PostSqlFailureAndReturnState(stmt, lockFailure!, rowNumber: s + 1, columnNumber: SQL_NO_COLUMN_NUMBER);
+                    if (statusArr is not null)
+                    {
+                        statusArr[s] = SQL_PARAM_ERROR;
+                    }
+                    receipts.Add(new OdbcParameterSetReceipt(s, OdbcParameterSetDisposition.Failed, 0, mappedLockState, lockFailure!.IsNotModelled ? 0 : lockFailure.Number, lockFailure.Message));
+                    continue;
+                }
+
                 // Execute through shared CalcDb.Sql ActionExecutor with dbFailOnError (128) so each parameter set
                 // enforces PK/unique/FK/NOT NULL/CHECK atomically while preserving earlier succeeded sets!
-                ActionOutcome outcome = ActionExecutor.Execute(
-                    boundAction,
-                    db.SqlSchemaDatabase,
-                    options: 128,
-                    parameters: boundParams,
-                    source: ActionErrorSource.Database,
-                    cancellationToken: opOwner.Token);
+                ActionOutcome outcome;
+                try
+                {
+                    outcome = ActionExecutor.Execute(
+                        boundAction,
+                        db.SqlSchemaDatabase,
+                        options: 128,
+                        parameters: boundParams,
+                        source: ActionErrorSource.Database,
+                        cancellationToken: opOwner.Token);
+                    if (outcome.Succeeded && db.Transactions.Depth > 0 && pageLocks is not null)
+                    {
+                        db.TrackTxnExternalPageLocks(pageLocks);
+                        pageLocks = null;
+                    }
+                }
+                finally
+                {
+                    ExternalSqlLockGuard.ReleasePageLocks(db.Session, pageLocks);
+                }
 
                 if (!outcome.Succeeded)
                 {
@@ -3257,7 +3320,7 @@ internal static unsafe class OdbcStatementExecutor
             3061 => "07002", // Too few parameters
             3464 or 3421 => "22018", // Data type mismatch
             6 or 11 or 3349 => "22003", // Overflow / division by zero
-            3045 or 3186 or 3188 or 3218 or 3260 => "40001", // Serialization / lock conflict
+            3045 or 3186 or 3188 or 3211 or 3218 or 3260 or 3261 or 3262 => "40001", // Serialization / lock conflict
             _ => "HY000",
         };
         stmt.Diagnostics.PostError(

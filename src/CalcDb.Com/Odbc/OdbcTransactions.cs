@@ -294,6 +294,7 @@ internal static class OdbcTransactionManager
         // Connected without an active manual transaction: close open cursors (SQL_CB_CLOSE) and succeed as NoOp.
         if (dbc.State == OdbcConnectionState.Connected || tx.Depth == 0)
         {
+            db.ReleaseAllTxnExternalLocks();
             dbc.CloseOpenCursorsForTransactionEnd();
             dbc.State = OdbcConnectionState.Connected;
             return RecordReceipt(dbc, new OdbcTransactionParticipantReceipt(
@@ -339,6 +340,10 @@ internal static class OdbcTransactionManager
         if (receipt.LogicalScopeOutcome == ResolutionLogicalOutcome.Committed && !hasUnresolved)
         {
             opOwner.SettleCompleted();
+            if (tx.Depth == 0)
+            {
+                db.ReleaseAllTxnExternalLocks();
+            }
             dbc.CloseOpenCursorsForTransactionEnd();
             if (hadSchemaChanges && tx.Depth == 0)
             {
@@ -421,6 +426,10 @@ internal static class OdbcTransactionManager
         if (outcome.Succeeded && !hasUnresolved)
         {
             opOwner.SettleCompleted();
+            if (tx.Depth == 0)
+            {
+                db.ReleaseAllTxnExternalLocks();
+            }
             dbc.CloseOpenCursorsForTransactionEnd();
             db.InvalidateSqlCache();
             dbc.State = tx.Depth > 0 ? OdbcConnectionState.InManualTransaction : OdbcConnectionState.Connected;
@@ -484,6 +493,10 @@ internal static class OdbcTransactionManager
         if (!stillUnresolved)
         {
             opOwner.SettleCompleted();
+            if (tx.Depth == 0)
+            {
+                db.ReleaseAllTxnExternalLocks();
+            }
             dbc.CloseOpenCursorsForTransactionEnd();
             db.InvalidateSqlCache();
             dbc.State = tx.Depth > 0 ? OdbcConnectionState.InManualTransaction : OdbcConnectionState.Connected;
