@@ -13,7 +13,7 @@
   - Bounded `<= 128 MiB` streaming `CompactFile` with reversible down-compaction back to ACE-openable `Standard` or `LargeCapable` when live data fits under 2 GiB, plus the `calcdb-oracle large-mode` CLI command.
 - **Full ACE-compatible OLE DB provider (`W-L5`) and ODBC 3.8 driver (`W-L6`):** Complete `CalcDb.OLEDB.12.0` / `Microsoft.ACE.OLEDB.12.0` provider and ODBC 3.8 driver (all 7 ACE-supported catalog exports) alongside DAO and ADO/ADOX/MSPersist.
 - **Multi-user cross-process locking (`W-11` / `W-12`):** Full cross-process `.laccdb` / `.ldb` locking on Windows (including live `ACE 16 <-> CalcDb` interop) and `F_OFD_SETLK` locking on Linux.
-- **Performance Campaign Rounds 1 & 2 (Waves 1–17):** SQL hash joins and hash `GROUP BY`, subquery caching and indexed `EXISTS`, streaming `COUNT(*)`, `O(1)` catalog and `QueryDef` lookup, zero-allocation index deletes and write-batch coalescing, and `O(1)` `PageCache` pressure spill.
+- **Performance Campaign Rounds 1–3 (Waves 1–23):** SQL hash joins and hash `GROUP BY`, two-table `WHERE` pushdown and indexed join probes, subquery caching and indexed `EXISTS`, streaming `COUNT(*)` over one to three tables, `O(1)` catalog and `QueryDef` lookup, zero-allocation index deletes and write-batch coalescing, `O(1)` `PageCache` pressure spill and frame recycling, pooled Memo `AppendChunk` staging, and single-parse DDL.
 
 ---
 
