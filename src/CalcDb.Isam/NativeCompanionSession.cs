@@ -340,7 +340,7 @@ public sealed class NativeCompanionSession : IPublicationTarget, IDisposable
             {
                 return false;
             }
-            NativeRangeAcquireResult res = adapter.Acquire(CreateLockFileRequest(offset, 1UL, NativeLockMode.Exclusive));
+            NativeRangeAcquireResult res = adapter.Acquire(CreateLockFileRequest(offset, CompanionLockOffsets.PageLockLength, NativeLockMode.Exclusive));
             if (res.Granted && res.Grant is not null)
             {
                 lock (_nativeLockGate)
@@ -528,8 +528,13 @@ public sealed class NativeCompanionSession : IPublicationTarget, IDisposable
                 NativeRangeAcquireResult intentRes = adapter.Acquire(CreateLockFileRequest(intentOffset, 1UL, NativeLockMode.Exclusive));
                 if (intentRes.Granted && intentRes.Grant is not null)
                 {
-                    intentGrant = intentRes.Grant;
-                    break;
+                    ulong denyWriteRange = CompanionLockOffsets.TableDenyWriteExclusiveRangeOffset(tableDefPage);
+                    if (TryProbeBandExcludingSlot(adapter, denyWriteRange, CompanionLockOffsets.MaxSlots, lf.Slot - 1))
+                    {
+                        intentGrant = intentRes.Grant;
+                        break;
+                    }
+                    adapter.Release(intentRes.Grant);
                 }
                 if (attempt >= intentRetries)
                 {
@@ -683,7 +688,7 @@ public sealed class NativeCompanionSession : IPublicationTarget, IDisposable
             {
                 return false;
             }
-            NativeRangeAcquireResult res = adapter.Acquire(CreateLockFileRequest(offset, CompanionLockOffsets.MaxSlots, NativeLockMode.Exclusive));
+            NativeRangeAcquireResult res = adapter.Acquire(CreateLockFileRequest(offset, CompanionLockOffsets.TableExclusiveRangeLength, NativeLockMode.Exclusive));
             if (res.Granted && res.Grant is not null)
             {
                 lock (_nativeLockGate)
@@ -843,6 +848,7 @@ public sealed class NativeCompanionSession : IPublicationTarget, IDisposable
         if (checkIntent)
         {
             ulong intentOffset = CompanionLockOffsets.TableWriteIntentLockOffset(tableDefPage, lf.Slot);
+            ulong denyWriteRange = CompanionLockOffsets.TableDenyWriteExclusiveRangeOffset(tableDefPage);
             for (int attempt = 0; ; attempt++)
             {
                 if (Volatile.Read(ref _disposed) != 0)
@@ -853,8 +859,13 @@ public sealed class NativeCompanionSession : IPublicationTarget, IDisposable
                 NativeRangeAcquireResult res = adapter.Acquire(CreateLockFileRequest(intentOffset, 1UL, NativeLockMode.Exclusive));
                 if (res.Granted && res.Grant is not null)
                 {
+                    // II-09 §20 Dekker order: hold 0x5000+s across the slot-excluding 0x6000 probe.
+                    bool denyClear = TryProbeBandExcludingSlot(adapter, denyWriteRange, CompanionLockOffsets.MaxSlots, lf.Slot - 1);
                     adapter.Release(res.Grant);
-                    break;
+                    if (denyClear)
+                    {
+                        break;
+                    }
                 }
                 if (attempt >= retries)
                 {
@@ -1135,6 +1146,41 @@ public sealed class NativeCompanionSession : IPublicationTarget, IDisposable
                 _extentPages = pages;
             }
         }
+    }
+
+    private bool TryProbeBandExcludingSlot(INativeRangeAdapter adapter, ulong bandStart, int bandLength, int ownSlotZeroBased)
+    {
+        if (ownSlotZeroBased < 0 || ownSlotZeroBased >= bandLength)
+        {
+            NativeRangeAcquireResult whole = adapter.Acquire(CreateLockFileRequest(bandStart, (ulong)bandLength, NativeLockMode.Exclusive));
+            if (whole.Granted && whole.Grant is not null)
+            {
+                adapter.Release(whole.Grant);
+                return true;
+            }
+            return false;
+        }
+        if (ownSlotZeroBased > 0)
+        {
+            NativeRangeAcquireResult left = adapter.Acquire(CreateLockFileRequest(bandStart, (ulong)ownSlotZeroBased, NativeLockMode.Exclusive));
+            if (!left.Granted || left.Grant is null)
+            {
+                return false;
+            }
+            adapter.Release(left.Grant);
+        }
+        int rightCount = bandLength - ownSlotZeroBased - 1;
+        if (rightCount > 0)
+        {
+            ulong rightStart = checked(bandStart + (ulong)ownSlotZeroBased + 1UL);
+            NativeRangeAcquireResult right = adapter.Acquire(CreateLockFileRequest(rightStart, (ulong)rightCount, NativeLockMode.Exclusive));
+            if (!right.Granted || right.Grant is null)
+            {
+                return false;
+            }
+            adapter.Release(right.Grant);
+        }
+        return true;
     }
 
     private NativeRangeRequest CreateLockFileRequest(ulong offset, ulong length, NativeLockMode mode) => new()

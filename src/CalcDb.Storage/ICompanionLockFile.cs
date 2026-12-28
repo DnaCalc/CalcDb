@@ -10,31 +10,56 @@ namespace CalcDb.Storage;
 /// </summary>
 public static class CompanionLockOffsets
 {
-    /// <summary>1-byte per-slot session lock base (<see cref="SlotLockBase"/> + slot, 1-based; <c>evidence/w-10-readers-only/lock-ranges-shared-readonly</c>).</summary>
+    /// <summary>1-byte per-slot session lock base (<see cref="SlotLockBase"/> + slot, 1-based; <c>evidence/w-10-readers-only/lock-ranges-shared-readonly</c>, <c>evidence/r-lock-mixed-engine/lock-mixed-slot-and-table-ranges-accdb-mdb</c> <c>a01f22e1fc.a1</c>).</summary>
     public const ulong SlotLockBase = 0x1000_0000;
 
     /// <summary>
-    /// CalcDb-to-CalcDb multi-process per-page edit/write lock base (<see cref="PageLockBase"/> + pageNumber, 1 byte
-    /// exclusive; <c>W-12</c>). Mixed CalcDb+ACE co-access page-lock ranges remain Open (<c>II-09 §20</c>).
+    /// 1-byte per-slot row-locking mode marker base (<c>0x1000_0100 + (slot - 1)</c>, len <c>1</c>, exclusive;
+    /// ADO <c>Jet OLEDB:Database Locking Mode = 1</c>; <c>II-09 §20</c>, <c>P0.7</c>;
+    /// <c>evidence/r-lock-mixed-engine/lock-mixed-slot-and-table-ranges-accdb-mdb</c> <c>a01f22e1fc.a1</c>,
+    /// <c>evidence/r-large-1-supplement/lfm-lock-near2g-ado-row-vs-page-accdb</c> <c>8dcaf07f98.a1</c>).
+    /// </summary>
+    public const ulong RowLockModeMarkerBase = 0x1000_0100;
+
+    /// <summary>
+    /// ACE 16 page- and row-lock band base (<c>0x2000_0000</c>; <c>II-09 §20</c>, <c>P0.7</c>; identical across ACCDB
+    /// <c>.laccdb</c> and Jet 4 MDB <c>.ldb</c>; <c>evidence/r-lock-mixed-engine/lock-mixed-slot-and-table-ranges-accdb-mdb</c>
+    /// <c>a01f22e1fc.a1</c>, <c>lock-mixed-write-fail-kill-accdb</c> <c>4600a9f55f.a1</c>,
+    /// <c>evidence/r-large-1/lfm-lock-near2g-accdb</c> <c>69cab90338.a1</c>):
+    /// page-mode edit / <c>BeginTrans UPDATE</c> lock on data page <c>p</c> locks <c>[0x2000_0000 + (p &lt;&lt; 9) + 1, +257)</c>,
+    /// and row-mode edit lock on row slot <c>r</c> (0-based <c>0..255</c>) locks <c>[0x2000_0000 + (p &lt;&lt; 9) + 1 + r, +1)</c>.
     /// </summary>
     public const ulong PageLockBase = 0x2000_0000;
 
-    /// <summary>CalcDb-to-CalcDb multi-process per-row edit lock base (<see cref="RowLockBase"/> + (pageNumber &lt;&lt; 9) + rowSlot).</summary>
-    public const ulong RowLockBase = 0x3000_0000;
+    /// <summary>Length in bytes of an ACE 16 page-mode edit / <c>BeginTrans UPDATE</c> lock (<c>257</c> bytes covering row slots <c>0..255</c> plus the page-lock sentinel byte at <c>+256</c>; <c>II-09 §20</c>, <c>P0.7</c>).</summary>
+    public const ulong PageLockLength = 257UL;
+
+    /// <summary>Maximum number of 0-based per-page row lock slots (<c>0..255</c>) inside a page-lock span before the page-lock sentinel byte.</summary>
+    public const int MaxRowSlotsPerPage = 256;
 
     /// <summary>
-    /// Per-slot table-open read lock base (<c>0x4000_0000 + (tableDefPage &lt;&lt; 9) + slot</c>), matching the single ACCDB
-    /// slot-1 page-42 observation (<c>0x40005401+1</c>) in <c>evidence/w-10-readers-only/lock-ranges-shared-readonly</c>
-    /// (<c>34110f93a8.a1</c> event 15) and used for CalcDb-to-CalcDb multi-process coordination.
+    /// Per-slot table-open read lock base (<c>0x4000_0000 + (tableDefPage &lt;&lt; 9) + slot</c>, len <c>1</c>, exclusive),
+    /// identical across ACCDB <c>.laccdb</c> and Jet 4 MDB <c>.ldb</c> (<c>II-09 §20</c>, <c>P0.7</c>;
+    /// <c>evidence/r-lock-mixed-engine/lock-mixed-slot-and-table-ranges-accdb-mdb</c> <c>a01f22e1fc.a1</c>).
     /// </summary>
     public const ulong TableReadLockBase = 0x4000_0000;
 
     /// <summary>
-    /// Per-slot table-open write-intent lock base (<c>0x5000_0000 + (tableDefPage &lt;&lt; 9) + slot</c>), matching the single
-    /// ACCDB slot-1 page-42 observation (<c>0x50005401+1</c>) in <c>evidence/w-10-readers-only/lock-ranges-shared-readonly</c>
-    /// (<c>34110f93a8.a1</c> event 15) and used for CalcDb-to-CalcDb multi-process coordination.
+    /// Per-slot table-open write-intent lock base (<c>0x5000_0000 + (tableDefPage &lt;&lt; 9) + slot</c>, len <c>1</c>, exclusive),
+    /// identical across ACCDB <c>.laccdb</c> and Jet 4 MDB <c>.ldb</c> (<c>II-09 §20</c>, <c>P0.7</c>;
+    /// <c>evidence/r-lock-mixed-engine/lock-mixed-slot-and-table-ranges-accdb-mdb</c> <c>a01f22e1fc.a1</c>).
     /// </summary>
     public const ulong TableWriteIntentLockBase = 0x5000_0000;
+
+    /// <summary>
+    /// Per-slot <c>dbDenyWrite</c> table lock base (<c>0x6000_0000 + (tableDefPage &lt;&lt; 9) + slot</c>, len <c>1</c>, exclusive),
+    /// identical across ACCDB <c>.laccdb</c> and Jet 4 MDB <c>.ldb</c> (<c>II-09 §20</c>, <c>P0.7</c>;
+    /// <c>evidence/r-lock-mixed-engine/lock-mixed-slot-and-table-ranges-accdb-mdb</c> <c>a01f22e1fc.a1</c>).
+    /// </summary>
+    public const ulong TableDenyWriteLockBase = 0x6000_0000;
+
+    /// <summary>Length in bytes of an ACE 16 <c>dbDenyRead</c> / DDL exclusive table lock (<c>257</c> bytes at <see cref="TableExclusiveRangeOffset"/>; <c>II-09 §20</c>, <c>P0.7</c>).</summary>
+    public const ulong TableExclusiveRangeLength = 257UL;
 
     /// <summary>Bytes per companion lock-file session record (32-byte machine + 32-byte user).</summary>
     public const int RecordBytes = 64;
@@ -48,11 +73,25 @@ public static class CompanionLockOffsets
     public static ulong SlotLockOffset(int slot) =>
         checked(SlotLockBase + (ulong)slot);
 
-    public static ulong PageLockOffset(ulong pageNumber) =>
-        checked(PageLockBase + pageNumber);
+    public static ulong RowLockModeMarkerOffset(int slot)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(slot, 1);
+        return checked(RowLockModeMarkerBase + (ulong)(slot - 1));
+    }
 
-    public static ulong RowLockOffset(ulong pageNumber, int rowSlot) =>
-        checked(RowLockBase + (pageNumber << 9) + (ulong)(uint)rowSlot);
+    public static ulong PageLockOffset(ulong pageNumber) =>
+        checked(PageLockBase + (pageNumber << 9) + 1UL);
+
+    /// <summary>The 257th byte of a page-mode lock (<c>PageLockOffset(pageNumber) + 256</c>), locked by page locks and never by row locks (<c>0..255</c>).</summary>
+    public static ulong PageLockSentinelOffset(ulong pageNumber) =>
+        checked(PageLockOffset(pageNumber) + (PageLockLength - 1UL));
+
+    public static ulong RowLockOffset(ulong pageNumber, int rowIndex)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(rowIndex);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(rowIndex, MaxRowSlotsPerPage);
+        return checked(PageLockBase + (pageNumber << 9) + 1UL + (ulong)(uint)rowIndex);
+    }
 
     public static ulong TableReadLockOffset(ulong tableDefPage, int slot) =>
         checked(TableReadLockBase + (tableDefPage << 9) + (ulong)slot);
@@ -60,11 +99,17 @@ public static class CompanionLockOffsets
     public static ulong TableWriteIntentLockOffset(ulong tableDefPage, int slot) =>
         checked(TableWriteIntentLockBase + (tableDefPage << 9) + (ulong)slot);
 
+    public static ulong TableDenyWriteLockOffset(ulong tableDefPage, int slot) =>
+        checked(TableDenyWriteLockBase + (tableDefPage << 9) + (ulong)slot);
+
     public static ulong TableExclusiveRangeOffset(ulong tableDefPage) =>
         checked(TableReadLockBase + (tableDefPage << 9) + 1UL);
 
     public static ulong TableWriteIntentExclusiveRangeOffset(ulong tableDefPage) =>
         checked(TableWriteIntentLockBase + (tableDefPage << 9) + 1UL);
+
+    public static ulong TableDenyWriteExclusiveRangeOffset(ulong tableDefPage) =>
+        checked(TableDenyWriteLockBase + (tableDefPage << 9) + 1UL);
 
     /// <summary>Encode the 64-byte slot record: two NUL-terminated Latin1 names, each space-padded to 32 bytes (longer names truncated to 31 bytes).</summary>
     public static byte[] EncodeSlotRecord(string computerName, string userName)

@@ -149,7 +149,7 @@ public sealed unsafe class Wave206PeerLockAdmissionTests : ComManagedTestBase
             // External peer page lock at LockFile.PageLockOffset(10) MUST block OLE DB session's TryAcquireExternalPageLock!
             using (LockFile peer = LockFile.Join(path, "PEER-HOST", "peer", out _)!)
             {
-                LockReceipt peerLock = peer.File.Lock(LockFile.PageLockOffset(10), 1, exclusive: true, failImmediately: true);
+                LockReceipt peerLock = peer.File.Lock(LockFile.PageLockOffset(10), LockFile.PageLockLength, exclusive: true, failImmediately: true);
                 Assert.Equal(LockOutcome.Granted, peerLock.Outcome);
                 try
                 {
@@ -240,7 +240,7 @@ public sealed unsafe class Wave206PeerLockAdmissionTests : ComManagedTestBase
 
             using (LockFile peer = LockFile.Join(path, "ODBC-PEER", "odbcuser", out _)!)
             {
-                LockReceipt peerLock = peer.File.Lock(LockFile.PageLockOffset(11), 1, exclusive: true, failImmediately: true);
+                LockReceipt peerLock = peer.File.Lock(LockFile.PageLockOffset(11), LockFile.PageLockLength, exclusive: true, failImmediately: true);
                 Assert.Equal(LockOutcome.Granted, peerLock.Outcome);
                 try
                 {

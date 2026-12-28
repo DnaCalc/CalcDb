@@ -248,7 +248,7 @@ public sealed unsafe class Wave168ComMultiprocessLocksMaxLocksAndIdiomsTests : C
     public void W12_cross_process_os_lockfile_contention_raises_3260_and_3262_then_succeeds_after_release()
     {
         // Real OS multi-process LockFileEx test: child pwsh process holds slot 1 ("CHILD-HOST"/"admin"),
-        // T's table-open lock (0x4000_0000 + (tableDefPage<<9) + 1), and ID=1's data page lock (0x2000_0000 + dataPage).
+        // T's table-open lock (0x4000_0000 + (tableDefPage<<9) + 1), and ID=1's page-mode lock (0x2000_0000 + (dataPage<<9) + 1, len 257).
         string path = CopyFixture(LockMainAccdbSha, ".accdb");
         string lockPath = LockFile.PathFor(path, isJet4: false);
 
@@ -259,16 +259,17 @@ public sealed unsafe class Wave168ComMultiprocessLocksMaxLocksAndIdiomsTests : C
         long slot1Off = (long)(LockFile.SlotLockBase + 1UL);
         long tableOff = (long)LockFile.TableReadLockOffset(tableDefPage, 1);
         long pageOff = (long)LockFile.PageLockOffset(row1Page);
+        long pageLen = (long)LockFile.PageLockLength;
 
         string psScript = string.Join("; ",
             $"$fs = [System.IO.File]::Open('{lockPath.Replace("'", "''")}', [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete)",
             $"$fs.Lock({slot1Off}L, 1L)",
             $"$fs.Lock({tableOff}L, 1L)",
-            $"$fs.Lock({pageOff}L, 1L)",
+            $"$fs.Lock({pageOff}L, {pageLen}L)",
             "[Console]::Out.WriteLine('LOCKED')",
             "[Console]::Out.Flush()",
             "$null = [Console]::In.ReadLine()",
-            $"$fs.Unlock({pageOff}L, 1L)",
+            $"$fs.Unlock({pageOff}L, {pageLen}L)",
             $"$fs.Unlock({tableOff}L, 1L)",
             $"$fs.Unlock({slot1Off}L, 1L)",
             "$fs.Dispose()");
@@ -1076,10 +1077,11 @@ public sealed unsafe class Wave168ComMultiprocessLocksMaxLocksAndIdiomsTests : C
         File.WriteAllBytes(lockPath, LockFile.Record("PEER-THREAD", "admin"));
         long slot1Off = (long)(LockFile.SlotLockBase + 1UL);
         long pageOff = (long)LockFile.PageLockOffset(row1Page);
+        long pageLen = (long)LockFile.PageLockLength;
 
         using var holderFs = new FileStream(lockPath, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
         holderFs.Lock(slot1Off, 1);
-        holderFs.Lock(pageOff, 1);
+        holderFs.Lock(pageOff, pageLen);
 
         DBEngineObject engB = CreateDaoEngine(fresh: true);
         Ok(Method(engB, "SetOption", 57, 25)); // up to 25 retries
@@ -1094,7 +1096,7 @@ public sealed unsafe class Wave168ComMultiprocessLocksMaxLocksAndIdiomsTests : C
             {
                 releaseGate.Set();
                 Thread.Sleep(60);
-                holderFs.Unlock(pageOff, 1);
+                holderFs.Unlock(pageOff, pageLen);
                 holderFs.Unlock(slot1Off, 1);
             }
             catch (Exception ex)

@@ -23,27 +23,29 @@ public sealed class LockFile : ICompanionLockFile
 {
     public const ulong SlotLockBase = CompanionLockOffsets.SlotLockBase;
 
+    /// <summary>1-byte per-slot row-locking mode marker base (<c>0x1000_0100 + (slot - 1)</c>; <c>II-09 §20</c>, <c>P0.7</c>).</summary>
+    public const ulong RowLockModeMarkerBase = CompanionLockOffsets.RowLockModeMarkerBase;
+
     /// <summary>
-    /// CalcDb-to-CalcDb multi-process per-page edit/write lock base (<see cref="PageLockBase"/> + pageNumber, 1 byte
-    /// exclusive; W-12). Not an ACE-probed offset; mixed CalcDb+ACE co-access page-lock ranges remain Open (<c>II-09 §20</c>).
+    /// ACE 16 page- and row-lock band base (<c>0x2000_0000</c>; <c>II-09 §20</c>, <c>P0.7</c>):
+    /// page-mode lock <c>0x2000_0000 + (p &lt;&lt; 9) + 1</c> len <c>257</c>; row-mode lock <c>0x2000_0000 + (p &lt;&lt; 9) + 1 + r</c> len <c>1</c>.
     /// </summary>
     public const ulong PageLockBase = CompanionLockOffsets.PageLockBase;
 
-    /// <summary>
-    /// Per-slot table-open read lock base (<c>0x4000_0000 + (tableDefPage &lt;&lt; 9) + slot</c>), matching the single ACCDB
-    /// slot-1 page-42 observation (<c>0x40005401+1</c>) in <c>evidence/w-10-readers-only/lock-ranges-shared-readonly</c>
-    /// (<c>34110f93a8.a1</c> event 15) and used for CalcDb-to-CalcDb multi-process coordination; multi-slot and MDB
-    /// mixed-ACE encodings remain Open (<c>II-09 §20</c>).
-    /// </summary>
+    /// <summary>Length in bytes of an ACE 16 page-mode edit / <c>BeginTrans UPDATE</c> lock (<c>257</c>; <c>II-09 §20</c>, <c>P0.7</c>).</summary>
+    public const ulong PageLockLength = CompanionLockOffsets.PageLockLength;
+
+    /// <summary>Per-slot table-open read lock base (<c>0x4000_0000 + (tableDefPage &lt;&lt; 9) + slot</c>; <c>II-09 §20</c>, <c>P0.7</c>).</summary>
     public const ulong TableReadLockBase = CompanionLockOffsets.TableReadLockBase;
 
-    /// <summary>
-    /// Per-slot table-open write-intent lock base (<c>0x5000_0000 + (tableDefPage &lt;&lt; 9) + slot</c>), matching the single
-    /// ACCDB slot-1 page-42 observation (<c>0x50005401+1</c>) in <c>evidence/w-10-readers-only/lock-ranges-shared-readonly</c>
-    /// (<c>34110f93a8.a1</c> event 15) and used for CalcDb-to-CalcDb multi-process coordination; multi-slot and MDB
-    /// mixed-ACE encodings remain Open (<c>II-09 §20</c>).
-    /// </summary>
+    /// <summary>Per-slot table-open write-intent lock base (<c>0x5000_0000 + (tableDefPage &lt;&lt; 9) + slot</c>; <c>II-09 §20</c>, <c>P0.7</c>).</summary>
     public const ulong TableWriteIntentLockBase = CompanionLockOffsets.TableWriteIntentLockBase;
+
+    /// <summary>Per-slot <c>dbDenyWrite</c> table lock base (<c>0x6000_0000 + (tableDefPage &lt;&lt; 9) + slot</c>; <c>II-09 §20</c>, <c>P0.7</c>).</summary>
+    public const ulong TableDenyWriteLockBase = CompanionLockOffsets.TableDenyWriteLockBase;
+
+    /// <summary>Length in bytes of an ACE 16 <c>dbDenyRead</c> / DDL exclusive table lock (<c>257</c>; <c>II-09 §20</c>, <c>P0.7</c>).</summary>
+    public const ulong TableExclusiveRangeLength = CompanionLockOffsets.TableExclusiveRangeLength;
 
     public const int RecordBytes = CompanionLockOffsets.RecordBytes;
     public const int NameBytes = CompanionLockOffsets.NameBytes;
@@ -51,17 +53,26 @@ public sealed class LockFile : ICompanionLockFile
     /// <summary>The slots a session may take; the observed protocol counts from 1 and has no observed upper bound.</summary>
     public const int MaxSlots = CompanionLockOffsets.MaxSlots;
 
+    public static ulong RowLockModeMarkerOffset(int slot) =>
+        CompanionLockOffsets.RowLockModeMarkerOffset(slot);
+
     public static ulong TableReadLockOffset(ulong tableDefPage, int slot) =>
         CompanionLockOffsets.TableReadLockOffset(tableDefPage, slot);
 
     public static ulong TableWriteIntentLockOffset(ulong tableDefPage, int slot) =>
         CompanionLockOffsets.TableWriteIntentLockOffset(tableDefPage, slot);
 
+    public static ulong TableDenyWriteLockOffset(ulong tableDefPage, int slot) =>
+        CompanionLockOffsets.TableDenyWriteLockOffset(tableDefPage, slot);
+
     public static ulong TableExclusiveRangeOffset(ulong tableDefPage) =>
         CompanionLockOffsets.TableExclusiveRangeOffset(tableDefPage);
 
     public static ulong PageLockOffset(ulong pageNumber) =>
         CompanionLockOffsets.PageLockOffset(pageNumber);
+
+    public static ulong RowLockOffset(ulong pageNumber, int rowIndex) =>
+        CompanionLockOffsets.RowLockOffset(pageNumber, rowIndex);
 
     private readonly WindowsFile _file;
     private readonly LockReceipt _slotLock;
@@ -274,21 +285,32 @@ public sealed class LockFile : ICompanionLockFile
         }
         ulong extent = _file.GetExtent();
         int maxReadableSlots = (int)Math.Min((ulong)MaxSlots, extent / RecordBytes);
-        for (int slot = 1; slot <= maxReadableSlots; slot++)
+        // Probe strongest table lock band first (0x6000 dbDenyWrite -> 0x5000 write-intent -> 0x4000 read-open)
+        // so a peer holding dbDenyWrite or RW open is never masked by a lower-slot read-only reader (II-09 §20).
+        for (int band = 0; band < 3; band++)
         {
-            if (slot == Slot)
+            for (int slot = 1; slot <= maxReadableSlots; slot++)
             {
-                continue;
-            }
-            LockReceipt probe = _file.Lock(TableReadLockOffset(tableDefPage, slot), 1, exclusive: true, failImmediately: true);
-            if (probe.Outcome == LockOutcome.Granted)
-            {
-                _file.Unlock(probe);
-                continue;
-            }
-            if (probe.Outcome == LockOutcome.Denied && TryReadSlotRecord(slot, out user, out machine))
-            {
-                return true;
+                if (slot == Slot)
+                {
+                    continue;
+                }
+                ulong offset = band switch
+                {
+                    0 => TableDenyWriteLockOffset(tableDefPage, slot),
+                    1 => TableWriteIntentLockOffset(tableDefPage, slot),
+                    _ => TableReadLockOffset(tableDefPage, slot),
+                };
+                LockReceipt probe = _file.Lock(offset, 1, exclusive: true, failImmediately: true);
+                if (probe.Outcome == LockOutcome.Granted)
+                {
+                    _file.Unlock(probe);
+                    continue;
+                }
+                if (probe.Outcome == LockOutcome.Denied && TryReadSlotRecord(slot, out user, out machine))
+                {
+                    return true;
+                }
             }
         }
         return false;

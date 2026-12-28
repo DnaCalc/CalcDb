@@ -49,13 +49,23 @@ public sealed class LockFileTests
     [Fact]
     public void Recorded_table_and_page_lock_offsets_match_34110f93a8_and_do_not_overlap()
     {
-        // evidence/w-10-readers-only/lock-ranges-shared-readonly 34110f93a8.a1 event 15:
-        // TableDef page 42 (0x2A), slot 1 -> 0x40005401 and 0x50005401.
+        // evidence/w-10-readers-only/lock-ranges-shared-readonly 34110f93a8.a1 event 15 &
+        // evidence/r-lock-mixed-engine/lock-mixed-slot-and-table-ranges-accdb-mdb 87ff383cba.a1, e1c4869c22.a1 (II-09 §20):
+        // TableDef page 42 (0x2A), slot 1 -> 0x40005401, 0x50005401, 0x60005401;
+        // Data page 42 -> page lock 0x20005401 len 257, row 0 -> 0x20005401 len 1, row 5 -> 0x20005406 len 1.
+        Assert.Equal(0x1000_0100UL, LockFile.RowLockModeMarkerOffset(1));
+        Assert.Equal(0x1000_0101UL, LockFile.RowLockModeMarkerOffset(2));
         Assert.Equal(0x4000_5401UL, LockFile.TableReadLockOffset(42UL, 1));
         Assert.Equal(0x5000_5401UL, LockFile.TableWriteIntentLockOffset(42UL, 1));
+        Assert.Equal(0x6000_5401UL, LockFile.TableDenyWriteLockOffset(42UL, 1));
         Assert.Equal(0x4000_5402UL, LockFile.TableReadLockOffset(42UL, 2));
         Assert.Equal(0x4000_5401UL, LockFile.TableExclusiveRangeOffset(42UL));
-        Assert.Equal(0x2000_002AUL, LockFile.PageLockOffset(42UL));
+        Assert.Equal(257UL, LockFile.TableExclusiveRangeLength);
+        Assert.Equal(0x2000_5401UL, LockFile.PageLockOffset(42UL));
+        Assert.Equal(257UL, LockFile.PageLockLength);
+        Assert.Equal(0x2000_5401UL, LockFile.RowLockOffset(42UL, 0));
+        Assert.Equal(0x2000_5406UL, LockFile.RowLockOffset(42UL, 5));
+        Assert.Equal(0x2000_5501UL, CompanionLockOffsets.PageLockSentinelOffset(42UL));
     }
 
     [WindowsOnlyFact]
