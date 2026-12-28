@@ -1,0 +1,45 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-crash-order-payload/crash-order-data-index-and-repeat-accdb",
+  "bookRefs": [
+    "P0.6",
+    "R-CRASH-1",
+    "CRASH-ORDER-DATA",
+    "CRASH-ORDER-INDEX",
+    "CRASH-ORDER-REPEAT",
+    "MAP-BEFORE",
+    "MAP-AFTER",
+    "CRASH-PROGRAM"
+  ],
+  "description": "CRASH-PROGRAM ordered write/flush and page-delta observation on ACCDB: Phase 1 indexed Long update 42 -> 43; Phase 2a first allocation + index split + repeated writes (400 rows); Phase 2b page retirement (delete 400 rows); Phase 3 100-byte -> 4,080-byte long-value grow/shrink/delete. Captures ordered ETW Microsoft-Windows-Kernel-File write offsets/lengths/timestamps/thread-IDs via CalcDb-EtwRecorder plus per-phase kept snapshots (keep: true) and clean independent reopen verification.",
+  "callerSurface": "crash-payload/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "nativeApiProbe",
+    "modules",
+    "etwFileIo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {
+      "op": "observeFiles",
+      "label": "before",
+      "keep": false
+    },
+    {
+      "op": "nativeApiProbe",
+      "surface": "crash-payload",
+      "scenario": "crash-order-data-index-repeat"
+    },
+    {
+      "op": "observeFiles",
+      "label": "after",
+      "keep": true
+    },
+    {
+      "op": "observeModules",
+      "label": "after-crash-order-data-index-repeat"
+    }
+  ]
+}

@@ -24,6 +24,8 @@ public sealed class Wave113ProbesCompareHygieneTests
         "r-oledb-1-native",
         "r-act-real-clients",
         "r-lock-mixed-engine",
+        "r-crash-order-payload",
+        "r-oleaut-locale-corpus",
     };
 
     [Fact]

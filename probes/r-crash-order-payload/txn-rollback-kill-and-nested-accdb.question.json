@@ -1,0 +1,41 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-crash-order-payload/txn-rollback-kill-and-nested-accdb",
+  "bookRefs": [
+    "P0.6",
+    "R-TXN-1",
+    "TXN-ROLLBACK-KILL",
+    "R-CRASH-1"
+  ],
+  "description": "TXN-ROLLBACK-KILL matrix on ACCDB with ETW file-I/O tracing and independent reopen verification (keep: true): Case 1 inner CommitTrans followed by outer Rollback; Case 2 allocating failed 3022 statement inside txn (outer CommitTrans and outer Rollback); Case 3 CommitTrans(dbForceOSFlush=1) inside nested txn followed by outer Rollback; Case 4 two-database Workspace transaction rollback; Case 5 TerminateProcess during active uncommitted 500-row transaction.",
+  "callerSurface": "crash-payload/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "nativeApiProbe",
+    "modules",
+    "etwFileIo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {
+      "op": "observeFiles",
+      "label": "before",
+      "keep": false
+    },
+    {
+      "op": "nativeApiProbe",
+      "surface": "crash-payload",
+      "scenario": "txn-rollback-kill-nested"
+    },
+    {
+      "op": "observeFiles",
+      "label": "after",
+      "keep": true
+    },
+    {
+      "op": "observeModules",
+      "label": "after-txn-rollback-kill-nested"
+    }
+  ]
+}

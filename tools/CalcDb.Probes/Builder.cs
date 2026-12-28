@@ -101,6 +101,9 @@ public static class A
     }
 
     public static Arg Bytes(params byte[] bytes) => new BytesArg(Convert.ToHexStringLower(bytes));
+
+    /// <summary>A one-dimensional zero-based VT_ARRAY|VT_VARIANT holding these elements (for example ADO OpenSchema restrictions).</summary>
+    public static Arg VariantArray(params Arg[] elements) => new VariantArrayArg(elements);
 }
 
 /// <summary>

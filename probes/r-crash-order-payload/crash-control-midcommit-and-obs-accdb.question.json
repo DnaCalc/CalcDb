@@ -1,0 +1,41 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-crash-order-payload/crash-control-midcommit-and-obs-accdb",
+  "bookRefs": [
+    "P0.6",
+    "R-CRASH-1",
+    "CRASH-CONTROL",
+    "CRASH-OBS"
+  ],
+  "description": "CRASH-OBS and CRASH-CONTROL on ACCDB with ETW file-I/O tracing (keep: true): clean multi-page 1,024-row indexed transaction under ETW observation (default CommitTrans and CommitTrans(1)), plus process termination immediately around a 2,048-row CommitTrans (mid-commit kill, suspend-and-snapshot then kill, and immediate post-CommitTrans(dbForceOSFlush=1) kill under UserCommitSync=No) with frozen file snapshots and independent reopen verification.",
+  "callerSurface": "crash-payload/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "nativeApiProbe",
+    "modules",
+    "etwFileIo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {
+      "op": "observeFiles",
+      "label": "before",
+      "keep": false
+    },
+    {
+      "op": "nativeApiProbe",
+      "surface": "crash-payload",
+      "scenario": "crash-control-midcommit-obs"
+    },
+    {
+      "op": "observeFiles",
+      "label": "after",
+      "keep": true
+    },
+    {
+      "op": "observeModules",
+      "label": "after-crash-control-midcommit-obs"
+    }
+  ]
+}

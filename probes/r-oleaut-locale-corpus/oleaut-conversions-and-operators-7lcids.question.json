@@ -1,0 +1,30 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-oleaut-locale-corpus/oleaut-conversions-and-operators-7lcids",
+  "bookRefs": [
+    "P1.1",
+    "R-EXPR-1",
+    "II-10",
+    "M-07"
+  ],
+  "description": "Direct Windows 11 x64 oleaut32.dll VariantChangeTypeEx (flags 0, NOVALUEPROP, ALPHABOOL, LOCALBOOL, NOUSEROVERRIDE), VarDecFromStr, VarBstrFromDec, VarCmp, and VarAdd/VarSub/VarMul/VarDiv/VarIdiv/VarMod across 7 target LCIDs (en-ZA, en-US, en-GB, de-DE, fr-FR, tr-TR, ja-JP) paired with ACE 16 SQL CCur/CDbl/CDec/CStr/Val/CInt/CLng outputs, recording host locale profile, raw VARIANT tags, raw bits, 96-bit DECIMAL (sign, scale, hi, mid, lo), UTF-16 BSTR hex/byteLen, and HRESULTs.",
+  "callerSurface": "oleaut-locale/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "nativeApiProbe",
+    "modules"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {
+      "op": "nativeApiProbe",
+      "surface": "oleaut-locale",
+      "scenario": "conversions-and-operators-7lcids"
+    },
+    {
+      "op": "observeModules",
+      "label": "after-oleaut-conversions"
+    }
+  ]
+}
