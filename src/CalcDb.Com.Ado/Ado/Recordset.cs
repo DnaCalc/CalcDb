@@ -1313,6 +1313,7 @@ internal sealed class MemoryRowSource : IAdoRowSource
     private CancellationTokenSource? _fetchCts;
     private ExecutionContext? _capturedContext;
     private Task? _fetchTask;
+    private Action? _onAsyncFetchCompleted;
     private bool _fetchComplete = true;
     private bool _observedFetchingState;
     private readonly IReadOnlyList<string> _heldTables;
@@ -1494,8 +1495,27 @@ internal sealed class MemoryRowSource : IAdoRowSource
         _capturedContext = null;
     }
 
+    public void SetOnFetchCompletedCallback(Action callback)
+    {
+        bool alreadyComplete;
+        lock (_fetchGate)
+        {
+            alreadyComplete = _fetchComplete;
+            if (!alreadyComplete)
+            {
+                _onAsyncFetchCompleted = callback;
+                StartBackgroundMergeLocked();
+            }
+        }
+        if (alreadyComplete)
+        {
+            callback();
+        }
+    }
+
     private void CompleteAsyncFetch(CancellationToken ct)
     {
+        Action? onCompleted = null;
         try
         {
             AdoAsyncTestHooks.WaitIfPaused(ct);
@@ -1510,6 +1530,8 @@ internal sealed class MemoryRowSource : IAdoRowSource
                     return;
                 }
                 MergePendingRowsLocked();
+                onCompleted = _onAsyncFetchCompleted;
+                _onAsyncFetchCompleted = null;
             }
         }
         catch (OperationCanceledException)
@@ -1518,6 +1540,7 @@ internal sealed class MemoryRowSource : IAdoRowSource
         catch (ObjectDisposedException)
         {
         }
+        onCompleted?.Invoke();
     }
 
     public static MemoryRowSource SingleInt32(AdoFieldDescriptor column, int value) =>
@@ -2274,6 +2297,9 @@ internal sealed unsafe class RecordsetObject : AdoObject
     private int _lastSavedFormat;
     private AsyncExecuteOperation? _asyncExecute;
     private Failure? _pendingAsyncFailure;
+    private StaEventDispatcher? _staDispatcher;
+    private int _asyncFetchEventGeneration;
+    private bool _fetchForcedCompleteBeforeEvents;
 
     private RecordsetObject() : this(new ConnectionPoint(AdoTypes.RecordsetEventsMeta.Guid))
     {
@@ -2787,6 +2813,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
         public bool IsCanceled { get; set; }
         public bool CompletionRequested { get; set; }
         public bool Resolved { get; set; }
+        public bool EventsEmitted { get; set; }
+        public bool SettledCanceled { get; set; }
+        public bool SettledFailed { get; set; }
+        public bool SettledInstalled { get; set; }
         private int _connectionEntered;
 
         public void MarkConnectionEntered() => Interlocked.Exchange(ref _connectionEntered, 1);
@@ -2828,7 +2858,55 @@ internal sealed unsafe class RecordsetObject : AdoObject
     private static double ElapsedMs(long startTimestamp) =>
         (System.Diagnostics.Stopwatch.GetTimestamp() - startTimestamp) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
 
-    internal bool TryPollAsyncExecute(out bool stillExecuting, out Failure? failure)
+    internal void OnStaAsyncExecuteCompleted(AsyncExecuteOperation op)
+    {
+        if (op.EventsEmitted || op.IsCanceled || !op.Task.IsCompleted)
+        {
+            return;
+        }
+        if (!op.Resolved)
+        {
+            if (!ReferenceEquals(_asyncExecute, op))
+            {
+                return;
+            }
+            TryPollAsyncExecute(out _, out _, emitEvents: true, ignoreMinPendingWindow: true);
+            return;
+        }
+        // Control 3 race: State poll settled op before WM_APP_DISPATCH ran; deliver completion events once now.
+        op.EventsEmitted = true;
+        if (op.SettledCanceled)
+        {
+            return;
+        }
+        if (op.SettledFailed)
+        {
+            op.Connection.EmitExecuteComplete(0, op.Connection.FirstErrorObject, AdoEventStatus.ErrorsOccurred, op.SourceCommand, this);
+            return;
+        }
+        if (op.SettledInstalled && IsOpen)
+        {
+            if (op.OpenedFromOpen)
+            {
+                AdoEvents.WillMove(_events, AdoEventReason.Move, AdoEventStatus.CantDeny, this);
+                AdoEvents.MoveComplete(_events, AdoEventReason.Move, null, AdoEventStatus.Ok, this);
+                op.Connection.EmitExecuteComplete(0, null, AdoEventStatus.Ok, op.SourceCommand, this);
+                if ((op.OpenedWithAsyncFetch || op.AsyncNonBlockingFetch) && _events.HasSinks)
+                {
+                    ScheduleStaAsyncFetchEvents();
+                }
+            }
+            else
+            {
+                op.Connection.EmitExecuteComplete(0, null, AdoEventStatus.Ok, op.SourceCommand, this);
+            }
+        }
+    }
+
+    internal bool TryPollAsyncExecute(out bool stillExecuting, out Failure? failure) =>
+        TryPollAsyncExecute(out stillExecuting, out failure, emitEvents: false, ignoreMinPendingWindow: false);
+
+    private bool TryPollAsyncExecute(out bool stillExecuting, out Failure? failure, bool emitEvents, bool ignoreMinPendingWindow)
     {
         stillExecuting = false;
         failure = null;
@@ -2854,7 +2932,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
             return true;
         }
         const double minPendingMs = 80.0;
-        if (!op.Task.IsCompleted || (!op.IsCanceled && !op.CompletionRequested && ElapsedMs(op.StartTimestamp) < minPendingMs))
+        if (!op.Task.IsCompleted || (!op.IsCanceled && !op.CompletionRequested && !ignoreMinPendingWindow && ElapsedMs(op.StartTimestamp) < minPendingMs))
         {
             stillExecuting = true;
             return false;
@@ -2886,28 +2964,44 @@ internal sealed unsafe class RecordsetObject : AdoObject
 
         if (op.IsCanceled || outcome.Canceled)
         {
+            op.SettledCanceled = true;
             outcome.RowSource?.Dispose();
             if (op.OpenedFromOpen)
             {
                 return true;
             }
             MemoryRowSource empty = MemoryRowSource.FromRows(op.FallbackColumns, []);
-            return InstallForExecuteRows(empty, op.SelectContext, isCanceledEmpty: true, out failure);
+            bool emptyOk = InstallForExecuteRows(empty, op.SelectContext, isCanceledEmpty: true, out failure);
+            if (emptyOk && emitEvents && !op.EventsEmitted)
+            {
+                op.EventsEmitted = true;
+                op.Connection.EmitExecuteComplete(0, null, AdoEventStatus.Ok, op.SourceCommand, this);
+            }
+            return emptyOk;
         }
         if (outcome.RowSource is null)
         {
             if (outcome.ProviderError is { } err)
             {
+                op.SettledFailed = true;
                 if (op.OpenedFromOpen)
                 {
                     FieldsCollection.RecordFailedOpen(null);
                     ReportProviderError(err);
-                    op.Connection.EmitExecuteComplete(0, op.Connection.FirstErrorObject, AdoEventStatus.ErrorsOccurred, op.SourceCommand, this);
+                    if (emitEvents && !op.EventsEmitted)
+                    {
+                        op.EventsEmitted = true;
+                        op.Connection.EmitExecuteComplete(0, op.Connection.FirstErrorObject, AdoEventStatus.ErrorsOccurred, op.SourceCommand, this);
+                    }
                 }
                 else
                 {
                     op.Connection.SetProviderError(err.ErrorEntry);
-                    op.Connection.EmitExecuteComplete(0, op.Connection.FirstErrorObject, AdoEventStatus.ErrorsOccurred, op.SourceCommand, this);
+                    if (emitEvents && !op.EventsEmitted)
+                    {
+                        op.EventsEmitted = true;
+                        op.Connection.EmitExecuteComplete(0, op.Connection.FirstErrorObject, AdoEventStatus.ErrorsOccurred, op.SourceCommand, this);
+                    }
                 }
                 failure = err.ComFailure;
             }
@@ -2936,11 +3030,26 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 op.SourceCommand,
                 op.AsyncNonBlockingFetch,
                 op.OpenedWithAsyncFetch,
-                out failure)
+                out failure,
+                emitEvents: emitEvents && !op.EventsEmitted)
             : InstallForExecuteRows(outcome.RowSource, op.SelectContext, isCanceledEmpty: false, out failure);
         if (!installed)
         {
             _pendingAsyncFailure = failure;
+        }
+        else
+        {
+            op.SettledInstalled = true;
+            if (emitEvents && !op.EventsEmitted)
+            {
+                op.EventsEmitted = true;
+                if (!op.OpenedFromOpen)
+                {
+                    // evidence/r-ado-async-pumped/async-execute-pumped-nopoll-accdb (v2.a1 seq 18, seq 324) &
+                    // polled (81b07b43a5.a1): ExecuteComplete(5) fires on pumping STA completion or synchronous Cancel().
+                    op.Connection.EmitExecuteComplete(0, null, AdoEventStatus.Ok, op.SourceCommand, this);
+                }
+            }
         }
         return installed;
     }
@@ -2987,7 +3096,8 @@ internal sealed unsafe class RecordsetObject : AdoObject
         CommandObject? sourceCommand,
         bool asyncNonBlockingFetch,
         bool openedWithAsyncFetch,
-        out Failure? failure)
+        out Failure? failure,
+        bool emitEvents = true)
     {
         if (!connection.IsOpen || !ReferenceEquals(connection.OpenSession, session))
         {
@@ -3025,6 +3135,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
 
         _openedOriginalSource = originalSource;
         _openedEffectiveSource = effectiveSource;
+        _fetchForcedCompleteBeforeEvents = false;
         connection.ClearErrors();
         InstallOpenRows(
             rowSource,
@@ -3047,10 +3158,99 @@ internal sealed unsafe class RecordsetObject : AdoObject
         // r-q64-ready-gate/dao-ado-event-sinks-and-activation-accdb (deaec11688.a1 #99, #136):
         // RecordsetEvents WillMove(10, adStatusCantDeny=3)/MoveComplete(10, null, adStatusOK=1) fire BEFORE
         // ConnectionEvents ExecuteComplete(0, null, adStatusOK=1, pCmd, rs, cn).
-        AdoEvents.WillMove(_events, AdoEventReason.Move, AdoEventStatus.CantDeny, this);
-        AdoEvents.MoveComplete(_events, AdoEventReason.Move, null, AdoEventStatus.Ok, this);
-        connection.EmitExecuteComplete(0, null, AdoEventStatus.Ok, sourceCommand, this);
+        if (emitEvents)
+        {
+            AdoEvents.WillMove(_events, AdoEventReason.Move, AdoEventStatus.CantDeny, this);
+            AdoEvents.MoveComplete(_events, AdoEventReason.Move, null, AdoEventStatus.Ok, this);
+            connection.EmitExecuteComplete(0, null, AdoEventStatus.Ok, sourceCommand, this);
+            if ((openedWithAsyncFetch || asyncNonBlockingFetch) && _events.HasSinks)
+            {
+                ScheduleStaAsyncFetchEvents();
+            }
+        }
         return true;
+    }
+
+    private StaEventDispatcher? EnsureStaDispatcher()
+    {
+        if (!_events.HasSinks)
+        {
+            return null;
+        }
+        return _staDispatcher ??= StaEventDispatcher.TryCreateForCurrentThread();
+    }
+
+    private void DisposeStaDispatcher()
+    {
+        _asyncFetchEventGeneration++;
+        StaEventDispatcher? dispatcher = _staDispatcher;
+        _staDispatcher = null;
+        dispatcher?.Dispose();
+    }
+
+    private void ScheduleStaAsyncFetchEvents()
+    {
+        StaEventDispatcher? dispatcher = EnsureStaDispatcher();
+        if (dispatcher is null || dispatcher.IsDisposed)
+        {
+            return;
+        }
+        int generation = ++_asyncFetchEventGeneration;
+        // evidence/r-ado-async-pumped/async-execute-pumped-nopoll-accdb (v2.a1 seq 37..166, 183..313):
+        // Post FetchProgress(18) (15-row cadence + final (N,N)) and FetchComplete(19) to the owning STA queue
+        // so pumping STAs receive them while non-pumping STAs (Control 1) do not.
+        dispatcher.Post(() => DeliverStaAsyncFetchEvents(generation));
+    }
+
+    private void DeliverStaAsyncFetchEvents(int generation)
+    {
+        if (!IsOpen || _asyncFetchEventGeneration != generation || !_events.HasSinks)
+        {
+            return;
+        }
+        if (_rows is MemoryRowSource mem && mem.IsFetching)
+        {
+            if (AdoAsyncTestHooks.IsPaused)
+            {
+                StaEventDispatcher? dispatcher = _staDispatcher;
+                if (dispatcher is not null && !dispatcher.IsDisposed)
+                {
+                    mem.SetOnFetchCompletedCallback(() =>
+                    {
+                        if (!dispatcher.IsDisposed)
+                        {
+                            dispatcher.Post(() => DeliverStaAsyncFetchEvents(generation));
+                        }
+                    });
+                }
+                return;
+            }
+            mem.EnsureFetchComplete();
+        }
+        int totalRows = _rows is null ? 0 : Math.Max(0, _rows.KnownCount);
+        if (!_fetchForcedCompleteBeforeEvents)
+        {
+            const int FetchProgressStep = 15;
+            for (int progress = FetchProgressStep; progress < totalRows; progress += FetchProgressStep)
+            {
+                if (!IsOpen || _asyncFetchEventGeneration != generation || !_events.HasSinks)
+                {
+                    return;
+                }
+                AdoEvents.FetchProgress(_events, progress, progress + FetchProgressStep, this);
+            }
+        }
+        // evidence/r-ado-async-pumped/async-execute-pumped-polled-accdb (81b07b43a5.a1 seq 46-51):
+        // when RecordCount / MoveLast already forced fetch completion prior to pumping, emit only the single
+        // terminal FetchProgress(totalRows, totalRows) + FetchComplete(19).
+        if (IsOpen && _asyncFetchEventGeneration == generation && _events.HasSinks)
+        {
+            AdoEvents.FetchProgress(_events, totalRows, totalRows, this);
+        }
+        if (IsOpen && _asyncFetchEventGeneration == generation && _events.HasSinks)
+        {
+            AdoEvents.FetchComplete(_events, null, AdoEventStatus.Ok, this);
+        }
     }
 
     internal void CancelAsyncExecute(out Failure? failure, bool abort = true)
@@ -3060,6 +3260,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         {
             return;
         }
+        bool emitExecuteComplete = !abort && !op.OpenedFromOpen && op.Connection.HasPumpedStaMessages;
         if (abort || op.OpenedFromOpen)
         {
             op.IsCanceled = true;
@@ -3067,8 +3268,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
         }
         else
         {
-            // r-str-ado-act/ado-async (#10-19): Connection.Cancel() on a running row-returning
-            // Connection.Execute(..., adAsyncExecute) completes and keeps the query's result rows (EOF = 0).
+            // r-str-ado-act/ado-async (#10-19), evidence/r-ado-async-pumped/async-execute-pumped-nopoll-accdb
+            // (v2.a1 seq 324-325): Connection.Cancel() on a running row-returning Connection.Execute(..., adAsyncExecute)
+            // completes and keeps the query's result rows (EOF = 0), delivering ExecuteComplete(5) synchronously
+            // before Cancel() returns on a pumping STA.
             op.CompletionRequested = true;
             AdoAsyncTestHooks.ReleaseIfPaused();
         }
@@ -3080,7 +3283,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         {
             // Let TryPollAsyncExecute observe completion and clean up connection/Cts state in its finally block.
         }
-        TryPollAsyncExecute(out _, out failure);
+        TryPollAsyncExecute(out _, out failure, emitEvents: emitExecuteComplete, ignoreMinPendingWindow: true);
         _pendingAsyncFailure = null;
     }
 
@@ -3280,6 +3483,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
     /// </summary>
     public void CloseFromConnection()
     {
+        DisposeStaDispatcher();
         DisposeOpenRows();
         _fields?.Detach();
         SetActiveConnectionInternal(null);
@@ -7165,6 +7369,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
         int count = -1;
         if (_hasBookmarks || _schemaExactRecordCount)
         {
+            if (_openedWithAsyncFetch && !_openedWithAsyncFetchNonBlocking)
+            {
+                _fetchForcedCompleteBeforeEvents = true;
+            }
             int knownCount = _viewMap is null && _rows is MemoryRowSource memCount
                 ? memCount.ObserveRecordCount()
                 : ViewKnownCount;
@@ -8554,6 +8762,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 OpenedWithAsyncFetch = openedWithAsyncFetch,
             };
             ConnectionObject activeConn = _activeConnection;
+            StaEventDispatcher? staDispatcher = activeConn.EnsureStaDispatcher() ?? EnsureStaDispatcher();
             op.Task = Task.Run(() =>
             {
                 AdoAsyncTestHooks.WaitIfPaused(cts.Token);
@@ -8578,6 +8787,20 @@ internal sealed unsafe class RecordsetObject : AdoObject
             activeConn.EnterAsyncRecordset(op);
             op.MarkConnectionEntered();
             _asyncExecute = op;
+            if (staDispatcher is not null)
+            {
+                _ = op.Task.ContinueWith(
+                    _ =>
+                    {
+                        if (!staDispatcher.IsDisposed && !op.IsCanceled)
+                        {
+                            staDispatcher.Post(() => OnStaAsyncExecuteCompleted(op));
+                        }
+                    },
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+            }
             return CallResult.Nothing;
         }
 
@@ -9495,6 +9718,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
             ? _openedEffectiveSource
             : null;
         int closedDdlGeneration = _activeConnection?.DdlGeneration ?? 0;
+        DisposeStaDispatcher();
         DisposeOpenRows();
         _closedSelectSource = closedSelectSource;
         _closedDdlGeneration = closedDdlGeneration;
@@ -9717,6 +9941,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         AdoEvents.WillMove(_events, AdoEventReason.MoveLast, AdoEventStatus.Ok, this);
         if (_rows is MemoryRowSource mem)
         {
+            _fetchForcedCompleteBeforeEvents = true;
             mem.EnsureFetchComplete();
         }
         int known = ViewKnownCount;
@@ -11180,6 +11405,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
 
     protected override void OnFinalRelease()
     {
+        DisposeStaDispatcher();
         try
         {
             CancelAsyncExecute(out _);

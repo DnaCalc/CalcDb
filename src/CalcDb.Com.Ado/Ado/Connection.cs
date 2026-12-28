@@ -1215,8 +1215,15 @@ internal sealed unsafe class ConnectionObject : AdoObject
         public Task<AsyncActionOutcome> Task { get; set; } = null!;
         public bool IsCanceled { get; set; }
         public bool Resolved { get; set; }
+        public bool EventsEmitted { get; set; }
+        public bool SettledAsCanceled { get; set; }
+        public bool SettledFailed { get; set; }
+        public int SettledRecordsAffected { get; set; }
 
-        public bool TryPoll(out bool stillExecuting, out Failure? failure)
+        public bool TryPoll(out bool stillExecuting, out Failure? failure) =>
+            TryPoll(out stillExecuting, out failure, emitExecuteComplete: false, ignoreMinPendingWindow: false);
+
+        internal bool TryPoll(out bool stillExecuting, out Failure? failure, bool emitExecuteComplete, bool ignoreMinPendingWindow)
         {
             stillExecuting = false;
             failure = null;
@@ -1225,7 +1232,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
                 connection.ClearAsyncExecuteIfSame(this);
                 return true;
             }
-            if (!Task.IsCompleted || (!IsCanceled && ElapsedMs(StartTimestamp) < 80.0))
+            if (!Task.IsCompleted || (!IsCanceled && !ignoreMinPendingWindow && ElapsedMs(StartTimestamp) < 80.0))
             {
                 stillExecuting = true;
                 return false;
@@ -1236,17 +1243,39 @@ internal sealed unsafe class ConnectionObject : AdoObject
             Cts.Dispose();
             if (IsCanceled || result.Canceled)
             {
+                SettledAsCanceled = true;
                 connection.ClearErrors();
+                if (emitExecuteComplete && !EventsEmitted)
+                {
+                    EventsEmitted = true;
+                    // evidence/r-ado-async-pumped/async-lock-wait-cancel-pumped-nopoll-accdb (c18b1393d4.a1 seq 34-35)
+                    // & polled (325b7b8ef3.a1): on a pumping STA, Connection.Cancel() delivers ExecuteComplete(5)
+                    // with adStatusErrorsOccurred(2) and a transient Error object synchronously before returning,
+                    // while leaving Connection.Errors empty.
+                    connection.EmitCanceledActionExecuteComplete();
+                }
                 return true;
             }
             if (result.ExternalLockError is { } extLockErr)
             {
+                SettledFailed = true;
                 connection.SetProviderError(extLockErr.ErrorEntry);
-                connection.EmitFailedExecuteComplete(noRecords: true, explicitCommand: null);
+                if (emitExecuteComplete && !EventsEmitted)
+                {
+                    EventsEmitted = true;
+                    connection.EmitFailedExecuteComplete(noRecords: true, explicitCommand: null);
+                }
                 failure = extLockErr.ComFailure;
                 return false;
             }
-            return connection.ApplyAsyncActionOutcome(session, effectiveSql, editContext, result.Outcome, out failure);
+            bool ok = connection.ApplyAsyncActionOutcome(session, effectiveSql, editContext, result.Outcome, emitExecuteComplete && !EventsEmitted, out int affected, out failure);
+            SettledFailed = !ok;
+            SettledRecordsAffected = affected;
+            if (emitExecuteComplete)
+            {
+                EventsEmitted = true;
+            }
+            return ok;
         }
 
         public void Cancel(out Failure? failure)
@@ -1254,7 +1283,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
             IsCanceled = true;
             Cts.Cancel();
             Task.GetAwaiter().GetResult();
-            TryPoll(out _, out failure);
+            TryPoll(out _, out failure, emitExecuteComplete: connection.HasPumpedStaMessages, ignoreMinPendingWindow: true);
         }
     }
 
@@ -1263,8 +1292,11 @@ internal sealed unsafe class ConnectionObject : AdoObject
     private PropertiesObject? _properties;
     private HashSet<string>? _deletedRecordCommandTables;
     private readonly ConnectionPoint _events;
+    private StaEventDispatcher? _staDispatcher;
     private AsyncConnectOperation? _asyncConnect;
+    private CallResult? _pendingAsyncConnectFailure;
     private IConnectionAsyncOperation? _asyncExecute;
+    private Failure? _pendingAsyncExecuteFailure;
     private readonly List<IConnectionAsyncOperation> _activeAsyncRecordsets = [];
     private bool _pendingConnectComplete;
 
@@ -1303,6 +1335,119 @@ internal sealed unsafe class ConnectionObject : AdoObject
         if (ReferenceEquals(_asyncExecute, op))
         {
             _asyncExecute = null;
+        }
+    }
+
+    internal StaEventDispatcher? EnsureStaDispatcher()
+    {
+        if (!_events.HasSinks)
+        {
+            return null;
+        }
+        return _staDispatcher ??= StaEventDispatcher.TryCreateForCurrentThread();
+    }
+
+    internal bool HasPumpedStaMessages => _staDispatcher?.HasPumpedMessages ?? false;
+
+    private void DisposeStaDispatcher()
+    {
+        StaEventDispatcher? dispatcher = _staDispatcher;
+        _staDispatcher = null;
+        dispatcher?.Dispose();
+    }
+
+    private void OnStaAsyncConnectCompleted(AsyncConnectOperation op)
+    {
+        if (op.EventsEmitted || op.Canceled || !op.Task.IsCompleted)
+        {
+            return;
+        }
+        if (!op.Settled)
+        {
+            if (!ReferenceEquals(_asyncConnect, op))
+            {
+                return;
+            }
+            AsyncOpenOutcome outcome = op.Task.GetAwaiter().GetResult();
+            _asyncConnect = null;
+            CallResult applied = ApplyOpenOutcome(op.Request, outcome, isAsync: true);
+            op.Settled = true;
+            op.Succeeded = applied.Failure is null;
+            if (!op.Succeeded)
+            {
+                // evidence/r-ado-async-pumped/async-connect-4controls-accdb (526ac63ad6.a1 seq 72-73):
+                // ConnectComplete(7) fires on the pumping STA with pError + adStatusErrorsOccurred(2),
+                // and the subsequent Connection.State read STILL raises the open failure once.
+                _pendingAsyncConnectFailure = applied;
+            }
+        }
+        op.EventsEmitted = true;
+        _pendingConnectComplete = false;
+        AdoEvents.ConnectComplete(_events, op.Succeeded ? null : FirstErrorObject, op.Succeeded ? AdoEventStatus.Ok : AdoEventStatus.ErrorsOccurred, this);
+        if (!op.Succeeded && _asyncConnect is null && !IsOpen)
+        {
+            DisposeStaDispatcher();
+        }
+    }
+
+    private void OnStaAsyncActionCompleted(AsyncActionOperation op)
+    {
+        if (op.EventsEmitted || op.IsCanceled || !op.Task.IsCompleted)
+        {
+            return;
+        }
+        if (!op.Resolved)
+        {
+            if (!ReferenceEquals(_asyncExecute, op))
+            {
+                return;
+            }
+            if (!op.TryPoll(out _, out Failure? fail, emitExecuteComplete: true, ignoreMinPendingWindow: true) && fail is not null)
+            {
+                // evidence/r-ado-async-pumped/async-lock-wait-cancel-pumped-nopoll-accdb (c18b1393d4.a1 seq 20-21)
+                // & polled (325b7b8ef3.a1 seq 23-24): ExecuteComplete(5) fires on the pumping STA, and the
+                // subsequent Connection.State read STILL raises the failure once.
+                _pendingAsyncExecuteFailure = fail;
+            }
+            return;
+        }
+        // Control 3 race: State poll settled op before WM_APP_DISPATCH ran; deliver ExecuteComplete(5) once now.
+        op.EventsEmitted = true;
+        if (op.SettledAsCanceled)
+        {
+            return;
+        }
+        if (op.SettledFailed)
+        {
+            EmitFailedExecuteComplete(noRecords: true, explicitCommand: null);
+        }
+        else
+        {
+            EmitExecuteComplete(op.SettledRecordsAffected, null, AdoEventStatus.Ok, null, null);
+        }
+    }
+
+    internal void EmitCanceledActionExecuteComplete()
+    {
+        if (!_events.HasSinks)
+        {
+            return;
+        }
+        var cancelErr = new AdoErrorObject(new AdoErrorEntry(
+            unchecked((int)0x80004004),
+            "Microsoft Access Database Engine",
+            "Operation was canceled.",
+            "",
+            0,
+            "",
+            0));
+        try
+        {
+            EmitExecuteComplete(0, cancelErr, AdoEventStatus.ErrorsOccurred, null, null);
+        }
+        finally
+        {
+            cancelErr.Release();
         }
     }
 
@@ -1355,6 +1500,10 @@ internal sealed unsafe class ConnectionObject : AdoObject
         public AsyncOpenRequest Request { get; } = request;
         public Task<AsyncOpenOutcome> Task { get; } = task;
         public long StartTimestamp { get; } = System.Diagnostics.Stopwatch.GetTimestamp();
+        public bool Settled { get; set; }
+        public bool Succeeded { get; set; }
+        public bool EventsEmitted { get; set; }
+        public bool Canceled { get; set; }
     }
 
     private static double ElapsedMs(long startTimestamp) =>
@@ -1412,6 +1561,15 @@ internal sealed unsafe class ConnectionObject : AdoObject
     internal bool CheckNotExecuting(out CallResult? result, bool propagateFailure = true)
     {
         result = null;
+        if (_pendingAsyncExecuteFailure is { } pendingExecFail)
+        {
+            _pendingAsyncExecuteFailure = null;
+            if (propagateFailure)
+            {
+                result = CallResult.Fail(pendingExecFail);
+                return true;
+            }
+        }
         if (_asyncExecute is { } activeExec)
         {
             if (!activeExec.TryPoll(out bool stillExecuting, out Failure? execFail))
@@ -1452,7 +1610,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
     internal bool CheckNotConnecting(out CallResult? result)
     {
         result = null;
-        if (_asyncConnect is null)
+        if (_asyncConnect is null && _pendingAsyncConnectFailure is null)
         {
             return false;
         }
@@ -1481,6 +1639,12 @@ internal sealed unsafe class ConnectionObject : AdoObject
     {
         stillConnecting = false;
         failureResult = null;
+        if (_pendingAsyncConnectFailure is { } pendingFail)
+        {
+            _pendingAsyncConnectFailure = null;
+            failureResult = pendingFail;
+            return false;
+        }
         if (_asyncConnect is not { } op)
         {
             return true;
@@ -1493,8 +1657,12 @@ internal sealed unsafe class ConnectionObject : AdoObject
         AsyncOpenOutcome outcome = op.Task.GetAwaiter().GetResult();
         _asyncConnect = null;
         CallResult applied = ApplyOpenOutcome(op.Request, outcome, isAsync: true);
+        op.Settled = true;
+        op.Succeeded = applied.Failure is null;
         if (applied.Failure is not null)
         {
+            // Keep any active STA dispatcher alive so a Control 3 pump that follows this State poll
+            // can still deliver ConnectComplete(7) and then dispose the dispatcher cleanly.
             failureResult = applied;
             return false;
         }
@@ -1506,6 +1674,11 @@ internal sealed unsafe class ConnectionObject : AdoObject
         if (!PollAsyncConnect(out bool stillConnecting, out CallResult? connectFail))
         {
             return stillConnecting ? Int32(2) : connectFail!.Value;
+        }
+        if (_pendingAsyncExecuteFailure is { } pendingExecFail)
+        {
+            _pendingAsyncExecuteFailure = null;
+            return CallResult.Fail(pendingExecFail);
         }
         if (_asyncExecute is { } exec)
         {
@@ -1539,6 +1712,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
             {
                 if (stillConnecting)
                 {
+                    pendingConnect.Canceled = true;
                     _asyncConnect = null;
                     AdoAsyncTestHooks.ReleaseIfPaused();
                     try
@@ -1570,6 +1744,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
             _pendingConnectComplete = false;
             AdoEvents.ConnectComplete(_events, null, AdoEventStatus.Ok, this);
         }
+        _pendingAsyncExecuteFailure = null;
         Failure? firstFailure = null;
         if (_asyncExecute is { } exec)
         {
@@ -2934,13 +3109,34 @@ internal sealed unsafe class ConnectionObject : AdoObject
 
         if (options == 16)
         {
-            // adAsyncConnect (b4f49df021.a1 calls 55..61, 168..173): emit WillConnect synchronously, transition State to 2, and open on a worker task.
+            // adAsyncConnect (b4f49df021.a1 calls 55..61, 168..173; evidence/r-ado-async-pumped/async-connect-4controls-accdb
+            // 526ac63ad6.a1): emit WillConnect synchronously, transition State to 2, open on a worker task, and post
+            // ConnectComplete(7) to the owning STA message queue so Controls 2 & 3 (pumping STA) deliver it while
+            // Control 1 (non-pumping STA) does not.
             EmitWillConnect(request);
-            _asyncConnect = new AsyncConnectOperation(request, Task.Run(() =>
+            _pendingAsyncConnectFailure = null;
+            StaEventDispatcher? staDispatcher = EnsureStaDispatcher();
+            var connectTask = Task.Run(() =>
             {
                 AdoAsyncTestHooks.WaitIfPaused();
                 return RunAceOpenWork(request);
-            }));
+            });
+            var op = new AsyncConnectOperation(request, connectTask);
+            _asyncConnect = op;
+            if (staDispatcher is not null)
+            {
+                _ = connectTask.ContinueWith(
+                    _ =>
+                    {
+                        if (!staDispatcher.IsDisposed)
+                        {
+                            staDispatcher.Post(() => OnStaAsyncConnectCompleted(op));
+                        }
+                    },
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+            }
             return CallResult.Nothing;
         }
 
@@ -3647,6 +3843,9 @@ internal sealed unsafe class ConnectionObject : AdoObject
         }
         // Only Close() after Cancel() is recorded in b4f49df021.a1 (call 150..153); discard any unconsumed ConnectComplete flag here.
         _pendingConnectComplete = false;
+        _pendingAsyncConnectFailure = null;
+        _pendingAsyncExecuteFailure = null;
+        DisposeStaDispatcher();
         if (_isPersistenceOpen)
         {
             // r-str-ado-act/ado-persist #77: Close() on open MSPersist connection succeeds and resets State to 0.
@@ -4575,6 +4774,8 @@ internal sealed unsafe class ConnectionObject : AdoObject
         }
 
         ClearErrors();
+        _pendingAsyncExecuteFailure = null;
+        StaEventDispatcher? staDispatcher = EnsureStaDispatcher();
         var cts = new CancellationTokenSource();
         var op = new RecordsetObject.AsyncExecuteOperation(this, session, selectContext, fallbackColumns, cts);
         RecordsetObject rs = RecordsetObject.CreatePendingForAsyncExecute(this, effectiveText, op);
@@ -4594,6 +4795,20 @@ internal sealed unsafe class ConnectionObject : AdoObject
                 cancellationToken: cts.Token);
             return new RecordsetObject.AsyncExecuteOutcome(rowSource, providerError, refusal, cts.IsCancellationRequested);
         });
+        if (staDispatcher is not null)
+        {
+            _ = op.Task.ContinueWith(
+                _ =>
+                {
+                    if (!staDispatcher.IsDisposed && !op.IsCanceled)
+                    {
+                        staDispatcher.Post(() => rs.OnStaAsyncExecuteCompleted(op));
+                    }
+                },
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
         CallResult result = Object(rs);
         rs.Release();
         return result;
@@ -4929,6 +5144,8 @@ internal sealed unsafe class ConnectionObject : AdoObject
 
         emitWillExec();
         ClearErrors();
+        _pendingAsyncExecuteFailure = null;
+        StaEventDispatcher? staDispatcher = EnsureStaDispatcher();
         var cts = new CancellationTokenSource();
         var op = new AsyncActionOperation(this, session, effectiveSql, editContext, cts);
         _asyncExecute = op;
@@ -5018,6 +5235,20 @@ internal sealed unsafe class ConnectionObject : AdoObject
             }
             return new AsyncActionOutcome(outcome, Canceled: false, ExternalLockError: lastExternalLockError);
         }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        if (staDispatcher is not null)
+        {
+            _ = op.Task.ContinueWith(
+                _ =>
+                {
+                    if (!staDispatcher.IsDisposed && !op.IsCanceled)
+                    {
+                        staDispatcher.Post(() => OnStaAsyncActionCompleted(op));
+                    }
+                },
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
         return Results.NullObject;
     }
 
@@ -5026,8 +5257,11 @@ internal sealed unsafe class ConnectionObject : AdoObject
         string effectiveSql,
         TableEditContext? editContext,
         ActionOutcome outcome,
+        bool emitExecuteComplete,
+        out int recordsAffected,
         out Failure? failure)
     {
+        recordsAffected = 0;
         failure = null;
         if (outcome.Failure is { } sqlFailure)
         {
@@ -5045,7 +5279,10 @@ internal sealed unsafe class ConnectionObject : AdoObject
             if (mapped is { } err)
             {
                 SetProviderError(err.ErrorEntry);
-                EmitFailedExecuteComplete(noRecords: true, explicitCommand: null);
+                if (emitExecuteComplete)
+                {
+                    EmitFailedExecuteComplete(noRecords: true, explicitCommand: null);
+                }
                 failure = err.ComFailure;
                 return false;
             }
@@ -5056,9 +5293,12 @@ internal sealed unsafe class ConnectionObject : AdoObject
         {
             session.LastIdentity = (int)id;
         }
-        int affected = outcome.PreservesRecordsAffected ? 0 : outcome.RecordsAffected;
+        recordsAffected = outcome.PreservesRecordsAffected ? 0 : outcome.RecordsAffected;
         ClearErrors();
-        EmitExecuteComplete(affected, null, AdoEventStatus.Ok, null, null);
+        if (emitExecuteComplete)
+        {
+            EmitExecuteComplete(recordsAffected, null, AdoEventStatus.Ok, null, null);
+        }
         return true;
     }
 
@@ -6094,6 +6334,10 @@ internal sealed unsafe class ConnectionObject : AdoObject
 
     protected override void OnFinalRelease()
     {
+        // Dispose the STA dispatcher first so no queued or cancel-time events fire during teardown.
+        DisposeStaDispatcher();
+        _pendingAsyncConnectFailure = null;
+        _pendingAsyncExecuteFailure = null;
         if (_asyncExecute is { } activeExec)
         {
             try

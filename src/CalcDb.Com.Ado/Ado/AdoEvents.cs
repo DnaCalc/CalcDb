@@ -58,6 +58,8 @@ internal static unsafe class AdoEvents
     public const int DispIdWillMove = 15;
     public const int DispIdMoveComplete = 16;
     public const int DispIdEndOfRecordset = 17;
+    public const int DispIdFetchProgress = 18;
+    public const int DispIdFetchComplete = 19;
 
     // ---- ConnectionEvents ----
 
@@ -386,6 +388,35 @@ internal static unsafe class AdoEvents
         args[1] = ByRefInt32(&adStatus);
         args[2] = Unknown(recordset);
         InvokeRetained(point, DispIdEndOfRecordset, args, recordset);
+    }
+
+    public static void FetchProgress(ConnectionPoint point, int progress, int maxProgress, RecordsetObject recordset)
+    {
+        if (!point.HasSinks)
+        {
+            return;
+        }
+        int adStatus = AdoEventStatus.Ok;
+        Span<NativeVariant> args = stackalloc NativeVariant[4];
+        args[0] = Int32(progress);
+        args[1] = Int32(maxProgress);
+        args[2] = ByRefInt32(&adStatus);
+        args[3] = Unknown(recordset);
+        InvokeRetained(point, DispIdFetchProgress, args, recordset);
+    }
+
+    public static void FetchComplete(ConnectionPoint point, AdoErrorObject? error, int status, RecordsetObject recordset)
+    {
+        if (!point.HasSinks)
+        {
+            return;
+        }
+        int adStatus = status;
+        Span<NativeVariant> args = stackalloc NativeVariant[3];
+        args[0] = Unknown(error);
+        args[1] = ByRefInt32(&adStatus);
+        args[2] = Unknown(recordset);
+        InvokeRetained(point, DispIdFetchComplete, args, recordset, error);
     }
 
     // ---- VARIANT & SAFEARRAY helpers ----

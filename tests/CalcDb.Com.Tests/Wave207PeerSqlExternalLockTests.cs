@@ -383,7 +383,7 @@ public sealed unsafe class Wave207PeerSqlExternalLockTests : ComManagedTestBase
                 TargetHandleOwner = "peer",
                 ResourceNamespace = NativeResourceNamespace.LockFile,
                 Offset = CompanionLockOffsets.PageLockOffset(dataPage),
-                Length = 1,
+                Length = CompanionLockOffsets.PageLockLength,
                 SharedOrExclusive = NativeLockMode.Exclusive,
                 WaitIntent = NativeWaitIntent.Immediate,
             });
@@ -484,7 +484,7 @@ public sealed unsafe class Wave207PeerSqlExternalLockTests : ComManagedTestBase
             TargetHandleOwner = "peer",
             ResourceNamespace = NativeResourceNamespace.LockFile,
             Offset = CompanionLockOffsets.PageLockOffset(dataPage),
-            Length = 1,
+            Length = CompanionLockOffsets.PageLockLength,
             SharedOrExclusive = NativeLockMode.Exclusive,
             WaitIntent = NativeWaitIntent.Immediate,
         };
@@ -642,7 +642,7 @@ public sealed unsafe class Wave207PeerSqlExternalLockTests : ComManagedTestBase
                 TargetHandleOwner = "session",
                 ResourceNamespace = NativeResourceNamespace.LockFile,
                 Offset = CompanionLockOffsets.PageLockOffset(9),
-                Length = 1,
+                Length = CompanionLockOffsets.PageLockLength,
                 SharedOrExclusive = NativeLockMode.Exclusive,
             });
             Assert.True(peerPage.Granted);

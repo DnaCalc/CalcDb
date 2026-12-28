@@ -305,7 +305,7 @@ public sealed unsafe class Wave199AdoAdoxSeekAsyncLockTests : IDisposable
             {
                 Assert.NotNull(extPeer);
                 Assert.Null(joinErr);
-                LockReceipt extLock = extPeer!.File.Lock(LockFile.PageLockOffset(kDataPage), 1, exclusive: true, failImmediately: true);
+                LockReceipt extLock = extPeer!.File.Lock(LockFile.PageLockOffset(kDataPage), LockFile.PageLockLength, exclusive: true, failImmediately: true);
                 Assert.Equal(LockOutcome.Granted, extLock.Outcome);
                 try
                 {

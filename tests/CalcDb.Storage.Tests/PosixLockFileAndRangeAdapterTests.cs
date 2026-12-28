@@ -73,26 +73,35 @@ public sealed class PosixLockFileAndRangeAdapterTests : IDisposable
     {
         // Constants match Windows LockFile identically.
         Assert.Equal(LockFile.SlotLockBase, PosixLockFile.SlotLockBase);
+        Assert.Equal(LockFile.RowLockModeMarkerBase, PosixLockFile.RowLockModeMarkerBase);
         Assert.Equal(LockFile.PageLockBase, PosixLockFile.PageLockBase);
+        Assert.Equal(LockFile.PageLockLength, PosixLockFile.PageLockLength);
         Assert.Equal(LockFile.TableReadLockBase, PosixLockFile.TableReadLockBase);
         Assert.Equal(LockFile.TableWriteIntentLockBase, PosixLockFile.TableWriteIntentLockBase);
+        Assert.Equal(LockFile.TableDenyWriteLockBase, PosixLockFile.TableDenyWriteLockBase);
+        Assert.Equal(LockFile.TableExclusiveRangeLength, PosixLockFile.TableExclusiveRangeLength);
         Assert.Equal(LockFile.RecordBytes, PosixLockFile.RecordBytes);
         Assert.Equal(LockFile.NameBytes, PosixLockFile.NameBytes);
         Assert.Equal(LockFile.MaxSlots, PosixLockFile.MaxSlots);
 
         // All lockfile offsets stay strictly below PosixFile.SentinelBase so OFD admission never collides.
         Assert.True(PosixLockFile.SlotLockBase + (ulong)PosixLockFile.MaxSlots + 1UL < (ulong)PosixFile.SentinelBase);
-        Assert.True(PosixLockFile.TableWriteIntentLockOffset(0xFFFFUL, PosixLockFile.MaxSlots) < (ulong)PosixFile.SentinelBase);
+        Assert.True(PosixLockFile.TableDenyWriteLockOffset(0xFFFFUL, PosixLockFile.MaxSlots) < (ulong)PosixFile.SentinelBase);
 
-        // Offset formulas match LockFile across representative pages and slots (including 34110f93a8.a1 page 42, slot 1).
+        // Offset formulas match LockFile across representative pages and slots (including 34110f93a8.a1 page 42, slot 1
+        // and r-lock-mixed-engine 87ff383cba.a1 / e1c4869c22.a1 II-09 §20 page/row/deny-write ranges).
         foreach (ulong page in new ulong[] { 2UL, 42UL, 128UL, 4095UL })
         {
             Assert.Equal(LockFile.PageLockOffset(page), PosixLockFile.PageLockOffset(page));
+            Assert.Equal(LockFile.RowLockOffset(page, 0), PosixLockFile.RowLockOffset(page, 0));
+            Assert.Equal(LockFile.RowLockOffset(page, 7), PosixLockFile.RowLockOffset(page, 7));
             Assert.Equal(LockFile.TableExclusiveRangeOffset(page), PosixLockFile.TableExclusiveRangeOffset(page));
             foreach (int slot in new[] { 1, 2, 17, 255 })
             {
+                Assert.Equal(LockFile.RowLockModeMarkerOffset(slot), PosixLockFile.RowLockModeMarkerOffset(slot));
                 Assert.Equal(LockFile.TableReadLockOffset(page, slot), PosixLockFile.TableReadLockOffset(page, slot));
                 Assert.Equal(LockFile.TableWriteIntentLockOffset(page, slot), PosixLockFile.TableWriteIntentLockOffset(page, slot));
+                Assert.Equal(LockFile.TableDenyWriteLockOffset(page, slot), PosixLockFile.TableDenyWriteLockOffset(page, slot));
             }
         }
 
@@ -468,9 +477,9 @@ public sealed class PosixLockFileAndRangeAdapterTests : IDisposable
         Assert.Equal(("alice", "HOST-A"), (tblUser, tblMachine));
         Assert.False(lockA.TryFindTableLockHolder(42UL, out _, out _));
 
-        // Exclusive table range lock [TableExclusiveRangeOffset, MaxSlots) collides with slot 1 read lock until released.
+        // Exclusive table range lock [TableExclusiveRangeOffset, TableExclusiveRangeLength=257) collides with slot 1 read lock until released.
         NativeRangeAcquireResult tblExclDenied = adapterB.Acquire(
-            MakeRequest(7, LockerB, "b", NativeResourceNamespace.LockFile, PosixLockFile.TableExclusiveRangeOffset(42UL), (ulong)PosixLockFile.MaxSlots, NativeLockMode.Exclusive));
+            MakeRequest(7, LockerB, "b", NativeResourceNamespace.LockFile, PosixLockFile.TableExclusiveRangeOffset(42UL), PosixLockFile.TableExclusiveRangeLength, NativeLockMode.Exclusive));
         Assert.False(tblExclDenied.Granted);
         Assert.Equal(LinuxErrno.Eagain, tblExclDenied.NativeError);
 
