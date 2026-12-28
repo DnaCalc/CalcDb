@@ -578,4 +578,92 @@ public sealed class Wave213LargeFileAutoSealTests : ComManagedTestBase
             Assert.Equal(beforeSealPage0[i], afterSealPage0[i]);
         }
     }
+
+    // -------------------------------------------------------------------------
+    // 7. PoolCoordinatedPublicationTarget.TryAutoSealLargeFileMode (W-13 seam)
+    // -------------------------------------------------------------------------
+
+    private sealed class StubAutoSealTarget(LargeFileSealOutcome? nextOutcome) : IPublicationTarget
+    {
+        public LargeFileSealOutcome? NextOutcome { get; set; } = nextOutcome;
+
+        public int TryAutoSealCalls { get; private set; }
+
+        public IPositionedFile? Writable(PageCache cache, IReadOnlyCollection<ulong> pages, out string? failure)
+        {
+            failure = null;
+            return null;
+        }
+
+        public LargeFileSealOutcome? TryAutoSealLargeFileMode(PageCache cache)
+        {
+            TryAutoSealCalls++;
+            return NextOutcome;
+        }
+    }
+
+    [Fact]
+    public void PoolCoordinatedPublicationTarget_delegates_auto_seal_when_unshared_and_returns_ExclusiveDenied_when_inproc_session_held()
+    {
+        string path = TempPath(".accdb");
+        DBEngineObject eng = CreateDaoEngine(fresh: true);
+        DatabaseObject setup = Recover<DatabaseObject>(Ok(Method(eng, "CreateDatabase", path, DbLangGeneral + ";CalcDbLargeFile=1", DbVersion120)));
+        Ok(Method(setup, "Close"));
+
+        string fullPath = Path.GetFullPath(path);
+        Assert.Null(FileSessionPool.FindCoordinator(fullPath));
+
+        var sealedOutcome = new LargeFileSealOutcome(
+            LargeFileSealOutcomeKind.Sealed,
+            LargeFileSealState.Sealed,
+            Page0SealDurablyFlushed: true,
+            RequiresQuarantine: false,
+            Error: null,
+            Detail: "stub sealed",
+            Transitions: [LargeFileSealState.Idle, LargeFileSealState.Sealed]);
+
+        var inner = new StubAutoSealTarget(sealedOutcome);
+        IPublicationTarget target = new PoolCoordinatedPublicationTarget(fullPath, inner, "ODBC");
+        using var mem = new MemoryDatabaseFile([], D.PageSize);
+        var cache = new PageCache(
+            new FilePageSource(mem, (uint)D.PageSize, LargeFileMode.LargeFileMaxPageNumber, LargeFileMode.LargeFileMaxExtentBytes),
+            mem.Incarnation,
+            D.PageSize,
+            8);
+
+        // (a) Unshared (no FileSessionPool coordinator): delegates cleanly to inner (both Sealed and null).
+        LargeFileSealOutcome? unsharedResult = target.TryAutoSealLargeFileMode(cache);
+        Assert.Same(sealedOutcome, unsharedResult);
+        Assert.Equal(1, inner.TryAutoSealCalls);
+
+        inner.NextOutcome = null;
+        Assert.Null(target.TryAutoSealLargeFileMode(cache));
+        Assert.Equal(2, inner.TryAutoSealCalls);
+
+        // (b) Sibling in-process DAO session registered in FileSessionPool -> ExclusiveDenied (DAO 3704), inner NOT invoked!
+        inner.NextOutcome = sealedOutcome;
+        DatabaseObject sibling = OpenDaoPath(path, exclusive: false, readOnly: false, engine: eng);
+        try
+        {
+            Assert.NotNull(FileSessionPool.FindCoordinator(fullPath));
+            LargeFileSealOutcome? denied = target.TryAutoSealLargeFileMode(cache);
+            Assert.NotNull(denied);
+            Assert.False(denied!.Succeeded);
+            Assert.Equal(LargeFileSealOutcomeKind.ExclusiveDenied, denied.Kind);
+            Assert.Equal(LargeFileSealState.AbortedBeforeSeal, denied.FinalState);
+            Assert.False(denied.Page0SealDurablyFlushed);
+            Assert.Equal(MutationError.ExclusiveAccessRequired, denied.Error!.Value.Number);
+            Assert.Equal(2, inner.TryAutoSealCalls);
+        }
+        finally
+        {
+            Ok(Method(sibling, "Close"));
+        }
+
+        // (c) After sibling closes (coordinator removed), delegates cleanly again.
+        Assert.Null(FileSessionPool.FindCoordinator(fullPath));
+        LargeFileSealOutcome? resumed = target.TryAutoSealLargeFileMode(cache);
+        Assert.Same(sealedOutcome, resumed);
+        Assert.Equal(3, inner.TryAutoSealCalls);
+    }
 }

@@ -732,7 +732,8 @@ internal sealed unsafe class DBEngineObject : DaoObject
         }
 
         // 1. Existing destination file or source==destination alias -> 3204 "Database already exists."
-        // Checked before \\?\ SrcName check so CompactDatabase(src, "\\?\...\existing") returns 3204
+        // Checked before \\?\ SrcName check and BEFORE opening/streaming (A-04 §6.6 N13/N19) so
+        // CompactDatabase(src, "\\?\...\existing") returns 3204
         // (evidence/r-cplx-rebuild/publish-existing-and-aliases step 103; r-q51-codecs-props-compact/compact-errors-accdb, compact-errors-mdb).
         if (dstName.Length > 0 && File.Exists(dstName))
         {
@@ -765,7 +766,7 @@ internal sealed unsafe class DBEngineObject : DaoObject
             return Fail(3044, DaoErrors.NotAValidPath(dstName));
         }
 
-        // Check resolved alias against existing destination (handles ./ and case/slash variants).
+        // Check resolved alias against existing destination (handles ./ and case/slash variants) BEFORE opening/streaming.
         if (File.Exists(fullDst))
         {
             return Fail(3204, DaoErrors.DatabaseAlreadyExists);
@@ -796,44 +797,36 @@ internal sealed unsafe class DBEngineObject : DaoObject
         }
 
         // 7. In-process hold check via FileSessionPool
-        // (evidence/r-cplx-rebuild/publish-held-inproc; evidence/r-q51-codecs-props-compact/compact-errors-accdb, compact-errors-mdb):
-        // ACCDB held shared -> 3704 AlreadyOpenedByUser; ACCDB held exclusive or Jet 4 MDB held in any mode -> 3045 FileAlreadyInUse.
+        // (evidence/r-cplx-rebuild/publish-held-inproc; evidence/r-q51-codecs-props-compact/compact-errors-accdb, compact-errors-mdb; A-04 §6.6 N13):
+        // ACCDB (any ACE format via Profile.IsAce) held shared -> 3704 AlreadyOpenedByUser;
+        // ACCDB held exclusive or Jet 4 MDB held in any mode -> 3045 FileAlreadyInUse.
         if (FileSessionPool.Find(fullSrc, Engine.Binding.Identity) is { } pooled)
         {
-            if (pooled.Session.Profile.Format is FileFormat.Ace2007 or FileFormat.Ace2010 && !pooled.First.Exclusive)
+            if (pooled.Session.Profile.IsAce && !pooled.First.Exclusive)
             {
                 return Fail(3704, DaoErrors.AlreadyOpenedByUser(pooled.First.UserName, Environment.MachineName));
             }
             return Fail(3045, DaoErrors.FileAlreadyInUse(srcName));
         }
 
-        // 8. Cross-process hold check + exclusive read of source bytes
-        // (evidence/r-cplx-rebuild/publish-held-xproc):
-        // Sharing violation on an ACCDB with an active .laccdb slot -> 3704 (user, machine from lock file);
-        // sharing violation on MDB, exclusive ACCDB, or OS-locked handle -> 3045.
-        byte[] srcBytes;
-        try
+        // 8. Cross-process hold check + exclusive OS admission held throughout compaction
+        // (evidence/r-cplx-rebuild/publish-held-xproc; A-04 §6.6 N13/N19):
+        // Sharing violation on an ACE database (sniffed from Page 0 rather than file extension) with an active
+        // .laccdb slot -> 3704 (user, machine from lock file); sharing violation on MDB, exclusive ACCDB, or
+        // OS-locked handle -> 3045.
+        OpenResult srcOpen = WindowsFile.Open(fullSrc, Admission.Exclusive);
+        if (!srcOpen.Succeeded || srcOpen.File is null)
         {
-            using var stream = new FileStream(fullSrc, FileMode.Open, FileAccess.Read, FileShare.None);
-            long len = stream.Length;
-            if (len > int.MaxValue)
+            if (srcOpen.NativeError == 2 /* ERROR_FILE_NOT_FOUND */)
             {
-                return CallResult.Fail(Failure.NotModelled("NotModelled.CompactLargeFile", "CompactDatabase on files > 2 GB is not modelled"));
+                return Fail(3024, DaoErrors.FileNotFound(srcName));
             }
-            srcBytes = new byte[len];
-            stream.ReadExactly(srcBytes);
-        }
-        catch (FileNotFoundException)
-        {
-            return Fail(3024, DaoErrors.FileNotFound(srcName));
-        }
-        catch (DirectoryNotFoundException)
-        {
-            return Fail(3044, DaoErrors.NotAValidPath(srcName));
-        }
-        catch (IOException)
-        {
-            if (fullSrc.EndsWith(".accdb", StringComparison.OrdinalIgnoreCase)
+            if (srcOpen.PathNotFound)
+            {
+                return Fail(3044, DaoErrors.NotAValidPath(srcName));
+            }
+            if (srcOpen.SharingViolation
+                && TrySniffIsAcePage0(fullSrc)
                 && LockFile.TryReadActiveSharedHolder(fullSrc, out string? lockUser, out string? lockMachine))
             {
                 return Fail(3704, DaoErrors.AlreadyOpenedByUser(lockUser!, lockMachine!));
@@ -841,28 +834,51 @@ internal sealed unsafe class DBEngineObject : DaoObject
             return Fail(3045, DaoErrors.FileAlreadyInUse(srcName));
         }
 
-        // 9. Inspect source format to validate format-dependent options before compacting.
-        if (srcBytes.Length < FormatDescriptor.Jet4Family.PageSize
-            || (srcBytes.Length % FormatDescriptor.Jet4Family.PageSize) != 0
-            || ProfileSelector.Select(srcBytes.AsSpan(0, FormatDescriptor.Jet4Family.PageSize), out FileProfile? srcProfile) != ProfileRefusal.None
+        using WindowsFile srcFile = srcOpen.File;
+        ulong srcLength = srcFile.GetExtent();
+        int pageSize = FormatDescriptor.Jet4Family.PageSize;
+
+        // 9. Inspect source Page 0 format to validate format-dependent options before compacting.
+        if (srcLength < (ulong)pageSize || (srcLength % (ulong)pageSize) != 0)
+        {
+            return Fail(3343, $"Unrecognized database format '{srcName}'.");
+        }
+        byte[] srcPage0 = new byte[pageSize];
+        TransferReceipt page0Receipt = srcFile.ReadAt(0, srcPage0);
+        if (page0Receipt.Status != TransferStatus.Complete
+            || page0Receipt.ProvenPrefixBytes < (ulong)pageSize
+            || ProfileSelector.Select(srcPage0, out FileProfile? srcProfile) != ProfileRefusal.None
             || srcProfile is null)
         {
             return Fail(3343, $"Unrecognized database format '{srcName}'.");
         }
 
-        bool srcIsAccdb = srcProfile.Format is FileFormat.Ace2007 or FileFormat.Ace2010;
+        bool srcIsAccdb = srcProfile.IsAce;
         bool srcIsMdb = srcProfile.Format == FileFormat.Jet4;
         if (!srcIsAccdb && !srcIsMdb)
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.CompactSourceFormat", $"CompactDatabase source format {srcProfile.Format} is not recorded"));
         }
 
+        // Route through bounded-memory streaming DatabaseCompactor.CompactFile (A-04 §6.4/§6.6 N13/N19) whenever:
+        // (a) explicit Large-File Mode transition (;CalcDbLargeFile=1|0),
+        // (b) source exceeds StandardMaxExtentBytes (> 524,287 pages) or Page 0 has bit 0x80 (LargeActive), OR
+        // (c) source is Ace2016/Ace2019.
+        // Keep the existing small Standard Ace2007/Ace2010/Jet 4 in-memory Compact path 100% intact when none
+        // of (a)-(c) apply (zero regressions on r-cplx-rebuild, r-q80, r-large-1 standard compares).
+        bool useStreaming = dstLargeFileMode.HasValue
+            || srcLength > LargeFileMode.StandardMaxExtentBytes
+            || srcProfile.IsLargeFileSealed
+            || srcProfile.Format is FileFormat.Ace2016 or FileFormat.Ace2019;
+
         // Option bit rules (RB-OPTIONS; evidence/r-cplx-rebuild/options-version, negative-open-and-compact;
-        // evidence/r-large-1/lfm-opts-accdb 62acdb5b77.a1; evidence/r-large-1-supplement/lfm-opts-create-matrix-accdb 2c8268e005.a1):
+        // evidence/r-large-1/lfm-opts-accdb 62acdb5b77.a1; evidence/r-large-1-supplement/lfm-opts-create-matrix-accdb 2c8268e005.a1;
+        // A-04 §6.6 N13/N19):
         // - High Large-File-Mode bit masks 0x20000000 / 0x40000000 / 0x60000000 -> 3001 InvalidArgument.
         // - ACCDB + dbEncrypt(2) or dbDecrypt(4) -> 3001 InvalidArgument.
         // - MDB + dbVersion140(256) -> 3914 CollatingNotSupportedForFormat.
-        // - ACCDB + dbVersion140(256) -> NotModelled.CompactAce2010 (ACE 2010 format is outside W-L1).
+        // - ACCDB + dbVersion140(256): admitted on the streaming CompactFile path (-> Ace2010); kept
+        //   NotModelled.CompactAce2010 on the legacy small Standard path to preserve existing boundary coverage.
         // - Undefined option bit 1024 -> ignored, keeps source format (negative-open-and-compact step 84).
         if ((optionFlags & (0x2000_0000 | 0x4000_0000)) != 0)
         {
@@ -885,9 +901,14 @@ internal sealed unsafe class DBEngineObject : DaoObject
         }
         if ((optionFlags & 256) != 0)
         {
-            return srcIsMdb
-                ? Fail(3914, CollatingNotSupportedForFormatError)
-                : CallResult.Fail(Failure.NotModelled("NotModelled.CompactAce2010", "CompactDatabase option 256 (ACE 2010) is not implemented"));
+            if (srcIsMdb)
+            {
+                return Fail(3914, CollatingNotSupportedForFormatError);
+            }
+            if (!useStreaming)
+            {
+                return CallResult.Fail(Failure.NotModelled("NotModelled.CompactAce2010", "CompactDatabase option 256 (ACE 2010) is not implemented"));
+            }
         }
 
         // Strip ignored undefined bit 1024 (observed in negative-open-and-compact step 84) and Jet 4 encrypt/decrypt bits (2, 4).
@@ -904,10 +925,13 @@ internal sealed unsafe class DBEngineObject : DaoObject
             case 128:
                 targetFormat = FileFormat.Ace2007;
                 break;
+            case 256 when useStreaming && srcIsAccdb:
+                targetFormat = FileFormat.Ace2010;
+                break;
             default:
                 return CallResult.Fail(Failure.NotModelled(
                     "NotModelled.CompactOption",
-                    $"CompactDatabase option {optionFlags}: only 0/omitted, 64 (Jet 4 MDB), 66/68 (Jet 4 encrypt/decrypt), 128 (ACCDB 2007), and ignored 1024 are implemented"));
+                    $"CompactDatabase option {optionFlags}: only 0/omitted, 64 (Jet 4 MDB), 66/68 (Jet 4 encrypt/decrypt), 128 (ACCDB 2007), 256 (ACCDB 2010 on Large-File/streaming path), and ignored 1024 are implemented"));
         }
         if ((encryptJet4 || decryptJet4) && targetFormat != FileFormat.Jet4)
         {
@@ -919,15 +943,15 @@ internal sealed unsafe class DBEngineObject : DaoObject
             return Fail(3001, DaoErrors.InvalidArgument);
         }
 
-        // Ace2010 sources are admitted for:
+        // Ace2010 sources on the legacy in-memory path are admitted for:
         // - 3818 complex/calculated downgrade check to Jet 4 MDB (option 64; r-cplx-rebuild/compact-complex-fixtures),
         // - Agile-flagged encrypted ACCDBs (header byte 0x15 == 0x01; a68320f3ea.a1 calls 95, 100 with Options=128),
         // - plaintext Ace2010 (03 00) -> Ace2007 (option 128; b99afe390d.a1 call 59, post-drop 0 calc/complex cols),
         // - plaintext Ace2010 (03 00) -> same-format Ace2010 (Options=0; evidence/r-q114-engine-edges/
         //   compact-multipage-tdef-and-calcmemo-accdb 3786ef449a.a1 call 50, Calculated Memo databases),
         // delegated to DatabaseCompactor.Compact so unrecorded Ace2010 feature shapes still fail NotModelled.CompactSourceFormat.
-        bool srcIsAgileFlagged = srcProfile.Format == FileFormat.Ace2010 && srcBytes[FormatDescriptor.Jet4Family.Header.Version.Offset + 1] == 0x01;
-        if (srcProfile.Format == FileFormat.Ace2010 && targetFormat is not (FileFormat.Jet4 or FileFormat.Ace2007 or FileFormat.Ace2010) && !srcIsAgileFlagged)
+        bool srcIsAgileFlagged = srcProfile.Format == FileFormat.Ace2010 && srcPage0[FormatDescriptor.Jet4Family.Header.Version.Offset + 1] == 0x01;
+        if (!useStreaming && srcProfile.Format == FileFormat.Ace2010 && targetFormat is not (FileFormat.Jet4 or FileFormat.Ace2007 or FileFormat.Ace2010) && !srcIsAgileFlagged)
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.CompactSourceFormat", $"CompactDatabase source format {srcProfile.Format} is not recorded"));
         }
@@ -943,7 +967,121 @@ internal sealed unsafe class DBEngineObject : DaoObject
                     $"CompactDatabase DstLocale 0xFFFF on source={srcProfile.Format} target={targetFormat} is not recorded"));
         }
 
-        // 10. Run DatabaseCompactor in memory (zero bytes written to disk until validated & complete).
+        TargetLargeFileMode targetLargeFileMode = dstLargeFileMode switch
+        {
+            true => TargetLargeFileMode.Enable,
+            false => TargetLargeFileMode.Disable,
+            null => TargetLargeFileMode.Preserve,
+        };
+
+        if (useStreaming)
+        {
+            string? streamDstDir = Path.GetDirectoryName(fullDst);
+            if (string.IsNullOrEmpty(streamDstDir) || !Directory.Exists(streamDstDir))
+            {
+                return Fail(3044, DaoErrors.NotAValidPath(dstName));
+            }
+
+            var streamRequest = new CompactRequest(
+                TargetFormat: targetFormat,
+                TargetSortOrder: dstSortOrder,
+                TargetCodePage: dstCodePage,
+                CreationDateBits: 0,
+                WorkingDirectory: Environment.CurrentDirectory,
+                SourcePassword: srcPassword,
+                TargetPassword: dstPassword,
+                ClearPassword: clearPassword,
+                EncryptJet4: encryptJet4,
+                DecryptJet4: decryptJet4,
+                TargetLargeFileMode: targetLargeFileMode,
+                AvailableDestinationBytes: TryGetAvailableDestinationBytes(streamDstDir));
+
+            string dstFileName = Path.GetFileName(fullDst);
+            string tmpPath = Path.Combine(streamDstDir, $"{dstFileName}.calcdb-compact-{Guid.NewGuid():N}.tmp");
+            OpenResult tmpOpen = WindowsFile.CreateFresh(tmpPath, Admission.Exclusive);
+            if (!tmpOpen.Succeeded || tmpOpen.File is null)
+            {
+                return CallResult.Fail(Failure.NotImplemented($"CompactDatabase failed to create temporary destination '{tmpPath}' (Win32 error {tmpOpen.NativeError})."));
+            }
+
+            int scratchSeq = 0;
+            Func<IPositionedFile> scratchFactory = () =>
+            {
+                int seq = Interlocked.Increment(ref scratchSeq);
+                string scratchPath = Path.Combine(streamDstDir, $"{dstFileName}.calcdb-sort-{Guid.NewGuid():N}-{seq}.tmp");
+                OpenResult scratchOpen = WindowsFile.CreateTemporary(scratchPath, Admission.Exclusive, deleteOnClose: true);
+                if (!scratchOpen.Succeeded || scratchOpen.File is null)
+                {
+                    throw new IOException($"CompactDatabase failed to create scratch file '{scratchPath}' (Win32 error {scratchOpen.NativeError}).");
+                }
+                return scratchOpen.File;
+            };
+
+            bool published = false;
+            try
+            {
+                CompactFileResult streamed;
+                using (WindowsFile dstTempFile = tmpOpen.File)
+                {
+                    streamed = DatabaseCompactor.CompactFile(srcFile, dstTempFile, streamRequest, scratchFactory);
+                    if (streamed.Succeeded)
+                    {
+                        FileOperationResult flushRes = dstTempFile.Flush();
+                        if (!flushRes.Succeeded)
+                        {
+                            return CallResult.Fail(Failure.NotImplemented($"CompactDatabase flush failed (Win32 error {flushRes.NativeError})."));
+                        }
+                    }
+                }
+
+                if (!streamed.Succeeded)
+                {
+                    return MapCompactFailure(streamed.FailureKind, streamed.NotModelledTag, streamed.Detail, srcName, dstName);
+                }
+
+                // Atomic no-clobber publish into fullDst while holding source exclusive admission (A-04 §6.6 N13/N19).
+                try
+                {
+                    File.Move(tmpPath, fullDst, overwrite: false);
+                    published = true;
+                }
+                catch (IOException) when (File.Exists(fullDst))
+                {
+                    return Fail(3204, DaoErrors.DatabaseAlreadyExists);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return CallResult.Fail(Failure.NotImplemented($"CompactDatabase streaming write failed: {ex.Message}"));
+            }
+            finally
+            {
+                if (!published)
+                {
+                    try { File.Delete(tmpPath); } catch { /* best-effort cleanup */ }
+                }
+            }
+
+            LockFile.TryDeleteOrphaned(fullSrc);
+            return CallResult.Nothing;
+        }
+
+        // 10. Legacy in-memory DatabaseCompactor path for small Standard Ace2007/Ace2010/Jet 4
+        // (zero bytes written to disk until validated & complete).
+        byte[] srcBytes = new byte[checked((int)srcLength)];
+        srcPage0.CopyTo(srcBytes, 0);
+        ulong readOffset = (ulong)pageSize;
+        while (readOffset < srcLength)
+        {
+            int chunk = (int)Math.Min(16UL * 1024UL * 1024UL, srcLength - readOffset);
+            TransferReceipt chunkReceipt = srcFile.ReadAt(readOffset, srcBytes.AsMemory(checked((int)readOffset), chunk));
+            if (chunkReceipt.Status != TransferStatus.Complete || chunkReceipt.ProvenPrefixBytes < (ulong)chunk)
+            {
+                return CallResult.Fail(Failure.NotImplemented($"CompactDatabase failed to read source '{srcName}' at offset {readOffset} (status={chunkReceipt.Status}, err={chunkReceipt.NativeError})."));
+            }
+            readOffset += (ulong)chunk;
+        }
+
         var compactRequest = new CompactRequest(
             TargetFormat: targetFormat,
             TargetSortOrder: dstSortOrder,
@@ -954,23 +1092,13 @@ internal sealed unsafe class DBEngineObject : DaoObject
             TargetPassword: dstPassword,
             ClearPassword: clearPassword,
             EncryptJet4: encryptJet4,
-            DecryptJet4: decryptJet4);
+            DecryptJet4: decryptJet4,
+            TargetLargeFileMode: targetLargeFileMode);
 
         CompactResult compacted = DatabaseCompactor.Compact(srcBytes, compactRequest);
         if (!compacted.Succeeded)
         {
-            return compacted.FailureKind switch
-            {
-                CompactFailureKind.UnrecognizedFormat or CompactFailureKind.Malformed =>
-                    Fail(3343, $"Unrecognized database format '{srcName}'."),
-                CompactFailureKind.NotPlaintext =>
-                    Fail(3031, InvalidPasswordError),
-                CompactFailureKind.ComplexToJet4 =>
-                    Fail(3818, ComplexDowngradeError),
-                _ => CallResult.Fail(Failure.NotModelled(
-                    compacted.NotModelledTag ?? "NotModelled.Compact",
-                    compacted.Detail ?? "CompactDatabase failed on unmodelled feature")),
-            };
+            return MapCompactFailure(compacted.FailureKind, compacted.NotModelledTag, compacted.Detail, srcName, dstName);
         }
 
         // 11. Publish output file atomically (never overwrite existing, delete partial on write failure).
@@ -1448,6 +1576,68 @@ internal sealed unsafe class DBEngineObject : DaoObject
         _properties?.Release();
         _properties = null;
         Engine.DecrementLiveEngines();
+    }
+
+    private CallResult MapCompactFailure(CompactFailureKind kind, string? notModelledTag, string? detail, string srcName, string dstName) =>
+        kind switch
+        {
+            CompactFailureKind.UnrecognizedFormat or CompactFailureKind.Malformed =>
+                Fail(3343, $"Unrecognized database format '{srcName}'."),
+            CompactFailureKind.NotPlaintext =>
+                Fail(3031, InvalidPasswordError),
+            CompactFailureKind.ComplexToJet4 =>
+                Fail(3818, ComplexDowngradeError),
+            CompactFailureKind.SizeLimitExceeded =>
+                Fail(3049, detail ?? $"Cannot open database '{dstName}'. It may not be a database that your application recognizes, or the file may be corrupt."),
+            CompactFailureKind.InsufficientSpace =>
+                Fail(3049, detail ?? $"Insufficient disk space on destination volume for '{dstName}'."),
+            CompactFailureKind.InvalidArgument =>
+                Fail(3001, DaoErrors.InvalidArgument),
+            _ => CallResult.Fail(Failure.NotModelled(
+                notModelledTag ?? "NotModelled.Compact",
+                detail ?? "CompactDatabase failed on unmodelled feature")),
+        };
+
+    private static bool TrySniffIsAcePage0(string fullPath)
+    {
+        try
+        {
+            using var peek = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            int pageSize = FormatDescriptor.Jet4Family.PageSize;
+            if (peek.Length < pageSize)
+            {
+                return false;
+            }
+            byte[] page0 = new byte[pageSize];
+            peek.ReadExactly(page0);
+            return ProfileSelector.Select(page0, out FileProfile? profile) == ProfileRefusal.None
+                && profile is { IsAce: true };
+        }
+        catch (IOException)
+        {
+            return false;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    private static long? TryGetAvailableDestinationBytes(string directoryPath)
+    {
+        try
+        {
+            string? root = Path.GetPathRoot(directoryPath);
+            if (string.IsNullOrEmpty(root) || root.StartsWith(@"\\", StringComparison.Ordinal))
+            {
+                return null;
+            }
+            return new DriveInfo(root).AvailableFreeSpace;
+        }
+        catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
     }
 }
 
