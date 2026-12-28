@@ -91,6 +91,45 @@ internal static class AceProperties
     private const int ReadOnlyAttr = 513; // adPropRequired | adPropRead as captured
     private const int ReadWriteAttr = 1537;
 
+    /// <summary>
+    /// CalcDb proprietary Large-File Mode ADO/OLE DB property name (<c>VT_BOOL</c>, lookup-by-name-only so
+    /// <c>Connection.Properties.Count</c> stays strictly ACE-exact at 31 closed / 101 open; A-04 §§3.1, 6.6, <c>T-LARGE-15</c>, <c>N8</c>).
+    /// </summary>
+    internal const string CalcDbLargeFileModeName = "CalcDb:Large File Mode";
+
+    /// <summary>Short connection-string alias for Large-File Mode (<c>;CalcDbLargeFile=1|0</c>; A-04 §3.1, §6.6).</summary>
+    internal const string CalcDbLargeFileTokenName = "CalcDbLargeFile";
+
+    public static bool IsCalcDbLargeFileKey(string key) =>
+        string.Equals(key, CalcDbLargeFileModeName, StringComparison.OrdinalIgnoreCase)
+        || string.Equals(key, CalcDbLargeFileTokenName, StringComparison.OrdinalIgnoreCase);
+
+    public static bool TryParseCalcDbLargeFileValue(string value, out bool enabled)
+    {
+        string trimmed = value.Trim();
+        if (string.Equals(trimmed, "1", StringComparison.Ordinal)
+            || string.Equals(trimmed, "true", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "-1", StringComparison.Ordinal))
+        {
+            enabled = true;
+            return true;
+        }
+        if (string.Equals(trimmed, "0", StringComparison.Ordinal)
+            || string.Equals(trimmed, "false", StringComparison.OrdinalIgnoreCase))
+        {
+            enabled = false;
+            return true;
+        }
+        enabled = false;
+        return false;
+    }
+
+    public static PropertySlot CreateClosedCalcDbLargeFileSlot() =>
+        new(new PropertyDescriptor(CalcDbLargeFileModeName, 11, ReadWriteAttr), OwnedVariant.FromBoolean(false), PropertySlotKind.ClosedInit);
+
+    public static PropertySlot CreateOpenCalcDbLargeFileSlot(bool isLargeMode) =>
+        new(new PropertyDescriptor(CalcDbLargeFileModeName, 11, ReadOnlyAttr), OwnedVariant.FromBoolean(isLargeMode), PropertySlotKind.OpenReadOnly);
+
     private static readonly (string Name, int Type, int Attributes, Func<OwnedVariant> Value)[] InitInventory =
     [
         ("Cache Authentication", 11, ReadOnlyAttr, () => OwnedVariant.FromBoolean(true)),
@@ -820,7 +859,10 @@ internal sealed class PropertiesObject : AdoObject
     private PropertySlot[] _slots;
     private PropertyObject?[] _wrappers;
     private string[] _names;
+    private PropertySlot[] _namedOnlySlots;
+    private PropertyObject?[] _namedOnlyWrappers;
     private Func<PropertySlot[]>? _pendingFactory;
+    private Func<PropertySlot[]>? _pendingNamedOnlyFactory;
     private string? _pendingRefusal;
     private bool _invalid;
 
@@ -831,11 +873,14 @@ internal sealed class PropertiesObject : AdoObject
         PropertiesMode mode = PropertiesMode.Connection,
         bool allowStringMiss = false,
         bool restrictInventoryToNamedLookup = false,
-        bool useAdoxDecl = false) : base(useAdoxDecl ? AdoxDecl : Decl, useAdoxDecl ? AdoxVtable : Vtable, "ADODB.Properties")
+        bool useAdoxDecl = false,
+        PropertySlot[]? initialNamedOnlySlots = null) : base(useAdoxDecl ? AdoxDecl : Decl, useAdoxDecl ? AdoxVtable : Vtable, "ADODB.Properties")
     {
         _slots = initialSlots;
         _wrappers = new PropertyObject?[initialSlots.Length];
         _names = [.. initialSlots.Select(s => s.Descriptor.Name)];
+        _namedOnlySlots = initialNamedOnlySlots ?? [];
+        _namedOnlyWrappers = new PropertyObject?[_namedOnlySlots.Length];
         _onLookupMiss = onLookupMiss;
         _onReadOnlyPropertyPut = onReadOnlyPropertyPut;
         _mode = mode;
@@ -854,10 +899,11 @@ internal sealed class PropertiesObject : AdoObject
     /// wrappers until the collection itself is next touched (r-oledb-odbc/prop-jet-options j9/j10;
     /// r-fix-wire-ado/ado-open-provider-property-ace-first).
     /// </summary>
-    public void MarkStale(Func<PropertySlot[]> nextSlots, bool restrictInventoryToNamedLookup = false)
+    public void MarkStale(Func<PropertySlot[]> nextSlots, bool restrictInventoryToNamedLookup = false, Func<PropertySlot[]>? nextNamedOnlySlots = null)
     {
         _pendingRefusal = null;
         _pendingFactory = nextSlots;
+        _pendingNamedOnlyFactory = nextNamedOnlySlots;
         _pendingRestrictInventoryToNamedLookup = restrictInventoryToNamedLookup;
     }
 
@@ -868,6 +914,7 @@ internal sealed class PropertiesObject : AdoObject
     public void MarkUnrecorded(string reason)
     {
         _pendingFactory = null;
+        _pendingNamedOnlyFactory = null;
         _pendingRefusal = reason;
     }
 
@@ -883,18 +930,43 @@ internal sealed class PropertiesObject : AdoObject
         }
         _invalid = true;
         _pendingFactory = null;
+        _pendingNamedOnlyFactory = null;
         _pendingRefusal = null;
         InvalidateAndReleaseWrappers();
         DisposeSlots();
         _slots = [];
         _wrappers = [];
         _names = [];
+        _namedOnlySlots = [];
+        _namedOnlyWrappers = [];
     }
 
     public IReadOnlyList<PropertySlot> ReadSlotsForOpen()
     {
         EnsureFresh();
         return _slots;
+    }
+
+    /// <summary>
+    /// Read a lookup-by-name-only boolean slot (such as <c>"CalcDb:Large File Mode"</c>) before Open without
+    /// altering enumerated <see cref="ReadSlotsForOpen"/> count (31/101; A-04 §6.6, N8).
+    /// </summary>
+    public unsafe bool TryReadNamedOnlyBoolForOpen(string name, out bool value, out bool modified)
+    {
+        EnsureFresh();
+        for (int i = 0; i < _namedOnlySlots.Length; i++)
+        {
+            if (string.Equals(_namedOnlySlots[i].Descriptor.Name, name, StringComparison.OrdinalIgnoreCase))
+            {
+                OwnedVariant v = _namedOnlySlots[i].Value;
+                value = v.Type == VarType.Bool && (short)v.Pointer->Int64 != 0;
+                modified = _namedOnlySlots[i].Modified;
+                return true;
+            }
+        }
+        value = false;
+        modified = false;
+        return false;
     }
 
     /// <summary>Read an Int32 slot by exact name from an open client Recordset Properties collection (e.g. "Update Criteria", "Update Resync").</summary>
@@ -958,13 +1030,18 @@ internal sealed class PropertiesObject : AdoObject
             return;
         }
         Func<PropertySlot[]> factory = _pendingFactory;
+        Func<PropertySlot[]>? namedOnlyFactory = _pendingNamedOnlyFactory;
         _pendingFactory = null;
+        _pendingNamedOnlyFactory = null;
         PropertySlot[] nextSlots = factory();
+        PropertySlot[] nextNamedOnly = namedOnlyFactory?.Invoke() ?? [];
         InvalidateAndReleaseWrappers();
         DisposeSlots();
         _slots = nextSlots;
         _wrappers = new PropertyObject?[nextSlots.Length];
         _names = [.. nextSlots.Select(s => s.Descriptor.Name)];
+        _namedOnlySlots = nextNamedOnly;
+        _namedOnlyWrappers = new PropertyObject?[nextNamedOnly.Length];
         _restrictInventoryToNamedLookup = _pendingRestrictInventoryToNamedLookup;
     }
 
@@ -1180,6 +1257,16 @@ internal sealed class PropertiesObject : AdoObject
             case AdoLookup.Outcome.Found:
                 return Object(_wrappers[ordinal] ??= WrapSlot(_slots[ordinal]));
             case AdoLookup.Outcome.NotFound:
+                if (_namedOnlySlots.Length > 0 && Args.Text(index) is { } namedKey)
+                {
+                    for (int i = 0; i < _namedOnlySlots.Length; i++)
+                    {
+                        if (string.Equals(_namedOnlySlots[i].Descriptor.Name, namedKey, StringComparison.OrdinalIgnoreCase))
+                        {
+                            return Object(_namedOnlyWrappers[i] ??= WrapSlot(_namedOnlySlots[i]));
+                        }
+                    }
+                }
                 // r-q-cursor-dao/errado-clear-by-operation, r-oledb-odbc/act-provider-identity, prop-jet-options j3:
                 // Properties.Item lookup miss clears Connection.Errors and omits IErrorInfo in both closed and open phases.
                 _onLookupMiss();
@@ -1199,11 +1286,23 @@ internal sealed class PropertiesObject : AdoObject
                 p.Release();
             }
         }
+        foreach (PropertyObject? p in _namedOnlyWrappers)
+        {
+            if (p is not null)
+            {
+                p.Invalidate();
+                p.Release();
+            }
+        }
     }
 
     private void DisposeSlots()
     {
         foreach (PropertySlot slot in _slots)
+        {
+            slot.Dispose();
+        }
+        foreach (PropertySlot slot in _namedOnlySlots)
         {
             slot.Dispose();
         }

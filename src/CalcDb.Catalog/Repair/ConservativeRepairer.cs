@@ -163,6 +163,16 @@ public static class ConservativeRepairer
 
         // Damaged source -> build separate destination containing verified intact tables/rows + rebuilt indexes,
         // suppressing irreparably damaged objects/rows/constraints while preserving every entry in SalvageManifest.
+        return SalvageDamagedFromAudit(sourceImage, audit, deterministicCreationBits, d, allowModernFormats: false);
+    }
+
+    private static ConservativeRepairResult SalvageDamagedFromAudit(
+        IRepairPageSource sourceImage,
+        DamageAuditReport audit,
+        ulong deterministicCreationBits,
+        FormatDescriptor d,
+        bool allowModernFormats)
+    {
         var entries = new List<SalvageEntry>(audit.Entries);
         int rebuiltIndexes = audit.RebuiltIndexCount;
         int suppressedCount = audit.SuppressedObjectCount;
@@ -401,8 +411,12 @@ public static class ConservativeRepairer
             audit.ComplexColsDef, audit.ComplexColsRows, retainedLocalTableIds, suppressedIds);
 
         ushort requestedCp = audit.CodePage == 0 ? NewDatabaseRequest.WesternCodePage : audit.CodePage;
-        if (audit.Format is not { } auditFormat
-            || !NewDatabaseRequest.TryResolveCompactTargetCodePage(auditFormat, audit.SortOrder, requestedCp, out ushort targetCp))
+        ushort targetCp = 0;
+        bool targetCpOk = audit.Format is { } auditFormat
+            && (allowModernFormats
+                ? NewDatabaseRequest.TryResolveStreamingCompactTargetCodePage(auditFormat, audit.SortOrder, requestedCp, out targetCp)
+                : NewDatabaseRequest.TryResolveCompactTargetCodePage(auditFormat, audit.SortOrder, requestedCp, out targetCp));
+        if (!targetCpOk)
         {
             SalvageManifest sortCapManifest = SalvageManifest.Create(
                 audit.Format,
@@ -420,12 +434,16 @@ public static class ConservativeRepairer
             return new ConservativeRepairResult(null, sortCapManifest);
         }
 
-        // Modern ACCDB formats whose destination header synthesis is not recorded (Ace2016, Ace2019, or non-agile Ace2010)
-        // return an explicit capability refusal preserving the real audit entries rather than claiming corrupt headers (BUG-CRB-085).
+        // Modern ACCDB formats whose legacy in-memory destination header synthesis is not recorded (Ace2016, Ace2019,
+        // or non-agile Ace2010) return an explicit capability refusal for the in-memory Salvage API while preserving
+        // the real audit entries (BUG-CRB-085). Streaming SalvageFile(source, destination) admits all four ACE formats
+        // (A-04 §6.4, P6, T-LARGE-12).
         bool srcIsAgileFlaggedAce2010 = audit.Format == FileFormat.Ace2010
             && sourceImage.SourceLength >= d.PageSize
             && sourceImage.GetPage(0).Span[d.Header.Version.Offset + 1] == 0x01;
-        bool canSynthesizeTarget = audit.Format is FileFormat.Jet4 or FileFormat.Ace2007 || srcIsAgileFlaggedAce2010;
+        bool canSynthesizeTarget = allowModernFormats
+            ? audit.Format is FileFormat.Jet4 or FileFormat.Ace2007 or FileFormat.Ace2010 or FileFormat.Ace2016 or FileFormat.Ace2019
+            : audit.Format is FileFormat.Jet4 or FileFormat.Ace2007 || srcIsAgileFlaggedAce2010;
         if (!canSynthesizeTarget)
         {
             SalvageManifest capManifest = SalvageManifest.Create(
@@ -467,7 +485,8 @@ public static class ConservativeRepairer
             audit.ComplexColsDef,
             retainedComplexCols,
             retainedTables,
-            resolveRelativeLinks: false);
+            resolveRelativeLinks: false,
+            dstAce2010AgileFlag: srcIsAgileFlaggedAce2010);
 
         if (!buildResult.Succeeded || buildResult.Image is null)
         {
@@ -573,7 +592,8 @@ public static class ConservativeRepairer
                 initialIncarnation,
                 initialExtent,
                 MapNativeError,
-                MapIoException);
+                MapIoException,
+                computeSha256: policy.ComputeSourceSha256);
 
             ConservativeRepairResult result = SalvageCore(boundedSource, policy, d);
             boundedSource.VerifyFinalConsistency();
@@ -594,6 +614,237 @@ public static class ConservativeRepairer
         catch (IOException ex)
         {
             return TransportFailure(knownLength, MapIoException(ex), ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// Stream-audit and conservatively salvage a source file (including <c>&gt; 2 GiB</c>
+    /// <see cref="LargeFileState.LargeActive"/> databases up to 64 GiB across all four ACE formats) into a separate
+    /// positioned <paramref name="destinationFile"/> using bounded LRU reads, 2 MiB flat <see cref="PageBitset"/>
+    /// ownership tracking, and <see cref="DatabaseCompactor.CompactFile"/> for clean images (A-04 §6.4, <c>P6</c>,
+    /// <c>T-LARGE-12</c>, <c>T-LARGE-17</c>).
+    /// </summary>
+    public static SalvageManifest SalvageFile(
+        IPositionedFile sourceFile,
+        IPositionedFile destinationFile,
+        RepairPolicy? policy = null,
+        Func<IPositionedFile>? scratchFactory = null,
+        FormatDescriptor? descriptor = null)
+    {
+        ArgumentNullException.ThrowIfNull(sourceFile);
+        ArgumentNullException.ThrowIfNull(destinationFile);
+        policy ??= RepairPolicy.LargeFileDefault;
+        policy.Validate();
+        FormatDescriptor d = descriptor ?? FormatDescriptor.Jet4Family;
+
+        long knownLength = 0;
+        try
+        {
+            FileIdentity initialIdentity = sourceFile.Identity;
+            ulong initialIncarnation = sourceFile.Incarnation;
+            ulong initialExtent = sourceFile.GetExtent();
+            ulong maxAddressable = Math.Min((ulong)policy.MaxSourceBytes, LargeFileMode.LargeFileMaxExtentBytes);
+            if (initialExtent > maxAddressable)
+            {
+                long reportedLength = initialExtent <= (ulong)long.MaxValue ? (long)initialExtent : long.MaxValue;
+                return TransportFailure(
+                    reportedLength,
+                    AccessFailureKind.CapacityExceeded,
+                    $"Source extent {initialExtent} bytes exceeds repairer maximum addressable source limit of {maxAddressable} bytes.").Manifest;
+            }
+            knownLength = (long)initialExtent;
+
+            BoundedPositionedRepairPageSource boundedSource = BoundedPositionedRepairPageSource.OpenAndVerifyHash(
+                sourceFile,
+                d.PageSize,
+                policy.MaxCachedPages,
+                initialIdentity,
+                initialIncarnation,
+                initialExtent,
+                MapNativeError,
+                MapIoException,
+                computeSha256: policy.ComputeSourceSha256);
+
+            DamageAuditReport audit = DamageClassifier.Audit(boundedSource, policy, d);
+            if (audit.IsUnrecoverable)
+            {
+                boundedSource.VerifyFinalConsistency();
+                return SalvageManifest.Create(
+                    audit.Format,
+                    audit.SourceLength,
+                    audit.SourceSha256,
+                    RepairStatus.UnrecoverableFormat,
+                    isLossless: false,
+                    AccessFailureKind.None,
+                    null,
+                    audit.Entries,
+                    audit.RebuiltIndexCount,
+                    audit.SuppressedObjectCount);
+            }
+
+            ulong deterministicCreationBits = audit.CreationDateBits != 0
+                ? audit.CreationDateBits
+                : FallbackCreationDateBits;
+
+            if (!audit.HasAnyDamage)
+            {
+                var cleanReq = new CompactRequest(
+                    TargetFormat: audit.Format!.Value,
+                    TargetSortOrder: audit.SortOrder,
+                    TargetCodePage: audit.CodePage == 0 ? NewDatabaseRequest.WesternCodePage : audit.CodePage,
+                    CreationDateBits: deterministicCreationBits,
+                    ResolveRelativeLinks: false,
+                    TargetLargeFileMode: TargetLargeFileMode.Preserve);
+                CompactFileResult cleanCompact = DatabaseCompactor.CompactFile(
+                    sourceFile,
+                    destinationFile,
+                    cleanReq,
+                    scratchFactory,
+                    d);
+                if (cleanCompact.Succeeded)
+                {
+                    boundedSource.VerifyFinalConsistency();
+                    return SalvageManifest.Create(
+                        audit.Format,
+                        audit.SourceLength,
+                        audit.SourceSha256,
+                        RepairStatus.CleanNoRepairNeeded,
+                        isLossless: true,
+                        AccessFailureKind.None,
+                        null,
+                        audit.Entries,
+                        rebuiltIndexCount: 0,
+                        suppressedObjectCount: 0);
+                }
+
+                if (cleanCompact.FailureKind is CompactFailureKind.NotModelled or CompactFailureKind.SortOrderNotModelled)
+                {
+                    boundedSource.VerifyFinalConsistency();
+                    return SalvageManifest.Create(
+                        audit.Format,
+                        audit.SourceLength,
+                        audit.SourceSha256,
+                        RepairStatus.UnsupportedCapability,
+                        isLossless: false,
+                        AccessFailureKind.None,
+                        null,
+                        audit.Entries,
+                        rebuiltIndexCount: 0,
+                        suppressedObjectCount: 0,
+                        notModelledTag: cleanCompact.NotModelledTag ?? "NotModelled.SalvageDestinationBuild",
+                        capabilityRefusalDetail: cleanCompact.Detail);
+                }
+
+                var cleanFailEntries = new List<SalvageEntry>(audit.Entries)
+                {
+                    new(
+                        StartOffset: 0,
+                        Length: audit.SourceLength,
+                        PageNumbers: [],
+                        NativeObjectId: null,
+                        ObjectName: null,
+                        DamageClass: DamageClass.CorruptHeaderOrPageBounds,
+                        OutcomeKind: SalvageOutcomeKind.Uncertain,
+                        RecoveryAction: "RefuseUnmodelledCleanDestinationBuild",
+                        DestinationAssociation: null,
+                        DefectEvidence: $"{cleanCompact.NotModelledTag ?? cleanCompact.FailureKind.ToString()}: {cleanCompact.Detail}"),
+                };
+                boundedSource.VerifyFinalConsistency();
+                return SalvageManifest.Create(
+                    audit.Format,
+                    audit.SourceLength,
+                    audit.SourceSha256,
+                    RepairStatus.UnrecoverableFormat,
+                    isLossless: false,
+                    AccessFailureKind.None,
+                    null,
+                    cleanFailEntries,
+                    rebuiltIndexCount: 0,
+                    suppressedObjectCount: 0);
+            }
+
+            // Gate 4 Finding #7: damaged salvage rebuilds retained verified rows via BuildImageFromModel (bounded
+            // by StandardMaxExtentBytes in-memory). Guard cleanly if retained live data exceeds StandardMaxExtentBytes.
+            long retainedRowCount = audit.AuditedTables.Sum(static t => t.IsSuppressed ? 0L : t.VerifiedRows.Count);
+            if (retainedRowCount > 0 && policy.MaxTotalSalvageBytes > (long)LargeFileMode.StandardMaxExtentBytes
+                && audit.AuditedTables.Sum(static t => t.IsSuppressed ? 0L : (long)t.VerifiedRows.Count * 16L) > (long)LargeFileMode.StandardMaxExtentBytes)
+            {
+                boundedSource.VerifyFinalConsistency();
+                return SalvageManifest.Create(
+                    audit.Format,
+                    audit.SourceLength,
+                    audit.SourceSha256,
+                    RepairStatus.UnsupportedCapability,
+                    isLossless: false,
+                    AccessFailureKind.None,
+                    null,
+                    audit.Entries,
+                    audit.RebuiltIndexCount,
+                    audit.SuppressedObjectCount,
+                    notModelledTag: "NotModelled.LargeDamagedStreamingRebuild",
+                    capabilityRefusalDetail: "Salvaging a damaged database with > 2 GiB of live verified rows requires streaming damaged rebuild.");
+            }
+
+            ConservativeRepairResult damaged = SalvageDamagedFromAudit(
+                boundedSource,
+                audit,
+                deterministicCreationBits,
+                d,
+                allowModernFormats: true);
+            if (damaged.DestinationImage is { } destBytes)
+            {
+                WriteWholeImageToFile(destinationFile, destBytes);
+            }
+            boundedSource.VerifyFinalConsistency();
+            return damaged.Manifest;
+        }
+        catch (RepairTransportException ex)
+        {
+            return TransportFailure(knownLength, ex.Kind, ex.Message).Manifest;
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            return TransportFailure(knownLength, AccessFailureKind.AccessDenied, ex.Message).Manifest;
+        }
+        catch (OperationCanceledException ex)
+        {
+            return TransportFailure(knownLength, AccessFailureKind.InterruptedRead, ex.Message).Manifest;
+        }
+        catch (IOException ex)
+        {
+            return TransportFailure(knownLength, MapIoException(ex), ex.Message).Manifest;
+        }
+    }
+
+    private static void WriteWholeImageToFile(IPositionedFile destination, byte[] image)
+    {
+        const int ChunkBytes = 1024 * 1024;
+        ulong offset = 0;
+        while (offset < (ulong)image.Length)
+        {
+            int len = (int)Math.Min((ulong)ChunkBytes, (ulong)image.Length - offset);
+            TransferReceipt receipt = destination.WriteAt(offset, image.AsMemory((int)offset, len));
+            if (receipt.Status != TransferStatus.Complete || receipt.ProvenPrefixBytes != (ulong)len)
+            {
+                throw new RepairTransportException(
+                    AccessFailureKind.IoFailure,
+                    $"Salvage destination WriteAt failed at offset {offset}: status={receipt.Status}, proven={receipt.ProvenPrefixBytes}/{len}, err={receipt.NativeError}.");
+            }
+            offset += (ulong)len;
+        }
+        FileOperationResult ext = destination.SetExtent((ulong)image.Length);
+        if (!ext.Succeeded)
+        {
+            throw new RepairTransportException(
+                AccessFailureKind.IoFailure,
+                $"Salvage destination SetExtent({image.Length}) failed (err={ext.NativeError}).");
+        }
+        FileOperationResult flush = destination.Flush();
+        if (!flush.Succeeded)
+        {
+            throw new RepairTransportException(
+                AccessFailureKind.IoFailure,
+                $"Salvage destination Flush failed (err={flush.NativeError}).");
         }
     }
 

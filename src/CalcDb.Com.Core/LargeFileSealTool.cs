@@ -8,10 +8,17 @@ using CalcDb.Storage.Windows;
 
 namespace CalcDb.Com;
 
+/// <summary>Result of <see cref="LargeFileSealTool.Enable"/> or <see cref="LargeFileSealTool.Disable"/>.</summary>
+public sealed record LargeFileModeToggleOutcome(
+    bool Succeeded,
+    LargeFileState ResultingState,
+    int? ErrorNumber,
+    string? Detail);
+
 /// <summary>
-/// Standalone engine entry point for explicit exclusive Large-File Mode sealing and status inspection
-/// (engine backend for <c>calcdb-tool large-mode seal</c> and <c>calcdb-tool large-mode status</c>;
-/// Book v1.2 Extension Addendum A-04 §§3.1, 4.3, <c>D-LARGE-3</c>, <c>RQ-LARGE-03</c>, <c>Astra C1</c>, <c>Astra C2</c>).
+/// Standalone engine entry point for explicit exclusive Large-File Mode sealing, enabling, disabling, and status inspection
+/// (engine backend for <c>calcdb-tool large-mode enable|disable|seal|status</c>;
+/// Book v1.2 Extension Addendum A-04 §§3.1, 4.3, <c>D-LARGE-2</c>, <c>D-LARGE-3</c>, <c>RQ-LARGE-03</c>, <c>Astra C1</c>, <c>Astra C2</c>).
 /// <para>
 /// Supports explicit exclusive sealing (<c>FILE_SHARE_NONE</c> -> verify identity -> flush Page 0 bit <c>0x80</c>
 /// alone) of BOTH <see cref="LargeFileState.LargeCapable"/> AND <see cref="LargeFileState.UnsealedOversizedRecovery"/>
@@ -21,6 +28,133 @@ namespace CalcDb.Com;
 /// </summary>
 public static class LargeFileSealTool
 {
+    /// <summary>
+    /// Opt <paramref name="path"/> into Large-File Mode (<c>MSysDb.LvProp("CalcDbLargeMode") = True</c>) under
+    /// exclusive OS file admission (<see cref="Admission.Exclusive"/> / <c>FILE_SHARE_NONE</c>).
+    /// </summary>
+    public static LargeFileModeToggleOutcome Enable(string path, string? password = null) =>
+        SetLargeModeProperty(path, password, enabled: true);
+
+    /// <summary>
+    /// Opt <paramref name="path"/> out of Large-File Mode (removing <c>MSysDb.LvProp("CalcDbLargeMode")</c>) under
+    /// exclusive OS file admission. Refuses <see cref="LargeFileState.LargeActive"/> and
+    /// <see cref="LargeFileState.UnsealedOversizedRecovery"/> with <c>DAO 3219</c> until compacted &lt;= 524,287 pages.
+    /// </summary>
+    public static LargeFileModeToggleOutcome Disable(string path, string? password = null) =>
+        SetLargeModeProperty(path, password, enabled: null);
+
+    private static LargeFileModeToggleOutcome SetLargeModeProperty(string path, string? password, bool? enabled)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+        string fullPath = Path.GetFullPath(path);
+
+        if (FileSessionPool.FindCoordinator(fullPath) is { IsEmpty: false })
+        {
+            return new LargeFileModeToggleOutcome(
+                false,
+                LargeFileState.Standard,
+                MutationError.ExclusiveAccessRequired,
+                $"Another in-process session holds '{fullPath}' open (DAO 3704).");
+        }
+
+        OpenResult opened = WindowsFile.Open(fullPath, Admission.Exclusive);
+        if (opened.File is not { } file)
+        {
+            return new LargeFileModeToggleOutcome(
+                false,
+                LargeFileState.Standard,
+                opened.SharingViolation ? MutationError.ExclusiveAccessRequired : 3044,
+                opened.SharingViolation
+                    ? $"Another process holds '{fullPath}' open (FILE_SHARE_NONE denied; DAO 3704)."
+                    : $"Could not open '{fullPath}' exclusively (Win32 {opened.NativeError}).");
+        }
+
+        using (file)
+        {
+            FormatDescriptor format = FormatDescriptor.Jet4Family;
+            ulong extentBytes = file.GetExtent();
+            if (extentBytes < (ulong)format.PageSize)
+            {
+                return new LargeFileModeToggleOutcome(false, LargeFileState.Standard, 3343, $"Database file '{fullPath}' is shorter than one page.");
+            }
+            byte[] page0 = new byte[format.PageSize];
+            TransferReceipt read0 = file.ReadAt(0, page0);
+            if (read0.Status != TransferStatus.Complete || read0.ProvenPrefixBytes < (ulong)page0.Length)
+            {
+                return new LargeFileModeToggleOutcome(false, LargeFileState.Standard, 3043, $"Failed to read Page 0 from '{fullPath}' (status={read0.Status}).");
+            }
+            if (ProfileSelector.Select(page0, out FileProfile? profile, format) != ProfileRefusal.None || profile is null)
+            {
+                return new LargeFileModeToggleOutcome(false, LargeFileState.Standard, 3343, "Unrecognized database format.");
+            }
+            if (!profile.IsAce)
+            {
+                return new LargeFileModeToggleOutcome(false, LargeFileState.Standard, 3001, "Large-File Mode is supported only on ACE ACCDB databases, not Jet 4 MDB (A-04 D-LARGE-1).");
+            }
+            if (!DatabaseProtection.TryAuthenticate(page0, password ?? string.Empty, out _, out IFormatPageCipher cipher, out string? authFailure, format))
+            {
+                return new LargeFileModeToggleOutcome(
+                    false,
+                    profile.IsLargeFileSealed ? LargeFileState.LargeActive : LargeFileState.Standard,
+                    3031,
+                    authFailure ?? "Not a valid password.");
+            }
+
+            ulong extentPages = extentBytes / (ulong)format.PageSize;
+            // Gate 4 Finding #5: allow reading catalogs on UnsealedOversizedRecovery (> 524,287 pages, unsealed)
+            // so LargeFileProperty.TrySet returns explicit DAO 3219 instead of a premature 3343 extent refusal.
+            var extentPolicy = new FileExtentPolicy(
+                profile.IsLargeFileSealed || extentPages > LargeFileMode.StandardMaxPages
+                    ? LargeFileMode.LargeFileMaxExtentBytes
+                    : LargeFileMode.StandardMaxExtentBytes);
+            var baseSource = new FilePageSource(file, (uint)format.PageSize, LargeFileMode.LargeFileMaxPageNumber, extentPolicy);
+            EncryptedDatabaseFile? encrypted = cipher.Transforms(1)
+                ? new EncryptedDatabaseFile(file, baseSource, format.PageSize, cipher)
+                : null;
+            IPageSource source = encrypted is not null ? encrypted : baseSource;
+            IPositionedFile writeTarget = encrypted is not null ? encrypted : file;
+            var cache = new PageCache(source, file.Incarnation, format.PageSize, 256);
+            cache.NoteExtent(extentPages);
+
+            CatalogSnapshot? catalog = CatalogBootstrap.Open(cache, format, extentPages, out CatalogFailure? catFail, readProperties: true);
+            if (catalog is null)
+            {
+                return new LargeFileModeToggleOutcome(false, LargeFileState.Standard, 3343, $"Catalog could not be opened: {catFail}");
+            }
+
+            DatabaseHeader header = DatabaseHeader.Decode(page0, format);
+            using var workspace = new TransactionCoordinator(new LockerId(1))
+            {
+                Publisher = new DirectExclusivePublisher(writeTarget),
+                Clock = static () => TimeSpan.Zero,
+            };
+            var writer = new SchemaWriter(cache, format, catalog, extentPages, header.SortOrder);
+            SchemaOutcome outcome = LargeFileProperty.TrySet(writer, workspace, cache, format, extentPages, enabled);
+            if (!outcome.Succeeded)
+            {
+                int err = outcome.Refused?.Error ?? outcome.Accepted.Error?.Number ?? 3219;
+                string detail = outcome.Refused?.Message ?? outcome.Refused?.NotWritten ?? outcome.Accepted.Detail ?? "Failed to update CalcDbLargeMode property.";
+                LargeFileAdmissionDecision curDecision = LargeFileProperty.EvaluateAdmission(cache, format, extentPages, out _);
+                return new LargeFileModeToggleOutcome(false, curDecision.State, err, detail);
+            }
+
+            file.Flush();
+            ulong finalPages = file.GetExtent() / (ulong)format.PageSize;
+            LargeFileAdmissionDecision after = LargeFileProperty.EvaluateAdmission(cache, format, finalPages, out _);
+            return new LargeFileModeToggleOutcome(true, after.State, null, null);
+        }
+    }
+
+    private sealed class DirectExclusivePublisher(IPositionedFile target) : IPublicationTarget
+    {
+        public bool IsExclusiveSession(PageCache cache) => true;
+
+        public IPositionedFile? Writable(PageCache cache, IReadOnlyCollection<ulong> pages, out string? failure)
+        {
+            failure = null;
+            return target;
+        }
+    }
     /// <summary>
     /// Explicitly seal <paramref name="path"/> to <see cref="LargeFileState.LargeActive"/> (Page 0 offset 20 bit
     /// <c>0x80</c>) under one-time exclusive OS file admission (<see cref="Admission.Exclusive"/> /
