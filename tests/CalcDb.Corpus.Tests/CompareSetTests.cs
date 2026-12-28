@@ -360,6 +360,7 @@ public sealed class CompareSetTests
         Assert.Contains("r-q24-bookmarks", folderSet);
         Assert.Contains("r-q25-nz-3141", folderSet);
         Assert.Contains("r-q26-column-order", folderSet);
+        Assert.Contains("r-ado-1b-keep", folderSet);
         Assert.Contains("r-ado-stream-record-adox", folderSet);
 
         // Owned Access front-end host, UDF/reopen suites, modal UI dialogs, and all-killParticipant folders stay out by construction.
@@ -376,7 +377,7 @@ public sealed class CompareSetTests
         Assert.DoesNotContain("r-crash-order-payload", folderSet);
         Assert.DoesNotContain("r-oleaut-locale-corpus", folderSet);
 
-        Assert.Equal(39, def.NotComparable.Count);
+        Assert.Equal(43, def.NotComparable.Count);
         var ncIds = new HashSet<string>(StringComparer.Ordinal);
         Assert.All(def.NotComparable, nc =>
         {

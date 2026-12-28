@@ -88,6 +88,11 @@ public sealed class Wave113ProbesCompareHygieneTests
             Assert.Equal(expectedCount, probeCount);
             Assert.Equal(expectedCount, evidenceCount);
         }
+
+        // Phase B Batch 5A keep-pages recapture folder for mutating r-ado-1b probes.
+        Assert.Contains("r-ado-1b-keep", wideSet);
+        Assert.Equal(22, Directory.EnumerateFiles(Path.Combine(probesRoot, "r-ado-1b-keep"), "*.question.json", SearchOption.TopDirectoryOnly).Count());
+        Assert.Equal(22, Directory.EnumerateFiles(Path.Combine(evidenceRoot, "r-ado-1b-keep"), "*.json", SearchOption.AllDirectories).Count());
     }
 
     [Theory]
