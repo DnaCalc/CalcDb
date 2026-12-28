@@ -32,6 +32,13 @@ public interface IPageDelta
     /// </summary>
     bool PreservesTableDefMapLocators => false;
 
+    /// <summary>
+    /// Whether this delta has an immutable payload, stable <see cref="ReplacesPage"/> and <see cref="Footprint"/>
+    /// metadata, and purely deterministic <see cref="Apply"/> behavior, allowing <see cref="PrivateOverlay"/> to
+    /// derive consecutive <see cref="DeltaFootprint.WholePage"/> footprints from one page-scope anchor.
+    /// </summary>
+    bool IsDeterministicWholePageCompactable => false;
+
     void Apply(Span<byte> decodedPage);
 }
 
@@ -93,6 +100,8 @@ public sealed record BitDelta(int Offset, byte Set, byte Clear) : IPageDelta
 {
     /// <summary>Only its own bits: a sibling that changed the same bits allocated or freed the same page (II-09 §23).</summary>
     public DeltaFootprint Footprint => new(Offset, 1, (byte)(Set | Clear));
+
+    public bool IsDeterministicWholePageCompactable => true;
 
     public void Apply(Span<byte> decodedPage) => decodedPage[Offset] = (byte)((decodedPage[Offset] & ~Clear) | Set);
 }
@@ -324,11 +333,19 @@ public sealed class PrivateOverlay : IDisposable
 /// <see cref="Scope"/> and rolling back <see cref="Scope"/> truncates <see cref="OverlayPage.Deltas"/> to
 /// <see cref="DeltaStart"/>.
 /// </summary>
-internal readonly record struct ScopeBefore(int Scope, ImageId? Before, int DeltaStart, int StructuralDeltaStart);
+internal readonly record struct ScopeBefore(int Scope, ImageId? Before, int DeltaStart, int StructuralDeltaStart, int WholePageAnchorStart);
 
 /// <summary>One page of an overlay.</summary>
 internal sealed class OverlayPage(ImageId baseImage, ImageId current)
 {
+    /// <summary>
+    /// Sentinel stored in <see cref="Deltas"/> when a <see cref="DeltaFootprint.WholePage"/> delta follows an
+    /// existing concrete full-page anchor after the last <see cref="IPageDelta.ReplacesPage"/> delta on this page
+    /// (W-01/perf Wave 14). Rebase revalidation verifies the concrete anchor and deterministic replay guarantees exact
+    /// equality for subsequent derived deltas without copying 4 KiB per row.
+    /// </summary>
+    internal static readonly byte[] DerivedWholePageSeen = [];
+
     /// <summary>The committed image the first revision was built from (rebase does not depend on it, II-09 §23).</summary>
     public ImageId Base { get; } = baseImage;
 
@@ -336,7 +353,8 @@ internal sealed class OverlayPage(ImageId baseImage, ImageId current)
 
     /// <summary>
     /// Accepted deltas in acceptance order, each with the bytes of its footprint as it saw them when accepted (null for
-    /// an empty footprint): the publication's revalidation compares them with the rebuilt page at that delta (II-09 §23).
+    /// an empty footprint, or <see cref="DerivedWholePageSeen"/> when derived from an earlier concrete whole-page
+    /// anchor): the publication's revalidation compares them with the rebuilt page at that delta (II-09 §23).
     /// </summary>
     public List<(IPageDelta Delta, byte[]? Seen)> Deltas { get; } = [];
 
@@ -345,6 +363,12 @@ internal sealed class OverlayPage(ImageId baseImage, ImageId current)
     /// <see langword="false"/>. Maintained in O(1) on append and scope rollback.
     /// </summary>
     public int StructuralDeltaCount { get; set; }
+
+    /// <summary>
+    /// Index in <see cref="Deltas"/> of the concrete full-page <see cref="DeltaFootprint.WholePage"/> anchor after
+    /// the last <see cref="IPageDelta.ReplacesPage"/> delta, or <c>-1</c> when none exists yet.
+    /// </summary>
+    public int WholePageAnchorIndex { get; set; } = -1;
 
     /// <summary>
     /// For each nested scope that touched the page after the transaction scope, in strictly ascending scope order: the
@@ -467,6 +491,11 @@ public sealed partial class PageCache
     {
         ArgumentOutOfRangeException.ThrowIfEqual(pageNumber, ulong.MaxValue);
         bool preservesMapLocators = delta.PreservesTableDefMapLocators;
+        bool replacesPage = delta.ReplacesPage;
+        DeltaFootprint footprint = delta.Footprint;
+        bool isCompactable = delta.IsDeterministicWholePageCompactable;
+        bool isWholePageFootprint = isCompactable && !replacesPage && footprint == DeltaFootprint.WholePage;
+        bool omitWholePageSeen = false;
         ImageId? copyFrom;
         ImageId baseImage;
         ImageId leasedImage = default;
@@ -491,12 +520,13 @@ public sealed partial class PageCache
                     return new EditResult(null, PinFailureKind.NoSource, $"Page {pageNumber} has no image in the locker's view.");
                 }
                 baseImage = selected.Value;
-                copyFrom = delta.ReplacesPage ? null : baseImage;
+                copyFrom = replacesPage ? null : baseImage;
             }
             else
             {
                 create = false;
                 baseImage = page.Base;
+                omitWholePageSeen = isWholePageFootprint && page.WholePageAnchorIndex >= 0;
                 pushScopeBefore = overlay.Depth > 0 && (page.Befores.Count == 0 || page.Befores[^1].Scope != overlay.Depth);
                 if (pushScopeBefore)
                 {
@@ -539,7 +569,7 @@ public sealed partial class PageCache
                 scratch = ArrayPool<byte>.Shared.Rent(length);
                 Span<byte> scratchSpan = scratch.AsSpan(0, length);
                 inPlace.Span.CopyTo(scratchSpan);
-                seenInPlace = AcceptDelta(pageNumber, scratchSpan, delta);
+                seenInPlace = AcceptDelta(pageNumber, scratchSpan, delta, footprint, omitWholePageSeen);
                 lock (_latch)
                 {
                     ReturnLease(leasedImage);
@@ -560,11 +590,7 @@ public sealed partial class PageCache
                     // under _latch so a rejected concurrent edit never mutates the frame without updating Deltas.
                     scratchSpan.CopyTo(inPlace.Span);
                     OverlayPage page = overlay.Pages[pageNumber];
-                    page.Deltas.Add((delta, seenInPlace));
-                    if (!preservesMapLocators)
-                    {
-                        page.StructuralDeltaCount++;
-                    }
+                    RecordOverlayDelta(page, delta, seenInPlace, preservesMapLocators, replacesPage, isCompactable, isWholePageFootprint);
                     overlay.MutationGenerationValue++;
                     return new EditResult(page.Current, null);
                 }
@@ -641,7 +667,7 @@ public sealed partial class PageCache
         byte[]? seen;
         try
         {
-            seen = AcceptDelta(pageNumber, output, delta);
+            seen = AcceptDelta(pageNumber, output, delta, footprint, omitWholePageSeen);
         }
         catch
         {
@@ -674,14 +700,10 @@ public sealed partial class PageCache
                 var page = new OverlayPage(baseImage, revision);
                 if (overlay.Depth > 0)
                 {
-                    page.Befores.Add(new ScopeBefore(overlay.Depth, null, 0, 0));
+                    page.Befores.Add(new ScopeBefore(overlay.Depth, null, 0, 0, -1));
                     overlay.RecordScopePage(overlay.Depth, pageNumber);
                 }
-                page.Deltas.Add((delta, seen));
-                if (!preservesMapLocators)
-                {
-                    page.StructuralDeltaCount++;
-                }
+                RecordOverlayDelta(page, delta, seen, preservesMapLocators, replacesPage, isCompactable, isWholePageFootprint);
                 overlay.Pages[pageNumber] = page;
                 if (overlay.MaxPagePlusOneValid && pageNumber + 1UL > overlay.MaxPagePlusOneCache)
                 {
@@ -696,7 +718,7 @@ public sealed partial class PageCache
                 {
                     // Commit the scope-before restore point atomically with the new revision (II-03 §5.1):
                     // page.Current transfers its existing owner to ScopeBefore and is sealed only now.
-                    page.Befores.Add(new ScopeBefore(scopeDepth, page.Current, page.Deltas.Count, page.StructuralDeltaCount));
+                    page.Befores.Add(new ScopeBefore(scopeDepth, page.Current, page.Deltas.Count, page.StructuralDeltaCount, page.WholePageAnchorIndex));
                     overlay.RecordScopePage(scopeDepth, pageNumber);
                     Seal(page.Current);
                 }
@@ -705,14 +727,38 @@ public sealed partial class PageCache
                     ReleaseOwner(page.Current);
                 }
                 page.Current = revision;
-                page.Deltas.Add((delta, seen));
-                if (!preservesMapLocators)
-                {
-                    page.StructuralDeltaCount++;
-                }
+                RecordOverlayDelta(page, delta, seen, preservesMapLocators, replacesPage, isCompactable, isWholePageFootprint);
                 overlay.MutationGenerationValue++;
             }
             return new EditResult(revision, null);
+        }
+    }
+
+    private static void RecordOverlayDelta(
+        OverlayPage page,
+        IPageDelta delta,
+        byte[]? seen,
+        bool preservesMapLocators,
+        bool replacesPage,
+        bool isCompactable,
+        bool isWholePageFootprint)
+    {
+        int index = page.Deltas.Count;
+        page.Deltas.Add((delta, seen));
+        if (!preservesMapLocators)
+        {
+            page.StructuralDeltaCount++;
+        }
+        if (replacesPage || !isCompactable)
+        {
+            page.WholePageAnchorIndex = -1;
+        }
+        else if (isWholePageFootprint
+            && page.WholePageAnchorIndex < 0
+            && seen is not null
+            && !ReferenceEquals(seen, OverlayPage.DerivedWholePageSeen))
+        {
+            page.WholePageAnchorIndex = index;
         }
     }
 
@@ -907,6 +953,7 @@ public sealed partial class PageCache
                     page.Deltas.RemoveRange(entry.DeltaStart, added);
                 }
                 page.StructuralDeltaCount = entry.StructuralDeltaStart;
+                page.WholePageAnchorIndex = entry.WholePageAnchorStart;
                 page.Current = restored; // the scope-before owner becomes the current-revision owner
             }
             else
@@ -968,16 +1015,46 @@ public sealed partial class PageCache
         }
     }
 
-    /// <summary>Accept a delta: keep the footprint's bytes as the delta sees them, then apply it (II-09 §23).</summary>
-    private byte[]? AcceptDelta(ulong pageNumber, Span<byte> stored, IPageDelta delta)
+    /// <summary>Accept a delta: keep the footprint's bytes as the delta sees them (or sentinel when derived from a prior whole-page anchor), then apply it (II-09 §23).</summary>
+    private byte[]? AcceptDelta(ulong pageNumber, Span<byte> stored, IPageDelta delta, DeltaFootprint footprint, bool omitWholePageSeen)
     {
-        byte[]? seen = null;
-        ApplyDelta(pageNumber, stored, delta, (decoded, footprint) =>
+        if (omitWholePageSeen)
         {
-            seen = decoded.Slice(footprint.Offset, footprint.LengthIn(decoded.Length)).ToArray();
-            return true;
-        });
+            ApplyDeltaWithFootprint(pageNumber, stored, delta, footprint, captureSeen: false, out _);
+            return OverlayPage.DerivedWholePageSeen;
+        }
+        ApplyDeltaWithFootprint(pageNumber, stored, delta, footprint, captureSeen: !footprint.IsNone, out byte[]? seen);
         return seen;
+    }
+
+    private void ApplyDeltaWithFootprint(ulong pageNumber, Span<byte> stored, IPageDelta delta, DeltaFootprint footprint, bool captureSeen, out byte[]? seen)
+    {
+        seen = null;
+        if (!Codec.Transforms(pageNumber))
+        {
+            if (captureSeen)
+            {
+                seen = stored.Slice(footprint.Offset, footprint.LengthIn(stored.Length)).ToArray();
+            }
+            delta.Apply(stored);
+            return;
+        }
+        byte[] rented = ArrayPool<byte>.Shared.Rent(PageSize);
+        try
+        {
+            Span<byte> decoded = rented.AsSpan(0, PageSize);
+            Codec.Decode(pageNumber, stored, decoded);
+            if (captureSeen)
+            {
+                seen = decoded.Slice(footprint.Offset, footprint.LengthIn(decoded.Length)).ToArray();
+            }
+            delta.Apply(decoded);
+            Codec.Encode(pageNumber, decoded, stored);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(rented);
+        }
     }
 
     /// <summary>

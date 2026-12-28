@@ -159,6 +159,8 @@ public readonly record struct CompiledChange(PhysicalChange? Change, string? Not
 /// </summary>
 public sealed class DataPageAppendDelta(byte[] rowBytes, byte expectedSlot, FormatDescriptor d, bool overflowTarget = false) : IPageDelta
 {
+    public bool IsDeterministicWholePageCompactable => true;
+
     public ReadOnlySpan<byte> RowBytes => rowBytes;
 
     public byte ExpectedSlot => expectedSlot;
@@ -285,6 +287,8 @@ public sealed class DataPageAppendDelta(byte[] rowBytes, byte expectedSlot, Form
 /// <summary>Append one long-value row to an existing LVAL page at <paramref name="expectedSlot"/> (R-FMT-2 LV form selection).</summary>
 public sealed class LvalAppendDelta(byte[] rowBytes, byte expectedSlot, FormatDescriptor d) : IPageDelta
 {
+    public bool IsDeterministicWholePageCompactable => true;
+
     public void Apply(Span<byte> decodedPage)
     {
         if (decodedPage.Length == d.PageSize
@@ -313,6 +317,8 @@ public sealed class LvalAppendDelta(byte[] rowBytes, byte expectedSlot, FormatDe
 /// </summary>
 public sealed class LvalDeleteDelta(byte slot, FormatDescriptor d, bool release = false) : IPageDelta
 {
+    public bool IsDeterministicWholePageCompactable => true;
+
     public byte Slot => slot;
 
     public bool Release => release;
@@ -333,6 +339,8 @@ public sealed class LvalDeleteDelta(byte slot, FormatDescriptor d, bool release 
 /// <summary>Replace one live ordinary slot's body in place, longer or shorter (<see cref="DataPages.TryReplaceRow"/>).</summary>
 public sealed class DataPageReplaceRowDelta(byte slot, byte[] rowBytes, FormatDescriptor d) : IPageDelta
 {
+    public bool IsDeterministicWholePageCompactable => true;
+
     public byte Slot => slot;
 
     public ReadOnlySpan<byte> RowBytes => rowBytes;
@@ -349,6 +357,8 @@ public sealed class DataPageReplaceRowDelta(byte slot, byte[] rowBytes, FormatDe
 /// <summary>Turn one live slot into an overflow root that names <paramref name="target"/> (<see cref="DataPages.TryMakeOverflowRoot"/>).</summary>
 public sealed class OverflowRootDelta(byte slot, RowLocator target, FormatDescriptor d) : IPageDelta
 {
+    public bool IsDeterministicWholePageCompactable => true;
+
     public byte Slot => slot;
 
     public RowLocator Target => target;
@@ -370,6 +380,8 @@ public sealed class OverflowRootDelta(byte slot, RowLocator target, FormatDescri
 /// </summary>
 public sealed class DataPageDeleteDelta(byte slot, FormatDescriptor d, bool release = false) : IPageDelta
 {
+    public bool IsDeterministicWholePageCompactable => true;
+
     public byte Slot => slot;
 
     public bool Release => release;
@@ -395,6 +407,8 @@ public sealed class DataPageDeleteDelta(byte slot, FormatDescriptor d, bool rele
 /// </summary>
 public sealed class IndexEntryReplacement(byte[] oldEntry, byte[] newEntry, FormatDescriptor d) : IPageDelta
 {
+    public bool IsDeterministicWholePageCompactable => true;
+
     public ReadOnlySpan<byte> OldEntry => oldEntry;
 
     public ReadOnlySpan<byte> NewEntry => newEntry;
@@ -448,6 +462,8 @@ public sealed class IndexEntryReplacement(byte[] oldEntry, byte[] newEntry, Form
 /// </summary>
 public sealed class IndexEntryInsert(byte[] newEntry, FormatDescriptor d) : IPageDelta
 {
+    public bool IsDeterministicWholePageCompactable => true;
+
     public ReadOnlySpan<byte> NewEntry => newEntry;
 
     public void Apply(Span<byte> decodedPage)
@@ -1611,6 +1627,8 @@ public sealed class IndexEntryInsert(byte[] newEntry, FormatDescriptor d) : IPag
 /// <summary>One index entry removed from an existing leaf (II-05 §2, W-05/growth-structural-closure).</summary>
 public sealed class IndexEntryDelete(byte[] oldEntry, FormatDescriptor d) : IPageDelta
 {
+    public bool IsDeterministicWholePageCompactable => true;
+
     private const int StackBoundaryEntries = 4096;
 
     internal enum DeleteValidationKind : byte
@@ -1832,6 +1850,8 @@ public sealed class TableDefCountsDelta(int rowCountDelta, uint? autoNumberFloor
 
     /// <summary>In-place TableDef header/AutoNumber/index-entry counters never move UsageMap locators or segment links.</summary>
     public bool PreservesTableDefMapLocators => true;
+
+    public bool IsDeterministicWholePageCompactable => true;
 
     public void Apply(Span<byte> decodedPage)
     {

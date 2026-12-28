@@ -498,4 +498,156 @@ public sealed class PrivateOverlayTests
         Assert.False(o.HasStructuralPageChange(5));
         Conservation.Quiescent(cache);
     }
+
+    private sealed class WholeFootprintWriteDelta(int offset, byte value) : IPageDelta
+    {
+        public bool IsDeterministicWholePageCompactable => true;
+        public void Apply(Span<byte> decodedPage) => decodedPage[offset] = value;
+    }
+
+    private sealed class NoOpCompactableWholeDelta : IPageDelta
+    {
+        public bool IsDeterministicWholePageCompactable => true;
+        public void Apply(Span<byte> decodedPage) { }
+    }
+
+    private sealed class XorCodec(byte key) : IPageCodec
+    {
+        public bool Transforms(ulong pageNumber) => pageNumber != 0;
+        public void Decode(ulong pageNumber, ReadOnlySpan<byte> stored, Span<byte> decoded)
+        {
+            for (int i = 0; i < stored.Length; i++) decoded[i] = (byte)(stored[i] ^ key);
+        }
+        public void Encode(ulong pageNumber, ReadOnlySpan<byte> decoded, Span<byte> stored)
+        {
+            for (int i = 0; i < decoded.Length; i++) stored[i] = (byte)(decoded[i] ^ key);
+        }
+    }
+
+    [Fact]
+    public void Wave14_derived_whole_page_footprints_preserve_rebase_conflicts_skipDeltas_and_scope_rollbacks()
+    {
+        var file = new ControlledFile(PageSize);
+        var cache = new PageCache(file, 1, PageSize, 16);
+
+        // 1. Multiple consecutive WholePage-footprint deltas share one concrete anchor, survive nested WholePage
+        //    replace + scope promotion + RollbackScope, and detect exact RebaseConflict indices on both Prepare and TryRebaseOverlayPageInto.
+        byte[] initialPage9;
+        using (PagePin p9 = cache.Pin(9).Pin!)
+        {
+            initialPage9 = p9.Bytes.ToArray();
+        }
+        using (PrivateOverlay a = cache.CreateOverlay(A))
+        using (PrivateOverlay b = cache.CreateOverlay(B))
+        {
+            var d0 = new BytePatch(10, [0x11]);
+            var d1 = new WholeFootprintWriteDelta(20, 0x22);
+            var dNoop = new NoOpCompactableWholeDelta();
+            var d2 = new WholeFootprintWriteDelta(30, 0x33);
+            var d3 = new WholeFootprintWriteDelta(40, 0x44);
+
+            Assert.True(a.Edit(9, d0).Succeeded);
+            Assert.True(a.Edit(9, d1).Succeeded); // concrete whole-page anchor
+            Assert.True(a.Edit(9, dNoop).Succeeded); // derived whole-page no-op
+            Assert.True(a.Edit(9, d2).Succeeded); // derived whole-page sentinel
+            Assert.True(a.Edit(9, d3).Succeeded); // derived whole-page sentinel
+            Conservation.Conserved(cache);
+
+            // Nested scope 1 -> scope 2 (promoted into scope 1) -> rolled back cleanly.
+            a.BeginScope();
+            byte[] replaced = new byte[PageSize];
+            replaced[0] = 0x99;
+            Assert.True(a.Edit(9, new WholePage(replaced)).Succeeded);
+            Assert.True(a.Edit(9, new WholeFootprintWriteDelta(50, 0x55)).Succeeded);
+            a.BeginScope();
+            Assert.True(a.Edit(9, new WholeFootprintWriteDelta(60, 0x66)).Succeeded);
+            Conservation.Conserved(cache);
+            a.CommitScope();
+            Conservation.Conserved(cache);
+            a.RollbackScope();
+            Conservation.Conserved(cache);
+
+            // Locker B commits an unrelated byte 100 change on page 9 -> A must conflict on d1 (index 1, WholePage)
+            // because d0 only depended on byte 10.
+            Assert.True(b.Edit(9, new BytePatch(100, [0xAB])).Succeeded);
+            using (PublicationAttempt pubB = cache.BeginPublication(b).Attempt!)
+            {
+                Assert.True(pubB.Run(file).Succeeded);
+            }
+
+            // Skipping a no-op derived delta (dNoop) with incremental scratch reconstruction succeeds across d2 and d3!
+            byte[] freshSkipNoop = initialPage9.ToArray();
+            Assert.True(cache.TryRebaseOverlayPageInto(a, 9, freshSkipNoop, out RebaseConflict? noopConflict, out string? noopFail, skipDeltas: new HashSet<IPageDelta> { dNoop }), noopFail);
+            Assert.Null(noopConflict);
+            Assert.Equal(0x11, freshSkipNoop[10]);
+            Assert.Equal(0x22, freshSkipNoop[20]);
+            Assert.Equal(0x33, freshSkipNoop[30]);
+            Assert.Equal(0x44, freshSkipNoop[40]);
+
+            // TryRebaseOverlayPageInto with skipDeltas skipping d1 (the anchor itself!) on an unmodified base:
+            // dNoop (index 2) expects byte 20 == 0x22 (from d1), while freshBase still has initialPage9[20], so index 2 conflicts!
+            byte[] freshUnmodified = initialPage9.ToArray();
+            Assert.False(cache.TryRebaseOverlayPageInto(a, 9, freshUnmodified, out RebaseConflict? skipConflict, out _, skipDeltas: new HashSet<IPageDelta> { d1 }));
+            Assert.NotNull(skipConflict);
+            Assert.Equal(2, skipConflict!.Value.DeltaIndex);
+
+            // TryRebaseOverlayPageInto with skipDeltas skipping d2 (intermediate derived delta):
+            // d3 (index 4) expects byte 30 == 0x33 (from d2), so index 4 must conflict!
+            byte[] freshUnmodified2 = initialPage9.ToArray();
+            Assert.False(cache.TryRebaseOverlayPageInto(a, 9, freshUnmodified2, out RebaseConflict? skipMidConflict, out _, skipDeltas: new HashSet<IPageDelta> { d2 }));
+            Assert.NotNull(skipMidConflict);
+            Assert.Equal(4, skipMidConflict!.Value.DeltaIndex);
+
+            // Prepare rebase against B's committed byte 100 must fail at exact delta index 1 (d1).
+            using PublicationAttempt pubA = cache.BeginPublication(a).Attempt!;
+            PublicationOutcome outcomeA = pubA.Run(file);
+            Assert.False(outcomeA.Succeeded);
+            Assert.NotNull(outcomeA.Conflict);
+            Assert.Equal(1, outcomeA.Conflict!.Value.DeltaIndex);
+            Assert.Equal(DeltaFootprint.WholePage, outcomeA.Conflict.Value.Footprint);
+        }
+
+        // 2. Non-compactable BytePatch resets the anchor so caller mutation of BytePatch.Bytes still triggers conflict on later delta.
+        using (PrivateOverlay c = cache.CreateOverlay(A))
+        using (PrivateOverlay d = cache.CreateOverlay(B))
+        {
+            byte[] mutablePatchBytes = [0x71];
+            Assert.True(c.Edit(11, new WholeFootprintWriteDelta(20, 0x22)).Succeeded);
+            Assert.True(c.Edit(11, new BytePatch(25, mutablePatchBytes)).Succeeded);
+            Assert.True(c.Edit(11, new WholeFootprintWriteDelta(30, 0x33)).Succeeded); // must capture concrete anchor after BytePatch!
+            Conservation.Conserved(cache);
+
+            mutablePatchBytes[0] = 0x72; // mutate BytePatch payload after acceptance
+            Assert.True(d.Edit(11, new BitDelta(200, 0, 0)).Succeeded); // advance committed image without changing bytes
+            using (PublicationAttempt pubD = cache.BeginPublication(d).Attempt!)
+            {
+                Assert.True(pubD.Run(file).Succeeded);
+            }
+            using PublicationAttempt pubC = cache.BeginPublication(c).Attempt!;
+            PublicationOutcome outcomeC = pubC.Run(file);
+            Assert.False(outcomeC.Succeeded);
+            Assert.Equal(2, outcomeC.Conflict!.Value.DeltaIndex);
+        }
+
+        // 3. Transformed (encrypted) codec round-trip with derived whole-page footprints.
+        var encFile = new ControlledFile(PageSize);
+        var encCache = new PageCache(encFile, 1, PageSize, 8, codec: new XorCodec(0x5A));
+        using (PrivateOverlay e = encCache.CreateOverlay(A))
+        {
+            Assert.True(e.Edit(3, new WholeFootprintWriteDelta(12, 0xA1)).Succeeded);
+            Assert.True(e.Edit(3, new WholeFootprintWriteDelta(13, 0xB2)).Succeeded);
+            Assert.True(e.Edit(3, new WholeFootprintWriteDelta(14, 0xC3)).Succeeded);
+            Conservation.Conserved(encCache);
+            using PublicationAttempt pubE = encCache.BeginPublication(e).Attempt!;
+            Assert.True(pubE.Run(encFile).Succeeded);
+        }
+        using (PagePin encPin = encCache.Pin(3).Pin!)
+        {
+            Assert.Equal((byte)(0xA1 ^ 0x5A), encPin.Bytes[12]);
+            Assert.Equal((byte)(0xB2 ^ 0x5A), encPin.Bytes[13]);
+            Assert.Equal((byte)(0xC3 ^ 0x5A), encPin.Bytes[14]);
+        }
+        Conservation.Settled(encCache);
+        Conservation.Settled(cache);
+    }
 }
