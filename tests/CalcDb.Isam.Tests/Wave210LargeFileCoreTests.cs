@@ -1204,5 +1204,26 @@ public sealed class Wave210LargeFileCoreTests
         var workingSource = new PageSource(sess.Cache, new Dictionary<ulong, byte[]> { [tdefPage] = workingTdef });
         RowLocator resolvedFromWorking = UsageMapRelocator.ResolveEffectiveIndexOwnedMap(tdefPage, pkPhys.Number, originalIdxOwned, workingSource, D);
         Assert.Equal(syntheticRelocatedIdxOwned, resolvedFromWorking);
+
+        // Wave 13 M1: UsageMaps.ContainsPage enforces the 513-pointer ceiling and 4-byte alignment matching MapDeclaration.Decode.
+        byte[] mapPage514 = new byte[D.PageSize];
+        DataPages.Initialize(mapPage514, owner: 0, D);
+        byte[] decl514 = new byte[1 + ((LargeFileMode.MaxReferenceMapPointers + 1) * 4)];
+        decl514[0] = 0x01;
+        BinaryPrimitives.WriteUInt32LittleEndian(decl514.AsSpan(1, 4), bmp0);
+        Assert.True(DataPages.TryAppendRow(mapPage514, decl514, D, out byte slot514, out _));
+        byte[] declUnaligned = new byte[1 + 4 + 2]; // 1 pointer + 2 stray trailing bytes
+        declUnaligned[0] = 0x01;
+        BinaryPrimitives.WriteUInt32LittleEndian(declUnaligned.AsSpan(1, 4), bmp0);
+        Assert.True(DataPages.TryAppendRow(mapPage514, declUnaligned, D, out byte slotUnaligned, out _));
+        var malformedMapSource = new PageSource(sess.Cache, new Dictionary<ulong, byte[]> { [888UL] = mapPage514 });
+
+        Assert.False(UsageMaps.ContainsPage(malformedMapSource, D, new RowLocator(888, slot514), bmp0, out _, out TraversalFailure? fail514));
+        Assert.NotNull(fail514);
+        Assert.Contains("513", fail514!.Predicate, StringComparison.Ordinal);
+
+        Assert.False(UsageMaps.ContainsPage(malformedMapSource, D, new RowLocator(888, slotUnaligned), bmp0, out _, out TraversalFailure? failUnaligned));
+        Assert.NotNull(failUnaligned);
+        Assert.Contains("4-byte", failUnaligned!.Predicate, StringComparison.Ordinal);
     }
 }

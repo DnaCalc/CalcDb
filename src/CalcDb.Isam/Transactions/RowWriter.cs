@@ -844,6 +844,152 @@ public sealed class IndexEntryInsert(byte[] newEntry, FormatDescriptor d) : IPag
     }
 
     /// <summary>
+    /// Fast zero-allocation exact-key first-match probe for non-Null single/compound keys (W-01/perf Wave 13C):
+    /// descends via <see cref="PinLeaseResult"/> + stack boundary arrays, validates TableDef page ownership and physical
+    /// index OwnedMap membership, and returns <see langword="false"/> to fall back to <see cref="IndexNavigator"/> on
+    /// any ambiguous boundary, self-match, cycle, or structural anomaly so exact error predicates are preserved.
+    /// </summary>
+    [SkipLocalsInit]
+    public static bool TryFindFirstExactKey(
+        PageSource source,
+        FormatDescriptor d,
+        PhysicalIndex physical,
+        uint ownerTableDefPage,
+        ReadOnlySpan<byte> exactKey,
+        RowId? excludeSelf,
+        out bool found,
+        out RowId matchedRow)
+    {
+        found = false;
+        matchedRow = default;
+        if (source.HasWorkingPages)
+        {
+            return false;
+        }
+        IndexPageRules r = d.IndexPage;
+        RowLocator effectiveOwned = physical.OwnedMap.Page != 0
+            ? UsageMapRelocator.ResolveEffectiveIndexOwnedMap(ownerTableDefPage, physical.Number, physical.OwnedMap, source, d)
+            : default;
+        Span<int> ends = stackalloc int[StackBoundaryEntries];
+        var visited = new VisitedSet<uint>(stackalloc uint[64]);
+        uint page = physical.RootPage;
+        while (true)
+        {
+            if (!visited.Add(page))
+            {
+                return false;
+            }
+            if (page != physical.RootPage && effectiveOwned.Page != 0)
+            {
+                if (!UsageMaps.ContainsPage(source, d, effectiveOwned, page, out _, out TraversalFailure? ownFail) || ownFail is not null)
+                {
+                    return false;
+                }
+            }
+            using PinLeaseResult pin = source.PinLease(page);
+            if (!pin.Succeeded || pin.Bytes.Length != d.PageSize)
+            {
+                return false;
+            }
+            if (!TryScanBoundaries(pin.Bytes, d, ends, out int count, out int prefixLength, out bool isLeaf, out _))
+            {
+                return false;
+            }
+            if ((uint)r.Owner.Read(pin.Bytes) != ownerTableDefPage)
+            {
+                return false;
+            }
+            ReadOnlySpan<byte> area = pin.Bytes.Slice(r.EntryAreaOffset, r.EntryAreaBytes);
+            int trailer = isLeaf ? r.LeafTrailerBytes : r.InteriorTrailerBytes;
+            int low = 0, high = count;
+            while (low < high)
+            {
+                int mid = low + ((high - low) / 2);
+                int cmp = CompareEntryWithoutTrailer(area, ends, prefixLength, mid, trailer, exactKey);
+                if (cmp >= 0)
+                {
+                    high = mid;
+                }
+                else
+                {
+                    low = mid + 1;
+                }
+            }
+            if (isLeaf)
+            {
+                if (low < count)
+                {
+                    int cmp = CompareEntryWithoutTrailer(area, ends, prefixLength, low, trailer, exactKey);
+                    if (cmp == 0)
+                    {
+                        RowId candidate = ReadLeafRowId(area, ends, prefixLength, low);
+                        if (excludeSelf is { } self && candidate == self)
+                        {
+                            return false;
+                        }
+                        found = true;
+                        matchedRow = candidate;
+                        return true;
+                    }
+                    // Strictly between entries on this leaf (or before first entry of a single-page root leaf):
+                    // proven absent without touching peer leaves. If low == 0 on a non-root leaf, fall back to
+                    // IndexNavigator so any non-standard fence layout is checked identically.
+                    if (low > 0 || page == physical.RootPage)
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            uint nextChild;
+            if (low < count)
+            {
+                nextChild = ReadBigEndianTrailerUInt32(area, ends, prefixLength, low);
+            }
+            else
+            {
+                uint tail = (uint)r.TailChild.Read(pin.Bytes);
+                nextChild = tail != 0 ? tail : (count > 0 ? ReadBigEndianTrailerUInt32(area, ends, prefixLength, count - 1) : 0);
+            }
+            if (nextChild == 0)
+            {
+                return false;
+            }
+            page = nextChild;
+        }
+    }
+
+    internal static uint ReadBigEndianBytesBeforeTrailerUInt32(
+        ReadOnlySpan<byte> area,
+        ReadOnlySpan<int> ends,
+        int prefixLength,
+        int index,
+        int bytesFromEnd)
+    {
+        if (index == 0)
+        {
+            return BinaryPrimitives.ReadUInt32BigEndian(area.Slice(ends[0] - bytesFromEnd, 4));
+        }
+        int suffixStart = ends[index - 1];
+        int suffixLen = ends[index] - suffixStart;
+        int totalLen = prefixLength + suffixLen;
+        int logicalStart = totalLen - bytesFromEnd;
+        if (logicalStart >= prefixLength)
+        {
+            return BinaryPrimitives.ReadUInt32BigEndian(area.Slice(suffixStart + (logicalStart - prefixLength), 4));
+        }
+        if (logicalStart + 4 <= prefixLength)
+        {
+            return BinaryPrimitives.ReadUInt32BigEndian(area.Slice(logicalStart, 4));
+        }
+        Span<byte> buf = stackalloc byte[4];
+        int fromPrefix = prefixLength - logicalStart;
+        area.Slice(logicalStart, fromPrefix).CopyTo(buf);
+        area.Slice(suffixStart, 4 - fromPrefix).CopyTo(buf[fromPrefix..]);
+        return BinaryPrimitives.ReadUInt32BigEndian(buf);
+    }
+
+    /// <summary>
     /// Fast zero-allocation equality probe matching <see cref="IndexNavigator.LowerBound"/> +
     /// <see cref="IndexNavigator.KeyMatches"/> for <see cref="StoredUniqueProbe"/>.
     /// </summary>
@@ -2169,6 +2315,9 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
         IReadOnlyList<ColumnDescriptor> columns = _table.Columns;
         int slot = row.Slot.Start;
         bool rewrite = false;
+        ulong changedLowMask = 0;
+        bool changedHigh = false;
+        Span<byte> fixedScratch = stackalloc byte[64];
         for (int i = 0; i < columns.Count; i++)
         {
             ColumnDescriptor c = columns[i];
@@ -2194,6 +2343,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
                 {
                     return NotWritten($"field {c.Name} is a fixed calculated column: only variable-stored calculated columns are written");
                 }
+                if ((uint)i < 64u) changedLowMask |= 1UL << i; else changedHigh = true;
                 rewrite = true;
                 continue;
             }
@@ -2208,6 +2358,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
                 }
                 if (candidate.Boolean != present)
                 {
+                    if ((uint)i < 64u) changedLowMask |= 1UL << i; else changedHigh = true;
                     edits.Add(new PageEdit(row.Data.Page, new BitDelta(maskByte, candidate.Boolean ? bit : (byte)0, candidate.Boolean ? (byte)0 : bit), PageRole.Data));
                 }
                 continue;
@@ -2220,6 +2371,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
                     {
                         return NotWritten($"field {c.Name} is a fixed calculated column: only variable-stored calculated columns are written");
                     }
+                    if ((uint)i < 64u) changedLowMask |= 1UL << i; else changedHigh = true;
                     rewrite = true;
                 }
                 continue;
@@ -2228,6 +2380,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
             {
                 if (present)
                 {
+                    if ((uint)i < 64u) changedLowMask |= 1UL << i; else changedHigh = true;
                     // R-FMT-2 r-q36 (evidence/r-q36-publication-bytes/nullfix-pure-inplace-*, nullfix-ext-*):
                     // setting a fixed field to Null clears only its null-mask bit and leaves the existing fixed bytes
                     // untouched in place (all fixed scalar types and DATETIME2, ACCDB and MDB, DAO/ADO/SQL).
@@ -2241,14 +2394,16 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
             {
                 return NotWritten($"fixed field {c.Name} [{begin}, {begin + width}) runs past the mask of row {root}");
             }
-            byte[] bytes = new byte[width];
-            if (!FieldEncoder.TryEncodeFixed(candidate, c, _d, bytes, out string? encodeFailure))
+            byte[]? heapFixed = width > fixedScratch.Length ? new byte[width] : null;
+            Span<byte> encodedFixed = heapFixed is not null ? heapFixed : fixedScratch[..width];
+            if (!FieldEncoder.TryEncodeFixed(candidate, c, _d, encodedFixed, out string? encodeFailure))
             {
                 return NotWritten($"field {c.Name}: {encodeFailure}");
             }
-            if (!present || !body.Slice(begin, width).SequenceEqual(bytes))
+            if (!present || !body.Slice(begin, width).SequenceEqual(encodedFixed))
             {
-                edits.Add(new PageEdit(row.Data.Page, new BytePatch(slot + begin, bytes), PageRole.Data));
+                if ((uint)i < 64u) changedLowMask |= 1UL << i; else changedHigh = true;
+                edits.Add(new PageEdit(row.Data.Page, new BytePatch(slot + begin, heapFixed ?? encodedFixed.ToArray()), PageRole.Data));
             }
             if (!present)
             {
@@ -2283,12 +2438,25 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
                 _ => LockPurpose.DataPage,
             }));
         }
-        List<int> changedPhysical = [];
-        foreach (IGrouping<int, IndexCheck> tree in semantics.Indexes.GroupBy(x => x.Physical.Number))
+        List<int>? changedPhysical = null;
+        IReadOnlyList<IndexCheck> distinctIndexes = semantics.DistinctPhysicalIndexes;
+        ulong[] indexLowMasks = semantics.DistinctPhysicalIndexLowMasks;
+        bool[] indexHighFlags = semantics.DistinctPhysicalIndexHasHighColumns;
+        for (int idxPos = 0; idxPos < distinctIndexes.Count; idxPos++)
         {
-            IndexCheck index = tree.First();
+            IndexCheck index = distinctIndexes[idxPos];
             PhysicalIndex physical = index.Physical;
-            if (physical.IgnoreNulls(_d.IndexDescriptor))
+            bool ignoreNulls = physical.IgnoreNulls(_d.IndexDescriptor);
+            // W-01/perf Wave 13A: skip index key encoding when every column of this physical index is unchanged
+            // (retaining unrecorded multi-column IgnoreNulls refusal checks so existing partial-Null rows still refuse).
+            if ((changedLowMask & indexLowMasks[idxPos]) == 0
+                && !(changedHigh && indexHighFlags[idxPos])
+                && index.Columns.Count == physical.Columns.Count
+                && (!ignoreNulls || index.Columns.Count <= 1 || IsRecordedPartialIgnoreNull(index)))
+            {
+                continue;
+            }
+            if (ignoreNulls)
             {
                 NullsInKey(index, stored, out bool oldAllNull, out bool oldAnyNull);
                 NullsInKey(index, values, out bool newAllNull, out bool newAnyNull);
@@ -2319,7 +2487,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
                     {
                         return NotWritten(delFailure!);
                     }
-                    changedPhysical.Add(physical.Number);
+                    (changedPhysical ??= []).Add(physical.Number);
                     continue;
                 }
             }
@@ -2335,7 +2503,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
             {
                 edits.Add(new PageEdit(at.Leaf, new IndexEntryReplacement(oldEntry!, newEntry!, _d), PageRole.Index));
                 AddUnique(footprint, new LockResource(at.Leaf, LockPurpose.IndexLeaf));
-                changedPhysical.Add(physical.Number);
+                (changedPhysical ??= []).Add(physical.Number);
                 continue;
             }
             int beforeEditCount = edits.Count;
@@ -2360,28 +2528,30 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
             {
                 AddUnique(footprint, new LockResource(releasedAtClose[ri], LockPurpose.IndexLeaf));
             }
-            changedPhysical.Add(physical.Number);
+            (changedPhysical ??= []).Add(physical.Number);
         }
-        if (changedPhysical.Count > 0 || complexAutoNumberFloor is not null)
+        if ((changedPhysical is not null && changedPhysical.Count > 0) || complexAutoNumberFloor is not null)
         {
-            using PagePin? tdefPin = Seen(seen).Pin(_table.FirstPage).Pin;
-            if (tdefPin is null)
+            using PinLeaseResult tdefPin = Seen(seen).PinLease(_table.FirstPage);
+            if (!tdefPin.Succeeded)
             {
                 return NotWritten($"TableDef page {_table.FirstPage} could not be pinned");
             }
             List<int> decrementBulk = [];
-            foreach (int physNum in changedPhysical)
+            if (changedPhysical is not null)
             {
-                if (TableDefUpdater.TryReadEntryCount(tdefPin.Bytes, physNum, _d, out uint w0) && w0 > 0)
+                foreach (int physNum in changedPhysical)
                 {
-                    decrementBulk.Add(physNum);
+                    if (TableDefUpdater.TryReadEntryCount(tdefPin.Bytes, physNum, _d, out uint w0) && w0 > 0)
+                    {
+                        decrementBulk.Add(physNum);
+                    }
                 }
             }
             uint? effectiveComplexFloor = complexAutoNumberFloor is uint cf && cf > (uint)_d.TableDef.ComplexAutoNumber.Read(tdefPin.Bytes) ? cf : null;
             if (decrementBulk.Count > 0 || effectiveComplexFloor is not null)
             {
-                byte[] tdefCopy = tdefPin.Bytes.ToArray();
-                if (!TableDefUpdater.TryUpdateCounts(tdefCopy, 0, null, [], decrementBulk, _d, out string? tdefFailure, effectiveComplexFloor))
+                if (!TableDefCountsDelta.CanApply(tdefPin.Bytes, 0, null, false, [], decrementBulk, _d, out string? tdefFailure))
                 {
                     return NotWritten($"TableDef {_table.FirstPage}: {tdefFailure}");
                 }
@@ -3012,18 +3182,19 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
                 AddUnique(footprint, new LockResource(edits[ei].Page, edits[ei].Role == PageRole.Catalog ? LockPurpose.TableDef : LockPurpose.Map));
             }
         }
-        List<int> removedPhysical = [];
-        var stored = new NativeValue[columns.Count];
-        var decoded = new bool[columns.Count];
-        foreach (IGrouping<int, IndexCheck> tree in semantics.Indexes.GroupBy(x => x.Physical.Number))
+        IReadOnlyList<IndexCheck> distinctIndexes = semantics.DistinctPhysicalIndexes;
+        List<int> removedPhysical = distinctIndexes.Count == 0 ? [] : new List<int>(distinctIndexes.Count);
+        NativeValue[]? stored = distinctIndexes.Count == 0 ? null : new NativeValue[columns.Count];
+        bool[]? decoded = distinctIndexes.Count == 0 ? null : new bool[columns.Count];
+        for (int idxPos = 0; idxPos < distinctIndexes.Count; idxPos++)
         {
-            IndexCheck index = tree.First();
+            IndexCheck index = distinctIndexes[idxPos];
             PhysicalIndex physical = index.Physical;
             foreach (ColumnDescriptor c in index.Columns)
             {
-                if (!decoded[c.Ordinal])
+                if (!decoded![c.Ordinal])
                 {
-                    stored[c.Ordinal] = FieldDecoder.Read(row, _table, c, Seen(seen), _d);
+                    stored![c.Ordinal] = FieldDecoder.Read(row, _table, c, Seen(seen), _d);
                     if (stored[c.Ordinal].Kind == NativeKind.Failed)
                     {
                         return NotWritten($"field {c.Name} of row {root} cannot be read: {stored[c.Ordinal].Failure}");
@@ -3031,7 +3202,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
                     decoded[c.Ordinal] = true;
                 }
             }
-            NullsInKey(index, stored, out bool allNull, out bool anyNull);
+            NullsInKey(index, stored!, out bool allNull, out bool anyNull);
             if (physical.IgnoreNulls(_d.IndexDescriptor))
             {
                 if (allNull)
@@ -3043,41 +3214,52 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
                     return NotWritten($"{index.Logical.Name}: partial-Null key in multi-column IgnoreNulls index (ACE entry rule is recorded only for 2-column ascending Long/Text)");
                 }
             }
-            byte[]? oldKey = Key(index, stored, out string? keyFailure);
+            byte[]? oldKey = Key(index, stored!, out string? keyFailure);
             if (oldKey is null)
             {
                 return NotWritten($"{index.Logical.Name}: {keyFailure}");
             }
             byte[] oldEntry = EncodeEntry(oldKey, root);
-            var navigator = new IndexNavigator(Seen(seen), _d, physical, _table.FirstPage);
-            IndexPosition? found = navigator.FindEntry(oldKey, root);
-            if (found is not { } target)
+            uint targetLeaf;
+            int leafEntryCount;
+            IndexPage? emptyLeafDecoded = null;
+            if (!TryFindAndAnalyzeDeleteLeafFast(physical, oldKey, oldEntry, seen, out targetLeaf, out leafEntryCount, out emptyLeafDecoded))
             {
-                return NotWritten($"{index.Logical.Name}: the entry of row {root} is not under its stored key{(navigator.LastFailure is { } f ? ": " + f.Predicate : "")}");
-            }
-            using PagePin? leafPin = Seen(seen).Pin(target.Leaf).Pin;
-            if (leafPin is null)
-            {
-                return NotWritten($"{index.Logical.Name}: leaf {target.Leaf} could not be pinned");
-            }
-            if (!IndexEntryDelete.TryAnalyzeLeafDelete(leafPin.Bytes, oldEntry, _d, out int leafEntryCount, out IndexEntryDelete.DeleteValidationKind delFailKind, out string? leafFailure))
-            {
-                return NotWritten(delFailKind switch
+                var navigator = new IndexNavigator(Seen(seen), _d, physical, _table.FirstPage);
+                IndexPosition? found = navigator.FindEntry(oldKey, root);
+                if (found is not { } target)
                 {
-                    IndexEntryDelete.DeleteValidationKind.Structural => $"{index.Logical.Name}: page {target.Leaf}: {leafFailure ?? "not an index leaf"}",
-                    IndexEntryDelete.DeleteValidationKind.MissingEntry => $"{index.Logical.Name}: leaf {target.Leaf} does not hold the row's stored entry",
-                    _ => $"{index.Logical.Name}: leaf {target.Leaf}: {leafFailure}",
-                });
-            }
-            if (target.Leaf != physical.RootPage && leafEntryCount <= 1)
-            {
-                if (IndexPages.Decode(leafPin.Bytes, _d, out string? decodeFailure) is not { } leaf || !leaf.IsLeaf)
-                {
-                    return NotWritten($"{index.Logical.Name}: page {target.Leaf}: {decodeFailure ?? "not an index leaf"}");
+                    return NotWritten($"{index.Logical.Name}: the entry of row {root} is not under its stored key{(navigator.LastFailure is { } f ? ": " + f.Predicate : "")}");
                 }
+                targetLeaf = target.Leaf;
+                using PinLeaseResult leafPin = Seen(seen).PinLease(targetLeaf);
+                if (!leafPin.Succeeded)
+                {
+                    return NotWritten($"{index.Logical.Name}: leaf {targetLeaf} could not be pinned");
+                }
+                if (!IndexEntryDelete.TryAnalyzeLeafDelete(leafPin.Bytes, oldEntry, _d, out leafEntryCount, out IndexEntryDelete.DeleteValidationKind delFailKind, out string? leafFailure))
+                {
+                    return NotWritten(delFailKind switch
+                    {
+                        IndexEntryDelete.DeleteValidationKind.Structural => $"{index.Logical.Name}: page {targetLeaf}: {leafFailure ?? "not an index leaf"}",
+                        IndexEntryDelete.DeleteValidationKind.MissingEntry => $"{index.Logical.Name}: leaf {targetLeaf} does not hold the row's stored entry",
+                        _ => $"{index.Logical.Name}: leaf {targetLeaf}: {leafFailure}",
+                    });
+                }
+                if (targetLeaf != physical.RootPage && leafEntryCount <= 1)
+                {
+                    emptyLeafDecoded = IndexPages.Decode(leafPin.Bytes, _d, out string? decodeFailure);
+                    if (emptyLeafDecoded is null || !emptyLeafDecoded.IsLeaf)
+                    {
+                        return NotWritten($"{index.Logical.Name}: page {targetLeaf}: {decodeFailure ?? "not an index leaf"}");
+                    }
+                }
+            }
+            if (targetLeaf != physical.RootPage && leafEntryCount <= 1)
+            {
                 int before = edits.Count;
                 int beforeReleased = lvReleasedAtClose.Count;
-                if (!UnlinkEmptyIndexLeaf(physical, target.Leaf, leaf, seen, edits, releasedAtCloseList: lvReleasedAtClose, out string? unlinkFailure, hintEntry: oldEntry))
+                if (!UnlinkEmptyIndexLeaf(physical, targetLeaf, emptyLeafDecoded!, seen, edits, releasedAtCloseList: lvReleasedAtClose, out string? unlinkFailure, hintEntry: oldEntry))
                 {
                     return NotWritten($"{index.Logical.Name}: {unlinkFailure}");
                 }
@@ -3091,12 +3273,12 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
                 {
                     AddUnique(footprint, new LockResource(lvReleasedAtClose[ri], LockPurpose.IndexLeaf));
                 }
-                AddUnique(footprint, new LockResource(target.Leaf, LockPurpose.IndexLeaf));
+                AddUnique(footprint, new LockResource(targetLeaf, LockPurpose.IndexLeaf));
                 removedPhysical.Add(physical.Number);
                 continue;
             }
-            edits.Add(new PageEdit(target.Leaf, new IndexEntryDelete(oldEntry, _d), PageRole.Index));
-            AddUnique(footprint, new LockResource(target.Leaf, LockPurpose.IndexLeaf));
+            edits.Add(new PageEdit(targetLeaf, new IndexEntryDelete(oldEntry, _d), PageRole.Index));
+            AddUnique(footprint, new LockResource(targetLeaf, LockPurpose.IndexLeaf));
             removedPhysical.Add(physical.Number);
         }
 
@@ -3121,14 +3303,12 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
                 ReleasedAtClose = releasedAtClose,
             }, null);
         }
-        using PagePin? tdefPin = Seen(seen).Pin(_table.FirstPage).Pin;
-        if (tdefPin is null)
+        using PinLeaseResult tdefPin = Seen(seen).PinLease(_table.FirstPage);
+        if (!tdefPin.Succeeded)
         {
             return NotWritten($"TableDef page {_table.FirstPage} could not be pinned");
         }
-        Span<byte> tdefCopy = _d.PageSize <= 4096 ? stackalloc byte[_d.PageSize] : new byte[_d.PageSize];
-        tdefPin.Bytes.CopyTo(tdefCopy);
-        if (!TableDefUpdater.TryUpdateCounts(tdefCopy, -1, null, [], removedPhysical, _d, out string? tdefFailure))
+        if (!TableDefCountsDelta.CanApply(tdefPin.Bytes, -1, null, false, [], removedPhysical, _d, out string? tdefFailure))
         {
             return NotWritten($"TableDef {_table.FirstPage}: {tdefFailure}");
         }
@@ -6239,6 +6419,136 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
         }
         byte[] lowerFence = IndexPages.InteriorEntry(lower[^1], leafPage);
         return InsertIntoInterior(physical, path, path.Count - 2, leafPage, lowerFence, added, allocator, seen, edits, out failure);
+    }
+
+    /// <summary>
+    /// Zero-allocation span-based B-tree descent + leaf delete analysis for <see cref="CompileDelete"/>
+    /// (W-01/perf Wave 13B): descends using <see cref="PinLeaseResult"/> and stack-allocated boundary arrays,
+    /// validates TableDef ownership and physical index OwnedMap membership, and runs
+    /// <see cref="IndexEntryDelete.TryAnalyzeLeafDelete"/> directly on the pinned leaf bytes. Returns
+    /// <see langword="false"/> to fall back to <see cref="IndexNavigator.FindEntry"/> whenever the direct landing
+    /// misses (e.g. duplicate-spanning leaves) or encounters any structural anomaly so exact error strings are preserved.
+    /// </summary>
+    [SkipLocalsInit]
+    private bool TryFindAndAnalyzeDeleteLeafFast(
+        PhysicalIndex physical,
+        ReadOnlySpan<byte> oldKey,
+        ReadOnlySpan<byte> oldEntry,
+        PrivateOverlay? seen,
+        out uint leafPage,
+        out int leafEntryCount,
+        out IndexPage? emptyLeafDecoded)
+    {
+        leafPage = 0;
+        leafEntryCount = 0;
+        emptyLeafDecoded = null;
+        PageSource source = Seen(seen);
+        IndexPageRules r = _d.IndexPage;
+        RowLocator effectiveOwned = physical.OwnedMap.Page != 0
+            ? UsageMapRelocator.ResolveEffectiveIndexOwnedMap(_table.FirstPage, physical.Number, physical.OwnedMap, source, _d)
+            : default;
+        Span<int> ends = stackalloc int[4096];
+        var visited = new VisitedSet<uint>(stackalloc uint[64]);
+        uint page = physical.RootPage;
+        while (true)
+        {
+            if (!visited.Add(page))
+            {
+                return false;
+            }
+            if (page != physical.RootPage && effectiveOwned.Page != 0)
+            {
+                if (!UsageMaps.ContainsPage(source, _d, effectiveOwned, page, out _, out TraversalFailure? ownFail) || ownFail is not null)
+                {
+                    return false;
+                }
+            }
+            using PinLeaseResult pin = source.PinLease(page);
+            if (!pin.Succeeded || pin.Bytes.Length != _d.PageSize)
+            {
+                return false;
+            }
+            if (!IndexEntryInsert.TryScanBoundaries(pin.Bytes, _d, ends, out int count, out int prefixLength, out bool isLeaf, out _))
+            {
+                return false;
+            }
+            if ((uint)r.Owner.Read(pin.Bytes) != _table.FirstPage)
+            {
+                return false;
+            }
+            ReadOnlySpan<byte> area = pin.Bytes.Slice(r.EntryAreaOffset, r.EntryAreaBytes);
+            if (isLeaf)
+            {
+                // Require binary search to land directly on oldEntry (matching IndexNavigator.FindEntry) so an
+                // out-of-order damaged leaf cannot silently succeed via TryAnalyzeLeafDelete's linear scan (Astra M2).
+                int leafLow = 0, leafHigh = count;
+                while (leafLow < leafHigh)
+                {
+                    int mid = leafLow + ((leafHigh - leafLow) / 2);
+                    if (IndexEntryInsert.CompareEntryWithoutTrailer(area, ends, prefixLength, mid, 0, oldEntry) >= 0)
+                    {
+                        leafHigh = mid;
+                    }
+                    else
+                    {
+                        leafLow = mid + 1;
+                    }
+                }
+                if (leafLow >= count || IndexEntryInsert.CompareEntryWithoutTrailer(area, ends, prefixLength, leafLow, 0, oldEntry) != 0)
+                {
+                    return false;
+                }
+                if (!IndexEntryDelete.TryAnalyzeLeafDelete(pin.Bytes, oldEntry, _d, out leafEntryCount, out _, out _))
+                {
+                    return false;
+                }
+                if (page != physical.RootPage && leafEntryCount <= 1)
+                {
+                    emptyLeafDecoded = IndexPages.Decode(pin.Bytes, _d, out _);
+                    if (emptyLeafDecoded is null || !emptyLeafDecoded.IsLeaf)
+                    {
+                        return false;
+                    }
+                }
+                leafPage = page;
+                return true;
+            }
+            int low = 0, high = count;
+            while (low < high)
+            {
+                int mid = low + ((high - low) / 2);
+                int cmp = IndexEntryInsert.CompareEntryWithoutTrailer(area, ends, prefixLength, mid, 4, oldEntry);
+                if (cmp < 0
+                    && IndexEntryInsert.ReadBigEndianBytesBeforeTrailerUInt32(area, ends, prefixLength, mid, 8) == 0
+                    && IndexEntryInsert.CompareEntryWithoutTrailer(area, ends, prefixLength, mid, 8, oldKey) == 0)
+                {
+                    cmp = 0;
+                }
+                if (cmp >= 0)
+                {
+                    high = mid;
+                }
+                else
+                {
+                    low = mid + 1;
+                }
+            }
+            uint next;
+            if (low < count)
+            {
+                next = IndexEntryInsert.ReadBigEndianTrailerUInt32(area, ends, prefixLength, low);
+            }
+            else
+            {
+                uint tail = (uint)r.TailChild.Read(pin.Bytes);
+                next = tail != 0 ? tail : (count > 0 ? IndexEntryInsert.ReadBigEndianTrailerUInt32(area, ends, prefixLength, count - 1) : 0);
+            }
+            if (next == 0)
+            {
+                return false;
+            }
+            page = next;
+        }
     }
 
     [SkipLocalsInit]

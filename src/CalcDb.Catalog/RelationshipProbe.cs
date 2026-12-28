@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text;
 
 using CalcDb.Format;
@@ -6,7 +8,6 @@ using CalcDb.Isam.Edit;
 using CalcDb.Isam.Transactions;
 using CalcDb.Storage;
 using CalcDb.Values;
-using System.Runtime.CompilerServices;
 
 namespace CalcDb.Catalog;
 
@@ -125,6 +126,86 @@ internal sealed class CatalogRelationshipProbe(
     IReadOnlyList<Relationship> asParent,
     IReadOnlyList<Relationship> asChild) : IRelationshipProbe
 {
+    private sealed record ParentIndexPlan(
+        TableEditContext ParentCtx,
+        bool Found,
+        LogicalIndex? Index,
+        PhysicalIndex? DirectPhysical,
+        ColumnDescriptor[]? IndexCols,
+        bool SupportedRefCols,
+        ColumnDescriptor? UnsupportedRefCol);
+
+    private sealed class ChildRelationPlan
+    {
+        public required Relationship Relation { get; init; }
+        public required bool AdmittedAttributes { get; init; }
+        public required bool DontEnforce { get; init; }
+        public required bool IsSelfRef { get; init; }
+        public required ColumnDescriptor[]? FkCols { get; init; }
+        public required bool SupportedFkCols { get; init; }
+        public required ColumnDescriptor? UnsupportedFkCol { get; init; }
+        public required bool IsTextFk { get; init; }
+        public required ColumnDescriptor[]? SelfParentCols { get; init; }
+        public required string[] RefColNames { get; init; }
+
+        // Atomically published immutable parent index plan, invalidated whenever ParentCtx reference changes (Astra m3).
+        public ParentIndexPlan? CachedParentPlan;
+    }
+
+    private readonly ChildRelationPlan[] _childPlans = BuildChildPlans(table, asChild);
+
+    private static ChildRelationPlan[] BuildChildPlans(TableDefinition table, IReadOnlyList<Relationship> asChild)
+    {
+        if (asChild.Count == 0)
+        {
+            return [];
+        }
+        var plans = new ChildRelationPlan[asChild.Count];
+        for (int i = 0; i < asChild.Count; i++)
+        {
+            Relationship r = asChild[i];
+            bool admitted = CatalogRelationshipContext.IsAdmittedAttributes(r.Attributes);
+            bool dontEnforce = CatalogRelationshipContext.IsDontEnforce(r.Attributes);
+            bool isSelfRef = CatalogRelationshipContext.NamesEqual(r.Table, r.ForeignTable);
+            ColumnDescriptor[]? fkCols = null;
+            bool supportedFk = false;
+            ColumnDescriptor? unsupportedFk = null;
+            bool isTextFk = false;
+            ColumnDescriptor[]? selfParentCols = null;
+            if (admitted && !dontEnforce && TryResolveColumns(table, r.Columns, foreign: true, out fkCols))
+            {
+                supportedFk = IsSupportedRelationKeyColumns(fkCols!, out unsupportedFk);
+                if (supportedFk)
+                {
+                    isTextFk = IsTextRelation(fkCols!);
+                }
+                if (isSelfRef)
+                {
+                    TryResolveColumns(table, r.Columns, foreign: false, out selfParentCols);
+                }
+            }
+            string[] refColNames = new string[r.Columns.Count];
+            for (int c = 0; c < r.Columns.Count; c++)
+            {
+                refColNames[c] = r.Columns[c].Referenced;
+            }
+            plans[i] = new ChildRelationPlan
+            {
+                Relation = r,
+                AdmittedAttributes = admitted,
+                DontEnforce = dontEnforce,
+                IsSelfRef = isSelfRef,
+                FkCols = fkCols,
+                SupportedFkCols = supportedFk,
+                UnsupportedFkCol = unsupportedFk,
+                IsTextFk = isTextFk,
+                SelfParentCols = selfParentCols,
+                RefColNames = refColNames,
+            };
+        }
+        return plans;
+    }
+
     public bool HasEnforcedParentRelations { get; } = asParent.Any(r => !CatalogRelationshipContext.IsDontEnforce(r.Attributes));
 
     public string? CheckDeleteAttributes()
@@ -156,55 +237,57 @@ internal sealed class CatalogRelationshipProbe(
         RowId? self,
         TransactionCoordinator workspace)
     {
-        List<ChildFailure> childFailures = [];
+        List<ChildFailure>? childFailures = null;
         int totalChildFailureRelations = 0;
         bool anyNonLongChildFailure = false;
-        List<string> parentFailures = [];
+        List<string>? parentFailures = null;
         bool anyNonLongParentFailure = false;
-        List<string> cascadingTables = [];
+        List<string>? cascadingTables = null;
         List<CascadeStep>? cascades = null;
         string? openDetail = null;
 
         // Part A: Child-side checks (3201 when FK is partial-Null on INSERT or missing in parent PK).
-        foreach (Relationship r in asChild)
+        for (int planIdx = 0; planIdx < _childPlans.Length; planIdx++)
         {
-            if (!CatalogRelationshipContext.IsAdmittedAttributes(r.Attributes))
+            ChildRelationPlan plan = _childPlans[planIdx];
+            Relationship r = plan.Relation;
+            if (!plan.AdmittedAttributes)
             {
                 openDetail ??= $"relationship '{r.Name}' has unrecorded Attributes 0x{r.Attributes:X}";
                 continue;
             }
-            if (CatalogRelationshipContext.IsDontEnforce(r.Attributes))
+            if (plan.DontEnforce)
             {
                 continue;
             }
-            bool isSelfRef = CatalogRelationshipContext.NamesEqual(r.Table, r.ForeignTable);
+            bool isSelfRef = plan.IsSelfRef;
             if (isEdit && isSelfRef && (!workspace.InStatement || r.Attributes != 0 || r.Columns.Count != 1))
             {
                 openDetail ??= $"UPDATE on self-referencing table '{tableName}' (relationship '{r.Name}') is not recorded";
                 continue;
             }
-            if (!TryResolveColumns(table, r.Columns, foreign: true, out ColumnDescriptor[]? fkCols))
+            if (plan.FkCols is not { } fkCols)
             {
                 openDetail ??= $"relationship '{r.Name}' references missing foreign column on '{tableName}'";
                 continue;
             }
-            if (isEdit && !AnyChanged(fkCols!, candidate, originals))
+            if (isEdit && !AnyChanged(fkCols, candidate, originals))
             {
                 continue;
             }
-            if (!IsSupportedRelationKeyColumns(fkCols!, out ColumnDescriptor? unsupportedFk))
+            if (!plan.SupportedFkCols)
             {
-                openDetail ??= $"relationship '{r.Name}' foreign-key column '{tableName}.{unsupportedFk!.Name}' (type {unsupportedFk.TypeCode}) is not recorded";
+                openDetail ??= $"relationship '{r.Name}' foreign-key column '{tableName}.{plan.UnsupportedFkCol!.Name}' (type {plan.UnsupportedFkCol.TypeCode}) is not recorded";
                 continue;
             }
             // evidence/r-q104-ready-gate/ddl-unique-fk-and-alter-constraints-accdb-mdb (6ff0510799.a1 call 118):
             // UPDATE Emp1 SET MgrId = 2 WHERE ID = 1 updates a single-column LONG self-ref FK column in SQL.
-            if (isEdit && isSelfRef && !(workspace.InStatement && fkCols!.Length == 1 && fkCols[0].TypeCode == NativeTypes.Long && r.Attributes == 0))
+            if (isEdit && isSelfRef && !(workspace.InStatement && fkCols.Length == 1 && fkCols[0].TypeCode == NativeTypes.Long && r.Attributes == 0))
             {
                 openDetail ??= $"UPDATE on self-referencing table '{tableName}' (relationship '{r.Name}') is not recorded";
                 continue;
             }
-            bool isTextFk = IsTextRelation(fkCols!);
+            bool isTextFk = plan.IsTextFk;
             if (isTextFk)
             {
                 // evidence/r-q81-ready-gate/alter-table-add-fk-text-column-accdb (032a4b69bb.a1 calls 53-55):
@@ -216,21 +299,42 @@ internal sealed class CatalogRelationshipProbe(
                 }
             }
 
-            var fkValues = new NativeValue[fkCols!.Length];
+            NativeValue singleFkValue = default;
+            NativeValue[]? multiFkValues = null;
             int nullCount = 0;
             bool anyOrigNull = false;
-            for (int i = 0; i < fkCols.Length; i++)
+            if (fkCols.Length == 1)
             {
-                fkValues[i] = candidate[fkCols[i].Ordinal];
-                if (fkValues[i].Kind == NativeKind.Null)
+                singleFkValue = candidate[fkCols[0].Ordinal];
+                if (singleFkValue.Kind == NativeKind.Null)
                 {
-                    nullCount++;
+                    nullCount = 1;
                 }
-                if (isEdit && originals[fkCols[i].Ordinal].Kind == NativeKind.Null)
+                if (isEdit && originals[fkCols[0].Ordinal].Kind == NativeKind.Null)
                 {
                     anyOrigNull = true;
                 }
             }
+            else
+            {
+                multiFkValues = new NativeValue[fkCols.Length];
+                for (int i = 0; i < fkCols.Length; i++)
+                {
+                    multiFkValues[i] = candidate[fkCols[i].Ordinal];
+                    if (multiFkValues[i].Kind == NativeKind.Null)
+                    {
+                        nullCount++;
+                    }
+                    if (isEdit && originals[fkCols[i].Ordinal].Kind == NativeKind.Null)
+                    {
+                        anyOrigNull = true;
+                    }
+                }
+            }
+            ReadOnlySpan<NativeValue> fkValues = fkCols.Length == 1
+                ? MemoryMarshal.CreateReadOnlySpan(ref singleFkValue, 1)
+                : multiFkValues;
+
             // Updating a child FK column to Null, a compound FK from Null, or a recordset Edit/Update from Null is not recorded;
             // SQL UPDATE of a single-column Long FK from Null to non-Null runs the parent PK lookup
             // (evidence/r-def-cat-txn/cat-rel-cascade-cycle 58eafda6ec.a1 #45: UPDATE A SET BID = 1 WHERE ID = 1).
@@ -248,10 +352,10 @@ internal sealed class CatalogRelationshipProbe(
             if (nullCount > 0)
             {
                 totalChildFailureRelations++;
-                AddDistinctChildFailure(childFailures, r, isPartialNull: true);
+                AddDistinctChildFailure(childFailures ??= [], r, isPartialNull: true);
                 continue;
             }
-            if (!IsSupportedRelationKeyValues(fkCols!, fkValues, out NativeKind badFkKind))
+            if (!IsSupportedRelationKeyValues(fkCols, fkValues, out NativeKind badFkKind))
             {
                 openDetail ??= $"relationship '{r.Name}' foreign-key value kind {badFkKind} is not recorded";
                 continue;
@@ -264,27 +368,46 @@ internal sealed class CatalogRelationshipProbe(
                 continue;
             }
             TableDefinition parentTable = parentCtx.Semantics.Table;
-            string[] refColNames = [.. r.Columns.Select(c => c.Referenced)];
-            if (!TryFindIndex(parentTable, refColNames, preferredName: null, requirePrimaryKey: true, allowUniqueFallback: true, out LogicalIndex? parentIndex, out ColumnDescriptor[]? parentIndexCols))
+            ParentIndexPlan? parentPlan = Volatile.Read(ref plan.CachedParentPlan);
+            if (parentPlan is null || !ReferenceEquals(parentPlan.ParentCtx, parentCtx))
+            {
+                bool foundIdx = TryFindIndex(parentTable, plan.RefColNames, preferredName: null, requirePrimaryKey: true, allowUniqueFallback: true, out LogicalIndex? resolvedIdx, out ColumnDescriptor[]? resolvedCols);
+                bool supportedRef = false;
+                ColumnDescriptor? unsupportedRef = null;
+                if (foundIdx)
+                {
+                    supportedRef = IsSupportedRelationKeyColumns(resolvedCols!, out unsupportedRef);
+                }
+                parentPlan = new ParentIndexPlan(
+                    parentCtx,
+                    foundIdx,
+                    resolvedIdx,
+                    foundIdx && resolvedIdx is not null ? parentTable.PhysicalOf(resolvedIdx) : null,
+                    resolvedCols,
+                    supportedRef,
+                    unsupportedRef);
+                Volatile.Write(ref plan.CachedParentPlan, parentPlan);
+            }
+            if (!parentPlan.Found)
             {
                 openDetail ??= $"parent table '{r.Table}' has no matching primary-key or unique index in relationship column order for '{r.Name}' (permuted compound orders are not recorded)";
                 continue;
             }
-            if (!IsSupportedRelationKeyColumns(parentIndexCols!, out ColumnDescriptor? unsupportedRef))
+            if (!parentPlan.SupportedRefCols)
             {
-                openDetail ??= $"relationship '{r.Name}' referenced column '{r.Table}.{unsupportedRef!.Name}' (type {unsupportedRef.TypeCode}) is not recorded";
+                openDetail ??= $"relationship '{r.Name}' referenced column '{r.Table}.{parentPlan.UnsupportedRefCol!.Name}' (type {parentPlan.UnsupportedRefCol.TypeCode}) is not recorded";
                 continue;
             }
 
             if (isSelfRef)
             {
-                if (!TryResolveColumns(table, r.Columns, foreign: false, out ColumnDescriptor[]? selfParentCols))
+                if (plan.SelfParentCols is not { } selfParentCols)
                 {
                     openDetail ??= $"self-referencing relationship '{r.Name}' references missing column on '{tableName}'";
                     continue;
                 }
                 bool matchesSelf = true;
-                for (int i = 0; i < selfParentCols!.Length; i++)
+                for (int i = 0; i < selfParentCols.Length; i++)
                 {
                     NativeValue parentVal = candidate[selfParentCols[i].Ordinal];
                     if (parentVal.Kind == NativeKind.Null || !NativeValue.SameStored(fkValues[i], parentVal))
@@ -297,7 +420,7 @@ internal sealed class CatalogRelationshipProbe(
                 {
                     // evidence/r-q104-ready-gate/ddl-unique-fk-and-alter-constraints-accdb-mdb (6ff0510799.a1 call 117):
                     // INSERT INTO Emp1 VALUES (5, 5, 'Self') satisfies its own single-column LONG self-ref FK in SQL.
-                    if (!isEdit && workspace.InStatement && fkCols!.Length == 1 && fkCols[0].TypeCode == NativeTypes.Long && r.Attributes == 0)
+                    if (!isEdit && workspace.InStatement && fkCols.Length == 1 && fkCols[0].TypeCode == NativeTypes.Long && r.Attributes == 0)
                     {
                         continue;
                     }
@@ -306,7 +429,7 @@ internal sealed class CatalogRelationshipProbe(
                 }
             }
 
-            if (!TryFindMatchingRows(parentTable, parentIndex!, parentIndexCols!, fkValues, workspace, isSelfRef ? self : null, stopAfterFirst: true, out List<RowId> matches, out bool hitSelfOnly, out string? probeFail))
+            if (!TryHasMatchingRow(parentTable, parentPlan.Index!, parentPlan.DirectPhysical, parentPlan.IndexCols!, fkValues, workspace, isSelfRef ? self : null, out bool hasMatch, out bool hitSelfOnly, out string? probeFail))
             {
                 openDetail ??= $"relationship '{r.Name}' parent lookup failed: {probeFail}";
                 continue;
@@ -316,11 +439,11 @@ internal sealed class CatalogRelationshipProbe(
                 openDetail ??= $"self-referencing row referencing itself on relationship '{r.Name}' is not recorded";
                 continue;
             }
-            if (matches.Count == 0)
+            if (!hasMatch)
             {
                 totalChildFailureRelations++;
                 anyNonLongChildFailure |= isTextFk;
-                AddDistinctChildFailure(childFailures, r, isPartialNull: false);
+                AddDistinctChildFailure(childFailures ??= [], r, isPartialNull: false);
             }
         }
 
@@ -457,7 +580,7 @@ internal sealed class CatalogRelationshipProbe(
                 if (!isUpdateCascade)
                 {
                     anyNonLongParentFailure |= isTextRef;
-                    AddDistinct(parentFailures, r.ForeignTable);
+                    AddDistinct(parentFailures ??= [], r.ForeignTable);
                     continue;
                 }
 
@@ -469,12 +592,16 @@ internal sealed class CatalogRelationshipProbe(
                 {
                     // r-q73-q4.a1 Part C: multiple cascading FKs onto distinct columns of the same child table
                     // combine into a single child table update; different child tables stay refused cleanly.
-                    AddDistinct(cascadingTables, r.ForeignTable);
+                    AddDistinct(cascadingTables ??= [], r.ForeignTable);
                 }
             }
         }
 
-        return CombineOutcome(childFailures, parentFailures, cascadingTables, openDetail, cascades, isEdit: isEdit, inStatement: workspace.InStatement, totalChildFailureRelations: totalChildFailureRelations, anyNonLongChildFailure: anyNonLongChildFailure, anyNonLongParentFailure: anyNonLongParentFailure);
+        if (childFailures is null && parentFailures is null && cascadingTables is null && openDetail is null && cascades is null)
+        {
+            return RelationshipOutcome.Admit(null);
+        }
+        return CombineOutcome(childFailures ?? [], parentFailures ?? [], cascadingTables ?? [], openDetail, cascades, isEdit: isEdit, inStatement: workspace.InStatement, totalChildFailureRelations: totalChildFailureRelations, anyNonLongChildFailure: anyNonLongChildFailure, anyNonLongParentFailure: anyNonLongParentFailure);
     }
 
     public RelationshipOutcome CheckDelete(
@@ -978,6 +1105,117 @@ internal sealed class CatalogRelationshipProbe(
         }
         cascades ??= [];
         cascades.AddRange(planned);
+        return true;
+    }
+
+    /// <summary>
+    /// Zero-allocation first-match FK probe (W-01/perf Wave 13C) for non-Null single/compound LONG keys, avoiding
+    /// <see cref="List{T}"/>, <see cref="IndexNavigator"/>, and <see cref="IndexPages.Decode"/> on the common hit/miss
+    /// path while preserving exact OwnedMap and stored-row verification and falling back to
+    /// <see cref="TryFindMatchingRows"/> on any non-standard edge.
+    /// </summary>
+    private bool TryHasMatchingRow(
+        TableDefinition targetTable,
+        LogicalIndex logicalIndex,
+        PhysicalIndex? directPhysical,
+        ColumnDescriptor[] indexCols,
+        ReadOnlySpan<NativeValue> keyValues,
+        TransactionCoordinator workspace,
+        RowId? excludeSelf,
+        out bool hasMatch,
+        out bool hitSelfOnly,
+        out string? failure)
+    {
+        hasMatch = false;
+        hitSelfOnly = false;
+        failure = null;
+
+        if (directPhysical is not null
+            && directPhysical.Columns.Count == indexCols.Length
+            && keyValues.Length == indexCols.Length
+            && indexCols.Length is > 0 and <= 64
+            && AllLongColumns(indexCols, out _)
+            && AllLongValues(keyValues, out _))
+        {
+            Span<byte> keyBuf = stackalloc byte[indexCols.Length * 8];
+            int keyLen = 0;
+            bool encodedAll = true;
+            for (int i = 0; i < indexCols.Length; i++)
+            {
+                bool asc = directPhysical.Columns[i].Ascending;
+                if (IndexKeys.CodecFor(indexCols[i], out _, asc) is not { } codec
+                    || EntryKeys.ValueOf(keyValues[i]) is not { } kv
+                    || !IndexKeys.TryWriteField(keyBuf[keyLen..], codec, asc, kv, out int written))
+                {
+                    encodedAll = false;
+                    break;
+                }
+                keyLen += written;
+            }
+            if (encodedAll && keyLen < IndexKeys.MaxUnshortenedKey)
+            {
+                PrivateOverlay? overlay = workspace.OverlayOf(context.Cache);
+                var source = new PageSource(context.Cache, overlay);
+                ulong extent = PageAllocator.ExtentOf(context.Cache, context.PageCount, overlay);
+                if (IndexEntryInsert.TryFindFirstExactKey(source, context.Format, directPhysical, targetTable.FirstPage, keyBuf[..keyLen], excludeSelf, out bool directFound, out RowId matchRow)
+                    && (!directFound || matchRow.Page != 0))
+                {
+                    RowLocator effectiveOwned = UsageMapRelocator.ResolveEffectiveMapLocator(targetTable, targetTable.OwnedMap, context.Cache, context.Format, overlay, edits: null);
+                    if (!directFound)
+                    {
+                        if (effectiveOwned.Page != 0
+                            && !UsageMaps.TryContainsValidatedPage(source, context.Format, effectiveOwned, extent, 0, out _, out TraversalFailure? ownedFail))
+                        {
+                            failure = ownedFail?.Predicate ?? $"owned map for '{logicalIndex.Name}' could not be validated";
+                            return false;
+                        }
+                        hasMatch = false;
+                        return true;
+                    }
+                    if (effectiveOwned.Page != 0)
+                    {
+                        if (!UsageMaps.TryContainsValidatedPage(source, context.Format, effectiveOwned, extent, matchRow.Page, out bool pageOwned, out TraversalFailure? pageOwnerFail))
+                        {
+                            failure = pageOwnerFail?.Predicate ?? $"owned map for '{logicalIndex.Name}' could not be validated";
+                            return false;
+                        }
+                        if (!pageOwned)
+                        {
+                            failure = $"index '{logicalIndex.Name}' entry {matchRow} references unowned data page {matchRow.Page}";
+                            return false;
+                        }
+                    }
+                    using RowView? resolved = RowResolver.Resolve(source, context.Format, matchRow, out TraversalFailure? rowFail);
+                    if (resolved is not { } rowView)
+                    {
+                        failure = rowFail?.Predicate ?? $"index '{logicalIndex.Name}' entry {matchRow} points to a deleted row";
+                        return false;
+                    }
+                    for (int i = 0; i < indexCols.Length; i++)
+                    {
+                        NativeValue storedVal = FieldDecoder.Read(rowView, targetTable, indexCols[i], source, context.Format);
+                        if (storedVal.Kind == NativeKind.Failed)
+                        {
+                            failure = $"column '{indexCols[i].Name}' could not be read during index verification: {storedVal.Failure}";
+                            return false;
+                        }
+                        if (!NativeValue.SameStored(storedVal, keyValues[i]))
+                        {
+                            failure = $"index '{logicalIndex.Name}' entry {matchRow} disagrees with stored column '{indexCols[i].Name}'";
+                            return false;
+                        }
+                    }
+                    hasMatch = true;
+                    return true;
+                }
+            }
+        }
+
+        if (!TryFindMatchingRows(targetTable, logicalIndex, indexCols, keyValues, workspace, excludeSelf, stopAfterFirst: true, out List<RowId> matches, out hitSelfOnly, out failure))
+        {
+            return false;
+        }
+        hasMatch = matches.Count > 0;
         return true;
     }
 

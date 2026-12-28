@@ -240,6 +240,31 @@ public sealed class MutationSemantics : IDisposable
             }
             DistinctPhysicalIndexes = distinct.ToArray();
         }
+        int distinctCount = DistinctPhysicalIndexes.Count;
+        ulong[] lowMasks = distinctCount == 0 ? [] : new ulong[distinctCount];
+        bool[] hasHighCols = distinctCount == 0 ? [] : new bool[distinctCount];
+        for (int p = 0; p < distinctCount; p++)
+        {
+            IReadOnlyList<ColumnDescriptor> idxCols = DistinctPhysicalIndexes[p].Columns;
+            ulong mask = 0;
+            bool high = false;
+            for (int ci = 0; ci < idxCols.Count; ci++)
+            {
+                int ord = idxCols[ci].Ordinal;
+                if ((uint)ord < 64u)
+                {
+                    mask |= 1UL << ord;
+                }
+                else
+                {
+                    high = true;
+                }
+            }
+            lowMasks[p] = mask;
+            hasHighCols[p] = high;
+        }
+        DistinctPhysicalIndexLowMasks = lowMasks;
+        DistinctPhysicalIndexHasHighColumns = hasHighCols;
         AutoNumber = Array.Find(columns, c => c.Column.IsAutoNumber)?.Column;
         HasCalculatedColumns = calculatedEvaluationOrder.Length > 0;
         HasAppendOnlyColumns = Array.Exists(columns, c => c.AppendOnly);
@@ -291,6 +316,12 @@ public sealed class MutationSemantics : IDisposable
 
     /// <summary>First <see cref="IndexCheck"/> per distinct <see cref="PhysicalIndex.Number"/> in declaration order.</summary>
     internal IReadOnlyList<IndexCheck> DistinctPhysicalIndexes { get; }
+
+    /// <summary>Bitmask of column ordinals &lt; 64 referenced by each entry of <see cref="DistinctPhysicalIndexes"/>.</summary>
+    internal ulong[] DistinctPhysicalIndexLowMasks { get; }
+
+    /// <summary>True when the corresponding entry of <see cref="DistinctPhysicalIndexes"/> references any column ordinal &gt;= 64.</summary>
+    internal bool[] DistinctPhysicalIndexHasHighColumns { get; }
 
     /// <summary>The table's incrementing AutoNumber column, if it has one.</summary>
     public ColumnDescriptor? AutoNumber { get; }

@@ -551,6 +551,18 @@ public static class UsageMaps
                 failure = new TraversalFailure($"map declaration: {m.Type.Id}: unknown map type {type:X2}", at);
                 return false;
             }
+            int payloadBytes = declaration.Length - m.ReferencePointersOffset;
+            if (payloadBytes < 0 || (payloadBytes % m.ReferencePointerBytes) != 0)
+            {
+                failure = new TraversalFailure("map declaration: reference declaration is not a whole number of 4-byte page pointers", at);
+                return false;
+            }
+            int pointerCount = payloadBytes / m.ReferencePointerBytes;
+            if (pointerCount > LargeFileMode.MaxReferenceMapPointers)
+            {
+                failure = new TraversalFailure($"map declaration: reference map pointer count {pointerCount} exceeds maximum {LargeFileMode.MaxReferenceMapPointers} (A-04 D-LARGE-2)", at);
+                return false;
+            }
             long perBitmap = (long)(d.PageSize - m.BitmapPageBodyOffset) * 8;
             var seenBitmaps = new VisitedSet<uint>(stackalloc uint[16], int.MaxValue);
             for (int off = m.ReferencePointersOffset; off + m.ReferencePointerBytes <= declaration.Length; off += m.ReferencePointerBytes)
