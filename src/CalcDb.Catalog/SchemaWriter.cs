@@ -16026,6 +16026,18 @@ public sealed partial class SchemaWriter
     /// <summary>MSysObjects as the change set names the table a catalog change writes (no rules: it has no property blob).</summary>
     private MutationSemantics ObjectSemantics => _objectSemantics ??= MutationSemantics.Compile("MSysObjects", _catalog.ObjectTable, null, NoRules.Instance, _d.IndexDescriptor);
 
+    /// <summary>Reference-identity key comparer for <see cref="TableDefinition"/> + ordinal table name, immune to lazy record field initialization (Wave 23B).</summary>
+    private sealed class TableNameSemanticsKeyComparer : IEqualityComparer<(TableDefinition Table, string Name)>
+    {
+        public static readonly TableNameSemanticsKeyComparer Instance = new();
+
+        public bool Equals((TableDefinition Table, string Name) x, (TableDefinition Table, string Name) y) =>
+            ReferenceEquals(x.Table, y.Table) && StringComparer.Ordinal.Equals(x.Name, y.Name);
+
+        public int GetHashCode((TableDefinition Table, string Name) obj) =>
+            HashCode.Combine(System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(obj.Table), StringComparer.Ordinal.GetHashCode(obj.Name));
+    }
+
     private static bool Published(AcceptOutcome accepted) => accepted.Accepted && accepted.Error is null && accepted.Open == MutationOpen.None;
 
     /// <summary>
@@ -21024,12 +21036,18 @@ public sealed partial class SchemaWriter
         }
 
         List<TraversalFailure> scanFailures = [];
-        HashSet<byte[]> seenKeys = new(ByteArrayEqualityComparer.Instance);
+        // Wave 23C: encode each row directly into a single leaf-entry buffer (key || 4-byte RowId trailer), track
+        // distinct keys by their prefix without allocating a separate key array, collect entries once in pre-sized
+        // storage with an ordered-input flag, and write the leaf in a single O(N) pass instead of O(N^2) TryApply.
+        int initialCapacity = (int)Math.Clamp(table.RowCount, 0, 16_384);
+        HashSet<byte[]> seenKeys = new(initialCapacity, EntryKeyPrefixComparer.Instance);
+        List<byte[]> entries = new(initialCapacity);
         var keyValues = new NativeValue[keyCols.Length];
         uint scannedRows = 0;
         int nullKeyRows = 0;
         string? deferredDuplicateFailure = null;
-        List<byte[]>? overflowEntries = null;
+        bool alreadySorted = true;
+        long uncompressedEntryBytes = 0;
         var leafSource = new PageSource(_cache, _overlay);
         foreach (RowView row in RowResolver.Scan(leafSource, _d, table, _pageCount, scanFailures))
         {
@@ -21139,13 +21157,13 @@ public sealed partial class SchemaWriter
                 {
                     continue;
                 }
-                byte[]? key = IndexEntryInsert.EncodeKey(keyCols, keySpecs, keyValues, out string? keyFailure);
-                if (key is null)
+                byte[]? entryBytes = IndexEntryInsert.EncodeEntryDirect(keyCols, keySpecs, keyValues, row.Root, out string? keyFailure);
+                if (entryBytes is null)
                 {
                     failure = $"{index.Name}: {keyFailure}";
                     return false;
                 }
-                bool isNewKey = seenKeys.Add(key);
+                bool isNewKey = seenKeys.Add(entryBytes);
                 // evidence/r-q54-excl-ddl-ix-cmd/ix-existing-nulls-uniq-multi-accdb, r-q54-excl-ddl-ix-cmd/ix-existing-nulls-uniq-multi-mdb:
                 // in UNIQUE indexes, Null tuples (single-col Null, multi-col (Null,Null), and partial Nulls like (10,Null))
                 // do NOT collide; only non-Null duplicate keys fail 3022.
@@ -21171,20 +21189,12 @@ public sealed partial class SchemaWriter
                     failure = dupMsg;
                     return false;
                 }
-                byte[] entryBytes = IndexEntryInsert.EncodeEntry(key, row.Root);
-                if (overflowEntries is not null)
+                if (alreadySorted && entries.Count > 0 && IndexKeys.Compare(entries[^1], entryBytes) >= 0)
                 {
-                    overflowEntries.Add(entryBytes);
+                    alreadySorted = false;
                 }
-                else if (!IndexEntryInsert.TryApply(leafBytes, entryBytes, _d, out _, allowRecompress: false))
-                {
-                    if (IndexPages.Decode(leafBytes, _d, out string? existingFailure) is not { } existingLeaf)
-                    {
-                        failure = $"{index.Name}: {existingFailure}";
-                        return false;
-                    }
-                    overflowEntries = [.. IndexPages.Entries(existingLeaf), entryBytes];
-                }
+                entries.Add(entryBytes);
+                uncompressedEntryBytes += entryBytes.Length;
                 entryCount++;
             }
         }
@@ -21216,30 +21226,81 @@ public sealed partial class SchemaWriter
             return false;
         }
         uniqueEntryCount = (uint)seenKeys.Count;
-        if (overflowEntries is not null)
+        if (entries.Count > 0)
         {
-            overflowEntries.Sort((a, b) => IndexKeys.Compare(a, b));
-            int common = overflowEntries.Count <= 1 ? 0 : Math.Min(IndexPages.CommonPrefix(overflowEntries), overflowEntries.Min(e => Math.Max(0, e.Length - 4)));
-            int used = 0;
-            for (int i = 0; i < overflowEntries.Count; i++)
+            if (!alreadySorted)
             {
-                used += i == 0 ? overflowEntries[i].Length : overflowEntries[i].Length - common;
+                entries.Sort(static (a, b) => IndexKeys.Compare(a, b));
             }
-            if (used <= _d.IndexPage.EntryAreaBytes)
+            if (uncompressedEntryBytes <= _d.IndexPage.EntryAreaBytes)
             {
-                leafBytes = EmptyLeaf(table.FirstPage);
-                if (!IndexPages.TryWriteEntries(leafBytes, overflowEntries, common, _d, out string? compressedFail))
+                if (!IndexPages.TryWriteEntries(leafBytes, entries, 0, _d, out string? writeFail))
                 {
-                    failure = $"{index.Name}: {compressedFail}";
+                    failure = $"{index.Name}: {writeFail}";
                     return false;
                 }
             }
             else
             {
-                sortedEntries = overflowEntries;
+                int minKeyLen = int.MaxValue;
+                for (int i = 0; i < entries.Count; i++)
+                {
+                    int keyLen = Math.Max(0, entries[i].Length - 4);
+                    if (keyLen < minKeyLen)
+                    {
+                        minKeyLen = keyLen;
+                    }
+                }
+                int common = entries.Count <= 1 ? 0 : Math.Min(IndexPages.CommonPrefix(entries), minKeyLen);
+                long used = 0;
+                for (int i = 0; i < entries.Count; i++)
+                {
+                    used += i == 0 ? entries[i].Length : entries[i].Length - common;
+                }
+                if (used <= _d.IndexPage.EntryAreaBytes)
+                {
+                    if (!IndexPages.TryWriteEntries(leafBytes, entries, common, _d, out string? compressedFail))
+                    {
+                        failure = $"{index.Name}: {compressedFail}";
+                        return false;
+                    }
+                }
+                else
+                {
+                    sortedEntries = entries;
+                }
             }
         }
         return true;
+    }
+
+    /// <summary>
+    /// Compares leaf-entry buffers by their key prefix (excluding the trailing 4-byte <see cref="RowId"/>),
+    /// allowing <see cref="BuildIndexLeaf"/> to track unique keys directly on encoded entries (Wave 23C).
+    /// </summary>
+    private sealed class EntryKeyPrefixComparer : IEqualityComparer<byte[]>
+    {
+        public static EntryKeyPrefixComparer Instance { get; } = new();
+
+        public bool Equals(byte[]? x, byte[]? y)
+        {
+            if (ReferenceEquals(x, y))
+            {
+                return true;
+            }
+            if (x is null || y is null || x.Length != y.Length || x.Length < 4)
+            {
+                return false;
+            }
+            return x.AsSpan(0, x.Length - 4).SequenceEqual(y.AsSpan(0, y.Length - 4));
+        }
+
+        public int GetHashCode(byte[] obj)
+        {
+            var hc = new HashCode();
+            hc.AddBytes(obj.AsSpan(0, Math.Max(0, obj.Length - 4)));
+            return hc.ToHashCode();
+        }
     }
 
     private int EncodedTableDefLength(TableDefSpec spec)
@@ -23737,6 +23798,24 @@ public sealed partial class SchemaWriter
             return page;
         }
 
+        private Dictionary<(TableDefinition Table, string Name), MutationSemantics>? _semanticsCache;
+
+        private MutationSemantics GetOrCompileCatalogSemantics(SchemaWriter owner, TableDefinition table, string name)
+        {
+            if (ReferenceEquals(table, owner._catalog.ObjectTable) && string.Equals(name, "MSysObjects", StringComparison.Ordinal))
+            {
+                return owner.ObjectSemantics;
+            }
+            _semanticsCache ??= new Dictionary<(TableDefinition Table, string Name), MutationSemantics>(TableNameSemanticsKeyComparer.Instance);
+            var key = (table, name);
+            if (!_semanticsCache.TryGetValue(key, out MutationSemantics? cached))
+            {
+                cached = MutationSemantics.Compile(name, table, null, NoRules.Instance, owner._d.IndexDescriptor);
+                _semanticsCache[key] = cached;
+            }
+            return cached;
+        }
+
         /// <summary>Insert one catalog row through the one row compiler.</summary>
         public bool Insert(
             SchemaWriter owner,
@@ -23748,7 +23827,7 @@ public sealed partial class SchemaWriter
             bool deferTableDefCountUpdate = false)
         {
             inserted = default;
-            using MutationSemantics semantics = MutationSemantics.Compile(table.FirstPage.ToString(), table, null, NoRules.Instance, owner._d.IndexDescriptor);
+            MutationSemantics semantics = GetOrCompileCatalogSemantics(owner, table, table.FirstPage.ToString());
             CompiledChange compiled = owner.Writer(table, extent).CompileInsert(
                 semantics,
                 values,
@@ -23779,7 +23858,7 @@ public sealed partial class SchemaWriter
             bool catalogDelete = false,
             List<uint>? releasedAtClose = null)
         {
-            using MutationSemantics semantics = MutationSemantics.Compile(table.FirstPage.ToString(), table, null, NoRules.Instance, owner._d.IndexDescriptor);
+            MutationSemantics semantics = GetOrCompileCatalogSemantics(owner, table, table.FirstPage.ToString());
             CompiledChange compiled = owner.Writer(table, extent).CompileDelete(
                 semantics,
                 root,
@@ -23825,7 +23904,7 @@ public sealed partial class SchemaWriter
                 values[i] = read;
             }
             mutate(values);
-            using MutationSemantics semantics = MutationSemantics.Compile(tableName, table, null, NoRules.Instance, owner._d.IndexDescriptor);
+            MutationSemantics semantics = GetOrCompileCatalogSemantics(owner, table, tableName);
             return Take(owner.Writer(table, extent).Compile(semantics, root, values, participant.Overlay), $"{tableName} row {root}");
         }
 

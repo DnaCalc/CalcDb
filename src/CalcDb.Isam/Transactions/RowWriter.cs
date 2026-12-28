@@ -489,7 +489,7 @@ public sealed class IndexEntryInsert(byte[] newEntry, FormatDescriptor d) : IPag
 
     /// <summary>
     /// Encode an index key directly into a single leaf-entry buffer (<c>key || 4-byte RowId trailer</c>; Wave 19C),
-    /// eliminating the intermediate key array allocation on every index insert and delete.
+    /// eliminating the intermediate key array allocation on every index insert, delete, and bulk index build.
     /// </summary>
     internal static byte[]? EncodeEntryDirect(
         IReadOnlyList<ColumnDescriptor> columns,
