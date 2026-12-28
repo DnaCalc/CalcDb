@@ -8694,24 +8694,34 @@ internal sealed unsafe class RecordsetObject : AdoObject
             }
         }
 
-        // Action SQL passed to Recordset.Open: r-ado-1b/errors-by-route, r-q67-ready-gate/ado-provider-async-and-errors-accdb (de045d3da9.a1 call 117):
-        // probe INSERT ... VALUES inside an aborted statement without mutating data or AutoNumber counters; report mapped
-        // ACE provider errors (e.g. 3022 -> 0x80004005), and keep succeeding or unrecorded action SQL refused by name.
+        // Action SQL passed to Recordset.Open: r-ado-1b/errors-by-route, r-ado-1b-keep/errors-by-route (f116125f64.a1 call 34),
+        // r-q67-ready-gate/ado-provider-async-and-errors-accdb (de045d3da9.a1 call 117):
+        // probe INSERT ... VALUES inside an aborted statement first so succeeding or unrecorded action SQL mutates nothing;
+        // when the probe confirms a mapped ACE 3022 duplicate-key refusal in the recorded autocommit ACCDB non-explicit-AutoNumber
+        // domain, re-execute with abortOnSuccess: false so ACE 16's refused-insert TableDef side effects (AutoNumber +1,
+        // prior-index UniqueEntryCount +1) persist.
         if (cmdType is AdoSqlText.AdCmdText or AdoSqlText.AdCmdUnknown or AdoSqlText.AdCmdUnspecified
             && ActionParser.IsAction(_source))
         {
             using ActionSyntax? actionSyntax = ActionParser.Parse(_source, out _);
+            if (AssignsExplicitAutoNumber(session, actionSyntax))
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.AdoRecordsetOpenAction",
+                    "Action SQL in Recordset.Open assigning an AutoNumber column is not recorded"));
+            }
             session.Core.RefreshTableBeforeWrite(actionSyntax?.TargetName);
             session.Sql.ClearLastLinkedError();
+            Func<SqlFailure, bool> acceptsProbeFailure = f => !f.IsNotModelled
+                && !session.TryLinkedTargetRefusal(f, out _)
+                && AdoSqlErrors.TryMap(f, isSavedQuery: false, out _, _source, isConnectionExecuteAction: false, session: session.Core) is not null;
             ActionOutcome actionProbe = ActionExecutor.Execute(
                 _source,
                 session.Sql,
                 options: 128,
                 parameters: null,
                 source: ActionErrorSource.Ado,
-                acceptsFailure: f => !f.IsNotModelled
-                    && !session.TryLinkedTargetRefusal(f, out _)
-                    && AdoSqlErrors.TryMap(f, isSavedQuery: false, out _, _source, isConnectionExecuteAction: false, session: session.Core) is not null,
+                acceptsFailure: acceptsProbeFailure,
                 abortOnSuccess: true);
             if (actionProbe.Failure is { } af)
             {
@@ -8724,6 +8734,44 @@ internal sealed unsafe class RecordsetObject : AdoObject
                     MappedProviderError? mapped = AdoSqlErrors.TryMap(af, isSavedQuery: false, out _, _source, isConnectionExecuteAction: false, session: session.Core);
                     if (mapped is { } pe)
                     {
+                        if (af.Number == 3022
+                            && session.Transactions.Depth == 0
+                            && session.Profile.IsAce
+                            && actionSyntax is { Kind: ActionKind.InsertValues })
+                        {
+                            ActionOutcome committedRefusal = ActionExecutor.Execute(
+                                _source,
+                                session.Sql,
+                                options: 128,
+                                parameters: null,
+                                source: ActionErrorSource.Ado,
+                                acceptsFailure: acceptsProbeFailure,
+                                abortOnSuccess: false);
+                            if (committedRefusal.Failure is not { } cf)
+                            {
+                                return CallResult.Fail(Failure.NotModelled(
+                                    "NotModelled.AdoRecordsetOpenAction",
+                                    "Action SQL in Recordset.Open unexpectedly succeeded during duplicate-key side-effect commit"));
+                            }
+                            if (session.TryLinkedTargetRefusal(cf, out Failure? linkedCommitRefusal))
+                            {
+                                return CallResult.Fail(linkedCommitRefusal!);
+                            }
+                            if (cf.IsNotModelled)
+                            {
+                                return CallResult.Fail(Failure.NotModelled(
+                                    cf.NotModelled!,
+                                    cf.Message));
+                            }
+                            MappedProviderError? committedMapped = AdoSqlErrors.TryMap(cf, isSavedQuery: false, out _, _source, isConnectionExecuteAction: false, session: session.Core);
+                            if (committedMapped is not { } committedPe)
+                            {
+                                return CallResult.Fail(Failure.NotModelled(
+                                    "NotModelled.AdoRecordsetOpenAction",
+                                    $"Action SQL in Recordset.Open failed with unmapped error {cf.Number} during side-effect commit"));
+                            }
+                            pe = committedPe;
+                        }
                         _activeConnection.EmitWillExecute(originalSource, _requestedCursorType, _requestedLockType, rawOptions, sourceCommand, this);
                         FieldsCollection.RecordFailedOpen(null);
                         ReportProviderError(pe);
@@ -8735,6 +8783,36 @@ internal sealed unsafe class RecordsetObject : AdoObject
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.AdoRecordsetOpenAction",
                 "Action SQL in Recordset.Open (only the failing case is recorded in r-ado-1b/errors-by-route #49-50)"));
+
+            static bool AssignsExplicitAutoNumber(AdoOpenSession s, ActionSyntax? syntax)
+            {
+                if (syntax is not { Kind: ActionKind.InsertValues, TargetName: { Length: > 0 } targetName })
+                {
+                    return false;
+                }
+                TableDefinition? table = s.Sql.Table(targetName);
+                if (table is null)
+                {
+                    return false;
+                }
+                ColumnDescriptor? autoCol = table.Columns.FirstOrDefault(static c => c.IsAutoNumber);
+                if (autoCol is null)
+                {
+                    return false;
+                }
+                if (syntax.TargetColumns is null)
+                {
+                    return true;
+                }
+                foreach (string colName in syntax.TargetColumns)
+                {
+                    if (string.Equals(colName, autoCol.Name, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
         }
 
         bool isClient = effectiveLoc == 3;
@@ -11461,6 +11539,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
 internal sealed unsafe class RecordObject : AdoObject
 {
     private const int HResultDbNotFound = unchecked((int)0x80040E19);
+    private const int HResultDbNoLocale = unchecked((int)0x80040E41);
     private static readonly Guid IidRow = new("0C733AB1-2A1C-11CE-ADE5-00AA0044773D");
 
     private static readonly InterfaceDecl Decl = AdoTypes.Record;
@@ -11529,7 +11608,8 @@ internal sealed unsafe class RecordObject : AdoObject
                 && !Directory.Exists(urlOrPath))
             {
                 // evidence/r-ado-stream-record-adox/ado-record-and-mspersist-edges-accdb (0aa3112f59.a1 seq 20):
-                // Record.Open(missing file path) -> 0x80040E19 (DB_E_NOTFOUND), absent Source, IID_IRow.
+                // Record.Open(missing file path) -> 0x80040E19 (DB_E_NOTFOUND), absent Source, IID_IRow,
+                // IErrorInfo GetSource/GetHelpFile/GetHelpContext = 0x80040E41 (DB_E_NOLOCALE).
                 return CallResult.Fail(new Failure(
                     FailureKind.Ado,
                     HResultDbNotFound,
@@ -11539,6 +11619,7 @@ internal sealed unsafe class RecordObject : AdoObject
                     PublishesErrorInfo = true,
                     NullExcepSource = true,
                     ErrorInfoIid = IidRow,
+                    ErrorInfoMissingGetterHResult = HResultDbNoLocale,
                 });
             }
         }

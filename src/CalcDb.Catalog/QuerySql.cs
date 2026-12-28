@@ -73,10 +73,12 @@ public static class QuerySql
     private static RenderedSql Union(SavedQuery q)
     {
         QueryRow[] fragments = [.. q.Role(QueryAttributes.Source)];
+        // evidence/r-q114-engine-edges/querydef-complex-shapes-accdb (e2b8846bfb.a1 QUnionParams):
+        // UNION queries may declare PARAMETERS (Attribute=2) rendered on the leading line.
         if (fragments is not [{ Name2: "X7YZ_____1", Expression: { } first }, { Name2: "X7YZ_____2", Expression: { } second }]
-            || q.Rows.Any(r => r.Attribute is not (QueryAttributes.Start or QueryAttributes.End or QueryAttributes.Type or QueryAttributes.Source or QueryAttributes.Options or QueryAttributes.OrderBy)))
+            || q.Rows.Any(r => r.Attribute is not (QueryAttributes.Start or QueryAttributes.End or QueryAttributes.Parameter or QueryAttributes.Type or QueryAttributes.Source or QueryAttributes.Options or QueryAttributes.OrderBy)))
         {
-            return RenderedSql.Refuse("a UNION whose rows are not exactly the two fragment slots, options, and ORDER BY");
+            return RenderedSql.Refuse("a UNION whose rows are not exactly the two fragment slots, parameters, options, and ORDER BY");
         }
         short options = Options(q, out string? optionFailure);
         if (optionFailure is not null || (options & ~(Star | Distinct)) != 0)
@@ -87,6 +89,10 @@ public static class QuerySql
         string firstTrimmed = first.TrimEnd(' ');
         string joiner = (options & Distinct) != 0 ? "UNION " : "UNION ALL ";
         var sql = new StringBuilder();
+        if (Parameters(q, sql) is { } parameterFailure)
+        {
+            return RenderedSql.Refuse(parameterFailure);
+        }
         sql.Append(firstTrimmed);
         if (!firstTrimmed.EndsWith('\n') && !firstTrimmed.EndsWith('\r'))
         {
@@ -159,7 +165,6 @@ public static class QuerySql
                     string? tableStarSource = family == QueryFamily.Select
                         && !q.Role(QueryAttributes.Parameter).Any()
                         && !q.Role(QueryAttributes.Join).Any()
-                        && !q.Role(QueryAttributes.Where).Any()
                         && !q.Role(QueryAttributes.GroupBy).Any()
                         && !q.Role(QueryAttributes.Having).Any()
                         && q.Role(QueryAttributes.Source).ToArray() is [{ Name1: { } singleSourceName, Name2: null, Expression: null }]
@@ -244,13 +249,21 @@ public static class QuerySql
                     {
                         // evidence/r-q84-ready-gate/createquerydef-multi-groupby-update-distinctrow-and-diamond-join-accdb
                         // (b7e897c326.a1 call 51[5].2 qUpdJoinDistinctRow): UPDATE DISTINCTROW A INNER JOIN B ON ... SET ...
-                        if (options != DistinctRow
-                            || joins is not [{ Flag: 1 }]
+                        // evidence/r-q114-engine-edges/querydef-complex-shapes-accdb (e2b8846bfb.a1 QJoinedUpd, QJoinedUpdLeft):
+                        // plain UPDATE A INNER/LEFT JOIN B ON ... SET ... (options=0, no PARAMETERS/GROUP BY/HAVING/ORDER BY).
+                        bool distinctRowInner = options == DistinctRow && joins is [{ Flag: 1 }];
+                        bool plainInnerOrLeft = options == 0
+                            && joins is [{ Flag: 1 or 2 }]
+                            && !q.Role(QueryAttributes.Parameter).Any()
+                            && !q.Role(QueryAttributes.GroupBy).Any()
+                            && !q.Role(QueryAttributes.Having).Any()
+                            && !q.Role(QueryAttributes.OrderBy).Any();
+                        if ((!distinctRowInner && !plainInnerOrLeft)
                             || sources.Length != 2
                             || sources.Any(s => s.Name1 is null || s.Name2 is not null || s.Expression is not null)
                             || ReduceJoinTree(sources, joins, out string? joinedTarget) is not null)
                         {
-                            return RenderedSql.Refuse("an UPDATE other than assignments to one table or DISTINCTROW INNER JOIN");
+                            return RenderedSql.Refuse("an UPDATE other than assignments to one table, DISTINCTROW INNER JOIN, or plain INNER/LEFT JOIN");
                         }
                         targetSql = joinedTarget!;
                     }
@@ -289,7 +302,7 @@ public static class QuerySql
             default:
                 return RenderedSql.Refuse($"the {family} family");
         }
-        return Tail(q, sql, from: true, family, ownerAccess);
+        return Tail(q, sql, from: true, family, ownerAccess, selectOptions);
     }
 
     private static string? Parameters(SavedQuery q, StringBuilder sql)
@@ -380,16 +393,38 @@ public static class QuerySql
             if (outputs.Length != 0)
             {
                 // evidence/r-q84-ready-gate/createquerydef-multi-groupby-update-distinctrow-and-diamond-join-accdb
-                // (b7e897c326.a1 call 51[3].2 qTableStarPlusStar): Attribute=6 Output("Doctors.*") + Attribute=3 Options(Flag=1)
-                // renders as "SELECT Doctors.*, *".
-                if (tableStarSource is not null
-                    && options == Star
-                    && outputs is [{ Expression: { } starExpr, Name1: null, Name2: null }]
-                    && starExpr.Length > 2
-                    && starExpr.EndsWith(".*", StringComparison.Ordinal)
-                    && string.Equals(starExpr[..^2], tableStarSource, StringComparison.OrdinalIgnoreCase))
+                // (b7e897c326.a1 call 51[3].2 qTableStarPlusStar) and
+                // evidence/r-q114-engine-edges/querydef-complex-shapes-accdb (e2b8846bfb.a1 QMixedStarExpr, QMixedStarWhere):
+                // single-table plain SELECT with Options=Star (0x0001) and extra outputs renders outputs followed by ", *";
+                // any "T.*" output must be unaliased and match the single FROM table name.
+                if (tableStarSource is not null && options == Star)
                 {
-                    sql.Append(starExpr).Append(", *");
+                    for (int i = 0; i < outputs.Length; i++)
+                    {
+                        QueryRow o = outputs[i];
+                        if (o.Expression is null)
+                        {
+                            return "an output row without an expression";
+                        }
+                        if (o.Expression.EndsWith(".*", StringComparison.Ordinal))
+                        {
+                            if (o.Name1 is not null
+                                || o.Expression.Length <= 2
+                                || !string.Equals(o.Expression[..^2], tableStarSource, StringComparison.OrdinalIgnoreCase))
+                            {
+                                return "SELECT * with further outputs (not observed)";
+                            }
+                        }
+                    }
+                    for (int i = 0; i < outputs.Length; i++)
+                    {
+                        if (i > 0)
+                        {
+                            sql.Append(", ");
+                        }
+                        sql.Append(Projection(outputs[i]));
+                    }
+                    sql.Append(", *");
                     return null;
                 }
                 return "SELECT * with further outputs (not observed)";
@@ -415,11 +450,11 @@ public static class QuerySql
     private static string Projection(QueryRow output) => output.Name1 is { } alias ? $"{output.Expression} AS {QuoteIdentifier(alias)}" : output.Expression!;
 
     /// <summary>FROM, WHERE, GROUP BY, HAVING, PIVOT, ORDER BY, and optional WITH OWNERACCESS OPTION, then the closing semicolon.</summary>
-    private static RenderedSql Tail(SavedQuery q, StringBuilder sql, bool from, QueryFamily family, bool ownerAccess = false)
+    private static RenderedSql Tail(SavedQuery q, StringBuilder sql, bool from, QueryFamily family, bool ownerAccess = false, short selectOptions = 0)
     {
         if (from)
         {
-            if (From(q, sql, family) is { } fromFailure)
+            if (From(q, sql, family, selectOptions) is { } fromFailure)
             {
                 return RenderedSql.Refuse(fromFailure);
             }
@@ -480,7 +515,7 @@ public static class QuerySql
         return RenderedSql.Of(sql.ToString());
     }
 
-    private static string? From(SavedQuery q, StringBuilder sql, QueryFamily family)
+    private static string? From(SavedQuery q, StringBuilder sql, QueryFamily family, short selectOptions)
     {
         QueryRow[] sources = [.. q.Role(QueryAttributes.Source)];
         QueryRow[] joins = [.. q.Role(QueryAttributes.Join)];
@@ -509,7 +544,20 @@ public static class QuerySql
         }
         if (sources.Any(s => s.Name1 is null))
         {
-            return "a derived-table source inside a JOIN (not observed)";
+            // evidence/r-q114-engine-edges/querydef-complex-shapes-accdb (e2b8846bfb.a1 QSubqJoined):
+            // plain SELECT (options=0, no PARAMETERS/GROUP BY/HAVING) with a 2-source INNER JOIN including a derived table.
+            bool recordedDerivedInnerJoin = family == QueryFamily.Select
+                && selectOptions == 0
+                && !q.Role(QueryAttributes.Parameter).Any()
+                && !q.Role(QueryAttributes.GroupBy).Any()
+                && !q.Role(QueryAttributes.Having).Any()
+                && sources.Length == 2
+                && sources.Count(s => s.Name1 is null) == 1
+                && joins is [{ Flag: 1 }];
+            if (!recordedDerivedInnerJoin)
+            {
+                return "a derived-table source inside a JOIN (not observed)";
+            }
         }
         if (ReduceJoinTree(sources, joins, out string? joinSql, allowTwoPredicateInnerJoin: family == QueryFamily.Select) is { } joinFailure)
         {

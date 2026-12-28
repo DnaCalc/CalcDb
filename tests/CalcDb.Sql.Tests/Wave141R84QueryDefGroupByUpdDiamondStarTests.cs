@@ -339,26 +339,28 @@ public sealed class Wave141R84QueryDefGroupByUpdDiamondStarTests
             Row(QueryAttributes.Options, flag: 2),
         ]);
 
-        // 2. Joined UPDATE without DISTINCTROW -> refused.
-        AssertQuerySqlRefused(db, ts, "qBadUpdJoinNoDr", QueryFamily.Update,
+        // 2. Joined UPDATE with RIGHT JOIN (Flag=3) -> refused (plain INNER/LEFT JOIN is now admitted by
+        //    evidence/r-q114-engine-edges/querydef-complex-shapes-accdb e2b8846bfb.a1 QJoinedUpd / QJoinedUpdLeft).
+        AssertQuerySqlRefused(db, ts, "qBadUpdRightJoin", QueryFamily.Update,
         [
             Row(QueryAttributes.Start, flag: 0),
             Row(QueryAttributes.End),
             Row(QueryAttributes.Type, flag: 4),
-            Row(QueryAttributes.Join, flag: 1, name1: "Doctors", name2: "Appointments", expression: "Doctors.DoctorId = Appointments.DoctorId"),
+            Row(QueryAttributes.Join, flag: 3, name1: "Doctors", name2: "Appointments", expression: "Doctors.DoctorId = Appointments.DoctorId"),
             Row(QueryAttributes.Source, name1: "Doctors"),
             Row(QueryAttributes.Source, name1: "Appointments"),
             Row(QueryAttributes.Output, flag: 0, name2: "Appointments.Status", expression: "3"),
         ]);
 
-        // 3. SELECT with Star + non-table.* output -> refused.
-        AssertQuerySqlRefused(db, ts, "qBadStarCol", QueryFamily.Select,
+        // 3. SELECT DISTINCT with Star + extra output (Flag=3) -> refused (plain Options=Star with extra outputs
+        //    is now admitted by evidence/r-q114-engine-edges/querydef-complex-shapes-accdb e2b8846bfb.a1 QMixedStarExpr).
+        AssertQuerySqlRefused(db, ts, "qBadDistinctStarCol", QueryFamily.Select,
         [
             Row(QueryAttributes.Start, flag: 0),
             Row(QueryAttributes.End),
             Row(QueryAttributes.Output, flag: 0, expression: "Doctors.DoctorId"),
             Row(QueryAttributes.Source, name1: "Doctors"),
-            Row(QueryAttributes.Options, flag: 1),
+            Row(QueryAttributes.Options, flag: 3),
         ]);
 
         // 3b. SELECT with Star + mismatched table.* qualifier -> refused (Gate 4 Finding 3).
