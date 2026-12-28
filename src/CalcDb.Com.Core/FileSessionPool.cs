@@ -733,6 +733,15 @@ public sealed class InProcessFileCoordinator
         }
     }
 
+    /// <summary>O(1) check whether <paramref name="reader"/> has any queued externally modified pages (Wave 7: COM-02/ISAM-02).</summary>
+    internal bool HasPendingExternallyModifiedPages(ComDatabaseSession reader)
+    {
+        lock (_gate)
+        {
+            return _sessionPendingPages.TryGetValue(reader, out HashSet<ulong>? pending) && pending.Count > 0;
+        }
+    }
+
     internal ulong[] TakeExternallyModifiedPages(
         ComDatabaseSession reader,
         IReadOnlyCollection<ulong>? filterPages,

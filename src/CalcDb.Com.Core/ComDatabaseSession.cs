@@ -2197,13 +2197,20 @@ public sealed class ComDatabaseSession : IPublicationTarget
         {
             return;
         }
+        RefreshExternallyModifiedPages(filterPages: [0UL, 1UL]);
+        // O(1) idle fast path (Wave 7: COM-02/ISAM-02): after refreshing pages 0/1 (which also runs
+        // DetectExternalOsWrite and syncs DiskExtentPages), if neither the in-process coordinator nor
+        // the external-OS watcher has any pending modified pages, skip enumerating table/index/LVAL usage maps.
+        if (!_fileCoordinator.HasPendingExternallyModifiedPages(this)
+            && (Exclusive || _file is null || !TrySnapshotPendingExternalRefreshEpoch(out _)))
+        {
+            return;
+        }
         if (string.IsNullOrWhiteSpace(targetTableName)
             || Catalog.LocalTables(Format).FirstOrDefault(e => CatalogRelationshipContext.NamesEqual(e.Name, targetTableName)) is not { } entry)
         {
-            RefreshExternallyModifiedPages(filterPages: [0UL, 1UL]);
             return;
         }
-        RefreshExternallyModifiedPages(filterPages: [0UL, 1UL]);
         // Walk and refresh the full TableDef continuation chain BEFORE decoding Definition(entry) so multi-segment
         // TableDefs never decode a fresh first segment concatenated with stale continuation segments (BUG-CRB-068).
         bool refreshedTableDef = RefreshTableDefChain((uint)entry.Id);
@@ -4002,10 +4009,10 @@ public sealed class ComDatabaseSession : IPublicationTarget
         }
         var source = new PageSource(Cache, overlay);
         ulong extent = overlay is null ? PageCount : PageAllocator.ExtentOf(Cache, PageCount, overlay);
-        if (UsageMaps.Pages(source, Format, table.FreeMap, extent, out _) is { Count: > 0 } freePages)
+        if (UsageMaps.TryFirstPage(source, Format, table.FreeMap, extent, out uint firstPage, out _) && firstPage != 0)
         {
-            pageNumber = freePages[0];
-            return pageNumber != 0;
+            pageNumber = firstPage;
+            return true;
         }
         return false;
     }

@@ -133,6 +133,10 @@ internal sealed class UnpublishedChanges
                 IReadOnlyList<ExplicitFrame> frames = w.Frames;
                 for (int i = 0; i < frames.Count; i++)
                 {
+                    if (readsOverlayOf is not null && !frames[i].HasChangeOutsideOverlay(readsOverlayOf))
+                    {
+                        continue;
+                    }
                     if (Touches(frames[i].AcceptedChanges, file, table, own, readsOverlayOf))
                     {
                         return true;

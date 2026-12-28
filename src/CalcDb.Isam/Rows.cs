@@ -377,6 +377,231 @@ public static class UsageMaps
     }
 
     /// <summary>
+    /// Streaming lookup for the lowest page number set in <paramref name="map"/> without allocating a page list
+    /// (Wave 7: ISAM-02/COM-02). Validates the full map declaration and every reference bitmap block identically to
+    /// <see cref="Pages"/> before returning <see langword="true"/>.
+    /// </summary>
+    public static bool TryFirstPage(PageSource cache, FormatDescriptor d, RowLocator map, ulong pageCount, out uint firstPage, out TraversalFailure? failure)
+    {
+        firstPage = 0;
+        failure = null;
+        var at = RowId.From(map);
+        MapDeclaration? decl;
+        using (PinLeaseResult pin = cache.PinLease(map.Page))
+        {
+            if (!pin.Succeeded)
+            {
+                failure = new TraversalFailure($"map page {map.Page} could not be pinned", at);
+                return false;
+            }
+            SlotView? slot = DataPages.CheckedSlot(pin.Bytes, map.Row, d, out string? slotFailure);
+            if (slot is not { } s)
+            {
+                failure = new TraversalFailure("map declaration: " + slotFailure, at);
+                return false;
+            }
+            decl = MapDeclaration.Decode(pin.Bytes.Slice(s.Start, s.Length), d, out string? declFailure);
+            if (decl is null)
+            {
+                failure = new TraversalFailure("map declaration: " + declFailure, at);
+                return false;
+            }
+        }
+        if (decl.IsInline)
+        {
+            return TryFirstBitmapPage(decl.InlineBitmap, decl.InlineBase, pageCount, out firstPage);
+        }
+        long perBitmap = (long)(d.PageSize - d.Map.BitmapPageBodyOffset) * 8;
+        HashSet<uint>? seenBitmaps = decl.BitmapPages.Count > 1 ? [] : null;
+        bool found = false;
+        for (int block = 0; block < decl.BitmapPages.Count; block++)
+        {
+            uint bitmapPage = decl.BitmapPages[block];
+            if (bitmapPage == 0)
+            {
+                continue;
+            }
+            if (bitmapPage == map.Page)
+            {
+                firstPage = 0;
+                failure = new TraversalFailure($"usage map references its own map page {bitmapPage} as a bitmap page", at);
+                return false;
+            }
+            if (seenBitmaps is not null && !seenBitmaps.Add(bitmapPage))
+            {
+                firstPage = 0;
+                failure = new TraversalFailure($"usage map references duplicate bitmap page {bitmapPage}", at);
+                return false;
+            }
+            if (bitmapPage >= pageCount)
+            {
+                firstPage = 0;
+                failure = new TraversalFailure($"bitmap page {bitmapPage} is beyond the file", at);
+                return false;
+            }
+            using PinLeaseResult pin = cache.PinLease(bitmapPage);
+            if (!pin.Succeeded)
+            {
+                firstPage = 0;
+                failure = new TraversalFailure($"bitmap page {bitmapPage} could not be pinned", at);
+                return false;
+            }
+            if (!HasValidBitmapHeader(pin.Bytes, d))
+            {
+                firstPage = 0;
+                failure = new TraversalFailure($"bitmap page {bitmapPage} does not carry a valid 0x05/0x01 usage-map bitmap header", at);
+                return false;
+            }
+            if (!found && TryFirstBitmapPage(pin.Bytes[d.Map.BitmapPageBodyOffset..], block * perBitmap, pageCount, out uint candidate))
+            {
+                firstPage = candidate;
+                found = true;
+            }
+        }
+        return found;
+    }
+
+    /// <summary>
+    /// Validates <paramref name="map"/> identically to <see cref="Pages"/> (including map locator, every reference
+    /// bitmap block, duplicate/self-reference checks, headers, and extent bounds) without allocating a page list, and
+    /// reports whether <paramref name="targetPage"/> is a member within <paramref name="pageCount"/> (Wave 7: SQL-13).
+    /// </summary>
+    public static bool TryContainsValidatedPage(
+        PageSource cache,
+        FormatDescriptor d,
+        RowLocator map,
+        ulong pageCount,
+        uint targetPage,
+        out bool contains,
+        out TraversalFailure? failure)
+    {
+        contains = false;
+        failure = null;
+        var at = RowId.From(map);
+        MapDeclaration? decl;
+        using (PinLeaseResult pin = cache.PinLease(map.Page))
+        {
+            if (!pin.Succeeded)
+            {
+                failure = new TraversalFailure($"map page {map.Page} could not be pinned", at);
+                return false;
+            }
+            SlotView? slot = DataPages.CheckedSlot(pin.Bytes, map.Row, d, out string? slotFailure);
+            if (slot is not { } s)
+            {
+                failure = new TraversalFailure("map declaration: " + slotFailure, at);
+                return false;
+            }
+            decl = MapDeclaration.Decode(pin.Bytes.Slice(s.Start, s.Length), d, out string? declFailure);
+            if (decl is null)
+            {
+                failure = new TraversalFailure("map declaration: " + declFailure, at);
+                return false;
+            }
+        }
+        if (decl.IsInline)
+        {
+            if ((ulong)targetPage < pageCount && targetPage >= decl.InlineBase)
+            {
+                long bit = targetPage - decl.InlineBase;
+                int byteOffset = (int)(bit / 8);
+                contains = byteOffset >= 0 && byteOffset < decl.InlineBitmap.Length
+                    && (decl.InlineBitmap[byteOffset] & (1 << (int)(bit % 8))) != 0;
+            }
+            return true;
+        }
+        long perBitmap = (long)(d.PageSize - d.Map.BitmapPageBodyOffset) * 8;
+        int targetBlock = (ulong)targetPage < pageCount ? (int)(targetPage / perBitmap) : -1;
+        HashSet<uint>? seenBitmaps = decl.BitmapPages.Count > 1 ? [] : null;
+        for (int block = 0; block < decl.BitmapPages.Count; block++)
+        {
+            uint bitmapPage = decl.BitmapPages[block];
+            if (bitmapPage == 0)
+            {
+                continue;
+            }
+            if (bitmapPage == map.Page)
+            {
+                failure = new TraversalFailure($"usage map references its own map page {bitmapPage} as a bitmap page", at);
+                return false;
+            }
+            if (seenBitmaps is not null && !seenBitmaps.Add(bitmapPage))
+            {
+                failure = new TraversalFailure($"usage map references duplicate bitmap page {bitmapPage}", at);
+                return false;
+            }
+            if (bitmapPage >= pageCount)
+            {
+                failure = new TraversalFailure($"bitmap page {bitmapPage} is beyond the file", at);
+                return false;
+            }
+            using PinLeaseResult pin = cache.PinLease(bitmapPage);
+            if (!pin.Succeeded)
+            {
+                failure = new TraversalFailure($"bitmap page {bitmapPage} could not be pinned", at);
+                return false;
+            }
+            if (!HasValidBitmapHeader(pin.Bytes, d))
+            {
+                failure = new TraversalFailure($"bitmap page {bitmapPage} does not carry a valid 0x05/0x01 usage-map bitmap header", at);
+                return false;
+            }
+            if (block == targetBlock)
+            {
+                ReadOnlySpan<byte> body = pin.Bytes[d.Map.BitmapPageBodyOffset..];
+                long bit = targetPage % perBitmap;
+                int byteOffset = (int)(bit / 8);
+                contains = byteOffset < body.Length && (body[byteOffset] & (1 << (int)(bit % 8))) != 0;
+            }
+        }
+        return true;
+    }
+
+    private static bool TryFirstBitmapPage(ReadOnlySpan<byte> bitmap, long basePage, ulong pageCount, out uint firstPage)
+    {
+        firstPage = 0;
+        if (basePage < 0 || (ulong)basePage >= pageCount)
+        {
+            return false;
+        }
+        long maxBits = bitmap.Length * 8L;
+        ulong available = pageCount - (ulong)basePage;
+        long limitBits = available < (ulong)maxBits ? (long)available : maxBits;
+        int fullBytes = (int)((limitBits + 7) / 8);
+        int byteIdx = 0;
+        while (byteIdx + 8 <= fullBytes)
+        {
+            ulong word = BinaryPrimitives.ReadUInt64LittleEndian(bitmap.Slice(byteIdx, 8));
+            if (word != 0)
+            {
+                long page = basePage + (byteIdx * 8L) + BitOperations.TrailingZeroCount(word);
+                if ((ulong)page < pageCount)
+                {
+                    firstPage = (uint)page;
+                    return true;
+                }
+                return false;
+            }
+            byteIdx += 8;
+        }
+        for (; byteIdx < fullBytes; byteIdx++)
+        {
+            uint b = bitmap[byteIdx];
+            if (b != 0)
+            {
+                long page = basePage + (byteIdx * 8L) + BitOperations.TrailingZeroCount(b);
+                if ((ulong)page < pageCount)
+                {
+                    firstPage = (uint)page;
+                    return true;
+                }
+                return false;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
     /// Whether <paramref name="page"/>'s membership bit is set in <paramref name="map"/>, without allocating a full page
     /// list (zero-alloc on inline maps; R-CURSOR-1 DeletedRecord after page release). Reports the indirect bitmap page in
     /// <paramref name="bitmapPage"/> when a reference map was checked so overlay bindings can detect bitmap changes.

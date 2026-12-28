@@ -2641,17 +2641,19 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
         {
             return NotWritten("file page count is not supplied for delete usage-map check");
         }
-        IReadOnlyList<uint>? owned = UsageMaps.Pages(Seen(seen), _d, _table.OwnedMap, ExtentOf(seen), out TraversalFailure? ownedFailure);
-        if (owned is null)
+        // Full-validation bitmap membership check without page-list allocation for non-emptying deletes (Wave 7: SQL-13/ISAM-09);
+        // full page-list enumeration is deferred until emptiesPage == true.
+        PageSource seenSource = Seen(seen);
+        ulong extent = ExtentOf(seen);
+        if (!UsageMaps.TryContainsValidatedPage(seenSource, _d, _table.OwnedMap, extent, root.Page, out _, out TraversalFailure? ownedCheckFailure))
         {
-            return NotWritten($"owned map cannot be read: {ownedFailure?.Predicate}");
+            return NotWritten($"owned map cannot be read: {ownedCheckFailure?.Predicate}");
         }
-        IReadOnlyList<uint>? freePages = UsageMaps.Pages(Seen(seen), _d, _table.FreeMap, ExtentOf(seen), out TraversalFailure? freeFailure);
-        if (freePages is null)
+        if (!UsageMaps.TryContainsValidatedPage(seenSource, _d, _table.FreeMap, extent, root.Page, out bool inFreeMap, out TraversalFailure? freeCheckFailure))
         {
-            return NotWritten($"FreeMap cannot be read: {freeFailure?.Predicate}");
+            return NotWritten($"FreeMap cannot be read: {freeCheckFailure?.Predicate}");
         }
-        using PagePin? dataPin = Seen(seen).Pin(root.Page).Pin;
+        using PagePin? dataPin = seenSource.Pin(root.Page).Pin;
         if (dataPin is null)
         {
             return NotWritten($"data page {root.Page} could not be pinned");
@@ -2717,6 +2719,16 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
         bool releasePage = false;
         if (emptiesPage)
         {
+            IReadOnlyList<uint>? owned = UsageMaps.Pages(seenSource, _d, _table.OwnedMap, ExtentOf(seen), out TraversalFailure? ownedFailure);
+            if (owned is null)
+            {
+                return NotWritten($"owned map cannot be read: {ownedFailure?.Predicate}");
+            }
+            IReadOnlyList<uint>? freePages = UsageMaps.Pages(seenSource, _d, _table.FreeMap, ExtentOf(seen), out TraversalFailure? freeFailure);
+            if (freePages is null)
+            {
+                return NotWritten($"FreeMap cannot be read: {freeFailure?.Predicate}");
+            }
             if (owned.Count == 0 || !owned.Contains(root.Page))
             {
                 return NotWritten($"data page {root.Page} is not in the table's owned map");
@@ -2772,7 +2784,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
             {
                 return NotWritten($"released data page {root.Page} leaves the owned map: {ownClearFailure}");
             }
-            if (freePages.Contains(root.Page))
+            if (inFreeMap)
             {
                 if (!TryApplyMapBit(_table.FreeMap, root.Page, seen, edits, allocator: null, out string? freeClearFailure, member: false))
                 {
@@ -2784,7 +2796,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
                 AddUnique(footprint, new LockResource(edits[ei].Page, LockPurpose.Map));
             }
         }
-        else if (!freePages.Contains(root.Page))
+        else if (!inFreeMap)
         {
             // A kept page outside the FreeMap rejoins it when one of its rows is deleted (evidence/r-q16-overflow/room-middle-grow-row2-plus-30,
             // noroom-middle-room-last-grow-row2-plus-30; evidence/r-q20-delete-pages/slot-delete-*, where-empty-first, where-empty-middle,

@@ -450,6 +450,45 @@ public sealed class ExplicitFrame
 
     internal int UnwrittenCount { get; set; }
 
+    private PageCache? _singlePhysicalFile;
+    private bool _hasMultiplePhysicalFiles;
+
+    internal void NotePhysicalFile(PageCache? file)
+    {
+        if (file is null || _hasMultiplePhysicalFiles)
+        {
+            return;
+        }
+        if (_singlePhysicalFile is null)
+        {
+            _singlePhysicalFile = file;
+        }
+        else if (!ReferenceEquals(_singlePhysicalFile, file))
+        {
+            _hasMultiplePhysicalFiles = true;
+        }
+    }
+
+    internal void MergePhysicalFilesFrom(ExplicitFrame child)
+    {
+        if (child._hasMultiplePhysicalFiles)
+        {
+            _hasMultiplePhysicalFiles = true;
+        }
+        else if (child._singlePhysicalFile is { } cf)
+        {
+            NotePhysicalFile(cf);
+        }
+    }
+
+    /// <summary>
+    /// O(1) check whether this frame contains any accepted change not already readable through
+    /// <paramref name="readable"/>'s live workspace overlay (Wave 7: COM-03).
+    /// </summary>
+    public bool HasChangeOutsideOverlay(PageCache readable) =>
+        Changes.Count > 0
+        && (UnwrittenCount > 0 || _hasMultiplePhysicalFiles || !ReferenceEquals(_singlePhysicalFile, readable));
+
     internal int StatementCount { get; set; }
 
     internal bool HasNonInsertSelectWork { get; set; }
@@ -787,7 +826,9 @@ public sealed class ExplicitFrame
         GlobalMapAllocatedCaches is { Count: > 0 } ? [.. GlobalMapAllocatedCaches] : null,
         InitialExplicitCounters is { Count: > 0 } ? new Dictionary<AutoNumberCounter, long>(InitialExplicitCounters, ReferenceEqualityComparer.Instance) : null,
         PendingCounterReseed,
-        LockedDataPages is { Count: > 0 } ? [.. LockedDataPages] : null);
+        LockedDataPages is { Count: > 0 } ? [.. LockedDataPages] : null,
+        _singlePhysicalFile,
+        _hasMultiplePhysicalFiles);
 
     internal void RestoreCheckpoint(StatementFrameCheckpoint checkpoint)
     {
@@ -796,6 +837,8 @@ public sealed class ExplicitFrame
             Changes.RemoveRange(checkpoint.ChangesCount, Changes.Count - checkpoint.ChangesCount);
         }
         UnwrittenCount = checkpoint.UnwrittenCount;
+        _singlePhysicalFile = checkpoint.SinglePhysicalFile;
+        _hasMultiplePhysicalFiles = checkpoint.HasMultiplePhysicalFiles;
         StatementCount = checkpoint.StatementCount;
         HasNonInsertSelectWork = checkpoint.HasNonInsertSelectWork;
         ConsumedAutoNumbers = checkpoint.ConsumedAutoNumbers is null
@@ -827,7 +870,9 @@ internal sealed record StatementFrameCheckpoint(
     HashSet<PageCache>? GlobalMapAllocatedCaches,
     Dictionary<AutoNumberCounter, long>? InitialExplicitCounters,
     (AutoNumberCounter Counter, long Value)? PendingCounterReseed,
-    HashSet<(PageCache Cache, ulong Page)>? LockedDataPages);
+    HashSet<(PageCache Cache, ulong Page)>? LockedDataPages,
+    PageCache? SinglePhysicalFile,
+    bool HasMultiplePhysicalFiles);
 
 /// <summary>
 /// The AutoNumber a transaction level consumed in one table (R-FMT-2 Generated values), persisted to TableDef 0x14 by
@@ -3266,6 +3311,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             // into the parent, which keeps its own earlier before-images (F-54: A17=7 survives, B21=100 is adopted).
             ExplicitFrame parent = _frames[^1];
             parent.Changes.AddRange(top.Changes);
+            parent.MergePhysicalFilesFrom(top);
             if (top.GlobalMapAllocatedCaches is { Count: > 0 } childGlobalAllocs)
             {
                 (parent.GlobalMapAllocatedCaches ??= []).UnionWith(childGlobalAllocs);
@@ -9160,6 +9206,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         {
             ExplicitFrame frame = _frames[^1];
             frame.Changes.Add(change);
+            frame.NotePhysicalFile(change.Physical?.File);
             if (change.Physical is { } changePhys && AllocatesGlobalMapPage(changePhys))
             {
                 (frame.GlobalMapAllocatedCaches ??= []).Add(changePhys.File);
