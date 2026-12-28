@@ -4110,8 +4110,55 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
         return edits;
     }
 
-    private byte[]? ReadEffectivePage(uint page, PrivateOverlay? seen, IReadOnlyList<PageEdit>? pendingEdits)
+    /// <summary>
+    /// Monotonically synced page-image cache over a growing <c>pendingEdits</c> list (Wave 6: FMT-07), turning O(K^2)
+    /// repeated map-page delta replays during chained LVAL writes into O(K).
+    /// </summary>
+    private sealed class EffectivePageCache
     {
+        public readonly Dictionary<uint, byte[]> Pages = [];
+        public int SyncedCount;
+
+        public void Sync(IReadOnlyList<PageEdit>? pendingEdits)
+        {
+            if (pendingEdits is null)
+            {
+                return;
+            }
+            if (pendingEdits.Count < SyncedCount)
+            {
+                Pages.Clear();
+                SyncedCount = 0;
+            }
+            for (int i = SyncedCount; i < pendingEdits.Count; i++)
+            {
+                PageEdit e = pendingEdits[i];
+                if (Pages.TryGetValue(e.Page, out byte[]? img))
+                {
+                    if (e.Delta is WholePage whole)
+                    {
+                        Pages[e.Page] = whole.Bytes.ToArray();
+                    }
+                    else
+                    {
+                        e.Delta.Apply(img);
+                    }
+                }
+            }
+            SyncedCount = pendingEdits.Count;
+        }
+    }
+
+    private byte[]? ReadEffectivePage(uint page, PrivateOverlay? seen, IReadOnlyList<PageEdit>? pendingEdits, EffectivePageCache? cache = null)
+    {
+        if (cache is not null)
+        {
+            cache.Sync(pendingEdits);
+            if (cache.Pages.TryGetValue(page, out byte[]? cached))
+            {
+                return cached;
+            }
+        }
         byte[]? bytes = null;
         if (pendingEdits is not null)
         {
@@ -4139,12 +4186,16 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
                 e.Delta.Apply(bytes);
             }
         }
-        if (bytes is not null)
+        if (bytes is null)
         {
-            return bytes;
+            using PagePin? basePin = Seen(seen).Pin(page).Pin;
+            bytes = basePin?.Bytes.ToArray();
         }
-        using PagePin? basePin = Seen(seen).Pin(page).Pin;
-        return basePin?.Bytes.ToArray();
+        if (bytes is not null && cache is not null)
+        {
+            cache.Pages[page] = bytes;
+        }
+        return bytes;
     }
 
     /// <summary>
@@ -4160,9 +4211,10 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
         List<PageEdit> edits,
         PageAllocator? allocator,
         out string? failure,
-        bool member = true)
+        bool member = true,
+        EffectivePageCache? effectiveCache = null)
     {
-        byte[]? mapBytes = ReadEffectivePage(map.Page, seen, edits);
+        byte[]? mapBytes = ReadEffectivePage(map.Page, seen, edits, effectiveCache);
         if (mapBytes is null)
         {
             failure = $"map page {map.Page} could not be pinned";
@@ -4240,7 +4292,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
         if (block < decl.BitmapPages.Count && decl.BitmapPages[block] != 0)
         {
             uint bmpPage = decl.BitmapPages[block];
-            byte[]? bmpBytes = ReadEffectivePage(bmpPage, seen, edits);
+            byte[]? bmpBytes = ReadEffectivePage(bmpPage, seen, edits, effectiveCache);
             if (bmpBytes is null)
             {
                 failure = $"bitmap page {bmpPage} could not be pinned";
@@ -4695,24 +4747,29 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
         }
         edits.AddRange(globalEdits);
         uint stamp = _ticks();
+        byte[] chunkRow = new byte[4 + chunkMax];
+        var effectiveCache = new EffectivePageCache();
         for (int i = 0; i < count; i++)
         {
             int start = i * chunkMax;
             int length = Math.Min(chunkMax, payload.Length - start);
-            byte[] row = new byte[4 + length];
             if (i + 1 < count)
             {
-                new RowLocator(pages[i + 1], 0).Encode(row.AsSpan(0, 4));
+                new RowLocator(pages[i + 1], 0).Encode(chunkRow.AsSpan(0, 4));
             }
-            payload.AsSpan(start, length).CopyTo(row.AsSpan(4));
+            else
+            {
+                chunkRow.AsSpan(0, 4).Clear();
+            }
+            payload.AsSpan(start, length).CopyTo(chunkRow.AsSpan(4, length));
             byte[] bytesOfPage = new byte[_d.PageSize];
             DataPages.InitializeLval(bytesOfPage, i == 0 ? stamp : 0, _d);
-            if (!DataPages.TryAppendRow(bytesOfPage, row, _d, out _, out failure, lval: true))
+            if (!DataPages.TryAppendRow(bytesOfPage, chunkRow.AsSpan(0, 4 + length), _d, out _, out failure, lval: true))
             {
                 return null;
             }
             edits.Add(new PageEdit(pages[i], new WholePage(bytesOfPage), PageRole.Data));
-            if (!TryApplyMapBit(maps.OwnedMap, pages[i], seen, edits, allocator, out failure))
+            if (!TryApplyMapBit(maps.OwnedMap, pages[i], seen, edits, allocator, out failure, effectiveCache: effectiveCache))
             {
                 failure = $"the long-value owned map: {failure}";
                 return null;

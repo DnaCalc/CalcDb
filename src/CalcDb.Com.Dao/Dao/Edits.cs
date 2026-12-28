@@ -632,34 +632,19 @@ internal static unsafe class DaoLongValueChunks
             {
                 return CallResult.Nothing;
             }
-            string chunk = new(Bstrs.Chars(incoming.Pointer));
-            if (chunkStarted && frame.Read(column) is { Succeeded: true, Value: { Kind: NativeKind.Text, Text: { } prev } })
+            EditOutcome outcome = frame.AppendMemoChunk(column, Bstrs.Chars(incoming.Pointer), chunkStarted);
+            if (outcome.Succeeded)
             {
-                chunk = prev + chunk;
+                markChunkStarted();
             }
-            nint bstr = Bstrs.FromUnits(chunk.Length, chunk, static (dest, s) => s.AsSpan().CopyTo(dest));
-            try
-            {
-                var v = new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = bstr };
-                EditOutcome outcome = frame.Assign(column, v, dt2Mode, allowEmptyBstrBinaryNull: true, allowDaoConversions: true);
-                if (outcome.Succeeded)
-                {
-                    markChunkStarted();
-                }
-                return EditPublication.Of(outcome);
-            }
-            finally
-            {
-                Bstrs.Free(bstr);
-            }
+            return EditPublication.Of(outcome);
         }
         else
         {
-            byte[]? appended;
+            ReadOnlySpan<byte> incomingSpan;
             if (vt == VarType.Bstr)
             {
-                ReadOnlySpan<byte> bstrBytes = Bstrs.Bytes(incoming.Pointer);
-                appended = bstrBytes.Length == 0 ? [] : bstrBytes.ToArray();
+                incomingSpan = Bstrs.Bytes(incoming.Pointer);
             }
             else if (vt == (VarType.Array | VarType.UI1))
             {
@@ -673,13 +658,13 @@ internal static unsafe class DaoLongValueChunks
                     return CallResult.Fail(Failure.NotModelled("NotModelled.AppendChunkArgType", $"Field.AppendChunk OLE with {shape.Length}D SAFEARRAY (not recorded)"));
                 }
                 int count = shape[0].Count;
-                appended = count == 0 ? [] : new ReadOnlySpan<byte>(SafeArrays.ElementPointer(incoming.Pointer, shape[0].Lower), count).ToArray();
+                incomingSpan = count == 0 ? default : new ReadOnlySpan<byte>(SafeArrays.ElementPointer(incoming.Pointer, shape[0].Lower), count);
             }
             else
             {
                 return CallResult.Fail(Failure.NotModelled("NotModelled.AppendChunkArgType", $"Field.AppendChunk OLE with {vt} argument (not recorded)"));
             }
-            if (appended.Length == 0)
+            if (incomingSpan.Length == 0)
             {
                 if (chunkStarted)
                 {
@@ -693,21 +678,7 @@ internal static unsafe class DaoLongValueChunks
                 }
                 return EditPublication.Of(emptyOutcome);
             }
-            byte[] combined;
-            if (chunkStarted && frame.Read(column) is { Succeeded: true, Value: { Kind: NativeKind.LongBinary, Bytes: { Length: > 0 } prevBytes } })
-            {
-                combined = new byte[prevBytes.Length + appended.Length];
-                prevBytes.CopyTo(combined, 0);
-                appended.CopyTo(combined, prevBytes.Length);
-            }
-            else
-            {
-                combined = appended;
-            }
-            nint array = SafeArrays.Create(VarType.UI1, (0, combined.Length));
-            combined.CopyTo(new Span<byte>(SafeArrays.ElementPointer(array, 0), combined.Length));
-            using OwnedVariant owned = OwnedVariant.TakeArray(array, VarType.UI1);
-            EditOutcome outcome = frame.Assign(column, *owned.Pointer, dt2Mode, allowEmptyBstrBinaryNull: true, allowDaoConversions: true);
+            EditOutcome outcome = frame.AppendBinaryChunk(column, incomingSpan, chunkStarted);
             if (outcome.Succeeded)
             {
                 markChunkStarted();

@@ -6,6 +6,7 @@ using CalcDb.Storage;
 using CalcDb.Values;
 using System.Buffers;
 using CalcDb.Foundation.Diagnostics;
+using System.Text;
 
 namespace CalcDb.Isam.Edit;
 
@@ -248,6 +249,8 @@ public sealed class EditFrame : IDisposable
     private readonly IRecordCursor _cursor;
     private readonly TransactionCoordinator _workspace;
     private readonly EditCell[] _cells;
+    private StringBuilder?[]? _stagedMemoChunks;
+    private MemoryStream?[]? _stagedBinaryChunks;
     private NativeValue[] _indexCheckKeyScratch = [];
     private readonly bool[] _validateOnSet;
     private readonly CandidateRow _candidate;
@@ -500,6 +503,7 @@ public sealed class EditFrame : IDisposable
         _hadNotModelledRefusal = false;
         LastUpdatePersistedCheckAutoNumber = false;
         ReleaseTicket();
+        ClearAllStagedChunks();
         for (int i = 0; i < _cells.Length; i++)
         {
             _cells[i] = new EditCell { State = CellState.Unchanged, Value = originals[i] };
@@ -757,6 +761,7 @@ public sealed class EditFrame : IDisposable
         ReleaseEditLock();
         _originals = null;
         _conflictReported = false;
+        ClearAllStagedChunks();
         for (int i = 0; i < _cells.Length; i++)
         {
             _cells[i] = defaults[i] is { } d ? new EditCell { State = CellState.Accepted, Value = d } : new EditCell { State = CellState.Unset, Value = NativeValue.Null };
@@ -832,6 +837,7 @@ public sealed class EditFrame : IDisposable
             && cs.Calculated is not null
             && column.CalculatedResultType is byte resultType)
         {
+            FlushAllStagedChunks();
             // r-cplx-rebuild/calc-source-data-change call 29 and evidence/r-q81-ready-gate/chained-calc-column-and-zero-len-ole-accdb
             // (0ed0144840.a1): reading a calculated column during Edit/AddNew evaluates its expression (and any upstream
             // chained calculated columns in topological order) live against the uncommitted candidate buffer before rs.Update().
@@ -849,7 +855,9 @@ public sealed class EditFrame : IDisposable
                 return new FieldResult(liveValue, null);
             }
         }
-        ref EditCell cell = ref _cells[column.Ordinal];
+        int readOrdinal = ResolveColumnOrdinal(column);
+        FlushStagedChunk(readOrdinal);
+        ref EditCell cell = ref _cells[readOrdinal];
         return new FieldResult(cell.State == CellState.Unset ? NativeValue.Null : cell.Value, null);
     }
 
@@ -1070,11 +1078,307 @@ public sealed class EditFrame : IDisposable
             }
         }
         // AcceptCell (II-10 §21): only now does the candidate replace the cell.
+        ClearStagedChunk(targetOrdinal);
         ref EditCell cell = ref _cells[targetOrdinal];
         cell.State = CellState.Accepted;
         cell.Value = converted.Value;
         cell.Assigned = true;
         return EditOutcome.Ok;
+    }
+
+    /// <summary>
+    /// Amortized O(chunk) Memo <c>AppendChunk</c> staging (Wave 6: FMT-05/COM-14): accumulates chunks in a per-column
+    /// <see cref="StringBuilder"/> and materializes lazily on <see cref="Read"/>, <see cref="CandidateValue"/>, or
+    /// <see cref="Update"/>, preserving ValidateOnSet rules and Discard/CancelUpdate semantics.
+    /// </summary>
+    public EditOutcome AppendMemoChunk(ColumnDescriptor column, ReadOnlySpan<char> chars, bool chunkStarted)
+    {
+        if (!Updatable)
+        {
+            return EditOutcome.Fail(MutationError.ReadOnly, MutationErrorSource.Field);
+        }
+        if (Mode == EditMode.None)
+        {
+            return EditOutcome.Fail(MutationError.NoEdit, MutationErrorSource.Field);
+        }
+        int targetOrdinal = ResolveColumnOrdinal(column);
+        ColumnDescriptor targetColumn = _table.Semantics.Table.Columns[targetOrdinal];
+        if (targetColumn.CalculatedResultType is not null
+            || _table.Semantics.Columns[targetOrdinal].CalculatedStatus != CalculatedBindStatus.None
+            || (targetColumn.ExtendedFlags & 0xC0) != 0)
+        {
+            return EditOutcome.Fail(MutationError.ReadOnlyCalculatedField, MutationErrorSource.Field);
+        }
+        if (targetColumn.TypeCode != NativeTypes.Memo)
+        {
+            return EditOutcome.NotModelled(MutationOpen.ColumnType, $"AppendMemoChunk on non-Memo column '{targetColumn.Name}'");
+        }
+        const int MaxMemoUnits = 0x1FFF_FFFF; // 30-bit LVAL byte length limit (0x3FFF_FFFF / 2 UTF-16 units)
+        long existingUnits = 0;
+        if (chunkStarted)
+        {
+            if (_stagedMemoChunks?[targetOrdinal] is { } existingSb)
+            {
+                existingUnits = existingSb.Length;
+            }
+            else if (_cells[targetOrdinal].State != CellState.Unset
+                && _cells[targetOrdinal].Value is { Kind: NativeKind.Text, Text: { } existingText })
+            {
+                existingUnits = existingText.Length;
+            }
+        }
+        if (existingUnits + chars.Length > MaxMemoUnits)
+        {
+            _hadNotModelledRefusal = true;
+            return EditOutcome.NotModelled(MutationOpen.ConversionNotRecorded, $"Memo AppendChunk cumulative length {existingUnits + chars.Length} exceeds 30-bit LVAL limit ({MaxMemoUnits} UTF-16 units)");
+        }
+        if (_validateOnSet[targetOrdinal] && _table.Semantics.Columns[targetOrdinal].Rule is { } rule)
+        {
+            FlushStagedChunk(targetOrdinal);
+            string combined = chunkStarted
+                && _cells[targetOrdinal].State != CellState.Unset
+                && _cells[targetOrdinal].Value is { Kind: NativeKind.Text, Text: { } prev }
+                ? string.Concat(prev, chars)
+                : new string(chars);
+            NativeValue proposed = new(NativeKind.Text) { Text = combined };
+            _candidate.Provisional(targetOrdinal, proposed);
+            EditOutcome checkedRule = Check(rule, _table.Semantics.Columns[targetOrdinal].QualifiedName, MutationErrorSource.Field);
+            _candidate.Provisional(-1, default);
+            if (!checkedRule.Succeeded)
+            {
+                if (checkedRule.Open != MutationOpen.None)
+                {
+                    _hadNotModelledRefusal = true;
+                }
+                return checkedRule;
+            }
+            ref EditCell validatedCell = ref _cells[targetOrdinal];
+            validatedCell.State = CellState.Accepted;
+            validatedCell.Value = proposed;
+            validatedCell.Assigned = true;
+            return EditOutcome.Ok;
+        }
+        _stagedMemoChunks ??= new StringBuilder?[_cells.Length];
+        if (!chunkStarted)
+        {
+            var sb = new StringBuilder(Math.Max(chars.Length, 256));
+            sb.Append(chars);
+            _stagedMemoChunks[targetOrdinal] = sb;
+        }
+        else if (_stagedMemoChunks[targetOrdinal] is { } existing)
+        {
+            existing.Append(chars);
+        }
+        else if (_cells[targetOrdinal].State != CellState.Unset
+            && _cells[targetOrdinal].Value is { Kind: NativeKind.Text, Text: { } prev })
+        {
+            var sb = new StringBuilder(prev.Length + chars.Length);
+            sb.Append(prev);
+            sb.Append(chars);
+            _stagedMemoChunks[targetOrdinal] = sb;
+        }
+        else
+        {
+            var sb = new StringBuilder(Math.Max(chars.Length, 256));
+            sb.Append(chars);
+            _stagedMemoChunks[targetOrdinal] = sb;
+        }
+        ref EditCell cell = ref _cells[targetOrdinal];
+        cell.State = CellState.Accepted;
+        cell.Value = new NativeValue(NativeKind.Text) { Text = string.Empty };
+        cell.Assigned = true;
+        return EditOutcome.Ok;
+    }
+
+    /// <summary>
+    /// Amortized O(chunk) OLE <c>AppendChunk</c> staging (Wave 6: FMT-05/COM-14): accumulates chunks in a per-column
+    /// <see cref="MemoryStream"/> and materializes lazily on <see cref="Read"/>, <see cref="CandidateValue"/>, or
+    /// <see cref="Update"/>, preserving ValidateOnSet rules and Discard/CancelUpdate semantics.
+    /// </summary>
+    public EditOutcome AppendBinaryChunk(ColumnDescriptor column, ReadOnlySpan<byte> bytes, bool chunkStarted)
+    {
+        if (!Updatable)
+        {
+            return EditOutcome.Fail(MutationError.ReadOnly, MutationErrorSource.Field);
+        }
+        if (Mode == EditMode.None)
+        {
+            return EditOutcome.Fail(MutationError.NoEdit, MutationErrorSource.Field);
+        }
+        int targetOrdinal = ResolveColumnOrdinal(column);
+        ColumnDescriptor targetColumn = _table.Semantics.Table.Columns[targetOrdinal];
+        if (targetColumn.CalculatedResultType is not null
+            || _table.Semantics.Columns[targetOrdinal].CalculatedStatus != CalculatedBindStatus.None
+            || (targetColumn.ExtendedFlags & 0xC0) != 0)
+        {
+            return EditOutcome.Fail(MutationError.ReadOnlyCalculatedField, MutationErrorSource.Field);
+        }
+        if (targetColumn.TypeCode != NativeTypes.Ole)
+        {
+            return EditOutcome.NotModelled(MutationOpen.ColumnType, $"AppendBinaryChunk on non-OLE column '{targetColumn.Name}'");
+        }
+        if (bytes.IsEmpty)
+        {
+            if (chunkStarted)
+            {
+                return EditOutcome.Ok;
+            }
+            ClearStagedChunk(targetOrdinal);
+            ref EditCell nullCell = ref _cells[targetOrdinal];
+            nullCell.State = CellState.Accepted;
+            nullCell.Value = NativeValue.Null;
+            nullCell.Assigned = true;
+            return EditOutcome.Ok;
+        }
+        const int MaxBinaryBytes = 0x3FFF_FFFF; // 30-bit LVAL byte length limit
+        long existingBytes = 0;
+        if (chunkStarted)
+        {
+            if (_stagedBinaryChunks?[targetOrdinal] is { } existingMs)
+            {
+                existingBytes = existingMs.Length;
+            }
+            else if (_cells[targetOrdinal].State != CellState.Unset
+                && _cells[targetOrdinal].Value is { Kind: NativeKind.LongBinary, Bytes: { Length: > 0 } existingArr })
+            {
+                existingBytes = existingArr.Length;
+            }
+        }
+        if (existingBytes + bytes.Length > MaxBinaryBytes)
+        {
+            _hadNotModelledRefusal = true;
+            return EditOutcome.NotModelled(MutationOpen.ConversionNotRecorded, $"OLE AppendChunk cumulative length {existingBytes + bytes.Length} exceeds 30-bit LVAL limit ({MaxBinaryBytes} bytes)");
+        }
+        if (_validateOnSet[targetOrdinal] && _table.Semantics.Columns[targetOrdinal].Rule is { } rule)
+        {
+            FlushStagedChunk(targetOrdinal);
+            byte[] combined;
+            if (chunkStarted
+                && _cells[targetOrdinal].State != CellState.Unset
+                && _cells[targetOrdinal].Value is { Kind: NativeKind.LongBinary, Bytes: { Length: > 0 } prev })
+            {
+                combined = new byte[prev.Length + bytes.Length];
+                prev.CopyTo(combined, 0);
+                bytes.CopyTo(combined.AsSpan(prev.Length));
+            }
+            else
+            {
+                combined = bytes.ToArray();
+            }
+            NativeValue proposed = new(NativeKind.LongBinary) { Bytes = combined };
+            _candidate.Provisional(targetOrdinal, proposed);
+            EditOutcome checkedRule = Check(rule, _table.Semantics.Columns[targetOrdinal].QualifiedName, MutationErrorSource.Field);
+            _candidate.Provisional(-1, default);
+            if (!checkedRule.Succeeded)
+            {
+                if (checkedRule.Open != MutationOpen.None)
+                {
+                    _hadNotModelledRefusal = true;
+                }
+                return checkedRule;
+            }
+            ref EditCell validatedCell = ref _cells[targetOrdinal];
+            validatedCell.State = CellState.Accepted;
+            validatedCell.Value = proposed;
+            validatedCell.Assigned = true;
+            return EditOutcome.Ok;
+        }
+        _stagedBinaryChunks ??= new MemoryStream?[_cells.Length];
+        if (!chunkStarted)
+        {
+            var ms = new MemoryStream(Math.Max(bytes.Length, 256));
+            ms.Write(bytes);
+            _stagedBinaryChunks[targetOrdinal] = ms;
+        }
+        else if (_stagedBinaryChunks[targetOrdinal] is { } existing)
+        {
+            existing.Write(bytes);
+        }
+        else if (_cells[targetOrdinal].State != CellState.Unset
+            && _cells[targetOrdinal].Value is { Kind: NativeKind.LongBinary, Bytes: { Length: > 0 } prev })
+        {
+            var ms = new MemoryStream(prev.Length + bytes.Length);
+            ms.Write(prev);
+            ms.Write(bytes);
+            _stagedBinaryChunks[targetOrdinal] = ms;
+        }
+        else
+        {
+            var ms = new MemoryStream(Math.Max(bytes.Length, 256));
+            ms.Write(bytes);
+            _stagedBinaryChunks[targetOrdinal] = ms;
+        }
+        ref EditCell cell = ref _cells[targetOrdinal];
+        cell.State = CellState.Accepted;
+        cell.Value = new NativeValue(NativeKind.LongBinary) { Bytes = [] };
+        cell.Assigned = true;
+        return EditOutcome.Ok;
+    }
+
+    private void ClearAllStagedChunks()
+    {
+        if (_stagedMemoChunks is not null)
+        {
+            Array.Clear(_stagedMemoChunks);
+        }
+        if (_stagedBinaryChunks is not null)
+        {
+            Array.Clear(_stagedBinaryChunks);
+        }
+    }
+
+    private void ClearStagedChunk(int ordinal)
+    {
+        if (_stagedMemoChunks is not null)
+        {
+            _stagedMemoChunks[ordinal] = null;
+        }
+        if (_stagedBinaryChunks is not null)
+        {
+            _stagedBinaryChunks[ordinal] = null;
+        }
+    }
+
+    private void FlushStagedChunk(int ordinal)
+    {
+        if (_stagedMemoChunks is not null && _stagedMemoChunks[ordinal] is { } sb)
+        {
+            string text = sb.ToString();
+            _stagedMemoChunks[ordinal] = null;
+            _cells[ordinal].Value = new NativeValue(NativeKind.Text) { Text = text };
+        }
+        if (_stagedBinaryChunks is not null && _stagedBinaryChunks[ordinal] is { } ms)
+        {
+            byte[] bytes = ms.ToArray();
+            _stagedBinaryChunks[ordinal] = null;
+            _cells[ordinal].Value = new NativeValue(NativeKind.LongBinary) { Bytes = bytes };
+        }
+    }
+
+    private void FlushAllStagedChunks()
+    {
+        if (_stagedMemoChunks is not null)
+        {
+            for (int i = 0; i < _stagedMemoChunks.Length; i++)
+            {
+                if (_stagedMemoChunks[i] is { } sb)
+                {
+                    _cells[i].Value = new NativeValue(NativeKind.Text) { Text = sb.ToString() };
+                    _stagedMemoChunks[i] = null;
+                }
+            }
+        }
+        if (_stagedBinaryChunks is not null)
+        {
+            for (int i = 0; i < _stagedBinaryChunks.Length; i++)
+            {
+                if (_stagedBinaryChunks[i] is { } ms)
+                {
+                    _cells[i].Value = new NativeValue(NativeKind.LongBinary) { Bytes = ms.ToArray() };
+                    _stagedBinaryChunks[i] = null;
+                }
+            }
+        }
     }
 
     /// <summary>
@@ -1111,7 +1415,9 @@ public sealed class EditFrame : IDisposable
         {
             return EditOutcome.Fail(MutationError.NoEdit, MutationErrorSource.Field);
         }
-        ref EditCell cell = ref _cells[ResolveColumnOrdinal(column)];
+        int nativeOrd = ResolveColumnOrdinal(column);
+        ClearStagedChunk(nativeOrd);
+        ref EditCell cell = ref _cells[nativeOrd];
         cell.State = CellState.Accepted;
         cell.Value = value;
         cell.Assigned = true;
@@ -1226,6 +1532,7 @@ public sealed class EditFrame : IDisposable
         {
             return Fail(MutationError.InvalidArgument);
         }
+        FlushAllStagedChunks();
         MutationSemantics s = _table.Semantics;
         if (_table.HasRelationships && _table.Relationships is null)
         {
@@ -3567,6 +3874,7 @@ public sealed class EditFrame : IDisposable
         {
             return calc[ordinal];
         }
+        FlushStagedChunk(ordinal);
         NativeValue value = _cells[ordinal].State == CellState.Unset ? NativeValue.Null : _cells[ordinal].Value;
         // R-FMT-2 Ordinary Boolean (evidence/r-fmt-2-pres-1/bool-ladder, evidence/r-expr-locale/invoke-1031,
         // evidence/r-ado-1b/edit-update-args): an ordinary Yes/No column cannot store Null; an unset or Null
@@ -5060,6 +5368,7 @@ public sealed class EditFrame : IDisposable
     private void Clear()
     {
         Array.Clear(_cells);
+        ClearAllStagedChunks();
         _original = null;
         _originals = null;
         _conflictReported = false;
