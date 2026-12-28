@@ -2162,12 +2162,15 @@ internal static class ActionRoute
         {
             return false;
         }
-        IndexNavigator? nav = database.Sql.OpenIndex(plan.TargetTable, bestPi, out string? indexFail);
-        if (indexFail is not null || nav is null)
+        // Preserve ACE 16 forward-scan cache warming in shared bulk UPDATEs (write-promote-bulk-update)
+        // and explicit shared transactions (evidence/r-lock-3-4-txn/txn-local-xproc-far-row e904f2552d.a1).
+        if (database.Session.HasExternalLockFile
+            && (!stopAtFirstMatch || database.Workspace.Transactions.Depth > 0))
         {
             return false;
         }
-        if (database.Session.HasExternalLockFile && !stopAtFirstMatch)
+        IndexNavigator? nav = database.Sql.OpenIndex(plan.TargetTable, bestPi, out string? indexFail);
+        if (indexFail is not null || nav is null)
         {
             return false;
         }
