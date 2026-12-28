@@ -1,4 +1,6 @@
 using System.Buffers;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 
 namespace CalcDb.Storage;
 
@@ -1042,13 +1044,9 @@ public sealed partial class PageCache
                         FrameSlot frame = _slots[builtSlot];
                         _reserved--;
                         var finalImage = new ImageId(page.Old.Page, ++_nextImageSerial);
-                        var record = new ImageRecord(finalImage)
-                        {
-                            Source = ImageSource.ResidentOnly,
-                            Owners = 1,
-                            Locker = attempt.Overlay.Locker.Value,
-                            Ready = new FrameHandle(builtSlot, frame.Generation),
-                        };
+                        ImageRecord record = RentImageRecord(finalImage, ImageSource.ResidentOnly, attempt.Overlay.Locker.Value);
+                        record.Owners = 1;
+                        record.Ready = new FrameHandle(builtSlot, frame.Generation);
                         _directory[finalImage] = record;
                         frame.Record = record;
                         SetFrameStateAndClass(frame, FrameState.Immutable, AdmissionClass.ReuseCandidate);
@@ -1341,8 +1339,8 @@ public sealed partial class PageCache
         {
             return SettleStopped(attempt, null, "The file extent could not be read: " + exception.Message);
         }
-        List<PreparedRevision> revisions = [];
-        List<Dependency> dependencies = [];
+        List<PreparedRevision> revisions = new(attempt.Pages.Count + 2);
+        List<Dependency> dependencies = new(attempt.Pages.Count + 2);
         PageBracket? bracket = options.Bracket;
         int? bracketBeforeId = null;
         int? bracketBodyId = null;
@@ -2434,17 +2432,33 @@ public sealed partial class PageCache
 
     private static PageSpan ComputeChangedSpan(ReadOnlySpan<byte> before, ReadOnlySpan<byte> after)
     {
-        int length = before.Length;
-        int first = 0;
-        while (first < length && before[first] == after[first])
+        if (before.Length != after.Length)
         {
-            first++;
+            throw new ArgumentException($"Changed-span buffers must have equal length ({before.Length} vs {after.Length}).", nameof(after));
         }
+        int length = before.Length;
+        int first = before.CommonPrefixLength(after);
         if (first == length)
         {
             return new PageSpan(0, 0);
         }
-        int last = length - 1;
+        int end = length;
+        if (Vector256.IsHardwareAccelerated)
+        {
+            while (end - first >= Vector256<byte>.Count
+                && Vector256.LoadUnsafe(ref MemoryMarshal.GetReference(before), (nuint)(end - Vector256<byte>.Count))
+                    == Vector256.LoadUnsafe(ref MemoryMarshal.GetReference(after), (nuint)(end - Vector256<byte>.Count)))
+            {
+                end -= Vector256<byte>.Count;
+            }
+        }
+        while (end - first >= sizeof(ulong)
+            && MemoryMarshal.Read<ulong>(before.Slice(end - sizeof(ulong), sizeof(ulong)))
+                == MemoryMarshal.Read<ulong>(after.Slice(end - sizeof(ulong), sizeof(ulong))))
+        {
+            end -= sizeof(ulong);
+        }
+        int last = end - 1;
         while (last > first && before[last] == after[last])
         {
             last--;

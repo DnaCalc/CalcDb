@@ -863,4 +863,40 @@ public sealed class PrivateOverlayTests
         }
         Conservation.Settled(cache);
     }
+
+    [Fact]
+    public void Wave20_SnapshotPageImages_caches_by_generation_and_invalidates_on_edit_and_rollback()
+    {
+        var file = new ControlledFile(PageSize);
+        var cache = new PageCache(file, 1, PageSize, frameCount: 16);
+        using PrivateOverlay ov = cache.CreateOverlay(A);
+
+        // Empty overlay returns non-default empty snapshot.
+        (ulong gen0, var snap0) = ov.SnapshotPageImages();
+        Assert.False(snap0.IsDefault);
+        Assert.Empty(snap0);
+
+        // Edit page 1 -> generation advances, new snapshot returned and cached on repeat calls.
+        Assert.True(ov.Edit(1, new BytePatch(8, [0x11])).Succeeded);
+        (ulong gen1, var snap1a) = ov.SnapshotPageImages();
+        (ulong gen1b, var snap1b) = ov.SnapshotPageImages();
+        Assert.True(gen1 > gen0);
+        Assert.Equal(gen1, gen1b);
+        Assert.Equal(snap1a, snap1b);
+        Assert.Single(snap1a);
+        Assert.Equal(1UL, snap1a[0].Page);
+
+        // Nested scope edit + rollback advances generation and drops previous snapshot cleanly.
+        ov.BeginScope();
+        Assert.True(ov.Edit(2, new BytePatch(16, [0x22])).Succeeded);
+        (ulong gen2, var snap2) = ov.SnapshotPageImages();
+        Assert.True(gen2 > gen1);
+        Assert.Equal(2, snap2.Length);
+        ov.RollbackScope();
+        (ulong gen3, var snap3) = ov.SnapshotPageImages();
+        Assert.True(gen3 > gen2);
+        Assert.Single(snap3);
+        Assert.Equal(1UL, snap3[0].Page);
+        Conservation.Conserved(cache);
+    }
 }

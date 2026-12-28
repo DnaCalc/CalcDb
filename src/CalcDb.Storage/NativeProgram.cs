@@ -1,3 +1,5 @@
+using System.Buffers;
+
 namespace CalcDb.Storage;
 
 /// <summary>
@@ -328,10 +330,12 @@ public sealed class NativeProgram
     public IReadOnlyList<PageEffectOutcome> PageOutcomes()
     {
         EffectReceipt? writeLastByteGrowth = null;
+        int effectCount = Effects.Count;
         if (ExtentAfter > ExtentBefore)
         {
-            foreach (NativeEffect effect in Effects)
+            for (int i = 0; i < effectCount; i++)
             {
+                NativeEffect effect = Effects[i];
                 if (effect.Kind == EffectKind.ResizeExtent && effect.Growth == ExtentGrowth.WriteLastByte)
                 {
                     writeLastByteGrowth = Progress[effect.Step];
@@ -340,78 +344,182 @@ public sealed class NativeProgram
             }
         }
 
-        List<PageEffectOutcome> outcomes = [];
-        foreach (IGrouping<ulong, NativeEffect> page in Effects.Where(e => e.Kind == EffectKind.Transfer && e.RevisionId is not null).GroupBy(e => e.PageNumber!.Value).OrderBy(g => g.Key))
+        if (effectCount == 0)
         {
-            List<ByteRange> possible = [];
-            ulong proven = 0;
-            int? held = null;
-            bool partialAfterHeld = false;
-            bool incompleteAfterCompleted = false;
-            foreach (IGrouping<int, NativeEffect> revision in page.GroupBy(e => e.RevisionId!.Value))
+            return Array.Empty<PageEffectOutcome>();
+        }
+
+        (ulong Page, int Step)[] rented = ArrayPool<(ulong Page, int Step)>.Shared.Rent(effectCount);
+        try
+        {
+            int transferCount = 0;
+            bool sorted = true;
+            ulong prevPage = 0;
+            for (int i = 0; i < effectCount; i++)
             {
-                bool complete = true;
-                bool any = false;
-                foreach (NativeEffect effect in revision)
+                NativeEffect effect = Effects[i];
+                if (effect.Kind == EffectKind.Transfer && effect.RevisionId is not null)
                 {
+                    ulong pageNumber = effect.PageNumber!.Value;
+                    if (transferCount > 0 && pageNumber < prevPage)
+                    {
+                        sorted = false;
+                    }
+                    prevPage = pageNumber;
+                    rented[transferCount++] = (pageNumber, i);
+                }
+            }
+            if (transferCount == 0)
+            {
+                return Array.Empty<PageEffectOutcome>();
+            }
+            Span<(ulong Page, int Step)> transfers = rented.AsSpan(0, transferCount);
+            if (!sorted)
+            {
+                transfers.Sort(static (a, b) =>
+                {
+                    int cmp = a.Page.CompareTo(b.Page);
+                    return cmp != 0 ? cmp : a.Step.CompareTo(b.Step);
+                });
+            }
+
+            var outcomes = new List<PageEffectOutcome>(transferCount);
+            Dictionary<int, int>? revToGroup = null;
+            List<(int RevId, bool Complete, bool Any, ulong Proven, List<ByteRange>? Possible)>? revGroups = null;
+            int runStart = 0;
+            while (runStart < transferCount)
+            {
+                ulong pageKey = transfers[runStart].Page;
+                int runEnd = runStart + 1;
+                while (runEnd < transferCount && transfers[runEnd].Page == pageKey)
+                {
+                    runEnd++;
+                }
+
+                List<ByteRange>? possible = null;
+                ulong proven = 0;
+                int? held = null;
+                bool partialAfterHeld = false;
+                bool incompleteAfterCompleted = false;
+
+                if (runEnd - runStart == 1)
+                {
+                    NativeEffect effect = Effects[transfers[runStart].Step];
                     EffectReceipt receipt = Progress[effect.Step];
-                    proven += receipt.ProvenBytes;
+                    proven = receipt.ProvenBytes;
                     if (receipt.PossibleEffect is { } range)
                     {
-                        possible.Add(range);
+                        (possible ??= []).Add(range);
                     }
-                    complete &= receipt.State == EffectState.Completed;
-                    any |= receipt.ProvenBytes > 0 || receipt.State == EffectState.Uncertain;
-                }
-                if (complete)
-                {
-                    held = revision.Key;
-                    partialAfterHeld = false;
-                    incompleteAfterCompleted = false;
+                    if (receipt.State == EffectState.Completed)
+                    {
+                        held = effect.RevisionId!.Value;
+                    }
+                    else if (receipt.ProvenBytes > 0 || receipt.State == EffectState.Uncertain)
+                    {
+                        partialAfterHeld = true;
+                    }
                 }
                 else
                 {
-                    if (any)
+                    // Single O(M) pass preserving exact revision encounter order and PossibleEffects order (Astra Wave 20 #1).
+                    revToGroup ??= [];
+                    revGroups ??= [];
+                    revToGroup.Clear();
+                    revGroups.Clear();
+                    for (int k = runStart; k < runEnd; k++)
                     {
-                        partialAfterHeld = true;
-                    }
-                    if (held is not null)
-                    {
-                        incompleteAfterCompleted = true;
-                    }
-                }
-            }
-            if (writeLastByteGrowth is { } growth)
-            {
-                ulong pageStart = checked(page.Key * (ulong)PageSize);
-                ulong pageEnd = checked(pageStart + (ulong)PageSize);
-                if (pageEnd > ExtentBefore && pageStart < ExtentAfter)
-                {
-                    if (growth.State == EffectState.Uncertain || growth.PossibleEffect is not null)
-                    {
-                        ByteRange growthRange = growth.PossibleEffect ?? new ByteRange(ExtentBefore, ExtentAfter);
-                        ulong overlapStart = Math.Max(pageStart, growthRange.Start);
-                        ulong overlapEnd = Math.Min(pageEnd, growthRange.End);
-                        if (overlapEnd > overlapStart)
+                        NativeEffect effect = Effects[transfers[k].Step];
+                        int revId = effect.RevisionId!.Value;
+                        EffectReceipt receipt = Progress[effect.Step];
+                        bool isComplete = receipt.State == EffectState.Completed;
+                        bool isAny = receipt.ProvenBytes > 0 || receipt.State == EffectState.Uncertain;
+                        if (!revToGroup.TryGetValue(revId, out int gIdx))
                         {
-                            possible.Add(new ByteRange(overlapStart, overlapEnd));
+                            gIdx = revGroups.Count;
+                            revToGroup[revId] = gIdx;
+                            List<ByteRange>? gPossible = receipt.PossibleEffect is { } r0 ? [r0] : null;
+                            revGroups.Add((revId, isComplete, isAny, receipt.ProvenBytes, gPossible));
+                        }
+                        else
+                        {
+                            var g = revGroups[gIdx];
+                            g.Complete &= isComplete;
+                            g.Any |= isAny;
+                            g.Proven += receipt.ProvenBytes;
+                            if (receipt.PossibleEffect is { } rk)
+                            {
+                                (g.Possible ??= []).Add(rk);
+                            }
+                            revGroups[gIdx] = g;
                         }
                     }
-                    else if (growth.State == EffectState.Completed && (held is null || partialAfterHeld || incompleteAfterCompleted))
+                    for (int gIdx = 0; gIdx < revGroups.Count; gIdx++)
                     {
-                        // WriteLastByte physically extended [ExtentBefore, ExtentAfter) on disk, so an append page
-                        // whose full transfer did not complete is Mixed rather than Unchanged (II-03 §6.2, T-PAGER-13).
-                        partialAfterHeld = true;
+                        var g = revGroups[gIdx];
+                        proven += g.Proven;
+                        if (g.Possible is { Count: > 0 } gp)
+                        {
+                            (possible ??= []).AddRange(gp);
+                        }
+                        if (g.Complete)
+                        {
+                            held = g.RevId;
+                            partialAfterHeld = false;
+                            incompleteAfterCompleted = false;
+                        }
+                        else
+                        {
+                            if (g.Any)
+                            {
+                                partialAfterHeld = true;
+                            }
+                            if (held is not null)
+                            {
+                                incompleteAfterCompleted = true;
+                            }
+                        }
                     }
                 }
+
+                if (writeLastByteGrowth is { } growth)
+                {
+                    ulong pageStart = checked(pageKey * (ulong)PageSize);
+                    ulong pageEnd = checked(pageStart + (ulong)PageSize);
+                    if (pageEnd > ExtentBefore && pageStart < ExtentAfter)
+                    {
+                        if (growth.State == EffectState.Uncertain || growth.PossibleEffect is not null)
+                        {
+                            ByteRange growthRange = growth.PossibleEffect ?? new ByteRange(ExtentBefore, ExtentAfter);
+                            ulong overlapStart = Math.Max(pageStart, growthRange.Start);
+                            ulong overlapEnd = Math.Min(pageEnd, growthRange.End);
+                            if (overlapEnd > overlapStart)
+                            {
+                                (possible ??= []).Add(new ByteRange(overlapStart, overlapEnd));
+                            }
+                        }
+                        else if (growth.State == EffectState.Completed && (held is null || partialAfterHeld || incompleteAfterCompleted))
+                        {
+                            // WriteLastByte physically extended [ExtentBefore, ExtentAfter) on disk, so an append page
+                            // whose full transfer did not complete is Mixed rather than Unchanged (II-03 §6.2, T-PAGER-13).
+                            partialAfterHeld = true;
+                        }
+                    }
+                }
+
+                PageDisposition disposition = possible is { Count: > 0 } ? PageDisposition.Uncertain
+                    : (partialAfterHeld || incompleteAfterCompleted) ? PageDisposition.Mixed
+                    : held is not null ? PageDisposition.HoldsRevision
+                    : PageDisposition.Unchanged;
+                outcomes.Add(new PageEffectOutcome(pageKey, disposition, held, proven, (IReadOnlyList<ByteRange>?)possible ?? Array.Empty<ByteRange>()));
+                runStart = runEnd;
             }
-            PageDisposition disposition = possible.Count > 0 ? PageDisposition.Uncertain
-                : (partialAfterHeld || incompleteAfterCompleted) ? PageDisposition.Mixed
-                : held is not null ? PageDisposition.HoldsRevision
-                : PageDisposition.Unchanged;
-            outcomes.Add(new PageEffectOutcome(page.Key, disposition, held, proven, possible));
+            return outcomes;
         }
-        return outcomes;
+        finally
+        {
+            ArrayPool<(ulong Page, int Step)>.Shared.Return(rented);
+        }
     }
 
     /// <summary>
@@ -451,20 +559,102 @@ internal static class ProgramCompiler
 {
     private static readonly ReadOnlyMemory<byte> s_zeroByte = new byte[1];
 
+    /// <summary>Compact per-page revision chain avoiding a <see cref="List{T}"/> allocation for single-revision pages (Wave 20A).</summary>
+    private struct RevisionChain
+    {
+        public PreparedRevision First;
+        public List<PreparedRevision>? Extra;
+
+        public RevisionChain(PreparedRevision first)
+        {
+            First = first;
+            Extra = null;
+        }
+
+        public readonly int Count => Extra is null ? 1 : 1 + Extra.Count;
+
+        public readonly PreparedRevision Last => Extra is null ? First : Extra[^1];
+
+        public readonly PreparedRevision this[int index] => index == 0 ? First : Extra![index - 1];
+
+        public void Add(PreparedRevision revision) => (Extra ??= []).Add(revision);
+
+        public readonly bool AnyTransferSeparately()
+        {
+            if (First.TransferSeparately)
+            {
+                return true;
+            }
+            if (Extra is { } extra)
+            {
+                for (int i = 0; i < extra.Count; i++)
+                {
+                    if (extra[i].TransferSeparately)
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+    }
+
     private sealed class Node
     {
+        private Node? _firstSuccessor;
+        private List<Node>? _moreSuccessors;
+        private HashSet<Node>? _successorSet;
+        private Node? _firstPredecessor;
+        private List<Node>? _morePredecessors;
+        private int _firstStep = -1;
+        private List<int>? _moreSteps;
+
         public required int Order { get; init; }
         public EffectKind Kind { get; init; }
         public PreparedRevision? Revision { get; init; }
-        public IReadOnlyList<PreparedRevision> Chain { get; init; } = [];
+        public RevisionChain Chain { get; init; }
         public string? Capability { get; init; }
         public (int Class, int Phase, int Role, ulong Page, int Chain, int Order) Key { get; init; }
-        public List<Node> Successors { get; } = [];
-        private HashSet<Node>? _successorSet;
         public int Pending { get; set; }
-        public List<int> Steps { get; } = [];
-        public List<Node> Predecessors { get; } = [];
         public bool Append { get; set; }
+
+        public int SuccessorCount => _firstSuccessor is null ? 0 : (_moreSuccessors is null ? 1 : 1 + _moreSuccessors.Count);
+
+        public Node GetSuccessor(int index) => index == 0 ? _firstSuccessor! : _moreSuccessors![index - 1];
+
+        public int PredecessorCount => _firstPredecessor is null ? 0 : (_morePredecessors is null ? 1 : 1 + _morePredecessors.Count);
+
+        public Node GetPredecessor(int index) => index == 0 ? _firstPredecessor! : _morePredecessors![index - 1];
+
+        public bool HasSteps => _firstStep >= 0;
+
+        public int FirstStep => _firstStep;
+
+        public int LastStep => _moreSteps is null ? _firstStep : _moreSteps[^1];
+
+        public void AddStep(int step)
+        {
+            if (_firstStep < 0)
+            {
+                _firstStep = step;
+            }
+            else
+            {
+                (_moreSteps ??= []).Add(step);
+            }
+        }
+
+        public void AddPredecessor(Node from)
+        {
+            if (_firstPredecessor is null)
+            {
+                _firstPredecessor = from;
+            }
+            else
+            {
+                (_morePredecessors ??= []).Add(from);
+            }
+        }
 
         public bool TryAddSuccessor(Node to)
         {
@@ -474,17 +664,31 @@ internal static class ProgramCompiler
                 {
                     return false;
                 }
-                Successors.Add(to);
+                _moreSuccessors!.Add(to);
                 return true;
             }
-            if (Successors.Contains(to))
+            if (_firstSuccessor is null)
+            {
+                _firstSuccessor = to;
+                return true;
+            }
+            if (ReferenceEquals(_firstSuccessor, to))
             {
                 return false;
             }
-            Successors.Add(to);
-            if (Successors.Count >= 8)
+            if (_moreSuccessors is not null && _moreSuccessors.Contains(to))
             {
-                _successorSet = new HashSet<Node>(Successors, ReferenceEqualityComparer.Instance);
+                return false;
+            }
+            _moreSuccessors ??= [];
+            _moreSuccessors.Add(to);
+            if (_moreSuccessors.Count >= 7)
+            {
+                _successorSet = new HashSet<Node>(_moreSuccessors.Count + 1, ReferenceEqualityComparer.Instance) { _firstSuccessor };
+                for (int i = 0; i < _moreSuccessors.Count; i++)
+                {
+                    _successorSet.Add(_moreSuccessors[i]);
+                }
             }
             return true;
         }
@@ -493,9 +697,11 @@ internal static class ProgramCompiler
     public static ProgramCompilation Compile(PreparedUnit unit, ProgramPolicy policy, ulong fileIncarnation, ulong extent)
     {
         int pageSize = unit.PageSize;
-        Dictionary<int, PreparedRevision> byId = [];
-        foreach (PreparedRevision r in unit.Revisions)
+        int revCount = unit.Revisions.Count;
+        Dictionary<int, PreparedRevision> byId = new(revCount);
+        for (int i = 0; i < revCount; i++)
         {
+            PreparedRevision r = unit.Revisions[i];
             if (!byId.TryAdd(r.Id, r))
             {
                 return Fail($"Revision id {r.Id} appears twice.");
@@ -511,8 +717,9 @@ internal static class ProgramCompiler
                     return Fail($"Revision {r.Id} declares an empty span list.");
                 }
                 int last = 0;
-                foreach (PageSpan s in spans)
+                for (int sIdx = 0; sIdx < spans.Count; sIdx++)
                 {
+                    PageSpan s = spans[sIdx];
                     if (s.Start < last || s.End <= s.Start || s.End > pageSize)
                     {
                         return Fail($"Revision {r.Id} declares span [{s.Start}, {s.End}) outside the page or out of order.");
@@ -523,16 +730,18 @@ internal static class ProgramCompiler
         }
 
         // Chains: each page's revisions form one line from its first revision (II-08 §11: a unique immediate predecessor).
-        Dictionary<ulong, List<PreparedRevision>> chains = new(unit.Revisions.Count);
-        Dictionary<int, PreparedRevision> successorByPrev = new(unit.Revisions.Count);
-        foreach (PreparedRevision r in unit.Revisions)
+        Dictionary<ulong, RevisionChain> chains = new(revCount);
+        Dictionary<int, PreparedRevision>? successorByPrev = null;
+        for (int i = 0; i < revCount; i++)
         {
+            PreparedRevision r = unit.Revisions[i];
             if (r.Previous is { } previous)
             {
                 if (!byId.TryGetValue(previous, out PreparedRevision? p) || p.PageNumber != r.PageNumber)
                 {
                     return Fail($"Revision {r.Id} names predecessor {previous}, which is not a revision of page {r.PageNumber}.");
                 }
+                successorByPrev ??= new Dictionary<int, PreparedRevision>();
                 if (!successorByPrev.TryAdd(previous, r))
                 {
                     return Fail($"Revision {previous} of page {r.PageNumber} has two successors.");
@@ -540,8 +749,9 @@ internal static class ProgramCompiler
             }
         }
         int chainedCount = 0;
-        foreach (PreparedRevision first in unit.Revisions)
+        for (int i = 0; i < revCount; i++)
         {
+            PreparedRevision first = unit.Revisions[i];
             if (first.Previous is not null)
             {
                 continue;
@@ -550,44 +760,58 @@ internal static class ProgramCompiler
             {
                 return Fail($"Page {first.PageNumber} has two first revisions.");
             }
-            List<PreparedRevision> chain = [first];
-            while (successorByPrev.TryGetValue(chain[^1].Id, out PreparedRevision? successor))
+            var chain = new RevisionChain(first);
+            if (successorByPrev is not null)
             {
-                chain.Add(successor);
+                int tailId = first.Id;
+                while (successorByPrev.TryGetValue(tailId, out PreparedRevision? successor))
+                {
+                    chain.Add(successor);
+                    tailId = successor.Id;
+                }
             }
             chains[first.PageNumber] = chain;
             chainedCount += chain.Count;
         }
-        if (chainedCount != unit.Revisions.Count)
+        if (chainedCount != revCount)
         {
             return Fail("A revision chain has a cycle or no first revision.");
         }
 
+        // Sort chains by ascending page number without LINQ OrderBy allocation.
+        var sortedChains = new (ulong Page, RevisionChain Chain)[chains.Count];
+        int chainIdx = 0;
+        foreach (KeyValuePair<ulong, RevisionChain> kv in chains)
+        {
+            sortedChains[chainIdx++] = (kv.Key, kv.Value);
+        }
+        Array.Sort(sortedChains, static (a, b) => a.Page.CompareTo(b.Page));
+
         // Select: the final revision of each page (the candidate), or every revision (the repeated fallback).
         bool repeated = policy.Shape == ProgramShape.Repeated;
-        Dictionary<int, Node> nodeOf = [];
-        List<Node> nodes = [];
-        List<int> coalesced = [];
+        Dictionary<int, Node> nodeOf = new(revCount);
+        List<Node> nodes = new(revCount + 2);
+        List<int>? coalesced = null;
         int order = 0;
-        Dictionary<PageRole, int> roleRank = [];
+        Dictionary<PageRole, int> roleRank = new(policy.ExistingOrder.Count);
         for (int i = 0; i < policy.ExistingOrder.Count; i++)
         {
             roleRank.TryAdd(policy.ExistingOrder[i], i);
         }
-        foreach ((ulong page, List<PreparedRevision> chain) in chains.OrderBy(c => c.Key))
+        for (int cIdx = 0; cIdx < sortedChains.Length; cIdx++)
         {
+            (ulong page, RevisionChain chain) = sortedChains[cIdx];
             bool append = PageEnd(page, pageSize) > extent;
-            bool keepAll = repeated || chain.Any(r => r.TransferSeparately);
-            IEnumerable<(PreparedRevision Revision, int Index, IReadOnlyList<PreparedRevision> Covers)> selected = keepAll
-                ? chain.Select((r, i) => (r, i, (IReadOnlyList<PreparedRevision>)[r]))
-                : [(chain[^1], chain.Count - 1, chain)];
+            bool keepAll = repeated || chain.AnyTransferSeparately();
+            int chainCount = chain.Count;
             if (!keepAll)
             {
-                coalesced.AddRange(chain.Take(chain.Count - 1).Select(r => r.Id));
-            }
-            foreach ((PreparedRevision revision, int index, IReadOnlyList<PreparedRevision> covers) in selected)
-            {
-                bool isNew = append || chain[0].Initialize;
+                for (int k = 0; k < chainCount - 1; k++)
+                {
+                    (coalesced ??= []).Add(chain[k].Id);
+                }
+                PreparedRevision revision = chain.Last;
+                bool isNew = append || chain.First.Initialize;
                 int cls = policy.NewTargetsFirst && isNew ? 1 : 2;
                 int role = roleRank.TryGetValue(revision.Role, out int rank) ? rank : roleRank.Count;
                 var node = new Node
@@ -595,44 +819,70 @@ internal static class ProgramCompiler
                     Order = order++,
                     Kind = EffectKind.Transfer,
                     Revision = revision,
-                    Chain = covers,
+                    Chain = chain,
                     Append = append,
-                    Key = (repeated ? 1 : cls, repeated ? revision.Phase : 0, repeated ? cls * 1000 + role : role, page, index, 0),
+                    Key = (repeated ? 1 : cls, repeated ? revision.Phase : 0, repeated ? cls * 1000 + role : role, page, chainCount - 1, 0),
                 };
                 nodes.Add(node);
-                foreach (PreparedRevision covered in covers)
+                for (int k = 0; k < chainCount; k++)
                 {
-                    nodeOf[covered.Id] = node;
+                    nodeOf[chain[k].Id] = node;
+                }
+            }
+            else
+            {
+                bool firstInit = chain.First.Initialize;
+                for (int k = 0; k < chainCount; k++)
+                {
+                    PreparedRevision revision = chain[k];
+                    bool isNew = append || firstInit;
+                    int cls = policy.NewTargetsFirst && isNew ? 1 : 2;
+                    int role = roleRank.TryGetValue(revision.Role, out int rank) ? rank : roleRank.Count;
+                    var node = new Node
+                    {
+                        Order = order++,
+                        Kind = EffectKind.Transfer,
+                        Revision = revision,
+                        Chain = new RevisionChain(revision),
+                        Append = append,
+                        Key = (repeated ? 1 : cls, repeated ? revision.Phase : 0, repeated ? cls * 1000 + role : role, page, k, 0),
+                    };
+                    nodes.Add(node);
+                    nodeOf[revision.Id] = node;
                 }
             }
         }
 
-        List<Dependency> transfers = [];
+        List<Dependency>? transfers = null;
         void Edge(Node from, Node to)
         {
-            if (from != to && from.TryAddSuccessor(to))
+            if (!ReferenceEquals(from, to) && from.TryAddSuccessor(to))
             {
-                to.Predecessors.Add(from);
+                to.AddPredecessor(from);
                 to.Pending++;
             }
         }
         // Chain edges: a later revision of a page is submitted only after the earlier one settled.
-        foreach (List<PreparedRevision> chain in chains.Values)
+        // Enumerate chains.Values in input encounter order to preserve exact TransferDependencies ordering (Astra Wave 20 #2).
+        foreach (RevisionChain chain in chains.Values)
         {
-            if (!repeated && !chain.Any(r => r.TransferSeparately))
+            if (chain.Count <= 1 || (!repeated && !chain.AnyTransferSeparately()))
             {
                 continue;
             }
             for (int i = 1; i < chain.Count; i++)
             {
-                Edge(nodeOf[chain[i - 1].Id], nodeOf[chain[i].Id]);
-                transfers.Add(new Dependency(chain[i - 1].Id, chain[i].Id, DependencyKind.Transfer));
+                int prevId = chain[i - 1].Id;
+                int curId = chain[i].Id;
+                Edge(nodeOf[prevId], nodeOf[curId]);
+                (transfers ??= []).Add(new Dependency(prevId, curId, DependencyKind.Transfer));
             }
         }
-        List<Dependency> build = [];
-        List<(Dependency Dependency, Node From, Node To)> persistence = [];
-        foreach (Dependency d in unit.Dependencies)
+        List<Dependency>? build = null;
+        List<(Dependency Dependency, Node From, Node To)>? persistence = null;
+        for (int i = 0; i < unit.Dependencies.Count; i++)
         {
+            Dependency d = unit.Dependencies[i];
             if (!nodeOf.TryGetValue(d.From, out Node? from) || !nodeOf.TryGetValue(d.To, out Node? to))
             {
                 return Fail($"Dependency {d.From} -> {d.To} names a revision the unit does not have.");
@@ -640,121 +890,190 @@ internal static class ProgramCompiler
             switch (d.Kind)
             {
                 case DependencyKind.Build:
-                    build.Add(d); // private construction order: never a native ordering edge (II-08 §9)
+                    (build ??= []).Add(d); // private construction order: never a native ordering edge (II-08 §9)
                     break;
                 case DependencyKind.Transfer:
                     Edge(from, to);
-                    transfers.Add(new Dependency(from.Revision!.Id, to.Revision!.Id, DependencyKind.Transfer));
+                    (transfers ??= []).Add(new Dependency(from.Revision!.Id, to.Revision!.Id, DependencyKind.Transfer));
                     break;
                 default:
-                    persistence.Add((d, from, to));
+                    (persistence ??= []).Add((d, from, to));
                     break;
             }
         }
 
         // Extent growth: its own effect before the first Append transfer.
-        List<Node> appends = nodes.Where(n => n.Append).ToList();
         ulong extentAfter = extent;
-        Node? grow = null;
-        if (appends.Count > 0)
+        int appendCount = 0;
+        for (int i = 0; i < nodes.Count; i++)
         {
-            extentAfter = appends.Max(n => PageEnd(n.Revision!.PageNumber, pageSize));
-            grow = new Node { Order = order++, Kind = EffectKind.ResizeExtent, Key = (0, 0, 0, 0, 0, 0) };
+            if (nodes[i].Append)
+            {
+                appendCount++;
+                ulong end = PageEnd(nodes[i].Revision!.PageNumber, pageSize);
+                if (end > extentAfter)
+                {
+                    extentAfter = end;
+                }
+            }
+        }
+        if (appendCount > 0)
+        {
+            var grow = new Node { Order = order++, Kind = EffectKind.ResizeExtent, Key = (0, 0, 0, 0, 0, 0) };
+            int existingNodeCount = nodes.Count;
             nodes.Add(grow);
-            appends.ForEach(n => Edge(grow, n));
+            for (int i = 0; i < existingNodeCount; i++)
+            {
+                if (nodes[i].Append)
+                {
+                    Edge(grow, nodes[i]);
+                }
+            }
         }
 
         // Barriers: requested ones, then those inserted for unbacked persistence dependencies, then the final flush.
-        List<(PreparedBarrier Barrier, Node Node)> requested = [];
-        foreach (PreparedBarrier b in unit.Barriers)
+        List<(PreparedBarrier Barrier, Node Node)>? requested = null;
+        for (int bIdx = 0; bIdx < unit.Barriers.Count; bIdx++)
         {
+            PreparedBarrier b = unit.Barriers[bIdx];
             var node = new Node { Order = order++, Kind = EffectKind.Flush, Capability = b.Capability, Key = (0, 0, 0, 0, 0, 1) };
             nodes.Add(node);
-            foreach (int after in b.After)
+            for (int aIdx = 0; aIdx < b.After.Count; aIdx++)
             {
+                int after = b.After[aIdx];
                 if (!nodeOf.TryGetValue(after, out Node? n))
                 {
                     return Fail($"Barrier {b.Id} names revision {after}, which the unit does not have.");
                 }
                 Edge(n, node);
             }
-            foreach (int before in b.Before)
+            for (int befIdx = 0; befIdx < b.Before.Count; befIdx++)
             {
+                int before = b.Before[befIdx];
                 if (!nodeOf.TryGetValue(before, out Node? n))
                 {
                     return Fail($"Barrier {b.Id} names revision {before}, which the unit does not have.");
                 }
                 Edge(node, n);
             }
-            requested.Add((b, node));
+            (requested ??= []).Add((b, node));
         }
-        List<(Dependency Dependency, Node? Barrier, string Note)> claims = [];
-        foreach ((Dependency d, Node from, Node to) in persistence)
+        List<(Dependency Dependency, Node? Barrier, string Note)>? claims = null;
+        if (persistence is not null)
         {
-            if (from == to)
+            claims = new List<(Dependency, Node?, string)>(persistence.Count);
+            for (int pIdx = 0; pIdx < persistence.Count; pIdx++)
             {
-                claims.Add((d, null, "Composed into one page transfer: a multi-sector transfer gives no order or atomicity between its bytes (T-TXN-24)."));
-                continue;
-            }
-            (PreparedBarrier Barrier, Node Node) backing = requested.FirstOrDefault(r => r.Barrier.After.Any(a => nodeOf[a] == from) && r.Barrier.Before.Any(b => nodeOf[b] == to));
-            if (backing.Barrier is not null)
-            {
-                claims.Add((d, backing.Node, $"Requested barrier {backing.Barrier.Id}: {backing.Barrier.Capability}."));
-            }
-            else if (policy.Persistence == PersistenceBacking.FlushBarrier)
-            {
-                var node = new Node { Order = order++, Kind = EffectKind.Flush, Capability = FlushCapability, Key = (0, 0, 0, 0, 0, 1) };
-                nodes.Add(node);
-                Edge(from, node);
-                Edge(node, to);
-                claims.Add((d, node, "Inserted flush barrier: " + FlushCapability + "."));
-            }
-            else
-            {
-                Edge(from, to); // the submission order still follows the dependency
-                claims.Add((d, null, "No barrier: a settled buffered transfer gives no survival order after power loss (II-08 §9)."));
+                (Dependency d, Node from, Node to) = persistence[pIdx];
+                if (ReferenceEquals(from, to))
+                {
+                    claims.Add((d, null, "Composed into one page transfer: a multi-sector transfer gives no order or atomicity between its bytes (T-TXN-24)."));
+                    continue;
+                }
+                (PreparedBarrier Barrier, Node Node) backing = default;
+                if (requested is not null)
+                {
+                    for (int rIdx = 0; rIdx < requested.Count; rIdx++)
+                    {
+                        var candidate = requested[rIdx];
+                        bool matchesAfter = false;
+                        for (int aIdx = 0; aIdx < candidate.Barrier.After.Count; aIdx++)
+                        {
+                            if (ReferenceEquals(nodeOf[candidate.Barrier.After[aIdx]], from))
+                            {
+                                matchesAfter = true;
+                                break;
+                            }
+                        }
+                        if (!matchesAfter)
+                        {
+                            continue;
+                        }
+                        bool matchesBefore = false;
+                        for (int befIdx = 0; befIdx < candidate.Barrier.Before.Count; befIdx++)
+                        {
+                            if (ReferenceEquals(nodeOf[candidate.Barrier.Before[befIdx]], to))
+                            {
+                                matchesBefore = true;
+                                break;
+                            }
+                        }
+                        if (matchesBefore)
+                        {
+                            backing = candidate;
+                            break;
+                        }
+                    }
+                }
+                if (backing.Barrier is not null)
+                {
+                    claims.Add((d, backing.Node, $"Requested barrier {backing.Barrier.Id}: {backing.Barrier.Capability}."));
+                }
+                else if (policy.Persistence == PersistenceBacking.FlushBarrier)
+                {
+                    var node = new Node { Order = order++, Kind = EffectKind.Flush, Capability = FlushCapability, Key = (0, 0, 0, 0, 0, 1) };
+                    nodes.Add(node);
+                    Edge(from, node);
+                    Edge(node, to);
+                    claims.Add((d, node, "Inserted flush barrier: " + FlushCapability + "."));
+                }
+                else
+                {
+                    Edge(from, to); // the submission order still follows the dependency
+                    claims.Add((d, null, "No barrier: a settled buffered transfer gives no survival order after power loss (II-08 §9)."));
+                }
             }
         }
         if (unit.TargetExtent is { } targetExtent && targetExtent < extent)
         {
-            if (appends.Count > 0)
+            if (appendCount > 0)
             {
                 return Fail($"Cannot both append pages beyond 0x{extent:X} and truncate to 0x{targetExtent:X}.");
             }
-            if (nodes.Any(n => n.Kind == EffectKind.Transfer && PageEnd(n.Revision!.PageNumber, pageSize) > targetExtent))
+            for (int i = 0; i < nodes.Count; i++)
             {
-                return Fail($"A transfer targets a page beyond the truncation target extent 0x{targetExtent:X}.");
+                Node n = nodes[i];
+                if (n.Kind == EffectKind.Transfer && PageEnd(n.Revision!.PageNumber, pageSize) > targetExtent)
+                {
+                    return Fail($"A transfer targets a page beyond the truncation target extent 0x{targetExtent:X}.");
+                }
             }
             extentAfter = targetExtent;
             var truncate = new Node { Order = order++, Kind = EffectKind.ResizeExtent, Key = (8, 0, 0, 0, 0, 0) };
-            foreach (Node n in nodes)
+            for (int i = 0; i < nodes.Count; i++)
             {
-                Edge(n, truncate);
+                Edge(nodes[i], truncate);
             }
             nodes.Add(truncate);
         }
         if (policy.FinalFlush)
         {
             var final = new Node { Order = order++, Kind = EffectKind.Flush, Capability = FlushCapability, Key = (9, 0, 0, 0, 0, 0) };
-            foreach (Node n in nodes)
+            for (int i = 0; i < nodes.Count; i++)
             {
-                Edge(n, final);
+                Edge(nodes[i], final);
             }
             nodes.Add(final);
         }
 
         // Deterministic topological traversal with the policy's stable tie order: O(V + E log V).
-        var ready = new PriorityQueue<Node, (int, int, int, ulong, int, int, int)>();
-        foreach (Node n in nodes.Where(n => n.Pending == 0))
+        var ready = new PriorityQueue<Node, (int, int, int, ulong, int, int, int)>(nodes.Count);
+        for (int i = 0; i < nodes.Count; i++)
         {
-            ready.Enqueue(n, Priority(n));
+            Node n = nodes[i];
+            if (n.Pending == 0)
+            {
+                ready.Enqueue(n, Priority(n));
+            }
         }
-        List<Node> sorted = [];
+        List<Node> sorted = new(nodes.Count);
         while (ready.TryDequeue(out Node? n, out _))
         {
             sorted.Add(n);
-            foreach (Node s in n.Successors)
+            int succCount = n.SuccessorCount;
+            for (int sIdx = 0; sIdx < succCount; sIdx++)
             {
+                Node s = n.GetSuccessor(sIdx);
                 if (--s.Pending == 0)
                 {
                     ready.Enqueue(s, Priority(s));
@@ -768,15 +1087,16 @@ internal static class ProgramCompiler
         }
 
         // Expand nodes into effects.
-        List<NativeEffect> effects = [];
-        List<PreparedRevision> selectedRevisions = [];
-        foreach (Node n in sorted)
+        List<NativeEffect> effects = new(sorted.Count);
+        List<PreparedRevision> selectedRevisions = new(revCount);
+        for (int i = 0; i < sorted.Count; i++)
         {
-            List<int> predecessors = n.Predecessors.Where(p => p.Steps.Count > 0).Select(p => p.Steps[^1]).Distinct().Order().ToList();
+            Node n = sorted[i];
+            IReadOnlyList<int> predecessors = BuildPredecessors(n);
             switch (n.Kind)
             {
                 case EffectKind.ResizeExtent:
-                    n.Steps.Add(effects.Count);
+                    n.AddStep(effects.Count);
                     if (extentAfter < extent)
                     {
                         effects.Add(new NativeEffect(effects.Count, EffectKind.ResizeExtent)
@@ -795,39 +1115,65 @@ internal static class ProgramCompiler
                     }
                     break;
                 case EffectKind.Flush:
-                    n.Steps.Add(effects.Count);
+                    n.AddStep(effects.Count);
                     effects.Add(new NativeEffect(effects.Count, EffectKind.Flush) { Capability = n.Capability, Predecessors = predecessors });
                     break;
                 default:
                     PreparedRevision r = n.Revision!;
                     selectedRevisions.Add(r);
                     ulong pageStart = (ulong)pageSize * r.PageNumber;
-                    foreach (PageSpan span in Spans(n.Chain, policy.UseDeclaredSpans || r.TransferSeparately, pageSize))
+                    bool useDeclared = policy.UseDeclaredSpans || r.TransferSeparately;
+                    List<PageSpan>? customSpans = useDeclared ? TryMergeDeclaredSpans(n.Chain) : null;
+                    if (customSpans is null)
                     {
-                        n.Steps.Add(effects.Count);
+                        n.AddStep(effects.Count);
                         effects.Add(new NativeEffect(effects.Count, EffectKind.Transfer)
                         {
                             PageNumber = r.PageNumber,
                             RevisionId = r.Id,
                             Purpose = r.Purpose,
                             Origin = n.Append ? PageOrigin.Append : PageOrigin.Existing,
-                            ImageOffset = span.Start,
-                            FileRange = new ByteRange(pageStart + (ulong)span.Start, pageStart + (ulong)span.End),
-                            Source = r.StoredImage.Slice(span.Start, span.Length),
+                            ImageOffset = 0,
+                            FileRange = new ByteRange(pageStart, pageStart + (ulong)pageSize),
+                            Source = r.StoredImage.Slice(0, pageSize),
                             Predecessors = predecessors,
                         });
-                        predecessors = [effects.Count - 1];
+                    }
+                    else
+                    {
+                        for (int sIdx = 0; sIdx < customSpans.Count; sIdx++)
+                        {
+                            PageSpan span = customSpans[sIdx];
+                            n.AddStep(effects.Count);
+                            effects.Add(new NativeEffect(effects.Count, EffectKind.Transfer)
+                            {
+                                PageNumber = r.PageNumber,
+                                RevisionId = r.Id,
+                                Purpose = r.Purpose,
+                                Origin = n.Append ? PageOrigin.Append : PageOrigin.Existing,
+                                ImageOffset = span.Start,
+                                FileRange = new ByteRange(pageStart + (ulong)span.Start, pageStart + (ulong)span.End),
+                                Source = r.StoredImage.Slice(span.Start, span.Length),
+                                Predecessors = predecessors,
+                            });
+                            predecessors = [effects.Count - 1];
+                        }
                     }
                     break;
             }
         }
 
         // Validate the program metadata (II-08 §11): every predecessor is earlier, every transfer inside the extent.
-        foreach (NativeEffect e in effects)
+        for (int i = 0; i < effects.Count; i++)
         {
-            if (e.Predecessors.Any(p => p >= e.Step))
+            NativeEffect e = effects[i];
+            IReadOnlyList<int> preds = e.Predecessors;
+            for (int pIdx = 0; pIdx < preds.Count; pIdx++)
             {
-                return Fail($"Step {e.Step} depends on a later step.");
+                if (preds[pIdx] >= e.Step)
+                {
+                    return Fail($"Step {e.Step} depends on a later step.");
+                }
             }
             if (e.Kind == EffectKind.Transfer && e.FileRange.End > extentAfter)
             {
@@ -835,14 +1181,29 @@ internal static class ProgramCompiler
             }
         }
 
+        IReadOnlyList<PersistenceClaim> persistenceClaims;
+        if (claims is null || claims.Count == 0)
+        {
+            persistenceClaims = Array.Empty<PersistenceClaim>();
+        }
+        else
+        {
+            var claimList = new PersistenceClaim[claims.Count];
+            for (int i = 0; i < claims.Count; i++)
+            {
+                (Dependency dep, Node? barrier, string note) = claims[i];
+                claimList[i] = new PersistenceClaim(dep.From, dep.To, barrier is null ? PersistenceBasis.Hypothesis : PersistenceBasis.Barrier, barrier?.FirstStep, note);
+            }
+            persistenceClaims = claimList;
+        }
+
         var program = new NativeProgram(policy, fileIncarnation, pageSize, [.. effects])
         {
             Selected = selectedRevisions,
-            Coalesced = coalesced,
-            BuildDependencies = build,
-            TransferDependencies = transfers,
-            Persistence = claims.Select(c => new PersistenceClaim(c.Dependency.From, c.Dependency.To,
-                c.Barrier is null ? PersistenceBasis.Hypothesis : PersistenceBasis.Barrier, c.Barrier?.Steps[0], c.Note)).ToList(),
+            Coalesced = (IReadOnlyList<int>?)coalesced ?? Array.Empty<int>(),
+            BuildDependencies = (IReadOnlyList<Dependency>?)build ?? Array.Empty<Dependency>(),
+            TransferDependencies = (IReadOnlyList<Dependency>?)transfers ?? Array.Empty<Dependency>(),
+            Persistence = persistenceClaims,
             ExtentBefore = extent,
             ExtentAfter = extentAfter,
         };
@@ -851,20 +1212,77 @@ internal static class ProgramCompiler
         static (int, int, int, ulong, int, int, int) Priority(Node n) => (n.Key.Class, n.Key.Phase, n.Key.Role, n.Key.Page, n.Key.Chain, n.Key.Order, n.Order);
     }
 
+    /// <summary>Zero-LINQ predecessor step list builder handling 0, 1, and multi-predecessor nodes compactly (Wave 20A).</summary>
+    private static IReadOnlyList<int> BuildPredecessors(Node n)
+    {
+        int count = n.PredecessorCount;
+        if (count == 0)
+        {
+            return Array.Empty<int>();
+        }
+        if (count == 1)
+        {
+            Node p0 = n.GetPredecessor(0);
+            return p0.HasSteps ? [p0.LastStep] : Array.Empty<int>();
+        }
+        var list = new List<int>(count);
+        for (int i = 0; i < count; i++)
+        {
+            Node p = n.GetPredecessor(i);
+            if (p.HasSteps)
+            {
+                list.Add(p.LastStep);
+            }
+        }
+        if (list.Count == 0)
+        {
+            return Array.Empty<int>();
+        }
+        if (list.Count == 1)
+        {
+            return list;
+        }
+        list.Sort();
+        int write = 1;
+        for (int read = 1; read < list.Count; read++)
+        {
+            if (list[read] != list[write - 1])
+            {
+                list[write++] = list[read];
+            }
+        }
+        if (write < list.Count)
+        {
+            list.RemoveRange(write, list.Count - write);
+        }
+        return list;
+    }
+
     internal const string FlushCapability = "FlushFileBuffers on this handle completes after its predecessors' transfers and before its successors are submitted (II-08 §18)";
 
     private static ulong PageEnd(ulong page, int pageSize) => checked(((ulong)pageSize * page) + (ulong)pageSize);
 
-    /// <summary>The transfer plan of one selected revision: its complete page, or the union of its chain's declared spans.</summary>
-    private static List<PageSpan> Spans(IReadOnlyList<PreparedRevision> chain, bool declared, int pageSize)
+    /// <summary>
+    /// Merged declared spans for a chain when every revision declares explicit spans; returns <see langword="null"/>
+    /// to signal the full-page <c>[0, pageSize)</c> fast path without allocating a single-element list (Wave 20A).
+    /// Merges already-sorted per-revision span lists incrementally so memory stays bounded by disjoint spans within
+    /// a single page regardless of chain length (Astra Wave 20 #5).
+    /// </summary>
+    private static List<PageSpan>? TryMergeDeclaredSpans(RevisionChain chain)
     {
-        if (!declared || chain.Any(r => r.Spans is null))
+        int count = chain.Count;
+        for (int i = 0; i < count; i++)
         {
-            return [new PageSpan(0, pageSize)];
+            if (chain[i].Spans is null)
+            {
+                return null;
+            }
         }
-        List<PageSpan> merged = [];
-        foreach (PageSpan s in chain.SelectMany(r => r.Spans!).OrderBy(s => s.Start))
+        IReadOnlyList<PageSpan> firstSpans = chain.First.Spans!;
+        var merged = new List<PageSpan>(firstSpans.Count);
+        for (int j = 0; j < firstSpans.Count; j++)
         {
+            PageSpan s = firstSpans[j];
             if (merged.Count > 0 && s.Start <= merged[^1].End)
             {
                 merged[^1] = merged[^1] with { End = Math.Max(merged[^1].End, s.End) };
@@ -873,6 +1291,33 @@ internal static class ProgramCompiler
             {
                 merged.Add(s);
             }
+        }
+        if (count == 1)
+        {
+            return merged;
+        }
+        var next = new List<PageSpan>(merged.Count);
+        for (int i = 1; i < count; i++)
+        {
+            IReadOnlyList<PageSpan> rhs = chain[i].Spans!;
+            next.Clear();
+            int a = 0;
+            int b = 0;
+            while (a < merged.Count || b < rhs.Count)
+            {
+                PageSpan s = b >= rhs.Count || (a < merged.Count && merged[a].Start <= rhs[b].Start)
+                    ? merged[a++]
+                    : rhs[b++];
+                if (next.Count > 0 && s.Start <= next[^1].End)
+                {
+                    next[^1] = next[^1] with { End = Math.Max(next[^1].End, s.End) };
+                }
+                else
+                {
+                    next.Add(s);
+                }
+            }
+            (merged, next) = (next, merged);
         }
         return merged;
     }

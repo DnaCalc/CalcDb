@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using CalcDb.Catalog;
 using CalcDb.Com.Com;
 using CalcDb.Com.Declarations;
@@ -233,7 +234,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     private Dictionary<string, (PropertyBlob? Blob, string? Failure)>? _tableBlobs;
     private readonly ExplicitFrame[] _openLevels;
     private PrivateOverlay? _openOverlay;
-    private (ulong Page, ImageId Image)[]? _openOverlaySnapshot;
+    private ImmutableArray<(ulong Page, ImageId Image)> _openOverlaySnapshot;
     private ulong _verifiedOverlayGeneration;
     private ReadView? _snapshotView;
     private PrivateOverlay? _snapshotOverlay;
@@ -638,8 +639,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         _selectOrdinal = cursor.Bof || cursor.Eof ? -1 : 0;
         if (recordsetType == 4 && _openOverlay is { } openOverlay)
         {
-            _verifiedOverlayGeneration = openOverlay.MutationGeneration;
-            _openOverlaySnapshot = CaptureOverlayPages(openOverlay);
+            (_verifiedOverlayGeneration, _openOverlaySnapshot) = openOverlay.SnapshotPageImages();
         }
         database.AddRef(); // a recordset keeps its Database object alive
         CaptureNewlyPopulatedSnapshotRows(_selectOrdinal);
@@ -1201,7 +1201,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
 
     private bool OverlayMutatedSinceOpen()
     {
-        if (_openOverlay is not { } overlay || _openOverlaySnapshot is not { } snapshot)
+        if (_openOverlay is not { } overlay || _openOverlaySnapshot.IsDefault)
         {
             return false;
         }
@@ -1210,6 +1210,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             return false;
         }
+        ImmutableArray<(ulong Page, ImageId Image)> snapshot = _openOverlaySnapshot;
         if (overlay.ChangedPageCount != snapshot.Length)
         {
             return true;
@@ -1223,18 +1224,6 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         }
         _verifiedOverlayGeneration = currentGen;
         return false;
-    }
-
-    private static (ulong Page, ImageId Image)[] CaptureOverlayPages(PrivateOverlay overlay)
-    {
-        IReadOnlyCollection<ulong> pages = overlay.ChangedPages;
-        var snapshot = new (ulong Page, ImageId Image)[pages.Count];
-        int i = 0;
-        foreach (ulong page in pages)
-        {
-            snapshot[i++] = (page, overlay.PrivateImage(page)!.Value);
-        }
-        return snapshot;
     }
 
     /// <summary>
@@ -5402,12 +5391,11 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         _openOverlay = Database.Workspace.Transactions.OverlayOf(primarySession.Cache);
         if (RecordsetType == 4 && _openOverlay is { } overlay)
         {
-            _verifiedOverlayGeneration = overlay.MutationGeneration;
-            _openOverlaySnapshot = CaptureOverlayPages(overlay);
+            (_verifiedOverlayGeneration, _openOverlaySnapshot) = overlay.SnapshotPageImages();
         }
         else
         {
-            _openOverlaySnapshot = null;
+            _openOverlaySnapshot = default;
         }
         _openPublishedSerial = primarySession.Cache.PublishedSerial;
         _rowZeroBookmarked = false;

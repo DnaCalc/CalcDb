@@ -9745,10 +9745,54 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     }
                 }
             }
-            int[] order = [.. Enumerable.Range(0, rows.Count)];
+            int rowCount = rows.Count;
+            if (k == 1 && plan.Top is null && sortRawKeyCache is null && rowCount > 0)
+            {
+                OrderKey ord0 = plan.Order[0];
+                if (!ord0.IsGuid && ord0.Program.BareField?.Column.TypeCode != NativeTypes.Guid && !ord0.MemoPrefix)
+                {
+                    bool strictlyOrderedInt32 = _keys[0].Vt == (ushort)VarType.I4;
+                    if (strictlyOrderedInt32)
+                    {
+                        int prev = (int)_keys[0].Int64;
+                        bool desc = ord0.Descending;
+                        for (int r = 1; r < rowCount; r++)
+                        {
+                            NativeVariant kv = _keys[r];
+                            if (kv.Vt != (ushort)VarType.I4)
+                            {
+                                strictlyOrderedInt32 = false;
+                                break;
+                            }
+                            int cur = (int)kv.Int64;
+                            if (desc ? cur >= prev : cur <= prev)
+                            {
+                                strictlyOrderedInt32 = false;
+                                break;
+                            }
+                            prev = cur;
+                        }
+                    }
+                    if (strictlyOrderedInt32)
+                    {
+                        if (rows.Capacity > Math.Max(64, rowCount * 2))
+                        {
+                            rows.TrimExcess();
+                        }
+                        ClearSortedColumnCache();
+                        _ordered = null;
+                        return rows;
+                    }
+                }
+            }
+            int[] order = new int[rowCount];
+            for (int i = 0; i < rowCount; i++)
+            {
+                order[i] = i;
+            }
             bool refused = false;
-            TryBuildCompositeOrderKeys(rows.Count, k);
-            (int ties, TieDisposition disposition, string? tieOpen) = TieRule(rows.Count);
+            TryBuildCompositeOrderKeys(rowCount, k);
+            (int ties, TieDisposition disposition, string? tieOpen) = TieRule(rowCount);
             if (disposition != TieDisposition.StorageOrder)
             {
                 if (disposition == TieDisposition.AceQuicksortOrRefuse && tieOpen is null)
@@ -9764,9 +9808,9 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     }
                     SaveSortedColumnCache(order, sortRawKeyCache, sortProjectedCache, sortProjectedValid);
                     _ordered = order;
-                    return [.. order.Select(i => rows[i])];
+                    return ReorderRows(rows, order);
                 }
-                bool allEqual = AreAllOrderKeysEqual(rows.Count, k, ref refused);
+                bool allEqual = AreAllOrderKeysEqual(rowCount, k, ref refused);
                 if (refused)
                 {
                     ClearSortCaches(sortRawKeyCache, sortProjectedCache);
@@ -9783,7 +9827,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         // TMemo18 (18 rows sharing a 255-char prefix) preserves insertion/PK order (+1) for ASC and DESC.
                         SaveSortedColumnCache(order, sortRawKeyCache, sortProjectedCache, sortProjectedValid);
                         _ordered = order;
-                        return [.. order.Select(i => rows[i])];
+                        return ReorderRows(rows, order);
                     }
                     tieOpen = "the order of tied rows under a Memo ORDER BY key is not recorded";
                 }
@@ -9794,7 +9838,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         ApplyAceQuicksort(order, static (int _, int _, ref bool _) => 0, ref refused);
                         SaveSortedColumnCache(order, sortRawKeyCache, sortProjectedCache, sortProjectedValid);
                         _ordered = order;
-                        return [.. order.Select(i => rows[i])];
+                        return ReorderRows(rows, order);
                     }
                 }
             }
@@ -9813,10 +9857,20 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             SaveSortedColumnCache(order, sortRawKeyCache, sortProjectedCache, sortProjectedValid);
             _ordered = order;
-            List<ResultRow> sorted = [.. order.Select(i => rows[i])];
+            List<ResultRow> sorted = ReorderRows(rows, order);
             if (tieOpen is not null)
             {
                 Runs(order, k, $"{tieOpen} (qualified.md R-SORT-3 tie order)");
+            }
+            return sorted;
+        }
+
+        private static List<ResultRow> ReorderRows(List<ResultRow> rows, int[] order)
+        {
+            var sorted = new List<ResultRow>(order.Length);
+            for (int i = 0; i < order.Length; i++)
+            {
+                sorted.Add(rows[order[i]]);
             }
             return sorted;
         }

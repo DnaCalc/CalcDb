@@ -650,6 +650,37 @@ public sealed class NativeProgramTests
         Assert.False(string.IsNullOrEmpty(compiled.Failure));
     }
 
+    [Fact]
+    public void Wave20_repeated_chain_TransferDependencies_and_PageOutcomes_preserve_order()
+    {
+        var file = new ControlledFile(PageSize);
+        byte[] p9a = Filled(0x11), p9b = Filled(0x12);
+        byte[] p2a = Filled(0x21), p2b = Filled(0x22);
+        // Supply page 9's chain before page 2's chain; TransferDependencies must keep input chain encounter order.
+        var unit = new PreparedUnit(PageSize,
+        [
+            new PreparedRevision(10, 9, p9a) { Phase = 0 },
+            new PreparedRevision(11, 9, p9b) { Previous = 10, Phase = 1 },
+            new PreparedRevision(20, 2, p2a) { Phase = 0 },
+            new PreparedRevision(21, 2, p2b) { Previous = 20, Phase = 1 },
+        ]);
+        NativeProgram program = Compile(unit, ProgramPolicy.CrashOrderRepeat, file);
+        Assert.Equal(
+            [new Dependency(10, 11, DependencyKind.Transfer), new Dependency(20, 21, DependencyKind.Transfer)],
+            program.TransferDependencies);
+
+        NativeOutcome outcome = Run(program, file);
+        Assert.True(outcome.Completed);
+        IReadOnlyList<PageEffectOutcome> outcomes = program.PageOutcomes();
+        Assert.Equal(2, outcomes.Count);
+        Assert.Equal(2UL, outcomes[0].PageNumber);
+        Assert.Equal(PageDisposition.HoldsRevision, outcomes[0].Disposition);
+        Assert.Equal(21, outcomes[0].Revision);
+        Assert.Equal(9UL, outcomes[1].PageNumber);
+        Assert.Equal(PageDisposition.HoldsRevision, outcomes[1].Disposition);
+        Assert.Equal(11, outcomes[1].Revision);
+    }
+
     private sealed class ThrowingFlushFile(int pageSize) : IPositionedFile
     {
         private readonly ControlledFile _inner = new(pageSize);
