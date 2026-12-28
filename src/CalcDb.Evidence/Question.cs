@@ -673,7 +673,7 @@ public sealed record ClaimProcess(string Target, string Member, string Image) : 
 /// </summary>
 public sealed record NativeApiProbe(string Surface, string Scenario) : Operation
 {
-    public static readonly IReadOnlyList<string> ValidSurfaces = ["odbc32", "oledb-com", "net48-odbc", "net48-oledb"];
+    public static readonly IReadOnlyList<string> ValidSurfaces = ["odbc32", "oledb-com", "net48-odbc", "net48-oledb", "real-clients", "mixed-lock"];
 
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public IReadOnlyDictionary<string, string>? Parameters { get; init; }

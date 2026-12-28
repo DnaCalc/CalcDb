@@ -1,0 +1,39 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-lock-mixed-engine/lock-mixed-read-refresh-id-schema-accdb",
+  "bookRefs": [
+    "P0.7",
+    "R-LOCK-3",
+    "READ-REFRESH",
+    "READ-ID",
+    "READ-SCHEMA"
+  ],
+  "description": "Multi-process READ-REFRESH (settling UnobservedPageTimeout for dbPageTimeout=500ms & 1000ms + Idle(8) + fresh open), READ-ID (settling UnqualifiedExternalSlotReuse: delete+reinsert ID=2, delete ID=3+insert ID=999, held Dynaset bookmarks, Field.Value, stale Edit error, Requery), and READ-SCHEMA (held QueryDef executed and actual returned columns/rows read after peer ALTER TABLE and DROP+CREATE TABLE) across ACE/ACE, ACE/CalcDb, and CalcDb/ACE pairings.",
+  "callerSurface": "mixed-lock-multiprocess/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "nativeApiProbe",
+    "modules"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "accdb",
+      "fileName": "r-lock-3-4-txn-main-accdb.accdb",
+      "sha256": "d13aa3a9aa41e0498f91377b1d936ddef59367392f9827944b37c17c0a7a6a44",
+      "length": 290816,
+      "provenance": "r-lock-3-4-txn.create-main-accdb.db5b43c583.a1 qk1-db5b43c583ceb22b806e9d627e0921a2e15d06f9284f9dd4fd5a368f02b1d490 output:r-lock-3-4-txn-main-accdb.accdb"
+    }
+  ],
+  "program": [
+    {
+      "op": "nativeApiProbe",
+      "surface": "mixed-lock",
+      "scenario": "read-refresh-id-schema"
+    },
+    {
+      "op": "observeModules",
+      "label": "after-read-refresh-id-schema"
+    }
+  ]
+}

@@ -127,6 +127,16 @@ public class QuestionKeyTests
         Assert.NotEqual(q.Key(), withParam.Key());
         Assert.Equal(withParam.Key(), EvidenceJson.Deserialize<Question>(EvidenceJson.Serialize(withParam)).Key());
 
+        Question realClients = With() with { Program = [new NativeApiProbe("real-clients", "net48-and-net11-com")] };
+        realClients.Validate();
+        Assert.Equal(realClients.Key(), EvidenceJson.Deserialize<Question>(EvidenceJson.Serialize(realClients)).Key());
+        Assert.Contains("nativeApiProbe", PooledAdmission.Refusal(realClients, PooledAdmission.NativeEnvironment) ?? "", StringComparison.Ordinal);
+
+        Question mixedLock = With() with { Program = [new NativeApiProbe("mixed-lock", "slot-and-table-ranges")] };
+        mixedLock.Validate();
+        Assert.Equal(mixedLock.Key(), EvidenceJson.Deserialize<Question>(EvidenceJson.Serialize(mixedLock)).Key());
+        Assert.Contains("nativeApiProbe", PooledAdmission.Refusal(mixedLock, PooledAdmission.NativeEnvironment) ?? "", StringComparison.Ordinal);
+
         Question badSurface = With() with { Program = [new NativeApiProbe("bogus", "s")] };
         Assert.Throws<EvidenceFormatException>(() => badSurface.Validate());
         Assert.Contains("nativeApiProbe", PooledAdmission.Refusal(q, PooledAdmission.NativeEnvironment) ?? "", StringComparison.Ordinal);
