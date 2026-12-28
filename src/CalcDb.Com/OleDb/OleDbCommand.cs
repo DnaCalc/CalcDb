@@ -699,8 +699,9 @@ internal sealed unsafe class OleDbCommandObject : ComObject
     {
         if (paramSets > 1)
         {
-            OleDbErrorPublisher.PublishSingle(OleDbHResults.DB_E_NOTSUPPORTED, OleDbIids.ICommand, "Multiple parameter sets are not supported for rowset-returning SELECT commands (NotModelled.OleDbMultiSetSelect).", clsid: _session.DataSource.IdentityInfo.Clsid);
-            return OleDbHResults.DB_E_NOTSUPPORTED;
+            // r-oledb-1-native/oledb-params-update-and-txn-accdb: multi-set SELECT (cParamSets > 1) returns E_INVALIDARG (0x80070057).
+            OleDbErrorPublisher.PublishSingle(HResults.E_INVALIDARG, OleDbIids.ICommand, "The parameter is incorrect.", clsid: _session.DataSource.IdentityInfo.Clsid);
+            return HResults.E_INVALIDARG;
         }
 
         if (iid != Guid.Empty && ppRowset is not null)

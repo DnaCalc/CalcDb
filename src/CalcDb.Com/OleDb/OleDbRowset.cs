@@ -853,6 +853,21 @@ internal sealed unsafe class OleDbRowsetObject : ComObject
             return OleDbHResults.DB_E_NOTSUPPORTED;
         }
 
+        // r-oledb-1-native/oledb-accessor-rowset-and-stream-accdb: IRowsetChange::SetData with DBTYPE_IUNKNOWN
+        // returns DB_E_NOTSUPPORTED (0x80040E53) without invoking the consumer's ISequentialStream::Read.
+        for (int i = 0; i < accessor.Bindings.Length; i++)
+        {
+            if (accessor.Bindings[i].BaseTargetType == OleDbConstants.DBTYPE_IUNKNOWN)
+            {
+                OleDbErrorPublisher.PublishSingle(
+                    OleDbHResults.DB_E_NOTSUPPORTED,
+                    OleDbIids.IRowsetChange,
+                    "DBTYPE_IUNKNOWN stream writes via IRowsetChange::SetData are not supported.",
+                    clsid: _session.DataSource.IdentityInfo.Clsid);
+                return OleDbHResults.DB_E_NOTSUPPORTED;
+            }
+        }
+
         // Phase 1 (outside engine latches): read ALL consumer inputs including any ISequentialStream values
         // without clobbering input bytes needed later in the same call (II-14 §28, T-PLAT-57).
         var staged = new OleDbStagedInput[accessor.Bindings.Length];

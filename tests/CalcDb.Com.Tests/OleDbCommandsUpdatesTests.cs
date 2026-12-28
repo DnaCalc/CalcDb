@@ -439,29 +439,29 @@ public sealed unsafe class OleDbCommandsUpdatesTests
             {
                 byte[] bufArr = new byte[3200];
                 fixed (byte* buf = bufArr)
-                while (true)
-                {
-                    nuint* handles = null;
-                    int hr = RsGetNextRows(rs, 0, 0, 16, out ulong got, ref handles);
-                    if (got == 0) break;
-                    try
+                    while (true)
                     {
-                        for (ulong i = 0; i < got; i++)
+                        nuint* handles = null;
+                        int hr = RsGetNextRows(rs, 0, 0, 16, out ulong got, ref handles);
+                        if (got == 0) break;
+                        try
                         {
-                            Assert.Equal(HResults.S_OK, RsGetData(rs, handles[i], hAcc, buf));
-                            int id = Unsafe.ReadUnaligned<int>(buf + 16);
-                            uint txtSt = Unsafe.ReadUnaligned<uint>(buf + 24);
-                            string? txt = txtSt == OleDbConstants.DBSTATUS_S_ISNULL ? null : Marshal.PtrToStringUni((nint)(buf + 40));
-                            results.Add((id, txt));
+                            for (ulong i = 0; i < got; i++)
+                            {
+                                Assert.Equal(HResults.S_OK, RsGetData(rs, handles[i], hAcc, buf));
+                                int id = Unsafe.ReadUnaligned<int>(buf + 16);
+                                uint txtSt = Unsafe.ReadUnaligned<uint>(buf + 24);
+                                string? txt = txtSt == OleDbConstants.DBSTATUS_S_ISNULL ? null : Marshal.PtrToStringUni((nint)(buf + 40));
+                                results.Add((id, txt));
+                            }
                         }
+                        finally
+                        {
+                            Assert.Equal(HResults.S_OK, RsReleaseRows(rs, got, handles));
+                            OleDbTaskMem.CoTaskMemFree(handles);
+                        }
+                        if (hr == OleDbHResults.DB_S_ENDOFROWSET) break;
                     }
-                    finally
-                    {
-                        Assert.Equal(HResults.S_OK, RsReleaseRows(rs, got, handles));
-                        OleDbTaskMem.CoTaskMemFree(handles);
-                    }
-                    if (hr == OleDbHResults.DB_S_ENDOFROWSET) break;
-                }
             }
             finally { Assert.Equal(HResults.S_OK, AccRelease(acc, hAcc, out _)); }
         }
@@ -574,9 +574,9 @@ public sealed unsafe class OleDbCommandsUpdatesTests
                         }
                         finally { OleDbTaskMem.ClearVariant(&pkRestr[2]); }
 
-                        // Unmodelled schema GUID -> honest DB_E_NOTSUPPORTED + NotModelled.OleDbSchemaGuid.
+                        // Unknown schema GUID -> E_INVALIDARG (0x80070057) per sealed r-oledb-1-native/oledb-act-props-and-schema-accdb-mdb.
                         Guid unknownSchema = new("11111111-2222-3333-4444-555555555555");
-                        Assert.Equal(OleDbHResults.DB_E_NOTSUPPORTED, SchemaGetRowset(sr, 0, unknownSchema, 0, null, OleDbIids.IRowset, 0, null, out nint noRs));
+                        Assert.Equal(HResults.E_INVALIDARG, SchemaGetRowset(sr, 0, unknownSchema, 0, null, OleDbIids.IRowset, 0, null, out nint noRs));
                         Assert.Equal(0, noRs);
                     }
                     finally { Release(sr); }
@@ -1259,10 +1259,13 @@ public sealed unsafe class OleDbCommandsUpdatesTests
                         Assert.Equal(OleDbHResults.XACT_E_NOTRANSACTION, TxnCommit(tx));
                         Assert.Equal(OleDbHResults.XACT_E_NOTRANSACTION, TxnAbort(tx));
 
-                        // Start txn -> nested start fails XACT_E_XTIONEXISTS; GetTransactionInfo reports READCOMMITTED.
+                        // Start txn -> nested start succeeds at level 2 (sealed r-oledb-1-native/oledb-params-update-and-txn-accdb),
+                        // then abort inner level 2 so outer level 1 stays active; GetTransactionInfo reports READCOMMITTED.
                         Assert.Equal(HResults.S_OK, TxnStart(tx, OleDbConstants.ISOLATIONLEVEL_READCOMMITTED, 0, 0, out uint lvl));
                         Assert.Equal(1u, lvl);
-                        Assert.Equal(OleDbHResults.XACT_E_XTIONEXISTS, TxnStart(tx, OleDbConstants.ISOLATIONLEVEL_READCOMMITTED, 0, 0, out _));
+                        Assert.Equal(HResults.S_OK, TxnStart(tx, OleDbConstants.ISOLATIONLEVEL_READCOMMITTED, 0, 0, out uint nestedLvl));
+                        Assert.Equal(2u, nestedLvl);
+                        Assert.Equal(HResults.S_OK, TxnAbort(tx));
                         Assert.Equal(HResults.S_OK, TxnGetInfo(tx, out XactTransInfo xinfo));
                         Assert.Equal(OleDbConstants.ISOLATIONLEVEL_READCOMMITTED, xinfo.IsoLevel);
                         Assert.NotEqual(Guid.Empty, xinfo.Uow);
@@ -1639,15 +1642,23 @@ public sealed unsafe class OleDbCommandsUpdatesTests
                             DbBinding* pBinds = stackalloc DbBinding[2];
                             pBinds[0] = new DbBinding
                             {
-                                Ordinal = 1, ObStatus = 0, ObValue = 8, MaxLen = 4,
+                                Ordinal = 1,
+                                ObStatus = 0,
+                                ObValue = 8,
+                                MaxLen = 4,
                                 Part = OleDbConstants.DBPART_STATUS | OleDbConstants.DBPART_VALUE,
-                                ParamIO = OleDbConstants.DBPARAMIO_INPUT, Type = OleDbConstants.DBTYPE_I4,
+                                ParamIO = OleDbConstants.DBPARAMIO_INPUT,
+                                Type = OleDbConstants.DBTYPE_I4,
                             };
                             pBinds[1] = new DbBinding
                             {
-                                Ordinal = 2, ObStatus = 16, ObValue = 24, MaxLen = 4,
+                                Ordinal = 2,
+                                ObStatus = 16,
+                                ObValue = 24,
+                                MaxLen = 4,
                                 Part = OleDbConstants.DBPART_STATUS | OleDbConstants.DBPART_VALUE,
-                                ParamIO = OleDbConstants.DBPARAMIO_INPUT, Type = OleDbConstants.DBTYPE_I4,
+                                ParamIO = OleDbConstants.DBPARAMIO_INPUT,
+                                Type = OleDbConstants.DBTYPE_I4,
                             };
                             Assert.Equal(HResults.S_OK, AccCreate(cmdAcc, OleDbConstants.DBACCESSOR_PARAMETERDATA, 2, pBinds, 32, out nuint hPAcc));
                             try
