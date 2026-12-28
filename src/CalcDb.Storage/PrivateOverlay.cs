@@ -496,7 +496,8 @@ public sealed partial class PageCache
         bool isCompactable = delta.IsDeterministicWholePageCompactable;
         bool isWholePageFootprint = isCompactable && !replacesPage && footprint == DeltaFootprint.WholePage;
         bool omitWholePageSeen = false;
-        ImageId? copyFrom;
+        ImageId? copyFrom = null;
+        bool copyFromCurrentPage = false;
         ImageId baseImage;
         ImageId leasedImage = default;
         ImageId copySourceLeasedImage = default;
@@ -520,7 +521,17 @@ public sealed partial class PageCache
                     return new EditResult(null, PinFailureKind.NoSource, $"Page {pageNumber} has no image in the locker's view.");
                 }
                 baseImage = selected.Value;
-                copyFrom = replacesPage ? null : baseImage;
+                if (!replacesPage)
+                {
+                    if (overlay.View is null)
+                    {
+                        copyFromCurrentPage = true;
+                    }
+                    else
+                    {
+                        copyFrom = baseImage;
+                    }
+                }
             }
             else
             {
@@ -620,7 +631,17 @@ public sealed partial class PageCache
         int? slot;
         try
         {
-            if (copyFrom is { } from)
+            if (copyFromCurrentPage)
+            {
+                PinResult pinned = Pin(pageNumber);
+                if (!pinned.Succeeded)
+                {
+                    return new EditResult(null, pinned.Failure, pinned.Detail);
+                }
+                source = pinned.Pin;
+                baseImage = source!.Image;
+            }
+            else if (copyFrom is { } from)
             {
                 PinResult pinned = Pin(from);
                 if (!pinned.Succeeded)
@@ -1101,7 +1122,9 @@ public sealed partial class PageCache
         FrameSlot frame = _slots[slot];
         _reserved--;
         var id = new ImageId(page, ++_nextImageSerial);
-        var record = new ImageRecord(id) { Source = ImageSource.ResidentOnly, Owners = 1, Locker = locker.Value, Ready = new FrameHandle(slot, frame.Generation) };
+        ImageRecord record = RentImageRecord(id, ImageSource.ResidentOnly, locker.Value);
+        record.Owners = 1;
+        record.Ready = new FrameHandle(slot, frame.Generation);
         _directory[id] = record;
         frame.Record = record;
         SetFrameStateAndClass(frame, FrameState.MutablePrivate, AdmissionClass.ReuseCandidate);
@@ -1128,7 +1151,15 @@ public sealed partial class PageCache
         return frame.Backing;
     }
 
-    private void ReturnLease(ImageId image) => _slots[_directory[image].Ready!.Value.Slot].IoReferences--;
+    private void ReturnLease(ImageId image)
+    {
+        FrameSlot frame = _slots[_directory[image].Ready!.Value.Slot];
+        frame.IoReferences--;
+        if (frame.IoReferences == 0)
+        {
+            MarkClockCandidateIfEligible(frame.SlotIndex, frame);
+        }
+    }
 
     private void Seal(ImageId image)
     {

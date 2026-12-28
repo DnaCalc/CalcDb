@@ -174,6 +174,9 @@ public sealed record CacheCounters
 
     public long Publications { get; init; }
 
+    /// <summary>Dead, superseded private/non-current ResidentOnly frames recycled before demand-allocating new blocks.</summary>
+    public long PrivateFrameReuses { get; init; }
+
     /// <summary>Distinct resident images times the page size: shared capacity is counted once, however many pins it has.</summary>
     public long ResidentImageBytes { get; init; }
 
@@ -226,6 +229,7 @@ public sealed partial class PageCache
     private readonly int _framesPerBlock;
     private int _allocatedSlots;
     private readonly Stack<int> _free = new();
+    private int _reclaimablePrivateHead = -1;
     private readonly Queue<FrameHandle> _scanOrder = new();
     private readonly Dictionary<ImageId, ImageRecord> _directory = [];
     private readonly Dictionary<ulong, PageEntry> _pages = [];
@@ -248,7 +252,7 @@ public sealed partial class PageCache
     private ulong _nextImageSerial;
     private int _livePins, _liveTokens, _reserved, _scanFrames;
     private long _hits, _misses, _coalesced, _loads, _loadFailures, _probes, _evictions, _scanEvictions, _noFrame, _noSource;
-    private long _parked, _preservationReads, _spillWrites, _spillFailures, _spillLoads, _spillRejects, _admissionWaits, _drainWaits, _publications;
+    private long _parked, _preservationReads, _spillWrites, _spillFailures, _spillLoads, _spillRejects, _admissionWaits, _drainWaits, _publications, _privateFrameReuses;
 
     public PageCache(IPageSource source, ulong fileIncarnation, int pageSize, int frameCount, int framesPerBlock = 64, int? scanAllowance = null, int maxWaitersPerLoad = 64, ISpillStore? spill = null, IPageCodec? codec = null, LocalLockManager? locks = null)
     {
@@ -772,9 +776,30 @@ public sealed partial class PageCache
     {
         while (true)
         {
-            PinResult result = Pin(CurrentImage(pageNumber), admission, cancellation);
-            if (result.Failure != PinFailureKind.NoSource || !WaitForPublication(pageNumber, cancellation))
+            ImageId selected = CurrentImage(pageNumber);
+            PinResult result = Pin(selected, admission, cancellation);
+            if (result.Failure != PinFailureKind.NoSource)
             {
+                return result;
+            }
+            if (CurrentImage(pageNumber) != selected)
+            {
+                if (cancellation.IsCancellationRequested)
+                {
+                    return new PinResult(null, PinFailureKind.Cancelled);
+                }
+                continue;
+            }
+            if (!WaitForPublication(pageNumber, cancellation))
+            {
+                if (CurrentImage(pageNumber) != selected)
+                {
+                    if (cancellation.IsCancellationRequested)
+                    {
+                        return new PinResult(null, PinFailureKind.Cancelled);
+                    }
+                    continue;
+                }
                 return result;
             }
         }
@@ -795,9 +820,30 @@ public sealed partial class PageCache
     {
         while (true)
         {
-            PinLeaseResult result = PinLease(CurrentImage(pageNumber), admission, cancellation);
-            if (result.Failure != PinFailureKind.NoSource || !WaitForPublication(pageNumber, cancellation))
+            ImageId selected = CurrentImage(pageNumber);
+            PinLeaseResult result = PinLease(selected, admission, cancellation);
+            if (result.Failure != PinFailureKind.NoSource)
             {
+                return result;
+            }
+            if (CurrentImage(pageNumber) != selected)
+            {
+                if (cancellation.IsCancellationRequested)
+                {
+                    return new PinLeaseResult(PinFailureKind.Cancelled);
+                }
+                continue;
+            }
+            if (!WaitForPublication(pageNumber, cancellation))
+            {
+                if (CurrentImage(pageNumber) != selected)
+                {
+                    if (cancellation.IsCancellationRequested)
+                    {
+                        return new PinLeaseResult(PinFailureKind.Cancelled);
+                    }
+                    continue;
+                }
                 return result;
             }
         }
@@ -871,6 +917,11 @@ public sealed partial class PageCache
                     }
                     else
                     {
+                        if (hit.Pins == 0)
+                        {
+                            ClearClockCandidate(ready.Slot);
+                            UnlistReclaimablePrivate(ready.Slot, hit);
+                        }
                         hit.Pins++;
                         _livePins++;
                         pin = new PagePin(this, target, ready, hit.Backing);
@@ -1198,8 +1249,8 @@ public sealed partial class PageCache
             {
                 record.Source = ImageSource.ResidentOnly;
             }
-            DropIfUnreferenced(record); // a spill record whose last owner left during the load is released now
-            // The handoff reference keeps the frame until every attached waiter has claimed or cancelled.
+            // Install handoff references and the leader pin before final eligibility evaluation so a handoff- or
+            // pin-protected frame never enters the CLOCK candidate bitmap or private recycling list prematurely.
             frame.Handoff = token.Waiters;
             if (token.LeaderWants)
             {
@@ -1209,11 +1260,17 @@ public sealed partial class PageCache
                 }
                 else
                 {
+                    if (frame.Pins == 0)
+                    {
+                        ClearClockCandidate(slot);
+                        UnlistReclaimablePrivate(slot, frame);
+                    }
                     frame.Pins++;
                     _livePins++;
                     pin = new PagePin(this, token.Image, token.Frame, frame.Backing);
                 }
             }
+            DropIfUnreferenced(record); // a spill record whose last owner left during the load is released now
             token.Succeed();
         }
         _liveTokens--;
@@ -1273,16 +1330,17 @@ public sealed partial class PageCache
             }
             FrameSlot frame = _slots[token.Frame.Slot];
             frame.Handoff--;
-            if (frame.Handoff == 0 && frame.Pins == 0 && frame.State == FrameState.Immutable)
-            {
-                MarkClockCandidateIfEligible(token.Frame.Slot, frame);
-            }
             if (asLease)
             {
                 lease = AcquireLeaseUnderLatch(frame, token.Image, token.Frame);
             }
             else
             {
+                if (frame.Pins == 0)
+                {
+                    ClearClockCandidate(token.Frame.Slot);
+                    UnlistReclaimablePrivate(token.Frame.Slot, frame);
+                }
                 frame.Pins++;
                 _livePins++;
                 pin = new PagePin(this, token.Image, token.Frame, frame.Backing);
@@ -1312,6 +1370,11 @@ public sealed partial class PageCache
 
     private PagePinLease AcquireLeaseUnderLatch(FrameSlot frame, ImageId image, FrameHandle handle)
     {
+        if (frame.Pins == 0)
+        {
+            ClearClockCandidate(handle.Slot);
+            UnlistReclaimablePrivate(handle.Slot, frame);
+        }
         frame.Pins++;
         _livePins++;
         ulong free = ~frame.LeaseMask;
@@ -1559,12 +1622,31 @@ public sealed partial class PageCache
         ReleaseFrame(slot);
     }
 
-    /// <summary>A free frame, a demand-allocated block frame, a scan frame over the scan allowance, or a CLOCK victim; null when none can be reused.</summary>
+    /// <summary>A free frame, a dead superseded private frame, a demand-allocated block frame, a scan frame over the scan allowance, or a CLOCK victim; null when none can be reused.</summary>
     private int? ReserveFrame(AdmissionClass admission)
     {
         if (_free.Count > 0)
         {
             return _free.Pop();
+        }
+        while (_reclaimablePrivateHead >= 0)
+        {
+            int deadSlot = _reclaimablePrivateHead;
+            FrameSlot frame = _slots[deadSlot];
+            UnlistReclaimablePrivate(deadSlot, frame);
+            if (frame.Record is { Source: ImageSource.ResidentOnly, Owners: 0, Loading: null, Spill: null, Ready: { } ready } record
+                && ready.Slot == deadSlot
+                && ready.Generation == frame.Generation
+                && Reclaimable(deadSlot))
+            {
+                ulong pageNumber = record.Id.Page.PageNumber;
+                ImageId current = _pages.TryGetValue(pageNumber, out PageEntry? entry) ? entry.Current : DefaultImage(pageNumber);
+                if (record.Id != current && !NativeBacks(record.Id))
+                {
+                    _privateFrameReuses++;
+                    return Evict(deadSlot);
+                }
+            }
         }
         if (_allocatedSlots < _slots.Length)
         {
@@ -1744,6 +1826,47 @@ public sealed partial class PageCache
 
     private void ClearClockCandidate(int slot) => _clockCandidateBits[slot >> 6] &= ~(1UL << (slot & 63));
 
+    private void EnlistReclaimablePrivate(int slot, FrameSlot frame)
+    {
+        if (frame.InReclaimablePrivate)
+        {
+            return;
+        }
+        frame.InReclaimablePrivate = true;
+        frame.ReclaimablePrivatePrev = -1;
+        frame.ReclaimablePrivateNext = _reclaimablePrivateHead;
+        if (_reclaimablePrivateHead >= 0)
+        {
+            _slots[_reclaimablePrivateHead].ReclaimablePrivatePrev = slot;
+        }
+        _reclaimablePrivateHead = slot;
+    }
+
+    private void UnlistReclaimablePrivate(int slot, FrameSlot frame)
+    {
+        if (!frame.InReclaimablePrivate)
+        {
+            return;
+        }
+        int prev = frame.ReclaimablePrivatePrev;
+        int next = frame.ReclaimablePrivateNext;
+        if (prev >= 0)
+        {
+            _slots[prev].ReclaimablePrivateNext = next;
+        }
+        else
+        {
+            _reclaimablePrivateHead = next;
+        }
+        if (next >= 0)
+        {
+            _slots[next].ReclaimablePrivatePrev = prev;
+        }
+        frame.ReclaimablePrivatePrev = -1;
+        frame.ReclaimablePrivateNext = -1;
+        frame.InReclaimablePrivate = false;
+    }
+
     private void MarkClockCandidateIfEligible(int slot, FrameSlot frame)
     {
         if (frame.Pins == 0 && frame.IoReferences == 0 && frame.Handoff == 0
@@ -1751,10 +1874,24 @@ public sealed partial class PageCache
                 || (frame.State == FrameState.MutablePrivate && frame.Record is { Owners: 0 })))
         {
             SetClockCandidate(slot);
+            if (frame.Record is { Source: ImageSource.ResidentOnly, Owners: 0, Loading: null, Spill: null, Ready: { } ready } record
+                && ready.Slot == slot
+                && ready.Generation == frame.Generation)
+            {
+                ulong pageNumber = record.Id.Page.PageNumber;
+                ImageId current = _pages.TryGetValue(pageNumber, out PageEntry? entry) ? entry.Current : DefaultImage(pageNumber);
+                if (record.Id != current && !NativeBacks(record.Id))
+                {
+                    EnlistReclaimablePrivate(slot, frame);
+                    return;
+                }
+            }
+            UnlistReclaimablePrivate(slot, frame);
         }
         else
         {
             ClearClockCandidate(slot);
+            UnlistReclaimablePrivate(slot, frame);
         }
     }
 
@@ -1840,6 +1977,7 @@ public sealed partial class PageCache
             DropIfUnreferenced(record);
         }
         _evictions++;
+        UnlistReclaimablePrivate(slot, frame);
         frame.Generation++;
         frame.Record = null;
         frame.AdmittedSerial = 0;
@@ -1852,6 +1990,7 @@ public sealed partial class PageCache
     private void ReleaseFrame(int slot)
     {
         FrameSlot frame = _slots[slot];
+        UnlistReclaimablePrivate(slot, frame);
         frame.Generation++;
         frame.Record = null;
         frame.AdmittedSerial = 0;
@@ -1994,6 +2133,10 @@ public sealed partial class PageCache
             _directory[image] = record;
         }
         record.Owners++;
+        if (record.Ready is { } ready && _slots[ready.Slot].Generation == ready.Generation)
+        {
+            MarkClockCandidateIfEligible(ready.Slot, _slots[ready.Slot]);
+        }
     }
 
     private void ReleaseOwner(ImageId image)
@@ -2107,6 +2250,7 @@ public sealed partial class PageCache
                     AdmissionWaits = _admissionWaits,
                     DrainWaits = _drainWaits,
                     Publications = _publications,
+                    PrivateFrameReuses = _privateFrameReuses,
                     ResidentImages = resident,
                     ResidentImageBytes = (long)resident * PageSize,
                     PinnedFrames = pinnedFrames,
@@ -2188,6 +2332,9 @@ public sealed partial class PageCache
         public int IoReferences { get; set; }
         public int Handoff { get; set; }
         public bool ReferenceBit { get; set; }
+        public bool InReclaimablePrivate { get; set; }
+        public int ReclaimablePrivatePrev { get; set; } = -1;
+        public int ReclaimablePrivateNext { get; set; } = -1;
         public AdmissionClass Class { get; private set; }
 
         public int SetState(FrameState state)

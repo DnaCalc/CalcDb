@@ -1254,7 +1254,9 @@ public sealed partial class PageCache
                         }
                         else
                         {
-                            record = new ImageRecord(page.Old) { Source = ImageSource.ResidentOnly, Owners = 1, Ready = new FrameHandle(slot.Value, frame.Generation) };
+                            record = RentImageRecord(page.Old, ImageSource.ResidentOnly);
+                            record.Owners = 1;
+                            record.Ready = new FrameHandle(slot.Value, frame.Generation);
                             _directory[page.Old] = record;
                         }
                         frame.Record = record;
@@ -1580,7 +1582,8 @@ public sealed partial class PageCache
                 {
                     FrameSlot frame = _slots[slot];
                     _reserved--;
-                    var record = new ImageRecord(image) { Source = ImageSource.Native, Ready = new FrameHandle(slot, frame.Generation) };
+                    ImageRecord record = RentImageRecord(image, ImageSource.Native);
+                    record.Ready = new FrameHandle(slot, frame.Generation);
                     _directory[image] = record;
                     frame.Record = record;
                     if (priorAdmittedSerial > 0)
@@ -1615,7 +1618,13 @@ public sealed partial class PageCache
                         finalRecord.Ready = null;
                         finalRecord.Owners = 0;
                         _directory.Remove(finalId);
-                        var record = new ImageRecord(image) { Source = ImageSource.Native, Ready = ready };
+                        if (_imageRecordPool.Count < MaxPoolSize)
+                        {
+                            finalRecord.Reset(default, ImageSource.Native);
+                            _imageRecordPool.Push(finalRecord);
+                        }
+                        ImageRecord record = RentImageRecord(image, ImageSource.Native);
+                        record.Ready = ready;
                         _directory[image] = record;
                         frame.Record = record;
                         if (priorAdmittedSerial > 0)
@@ -1666,6 +1675,12 @@ public sealed partial class PageCache
                 {
                     ReleaseOwner(old);
                     page.OwnsOld = false;
+                }
+                else if (superseded is not null
+                    && superseded.Ready is { } supersededReady
+                    && _slots[supersededReady.Slot].Generation == supersededReady.Generation)
+                {
+                    MarkClockCandidateIfEligible(supersededReady.Slot, _slots[supersededReady.Slot]);
                 }
             }
             DiscardOverlayUnderLatch(attempt.Overlay);
