@@ -74,6 +74,32 @@ public sealed class DatabaseCollation : TextCollation
 
     public override bool UsesAsciiWordOrdinalIgnoreCaseEquality => _sort is not null;
 
+    /// <summary>
+    /// Pre-encode a text's whole comparison key into <paramref name="destination"/> for repeated comparisons against
+    /// the same right-hand operand via <see cref="TryCompareWithEncodedRight"/> (Wave 22D).
+    /// </summary>
+    public bool TryEncodeWholeKey(ReadOnlySpan<char> text, Span<byte> destination, out int written)
+    {
+        if (_sort is { } sort)
+        {
+            return TextOrder.TryEncodeWholeKey(sort, text, destination, out written);
+        }
+        written = 0;
+        return false;
+    }
+
+    /// <summary>Compare <paramref name="left"/> against a key encoded by <see cref="TryEncodeWholeKey"/> (Wave 22D).</summary>
+    public bool TryCompareWithEncodedRight(ReadOnlySpan<char> left, ReadOnlySpan<byte> encodedRight, out int order)
+    {
+        if (_sort is { } sort)
+        {
+            order = TextOrder.CompareWithEncodedRight(sort, left, encodedRight);
+            return true;
+        }
+        order = 0;
+        return false;
+    }
+
     public override bool TryCompare(ReadOnlySpan<char> left, ReadOnlySpan<char> right, out int order)
     {
         if (_sort is { } sort)

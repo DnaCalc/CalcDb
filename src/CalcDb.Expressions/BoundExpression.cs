@@ -2924,6 +2924,16 @@ public sealed unsafe partial class BoundExpression : IDisposable
         return true;
     }
 
+    /// <summary>Pack a 1..4 UTF-16 character window into a single <see cref="ulong"/> key for zero-allocation miss memoization (Wave 22D).</summary>
+    private static ulong PackShortWindow(ReadOnlySpan<char> window)
+    {
+        ulong packed = window[0];
+        if (window.Length > 1) packed |= (ulong)window[1] << 16;
+        if (window.Length > 2) packed |= (ulong)window[2] << 32;
+        if (window.Length > 3) packed |= (ulong)window[3] << 48;
+        return packed;
+    }
+
     private static bool ContainsVariableLengthCollationChar(ReadOnlySpan<char> s)
     {
         for (int i = 0; i < s.Length; i++)
@@ -3017,6 +3027,22 @@ public sealed unsafe partial class BoundExpression : IDisposable
             : initialNextVarOffset >= 0
                 ? Math.Min(initialNextVarOffset, slice.Length)
                 : NextVariableLengthCollationChar(slice, 0);
+
+        // Wave 22D: pre-encode needle once per search and memoize up to 4 recently seen short (1..4 char)
+        // non-matching windows so runs of expanding ligatures (e.g. repeated 'ß') skip redundant key encodings.
+        DatabaseCollation? dbCollation = textOrder as DatabaseCollation;
+        Span<byte> needleKeyBuf = stackalloc byte[2048];
+        int needleKeyLen = 0;
+        bool hasNeedleKey = dbCollation is { Sort: not null }
+            && needle.Length > 0
+            && needle.Length <= 256
+            && dbCollation.TryEncodeWholeKey(needle, needleKeyBuf, out needleKeyLen);
+        ReadOnlySpan<byte> needleKey = hasNeedleKey ? needleKeyBuf[..needleKeyLen] : default;
+        Span<ulong> missKeys = stackalloc ulong[4];
+        Span<byte> missLens = stackalloc byte[4];
+        int missCount = 0;
+        int missNext = 0;
+
         for (int i = 0; i < slice.Length; i++)
         {
             if (needleStartsAsciiWord && IsAsciiWordChar(slice[i]) && !AsciiCharEqualIgnoreCase(slice[i], needleFirstChar))
@@ -3051,47 +3077,84 @@ public sealed unsafe partial class BoundExpression : IDisposable
                         continue;
                     }
                     ReadOnlySpan<char> window = slice.Slice(i, w);
-                    if (!textOrder.TryCompare(window, needle, out int varCmp))
+                    bool cacheable = w is >= 1 and <= 4;
+                    ulong packed = 0;
+                    if (cacheable)
                     {
-                        return TextSearchStatus.UnrecordedSortOrder;
-                    }
-                    if (varCmp == 0)
-                    {
-                        // r-expr-1b/str-instr-compare-modes call 248: ACE returns 0 for InStr(1, 'aæb', 'ae', 1).
-                        if (isInStr && w == 1 && (slice[i] is 'æ' or 'Æ') && needle.Equals("ae", StringComparison.OrdinalIgnoreCase))
+                        packed = PackShortWindow(window);
+                        bool cachedMiss = false;
+                        for (int m = 0; m < missCount; m++)
+                        {
+                            if (missLens[m] == (byte)w && missKeys[m] == packed)
+                            {
+                                cachedMiss = true;
+                                break;
+                            }
+                        }
+                        if (cachedMiss)
                         {
                             continue;
                         }
-                        // evidence/r-q103-ready-gate/expr-textcompare-boolcmp-and-functions-accdb (fff30e6a54.a1 calls 53-54 Row 3,
-                        // 107-108 Row 3): omitted compare on InStr/Replace matches 'ß' (1 char) against 'ss', explicit
-                        // compare 1 (InStr) and 1/2 (Replace) skip 'ß' against 'ss', and unrecorded compare 3 refuses.
-                        if (w == 1 && slice[i] == '\u00DF' && needle.Equals("ss", StringComparison.OrdinalIgnoreCase))
+                    }
+                    int varCmp;
+                    bool cmpOk = hasNeedleKey
+                        ? dbCollation!.TryCompareWithEncodedRight(window, needleKey, out varCmp)
+                        : textOrder.TryCompare(window, needle, out varCmp);
+                    if (!cmpOk)
+                    {
+                        return TextSearchStatus.UnrecordedSortOrder;
+                    }
+                    if (varCmp != 0)
+                    {
+                        if (cacheable)
                         {
-                            if (sharpS == SharpSMode.Expand)
+                            missKeys[missNext] = packed;
+                            missLens[missNext] = (byte)w;
+                            missNext = (missNext + 1) & 3;
+                            if (missCount < 4)
                             {
-                                matchIndex = i;
-                                matchLength = 1;
-                                return TextSearchStatus.Found;
-                            }
-                            if (sharpS == SharpSMode.Skip)
-                            {
-                                continue;
+                                missCount++;
                             }
                         }
-                        // r-def-expr-sql/str-stored-instr-strcomp (#15[6], ID 9: InStr("\uFEFFbom", "b") = 1):
-                        // leading U+FEFF (BOM) at index 0 is zero-weight in InStr text compare and matches starting at 0.
-                        if (isInStr && i == 0 && w == needle.Length + 1 && slice[0] == '\uFEFF'
-                            && !(w < slice.Length && IsCombiningMark(slice[w]))
-                            && !checkWidthFold
-                            && textOrder.TryCompare(slice.Slice(1, needle.Length), needle, out int afterBomCmp)
-                            && afterBomCmp == 0)
+                        continue;
+                    }
+                    // varCmp == 0:
+                    // r-expr-1b/str-instr-compare-modes call 248: ACE returns 0 for InStr(1, 'aæb', 'ae', 1).
+                    if (isInStr && w == 1 && (slice[i] is 'æ' or 'Æ') && needle.Equals("ae", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+                    // evidence/r-q103-ready-gate/expr-textcompare-boolcmp-and-functions-accdb (fff30e6a54.a1 calls 53-54 Row 3,
+                    // 107-108 Row 3): omitted compare on InStr/Replace matches 'ß' (1 char) against 'ss', explicit
+                    // compare 1 (InStr) and 1/2 (Replace) skip 'ß' against 'ss', and unrecorded compare 3 refuses.
+                    if (w == 1 && slice[i] == '\u00DF' && needle.Equals("ss", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (sharpS == SharpSMode.Expand)
                         {
-                            matchIndex = 0;
-                            matchLength = needle.Length + 1;
+                            matchIndex = i;
+                            matchLength = 1;
                             return TextSearchStatus.Found;
                         }
-                        return TextSearchStatus.VariableLengthCollation;
+                        if (sharpS == SharpSMode.Skip)
+                        {
+                            continue;
+                        }
                     }
+                    // r-def-expr-sql/str-stored-instr-strcomp (#15[6], ID 9: InStr("\uFEFFbom", "b") = 1):
+                    // leading U+FEFF (BOM) at index 0 is zero-weight in InStr text compare and matches starting at 0.
+                    if (isInStr && i == 0 && w == needle.Length + 1 && slice[0] == '\uFEFF'
+                        && !(w < slice.Length && IsCombiningMark(slice[w]))
+                        && !checkWidthFold
+                        && (hasNeedleKey
+                            ? dbCollation!.TryCompareWithEncodedRight(slice.Slice(1, needle.Length), needleKey, out int afterBomCmp)
+                            : textOrder.TryCompare(slice.Slice(1, needle.Length), needle, out afterBomCmp))
+                        && afterBomCmp == 0)
+                    {
+                        matchIndex = 0;
+                        matchLength = needle.Length + 1;
+                        return TextSearchStatus.Found;
+                    }
+                    return TextSearchStatus.VariableLengthCollation;
                 }
             }
 
@@ -3103,13 +3166,51 @@ public sealed unsafe partial class BoundExpression : IDisposable
                 {
                     cmp = 0;
                 }
-                else if (!TryCompareEqualFast(textOrder, fixedWindow, needle, isEnUs1033, needleIsAsciiWord, out bool eq))
-                {
-                    return TextSearchStatus.UnrecordedSortOrder;
-                }
                 else
                 {
-                    cmp = eq ? 0 : 1;
+                    bool fixedCacheable = fixedWindow.Length is >= 1 and <= 4;
+                    ulong fixedPacked = 0;
+                    bool cachedMiss = false;
+                    if (fixedCacheable)
+                    {
+                        fixedPacked = PackShortWindow(fixedWindow);
+                        for (int m = 0; m < missCount; m++)
+                        {
+                            if (missLens[m] == (byte)fixedWindow.Length && missKeys[m] == fixedPacked)
+                            {
+                                cachedMiss = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (cachedMiss)
+                    {
+                        cmp = 1;
+                    }
+                    else if (isEnUs1033 && needleIsAsciiWord && IsAsciiWord(fixedWindow))
+                    {
+                        cmp = fixedWindow.Equals(needle, StringComparison.OrdinalIgnoreCase) ? 0 : 1;
+                    }
+                    else
+                    {
+                        bool ok = hasNeedleKey
+                            ? dbCollation!.TryCompareWithEncodedRight(fixedWindow, needleKey, out cmp)
+                            : textOrder.TryCompare(fixedWindow, needle, out cmp);
+                        if (!ok)
+                        {
+                            return TextSearchStatus.UnrecordedSortOrder;
+                        }
+                        if (cmp != 0 && fixedCacheable)
+                        {
+                            missKeys[missNext] = fixedPacked;
+                            missLens[missNext] = (byte)fixedWindow.Length;
+                            missNext = (missNext + 1) & 3;
+                            if (missCount < 4)
+                            {
+                                missCount++;
+                            }
+                        }
+                    }
                 }
                 if (cmp == 0)
                 {
