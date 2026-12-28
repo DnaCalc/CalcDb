@@ -5434,6 +5434,10 @@ public sealed class BoundSelect : IDisposable
                 Literal = node.Literal,
                 Value = node.Value,
                 Text = node.Text,
+                RawText = node.RawText,
+                Bracketed = node.Bracketed,
+                IsParameterMarker = node.IsParameterMarker,
+                Alike = node.Alike,
                 Bytes = node.Bytes,
                 Negated = node.Negated,
                 DoubledDelimiter = node.DoubledDelimiter,
@@ -7187,9 +7191,15 @@ public sealed class BoundSelect : IDisposable
             && node.Operation is ScalarOperation.Add or ScalarOperation.Subtract or ScalarOperation.Multiply
                 or ScalarOperation.Divide or ScalarOperation.IntegerDivide or ScalarOperation.Modulo or ScalarOperation.Power;
 
+        private Dictionary<SyntaxNode, StaticTypeResult>? _plainStaticArithMemo;
+
         /// <summary>Static Field.Type of binary arithmetic operators (+, -, *, /, \, Mod, ^) for decided operand-type pairs.</summary>
         private StaticTypeResult StaticArithmetic(SyntaxNode root, GroupScope? group)
         {
+            if (group is null && _plainStaticArithMemo is not null && _plainStaticArithMemo.TryGetValue(root, out StaticTypeResult memoized))
+            {
+                return memoized;
+            }
             if (root.Left is { } firstLeft
                 && IsArithmeticBinary(firstLeft)
                 && (group is null || (group.Aggregate(firstLeft) is null && group.KeyColumn(firstLeft) is null && group.KeyStaticType(firstLeft) is not { Kind: not OperandKind.Unknown })))
@@ -7200,22 +7210,45 @@ public sealed class BoundSelect : IDisposable
                     && IsArithmeticBinary(leftNode)
                     && (group is null || (group.Aggregate(leftNode) is null && group.KeyColumn(leftNode) is null && group.KeyStaticType(leftNode) is not { Kind: not OperandKind.Unknown })))
                 {
+                    if (group is null && _plainStaticArithMemo is not null && _plainStaticArithMemo.ContainsKey(current))
+                    {
+                        break;
+                    }
                     chain.Add(current);
                     current = leftNode;
                 }
-                StaticTypeResult acc = StaticArithmeticStep(OperandOf(current.Left!, group), OperandOf(current.Right!, group), current.Operation);
+                StaticTypeResult acc = group is null && _plainStaticArithMemo is not null && _plainStaticArithMemo.TryGetValue(current, out StaticTypeResult cachedCurrent)
+                    ? cachedCurrent
+                    : StaticArithmeticStep(OperandOf(current.Left!, group), OperandOf(current.Right!, group), current.Operation);
+                if (group is null)
+                {
+                    (_plainStaticArithMemo ??= new Dictionary<SyntaxNode, StaticTypeResult>(ReferenceEqualityComparer.Instance))[current] = acc;
+                }
                 for (int i = chain.Count - 1; i >= 0; i--)
                 {
                     if (acc.Kind == OperandKind.Unknown)
                     {
+                        if (group is null)
+                        {
+                            (_plainStaticArithMemo ??= new Dictionary<SyntaxNode, StaticTypeResult>(ReferenceEqualityComparer.Instance))[root] = StaticTypeResult.Unknown;
+                        }
                         return StaticTypeResult.Unknown;
                     }
                     SyntaxNode step = chain[i];
                     acc = StaticArithmeticStep(acc, OperandOf(step.Right!, group), step.Operation);
+                    if (group is null)
+                    {
+                        (_plainStaticArithMemo ??= new Dictionary<SyntaxNode, StaticTypeResult>(ReferenceEqualityComparer.Instance))[step] = acc;
+                    }
                 }
                 return acc;
             }
-            return StaticArithmeticStep(OperandOf(root.Left!, group), OperandOf(root.Right!, group), root.Operation);
+            StaticTypeResult computed = StaticArithmeticStep(OperandOf(root.Left!, group), OperandOf(root.Right!, group), root.Operation);
+            if (group is null)
+            {
+                (_plainStaticArithMemo ??= new Dictionary<SyntaxNode, StaticTypeResult>(ReferenceEqualityComparer.Instance))[root] = computed;
+            }
+            return computed;
         }
 
         private static StaticTypeResult StaticArithmeticStep(StaticTypeResult left, StaticTypeResult right, ScalarOperation operation)

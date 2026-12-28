@@ -2038,7 +2038,8 @@ public sealed unsafe partial class BoundExpression
         bool findHasVarChars,
         bool checkWidthFold,
         out int matchIndex,
-        out int matchLength)
+        out int matchLength,
+        int initialNextVarOffset = -1)
     {
         if (textOrder is null)
         {
@@ -2046,7 +2047,7 @@ public sealed unsafe partial class BoundExpression
             matchLength = matchIndex >= 0 ? find.Length : 0;
             return matchIndex >= 0 ? TextSearchStatus.Found : TextSearchStatus.NotFound;
         }
-        return TrySearchText(slice, find, textOrder, isInStr: false, sharpS, sliceVarChars, findHasVarChars, checkWidthFold, out matchIndex, out matchLength);
+        return TrySearchText(slice, find, textOrder, isInStr: false, sharpS, sliceVarChars, findHasVarChars, checkWidthFold, out matchIndex, out matchLength, initialNextVarOffset);
     }
 
     private static TextSearchStatus TryCountReplaceMatches(
@@ -2065,13 +2066,19 @@ public sealed unsafe partial class BoundExpression
         matches = 0;
         outputDelta = 0;
         int pos = 0;
+        int nextVarAbs = remainingVarChars > 0 ? NextVariableLengthCollationChar(tail, 0) : tail.Length;
         while ((maxCount < 0 || matches < maxCount) && pos < tail.Length)
         {
             if (textOrder is null && pos + find.Length > tail.Length)
             {
                 break;
             }
-            TextSearchStatus status = TryFindNextMatch(tail[pos..], find, textOrder, sharpS, remainingVarChars, findHasVarChars, checkWidthFold, out int rel, out int matchLen);
+            if (remainingVarChars > 0 && nextVarAbs < pos)
+            {
+                nextVarAbs = NextVariableLengthCollationChar(tail, pos);
+            }
+            int relNextVar = remainingVarChars > 0 ? Math.Max(0, nextVarAbs - pos) : -1;
+            TextSearchStatus status = TryFindNextMatch(tail[pos..], find, textOrder, sharpS, remainingVarChars, findHasVarChars, checkWidthFold, out int rel, out int matchLen, relNextVar);
             if (status is TextSearchStatus.UnrecordedSortOrder or TextSearchStatus.VariableLengthCollation or TextSearchStatus.WidthFold)
             {
                 return status;
@@ -2142,13 +2149,19 @@ public sealed unsafe partial class BoundExpression
         {
             int srcPos = 0, dstPos = 0, replaced = 0;
             int remainingVarChars = _initialVarChars;
+            int nextVarAbs = remainingVarChars > 0 ? NextVariableLengthCollationChar(_tail, 0) : _tail.Length;
             while ((_maxCount < 0 || replaced < _maxCount) && srcPos < _tail.Length)
             {
                 if (_textOrder is null && srcPos + _find.Length > _tail.Length)
                 {
                     break;
                 }
-                if (TryFindNextMatch(_tail[srcPos..], _find, _textOrder, _sharpS, remainingVarChars, _findHasVarChars, _checkWidthFold, out int rel, out int matchLen) != TextSearchStatus.Found)
+                if (remainingVarChars > 0 && nextVarAbs < srcPos)
+                {
+                    nextVarAbs = NextVariableLengthCollationChar(_tail, srcPos);
+                }
+                int relNextVar = remainingVarChars > 0 ? Math.Max(0, nextVarAbs - srcPos) : -1;
+                if (TryFindNextMatch(_tail[srcPos..], _find, _textOrder, _sharpS, remainingVarChars, _findHasVarChars, _checkWidthFold, out int rel, out int matchLen, relNextVar) != TextSearchStatus.Found)
                 {
                     break;
                 }
