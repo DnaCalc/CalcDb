@@ -1039,6 +1039,36 @@ public sealed class NativeRowAndDataPageTests
         Assert.Equal(expectedRow, actualRow);
     }
 
+    [Fact]
+    public void Wave21_TryAppendPrefixedRow_matches_TryAppendRow_and_handles_overlap()
+    {
+        byte[] pageA = EmptyDataPage(owner: 0);
+        "LVAL"u8.CopyTo(pageA.AsSpan(D.DataPage.Owner.Offset));
+        byte[] pageB = pageA.ToArray();
+
+        byte[] prefix = [0x01, 0x02, 0x03, 0x04];
+        byte[] payload = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60];
+        byte[] combined = [.. prefix, .. payload];
+
+        Assert.True(DataPages.TryAppendRow(pageA, combined, D, out byte slotA, out string? errA, lval: true), errA);
+        Assert.True(DataPages.TryAppendPrefixedRow(pageB, prefix, payload, D, out byte slotB, out string? errB, lval: true), errB);
+        Assert.Equal(slotA, slotB);
+        Assert.Equal(pageA, pageB);
+
+        // Astra Wave 21 m2: payload overlapping prefixDest inside destination page still produces exact prefix || payload.
+        byte[] pageC = EmptyDataPage(owner: 0);
+        "LVAL"u8.CopyTo(pageC.AsSpan(D.DataPage.Owner.Offset));
+        int targetStart = D.PageSize - combined.Length;
+        payload.CopyTo(pageC.AsSpan(targetStart, payload.Length));
+        Assert.True(DataPages.TryAppendPrefixedRow(pageC, prefix, pageC.AsSpan(targetStart, payload.Length), D, out byte slotC, out string? errC, lval: true), errC);
+        Assert.Equal(slotA, slotC);
+        Assert.Equal(combined, pageC.AsSpan(targetStart, combined.Length).ToArray());
+
+        // Empty prefix + empty payload returns false cleanly.
+        Assert.False(DataPages.TryAppendPrefixedRow(pageC, [], [], D, out _, out string? emptyErr, lval: true));
+        Assert.NotNull(emptyErr);
+    }
+
     private static byte[] EmptyDataPage(uint owner)
     {
         byte[] page = new byte[D.PageSize];

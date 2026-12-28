@@ -186,6 +186,90 @@ public static class DataPages
     }
 
     /// <summary>
+    /// Append a two-part row (<paramref name="prefix"/> immediately followed by <paramref name="payload"/>) directly
+    /// into a data/LVAL page without an intermediate scratch copy (Wave 21C: chained LVAL pages write the 4-byte next
+    /// locator and up to 4,072 payload bytes in one pass). Uses the exact same validation and slot updates as
+    /// <see cref="TryAppendRow"/>.
+    /// </summary>
+    public static bool TryAppendPrefixedRow(
+        Span<byte> page,
+        ReadOnlySpan<byte> prefix,
+        ReadOnlySpan<byte> payload,
+        FormatDescriptor d,
+        out byte slot,
+        out string? failure,
+        bool lval = false)
+    {
+        DataPageRules r = d.DataPage;
+        slot = 0;
+        failure = null;
+        if (page.Length != d.PageSize || page[r.Kind.Offset] != 0x01 || IsLvalPage(page, d) != lval)
+        {
+            failure = lval ? "page is not an LVAL page" : "page is not an ordinary data page";
+            return false;
+        }
+        long totalLengthLong = (long)prefix.Length + payload.Length;
+        if (totalLengthLong == 0)
+        {
+            failure = "empty row body";
+            return false;
+        }
+        int count = (int)r.RowCount.Read(page);
+        if (count >= r.WriterSlotLimit)
+        {
+            failure = $"data page already holds {count} slots, the {r.WriterSlotLimit} a writer fills a page to";
+            return false;
+        }
+        int minStart = d.PageSize;
+        for (int i = 0; i < count; i++)
+        {
+            SlotView? existing = CheckedSlot(page, i, d, out string? slotFailure);
+            if (existing is not { } s)
+            {
+                failure = slotFailure;
+                return false;
+            }
+            minStart = s.Start;
+        }
+        int directoryEnd = r.SlotBase + (count * r.SlotEntryBytes);
+        int free = (int)r.FreeCount.Read(page);
+        if (free != minStart - directoryEnd)
+        {
+            failure = $"data page FreeCount {free} does not match free gap {minStart - directoryEnd}";
+            return false;
+        }
+        long needed = totalLengthLong + r.SlotEntryBytes;
+        if (free < needed)
+        {
+            failure = $"data page has {free} free bytes, fewer than the {needed} bytes needed";
+            return false;
+        }
+        int totalLength = (int)totalLengthLong;
+        int start = minStart - totalLength;
+        Span<byte> prefixDest = page.Slice(start, prefix.Length);
+        Span<byte> payloadDest = page.Slice(start + prefix.Length, payload.Length);
+        if (payload.Overlaps(prefixDest))
+        {
+            // Materialize through bounded stack/heap scratch when payload overlaps prefixDest so the two copies
+            // produce the exact concatenated prefix || payload result (Astra Wave 21 m2).
+            Span<byte> tmp = totalLength <= 4096 ? stackalloc byte[totalLength] : new byte[totalLength];
+            prefix.CopyTo(tmp);
+            payload.CopyTo(tmp[prefix.Length..]);
+            tmp.CopyTo(page.Slice(start, totalLength));
+        }
+        else
+        {
+            prefix.CopyTo(prefixDest);
+            payload.CopyTo(payloadDest);
+        }
+        WriteSlotWord(page, r.SlotBase + (count * r.SlotEntryBytes), (ushort)start);
+        r.RowCount.Write(page, (ulong)(count + 1));
+        r.FreeCount.Write(page, (ulong)(free - needed));
+        slot = (byte)count;
+        return true;
+    }
+
+    /// <summary>
     /// Delete one ordinary (non-overflow) slot in place (II-03 §§1.3, 3.3; R-FMT-2 "deleted row slot word",
     /// <c>evidence/r-q20-delete-pages/slot-delete-*</c>, <c>dynaset-empty-all-desc</c>,
     /// <c>evidence/r-q19-growth-open/lv-op-delete-row-chain</c>, <c>lv-op-delete-row-single</c>,

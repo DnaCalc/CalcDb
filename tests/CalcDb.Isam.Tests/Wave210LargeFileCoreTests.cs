@@ -1263,4 +1263,72 @@ public sealed class Wave210LargeFileCoreTests
         var allocatorAfter = new PageAllocator(cache, D, extentPages: LargeFileMode.StandardMaxPages);
         Assert.Equal(LargeFileMode.LargeFileMaxPages, allocatorAfter.MaxPages);
     }
+
+    [Fact]
+    public void Wave21_PageAllocator_rejects_inline_uint_wraparound()
+    {
+        // Astra Wave 21 B1: inlineBase near uint.MaxValue with a high bit set must not wrap around onto page 1.
+        NewDatabaseRequest request = NewDatabaseRequest.AccdbGeneral(FixedTimestamp);
+        byte[][] pages = NewDatabaseSynthesizer.SynthesizePages(request, D);
+        byte[] wrappedDecl = new byte[D.Map.InlineBitmapOffset + 4];
+        D.Map.Type.Write(wrappedDecl, 0);
+        D.Map.InlineBase.Write(wrappedDecl, 0xFFFF_FFF8u);
+        wrappedDecl[D.Map.InlineBitmapOffset + 1] = 0x02; // bit 9 -> 0xFFFF_FFF8 + 9 = 0x1_0000_0001 (wraps to 1 in uint32!)
+        byte[] page1 = pages[1].ToArray();
+        Assert.True(DataPages.TryReplaceRow(page1, D.Map.GlobalFreeSlot, wrappedDecl, D, out string? replErr), replErr);
+        pages[1] = page1;
+
+        using var virtualFile = new SparseVirtualDatabaseFile(pages, virtualExtentPages: 64);
+        var source = new FilePageSource(virtualFile, (uint)D.PageSize, LargeFileMode.StandardMaxPageNumber, LargeFileMode.StandardMaxExtentBytes);
+        var cache = new PageCache(source, virtualFile.Incarnation, D.PageSize, 16);
+        var allocator = new PageAllocator(cache, D, extentPages: 64);
+        List<PageEdit> edits = [];
+        Assert.False(allocator.TryAllocate(null, edits, out uint allocated, out string? fail));
+        Assert.True(allocator.HitDatabaseSizeLimit);
+        Assert.Equal(0u, allocated);
+        Assert.NotNull(fail);
+    }
+
+    [Fact]
+    public void Wave21_PageAllocator_reference_cursor_observes_bitmap_refresh_and_one_frame_cache()
+    {
+        // Astra Wave 21 M1 & M3:
+        // 1. Reference-map allocation must succeed even in a 1-frame cache (Page 1 lease released before pinning bitmap).
+        // 2. Refreshing only the 0x05 bitmap page to free a lower page (page 16) after allocating page 80 must be
+        //    observed by the SAME PageAllocator instance on its next TryAllocate call.
+        NewDatabaseRequest request = NewDatabaseRequest.AccdbGeneral(FixedTimestamp);
+        byte[][] pages = NewDatabaseSynthesizer.SynthesizePages(request, D);
+        const uint bmpPage = 42;
+        byte[] bmp = new byte[D.PageSize];
+        bmp[0] = 0x05;
+        bmp[1] = 0x01;
+        // Mark pages 80 and 81 free in Block 0.
+        bmp[D.Map.BitmapPageBodyOffset + (80 / 8)] |= (byte)(1 << (80 % 8));
+        bmp[D.Map.BitmapPageBodyOffset + (81 / 8)] |= (byte)(1 << (81 % 8));
+        uint[] ptrs = new uint[LargeFileMode.StandardMaxReferenceMapPointers];
+        ptrs[0] = bmpPage;
+        byte[] refDecl = MapDeclaration.EncodeReference(ptrs, D);
+        byte[] page1 = pages[1].ToArray();
+        Assert.True(DataPages.TryReplaceRow(page1, D.Map.GlobalFreeSlot, refDecl, D, out string? replErr), replErr);
+        pages[1] = page1;
+
+        using var virtualFile = new SparseVirtualDatabaseFile(pages, virtualExtentPages: 128);
+        virtualFile.SetPage(bmpPage, bmp);
+        var source = new FilePageSource(virtualFile, (uint)D.PageSize, LargeFileMode.StandardMaxPageNumber, LargeFileMode.StandardMaxExtentBytes);
+        // 1-frame cache verifies Astra M3 (Page 1 lease released before bitmap pin).
+        var cache = new PageCache(source, virtualFile.Incarnation, D.PageSize, 1);
+        var allocator = new PageAllocator(cache, D, extentPages: 128);
+        List<PageEdit> edits = [];
+
+        Assert.True(allocator.TryAllocate(null, edits, out uint first, out string? err1), err1);
+        Assert.Equal(80u, first);
+
+        // Now free page 16 directly in the 0x05 bitmap page (Page 1 untouched!) and refresh only bmpPage (Astra M1).
+        bmp[D.Map.BitmapPageBodyOffset + (16 / 8)] |= (byte)(1 << (16 % 8));
+        virtualFile.SetPage(bmpPage, bmp);
+        cache.RefreshFromFile([bmpPage]);
+
+        Assert.True(allocator.TryAllocate(null, edits, out uint second, out string? err2), err2);
+        Assert.Equal(16u, second);
+    }
 }

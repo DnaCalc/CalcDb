@@ -249,7 +249,7 @@ public sealed class EditFrame : IDisposable
     private readonly IRecordCursor _cursor;
     private readonly TransactionCoordinator _workspace;
     private readonly EditCell[] _cells;
-    private StringBuilder?[]? _stagedMemoChunks;
+    private SegmentedCharBuffer?[]? _stagedMemoChunks;
     private SegmentedByteBuffer?[]? _stagedBinaryChunks;
     private NativeValue[] _indexCheckKeyScratch = [];
     private readonly bool[] _validateOnSet;
@@ -1087,9 +1087,11 @@ public sealed class EditFrame : IDisposable
     }
 
     /// <summary>
-    /// Amortized O(chunk) Memo <c>AppendChunk</c> staging (Wave 6: FMT-05/COM-14): accumulates chunks in a per-column
-    /// <see cref="StringBuilder"/> and materializes lazily on <see cref="Read"/>, <see cref="CandidateValue"/>, or
-    /// <see cref="Update"/>, preserving ValidateOnSet rules and Discard/CancelUpdate semantics.
+    /// Amortized O(chunk) Memo <c>AppendChunk</c> staging (Wave 6: FMT-05/COM-14; Wave 21A: pooled segments):
+    /// accumulates chunks in a per-column <see cref="SegmentedCharBuffer"/> backed by <see cref="ArrayPool{T}"/>
+    /// without <see cref="StringBuilder"/> heap chunk retention, materializing lazily on <see cref="Read"/>,
+    /// <see cref="CandidateValue"/>, or <see cref="Update"/> while preserving ValidateOnSet rules and
+    /// Discard/CancelUpdate semantics.
     /// </summary>
     public EditOutcome AppendMemoChunk(ColumnDescriptor column, ReadOnlySpan<char> chars, bool chunkStarted)
     {
@@ -1158,12 +1160,22 @@ public sealed class EditFrame : IDisposable
             validatedCell.Assigned = true;
             return EditOutcome.Ok;
         }
-        _stagedMemoChunks ??= new StringBuilder?[_cells.Length];
+        _stagedMemoChunks ??= new SegmentedCharBuffer?[_cells.Length];
         if (!chunkStarted)
         {
-            var sb = new StringBuilder(Math.Max(chars.Length, 256));
-            sb.Append(chars);
-            _stagedMemoChunks[targetOrdinal] = sb;
+            var replacement = new SegmentedCharBuffer();
+            try
+            {
+                replacement.Append(chars);
+            }
+            catch
+            {
+                replacement.Release();
+                throw;
+            }
+            SegmentedCharBuffer? previous = _stagedMemoChunks[targetOrdinal];
+            _stagedMemoChunks[targetOrdinal] = replacement;
+            previous?.Release();
         }
         else if (_stagedMemoChunks[targetOrdinal] is { } existing)
         {
@@ -1172,16 +1184,32 @@ public sealed class EditFrame : IDisposable
         else if (_cells[targetOrdinal].State != CellState.Unset
             && _cells[targetOrdinal].Value is { Kind: NativeKind.Text, Text: { } prev })
         {
-            var sb = new StringBuilder(prev.Length + chars.Length);
-            sb.Append(prev);
-            sb.Append(chars);
-            _stagedMemoChunks[targetOrdinal] = sb;
+            var buf = new SegmentedCharBuffer();
+            try
+            {
+                buf.Append(prev.AsSpan());
+                buf.Append(chars);
+            }
+            catch
+            {
+                buf.Release();
+                throw;
+            }
+            _stagedMemoChunks[targetOrdinal] = buf;
         }
         else
         {
-            var sb = new StringBuilder(Math.Max(chars.Length, 256));
-            sb.Append(chars);
-            _stagedMemoChunks[targetOrdinal] = sb;
+            var buf = new SegmentedCharBuffer();
+            try
+            {
+                buf.Append(chars);
+            }
+            catch
+            {
+                buf.Release();
+                throw;
+            }
+            _stagedMemoChunks[targetOrdinal] = buf;
         }
         ref EditCell cell = ref _cells[targetOrdinal];
         cell.State = CellState.Accepted;
@@ -1346,7 +1374,14 @@ public sealed class EditFrame : IDisposable
     {
         if (_stagedMemoChunks is not null)
         {
-            Array.Clear(_stagedMemoChunks);
+            for (int i = 0; i < _stagedMemoChunks.Length; i++)
+            {
+                if (_stagedMemoChunks[i] is { } buf)
+                {
+                    buf.Release();
+                    _stagedMemoChunks[i] = null;
+                }
+            }
         }
         if (_stagedBinaryChunks is not null)
         {
@@ -1363,8 +1398,9 @@ public sealed class EditFrame : IDisposable
 
     private void ClearStagedChunk(int ordinal)
     {
-        if (_stagedMemoChunks is not null)
+        if (_stagedMemoChunks is not null && _stagedMemoChunks[ordinal] is { } memoBuf)
         {
+            memoBuf.Release();
             _stagedMemoChunks[ordinal] = null;
         }
         if (_stagedBinaryChunks is not null && _stagedBinaryChunks[ordinal] is { } buf)
@@ -1376,9 +1412,9 @@ public sealed class EditFrame : IDisposable
 
     private void FlushStagedChunk(int ordinal)
     {
-        if (_stagedMemoChunks is not null && _stagedMemoChunks[ordinal] is { } sb)
+        if (_stagedMemoChunks is not null && _stagedMemoChunks[ordinal] is { } memoBuf)
         {
-            string text = sb.ToString();
+            string text = memoBuf.ToStringAndRelease();
             _stagedMemoChunks[ordinal] = null;
             _cells[ordinal].Value = new NativeValue(NativeKind.Text) { Text = text };
         }
@@ -1396,9 +1432,9 @@ public sealed class EditFrame : IDisposable
         {
             for (int i = 0; i < _stagedMemoChunks.Length; i++)
             {
-                if (_stagedMemoChunks[i] is { } sb)
+                if (_stagedMemoChunks[i] is { } memoBuf)
                 {
-                    _cells[i].Value = new NativeValue(NativeKind.Text) { Text = sb.ToString() };
+                    _cells[i].Value = new NativeValue(NativeKind.Text) { Text = memoBuf.ToStringAndRelease() };
                     _stagedMemoChunks[i] = null;
                 }
             }
@@ -1413,6 +1449,110 @@ public sealed class EditFrame : IDisposable
                     _stagedBinaryChunks[i] = null;
                 }
             }
+        }
+    }
+
+    /// <summary>
+    /// Chunked UTF-16 character accumulator backed by <see cref="ArrayPool{T}"/> segments (Wave 21A): mirrors
+    /// <see cref="SegmentedByteBuffer"/> so repeated Memo <c>AppendChunk</c> calls avoid <see cref="StringBuilder"/>
+    /// heap chunk retention (~256 KiB per 256 KiB Memo) while returning every rented segment on
+    /// <see cref="ToStringAndRelease"/> or <see cref="Release"/>, including on exception.
+    /// </summary>
+    private sealed class SegmentedCharBuffer
+    {
+        private const int MinAdditionalSegmentChars = 2_048;
+        private const int MaxPooledSegmentChars = 32_768;
+
+        private readonly List<(char[] Buffer, int Length)> _segments = [];
+        private int _totalLength;
+
+        public int Length => _totalLength;
+
+        public void Append(ReadOnlySpan<char> chars)
+        {
+            if (chars.IsEmpty)
+            {
+                return;
+            }
+            int firstTake = 0;
+            int lastIndex = _segments.Count - 1;
+            if (lastIndex >= 0)
+            {
+                (char[] tailBuf, int tailUsed) = _segments[lastIndex];
+                int space = tailBuf.Length - tailUsed;
+                if (space >= chars.Length)
+                {
+                    chars.CopyTo(tailBuf.AsSpan(tailUsed, chars.Length));
+                    _segments[lastIndex] = (tailBuf, tailUsed + chars.Length);
+                    _totalLength += chars.Length;
+                    return;
+                }
+                firstTake = space;
+            }
+            int remaining = chars.Length - firstTake;
+            int desired;
+            if (_segments.Count == 0)
+            {
+                desired = Math.Max(256, remaining);
+            }
+            else
+            {
+                int prevClamped = Math.Min(MaxPooledSegmentChars, _segments[lastIndex].Buffer.Length);
+                int nextBucket = Math.Min(MaxPooledSegmentChars, Math.Max(MinAdditionalSegmentChars, prevClamped * 2));
+                desired = Math.Max(remaining, nextBucket);
+            }
+            _segments.EnsureCapacity(_segments.Count + 1);
+            char[] rented = ArrayPool<char>.Shared.Rent(desired);
+            try
+            {
+                chars[firstTake..].CopyTo(rented.AsSpan(0, remaining));
+                _segments.Add((rented, remaining));
+                if (firstTake > 0)
+                {
+                    (char[] tailBuf, int tailUsed) = _segments[lastIndex];
+                    chars[..firstTake].CopyTo(tailBuf.AsSpan(tailUsed, firstTake));
+                    _segments[lastIndex] = (tailBuf, tailUsed + firstTake);
+                }
+                _totalLength += chars.Length;
+            }
+            catch
+            {
+                ArrayPool<char>.Shared.Return(rented);
+                throw;
+            }
+        }
+
+        public string ToStringAndRelease()
+        {
+            string result = _totalLength == 0
+                ? string.Empty
+                : string.Create(_totalLength, _segments, static (dest, segments) =>
+                {
+                    int offset = 0;
+                    for (int i = 0; i < segments.Count; i++)
+                    {
+                        (char[] buf, int used) = segments[i];
+                        if (used > 0)
+                        {
+                            buf.AsSpan(0, used).CopyTo(dest.Slice(offset, used));
+                            offset += used;
+                        }
+                    }
+                });
+            // Release only after successful materialization so a failed string.Create (e.g. OOM) preserves the
+            // accepted staged Memo content for retry, CancelUpdate, or disposal (Astra Wave 21 M4).
+            Release();
+            return result;
+        }
+
+        public void Release()
+        {
+            for (int i = 0; i < _segments.Count; i++)
+            {
+                ArrayPool<char>.Shared.Return(_segments[i].Buffer);
+            }
+            _segments.Clear();
+            _totalLength = 0;
         }
     }
 

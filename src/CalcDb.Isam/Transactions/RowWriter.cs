@@ -2511,6 +2511,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
         {
             footprint.Add(TableFootprints.Row(row.Data));
         }
+        HashSet<LockResource>? updateFootprintSet = null;
         foreach (PageEdit e in edits)
         {
             AddUnique(footprint, new LockResource(e.Page, e.Role switch
@@ -2518,7 +2519,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
                 PageRole.Map => LockPurpose.Map,
                 PageRole.Catalog => LockPurpose.TableDef,
                 _ => LockPurpose.DataPage,
-            }));
+            }), ref updateFootprintSet);
         }
         List<int>? changedPhysical = null;
         IReadOnlyList<IndexCheck> distinctIndexes = semantics.DistinctPhysicalIndexes;
@@ -3014,6 +3015,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
                 edits.Add(new PageEdit(gapPage, new WholePage(new byte[_d.PageSize]), PageRole.Data));
             }
         }
+        HashSet<LockResource>? footprintSet = null;
         foreach (PageEdit e in edits)
         {
             if (e.Role is PageRole.Data or PageRole.Map or PageRole.Catalog)
@@ -3023,7 +3025,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
                     PageRole.Map => LockPurpose.Map,
                     PageRole.Catalog => LockPurpose.TableDef,
                     _ => LockPurpose.DataPage,
-                }));
+                }), ref footprintSet);
             }
         }
 
@@ -3261,18 +3263,19 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
         }
         edits.Add(new PageEdit(root.Page, new DataPageDeleteDelta(root.Row, _d, releasePage), PageRole.Data));
         List<LockResource> footprint = new((lvEdits?.Count ?? 0) + distinctIndexes.Count + 3) { TableFootprints.Row(root) };
+        HashSet<LockResource>? deleteFootprintSet = null;
         if (lvEdits is { Count: > 0 })
         {
             foreach (PageEdit e in lvEdits)
             {
-                AddUnique(footprint, new LockResource(e.Page, e.Role == PageRole.Map ? LockPurpose.Map : LockPurpose.DataPage));
+                AddUnique(footprint, new LockResource(e.Page, e.Role == PageRole.Map ? LockPurpose.Map : LockPurpose.DataPage), ref deleteFootprintSet);
             }
         }
         if (lvReleasedAtClose is { Count: > 0 })
         {
             foreach (uint lvReleased in lvReleasedAtClose)
             {
-                AddUnique(footprint, new LockResource(lvReleased, LockPurpose.DataPage));
+                AddUnique(footprint, new LockResource(lvReleased, LockPurpose.DataPage), ref deleteFootprintSet);
             }
         }
         if (releasePage)
@@ -4091,6 +4094,27 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
         if (!list.Contains(resource))
         {
             list.Add(resource);
+        }
+    }
+
+    private static void AddUnique(List<LockResource> list, LockResource resource, ref HashSet<LockResource>? seenSet)
+    {
+        if (seenSet is not null)
+        {
+            if (seenSet.Add(resource))
+            {
+                list.Add(resource);
+            }
+            return;
+        }
+        if (list.Contains(resource))
+        {
+            return;
+        }
+        list.Add(resource);
+        if (list.Count >= 16)
+        {
+            seenSet = new HashSet<LockResource>(list);
         }
     }
 
@@ -5471,7 +5495,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
         int chunkMax = LongValuePlan.ChainChunkPayloadMax;
         int count = (payload.Length + chunkMax - 1) / chunkMax;
         uint[] pages = new uint[count];
-        List<PageEdit> globalEdits = [];
+        List<PageEdit> globalEdits = new(count);
         for (int i = 0; i < count; i++)
         {
             if (!AllocatePageList(allocator, seen, globalEdits, out uint taken, out failure, allowInteriorNextExtent: allowInteriorNextExtent))
@@ -5481,42 +5505,35 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
             }
             pages[i] = taken;
         }
+        edits.EnsureCapacity(edits.Count + globalEdits.Count + (count * 2));
         edits.AddRange(globalEdits);
         uint stamp = _ticks();
-        byte[] chunkRow = ArrayPool<byte>.Shared.Rent(4 + chunkMax);
-        try
+        Span<byte> nextLocator = stackalloc byte[4];
+        var effectiveCache = new EffectivePageCache();
+        for (int i = 0; i < count; i++)
         {
-            var effectiveCache = new EffectivePageCache();
-            for (int i = 0; i < count; i++)
+            int start = i * chunkMax;
+            int length = Math.Min(chunkMax, payload.Length - start);
+            if (i + 1 < count)
             {
-                int start = i * chunkMax;
-                int length = Math.Min(chunkMax, payload.Length - start);
-                if (i + 1 < count)
-                {
-                    new RowLocator(pages[i + 1], 0).Encode(chunkRow.AsSpan(0, 4));
-                }
-                else
-                {
-                    chunkRow.AsSpan(0, 4).Clear();
-                }
-                payload.Slice(start, length).CopyTo(chunkRow.AsSpan(4, length));
-                byte[] bytesOfPage = new byte[_d.PageSize];
-                DataPages.InitializeLval(bytesOfPage, i == 0 ? stamp : 0, _d);
-                if (!DataPages.TryAppendRow(bytesOfPage, chunkRow.AsSpan(0, 4 + length), _d, out _, out failure, lval: true))
-                {
-                    return null;
-                }
-                edits.Add(new PageEdit(pages[i], new WholePage(bytesOfPage), PageRole.Data));
-                if (!TryApplyMapBit(maps.OwnedMap, pages[i], seen, edits, allocator, out failure, effectiveCache: effectiveCache))
-                {
-                    failure = $"the long-value owned map: {failure}";
-                    return null;
-                }
+                new RowLocator(pages[i + 1], 0).Encode(nextLocator);
             }
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(chunkRow);
+            else
+            {
+                nextLocator.Clear();
+            }
+            byte[] bytesOfPage = new byte[_d.PageSize];
+            DataPages.InitializeLval(bytesOfPage, i == 0 ? stamp : 0, _d);
+            if (!DataPages.TryAppendPrefixedRow(bytesOfPage, nextLocator, payload.Slice(start, length), _d, out _, out failure, lval: true))
+            {
+                return null;
+            }
+            edits.Add(new PageEdit(pages[i], new WholePage(bytesOfPage), PageRole.Data));
+            if (!TryApplyMapBit(maps.OwnedMap, pages[i], seen, edits, allocator, out failure, effectiveCache: effectiveCache))
+            {
+                failure = $"the long-value owned map: {failure}";
+                return null;
+            }
         }
         failure = null;
         return LongValuePlan.EncodeReference(LongValueForm.Chain, (uint)payload.Length, new RowLocator(pages[0], 0), stamp);
