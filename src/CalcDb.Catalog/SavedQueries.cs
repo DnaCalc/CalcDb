@@ -129,16 +129,26 @@ public sealed class SavedQuery
 /// </summary>
 public sealed class QueryCatalog
 {
+    private readonly Dictionary<int, SavedQuery> _byId;
+
     private QueryCatalog(IReadOnlyList<SavedQuery> queries, IReadOnlyList<QueryRow> orphans)
     {
         Queries = queries;
         Orphans = orphans;
+        _byId = new Dictionary<int, SavedQuery>(queries.Count);
+        for (int i = 0; i < queries.Count; i++)
+        {
+            _byId.TryAdd(queries[i].Entry.Id, queries[i]);
+        }
     }
 
     /// <summary>The saved queries in catalog encounter order.</summary>
     public IReadOnlyList<SavedQuery> Queries { get; }
 
     public IReadOnlyList<QueryRow> Orphans { get; }
+
+    /// <summary>O(1) lookup of the first saved query with catalog object <paramref name="objectId"/>, or null.</summary>
+    public SavedQuery? FindById(int objectId) => _byId.GetValueOrDefault(objectId);
 
     /// <summary>Return a catalog snapshot whose matching query carries its pending deferred <see cref="QueryFamily"/>.</summary>
     public QueryCatalog WithPendingFamily(int objectId, QueryFamily family)
@@ -180,9 +190,11 @@ public sealed class QueryCatalog
             }
             list.Add(row);
         }
-        var queries = new List<SavedQuery>();
-        foreach (CatalogEntry e in catalog.Entries.Where(e => e.Type == rules.QueryObjectType))
+        IReadOnlyList<CatalogEntry> queryEntries = catalog.EntriesOfType(rules.QueryObjectType);
+        var queries = new List<SavedQuery>(queryEntries.Count);
+        for (int i = 0; i < queryEntries.Count; i++)
         {
+            CatalogEntry e = queryEntries[i];
             List<QueryRow>? own = byObject.Remove(e.Id, out List<QueryRow>? found) ? found : null;
             if (!includeInternalHelpers && IsInternalMvfHelper(e))
             {

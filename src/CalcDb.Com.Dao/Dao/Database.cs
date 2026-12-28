@@ -100,6 +100,10 @@ internal sealed unsafe class DatabaseObject : DaoObject
     private DatabaseSql? _sql;
     private QueryCatalog? _queries;
     private string? _queriesFailure;
+    private CatalogSnapshot? _queriesCatalog;
+    private CatalogSnapshot? _queryIndexCatalog;
+    private Dictionary<string, CatalogEntry>? _queryEntryByKey;
+    private bool _queryIndexHasSpecialChars;
     private List<string>? _queryOrder;
     private List<PendingTxnQueryDelete>? _pendingTxnQueryDeletes;
     private List<(Isam.Transactions.ExplicitFrame Frame, List<string>? PriorOrder)>? _txnQueryOrderSnapshots;
@@ -411,8 +415,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         _pendingDeferredCatalog = null;
         _overlayRelationships = null;
         _overlayCheckConstraints = null;
-        _queries = null;
-        _queriesFailure = null;
+        ClearQueryCaches();
         if (_overlayEditContexts is not null)
         {
             foreach (TableEditContext ctx in _overlayEditContexts.Values)
@@ -2054,7 +2057,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
             {
                 return SelectRoute.Open(this, name, type, options.Value, pessimistic: lockEdit != 3);
             }
-            if (Queries?.Queries.FirstOrDefault(q => TablesContainerEntryMatches(q.Name, name)) is { } saved)
+            if (FindSavedQueryForDispatch(name) is { } saved)
             {
                 return OpenSaved(saved, type, options.Value);
             }
@@ -2476,7 +2479,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 ? CallResult.Fail(Failure.NotModelled("NotModelled.ExecuteParameterSelect", "Database.Execute of a SELECT with a PARAMETERS clause: 3061 or 3065 is not recorded"))
                 : Affected(Fail(3065, SelectRoute.CannotExecuteSelect));
         }
-        if (Queries?.Queries.FirstOrDefault(q => TablesContainerEntryMatches(q.Name, sql)) is { } saved)
+        if (FindSavedQueryForDispatch(sql) is { } saved)
         {
             return ActionRoute.ExecuteSaved(this, this, saved, options, null, ref _recordsAffected);
         }
@@ -2790,6 +2793,10 @@ internal sealed unsafe class DatabaseObject : DaoObject
     /// The TableDefs members of the current catalog. ACE does not list the tables whose catalog flags carry 0x00030000
     /// (the MSysComplexType_* tables, flags 0x80030000 in r-cat-1b/tabledef-members-ddl; observed in that file only).
     /// </summary>
+    /// <summary>
+    /// Stable O(N log N) sort by database collation name order (CAT-03 / CAT-13; W-01/perf Wave 9). Pre-extracts item
+    /// names once and propagates the first <c>TryCompare</c> refusal cleanly without throwing.
+    /// </summary>
     private bool TrySortByNameOrder<T>(IReadOnlyList<T> items, Func<T, string> nameOf, out T[] sorted, out string? sortFailure)
     {
         if (Collation is not { } order)
@@ -2798,20 +2805,92 @@ internal sealed unsafe class DatabaseObject : DaoObject
             sortFailure = null;
             return true;
         }
-        T[] buffer = [.. items];
+        int n = items.Count;
+        T[] src = new T[n];
+        string[] srcNames = new string[n];
+        for (int i = 0; i < n; i++)
+        {
+            src[i] = items[i];
+            srcNames[i] = nameOf(src[i]);
+        }
+        if (n <= 1)
+        {
+            sorted = src;
+            sortFailure = null;
+            return true;
+        }
+        T[] dst = new T[n];
+        string[] dstNames = new string[n];
+        for (int width = 1; width < n; width <<= 1)
+        {
+            for (int left = 0; left < n; left += width << 1)
+            {
+                int mid = Math.Min(left + width, n);
+                int right = Math.Min(left + (width << 1), n);
+                int i = left, j = mid, k = left;
+                while (i < mid && j < right)
+                {
+                    if (!order.TryCompare(srcNames[i], srcNames[j], out int cmp))
+                    {
+                        sorted = [];
+                        sortFailure = FindInsertionSortFailure(items, nameOf, order)
+                            ?? $"NotModelled.SortOrder: Non-General collation {order.Order} cannot compare '{srcNames[i]}' and '{srcNames[j]}'";
+                        return false;
+                    }
+                    if (cmp <= 0)
+                    {
+                        dst[k] = src[i];
+                        dstNames[k] = srcNames[i];
+                        i++;
+                    }
+                    else
+                    {
+                        dst[k] = src[j];
+                        dstNames[k] = srcNames[j];
+                        j++;
+                    }
+                    k++;
+                }
+                while (i < mid)
+                {
+                    dst[k] = src[i];
+                    dstNames[k] = srcNames[i];
+                    i++;
+                    k++;
+                }
+                while (j < right)
+                {
+                    dst[k] = src[j];
+                    dstNames[k] = srcNames[j];
+                    j++;
+                    k++;
+                }
+            }
+            (src, dst) = (dst, src);
+            (srcNames, dstNames) = (dstNames, srcNames);
+        }
+        sorted = src;
+        sortFailure = null;
+        return true;
+    }
+
+    private static string? FindInsertionSortFailure<T>(IReadOnlyList<T> items, Func<T, string> nameOf, CalcDb.Expressions.DatabaseCollation order)
+    {
+        string[] buffer = new string[items.Count];
+        for (int i = 0; i < items.Count; i++)
+        {
+            buffer[i] = nameOf(items[i]);
+        }
         for (int i = 1; i < buffer.Length; i++)
         {
-            T key = buffer[i];
-            string keyName = nameOf(key);
+            string keyName = buffer[i];
             int j = i - 1;
             while (j >= 0)
             {
-                string otherName = nameOf(buffer[j]);
+                string otherName = buffer[j];
                 if (!order.TryCompare(otherName, keyName, out int cmp))
                 {
-                    sorted = [];
-                    sortFailure = $"NotModelled.SortOrder: Non-General collation {order.Order} cannot compare '{otherName}' and '{keyName}'";
-                    return false;
+                    return $"NotModelled.SortOrder: Non-General collation {order.Order} cannot compare '{otherName}' and '{keyName}'";
                 }
                 if (cmp <= 0)
                 {
@@ -2820,11 +2899,9 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 buffer[j + 1] = buffer[j];
                 j--;
             }
-            buffer[j + 1] = key;
+            buffer[j + 1] = keyName;
         }
-        sorted = buffer;
-        sortFailure = null;
-        return true;
+        return null;
     }
 
     private (IReadOnlyList<string> Names, Func<DefinitionCollection, int, DaoObject> Make, string? Failure) TableDefsMembership()
@@ -2841,9 +2918,22 @@ internal sealed unsafe class DatabaseObject : DaoObject
         return ([.. tables.Select(t => t.Name)], (c, i) =>
         {
             CatalogEntry entry = tables[i];
-            CatalogEntry? live = Catalog.TablesContainer is int liveContainer
-                ? Catalog.Entries.FirstOrDefault(e => e.ParentId == liveContainer && (e.Type == Format.Catalog.LocalTableType || e.Type is 4 or 6) && e.Id == entry.Id && NamesEqual(e.Name, entry.Name))
-                : Catalog.LocalTables(Format).FirstOrDefault(e => e.Id == entry.Id && NamesEqual(e.Name, entry.Name));
+            CatalogEntry? live = null;
+            if (Catalog.TablesContainer is int liveContainer)
+            {
+                IReadOnlyList<CatalogEntry> byId = Catalog.ById(entry.Id).Entries;
+                for (int bi = 0; bi < byId.Count; bi++)
+                {
+                    CatalogEntry candidate = byId[bi];
+                    if (candidate.ParentId == liveContainer
+                        && (candidate.Type == Format.Catalog.LocalTableType || candidate.Type is 4 or 6)
+                        && NamesEqual(candidate.Name, entry.Name))
+                    {
+                        live = candidate;
+                        break;
+                    }
+                }
+            }
             return new TableDefObject(c, live ?? entry);
         }, null);
     }
@@ -5435,8 +5525,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
     {
         ExternalCatalogEpoch++;
         _pendingDeferredCatalog = null;
-        _queries = null;
-        _queriesFailure = null;
+        ClearQueryCaches();
         _sql?.Forget();
         SqlSchemaGeneration++;
         if (dropped.Count > 0)
@@ -5653,11 +5742,20 @@ internal sealed unsafe class DatabaseObject : DaoObject
         }
     }
 
+    private void ClearQueryCaches()
+    {
+        _queries = null;
+        _queriesFailure = null;
+        _queriesCatalog = null;
+        _queryIndexCatalog = null;
+        _queryEntryByKey = null;
+        _queryIndexHasSpecialChars = false;
+    }
+
     private void OnCatalogReloaded()
     {
         _pendingDeferredCatalog = null;
-        _queries = null;
-        _queriesFailure = null;
+        ClearQueryCaches();
         // _tableDefs is intentionally not relisted here: SQL DDL (CREATE/DROP TABLE via Database.Execute) leaves a
         // previously fetched TableDefs collection stale until Refresh() (r-dao-1-err-1/coll-mutation-refresh #11-18,
         // r-q2-cursor-dao/enum-mutation-add-during-walk, r-q2-cursor-dao/enum-mutation-remove-during-walk).
@@ -5680,11 +5778,18 @@ internal sealed unsafe class DatabaseObject : DaoObject
     {
         get
         {
+            CatalogSnapshot currentCatalog = Catalog;
+            if (!ReferenceEquals(_queriesCatalog, currentCatalog))
+            {
+                _queries = null;
+                _queriesFailure = null;
+                _queriesCatalog = currentCatalog;
+            }
             if (_queries is null && _queriesFailure is null)
             {
                 PrivateOverlay? overlay = HasActiveOverlaySchema ? _workspace.Transactions.OverlayOf(Cache) : null;
                 ulong extent = HasActiveOverlaySchema ? OverlayExtentPages : PageCount;
-                QueryCatalog? read = QueryCatalog.Read(Cache, Format, Catalog, extent, out _queriesFailure, overlay);
+                QueryCatalog? read = QueryCatalog.Read(Cache, Format, currentCatalog, extent, out _queriesFailure, overlay);
                 if (read is not null
                     && _workspace.Transactions.TryPeekDeferredCatalogCommit(Cache, out DeferredCatalogCommit? pending)
                     && pending is { Kind: DeferredCatalogCommitKind.QueryDef, PendingQueryObjectId: int pendingId, PendingQueryFlags: int pendingFlags })
@@ -7903,6 +8008,97 @@ internal sealed unsafe class DatabaseObject : DaoObject
         refusalName = null;
         refusalDetail = null;
         return false;
+    }
+
+    private SavedQuery? FindSavedQueryForDispatch(string candidate)
+    {
+        CatalogSnapshot catalog = Catalog;
+        IReadOnlyList<CatalogEntry> queryEntries = catalog.EntriesOfType(Format.Catalog.QueryObjectType);
+        if (queryEntries.Count == 0)
+        {
+            _queryIndexCatalog = null;
+            _queryEntryByKey = null;
+            _queryIndexHasSpecialChars = false;
+            return null;
+        }
+        if (!ReferenceEquals(_queryIndexCatalog, catalog) || _queryEntryByKey is null)
+        {
+            var map = new Dictionary<string, CatalogEntry>(queryEntries.Count, StringComparer.OrdinalIgnoreCase);
+            bool hasSpecial = false;
+            for (int i = 0; i < queryEntries.Count; i++)
+            {
+                CatalogEntry e = queryEntries[i];
+                if (QueryCatalog.IsInternalMvfHelper(e))
+                {
+                    continue;
+                }
+                string key = SchemaWriter.TablesContainerNameKey(e.Name);
+                map.TryAdd(key, e);
+                if (!hasSpecial && !IsPlainGeneralAscii(e.Name))
+                {
+                    hasSpecial = true;
+                }
+            }
+            _queryEntryByKey = map;
+            _queryIndexHasSpecialChars = hasSpecial;
+            _queryIndexCatalog = catalog;
+        }
+        if (_queryEntryByKey.Count == 0)
+        {
+            return null;
+        }
+
+        // Only use direct dictionary dispatch (hits and misses) in domains where TablesContainerNameKey
+        // equality is strictly equivalent to TablesContainerEntryMatches (avoiding precedence inversions
+        // such as Turkish Qİ vs QI where a collation match precedes a direct OrdinalIgnoreCase hit).
+        bool useDirectKeyLookup = candidate.AsSpan().TrimEnd(' ').Length > 64
+            || Collation is not { } order
+            || (!_queryIndexHasSpecialChars
+                && order.Order.Identifier == TextSortOrder.GeneralIdentifier
+                && order.Order.Version is 0 or 1
+                && IsPlainGeneralAscii(candidate));
+        if (useDirectKeyLookup)
+        {
+            string candidateKey = SchemaWriter.TablesContainerNameKey(candidate);
+            return _queryEntryByKey.TryGetValue(candidateKey, out CatalogEntry? directHit)
+                ? ResolveLoadedSavedQuery(directHit, candidate)
+                : null;
+        }
+        for (int i = 0; i < queryEntries.Count; i++)
+        {
+            CatalogEntry e = queryEntries[i];
+            if (!QueryCatalog.IsInternalMvfHelper(e) && TablesContainerEntryMatches(e.Name, candidate))
+            {
+                return ResolveLoadedSavedQuery(e, candidate);
+            }
+        }
+        return null;
+    }
+
+    private SavedQuery? ResolveLoadedSavedQuery(CatalogEntry entry, string candidate)
+    {
+        if (Queries is not { } loaded)
+        {
+            return null;
+        }
+        if (loaded.FindById(entry.Id) is { } byId && TablesContainerEntryMatches(byId.Name, candidate))
+        {
+            return byId;
+        }
+        return loaded.Queries.FirstOrDefault(q => TablesContainerEntryMatches(q.Name, candidate));
+    }
+
+    private static bool IsPlainGeneralAscii(string value)
+    {
+        for (int i = 0; i < value.Length; i++)
+        {
+            char c = value[i];
+            if (c < 0x20 || c > 0x7E || c == '-' || c == '\'')
+            {
+                return false;
+            }
+        }
+        return true;
     }
 
     private bool TablesContainerEntryMatches(string existing, string candidate)
