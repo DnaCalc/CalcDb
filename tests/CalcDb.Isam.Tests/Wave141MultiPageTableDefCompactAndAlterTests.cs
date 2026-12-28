@@ -22,7 +22,8 @@ namespace CalcDb.Isam.Tests;
 /// (2-page ACCDB <c>Wide</c> TableDef <c>CompactDatabase</c> and <c>ALTER TABLE Wide ADD COLUMN C121 LONG</c> +
 /// <c>UPDATE Wide SET C121 = 999 WHERE Id = 1</c>), verifying 0-finding <see cref="NativeImageComparison"/> on both
 /// <c>after-compact</c> and <c>after-alter</c>, and asserting honest refusal boundaries for unrecorded Jet 4 MDB,
-/// cross-format, 1-to-2 growth, &gt;=3-page, ADO/exclusive/non-LONG, and DROP/ALTER COLUMN/CREATE INDEX neighbours.
+/// cross-format, 1-to-2 growth, ADO/exclusive/non-LONG, and DROP/ALTER COLUMN/CREATE INDEX neighbours
+/// (ACCDB-&gt;ACCDB &gt;=3-page TableDef compaction was subsequently closed by Wave 211 / <c>ca6689ca40.a1</c>).
 /// </summary>
 public sealed class Wave141MultiPageTableDefCompactAndAlterTests
 {
@@ -98,14 +99,23 @@ public sealed class Wave141MultiPageTableDefCompactAndAlterTests
         Assert.False(accdbToMdb.Succeeded);
         Assert.Equal("NotModelled.CompactMultiPageTableDef", accdbToMdb.NotModelledTag);
 
-        // 2. CompactDatabase: 3-page ACCDB TableDef (250 LONG columns) -> NotModelled.CompactMultiPageTableDef.
+        // 2. CompactDatabase: 3-page ACCDB TableDef (250 LONG columns) -> now admitted for ACCDB -> ACCDB
+        //    (evidence/r-ado-stream-record-adox/compact-3page-250col-tabledef-accdb ca6689ca40.a1),
+        //    while cross-format 3-page ACCDB -> Jet 4 MDB stays refused as NotModelled.CompactMultiPageTableDef.
         byte[] threePageAccdb = CreateWideAccdb("TooWide", 250);
         CompactResult threePageCompact = DatabaseCompactor.Compact(
             threePageAccdb,
             new CompactRequest(FileFormat.Ace2007, CreationDateBits: FixedDateBits),
             D);
-        Assert.False(threePageCompact.Succeeded);
-        Assert.Equal("NotModelled.CompactMultiPageTableDef", threePageCompact.NotModelledTag);
+        Assert.True(threePageCompact.Succeeded, $"{threePageCompact.FailureKind} {threePageCompact.NotModelledTag} {threePageCompact.Detail}");
+        Assert.Empty(Inspector.Inspect(threePageCompact.Image!, D).Problems);
+
+        CompactResult threePageToMdb = DatabaseCompactor.Compact(
+            threePageAccdb,
+            new CompactRequest(FileFormat.Jet4, CreationDateBits: FixedDateBits),
+            D);
+        Assert.False(threePageToMdb.Succeeded);
+        Assert.Equal("NotModelled.CompactMultiPageTableDef", threePageToMdb.NotModelledTag);
 
         // 3. AlterAddColumn on 2-page ACCDB TableDef: unrecorded neighbours refuse honestly without writing.
         // (a) ADO route -> refused.

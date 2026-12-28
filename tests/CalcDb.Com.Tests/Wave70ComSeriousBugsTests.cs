@@ -509,7 +509,7 @@ public sealed unsafe class Wave70ComSeriousBugsTests : ComManagedTestBase
         byte[] zeroColBytes = AdoAdtgCodec.Encode(zeroColData, out Failure? zeroEncErr);
         Assert.Null(zeroEncErr);
         Assert.False(AdoAdtgCodec.TryDecode(zeroColBytes, out _, out Failure? zeroDecErr));
-        Assert.Equal(AdoPersistence.InvalidSourceFormatMessage, zeroDecErr!.Description);
+        Assert.Equal(AdoPersistence.InvalidAdtgStreamMessage, zeroDecErr!.Description);
 
         // (b) adVarBinary > 255 with DefinedSize <= 255 refused on Encode instead of mod-256 truncation; 255 succeeds.
         PersistedColumn[] binCols = [new PersistedColumn("B", 204, 255, 0, 0, 0x20)];
@@ -555,7 +555,7 @@ public sealed unsafe class Wave70ComSeriousBugsTests : ComManagedTestBase
         Assert.Equal(0x0F, badScaleBytes[^1]);
         badScaleBytes[badScaleBytes.Length - 19] = 29;
         Assert.False(AdoAdtgCodec.TryDecode(badScaleBytes, out _, out Failure? badScaleErr));
-        Assert.Equal(AdoPersistence.InvalidSourceFormatMessage, badScaleErr!.Description);
+        Assert.Equal(AdoPersistence.InvalidAdtgStreamMessage, badScaleErr!.Description);
 
         // (d) TokenColumnDescriptor (0x06) appearing after TokenUnchangedRow (0x07) rejected
         PersistedColumn[] intCols = [new PersistedColumn("ID", 3, 4, 10, 0, 0x10)];
@@ -578,7 +578,7 @@ public sealed unsafe class Wave70ComSeriousBugsTests : ComManagedTestBase
         colDescChunk.CopyTo(lateColBytes, validIntAdtg.Length - 1);
         lateColBytes[^1] = 0x0F;
         Assert.False(AdoAdtgCodec.TryDecode(lateColBytes, out _, out Failure? lateColErr));
-        Assert.Equal(AdoPersistence.InvalidSourceFormatMessage, lateColErr!.Description);
+        Assert.Equal(AdoPersistence.InvalidAdtgStreamMessage, lateColErr!.Description);
     }
 
     // -------------------------------------------------------------------------
@@ -719,12 +719,13 @@ public sealed unsafe class Wave70ComSeriousBugsTests : ComManagedTestBase
         Assert.StartsWith("NotModelled.AdoxLiveTableRename", Fail(Put(liveT1, "Name", "T1_Renamed")).Description, StringComparison.Ordinal);
         Assert.StartsWith("NotModelled.AdoxLiveColumnsAppend", Fail(Method(Recover<DispatchObject>(Ok(Get(liveT1, "Columns"))), "Append", "Extra", 3)).Description, StringComparison.Ordinal);
 
-        // Tables.Delete respects open Recordset hold (NotModelled.AdoxDeleteTableInUse) and updates SQL DDL generation!
+        // Tables.Delete respects open Recordset hold (0x80040E40 / ACE 3211, 86a16034a8.a1 seq 226-236) and updates SQL DDL generation!
         AdoRecordsetObject holder = CreateAdoRecordset();
         Ok(Put(holder, "CursorLocation", 2));
         Ok(Method(holder, "Open", "T1", cn1, 1, 3, 2));
         Failure heldDelete = Fail(Method(tables, "Delete", "T1"));
-        Assert.StartsWith("NotModelled.AdoxDeleteTableInUse", heldDelete.Description, StringComparison.Ordinal);
+        Assert.Equal(unchecked((int)0x80040E40), heldDelete.Scode);
+        Assert.Equal("The database engine could not lock table 'T1' because it is already in use by another person or process.", heldDelete.Description);
         Ok(Method(holder, "Close"));
 
         // Delete V1 and verify Views eviction + Delete T1 updates SQL DDL generation.

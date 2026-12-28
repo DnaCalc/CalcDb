@@ -175,7 +175,7 @@ public sealed unsafe class Wave160Track2AdoXmlAndRparTests : IDisposable
         Assert.Equal(2400, q68Bytes.Length);
         Assert.Equal(ExpectedQ68XmlSha256, Convert.ToHexStringLower(SHA256.HashData(q68Bytes)));
 
-        // 3. Negative boundary: updating a non-null column to Null refuses cleanly as NotModelled.AdoPersistXmlUpdateToNull.
+        // 3. Updating a non-null column to Null emits rs:forcenull='S' and round-trips cleanly (0aa3112f59.a1).
         PersistedColumn[] cols = [new("ID", 3, 4, 10, 255, 16, "W", "ID", true), new("S", 202, 20, 255, 255, 32, "W", "S", false)];
         using var modToNull = new PersistedRow(
             ClientRowState.Modified,
@@ -184,9 +184,18 @@ public sealed unsafe class Wave160Track2AdoXmlAndRparTests : IDisposable
             [false, true],
             1);
         using var data = new PersistedRecordsetData(cols, [modToNull], "W", isUpdatable: true);
-        _ = AdoXmlPersistCodec.Encode(data, out Failure? refusal, isUnicodeStream: false);
-        Assert.NotNull(refusal);
-        Assert.Contains("NotModelled.AdoPersistXmlUpdateToNull", refusal!.Description ?? "", StringComparison.Ordinal);
+        string xml = AdoXmlPersistCodec.Encode(data, out Failure? encodeFail, isUnicodeStream: false);
+        Assert.Null(encodeFail);
+        Assert.Contains("rs:forcenull='S'", xml, StringComparison.Ordinal);
+        Assert.True(AdoXmlPersistCodec.TryDecode(System.Text.Encoding.Latin1.GetBytes(xml), out PersistedRecordsetData? decoded, out Failure? decFail));
+        Assert.Null(decFail);
+        using (decoded!)
+        {
+            Assert.Single(decoded!.Rows);
+            Assert.Equal(ClientRowState.Modified, decoded.Rows[0].State);
+            Assert.Equal(VarType.Null, decoded.Rows[0].Current[1].Type);
+            Assert.Equal(VarType.Bstr, decoded.Rows[0].Original[1].Type);
+        }
     }
 
     [Fact]

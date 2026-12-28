@@ -355,7 +355,7 @@ public sealed unsafe class Wave107AdoSafetyTests : ComManagedTestBase
             Assert.Equal(4, oddLenBytes[^6]);
             oddLenBytes[^6] = 3;
             Assert.False(AdoAdtgCodec.TryDecode(oddLenBytes, out _, out Failure? oddErr));
-            Assert.Equal(AdoPersistence.InvalidSourceFormatMessage, oddErr!.Description);
+            Assert.Equal(AdoPersistence.InvalidAdtgStreamMessage, oddErr!.Description);
         }
     }
 

@@ -161,14 +161,15 @@ public sealed unsafe class Wave73ComSeriousBugsTests : ComManagedTestBase
         Ok(Method(surDest, "Close"));
         Ok(Method(surSrc, "Close"));
 
-        // WriteText with lone UTF-16 surrogate under Charset="utf-8" refuses cleanly (no BOM or U+FFFD written).
+        // WriteText with lone UTF-16 surrogate under Charset="utf-8" writes U+FFFD (EF BF BD) (7e1c0f599a.a1 seq 61-71).
         AdoStreamObject badWrite = CreateAdoStream();
         Ok(Put(badWrite, "Charset", "utf-8"));
         Ok(Method(badWrite, "Open"));
-        Failure loneSurr = Fail(Method(badWrite, "WriteText", "ok\uD800", 0));
-        Assert.StartsWith("NotModelled.AdoStreamWriteTextLoneSurrogate", loneSurr.Description, StringComparison.Ordinal);
-        Assert.Equal(0, Int32Value(Ok(Get(badWrite, "Size"))));
-        Assert.Equal(0, Int32Value(Ok(Get(badWrite, "Position"))));
+        Ok(Method(badWrite, "WriteText", "ok\uD800", 0));
+        Assert.Equal(8, Int32Value(Ok(Get(badWrite, "Size"))));
+        Assert.Equal(8, Int32Value(Ok(Get(badWrite, "Position"))));
+        Ok(Put(badWrite, "Position", 0));
+        Assert.Equal("ok\uFFFD", TextValue(Ok(Method(badWrite, "ReadText", -1))));
         Ok(Method(badWrite, "Close"));
     }
 
