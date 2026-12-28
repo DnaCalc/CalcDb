@@ -7,6 +7,7 @@
 // Removed when the cross-platform library replaces them.
 using System.Runtime.InteropServices;
 using CalcDb.Foundation;
+using CalcDb.Values.Portable;
 
 namespace CalcDb.Values.Temporary;
 
@@ -196,6 +197,7 @@ internal static unsafe partial class StandIns
                 {
                     return hr;
                 }
+                v->Pointer = 0;
             }
             v->Vt = (ushort)VarType.Empty;
             return OleAut.S_OK;
@@ -204,15 +206,19 @@ internal static unsafe partial class StandIns
         {
             case VarType.Bstr:
                 FreeBstr(v->Pointer);
+                v->Pointer = 0;
                 break;
             case VarType.Unknown or VarType.Dispatch:
                 if (v->Pointer != 0)
                 {
                     _ = OleAut.Release(v->Pointer);
+                    v->Pointer = 0;
                 }
                 break;
             case VarType.Record:
                 return OleAut.NotAvailableOnPlatform;
+            case VarType.Variant:
+                return OleAut.DISP_E_BADVARTYPE;
             default:
                 if (ElementSize(vt) == 0 && vt is not (VarType.Empty or VarType.Null))
                 {
@@ -230,18 +236,20 @@ internal static unsafe partial class StandIns
 
     private static int Copy(NativeVariant* dest, NativeVariant* src)
     {
-        if (dest == src)
-        {
-            return OleAut.S_OK;
-        }
         var vt = (VarType)src->Vt;
-        if ((vt & VarType.ByRef) == 0 && (vt & VarType.Array) == 0 && vt is not (VarType.Empty or VarType.Null) && ElementSize(vt) == 0)
-        {
-            return OleAut.DISP_E_BADVARTYPE;
-        }
+        // Check VT_RECORD before ElementSize(vt) == 0 so VariantCopy returns NotAvailableOnPlatform rather than DISP_E_BADVARTYPE (M-07).
         if (vt == VarType.Record)
         {
             return OleAut.NotAvailableOnPlatform;
+        }
+        if (vt == VarType.Variant ||
+            ((vt & VarType.ByRef) == 0 && (vt & VarType.Array) == 0 && vt is not (VarType.Empty or VarType.Null) && ElementSize(vt) == 0))
+        {
+            return OleAut.DISP_E_BADVARTYPE;
+        }
+        if (dest == src)
+        {
+            return OleAut.S_OK;
         }
         // Stage owned payloads (SAFEARRAY copy / BSTR copy / COM AddRef) BEFORE Clear(dest)
         // so aliased or locked targets never trigger UAF or lose their existing payload on failure.
@@ -263,6 +271,10 @@ internal static unsafe partial class StandIns
             else if (vt == VarType.Bstr)
             {
                 copy.Pointer = CopyBstr(src->Pointer);
+                if (src->Pointer != 0 && copy.Pointer == 0)
+                {
+                    return OleAut.E_OUTOFMEMORY;
+                }
             }
             else if (vt is VarType.Unknown or VarType.Dispatch && src->Pointer != 0)
             {
@@ -437,9 +449,17 @@ internal static unsafe partial class StandIns
 
     private static int Destroy(nint psa)
     {
+        if (Dims(psa) == 0)
+        {
+            return OleAut.E_INVALIDARG;
+        }
         if (Locks(psa) > 0)
         {
             return OleAut.DISP_E_ARRAYISLOCKED;
+        }
+        if ((Features(psa) & FadfRecord) != 0)
+        {
+            return OleAut.NotAvailableOnPlatform;
         }
         int hr = ClearElements(psa);
         if (hr != OleAut.S_OK)
@@ -466,7 +486,15 @@ internal static unsafe partial class StandIns
     private static int ClearElementRange(nint psa, long startIndex, long endIndex)
     {
         ushort features = Features(psa);
+        if ((features & FadfRecord) != 0)
+        {
+            return OleAut.NotAvailableOnPlatform;
+        }
         byte* data = (byte*)Data(psa);
+        if (data is null && endIndex > startIndex)
+        {
+            return OleAut.E_INVALIDARG;
+        }
         uint elemSize = ElemSize(psa);
         for (long i = startIndex; i < endIndex; i++)
         {
@@ -492,10 +520,6 @@ internal static unsafe partial class StandIns
                     return hr;
                 }
             }
-            else if ((features & FadfRecord) != 0)
-            {
-                return OleAut.NotAvailableOnPlatform;
-            }
         }
         return OleAut.S_OK;
     }
@@ -503,24 +527,56 @@ internal static unsafe partial class StandIns
     private static int CopyArray(nint psa, out nint copy)
     {
         copy = 0;
-        if ((Features(psa) & (FadfHaveVartype | FadfHaveIid)) == 0)
+        ushort features = Features(psa);
+        if ((features & FadfRecord) != 0)
         {
             return OleAut.NotAvailableOnPlatform;
         }
-        VarType vt = VartypeOf(psa);
+        if ((features & (FadfHaveVartype | FadfHaveIid)) == 0)
+        {
+            return OleAut.NotAvailableOnPlatform;
+        }
         int dims = Dims(psa);
-        var api = stackalloc SafeArrayBound[dims];
+        if (dims == 0)
+        {
+            return OleAut.E_INVALIDARG;
+        }
+        VarType vt = VartypeOf(psa);
+        if (vt == VarType.Record)
+        {
+            return OleAut.NotAvailableOnPlatform;
+        }
+        int expectedSize = ElementSize(vt);
+        if (expectedSize == 0)
+        {
+            return OleAut.DISP_E_BADVARTYPE;
+        }
+        uint size = ElemSize(psa);
+        if (size != (uint)expectedSize)
+        {
+            return OleAut.E_INVALIDARG;
+        }
+        long count = Count(psa);
+        if (Data(psa) == 0 && count > 0)
+        {
+            return OleAut.E_INVALIDARG;
+        }
+
+        SafeArrayBound[]? rentedBounds = dims > 64 ? new SafeArrayBound[dims] : null;
+        Span<SafeArrayBound> apiBounds = rentedBounds is not null ? rentedBounds : stackalloc SafeArrayBound[dims];
         for (int i = 0; i < dims; i++)
         {
-            api[i] = Bounds(psa)[dims - 1 - i];
+            apiBounds[i] = Bounds(psa)[dims - 1 - i];
         }
-        nint result = Create(vt, (uint)dims, api);
+        nint result;
+        fixed (SafeArrayBound* apiPtr = apiBounds)
+        {
+            result = Create(vt, (uint)dims, apiPtr);
+        }
         if (result == 0)
         {
             return OleAut.E_OUTOFMEMORY;
         }
-        long count = Count(psa);
-        uint size = ElemSize(psa);
         byte* from = (byte*)Data(psa), to = (byte*)Data(result);
         for (long i = 0; i < count; i++)
         {
@@ -528,7 +584,14 @@ internal static unsafe partial class StandIns
             switch (vt)
             {
                 case VarType.Bstr:
-                    *(nint*)d = CopyBstr(*(nint*)s);
+                    nint srcBstr = *(nint*)s;
+                    nint copiedBstr = CopyBstr(srcBstr);
+                    if (srcBstr != 0 && copiedBstr == 0)
+                    {
+                        _ = Destroy(result);
+                        return OleAut.E_OUTOFMEMORY;
+                    }
+                    *(nint*)d = copiedBstr;
                     break;
                 case VarType.Unknown or VarType.Dispatch:
                     *(nint*)d = *(nint*)s;
@@ -1521,4 +1584,22 @@ internal static unsafe partial class StandIns
         int nul = full.IndexOf('\0');
         return nul >= 0 ? full[..nul] : full;
     }
+
+    /// <summary>Structured off-Windows capability and refusal inventory (W-02/offwin-automation-inventory, M-07).</summary>
+    internal static OffWindowsAutomationInventorySnapshot CapabilityInventory => OffWindowsAutomationInventory.Current;
+
+    internal static ReadOnlySpan<uint> CanonicalProfiledLcids =>
+    [
+        0x007Fu, 0x0407u, 0x0409u, 0x040Cu, 0x0410u, 0x0413u, 0x0416u,
+        0x0419u, 0x041Du, 0x041Fu, 0x0809u, 0x0C0Au, 0x1C09u,
+    ];
+
+    internal static ReadOnlySpan<uint> AliasProfiledLcids => [0x0000u, 0x0400u, 0x0800u, 0x040Au];
+
+    internal static ReadOnlySpan<VarType> SupportedScalarTypes =>
+    [
+        VarType.Empty, VarType.Null, VarType.UI1, VarType.I2, VarType.I4, VarType.I8,
+        VarType.R4, VarType.R8, VarType.Currency, VarType.Date, VarType.Bool,
+        VarType.Decimal, VarType.Bstr,
+    ];
 }

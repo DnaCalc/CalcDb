@@ -1,4 +1,5 @@
 using CalcDb.Foundation;
+using System.Runtime.CompilerServices;
 
 namespace CalcDb.Values.Portable;
 
@@ -414,6 +415,50 @@ public sealed unsafe class PortableCallFrame : IDisposable
         }
         _ownedTemporaries.Clear();
     }
+
+    /// <summary>
+    /// Packs the prepared arguments of this call frame into contiguous 16-byte <c>wasm32-ilp32</c>
+    /// <see cref="Wasm32Variant"/> slots (<c>W-02/wasm-variant-abi</c>, <c>H-06</c>). Requires a 32-bit ILP32
+    /// callee target declaration. Any host pointers mapped into <paramref name="pointerTable"/> are borrowed from this
+    /// <see cref="PortableCallFrame"/> and remain valid only while the frame is live (before <see cref="Dispose"/>),
+    /// unless <paramref name="pointerTable"/> clones and owns them independently.
+    /// </summary>
+    public bool TryMarshalArgumentsToWasm32(
+        Span<byte> destination,
+        IWasm32PointerTable? pointerTable,
+        out int bytesWritten,
+        out int hresult)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        bytesWritten = 0;
+        if (CalleeTarget.PointerSize != Wasm32Abi.PointerSize)
+        {
+            hresult = PortableHResults.E_INVALIDARG;
+            return false;
+        }
+
+        int count = _arguments.Length;
+        int required = count * Wasm32Abi.VariantArrayStride;
+        if (destination.Length < required)
+        {
+            hresult = PortableHResults.E_INVALIDARG;
+            return false;
+        }
+
+        NativeVariant[] raw = new NativeVariant[count];
+        for (int i = 0; i < count; i++)
+        {
+            raw[i] = *_arguments[i].Value.Pointer;
+        }
+
+        if (!Wasm32Abi.TryWriteVariantArray(raw, destination, pointerTable, out hresult))
+        {
+            return false;
+        }
+
+        bytesWritten = required;
+        return true;
+    }
 }
 
 /// <summary>Result of a portable <c>IDispatch::Invoke</c> call, carrying owned return value and capture telemetry.</summary>
@@ -500,6 +545,17 @@ public sealed unsafe class PortableDispatchCoordinator
             throw new ArgumentException(
                 $"Callee target declaration '{calleeTarget.Target}' does not match TypeInfo target '{typeInfo.TargetDeclaration.Target}': {compat.Mismatches[0].Field}.",
                 nameof(calleeTarget));
+        }
+
+        if (calleeTarget.PointerSize == Wasm32Abi.PointerSize)
+        {
+            TargetCompatibilityResult wasmCompat = Wasm32Abi.VerifyTargetDeclaration(calleeTarget);
+            if (!wasmCompat.IsCompatible)
+            {
+                throw new ArgumentException(
+                    $"Callee target declaration '{calleeTarget.Target}' violates live Wasm32Ilp32 ABI layout ({wasmCompat.Mismatches[0].Field}: expected {wasmCompat.Mismatches[0].Expected}, got {wasmCompat.Mismatches[0].Actual}).",
+                    nameof(calleeTarget));
+            }
         }
 
         _typeInfo = typeInfo;
@@ -1031,13 +1087,15 @@ public sealed unsafe class PortableDispatchCoordinator
             return true;
         }
 
-        // Respect target-declared VARIANT size (16 bytes on Wasm32Ilp32 vs 24 bytes on LP64/WindowsX64) so
-        // distinct adjacent 16-byte wasm32 VARIANTs at +0 and +16 are never falsely flagged as aliased.
-        if (first.TargetType == VarType.Variant && b >= a && (b - a) < (ulong)first.OwnerTarget.Variant.Size)
+        // Respect live target ABI VARIANT size (16 bytes backed by Wasm32Abi on Wasm32Ilp32 vs 24 bytes backed by
+        // NativeVariant on LP64/WindowsX64) so adjacent 16-byte wasm32 VARIANTs at +0 and +16 are never falsely aliased.
+        ulong firstVariantSize = (ulong)GetVariantSizeForTarget(first.OwnerTarget);
+        ulong secondVariantSize = (ulong)GetVariantSizeForTarget(second.OwnerTarget);
+        if (first.TargetType == VarType.Variant && b >= a && (b - a) < firstVariantSize)
         {
             return true;
         }
-        if (second.TargetType == VarType.Variant && a >= b && (a - b) < (ulong)second.OwnerTarget.Variant.Size)
+        if (second.TargetType == VarType.Variant && a >= b && (a - b) < secondVariantSize)
         {
             return true;
         }
@@ -1078,5 +1136,34 @@ public sealed unsafe class PortableDispatchCoordinator
 
         coerced = converted;
         return true;
+    }
+
+    /// <summary>
+    /// Returns the verified ABI <c>VARIANT</c> byte size for <paramref name="target"/>, backed by
+    /// <see cref="Wasm32Abi.VariantSize"/> (16) for <c>wasm32-ilp32</c> and <see cref="NativeVariant"/> (24) for 64-bit targets.
+    /// </summary>
+    public static int GetVariantSizeForTarget(TargetDeclaration target)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        int abiSize = target.PointerSize == Wasm32Abi.PointerSize
+            ? Unsafe.SizeOf<Wasm32Variant>()
+            : Unsafe.SizeOf<NativeVariant>();
+        if (target.Variant.Size != abiSize)
+        {
+            throw new ArgumentException(
+                $"Target declaration '{target.Target}' Variant.Size ({target.Variant.Size}) disagrees with live ABI struct size ({abiSize}).",
+                nameof(target));
+        }
+        return abiSize;
+    }
+
+    /// <summary>
+    /// Returns the verified ABI pointer byte stride for <paramref name="target"/>, backed by
+    /// <see cref="Wasm32Abi.PointerSize"/> (4) for <c>wasm32-ilp32</c> and 8 for 64-bit targets.
+    /// </summary>
+    public static int GetPointerStrideForTarget(TargetDeclaration target)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        return target.PointerSize == Wasm32Abi.PointerSize ? Wasm32Abi.PointerSize : 8;
     }
 }
