@@ -34,6 +34,7 @@ public sealed class NativeCompanionSession : IPublicationTarget, IDisposable
     private readonly ICompanionLockFile? _lockFile;
     private readonly INativeRangeAdapter? _nativeLocks;
     private readonly FileExtentPolicy _extentPolicy;
+    private readonly Func<IPositionedFile, bool>? _readHasLargeModeProperty;
     private readonly bool _ownsHandles;
     private readonly Lock _nativeLockGate = new();
     private readonly Lock _refreshGate = new();
@@ -66,12 +67,14 @@ public sealed class NativeCompanionSession : IPublicationTarget, IDisposable
         bool readOnly,
         bool exclusive,
         LockerId locker,
-        bool ownsHandles)
+        bool ownsHandles,
+        Func<IPositionedFile, bool>? readHasLargeModeProperty)
     {
         _databaseFile = databaseFile;
         _lockFile = lockFile;
         _nativeLocks = nativeLocks;
         _extentPolicy = extentPolicy;
+        _readHasLargeModeProperty = readHasLargeModeProperty;
         Cache = cache;
         Transactions = transactions;
         Profile = profile;
@@ -157,7 +160,8 @@ public sealed class NativeCompanionSession : IPublicationTarget, IDisposable
         int cachePages = 256,
         LocalLockManager? localLocks = null,
         LockerId? locker = null,
-        bool ownsHandles = true)
+        bool ownsHandles = true,
+        Func<IPositionedFile, bool>? readHasLargeModeProperty = null)
     {
         ArgumentNullException.ThrowIfNull(handles);
         return TryOpen(
@@ -170,7 +174,8 @@ public sealed class NativeCompanionSession : IPublicationTarget, IDisposable
             cachePages,
             localLocks,
             locker,
-            ownsHandles);
+            ownsHandles,
+            readHasLargeModeProperty);
     }
 
     /// <summary>
@@ -188,7 +193,8 @@ public sealed class NativeCompanionSession : IPublicationTarget, IDisposable
         int cachePages = 256,
         LocalLockManager? localLocks = null,
         LockerId? locker = null,
-        bool ownsHandles = true)
+        bool ownsHandles = true,
+        Func<IPositionedFile, bool>? readHasLargeModeProperty = null)
     {
         ArgumentNullException.ThrowIfNull(databaseFile);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(cachePages);
@@ -238,10 +244,11 @@ public sealed class NativeCompanionSession : IPublicationTarget, IDisposable
         }
 
         ulong extentPages = extentBytes / (ulong)profile.Descriptor.PageSize;
+        bool hasLargeModeProp = readHasLargeModeProperty is not null && readHasLargeModeProperty(databaseFile);
         LargeFileAdmissionDecision admissionDecision = LargeFileAdmissionPolicy.Evaluate(
             page0,
             extentPages,
-            hasLargeModeProperty: false,
+            hasLargeModeProperty: hasLargeModeProp,
             profile.Descriptor);
         if (!admissionDecision.IsProfileAdmitted || extentPages > LargeFileMode.LargeFileMaxPages)
         {
@@ -304,7 +311,8 @@ public sealed class NativeCompanionSession : IPublicationTarget, IDisposable
                 readOnly,
                 exclusive,
                 effectiveLocker,
-                ownsHandles);
+                ownsHandles,
+                readHasLargeModeProperty);
 
             if (!readOnly)
             {
@@ -1066,6 +1074,58 @@ public sealed class NativeCompanionSession : IPublicationTarget, IDisposable
     public bool IsExclusiveSession(PageCache cache) => Exclusive;
 
     public bool IsSecondaryCommitSlot(PageCache cache) => false;
+
+    /// <summary>
+    /// Automatic <c>LargeCapable -&gt; LargeActive</c> Phase 1 Page 0 seal on <c>DAO 3049</c>
+    /// (<see cref="Edit.MutationError.DatabaseSizeLimit"/>) crossing (<c>A-04 §4.3</c>, <c>PRD-v1.2-04</c>).
+    /// Returns <see langword="null"/> unless this session is strictly in <see cref="LargeFileState.LargeCapable"/>
+    /// (never triggers on <c>Standard</c>, Jet 4 MDB, already <c>LargeActive</c>, or
+    /// <c>UnsealedOversizedRecovery</c>).
+    /// </summary>
+    public LargeFileSealOutcome? TryAutoSealLargeFileMode(PageCache cache)
+    {
+        if (!ReferenceEquals(cache, Cache)
+            || Volatile.Read(ref _disposed) != 0
+            || ReadOnly
+            || !Profile.IsAce
+            || Profile.IsLargeFileSealed
+            || LargeFileState != LargeFileState.LargeCapable)
+        {
+            return null;
+        }
+        Func<IPositionedFile, bool> probe = _readHasLargeModeProperty ?? (static _ => false);
+        return TrySealExclusive(probe, allowUnsealedOversizedRecoverySeal: false);
+    }
+
+    /// <summary>
+    /// Execute a DML/DDL compilation or publication action with one-shot automatic
+    /// <c>LargeCapable -&gt; LargeActive</c> Page 0 seal retry when the first attempt fails strictly with
+    /// <see cref="Edit.MutationError.DatabaseSizeLimit"/> (<c>DAO 3049</c>; <c>A-04 §4.3</c>, <c>T-LARGE-04</c>,
+    /// <c>T-LARGE-18</c>).
+    /// </summary>
+    public T ExecuteWithAutoSealRetry<T>(
+        Func<T> action,
+        Func<T, Edit.MutationError?> getError,
+        Func<Edit.MutationError?, string?, T> onSealFailure)
+    {
+        ArgumentNullException.ThrowIfNull(action);
+        ArgumentNullException.ThrowIfNull(getError);
+        ArgumentNullException.ThrowIfNull(onSealFailure);
+
+        T result = action();
+        if (getError(result) is { Number: Edit.MutationError.DatabaseSizeLimit } sizeLimitErr)
+        {
+            if (Transactions.TryAutoSealOnSizeLimit(Cache, sizeLimitErr, out Edit.MutationError? sealErr, out Edit.MutationOpen sealOpen, out string? sealDetail))
+            {
+                return action();
+            }
+            if (sealErr is not null || sealOpen != Edit.MutationOpen.None)
+            {
+                return onSealFailure(sealErr, sealDetail);
+            }
+        }
+        return result;
+    }
 
     public void Dispose()
     {

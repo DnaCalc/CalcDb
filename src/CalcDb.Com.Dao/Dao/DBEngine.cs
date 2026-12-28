@@ -215,6 +215,9 @@ internal sealed class EngineState(HostBinding binding) : IPublicationTarget
     public bool IsSecondaryCommitSlot(PageCache cache) =>
         FindOpenSession(cache) is { } session && ((IPublicationTarget)session).IsSecondaryCommitSlot(cache);
 
+    public LargeFileSealOutcome? TryAutoSealLargeFileMode(PageCache cache) =>
+        FindOpenSession(cache)?.TryAutoSealLargeFileMode(cache);
+
     /// <summary>ACE default <c>dbPageTimeout</c> in milliseconds (evidence/r-fix-cat-txn/cat-xproc-catalog-visibility 8a01a7b908.a1 call 19).</summary>
     internal const int DefaultPageTimeoutMs = 5000;
 

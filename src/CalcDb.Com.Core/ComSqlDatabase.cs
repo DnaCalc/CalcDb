@@ -555,11 +555,13 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase, IDisposa
             && !q.Role(QueryAttributes.Parameter).Any()
             && !q.Role(QueryAttributes.Options).Any(r => (r.Flag & 0x0004) != 0))
         {
-            RenderedSql rendered = QuerySql.Render(q);
+            RenderedSql rendered = QueryDefinitionCompiler.RenderSql(q);
             return rendered.Text;
         }
         return null;
     }
+
+    public PageCache? SchemaCache => host.Cache;
 
     /// <summary>
     /// The pages a statement reads: the Workspace/session overlay of the file when it has one, so a statement sees

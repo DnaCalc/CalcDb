@@ -145,14 +145,18 @@ public sealed record SqlFailure(SqlPhase Phase, int Number, string Message, stri
             string quote = source[start..Math.Max(start, stop)].TrimEnd();
             bool exact = failure.ExactExcerpt;
             if (failure.Message == ExpressionMessages.ExpressionTooComplex
-                && string.Equals(failure.Subject, "Switch", StringComparison.OrdinalIgnoreCase)
+                && (string.Equals(failure.Subject, "Switch", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(failure.Subject, "Choose", StringComparison.OrdinalIgnoreCase))
                 && failure.Site == start
                 && quote.Length > 1
                 && quote[^1] == ')')
             {
                 // r-expr-1b/cond-switch-choose-forms (call 127): standalone 20-pair Switch(...) omits its final closing ')' in the
                 // 3075 "Expression too complex in query expression '...'" quote (just like WrongArgumentCount), while
-                // 100-pair Switch(...) (call 131) exceeds 511 code units and is truncated by TruncateAceDescription.
+                // 100-pair Switch(...) (call 131) and 100-choice Choose(...) (calls 139, 143) exceed 511 code units and are
+                // truncated by TruncateAceDescription.
+                // evidence/r-q114-engine-edges/expr-nesting-and-getstring-accdb (97bcd163cb.a1 calls 98, 106):
+                // 15-pair Switch(...) and 29-choice Choose(15, 1..29) likewise omit their final closing ')' in the 3075 quote.
                 quote = quote[..^1];
                 exact = true;
             }
