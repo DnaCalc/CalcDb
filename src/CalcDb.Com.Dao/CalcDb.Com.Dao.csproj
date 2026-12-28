@@ -11,6 +11,7 @@
   <ItemGroup>
     <InternalsVisibleTo Include="CalcDb" />
     <InternalsVisibleTo Include="CalcDb.Com.Tests" />
+    <InternalsVisibleTo Include="CalcDb.Benchmarks" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\CalcDb.Com.Core\CalcDb.Com.Core.csproj" />

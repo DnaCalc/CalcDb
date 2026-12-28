@@ -15,6 +15,7 @@
   </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="CalcDb.Com.Tests" />
+    <InternalsVisibleTo Include="CalcDb.Benchmarks" />
   </ItemGroup>
   <ItemGroup>
     <!-- Beside CalcDb.dll: a manifest's file element names a module in the manifest's own directory. -->

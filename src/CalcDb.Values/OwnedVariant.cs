@@ -331,6 +331,24 @@ public sealed unsafe class OwnedVariant : IDisposable
         return bstr;
     }
 
+    /// <summary>The SAFEARRAY* of a VT_ARRAY|elementType value, handed to a caller's <c>SAFEARRAY**</c> output; this value becomes moved-from.</summary>
+    public nint TransferSafeArray(VarType elementType)
+    {
+        if (State == OwnershipState.CleanupPending)
+        {
+            throw new InvalidOperationException("A value whose cleanup failed cannot be transferred; settle it first.");
+        }
+        VarType expected = VarType.Array | elementType;
+        if (Type != expected)
+        {
+            throw new InvalidOperationException($"Expected {expected}, have {Type}.");
+        }
+        nint psa = _cell->Pointer;
+        OleAut.VariantInit(_cell);
+        State = OwnershipState.MovedFrom;
+        return psa;
+    }
+
     public void MoveTo(OwnedVariant destination)
     {
         if (destination.State != OwnershipState.Empty && destination.State != OwnershipState.MovedFrom)
