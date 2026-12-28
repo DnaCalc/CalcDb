@@ -1631,6 +1631,12 @@ public sealed partial class PageCache
                 entry.NativeSource = image;
                 entry.State = PhysicalState.Readable;
                 entry.Publication = null;
+                if (attempt.Overlay.Pages.TryGetValue(page.PageNumber, out OverlayPage? committedOverlayPage)
+                    && committedOverlayPage.StructuralDeltaCount > 0)
+                {
+                    entry.StructuralCommitSerial = serial;
+                    Volatile.Write(ref _hasAnyStructuralCommit, true);
+                }
                 if (page.OwnsOld)
                 {
                     ReleaseOwner(old);

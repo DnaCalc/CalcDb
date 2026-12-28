@@ -534,6 +534,7 @@ public sealed class NativeRowAndDataPageTests
         td[0] = 0x02;
         D.TableDef.RowCount.Write(td, 1);
         D.TableDef.AutoNumber.Write(td, 5);
+        D.TableDef.RealIndexCount.Write(td, 1);
         int uniq0 = TableDefUpdater.UniqueEntryCountOffset(0, D);
         BinaryPrimitives.WriteUInt32LittleEndian(td.AsSpan(uniq0, 4), 1);
 

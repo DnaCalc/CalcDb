@@ -233,6 +233,8 @@ public sealed partial class PageCache
     private readonly Stack<ImageRecord> _imageRecordPool = new();
     private readonly Stack<PageEntry> _pageEntryPool = new();
     private readonly HashSet<LockerId> _rollbackExtentOwners = [];
+    private ulong _externalFullStructuralSerial;
+    private bool _hasAnyStructuralCommit;
     private readonly HashSet<LockerId> _abandonedRollbackExtentOwners = [];
     private readonly int _scanAllowance;
     private readonly int _maxWaiters;
@@ -575,6 +577,27 @@ public sealed partial class PageCache
         {
             ImageId current = _pages.TryGetValue(pageNumber, out PageEntry? entry) ? entry.Current : DefaultImage(pageNumber);
             return _directory.TryGetValue(current, out ImageRecord? record) && record.Ready.HasValue;
+        }
+    }
+
+    /// <summary>True once any page in this cache has received a structural commit or external invalidation.</summary>
+    public bool HasAnyStructuralCommit => Volatile.Read(ref _hasAnyStructuralCommit);
+
+    /// <summary>
+    /// Highest publication/invalidation serial at which <paramref name="pageNumber"/> received a structural commit
+    /// (at least one delta with <see cref="IPageDelta.PreservesTableDefMapLocators"/> equal to <see langword="false"/>)
+    /// or external refresh invalidation, or 0 when none has occurred. O(1) and allocation-free.
+    /// </summary>
+    public ulong StructuralCommitSerial(ulong pageNumber)
+    {
+        if (!Volatile.Read(ref _hasAnyStructuralCommit))
+        {
+            return 0;
+        }
+        lock (_latch)
+        {
+            ulong pageSerial = _pages.TryGetValue(pageNumber, out PageEntry? entry) ? entry.StructuralCommitSerial : 0;
+            return pageSerial >= _externalFullStructuralSerial ? pageSerial : _externalFullStructuralSerial;
         }
     }
 
@@ -2113,6 +2136,9 @@ public sealed partial class PageCache
         /// <summary>The publication serial from which <see cref="Current"/> is the page's committed image.</summary>
         public ulong CurrentFrom { get; set; }
 
+        /// <summary>Highest serial at which this page received a structural commit or external refresh invalidation.</summary>
+        public ulong StructuralCommitSerial { get; set; }
+
         public ImageId? NativeSource { get; set; } = current;
         public PhysicalState State { get; set; }
         public int ActiveLoads { get; set; }
@@ -2130,6 +2156,7 @@ public sealed partial class PageCache
             Allocation = 0;
             Current = current;
             CurrentFrom = 0;
+            StructuralCommitSerial = 0;
             NativeSource = current;
             State = PhysicalState.Readable;
             ActiveLoads = 0;

@@ -24,6 +24,14 @@ public interface IPageDelta
     /// </summary>
     DeltaFootprint Footprint => DeltaFootprint.WholePage;
 
+    /// <summary>
+    /// Whether applying this delta on a TableDef segment page leaves all TableDef structure and UsageMap locators
+    /// unchanged (for example, in-place row/index/AutoNumber counter updates). Callers that only need to detect
+    /// relocated UsageMap locators can skip re-decoding the TableDef stream when every overlay delta on its segment
+    /// pages reports <see langword="true"/>.
+    /// </summary>
+    bool PreservesTableDefMapLocators => false;
+
     void Apply(Span<byte> decodedPage);
 }
 
@@ -175,6 +183,13 @@ public sealed class PrivateOverlay : IDisposable
     /// <summary>True when <paramref name="pageNumber"/> has a private revision in this overlay (O(1), allocation-free).</summary>
     public bool ContainsChangedPage(ulong pageNumber) => _cache.OverlayContainsPage(this, pageNumber);
 
+    /// <summary>
+    /// True when <paramref name="pageNumber"/> has at least one accepted delta in this overlay that may alter TableDef
+    /// structure or UsageMap locators (i.e. <see cref="IPageDelta.PreservesTableDefMapLocators"/> is
+    /// <see langword="false"/>). O(1) and allocation-free.
+    /// </summary>
+    public bool HasStructuralPageChange(ulong pageNumber) => _cache.OverlayHasStructuralPageChange(this, pageNumber);
+
     /// <summary>One past the highest page number in this overlay, or 0 when empty (O(1) cached; O(n) recomputation after highest-page removal).</summary>
     public ulong MaxChangedPagePlusOne => _cache.OverlayMaxPagePlusOne(this);
 
@@ -309,7 +324,7 @@ public sealed class PrivateOverlay : IDisposable
 /// <see cref="Scope"/> and rolling back <see cref="Scope"/> truncates <see cref="OverlayPage.Deltas"/> to
 /// <see cref="DeltaStart"/>.
 /// </summary>
-internal readonly record struct ScopeBefore(int Scope, ImageId? Before, int DeltaStart);
+internal readonly record struct ScopeBefore(int Scope, ImageId? Before, int DeltaStart, int StructuralDeltaStart);
 
 /// <summary>One page of an overlay.</summary>
 internal sealed class OverlayPage(ImageId baseImage, ImageId current)
@@ -324,6 +339,12 @@ internal sealed class OverlayPage(ImageId baseImage, ImageId current)
     /// an empty footprint): the publication's revalidation compares them with the rebuilt page at that delta (II-09 §23).
     /// </summary>
     public List<(IPageDelta Delta, byte[]? Seen)> Deltas { get; } = [];
+
+    /// <summary>
+    /// Number of accepted deltas in <see cref="Deltas"/> whose <see cref="IPageDelta.PreservesTableDefMapLocators"/> is
+    /// <see langword="false"/>. Maintained in O(1) on append and scope rollback.
+    /// </summary>
+    public int StructuralDeltaCount { get; set; }
 
     /// <summary>
     /// For each nested scope that touched the page after the transaction scope, in strictly ascending scope order: the
@@ -396,6 +417,14 @@ public sealed partial class PageCache
         }
     }
 
+    internal bool OverlayHasStructuralPageChange(PrivateOverlay overlay, ulong pageNumber)
+    {
+        lock (_latch)
+        {
+            return overlay.Pages.TryGetValue(pageNumber, out OverlayPage? page) && page.StructuralDeltaCount > 0;
+        }
+    }
+
     internal ulong OverlayMaxPagePlusOne(PrivateOverlay overlay)
     {
         lock (_latch)
@@ -437,6 +466,7 @@ public sealed partial class PageCache
     internal EditResult EditOverlay(PrivateOverlay overlay, ulong pageNumber, IPageDelta delta)
     {
         ArgumentOutOfRangeException.ThrowIfEqual(pageNumber, ulong.MaxValue);
+        bool preservesMapLocators = delta.PreservesTableDefMapLocators;
         ImageId? copyFrom;
         ImageId baseImage;
         ImageId leasedImage = default;
@@ -531,6 +561,10 @@ public sealed partial class PageCache
                     scratchSpan.CopyTo(inPlace.Span);
                     OverlayPage page = overlay.Pages[pageNumber];
                     page.Deltas.Add((delta, seenInPlace));
+                    if (!preservesMapLocators)
+                    {
+                        page.StructuralDeltaCount++;
+                    }
                     overlay.MutationGenerationValue++;
                     return new EditResult(page.Current, null);
                 }
@@ -640,10 +674,14 @@ public sealed partial class PageCache
                 var page = new OverlayPage(baseImage, revision);
                 if (overlay.Depth > 0)
                 {
-                    page.Befores.Add(new ScopeBefore(overlay.Depth, null, 0));
+                    page.Befores.Add(new ScopeBefore(overlay.Depth, null, 0, 0));
                     overlay.RecordScopePage(overlay.Depth, pageNumber);
                 }
                 page.Deltas.Add((delta, seen));
+                if (!preservesMapLocators)
+                {
+                    page.StructuralDeltaCount++;
+                }
                 overlay.Pages[pageNumber] = page;
                 if (overlay.MaxPagePlusOneValid && pageNumber + 1UL > overlay.MaxPagePlusOneCache)
                 {
@@ -658,7 +696,7 @@ public sealed partial class PageCache
                 {
                     // Commit the scope-before restore point atomically with the new revision (II-03 §5.1):
                     // page.Current transfers its existing owner to ScopeBefore and is sealed only now.
-                    page.Befores.Add(new ScopeBefore(scopeDepth, page.Current, page.Deltas.Count));
+                    page.Befores.Add(new ScopeBefore(scopeDepth, page.Current, page.Deltas.Count, page.StructuralDeltaCount));
                     overlay.RecordScopePage(scopeDepth, pageNumber);
                     Seal(page.Current);
                 }
@@ -668,6 +706,10 @@ public sealed partial class PageCache
                 }
                 page.Current = revision;
                 page.Deltas.Add((delta, seen));
+                if (!preservesMapLocators)
+                {
+                    page.StructuralDeltaCount++;
+                }
                 overlay.MutationGenerationValue++;
             }
             return new EditResult(revision, null);
@@ -864,6 +906,7 @@ public sealed partial class PageCache
                 {
                     page.Deltas.RemoveRange(entry.DeltaStart, added);
                 }
+                page.StructuralDeltaCount = entry.StructuralDeltaStart;
                 page.Current = restored; // the scope-before owner becomes the current-revision owner
             }
             else

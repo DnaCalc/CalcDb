@@ -223,6 +223,11 @@ public sealed partial class PageCache
 
             bool hasLiveCert = protectedCertificate is { IsLive: true } && protectedCertificate.SessionIncarnation == FileIncarnation;
             ulong serial = Interlocked.Increment(ref _published);
+            if (fullCache)
+            {
+                _externalFullStructuralSerial = serial;
+                Volatile.Write(ref _hasAnyStructuralCommit, true);
+            }
             if (trackExternalState)
             {
                 _externalBindingGeneration++;
@@ -274,6 +279,8 @@ public sealed partial class PageCache
                 }
 
                 RetireNativeSourceUnderLatch(entry, oldCurrent, oldRecord, serial, out bool retainedForView, out ulong? lostFrom);
+                entry.StructuralCommitSerial = serial;
+                Volatile.Write(ref _hasAnyStructuralCommit, true);
                 if (retainedForView)
                 {
                     retainedSnapshot.Add(pageNumber);

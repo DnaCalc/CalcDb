@@ -429,4 +429,73 @@ public sealed class PrivateOverlayTests
             Assert.NotNull(pin);
         }
     }
+
+    private sealed class CountOnlyPatchDelta(int offset, byte value) : IPageDelta
+    {
+        public bool PreservesTableDefMapLocators => true;
+        public DeltaFootprint Footprint => DeltaFootprint.None;
+        public void Apply(Span<byte> decodedPage) => decodedPage[offset] = value;
+    }
+
+    private sealed class ThrowingPreservesDelta : IPageDelta
+    {
+        public bool PreservesTableDefMapLocators => throw new InvalidOperationException("Simulated getter failure.");
+        public void Apply(Span<byte> decodedPage) => decodedPage[0] = 0xEE;
+    }
+
+    [Fact]
+    public void CountOnly_and_structural_deltas_track_HasStructuralPageChange_across_scopes_and_commit()
+    {
+        var file = new ControlledFile(PageSize);
+        var cache = new PageCache(file, 1, PageSize, 8);
+
+        using PrivateOverlay o = cache.CreateOverlay(A);
+
+        // Throwing PreservesTableDefMapLocators getter must fail before touching overlay or frames.
+        Assert.Throws<InvalidOperationException>(() => o.Edit(5, new ThrowingPreservesDelta()));
+        Assert.False(o.ContainsChangedPage(5));
+        Assert.False(o.HasStructuralPageChange(5));
+        Conservation.Conserved(cache);
+
+        // Count-only delta on base scope (create + in-place): page is changed, but NOT structurally changed.
+        Assert.True(o.Edit(5, new CountOnlyPatchDelta(16, 1)).Succeeded);
+        Assert.True(o.Edit(5, new CountOnlyPatchDelta(16, 2)).Succeeded);
+        Assert.True(o.ContainsChangedPage(5));
+        Assert.False(o.HasStructuralPageChange(5));
+        Conservation.Conserved(cache);
+
+        // Nested scope 1 adds a structural delta; rolling back scope 1 restores HasStructuralPageChange to false.
+        o.BeginScope();
+        Assert.True(o.Edit(5, new BytePatch(32, [0x77])).Succeeded);
+        Assert.True(o.HasStructuralPageChange(5));
+        Conservation.Conserved(cache);
+
+        o.BeginScope();
+        Assert.True(o.Edit(5, new CountOnlyPatchDelta(16, 3)).Succeeded);
+        Assert.True(o.HasStructuralPageChange(5));
+        Conservation.Conserved(cache);
+
+        // Promote scope 2 into scope 1, then roll back scope 1.
+        o.CommitScope();
+        Assert.True(o.HasStructuralPageChange(5));
+        Conservation.Conserved(cache);
+
+        o.RollbackScope();
+        Assert.True(o.ContainsChangedPage(5));
+        Assert.False(o.HasStructuralPageChange(5));
+        Conservation.Conserved(cache);
+
+        // Nested scope with structural edit committed into base scope keeps HasStructuralPageChange == true.
+        o.BeginScope();
+        Assert.True(o.Edit(5, new BytePatch(32, [0x88])).Succeeded);
+        o.CommitScope();
+        Assert.True(o.HasStructuralPageChange(5));
+        Conservation.Conserved(cache);
+
+        // DiscardPage removes both changed and structural status.
+        Assert.True(o.DiscardPage(5));
+        Assert.False(o.ContainsChangedPage(5));
+        Assert.False(o.HasStructuralPageChange(5));
+        Conservation.Quiescent(cache);
+    }
 }

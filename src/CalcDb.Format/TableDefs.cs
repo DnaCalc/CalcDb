@@ -595,12 +595,18 @@ public static class TableDefUpdater
             failure = $"TableDef RowCount delta {rowCountDelta} moves count out of range ({nextRows}; max {LargeFileMode.MaxRowsPerTable}, A-04 D-LARGE-6)";
             return false;
         }
+        uint realIndexCount = (uint)t.RealIndexCount.Read(firstPage);
         for (int i = 0; i < incrementUniqueEntryCounts.Count; i++)
         {
             int idx = incrementUniqueEntryCounts[i];
+            if (idx < 0 || (uint)idx >= realIndexCount)
+            {
+                failure = $"physical index {idx} is outside TableDef RealIndexCount ({realIndexCount})";
+                return false;
+            }
             long w0Off = t.RealIndexRecordsOffset + ((long)idx * t.RealIndexRecordBytes) + ix.EntryCount.Offset;
             long w1Off = t.RealIndexRecordsOffset + ((long)idx * t.RealIndexRecordBytes) + ix.UniqueEntryCount.Offset;
-            if (idx < 0 || w0Off < 0 || w1Off < 0 || w0Off + ix.EntryCount.Width > d.PageSize || w1Off + ix.UniqueEntryCount.Width > d.PageSize)
+            if (w0Off < 0 || w1Off < 0 || w0Off + ix.EntryCount.Width > d.PageSize || w1Off + ix.UniqueEntryCount.Width > d.PageSize)
             {
                 failure = $"physical index {idx} counter at logical offset {w1Off} does not lie on the TableDef's first page";
                 return false;
@@ -609,9 +615,14 @@ public static class TableDefUpdater
         for (int i = 0; i < decrementEntryCounts.Count; i++)
         {
             int idx = decrementEntryCounts[i];
+            if (idx < 0 || (uint)idx >= realIndexCount)
+            {
+                failure = $"physical index {idx} is outside TableDef RealIndexCount ({realIndexCount})";
+                return false;
+            }
             long w0Off = t.RealIndexRecordsOffset + ((long)idx * t.RealIndexRecordBytes) + ix.EntryCount.Offset;
             long w1Off = t.RealIndexRecordsOffset + ((long)idx * t.RealIndexRecordBytes) + ix.UniqueEntryCount.Offset;
-            if (idx < 0 || w0Off < 0 || w1Off < 0 || w0Off + ix.EntryCount.Width > d.PageSize || w1Off + ix.UniqueEntryCount.Width > d.PageSize)
+            if (w0Off < 0 || w1Off < 0 || w0Off + ix.EntryCount.Width > d.PageSize || w1Off + ix.UniqueEntryCount.Width > d.PageSize)
             {
                 failure = $"physical index {idx} counter at logical offset {w0Off} does not lie on the TableDef's first page";
                 return false;

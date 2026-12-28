@@ -1096,4 +1096,113 @@ public sealed class Wave210LargeFileCoreTests
         overlay.Rollback();
         Assert.Equal(committedDef.OwnedMap, UsageMapRelocator.ResolveEffectiveMapLocator(committedDef, committedDef.OwnedMap, sess.Cache, D, overlay, edits: null));
     }
+
+    [Fact]
+    public void Wave12_count_only_fast_path_detects_published_relocation_working_pages_and_invalid_index_counters()
+    {
+        byte[] baseImg = NewDatabaseSynthesizer.SynthesizeImage(NewDatabaseRequest.AccdbGeneral(FixedTimestamp) with { LargeFileMode = true }, D);
+        Assert.True(DatabaseHeader.TrySetLargeFileSeal(baseImg.AsSpan(0, D.PageSize), D, out _));
+        using var sess = new MemorySession(baseImg, exclusive: true);
+        ulong tsBits = SchemaWriter.DateBits(FixedTimestamp);
+        SchemaOutcome createOut = sess.Writer().CreateTable(
+            sess.Workspace,
+            new CreateTableRequest(
+                "Wave12Reloc",
+                [new NewField("Id", NewFieldType.Long, Required: true), new NewField("V", NewFieldType.Long)],
+                SchemaRoute.Sql,
+                Indexes: [new NewIndex("PK_Wave12", ["Id"], PrimaryKey: true)]),
+            tsBits,
+            tsBits);
+        Assert.True(createOut.Accepted.Accepted, createOut.Refused?.NotWritten ?? createOut.Accepted.Detail);
+        sess.SyncExtent();
+
+        CatalogSnapshot snap = CatalogBootstrap.Open(sess.Cache, D, sess.Pages, out _, readProperties: true)!;
+        uint tdefPage = (uint)snap.LocalTables(D).Single(e => e.Name == "Wave12Reloc").Id;
+        TableDefinition committedDef = TableDefDecoder.Decode(
+            TableDefSegmentView.Open(tdefPage, p => PinPageCopy(sess.Cache, p), D, 16, out _)!,
+            tdefPage, D, out _)!;
+        RowLocator originalOwned = committedDef.OwnedMap;
+        PhysicalIndex pkPhys = committedDef.PhysicalIndexes[0];
+        RowLocator originalIdxOwned = pkPhys.OwnedMap;
+
+        // M3: TableDefCountsDelta & TableDefUpdater must refuse out-of-range physical index >= RealIndexCount
+        // so count-only deltas can never overwrite TableDef UsageMap locators.
+        byte[] tdefSnapshot = PinPageCopy(sess.Cache, tdefPage)!.Value.ToArray();
+        Assert.Equal(1u, (uint)D.TableDef.RealIndexCount.Read(tdefSnapshot));
+        Assert.False(TableDefCountsDelta.CanApply(tdefSnapshot, 0, null, false, [1], [], D, out string? badIncFail));
+        Assert.Contains("RealIndexCount", badIncFail, StringComparison.Ordinal);
+        Assert.False(TableDefCountsDelta.TryApply(tdefSnapshot.ToArray(), 0, null, false, [6], [], D, out string? badApplyFail));
+        Assert.Contains("RealIndexCount", badApplyFail, StringComparison.Ordinal);
+        Assert.False(TableDefUpdater.TryUpdateCounts(tdefSnapshot.ToArray(), 0, null, [], [1], D, out string? badUpdaterFail));
+        Assert.Contains("RealIndexCount", badUpdaterFail, StringComparison.Ordinal);
+
+        // M1: Relocate OwnedMap AND publish the relocation, then open a NEW overlay that applies ONLY TableDefCountsDelta.
+        // The stale committedDef must still resolve to the relocated map B (never stale A).
+        var alloc = new PageAllocator(sess.Cache, D, sess.Pages);
+        List<PageEdit> relocEdits = [];
+        uint sharedMapPage = originalOwned.Page;
+        byte[] padded = PinPageCopy(sess.Cache, sharedMapPage)!.Value.ToArray();
+        byte[] dummyInline = MapDeclaration.EncodeInline(0, [], D);
+        for (int i = 0; i < 35; i++)
+        {
+            Assert.True(DataPages.TryAppendRow(padded, dummyInline, D, out _, out _));
+        }
+        relocEdits.Add(new PageEdit(sharedMapPage, new WholePage(padded), PageRole.Map));
+        Assert.True(alloc.TryAllocate(null, relocEdits, out uint bmp0, out _));
+        byte[] emptyBmp = new byte[D.PageSize];
+        emptyBmp[0] = 0x05;
+        emptyBmp[1] = 0x01;
+        relocEdits.Add(new PageEdit(bmp0, new WholePage(emptyBmp), PageRole.Map));
+        uint[] ptrs513 = new uint[LargeFileMode.MaxReferenceMapPointers];
+        ptrs513[0] = bmp0;
+        byte[] bigRef = MapDeclaration.EncodeReference(ptrs513, D);
+
+        Assert.True(UsageMapRelocator.RelocateUsageMapIfNeeded(
+            tdefPage, originalOwned, bigRef, sess.Cache, D, alloc, seen: null, relocEdits,
+            out RowLocator relocatedOwned, out bool didReloc, out string? relocFail), relocFail);
+        Assert.True(didReloc);
+        Assert.NotEqual(originalOwned, relocatedOwned);
+
+        using (PrivateOverlay relocOverlay = sess.Cache.CreateOverlay(new LockerId(100)))
+        {
+            foreach (PageEdit e in relocEdits)
+            {
+                Assert.True(relocOverlay.Edit(e.Page, e.Delta).Succeeded);
+            }
+            using PublicationAttempt attempt = sess.Cache.BeginPublication(relocOverlay).Attempt!;
+            Assert.True(attempt.Run(sess.File).Succeeded);
+        }
+        sess.SyncExtent();
+
+        // Now start a fresh overlay with ONLY a TableDefCountsDelta (+1 row count) and resolve via the stale committedDef.
+        using PrivateOverlay countOnlyOverlay = sess.Cache.CreateOverlay(new LockerId(101));
+        Assert.True(countOnlyOverlay.Edit(tdefPage, new TableDefCountsDelta(+1, null, [], [], D)).Succeeded);
+        Assert.False(countOnlyOverlay.HasStructuralPageChange(tdefPage));
+        Assert.Equal(relocatedOwned, UsageMapRelocator.ResolveEffectiveMapLocator(committedDef, originalOwned, sess.Cache, D, countOnlyOverlay, edits: null));
+
+        // Publishing a count-only overlay must NOT advance StructuralCommitSerial on the TableDef page.
+        ulong serialBeforeCountCommit = sess.Cache.StructuralCommitSerial(tdefPage);
+        using (PublicationAttempt countAttempt = sess.Cache.BeginPublication(countOnlyOverlay).Attempt!)
+        {
+            Assert.True(countAttempt.Run(sess.File).Succeeded);
+        }
+        Assert.Equal(serialBeforeCountCommit, sess.Cache.StructuralCommitSerial(tdefPage));
+
+        // M2: ResolveEffectiveIndexOwnedMap with HasWorkingPages must read TableDef bytes from workingPages,
+        // not bypass workingPages via source.Pin(p).
+        byte[] workingTdef = PinPageCopy(sess.Cache, tdefPage)!.Value.ToArray();
+        TableDefSegmentView? curView = TableDefSegmentView.Open(tdefPage, p => p == tdefPage ? new ReadOnlyMemory<byte>(workingTdef) : PinPageCopy(sess.Cache, p), D, 16, out string? viewFail);
+        Assert.NotNull(curView);
+        Assert.True(TableDefUsageMapLocator.TryFindLocatorOffset(curView!, originalIdxOwned, D, out long idxLocOff, out string? locFail), locFail);
+        var syntheticRelocatedIdxOwned = new RowLocator(999, 0);
+        Assert.True(TableDefUsageMapLocator.TryBuildLocatorPatches(curView!, idxLocOff, syntheticRelocatedIdxOwned, out var patches, out string? patchFail), patchFail);
+        foreach ((uint patchPage, int patchOffset, byte[] patchBytes) in patches)
+        {
+            Assert.Equal(tdefPage, patchPage);
+            patchBytes.CopyTo(workingTdef, patchOffset);
+        }
+        var workingSource = new PageSource(sess.Cache, new Dictionary<ulong, byte[]> { [tdefPage] = workingTdef });
+        RowLocator resolvedFromWorking = UsageMapRelocator.ResolveEffectiveIndexOwnedMap(tdefPage, pkPhys.Number, originalIdxOwned, workingSource, D);
+        Assert.Equal(syntheticRelocatedIdxOwned, resolvedFromWorking);
+    }
 }

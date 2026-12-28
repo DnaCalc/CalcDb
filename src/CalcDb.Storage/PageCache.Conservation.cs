@@ -163,8 +163,21 @@ public sealed partial class PageCache
                 foreach ((ulong pageNumber, OverlayPage page) in overlay.Pages)
                 {
                     Expect(page.Current);
+                    int actualStructural = 0;
+                    for (int d = 0; d < page.Deltas.Count; d++)
+                    {
+                        if (!page.Deltas[d].Delta.PreservesTableDefMapLocators)
+                        {
+                            actualStructural++;
+                        }
+                    }
+                    if (page.StructuralDeltaCount != actualStructural)
+                    {
+                        violations.Add($"Overlay page {pageNumber} StructuralDeltaCount {page.StructuralDeltaCount} differs from actual {actualStructural}.");
+                    }
                     int prevScope = 0;
                     int prevDeltaStart = 0;
+                    int prevStructuralStart = 0;
                     foreach (ScopeBefore entry in page.Befores)
                     {
                         if (entry.Scope <= prevScope || entry.Scope > overlay.Depth)
@@ -175,8 +188,28 @@ public sealed partial class PageCache
                         {
                             violations.Add($"Overlay page {pageNumber} scope {entry.Scope} has invalid DeltaStart {entry.DeltaStart} (prev {prevDeltaStart}, count {page.Deltas.Count}).");
                         }
+                        if (entry.StructuralDeltaStart < prevStructuralStart || entry.StructuralDeltaStart > page.StructuralDeltaCount)
+                        {
+                            violations.Add($"Overlay page {pageNumber} scope {entry.Scope} has invalid StructuralDeltaStart {entry.StructuralDeltaStart} (prev {prevStructuralStart}, count {page.StructuralDeltaCount}).");
+                        }
+                        else if (entry.DeltaStart >= 0 && entry.DeltaStart <= page.Deltas.Count)
+                        {
+                            int expectedPrefixStructural = 0;
+                            for (int d = 0; d < entry.DeltaStart; d++)
+                            {
+                                if (!page.Deltas[d].Delta.PreservesTableDefMapLocators)
+                                {
+                                    expectedPrefixStructural++;
+                                }
+                            }
+                            if (entry.StructuralDeltaStart != expectedPrefixStructural)
+                            {
+                                violations.Add($"Overlay page {pageNumber} scope {entry.Scope} StructuralDeltaStart {entry.StructuralDeltaStart} differs from prefix structural count {expectedPrefixStructural} before delta {entry.DeltaStart}.");
+                            }
+                        }
                         prevScope = entry.Scope;
                         prevDeltaStart = entry.DeltaStart;
+                        prevStructuralStart = entry.StructuralDeltaStart;
                         if (!expectedScopePages.TryGetValue(entry.Scope, out HashSet<ulong>? set))
                         {
                             expectedScopePages[entry.Scope] = set = [];

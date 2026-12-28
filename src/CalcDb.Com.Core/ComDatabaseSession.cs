@@ -1,3 +1,4 @@
+using System.Buffers;
 using CalcDb.Catalog;
 using CalcDb.Com.Com;
 using CalcDb.Expressions;
@@ -1882,43 +1883,57 @@ public sealed class ComDatabaseSession : IPublicationTarget
             externalOsWrite = true;
         }
 
-        byte[]? diskPage0 = null;
-        if (externalOsWrite)
+        byte[]? rentedPage0 = null;
+        bool hasDiskPage0 = false;
+        try
         {
-            diskPage0 = ReadDiskPage0(file);
-        }
-        else if (DiskPage0Differs(file, out diskPage0))
-        {
-            externalOsWrite = true;
-        }
-
-        lock (_externalRefreshGate)
-        {
-            if (diskWriteUtc > knownLocal && diskWriteUtc > _lastObservedDiskWriteUtc)
-            {
-                _lastObservedDiskWriteUtc = diskWriteUtc;
-            }
-            else if (knownLocal > _lastObservedDiskWriteUtc)
-            {
-                _lastObservedDiskWriteUtc = knownLocal;
-            }
+            rentedPage0 = ArrayPool<byte>.Shared.Rent(Format.PageSize);
+            Memory<byte> page0Memory = rentedPage0.AsMemory(0, Format.PageSize);
             if (externalOsWrite)
             {
-                if (diskPage0 is not null)
+                hasDiskPage0 = TryReadDiskPage0(file, page0Memory);
+            }
+            else if (DiskPage0Differs(file, page0Memory, out hasDiskPage0))
+            {
+                externalOsWrite = true;
+            }
+
+            lock (_externalRefreshGate)
+            {
+                if (diskWriteUtc > knownLocal && diskWriteUtc > _lastObservedDiskWriteUtc)
                 {
-                    _lastObservedDiskPage0 = diskPage0;
-                    TryAdoptExternalLargeFileSealLocked(diskPage0, diskExtent);
+                    _lastObservedDiskWriteUtc = diskWriteUtc;
                 }
-                if (_firstPendingExternalOsTickMs == 0)
+                else if (knownLocal > _lastObservedDiskWriteUtc)
                 {
-                    _firstPendingExternalOsTickMs = Environment.TickCount64;
+                    _lastObservedDiskWriteUtc = knownLocal;
                 }
-                if (_firstPendingExternalOsWriteUtc == default && diskWriteUtc != default)
+                if (externalOsWrite)
                 {
-                    _firstPendingExternalOsWriteUtc = diskWriteUtc;
+                    if (hasDiskPage0)
+                    {
+                        byte[] adopted = page0Memory.Span.ToArray();
+                        _lastObservedDiskPage0 = adopted;
+                        TryAdoptExternalLargeFileSealLocked(adopted, diskExtent);
+                    }
+                    if (_firstPendingExternalOsTickMs == 0)
+                    {
+                        _firstPendingExternalOsTickMs = Environment.TickCount64;
+                    }
+                    if (_firstPendingExternalOsWriteUtc == default && diskWriteUtc != default)
+                    {
+                        _firstPendingExternalOsWriteUtc = diskWriteUtc;
+                    }
+                    _externalOsWriteEpoch++;
+                    _refreshedExternalOsPages.Clear();
                 }
-                _externalOsWriteEpoch++;
-                _refreshedExternalOsPages.Clear();
+            }
+        }
+        finally
+        {
+            if (rentedPage0 is not null)
+            {
+                ArrayPool<byte>.Shared.Return(rentedPage0);
             }
         }
         return externalOsWrite;
@@ -1926,6 +1941,10 @@ public sealed class ComDatabaseSession : IPublicationTarget
 
     private static bool ContainsPage(IReadOnlyCollection<ulong> pages, ulong target)
     {
+        if (pages is ulong[] array)
+        {
+            return ContainsPage(array, target);
+        }
         foreach (ulong p in pages)
         {
             if (p == target)
@@ -1948,13 +1967,16 @@ public sealed class ComDatabaseSession : IPublicationTarget
         return false;
     }
 
-    private bool DiskPage0Differs(SessionFile file, out byte[]? diskPage0)
+    private static readonly ulong[] s_page01Filter = [0UL, 1UL];
+
+    private bool DiskPage0Differs(SessionFile file, Memory<byte> page0Buffer, out bool readSucceeded)
     {
-        diskPage0 = ReadDiskPage0(file);
-        if (diskPage0 is null)
+        readSucceeded = TryReadDiskPage0(file, page0Buffer);
+        if (!readSucceeded)
         {
             return false;
         }
+        ReadOnlySpan<byte> diskPage0 = page0Buffer.Span;
         lock (_externalRefreshGate)
         {
             if (_lastObservedDiskPage0 is not null && _lastObservedDiskPage0.AsSpan().SequenceEqual(diskPage0))
@@ -1968,20 +1990,20 @@ public sealed class ComDatabaseSession : IPublicationTarget
             {
                 lock (_externalRefreshGate)
                 {
-                    _lastObservedDiskPage0 = diskPage0;
+                    _lastObservedDiskPage0 = diskPage0.ToArray();
                 }
                 return false;
             }
             return true;
         }
-        using PagePin? cached0 = Cache.Pin(0).Pin;
-        if (cached0 is not null && !cached0.Bytes.SequenceEqual(diskPage0))
+        using PinLeaseResult cached0 = Cache.PinLease(0);
+        if (cached0.Succeeded && !cached0.Bytes.SequenceEqual(diskPage0))
         {
             return true;
         }
         lock (_externalRefreshGate)
         {
-            _lastObservedDiskPage0 = diskPage0;
+            _lastObservedDiskPage0 = diskPage0.ToArray();
         }
         return false;
     }
@@ -2109,7 +2131,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
         }
         else
         {
-            RefreshExternallyModifiedPages(filterPages: [0UL, 1UL]);
+            RefreshExternallyModifiedPages(filterPages: s_page01Filter);
         }
     }
 
@@ -2136,7 +2158,12 @@ public sealed class ComDatabaseSession : IPublicationTarget
         {
             return;
         }
-        RefreshExternallyModifiedPages(filterPages: [0UL, 1UL]);
+        RefreshExternallyModifiedPages(filterPages: s_page01Filter);
+        if (!_fileCoordinator.HasPendingExternallyModifiedPages(this)
+            && (Exclusive || _file is null || !TrySnapshotPendingExternalRefreshEpoch(out _)))
+        {
+            return;
+        }
         if (string.IsNullOrWhiteSpace(targetTableName)
             || Catalog.LocalTables(Format).FirstOrDefault(e => CatalogRelationshipContext.NamesEqual(e.Name, targetTableName)) is not { } entry)
         {
@@ -2181,7 +2208,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
         {
             return;
         }
-        RefreshExternallyModifiedPages(filterPages: [0UL, 1UL]);
+        RefreshExternallyModifiedPages(filterPages: s_page01Filter);
         // O(1) idle fast path (Wave 7: COM-02/ISAM-02): after refreshing pages 0/1 (which also runs
         // DetectExternalOsWrite and syncs DiskExtentPages), if neither the in-process coordinator nor
         // the external-OS watcher has any pending modified pages, skip enumerating table/index/LVAL usage maps.
@@ -3800,13 +3827,10 @@ public sealed class ComDatabaseSession : IPublicationTarget
         }
     }
 
-    private byte[]? ReadDiskPage0(SessionFile file)
+    private static bool TryReadDiskPage0(SessionFile file, Memory<byte> destination)
     {
-        byte[] diskPage0 = new byte[Format.PageSize];
-        TransferReceipt receipt = file.ReadAt(0, diskPage0);
-        return receipt.Status == TransferStatus.Complete && receipt.ProvenPrefixBytes >= (ulong)Format.PageSize
-            ? diskPage0
-            : null;
+        TransferReceipt receipt = file.ReadAt(0, destination);
+        return receipt.Status == TransferStatus.Complete && receipt.ProvenPrefixBytes >= (ulong)destination.Length;
     }
 
     private bool TrySnapshotPendingExternalRefreshEpoch(out long refreshEpoch)
