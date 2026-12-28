@@ -59,13 +59,28 @@ public enum AccessFailureKind
 /// </summary>
 public sealed record RepairPolicy
 {
-    /// <summary>Default maximum addressable Jet 4 / ACCDB source file extent (2 GiB).</summary>
+    /// <summary>Default maximum addressable standard Jet 4 / ACCDB source file extent (2 GiB).</summary>
     public const long DefaultMaxSourceBytes = 2L * 1024 * 1024 * 1024;
+
+    /// <summary>Maximum addressable Large-File Mode ACCDB source file extent (64 GiB; A-04 §6.4).</summary>
+    public const long LargeFileMaxSourceBytes = (long)LargeFileMode.LargeFileMaxExtentBytes;
 
     /// <summary>Default maximum pages held in the bounded streaming salvage page cache (256 pages = 1 MiB).</summary>
     public const int DefaultMaxCachedPages = 256;
 
     public static RepairPolicy Default { get; } = new();
+
+    /// <summary>
+    /// Policy preset for streaming inspection/repair of <see cref="LargeFileState.LargeActive"/> ACCDB files up to
+    /// 64 GiB (<c>16,777,216</c> pages; A-04 §6.4, <c>P6</c>, <c>T-LARGE-12</c>), skipping whole-file SHA-256 hashing
+    /// so sparse multi-GB files audit in milliseconds without reading gigabytes of zero holes.
+    /// </summary>
+    public static RepairPolicy LargeFileDefault { get; } = new()
+    {
+        MaxSourceBytes = LargeFileMaxSourceBytes,
+        ComputeSourceSha256 = false,
+        MaxCachedPages = 1024,
+    };
 
     public int MaxLvalChainPages { get; init; } = 4096;
     public int MaxBTreeDepth { get; init; } = 64;
@@ -74,6 +89,7 @@ public sealed record RepairPolicy
     public int MaxCachedPages { get; init; } = DefaultMaxCachedPages;
     public bool AllowIndexRebuildOnVerifiedRows { get; init; } = true;
     public bool PreserveOpaqueFrontEndBytes { get; init; } = true;
+    public bool ComputeSourceSha256 { get; init; } = true;
 
     internal void Validate()
     {

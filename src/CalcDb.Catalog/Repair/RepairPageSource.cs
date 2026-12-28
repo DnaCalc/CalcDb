@@ -193,11 +193,13 @@ internal sealed class BoundedPositionedRepairPageSource : IRepairPageSource
         ulong initialIncarnation,
         ulong initialExtent,
         Func<int?, AccessFailureKind> mapNativeError,
-        Func<IOException, AccessFailureKind> mapIoException)
+        Func<IOException, AccessFailureKind> mapIoException,
+        bool computeSha256 = true)
     {
-        string sha256;
-        using (var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256))
+        string sha256 = string.Empty;
+        if (computeSha256)
         {
+            using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             if (initialExtent > 0)
             {
                 int scratchSize = (int)Math.Min((ulong)ReadChunkBytes, initialExtent);
@@ -222,7 +224,7 @@ internal sealed class BoundedPositionedRepairPageSource : IRepairPageSource
             sha256 = Convert.ToHexStringLower(hasher.GetHashAndReset());
         }
 
-        // Verify identity, incarnation, and extent immediately after the streaming hash pass.
+        // Verify identity, incarnation, and extent immediately after the streaming hash pass (or initial open).
         VerifyUnchanged(file, initialIdentity, initialIncarnation, initialExtent);
 
         return new BoundedPositionedRepairPageSource(

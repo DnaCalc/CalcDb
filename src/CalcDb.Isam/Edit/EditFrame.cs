@@ -3273,6 +3273,10 @@ public sealed class EditFrame : IDisposable
                 // Refused by name and withdrawn (task sjws): the row stays, and the cursor stays on it.
                 UnlockFootprint(footprint, held);
                 footprint = [];
+                if (physical.Error is { } compileError)
+                {
+                    return new UpdateOutcome(compileError with { Source = ConflictSource });
+                }
                 return new UpdateOutcome(null, MutationOpen.Publication, physical.NotWritten);
             }
             if (physical.Change is { } compiled && LockClosure(compiled, ref footprint, held, reportLockedBySession: true) is { } refusedClosure)

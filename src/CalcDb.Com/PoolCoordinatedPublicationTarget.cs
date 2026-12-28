@@ -1,3 +1,4 @@
+using CalcDb.Isam.Edit;
 using CalcDb.Isam.Transactions;
 using CalcDb.Storage;
 
@@ -24,4 +25,20 @@ internal sealed class PoolCoordinatedPublicationTarget(string fullPath, IPublica
     public bool IsExclusiveSession(PageCache cache) => inner.IsExclusiveSession(cache);
 
     public bool IsSecondaryCommitSlot(PageCache cache) => inner.IsSecondaryCommitSlot(cache);
+
+    public LargeFileSealOutcome? TryAutoSealLargeFileMode(PageCache cache)
+    {
+        if (FileSessionPool.FindCoordinator(fullPath) is not null)
+        {
+            return new LargeFileSealOutcome(
+                LargeFileSealOutcomeKind.ExclusiveDenied,
+                LargeFileSealState.AbortedBeforeSeal,
+                Page0SealDurablyFlushed: false,
+                RequiresQuarantine: false,
+                new MutationError(MutationError.ExclusiveAccessRequired, MutationErrorSource.Database),
+                $"concurrent {providerLabel} Large-File Mode auto-seal denied while an in-process DAO/ADO session holds '{fullPath}' (DAO 3704)",
+                [LargeFileSealState.Idle, LargeFileSealState.AcquiringExclusive, LargeFileSealState.AbortedBeforeSeal]);
+        }
+        return inner.TryAutoSealLargeFileMode(cache);
+    }
 }

@@ -291,9 +291,10 @@ public sealed class Wave136R81MixedFromQueryDefFkTests
             ],
             [.. r5.Select(r => $"{Val(r[0])}|{Val(r[1])}|{Val(r[2])}")]);
 
-        // 4. Conservative refusals for unrecorded neighbours.
+        // 4. Conservative refusals for unrecorded neighbours (aliased non-UNION derived FROM and INNER JOIN
+        // over derived FROM are now admitted for DAO ACCDB per evidence/r-q114-engine-edges/querydef-complex-shapes-accdb e2b8846bfb.a1).
         Assert.Equal("NotModelled.QueryDefSubquery", QueryDefinitionCompiler.Compile("SELECT u.City FROM [SELECT City FROM Customers]. AS u").Failure?.NotModelled);
-        Assert.Equal("NotModelled.QueryDefSubquery", QueryDefinitionCompiler.Compile("SELECT u.City FROM (SELECT City FROM Customers) AS u INNER JOIN Suppliers AS s ON u.City = s.City").Failure?.NotModelled);
+        Assert.Equal("NotModelled.QueryDefSubquery", QueryDefinitionCompiler.Compile("SELECT u.City FROM (SELECT City FROM Customers) AS u LEFT JOIN Suppliers AS s ON u.City = s.City").Failure?.NotModelled);
         Assert.Equal("NotModelled.QueryDefOwnerAccess", QueryDefinitionCompiler.Compile("SELECT A.ID FROM A, B WITH OWNERACCESS OPTION").Failure?.NotModelled);
         Assert.Equal("NotModelled.QueryDefMultipleSources", QueryDefinitionCompiler.Compile("TRANSFORM Count(A.ID) SELECT A.X FROM A, B GROUP BY A.X PIVOT B.Y").Failure?.NotModelled);
         Assert.Equal("NotModelled.QueryDefSubquery", QueryDefinitionCompiler.Compile("TRANSFORM Count(u.ID) SELECT u.X FROM (SELECT ID, X FROM A) AS u GROUP BY u.X PIVOT u.X").Failure?.NotModelled);
@@ -527,10 +528,11 @@ public sealed class Wave136R81MixedFromQueryDefFkTests
             Assert.Equal("NotModelled.MixedFrom", multiJoinMixed.NotModelled);
         }
 
-        // Finding 2: non-UNION derived table in CreateQueryDef refuses NotModelled.QueryDefSubquery.
+        // Non-UNION derived table in DAO ACCDB CreateQueryDef is now admitted per
+        // evidence/r-q114-engine-edges/querydef-complex-shapes-accdb (e2b8846bfb.a1 QSubqFrom); ADO DDL stays refused.
         Assert.Equal(
             "NotModelled.QueryDefSubquery",
-            QueryDefinitionCompiler.Compile("SELECT u.City FROM (SELECT City FROM Customers) AS u").Failure?.NotModelled);
+            QueryDefinitionCompiler.Compile("SELECT u.City FROM (SELECT City FROM Customers) AS u", isAdoDdl: true).Failure?.NotModelled);
 
         // Findings 3, 4, 5, 6: TEXT cascade width guard, collation-equal TEXT PK edit, child TEXT UPDATE,
         // populated/self-ref/PK-overlap non-Long ALTER FK, and DAO 3289 precedence over ValidateForeignKey.

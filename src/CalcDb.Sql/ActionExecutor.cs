@@ -550,6 +550,39 @@ public static unsafe class ActionExecutor
                 : errNum => acceptsFailure(SqlFailure.Ace(SqlPhase.Execute, errNum, FormatMakeTableSchemaError(errNum, plan.TargetName, plan.MakeTableFields, sortOrder)));
             ulong nowBits = schemaDb.NowDateBits();
             SchemaOutcome createOutcome = writer.CreateTable(database.Workspace, createRequest, nowBits, nowBits, acceptsSchemaError);
+            if (!createOutcome.Succeeded
+                && !createOutcome.PublishedAny
+                && DdlExecutor.IsSchemaDatabaseSizeLimit(createOutcome))
+            {
+                var sizeErr = new MutationError(MutationError.DatabaseSizeLimit, MutationErrorSource.Database);
+                if (database.Workspace.TryAutoSealOnSizeLimit(schemaDb.SchemaCache, sizeErr, out MutationError? sealErr, out MutationOpen sealOpen, out string? sealDetail))
+                {
+                    if (schemaDb.OpenSchemaWriter(out string? retryWriterFailure) is { } retryWriter)
+                    {
+                        createOutcome = retryWriter.CreateTable(database.Workspace, createRequest, nowBits, nowBits, acceptsSchemaError);
+                    }
+                    else
+                    {
+                        return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.SchemaWriter", retryWriterFailure ?? "SchemaWriter unavailable after Large-File Mode auto-seal"));
+                    }
+                }
+                else if (sealErr is { } deniedSeal)
+                {
+                    return ActionOutcome.Fail(SqlFailure.Ace(SqlPhase.Execute, deniedSeal.Number, deniedSeal.Describe()));
+                }
+                else if (sealOpen != MutationOpen.None)
+                {
+                    return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, $"NotModelled.Edit.{sealOpen}", sealDetail ?? sealOpen.ToString()));
+                }
+                else
+                {
+                    return ActionOutcome.Fail(SqlFailure.Ace(SqlPhase.Execute, sizeErr.Number, sizeErr.Describe()));
+                }
+                if (!createOutcome.Succeeded && DdlExecutor.IsSchemaDatabaseSizeLimit(createOutcome))
+                {
+                    return ActionOutcome.Fail(SqlFailure.Ace(SqlPhase.Execute, sizeErr.Number, sizeErr.Describe()));
+                }
+            }
             if (createOutcome.PublishedAny)
             {
                 schemaDb.OnSchemaPublished(createOutcome.ExtentPages);
@@ -602,7 +635,7 @@ public static unsafe class ActionExecutor
                 int affected = 0;
                 for (int r = 0; r < convertedRows.Count; r++)
                 {
-                    SqlFailure? rowFail = InsertOneRow(frame, createdTable.Columns, convertedRows[r], failOnError, out bool inserted, allowEmptyLongBinary: errorSource == ActionErrorSource.AdoCommand);
+                    SqlFailure? rowFail = InsertOneRow(frame, database.Workspace, createdTable.Columns, convertedRows[r], failOnError, out bool inserted, allowEmptyLongBinary: errorSource == ActionErrorSource.AdoCommand);
                     if (rowFail is not null)
                     {
                         statement.Abort();
@@ -1038,7 +1071,7 @@ public static unsafe class ActionExecutor
                 }
 
                 long? beforeCounter = editContext!.Counter?.Last;
-                SqlFailure? rowFail = InsertOneRow(frame, plan.InsertColumns, converted, failOnError, out bool inserted, allowEmptyLongBinary: errorSource == ActionErrorSource.AdoCommand);
+                SqlFailure? rowFail = InsertOneRow(frame, database.Workspace, plan.InsertColumns, converted, failOnError, out bool inserted, allowEmptyLongBinary: errorSource == ActionErrorSource.AdoCommand);
                 if (abortOnSuccess
                     && beforeCounter.HasValue
                     && editContext.Counter is { Increment: not 0 } abortCtr
@@ -1399,7 +1432,7 @@ public static unsafe class ActionExecutor
                             return FailWithRollback(database.Workspace, ref txnStarted, reseedOpen, acceptsFailure);
                         }
 
-                        SqlFailure? rowFail = InsertOneRow(frame, plan.InsertColumns, converted, failOnError, out bool inserted, allowEmptyLongBinary: errorSource == ActionErrorSource.AdoCommand);
+                        SqlFailure? rowFail = InsertOneRow(frame, database.Workspace, plan.InsertColumns, converted, failOnError, out bool inserted, allowEmptyLongBinary: errorSource == ActionErrorSource.AdoCommand);
                         ClearAll(converted);
                         if (rowFail is not null)
                         {
@@ -1639,7 +1672,7 @@ public static unsafe class ActionExecutor
                         stmtNewDataPages?.Add(dataPage);
                     }
 
-                    if (!ApplyEvaluatedUpdateRow(plan, frame, failOnError, evaluated, rowConvertedToNull, ref affected, out SqlFailure? writeFail, allowEmptyLongBinary: errorSource == ActionErrorSource.AdoCommand))
+                    if (!ApplyEvaluatedUpdateRow(plan, frame, database.Workspace, failOnError, evaluated, rowConvertedToNull, ref affected, out SqlFailure? writeFail, allowEmptyLongBinary: errorSource == ActionErrorSource.AdoCommand))
                     {
                         return ActionOutcome.Fail(writeFail!);
                     }
@@ -2019,7 +2052,7 @@ public static unsafe class ActionExecutor
                                 anyApplied |= validated;
                                 continue;
                             }
-                            if (!ApplyEvaluatedSlotUpdateRow(plan, slotAssignments[k], frame, failOnError, values, clearValues: false, out bool applied, out SqlFailure? writeFail, allowEmptyLongBinary: errorSource == ActionErrorSource.AdoCommand))
+                            if (!ApplyEvaluatedSlotUpdateRow(plan, slotAssignments[k], frame, database.Workspace, failOnError, values, clearValues: false, out bool applied, out SqlFailure? writeFail, allowEmptyLongBinary: errorSource == ActionErrorSource.AdoCommand))
                             {
                                 return ActionOutcome.Fail(writeFail!);
                             }
@@ -2204,6 +2237,7 @@ public static unsafe class ActionExecutor
         BoundAction plan,
         IReadOnlyList<int> assignmentIndexes,
         EditFrame frame,
+        TransactionCoordinator workspace,
         bool failOnError,
         NativeVariant[] evaluated,
         bool clearValues,
@@ -2260,7 +2294,7 @@ public static unsafe class ActionExecutor
             return true;
         }
 
-        if (CommitRowChange(frame, () => frame.Update(), failOnError, out applied) is { } updFail)
+        if (CommitRowChange(frame, workspace, () => frame.Update(), failOnError, out applied) is { } updFail)
         {
             failure = updFail;
             return false;
@@ -2272,6 +2306,7 @@ public static unsafe class ActionExecutor
     private static bool ApplyEvaluatedUpdateRow(
         BoundAction plan,
         EditFrame frame,
+        TransactionCoordinator workspace,
         bool failOnError,
         NativeVariant[] evaluated,
         bool rowConvertedToNull,
@@ -2317,7 +2352,7 @@ public static unsafe class ActionExecutor
             return true;
         }
 
-        if (CommitRowChange(frame, () => frame.Update(), failOnError, out bool applied) is { } updFail)
+        if (CommitRowChange(frame, workspace, () => frame.Update(), failOnError, out bool applied) is { } updFail)
         {
             failure = updFail;
             return false;
@@ -2537,7 +2572,7 @@ public static unsafe class ActionExecutor
                         return FailWithRollback(database.Workspace, ref txnStarted, bmSqlFail, acceptsFailure);
                     }
 
-                    if (CommitRowChange(frame, frame.Delete, failOnError, out bool deleted) is { } delFail)
+                    if (CommitRowChange(frame, database.Workspace, frame.Delete, failOnError, out bool deleted) is { } delFail)
                     {
                         return FailWithRollback(database.Workspace, ref txnStarted, delFail, acceptsFailure);
                     }
@@ -2620,6 +2655,7 @@ public static unsafe class ActionExecutor
 
     private static SqlFailure? InsertOneRow(
         EditFrame frame,
+        TransactionCoordinator workspace,
         IReadOnlyList<ColumnDescriptor> columns,
         NativeVariant[] values,
         bool failOnError,
@@ -2641,17 +2677,25 @@ public static unsafe class ActionExecutor
                 return HandleEditOutcome(assign, failOnError, out SqlFailure? assignFail) ? assignFail : null;
             }
         }
-        return CommitRowChange(frame, () => frame.Update(), failOnError, out inserted);
+        return CommitRowChange(frame, workspace, () => frame.Update(), failOnError, out inserted);
     }
 
     /// <summary>
     /// One row's <see cref="EditFrame.Update"/> or <see cref="EditFrame.Delete"/> within the statement. A change the ISAM
     /// cannot write is refused by name (<c>NotModelled.Edit.Publication</c>) and withdrawn by the edit frame, and the
     /// statement publishes its changes once, at its end (<see cref="StatementScope"/>; R-TXN-1 TXN-STMT, task sjws).
+    /// When a <see cref="LargeFileState.LargeCapable"/> ACCDB hits <see cref="MutationError.DatabaseSizeLimit"/>
+    /// (<c>DAO 3049</c>), executes the monotonic Phase 1 exclusive Page 0 seal (<c>A-04 §4.3</c>, <c>PRD-v1.2-04</c>)
+    /// and retries the triggering row change once against the freshly sealed <c>LargeActive</c> base.
     /// </summary>
-    private static SqlFailure? CommitRowChange(EditFrame frame, Func<UpdateOutcome> mutate, bool failOnError, out bool applied)
+    private static SqlFailure? CommitRowChange(
+        EditFrame frame,
+        TransactionCoordinator workspace,
+        Func<UpdateOutcome> mutate,
+        bool failOnError,
+        out bool applied)
     {
-        UpdateOutcome outcome = mutate();
+        UpdateOutcome outcome = workspace.RetryUpdateWithAutoSeal(frame.Table.Writer?.File, mutate(), mutate);
         applied = outcome.Succeeded;
         if (applied)
         {

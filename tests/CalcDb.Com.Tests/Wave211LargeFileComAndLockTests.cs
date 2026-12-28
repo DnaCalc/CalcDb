@@ -136,6 +136,11 @@ public sealed unsafe class Wave211LargeFileComAndLockTests : ComManagedTestBase
         string cmpOk = TempPath(".accdb");
         Ok(Method(eng, "CompactDatabase", stdPath, cmpOk, ";CalcDbLargeFile=1"));
         Assert.True(File.Exists(cmpOk));
+        Assert.Equal((byte)0x02, ReadPage0VersionByte(cmpOk));
+        DatabaseObject cmpDb = OpenDaoPath(cmpOk, exclusive: false, readOnly: true, engine: eng);
+        Assert.Equal(LargeFileState.LargeCapable, cmpDb.Session.LargeFileState);
+        Assert.True(BoolValue(Ok(Get(Item(Recover<DispatchObject>(Ok(Get(cmpDb, "Properties"))), LargeFileMode.LargeModePropertyName), "Value"))));
+        Ok(Method(cmpDb, "Close"));
         AssertDaoError(Method(eng, "CompactDatabase", stdPath, TempPath(".accdb"), ";CalcDbLargeFile=2"), 3001);
         AssertDaoError(Method(eng, "CompactDatabase", stdPath, TempPath(".accdb"), DbLangGeneral, 0x2000_0000), 3001);
         AssertDaoError(Method(eng, "CompactDatabase", stdPath, TempPath(".accdb"), DbLangGeneral, 0x4000_0000), 3001);
@@ -528,5 +533,181 @@ public sealed unsafe class Wave211LargeFileComAndLockTests : ComManagedTestBase
                 *(delegate* unmanaged[Stdcall]<nint, uint>*)((*(nint*)comPtr) + 2 * sizeof(nint));
             _ = release(comPtr);
         }
+    }
+
+    [Fact]
+    public void CompactDatabase_LargeFileMode_enable_disable_preserve_autodowngrade_3204_and_dbVersion140()
+    {
+        DBEngineObject eng = CreateDaoEngine(fresh: true);
+
+        // Build a populated Standard ACCDB source.
+        string stdSrc = TempPath(".accdb");
+        DatabaseObject setup = Recover<DatabaseObject>(Ok(Method(eng, "CreateDatabase", stdSrc, DbLangGeneral, DbVersion120)));
+        Ok(Method(setup, "Execute", "CREATE TABLE Items (ID LONG CONSTRAINT PK_Items PRIMARY KEY, Label TEXT(40))", 128));
+        Ok(Method(setup, "Execute", "INSERT INTO Items VALUES (1, 'alpha')", 128));
+        Ok(Method(setup, "Execute", "INSERT INTO Items VALUES (2, 'beta')", 128));
+        Ok(Method(setup, "Close"));
+
+        // (a) CompactDatabase(stdSrc, dstEnable, ";CalcDbLargeFile=1") -> LargeCapable (CalcDbLargeMode=True, page0[20] & 0x80 == 0).
+        string dstEnable = TempPath(".accdb");
+        Ok(Method(eng, "CompactDatabase", stdSrc, dstEnable, ";CalcDbLargeFile=1"));
+        Assert.Equal((byte)0x02, ReadPage0VersionByte(dstEnable));
+        DatabaseObject dbEnable = OpenDaoPath(dstEnable, exclusive: false, readOnly: true, engine: eng);
+        Assert.Equal(LargeFileState.LargeCapable, dbEnable.Session.LargeFileState);
+        Assert.False(dbEnable.Profile.IsLargeFileSealed);
+        DispatchObject enableProps = Recover<DispatchObject>(Ok(Get(dbEnable, "Properties")));
+        Assert.True(BoolValue(Ok(Get(Item(enableProps, LargeFileMode.LargeModePropertyName), "Value"))));
+        AssertItemsIntact(dbEnable);
+        Ok(Method(dbEnable, "Close"));
+
+        // (b) CompactDatabase(dstEnable, dstDisableFromCapable, ";CalcDbLargeFile=0") -> Standard, CalcDbLargeMode stripped, bit 0x80 clear.
+        string dstDisableFromCapable = TempPath(".accdb");
+        Ok(Method(eng, "CompactDatabase", dstEnable, dstDisableFromCapable, ";CalcDbLargeFile=0"));
+        Assert.Equal((byte)0x02, ReadPage0VersionByte(dstDisableFromCapable));
+        DatabaseObject dbDisableCapable = OpenDaoPath(dstDisableFromCapable, exclusive: false, readOnly: true, engine: eng);
+        Assert.Equal(LargeFileState.Standard, dbDisableCapable.Session.LargeFileState);
+        Assert.False(dbDisableCapable.Profile.IsLargeFileSealed);
+        DispatchObject disableCapableProps = Recover<DispatchObject>(Ok(Get(dbDisableCapable, "Properties")));
+        AssertDaoError(Get(disableCapableProps, "Item", LargeFileMode.LargeModePropertyName), 3270);
+        AssertItemsIntact(dbDisableCapable);
+        Ok(Method(dbDisableCapable, "Close"));
+
+        // Build a structurally valid sparse > 2 GiB (524,300 pages) LargeActive ACCDB whose live data fits <= 524,287 pages.
+        string sparseLargeActive = CreateSparseLargeActiveAccdbWithItems(eng, LargeFileMode.StandardMaxPages + 13UL);
+        Assert.Equal((byte)0x82, ReadPage0VersionByte(sparseLargeActive));
+        Assert.True(new FileInfo(sparseLargeActive).Length > (long)LargeFileMode.StandardMaxExtentBytes);
+
+        // (c) CompactDatabase(sparseLargeActive, dstDisableFromActive, ";CalcDbLargeFile=0") -> Standard, bit 0x80 cleared, CalcDbLargeMode stripped!
+        string dstDisableFromActive = TempPath(".accdb");
+        Ok(Method(eng, "CompactDatabase", sparseLargeActive, dstDisableFromActive, ";CalcDbLargeFile=0"));
+        Assert.Equal((byte)0x02, ReadPage0VersionByte(dstDisableFromActive));
+        Assert.True(new FileInfo(dstDisableFromActive).Length <= (long)LargeFileMode.StandardMaxExtentBytes);
+        DatabaseObject dbDisableActive = OpenDaoPath(dstDisableFromActive, exclusive: false, readOnly: true, engine: eng);
+        Assert.Equal(LargeFileState.Standard, dbDisableActive.Session.LargeFileState);
+        Assert.False(dbDisableActive.Profile.IsLargeFileSealed);
+        DispatchObject disableActiveProps = Recover<DispatchObject>(Ok(Get(dbDisableActive, "Properties")));
+        AssertDaoError(Get(disableActiveProps, "Item", LargeFileMode.LargeModePropertyName), 3270);
+        AssertItemsIntact(dbDisableActive);
+        Ok(Method(dbDisableActive, "Close"));
+
+        // (d) CompactDatabase(sparseLargeActive, dstPreserve) (default Preserve) -> auto-downgrades to LargeCapable (0x80 cleared, CalcDbLargeMode=True)!
+        string dstPreserve = TempPath(".accdb");
+        Ok(Method(eng, "CompactDatabase", sparseLargeActive, dstPreserve));
+        Assert.Equal((byte)0x02, ReadPage0VersionByte(dstPreserve));
+        Assert.True(new FileInfo(dstPreserve).Length <= (long)LargeFileMode.StandardMaxExtentBytes);
+        DatabaseObject dbPreserve = OpenDaoPath(dstPreserve, exclusive: false, readOnly: true, engine: eng);
+        Assert.Equal(LargeFileState.LargeCapable, dbPreserve.Session.LargeFileState);
+        Assert.False(dbPreserve.Profile.IsLargeFileSealed);
+        DispatchObject preserveProps = Recover<DispatchObject>(Ok(Get(dbPreserve, "Properties")));
+        Assert.True(BoolValue(Ok(Get(Item(preserveProps, LargeFileMode.LargeModePropertyName), "Value"))));
+        AssertItemsIntact(dbPreserve);
+        Ok(Method(dbPreserve, "Close"));
+
+        // (e) CompactDatabase(src, existingDst, ";CalcDbLargeFile=1") fails DAO 3204 BEFORE touching existingDst or leaving temp files.
+        string existingDst = TempPath(".accdb");
+        byte[] sentinel = [0xDE, 0xAD, 0xBE, 0xEF];
+        File.WriteAllBytes(existingDst, sentinel);
+        AssertDaoError(Method(eng, "CompactDatabase", sparseLargeActive, existingDst, ";CalcDbLargeFile=1"), 3204);
+        Assert.Equal(sentinel, File.ReadAllBytes(existingDst));
+        string existingDir = Path.GetDirectoryName(existingDst)!;
+        Assert.Empty(Directory.GetFiles(existingDir, $"{Path.GetFileName(existingDst)}.calcdb-compact-*.tmp"));
+
+        // (f) CompactDatabase with dbVersion140 (256) on the streaming Large-File path produces Ace2010 ("14.0") LargeCapable.
+        string dstV140 = TempPath(".accdb");
+        Ok(Method(eng, "CompactDatabase", stdSrc, dstV140, ";CalcDbLargeFile=1", 256));
+        Assert.Equal((byte)0x03, ReadPage0VersionByte(dstV140));
+        DatabaseObject dbV140 = OpenDaoPath(dstV140, exclusive: false, readOnly: true, engine: eng);
+        Assert.Equal("14.0", TextValue(Ok(Get(dbV140, "Version"))));
+        Assert.Equal(LargeFileState.LargeCapable, dbV140.Session.LargeFileState);
+        AssertItemsIntact(dbV140);
+        Ok(Method(dbV140, "Close"));
+    }
+
+    private void AssertItemsIntact(DatabaseObject db)
+    {
+        DispatchObject rs = Recover<DispatchObject>(Ok(Method(db, "OpenRecordset", "SELECT ID, Label FROM Items ORDER BY ID", 4)));
+        DispatchObject fields = Recover<DispatchObject>(Ok(Get(rs, "Fields")));
+        Assert.Equal(1, Int32Value(Ok(Get(Item(fields, "ID"), "Value"))));
+        Assert.Equal("alpha", TextValue(Ok(Get(Item(fields, "Label"), "Value"))));
+        Ok(Method(rs, "MoveNext"));
+        Assert.Equal(2, Int32Value(Ok(Get(Item(fields, "ID"), "Value"))));
+        Assert.Equal("beta", TextValue(Ok(Get(Item(fields, "Label"), "Value"))));
+        Ok(Method(rs, "Close"));
+    }
+
+    private string CreateSparseLargeActiveAccdbWithItems(DBEngineObject eng, ulong targetPages)
+    {
+        FormatDescriptor d = FormatDescriptor.Jet4Family;
+        string path = TempPath(".accdb");
+        DatabaseObject db = Recover<DatabaseObject>(Ok(Method(eng, "CreateDatabase", path, DbLangGeneral + ";CalcDbLargeFile=1", DbVersion120)));
+        Ok(Method(db, "Execute", "CREATE TABLE Items (ID LONG CONSTRAINT PK_Items PRIMARY KEY, Label TEXT(40))", 128));
+        Ok(Method(db, "Execute", "INSERT INTO Items VALUES (1, 'alpha')", 128));
+        Ok(Method(db, "Execute", "INSERT INTO Items VALUES (2, 'beta')", 128));
+        Ok(Method(db, "Close"));
+
+        LargeFileSealOutcome seal = LargeFileSealTool.SealExplicitly(path);
+        Assert.True(seal.Succeeded, seal.Detail);
+
+        // Promote Page 1 to a valid 17-pointer Type 0x01 global map marking the sparse tail pages free so
+        // live-page preflight estimates only the live low pages and grows the NTFS sparse extent > 2 GiB.
+        using (var fs = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            _ = DeviceIoControl(fs.SafeFileHandle, FsctlSetSparse, 0, 0, 0, 0, out _, 0);
+            ulong basePages = (ulong)(fs.Length / d.PageSize);
+            Assert.True(basePages < 200UL);
+
+            const uint block16Base = 523_776u;
+            uint[] ptrs17 = new uint[17];
+            for (int b = 0; b < 16; b++)
+            {
+                ptrs17[b] = (uint)(basePages + (ulong)b);
+            }
+            ptrs17[16] = block16Base;
+
+            byte[] page1 = new byte[d.PageSize];
+            DataPages.Initialize(page1, owner: 1, d);
+            Assert.True(DataPages.TryAppendRow(page1, MapDeclaration.EncodeReference(ptrs17, d), d, out _, out _));
+            Assert.True(DataPages.TryAppendRow(page1, MapDeclaration.EncodeInline(0, [], d), d, out _, out _));
+            fs.Position = d.PageSize;
+            fs.Write(page1);
+
+            // Block 0 bitmap: mark pages 0..(basePages + 15) allocated (0), rest of block 0 free (1).
+            byte[] bmp0 = new byte[d.PageSize];
+            bmp0[0] = 0x05;
+            bmp0[1] = 0x01;
+            bmp0.AsSpan(d.Map.BitmapPageBodyOffset).Fill(0xFF);
+            int allocEnd = (int)(basePages + 16UL);
+            for (int bit = 0; bit < allocEnd; bit++)
+            {
+                bmp0[d.Map.BitmapPageBodyOffset + (bit / 8)] &= (byte)~(1 << (bit % 8));
+            }
+            fs.Position = (long)ptrs17[0] * d.PageSize;
+            fs.Write(bmp0);
+
+            // Blocks 1..15 bitmaps: all bits 1 (free).
+            byte[] freeBmp = new byte[d.PageSize];
+            freeBmp[0] = 0x05;
+            freeBmp[1] = 0x01;
+            freeBmp.AsSpan(d.Map.BitmapPageBodyOffset).Fill(0xFF);
+            for (int b = 1; b < 16; b++)
+            {
+                fs.Position = (long)ptrs17[b] * d.PageSize;
+                fs.Write(freeBmp);
+            }
+
+            // Block 16 bitmap at page 523,776: mark bit 0 (the bitmap page itself) allocated, rest free.
+            byte[] bmp16 = new byte[d.PageSize];
+            bmp16[0] = 0x05;
+            bmp16[1] = 0x01;
+            bmp16.AsSpan(d.Map.BitmapPageBodyOffset).Fill(0xFF);
+            bmp16[d.Map.BitmapPageBodyOffset] &= 0xFE;
+            fs.Position = (long)block16Base * d.PageSize;
+            fs.Write(bmp16);
+
+            fs.SetLength(checked((long)(targetPages * (ulong)d.PageSize)));
+            fs.Flush(flushToDisk: true);
+        }
+
+        return path;
     }
 }

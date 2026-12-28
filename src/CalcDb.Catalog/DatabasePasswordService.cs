@@ -75,6 +75,9 @@ public sealed record NewPasswordOutcome(
 /// </summary>
 public static class DatabasePasswordService
 {
+    /// <summary>Maximum chunk size (<c>4 MiB = 1,024</c> pages) for streaming ACCDB re-key I/O (A-04 §6.4, <c>P10</c>, <c>T-LARGE-10</c>).</summary>
+    public const int StreamingRekeyChunkPages = 1024;
+
     public static NewPasswordOutcome ChangePassword(
         PageCache cache,
         TransactionCoordinator workspace,
@@ -87,7 +90,8 @@ public static class DatabasePasswordService
         string newPassword,
         EncryptedDatabaseFile? encryptedFile = null,
         AgileEncryptionMaterial? accdbMaterial = null,
-        Func<IReadOnlyCollection<ulong>, string?>? ensureWritable = null)
+        Func<IReadOnlyCollection<ulong>, string?>? ensureWritable = null,
+        bool preserveModernVersion = false)
     {
         ArgumentNullException.ThrowIfNull(cache);
         ArgumentNullException.ThrowIfNull(workspace);
@@ -165,7 +169,7 @@ public static class DatabasePasswordService
             return ChangeJet4Password(cache, workspace, catalog, pageCount, d, currentPage0, info, newPassword);
         }
 
-        return ChangeAccdbPassword(cache, workspace, catalog, pageCount, d, currentPage0, newPassword, encryptedFile, accdbMaterial, ensureWritable);
+        return ChangeAccdbPassword(cache, workspace, catalog, pageCount, d, currentPage0, info, newPassword, encryptedFile, accdbMaterial, ensureWritable, preserveModernVersion);
     }
 
     private static NewPasswordOutcome ChangeJet4Password(
@@ -360,10 +364,12 @@ public static class DatabasePasswordService
         ulong pageCount,
         FormatDescriptor d,
         byte[] currentPage0,
+        DatabaseProtectionInfo info,
         string newPassword,
         EncryptedDatabaseFile? encryptedFile,
         AgileEncryptionMaterial? accdbMaterial,
-        Func<IReadOnlyCollection<ulong>, string?>? ensureWritable)
+        Func<IReadOnlyCollection<ulong>, string?>? ensureWritable,
+        bool preserveModernVersion)
     {
         if (encryptedFile is null)
         {
@@ -388,15 +394,6 @@ public static class DatabasePasswordService
         }
 
         var source = new PageSource(cache, workspace);
-        // Verify all pages 0..pageCount-1 are readable via the active cipher before modifying any disk page.
-        for (ulong pg = 1; pg < pageCount; pg++)
-        {
-            using PagePin? pin = source.Pin(pg).Pin;
-            if (pin is null)
-            {
-                return new NewPasswordOutcome(null, null, "NotModelled.NewPassword", $"could not read page {pg} during ACCDB NewPassword");
-            }
-        }
 
         byte[] oldDecoded = HeaderMask.Decode(currentPage0, d);
         Span<byte> oldSidKeystream = stackalloc byte[2];
@@ -404,7 +401,11 @@ public static class DatabasePasswordService
 
         byte[] newPage0 = currentPage0.ToArray();
         IFormatPageCipher oldCipher = encryptedFile.ActiveCipher;
-        IFormatPageCipher newCipher = DatabaseProtection.ApplyAccdbAgileHeaderProtection(newPage0, newPassword, d, accdbMaterial);
+        // A-04 §§2.3, 6.4 (N2, P10, T-LARGE-10): preserve Page 0 0x80 seal unconditionally, and preserve Ace2016/Ace2019
+        // base versions (0x05/0x06) via UpgradePreservingSeal on sealed LargeActive files or when explicitly requested.
+        bool keepModernVersion = preserveModernVersion || info.Profile.IsLargeFileSealed;
+        IFormatPageCipher newCipher = DatabaseProtection.ApplyAccdbAgileHeaderProtection(
+            newPage0, newPassword, d, accdbMaterial, preserveModernVersion: keepModernVersion);
 
         byte[] newDecoded = HeaderMask.Decode(newPage0, d);
         Span<byte> newSidKeystream = stackalloc byte[2];
@@ -448,65 +449,133 @@ public static class DatabasePasswordService
             return new NewPasswordOutcome(null, null, "NotModelled.NewPassword", "MSysACEs table could not be opened for SID validation/re-masking");
         }
 
+        // Streaming sequential re-key over encryptedFile.InnerFile (A-04 §6.4, P10, T-LARGE-10):
+        // - For large files (> 4 MiB / > 1,024 pages), stream in 4 MiB (1,024-page) chunks directly over InnerFile
+        //   bypassing PageCache double-pinning (zero 192 GiB thrash, zero 64 GiB buffer copy).
+        // - For small files (<= 1,024 pages), stream 1 page per WriteAt directly over InnerFile (preserving exact
+        //   per-page fault-injection and PasswordRestoreReceipt semantics for R-ENC-1 ENC-FAIL).
         int pageSize = d.PageSize;
-        byte[] plainBuf = ArrayPool<byte>.Shared.Rent(pageSize);
-        byte[] encodedBuf = ArrayPool<byte>.Shared.Rent(pageSize);
+        int chunkPages = pageCount > StreamingRekeyChunkPages ? StreamingRekeyChunkPages : 1;
+        int chunkBufBytes = checked(chunkPages * pageSize);
+        byte[] rawChunkBuf = ArrayPool<byte>.Shared.Rent(chunkBufBytes);
+        byte[] plainChunkBuf = ArrayPool<byte>.Shared.Rent(chunkBufBytes);
+        byte[] encodedChunkBuf = ArrayPool<byte>.Shared.Rent(chunkBufBytes);
         ulong lastWrittenPage = 0;
         try
         {
-            // Stream-write pages 1..pageCount-1 under newCipher with explicit rollback to oldCipher on any I/O failure.
-            // PageCache frames stay plaintext under EncryptedDatabaseFile, keeping held Dynasets valid (R-ENC-1 ENC-LIFE).
-            for (ulong pg = 1; pg < pageCount; pg++)
+            for (ulong chunkStart = 1; chunkStart < pageCount;)
             {
-                using (PagePin? pin = source.Pin(pg).Pin)
+                int pagesInChunk = (int)Math.Min((ulong)chunkPages, pageCount - chunkStart);
+                int bytesInChunk = pagesInChunk * pageSize;
+                ulong chunkOffset = chunkStart * (ulong)pageSize;
+
+                TransferReceipt readReceipt = encryptedFile.InnerFile.ReadAt(chunkOffset, rawChunkBuf.AsMemory(0, bytesInChunk));
+                if (readReceipt.Status != TransferStatus.Complete || readReceipt.ProvenPrefixBytes < (ulong)bytesInChunk)
                 {
-                    if (pin is null)
+                    ulong failedPg = chunkStart + (readReceipt.ProvenPrefixBytes / (ulong)pageSize);
+                    string trigger = $"could not read page {failedPg} during ACCDB NewPassword ({readReceipt.Status}, proven={readReceipt.ProvenPrefixBytes}/{bytesInChunk}, err={readReceipt.NativeError})";
+                    if (lastWrittenPage == 0)
                     {
-                        string trigger = $"could not read page {pg} during ACCDB NewPassword";
-                        PasswordRestoreReceipt restore = RestoreDiskPages(
-                            trigger,
-                            encryptedFile.InnerFile,
-                            pageSize,
-                            lastWrittenPage,
-                            partialPage: null,
-                            partialPlain: default,
-                            newCipher,
-                            oldCipher);
-                        return restore.Unresolved
-                            ? UnresolvedRecoveryOutcome(cache, restore)
-                            : new NewPasswordOutcome(3043, $"Disk or network error. ({trigger})", RestorationReceipt: restore);
+                        return new NewPasswordOutcome(null, null, "NotModelled.NewPassword", trigger);
                     }
-                    pin.Bytes[..pageSize].CopyTo(plainBuf);
-                }
-
-                if (newCipher.Transforms(pg))
-                {
-                    newCipher.Encode(pg, plainBuf.AsSpan(0, pageSize), encodedBuf.AsSpan(0, pageSize));
-                }
-                else
-                {
-                    plainBuf.AsSpan(0, pageSize).CopyTo(encodedBuf);
-                }
-
-                TransferReceipt receipt = encryptedFile.InnerFile.WriteAt(pg * (ulong)pageSize, encodedBuf.AsMemory(0, pageSize));
-                if (receipt.Status != TransferStatus.Complete || receipt.ProvenPrefixBytes != (ulong)pageSize)
-                {
-                    string trigger = $"writing re-keyed page {pg} failed: {receipt.Status} (proven={receipt.ProvenPrefixBytes}/{pageSize}, err={receipt.NativeError})";
-                    ulong? partialPage = (receipt.ProvenPrefixBytes > 0 || receipt.PossibleEffect is not null) ? pg : null;
                     PasswordRestoreReceipt restore = RestoreDiskPages(
                         trigger,
                         encryptedFile.InnerFile,
                         pageSize,
                         lastWrittenPage,
-                        partialPage,
-                        partialPage.HasValue ? plainBuf.AsSpan(0, pageSize) : default,
+                        partialPage: null,
+                        partialPlain: default,
                         newCipher,
                         oldCipher);
                     return restore.Unresolved
                         ? UnresolvedRecoveryOutcome(cache, restore)
                         : new NewPasswordOutcome(3043, $"Disk or network error. ({trigger})", RestorationReceipt: restore);
                 }
-                lastWrittenPage = pg;
+
+                for (int i = 0; i < pagesInChunk; i++)
+                {
+                    ulong pg = chunkStart + (ulong)i;
+                    int off = i * pageSize;
+                    ReadOnlySpan<byte> rawPage = rawChunkBuf.AsSpan(off, pageSize);
+                    Span<byte> plainPage = plainChunkBuf.AsSpan(off, pageSize);
+                    Span<byte> encodedPage = encodedChunkBuf.AsSpan(off, pageSize);
+
+                    if (oldCipher.Transforms(pg))
+                    {
+                        oldCipher.Decode(pg, rawPage, plainPage);
+                    }
+                    else
+                    {
+                        rawPage.CopyTo(plainPage);
+                    }
+
+                    if (newCipher.Transforms(pg))
+                    {
+                        newCipher.Encode(pg, plainPage, encodedPage);
+                    }
+                    else
+                    {
+                        plainPage.CopyTo(encodedPage);
+                    }
+                }
+
+                TransferReceipt receipt = encryptedFile.InnerFile.WriteAt(chunkOffset, encodedChunkBuf.AsMemory(0, bytesInChunk));
+                if (receipt.Status != TransferStatus.Complete || receipt.ProvenPrefixBytes != (ulong)bytesInChunk)
+                {
+                    ulong completedPagesInChunk = receipt.ProvenPrefixBytes / (ulong)pageSize;
+                    ulong partialOffsetInPage = receipt.ProvenPrefixBytes % (ulong)pageSize;
+                    ulong finalCompleted = completedPagesInChunk > 0 ? chunkStart + completedPagesInChunk - 1 : lastWrittenPage;
+                    ulong failingPg = chunkStart + completedPagesInChunk;
+                    ulong chunkEndExclusive = chunkStart + (ulong)pagesInChunk;
+                    string trigger = $"writing re-keyed page {failingPg} failed: {receipt.Status} (proven={receipt.ProvenPrefixBytes}/{bytesInChunk}, err={receipt.NativeError})";
+
+                    // Gate 4 Finding #1: compute EVERY page in [failingPg .. maxAffectedEnd) that may have been
+                    // touched by a multi-page chunk WriteAt (partial page, PossibleEffect span, or Cancelled) and
+                    // restore all of them directly from plainChunkBuf under oldCipher so no trailing chunk page
+                    // is left encrypted under newCipher without triggering Unresolved/quarantine.
+                    ulong? affectedFirst = null;
+                    ulong affectedCount = 0;
+                    if (failingPg < chunkEndExclusive)
+                    {
+                        ulong maxAffectedEnd = failingPg;
+                        if (partialOffsetInPage > 0)
+                        {
+                            maxAffectedEnd = Math.Max(maxAffectedEnd, failingPg + 1);
+                        }
+                        if (receipt.PossibleEffect is { } pe && pe.End > chunkOffset)
+                        {
+                            ulong peEndPage = (pe.End + (ulong)pageSize - 1UL) / (ulong)pageSize;
+                            maxAffectedEnd = Math.Max(maxAffectedEnd, Math.Min(chunkEndExclusive, peEndPage));
+                        }
+                        if (receipt.Status == TransferStatus.Cancelled)
+                        {
+                            maxAffectedEnd = chunkEndExclusive;
+                        }
+                        if (maxAffectedEnd > failingPg)
+                        {
+                            affectedFirst = failingPg;
+                            affectedCount = maxAffectedEnd - failingPg;
+                        }
+                    }
+
+                    ReadOnlySpan<byte> affectedPlainSpan = affectedFirst is { } af
+                        ? plainChunkBuf.AsSpan((int)(af - chunkStart) * pageSize, (int)affectedCount * pageSize)
+                        : default;
+                    PasswordRestoreReceipt restore = RestoreDiskPages(
+                        trigger,
+                        encryptedFile.InnerFile,
+                        pageSize,
+                        finalCompleted,
+                        affectedFirst,
+                        affectedPlainSpan,
+                        newCipher,
+                        oldCipher);
+                    return restore.Unresolved
+                        ? UnresolvedRecoveryOutcome(cache, restore)
+                        : new NewPasswordOutcome(3043, $"Disk or network error. ({trigger})", RestorationReceipt: restore);
+                }
+                lastWrittenPage = chunkStart + (ulong)pagesInChunk - 1;
+                chunkStart += (ulong)pagesInChunk;
             }
 
             FileOperationResult flushPages = encryptedFile.InnerFile.Flush();
@@ -643,8 +712,9 @@ public static class DatabasePasswordService
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(plainBuf, clearArray: true);
-            ArrayPool<byte>.Shared.Return(encodedBuf, clearArray: true);
+            ArrayPool<byte>.Shared.Return(rawChunkBuf, clearArray: true);
+            ArrayPool<byte>.Shared.Return(plainChunkBuf, clearArray: true);
+            ArrayPool<byte>.Shared.Return(encodedChunkBuf, clearArray: true);
         }
     }
 
@@ -717,13 +787,22 @@ public static class DatabasePasswordService
         var entries = new List<PasswordPageRestoreEntry>();
         var failureNotes = new List<string>();
 
-        if (partialPage is { } partialPg)
+        if (partialPage is { } partialPg && partialPlain.Length >= pageSize)
         {
-            PasswordPageRestoreEntry partialEntry = RestoreSinglePlainPage(innerFile, partialPg, pageSize, partialPlain, restoreCipher);
-            entries.Add(partialEntry);
-            if (!partialEntry.Restored && partialEntry.Detail is not null)
+            int affectedPages = partialPlain.Length / pageSize;
+            for (int i = 0; i < affectedPages; i++)
             {
-                failureNotes.Add(partialEntry.Detail);
+                PasswordPageRestoreEntry partialEntry = RestoreSinglePlainPage(
+                    innerFile,
+                    partialPg + (ulong)i,
+                    pageSize,
+                    partialPlain.Slice(i * pageSize, pageSize),
+                    restoreCipher);
+                entries.Add(partialEntry);
+                if (!partialEntry.Restored && partialEntry.Detail is not null)
+                {
+                    failureNotes.Add(partialEntry.Detail);
+                }
             }
         }
 

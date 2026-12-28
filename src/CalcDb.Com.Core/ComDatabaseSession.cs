@@ -2783,6 +2783,61 @@ public sealed class ComDatabaseSession : IPublicationTarget
         }
     }
 
+    /// <summary>
+    /// Automatic <c>LargeCapable -&gt; LargeActive</c> Phase 1 Page 0 seal on <c>DAO 3049</c>
+    /// (<see cref="Edit.MutationError.DatabaseSizeLimit"/>) crossing (<c>A-04 §4.3</c>, <c>PRD-v1.2-04</c>,
+    /// <c>T-LARGE-04</c>, <c>T-LARGE-11</c>, <c>T-LARGE-18</c>). Returns <see langword="null"/> unless this session is
+    /// strictly in <see cref="LargeFileState.LargeCapable"/> (never triggers on <c>Standard</c>, Jet 4 MDB, already
+    /// <c>LargeActive</c>, or <c>UnsealedOversizedRecovery</c>).
+    /// </summary>
+    public LargeFileSealOutcome? TryAutoSealLargeFileMode(PageCache cache)
+    {
+        if (!ReferenceEquals(cache, Cache)
+            || ReadOnly
+            || !Profile.IsAce
+            || Profile.IsLargeFileSealed
+            || LargeFileState != LargeFileState.LargeCapable)
+        {
+            return null;
+        }
+        return TrySealLargeFileMode(allowUnsealedOversizedRecoverySeal: false);
+    }
+
+    /// <summary>
+    /// Execute a DML/DDL compilation or publication action with one-shot automatic
+    /// <c>LargeCapable -&gt; LargeActive</c> Page 0 seal retry when the first attempt fails strictly with
+    /// <see cref="Edit.MutationError.DatabaseSizeLimit"/> (<c>DAO 3049</c>; <c>A-04 §4.3</c>).
+    /// </summary>
+    public T ExecuteWithAutoSealRetry<T>(
+        Func<T> action,
+        Func<T, MutationError?> getError,
+        Func<MutationError?, string?, T> onSealFailure)
+    {
+        ArgumentNullException.ThrowIfNull(action);
+        ArgumentNullException.ThrowIfNull(getError);
+        ArgumentNullException.ThrowIfNull(onSealFailure);
+
+        T result = action();
+        if (getError(result) is { Number: MutationError.DatabaseSizeLimit } sizeLimitErr)
+        {
+            LargeFileSealOutcome? seal = TryAutoSealLargeFileMode(Cache);
+            if (seal is { Succeeded: true })
+            {
+                return action();
+            }
+            if (seal is not null && seal.Kind != LargeFileSealOutcomeKind.NotEligible)
+            {
+                MutationError? sealErr = seal.Kind == LargeFileSealOutcomeKind.ExclusiveDenied
+                    ? new MutationError(MutationError.ExclusiveAccessRequired, sizeLimitErr.Source)
+                    : (!seal.RequiresQuarantine && seal.Error is { } concreteErr
+                        ? concreteErr with { Source = sizeLimitErr.Source }
+                        : null);
+                return onSealFailure(sealErr, seal.Detail ?? $"Large-File Mode Phase 1 Page 0 seal failed ({seal.Kind}).");
+            }
+        }
+        return result;
+    }
+
     private static LargeFileAdmissionDecision EvaluateLargeFileAdmission(
         PageCache cache,
         FormatDescriptor format,
@@ -4590,6 +4645,8 @@ public sealed class LockerAttributedPublicationTarget(IPublicationTarget inner, 
     public bool IsExclusiveSession(PageCache cache) => inner.IsExclusiveSession(cache);
 
     public bool IsSecondaryCommitSlot(PageCache cache) => inner.IsSecondaryCommitSlot(cache);
+
+    public LargeFileSealOutcome? TryAutoSealLargeFileMode(PageCache cache) => inner.TryAutoSealLargeFileMode(cache);
 
     private sealed class LockerAttributedFile(IPositionedFile inner, LockerId locker) : IPositionedFile
     {

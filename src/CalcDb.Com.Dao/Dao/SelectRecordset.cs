@@ -6631,7 +6631,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 return Fail(3021, DaoErrors.NoCurrentRecord);
             }
             _joinReaders![_distinctRowEditSource]!.Position(drDelRow);
-            UpdateOutcome drDelOutcome = drDelFrame.Delete();
+            UpdateOutcome drDelOutcome = Database.Workspace.Transactions.RetryUpdateWithAutoSeal(drDelFrame.Table.Writer?.File, drDelFrame.Delete(), drDelFrame.Delete);
             CallResult drDelRes = EditPublication.Of(drDelOutcome, Database);
             if (drDelRes.Failure is null)
             {
@@ -6699,7 +6699,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 // dbInconsistent (16) Delete removes child and parent atomically (statement rollback on FK 3200).
                 using StatementScope stmt = Database.Workspace.Transactions.BeginStatement();
                 _joinReaders![_joinChildSource]!.Position(childRid);
-                UpdateOutcome childDel = childFrame.Delete();
+                UpdateOutcome childDel = Database.Workspace.Transactions.RetryUpdateWithAutoSeal(childFrame.Table.Writer?.File, childFrame.Delete(), childFrame.Delete);
                 joinDelRes = EditPublication.Of(childDel, Database);
                 if (joinDelRes.Failure is not null)
                 {
@@ -6707,7 +6707,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                     return joinDelRes;
                 }
                 _joinReaders[0]!.Position(parentRid);
-                UpdateOutcome parentDel = parentFrame.Delete();
+                UpdateOutcome parentDel = Database.Workspace.Transactions.RetryUpdateWithAutoSeal(parentFrame.Table.Writer?.File, parentFrame.Delete(), parentFrame.Delete);
                 joinDelRes = EditPublication.Of(parentDel, Database);
                 if (joinDelRes.Failure is not null)
                 {
@@ -6731,7 +6731,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             else
             {
                 _joinReaders![_joinChildSource]!.Position(childRid);
-                UpdateOutcome joinDel = childFrame.Delete();
+                UpdateOutcome joinDel = Database.Workspace.Transactions.RetryUpdateWithAutoSeal(childFrame.Table.Writer?.File, childFrame.Delete(), childFrame.Delete);
                 joinDelRes = EditPublication.Of(joinDel, Database);
                 if (joinDelRes.Failure is null && joinDel.Change is { } change && Database.Workspace.Transactions.Depth == 0)
                 {
@@ -6865,12 +6865,12 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 LockEdits = _pessimistic,
                 AllowExplicitTxnReedit = true,
             };
-            outcome = popFrame.Delete();
+            outcome = Database.Workspace.Transactions.RetryUpdateWithAutoSeal(popFrame.Table.Writer?.File, popFrame.Delete(), popFrame.Delete);
         }
         else
         {
             _editReader!.Position(rowId);
-            outcome = frame.Delete();
+            outcome = Database.Workspace.Transactions.RetryUpdateWithAutoSeal(frame.Table.Writer?.File, frame.Delete(), frame.Delete);
         }
         CallResult result = EditPublication.Of(outcome, Database);
         if (result.Failure is null)
@@ -7042,7 +7042,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             {
                 return drUpdRefused;
             }
-            UpdateOutcome drUpdOutcome = drUpdFrame.Update(type: 1, force: false);
+            UpdateOutcome drUpdOutcome = Database.Workspace.Transactions.RetryUpdateWithAutoSeal(drUpdFrame.Table.Writer?.File, drUpdFrame.Update(type: 1, force: false), () => drUpdFrame.Update(type: 1, force: false));
             CallResult drUpdRes = EditPublication.Of(drUpdOutcome, Database);
             if (drUpdRes.Failure is null && drUpdFrame.Mode == EditMode.None)
             {
@@ -7218,7 +7218,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             }
             int active = _dirtyJoinSource >= 0 ? _dirtyJoinSource : 0;
             EditFrame targetFrame = _joinFrames?[active] ?? jf0;
-            UpdateOutcome joinOutcome = targetFrame.Update(type: 1, force: false);
+            UpdateOutcome joinOutcome = Database.Workspace.Transactions.RetryUpdateWithAutoSeal(targetFrame.Table.Writer?.File, targetFrame.Update(type: 1, force: false), () => targetFrame.Update(type: 1, force: false));
             if ((_options & 16) == 0 && joinOutcome.Error is { Number: MutationError.RelatedRecordRequired })
             {
                 // r-def-cursor-dao/prov-join-field-change #24, prov-inconsistent-referential-integrity #57:
@@ -7404,7 +7404,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         bool updateSucceeded = false;
         try
         {
-            outcome = frame.Update(type: 1, force: false);
+            outcome = Database.Workspace.Transactions.RetryUpdateWithAutoSeal(frame.Table.Writer?.File, frame.Update(type: 1, force: false), () => frame.Update(type: 1, force: false));
             result = EditPublication.Of(outcome, Database);
             updateSucceeded = result.Failure is null && frame.Mode == EditMode.None;
             if (updateSucceeded && mode == EditMode.AddNew && frame.DeferInsertTableDefCounts && ReferenceEquals(frame, _frame))

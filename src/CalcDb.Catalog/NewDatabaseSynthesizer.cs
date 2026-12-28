@@ -184,9 +184,8 @@ public sealed record NewDatabaseRequest(
     /// Format-aware compact/salvage target resolution (<c>evidence/r-q101-ready-gate/sort-remaining-locales-and-collations-accdb-mdb</c>
     /// <c>6c8cade405.a1</c>): Finnish (<c>0x040B/1252</c>) and Hebrew (<c>0x040D/1255</c>) are recorded on
     /// <see cref="FileFormat.Ace2007"/> only; Slovenian (<c>0x0424/1250</c>) is recorded on
-    /// <see cref="FileFormat.Ace2007"/> and <see cref="FileFormat.Jet4"/>. Shared by both
-    /// <see cref="DatabaseCompactor.Compact"/> and <see cref="Repair.ConservativeRepairer"/> so salvage never
-    /// widens beyond recorded compact targets.
+    /// <see cref="FileFormat.Ace2007"/> and <see cref="FileFormat.Jet4"/>. Shared by legacy in-memory
+    /// <see cref="DatabaseCompactor.Compact"/> and <see cref="Repair.ConservativeRepairer.Salvage"/>.
     /// </summary>
     public static bool TryResolveCompactTargetCodePage(
         FileFormat targetFormat,
@@ -205,6 +204,38 @@ public sealed record NewDatabaseRequest(
             return false;
         }
         return true;
+    }
+
+    /// <summary>
+    /// Format-aware streaming compact/salvage target resolution across all four ACE formats (<c>A-04 §6.4</c> <c>N2</c>,
+    /// <c>RQ-LARGE-04</c>): extends <see cref="TryResolveCompactTargetCodePage(FileFormat, TextSortOrder, ushort, out ushort)"/>
+    /// by also resolving <see cref="GeneralSort"/> (<c>0x0409 v1</c>) to CP <c>1252</c> on <see cref="FileFormat.Ace2010"/>,
+    /// <see cref="FileFormat.Ace2016"/>, and <see cref="FileFormat.Ace2019"/>, and inheriting recorded
+    /// <see cref="FileFormat.Ace2007"/> locale pairs on <see cref="FileFormat.Ace2016"/>/<see cref="FileFormat.Ace2019"/>.
+    /// </summary>
+    public static bool TryResolveStreamingCompactTargetCodePage(
+        FileFormat targetFormat,
+        TextSortOrder order,
+        ushort requestedCodePage,
+        out ushort writtenCodePage)
+    {
+        if (order == GeneralSort
+            && (requestedCodePage == 0 || requestedCodePage == WesternCodePage)
+            && targetFormat is FileFormat.Ace2010 or FileFormat.Ace2016 or FileFormat.Ace2019)
+        {
+            writtenCodePage = WesternCodePage;
+            return true;
+        }
+        if (TryResolveCompactTargetCodePage(targetFormat, order, requestedCodePage, out writtenCodePage))
+        {
+            return true;
+        }
+        if (targetFormat is FileFormat.Ace2016 or FileFormat.Ace2019)
+        {
+            return TryResolveCompactTargetCodePage(FileFormat.Ace2007, order, requestedCodePage, out writtenCodePage);
+        }
+        writtenCodePage = 0;
+        return false;
     }
 
     /// <summary>Native ANSI code page recorded in page 0 offset <c>0x003C</c> for a recorded ACCDB creation locale.</summary>

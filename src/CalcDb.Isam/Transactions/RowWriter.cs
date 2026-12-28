@@ -4086,7 +4086,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
                         failure = $"field {c.Name} of row {row.Root}: freeing a chained long value inside an explicit transaction (BeginTrans) is not recorded (R-FMT-2 LV form selection and Overflow / deletion Open)";
                         return null;
                     }
-                    if (inStatement && (hasUnpublishedGlobalMapActivity || (hasPriorGlobalMapActivity && !allocator.HadSessionReservedPages)))
+                    if (inStatement && hasUnpublishedGlobalMapActivity)
                     {
                         failure = $"field {c.Name} of row {row.Root}: freeing a chained long value after an earlier allocation, free, or page-1 reservation in the same session or statement is not recorded (R-FMT-2 LV form selection and Overflow / deletion Open)";
                         return null;
@@ -4211,19 +4211,35 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
                         return null;
                     }
                 }
+                bool isChainReplacement = oldChainCount == 1
+                    && newLongValues.Count == 1
+                    && !newLongValues[0].LongValue.IsInlineCandidate
+                    && ExternalLongValuePayload(newLongValues[0].Column, newLongValues[0].LongValue, spilled: false).Length > LongValuePlan.SingleRowPayloadMax;
                 if (allocator.HadSessionReservedPages)
                 {
                     // evidence/r-enc-link/update-pwd-accdb (a5b498d7f4.a1) & evidence/r-enc-link/update-pwd-mdb
                     // (7675cf8363.a1) calls 48-50: subsequent chain-to-chain SQL UPDATEs in a session that already
                     // holds a reusable 32-page page-1 reservation consume from the reserved extent and free the old
                     // chain immediately; chain-to-single or chain-to-null under an active reservation stay refused.
-                    bool isChainReplacement = oldChainCount == 1
-                        && newLongValues.Count == 1
-                        && !newLongValues[0].LongValue.IsInlineCandidate
-                        && ExternalLongValuePayload(newLongValues[0].Column, newLongValues[0].LongValue, spilled: false).Length > LongValuePlan.SingleRowPayloadMax;
                     if (!isChainReplacement)
                     {
                         failure = $"field {columns[oldChainColIndex].Name} of row {row.Root}: freeing a chained long value without replacing it by a new chain after an earlier allocation, free, or page-1 reservation in the same session is not recorded (R-FMT-2 LV form selection and Overflow / deletion Open)";
+                        return null;
+                    }
+                }
+                else if (hasPriorGlobalMapActivity)
+                {
+                    // evidence/r-q114-engine-edges/global-map-multiblock-promotion-accdb (d1e84b9e43.a1 calls 14..17):
+                    // in an ACCDB session with prior global-map activity, single-column Memo chain-to-chain SQL UPDATE
+                    // allocates the new chain and frees the old chain immediately; non-chain replacements, non-Memo
+                    // columns, and Jet 4 MDB stay refused by name.
+                    bool admittedAccdbMemoChainReplacement = isChainReplacement
+                        && IsAccdb(seen)
+                        && columns[oldChainColIndex].TypeCode == NativeTypes.Memo
+                        && !ScalarCodecs.IsCalculated(columns[oldChainColIndex], _d.Payload);
+                    if (!admittedAccdbMemoChainReplacement)
+                    {
+                        failure = $"field {columns[oldChainColIndex].Name} of row {row.Root}: freeing a chained long value after an earlier allocation, free, or page-1 reservation in the same session or statement is not recorded (R-FMT-2 LV form selection and Overflow / deletion Open)";
                         return null;
                     }
                 }
@@ -4232,7 +4248,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
         uint firstFreeBefore = 0;
         byte[]? globalMapBefore = null;
         ulong extentBefore = ExtentOf(seen);
-        bool captureChainExtent = oldChainCount > 0 && inStatement && !allocator.HadSessionReservedPages;
+        bool captureChainExtent = oldChainCount > 0 && inStatement && !allocator.HadSessionReservedPages && !hasPriorGlobalMapActivity;
         if (captureChainExtent && !allocator.TryCaptureGlobalFreeMap(seen, out firstFreeBefore, out globalMapBefore, out failure, allowFreeInsideExtent: true))
         {
             failure = $"row {row.Root}: {failure}";
