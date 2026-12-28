@@ -1,5 +1,32 @@
 # Qualification report
 
+**State on 2026-12-28** — *The Book of CalcDb* `v1.2.1` (`0b9babb5`, tag `book-v1.2.1`), Phase B Windows Oracle Capture Sweep (`84/84` new sealed records across Batches 1–5A), and **NativeAOT Checkpoint #67** (`w211-checkpoint-67` @ `7b2021d6`, `calls.structural@2`).
+
+## Current Qualification & Parity Summary (`2026-12-28`, CP67)
+
+- **Retained Windows Oracle Corpus (`evidence/`):** **`5,523` sealed JSON captures across `200` folders** against Microsoft Office Click-to-Run x64 (`ACE 16` / `Access 16` / `ACEODBC.DLL` `16.0.20729.20032` + `odbc32.dll` `10.0.26100.9818` / `ACEOLEDB.DLL` `16.0.20729.20032` + `oledb32.dll` / `oleaut32.dll` / `kernel32.dll` / live ETW `Microsoft-Windows-Kernel-File`, `windowsOnUserDesktop = []`).
+- **Wide Compare-Set Hygiene (`probes/compare-set-wide.json`):** **`188/200` comparable folders, `4,513/4,513` wide-eligible records `Complete` (`0` missing, `0` incomplete; `43` formally documented `notComparable` entries)**, including `22/22` `keep: true` + `nativeRead` structural recaptures in `probes/r-ado-1b-keep/`.
+- **NativeAOT Checkpoint #67 (`w211-checkpoint-67` @ `7b2021d6`, `calls.structural@2`):**
+  - **Core Compare Baseline ([compare-baseline-structural.tsv](compare-baseline-structural.tsv), `1,360` cases):** **`846` Direct Exact `Matched` + `10` `AcceptedDifference` + `414` `(valid-standalone)` = `1,270 / 1,360` (`93.4%` call-clean / structurally valid parity)** (`85` other mismatches, `2` incomplete, `3` missing; up `+161` valid cases from `wave71-checkpoint-10-structural`'s `1,109/1,360` = `81.5%`).
+  - **Full Wide Compare Baseline ([compare-baseline-wide.tsv](compare-baseline-wide.tsv), `4,513` wide-eligible cases across `188` folders):** **`3,125` Direct Exact `Matched` (`69.2%`) + `10` `AcceptedDifference` + `909` `(valid-standalone)` = `4,044 / 4,513` (`89.6%` call-clean / structurally valid parity)** (`468` other mismatches — including the 3 `lfm-seal-*` probes where ACE intentionally rejects `0x80` sealed files that CalcDb opens, plus `Ace2016`/`Ace2019` `CompactDatabase` in Wave 212 Track 1 — and `1` transient `CandidateIncomplete`). First-run `r-ado-1b-keep` hit **`20/22` (`90.9%`)** Direct Exact `Matched`.
+  - **NativeAOT COM Suite (`CalcDb.Com.Tests`, unfiltered):** **`48/48` CalcDb NativeAOT tests + `1,574/1,574` managed COM tests = `1,622/1,622`** passed (`MultiClientLaneTests` requires optional sibling `CalcVBA\target\debug\calcvba-cli.exe`).
+  - **Live Linux `.NET 11.0.101` Verification (`kode-fi` @ `b7a70ff9`, 8 portable suites):** **`7,543 / 7,543 = 100.0%` PASS** (`0` failed, `101` explicit Win-skip), including live two-process `PosixLockFile` `F_OFD_SETLK` split-band locks and `ext4` sparse 32/64 GiB `W-13` tests.
+- **Phase B Windows Oracle Gaps Settled (Batches 1–5A, `84/84` Sealed):**
+  - **Batch 1 (`4fc8f882`, `22/22`):** `r-ado-async-pumped/` (`P0.3` Controls 1–4 STA message pumping), `r-large-1-supplement/` (`P1.5` exact-wall ADO `0x80040E39`, `CreateDatabase` token/`0x20000000` matrix, Agile `0x85`/`0x86` seals, near-2G ADO row-vs-page lock, near-2G `LargeCapable` compact), `r-q114-engine-edges/` (`P1.4`).
+  - **Batch 2 (`43c1a98f`, `11/11` + 2 frozen fixtures):** `r-access-udf-context/` (`P0.5` + `P1.2` `UDF-NAME`/`BYREF`/`EFFECT`/`REENTRY`/`CLOSE` `3252`, `EXPR-EVAL`, `EXPR-DOMAIN` + `qualified.md` domain-function reconciliation), `r-access-reopen-preservation/` (`P0.8` byte-identical `SaveAsText` SHA-256 across Forms/Reports/Macros/Modules + damaged-file control `OR-REPAIR`).
+  - **Batch 3A (`bdf2d1b2`, `10/10`):** `r-odbc-1-dm/` (`P0.1` real `odbc32.dll` + `ACEODBC.DLL` + `.NET 4.8` `System.Data.Odbc`: x64 `ROWS_FETCHED` 32-bit write quirk, all 14 stmt attrs, block-rowset `SQLGetData`, 7 supported / 2 `IM001` catalog functions), `r-oledb-1-native/` (`P0.2` real `ACEOLEDB.DLL` + `oledb32.dll` + `.NET 4.8` `System.Data.OleDb`: 20 `IDBSchemaRowset` GUIDs, `ITransactionLocal`, `IRowsetUpdate`).
+  - **Batch 3B (`68576ac7`, `8/8`):** `r-act-real-clients/` (`P0.4` `.NET 4.8`/NoPIA/PIA/`.NET 11`/SxS/cross-apartment marshaling/`9fkt` PIA `Requery` `0xC0000005`), `r-lock-mixed-engine/` (`P0.7` settled every `II-09 §20` `.laccdb`/`.ldb` byte-range formula identically on ACCDB & Jet 4 MDB + all 4 lock refusal policies + `WRITE-FAIL`).
+  - **Batch 4 (`022499b8`, `11/11`):** `r-crash-order-payload/` (`P0.6` live ETW `etw:file-io` `dbForceOSFlush` × `dbUserCommitSync` & `@0xE02` write brackets), `r-oleaut-locale-corpus/` (`P1.1` 7-LCID `oleaut32.dll` + `kernel32.dll` + ACE SQL), `r-ado-stream-record-adox/` (`P1.3` + `M-03` `ADODB.Stream` UTF-8 surrogates, `Record`/`MSPersist`, live `ADOX.Catalog`/`OpenSchema`, true 3-page 250-col `Wide250` compact).
+  - **Batch 5A (`69c5ca96`, `22/22`):** `r-ado-1b-keep/` structural recaptures & complete wide-set hygiene (`0` incomplete).
+- **Remaining Unexecuted / Out-of-Box Oracle Capabilities (explicitly documented in *The Book* `v1.2.1`):**
+  1. `R-WASM-1` live browser OPFS/SAB/Worker/Web Locks measurements (C# `NetWasm` portable model realized; live browser host telemetry deferred).
+  2. Hardware power-loss / kernel torn-write injection beyond OS `FlushFileBuffers` ETW traces (`R-CRASH-1` hardware cuts).
+  3. Real SMB network share multi-host lock tests (`WRITE-NET` / `R-LOCK-4` SMB) and clean Windows-without-ACE VM activation (`ACT-NAME` without ACE installed).
+
+---
+
+## Historical Baseline Snapshot (`2026-11-17`, Initial Two Qualification Rounds)
+
 **State on 2026-11-17**, after two qualification rounds, the worker operations, the ETW recorder and the first owned
 Access host (The Plan §8.1). The reference build is
 Office Click-to-Run 16.0.20527.20196 x64, through the raw IDispatch lane. Sources:
