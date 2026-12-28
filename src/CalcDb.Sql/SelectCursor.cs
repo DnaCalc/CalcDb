@@ -6028,6 +6028,25 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
 
             if (plan.Tree is CrossNode)
             {
+                if (two.Form == TwoTableJoinForm.InnerEquality && !two.HasExtraWhere)
+                {
+                    if (TryProduceTwoTableLongHashJoin(two, join: null, outerSlot, innerSlot, outerRows, innerRows, out List<RowId?[]>? hashPairs, out failure))
+                    {
+                        return hashPairs;
+                    }
+                    if (failure is not null)
+                    {
+                        return null;
+                    }
+                    if (TryProduceTwoTableTextHashJoin(two, join: null, outerSlot, innerSlot, outerRows, innerRows, out List<RowId?[]>? textHashPairs, out failure))
+                    {
+                        return textHashPairs;
+                    }
+                    if (failure is not null)
+                    {
+                        return null;
+                    }
+                }
                 // Comma equality join (FROM A, B WHERE A.k = B.k): emit pairs in (outer, inner) order; Qualifying applies WHERE.
                 var pairs = new List<RowId?[]>(outerRows.Count * innerRows.Count);
                 foreach (RowId o in outerRows)
@@ -6044,6 +6063,25 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
 
             var join = (JoinNode)plan.Tree!;
+            if (two.Form is TwoTableJoinForm.InnerEquality or TwoTableJoinForm.LeftEquality or TwoTableJoinForm.RightEquality)
+            {
+                if (TryProduceTwoTableLongHashJoin(two, join, outerSlot, innerSlot, outerRows, innerRows, out List<RowId?[]>? hashList, out failure))
+                {
+                    return hashList;
+                }
+                if (failure is not null)
+                {
+                    return null;
+                }
+                if (TryProduceTwoTableTextHashJoin(two, join, outerSlot, innerSlot, outerRows, innerRows, out List<RowId?[]>? textHashList, out failure))
+                {
+                    return textHashList;
+                }
+                if (failure is not null)
+                {
+                    return null;
+                }
+            }
             var list = new List<RowId?[]>();
             var probeTuple = new RowId?[2];
             foreach (RowId o in outerRows)
@@ -6074,6 +6112,527 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 }
             }
             return list;
+        }
+
+        /// <summary>
+        /// O(N + M + J) hash-join fast path for homogeneous non-calculated LONG two-table equality joins (Wave 3: SQL-01/SQL-02),
+        /// preserving exact (outerRows, innerRows) emission order, Null non-matching, and outer-join null extension.
+        /// Returns false (with failure == null) when inputs are ineligible or a read fails, falling back to nested loop.
+        /// </summary>
+        private bool TryProduceTwoTableLongHashJoin(
+            TwoTableJoin two,
+            JoinNode? join,
+            int outerSlot,
+            int innerSlot,
+            List<RowId> outerRows,
+            List<RowId> innerRows,
+            out List<RowId?[]>? result,
+            out SqlFailure? failure)
+        {
+            result = null;
+            failure = null;
+            ColumnDescriptor? outerKey = outerSlot == 0 ? two.LeftKey : two.RightKey;
+            ColumnDescriptor? innerKey = innerSlot == 0 ? two.LeftKey : two.RightKey;
+            if (outerKey is not { TypeCode: NativeTypes.Long, CalculatedResultType: null }
+                || innerKey is not { TypeCode: NativeTypes.Long, CalculatedResultType: null }
+                || !HasExactTwoTableEqualityPredicate(join is not null ? join.On : plan.Where, two.LeftKey!, two.RightKey!)
+                || readers[outerSlot] is not { } outerReader
+                || readers[innerSlot] is not { } innerReader)
+            {
+                return false;
+            }
+
+            var buckets = new Dictionary<int, (int Head, int Tail)>(innerRows.Count);
+            int[] nextIdx = innerRows.Count > 0 ? new int[innerRows.Count] : [];
+            for (int idx = 0; idx < innerRows.Count; idx++)
+            {
+                innerReader.Position(innerRows[idx]);
+                FieldResult fr = innerReader.Read(innerKey);
+                if (!fr.Succeeded)
+                {
+                    return false;
+                }
+                if (fr.Value.Kind != NativeKind.Long)
+                {
+                    continue;
+                }
+                int key = (int)fr.Value.Integer;
+                nextIdx[idx] = -1;
+                if (buckets.TryGetValue(key, out (int Head, int Tail) chain))
+                {
+                    nextIdx[chain.Tail] = idx;
+                    buckets[key] = (chain.Head, idx);
+                }
+                else
+                {
+                    buckets[key] = (idx, idx);
+                }
+            }
+
+            var list = new List<RowId?[]>(Math.Min(outerRows.Count, Math.Max(16, innerRows.Count)));
+            bool isOuterJoin = join is not null && join.Kind != JoinKind.Inner;
+            for (int oi = 0; oi < outerRows.Count; oi++)
+            {
+                RowId o = outerRows[oi];
+                outerReader.Position(o);
+                FieldResult fr = outerReader.Read(outerKey);
+                if (!fr.Succeeded)
+                {
+                    return false;
+                }
+                bool matched = false;
+                if (fr.Value.Kind == NativeKind.Long && buckets.TryGetValue((int)fr.Value.Integer, out (int Head, int Tail) chain))
+                {
+                    for (int idx = chain.Head; idx != -1; idx = nextIdx[idx])
+                    {
+                        var t = new RowId?[2];
+                        t[outerSlot] = o;
+                        t[innerSlot] = innerRows[idx];
+                        list.Add(t);
+                        matched = true;
+                    }
+                }
+                if (!matched && isOuterJoin)
+                {
+                    var t = new RowId?[2];
+                    t[outerSlot] = o;
+                    list.Add(t);
+                }
+            }
+            result = list;
+            return true;
+        }
+
+        /// <summary>
+        /// O((N + M)*L + J) hash-join fast path for homogeneous non-calculated TEXT two-table equality joins (Wave 3: SQL-08),
+        /// indexing inner rows by canonical TextKeys.Encode(WholeSeekArgument) bytes and verifying candidate matches through
+        /// TestTwoTableJoinCondition. Falls back to nested loop if any row exceeds the R-SORT-3 shortened-key threshold (508 B).
+        /// </summary>
+        private bool TryProduceTwoTableTextHashJoin(
+            TwoTableJoin two,
+            JoinNode? join,
+            int outerSlot,
+            int innerSlot,
+            List<RowId> outerRows,
+            List<RowId> innerRows,
+            out List<RowId?[]>? result,
+            out SqlFailure? failure)
+        {
+            result = null;
+            failure = null;
+            ColumnDescriptor? outerKey = outerSlot == 0 ? two.LeftKey : two.RightKey;
+            ColumnDescriptor? innerKey = innerSlot == 0 ? two.LeftKey : two.RightKey;
+            if (outerKey is not { TypeCode: NativeTypes.Text, CalculatedResultType: null }
+                || innerKey is not { TypeCode: NativeTypes.Text, CalculatedResultType: null }
+                || !HasExactTwoTableEqualityPredicate(join is not null ? join.On : plan.Where, two.LeftKey!, two.RightKey!)
+                || readers[outerSlot] is not { } outerReader
+                || readers[innerSlot] is not { } innerReader
+                || Collation is not DatabaseCollation dbCol
+                || dbCol.Sort is not { } sort)
+            {
+                return false;
+            }
+
+            // R-SORT-3 shortened-key collisions occur only when unshortened encoded index keys exceed MaxUnshortenedKey (510 B)
+            // or decoded text exceeds TextKeys.MaxIndexedUnits (255). For comma joins, match WhereCurrent's QueryTextRoundTrip = false.
+            var codec = new FieldKeyCodec(NativeTypes.Text, sort);
+            var index = new TextKeyHashIndex(innerRows.Count);
+            char[] charScratch = ArrayPool<char>.Shared.Rent(256);
+            byte[] keyScratch = ArrayPool<byte>.Shared.Rent(1024);
+            bool disableRoundTrip = join is null;
+            bool prevOuterRt = outerReader.QueryTextRoundTrip;
+            bool prevInnerRt = innerReader.QueryTextRoundTrip;
+            try
+            {
+                if (disableRoundTrip)
+                {
+                    outerReader.QueryTextRoundTrip = false;
+                    innerReader.QueryTextRoundTrip = false;
+                }
+                for (int idx = 0; idx < innerRows.Count; idx++)
+                {
+                    innerReader.Position(innerRows[idx]);
+                    if (!TryEncodeTextColumnKey(innerReader, innerKey, codec, ref charScratch, ref keyScratch, out int keyLen, out bool isNull))
+                    {
+                        return false;
+                    }
+                    if (isNull)
+                    {
+                        continue;
+                    }
+                    if (keyLen > IndexKeys.MaxUnshortenedKey)
+                    {
+                        return false;
+                    }
+                    index.Add(keyScratch.AsSpan(0, keyLen), idx);
+                }
+
+                var list = new List<RowId?[]>();
+                var probeTuple = new RowId?[2];
+                bool isOuterJoin = join is not null && join.Kind != JoinKind.Inner;
+                for (int oi = 0; oi < outerRows.Count; oi++)
+                {
+                    RowId o = outerRows[oi];
+                    outerReader.Position(o);
+                    if (!TryEncodeTextColumnKey(outerReader, outerKey, codec, ref charScratch, ref keyScratch, out int keyLen, out bool isNull))
+                    {
+                        return false;
+                    }
+                    if (!isNull && keyLen > IndexKeys.MaxUnshortenedKey)
+                    {
+                        return false;
+                    }
+                    bool matched = false;
+                    if (!isNull && index.TryGetHead(keyScratch.AsSpan(0, keyLen), out int idx))
+                    {
+                        for (; idx != -1; idx = index.NextRow(idx))
+                        {
+                            probeTuple[outerSlot] = o;
+                            probeTuple[innerSlot] = innerRows[idx];
+                            if (join is not null)
+                            {
+                                StandOn(probeTuple);
+                                RowTest test = TestTwoTableJoinCondition(join, two, out SqlFailure? condFail);
+                                if (condFail is not null)
+                                {
+                                    failure = condFail;
+                                    return false;
+                                }
+                                if (test != RowTest.Match)
+                                {
+                                    continue;
+                                }
+                            }
+                            matched = true;
+                            list.Add([probeTuple[0], probeTuple[1]]);
+                        }
+                    }
+                    if (!matched && isOuterJoin)
+                    {
+                        var t = new RowId?[2];
+                        t[outerSlot] = o;
+                        list.Add(t);
+                    }
+                }
+                result = list;
+                return true;
+            }
+            finally
+            {
+                if (disableRoundTrip)
+                {
+                    outerReader.QueryTextRoundTrip = prevOuterRt;
+                    innerReader.QueryTextRoundTrip = prevInnerRt;
+                }
+                ArrayPool<char>.Shared.Return(charScratch);
+                ArrayPool<byte>.Shared.Return(keyScratch);
+            }
+        }
+
+        private static bool HasExactTwoTableEqualityPredicate(BoundExpression? expr, ColumnDescriptor leftCol, ColumnDescriptor rightCol)
+        {
+            if (expr is not { UsesSlots: false, UsesSubqueries: false, UsesDomainFunctions: false, Fields.Count: 2 })
+            {
+                return false;
+            }
+            ColumnBinding f0 = expr.Fields[0];
+            ColumnBinding f1 = expr.Fields[1];
+            return (f0.Source == 0 && f0.Column.Ordinal == leftCol.Ordinal && f1.Source == 1 && f1.Column.Ordinal == rightCol.Ordinal)
+                || (f0.Source == 1 && f0.Column.Ordinal == rightCol.Ordinal && f1.Source == 0 && f1.Column.Ordinal == leftCol.Ordinal);
+        }
+
+        private static bool TryEncodeTextColumnKey(
+            RowReader reader,
+            ColumnDescriptor col,
+            FieldKeyCodec codec,
+            ref char[] charScratch,
+            ref byte[] keyScratch,
+            out int encodedLength,
+            out bool isNull)
+        {
+            const int MaxIndexedTextUnits = 255;
+            encodedLength = 0;
+            isNull = false;
+            TextFieldRead tr = reader.ReadText(col);
+            ReadOnlyMemory<char> chars;
+            if (tr.HasText)
+            {
+                int units = tr.Shape.Units;
+                if (units > MaxIndexedTextUnits)
+                {
+                    return false;
+                }
+                if (units > charScratch.Length)
+                {
+                    ArrayPool<char>.Shared.Return(charScratch);
+                    charScratch = ArrayPool<char>.Shared.Rent(units);
+                }
+                tr.DecodeInto(charScratch.AsSpan(0, units));
+                chars = charScratch.AsMemory(0, units);
+            }
+            else if (tr.Result.Succeeded)
+            {
+                if (tr.Result.Value.Kind == NativeKind.Null)
+                {
+                    isNull = true;
+                    return true;
+                }
+                if (tr.Result.Value.Kind == NativeKind.Text && tr.Result.Value.Text is { } text)
+                {
+                    if (text.Length > MaxIndexedTextUnits)
+                    {
+                        return false;
+                    }
+                    chars = text.AsMemory();
+                }
+                else
+                {
+                    return false;
+                }
+            }
+            else
+            {
+                return false;
+            }
+
+            int maxBytes = Math.Max(IndexKeys.MaxUnshortenedKey + 16, codec.MaxFieldBytesFor(chars.Length));
+            if (maxBytes > keyScratch.Length)
+            {
+                ArrayPool<byte>.Shared.Return(keyScratch);
+                keyScratch = ArrayPool<byte>.Shared.Rent(maxBytes);
+            }
+            KeyValue textKey = KeyValue.OfText(chars);
+            if (!IndexKeys.TryWriteField(keyScratch.AsSpan(0, maxBytes), codec, ascending: true, textKey, out int indexedLen, TextKeyExtent.IndexedPrefix)
+                || indexedLen > IndexKeys.MaxUnshortenedKey)
+            {
+                return false;
+            }
+            return IndexKeys.TryWriteField(keyScratch.AsSpan(0, maxBytes), codec, ascending: true, textKey, out encodedLength, TextKeyExtent.WholeSeekArgument);
+        }
+
+        private struct TextKeyHashIndex
+        {
+            private byte[]? _slab;
+            private int _slabLen;
+            private int[]? _offsets;
+            private int[]? _hashes;
+            private int[]? _buckets;
+            private int[]? _bucketNext;
+            private int[]? _rowHead;
+            private int[]? _rowTail;
+            private readonly int[] _rowNext;
+            private int _keyCount;
+
+            public TextKeyHashIndex(int innerCount)
+            {
+                _rowNext = innerCount > 0 ? new int[innerCount] : [];
+            }
+
+            public int NextRow(int rowIdx) => _rowNext[rowIdx];
+
+            public void Add(ReadOnlySpan<byte> key, int rowIdx)
+            {
+                int hash = HashBytes(key);
+                if (_buckets is not null)
+                {
+                    int b = hash & (_buckets.Length - 1);
+                    for (int k = _buckets[b]; k != -1; k = _bucketNext![k])
+                    {
+                        if (_hashes![k] == hash && KeySpan(k).SequenceEqual(key))
+                        {
+                            _rowNext[rowIdx] = -1;
+                            _rowNext[_rowTail![k]] = rowIdx;
+                            _rowTail[k] = rowIdx;
+                            return;
+                        }
+                    }
+                }
+                else
+                {
+                    int cap = 16;
+                    _buckets = new int[cap];
+                    Array.Fill(_buckets, -1);
+                    _slab = new byte[Math.Max(256, key.Length)];
+                    _offsets = new int[16];
+                    _hashes = new int[16];
+                    _bucketNext = new int[16];
+                    _rowHead = new int[16];
+                    _rowTail = new int[16];
+                }
+
+                if (_keyCount + 1 >= _offsets!.Length)
+                {
+                    int newCap = _offsets.Length * 2;
+                    Array.Resize(ref _offsets, newCap);
+                    Array.Resize(ref _hashes, newCap);
+                    Array.Resize(ref _bucketNext, newCap);
+                    Array.Resize(ref _rowHead, newCap);
+                    Array.Resize(ref _rowTail, newCap);
+                }
+                if (_slabLen + key.Length > _slab!.Length)
+                {
+                    Array.Resize(ref _slab, Math.Max(_slab.Length * 2, _slabLen + key.Length));
+                }
+
+                int keyId = _keyCount++;
+                key.CopyTo(_slab.AsSpan(_slabLen));
+                _slabLen += key.Length;
+                _offsets[keyId + 1] = _slabLen;
+                _hashes![keyId] = hash;
+                _rowHead![keyId] = rowIdx;
+                _rowTail![keyId] = rowIdx;
+                _rowNext[rowIdx] = -1;
+
+                if (_keyCount * 4 > _buckets.Length * 3)
+                {
+                    Rehash();
+                }
+                else
+                {
+                    int b = hash & (_buckets.Length - 1);
+                    _bucketNext![keyId] = _buckets[b];
+                    _buckets[b] = keyId;
+                }
+            }
+
+            public bool TryGetHead(ReadOnlySpan<byte> key, out int head)
+            {
+                if (_buckets is null)
+                {
+                    head = -1;
+                    return false;
+                }
+                int hash = HashBytes(key);
+                int b = hash & (_buckets.Length - 1);
+                for (int k = _buckets[b]; k != -1; k = _bucketNext![k])
+                {
+                    if (_hashes![k] == hash && KeySpan(k).SequenceEqual(key))
+                    {
+                        head = _rowHead![k];
+                        return true;
+                    }
+                }
+                head = -1;
+                return false;
+            }
+
+            private readonly ReadOnlySpan<byte> KeySpan(int keyId)
+            {
+                int start = _offsets![keyId];
+                return _slab.AsSpan(start, _offsets[keyId + 1] - start);
+            }
+
+            private void Rehash()
+            {
+                int newLen = _buckets!.Length * 2;
+                int[] nextBuckets = new int[newLen];
+                Array.Fill(nextBuckets, -1);
+                int mask = newLen - 1;
+                for (int k = 0; k < _keyCount; k++)
+                {
+                    int b = _hashes![k] & mask;
+                    _bucketNext![k] = nextBuckets[b];
+                    nextBuckets[b] = k;
+                }
+                _buckets = nextBuckets;
+            }
+
+            internal static int HashBytes(ReadOnlySpan<byte> bytes)
+            {
+                uint h = 2166136261u;
+                for (int i = 0; i < bytes.Length; i++)
+                {
+                    h = (h ^ bytes[i]) * 16777619u;
+                }
+                return unchecked((int)h);
+            }
+        }
+
+        private bool TryBuildMultiTableLongHashJoin(
+            JoinNode join,
+            bool rightPreserved,
+            List<RowId?[]> inner,
+            out int outerKeySlot,
+            out ColumnDescriptor? outerKeyCol,
+            out Dictionary<int, (int Head, int Tail)>? buckets,
+            out int[]? nextIdx)
+        {
+            outerKeySlot = -1;
+            outerKeyCol = null;
+            buckets = null;
+            nextIdx = null;
+            if (join.CrossSideOn is not null
+                || join.OnSyntax?.Syntax.Root is not { Kind: SyntaxKind.Binary, Operation: ScalarOperation.Equal, Left.Kind: SyntaxKind.Name, Right.Kind: SyntaxKind.Name }
+                || join.On is not { UsesSlots: false, UsesSubqueries: false, UsesDomainFunctions: false, Fields.Count: 2 })
+            {
+                return false;
+            }
+            ColumnBinding f0 = join.On.Fields[0];
+            ColumnBinding f1 = join.On.Fields[1];
+            if (f0.Column is not { TypeCode: NativeTypes.Long, CalculatedResultType: null }
+                || f1.Column is not { TypeCode: NativeTypes.Long, CalculatedResultType: null })
+            {
+                return false;
+            }
+            SourceNode outerNode = rightPreserved ? join.Right : join.Left;
+            SourceNode innerNode = rightPreserved ? join.Left : join.Right;
+            int innerKeySlot;
+            ColumnDescriptor innerKeyCol;
+            if (outerNode.Slots.Contains(f0.Source) && innerNode.Slots.Contains(f1.Source))
+            {
+                outerKeySlot = f0.Source;
+                outerKeyCol = f0.Column;
+                innerKeySlot = f1.Source;
+                innerKeyCol = f1.Column;
+            }
+            else if (outerNode.Slots.Contains(f1.Source) && innerNode.Slots.Contains(f0.Source))
+            {
+                outerKeySlot = f1.Source;
+                outerKeyCol = f1.Column;
+                innerKeySlot = f0.Source;
+                innerKeyCol = f0.Column;
+            }
+            else
+            {
+                return false;
+            }
+            if (readers[outerKeySlot] is null || readers[innerKeySlot] is not { } innerReader)
+            {
+                return false;
+            }
+            var map = new Dictionary<int, (int Head, int Tail)>(inner.Count);
+            int[] next = inner.Count > 0 ? new int[inner.Count] : [];
+            for (int idx = 0; idx < inner.Count; idx++)
+            {
+                if (inner[idx][innerKeySlot] is not { } rid)
+                {
+                    continue;
+                }
+                innerReader.Position(rid);
+                FieldResult fr = innerReader.Read(innerKeyCol);
+                if (!fr.Succeeded)
+                {
+                    return false;
+                }
+                if (fr.Value.Kind != NativeKind.Long)
+                {
+                    continue;
+                }
+                int key = (int)fr.Value.Integer;
+                next[idx] = -1;
+                if (map.TryGetValue(key, out (int Head, int Tail) chain))
+                {
+                    next[chain.Tail] = idx;
+                    map[key] = (chain.Head, idx);
+                }
+                else
+                {
+                    map[key] = (idx, idx);
+                }
+            }
+            buckets = map;
+            nextIdx = next;
+            return true;
         }
 
         /// <summary>
@@ -6517,6 +7076,83 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         var probeTuple = new RowId?[width];
                         int maxMatchesPerOuter = 0;
                         List<(int Start, int Count)>? multiMatchRuns = null;
+                        if (TryBuildMultiTableLongHashJoin(join, rightPreserved, inner, out int outerKeySlot, out ColumnDescriptor? outerKeyCol, out Dictionary<int, (int Head, int Tail)>? multiBuckets, out int[]? multiNextIdx))
+                        {
+                            RowReader outerKeyReader = readers[outerKeySlot]!;
+                            bool fallbackNested = false;
+                            foreach (RowId?[] o in outer)
+                            {
+                                if (join.PreservedOnFilter is { } preservedFilter)
+                                {
+                                    StandOn(o);
+                                    RowTest preservedTest = preservedFilter.Test(this);
+                                    if (preservedTest == RowTest.Failed)
+                                    {
+                                        failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.OnFailure", preservedFilter.LastFailure!.ToString());
+                                        return null;
+                                    }
+                                    if (preservedTest == RowTest.NoMatch)
+                                    {
+                                        continue;
+                                    }
+                                }
+                                int outerStart = list.Count;
+                                int matches = 0;
+                                if (o[outerKeySlot] is { } outerRid)
+                                {
+                                    outerKeyReader.Position(outerRid);
+                                    FieldResult fr = outerKeyReader.Read(outerKeyCol!);
+                                    if (!fr.Succeeded)
+                                    {
+                                        fallbackNested = true;
+                                        break;
+                                    }
+                                    if (fr.Value.Kind == NativeKind.Long && multiBuckets!.TryGetValue((int)fr.Value.Integer, out (int Head, int Tail) chain))
+                                    {
+                                        for (int idx = chain.Head; idx != -1; idx = multiNextIdx![idx])
+                                        {
+                                            RowId?[] i = inner[idx];
+                                            var emitted = new RowId?[width];
+                                            for (int s = 0; s < width; s++)
+                                            {
+                                                emitted[s] = o[s] ?? i[s];
+                                            }
+                                            matches++;
+                                            list.Add(emitted);
+                                        }
+                                    }
+                                }
+                                if (matches > 1)
+                                {
+                                    (multiMatchRuns ??= []).Add((outerStart, matches));
+                                }
+                                if (matches > maxMatchesPerOuter)
+                                {
+                                    maxMatchesPerOuter = matches;
+                                }
+                                if (matches == 0 && join.Kind != JoinKind.Inner)
+                                {
+                                    if (join.PreservedOnFilter is not null)
+                                    {
+                                        failure = SqlFailure.Open(
+                                            SqlPhase.Open,
+                                            "NotModelled.OuterJoinPreservedSideOnPredicate",
+                                            "a preserved-side row passing a LEFT JOIN preserved-side ON predicate with zero inner matches is not recorded (pre-filter vs inner-join demotion is undecided)");
+                                        return null;
+                                    }
+                                    list.Add((RowId?[])o.Clone());
+                                }
+                            }
+                            if (fallbackNested)
+                            {
+                                list.Clear();
+                                maxMatchesPerOuter = 0;
+                                multiMatchRuns = null;
+                                goto MultiTableNestedFallback;
+                            }
+                            goto MultiTableJoinDone;
+                        }
+                    MultiTableNestedFallback:
                         foreach (RowId?[] o in outer)
                         {
                             if (join.PreservedOnFilter is { } preservedFilter)
@@ -6578,6 +7214,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                                 list.Add((RowId?[])o.Clone());
                             }
                         }
+                    MultiTableJoinDone:
                         if (isRecordedInnerSelfExprEq)
                         {
                             // r-sql-1/b-join-bound-types (#16/#20 Left(a.m, 255) = b.t): outer=right forward, inner=left forward.
@@ -10920,26 +11557,50 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             && !TryEncodeGroupCompositeKey(probe, keys, groupCollation, groupCommons, groupGuid, groupBareType, groupExtent, ref groupCompositeKeys, out probeKeyLen))
                         {
                             useGroupComposite = false;
-                            if (sorted.Count > 1 && !TryResortGroupsRelational(sorted, keys, out failure))
+                            if (sorted.Count > 1)
                             {
-                                ClearProbe(probe, keys);
-                                return null;
+                                groupCompositeKeys.SortGroupIds(sorted);
+                                if (!TryResortGroupsRelational(sorted, keys, out failure))
+                                {
+                                    ClearProbe(probe, keys);
+                                    return null;
+                                }
                             }
                         }
 
                         ReadOnlySpan<byte> probeKeySpan = useGroupComposite ? groupCompositeKeys.ProbeSpan(probeKeyLen) : default;
                         int lo = 0, hi = sorted.Count;
                         group = -1;
-                        while (lo < hi)
+                        if (useGroupComposite)
                         {
-                            int mid = (lo + hi) / 2;
-                            int cmp = 0;
-                            if (useGroupComposite)
+                            int found = groupCompositeKeys.FindGroup(probeKeySpan);
+                            if (found >= 0)
                             {
-                                cmp = IndexKeys.Compare(probeKeySpan, groupCompositeKeys.KeyOf(sorted[mid]));
+                                group = found;
+                                for (int k = 0; k < keys; k++)
+                                {
+                                    bool isMemo = plan.KeyMemoPrefix[k]
+                                        || (plan.Keys[k].BareField?.Column is { } kc && BoundSelect.EffectiveType(kc) == NativeTypes.Memo);
+                                    bool spellingOk = (!isMemo && allowSingleTableSnapshotSort3bSpelling)
+                                        ? SameOrAdmittedGroupBySpelling(probe[k], _slots[(group * _slotWidth) + k], isMemo: false, isGeneralCollation: true, allowExtendedSort3bSpelling: true)
+                                        : admitGroupByDifferingSpelling
+                                            ? SameOrAdmittedGroupBySpelling(probe[k], _slots[(group * _slotWidth) + k], isMemo, isGeneralCollation: isGeneral)
+                                            : Same(probe[k], _slots[(group * _slotWidth) + k]);
+                                    if (plan.KeyReferenced[k] && !spellingOk)
+                                    {
+                                        ClearProbe(probe, keys);
+                                        failure = Spelling();
+                                        return null;
+                                    }
+                                }
                             }
-                            else
+                        }
+                        else
+                        {
+                            while (lo < hi)
                             {
+                                int mid = (lo + hi) / 2;
+                                int cmp = 0;
                                 for (int k = 0; k < keys && cmp == 0; k++)
                                 {
                                     bool ok = groupGuid[k]
@@ -10954,40 +11615,35 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                                         return null;
                                     }
                                 }
-                            }
-                            if (cmp == 0)
-                            {
-                                group = sorted[mid];
-                                for (int k = 0; k < keys; k++)
+                                if (cmp == 0)
                                 {
-                                    bool isMemo = plan.KeyMemoPrefix[k]
-                                        || (plan.Keys[k].BareField?.Column is { } kc && BoundSelect.EffectiveType(kc) == NativeTypes.Memo);
-                                    // r-q-expr-sql/eq-repr-order (#18/#73/#128), r-sql-1/eq-distinct-text (#16),
-                                    // r-def-expr-sql/str-group-distinct-order-union (#7, #28, #49, #91, #105),
-                                    // r-q90-ready-gate/sort-n16-distinct-key-ties-discriminator-accdb (#213, #223, #233):
-                                    // GROUP BY keeps first-seen scan spelling for <= 15 rows and for >= 16 rows on
-                                    // single-table General-collation scans; unrecorded >= 16-row neighbours stay refused.
-                                    bool spellingOk = (!isMemo && allowSingleTableSnapshotSort3bSpelling)
-                                        ? SameOrAdmittedGroupBySpelling(probe[k], _slots[(group * _slotWidth) + k], isMemo: false, isGeneralCollation: true, allowExtendedSort3bSpelling: true)
-                                        : admitGroupByDifferingSpelling
-                                            ? SameOrAdmittedGroupBySpelling(probe[k], _slots[(group * _slotWidth) + k], isMemo, isGeneralCollation: isGeneral)
-                                            : Same(probe[k], _slots[(group * _slotWidth) + k]);
-                                    if (plan.KeyReferenced[k] && !spellingOk)
+                                    group = sorted[mid];
+                                    for (int k = 0; k < keys; k++)
                                     {
-                                        ClearProbe(probe, keys);
-                                        failure = Spelling();
-                                        return null;
+                                        bool isMemo = plan.KeyMemoPrefix[k]
+                                            || (plan.Keys[k].BareField?.Column is { } kc && BoundSelect.EffectiveType(kc) == NativeTypes.Memo);
+                                        bool spellingOk = (!isMemo && allowSingleTableSnapshotSort3bSpelling)
+                                            ? SameOrAdmittedGroupBySpelling(probe[k], _slots[(group * _slotWidth) + k], isMemo: false, isGeneralCollation: true, allowExtendedSort3bSpelling: true)
+                                            : admitGroupByDifferingSpelling
+                                                ? SameOrAdmittedGroupBySpelling(probe[k], _slots[(group * _slotWidth) + k], isMemo, isGeneralCollation: isGeneral)
+                                                : Same(probe[k], _slots[(group * _slotWidth) + k]);
+                                        if (plan.KeyReferenced[k] && !spellingOk)
+                                        {
+                                            ClearProbe(probe, keys);
+                                            failure = Spelling();
+                                            return null;
+                                        }
                                     }
+                                    break;
                                 }
-                                break;
-                            }
-                            if (cmp < 0)
-                            {
-                                hi = mid;
-                            }
-                            else
-                            {
-                                lo = mid + 1;
+                                if (cmp < 0)
+                                {
+                                    hi = mid;
+                                }
+                                else
+                                {
+                                    lo = mid + 1;
+                                }
                             }
                         }
                         if (group < 0)
@@ -11001,8 +11657,12 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             if (useGroupComposite)
                             {
                                 groupCompositeKeys.AddKey(probeKeySpan);
+                                sorted.Add(group);
                             }
-                            sorted.Insert(lo, group);
+                            else
+                            {
+                                sorted.Insert(lo, group);
+                            }
                         }
                         ClearProbe(probe, keys);
                     }
@@ -11013,6 +11673,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             return null;
                         }
                     }
+                }
+                if (useGroupComposite && keys > 0 && sorted.Count > 1)
+                {
+                    groupCompositeKeys.SortGroupIds(sorted);
                 }
             }
             finally
@@ -12235,6 +12899,9 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             private byte[]? _slab;
             private int _slabLen;
             private int[]? _offsets;
+            private int[]? _hashes;
+            private int[]? _buckets;
+            private int[]? _bucketNext;
             private int _groupCount;
 
             public Span<byte> EnsureProbe(int minBytes)
@@ -12261,22 +12928,90 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 return _slab.AsSpan(start, end - start);
             }
 
+            public int FindGroup(ReadOnlySpan<byte> key)
+            {
+                if (_buckets is null)
+                {
+                    return -1;
+                }
+                int hash = TextKeyHashIndex.HashBytes(key);
+                int b = hash & (_buckets.Length - 1);
+                for (int g = _buckets[b]; g != -1; g = _bucketNext![g])
+                {
+                    if (_hashes![g] == hash && KeyOf(g).SequenceEqual(key))
+                    {
+                        return g;
+                    }
+                }
+                return -1;
+            }
+
             public void AddKey(ReadOnlySpan<byte> key)
             {
-                _slab ??= new byte[Math.Max(256, key.Length)];
-                _offsets ??= new int[16];
-                if (_slabLen + key.Length > _slab.Length)
+                if (_buckets is null)
+                {
+                    _buckets = new int[16];
+                    Array.Fill(_buckets, -1);
+                    _slab = new byte[Math.Max(256, key.Length)];
+                    _offsets = new int[16];
+                    _hashes = new int[16];
+                    _bucketNext = new int[16];
+                }
+                if (_slabLen + key.Length > _slab!.Length)
                 {
                     Array.Resize(ref _slab, Math.Max(_slab.Length * 2, _slabLen + key.Length));
                 }
-                if (_groupCount + 1 >= _offsets.Length)
+                if (_groupCount + 1 >= _offsets!.Length)
                 {
-                    Array.Resize(ref _offsets, _offsets.Length * 2);
+                    int newCap = _offsets.Length * 2;
+                    Array.Resize(ref _offsets, newCap);
+                    Array.Resize(ref _hashes, newCap);
+                    Array.Resize(ref _bucketNext, newCap);
                 }
+                int groupId = _groupCount++;
                 key.CopyTo(_slab.AsSpan(_slabLen));
                 _slabLen += key.Length;
-                _groupCount++;
                 _offsets[_groupCount] = _slabLen;
+                int hash = TextKeyHashIndex.HashBytes(key);
+                _hashes![groupId] = hash;
+                if (_groupCount * 4 > _buckets.Length * 3)
+                {
+                    int newLen = _buckets.Length * 2;
+                    int[] nextBuckets = new int[newLen];
+                    Array.Fill(nextBuckets, -1);
+                    int mask = newLen - 1;
+                    for (int g = 0; g < _groupCount; g++)
+                    {
+                        int b = _hashes[g] & mask;
+                        _bucketNext![g] = nextBuckets[b];
+                        nextBuckets[b] = g;
+                    }
+                    _buckets = nextBuckets;
+                }
+                else
+                {
+                    int b = hash & (_buckets.Length - 1);
+                    _bucketNext![groupId] = _buckets[b];
+                    _buckets[b] = groupId;
+                }
+            }
+
+            public readonly void SortGroupIds(List<int> sorted)
+            {
+                byte[]? slab = _slab;
+                int[]? offsets = _offsets;
+                if (slab is null || offsets is null)
+                {
+                    return;
+                }
+                CollectionsMarshal.AsSpan(sorted).Sort((a, b) =>
+                {
+                    int aStart = offsets[a];
+                    int bStart = offsets[b];
+                    return IndexKeys.Compare(
+                        slab.AsSpan(aStart, offsets[a + 1] - aStart),
+                        slab.AsSpan(bStart, offsets[b + 1] - bStart));
+                });
             }
 
             public void Dispose()
