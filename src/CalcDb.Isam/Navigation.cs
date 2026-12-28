@@ -17,7 +17,14 @@ public readonly record struct RowToken(ulong FileIncarnation, ulong TableIncarna
 /// </summary>
 public static class TableBookmark
 {
-    public static byte[] Encode(RowId root) => [root.Row, (byte)root.Page, (byte)(root.Page >> 8), (byte)(root.Page >> 16)];
+    public static byte[] Encode(RowId root)
+    {
+        if (root.Page > LargeFileMode.LargeFileMaxPageNumber)
+        {
+            throw new InvalidOperationException($"TableBookmark page {root.Page} exceeds 24-bit ceiling {LargeFileMode.LargeFileMaxPageNumber} (0x00FF_FFFF; A-04 §4.1).");
+        }
+        return [root.Row, (byte)root.Page, (byte)(root.Page >> 8), (byte)(root.Page >> 16)];
+    }
 
     public static RowId? Decode(ReadOnlySpan<byte> bookmark) => bookmark.Length == 4 ? RowId.From(RowLocator.Decode(bookmark)) : null;
 }
@@ -77,13 +84,25 @@ public static class KeysetBookmark
     /// (page 3 -> 0x0300, page 6 -> 0x0600, page 10 -> 0x0a00, page 66 -> 0x4200;
     /// r-q24-bookmarks/r2-q1-snap-t-beside-big-dynaset, r-q24-bookmarks/r2-q1-snap-t-beside-big-snapshot).
     /// </summary>
-    public static uint SnapshotBaseForFirstDataPage(uint firstDataPage) => firstDataPage << 8;
+    public static uint SnapshotBaseForFirstDataPage(uint firstDataPage)
+    {
+        if (firstDataPage > LargeFileMode.LargeFileMaxPageNumber)
+        {
+            throw new ArgumentOutOfRangeException(nameof(firstDataPage), firstDataPage, $"Snapshot first data page {firstDataPage} exceeds 24-bit ceiling {LargeFileMode.LargeFileMaxPageNumber} (A-04 §6.3).");
+        }
+        return firstDataPage << 8;
+    }
 
     public static byte[] Encode(uint @base, int ordinal)
     {
+        ArgumentOutOfRangeException.ThrowIfNegative(ordinal);
+        long number64 = (long)@base + ((long)(ordinal / BlockEntries) * BlockNumbers) + (ordinal % BlockEntries);
+        if (number64 > uint.MaxValue)
+        {
+            throw new OverflowException($"KeysetBookmark ordinal {ordinal} from base 0x{@base:X8} overflows 32-bit bookmark space (A-04 §6.3 N17).");
+        }
         var bytes = new byte[4];
-        uint number = @base + (uint)(ordinal / BlockEntries) * BlockNumbers + (uint)(ordinal % BlockEntries);
-        BinaryPrimitives.WriteUInt32LittleEndian(bytes, number);
+        BinaryPrimitives.WriteUInt32LittleEndian(bytes, (uint)number64);
         return bytes;
     }
 

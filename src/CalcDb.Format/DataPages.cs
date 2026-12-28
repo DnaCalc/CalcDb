@@ -13,10 +13,21 @@ public readonly record struct RowLocator(uint Page, byte Row)
 
     public static RowLocator FromWord(uint value) => new(value >> 8, (byte)value);
 
-    public uint ToWord() => (Page << 8) | Row;
+    public uint ToWord()
+    {
+        if (Page > LargeFileMode.LargeFileMaxPageNumber)
+        {
+            throw new InvalidOperationException($"RowLocator page {Page} exceeds 24-bit ceiling {LargeFileMode.LargeFileMaxPageNumber} (0x00FF_FFFF; A-04 §4.1).");
+        }
+        return (Page << 8) | Row;
+    }
 
     public void Encode(Span<byte> four)
     {
+        if (Page > LargeFileMode.LargeFileMaxPageNumber)
+        {
+            throw new InvalidOperationException($"RowLocator page {Page} exceeds 24-bit ceiling {LargeFileMode.LargeFileMaxPageNumber} (0x00FF_FFFF; A-04 §4.1).");
+        }
         four[0] = Row;
         four[1] = (byte)Page;
         four[2] = (byte)(Page >> 8);

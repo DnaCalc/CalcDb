@@ -28,10 +28,13 @@ public enum ProfileRefusal
     SignatureVersionMismatch,
 }
 
-/// <summary>The selected profile: a file format plus the compiled description it uses.</summary>
-public sealed record FileProfile(FileFormat Format, byte VersionCode, FormatDescriptor Descriptor)
+/// <summary>The selected profile: a file format plus the compiled description it uses, and whether Page 0 carries the Large-File Mode 0x80 seal (A-04 D-LARGE-3).</summary>
+public sealed record FileProfile(FileFormat Format, byte VersionCode, FormatDescriptor Descriptor, bool IsLargeFileSealed = false)
 {
     public bool IsAce => Format != FileFormat.Jet4;
+
+    /// <summary>Raw Page 0 offset 20 version byte including bit <see cref="LargeFileMode.LargeSealBit"/> when sealed.</summary>
+    public byte RawVersionByte => IsLargeFileSealed ? (byte)(VersionCode | LargeFileMode.LargeSealBit) : VersionCode;
 }
 
 /// <summary>Profile selection from a bounded header prefix (II-03 §1.1: at least bytes 0–23).</summary>
@@ -59,7 +62,19 @@ public static class ProfileSelector
         {
             return ProfileRefusal.UnknownSignature;
         }
-        byte code = (byte)h.Version.Read(header);
+        byte rawCode = (byte)h.Version.Read(header);
+        if (rawCode == 0)
+        {
+            return ProfileRefusal.Jet3Excluded;
+        }
+        bool largeSealed = (rawCode & LargeFileMode.LargeSealBit) != 0;
+        byte code = (byte)(rawCode & 0x7F);
+        // Large-File Mode 0x80 seal is strictly ACCDB-only (A-04 §1.2, §2.3, D-LARGE-1, D-LARGE-3):
+        // reject Jet 4 MDB with bit 0x80 (0x81) or any non-ACE signature carrying bit 0x80.
+        if (largeSealed && (!ace || code == 1))
+        {
+            return ProfileRefusal.UnknownVersion;
+        }
         FileFormat? format = code switch
         {
             1 => FileFormat.Jet4,
@@ -69,10 +84,6 @@ public static class ProfileSelector
             6 => FileFormat.Ace2019,
             _ => null,
         };
-        if (code == 0)
-        {
-            return ProfileRefusal.Jet3Excluded;
-        }
         if (format is null)
         {
             return ProfileRefusal.UnknownVersion;
@@ -81,7 +92,7 @@ public static class ProfileSelector
         {
             return ProfileRefusal.SignatureVersionMismatch;
         }
-        profile = new FileProfile(format.Value, code, descriptor);
+        profile = new FileProfile(format.Value, code, descriptor, largeSealed);
         return ProfileRefusal.None;
     }
 }
@@ -272,6 +283,38 @@ public sealed record DatabaseHeader(TextSortOrder SortOrder)
             return false;
         }
         rule.Write(page0, current + 1);
+        return true;
+    }
+
+    /// <summary>
+    /// Monotonically set the Large-File Mode safety seal (<c>page0[20] |= 0x80</c>) on a valid ACE ACCDB header
+    /// (<c>A-04</c> §2.3, <c>D-LARGE-3</c>; <c>evidence/r-large-1/lfm-seal-accdb</c> <c>c7628215cf.a1</c>,
+    /// <c>evidence/r-large-1-supplement/lfm-seal-modes-and-agile-accdb</c> <c>ce2468be0e.a1</c>).
+    /// Preserves the base ACCDB format (<c>0x02/0x03/0x05/0x06 -&gt; 0x82/0x83/0x85/0x86</c>), preserves Agile
+    /// encryption byte <c>page0[21]</c> and all other header bytes untouched, is idempotent if already sealed, and
+    /// refuses Jet 4 MDB or invalid headers cleanly.
+    /// </summary>
+    public static bool TrySetLargeFileSeal(Span<byte> page0, FormatDescriptor d, out string? failure)
+    {
+        failure = null;
+        if (page0.Length != d.PageSize)
+        {
+            failure = $"page 0 is {page0.Length} bytes, not {d.PageSize}";
+            return false;
+        }
+        ProfileRefusal refusal = ProfileSelector.Select(page0, out FileProfile? profile, d);
+        if (refusal != ProfileRefusal.None || profile is null)
+        {
+            failure = $"page 0 is not a supported database header ({refusal})";
+            return false;
+        }
+        if (!profile.IsAce)
+        {
+            failure = "Large-File Mode seal (0x80) is supported only on ACE ACCDB headers, not Jet 4 MDB (A-04 D-LARGE-1)";
+            return false;
+        }
+        byte sealedCode = (byte)(profile.VersionCode | LargeFileMode.LargeSealBit);
+        d.Header.Version.Write(page0, sealedCode);
         return true;
     }
 }

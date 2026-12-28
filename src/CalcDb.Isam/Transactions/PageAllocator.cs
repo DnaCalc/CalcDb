@@ -63,8 +63,42 @@ public sealed class PageAllocator
     /// <summary>Whether this allocator took a subsequent 32-page extent block via <see cref="TryAllocateNextExtent"/>.</summary>
     public bool AllocatedNextExtent { get; private set; }
 
-    public PageAllocator(PageCache cache, FormatDescriptor d, ulong extentPages)
-        : this(cache, d, extentPages, allowPendingRollbackExtent: false)
+    /// <summary>
+    /// Maximum addressable page count enforced by this allocator (<see cref="LargeFileMode.StandardMaxPages"/> = 524,287
+    /// for standard/unsealed files; <see cref="LargeFileMode.LargeFileMaxPages"/> = 16,777,216 for sealed
+    /// <see cref="LargeFileState.LargeActive"/> ACCDBs; A-04 §§1.2, 6.3, <c>LFM-LIMIT</c> <c>700870f244.a1</c>).
+    /// </summary>
+    public ulong MaxPages { get; }
+
+    /// <summary>
+    /// Maximum <c>Type 0x01</c> bitmap-page pointer count permitted by this allocator (17 in standard mode, up to 513
+    /// covering 64 GiB in <see cref="LargeFileState.LargeActive"/> mode; A-04 §§4.1, 6.3).
+    /// </summary>
+    public int MaxReferenceMapPointers =>
+        MaxPages > LargeFileMode.StandardMaxPages
+            ? MapDeclaration.MaxReferencePointers(_d)
+            : LargeFileMode.StandardMaxReferenceMapPointers;
+
+    /// <summary>Whether <c>D-LARGE-5</c> dedicated UsageMap page relocation is enabled on this allocator.</summary>
+    public bool AllowsUsageMapRelocation { get; }
+
+    /// <summary>
+    /// True when an allocation attempt refused because it reached or exceeded <see cref="MaxPages"/> or
+    /// <see cref="MaxReferenceMapPointers"/> (maps to DAO <c>3049</c> / <see cref="Edit.MutationError.DatabaseSizeLimit"/>;
+    /// <c>evidence/r-large-1/lfm-limit-exact-wall-accdb</c> <c>700870f244.a1</c>).
+    /// </summary>
+    public bool HitDatabaseSizeLimit { get; private set; }
+
+    /// <summary>
+    /// True when this allocator handed out a page <c>&gt;= 524,287</c> or extended the global reference map past 17
+    /// pointers (A-04 §6.3).
+    /// </summary>
+    public bool CrossedStandardExtent { get; private set; }
+
+    internal void MarkDatabaseSizeLimit() => HitDatabaseSizeLimit = true;
+
+    public PageAllocator(PageCache cache, FormatDescriptor d, ulong extentPages, ulong? maxPages = null, bool? allowUsageMapRelocation = null)
+        : this(cache, d, extentPages, allowPendingRollbackExtent: false, maxPages: maxPages, allowUsageMapRelocation: allowUsageMapRelocation)
     {
     }
 
@@ -78,8 +112,10 @@ public sealed class PageAllocator
         bool allowInteriorReserved = false,
         bool allowPastExtentGap = false,
         IReadOnlyCollection<uint>? skipFreePages = null,
-        IReadOnlyCollection<uint>? allowedInteriorFreePages = null)
-        : this(cache, d, extentPages, allowPendingRollbackExtent: false)
+        IReadOnlyCollection<uint>? allowedInteriorFreePages = null,
+        ulong? maxPages = null,
+        bool? allowUsageMapRelocation = null)
+        : this(cache, d, extentPages, allowPendingRollbackExtent: false, maxPages: maxPages, allowUsageMapRelocation: allowUsageMapRelocation)
     {
         _allowNonContiguousReserved = allowNonContiguousReserved;
         _hadSessionReservedPages = reusableExtentSession;
@@ -103,12 +139,36 @@ public sealed class PageAllocator
         }
     }
 
-    internal PageAllocator(PageCache cache, FormatDescriptor d, ulong extentPages, bool allowPendingRollbackExtent)
+    internal PageAllocator(PageCache cache, FormatDescriptor d, ulong extentPages, bool allowPendingRollbackExtent, ulong? maxPages = null, bool? allowUsageMapRelocation = null)
     {
         _cache = cache;
         _d = d;
         _allowPendingRollbackExtent = allowPendingRollbackExtent;
         ExtentPages = Math.Max(extentPages, cache.KnownExtentPages);
+        ulong resolvedMax = maxPages ?? DetectDefaultMaxPages(cache, d);
+        MaxPages = Math.Min(resolvedMax, LargeFileMode.LargeFileMaxPages);
+        AllowsUsageMapRelocation = allowUsageMapRelocation ?? (MaxPages > LargeFileMode.StandardMaxPages);
+    }
+
+    private static ulong DetectDefaultMaxPages(PageCache cache, FormatDescriptor d)
+    {
+        using PagePin? page0 = cache.Pin(0).Pin;
+        if (page0 is not null
+            && ProfileSelector.Select(page0.Bytes, out FileProfile? profile, d) == ProfileRefusal.None
+            && profile is { IsAce: true, IsLargeFileSealed: true })
+        {
+            return LargeFileMode.LargeFileMaxPages;
+        }
+        return LargeFileMode.StandardMaxPages;
+    }
+
+    private bool FailSizeLimit(ulong requestedPage, out string failure)
+    {
+        HitDatabaseSizeLimit = true;
+        failure = MaxPages <= LargeFileMode.StandardMaxPages
+            ? $"page {requestedPage} exceeds ACE's {MaxPages}-page (2 GiB - 4 KiB) database size limit (DAO 3049; evidence/r-large-1/lfm-limit-exact-wall-accdb 700870f244.a1)"
+            : $"page {requestedPage} exceeds the {MaxPages}-page (64 GiB) Large-File Mode RowLocator ceiling (DAO 3049; A-04 §1.2)";
+        return false;
     }
 
     /// <summary>The file's extent in pages after the allocations so far.</summary>
@@ -151,6 +211,10 @@ public sealed class PageAllocator
             return false;
         }
         uint candidate = _sessionReservedPages[0];
+        if (candidate >= MaxPages)
+        {
+            return FailSizeLimit(candidate, out failure);
+        }
         if (candidate != ExtentPages)
         {
             if ((_allowInteriorReserved || allowInteriorReserved) && candidate < ExtentPages)
@@ -240,10 +304,14 @@ public sealed class PageAllocator
         {
             return false;
         }
+        if (firstFree >= MaxPages)
+        {
+            return FailSizeLimit(firstFree, out failure);
+        }
         MapRules m = _d.Map;
         long perBitmap = (long)(_d.PageSize - m.BitmapPageBodyOffset) * 8;
         int firstFreeBlock = (int)(firstFree / perBitmap);
-        uint blockEnd = ((firstFree / 8) * 8) + 32;
+        uint blockEnd = (uint)Math.Min(((ulong)(firstFree / 8) * 8UL) + 32UL, MaxPages);
         if (globalMapBefore.Length == 0 || !TryCapturedGlobalBit(globalMapBefore, firstFreeBlock, firstFree, out _, out _, out _))
         {
             int editCountBefore = edits.Count;
@@ -306,7 +374,7 @@ public sealed class PageAllocator
                 page = 0;
                 return false;
             }
-            uint promotedBlockEnd = ((Math.Max(page, nextFree) / 8) * 8) + 32;
+            uint promotedBlockEnd = (uint)Math.Min(((ulong)(Math.Max(page, nextFree) / 8) * 8UL) + 32UL, MaxPages);
             SortedDictionary<int, byte> promoClear = [];
             List<uint> promoReserved = [];
             for (uint p = nextFree; p < promotedBlockEnd; p++)
@@ -506,6 +574,10 @@ public sealed class PageAllocator
                     continue;
                 }
                 uint candidate = decl.InlineBase + (uint)bit;
+                if (candidate >= MaxPages)
+                {
+                    return FailSizeLimit(candidate, out failure);
+                }
                 if (_handedOut.Contains(candidate) || _reservedBlockPages.Contains(candidate))
                 {
                     continue;
@@ -584,6 +656,10 @@ public sealed class PageAllocator
                         break;
                     }
                     uint candidate = (uint)((block * perBitmap) + pageInBlock);
+                    if (candidate >= MaxPages)
+                    {
+                        return FailSizeLimit(candidate, out failure);
+                    }
                     if (_handedOut.Contains(candidate) || _reservedBlockPages.Contains(candidate))
                     {
                         continue;
@@ -637,21 +713,23 @@ public sealed class PageAllocator
         long perBitmap = (long)(_d.PageSize - m.BitmapPageBodyOffset) * 8;
         ulong inlineEnd64 = (ulong)inlineDecl.InlineBase + (ulong)(inlineDecl.InlineBitmap.Length * 8);
         ulong allocPage64 = Math.Max(ExtentPages, inlineEnd64);
-        if (allocPage64 > uint.MaxValue)
+        if (allocPage64 >= MaxPages)
         {
-            failure = $"global map promotion page {allocPage64} exceeds 32-bit page range";
-            return false;
+            return FailSizeLimit(allocPage64, out failure);
         }
         int finalBlock = (int)(allocPage64 / (ulong)perBitmap);
         ulong highestPage64;
         while (true)
         {
             int neededBitmaps = finalBlock + 1;
-            highestPage64 = allocPage64 + (ulong)neededBitmaps;
-            if (highestPage64 > uint.MaxValue)
+            if (neededBitmaps > MaxReferenceMapPointers)
             {
-                failure = $"global map promotion bitmap page {highestPage64} exceeds 32-bit page range";
-                return false;
+                return FailSizeLimit(allocPage64, out failure);
+            }
+            highestPage64 = allocPage64 + (ulong)neededBitmaps;
+            if (highestPage64 >= MaxPages)
+            {
+                return FailSizeLimit(highestPage64, out failure);
             }
             int nextFinalBlock = (int)(highestPage64 / (ulong)perBitmap);
             if (nextFinalBlock == finalBlock)
@@ -675,7 +753,15 @@ public sealed class PageAllocator
             blockBitmaps[b] = BuildReferenceBitmapPage(b, perBitmap, allocPage, bitmapPages, inlineDecl, m);
         }
 
-        int pointerCount = Math.Max(17, bitmapCount);
+        int pointerCount = Math.Max(LargeFileMode.StandardMaxReferenceMapPointers, bitmapCount);
+        if (pointerCount > MaxReferenceMapPointers)
+        {
+            return FailSizeLimit(allocPage64, out failure);
+        }
+        if (pointerCount > LargeFileMode.StandardMaxReferenceMapPointers)
+        {
+            CrossedStandardExtent = true;
+        }
         byte[] newDecl = new byte[m.ReferencePointersOffset + (pointerCount * m.ReferencePointerBytes)];
         m.Type.Write(newDecl, 1);
         for (int b = 0; b < bitmapCount; b++)
@@ -724,12 +810,15 @@ public sealed class PageAllocator
         long perBitmap = (long)(_d.PageSize - m.BitmapPageBodyOffset) * 8;
         ulong blockStart64 = (ulong)block * (ulong)perBitmap;
         ulong allocPage64 = Math.Max(ExtentPages, blockStart64);
-        if (allocPage64 > uint.MaxValue)
+        if (block >= MaxReferenceMapPointers || allocPage64 >= MaxPages)
         {
-            failure = $"global map expansion page {allocPage64} exceeds 32-bit page range";
-            return false;
+            return FailSizeLimit(allocPage64, out failure);
         }
         int finalBlock = (int)(allocPage64 / (ulong)perBitmap);
+        if (finalBlock >= MaxReferenceMapPointers)
+        {
+            return FailSizeLimit(allocPage64, out failure);
+        }
         if (finalBlock < refDecl.BitmapPages.Count && refDecl.BitmapPages[finalBlock] != 0)
         {
             failure = $"target global bitmap block {finalBlock} already has bitmap page {refDecl.BitmapPages[finalBlock]}";
@@ -740,7 +829,7 @@ public sealed class PageAllocator
         while (true)
         {
             missingBlocks.Clear();
-            for (int b = 0; b <= finalBlock; b++)
+            for (int b = block; b <= finalBlock; b++)
             {
                 if (b >= refDecl.BitmapPages.Count || refDecl.BitmapPages[b] == 0)
                 {
@@ -748,12 +837,15 @@ public sealed class PageAllocator
                 }
             }
             highestPage64 = allocPage64 + (ulong)missingBlocks.Count;
-            if (highestPage64 > uint.MaxValue)
+            if (highestPage64 >= MaxPages)
             {
-                failure = $"global map expansion bitmap page {highestPage64} exceeds 32-bit page range";
-                return false;
+                return FailSizeLimit(highestPage64, out failure);
             }
             int nextFinalBlock = (int)(highestPage64 / (ulong)perBitmap);
+            if (nextFinalBlock >= MaxReferenceMapPointers)
+            {
+                return FailSizeLimit(highestPage64, out failure);
+            }
             if (nextFinalBlock == finalBlock)
             {
                 break;
@@ -779,7 +871,15 @@ public sealed class PageAllocator
             blockBitmaps[i] = BuildReferenceBitmapPage(missingBlocks[i], perBitmap, allocPage, newBitmapPages, inlineDecl: null, m);
         }
 
-        int pointerCount = Math.Max(Math.Max(17, refDecl.BitmapPages.Count), finalBlock + 1);
+        int pointerCount = Math.Max(Math.Max(LargeFileMode.StandardMaxReferenceMapPointers, refDecl.BitmapPages.Count), finalBlock + 1);
+        if (pointerCount > MaxReferenceMapPointers)
+        {
+            return FailSizeLimit(allocPage64, out failure);
+        }
+        if (pointerCount > LargeFileMode.StandardMaxReferenceMapPointers)
+        {
+            CrossedStandardExtent = true;
+        }
         byte[] newDecl = new byte[m.ReferencePointersOffset + (pointerCount * m.ReferencePointerBytes)];
         m.Type.Write(newDecl, 1);
         for (int b = 0; b < refDecl.BitmapPages.Count; b++)
@@ -1191,7 +1291,7 @@ public sealed class PageAllocator
         }
         MapRules m = _d.Map;
         uint rangeStart;
-        uint naturalBlockEnd = ((firstFreeBefore / 8) * 8) + 32;
+        uint naturalBlockEnd = (uint)Math.Min(((ulong)(firstFreeBefore / 8) * 8UL) + 32UL, MaxPages);
         uint blockEnd = maxBlockEnd is { } cap && cap > firstFreeBefore
             ? Math.Min(naturalBlockEnd, cap)
             : naturalBlockEnd;
@@ -1395,7 +1495,7 @@ public sealed class PageAllocator
                 return false;
             }
         }
-        uint blockEnd = ((firstFreeBefore / 8) * 8) + 32;
+        uint blockEnd = (uint)Math.Min(((ulong)(firstFreeBefore / 8) * 8UL) + 32UL, MaxPages);
         SortedDictionary<int, byte> reserveClearByOffset = [];
         SortedDictionary<int, byte> freeAllocatedSetByOffset = [];
         List<uint> plannedAllocatedPages = [];
@@ -1506,7 +1606,7 @@ public sealed class PageAllocator
             }
             overlayMap = pin.Bytes.ToArray();
         }
-        uint blockEnd = ((firstFreeBefore / 8) * 8) + 32;
+        uint blockEnd = (uint)Math.Min(((ulong)(firstFreeBefore / 8) * 8UL) + 32UL, MaxPages);
         SortedDictionary<int, byte> clearByOffset = [];
         for (uint page = firstFreeBefore; page < blockEnd; page++)
         {
@@ -1556,6 +1656,10 @@ public sealed class PageAllocator
     {
         _handedOut.Add(page);
         _zeroGapPages.Remove(page);
+        if (page >= LargeFileMode.StandardMaxPages)
+        {
+            CrossedStandardExtent = true;
+        }
     }
 
     private byte[] BuildReferenceBitmapPage(
@@ -1626,6 +1730,18 @@ public sealed class PageAllocator
             if (bmpPage >= blockBase && bmpPage < blockEnd)
             {
                 ClearBitmapBit(bmpBytes, (int)(bmpPage - blockBase), m);
+            }
+        }
+
+        // A-04 §§4.1, 6.1, 6.3: Block 512 covers pages 16,760,832..16,777,215 (16,384 valid bits).
+        // Unconditionally clear (mark allocated/unallocatable) every tail bit >= LargeFileMaxPages (16,777,216)
+        // so page 0x0100_0000 can never be handed out. (Block 16 tail bits 511..32,735 stay 1 per LFM-PAGE1 700870f244.a1.)
+        if (blockEnd > LargeFileMode.LargeFileMaxPages)
+        {
+            long tailStart = Math.Max(blockBase, LargeFileMode.LargeFileMaxPages);
+            for (long p = tailStart; p < blockEnd; p++)
+            {
+                ClearBitmapBit(bmpBytes, (int)(p - blockBase), m);
             }
         }
         return bmpBytes;
