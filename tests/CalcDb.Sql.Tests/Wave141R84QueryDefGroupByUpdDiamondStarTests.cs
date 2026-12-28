@@ -228,7 +228,8 @@ public sealed class Wave141R84QueryDefGroupByUpdDiamondStarTests
 
     [Theory]
     // Unrecorded UPDATE DISTINCTROW & joined UPDATE CreateQueryDef boundaries
-    [InlineData("UPDATE Doctors INNER JOIN Appointments ON Doctors.DoctorId = Appointments.DoctorId SET Appointments.Status = 3", false, "NotModelled.QueryDefJoinedUpdate")]
+    // (DAO ACCDB UPDATE ... INNER/LEFT JOIN without DISTINCTROW is now admitted per evidence/r-q114-engine-edges/querydef-complex-shapes-accdb e2b8846bfb.a1 QJoinedUpd, QJoinedUpdLeft)
+    [InlineData("UPDATE Doctors RIGHT JOIN Appointments ON Doctors.DoctorId = Appointments.DoctorId SET Appointments.Status = 3", false, "NotModelled.QueryDefJoinedUpdate")]
     [InlineData("UPDATE DISTINCTROW Doctors LEFT JOIN Appointments ON Doctors.DoctorId = Appointments.DoctorId SET Appointments.Status = 3", false, "NotModelled.QueryDefJoinedUpdate")]
     [InlineData("UPDATE DISTINCTROW Doctors RIGHT JOIN Appointments ON Doctors.DoctorId = Appointments.DoctorId SET Appointments.Status = 3", false, "NotModelled.QueryDefJoinedUpdate")]
     [InlineData("UPDATE DISTINCTROW Doctors INNER JOIN Appointments ON Doctors.DoctorId = Appointments.DoctorId SET Status = 3", false, "NotModelled.QueryDefJoinedUpdate")]
@@ -256,7 +257,8 @@ public sealed class Wave141R84QueryDefGroupByUpdDiamondStarTests
     [InlineData("SELECT *, Doctors.* FROM Doctors", false, "NotModelled.QueryDefMixedStar")]
     [InlineData("SELECT Doctors.* FROM Doctors", false, "NotModelled.QueryDefMixedStar")]
     [InlineData("SELECT Doctors.DoctorId, * FROM Doctors", false, "NotModelled.QueryDefMixedStar")]
-    [InlineData("SELECT Doctors.*, * FROM Doctors WHERE Doctors.DoctorId > 0", false, "NotModelled.QueryDefMixedStar")]
+    // SELECT T.*, * FROM T WHERE ... is now admitted for DAO ACCDB per evidence/r-q114-engine-edges/querydef-complex-shapes-accdb (e2b8846bfb.a1 QMixedStarWhere).
+    [InlineData("SELECT Doctors.*, * FROM Doctors WHERE Doctors.DoctorId > 0", true, "NotModelled.QueryDefMixedStar")]
     [InlineData("SELECT DISTINCT Doctors.*, * FROM Doctors", false, "NotModelled.QueryDefMixedStar")]
     [InlineData("SELECT Doctors.*, * FROM Doctors INNER JOIN Appointments ON Doctors.DoctorId = Appointments.DoctorId", false, "NotModelled.QueryDefJoin")]
     [InlineData("SELECT Other.*, * FROM Doctors", false, "NotModelled.QueryDefMixedStar")]

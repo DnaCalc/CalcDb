@@ -311,6 +311,16 @@ public interface IPublicationTarget
     /// process pool's first handle on the file opened read-only and non-exclusively (<c>r-q52/mh-rofirst-dynaset-edit-*</c>).
     /// </summary>
     bool IsSecondaryCommitSlot(PageCache cache) => false;
+
+    /// <summary>
+    /// Attempt a live monotonic <c>LargeCapable -&gt; LargeActive</c> Phase 1 Page 0 seal (<c>A-04 §4.3</c>,
+    /// <c>PRD-v1.2-04</c>, <c>T-LARGE-04</c>, <c>T-LARGE-11</c>, <c>T-LARGE-18</c>) when a mutation or publication on
+    /// <paramref name="cache"/> hits <see cref="Edit.MutationError.DatabaseSizeLimit"/> (<c>DAO 3049</c>).
+    /// Returns <see langword="null"/> when the file is not in <see cref="LargeFileState.LargeCapable"/> (e.g.
+    /// <c>Standard</c>, Jet 4 MDB, already <c>LargeActive</c>, or <c>UnsealedOversizedRecovery</c>) so callers keep
+    /// the original <c>3049</c> error untouched.
+    /// </summary>
+    LargeFileSealOutcome? TryAutoSealLargeFileMode(PageCache cache) => null;
 }
 
 /// <summary>
@@ -2473,6 +2483,85 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
 
     /// <summary>Where publications write; without one, accepted changes wait unpublished (an outer commit names it).</summary>
     public IPublicationTarget? Publisher { get; set; }
+
+    /// <summary>
+    /// When <paramref name="error"/> is <see cref="Edit.MutationError.DatabaseSizeLimit"/> (<c>DAO 3049</c>) on a
+    /// <see cref="LargeFileState.LargeCapable"/> ACCDB bound to <paramref name="cache"/>, executes the monotonic
+    /// six-state Phase 1 Page 0 seal (<c>A-04 §4.3</c>, <c>PRD-v1.2-04</c>).
+    /// Returns <see langword="true"/> when sealing succeeded so the caller retries the triggering mutation once against
+    /// the freshly sealed <see cref="LargeFileState.LargeActive"/> base; returns <see langword="false"/> when the file
+    /// is not eligible (<paramref name="sealError"/> is <see langword="null"/> and <paramref name="sealOpen"/> is
+    /// <see cref="MutationOpen.None"/>, preserve original <c>3049</c>), when exclusive admission is denied
+    /// (<paramref name="sealError"/> carries <c>DAO 3704</c>), or when a post-seal / I/O failure occurred
+    /// (<paramref name="sealOpen"/> is <see cref="MutationOpen.Publication"/> with <paramref name="sealDetail"/>).
+    /// </summary>
+    public bool TryAutoSealOnSizeLimit(
+        PageCache? cache,
+        MutationError error,
+        out MutationError? sealError,
+        out MutationOpen sealOpen,
+        out string? sealDetail)
+    {
+        sealError = null;
+        sealOpen = MutationOpen.None;
+        sealDetail = null;
+        if (cache is null
+            || error.Number != MutationError.DatabaseSizeLimit
+            || Publisher is not { } publisher)
+        {
+            return false;
+        }
+        LargeFileSealOutcome? outcome = publisher.TryAutoSealLargeFileMode(cache);
+        if (outcome is null || outcome.Kind == LargeFileSealOutcomeKind.NotEligible)
+        {
+            return false;
+        }
+        if (outcome.Succeeded)
+        {
+            return true;
+        }
+        sealDetail = outcome.Detail;
+        if (outcome.Kind == LargeFileSealOutcomeKind.ExclusiveDenied)
+        {
+            sealError = new MutationError(MutationError.ExclusiveAccessRequired, error.Source);
+            return false;
+        }
+        if (!outcome.RequiresQuarantine && outcome.Error is { } concreteErr)
+        {
+            sealError = concreteErr with { Source = error.Source };
+            return false;
+        }
+        sealOpen = MutationOpen.Publication;
+        sealDetail ??= $"Large-File Mode Phase 1 Page 0 seal failed ({outcome.Kind}).";
+        return false;
+    }
+
+    /// <summary>
+    /// Shared one-shot auto-seal retry wrapper for <see cref="EditFrame"/> mutations (<c>Update</c> / <c>Delete</c>):
+    /// if <paramref name="outcome"/> fails strictly with <see cref="MutationError.DatabaseSizeLimit"/> (<c>3049</c>),
+    /// attempts <see cref="TryAutoSealOnSizeLimit"/> and retries <paramref name="retry"/> at most once.
+    /// </summary>
+    public UpdateOutcome RetryUpdateWithAutoSeal(PageCache? cache, UpdateOutcome outcome, Func<UpdateOutcome> retry)
+    {
+        if (outcome.Succeeded
+            || outcome.Error is not { Number: MutationError.DatabaseSizeLimit } sizeLimitErr)
+        {
+            return outcome;
+        }
+        if (TryAutoSealOnSizeLimit(cache, sizeLimitErr, out MutationError? sealErr, out MutationOpen sealOpen, out string? sealDetail))
+        {
+            return retry();
+        }
+        if (sealErr is { } denied)
+        {
+            return new UpdateOutcome(denied);
+        }
+        if (sealOpen != MutationOpen.None)
+        {
+            return new UpdateOutcome(null, sealOpen, sealDetail);
+        }
+        return outcome;
+    }
 
     /// <summary>Publications this Workspace completed (W-05/same-width-mutation cost and replay reports, T-TXN-54).</summary>
     public IReadOnlyList<PublicationReceipt> Publications => _publications;

@@ -193,9 +193,12 @@ public static class QueryDefinitionCompiler
 
     private static QueryDefinitionCompilation CompileSelect(SelectSyntax select, short startFlag = 0)
     {
-        if (select.Having is not null && select.GroupBy.Count == 0)
+        // evidence/r-q114-engine-edges/querydef-complex-shapes-accdb (e2b8846bfb.a1 calls 11-14, 70[2] QHavingNoGroup):
+        // DAO CreateQueryDef of SELECT ... FROM T HAVING ... without GROUP BY emits Attribute=0x0A (Having) with zero
+        // GroupBy rows. ADO DDL (startFlag != 0) remains refused.
+        if (select.Having is not null && select.GroupBy.Count == 0 && startFlag != 0)
         {
-            return Open("NotModelled.QueryDefHaving", "CreateQueryDef with HAVING without GROUP BY (undecided in r-q39 / r-cat-1)");
+            return Open("NotModelled.QueryDefHaving", "CreateQueryDef with HAVING without GROUP BY in ADO DDL (only DAO ACCDB is recorded in evidence/r-q114-engine-edges/querydef-complex-shapes-accdb)");
         }
         bool isBareStar = select.Items is [{ Star: true, StarSource: null }];
         if (ValidateParameters(select.Parameters, allowBigIntAndDateTime2: startFlag == 0, allowValue: startFlag == 0 && !isBareStar, allowFormPath: startFlag == 0 && !isBareStar) is { } paramRefusal)
@@ -243,47 +246,60 @@ public static class QueryDefinitionCompiler
             return QueryDefinitionCompilation.Ok(QueryFamily.Select, sb.Build());
         }
 
-        if (select.Items is [{ Star: true, StarSource: { } tableStar }, { Star: true, StarSource: null }])
+        bool hasMixedStar = select.Items.Any(static i => i.Star);
+        bool hasBareStarInMixed = false;
+        if (hasMixedStar)
         {
+            // evidence/r-q84-ready-gate/createquerydef-multi-groupby-update-distinctrow-and-diamond-join-accdb
+            // (b7e897c326.a1 qTableStarPlusStar: SELECT T.*, * FROM T [ORDER BY ...]) and
+            // evidence/r-q114-engine-edges/querydef-complex-shapes-accdb (e2b8846bfb.a1 calls 19-30, 70[5..7]:
+            // QMixedStarJoin SELECT T1.*, T2.B FROM T1 INNER JOIN T2 ON ...,
+            // QMixedStarExpr SELECT *, ID + 1 AS X FROM T1 -> Output(ID+1 AS X) + Options(Flag=1),
+            // QMixedStarWhere SELECT T1.*, * FROM T1 WHERE ID > 0 -> Output(T1.*) + Where + Options(Flag=1)).
             if (startFlag != 0
                 || select.Parameters.Count > 0
                 || select.Predicate != SelectPredicate.All
                 || select.Top is not null
-                || select.Where is not null
                 || select.GroupBy.Count > 0
                 || select.Having is not null
                 || select.WithOwnerAccess)
             {
-                return Open("NotModelled.QueryDefMixedStar", "CreateQueryDef with table.*, * and clauses other than ORDER BY (only DAO SELECT T.*, * FROM T [ORDER BY ...] is recorded in evidence/r-q84-ready-gate/createquerydef-multi-groupby-update-distinctrow-and-diamond-join-accdb)");
+                return Open("NotModelled.QueryDefMixedStar", "CreateQueryDef with table.* or mixed * and DISTINCT/TOP/GROUP BY/HAVING/PARAMETERS/WITH OWNERACCESS or ADO DDL (only plain DAO ACCDB mixed-star SELECT [WHERE/ORDER BY] is recorded in r-q84 and r-q114)");
             }
-            if (ValidateSingleSource(select, out string? starOnlyTable) is { } mixedSourceRefusal)
+            int bareStarCount = 0;
+            int tableStarCount = 0;
+            int nonStarCount = 0;
+            bool bareStarBeforeTableStar = false;
+            foreach (SelectItem item in select.Items)
             {
-                return mixedSourceRefusal;
+                if (item.Star && item.StarSource is null)
+                {
+                    bareStarCount++;
+                    if (tableStarCount == 0)
+                    {
+                        bareStarBeforeTableStar = true;
+                    }
+                }
+                else if (item.Star && item.StarSource is not null)
+                {
+                    tableStarCount++;
+                }
+                else
+                {
+                    nonStarCount++;
+                }
             }
-            if (ValidatePlainIdentifier(tableStar, "table.* qualifier") is { } starQualRefusal)
+            // Keep unrecorded shapes refused:
+            // - multiple bare *, standalone `SELECT T.*` with no other outputs, `SELECT *, T.*` (bare * before T.*),
+            //   or `SELECT col, *` where bare * follows non-star expressions without table.*.
+            bool admittedTableStarPlusBareStar = tableStarCount == 1 && bareStarCount == 1 && nonStarCount == 0 && !bareStarBeforeTableStar;
+            bool admittedBareStarPlusExpr = bareStarCount == 1 && tableStarCount == 0 && nonStarCount >= 1 && select.Items[0].Star && select.Items[0].StarSource is null;
+            bool admittedTableStarPlusExpr = tableStarCount >= 1 && bareStarCount == 0 && nonStarCount >= 1;
+            if (!admittedTableStarPlusBareStar && !admittedBareStarPlusExpr && !admittedTableStarPlusExpr)
             {
-                return starQualRefusal;
+                return Open("NotModelled.QueryDefMixedStar", "CreateQueryDef mixed-star projection shape is not recorded in r-q84 or r-q114");
             }
-            if (!string.Equals(tableStar, starOnlyTable, StringComparison.OrdinalIgnoreCase))
-            {
-                return Open("NotModelled.QueryDefMixedStar", $"CreateQueryDef table.* qualifier '{tableStar}' does not match FROM source '{starOnlyTable}'");
-            }
-            // evidence/r-q84-ready-gate/createquerydef-multi-groupby-update-distinctrow-and-diamond-join-accdb
-            // (b7e897c326.a1 qTableStarPlusStar): [Start(0), End, Output(0, Expr="T.*"), Source(Name1=T), OrderBy*, Options(Flag=1)].
-            var mb = new RowBuilder(startFlag);
-            mb.Add(QueryAttributes.Output, flag: 0, expression: $"{tableStar}.*");
-            mb.Add(QueryAttributes.Source, name1: starOnlyTable);
-            foreach (OrderItem order in select.OrderBy)
-            {
-                mb.Add(QueryAttributes.OrderBy, name1: order.Descending ? "d" : null, expression: order.Expression.Text(src));
-            }
-            mb.Add(QueryAttributes.Options, flag: OptionStar);
-            return QueryDefinitionCompilation.Ok(QueryFamily.Select, mb.Build());
-        }
-
-        if (select.Items.Any(static i => i.Star))
-        {
-            return Open("NotModelled.QueryDefMixedStar", "CreateQueryDef with table.* or mixed * and column expressions (undecided in r-q39)");
+            hasBareStarInMixed = bareStarCount == 1;
         }
         if (select.WithOwnerAccess
             && (select.Predicate != SelectPredicate.All
@@ -308,15 +324,64 @@ public static class QueryDefinitionCompiler
             && select.Top is null
             && !select.WithOwnerAccess
             && select.Items is [{ Alias: null, Star: false }];
-        if (ValidateFrom(select, out List<QuerySourceSpec> sources, out List<QueryJoinSpec> joins, allowCommaAndDerived: true, allowMultiPredicateInnerJoin: startFlag == 0, allowZeroSources: allowZeroSources) is { } fromRefusal)
+        bool allowDerivedInJoin = startFlag == 0
+            && select.Parameters.Count == 0
+            && select.Predicate == SelectPredicate.All
+            && select.Top is null
+            && select.GroupBy.Count == 0
+            && select.Having is null
+            && !select.WithOwnerAccess
+            && select.From is
+            [
+                JoinSource
+            {
+                Kind: JoinKind.Inner,
+                Left: SubquerySource or NamedSource,
+                Right: SubquerySource or NamedSource,
+            }
+            ];
+        if (ValidateFrom(select, out List<QuerySourceSpec> sources, out List<QueryJoinSpec> joins, allowCommaAndDerived: true, allowMultiPredicateInnerJoin: startFlag == 0, allowZeroSources: allowZeroSources, allowNonUnionDerived: startFlag == 0, allowDerivedInJoin: allowDerivedInJoin) is { } fromRefusal)
         {
             return fromRefusal;
+        }
+        if (hasMixedStar)
+        {
+            foreach (SelectItem item in select.Items)
+            {
+                if (item.Star && item.StarSource is { } starQual)
+                {
+                    if (ValidatePlainIdentifier(starQual, "table.* qualifier") is { } starQualRefusal)
+                    {
+                        return starQualRefusal;
+                    }
+                    if (!sources.Any(s => string.Equals(s.Alias ?? s.Name, starQual, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        return Open("NotModelled.QueryDefMixedStar", $"CreateQueryDef table.* qualifier '{starQual}' does not match any FROM source");
+                    }
+                }
+            }
+            if (hasBareStarInMixed && joins.Count > 0)
+            {
+                return Open("NotModelled.QueryDefJoin", "CreateQueryDef with bare * and further outputs over a JOIN is not recorded");
+            }
+            if (hasBareStarInMixed && (sources.Count != 1 || sources[0].Name is null || sources[0].Alias is not null))
+            {
+                return Open("NotModelled.QueryDefMixedStar", "CreateQueryDef with bare * and further outputs over multiple, aliased, or derived sources is not recorded");
+            }
         }
 
         var b = new RowBuilder(startFlag);
         EmitParameters(b, select.Parameters);
         foreach (SelectItem item in select.Items)
         {
+            if (item.Star)
+            {
+                if (item.StarSource is { } starQual)
+                {
+                    b.Add(QueryAttributes.Output, flag: 0, expression: $"{starQual}.*");
+                }
+                continue;
+            }
             if (ValidatePlainIdentifier(item.Alias, "output alias") is { } aliasRefusal)
             {
                 return aliasRefusal;
@@ -342,6 +407,11 @@ public static class QueryDefinitionCompiler
         {
             // r-q39-querydef-bytes/select-where-order-accdb/mdb: DESC stores Name1 = "d", ASC stores Name1 = null.
             b.Add(QueryAttributes.OrderBy, name1: order.Descending ? "d" : null, expression: order.Expression.Text(src));
+        }
+        if (hasBareStarInMixed)
+        {
+            b.Add(QueryAttributes.Options, flag: OptionStar);
+            return QueryDefinitionCompilation.Ok(QueryFamily.Select, b.Build());
         }
         if (select.WithOwnerAccess)
         {
@@ -393,7 +463,9 @@ public static class QueryDefinitionCompiler
         out List<QueryJoinSpec> joins,
         bool allowCommaAndDerived = false,
         bool allowMultiPredicateInnerJoin = false,
-        bool allowZeroSources = false)
+        bool allowZeroSources = false,
+        bool allowNonUnionDerived = false,
+        bool allowDerivedInJoin = false)
     {
         sources = [];
         joins = [];
@@ -427,6 +499,8 @@ public static class QueryDefinitionCompiler
             joins,
             out _,
             allowDerived: allowCommaAndDerived,
+            allowNonUnionDerived: allowNonUnionDerived,
+            allowDerivedInJoin: allowDerivedInJoin,
             allowMultiPredicateInnerJoin: allowMultiPredicateInnerJoin,
             allowDelimitedSourceName: select.From[0] is NamedSource { Alias: null });
     }
@@ -438,6 +512,8 @@ public static class QueryDefinitionCompiler
         List<QueryJoinSpec> joins,
         out List<string> keys,
         bool allowDerived = false,
+        bool allowNonUnionDerived = false,
+        bool allowDerivedInJoin = false,
         bool allowMultiPredicateInnerJoin = false,
         bool allowDelimitedSourceName = false)
     {
@@ -464,11 +540,12 @@ public static class QueryDefinitionCompiler
                 return null;
 
             case JoinSource join:
-                if (CollectFromNode(join.Left, sourceText, sources, joins, out List<string> leftKeys, allowDerived: false) is { } leftFailure)
+                bool derivedChild = allowDerivedInJoin && join.Kind == JoinKind.Inner;
+                if (CollectFromNode(join.Left, sourceText, sources, joins, out List<string> leftKeys, allowDerived: derivedChild, allowNonUnionDerived: derivedChild && allowNonUnionDerived) is { } leftFailure)
                 {
                     return leftFailure;
                 }
-                if (CollectFromNode(join.Right, sourceText, sources, joins, out List<string> rightKeys, allowDerived: false) is { } rightFailure)
+                if (CollectFromNode(join.Right, sourceText, sources, joins, out List<string> rightKeys, allowDerived: derivedChild, allowNonUnionDerived: derivedChild && allowNonUnionDerived) is { } rightFailure)
                 {
                     return rightFailure;
                 }
@@ -490,8 +567,16 @@ public static class QueryDefinitionCompiler
                         return rightInnerCheck;
                     }
                 }
-                string? leftKey = join.Left is NamedSource lNamed ? lNamed.ScopeName : FindEndpointKey(join.On.Syntax.Root, leftKeys);
-                string? rightKey = join.Right is NamedSource rNamed ? rNamed.ScopeName : FindEndpointKey(join.On.Syntax.Root, rightKeys);
+                string? leftKey = join.Left is NamedSource lNamed
+                    ? lNamed.ScopeName
+                    : join.Left is SubquerySource { Alias: { } lSubAlias }
+                        ? lSubAlias
+                        : FindEndpointKey(join.On.Syntax.Root, leftKeys);
+                string? rightKey = join.Right is NamedSource rNamed
+                    ? rNamed.ScopeName
+                    : join.Right is SubquerySource { Alias: { } rSubAlias }
+                        ? rSubAlias
+                        : FindEndpointKey(join.On.Syntax.Root, rightKeys);
                 if (leftKey is null || rightKey is null)
                 {
                     return Open("NotModelled.QueryDefJoin", "CreateQueryDef nested JOIN whose ON clause does not identify the joined side by qualifier");
@@ -538,7 +623,7 @@ public static class QueryDefinitionCompiler
                     && !sub.IsBracketDot
                     && sub.Alias is { } subAlias
                     && sub.InnerStart < sub.InnerEnd
-                    && sub.Query.IsUnion
+                    && (sub.Query.IsUnion || allowNonUnionDerived)
                     && sub.Query.Parameters.Count == 0
                     && !sub.Query.WithOwnerAccess)
                 {
@@ -546,14 +631,16 @@ public static class QueryDefinitionCompiler
                     {
                         return subAliasRefusal;
                     }
-                    // evidence/r-q81-ready-gate/createquerydef-aliased-join-and-derived-from-accdb (f35ce21199.a1 qDerivedUnion):
-                    // aliased parenthesized UNION derived-table FROM stores Attribute=5 (Source) with Name1=null, Name2=alias, Expression=inner SQL.
+                    // evidence/r-q81-ready-gate/createquerydef-aliased-join-and-derived-from-accdb (f35ce21199.a1 qDerivedUnion)
+                    // and evidence/r-q114-engine-edges/querydef-complex-shapes-accdb (e2b8846bfb.a1 calls 31-38, 70[8..9]
+                    // QSubqFrom, QSubqJoined): aliased parenthesized derived-table FROM stores Attribute=5 (Source) with
+                    // Name1=null, Name2=alias, Expression=inner SQL.
                     string innerSql = sourceText[sub.InnerStart..sub.InnerEnd].Trim();
                     sources.Add(new QuerySourceSpec(Name: null, Alias: subAlias, Expression: innerSql));
                     keys.Add(subAlias);
                     return null;
                 }
-                return Open("NotModelled.QueryDefSubquery", "CreateQueryDef with an unaliased, non-UNION, bracket-dot, or joined subquery in FROM (only aliased parenthesized UNION derived-table FROM is recorded in evidence/r-q81-ready-gate/createquerydef-aliased-join-and-derived-from-accdb)");
+                return Open("NotModelled.QueryDefSubquery", "CreateQueryDef with an unaliased, bracket-dot, or unrecorded subquery in FROM (only aliased parenthesized derived-table FROM is recorded in r-q81 and r-q114)");
 
             default:
                 return Open("NotModelled.QueryDefSource", "CreateQueryDef with an unrecorded FROM source shape");
@@ -884,7 +971,16 @@ public static class QueryDefinitionCompiler
     {
         if (select.Parameters.Count > 0)
         {
-            return Open("NotModelled.QueryDefUnionParameters", "CreateQueryDef of UNION with PARAMETERS (undecided in r-q39)");
+            // evidence/r-q114-engine-edges/querydef-complex-shapes-accdb (e2b8846bfb.a1 calls 51-57, 70[11] QUnionParams):
+            // DAO ACCDB UNION with PARAMETERS emits Attribute=0x02 Parameter rows before the X7YZ_____1/Type(9)/X7YZ_____2 rows.
+            if (startFlag != 0)
+            {
+                return Open("NotModelled.QueryDefUnionParameters", "CreateQueryDef of UNION with PARAMETERS in ADO DDL (only DAO ACCDB is recorded in evidence/r-q114-engine-edges/querydef-complex-shapes-accdb)");
+            }
+            if (ValidateParameters(select.Parameters) is { } unionParamRefusal)
+            {
+                return unionParamRefusal;
+            }
         }
         if (select.Unions.Count is < 1 or > 2)
         {
@@ -907,8 +1003,9 @@ public static class QueryDefinitionCompiler
         }
 
         // r-q39-querydef-bytes/union-accdb & union-all-accdb, r-cat-1/create-accdb-queries #52 (QUnion3),
-        // r-q62-ready-gate/querydef-union-sql-rewrite-and-orderby-accdb (083e1da065.a1):
-        // [0x00, 0xFF, 0x05(Name2="X7YZ_____1", Expr=arms[0..N-2]+" "), 0x01(Flag=9), 0x05(Name2="X7YZ_____2", Expr=lastArm), 0x03(Flag=3|1), 0x0B(OrderBy)*].
+        // r-q62-ready-gate/querydef-union-sql-rewrite-and-orderby-accdb (083e1da065.a1),
+        // r-q114-engine-edges/querydef-complex-shapes-accdb (e2b8846bfb.a1 QUnionParams):
+        // [0x00, 0xFF, 0x02(Parameter)*, 0x05(Name2="X7YZ_____1", Expr=arms[0..N-2]+" "), 0x01(Flag=9), 0x05(Name2="X7YZ_____2", Expr=lastArm), 0x03(Flag=3|1), 0x0B(OrderBy)*].
         string src = select.Source;
         var firstArms = new StringBuilder();
         firstArms.Append(src[select.ArmStart..select.ArmEnd].Trim());
@@ -925,6 +1022,7 @@ public static class QueryDefinitionCompiler
             : last.Select.ArmEnd;
         string armLast = last.Select.Source[last.Select.ArmStart..lastEnd].Trim();
         var b = new RowBuilder(startFlag);
+        EmitParameters(b, select.Parameters);
         b.Add(QueryAttributes.Source, name2: "X7YZ_____1", expression: firstArms.ToString());
         b.Add(QueryAttributes.Type, flag: TypeUnion);
         b.Add(QueryAttributes.Source, name2: "X7YZ_____2", expression: armLast);
@@ -995,23 +1093,25 @@ public static class QueryDefinitionCompiler
                 if (action.UpdateFrom is { } updateFrom)
                 {
                     // evidence/r-q84-ready-gate/createquerydef-multi-groupby-update-distinctrow-and-diamond-join-accdb
-                    // (b7e897c326.a1 qUpdJoinDistinctRow):
-                    // [0x00, 0xFF, 0x01(4), 0x07(1, A, B, on), 0x05(A), 0x05(B), 0x06(0, Name2=qual.col, Expr=val)*, 0x08?, 0x03(8)].
-                    if (startFlag != 0
-                        || action.Parameters.Count > 0
-                        || !action.UpdateDistinctRow
-                        || updateFrom.From is not
+                    // (b7e897c326.a1 qUpdJoinDistinctRow): UPDATE DISTINCTROW A INNER JOIN B ON ... SET qual.col = ...
+                    // evidence/r-q114-engine-edges/querydef-complex-shapes-accdb (e2b8846bfb.a1 calls 43-50, 70[3..4]
+                    // QJoinedUpd, QJoinedUpdLeft): UPDATE A INNER/LEFT JOIN B ON ... SET qual.col = ... (without DISTINCTROW).
+                    bool admittedJoinedUpdate = startFlag == 0
+                        && action.Parameters.Count == 0
+                        && updateFrom.From is
                         [
                             JoinSource
                         {
-                            Kind: JoinKind.Inner,
+                            Kind: JoinKind.Inner or JoinKind.Left,
                             Left: NamedSource { Alias: null, ExternalConnect: null },
                             Right: NamedSource { Alias: null, ExternalConnect: null },
-                        }
+                        } joinSrc
                         ]
-                        || action.Assignments.Any(static a => a.Qualifier is null))
+                        && !(action.UpdateDistinctRow && joinSrc.Kind != JoinKind.Inner)
+                        && !action.Assignments.Any(static a => a.Qualifier is null);
+                    if (!admittedJoinedUpdate)
                     {
-                        return Open("NotModelled.QueryDefJoinedUpdate", "CreateQueryDef of joined/multi-table UPDATE other than DAO UPDATE DISTINCTROW A INNER JOIN B ON ... SET qual.col = ... (only single INNER JOIN UPDATE DISTINCTROW is recorded in evidence/r-q84-ready-gate/createquerydef-multi-groupby-update-distinctrow-and-diamond-join-accdb)");
+                        return Open("NotModelled.QueryDefJoinedUpdate", "CreateQueryDef of joined/multi-table UPDATE other than DAO ACCDB INNER/LEFT JOIN (or DISTINCTROW INNER JOIN) with qualified SET targets (recorded in r-q84 and r-q114)");
                     }
                     var updSources = new List<QuerySourceSpec>();
                     var updJoins = new List<QueryJoinSpec>();
@@ -1041,7 +1141,10 @@ public static class QueryDefinitionCompiler
                     {
                         b.Add(QueryAttributes.Where, expression: joinedUpdWhere.Text(src));
                     }
-                    b.Add(QueryAttributes.Options, flag: OptionDistinctRow);
+                    if (action.UpdateDistinctRow)
+                    {
+                        b.Add(QueryAttributes.Options, flag: OptionDistinctRow);
+                    }
                     return QueryDefinitionCompilation.Ok(QueryFamily.Update, b.Build());
                 }
                 if (action.UpdateDistinctRow && (startFlag != 0 || action.Parameters.Count > 0))
@@ -1219,13 +1322,14 @@ public static class QueryDefinitionCompiler
         SelectSyntax select = xtab.Select;
         if (xtab.HasPivotIn)
         {
-            // evidence/r-q82-ready-gate/querydef-bracketed-params-form-path-and-pivot-in-accdb (8117ccb851.a1 call 22, page 46 & page 47 slot 3)
-            // and evidence/r-sql-2-3/create-sel-accdb (4f8e6789fe.a1 call 91 QXFixed; sealed fixture r-sql-2-3-sel-accdb.accdb):
+            // evidence/r-q82-ready-gate/querydef-bracketed-params-form-path-and-pivot-in-accdb (8117ccb851.a1 call 22, page 46 & page 47 slot 3),
+            // evidence/r-sql-2-3/create-sel-accdb (4f8e6789fe.a1 call 91 QXFixed; sealed fixture r-sql-2-3-sel-accdb.accdb), and
+            // evidence/r-q114-engine-edges/querydef-complex-shapes-accdb (e2b8846bfb.a1 calls 58-64, 70[0] QCrosstabParams):
             // DAO CreateQueryDef of TRANSFORM ... PIVOT expr In ("Q1","Q2",...) or PIVOT expr IN ('b', 'a', 'zz')
-            // stores Attribute=9 Flag=1 Expression=pivotExpr and Attribute=6 Flag=1 Expression=full pivot clause text.
-            // Mixed quote styles, empty/whitespace-only or embedded-quote text literals, non-text literals, PARAMETERS+PIVOT IN, and ADO-DDL stay refused.
+            // (with optional Long/Text(n) PARAMETERS on DAO ACCDB) stores Attribute=9 Flag=1 Expression=pivotExpr and
+            // Attribute=6 Flag=1 Expression=full pivot clause text.
+            // Mixed quote styles, empty/whitespace-only or embedded-quote text literals, non-text literals, and ADO-DDL stay refused.
             bool admittedPivotIn = startFlag == 0
-                && select.Parameters.Count == 0
                 && !string.IsNullOrWhiteSpace(xtab.PivotClauseText)
                 && xtab.PivotIn is { Count: > 0 } pivotIn
                 && (pivotIn.All(static item => item.Kind == PivotInItemKind.TextLiteral
@@ -1244,22 +1348,24 @@ public static class QueryDefinitionCompiler
                         && item.RawText[^1] == '\''));
             if (!admittedPivotIn)
             {
-                return Open("NotModelled.QueryDefPivotIn", "CreateQueryDef of a crosstab with PIVOT ... IN (...) other than DAO uniformly single- or double-quoted non-empty text literals without PARAMETERS (only double-quoted text PIVOT ... In (...) in evidence/r-q82-ready-gate/querydef-bracketed-params-form-path-and-pivot-in-accdb and single-quoted text PIVOT ... IN (...) in evidence/r-sql-2-3/create-sel-accdb are recorded)");
+                return Open("NotModelled.QueryDefPivotIn", "CreateQueryDef of a crosstab with PIVOT ... IN (...) other than DAO uniformly single- or double-quoted non-empty text literals (recorded in r-q82, r-sql-2-3, and r-q114)");
             }
         }
         if (select.Parameters.Count > 0)
         {
-            // evidence/r-sql-2-3/create-sel-accdb (4f8e6789fe.a1 call 89 QXtab; sealed fixture r-sql-2-3-sel-accdb.accdb):
-            // DAO CreateQueryDef of PARAMETERS pMin Long; TRANSFORM ... PIVOT ... emits Attribute=2 (Flag=4, LvExtra=Null)
-            // immediately before Attribute=1 (Flag=6). Multi-parameter, non-Long, bracketed/form-path, PIVOT IN, and ADO-DDL stay refused.
+            // evidence/r-sql-2-3/create-sel-accdb (4f8e6789fe.a1 call 89 QXtab) &
+            // evidence/r-q114-engine-edges/querydef-complex-shapes-accdb (e2b8846bfb.a1 calls 58-64, 70[0] QCrosstabParams):
+            // DAO ACCDB CreateQueryDef of PARAMETERS ...; TRANSFORM ... [PIVOT ... IN (...)] emits Attribute=2 rows
+            // immediately before Attribute=1 (Flag=6). Admits Long and Text(n) parameters with plain or bracketed
+            // single-segment names (no spaces inside brackets, no form-path '!', no Value/DateTime, no ADO-DDL).
             bool admittedCrosstabParam = startFlag == 0
-                && !xtab.HasPivotIn
-                && select.Parameters.Count == 1
-                && select.Parameters[0] is { DaoType: NativeTypes.Long, FieldType: NativeTypes.Long, TextSize: null }
-                && ValidatePlainIdentifier(select.Parameters[0].Name, "parameter name") is null;
+                && select.Parameters.All(static p =>
+                    ((p.DaoType == NativeTypes.Long && p.FieldType == NativeTypes.Long && p.TextSize is null)
+                     || (p.DaoType == NativeTypes.Text && p.FieldType == NativeTypes.Text && p.TextSize is > 0))
+                    && IsPlainOrSimpleBracketedParamName(p.Name));
             if (!admittedCrosstabParam)
             {
-                return Open("NotModelled.QueryDefCrosstabParameters", "CreateQueryDef of a crosstab with PARAMETERS other than a single plain-identifier Long DAO parameter without PIVOT IN (only single Long parameter PARAMETERS ...; TRANSFORM ... is recorded in evidence/r-sql-2-3/create-sel-accdb)");
+                return Open("NotModelled.QueryDefCrosstabParameters", "CreateQueryDef of a crosstab with unrecorded PARAMETERS shape (only DAO ACCDB Long/Text(n) parameters with plain or simple bracketed names are recorded in r-sql-2-3 and r-q114)");
             }
         }
         if (select.WithOwnerAccess)
@@ -1343,7 +1449,15 @@ public static class QueryDefinitionCompiler
         {
             return rendered;
         }
-        if (query.Family != QueryFamily.Select || query.OrderingFailure is not null)
+        if (query.OrderingFailure is not null)
+        {
+            return rendered;
+        }
+        if (TryRenderRq114SavedQuery(query) is { } rq114Text)
+        {
+            return RenderedSql.Of(rq114Text);
+        }
+        if (query.Family != QueryFamily.Select)
         {
             return rendered;
         }
@@ -1374,6 +1488,319 @@ public static class QueryDefinitionCompiler
             outputExpression = row.Expression;
         }
         return outputExpression is not null ? RenderedSql.Of($"SELECT {outputExpression};\r\n") : rendered;
+    }
+
+    private static bool IsPlainOrSimpleBracketedParamName(string name)
+    {
+        if (name.Length >= 3 && name[0] == '[' && name[^1] == ']')
+        {
+            return ValidatePlainIdentifier(name[1..^1], "parameter name") is null;
+        }
+        return ValidatePlainIdentifier(name, "parameter name") is null;
+    }
+
+    /// <summary>
+    /// Renders the four <c>evidence/r-q114-engine-edges/querydef-complex-shapes-accdb</c> (<c>e2b8846bfb.a1</c>)
+    /// saved-query shapes not yet handled inside <see cref="QuerySql.Render"/>:
+    /// (1) <c>UNION</c> with <c>PARAMETERS</c> (<c>QUnionParams</c>),
+    /// (2) <c>UPDATE</c> with <c>INNER</c>/<c>LEFT JOIN</c> without <c>DISTINCTROW</c> (<c>QJoinedUpd</c>, <c>QJoinedUpdLeft</c>),
+    /// (3) <c>SELECT &lt;expr&gt;, *</c> and <c>SELECT T.*, * WHERE ...</c> (<c>QMixedStarExpr</c>, <c>QMixedStarWhere</c>), and
+    /// (4) <c>SELECT</c> with a derived-table <c>Source</c> inside an <c>INNER JOIN</c> (<c>QSubqJoined</c>).
+    /// </summary>
+    private static string? TryRenderRq114SavedQuery(SavedQuery q)
+    {
+        const string line = "\r\n";
+        if (q.Family == QueryFamily.Union && q.DeclaredParameters.Count > 0)
+        {
+            QueryRow[] fragments = [.. q.Role(QueryAttributes.Source)];
+            if (fragments is not [{ Name2: "X7YZ_____1", Expression: { } first }, { Name2: "X7YZ_____2", Expression: { } second }]
+                || q.Rows.Any(r => r.Attribute is not (QueryAttributes.Start or QueryAttributes.End or QueryAttributes.Parameter or QueryAttributes.Type or QueryAttributes.Source or QueryAttributes.Options or QueryAttributes.OrderBy)))
+            {
+                return null;
+            }
+            QueryRow[] optRows = [.. q.Role(QueryAttributes.Options)];
+            if (optRows.Length > 1)
+            {
+                return null;
+            }
+            short opts = optRows.Length == 0 ? (short)0 : optRows[0].Flag ?? 0;
+            if ((opts & ~(OptionStar | OptionDistinct)) != 0)
+            {
+                return null;
+            }
+            var sb = new StringBuilder();
+            if (!TryAppendParameters(q.DeclaredParameters, sb))
+            {
+                return null;
+            }
+            string firstTrimmed = first.TrimEnd(' ');
+            string joiner = (opts & OptionDistinct) != 0 ? "UNION " : "UNION ALL ";
+            QueryRow[] orderRows = [.. q.Role(QueryAttributes.OrderBy)];
+            sb.Append(firstTrimmed);
+            if (!firstTrimmed.EndsWith('\n') && !firstTrimmed.EndsWith('\r'))
+            {
+                sb.Append(' ');
+            }
+            sb.Append(joiner).Append(orderRows.Length > 0 ? second.TrimEnd(' ') : second);
+            if (!TryAppendOrderBy(orderRows, sb))
+            {
+                return null;
+            }
+            sb.Append(';').Append(line);
+            return sb.ToString();
+        }
+
+        if (q.Family == QueryFamily.Update)
+        {
+            QueryRow[] joins = [.. q.Role(QueryAttributes.Join)];
+            QueryRow[] sources = [.. q.Role(QueryAttributes.Source)];
+            QueryRow[] outputs = [.. q.Role(QueryAttributes.Output)];
+            QueryRow[] optRows = [.. q.Role(QueryAttributes.Options)];
+            short opts = optRows.Length == 1 ? optRows[0].Flag ?? 0 : (short)0;
+            if (optRows.Length > 1
+                || (opts != 0 && opts != OptionDistinctRow)
+                || q.DeclaredParameters.Count > 0
+                || joins is not [{ Flag: 1 or 2, Name1: { } lKey, Name2: { } rKey, Expression: { } onExpr }]
+                || string.Equals(lKey, rKey, StringComparison.OrdinalIgnoreCase)
+                || sources.Length != 2
+                || sources.Any(s => s.Name1 is null || s.Name2 is not null || s.Expression is not null)
+                || !sources.Any(s => string.Equals(s.Name1, lKey, StringComparison.OrdinalIgnoreCase))
+                || !sources.Any(s => string.Equals(s.Name1, rKey, StringComparison.OrdinalIgnoreCase))
+                || outputs.Length == 0
+                || outputs.Any(o => o.Name2 is null || o.Expression is null || o.Name1 is not null || (o.Flag ?? 0) != 0))
+            {
+                return null;
+            }
+            string op = joins[0].Flag == 1 ? " INNER JOIN " : " LEFT JOIN ";
+            var sb = new StringBuilder();
+            sb.Append("UPDATE ");
+            if ((opts & OptionDistinctRow) != 0)
+            {
+                sb.Append("DISTINCTROW ");
+            }
+            sb.Append(QuoteRenderIdentifier(lKey)).Append(op).Append(QuoteRenderIdentifier(rKey)).Append(" ON ").Append(onExpr)
+              .Append(" SET ")
+              .AppendJoin(", ", outputs.Select(o => $"{QuoteRenderColumnTarget(o.Name2!)} = {o.Expression}"));
+            QueryRow[] whereRows = [.. q.Role(QueryAttributes.Where)];
+            if (whereRows.Length > 1)
+            {
+                return null;
+            }
+            if (whereRows.Length == 1 && whereRows[0].Expression is { } whereExpr)
+            {
+                sb.Append(line).Append("WHERE ").Append(whereExpr);
+            }
+            sb.Append(';').Append(line);
+            return sb.ToString();
+        }
+
+        if (q.Family == QueryFamily.Select)
+        {
+            QueryRow[] optRows = [.. q.Role(QueryAttributes.Options)];
+            if (optRows.Length > 1)
+            {
+                return null;
+            }
+            short opts = optRows.Length == 1 ? optRows[0].Flag ?? 0 : (short)0;
+            QueryRow[] outputs = [.. q.Role(QueryAttributes.Output)];
+            QueryRow[] sources = [.. q.Role(QueryAttributes.Source)];
+            QueryRow[] joins = [.. q.Role(QueryAttributes.Join)];
+            QueryRow[] whereRows = [.. q.Role(QueryAttributes.Where)];
+            QueryRow[] orderRows = [.. q.Role(QueryAttributes.OrderBy)];
+            if (whereRows.Length > 1
+                || q.DeclaredParameters.Count > 0
+                || q.Role(QueryAttributes.GroupBy).Any()
+                || q.Role(QueryAttributes.Having).Any()
+                || outputs.Length == 0
+                || outputs.Any(o => o.Expression is null || (o.Flag ?? 0) != 0 || o.Name2 is not null))
+            {
+                return null;
+            }
+            if (opts == OptionStar
+                && joins.Length == 0
+                && sources is [{ Name1: { } tableName, Name2: null, Expression: null }])
+            {
+                foreach (QueryRow o in outputs)
+                {
+                    if (o.Expression is { } expr && expr.EndsWith(".*", StringComparison.Ordinal))
+                    {
+                        if (o.Name1 is not null
+                            || expr.Length <= 2
+                            || !string.Equals(expr[..^2], tableName, StringComparison.OrdinalIgnoreCase))
+                        {
+                            return null;
+                        }
+                    }
+                }
+                var sb = new StringBuilder();
+                sb.Append("SELECT ");
+                for (int i = 0; i < outputs.Length; i++)
+                {
+                    if (i > 0)
+                    {
+                        sb.Append(", ");
+                    }
+                    sb.Append(outputs[i].Name1 is { } alias ? $"{outputs[i].Expression} AS {QuoteRenderIdentifier(alias)}" : outputs[i].Expression);
+                }
+                sb.Append(", *").Append(line).Append("FROM ").Append(QuoteRenderIdentifier(tableName));
+                if (whereRows.Length == 1 && whereRows[0].Expression is { } whereExpr)
+                {
+                    sb.Append(line).Append("WHERE ").Append(whereExpr);
+                }
+                if (!TryAppendOrderBy(orderRows, sb))
+                {
+                    return null;
+                }
+                sb.Append(';').Append(line);
+                return sb.ToString();
+            }
+            if (opts == 0
+                && joins is [{ Flag: 1, Name1: { } jl, Name2: { } jr, Expression: { } jon }]
+                && !string.Equals(jl, jr, StringComparison.OrdinalIgnoreCase)
+                && sources.Length == 2
+                && sources.Any(s => s.Name1 is null && s.Name2 is not null && s.Expression is not null))
+            {
+                string? FormatLeaf(string key)
+                {
+                    foreach (QueryRow s in sources)
+                    {
+                        string skey = s.Name2 ?? s.Name1 ?? "";
+                        if (string.Equals(skey, key, StringComparison.OrdinalIgnoreCase))
+                        {
+                            return s.Name1 is null
+                                ? $"({s.Expression})  AS {QuoteRenderIdentifier(s.Name2!)}"
+                                : s.Name2 is { } alias ? $"{QuoteRenderIdentifier(s.Name1)} AS {QuoteRenderIdentifier(alias)}" : QuoteRenderIdentifier(s.Name1);
+                        }
+                    }
+                    return null;
+                }
+                if (FormatLeaf(jl) is not { } leftSql || FormatLeaf(jr) is not { } rightSql)
+                {
+                    return null;
+                }
+                var sb = new StringBuilder();
+                sb.Append("SELECT ");
+                for (int i = 0; i < outputs.Length; i++)
+                {
+                    if (i > 0)
+                    {
+                        sb.Append(", ");
+                    }
+                    sb.Append(outputs[i].Name1 is { } alias ? $"{outputs[i].Expression} AS {QuoteRenderIdentifier(alias)}" : outputs[i].Expression);
+                }
+                sb.Append(line).Append("FROM ").Append(leftSql).Append(" INNER JOIN ").Append(rightSql).Append(" ON ").Append(jon);
+                if (whereRows.Length == 1 && whereRows[0].Expression is { } whereExpr)
+                {
+                    sb.Append(line).Append("WHERE ").Append(whereExpr);
+                }
+                if (!TryAppendOrderBy(orderRows, sb))
+                {
+                    return null;
+                }
+                sb.Append(';').Append(line);
+                return sb.ToString();
+            }
+        }
+        return null;
+    }
+
+    private static string QuoteRenderIdentifier(string name)
+    {
+        if (name.Length == 0 || (name.Length >= 2 && name[0] == '[' && name[^1] == ']' && !name.AsSpan(1, name.Length - 2).Contains(']')))
+        {
+            return name;
+        }
+        if (!(char.IsLetter(name[0]) || name[0] == '_')
+            || ReservedSqlKeywords.Contains(name)
+            || string.Equals(name, "SECTION", StringComparison.OrdinalIgnoreCase))
+        {
+            return $"[{name}]";
+        }
+        foreach (char c in name)
+        {
+            bool valid = char.IsLetterOrDigit(c)
+                || c == '_'
+                || (c > 0x7F && !char.IsWhiteSpace(c) && !char.IsControl(c));
+            if (!valid)
+            {
+                return $"[{name}]";
+            }
+        }
+        return name;
+    }
+
+    private static string QuoteRenderColumnTarget(string name)
+    {
+        if (name.Length >= 2 && name[0] == '[' && name[^1] == ']' && !name.AsSpan(1, name.Length - 2).Contains(']'))
+        {
+            return name;
+        }
+        int dot = name.IndexOf('.');
+        if (dot > 0 && dot < name.Length - 1)
+        {
+            return $"{QuoteRenderIdentifier(name[..dot])}.{QuoteRenderIdentifier(name[(dot + 1)..])}";
+        }
+        return QuoteRenderIdentifier(name);
+    }
+
+    private static bool TryAppendParameters(IReadOnlyList<CalcDb.Catalog.QueryParameter> declared, StringBuilder sb)
+    {
+        sb.Append("PARAMETERS ");
+        for (int i = 0; i < declared.Count; i++)
+        {
+            CalcDb.Catalog.QueryParameter p = declared[i];
+            string? typeName = p.NativeType switch
+            {
+                0 => "Value",
+                NativeTypes.Boolean => "Bit",
+                NativeTypes.Byte => "Byte",
+                NativeTypes.Integer => "Short",
+                NativeTypes.Long => "Long",
+                NativeTypes.Currency => "Currency",
+                NativeTypes.Double => "IEEEDouble",
+                NativeTypes.DateTime => "DateTime",
+                NativeTypes.Text => "Text",
+                NativeTypes.BigInt => "BigInt",
+                NativeTypes.ExtendedDateTime => "DateTime2",
+                _ => null,
+            };
+            if (typeName is null)
+            {
+                return false;
+            }
+            sb.Append(i == 0 ? "" : ", ").Append(QuoteRenderIdentifier(p.Name)).Append(' ').Append(typeName);
+            if (p.NativeType == NativeTypes.Text)
+            {
+                int size = p.TextSize is > 0 and int s ? s : 255;
+                sb.Append(" ( ").Append(size).Append(" )");
+            }
+        }
+        sb.Append(";\r\n");
+        return true;
+    }
+
+    private static bool TryAppendOrderBy(QueryRow[] orderRows, StringBuilder sb)
+    {
+        if (orderRows.Length == 0)
+        {
+            return true;
+        }
+        sb.Append("\r\nORDER BY ");
+        for (int i = 0; i < orderRows.Length; i++)
+        {
+            QueryRow t = orderRows[i];
+            bool desc = t.Name1 is "D" or "d";
+            if (t.Expression is null || (t.Name1 is not null && !desc))
+            {
+                return false;
+            }
+            sb.Append(t.Expression).Append(desc ? " DESC" : "");
+            if (i < orderRows.Length - 1)
+            {
+                sb.Append(desc ? " , " : ", ");
+            }
+        }
+        return true;
     }
 
     private static QueryDefinitionCompilation? ValidateSingleSource(SelectSyntax select, out string? tableName)

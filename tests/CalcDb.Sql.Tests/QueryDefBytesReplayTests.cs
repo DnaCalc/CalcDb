@@ -479,9 +479,9 @@ public sealed class QueryDefBytesReplayTests
     }
 
     // Multi-col GROUP BY, RIGHT JOIN, Currency/Double/Bit/DateTime/Value PARAMETERS, and unaliased TRANSFORM
-    // are now admitted per evidence/r-q75-lab-ready-gate/createquerydef-params-joins-groupby-accdb (0d71580177.a1).
+    // are now admitted per evidence/r-q75-lab-ready-gate/createquerydef-params-joins-groupby-accdb (0d71580177.a1);
+    // DAO ACCDB SELECT ... HAVING without GROUP BY is now admitted per evidence/r-q114-engine-edges/querydef-complex-shapes-accdb (e2b8846bfb.a1 QHavingNoGroup).
     [Theory]
-    [InlineData("SELECT ID FROM T HAVING Count(ID) > 1", "NotModelled.QueryDefHaving")]
     // Comma-joined multi-table FROM and aliased parenthesized derived-table FROM are now admitted per
     // evidence/r-q81-ready-gate/createquerydef-aliased-join-and-derived-from-accdb (f35ce21199.a1);
     // mixed comma+JOIN and unaliased derived-table FROM remain refused by name.

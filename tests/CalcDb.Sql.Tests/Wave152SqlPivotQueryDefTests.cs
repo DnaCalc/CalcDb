@@ -303,10 +303,10 @@ public sealed class Wave152SqlPivotQueryDefTests
             expectedRows: ["g1|2|1|NULL", "g2|NULL|7|NULL"]);
     }
 
+    // DAO ACCDB crosstab with Long/Text(n) PARAMETERS and PIVOT IN is now admitted per
+    // evidence/r-q114-engine-edges/querydef-complex-shapes-accdb (e2b8846bfb.a1 QCrosstabParams);
+    // DateTime/Value/spaced-bracket/form-path PARAMETERS, mixed/empty/non-text PIVOT IN, and ADO DDL stay refused.
     [Theory]
-    [InlineData("PARAMETERS pMin Long; TRANSFORM Sum(Amt) AS SA SELECT Grp FROM S WHERE Amt >= pMin GROUP BY Grp PIVOT Piv IN ('a', 'b');", false, "NotModelled.QueryDefPivotIn")]
-    [InlineData("PARAMETERS p1 Long, p2 Long; TRANSFORM Sum(Amt) AS SA SELECT Grp FROM S WHERE Amt >= p1 AND Amt <= p2 GROUP BY Grp PIVOT Piv;", false, "NotModelled.QueryDefCrosstabParameters")]
-    [InlineData("PARAMETERS pText Text(10); TRANSFORM Sum(Amt) AS SA SELECT Grp FROM S WHERE Grp = pText GROUP BY Grp PIVOT Piv;", false, "NotModelled.QueryDefCrosstabParameters")]
     [InlineData("PARAMETERS pDt DateTime; TRANSFORM Sum(Amt) AS SA SELECT Grp FROM S GROUP BY Grp PIVOT Piv;", false, "NotModelled.QueryDefCrosstabParameters")]
     [InlineData("PARAMETERS pVal Value; TRANSFORM Sum(Amt) AS SA SELECT Grp FROM S GROUP BY Grp PIVOT Piv;", false, "NotModelled.QueryDefCrosstabParameters")]
     [InlineData("PARAMETERS [p Min] Long; TRANSFORM Sum(Amt) AS SA SELECT Grp FROM S WHERE Amt >= [p Min] GROUP BY Grp PIVOT Piv;", false, "NotModelled.QueryDefCrosstabParameters")]

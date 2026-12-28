@@ -48,6 +48,9 @@ public interface ISqlSchemaDatabase : ISqlActionDatabase
 
     /// <summary>Database header sort order for DDL field-name collation checks, or null when only <see cref="ISqlDatabase.Context"/> is known.</summary>
     TextSortOrder? SchemaSortOrder => null;
+
+    /// <summary>Database page cache used for live <c>LargeCapable -&gt; LargeActive</c> auto-seal on <c>DAO 3049</c> DDL crossing (<c>A-04 §4.3</c>), or null when unavailable.</summary>
+    CalcDb.Storage.PageCache? SchemaCache => null;
 }
 
 /// <summary>The typed <see cref="SchemaWriter"/> operations that <see cref="DdlBinder"/> can lower to.</summary>
@@ -3432,6 +3435,14 @@ public static class DdlExecutor
             outcome.Accepted.Detail ?? outcome.Accepted.Open.ToString()));
     }
 
+    public static bool IsSchemaDatabaseSizeLimit(SchemaOutcome outcome) =>
+        outcome.Accepted.Error is { Number: MutationError.DatabaseSizeLimit }
+        || outcome.Refused is { Error: MutationError.DatabaseSizeLimit }
+        || (outcome.Refused is { Error: null, NotWritten: { } notWritten }
+            && notWritten.Contains("(DAO 3049;", StringComparison.Ordinal))
+        || (outcome.Accepted.Detail is { } acceptDetail
+            && acceptDetail.Contains("(DAO 3049;", StringComparison.Ordinal));
+
     /// <summary>Execute a bound SQL DDL plan through <see cref="SchemaWriter"/>.</summary>
     public static ActionOutcome Execute(
         BoundDdl plan,
@@ -3548,26 +3559,65 @@ public static class DdlExecutor
                 multiOutcome.Accepted.Detail ?? multiOutcome.Accepted.Open.ToString()));
         }
 
-        SchemaOutcome outcome = plan.Kind switch
+        SchemaOutcome RunDdl(SchemaWriter activeWriter) => plan.Kind switch
         {
-            BoundDdlKind.CreateTable => writer.CreateTable(database.Workspace, plan.CreateTable!, schemaDb.NowDateBits(), schemaDb.NowDateBits(), acceptsError),
-            BoundDdlKind.CreateIndex => writer.CreateIndex(database.Workspace, plan.CreateIndex!, schemaDb.NowDateBits(), acceptsError),
-            BoundDdlKind.DropTable => writer.DropTable(database.Workspace, plan.DropTable!),
-            BoundDdlKind.AddCheckConstraint => writer.AddCheckConstraint(database.Workspace, plan.AddCheckConstraint!, schemaDb.NowDateBits(), schemaDb.NowDateBits()),
-            BoundDdlKind.AddForeignKey => writer.AddForeignKey(database.Workspace, plan.AddForeignKey!, schemaDb.NowDateBits(), schemaDb.NowDateBits()),
-            BoundDdlKind.AlterAddColumn => writer.AlterAddColumn(database.Workspace, plan.AlterAddColumn!, schemaDb.NowDateBits(), acceptsError),
-            BoundDdlKind.AlterModifyColumn => writer.AlterModifyColumn(
+            BoundDdlKind.CreateTable => activeWriter.CreateTable(database.Workspace, plan.CreateTable!, schemaDb.NowDateBits(), schemaDb.NowDateBits(), acceptsError),
+            BoundDdlKind.CreateIndex => activeWriter.CreateIndex(database.Workspace, plan.CreateIndex!, schemaDb.NowDateBits(), acceptsError),
+            BoundDdlKind.DropTable => activeWriter.DropTable(database.Workspace, plan.DropTable!),
+            BoundDdlKind.AddCheckConstraint => activeWriter.AddCheckConstraint(database.Workspace, plan.AddCheckConstraint!, schemaDb.NowDateBits(), schemaDb.NowDateBits()),
+            BoundDdlKind.AddForeignKey => activeWriter.AddForeignKey(database.Workspace, plan.AddForeignKey!, schemaDb.NowDateBits(), schemaDb.NowDateBits()),
+            BoundDdlKind.AlterAddColumn => activeWriter.AlterAddColumn(database.Workspace, plan.AlterAddColumn!, schemaDb.NowDateBits(), acceptsError),
+            BoundDdlKind.AlterModifyColumn => activeWriter.AlterModifyColumn(
                 database.Workspace,
                 plan.AlterModifyColumn! with { RuleBinder = new ExpressionRuleBinder(database.Context) },
                 schemaDb.NowDateBits()),
-            BoundDdlKind.AlterDropColumn => writer.AlterDropColumn(database.Workspace, plan.AlterDropColumn!, schemaDb.NowDateBits()),
-            BoundDdlKind.DropIndex => writer.DropIndex(database.Workspace, plan.DropIndex!, schemaDb.NowDateBits()),
-            BoundDdlKind.DropForeignKey => writer.DeleteRelation(database.Workspace, plan.DropForeignKey!, schemaDb.NowDateBits()),
-            BoundDdlKind.DropCheckConstraint => writer.DropCheckConstraint(database.Workspace, plan.DropCheckConstraint!, schemaDb.NowDateBits()),
-            BoundDdlKind.CreateQuery => writer.CreateQueryDef(database.Workspace, plan.CreateQuery!, schemaDb.NowDateBits(), schemaDb.NowDateBits(), out _),
-            BoundDdlKind.DropQuery => writer.DeleteQueryDef(database.Workspace, plan.DropQueryName!, out _, isAdoDdl: true),
+            BoundDdlKind.AlterDropColumn => activeWriter.AlterDropColumn(database.Workspace, plan.AlterDropColumn!, schemaDb.NowDateBits()),
+            BoundDdlKind.DropIndex => activeWriter.DropIndex(database.Workspace, plan.DropIndex!, schemaDb.NowDateBits()),
+            BoundDdlKind.DropForeignKey => activeWriter.DeleteRelation(database.Workspace, plan.DropForeignKey!, schemaDb.NowDateBits()),
+            BoundDdlKind.DropCheckConstraint => activeWriter.DropCheckConstraint(database.Workspace, plan.DropCheckConstraint!, schemaDb.NowDateBits()),
+            BoundDdlKind.CreateQuery => activeWriter.CreateQueryDef(database.Workspace, plan.CreateQuery!, schemaDb.NowDateBits(), schemaDb.NowDateBits(), out _),
+            BoundDdlKind.DropQuery => activeWriter.DeleteQueryDef(database.Workspace, plan.DropQueryName!, out _, isAdoDdl: true),
             _ => new SchemaOutcome(new SchemaRefusal(null, plan.Kind.ToString()), default, 0),
         };
+
+        SchemaOutcome outcome = RunDdl(writer);
+        if (!outcome.Succeeded
+            && !outcome.PublishedAny
+            && IsSchemaDatabaseSizeLimit(outcome))
+        {
+            var sizeErr = new MutationError(MutationError.DatabaseSizeLimit, MutationErrorSource.Database);
+            if (database.Workspace.TryAutoSealOnSizeLimit(schemaDb.SchemaCache, sizeErr, out MutationError? sealErr, out MutationOpen sealOpen, out string? sealDetail))
+            {
+                if (schemaDb.OpenSchemaWriter(out string? retryWriterFailure) is { } retryWriter)
+                {
+                    outcome = RunDdl(retryWriter);
+                }
+                else
+                {
+                    return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.SchemaWriter", retryWriterFailure ?? "SchemaWriter unavailable after Large-File Mode auto-seal"));
+                }
+            }
+            else if (sealErr is { } deniedSeal)
+            {
+                return ActionOutcome.Fail(SqlFailure.Ace(SqlPhase.Execute, deniedSeal.Number, deniedSeal.Describe()));
+            }
+            else if (sealOpen != MutationOpen.None)
+            {
+                return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, $"NotModelled.Edit.{sealOpen}", sealDetail ?? sealOpen.ToString()));
+            }
+            else
+            {
+                return ActionOutcome.Fail(SqlFailure.Ace(SqlPhase.Execute, sizeErr.Number, sizeErr.Describe()));
+            }
+            if (!outcome.Succeeded && IsSchemaDatabaseSizeLimit(outcome))
+            {
+                if (outcome.PublishedAny)
+                {
+                    schemaDb.OnSchemaPublished(outcome.ExtentPages);
+                }
+                return ActionOutcome.Fail(SqlFailure.Ace(SqlPhase.Execute, sizeErr.Number, sizeErr.Describe()));
+            }
+        }
 
         if (outcome.PublishedAny || outcome.Succeeded)
         {

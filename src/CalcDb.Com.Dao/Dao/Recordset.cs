@@ -2481,7 +2481,10 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         bool updateSucceeded = false;
         try
         {
-            outcome = frame.Update(type, force);
+            outcome = Database.Workspace.Transactions.RetryUpdateWithAutoSeal(
+                frame.Table.Writer?.File,
+                frame.Update(type, force),
+                () => frame.Update(type, force));
             result = EditPublication.Of(outcome, Database);
             updateSucceeded = result.Failure is null && frame.Mode == EditMode.None;
         }
@@ -3140,7 +3143,11 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             return unpublished;
         }
         byte[]? deletedBookmark = RecordsetType == 2 ? Cursor.GetBookmark(out _) : null;
-        CallResult result = EditPublication.Of(frame.Delete(), Database);
+        UpdateOutcome deleteOutcome = Database.Workspace.Transactions.RetryUpdateWithAutoSeal(
+            frame.Table.Writer?.File,
+            frame.Delete(),
+            frame.Delete);
+        CallResult result = EditPublication.Of(deleteOutcome, Database);
         if (result.Failure is null)
         {
             _frameMayHaveDeferredCounts = true;

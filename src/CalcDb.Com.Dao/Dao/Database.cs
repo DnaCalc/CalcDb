@@ -4133,7 +4133,11 @@ internal sealed unsafe class DatabaseObject : DaoObject
         }
         // r-q15-ddl-open/date-create-vs-append: both DateCreate and DateUpdate record the Append timestamp.
         ulong appendBits = SchemaWriter.DateBits(DateTime.Now);
-        SchemaOutcome outcome = writer.CreateTable(workspace, request, appendBits, appendBits);
+        SchemaOutcome outcome = RunSchemaWithAutoSealRetry(workspace, writer, w => w.CreateTable(workspace, request, appendBits, appendBits), "TableDefs.Append", out CallResult? autoSealFail);
+        if (autoSealFail is { } sealFail)
+        {
+            return sealFail;
+        }
         if (outcome.Refused is { } refused)
         {
             if (outcome.PublishedAny && SchemaPublished(outcome.ExtentPages) is { } staleRefused)
@@ -4282,10 +4286,19 @@ internal sealed unsafe class DatabaseObject : DaoObject
         IMutationRuleBinder? addFieldRuleBinder = newField.Expression is not null
             ? (_overlayRuleBinder ??= new ExpressionRuleBinder(CreateExpressionContext(ExpressionUse.Query)))
             : null;
-        SchemaOutcome outcome = writer.AddField(
+        SchemaOutcome outcome = RunSchemaWithAutoSealRetry(
             workspace,
-            new AddFieldRequest(tableDef.Name, newField, SchemaRoute.Dao, RuleBinder: addFieldRuleBinder),
-            SchemaWriter.DateBits(DateTime.Now));
+            writer,
+            w => w.AddField(
+                workspace,
+                new AddFieldRequest(tableDef.Name, newField, SchemaRoute.Dao, RuleBinder: addFieldRuleBinder),
+                SchemaWriter.DateBits(DateTime.Now)),
+            "Fields.Append",
+            out CallResult? autoSealFail);
+        if (autoSealFail is { } sealFail)
+        {
+            return sealFail;
+        }
         if (outcome.Refused is { } refused)
         {
             if (outcome.PublishedAny && SchemaPublished(outcome.ExtentPages) is { } staleRefused)
@@ -4587,7 +4600,16 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 "appending a draft Index after Primary = True; Unique = False without setting Required is not recorded"));
         }
         NewIndex newIndex = index.ToNewIndex();
-        SchemaOutcome outcome = writer.CreateIndex(workspace, new CreateIndexRequest(tableDef.Name, newIndex, SchemaRoute.Dao), SchemaWriter.DateBits(DateTime.Now));
+        SchemaOutcome outcome = RunSchemaWithAutoSealRetry(
+            workspace,
+            writer,
+            w => w.CreateIndex(workspace, new CreateIndexRequest(tableDef.Name, newIndex, SchemaRoute.Dao), SchemaWriter.DateBits(DateTime.Now)),
+            "Indexes.Append",
+            out CallResult? autoSealFail);
+        if (autoSealFail is { } sealFail)
+        {
+            return sealFail;
+        }
         if (outcome.Refused is { } refused)
         {
             if (outcome.PublishedAny && SchemaPublished(outcome.ExtentPages) is { } staleRefused)
@@ -6162,7 +6184,11 @@ internal sealed unsafe class DatabaseObject : DaoObject
         }
         ulong nowBits = SchemaWriter.DateBits(DateTime.Now);
         var request = new UpdateQueryDefSqlRequest(existing.Name, compiled.Family, compiled.Rows!);
-        SchemaOutcome outcome = writer.UpdateQueryDefSql(workspace, request, nowBits);
+        SchemaOutcome outcome = RunSchemaWithAutoSealRetry(workspace, writer, w => w.UpdateQueryDefSql(workspace, request, nowBits), "QueryDef.SQL put", out CallResult? autoSealFail);
+        if (autoSealFail is { } sealFail)
+        {
+            return sealFail;
+        }
         if (outcome.Refused is { } refused)
         {
             if (outcome.PublishedAny && SchemaPublished(outcome.ExtentPages) is { } staleRefused)
@@ -6473,7 +6499,17 @@ internal sealed unsafe class DatabaseObject : DaoObject
 
         ulong nowBits = SchemaWriter.DateBits(DateTime.Now);
         var request = new CreateQueryDefRequest(name, compiled.Family, compiled.Rows!);
-        SchemaOutcome outcome = writer.CreateQueryDef(workspace, request, nowBits, nowBits, out int createdObjectId);
+        int createdObjectId = 0;
+        SchemaOutcome outcome = RunSchemaWithAutoSealRetry(
+            workspace,
+            writer,
+            w => w.CreateQueryDef(workspace, request, nowBits, nowBits, out createdObjectId),
+            "CreateQueryDef",
+            out CallResult? autoSealFail);
+        if (autoSealFail is { } sealFail)
+        {
+            return sealFail;
+        }
         if (outcome.Refused is { } refused)
         {
             if (outcome.PublishedAny && SchemaPublished(outcome.ExtentPages) is { } staleRefused)
@@ -6688,7 +6724,12 @@ internal sealed unsafe class DatabaseObject : DaoObject
         }
         ulong createdBits = SchemaWriter.DateBits(draft.Created);
         ulong updatedBits = SchemaWriter.DateBits(DateTime.Now);
-        SchemaOutcome outcome = writer.AddForeignKey(workspace, request, createdBits, updatedBits, out string? missingTable);
+        string? missingTable = null;
+        SchemaOutcome outcome = RunSchemaWithAutoSealRetry(workspace, writer, w => w.AddForeignKey(workspace, request, createdBits, updatedBits, out missingTable), "Relations.Append", out CallResult? autoSealFail);
+        if (autoSealFail is { } sealFail)
+        {
+            return sealFail;
+        }
         if (outcome.Refused is { } refused)
         {
             if (outcome.PublishedAny && SchemaPublished(outcome.ExtentPages) is { } staleRefused)
@@ -7942,6 +7983,55 @@ internal sealed unsafe class DatabaseObject : DaoObject
         return true;
     }
 
+    private SchemaOutcome RunSchemaWithAutoSealRetry(
+        TransactionCoordinator workspace,
+        SchemaWriter writer,
+        Func<SchemaWriter, SchemaOutcome> run,
+        string operationName,
+        out CallResult? failure)
+    {
+        failure = null;
+        SchemaOutcome outcome = run(writer);
+        if (!outcome.Succeeded
+            && !outcome.PublishedAny
+            && DdlExecutor.IsSchemaDatabaseSizeLimit(outcome))
+        {
+            var sizeErr = new MutationError(MutationError.DatabaseSizeLimit, MutationErrorSource.Database);
+            if (workspace.TryAutoSealOnSizeLimit(Cache, sizeErr, out MutationError? sealErr, out MutationOpen sealOpen, out string? sealDetail))
+            {
+                if (OpenSchemaWriter(out string? retryWriterFailure) is { } retryWriter)
+                {
+                    outcome = run(retryWriter);
+                    if (!outcome.Succeeded && DdlExecutor.IsSchemaDatabaseSizeLimit(outcome))
+                    {
+                        if (outcome.PublishedAny && SchemaPublished(outcome.ExtentPages) is { } staleRetry)
+                        {
+                            failure = CallResult.Fail(Failure.NotImplemented(staleRetry));
+                            return outcome;
+                        }
+                        failure = Fail(sizeErr.Number, sizeErr.Describe());
+                    }
+                    return outcome;
+                }
+                failure = CallResult.Fail(Failure.NotImplemented($"{operationName}: {retryWriterFailure}"));
+                return outcome;
+            }
+            if (sealErr is { } deniedSeal)
+            {
+                failure = Fail(deniedSeal.Number, deniedSeal.Describe());
+                return outcome;
+            }
+            if (sealOpen != MutationOpen.None)
+            {
+                failure = EditPublication.Open(sealOpen, sealDetail);
+                return outcome;
+            }
+            failure = Fail(sizeErr.Number, sizeErr.Describe());
+            return outcome;
+        }
+        return outcome;
+    }
+
     private static bool HasAccdbOnlyCreateQueryDefShape(
         QueryDefinitionCompilation compiled,
         out string? refusalName,
@@ -7993,11 +8083,34 @@ internal sealed unsafe class DatabaseObject : DaoObject
             }
         }
         if (compiled.Family == QueryFamily.Select
-            && rows.Any(static r => r.Attribute == QueryAttributes.Options && ((r.Flag ?? 0) & 0x0001) != 0)
-            && rows.Any(static r => r.Attribute == QueryAttributes.Output && r.Expression is { } e && e.EndsWith(".*", StringComparison.Ordinal)))
+            && rows.Any(static r => r.Attribute == QueryAttributes.Having)
+            && !rows.Any(static r => r.Attribute == QueryAttributes.GroupBy))
+        {
+            refusalName = "NotModelled.QueryDefHaving";
+            refusalDetail = "SELECT ... HAVING without GROUP BY is only recorded for ACCDB CreateQueryDef in evidence/r-q114-engine-edges/querydef-complex-shapes-accdb";
+            return true;
+        }
+        if (compiled.Family == QueryFamily.Union
+            && rows.Any(static r => r.Attribute == QueryAttributes.Parameter))
+        {
+            refusalName = "NotModelled.QueryDefUnionParameters";
+            refusalDetail = "UNION with PARAMETERS is only recorded for ACCDB CreateQueryDef in evidence/r-q114-engine-edges/querydef-complex-shapes-accdb";
+            return true;
+        }
+        if (compiled.Family == QueryFamily.Select
+            && ((rows.Any(static r => r.Attribute == QueryAttributes.Options && ((r.Flag ?? 0) & 0x0001) != 0)
+                    && rows.Any(static r => r.Attribute == QueryAttributes.Output))
+                || rows.Any(static r => r.Attribute == QueryAttributes.Output && r.Expression is { } e && e.EndsWith(".*", StringComparison.Ordinal))))
         {
             refusalName = "NotModelled.QueryDefMixedStar";
-            refusalDetail = "SELECT T.*, * is only recorded for ACCDB CreateQueryDef in evidence/r-q84-ready-gate/createquerydef-multi-groupby-update-distinctrow-and-diamond-join-accdb";
+            refusalDetail = "mixed * / table.* SELECT is only recorded for ACCDB CreateQueryDef in r-q84 and r-q114";
+            return true;
+        }
+        if (compiled.Family == QueryFamily.Select
+            && rows.Any(static r => r.Attribute == QueryAttributes.Source && r.Name1 is null))
+        {
+            refusalName = "NotModelled.QueryDefSubquery";
+            refusalDetail = "derived-table FROM is only recorded for ACCDB CreateQueryDef in r-q81 and r-q114";
             return true;
         }
         List<QueryRow> joinRows = [.. rows.Where(static r => r.Attribute == QueryAttributes.Join)];
@@ -8150,7 +8263,11 @@ internal sealed unsafe class DatabaseObject : DaoObject
         }
         ulong nowBits = SchemaWriter.DateBits(DateTime.Now);
         var request = new UpdateQueryDefSqlRequest(existing.Name, compiled.Family, compiled.Rows!);
-        SchemaOutcome outcome = writer.UpdateQueryDefSql(workspace, request, nowBits);
+        SchemaOutcome outcome = RunSchemaWithAutoSealRetry(workspace, writer, w => w.UpdateQueryDefSql(workspace, request, nowBits), "QueryDef.Connect put", out CallResult? autoSealFail);
+        if (autoSealFail is { } sealFail)
+        {
+            return sealFail;
+        }
         if (outcome.Refused is { } refused)
         {
             if (outcome.PublishedAny && SchemaPublished(outcome.ExtentPages) is { } staleRefused)
