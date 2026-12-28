@@ -266,6 +266,63 @@ public static class DataPages
     }
 
     /// <summary>
+    /// Zero-copy read-only validation of deleting one ordinary (non-overflow) slot in place (Wave 19A): mirrors
+    /// <see cref="TryDeleteSlot"/> and <see cref="IsEmpty"/> without copying the 4 KiB page or shifting row bytes.
+    /// </summary>
+    public static bool CanDeleteSlot(ReadOnlySpan<byte> page, int slot, FormatDescriptor d, out bool emptiesPage, out string? failure, bool lval = false)
+    {
+        DataPageRules r = d.DataPage;
+        emptiesPage = false;
+        failure = null;
+        if (page.Length != d.PageSize || page[r.Kind.Offset] != 0x01 || IsLvalPage(page, d) != lval)
+        {
+            failure = lval ? "page is not an LVAL page" : "page is not an ordinary data page";
+            return false;
+        }
+        SlotView? targetView = CheckedSlot(page, slot, d, out failure);
+        if (targetView is not { } target)
+        {
+            return false;
+        }
+        if (target.Deleted)
+        {
+            failure = $"slot {slot} is already deleted";
+            return false;
+        }
+        if (target.Overflow)
+        {
+            failure = $"slot {slot} is an overflow row: overflow-body delete is not written yet";
+            return false;
+        }
+        int count = (int)r.RowCount.Read(page);
+        int minStart = d.PageSize;
+        bool hasOtherLive = false;
+        for (int i = 0; i < count; i++)
+        {
+            SlotView? s = CheckedSlot(page, i, d, out failure);
+            if (s is null)
+            {
+                return false;
+            }
+            SlotView sv = s.Value;
+            minStart = sv.Start;
+            if (i != slot && (!sv.Deleted || !sv.Overflow || sv.Length != 0))
+            {
+                hasOtherLive = true;
+            }
+        }
+        int directoryEnd = r.SlotBase + (count * r.SlotEntryBytes);
+        int free = (int)r.FreeCount.Read(page);
+        if (free != minStart - directoryEnd)
+        {
+            failure = $"data page FreeCount {free} does not match free gap {minStart - directoryEnd}";
+            return false;
+        }
+        emptiesPage = !hasOtherLive;
+        return true;
+    }
+
+    /// <summary>
     /// Whether an ordinary data page (or an LVAL page when <paramref name="lval"/> is true) holds no live row, overflow
     /// root or overflow target (every slot is a deleted zero-length slot). Used by delete compilation to detect an
     /// emptied page.

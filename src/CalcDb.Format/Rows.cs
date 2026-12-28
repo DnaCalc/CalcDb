@@ -1,3 +1,6 @@
+using System.Buffers.Binary;
+using System.Runtime.CompilerServices;
+
 namespace CalcDb.Format;
 
 /// <summary>The outcome of reading one field's bytes (II-04 §4.1).</summary>
@@ -169,6 +172,89 @@ public readonly record struct EncodedField(bool IsNull, bool Boolean = false, by
 }
 
 /// <summary>
+/// Allocation-free row-encoding input for <see cref="RowEncoder.TryEncode(TableDefinition, ReadOnlySpan{EncodedFieldInput}, FormatDescriptor, out byte[]?, out string?, bool)"/>
+/// that stores 1..16-byte fixed payloads inline while keeping <see cref="EncodedField"/>'s public record API untouched (Wave 19B).
+/// </summary>
+public readonly struct EncodedFieldInput
+{
+    private readonly ulong _inline0;
+    private readonly ulong _inline1;
+    private readonly byte _inlineLen;
+
+    public bool IsNull { get; }
+    public bool Boolean { get; }
+    public byte[]? Bytes { get; }
+
+    private EncodedFieldInput(bool isNull, bool boolean, byte[]? bytes, ulong inline0, ulong inline1, byte inlineLen)
+    {
+        IsNull = isNull;
+        Boolean = boolean;
+        Bytes = bytes;
+        _inline0 = inline0;
+        _inline1 = inline1;
+        _inlineLen = inlineLen;
+    }
+
+    public bool HasInlineBytes => _inlineLen > 0;
+
+    public bool HasBytes => _inlineLen > 0 || Bytes is not null;
+
+    public int ByteLength => _inlineLen > 0 ? _inlineLen : (Bytes?.Length ?? 0);
+
+    public void CopyBytesTo(Span<byte> destination)
+    {
+        if (_inlineLen > 0)
+        {
+            Span<byte> tmp = stackalloc byte[16];
+            BinaryPrimitives.WriteUInt64LittleEndian(tmp, _inline0);
+            BinaryPrimitives.WriteUInt64LittleEndian(tmp[8..], _inline1);
+            tmp[.._inlineLen].CopyTo(destination);
+            return;
+        }
+        if (Bytes is { Length: > 0 } bytes)
+        {
+            bytes.AsSpan().CopyTo(destination);
+        }
+    }
+
+    public static EncodedFieldInput Null { get; } = new(true, false, null, 0, 0, 0);
+
+    /// <summary>A Null fixed field whose existing fixed-area bytes stay in place across a rewrite (R-FMT-2 r-q36).</summary>
+    public static EncodedFieldInput PreservedNull(byte[] fixedBytes) => new(true, false, fixedBytes, 0, 0, 0);
+
+    public static EncodedFieldInput OfBoolean(bool value) => new(false, value, null, 0, 0, 0);
+
+    public static EncodedFieldInput OfBytes(byte[] bytes) => new(false, false, bytes, 0, 0, 0);
+
+    /// <summary>Zero-allocation encoded payload for 1..16-byte fixed fields (Wave 19B).</summary>
+    public static EncodedFieldInput OfInlineBytes(ReadOnlySpan<byte> bytes)
+    {
+        if (bytes.IsEmpty)
+        {
+            return new EncodedFieldInput(false, false, [], 0, 0, 0);
+        }
+        if (bytes.Length > 16)
+        {
+            return new EncodedFieldInput(false, false, bytes.ToArray(), 0, 0, 0);
+        }
+        Span<byte> tmp = stackalloc byte[16];
+        tmp.Clear();
+        bytes.CopyTo(tmp);
+        return new EncodedFieldInput(
+            false,
+            false,
+            null,
+            BinaryPrimitives.ReadUInt64LittleEndian(tmp),
+            BinaryPrimitives.ReadUInt64LittleEndian(tmp[8..]),
+            (byte)bytes.Length);
+    }
+
+    public static EncodedFieldInput From(EncodedField field) => new(field.IsNull, field.Boolean, field.Bytes, 0, 0, 0);
+
+    public static implicit operator EncodedFieldInput(EncodedField field) => From(field);
+}
+
+/// <summary>
 /// Ordinary row encoder (II-04 §2; verified byte-for-byte across live rows in retained ACE fixtures, R-FMT-2 r-q36
 /// <c>evidence/r-q36-publication-bytes/zf-*</c>, <c>nullfix-*</c>, and <c>evidence/r-q44-ddl-alter-types</c>
 /// <c>dropcol-unindexed-rows-*</c>, <c>alt-long-double-text-rows-*</c>, <c>alt-text-widen-narrow-rows-*</c>,
@@ -186,14 +272,41 @@ public static class RowEncoder
     /// <summary>Maximum ordinary in-page row body length (II-04 §2).</summary>
     public const int MaxOrdinaryRowBytes = 4060;
 
+    [InlineArray(32)]
+    private struct InlineEncodedFieldInputs32
+    {
+        private EncodedFieldInput _element0;
+    }
+
     public static bool TryEncode(TableDefinition table, IReadOnlyList<EncodedField> fields, FormatDescriptor d, out byte[]? body, out string? failure, bool allowDroppedColumns = false)
+    {
+        int count = fields.Count;
+        if (count <= 32)
+        {
+            InlineEncodedFieldInputs32 inline = default;
+            Span<EncodedFieldInput> stack = ((Span<EncodedFieldInput>)inline)[..count];
+            for (int i = 0; i < count; i++)
+            {
+                stack[i] = EncodedFieldInput.From(fields[i]);
+            }
+            return TryEncode(table, (ReadOnlySpan<EncodedFieldInput>)stack, d, out body, out failure, allowDroppedColumns);
+        }
+        var copy = new EncodedFieldInput[count];
+        for (int i = 0; i < count; i++)
+        {
+            copy[i] = EncodedFieldInput.From(fields[i]);
+        }
+        return TryEncode(table, (ReadOnlySpan<EncodedFieldInput>)copy, d, out body, out failure, allowDroppedColumns);
+    }
+
+    public static bool TryEncode(TableDefinition table, ReadOnlySpan<EncodedFieldInput> fields, FormatDescriptor d, out byte[]? body, out string? failure, bool allowDroppedColumns = false)
     {
         body = null;
         failure = null;
         IReadOnlyList<ColumnDescriptor> columns = table.Columns;
-        if (fields.Count != columns.Count)
+        if (fields.Length != columns.Count)
         {
-            failure = $"expected {columns.Count} fields, got {fields.Count}";
+            failure = $"expected {columns.Count} fields, got {fields.Length}";
             return false;
         }
         int c = table.MaxColumns;
@@ -209,13 +322,18 @@ public static class RowEncoder
         }
         int fixedEnd = table.KnownFixedEnd(c, d);
         int v = table.VariableColumns;
-        var variableSlots = v > 0 ? new (ColumnDescriptor Column, EncodedField Field)?[v] : null;
-        var seenPhysical = new bool[c];
+        Span<int> variableColIndices = v <= 256 ? stackalloc int[v] : new int[v];
+        if (v > 0)
+        {
+            variableColIndices.Fill(-1);
+        }
+        Span<bool> seenPhysical = c <= 256 ? stackalloc bool[c] : new bool[c];
+        seenPhysical.Clear();
         long variableBytes = 0;
         for (int i = 0; i < columns.Count; i++)
         {
             ColumnDescriptor col = columns[i];
-            EncodedField field = fields[i];
+            EncodedFieldInput field = fields[i];
             if (col.PhysicalNumber < 0 || col.PhysicalNumber >= c || seenPhysical[col.PhysicalNumber])
             {
                 failure = $"column {col.Name} has invalid or duplicate physical number {col.PhysicalNumber}";
@@ -233,14 +351,14 @@ public static class RowEncoder
             }
             if (col.IsFixed)
             {
-                if (field.IsNull && field.Bytes is null)
+                if (field.IsNull && !field.HasBytes)
                 {
                     continue;
                 }
                 int width = NativeTypes.FixedWidth(col.TypeCode) ?? col.Length;
-                if (field.Bytes is not { } bytes || bytes.Length != width)
+                if (!field.HasBytes || field.ByteLength != width)
                 {
-                    failure = $"fixed column {col.Name} expects {width} bytes, got {field.Bytes?.Length ?? 0}";
+                    failure = $"fixed column {col.Name} expects {width} bytes, got {(field.HasBytes ? field.ByteLength : 0)}";
                     return false;
                 }
                 if (d.Row.FixedBase + col.FixedOffset + width > fixedEnd)
@@ -251,15 +369,15 @@ public static class RowEncoder
             }
             else
             {
-                if (variableSlots is null || col.VariableIndex < 0 || col.VariableIndex >= v || variableSlots[col.VariableIndex] is not null)
+                if (v == 0 || col.VariableIndex < 0 || col.VariableIndex >= v || variableColIndices[col.VariableIndex] >= 0)
                 {
                     failure = $"variable column {col.Name} has invalid or duplicate variable index {col.VariableIndex} of {v}";
                     return false;
                 }
-                variableSlots[col.VariableIndex] = (col, field);
+                variableColIndices[col.VariableIndex] = i;
                 if (!field.IsNull)
                 {
-                    variableBytes += field.Bytes?.Length ?? 0;
+                    variableBytes += field.ByteLength;
                 }
             }
         }
@@ -284,25 +402,30 @@ public static class RowEncoder
         for (int i = 0; i < columns.Count; i++)
         {
             ColumnDescriptor col = columns[i];
-            EncodedField field = fields[i];
-            if (col.IsFixed && !col.IsMaskBoolean && field.Bytes is { } fixedBytes)
+            EncodedFieldInput field = fields[i];
+            if (col.IsFixed && !col.IsMaskBoolean && field.HasBytes)
             {
-                fixedBytes.CopyTo(row, d.Row.FixedBase + col.FixedOffset);
+                field.CopyBytesTo(row.AsSpan(d.Row.FixedBase + col.FixedOffset, field.ByteLength));
             }
         }
-        if (v > 0 && variableSlots is not null)
+        if (v > 0)
         {
-            Span<int> starts = stackalloc int[v];
+            Span<int> starts = v <= 256 ? stackalloc int[v] : new int[v];
             int pos = fixedEnd;
             for (int j = 0; j < v; j++)
             {
                 starts[j] = pos;
                 // Abandoned variable indexes (from DROP COLUMN or ALTER COLUMN) write an empty [pos, pos) slice
                 // (evidence/r-q44-ddl-alter-types/dropcol-unindexed-rows-*, r-q49-dt2-draftprops/ddl-default-alter-ado-*).
-                if (variableSlots[j] is { } entry && !entry.Field.IsNull && entry.Field.Bytes is { Length: > 0 } bytes)
+                int colIdx = variableColIndices[j];
+                if (colIdx >= 0)
                 {
-                    bytes.CopyTo(row, pos);
-                    pos += bytes.Length;
+                    EncodedFieldInput field = fields[colIdx];
+                    if (!field.IsNull && field.ByteLength > 0)
+                    {
+                        field.CopyBytesTo(row.AsSpan(pos, field.ByteLength));
+                        pos += field.ByteLength;
+                    }
                 }
             }
             int trailerAt = pos;
@@ -319,7 +442,7 @@ public static class RowEncoder
         for (int i = 0; i < columns.Count; i++)
         {
             ColumnDescriptor col = columns[i];
-            EncodedField field = fields[i];
+            EncodedFieldInput field = fields[i];
             bool bit = col.IsMaskBoolean ? field.Boolean : !field.IsNull;
             if (bit)
             {

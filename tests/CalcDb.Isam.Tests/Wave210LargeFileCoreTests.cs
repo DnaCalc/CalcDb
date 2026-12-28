@@ -1226,4 +1226,41 @@ public sealed class Wave210LargeFileCoreTests
         Assert.NotNull(failUnaligned);
         Assert.Contains("4-byte", failUnaligned!.Predicate, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public void Wave19_PageAllocator_invalidates_cached_max_pages_when_evicted_page0_is_sealed_and_refreshed()
+    {
+        // Astra Wave 19 Finding 1:
+        // 1. Warm PageAllocator on an unsealed ACCDB -> caches StandardMaxPages.
+        // 2. Evict Page 0 from a tiny cache so its PageEntry is trimmed from _pages/_directory.
+        // 3. Seal Page 0 durably in the backing file and call cache.RefreshFromFile(pages: null).
+        // 4. Construct a new PageAllocator: StructuralCommitSerial(0) changed via _externalFullStructuralSerial,
+        //    so the stale StandardMaxPages entry is invalidated and page 524,287 is now permitted.
+        NewDatabaseRequest request = NewDatabaseRequest.AccdbGeneral(FixedTimestamp) with { LargeFileMode = true };
+        byte[][] pages = NewDatabaseSynthesizer.SynthesizePages(request, D);
+        using var virtualFile = new SparseVirtualDatabaseFile(pages, virtualExtentPages: 64);
+        var source = new FilePageSource(virtualFile, (uint)D.PageSize, LargeFileMode.LargeFileMaxPageNumber, LargeFileMode.LargeFileMaxExtentBytes);
+        var cache = new PageCache(source, virtualFile.Incarnation, D.PageSize, 2);
+
+        // Step 1: Warm default-max-pages cache while Page 0 is unsealed.
+        var allocatorBefore = new PageAllocator(cache, D, extentPages: 64);
+        Assert.Equal(LargeFileMode.StandardMaxPages, allocatorBefore.MaxPages);
+
+        // Step 2: Evict Page 0 by pinning 4 other pages in a 2-frame cache.
+        for (ulong p = 1; p <= 4; p++)
+        {
+            using PagePin? pin = cache.Pin(p).Pin;
+            Assert.NotNull(pin);
+        }
+
+        // Step 3: Seal Page 0 directly in the underlying file (matching auto-seal) and full-refresh the cache.
+        byte[] sealedPage0 = virtualFile.GetPageCopy(0);
+        sealedPage0[D.Header.Version.Offset] |= LargeFileMode.LargeSealBit;
+        virtualFile.SetPage(0, sealedPage0);
+        cache.RefreshFromFile(pages: null);
+
+        // Step 4: Newly constructed PageAllocator must observe LargeFileMaxPages despite Page 0 eviction.
+        var allocatorAfter = new PageAllocator(cache, D, extentPages: LargeFileMode.StandardMaxPages);
+        Assert.Equal(LargeFileMode.LargeFileMaxPages, allocatorAfter.MaxPages);
+    }
 }

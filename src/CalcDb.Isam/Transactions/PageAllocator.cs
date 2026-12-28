@@ -153,17 +153,8 @@ public sealed class PageAllocator
         AllowsUsageMapRelocation = allowUsageMapRelocation ?? (MaxPages > LargeFileMode.StandardMaxPages);
     }
 
-    private static ulong DetectDefaultMaxPages(PageCache cache, FormatDescriptor d)
-    {
-        using PagePin? page0 = cache.Pin(0).Pin;
-        if (page0 is not null
-            && ProfileSelector.Select(page0.Bytes, out FileProfile? profile, d) == ProfileRefusal.None
-            && profile is { IsAce: true, IsLargeFileSealed: true })
-        {
-            return LargeFileMode.LargeFileMaxPages;
-        }
-        return LargeFileMode.StandardMaxPages;
-    }
+    private static ulong DetectDefaultMaxPages(PageCache cache, FormatDescriptor d) =>
+        s_blockHints.GetOrCreateValue(cache).ResolveDefaultMaxPages(cache, d);
 
     private bool FailSizeLimit(ulong requestedPage, out string failure)
     {
@@ -2069,6 +2060,50 @@ public sealed class PageAllocator
         private ImageId _page1Image;
         private ulong _verifiedSerial = ulong.MaxValue;
         private int _firstFreeBlockHint;
+        private bool _hasCachedMaxPages;
+        private ImageId _page0Image;
+        private ulong _page0StructuralSerial;
+        private FormatDescriptor? _page0Format;
+        private ulong _cachedMaxPages;
+
+        public ulong ResolveDefaultMaxPages(PageCache cache, FormatDescriptor d)
+        {
+            ImageId page0Id = cache.CurrentImage(0);
+            ulong page0Serial = cache.StructuralCommitSerial(0);
+            lock (_lock)
+            {
+                if (_hasCachedMaxPages
+                    && _page0Image == page0Id
+                    && _page0StructuralSerial == page0Serial
+                    && ReferenceEquals(_page0Format, d))
+                {
+                    return _cachedMaxPages;
+                }
+            }
+            ulong serialBefore = cache.StructuralCommitSerial(0);
+            using PinLeaseResult page0 = cache.PinLease(0);
+            if (!page0.Succeeded)
+            {
+                return LargeFileMode.StandardMaxPages;
+            }
+            ulong resolved = ProfileSelector.Select(page0.Bytes, out FileProfile? profile, d) == ProfileRefusal.None
+                && profile is { IsAce: true, IsLargeFileSealed: true }
+                    ? LargeFileMode.LargeFileMaxPages
+                    : LargeFileMode.StandardMaxPages;
+            ulong serialAfter = cache.StructuralCommitSerial(0);
+            if (serialBefore == serialAfter && cache.CurrentImage(0) == page0.Image)
+            {
+                lock (_lock)
+                {
+                    _page0Image = page0.Image;
+                    _page0StructuralSerial = serialAfter;
+                    _page0Format = d;
+                    _cachedMaxPages = resolved;
+                    _hasCachedMaxPages = true;
+                }
+            }
+            return resolved;
+        }
 
         public int ResolveStartBlock(
             PageCache cache,
