@@ -54,6 +54,15 @@ public sealed record Failure(FailureKind Kind, int Scode, string Source, string 
     /// <summary>When true, <see cref="ErrorPublication.ToExcepInfo"/> leaves <c>bstrSource</c> as null (<c>0</c>) while keeping <c>bstrDescription</c> (e.g. ADOX.Catalog.Create 0x80040E73).</summary>
     public bool NullExcepSource { get; init; }
 
+    /// <summary>
+    /// When non-zero and <see cref="PublishesErrorInfo"/> is true (without <see cref="NullExcepStrings"/>),
+    /// <see cref="ErrorPublication.ToErrorInfo"/> publishes a custom <c>IErrorInfo</c> whose <c>GetGUID</c> and
+    /// <c>GetDescription</c> return <c>S_OK</c> while <c>GetSource</c>, <c>GetHelpFile</c>, and <c>GetHelpContext</c>
+    /// return this HRESULT (e.g. <c>0x80040E41</c> <c>DB_E_NOLOCALE</c> on <c>ADODB.Record.Open</c> <c>0x80040E19</c>,
+    /// <c>evidence/r-ado-stream-record-adox/ado-record-and-mspersist-edges-accdb</c> <c>0aa3112f59.a1</c> seq 20).
+    /// </summary>
+    public int ErrorInfoMissingGetterHResult { get; init; }
+
     /// <summary>The DAO error number (Error.Number): the scode's low word.</summary>
     public int Number => Scode & 0xFFFF;
 
@@ -100,6 +109,7 @@ public struct ExcepInfo
 public static unsafe partial class ErrorPublication
 {
     private const int EFail = unchecked((int)0x80004005);
+    private const int EOutOfMemory = unchecked((int)0x8007000E);
 
     public static int ToExcepInfo(Failure failure, ExcepInfo* info)
     {
@@ -126,7 +136,17 @@ public static unsafe partial class ErrorPublication
             // r-ado-1b/persist-overwrite-flags #31, r-fix-wire-ado/persist-save-two-parameter #39/#47/#55:
             // STG_E_FILEALREADYEXISTS publishes an IErrorInfo whose GetGUID returns S_OK (Guid.Empty) and whose
             // GetSource, GetDescription, GetHelpFile, and GetHelpContext return E_FAIL (0x80004005).
-            nint custom = NullStringsErrorInfo.Create(iid);
+            nint custom = NullStringsErrorInfo.Create(iid, description: null, EFail);
+            _ = OleAut.SetErrorInfo(0, custom);
+            OleAutRelease(custom);
+            return failure.Scode;
+        }
+        if (failure.ErrorInfoMissingGetterHResult != 0)
+        {
+            // evidence/r-ado-stream-record-adox/ado-record-and-mspersist-edges-accdb (0aa3112f59.a1 seq 20):
+            // ADODB.Record.Open(missing path) 0x80040E19 publishes an IErrorInfo whose GetGUID and GetDescription
+            // return S_OK while GetSource, GetHelpFile, and GetHelpContext return 0x80040E41 (DB_E_NOLOCALE).
+            nint custom = NullStringsErrorInfo.Create(iid, failure.Description, failure.ErrorInfoMissingGetterHResult);
             _ = OleAut.SetErrorInfo(0, custom);
             OleAutRelease(custom);
             return failure.Scode;
@@ -177,10 +197,12 @@ public static unsafe partial class ErrorPublication
     private static void OleAutRelease(nint unknown) => ((delegate* unmanaged<nint, uint>)(*(nint**)unknown)[2])(unknown);
 
     /// <summary>
-    /// Minimal native COM <c>IErrorInfo</c> for failures with <see cref="Failure.NullExcepStrings"/>:
-    /// <c>GetGUID</c> returns <c>S_OK</c> with the configured GUID, while <c>GetSource</c>, <c>GetDescription</c>,
-    /// <c>GetHelpFile</c>, and <c>GetHelpContext</c> return <c>E_FAIL</c> (<c>0x80004005</c>)
-    /// (r-ado-1b/persist-overwrite-flags #31, r-fix-wire-ado/persist-save-two-parameter #39/#47/#55).
+    /// Minimal native COM <c>IErrorInfo</c> for failures with <see cref="Failure.NullExcepStrings"/> (all string/context
+    /// getters return <c>E_FAIL</c> <c>0x80004005</c>; r-ado-1b/persist-overwrite-flags #31,
+    /// r-fix-wire-ado/persist-save-two-parameter #39/#47/#55) or <see cref="Failure.ErrorInfoMissingGetterHResult"/>
+    /// (<c>GetGUID</c> and <c>GetDescription</c> return <c>S_OK</c> while <c>GetSource</c>, <c>GetHelpFile</c>, and
+    /// <c>GetHelpContext</c> return the configured HRESULT such as <c>0x80040E41</c> <c>DB_E_NOLOCALE</c>;
+    /// <c>evidence/r-ado-stream-record-adox/ado-record-and-mspersist-edges-accdb</c> <c>0aa3112f59.a1</c> seq 20).
     /// Allocated as an unmanaged COM block rather than a <see cref="ComObject"/> so thread-local OLEAUT32
     /// <c>SetErrorInfo</c> ownership does not keep <see cref="ModuleLifetime.Objects"/> incremented.
     /// </summary>
@@ -192,16 +214,21 @@ public static unsafe partial class ErrorPublication
             public nint Vtable;
             public int RefCount;
             public Guid Guid;
+            public nint DescriptionBstr;
+            public int MissingGetterHResult;
         }
 
         private static readonly nint Vtable = BuildVtable();
 
-        public static nint Create(in Guid guid)
+        public static nint Create(in Guid guid, string? description, int missingGetterHResult)
         {
+            nint descriptionBstr = description is not null ? Bstr(description) : 0;
             Block* block = (Block*)NativeMemory.AllocZeroed((nuint)sizeof(Block));
             block->Vtable = Vtable;
             block->RefCount = 1;
             block->Guid = guid;
+            block->DescriptionBstr = descriptionBstr;
+            block->MissingGetterHResult = missingGetterHResult;
             return (nint)block;
         }
 
@@ -213,7 +240,7 @@ public static unsafe partial class ErrorPublication
             table[2] = (nint)(delegate* unmanaged<nint, uint>)&ReleaseEntry;
             table[3] = (nint)(delegate* unmanaged<nint, Guid*, int>)&GetGuidEntry;
             table[4] = (nint)(delegate* unmanaged<nint, nint*, int>)&GetBstrFailEntry;
-            table[5] = (nint)(delegate* unmanaged<nint, nint*, int>)&GetBstrFailEntry;
+            table[5] = (nint)(delegate* unmanaged<nint, nint*, int>)&GetDescriptionEntry;
             table[6] = (nint)(delegate* unmanaged<nint, nint*, int>)&GetBstrFailEntry;
             table[7] = (nint)(delegate* unmanaged<nint, uint*, int>)&GetHelpContextFailEntry;
             return (nint)table;
@@ -247,6 +274,10 @@ public static unsafe partial class ErrorPublication
             int left = Interlocked.Decrement(ref block->RefCount);
             if (left == 0)
             {
+                if (block->DescriptionBstr != 0)
+                {
+                    Bstrs.Free(block->DescriptionBstr);
+                }
                 NativeMemory.Free(block);
             }
             return (uint)left;
@@ -264,13 +295,38 @@ public static unsafe partial class ErrorPublication
         }
 
         [UnmanagedCallersOnly]
+        private static int GetDescriptionEntry(nint self, nint* pBstr)
+        {
+            if (pBstr is null)
+            {
+                return HResults.E_POINTER;
+            }
+            Block* block = (Block*)self;
+            if (block->DescriptionBstr == 0)
+            {
+                *pBstr = 0;
+                return block->MissingGetterHResult;
+            }
+            try
+            {
+                *pBstr = Bstrs.FromBytes(Bstrs.Bytes(block->DescriptionBstr));
+                return HResults.S_OK;
+            }
+            catch
+            {
+                *pBstr = 0;
+                return EOutOfMemory;
+            }
+        }
+
+        [UnmanagedCallersOnly]
         private static int GetBstrFailEntry(nint self, nint* pBstr)
         {
             if (pBstr is not null)
             {
                 *pBstr = 0;
             }
-            return EFail;
+            return ((Block*)self)->MissingGetterHResult;
         }
 
         [UnmanagedCallersOnly]
@@ -280,7 +336,7 @@ public static unsafe partial class ErrorPublication
             {
                 *pdwHelpContext = 0;
             }
-            return EFail;
+            return ((Block*)self)->MissingGetterHResult;
         }
     }
 }
