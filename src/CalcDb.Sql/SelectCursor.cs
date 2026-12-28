@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Numerics;
 using System.Runtime.InteropServices;
 
 using CalcDb.Catalog;
@@ -965,7 +966,9 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         NativeVariant[] parameters,
         NativeVariant[]? outerValues,
         out SqlFailure? failure,
-        bool queryTextRoundTrip = true)
+        bool queryTextRoundTrip = true,
+        SqlExecutionOptions? executionOptions = null,
+        CancellationToken cancellationToken = default)
     {
         if (!CheckOwnerAccessAndParametersFailure(plan, out failure))
         {
@@ -1019,7 +1022,18 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             reader.QueryTextRoundTrip = queryTextRoundTrip;
             readers[s] = reader;
         }
-        var preparing = new Preparer(plan, readers, ResultKind.Snapshot, values, database, observableColumns: null, outerCopy, isSubquery: true, derived: false);
+        var preparing = new Preparer(
+            plan,
+            readers,
+            ResultKind.Snapshot,
+            values,
+            database,
+            observableColumns: null,
+            outerCopy,
+            isSubquery: true,
+            derived: false,
+            executionOptions: executionOptions,
+            cancellationToken: cancellationToken);
         Prepared? prepared = preparing.Run(out failure);
         if (prepared is null)
         {
@@ -1850,6 +1864,9 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
 
     internal sealed class SubqueryExecutionCache : IDisposable
     {
+        public SqlExecutionOptions? ExecutionOptions;
+        public CancellationToken CancellationToken;
+        public SqlFailure? StructuredFailure;
         public Dictionary<BoundSubquery, NativeVariant[]>? DecorrelatedExists;
         public Dictionary<BoundSubquery, NativeVariant>? UncorrelatedScalars;
         public Dictionary<BoundSubquery, bool>? UncorrelatedExists;
@@ -2088,7 +2105,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             Dictionary<BoundSubquery, NativeVariant[]>? decCache = cache is not null
                 ? (cache.DecorrelatedExists ??= new Dictionary<BoundSubquery, NativeVariant[]>(ReferenceEqualityComparer.Instance))
                 : null;
-            return EvaluateDecorrelatedExistsTop(sub, decorr, parameters, outerValues!, database, decCache, out result, out failure);
+            return EvaluateDecorrelatedExistsTop(sub, decorr, parameters, outerValues!, database, decCache, cache, out result, out failure);
         }
         bool cacheUncorrelated = cache is not null && IsUncorrelatedSubqueryCacheable(sub);
         if (cacheUncorrelated
@@ -2192,7 +2209,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     reader = ownedReader;
                 }
 
-                var row = new ExistsRow(reader, parameters, outerValues ?? [], plan, database);
+                var row = new ExistsRow(reader, parameters, outerValues ?? [], plan, database, cache);
                 if (cachedProbe?.IndexNav is { } indexNav && outerValues is not null)
                 {
                     NativeVariant outerVal = outerValues[cachedProbe.OuterIndex];
@@ -2290,10 +2307,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
         }
 
-        SelectCursor? child = OpenSubquery(plan, database, parameters, outerValues, out SqlFailure? sf);
+        SelectCursor? child = OpenSubquery(plan, database, parameters, outerValues, out SqlFailure? sf, executionOptions: cache?.ExecutionOptions, cancellationToken: cache?.CancellationToken ?? default);
         if (child is null)
         {
-            failure = ToExpressionFailure(sf!, sub.Site);
+            failure = ToExpressionFailure(sf!, sub.Site, cache);
             return false;
         }
         using (child)
@@ -2315,6 +2332,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         NativeVariant[] outerValues,
         ISqlDatabase database,
         Dictionary<BoundSubquery, NativeVariant[]>? cache,
+        SubqueryExecutionCache? execCache,
         out NativeVariant result,
         out ExpressionFailure? failure)
     {
@@ -2330,10 +2348,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             else
             {
-                SelectCursor? child = OpenSubquery(decorr.TopPlan, database, parameters, outerValues: null, out SqlFailure? sf, queryTextRoundTrip: false);
+                SelectCursor? child = OpenSubquery(decorr.TopPlan, database, parameters, outerValues: null, out SqlFailure? sf, queryTextRoundTrip: false, executionOptions: execCache?.ExecutionOptions, cancellationToken: execCache?.CancellationToken ?? default);
                 if (child is null)
                 {
-                    failure = ToExpressionFailure(sf!, sub.Site);
+                    failure = ToExpressionFailure(sf!, sub.Site, execCache);
                     return false;
                 }
                 var list = new List<NativeVariant>();
@@ -2456,10 +2474,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             result = SelectValues.Copy(cachedValue);
             return true;
         }
-        SelectCursor? child = OpenSubquery(sub.Plan, database, parameters, outerValues, out SqlFailure? sf);
+        SelectCursor? child = OpenSubquery(sub.Plan, database, parameters, outerValues, out SqlFailure? sf, executionOptions: cache?.ExecutionOptions, cancellationToken: cache?.CancellationToken ?? default);
         if (child is null)
         {
-            failure = ToExpressionFailure(sf!, sub.Site);
+            failure = ToExpressionFailure(sf!, sub.Site, cache);
             return false;
         }
         using (child)
@@ -2533,10 +2551,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             bool cacheAvailable = cache.UncorrelatedSets.TryGetValue(sub, out CachedSetSubquery? cached);
             if (!cacheAvailable)
             {
-                SelectCursor? child = OpenSubquery(sub.Plan, database, parameters, outerValues: null, out SqlFailure? sf);
+                SelectCursor? child = OpenSubquery(sub.Plan, database, parameters, outerValues: null, out SqlFailure? sf, executionOptions: cache.ExecutionOptions, cancellationToken: cache.CancellationToken);
                 if (child is null)
                 {
-                    failure = ToExpressionFailure(sf!, sub.Site);
+                    failure = ToExpressionFailure(sf!, sub.Site, cache);
                     return false;
                 }
                 bool exceededLimit = false;
@@ -2648,10 +2666,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
         }
 
-        SelectCursor? uncachedChild = OpenSubquery(sub.Plan, database, parameters, outerValues, out SqlFailure? usf);
+        SelectCursor? uncachedChild = OpenSubquery(sub.Plan, database, parameters, outerValues, out SqlFailure? usf, executionOptions: cache?.ExecutionOptions, cancellationToken: cache?.CancellationToken ?? default);
         if (uncachedChild is null)
         {
-            failure = ToExpressionFailure(usf!, sub.Site);
+            failure = ToExpressionFailure(usf!, sub.Site, cache);
             return false;
         }
         using (uncachedChild)
@@ -2884,12 +2902,18 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         return true;
     }
 
-    private static ExpressionFailure ToExpressionFailure(SqlFailure sf, int site) =>
-        sf.IsNotModelled
+    private static ExpressionFailure ToExpressionFailure(SqlFailure sf, int site, SubqueryExecutionCache? cache = null)
+    {
+        if (cache is not null && sf.Kind is SqlFailureKind.Canceled or SqlFailureKind.TempWorkFailure or SqlFailureKind.ResourceLimit)
+        {
+            cache.StructuredFailure ??= sf;
+        }
+        return sf.IsNotModelled
             ? ExpressionFailure.Open(ExpressionPhase.Evaluate, sf.NotModelled!, sf.Message) with { Site = site, FromDomainFunction = sf.FromDomainFunction }
             : ExpressionFailure.Ace(ExpressionPhase.Evaluate, sf.Number, sf.Message) with { Site = site, FromDomainFunction = sf.FromDomainFunction };
+    }
 
-    private sealed class ExistsRow(RowReader reader, NativeVariant[] parameters, NativeVariant[] outerValues, BoundSelect plan, ISqlDatabase database) : IExpressionRow
+    private sealed class ExistsRow(RowReader reader, NativeVariant[] parameters, NativeVariant[] outerValues, BoundSelect plan, ISqlDatabase database, SubqueryExecutionCache? subqueryCache = null) : IExpressionRow
     {
         public IRecordCursor? Source(int source) => source == 0 ? reader : null;
 
@@ -2899,7 +2923,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             : ScalarLiterals.Null;
 
         public bool EvaluateSubquery(int subqueryId, in NativeVariant leftOperand, out NativeVariant result, out ExpressionFailure? failure) =>
-            SelectCursor.EvaluateSubquery(plan.Subqueries[subqueryId], this, parameters, database, leftOperand, out result, out failure);
+            SelectCursor.EvaluateSubquery(plan.Subqueries[subqueryId], this, parameters, database, leftOperand, out result, out failure, subqueryCache);
 
         public bool EvaluateDomain(DomainFunction function, ReadOnlySpan<NativeVariant> args, int site, out NativeVariant result, out ExpressionFailure? failure) =>
             DomainEvaluator.Evaluate(database, function, args, site, out result, out failure, plan.HostContext, plan.Ansi92Like);
@@ -3504,10 +3528,31 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             _subqueryCache = null;
         }
 
+        private static SubqueryExecutionCache CreateSubqueryCache(SqlExecutionOptions? parentOptions, CancellationToken ct) =>
+            new()
+            {
+                ExecutionOptions = parentOptions is null
+                    ? null
+                    : new SqlExecutionOptions
+                    {
+                        Budget = parentOptions.Budget,
+                        TempStore = parentOptions.TempStore,
+                        HashSeed = parentOptions.HashSeed,
+                        ChunkThresholdBytes = parentOptions.ChunkThresholdBytes,
+                        MaxRecordFrameBytes = parentOptions.MaxRecordFrameBytes,
+                        MaxDirectoryEntries = parentOptions.MaxDirectoryEntries,
+                        MaxRunBufferBytes = parentOptions.MaxRunBufferBytes,
+                        MaxMergeFanIn = parentOptions.MaxMergeFanIn,
+                        MaxHashRepartitionDepth = parentOptions.MaxHashRepartitionDepth,
+                        PlanTracker = null,
+                    },
+                CancellationToken = ct,
+            };
+
         bool IExpressionRow.EvaluateSubquery(int subqueryId, in NativeVariant leftOperand, out NativeVariant result, out ExpressionFailure? failure)
         {
             BoundSubquery sub = plan.Subqueries[subqueryId];
-            _subqueryCache ??= new SubqueryExecutionCache();
+            _subqueryCache ??= CreateSubqueryCache(executionOptions, cancellationToken);
             return SelectCursor.EvaluateSubquery(sub, this, parameters, database, leftOperand, out result, out failure, _subqueryCache);
         }
 
@@ -3546,7 +3591,15 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
         }
 
-        private SqlFailure At(ExpressionFailure f) => SqlFailure.Of(f, SqlPhase.Open, plan.Source, 0, plan.Source.Length);
+        private SqlFailure At(ExpressionFailure f)
+        {
+            if (_subqueryCache?.StructuredFailure is { } structured)
+            {
+                _subqueryCache.StructuredFailure = null;
+                return structured;
+            }
+            return SqlFailure.Of(f, SqlPhase.Open, plan.Source, 0, plan.Source.Length);
+        }
 
         private static NativeVariant Copy(in NativeVariant v) => SelectValues.Copy(v);
 
@@ -5108,6 +5161,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 {
                     return QualifyingJoinedComplex(tree, out failure);
                 }
+                _whereConsumedByTwoTableHash = false;
                 List<RowId?[]>? tuples = plan.TwoTable is { } two
                     ? ProduceTwoTable(two, out failure)
                     : Produce(tree, out failure);
@@ -5115,21 +5169,35 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 {
                     return null;
                 }
-                foreach (RowId?[] t in tuples)
+                if (_whereConsumedByTwoTableHash)
                 {
-                    var row = new ResultRow(default, -1, roots.Count, _tuples.Count / readers.Length);
-                    _tuples.AddRange(t);
-                    if (Where(row, out failure) is not bool keep)
+                    roots.EnsureCapacity(roots.Count + tuples.Count);
+                    _tuples.EnsureCapacity(_tuples.Count + (tuples.Count * readers.Length));
+                    foreach (RowId?[] t in tuples)
                     {
-                        return null;
-                    }
-                    if (keep)
-                    {
+                        var row = new ResultRow(default, -1, roots.Count, _tuples.Count / readers.Length);
+                        _tuples.AddRange(t);
                         roots.Add(row);
                     }
-                    else
+                }
+                else
+                {
+                    foreach (RowId?[] t in tuples)
                     {
-                        _tuples.RemoveRange(_tuples.Count - readers.Length, readers.Length);
+                        var row = new ResultRow(default, -1, roots.Count, _tuples.Count / readers.Length);
+                        _tuples.AddRange(t);
+                        if (Where(row, out failure) is not bool keep)
+                        {
+                            return null;
+                        }
+                        if (keep)
+                        {
+                            roots.Add(row);
+                        }
+                        else
+                        {
+                            _tuples.RemoveRange(_tuples.Count - readers.Length, readers.Length);
+                        }
                     }
                 }
                 if (!_joinOrderIdentified
@@ -6067,10 +6135,22 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 return true;
             }
             // r-q2-wire/feff-compare-copy #22: WHERE reads raw stored Text without QueryTextRoundTrip.
-            foreach (RowReader? r in readers)
+            // Preserve each reader's prior round-trip state so callers already in raw mode (e.g. comma text hash joins)
+            // do not have QueryTextRoundTrip unexpectedly flipped back to true after the first match (Astra B1).
+            ulong prevRtMask = 0;
+            bool[]? prevRtWide = readers.Length > 64 ? new bool[readers.Length] : null;
+            for (int ri = 0; ri < readers.Length; ri++)
             {
-                if (r is not null)
+                if (readers[ri] is { } r)
                 {
+                    if (prevRtWide is not null)
+                    {
+                        prevRtWide[ri] = r.QueryTextRoundTrip;
+                    }
+                    else if (r.QueryTextRoundTrip)
+                    {
+                        prevRtMask |= 1UL << ri;
+                    }
                     r.QueryTextRoundTrip = false;
                 }
             }
@@ -6101,11 +6181,13 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             finally
             {
-                foreach (RowReader? r in readers)
+                for (int ri = 0; ri < readers.Length; ri++)
                 {
-                    if (r is not null)
+                    if (readers[ri] is { } r)
                     {
-                        r.QueryTextRoundTrip = true;
+                        r.QueryTextRoundTrip = prevRtWide is not null
+                            ? prevRtWide[ri]
+                            : ((prevRtMask & (1UL << ri)) != 0);
                     }
                 }
             }
@@ -6174,6 +6256,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
 
         /// <summary>The bound on candidate pairs a join evaluates at open; beyond it the join is named, not run.</summary>
         private const long PairBudget = 4_000_000;
+        private bool _whereConsumedByTwoTableHash;
 
         /// <summary>
         /// Two-table join order (qualified.md R-SQL-1 SQL-J, PAR-ORDER; evidence/r-q5-join-order/* and
@@ -6199,12 +6282,6 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             int count0 = rows0.Count, count1 = rows1.Count;
             _twoTableMaxSideRows = Math.Max(count0, count1);
-            if ((long)count0 * count1 > PairBudget)
-            {
-                string kindText = two.Form == TwoTableJoinForm.Cross ? "the cross product" : "the nested loop";
-                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.JoinSize", $"{count0} x {count1} candidate pairs: {kindText} is bounded at {PairBudget}");
-                return null;
-            }
             bool singlePage = readers[0]!.Scan.Navigator.PageCount <= 1 && readers[1]!.Scan.Navigator.PageCount <= 1;
             if (kind == ResultKind.Dynaset
                 && two.Form != TwoTableJoinForm.Cross
@@ -6212,6 +6289,11 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 && two.RightIndex is not null
                 && !two.HasExtraWhere)
             {
+                if ((long)count0 * count1 > PairBudget)
+                {
+                    failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.JoinSize", $"{count0} x {count1} candidate pairs: the nested loop is bounded at {PairBudget}");
+                    return null;
+                }
                 return ProduceTwoTableDynasetBothIndexed(two, rows0, rows1, out failure);
             }
             int outerSlot = two.Form switch
@@ -6232,6 +6314,11 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             List<RowId> innerStorage = innerSlot == 0 ? rows0 : rows1;
             if (two.Form == TwoTableJoinForm.Cross)
             {
+                if ((long)count0 * count1 > PairBudget)
+                {
+                    failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.JoinSize", $"{count0} x {count1} candidate pairs: the cross product is bounded at {PairBudget}");
+                    return null;
+                }
                 // evidence/r-def-expr-sql/sql-join-syntax-forms (0de19f645c.a1 call 7: SELECT Dm.ID FROM Dm, One):
                 // a 2-table single-page Snapshot cross join with no WHERE where one side has <= 1 row (and the other <= 8)
                 // is join-order-invariant when every physical index on the multi-row side agrees with its physical RowId order.
@@ -6673,6 +6760,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 {
                     if (TryProduceTwoTableLongHashJoin(two, join: null, outerSlot, innerSlot, outerRows, innerRows, out List<RowId?[]>? hashPairs, out failure))
                     {
+                        _whereConsumedByTwoTableHash = two.IsCommaJoin;
                         return hashPairs;
                     }
                     if (failure is not null)
@@ -6681,12 +6769,18 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     }
                     if (TryProduceTwoTableTextHashJoin(two, join: null, outerSlot, innerSlot, outerRows, innerRows, out List<RowId?[]>? textHashPairs, out failure))
                     {
+                        _whereConsumedByTwoTableHash = two.IsCommaJoin;
                         return textHashPairs;
                     }
                     if (failure is not null)
                     {
                         return null;
                     }
+                }
+                if ((long)outerRows.Count * innerRows.Count > PairBudget)
+                {
+                    failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.JoinSize", $"{outerRows.Count} x {innerRows.Count} candidate pairs: the nested loop is bounded at {PairBudget}");
+                    return null;
                 }
                 // Comma equality join (FROM A, B WHERE A.k = B.k): emit pairs in (outer, inner) order; Qualifying applies WHERE.
                 var pairs = new List<RowId?[]>(outerRows.Count * innerRows.Count);
@@ -6722,6 +6816,11 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 {
                     return null;
                 }
+            }
+            if ((long)outerRows.Count * innerRows.Count > PairBudget)
+            {
+                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.JoinSize", $"{outerRows.Count} x {innerRows.Count} candidate pairs: the nested loop is bounded at {PairBudget}");
+                return null;
             }
             var list = new List<RowId?[]>();
             var probeTuple = new RowId?[2];
@@ -6783,65 +6882,103 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 return false;
             }
 
-            var buckets = new Dictionary<int, (int Head, int Tail)>(innerRows.Count);
-            int[] nextIdx = innerRows.Count > 0 ? new int[innerRows.Count] : [];
-            for (int idx = 0; idx < innerRows.Count; idx++)
+            SqlExecutionBudget? budget = executionOptions?.Budget;
+            BudgetLease hashLease = default;
+            if (budget is not null && innerRows.Count > 0)
             {
-                innerReader.Position(innerRows[idx]);
-                FieldResult fr = innerReader.Read(innerKey);
-                if (!fr.Succeeded)
+                long estimatedBytes = checked((long)innerRows.Count * 28L);
+                if (!budget.TryReserve(BudgetAccount.OperatorState, estimatedBytes, out hashLease))
                 {
+                    failure = SqlFailure.ResourceExceeded(SqlPhase.Open, "HashJoinMemoryLimit", $"hash join build ({estimatedBytes} bytes) exceeded execution budget");
                     return false;
-                }
-                if (fr.Value.Kind != NativeKind.Long)
-                {
-                    continue;
-                }
-                int key = (int)fr.Value.Integer;
-                nextIdx[idx] = -1;
-                if (buckets.TryGetValue(key, out (int Head, int Tail) chain))
-                {
-                    nextIdx[chain.Tail] = idx;
-                    buckets[key] = (chain.Head, idx);
-                }
-                else
-                {
-                    buckets[key] = (idx, idx);
                 }
             }
-
-            var list = new List<RowId?[]>(Math.Min(outerRows.Count, Math.Max(16, innerRows.Count)));
-            bool isOuterJoin = join is not null && join.Kind != JoinKind.Inner;
-            for (int oi = 0; oi < outerRows.Count; oi++)
+            try
             {
-                RowId o = outerRows[oi];
-                outerReader.Position(o);
-                FieldResult fr = outerReader.Read(outerKey);
-                if (!fr.Succeeded)
+                var buckets = new Dictionary<int, (int Head, int Tail)>(innerRows.Count);
+                int[] nextIdx = innerRows.Count > 0 ? new int[innerRows.Count] : [];
+                for (int idx = 0; idx < innerRows.Count; idx++)
                 {
-                    return false;
-                }
-                bool matched = false;
-                if (fr.Value.Kind == NativeKind.Long && buckets.TryGetValue((int)fr.Value.Integer, out (int Head, int Tail) chain))
-                {
-                    for (int idx = chain.Head; idx != -1; idx = nextIdx[idx])
+                    if ((idx & 4095) == 0 && cancellationToken.IsCancellationRequested)
                     {
-                        var t = new RowId?[2];
-                        t[outerSlot] = o;
-                        t[innerSlot] = innerRows[idx];
-                        list.Add(t);
-                        matched = true;
+                        failure = SqlFailure.Canceled(SqlPhase.Open);
+                        return false;
+                    }
+                    innerReader.Position(innerRows[idx]);
+                    FieldResult fr = innerReader.Read(innerKey);
+                    if (!fr.Succeeded)
+                    {
+                        return false;
+                    }
+                    if (fr.Value.Kind != NativeKind.Long)
+                    {
+                        continue;
+                    }
+                    int key = (int)fr.Value.Integer;
+                    nextIdx[idx] = -1;
+                    if (buckets.TryGetValue(key, out (int Head, int Tail) chain))
+                    {
+                        nextIdx[chain.Tail] = idx;
+                        buckets[key] = (chain.Head, idx);
+                    }
+                    else
+                    {
+                        buckets[key] = (idx, idx);
                     }
                 }
-                if (!matched && isOuterJoin)
+
+                var list = new List<RowId?[]>(Math.Min(outerRows.Count, Math.Max(16, innerRows.Count)));
+                bool isOuterJoin = join is not null && join.Kind != JoinKind.Inner;
+                for (int oi = 0; oi < outerRows.Count; oi++)
                 {
-                    var t = new RowId?[2];
-                    t[outerSlot] = o;
-                    list.Add(t);
+                    if ((oi & 4095) == 0 && cancellationToken.IsCancellationRequested)
+                    {
+                        failure = SqlFailure.Canceled(SqlPhase.Open);
+                        return false;
+                    }
+                    RowId o = outerRows[oi];
+                    outerReader.Position(o);
+                    FieldResult fr = outerReader.Read(outerKey);
+                    if (!fr.Succeeded)
+                    {
+                        return false;
+                    }
+                    bool matched = false;
+                    if (fr.Value.Kind == NativeKind.Long && buckets.TryGetValue((int)fr.Value.Integer, out (int Head, int Tail) chain))
+                    {
+                        for (int idx = chain.Head; idx != -1; idx = nextIdx[idx])
+                        {
+                            if (list.Count >= PairBudget)
+                            {
+                                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.JoinSize", $"hash join exceeded {PairBudget} materialized pairs");
+                                return false;
+                            }
+                            var t = new RowId?[2];
+                            t[outerSlot] = o;
+                            t[innerSlot] = innerRows[idx];
+                            list.Add(t);
+                            matched = true;
+                        }
+                    }
+                    if (!matched && isOuterJoin)
+                    {
+                        if (list.Count >= PairBudget)
+                        {
+                            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.JoinSize", $"hash join exceeded {PairBudget} materialized pairs");
+                            return false;
+                        }
+                        var t = new RowId?[2];
+                        t[outerSlot] = o;
+                        list.Add(t);
+                    }
                 }
+                result = list;
+                return true;
             }
-            result = list;
-            return true;
+            finally
+            {
+                budget?.Release(ref hashLease);
+            }
         }
 
         /// <summary>
@@ -6877,7 +7014,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             // R-SORT-3 shortened-key collisions occur only when unshortened encoded index keys exceed MaxUnshortenedKey (510 B)
             // or decoded text exceeds TextKeys.MaxIndexedUnits (255). For comma joins, match WhereCurrent's QueryTextRoundTrip = false.
             var codec = new FieldKeyCodec(NativeTypes.Text, sort);
-            var index = new TextKeyHashIndex(innerRows.Count);
+            using var index = new TextKeyHashIndex(innerRows.Count, executionOptions?.Budget);
             char[] charScratch = ArrayPool<char>.Shared.Rent(256);
             byte[] keyScratch = ArrayPool<byte>.Shared.Rent(1024);
             bool disableRoundTrip = join is null;
@@ -6892,6 +7029,11 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 }
                 for (int idx = 0; idx < innerRows.Count; idx++)
                 {
+                    if ((idx & 4095) == 0 && cancellationToken.IsCancellationRequested)
+                    {
+                        failure = SqlFailure.Canceled(SqlPhase.Open);
+                        return false;
+                    }
                     innerReader.Position(innerRows[idx]);
                     if (!TryEncodeTextColumnKey(innerReader, innerKey, codec, ref charScratch, ref keyScratch, out int keyLen, out bool isNull))
                     {
@@ -6905,7 +7047,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     {
                         return false;
                     }
-                    index.Add(keyScratch.AsSpan(0, keyLen), idx);
+                    if (!index.TryAdd(keyScratch.AsSpan(0, keyLen), idx, out failure))
+                    {
+                        return false;
+                    }
                 }
 
                 var list = new List<RowId?[]>();
@@ -6913,6 +7058,11 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 bool isOuterJoin = join is not null && join.Kind != JoinKind.Inner;
                 for (int oi = 0; oi < outerRows.Count; oi++)
                 {
+                    if ((oi & 4095) == 0 && cancellationToken.IsCancellationRequested)
+                    {
+                        failure = SqlFailure.Canceled(SqlPhase.Open);
+                        return false;
+                    }
                     RowId o = outerRows[oi];
                     outerReader.Position(o);
                     if (!TryEncodeTextColumnKey(outerReader, outerKey, codec, ref charScratch, ref keyScratch, out int keyLen, out bool isNull))
@@ -6926,8 +7076,14 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     bool matched = false;
                     if (!isNull && index.TryGetHead(keyScratch.AsSpan(0, keyLen), out int idx))
                     {
+                        int dupSteps = 0;
                         for (; idx != -1; idx = index.NextRow(idx))
                         {
+                            if ((++dupSteps & 4095) == 0 && cancellationToken.IsCancellationRequested)
+                            {
+                                failure = SqlFailure.Canceled(SqlPhase.Open);
+                                return false;
+                            }
                             probeTuple[outerSlot] = o;
                             probeTuple[innerSlot] = innerRows[idx];
                             if (join is not null)
@@ -6944,12 +7100,35 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                                     continue;
                                 }
                             }
+                            else
+                            {
+                                StandOn(probeTuple);
+                                if (WhereCurrent(out SqlFailure? whereFail) is not bool keep)
+                                {
+                                    failure = whereFail;
+                                    return false;
+                                }
+                                if (!keep)
+                                {
+                                    continue;
+                                }
+                            }
+                            if (list.Count >= PairBudget)
+                            {
+                                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.JoinSize", $"hash join exceeded {PairBudget} materialized pairs");
+                                return false;
+                            }
                             matched = true;
                             list.Add([probeTuple[0], probeTuple[1]]);
                         }
                     }
                     if (!matched && isOuterJoin)
                     {
+                        if (list.Count >= PairBudget)
+                        {
+                            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.JoinSize", $"hash join exceeded {PairBudget} materialized pairs");
+                            return false;
+                        }
                         var t = new RowId?[2];
                         t[outerSlot] = o;
                         list.Add(t);
@@ -7043,16 +7222,15 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 keyScratch = ArrayPool<byte>.Shared.Rent(maxBytes);
             }
             KeyValue textKey = KeyValue.OfText(chars);
-            if (!IndexKeys.TryWriteField(keyScratch.AsSpan(0, maxBytes), codec, ascending: true, textKey, out int indexedLen, TextKeyExtent.IndexedPrefix)
-                || indexedLen > IndexKeys.MaxUnshortenedKey)
-            {
-                return false;
-            }
-            return IndexKeys.TryWriteField(keyScratch.AsSpan(0, maxBytes), codec, ascending: true, textKey, out encodedLength, TextKeyExtent.WholeSeekArgument);
+            // When chars.Length <= MaxIndexedTextUnits (255), TextKeys.KeyUnits selects identical units for
+            // IndexedPrefix and WholeSeekArgument (TextKeys.cs:834-843), so one encode validates and produces the key (Wave 16A).
+            return IndexKeys.TryWriteField(keyScratch.AsSpan(0, maxBytes), codec, ascending: true, textKey, out encodedLength, TextKeyExtent.WholeSeekArgument)
+                && encodedLength <= IndexKeys.MaxUnshortenedKey;
         }
 
-        private struct TextKeyHashIndex
+        private struct TextKeyHashIndex : IDisposable
         {
+            private const int MaxUnbudgetedSlabBytes = 256 * 1024 * 1024;
             private byte[]? _slab;
             private int _slabLen;
             private int[]? _offsets;
@@ -7062,17 +7240,56 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             private int[]? _rowHead;
             private int[]? _rowTail;
             private readonly int[] _rowNext;
+            private readonly int _expectedKeys;
+            private readonly SqlExecutionBudget? _budget;
+            private BudgetLease _lease;
             private int _keyCount;
 
-            public TextKeyHashIndex(int innerCount)
+            public TextKeyHashIndex(int innerCount, SqlExecutionBudget? budget = null)
             {
                 _rowNext = innerCount > 0 ? new int[innerCount] : [];
+                _expectedKeys = innerCount;
+                _budget = budget;
+                _lease = default;
             }
+
+            public void Dispose() => _budget?.Release(ref _lease);
 
             public int NextRow(int rowIdx) => _rowNext[rowIdx];
 
-            public void Add(ReadOnlySpan<byte> key, int rowIdx)
+            private bool TryReserveBytes(long totalBytes, out SqlFailure? failure)
             {
+                failure = null;
+                if (_budget is null)
+                {
+                    return true;
+                }
+                if (!_lease.IsActive)
+                {
+                    if (!_budget.TryReserve(BudgetAccount.OperatorState, totalBytes, out _lease))
+                    {
+                        failure = SqlFailure.ResourceExceeded(SqlPhase.Open, "HashJoinMemoryLimit", $"text hash join ({totalBytes} bytes) exceeded execution budget");
+                        return false;
+                    }
+                    return true;
+                }
+                if (!_budget.TryResize(ref _lease, totalBytes))
+                {
+                    failure = SqlFailure.ResourceExceeded(SqlPhase.Open, "HashJoinMemoryLimit", $"text hash join ({totalBytes} bytes) exceeded execution budget");
+                    return false;
+                }
+                return true;
+            }
+
+            private long ComputeAllocatedBytes(int bucketLen, int metaLen, int slabLen) =>
+                ((long)_rowNext.Length * sizeof(int))
+                + ((long)bucketLen * sizeof(int))
+                + (((long)metaLen * 5L) * sizeof(int))
+                + slabLen;
+
+            public bool TryAdd(ReadOnlySpan<byte> key, int rowIdx, out SqlFailure? failure)
+            {
+                failure = null;
                 int hash = HashBytes(key);
                 if (_buckets is not null)
                 {
@@ -7084,35 +7301,67 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             _rowNext[rowIdx] = -1;
                             _rowNext[_rowTail![k]] = rowIdx;
                             _rowTail[k] = rowIdx;
-                            return;
+                            return true;
                         }
                     }
                 }
                 else
                 {
-                    int cap = 16;
-                    _buckets = new int[cap];
+                    int keyCap = Math.Clamp(_expectedKeys, 16, 65536);
+                    int bucketCap = (int)BitOperations.RoundUpToPowerOf2((uint)Math.Max(16L, ((long)keyCap * 4 / 3) + 1));
+                    int initialSlab = (int)Math.Min(4 * 1024 * 1024L, Math.Max(256L, (long)Math.Min(keyCap, 4096) * Math.Max(16, key.Length)));
+                    int slabCap = Math.Max(initialSlab, key.Length);
+                    if (!TryReserveBytes(ComputeAllocatedBytes(bucketCap, keyCap + 1, slabCap), out failure))
+                    {
+                        return false;
+                    }
+                    _buckets = new int[bucketCap];
                     Array.Fill(_buckets, -1);
-                    _slab = new byte[Math.Max(256, key.Length)];
-                    _offsets = new int[16];
-                    _hashes = new int[16];
-                    _bucketNext = new int[16];
-                    _rowHead = new int[16];
-                    _rowTail = new int[16];
+                    _slab = new byte[slabCap];
+                    _offsets = new int[keyCap + 1];
+                    _hashes = new int[keyCap];
+                    _bucketNext = new int[keyCap];
+                    _rowHead = new int[keyCap];
+                    _rowTail = new int[keyCap];
                 }
 
                 if (_keyCount + 1 >= _offsets!.Length)
                 {
-                    int newCap = _offsets.Length * 2;
+                    long nextMetaLong = (long)_offsets.Length * 2L;
+                    if (nextMetaLong > int.MaxValue / 4)
+                    {
+                        failure = SqlFailure.ResourceExceeded(SqlPhase.Open, "HashJoinMemoryLimit", "text hash join metadata exceeded capacity limit");
+                        return false;
+                    }
+                    int newCap = (int)nextMetaLong;
+                    if (!TryReserveBytes(ComputeAllocatedBytes(_buckets.Length, newCap, _slab!.Length), out failure))
+                    {
+                        return false;
+                    }
                     Array.Resize(ref _offsets, newCap);
                     Array.Resize(ref _hashes, newCap);
                     Array.Resize(ref _bucketNext, newCap);
                     Array.Resize(ref _rowHead, newCap);
                     Array.Resize(ref _rowTail, newCap);
                 }
-                if (_slabLen + key.Length > _slab!.Length)
+                long neededSlab = (long)_slabLen + key.Length;
+                if (neededSlab > _slab!.Length)
                 {
-                    Array.Resize(ref _slab, Math.Max(_slab.Length * 2, _slabLen + key.Length));
+                    long grownSlab = Math.Max((long)_slab.Length * 2L, neededSlab);
+                    if (grownSlab > MaxUnbudgetedSlabBytes || grownSlab > int.MaxValue)
+                    {
+                        if (_budget is not null)
+                        {
+                            failure = SqlFailure.ResourceExceeded(SqlPhase.Open, "HashJoinMemoryLimit", $"text hash join slab ({grownSlab} bytes) exceeded limit");
+                        }
+                        return false;
+                    }
+                    int nextSlabCap = (int)grownSlab;
+                    if (!TryReserveBytes(ComputeAllocatedBytes(_buckets.Length, _offsets.Length, nextSlabCap), out failure))
+                    {
+                        return false;
+                    }
+                    Array.Resize(ref _slab, nextSlabCap);
                 }
 
                 int keyId = _keyCount++;
@@ -7124,9 +7373,12 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 _rowTail![keyId] = rowIdx;
                 _rowNext[rowIdx] = -1;
 
-                if (_keyCount * 4 > _buckets.Length * 3)
+                if ((long)_keyCount * 4L > (long)_buckets.Length * 3L)
                 {
-                    Rehash();
+                    if (!TryRehash(out failure))
+                    {
+                        return false;
+                    }
                 }
                 else
                 {
@@ -7134,6 +7386,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     _bucketNext![keyId] = _buckets[b];
                     _buckets[b] = keyId;
                 }
+                return true;
             }
 
             public bool TryGetHead(ReadOnlySpan<byte> key, out int head)
@@ -7163,9 +7416,19 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 return _slab.AsSpan(start, _offsets[keyId + 1] - start);
             }
 
-            private void Rehash()
+            private bool TryRehash(out SqlFailure? failure)
             {
-                int newLen = _buckets!.Length * 2;
+                long newLenLong = (long)_buckets!.Length * 2L;
+                if (newLenLong > int.MaxValue / 4)
+                {
+                    failure = SqlFailure.ResourceExceeded(SqlPhase.Open, "HashJoinMemoryLimit", "text hash join bucket table exceeded capacity limit");
+                    return false;
+                }
+                int newLen = (int)newLenLong;
+                if (!TryReserveBytes(ComputeAllocatedBytes(newLen, _offsets!.Length, _slab!.Length), out failure))
+                {
+                    return false;
+                }
                 int[] nextBuckets = new int[newLen];
                 Array.Fill(nextBuckets, -1);
                 int mask = newLen - 1;
@@ -7176,6 +7439,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     nextBuckets[b] = k;
                 }
                 _buckets = nextBuckets;
+                return true;
             }
 
             internal static int HashBytes(ReadOnlySpan<byte> bytes)
@@ -7513,8 +7777,14 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             failure = null;
             var list = new List<RowId>();
             RowReader reader = readers[slot]!;
+            int count = 0;
             for (RowId? root = reader.Scan.Next(null); root is { } r; root = reader.Scan.Next(r))
             {
+                if ((++count & 4095) == 0 && cancellationToken.IsCancellationRequested)
+                {
+                    failure = SqlFailure.Canceled(SqlPhase.Open);
+                    return null;
+                }
                 list.Add(r);
             }
             if (reader.Scan.LastFailure is { } storage)
@@ -7592,11 +7862,6 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         List<RowId?[]>? right = left is null ? null : Produce(join.Right, out failure);
                         if (left is null || right is null)
                         {
-                            return null;
-                        }
-                        if ((long)left.Count * right.Count > PairBudget)
-                        {
-                            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.JoinSize", $"{left.Count} x {right.Count} candidate pairs: the nested loop is bounded at {PairBudget}");
                             return null;
                         }
                         bool isTopBaseTwoTableSnapshotNoWhere = ReferenceEquals(join, plan.Tree)
@@ -7752,6 +8017,11 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                                     {
                                         for (int idx = chain.Head; idx != -1; idx = multiNextIdx![idx])
                                         {
+                                            if (list.Count >= PairBudget)
+                                            {
+                                                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.JoinSize", $"hash join exceeded {PairBudget} materialized pairs");
+                                                return null;
+                                            }
                                             RowId?[] i = inner[idx];
                                             var emitted = new RowId?[width];
                                             for (int s = 0; s < width; s++)
@@ -7781,6 +8051,11 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                                             "a preserved-side row passing a LEFT JOIN preserved-side ON predicate with zero inner matches is not recorded (pre-filter vs inner-join demotion is undecided)");
                                         return null;
                                     }
+                                    if (list.Count >= PairBudget)
+                                    {
+                                        failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.JoinSize", $"hash join exceeded {PairBudget} materialized pairs");
+                                        return null;
+                                    }
                                     list.Add((RowId?[])o.Clone());
                                 }
                             }
@@ -7794,6 +8069,11 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             goto MultiTableJoinDone;
                         }
                     MultiTableNestedFallback:
+                        if ((long)outer.Count * inner.Count > PairBudget)
+                        {
+                            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.JoinSize", $"{outer.Count} x {inner.Count} candidate pairs: the nested loop is bounded at {PairBudget}");
+                            return null;
+                        }
                         foreach (RowId?[] o in outer)
                         {
                             if (join.PreservedOnFilter is { } preservedFilter)
@@ -8702,10 +8982,28 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
 
         private List<ResultRow>? Materialize(out SqlFailure? failure)
         {
+            failure = null;
             List<ResultRow>? rows;
             if (plan.Grouped && plan.Keys.Count == 0 && plan.Tree is { } crossTree && plan.TwoTable is null && IsPureCrossTree(crossTree))
             {
                 rows = StreamingCrossGroups(crossTree, out failure);
+            }
+            else if (plan.Grouped
+                && plan.Keys.Count == 0
+                && plan.Having is null
+                && plan.ComplexExpansionList.Count == 0
+                && plan.TwoTable is { } twoCount
+                && twoCount.Form != TwoTableJoinForm.Cross
+                && plan.Aggregates.Count == 1
+                && plan.Aggregates[0] is { Kind: AggregateKind.CountRows }
+                && (plan.Where is null || (plan.Tree is CrossNode && twoCount.IsCommaJoin && twoCount.Form == TwoTableJoinForm.InnerEquality && !twoCount.HasExtraWhere))
+                && TryStreamingTwoTableCountStar(twoCount, out List<ResultRow>? streamedCountRows, out failure))
+            {
+                rows = streamedCountRows;
+            }
+            else if (failure is not null)
+            {
+                return null;
             }
             else
             {
@@ -11324,7 +11622,16 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             {
                 return DistinctDerivedMemo(roots, out failure);
             }
-            if (UseSpill && plan.ColumnList.Count > 0)
+            bool isGeneralSingleTableSubqueryDistinct = isSubquery
+                && !derived
+                && plan.Tree is null
+                && plan.Sources.Count == 1
+                && plan.Sources[0].Subquery is null
+                && !plan.Grouped
+                && plan.ComplexExpansionList.Count == 0
+                && IsGeneralCollation()
+                && roots.Count <= 4096;
+            if (UseSpill && plan.ColumnList.Count > 0 && !isGeneralSingleTableSubqueryDistinct)
             {
                 return SpilledDistinct(roots, out failure);
             }
@@ -12773,6 +13080,263 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 }
             }
             return mixedBigIntSumColumns;
+        }
+
+        /// <summary>
+        /// Streams ungrouped scalar <c>Count(*)</c> directly from an eligible two-table LONG or TEXT equality hash join
+        /// without materializing <c>RowId?[2]</c> pair arrays, <see cref="_tuples"/>, or <see cref="ResultRow"/> lists
+        /// (W-01/perf Wave 16C). Returns <see langword="false"/> with <paramref name="failure"/> null to fall back cleanly.
+        /// </summary>
+        private bool TryStreamingTwoTableCountStar(TwoTableJoin two, out List<ResultRow>? rows, out SqlFailure? failure)
+        {
+            rows = null;
+            failure = null;
+            JoinNode? join = plan.Tree as JoinNode;
+            BoundExpression? pred = join is not null ? join.On : plan.Where;
+            if (two.LeftKey is null || two.RightKey is null || !HasExactTwoTableEqualityPredicate(pred, two.LeftKey, two.RightKey))
+            {
+                return false;
+            }
+            bool isLong = two.LeftKey is { TypeCode: NativeTypes.Long, CalculatedResultType: null }
+                && two.RightKey is { TypeCode: NativeTypes.Long, CalculatedResultType: null };
+            bool isText = !isLong
+                && two.LeftKey is { TypeCode: NativeTypes.Text, CalculatedResultType: null }
+                && two.RightKey is { TypeCode: NativeTypes.Text, CalculatedResultType: null }
+                && Collation is DatabaseCollation { Sort: not null };
+            if (!isLong && !isText)
+            {
+                return false;
+            }
+            if (readers[0] is null || readers[1] is null)
+            {
+                return false;
+            }
+            List<RowId>? rows0 = ScanAll(0, out failure);
+            List<RowId>? rows1 = rows0 is null ? null : ScanAll(1, out failure);
+            if (rows0 is null || rows1 is null)
+            {
+                return true; // failure is set; abort Materialize directly
+            }
+            if (FeedOrderOpen() is { } feedOpen)
+            {
+                failure = feedOpen;
+                return true;
+            }
+
+            bool isOuterJoin = two.Form is TwoTableJoinForm.LeftEquality or TwoTableJoinForm.RightEquality;
+            int outerSlot = two.Form switch
+            {
+                TwoTableJoinForm.LeftEquality => 0,
+                TwoTableJoinForm.RightEquality => 1,
+                _ => rows0.Count >= rows1.Count ? 0 : 1, // inner join: build hash on smaller side
+            };
+            int innerSlot = 1 - outerSlot;
+            List<RowId> outerRows = outerSlot == 0 ? rows0 : rows1;
+            List<RowId> innerRows = innerSlot == 0 ? rows0 : rows1;
+            ColumnDescriptor outerKey = outerSlot == 0 ? two.LeftKey : two.RightKey;
+            ColumnDescriptor innerKey = innerSlot == 0 ? two.LeftKey : two.RightKey;
+            RowReader outerReader = readers[outerSlot]!;
+            RowReader innerReader = readers[innerSlot]!;
+
+            if (cancellationToken.IsCancellationRequested)
+            {
+                failure = SqlFailure.Canceled(SqlPhase.Open);
+                return true;
+            }
+            long totalCount = 0;
+            if (isLong)
+            {
+                if (innerRows.Count == 0)
+                {
+                    totalCount = isOuterJoin ? outerRows.Count : 0;
+                }
+                else
+                {
+                    SqlExecutionBudget? budget = executionOptions?.Budget;
+                    BudgetLease hashLease = default;
+                    if (budget is not null)
+                    {
+                        long estimatedBytes = checked((long)innerRows.Count * 24L);
+                        if (!budget.TryReserve(BudgetAccount.OperatorState, estimatedBytes, out hashLease))
+                        {
+                            failure = SqlFailure.ResourceExceeded(SqlPhase.Open, "HashJoinMemoryLimit", $"hash join count build ({estimatedBytes} bytes) exceeded execution budget");
+                            return true;
+                        }
+                    }
+                    try
+                    {
+                        var counts = new Dictionary<int, int>(innerRows.Count);
+                        for (int idx = 0; idx < innerRows.Count; idx++)
+                        {
+                            if ((idx & 4095) == 0 && cancellationToken.IsCancellationRequested)
+                            {
+                                failure = SqlFailure.Canceled(SqlPhase.Open);
+                                return true;
+                            }
+                            innerReader.Position(innerRows[idx]);
+                            FieldResult fr = innerReader.Read(innerKey);
+                            if (!fr.Succeeded)
+                            {
+                                return false;
+                            }
+                            if (fr.Value.Kind != NativeKind.Long)
+                            {
+                                continue;
+                            }
+                            int k = (int)fr.Value.Integer;
+                            ref int c = ref CollectionsMarshal.GetValueRefOrAddDefault(counts, k, out _);
+                            c++;
+                        }
+                        for (int oi = 0; oi < outerRows.Count; oi++)
+                        {
+                            if ((oi & 4095) == 0 && cancellationToken.IsCancellationRequested)
+                            {
+                                failure = SqlFailure.Canceled(SqlPhase.Open);
+                                return true;
+                            }
+                            outerReader.Position(outerRows[oi]);
+                            FieldResult fr = outerReader.Read(outerKey);
+                            if (!fr.Succeeded)
+                            {
+                                return false;
+                            }
+                            if (fr.Value.Kind == NativeKind.Long && counts.TryGetValue((int)fr.Value.Integer, out int matchCount))
+                            {
+                                totalCount += matchCount;
+                            }
+                            else if (isOuterJoin)
+                            {
+                                totalCount++;
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        budget?.Release(ref hashLease);
+                    }
+                }
+            }
+            else
+            {
+                SortDescriptor sort = ((DatabaseCollation)Collation!).Sort!;
+                var codec = new FieldKeyCodec(NativeTypes.Text, sort);
+                using var index = new TextKeyHashIndex(innerRows.Count, executionOptions?.Budget);
+                char[] charScratch = ArrayPool<char>.Shared.Rent(256);
+                byte[] keyScratch = ArrayPool<byte>.Shared.Rent(1024);
+                bool disableRoundTrip = join is null;
+                bool prevOuterRt = outerReader.QueryTextRoundTrip;
+                bool prevInnerRt = innerReader.QueryTextRoundTrip;
+                try
+                {
+                    if (disableRoundTrip)
+                    {
+                        outerReader.QueryTextRoundTrip = false;
+                        innerReader.QueryTextRoundTrip = false;
+                    }
+                    for (int idx = 0; idx < innerRows.Count; idx++)
+                    {
+                        if ((idx & 4095) == 0 && cancellationToken.IsCancellationRequested)
+                        {
+                            failure = SqlFailure.Canceled(SqlPhase.Open);
+                            return true;
+                        }
+                        innerReader.Position(innerRows[idx]);
+                        if (!TryEncodeTextColumnKey(innerReader, innerKey, codec, ref charScratch, ref keyScratch, out int keyLen, out bool isNull))
+                        {
+                            return false;
+                        }
+                        if (!isNull && !index.TryAdd(keyScratch.AsSpan(0, keyLen), idx, out failure))
+                        {
+                            return failure is not null;
+                        }
+                    }
+
+                    var probeTuple = new RowId?[2];
+                    for (int oi = 0; oi < outerRows.Count; oi++)
+                    {
+                        if ((oi & 4095) == 0 && cancellationToken.IsCancellationRequested)
+                        {
+                            failure = SqlFailure.Canceled(SqlPhase.Open);
+                            return true;
+                        }
+                        RowId o = outerRows[oi];
+                        outerReader.Position(o);
+                        if (!TryEncodeTextColumnKey(outerReader, outerKey, codec, ref charScratch, ref keyScratch, out int keyLen, out bool isNull))
+                        {
+                            return false;
+                        }
+                        bool matched = false;
+                        if (!isNull && index.TryGetHead(keyScratch.AsSpan(0, keyLen), out int idx))
+                        {
+                            int dupSteps = 0;
+                            for (; idx != -1; idx = index.NextRow(idx))
+                            {
+                                if ((++dupSteps & 4095) == 0 && cancellationToken.IsCancellationRequested)
+                                {
+                                    failure = SqlFailure.Canceled(SqlPhase.Open);
+                                    return true;
+                                }
+                                probeTuple[outerSlot] = o;
+                                probeTuple[innerSlot] = innerRows[idx];
+                                StandOn(probeTuple);
+                                if (join is not null)
+                                {
+                                    RowTest test = TestTwoTableJoinCondition(join, two, out SqlFailure? condFail);
+                                    if (condFail is not null)
+                                    {
+                                        failure = condFail;
+                                        return true;
+                                    }
+                                    if (test != RowTest.Match)
+                                    {
+                                        continue;
+                                    }
+                                }
+                                else
+                                {
+                                    if (WhereCurrent(out SqlFailure? whereFail) is not bool keep)
+                                    {
+                                        failure = whereFail;
+                                        return true;
+                                    }
+                                    if (!keep)
+                                    {
+                                        continue;
+                                    }
+                                }
+                                matched = true;
+                                totalCount++;
+                            }
+                        }
+                        if (!matched && isOuterJoin)
+                        {
+                            totalCount++;
+                        }
+                    }
+                }
+                finally
+                {
+                    if (disableRoundTrip)
+                    {
+                        outerReader.QueryTextRoundTrip = prevOuterRt;
+                        innerReader.QueryTextRoundTrip = prevInnerRt;
+                    }
+                    ArrayPool<char>.Shared.Return(charScratch);
+                    ArrayPool<byte>.Shared.Return(keyScratch);
+                }
+            }
+
+            _slotWidth = 1;
+            var state = new AggregateState { Count = totalCount };
+            NativeVariant result = Finish(plan.Aggregates[0], ref state, out failure);
+            if (failure is not null)
+            {
+                SelectValues.Clear(ref result);
+                return true;
+            }
+            _slots.Add(result);
+            rows = [new ResultRow(default, 0, 0)];
+            return true;
         }
 
         /// <summary>
