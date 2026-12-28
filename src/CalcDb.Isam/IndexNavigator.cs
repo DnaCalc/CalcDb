@@ -555,7 +555,9 @@ public sealed class IndexNavigator
         return null;
     }
 
-    private const int PeerWalkBudget = 1_000_000;
+    // A-04 §§4.1, 6.3: scale peer-walk budget to the full 64 GiB (16,777,216-page) address space so
+    // > 3.8 GiB indexes never trip a false cycle refusal at 1,000,000 leaves.
+    private const int PeerWalkBudget = (int)LargeFileMode.LargeFileMaxPages;
 
     private static IndexPosition At(uint leaf, int ordinal, IndexPage p)
     {

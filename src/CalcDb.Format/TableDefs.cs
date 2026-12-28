@@ -590,9 +590,9 @@ public static class TableDefUpdater
         TableDefRules t = d.TableDef;
         IndexDescriptorRules ix = d.IndexDescriptor;
         long nextRows = (long)t.RowCount.Read(firstPage) + rowCountDelta;
-        if (nextRows < 0 || nextRows > uint.MaxValue)
+        if (nextRows < 0 || nextRows > LargeFileMode.MaxRowsPerTable)
         {
-            failure = $"TableDef RowCount delta {rowCountDelta} moves count out of range ({nextRows})";
+            failure = $"TableDef RowCount delta {rowCountDelta} moves count out of range ({nextRows}; max {LargeFileMode.MaxRowsPerTable}, A-04 D-LARGE-6)";
             return false;
         }
         for (int i = 0; i < incrementUniqueEntryCounts.Count; i++)
@@ -667,8 +667,202 @@ public static class TableDefUpdater
             // R-FMT-2 II-05 (evidence/r-q10-statistics-words/insert-new: (8,7)->(8,8);
             // evidence/r-q51-codecs-props-compact/dec-desc-keys-accdb page 42 0x4F/0x5B: (10,10)->(10,11)):
             // inserting a new key raises word1 by 1 without clamping to word0 (word0 is clamped only on delete).
-            ulong nextW1 = w1Field.Read(firstPage) + 1;
+            // A-04 §1.2 / §6.1 (D-LARGE-6): clamp UniqueEntryCount at signed 32-bit max so DistinctCount never wraps negative.
+            ulong currentW1 = w1Field.Read(firstPage);
+            ulong nextW1 = currentW1 >= LargeFileMode.MaxRowsPerTable ? LargeFileMode.MaxRowsPerTable : currentW1 + 1;
             w1Field.Write(firstPage, nextW1);
+        }
+        return true;
+    }
+}
+
+/// <summary>
+/// Locates usage-map <see cref="RowLocator"/> fields inside a single- or multi-page TableDef logical stream and
+/// builds 1- or 2-page byte patches for <c>D-LARGE-5</c> usage-map relocation (A-04 §4.2,
+/// <c>evidence/r-large-1/lfm-map-accdb</c> <c>b6060e83d5.a1</c>).
+/// </summary>
+public static class TableDefUsageMapLocator
+{
+    /// <summary>
+    /// Find the unique logical byte offset in <paramref name="stream"/> whose 4-byte usage-map locator equals
+    /// <paramref name="targetMap"/> across <c>TableDef.OwnedMap</c>, <c>TableDef.FreeMap</c>,
+    /// <c>PhysicalIndex[k].OwnedMap</c>, and trailing <c>LvalColumnMap[c].OwnedMap</c>/<c>FreeMap</c>.
+    /// </summary>
+    public static bool TryFindLocatorOffset(
+        TableDefSegmentView stream,
+        RowLocator targetMap,
+        FormatDescriptor d,
+        out long logicalOffset,
+        out string? failure)
+    {
+        logicalOffset = -1;
+        failure = null;
+        TableDefRules t = d.TableDef;
+        ColumnBlockRules c = d.Column;
+        IndexDescriptorRules r = d.IndexDescriptor;
+
+        List<long> matches = [];
+        try
+        {
+            if (RowLocator.FromWord((uint)stream.Read(t.OwnedMap)) == targetMap)
+            {
+                matches.Add(t.OwnedMap.Offset);
+            }
+            if (RowLocator.FromWord((uint)stream.Read(t.FreeMap)) == targetMap)
+            {
+                matches.Add(t.FreeMap.Offset);
+            }
+
+            int columns = (int)stream.Read(t.ColumnCount);
+            uint realIndexesRaw = (uint)stream.Read(t.RealIndexCount);
+            uint logicalIndexesRaw = (uint)stream.Read(t.LogicalIndexCount);
+            if (realIndexesRaw > 1000 || logicalIndexesRaw > 1000)
+            {
+                failure = $"TableDef index counts ({realIndexesRaw}/{logicalIndexesRaw}) exceed bounds";
+                return false;
+            }
+            int realIndexes = (int)realIndexesRaw;
+            int logicalIndexes = (int)logicalIndexesRaw;
+
+            long position = t.RealIndexRecordsOffset
+                + ((long)t.RealIndexRecordBytes * realIndexes)
+                + ((long)c.BlockBytes * columns);
+            if (position > stream.Length)
+            {
+                failure = "TableDef column blocks run past stream end";
+                return false;
+            }
+            if (!TrySkipNames(stream, t, columns, ref position, out failure))
+            {
+                return false;
+            }
+
+            Span<byte> locatorBytes = stackalloc byte[4];
+            for (int i = 0; i < realIndexes; i++)
+            {
+                long mapOff = position + r.OwnedMap.Offset;
+                if (!stream.TryRead(mapOff, locatorBytes))
+                {
+                    failure = $"physical index {i} map locator runs past TableDef stream";
+                    return false;
+                }
+                if (RowLocator.Decode(locatorBytes) == targetMap)
+                {
+                    matches.Add(mapOff);
+                }
+                position += r.PhysicalBlockBytes;
+            }
+
+            position += (long)logicalIndexes * r.LogicalBlockBytes;
+            if (position > stream.Length)
+            {
+                failure = "TableDef logical index blocks run past stream end";
+                return false;
+            }
+            if (!TrySkipNames(stream, t, logicalIndexes, ref position, out failure))
+            {
+                return false;
+            }
+
+            Span<byte> lvalRec = stackalloc byte[10];
+            for (int i = 0; i < columns && stream.TryRead(position, lvalRec[..2]); i++)
+            {
+                ushort phys = (ushort)(lvalRec[0] | (lvalRec[1] << 8));
+                if (phys == TableDefEncoder.StreamTerminator || !stream.TryRead(position, lvalRec))
+                {
+                    break;
+                }
+                if (RowLocator.Decode(lvalRec.Slice(2, 4)) == targetMap)
+                {
+                    matches.Add(position + 2);
+                }
+                if (RowLocator.Decode(lvalRec.Slice(6, 4)) == targetMap)
+                {
+                    matches.Add(position + 6);
+                }
+                position += lvalRec.Length;
+            }
+        }
+        catch (FormatViolationException ex)
+        {
+            failure = ex.Message;
+            return false;
+        }
+
+        if (matches.Count == 0)
+        {
+            failure = $"usage map locator {targetMap} was not found in TableDef";
+            return false;
+        }
+        if (matches.Count > 1)
+        {
+            failure = $"usage map locator {targetMap} appears {matches.Count} times in TableDef (ambiguous relocation target)";
+            return false;
+        }
+        logicalOffset = matches[0];
+        return true;
+    }
+
+    /// <summary>
+    /// Build 1 (contiguous) or 2 (continuation-straddling) physical page byte patches writing
+    /// <paramref name="newLocator"/> at <paramref name="logicalOffset"/> in <paramref name="stream"/>.
+    /// </summary>
+    public static bool TryBuildLocatorPatches(
+        TableDefSegmentView stream,
+        long logicalOffset,
+        RowLocator newLocator,
+        out IReadOnlyList<(uint Page, int PageOffset, byte[] Bytes)> patches,
+        out string? failure)
+    {
+        patches = [];
+        failure = null;
+        if (newLocator.Page > LargeFileMode.LargeFileMaxPageNumber)
+        {
+            failure = $"relocated usage map page {newLocator.Page} exceeds 24-bit RowLocator ceiling {LargeFileMode.LargeFileMaxPageNumber}";
+            return false;
+        }
+        Span<byte> encoded = stackalloc byte[4];
+        newLocator.Encode(encoded);
+
+        var result = new List<(uint Page, int PageOffset, List<byte> Bytes)>(2);
+        for (int b = 0; b < 4; b++)
+        {
+            if (stream.Locate(logicalOffset + b) is not { } loc)
+            {
+                failure = $"TableDef logical offset {logicalOffset + b} lies outside stream segments";
+                return false;
+            }
+            if (result.Count > 0 && result[^1].Page == loc.Page && result[^1].PageOffset + result[^1].Bytes.Count == loc.PageOffset)
+            {
+                result[^1].Bytes.Add(encoded[b]);
+            }
+            else
+            {
+                result.Add((loc.Page, loc.PageOffset, [encoded[b]]));
+            }
+        }
+        patches = [.. result.Select(static p => (p.Page, p.PageOffset, p.Bytes.ToArray()))];
+        return true;
+    }
+
+    private static bool TrySkipNames(TableDefSegmentView stream, TableDefRules t, int count, ref long position, out string? failure)
+    {
+        failure = null;
+        Span<byte> lenBytes = stackalloc byte[2];
+        for (int i = 0; i < count; i++)
+        {
+            if (!stream.TryRead(position, lenBytes))
+            {
+                failure = $"TableDef name {i} length beyond stream";
+                return false;
+            }
+            int length = lenBytes[0] | (lenBytes[1] << 8);
+            if (length > TableDefDecoder.MaxNameBytes || length % 2 != 0 || position + t.NameLengthBytes + length > stream.Length)
+            {
+                failure = $"TableDef name {i} has invalid length {length}";
+                return false;
+            }
+            position += t.NameLengthBytes + length;
         }
         return true;
     }

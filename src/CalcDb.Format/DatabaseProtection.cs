@@ -499,7 +499,8 @@ public static class DatabaseProtection
         Span<byte> storedPage0,
         string? newPassword,
         FormatDescriptor d,
-        AgileEncryptionMaterial? material = null)
+        AgileEncryptionMaterial? material = null,
+        bool preserveModernVersion = false)
     {
         if (newPassword is not null && !IsValidNewPassword(newPassword))
         {
@@ -513,10 +514,20 @@ public static class DatabaseProtection
             throw new ArgumentException("Page 0 creation DATE is not a finite day number.", nameof(storedPage0));
         }
 
-        // Protecting or clearing an ACCDB sets format version 03 01 (dbVersion140 / Agile) and preserves it on clear
-        // (a68320f3ea.a1: after-accdb-newpwd-close, after-accdb-newpwd-clear-close, after-accdb-compact-clear).
-        d.Header.Version.Write(decoded, 3u);
-        decoded[d.Header.Version.Offset + 1] = 0x01;
+        // Protecting or clearing an ACCDB ALWAYS preserves any Page 0 0x80 LargeActive safety seal (A-04 §2.3 D-LARGE-3).
+        // Per evidence/r-large-1/lfm-encrypt-ver-accdb (cdb10b69b3.a1) & r-q76:
+        // - In-place Database.NewPassword (preserveModernVersion: false) writes base 03 01 (0x03/0x83 + [21]=0x01);
+        // - CompactDatabase(..., ";pwd=secret") (preserveModernVersion: true) preserves Ace2016 (05 00 / 85 00) and
+        //   Ace2019 (06 00 / 86 00) via UpgradePreservingSeal.
+        byte currentRawVersion = (byte)d.Header.Version.Read(decoded);
+        byte targetVersion = preserveModernVersion
+            ? LargeFileMode.UpgradePreservingSeal(currentRawVersion, 3)
+            : (byte)((currentRawVersion & LargeFileMode.LargeSealBit) | 3);
+        d.Header.Version.Write(decoded, targetVersion);
+        if ((targetVersion & 0x7F) <= 3)
+        {
+            decoded[d.Header.Version.Offset + 1] = 0x01;
+        }
 
         if (string.IsNullOrEmpty(newPassword))
         {

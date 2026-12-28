@@ -435,6 +435,45 @@ public sealed record MapDeclaration(byte Type, uint InlineBase, byte[] InlineBit
     /// <summary>Standard inline bitmap payload width in Jet 4 / ACE: 64 bytes (512 pages) after the 5-byte header.</summary>
     public const int DefaultInlineBitmapBytes = 64;
 
+    /// <summary>Number of pages covered by one <c>0x05</c> usage-map bitmap page (<c>(PageSize - 4) * 8 = 32,736</c> for 4 KiB pages).</summary>
+    public static long PerBitmapCapacity(FormatDescriptor d) => (long)(d.PageSize - d.Map.BitmapPageBodyOffset) * 8L;
+
+    /// <summary>Maximum <c>Type 0x01</c> reference pointer count supported by the 64 GiB address space (<c>513</c> pointers = <c>2,053</c> bytes; A-04 §§4.1, 6.1).</summary>
+    public static int MaxReferencePointers(FormatDescriptor d)
+    {
+        int pageCapacity = (d.PageSize - d.DataPage.SlotBase - d.DataPage.SlotEntryBytes - d.Map.ReferencePointersOffset) / d.Map.ReferencePointerBytes;
+        return Math.Min(LargeFileMode.MaxReferenceMapPointers, pageCapacity);
+    }
+
+    /// <summary>
+    /// Encode a <c>Type 0x01</c> reference usage-map declaration holding <paramref name="bitmapPages"/> pointers
+    /// (up to <see cref="MaxReferencePointers"/> = <c>513</c> pointers = <c>2,053</c> bytes covering 64 GiB; A-04 §§4.1, 6.1).
+    /// </summary>
+    public static byte[] EncodeReference(ReadOnlySpan<uint> bitmapPages, FormatDescriptor d)
+    {
+        MapRules m = d.Map;
+        int maxPointers = MaxReferencePointers(d);
+        if (bitmapPages.Length < 1 || bitmapPages.Length > maxPointers)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(bitmapPages),
+                bitmapPages.Length,
+                $"Type 0x01 reference map pointer count {bitmapPages.Length} must be in [1, {maxPointers}] (A-04 §6.1).");
+        }
+        byte[] result = new byte[m.ReferencePointersOffset + (bitmapPages.Length * m.ReferencePointerBytes)];
+        m.Type.Write(result, 1);
+        for (int i = 0; i < bitmapPages.Length; i++)
+        {
+            int off = m.ReferencePointersOffset + (i * m.ReferencePointerBytes);
+            uint ptr = bitmapPages[i];
+            result[off] = (byte)ptr;
+            result[off + 1] = (byte)(ptr >> 8);
+            result[off + 2] = (byte)(ptr >> 16);
+            result[off + 3] = (byte)(ptr >> 24);
+        }
+        return result;
+    }
+
     public bool IsInline => Type == 0;
 
     /// <summary>
@@ -511,7 +550,14 @@ public sealed record MapDeclaration(byte Type, uint InlineBase, byte[] InlineBit
                 failure = "reference map declaration is truncated or unaligned";
                 return null;
             }
-            var pages = new List<uint>();
+            int pointerCount = (declaration.Length - m.ReferencePointersOffset) / m.ReferencePointerBytes;
+            int maxPointers = MaxReferencePointers(d);
+            if (pointerCount > maxPointers)
+            {
+                failure = $"reference map declaration has {pointerCount} bitmap pointers, exceeding the 64 GiB ceiling of {maxPointers} pointers (A-04 §6.1)";
+                return null;
+            }
+            var pages = new List<uint>(pointerCount);
             for (int at = m.ReferencePointersOffset; at + m.ReferencePointerBytes <= declaration.Length; at += m.ReferencePointerBytes)
             {
                 pages.Add((uint)(declaration[at] | (declaration[at + 1] << 8) | (declaration[at + 2] << 16) | (declaration[at + 3] << 24)));
