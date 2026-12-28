@@ -26,14 +26,15 @@ public readonly record struct LockerOwner(EngineKind Kind, string UserName);
 /// </summary>
 public sealed class InProcessFileCoordinator
 {
-    private readonly record struct PageWriteEntry(long Version, ComDatabaseSession Writer);
     private readonly record struct SessionRegistration(EngineKind Kind, bool Exclusive, bool ReadOnly);
 
     private readonly Lock _gate = new();
-    private readonly Dictionary<ulong, PageWriteEntry> _pageWrites = [];
     private readonly Dictionary<ComDatabaseSession, SessionRegistration> _sessions = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<ComDatabaseSession, long> _sessionVersions = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<ComDatabaseSession, HashSet<ulong>> _sessionPendingPages = new(ReferenceEqualityComparer.Instance);
+    // A-04 §6.6 (N12, P17): collapse per-session pending-page sets to a single FullRefreshPending bit once
+    // tracked pages exceed Cache.FrameCount so coordinator memory stays strictly bounded at 64 GiB.
+    private readonly HashSet<ComDatabaseSession> _fullRefreshPending = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<LockerId, HashSet<ComDatabaseSession>> _conflictWatchersByHolder = [];
     private readonly Dictionary<ComDatabaseSession, (HashSet<ulong> Pages, ulong ExtentPages)> _conflictPendingPages = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<LockerId, LockerOwner> _lockers = [];
@@ -252,6 +253,7 @@ public sealed class InProcessFileCoordinator
             _sessions.Remove(session);
             _sessionVersions.Remove(session);
             _sessionPendingPages.Remove(session);
+            _fullRefreshPending.Remove(session);
             _sessionPendingSinceTickMs.Remove(session);
             _sessionExternallyDroppedTables.Remove(session);
             _conflictPendingPages.Remove(session);
@@ -353,10 +355,6 @@ public sealed class InProcessFileCoordinator
             {
                 _diskExtentPages = extentPages;
             }
-            foreach (ulong page in pages)
-            {
-                _pageWrites[page] = new PageWriteEntry(version, writer);
-            }
             _sessionVersions[writer] = version;
             long writeTickMs = Environment.TickCount64;
             foreach ((ComDatabaseSession peer, HashSet<ulong> pending) in _sessionPendingPages)
@@ -367,9 +365,25 @@ public sealed class InProcessFileCoordinator
                     {
                         EnsurePendingSinceTickLocked(peer, writeTickMs);
                     }
+                    if (_fullRefreshPending.Contains(peer))
+                    {
+                        continue;
+                    }
+                    int cap = Math.Max(1, peer.Cache.FrameCount);
+                    if (pending.Count + pages.Count > cap)
+                    {
+                        pending.Clear();
+                        _fullRefreshPending.Add(peer);
+                        continue;
+                    }
                     foreach (ulong page in pages)
                     {
                         pending.Add(page);
+                    }
+                    if (pending.Count > cap)
+                    {
+                        pending.Clear();
+                        _fullRefreshPending.Add(peer);
                     }
                 }
             }
@@ -516,11 +530,24 @@ public sealed class InProcessFileCoordinator
     public ulong[] TakeExternallyModifiedPages(ComDatabaseSession reader, IReadOnlyCollection<ulong>? filterPages, out ulong diskExtentPages) =>
         TakeExternallyModifiedPages(reader, filterPages, out diskExtentPages, out _);
 
+    /// <summary>True when <paramref name="reader"/>'s pending-page set collapsed to full-refresh mode (<c>N12</c>).</summary>
+    public bool IsFullRefreshPending(ComDatabaseSession reader)
+    {
+        lock (_gate)
+        {
+            return _fullRefreshPending.Contains(reader);
+        }
+    }
+
     /// <summary>Whether any other in-process session has written any of <paramref name="pages"/> to disk that <paramref name="reader"/> has not refreshed yet.</summary>
     public bool HasPendingExternalPages(ComDatabaseSession reader, IReadOnlyCollection<ulong> pages)
     {
         lock (_gate)
         {
+            if (_fullRefreshPending.Contains(reader))
+            {
+                return pages.Count > 0;
+            }
             if (!_sessionPendingPages.TryGetValue(reader, out HashSet<ulong>? pending) || pending.Count == 0)
             {
                 return false;
@@ -549,7 +576,8 @@ public sealed class InProcessFileCoordinator
     {
         lock (_gate)
         {
-            bool hasPending = (_sessionPendingPages.TryGetValue(reader, out HashSet<ulong>? pending) && pending.Count > 0)
+            bool hasPending = _fullRefreshPending.Contains(reader)
+                || (_sessionPendingPages.TryGetValue(reader, out HashSet<ulong>? pending) && pending.Count > 0)
                 || (_sessionExternallyDroppedTables.TryGetValue(reader, out HashSet<string>? dropped) && dropped.Count > 0);
             if (hasPending && _sessionPendingSinceTickMs.TryGetValue(reader, out firstPendingTickMs))
             {
@@ -584,7 +612,8 @@ public sealed class InProcessFileCoordinator
 
     private void ClearPendingSinceTickIfIdleLocked(ComDatabaseSession reader)
     {
-        bool hasPages = _sessionPendingPages.TryGetValue(reader, out HashSet<ulong>? pending) && pending.Count > 0;
+        bool hasPages = _fullRefreshPending.Contains(reader)
+            || (_sessionPendingPages.TryGetValue(reader, out HashSet<ulong>? pending) && pending.Count > 0);
         bool hasDropped = _sessionExternallyDroppedTables.TryGetValue(reader, out HashSet<string>? dropped) && dropped.Count > 0;
         if (!hasPages && !hasDropped)
         {
@@ -701,9 +730,25 @@ public sealed class InProcessFileCoordinator
             if (_sessionPendingPages.TryGetValue(reader, out HashSet<ulong>? pending))
             {
                 EnsurePendingSinceTickLocked(reader, Environment.TickCount64);
+                if (_fullRefreshPending.Contains(reader))
+                {
+                    return;
+                }
+                int cap = Math.Max(1, reader.Cache.FrameCount);
+                if (pending.Count + pages.Count > cap)
+                {
+                    pending.Clear();
+                    _fullRefreshPending.Add(reader);
+                    return;
+                }
                 foreach (ulong page in pages)
                 {
                     pending.Add(page);
+                }
+                if (pending.Count > cap)
+                {
+                    pending.Clear();
+                    _fullRefreshPending.Add(reader);
                 }
             }
         }
@@ -741,9 +786,26 @@ public sealed class InProcessFileCoordinator
             if (_sessionPendingPages.TryGetValue(reader, out HashSet<ulong>? pending))
             {
                 EnsurePendingSinceTickLocked(reader, Environment.TickCount64);
-                foreach (ulong page in pages)
+                if (!_fullRefreshPending.Contains(reader))
                 {
-                    pending.Add(page);
+                    int cap = Math.Max(1, reader.Cache.FrameCount);
+                    if (pending.Count + pages.Count > cap)
+                    {
+                        pending.Clear();
+                        _fullRefreshPending.Add(reader);
+                    }
+                    else
+                    {
+                        foreach (ulong page in pages)
+                        {
+                            pending.Add(page);
+                        }
+                        if (pending.Count > cap)
+                        {
+                            pending.Clear();
+                            _fullRefreshPending.Add(reader);
+                        }
+                    }
                 }
             }
         }
@@ -753,12 +815,43 @@ public sealed class InProcessFileCoordinator
         ComDatabaseSession reader,
         IReadOnlyCollection<ulong>? filterPages,
         out ulong diskExtentPages,
-        out HashSet<ulong>? clearedConflictPages)
+        out HashSet<ulong>? clearedConflictPages) =>
+        TakeExternallyModifiedPages(reader, filterPages, out diskExtentPages, out clearedConflictPages, out _);
+
+    internal ulong[] TakeExternallyModifiedPages(
+        ComDatabaseSession reader,
+        IReadOnlyCollection<ulong>? filterPages,
+        out ulong diskExtentPages,
+        out HashSet<ulong>? clearedConflictPages,
+        out bool fullRefreshPending)
     {
         clearedConflictPages = null;
+        fullRefreshPending = false;
         lock (_gate)
         {
             diskExtentPages = _diskExtentPages;
+            bool isFullPending = _fullRefreshPending.Contains(reader);
+            if (isFullPending)
+            {
+                if (filterPages is null)
+                {
+                    _fullRefreshPending.Remove(reader);
+                    if (_sessionPendingPages.TryGetValue(reader, out HashSet<ulong>? p))
+                    {
+                        p.Clear();
+                    }
+                    ClearPendingSinceTickIfIdleLocked(reader);
+                    if (_conflictPendingPages.Remove(reader, out (HashSet<ulong> Pages, ulong ExtentPages) conflictEntry) && conflictEntry.Pages.Count > 0)
+                    {
+                        clearedConflictPages = conflictEntry.Pages;
+                    }
+                    _sessionVersions[reader] = _diskVersion;
+                    fullRefreshPending = true;
+                    return [];
+                }
+                fullRefreshPending = true;
+                return [.. filterPages];
+            }
             if (!_sessionPendingPages.TryGetValue(reader, out HashSet<ulong>? pending) || pending.Count == 0)
             {
                 if (filterPages is null)
@@ -793,6 +886,76 @@ public sealed class InProcessFileCoordinator
             }
             ClearPendingSinceTickIfIdleLocked(reader);
             return matched is null ? [] : [.. matched];
+        }
+    }
+
+    /// <summary>
+    /// Take pending pages written by sibling in-process sessions that satisfy <paramref name="predicate"/> in
+    /// <c>O(PendingPages &lt;= Cache.FrameCount)</c> time without materializing full table page sets (A-04 §6.6, O1, N12).
+    /// Evaluates <paramref name="predicate"/> strictly outside <c>_gate</c> to avoid lock-order inversions with
+    /// <see cref="PageCache"/> pins. Sets <paramref name="fullRefreshPending"/> when this session collapsed to full-refresh mode.
+    /// </summary>
+    internal ulong[] TakeExternallyModifiedPagesMatching(
+        ComDatabaseSession reader,
+        Func<uint, bool> predicate,
+        out ulong diskExtentPages,
+        out bool fullRefreshPending)
+    {
+        ArgumentNullException.ThrowIfNull(predicate);
+        fullRefreshPending = false;
+        ulong[] snapshot;
+        lock (_gate)
+        {
+            diskExtentPages = _diskExtentPages;
+            if (_fullRefreshPending.Contains(reader))
+            {
+                fullRefreshPending = true;
+                return [];
+            }
+            if (!_sessionPendingPages.TryGetValue(reader, out HashSet<ulong>? pending) || pending.Count == 0)
+            {
+                return [];
+            }
+            snapshot = [.. pending];
+        }
+
+        List<ulong>? matched = null;
+        for (int i = 0; i < snapshot.Length; i++)
+        {
+            ulong page = snapshot[i];
+            if (page <= uint.MaxValue && predicate((uint)page))
+            {
+                (matched ??= []).Add(page);
+            }
+        }
+        if (matched is null)
+        {
+            return [];
+        }
+
+        lock (_gate)
+        {
+            diskExtentPages = _diskExtentPages;
+            if (_fullRefreshPending.Contains(reader))
+            {
+                fullRefreshPending = true;
+                return [];
+            }
+            if (!_sessionPendingPages.TryGetValue(reader, out HashSet<ulong>? pending) || pending.Count == 0)
+            {
+                return [];
+            }
+            List<ulong>? taken = null;
+            for (int i = 0; i < matched.Count; i++)
+            {
+                ulong page = matched[i];
+                if (pending.Remove(page))
+                {
+                    (taken ??= []).Add(page);
+                }
+            }
+            ClearPendingSinceTickIfIdleLocked(reader);
+            return taken is null ? [] : [.. taken];
         }
     }
 

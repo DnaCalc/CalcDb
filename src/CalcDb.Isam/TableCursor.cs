@@ -612,7 +612,7 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
     private readonly ScanSource _scan;
     private readonly RowBinding _row;
     private IOrderedSource<TableOccurrence> _order;
-    private PositionState<TableOccurrence> _position;
+    private PositionState<TableOccurrence>? _position;
     private IndexNavigator? _index;
     private ColumnDescriptor?[] _keyColumns = []; // the current index's key columns, resolved once per SetIndex (task v4n6)
     private FieldKeyCodec?[] _keyCodecs = []; // their codecs, chosen once per index (II-05 §6.1); null with the refusal below
@@ -634,7 +634,12 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
         TableIncarnation = tableIncarnation;
         _row = new RowBinding(cache, d, table, source.Navigator.Hold);
         _order = new StorageOrder(source);
-        _position = new PositionState<TableOccurrence>(_order, forwardOnly: false);
+        // A-04 §6.3 (P2, T-LARGE-14): for Type 0x01 indirect bitmap maps, defer initial storage-order positioning
+        // until a storage-order property/move is actually accessed so Open + SetIndex + Seek reads 0 data-map bitmaps.
+        if (!source.Navigator.IsReferenceMap)
+        {
+            _position = new PositionState<TableOccurrence>(_order, forwardOnly: false);
+        }
         _rowCount = table.RowCount;
         _rowCountSerial = cache.Cache.PublishedSerial;
         _rowCountOverlay = cache.Overlay;
@@ -674,14 +679,17 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
         return navigator is null ? null : new TableCursor(pages, _d, Table, extent, new ScanSource(navigator), FileIncarnation, TableIncarnation);
     }
 
-    public bool Bof => _position.Bof;
+    private PositionState<TableOccurrence> Position =>
+        _position ??= new PositionState<TableOccurrence>(_order, forwardOnly: false);
 
-    public bool Eof => _position.Eof;
+    public bool Bof => Position.Bof;
 
-    public bool NoMatch => _position.NoMatch;
+    public bool Eof => Position.Eof;
+
+    public bool NoMatch => Position.NoMatch;
 
     /// <summary>Current position tag for DAO-level named refusals.</summary>
-    public PositionTag PositionTag => _position.Tag;
+    public PositionTag PositionTag => Position.Tag;
 
     /// <summary>The table-type RecordCount: live TableDef RowCount, refreshed when the cache publishes or overlay changes (CUR-POP, task hm8k).</summary>
     public long RecordCount
@@ -704,21 +712,21 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
         }
     }
 
-    private RowId? CurrentRoot => _position.Current?.Root;
+    private RowId? CurrentRoot => Position.Current?.Root;
 
     public RowId? CurrentRow => CurrentRoot;
 
     public RowToken? Current => CurrentRoot is { } root ? new RowToken(FileIncarnation, TableIncarnation, root) : null;
 
-    public MoveOutcome MoveFirst() => Moved(_position.MoveFirst());
+    public MoveOutcome MoveFirst() => Moved(Position.MoveFirst());
 
-    public MoveOutcome MoveLast() => Moved(_position.MoveLast());
+    public MoveOutcome MoveLast() => Moved(Position.MoveLast());
 
-    public MoveOutcome MoveNext() => Moved(_position.MoveNext());
+    public MoveOutcome MoveNext() => Moved(Position.MoveNext());
 
-    public MoveOutcome MovePrevious() => Moved(_position.MovePrevious());
+    public MoveOutcome MovePrevious() => Moved(Position.MovePrevious());
 
-    public MoveOutcome Move(long rows) => Moved(_position.Move(rows));
+    public MoveOutcome Move(long rows) => Moved(Position.Move(rows));
 
     /// <summary>The traversal failure behind the last movement, when the scan or index walk stopped on a storage problem.</summary>
     public TraversalFailure? LastTraversalFailure => _index?.LastFailure ?? _scan.LastFailure;
@@ -950,12 +958,12 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
         _row.Unbind();
         if (landing is { } hit)
         {
-            _position.SeekFound(CaptureOccurrence(hit));
+            Position.SeekFound(CaptureOccurrence(hit));
             found = true;
         }
         else
         {
-            _position.SeekMissed(afterDirection: op is SeekOperator.Equal or SeekOperator.GreaterOrEqual or SeekOperator.Greater);
+            Position.SeekMissed(afterDirection: op is SeekOperator.Equal or SeekOperator.GreaterOrEqual or SeekOperator.Greater);
         }
         return IndexRefusal.None;
     }
@@ -983,24 +991,25 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
     public float? PercentPosition(out CursorFailure? failure)
     {
         failure = null;
-        if (_position.Eof)
+        PositionState<TableOccurrence> pos = Position;
+        if (pos.Eof)
         {
             // Under an index EOF reads 0 (r-def-cursor-dao/mdb-pos-table, PK_T); in storage order 100 (percent-table-pages).
             return _index is null ? 100f : 0f;
         }
-        if (_position.Bof)
+        if (pos.Bof)
         {
             // r-def-cursor-dao/mdb-pos-table #49: MoveFirst -> MovePrevious -> BOF returns 0f.
             // r-q68-ready-gate/mdb-pos-create-pages-and-date-append-accdb #40: MoveLast -> Delete -> PercentPosition
             // -> MovePrevious -> BOF (retreated deleted last-row anchor) still fails 3021 (NoCurrentRecord).
-            if (_index is not null && _position.BofFromDeletedRetreat)
+            if (_index is not null && pos.BofFromDeletedRetreat)
             {
                 failure = CursorFailure.NoCurrentRecord;
                 return null;
             }
             return 0f;
         }
-        if (_position.Tag == PositionTag.Deleted && _position.DeletedAnchor is { } deleted && _index is { } deletedIndex)
+        if (pos.Tag == PositionTag.Deleted && pos.DeletedAnchor is { } deleted && _index is { } deletedIndex)
         {
             // r-def-cursor-dao/mdb-pos-table (#117, #126, #129, #136) and
             // r-q63-ready-gate/percent-position-table-and-index-accdb-mdb (#67-#70, #253-#254):
@@ -1009,7 +1018,7 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
             // 3021 ("No current record.") when deleting the last row (hasPrev && !hasNext); peeking the successor
             // also shifts the underlying B-tree cursor forward to that successor before the next MoveNext.
             TableOccurrence next;
-            if (_position.DeletedAnchorAtSuccessor)
+            if (pos.DeletedAnchorAtSuccessor)
             {
                 next = deleted;
             }
@@ -1023,14 +1032,14 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
                 {
                     if (hasPrev)
                     {
-                        _position.RetreatDeletedAnchorToBof();
+                        pos.RetreatDeletedAnchorToBof();
                         failure = CursorFailure.NoCurrentRecord;
                         return null;
                     }
                     failure = CursorFailure.NotObserved;
                     return null;
                 }
-                _position.AdvanceDeletedAnchor(n);
+                pos.AdvanceDeletedAnchor(n);
                 if (!hasPrev)
                 {
                     return 0f;
@@ -1048,7 +1057,7 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
             }
             return SingleLeafPercentPosition(dEntryOrd, dLeafCount, RecordCount);
         }
-        if (_position.Current is not { } current)
+        if (pos.Current is not { } current)
         {
             failure = CursorFailure.NotObserved; // the seek-miss state: neither BOF nor EOF, no current row
             return null;
@@ -1120,7 +1129,7 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
     /// </summary>
     public CursorFailure? SetPercentPosition(float percent)
     {
-        if (_position.Tag == PositionTag.Empty)
+        if (Position.Tag == PositionTag.Empty)
         {
             return CursorFailure.OutOfRange;
         }
@@ -1211,7 +1220,7 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
             return CursorFailure.Storage;
         }
         _row.Unbind();
-        return _position.Seek(occurrence) ? null : CursorFailure.Storage;
+        return Position.Seek(occurrence) ? null : CursorFailure.Storage;
     }
 
     /// <summary>Position on the row a bookmark names, when it is a live row of this table, in the current order.</summary>
@@ -1222,7 +1231,7 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
             return CursorFailure.InvalidBookmark;
         }
         _row.Unbind();
-        return _position.Seek(occurrence) ? null : CursorFailure.InvalidBookmark;
+        return Position.Seek(occurrence) ? null : CursorFailure.InvalidBookmark;
     }
 
     public FieldResult Read(string fieldName)
@@ -1232,26 +1241,26 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
     }
 
     public FieldResult Read(ColumnDescriptor column) =>
-        _position.Tag == PositionTag.Deleted
+        Position.Tag == PositionTag.Deleted
             ? new FieldResult(default, CursorFailure.DeletedRecord, "the current record was deleted")
             : _row.Read(CurrentRoot, column);
 
     public TextFieldRead ReadText(ColumnDescriptor column) =>
-        _position.Tag == PositionTag.Deleted
+        Position.Tag == PositionTag.Deleted
             ? new TextFieldRead(new FieldResult(default, CursorFailure.DeletedRecord, "the current record was deleted"))
             : _row.ReadText(CurrentRoot, column);
 
     public void OnRowDeleted()
     {
         _row.Unbind();
-        _position.MarkDeleted();
+        Position.MarkDeleted();
     }
 
     public int? OnRowInserted(RowId row) => null;
 
     public void OnRowUpdated()
     {
-        if (_position.Current is { } at && _index is { } index && _order is IndexOrder && Locate(index, at.Root) is { } relocated)
+        if (_position?.Current is { } at && _index is { } index && _order is IndexOrder && Locate(index, at.Root) is { } relocated)
         {
             _position.Seek(relocated);
             if (_cache.Coordinator is { Depth: > 0 } coordinator && !ReferenceEquals(_registeredCoordinator, coordinator))
@@ -1266,7 +1275,7 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
     internal void OnTransactionRollback()
     {
         _row.Unbind();
-        if (_position.Current is not { } at)
+        if (_position?.Current is not { } at)
         {
             return;
         }

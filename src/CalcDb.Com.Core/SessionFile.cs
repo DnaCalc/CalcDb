@@ -721,11 +721,21 @@ public sealed class SessionFile : IPositionedFile
             throw new InvalidOperationException("The session already has its cache.");
         }
         FileExtentPolicy policy = extentPolicy ?? new FileExtentPolicy(LargeFileMode.LargeFileMaxExtentBytes);
-        TemporarySpillFile spill = TemporarySpillFile.Deferred(pageSize);
+        bool encryptSpill = initialCipher is not null && initialCipher.Transforms(1);
+        TemporarySpillFile spill = TemporarySpillFile.Deferred(pageSize, encrypt: encryptSpill);
         EncryptedDatabaseFile? enc = null;
         try
         {
-            enc = new EncryptedDatabaseFile(this, new FilePageSource(this, (uint)pageSize, LargeFileMode.LargeFileMaxPageNumber, policy), pageSize, initialCipher);
+            enc = new EncryptedDatabaseFile(this, new FilePageSource(this, (uint)pageSize, LargeFileMode.LargeFileMaxPageNumber, policy), pageSize, initialCipher)
+            {
+                OnCipherSwapped = newCipher =>
+                {
+                    if (newCipher.Transforms(1))
+                    {
+                        spill.EnableEncryptionIfUnopened();
+                    }
+                },
+            };
             var cache = new PageCache(enc, Incarnation, pageSize, frames, spill: spill, locks: locks);
             _pageSize = pageSize;
             _extentPolicy = policy;

@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
 using System.Xml;
@@ -174,12 +175,18 @@ public sealed class Jet4Rc4PageCipher : IFormatPageCipher
 /// <summary>
 /// ACE 12/14 ACCDB Agile AES-256-CBC + SHA-512 page cipher (II-14 §§13–14, MS-OFFCRYPTO Agile + Access page IV):
 /// for <c>pageNumber &gt; 0</c>, <c>iv = SHA512(keyDataSalt || (encodingKey XOR LE32(pageNumber)))[0..16]</c>.
+/// Pools initialized <see cref="Aes"/> key schedules across page operations (A-04 §6.1, P10).
 /// </summary>
-public sealed class AccdbAgilePageCipher : IFormatPageCipher
+public sealed class AccdbAgilePageCipher : IFormatPageCipher, IDisposable
 {
+    private const int MaxPooledAesInstances = 16;
+
     private readonly byte[] _docKey;
     private readonly byte[] _encodingKey;
     private readonly byte[] _keyDataSalt;
+    private readonly ConcurrentBag<Aes> _aesPool = [];
+    private int _pooledCount;
+    private int _disposed;
 
     public AccdbAgilePageCipher(ReadOnlySpan<byte> documentKey, ReadOnlySpan<byte> encodingKey, ReadOnlySpan<byte> keyDataSalt)
     {
@@ -206,11 +213,18 @@ public sealed class AccdbAgilePageCipher : IFormatPageCipher
         }
         Span<byte> iv = stackalloc byte[16];
         DerivePageIv(pageNumber, iv);
-        using Aes aes = CreateAes(_docKey);
-        int written = aes.DecryptCbc(stored, iv, decoded, PaddingMode.None);
-        if (written != stored.Length)
+        Aes aes = RentAes();
+        try
         {
-            throw new CryptographicException($"Agile page {pageNumber} decrypt produced {written} of {stored.Length} bytes.");
+            int written = aes.DecryptCbc(stored, iv, decoded, PaddingMode.None);
+            if (written != stored.Length)
+            {
+                throw new CryptographicException($"Agile page {pageNumber} decrypt produced {written} of {stored.Length} bytes.");
+            }
+        }
+        finally
+        {
+            ReturnAes(aes);
         }
     }
 
@@ -227,12 +241,64 @@ public sealed class AccdbAgilePageCipher : IFormatPageCipher
         }
         Span<byte> iv = stackalloc byte[16];
         DerivePageIv(pageNumber, iv);
-        using Aes aes = CreateAes(_docKey);
-        int written = aes.EncryptCbc(decoded, iv, stored, PaddingMode.None);
-        if (written != decoded.Length)
+        Aes aes = RentAes();
+        try
         {
-            throw new CryptographicException($"Agile page {pageNumber} encrypt produced {written} of {decoded.Length} bytes.");
+            int written = aes.EncryptCbc(decoded, iv, stored, PaddingMode.None);
+            if (written != decoded.Length)
+            {
+                throw new CryptographicException($"Agile page {pageNumber} encrypt produced {written} of {decoded.Length} bytes.");
+            }
         }
+        finally
+        {
+            ReturnAes(aes);
+        }
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+        while (_aesPool.TryTake(out Aes? aes))
+        {
+            Interlocked.Decrement(ref _pooledCount);
+            aes.Dispose();
+        }
+    }
+
+    private Aes RentAes()
+    {
+        if (Volatile.Read(ref _disposed) == 0 && _aesPool.TryTake(out Aes? aes))
+        {
+            Interlocked.Decrement(ref _pooledCount);
+            return aes;
+        }
+        return CreateAes(_docKey);
+    }
+
+    private void ReturnAes(Aes aes)
+    {
+        if (Volatile.Read(ref _disposed) == 0 && Interlocked.Increment(ref _pooledCount) <= MaxPooledAesInstances)
+        {
+            _aesPool.Add(aes);
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                while (_aesPool.TryTake(out Aes? stray))
+                {
+                    Interlocked.Decrement(ref _pooledCount);
+                    stray.Dispose();
+                }
+            }
+            return;
+        }
+        if (Volatile.Read(ref _disposed) == 0)
+        {
+            Interlocked.Decrement(ref _pooledCount);
+        }
+        aes.Dispose();
     }
 
     private void DerivePageIv(ulong pageNumber, Span<byte> ivOut)
