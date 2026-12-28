@@ -30,6 +30,7 @@ $ErrorActionPreference = 'Stop'
 
 $repoRoot = [System.IO.Path]::GetFullPath((Split-Path $PSScriptRoot -Parent))
 $releaseDocsDir = Join-Path $repoRoot (Join-Path 'docs\release' "v$Version")
+$sharedDocsDir = Join-Path $repoRoot 'docs\release\shared'
 $licensePath = Join-Path $repoRoot 'LICENSE'
 $comProject = Join-Path $repoRoot 'src\CalcDb.Com\CalcDb.Com.csproj'
 
@@ -169,6 +170,13 @@ try {
         Copy-Item -LiteralPath (Join-Path $effectiveNativeDir $fileName) -Destination (Join-Path $bundleDir $fileName)
     }
     Copy-Item -LiteralPath $licensePath -Destination (Join-Path $bundleDir 'LICENSE')
+    # Version-independent user guides (docs/release/shared/*) ship in every bundle; a same-named file in
+    # docs/release/v<Version>/ is copied afterwards and takes precedence.
+    if (Test-Path -LiteralPath $sharedDocsDir -PathType Container) {
+        Get-ChildItem -LiteralPath $sharedDocsDir -Force | ForEach-Object {
+            Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $bundleDir $_.Name) -Recurse -Force
+        }
+    }
     Get-ChildItem -LiteralPath $releaseDocsDir -Force | ForEach-Object {
         Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $bundleDir $_.Name) -Recurse
     }
