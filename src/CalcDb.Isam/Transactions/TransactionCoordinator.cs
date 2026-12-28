@@ -5374,8 +5374,62 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         }
     }
 
+    private int _allocatedPageTrackingDepth;
+    private List<(PageCache File, uint Page)>? _trackedAllocatedPages;
+
+    /// <summary>Begin tracking pages newly allocated by published changes (Wave 17B).</summary>
+    public int BeginAllocatedPageTracking()
+    {
+        _allocatedPageTrackingDepth++;
+        return _trackedAllocatedPages?.Count ?? 0;
+    }
+
+    /// <summary>End a tracking scope started by <see cref="BeginAllocatedPageTracking"/> and optionally return pages newly allocated for <paramref name="cache"/>.</summary>
+    public HashSet<ulong>? EndAllocatedPageTracking(PageCache cache, int startIndex, bool collect)
+    {
+        HashSet<ulong>? result = null;
+        if (collect && _trackedAllocatedPages is { Count: > 0 } list && startIndex < list.Count)
+        {
+            for (int i = startIndex; i < list.Count; i++)
+            {
+                if (ReferenceEquals(list[i].File, cache))
+                {
+                    (result ??= []).Add(list[i].Page);
+                }
+            }
+        }
+        if (_allocatedPageTrackingDepth > 0)
+        {
+            _allocatedPageTrackingDepth--;
+            if (_allocatedPageTrackingDepth == 0)
+            {
+                _trackedAllocatedPages?.Clear();
+            }
+        }
+        return result;
+    }
+
     private void ApplyPublishedPhysicalObligations(PhysicalChange physical)
     {
+        if (_allocatedPageTrackingDepth > 0)
+        {
+            if (physical.AllocatedGlobalMapPages.Count > 0)
+            {
+                _trackedAllocatedPages ??= [];
+                for (int i = 0; i < physical.AllocatedGlobalMapPages.Count; i++)
+                {
+                    _trackedAllocatedPages.Add((physical.File, physical.AllocatedGlobalMapPages[i]));
+                }
+            }
+            if (physical.ConsumedReservedPages.Count > 0)
+            {
+                _trackedAllocatedPages ??= [];
+                for (int i = 0; i < physical.ConsumedReservedPages.Count; i++)
+                {
+                    _trackedAllocatedPages.Add((physical.File, physical.ConsumedReservedPages[i]));
+                }
+            }
+        }
         if (AllocatesGlobalMapPage(physical))
         {
             _allocatedGlobalMap.Add(physical.File);

@@ -1568,6 +1568,13 @@ public sealed partial class PageCache
                 {
                     entry.Versions.RemoveAt(entry.Versions.Count - 1);
                 }
+                long priorAdmittedSerial = 0;
+                if (_directory.TryGetValue(old, out ImageRecord? oldRecord)
+                    && oldRecord.Ready is { } oldReady
+                    && _slots[oldReady.Slot].Generation == oldReady.Generation)
+                {
+                    priorAdmittedSerial = _slots[oldReady.Slot].AdmittedSerial;
+                }
                 var image = new ImageId(old.Page, ++_nextImageSerial);
                 if (page.FinalSlot is { } slot)
                 {
@@ -1576,6 +1583,14 @@ public sealed partial class PageCache
                     var record = new ImageRecord(image) { Source = ImageSource.Native, Ready = new FrameHandle(slot, frame.Generation) };
                     _directory[image] = record;
                     frame.Record = record;
+                    if (priorAdmittedSerial > 0)
+                    {
+                        frame.AdmittedSerial = priorAdmittedSerial;
+                    }
+                    else
+                    {
+                        MarkFrameAdmittedLocked(frame);
+                    }
                     SetFrameStateAndClass(frame, FrameState.Immutable, AdmissionClass.ReuseCandidate);
                     frame.ReferenceBit = true;
                     page.FinalSlot = null;
@@ -1603,6 +1618,14 @@ public sealed partial class PageCache
                         var record = new ImageRecord(image) { Source = ImageSource.Native, Ready = ready };
                         _directory[image] = record;
                         frame.Record = record;
+                        if (priorAdmittedSerial > 0)
+                        {
+                            frame.AdmittedSerial = priorAdmittedSerial;
+                        }
+                        else
+                        {
+                            MarkFrameAdmittedLocked(frame);
+                        }
                         SetFrameStateAndClass(frame, FrameState.Immutable, AdmissionClass.ReuseCandidate);
                         frame.ReferenceBit = true;
                     }

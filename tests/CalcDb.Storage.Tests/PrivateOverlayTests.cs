@@ -650,4 +650,46 @@ public sealed class PrivateOverlayTests
         Conservation.Settled(encCache);
         Conservation.Settled(cache);
     }
+
+    [Fact]
+    public void BeginAdmissionTracking_distinguishes_preexisting_reloads_from_newly_admitted_and_published_pages()
+    {
+        // Wave 17B (M1/m2): pre-existing resident pages that get evicted and reloaded during a scope are excluded,
+        // while previously unresident pages loaded from disk or published through FinalSlot are collected.
+        var file = new ControlledFile(PageSize);
+        var cache = new PageCache(file, 1, PageSize, frameCount: 3);
+
+        // Pre-warm pages 1 and 2 before tracking begins.
+        using (PagePin p1 = cache.Pin(1).Pin!) { Assert.NotNull(p1); }
+        using (PagePin p2 = cache.Pin(2).Pin!) { Assert.NotNull(p2); }
+
+        PageCache.ResidentAdmissionScope scope = cache.BeginAdmissionTracking();
+
+        // Force cache pressure (3 frames total): loading pages 3, 4, 5 evicts pre-existing pages 1 and 2.
+        using (PagePin p3 = cache.Pin(3).Pin!) { Assert.NotNull(p3); }
+        using (PagePin p4 = cache.Pin(4).Pin!) { Assert.NotNull(p4); }
+        using (PagePin p5 = cache.Pin(5).Pin!) { Assert.NotNull(p5); }
+
+        // Reload pre-existing page 1 (was resident before scope -> must NOT be collected) and publish unresident page 6 via FinalSlot.
+        using (PagePin p1Again = cache.Pin(1).Pin!) { Assert.NotNull(p1Again); }
+        using (PrivateOverlay ov = cache.CreateOverlay(A))
+        {
+            Assert.True(ov.Edit(6, new BitDelta(10, 0x01, 0)).Succeeded);
+            using PublicationAttempt pub = cache.BeginPublication(ov).Attempt!;
+            Assert.True(pub.Run(file).Succeeded);
+        }
+
+        List<ulong>? collected = cache.EndAdmissionTrackingAndCollect(scope, collect: true, excludedPages: [5UL]);
+        Assert.NotNull(collected);
+        Assert.DoesNotContain(1UL, collected); // pre-existing page reloaded after eviction -> retained
+        Assert.DoesNotContain(5UL, collected); // excluded page
+        Assert.Contains(6UL, collected);       // previously unresident page published via FinalSlot -> collected
+
+        // Zero-admission steady-state scope returns null.
+        PageCache.ResidentAdmissionScope idleScope = cache.BeginAdmissionTracking();
+        using (PagePin p6Hit = cache.Pin(6).Pin!) { Assert.NotNull(p6Hit); }
+        Assert.Null(cache.EndAdmissionTrackingAndCollect(idleScope, collect: true));
+
+        Conservation.Settled(cache);
+    }
 }

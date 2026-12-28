@@ -2802,7 +2802,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
                 continue;
             }
             bool spilled = lvIndex == spilledInlineIndex;
-            byte[] externalPayload = ExternalLongValuePayload(c, prepared, spilled);
+            ReadOnlySpan<byte> externalPayload = ExternalLongValuePayload(c, in prepared, spilled);
             if (PlaceExternalLongValue(c, externalPayload, allocator, seen, edits, out string? lvFailure, spilled: spilled, allowInteriorNextExtent: allocator.AllowInteriorReserved) is not { } reference)
             {
                 return NotWrittenOrSizeLimit(allocator, $"field {c.Name}: {lvFailure}");
@@ -4492,7 +4492,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
                 continue;
             }
             bool spilled = lvIndex == spilledInlineIndex;
-            byte[] externalPayload = ExternalLongValuePayload(c, prepared, spilled);
+            ReadOnlySpan<byte> externalPayload = ExternalLongValuePayload(c, in prepared, spilled);
             if (externalPayload.Length > LongValuePlan.SingleRowPayloadMax)
             {
                 (newChainPhysicalCols ??= []).Add(c.PhysicalNumber);
@@ -5048,7 +5048,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
         return eod + trailerBytes + maskBytes;
     }
 
-    private readonly record struct PreparedLongValue(byte[] Payload, int RawLength, bool IsInlineCandidate, string? TextSource);
+    private readonly record struct PreparedLongValue(byte[]? Payload, int RawLength, bool IsInlineCandidate, string? TextSource);
 
     /// <summary>
     /// Encode a non-Null Memo or OLE value into its payload bytes and check preconditions common to inline and
@@ -5105,19 +5105,28 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
             textSource = value.Text ?? "";
             rawLength = textSource.Length * 2;
             isInlineCandidate = rawLength <= LongValuePlan.InlinePayloadMax;
-            TextCompressionPolicy policy = isInlineCandidate
-                ? TextCompressionPolicy.CompressIfShorter
-                : rawLength <= LongValuePlan.SingleRowPayloadMax && (c.ExtendedFlags & 0x01) != 0
-                    ? TextCompressionPolicy.CompressIfShorter
-                    : TextCompressionPolicy.Uncompressed;
-            if (!TextCodec.TryEncode(textSource, policy, out payload, out failure))
+            if (!isInlineCandidate && rawLength > LongValuePlan.SingleRowPayloadMax && BitConverter.IsLittleEndian)
             {
-                return null;
+                // Chained Memo (> 3,816 raw bytes) never compresses (R-FMT-2 r-q36) and is copied directly from
+                // UTF-16LE string memory into LVAL chain WholePage buffers without an intermediate byte[] clone.
+                payload = null;
+            }
+            else
+            {
+                TextCompressionPolicy policy = isInlineCandidate
+                    ? TextCompressionPolicy.CompressIfShorter
+                    : rawLength <= LongValuePlan.SingleRowPayloadMax && (c.ExtendedFlags & 0x01) != 0
+                        ? TextCompressionPolicy.CompressIfShorter
+                        : TextCompressionPolicy.Uncompressed;
+                if (!TextCodec.TryEncode(textSource, policy, out payload, out failure))
+                {
+                    return null;
+                }
             }
         }
         else if (c.TypeCode == NativeTypes.Ole && value.Kind is NativeKind.Binary or NativeKind.LongBinary && value.Bytes is { } bytes)
         {
-            payload = bytes.ToArray();
+            payload = bytes;
             rawLength = payload.Length;
             isInlineCandidate = rawLength <= LongValuePlan.InlinePayloadMax;
         }
@@ -5126,9 +5135,9 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
             failure = $"a {value.Kind} value for the long-value column";
             return null;
         }
-        using (PagePin? page0 = Seen(seen).Pin(0).Pin)
+        using (PinLeaseResult page0 = Seen(seen).PinLease(0))
         {
-            if (page0 is not null && !DatabaseHeader.IsAccdb(page0.Bytes, _d))
+            if (page0.Succeeded && !DatabaseHeader.IsAccdb(page0.Bytes, _d))
             {
                 // 0-byte inline OLE (00 00 00 80 00 00 00 00 00 00 00 00) is recorded on ACCDB only
                 // (evidence/r-q101-ready-gate/ado-appendchunk-and-binary-cursor-accdb ac0e9be10d.a1 page 45);
@@ -5138,7 +5147,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
                     failure = "an empty (0-byte) OLE long value in an MDB file is not recorded (R-FMT-2 LV form selection)";
                     return null;
                 }
-                if (!isInlineCandidate && payload!.Length < rawLength)
+                if (!isInlineCandidate && payload is not null && payload.Length < rawLength)
                 {
                     failure = "writing a compressed single-page Memo long value in an MDB file is not recorded (R-FMT-2 LV form selection Open)";
                     return null;
@@ -5146,21 +5155,29 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
             }
         }
         failure = null;
-        return new PreparedLongValue(payload!, rawLength, isInlineCandidate, textSource);
+        return new PreparedLongValue(payload, rawLength, isInlineCandidate, textSource);
     }
 
     /// <summary>
     /// Payload bytes to place on an LVAL page: an inline-sized Memo spilled past the 4,060-byte ordinary-row limit
     /// obeys the column's compression flag as a single-page LVAL (R-FMT-2 r-q36).
     /// </summary>
-    private byte[] ExternalLongValuePayload(ColumnDescriptor c, PreparedLongValue prepared, bool spilled)
+    private ReadOnlySpan<byte> ExternalLongValuePayload(ColumnDescriptor c, in PreparedLongValue prepared, bool spilled)
     {
         if (ScalarCodecs.IsCalculated(c, _d.Payload))
         {
             return prepared.Payload;
         }
+        if (prepared.Payload is null && prepared.TextSource is { } deferredText)
+        {
+            return System.Runtime.InteropServices.MemoryMarshal.AsBytes(deferredText.AsSpan());
+        }
         if (spilled && c.TypeCode == NativeTypes.Memo && (c.ExtendedFlags & 0x01) == 0 && prepared.TextSource is { } text)
         {
+            if (BitConverter.IsLittleEndian)
+            {
+                return System.Runtime.InteropServices.MemoryMarshal.AsBytes(text.AsSpan());
+            }
             TextCodec.TryEncode(text, TextCompressionPolicy.Uncompressed, out byte[]? raw, out _);
             return raw!;
         }
@@ -5197,7 +5214,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
     /// </summary>
     private byte[]? PlaceExternalLongValue(
         ColumnDescriptor c,
-        byte[] payload,
+        ReadOnlySpan<byte> payload,
         PageAllocator allocator,
         PrivateOverlay? seen,
         List<PageEdit> edits,
@@ -5280,7 +5297,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
                     failure = $"LVAL page {candidate} would keep {remainingFree} free bytes (between {LvalFreeMapLeavesAtOrBelow + 1} and {LvalFreeMapStaysAtOrAbove - 1}): whether it leaves the long-value free map is not recorded (R-FMT-2 LV form selection and Map ownership Open; seen: <= {LvalFreeMapLeavesAtOrBelow} leaves, >= {LvalFreeMapStaysAtOrAbove} stays)";
                     return null;
                 }
-                edits.Add(new PageEdit(candidate, new LvalAppendDelta(payload, slot, _d), PageRole.Data));
+                edits.Add(new PageEdit(candidate, new LvalAppendDelta(payload.ToArray(), slot, _d), PageRole.Data));
                 failure = null;
                 return LongValuePlan.EncodeReference(LongValueForm.SingleRow, (uint)payload.Length, new RowLocator(candidate, slot), 0);
             }
@@ -5308,33 +5325,40 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
         }
         edits.AddRange(globalEdits);
         uint stamp = _ticks();
-        byte[] chunkRow = new byte[4 + chunkMax];
-        var effectiveCache = new EffectivePageCache();
-        for (int i = 0; i < count; i++)
+        byte[] chunkRow = ArrayPool<byte>.Shared.Rent(4 + chunkMax);
+        try
         {
-            int start = i * chunkMax;
-            int length = Math.Min(chunkMax, payload.Length - start);
-            if (i + 1 < count)
+            var effectiveCache = new EffectivePageCache();
+            for (int i = 0; i < count; i++)
             {
-                new RowLocator(pages[i + 1], 0).Encode(chunkRow.AsSpan(0, 4));
+                int start = i * chunkMax;
+                int length = Math.Min(chunkMax, payload.Length - start);
+                if (i + 1 < count)
+                {
+                    new RowLocator(pages[i + 1], 0).Encode(chunkRow.AsSpan(0, 4));
+                }
+                else
+                {
+                    chunkRow.AsSpan(0, 4).Clear();
+                }
+                payload.Slice(start, length).CopyTo(chunkRow.AsSpan(4, length));
+                byte[] bytesOfPage = new byte[_d.PageSize];
+                DataPages.InitializeLval(bytesOfPage, i == 0 ? stamp : 0, _d);
+                if (!DataPages.TryAppendRow(bytesOfPage, chunkRow.AsSpan(0, 4 + length), _d, out _, out failure, lval: true))
+                {
+                    return null;
+                }
+                edits.Add(new PageEdit(pages[i], new WholePage(bytesOfPage), PageRole.Data));
+                if (!TryApplyMapBit(maps.OwnedMap, pages[i], seen, edits, allocator, out failure, effectiveCache: effectiveCache))
+                {
+                    failure = $"the long-value owned map: {failure}";
+                    return null;
+                }
             }
-            else
-            {
-                chunkRow.AsSpan(0, 4).Clear();
-            }
-            payload.AsSpan(start, length).CopyTo(chunkRow.AsSpan(4, length));
-            byte[] bytesOfPage = new byte[_d.PageSize];
-            DataPages.InitializeLval(bytesOfPage, i == 0 ? stamp : 0, _d);
-            if (!DataPages.TryAppendRow(bytesOfPage, chunkRow.AsSpan(0, 4 + length), _d, out _, out failure, lval: true))
-            {
-                return null;
-            }
-            edits.Add(new PageEdit(pages[i], new WholePage(bytesOfPage), PageRole.Data));
-            if (!TryApplyMapBit(maps.OwnedMap, pages[i], seen, edits, allocator, out failure, effectiveCache: effectiveCache))
-            {
-                failure = $"the long-value owned map: {failure}";
-                return null;
-            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(chunkRow);
         }
         failure = null;
         return LongValuePlan.EncodeReference(LongValueForm.Chain, (uint)payload.Length, new RowLocator(pages[0], 0), stamp);
@@ -5636,7 +5660,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
         AllocatePageList(allocator, seen, globalEdits, out uint page, out failure, allowInteriorNextExtent: allowInteriorNextExtent) ? page : null;
 
     /// <summary>A new LVAL page holding <paramref name="row"/> as slot 0, in the column's owned map and, when asked, its free map.</summary>
-    private uint? NewLvalPage(LvalColumnMapSpec maps, bool joinsFree, uint stamp, byte[] row, PageAllocator allocator, PrivateOverlay? seen, List<PageEdit> edits, out string? failure, bool allowInteriorNextExtent = false)
+    private uint? NewLvalPage(LvalColumnMapSpec maps, bool joinsFree, uint stamp, ReadOnlySpan<byte> row, PageAllocator allocator, PrivateOverlay? seen, List<PageEdit> edits, out string? failure, bool allowInteriorNextExtent = false)
     {
         List<PageEdit> globalEdits = [];
         if (AllocatePage(allocator, seen, globalEdits, out failure, allowInteriorNextExtent: allowInteriorNextExtent) is not { } page)
