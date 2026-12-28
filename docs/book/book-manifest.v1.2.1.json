@@ -1,0 +1,403 @@
+{
+  "book": "The Book of CalcDb",
+  "version": "v1.2.1",
+  "release_date": "2026-12-28",
+  "release_type": "empirically grounded, language-neutral design manuscript with formally demarcated A-04 Large-File Mode extension addendum (errata & Phase B evidence revision)",
+  "archive": "calcdb-book.v1.2.1.zip",
+  "pdf_to_create": "The-Book-of-CalcDb.v1.2.1.pdf",
+  "independent_review_to_request": "A-05-review.v1.2.1.md",
+  "historical_independent_review_input": "A-04-review.claude-fable-5.2.v1.0.md",
+  "reading_order": [
+    "00-book-release.md",
+    "00-scope.md",
+    "I-01-architecture.md",
+    "I-02-values.md",
+    "I-03-pager.md",
+    "I-04-format.md",
+    "I-05-indexes.md",
+    "I-06-catalog.md",
+    "I-07-isam.md",
+    "I-08-transactions.md",
+    "I-09-locking.md",
+    "I-10-expressions.md",
+    "I-11-sql.md",
+    "I-12-object-models.md",
+    "I-13-interop.md",
+    "I-14-platforms.md",
+    "I-15-evidence.md",
+    "I-16-development.md",
+    "II-01-architecture.md",
+    "II-02-values.md",
+    "II-03-pager.md",
+    "II-04-format.md",
+    "II-05-indexes.md",
+    "II-06-catalog.md",
+    "II-07-isam.md",
+    "II-08-transactions.md",
+    "II-09-locking.md",
+    "II-10-expressions.md",
+    "II-11-sql.md",
+    "II-12-object-models.md",
+    "II-13-interop.md",
+    "II-14-platforms.md",
+    "II-15-evidence.md",
+    "II-16-development.md",
+    "A-01-sources.md",
+    "A-02-experiments.md",
+    "A-03-reconciliation-audit.md",
+    "A-04-large-file-mode.md",
+    "00-stage0-plan.md",
+    "book-record.md",
+    "calcdb-render-and-review-prompts.md"
+  ],
+  "book_content_order": [
+    "00-book-release.md",
+    "00-scope.md",
+    "I-01-architecture.md",
+    "I-02-values.md",
+    "I-03-pager.md",
+    "I-04-format.md",
+    "I-05-indexes.md",
+    "I-06-catalog.md",
+    "I-07-isam.md",
+    "I-08-transactions.md",
+    "I-09-locking.md",
+    "I-10-expressions.md",
+    "I-11-sql.md",
+    "I-12-object-models.md",
+    "I-13-interop.md",
+    "I-14-platforms.md",
+    "I-15-evidence.md",
+    "I-16-development.md",
+    "II-01-architecture.md",
+    "II-02-values.md",
+    "II-03-pager.md",
+    "II-04-format.md",
+    "II-05-indexes.md",
+    "II-06-catalog.md",
+    "II-07-isam.md",
+    "II-08-transactions.md",
+    "II-09-locking.md",
+    "II-10-expressions.md",
+    "II-11-sql.md",
+    "II-12-object-models.md",
+    "II-13-interop.md",
+    "II-14-platforms.md",
+    "II-15-evidence.md",
+    "II-16-development.md",
+    "A-01-sources.md",
+    "A-02-experiments.md",
+    "A-03-reconciliation-audit.md",
+    "A-04-large-file-mode.md",
+    "00-stage0-plan.md",
+    "book-record.md"
+  ],
+  "companion_files": [
+    "calcdb-render-and-review-prompts.md"
+  ],
+  "source_file_count": 41,
+  "book_content_file_count": 40,
+  "archive_member_count": 42,
+  "text_encoding": "UTF-8",
+  "line_endings": "LF",
+  "hash_algorithm": "SHA-256",
+  "hash_scope": "Complete exact bytes of every listed Markdown file. This manifest, the containing archive, separately supplied inputs and derived PDF/review outputs are excluded from the hash list.",
+  "sealed_ace16_evidence_records": 5523,
+  "sealed_ace16_evidence_folders": 200,
+  "unexecuted_experiment_domains": [
+    "R-WASM-1 (live browser OPFS/SAB/Web Locks)",
+    "R-CRASH-1 (hardware power-loss / kernel-driver cuts)",
+    "R-LOCK-4/WRITE-NET (multi-machine SMB network shares)"
+  ],
+  "figures_render_verified": false,
+  "rendering_evidence": "Figures are rendered by the PDF build (deferred follow-up); its report records actual inspection coverage. This source release produces no PDF or visual-inspection result.",
+  "files": [
+    {
+      "name": "00-book-release.md",
+      "role": "book-content",
+      "document_role": "release-record",
+      "bytes": 14389,
+      "sha256": "110da6e09550ad8350a5801327a9a6209ee4053560004754986cc910753d1817"
+    },
+    {
+      "name": "00-scope.md",
+      "role": "book-content",
+      "document_role": "scope-preamble",
+      "bytes": 15224,
+      "sha256": "57da1c4e2f81a6c866d8fec3ede7467c2871a0b19c2465f338105ea06413aa3b"
+    },
+    {
+      "name": "I-01-architecture.md",
+      "role": "book-content",
+      "document_role": "part-i-chapter",
+      "bytes": 15494,
+      "sha256": "03c358ab7595de80f2d94dbb96ee6af052d79e189cae0f503e5bdc5b093fc493"
+    },
+    {
+      "name": "I-02-values.md",
+      "role": "book-content",
+      "document_role": "part-i-chapter",
+      "bytes": 14937,
+      "sha256": "d5f7d3578ec57b5d8a0ffd59134702009740e05907e011357c101a8c5e3a7445"
+    },
+    {
+      "name": "I-03-pager.md",
+      "role": "book-content",
+      "document_role": "part-i-chapter",
+      "bytes": 17223,
+      "sha256": "0672aa7cb285cbb5a7f871af0f8e5fc08fa5e576387ae562de9ef26f5069fa04"
+    },
+    {
+      "name": "I-04-format.md",
+      "role": "book-content",
+      "document_role": "part-i-chapter",
+      "bytes": 20546,
+      "sha256": "66c44f4c2a0586d1f39ed195e6546b3bd1d65ea582cbe9bb9d36e3f7ac824e62"
+    },
+    {
+      "name": "I-05-indexes.md",
+      "role": "book-content",
+      "document_role": "part-i-chapter",
+      "bytes": 17410,
+      "sha256": "2976b46cf56ea23a33da90a1380fe803664594c94fb1bc65b56da64dea393fa9"
+    },
+    {
+      "name": "I-06-catalog.md",
+      "role": "book-content",
+      "document_role": "part-i-chapter",
+      "bytes": 21452,
+      "sha256": "8e237f31164fa2d35f1217ac3171ed76593f13a36e2a3148a8faad2984214622"
+    },
+    {
+      "name": "I-07-isam.md",
+      "role": "book-content",
+      "document_role": "part-i-chapter",
+      "bytes": 20589,
+      "sha256": "342eef889e125e2d3f113d28d3337c4c3dd986d82517e02a8df1240a70e628d8"
+    },
+    {
+      "name": "I-08-transactions.md",
+      "role": "book-content",
+      "document_role": "part-i-chapter",
+      "bytes": 22801,
+      "sha256": "422cd3c78d5bc002da937b8042166d9ddc38322abc434a10a6e73ab7e28ebea8"
+    },
+    {
+      "name": "I-09-locking.md",
+      "role": "book-content",
+      "document_role": "part-i-chapter",
+      "bytes": 25861,
+      "sha256": "31101b236f388d95295174873c66cb2db90bfd3242ade8e73a124c18f90b94e3"
+    },
+    {
+      "name": "I-10-expressions.md",
+      "role": "book-content",
+      "document_role": "part-i-chapter",
+      "bytes": 14344,
+      "sha256": "dd70e6452163689f3271c47ad77594af96a2f9d75a3b3e31277136303deac66d"
+    },
+    {
+      "name": "I-11-sql.md",
+      "role": "book-content",
+      "document_role": "part-i-chapter",
+      "bytes": 23759,
+      "sha256": "b3d148556e7600879cde42e7367a084e63039984d0880197254bc27fe1cf0b1d"
+    },
+    {
+      "name": "I-12-object-models.md",
+      "role": "book-content",
+      "document_role": "part-i-chapter",
+      "bytes": 36025,
+      "sha256": "208f1a64bd9888073c34bfb30d62f78a0741883bb20b367a75d28bc8e482abaa"
+    },
+    {
+      "name": "I-13-interop.md",
+      "role": "book-content",
+      "document_role": "part-i-chapter",
+      "bytes": 43475,
+      "sha256": "0a68ea05b1fc3b87bce1f8286ffd6618a40d9a87660160125a9b9b875f823016"
+    },
+    {
+      "name": "I-14-platforms.md",
+      "role": "book-content",
+      "document_role": "part-i-chapter",
+      "bytes": 36106,
+      "sha256": "a4b8327953b5e81b288ff11cc6fee8a2e668aba51556363504eaa9fcee938f3b"
+    },
+    {
+      "name": "I-15-evidence.md",
+      "role": "book-content",
+      "document_role": "part-i-chapter",
+      "bytes": 31270,
+      "sha256": "61073fb31adaa480699c384d799b2f6f9bf3a73e1dc2f0db67ddbd3a0e74efa6"
+    },
+    {
+      "name": "I-16-development.md",
+      "role": "book-content",
+      "document_role": "part-i-chapter",
+      "bytes": 72626,
+      "sha256": "df7ce2f4eff5f2d1edd49012ab55027c7b0dab2afbe9cf0c4fa297f18295cb72"
+    },
+    {
+      "name": "II-01-architecture.md",
+      "role": "book-content",
+      "document_role": "part-ii-chapter",
+      "bytes": 51463,
+      "sha256": "dfa7ff6c6d060a717ea7ce6c4838ee9840df03b4e88031711b49c0de5c3a3e09"
+    },
+    {
+      "name": "II-02-values.md",
+      "role": "book-content",
+      "document_role": "part-ii-chapter",
+      "bytes": 58313,
+      "sha256": "255493ac78b573f7d032b87fe62151ff71a357b161e45d941e84c949cbcfbb84"
+    },
+    {
+      "name": "II-03-pager.md",
+      "role": "book-content",
+      "document_role": "part-ii-chapter",
+      "bytes": 90597,
+      "sha256": "f6a0cf3dc3e6e9b7e7bae61c76eb5b686ca30b8bcb6139ecc16cb3bf994974d5"
+    },
+    {
+      "name": "II-04-format.md",
+      "role": "book-content",
+      "document_role": "part-ii-chapter",
+      "bytes": 129809,
+      "sha256": "68be2e15da954f522204bc3de6b37d82296d57b66c7b2a26189aa304d57de30b"
+    },
+    {
+      "name": "II-05-indexes.md",
+      "role": "book-content",
+      "document_role": "part-ii-chapter",
+      "bytes": 143613,
+      "sha256": "3ba698d73dd59d56b6f58b4b8ae1e6bbed43f25211264a293def340a90280313"
+    },
+    {
+      "name": "II-06-catalog.md",
+      "role": "book-content",
+      "document_role": "part-ii-chapter",
+      "bytes": 161128,
+      "sha256": "933a09c81a8e4f6178de6223eb6452786102c15546c8fcedc95de63249a181f4"
+    },
+    {
+      "name": "II-07-isam.md",
+      "role": "book-content",
+      "document_role": "part-ii-chapter",
+      "bytes": 159553,
+      "sha256": "ab7ef2a9fa2c6f55a678c92854e7f8cc5c50efa6358a25ad7a1fb16115f2b95f"
+    },
+    {
+      "name": "II-08-transactions.md",
+      "role": "book-content",
+      "document_role": "part-ii-chapter",
+      "bytes": 156952,
+      "sha256": "04553f73a9d554b00314ebee568917e31ae21e55b97f00410eb9beefdc7a0616"
+    },
+    {
+      "name": "II-09-locking.md",
+      "role": "book-content",
+      "document_role": "part-ii-chapter",
+      "bytes": 199599,
+      "sha256": "77d4334122346735878b223c176a0403419e8d807622cb474931b511cd1a6a8c"
+    },
+    {
+      "name": "II-10-expressions.md",
+      "role": "book-content",
+      "document_role": "part-ii-chapter",
+      "bytes": 193136,
+      "sha256": "04f077bb03bf18cd769d4814644991f6efe080d91d4d9158437e82b6a5c37621"
+    },
+    {
+      "name": "II-11-sql.md",
+      "role": "book-content",
+      "document_role": "part-ii-chapter",
+      "bytes": 222284,
+      "sha256": "17952e6ad0aad3e1653868d665dafb77c626b7859c60f70a36f32c3ea0592190"
+    },
+    {
+      "name": "II-12-object-models.md",
+      "role": "book-content",
+      "document_role": "part-ii-chapter",
+      "bytes": 250066,
+      "sha256": "147b92fd03a2ec45a22b6d4a82913f3c604c8be37d16999cf92c3c40f5585341"
+    },
+    {
+      "name": "II-13-interop.md",
+      "role": "book-content",
+      "document_role": "part-ii-chapter",
+      "bytes": 230174,
+      "sha256": "f42083920e100a990321fec10dc6e28feaac20b3ab03835c81554d61f8ac0fec"
+    },
+    {
+      "name": "II-14-platforms.md",
+      "role": "book-content",
+      "document_role": "part-ii-chapter",
+      "bytes": 248162,
+      "sha256": "126d5f44fe5bbe2efd16c8a99875b6e877c7bef34beea32250ade33d47de0eb6"
+    },
+    {
+      "name": "II-15-evidence.md",
+      "role": "book-content",
+      "document_role": "part-ii-chapter",
+      "bytes": 214617,
+      "sha256": "22fb262e0aedb2891c75c2696569235326c5bf81b675054309e74572a00df32c"
+    },
+    {
+      "name": "II-16-development.md",
+      "role": "book-content",
+      "document_role": "part-ii-chapter",
+      "bytes": 219613,
+      "sha256": "f3f95f3264fdddb023566f7c6ad59b2112ebd9424518a94a073225c32a73d443"
+    },
+    {
+      "name": "A-01-sources.md",
+      "role": "book-content",
+      "document_role": "appendix",
+      "bytes": 611993,
+      "sha256": "d3af533c910724dc0cadabdfa486962e1fbd2d18f6173c25d70eec8d250ea19e"
+    },
+    {
+      "name": "A-02-experiments.md",
+      "role": "book-content",
+      "document_role": "appendix",
+      "bytes": 539913,
+      "sha256": "39d47968dff2ceb8d4709a73b4e55e56bc817094b7e40a0fb209ebbab02d39da"
+    },
+    {
+      "name": "A-03-reconciliation-audit.md",
+      "role": "book-content",
+      "document_role": "appendix",
+      "bytes": 195752,
+      "sha256": "e11c570591d60109938d8865b9fa4559dc5fb3752ea9ccf2a6afb6dec582be36"
+    },
+    {
+      "name": "A-04-large-file-mode.md",
+      "role": "book-content",
+      "document_role": "extension-addendum",
+      "bytes": 116734,
+      "sha256": "6b6d902f942c47a7498b2df410c8e5012a9a978a004547803dca7ca6bfdf1236"
+    },
+    {
+      "name": "00-stage0-plan.md",
+      "role": "book-content",
+      "document_role": "planning-reference",
+      "bytes": 100709,
+      "sha256": "064e8e8425fbeec9d1633b61d682dcf7dd521face6ccdc9f78eb411d99042de2"
+    },
+    {
+      "name": "book-record.md",
+      "role": "book-content",
+      "document_role": "working-record",
+      "bytes": 49026,
+      "sha256": "1e3f9a6469a2f4f025dd3f4797dacc487cac0b5fdc22c1cd8392b655d4d3695e"
+    },
+    {
+      "name": "calcdb-render-and-review-prompts.md",
+      "role": "companion",
+      "document_role": "companion-instructions",
+      "bytes": 39254,
+      "sha256": "da9d0ffa618d8ea828f62a862318aea69fb56a815e5f2ebf116721641d1af43d"
+    }
+  ]
+}

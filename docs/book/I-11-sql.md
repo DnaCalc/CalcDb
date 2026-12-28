@@ -1,6 +1,6 @@
 # I-11. Access SQL planning and execution
 
-Book **v1.2** · 2026-12-27 · [Release record](00-book-release.md).
+Book **v1.2.1** · 2026-12-28 · [Release record](00-book-release.md).
 
 **Requirement trace:** Primary: RQ-SQL-01, RQ-SQL-02, RQ-SQL-03, RQ-SQL-04, RQ-SQL-05, RQ-SQL-06, RQ-CALL-02, RQ-PLAN-01. Shared obligations: RQ-SQL-07, RQ-SQL-08, RQ-SEM-01, RQ-SEM-02, RQ-SEM-03, RQ-LATE-02, RQ-LATE-06, RQ-OUT-02, RQ-ORACLE-02, RQ-ISAM-01, RQ-VAL-02, RQ-EXPR-03, RQ-PERF-01, RQ-PERF-02. Full requirement text and Part II ownership are in I-16.
 
@@ -102,7 +102,7 @@ Capture the executed plan with every semantic or performance case. Acceptance co
 
 ## Deciding experiments
 
-The full fixtures, captures, branch choices and effort estimates are in [A-02](A-02-experiments.md); the complete source ledger is in [A-01](A-01-sources.md). By v1.2, `5,438` sealed JSON records across `186` folders (`evidence/`) anchor R-SQL-1, R-SQL-2, R-SQL-3 and R-UDF-1 against real Windows x64 Office Click-to-Run ACE 16 builds and live Access 16 (`16.0.20729.20116`); live browser `R-WASM-1`, live `odbc32.dll` Driver Manager `R-ODBC-1`, and hardware power-loss `R-CRASH-1` cuts remain unexecuted.
+The full fixtures, captures, branch choices and effort estimates are in [A-02](A-02-experiments.md); the complete source ledger is in [A-01](A-01-sources.md). By v1.2.1, `5,523` sealed JSON records across `200` folders (`evidence/`) anchor R-SQL-1, R-SQL-2, R-SQL-3 and R-UDF-1 against real Windows x64 Office Click-to-Run ACE 16 builds and live Access 16 (`16.0.20729.20116`); live browser `R-WASM-1`, hardware power-loss `R-CRASH-1` cuts, and SMB `WRITE-NET` remain unexecuted.
 
 **R-SQL-1 (L)** uses R-EXPR-1 and R-SORT-3 to select admissible binder rules, operators and rewrites before W-06 completion. Exact typed results, errors and effects decide eligibility; actual-plan counters select cost among equivalent alternatives, under the [full card](A-02-experiments.md#r-sql-1--typed-relational-semantics-and-admissible-rewrites).
 

@@ -1,6 +1,6 @@
 # II-10. Expressions, sandbox and CalcVBA functions
 
-Book **v1.2** · 2026-12-27 · [Release record](00-book-release.md).
+Book **v1.2.1** · 2026-12-28 · [Release record](00-book-release.md).
 
 **Requirement trace:** Primary RQ-SQL-07, RQ-SEM-01, RQ-VAL-02, RQ-EXPR-01, RQ-EXPR-02, RQ-EXPR-03 and RQ-CALL-03. Supporting RQ-SQL-01, RQ-SEM-02, RQ-SEM-03, RQ-VAL-01, RQ-VAL-03, RQ-TYPE-01, RQ-SIM-01, RQ-CALL-02, RQ-HOST-01, RQ-ORACLE-02, RQ-ORACLE-05, RQ-PERF-01 and RQ-PERF-02. I-16 owns the full scope map. II-02 supplies canonical values/ownership; II-04/05 native field/key mechanics; II-06 parameter/catalog identity; II-07/08 accepted edits and native persistence; II-09 protected inputs and work/reentry ownership. This chapter connects them through K-EXPR, K-VALUE, K-STRING, K-THREAD, K-ERROR, K-ADMISSION and K-PLAN.
 

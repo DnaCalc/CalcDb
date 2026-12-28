@@ -1,6 +1,6 @@
 # I-06. Catalog, properties and QueryDefs
 
-Book **v1.2** · 2026-12-27 · [Release record](00-book-release.md).
+Book **v1.2.1** · 2026-12-28 · [Release record](00-book-release.md).
 
 **Requirement trace:** Primary: RQ-SQL-08. Shared obligations: RQ-PROD-03, RQ-PROD-04, RQ-DAO-01, RQ-FMT-02, RQ-FMT-03, RQ-PROD-05, RQ-SQL-02, RQ-SQL-03, RQ-SQL-06, RQ-DAO-03, RQ-DAO-04, RQ-LATE-02, RQ-LATE-03, RQ-LATE-04, RQ-OUT-01, RQ-STORE-03, RQ-FMT-01, RQ-EXPR-03, RQ-CALL-03 and RQ-CALL-04. Full requirement text and Part II ownership are in I-16.
 
@@ -79,7 +79,7 @@ Native persistence, typed execution and held-object validity are checked indepen
 
 ## Deciding experiments
 
-The full fixtures, captures, branch choices and effort estimates are in [A-02](A-02-experiments.md); the complete source ledger is in [A-01](A-01-sources.md). By v1.2, `R-CAT-1` (`CAT-NEW`, `CAT-B`, `CAT-P`, `CAT-Q`, `CAT-D`, `CAT-V`, `CAT-I`, `CAT-X`) and `R-PRESERVE-1` are empirically observed and sealed against real ACE 16 builds in `evidence/` (including `r-cat-1*`, `r-q43`–`r-q113`), while `R-WASM-1`, `R-ODBC-1` Driver Manager, and hardware power-loss `R-CRASH-1` cuts remain unexecuted.
+The full fixtures, captures, branch choices and effort estimates are in [A-02](A-02-experiments.md); the complete source ledger is in [A-01](A-01-sources.md). By v1.2.1, `R-CAT-1` (`CAT-NEW`, `CAT-B`, `CAT-P`, `CAT-Q`, `CAT-D`, `CAT-V`, `CAT-I`, `CAT-X`) and `R-PRESERVE-1` are empirically observed and sealed against real ACE 16 builds in `evidence/` (including `r-cat-1*`, `r-q43`–`r-q115`, `r-access-reopen-preservation/`), while `R-WASM-1`, hardware power-loss `R-CRASH-1` cuts, and SMB `WRITE-NET` remain unexecuted.
 
 **R-CAT-1 (L)** separates empty-file creation/all-page classification (`CAT-NEW`), bootstrap, property grammar, query ordering, public lifetimes, DDL/relationships, binding invalidation and crash/reopen branches under the [full card](A-02-experiments.md#r-cat-1--native-querydefs-catalog-round-trips-and-invalidation).
 
