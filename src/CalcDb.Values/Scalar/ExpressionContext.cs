@@ -34,6 +34,20 @@ public abstract class TextCollation : IComparer<string>
     /// <summary>The collation's identity (for example "1033/1" General or "win-text/1033"), retained by a bound plan.</summary>
     public abstract string Identity { get; }
 
+    /// <summary>
+    /// True when <see cref="TryCompare"/> supports the full Unicode repertoire without refusing unrecorded characters
+    /// (General/GeneralLegacy <see cref="DatabaseCollation"/> and <see cref="WindowsTextCollation"/>; false for
+    /// repertoire-bounded non-General locales that may return <c>false</c> to report <c>NotModelled.SortOrder</c>).
+    /// </summary>
+    public virtual bool HasCompleteRepertoire => false;
+
+    /// <summary>
+    /// True only for verified English collations (General 1033/1, General Legacy 1033/0, and Windows English LCIDs)
+    /// where <see cref="TryCompare"/> never fails and equal-length ASCII word strings (<c>[A-Za-z0-9_]</c>) compare equal
+    /// iff they match under <see cref="StringComparison.OrdinalIgnoreCase"/> (W-01/perf Wave 10).
+    /// </summary>
+    public virtual bool UsesAsciiWordOrdinalIgnoreCaseEquality => false;
+
     /// <summary>Negative, zero or positive, as <paramref name="left"/> sorts before, with or after <paramref name="right"/>.</summary>
     public abstract int Compare(ReadOnlySpan<char> left, ReadOnlySpan<char> right);
 

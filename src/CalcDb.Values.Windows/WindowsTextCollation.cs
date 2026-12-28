@@ -37,6 +37,10 @@ public sealed class WindowsTextCollation : TextCollation
 
     public override string Identity { get; }
 
+    public override bool HasCompleteRepertoire => true;
+
+    public override bool UsesAsciiWordOrdinalIgnoreCaseEquality => (Lcid & 0x3FFu) == 0x09u;
+
     /// <summary>The cached Windows Text collation for <paramref name="lcid"/>.</summary>
     public static WindowsTextCollation For(uint lcid) => Cache.GetOrAdd(lcid, static id => new WindowsTextCollation(id));
 

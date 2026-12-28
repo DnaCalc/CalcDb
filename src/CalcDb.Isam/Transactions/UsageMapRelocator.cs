@@ -210,6 +210,96 @@ public static class UsageMapRelocator
         return staticMap;
     }
 
+    /// <summary>
+    /// Resolve a physical index's ownership map locator against the effective TableDef in <paramref name="source"/>
+    /// (fast O(1) no-op when no TableDef segment page has been modified in the active overlay or working pages).
+    /// </summary>
+    internal static RowLocator ResolveEffectiveIndexOwnedMap(
+        uint tableDefFirstPage,
+        int physicalIndexNumber,
+        RowLocator staticOwnedMap,
+        PageSource source,
+        FormatDescriptor d)
+    {
+        if (tableDefFirstPage == 0 || staticOwnedMap.Page == 0)
+        {
+            return staticOwnedMap;
+        }
+        PrivateOverlay? overlay = source.Overlay;
+        if (overlay is null && !source.HasWorkingPages)
+        {
+            return staticOwnedMap;
+        }
+        if (!source.HasWorkingPages && overlay is not null && overlay.ChangedPageCount == 0)
+        {
+            return staticOwnedMap;
+        }
+        bool anyTdefTouched = source.HasWorkingPages;
+        if (!anyTdefTouched && overlay is not null)
+        {
+            // Fast path: walk the TableDef continuation chain (typically 1 page) checking overlay membership in O(1).
+            uint seg = tableDefFirstPage;
+            for (int depth = 0; seg != 0 && depth < 64; depth++)
+            {
+                if (overlay.ContainsChangedPage(seg))
+                {
+                    anyTdefTouched = true;
+                    break;
+                }
+                using PinLeaseResult pin = source.PinLease(seg);
+                if (!pin.Succeeded || pin.Bytes.Length != d.PageSize)
+                {
+                    break;
+                }
+                uint next = (uint)d.TableDef.NextPage.Read(pin.Bytes);
+                if (next == seg)
+                {
+                    break;
+                }
+                seg = next;
+            }
+        }
+        if (!anyTdefTouched)
+        {
+            return staticOwnedMap;
+        }
+        return DecodeEffectiveIndexOwnedMapSlow(tableDefFirstPage, physicalIndexNumber, staticOwnedMap, source, d);
+    }
+
+    private static RowLocator DecodeEffectiveIndexOwnedMapSlow(
+        uint tableDefFirstPage,
+        int physicalIndexNumber,
+        RowLocator staticOwnedMap,
+        PageSource source,
+        FormatDescriptor d)
+    {
+        TableDefSegmentView? view = TableDefSegmentView.Open(
+            tableDefFirstPage,
+            p => source.Pin(p).Pin is { } pin ? CopyAndDispose(pin) : null,
+            d,
+            maxPages: 64,
+            out _);
+        if (view is not null && TableDefDecoder.Decode(view, tableDefFirstPage, d, out _) is { } live)
+        {
+            for (int i = 0; i < live.PhysicalIndexes.Count; i++)
+            {
+                if (live.PhysicalIndexes[i].Number == physicalIndexNumber)
+                {
+                    return live.PhysicalIndexes[i].OwnedMap;
+                }
+            }
+        }
+        return staticOwnedMap;
+    }
+
+    private static ReadOnlyMemory<byte> CopyAndDispose(PagePin pin)
+    {
+        using (pin)
+        {
+            return new ReadOnlyMemory<byte>(pin.Bytes.ToArray());
+        }
+    }
+
     internal static bool TryOpenEffectiveTableDefView(
         uint tableDefFirstPage,
         PageCache cache,

@@ -168,13 +168,28 @@ public sealed class ScanNavigator : IDisposable
     /// <summary>True when this table's owned map is a <c>Type 0x01</c> indirect bitmap-reference map.</summary>
     internal bool IsReferenceMap => _map.IsReference;
 
+    /// <summary>
+    /// Validates every indirect <c>0x05</c> bitmap page referenced by this table's ownership map without allocating a
+    /// page list (preserving full-map corruption detection on empty indexed fast-paths; Wave 8 × W-13 M3).
+    /// </summary>
+    public bool ValidateAllBitmapBlocks(out TraversalFailure? failure)
+    {
+        failure = null;
+        if (!_map.IsReference)
+        {
+            return true;
+        }
+        return UsageMaps.TryContainsValidatedPage(_source, _d, _map.Map, _pageCount, 0, out _, out failure);
+    }
+
     public long PageVisits { get; private set; }
 
     public long SlotInspections { get; private set; }
 
     public static ScanNavigator? Open(PageSource source, FormatDescriptor d, TableDefinition table, ulong pageCount, out TraversalFailure? failure)
     {
-        ValidatedMapDeclaration? map = UsageMaps.ReadValidated(source, d, table.OwnedMap, pageCount, out failure);
+        RowLocator effectiveOwned = Transactions.UsageMapRelocator.ResolveEffectiveMapLocator(table, table.OwnedMap, source.Cache, d, source.Overlay, edits: null);
+        ValidatedMapDeclaration? map = UsageMaps.ReadValidated(source, d, effectiveOwned, pageCount, out failure);
         return map is null ? null : new ScanNavigator(source, d, map, pageCount, table.FirstPage);
     }
 

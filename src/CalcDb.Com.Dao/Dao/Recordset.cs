@@ -308,7 +308,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     private readonly ComDatabaseSession? _linkedTargetSession;
     private readonly string? _linkedTargetPath;
 
-    private PageCache StorageCache => _linkedTargetSession?.Cache ?? Database.Cache;
+    internal PageCache StorageCache => _linkedTargetSession?.Cache ?? Database.Cache;
     private FormatDescriptor StorageFormat => _linkedTargetSession?.Format ?? Database.Format;
     private ulong StoragePageCount => _linkedTargetSession?.PageCount ?? Database.PageCount;
     internal ComDatabaseSession? LinkedTargetSession => _linkedTargetSession;
@@ -4170,6 +4170,28 @@ internal sealed unsafe class FieldObject : DaoObject
     private readonly int _ordinal;
     private uint _acquiredEpoch;
 
+    // Bounded, row/generation-validated last-value cache for Field.GetChunk (Wave 6: FMT-04/COM-14).
+    private const int MaxCachedChunkBytes = 8 * 1024 * 1024;
+    private bool _chunkHasCache;
+    private bool _chunkIsNull;
+    private RowId _chunkRow;
+    private int _chunkRowToken;
+    private ulong _chunkSerial;
+    private PrivateOverlay? _chunkOverlay;
+    private ulong _chunkOverlayGen;
+    private int _chunkDaoType;
+    private string? _chunkMemo;
+    private byte[]? _chunkOle;
+
+    private void ClearChunkCache()
+    {
+        _chunkHasCache = false;
+        _chunkIsNull = false;
+        _chunkOverlay = null;
+        _chunkMemo = null;
+        _chunkOle = null;
+    }
+
     public FieldObject(FieldsObject fields, int ordinal, uint acquiredEpoch) : base(Decl, Vtable, fields.Engine, "DAO.Field")
     {
         _fields = fields;
@@ -4274,17 +4296,79 @@ internal sealed unsafe class FieldObject : DaoObject
         }
         if (column.TypeCode == NativeTypes.Ole)
         {
+            if (TryServeCachedFieldSize(11, out int cachedOleSize))
+            {
+                return Int32(cachedOleSize);
+            }
             // A Null OLE value is 0 (recordset-fields-members-each: TOle); a stored OLE value returns its byte length
             // (evidence/r-q54-excl-ddl-ix-cmd/field-meta-and-lockwait-accdb, field-meta-and-lockwait-mdb, call 75[19]: 6-byte OLE -> 6).
             FieldResult read = Recordset.Cursor.Read(column);
-            return read.Succeeded && read.Value.Kind == NativeKind.Null ? Int32(0)
-                : read.Succeeded && read.Value.Kind == NativeKind.LongBinary ? Int32(read.Value.Bytes?.Length ?? 0)
-                : CallResult.Fail(Failure.NotModelled("NotModelled.FieldSizeOle", $"Field.FieldSize of an OLE value that could not be read ({read.Failure?.ToString() ?? read.Value.Kind.ToString()}; not recorded)"));
+            if (read.Succeeded && read.Value.Kind == NativeKind.Null)
+            {
+                StoreChunkCache(11, isNull: true, memo: null, ole: null);
+                return Int32(0);
+            }
+            if (read.Succeeded && read.Value.Kind == NativeKind.LongBinary)
+            {
+                byte[] raw = read.Value.Bytes ?? [];
+                if (raw.Length <= MaxCachedChunkBytes)
+                {
+                    StoreChunkCache(11, isNull: false, memo: null, ole: raw);
+                }
+                return Int32(raw.Length);
+            }
+            ClearChunkCache();
+            return CallResult.Fail(Failure.NotModelled("NotModelled.FieldSizeOle", $"Field.FieldSize of an OLE value that could not be read ({read.Failure?.ToString() ?? read.Value.Kind.ToString()}; not recorded)"));
+        }
+        if (TryServeCachedFieldSize(12, out int cachedMemoSize))
+        {
+            return Int32(cachedMemoSize);
         }
         TextFieldRead text = Recordset.Cursor.ReadText(column);
         return text.HasText ? Int32(text.Shape.Units * 2)
             : text.Result.Succeeded && text.Result.Value.Kind == NativeKind.Null ? Int32(0) // r-fmt-2b/mm-null-to-1page: a Null Memo is 0
             : CallResult.Fail(Failure.NotModelled("NotModelled.FieldSizeNoText", $"Field.FieldSize of a Memo that reads no text ({text.Result.Failure?.ToString() ?? "Null"}; not recorded)"));
+    }
+
+    private bool TryServeCachedFieldSize(int daoType, out int byteLength)
+    {
+        byteLength = 0;
+        if (!_chunkHasCache
+            || _chunkDaoType != daoType
+            || Recordset.NoCurrentAfterDeletedBookmark
+            || Recordset.Cursor.Bof
+            || Recordset.Cursor.Eof
+            || Recordset.Cursor is not IRowPositioned positioned
+            || positioned.CurrentRow is not { } curRow
+            || curRow != _chunkRow
+            || Recordset.ChildRowToken != _chunkRowToken)
+        {
+            return false;
+        }
+        ulong serial = Recordset.StorageCache.PublishedSerial;
+        PrivateOverlay? overlay = Recordset.Database.Workspace.Transactions.OverlayOf(Recordset.StorageCache);
+        ulong overlayGen = overlay?.MutationGeneration ?? 0;
+        if (serial != _chunkSerial || !ReferenceEquals(overlay, _chunkOverlay) || overlayGen != _chunkOverlayGen)
+        {
+            ClearChunkCache();
+            return false;
+        }
+        if (_chunkIsNull)
+        {
+            byteLength = 0;
+            return true;
+        }
+        if (daoType == 11 && _chunkOle is { } ole)
+        {
+            byteLength = ole.Length;
+            return true;
+        }
+        if (daoType == 12 && _chunkMemo is { } memo)
+        {
+            byteLength = memo.Length * 2;
+            return true;
+        }
+        return false;
     }
 
     private CallResult CalculatedNamed(string member) =>
@@ -4559,9 +4643,14 @@ internal sealed unsafe class FieldObject : DaoObject
             {
                 return Fail(3021, DaoErrors.NoCurrentRecord);
             }
+            if (TryServeCachedGetChunk(11, offset, bytes, out CallResult cachedOle))
+            {
+                return cachedOle;
+            }
             FieldResult oleRead = Recordset.Cursor.Read(column);
             if (!oleRead.Succeeded)
             {
+                ClearChunkCache();
                 if (offset < 0 || bytes < 0)
                 {
                     return CallResult.Fail(Failure.NotModelled(
@@ -4574,6 +4663,18 @@ internal sealed unsafe class FieldObject : DaoObject
                     CursorFailure.DeletedRecord => Fail(3167, DaoErrors.RecordDeleted),
                     _ => CallResult.Fail(Failure.NotImplemented($"Field.GetChunk when the row cannot be read: {oleRead.Failure} {oleRead.Detail}")),
                 };
+            }
+            if (oleRead.Value.Kind == NativeKind.Null)
+            {
+                StoreChunkCache(11, isNull: true, memo: null, ole: null);
+            }
+            else if (oleRead.Value.Kind == NativeKind.LongBinary && (oleRead.Value.Bytes?.Length ?? 0) <= MaxCachedChunkBytes)
+            {
+                StoreChunkCache(11, isNull: false, memo: null, ole: oleRead.Value.Bytes ?? []);
+            }
+            else
+            {
+                ClearChunkCache();
             }
             return DaoLongValueChunks.GetChunkFromBuffered(11, oleRead.Value, offset, bytes, column.Name);
         }
@@ -4594,6 +4695,10 @@ internal sealed unsafe class FieldObject : DaoObject
         {
             return Fail(3021, DaoErrors.NoCurrentRecord);
         }
+        if (TryServeCachedGetChunk(12, offset, bytes, out CallResult cachedMemo))
+        {
+            return cachedMemo;
+        }
         TextFieldRead text = Recordset.Cursor.ReadText(column);
         if (text.HasText)
         {
@@ -4601,7 +4706,15 @@ internal sealed unsafe class FieldObject : DaoObject
             {
                 return Fail(3001, DaoErrors.InvalidArgument);
             }
-            nint bstr = Bstrs.FromUnits(text.Shape.Units, text, static (dest, t) => t.DecodeInto(dest));
+            int units = text.Shape.Units;
+            if ((long)units * 2 <= MaxCachedChunkBytes)
+            {
+                string decoded = string.Create(units, text, static (dest, t) => t.DecodeInto(dest));
+                StoreChunkCache(12, isNull: false, memo: decoded, ole: null);
+                return SliceMemoString(decoded, offset, bytes);
+            }
+            ClearChunkCache();
+            nint bstr = Bstrs.FromUnits(units, text, static (dest, t) => t.DecodeInto(dest));
             try
             {
                 return DaoLongValueChunks.MemoChunk(bstr, offset, bytes);
@@ -4614,6 +4727,7 @@ internal sealed unsafe class FieldObject : DaoObject
         FieldResult read = text.Result;
         if (!read.Succeeded)
         {
+            ClearChunkCache();
             if (offset < 0 || bytes < 0)
             {
                 return CallResult.Fail(Failure.NotModelled(
@@ -4629,9 +4743,98 @@ internal sealed unsafe class FieldObject : DaoObject
         }
         if (read.Value.Kind != NativeKind.Null)
         {
+            ClearChunkCache();
             return CallResult.Fail(Failure.NotImplemented($"Field.GetChunk of a {read.Value.Kind} value"));
         }
+        StoreChunkCache(12, isNull: true, memo: null, ole: null);
         return offset < 0 || bytes < 0 ? Fail(3001, DaoErrors.InvalidArgument) : CallResult.OfScalar(VarType.Null, 0);
+    }
+
+    private bool TryServeCachedGetChunk(int daoType, int offset, int bytes, out CallResult result)
+    {
+        result = default;
+        if (!_chunkHasCache
+            || _chunkDaoType != daoType
+            || Recordset.Cursor.Bof
+            || Recordset.Cursor.Eof
+            || Recordset.Cursor is not IRowPositioned positioned
+            || positioned.CurrentRow is not { } curRow
+            || curRow != _chunkRow
+            || Recordset.ChildRowToken != _chunkRowToken)
+        {
+            return false;
+        }
+        ulong serial = Recordset.StorageCache.PublishedSerial;
+        PrivateOverlay? overlay = Recordset.Database.Workspace.Transactions.OverlayOf(Recordset.StorageCache);
+        ulong overlayGen = overlay?.MutationGeneration ?? 0;
+        if (serial != _chunkSerial || !ReferenceEquals(overlay, _chunkOverlay) || overlayGen != _chunkOverlayGen)
+        {
+            ClearChunkCache();
+            return false;
+        }
+        if (offset < 0 || bytes < 0)
+        {
+            result = Fail(3001, DaoErrors.InvalidArgument);
+            return true;
+        }
+        if (_chunkIsNull)
+        {
+            result = CallResult.OfScalar(VarType.Null, 0);
+            return true;
+        }
+        if (daoType == 12 && _chunkMemo is { } memo)
+        {
+            result = SliceMemoString(memo, offset, bytes);
+            return true;
+        }
+        if (daoType == 11 && _chunkOle is { } ole)
+        {
+            result = SliceOleBytes(ole, offset, bytes);
+            return true;
+        }
+        return false;
+    }
+
+    private void StoreChunkCache(int daoType, bool isNull, string? memo, byte[]? ole)
+    {
+        if (Recordset.Cursor is not IRowPositioned positioned || positioned.CurrentRow is not { } curRow)
+        {
+            ClearChunkCache();
+            return;
+        }
+        PrivateOverlay? overlay = Recordset.Database.Workspace.Transactions.OverlayOf(Recordset.StorageCache);
+        _chunkHasCache = true;
+        _chunkIsNull = isNull;
+        _chunkRow = curRow;
+        _chunkRowToken = Recordset.ChildRowToken;
+        _chunkSerial = Recordset.StorageCache.PublishedSerial;
+        _chunkOverlay = overlay;
+        _chunkOverlayGen = overlay?.MutationGeneration ?? 0;
+        _chunkDaoType = daoType;
+        _chunkMemo = memo;
+        _chunkOle = ole;
+    }
+
+    private static CallResult SliceMemoString(string text, int offset, int bytes)
+    {
+        if (offset >= text.Length || bytes == 0)
+        {
+            return CallResult.Of(OwnedVariant.FromText(""));
+        }
+        int take = Math.Min(bytes, text.Length - offset);
+        return CallResult.OfOwnedBstr(Bstrs.FromUnits(take, (text, offset), static (dest, s) => s.text.AsSpan(s.offset, dest.Length).CopyTo(dest)));
+    }
+
+    private static CallResult SliceOleBytes(byte[] raw, int offset, int bytes)
+    {
+        if (bytes == 0 || offset >= raw.Length)
+        {
+            return CallResult.Of(OwnedVariant.TakeArray(0, VarType.UI1));
+        }
+        int take = Math.Min(bytes, raw.Length - offset);
+        nint slice = SafeArrays.Create(VarType.UI1, (0, take));
+        raw.AsSpan(offset, take).CopyTo(new Span<byte>(SafeArrays.ElementPointer(slice, 0), take));
+        return CallResult.Of(OwnedVariant.TakeArray(slice, VarType.UI1));
     }
 
     private CallResult AppendChunk(nint value)
@@ -4921,6 +5124,7 @@ internal sealed unsafe class FieldObject : DaoObject
 
     protected override void OnFinalRelease()
     {
+        ClearChunkCache();
         _properties = null;
         _fields.Released(_ordinal);
     }

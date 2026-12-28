@@ -27,6 +27,9 @@
     <Project Path="tools/CalcDb.Probes/CalcDb.Probes.csproj" />
     <Project Path="tools/CalcDb.EtwRecorder/CalcDb.EtwRecorder.csproj" />
   </Folder>
+  <Folder Name="/benchmarks/">
+    <Project Path="benchmarks/CalcDb.Benchmarks/CalcDb.Benchmarks.csproj" />
+  </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/CalcDb.Evidence.Tests/CalcDb.Evidence.Tests.csproj" />
     <Project Path="tests/CalcDb.Corpus.Tests/CalcDb.Corpus.Tests.csproj" />

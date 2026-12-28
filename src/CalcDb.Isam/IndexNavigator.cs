@@ -62,6 +62,7 @@ public sealed class IndexNavigator
     private readonly Dictionary<uint, (ImageId Image, IndexPage Page)> _decoded = [];
     private readonly Dictionary<uint, (bool Owned, uint BitmapPage, ImageId? BitmapImage)> _ownedCache = [];
     private ValidatedMapDeclaration? _validatedOwnedMap;
+    private RowLocator _ownedMapLocator;
     private ImageId? _ownedMapImage;
     private ulong _serial;
     private PrivateOverlay? _overlay;
@@ -340,6 +341,263 @@ public sealed class IndexNavigator
     }
 
     /// <summary>
+    /// O(1) check whether <paramref name="at"/> still names its row on a live owned leaf, without falling back to a full
+    /// linear scan (Wave 5: ISAM-01/FMT-03).
+    /// </summary>
+    public IndexPosition? TryRevalidateInPlace(IndexPosition at)
+    {
+        LastFailure = null;
+        if (TryStaleSafeLeaf(at.Leaf, out _) is { } p && at.Ordinal >= 0 && at.Ordinal < p.Count)
+        {
+            IndexEntryView e = p.Entry(at.Ordinal);
+            if (e.DataPage == at.Row.Page && e.RowSlot == at.Row.Row)
+            {
+                return at;
+            }
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Exact O(log N) B-tree lookup for the entry carrying user key <paramref name="key"/> and row locator
+    /// <paramref name="row"/>, descending interior and leaf pages by serialized <c>(Key || DataPage || RowSlot)</c>
+    /// order (Wave 5: ISAM-01/ISAM-10/ISAM-12/SQL-12). Validates physical ownership of the target leaf and falls back
+    /// to a cycle-bounded scan of the <paramref name="key"/> equal range if duplicate entries are not strictly ordered
+    /// by row locator.
+    /// </summary>
+    public IndexPosition? FindEntry(ReadOnlySpan<byte> key, RowId row)
+    {
+        LastFailure = null;
+        uint page = Index.RootPage;
+        var seen = new VisitedSet<uint>(stackalloc uint[DescentBudget]);
+        while (true)
+        {
+            if (!seen.Add(page))
+            {
+                return Fail($"index {Index.Number}: descent revisits page {page} or exceeds {DescentBudget} pages", page);
+            }
+            if (Page(page) is not { } p)
+            {
+                return null;
+            }
+            int first = FirstEntryAtOrAfter(p, key, row);
+            if (p.IsLeaf)
+            {
+                if (first < p.Count)
+                {
+                    IndexEntryView e = p.Entry(first);
+                    if (e.DataPage == row.Page && e.RowSlot == row.Row && e.Key.SequenceEqual(key))
+                    {
+                        // Validate physical index ownership via Leaf() before accepting the direct hit.
+                        if (Leaf(page) is not { } ownedLeaf)
+                        {
+                            return null;
+                        }
+                        return At(page, first, ownedLeaf);
+                    }
+                }
+                break;
+            }
+            uint? child = first < p.Count ? p.Entry(first).ChildPage : null;
+            child ??= p.TailChild != 0 ? p.TailChild : p.Count > 0 ? p.Entry(p.Count - 1).ChildPage : null;
+            if (child is not uint next || next == 0)
+            {
+                return Fail($"index {Index.Number}: interior page {page} has no child to descend to", page);
+            }
+            page = next;
+        }
+        // Fallback: bounded scan of the equal-key range from LowerBound(Low(key)) in case an interior fence or leaf
+        // did not order duplicate keys strictly by serialized entry bytes.
+        KeyBound low = KeyBound.Low(key);
+        IndexPosition? at = LowerBound(low);
+        if (at is not { } firstPos)
+        {
+            return null;
+        }
+        var cycle = new BrentCycleDetector(firstPos.Leaf, PeerWalkBudget);
+        for (IndexPosition? cur = firstPos; cur is { } p && KeyMatches(p, low); cur = Next(p, ref cycle))
+        {
+            if (p.Row == row && KeyEquals(p, key))
+            {
+                return p;
+            }
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Collect every entry whose key matches <paramref name="prefix"/> (either exact full-key equality when
+    /// <paramref name="exactKey"/> is true, or prefix range <c>[Low(prefix), After(prefix))</c> when false),
+    /// enforcing O(1)-memory Brent cycle detection and <see cref="PeerWalkBudget"/> across EVERY physical leaf
+    /// transition (including empty leaves) so cyclic peer links fail with a typed <see cref="LastFailure"/>
+    /// instead of looping indefinitely (T-IDX-24, A-04 §6.3; W-01/perf Wave 8).
+    /// </summary>
+    public bool TryCollectPrefix(
+        ReadOnlySpan<byte> prefix,
+        List<RowId> results,
+        bool exactKey,
+        RowId? excludeSelf,
+        bool stopAfterFirst,
+        out bool hitSelf) =>
+        TryCollectPrefix(prefix, results, exactKey, excludeSelf, stopAfterFirst, int.MaxValue, out hitSelf, out _);
+
+    /// <summary>
+    /// Bounded overload of <see cref="TryCollectPrefix(ReadOnlySpan{byte}, List{RowId}, bool, RowId?, bool, out bool)"/>
+    /// that stops cleanly and sets <paramref name="exceededLimit"/> when matching entries exceed <paramref name="maxResults"/>
+    /// so bulk callers can fall back to chunked scans without unbounded contiguous allocations (A-04 §6.5, M4).
+    /// </summary>
+    public bool TryCollectPrefix(
+        ReadOnlySpan<byte> prefix,
+        List<RowId> results,
+        bool exactKey,
+        RowId? excludeSelf,
+        bool stopAfterFirst,
+        int maxResults,
+        out bool hitSelf,
+        out bool exceededLimit)
+    {
+        hitSelf = false;
+        exceededLimit = false;
+        LastFailure = null;
+        KeyBound stopBound = exactKey ? default : KeyBound.After(prefix);
+        IndexPosition? pos = LowerBound(KeyBound.Low(prefix));
+        if (LastFailure is not null)
+        {
+            return false;
+        }
+        if (pos is not { } firstPos)
+        {
+            return true;
+        }
+        var cycle = new BrentCycleDetector(firstPos.Leaf, PeerWalkBudget);
+        while (pos is { } at)
+        {
+            if (exactKey)
+            {
+                int? cmp = CompareKey(at, prefix);
+                if (cmp is null)
+                {
+                    return LastFailure is null;
+                }
+                if (cmp.Value != 0)
+                {
+                    break;
+                }
+            }
+            else if (IsAtOrAfter(at, stopBound) || LastFailure is not null)
+            {
+                return LastFailure is null;
+            }
+
+            if (excludeSelf is { } selfRow && at.Row == selfRow)
+            {
+                hitSelf = true;
+            }
+            else
+            {
+                if (results.Count >= maxResults)
+                {
+                    exceededLimit = true;
+                    return true;
+                }
+                results.Add(at.Row);
+                if (stopAfterFirst)
+                {
+                    break;
+                }
+            }
+            pos = Next(at, ref cycle);
+            if (LastFailure is not null)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static int FirstEntryAtOrAfter(IndexPage p, ReadOnlySpan<byte> key, RowId row)
+    {
+        int low = 0, high = p.Count;
+        while (low < high)
+        {
+            int mid = low + ((high - low) / 2);
+            if (CompareEntryTarget(p.Entry(mid), key, row, p.IsLeaf) >= 0)
+            {
+                high = mid;
+            }
+            else
+            {
+                low = mid + 1;
+            }
+        }
+        return low;
+    }
+
+    private static int CompareEntryTarget(IndexEntryView e, ReadOnlySpan<byte> key, RowId row, bool isLeaf)
+    {
+        // On interior pages of unique indexes, high-fence entries may carry a zero row trailer (0, 0);
+        // treat an exact-key zero-trailer fence as >= target so binary search descends into that child.
+        if (!isLeaf && e.DataPage == 0 && e.RowSlot == 0 && e.Key.SequenceEqual(key))
+        {
+            return 0;
+        }
+        // Compare serialized full entry bytes [Key || DataPage_BE3 || RowSlot] to match physical leaf/interior ordering
+        // even for prefix-ambiguous Binary encodings (e.g. empty Binary vs Binary [00]).
+        int eKeyLen = e.Key.Length;
+        int tKeyLen = key.Length;
+        int eTotal = eKeyLen + 4;
+        int tTotal = tKeyLen + 4;
+        int common = Math.Min(eTotal, tTotal);
+        int keyCommon = Math.Min(eKeyLen, tKeyLen);
+        int c = e.Key.ComparePrefix(key, keyCommon);
+        if (c != 0)
+        {
+            return c;
+        }
+        for (int i = keyCommon; i < common; i++)
+        {
+            byte eb = GetEntryByte(e, eKeyLen, i);
+            byte tb = GetTargetByte(key, tKeyLen, row, i);
+            if (eb != tb)
+            {
+                return eb.CompareTo(tb);
+            }
+        }
+        return eTotal.CompareTo(tTotal);
+    }
+
+    private static byte GetEntryByte(IndexEntryView e, int keyLen, int index)
+    {
+        if (index < keyLen)
+        {
+            IndexKeyView k = e.Key;
+            return index < k.Head.Length ? k.Head[index] : k.Tail[index - k.Head.Length];
+        }
+        return (index - keyLen) switch
+        {
+            0 => (byte)(e.DataPage >> 16),
+            1 => (byte)(e.DataPage >> 8),
+            2 => (byte)e.DataPage,
+            _ => e.RowSlot,
+        };
+    }
+
+    private static byte GetTargetByte(ReadOnlySpan<byte> key, int keyLen, RowId row, int index)
+    {
+        if (index < keyLen)
+        {
+            return key[index];
+        }
+        return (index - keyLen) switch
+        {
+            0 => (byte)(row.Page >> 16),
+            1 => (byte)(row.Page >> 8),
+            2 => (byte)row.Page,
+            _ => row.Row,
+        };
+    }
+
+    /// <summary>
     /// The entry naming this row, by walking the leaves in order (used when the current row moves to another index or a
     /// bookmark is assigned). Linear in the index size: a key-directed find needs every column's encoder, Text included.
     /// </summary>
@@ -512,9 +770,24 @@ public sealed class IndexNavigator
         }
     }
 
+    private IndexPosition? Next(IndexPosition at, ref BrentCycleDetector cycle)
+    {
+        LastFailure = null;
+        if (Leaf(at.Leaf) is not { } p)
+        {
+            return null;
+        }
+        return at.Ordinal >= -1 && at.Ordinal < p.Count - 1 ? At(at.Leaf, at.Ordinal + 1, p) : NextFrom(p, ref cycle);
+    }
+
     private IndexPosition? NextFrom(uint leaf, IndexPage p)
     {
         var cycle = new BrentCycleDetector(leaf, PeerWalkBudget);
+        return NextFrom(p, ref cycle);
+    }
+
+    private IndexPosition? NextFrom(IndexPage p, ref BrentCycleDetector cycle)
+    {
         for (uint next = p.NextPeer; next != 0; next = p.NextPeer)
         {
             if (!cycle.Advance(next))
@@ -623,6 +896,7 @@ public sealed class IndexNavigator
             _decoded.Clear();
             _ownedCache.Clear();
             _validatedOwnedMap = null;
+            _ownedMapLocator = default;
             _ownedMapImage = null;
             _serial = serial;
             _overlay = overlay;
@@ -636,14 +910,22 @@ public sealed class IndexNavigator
         {
             return true;
         }
+        RowLocator effectiveOwned = Transactions.UsageMapRelocator.ResolveEffectiveIndexOwnedMap(_owner, Index.Number, Index.OwnedMap, _source, _d);
         if (_source.HasWorkingPages)
         {
-            return UsageMaps.ContainsPage(_source, _d, Index.OwnedMap, page, out _, out failure);
+            return UsageMaps.ContainsPage(_source, _d, effectiveOwned, page, out _, out failure);
         }
         SyncCacheGeneration(out PrivateOverlay? overlay);
+        if (effectiveOwned != _ownedMapLocator)
+        {
+            _ownedCache.Clear();
+            _validatedOwnedMap = null;
+            _ownedMapLocator = effectiveOwned;
+            _ownedMapImage = null;
+        }
         if (overlay is not null)
         {
-            ImageId? currentMapImage = _source.CurrentImage(overlay, Index.OwnedMap.Page);
+            ImageId? currentMapImage = _source.CurrentImage(overlay, effectiveOwned.Page);
             if (currentMapImage is null || currentMapImage != _ownedMapImage)
             {
                 _ownedCache.Clear();
@@ -660,7 +942,7 @@ public sealed class IndexNavigator
         }
         if (_validatedOwnedMap is null)
         {
-            _validatedOwnedMap = UsageMaps.ReadValidated(_source, _d, Index.OwnedMap, pageCount: null, out failure);
+            _validatedOwnedMap = UsageMaps.ReadValidated(_source, _d, effectiveOwned, pageCount: null, out failure);
             if (_validatedOwnedMap is null)
             {
                 return false;

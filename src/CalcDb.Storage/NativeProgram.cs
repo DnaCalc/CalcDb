@@ -460,10 +460,34 @@ internal static class ProgramCompiler
         public string? Capability { get; init; }
         public (int Class, int Phase, int Role, ulong Page, int Chain, int Order) Key { get; init; }
         public List<Node> Successors { get; } = [];
+        private HashSet<Node>? _successorSet;
         public int Pending { get; set; }
         public List<int> Steps { get; } = [];
         public List<Node> Predecessors { get; } = [];
         public bool Append { get; set; }
+
+        public bool TryAddSuccessor(Node to)
+        {
+            if (_successorSet is not null)
+            {
+                if (!_successorSet.Add(to))
+                {
+                    return false;
+                }
+                Successors.Add(to);
+                return true;
+            }
+            if (Successors.Contains(to))
+            {
+                return false;
+            }
+            Successors.Add(to);
+            if (Successors.Count >= 8)
+            {
+                _successorSet = new HashSet<Node>(Successors, ReferenceEqualityComparer.Instance);
+            }
+            return true;
+        }
     }
 
     public static ProgramCompilation Compile(PreparedUnit unit, ProgramPolicy policy, ulong fileIncarnation, ulong extent)
@@ -499,8 +523,8 @@ internal static class ProgramCompiler
         }
 
         // Chains: each page's revisions form one line from its first revision (II-08 §11: a unique immediate predecessor).
-        Dictionary<ulong, List<PreparedRevision>> chains = [];
-        HashSet<int> hasSuccessor = [];
+        Dictionary<ulong, List<PreparedRevision>> chains = new(unit.Revisions.Count);
+        Dictionary<int, PreparedRevision> successorByPrev = new(unit.Revisions.Count);
         foreach (PreparedRevision r in unit.Revisions)
         {
             if (r.Previous is { } previous)
@@ -509,27 +533,32 @@ internal static class ProgramCompiler
                 {
                     return Fail($"Revision {r.Id} names predecessor {previous}, which is not a revision of page {r.PageNumber}.");
                 }
-                if (!hasSuccessor.Add(previous))
+                if (!successorByPrev.TryAdd(previous, r))
                 {
                     return Fail($"Revision {previous} of page {r.PageNumber} has two successors.");
                 }
             }
         }
-        foreach (PreparedRevision first in unit.Revisions.Where(r => r.Previous is null))
+        int chainedCount = 0;
+        foreach (PreparedRevision first in unit.Revisions)
         {
+            if (first.Previous is not null)
+            {
+                continue;
+            }
             if (chains.ContainsKey(first.PageNumber))
             {
                 return Fail($"Page {first.PageNumber} has two first revisions.");
             }
             List<PreparedRevision> chain = [first];
-            Dictionary<int, PreparedRevision> next = unit.Revisions.Where(r => r.Previous is not null && r.PageNumber == first.PageNumber).ToDictionary(r => r.Previous!.Value);
-            while (next.TryGetValue(chain[^1].Id, out PreparedRevision? successor))
+            while (successorByPrev.TryGetValue(chain[^1].Id, out PreparedRevision? successor))
             {
                 chain.Add(successor);
             }
             chains[first.PageNumber] = chain;
+            chainedCount += chain.Count;
         }
-        if (chains.Values.Sum(c => c.Count) != unit.Revisions.Count)
+        if (chainedCount != unit.Revisions.Count)
         {
             return Fail("A revision chain has a cycle or no first revision.");
         }
@@ -581,9 +610,8 @@ internal static class ProgramCompiler
         List<Dependency> transfers = [];
         void Edge(Node from, Node to)
         {
-            if (from != to && !from.Successors.Contains(to))
+            if (from != to && from.TryAddSuccessor(to))
             {
-                from.Successors.Add(to);
                 to.Predecessors.Add(from);
                 to.Pending++;
             }

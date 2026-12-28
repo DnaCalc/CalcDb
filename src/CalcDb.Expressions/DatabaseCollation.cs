@@ -70,6 +70,10 @@ public sealed class DatabaseCollation : TextCollation
 
     public override string Identity { get; }
 
+    public override bool HasCompleteRepertoire => _sort is not null;
+
+    public override bool UsesAsciiWordOrdinalIgnoreCaseEquality => _sort is not null;
+
     public override bool TryCompare(ReadOnlySpan<char> left, ReadOnlySpan<char> right, out int order)
     {
         if (_sort is { } sort)

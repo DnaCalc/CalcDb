@@ -692,28 +692,41 @@ internal sealed unsafe class TableDefObject : DaoObject
 
     private CatalogEntry? CurrentLocalTableEntry()
     {
-        CatalogEntry? fallbackByName = null;
-        IEnumerable<CatalogEntry> entries = IsLinked
-            ? _owner.Database.Catalog.TablesContainer is int container
-                ? _owner.Database.Catalog.Entries.Where(e => e.ParentId == container && e.Type is 4 or 6)
-                : []
-            : _owner.Database.Catalog.LocalTables(_owner.Database.Format);
-        foreach (CatalogEntry e in entries)
+        CatalogSnapshot catalog = _owner.Database.Catalog;
+        if (catalog.TablesContainer is not int container)
         {
-            if (e.Id == _entry.Id && string.Equals(e.Name, _entry.Name, StringComparison.OrdinalIgnoreCase))
+            return null;
+        }
+        short localTableType = _owner.Database.Format.Catalog.LocalTableType;
+
+        // O(1) primary lookup by Id via CatalogSnapshot.ById (CAT-04; W-01/perf Wave 9).
+        IReadOnlyList<CatalogEntry> byId = catalog.ById(_entry.Id).Entries;
+        for (int i = 0; i < byId.Count; i++)
+        {
+            CatalogEntry e = byId[i];
+            bool typeMatches = IsLinked ? e.Type is 4 or 6 : e.Type == localTableType;
+            if (e.ParentId == container
+                && typeMatches
+                && string.Equals(e.Name, _entry.Name, StringComparison.OrdinalIgnoreCase))
             {
                 return e;
             }
-            // r-q-cursor-dao/id-recreate-same-name-held (#33, #55, #71): SQL DROP TABLE + CREATE TABLE of the same name
-            // creates a new catalog entry while a held TableDefObject (not invalidated by TableDefs.Delete) remains live.
-            if (fallbackByName is null
-                && (e.Flags & DatabaseObject.HiddenFromTableDefs) == 0
+        }
+
+        // Fallback: r-q-cursor-dao/id-recreate-same-name-held (#33, #55, #71): SQL DROP TABLE + CREATE TABLE of the
+        // same name creates a new catalog entry while a held TableDefObject (not invalidated by TableDefs.Delete) remains live.
+        IEnumerable<CatalogEntry> entries = IsLinked
+            ? catalog.Entries.Where(e => e.ParentId == container && e.Type is 4 or 6)
+            : catalog.LocalTables(_owner.Database.Format);
+        foreach (CatalogEntry e in entries)
+        {
+            if ((e.Flags & DatabaseObject.HiddenFromTableDefs) == 0
                 && string.Equals(e.Name, _entry.Name, StringComparison.OrdinalIgnoreCase))
             {
-                fallbackByName = e;
+                return e;
             }
         }
-        return fallbackByName;
+        return null;
     }
 
     internal void RebindIfRecreated()

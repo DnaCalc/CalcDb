@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0-windows</TargetFramework>
+    <PlatformTarget>x64</PlatformTarget>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>false</SelfContained>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <IsPackable>false</IsPackable>
+    <EmbedCalcDbSource>true</EmbedCalcDbSource>
+    <NoWarn>$(NoWarn);CA1707;CA1001;CA1050;CA1051;CA2000;CA5392;CA1805</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="BenchmarkDotNet" Version="0.15.2" />
+    <PackageReference Include="ExcelDna.Interop.Dao" Version="16.0.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\CalcDb.Com\CalcDb.Com.csproj" />
+    <ProjectReference Include="..\..\src\CalcDb.Com.Dao\CalcDb.Com.Dao.csproj" />
+    <ProjectReference Include="..\..\src\CalcDb.Com.Core\CalcDb.Com.Core.csproj" />
+    <ProjectReference Include="..\..\src\CalcDb.Foundation\CalcDb.Foundation.csproj" />
+  </ItemGroup>
+</Project>

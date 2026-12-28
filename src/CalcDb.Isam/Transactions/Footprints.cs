@@ -42,11 +42,17 @@ public sealed class TableFootprints(PageCache file, FormatDescriptor d, TableDef
 
     /// <summary>
     /// The leaf holding <paramref name="row"/>'s entry of <paramref name="index"/> as <paramref name="seen"/> (the locker's
-    /// overlay) shows the tree, or null when the tree does not show it.
+    /// overlay) shows the tree, or null when the tree does not show it. Uses key-directed O(log N) lookup when
+    /// <paramref name="oldKey"/> is supplied (Wave 5: ISAM-01).
     /// </summary>
-    public LockResource? KeyLeaf(IndexCheck index, RowId row, PrivateOverlay? seen = null)
+    public LockResource? KeyLeaf(IndexCheck index, RowId row, PrivateOverlay? seen = null, ReadOnlySpan<byte> oldKey = default)
     {
         var navigator = new IndexNavigator(new PageSource(File, seen), Format, index.Physical, Table.FirstPage);
-        return navigator.Find(row) is { } at ? new LockResource(at.Leaf, LockPurpose.IndexLeaf) : null;
+        IndexPosition? at = !oldKey.IsEmpty ? navigator.FindEntry(oldKey, row) : null;
+        if (at is null && navigator.LastFailure is null)
+        {
+            at = navigator.Find(row);
+        }
+        return at is { } hit ? new LockResource(hit.Leaf, LockPurpose.IndexLeaf) : null;
     }
 }

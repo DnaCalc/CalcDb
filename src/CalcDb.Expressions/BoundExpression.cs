@@ -414,6 +414,9 @@ public sealed unsafe partial class BoundExpression : IDisposable
     private readonly NativeVariant[] _constants;
     private readonly byte[][] _byteConstants;
     private readonly LikePattern?[] _patterns;
+    private const int MaxDynamicLikeCacheEntries = 64;
+    private Dictionary<string, LikePattern>? _dynamicLikeCache;
+    private Dictionary<string, LikePattern>? _dynamicLikeAnsi92Cache;
     private readonly string[] _collationLikePrefixes;
     private CollationLikePrefix?[]? _compiledCollationLikePrefixes;
     private char[]? _likeSubjectScratch;
@@ -422,7 +425,9 @@ public sealed unsafe partial class BoundExpression : IDisposable
     private readonly bool _usesSlots;
     private readonly bool _usesSubqueries;
     private readonly bool _usesDomainFunctions;
+    private readonly bool _hasVolatileOrHostCall;
     private readonly Slot[] _stack;
+    private readonly Slot[] _temps;
     private bool _holdsResult;
     private nint[] _ownedTexts;
     private readonly nint[] _scratch;
@@ -447,7 +452,22 @@ public sealed unsafe partial class BoundExpression : IDisposable
         _usesSlots = b.UsesSlots;
         _usesSubqueries = b.UsesSubqueries;
         _usesDomainFunctions = b.UsesDomainFunctions;
+        bool hasVolatileOrHost = false;
+        for (int i = 0; i < _program.Length; i++)
+        {
+            Instruction ins = _program[i];
+            if (ins.Op == Op.HostCall
+                || (ins.Op == Op.CallFunction
+                    && ins.Function is ExprFunction.Now or ExprFunction.Date or ExprFunction.Time
+                        or ExprFunction.Timer or ExprFunction.Rnd or ExprFunction.GenGUID))
+            {
+                hasVolatileOrHost = true;
+                break;
+            }
+        }
+        _hasVolatileOrHostCall = hasVolatileOrHost;
         _stack = new Slot[Math.Max(1, b.MaxDepth)];
+        _temps = b.TempCount == 0 ? [] : new Slot[b.TempCount];
         _ownedTexts = b.OwnedTexts.Count == 0 ? ownedTexts : [.. ownedTexts, .. b.OwnedTexts];
         _scratch = new nint[_fields.Length];
         _scratchUnits = new int[_fields.Length];
@@ -499,6 +519,150 @@ public sealed unsafe partial class BoundExpression : IDisposable
 
     /// <summary>Whether the expression contains any SQL domain aggregate call (<c>DLookup</c>, <c>DCount</c>, …).</summary>
     public bool UsesDomainFunctions => _usesDomainFunctions;
+
+    /// <summary>Whether the expression invokes a host function or a volatile built-in function (Now/Date/Time/Timer/Rnd/GenGUID).</summary>
+    public bool HasVolatileOrHostCall => _hasVolatileOrHostCall;
+
+    /// <summary>
+    /// Recognizes a pure integral equality <c>field = outerSlot</c> or <c>outerSlot = field</c> with no other operations,
+    /// no GUID/DATETIME2/Boolean slot tags, and plain integral operand contracts (for correlated <c>EXISTS</c> index seek).
+    /// </summary>
+    public bool TryGetSimpleFieldOuterEquality(
+        int outerSlotMin,
+        int outerSlotMaxExclusive,
+        out ColumnBinding field,
+        out int outerSlotIndex,
+        out bool slotDeclaredIntegral)
+    {
+        field = default;
+        outerSlotIndex = -1;
+        slotDeclaredIntegral = false;
+        if (_program.Length != 3
+            || _program[2].Op != Op.Binary
+            || _program[2].Flag)
+        {
+            return false;
+        }
+        ScalarDescriptor desc = _descriptors[_program[2].Descriptor];
+        if (desc.Operation != ScalarOperation.Equal
+            || desc.First.Declared is not (VarType.Empty or VarType.I4 or VarType.I2 or VarType.UI1)
+            || desc.Second.Declared is not (VarType.Empty or VarType.I4 or VarType.I2 or VarType.UI1))
+        {
+            return false;
+        }
+        Instruction a = _program[0];
+        Instruction b = _program[1];
+        if (a.Flag || b.Flag || a.ExtendedDateTimeFlag || b.ExtendedDateTimeFlag || a.GuidFlag || b.GuidFlag)
+        {
+            return false;
+        }
+        if (a.Op == Op.LoadField && b.Op == Op.LoadSlot
+            && b.Operand >= outerSlotMin && b.Operand < outerSlotMaxExclusive)
+        {
+            field = _fields[a.Operand];
+            outerSlotIndex = b.Operand - outerSlotMin;
+            slotDeclaredIntegral = desc.Second.Declared is VarType.I4 or VarType.I2 or VarType.UI1;
+            return true;
+        }
+        if (a.Op == Op.LoadSlot && b.Op == Op.LoadField
+            && a.Operand >= outerSlotMin && a.Operand < outerSlotMaxExclusive)
+        {
+            field = _fields[b.Operand];
+            outerSlotIndex = a.Operand - outerSlotMin;
+            slotDeclaredIntegral = desc.First.Declared is VarType.I4 or VarType.I2 or VarType.UI1;
+            return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Recognizes a pure integral equality <c>field = constant</c>, <c>constant = field</c>, <c>field = paramSlot</c>,
+    /// or <c>paramSlot = field</c> with no other operations, no GUID/DATETIME2/Boolean flags, and plain integral
+    /// operand contracts (for single-table indexed SQL UPDATE/DELETE point seeks; W-01/perf Wave 8).
+    /// </summary>
+    public bool TryGetSimpleFieldConstantOrParamEquality(
+        int paramSlotMin,
+        int paramSlotMaxExclusive,
+        out ColumnBinding field,
+        out NativeVariant constantValue,
+        out int paramSlotIndex,
+        out bool isConstant,
+        out bool rhsDeclaredIntegral)
+    {
+        field = default;
+        constantValue = default;
+        paramSlotIndex = -1;
+        isConstant = false;
+        rhsDeclaredIntegral = false;
+        if (_program.Length != 3
+            || _program[2].Op != Op.Binary
+            || _program[2].Flag
+            || _program[2].ExtendedDateTimeFlag
+            || _program[2].GuidFlag)
+        {
+            return false;
+        }
+        ScalarDescriptor desc = _descriptors[_program[2].Descriptor];
+        if (desc.Operation != ScalarOperation.Equal
+            || desc.First.Declared is not (VarType.Empty or VarType.I4 or VarType.I2 or VarType.UI1)
+            || desc.Second.Declared is not (VarType.Empty or VarType.I4 or VarType.I2 or VarType.UI1))
+        {
+            return false;
+        }
+        Instruction a = _program[0];
+        Instruction b = _program[1];
+        if (a.Flag || b.Flag || a.ExtendedDateTimeFlag || b.ExtendedDateTimeFlag || a.GuidFlag || b.GuidFlag)
+        {
+            return false;
+        }
+        if (a.Op == Op.LoadField)
+        {
+            if (b.Op == Op.LoadConstant)
+            {
+                NativeVariant c = _constants[b.Operand];
+                if (c.Vt is not ((ushort)VarType.I4 or (ushort)VarType.I2 or (ushort)VarType.UI1))
+                {
+                    return false;
+                }
+                field = _fields[a.Operand];
+                constantValue = c;
+                isConstant = true;
+                rhsDeclaredIntegral = desc.Second.Declared is VarType.I4 or VarType.I2 or VarType.UI1;
+                return true;
+            }
+            if (b.Op == Op.LoadSlot && b.Operand >= paramSlotMin && b.Operand < paramSlotMaxExclusive)
+            {
+                field = _fields[a.Operand];
+                paramSlotIndex = b.Operand - paramSlotMin;
+                rhsDeclaredIntegral = desc.Second.Declared is VarType.I4 or VarType.I2 or VarType.UI1;
+                return true;
+            }
+        }
+        else if (b.Op == Op.LoadField)
+        {
+            if (a.Op == Op.LoadConstant)
+            {
+                NativeVariant c = _constants[a.Operand];
+                if (c.Vt is not ((ushort)VarType.I4 or (ushort)VarType.I2 or (ushort)VarType.UI1))
+                {
+                    return false;
+                }
+                field = _fields[b.Operand];
+                constantValue = c;
+                isConstant = true;
+                rhsDeclaredIntegral = desc.First.Declared is VarType.I4 or VarType.I2 or VarType.UI1;
+                return true;
+            }
+            if (a.Op == Op.LoadSlot && a.Operand >= paramSlotMin && a.Operand < paramSlotMaxExclusive)
+            {
+                field = _fields[b.Operand];
+                paramSlotIndex = a.Operand - paramSlotMin;
+                rhsDeclaredIntegral = desc.First.Declared is VarType.I4 or VarType.I2 or VarType.UI1;
+                return true;
+            }
+        }
+        return false;
+    }
 
     /// <summary>The field when the whole expression is one field reference.</summary>
     public ColumnBinding? BareField => _program.Length == 1 && _program[0].Op == Op.LoadField ? _fields[_program[0].Operand] : null;
@@ -613,6 +777,12 @@ public sealed unsafe partial class BoundExpression : IDisposable
 
         /// <summary>Invoke a bound host function or property via <see cref="HostInvocation"/> (II-10 §§22–26).</summary>
         HostCall,
+
+        /// <summary>Memoize top-of-stack slot into <see cref="_temps"/>[<see cref="Instruction.Operand"/>] without popping (DAG CSE; W-01/perf Wave 10).</summary>
+        StoreTemp,
+
+        /// <summary>Push borrowed copy of <see cref="_temps"/>[<see cref="Instruction.Operand"/>] onto the evaluation stack (DAG CSE; W-01/perf Wave 10).</summary>
+        LoadTemp,
     }
 
     [StructLayout(LayoutKind.Auto)]
@@ -712,6 +882,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
         StaticType type;
         try
         {
+            b.PrepareDagMemoization(root);
             type = b.Bind(root, 0).Type;
         }
         catch (BindError e)
@@ -758,6 +929,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
         StaticType type;
         try
         {
+            b.PrepareDagMemoization(root);
             type = b.Bind(root, 0, allowBareBinary, allowBareGuid, allowBareComplex).Type;
         }
         catch (BindError e)
@@ -812,6 +984,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
         StaticType type;
         try
         {
+            b.PrepareDagMemoization(root);
             type = b.Bind(root, 0).Type;
         }
         catch (BindError e)
@@ -871,6 +1044,10 @@ public sealed unsafe partial class BoundExpression : IDisposable
             verdict = RowTest.Failed;
         }
         Release(ref top);
+        if (_temps.Length > 0)
+        {
+            ReleaseTemps();
+        }
         return verdict;
     }
 
@@ -910,6 +1087,10 @@ public sealed unsafe partial class BoundExpression : IDisposable
             Release(ref _stack[0]);
             _holdsResult = false;
         }
+        if (_temps.Length > 0)
+        {
+            ReleaseTemps();
+        }
         bool enableReplayProtection = explicitInputOccurrence.HasValue;
         long inputOccurrence = explicitInputOccurrence ?? (_hostContext?.OperationScope ?? _defaultOperationScope)?.AllocateInputOccurrence() ?? ++_inputOccurrenceCounter;
         int nestedHostCallOrdinal = 0;
@@ -941,6 +1122,15 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     stack[sp].GuidTag = ins.GuidFlag && stack[sp].Value.Vt is not ((ushort)VarType.Null or (ushort)VarType.Empty);
                     stack[sp].ByteLiteralTag = false;
                     stack[sp].StoredFieldTag = false;
+                    sp++;
+                    continue;
+                case Op.StoreTemp:
+                    StoreTempSlot(ref stack[sp - 1], ref _temps[ins.Operand]);
+                    continue;
+                case Op.LoadTemp:
+                    stack[sp] = _temps[ins.Operand];
+                    stack[sp].Owned = false;
+                    stack[sp].OwnedResource = null;
                     sp++;
                     continue;
                 case Op.LoadConstant:
@@ -1134,9 +1324,19 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     ExpressionContext likeContext = ins.Operand != 0 && !_active.Ansi92Like
                         ? _active.WithAnsi92Like(true)
                         : _active;
-                    r = (VarType)stack[sp - 2].Value.Vt == VarType.Null || (VarType)stack[sp - 1].Value.Vt == VarType.Null
-                        ? ScalarOutcome.Of(ScalarLiterals.Null)
-                        : ScalarKernel.Match(_descriptors[ins.Descriptor], stack[sp - 2].Value, stack[sp - 1].Value, likeContext);
+                    if ((VarType)stack[sp - 2].Value.Vt == VarType.Null || (VarType)stack[sp - 1].Value.Vt == VarType.Null)
+                    {
+                        r = ScalarOutcome.Of(ScalarLiterals.Null);
+                    }
+                    else if (stack[sp - 1].Value.Vt == (ushort)VarType.Bstr)
+                    {
+                        LikePattern compiledLike = GetOrCompileDynamicLikePattern(Bstrs.Chars(stack[sp - 1].Value.Pointer), likeContext.Ansi92Like);
+                        r = ScalarKernel.Match(_descriptors[ins.Descriptor], stack[sp - 2].Value, compiledLike, likeContext);
+                    }
+                    else
+                    {
+                        r = ScalarKernel.Match(_descriptors[ins.Descriptor], stack[sp - 2].Value, stack[sp - 1].Value, likeContext);
+                    }
                     Release(ref stack[sp - 1]);
                     Release(ref stack[sp - 2]);
                     sp -= 2;
@@ -2215,8 +2415,23 @@ public sealed unsafe partial class BoundExpression : IDisposable
                         int sliceVarChars = CountVariableLengthCollationChars(slice);
                         bool needleHasVarChars = ContainsVariableLengthCollationChar(s2);
                         int maxWindow = Math.Max(s2.Length * 3, s2.Length + sliceVarChars);
+                        bool isEnUs1033 = textOrder.UsesAsciiWordOrdinalIgnoreCaseEquality;
+                        bool hasCompleteRepertoire = textOrder.HasCompleteRepertoire;
+                        bool needleIsAsciiWord = isEnUs1033 && IsAsciiWord(s2);
+                        bool needleStartsAsciiWord = isEnUs1033 && s2.Length > 0 && IsAsciiWordChar(s2[0]);
+                        char needleFirstChar = needleStartsAsciiWord ? s2[0] : '\0';
+                        int nearestVarAtOrAfterI = effStart;
                         for (int i = effStart - 1; i >= 0; i--)
                         {
+                            char sliceCh = slice[i];
+                            if (sliceVarChars > 0 && IsVariableLengthCollationChar(sliceCh))
+                            {
+                                nearestVarAtOrAfterI = i;
+                            }
+                            if (needleStartsAsciiWord && IsAsciiWordChar(sliceCh) && !AsciiCharEqualIgnoreCase(sliceCh, needleFirstChar))
+                            {
+                                continue;
+                            }
                             bool hasFixedWindow = i + s2.Length <= effStart;
                             bool exactOrdinalMatch = hasFixedWindow && slice.Slice(i, s2.Length).Equals(s2, StringComparison.Ordinal);
                             // Check variable-length windows before accepting fixedWindow (mirrors TrySearchText)
@@ -2224,34 +2439,41 @@ public sealed unsafe partial class BoundExpression : IDisposable
                             // expansions (e.g. InStrRev("ß", "ss")) stay refused as NotModelled.InStrVariableLengthCollation.
                             if (sliceVarChars > 0 || needleHasVarChars)
                             {
-                                int limit = Math.Min(effStart - i, maxWindow);
-                                int startW = exactOrdinalMatch ? s2.Length + 1 : 1;
-                                for (int w = startW; w <= limit; w++)
+                                int limit = ComputeWindowLimit(slice[..effStart], i, s2.Length, maxWindow, hasCompleteRepertoire);
+                                if (needleHasVarChars || nearestVarAtOrAfterI < i + limit)
                                 {
-                                    if (w == s2.Length)
+                                    int startW = exactOrdinalMatch ? s2.Length + 1 : 1;
+                                    if (!needleHasVarChars)
                                     {
-                                        continue;
+                                        int minVarW = nearestVarAtOrAfterI - i + 1;
+                                        if (minVarW > startW)
+                                        {
+                                            startW = minVarW;
+                                        }
                                     }
-                                    ReadOnlySpan<char> window = slice.Slice(i, w);
-                                    if (!needleHasVarChars && !ContainsVariableLengthCollationChar(window))
+                                    for (int w = startW; w <= limit; w++)
                                     {
-                                        continue;
-                                    }
-                                    if (!textOrder.TryCompare(window, s2, out int varCmp))
-                                    {
-                                        LastFailure = ExpressionFailure.Open(
-                                            ExpressionPhase.Evaluate,
-                                            "NotModelled.SortOrder",
-                                            $"InStrRev text compare outside recorded non-General repertoire ({textOrder.Identity})");
-                                        return false;
-                                    }
-                                    if (varCmp == 0)
-                                    {
-                                        LastFailure = ExpressionFailure.Open(
-                                            ExpressionPhase.Evaluate,
-                                            "NotModelled.InStrVariableLengthCollation",
-                                            "InStrRev text compare with variable-length collation equivalence is not recorded");
-                                        return false;
+                                        if (w == s2.Length)
+                                        {
+                                            continue;
+                                        }
+                                        ReadOnlySpan<char> window = slice.Slice(i, w);
+                                        if (!textOrder.TryCompare(window, s2, out int varCmp))
+                                        {
+                                            LastFailure = ExpressionFailure.Open(
+                                                ExpressionPhase.Evaluate,
+                                                "NotModelled.SortOrder",
+                                                $"InStrRev text compare outside recorded non-General repertoire ({textOrder.Identity})");
+                                            return false;
+                                        }
+                                        if (varCmp == 0)
+                                        {
+                                            LastFailure = ExpressionFailure.Open(
+                                                ExpressionPhase.Evaluate,
+                                                "NotModelled.InStrVariableLengthCollation",
+                                                "InStrRev text compare with variable-length collation equivalence is not recorded");
+                                            return false;
+                                        }
                                     }
                                 }
                             }
@@ -2263,13 +2485,17 @@ public sealed unsafe partial class BoundExpression : IDisposable
                                 {
                                     cmp = 0;
                                 }
-                                else if (!textOrder.TryCompare(fixedWindow, s2, out cmp))
+                                else if (!TryCompareEqualFast(textOrder, fixedWindow, s2, isEnUs1033, needleIsAsciiWord, out bool eq))
                                 {
                                     LastFailure = ExpressionFailure.Open(
                                         ExpressionPhase.Evaluate,
                                         "NotModelled.SortOrder",
                                         $"InStrRev text compare outside recorded non-General repertoire ({textOrder.Identity})");
                                     return false;
+                                }
+                                else
+                                {
+                                    cmp = eq ? 0 : 1;
                                 }
                                 if (cmp == 0)
                                 {
@@ -2569,10 +2795,10 @@ public sealed unsafe partial class BoundExpression : IDisposable
             or System.Globalization.UnicodeCategory.SpacingCombiningMark
             or System.Globalization.UnicodeCategory.EnclosingMark;
 
-    private static bool IsVariableLengthCollationChar(char c) =>
+    private static bool IsExpandingLigatureChar(char c) =>
         c switch
         {
-            '\u00DF' or '\u1E9E' // ß / ẞ
+            '\u00DF' // ß (nonzero weight in General/GeneralLegacy; ẞ U+1E9E is Ignored and classified below)
                 or '\u00E6' or '\u00C6' // æ / Æ
                 or '\u0153' or '\u0152' // œ / Œ
                 or '\u0133' or '\u0132' // ĳ / Ĳ
@@ -2581,6 +2807,14 @@ public sealed unsafe partial class BoundExpression : IDisposable
                 or (>= '\uFB00' and <= '\uFB06') // Latin ligatures ﬀ..ﬆ
                 or (>= '\u01C4' and <= '\u01CC') // Ǆ..ǌ
                 or (>= '\u01F1' and <= '\u01F3') // Ǳ..ǳ
+                => true,
+            _ => false,
+        };
+
+    private static bool IsIgnorableOrCombiningCollationChar(char c) =>
+        c switch
+        {
+            '\u1E9E' // ẞ (Ignored in General / General Legacy sort tables)
                 or '\u00AD' // soft hyphen (ignorable)
                 or (>= '\u200B' and <= '\u200F') // zero-width / directional format controls
                 or '\u2060' or '\uFEFF' // word joiner / BOM (ignorable)
@@ -2588,6 +2822,9 @@ public sealed unsafe partial class BoundExpression : IDisposable
             > '\0' and < '\x20' when c is not ('\t' or '\n' or '\r') => true,
             _ => IsCombiningMark(c),
         };
+
+    private static bool IsVariableLengthCollationChar(char c) =>
+        IsExpandingLigatureChar(c) || IsIgnorableOrCombiningCollationChar(c);
 
     private static int CountVariableLengthCollationChars(ReadOnlySpan<char> s)
     {
@@ -2600,6 +2837,91 @@ public sealed unsafe partial class BoundExpression : IDisposable
             }
         }
         return count;
+    }
+
+    private static int NextVariableLengthCollationChar(ReadOnlySpan<char> s, int from)
+    {
+        for (int i = from; i < s.Length; i++)
+        {
+            if (IsVariableLengthCollationChar(s[i]))
+            {
+                return i;
+            }
+        }
+        return s.Length;
+    }
+
+    /// <summary>
+    /// Upper bound on candidate window length starting at <paramref name="start"/> in <paramref name="slice"/>.
+    /// For non-en-US-1033 collations (which may refuse unrecorded characters during <c>TryCompare</c>), preserves the
+    /// exact <paramref name="fallbackMaxWindow"/> horizon (B2). For verified en-US 1033 collations, counts up to
+    /// <c>3 * needleLength</c> non-ignorable, non-combining units plus any interspersed/trailing ignorable/combining
+    /// units (handling both expanding ligatures and zero-weight characters together without O(L^2) scans; B1).
+    /// </summary>
+    private static int ComputeWindowLimit(ReadOnlySpan<char> slice, int start, int needleLength, int fallbackMaxWindow, bool isEnUs1033)
+    {
+        int maxPossible = Math.Min(slice.Length - start, fallbackMaxWindow);
+        if (!isEnUs1033)
+        {
+            return maxPossible;
+        }
+        int maxNonIgnorable = needleLength * 3;
+        int nonIgnorable = 0;
+        int w = 0;
+        while (w < maxPossible)
+        {
+            char c = slice[start + w];
+            if (!IsIgnorableOrCombiningCollationChar(c) && c != '\0')
+            {
+                if (nonIgnorable >= maxNonIgnorable)
+                {
+                    break;
+                }
+                nonIgnorable++;
+            }
+            w++;
+        }
+        return w;
+    }
+
+    private static bool IsAsciiWordChar(char c) =>
+        (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
+
+    private static bool AsciiCharEqualIgnoreCase(char a, char b) =>
+        a == b || ((a | 0x20) == (b | 0x20) && (uint)((a | 0x20) - 'a') <= ('z' - 'a'));
+
+    private static bool IsAsciiWord(ReadOnlySpan<char> s)
+    {
+        for (int i = 0; i < s.Length; i++)
+        {
+            if (!IsAsciiWordChar(s[i]))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static bool TryCompareEqualFast(
+        TextCollation textOrder,
+        ReadOnlySpan<char> a,
+        ReadOnlySpan<char> b,
+        bool isEnUs1033,
+        bool bIsAsciiWord,
+        out bool equal)
+    {
+        if (isEnUs1033 && bIsAsciiWord && a.Length == b.Length && IsAsciiWord(a))
+        {
+            equal = a.Equals(b, StringComparison.OrdinalIgnoreCase);
+            return true;
+        }
+        if (!textOrder.TryCompare(a, b, out int cmp))
+        {
+            equal = false;
+            return false;
+        }
+        equal = cmp == 0;
+        return true;
     }
 
     private static bool ContainsVariableLengthCollationChar(ReadOnlySpan<char> s)
@@ -2644,20 +2966,30 @@ public sealed unsafe partial class BoundExpression : IDisposable
         bool needleHasVarChars,
         bool checkWidthFold,
         out int matchIndex,
-        out int matchLength)
+        out int matchLength,
+        int initialNextVarOffset = -1)
     {
         matchIndex = -1;
         matchLength = 0;
+        bool isEnUs1033 = textOrder.UsesAsciiWordOrdinalIgnoreCaseEquality;
+        bool hasCompleteRepertoire = textOrder.HasCompleteRepertoire;
+        bool needleIsAsciiWord = isEnUs1033 && IsAsciiWord(needle);
+        bool needleStartsAsciiWord = isEnUs1033 && needle.Length > 0 && IsAsciiWordChar(needle[0]);
+        char needleFirstChar = needleStartsAsciiWord ? needle[0] : '\0';
         if (sliceVarChars == 0 && !needleHasVarChars)
         {
             for (int i = 0; i + needle.Length <= slice.Length; i++)
             {
+                if (needleStartsAsciiWord && IsAsciiWordChar(slice[i]) && !AsciiCharEqualIgnoreCase(slice[i], needleFirstChar))
+                {
+                    continue;
+                }
                 ReadOnlySpan<char> fixedWindow = slice.Slice(i, needle.Length);
-                if (!textOrder.TryCompare(fixedWindow, needle, out int cmp))
+                if (!TryCompareEqualFast(textOrder, fixedWindow, needle, isEnUs1033, needleIsAsciiWord, out bool eq))
                 {
                     return TextSearchStatus.UnrecordedSortOrder;
                 }
-                if (cmp == 0)
+                if (eq)
                 {
                     if (checkWidthFold
                         && (ContainsHalfwidthOrFullwidth(fixedWindow) || ContainsHalfwidthOrFullwidth(needle))
@@ -2680,66 +3012,86 @@ public sealed unsafe partial class BoundExpression : IDisposable
         }
 
         int maxWindow = Math.Max(needle.Length * 3, needle.Length + sliceVarChars);
+        int nextVarIdx = sliceVarChars == 0
+            ? slice.Length
+            : initialNextVarOffset >= 0
+                ? Math.Min(initialNextVarOffset, slice.Length)
+                : NextVariableLengthCollationChar(slice, 0);
         for (int i = 0; i < slice.Length; i++)
         {
-            int limit = Math.Min(slice.Length - i, maxWindow);
+            if (needleStartsAsciiWord && IsAsciiWordChar(slice[i]) && !AsciiCharEqualIgnoreCase(slice[i], needleFirstChar))
+            {
+                continue;
+            }
+            if (nextVarIdx < i)
+            {
+                nextVarIdx = NextVariableLengthCollationChar(slice, i);
+            }
+            int limit = ComputeWindowLimit(slice, i, needle.Length, maxWindow, hasCompleteRepertoire);
             bool hasFixedWindow = i + needle.Length <= slice.Length;
             bool exactOrdinalMatch = hasFixedWindow && slice.Slice(i, needle.Length).Equals(needle, StringComparison.Ordinal);
 
             // Check longer windows first (or all w != needle.Length when not an exact ordinal match at i)
             // so exact identity matches such as InStr("a\u00AD", "a\u00AD") are not spuriously rejected by a shorter prefix window.
-            int startW = exactOrdinalMatch ? needle.Length + 1 : 1;
-            for (int w = startW; w <= limit; w++)
+            if (needleHasVarChars || nextVarIdx < i + limit)
             {
-                if (w == needle.Length)
+                int startW = exactOrdinalMatch ? needle.Length + 1 : 1;
+                if (!needleHasVarChars)
                 {
-                    continue;
+                    int minVarW = nextVarIdx - i + 1;
+                    if (minVarW > startW)
+                    {
+                        startW = minVarW;
+                    }
                 }
-                ReadOnlySpan<char> window = slice.Slice(i, w);
-                if (!needleHasVarChars && !ContainsVariableLengthCollationChar(window))
+                for (int w = startW; w <= limit; w++)
                 {
-                    continue;
-                }
-                if (!textOrder.TryCompare(window, needle, out int varCmp))
-                {
-                    return TextSearchStatus.UnrecordedSortOrder;
-                }
-                if (varCmp == 0)
-                {
-                    // r-expr-1b/str-instr-compare-modes call 248: ACE returns 0 for InStr(1, 'aæb', 'ae', 1).
-                    if (isInStr && w == 1 && (slice[i] is 'æ' or 'Æ') && needle.Equals("ae", StringComparison.OrdinalIgnoreCase))
+                    if (w == needle.Length)
                     {
                         continue;
                     }
-                    // evidence/r-q103-ready-gate/expr-textcompare-boolcmp-and-functions-accdb (fff30e6a54.a1 calls 53-54 Row 3,
-                    // 107-108 Row 3): omitted compare on InStr/Replace matches 'ß' (1 char) against 'ss', explicit
-                    // compare 1 (InStr) and 1/2 (Replace) skip 'ß' against 'ss', and unrecorded compare 3 refuses.
-                    if (w == 1 && slice[i] == '\u00DF' && needle.Equals("ss", StringComparison.OrdinalIgnoreCase))
+                    ReadOnlySpan<char> window = slice.Slice(i, w);
+                    if (!textOrder.TryCompare(window, needle, out int varCmp))
                     {
-                        if (sharpS == SharpSMode.Expand)
-                        {
-                            matchIndex = i;
-                            matchLength = 1;
-                            return TextSearchStatus.Found;
-                        }
-                        if (sharpS == SharpSMode.Skip)
+                        return TextSearchStatus.UnrecordedSortOrder;
+                    }
+                    if (varCmp == 0)
+                    {
+                        // r-expr-1b/str-instr-compare-modes call 248: ACE returns 0 for InStr(1, 'aæb', 'ae', 1).
+                        if (isInStr && w == 1 && (slice[i] is 'æ' or 'Æ') && needle.Equals("ae", StringComparison.OrdinalIgnoreCase))
                         {
                             continue;
                         }
+                        // evidence/r-q103-ready-gate/expr-textcompare-boolcmp-and-functions-accdb (fff30e6a54.a1 calls 53-54 Row 3,
+                        // 107-108 Row 3): omitted compare on InStr/Replace matches 'ß' (1 char) against 'ss', explicit
+                        // compare 1 (InStr) and 1/2 (Replace) skip 'ß' against 'ss', and unrecorded compare 3 refuses.
+                        if (w == 1 && slice[i] == '\u00DF' && needle.Equals("ss", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (sharpS == SharpSMode.Expand)
+                            {
+                                matchIndex = i;
+                                matchLength = 1;
+                                return TextSearchStatus.Found;
+                            }
+                            if (sharpS == SharpSMode.Skip)
+                            {
+                                continue;
+                            }
+                        }
+                        // r-def-expr-sql/str-stored-instr-strcomp (#15[6], ID 9: InStr("\uFEFFbom", "b") = 1):
+                        // leading U+FEFF (BOM) at index 0 is zero-weight in InStr text compare and matches starting at 0.
+                        if (isInStr && i == 0 && w == needle.Length + 1 && slice[0] == '\uFEFF'
+                            && !(w < slice.Length && IsCombiningMark(slice[w]))
+                            && !checkWidthFold
+                            && textOrder.TryCompare(slice.Slice(1, needle.Length), needle, out int afterBomCmp)
+                            && afterBomCmp == 0)
+                        {
+                            matchIndex = 0;
+                            matchLength = needle.Length + 1;
+                            return TextSearchStatus.Found;
+                        }
+                        return TextSearchStatus.VariableLengthCollation;
                     }
-                    // r-def-expr-sql/str-stored-instr-strcomp (#15[6], ID 9: InStr("\uFEFFbom", "b") = 1):
-                    // leading U+FEFF (BOM) at index 0 is zero-weight in InStr text compare and matches starting at 0.
-                    if (isInStr && i == 0 && w == needle.Length + 1 && slice[0] == '\uFEFF'
-                        && !(w < slice.Length && IsCombiningMark(slice[w]))
-                        && !checkWidthFold
-                        && textOrder.TryCompare(slice.Slice(1, needle.Length), needle, out int afterBomCmp)
-                        && afterBomCmp == 0)
-                    {
-                        matchIndex = 0;
-                        matchLength = needle.Length + 1;
-                        return TextSearchStatus.Found;
-                    }
-                    return TextSearchStatus.VariableLengthCollation;
                 }
             }
 
@@ -2751,9 +3103,13 @@ public sealed unsafe partial class BoundExpression : IDisposable
                 {
                     cmp = 0;
                 }
-                else if (!textOrder.TryCompare(fixedWindow, needle, out cmp))
+                else if (!TryCompareEqualFast(textOrder, fixedWindow, needle, isEnUs1033, needleIsAsciiWord, out bool eq))
                 {
                     return TextSearchStatus.UnrecordedSortOrder;
+                }
+                else
+                {
+                    cmp = eq ? 0 : 1;
                 }
                 if (cmp == 0)
                 {
@@ -3059,11 +3415,82 @@ public sealed unsafe partial class BoundExpression : IDisposable
         slot.ByteLiteralTag = false;
     }
 
+    private LikePattern GetOrCompileDynamicLikePattern(ReadOnlySpan<char> pattern, bool ansi92)
+    {
+        ref Dictionary<string, LikePattern>? cache = ref ansi92 ? ref _dynamicLikeAnsi92Cache : ref _dynamicLikeCache;
+        if (cache is not null && cache.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(pattern, out LikePattern? hit))
+        {
+            return hit;
+        }
+        LikePattern compiled = LikePattern.Compile(pattern, ansi92);
+        cache ??= new Dictionary<string, LikePattern>(StringComparer.Ordinal);
+        if (cache.Count < MaxDynamicLikeCacheEntries)
+        {
+            cache[pattern.ToString()] = compiled;
+        }
+        return compiled;
+    }
+
+    private static void StoreTempSlot(ref Slot src, ref Slot dst)
+    {
+        Release(ref dst);
+        dst = src;
+        if (src.Owned || src.OwnedResource is not null)
+        {
+            src.Owned = false;
+            src.OwnedResource = null;
+        }
+        else if (src.Value.Vt == (ushort)VarType.Bstr && src.Value.Pointer != 0)
+        {
+            ReadOnlySpan<char> chars = Bstrs.Chars(src.Value.Pointer);
+            nint copy = Bstrs.FromUnits(chars.Length, src.Value.Pointer, static (dest, ptr) => Bstrs.Chars(ptr).CopyTo(dest));
+            dst.Value = new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = copy };
+            dst.Owned = true;
+        }
+        else if (src.Value.Vt == (ushort)(VarType.Array | VarType.UI1) && src.Value.Pointer != 0)
+        {
+            (int Lower, int Count)[] shape = SafeArrays.Shape(src.Value.Pointer);
+            if (shape.Length == 1)
+            {
+                (int lower, int count) = shape[0];
+                nint copy = SafeArrays.Create(VarType.UI1, (lower, count));
+                NativeVariant copyVar = new() { Vt = (ushort)(VarType.Array | VarType.UI1), Pointer = copy };
+                try
+                {
+                    if (count > 0)
+                    {
+                        new ReadOnlySpan<byte>(SafeArrays.ElementPointer(src.Value.Pointer, lower), count)
+                            .CopyTo(new Span<byte>(SafeArrays.ElementPointer(copy, lower), count));
+                    }
+                }
+                catch
+                {
+                    ScalarOutcome.Of(copyVar).Clear();
+                    throw;
+                }
+                dst.Value = copyVar;
+                dst.Owned = true;
+            }
+        }
+    }
+
+    private void ReleaseTemps()
+    {
+        for (int i = 0; i < _temps.Length; i++)
+        {
+            Release(ref _temps[i]);
+        }
+    }
+
     private void Unwind(int sp)
     {
         for (int i = 0; i < sp; i++)
         {
             Release(ref _stack[i]);
+        }
+        if (_temps.Length > 0)
+        {
+            ReleaseTemps();
         }
     }
 
@@ -3092,6 +3519,20 @@ public sealed unsafe partial class BoundExpression : IDisposable
                         firstManagedDisposeException ??= ex;
                     }
                 }
+                if (_temps is not null)
+                {
+                    for (int i = 0; i < _temps.Length; i++)
+                    {
+                        try
+                        {
+                            Release(ref _temps[i]);
+                        }
+                        catch (Exception ex)
+                        {
+                            firstManagedDisposeException ??= ex;
+                        }
+                    }
+                }
                 for (int i = 0; i < _hostFunctions.Length; i++)
                 {
                     try
@@ -3115,20 +3556,38 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     }
                 }
             }
-            else if (_holdsResult)
+            else
             {
                 // GC finalizer thread: never touch managed Slot.OwnedResource or _hostFunctions COM/STA leases;
-                // only release directly owned unmanaged BSTR / VT_ARRAY|VT_UI1 payloads held in _stack[0].
-                ref Slot top = ref _stack[0];
-                if (top.OwnedResource is null
-                    && top.Owned
-                    && top.Value.Vt is (ushort)VarType.Bstr or (ushort)(VarType.Array | VarType.UI1))
+                // only release directly owned unmanaged BSTR / VT_ARRAY|VT_UI1 payloads held in _stack[0] and _temps.
+                if (_holdsResult)
                 {
-                    ScalarOutcome.Of(top.Value).Clear();
-                    top.Owned = false;
-                    top.Value = default;
+                    ref Slot top = ref _stack[0];
+                    if (top.OwnedResource is null
+                        && top.Owned
+                        && top.Value.Vt is (ushort)VarType.Bstr or (ushort)(VarType.Array | VarType.UI1))
+                    {
+                        ScalarOutcome.Of(top.Value).Clear();
+                        top.Owned = false;
+                        top.Value = default;
+                    }
+                    _holdsResult = false;
                 }
-                _holdsResult = false;
+                if (_temps is not null)
+                {
+                    for (int i = 0; i < _temps.Length; i++)
+                    {
+                        ref Slot temp = ref _temps[i];
+                        if (temp.OwnedResource is null
+                            && temp.Owned
+                            && temp.Value.Vt is (ushort)VarType.Bstr or (ushort)(VarType.Array | VarType.UI1))
+                        {
+                            ScalarOutcome.Of(temp.Value).Clear();
+                            temp.Owned = false;
+                            temp.Value = default;
+                        }
+                    }
+                }
             }
         }
         finally
@@ -3213,6 +3672,158 @@ public sealed unsafe partial class BoundExpression : IDisposable
 
         public int MaxDepth { get; private set; }
 
+        public int TempCount { get; private set; }
+
+        private HashSet<SyntaxNode>? _sharedNodes;
+        private Dictionary<SyntaxNode, bool>? _pureDagMemo;
+        private Dictionary<(SyntaxNode Node, bool AllowBinary, bool AllowGuid, bool AllowComplex), (int TempIndex, Bound Bound)>? _memoizedTemps;
+
+        private sealed class DagMemoKeyComparer : IEqualityComparer<(SyntaxNode Node, bool AllowBinary, bool AllowGuid, bool AllowComplex)>
+        {
+            public static readonly DagMemoKeyComparer Instance = new();
+
+            public bool Equals(
+                (SyntaxNode Node, bool AllowBinary, bool AllowGuid, bool AllowComplex) x,
+                (SyntaxNode Node, bool AllowBinary, bool AllowGuid, bool AllowComplex) y) =>
+                ReferenceEquals(x.Node, y.Node)
+                && x.AllowBinary == y.AllowBinary
+                && x.AllowGuid == y.AllowGuid
+                && x.AllowComplex == y.AllowComplex;
+
+            public int GetHashCode((SyntaxNode Node, bool AllowBinary, bool AllowGuid, bool AllowComplex) obj) =>
+                HashCode.Combine(
+                    System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(obj.Node),
+                    obj.AllowBinary,
+                    obj.AllowGuid,
+                    obj.AllowComplex);
+        }
+
+        /// <summary>
+        /// O(V + E) single-pass DAG scan detecting shared AST subexpressions produced by sibling alias expansion
+        /// (<c>SqlBinder.ExpandPriorAliases</c>; EXPR-01 / SQL-15, W-01/perf Wave 10). Does not re-traverse already
+        /// visited nodes so even exponentially nested alias DAGs analyze in linear time.
+        /// </summary>
+        public void PrepareDagMemoization(SyntaxNode root)
+        {
+            if (root.Left is null && root.Right is null && root.Items.Count == 0)
+            {
+                return;
+            }
+            var visited = new HashSet<SyntaxNode>(ReferenceEqualityComparer.Instance);
+            HashSet<SyntaxNode>? shared = null;
+            var stack = new Stack<SyntaxNode>();
+            stack.Push(root);
+            while (stack.Count > 0)
+            {
+                SyntaxNode cur = stack.Pop();
+                if (!visited.Add(cur))
+                {
+                    if (cur.Kind != SyntaxKind.Literal)
+                    {
+                        (shared ??= new HashSet<SyntaxNode>(ReferenceEqualityComparer.Instance)).Add(cur);
+                    }
+                    continue;
+                }
+                if (cur.Right is not null)
+                {
+                    stack.Push(cur.Right);
+                }
+                if (cur.Left is not null)
+                {
+                    stack.Push(cur.Left);
+                }
+                for (int i = cur.Items.Count - 1; i >= 0; i--)
+                {
+                    stack.Push(cur.Items[i]);
+                }
+            }
+            if (shared is not null)
+            {
+                _sharedNodes = shared;
+                _pureDagMemo = new Dictionary<SyntaxNode, bool>(ReferenceEqualityComparer.Instance);
+                _memoizedTemps = new Dictionary<(SyntaxNode, bool, bool, bool), (int, Bound)>(DagMemoKeyComparer.Instance);
+            }
+        }
+
+        private bool IsPureForDagMemo(SyntaxNode node)
+        {
+            if (_pureDagMemo!.TryGetValue(node, out bool cached))
+            {
+                return cached;
+            }
+            // Iterative postorder traversal to prevent stack overflow on deeply chained shared binary ASTs (M3).
+            var work = new Stack<(SyntaxNode Cur, bool Expanded)>();
+            work.Push((node, false));
+            while (work.Count > 0)
+            {
+                (SyntaxNode cur, bool expanded) = work.Pop();
+                if (_pureDagMemo.ContainsKey(cur))
+                {
+                    continue;
+                }
+                if (!expanded)
+                {
+                    bool kindPure = cur.Kind switch
+                    {
+                        SyntaxKind.Literal => true,
+                        SyntaxKind.Name => hostContext is null
+                            && !(Query && !cur.Bracketed && cur.RawText is null && cur.Text is not null
+                                && (cur.Text.Equals("Now", StringComparison.OrdinalIgnoreCase)
+                                    || cur.Text.Equals("Rnd", StringComparison.OrdinalIgnoreCase))),
+                        SyntaxKind.Unary or SyntaxKind.Binary or SyntaxKind.IsNull or SyntaxKind.Between or SyntaxKind.In or SyntaxKind.Like => true,
+                        _ => false,
+                    };
+                    if (!kindPure)
+                    {
+                        _pureDagMemo[cur] = false;
+                        continue;
+                    }
+                    work.Push((cur, true));
+                    if (cur.Right is not null && !_pureDagMemo.ContainsKey(cur.Right))
+                    {
+                        work.Push((cur.Right, false));
+                    }
+                    if (cur.Left is not null && !_pureDagMemo.ContainsKey(cur.Left))
+                    {
+                        work.Push((cur.Left, false));
+                    }
+                    for (int i = cur.Items.Count - 1; i >= 0; i--)
+                    {
+                        SyntaxNode child = cur.Items[i];
+                        if (!_pureDagMemo.ContainsKey(child))
+                        {
+                            work.Push((child, false));
+                        }
+                    }
+                }
+                else
+                {
+                    bool pure = true;
+                    if (cur.Left is not null && !_pureDagMemo[cur.Left])
+                    {
+                        pure = false;
+                    }
+                    if (pure && cur.Right is not null && !_pureDagMemo[cur.Right])
+                    {
+                        pure = false;
+                    }
+                    if (pure && cur.Items.Count > 0)
+                    {
+                        for (int i = 0; i < cur.Items.Count; i++)
+                        {
+                            if (!_pureDagMemo[cur.Items[i]])
+                            {
+                                pure = false;
+                                break;
+                            }
+                        }
+                    }
+                    _pureDagMemo[cur] = pure;
+                }
+            }
+            return _pureDagMemo[node];
+        }
+
         private bool Query => use == ExpressionUse.Query;
 
         private bool Find => use == ExpressionUse.Find;
@@ -3236,6 +3847,17 @@ public sealed unsafe partial class BoundExpression : IDisposable
                 MaxDepth = Math.Max(MaxDepth, at + 1);
                 return new Bound(slot.Type, new OperandContract(slot.Origin, slot.Declared), 1);
             }
+            if (_memoizedTemps is not null)
+            {
+                var memoKey = (node, allowBinary, allowGuid, allowComplex);
+                if (_memoizedTemps.TryGetValue(memoKey, out (int TempIndex, Bound Bound) cached))
+                {
+                    Program.Add(new Instruction(Op.LoadTemp, cached.TempIndex, 0));
+                    MaxDepth = Math.Max(MaxDepth, at + 1);
+                    return new Bound(cached.Bound.Type, cached.Bound.Contract, 1);
+                }
+            }
+            int startPc = Program.Count;
             Bound result = node.Kind switch
             {
                 SyntaxKind.Literal => Literal(node),
@@ -3255,6 +3877,28 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     : BindSubquery(node, hasLeft: true, at),
                 _ => throw Open("NotModelled.Star", "* outside Count(*)"),
             };
+            if (_iifDepth == 0
+                && _sharedNodes is not null
+                && _sharedNodes.Contains(node)
+                && IsPureForDagMemo(node)
+                && Program.Count > startPc)
+            {
+                bool safeToMemo = true;
+                for (int pi = startPc; pi < Program.Count; pi++)
+                {
+                    if (Program[pi].Op is Op.Jump or Op.JumpIfFalse or Op.HostCall or Op.Subquery or Op.SubqueryWithLeft or Op.DomainCall or Op.CallFunction)
+                    {
+                        safeToMemo = false;
+                        break;
+                    }
+                }
+                if (safeToMemo)
+                {
+                    int tempIdx = TempCount++;
+                    Program.Add(new Instruction(Op.StoreTemp, tempIdx, 0));
+                    _memoizedTemps![(node, allowBinary, allowGuid, allowComplex)] = (tempIdx, result);
+                }
+            }
             MaxDepth = Math.Max(MaxDepth, at + Math.Max(result.Depth, 1));
             return result;
         }
@@ -3449,6 +4093,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
 
         private bool CanFlattenLeftBinary(SyntaxNode cur) =>
             cur.Left is { Kind: SyntaxKind.Binary } left
+            && (_sharedNodes is null || (!_sharedNodes.Contains(cur) && !_sharedNodes.Contains(left)))
             && schema.Substitute(left) is null
             && !(cur.Operation == ScalarOperation.NotEqual && cur.Right is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Null })
             && !(cur.Operation is ScalarOperation.Equal or ScalarOperation.NotEqual && IsGuidFieldNode(cur.Right!));

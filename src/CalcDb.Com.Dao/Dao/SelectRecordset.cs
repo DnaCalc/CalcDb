@@ -234,6 +234,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     private readonly ExplicitFrame[] _openLevels;
     private PrivateOverlay? _openOverlay;
     private (ulong Page, ImageId Image)[]? _openOverlaySnapshot;
+    private ulong _verifiedOverlayGeneration;
     private ReadView? _snapshotView;
     private PrivateOverlay? _snapshotOverlay;
     private IDisposable? _linkedSnapshotScope;
@@ -637,6 +638,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         _selectOrdinal = cursor.Bof || cursor.Eof ? -1 : 0;
         if (recordsetType == 4 && _openOverlay is { } openOverlay)
         {
+            _verifiedOverlayGeneration = openOverlay.MutationGeneration;
             _openOverlaySnapshot = CaptureOverlayPages(openOverlay);
         }
         database.AddRef(); // a recordset keeps its Database object alive
@@ -1203,7 +1205,12 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             return false;
         }
-        if (overlay.ChangedPages.Count != snapshot.Length)
+        ulong currentGen = overlay.MutationGeneration;
+        if (currentGen == _verifiedOverlayGeneration)
+        {
+            return false;
+        }
+        if (overlay.ChangedPageCount != snapshot.Length)
         {
             return true;
         }
@@ -1214,6 +1221,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 return true;
             }
         }
+        _verifiedOverlayGeneration = currentGen;
         return false;
     }
 
@@ -3073,6 +3081,10 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     private CallResult MoveCursorToOrdinal(int target)
     {
         Database.Sql.ClearLastLinkedError();
+        if (Cursor.TryJumpToObserved(target))
+        {
+            return CallResult.Nothing;
+        }
         MoveOutcome m = Cursor.MoveFirst();
         if (Cursor.FetchFailure is { } fetch1)
         {
@@ -5388,7 +5400,15 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         _snapshotOverlay = nextSnapshotOverlay;
         _linkedSnapshotScope = nextLinkedScope;
         _openOverlay = Database.Workspace.Transactions.OverlayOf(primarySession.Cache);
-        _openOverlaySnapshot = RecordsetType == 4 && _openOverlay is { } overlay ? CaptureOverlayPages(overlay) : null;
+        if (RecordsetType == 4 && _openOverlay is { } overlay)
+        {
+            _verifiedOverlayGeneration = overlay.MutationGeneration;
+            _openOverlaySnapshot = CaptureOverlayPages(overlay);
+        }
+        else
+        {
+            _openOverlaySnapshot = null;
+        }
         _openPublishedSerial = primarySession.Cache.PublishedSerial;
         _rowZeroBookmarked = false;
         _visitedIntermediateRow = false;
@@ -7540,6 +7560,15 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             return null;
         }
+        if (Cursor.IsEndObserved && Cursor.FetchFailure is null)
+        {
+            _familyPopulatedHere = true;
+            if (_selectFamily is not null)
+            {
+                _selectFamily.FullyPopulated = true;
+            }
+            return null;
+        }
         bool wasAtBof = Cursor.Bof;
         bool wasDeletedCurrent = _deletedCurrent;
         int savedOrdinal = _selectOrdinal;
@@ -7660,8 +7689,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         bool wasBof = Cursor.Bof;
         bool wasEof = Cursor.Eof;
         int colCount = Cursor.Columns.Count;
-        bool alreadyAtStart = start == 0 && currentOrdinal == 0 && !wasBof && !wasEof;
-        if (!alreadyAtStart)
+        bool alreadyAtStart = !wasBof && !wasEof && Cursor.CurrentOrdinal == start;
+        if (!alreadyAtStart && !Cursor.TryJumpToObserved(start, preserveNoMatch: true))
         {
             if (Cursor.MoveFirst() is not (MoveOutcome.Moved or MoveOutcome.ReachedBoundary))
             {
@@ -7702,21 +7731,24 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             Cursor.MoveFirst();
             Cursor.MovePrevious();
         }
-        else if (currentOrdinal >= 0 && currentOrdinal < _snapshotRows.Count)
+        else if (currentOrdinal >= 0 && currentOrdinal < _snapshotRows.Count && Cursor.CurrentOrdinal != currentOrdinal)
         {
-            if (Cursor.Bof || Cursor.Eof)
+            if (!Cursor.TryJumpToObserved(currentOrdinal, preserveNoMatch: true))
             {
-                if (Cursor.MoveFirst() == MoveOutcome.Moved && currentOrdinal > 0)
+                if (Cursor.Bof || Cursor.Eof)
                 {
-                    Cursor.Move(currentOrdinal);
+                    if (Cursor.MoveFirst() == MoveOutcome.Moved && currentOrdinal > 0)
+                    {
+                        Cursor.Move(currentOrdinal);
+                    }
                 }
-            }
-            else
-            {
-                int delta = currentOrdinal - (_snapshotRows.Count - 1);
-                if (delta != 0)
+                else
                 {
-                    Cursor.Move(delta);
+                    int delta = currentOrdinal - (_snapshotRows.Count - 1);
+                    if (delta != 0)
+                    {
+                        Cursor.Move(delta);
+                    }
                 }
             }
         }

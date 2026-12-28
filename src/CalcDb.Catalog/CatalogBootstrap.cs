@@ -47,6 +47,7 @@ public sealed class CatalogSnapshot
 {
     private readonly Dictionary<int, List<CatalogEntry>> _byId;
     private readonly Dictionary<(int, string), List<CatalogEntry>> _byName;
+    private readonly Dictionary<short, List<CatalogEntry>> _byType;
 
     internal CatalogSnapshot(TableDefinition objectTable, IReadOnlyList<CatalogEntry> entries, int? tablesContainer, IReadOnlyList<string> anomalies)
     {
@@ -54,8 +55,31 @@ public sealed class CatalogSnapshot
         Entries = entries;
         TablesContainer = tablesContainer;
         Anomalies = anomalies;
-        _byId = entries.GroupBy(e => e.Id).ToDictionary(g => g.Key, g => g.ToList());
-        _byName = entries.GroupBy(e => (e.ParentId, e.Name)).ToDictionary(g => g.Key, g => g.ToList());
+        _byId = new Dictionary<int, List<CatalogEntry>>(entries.Count);
+        _byName = new Dictionary<(int, string), List<CatalogEntry>>(entries.Count);
+        _byType = new Dictionary<short, List<CatalogEntry>>(8);
+        for (int i = 0; i < entries.Count; i++)
+        {
+            CatalogEntry e = entries[i];
+            if (!_byId.TryGetValue(e.Id, out List<CatalogEntry>? idList))
+            {
+                _byId[e.Id] = idList = new List<CatalogEntry>(1);
+            }
+            idList.Add(e);
+
+            var nameKey = (e.ParentId, e.Name);
+            if (!_byName.TryGetValue(nameKey, out List<CatalogEntry>? nameList))
+            {
+                _byName[nameKey] = nameList = new List<CatalogEntry>(1);
+            }
+            nameList.Add(e);
+
+            if (!_byType.TryGetValue(e.Type, out List<CatalogEntry>? typeList))
+            {
+                _byType[e.Type] = typeList = [];
+            }
+            typeList.Add(e);
+        }
     }
 
     public TableDefinition ObjectTable { get; }
@@ -72,13 +96,17 @@ public sealed class CatalogSnapshot
 
     public Lookup ByName(int parent, string exactName) => Result(_byName.GetValueOrDefault((parent, exactName)));
 
+    /// <summary>All catalog entries with <see cref="CatalogEntry.Type"/> equal to <paramref name="objectType"/> in encounter order (O(1) bucket lookup).</summary>
+    public IReadOnlyList<CatalogEntry> EntriesOfType(short objectType) =>
+        _byType.TryGetValue(objectType, out List<CatalogEntry>? list) ? list : [];
+
     /// <summary>The local tables (type 1) in the Tables container.</summary>
     public IEnumerable<CatalogEntry> LocalTables(FormatDescriptor d) =>
-        TablesContainer is int container ? Entries.Where(e => e.ParentId == container && e.Type == d.Catalog.LocalTableType) : [];
+        TablesContainer is int container ? EntriesOfType(d.Catalog.LocalTableType).Where(e => e.ParentId == container) : [];
 
     /// <summary>The attached (linked) tables (type 6) in the Tables container.</summary>
     public IEnumerable<CatalogEntry> AttachedTables() =>
-        TablesContainer is int container ? Entries.Where(e => e.ParentId == container && e.Type == 6) : [];
+        TablesContainer is int container ? EntriesOfType(6).Where(e => e.ParentId == container) : [];
 
     private static Lookup Result(List<CatalogEntry>? found) => found switch
     {

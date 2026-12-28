@@ -501,12 +501,10 @@ public sealed class PageAllocator
         ulong extent = Math.Max(baseExtent, cache.KnownExtentPages);
         if (seen is not null)
         {
-            foreach (ulong page in seen.ChangedPages)
+            ulong overlayExtent = seen.MaxChangedPagePlusOne;
+            if (overlayExtent > extent)
             {
-                if (page + 1UL > extent)
-                {
-                    extent = page + 1UL;
-                }
+                extent = overlayExtent;
             }
         }
         return extent;

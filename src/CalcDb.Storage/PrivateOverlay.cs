@@ -156,12 +156,30 @@ public sealed class PrivateOverlay : IDisposable
 
     internal bool Disposed { get; set; }
 
+    internal ulong MaxPagePlusOneCache { get; set; }
+
+    internal bool MaxPagePlusOneValid { get; set; } = true;
+
+    internal ulong MutationGenerationValue { get; set; }
+
     internal PageCache Cache => _cache;
 
     internal void RecordScopePage(int scope, ulong pageNumber) => ScopePages[scope - 1].Add(pageNumber);
 
-    /// <summary>Pages with a private revision.</summary>
+    /// <summary>Pages with a private revision (allocates a snapshot copy; prefer O(1) accessors below when not enumerating).</summary>
     public IReadOnlyCollection<ulong> ChangedPages => _cache.OverlayPages(this);
+
+    /// <summary>Number of pages with a private revision (O(1), allocation-free).</summary>
+    public int ChangedPageCount => _cache.OverlayPageCount(this);
+
+    /// <summary>True when <paramref name="pageNumber"/> has a private revision in this overlay (O(1), allocation-free).</summary>
+    public bool ContainsChangedPage(ulong pageNumber) => _cache.OverlayContainsPage(this, pageNumber);
+
+    /// <summary>One past the highest page number in this overlay, or 0 when empty (O(1) cached; O(n) recomputation after highest-page removal).</summary>
+    public ulong MaxChangedPagePlusOne => _cache.OverlayMaxPagePlusOne(this);
+
+    /// <summary>Monotonic counter incremented whenever this overlay's pages or revisions change (O(1), allocation-free).</summary>
+    public ulong MutationGeneration => _cache.OverlayMutationGeneration(this);
 
     /// <summary>The current private revision of <paramref name="pageNumber"/>, if this locker changed it.</summary>
     public ImageId? PrivateImage(ulong pageNumber) => _cache.OverlayImage(this, pageNumber);
@@ -362,6 +380,52 @@ public sealed partial class PageCache
         }
     }
 
+    internal int OverlayPageCount(PrivateOverlay overlay)
+    {
+        lock (_latch)
+        {
+            return overlay.Pages.Count;
+        }
+    }
+
+    internal bool OverlayContainsPage(PrivateOverlay overlay, ulong pageNumber)
+    {
+        lock (_latch)
+        {
+            return overlay.Pages.ContainsKey(pageNumber);
+        }
+    }
+
+    internal ulong OverlayMaxPagePlusOne(PrivateOverlay overlay)
+    {
+        lock (_latch)
+        {
+            if (!overlay.MaxPagePlusOneValid)
+            {
+                ulong max = 0;
+                foreach (ulong page in overlay.Pages.Keys)
+                {
+                    ulong extent = page + 1UL;
+                    if (extent > max)
+                    {
+                        max = extent;
+                    }
+                }
+                overlay.MaxPagePlusOneCache = max;
+                overlay.MaxPagePlusOneValid = true;
+            }
+            return overlay.MaxPagePlusOneCache;
+        }
+    }
+
+    internal ulong OverlayMutationGeneration(PrivateOverlay overlay)
+    {
+        lock (_latch)
+        {
+            return overlay.MutationGenerationValue;
+        }
+    }
+
     internal ImageId? OverlayImage(PrivateOverlay overlay, ulong pageNumber)
     {
         lock (_latch)
@@ -372,6 +436,7 @@ public sealed partial class PageCache
 
     internal EditResult EditOverlay(PrivateOverlay overlay, ulong pageNumber, IPageDelta delta)
     {
+        ArgumentOutOfRangeException.ThrowIfEqual(pageNumber, ulong.MaxValue);
         ImageId? copyFrom;
         ImageId baseImage;
         ImageId leasedImage = default;
@@ -466,6 +531,7 @@ public sealed partial class PageCache
                     scratchSpan.CopyTo(inPlace.Span);
                     OverlayPage page = overlay.Pages[pageNumber];
                     page.Deltas.Add((delta, seenInPlace));
+                    overlay.MutationGenerationValue++;
                     return new EditResult(page.Current, null);
                 }
             }
@@ -579,6 +645,11 @@ public sealed partial class PageCache
                 }
                 page.Deltas.Add((delta, seen));
                 overlay.Pages[pageNumber] = page;
+                if (overlay.MaxPagePlusOneValid && pageNumber + 1UL > overlay.MaxPagePlusOneCache)
+                {
+                    overlay.MaxPagePlusOneCache = pageNumber + 1UL;
+                }
+                overlay.MutationGenerationValue++;
             }
             else
             {
@@ -597,6 +668,7 @@ public sealed partial class PageCache
                 }
                 page.Current = revision;
                 page.Deltas.Add((delta, seen));
+                overlay.MutationGenerationValue++;
             }
             return new EditResult(revision, null);
         }
@@ -722,6 +794,11 @@ public sealed partial class PageCache
             {
                 scopePages.Remove(pageNumber);
             }
+            if (overlay.MaxPagePlusOneValid && pageNumber + 1UL == overlay.MaxPagePlusOneCache)
+            {
+                overlay.MaxPagePlusOneValid = false;
+            }
+            overlay.MutationGenerationValue++;
             return true;
         }
     }
@@ -757,7 +834,13 @@ public sealed partial class PageCache
         {
             ReleaseOwner(page.Current);
         }
-        overlay.Pages.Clear();
+        if (overlay.Pages.Count > 0)
+        {
+            overlay.Pages.Clear();
+            overlay.MutationGenerationValue++;
+        }
+        overlay.MaxPagePlusOneCache = 0;
+        overlay.MaxPagePlusOneValid = true;
     }
 
     /// <summary>Remove the innermost scope (II-03 §5.1): its deltas go, its pages return to their scope-before revision.</summary>
@@ -786,7 +869,15 @@ public sealed partial class PageCache
             else
             {
                 overlay.Pages.Remove(pageNumber);
+                if (overlay.MaxPagePlusOneValid && pageNumber + 1UL == overlay.MaxPagePlusOneCache)
+                {
+                    overlay.MaxPagePlusOneValid = false;
+                }
             }
+        }
+        if (touched.Count > 0)
+        {
+            overlay.MutationGenerationValue++;
         }
         touched.Clear();
         overlay.Depth--;

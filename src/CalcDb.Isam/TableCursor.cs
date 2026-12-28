@@ -151,12 +151,14 @@ internal sealed class RowBinding : IDisposable
     private PrivateOverlay? _boundOverlay;
     private ImageId? _boundRoot;
     private ImageId? _boundData;
+    private RowLocator _boundOwnedMapLocator;
     private ImageId? _boundOwnedMap;
     private uint _boundBitmapPage;
     private ImageId? _boundBitmap;
     private uint _ownedCheckPage;
     private ulong _ownedCheckSerial;
     private PrivateOverlay? _ownedCheckOverlay;
+    private RowLocator _ownedCheckMapLocator;
     private ImageId? _ownedCheckMapImage;
     private uint _ownedCheckBitmapPage;
     private ImageId? _ownedCheckBitmapImage;
@@ -302,6 +304,7 @@ internal sealed class RowBinding : IDisposable
                 _boundData = _source.CurrentImage(overlay, _bound.Value.Data.Page);
                 if (_table.OwnedMap.Page != 0)
                 {
+                    _boundOwnedMapLocator = _ownedCheckMapLocator;
                     _boundOwnedMap = _ownedCheckMapImage;
                     _boundBitmapPage = _ownedCheckBitmapPage;
                     _boundBitmap = _ownedCheckBitmapImage;
@@ -319,11 +322,13 @@ internal sealed class RowBinding : IDisposable
             failure = null;
             return true;
         }
+        RowLocator effectiveOwned = Transactions.UsageMapRelocator.ResolveEffectiveMapLocator(_table, _table.OwnedMap, _source.Cache, _d, overlay, edits: null);
         if (_ownedCheckPage == page
             && _ownedCheckSerial == serial
             && ReferenceEquals(_ownedCheckOverlay, overlay)
+            && _ownedCheckMapLocator == effectiveOwned
             && (overlay is null
-                || (_source.CurrentImage(overlay, _table.OwnedMap.Page) == _ownedCheckMapImage
+                || (_source.CurrentImage(overlay, effectiveOwned.Page) == _ownedCheckMapImage
                     && (_ownedCheckBitmapPage == 0 || _source.CurrentImage(overlay, _ownedCheckBitmapPage) == _ownedCheckBitmapImage))))
         {
             failure = null;
@@ -334,7 +339,7 @@ internal sealed class RowBinding : IDisposable
             _mapHold ??= new SourceHold(_source),
             _bitmapHold ??= new SourceHold(_source),
             _d,
-            _table.OwnedMap,
+            effectiveOwned,
             page,
             out uint bitmapPage,
             out failure);
@@ -346,7 +351,8 @@ internal sealed class RowBinding : IDisposable
         _ownedCheckPage = page;
         _ownedCheckSerial = serial;
         _ownedCheckOverlay = overlay;
-        _ownedCheckMapImage = overlay is not null ? _source.CurrentImage(overlay, _table.OwnedMap.Page) : null;
+        _ownedCheckMapLocator = effectiveOwned;
+        _ownedCheckMapImage = overlay is not null ? _source.CurrentImage(overlay, effectiveOwned.Page) : null;
         _ownedCheckBitmapPage = bitmapPage;
         _ownedCheckBitmapImage = overlay is not null && bitmapPage != 0 ? _source.CurrentImage(overlay, bitmapPage) : null;
         _ownedCheckResult = owned;
@@ -354,11 +360,23 @@ internal sealed class RowBinding : IDisposable
     }
 
     /// <summary>Whether the bound row's root, data and ownership map pages are still the overlay's current images.</summary>
-    private bool BoundImagesCurrent(PrivateOverlay overlay) =>
-        _boundRoot is { } r && _source.CurrentImage(overlay, _bound!.Value.Root.Page) == r
-        && _boundData is { } b && _source.CurrentImage(overlay, _bound.Value.Data.Page) == b
-        && (_table.OwnedMap.Page == 0 || _source.CurrentImage(overlay, _table.OwnedMap.Page) == _boundOwnedMap)
-        && (_boundBitmapPage == 0 || _source.CurrentImage(overlay, _boundBitmapPage) == _boundBitmap);
+    private bool BoundImagesCurrent(PrivateOverlay overlay)
+    {
+        if (_boundRoot is not { } r || _source.CurrentImage(overlay, _bound!.Value.Root.Page) != r
+            || _boundData is not { } b || _source.CurrentImage(overlay, _bound.Value.Data.Page) != b)
+        {
+            return false;
+        }
+        if (_table.OwnedMap.Page != 0)
+        {
+            RowLocator effectiveOwned = Transactions.UsageMapRelocator.ResolveEffectiveMapLocator(_table, _table.OwnedMap, _source.Cache, _d, overlay, edits: null);
+            if (effectiveOwned != _boundOwnedMapLocator || _source.CurrentImage(overlay, effectiveOwned.Page) != _boundOwnedMap)
+            {
+                return false;
+            }
+        }
+        return _boundBitmapPage == 0 || _source.CurrentImage(overlay, _boundBitmapPage) == _boundBitmap;
+    }
 
     public void Unbind()
     {
@@ -804,8 +822,89 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
         return IndexRefusal.None;
     }
 
-    private TableOccurrence? Locate(IndexNavigator? navigator, RowId root) =>
-        navigator is null ? new TableOccurrence(root, null) : navigator.Find(root) is { } entry ? CaptureOccurrence(entry) : null;
+    private TableOccurrence? Locate(IndexNavigator? navigator, RowId root)
+    {
+        if (navigator is null)
+        {
+            return new TableOccurrence(root, null);
+        }
+        // Key-directed O(log N) index lookup (Wave 5: ISAM-01/ISAM-12/FMT-03) when the current row's index key can be
+        // encoded with the active index's codecs; falls back to linear Find(root) for unencodable or exotic entries.
+        if (ReferenceEquals(navigator, _index) && TryEncodeStoredKey(root, navigator.Index, out int keyLen, out bool allNull))
+        {
+            if (allNull && navigator.Index.IgnoreNulls(_d.IndexDescriptor))
+            {
+                return null;
+            }
+            if (navigator.FindEntry(_keyScratch.AsSpan(0, keyLen), root) is { } hit)
+            {
+                return CaptureOccurrence(hit);
+            }
+            if (navigator.LastFailure is not null)
+            {
+                return null;
+            }
+        }
+        return navigator.Find(root) is { } entry ? CaptureOccurrence(entry) : null;
+    }
+
+    private bool TryEncodeStoredKey(RowId root, PhysicalIndex physical, out int keyLength, out bool allNull)
+    {
+        keyLength = 0;
+        allNull = true;
+        int colCount = physical.Columns.Count;
+        if (colCount == 0 || _keyColumns.Length != colCount || _keyCodecs.Length != colCount)
+        {
+            return false;
+        }
+        // Resolve the candidate root directly without mutating _row's current-record binding (so bookmark relocation
+        // never reads a previously bound row or leaves an omitted candidate bound on failure).
+        using RowView? resolved = RowResolver.Resolve(_cache, _d, root, out TraversalFailure? resolveFailure);
+        if (resolved is not { } rv || resolveFailure is not null)
+        {
+            return false;
+        }
+        int capacity = Math.Max(IndexKeys.MaxUnshortenedKey + 2, _keyScratch.Length);
+        if (_keyScratch.Length < capacity)
+        {
+            _keyScratch = new byte[capacity];
+        }
+        int length = 0;
+        for (int i = 0; i < colCount; i++)
+        {
+            ColumnDescriptor? col = _keyColumns[i];
+            if (col is null || _keyCodecs[i] is not { } fc || col.CalculatedResultType is not null)
+            {
+                return false;
+            }
+            FieldResult fr = FieldResult.Of(FieldDecoder.Read(rv, Table, col, _cache, _d, queryTextRoundTrip: false));
+            if (!fr.Succeeded)
+            {
+                return false;
+            }
+            if (fr.Value.Kind != NativeKind.Null)
+            {
+                allNull = false;
+            }
+            if (EntryKeys.ValueOf(fr.Value) is not { } keyVal
+                || (colCount > 1 && keyVal.Kind == KeyValueKind.Bytes && keyVal.Bytes.Length == 0))
+            {
+                return false;
+            }
+            int needed = length + fc.MaxFieldBytes;
+            if (needed > _keyScratch.Length)
+            {
+                Array.Resize(ref _keyScratch, Math.Max(needed, _keyScratch.Length * 2));
+            }
+            if (!IndexKeys.TryWriteField(_keyScratch.AsSpan(length), fc, physical.Columns[i].Ascending, keyVal, out int written, TextKeyExtent.IndexedPrefix))
+            {
+                return false;
+            }
+            length += written;
+        }
+        keyLength = IndexKeys.FinishComposite(_keyScratch, length);
+        return true;
+    }
 
     private TableOccurrence CaptureOccurrence(IndexPosition hit) =>
         _order is IndexOrder indexOrder ? indexOrder.Capture(hit) : new TableOccurrence(hit.Row, hit);
@@ -1260,14 +1359,32 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
 
     public void OnRowUpdated()
     {
-        if (_position?.Current is { } at && _index is { } index && _order is IndexOrder && Locate(index, at.Root) is { } relocated)
+        if (_position?.Current is { } at && _index is { } index && _order is IndexOrder)
         {
-            _position.Seek(relocated);
-            if (_cache.Coordinator is { Depth: > 0 } coordinator && !ReferenceEquals(_registeredCoordinator, coordinator))
+            // O(1) fast path (Wave 5: ISAM-01/FMT-03): when the row still sits at its current leaf/ordinal
+            // (e.g. non-indexed payload update), revalidate in place without scanning or descending the tree.
+            TableOccurrence? relocated;
+            if (at.Entry is { } curPos && index.TryRevalidateInPlace(curPos) is { } same)
             {
-                _registeredCoordinator?.Unregister(this);
-                coordinator.Register(this);
-                _registeredCoordinator = coordinator;
+                relocated = CaptureOccurrence(same);
+            }
+            else if (index.LastFailure is not null)
+            {
+                relocated = null;
+            }
+            else
+            {
+                relocated = Locate(index, at.Root);
+            }
+            if (relocated is { } hit)
+            {
+                _position.Seek(hit);
+                if (_cache.Coordinator is { Depth: > 0 } coordinator && !ReferenceEquals(_registeredCoordinator, coordinator))
+                {
+                    _registeredCoordinator?.Unregister(this);
+                    coordinator.Register(this);
+                    _registeredCoordinator = coordinator;
+                }
             }
         }
     }

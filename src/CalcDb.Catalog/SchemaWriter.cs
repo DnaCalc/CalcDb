@@ -22151,7 +22151,7 @@ public sealed partial class SchemaWriter
             {
                 tdefDropDelta = new BytePatch(0, BuildSameTxnDroppedTableDefPage(plan.MapPage));
             }
-            else if (p.Overlay.ChangedPages.Contains(plan.Table.FirstPage))
+            else if (p.Overlay.ContainsChangedPage(plan.Table.FirstPage))
             {
                 // evidence/r-q94-ready-gate/txn-ddl-begintrans-commit-rollback-accdb-mdb (12304ba162.a1 accdb-after-commit page 46,
                 // mdb-after-commit page 23): dropping an existing persisted table whose TDEF was edited earlier in the same
@@ -23659,11 +23659,17 @@ public sealed partial class SchemaWriter
     {
         private readonly List<PageEdit> _edits = [];
         private readonly List<LockResource> _footprint = [];
+        private readonly HashSet<LockResource> _footprintSet = [];
         private readonly List<uint> _releasedAtClose = [];
+        private HashSet<uint>? _releasedAtCloseSet;
         private readonly List<uint> _reservedExtentPages = [];
+        private HashSet<uint>? _reservedExtentPagesSet;
         private readonly List<uint> _consumedReservedPages = [];
+        private HashSet<uint>? _consumedReservedPagesSet;
         private readonly List<uint> _releasedFromPendingClose = [];
+        private HashSet<uint>? _releasedFromPendingCloseSet;
         private readonly List<uint> _allocatedGlobalMapPages = [];
+        private HashSet<uint>? _allocatedGlobalMapPagesSet;
         private bool _hasReservedExtent;
         private ulong _baseExtentPages;
         private string? _failure;
@@ -23898,15 +23904,15 @@ public sealed partial class SchemaWriter
             {
                 Lock(r);
             }
-            AppendUnique(_releasedAtClose, change.ReleasedAtClose);
+            AppendUnique(_releasedAtClose, ref _releasedAtCloseSet, change.ReleasedAtClose);
             if (change.HasReservedExtent)
             {
                 _hasReservedExtent = true;
             }
-            AppendUnique(_reservedExtentPages, change.ReservedExtentPages);
-            AppendUnique(_consumedReservedPages, change.ConsumedReservedPages);
-            AppendUnique(_releasedFromPendingClose, change.ReleasedFromPendingClose);
-            AppendUnique(_allocatedGlobalMapPages, change.AllocatedGlobalMapPages);
+            AppendUnique(_reservedExtentPages, ref _reservedExtentPagesSet, change.ReservedExtentPages);
+            AppendUnique(_consumedReservedPages, ref _consumedReservedPagesSet, change.ConsumedReservedPages);
+            AppendUnique(_releasedFromPendingClose, ref _releasedFromPendingCloseSet, change.ReleasedFromPendingClose);
+            AppendUnique(_allocatedGlobalMapPages, ref _allocatedGlobalMapPagesSet, change.AllocatedGlobalMapPages);
             if (change.BaseExtentPages > 0 && (_baseExtentPages == 0 || change.BaseExtentPages < _baseExtentPages))
             {
                 _baseExtentPages = change.BaseExtentPages;
@@ -23914,10 +23920,31 @@ public sealed partial class SchemaWriter
             return true;
         }
 
-        private static void AppendUnique(List<uint> target, IReadOnlyList<uint> source)
+        private static void AppendUnique(List<uint> target, ref HashSet<uint>? seen, IReadOnlyList<uint> source)
         {
-            foreach (uint page in source)
+            if (source.Count == 0)
             {
+                return;
+            }
+            if (seen is null && target.Count + source.Count > 16)
+            {
+                seen = new HashSet<uint>(target);
+            }
+            if (seen is not null)
+            {
+                for (int i = 0; i < source.Count; i++)
+                {
+                    uint page = source[i];
+                    if (seen.Add(page))
+                    {
+                        target.Add(page);
+                    }
+                }
+                return;
+            }
+            for (int i = 0; i < source.Count; i++)
+            {
+                uint page = source[i];
                 if (!target.Contains(page))
                 {
                     target.Add(page);
@@ -23936,13 +23963,14 @@ public sealed partial class SchemaWriter
                 return [.. accumulated];
             }
             List<uint> merged = [.. explicitPages];
-            AppendUnique(merged, accumulated);
+            HashSet<uint>? seen = null;
+            AppendUnique(merged, ref seen, accumulated);
             return merged;
         }
 
         private void Lock(LockResource r)
         {
-            if (!_footprint.Contains(r))
+            if (_footprintSet.Add(r))
             {
                 _footprint.Add(r);
             }

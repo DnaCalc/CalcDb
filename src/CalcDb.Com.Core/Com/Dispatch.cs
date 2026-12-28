@@ -1204,6 +1204,17 @@ public static unsafe class TypedCall
                     }
                     continue;
                 }
+                if (type == "PTR SAFEARRAY VT_UI1")
+                {
+                    if (raw[k] == 0)
+                    {
+                        return HResults.E_POINTER;
+                    }
+                    cells[k].Vt = (ushort)(VarType.Array | VarType.UI1);
+                    cells[k].Pointer = *(nint*)raw[k];
+                    args[k] = (nint)(cells + k);
+                    continue;
+                }
                 if (!Box(type, raw[k], cells + k))
                 {
                     return ErrorPublication.ToErrorInfo(Failure.NotImplemented($"{declaration.Name}.{member.Name} with a {type} argument"), declaration.Iid);
@@ -1325,6 +1336,11 @@ public static unsafe class TypedCall
             *(nint*)retval = v.Pointer;
             return;
         }
+        if (outcome.OwnsScalar && returnType == "SAFEARRAY VT_UI1" && v.Vt == (ushort)(VarType.Array | VarType.UI1))
+        {
+            *(nint*)retval = v.Pointer;
+            return;
+        }
         if (returnType == "VT_VARIANT")
         {
             *(NativeVariant*)retval = v;
@@ -1381,6 +1397,9 @@ public static unsafe class TypedCall
                 return;
             case "VT_BSTR":
                 *(nint*)retval = value.TransferBstr();
+                return;
+            case "SAFEARRAY VT_UI1":
+                *(nint*)retval = value.TransferSafeArray(VarType.UI1);
                 return;
             case "VT_I2" or "VT_BOOL":
                 *(short*)retval = (short)v->Int64;
