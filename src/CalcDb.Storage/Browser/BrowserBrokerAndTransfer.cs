@@ -941,7 +941,8 @@ public sealed class BrowserStorageBroker
         BrowserFaultProfile faultProfile,
         IBrowserNamespaceBackend? namespaceBackend = null,
         BrowserLifecycleSupervisor? supervisor = null,
-        ulong maxFormatExtent = ulong.MaxValue)
+        ulong maxFormatExtent = ulong.MaxValue,
+        IBrowserWorkDispatcher? workDispatcher = null)
     {
         ArgumentNullException.ThrowIfNull(mailbox);
         ArgumentNullException.ThrowIfNull(mount);
@@ -955,6 +956,7 @@ public sealed class BrowserStorageBroker
         NamespaceBackend = namespaceBackend;
         Supervisor = supervisor;
         MaxFormatExtent = maxFormatExtent;
+        WorkDispatcher = workDispatcher ?? InlineBrowserWorkDispatcher.Instance;
     }
 
     public BrowserMailbox Mailbox { get; }
@@ -1009,14 +1011,14 @@ public sealed class BrowserStorageBroker
     /// <summary>Wait for any in-flight asynchronous broker continuations (used during controlled Close drain).</summary>
     public void DrainAsyncContinuations(TimeSpan timeout)
     {
-        Task[] snapshot;
+        Task[] pending;
         lock (_gate)
         {
-            snapshot = [.. _pendingAsyncContinuations];
+            pending = [.. _pendingAsyncContinuations.Where(static t => !t.IsCompleted)];
         }
-        if (snapshot.Length > 0)
+        if (pending.Length > 0)
         {
-            Task.WaitAll(snapshot, timeout);
+            Task.WaitAll(pending, timeout);
         }
     }
 
@@ -1035,7 +1037,7 @@ public sealed class BrowserStorageBroker
         Task[] pending;
         lock (_gate)
         {
-            pending = [.. _pendingAsyncContinuations];
+            pending = [.. _pendingAsyncContinuations.Where(static t => !t.IsCompleted)];
         }
         if (pending.Length > 0)
         {
@@ -1049,66 +1051,7 @@ public sealed class BrowserStorageBroker
             }
         }
 
-        List<BrokerHandle> reclaimed = [];
-        List<string> cleanupErrors = [];
-        IReadOnlyList<BrokerHandleEntry> liveEntries = HandleTable.SnapshotLiveEntries();
-        foreach (BrokerHandleEntry entry in liveEntries)
-        {
-            Lock slotLock = _perSlotLocks.GetOrAdd(entry.Handle.Slot, static _ => new Lock());
-            lock (slotLock)
-            {
-                if (!HandleTable.TryRetireHandle(entry.Handle, out BrokerHandleEntry? retired) || retired is null)
-                {
-                    continue;
-                }
-
-                try
-                {
-                    BrowserPrimitiveResult closeRes = retired.Backend.Close();
-                    if (!closeRes.Succeeded)
-                    {
-                        cleanupErrors.Add($"Close({retired.Handle}) failed: {closeRes.Detail ?? closeRes.ExceptionName}");
-                    }
-                }
-                catch (Exception ex)
-                {
-                    cleanupErrors.Add($"Close({retired.Handle}) threw {ex.GetType().Name}: {ex.Message}");
-                }
-
-                reclaimed.Add(retired.Handle);
-            }
-        }
-
-        int lateSettled = 0;
-        lock (_gate)
-        {
-            foreach (AcquisitionAttempt attempt in _acquisitions)
-            {
-                if (attempt.LateHandleCaptured && attempt.CleanupCompleted)
-                {
-                    lateSettled++;
-                }
-            }
-        }
-
-        IReadOnlyList<ResidualAttemptRecord> retainedResidual = Supervisor is not null
-            ? Supervisor.RetainedAttempts
-                .Where(static a => a.OwnershipState is RequestOwnershipState.Residual or RequestOwnershipState.AbandonedSession or RequestOwnershipState.FailedCall)
-                .ToArray()
-            : [];
-
-        return new BrowserCallerLossReclamationReport
-        {
-            ReclaimedHandlesCount = reclaimed.Count,
-            LateAcquisitionsSettledCount = lateSettled,
-            RemainingActiveHandles = HandleTable.ActiveCount,
-            RemainingReservedSlots = HandleTable.ReservedCount,
-            MailboxQuarantined = Mailbox.IsRetired || Mailbox.LoadSessionFailure() == BrowserSessionFailureState.Failed,
-            DrainCompletedWithinTimeout = drainCompleted,
-            ReclaimedHandles = reclaimed,
-            CleanupErrors = cleanupErrors,
-            RetainedResidualAttempts = retainedResidual,
-        };
+        return ReclaimOrphanedHandlesCore(drainCompleted);
     }
 
     /// <summary>
@@ -1241,8 +1184,8 @@ public sealed class BrowserStorageBroker
         uint cancelGenAtStart = Mailbox.LoadCancellationGeneration();
         bool alreadyCancelledBeforeStart = cancelGenAtStart > Volatile.Read(ref _acknowledgedCancellationGeneration);
 
-        // Start exactly one owned async continuation and immediately return to broker event loop (II-14 §§4, 6; T-PLAT-05).
-        Task continuation = Task.Run(async () =>
+        // Start exactly one owned async continuation through WorkDispatcher (single-thread-safe inline by default; II-14 §§4, 6; T-PLAT-05).
+        Task continuation = WorkDispatcher.DispatchAsync(async () =>
         {
             try
             {
@@ -1362,7 +1305,10 @@ public sealed class BrowserStorageBroker
         lock (_gate)
         {
             _pendingAsyncContinuations.RemoveAll(static t => t.IsCompleted);
-            _pendingAsyncContinuations.Add(continuation);
+            if (!continuation.IsCompleted)
+            {
+                _pendingAsyncContinuations.Add(continuation);
+            }
         }
     }
 
@@ -1834,6 +1780,118 @@ public sealed class BrowserStorageBroker
             OperationResultOrHandlePacked: 0UL);
 
         PublishResponseIfLive(claimed, in response, ReadOnlySpan<byte>.Empty, lateReceipt: null);
+    }
+
+    /// <summary>Execution dispatcher for async broker continuations (defaults to <see cref="InlineBrowserWorkDispatcher.Instance"/>).</summary>
+    public IBrowserWorkDispatcher WorkDispatcher { get; }
+
+    /// <summary>Single-thread-safe async drain for any in-flight asynchronous broker continuations (II-14 §8).</summary>
+    public async Task DrainAsyncContinuationsAsync(CancellationToken cancellation = default)
+    {
+        Task[] pending;
+        lock (_gate)
+        {
+            pending = [.. _pendingAsyncContinuations.Where(static t => !t.IsCompleted)];
+        }
+        if (pending.Length > 0)
+        {
+            await Task.WhenAll(pending).WaitAsync(cancellation).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Single-thread-safe async variant of <see cref="ReclaimOrphanedHandlesAfterCallerLoss"/> that awaits
+    /// pending continuations cooperatively without blocking (<c>WASM-CALLER-LOSS</c>, <c>T-PLAT-12</c>).
+    /// </summary>
+    public async Task<BrowserCallerLossReclamationReport> ReclaimOrphanedHandlesAfterCallerLossAsync(CancellationToken cancellation = default)
+    {
+        bool drainCompleted = true;
+        Task[] pending;
+        lock (_gate)
+        {
+            pending = [.. _pendingAsyncContinuations.Where(static t => !t.IsCompleted)];
+        }
+        if (pending.Length > 0)
+        {
+            try
+            {
+                await Task.WhenAll(pending).WaitAsync(cancellation).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+            {
+                drainCompleted = false;
+            }
+            catch
+            {
+                // Individual continuation exceptions are already captured on their AcquisitionAttempt.
+            }
+        }
+
+        return ReclaimOrphanedHandlesCore(drainCompleted);
+    }
+
+    private BrowserCallerLossReclamationReport ReclaimOrphanedHandlesCore(bool drainCompleted)
+    {
+        List<BrokerHandle> reclaimed = [];
+        List<string> cleanupErrors = [];
+        IReadOnlyList<BrokerHandleEntry> liveEntries = HandleTable.SnapshotLiveEntries();
+        foreach (BrokerHandleEntry entry in liveEntries)
+        {
+            Lock slotLock = _perSlotLocks.GetOrAdd(entry.Handle.Slot, static _ => new Lock());
+            lock (slotLock)
+            {
+                if (!HandleTable.TryRetireHandle(entry.Handle, out BrokerHandleEntry? retired) || retired is null)
+                {
+                    continue;
+                }
+
+                try
+                {
+                    BrowserPrimitiveResult closeRes = retired.Backend.Close();
+                    if (!closeRes.Succeeded)
+                    {
+                        cleanupErrors.Add($"Close({retired.Handle}) failed: {closeRes.Detail ?? closeRes.ExceptionName}");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    cleanupErrors.Add($"Close({retired.Handle}) threw {ex.GetType().Name}: {ex.Message}");
+                }
+
+                reclaimed.Add(retired.Handle);
+            }
+        }
+
+        int lateSettled = 0;
+        lock (_gate)
+        {
+            foreach (AcquisitionAttempt attempt in _acquisitions)
+            {
+                if (attempt.LateHandleCaptured && attempt.CleanupCompleted)
+                {
+                    lateSettled++;
+                }
+            }
+        }
+
+        IReadOnlyList<ResidualAttemptRecord> retainedResidual = Supervisor is not null
+            ? Supervisor.RetainedAttempts
+                .Where(static a => a.OwnershipState is RequestOwnershipState.Residual or RequestOwnershipState.AbandonedSession or RequestOwnershipState.FailedCall)
+                .ToArray()
+            : [];
+
+        return new BrowserCallerLossReclamationReport
+        {
+            ReclaimedHandlesCount = reclaimed.Count,
+            LateAcquisitionsSettledCount = lateSettled,
+            RemainingActiveHandles = HandleTable.ActiveCount,
+            RemainingReservedSlots = HandleTable.ReservedCount,
+            MailboxQuarantined = Mailbox.IsRetired || Mailbox.LoadSessionFailure() == BrowserSessionFailureState.Failed,
+            DrainCompletedWithinTimeout = drainCompleted,
+            ReclaimedHandles = reclaimed,
+            CleanupErrors = cleanupErrors,
+            RetainedResidualAttempts = retainedResidual,
+        };
     }
 }
 

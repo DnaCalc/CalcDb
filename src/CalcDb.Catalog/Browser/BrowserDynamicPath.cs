@@ -67,8 +67,8 @@ public sealed record BrowserDynamicCohortOptions
 
     /// <summary>
     /// Optional custom wake-hint dispatcher <c>(mailbox, sessionGen, reqGen) =&gt; wakeSent</c>.
-    /// When null, wakes dispatch asynchronously onto the thread pool so the caller worker blocks synchronously
-    /// without JSPI and without depending on its own event loop (<c>T-PLAT-05</c>).
+    /// When null, wakes dispatch through <see cref="WorkDispatcher"/> (defaulting to single-thread-safe
+    /// <see cref="InlineBrowserWorkDispatcher.Instance"/> with zero background threads; <c>T-PLAT-05</c>).
     /// </summary>
     public Func<BrowserMailbox, uint, uint, bool>? CustomWakeDispatcher { get; init; }
 
@@ -77,6 +77,14 @@ public sealed record BrowserDynamicCohortOptions
 
     /// <summary>Optional custom <see cref="BrowserDatabaseOpenOptions"/> template applied to dynamically acquired databases.</summary>
     public BrowserDatabaseOpenOptions? DatabaseOpenOptionsTemplate { get; init; }
+
+    /// <summary>
+    /// Explicit execution dispatcher for broker wakes and async acquisitions (<c>II-14 §§4, 6</c>).
+    /// Defaults to <see cref="InlineBrowserWorkDispatcher.Instance"/> (single-thread-safe, zero <c>ThreadPool</c>
+    /// spawning, suitable for <c>wasm32</c>). Multi-threaded hosts may explicitly provide a
+    /// <see cref="DelegateBrowserWorkDispatcher"/>.
+    /// </summary>
+    public IBrowserWorkDispatcher? WorkDispatcher { get; init; }
 }
 
 /// <summary>
@@ -186,13 +194,16 @@ public sealed class BrowserDynamicBrokerCohort : IDisposable
             Mailbox,
             FaultProfile);
 
+        WorkDispatcher = Options.WorkDispatcher ?? InlineBrowserWorkDispatcher.Instance;
+
         Broker = new BrowserStorageBroker(
             Mailbox,
             Mount,
             HandleTable,
             FaultProfile,
             NamespaceBackend,
-            Supervisor);
+            Supervisor,
+            workDispatcher: WorkDispatcher);
 
         Func<uint, uint, bool> wakeDispatcher = Options.CustomWakeDispatcher is { } custom
             ? (sessGen, reqGen) => custom(Mailbox, sessGen, reqGen)
@@ -202,7 +213,7 @@ public sealed class BrowserDynamicBrokerCohort : IDisposable
                 {
                     return true; // postMessage does not prove broker liveness (II-14 §8).
                 }
-                _ = Task.Run(() => Broker.OnBrokerWake(Mailbox, sessGen, reqGen));
+                WorkDispatcher.Dispatch(() => Broker.OnBrokerWake(Mailbox, sessGen, reqGen));
                 return true;
             };
 
@@ -641,6 +652,106 @@ public sealed class BrowserDynamicBrokerCohort : IDisposable
         }
 
         SharedMailboxGate.Dispose();
+    }
+
+    /// <summary>Execution dispatcher bound to this cohort's broker wakes and async continuations.</summary>
+    public IBrowserWorkDispatcher WorkDispatcher { get; }
+
+    /// <summary>
+    /// Single-thread-safe async variant of <see cref="SimulateCallerWorkerLoss"/> (<c>WASM-CALLER-LOSS</c>,
+    /// <c>T-PLAT-12</c>, <c>II-14 §8</c>) that awaits broker continuation reclamation cooperatively without blocking.
+    /// </summary>
+    public async Task<BrowserCallerLossReport> SimulateCallerWorkerLossAsync(
+        string reason = "Caller worker lost or disconnected mid-operation (WASM-CALLER-LOSS, T-PLAT-12).",
+        CancellationToken cancellation = default)
+    {
+        SupervisorFailureRecord supervisorFailure = Supervisor.DeclareFailure(
+            FailureObservationKind.WorkerError,
+            reason,
+            BrowserFailureExitKind.EndSession);
+
+        TrackedDynamicLease[] snapshot;
+        lock (_gate)
+        {
+            snapshot = [.. _trackedLeases];
+            _trackedLeases.Clear();
+        }
+
+        int releasedLeases = 0;
+        foreach (TrackedDynamicLease tracked in snapshot)
+        {
+            if (tracked.TryMarkReleased())
+            {
+                releasedLeases++;
+                tracked.CohortLockGrant?.Release();
+                tracked.CacheSession.Dispose();
+            }
+        }
+
+        BrowserCallerLossReclamationReport reclamation = await Broker
+            .ReclaimOrphanedHandlesAfterCallerLossAsync(cancellation)
+            .ConfigureAwait(false);
+
+        return new BrowserCallerLossReport
+        {
+            SupervisorFailure = supervisorFailure,
+            Reclamation = reclamation,
+            ReleasedDynamicLeasesCount = releasedLeases,
+            MailboxQuarantined = Mailbox.IsRetired && Mailbox.LoadSessionFailure() == BrowserSessionFailureState.Failed,
+            RemainingActiveHandles = HandleTable.ActiveCount,
+            RemainingReservedSlots = HandleTable.ReservedCount,
+        };
+    }
+
+    /// <summary>
+    /// Single-thread-safe async variant of <see cref="ExecuteControlledShutdown"/> (<c>WASM-CLOSE</c>,
+    /// <c>T-PLAT-14</c>, <c>II-14 §8</c>) that drains broker continuations cooperatively without blocking.
+    /// </summary>
+    public async Task<BrowserCohortShutdownReport> ExecuteControlledShutdownAsync(CancellationToken cancellation = default)
+    {
+        Interlocked.Exchange(ref _shuttingDown, 1);
+
+        await Broker.DrainAsyncContinuationsAsync(cancellation).ConfigureAwait(false);
+
+        TrackedDynamicLease[] snapshot;
+        lock (_gate)
+        {
+            snapshot = [.. _trackedLeases];
+            _trackedLeases.Clear();
+        }
+
+        List<BrowserCloseObservation> observations = [];
+        bool allOk = true;
+        foreach (TrackedDynamicLease tracked in snapshot)
+        {
+            if (!tracked.TryMarkReleased())
+            {
+                continue;
+            }
+
+            BrowserCloseObservation obs = BrowserCloseCoordinator.ExecuteControlledClose(
+                tracked.CacheSession.File.Session,
+                closeBackendHandle: tracked.CloseHandleAction,
+                releaseLease: () => tracked.CohortLockGrant?.Release());
+            observations.Add(obs);
+            if (!obs.Succeeded)
+            {
+                allOk = false;
+            }
+            tracked.CacheSession.Dispose();
+        }
+
+        int activeHandles = HandleTable.ActiveCount;
+        int reservedSlots = HandleTable.ReservedCount;
+        return new BrowserCohortShutdownReport
+        {
+            Succeeded = allOk && activeHandles == 0 && reservedSlots == 0 && TrackedLeaseCount == 0,
+            ClosedSessionsCount = observations.Count,
+            RemainingActiveHandles = activeHandles,
+            RemainingReservedSlots = reservedSlots,
+            RemainingTrackedLeases = TrackedLeaseCount,
+            SessionObservations = observations,
+        };
     }
 }
 
