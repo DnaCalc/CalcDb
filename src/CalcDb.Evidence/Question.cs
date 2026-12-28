@@ -673,7 +673,7 @@ public sealed record ClaimProcess(string Target, string Member, string Image) : 
 /// </summary>
 public sealed record NativeApiProbe(string Surface, string Scenario) : Operation
 {
-    public static readonly IReadOnlyList<string> ValidSurfaces = ["odbc32", "oledb-com", "net48-odbc", "net48-oledb", "real-clients", "mixed-lock"];
+    public static readonly IReadOnlyList<string> ValidSurfaces = ["odbc32", "oledb-com", "net48-odbc", "net48-oledb", "real-clients", "mixed-lock", "crash-payload", "oleaut-locale"];
 
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public IReadOnlyDictionary<string, string>? Parameters { get; init; }
@@ -721,6 +721,7 @@ public sealed record NativeApiProbe(string Surface, string Scenario) : Operation
 [JsonDerivedType(typeof(EmptyArg), "empty")]
 [JsonDerivedType(typeof(BstrBytesArg), "bstrBytes")]
 [JsonDerivedType(typeof(ByRefArg), "byref")]
+[JsonDerivedType(typeof(VariantArrayArg), "variantArray")]
 public abstract record Arg
 {
     internal abstract void Write(CanonicalWriter w);
@@ -834,6 +835,25 @@ public sealed record BytesArg(string Hex) : Arg
         if (Hex.Length % 2 != 0 || Hex.Any(c => !Uri.IsHexDigit(c) || char.IsUpper(c)))
         {
             throw new EvidenceFormatException("bytes must be lowercase hex with an even number of digits.");
+        }
+    }
+}
+
+/// <summary>A one-dimensional zero-based VT_ARRAY|VT_VARIANT holding these elements (for example ADO OpenSchema restrictions).</summary>
+public sealed record VariantArrayArg(IReadOnlyList<Arg> Elements) : Arg
+{
+    internal override void Write(CanonicalWriter w) =>
+        w.Begin("variantArray").List("elements", Elements, (cw, e) => e.Write(cw));
+
+    internal override void Validate(IReadOnlySet<string> inputRoles)
+    {
+        foreach (Arg el in Elements)
+        {
+            if (el is ByRefArg or VariantArrayArg)
+            {
+                throw new EvidenceFormatException($"VariantArrayArg cannot hold {el.GetType().Name}.");
+            }
+            el.Validate(inputRoles);
         }
     }
 }

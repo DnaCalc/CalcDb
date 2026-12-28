@@ -291,6 +291,7 @@ public sealed class ReductionProgram
     {
         ObjectArg o => [o.Name],
         ByRefArg b => ObjectNames(b.Inner),
+        VariantArrayArg va => va.Elements.SelectMany(ObjectNames),
         _ => [],
     };
 }

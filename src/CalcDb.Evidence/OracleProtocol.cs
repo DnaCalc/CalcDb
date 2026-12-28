@@ -299,6 +299,7 @@ public static class PooledAdmission
     {
         OutputPathArg => true,
         ByRefArg byRef => WritesOutput(byRef.Inner),
+        VariantArrayArg va => va.Elements.Any(WritesOutput),
         _ => false,
     };
 }

@@ -1,0 +1,5440 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-ado-stream-record-adox/adox-live-append-and-openschema-restrictions-accdb",
+  "bookRefs": [
+    "P1.3",
+    "R-ADO-1",
+    "ADO-SCHEMA",
+    "R-CAT-1",
+    "W-09"
+  ],
+  "description": "ADOX.Catalog live Columns.Append (nullable/not-null/default), Indexes.Append/Delete, Keys.Append/Delete (PK+FK), Views.Append/Delete, Procedures.Append/Delete, table-in-use error; plus ADODB.Connection.OpenSchema VT_ARRAY|VT_VARIANT restriction arrays across adSchemaTables(20), adSchemaColumns(4), adSchemaIndexes(12), adSchemaForeignKeys(27), adSchemaPrimaryKeys(28) and error fields (SQLState/NativeError/Source/HelpContext), with keep:true pages and DAO reopen verification.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {
+      "op": "observeFiles",
+      "label": "before-open",
+      "keep": false
+    },
+    {
+      "op": "create",
+      "progId": "DAO.DBEngine.120",
+      "bind": "eng"
+    },
+    {
+      "op": "observeModules",
+      "label": "after-create"
+    },
+    {
+      "op": "invoke",
+      "target": "eng",
+      "member": "CreateDatabase",
+      "kind": "method",
+      "args": [
+        {
+          "type": "outputPath",
+          "fileName": "adox-live.accdb"
+        },
+        {
+          "type": "bstr",
+          "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"
+        },
+        {
+          "type": "i4",
+          "value": 128
+        }
+      ],
+      "bind": "db"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "Execute",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CREATE TABLE ParentT (PID LONG CONSTRAINT PK_ParentT PRIMARY KEY, PCode TEXT(10))"
+        },
+        {
+          "type": "i4",
+          "value": 128
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "Execute",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CREATE TABLE ChildT (CID LONG CONSTRAINT PK_ChildT PRIMARY KEY, PID LONG, Label TEXT(20))"
+        },
+        {
+          "type": "i4",
+          "value": 128
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "Execute",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "INSERT INTO ParentT VALUES (1, 'P1')"
+        },
+        {
+          "type": "i4",
+          "value": 128
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "Execute",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "INSERT INTO ParentT VALUES (2, 'P2')"
+        },
+        {
+          "type": "i4",
+          "value": 128
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "Execute",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "INSERT INTO ChildT VALUES (10, 1, 'L1')"
+        },
+        {
+          "type": "i4",
+          "value": 128
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "Execute",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "INSERT INTO ChildT VALUES (20, 2, 'L2')"
+        },
+        {
+          "type": "i4",
+          "value": 128
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "db"
+    },
+    {
+      "op": "release",
+      "target": "eng"
+    },
+    {
+      "op": "observeFiles",
+      "label": "before-adox",
+      "keep": false,
+      "pageSize": 4096
+    },
+    {
+      "op": "nativeOpen",
+      "bind": "pg1",
+      "file": "work:adox-live.accdb",
+      "access": 2147483648,
+      "share": 7,
+      "disposition": 3
+    },
+    {
+      "op": "nativeRead",
+      "handle": "pg1",
+      "offset": 0,
+      "count": 524288,
+      "keep": true
+    },
+    {
+      "op": "nativeClose",
+      "handle": "pg1"
+    },
+    {
+      "op": "create",
+      "progId": "ADODB.Connection",
+      "bind": "cn"
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "Provider",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Microsoft.ACE.OLEDB.12.0"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "Mode",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "i4",
+          "value": 3
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "Open",
+      "kind": "method",
+      "args": [
+        {
+          "type": "outputPath",
+          "fileName": "adox-live.accdb"
+        }
+      ]
+    },
+    {
+      "op": "create",
+      "progId": "ADOX.Catalog",
+      "bind": "cat"
+    },
+    {
+      "op": "invoke",
+      "target": "cat",
+      "member": "ActiveConnection",
+      "kind": "propertyPutRef",
+      "args": [
+        {
+          "type": "object",
+          "name": "cn"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "cat",
+      "member": "Tables",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "tbls"
+    },
+    {
+      "op": "invoke",
+      "target": "tbls",
+      "member": "Item",
+      "kind": "methodOrGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "ChildT"
+        }
+      ],
+      "bind": "tChild"
+    },
+    {
+      "op": "invoke",
+      "target": "tChild",
+      "member": "Columns",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "cCols"
+    },
+    {
+      "op": "create",
+      "progId": "ADOX.Column",
+      "bind": "colNull"
+    },
+    {
+      "op": "invoke",
+      "target": "colNull",
+      "member": "Name",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "ColNull"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "colNull",
+      "member": "Type",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "i4",
+          "value": 3
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "colNull",
+      "member": "Attributes",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "i4",
+          "value": 2
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "cCols",
+      "member": "Append",
+      "kind": "method",
+      "args": [
+        {
+          "type": "object",
+          "name": "colNull"
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "colNull"
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "Errors",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "aerrs2"
+    },
+    {
+      "op": "invoke",
+      "target": "aerrs2",
+      "member": "Count",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "forEachItem",
+      "target": "aerrs2",
+      "bind": "ae3",
+      "maxItems": 8,
+      "body": [
+        {
+          "op": "invoke",
+          "target": "ae3",
+          "member": "Number",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae3",
+          "member": "NativeError",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae3",
+          "member": "SQLState",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae3",
+          "member": "Source",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae3",
+          "member": "Description",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae3",
+          "member": "HelpContext",
+          "kind": "propertyGet",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "aerrs2"
+    },
+    {
+      "op": "create",
+      "progId": "ADOX.Column",
+      "bind": "colReq"
+    },
+    {
+      "op": "invoke",
+      "target": "colReq",
+      "member": "Name",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "ColReq"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "colReq",
+      "member": "Type",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "i4",
+          "value": 202
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "colReq",
+      "member": "DefinedSize",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "i4",
+          "value": 15
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "colReq",
+      "member": "Attributes",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "i4",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "cCols",
+      "member": "Append",
+      "kind": "method",
+      "args": [
+        {
+          "type": "object",
+          "name": "colReq"
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "colReq"
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "Errors",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "aerrs4"
+    },
+    {
+      "op": "invoke",
+      "target": "aerrs4",
+      "member": "Count",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "forEachItem",
+      "target": "aerrs4",
+      "bind": "ae5",
+      "maxItems": 8,
+      "body": [
+        {
+          "op": "invoke",
+          "target": "ae5",
+          "member": "Number",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae5",
+          "member": "NativeError",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae5",
+          "member": "SQLState",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae5",
+          "member": "Source",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae5",
+          "member": "Description",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae5",
+          "member": "HelpContext",
+          "kind": "propertyGet",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "aerrs4"
+    },
+    {
+      "op": "create",
+      "progId": "ADOX.Column",
+      "bind": "colDef"
+    },
+    {
+      "op": "invoke",
+      "target": "colDef",
+      "member": "Name",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "ColDef"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "colDef",
+      "member": "Type",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "i4",
+          "value": 3
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "colDef",
+      "member": "Attributes",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "i4",
+          "value": 2
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "colDef",
+      "member": "ParentCatalog",
+      "kind": "propertyPutRef",
+      "args": [
+        {
+          "type": "object",
+          "name": "cat"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "colDef",
+      "member": "Properties",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "cdProps"
+    },
+    {
+      "op": "invoke",
+      "target": "cdProps",
+      "member": "Item",
+      "kind": "methodOrGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Default"
+        }
+      ],
+      "bind": "cdDefProp"
+    },
+    {
+      "op": "invoke",
+      "target": "cdDefProp",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "42"
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "cdDefProp"
+    },
+    {
+      "op": "release",
+      "target": "cdProps"
+    },
+    {
+      "op": "invoke",
+      "target": "cCols",
+      "member": "Append",
+      "kind": "method",
+      "args": [
+        {
+          "type": "object",
+          "name": "colDef"
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "colDef"
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "Errors",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "aerrs6"
+    },
+    {
+      "op": "invoke",
+      "target": "aerrs6",
+      "member": "Count",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "forEachItem",
+      "target": "aerrs6",
+      "bind": "ae7",
+      "maxItems": 8,
+      "body": [
+        {
+          "op": "invoke",
+          "target": "ae7",
+          "member": "Number",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae7",
+          "member": "NativeError",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae7",
+          "member": "SQLState",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae7",
+          "member": "Source",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae7",
+          "member": "Description",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae7",
+          "member": "HelpContext",
+          "kind": "propertyGet",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "aerrs6"
+    },
+    {
+      "op": "invoke",
+      "target": "tChild",
+      "member": "Indexes",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "cIxs"
+    },
+    {
+      "op": "create",
+      "progId": "ADOX.Index",
+      "bind": "ix1"
+    },
+    {
+      "op": "invoke",
+      "target": "ix1",
+      "member": "Name",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "IX_Label"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ix1",
+      "member": "Columns",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "ix1Cols"
+    },
+    {
+      "op": "invoke",
+      "target": "ix1Cols",
+      "member": "Append",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Label"
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "ix1Cols"
+    },
+    {
+      "op": "invoke",
+      "target": "cIxs",
+      "member": "Append",
+      "kind": "method",
+      "args": [
+        {
+          "type": "object",
+          "name": "ix1"
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "ix1"
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "Errors",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "aerrs8"
+    },
+    {
+      "op": "invoke",
+      "target": "aerrs8",
+      "member": "Count",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "forEachItem",
+      "target": "aerrs8",
+      "bind": "ae9",
+      "maxItems": 8,
+      "body": [
+        {
+          "op": "invoke",
+          "target": "ae9",
+          "member": "Number",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae9",
+          "member": "NativeError",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae9",
+          "member": "SQLState",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae9",
+          "member": "Source",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae9",
+          "member": "Description",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae9",
+          "member": "HelpContext",
+          "kind": "propertyGet",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "aerrs8"
+    },
+    {
+      "op": "forEachItem",
+      "target": "cIxs",
+      "bind": "ixit",
+      "maxItems": 16,
+      "body": [
+        {
+          "op": "invoke",
+          "target": "ixit",
+          "member": "Name",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ixit",
+          "member": "PrimaryKey",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ixit",
+          "member": "Unique",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ixit",
+          "member": "IndexNulls",
+          "kind": "propertyGet",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "cIxs",
+      "member": "Delete",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "IX_Label"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "Errors",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "aerrs10"
+    },
+    {
+      "op": "invoke",
+      "target": "aerrs10",
+      "member": "Count",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "forEachItem",
+      "target": "aerrs10",
+      "bind": "ae11",
+      "maxItems": 8,
+      "body": [
+        {
+          "op": "invoke",
+          "target": "ae11",
+          "member": "Number",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae11",
+          "member": "NativeError",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae11",
+          "member": "SQLState",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae11",
+          "member": "Source",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae11",
+          "member": "Description",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae11",
+          "member": "HelpContext",
+          "kind": "propertyGet",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "aerrs10"
+    },
+    {
+      "op": "create",
+      "progId": "ADOX.Index",
+      "bind": "ix2"
+    },
+    {
+      "op": "invoke",
+      "target": "ix2",
+      "member": "Name",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "IX_Label2"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ix2",
+      "member": "Columns",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "ix2Cols"
+    },
+    {
+      "op": "invoke",
+      "target": "ix2Cols",
+      "member": "Append",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Label"
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "ix2Cols"
+    },
+    {
+      "op": "invoke",
+      "target": "cIxs",
+      "member": "Append",
+      "kind": "method",
+      "args": [
+        {
+          "type": "object",
+          "name": "ix2"
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "ix2"
+    },
+    {
+      "op": "release",
+      "target": "cIxs"
+    },
+    {
+      "op": "release",
+      "target": "cCols"
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "Errors",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "aerrs12"
+    },
+    {
+      "op": "invoke",
+      "target": "aerrs12",
+      "member": "Count",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "forEachItem",
+      "target": "aerrs12",
+      "bind": "ae13",
+      "maxItems": 8,
+      "body": [
+        {
+          "op": "invoke",
+          "target": "ae13",
+          "member": "Number",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae13",
+          "member": "NativeError",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae13",
+          "member": "SQLState",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae13",
+          "member": "Source",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae13",
+          "member": "Description",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae13",
+          "member": "HelpContext",
+          "kind": "propertyGet",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "aerrs12"
+    },
+    {
+      "op": "create",
+      "progId": "ADOX.Table",
+      "bind": "tNew"
+    },
+    {
+      "op": "invoke",
+      "target": "tNew",
+      "member": "Name",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Child2"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "tNew",
+      "member": "Columns",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "tNewCols"
+    },
+    {
+      "op": "invoke",
+      "target": "tNewCols",
+      "member": "Append",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "K1"
+        },
+        {
+          "type": "i4",
+          "value": 3
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "tNewCols",
+      "member": "Append",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "PID"
+        },
+        {
+          "type": "i4",
+          "value": 3
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "tNewCols"
+    },
+    {
+      "op": "invoke",
+      "target": "tbls",
+      "member": "Append",
+      "kind": "method",
+      "args": [
+        {
+          "type": "object",
+          "name": "tNew"
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "tNew"
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "Errors",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "aerrs14"
+    },
+    {
+      "op": "invoke",
+      "target": "aerrs14",
+      "member": "Count",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "forEachItem",
+      "target": "aerrs14",
+      "bind": "ae15",
+      "maxItems": 8,
+      "body": [
+        {
+          "op": "invoke",
+          "target": "ae15",
+          "member": "Number",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae15",
+          "member": "NativeError",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae15",
+          "member": "SQLState",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae15",
+          "member": "Source",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae15",
+          "member": "Description",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae15",
+          "member": "HelpContext",
+          "kind": "propertyGet",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "aerrs14"
+    },
+    {
+      "op": "invoke",
+      "target": "tbls",
+      "member": "Item",
+      "kind": "methodOrGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Child2"
+        }
+      ],
+      "bind": "tChild2"
+    },
+    {
+      "op": "invoke",
+      "target": "tChild2",
+      "member": "Keys",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "c2Keys"
+    },
+    {
+      "op": "create",
+      "progId": "ADOX.Key",
+      "bind": "kPk"
+    },
+    {
+      "op": "invoke",
+      "target": "kPk",
+      "member": "Name",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "PK_Child2"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "kPk",
+      "member": "Type",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "i4",
+          "value": 1
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "kPk",
+      "member": "Columns",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "kPkCols"
+    },
+    {
+      "op": "invoke",
+      "target": "kPkCols",
+      "member": "Append",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "K1"
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "kPkCols"
+    },
+    {
+      "op": "invoke",
+      "target": "c2Keys",
+      "member": "Append",
+      "kind": "method",
+      "args": [
+        {
+          "type": "object",
+          "name": "kPk"
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "kPk"
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "Errors",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "aerrs16"
+    },
+    {
+      "op": "invoke",
+      "target": "aerrs16",
+      "member": "Count",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "forEachItem",
+      "target": "aerrs16",
+      "bind": "ae17",
+      "maxItems": 8,
+      "body": [
+        {
+          "op": "invoke",
+          "target": "ae17",
+          "member": "Number",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae17",
+          "member": "NativeError",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae17",
+          "member": "SQLState",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae17",
+          "member": "Source",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae17",
+          "member": "Description",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae17",
+          "member": "HelpContext",
+          "kind": "propertyGet",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "aerrs16"
+    },
+    {
+      "op": "create",
+      "progId": "ADOX.Key",
+      "bind": "kFk"
+    },
+    {
+      "op": "invoke",
+      "target": "kFk",
+      "member": "Name",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "FK_Child2_Parent"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "kFk",
+      "member": "Type",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "i4",
+          "value": 2
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "kFk",
+      "member": "RelatedTable",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "ParentT"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "kFk",
+      "member": "Columns",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "kFkCols"
+    },
+    {
+      "op": "invoke",
+      "target": "kFkCols",
+      "member": "Append",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "PID"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "kFkCols",
+      "member": "Item",
+      "kind": "methodOrGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "PID"
+        }
+      ],
+      "bind": "kFkCol0"
+    },
+    {
+      "op": "invoke",
+      "target": "kFkCol0",
+      "member": "RelatedColumn",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "PID"
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "kFkCol0"
+    },
+    {
+      "op": "release",
+      "target": "kFkCols"
+    },
+    {
+      "op": "invoke",
+      "target": "c2Keys",
+      "member": "Append",
+      "kind": "method",
+      "args": [
+        {
+          "type": "object",
+          "name": "kFk"
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "kFk"
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "Errors",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "aerrs18"
+    },
+    {
+      "op": "invoke",
+      "target": "aerrs18",
+      "member": "Count",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "forEachItem",
+      "target": "aerrs18",
+      "bind": "ae19",
+      "maxItems": 8,
+      "body": [
+        {
+          "op": "invoke",
+          "target": "ae19",
+          "member": "Number",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae19",
+          "member": "NativeError",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae19",
+          "member": "SQLState",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae19",
+          "member": "Source",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae19",
+          "member": "Description",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae19",
+          "member": "HelpContext",
+          "kind": "propertyGet",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "aerrs18"
+    },
+    {
+      "op": "forEachItem",
+      "target": "c2Keys",
+      "bind": "kit",
+      "maxItems": 16,
+      "body": [
+        {
+          "op": "invoke",
+          "target": "kit",
+          "member": "Name",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "kit",
+          "member": "Type",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "kit",
+          "member": "RelatedTable",
+          "kind": "propertyGet",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "c2Keys",
+      "member": "Delete",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "FK_Child2_Parent"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "c2Keys",
+      "member": "Count",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "c2Keys"
+    },
+    {
+      "op": "release",
+      "target": "tChild2"
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "Errors",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "aerrs20"
+    },
+    {
+      "op": "invoke",
+      "target": "aerrs20",
+      "member": "Count",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "forEachItem",
+      "target": "aerrs20",
+      "bind": "ae21",
+      "maxItems": 8,
+      "body": [
+        {
+          "op": "invoke",
+          "target": "ae21",
+          "member": "Number",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae21",
+          "member": "NativeError",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae21",
+          "member": "SQLState",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae21",
+          "member": "Source",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae21",
+          "member": "Description",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae21",
+          "member": "HelpContext",
+          "kind": "propertyGet",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "aerrs20"
+    },
+    {
+      "op": "invoke",
+      "target": "tChild",
+      "member": "Keys",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "cKeys"
+    },
+    {
+      "op": "create",
+      "progId": "ADOX.Key",
+      "bind": "kFkC"
+    },
+    {
+      "op": "invoke",
+      "target": "kFkC",
+      "member": "Name",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "FK_ChildT_Parent"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "kFkC",
+      "member": "Type",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "i4",
+          "value": 2
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "kFkC",
+      "member": "RelatedTable",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "ParentT"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "kFkC",
+      "member": "Columns",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "kFkCCols"
+    },
+    {
+      "op": "invoke",
+      "target": "kFkCCols",
+      "member": "Append",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "PID"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "kFkCCols",
+      "member": "Item",
+      "kind": "methodOrGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "PID"
+        }
+      ],
+      "bind": "kFkCCol0"
+    },
+    {
+      "op": "invoke",
+      "target": "kFkCCol0",
+      "member": "RelatedColumn",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "PID"
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "kFkCCol0"
+    },
+    {
+      "op": "release",
+      "target": "kFkCCols"
+    },
+    {
+      "op": "invoke",
+      "target": "cKeys",
+      "member": "Append",
+      "kind": "method",
+      "args": [
+        {
+          "type": "object",
+          "name": "kFkC"
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "kFkC"
+    },
+    {
+      "op": "release",
+      "target": "cKeys"
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "Errors",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "aerrs22"
+    },
+    {
+      "op": "invoke",
+      "target": "aerrs22",
+      "member": "Count",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "forEachItem",
+      "target": "aerrs22",
+      "bind": "ae23",
+      "maxItems": 8,
+      "body": [
+        {
+          "op": "invoke",
+          "target": "ae23",
+          "member": "Number",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae23",
+          "member": "NativeError",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae23",
+          "member": "SQLState",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae23",
+          "member": "Source",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae23",
+          "member": "Description",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae23",
+          "member": "HelpContext",
+          "kind": "propertyGet",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "aerrs22"
+    },
+    {
+      "op": "invoke",
+      "target": "cat",
+      "member": "Views",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "views"
+    },
+    {
+      "op": "create",
+      "progId": "ADODB.Command",
+      "bind": "cmdV1"
+    },
+    {
+      "op": "invoke",
+      "target": "cmdV1",
+      "member": "CommandText",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT PID, PCode FROM ParentT"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "views",
+      "member": "Append",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "V_Temp"
+        },
+        {
+          "type": "object",
+          "name": "cmdV1"
+        }
+      ]
+    },
+    {
+      "op": "create",
+      "progId": "ADODB.Command",
+      "bind": "cmdV2"
+    },
+    {
+      "op": "invoke",
+      "target": "cmdV2",
+      "member": "CommandText",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT PID, PCode FROM ParentT"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "views",
+      "member": "Append",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "V_Keep"
+        },
+        {
+          "type": "object",
+          "name": "cmdV2"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "views",
+      "member": "Count",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "views",
+      "member": "Delete",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "V_Temp"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "views",
+      "member": "Count",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "cmdV2"
+    },
+    {
+      "op": "release",
+      "target": "cmdV1"
+    },
+    {
+      "op": "release",
+      "target": "views"
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "Errors",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "aerrs24"
+    },
+    {
+      "op": "invoke",
+      "target": "aerrs24",
+      "member": "Count",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "forEachItem",
+      "target": "aerrs24",
+      "bind": "ae25",
+      "maxItems": 8,
+      "body": [
+        {
+          "op": "invoke",
+          "target": "ae25",
+          "member": "Number",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae25",
+          "member": "NativeError",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae25",
+          "member": "SQLState",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae25",
+          "member": "Source",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae25",
+          "member": "Description",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae25",
+          "member": "HelpContext",
+          "kind": "propertyGet",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "aerrs24"
+    },
+    {
+      "op": "invoke",
+      "target": "cat",
+      "member": "Procedures",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "procs"
+    },
+    {
+      "op": "create",
+      "progId": "ADODB.Command",
+      "bind": "cmdP1"
+    },
+    {
+      "op": "invoke",
+      "target": "cmdP1",
+      "member": "CommandText",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "PARAMETERS pId LONG; SELECT PID, PCode FROM ParentT WHERE PID = [pId]"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "procs",
+      "member": "Append",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "P_Temp"
+        },
+        {
+          "type": "object",
+          "name": "cmdP1"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "procs",
+      "member": "Count",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "procs",
+      "member": "Delete",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "P_Temp"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "procs",
+      "member": "Count",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "cmdP1"
+    },
+    {
+      "op": "release",
+      "target": "procs"
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "Errors",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "aerrs26"
+    },
+    {
+      "op": "invoke",
+      "target": "aerrs26",
+      "member": "Count",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "forEachItem",
+      "target": "aerrs26",
+      "bind": "ae27",
+      "maxItems": 8,
+      "body": [
+        {
+          "op": "invoke",
+          "target": "ae27",
+          "member": "Number",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae27",
+          "member": "NativeError",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae27",
+          "member": "SQLState",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae27",
+          "member": "Source",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae27",
+          "member": "Description",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae27",
+          "member": "HelpContext",
+          "kind": "propertyGet",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "aerrs26"
+    },
+    {
+      "op": "create",
+      "progId": "ADODB.Recordset",
+      "bind": "rsHold"
+    },
+    {
+      "op": "invoke",
+      "target": "rsHold",
+      "member": "Open",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "ChildT"
+        },
+        {
+          "type": "object",
+          "name": "cn"
+        },
+        {
+          "type": "i4",
+          "value": 1
+        },
+        {
+          "type": "i4",
+          "value": 3
+        },
+        {
+          "type": "i4",
+          "value": 2
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "tbls",
+      "member": "Delete",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "ChildT"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "Errors",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "aerrs28"
+    },
+    {
+      "op": "invoke",
+      "target": "aerrs28",
+      "member": "Count",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "forEachItem",
+      "target": "aerrs28",
+      "bind": "ae29",
+      "maxItems": 8,
+      "body": [
+        {
+          "op": "invoke",
+          "target": "ae29",
+          "member": "Number",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae29",
+          "member": "NativeError",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae29",
+          "member": "SQLState",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae29",
+          "member": "Source",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae29",
+          "member": "Description",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae29",
+          "member": "HelpContext",
+          "kind": "propertyGet",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "aerrs28"
+    },
+    {
+      "op": "invoke",
+      "target": "rsHold",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "rsHold"
+    },
+    {
+      "op": "release",
+      "target": "tChild"
+    },
+    {
+      "op": "release",
+      "target": "tbls"
+    },
+    {
+      "op": "release",
+      "target": "cat"
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "OpenSchema",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 20
+        },
+        {
+          "type": "variantArray",
+          "elements": [
+            {
+              "type": "empty"
+            },
+            {
+              "type": "empty"
+            },
+            {
+              "type": "bstr",
+              "text": "ChildT"
+            },
+            {
+              "type": "empty"
+            }
+          ]
+        }
+      ],
+      "bind": "sch_Tables_ChildT_30"
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "Errors",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "aerrs31"
+    },
+    {
+      "op": "invoke",
+      "target": "aerrs31",
+      "member": "Count",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "forEachItem",
+      "target": "aerrs31",
+      "bind": "ae32",
+      "maxItems": 8,
+      "body": [
+        {
+          "op": "invoke",
+          "target": "ae32",
+          "member": "Number",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae32",
+          "member": "NativeError",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae32",
+          "member": "SQLState",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae32",
+          "member": "Source",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae32",
+          "member": "Description",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae32",
+          "member": "HelpContext",
+          "kind": "propertyGet",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "aerrs31"
+    },
+    {
+      "op": "invoke",
+      "target": "sch_Tables_ChildT_30",
+      "member": "Fields",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "sfls33"
+    },
+    {
+      "op": "invoke",
+      "target": "sfls33",
+      "member": "Count",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "forEachItem",
+      "target": "sfls33",
+      "bind": "sf34",
+      "maxItems": 32,
+      "body": [
+        {
+          "op": "invoke",
+          "target": "sf34",
+          "member": "Name",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "sf34",
+          "member": "Type",
+          "kind": "propertyGet",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "loopUntil",
+      "target": "sch_Tables_ChildT_30",
+      "member": "EOF",
+      "maxIterations": 24,
+      "body": [
+        {
+          "op": "forEachItem",
+          "target": "sfls33",
+          "bind": "sfv35",
+          "maxItems": 32,
+          "body": [
+            {
+              "op": "invoke",
+              "target": "sfv35",
+              "member": "Value",
+              "kind": "propertyGet",
+              "args": []
+            }
+          ]
+        },
+        {
+          "op": "invoke",
+          "target": "sch_Tables_ChildT_30",
+          "member": "MoveNext",
+          "kind": "method",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "sfls33"
+    },
+    {
+      "op": "invoke",
+      "target": "sch_Tables_ChildT_30",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "sch_Tables_ChildT_30"
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "OpenSchema",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 20
+        },
+        {
+          "type": "variantArray",
+          "elements": [
+            {
+              "type": "empty"
+            },
+            {
+              "type": "empty"
+            },
+            {
+              "type": "empty"
+            },
+            {
+              "type": "bstr",
+              "text": "TABLE"
+            }
+          ]
+        }
+      ],
+      "bind": "sch_Tables_TABLE_36"
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "Errors",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "aerrs37"
+    },
+    {
+      "op": "invoke",
+      "target": "aerrs37",
+      "member": "Count",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "forEachItem",
+      "target": "aerrs37",
+      "bind": "ae38",
+      "maxItems": 8,
+      "body": [
+        {
+          "op": "invoke",
+          "target": "ae38",
+          "member": "Number",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae38",
+          "member": "NativeError",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae38",
+          "member": "SQLState",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae38",
+          "member": "Source",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae38",
+          "member": "Description",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae38",
+          "member": "HelpContext",
+          "kind": "propertyGet",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "aerrs37"
+    },
+    {
+      "op": "invoke",
+      "target": "sch_Tables_TABLE_36",
+      "member": "Fields",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "sfls39"
+    },
+    {
+      "op": "invoke",
+      "target": "sfls39",
+      "member": "Count",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "forEachItem",
+      "target": "sfls39",
+      "bind": "sf40",
+      "maxItems": 32,
+      "body": [
+        {
+          "op": "invoke",
+          "target": "sf40",
+          "member": "Name",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "sf40",
+          "member": "Type",
+          "kind": "propertyGet",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "loopUntil",
+      "target": "sch_Tables_TABLE_36",
+      "member": "EOF",
+      "maxIterations": 24,
+      "body": [
+        {
+          "op": "forEachItem",
+          "target": "sfls39",
+          "bind": "sfv41",
+          "maxItems": 32,
+          "body": [
+            {
+              "op": "invoke",
+              "target": "sfv41",
+              "member": "Value",
+              "kind": "propertyGet",
+              "args": []
+            }
+          ]
+        },
+        {
+          "op": "invoke",
+          "target": "sch_Tables_TABLE_36",
+          "member": "MoveNext",
+          "kind": "method",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "sfls39"
+    },
+    {
+      "op": "invoke",
+      "target": "sch_Tables_TABLE_36",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "sch_Tables_TABLE_36"
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "OpenSchema",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 20
+        },
+        {
+          "type": "variantArray",
+          "elements": [
+            {
+              "type": "empty"
+            },
+            {
+              "type": "empty"
+            },
+            {
+              "type": "empty"
+            },
+            {
+              "type": "bstr",
+              "text": "VIEW"
+            }
+          ]
+        }
+      ],
+      "bind": "sch_Tables_VIEW_42"
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "Errors",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "aerrs43"
+    },
+    {
+      "op": "invoke",
+      "target": "aerrs43",
+      "member": "Count",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "forEachItem",
+      "target": "aerrs43",
+      "bind": "ae44",
+      "maxItems": 8,
+      "body": [
+        {
+          "op": "invoke",
+          "target": "ae44",
+          "member": "Number",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae44",
+          "member": "NativeError",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae44",
+          "member": "SQLState",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae44",
+          "member": "Source",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae44",
+          "member": "Description",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae44",
+          "member": "HelpContext",
+          "kind": "propertyGet",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "aerrs43"
+    },
+    {
+      "op": "invoke",
+      "target": "sch_Tables_VIEW_42",
+      "member": "Fields",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "sfls45"
+    },
+    {
+      "op": "invoke",
+      "target": "sfls45",
+      "member": "Count",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "forEachItem",
+      "target": "sfls45",
+      "bind": "sf46",
+      "maxItems": 32,
+      "body": [
+        {
+          "op": "invoke",
+          "target": "sf46",
+          "member": "Name",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "sf46",
+          "member": "Type",
+          "kind": "propertyGet",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "loopUntil",
+      "target": "sch_Tables_VIEW_42",
+      "member": "EOF",
+      "maxIterations": 24,
+      "body": [
+        {
+          "op": "forEachItem",
+          "target": "sfls45",
+          "bind": "sfv47",
+          "maxItems": 32,
+          "body": [
+            {
+              "op": "invoke",
+              "target": "sfv47",
+              "member": "Value",
+              "kind": "propertyGet",
+              "args": []
+            }
+          ]
+        },
+        {
+          "op": "invoke",
+          "target": "sch_Tables_VIEW_42",
+          "member": "MoveNext",
+          "kind": "method",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "sfls45"
+    },
+    {
+      "op": "invoke",
+      "target": "sch_Tables_VIEW_42",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "sch_Tables_VIEW_42"
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "OpenSchema",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 20
+        },
+        {
+          "type": "variantArray",
+          "elements": [
+            {
+              "type": "empty"
+            },
+            {
+              "type": "empty"
+            },
+            {
+              "type": "bstr",
+              "text": "NoSuchTable"
+            },
+            {
+              "type": "empty"
+            }
+          ]
+        }
+      ],
+      "bind": "sch_Tables_Missing_48"
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "Errors",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "aerrs49"
+    },
+    {
+      "op": "invoke",
+      "target": "aerrs49",
+      "member": "Count",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "forEachItem",
+      "target": "aerrs49",
+      "bind": "ae50",
+      "maxItems": 8,
+      "body": [
+        {
+          "op": "invoke",
+          "target": "ae50",
+          "member": "Number",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae50",
+          "member": "NativeError",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae50",
+          "member": "SQLState",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae50",
+          "member": "Source",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae50",
+          "member": "Description",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae50",
+          "member": "HelpContext",
+          "kind": "propertyGet",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "aerrs49"
+    },
+    {
+      "op": "invoke",
+      "target": "sch_Tables_Missing_48",
+      "member": "Fields",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "sfls51"
+    },
+    {
+      "op": "invoke",
+      "target": "sfls51",
+      "member": "Count",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "forEachItem",
+      "target": "sfls51",
+      "bind": "sf52",
+      "maxItems": 32,
+      "body": [
+        {
+          "op": "invoke",
+          "target": "sf52",
+          "member": "Name",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "sf52",
+          "member": "Type",
+          "kind": "propertyGet",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "loopUntil",
+      "target": "sch_Tables_Missing_48",
+      "member": "EOF",
+      "maxIterations": 24,
+      "body": [
+        {
+          "op": "forEachItem",
+          "target": "sfls51",
+          "bind": "sfv53",
+          "maxItems": 32,
+          "body": [
+            {
+              "op": "invoke",
+              "target": "sfv53",
+              "member": "Value",
+              "kind": "propertyGet",
+              "args": []
+            }
+          ]
+        },
+        {
+          "op": "invoke",
+          "target": "sch_Tables_Missing_48",
+          "member": "MoveNext",
+          "kind": "method",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "sfls51"
+    },
+    {
+      "op": "invoke",
+      "target": "sch_Tables_Missing_48",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "sch_Tables_Missing_48"
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "OpenSchema",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 4
+        },
+        {
+          "type": "variantArray",
+          "elements": [
+            {
+              "type": "empty"
+            },
+            {
+              "type": "empty"
+            },
+            {
+              "type": "bstr",
+              "text": "ChildT"
+            },
+            {
+              "type": "empty"
+            }
+          ]
+        }
+      ],
+      "bind": "sch_Columns_ChildT_54"
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "Errors",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "aerrs55"
+    },
+    {
+      "op": "invoke",
+      "target": "aerrs55",
+      "member": "Count",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "forEachItem",
+      "target": "aerrs55",
+      "bind": "ae56",
+      "maxItems": 8,
+      "body": [
+        {
+          "op": "invoke",
+          "target": "ae56",
+          "member": "Number",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae56",
+          "member": "NativeError",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae56",
+          "member": "SQLState",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae56",
+          "member": "Source",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae56",
+          "member": "Description",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae56",
+          "member": "HelpContext",
+          "kind": "propertyGet",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "aerrs55"
+    },
+    {
+      "op": "invoke",
+      "target": "sch_Columns_ChildT_54",
+      "member": "Fields",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "sfls57"
+    },
+    {
+      "op": "invoke",
+      "target": "sfls57",
+      "member": "Count",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "forEachItem",
+      "target": "sfls57",
+      "bind": "sf58",
+      "maxItems": 32,
+      "body": [
+        {
+          "op": "invoke",
+          "target": "sf58",
+          "member": "Name",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "sf58",
+          "member": "Type",
+          "kind": "propertyGet",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "loopUntil",
+      "target": "sch_Columns_ChildT_54",
+      "member": "EOF",
+      "maxIterations": 24,
+      "body": [
+        {
+          "op": "forEachItem",
+          "target": "sfls57",
+          "bind": "sfv59",
+          "maxItems": 32,
+          "body": [
+            {
+              "op": "invoke",
+              "target": "sfv59",
+              "member": "Value",
+              "kind": "propertyGet",
+              "args": []
+            }
+          ]
+        },
+        {
+          "op": "invoke",
+          "target": "sch_Columns_ChildT_54",
+          "member": "MoveNext",
+          "kind": "method",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "sfls57"
+    },
+    {
+      "op": "invoke",
+      "target": "sch_Columns_ChildT_54",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "sch_Columns_ChildT_54"
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "OpenSchema",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 4
+        },
+        {
+          "type": "variantArray",
+          "elements": [
+            {
+              "type": "empty"
+            },
+            {
+              "type": "empty"
+            },
+            {
+              "type": "bstr",
+              "text": "ChildT"
+            },
+            {
+              "type": "bstr",
+              "text": "Label"
+            }
+          ]
+        }
+      ],
+      "bind": "sch_Columns_ChildT_Label_60"
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "Errors",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "aerrs61"
+    },
+    {
+      "op": "invoke",
+      "target": "aerrs61",
+      "member": "Count",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "forEachItem",
+      "target": "aerrs61",
+      "bind": "ae62",
+      "maxItems": 8,
+      "body": [
+        {
+          "op": "invoke",
+          "target": "ae62",
+          "member": "Number",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae62",
+          "member": "NativeError",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae62",
+          "member": "SQLState",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae62",
+          "member": "Source",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae62",
+          "member": "Description",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae62",
+          "member": "HelpContext",
+          "kind": "propertyGet",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "aerrs61"
+    },
+    {
+      "op": "invoke",
+      "target": "sch_Columns_ChildT_Label_60",
+      "member": "Fields",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "sfls63"
+    },
+    {
+      "op": "invoke",
+      "target": "sfls63",
+      "member": "Count",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "forEachItem",
+      "target": "sfls63",
+      "bind": "sf64",
+      "maxItems": 32,
+      "body": [
+        {
+          "op": "invoke",
+          "target": "sf64",
+          "member": "Name",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "sf64",
+          "member": "Type",
+          "kind": "propertyGet",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "loopUntil",
+      "target": "sch_Columns_ChildT_Label_60",
+      "member": "EOF",
+      "maxIterations": 24,
+      "body": [
+        {
+          "op": "forEachItem",
+          "target": "sfls63",
+          "bind": "sfv65",
+          "maxItems": 32,
+          "body": [
+            {
+              "op": "invoke",
+              "target": "sfv65",
+              "member": "Value",
+              "kind": "propertyGet",
+              "args": []
+            }
+          ]
+        },
+        {
+          "op": "invoke",
+          "target": "sch_Columns_ChildT_Label_60",
+          "member": "MoveNext",
+          "kind": "method",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "sfls63"
+    },
+    {
+      "op": "invoke",
+      "target": "sch_Columns_ChildT_Label_60",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "sch_Columns_ChildT_Label_60"
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "OpenSchema",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 12
+        },
+        {
+          "type": "variantArray",
+          "elements": [
+            {
+              "type": "empty"
+            },
+            {
+              "type": "empty"
+            },
+            {
+              "type": "empty"
+            },
+            {
+              "type": "empty"
+            },
+            {
+              "type": "bstr",
+              "text": "ChildT"
+            }
+          ]
+        }
+      ],
+      "bind": "sch_Indexes_ChildT_66"
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "Errors",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "aerrs67"
+    },
+    {
+      "op": "invoke",
+      "target": "aerrs67",
+      "member": "Count",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "forEachItem",
+      "target": "aerrs67",
+      "bind": "ae68",
+      "maxItems": 8,
+      "body": [
+        {
+          "op": "invoke",
+          "target": "ae68",
+          "member": "Number",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae68",
+          "member": "NativeError",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae68",
+          "member": "SQLState",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae68",
+          "member": "Source",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae68",
+          "member": "Description",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae68",
+          "member": "HelpContext",
+          "kind": "propertyGet",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "aerrs67"
+    },
+    {
+      "op": "invoke",
+      "target": "sch_Indexes_ChildT_66",
+      "member": "Fields",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "sfls69"
+    },
+    {
+      "op": "invoke",
+      "target": "sfls69",
+      "member": "Count",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "forEachItem",
+      "target": "sfls69",
+      "bind": "sf70",
+      "maxItems": 32,
+      "body": [
+        {
+          "op": "invoke",
+          "target": "sf70",
+          "member": "Name",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "sf70",
+          "member": "Type",
+          "kind": "propertyGet",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "loopUntil",
+      "target": "sch_Indexes_ChildT_66",
+      "member": "EOF",
+      "maxIterations": 24,
+      "body": [
+        {
+          "op": "forEachItem",
+          "target": "sfls69",
+          "bind": "sfv71",
+          "maxItems": 32,
+          "body": [
+            {
+              "op": "invoke",
+              "target": "sfv71",
+              "member": "Value",
+              "kind": "propertyGet",
+              "args": []
+            }
+          ]
+        },
+        {
+          "op": "invoke",
+          "target": "sch_Indexes_ChildT_66",
+          "member": "MoveNext",
+          "kind": "method",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "sfls69"
+    },
+    {
+      "op": "invoke",
+      "target": "sch_Indexes_ChildT_66",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "sch_Indexes_ChildT_66"
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "OpenSchema",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 12
+        },
+        {
+          "type": "variantArray",
+          "elements": [
+            {
+              "type": "empty"
+            },
+            {
+              "type": "empty"
+            },
+            {
+              "type": "bstr",
+              "text": "IX_Label2"
+            },
+            {
+              "type": "empty"
+            },
+            {
+              "type": "bstr",
+              "text": "ChildT"
+            }
+          ]
+        }
+      ],
+      "bind": "sch_Indexes_ChildT_IX2_72"
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "Errors",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "aerrs73"
+    },
+    {
+      "op": "invoke",
+      "target": "aerrs73",
+      "member": "Count",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "forEachItem",
+      "target": "aerrs73",
+      "bind": "ae74",
+      "maxItems": 8,
+      "body": [
+        {
+          "op": "invoke",
+          "target": "ae74",
+          "member": "Number",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae74",
+          "member": "NativeError",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae74",
+          "member": "SQLState",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae74",
+          "member": "Source",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae74",
+          "member": "Description",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae74",
+          "member": "HelpContext",
+          "kind": "propertyGet",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "aerrs73"
+    },
+    {
+      "op": "invoke",
+      "target": "sch_Indexes_ChildT_IX2_72",
+      "member": "Fields",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "sfls75"
+    },
+    {
+      "op": "invoke",
+      "target": "sfls75",
+      "member": "Count",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "forEachItem",
+      "target": "sfls75",
+      "bind": "sf76",
+      "maxItems": 32,
+      "body": [
+        {
+          "op": "invoke",
+          "target": "sf76",
+          "member": "Name",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "sf76",
+          "member": "Type",
+          "kind": "propertyGet",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "loopUntil",
+      "target": "sch_Indexes_ChildT_IX2_72",
+      "member": "EOF",
+      "maxIterations": 24,
+      "body": [
+        {
+          "op": "forEachItem",
+          "target": "sfls75",
+          "bind": "sfv77",
+          "maxItems": 32,
+          "body": [
+            {
+              "op": "invoke",
+              "target": "sfv77",
+              "member": "Value",
+              "kind": "propertyGet",
+              "args": []
+            }
+          ]
+        },
+        {
+          "op": "invoke",
+          "target": "sch_Indexes_ChildT_IX2_72",
+          "member": "MoveNext",
+          "kind": "method",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "sfls75"
+    },
+    {
+      "op": "invoke",
+      "target": "sch_Indexes_ChildT_IX2_72",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "sch_Indexes_ChildT_IX2_72"
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "OpenSchema",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 27
+        },
+        {
+          "type": "variantArray",
+          "elements": [
+            {
+              "type": "empty"
+            },
+            {
+              "type": "empty"
+            },
+            {
+              "type": "bstr",
+              "text": "ParentT"
+            },
+            {
+              "type": "empty"
+            },
+            {
+              "type": "empty"
+            },
+            {
+              "type": "empty"
+            }
+          ]
+        }
+      ],
+      "bind": "sch_ForeignKeys_PK_ParentT_78"
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "Errors",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "aerrs79"
+    },
+    {
+      "op": "invoke",
+      "target": "aerrs79",
+      "member": "Count",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "forEachItem",
+      "target": "aerrs79",
+      "bind": "ae80",
+      "maxItems": 8,
+      "body": [
+        {
+          "op": "invoke",
+          "target": "ae80",
+          "member": "Number",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae80",
+          "member": "NativeError",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae80",
+          "member": "SQLState",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae80",
+          "member": "Source",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae80",
+          "member": "Description",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae80",
+          "member": "HelpContext",
+          "kind": "propertyGet",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "aerrs79"
+    },
+    {
+      "op": "invoke",
+      "target": "sch_ForeignKeys_PK_ParentT_78",
+      "member": "Fields",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "sfls81"
+    },
+    {
+      "op": "invoke",
+      "target": "sfls81",
+      "member": "Count",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "forEachItem",
+      "target": "sfls81",
+      "bind": "sf82",
+      "maxItems": 32,
+      "body": [
+        {
+          "op": "invoke",
+          "target": "sf82",
+          "member": "Name",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "sf82",
+          "member": "Type",
+          "kind": "propertyGet",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "loopUntil",
+      "target": "sch_ForeignKeys_PK_ParentT_78",
+      "member": "EOF",
+      "maxIterations": 24,
+      "body": [
+        {
+          "op": "forEachItem",
+          "target": "sfls81",
+          "bind": "sfv83",
+          "maxItems": 32,
+          "body": [
+            {
+              "op": "invoke",
+              "target": "sfv83",
+              "member": "Value",
+              "kind": "propertyGet",
+              "args": []
+            }
+          ]
+        },
+        {
+          "op": "invoke",
+          "target": "sch_ForeignKeys_PK_ParentT_78",
+          "member": "MoveNext",
+          "kind": "method",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "sfls81"
+    },
+    {
+      "op": "invoke",
+      "target": "sch_ForeignKeys_PK_ParentT_78",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "sch_ForeignKeys_PK_ParentT_78"
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "OpenSchema",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 27
+        },
+        {
+          "type": "variantArray",
+          "elements": [
+            {
+              "type": "empty"
+            },
+            {
+              "type": "empty"
+            },
+            {
+              "type": "empty"
+            },
+            {
+              "type": "empty"
+            },
+            {
+              "type": "empty"
+            },
+            {
+              "type": "bstr",
+              "text": "ChildT"
+            }
+          ]
+        }
+      ],
+      "bind": "sch_ForeignKeys_FK_ChildT_84"
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "Errors",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "aerrs85"
+    },
+    {
+      "op": "invoke",
+      "target": "aerrs85",
+      "member": "Count",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "forEachItem",
+      "target": "aerrs85",
+      "bind": "ae86",
+      "maxItems": 8,
+      "body": [
+        {
+          "op": "invoke",
+          "target": "ae86",
+          "member": "Number",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae86",
+          "member": "NativeError",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae86",
+          "member": "SQLState",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae86",
+          "member": "Source",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae86",
+          "member": "Description",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae86",
+          "member": "HelpContext",
+          "kind": "propertyGet",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "aerrs85"
+    },
+    {
+      "op": "invoke",
+      "target": "sch_ForeignKeys_FK_ChildT_84",
+      "member": "Fields",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "sfls87"
+    },
+    {
+      "op": "invoke",
+      "target": "sfls87",
+      "member": "Count",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "forEachItem",
+      "target": "sfls87",
+      "bind": "sf88",
+      "maxItems": 32,
+      "body": [
+        {
+          "op": "invoke",
+          "target": "sf88",
+          "member": "Name",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "sf88",
+          "member": "Type",
+          "kind": "propertyGet",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "loopUntil",
+      "target": "sch_ForeignKeys_FK_ChildT_84",
+      "member": "EOF",
+      "maxIterations": 24,
+      "body": [
+        {
+          "op": "forEachItem",
+          "target": "sfls87",
+          "bind": "sfv89",
+          "maxItems": 32,
+          "body": [
+            {
+              "op": "invoke",
+              "target": "sfv89",
+              "member": "Value",
+              "kind": "propertyGet",
+              "args": []
+            }
+          ]
+        },
+        {
+          "op": "invoke",
+          "target": "sch_ForeignKeys_FK_ChildT_84",
+          "member": "MoveNext",
+          "kind": "method",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "sfls87"
+    },
+    {
+      "op": "invoke",
+      "target": "sch_ForeignKeys_FK_ChildT_84",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "sch_ForeignKeys_FK_ChildT_84"
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "OpenSchema",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 28
+        },
+        {
+          "type": "variantArray",
+          "elements": [
+            {
+              "type": "empty"
+            },
+            {
+              "type": "empty"
+            },
+            {
+              "type": "bstr",
+              "text": "ParentT"
+            }
+          ]
+        }
+      ],
+      "bind": "sch_PrimaryKeys_ParentT_90"
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "Errors",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "aerrs91"
+    },
+    {
+      "op": "invoke",
+      "target": "aerrs91",
+      "member": "Count",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "forEachItem",
+      "target": "aerrs91",
+      "bind": "ae92",
+      "maxItems": 8,
+      "body": [
+        {
+          "op": "invoke",
+          "target": "ae92",
+          "member": "Number",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae92",
+          "member": "NativeError",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae92",
+          "member": "SQLState",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae92",
+          "member": "Source",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae92",
+          "member": "Description",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae92",
+          "member": "HelpContext",
+          "kind": "propertyGet",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "aerrs91"
+    },
+    {
+      "op": "invoke",
+      "target": "sch_PrimaryKeys_ParentT_90",
+      "member": "Fields",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "sfls93"
+    },
+    {
+      "op": "invoke",
+      "target": "sfls93",
+      "member": "Count",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "forEachItem",
+      "target": "sfls93",
+      "bind": "sf94",
+      "maxItems": 32,
+      "body": [
+        {
+          "op": "invoke",
+          "target": "sf94",
+          "member": "Name",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "sf94",
+          "member": "Type",
+          "kind": "propertyGet",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "loopUntil",
+      "target": "sch_PrimaryKeys_ParentT_90",
+      "member": "EOF",
+      "maxIterations": 24,
+      "body": [
+        {
+          "op": "forEachItem",
+          "target": "sfls93",
+          "bind": "sfv95",
+          "maxItems": 32,
+          "body": [
+            {
+              "op": "invoke",
+              "target": "sfv95",
+              "member": "Value",
+              "kind": "propertyGet",
+              "args": []
+            }
+          ]
+        },
+        {
+          "op": "invoke",
+          "target": "sch_PrimaryKeys_ParentT_90",
+          "member": "MoveNext",
+          "kind": "method",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "sfls93"
+    },
+    {
+      "op": "invoke",
+      "target": "sch_PrimaryKeys_ParentT_90",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "sch_PrimaryKeys_ParentT_90"
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "OpenSchema",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 28
+        },
+        {
+          "type": "variantArray",
+          "elements": [
+            {
+              "type": "empty"
+            },
+            {
+              "type": "empty"
+            },
+            {
+              "type": "bstr",
+              "text": "ChildT"
+            }
+          ]
+        }
+      ],
+      "bind": "sch_PrimaryKeys_ChildT_96"
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "Errors",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "aerrs97"
+    },
+    {
+      "op": "invoke",
+      "target": "aerrs97",
+      "member": "Count",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "forEachItem",
+      "target": "aerrs97",
+      "bind": "ae98",
+      "maxItems": 8,
+      "body": [
+        {
+          "op": "invoke",
+          "target": "ae98",
+          "member": "Number",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae98",
+          "member": "NativeError",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae98",
+          "member": "SQLState",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae98",
+          "member": "Source",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae98",
+          "member": "Description",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae98",
+          "member": "HelpContext",
+          "kind": "propertyGet",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "aerrs97"
+    },
+    {
+      "op": "invoke",
+      "target": "sch_PrimaryKeys_ChildT_96",
+      "member": "Fields",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "sfls99"
+    },
+    {
+      "op": "invoke",
+      "target": "sfls99",
+      "member": "Count",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "forEachItem",
+      "target": "sfls99",
+      "bind": "sf100",
+      "maxItems": 32,
+      "body": [
+        {
+          "op": "invoke",
+          "target": "sf100",
+          "member": "Name",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "sf100",
+          "member": "Type",
+          "kind": "propertyGet",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "loopUntil",
+      "target": "sch_PrimaryKeys_ChildT_96",
+      "member": "EOF",
+      "maxIterations": 24,
+      "body": [
+        {
+          "op": "forEachItem",
+          "target": "sfls99",
+          "bind": "sfv101",
+          "maxItems": 32,
+          "body": [
+            {
+              "op": "invoke",
+              "target": "sfv101",
+              "member": "Value",
+              "kind": "propertyGet",
+              "args": []
+            }
+          ]
+        },
+        {
+          "op": "invoke",
+          "target": "sch_PrimaryKeys_ChildT_96",
+          "member": "MoveNext",
+          "kind": "method",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "sfls99"
+    },
+    {
+      "op": "invoke",
+      "target": "sch_PrimaryKeys_ChildT_96",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "sch_PrimaryKeys_ChildT_96"
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "OpenSchema",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 20
+        },
+        {
+          "type": "variantArray",
+          "elements": [
+            {
+              "type": "empty"
+            },
+            {
+              "type": "empty"
+            },
+            {
+              "type": "empty"
+            },
+            {
+              "type": "empty"
+            },
+            {
+              "type": "empty"
+            }
+          ]
+        }
+      ],
+      "bind": "sch_Err_Tables_TooMany_102"
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "Errors",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "aerrs103"
+    },
+    {
+      "op": "invoke",
+      "target": "aerrs103",
+      "member": "Count",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "forEachItem",
+      "target": "aerrs103",
+      "bind": "ae104",
+      "maxItems": 8,
+      "body": [
+        {
+          "op": "invoke",
+          "target": "ae104",
+          "member": "Number",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae104",
+          "member": "NativeError",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae104",
+          "member": "SQLState",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae104",
+          "member": "Source",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae104",
+          "member": "Description",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae104",
+          "member": "HelpContext",
+          "kind": "propertyGet",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "aerrs103"
+    },
+    {
+      "op": "invoke",
+      "target": "sch_Err_Tables_TooMany_102",
+      "member": "Fields",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "sfls105"
+    },
+    {
+      "op": "invoke",
+      "target": "sfls105",
+      "member": "Count",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "forEachItem",
+      "target": "sfls105",
+      "bind": "sf106",
+      "maxItems": 32,
+      "body": [
+        {
+          "op": "invoke",
+          "target": "sf106",
+          "member": "Name",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "sf106",
+          "member": "Type",
+          "kind": "propertyGet",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "loopUntil",
+      "target": "sch_Err_Tables_TooMany_102",
+      "member": "EOF",
+      "maxIterations": 24,
+      "body": [
+        {
+          "op": "forEachItem",
+          "target": "sfls105",
+          "bind": "sfv107",
+          "maxItems": 32,
+          "body": [
+            {
+              "op": "invoke",
+              "target": "sfv107",
+              "member": "Value",
+              "kind": "propertyGet",
+              "args": []
+            }
+          ]
+        },
+        {
+          "op": "invoke",
+          "target": "sch_Err_Tables_TooMany_102",
+          "member": "MoveNext",
+          "kind": "method",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "sfls105"
+    },
+    {
+      "op": "invoke",
+      "target": "sch_Err_Tables_TooMany_102",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "sch_Err_Tables_TooMany_102"
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "OpenSchema",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 20
+        },
+        {
+          "type": "variantArray",
+          "elements": [
+            {
+              "type": "empty"
+            },
+            {
+              "type": "empty"
+            },
+            {
+              "type": "i4",
+              "value": 999
+            },
+            {
+              "type": "empty"
+            }
+          ]
+        }
+      ],
+      "bind": "sch_Err_Tables_WrongType_108"
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "Errors",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "aerrs109"
+    },
+    {
+      "op": "invoke",
+      "target": "aerrs109",
+      "member": "Count",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "forEachItem",
+      "target": "aerrs109",
+      "bind": "ae110",
+      "maxItems": 8,
+      "body": [
+        {
+          "op": "invoke",
+          "target": "ae110",
+          "member": "Number",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae110",
+          "member": "NativeError",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae110",
+          "member": "SQLState",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae110",
+          "member": "Source",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae110",
+          "member": "Description",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae110",
+          "member": "HelpContext",
+          "kind": "propertyGet",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "aerrs109"
+    },
+    {
+      "op": "invoke",
+      "target": "sch_Err_Tables_WrongType_108",
+      "member": "Fields",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "sfls111"
+    },
+    {
+      "op": "invoke",
+      "target": "sfls111",
+      "member": "Count",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "forEachItem",
+      "target": "sfls111",
+      "bind": "sf112",
+      "maxItems": 32,
+      "body": [
+        {
+          "op": "invoke",
+          "target": "sf112",
+          "member": "Name",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "sf112",
+          "member": "Type",
+          "kind": "propertyGet",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "loopUntil",
+      "target": "sch_Err_Tables_WrongType_108",
+      "member": "EOF",
+      "maxIterations": 24,
+      "body": [
+        {
+          "op": "forEachItem",
+          "target": "sfls111",
+          "bind": "sfv113",
+          "maxItems": 32,
+          "body": [
+            {
+              "op": "invoke",
+              "target": "sfv113",
+              "member": "Value",
+              "kind": "propertyGet",
+              "args": []
+            }
+          ]
+        },
+        {
+          "op": "invoke",
+          "target": "sch_Err_Tables_WrongType_108",
+          "member": "MoveNext",
+          "kind": "method",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "sfls111"
+    },
+    {
+      "op": "invoke",
+      "target": "sch_Err_Tables_WrongType_108",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "sch_Err_Tables_WrongType_108"
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "OpenSchema",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 9999
+        },
+        {
+          "type": "variantArray",
+          "elements": [
+            {
+              "type": "empty"
+            }
+          ]
+        }
+      ],
+      "bind": "sch_Err_Unsupported_9999_114"
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "Errors",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "aerrs115"
+    },
+    {
+      "op": "invoke",
+      "target": "aerrs115",
+      "member": "Count",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "forEachItem",
+      "target": "aerrs115",
+      "bind": "ae116",
+      "maxItems": 8,
+      "body": [
+        {
+          "op": "invoke",
+          "target": "ae116",
+          "member": "Number",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae116",
+          "member": "NativeError",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae116",
+          "member": "SQLState",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae116",
+          "member": "Source",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae116",
+          "member": "Description",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ae116",
+          "member": "HelpContext",
+          "kind": "propertyGet",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "aerrs115"
+    },
+    {
+      "op": "invoke",
+      "target": "sch_Err_Unsupported_9999_114",
+      "member": "Fields",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "sfls117"
+    },
+    {
+      "op": "invoke",
+      "target": "sfls117",
+      "member": "Count",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "forEachItem",
+      "target": "sfls117",
+      "bind": "sf118",
+      "maxItems": 32,
+      "body": [
+        {
+          "op": "invoke",
+          "target": "sf118",
+          "member": "Name",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "sf118",
+          "member": "Type",
+          "kind": "propertyGet",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "loopUntil",
+      "target": "sch_Err_Unsupported_9999_114",
+      "member": "EOF",
+      "maxIterations": 24,
+      "body": [
+        {
+          "op": "forEachItem",
+          "target": "sfls117",
+          "bind": "sfv119",
+          "maxItems": 32,
+          "body": [
+            {
+              "op": "invoke",
+              "target": "sfv119",
+              "member": "Value",
+              "kind": "propertyGet",
+              "args": []
+            }
+          ]
+        },
+        {
+          "op": "invoke",
+          "target": "sch_Err_Unsupported_9999_114",
+          "member": "MoveNext",
+          "kind": "method",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "sfls117"
+    },
+    {
+      "op": "invoke",
+      "target": "sch_Err_Unsupported_9999_114",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "sch_Err_Unsupported_9999_114"
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "cn"
+    },
+    {
+      "op": "observeFiles",
+      "label": "after-adox",
+      "keep": false,
+      "pageSize": 4096
+    },
+    {
+      "op": "nativeOpen",
+      "bind": "pg120",
+      "file": "work:adox-live.accdb",
+      "access": 2147483648,
+      "share": 7,
+      "disposition": 3
+    },
+    {
+      "op": "nativeRead",
+      "handle": "pg120",
+      "offset": 0,
+      "count": 524288,
+      "keep": true
+    },
+    {
+      "op": "nativeClose",
+      "handle": "pg120"
+    },
+    {
+      "op": "create",
+      "progId": "DAO.DBEngine.120",
+      "bind": "eng2"
+    },
+    {
+      "op": "invoke",
+      "target": "eng2",
+      "member": "OpenDatabase",
+      "kind": "method",
+      "args": [
+        {
+          "type": "outputPath",
+          "fileName": "adox-live.accdb"
+        },
+        {
+          "type": "bool",
+          "value": false
+        },
+        {
+          "type": "bool",
+          "value": true
+        }
+      ],
+      "bind": "db2"
+    },
+    {
+      "op": "invoke",
+      "target": "db2",
+      "member": "TableDefs",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "tds2"
+    },
+    {
+      "op": "invoke",
+      "target": "tds2",
+      "member": "Item",
+      "kind": "methodOrGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "ChildT"
+        }
+      ],
+      "bind": "tdc2"
+    },
+    {
+      "op": "invoke",
+      "target": "tdc2",
+      "member": "Fields",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "flds2"
+    },
+    {
+      "op": "invoke",
+      "target": "flds2",
+      "member": "Count",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "forEachItem",
+      "target": "flds2",
+      "bind": "fl2",
+      "maxItems": 16,
+      "body": [
+        {
+          "op": "invoke",
+          "target": "fl2",
+          "member": "Name",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "fl2",
+          "member": "Type",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "fl2",
+          "member": "Required",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "fl2",
+          "member": "DefaultValue",
+          "kind": "propertyGet",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "flds2"
+    },
+    {
+      "op": "invoke",
+      "target": "tdc2",
+      "member": "Indexes",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "ixs2"
+    },
+    {
+      "op": "invoke",
+      "target": "ixs2",
+      "member": "Count",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "forEachItem",
+      "target": "ixs2",
+      "bind": "ixx2",
+      "maxItems": 16,
+      "body": [
+        {
+          "op": "invoke",
+          "target": "ixx2",
+          "member": "Name",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ixx2",
+          "member": "Primary",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "ixx2",
+          "member": "Unique",
+          "kind": "propertyGet",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "ixs2"
+    },
+    {
+      "op": "release",
+      "target": "tdc2"
+    },
+    {
+      "op": "release",
+      "target": "tds2"
+    },
+    {
+      "op": "invoke",
+      "target": "db2",
+      "member": "Relations",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "rels2"
+    },
+    {
+      "op": "invoke",
+      "target": "rels2",
+      "member": "Count",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "forEachItem",
+      "target": "rels2",
+      "bind": "rl2",
+      "maxItems": 16,
+      "body": [
+        {
+          "op": "invoke",
+          "target": "rl2",
+          "member": "Name",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "rl2",
+          "member": "Table",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "rl2",
+          "member": "ForeignTable",
+          "kind": "propertyGet",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "rels2"
+    },
+    {
+      "op": "invoke",
+      "target": "db2",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT CID, PID, Label, ColNull, ColReq FROM ChildT ORDER BY CID"
+        },
+        {
+          "type": "i4",
+          "value": 4
+        }
+      ],
+      "bind": "rs2"
+    },
+    {
+      "op": "loopUntil",
+      "target": "rs2",
+      "member": "EOF",
+      "maxIterations": 10,
+      "body": [
+        {
+          "op": "invoke",
+          "target": "rs2",
+          "member": "Fields",
+          "kind": "propertyGet",
+          "args": [],
+          "bind": "flds"
+        },
+        {
+          "op": "forEachItem",
+          "target": "flds",
+          "bind": "f",
+          "maxItems": 10,
+          "body": [
+            {
+              "op": "invoke",
+              "target": "f",
+              "member": "Value",
+              "kind": "propertyGet",
+              "args": []
+            }
+          ]
+        },
+        {
+          "op": "release",
+          "target": "flds"
+        },
+        {
+          "op": "invoke",
+          "target": "rs2",
+          "member": "MoveNext",
+          "kind": "method",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "rs2",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "rs2"
+    },
+    {
+      "op": "invoke",
+      "target": "db2",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "db2"
+    },
+    {
+      "op": "release",
+      "target": "eng2"
+    },
+    {
+      "op": "observeFiles",
+      "label": "after-reopen",
+      "keep": true
+    }
+  ]
+}

@@ -1,0 +1,30 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-oleaut-locale-corpus/oleaut-strings-strconv-and-record-byref",
+  "bookRefs": [
+    "P1.1",
+    "R-EXPR-1",
+    "R-STRING-1",
+    "M-07"
+  ],
+  "description": "Direct Windows 11 x64 kernel32.dll LCMapStringEx (Turkish dotted/dotless I, German eszett, Japanese width/kana, combining marks, embedded NUL, surrogate pairs) and WideCharToMultiByte/MultiByteToWideChar across code pages 1252, 1254, 932, 65001 paired with ACE 16 SQL UCase/LCase/StrConv/Asc/AscW/Chr/ChrW/Len/InStr/StrComp, plus direct oleaut32.dll VT_BYREF arithmetic/comparison, SafeArrayCopy/Redim/Destroy, and VariantClear edge cases.",
+  "callerSurface": "oleaut-locale/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "nativeApiProbe",
+    "modules"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {
+      "op": "nativeApiProbe",
+      "surface": "oleaut-locale",
+      "scenario": "strings-strconv-and-record-byref"
+    },
+    {
+      "op": "observeModules",
+      "label": "after-oleaut-strings-byref"
+    }
+  ]
+}

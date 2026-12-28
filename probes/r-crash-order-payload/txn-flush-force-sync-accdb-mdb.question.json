@@ -1,0 +1,42 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-crash-order-payload/txn-flush-force-sync-accdb-mdb",
+  "bookRefs": [
+    "P0.6",
+    "R-TXN-1",
+    "TXN-FLUSH-FORCE",
+    "TXN-FLUSH-COMMIT",
+    "R-CRASH-1"
+  ],
+  "description": "TXN-FLUSH-FORCE matrix across both ACCDB (dbVersion120=128) and Jet 4 MDB (dbVersion40=64): tests DBEngine.SetOption(dbUserCommitSync=58, -1/0/Yes/No) crossed with CommitTrans() vs CommitTrans(dbForceOSFlush=1), recording ETW Microsoft-Windows-Kernel-File write/flush/PWRITE timing relative to call-return fences, immediate TerminateProcess durability, before/after page diffs, and independent reopen verification (keep: true).",
+  "callerSurface": "crash-payload/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "nativeApiProbe",
+    "modules",
+    "etwFileIo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {
+      "op": "observeFiles",
+      "label": "before",
+      "keep": false
+    },
+    {
+      "op": "nativeApiProbe",
+      "surface": "crash-payload",
+      "scenario": "txn-flush-force-sync"
+    },
+    {
+      "op": "observeFiles",
+      "label": "after",
+      "keep": true
+    },
+    {
+      "op": "observeModules",
+      "label": "after-txn-flush-force-sync"
+    }
+  ]
+}
