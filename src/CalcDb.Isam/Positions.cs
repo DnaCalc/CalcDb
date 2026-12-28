@@ -410,6 +410,29 @@ public sealed class PositionState<T> where T : struct
         return true;
     }
 
+    /// <summary>
+    /// Position directly on a caller-validated occurrence in O(1), clearing deleted anchors and optionally NoMatch
+    /// (Wave 1 perf: avoids O(distance) MoveFirst+Move walks over already-observed OccurrenceStore rows).
+    /// </summary>
+    public bool JumpTo(T occurrence, bool preserveNoMatch = false)
+    {
+        if (Tag == PositionTag.Empty && _source.Next(null) is null)
+        {
+            return false;
+        }
+        if (!preserveNoMatch)
+        {
+            NoMatch = false;
+        }
+        _deletedAnchor = null;
+        _deletedAnchorAtSuccessor = false;
+        _deletedAnchorLostToBof = false;
+        _beforeFromDeletedRetreat = false;
+        Tag = PositionTag.At;
+        Current = occurrence;
+        return true;
+    }
+
     public MoveOutcome MoveFirst()
     {
         if (ForwardOnly)

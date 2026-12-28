@@ -321,6 +321,36 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
     /// <summary>Current position tag for DAO-level named refusals.</summary>
     public PositionTag PositionTag => _position.Tag;
 
+    /// <summary>True when the underlying occurrence store is complete AND end observation has succeeded cleanly.</summary>
+    public bool IsEndObserved => _store.Complete
+        && _reachedEnd
+        && _stickyFetchFailure is null
+        && !((_producer as IPendingWhereSource)?.HasPausedFailure ?? false);
+
+    /// <summary>Current observed 0-based ordinal when positioned on a row, or null at BOF/EOF/empty.</summary>
+    public int? CurrentOrdinal => _position.Tag == PositionTag.At ? _position.Current : null;
+
+    /// <summary>
+    /// Position directly in O(1) on an already-observed occurrence ordinal (Wave 1 perf: COM-01/COM-07/COM-08).
+    /// Returns false when the ordinal is outside the observed prefix or special failure/forward-only rules apply.
+    /// </summary>
+    public bool TryJumpToObserved(int ordinal, bool preserveNoMatch = false)
+    {
+        if (_stickyFetchFailure is not null
+            || _unionRowMoveFailures is { Count: > 0 }
+            || _position.ForwardOnly
+            || _position.Tag is PositionTag.CloneRequeried or PositionTag.Empty
+            || ordinal < 0
+            || ordinal >= _store.ObservedCount
+            || (ordinal > 0 && !_store.FirstMoveDone && !_store.Complete))
+        {
+            return false;
+        }
+        FetchFailure = null;
+        _moved = true;
+        return _position.JumpTo(ordinal, preserveNoMatch);
+    }
+
     internal bool PrepareCurrentTupleRow(int sourceIndex, out RowId? rowId)
     {
         if (_position.Current is not int ordinal)
@@ -1121,6 +1151,17 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         }
         FetchFailure = null;
         _moved = true;
+        if (_position.Tag == PositionTag.At
+            && _position.Current is int cur
+            && rows != 0
+            && !(_position.ForwardOnly && rows < 0)
+            && _store.FirstMoveDone
+            && rows >= -(long)cur
+            && rows < (long)_store.ObservedCount - cur)
+        {
+            _position.JumpTo((int)(cur + rows));
+            return MoveOutcome.Moved;
+        }
         PositionTag savedTag = _position.Tag;
         int? savedCurrent = _position.Current;
         MoveOutcome outcome = _position.Move(rows);
