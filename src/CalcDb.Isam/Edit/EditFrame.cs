@@ -5198,11 +5198,16 @@ public sealed class EditFrame : IDisposable
         // Acquire initial row locks on every cascade target before opening the OperationFrame.
         // In-process lock conflict on a cascade child row is not recorded (only cross-process is:
         // r-fix-cat-txn/txn-xproc-cascade-delete-vs-pending-child-edit-final), so refuse by name rather than emitting 3188.
+        var batchFootprintSet = new HashSet<LockResource>(footprint.Length + cascades.Count);
+        for (int fi = 0; fi < footprint.Length; fi++)
+        {
+            batchFootprintSet.Add(footprint[fi]);
+        }
         List<LockResource> childRowLocks = [];
         foreach (CascadeStep step in cascades)
         {
             LockResource rowLock = TableFootprints.Row(step.TargetRow);
-            if (!footprint.Contains(rowLock) && !childRowLocks.Contains(rowLock))
+            if (batchFootprintSet.Add(rowLock))
             {
                 childRowLocks.Add(rowLock);
             }
@@ -5221,6 +5226,7 @@ public sealed class EditFrame : IDisposable
 
         var parentChange = new AcceptedRowChange(parentSemantics, parentKind, parentOriginal, parentValues, parentAssigned, parentTicket, parentCompiled);
         List<LockResource> batchFootprint = [.. footprint];
+        List<LockResource> extraScratch = [];
         List<Action>? postCommitActions = null;
         UpdateOutcome? companionFailure = null;
         try
@@ -5256,15 +5262,29 @@ public sealed class EditFrame : IDisposable
                     {
                         return new AcceptOutcome(false, null, MutationOpen.Publication, $"cascade {step.Kind} on {childCtx.Semantics.TableName} row {step.TargetRow}: {childCompiled.NotWritten}");
                     }
-                    LockResource[] extra = [.. childPhysical.Footprint.Where(r => !batchFootprint.Contains(r))];
-                    if (extra.Length > 0)
+                    extraScratch.Clear();
+                    IReadOnlyList<LockResource> childFp = childPhysical.Footprint;
+                    for (int ci = 0; ci < childFp.Count; ci++)
                     {
+                        LockResource res = childFp[ci];
+                        if (!batchFootprintSet.Contains(res) && !extraScratch.Contains(res))
+                        {
+                            extraScratch.Add(res);
+                        }
+                    }
+                    if (extraScratch.Count > 0)
+                    {
+                        LockResource[] extra = [.. extraScratch];
                         LockAcquisition got = _workspace.Lock(file, extra, held);
                         if (got.Conflict is { } conflict)
                         {
                             return new AcceptOutcome(false, null, MutationOpen.Conflict, $"in-process lock conflict on cascade child page {conflict.Resource.Page} ({conflict.Resource.Purpose}) held by locker {conflict.Holder.Value} is not recorded");
                         }
-                        batchFootprint.AddRange(extra);
+                        for (int ei = 0; ei < extra.Length; ei++)
+                        {
+                            batchFootprintSet.Add(extra[ei]);
+                            batchFootprint.Add(extra[ei]);
+                        }
                     }
                     NativeValue[] childValues = step.NewValues ?? [];
                     var childChange = new AcceptedRowChange(

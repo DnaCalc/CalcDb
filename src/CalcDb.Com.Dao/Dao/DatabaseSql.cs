@@ -2083,6 +2083,141 @@ internal static class ActionRoute
             || (MatchesPk(right, pkName) && IsNonNullLiteral(left));
     }
 
+    /// <summary>
+    /// O(log N) indexed target-page resolution for <see cref="TryPrepareUpdateLocks"/> when <c>plan.Where</c> is a pure
+    /// integral equality against a leading non-<c>IgnoreNulls</c> LONG index column (COM-04 / SQL-11; W-01/perf Wave 8).
+    /// Returns <see langword="true"/> when the index seek resolved target pages (or <paramref name="deferToExecutor"/>
+    /// requested deferring a predicate failure); returns <see langword="false"/> to fall back to the cursor scan.
+    /// </summary>
+    private static bool TryCollectIndexedUpdateTargetPages(
+        DatabaseObject database,
+        BoundAction plan,
+        IReadOnlyList<NativeVariant?>? values,
+        bool stopAtFirstMatch,
+        HashSet<ulong> targetPages,
+        out bool deferToExecutor)
+    {
+        deferToExecutor = false;
+        const int parameterSlot0 = 1 << 20; // Matches CalcDb.Sql.BoundSelect.ParameterSlot0.
+        int paramCount = values?.Count ?? 0;
+        if (plan.Where is null
+            || !plan.Where.TryGetSimpleFieldConstantOrParamEquality(
+                parameterSlot0,
+                parameterSlot0 + paramCount,
+                out ColumnBinding eqField,
+                out NativeVariant constVal,
+                out int paramIdx,
+                out bool isConstant,
+                out bool rhsDeclaredIntegral)
+            || eqField.Source != 0
+            || eqField.Column is not { TypeCode: NativeTypes.Long, CalculatedResultType: null })
+        {
+            return false;
+        }
+        NativeVariant rhs;
+        if (isConstant)
+        {
+            rhs = constVal;
+        }
+        else if (values is not null && (uint)paramIdx < (uint)values.Count && values[paramIdx] is { } pVal)
+        {
+            rhs = pVal;
+        }
+        else
+        {
+            return false;
+        }
+        if (rhs.Vt != (ushort)VarType.I4
+            && !((isConstant || rhsDeclaredIntegral) && rhs.Vt is (ushort)VarType.I2 or (ushort)VarType.UI1))
+        {
+            return false;
+        }
+        int keyVal = rhs.Vt == (ushort)VarType.I4
+            ? (int)rhs.Int64
+            : rhs.Vt == (ushort)VarType.I2
+                ? (short)rhs.Int64
+                : (byte)rhs.Int64;
+
+        IndexDescriptorRules idxRules = FormatDescriptor.Jet4Family.IndexDescriptor;
+        PhysicalIndex? bestPi = null;
+        bool bestIsUniqueSingle = false;
+        foreach (PhysicalIndex pi in plan.TargetTable.PhysicalIndexes)
+        {
+            if (pi.Columns.Count > 0
+                && pi.Columns[0].PhysicalNumber == eqField.Column.PhysicalNumber
+                && !pi.IgnoreNulls(idxRules))
+            {
+                bool isUniqueSingle = pi.Columns.Count == 1 && pi.Unique(idxRules);
+                if (bestPi is null
+                    || (isUniqueSingle && !bestIsUniqueSingle)
+                    || (isUniqueSingle == bestIsUniqueSingle && pi.Columns.Count < bestPi.Columns.Count))
+                {
+                    bestPi = pi;
+                    bestIsUniqueSingle = isUniqueSingle;
+                }
+            }
+        }
+        if (bestPi is null
+            || IndexKeys.CodecFor(eqField.Column, out _, bestPi.Columns[0].Ascending) is not { } longCodec)
+        {
+            return false;
+        }
+        IndexNavigator? nav = database.Sql.OpenIndex(plan.TargetTable, bestPi, out string? indexFail);
+        if (indexFail is not null || nav is null)
+        {
+            return false;
+        }
+        if (database.Session.HasExternalLockFile && !stopAtFirstMatch)
+        {
+            return false;
+        }
+        Span<byte> keyBuf = stackalloc byte[16];
+        if (!IndexKeys.TryWriteField(keyBuf, longCodec, bestPi.Columns[0].Ascending, new KeyValue(KeyValueKind.Integer, Integer: keyVal), out int keyLen))
+        {
+            return false;
+        }
+        ReadOnlySpan<byte> prefix = keyBuf[..keyLen];
+        List<RowId> hits = [];
+        if (!nav.TryCollectPrefix(prefix, hits, exactKey: false, excludeSelf: null, stopAfterFirst: false, out _))
+        {
+            return false;
+        }
+        if (hits.Count == 0)
+        {
+            return true;
+        }
+        using RowReader? reader = database.Sql.OpenRows(plan.TargetTable, out _);
+        if (reader is null)
+        {
+            return false;
+        }
+        var rowAdapter = new UpdatePredicateRow(reader, values);
+        for (int i = 0; i < hits.Count; i++)
+        {
+            RowId rowId = hits[i];
+            reader.Position(rowId);
+            RowTest verdict = plan.Where.Test(rowAdapter);
+            if (verdict == RowTest.Failed)
+            {
+                if (!plan.Where.LastFailure!.IsNotModelled && plan.Where.LastFailure.Number == 3167)
+                {
+                    continue;
+                }
+                deferToExecutor = true;
+                return true;
+            }
+            if (verdict == RowTest.Match)
+            {
+                targetPages.Add(rowId.Page);
+                if (stopAtFirstMatch)
+                {
+                    break;
+                }
+            }
+        }
+        return true;
+    }
+
     private static bool TryPrepareUpdateLocks(
         DatabaseObject database,
         DaoObject caller,
@@ -2121,8 +2256,19 @@ internal static class ActionRoute
         HashSet<ulong> targetPages = [];
         for (int pass = 0; pass < 2; pass++)
         {
-            using (TableCursor? cursor = database.Sql.OpenCursor(plan.TargetTable, out _))
+            bool resolvedByIndex = false;
+            if (TryCollectIndexedUpdateTargetPages(database, plan, values, stopAtFirstMatch, targetPages, out bool deferToExecutor))
             {
+                if (deferToExecutor)
+                {
+                    return true;
+                }
+                resolvedByIndex = true;
+            }
+
+            if (!resolvedByIndex)
+            {
+                using TableCursor? cursor = database.Sql.OpenCursor(plan.TargetTable, out _);
                 if (cursor is null)
                 {
                     return true;
@@ -2135,6 +2281,10 @@ internal static class ActionRoute
                         RowTest verdict = plan.Where.Test(rowAdapter!);
                         if (verdict == RowTest.Failed)
                         {
+                            if (!plan.Where.LastFailure!.IsNotModelled && plan.Where.LastFailure.Number == 3167)
+                            {
+                                continue;
+                            }
                             // Defer expression/subquery failures to ActionExecutor.Execute.
                             return true;
                         }
@@ -2784,6 +2934,13 @@ internal static class ActionRoute
             return denied;
         }
         database.Sql.ClearLastLinkedError();
+        if (!database.ReadOnly
+            && database.Session.HasExternalLockFile
+            && plan.Kind is ActionKind.Update or ActionKind.Delete
+            && !database.Sql.IsLinkedTargetTable(plan.TargetTable))
+        {
+            database.RefreshTableBeforeWrite(plan.TargetName);
+        }
         RecordsAffectedState qdState = default;
         if (!TryPrepareUpdateLocks(database, caller, plan, options, values, stopAtFirstMatch: false, ref qdState, out List<ulong>? qdExternalPages, out List<ulong>? qdTxnPages, out CallResult? qdUpdateFailure))
         {

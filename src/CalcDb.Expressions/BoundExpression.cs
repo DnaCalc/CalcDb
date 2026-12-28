@@ -570,6 +570,95 @@ public sealed unsafe partial class BoundExpression : IDisposable
         return false;
     }
 
+    /// <summary>
+    /// Recognizes a pure integral equality <c>field = constant</c>, <c>constant = field</c>, <c>field = paramSlot</c>,
+    /// or <c>paramSlot = field</c> with no other operations, no GUID/DATETIME2/Boolean flags, and plain integral
+    /// operand contracts (for single-table indexed SQL UPDATE/DELETE point seeks; W-01/perf Wave 8).
+    /// </summary>
+    public bool TryGetSimpleFieldConstantOrParamEquality(
+        int paramSlotMin,
+        int paramSlotMaxExclusive,
+        out ColumnBinding field,
+        out NativeVariant constantValue,
+        out int paramSlotIndex,
+        out bool isConstant,
+        out bool rhsDeclaredIntegral)
+    {
+        field = default;
+        constantValue = default;
+        paramSlotIndex = -1;
+        isConstant = false;
+        rhsDeclaredIntegral = false;
+        if (_program.Length != 3
+            || _program[2].Op != Op.Binary
+            || _program[2].Flag
+            || _program[2].ExtendedDateTimeFlag
+            || _program[2].GuidFlag)
+        {
+            return false;
+        }
+        ScalarDescriptor desc = _descriptors[_program[2].Descriptor];
+        if (desc.Operation != ScalarOperation.Equal
+            || desc.First.Declared is not (VarType.Empty or VarType.I4 or VarType.I2 or VarType.UI1)
+            || desc.Second.Declared is not (VarType.Empty or VarType.I4 or VarType.I2 or VarType.UI1))
+        {
+            return false;
+        }
+        Instruction a = _program[0];
+        Instruction b = _program[1];
+        if (a.Flag || b.Flag || a.ExtendedDateTimeFlag || b.ExtendedDateTimeFlag || a.GuidFlag || b.GuidFlag)
+        {
+            return false;
+        }
+        if (a.Op == Op.LoadField)
+        {
+            if (b.Op == Op.LoadConstant)
+            {
+                NativeVariant c = _constants[b.Operand];
+                if (c.Vt is not ((ushort)VarType.I4 or (ushort)VarType.I2 or (ushort)VarType.UI1))
+                {
+                    return false;
+                }
+                field = _fields[a.Operand];
+                constantValue = c;
+                isConstant = true;
+                rhsDeclaredIntegral = desc.Second.Declared is VarType.I4 or VarType.I2 or VarType.UI1;
+                return true;
+            }
+            if (b.Op == Op.LoadSlot && b.Operand >= paramSlotMin && b.Operand < paramSlotMaxExclusive)
+            {
+                field = _fields[a.Operand];
+                paramSlotIndex = b.Operand - paramSlotMin;
+                rhsDeclaredIntegral = desc.Second.Declared is VarType.I4 or VarType.I2 or VarType.UI1;
+                return true;
+            }
+        }
+        else if (b.Op == Op.LoadField)
+        {
+            if (a.Op == Op.LoadConstant)
+            {
+                NativeVariant c = _constants[a.Operand];
+                if (c.Vt is not ((ushort)VarType.I4 or (ushort)VarType.I2 or (ushort)VarType.UI1))
+                {
+                    return false;
+                }
+                field = _fields[b.Operand];
+                constantValue = c;
+                isConstant = true;
+                rhsDeclaredIntegral = desc.First.Declared is VarType.I4 or VarType.I2 or VarType.UI1;
+                return true;
+            }
+            if (a.Op == Op.LoadSlot && a.Operand >= paramSlotMin && a.Operand < paramSlotMaxExclusive)
+            {
+                field = _fields[b.Operand];
+                paramSlotIndex = a.Operand - paramSlotMin;
+                rhsDeclaredIntegral = desc.First.Declared is VarType.I4 or VarType.I2 or VarType.UI1;
+                return true;
+            }
+        }
+        return false;
+    }
+
     /// <summary>The field when the whole expression is one field reference.</summary>
     public ColumnBinding? BareField => _program.Length == 1 && _program[0].Op == Op.LoadField ? _fields[_program[0].Operand] : null;
 

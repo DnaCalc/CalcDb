@@ -2699,6 +2699,134 @@ public static unsafe class ActionExecutor
             }
         }
 
+        // Indexed O(log N) point seek for simple integral equality WHERE clauses (SQL-11 / ISAM-06; W-01/perf Wave 8):
+        // resolves candidates via IndexNavigator prefix range, sorts by storage (Page, Row) when > 1 match to preserve
+        // storage-scan execution order, and re-verifies every candidate via plan.Where.Test (preserving 3167 skipping).
+        if (plan.Where is not null
+            && plan.Where.TryGetSimpleFieldConstantOrParamEquality(
+                BoundSelect.ParameterSlot0,
+                BoundSelect.ParameterSlot0 + paramValues.Length,
+                out ColumnBinding eqField,
+                out NativeVariant constVal,
+                out int paramIdx,
+                out bool isConstant,
+                out bool rhsDeclaredIntegral)
+            && eqField.Source == 0
+            && eqField.Column is { TypeCode: NativeTypes.Long, CalculatedResultType: null })
+        {
+            NativeVariant rhs = isConstant ? constVal : paramValues[paramIdx];
+            if (rhs.Vt == (ushort)VarType.I4
+                || ((isConstant || rhsDeclaredIntegral) && rhs.Vt is (ushort)VarType.I2 or (ushort)VarType.UI1))
+            {
+                int keyVal = rhs.Vt == (ushort)VarType.I4
+                    ? (int)rhs.Int64
+                    : rhs.Vt == (ushort)VarType.I2
+                        ? (short)rhs.Int64
+                        : (byte)rhs.Int64;
+                IndexDescriptorRules idxRules = FormatDescriptor.Jet4Family.IndexDescriptor;
+                PhysicalIndex? bestPi = null;
+                bool bestIsUniqueSingle = false;
+                foreach (PhysicalIndex pi in plan.TargetTable.PhysicalIndexes)
+                {
+                    if (pi.Columns.Count > 0
+                        && pi.Columns[0].PhysicalNumber == eqField.Column.PhysicalNumber
+                        && !pi.IgnoreNulls(idxRules))
+                    {
+                        bool isUniqueSingle = pi.Columns.Count == 1 && pi.Unique(idxRules);
+                        if (bestPi is null
+                            || (isUniqueSingle && !bestIsUniqueSingle)
+                            || (isUniqueSingle == bestIsUniqueSingle && pi.Columns.Count < bestPi.Columns.Count))
+                        {
+                            bestPi = pi;
+                            bestIsUniqueSingle = isUniqueSingle;
+                        }
+                    }
+                }
+                if (bestPi is not null
+                    && IndexKeys.CodecFor(eqField.Column, out _, bestPi.Columns[0].Ascending) is { } longCodec)
+                {
+                    IndexNavigator? nav = database.OpenIndex(plan.TargetTable, bestPi, out string? indexFail);
+                    if (indexFail is not null)
+                    {
+                        failure = SqlFailure.Open(SqlPhase.Execute, "NotModelled.Storage", indexFail);
+                        return null;
+                    }
+                    if (nav is not null)
+                    {
+                        Span<byte> keyBuf = stackalloc byte[16];
+                        if (IndexKeys.TryWriteField(keyBuf, longCodec, bestPi.Columns[0].Ascending, new KeyValue(KeyValueKind.Integer, Integer: keyVal), out int keyLen))
+                        {
+                            ReadOnlySpan<byte> prefix = keyBuf[..keyLen];
+                            var indexed = new List<RowId>();
+                            if (!nav.TryCollectPrefix(prefix, indexed, exactKey: false, excludeSelf: null, stopAfterFirst: false, out _))
+                            {
+                                failure = SqlFailure.Open(SqlPhase.Execute, "NotModelled.Storage", nav.LastFailure?.Predicate ?? $"index {bestPi.Number} traversal failed");
+                                return null;
+                            }
+                            if (indexed.Count == 0)
+                            {
+                                // Preserve OwnedMap storage validation on empty indexed results (M2).
+                                RowReader? emptyCheck = database.OpenRows(plan.TargetTable, out string? emptyReadFail);
+                                if (emptyCheck is null)
+                                {
+                                    failure = SqlFailure.Open(SqlPhase.Execute, "NotModelled.Storage", emptyReadFail ?? "the target table cannot be read");
+                                    return null;
+                                }
+                                emptyCheck.Dispose();
+                                failure = null;
+                                return indexed;
+                            }
+                            if (indexed.Count > 1)
+                            {
+                                indexed.Sort(static (a, b) => a.Page != b.Page ? a.Page.CompareTo(b.Page) : a.Row.CompareTo(b.Row));
+                                for (int di = 1; di < indexed.Count; di++)
+                                {
+                                    if (indexed[di] == indexed[di - 1])
+                                    {
+                                        failure = SqlFailure.Open(SqlPhase.Execute, "NotModelled.Storage", $"index {bestPi.Number} contains duplicate locator {indexed[di]}");
+                                        return null;
+                                    }
+                                }
+                            }
+                            RowReader? verifyReader = database.OpenRows(plan.TargetTable, out string? verifyReadFail);
+                            if (verifyReader is null)
+                            {
+                                failure = SqlFailure.Open(SqlPhase.Execute, "NotModelled.Storage", verifyReadFail ?? "the target table cannot be read");
+                                return null;
+                            }
+                            using (verifyReader)
+                            {
+                                var evalRow = new ActionRowContext(verifyReader, paramValues, plan.Subqueries, database, plan.HostContext);
+                                var verified = new List<RowId>(indexed.Count);
+                                for (int i = 0; i < indexed.Count; i++)
+                                {
+                                    RowId id = indexed[i];
+                                    verifyReader.Position(id);
+                                    switch (plan.Where.Test(evalRow))
+                                    {
+                                        case RowTest.Match:
+                                            verified.Add(id);
+                                            break;
+                                        case RowTest.NoMatch:
+                                            break;
+                                        case RowTest.Failed:
+                                            if (!plan.Where.LastFailure!.IsNotModelled && plan.Where.LastFailure.Number == 3167)
+                                            {
+                                                break;
+                                            }
+                                            failure = MapWhereFailure(plan, plan.Where.LastFailure!);
+                                            return null;
+                                    }
+                                }
+                                failure = null;
+                                return verified;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         RowReader? reader = database.OpenRows(plan.TargetTable, out string? readFail);
         if (reader is null)
         {

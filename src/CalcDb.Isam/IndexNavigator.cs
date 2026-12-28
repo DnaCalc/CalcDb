@@ -428,6 +428,79 @@ public sealed class IndexNavigator
         return null;
     }
 
+    /// <summary>
+    /// Collect every entry whose key matches <paramref name="prefix"/> (either exact full-key equality when
+    /// <paramref name="exactKey"/> is true, or prefix range <c>[Low(prefix), After(prefix))</c> when false),
+    /// enforcing a visited-leaf set and <see cref="PeerWalkBudget"/> across leaf transitions so cyclic peer links
+    /// fail with a typed <see cref="LastFailure"/> instead of looping indefinitely (T-IDX-24; W-01/perf Wave 8).
+    /// </summary>
+    public bool TryCollectPrefix(
+        ReadOnlySpan<byte> prefix,
+        List<RowId> results,
+        bool exactKey,
+        RowId? excludeSelf,
+        bool stopAfterFirst,
+        out bool hitSelf)
+    {
+        hitSelf = false;
+        LastFailure = null;
+        KeyBound stopBound = exactKey ? default : KeyBound.After(prefix);
+        uint lastLeaf = 0;
+        var visitedLeaves = new VisitedSet<uint>(stackalloc uint[PeerWalkOnStack], PeerWalkBudget);
+        IndexPosition? pos = LowerBound(KeyBound.Low(prefix));
+        if (LastFailure is not null)
+        {
+            return false;
+        }
+        while (pos is { } at)
+        {
+            if (at.Leaf != lastLeaf)
+            {
+                if (!visitedLeaves.Add(at.Leaf))
+                {
+                    Fail($"index {Index.Number}: leaf peer cycle at page {at.Leaf}", at.Leaf);
+                    return false;
+                }
+                lastLeaf = at.Leaf;
+            }
+            if (exactKey)
+            {
+                int? cmp = CompareKey(at, prefix);
+                if (cmp is null)
+                {
+                    return LastFailure is null;
+                }
+                if (cmp.Value != 0)
+                {
+                    break;
+                }
+            }
+            else if (IsAtOrAfter(at, stopBound) || LastFailure is not null)
+            {
+                return LastFailure is null;
+            }
+
+            if (excludeSelf is { } selfRow && at.Row == selfRow)
+            {
+                hitSelf = true;
+            }
+            else
+            {
+                results.Add(at.Row);
+                if (stopAfterFirst)
+                {
+                    break;
+                }
+            }
+            pos = Next(at);
+            if (LastFailure is not null)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private static int FirstEntryAtOrAfter(IndexPage p, ReadOnlySpan<byte> key, RowId row)
     {
         int low = 0, high = p.Count;

@@ -6,6 +6,7 @@ using CalcDb.Isam.Edit;
 using CalcDb.Isam.Transactions;
 using CalcDb.Storage;
 using CalcDb.Values;
+using System.Runtime.CompilerServices;
 
 namespace CalcDb.Catalog;
 
@@ -694,6 +695,19 @@ internal sealed class CatalogRelationshipProbe(
         PrivateOverlay? overlay = workspace.OverlayOf(context.Cache);
         var source = new PageSource(context.Cache, overlay);
         cascades ??= [];
+        Dictionary<(TableEditContext, RowId), CascadeStep>? existingSteps = null;
+        if (cascades.Count > 0 || childMatches.Count > 1)
+        {
+            existingSteps = new Dictionary<(TableEditContext, RowId), CascadeStep>(cascades.Count + childMatches.Count, CascadeKeyComparer.Instance);
+            for (int ci = 0; ci < cascades.Count; ci++)
+            {
+                CascadeStep s = cascades[ci];
+                if (s.Kind == RowChangeKind.Modify)
+                {
+                    existingSteps.TryAdd((s.TargetContext, s.TargetRow), s);
+                }
+            }
+        }
         foreach (RowId childRow in childMatches)
         {
             if (workspace.HasAcceptedChange(childCtx.Semantics, childRow))
@@ -701,10 +715,11 @@ internal sealed class CatalogRelationshipProbe(
                 openDetail = $"update cascade on '{r.Name}' meets child row {childRow} already changed by this Workspace (chained-key or overlapping cascade is not recorded)";
                 return false;
             }
-            CascadeStep? existingStep = cascades.FirstOrDefault(s =>
-                s.Kind == RowChangeKind.Modify
-                && ReferenceEquals(s.TargetContext, childCtx)
-                && s.TargetRow == childRow);
+            CascadeStep? existingStep = null;
+            if (existingSteps is not null)
+            {
+                existingSteps.TryGetValue((childCtx, childRow), out existingStep);
+            }
             if (existingStep is not null)
             {
                 for (int k = 0; k < fkCols.Length; k++)
@@ -733,7 +748,9 @@ internal sealed class CatalogRelationshipProbe(
             {
                 childValues[fkCols[k].Ordinal] = newValues[k];
             }
-            cascades.Add(new CascadeStep(childCtx, childRow, RowChangeKind.Modify, childValues));
+            var step = new CascadeStep(childCtx, childRow, RowChangeKind.Modify, childValues);
+            cascades.Add(step);
+            existingSteps?.TryAdd((childCtx, childRow), step);
         }
         return true;
     }
@@ -791,6 +808,15 @@ internal sealed class CatalogRelationshipProbe(
         if (!isSelfRef && !context.HasEnforcedParentRelationships(childName))
         {
             cascades ??= [];
+            var seenDeletes = new HashSet<(TableEditContext, RowId)>(cascades.Count + childMatches.Count, CascadeKeyComparer.Instance);
+            for (int ci = 0; ci < cascades.Count; ci++)
+            {
+                CascadeStep s = cascades[ci];
+                if (s.Kind == RowChangeKind.Delete)
+                {
+                    seenDeletes.Add((s.TargetContext, s.TargetRow));
+                }
+            }
             foreach (RowId childRow in childMatches)
             {
                 if (workspace.HasAcceptedChange(childCtx.Semantics, childRow))
@@ -798,7 +824,7 @@ internal sealed class CatalogRelationshipProbe(
                     openDetail = $"delete cascade on '{r.Name}' meets child row {childRow} already changed by this Workspace";
                     return false;
                 }
-                if (cascades.Any(s => s.Kind == RowChangeKind.Delete && ReferenceEquals(s.TargetContext, childCtx) && s.TargetRow == childRow))
+                if (!seenDeletes.Add((childCtx, childRow)))
                 {
                     continue;
                 }
@@ -825,6 +851,18 @@ internal sealed class CatalogRelationshipProbe(
             }
         }
 
+        var seenPlanned = new HashSet<(TableEditContext, RowId)>(CascadeKeyComparer.Instance);
+        if (cascades is not null)
+        {
+            for (int ci = 0; ci < cascades.Count; ci++)
+            {
+                CascadeStep s = cascades[ci];
+                if (s.Kind == RowChangeKind.Delete)
+                {
+                    seenPlanned.Add((s.TargetContext, s.TargetRow));
+                }
+            }
+        }
         List<CascadeStep> planned = [];
         var source = new PageSource(context.Cache, workspace.OverlayOf(context.Cache));
         while (queue.Count > 0)
@@ -841,8 +879,7 @@ internal sealed class CatalogRelationshipProbe(
                 openDetail = $"delete cascade on '{r.Name}' meets child row {curRow} already changed by this Workspace";
                 return false;
             }
-            if ((cascades is null || !cascades.Any(s => s.Kind == RowChangeKind.Delete && ReferenceEquals(s.TargetContext, curCtx) && s.TargetRow == curRow))
-                && !planned.Any(s => ReferenceEquals(s.TargetContext, curCtx) && s.TargetRow == curRow))
+            if (seenPlanned.Add((curCtx, curRow)))
             {
                 planned.Add(new CascadeStep(curCtx, curRow, RowChangeKind.Delete, null));
             }
@@ -964,6 +1001,101 @@ internal sealed class CatalogRelationshipProbe(
         hitSelfOnly = false;
         failure = null;
 
+        PrivateOverlay? overlay = workspace.OverlayOf(context.Cache);
+        var source = new PageSource(context.Cache, overlay);
+        ulong extent = PageAllocator.ExtentOf(context.Cache, context.PageCount, overlay);
+
+        // Direct IndexNavigator O(log N) fast-path for non-Null single/compound LONG keys (CAT-05 / ISAM-07):
+        // avoids TableCursor.Open (UsageMaps.Pages list allocation), ScanNavigator, RowBinding, and PositionState,
+        // while preserving full OwnedMap validation (M2), cycle-bounded leaf walk (M3 / T-IDX-24), and stored-row
+        // key + page-ownership verification on every admitted match (B2).
+        PhysicalIndex? directPhysical = targetTable.PhysicalOf(logicalIndex);
+        if (directPhysical is not null
+            && directPhysical.Columns.Count == indexCols.Length
+            && keyValues.Length == indexCols.Length
+            && indexCols.Length is > 0 and <= 64
+            && AllLongColumns(indexCols, out _)
+            && AllLongValues(keyValues, out _))
+        {
+            Span<byte> keyBuf = stackalloc byte[indexCols.Length * 8];
+            int keyLen = 0;
+            bool encodedAll = true;
+            for (int i = 0; i < indexCols.Length; i++)
+            {
+                bool asc = directPhysical.Columns[i].Ascending;
+                if (IndexKeys.CodecFor(indexCols[i], out _, asc) is not { } codec
+                    || EntryKeys.ValueOf(keyValues[i]) is not { } kv
+                    || !IndexKeys.TryWriteField(keyBuf[keyLen..], codec, asc, kv, out int written))
+                {
+                    encodedAll = false;
+                    break;
+                }
+                keyLen += written;
+            }
+            if (encodedAll && keyLen < IndexKeys.MaxUnshortenedKey)
+            {
+                ReadOnlySpan<byte> targetKey = keyBuf[..keyLen];
+                var nav = new IndexNavigator(source, context.Format, directPhysical, targetTable.FirstPage);
+                if (!nav.TryCollectPrefix(targetKey, matches, exactKey: true, excludeSelf: excludeSelf, stopAfterFirst: stopAfterFirst, out bool directHitSelf))
+                {
+                    failure = nav.LastFailure?.Predicate ?? $"index '{logicalIndex.Name}' traversal failed";
+                    return false;
+                }
+                if (matches.Count == 0)
+                {
+                    if (!UsageMaps.TryFirstPage(source, context.Format, targetTable.OwnedMap, extent, out _, out TraversalFailure? ownedFail) && ownedFail is not null)
+                    {
+                        failure = ownedFail.Predicate;
+                        return false;
+                    }
+                }
+                else
+                {
+                    uint lastVerifiedOwnedPage = 0;
+                    for (int m = 0; m < matches.Count; m++)
+                    {
+                        RowId matchRow = matches[m];
+                        if (targetTable.OwnedMap.Page != 0 && matchRow.Page != lastVerifiedOwnedPage)
+                        {
+                            if (!UsageMaps.TryContainsValidatedPage(source, context.Format, targetTable.OwnedMap, extent, matchRow.Page, out bool pageOwned, out TraversalFailure? pageOwnerFail))
+                            {
+                                failure = pageOwnerFail?.Predicate ?? $"owned map for '{logicalIndex.Name}' could not be validated";
+                                return false;
+                            }
+                            if (!pageOwned)
+                            {
+                                failure = $"index '{logicalIndex.Name}' entry {matchRow} references unowned data page {matchRow.Page}";
+                                return false;
+                            }
+                            lastVerifiedOwnedPage = matchRow.Page;
+                        }
+                        using RowView? resolved = RowResolver.Resolve(source, context.Format, matchRow, out TraversalFailure? rowFail);
+                        if (resolved is not { } rowView)
+                        {
+                            failure = rowFail?.Predicate ?? $"index '{logicalIndex.Name}' entry {matchRow} points to a deleted row";
+                            return false;
+                        }
+                        for (int i = 0; i < indexCols.Length; i++)
+                        {
+                            NativeValue storedVal = FieldDecoder.Read(rowView, targetTable, indexCols[i], source, context.Format);
+                            if (storedVal.Kind == NativeKind.Failed)
+                            {
+                                failure = $"column '{indexCols[i].Name}' could not be read during index verification: {storedVal.Failure}";
+                                return false;
+                            }
+                            if (!NativeValue.SameStored(storedVal, keyValues[i]))
+                            {
+                                failure = $"index '{logicalIndex.Name}' entry {matchRow} disagrees with stored column '{indexCols[i].Name}'";
+                                return false;
+                            }
+                        }
+                    }
+                }
+                hitSelfOnly = matches.Count == 0 && directHitSelf;
+                return true;
+            }
+        }
+
         var keys = new SeekKey[keyValues.Length];
         for (int i = 0; i < keyValues.Length; i++)
         {
@@ -974,10 +1106,6 @@ internal sealed class CatalogRelationshipProbe(
             }
             keys[i] = new SeekKey(kv);
         }
-
-        PrivateOverlay? overlay = workspace.OverlayOf(context.Cache);
-        var source = new PageSource(context.Cache, overlay);
-        ulong extent = PageAllocator.ExtentOf(context.Cache, context.PageCount, overlay);
         using TableCursor? cursor = TableCursor.Open(source, context.Format, targetTable, extent, 0, out TraversalFailure? openFailure);
         if (cursor is null)
         {
@@ -1357,4 +1485,15 @@ internal sealed class CatalogRelationshipProbe(
     }
 
     private static bool IsTextRelation(ColumnDescriptor[] cols) => cols.Length == 1 && cols[0].TypeCode == NativeTypes.Text;
+
+    private sealed class CascadeKeyComparer : IEqualityComparer<(TableEditContext Ctx, RowId Row)>
+    {
+        public static readonly CascadeKeyComparer Instance = new();
+
+        public bool Equals((TableEditContext Ctx, RowId Row) x, (TableEditContext Ctx, RowId Row) y) =>
+            ReferenceEquals(x.Ctx, y.Ctx) && x.Row == y.Row;
+
+        public int GetHashCode((TableEditContext Ctx, RowId Row) obj) =>
+            HashCode.Combine(RuntimeHelpers.GetHashCode(obj.Ctx), obj.Row);
+    }
 }
