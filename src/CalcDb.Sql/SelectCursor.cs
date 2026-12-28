@@ -210,7 +210,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
     private readonly List<NativeVariant> _derivedSlots;
     private readonly int _derivedWidth;
     private readonly List<NativeVariant[]>?[]? _joinedDerived;
-    private readonly int[]? _joinedDerivedRow;
+    private readonly long[]? _joinedDerivedRow;
     private readonly List<NativeVariant> _complexSlots;
     private readonly int _complexWidth;
     private readonly Ambiguity? _ambiguity;
@@ -266,10 +266,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         _derivedSlots = prepared.DerivedSlots;
         _derivedWidth = prepared.DerivedWidth;
         _joinedDerived = prepared.JoinedDerived;
-        _joinedDerivedRow = prepared.JoinedDerived is null ? null : new int[readers.Length];
+        _joinedDerivedRow = prepared.JoinedDerived is null ? null : new long[readers.Length];
         if (_joinedDerivedRow is not null)
         {
-            Array.Fill(_joinedDerivedRow, -1);
+            Array.Fill(_joinedDerivedRow, -1L);
         }
         _complexSlots = prepared.ComplexSlots;
         _complexWidth = prepared.ComplexWidth;
@@ -1630,8 +1630,14 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
 
     private void Stand(ResultRow row) => Stand(row, _readers, _tuples, _nullExtended, ref _group, ref _derivedRow, _joinedDerivedRow);
 
+    /// <summary>
+    /// 64-bit bit-pack for joined-derived row indices (A-04 §6.5, T-LARGE-05): avoids signed 32-bit sign-bit / -1
+    /// wraparound when <c>Page &gt;= 0x0080_0000</c> (32 GiB boundary) or <c>(0x00FF_FFFF, 0xFF)</c>.
+    /// </summary>
+    internal static long PackJoinedDerivedRow(RowId? id) => id is { } dr ? ((long)dr.Page << 8) | dr.Row : -1L;
+
     /// <summary>Place the readers on a result row: its group or union row, derived-table row, joined tuple, or one source row.</summary>
-    private static void Stand(ResultRow row, RowReader?[] readers, List<RowId?> tuples, bool[] nullExtended, ref int group, ref int derivedRow, int[]? joinedDerivedRow = null)
+    private static void Stand(ResultRow row, RowReader?[] readers, List<RowId?> tuples, bool[] nullExtended, ref int group, ref int derivedRow, long[]? joinedDerivedRow = null)
     {
         if (row.Group >= 0)
         {
@@ -1672,7 +1678,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             else if (joinedDerivedRow is not null)
             {
-                joinedDerivedRow[s] = id is { } dr ? (int)((dr.Page << 8) | dr.Row) : -1;
+                joinedDerivedRow[s] = PackJoinedDerivedRow(id);
             }
         }
         derivedRow = row.Tuple;
@@ -1728,8 +1734,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             if (_joinedDerived is not null)
             {
                 (int srcIdx, int colIdx) = BoundSelect.DecodeDerivedSlot(slot);
-                int rowIdx = _joinedDerivedRow![srcIdx];
-                return rowIdx < 0 ? ScalarLiterals.Null : _joinedDerived[srcIdx]![rowIdx][colIdx];
+                long rowIdx = _joinedDerivedRow![srcIdx];
+                return rowIdx < 0 ? ScalarLiterals.Null : _joinedDerived[srcIdx]![checked((int)rowIdx)][colIdx];
             }
             return _derivedSlots[(_derivedRow * _derivedWidth) + (slot - BoundSelect.DerivedSlot0)];
         }
@@ -2737,7 +2743,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         private readonly List<NativeVariant> _derivedSlots = [];
         private readonly List<NativeVariant[]>?[]? _joinedDerived = plan.Sources.Count > 1 && plan.Sources.Any(static s => s.Subquery is not null) ? new List<NativeVariant[]>[plan.Sources.Count] : null;
         private readonly bool[]? _joinedDerivedOrdered = plan.Sources.Count > 1 && plan.Sources.Any(static s => s.Subquery is not null) ? new bool[plan.Sources.Count] : null;
-        private readonly int[]? _joinedDerivedRow = plan.Sources.Count > 1 && plan.Sources.Any(static s => s.Subquery is not null) ? CreateNegOneArray(plan.Sources.Count) : null;
+        private readonly long[]? _joinedDerivedRow = plan.Sources.Count > 1 && plan.Sources.Any(static s => s.Subquery is not null) ? CreateNegOneArray(plan.Sources.Count) : null;
         private readonly List<NativeVariant> _complexSlots = [];
         private readonly List<NativeVariant> _keys = [];
         private readonly List<RowId?> _tuples = [];
@@ -2775,10 +2781,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
 
         IRecordCursor? IExpressionRow.Source(int source) => _nullExtended[source] ? null : readers[source];
 
-        private static int[] CreateNegOneArray(int length)
+        private static long[] CreateNegOneArray(int length)
         {
-            int[] arr = new int[length];
-            Array.Fill(arr, -1);
+            long[] arr = new long[length];
+            Array.Fill(arr, -1L);
             return arr;
         }
 
@@ -2798,8 +2804,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 if (_joinedDerived is not null)
                 {
                     (int srcIdx, int colIdx) = BoundSelect.DecodeDerivedSlot(slot);
-                    int rowIdx = _joinedDerivedRow![srcIdx];
-                    return rowIdx < 0 ? ScalarLiterals.Null : _joinedDerived[srcIdx]![rowIdx][colIdx];
+                    long rowIdx = _joinedDerivedRow![srcIdx];
+                    return rowIdx < 0 ? ScalarLiterals.Null : _joinedDerived[srcIdx]![checked((int)rowIdx)][colIdx];
                 }
                 return _derivedSlots[(_derivedRow * _derivedWidth) + (slot - BoundSelect.DerivedSlot0)];
             }
@@ -7379,7 +7385,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 }
                 else if (_joinedDerivedRow is not null)
                 {
-                    _joinedDerivedRow[s] = tuple[s] is { } dr ? (int)((dr.Page << 8) | dr.Row) : -1;
+                    _joinedDerivedRow[s] = SelectCursor.PackJoinedDerivedRow(tuple[s]);
                 }
             }
         }
@@ -12979,6 +12985,12 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             switch (a.Kind)
             {
                 case AggregateKind.CountRows or AggregateKind.Count:
+                    // A-04 §§3.2, 6.5 (D-LARGE-6, N11): checked 64-bit count bounded to signed 32-bit int.MaxValue.
+                    if (s.Count > int.MaxValue)
+                    {
+                        failure = SqlFailure.Ace(SqlPhase.Open, AceError.Overflow, AceError.Describe(AceError.Overflow));
+                        return ScalarLiterals.Null;
+                    }
                     return new NativeVariant { Vt = (ushort)VarType.I4, Int64 = (uint)(int)s.Count };
                 case AggregateKind.Sum when s.Seen && a.Result == VarType.Decimal:
                     if (Exceeds28Digits(s.DecimalSum))

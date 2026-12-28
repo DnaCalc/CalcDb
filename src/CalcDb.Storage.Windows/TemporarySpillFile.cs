@@ -14,20 +14,34 @@ public sealed class TemporarySpillFile : ISpillStore, IDisposable
 {
     private readonly Lock _lock = new();
     private WindowsFile? _file;
-    private PositionedSpillStore? _store;
+    private ISpillStore? _store;
+    private bool _encrypt;
     private bool _disposed;
 
-    private TemporarySpillFile(string path, int payloadSize)
+    private TemporarySpillFile(string path, int payloadSize, bool encrypt)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(payloadSize, 1);
         Path = path;
         PayloadSize = payloadSize;
+        _encrypt = encrypt;
     }
 
     /// <summary>The file's path, chosen at construction; the file exists from the first spill (or from <see cref="Create"/>).</summary>
     public string Path { get; }
 
     public int PayloadSize { get; }
+
+    /// <summary>Whether spilled payloads are encrypted under an ephemeral per-session AES-256-GCM key (A-04 §6.2, N10, T-LARGE-18).</summary>
+    public bool IsEncrypted
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return _encrypt;
+            }
+        }
+    }
 
     public int LiveRecords
     {
@@ -41,9 +55,9 @@ public sealed class TemporarySpillFile : ISpillStore, IDisposable
     }
 
     /// <summary>A store whose file exists from now on.</summary>
-    public static TemporarySpillFile Create(int payloadSize, string? directory = null)
+    public static TemporarySpillFile Create(int payloadSize, string? directory = null, bool encrypt = false)
     {
-        TemporarySpillFile spill = Deferred(payloadSize, directory);
+        TemporarySpillFile spill = Deferred(payloadSize, directory, encrypt);
         if (spill.Open() is { } failure)
         {
             throw new IOException(failure);
@@ -52,12 +66,24 @@ public sealed class TemporarySpillFile : ISpillStore, IDisposable
     }
 
     /// <summary>A store whose file is created at the first spill write.</summary>
-    public static TemporarySpillFile Deferred(int payloadSize, string? directory = null) =>
-        new(System.IO.Path.Combine(directory ?? System.IO.Path.GetTempPath(), $"calcdb-spill-{Guid.NewGuid():N}.tmp"), payloadSize);
+    public static TemporarySpillFile Deferred(int payloadSize, string? directory = null, bool encrypt = false) =>
+        new(System.IO.Path.Combine(directory ?? System.IO.Path.GetTempPath(), $"calcdb-spill-{Guid.NewGuid():N}.tmp"), payloadSize, encrypt);
+
+    /// <summary>Enable ephemeral AES-256-GCM spill encryption if the deferred file has not been created yet (e.g. after in-place <c>NewPassword</c>).</summary>
+    public void EnableEncryptionIfUnopened()
+    {
+        lock (_lock)
+        {
+            if (_store is null)
+            {
+                _encrypt = true;
+            }
+        }
+    }
 
     public SpillWriteResult Write(in SpillRecordIdentity identity, ReadOnlyMemory<byte> payload)
     {
-        PositionedSpillStore store;
+        ISpillStore store;
         lock (_lock)
         {
             if (Open() is { } failure)
@@ -71,7 +97,7 @@ public sealed class TemporarySpillFile : ISpillStore, IDisposable
 
     public SpillReadResult Read(SpillLocator locator, in SpillRecordIdentity expected, Memory<byte> payload)
     {
-        PositionedSpillStore? store;
+        ISpillStore? store;
         lock (_lock)
         {
             store = _store;
@@ -83,7 +109,7 @@ public sealed class TemporarySpillFile : ISpillStore, IDisposable
 
     public void Release(SpillLocator locator)
     {
-        PositionedSpillStore? store;
+        ISpillStore? store;
         lock (_lock)
         {
             store = _store;
@@ -100,12 +126,26 @@ public sealed class TemporarySpillFile : ISpillStore, IDisposable
                 return;
             }
             _disposed = true;
+            bool storeDisposedFile = false;
+            if (_store is IDisposable disposableStore)
+            {
+                storeDisposedFile = _store is PositionedSpillStore;
+                disposableStore.Dispose();
+                _store = null;
+            }
             if (_file is not null)
             {
-                _file.Dispose();
+                if (!storeDisposedFile)
+                {
+                    _file.Dispose();
+                }
+                _file = null;
                 try
                 {
-                    File.Delete(Path);
+                    if (File.Exists(Path))
+                    {
+                        File.Delete(Path);
+                    }
                 }
                 catch (IOException)
                 {
@@ -130,13 +170,23 @@ public sealed class TemporarySpillFile : ISpillStore, IDisposable
         {
             return null;
         }
-        OpenResult opened = WindowsFile.Create(Path, Admission.Exclusive);
+        // A-04 §6.2 (N10, T-LARGE-18): open with FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE so OS
+        // handle closure (including crash termination) automatically removes the temporary spill file.
+        OpenResult opened = WindowsFile.CreateTemporary(Path, Admission.Exclusive, deleteOnClose: true);
         if (opened.File is not { } file)
         {
             return $"The spill file {Path} could not be created (native error {opened.NativeError}).";
         }
         _file = file;
-        _store = new PositionedSpillStore(file, PayloadSize);
+        if (_encrypt)
+        {
+            var rawStore = new PositionedSpillStore(file, checked(PayloadSize + EncryptedSpillStore.OverheadBytes));
+            _store = new EncryptedSpillStore(rawStore, PayloadSize, disposeInner: false);
+        }
+        else
+        {
+            _store = new PositionedSpillStore(file, PayloadSize);
+        }
         return null;
     }
 }

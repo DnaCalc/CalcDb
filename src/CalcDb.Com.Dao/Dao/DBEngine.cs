@@ -340,8 +340,14 @@ internal sealed class EngineState(HostBinding binding) : IPublicationTarget
     /// <summary>Minimum <see cref="PageCache"/> frame cap (64 × 4 KiB = 256 KiB) when configured via <c>dbMaxBufferSize</c>.</summary>
     internal const int MinMaxBufferFrames = 64;
 
-    /// <summary>Maximum <see cref="PageCache"/> frame cap (131,072 × 4 KiB = 512 MiB) when configured via <c>dbMaxBufferSize</c>.</summary>
-    internal const int MaxMaxBufferFrames = 131_072;
+    /// <summary>Maximum <see cref="PageCache"/> frame cap on 32-bit hosts (131,072 × 4 KiB = 512 MiB).</summary>
+    internal const int MaxMaxBufferFrames32 = 131_072;
+
+    /// <summary>Maximum <see cref="PageCache"/> frame cap on 64-bit hosts (1,048,576 × 4 KiB = 4 GiB; A-04 §§6.2, 6.6, P5).</summary>
+    internal const int MaxMaxBufferFrames64 = 1_048_576;
+
+    /// <summary>Maximum <see cref="PageCache"/> frame cap for the current host process width when configured via <c>dbMaxBufferSize</c>.</summary>
+    internal static int MaxMaxBufferFrames => Environment.Is64BitProcess ? MaxMaxBufferFrames64 : MaxMaxBufferFrames32;
 
     /// <summary>Current per-file lock limit configured via <c>DBEngine.SetOption(dbMaxLocksPerFile=62, value)</c>.</summary>
     public int MaxLocksPerFile { get; private set; } = DefaultMaxLocksPerFile;
@@ -352,7 +358,7 @@ internal sealed class EngineState(HostBinding binding) : IPublicationTarget
     /// <summary>
     /// Effective <see cref="PageCache"/> frame cap for newly opened DAO sessions, derived from <see cref="MaxBufferSizeKb"/>:
     /// <c>0</c> restores <see cref="DefaultMaxBufferFrames"/> (16,384 frames = 64 MiB); positive KiB maps to
-    /// <c>Math.Clamp(kb / 4, 64, 131_072)</c> frames.
+    /// <c>Math.Clamp(kb / 4, MinMaxBufferFrames, MaxMaxBufferFrames)</c> frames (up to 1,048,576 frames = 4 GiB on 64-bit hosts).
     /// </summary>
     public int CacheFrames => MaxBufferSizeKb > 0
         ? Math.Clamp(MaxBufferSizeKb / 4, MinMaxBufferFrames, MaxMaxBufferFrames)

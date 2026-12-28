@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Numerics;
+using System.Security.Cryptography;
 
 namespace CalcDb.Storage;
 
@@ -177,7 +178,7 @@ public sealed class PositionedSpillStore : ISpillStore, IDisposable
         lock (_lock)
         {
             long slot = _freeSlots.Count > 0 ? _freeSlots.Pop() : _nextSlot++;
-            ulong offset = (ulong)(slot * RecordSize);
+            ulong offset = checked((ulong)slot * (ulong)RecordSize);
             string? failure;
             try
             {
@@ -214,7 +215,7 @@ public sealed class PositionedSpillStore : ISpillStore, IDisposable
             {
                 return new SpillReadResult(SpillReadStatus.UnknownLocator, $"No live spill record at slot {locator.Slot}.");
             }
-            ulong offset = (ulong)(locator.Slot * RecordSize);
+            ulong offset = checked((ulong)locator.Slot * (ulong)RecordSize);
             string? failure = Check(_file.ReadAt(offset, header), header.Length) ?? Check(_file.ReadAt(offset + SpillRecordFormat.HeaderSize, payload), payload.Length);
             if (failure is not null)
             {
@@ -242,4 +243,147 @@ public sealed class PositionedSpillStore : ISpillStore, IDisposable
         receipt.Status == TransferStatus.Complete && receipt.ProvenPrefixBytes == (ulong)length
             ? null
             : $"Spill transfer {receipt.Attempted} ended {receipt.Status} after {receipt.ProvenPrefixBytes} of {length} bytes (native error {receipt.NativeError?.ToString() ?? "none"}).";
+}
+
+/// <summary>
+/// Ephemeral per-session AES-256-GCM encrypting wrapper over an inner <see cref="ISpillStore"/> (A-04 §6.2, N10, P18,
+/// T-LARGE-18). Every spilled payload is authenticated and encrypted under a CSPRNG 256-bit key generated at
+/// construction with a unique 96-bit nonce per write and the full <see cref="SpillRecordIdentity"/> bound as AAD so
+/// plaintext database pages never reach disk and the ephemeral key is zeroed on <see cref="Dispose"/>.
+/// </summary>
+public sealed class EncryptedSpillStore : ISpillStore, IDisposable
+{
+    public const int NonceBytes = 12;
+    public const int TagBytes = 16;
+    public const int OverheadBytes = NonceBytes + TagBytes;
+
+    private readonly ISpillStore _inner;
+    private readonly bool _disposeInner;
+    private readonly byte[] _key;
+    private readonly uint _noncePrefix;
+    private readonly AesGcm _aesGcm;
+    private readonly Lock _lock = new();
+    private ulong _writeCounter;
+    private bool _disposed;
+
+    public EncryptedSpillStore(ISpillStore inner, int payloadSize, bool disposeInner = true)
+    {
+        ArgumentNullException.ThrowIfNull(inner);
+        ArgumentOutOfRangeException.ThrowIfLessThan(payloadSize, 1);
+        if (inner.PayloadSize != checked(payloadSize + OverheadBytes))
+        {
+            throw new ArgumentException(
+                $"Inner spill store payload size must be {payloadSize + OverheadBytes} bytes ({payloadSize} + {OverheadBytes} AES-256-GCM overhead), got {inner.PayloadSize}.",
+                nameof(inner));
+        }
+        _inner = inner;
+        _disposeInner = disposeInner;
+        PayloadSize = payloadSize;
+        _key = new byte[32];
+        RandomNumberGenerator.Fill(_key);
+        Span<byte> prefixBytes = stackalloc byte[4];
+        RandomNumberGenerator.Fill(prefixBytes);
+        _noncePrefix = BinaryPrimitives.ReadUInt32LittleEndian(prefixBytes);
+        _aesGcm = new AesGcm(_key, TagBytes);
+    }
+
+    public int PayloadSize { get; }
+
+    public int LiveRecords => _inner.LiveRecords;
+
+    public SpillWriteResult Write(in SpillRecordIdentity identity, ReadOnlyMemory<byte> payload)
+    {
+        if (payload.Length != PayloadSize)
+        {
+            throw new ArgumentException($"A spill payload is exactly {PayloadSize} bytes.", nameof(payload));
+        }
+        byte[] encrypted = new byte[PayloadSize + OverheadBytes];
+        Span<byte> aad = stackalloc byte[46];
+        WriteAssociatedData(aad, identity, PayloadSize);
+
+        lock (_lock)
+        {
+            if (_disposed)
+            {
+                return new SpillWriteResult(null, "The encrypted spill store is disposed.");
+            }
+            ulong counter = ++_writeCounter;
+            Span<byte> nonce = encrypted.AsSpan(0, NonceBytes);
+            BinaryPrimitives.WriteUInt32LittleEndian(nonce, _noncePrefix);
+            BinaryPrimitives.WriteUInt64LittleEndian(nonce[4..], counter);
+            Span<byte> tag = encrypted.AsSpan(NonceBytes, TagBytes);
+            Span<byte> ciphertext = encrypted.AsSpan(OverheadBytes, PayloadSize);
+            _aesGcm.Encrypt(nonce, payload.Span, ciphertext, tag, aad);
+        }
+
+        return _inner.Write(identity, encrypted);
+    }
+
+    public SpillReadResult Read(SpillLocator locator, in SpillRecordIdentity expected, Memory<byte> payload)
+    {
+        if (payload.Length != PayloadSize)
+        {
+            throw new ArgumentException($"A spill payload is exactly {PayloadSize} bytes.", nameof(payload));
+        }
+        byte[] encrypted = new byte[PayloadSize + OverheadBytes];
+        SpillReadResult innerRead = _inner.Read(locator, expected, encrypted);
+        if (innerRead.Status != SpillReadStatus.Valid)
+        {
+            return innerRead;
+        }
+
+        Span<byte> aad = stackalloc byte[46];
+        WriteAssociatedData(aad, expected, PayloadSize);
+        lock (_lock)
+        {
+            if (_disposed)
+            {
+                return new SpillReadResult(SpillReadStatus.ReadFailed, "The encrypted spill store is disposed.");
+            }
+            try
+            {
+                ReadOnlySpan<byte> nonce = encrypted.AsSpan(0, NonceBytes);
+                ReadOnlySpan<byte> tag = encrypted.AsSpan(NonceBytes, TagBytes);
+                ReadOnlySpan<byte> ciphertext = encrypted.AsSpan(OverheadBytes, PayloadSize);
+                _aesGcm.Decrypt(nonce, ciphertext, tag, payload.Span, aad);
+                return new SpillReadResult(SpillReadStatus.Valid);
+            }
+            catch (CryptographicException)
+            {
+                payload.Span.Clear();
+                return new SpillReadResult(SpillReadStatus.Damaged, "Encrypted spill record failed AES-256-GCM authentication.");
+            }
+        }
+    }
+
+    public void Release(SpillLocator locator) => _inner.Release(locator);
+
+    public void Dispose()
+    {
+        lock (_lock)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+            _disposed = true;
+            _aesGcm.Dispose();
+            CryptographicOperations.ZeroMemory(_key);
+        }
+        if (_disposeInner && _inner is IDisposable disposable)
+        {
+            disposable.Dispose();
+        }
+    }
+
+    private static void WriteAssociatedData(Span<byte> aad, in SpillRecordIdentity identity, int payloadSize)
+    {
+        BinaryPrimitives.WriteUInt16LittleEndian(aad, identity.Representation);
+        BinaryPrimitives.WriteUInt64LittleEndian(aad[2..], identity.Owner);
+        BinaryPrimitives.WriteUInt64LittleEndian(aad[10..], identity.Image.Page.FileIncarnation);
+        BinaryPrimitives.WriteUInt64LittleEndian(aad[18..], identity.Image.Page.PageNumber);
+        BinaryPrimitives.WriteUInt64LittleEndian(aad[26..], identity.Image.Page.AllocationIncarnation);
+        BinaryPrimitives.WriteUInt64LittleEndian(aad[34..], identity.Image.Serial);
+        BinaryPrimitives.WriteInt32LittleEndian(aad[42..], payloadSize);
+    }
 }

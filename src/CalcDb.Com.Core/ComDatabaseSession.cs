@@ -1665,10 +1665,11 @@ public sealed class ComDatabaseSession : IPublicationTarget
     {
         ulong[] modified = [];
         HashSet<ulong>? clearedConflictPages = null;
+        bool coordFullRefreshPending = false;
         ulong diskExtent = _extentPages;
         if (_fileCoordinator is { } coordinator)
         {
-            modified = coordinator.TakeExternallyModifiedPages(this, filterPages, out ulong coordExtent, out clearedConflictPages);
+            modified = coordinator.TakeExternallyModifiedPages(this, filterPages, out ulong coordExtent, out clearedConflictPages, out coordFullRefreshPending);
             ulong knownCoordExtent = Math.Max(coordExtent, coordinator.DiskExtentPages);
             if (knownCoordExtent > diskExtent)
             {
@@ -1701,20 +1702,23 @@ public sealed class ComDatabaseSession : IPublicationTarget
             Volatile.Write(ref _testExternalWriteAdvanceMs, 0);
         }
 
-        if (hasPendingExternal && filterPages is null)
+        if ((hasPendingExternal || coordFullRefreshPending) && filterPages is null)
         {
             CaptureResidentExternalRowCounts(targetPages: null);
             ulong[] externalConflictPages = TakeExternalConflictPages();
             ExternalInvalidationReceipt fullReceipt = Cache.RefreshFromFile(pages: null);
             if (!fullReceipt.SessionClosed)
             {
-                if (fullReceipt.SkippedActiveLoadPages.Count == 0)
+                if (hasPendingExternal)
                 {
-                    CompleteFullExternalOsRefresh(refreshEpoch);
-                }
-                else if (externalConflictPages.Length > 0)
-                {
-                    RequeueSkippedExternalConflictPages(externalConflictPages, fullReceipt.SkippedActiveLoadPages);
+                    if (fullReceipt.SkippedActiveLoadPages.Count == 0)
+                    {
+                        CompleteFullExternalOsRefresh(refreshEpoch);
+                    }
+                    else if (externalConflictPages.Length > 0)
+                    {
+                        RequeueSkippedExternalConflictPages(externalConflictPages, fullReceipt.SkippedActiveLoadPages);
+                    }
                 }
                 RequeueSkippedPages(fullReceipt.SkippedActiveLoadPages, clearedConflictPages, Math.Max(diskExtent, _extentPages));
                 RetireAllEditContexts();
@@ -2225,38 +2229,46 @@ public sealed class ComDatabaseSession : IPublicationTarget
             refreshedTableMeta = true;
         }
 
-        var indexAndLvalPages = new HashSet<ulong>();
+        // A-04 §6.6 (O1, P16): scan resident clean cache frames via RefreshCleanFramesMatching + validated O(1)
+        // MapDeclaration.ContainsPage instead of materializing multi-million-page HashSets.
+        var indexAndLvalMaps = new List<ValidatedMapDeclaration>();
         foreach (PhysicalIndex ix in table.PhysicalIndexes)
         {
-            if (ix.OwnedMap.Page != 0)
+            if (ix.OwnedMap.Page != 0 && UsageMaps.ReadValidated(source, Format, ix.OwnedMap, PageCount, out _) is { } ixDecl)
             {
-                AddUsageMapPages(source, ix.OwnedMap, indexAndLvalPages);
+                indexAndLvalMaps.Add(ixDecl);
             }
         }
         foreach (LvalColumnMapSpec lm in table.LongValueMaps)
         {
-            if (lm.OwnedMap.Page != 0)
+            if (lm.OwnedMap.Page != 0 && UsageMaps.ReadValidated(source, Format, lm.OwnedMap, PageCount, out _) is { } lmOwnDecl)
             {
-                AddUsageMapPages(source, lm.OwnedMap, indexAndLvalPages);
+                indexAndLvalMaps.Add(lmOwnDecl);
             }
-            if (lm.FreeMap.Page != 0)
+            if (lm.FreeMap.Page != 0 && UsageMaps.ReadValidated(source, Format, lm.FreeMap, PageCount, out _) is { } lmFreeDecl)
             {
-                AddUsageMapPages(source, lm.FreeMap, indexAndLvalPages);
+                indexAndLvalMaps.Add(lmFreeDecl);
             }
         }
-        if (indexAndLvalPages.Count > 0)
+        if (indexAndLvalMaps.Count > 0)
         {
-            RefreshExternallyModifiedPages(indexAndLvalPages);
+            RefreshExternallyModifiedPagesMatchingMaps(source, indexAndLvalMaps);
         }
 
         if (refreshExternalDataPages)
         {
-            var dataPages = new HashSet<ulong>();
-            AddUsageMapPages(source, table.OwnedMap, dataPages);
-            AddUsageMapPages(source, table.FreeMap, dataPages);
-            if (dataPages.Count > 0)
+            var dataMaps = new List<ValidatedMapDeclaration>(2);
+            if (table.OwnedMap.Page != 0 && UsageMaps.ReadValidated(source, Format, table.OwnedMap, PageCount, out _) is { } ownDecl)
             {
-                RefreshExternallyModifiedPages(dataPages);
+                dataMaps.Add(ownDecl);
+            }
+            if (table.FreeMap.Page != 0 && UsageMaps.ReadValidated(source, Format, table.FreeMap, PageCount, out _) is { } freeDecl)
+            {
+                dataMaps.Add(freeDecl);
+            }
+            if (dataMaps.Count > 0)
+            {
+                RefreshExternallyModifiedPagesMatchingMaps(source, dataMaps);
             }
         }
         else if (targetDataPages is { Count: > 0 })
@@ -2268,6 +2280,104 @@ public sealed class ComDatabaseSession : IPublicationTarget
         {
             RetireEditContext(entry.Id);
         }
+    }
+
+    private void RefreshExternallyModifiedPagesMatchingMaps(PageSource source, List<ValidatedMapDeclaration> maps)
+    {
+        bool MatchesAny(uint page)
+        {
+            for (int i = 0; i < maps.Count; i++)
+            {
+                if (maps[i].ContainsPage(source, Format, page, out _, out _))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        ulong diskExtent = _extentPages;
+        ulong[] coordMatched = [];
+        bool coordFullPending = false;
+        if (_fileCoordinator is { } coordinator)
+        {
+            coordMatched = coordinator.TakeExternallyModifiedPagesMatching(this, MatchesAny, out ulong coordExtent, out coordFullPending);
+            ulong knownCoordExtent = Math.Max(coordExtent, coordinator.DiskExtentPages);
+            if (knownCoordExtent > diskExtent)
+            {
+                diskExtent = knownCoordExtent;
+            }
+        }
+        if (diskExtent > _extentPages)
+        {
+            _extentPages = diskExtent;
+            Cache.NoteExtent(diskExtent);
+            _relationshipContext = null;
+        }
+
+        long refreshEpoch = 0;
+        bool hasPendingExternal = !Exclusive
+            && _file is not null
+            && TrySnapshotPendingExternalRefreshEpoch(out refreshEpoch);
+
+        if (hasPendingExternal || coordFullPending)
+        {
+            ExternalInvalidationReceipt receipt = Cache.RefreshCleanFramesMatching(page =>
+            {
+                if (coordMatched.Length > 0 && ContainsPage(coordMatched, page))
+                {
+                    return true;
+                }
+                if (!MatchesAny(page))
+                {
+                    return false;
+                }
+                if (coordFullPending)
+                {
+                    return true;
+                }
+                lock (_externalRefreshGate)
+                {
+                    return _externalOsWriteEpoch != refreshEpoch || !_refreshedExternalOsPages.Contains(page);
+                }
+            });
+            if (receipt.SessionClosed)
+            {
+                return;
+            }
+            if (hasPendingExternal && receipt.InvalidatedPages.Count > 0)
+            {
+                MarkTargetedExternalPagesRefreshed(receipt.InvalidatedPages, receipt.SkippedActiveLoadPages, refreshEpoch);
+            }
+            if (receipt.InvalidatedPages.Count > 0)
+            {
+                lock (_nativeLockGate)
+                {
+                    if (_externalConflictPages.Count > 0)
+                    {
+                        foreach (ulong p in receipt.InvalidatedPages)
+                        {
+                            _externalConflictPages.Remove(p);
+                        }
+                    }
+                }
+                RetireEditContextsForPages(receipt.InvalidatedPages);
+            }
+            RequeueSkippedPages(receipt.SkippedActiveLoadPages, clearedConflictPages: null, Math.Max(diskExtent, _extentPages));
+            return;
+        }
+
+        if (coordMatched.Length == 0)
+        {
+            return;
+        }
+        ExternalInvalidationReceipt coordReceipt = Cache.RefreshFromFile(coordMatched);
+        if (coordReceipt.SessionClosed)
+        {
+            return;
+        }
+        RequeueSkippedPages(coordReceipt.SkippedActiveLoadPages, clearedConflictPages: null, Math.Max(diskExtent, _extentPages));
+        RetireEditContextsForPages(coordReceipt.InvalidatedPages);
     }
 
     /// <summary>Collect the owned data pages currently listed in <paramref name="table"/>'s usage map.</summary>
@@ -4225,9 +4335,10 @@ public sealed class ComDatabaseSession : IPublicationTarget
         ulong diskExtent = Math.Max(_extentPages, _fileCoordinator?.DiskExtentPages ?? 0UL);
         bool externalWriteDetected = DetectExternalOsWrite(file, ref diskExtent);
         bool hasPendingExternal = externalWriteDetected || TrySnapshotPendingExternalRefreshEpoch(out _);
+        List<ulong> residentTdefPages = CollectResidentTableDefSegmentPages(tableDefPage);
         bool hasInProcessExternal = _fileCoordinator is not null
             && (_fileCoordinator.IsTableExternallyDropped(this, tableName)
-                || _fileCoordinator.HasPendingExternalPages(this, [tableDefPage])
+                || _fileCoordinator.HasPendingExternalPages(this, residentTdefPages)
                 || HasPendingExternalCatalogWrites());
         if (!hasPendingExternal && !hasInProcessExternal)
         {
@@ -4268,34 +4379,24 @@ public sealed class ComDatabaseSession : IPublicationTarget
             }
         }
 
-        byte[]? beforeTdef = null;
-        if (Cache.IsPageResident(tableDefPage))
-        {
-            using PagePin? beforePin = Cache.Pin(tableDefPage).Pin;
-            if (beforePin is not null && beforePin.Bytes.Length == Format.PageSize)
-            {
-                beforeTdef = beforePin.Bytes.ToArray();
-            }
-        }
+        // A-04 §6.6 (N6): capture ALL resident TableDef segment pages (not only segment 0) before refresh so
+        // D-LARGE-5 UsageMap relocations or schema edits on continuation pages 2+ are always detected by peers.
+        List<(uint Page, byte[] Bytes)>? beforeSegments = CaptureResidentTableDefChain(tableDefPage);
 
         bool refreshed = RefreshTableDefChain(tableDefPage);
-        byte[]? afterTdef = null;
-        using (PagePin? afterPin = Cache.Pin(tableDefPage).Pin)
+        List<(uint Page, byte[] Bytes)>? afterSegments = ReadTableDefChainPages(tableDefPage);
+        if (afterSegments is null || afterSegments.Count == 0)
         {
-            if (afterPin is null || afterPin.Bytes.Length != Format.PageSize || afterPin.Bytes[Format.DataPage.Kind.Offset] != 0x02)
-            {
-                tableDefMissing = true;
-                return false;
-            }
-            afterTdef = afterPin.Bytes.ToArray();
+            tableDefMissing = true;
+            return false;
         }
 
         // Only refresh usage-map and physical-index pages when TableDef schema/index bytes past the 0x18 header
-        // counters actually changed (peer DDL such as CREATE INDEX / DROP INDEX / ALTER TABLE), leaving DML-only
-        // row-count updates untouched so cached data pages keep dbPageTimeout staleness.
-        bool schemaBytesChanged = beforeTdef is null
+        // counters on segment 0 OR any continuation segment (1..N-1) actually changed (peer DDL or D-LARGE-5 map
+        // relocation), leaving DML-only row-count updates untouched so cached data pages keep dbPageTimeout staleness.
+        bool schemaBytesChanged = beforeSegments is null
             ? refreshed
-            : !beforeTdef.AsSpan(0x18).SequenceEqual(afterTdef.AsSpan(0x18));
+            : !TableDefChainsSchemaEqual(beforeSegments, afterSegments);
         if (!schemaBytesChanged)
         {
             return refreshed;
@@ -4323,19 +4424,120 @@ public sealed class ComDatabaseSession : IPublicationTarget
                 RefreshExternallyModifiedPages(indirectBitmapPages);
             }
 
-            var indexPages = new HashSet<ulong>();
+            var indexMaps = new List<ValidatedMapDeclaration>();
             foreach (PhysicalIndex ix in table.PhysicalIndexes)
             {
-                if (ix.OwnedMap.Page != 0)
+                if (ix.OwnedMap.Page != 0 && UsageMaps.ReadValidated(source, Format, ix.OwnedMap, PageCount, out _) is { } ixDecl)
                 {
-                    AddUsageMapPages(source, ix.OwnedMap, indexPages);
+                    indexMaps.Add(ixDecl);
                 }
             }
-            if (indexPages.Count > 0)
+            if (indexMaps.Count > 0)
             {
-                RefreshExternallyModifiedPages(indexPages);
+                RefreshExternallyModifiedPagesMatchingMaps(source, indexMaps);
             }
             RetireEditContext(entry.Id);
+        }
+        return true;
+    }
+
+    private List<ulong> CollectResidentTableDefSegmentPages(uint firstPage)
+    {
+        var pages = new List<ulong> { firstPage };
+        uint cur = firstPage;
+        for (int i = 0; i < 64 && cur != 0; i++)
+        {
+            if (!Cache.IsPageResident(cur))
+            {
+                break;
+            }
+            using PagePin? pin = Cache.Pin(cur).Pin;
+            if (pin is null || pin.Bytes.Length != Format.PageSize || pin.Bytes[Format.DataPage.Kind.Offset] != 0x02)
+            {
+                break;
+            }
+            uint next = (uint)Format.TableDef.NextPage.Read(pin.Bytes);
+            if (next == 0 || pages.Contains(next))
+            {
+                break;
+            }
+            pages.Add(next);
+            cur = next;
+        }
+        return pages;
+    }
+
+    private List<(uint Page, byte[] Bytes)>? CaptureResidentTableDefChain(uint firstPage)
+    {
+        if (!Cache.IsPageResident(firstPage))
+        {
+            return null;
+        }
+        var segments = new List<(uint Page, byte[] Bytes)>();
+        uint cur = firstPage;
+        for (int i = 0; i < 64 && cur != 0; i++)
+        {
+            if (!Cache.IsPageResident(cur))
+            {
+                return null;
+            }
+            using PagePin? pin = Cache.Pin(cur).Pin;
+            if (pin is null || pin.Bytes.Length != Format.PageSize || pin.Bytes[Format.DataPage.Kind.Offset] != 0x02)
+            {
+                return null;
+            }
+            byte[] copy = pin.Bytes.ToArray();
+            segments.Add((cur, copy));
+            uint next = (uint)Format.TableDef.NextPage.Read(copy);
+            if (next == 0)
+            {
+                break;
+            }
+            cur = next;
+        }
+        return segments;
+    }
+
+    private List<(uint Page, byte[] Bytes)>? ReadTableDefChainPages(uint firstPage)
+    {
+        var segments = new List<(uint Page, byte[] Bytes)>();
+        uint cur = firstPage;
+        for (int i = 0; i < 64 && cur != 0; i++)
+        {
+            using PagePin? pin = Cache.Pin(cur).Pin;
+            if (pin is null || pin.Bytes.Length != Format.PageSize || pin.Bytes[Format.DataPage.Kind.Offset] != 0x02)
+            {
+                return null;
+            }
+            byte[] copy = pin.Bytes.ToArray();
+            segments.Add((cur, copy));
+            uint next = (uint)Format.TableDef.NextPage.Read(copy);
+            if (next == 0)
+            {
+                break;
+            }
+            cur = next;
+        }
+        return segments;
+    }
+
+    private static bool TableDefChainsSchemaEqual(List<(uint Page, byte[] Bytes)> before, List<(uint Page, byte[] Bytes)> after)
+    {
+        if (before.Count != after.Count)
+        {
+            return false;
+        }
+        for (int i = 0; i < before.Count; i++)
+        {
+            if (before[i].Page != after[i].Page)
+            {
+                return false;
+            }
+            int startOffset = i == 0 ? 0x18 : 0x04;
+            if (!before[i].Bytes.AsSpan(startOffset).SequenceEqual(after[i].Bytes.AsSpan(startOffset)))
+            {
+                return false;
+            }
         }
         return true;
     }
@@ -4355,9 +4557,9 @@ public sealed class ComDatabaseSession : IPublicationTarget
         }
         var source = new PageSource(Cache, overlay);
         ulong extent = overlay is null ? PageCount : PageAllocator.ExtentOf(Cache, PageCount, overlay);
-        if (UsageMaps.Pages(source, Format, table.FreeMap, extent, out _) is { Count: > 0 } freePages)
+        if (UsageMaps.TryFirstPage(source, Format, table.FreeMap, extent, out uint firstFree, out _))
         {
-            pageNumber = freePages[0];
+            pageNumber = firstFree;
             return pageNumber != 0;
         }
         return false;

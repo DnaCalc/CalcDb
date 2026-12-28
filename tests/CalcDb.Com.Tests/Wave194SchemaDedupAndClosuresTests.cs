@@ -420,11 +420,20 @@ public sealed unsafe class Wave194SchemaDedupAndClosuresTests : ComManagedTestBa
             Assert.Equal(64, dbMin.Session.Cache.FrameCount);
             Ok(Method(dbMin, "Close"));
 
-            // Upper clamp (> 512 MiB -> 131,072 frames).
+            // Mid-high setting (1,000,000 KiB = 250,000 frames on 64-bit, clamped to 131,072 on 32-bit; A-04 §6.6 P5).
+            int expectedAt1GB = Environment.Is64BitProcess ? 250_000 : 131_072;
             Ok(Method(eng, "SetOption", 8, 1_000_000));
-            Assert.Equal(131_072, eng.Engine.CacheFrames);
+            Assert.Equal(expectedAt1GB, eng.Engine.CacheFrames);
+            DatabaseObject db1GB = Recover<DatabaseObject>(Ok(Method(eng, "OpenDatabase", path, false, true)));
+            Assert.Equal(expectedAt1GB, db1GB.Session.Cache.FrameCount);
+            Ok(Method(db1GB, "Close"));
+
+            // Upper clamp (> 4 GiB = 4,194,304 KiB -> 1,048,576 frames on 64-bit; > 512 MiB -> 131,072 on 32-bit; A-04 §6.6 P5).
+            int expectedMaxFrames = Environment.Is64BitProcess ? 1_048_576 : 131_072;
+            Ok(Method(eng, "SetOption", 8, 5_000_000));
+            Assert.Equal(expectedMaxFrames, eng.Engine.CacheFrames);
             DatabaseObject dbMax = Recover<DatabaseObject>(Ok(Method(eng, "OpenDatabase", path, false, true)));
-            Assert.Equal(131_072, dbMax.Session.Cache.FrameCount);
+            Assert.Equal(expectedMaxFrames, dbMax.Session.Cache.FrameCount);
             Ok(Method(dbMax, "Close"));
 
             // Invalid values still fail 3421 without altering the configured buffer cap.
@@ -432,7 +441,7 @@ public sealed unsafe class Wave194SchemaDedupAndClosuresTests : ComManagedTestBa
             Assert.Equal(unchecked((int)0x800A0D5D), nullFail.Scode); // 3421
             Failure badFail = Fail(Method(eng, "SetOption", 8, "bad"));
             Assert.Equal(unchecked((int)0x800A0D5D), badFail.Scode); // 3421
-            Assert.Equal(131_072, eng.Engine.CacheFrames);
+            Assert.Equal(expectedMaxFrames, eng.Engine.CacheFrames);
 
             // Reset to default via 0, negative, or VT_EMPTY.
             Ok(Method(eng, "SetOption", 8, 0));

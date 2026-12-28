@@ -1533,8 +1533,9 @@ public static unsafe class ActionExecutor
 
         // Collect qualifying RowIds in storage scan order before mutating any row so key-moving updates
         // (R-SQL-2 ACT-SEL-01/02: r-q-expr-sql/act-sel-repeated-keys, r-sql-2-3/act-sel-range) visit each
-        // qualifying row exactly once and never revisit or skip moved rows.
-        List<RowId>? candidates = CollectCandidates(plan, database, paramValues, out SqlFailure? scanFailure);
+        // qualifying row exactly once and never revisit or skip moved rows. Stored in fixed-size RowId chunks
+        // (A-04 §6.5, O6, P17) so large tables never hit the CLR 2 GiB single-array wall.
+        RowIdChunkedList? candidates = CollectCandidates(plan, database, paramValues, out SqlFailure? scanFailure);
         if (candidates is null)
         {
             return ActionOutcome.Fail(scanFailure!);
@@ -1591,7 +1592,7 @@ public static unsafe class ActionExecutor
 
             try
             {
-                for (int r = 0; r < candidates.Count; r++)
+                for (long r = 0; r < candidates.Count; r++)
                 {
                     RowId rowId = candidates[r];
                     if (cursor.SetBookmark(TableBookmark.Encode(rowId)) is { } bmFail)
@@ -2061,7 +2062,7 @@ public static unsafe class ActionExecutor
 
     private static bool CheckMultiRowCheckUpdate(
         TableEditContext editContext,
-        int candidateCount,
+        long candidateCount,
         ISqlActionDatabase database,
         ActionErrorSource errorSource,
         out SqlFailure? failure)
@@ -2365,7 +2366,7 @@ public static unsafe class ActionExecutor
             }
         }
 
-        List<RowId>? candidates = CollectCandidates(plan, database, paramValues, out SqlFailure? scanFailure);
+        RowIdChunkedList? candidates = CollectCandidates(plan, database, paramValues, out SqlFailure? scanFailure);
         if (candidates is null)
         {
             return ActionOutcome.Fail(scanFailure!);
@@ -2401,7 +2402,7 @@ public static unsafe class ActionExecutor
             return ActionOutcome.Fail(joinFail!);
         }
 
-        var candidates = new List<RowId>();
+        var candidates = new RowIdChunkedList();
         var seenRowIds = new HashSet<RowId>();
         bool hasDuplicateTarget = false;
         var joinedRow = new JoinedActionRowContext(joinCursor, plan.Subqueries, database, paramValues);
@@ -2459,7 +2460,7 @@ public static unsafe class ActionExecutor
         BoundAction plan,
         ISqlActionDatabase database,
         bool failOnError,
-        List<RowId> candidates,
+        RowIdChunkedList candidates,
         Func<SqlFailure, bool>? acceptsFailure)
     {
         if (candidates.Count == 0)
@@ -2499,7 +2500,7 @@ public static unsafe class ActionExecutor
             HashSet<RowId>? deletedInBatch = null;
             try
             {
-                for (int r = 0; r < candidates.Count; r++)
+                for (long r = 0; r < candidates.Count; r++)
                 {
                     RowId rowId = candidates[r];
                     if (deletedInBatch is not null && deletedInBatch.Contains(rowId))
@@ -2660,7 +2661,7 @@ public static unsafe class ActionExecutor
         return HandleUpdateOutcome(outcome, failOnError, out SqlFailure? fail) ? fail : null;
     }
 
-    private static List<RowId>? CollectCandidates(
+    private static RowIdChunkedList? CollectCandidates(
         BoundAction plan,
         ISqlActionDatabase database,
         NativeVariant[] paramValues,
@@ -2683,7 +2684,7 @@ public static unsafe class ActionExecutor
                 }
                 if (nav is not null)
                 {
-                    var pkIds = new List<RowId>();
+                    var pkIds = new RowIdChunkedList();
                     for (IndexPosition? pos = nav.First(); pos is { } at; pos = nav.Next(at))
                     {
                         pkIds.Add(at.Row);
@@ -2708,7 +2709,7 @@ public static unsafe class ActionExecutor
         using (reader)
         {
             var evalRow = new ActionRowContext(reader, paramValues, plan.Subqueries, database, plan.HostContext);
-            var ids = new List<RowId>();
+            var ids = new RowIdChunkedList();
             for (RowId? root = reader.Scan.Next(null); root is { } id; root = reader.Scan.Next(id))
             {
                 if (plan.Where is null)
@@ -3770,5 +3771,48 @@ public static unsafe class ActionExecutor
                 : inner.ReadText(column);
 
         public void Dispose() { }
+    }
+
+    /// <summary>
+    /// Chunked <see cref="RowId"/> sequence backed by fixed-size 16,384-entry arrays (<c>128 KiB</c>/chunk) so bulk
+    /// action queries avoid contiguous array doubling and the CLR 2 GiB single-array limit (A-04 §6.5, O6, P17).
+    /// </summary>
+    internal sealed class RowIdChunkedList
+    {
+        public const int ChunkSize = 16_384;
+        private const int ChunkShift = 14;
+        private const int ChunkMask = ChunkSize - 1;
+
+        private readonly List<RowId[]> _chunks = [];
+        private RowId[]? _currentChunk;
+        private int _currentLen;
+
+        public long Count { get; private set; }
+
+        public int ChunkCount => _chunks.Count;
+
+        public void Add(RowId id)
+        {
+            if (_currentChunk is null || _currentLen == ChunkSize)
+            {
+                _currentChunk = new RowId[ChunkSize];
+                _chunks.Add(_currentChunk);
+                _currentLen = 0;
+            }
+            _currentChunk[_currentLen++] = id;
+            Count++;
+        }
+
+        public RowId this[long index]
+        {
+            get
+            {
+                if ((ulong)index >= (ulong)Count)
+                {
+                    throw new ArgumentOutOfRangeException(nameof(index));
+                }
+                return _chunks[(int)(index >> ChunkShift)][(int)(index & ChunkMask)];
+            }
+        }
     }
 }

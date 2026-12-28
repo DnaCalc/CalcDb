@@ -269,8 +269,8 @@ public static class NativeImageInspector
                     byte[] decrypted = imageBytes.ToArray();
                     for (int p = 1; p < pageCount; p++)
                     {
-                        int off = p * d.PageSize;
-                        authenticatedCipher.Decode((uint)p, bytes.Slice(off, d.PageSize), decrypted.AsSpan(off, d.PageSize));
+                        long off = (long)p * d.PageSize;
+                        authenticatedCipher.Decode((uint)p, bytes.Slice(checked((int)off), d.PageSize), decrypted.AsSpan(checked((int)off), d.PageSize));
                     }
                     imageBytes = decrypted;
                     bytes = decrypted;

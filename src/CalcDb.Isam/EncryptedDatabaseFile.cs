@@ -16,6 +16,9 @@ namespace CalcDb.Isam;
 /// </remarks>
 public sealed class EncryptedDatabaseFile : IPositionedFile, IPageSource
 {
+    /// <summary>Maximum crypto I/O chunk size for aligned encrypted ReadAt/WriteAt (A-04 §6.3, P10, N10: 4 MiB).</summary>
+    public const int MaxCryptoChunkBytes = 4 * 1024 * 1024;
+
     private readonly IPositionedFile _innerFile;
     private readonly IPageSource _innerSource;
     private readonly int _pageSize;
@@ -52,6 +55,9 @@ public sealed class EncryptedDatabaseFile : IPositionedFile, IPageSource
         }
     }
 
+    /// <summary>Optional hook notified after <see cref="SwapCipher"/> installs a new cipher (e.g. arming ephemeral spill encryption).</summary>
+    public Action<IFormatPageCipher>? OnCipherSwapped { get; set; }
+
     public void SwapCipher(IFormatPageCipher newCipher)
     {
         ArgumentNullException.ThrowIfNull(newCipher);
@@ -59,6 +65,7 @@ public sealed class EncryptedDatabaseFile : IPositionedFile, IPageSource
         {
             _cipher = newCipher;
         }
+        OnCipherSwapped?.Invoke(newCipher);
     }
 
     public PageLoad Load(ImageId image, Memory<byte> frame, CancellationToken unwanted)
@@ -128,40 +135,79 @@ public sealed class EncryptedDatabaseFile : IPositionedFile, IPageSource
             return _innerFile.ReadAt(offset, buffer, cancellation);
         }
 
-        // Fast path: page-aligned start and page-aligned length.
+        // Fast path: page-aligned start and page-aligned length, bounded to <= MaxCryptoChunkBytes (4 MiB; A-04 §6.3, P10).
         if ((offset % ps) == 0 && ((ulong)buffer.Length % ps) == 0)
         {
-            TransferReceipt receipt = _innerFile.ReadAt(offset, buffer, cancellation);
-            if (receipt.Status is TransferStatus.Failed or TransferStatus.Cancelled)
+            int maxChunkBytes = Math.Max(_pageSize, (MaxCryptoChunkBytes / _pageSize) * _pageSize);
+            int totalRead = 0;
+            TransferReceipt? lastChunk = null;
+            while (totalRead < buffer.Length)
             {
-                if (receipt.ProvenPrefixBytes > 0)
+                int chunkLen = Math.Min(buffer.Length - totalRead, maxChunkBytes);
+                ulong chunkOffset = offset + (ulong)totalRead;
+                ulong chunkStartPage = chunkOffset / ps;
+                Memory<byte> chunkMem = buffer.Slice(totalRead, chunkLen);
+                TransferReceipt receipt = _innerFile.ReadAt(chunkOffset, chunkMem, cancellation);
+                lastChunk = receipt;
+                if (receipt.Status is TransferStatus.Failed or TransferStatus.Cancelled)
                 {
-                    int clearLen = (int)Math.Min(receipt.ProvenPrefixBytes, (ulong)buffer.Length);
-                    buffer.Span[..clearLen].Clear();
+                    if (receipt.ProvenPrefixBytes > 0)
+                    {
+                        int clearLen = (int)Math.Min(receipt.ProvenPrefixBytes, (ulong)chunkLen);
+                        chunkMem.Span[..clearLen].Clear();
+                    }
+                    return receipt with
+                    {
+                        Attempted = new ByteRange(offset, endOffset),
+                        BackendReportedCount = totalRead == 0 ? receipt.BackendReportedCount : null,
+                        ProvenPrefixBytes = (ulong)totalRead,
+                    };
                 }
-                return receipt with { ProvenPrefixBytes = 0 };
-            }
-            if (receipt.ProvenPrefixBytes == 0)
-            {
-                return receipt;
-            }
-
-            ulong fullPages = receipt.ProvenPrefixBytes / ps;
-            ulong trailingBytes = receipt.ProvenPrefixBytes % ps;
-            if (trailingBytes != 0 && cipher.Transforms(startPage + fullPages))
-            {
-                ulong proven = checked(fullPages * ps);
-                buffer.Span.Slice((int)proven, (int)trailingBytes).Clear();
-                DecodeAlignedPagesInPlace(buffer.Span[..(int)proven], startPage, (int)fullPages, cipher);
-                return receipt with
+                if (receipt.ProvenPrefixBytes == 0)
                 {
-                    Status = TransferStatus.EndOfFile,
-                    ProvenPrefixBytes = proven,
-                };
-            }
+                    return receipt with
+                    {
+                        Attempted = new ByteRange(offset, endOffset),
+                        BackendReportedCount = totalRead == 0 ? receipt.BackendReportedCount : null,
+                        ProvenPrefixBytes = (ulong)totalRead,
+                    };
+                }
 
-            DecodeAlignedPagesInPlace(buffer.Span[..(int)(fullPages * ps)], startPage, (int)fullPages, cipher);
-            return receipt;
+                ulong fullPages = receipt.ProvenPrefixBytes / ps;
+                ulong trailingBytes = receipt.ProvenPrefixBytes % ps;
+                if (trailingBytes != 0 && cipher.Transforms(chunkStartPage + fullPages))
+                {
+                    ulong provenChunk = checked(fullPages * ps);
+                    chunkMem.Span.Slice((int)provenChunk, (int)trailingBytes).Clear();
+                    DecodeAlignedPagesInPlace(chunkMem.Span[..(int)provenChunk], chunkStartPage, (int)fullPages, cipher);
+                    return receipt with
+                    {
+                        Attempted = new ByteRange(offset, endOffset),
+                        Status = TransferStatus.EndOfFile,
+                        BackendReportedCount = totalRead == 0 ? receipt.BackendReportedCount : null,
+                        ProvenPrefixBytes = (ulong)totalRead + provenChunk,
+                    };
+                }
+
+                DecodeAlignedPagesInPlace(chunkMem.Span[..(int)(fullPages * ps)], chunkStartPage, (int)fullPages, cipher);
+                totalRead += (int)receipt.ProvenPrefixBytes;
+                if (receipt.ProvenPrefixBytes < (ulong)chunkLen || receipt.Status != TransferStatus.Complete)
+                {
+                    return receipt with
+                    {
+                        Attempted = new ByteRange(offset, endOffset),
+                        BackendReportedCount = totalRead == (int)receipt.ProvenPrefixBytes ? receipt.BackendReportedCount : null,
+                        ProvenPrefixBytes = (ulong)totalRead,
+                    };
+                }
+            }
+            return lastChunk! with
+            {
+                Attempted = new ByteRange(offset, endOffset),
+                Status = TransferStatus.Complete,
+                BackendReportedCount = buffer.Length <= maxChunkBytes ? lastChunk!.BackendReportedCount : null,
+                ProvenPrefixBytes = (ulong)totalRead,
+            };
         }
 
         // General path: stream page-by-page using a bounded 2 * _pageSize scratch rental so arbitrary partial offsets
@@ -284,8 +330,10 @@ public sealed class EncryptedDatabaseFile : IPositionedFile, IPageSource
         }
 
         int len = buffer.Length;
-        byte[]? encoded = null;
-        int startOffsetInBuf = 0;
+        int maxChunkPages = Math.Max(1, MaxCryptoChunkBytes / _pageSize);
+        int maxChunkBytes = maxChunkPages * _pageSize;
+        ulong endWriteOffset = offset + (ulong)len;
+
         if (offset < ps)
         {
             int p0Bytes = (int)(ps - offset);
@@ -303,16 +351,20 @@ public sealed class EncryptedDatabaseFile : IPositionedFile, IPageSource
             {
                 return _innerFile.WriteAt(offset, buffer, cancellation);
             }
-            encoded = ArrayPool<byte>.Shared.Rent(len);
+
+            // A-04 §6.3 (N10, P10): bound encrypted WriteAt buffer rentals to <= MaxCryptoChunkBytes (4 MiB).
+            int rentalBytes = Math.Min(len, p0Bytes + maxChunkBytes);
+            byte[] encoded = ArrayPool<byte>.Shared.Rent(rentalBytes);
             try
             {
+                int firstPages = Math.Min(totalPages, maxChunkPages);
+                int firstChunkLen = p0Bytes + (firstPages * _pageSize);
                 buffer.Span[..p0Bytes].CopyTo(encoded.AsSpan(0, p0Bytes));
-                startOffsetInBuf = p0Bytes;
-                for (int p = 0; p < totalPages; p++)
+                for (int p = 0; p < firstPages; p++)
                 {
                     ulong pageNum = (ulong)(1 + p);
-                    ReadOnlySpan<byte> src = buffer.Span.Slice(startOffsetInBuf + p * _pageSize, _pageSize);
-                    Span<byte> dst = encoded.AsSpan(startOffsetInBuf + p * _pageSize, _pageSize);
+                    ReadOnlySpan<byte> src = buffer.Span.Slice(p0Bytes + (p * _pageSize), _pageSize);
+                    Span<byte> dst = encoded.AsSpan(p0Bytes + (p * _pageSize), _pageSize);
                     if (cipher.Transforms(pageNum))
                     {
                         cipher.Encode(pageNum, src, dst);
@@ -322,7 +374,59 @@ public sealed class EncryptedDatabaseFile : IPositionedFile, IPageSource
                         src.CopyTo(dst);
                     }
                 }
-                return _innerFile.WriteAt(offset, encoded.AsMemory(0, len), cancellation);
+                TransferReceipt firstReceipt = _innerFile.WriteAt(offset, encoded.AsMemory(0, firstChunkLen), cancellation);
+                if (firstReceipt.Status != TransferStatus.Complete || firstReceipt.ProvenPrefixBytes < (ulong)firstChunkLen || firstPages == totalPages)
+                {
+                    return firstPages == totalPages
+                        ? firstReceipt
+                        : firstReceipt with
+                        {
+                            Attempted = new ByteRange(offset, endWriteOffset),
+                            BackendReportedCount = null,
+                        };
+                }
+
+                ulong totalProven = firstReceipt.ProvenPrefixBytes;
+                int pagesDone = firstPages;
+                TransferReceipt lastReceipt = firstReceipt;
+                while (pagesDone < totalPages)
+                {
+                    int batchPages = Math.Min(totalPages - pagesDone, maxChunkPages);
+                    int batchBytes = batchPages * _pageSize;
+                    int bufOffset = p0Bytes + (pagesDone * _pageSize);
+                    for (int p = 0; p < batchPages; p++)
+                    {
+                        ulong pageNum = (ulong)(1 + pagesDone + p);
+                        ReadOnlySpan<byte> src = buffer.Span.Slice(bufOffset + (p * _pageSize), _pageSize);
+                        Span<byte> dst = encoded.AsSpan(p * _pageSize, _pageSize);
+                        if (cipher.Transforms(pageNum))
+                        {
+                            cipher.Encode(pageNum, src, dst);
+                        }
+                        else
+                        {
+                            src.CopyTo(dst);
+                        }
+                    }
+                    lastReceipt = _innerFile.WriteAt(offset + (ulong)bufOffset, encoded.AsMemory(0, batchBytes), cancellation);
+                    totalProven += lastReceipt.ProvenPrefixBytes;
+                    if (lastReceipt.Status != TransferStatus.Complete || lastReceipt.ProvenPrefixBytes < (ulong)batchBytes)
+                    {
+                        return lastReceipt with
+                        {
+                            Attempted = new ByteRange(offset, endWriteOffset),
+                            BackendReportedCount = null,
+                            ProvenPrefixBytes = totalProven,
+                        };
+                    }
+                    pagesDone += batchPages;
+                }
+                return lastReceipt with
+                {
+                    Attempted = new ByteRange(offset, endWriteOffset),
+                    BackendReportedCount = null,
+                    ProvenPrefixBytes = totalProven,
+                };
             }
             finally
             {
@@ -346,28 +450,58 @@ public sealed class EncryptedDatabaseFile : IPositionedFile, IPageSource
             return _innerFile.WriteAt(offset, buffer, cancellation);
         }
 
-        encoded = ArrayPool<byte>.Shared.Rent(len);
+        int chunkRental = Math.Min(len, maxChunkBytes);
+        byte[] chunkBuf = ArrayPool<byte>.Shared.Rent(chunkRental);
         try
         {
-            for (int p = 0; p < pageCount; p++)
+            int pagesDone = 0;
+            ulong totalProven = 0;
+            TransferReceipt? lastReceipt = null;
+            while (pagesDone < pageCount)
             {
-                ulong pageNum = firstPage + (ulong)p;
-                ReadOnlySpan<byte> src = buffer.Span.Slice(p * _pageSize, _pageSize);
-                Span<byte> dst = encoded.AsSpan(p * _pageSize, _pageSize);
-                if (cipher.Transforms(pageNum))
+                int batchPages = Math.Min(pageCount - pagesDone, maxChunkPages);
+                int batchBytes = batchPages * _pageSize;
+                int bufOffset = pagesDone * _pageSize;
+                for (int p = 0; p < batchPages; p++)
                 {
-                    cipher.Encode(pageNum, src, dst);
+                    ulong pageNum = firstPage + (ulong)(pagesDone + p);
+                    ReadOnlySpan<byte> src = buffer.Span.Slice(bufOffset + (p * _pageSize), _pageSize);
+                    Span<byte> dst = chunkBuf.AsSpan(p * _pageSize, _pageSize);
+                    if (cipher.Transforms(pageNum))
+                    {
+                        cipher.Encode(pageNum, src, dst);
+                    }
+                    else
+                    {
+                        src.CopyTo(dst);
+                    }
                 }
-                else
+                TransferReceipt receipt = _innerFile.WriteAt(offset + (ulong)bufOffset, chunkBuf.AsMemory(0, batchBytes), cancellation);
+                lastReceipt = receipt;
+                totalProven += receipt.ProvenPrefixBytes;
+                if (receipt.Status != TransferStatus.Complete || receipt.ProvenPrefixBytes < (ulong)batchBytes)
                 {
-                    src.CopyTo(dst);
+                    return receipt with
+                    {
+                        Attempted = new ByteRange(offset, endWriteOffset),
+                        BackendReportedCount = pagesDone == 0 ? receipt.BackendReportedCount : null,
+                        ProvenPrefixBytes = totalProven,
+                    };
                 }
+                pagesDone += batchPages;
             }
-            return _innerFile.WriteAt(offset, encoded.AsMemory(0, len), cancellation);
+            return pageCount <= maxChunkPages
+                ? lastReceipt!
+                : lastReceipt! with
+                {
+                    Attempted = new ByteRange(offset, endWriteOffset),
+                    BackendReportedCount = null,
+                    ProvenPrefixBytes = totalProven,
+                };
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(encoded);
+            ArrayPool<byte>.Shared.Return(chunkBuf);
         }
     }
 
