@@ -26,6 +26,8 @@ namespace CalcDb.Com.Ado;
 /// evidence/r-q107-ready-gate/ddl-fk-multi-unnamed-and-notnull-accdb-mdb,
 /// evidence/r-q111-ready-gate/ado-openschema-extended-and-command-refresh-accdb-mdb).
 /// </summary>
+internal readonly record struct SchemaRestrictionValue(bool IsPresent, string? Text, int? Integer);
+
 internal static class AdoSchema
 {
     public const int AdSchemaColumns = 4;
@@ -56,28 +58,131 @@ internal static class AdoSchema
         or (>= 32 and <= 43);
 
     /// <summary>
+    /// Parse a <c>VT_ARRAY|VT_VARIANT</c> Restrictions argument for the 5 recorded schemas
+    /// (<c>adSchemaTables(20)</c>, <c>adSchemaColumns(4)</c>, <c>adSchemaIndexes(12)</c>,
+    /// <c>adSchemaForeignKeys(27)</c>, <c>adSchemaPrimaryKeys(28)</c>;
+    /// evidence/r-ado-stream-record-adox/adox-live-append-and-openschema-restrictions-accdb 86a16034a8.a1 seq 244..2443).
+    /// Returns <paramref name="unsupportedError"/> = true when ACE fails <c>0x800A0CB3</c> (too many restrictions
+    /// or wrong element type); returns <paramref name="refusal"/> for unrecorded schemas.
+    /// </summary>
+    public static unsafe bool TryParseRestrictions(
+        int schemaId,
+        nint psa,
+        out SchemaRestrictionValue[]? parsed,
+        out bool unsupportedError,
+        out Failure? refusal)
+    {
+        parsed = null;
+        unsupportedError = false;
+        refusal = null;
+        int maxSlots = schemaId switch
+        {
+            AdSchemaTables => 4,
+            AdSchemaColumns => 4,
+            AdSchemaIndexes => 5,
+            AdSchemaForeignKeys => 6,
+            AdSchemaPrimaryKeys => 3,
+            _ => -1,
+        };
+        if (maxSlots < 0)
+        {
+            refusal = Failure.NotModelled(
+                "NotModelled.AdoOpenSchemaRestrictions",
+                $"Connection.OpenSchema({schemaId}) with a VT_ARRAY|VT_VARIANT Restrictions argument is not recorded");
+            return false;
+        }
+        if (psa == 0)
+        {
+            return true;
+        }
+        (int Lower, int Count)[] shape = SafeArrays.Shape(psa);
+        if (shape.Length != 1 || shape[0].Count > maxSlots)
+        {
+            // 86a16034a8.a1 seq 2412: 5 elements for adSchemaTables (max 4) -> 0x800A0CB3.
+            unsupportedError = true;
+            return false;
+        }
+        int lower = shape[0].Lower;
+        int count = shape[0].Count;
+        if (count == 0)
+        {
+            return true;
+        }
+        var slots = new SchemaRestrictionValue[maxSlots];
+        bool anyPresent = false;
+        for (int i = 0; i < count; i++)
+        {
+            NativeVariant elem = ByRefValues.Dereference((NativeVariant*)SafeArrays.ElementPointer(psa, lower + i));
+            if (elem.Type is VarType.Empty or VarType.Null || TypedCall.IsMissing(&elem))
+            {
+                continue;
+            }
+            if (schemaId == AdSchemaIndexes && i == 3)
+            {
+                // evidence/r-ado-stream-record-adox/adox-live-append-and-openschema-restrictions-accdb (86a16034a8.a1
+                // seq 1404, 1758) passes VT_EMPTY in adSchemaIndexes slot 3 (TYPE); non-empty TYPE is not recorded.
+                refusal = Failure.NotModelled(
+                    "NotModelled.AdoOpenSchemaRestrictions",
+                    "Connection.OpenSchema(adSchemaIndexes) with a non-empty TYPE restriction (slot 3) is not recorded");
+                return false;
+            }
+            bool isCatalogOrSchemaSlot = i is 0 or 1 || (schemaId == AdSchemaForeignKeys && i is 3 or 4);
+            if (isCatalogOrSchemaSlot)
+            {
+                // 86a16034a8.a1 passes VT_EMPTY in all catalog/schema slots; non-empty values are not recorded.
+                refusal = Failure.NotModelled(
+                    "NotModelled.AdoOpenSchemaRestrictions",
+                    $"Connection.OpenSchema({schemaId}) with a non-empty catalog/schema restriction (slot {i}) is not recorded");
+                return false;
+            }
+            if (elem.Type == VarType.Bstr)
+            {
+                string text = elem.Pointer == 0 ? "" : Bstrs.Chars(elem.Pointer).ToString();
+                slots[i] = new SchemaRestrictionValue(true, text, null);
+                anyPresent = true;
+                continue;
+            }
+            // 86a16034a8.a1 seq 2426: integer 999 in TABLE_NAME slot -> 0x800A0CB3.
+            unsupportedError = true;
+            return false;
+        }
+        parsed = anyPresent ? slots : null;
+        return true;
+    }
+
+    private static bool MatchesNullSlot(SchemaRestrictionValue[]? r, int slot) =>
+        r is null || slot >= r.Length || !r[slot].IsPresent;
+
+    private static bool MatchesTextSlot(SchemaRestrictionValue[]? r, int slot, string? actual) =>
+        r is null || slot >= r.Length || !r[slot].IsPresent
+            || (actual is not null && string.Equals(actual, r[slot].Text, StringComparison.OrdinalIgnoreCase));
+
+    private static bool MatchesIntSlot(SchemaRestrictionValue[]? r, int slot, int actual) =>
+        r is null || slot >= r.Length || !r[slot].IsPresent || r[slot].Integer == actual;
+
+    /// <summary>
     /// Build a materialized <see cref="MemoryRowSource"/> for one of the implemented schema rowsets,
     /// or return null with a named refusal for unrecorded catalog shapes inside the implemented schemas.
     /// </summary>
-    public static MemoryRowSource? TryBuild(AdoOpenSession session, int schemaId, out Failure? refusal)
+    public static MemoryRowSource? TryBuild(AdoOpenSession session, int schemaId, out Failure? refusal, SchemaRestrictionValue[]? restrictions = null)
     {
         refusal = null;
         return schemaId switch
         {
-            AdSchemaColumns => BuildColumns(session, out refusal),
+            AdSchemaColumns => BuildColumns(session, restrictions, out refusal),
             AdSchemaCheckConstraints => BuildCheckConstraints(session, out refusal),
             AdSchemaConstraintColumnUsage => BuildConstraintColumnUsage(session, out refusal),
             AdSchemaKeyColumnUsage => BuildKeyColumnUsage(session, out refusal),
             AdSchemaReferentialConstraints => BuildReferentialConstraints(session, out refusal),
             AdSchemaTableConstraints => BuildTableConstraints(session, out refusal),
-            AdSchemaIndexes => BuildIndexes(session, out refusal),
+            AdSchemaIndexes => BuildIndexes(session, restrictions, out refusal),
             AdSchemaProcedures => BuildProcedures(session, out refusal),
             AdSchemaTablesInfo => BuildTablesInfo(session, out refusal),
-            AdSchemaTables => BuildTables(session, out refusal),
+            AdSchemaTables => BuildTables(session, restrictions, out refusal),
             AdSchemaProviderTypes => BuildProviderTypes(),
             AdSchemaViews => BuildViews(session, out refusal),
-            AdSchemaPrimaryKeys => BuildPrimaryKeys(session, out refusal),
-            AdSchemaForeignKeys => BuildForeignKeys(session, out refusal),
+            AdSchemaPrimaryKeys => BuildPrimaryKeys(session, restrictions, out refusal),
+            AdSchemaForeignKeys => BuildForeignKeys(session, restrictions, out refusal),
             AdSchemaDBInfoKeywords => BuildDbInfoKeywords(),
             AdSchemaDBInfoLiterals => BuildDbInfoLiterals(),
             _ => FailUnbuiltSchema(schemaId, out refusal),
@@ -213,7 +318,7 @@ internal static class AdoSchema
         ColDate("DATE_MODIFIED"),
     ];
 
-    private static MemoryRowSource? BuildTables(AdoOpenSession session, out Failure? refusal)
+    private static MemoryRowSource? BuildTables(AdoOpenSession session, SchemaRestrictionValue[]? restrictions, out Failure? refusal)
     {
         if (!SchemaCatalogMetadata.TryBuildTables(CreateCatalogSource(session), refuseOdbcLinkedTables: true, out List<SchemaTableEntry> entries, out refusal))
         {
@@ -221,20 +326,27 @@ internal static class AdoSchema
         }
 
         var rows = new List<MemoryCell[]>(entries.Count);
-        foreach (SchemaTableEntry entry in entries)
+        if (MatchesNullSlot(restrictions, 0) && MatchesNullSlot(restrictions, 1))
         {
-            rows.Add(
-            [
-                CellNull(),
-                CellNull(),
-                CellText(entry.Name),
-                CellText(entry.TableType),
-                CellNull(),
-                CellText(entry.Description),
-                CellNull(),
-                CellDateBits(entry.DateCreateBits),
-                CellDateBits(entry.DateUpdateBits),
-            ]);
+            foreach (SchemaTableEntry entry in entries)
+            {
+                if (!MatchesTextSlot(restrictions, 2, entry.Name) || !MatchesTextSlot(restrictions, 3, entry.TableType))
+                {
+                    continue;
+                }
+                rows.Add(
+                [
+                    CellNull(),
+                    CellNull(),
+                    CellText(entry.Name),
+                    CellText(entry.TableType),
+                    CellNull(),
+                    CellText(entry.Description),
+                    CellNull(),
+                    CellDateBits(entry.DateCreateBits),
+                    CellDateBits(entry.DateUpdateBits),
+                ]);
+            }
         }
         return MemoryRowSource.FromRows(TablesColumns, rows);
     }
@@ -275,7 +387,7 @@ internal static class AdoSchema
         ColMemo("DESCRIPTION"),
     ];
 
-    private static MemoryRowSource? BuildColumns(AdoOpenSession session, out Failure? refusal)
+    private static MemoryRowSource? BuildColumns(AdoOpenSession session, SchemaRestrictionValue[]? restrictions, out Failure? refusal)
     {
         var options = new SchemaColumnsOptions(
             IncludeSystemTables: false,
@@ -287,39 +399,46 @@ internal static class AdoSchema
         }
 
         var rows = new List<MemoryCell[]>(entries.Count);
-        foreach (SchemaColumnEntry c in entries)
+        if (MatchesNullSlot(restrictions, 0) && MatchesNullSlot(restrictions, 1))
         {
-            rows.Add(
-            [
-                CellNull(),                                                                      // 0 TABLE_CATALOG
-                CellNull(),                                                                      // 1 TABLE_SCHEMA
-                CellText(c.TableName),                                                           // 2 TABLE_NAME
-                CellText(c.ColumnName),                                                          // 3 COLUMN_NAME
-                CellNull(),                                                                      // 4 COLUMN_GUID
-                CellNull(),                                                                      // 5 COLUMN_PROPID
-                CellDouble(c.OrdinalPosition),                                                   // 6 ORDINAL_POSITION (declared 19, runtime VT_R8)
-                CellBool(c.HasDefault),                                                          // 7 COLUMN_HASDEFAULT
-                CellText(c.DefaultText),                                                         // 8 COLUMN_DEFAULT
-                CellDouble(c.ColumnFlags),                                                       // 9 COLUMN_FLAGS (declared 19, runtime VT_R8)
-                CellBool(c.IsNullable),                                                          // 10 IS_NULLABLE
-                CellInt32(c.DataType),                                                           // 11 DATA_TYPE (declared 18, runtime VT_I4)
-                CellNull(),                                                                      // 12 TYPE_GUID
-                c.CharacterMaximumLength is ulong cm ? CellDouble(cm) : CellNull(),              // 13 CHARACTER_MAXIMUM_LENGTH (declared 19, runtime VT_R8)
-                c.CharacterOctetLength is ulong co ? CellDouble(co) : CellNull(),                // 14 CHARACTER_OCTET_LENGTH (declared 19, runtime VT_R8)
-                c.NumericPrecision is ushort np ? CellInt32(np) : CellNull(),                    // 15 NUMERIC_PRECISION (declared 18, runtime VT_I4)
-                c.NumericScale is short ns ? CellInt16(ns) : CellNull(),                         // 16 NUMERIC_SCALE (declared 2, runtime VT_I2)
-                c.DateTimePrecision is uint dp ? CellDouble(dp) : CellNull(),                    // 17 DATETIME_PRECISION (declared 19, runtime VT_R8)
-                CellNull(),                                                                      // 18 CHARACTER_SET_CATALOG
-                CellNull(),                                                                      // 19 CHARACTER_SET_SCHEMA
-                CellNull(),                                                                      // 20 CHARACTER_SET_NAME
-                CellNull(),                                                                      // 21 COLLATION_CATALOG
-                CellNull(),                                                                      // 22 COLLATION_SCHEMA
-                CellNull(),                                                                      // 23 COLLATION_NAME
-                CellNull(),                                                                      // 24 DOMAIN_CATALOG
-                CellNull(),                                                                      // 25 DOMAIN_SCHEMA
-                CellNull(),                                                                      // 26 DOMAIN_NAME
-                CellText(c.Description),                                                         // 27 DESCRIPTION
-            ]);
+            foreach (SchemaColumnEntry c in entries)
+            {
+                if (!MatchesTextSlot(restrictions, 2, c.TableName) || !MatchesTextSlot(restrictions, 3, c.ColumnName))
+                {
+                    continue;
+                }
+                rows.Add(
+                [
+                    CellNull(),                                                                      // 0 TABLE_CATALOG
+                    CellNull(),                                                                      // 1 TABLE_SCHEMA
+                    CellText(c.TableName),                                                           // 2 TABLE_NAME
+                    CellText(c.ColumnName),                                                          // 3 COLUMN_NAME
+                    CellNull(),                                                                      // 4 COLUMN_GUID
+                    CellNull(),                                                                      // 5 COLUMN_PROPID
+                    CellDouble(c.OrdinalPosition),                                                   // 6 ORDINAL_POSITION (declared 19, runtime VT_R8)
+                    CellBool(c.HasDefault),                                                          // 7 COLUMN_HASDEFAULT
+                    CellText(c.DefaultText),                                                         // 8 COLUMN_DEFAULT
+                    CellDouble(c.ColumnFlags),                                                       // 9 COLUMN_FLAGS (declared 19, runtime VT_R8)
+                    CellBool(c.IsNullable),                                                          // 10 IS_NULLABLE
+                    CellInt32(c.DataType),                                                           // 11 DATA_TYPE (declared 18, runtime VT_I4)
+                    CellNull(),                                                                      // 12 TYPE_GUID
+                    c.CharacterMaximumLength is ulong cm ? CellDouble(cm) : CellNull(),              // 13 CHARACTER_MAXIMUM_LENGTH (declared 19, runtime VT_R8)
+                    c.CharacterOctetLength is ulong co ? CellDouble(co) : CellNull(),                // 14 CHARACTER_OCTET_LENGTH (declared 19, runtime VT_R8)
+                    c.NumericPrecision is ushort np ? CellInt32(np) : CellNull(),                    // 15 NUMERIC_PRECISION (declared 18, runtime VT_I4)
+                    c.NumericScale is short ns ? CellInt16(ns) : CellNull(),                         // 16 NUMERIC_SCALE (declared 2, runtime VT_I2)
+                    c.DateTimePrecision is uint dp ? CellDouble(dp) : CellNull(),                    // 17 DATETIME_PRECISION (declared 19, runtime VT_R8)
+                    CellNull(),                                                                      // 18 CHARACTER_SET_CATALOG
+                    CellNull(),                                                                      // 19 CHARACTER_SET_SCHEMA
+                    CellNull(),                                                                      // 20 CHARACTER_SET_NAME
+                    CellNull(),                                                                      // 21 COLLATION_CATALOG
+                    CellNull(),                                                                      // 22 COLLATION_SCHEMA
+                    CellNull(),                                                                      // 23 COLLATION_NAME
+                    CellNull(),                                                                      // 24 DOMAIN_CATALOG
+                    CellNull(),                                                                      // 25 DOMAIN_SCHEMA
+                    CellNull(),                                                                      // 26 DOMAIN_NAME
+                    CellText(c.Description),                                                         // 27 DESCRIPTION
+                ]);
+            }
         }
         return MemoryRowSource.FromRows(ColumnsSchemaColumns, rows);
     }
@@ -357,7 +476,7 @@ internal static class AdoSchema
         ColBool("INTEGRATED"),
     ];
 
-    private static MemoryRowSource? BuildIndexes(AdoOpenSession session, out Failure? refusal)
+    private static MemoryRowSource? BuildIndexes(AdoOpenSession session, SchemaRestrictionValue[]? restrictions, out Failure? refusal)
     {
         if (!SchemaCatalogMetadata.TryBuildIndexes(CreateCatalogSource(session), strictAdoRefusals: true, out List<SchemaIndexEntry> entries, out refusal))
         {
@@ -365,36 +484,45 @@ internal static class AdoSchema
         }
 
         var rows = new List<MemoryCell[]>(entries.Count);
-        foreach (SchemaIndexEntry ix in entries)
+        if (MatchesNullSlot(restrictions, 0) && MatchesNullSlot(restrictions, 1))
         {
-            rows.Add(
-            [
-                CellNull(),                               // 0 TABLE_CATALOG
-                CellNull(),                               // 1 TABLE_SCHEMA
-                CellText(ix.TableName),                   // 2 TABLE_NAME
-                CellNull(),                               // 3 INDEX_CATALOG
-                CellNull(),                               // 4 INDEX_SCHEMA
-                CellText(ix.IndexName),                   // 5 INDEX_NAME
-                CellBool(ix.IsPrimaryKey),                // 6 PRIMARY_KEY
-                CellBool(ix.IsUnique),                    // 7 UNIQUE
-                CellBool(false),                          // 8 CLUSTERED
-                CellInt32(1),                             // 9 TYPE (DBPROPVAL_IT_BTREE, declared 18, runtime VT_I4)
-                CellInt32(100),                           // 10 FILL_FACTOR
-                CellInt32(4096),                          // 11 INITIAL_SIZE
-                CellInt32(ix.IsRequired ? 1 : 0),         // 12 NULLS (1=DISALLOW on PK/Required, 0=ALLOW)
-                CellBool(false),                          // 13 SORT_BOOKMARKS
-                CellBool(true),                           // 14 AUTO_UPDATE
-                CellInt32(4),                             // 15 NULL_COLLATION (DBPROPVAL_NC_LOW)
-                CellDouble(ix.OrdinalPosition),           // 16 ORDINAL_POSITION (declared 19, runtime VT_R8)
-                CellText(ix.ColumnName),                  // 17 COLUMN_NAME
-                CellNull(),                               // 18 COLUMN_GUID
-                CellNull(),                               // 19 COLUMN_PROPID
-                CellInt16(ix.Collation),                  // 20 COLLATION (1=ASC, 2=DESC)
-                CellDecimalUInt(ix.Cardinality),          // 21 CARDINALITY (declared 21, runtime VT_DECIMAL scale 0)
-                CellInt32(1),                             // 22 PAGES
-                CellNull(),                               // 23 FILTER_CONDITION
-                CellBool(true),                           // 24 INTEGRATED
-            ]);
+            foreach (SchemaIndexEntry ix in entries)
+            {
+                if (!MatchesTextSlot(restrictions, 2, ix.IndexName)
+                    || !MatchesIntSlot(restrictions, 3, 1)
+                    || !MatchesTextSlot(restrictions, 4, ix.TableName))
+                {
+                    continue;
+                }
+                rows.Add(
+                [
+                    CellNull(),                               // 0 TABLE_CATALOG
+                    CellNull(),                               // 1 TABLE_SCHEMA
+                    CellText(ix.TableName),                   // 2 TABLE_NAME
+                    CellNull(),                               // 3 INDEX_CATALOG
+                    CellNull(),                               // 4 INDEX_SCHEMA
+                    CellText(ix.IndexName),                   // 5 INDEX_NAME
+                    CellBool(ix.IsPrimaryKey),                // 6 PRIMARY_KEY
+                    CellBool(ix.IsUnique),                    // 7 UNIQUE
+                    CellBool(false),                          // 8 CLUSTERED
+                    CellInt32(1),                             // 9 TYPE (DBPROPVAL_IT_BTREE, declared 18, runtime VT_I4)
+                    CellInt32(100),                           // 10 FILL_FACTOR
+                    CellInt32(4096),                          // 11 INITIAL_SIZE
+                    CellInt32(ix.IsRequired ? 1 : 0),         // 12 NULLS (1=DISALLOW on PK/Required, 0=ALLOW)
+                    CellBool(false),                          // 13 SORT_BOOKMARKS
+                    CellBool(true),                           // 14 AUTO_UPDATE
+                    CellInt32(4),                             // 15 NULL_COLLATION (DBPROPVAL_NC_LOW)
+                    CellDouble(ix.OrdinalPosition),           // 16 ORDINAL_POSITION (declared 19, runtime VT_R8)
+                    CellText(ix.ColumnName),                  // 17 COLUMN_NAME
+                    CellNull(),                               // 18 COLUMN_GUID
+                    CellNull(),                               // 19 COLUMN_PROPID
+                    CellInt16(ix.Collation),                  // 20 COLLATION (1=ASC, 2=DESC)
+                    CellDecimalUInt(ix.Cardinality),          // 21 CARDINALITY (declared 21, runtime VT_DECIMAL scale 0)
+                    CellInt32(1),                             // 22 PAGES
+                    CellNull(),                               // 23 FILTER_CONDITION
+                    CellBool(true),                           // 24 INTEGRATED
+                ]);
+            }
         }
         return MemoryRowSource.FromRows(IndexesColumns, rows);
     }
@@ -415,7 +543,7 @@ internal static class AdoSchema
         ColWStr("PK_NAME"),
     ];
 
-    private static MemoryRowSource? BuildPrimaryKeys(AdoOpenSession session, out Failure? refusal)
+    private static MemoryRowSource? BuildPrimaryKeys(AdoOpenSession session, SchemaRestrictionValue[]? restrictions, out Failure? refusal)
     {
         if (!SchemaCatalogMetadata.TryBuildPrimaryKeys(CreateCatalogSource(session), strictAdoRefusals: true, out List<SchemaPrimaryKeyEntry> entries, out refusal))
         {
@@ -423,19 +551,26 @@ internal static class AdoSchema
         }
 
         var rows = new List<MemoryCell[]>(entries.Count);
-        foreach (SchemaPrimaryKeyEntry pk in entries)
+        if (MatchesNullSlot(restrictions, 0) && MatchesNullSlot(restrictions, 1))
         {
-            rows.Add(
-            [
-                CellNull(),
-                CellNull(),
-                CellText(pk.TableName),
-                CellText(pk.ColumnName),
-                CellNull(),
-                CellNull(),
-                CellDouble(pk.Ordinal),
-                CellText(pk.PkName),
-            ]);
+            foreach (SchemaPrimaryKeyEntry pk in entries)
+            {
+                if (!MatchesTextSlot(restrictions, 2, pk.TableName))
+                {
+                    continue;
+                }
+                rows.Add(
+                [
+                    CellNull(),
+                    CellNull(),
+                    CellText(pk.TableName),
+                    CellText(pk.ColumnName),
+                    CellNull(),
+                    CellNull(),
+                    CellDouble(pk.Ordinal),
+                    CellText(pk.PkName),
+                ]);
+            }
         }
         return MemoryRowSource.FromRows(PrimaryKeysColumns, rows);
     }
@@ -524,7 +659,7 @@ internal static class AdoSchema
         return uniqueFallback;
     }
 
-    private static MemoryRowSource? BuildForeignKeys(AdoOpenSession session, out Failure? refusal)
+    private static MemoryRowSource? BuildForeignKeys(AdoOpenSession session, SchemaRestrictionValue[]? restrictions, out Failure? refusal)
     {
         refusal = null;
         using var builder = new SchemaRowsetBuilder();
@@ -536,7 +671,11 @@ internal static class AdoSchema
                 relErr ?? "adSchemaForeignKeys: MSysRelationships could not be read");
             return null;
         }
-        if (rels.Count > 0)
+        if (rels.Count > 0
+            && MatchesNullSlot(restrictions, 0)
+            && MatchesNullSlot(restrictions, 1)
+            && MatchesNullSlot(restrictions, 3)
+            && MatchesNullSlot(restrictions, 4))
         {
             IndexDescriptorRules ixRules = session.Format.IndexDescriptor;
             var parentDefs = new Dictionary<string, TableDefinition>(StringComparer.OrdinalIgnoreCase);
@@ -557,6 +696,10 @@ internal static class AdoSchema
                 if (!IsSupportedSchemaRelationship(rel, "adSchemaForeignKeys", out refusal))
                 {
                     return null;
+                }
+                if (!MatchesTextSlot(restrictions, 2, rel.Table) || !MatchesTextSlot(restrictions, 5, rel.ForeignTable))
+                {
+                    continue;
                 }
                 (string updateRule, string deleteRule) = ReferentialActionRules(rel.Attributes);
                 string? pkName = parentDefs.TryGetValue(rel.Table, out TableDefinition? parentDef)

@@ -984,6 +984,24 @@ internal sealed unsafe class DatabaseObject : DaoObject
             }
             return workspace.Fail(3031, "Not a valid password.");
         }
+        ulong extentPages = file.GetExtent() / (ulong)format.PageSize;
+        if (extentPages > LargeFileMode.LargeFileMaxPages)
+        {
+            file.Dispose();
+            return workspace.Fail(3049, $"Cannot open database '{name}' ({extentPages} pages exceeds the 64 GiB RowLocator ceiling).");
+        }
+        if (!profile.IsLargeFileSealed && extentPages > LargeFileMode.StandardMaxPages)
+        {
+            // Astra C1 (R-LARGE-1/LFM-OVER2G 518433409a.a1): NEVER admit an unsealed oversized database for ordinary
+            // shared read-write mutation; admit only read-only inspection or (for ACCDB) explicit exclusive recovery/seal.
+            if (!readOnly && (!exclusive || !profile.IsAce))
+            {
+                file.Dispose();
+                return workspace.Fail(
+                    3049,
+                    $"Cannot open unsealed oversized database '{name}' ({extentPages} pages > {LargeFileMode.StandardMaxPages} without Page 0 0x80 seal; Astra C1 UnsealedOversizedRecovery) for {(profile.IsAce ? "shared read-write" : "write")} access.");
+            }
+        }
         // BUG-PEER-LOCK-ADMISSION (W-11/W-12): join companion .laccdb/.ldb BEFORE catalog bootstrap so peers
         // see this shared session throughout bootstrap, and dispose the slot cleanly if bootstrap fails.
         LockFile? lockFile = null;
@@ -1007,13 +1025,22 @@ internal sealed unsafe class DatabaseObject : DaoObject
             }
         }
         InProcessFileCoordinator coordinator = FileSessionPool.GetOrCreateCoordinator(full);
-        ulong pages = file.GetExtent() / (ulong)format.PageSize;
+        ulong pages = extentPages;
+        ulong initialExtentLimitBytes = profile.IsAce && (profile.IsLargeFileSealed || pages > LargeFileMode.StandardMaxPages)
+            ? LargeFileMode.LargeFileMaxExtentBytes
+            : LargeFileMode.StandardMaxExtentBytes;
         bool kept = false;
         EncryptedDatabaseFile? encryptedFile = null;
         ComDatabaseSession? session = null;
         try
         {
-            PageCache cache = file.CreateCache(format.PageSize, workspace.Engine.CacheFrames, coordinator.Locks, cipher, out encryptedFile);
+            PageCache cache = file.CreateCache(
+                format.PageSize,
+                workspace.Engine.CacheFrames,
+                coordinator.Locks,
+                cipher,
+                out encryptedFile,
+                extentPolicy: new FileExtentPolicy(initialExtentLimitBytes));
             CatalogSnapshot? catalog = CatalogBootstrap.Open(cache, format, pages, out CatalogFailure? failure, readProperties: true);
             if (catalog is null)
             {
@@ -1182,6 +1209,13 @@ internal sealed unsafe class DatabaseObject : DaoObject
         }
         if (!readOnly && session.ReadOnly)
         {
+            if (session.LargeFileState == LargeFileState.UnsealedOversizedRecovery)
+            {
+                // Astra C1: never upgrade an unsealed oversized read-only inspection session to shared read-write.
+                return workspace.Fail(
+                    3049,
+                    $"Cannot open unsealed oversized database '{name}' ({session.PageCount} pages > {LargeFileMode.StandardMaxPages} without Page 0 0x80 seal; Astra C1 UnsealedOversizedRecovery) for shared read-write access.");
+            }
             OpenResult upgrade = session.TryOpenFileSharedReadWriteCandidate(out WindowsFile? candidate);
             if (!upgrade.Succeeded)
             {
@@ -1301,7 +1335,13 @@ internal sealed unsafe class DatabaseObject : DaoObject
 
             ulong pageCount = (ulong)synthesizedPages.Length;
             DatabaseProtection.TryAuthenticate(synthesizedPages[0], request.Password, out _, out IFormatPageCipher cipher, out _, format);
-            var cache = file.CreateCache(format.PageSize, workspace.Engine.CacheFrames, locks: null, cipher, out EncryptedDatabaseFile encryptedFile);
+            var cache = file.CreateCache(
+                format.PageSize,
+                workspace.Engine.CacheFrames,
+                locks: null,
+                cipher,
+                out EncryptedDatabaseFile encryptedFile,
+                extentPolicy: new FileExtentPolicy(LargeFileMode.StandardMaxExtentBytes));
             CatalogSnapshot? catalog = CatalogBootstrap.Open(cache, format, pageCount, out CatalogFailure? failure, readProperties: true);
             if (catalog is null)
             {
@@ -3091,6 +3131,13 @@ internal sealed unsafe class DatabaseObject : DaoObject
             }
             if (!ReadOnly && joinedSession.ReadOnly)
             {
+                if (joinedSession.LargeFileState == LargeFileState.UnsealedOversizedRecovery)
+                {
+                    // Astra C1: never upgrade an unsealed oversized read-only linked target session to shared read-write.
+                    error = LinkedTargetError.ReadFailure;
+                    failure = $"Cannot open unsealed oversized linked database '{fullPath}' ({joinedSession.PageCount} pages > {LargeFileMode.StandardMaxPages} without Page 0 0x80 seal; Astra C1 UnsealedOversizedRecovery) for shared read-write access.";
+                    return null;
+                }
                 OpenResult upgrade = joinedSession.TryOpenFileSharedReadWriteCandidate(out WindowsFile? candidate);
                 if (!upgrade.Succeeded)
                 {
@@ -3183,6 +3230,22 @@ internal sealed unsafe class DatabaseObject : DaoObject
             failure = $"linked database '{fullPath}' could not be authenticated";
             return null;
         }
+        ulong extentPages = file.GetExtent() / (ulong)format.PageSize;
+        if (extentPages > LargeFileMode.LargeFileMaxPages)
+        {
+            file.Dispose();
+            error = LinkedTargetError.ReadFailure;
+            failure = $"linked database '{fullPath}' ({extentPages} pages) exceeds the 64 GiB RowLocator ceiling";
+            return null;
+        }
+        if (!profile.IsLargeFileSealed && extentPages > LargeFileMode.StandardMaxPages && !ReadOnly && (!exclusive || !profile.IsAce))
+        {
+            // Astra C1: never admit an unsealed oversized linked target for ordinary shared read-write access.
+            file.Dispose();
+            error = LinkedTargetError.ReadFailure;
+            failure = $"Cannot open unsealed oversized linked database '{fullPath}' ({extentPages} pages > {LargeFileMode.StandardMaxPages} without Page 0 0x80 seal; Astra C1 UnsealedOversizedRecovery) for {(profile.IsAce ? "shared read-write" : "write")} access.";
+            return null;
+        }
         // BUG-PEER-LOCK-ADMISSION (W-11/W-12): join companion .laccdb/.ldb BEFORE catalog bootstrap so peers
         // see this shared linked target open throughout bootstrap, and release the slot if bootstrap fails.
         LockFile? lockFile = null;
@@ -3198,13 +3261,22 @@ internal sealed unsafe class DatabaseObject : DaoObject
             }
         }
         InProcessFileCoordinator coordinator = FileSessionPool.GetOrCreateCoordinator(fullPath);
-        ulong pages = file.GetExtent() / (ulong)format.PageSize;
+        ulong pages = extentPages;
+        ulong initialExtentLimit = profile.IsAce && (profile.IsLargeFileSealed || pages > LargeFileMode.StandardMaxPages)
+            ? LargeFileMode.LargeFileMaxExtentBytes
+            : LargeFileMode.StandardMaxExtentBytes;
         bool kept = false;
         EncryptedDatabaseFile? encryptedFile = null;
         ComDatabaseSession? createdSession = null;
         try
         {
-            PageCache cache = file.CreateCache(format.PageSize, Engine.CacheFrames, coordinator.Locks, cipher, out encryptedFile);
+            PageCache cache = file.CreateCache(
+                format.PageSize,
+                Engine.CacheFrames,
+                coordinator.Locks,
+                cipher,
+                out encryptedFile,
+                extentPolicy: new FileExtentPolicy(initialExtentLimit));
             CatalogSnapshot? catalog = CatalogBootstrap.Open(cache, format, pages, out CatalogFailure? catFail, readProperties: true);
             if (catalog is null)
             {
@@ -3686,7 +3758,22 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 return false;
             }
             ulong pageCount = file.GetExtent() / (ulong)format.PageSize;
-            PageCache cache = file.CreateCache(format.PageSize, cacheFrames, null, cipher, out EncryptedDatabaseFile encFile);
+            if (pageCount > LargeFileMode.LargeFileMaxPages)
+            {
+                error = LinkedTargetError.ReadFailure;
+                detail = $"linked database '{fullPath}' ({pageCount} pages) exceeds the 64 GiB RowLocator ceiling";
+                return false;
+            }
+            ulong roExtentLimit = profile.IsAce && (profile.IsLargeFileSealed || pageCount > LargeFileMode.StandardMaxPages)
+                ? LargeFileMode.LargeFileMaxExtentBytes
+                : LargeFileMode.StandardMaxExtentBytes;
+            PageCache cache = file.CreateCache(
+                format.PageSize,
+                cacheFrames,
+                null,
+                cipher,
+                out EncryptedDatabaseFile encFile,
+                extentPolicy: new FileExtentPolicy(roExtentLimit));
             using (encFile)
             {
                 CatalogSnapshot? catalog = CatalogBootstrap.Open(cache, format, pageCount, out CatalogFailure? catFail, readProperties: true);
@@ -6944,6 +7031,46 @@ internal sealed unsafe class DatabaseObject : DaoObject
             return InheritedWriteRefusal($"Property mutation on {objectLabel}");
         }
         TransactionCoordinator workspace = _workspace.Transactions;
+        bool isLargeModeDatabaseProp = string.Equals(objectLabel, "Database (MSysDb)", StringComparison.Ordinal)
+            && string.Equals(propertyName, LargeFileMode.LargeModePropertyName, StringComparison.OrdinalIgnoreCase);
+        if (isLargeModeDatabaseProp)
+        {
+            // Gate 4 Finding #7: refresh shared Page 0 state before checking Profile.IsLargeFileSealed / PageCount
+            // so a peer's 0x02 -> 0x82 seal cannot be bypassed by a stale shared handle.
+            _session.RefreshBeforeWrite(allPages: false);
+            // Book v1.2 Extension Addendum A-04 §§2.2, 3.1, D-LARGE-2, Astra C1:
+            // - Jet 4 MDB refuses CalcDbLargeMode opt-in/mutation with DAO 3001.
+            // - Mutating CalcDbLargeMode inside BeginTrans (any depth, shared or exclusive) fails DAO 3246.
+            // - Disabling or deleting CalcDbLargeMode on a LargeActive (0x80-sealed) or UnsealedOversizedRecovery file fails DAO 3219.
+            if (!Profile.IsAce)
+            {
+                return Fail(3001, DaoErrors.InvalidArgument);
+            }
+            if (workspace.Depth > 0)
+            {
+                return Fail(3246, DaoErrors.NotSupportedInTransactions);
+            }
+            bool enabling = false;
+            if (propertyValue is not null)
+            {
+                if (propertyValue.NativeType != NativeTypes.Boolean)
+                {
+                    return Fail(3001, DaoErrors.InvalidArgument);
+                }
+                enabling = propertyValue.Payload.Length > 0 && propertyValue.Payload[0] != 0;
+                propertyValue = LargeFileProperty.CreateStoredProperty(enabling);
+            }
+            if (Profile.IsLargeFileSealed && !enabling)
+            {
+                return Fail(3219, DaoErrors.InvalidOperation);
+            }
+            if (!Profile.IsLargeFileSealed && PageCount > LargeFileMode.StandardMaxPages)
+            {
+                return enabling
+                    ? Fail(3001, DaoErrors.InvalidArgument)
+                    : Fail(3219, DaoErrors.InvalidOperation);
+            }
+        }
         // evidence/r-q72-polish-ready-gate/lvprop-3page-chain-and-second-extent-accdb (calls 39-56):
         // shared ACCDB depth-1 Database (MSysDb) user-property mutations are admitted inside BeginTrans and
         // stay visible on the open handle across Rollback while disk MSysObjects.LvProp rolls back cleanly;

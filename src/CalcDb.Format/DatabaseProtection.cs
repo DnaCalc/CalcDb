@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
 using System.Xml;
@@ -174,12 +175,18 @@ public sealed class Jet4Rc4PageCipher : IFormatPageCipher
 /// <summary>
 /// ACE 12/14 ACCDB Agile AES-256-CBC + SHA-512 page cipher (II-14 §§13–14, MS-OFFCRYPTO Agile + Access page IV):
 /// for <c>pageNumber &gt; 0</c>, <c>iv = SHA512(keyDataSalt || (encodingKey XOR LE32(pageNumber)))[0..16]</c>.
+/// Pools initialized <see cref="Aes"/> key schedules across page operations (A-04 §6.1, P10).
 /// </summary>
-public sealed class AccdbAgilePageCipher : IFormatPageCipher
+public sealed class AccdbAgilePageCipher : IFormatPageCipher, IDisposable
 {
+    private const int MaxPooledAesInstances = 16;
+
     private readonly byte[] _docKey;
     private readonly byte[] _encodingKey;
     private readonly byte[] _keyDataSalt;
+    private readonly ConcurrentBag<Aes> _aesPool = [];
+    private int _pooledCount;
+    private int _disposed;
 
     public AccdbAgilePageCipher(ReadOnlySpan<byte> documentKey, ReadOnlySpan<byte> encodingKey, ReadOnlySpan<byte> keyDataSalt)
     {
@@ -206,11 +213,18 @@ public sealed class AccdbAgilePageCipher : IFormatPageCipher
         }
         Span<byte> iv = stackalloc byte[16];
         DerivePageIv(pageNumber, iv);
-        using Aes aes = CreateAes(_docKey);
-        int written = aes.DecryptCbc(stored, iv, decoded, PaddingMode.None);
-        if (written != stored.Length)
+        Aes aes = RentAes();
+        try
         {
-            throw new CryptographicException($"Agile page {pageNumber} decrypt produced {written} of {stored.Length} bytes.");
+            int written = aes.DecryptCbc(stored, iv, decoded, PaddingMode.None);
+            if (written != stored.Length)
+            {
+                throw new CryptographicException($"Agile page {pageNumber} decrypt produced {written} of {stored.Length} bytes.");
+            }
+        }
+        finally
+        {
+            ReturnAes(aes);
         }
     }
 
@@ -227,12 +241,64 @@ public sealed class AccdbAgilePageCipher : IFormatPageCipher
         }
         Span<byte> iv = stackalloc byte[16];
         DerivePageIv(pageNumber, iv);
-        using Aes aes = CreateAes(_docKey);
-        int written = aes.EncryptCbc(decoded, iv, stored, PaddingMode.None);
-        if (written != decoded.Length)
+        Aes aes = RentAes();
+        try
         {
-            throw new CryptographicException($"Agile page {pageNumber} encrypt produced {written} of {decoded.Length} bytes.");
+            int written = aes.EncryptCbc(decoded, iv, stored, PaddingMode.None);
+            if (written != decoded.Length)
+            {
+                throw new CryptographicException($"Agile page {pageNumber} encrypt produced {written} of {decoded.Length} bytes.");
+            }
         }
+        finally
+        {
+            ReturnAes(aes);
+        }
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+        while (_aesPool.TryTake(out Aes? aes))
+        {
+            Interlocked.Decrement(ref _pooledCount);
+            aes.Dispose();
+        }
+    }
+
+    private Aes RentAes()
+    {
+        if (Volatile.Read(ref _disposed) == 0 && _aesPool.TryTake(out Aes? aes))
+        {
+            Interlocked.Decrement(ref _pooledCount);
+            return aes;
+        }
+        return CreateAes(_docKey);
+    }
+
+    private void ReturnAes(Aes aes)
+    {
+        if (Volatile.Read(ref _disposed) == 0 && Interlocked.Increment(ref _pooledCount) <= MaxPooledAesInstances)
+        {
+            _aesPool.Add(aes);
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                while (_aesPool.TryTake(out Aes? stray))
+                {
+                    Interlocked.Decrement(ref _pooledCount);
+                    stray.Dispose();
+                }
+            }
+            return;
+        }
+        if (Volatile.Read(ref _disposed) == 0)
+        {
+            Interlocked.Decrement(ref _pooledCount);
+        }
+        aes.Dispose();
     }
 
     private void DerivePageIv(ulong pageNumber, Span<byte> ivOut)
@@ -499,7 +565,8 @@ public static class DatabaseProtection
         Span<byte> storedPage0,
         string? newPassword,
         FormatDescriptor d,
-        AgileEncryptionMaterial? material = null)
+        AgileEncryptionMaterial? material = null,
+        bool preserveModernVersion = false)
     {
         if (newPassword is not null && !IsValidNewPassword(newPassword))
         {
@@ -513,10 +580,20 @@ public static class DatabaseProtection
             throw new ArgumentException("Page 0 creation DATE is not a finite day number.", nameof(storedPage0));
         }
 
-        // Protecting or clearing an ACCDB sets format version 03 01 (dbVersion140 / Agile) and preserves it on clear
-        // (a68320f3ea.a1: after-accdb-newpwd-close, after-accdb-newpwd-clear-close, after-accdb-compact-clear).
-        d.Header.Version.Write(decoded, 3u);
-        decoded[d.Header.Version.Offset + 1] = 0x01;
+        // Protecting or clearing an ACCDB ALWAYS preserves any Page 0 0x80 LargeActive safety seal (A-04 §2.3 D-LARGE-3).
+        // Per evidence/r-large-1/lfm-encrypt-ver-accdb (cdb10b69b3.a1) & r-q76:
+        // - In-place Database.NewPassword (preserveModernVersion: false) writes base 03 01 (0x03/0x83 + [21]=0x01);
+        // - CompactDatabase(..., ";pwd=secret") (preserveModernVersion: true) preserves Ace2016 (05 00 / 85 00) and
+        //   Ace2019 (06 00 / 86 00) via UpgradePreservingSeal.
+        byte currentRawVersion = (byte)d.Header.Version.Read(decoded);
+        byte targetVersion = preserveModernVersion
+            ? LargeFileMode.UpgradePreservingSeal(currentRawVersion, 3)
+            : (byte)((currentRawVersion & LargeFileMode.LargeSealBit) | 3);
+        d.Header.Version.Write(decoded, targetVersion);
+        if ((targetVersion & 0x7F) <= 3)
+        {
+            decoded[d.Header.Version.Offset + 1] = 0x01;
+        }
 
         if (string.IsNullOrEmpty(newPassword))
         {

@@ -1533,8 +1533,9 @@ public static unsafe class ActionExecutor
 
         // Collect qualifying RowIds in storage scan order before mutating any row so key-moving updates
         // (R-SQL-2 ACT-SEL-01/02: r-q-expr-sql/act-sel-repeated-keys, r-sql-2-3/act-sel-range) visit each
-        // qualifying row exactly once and never revisit or skip moved rows.
-        List<RowId>? candidates = CollectCandidates(plan, database, paramValues, out SqlFailure? scanFailure);
+        // qualifying row exactly once and never revisit or skip moved rows. Stored in fixed-size RowId chunks
+        // (A-04 §6.5, O6, P17) so large tables never hit the CLR 2 GiB single-array wall.
+        RowIdChunkedList? candidates = CollectCandidates(plan, database, paramValues, out SqlFailure? scanFailure);
         if (candidates is null)
         {
             return ActionOutcome.Fail(scanFailure!);
@@ -1591,7 +1592,7 @@ public static unsafe class ActionExecutor
 
             try
             {
-                for (int r = 0; r < candidates.Count; r++)
+                for (long r = 0; r < candidates.Count; r++)
                 {
                     RowId rowId = candidates[r];
                     if (cursor.SetBookmark(TableBookmark.Encode(rowId)) is { } bmFail)
@@ -2061,7 +2062,7 @@ public static unsafe class ActionExecutor
 
     private static bool CheckMultiRowCheckUpdate(
         TableEditContext editContext,
-        int candidateCount,
+        long candidateCount,
         ISqlActionDatabase database,
         ActionErrorSource errorSource,
         out SqlFailure? failure)
@@ -2365,7 +2366,7 @@ public static unsafe class ActionExecutor
             }
         }
 
-        List<RowId>? candidates = CollectCandidates(plan, database, paramValues, out SqlFailure? scanFailure);
+        RowIdChunkedList? candidates = CollectCandidates(plan, database, paramValues, out SqlFailure? scanFailure);
         if (candidates is null)
         {
             return ActionOutcome.Fail(scanFailure!);
@@ -2401,7 +2402,7 @@ public static unsafe class ActionExecutor
             return ActionOutcome.Fail(joinFail!);
         }
 
-        var candidates = new List<RowId>();
+        var candidates = new RowIdChunkedList();
         var seenRowIds = new HashSet<RowId>();
         bool hasDuplicateTarget = false;
         var joinedRow = new JoinedActionRowContext(joinCursor, plan.Subqueries, database, paramValues);
@@ -2459,7 +2460,7 @@ public static unsafe class ActionExecutor
         BoundAction plan,
         ISqlActionDatabase database,
         bool failOnError,
-        List<RowId> candidates,
+        RowIdChunkedList candidates,
         Func<SqlFailure, bool>? acceptsFailure)
     {
         if (candidates.Count == 0)
@@ -2499,7 +2500,7 @@ public static unsafe class ActionExecutor
             HashSet<RowId>? deletedInBatch = null;
             try
             {
-                for (int r = 0; r < candidates.Count; r++)
+                for (long r = 0; r < candidates.Count; r++)
                 {
                     RowId rowId = candidates[r];
                     if (deletedInBatch is not null && deletedInBatch.Contains(rowId))
@@ -2660,7 +2661,7 @@ public static unsafe class ActionExecutor
         return HandleUpdateOutcome(outcome, failOnError, out SqlFailure? fail) ? fail : null;
     }
 
-    private static List<RowId>? CollectCandidates(
+    private static RowIdChunkedList? CollectCandidates(
         BoundAction plan,
         ISqlActionDatabase database,
         NativeVariant[] paramValues,
@@ -2683,7 +2684,7 @@ public static unsafe class ActionExecutor
                 }
                 if (nav is not null)
                 {
-                    var pkIds = new List<RowId>();
+                    var pkIds = new RowIdChunkedList();
                     for (IndexPosition? pos = nav.First(); pos is { } at; pos = nav.Next(at))
                     {
                         pkIds.Add(at.Row);
@@ -2756,70 +2757,81 @@ public static unsafe class ActionExecutor
                         Span<byte> keyBuf = stackalloc byte[16];
                         if (IndexKeys.TryWriteField(keyBuf, longCodec, bestPi.Columns[0].Ascending, new KeyValue(KeyValueKind.Integer, Integer: keyVal), out int keyLen))
                         {
+                            const int MaxIndexedCandidates = 65_536;
                             ReadOnlySpan<byte> prefix = keyBuf[..keyLen];
                             var indexed = new List<RowId>();
-                            if (!nav.TryCollectPrefix(prefix, indexed, exactKey: false, excludeSelf: null, stopAfterFirst: false, out _))
+                            if (!nav.TryCollectPrefix(prefix, indexed, exactKey: false, excludeSelf: null, stopAfterFirst: false, MaxIndexedCandidates, out _, out bool exceededIndexedLimit))
                             {
                                 failure = SqlFailure.Open(SqlPhase.Execute, "NotModelled.Storage", nav.LastFailure?.Predicate ?? $"index {bestPi.Number} traversal failed");
                                 return null;
                             }
-                            if (indexed.Count == 0)
+                            if (!exceededIndexedLimit)
                             {
-                                // Preserve OwnedMap storage validation on empty indexed results (M2).
-                                RowReader? emptyCheck = database.OpenRows(plan.TargetTable, out string? emptyReadFail);
-                                if (emptyCheck is null)
+                                if (indexed.Count == 0)
                                 {
-                                    failure = SqlFailure.Open(SqlPhase.Execute, "NotModelled.Storage", emptyReadFail ?? "the target table cannot be read");
-                                    return null;
-                                }
-                                emptyCheck.Dispose();
-                                failure = null;
-                                return indexed;
-                            }
-                            if (indexed.Count > 1)
-                            {
-                                indexed.Sort(static (a, b) => a.Page != b.Page ? a.Page.CompareTo(b.Page) : a.Row.CompareTo(b.Row));
-                                for (int di = 1; di < indexed.Count; di++)
-                                {
-                                    if (indexed[di] == indexed[di - 1])
+                                    // Preserve full OwnedMap bitmap validation on empty indexed results (M2/M3).
+                                    RowReader? emptyCheck = database.OpenRows(plan.TargetTable, out string? emptyReadFail);
+                                    if (emptyCheck is null)
                                     {
-                                        failure = SqlFailure.Open(SqlPhase.Execute, "NotModelled.Storage", $"index {bestPi.Number} contains duplicate locator {indexed[di]}");
+                                        failure = SqlFailure.Open(SqlPhase.Execute, "NotModelled.Storage", emptyReadFail ?? "the target table cannot be read");
                                         return null;
                                     }
-                                }
-                            }
-                            RowReader? verifyReader = database.OpenRows(plan.TargetTable, out string? verifyReadFail);
-                            if (verifyReader is null)
-                            {
-                                failure = SqlFailure.Open(SqlPhase.Execute, "NotModelled.Storage", verifyReadFail ?? "the target table cannot be read");
-                                return null;
-                            }
-                            using (verifyReader)
-                            {
-                                var evalRow = new ActionRowContext(verifyReader, paramValues, plan.Subqueries, database, plan.HostContext);
-                                var verified = new List<RowId>(indexed.Count);
-                                for (int i = 0; i < indexed.Count; i++)
-                                {
-                                    RowId id = indexed[i];
-                                    verifyReader.Position(id);
-                                    switch (plan.Where.Test(evalRow))
+                                    using (emptyCheck)
                                     {
-                                        case RowTest.Match:
-                                            verified.Add(id);
-                                            break;
-                                        case RowTest.NoMatch:
-                                            break;
-                                        case RowTest.Failed:
-                                            if (!plan.Where.LastFailure!.IsNotModelled && plan.Where.LastFailure.Number == 3167)
-                                            {
-                                                break;
-                                            }
-                                            failure = MapWhereFailure(plan, plan.Where.LastFailure!);
+                                        if (!emptyCheck.Scan.Navigator.ValidateAllBitmapBlocks(out TraversalFailure? mapFail))
+                                        {
+                                            failure = SqlFailure.Open(SqlPhase.Execute, "NotModelled.Storage", mapFail?.Predicate ?? "the target table owned map could not be validated");
                                             return null;
+                                        }
+                                    }
+                                    failure = null;
+                                    return new RowIdChunkedList();
+                                }
+                                if (indexed.Count > 1)
+                                {
+                                    indexed.Sort(static (a, b) => a.Page != b.Page ? a.Page.CompareTo(b.Page) : a.Row.CompareTo(b.Row));
+                                    for (int di = 1; di < indexed.Count; di++)
+                                    {
+                                        if (indexed[di] == indexed[di - 1])
+                                        {
+                                            failure = SqlFailure.Open(SqlPhase.Execute, "NotModelled.Storage", $"index {bestPi.Number} contains duplicate locator {indexed[di]}");
+                                            return null;
+                                        }
                                     }
                                 }
-                                failure = null;
-                                return verified;
+                                RowReader? verifyReader = database.OpenRows(plan.TargetTable, out string? verifyReadFail);
+                                if (verifyReader is null)
+                                {
+                                    failure = SqlFailure.Open(SqlPhase.Execute, "NotModelled.Storage", verifyReadFail ?? "the target table cannot be read");
+                                    return null;
+                                }
+                                using (verifyReader)
+                                {
+                                    var evalRow = new ActionRowContext(verifyReader, paramValues, plan.Subqueries, database, plan.HostContext);
+                                    var verified = new RowIdChunkedList();
+                                    for (int i = 0; i < indexed.Count; i++)
+                                    {
+                                        RowId id = indexed[i];
+                                        verifyReader.Position(id);
+                                        switch (plan.Where.Test(evalRow))
+                                        {
+                                            case RowTest.Match:
+                                                verified.Add(id);
+                                                break;
+                                            case RowTest.NoMatch:
+                                                break;
+                                            case RowTest.Failed:
+                                                if (!plan.Where.LastFailure!.IsNotModelled && plan.Where.LastFailure.Number == 3167)
+                                                {
+                                                    break;
+                                                }
+                                                failure = MapWhereFailure(plan, plan.Where.LastFailure!);
+                                                return null;
+                                        }
+                                    }
+                                    failure = null;
+                                    return verified;
+                                }
                             }
                         }
                     }
@@ -2836,7 +2848,7 @@ public static unsafe class ActionExecutor
         using (reader)
         {
             var evalRow = new ActionRowContext(reader, paramValues, plan.Subqueries, database, plan.HostContext);
-            var ids = new List<RowId>();
+            var ids = new RowIdChunkedList();
             for (RowId? root = reader.Scan.Next(null); root is { } id; root = reader.Scan.Next(id))
             {
                 if (plan.Where is null)
@@ -3898,5 +3910,71 @@ public static unsafe class ActionExecutor
                 : inner.ReadText(column);
 
         public void Dispose() { }
+    }
+
+    /// <summary>
+    /// Chunked <see cref="RowId"/> sequence backed by an inline single-entry fast slot (avoiding 128 KiB LOH chunk
+    /// allocation on point UPDATE/DELETE) and fixed-size 16,384-entry arrays (<c>128 KiB</c>/chunk) for bulk action
+    /// queries (A-04 §6.5, O6, P17; Wave 8 × W-13 m2).
+    /// </summary>
+    internal sealed class RowIdChunkedList
+    {
+        public const int ChunkSize = 16_384;
+        private const int ChunkShift = 14;
+        private const int ChunkMask = ChunkSize - 1;
+
+        private RowId _single;
+        private List<RowId[]>? _chunks;
+        private RowId[]? _currentChunk;
+        private int _currentLen;
+
+        public long Count { get; private set; }
+
+        public int ChunkCount => _chunks?.Count ?? 0;
+
+        public void Add(RowId id)
+        {
+            if (Count == 0)
+            {
+                _single = id;
+                Count = 1;
+                return;
+            }
+            if (_currentChunk is null)
+            {
+                _chunks = [];
+                _currentChunk = new RowId[ChunkSize];
+                _chunks.Add(_currentChunk);
+                _currentChunk[0] = _single;
+                _currentChunk[1] = id;
+                _currentLen = 2;
+                Count = 2;
+                return;
+            }
+            if (_currentLen == ChunkSize)
+            {
+                _currentChunk = new RowId[ChunkSize];
+                _chunks!.Add(_currentChunk);
+                _currentLen = 0;
+            }
+            _currentChunk[_currentLen++] = id;
+            Count++;
+        }
+
+        public RowId this[long index]
+        {
+            get
+            {
+                if ((ulong)index >= (ulong)Count)
+                {
+                    throw new ArgumentOutOfRangeException(nameof(index));
+                }
+                if (_chunks is null)
+                {
+                    return _single;
+                }
+                return _chunks[(int)(index >> ChunkShift)][(int)(index & ChunkMask)];
+            }
+        }
     }
 }

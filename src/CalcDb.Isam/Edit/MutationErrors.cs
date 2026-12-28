@@ -47,6 +47,20 @@ public readonly record struct MutationError(int Number, MutationErrorSource Sour
     /// <summary>3047 "Record is too large." (evidence/r-q-fmt-sort/wide-accdb, calls 139, 155, 171).</summary>
     public const int RecordTooLarge = 3047;
 
+    /// <summary>
+    /// 3049 (0x800A0BE9): database size ceiling exceeded (ACE standard 524,287 pages = 2,147,479,552 bytes = 2 GiB - 4 KiB,
+    /// or Large-File Mode 16,777,216 pages = 64 GiB; <c>evidence/r-large-1/lfm-limit-exact-wall-accdb</c> <c>700870f244.a1</c>,
+    /// <c>A-04</c> <c>RQ-LARGE-01</c>).
+    /// </summary>
+    public const int DatabaseSizeLimit = 3049;
+
+    /// <summary>
+    /// 3704: database already opened by another user/process, denying exclusive OS admission (<c>FILE_SHARE_NONE</c>)
+    /// required for Phase 1 <c>LargeCapable -&gt; LargeActive</c> sealing (<c>evidence/r-large-1/lfm-seal-live-peer-accdb</c>,
+    /// <c>A-04</c> §4.3, <c>RQ-LARGE-03</c>).
+    /// </summary>
+    public const int ExclusiveAccessRequired = 3704;
+
     /// <summary>3058, a Null in a primary key or an index that disallows Nulls (editmode-unusual-transitions: AddNew, Update on F).</summary>
     public const int NullInIndex = 3058;
 
@@ -167,6 +181,8 @@ public readonly record struct MutationError(int Number, MutationErrorSource Sour
         RuleEvaluation => "Error evaluating  CHECK constraint. ",
         MissingField => $"Could not find field '{Argument}'.",
         RecordTooLarge => "Record is too large.",
+        DatabaseSizeLimit => $"Cannot open database '{Argument ?? ""}'. It may not be a database that your application recognizes, or the file may be corrupt.",
+        ExclusiveAccessRequired => "You attempted to open a database that is already opened by user 'Admin' on machine 'localhost'. Try again when the database is available.",
         ReadOnlyCalculatedField => "Field cannot be updated.",
         InvalidCalculatedExpression => "This calculated column contains an invalid expression.",
         _ => $"ACE error {Number}",

@@ -301,14 +301,13 @@ public sealed unsafe class Wave206AttachOdbcWrapAsyncTests : ComManagedTestBase
             Assert.Equal(SQL_SUCCESS, OdbcApi.SQLGetStmtAttrW(hStmt, SQL_ATTR_MAX_LENGTH, &readMaxLen, 0, null));
             Assert.Equal((nuint)0, readMaxLen);
 
-            // 5. SQL_ATTR_NOSCAN: SQL_NOSCAN_OFF succeeds; SQL_NOSCAN_ON refuses HYC00 without mutating.
+            // 5. SQL_ATTR_NOSCAN: both SQL_NOSCAN_OFF (0) and SQL_NOSCAN_ON (1) succeed per sealed r-odbc-1-dm/odbc-abi-desc-and-stmt-attrs-accdb.
             Assert.Equal(SQL_SUCCESS, OdbcApi.SQLSetStmtAttrW(hStmt, SQL_ATTR_NOSCAN, (void*)SQL_NOSCAN_OFF, 0));
-            Assert.Equal(SQL_ERROR, OdbcApi.SQLSetStmtAttrW(hStmt, SQL_ATTR_NOSCAN, (void*)SQL_NOSCAN_ON, 0));
-            Assert.Equal("HYC00", ReadOdbcDiagSqlState(SQL_HANDLE_STMT, hStmt));
-            Assert.Equal("NotModelled.OdbcStmtAttrNoscan", stmtObj.LastRefusalReason);
+            Assert.Equal(SQL_SUCCESS, OdbcApi.SQLSetStmtAttrW(hStmt, SQL_ATTR_NOSCAN, (void*)SQL_NOSCAN_ON, 0));
             uint readNoscan = 999;
             Assert.Equal(SQL_SUCCESS, OdbcApi.SQLGetStmtAttrW(hStmt, SQL_ATTR_NOSCAN, &readNoscan, 0, null));
-            Assert.Equal(SQL_NOSCAN_OFF, readNoscan);
+            Assert.Equal(SQL_NOSCAN_ON, readNoscan);
+            Assert.Equal(SQL_SUCCESS, OdbcApi.SQLSetStmtAttrW(hStmt, SQL_ATTR_NOSCAN, (void*)SQL_NOSCAN_OFF, 0));
             Assert.Equal(SQL_ERROR, OdbcApi.SQLSetStmtAttrW(hStmt, SQL_ATTR_NOSCAN, (void*)999, 0));
             Assert.Equal("HY024", ReadOdbcDiagSqlState(SQL_HANDLE_STMT, hStmt));
 

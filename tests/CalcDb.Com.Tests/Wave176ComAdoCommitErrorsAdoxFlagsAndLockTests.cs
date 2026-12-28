@@ -337,7 +337,7 @@ public sealed unsafe class Wave176ComAdoCommitErrorsAdoxFlagsAndLockTests : ComM
         TargetHandleOwner = "ext",
         ResourceNamespace = NativeResourceNamespace.LockFile,
         Offset = LockFile.PageLockOffset(page),
-        Length = 1UL,
+        Length = LockFile.PageLockLength,
         SharedOrExclusive = NativeLockMode.Exclusive,
         WaitIntent = NativeWaitIntent.Immediate,
     };

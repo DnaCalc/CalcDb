@@ -54,7 +54,6 @@ public readonly ref struct KeyBound(ReadOnlySpan<byte> key, bool high)
 public sealed class IndexNavigator
 {
     private const int DescentBudget = 64;
-    private const int PeerWalkOnStack = 16;
     private const int DecodedPageLimit = 256;
 
     private readonly PageSource _source;
@@ -62,6 +61,8 @@ public sealed class IndexNavigator
     private readonly uint _owner;
     private readonly Dictionary<uint, (ImageId Image, IndexPage Page)> _decoded = [];
     private readonly Dictionary<uint, (bool Owned, uint BitmapPage, ImageId? BitmapImage)> _ownedCache = [];
+    private ValidatedMapDeclaration? _validatedOwnedMap;
+    private RowLocator _ownedMapLocator;
     private ImageId? _ownedMapImage;
     private ulong _serial;
     private PrivateOverlay? _overlay;
@@ -408,18 +409,14 @@ public sealed class IndexNavigator
         // Fallback: bounded scan of the equal-key range from LowerBound(Low(key)) in case an interior fence or leaf
         // did not order duplicate keys strictly by serialized entry bytes.
         KeyBound low = KeyBound.Low(key);
-        uint lastLeaf = 0;
-        var visitedLeaves = new VisitedSet<uint>(stackalloc uint[PeerWalkOnStack], PeerWalkBudget);
-        for (IndexPosition? at = LowerBound(low); at is { } p && KeyMatches(p, low); at = Next(p))
+        IndexPosition? at = LowerBound(low);
+        if (at is not { } firstPos)
         {
-            if (p.Leaf != lastLeaf)
-            {
-                if (!visitedLeaves.Add(p.Leaf))
-                {
-                    return Fail($"index {Index.Number}: leaf peer cycle at page {p.Leaf}", p.Leaf);
-                }
-                lastLeaf = p.Leaf;
-            }
+            return null;
+        }
+        var cycle = new BrentCycleDetector(firstPos.Leaf, PeerWalkBudget);
+        for (IndexPosition? cur = firstPos; cur is { } p && KeyMatches(p, low); cur = Next(p, ref cycle))
+        {
             if (p.Row == row && KeyEquals(p, key))
             {
                 return p;
@@ -431,8 +428,9 @@ public sealed class IndexNavigator
     /// <summary>
     /// Collect every entry whose key matches <paramref name="prefix"/> (either exact full-key equality when
     /// <paramref name="exactKey"/> is true, or prefix range <c>[Low(prefix), After(prefix))</c> when false),
-    /// enforcing a visited-leaf set and <see cref="PeerWalkBudget"/> across leaf transitions so cyclic peer links
-    /// fail with a typed <see cref="LastFailure"/> instead of looping indefinitely (T-IDX-24; W-01/perf Wave 8).
+    /// enforcing O(1)-memory Brent cycle detection and <see cref="PeerWalkBudget"/> across EVERY physical leaf
+    /// transition (including empty leaves) so cyclic peer links fail with a typed <see cref="LastFailure"/>
+    /// instead of looping indefinitely (T-IDX-24, A-04 §6.3; W-01/perf Wave 8).
     /// </summary>
     public bool TryCollectPrefix(
         ReadOnlySpan<byte> prefix,
@@ -440,29 +438,40 @@ public sealed class IndexNavigator
         bool exactKey,
         RowId? excludeSelf,
         bool stopAfterFirst,
-        out bool hitSelf)
+        out bool hitSelf) =>
+        TryCollectPrefix(prefix, results, exactKey, excludeSelf, stopAfterFirst, int.MaxValue, out hitSelf, out _);
+
+    /// <summary>
+    /// Bounded overload of <see cref="TryCollectPrefix(ReadOnlySpan{byte}, List{RowId}, bool, RowId?, bool, out bool)"/>
+    /// that stops cleanly and sets <paramref name="exceededLimit"/> when matching entries exceed <paramref name="maxResults"/>
+    /// so bulk callers can fall back to chunked scans without unbounded contiguous allocations (A-04 §6.5, M4).
+    /// </summary>
+    public bool TryCollectPrefix(
+        ReadOnlySpan<byte> prefix,
+        List<RowId> results,
+        bool exactKey,
+        RowId? excludeSelf,
+        bool stopAfterFirst,
+        int maxResults,
+        out bool hitSelf,
+        out bool exceededLimit)
     {
         hitSelf = false;
+        exceededLimit = false;
         LastFailure = null;
         KeyBound stopBound = exactKey ? default : KeyBound.After(prefix);
-        uint lastLeaf = 0;
-        var visitedLeaves = new VisitedSet<uint>(stackalloc uint[PeerWalkOnStack], PeerWalkBudget);
         IndexPosition? pos = LowerBound(KeyBound.Low(prefix));
         if (LastFailure is not null)
         {
             return false;
         }
+        if (pos is not { } firstPos)
+        {
+            return true;
+        }
+        var cycle = new BrentCycleDetector(firstPos.Leaf, PeerWalkBudget);
         while (pos is { } at)
         {
-            if (at.Leaf != lastLeaf)
-            {
-                if (!visitedLeaves.Add(at.Leaf))
-                {
-                    Fail($"index {Index.Number}: leaf peer cycle at page {at.Leaf}", at.Leaf);
-                    return false;
-                }
-                lastLeaf = at.Leaf;
-            }
             if (exactKey)
             {
                 int? cmp = CompareKey(at, prefix);
@@ -486,13 +495,18 @@ public sealed class IndexNavigator
             }
             else
             {
+                if (results.Count >= maxResults)
+                {
+                    exceededLimit = true;
+                    return true;
+                }
                 results.Add(at.Row);
                 if (stopAfterFirst)
                 {
                     break;
                 }
             }
-            pos = Next(at);
+            pos = Next(at, ref cycle);
             if (LastFailure is not null)
             {
                 return false;
@@ -620,14 +634,9 @@ public sealed class IndexNavigator
         {
             return false;
         }
-        var seen = new VisitedSet<uint>(stackalloc uint[PeerWalkOnStack], PeerWalkBudget);
+        var cycle = new BrentCycleDetector(leaf, PeerWalkBudget);
         while (leaf != 0)
         {
-            if (!seen.Add(leaf))
-            {
-                Fail($"index {Index.Number}: leaf peer cycle at page {leaf}", leaf);
-                return false;
-            }
             if (Leaf(leaf) is not { } p)
             {
                 return false;
@@ -639,7 +648,13 @@ public sealed class IndexNavigator
                 leafEntryCount = p.Count;
             }
             leafCount++;
-            leaf = p.NextPeer;
+            uint next = p.NextPeer;
+            if (next != 0 && !cycle.Advance(next))
+            {
+                Fail($"index {Index.Number}: leaf peer cycle at page {next}", next);
+                return false;
+            }
+            leaf = next;
         }
         return leafEntryCount > 0;
     }
@@ -654,20 +669,21 @@ public sealed class IndexNavigator
         {
             return false;
         }
-        var seen = new VisitedSet<uint>(stackalloc uint[PeerWalkOnStack], PeerWalkBudget);
+        var cycle = new BrentCycleDetector(leaf, PeerWalkBudget);
         while (leaf != 0)
         {
-            if (!seen.Add(leaf))
-            {
-                Fail($"index {Index.Number}: leaf peer cycle at page {leaf}", leaf);
-                return false;
-            }
             if (Leaf(leaf) is not { } p)
             {
                 return false;
             }
             leafCount++;
-            leaf = p.NextPeer;
+            uint next = p.NextPeer;
+            if (next != 0 && !cycle.Advance(next))
+            {
+                Fail($"index {Index.Number}: leaf peer cycle at page {next}", next);
+                return false;
+            }
+            leaf = next;
         }
         return leafCount > 0;
     }
@@ -689,16 +705,12 @@ public sealed class IndexNavigator
         {
             return null;
         }
-        var seen = new VisitedSet<uint>(stackalloc uint[PeerWalkOnStack], PeerWalkBudget);
+        var cycle = new BrentCycleDetector(leaf, PeerWalkBudget);
         int idx = 0;
         IndexPage? lastNonEmptyPage = null;
         uint lastNonEmptyLeaf = 0;
         while (leaf != 0)
         {
-            if (!seen.Add(leaf))
-            {
-                return Fail($"index {Index.Number}: leaf peer cycle at page {leaf}", leaf);
-            }
             if (Leaf(leaf) is not { } p)
             {
                 return null;
@@ -718,7 +730,12 @@ public sealed class IndexNavigator
                 return NextFrom(leaf, p) ?? (lastNonEmptyPage is not null ? At(lastNonEmptyLeaf, lastNonEmptyPage.Count - 1, lastNonEmptyPage) : null);
             }
             idx++;
-            leaf = p.NextPeer;
+            uint next = p.NextPeer;
+            if (next != 0 && !cycle.Advance(next))
+            {
+                return Fail($"index {Index.Number}: leaf peer cycle at page {next}", next);
+            }
+            leaf = next;
         }
         return lastNonEmptyPage is not null ? At(lastNonEmptyLeaf, lastNonEmptyPage.Count - 1, lastNonEmptyPage) : null;
     }
@@ -753,13 +770,27 @@ public sealed class IndexNavigator
         }
     }
 
+    private IndexPosition? Next(IndexPosition at, ref BrentCycleDetector cycle)
+    {
+        LastFailure = null;
+        if (Leaf(at.Leaf) is not { } p)
+        {
+            return null;
+        }
+        return at.Ordinal >= -1 && at.Ordinal < p.Count - 1 ? At(at.Leaf, at.Ordinal + 1, p) : NextFrom(p, ref cycle);
+    }
+
     private IndexPosition? NextFrom(uint leaf, IndexPage p)
     {
-        var seen = new VisitedSet<uint>(stackalloc uint[PeerWalkOnStack], PeerWalkBudget);
-        seen.Add(leaf);
+        var cycle = new BrentCycleDetector(leaf, PeerWalkBudget);
+        return NextFrom(p, ref cycle);
+    }
+
+    private IndexPosition? NextFrom(IndexPage p, ref BrentCycleDetector cycle)
+    {
         for (uint next = p.NextPeer; next != 0; next = p.NextPeer)
         {
-            if (!seen.Add(next))
+            if (!cycle.Advance(next))
             {
                 return Fail($"index {Index.Number}: leaf peer cycle at page {next}", next);
             }
@@ -778,11 +809,10 @@ public sealed class IndexNavigator
 
     private IndexPosition? PreviousFrom(uint leaf, IndexPage p)
     {
-        var seen = new VisitedSet<uint>(stackalloc uint[PeerWalkOnStack], PeerWalkBudget);
-        seen.Add(leaf);
+        var cycle = new BrentCycleDetector(leaf, PeerWalkBudget);
         for (uint previous = p.PreviousPeer; previous != 0; previous = p.PreviousPeer)
         {
-            if (!seen.Add(previous))
+            if (!cycle.Advance(previous))
             {
                 return Fail($"index {Index.Number}: leaf peer cycle at page {previous}", previous);
             }
@@ -799,7 +829,33 @@ public sealed class IndexNavigator
         return null;
     }
 
-    private const int PeerWalkBudget = 1_000_000;
+    // A-04 §§4.1, 6.3 (P4, T-LARGE-13): scale peer-walk budget to the full 64 GiB (16,777,216-page) address space
+    // using O(1)-memory Brent cycle detection so multi-million-leaf walks never spill a 64 MiB VisitedSet.
+    private const int PeerWalkBudget = (int)LargeFileMode.LargeFileMaxPages;
+
+    private struct BrentCycleDetector(uint start, int budget)
+    {
+        private uint _tortoise = start;
+        private int _power = 1;
+        private int _stepInPower;
+        private int _steps = 1;
+        private readonly int _budget = budget;
+
+        public bool Advance(uint next)
+        {
+            if (next == _tortoise || ++_steps > _budget)
+            {
+                return false;
+            }
+            if (++_stepInPower == _power)
+            {
+                _tortoise = next;
+                _power <<= 1;
+                _stepInPower = 0;
+            }
+            return true;
+        }
+    }
 
     private static IndexPosition At(uint leaf, int ordinal, IndexPage p)
     {
@@ -839,6 +895,8 @@ public sealed class IndexNavigator
         {
             _decoded.Clear();
             _ownedCache.Clear();
+            _validatedOwnedMap = null;
+            _ownedMapLocator = default;
             _ownedMapImage = null;
             _serial = serial;
             _overlay = overlay;
@@ -852,17 +910,26 @@ public sealed class IndexNavigator
         {
             return true;
         }
+        RowLocator effectiveOwned = Transactions.UsageMapRelocator.ResolveEffectiveIndexOwnedMap(_owner, Index.Number, Index.OwnedMap, _source, _d);
         if (_source.HasWorkingPages)
         {
-            return UsageMaps.ContainsPage(_source, _d, Index.OwnedMap, page, out _, out failure);
+            return UsageMaps.ContainsPage(_source, _d, effectiveOwned, page, out _, out failure);
         }
         SyncCacheGeneration(out PrivateOverlay? overlay);
+        if (effectiveOwned != _ownedMapLocator)
+        {
+            _ownedCache.Clear();
+            _validatedOwnedMap = null;
+            _ownedMapLocator = effectiveOwned;
+            _ownedMapImage = null;
+        }
         if (overlay is not null)
         {
-            ImageId? currentMapImage = _source.CurrentImage(overlay, Index.OwnedMap.Page);
+            ImageId? currentMapImage = _source.CurrentImage(overlay, effectiveOwned.Page);
             if (currentMapImage is null || currentMapImage != _ownedMapImage)
             {
                 _ownedCache.Clear();
+                _validatedOwnedMap = null;
                 _ownedMapImage = currentMapImage;
             }
         }
@@ -873,7 +940,15 @@ public sealed class IndexNavigator
         {
             return cached.Owned;
         }
-        bool owned = UsageMaps.ContainsPage(_source, _d, Index.OwnedMap, page, out uint bitmapPage, out failure);
+        if (_validatedOwnedMap is null)
+        {
+            _validatedOwnedMap = UsageMaps.ReadValidated(_source, _d, effectiveOwned, pageCount: null, out failure);
+            if (_validatedOwnedMap is null)
+            {
+                return false;
+            }
+        }
+        bool owned = _validatedOwnedMap.ContainsPage(_source, _d, page, out uint bitmapPage, out failure);
         if (failure is not null)
         {
             return false;

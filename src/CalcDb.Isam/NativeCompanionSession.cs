@@ -33,6 +33,7 @@ public sealed class NativeCompanionSession : IPublicationTarget, IDisposable
     private readonly IPositionedFile _databaseFile;
     private readonly ICompanionLockFile? _lockFile;
     private readonly INativeRangeAdapter? _nativeLocks;
+    private readonly FileExtentPolicy _extentPolicy;
     private readonly bool _ownsHandles;
     private readonly Lock _nativeLockGate = new();
     private readonly Lock _refreshGate = new();
@@ -46,16 +47,19 @@ public sealed class NativeCompanionSession : IPublicationTarget, IDisposable
     private byte[] _lastObservedPage0;
     private Page0CommitCounters _lastObservedCounters;
     private long _localWriteGeneration;
+    private volatile string? _quarantineReason;
     private int _disposed;
 
     private NativeCompanionSession(
         IPositionedFile databaseFile,
         ICompanionLockFile? lockFile,
         INativeRangeAdapter? nativeLocks,
+        FileExtentPolicy extentPolicy,
         PageCache cache,
         TransactionCoordinator transactions,
         FileProfile profile,
         DatabaseHeader header,
+        LargeFileAdmissionDecision largeFileAdmission,
         ulong extentPages,
         byte[] initialPage0,
         Page0CommitCounters initialCounters,
@@ -67,10 +71,12 @@ public sealed class NativeCompanionSession : IPublicationTarget, IDisposable
         _databaseFile = databaseFile;
         _lockFile = lockFile;
         _nativeLocks = nativeLocks;
+        _extentPolicy = extentPolicy;
         Cache = cache;
         Transactions = transactions;
         Profile = profile;
         Header = header;
+        LargeFileAdmission = largeFileAdmission;
         _extentPages = extentPages;
         _lastObservedPage0 = initialPage0;
         _lastObservedCounters = initialCounters;
@@ -84,15 +90,21 @@ public sealed class NativeCompanionSession : IPublicationTarget, IDisposable
 
     public ICompanionLockFile? LockFile => _lockFile;
 
+    public FileExtentPolicy ExtentPolicy => _extentPolicy;
+
     public PageCache Cache { get; }
 
     public TransactionCoordinator Transactions { get; }
 
-    public FileProfile Profile { get; }
+    public FileProfile Profile { get; private set; }
 
     public FormatDescriptor Format => Profile.Descriptor;
 
-    public DatabaseHeader Header { get; }
+    public DatabaseHeader Header { get; private set; }
+
+    public LargeFileAdmissionDecision LargeFileAdmission { get; private set; }
+
+    public LargeFileState LargeFileState => LargeFileAdmission.State;
 
     public bool ReadOnly { get; }
 
@@ -103,6 +115,10 @@ public sealed class NativeCompanionSession : IPublicationTarget, IDisposable
     /// <summary>True when this non-exclusive session holds a live <see cref="ICompanionLockFile"/> and <see cref="INativeRangeAdapter"/>.</summary>
     public bool HasExternalLockFile =>
         Volatile.Read(ref _disposed) == 0 && !Exclusive && _lockFile is not null && _nativeLocks is not null;
+
+    /// <summary>Probe whether companion lock slot <paramref name="slot"/> is actively held by a CalcDb peer (<c>0x6000_0100 + slot</c>, A-04 §4.3).</summary>
+    public bool IsSlotHeldByCalcDb(int slot) =>
+        Volatile.Read(ref _disposed) == 0 && _lockFile is { } lf && lf.IsSlotHeldByCalcDb(slot);
 
     /// <summary>Current database extent in pages (the maximum of the last observed disk extent and cache-allocated pages).</summary>
     public ulong PageCount
@@ -221,6 +237,29 @@ public sealed class NativeCompanionSession : IPublicationTarget, IDisposable
             return false;
         }
 
+        ulong extentPages = extentBytes / (ulong)profile.Descriptor.PageSize;
+        LargeFileAdmissionDecision admissionDecision = LargeFileAdmissionPolicy.Evaluate(
+            page0,
+            extentPages,
+            hasLargeModeProperty: false,
+            profile.Descriptor);
+        if (!admissionDecision.IsProfileAdmitted || extentPages > LargeFileMode.LargeFileMaxPages)
+        {
+            failure = admissionDecision.FailureDetail ?? $"Database extent {extentPages} pages is refused by LargeFileAdmissionPolicy.";
+            return false;
+        }
+        if (admissionDecision.State == LargeFileState.UnsealedOversizedRecovery && !readOnly && !exclusive)
+        {
+            // Astra C1 (LFM-OVER2G): never admit an unsealed oversized file for ordinary shared RW mutation.
+            failure = admissionDecision.FailureDetail ?? "UnsealedOversizedRecovery: ordinary shared read-write open refused until exclusively sealed.";
+            return false;
+        }
+        if (admissionDecision.State == LargeFileState.UnsealedOversizedRecovery && !readOnly && !admissionDecision.AllowsExclusiveRecoveryAndSeal)
+        {
+            failure = admissionDecision.FailureDetail ?? "UnsealedOversizedRecovery: file does not allow exclusive recovery sealing.";
+            return false;
+        }
+
         INativeRangeAdapter? adapter = null;
         if (!exclusive && lockFile is not null)
         {
@@ -234,9 +273,12 @@ public sealed class NativeCompanionSession : IPublicationTarget, IDisposable
 
         try
         {
-            ulong extentPages = extentBytes / (ulong)profile.Descriptor.PageSize;
             Page0CommitCounters counters = Page0CommitCounters.Read(page0, profile.Descriptor);
-            var pageSource = new FilePageSource(databaseFile, (uint)profile.Descriptor.PageSize, 0xFFFFFF, uint.MaxValue);
+            ulong initialMaxExtentBytes = profile.IsAce && (profile.IsLargeFileSealed || extentPages > LargeFileMode.StandardMaxPages)
+                ? LargeFileMode.LargeFileMaxExtentBytes
+                : LargeFileMode.StandardMaxExtentBytes;
+            var extentPolicy = new FileExtentPolicy(initialMaxExtentBytes);
+            var pageSource = new FilePageSource(databaseFile, (uint)profile.Descriptor.PageSize, LargeFileMode.LargeFileMaxPageNumber, extentPolicy);
             var cache = new PageCache(pageSource, databaseFile.Incarnation, profile.Descriptor.PageSize, cachePages, locks: localLocks);
             cache.NoteExtent(extentPages);
 
@@ -250,10 +292,12 @@ public sealed class NativeCompanionSession : IPublicationTarget, IDisposable
                 databaseFile,
                 lockFile,
                 adapter,
+                extentPolicy,
                 cache,
                 transactions,
                 profile,
                 header,
+                admissionDecision,
                 extentPages,
                 page0,
                 counters,
@@ -340,7 +384,7 @@ public sealed class NativeCompanionSession : IPublicationTarget, IDisposable
             {
                 return false;
             }
-            NativeRangeAcquireResult res = adapter.Acquire(CreateLockFileRequest(offset, 1UL, NativeLockMode.Exclusive));
+            NativeRangeAcquireResult res = adapter.Acquire(CreateLockFileRequest(offset, CompanionLockOffsets.PageLockLength, NativeLockMode.Exclusive));
             if (res.Granted && res.Grant is not null)
             {
                 lock (_nativeLockGate)
@@ -528,8 +572,13 @@ public sealed class NativeCompanionSession : IPublicationTarget, IDisposable
                 NativeRangeAcquireResult intentRes = adapter.Acquire(CreateLockFileRequest(intentOffset, 1UL, NativeLockMode.Exclusive));
                 if (intentRes.Granted && intentRes.Grant is not null)
                 {
-                    intentGrant = intentRes.Grant;
-                    break;
+                    ulong denyWriteRange = CompanionLockOffsets.TableDenyWriteExclusiveRangeOffset(tableDefPage);
+                    if (TryProbeBandExcludingSlot(adapter, denyWriteRange, CompanionLockOffsets.MaxSlots, lf.Slot - 1))
+                    {
+                        intentGrant = intentRes.Grant;
+                        break;
+                    }
+                    adapter.Release(intentRes.Grant);
                 }
                 if (attempt >= intentRetries)
                 {
@@ -683,7 +732,7 @@ public sealed class NativeCompanionSession : IPublicationTarget, IDisposable
             {
                 return false;
             }
-            NativeRangeAcquireResult res = adapter.Acquire(CreateLockFileRequest(offset, CompanionLockOffsets.MaxSlots, NativeLockMode.Exclusive));
+            NativeRangeAcquireResult res = adapter.Acquire(CreateLockFileRequest(offset, CompanionLockOffsets.TableExclusiveRangeLength, NativeLockMode.Exclusive));
             if (res.Granted && res.Grant is not null)
             {
                 lock (_nativeLockGate)
@@ -843,6 +892,7 @@ public sealed class NativeCompanionSession : IPublicationTarget, IDisposable
         if (checkIntent)
         {
             ulong intentOffset = CompanionLockOffsets.TableWriteIntentLockOffset(tableDefPage, lf.Slot);
+            ulong denyWriteRange = CompanionLockOffsets.TableDenyWriteExclusiveRangeOffset(tableDefPage);
             for (int attempt = 0; ; attempt++)
             {
                 if (Volatile.Read(ref _disposed) != 0)
@@ -853,8 +903,13 @@ public sealed class NativeCompanionSession : IPublicationTarget, IDisposable
                 NativeRangeAcquireResult res = adapter.Acquire(CreateLockFileRequest(intentOffset, 1UL, NativeLockMode.Exclusive));
                 if (res.Granted && res.Grant is not null)
                 {
+                    // II-09 §20 Dekker order: hold 0x5000+s across the slot-excluding 0x6000 probe.
+                    bool denyClear = TryProbeBandExcludingSlot(adapter, denyWriteRange, CompanionLockOffsets.MaxSlots, lf.Slot - 1);
                     adapter.Release(res.Grant);
-                    break;
+                    if (denyClear)
+                    {
+                        break;
+                    }
                 }
                 if (attempt >= retries)
                 {
@@ -917,6 +972,19 @@ public sealed class NativeCompanionSession : IPublicationTarget, IDisposable
             return false;
         }
 
+        // Gate 4 Finding #6: monotonically adopt a newly sealed Page 0 or oversized extent into Profile/ExtentPolicy
+        // even on targeted-page refreshes (pages != null) so subsequent pins of pages >= 524,288 succeed immediately.
+        if (diskPage0 is not null)
+        {
+            lock (_refreshGate)
+            {
+                if (_localWriteGeneration == localGenBefore)
+                {
+                    RefreshProfileAndPolicyFromPage0Locked(diskPage0, Math.Max(_extentPages, diskExtentPages));
+                }
+            }
+        }
+
         // Advance the last-observed baseline and extent only on a complete full-cache refresh with no skipped active
         // loads and no concurrent local writes during the refresh (Gate 4 Finding #8).
         if (pages is null && receipt.SkippedActiveLoadPages.Count == 0 && diskPage0 is not null)
@@ -931,11 +999,36 @@ public sealed class NativeCompanionSession : IPublicationTarget, IDisposable
                     }
                     _lastObservedPage0 = diskPage0;
                     _lastObservedCounters = currentCounters;
+                    RefreshProfileAndPolicyFromPage0Locked(diskPage0, _extentPages);
                 }
             }
         }
 
         return true;
+    }
+
+    /// <summary>
+    /// Execute monotonic Phase 1 Page 0 sealing (<see cref="LargeFileSealStateMachine"/>, A-04 §4.3, <c>Astra C2</c>)
+    /// on an already-exclusive writable <see cref="NativeCompanionSession"/> (or when <paramref name="hasLargeModeProperty"/>
+    /// is verified via <paramref name="readHasLargeModeProperty"/>). Updates <see cref="Profile"/>, <see cref="Header"/>,
+    /// <see cref="LargeFileAdmission"/>, <see cref="ExtentPolicy"/>, and <see cref="Cache"/> monotonically on success.
+    /// </summary>
+    public LargeFileSealOutcome TrySealExclusive(
+        Func<IPositionedFile, bool> readHasLargeModeProperty,
+        bool allowUnsealedOversizedRecoverySeal = false)
+    {
+        ArgumentNullException.ThrowIfNull(readHasLargeModeProperty);
+        var ops = new ExclusiveSessionSealOperations(this, readHasLargeModeProperty);
+        var sm = new LargeFileSealStateMachine(Format);
+        LargeFileSealOutcome outcome = sm.Execute(ops, allowUnsealedOversizedRecoverySeal);
+        // Gate 4 Finding #3: quarantine and close ordinary PageCache admission on uncertain or post-seal failure.
+        if (outcome.RequiresQuarantine
+            || outcome.Kind is LargeFileSealOutcomeKind.SharedReopenFailedAfterSeal or LargeFileSealOutcomeKind.RebaseFailedAfterSeal)
+        {
+            _quarantineReason = outcome.Detail ?? "Page 0 seal flush outcome is uncertain or rebase failed; session quarantined.";
+            Cache.CloseOrdinaryAdmission();
+        }
+        return outcome;
     }
 
     public IPositionedFile? Writable(PageCache cache, IReadOnlyCollection<ulong> pages, out string? failure)
@@ -946,9 +1039,20 @@ public sealed class NativeCompanionSession : IPublicationTarget, IDisposable
             failure = "NativeCompanionSession is disposed.";
             return null;
         }
+        if (_quarantineReason is { } quarantine)
+        {
+            failure = quarantine;
+            return null;
+        }
         if (ReadOnly)
         {
             failure = "NativeCompanionSession is read-only.";
+            return null;
+        }
+        if (LargeFileState == LargeFileState.UnsealedOversizedRecovery)
+        {
+            failure = LargeFileAdmission.FailureDetail
+                ?? "UnsealedOversizedRecovery: ordinary writes are refused until Page 0 bit 0x80 is explicitly sealed.";
             return null;
         }
         if (!Exclusive && (_lockFile is null || _nativeLocks is null))
@@ -1137,6 +1241,41 @@ public sealed class NativeCompanionSession : IPublicationTarget, IDisposable
         }
     }
 
+    private bool TryProbeBandExcludingSlot(INativeRangeAdapter adapter, ulong bandStart, int bandLength, int ownSlotZeroBased)
+    {
+        if (ownSlotZeroBased < 0 || ownSlotZeroBased >= bandLength)
+        {
+            NativeRangeAcquireResult whole = adapter.Acquire(CreateLockFileRequest(bandStart, (ulong)bandLength, NativeLockMode.Exclusive));
+            if (whole.Granted && whole.Grant is not null)
+            {
+                adapter.Release(whole.Grant);
+                return true;
+            }
+            return false;
+        }
+        if (ownSlotZeroBased > 0)
+        {
+            NativeRangeAcquireResult left = adapter.Acquire(CreateLockFileRequest(bandStart, (ulong)ownSlotZeroBased, NativeLockMode.Exclusive));
+            if (!left.Granted || left.Grant is null)
+            {
+                return false;
+            }
+            adapter.Release(left.Grant);
+        }
+        int rightCount = bandLength - ownSlotZeroBased - 1;
+        if (rightCount > 0)
+        {
+            ulong rightStart = checked(bandStart + (ulong)ownSlotZeroBased + 1UL);
+            NativeRangeAcquireResult right = adapter.Acquire(CreateLockFileRequest(rightStart, (ulong)rightCount, NativeLockMode.Exclusive));
+            if (!right.Granted || right.Grant is null)
+            {
+                return false;
+            }
+            adapter.Release(right.Grant);
+        }
+        return true;
+    }
+
     private NativeRangeRequest CreateLockFileRequest(ulong offset, ulong length, NativeLockMode mode) => new()
     {
         RequestId = Interlocked.Increment(ref _nextLockRequestId),
@@ -1172,6 +1311,155 @@ public sealed class NativeCompanionSession : IPublicationTarget, IDisposable
             return;
         }
         PopulateFallbackHolder(out holderUser, out holderMachine);
+    }
+
+    private void RefreshProfileAndPolicyFromPage0Locked(byte[] diskPage0, ulong extentPages)
+    {
+        if (ProfileSelector.Select(diskPage0, out FileProfile? updatedProfile, Format) == ProfileRefusal.None
+            && updatedProfile is not null)
+        {
+            Profile = updatedProfile;
+            if (DatabaseHeader.TryDecode(diskPage0, Format, out DatabaseHeader? updatedHeader, out _) && updatedHeader is not null)
+            {
+                Header = updatedHeader;
+            }
+            bool prevHadProp = LargeFileAdmission.State == LargeFileState.LargeCapable
+                || (LargeFileAdmission.State == LargeFileState.LargeActive && !LargeFileAdmission.MissingLargeModeProperty);
+            LargeFileAdmission = LargeFileAdmissionPolicy.Evaluate(diskPage0, extentPages, prevHadProp, Format);
+            if (updatedProfile.IsAce && (updatedProfile.IsLargeFileSealed || extentPages > LargeFileMode.StandardMaxPages))
+            {
+                _extentPolicy.CurrentMaxExtentBytes = LargeFileMode.LargeFileMaxExtentBytes;
+            }
+        }
+    }
+
+    private sealed class ExclusiveSessionSealOperations(
+        NativeCompanionSession session,
+        Func<IPositionedFile, bool> readHasLargeModeProperty) : ILargeFileSealOperations
+    {
+        private byte[]? _sealedPage0;
+        private ulong _verifiedExtentPages;
+        private bool _verifiedHasLargeProp;
+
+        public bool TryQuiesce(out FileIdentity baselineIdentity, out string? failure)
+        {
+            baselineIdentity = session._databaseFile.Identity;
+            if (Volatile.Read(ref session._disposed) != 0)
+            {
+                failure = "NativeCompanionSession is disposed.";
+                return false;
+            }
+            if (session.ReadOnly)
+            {
+                failure = "Cannot seal a read-only NativeCompanionSession.";
+                return false;
+            }
+            failure = null;
+            return true;
+        }
+
+        public ExclusiveAcquireResult AcquireExclusive() =>
+            session.Exclusive
+                ? ExclusiveAcquireResult.Ok()
+                : ExclusiveAcquireResult.PeerBusy("NativeCompanionSession is not open exclusively; exclusive OS admission is required to seal Page 0.");
+
+        public bool TryVerifyExclusiveIdentityAndReadState(
+            out FileIdentity exclusiveIdentity,
+            out byte[] page0,
+            out ulong extentPages,
+            out bool hasLargeModeProperty,
+            out string? failure)
+        {
+            exclusiveIdentity = session._databaseFile.Identity;
+            page0 = new byte[session.Format.PageSize];
+            extentPages = session._databaseFile.GetExtent() / (ulong)session.Format.PageSize;
+            hasLargeModeProperty = false;
+            TransferReceipt read = session._databaseFile.ReadAt(0, page0);
+            if (read.Status != TransferStatus.Complete || read.ProvenPrefixBytes < (ulong)page0.Length)
+            {
+                failure = $"Failed to read Page 0 under exclusive seal admission (status={read.Status}).";
+                return false;
+            }
+            hasLargeModeProperty = readHasLargeModeProperty(session._databaseFile);
+            _verifiedExtentPages = extentPages;
+            _verifiedHasLargeProp = hasLargeModeProperty;
+            failure = null;
+            return true;
+        }
+
+        public SealFlushResult WriteAndFlushSealedPage0(ReadOnlySpan<byte> sealedPage0)
+        {
+            byte[] copy = sealedPage0.ToArray();
+            TransferReceipt written = session._databaseFile.WriteAt(0, copy);
+            if (written.Status != TransferStatus.Complete || written.ProvenPrefixBytes < (ulong)copy.Length)
+            {
+                return written.ProvenPrefixBytes == 0
+                    ? SealFlushResult.WriteFailed($"Page 0 seal write failed before bytes were written (status={written.Status}, err={written.NativeError}).")
+                    : SealFlushResult.Uncertain($"Page 0 seal write partially completed ({written.ProvenPrefixBytes}/{copy.Length} bytes); on-disk state uncertain.");
+            }
+            FileOperationResult flushed = session._databaseFile.Flush();
+            if (!flushed.Succeeded)
+            {
+                return SealFlushResult.Uncertain($"Page 0 seal Flush failed (err={flushed.NativeError}); on-disk durability uncertain.");
+            }
+            _sealedPage0 = copy;
+            return SealFlushResult.Ok();
+        }
+
+        public bool TryReopenShared(out string? failure)
+        {
+            failure = null;
+            return true;
+        }
+
+        public bool TryRebaseFreshBase(out string? failure)
+        {
+            byte[] page0 = _sealedPage0 ?? new byte[session.Format.PageSize];
+            if (_sealedPage0 is null)
+            {
+                TransferReceipt read = session._databaseFile.ReadAt(0, page0);
+                if (read.Status != TransferStatus.Complete || read.ProvenPrefixBytes < (ulong)page0.Length)
+                {
+                    failure = "Failed to reload sealed Page 0 during rebase.";
+                    return false;
+                }
+            }
+            session._extentPolicy.CurrentMaxExtentBytes = LargeFileMode.LargeFileMaxExtentBytes;
+            session.Cache.NoteExtent(_verifiedExtentPages);
+            // Gate 4 Finding #2: refresh all clean cached frames and check the receipt before advancing Page 0 baseline.
+            ExternalInvalidationReceipt receipt = session.Cache.RefreshFromFile(pages: null);
+            if (receipt.SessionClosed || receipt.SkippedActiveLoadPages.Count > 0)
+            {
+                failure = receipt.SessionClosed
+                    ? "Page cache closed while rebasing fresh base after Page 0 seal."
+                    : $"Page cache skipped {receipt.SkippedActiveLoadPages.Count} active-load page(s) while rebasing after Page 0 seal.";
+                return false;
+            }
+            lock (session._refreshGate)
+            {
+                session._localWriteGeneration++;
+                session._extentPages = Math.Max(session._extentPages, _verifiedExtentPages);
+                session._lastObservedPage0 = page0;
+                session._lastObservedCounters = Page0CommitCounters.Read(page0, session.Format);
+                if (ProfileSelector.Select(page0, out FileProfile? updatedProfile, session.Format) == ProfileRefusal.None
+                    && updatedProfile is not null)
+                {
+                    session.Profile = updatedProfile;
+                }
+                if (DatabaseHeader.TryDecode(page0, session.Format, out DatabaseHeader? updatedHeader, out _) && updatedHeader is not null)
+                {
+                    session.Header = updatedHeader;
+                }
+                session.LargeFileAdmission = LargeFileAdmissionPolicy.Evaluate(page0, session._extentPages, _verifiedHasLargeProp, session.Format);
+            }
+            failure = null;
+            return true;
+        }
+
+        public void ReleaseExclusiveIfHeld()
+        {
+            // Exclusive NativeCompanionSession retains its pre-existing exclusive handle.
+        }
     }
 
     private sealed class LocalWriteTrackingFile(NativeCompanionSession owner, IPositionedFile inner) : IPositionedFile

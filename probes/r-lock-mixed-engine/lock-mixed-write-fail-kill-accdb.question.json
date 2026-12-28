@@ -1,0 +1,47 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-lock-mixed-engine/lock-mixed-write-fail-kill-accdb",
+  "bookRefs": [
+    "P0.7",
+    "R-LOCK-4",
+    "WRITE-FAIL"
+  ],
+  "description": "Four-way mixed-engine WRITE-FAIL kill-holder schedule (ACE/ACE, ACE/CalcDb, CalcDb/ACE, CalcDb/CalcDb): holder acquires active .laccdb slot + uncommitted BeginTrans UPDATE (ID=1) + uncommitted pessimistic Edit (ID=64), survivor verifies conflict, coordinator hard-terminates holder (TerminateProcess), immediately scans .laccdb byte-range locks and slot records, survivor acquires lock, updates ID=1 and ID=64, commits, closes (.laccdb removed), and independent ACE reopen verifies rollback of killed holder and persistence of survivor writes (kept before/after images).",
+  "callerSurface": "mixed-lock-multiprocess/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "nativeApiProbe",
+    "modules"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "accdb",
+      "fileName": "r-lock-3-4-txn-main-accdb.accdb",
+      "sha256": "d13aa3a9aa41e0498f91377b1d936ddef59367392f9827944b37c17c0a7a6a44",
+      "length": 290816,
+      "provenance": "r-lock-3-4-txn.create-main-accdb.db5b43c583.a1 qk1-db5b43c583ceb22b806e9d627e0921a2e15d06f9284f9dd4fd5a368f02b1d490 output:r-lock-3-4-txn-main-accdb.accdb"
+    }
+  ],
+  "program": [
+    {
+      "op": "observeFiles",
+      "label": "before-write-fail-kill",
+      "keep": true
+    },
+    {
+      "op": "nativeApiProbe",
+      "surface": "mixed-lock",
+      "scenario": "write-fail-kill"
+    },
+    {
+      "op": "observeFiles",
+      "label": "after-write-fail-kill",
+      "keep": true
+    },
+    {
+      "op": "observeModules",
+      "label": "after-write-fail-kill"
+    }
+  ]
+}

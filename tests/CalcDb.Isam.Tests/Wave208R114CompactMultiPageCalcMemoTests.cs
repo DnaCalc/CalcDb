@@ -20,7 +20,7 @@ namespace CalcDb.Isam.Tests;
 /// <list type="bullet">
 /// <item>2-page ACCDB ordinary TableDef with dropped columns (<c>WideT</c>: 170 columns created, <c>C002</c> and <c>C085</c> dropped -> 168 live columns, 6,051 bytes = 2 pages) compacts cleanly with 0 inspector findings.</item>
 /// <item>Calculated Memo (<c>ResultType = 12</c>) table (<c>CalcMemoT</c>, including both inline and &gt;64B external LVAL values) on plaintext <c>Ace2010</c> (<c>03 00</c>) compacts cleanly via same-format <c>Ace2010</c> preserving header <c>03 00</c>, <c>TypeInfo = 0</c>, LVAL maps, and calculated values.</item>
-/// <item>Dropped columns combined with FK relationship + column-level MR2 <c>LvProp</c> (<c>Description</c>) (<c>DropPropT</c>) compact cleanly, renumbering <c>PhysicalNumber</c>/<c>ColumnId</c> and remapping FKs.</item>
+/// <item>Dropped columns combined with FK relationship + column-level MR2 <c>LvProp</c> (<c>Description</c>) (<c>DropPropT</c>) compact cleanly, renumbering <c>PhysicalNumber</c>, preserving source <c>ColumnId</c> (<c>ca6689ca40.a1</c>), and remapping FKs.</item>
 /// <item>Unrecorded neighbors (encrypting plaintext <c>Ace2010</c> Calculated Memo via <c>TargetPassword</c>, <c>Ace2010</c> with Calculated Memo -&gt; <c>Ace2007</c>, cross-format 2-page to Jet 4 MDB) stay refused by name.</item>
 /// </list>
 /// </summary>
@@ -69,7 +69,9 @@ public sealed class Wave208R114CompactMultiPageCalcMemoTests
         for (int i = 0; i < wideDef.Columns.Count; i++)
         {
             Assert.Equal(i, wideDef.Columns[i].PhysicalNumber);
-            Assert.Equal(i, wideDef.Columns[i].ColumnId);
+            // ACE preserves source ColumnId across CompactDatabase (ca6689ca40.a1 Wide250: 0..49, 51..149, 151..249).
+            int expectedColId = i < 2 ? i : (i < 84 ? i + 1 : i + 2);
+            Assert.Equal(expectedColId, wideDef.Columns[i].ColumnId);
         }
         using (TableCursor wCur = TableCursor.Open(cache, D, wideDef, file.PageCount, 1, out _)!)
         {
@@ -115,15 +117,16 @@ public sealed class Wave208R114CompactMultiPageCalcMemoTests
             Assert.Equal([(1, "hello", "hello-hello"), (2, "world", "world-world"), (3, longA, $"{longA}-{longA}")], calcRows);
         }
 
-        // 3. DropPropT: DropMe removed, PhysicalNumber & ColumnId contiguous 0..2, FK remapped to ParentT, Description LvProp preserved.
+        // 3. DropPropT: DropMe removed, PhysicalNumber contiguous 0..2, source ColumnId [0,1,3] preserved (ca6689ca40.a1), FK remapped to ParentT, Description LvProp preserved.
         TableDefinition parentDef = OpenTable(cache, cat, "ParentT", out _);
         TableDefinition dropDef = OpenTable(cache, cat, "DropPropT", out PropertyBlob? dropProps);
         Assert.Equal(["ID", "KeepCol", "FkRef"], dropDef.Columns.Select(c => c.Name).ToArray());
         Assert.Equal(3, dropDef.MaxColumns);
+        int[] expectedDropColIds = [0, 1, 3];
         for (int i = 0; i < 3; i++)
         {
             Assert.Equal(i, dropDef.Columns[i].PhysicalNumber);
-            Assert.Equal(i, dropDef.Columns[i].ColumnId);
+            Assert.Equal(expectedDropColIds[i], dropDef.Columns[i].ColumnId);
         }
         LogicalIndex fkIdx = dropDef.LogicalIndexes.Single(l => l.RelatedTable != 0);
         Assert.Equal(parentDef.FirstPage, fkIdx.RelatedTable);

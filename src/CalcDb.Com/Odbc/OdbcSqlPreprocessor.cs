@@ -60,23 +60,38 @@ internal static class OdbcSqlPreprocessor
         string prefix = ChooseCollisionFreePrefix(rawSql);
         StringBuilder sb = new(rawSql.Length + 32);
         List<string> positionalNames = [];
+        RewriteSegment(rawSql, 0, rawSql.Length, prefix, sb, positionalNames);
 
-        int i = 0;
-        int n = rawSql.Length;
-        while (i < n)
+        return new OdbcPreprocessedSql(
+            classification,
+            leadingKeyword,
+            rawSql,
+            sb.ToString(),
+            [.. positionalNames]);
+    }
+
+    private static void RewriteSegment(
+        string rawSql,
+        int startOffset,
+        int endOffset,
+        string prefix,
+        StringBuilder sb,
+        List<string> positionalNames)
+    {
+        int i = startOffset;
+        while (i < endOffset)
         {
             char c = rawSql[i];
 
-            // Single-quoted string literal ('...' with '' escape).
             if (c == '\'')
             {
                 int start = i++;
-                while (i < n)
+                while (i < endOffset)
                 {
                     if (rawSql[i] == '\'')
                     {
                         i++;
-                        if (i < n && rawSql[i] == '\'')
+                        if (i < endOffset && rawSql[i] == '\'')
                         {
                             i++;
                             continue;
@@ -89,16 +104,15 @@ internal static class OdbcSqlPreprocessor
                 continue;
             }
 
-            // Double-quoted string/identifier literal ("..." with "" escape).
             if (c == '"')
             {
                 int start = i++;
-                while (i < n)
+                while (i < endOffset)
                 {
                     if (rawSql[i] == '"')
                     {
                         i++;
-                        if (i < n && rawSql[i] == '"')
+                        if (i < endOffset && rawSql[i] == '"')
                         {
                             i++;
                             continue;
@@ -111,24 +125,22 @@ internal static class OdbcSqlPreprocessor
                 continue;
             }
 
-            // Backtick-quoted identifier (`...` with `` escape; matches SQL_IDENTIFIER_QUOTE_CHAR = "`").
             if (c == '`')
             {
                 int start = i;
-                SkipQuoted(rawSql, ref i, '`');
+                SkipQuotedBounded(rawSql, ref i, endOffset, '`');
                 sb.Append(rawSql, start, i - start);
                 continue;
             }
 
-            // Bracketed Access identifier ([...]).
             if (c == '[')
             {
                 int start = i++;
-                while (i < n && rawSql[i] != ']')
+                while (i < endOffset && rawSql[i] != ']')
                 {
                     i++;
                 }
-                if (i < n)
+                if (i < endOffset)
                 {
                     i++;
                 }
@@ -136,15 +148,14 @@ internal static class OdbcSqlPreprocessor
                 continue;
             }
 
-            // Access date literal (#...#).
             if (c == '#')
             {
                 int start = i++;
-                while (i < n && rawSql[i] != '#')
+                while (i < endOffset && rawSql[i] != '#')
                 {
                     i++;
                 }
-                if (i < n)
+                if (i < endOffset)
                 {
                     i++;
                 }
@@ -152,12 +163,11 @@ internal static class OdbcSqlPreprocessor
                 continue;
             }
 
-            // Line comment (-- ...).
-            if (c == '-' && i + 1 < n && rawSql[i + 1] == '-')
+            if (c == '-' && i + 1 < endOffset && rawSql[i + 1] == '-')
             {
                 int start = i;
                 i += 2;
-                while (i < n && rawSql[i] is not ('\r' or '\n'))
+                while (i < endOffset && rawSql[i] is not ('\r' or '\n'))
                 {
                     i++;
                 }
@@ -165,21 +175,36 @@ internal static class OdbcSqlPreprocessor
                 continue;
             }
 
-            // Block comment (/* ... */).
-            if (c == '/' && i + 1 < n && rawSql[i + 1] == '*')
+            if (c == '/' && i + 1 < endOffset && rawSql[i + 1] == '*')
             {
                 int start = i;
                 i += 2;
-                while (i + 1 < n && !(rawSql[i] == '*' && rawSql[i + 1] == '/'))
+                while (i + 1 < endOffset && !(rawSql[i] == '*' && rawSql[i + 1] == '/'))
                 {
                     i++;
                 }
-                i = i + 1 < n ? i + 2 : n;
+                i = i + 1 < endOffset ? i + 2 : endOffset;
                 sb.Append(rawSql, start, i - start);
                 continue;
             }
 
-            // Positional ODBC parameter marker '?'.
+            // ODBC scalar function escape {fn <expr>} (r-odbc-1-dm/odbc-abi-desc-and-stmt-attrs-accdb:
+            // ACE evaluates {fn UCASE('abc')} identically under SQL_NOSCAN_OFF and SQL_NOSCAN_ON).
+            if (c == '{' && TryFindFnEscapeBounds(rawSql, i, endOffset, out int innerStart, out int innerEnd, out int closePos))
+            {
+                if (sb.Length > 0 && IsIdentChar(sb[^1]))
+                {
+                    sb.Append(' ');
+                }
+                RewriteSegment(rawSql, innerStart, innerEnd, prefix, sb, positionalNames);
+                if (closePos + 1 < endOffset && IsIdentChar(rawSql[closePos + 1]) && sb.Length > 0 && !char.IsWhiteSpace(sb[^1]))
+                {
+                    sb.Append(' ');
+                }
+                i = closePos + 1;
+                continue;
+            }
+
             if (c == '?')
             {
                 int ordinal = positionalNames.Count + 1;
@@ -195,13 +220,122 @@ internal static class OdbcSqlPreprocessor
             sb.Append(c);
             i++;
         }
+    }
 
-        return new OdbcPreprocessedSql(
-            classification,
-            leadingKeyword,
-            rawSql,
-            sb.ToString(),
-            [.. positionalNames]);
+    private static bool TryFindFnEscapeBounds(
+        string sql,
+        int openBracePos,
+        int endOffset,
+        out int innerStart,
+        out int innerEnd,
+        out int closeBracePos)
+    {
+        innerStart = 0;
+        innerEnd = 0;
+        closeBracePos = 0;
+
+        int i = openBracePos + 1;
+        while (i < endOffset && char.IsWhiteSpace(sql[i]))
+        {
+            i++;
+        }
+        if (i + 2 >= endOffset ||
+            (sql[i] is not ('f' or 'F')) ||
+            (sql[i + 1] is not ('n' or 'N')) ||
+            !char.IsWhiteSpace(sql[i + 2]))
+        {
+            return false;
+        }
+
+        i += 2;
+        while (i < endOffset && char.IsWhiteSpace(sql[i]))
+        {
+            i++;
+        }
+        int contentStart = i;
+        int braceDepth = 1;
+
+        while (i < endOffset)
+        {
+            char c = sql[i];
+            if (c is '\'' or '"' or '`')
+            {
+                SkipQuotedBounded(sql, ref i, endOffset, c);
+                continue;
+            }
+            if (c == '[')
+            {
+                i++;
+                while (i < endOffset && sql[i] != ']') i++;
+                if (i < endOffset) i++;
+                continue;
+            }
+            if (c == '#')
+            {
+                i++;
+                while (i < endOffset && sql[i] != '#') i++;
+                if (i < endOffset) i++;
+                continue;
+            }
+            if (c == '-' && i + 1 < endOffset && sql[i + 1] == '-')
+            {
+                i += 2;
+                while (i < endOffset && sql[i] is not ('\r' or '\n')) i++;
+                continue;
+            }
+            if (c == '/' && i + 1 < endOffset && sql[i + 1] == '*')
+            {
+                i += 2;
+                while (i + 1 < endOffset && !(sql[i] == '*' && sql[i + 1] == '/')) i++;
+                i = i + 1 < endOffset ? i + 2 : endOffset;
+                continue;
+            }
+            if (c == '{')
+            {
+                braceDepth++;
+                i++;
+                continue;
+            }
+            if (c == '}')
+            {
+                braceDepth--;
+                if (braceDepth == 0)
+                {
+                    int contentEnd = i;
+                    while (contentEnd > contentStart && char.IsWhiteSpace(sql[contentEnd - 1]))
+                    {
+                        contentEnd--;
+                    }
+                    innerStart = contentStart;
+                    innerEnd = contentEnd;
+                    closeBracePos = i;
+                    return true;
+                }
+            }
+            i++;
+        }
+        return false;
+    }
+
+    private static bool IsIdentChar(char ch) => char.IsLetterOrDigit(ch) || ch == '_';
+
+    private static void SkipQuotedBounded(string sql, ref int i, int endOffset, char quote)
+    {
+        i++;
+        while (i < endOffset)
+        {
+            if (sql[i] == quote)
+            {
+                i++;
+                if (i < endOffset && sql[i] == quote)
+                {
+                    i++;
+                    continue;
+                }
+                break;
+            }
+            i++;
+        }
     }
 
     private static string ChooseCollisionFreePrefix(string sql)

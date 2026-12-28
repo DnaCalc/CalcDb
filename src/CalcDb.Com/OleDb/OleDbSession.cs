@@ -96,6 +96,7 @@ internal sealed unsafe class OleDbSessionObject : ComObject
     private List<ulong>? _txnExternalDdlLocks;
     private List<ulong>? _txnExternalPageLocks;
 
+    private readonly Stack<int> _isolationLevels = new();
     private int _autoCommitIsolationLevel = OleDbConstants.ISOLATIONLEVEL_READCOMMITTED;
     private int _activeTransactionLevel;
     private int _activeIsolationLevel = OleDbConstants.ISOLATIONLEVEL_READCOMMITTED;
@@ -312,11 +313,12 @@ internal sealed unsafe class OleDbSessionObject : ComObject
         _disposed = true;
         try
         {
-            if (_activeTransactionLevel > 0)
+            while (_transactions.Depth > 0)
             {
-                _ = _transactions.Depth > 0 ? _transactions.Rollback() : default;
-                _activeTransactionLevel = 0;
+                _ = _transactions.Rollback();
             }
+            _isolationLevels.Clear();
+            _activeTransactionLevel = 0;
             if (_dataSource.Database is { IsReadOnly: false } db && !db.Session.Closed)
             {
                 _ = db.Session.CloseCommit(_transactions);
@@ -471,35 +473,38 @@ internal sealed unsafe class OleDbSessionObject : ComObject
         LastRefusalReason = null;
         if (pulTransactionLevel is not null) *pulTransactionLevel = 0;
 
+        if (_hasUnresolvedOutcome)
+        {
+            OleDbErrorPublisher.PublishSingle(OleDbHResults.XACT_E_INDOUBT, OleDbIids.ITransactionLocal, "Previous transaction outcome is unresolved; call Abort to resolve before starting a new transaction.", clsid: _dataSource.IdentityInfo.Clsid);
+            return OleDbHResults.XACT_E_INDOUBT;
+        }
+
         if (pOtherOptions != 0 || isoFlags != 0)
         {
-            LastRefusalReason = "NotModelled.OleDbTransactionOptions";
             OleDbErrorPublisher.PublishSingle(OleDbHResults.XACT_E_NOTSUPPORTED, OleDbIids.ITransactionLocal, "Transaction options/flags are not supported.", clsid: _dataSource.IdentityInfo.Clsid);
             return OleDbHResults.XACT_E_NOTSUPPORTED;
         }
 
-        if (_activeTransactionLevel > 0)
+        // r-oledb-1-native/oledb-params-update-and-txn-accdb: ACEOLEDB admits CHAOS (0x10), READUNCOMMITTED (0x100),
+        // and READCOMMITTED (0x1000) and refuses REPEATABLEREAD (0x10000), SERIALIZABLE (0x100000), and
+        // UNSPECIFIED (-1 / 0xFFFFFFFF) with XACT_E_ISOLATIONLEVEL (0x8004D008).
+        if (isoLevel is not (OleDbConstants.ISOLATIONLEVEL_CHAOS
+            or OleDbConstants.ISOLATIONLEVEL_READUNCOMMITTED
+            or OleDbConstants.ISOLATIONLEVEL_READCOMMITTED))
         {
-            LastRefusalReason = "NotModelled.OleDbNestedTransaction";
-            OleDbErrorPublisher.PublishSingle(OleDbHResults.XACT_E_XTIONEXISTS, OleDbIids.ITransactionLocal, "Nested local transactions are not supported on this OLE DB session.", clsid: _dataSource.IdentityInfo.Clsid);
-            return OleDbHResults.XACT_E_XTIONEXISTS;
-        }
-
-        int effectiveIso = isoLevel == OleDbConstants.ISOLATIONLEVEL_UNSPECIFIED
-            ? OleDbConstants.ISOLATIONLEVEL_READCOMMITTED
-            : isoLevel;
-        if (effectiveIso != OleDbConstants.ISOLATIONLEVEL_READCOMMITTED)
-        {
-            LastRefusalReason = $"NotModelled.OleDbIsolationLevel(0x{isoLevel:X})";
-            OleDbErrorPublisher.PublishSingle(OleDbHResults.XACT_E_ISOLATIONLEVEL, OleDbIids.ITransactionLocal, $"Isolation level 0x{isoLevel:X} is not supported (only ISOLATIONLEVEL_READCOMMITTED).", clsid: _dataSource.IdentityInfo.Clsid);
+            OleDbErrorPublisher.PublishSingle(OleDbHResults.XACT_E_ISOLATIONLEVEL, OleDbIids.ITransactionLocal, $"Isolation level 0x{isoLevel:X} is not supported.", clsid: _dataSource.IdentityInfo.Clsid);
             return OleDbHResults.XACT_E_ISOLATIONLEVEL;
         }
 
+        // r-oledb-1-native/oledb-params-update-and-txn-accdb: nested StartTransaction levels 1..N backed by TransactionCoordinator.
         MutationError? beginErr = _transactions.BeginTrans(out MutationOpen beginOpen, out string? beginDetail);
         if (beginErr is { } err)
         {
-            OleDbErrorPublisher.PublishSingle(OleDbHResults.XACT_E_NOTSUPPORTED, OleDbIids.ITransactionLocal, $"BeginTrans failed with error {err.Number}.", minor: (uint)err.Number, clsid: _dataSource.IdentityInfo.Clsid);
-            return OleDbHResults.XACT_E_NOTSUPPORTED;
+            int hr = err.Number == MutationError.TooManyTransactions
+                ? OleDbHResults.XACT_E_XTIONEXISTS
+                : OleDbHResults.XACT_E_NOTSUPPORTED;
+            OleDbErrorPublisher.PublishSingle(hr, OleDbIids.ITransactionLocal, $"BeginTrans failed with error {err.Number}.", minor: (uint)err.Number, clsid: _dataSource.IdentityInfo.Clsid);
+            return hr;
         }
         if (beginOpen != MutationOpen.None)
         {
@@ -508,17 +513,23 @@ internal sealed unsafe class OleDbSessionObject : ComObject
             return OleDbHResults.XACT_E_NOTSUPPORTED;
         }
 
-        _activeTransactionLevel = 1;
-        _activeIsolationLevel = effectiveIso;
+        _isolationLevels.Push(isoLevel);
+        _activeTransactionLevel = _transactions.Depth;
+        _activeIsolationLevel = isoLevel;
         _activeUow = Guid.NewGuid();
         _hasUnresolvedOutcome = false;
         RefreshRowsetsCursors();
-        if (pulTransactionLevel is not null) *pulTransactionLevel = 1;
+        if (pulTransactionLevel is not null) *pulTransactionLevel = (uint)_activeTransactionLevel;
         return HResults.S_OK;
     }
 
     private int CommitCore(int fRetaining, uint grfTC, uint grfRM)
     {
+        if (_hasUnresolvedOutcome)
+        {
+            OleDbErrorPublisher.PublishSingle(OleDbHResults.XACT_E_INDOUBT, OleDbIids.ITransaction, "Previous transaction outcome is unresolved; call Abort to resolve.", clsid: _dataSource.IdentityInfo.Clsid);
+            return OleDbHResults.XACT_E_INDOUBT;
+        }
         if (_activeTransactionLevel == 0)
         {
             OleDbErrorPublisher.PublishSingle(OleDbHResults.XACT_E_NOTRANSACTION, OleDbIids.ITransaction, "No transaction is currently active on this session.", clsid: _dataSource.IdentityInfo.Clsid);
@@ -528,15 +539,32 @@ internal sealed unsafe class OleDbSessionObject : ComObject
         {
             return OleDbHResults.XACT_E_NOTSUPPORTED;
         }
-        if ((grfTC & OleDbConstants.XACTTC_ASYNC) != 0)
+        // r-oledb-1-native/oledb-params-update-and-txn-accdb: ACEOLEDB admits exact values XACTTC_NONE (0),
+        // XACTTC_SYNC_PHASEONE (1), XACTTC_SYNC (2), and XACTTC_ASYNC (4) on Commit (refuse contradictory combinations).
+        if (grfTC is not (OleDbConstants.XACTTC_NONE
+            or OleDbConstants.XACTTC_SYNC_PHASEONE
+            or OleDbConstants.XACTTC_SYNC
+            or OleDbConstants.XACTTC_ASYNC))
         {
-            return OleDbHResults.XACT_E_NOASYNC;
+            return OleDbHResults.XACT_E_NOTSUPPORTED;
         }
 
+        int committedIso = _activeIsolationLevel;
         ResolutionOutcome outcome = _transactions.CommitTrans(options: 0);
         if (outcome.Error is { } err)
         {
             _activeTransactionLevel = _transactions.Depth;
+            while (_isolationLevels.Count > _activeTransactionLevel)
+            {
+                _isolationLevels.Pop();
+            }
+            _activeIsolationLevel = _isolationLevels.Count > 0
+                ? _isolationLevels.Peek()
+                : OleDbConstants.ISOLATIONLEVEL_READCOMMITTED;
+            if (_activeTransactionLevel == 0 && !_hasUnresolvedOutcome)
+            {
+                ReleaseAllTxnExternalLocks();
+            }
             OleDbErrorPublisher.PublishSingle(OleDbHResults.XACT_E_COMMITFAILED, OleDbIids.ITransaction, $"Transaction commit failed (error {err.Number}).", minor: (uint)err.Number, clsid: _dataSource.IdentityInfo.Clsid);
             return OleDbHResults.XACT_E_COMMITFAILED;
         }
@@ -549,18 +577,37 @@ internal sealed unsafe class OleDbSessionObject : ComObject
             return OleDbHResults.XACT_E_INDOUBT;
         }
 
-        // Settled commit receipt: transition rowsets according to DBPROP_COMMITPRESERVE before returning (T-PLAT-55/56).
         _hasUnresolvedOutcome = false;
-        _activeTransactionLevel = 0;
-        ReleaseAllTxnExternalLocks();
-        _sql.Forget();
-        NotifyRowsetsTransactionCompleted(committed: true);
+        if (_isolationLevels.Count > 0)
+        {
+            _isolationLevels.Pop();
+        }
+        _activeTransactionLevel = _transactions.Depth;
+        _activeIsolationLevel = _isolationLevels.Count > 0
+            ? _isolationLevels.Peek()
+            : OleDbConstants.ISOLATIONLEVEL_READCOMMITTED;
+
+        // Wave 207 Track 1 2PL: retain external companion page/DDL locks across inner nested commits;
+        // release ONLY when the outermost transaction settles (_activeTransactionLevel == 0).
+        if (_activeTransactionLevel == 0)
+        {
+            ReleaseAllTxnExternalLocks();
+            _sql.Forget();
+            NotifyRowsetsTransactionCompleted(committed: true);
+        }
+        else
+        {
+            _sql.Forget();
+            RefreshRowsetsCursors();
+        }
 
         if (fRetaining != 0)
         {
             if (_transactions.BeginTrans(out MutationOpen retainOpen, out string? retainDetail) is null && retainOpen == MutationOpen.None)
             {
-                _activeTransactionLevel = 1;
+                _isolationLevels.Push(committedIso);
+                _activeTransactionLevel = _transactions.Depth;
+                _activeIsolationLevel = committedIso;
                 _activeUow = Guid.NewGuid();
                 RefreshRowsetsCursors();
             }
@@ -590,18 +637,33 @@ internal sealed unsafe class OleDbSessionObject : ComObject
             return OleDbHResults.XACT_E_NOTRANSACTION;
         }
 
+        int abortedIso = _activeIsolationLevel;
         if (_hasUnresolvedOutcome)
         {
             // Drive W-05/resolution-live-rollback on unresolved transaction continuation without replaying accepted effects.
             ResolutionReceipt rbReceipt = _transactions.ResolveLiveRollback(cancellation: CancellationToken.None);
             _hasUnresolvedOutcome = rbReceipt.LogicalScopeOutcome != ResolutionLogicalOutcome.RolledBack;
             _activeTransactionLevel = _transactions.Depth;
+            while (_isolationLevels.Count > _activeTransactionLevel)
+            {
+                _isolationLevels.Pop();
+            }
+            _activeIsolationLevel = _isolationLevels.Count > 0
+                ? _isolationLevels.Peek()
+                : OleDbConstants.ISOLATIONLEVEL_READCOMMITTED;
             if (!_hasUnresolvedOutcome && _activeTransactionLevel == 0)
             {
                 ReleaseAllTxnExternalLocks();
             }
             _sql.Forget();
-            NotifyRowsetsTransactionCompleted(committed: false);
+            if (_activeTransactionLevel == 0)
+            {
+                NotifyRowsetsTransactionCompleted(committed: false);
+            }
+            else
+            {
+                RefreshRowsetsCursors();
+            }
             if (_hasUnresolvedOutcome)
             {
                 return OleDbHResults.XACT_E_INDOUBT;
@@ -610,7 +672,9 @@ internal sealed unsafe class OleDbSessionObject : ComObject
             {
                 if (_transactions.BeginTrans(out MutationOpen retainOpen, out string? retainDetail) is null && retainOpen == MutationOpen.None)
                 {
-                    _activeTransactionLevel = 1;
+                    _isolationLevels.Push(abortedIso);
+                    _activeTransactionLevel = _transactions.Depth;
+                    _activeIsolationLevel = abortedIso;
                     _activeUow = Guid.NewGuid();
                     RefreshRowsetsCursors();
                 }
@@ -629,6 +693,18 @@ internal sealed unsafe class OleDbSessionObject : ComObject
         ResolutionOutcome outcome = _transactions.Rollback();
         if (outcome.Error is { } err)
         {
+            _activeTransactionLevel = _transactions.Depth;
+            while (_isolationLevels.Count > _activeTransactionLevel)
+            {
+                _isolationLevels.Pop();
+            }
+            _activeIsolationLevel = _isolationLevels.Count > 0
+                ? _isolationLevels.Peek()
+                : OleDbConstants.ISOLATIONLEVEL_READCOMMITTED;
+            if (_activeTransactionLevel == 0 && !_hasUnresolvedOutcome)
+            {
+                ReleaseAllTxnExternalLocks();
+            }
             OleDbErrorPublisher.PublishSingle(OleDbHResults.E_FAIL, OleDbIids.ITransaction, $"Transaction abort failed (error {err.Number}).", minor: (uint)err.Number, clsid: _dataSource.IdentityInfo.Clsid);
             return OleDbHResults.E_FAIL;
         }
@@ -640,16 +716,35 @@ internal sealed unsafe class OleDbSessionObject : ComObject
             return OleDbHResults.XACT_E_INDOUBT;
         }
 
-        _activeTransactionLevel = 0;
-        ReleaseAllTxnExternalLocks();
-        _sql.Forget();
-        NotifyRowsetsTransactionCompleted(committed: false);
+        if (_isolationLevels.Count > 0)
+        {
+            _isolationLevels.Pop();
+        }
+        _activeTransactionLevel = _transactions.Depth;
+        _activeIsolationLevel = _isolationLevels.Count > 0
+            ? _isolationLevels.Peek()
+            : OleDbConstants.ISOLATIONLEVEL_READCOMMITTED;
+
+        // Wave 207 Track 1 2PL: retain external companion page/DDL locks until outermost transaction ends.
+        if (_activeTransactionLevel == 0)
+        {
+            ReleaseAllTxnExternalLocks();
+            _sql.Forget();
+            NotifyRowsetsTransactionCompleted(committed: false);
+        }
+        else
+        {
+            _sql.Forget();
+            RefreshRowsetsCursors();
+        }
 
         if (fRetaining != 0)
         {
             if (_transactions.BeginTrans(out MutationOpen retainOpen, out string? retainDetail) is null && retainOpen == MutationOpen.None)
             {
-                _activeTransactionLevel = 1;
+                _isolationLevels.Push(abortedIso);
+                _activeTransactionLevel = _transactions.Depth;
+                _activeIsolationLevel = abortedIso;
                 _activeUow = Guid.NewGuid();
                 RefreshRowsetsCursors();
             }
@@ -683,7 +778,7 @@ internal sealed unsafe class OleDbSessionObject : ComObject
             IsoFlags = 0,
             GrfTcSupported = OleDbConstants.XACTTC_SYNC,
             GrfRmSupported = 0,
-            GrfTcSupportedRetaining = OleDbConstants.XACTTC_SYNC,
+            GrfTcSupportedRetaining = 0,
             GrfRmSupportedRetaining = 0,
         };
         return HResults.S_OK;

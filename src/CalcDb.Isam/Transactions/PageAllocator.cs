@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using CalcDb.Format;
 using CalcDb.Storage;
+using System.Runtime.CompilerServices;
 
 namespace CalcDb.Isam.Transactions;
 
@@ -37,6 +38,8 @@ public sealed class PageAllocator
     private const string PendingRollbackExtentFailure =
         "page 1 holds a pending rollback extent reservation before Close (qualified.md R-TXN-1 TXN-STMT Open)";
 
+    private static readonly ConditionalWeakTable<PageCache, GlobalAllocatorBlockHint> s_blockHints = new();
+
     private readonly PageCache _cache;
     private readonly FormatDescriptor _d;
     private readonly bool _allowPendingRollbackExtent;
@@ -63,8 +66,42 @@ public sealed class PageAllocator
     /// <summary>Whether this allocator took a subsequent 32-page extent block via <see cref="TryAllocateNextExtent"/>.</summary>
     public bool AllocatedNextExtent { get; private set; }
 
-    public PageAllocator(PageCache cache, FormatDescriptor d, ulong extentPages)
-        : this(cache, d, extentPages, allowPendingRollbackExtent: false)
+    /// <summary>
+    /// Maximum addressable page count enforced by this allocator (<see cref="LargeFileMode.StandardMaxPages"/> = 524,287
+    /// for standard/unsealed files; <see cref="LargeFileMode.LargeFileMaxPages"/> = 16,777,216 for sealed
+    /// <see cref="LargeFileState.LargeActive"/> ACCDBs; A-04 §§1.2, 6.3, <c>LFM-LIMIT</c> <c>700870f244.a1</c>).
+    /// </summary>
+    public ulong MaxPages { get; }
+
+    /// <summary>
+    /// Maximum <c>Type 0x01</c> bitmap-page pointer count permitted by this allocator (17 in standard mode, up to 513
+    /// covering 64 GiB in <see cref="LargeFileState.LargeActive"/> mode; A-04 §§4.1, 6.3).
+    /// </summary>
+    public int MaxReferenceMapPointers =>
+        MaxPages > LargeFileMode.StandardMaxPages
+            ? MapDeclaration.MaxReferencePointers(_d)
+            : LargeFileMode.StandardMaxReferenceMapPointers;
+
+    /// <summary>Whether <c>D-LARGE-5</c> dedicated UsageMap page relocation is enabled on this allocator.</summary>
+    public bool AllowsUsageMapRelocation { get; }
+
+    /// <summary>
+    /// True when an allocation attempt refused because it reached or exceeded <see cref="MaxPages"/> or
+    /// <see cref="MaxReferenceMapPointers"/> (maps to DAO <c>3049</c> / <see cref="Edit.MutationError.DatabaseSizeLimit"/>;
+    /// <c>evidence/r-large-1/lfm-limit-exact-wall-accdb</c> <c>700870f244.a1</c>).
+    /// </summary>
+    public bool HitDatabaseSizeLimit { get; private set; }
+
+    /// <summary>
+    /// True when this allocator handed out a page <c>&gt;= 524,287</c> or extended the global reference map past 17
+    /// pointers (A-04 §6.3).
+    /// </summary>
+    public bool CrossedStandardExtent { get; private set; }
+
+    internal void MarkDatabaseSizeLimit() => HitDatabaseSizeLimit = true;
+
+    public PageAllocator(PageCache cache, FormatDescriptor d, ulong extentPages, ulong? maxPages = null, bool? allowUsageMapRelocation = null)
+        : this(cache, d, extentPages, allowPendingRollbackExtent: false, maxPages: maxPages, allowUsageMapRelocation: allowUsageMapRelocation)
     {
     }
 
@@ -78,8 +115,10 @@ public sealed class PageAllocator
         bool allowInteriorReserved = false,
         bool allowPastExtentGap = false,
         IReadOnlyCollection<uint>? skipFreePages = null,
-        IReadOnlyCollection<uint>? allowedInteriorFreePages = null)
-        : this(cache, d, extentPages, allowPendingRollbackExtent: false)
+        IReadOnlyCollection<uint>? allowedInteriorFreePages = null,
+        ulong? maxPages = null,
+        bool? allowUsageMapRelocation = null)
+        : this(cache, d, extentPages, allowPendingRollbackExtent: false, maxPages: maxPages, allowUsageMapRelocation: allowUsageMapRelocation)
     {
         _allowNonContiguousReserved = allowNonContiguousReserved;
         _hadSessionReservedPages = reusableExtentSession;
@@ -103,12 +142,36 @@ public sealed class PageAllocator
         }
     }
 
-    internal PageAllocator(PageCache cache, FormatDescriptor d, ulong extentPages, bool allowPendingRollbackExtent)
+    internal PageAllocator(PageCache cache, FormatDescriptor d, ulong extentPages, bool allowPendingRollbackExtent, ulong? maxPages = null, bool? allowUsageMapRelocation = null)
     {
         _cache = cache;
         _d = d;
         _allowPendingRollbackExtent = allowPendingRollbackExtent;
         ExtentPages = Math.Max(extentPages, cache.KnownExtentPages);
+        ulong resolvedMax = maxPages ?? DetectDefaultMaxPages(cache, d);
+        MaxPages = Math.Min(resolvedMax, LargeFileMode.LargeFileMaxPages);
+        AllowsUsageMapRelocation = allowUsageMapRelocation ?? (MaxPages > LargeFileMode.StandardMaxPages);
+    }
+
+    private static ulong DetectDefaultMaxPages(PageCache cache, FormatDescriptor d)
+    {
+        using PagePin? page0 = cache.Pin(0).Pin;
+        if (page0 is not null
+            && ProfileSelector.Select(page0.Bytes, out FileProfile? profile, d) == ProfileRefusal.None
+            && profile is { IsAce: true, IsLargeFileSealed: true })
+        {
+            return LargeFileMode.LargeFileMaxPages;
+        }
+        return LargeFileMode.StandardMaxPages;
+    }
+
+    private bool FailSizeLimit(ulong requestedPage, out string failure)
+    {
+        HitDatabaseSizeLimit = true;
+        failure = MaxPages <= LargeFileMode.StandardMaxPages
+            ? $"page {requestedPage} exceeds ACE's {MaxPages}-page (2 GiB - 4 KiB) database size limit (DAO 3049; evidence/r-large-1/lfm-limit-exact-wall-accdb 700870f244.a1)"
+            : $"page {requestedPage} exceeds the {MaxPages}-page (64 GiB) Large-File Mode RowLocator ceiling (DAO 3049; A-04 §1.2)";
+        return false;
     }
 
     /// <summary>The file's extent in pages after the allocations so far.</summary>
@@ -151,6 +214,10 @@ public sealed class PageAllocator
             return false;
         }
         uint candidate = _sessionReservedPages[0];
+        if (candidate >= MaxPages)
+        {
+            return FailSizeLimit(candidate, out failure);
+        }
         if (candidate != ExtentPages)
         {
             if ((_allowInteriorReserved || allowInteriorReserved) && candidate < ExtentPages)
@@ -240,28 +307,88 @@ public sealed class PageAllocator
         {
             return false;
         }
-        MapRules m = _d.Map;
-        uint blockEnd = ((firstFree / 8) * 8) + 32;
-        if (globalMapBefore.Length == 0 || !TryCapturedGlobalBit(globalMapBefore, firstFree, out _, out _, out _))
+        if (firstFree >= MaxPages)
         {
+            return FailSizeLimit(firstFree, out failure);
+        }
+        MapRules m = _d.Map;
+        long perBitmap = (long)(_d.PageSize - m.BitmapPageBodyOffset) * 8;
+        int firstFreeBlock = (int)(firstFree / perBitmap);
+        uint blockEnd = (uint)Math.Min(((ulong)(firstFree / 8) * 8UL) + 32UL, MaxPages);
+        if (globalMapBefore.Length == 0 || !TryCapturedGlobalBit(globalMapBefore, firstFreeBlock, firstFree, out _, out _, out _))
+        {
+            int editCountBefore = edits.Count;
+            ulong extentBefore = ExtentPages;
+            bool promotedBefore = PromotedOrExtendedGlobalMap;
+            bool allocNextBefore = AllocatedNextExtent;
+            byte[]? pendingPage1Before = _pendingPage1?.ToArray();
+            Dictionary<uint, byte[]> pendingBitmapsBefore = new(_pendingBitmaps.Count);
+            foreach ((uint k, byte[] v) in _pendingBitmaps)
+            {
+                pendingBitmapsBefore[k] = v.ToArray();
+            }
+            HashSet<uint> handedOutBefore = [.. _handedOut];
+            HashSet<uint> reservedBlockBefore = [.. _reservedBlockPages];
+            List<uint> sessionReservedBefore = [.. _sessionReservedPages];
+            List<uint> consumedReservedBefore = [.. _consumedReservedPages];
+            List<uint> newlyReservedBefore = [.. _newlyReservedExtentPages];
+            List<uint> zeroGapBefore = [.. _zeroGapPages];
+            void RollbackPromotion()
+            {
+                edits.RemoveRange(editCountBefore, edits.Count - editCountBefore);
+                ExtentPages = extentBefore;
+                PromotedOrExtendedGlobalMap = promotedBefore;
+                AllocatedNextExtent = allocNextBefore;
+                _pendingPage1 = pendingPage1Before;
+                _pendingBitmaps.Clear();
+                foreach ((uint k, byte[] v) in pendingBitmapsBefore)
+                {
+                    _pendingBitmaps[k] = v;
+                }
+                _handedOut.Clear();
+                _handedOut.UnionWith(handedOutBefore);
+                _reservedBlockPages.Clear();
+                _reservedBlockPages.UnionWith(reservedBlockBefore);
+                _sessionReservedPages.Clear();
+                _sessionReservedPages.AddRange(sessionReservedBefore);
+                _consumedReservedPages.Clear();
+                _consumedReservedPages.AddRange(consumedReservedBefore);
+                _newlyReservedExtentPages.Clear();
+                _newlyReservedExtentPages.AddRange(newlyReservedBefore);
+                _zeroGapPages.Clear();
+                _zeroGapPages.AddRange(zeroGapBefore);
+            }
+
             if (!TryAllocateCore(seen, allowMultiEdit: true, out _, edits, out page, out failure, ignoreSessionReservedGuard: true))
             {
+                RollbackPromotion();
+                page = 0;
                 return false;
             }
             if (!TryCaptureGlobalFreeMap(seen, out uint nextFree, out byte[] promotedMap, out failure, allowFreeInsideExtent: allowFreeInsideExtent))
             {
+                RollbackPromotion();
+                page = 0;
                 return false;
             }
-            if (!TryResolveGlobalMapTarget(seen, page, out uint promotedTarget, out _, out failure))
+            if (!TryResolveGlobalMapTarget(seen, nextFree, out uint promotedTarget, out int promotedBlock, out failure))
             {
+                RollbackPromotion();
+                page = 0;
                 return false;
             }
-            uint promotedBlockEnd = ((page / 8) * 8) + 32;
+            uint promotedBlockEnd = (uint)Math.Min(((ulong)(Math.Max(page, nextFree) / 8) * 8UL) + 32UL, MaxPages);
             SortedDictionary<int, byte> promoClear = [];
             List<uint> promoReserved = [];
             for (uint p = nextFree; p < promotedBlockEnd; p++)
             {
-                if (p <= page || !TryCapturedGlobalBit(promotedMap, p, out int off, out byte mask, out _))
+                if (promotedMap.Length == _d.PageSize
+                    && promotedMap[_d.DataPage.Kind.Offset] == 0x05
+                    && (int)(p / perBitmap) != promotedBlock)
+                {
+                    break;
+                }
+                if (p <= page || !TryCapturedGlobalBit(promotedMap, promotedBlock, p, out int off, out byte mask, out _))
                 {
                     continue;
                 }
@@ -289,7 +416,7 @@ public sealed class PageAllocator
             failure = null;
             return true;
         }
-        if (!TryResolveGlobalMapTarget(seen, firstFree, out uint targetPage, out _, out failure))
+        if (!TryResolveGlobalMapTarget(seen, firstFree, out uint targetPage, out int targetBlock, out failure))
         {
             return false;
         }
@@ -297,9 +424,9 @@ public sealed class PageAllocator
         List<uint> newlyReserved = [];
         for (uint p = firstFree; p < blockEnd; p++)
         {
-            if (!TryCapturedGlobalBit(globalMapBefore, p, out int offset, out byte mask, out failure))
+            if (!TryCapturedGlobalBit(globalMapBefore, targetBlock, p, out int offset, out byte mask, out failure))
             {
-                if (globalMapBefore[_d.DataPage.Kind.Offset] != 0x05 && p > firstFree)
+                if (p > firstFree)
                 {
                     break;
                 }
@@ -448,6 +575,10 @@ public sealed class PageAllocator
                     continue;
                 }
                 uint candidate = decl.InlineBase + (uint)bit;
+                if (candidate >= MaxPages)
+                {
+                    return FailSizeLimit(candidate, out failure);
+                }
                 if (_handedOut.Contains(candidate) || _reservedBlockPages.Contains(candidate))
                 {
                     continue;
@@ -490,7 +621,17 @@ public sealed class PageAllocator
         }
 
         long perBitmap = (long)(_d.PageSize - m.BitmapPageBodyOffset) * 8;
-        for (int block = 0; block < decl.BitmapPages.Count; block++)
+        HashSet<ulong>? overlayChanged = seen is { ChangedPages.Count: > 0 } ? [.. seen.ChangedPages] : null;
+        GlobalAllocatorBlockHint? blockHint = !skipFirstFree && _handedOut.Count == 0 && _reservedBlockPages.Count == 0
+            ? s_blockHints.GetOrCreateValue(_cache)
+            : null;
+        ImageId page1Image = _pendingPage1 is null && (overlayChanged is null || !overlayChanged.Contains(m.GlobalMapPage))
+            ? _cache.CurrentImage(m.GlobalMapPage)
+            : default;
+        int startBlock = blockHint is not null && page1Image != default
+            ? blockHint.ResolveStartBlock(_cache, decl, page1Image, overlayChanged, _pendingBitmaps)
+            : 0;
+        for (int block = startBlock; block < decl.BitmapPages.Count; block++)
         {
             uint bmpPage = decl.BitmapPages[block];
             if (bmpPage == 0)
@@ -502,10 +643,11 @@ public sealed class PageAllocator
                 }
                 return TryAllocateNewBitmapBlock(page1, decl, block, multiEdits!, out page, out failure);
             }
-            if (!TryReadBitmapPage(bmpPage, seen, out byte[] bmpBytes, out failure))
+            if (!TryReadBitmapPage(bmpPage, seen, out byte[] bmpBytes, out ImageId bmpImage, out failure))
             {
                 return false;
             }
+            bool skippedAnyInBlock = false;
             for (int off = m.BitmapPageBodyOffset; off < _d.PageSize; off++)
             {
                 byte b = bmpBytes[off];
@@ -526,13 +668,19 @@ public sealed class PageAllocator
                         break;
                     }
                     uint candidate = (uint)((block * perBitmap) + pageInBlock);
+                    if (candidate >= MaxPages)
+                    {
+                        return FailSizeLimit(candidate, out failure);
+                    }
                     if (_handedOut.Contains(candidate) || _reservedBlockPages.Contains(candidate))
                     {
+                        skippedAnyInBlock = true;
                         continue;
                     }
                     if (skipFirstFree && !skippedFirst)
                     {
                         skippedFirst = true;
+                        skippedAnyInBlock = true;
                         continue;
                     }
                     // r-q62-ready-gate/cross-session-refresh-cache-idle8-accdb (dcc762e017.a1): permit candidate > ExtentPages when a prior shared session left a page-1 extent gap.
@@ -554,6 +702,58 @@ public sealed class PageAllocator
                     return true;
                 }
             }
+            // A-04 §6.3 (N9): if block 16 (523,776..556,511) had its tail bits >= 511 zeroed by an earlier ACE 3049
+            // rollback before transitioning to LargeActive, restore bits [startBit..32,735] so pages 524,287..556,511
+            // are never stranded when crossing 2 GiB.
+            if (block == 16
+                && allowMultiEdit
+                && !skippedAnyInBlock
+                && MaxPages > LargeFileMode.StandardMaxPages
+                && decl.BitmapPages.Count == LargeFileMode.StandardMaxReferenceMapPointers
+                && ExtentPages <= LargeFileMode.StandardMaxPages)
+            {
+                long block16Base = 16L * perBitmap;
+                int startBit = (int)Math.Max(LargeFileMode.StandardMaxPages - (ulong)block16Base, ExtentPages - (ulong)block16Base);
+                if (startBit < perBitmap)
+                {
+                    uint restoredPage = (uint)(block16Base + startBit);
+                    if (restoredPage < MaxPages)
+                    {
+                        int firstByteOff = m.BitmapPageBodyOffset + (startBit / 8);
+                        int tailLen = _d.PageSize - firstByteOff;
+                        byte[] setMasks = new byte[tailLen];
+                        for (int bitIdx = startBit + 1; bitIdx < perBitmap; bitIdx++)
+                        {
+                            int relByte = (m.BitmapPageBodyOffset + (bitIdx / 8)) - firstByteOff;
+                            setMasks[relByte] |= (byte)(1 << (bitIdx % 8));
+                        }
+                        byte[] updatedBmp = bmpBytes.ToArray();
+                        for (int i = 0; i < tailLen; i++)
+                        {
+                            updatedBmp[firstByteOff + i] |= setMasks[i];
+                        }
+                        updatedBmp[m.BitmapPageBodyOffset + (startBit / 8)] &= (byte)~(1 << (startBit % 8));
+                        _pendingBitmaps[bmpPage] = updatedBmp;
+                        byte[] clearMasks = new byte[tailLen];
+                        clearMasks[0] = (byte)(1 << (startBit % 8));
+                        singleEdit = new PageEdit(bmpPage, new BulkBitDelta(firstByteOff, setMasks, clearMasks), PageRole.Map);
+                        multiEdits?.Add(singleEdit);
+                        MarkHandedOut(restoredPage);
+                        ExtentPages = Math.Max(ExtentPages, restoredPage + 1UL);
+                        page = restoredPage;
+                        failure = null;
+                        return true;
+                    }
+                }
+            }
+            if (!skippedAnyInBlock
+                && page1Image != default
+                && bmpImage != default
+                && !_pendingBitmaps.ContainsKey(bmpPage)
+                && (overlayChanged is null || !overlayChanged.Contains(bmpPage)))
+            {
+                s_blockHints.GetOrCreateValue(_cache).MarkBlockFull(block, bmpPage, bmpImage, page1Image);
+            }
         }
         if (!allowMultiEdit)
         {
@@ -570,71 +770,70 @@ public sealed class PageAllocator
         out uint page,
         out string? failure)
     {
+        // evidence/r-q114-engine-edges/global-map-multiblock-promotion-accdb (d1e84b9e43.a1.json):
+        // Page 1 promotes from inline Type 0x00 to a 69-byte Type 0x01 reference declaration (17+ uint32 pointers,
+        // ptr[0] -> Block 0 0x05 bitmap, ptr[1] -> Block 1 0x05 bitmap, ...) with every allocated page and every
+        // bitmap page cleared (0) in its owning block's 0x05 bitmap and unused tail bits set (1).
         page = 0;
         MapRules m = _d.Map;
         long perBitmap = (long)(_d.PageSize - m.BitmapPageBodyOffset) * 8;
-        uint inlineEnd = inlineDecl.InlineBase + (uint)(inlineDecl.InlineBitmap.Length * 8);
-        uint allocPage = (uint)Math.Max(ExtentPages, inlineEnd);
-        uint bitmapPage = allocPage + 1;
-        int targetBlock = (int)(allocPage / perBitmap);
-        if (targetBlock > 0)
+        ulong inlineEnd64 = (ulong)inlineDecl.InlineBase + (ulong)(inlineDecl.InlineBitmap.Length * 8);
+        ulong allocPage64 = Math.Max(ExtentPages, inlineEnd64);
+        if (allocPage64 >= MaxPages)
         {
-            failure = $"NotModelled.GlobalMap.MultiBlockInlinePromotion: promoting an inline global map at page {allocPage} (block {targetBlock} >= 1, perBitmap {perBitmap}) is not recorded (BUG-CRB-081)";
-            return false;
+            return FailSizeLimit(allocPage64, out failure);
         }
-        if ((int)(bitmapPage / perBitmap) != targetBlock)
+        int finalBlock = (int)(allocPage64 / (ulong)perBitmap);
+        ulong highestPage64;
+        while (true)
         {
-            failure = $"bitmap page {bitmapPage} crosses block boundary away from {allocPage}";
-            return false;
+            int neededBitmaps = finalBlock + 1;
+            if (neededBitmaps > MaxReferenceMapPointers)
+            {
+                return FailSizeLimit(allocPage64, out failure);
+            }
+            highestPage64 = allocPage64 + (ulong)neededBitmaps;
+            if (highestPage64 >= MaxPages)
+            {
+                return FailSizeLimit(highestPage64, out failure);
+            }
+            int nextFinalBlock = (int)(highestPage64 / (ulong)perBitmap);
+            if (nextFinalBlock == finalBlock)
+            {
+                break;
+            }
+            finalBlock = nextFinalBlock;
         }
 
-        byte[] bmpBytes = new byte[_d.PageSize];
-        bmpBytes[0] = 0x05;
-        bmpBytes[1] = 0x01;
-        bmpBytes.AsSpan(m.BitmapPageBodyOffset).Fill(0xFF);
+        uint allocPage = (uint)allocPage64;
+        int bitmapCount = finalBlock + 1;
+        uint[] bitmapPages = new uint[bitmapCount];
+        for (int b = 0; b < bitmapCount; b++)
+        {
+            bitmapPages[b] = allocPage + 1u + (uint)b;
+        }
 
-        // Preserve inline window holes while clearing any pages already allocated/handed out or reserved in block 0.
-        for (uint p = 0; p < inlineEnd; p++)
+        byte[][] blockBitmaps = new byte[bitmapCount][];
+        for (int b = 0; b < bitmapCount; b++)
         {
-            ClearBitmapBit(bmpBytes, (int)p, m);
+            blockBitmaps[b] = BuildReferenceBitmapPage(b, perBitmap, allocPage, bitmapPages, inlineDecl, m);
         }
-        int bitCount = inlineDecl.InlineBitmap.Length * 8;
-        for (int b = 0; b < bitCount; b++)
-        {
-            if ((inlineDecl.InlineBitmap[b / 8] & (1 << (b % 8))) != 0)
-            {
-                uint p = inlineDecl.InlineBase + (uint)b;
-                if (p < perBitmap && !_handedOut.Contains(p) && !_reservedBlockPages.Contains(p))
-                {
-                    SetBitmapBit(bmpBytes, (int)p, m);
-                }
-            }
-        }
-        for (uint p = inlineEnd; p < allocPage; p++)
-        {
-            ClearBitmapBit(bmpBytes, (int)p, m);
-        }
-        foreach (uint h in _handedOut)
-        {
-            if (h < perBitmap)
-            {
-                ClearBitmapBit(bmpBytes, (int)h, m);
-            }
-        }
-        foreach (uint r in _reservedBlockPages)
-        {
-            if (r < perBitmap)
-            {
-                ClearBitmapBit(bmpBytes, (int)r, m);
-            }
-        }
-        ClearBitmapBit(bmpBytes, (int)allocPage, m);
-        ClearBitmapBit(bmpBytes, (int)bitmapPage, m);
 
-        int pointerCount = Math.Max(17, targetBlock + 1);
+        int pointerCount = Math.Max(LargeFileMode.StandardMaxReferenceMapPointers, bitmapCount);
+        if (pointerCount > MaxReferenceMapPointers)
+        {
+            return FailSizeLimit(allocPage64, out failure);
+        }
+        if (pointerCount > LargeFileMode.StandardMaxReferenceMapPointers)
+        {
+            CrossedStandardExtent = true;
+        }
         byte[] newDecl = new byte[m.ReferencePointersOffset + (pointerCount * m.ReferencePointerBytes)];
         m.Type.Write(newDecl, 1);
-        BinaryPrimitives.WriteUInt32LittleEndian(newDecl.AsSpan(m.ReferencePointersOffset + (targetBlock * m.ReferencePointerBytes), 4), bitmapPage);
+        for (int b = 0; b < bitmapCount; b++)
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(newDecl.AsSpan(m.ReferencePointersOffset + (b * m.ReferencePointerBytes), 4), bitmapPages[b]);
+        }
 
         byte[] newPage1 = page1.ToArray();
         if (!DataPages.TryReplaceRow(newPage1, m.GlobalFreeSlot, newDecl, _d, out failure))
@@ -644,15 +843,21 @@ public sealed class PageAllocator
         }
 
         _pendingPage1 = newPage1;
-        _pendingBitmaps[bitmapPage] = bmpBytes;
-        PromotedOrExtendedGlobalMap = true;
-        edits.Add(new PageEdit(bitmapPage, new WholePage(bmpBytes.ToArray()), PageRole.Map));
+        for (int b = 0; b < bitmapCount; b++)
+        {
+            _pendingBitmaps[bitmapPages[b]] = blockBitmaps[b];
+            edits.Add(new PageEdit(bitmapPages[b], new WholePage(blockBitmaps[b].ToArray()), PageRole.Map));
+        }
         // BUG-CRB-018 (II-03 §3, II-09 §§23-24): emit a rebase-checked delta (ReplacesPage == false, WholePage footprint)
         // on Page 1 so concurrent Page-1 bit commits trigger RebaseConflict instead of being silently overwritten.
         edits.Add(new PageEdit(m.GlobalMapPage, new DataPageReplaceRowDelta(m.GlobalFreeSlot, newDecl, _d), PageRole.Map));
         MarkHandedOut(allocPage);
-        MarkHandedOut(bitmapPage);
-        ExtentPages = Math.Max(ExtentPages, bitmapPage + 1UL);
+        for (int b = 0; b < bitmapCount; b++)
+        {
+            MarkHandedOut(bitmapPages[b]);
+        }
+        ExtentPages = Math.Max(ExtentPages, highestPage64 + 1UL);
+        PromotedOrExtendedGlobalMap = true;
         page = allocPage;
         failure = null;
         return true;
@@ -669,68 +874,180 @@ public sealed class PageAllocator
         page = 0;
         MapRules m = _d.Map;
         long perBitmap = (long)(_d.PageSize - m.BitmapPageBodyOffset) * 8;
-        uint blockStart = (uint)(block * perBitmap);
-        uint allocPage = (uint)Math.Max(ExtentPages, blockStart);
-        int actualBlock = (int)(allocPage / perBitmap);
-        uint bitmapPage = allocPage + 1;
-        if ((int)(bitmapPage / perBitmap) != actualBlock)
+        ulong blockStart64 = (ulong)block * (ulong)perBitmap;
+        ulong allocPage64 = Math.Max(ExtentPages, blockStart64);
+        if (block >= MaxReferenceMapPointers || allocPage64 >= MaxPages)
         {
-            failure = $"bitmap page {bitmapPage} crosses block boundary away from {allocPage}";
+            return FailSizeLimit(allocPage64, out failure);
+        }
+        int finalBlock = (int)(allocPage64 / (ulong)perBitmap);
+        if (finalBlock >= MaxReferenceMapPointers)
+        {
+            return FailSizeLimit(allocPage64, out failure);
+        }
+        if (finalBlock < refDecl.BitmapPages.Count && refDecl.BitmapPages[finalBlock] != 0)
+        {
+            failure = $"target global bitmap block {finalBlock} already has bitmap page {refDecl.BitmapPages[finalBlock]}";
             return false;
         }
 
-        byte[] bmpBytes = new byte[_d.PageSize];
-        bmpBytes[0] = 0x05;
-        bmpBytes[1] = 0x01;
-        bmpBytes.AsSpan(m.BitmapPageBodyOffset).Fill(0xFF);
-        long blockBase = (long)actualBlock * perBitmap;
-        for (long p = blockBase; p < allocPage; p++)
+        // A-04 §6.3 (T-LARGE-08): deterministic block-boundary fix when allocPage % 32736 == 32735 on a newly
+        // initialized actualBlock. Assign bitmapPage = allocPage as actualBlock's own bitmap page (all 32,736 bits
+        // cleared to 0 = allocated), write it into Page 1 slot actualBlock, and allocate the caller's page from
+        // actualBlock + 1 (allocPage + 1) with actualBlock + 1's bitmap page at allocPage + 2. Zero lost pages,
+        // zero cross-block bitmap pointers.
+        if (block == finalBlock && (allocPage64 % (ulong)perBitmap) == (ulong)(perBitmap - 1))
         {
-            ClearBitmapBit(bmpBytes, (int)(p - blockBase), m);
-        }
-        foreach (uint h in _handedOut)
-        {
-            if (h / perBitmap == actualBlock)
+            int nextBlock = finalBlock + 1;
+            ulong callerPage64 = allocPage64 + 1UL;
+            ulong nextBitmapPage64 = allocPage64 + 2UL;
+            if (nextBlock >= MaxReferenceMapPointers || nextBitmapPage64 >= MaxPages)
             {
-                ClearBitmapBit(bmpBytes, (int)(h % perBitmap), m);
+                return FailSizeLimit(nextBitmapPage64, out failure);
             }
-        }
-        foreach (uint r in _reservedBlockPages)
-        {
-            if (r / perBitmap == actualBlock)
+            if (nextBlock < refDecl.BitmapPages.Count && refDecl.BitmapPages[nextBlock] != 0)
             {
-                ClearBitmapBit(bmpBytes, (int)(r % perBitmap), m);
+                failure = $"bitmap block {nextBlock} already has bitmap page {refDecl.BitmapPages[nextBlock]}";
+                return false;
             }
-        }
-        ClearBitmapBit(bmpBytes, (int)(allocPage % perBitmap), m);
-        ClearBitmapBit(bmpBytes, (int)(bitmapPage % perBitmap), m);
 
-        int pointerCount = Math.Max(Math.Max(17, refDecl.BitmapPages.Count), actualBlock + 1);
+            uint actualBmpPage = (uint)allocPage64;
+            uint callerPage = (uint)callerPage64;
+            uint nextBmpPage = (uint)nextBitmapPage64;
+            uint[] boundaryBitmaps = [actualBmpPage, nextBmpPage];
+            byte[] actualBmpBytes = BuildReferenceBitmapPage(finalBlock, perBitmap, callerPage, boundaryBitmaps, inlineDecl: null, m);
+            byte[] nextBmpBytes = BuildReferenceBitmapPage(nextBlock, perBitmap, callerPage, boundaryBitmaps, inlineDecl: null, m);
+
+            int boundaryPtrCount = Math.Max(Math.Max(LargeFileMode.StandardMaxReferenceMapPointers, refDecl.BitmapPages.Count), nextBlock + 1);
+            if (boundaryPtrCount > MaxReferenceMapPointers)
+            {
+                return FailSizeLimit(nextBitmapPage64, out failure);
+            }
+            if (boundaryPtrCount > LargeFileMode.StandardMaxReferenceMapPointers)
+            {
+                CrossedStandardExtent = true;
+            }
+            byte[] boundaryDecl = new byte[m.ReferencePointersOffset + (boundaryPtrCount * m.ReferencePointerBytes)];
+            m.Type.Write(boundaryDecl, 1);
+            for (int b = 0; b < refDecl.BitmapPages.Count; b++)
+            {
+                BinaryPrimitives.WriteUInt32LittleEndian(boundaryDecl.AsSpan(m.ReferencePointersOffset + (b * m.ReferencePointerBytes), 4), refDecl.BitmapPages[b]);
+            }
+            BinaryPrimitives.WriteUInt32LittleEndian(boundaryDecl.AsSpan(m.ReferencePointersOffset + (finalBlock * m.ReferencePointerBytes), 4), actualBmpPage);
+            BinaryPrimitives.WriteUInt32LittleEndian(boundaryDecl.AsSpan(m.ReferencePointersOffset + (nextBlock * m.ReferencePointerBytes), 4), nextBmpPage);
+
+            byte[] boundaryPage1 = page1.ToArray();
+            if (!DataPages.TryReplaceRow(boundaryPage1, m.GlobalFreeSlot, boundaryDecl, _d, out failure))
+            {
+                failure = $"extending page 1 global map for block boundary {finalBlock}->{nextBlock}: {failure}";
+                return false;
+            }
+
+            _pendingPage1 = boundaryPage1;
+            _pendingBitmaps[actualBmpPage] = actualBmpBytes;
+            _pendingBitmaps[nextBmpPage] = nextBmpBytes;
+            edits.Add(new PageEdit(actualBmpPage, new WholePage(actualBmpBytes.ToArray()), PageRole.Map));
+            edits.Add(new PageEdit(nextBmpPage, new WholePage(nextBmpBytes.ToArray()), PageRole.Map));
+            edits.Add(new PageEdit(m.GlobalMapPage, new DataPageReplaceRowDelta(m.GlobalFreeSlot, boundaryDecl, _d), PageRole.Map));
+            MarkHandedOut(actualBmpPage);
+            MarkHandedOut(callerPage);
+            MarkHandedOut(nextBmpPage);
+            ExtentPages = Math.Max(ExtentPages, nextBitmapPage64 + 1UL);
+            PromotedOrExtendedGlobalMap = true;
+            page = callerPage;
+            failure = null;
+            return true;
+        }
+        List<int> missingBlocks = [];
+        ulong highestPage64;
+        while (true)
+        {
+            missingBlocks.Clear();
+            for (int b = block; b <= finalBlock; b++)
+            {
+                if (b >= refDecl.BitmapPages.Count || refDecl.BitmapPages[b] == 0)
+                {
+                    missingBlocks.Add(b);
+                }
+            }
+            highestPage64 = allocPage64 + (ulong)missingBlocks.Count;
+            if (highestPage64 >= MaxPages)
+            {
+                return FailSizeLimit(highestPage64, out failure);
+            }
+            int nextFinalBlock = (int)(highestPage64 / (ulong)perBitmap);
+            if (nextFinalBlock >= MaxReferenceMapPointers)
+            {
+                return FailSizeLimit(highestPage64, out failure);
+            }
+            if (nextFinalBlock == finalBlock)
+            {
+                break;
+            }
+            if (nextFinalBlock < refDecl.BitmapPages.Count && refDecl.BitmapPages[nextFinalBlock] != 0)
+            {
+                failure = $"bitmap block {nextFinalBlock} already has bitmap page {refDecl.BitmapPages[nextFinalBlock]}";
+                return false;
+            }
+            finalBlock = nextFinalBlock;
+        }
+
+        uint allocPage = (uint)allocPage64;
+        uint[] newBitmapPages = new uint[missingBlocks.Count];
+        for (int i = 0; i < missingBlocks.Count; i++)
+        {
+            newBitmapPages[i] = allocPage + 1u + (uint)i;
+        }
+
+        byte[][] blockBitmaps = new byte[missingBlocks.Count][];
+        for (int i = 0; i < missingBlocks.Count; i++)
+        {
+            blockBitmaps[i] = BuildReferenceBitmapPage(missingBlocks[i], perBitmap, allocPage, newBitmapPages, inlineDecl: null, m);
+        }
+
+        int pointerCount = Math.Max(Math.Max(LargeFileMode.StandardMaxReferenceMapPointers, refDecl.BitmapPages.Count), finalBlock + 1);
+        if (pointerCount > MaxReferenceMapPointers)
+        {
+            return FailSizeLimit(allocPage64, out failure);
+        }
+        if (pointerCount > LargeFileMode.StandardMaxReferenceMapPointers)
+        {
+            CrossedStandardExtent = true;
+        }
         byte[] newDecl = new byte[m.ReferencePointersOffset + (pointerCount * m.ReferencePointerBytes)];
         m.Type.Write(newDecl, 1);
         for (int b = 0; b < refDecl.BitmapPages.Count; b++)
         {
             BinaryPrimitives.WriteUInt32LittleEndian(newDecl.AsSpan(m.ReferencePointersOffset + (b * m.ReferencePointerBytes), 4), refDecl.BitmapPages[b]);
         }
-        BinaryPrimitives.WriteUInt32LittleEndian(newDecl.AsSpan(m.ReferencePointersOffset + (actualBlock * m.ReferencePointerBytes), 4), bitmapPage);
+        for (int i = 0; i < missingBlocks.Count; i++)
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(newDecl.AsSpan(m.ReferencePointersOffset + (missingBlocks[i] * m.ReferencePointerBytes), 4), newBitmapPages[i]);
+        }
 
         byte[] newPage1 = page1.ToArray();
         if (!DataPages.TryReplaceRow(newPage1, m.GlobalFreeSlot, newDecl, _d, out failure))
         {
-            failure = $"extending page 1 global map for block {actualBlock}: {failure}";
+            failure = $"extending page 1 global map for block {finalBlock}: {failure}";
             return false;
         }
 
         _pendingPage1 = newPage1;
-        _pendingBitmaps[bitmapPage] = bmpBytes;
-        PromotedOrExtendedGlobalMap = true;
-        edits.Add(new PageEdit(bitmapPage, new WholePage(bmpBytes.ToArray()), PageRole.Map));
+        for (int i = 0; i < missingBlocks.Count; i++)
+        {
+            _pendingBitmaps[newBitmapPages[i]] = blockBitmaps[i];
+            edits.Add(new PageEdit(newBitmapPages[i], new WholePage(blockBitmaps[i].ToArray()), PageRole.Map));
+        }
         // BUG-CRB-018 (II-03 §3, II-09 §§23-24): emit a rebase-checked delta (ReplacesPage == false, WholePage footprint)
         // on Page 1 so concurrent Page-1 bit commits trigger RebaseConflict instead of being silently overwritten.
         edits.Add(new PageEdit(m.GlobalMapPage, new DataPageReplaceRowDelta(m.GlobalFreeSlot, newDecl, _d), PageRole.Map));
         MarkHandedOut(allocPage);
-        MarkHandedOut(bitmapPage);
-        ExtentPages = Math.Max(ExtentPages, bitmapPage + 1UL);
+        for (int i = 0; i < missingBlocks.Count; i++)
+        {
+            MarkHandedOut(newBitmapPages[i]);
+        }
+        ExtentPages = Math.Max(ExtentPages, highestPage64 + 1UL);
+        PromotedOrExtendedGlobalMap = true;
         page = allocPage;
         failure = null;
         return true;
@@ -763,8 +1080,12 @@ public sealed class PageAllocator
         return true;
     }
 
-    private bool TryReadBitmapPage(uint bitmapPage, PrivateOverlay? seen, out byte[] bmpBytes, out string? failure)
+    private bool TryReadBitmapPage(uint bitmapPage, PrivateOverlay? seen, out byte[] bmpBytes, out string? failure) =>
+        TryReadBitmapPage(bitmapPage, seen, out bmpBytes, out _, out failure);
+
+    private bool TryReadBitmapPage(uint bitmapPage, PrivateOverlay? seen, out byte[] bmpBytes, out ImageId bmpImage, out string? failure)
     {
+        bmpImage = default;
         if (_pendingBitmaps.TryGetValue(bitmapPage, out byte[]? pending))
         {
             bmpBytes = pending;
@@ -784,6 +1105,7 @@ public sealed class PageAllocator
             failure = $"page {bitmapPage} is not a valid 0x05 global bitmap page";
             return false;
         }
+        bmpImage = pin.Image;
         bmpBytes = pin.Bytes.ToArray();
         failure = null;
         return true;
@@ -842,12 +1164,20 @@ public sealed class PageAllocator
         return true;
     }
 
-    private bool TryCapturedGlobalBit(ReadOnlySpan<byte> capturedMapPage, uint page, out int offset, out byte mask, out string? failure)
+    private bool TryCapturedGlobalBit(ReadOnlySpan<byte> capturedMapPage, int expectedBlock, uint page, out int offset, out byte mask, out string? failure)
     {
         MapRules m = _d.Map;
         if (capturedMapPage.Length == _d.PageSize && capturedMapPage[_d.DataPage.Kind.Offset] == 0x05)
         {
             long perBitmap = (long)(_d.PageSize - m.BitmapPageBodyOffset) * 8;
+            int pageBlock = (int)(page / perBitmap);
+            if (pageBlock != expectedBlock)
+            {
+                offset = 0;
+                mask = 0;
+                failure = $"page {page} belongs to bitmap block {pageBlock}, outside captured bitmap block {expectedBlock}";
+                return false;
+            }
             long within = page % perBitmap;
             offset = m.BitmapPageBodyOffset + (int)(within / 8);
             mask = (byte)(1 << (int)(within % 8));
@@ -872,6 +1202,170 @@ public sealed class PageAllocator
     /// </summary>
     public PageEdit? Free(PrivateOverlay? seen, uint page, out string? failure) =>
         FreeCore(seen, page, mutatePending: true, out failure);
+
+    /// <summary>
+    /// Bulk block-level free in the global map (A-04 §6.3, O2, N4, P15, T-LARGE-14/17): groups released pages by
+    /// <c>block = page / 32736</c> and emits at most one <see cref="PageEdit"/> per touched bitmap block
+    /// (<c>&lt;= 513</c> edits total across 64 GiB), deduplicating any repeated page numbers in <paramref name="pages"/>.
+    /// </summary>
+    public bool TryFreeBulk(PrivateOverlay? seen, IReadOnlyCollection<uint> pages, List<PageEdit> edits, out string? failure)
+    {
+        failure = null;
+        if (pages.Count == 0)
+        {
+            return true;
+        }
+        if (pages.Count == 1)
+        {
+            foreach (uint single in pages)
+            {
+                if (FreeCore(seen, single, mutatePending: true, out failure) is not { } singleEdit)
+                {
+                    return false;
+                }
+                edits.Add(singleEdit);
+                return true;
+            }
+        }
+        if (!_allowPendingRollbackExtent && _cache.HasPendingRollbackExtent)
+        {
+            failure = PendingRollbackExtentFailure;
+            return false;
+        }
+        MapRules m = _d.Map;
+        if (!TryReadGlobalPage1(seen, out byte[] page1, out failure)
+            || !DecodeGlobalFreeDeclaration(page1, out MapDeclaration? decl, out failure))
+        {
+            return false;
+        }
+
+        if (decl!.IsInline)
+        {
+            int minOff = int.MaxValue;
+            int maxOff = -1;
+            byte[] masks = new byte[_d.PageSize];
+            foreach (uint page in pages)
+            {
+                if (!MapPages.TryInlineBit(page1, m.GlobalFreeSlot, page, _d, out int offset, out byte mask, out failure))
+                {
+                    failure = "the global map: " + failure;
+                    return false;
+                }
+                if ((masks[offset] & mask) != 0)
+                {
+                    continue; // duplicate in caller collection
+                }
+                if ((page1[offset] & mask) != 0)
+                {
+                    failure = $"page {page} is already free in the global map";
+                    return false;
+                }
+                masks[offset] |= mask;
+                if (offset < minOff) minOff = offset;
+                if (offset > maxOff) maxOff = offset;
+            }
+            if (maxOff >= minOff)
+            {
+                if (minOff == maxOff)
+                {
+                    edits.Add(new PageEdit(m.GlobalMapPage, new BitDelta(minOff, masks[minOff], 0), PageRole.Map));
+                }
+                else
+                {
+                    int len = maxOff - minOff + 1;
+                    byte[] slice = new byte[len];
+                    masks.AsSpan(minOff, len).CopyTo(slice);
+                    edits.Add(new PageEdit(m.GlobalMapPage, new BulkBitDelta(minOff, slice), PageRole.Map));
+                }
+                if (_pendingPage1 is not null)
+                {
+                    for (int off = minOff; off <= maxOff; off++)
+                    {
+                        _pendingPage1[off] |= masks[off];
+                    }
+                }
+            }
+            return true;
+        }
+
+        long perBitmap = (long)(_d.PageSize - m.BitmapPageBodyOffset) * 8;
+        int blockCount = decl.BitmapPages.Count;
+        var byBlock = new List<uint>?[blockCount];
+        foreach (uint page in pages)
+        {
+            long block64 = page / perBitmap;
+            if (block64 < 0 || block64 >= blockCount || decl.BitmapPages[(int)block64] == 0)
+            {
+                failure = $"the global map: page {page} lies in an unallocated bitmap block";
+                return false;
+            }
+            int b = (int)block64;
+            (byBlock[b] ??= []).Add(page);
+        }
+
+        GlobalAllocatorBlockHint? hint = s_blockHints.TryGetValue(_cache, out GlobalAllocatorBlockHint? existingHint)
+            ? existingHint
+            : null;
+        byte[] blockMasks = new byte[_d.PageSize];
+        for (int b = 0; b < blockCount; b++)
+        {
+            List<uint>? bucket = byBlock[b];
+            if (bucket is null || bucket.Count == 0)
+            {
+                continue;
+            }
+            uint bmpPage = decl.BitmapPages[b];
+            if (!TryReadBitmapPage(bmpPage, seen, out byte[] bmpBytes, out failure))
+            {
+                return false;
+            }
+            int minOff = int.MaxValue;
+            int maxOff = -1;
+            long blockBase = b * perBitmap;
+            foreach (uint page in bucket)
+            {
+                long within = page - blockBase;
+                int bmpOffset = m.BitmapPageBodyOffset + (int)(within / 8);
+                byte bitMask = (byte)(1 << (int)(within % 8));
+                if ((blockMasks[bmpOffset] & bitMask) != 0)
+                {
+                    continue;
+                }
+                if ((bmpBytes[bmpOffset] & bitMask) != 0)
+                {
+                    failure = $"page {page} is already free in the global map";
+                    return false;
+                }
+                blockMasks[bmpOffset] |= bitMask;
+                if (bmpOffset < minOff) minOff = bmpOffset;
+                if (bmpOffset > maxOff) maxOff = bmpOffset;
+            }
+            if (maxOff >= minOff)
+            {
+                if (minOff == maxOff)
+                {
+                    edits.Add(new PageEdit(bmpPage, new BitDelta(minOff, blockMasks[minOff], 0), PageRole.Map));
+                }
+                else
+                {
+                    int len = maxOff - minOff + 1;
+                    byte[] slice = new byte[len];
+                    blockMasks.AsSpan(minOff, len).CopyTo(slice);
+                    edits.Add(new PageEdit(bmpPage, new BulkBitDelta(minOff, slice), PageRole.Map));
+                }
+                if (_pendingBitmaps.TryGetValue(bmpPage, out byte[]? pendingBmp))
+                {
+                    for (int off = minOff; off <= maxOff; off++)
+                    {
+                        pendingBmp[off] |= blockMasks[off];
+                    }
+                }
+                blockMasks.AsSpan(minOff, maxOff - minOff + 1).Clear();
+                hint?.NotifyBlockMayHaveFree(b);
+            }
+        }
+        return true;
+    }
 
     private PageEdit? FreeCore(PrivateOverlay? seen, uint page, bool mutatePending, out string? failure)
     {
@@ -922,6 +1416,11 @@ public sealed class PageAllocator
         if (mutatePending && _pendingBitmaps.TryGetValue(loc.BitmapPage, out byte[]? pendingBmp))
         {
             pendingBmp[bmpOffset] |= loc.Bit;
+        }
+        if (mutatePending && s_blockHints.TryGetValue(_cache, out GlobalAllocatorBlockHint? existingHint))
+        {
+            long perBitmap = (long)(_d.PageSize - m.BitmapPageBodyOffset) * 8;
+            existingHint.NotifyBlockMayHaveFree((int)(page / perBitmap));
         }
         return new PageEdit(loc.BitmapPage, new BitDelta(bmpOffset, loc.Bit, 0), PageRole.Map);
     }
@@ -1100,7 +1599,7 @@ public sealed class PageAllocator
         }
         MapRules m = _d.Map;
         uint rangeStart;
-        uint naturalBlockEnd = ((firstFreeBefore / 8) * 8) + 32;
+        uint naturalBlockEnd = (uint)Math.Min(((ulong)(firstFreeBefore / 8) * 8UL) + 32UL, MaxPages);
         uint blockEnd = maxBlockEnd is { } cap && cap > firstFreeBefore
             ? Math.Min(naturalBlockEnd, cap)
             : naturalBlockEnd;
@@ -1141,15 +1640,45 @@ public sealed class PageAllocator
             }
         }
 
-        if (globalMapBefore.Length != _d.PageSize)
+        ReadOnlySpan<byte> effectiveMap = globalMapBefore;
+        byte[]? refreshedMap = null;
+        uint targetPage = m.GlobalMapPage;
+        int expectedBlock = 0;
+        if (PromotedOrExtendedGlobalMap)
+        {
+            if (!TryResolveGlobalMapTarget(seen: null, firstFreeBefore, out targetPage, out expectedBlock, out failure))
+            {
+                return false;
+            }
+            if (targetPage == m.GlobalMapPage && _pendingPage1 is not null)
+            {
+                effectiveMap = _pendingPage1;
+            }
+            else if (_pendingBitmaps.TryGetValue(targetPage, out byte[]? pendingTargetBmp))
+            {
+                effectiveMap = pendingTargetBmp;
+            }
+            else if (targetPage != m.GlobalMapPage
+                && (effectiveMap.Length != _d.PageSize || effectiveMap[_d.DataPage.Kind.Offset] != 0x05))
+            {
+                using PagePin? pin = new PageSource(_cache, overlay: null).Pin(targetPage).Pin;
+                if (pin is null)
+                {
+                    failure = $"global bitmap page {targetPage} could not be read";
+                    return false;
+                }
+                refreshedMap = pin.Bytes.ToArray();
+                effectiveMap = refreshedMap;
+            }
+        }
+        if (effectiveMap.Length != _d.PageSize)
         {
             failure = null;
             return true;
         }
-        uint targetPage = m.GlobalMapPage;
-        if (globalMapBefore[_d.DataPage.Kind.Offset] == 0x05)
+        if (!PromotedOrExtendedGlobalMap && effectiveMap[_d.DataPage.Kind.Offset] == 0x05)
         {
-            if (!TryResolveGlobalMapTarget(seen: null, firstFreeBefore, out targetPage, out _, out failure))
+            if (!TryResolveGlobalMapTarget(seen: null, firstFreeBefore, out targetPage, out expectedBlock, out failure))
             {
                 return false;
             }
@@ -1157,16 +1686,16 @@ public sealed class PageAllocator
         SortedDictionary<int, byte> clearByOffset = [];
         for (uint page = rangeStart; page < blockEnd; page++)
         {
-            if (!TryCapturedGlobalBit(globalMapBefore, page, out int offset, out byte mask, out failure))
+            if (!TryCapturedGlobalBit(effectiveMap, expectedBlock, page, out int offset, out byte mask, out failure))
             {
-                if (globalMapBefore[_d.DataPage.Kind.Offset] != 0x05 && page > rangeStart)
+                if (page > rangeStart)
                 {
                     break;
                 }
                 failure = "the global map reservation: " + failure;
                 return false;
             }
-            bool wasFree = (globalMapBefore[offset] & mask) != 0;
+            bool wasFree = (effectiveMap[offset] & mask) != 0;
             if (!wasFree)
             {
                 if (page >= ExtentPages)
@@ -1266,22 +1795,27 @@ public sealed class PageAllocator
 
         MapRules m = _d.Map;
         uint targetPage = m.GlobalMapPage;
+        int expectedBlock = 0;
         if (globalMapBefore.Length == _d.PageSize && globalMapBefore[_d.DataPage.Kind.Offset] == 0x05)
         {
-            if (!TryResolveGlobalMapTarget(seen: null, firstFreeBefore, out targetPage, out _, out failure))
+            if (!TryResolveGlobalMapTarget(seen: null, firstFreeBefore, out targetPage, out expectedBlock, out failure))
             {
                 return false;
             }
         }
-        uint blockEnd = ((firstFreeBefore / 8) * 8) + 32;
+        uint blockEnd = (uint)Math.Min(((ulong)(firstFreeBefore / 8) * 8UL) + 32UL, MaxPages);
         SortedDictionary<int, byte> reserveClearByOffset = [];
         SortedDictionary<int, byte> freeAllocatedSetByOffset = [];
         List<uint> plannedAllocatedPages = [];
         List<uint> unusedExtentPages = [];
         for (uint page = firstFreeBefore; page < blockEnd; page++)
         {
-            if (!TryCapturedGlobalBit(globalMapBefore, page, out int offset, out byte mask, out failure))
+            if (!TryCapturedGlobalBit(globalMapBefore, expectedBlock, page, out int offset, out byte mask, out failure))
             {
+                if (page > firstFreeBefore)
+                {
+                    break;
+                }
                 failure = "the global map reservation: " + failure;
                 return false;
             }
@@ -1363,8 +1897,9 @@ public sealed class PageAllocator
         }
         MapRules m = _d.Map;
         uint targetPage = m.GlobalMapPage;
+        int expectedBlock = 0;
         if (globalMapBefore[_d.DataPage.Kind.Offset] == 0x05
-            && !TryResolveGlobalMapTarget(overlay, firstFreeBefore, out targetPage, out _, out failure))
+            && !TryResolveGlobalMapTarget(overlay, firstFreeBefore, out targetPage, out expectedBlock, out failure))
         {
             return false;
         }
@@ -1379,12 +1914,16 @@ public sealed class PageAllocator
             }
             overlayMap = pin.Bytes.ToArray();
         }
-        uint blockEnd = ((firstFreeBefore / 8) * 8) + 32;
+        uint blockEnd = (uint)Math.Min(((ulong)(firstFreeBefore / 8) * 8UL) + 32UL, MaxPages);
         SortedDictionary<int, byte> clearByOffset = [];
         for (uint page = firstFreeBefore; page < blockEnd; page++)
         {
-            if (!TryCapturedGlobalBit(globalMapBefore, page, out int offset, out byte mask, out failure))
+            if (!TryCapturedGlobalBit(globalMapBefore, expectedBlock, page, out int offset, out byte mask, out failure))
             {
+                if (page > firstFreeBefore)
+                {
+                    break;
+                }
                 failure = "the global map reservation: " + failure;
                 return false;
             }
@@ -1425,5 +1964,357 @@ public sealed class PageAllocator
     {
         _handedOut.Add(page);
         _zeroGapPages.Remove(page);
+        if (page >= LargeFileMode.StandardMaxPages)
+        {
+            CrossedStandardExtent = true;
+        }
+    }
+
+    private byte[] BuildReferenceBitmapPage(
+        int blockIndex,
+        long perBitmap,
+        uint allocPage,
+        ReadOnlySpan<uint> newlyAllocatedBitmapPages,
+        MapDeclaration? inlineDecl,
+        MapRules m)
+    {
+        byte[] bmpBytes = new byte[_d.PageSize];
+        bmpBytes[0] = 0x05;
+        bmpBytes[1] = 0x01;
+        bmpBytes.AsSpan(m.BitmapPageBodyOffset).Fill(0xFF);
+
+        long blockBase = (long)blockIndex * perBitmap;
+        long blockEnd = blockBase + perBitmap;
+
+        // Every page prior to allocPage within this block is already allocated (0) unless preserved as an inline hole.
+        long clearLimit = Math.Min(blockEnd, (long)allocPage);
+        for (long p = blockBase; p < clearLimit; p++)
+        {
+            ClearBitmapBit(bmpBytes, (int)(p - blockBase), m);
+        }
+
+        // When promoting from an inline Type 0x00 map, preserve any free interior holes within this block
+        // that have not already been handed out or reserved.
+        if (inlineDecl is not null)
+        {
+            long inlineStart = inlineDecl.InlineBase;
+            long inlineEnd = inlineStart + ((long)inlineDecl.InlineBitmap.Length * 8);
+            long overlapStart = Math.Max(blockBase, inlineStart);
+            long overlapEnd = Math.Min(blockEnd, inlineEnd);
+            for (long p = overlapStart; p < overlapEnd; p++)
+            {
+                int inlineBit = (int)(p - inlineStart);
+                if ((inlineDecl.InlineBitmap[inlineBit / 8] & (1 << (inlineBit % 8))) != 0)
+                {
+                    uint pageNum = (uint)p;
+                    if (!_handedOut.Contains(pageNum) && !_reservedBlockPages.Contains(pageNum))
+                    {
+                        SetBitmapBit(bmpBytes, (int)(p - blockBase), m);
+                    }
+                }
+            }
+        }
+
+        foreach (uint h in _handedOut)
+        {
+            if (h >= blockBase && h < blockEnd)
+            {
+                ClearBitmapBit(bmpBytes, (int)(h - blockBase), m);
+            }
+        }
+        foreach (uint r in _reservedBlockPages)
+        {
+            if (r >= blockBase && r < blockEnd)
+            {
+                ClearBitmapBit(bmpBytes, (int)(r - blockBase), m);
+            }
+        }
+        if (allocPage >= blockBase && allocPage < blockEnd)
+        {
+            ClearBitmapBit(bmpBytes, (int)(allocPage - blockBase), m);
+        }
+        foreach (uint bmpPage in newlyAllocatedBitmapPages)
+        {
+            if (bmpPage >= blockBase && bmpPage < blockEnd)
+            {
+                ClearBitmapBit(bmpBytes, (int)(bmpPage - blockBase), m);
+            }
+        }
+
+        // A-04 §§4.1, 6.1, 6.3: Block 512 covers pages 16,760,832..16,777,215 (16,384 valid bits).
+        // Unconditionally clear (mark allocated/unallocatable) every tail bit >= LargeFileMaxPages (16,777,216)
+        // so page 0x0100_0000 can never be handed out. (Block 16 tail bits 511..32,735 stay 1 per LFM-PAGE1 700870f244.a1.)
+        if (blockEnd > LargeFileMode.LargeFileMaxPages)
+        {
+            long tailStart = Math.Max(blockBase, LargeFileMode.LargeFileMaxPages);
+            for (long p = tailStart; p < blockEnd; p++)
+            {
+                ClearBitmapBit(bmpBytes, (int)(p - blockBase), m);
+            }
+        }
+        return bmpBytes;
+    }
+
+    /// <summary>
+    /// Cached per-cache 65-byte full-block summary bitset and <see cref="FirstFreeBlockHint"/> across the 513
+    /// global-map blocks (A-04 §6.3, P3, T-LARGE-14). Invalidated whenever Page 1 or any known-full bitmap page's
+    /// <see cref="PageCache.CurrentImage"/> advances (on free, publish, external refresh, or overlay edit).
+    /// </summary>
+    private sealed class GlobalAllocatorBlockHint
+    {
+        private const int MaxBlocks = LargeFileMode.MaxReferenceMapPointers; // 513
+        private readonly Lock _lock = new();
+        private readonly byte[] _fullBlocks = new byte[(MaxBlocks + 7) / 8]; // 65 bytes
+        private readonly uint[] _bitmapPages = new uint[MaxBlocks];
+        private readonly ImageId[] _bitmapImages = new ImageId[MaxBlocks];
+        private ImageId _page1Image;
+        private ulong _verifiedSerial = ulong.MaxValue;
+        private int _firstFreeBlockHint;
+
+        public int ResolveStartBlock(
+            PageCache cache,
+            MapDeclaration decl,
+            ImageId page1Image,
+            HashSet<ulong>? overlayChanged,
+            Dictionary<uint, byte[]> pendingBitmaps)
+        {
+            lock (_lock)
+            {
+                if (_page1Image != page1Image)
+                {
+                    ResetLocked(page1Image);
+                    return 0;
+                }
+                int limit = Math.Min(_firstFreeBlockHint, decl.BitmapPages.Count);
+                if (limit == 0)
+                {
+                    return 0;
+                }
+                ulong serial = cache.PublishedSerial;
+                bool serialChanged = serial != _verifiedSerial;
+                for (int b = 0; b < limit; b++)
+                {
+                    uint bmp = decl.BitmapPages[b];
+                    if (bmp == 0 || bmp != _bitmapPages[b] || pendingBitmaps.ContainsKey(bmp) || (overlayChanged is not null && overlayChanged.Contains(bmp)))
+                    {
+                        ClearBlockLocked(b);
+                        return b;
+                    }
+                    if (serialChanged && cache.CurrentImage(bmp) != _bitmapImages[b])
+                    {
+                        ClearBlockLocked(b);
+                        return b;
+                    }
+                }
+                if (serialChanged)
+                {
+                    _verifiedSerial = serial;
+                }
+                return limit;
+            }
+        }
+
+        public void MarkBlockFull(int block, uint bitmapPage, ImageId bitmapImage, ImageId page1Image)
+        {
+            if ((uint)block >= MaxBlocks)
+            {
+                return;
+            }
+            lock (_lock)
+            {
+                if (_page1Image != page1Image)
+                {
+                    ResetLocked(page1Image);
+                }
+                _bitmapPages[block] = bitmapPage;
+                _bitmapImages[block] = bitmapImage;
+                _fullBlocks[block >> 3] |= (byte)(1 << (block & 7));
+                // Never stamp _verifiedSerial here: only ResolveStartBlock advances _verifiedSerial after checking 0..limit-1.
+                while (_firstFreeBlockHint < MaxBlocks && (_fullBlocks[_firstFreeBlockHint >> 3] & (1 << (_firstFreeBlockHint & 7))) != 0)
+                {
+                    _firstFreeBlockHint++;
+                }
+            }
+        }
+
+        public void NotifyBlockMayHaveFree(int block)
+        {
+            if ((uint)block >= MaxBlocks)
+            {
+                return;
+            }
+            lock (_lock)
+            {
+                ClearBlockLocked(block);
+            }
+        }
+
+        private void ClearBlockLocked(int block)
+        {
+            _fullBlocks[block >> 3] &= (byte)~(1 << (block & 7));
+            if (block < _firstFreeBlockHint)
+            {
+                _firstFreeBlockHint = block;
+            }
+        }
+
+        private void ResetLocked(ImageId page1Image)
+        {
+            Array.Clear(_fullBlocks);
+            _page1Image = page1Image;
+            _verifiedSerial = ulong.MaxValue;
+            _firstFreeBlockHint = 0;
+        }
+    }
+}
+
+/// <summary>
+/// Rebase-checked multi-byte bitmap delta applying set/clear bitmasks across one contiguous slice of a usage-map or
+/// <c>0x05</c> bitmap page in a single <see cref="PageEdit"/> (A-04 §6.3, O2, P15: <c>&lt;= 513</c> edits across 64 GiB).
+/// </summary>
+public sealed class BulkBitDelta : IPageDelta
+{
+    public BulkBitDelta(int startOffset, byte[] setMasks, byte[]? clearMasks = null)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(startOffset);
+        ArgumentNullException.ThrowIfNull(setMasks);
+        if (setMasks.Length == 0)
+        {
+            throw new ArgumentException("BulkBitDelta requires at least one byte.", nameof(setMasks));
+        }
+        if (clearMasks is not null && clearMasks.Length != setMasks.Length)
+        {
+            throw new ArgumentException("ClearMasks length must match SetMasks length.", nameof(clearMasks));
+        }
+        StartOffset = startOffset;
+        SetMasks = setMasks;
+        ClearMasks = clearMasks;
+    }
+
+    public int StartOffset { get; }
+
+    public byte[] SetMasks { get; }
+
+    public byte[]? ClearMasks { get; }
+
+    public DeltaFootprint Footprint => new(StartOffset, SetMasks.Length);
+
+    public void Apply(Span<byte> decodedPage)
+    {
+        byte[] set = SetMasks;
+        byte[]? clear = ClearMasks;
+        for (int i = 0; i < set.Length; i++)
+        {
+            byte s = set[i];
+            byte c = clear is null ? (byte)0 : clear[i];
+            if ((s | c) != 0)
+            {
+                decodedPage[StartOffset + i] = (byte)((decodedPage[StartOffset + i] & ~c) | s);
+            }
+        }
+    }
+}
+
+/// <summary>
+/// Bounded-memory page deduplicator (A-04 §6.3, O2, P15): starts as a small <see cref="HashSet{T}"/> for normal
+/// workloads and promotes automatically to a flat 2 MiB bitset (<c>ulong[262_144]</c>, covering all 16,777,216 pages
+/// of 64 GiB Large-File Mode) when cardinality exceeds 4,096 pages, eliminating <c>O(N^2)</c> linear deduplication
+/// and multi-hundred-MB hash-set spills.
+/// </summary>
+internal struct PageDedupSet
+{
+    private const int BitsetThreshold = 4096;
+    private const int BitsetWords = (int)(LargeFileMode.LargeFileMaxPages / 64); // 262,144 ulongs = 2 MiB
+
+    private HashSet<uint>? _small;
+    private ulong[]? _bitset;
+
+    public PageDedupSet(IReadOnlyCollection<uint>? initial)
+    {
+        _small = null;
+        _bitset = null;
+        if (initial is { Count: > 0 })
+        {
+            if (initial.Count > BitsetThreshold)
+            {
+                _bitset = new ulong[BitsetWords];
+                foreach (uint p in initial)
+                {
+                    AddBitset(p);
+                }
+            }
+            else
+            {
+                _small = new HashSet<uint>(initial);
+            }
+        }
+    }
+
+    public bool Add(uint page)
+    {
+        if (_bitset is not null)
+        {
+            return AddBitset(page);
+        }
+        _small ??= [];
+        if (!_small.Add(page))
+        {
+            return false;
+        }
+        if (_small.Count > BitsetThreshold && page < LargeFileMode.LargeFileMaxPages)
+        {
+            PromoteToBitset();
+        }
+        return true;
+    }
+
+    public readonly bool Contains(uint page)
+    {
+        if (_bitset is not null)
+        {
+            if (page >= LargeFileMode.LargeFileMaxPages)
+            {
+                return _small?.Contains(page) ?? false;
+            }
+            return (_bitset[page >> 6] & (1UL << (int)(page & 63))) != 0;
+        }
+        return _small?.Contains(page) ?? false;
+    }
+
+    private bool AddBitset(uint page)
+    {
+        if (page >= LargeFileMode.LargeFileMaxPages)
+        {
+            _small ??= [];
+            return _small.Add(page);
+        }
+        int word = (int)(page >> 6);
+        ulong mask = 1UL << (int)(page & 63);
+        ulong prev = _bitset![word];
+        if ((prev & mask) != 0)
+        {
+            return false;
+        }
+        _bitset[word] = prev | mask;
+        return true;
+    }
+
+    private void PromoteToBitset()
+    {
+        ulong[] bits = new ulong[BitsetWords];
+        HashSet<uint>? overflow = null;
+        foreach (uint p in _small!)
+        {
+            if (p < LargeFileMode.LargeFileMaxPages)
+            {
+                bits[p >> 6] |= 1UL << (int)(p & 63);
+            }
+            else
+            {
+                (overflow ??= []).Add(p);
+            }
+        }
+        _bitset = bits;
+        _small = overflow;
     }
 }

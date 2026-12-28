@@ -150,16 +150,23 @@ public sealed unsafe class WindowsFile : IPositionedFile
         }
     }
 
+    private const uint FileAttributeTemporary = 0x0000_0100u;
+    private const uint FileFlagDeleteOnClose = 0x0400_0000u;
+
     /// <summary>Open the file, creating it empty when it does not exist (a lock file, W-10/native-readers-only).</summary>
     public static OpenResult OpenOrCreate(string path, Admission admission) => OpenCore(path, admission, Kernel32.OpenAlways);
 
     /// <summary>Create (or truncate) a file for tests and new-database work, under the admission's share flags.</summary>
     public static OpenResult Create(string path, Admission admission) => OpenCore(path, admission, Kernel32.CreateAlways);
 
+    /// <summary>Create an ephemeral temporary workspace file (A-04 §6.2 N10: <c>FILE_ATTRIBUTE_TEMPORARY</c> + optional <c>FILE_FLAG_DELETE_ON_CLOSE</c>).</summary>
+    public static OpenResult CreateTemporary(string path, Admission admission = Admission.Exclusive, bool deleteOnClose = true) =>
+        OpenCore(path, admission, Kernel32.CreateAlways, deleteOnClose ? (FileAttributeTemporary | FileFlagDeleteOnClose) : FileAttributeTemporary);
+
     /// <summary>Atomically create a fresh file (CREATE_NEW), failing with <see cref="OpenResult.AlreadyExists"/> when the destination exists.</summary>
     public static OpenResult CreateFresh(string path, Admission admission) => OpenCore(path, admission, Kernel32.CreateNew);
 
-    private static OpenResult OpenCore(string path, Admission admission, uint disposition)
+    private static OpenResult OpenCore(string path, Admission admission, uint disposition, uint extraFlags = 0)
     {
         (uint access, uint share) = admission switch
         {
@@ -169,7 +176,8 @@ public sealed unsafe class WindowsFile : IPositionedFile
             Admission.SharedReadOnly => (Kernel32.GenericRead, Kernel32.FileShareRead | Kernel32.FileShareWrite),
             _ => (Kernel32.GenericRead | Kernel32.GenericWrite, Kernel32.FileShareRead | Kernel32.FileShareWrite),
         };
-        SafeFileHandle handle = Kernel32.CreateFile(path, access, share, 0, disposition, Kernel32.FileAttributeNormal | Kernel32.FileFlagOverlapped, 0);
+        uint flags = (extraFlags == 0 ? Kernel32.FileAttributeNormal : extraFlags) | Kernel32.FileFlagOverlapped;
+        SafeFileHandle handle = Kernel32.CreateFile(path, access, share, 0, disposition, flags, 0);
         if (handle.IsInvalid)
         {
             int error = Marshal.GetLastPInvokeError();

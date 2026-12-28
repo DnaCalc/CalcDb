@@ -551,6 +551,9 @@ public sealed class ResultColumn
     /// <summary>True when this column projects <c>IIf(..., D2, Null)</c> returning DAO Type 26 Size 42 with truncated subseconds (<c>db321fee93.a1</c> call 253).</summary>
     internal bool IsExtendedDateTimeIIf { get; set; }
 
+    /// <summary>True when this column's root expression is a direct SQL domain function call (<c>DLookup</c>, <c>DMin</c>, <c>DMax</c>, etc.).</summary>
+    internal bool IsDomainFunctionCall { get; set; }
+
     /// <summary>
     /// Whether the column is a constant that contains a function call: it is evaluated once at OpenRecordset (qualified.md
     /// R-EXPR-1 EXPR-STAGE, r-q3-sql/constant-phase); a constant of operators over literals alone is evaluated at the read.
@@ -576,6 +579,7 @@ public sealed class ResultColumn
         IsCrosstabPivot = IsCrosstabPivot,
         ConditionalPlan = ConditionalPlan,
         IsExtendedDateTimeIIf = IsExtendedDateTimeIIf,
+        IsDomainFunctionCall = IsDomainFunctionCall,
         SourceColumn = SourceColumn,
         TypeRule = TypeRule,
         FieldType = FieldType,
@@ -1102,6 +1106,13 @@ public sealed class BoundSelect : IDisposable
     internal bool IsDomainAggregate { get; private set; }
 
     /// <summary>
+    /// True when this plan evaluates a domain function's expression over a saved query source
+    /// (<see cref="BindDomainQuerySource"/>), so unbound mixed expressions return raw runtime variants to
+    /// <see cref="DomainEvaluator"/> without static DAO <c>Field.Type</c> projection.
+    /// </summary>
+    internal bool SuppressUnboundExpressionProjection { get; private set; }
+
+    /// <summary>
     /// True when this SELECT includes an <c>INNER JOIN</c> whose <c>ON</c> clause joins on an MVF <c>.Value</c>
     /// column, causing ACE 16's internal <c>QESubquery</c> rewrite (<c>Attr = 0x0E</c>) to return table-qualified
     /// output field names (<c>Book.Title</c>, <c>Borrow.BRW_ID</c>;
@@ -1579,6 +1590,7 @@ public sealed class BoundSelect : IDisposable
         ExpressionSyntax? criteriaSyntax,
         ISqlDatabase database,
         out SqlFailure? failure,
+        bool ansi92Like = false,
         ExpressionHostContext? hostContext = null,
         SqlBindContext? bindContext = null)
     {
@@ -1602,7 +1614,7 @@ public sealed class BoundSelect : IDisposable
             ownsSyntax: false,
             parameters: [],
             out failure,
-            ansi92Like: database.Context.Ansi92Like,
+            ansi92Like: ansi92Like || database.Context.Ansi92Like,
             hostContext: hostContext,
             bindContext: bindContext);
         if (plan is not null)
@@ -1610,6 +1622,62 @@ public sealed class BoundSelect : IDisposable
             plan.IsDomainAggregate = true;
         }
         return plan;
+    }
+
+    internal static BoundSelect? BindDomainQuerySource(
+        string domainName,
+        bool isCountStar,
+        string exprText,
+        ExpressionSyntax? exprSyntax,
+        string criteriaText,
+        ExpressionSyntax? criteriaSyntax,
+        ISqlDatabase database,
+        out SqlFailure? failure,
+        bool ansi92Like = false,
+        ExpressionHostContext? hostContext = null,
+        SqlBindContext? bindContext = null)
+    {
+        ExpressionSyntax? countOneSyntax = null;
+        try
+        {
+            string itemText = isCountStar ? "1" : exprText;
+            ExpressionSyntax itemSyntax = isCountStar
+                ? (countOneSyntax = ExpressionSyntax.Parse("1"))
+                : exprSyntax!;
+            string source = criteriaText.Length > 0
+                ? $"SELECT {itemText} FROM [{domainName}] WHERE {criteriaText}"
+                : $"SELECT {itemText} FROM [{domainName}]";
+            var syntax = new SelectSyntax(source);
+            const int exprStart = 7;
+            int exprEnd = exprStart + itemText.Length;
+            int fromStart = exprEnd + 6;
+            syntax.Items.Add(new SelectItem(new Fragment(itemSyntax, exprStart, exprEnd), Star: false, StarSource: null, Alias: null, Offset: exprStart));
+            syntax.From.Add(new NamedSource(domainName, Alias: null, Offset: fromStart));
+            if (criteriaSyntax is not null && criteriaText.Length > 0)
+            {
+                int critStart = source.Length - criteriaText.Length;
+                syntax.Where = new Fragment(criteriaSyntax, critStart, source.Length);
+            }
+            BoundSelect? plan = Bind(
+                syntax,
+                database,
+                ownsSyntax: false,
+                parameters: [],
+                out failure,
+                ansi92Like: ansi92Like || database.Context.Ansi92Like,
+                hostContext: hostContext,
+                bindContext: bindContext);
+            if (plan is not null)
+            {
+                plan.IsDomainAggregate = true;
+                plan.SuppressUnboundExpressionProjection = true;
+            }
+            return plan;
+        }
+        finally
+        {
+            countOneSyntax?.Dispose();
+        }
     }
 
     internal static BoundSelect? BindUpdateSources(
@@ -6281,6 +6349,10 @@ public sealed class BoundSelect : IDisposable
             {
                 column.Size = 4;
             }
+            if (root is { Kind: SyntaxKind.Call, Text: { } domFn } && IsDomainFunctionName(domFn))
+            {
+                column.IsDomainFunctionCall = true;
+            }
             if (root is { Kind: SyntaxKind.Call, Text: { } iifFn, Items.Count: 3 }
                 && iifFn.Equals("IIf", StringComparison.OrdinalIgnoreCase))
             {
@@ -8720,6 +8792,7 @@ public sealed class BoundSelect : IDisposable
             IsCollisionDisambiguated = c.IsCollisionDisambiguated,
             ConditionalPlan = c.ConditionalPlan,
             IsExtendedDateTimeIIf = c.IsExtendedDateTimeIIf,
+            IsDomainFunctionCall = c.IsDomainFunctionCall,
             SourceColumn = c.SourceColumn,
             TypeRule = c.TypeRule,
             FieldType = c.FieldType,
@@ -9808,11 +9881,14 @@ public sealed class BoundSelect : IDisposable
         out DomainPlan? plan,
         out SqlFailure? failure,
         ExpressionHostContext? hostContext = null,
-        SqlBindContext? bindContext = null)
+        SqlBindContext? bindContext = null,
+        bool ansi92Like = false)
     {
         plan = null;
         failure = null;
         ExpressionHostContext? effectiveHostContext = hostContext ?? database.HostContext;
+        bool effectiveAnsi92Like = ansi92Like || database.Context.Ansi92Like;
+        ExpressionContext effectiveContext = effectiveAnsi92Like ? database.Context.WithAnsi92Like(true) : database.Context;
         var sources = new List<SourceSlot>(1) { new(0, tableName, tableName, table) };
         var parameters = new List<QueryParameter>();
         var subqueries = new List<BoundSubquery>();
@@ -9822,7 +9898,7 @@ public sealed class BoundSelect : IDisposable
             parameters,
             "",
             outerChain: null,
-            (node, enclosing, left) => BindEmbeddedSubqueryCore(node, enclosing, left, parameters, subqueries, database, database.Context.Ansi92Like, effectiveHostContext, bindContext));
+            (node, enclosing, left) => BindEmbeddedSubqueryCore(node, enclosing, left, parameters, subqueries, database, effectiveAnsi92Like, effectiveHostContext, bindContext));
 
         BoundExpression? exprProgram = null;
         BoundExpression? criteriaProgram = null;
@@ -9832,7 +9908,7 @@ public sealed class BoundSelect : IDisposable
             if (exprRoot is not null)
             {
                 scope.InWhere = false;
-                exprProgram = BoundExpression.Bind(exprRoot, scope, database.Context, effectiveHostContext, out ExpressionFailure? exprErr, allowBareBinary: true, allowBareGuid: true);
+                exprProgram = BoundExpression.Bind(exprRoot, scope, effectiveContext, effectiveHostContext, out ExpressionFailure? exprErr, allowBareBinary: true, allowBareGuid: true);
                 if (exprErr is not null)
                 {
                     failure = SqlFailure.Of(exprErr, SqlPhase.Bind, exprText, 0, exprText.Length) with { FromDomainFunction = true };
@@ -9846,7 +9922,7 @@ public sealed class BoundSelect : IDisposable
             if (criteriaRoot is not null)
             {
                 scope.InWhere = true;
-                criteriaProgram = BoundExpression.Bind(criteriaRoot, scope, database.Context, effectiveHostContext, out ExpressionFailure? critErr, allowBareBinary: false);
+                criteriaProgram = BoundExpression.Bind(criteriaRoot, scope, effectiveContext, effectiveHostContext, out ExpressionFailure? critErr, allowBareBinary: false);
                 if (critErr is not null)
                 {
                     failure = SqlFailure.Of(critErr, SqlPhase.Bind, criteriaText, 0, criteriaText.Length) with { FromDomainFunction = true };

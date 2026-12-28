@@ -127,9 +127,50 @@ public class QuestionKeyTests
         Assert.NotEqual(q.Key(), withParam.Key());
         Assert.Equal(withParam.Key(), EvidenceJson.Deserialize<Question>(EvidenceJson.Serialize(withParam)).Key());
 
+        Question realClients = With() with { Program = [new NativeApiProbe("real-clients", "net48-and-net11-com")] };
+        realClients.Validate();
+        Assert.Equal(realClients.Key(), EvidenceJson.Deserialize<Question>(EvidenceJson.Serialize(realClients)).Key());
+        Assert.Contains("nativeApiProbe", PooledAdmission.Refusal(realClients, PooledAdmission.NativeEnvironment) ?? "", StringComparison.Ordinal);
+
+        Question mixedLock = With() with { Program = [new NativeApiProbe("mixed-lock", "slot-and-table-ranges")] };
+        mixedLock.Validate();
+        Assert.Equal(mixedLock.Key(), EvidenceJson.Deserialize<Question>(EvidenceJson.Serialize(mixedLock)).Key());
+        Assert.Contains("nativeApiProbe", PooledAdmission.Refusal(mixedLock, PooledAdmission.NativeEnvironment) ?? "", StringComparison.Ordinal);
+
+        Question crashPayload = With() with { Program = [new NativeApiProbe("crash-payload", "txn-flush-force-sync")] };
+        crashPayload.Validate();
+        Assert.Equal(crashPayload.Key(), EvidenceJson.Deserialize<Question>(EvidenceJson.Serialize(crashPayload)).Key());
+        Assert.Contains("nativeApiProbe", PooledAdmission.Refusal(crashPayload, PooledAdmission.NativeEnvironment) ?? "", StringComparison.Ordinal);
+
+        Question oleautLocale = With() with { Program = [new NativeApiProbe("oleaut-locale", "conversions-and-operators-7lcids")] };
+        oleautLocale.Validate();
+        Assert.Equal(oleautLocale.Key(), EvidenceJson.Deserialize<Question>(EvidenceJson.Serialize(oleautLocale)).Key());
+        Assert.Contains("nativeApiProbe", PooledAdmission.Refusal(oleautLocale, PooledAdmission.NativeEnvironment) ?? "", StringComparison.Ordinal);
+
         Question badSurface = With() with { Program = [new NativeApiProbe("bogus", "s")] };
         Assert.Throws<EvidenceFormatException>(() => badSurface.Validate());
         Assert.Contains("nativeApiProbe", PooledAdmission.Refusal(q, PooledAdmission.NativeEnvironment) ?? "", StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void VariantArrayArg_round_trips_validates_and_refuses_nested_arrays_or_byref()
+    {
+        Question q = With(new VariantArrayArg([new EmptyArg(), new EmptyArg(), new BstrArg("ChildT"), new EmptyArg()]));
+        q.Validate();
+        Question back = EvidenceJson.Deserialize<Question>(EvidenceJson.Serialize(q));
+        Assert.Equal(q.Key(), back.Key());
+        Assert.NotEqual(q.Key(), With(new VariantArrayArg([new EmptyArg(), new BstrArg("ChildT")])).Key());
+        Assert.Null(PooledAdmission.Refusal(q, PooledAdmission.NativeEnvironment));
+
+        Question withOut = With(new VariantArrayArg([new OutputPathArg("out.accdb")]));
+        withOut.Validate();
+        Assert.NotNull(PooledAdmission.Refusal(withOut, PooledAdmission.NativeEnvironment));
+
+        Question nested = With(new VariantArrayArg([new VariantArrayArg([new I4Arg(1)])]));
+        Assert.Throws<EvidenceFormatException>(() => nested.Validate());
+
+        Question withByRef = With(new VariantArrayArg([new ByRefArg(new I4Arg(1), Typed: false)]));
+        Assert.Throws<EvidenceFormatException>(() => withByRef.Validate());
     }
 
     [Fact]

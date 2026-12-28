@@ -93,11 +93,26 @@ public sealed class NewDatabaseImageTests
         byte[] decodedRaw2010 = HeaderMask.Decode(page2010, D);
         Assert.Equal((ushort)1252, BinaryPrimitives.ReadUInt16LittleEndian(decodedRaw2010.AsSpan(DatabaseHeaderEncoder.CodePageOffset, 2)));
 
+        // W-13/large-file-core (A-04 §6.1, evidence/r-large-1/lfm-prop-accdb b1675b0488.a1,
+        // evidence/r-large-1/lfm-encrypt-ver-accdb cdb10b69b3.a1): DatabaseHeaderEncoder admits Ace2016 (05 00)
+        // and Ace2019 (06 00) alongside Jet4, Ace2007, and Ace2010; unknown FileFormat codes stay refused.
+        Span<byte> page2016 = stackalloc byte[D.PageSize];
+        Span<byte> k2016 = stackalloc byte[2];
+        DatabaseHeaderEncoder.Encode(page2016, FileFormat.Ace2016, general, codePage: 1252, creationDateBits, D, k2016);
+        Assert.Equal(5u, D.Header.Version.Read(page2016));
+        Assert.Equal((byte)0x00, page2016[D.Header.Version.Offset + 1]);
+
+        Span<byte> page2019 = stackalloc byte[D.PageSize];
+        Span<byte> k2019 = stackalloc byte[2];
+        DatabaseHeaderEncoder.Encode(page2019, FileFormat.Ace2019, general, codePage: 1252, creationDateBits, D, k2019);
+        Assert.Equal(6u, D.Header.Version.Read(page2019));
+        Assert.Equal((byte)0x00, page2019[D.Header.Version.Offset + 1]);
+
         Assert.Throws<NotSupportedException>(() =>
         {
             Span<byte> p = stackalloc byte[D.PageSize];
             Span<byte> k = stackalloc byte[2];
-            DatabaseHeaderEncoder.Encode(p, FileFormat.Ace2016, general, codePage: 1252, creationDateBits, D, k);
+            DatabaseHeaderEncoder.Encode(p, (FileFormat)99, general, codePage: 1252, creationDateBits, D, k);
         });
     }
 

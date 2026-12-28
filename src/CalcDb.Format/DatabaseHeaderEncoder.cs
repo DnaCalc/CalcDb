@@ -82,9 +82,9 @@ public static class DatabaseHeaderEncoder
         Span<byte> sidKeystream,
         bool ace2010AgileFlag = true)
     {
-        if (format is not (FileFormat.Jet4 or FileFormat.Ace2007 or FileFormat.Ace2010))
+        if (format is not (FileFormat.Jet4 or FileFormat.Ace2007 or FileFormat.Ace2010 or FileFormat.Ace2016 or FileFormat.Ace2019))
         {
-            throw new NotSupportedException($"DatabaseHeaderEncoder supports {FileFormat.Jet4}, {FileFormat.Ace2007}, and {FileFormat.Ace2010}, not {format}.");
+            throw new NotSupportedException($"DatabaseHeaderEncoder supports {FileFormat.Jet4}, {FileFormat.Ace2007}, {FileFormat.Ace2010}, {FileFormat.Ace2016}, and {FileFormat.Ace2019}, not {format}.");
         }
         if (page.Length != d.PageSize)
         {
@@ -106,6 +106,8 @@ public static class DatabaseHeaderEncoder
             FileFormat.Jet4 => 1u,
             FileFormat.Ace2007 => 2u,
             FileFormat.Ace2010 => 3u,
+            FileFormat.Ace2016 => 5u,
+            FileFormat.Ace2019 => 6u,
             _ => throw new NotSupportedException($"Unsupported format {format}."),
         };
         h.Version.Write(page, versionCode);

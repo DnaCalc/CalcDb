@@ -377,91 +377,6 @@ public static class UsageMaps
     }
 
     /// <summary>
-    /// Streaming lookup for the lowest page number set in <paramref name="map"/> without allocating a page list
-    /// (Wave 7: ISAM-02/COM-02). Validates the full map declaration and every reference bitmap block identically to
-    /// <see cref="Pages"/> before returning <see langword="true"/>.
-    /// </summary>
-    public static bool TryFirstPage(PageSource cache, FormatDescriptor d, RowLocator map, ulong pageCount, out uint firstPage, out TraversalFailure? failure)
-    {
-        firstPage = 0;
-        failure = null;
-        var at = RowId.From(map);
-        MapDeclaration? decl;
-        using (PinLeaseResult pin = cache.PinLease(map.Page))
-        {
-            if (!pin.Succeeded)
-            {
-                failure = new TraversalFailure($"map page {map.Page} could not be pinned", at);
-                return false;
-            }
-            SlotView? slot = DataPages.CheckedSlot(pin.Bytes, map.Row, d, out string? slotFailure);
-            if (slot is not { } s)
-            {
-                failure = new TraversalFailure("map declaration: " + slotFailure, at);
-                return false;
-            }
-            decl = MapDeclaration.Decode(pin.Bytes.Slice(s.Start, s.Length), d, out string? declFailure);
-            if (decl is null)
-            {
-                failure = new TraversalFailure("map declaration: " + declFailure, at);
-                return false;
-            }
-        }
-        if (decl.IsInline)
-        {
-            return TryFirstBitmapPage(decl.InlineBitmap, decl.InlineBase, pageCount, out firstPage);
-        }
-        long perBitmap = (long)(d.PageSize - d.Map.BitmapPageBodyOffset) * 8;
-        HashSet<uint>? seenBitmaps = decl.BitmapPages.Count > 1 ? [] : null;
-        bool found = false;
-        for (int block = 0; block < decl.BitmapPages.Count; block++)
-        {
-            uint bitmapPage = decl.BitmapPages[block];
-            if (bitmapPage == 0)
-            {
-                continue;
-            }
-            if (bitmapPage == map.Page)
-            {
-                firstPage = 0;
-                failure = new TraversalFailure($"usage map references its own map page {bitmapPage} as a bitmap page", at);
-                return false;
-            }
-            if (seenBitmaps is not null && !seenBitmaps.Add(bitmapPage))
-            {
-                firstPage = 0;
-                failure = new TraversalFailure($"usage map references duplicate bitmap page {bitmapPage}", at);
-                return false;
-            }
-            if (bitmapPage >= pageCount)
-            {
-                firstPage = 0;
-                failure = new TraversalFailure($"bitmap page {bitmapPage} is beyond the file", at);
-                return false;
-            }
-            using PinLeaseResult pin = cache.PinLease(bitmapPage);
-            if (!pin.Succeeded)
-            {
-                firstPage = 0;
-                failure = new TraversalFailure($"bitmap page {bitmapPage} could not be pinned", at);
-                return false;
-            }
-            if (!HasValidBitmapHeader(pin.Bytes, d))
-            {
-                firstPage = 0;
-                failure = new TraversalFailure($"bitmap page {bitmapPage} does not carry a valid 0x05/0x01 usage-map bitmap header", at);
-                return false;
-            }
-            if (!found && TryFirstBitmapPage(pin.Bytes[d.Map.BitmapPageBodyOffset..], block * perBitmap, pageCount, out uint candidate))
-            {
-                firstPage = candidate;
-                found = true;
-            }
-        }
-        return found;
-    }
-
-    /// <summary>
     /// Validates <paramref name="map"/> identically to <see cref="Pages"/> (including map locator, every reference
     /// bitmap block, duplicate/self-reference checks, headers, and extent bounds) without allocating a page list, and
     /// reports whether <paramref name="targetPage"/> is a member within <paramref name="pageCount"/> (Wave 7: SQL-13).
@@ -555,50 +470,6 @@ public static class UsageMaps
             }
         }
         return true;
-    }
-
-    private static bool TryFirstBitmapPage(ReadOnlySpan<byte> bitmap, long basePage, ulong pageCount, out uint firstPage)
-    {
-        firstPage = 0;
-        if (basePage < 0 || (ulong)basePage >= pageCount)
-        {
-            return false;
-        }
-        long maxBits = bitmap.Length * 8L;
-        ulong available = pageCount - (ulong)basePage;
-        long limitBits = available < (ulong)maxBits ? (long)available : maxBits;
-        int fullBytes = (int)((limitBits + 7) / 8);
-        int byteIdx = 0;
-        while (byteIdx + 8 <= fullBytes)
-        {
-            ulong word = BinaryPrimitives.ReadUInt64LittleEndian(bitmap.Slice(byteIdx, 8));
-            if (word != 0)
-            {
-                long page = basePage + (byteIdx * 8L) + BitOperations.TrailingZeroCount(word);
-                if ((ulong)page < pageCount)
-                {
-                    firstPage = (uint)page;
-                    return true;
-                }
-                return false;
-            }
-            byteIdx += 8;
-        }
-        for (; byteIdx < fullBytes; byteIdx++)
-        {
-            uint b = bitmap[byteIdx];
-            if (b != 0)
-            {
-                long page = basePage + (byteIdx * 8L) + BitOperations.TrailingZeroCount(b);
-                if ((ulong)page < pageCount)
-                {
-                    firstPage = (uint)page;
-                    return true;
-                }
-                return false;
-            }
-        }
-        return false;
     }
 
     /// <summary>
@@ -750,6 +621,496 @@ public static class UsageMaps
         return byteOffset < body.Length && (body[byteOffset] & (1 << (int)(refBit % 8))) != 0;
     }
 
+    /// <summary>
+    /// Read and validate a <see cref="MapDeclaration"/> once (checking zero self-references, zero duplicate bitmap
+    /// pointers, and optional <paramref name="pageCount"/> bounds) so callers can execute zero-allocation <c>O(1)</c>
+    /// <see cref="ValidatedMapDeclaration.ContainsPage"/> checks and lazy streaming scans without re-scanning up to 513
+    /// bitmap pointers on every lookup (A-04 §6.3, O3, N3, P2, P16).
+    /// </summary>
+    public static ValidatedMapDeclaration? ReadValidated(
+        PageSource cache,
+        FormatDescriptor d,
+        RowLocator map,
+        ulong? pageCount,
+        out TraversalFailure? failure) =>
+        ReadValidated(cache, d, map, pageCount, out failure, mapHold: null);
+
+    internal static ValidatedMapDeclaration? ReadValidated(
+        PageSource cache,
+        FormatDescriptor d,
+        RowLocator map,
+        ulong? pageCount,
+        out TraversalFailure? failure,
+        SourceHold? mapHold)
+    {
+        failure = null;
+        if (map.Page == 0)
+        {
+            return ValidatedMapDeclaration.Unrestricted;
+        }
+        var at = RowId.From(map);
+        MapDeclaration? decl;
+        bool hasWorking = cache.TryGetWorkingPage(map.Page, out byte[]? workingBytes);
+        using (PinLeaseResult lease = !hasWorking && mapHold is null ? cache.PinLease(map.Page) : default)
+        {
+            ReadOnlyMemory<byte> mapMem;
+            if (hasWorking)
+            {
+                mapMem = workingBytes!;
+            }
+            else if (mapHold is not null)
+            {
+                if (!mapHold.TryGetBytes(map.Page, out mapMem, out _, out _))
+                {
+                    failure = new TraversalFailure($"map page {map.Page} could not be pinned", at);
+                    return null;
+                }
+            }
+            else
+            {
+                if (!lease.Succeeded)
+                {
+                    failure = new TraversalFailure($"map page {map.Page} could not be pinned", at);
+                    return null;
+                }
+                mapMem = lease.Memory;
+            }
+            ReadOnlySpan<byte> mapBytes = mapMem.Span;
+            SlotView? slot = DataPages.CheckedSlot(mapBytes, map.Row, d, out string? slotFailure);
+            if (slot is not { } s)
+            {
+                failure = new TraversalFailure("map declaration: " + slotFailure, at);
+                return null;
+            }
+            decl = MapDeclaration.Decode(mapBytes.Slice(s.Start, s.Length), d, out string? declFailure);
+            if (decl is null)
+            {
+                failure = new TraversalFailure("map declaration: " + declFailure, at);
+                return null;
+            }
+        }
+        if (decl.IsInline)
+        {
+            return new ValidatedMapDeclaration(map, decl.InlineBase, decl.InlineBitmap.ToArray(), bitmapPages: null);
+        }
+        int count = decl.BitmapPages.Count;
+        uint[] ptrs = new uint[count];
+        Span<uint> seenStack = count <= 513 ? stackalloc uint[count] : new uint[count];
+        int seenCount = 0;
+        for (int i = 0; i < count; i++)
+        {
+            uint ptr = decl.BitmapPages[i];
+            ptrs[i] = ptr;
+            if (ptr == 0)
+            {
+                continue;
+            }
+            if (ptr == map.Page)
+            {
+                failure = new TraversalFailure($"usage map references its own map page {ptr} as a bitmap page", at);
+                return null;
+            }
+            if (pageCount is ulong maxPages && ptr >= maxPages)
+            {
+                failure = new TraversalFailure($"bitmap page {ptr} is beyond the file", at);
+                return null;
+            }
+            for (int j = 0; j < seenCount; j++)
+            {
+                if (seenStack[j] == ptr)
+                {
+                    failure = new TraversalFailure($"usage map references duplicate bitmap page {ptr}", at);
+                    return null;
+                }
+            }
+            seenStack[seenCount++] = ptr;
+        }
+        return new ValidatedMapDeclaration(map, inlineBase: 0, inlineBitmap: null, bitmapPages: ptrs);
+    }
+
+    /// <summary>
+    /// Early-exit check for whether <paramref name="map"/> contains any page strictly below
+    /// <paramref name="upperExclusive"/> without materializing a page list or scanning higher bitmap blocks
+    /// (A-04 §6.3, O3, N3, P2).
+    /// </summary>
+    public static bool HasAnyPageBelow(
+        PageSource cache,
+        FormatDescriptor d,
+        RowLocator map,
+        uint upperExclusive,
+        ulong pageCount,
+        out TraversalFailure? failure)
+    {
+        failure = null;
+        if (upperExclusive == 0 || pageCount == 0)
+        {
+            return false;
+        }
+        ulong bound = Math.Min((ulong)upperExclusive, pageCount);
+        using var cursor = UsageMapPageCursor.Open(cache, d, map, bound, out failure);
+        if (failure is not null)
+        {
+            return false;
+        }
+        return cursor.TryMoveNext(out _, out failure);
+    }
+
+    /// <summary>
+    /// Early-exit lookup returning the lowest page number set in <paramref name="map"/> below <paramref name="pageCount"/>
+    /// without materializing a full page list (A-04 §6.3, N3, P2).
+    /// </summary>
+    public static bool TryFirstPage(
+        PageSource cache,
+        FormatDescriptor d,
+        RowLocator map,
+        ulong pageCount,
+        out uint firstPage,
+        out TraversalFailure? failure)
+    {
+        firstPage = 0;
+        failure = null;
+        using var cursor = UsageMapPageCursor.Open(cache, d, map, pageCount, out failure);
+        if (failure is not null)
+        {
+            return false;
+        }
+        return cursor.TryMoveNext(out firstPage, out failure);
+    }
+
+    internal static bool IsValidBitmapPageHeader(ReadOnlySpan<byte> page, FormatDescriptor d) => HasValidBitmapHeader(page, d);
+
     private static bool HasValidBitmapHeader(ReadOnlySpan<byte> page, FormatDescriptor d) =>
         page.Length >= d.Map.BitmapPageBodyOffset && page[0] == 0x05 && page[1] == 0x01;
+}
+
+/// <summary>
+/// Pre-validated usage-map declaration supporting zero-allocation <c>O(1)</c> <see cref="ContainsPage"/> lookups via
+/// <c>block = page / 32736</c> and lazy block-level streaming without repeating pointer-uniqueness scans
+/// (A-04 §6.3, O3, N3, P16).
+/// </summary>
+public sealed class ValidatedMapDeclaration
+{
+    public static ValidatedMapDeclaration Unrestricted { get; } = new(default, 0, null, null, unrestricted: true);
+
+    private readonly byte[]? _inlineBitmap;
+    private readonly uint[]? _bitmapPages;
+
+    internal ValidatedMapDeclaration(RowLocator map, uint inlineBase, byte[]? inlineBitmap, uint[]? bitmapPages, bool unrestricted = false)
+    {
+        Map = map;
+        InlineBase = inlineBase;
+        _inlineBitmap = inlineBitmap;
+        _bitmapPages = bitmapPages;
+        IsUnrestricted = unrestricted;
+    }
+
+    public RowLocator Map { get; }
+
+    public bool IsUnrestricted { get; }
+
+    public bool IsInline => !IsUnrestricted && _inlineBitmap is not null;
+
+    public bool IsReference => !IsUnrestricted && _bitmapPages is not null;
+
+    public uint InlineBase { get; }
+
+    public ReadOnlySpan<byte> InlineBitmap => _inlineBitmap;
+
+    public ReadOnlySpan<uint> BitmapPages => _bitmapPages;
+
+    /// <summary>Zero-allocation <c>O(1)</c> page membership check against this validated map declaration.</summary>
+    public bool ContainsPage(
+        PageSource cache,
+        FormatDescriptor d,
+        uint page,
+        out uint bitmapPage,
+        out TraversalFailure? failure) =>
+        ContainsPage(cache, d, page, out bitmapPage, out failure, bitmapHold: null);
+
+    internal bool ContainsPage(
+        PageSource cache,
+        FormatDescriptor d,
+        uint page,
+        out uint bitmapPage,
+        out TraversalFailure? failure,
+        SourceHold? bitmapHold)
+    {
+        bitmapPage = 0;
+        failure = null;
+        if (IsUnrestricted)
+        {
+            return true;
+        }
+        if (_inlineBitmap is { } inline)
+        {
+            if (page < InlineBase || page - InlineBase >= (ulong)inline.Length * 8)
+            {
+                return false;
+            }
+            uint bit = page - InlineBase;
+            return (inline[(int)(bit / 8)] & (1 << (int)(bit % 8))) != 0;
+        }
+        uint[] ptrs = _bitmapPages!;
+        MapRules m = d.Map;
+        long perBitmap = (long)(d.PageSize - m.BitmapPageBodyOffset) * 8;
+        long block = page / perBitmap;
+        if (block < 0 || block >= ptrs.Length)
+        {
+            return false;
+        }
+        uint refBitmapPage = ptrs[(int)block];
+        if (refBitmapPage == 0)
+        {
+            return false;
+        }
+        bitmapPage = refBitmapPage;
+        ReadOnlyMemory<byte> bmpMem;
+        bool hasWorkingBmp = cache.TryGetWorkingPage(refBitmapPage, out byte[]? workingBmpBytes);
+        using PinLeaseResult bmpLease = !hasWorkingBmp && bitmapHold is null ? cache.PinLease(refBitmapPage) : default;
+        if (hasWorkingBmp)
+        {
+            bmpMem = workingBmpBytes!;
+        }
+        else if (bitmapHold is not null)
+        {
+            if (!bitmapHold.TryGetBytes(refBitmapPage, out bmpMem, out _, out _))
+            {
+                failure = new TraversalFailure($"bitmap page {refBitmapPage} could not be pinned", RowId.From(Map));
+                return false;
+            }
+        }
+        else
+        {
+            if (!bmpLease.Succeeded)
+            {
+                failure = new TraversalFailure($"bitmap page {refBitmapPage} could not be pinned", RowId.From(Map));
+                return false;
+            }
+            bmpMem = bmpLease.Memory;
+        }
+        if (!UsageMaps.IsValidBitmapPageHeader(bmpMem.Span, d))
+        {
+            failure = new TraversalFailure($"bitmap page {refBitmapPage} does not carry a valid 0x05/0x01 usage-map bitmap header", RowId.From(Map));
+            return false;
+        }
+        long within = page % perBitmap;
+        int offset = m.BitmapPageBodyOffset + (int)(within / 8);
+        return offset < bmpMem.Span.Length && (bmpMem.Span[offset] & (1 << (int)(within % 8))) != 0;
+    }
+}
+
+/// <summary>
+/// Zero-allocation streaming cursor over a usage map's set page bits in ascending page order (A-04 §6.3, O3, P2,
+/// T-LARGE-14). Pins at most one <c>0x05</c> bitmap page at a time via a value-type <see cref="PagePinLease"/> and
+/// scans 64-bit bitmap words with <see cref="BitOperations.TrailingZeroCount(ulong)"/>.
+/// </summary>
+public struct UsageMapPageCursor : IDisposable
+{
+    private readonly PageSource _source;
+    private readonly FormatDescriptor _d;
+    private readonly ValidatedMapDeclaration? _decl;
+    private readonly ulong _pageCount;
+    private readonly long _perBitmap;
+    private PagePinLease _activeBitmapLease;
+    private ReadOnlyMemory<byte> _activeBitmapMem;
+    private int _blockIndex;
+    private int _byteOffset;
+    private int _endByteOffset;
+    private long _basePage;
+    private ulong _pendingWord;
+    private long _pendingWordBase;
+    private bool _started;
+    private bool _exhausted;
+
+    private UsageMapPageCursor(PageSource source, FormatDescriptor d, ValidatedMapDeclaration decl, ulong pageCount)
+    {
+        _source = source;
+        _d = d;
+        _decl = decl;
+        _pageCount = pageCount;
+        _perBitmap = (long)(d.PageSize - d.Map.BitmapPageBodyOffset) * 8;
+        _activeBitmapLease = default;
+        _activeBitmapMem = default;
+        _blockIndex = -1;
+        _byteOffset = 0;
+        _endByteOffset = 0;
+        _basePage = 0;
+        _pendingWord = 0;
+        _pendingWordBase = 0;
+        _started = false;
+        _exhausted = decl.IsUnrestricted || pageCount == 0;
+    }
+
+    public static UsageMapPageCursor Open(
+        PageSource source,
+        FormatDescriptor d,
+        RowLocator map,
+        ulong pageCount,
+        out TraversalFailure? failure)
+    {
+        ValidatedMapDeclaration? decl = UsageMaps.ReadValidated(source, d, map, pageCount, out failure);
+        return decl is null ? default : new UsageMapPageCursor(source, d, decl, pageCount);
+    }
+
+    public static UsageMapPageCursor FromValidated(
+        PageSource source,
+        FormatDescriptor d,
+        ValidatedMapDeclaration decl,
+        ulong pageCount) => new(source, d, decl, pageCount);
+
+    public bool TryMoveNext(out uint page, out TraversalFailure? failure)
+    {
+        page = 0;
+        failure = null;
+        if (_exhausted || _decl is null)
+        {
+            return false;
+        }
+        while (true)
+        {
+            if (_pendingWord != 0)
+            {
+                int tz = BitOperations.TrailingZeroCount(_pendingWord);
+                _pendingWord &= _pendingWord - 1;
+                long candidate = _pendingWordBase + tz;
+                if ((ulong)candidate < _pageCount)
+                {
+                    page = (uint)candidate;
+                    return true;
+                }
+                _pendingWord = 0;
+                _exhausted = true;
+                ReleaseActiveLease();
+                return false;
+            }
+
+            if (_decl.IsInline)
+            {
+                if (!_started)
+                {
+                    _started = true;
+                    _basePage = _decl.InlineBase;
+                    if (_basePage < 0 || (ulong)_basePage >= _pageCount)
+                    {
+                        _exhausted = true;
+                        return false;
+                    }
+                    long maxBits = _decl.InlineBitmap.Length * 8L;
+                    ulong available = _pageCount - (ulong)_basePage;
+                    long limitBits = available < (ulong)maxBits ? (long)available : maxBits;
+                    _byteOffset = 0;
+                    _endByteOffset = (int)((limitBits + 7) / 8);
+                }
+                if (LoadNextWord(_decl.InlineBitmap))
+                {
+                    continue;
+                }
+                _exhausted = true;
+                return false;
+            }
+
+            if (_started && LoadNextWord(_activeBitmapMem.Span[_d.Map.BitmapPageBodyOffset..]))
+            {
+                continue;
+            }
+
+            if (!AdvanceToNextBitmapBlock(out failure))
+            {
+                _exhausted = true;
+                ReleaseActiveLease();
+                return false;
+            }
+        }
+    }
+
+    private bool LoadNextWord(ReadOnlySpan<byte> bitmap)
+    {
+        while (_byteOffset + 8 <= _endByteOffset)
+        {
+            ulong word = BinaryPrimitives.ReadUInt64LittleEndian(bitmap.Slice(_byteOffset, 8));
+            int off = _byteOffset;
+            _byteOffset += 8;
+            if (word != 0)
+            {
+                _pendingWord = word;
+                _pendingWordBase = _basePage + (off * 8L);
+                return true;
+            }
+        }
+        while (_byteOffset < _endByteOffset)
+        {
+            uint b = bitmap[_byteOffset];
+            int off = _byteOffset;
+            _byteOffset++;
+            if (b != 0)
+            {
+                _pendingWord = b;
+                _pendingWordBase = _basePage + (off * 8L);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private bool AdvanceToNextBitmapBlock(out TraversalFailure? failure)
+    {
+        failure = null;
+        ReleaseActiveLease();
+        _started = false;
+        ReadOnlySpan<uint> ptrs = _decl!.BitmapPages;
+        while (++_blockIndex < ptrs.Length)
+        {
+            long basePage = _blockIndex * _perBitmap;
+            if ((ulong)basePage >= _pageCount)
+            {
+                return false;
+            }
+            uint bmpPage = ptrs[_blockIndex];
+            if (bmpPage == 0)
+            {
+                continue;
+            }
+            if (_source.TryGetWorkingPage(bmpPage, out byte[]? working))
+            {
+                _activeBitmapMem = working!;
+            }
+            else
+            {
+                PinLeaseResult lease = _source.PinLease(bmpPage);
+                if (!lease.Succeeded)
+                {
+                    failure = new TraversalFailure($"bitmap page {bmpPage} could not be pinned", RowId.From(_decl.Map));
+                    return false;
+                }
+                _activeBitmapLease = lease.TakeLease();
+                _activeBitmapMem = _activeBitmapLease.Memory;
+            }
+            if (!UsageMaps.IsValidBitmapPageHeader(_activeBitmapMem.Span, _d))
+            {
+                ReleaseActiveLease();
+                failure = new TraversalFailure($"bitmap page {bmpPage} does not carry a valid 0x05/0x01 usage-map bitmap header", RowId.From(_decl.Map));
+                return false;
+            }
+            _basePage = basePage;
+            ulong available = _pageCount - (ulong)basePage;
+            long limitBits = available < (ulong)_perBitmap ? (long)available : _perBitmap;
+            _byteOffset = 0;
+            _endByteOffset = (int)((limitBits + 7) / 8);
+            _started = true;
+            return true;
+        }
+        return false;
+    }
+
+    private void ReleaseActiveLease()
+    {
+        _activeBitmapLease.Dispose();
+        _activeBitmapMem = default;
+    }
+
+    public void Dispose()
+    {
+        ReleaseActiveLease();
+        _exhausted = true;
+    }
 }

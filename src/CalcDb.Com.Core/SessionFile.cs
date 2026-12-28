@@ -1,5 +1,6 @@
 using CalcDb.Format;
 using CalcDb.Isam;
+using CalcDb.Isam.Transactions;
 using CalcDb.Storage;
 using CalcDb.Storage.Windows;
 
@@ -247,6 +248,106 @@ public sealed class SessionFile : IPositionedFile
         }
 
         private int _writerLeases;
+        private bool _inExclusiveSealTransition;
+        private Admission _preSealAdmission;
+
+        public FileIdentity ActiveHandleIdentity
+        {
+            get
+            {
+                lock (_ioGate)
+                {
+                    return _handle?.Identity ?? Identity;
+                }
+            }
+        }
+
+        public ExclusiveAcquireResult TryAcquireExclusiveForSeal(out bool swappedFromShared)
+        {
+            swappedFromShared = false;
+            lock (_ioGate)
+            {
+                if (_poisoned || _handle is null)
+                {
+                    return ExclusiveAcquireResult.Error("The session's file handle is closed or poisoned.");
+                }
+                if (_handle.Admission == Admission.Exclusive)
+                {
+                    return ExclusiveAcquireResult.Ok();
+                }
+                if (_refs > 1)
+                {
+                    return ExclusiveAcquireResult.PeerBusy("Another in-process session holds the database open.");
+                }
+                Admission previous = _handle.Admission;
+                _handle.Dispose();
+                _handle = null;
+                OpenResult opened = OpenHandle(_fullPath, Admission.Exclusive);
+                if (opened.File is not { } exclusiveFile)
+                {
+                    string reason = opened.SharingViolation
+                        ? "Another process holds the database open (FILE_SHARE_NONE denied; DAO 3704)."
+                        : $"Exclusive OS admission for Page 0 seal failed (Win32 {opened.NativeError}).";
+                    _ = RestoreUnderLock(reason, previous);
+                    return opened.SharingViolation
+                        ? ExclusiveAcquireResult.PeerBusy(reason)
+                        : ExclusiveAcquireResult.Error(reason);
+                }
+                _handle = exclusiveFile;
+                _preSealAdmission = previous;
+                _inExclusiveSealTransition = true;
+                swappedFromShared = true;
+                return ExclusiveAcquireResult.Ok();
+            }
+        }
+
+        public bool TryFinishExclusiveSealAndReopenShared(out string? failure)
+        {
+            failure = null;
+            lock (_ioGate)
+            {
+                if (!_inExclusiveSealTransition)
+                {
+                    return !_poisoned && _handle is not null;
+                }
+                _inExclusiveSealTransition = false;
+                Admission restore = _preSealAdmission;
+                _handle?.Dispose();
+                _handle = null;
+                OpenResult reopened = OpenHandle(_fullPath, restore);
+                if (reopened.File is not { } file)
+                {
+                    PoisonUnderLock(reopened.NativeError);
+                    failure = $"Failed to reopen shared handle after Page 0 seal (Win32 {reopened.NativeError}).";
+                    return false;
+                }
+                if (!MatchesIdentity(file.Identity))
+                {
+                    file.Dispose();
+                    PoisonUnderLock(nativeError: null);
+                    failure = "File identity changed while reopening shared handle after Page 0 seal.";
+                    return false;
+                }
+                _handle = file;
+                return true;
+            }
+        }
+
+        public void ReleaseExclusiveSealIfHeld()
+        {
+            lock (_ioGate)
+            {
+                if (!_inExclusiveSealTransition)
+                {
+                    return;
+                }
+                _inExclusiveSealTransition = false;
+                Admission restore = _preSealAdmission;
+                _handle?.Dispose();
+                _handle = null;
+                _ = RestoreUnderLock("Exclusive Page 0 seal aborted before completion", restore);
+            }
+        }
 
         public string? TakeWriterLease(PageCache cache, IReadOnlyCollection<ulong> pages, ref bool holderHasLease, IFormatPageCipher? cipher = null)
         {
@@ -491,6 +592,7 @@ public sealed class SessionFile : IPositionedFile
 
     private readonly SharedBacking _backing;
     private int _pageSize;
+    private FileExtentPolicy? _extentPolicy;
     private TemporarySpillFile? _spill;
     private bool _holdsWriterLease;
     private bool _disposed;
@@ -578,17 +680,19 @@ public sealed class SessionFile : IPositionedFile
     /// can leave their frames when a publication needs them (5tw7). The spill file is created at the first spill and
     /// deleted when the session is disposed. One cache per session.
     /// </summary>
-    public PageCache CreateCache(int pageSize, int frames, LocalLockManager? locks = null)
+    public PageCache CreateCache(int pageSize, int frames, LocalLockManager? locks = null, FileExtentPolicy? extentPolicy = null)
     {
         if (_spill is not null)
         {
             throw new InvalidOperationException("The session already has its cache.");
         }
+        FileExtentPolicy policy = extentPolicy ?? new FileExtentPolicy(LargeFileMode.LargeFileMaxExtentBytes);
         TemporarySpillFile spill = TemporarySpillFile.Deferred(pageSize);
         try
         {
-            var cache = new PageCache(new FilePageSource(this, (uint)pageSize, 0xFFFFFF, uint.MaxValue), Incarnation, pageSize, frames, spill: spill, locks: locks);
+            var cache = new PageCache(new FilePageSource(this, (uint)pageSize, LargeFileMode.LargeFileMaxPageNumber, policy), Incarnation, pageSize, frames, spill: spill, locks: locks);
             _pageSize = pageSize;
+            _extentPolicy = policy;
             _spill = spill;
             return cache;
         }
@@ -609,19 +713,32 @@ public sealed class SessionFile : IPositionedFile
         int frames,
         LocalLockManager? locks,
         IFormatPageCipher? initialCipher,
-        out EncryptedDatabaseFile encryptedFile)
+        out EncryptedDatabaseFile encryptedFile,
+        FileExtentPolicy? extentPolicy = null)
     {
         if (_spill is not null)
         {
             throw new InvalidOperationException("The session already has its cache.");
         }
-        TemporarySpillFile spill = TemporarySpillFile.Deferred(pageSize);
+        FileExtentPolicy policy = extentPolicy ?? new FileExtentPolicy(LargeFileMode.LargeFileMaxExtentBytes);
+        bool encryptSpill = initialCipher is not null && initialCipher.Transforms(1);
+        TemporarySpillFile spill = TemporarySpillFile.Deferred(pageSize, encrypt: encryptSpill);
         EncryptedDatabaseFile? enc = null;
         try
         {
-            enc = new EncryptedDatabaseFile(this, new FilePageSource(this, (uint)pageSize, 0xFFFFFF, uint.MaxValue), pageSize, initialCipher);
+            enc = new EncryptedDatabaseFile(this, new FilePageSource(this, (uint)pageSize, LargeFileMode.LargeFileMaxPageNumber, policy), pageSize, initialCipher)
+            {
+                OnCipherSwapped = newCipher =>
+                {
+                    if (newCipher.Transforms(1))
+                    {
+                        spill.EnableEncryptionIfUnopened();
+                    }
+                },
+            };
             var cache = new PageCache(enc, Incarnation, pageSize, frames, spill: spill, locks: locks);
             _pageSize = pageSize;
+            _extentPolicy = policy;
             _spill = spill;
             encryptedFile = enc;
             return cache;
@@ -633,6 +750,27 @@ public sealed class SessionFile : IPositionedFile
             throw;
         }
     }
+
+    /// <summary>The live <see cref="FileExtentPolicy"/> attached to this session's <see cref="PageCache"/>, if created.</summary>
+    public FileExtentPolicy? ExtentPolicy => _extentPolicy;
+
+    /// <summary>Live <see cref="FileIdentity"/> of the currently active underlying OS handle (re-checked after exclusive seal reopen).</summary>
+    internal FileIdentity ActiveHandleIdentity => _backing.ActiveHandleIdentity;
+
+    /// <summary>
+    /// Acquire exclusive OS file admission (<c>FILE_SHARE_NONE</c>) on the backing database file for Phase 1
+    /// <c>LargeCapable -&gt; LargeActive</c> Page 0 sealing (<c>A-04 §4.3</c>, <c>Astra C2</c>).
+    /// </summary>
+    internal ExclusiveAcquireResult TryAcquireExclusiveForSeal(out bool swappedFromShared) =>
+        _backing.TryAcquireExclusiveForSeal(out swappedFromShared);
+
+    /// <summary>Reopen the prior shared handle after Phase 1 Page 0 sealing completes.</summary>
+    internal bool TryFinishExclusiveSealAndReopenShared(out string? failure) =>
+        _backing.TryFinishExclusiveSealAndReopenShared(out failure);
+
+    /// <summary>Restore the prior shared handle if Phase 1 Page 0 sealing aborts before completion.</summary>
+    internal void ReleaseExclusiveSealIfHeld() =>
+        _backing.ReleaseExclusiveSealIfHeld();
 
     /// <summary>The path of the session's spill file, once <see cref="CreateCache"/> chose it (the file exists from the first spill).</summary>
     public string? SpillPath => _spill?.Path;

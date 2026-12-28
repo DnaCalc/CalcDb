@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Numerics;
 
 namespace CalcDb.Storage;
@@ -210,10 +211,18 @@ public sealed partial class PageCache
     private const int MaxPoolSize = 64;
     private static readonly PageLoad UnexpectedLoadFailure = new(false, "The page load failed unexpectedly.");
 
+    private const byte ClockRefBit = 0x01;
+    private const byte ClockStructural = 0x02;
+    private const byte ClockStructuralGrace = 0x04;
+
     private readonly Lock _latch = new();
     private readonly IPageSource _source;
     private readonly ISpillStore? _spill;
     private readonly FrameSlot[] _slots;
+    // Compact parallel CLOCK metadata (A-04 §6.2, P5): ReferenceBit + Structural residency protection in 1 byte/slot,
+    // plus a 1-bit-per-slot CLOCK candidate bitmap so TryReclaim skips retained ResidentOnly frames in O(1).
+    private readonly byte[] _clockMeta;
+    private readonly ulong[] _clockCandidateBits;
     private readonly int _framesPerBlock;
     private int _allocatedSlots;
     private readonly Stack<int> _free = new();
@@ -228,6 +237,7 @@ public sealed partial class PageCache
     private readonly int _scanAllowance;
     private readonly int _maxWaiters;
     private int _clockHand;
+    private int _spillHand;
     private bool _closed;
     private bool _ordinaryClosed;
     private ulong _nextImageSerial;
@@ -265,6 +275,8 @@ public sealed partial class PageCache
         _maxWaiters = maxWaitersPerLoad;
         _framesPerBlock = framesPerBlock;
         _slots = new FrameSlot[frameCount];
+        _clockMeta = new byte[frameCount];
+        _clockCandidateBits = new ulong[(frameCount + 63) / 64];
         // Stable blocks (II-03 §3.2) are allocated lazily on demand in AllocateNextBlock() so a large frame cap
         // (e.g. 16,384 frames = 64 MiB) consumes only the blocks actually touched by small databases while never
         // moving or reallocating bytes under any pin.
@@ -497,6 +509,65 @@ public sealed partial class PageCache
     public ExternalInvalidationReceipt RefreshFromFile(IReadOnlyCollection<ulong>? pages = null) =>
         InvalidatePagesCore(pages, protectedCertificate: null, trackExternalState: false);
 
+    /// <summary>
+    /// Advance the current image of every resident clean/active page whose 32-bit page number satisfies
+    /// <paramref name="predicate"/> in <c>O(ResidentFrames)</c> time instead of materializing full usage-map page sets
+    /// (A-04 §6.2, O1, P16). Snapshots candidate resident page numbers under <c>_latch</c> and evaluates
+    /// <paramref name="predicate"/> strictly outside <c>_latch</c> so predicates that pin/inspect map pages never
+    /// perform I/O or wait under the cache latch.
+    /// </summary>
+    public ExternalInvalidationReceipt RefreshCleanFramesMatching(Func<uint, bool> predicate)
+    {
+        ArgumentNullException.ThrowIfNull(predicate);
+        List<uint>? residentCandidates = null;
+        ulong gen;
+        lock (_latch)
+        {
+            if (_closed)
+            {
+                return new ExternalInvalidationReceipt(_externalBindingGeneration, [], [], [], [], SessionClosed: true);
+            }
+            gen = _externalBindingGeneration;
+            for (int i = 0; i < _allocatedSlots; i++)
+            {
+                FrameSlot slot = _slots[i];
+                if (slot.State is not (FrameState.Immutable or FrameState.Loading or FrameState.SpillInFlight)
+                    || slot.Record is not { } record)
+                {
+                    continue;
+                }
+                ulong pageNumber = record.Id.Page.PageNumber;
+                if (pageNumber > uint.MaxValue)
+                {
+                    continue;
+                }
+                ImageId current = _pages.TryGetValue(pageNumber, out PageEntry? entry) ? entry.Current : DefaultImage(pageNumber);
+                if (record.Id == current)
+                {
+                    (residentCandidates ??= []).Add((uint)pageNumber);
+                }
+            }
+        }
+        if (residentCandidates is null)
+        {
+            return new ExternalInvalidationReceipt(gen, [], [], [], [], SessionClosed: false);
+        }
+        List<ulong>? matched = null;
+        for (int i = 0; i < residentCandidates.Count; i++)
+        {
+            uint pageNumber = residentCandidates[i];
+            if (predicate(pageNumber))
+            {
+                (matched ??= []).Add(pageNumber);
+            }
+        }
+        if (matched is null)
+        {
+            return new ExternalInvalidationReceipt(gen, [], [], [], [], SessionClosed: false);
+        }
+        return InvalidatePagesCore(matched, protectedCertificate: null, trackExternalState: false);
+    }
+
     /// <summary>True when the current committed image of <paramref name="pageNumber"/> is resident in a cache frame.</summary>
     public bool IsPageResident(ulong pageNumber)
     {
@@ -634,6 +705,7 @@ public sealed partial class PageCache
         lease = default;
         failure = null;
         detail = null;
+        int preferredSlot = -1;
         for (int attempt = 0; ; attempt++)
         {
             LoadToken? token = null;
@@ -657,7 +729,11 @@ public sealed partial class PageCache
                         {
                             SetFrameClass(hit, AdmissionClass.ReuseCandidate); // a reuse after a scan is evidence of reuse
                         }
-                        hit.ReferenceBit = true;
+                        MarkReferenced(ready.Slot);
+                    }
+                    else if ((_clockMeta[ready.Slot] & ClockStructural) != 0)
+                    {
+                        MarkReferenced(ready.Slot);
                     }
                     if (hit.State == FrameState.MutablePrivate)
                     {
@@ -722,16 +798,36 @@ public sealed partial class PageCache
                     {
                         _misses++;
                     }
-                    int? reserved = ReserveFrame(admission);
+                    int? reserved = null;
+                    if (preferredSlot >= 0)
+                    {
+                        int hint = preferredSlot;
+                        preferredSlot = -1;
+                        if (hint < _allocatedSlots && Reclaimable(hint))
+                        {
+                            reserved = Evict(hint);
+                        }
+                    }
+                    reserved ??= ReserveFrame(admission);
                     if (reserved is null)
                     {
                         pressure = attempt < _slots.Length ? BeginPressureSpill() : -1;
                         if (pressure < 0)
                         {
-                            _noFrame++;
-                            failure = PinFailureKind.NoFrame;
-                            detail = $"All {_slots.Length} frames are pinned, owned by I/O or a handoff, or hold retained images with no spill path.";
-                            return;
+                            reserved = TryReclaimLinearFallback();
+                            if (reserved is not null)
+                            {
+                                bool needUnwantedFb = kind == LoadKind.Native && cancellation.CanBeCanceled;
+                                token = InstallLoad(target, record, entry, reserved.Value, admission, kind, needUnwantedFb);
+                                lead = kind != LoadKind.Parked;
+                            }
+                            else
+                            {
+                                _noFrame++;
+                                failure = PinFailureKind.NoFrame;
+                                detail = $"All {_slots.Length} frames are pinned, owned by I/O or a handoff, or hold retained images with no spill path.";
+                                return;
+                            }
                         }
                     }
                     else
@@ -751,6 +847,7 @@ public sealed partial class PageCache
                     detail = $"A retained image could not be spilled to free a frame: {spilled.Failure}";
                     return;
                 }
+                preferredSlot = pressure;
                 continue;
             }
             if (lead)
@@ -950,7 +1047,20 @@ public sealed partial class PageCache
         else
         {
             SetFrameState(frame, FrameState.Immutable);
-            frame.ReferenceBit = frame.Class == AdmissionClass.ReuseCandidate;
+            bool structural = IsStructuralPage(token.Image.Page.PageNumber, frame.Backing.Span);
+            if (structural && frame.Class == AdmissionClass.Scan)
+            {
+                // Structural pages (Header, Page 1, 0x05 bitmaps, TableDef, UsageMap, B-tree interior Level >= 1)
+                // stay protected from sequential scan eviction (A-04 §6.2, P5).
+                SetFrameClass(frame, AdmissionClass.ReuseCandidate);
+            }
+            byte meta = frame.Class == AdmissionClass.ReuseCandidate ? ClockRefBit : (byte)0;
+            if (structural)
+            {
+                meta |= ClockStructural | ClockStructuralGrace | ClockRefBit;
+            }
+            _clockMeta[slot] = meta;
+            frame.ReferenceBit = (meta & ClockRefBit) != 0;
             if (frame.Class == AdmissionClass.Scan)
             {
                 EnqueueScanOrder(token.Frame);
@@ -1006,7 +1116,12 @@ public sealed partial class PageCache
                 token.Waiters--;
                 if (token.Completed && token.Failure is null)
                 {
-                    _slots[token.Frame.Slot].Handoff--;
+                    FrameSlot cancelledFrame = _slots[token.Frame.Slot];
+                    cancelledFrame.Handoff--;
+                    if (cancelledFrame.Handoff == 0 && cancelledFrame.Pins == 0 && cancelledFrame.State == FrameState.Immutable)
+                    {
+                        MarkClockCandidateIfEligible(token.Frame.Slot, cancelledFrame);
+                    }
                 }
                 else
                 {
@@ -1031,6 +1146,10 @@ public sealed partial class PageCache
             }
             FrameSlot frame = _slots[token.Frame.Slot];
             frame.Handoff--;
+            if (frame.Handoff == 0 && frame.Pins == 0 && frame.State == FrameState.Immutable)
+            {
+                MarkClockCandidateIfEligible(token.Frame.Slot, frame);
+            }
             if (asLease)
             {
                 lease = AcquireLeaseUnderLatch(frame, token.Image, token.Frame);
@@ -1093,6 +1212,10 @@ public sealed partial class PageCache
             }
             frame.Pins--;
             _livePins--;
+            if (frame.Pins == 0)
+            {
+                MarkClockCandidateIfEligible(handle.Slot, frame);
+            }
         }
     }
 
@@ -1113,6 +1236,10 @@ public sealed partial class PageCache
             frame.LeaseMask &= ~mask;
             frame.Pins--;
             _livePins--;
+            if (frame.Pins == 0)
+            {
+                MarkClockCandidateIfEligible(handle.Slot, frame);
+            }
         }
     }
 
@@ -1160,16 +1287,24 @@ public sealed partial class PageCache
     /// <summary>Choose a retained, unpinned image to spill so its frame can be reclaimed; marks it in flight. Under the latch.</summary>
     private int BeginPressureSpill()
     {
-        if (_spill is null)
+        if (_spill is null || _allocatedSlots == 0)
         {
             return -1;
         }
-        for (int i = 0; i < _allocatedSlots; i++)
+        int slotCount = _allocatedSlots;
+        int start = _spillHand % slotCount;
+        for (int step = 0; step < slotCount; step++)
         {
+            int i = start + step;
+            if (i >= slotCount)
+            {
+                i -= slotCount;
+            }
             FrameSlot f = _slots[i];
             if (f.State is FrameState.Immutable or FrameState.MutablePrivate && f.Pins == 0 && f.IoReferences == 0 && f.Handoff == 0
                 && f.Record is { Source: ImageSource.ResidentOnly, Owners: > 0 })
             {
+                _spillHand = i + 1 < slotCount ? i + 1 : 0;
                 SetFrameState(f, FrameState.SpillInFlight);
                 f.IoReferences++;
                 return i;
@@ -1200,7 +1335,6 @@ public sealed partial class PageCache
         {
             lock (_latch)
             {
-                SetFrameState(frame, FrameState.Immutable); // spilled bytes are sealed: a later edit makes a new revision
                 frame.IoReferences--;
                 ImageRecord r = frame.Record!;
                 if (wrote && written.Locator is { } locator)
@@ -1208,11 +1342,13 @@ public sealed partial class PageCache
                     _spillWrites++;
                     r.Source = ImageSource.Spill;
                     r.Spill = locator;
+                    SetFrameState(frame, FrameState.Immutable); // spilled bytes are sealed: a later edit makes a new revision
                     DropIfUnreferenced(r); // the last owner may have left while the record was written
                 }
                 else
                 {
                     _spillFailures++; // the resident image stays authoritative (T-PAGER-11)
+                    SetFrameState(frame, FrameState.Immutable);
                     DropIfUnreferenced(r);
                 }
             }
@@ -1225,6 +1361,7 @@ public sealed partial class PageCache
     /// </summary>
     private int? ReserveWithPressure(out string? failure, bool allowWhenOrdinaryClosed = false)
     {
+        int preferredSlot = -1;
         for (int tries = 0; tries <= _slots.Length; tries++)
         {
             int pressure;
@@ -1234,6 +1371,20 @@ public sealed partial class PageCache
                 {
                     failure = "The session is closed.";
                     return null;
+                }
+                if (preferredSlot >= 0)
+                {
+                    int hint = preferredSlot;
+                    preferredSlot = -1;
+                    // O(1) direct reclamation of the just-spilled slot (A-04 §6.2, P5, T-LARGE-14).
+                    if (hint < _allocatedSlots && Reclaimable(hint))
+                    {
+                        int reclaimed = Evict(hint);
+                        SetFrameState(_slots[reclaimed], FrameState.Reserved);
+                        _reserved++;
+                        failure = null;
+                        return reclaimed;
+                    }
                 }
                 if (ReserveFrame(AdmissionClass.ReuseCandidate) is { } slot)
                 {
@@ -1245,6 +1396,13 @@ public sealed partial class PageCache
                 pressure = BeginPressureSpill();
                 if (pressure < 0)
                 {
+                    if (TryReclaimLinearFallback() is { } fallbackSlot)
+                    {
+                        SetFrameState(_slots[fallbackSlot], FrameState.Reserved);
+                        _reserved++;
+                        failure = null;
+                        return fallbackSlot;
+                    }
                     _noFrame++;
                     failure = $"All {_slots.Length} frames are pinned, owned or retained with no spill path.";
                     return null;
@@ -1256,6 +1414,7 @@ public sealed partial class PageCache
                 failure = $"A retained image could not be spilled to free a frame: {spilled.Failure}";
                 return null;
             }
+            preferredSlot = pressure;
         }
         failure = "No frame became reclaimable after spilling.";
         return null;
@@ -1314,7 +1473,7 @@ public sealed partial class PageCache
         byte[] block = GC.AllocateArray<byte>(checked(count * PageSize), pinned: true);
         for (int i = 0; i < count; i++)
         {
-            _slots[first + i] = new FrameSlot(new Memory<byte>(block, i * PageSize, PageSize));
+            _slots[first + i] = new FrameSlot(first + i, new Memory<byte>(block, i * PageSize, PageSize));
         }
         _allocatedSlots = first + count;
         for (int i = count - 1; i >= 0; i--)
@@ -1323,7 +1482,7 @@ public sealed partial class PageCache
         }
     }
 
-    /// <summary>TryReclaim (II-03 §4.3): at most twice the frame count of probes, so an all-pinned cache terminates.</summary>
+    /// <summary>TryReclaim (II-03 §4.3; A-04 §6.2 P5): O(1)-amortized CLOCK sweep over the compact candidate bitmap.</summary>
     private int? TryReclaim()
     {
         int slotCount = _allocatedSlots;
@@ -1331,25 +1490,183 @@ public sealed partial class PageCache
         {
             return null;
         }
-        int limit = 2 * slotCount;
-        for (int probe = 0; probe < limit; probe++)
+        int wordCount = (slotCount + 63) >> 6;
+        int passLimit = 3 * slotCount;
+        int checkedCandidates = 0;
+        while (checkedCandidates < passLimit)
         {
+            int candidate = FindNextClockCandidate(_clockHand, slotCount, wordCount);
+            if (candidate < 0)
+            {
+                return null;
+            }
             _probes++;
-            int candidate = _clockHand;
-            _clockHand = (_clockHand + 1) % slotCount;
+            checkedCandidates++;
+            _clockHand = candidate + 1 < slotCount ? candidate + 1 : 0;
             if (!Reclaimable(candidate))
             {
+                ClearClockCandidate(candidate);
                 continue;
             }
-            FrameSlot frame = _slots[candidate];
-            if (frame.ReferenceBit)
+            byte meta = _clockMeta[candidate];
+            if ((meta & ClockRefBit) != 0)
             {
-                frame.ReferenceBit = false;
+                _clockMeta[candidate] = (byte)(meta & ~ClockRefBit);
+                _slots[candidate].ReferenceBit = false;
+                continue;
+            }
+            if ((meta & ClockStructuralGrace) != 0)
+            {
+                // Structural pages (Header, Page 1, 0x05 bitmaps, TableDef, UsageMap, B-tree interior Level >= 1)
+                // receive one extra residency sweep before eviction.
+                _clockMeta[candidate] = (byte)(meta & ~ClockStructuralGrace);
                 continue;
             }
             return Evict(candidate);
         }
         return null;
+    }
+
+    private int? TryReclaimLinearFallback()
+    {
+        int slotCount = _allocatedSlots;
+        if (slotCount == 0)
+        {
+            return null;
+        }
+        bool sawReclaimable = false;
+        int limit = 3 * slotCount;
+        for (int probe = 0; probe < limit; probe++)
+        {
+            if (probe == slotCount && !sawReclaimable)
+            {
+                return null;
+            }
+            _probes++;
+            int candidate = _clockHand;
+            _clockHand = candidate + 1 < slotCount ? candidate + 1 : 0;
+            if (!Reclaimable(candidate))
+            {
+                continue;
+            }
+            sawReclaimable = true;
+            SetClockCandidate(candidate);
+            byte meta = _clockMeta[candidate];
+            if ((meta & ClockRefBit) != 0)
+            {
+                _clockMeta[candidate] = (byte)(meta & ~ClockRefBit);
+                _slots[candidate].ReferenceBit = false;
+                continue;
+            }
+            if ((meta & ClockStructuralGrace) != 0)
+            {
+                _clockMeta[candidate] = (byte)(meta & ~ClockStructuralGrace);
+                continue;
+            }
+            return Evict(candidate);
+        }
+        return null;
+    }
+
+    private int FindNextClockCandidate(int startSlot, int slotCount, int wordCount)
+    {
+        int startWord = startSlot >> 6;
+        int startBit = startSlot & 63;
+        ulong firstMask = ~0UL << startBit;
+        ulong firstWord = _clockCandidateBits[startWord] & firstMask;
+        if (firstWord != 0)
+        {
+            int idx = (startWord << 6) + BitOperations.TrailingZeroCount(firstWord);
+            if (idx < slotCount)
+            {
+                return idx;
+            }
+        }
+        for (int w = startWord + 1; w < wordCount; w++)
+        {
+            ulong word = _clockCandidateBits[w];
+            if (word != 0)
+            {
+                int idx = (w << 6) + BitOperations.TrailingZeroCount(word);
+                if (idx < slotCount)
+                {
+                    return idx;
+                }
+            }
+        }
+        for (int w = 0; w <= startWord; w++)
+        {
+            ulong word = _clockCandidateBits[w];
+            if (w == startWord && startBit > 0)
+            {
+                word &= (1UL << startBit) - 1UL;
+            }
+            if (word != 0)
+            {
+                int idx = (w << 6) + BitOperations.TrailingZeroCount(word);
+                if (idx < slotCount)
+                {
+                    return idx;
+                }
+            }
+        }
+        return -1;
+    }
+
+    private void SetClockCandidate(int slot) => _clockCandidateBits[slot >> 6] |= 1UL << (slot & 63);
+
+    private void ClearClockCandidate(int slot) => _clockCandidateBits[slot >> 6] &= ~(1UL << (slot & 63));
+
+    private void MarkClockCandidateIfEligible(int slot, FrameSlot frame)
+    {
+        if (frame.Pins == 0 && frame.IoReferences == 0 && frame.Handoff == 0
+            && ((frame.State == FrameState.Immutable && frame.Record is not { Source: ImageSource.ResidentOnly, Owners: > 0 })
+                || (frame.State == FrameState.MutablePrivate && frame.Record is { Owners: 0 })))
+        {
+            SetClockCandidate(slot);
+        }
+        else
+        {
+            ClearClockCandidate(slot);
+        }
+    }
+
+    private void MarkReferenced(int slot)
+    {
+        byte meta = _clockMeta[slot];
+        meta |= ClockRefBit;
+        if ((meta & ClockStructural) != 0)
+        {
+            meta |= ClockStructuralGrace;
+        }
+        _clockMeta[slot] = meta;
+        _slots[slot].ReferenceBit = true;
+    }
+
+    private static bool IsStructuralPage(ulong pageNumber, ReadOnlySpan<byte> bytes)
+    {
+        if (bytes.Length < 4096)
+        {
+            return false;
+        }
+        byte kind = bytes[0];
+        byte sub = bytes[1];
+        if (pageNumber == 0)
+        {
+            return kind == 0x00 && sub == 0x01;
+        }
+        if (sub != 0x01)
+        {
+            return false;
+        }
+        return kind switch
+        {
+            0x02 => true, // TableDef
+            0x03 => true, // B-tree interior node (Level >= 1)
+            0x05 => true, // UsageMap bitmap page
+            0x01 => BinaryPrimitives.ReadUInt32LittleEndian(bytes[4..]) == 0, // Page 1 or dedicated/shared UsageMap page (owner == 0)
+            _ => false,
+        };
     }
 
     /// <summary>
@@ -1391,6 +1708,7 @@ public sealed partial class PageCache
         frame.Record = null;
         SetFrameState(frame, FrameState.Free);
         frame.ReferenceBit = false;
+        _clockMeta[slot] = 0;
         return slot;
     }
 
@@ -1402,6 +1720,7 @@ public sealed partial class PageCache
         SetFrameState(frame, FrameState.Free);
         frame.Handoff = 0;
         frame.ReferenceBit = false;
+        _clockMeta[slot] = 0;
         _free.Push(slot);
     }
 
@@ -1446,13 +1765,40 @@ public sealed partial class PageCache
         }
     }
 
-    /// <summary>Transition a frame's state/class under the latch while keeping <see cref="_scanFrames"/> exact.</summary>
-    private void SetFrameState(FrameSlot frame, FrameState state) => _scanFrames += frame.SetState(state);
+    /// <summary>Transition a frame's state/class under the latch while keeping <see cref="_scanFrames"/>, <see cref="_clockMeta"/>, and <see cref="_clockCandidateBits"/> exact.</summary>
+    private void SetFrameState(FrameSlot frame, FrameState state)
+    {
+        _scanFrames += frame.SetState(state);
+        if (state == FrameState.Immutable && frame.Record is { } r)
+        {
+            SyncClockMetaOnPublish(frame, r.Id.Page.PageNumber);
+        }
+        MarkClockCandidateIfEligible(frame.SlotIndex, frame);
+    }
 
     private void SetFrameClass(FrameSlot frame, AdmissionClass admission) => _scanFrames += frame.SetClass(admission);
 
-    private void SetFrameStateAndClass(FrameSlot frame, FrameState state, AdmissionClass admission) =>
+    private void SetFrameStateAndClass(FrameSlot frame, FrameState state, AdmissionClass admission)
+    {
         _scanFrames += frame.SetStateAndClass(state, admission);
+        if (state == FrameState.Immutable && frame.Record is { } r)
+        {
+            SyncClockMetaOnPublish(frame, r.Id.Page.PageNumber);
+        }
+        MarkClockCandidateIfEligible(frame.SlotIndex, frame);
+    }
+
+    private void SyncClockMetaOnPublish(FrameSlot frame, ulong pageNumber)
+    {
+        bool structural = IsStructuralPage(pageNumber, frame.Backing.Span);
+        byte meta = frame.Class == AdmissionClass.ReuseCandidate ? ClockRefBit : (byte)0;
+        if (structural)
+        {
+            meta |= ClockStructural | ClockStructuralGrace | ClockRefBit;
+        }
+        _clockMeta[frame.SlotIndex] = meta;
+        frame.ReferenceBit = (meta & ClockRefBit) != 0;
+    }
 
     /// <summary>
     /// Once nothing owns an image and no load reads its spill record, the record is released (restoring
@@ -1477,7 +1823,11 @@ public sealed partial class PageCache
         {
             record.Source = ImageSource.Native;
         }
-        if (record.Ready is null)
+        if (record.Ready is { } ready)
+        {
+            MarkClockCandidateIfEligible(ready.Slot, _slots[ready.Slot]);
+        }
+        else
         {
             if (_directory.Remove(record.Id) && _imageRecordPool.Count < MaxPoolSize)
             {
@@ -1686,8 +2036,9 @@ public sealed partial class PageCache
         Parked,
     }
 
-    private sealed class FrameSlot(Memory<byte> backing)
+    private sealed class FrameSlot(int slotIndex, Memory<byte> backing)
     {
+        public int SlotIndex { get; } = slotIndex;
         public Memory<byte> Backing { get; } = backing;
         public ulong Generation { get; set; }
         public ImageRecord? Record { get; set; }

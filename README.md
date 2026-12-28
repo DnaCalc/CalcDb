@@ -1,29 +1,42 @@
 # CalcDb
 
 CalcDb (the DnaCalc/CalcDb repository) is the database engine library of DNA Calc: a
-clean-room implementation of the Jet 4 and ACE database engine, MIT-licensed. The book
-designs it as a Rust engine; [The Plan](docs/the-plan.md) sets out how it is first
-built and what may follow. It reads and writes Microsoft Access database files, runs Access SQL, and exposes the DAO
-and ADO object models. Code that uses the Access database engine (ACE) inside Excel
-should work unchanged inside DNA Calc.
+clean-room systems-language implementation of the Jet 4 and ACE database engine,
+MIT-licensed. *The Book of CalcDb* specifies it as a language-neutral engine targeting
+**C#/.NET 11** (active implementation) and **Rust** (peer target queued after C# v1.2.0);
+[The Plan](docs/the-plan.md) sets out how it is built and verified. It reads and writes
+Microsoft Access database files (`.mdb` and `.accdb`), runs Access SQL, and exposes
+genuine DAO, ADO, ACE-compatible OLE DB (`W-L5`), and ACE-compatible ODBC 3.8 driver
+(`W-L6`) surfaces without building ODBC Driver Manager infrastructure. Code that uses the
+Access database engine (ACE) inside Excel should work unchanged inside DNA Calc.
 
 This README is the project's charter and its map. It states what CalcDb is and the rules
 that hold for all work, then points into the design book, which holds the detail.
 
 ## Status
 
-- **Design:** complete. *The Book of CalcDb* v1.1 (tag `book-v1.1`, 2026-11-16) is the
-  design basis. Its [scope statement](docs/book/00-scope.md) governs if this README and
-  the book ever disagree.
-- **Implementation:** started. The first result, **W-01/R-ORACLE-1** (one immutable
-  fixture, the actual loaded ACE and client identities, and one genuine table read plus
-  one failed call, captured with typed values, diagnostics and file state;
-  [II-16 §33](docs/book/II-16-development.md)), is retained in [evidence/](evidence).
-  The oracle tooling is described in [docs/work/oracle-runner.md](docs/work/oracle-runner.md);
-  what is built, what is next and what it depends on is in the
-  [implementation register](docs/work/register.md).
-- **Approach:** [The Plan](docs/the-plan.md) (working draft v0.4, about 7k tokens) says
-  how we undertake the work. Everyone working on CalcDb reads it in full. The book
+- **Design:** *The Book of CalcDb* **v1.2.1** (2026-12-28, refining `book-v1.2`,
+  `569c1605`, with `book-manifest.v1.2.1.json` verified by `tools/verify-book.ps1`) is
+  the design authority. Its [scope statement](docs/book/00-scope.md) governs if this
+  README and the book ever disagree. The 32 core chapters (Part I and Part II) remain a
+  100% pure ACE-compatible specification; opt-in 64 GiB `.accdb` Large-File Mode lives
+  separately in formally demarcated Extension Addendum
+  [A-04](docs/book/A-04-large-file-mode.md).
+- **Evidence & implementation:** **`5,523` sealed JSON black-box captures across `200`
+  folders** in [evidence/](evidence) (`188` comparable folders with `4,513/4,513`
+  wide-eligible `Complete` and `0` incomplete) anchor the engine against real Windows x64
+  Office Click-to-Run ACE 16, `ACEODBC.DLL`, `ACEOLEDB.DLL`, `odbc32.dll`, `oledb32.dll`,
+  `.NET Framework 4.8`, live Access 16, 7-LCID `oleaut32.dll`, and ETW traces. In the
+  C#/.NET 11 implementation, all `81/81` core slices have working realizations across
+  Windows x64 (managed + NativeAOT `CalcDb.dll`) and Linux x64 (`pread`/`pwrite` +
+  `F_OFD_SETLK`, `7,448/7,448` portable tests), with exploratory `NetWasm` `wasm32`
+  compilation and `W-13/large-file-core` landed; detailed per-slice status and open
+  branches live in the [implementation register](docs/work/register.md) and
+  [qualification ledger](docs/work/qualified.md). Only live browser `R-WASM-1`, hardware
+  power-loss / kernel-driver `R-CRASH-1` cuts, and multi-machine SMB `WRITE-NET` remain
+  unexecuted.
+- **Approach:** [The Plan](docs/the-plan.md) (companion to *The Book of CalcDb* v1.2.1)
+  says how we undertake the work. Everyone working on CalcDb reads it in full. The book
   stays the authority for scope and design.
 - **External inputs** that CalcDb consumes but does not build are listed in
   [II-16 §24](docs/book/II-16-development.md#24-external-inputs-and-the-construction-index).
@@ -46,7 +59,8 @@ it whole. Sizes below are approximate tokens (bytes / 4), so you can budget cont
 | Cross-layer design or boundaries | [I-01](docs/book/I-01-architecture.md) (3k), then [II-01](docs/book/II-01-architecture.md) (12k) | — |
 | Running or building an experiment | Its card in [A-02](docs/book/A-02-experiments.md) (125k file: search for the card ID, e.g. `R-ORACLE-1`) | The T-… test families it feeds, in the Part II chapters |
 | Checking a source, licence or permitted use | — | [A-01](docs/book/A-01-sources.md) (149k): search for the source ID |
-| Tracing a requirement | [A-03](docs/book/A-03-reconciliation-audit.md) (41k): the 83 RQ rows and their owning sections | I-16's scope map |
+| Tracing a requirement | [A-03](docs/book/A-03-reconciliation-audit.md) (46k): the 83 core ACE + 6 `RQ-LARGE` rows and their owning sections | I-16's scope map |
+| Opt-in 64 GiB `.accdb` Large-File Mode | [A-04](docs/book/A-04-large-file-mode.md) (26k): `RQ-LARGE-01`–`06`, `D-LARGE-1`–`6`, `R-LARGE-1`, `T-LARGE-01`–`18`, `W-13` | — |
 
 Book IDs are stable and searchable: requirements `RQ-…`, decisions `D-…`, work packages
 `W-…`, experiment cards `R-…`/`I-…`, tests `T-…`, figures `F-…`. A requirement is
@@ -77,8 +91,8 @@ probes/                         oracle questions, by book card
 evidence/                       retained answer records; fixtures and small answer artifacts as <sha256>.gz
 docs/work/                      implementation register and tooling notes
 docs/the-plan.md                The Plan: implementation approach, companion to the book
-docs/book/                      The Book of CalcDb v1.1: 39 chapters + manifest + render guide
-docs/The-Book-of-CalcDb.v1.1.pdf  the rendered book (1,200 pages)
+docs/book/                      The Book of CalcDb v1.2.1: 40 book-content files + companion + manifests
+docs/The-Book-of-CalcDb.v1.1.pdf  rendered v1.1 PDF (v1.2.1 PDF build deferred follow-up)
 docs/calcdb-one-pager.md/.pdf   one-page project summary
 docs/research/cleanroom-r1/     reviewed clean-room concept notes (FrankenSqlite, asupersync)
 tools/book-pdf/                 the PDF build for the book (see its README.txt)
@@ -98,8 +112,9 @@ PRD-01 to PRD-09 and the work list PRW-01 to PRW-58) are in git history at tag
 The book has two parts on the same sixteen topics. Part I gives each topic's design
 and decisions briefly; Part II gives the full design with algorithms, figures and
 tests. [00-book-release.md](docs/book/00-book-release.md) records the release, and
-[book-manifest.v1.1.json](docs/book/book-manifest.v1.1.json) gives the reading order
-and the SHA-256 of every file.
+[book-manifest.v1.2.1.json](docs/book/book-manifest.v1.2.1.json) gives the reading order
+and the SHA-256 of every file (preserving `book-manifest.v1.2.json` and
+`book-manifest.v1.1.json` intact).
 
 | # | Topic | Part I | Part II |
 | --- | --- | --- | --- |
@@ -123,8 +138,9 @@ and the SHA-256 of every file.
 | Appendix or record | Contents |
 | --- | --- |
 | [A-01 Source ledger](docs/book/A-01-sources.md) · 149k | Every source, its version, licence and permitted use (fact, exact material, concept). |
-| [A-02 Experiments](docs/book/A-02-experiments.md) · 125k | The 33 active experiment cards: questions, fixtures, procedures and the outcome branches each decides. |
-| [A-03 Reconciliation audit](docs/book/A-03-reconciliation-audit.md) · 41k | The 83 requirements with their owning sections, completion criteria and correction register. |
+| [A-02 Experiments](docs/book/A-02-experiments.md) · 135k | The 34 active experiment cards (33 core + `R-LARGE-1`, plus retired `R-CRASH-2`): questions, fixtures, procedures and sealed empirical outcomes. |
+| [A-03 Reconciliation audit](docs/book/A-03-reconciliation-audit.md) · 46k | The 83 core ACE + 6 `RQ-LARGE` requirements with their owning sections, completion criteria and `RC-01`–`64` correction register. |
+| [A-04 Large-File Mode](docs/book/A-04-large-file-mode.md) · 26k | Formally demarcated opt-in Extension Addendum (`64 GiB` `.accdb`, `RQ-LARGE-01`–`06`, `D-LARGE-1`–`6`, `T-LARGE-01`–`18`, `W-13`). |
 | [Stage-0 plan](docs/book/00-stage0-plan.md) · 25k | The book's planning reference: inputs, decisions and outline. |
 | [Working record](docs/book/book-record.md) · 9k | Counts and state of the manuscript. |
 | [Render and review guide](docs/book/calcdb-render-and-review-prompts.md) · 9k | Instructions for rendering the PDF and for an independent review. |
@@ -173,54 +189,72 @@ effects.
   snapshot, forward-only) with `Seek`, bookmarks, `Edit`/`AddNew`/`Update` and the
   `Find` methods; `TableDef`, `QueryDef`, `Field`, `Index`, `Relation`, `Parameter`;
   `Properties`, `Containers`/`Documents`, `Errors`; transactions.
-- **ADO alongside, DAO has priority.** CalcDb's ADO is not a general-purpose ADO. It
+- **ADO, OLE DB, and ODBC as permanent peer adapters (DAO has priority).** CalcDb's ADO
   serves ACE provider strings (`Microsoft.ACE.OLEDB.12.0`), connectionless Recordsets
-  and Streams, and `Provider=MSPersist` persistence. Any other provider, including an
-  omitted one, gets a named, counted refusal. The DNA Calc host decides which ADODB uses
-  it routes to CalcDb. The ADO layer stays separable so it can later sit on CalcDb's own
-  OLE DB provider.
-- **.NET DAO interop.** .NET add-ins using the DAO primary interop assembly work, on
-  .NET Framework 4.8 and .NET 10. CalcDb therefore implements DAO's real COM interfaces,
-  IIDs and dispids, not look-alikes.
+  and Streams, and `Provider=MSPersist` persistence (other and omitted database providers
+  receive named, counted `NotModelled.AdoProvider` refusals). CalcDb also delivers a full
+  ACE-compatible OLE DB provider (`W-L5`, `ACEOLEDB.DLL` parity) and a full
+  ACE-compatible ODBC 3.8 driver (`W-L6`, `ACEODBC.DLL` parity) across targeted platforms
+  without building ODBC Driver Manager infrastructure (binding through Windows
+  `odbc32.dll`, Linux `unixODBC`/`iODBC` or direct C-API, and `wasm32` direct C-API/JS).
+  DAO, ADO, OLE DB and ODBC share one engine and core metadata/session layer as permanent
+  peer adapters; ADO is not routed through OLE DB C-ABI structures. The DNA Calc host
+  decides which ADODB uses it routes to CalcDb.
+- **.NET DAO interop.** .NET add-ins using the DAO primary interop assembly work on
+  `.NET Framework 4.8`-family and modern `.NET` (`.NET 10 LTS` / `.NET 11`). CalcDb
+  implements DAO's real COM interfaces, IIDs, live DISPIDs and dual-pair TypeLibs
+  (`CalcDb.Dao.tlb`/`CalcDb.Adodb.tlb` Own + `.compat.tlb`).
 
 **Security and sort orders**
 
 - MDB user-level (workgroup) security is excluded, not deferred. CalcDb opens unsecured
   files and files that need only the default Admin with a blank password, as ACE does
   with no workgroup file. `WITH OWNERACCESS OPTION` works on those files. Named logons,
-  workgroup files and account changes get named, counted refusals.
-- Text index sort orders: General, General – Legacy, and the Access 97 General variant
-  where a file needs it. Keys match ACE byte for byte; the weight tables come from
-  Jackcess (Apache 2.0) and are checked against ACE across all UTF-16 code units. Other
-  orders are readable by full scan; indexed seeks and key writes on them are refused
-  until a real file needs that order.
+  workgroup files and account changes receive named, counted refusals
+  (`NotModelled.UserLevelSecurity`, surfaced as `OleDbWorkgroupSecurity` /
+  `OdbcWorkgroupSecurity` at provider/driver boundaries).
+- Text index sort orders follow explicit per-order coverage tiers (`GeneralFullTable`
+  General / General–Legacy / General97, `GeneralLegacyFullTableRecorded`,
+  `RecordedSampledNonAscii` with fail-closed `NotModelled.SortOrder` on unrecorded
+  non-ASCII code units, `AsciiOnlyRecorded`, `InvalidSentinelAsciiOnly` `0xFFFF/0`, with
+  `LANGID=0x9999` as a catalog-only unsupported-OS sentinel failing DAO `3228`), plus
+  Memo 255-unit prefix indexing. Keys match ACE byte for byte; unmodelled orders and
+  unrecorded non-ASCII characters remain readable by full scan while indexed Text seeks
+  and key writes refuse with `NotModelled.SortOrder`.
 
 **COM identity and platforms**
 
-- On Windows, CalcDb registers side by side with ACE under its own identities.
-  Inside DNA Calc, the host maps `DAO.DBEngine.120` and ACE strings to CalcDb without
-  touching the machine registry. Outside DNA Calc, any redirection is an explicit
-  per-user opt-in, for testing. Nothing ever touches HKLM.
-- Threading follows ACE's `Apartment` registration. Public calls block, and the first
-  workload to optimize is a single caller on one STA, CalcVBA or real VBA in Excel.
-  CalcDb adds no thread policy of its own.
+- On Windows, CalcDb registers side by side with ACE under its own identities using
+  dual-pair TypeLibs sharing identical Microsoft interface IIDs. Inside DNA Calc, the
+  host maps `DAO.DBEngine.120` and ACE strings to CalcDb (`PreferAce` / ACE-absent /
+  `PreferCalcDb`) without touching the machine registry. Outside DNA Calc, redirection
+  uses Win32 SxS manifests or an explicit reversible per-user `HKCU` switcher. Nothing
+  ever touches `HKLM`.
+- Threading follows ACE's `Apartment` registration (ADO stays deliberately `Apartment`
+  as an owner-approved named difference). Public calls block (`D-CALL-1`), explicit ADO
+  `adAsync*` opt-in delivers Win32 pumped-STA callbacks, and the first workload to
+  optimize is a single caller on one STA, CalcVBA or real VBA in Excel. CalcDb adds no
+  thread policy of its own.
 - COM is the object-model boundary on every platform. Off Windows, CalcDb consumes the
-  portable COM services (type information, dispatch, errors, factories, BSTR, VARIANT,
-  SAFEARRAY) that the DNA Calc platform provides.
-- Native Windows layers target x64 only. The engine core builds for Windows, Linux,
-  macOS and wasm32 and does no I/O of its own: platform adapters supply I/O and host
-  services.
+  portable COM services and shared `oleaut32`-compatible Automation subset (`Win64` /
+  `Linux LP64` / `Wasm32 ILP32`) coordinated with CalcVBA.
+- The engine builds and runs on **Windows x64**, **Linux x64** (`pread`/`pwrite` +
+  `F_OFD_SETLK` multi-user locking), and **`wasm32`** (`NetWasm` for C#/.NET; native
+  `wasm32` for Rust; live browser `R-WASM-1` pending).
 
-### Out of scope
+### Out of scope and demarcated extensions
 
 - Running the Access front end. Forms, reports, macros and modules are preserved and
   readable as stored objects (for example VBA source for CalcVBA tools), never run.
-- Jet 3 (Access 97) files, 32-bit and ARM64 COM builds, server or network database
-  roles, MDB user-level security, and any SQL dialect of CalcDb's own.
-
-Later, with their seams designed in from the start: reading beside an ACE writer and
-then shared writing through the lock-file protocol; encryption; linked tables; complex
-fields and history; CalcDb's own compact and repair; the OLE DB provider and ODBC driver.
+- Jet 3 (Access 97) files, 32-bit and ARM64 COM builds, standalone server daemon roles,
+  ODBC Driver Manager infrastructure, MDB user-level security, and any SQL dialect of
+  CalcDb's own.
+- Full multi-user `.laccdb`/`.ldb` + Linux `F_OFD_SETLK` locking (`W-11`/`W-12`),
+  encryption (`W-L1`), linked tables (`W-L2`), complex/calculated/history fields (`W-L3`),
+  native compact and repair (`W-L4`), ACE-compatible OLE DB (`W-L5`), and ACE-compatible
+  ODBC 3.8 driver (`W-L6`) are all in core scope. Opt-in 64 GiB `.accdb` Large-File Mode
+  (`W-13`) is formally demarcated outside the core ACE specification in Extension Addendum
+  [A-04](docs/book/A-04-large-file-mode.md).
 
 ### Architecture
 
@@ -228,7 +262,7 @@ Jet is ISAM-first: tables, indexes and cursors come first, and SQL is a client o
 layer. CalcDb follows the same order:
 
 ```
-DAO / ADO object models     COM interfaces on every platform; native Rust API for hosts
+DAO / ADO / OLE DB / ODBC   Permanent peer adapters over shared core/metadata services (C#/.NET 11 & Rust)
 SQL                         Access SQL parser, binder, planner, executor
 Expression service          Access expression context over shared VBA values and functions
 Catalog                     system tables, QueryDefs, relationships, properties
@@ -265,9 +299,11 @@ Pager and VFS               page cache, write ordering, native and browser stora
   Workspace or Connection is a separate locker and several private change sets may be
   open at once. Conflicts follow ACE's page or record granularity, retry settings and
   errors; black-box experiments define visibility and conflict policy.
-- **Across processes:** initially, exclusion that is correct in both directions, and
-  many readers with every writer excluded. Reading beside an ACE writer and shared
-  writing come later. One locking interface serves all four steps.
+- **Across processes:** all four process-sharing steps (bidirectional exclusion, many
+  concurrent readers, coherent reading beside an ACE writer `W-11`, and full shared
+  writing `W-12`) run through one unified `ICompanionLockFile` / `NativeCompanionSession`
+  interface across Windows `.laccdb`/`.ldb` (live `ACE 16 ↔ CalcDb` verified) and Linux
+  `F_OFD_SETLK` (live two-process verified).
 - **The file is the truth.** There is no side format and no private write-ahead log;
   every completed write leaves a valid Access file. The starting write order writes one
   final image per page per publication unit, with experiments deciding order and timing.

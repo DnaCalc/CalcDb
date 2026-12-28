@@ -122,6 +122,9 @@ internal static class AdoPersistence
     internal const string InvalidSourceFormatMessage =
         "Recordset cannot be created from the specified source. The source file or stream must contain Recordset data in XML or ADTG format.";
 
+    internal const string InvalidAdtgStreamMessage =
+        "Rowset cannot be loaded because the stream is invalid.";
+
     internal const string InvalidXmlMessage =
         "Recordset cannot be created. Source XML is incomplete or invalid.";
 
@@ -265,21 +268,34 @@ internal static unsafe class AdoAdtgCodec
     public static byte[] Encode(PersistedRecordsetData data, out Failure? refusal)
     {
         refusal = null;
-        bool hasBaseTable = data.IsUpdatable && !string.IsNullOrEmpty(data.BaseTableName);
+        // evidence/r-ado-stream-record-adox/ado-record-and-mspersist-edges-accdb (0aa3112f59.a1 output_join.adtg 715B):
+        // updatable Recordsets (including multi-table INNER JOIN) collect distinct non-empty BaseTableName values in
+        // first-appearance order (1-based), emit cTables = baseTables.Count, emit one TokenTableDescriptor per table
+        // (in reverse ordinal order matching MSPersist), and tag each column with its (baseTableOrd, baseColOrd).
+        var baseTables = new List<string>();
+        var baseTableOrdinals = new Dictionary<string, ushort>(StringComparer.OrdinalIgnoreCase);
+        var colBaseTableOrd = new ushort[data.Columns.Length];
+        var colBaseColOrd = new ushort[data.Columns.Length];
         if (data.IsUpdatable)
         {
-            foreach (PersistedColumn col in data.Columns)
+            var perTableColCount = new Dictionary<ushort, ushort>();
+            for (int i = 0; i < data.Columns.Length; i++)
             {
-                if (hasBaseTable
-                    ? (string.IsNullOrEmpty(col.BaseTableName)
-                        || !string.Equals(col.BaseTableName, data.BaseTableName, StringComparison.OrdinalIgnoreCase))
-                    : !string.IsNullOrEmpty(col.BaseTableName))
+                string? bt = data.Columns[i].BaseTableName;
+                if (string.IsNullOrEmpty(bt))
                 {
-                    refusal = Failure.NotModelled(
-                        "NotModelled.AdoPersistAdtgMultiTable",
-                        $"ADTG persistence for updatable Recordset with mixed or missing base tables ('{col.Name}') is not recorded");
-                    return [];
+                    continue;
                 }
+                if (!baseTableOrdinals.TryGetValue(bt, out ushort tOrd))
+                {
+                    tOrd = (ushort)(baseTables.Count + 1);
+                    baseTables.Add(bt);
+                    baseTableOrdinals[bt] = tOrd;
+                }
+                ushort cOrd = (ushort)(perTableColCount.GetValueOrDefault(tOrd) + 1);
+                perTableColCount[tOrd] = cOrd;
+                colBaseTableOrd[i] = tOrd;
+                colBaseColOrd[i] = cOrd;
             }
         }
 
@@ -289,19 +305,6 @@ internal static unsafe class AdoAdtgCodec
             if (row.State != ClientRowState.New)
             {
                 originalRowCount++;
-            }
-            if (row.State == ClientRowState.Modified)
-            {
-                for (int c = 0; c < data.Columns.Length; c++)
-                {
-                    if (row.ModifiedColumns[c] && row.Current[c].Type is VarType.Null or VarType.Empty)
-                    {
-                        refusal = Failure.NotModelled(
-                            "NotModelled.AdoPersistAdtgUpdateToNull",
-                            $"ADTG persistence for pending update setting column '{data.Columns[c].Name}' to Null is not recorded");
-                        return [];
-                    }
-                }
             }
         }
 
@@ -325,8 +328,8 @@ internal static unsafe class AdoAdtgCodec
         w.Write((byte)0); // cHandlerOptions
 
         // 3. adtgTokenResultDescriptor (03, len 103)
-        // evidence/r-q68-ready-gate/ado-events-async-and-persist-accdb (q68-adtg.dat 861B):
-        // cTables = 1 when single base table metadata is present, cRows = count of original rows (excluding New).
+        // evidence/r-q68-ready-gate/ado-events-async-and-persist-accdb (q68-adtg.dat 861B) & 0aa3112f59.a1 (output_join.adtg 715B):
+        // cTables = count of distinct base tables (0, 1, or N), cRows = count of original rows (excluding New).
         w.Write((byte)0x03);
         w.Write((ushort)103);
         w.Write(ResultDescriptorGuid);
@@ -336,7 +339,7 @@ internal static unsafe class AdoAdtgCodec
         w.Write((ushort)data.Columns.Length);
         w.Write((ushort)data.Columns.Length);
         w.Write((ushort)0);
-        w.Write(hasBaseTable ? 1u : 0u);
+        w.Write((uint)baseTables.Count);
         w.Write(originalRowCount);
         w.Write((ushort)1); // 1 property set (DBPROPSET_ADC)
         w.Write(PropSetAdcGuid);
@@ -369,10 +372,10 @@ internal static unsafe class AdoAdtgCodec
         WritePropI4(w, 7, 50);
         WritePropI4(w, 8, 3);
 
-        // 4b. adtgTokenTableDescriptor (05) when updatable with a base table (q68-adtg.dat offset 0x010E..0x0126).
-        if (hasBaseTable)
+        // 4b. adtgTokenTableDescriptor (05) for each base table (reverse ordinal order matches output_join.adtg 0x010E..0x013F).
+        for (int t = baseTables.Count; t >= 1; t--)
         {
-            byte[] tableBody = BuildTableDescriptorBody(data.BaseTableName!, data.Columns);
+            byte[] tableBody = BuildTableDescriptorBody((ushort)t, baseTables[t - 1], data.Columns);
             w.Write(TokenTableDescriptor);
             w.Write((ushort)tableBody.Length);
             w.Write(tableBody);
@@ -388,7 +391,7 @@ internal static unsafe class AdoAdtgCodec
                 return [];
             }
 
-            byte[] colBody = BuildColumnDescriptorBody(col, (ushort)(i + 1), dbType, hasBaseTable);
+            byte[] colBody = BuildColumnDescriptorBody(col, (ushort)(i + 1), dbType, colBaseTableOrd[i], colBaseColOrd[i]);
             w.Write(TokenColumnDescriptor);
             w.Write((ushort)colBody.Length);
             w.Write(colBody);
@@ -434,7 +437,17 @@ internal static unsafe class AdoAdtgCodec
                     bool[] changedNull = new bool[data.Columns.Length];
                     for (int c = 0; c < data.Columns.Length; c++)
                     {
-                        if (row.ModifiedColumns[c])
+                        if (!row.ModifiedColumns[c])
+                        {
+                            continue;
+                        }
+                        if (row.Current[c].Type is VarType.Null or VarType.Empty)
+                        {
+                            // evidence/r-ado-stream-record-adox/ado-record-and-mspersist-edges-accdb (0aa3112f59.a1 output_upd-null.adtg 0x0224: 0a 00 30):
+                            // columns modified to Null set their bit in the second (null) presence mask with no value payload.
+                            changedNull[c] = true;
+                        }
+                        else
                         {
                             changedNonNull[c] = true;
                         }
@@ -499,7 +512,11 @@ internal static unsafe class AdoAdtgCodec
         // Header: 01 07 'T' 'G' <u32 version> 00
         if (bytes.Length < 10 || bytes[0] != TokenHeader || bytes[1] != 0x07 || bytes[2] != (byte)'T' || bytes[3] != (byte)'G')
         {
-            error = AdoObject.PersistenceFailure(AdoObject.HResultFail, AdoPersistence.InvalidSourceFormatMessage);
+            error = AdoObject.PersistenceFailure(
+                AdoObject.HResultFail,
+                bytes.Length >= 4 && bytes[0] == TokenHeader && bytes[1] == 0x07 && bytes[2] == (byte)'T' && bytes[3] == (byte)'G'
+                    ? AdoPersistence.InvalidAdtgStreamMessage
+                    : AdoPersistence.InvalidSourceFormatMessage);
             return false;
         }
         pos = 9;
@@ -523,7 +540,7 @@ internal static unsafe class AdoAdtgCodec
                     if (!sawResultDescriptor || columns.Count == 0)
                     {
                         DisposeRows(rows);
-                        error = AdoObject.PersistenceFailure(AdoObject.HResultFail, AdoPersistence.InvalidSourceFormatMessage);
+                        error = AdoObject.PersistenceFailure(AdoObject.HResultFail, AdoPersistence.InvalidAdtgStreamMessage);
                         return false;
                     }
                     data = new PersistedRecordsetData([.. columns], rows, baseTableName, isUpdatable);
@@ -669,14 +686,6 @@ internal static unsafe class AdoAdtgCodec
                         {
                             goto Invalid;
                         }
-                        if (nullMask![i])
-                        {
-                            DisposeRows(rows);
-                            error = Failure.NotModelled(
-                                "NotModelled.AdoPersistAdtgUpdateToNull",
-                                $"ADTG decode of pending update setting column '{columns[i].Name}' to Null is not recorded");
-                            return false;
-                        }
                     }
                     PersistedRow prev = rows[^1];
                     OwnedVariant[]? current = null;
@@ -686,6 +695,13 @@ internal static unsafe class AdoAdtgCodec
                         bool[] modified = new bool[columns.Count];
                         for (int i = 0; i < columns.Count; i++)
                         {
+                            if (nullMask![i])
+                            {
+                                current[i].Dispose();
+                                current[i] = OwnedVariant.Null();
+                                modified[i] = true;
+                                continue;
+                            }
                             if (!nonNullMask![i])
                             {
                                 continue;
@@ -771,32 +787,33 @@ internal static unsafe class AdoAdtgCodec
         catch
         {
             DisposeRows(rows);
-            error = AdoObject.PersistenceFailure(AdoObject.HResultFail, AdoPersistence.InvalidSourceFormatMessage);
+            error = AdoObject.PersistenceFailure(AdoObject.HResultFail, AdoPersistence.InvalidAdtgStreamMessage);
             return false;
         }
 
     Invalid:
         DisposeRows(rows);
-        error = AdoObject.PersistenceFailure(AdoObject.HResultFail, AdoPersistence.InvalidSourceFormatMessage);
+        error = AdoObject.PersistenceFailure(AdoObject.HResultFail, AdoPersistence.InvalidAdtgStreamMessage);
         return false;
     }
 
-    private static byte[] BuildColumnDescriptorBody(PersistedColumn col, ushort ordinal, ushort dbType, bool includeBaseMetadata)
+    private static byte[] BuildColumnDescriptorBody(PersistedColumn col, ushort ordinal, ushort dbType, ushort baseTableOrdinal, ushort baseColOrdinal)
     {
         using var ms = new MemoryStream(64);
         using var w = new BinaryWriter(ms, Encoding.Unicode, leaveOpen: true);
 
-        if (includeBaseMetadata && !string.IsNullOrEmpty(col.BaseTableName))
+        if (baseTableOrdinal > 0 && !string.IsNullOrEmpty(col.BaseTableName))
         {
-            // q68-adtg.dat offsets 0x0127..0x020A: presence 0xF0 emits inline base table ordinal, base column ordinal, and base column name.
+            // q68-adtg.dat offsets 0x0127..0x020A & 0aa3112f59.a1 output_join.adtg 0x0140..0x0259:
+            // presence 0xF0 emits inline base table ordinal (1-based), base column ordinal within that table (1-based), and base column name.
             string baseColName = !string.IsNullOrEmpty(col.BaseColumnName) ? col.BaseColumnName : col.Name;
             w.Write((byte)0xF0);
             w.Write((ushort)1);
             w.Write(ordinal);
             w.Write((ushort)col.Name.Length);
             w.Write(Encoding.Unicode.GetBytes(col.Name));
-            w.Write((ushort)1); // base table ordinal (1-based)
-            w.Write(ordinal);   // base column ordinal (1-based)
+            w.Write(baseTableOrdinal);
+            w.Write(baseColOrdinal);
             w.Write((ushort)baseColName.Length);
             w.Write(Encoding.Unicode.GetBytes(baseColName));
         }
@@ -1427,28 +1444,33 @@ internal static unsafe class AdoAdtgCodec
         }
     }
 
-    private static byte[] BuildTableDescriptorBody(string baseTableName, PersistedColumn[] columns)
+    private static byte[] BuildTableDescriptorBody(ushort tableOrdinal, string baseTableName, PersistedColumn[] columns)
     {
         using var ms = new MemoryStream(64);
         using var w = new BinaryWriter(ms, Encoding.Unicode, leaveOpen: true);
 
         string quoted = $"\"{baseTableName}\"";
-        w.Write((ushort)1); // table ordinal (1-based)
+        w.Write(tableOrdinal); // table ordinal (1-based)
         w.Write((ushort)quoted.Length);
         w.Write(Encoding.Unicode.GetBytes(quoted));
         w.Write((ushort)baseTableName.Length);
         w.Write(Encoding.Unicode.GetBytes(baseTableName));
         w.Write((ushort)0); // catalog name (empty)
-        w.Write((ushort)columns.Length);
 
+        ushort tableColCount = 0;
         var keyOrdinals = new List<ushort>();
         for (int i = 0; i < columns.Length; i++)
         {
-            if (columns[i].IsKeyColumn)
+            if (string.Equals(columns[i].BaseTableName, baseTableName, StringComparison.OrdinalIgnoreCase))
             {
-                keyOrdinals.Add((ushort)(i + 1));
+                tableColCount++;
+                if (columns[i].IsKeyColumn)
+                {
+                    keyOrdinals.Add((ushort)(i + 1));
+                }
             }
         }
+        w.Write(tableColCount);
         w.Write((ushort)keyOrdinals.Count);
         foreach (ushort k in keyOrdinals)
         {
@@ -1841,7 +1863,7 @@ internal static unsafe class AdoXmlPersistCodec
                     OwnedVariant[] curVals;
                     try
                     {
-                        curVals = ParseXmlUpdatedRowElement(curEl, origVals, columns);
+                        curVals = ParseXmlUpdatedRowElement(curEl, origVals, columns, rsNs);
                     }
                     catch
                     {
@@ -2083,6 +2105,7 @@ internal static unsafe class AdoXmlPersistCodec
         string wrapIndent = rowIndent + "\t";
         sb.Append(rowIndent).Append("<z:row");
         int lineBytes = (rowIndent.Length + 6) * bytesPerChar;
+        List<string>? forceNullCols = null;
         for (int i = 0; i < columns.Length; i++)
         {
             bool changed = (i < row.ModifiedColumns.Length && row.ModifiedColumns[i])
@@ -2096,10 +2119,10 @@ internal static unsafe class AdoXmlPersistCodec
             {
                 if (row.Original[i].Type is not (VarType.Null or VarType.Empty))
                 {
-                    refusal = Failure.NotModelled(
-                        "NotModelled.AdoPersistXmlUpdateToNull",
-                        $"XML persistence for updating non-null column '{columns[i].Name}' to Null is not recorded");
-                    return false;
+                    // evidence/r-ado-stream-record-adox/ado-record-and-mspersist-edges-accdb (0aa3112f59.a1 output_upd-null.xml):
+                    // updating non-null column(s) to Null emits rs:forcenull='ColA ColB'.
+                    forceNullCols ??= [];
+                    forceNullCols.Add(columns[i].Name);
                 }
                 continue;
             }
@@ -2120,6 +2143,15 @@ internal static unsafe class AdoXmlPersistCodec
                 return false;
             }
             AppendWrappedAttribute(sb, ref lineBytes, $"{columns[i].Name}='{attrVal}'", wrapIndent, bytesPerChar);
+        }
+        if (forceNullCols is { Count: > 0 })
+        {
+            string joined = string.Join(' ', forceNullCols);
+            if (!TryEscapeAttr(joined, "rs:forcenull", out string escapedNulls, out refusal))
+            {
+                return false;
+            }
+            AppendWrappedAttribute(sb, ref lineBytes, $"rs:forcenull='{escapedNulls}'", wrapIndent, bytesPerChar);
         }
         sb.Append("/>");
         return true;
@@ -2303,14 +2335,27 @@ internal static unsafe class AdoXmlPersistCodec
         }
     }
 
-    private static OwnedVariant[] ParseXmlUpdatedRowElement(XElement curEl, OwnedVariant[] origVals, List<PersistedColumn> columns)
+    private static OwnedVariant[] ParseXmlUpdatedRowElement(XElement curEl, OwnedVariant[] origVals, List<PersistedColumn> columns, XNamespace rsNs)
     {
         OwnedVariant[] curVals = AdoAdtgCodec.CloneVariants(origVals);
         try
         {
+            HashSet<string>? forceNullSet = null;
+            if ((string?)curEl.Attribute(rsNs + "forcenull") is { Length: > 0 } forceNullText)
+            {
+                forceNullSet = new HashSet<string>(
+                    forceNullText.Split(' ', StringSplitOptions.RemoveEmptyEntries),
+                    StringComparer.OrdinalIgnoreCase);
+            }
             for (int i = 0; i < columns.Count; i++)
             {
                 PersistedColumn col = columns[i];
+                if (forceNullSet is not null && forceNullSet.Contains(col.Name))
+                {
+                    curVals[i].Dispose();
+                    curVals[i] = OwnedVariant.Null();
+                    continue;
+                }
                 XAttribute? attr = curEl.Attribute(col.Name);
                 if (attr is null)
                 {

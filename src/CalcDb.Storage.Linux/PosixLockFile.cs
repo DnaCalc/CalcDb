@@ -23,14 +23,53 @@ public sealed class PosixLockFile : ICompanionLockFile
 {
     public const ulong SlotLockBase = CompanionLockOffsets.SlotLockBase;
 
-    /// <summary>CalcDb-to-CalcDb multi-process per-page edit/write lock base (<see cref="PageLockBase"/> + pageNumber, 1 byte exclusive; W-12).</summary>
+    /// <summary>1-byte per-slot row-locking mode marker base (<c>0x1000_0100 + (slot - 1)</c>; <c>II-09 §20</c>, <c>P0.7</c>).</summary>
+    public const ulong RowLockModeMarkerBase = CompanionLockOffsets.RowLockModeMarkerBase;
+
+    /// <summary>
+    /// ACE 16 page- and row-lock band base (<c>0x2000_0000</c>; <c>II-09 §20</c>, <c>P0.7</c>):
+    /// page-mode lock <c>0x2000_0000 + (p &lt;&lt; 9) + 1</c> len <c>257</c>; row-mode lock <c>0x2000_0000 + (p &lt;&lt; 9) + 1 + r</c> len <c>1</c>.
+    /// </summary>
     public const ulong PageLockBase = CompanionLockOffsets.PageLockBase;
+
+    /// <summary>Length in bytes of an ACE 16 page-mode edit / <c>BeginTrans UPDATE</c> lock (<c>257</c>; <c>II-09 §20</c>, <c>P0.7</c>).</summary>
+    public const ulong PageLockLength = CompanionLockOffsets.PageLockLength;
 
     /// <summary>Per-slot table-open read lock base (<c>0x4000_0000 + (tableDefPage &lt;&lt; 9) + slot</c>; mirrors Windows <c>LockFile</c>).</summary>
     public const ulong TableReadLockBase = CompanionLockOffsets.TableReadLockBase;
 
     /// <summary>Per-slot table-open write-intent lock base (<c>0x5000_0000 + (tableDefPage &lt;&lt; 9) + slot</c>; mirrors Windows <c>LockFile</c>).</summary>
     public const ulong TableWriteIntentLockBase = CompanionLockOffsets.TableWriteIntentLockBase;
+
+    /// <summary>Per-slot <c>dbDenyWrite</c> table lock base (<c>0x6000_0000 + (tableDefPage &lt;&lt; 9) + slot</c>; mirrors Windows <c>LockFile</c>).</summary>
+    public const ulong TableDenyWriteLockBase = CompanionLockOffsets.TableDenyWriteLockBase;
+
+    /// <summary>Length in bytes of an ACE 16 <c>dbDenyRead</c> / DDL exclusive table lock (<c>257</c>; mirrors Windows <c>LockFile</c>).</summary>
+    public const ulong TableExclusiveRangeLength = CompanionLockOffsets.TableExclusiveRangeLength;
+
+    /// <summary>Split-band page threshold (<c>524,288</c>; A-04 §4.3, <c>D-LARGE-4</c>).</summary>
+    public const ulong HighBandThresholdPage = CompanionLockOffsets.HighBandThresholdPage;
+
+    /// <summary>Maximum lockable 0-based page number (<c>16,777,215 = 0x00FF_FFFF</c>; A-04 §4.3).</summary>
+    public const ulong MaxLockablePageNumber = CompanionLockOffsets.MaxLockablePageNumber;
+
+    /// <summary>Transient exclusive Phase 1 seal coordination mutex (<c>0x6000_0003</c>; A-04 §4.3).</summary>
+    public const ulong LargeFileSealMutexOffset = CompanionLockOffsets.LargeFileSealMutexOffset;
+
+    /// <summary>Per-slot CalcDb identity sentinel base (<c>0x6000_0100 + slot</c>; A-04 §4.3).</summary>
+    public const ulong CalcDbIdentitySentinelBase = CompanionLockOffsets.CalcDbIdentitySentinelBase;
+
+    /// <summary>64-bit high-band page/row lock base (<c>0x0001_0000_0000</c>; A-04 §4.3).</summary>
+    public const ulong PageLockHighBandBase = CompanionLockOffsets.PageLockHighBandBase;
+
+    /// <summary>64-bit high-band table-open read lock base (<c>0x0005_0000_0000</c>; A-04 §4.3).</summary>
+    public const ulong TableReadLockHighBandBase = CompanionLockOffsets.TableReadLockHighBandBase;
+
+    /// <summary>64-bit high-band table-open write-intent lock base (<c>0x0007_0000_0000</c>; A-04 §4.3).</summary>
+    public const ulong TableWriteIntentLockHighBandBase = CompanionLockOffsets.TableWriteIntentLockHighBandBase;
+
+    /// <summary>64-bit high-band <c>dbDenyWrite</c> table lock base (<c>0x0009_0000_0000</c>; A-04 §4.3).</summary>
+    public const ulong TableDenyWriteLockHighBandBase = CompanionLockOffsets.TableDenyWriteLockHighBandBase;
 
     public const int RecordBytes = CompanionLockOffsets.RecordBytes;
     public const int NameBytes = CompanionLockOffsets.NameBytes;
@@ -39,6 +78,16 @@ public sealed class PosixLockFile : ICompanionLockFile
     public const int MaxSlots = CompanionLockOffsets.MaxSlots;
 
     private const int MaxJoinRetries = 64;
+    private const int MaxSealWaitRetries = 32;
+
+    public static bool IsHighBandPage(ulong pageNumber) =>
+        CompanionLockOffsets.IsHighBandPage(pageNumber);
+
+    public static ulong CalcDbIdentitySentinelOffset(int slot) =>
+        CompanionLockOffsets.CalcDbIdentitySentinelOffset(slot);
+
+    public static ulong RowLockModeMarkerOffset(int slot) =>
+        CompanionLockOffsets.RowLockModeMarkerOffset(slot);
 
     public static ulong TableReadLockOffset(ulong tableDefPage, int slot) =>
         CompanionLockOffsets.TableReadLockOffset(tableDefPage, slot);
@@ -46,22 +95,30 @@ public sealed class PosixLockFile : ICompanionLockFile
     public static ulong TableWriteIntentLockOffset(ulong tableDefPage, int slot) =>
         CompanionLockOffsets.TableWriteIntentLockOffset(tableDefPage, slot);
 
+    public static ulong TableDenyWriteLockOffset(ulong tableDefPage, int slot) =>
+        CompanionLockOffsets.TableDenyWriteLockOffset(tableDefPage, slot);
+
     public static ulong TableExclusiveRangeOffset(ulong tableDefPage) =>
         CompanionLockOffsets.TableExclusiveRangeOffset(tableDefPage);
 
     public static ulong PageLockOffset(ulong pageNumber) =>
         CompanionLockOffsets.PageLockOffset(pageNumber);
 
+    public static ulong RowLockOffset(ulong pageNumber, int rowIndex) =>
+        CompanionLockOffsets.RowLockOffset(pageNumber, rowIndex);
+
     private readonly PosixFile _file;
     private readonly PosixLockReceipt _slotLock;
+    private readonly PosixLockReceipt _identitySentinelLock;
     private int _disposed;
 
-    private PosixLockFile(string path, PosixFile file, int slot, PosixLockReceipt slotLock)
+    private PosixLockFile(string path, PosixFile file, int slot, PosixLockReceipt slotLock, PosixLockReceipt identitySentinelLock)
     {
         Path = path;
         _file = file;
         Slot = slot;
         _slotLock = slotLock;
+        _identitySentinelLock = identitySentinelLock;
     }
 
     public string Path { get; }
@@ -251,24 +308,56 @@ public sealed class PosixLockFile : ICompanionLockFile
         }
         ulong extent = _file.GetExtent();
         int maxReadableSlots = (int)Math.Min((ulong)MaxSlots, extent / RecordBytes);
-        for (int slot = 1; slot <= maxReadableSlots; slot++)
+        // Probe strongest table lock band first (0x6000 dbDenyWrite -> 0x5000 write-intent -> 0x4000 read-open)
+        // so a peer holding dbDenyWrite or RW open is never masked by a lower-slot read-only reader (II-09 §20).
+        for (int band = 0; band < 3; band++)
         {
-            if (slot == Slot)
+            for (int slot = 1; slot <= maxReadableSlots; slot++)
             {
-                continue;
-            }
-            PosixLockReceipt probe = _file.TryLock(TableReadLockOffset(tableDefPage, slot), 1, exclusive: true, wait: false);
-            if (probe.Outcome == PosixLockOutcome.Granted)
-            {
-                _file.Unlock(probe);
-                continue;
-            }
-            if (probe.Outcome == PosixLockOutcome.Denied && TryReadSlotRecord(slot, out user, out machine))
-            {
-                return true;
+                if (slot == Slot)
+                {
+                    continue;
+                }
+                ulong offset = band switch
+                {
+                    0 => TableDenyWriteLockOffset(tableDefPage, slot),
+                    1 => TableWriteIntentLockOffset(tableDefPage, slot),
+                    _ => TableReadLockOffset(tableDefPage, slot),
+                };
+                PosixLockReceipt probe = _file.TryLock(offset, 1, exclusive: true, wait: false);
+                if (probe.Outcome == PosixLockOutcome.Granted)
+                {
+                    _file.Unlock(probe);
+                    continue;
+                }
+                if (probe.Outcome == PosixLockOutcome.Denied && TryReadSlotRecord(slot, out user, out machine))
+                {
+                    return true;
+                }
             }
         }
         return false;
+    }
+
+    /// <inheritdoc />
+    public bool IsSlotHeldByCalcDb(int slot)
+    {
+        if (Volatile.Read(ref _disposed) != 0 || slot < 1 || slot > MaxSlots)
+        {
+            return false;
+        }
+        if (slot == Slot)
+        {
+            return true;
+        }
+        ulong offset = CalcDbIdentitySentinelOffset(slot);
+        PosixLockReceipt probe = _file.TryLock(offset, 1, exclusive: false, wait: false);
+        if (probe.Outcome == PosixLockOutcome.Granted)
+        {
+            _file.Unlock(probe);
+            return false;
+        }
+        return probe.Outcome == PosixLockOutcome.Denied;
     }
 
     /// <summary>
@@ -380,15 +469,53 @@ public sealed class PosixLockFile : ICompanionLockFile
 
             if (!unlinkedRace && !hardError)
             {
+                // A-04 §4.3, T-LARGE-18: bounded retry across transient Phase 1 0x6000_0003 seal serialization.
+                for (int waitAttempt = 0; waitAttempt < MaxSealWaitRetries; waitAttempt++)
+                {
+                    PosixLockReceipt sealProbe = file.TryLock(LargeFileSealMutexOffset, 1, exclusive: false, wait: false);
+                    if (sealProbe.Outcome == PosixLockOutcome.Granted)
+                    {
+                        file.Unlock(sealProbe);
+                        break;
+                    }
+                    if (sealProbe.Outcome != PosixLockOutcome.Denied)
+                    {
+                        break;
+                    }
+                    if (waitAttempt < 4)
+                    {
+                        Thread.Yield();
+                    }
+                    else
+                    {
+                        Thread.Sleep(1);
+                    }
+                }
+
                 for (int slot = 1; slot <= MaxSlots; slot++)
                 {
+                    // A-04 §4.3: acquire per-slot CalcDb identity sentinel (0x6000_0100 + slot) BEFORE slot lock (0x1000_0000 + slot).
+                    PosixLockReceipt identityReceipt = file.TryLock(CalcDbIdentitySentinelOffset(slot), 1, exclusive: true, wait: false);
+                    if (identityReceipt.Outcome == PosixLockOutcome.Denied)
+                    {
+                        continue;
+                    }
+                    if (identityReceipt.Outcome != PosixLockOutcome.Granted)
+                    {
+                        hardError = true;
+                        hardErrno = identityReceipt.NativeError ?? -1;
+                        break;
+                    }
+
                     PosixLockReceipt receipt = file.TryLock(SlotLockBase + (ulong)slot, 1, exclusive: true, wait: false);
                     if (receipt.Outcome == PosixLockOutcome.Denied)
                     {
+                        file.Unlock(identityReceipt);
                         continue;
                     }
                     if (receipt.Outcome != PosixLockOutcome.Granted)
                     {
+                        file.Unlock(identityReceipt);
                         hardError = true;
                         hardErrno = receipt.NativeError ?? -1;
                         break;
@@ -399,6 +526,7 @@ public sealed class PosixLockFile : ICompanionLockFile
                     if (!PathMatchesInode(path, file.Identity))
                     {
                         file.Unlock(receipt);
+                        file.Unlock(identityReceipt);
                         unlinkedRace = true;
                         break;
                     }
@@ -407,12 +535,14 @@ public sealed class PosixLockFile : ICompanionLockFile
                     TransferReceipt written = file.WriteAt((ulong)((slot - 1) * RecordBytes), record);
                     if (written.Status != TransferStatus.Complete || written.ProvenPrefixBytes < RecordBytes)
                     {
+                        // Strict unlock order (A-04 §4.3): unlock 0x1000_0000 + slot BEFORE 0x6000_0100 + slot.
                         file.Unlock(receipt);
+                        file.Unlock(identityReceipt);
                         file.Dispose();
                         nativeError = written.NativeError ?? -1;
                         return null;
                     }
-                    return new PosixLockFile(path, file, slot, receipt);
+                    return new PosixLockFile(path, file, slot, receipt, identityReceipt);
                 }
             }
 
@@ -547,7 +677,9 @@ public sealed class PosixLockFile : ICompanionLockFile
             return;
         }
 
+        // Strict unlock order (A-04 §4.3, T-LARGE-18): unlock 0x1000_0000 + slot BEFORE 0x6000_0100 + slot.
         _file.Unlock(_slotLock);
+        _file.Unlock(_identitySentinelLock);
         PosixLockReceipt allSlots = _file.TryLock(SlotLockBase, (ulong)(MaxSlots + 1), exclusive: true, wait: false);
         if (allSlots.Outcome == PosixLockOutcome.Granted)
         {

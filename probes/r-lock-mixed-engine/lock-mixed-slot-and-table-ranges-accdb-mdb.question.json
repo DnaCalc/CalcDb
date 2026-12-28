@@ -1,0 +1,46 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-lock-mixed-engine/lock-mixed-slot-and-table-ranges-accdb-mdb",
+  "bookRefs": [
+    "P0.7",
+    "II-09 §20",
+    "R-LOCK-2",
+    "RO-NATIVE",
+    "RO-PAIR"
+  ],
+  "description": "Multi-process ACE 16 byte-range lock ground truth on BOTH ACCDB (.laccdb) and Jet 4 MDB (.ldb) across [0, 2^62) distinguishing shared vs exclusive holders: exact MSysObjects.Id TDEF pages and row Bookmark data pages, 3 concurrent processes (slots 1, 2, 3) + slot-2 release & slot reuse by proc 4, shared OpenRecordset table locks on T and U across slots 1..3, pessimistic Edit and BeginTrans UPDATE locks under ADO Page mode (0) vs Row mode (1), dbDenyWrite / dbDenyRead / ALTER TABLE DDL locks, plus ACE + CalcDb concurrent shared-open slot observation.",
+  "callerSurface": "mixed-lock-multiprocess/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "nativeApiProbe",
+    "modules"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "accdb",
+      "fileName": "r-lock-3-4-txn-main-accdb.accdb",
+      "sha256": "d13aa3a9aa41e0498f91377b1d936ddef59367392f9827944b37c17c0a7a6a44",
+      "length": 290816,
+      "provenance": "r-lock-3-4-txn.create-main-accdb.db5b43c583.a1 qk1-db5b43c583ceb22b806e9d627e0921a2e15d06f9284f9dd4fd5a368f02b1d490 output:r-lock-3-4-txn-main-accdb.accdb"
+    },
+    {
+      "role": "mdb",
+      "fileName": "r-lock-3-4-txn-main-mdb.mdb",
+      "sha256": "ea5a85d97d5e9b2690100863d6786ac1e43dbc91af7431dd8825b94f621ea490",
+      "length": 196608,
+      "provenance": "r-lock-3-4-txn.create-main-mdb.737b551d98.a1 qk1-737b551d98d73c40595a7fa94e8c53f6d00bcb84010fa33559c053bbe5edefd1 output:r-lock-3-4-txn-main-mdb.mdb"
+    }
+  ],
+  "program": [
+    {
+      "op": "nativeApiProbe",
+      "surface": "mixed-lock",
+      "scenario": "slot-and-table-ranges"
+    },
+    {
+      "op": "observeModules",
+      "label": "after-slot-and-table-ranges"
+    }
+  ]
+}

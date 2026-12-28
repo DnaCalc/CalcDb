@@ -425,4 +425,47 @@ public static unsafe class RelationalOrder
                 return false;
         }
     }
+
+    /// <summary>
+    /// Decodes a 42-byte <c>VT_ARRAY|VT_UI1</c> <c>DATETIME2</c> (<see cref="ExtendedDateTimeValue"/>) payload.
+    /// </summary>
+    internal static bool TryReadExtendedDateTimePayload(in NativeVariant v, out ExtendedDateTimeValue dt2)
+    {
+        dt2 = default;
+        if (v.Vt != (ushort)(VarType.Array | VarType.UI1) || v.Pointer == 0)
+        {
+            return false;
+        }
+        if (!SafeArrays.TryGetShape(v.Pointer, out (int Lower, int Count)[] shape, out _, out _)
+            || shape.Length != 1
+            || shape[0].Count != ExtendedDateTimeCodec.PayloadBytes)
+        {
+            return false;
+        }
+        ReadOnlySpan<byte> bytes = new(SafeArrays.ElementPointer(v.Pointer, shape[0].Lower), ExtendedDateTimeCodec.PayloadBytes);
+        return ExtendedDateTimeCodec.TryDecode(bytes, out dt2);
+    }
+
+    /// <summary>
+    /// Compare two <c>DATETIME2</c> values (42-byte <c>VT_ARRAY|VT_UI1</c> payload or <c>Null</c>) chronologically
+    /// (<c>evidence/r-access-udf-context/domain-functions-complex-and-types-accdb</c> <c>b2-domain-complex-types.a1.json</c>
+    /// calls 215, 219, 310, 314: <c>DMin</c>/<c>DMax</c> rank <c>DATETIME2</c> chronologically rather than by US text order).
+    /// </summary>
+    public static bool TryCompareExtendedDateTime(in NativeVariant a, in NativeVariant b, out int order)
+    {
+        order = 0;
+        bool aNull = a.Vt == (ushort)VarType.Null, bNull = b.Vt == (ushort)VarType.Null;
+        if (aNull || bNull)
+        {
+            order = aNull == bNull ? 0 : aNull ? -1 : 1;
+            return true;
+        }
+        if (!TryReadExtendedDateTimePayload(a, out ExtendedDateTimeValue dtA)
+            || !TryReadExtendedDateTimePayload(b, out ExtendedDateTimeValue dtB))
+        {
+            return false;
+        }
+        order = dtA.CompareTo(dtB);
+        return true;
+    }
 }

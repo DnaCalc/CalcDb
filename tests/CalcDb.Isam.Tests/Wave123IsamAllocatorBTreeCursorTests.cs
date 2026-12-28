@@ -110,7 +110,7 @@ public sealed unsafe class Wave123IsamAllocatorBTreeCursorTests
     }
 
     [Fact]
-    public void PageAllocator_TryPromoteInlineToReference_preserves_reservedBlockPages_and_refuses_targetBlock_above_zero()
+    public void PageAllocator_TryPromoteInlineToReference_preserves_reservedBlockPages_and_promotes_targetBlock_above_zero()
     {
         // Case A: skipFreePages (_reservedBlockPages) must NOT be re-marked free in the promoted 0x05 bitmap!
         {
@@ -142,7 +142,8 @@ public sealed unsafe class Wave123IsamAllocatorBTreeCursorTests
             Assert.True(IsBitmapBitSet(bmpBytes, 18));
         }
 
-        // Case B: allocPage >= perBitmap (targetBlock > 0) must refuse explicitly rather than corrupting targetBlock / dropping block 0!
+        // Case B: allocPage >= perBitmap (targetBlock > 0) now promotes inline Page 1 to 69-byte Type 0x01
+        // creating valid 0x05 bitmaps for BOTH block 0 and block 1 (evidence/r-q114-engine-edges/global-map-multiblock-promotion-accdb d1e84b9e43.a1.json).
         {
             uint perBitmap = (uint)((PageSize - D.Map.BitmapPageBodyOffset) * 8); // 32736
             byte[] image = BuildBaseDatabaseImage(pageCount: 16);
@@ -159,10 +160,37 @@ public sealed unsafe class Wave123IsamAllocatorBTreeCursorTests
 
             var allocator = new PageAllocator(cache, D, extentPages: perBitmap);
             var edits = new List<PageEdit>();
-            Assert.False(allocator.TryAllocate(overlay, edits, out _, out string? err));
-            Assert.Contains("NotModelled.GlobalMap.MultiBlockInlinePromotion", err, StringComparison.Ordinal);
-            Assert.Empty(edits);
-            Assert.False(allocator.PromotedOrExtendedGlobalMap);
+            Assert.True(allocator.TryAllocate(overlay, edits, out uint allocPage, out string? err), err);
+            Assert.Equal(perBitmap, allocPage);
+            Assert.True(allocator.PromotedOrExtendedGlobalMap);
+            Assert.Equal(perBitmap + 3UL, allocator.ExtentPages);
+
+            PageEdit bmp0Edit = Assert.Single(edits, e => e.Page == perBitmap + 1);
+            PageEdit bmp1Edit = Assert.Single(edits, e => e.Page == perBitmap + 2);
+            byte[] bmp0 = new byte[PageSize];
+            byte[] bmp1 = new byte[PageSize];
+            bmp0Edit.Delta.Apply(bmp0);
+            bmp1Edit.Delta.Apply(bmp1);
+            Assert.Equal(0x05, bmp0[0]);
+            Assert.Equal(0x05, bmp1[0]);
+            Assert.False(IsBitmapBitSet(bmp0, 0));
+            Assert.False(IsBitmapBitSet(bmp0, (int)perBitmap - 1));
+            Assert.False(IsBitmapBitSet(bmp1, 0), "allocPage must be cleared in block 1 bitmap.");
+            Assert.False(IsBitmapBitSet(bmp1, 1), "block 0 bitmap page must be cleared in block 1 bitmap.");
+            Assert.False(IsBitmapBitSet(bmp1, 2), "block 1 bitmap page must be cleared in block 1 bitmap.");
+            Assert.True(IsBitmapBitSet(bmp1, 3), "next page perBitmap+3 must be free in block 1 bitmap.");
+
+            PageEdit page1Edit = Assert.Single(edits, e => e.Page == D.Map.GlobalMapPage);
+            byte[] page1After = image.AsSpan(1 * PageSize, PageSize).ToArray();
+            page1Edit.Delta.Apply(page1After);
+            var slot0 = DataPages.CheckedSlot(page1After, D.Map.GlobalFreeSlot, D, out string? slotErr)!.Value;
+            Assert.Null(slotErr);
+            Assert.Equal(69, slot0.Length);
+            MapDeclaration decl = MapDeclaration.Decode(page1After.AsSpan(slot0.Start, slot0.Length), D, out string? declErr)!;
+            Assert.Null(declErr);
+            Assert.False(decl.IsInline);
+            Assert.Equal(perBitmap + 1, decl.BitmapPages[0]);
+            Assert.Equal(perBitmap + 2, decl.BitmapPages[1]);
         }
 
         // Case C: TryAllocateNewBitmapBlock also preserves _reservedBlockPages (skipFreePages) in newly allocated block 1.
@@ -507,14 +535,15 @@ public sealed unsafe class Wave123IsamAllocatorBTreeCursorTests
     }
 
     [Fact]
-    public void RowWriter_UnlinkEmptyIndexLeaf_refuses_nonRoot_interior_singleChild_underflow_without_writing_zero_fence_page()
+    public void RowWriter_UnlinkEmptyIndexLeaf_retains_nonRoot_interior_singleChild_as_zero_fence_page()
     {
         // Construct a minimal valid 3-level B-tree:
         //   Root (page 10, 0x03 L2) -> [interiorA (page 11, 0x03 L1), interiorB (page 12, 0x03 L1)]
         //   interiorA (page 11, 0x03 L1) -> [leaf1 (page 13, 0x04, 1 entry: key 10), leaf2 (page 14, 0x04, 1 entry: key 20)]
         //   interiorB (page 12, 0x03 L1) -> [leaf3 (page 15, 0x04, 1 entry: key 30), leaf4 (page 16, 0x04, 1 entry: key 40)]
         // Deleting key 10 empties leaf1 and leaves non-root interiorA with childCount == 1:
-        // CompileDelete MUST refuse with NotModelled.Index.NonRootInteriorSingleChildUnderflow!
+        // per evidence/r-q114-engine-edges/index-interior-underflow-accdb (f9c896d211.a1.json),
+        // CompileDelete retains non-root interiorA as a valid 0-fence L1 page pointing to sole child leaf2.
         const uint tdefPage = 4;
         const uint mapPage = 5;
         const uint dataPage = 6;
@@ -586,9 +615,44 @@ public sealed unsafe class Wave123IsamAllocatorBTreeCursorTests
         var writer = new SameWidthWriter(footprints);
         MutationSemantics sem = MutationSemantics.Compile("T", table, null, NoRules.Instance, D.IndexDescriptor);
 
+        // Deleting key 10 empties leaf1 and leaves non-root interiorA with childCount == 1:
+        // per evidence/r-q114-engine-edges/index-interior-underflow-accdb (f9c896d211.a1.json),
+        // CompileDelete succeeds, writes interiorA as a valid 0-fence Level=1 interior (TailChild=leaf2),
+        // unowns/releases leaf1, and preserves ordered scan [20, 30, 40].
         CompiledChange compiled = writer.CompileDelete(sem, new RowId(dataPage, 0));
-        Assert.Null(compiled.Change);
-        Assert.Contains("NotModelled.Index.NonRootInteriorSingleChildUnderflow", compiled.NotWritten, StringComparison.Ordinal);
+        Assert.NotNull(compiled.Change);
+        Assert.Null(compiled.NotWritten);
+        PhysicalChange change = compiled.Change!;
+        Assert.Contains(leaf1, change.ReleasedAtClose);
+        Assert.Contains(new LockResource(leaf1, LockPurpose.IndexLeaf), change.Footprint);
+
+        using (PrivateOverlay ov = cache.CreateOverlay(LockerA))
+        {
+            foreach (PageEdit pe in change.Edits)
+            {
+                Assert.True(ov.Edit(pe.Page, pe.Delta).Succeeded);
+            }
+            PublicationOutcome pub = cache.Publish(ov, file);
+            Assert.True(pub.Succeeded, pub.Failure);
+        }
+
+        byte[] afterBytes = file.Snapshot();
+        IndexPage afterInteriorA = IndexPages.Decode(afterBytes.AsSpan((int)interiorA * PageSize, PageSize), D, out string? decErr)!;
+        Assert.Null(decErr);
+        Assert.False(afterInteriorA.IsLeaf);
+        Assert.Equal(1, afterInteriorA.Level);
+        Assert.Equal(0, afterInteriorA.Count);
+        Assert.Equal(leaf2, afterInteriorA.TailChild);
+        Assert.Equal(0u, afterInteriorA.PreviousPeer);
+        Assert.Equal(interiorB, afterInteriorA.NextPeer);
+
+        var nav = new IndexNavigator(cache, D, table.PhysicalIndexes[0], tdefPage);
+        var scannedRows = new List<RowId>();
+        for (IndexPosition? p = nav.First(); p is { } cur; p = nav.Next(cur))
+        {
+            scannedRows.Add(cur.Row);
+        }
+        Assert.Equal([new RowId(dataPage, 1), new RowId(dataPage, 2), new RowId(dataPage, 3)], scannedRows);
     }
 
     // -------------------------------------------------------------------------

@@ -186,6 +186,9 @@ public sealed unsafe class Wave77ComAdoDaoFixesTests : ComManagedTestBase
 
             opTcs.SetResult(new AdoRecordsetObject.AsyncExecuteOutcome(null, providerErr, null, Canceled: false));
             op.CompletionRequested = true;
+            // evidence/r-ado-async-pumped (P0.3): ExecuteComplete(5) delivers via STA completion callback while
+            // retaining the pending provider failure for the next poll, then unwedging Connection.State == 1.
+            rsAsync.OnStaAsyncExecuteCompleted(op);
             bool polled = rsAsync.TryPollAsyncExecute(out bool stillExecuting, out Failure? pollFail);
             Assert.False(polled);
             Assert.False(stillExecuting);

@@ -601,7 +601,7 @@ public sealed unsafe class Wave190R101LocalesComAndR103Lock5Tests : ComManagedTe
         int createVersion,
         string ext)
     {
-        // Gate 4 Findings #3 & #5: verify dedicated database lock-mode sentinel band (0x6000_0000..0x6000_0002),
+        // Verify ACE 16 II-09 §20 row-lock mode marker band (0x1000_0100 + (slot - 1)),
         // concurrent IsDatabaseRowLockModeActive() stability in page mode, and direct Connection.cs external
         // page-lock conflict attribution (DAO-first page-mode -> user/machine vs ADO-first row-mode -> bare).
         string path = TempPath(ext);
@@ -636,7 +636,7 @@ public sealed unsafe class Wave190R101LocalesComAndR103Lock5Tests : ComManagedTe
         {
             Assert.NotNull(extPeer);
             Assert.Null(joinErr);
-            LockReceipt extLock = extPeer!.File.Lock(LockFile.PageLockOffset(dataPage), 1, exclusive: true, failImmediately: true);
+            LockReceipt extLock = extPeer!.File.Lock(LockFile.PageLockOffset(dataPage), LockFile.PageLockLength, exclusive: true, failImmediately: true);
             Assert.Equal(LockOutcome.Granted, extLock.Outcome);
             try
             {
@@ -662,7 +662,7 @@ public sealed unsafe class Wave190R101LocalesComAndR103Lock5Tests : ComManagedTe
         {
             Assert.NotNull(extPeer);
             Assert.Null(joinErr);
-            LockReceipt extLock = extPeer!.File.Lock(LockFile.PageLockOffset(dataPage), 1, exclusive: true, failImmediately: true);
+            LockReceipt extLock = extPeer!.File.Lock(LockFile.PageLockOffset(dataPage), LockFile.PageLockLength, exclusive: true, failImmediately: true);
             Assert.Equal(LockOutcome.Granted, extLock.Outcome);
             try
             {

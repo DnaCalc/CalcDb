@@ -205,8 +205,9 @@ public sealed unsafe class AdoSessionBookMetaTests
                 AssertError(Call(recc, "Open", new Dispatch(cmd), new Dispatch(cn)), unchecked((int)0x800A0CB3), "ADODB.Record", expectedHelpContext: 1240648u, expectedInfoGuid: IidRecord);
                 Assert.Equal(0, Get(recc, "State"));
 
-                // r-oledb-odbc/stream-record-from-row #15 (open Recordset), #19 (Mode=1 after failed Open(rs); unrecorded before).
-                Assert.Equal(CalcDb.Com.Com.HResults.E_NOTIMPL, TryGet(recr, "Mode").Failure!.Value.Scode);
+                // r-oledb-odbc/stream-record-from-row #15/#19 & evidence/r-ado-stream-record-adox/ado-record-and-mspersist-edges-accdb
+                // (0aa3112f59.a1 seq 17, 33-35): initial Mode is 0 (adModeUnknown), becoming 1 after failed Open(rs).
+                Assert.Equal(0, Get(recr, "Mode"));
                 AssertError(Call(recr, "Open", new Dispatch(rs)), unchecked((int)0x800A0CB3), "ADODB.Record", expectedHelpContext: 1240648u, expectedInfoGuid: IidRecord);
                 Assert.Equal(0, Get(recr, "State"));
                 Assert.Equal(1, Get(recr, "Mode"));

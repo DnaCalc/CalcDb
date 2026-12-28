@@ -558,8 +558,14 @@ public sealed class IndexEntryInsert(byte[] newEntry, FormatDescriptor d) : IPag
     }
 
     /// <summary>Complete leaf entry: encoded key followed by big-endian 3-byte page number and 1-byte row slot (II-05 §2).</summary>
-    public static byte[] EncodeEntry(byte[] key, RowId root) =>
-        [.. key, (byte)(root.Page >> 16), (byte)(root.Page >> 8), (byte)root.Page, root.Row];
+    public static byte[] EncodeEntry(byte[] key, RowId root)
+    {
+        if (root.Page > LargeFileMode.LargeFileMaxPageNumber)
+        {
+            throw new InvalidOperationException($"Index leaf entry data page {root.Page} exceeds 24-bit ceiling {LargeFileMode.LargeFileMaxPageNumber} (0x00FF_FFFF; A-04 §4.1).");
+        }
+        return [.. key, (byte)(root.Page >> 16), (byte)(root.Page >> 8), (byte)root.Page, root.Row];
+    }
 
     [SkipLocalsInit]
     internal static bool TryScanBoundaries(
@@ -945,7 +951,7 @@ public sealed class IndexEntryInsert(byte[] newEntry, FormatDescriptor d) : IPag
         matchedRow = default;
         IndexPageRules r = d.IndexPage;
         Span<int> ends = stackalloc int[StackBoundaryEntries];
-        var visited = new VisitedSet<uint>(stackalloc uint[16], 1_000_000);
+        var visited = new VisitedSet<uint>(stackalloc uint[16], (int)LargeFileMode.LargeFileMaxPages);
         visited.Add(startLeaf);
         uint page = nextPeer;
         while (page != 0)
@@ -1729,9 +1735,9 @@ public sealed class TableDefCountsDelta(int rowCountDelta, uint? autoNumberFloor
             return true;
         }
         long nextRows = (long)t.RowCount.Read(firstPage) + rowCountDelta;
-        if (nextRows < 0 || nextRows > uint.MaxValue)
+        if (nextRows < 0 || nextRows > LargeFileMode.MaxRowsPerTable)
         {
-            failure = $"TableDef RowCount delta {rowCountDelta} moves count out of range ({nextRows})";
+            failure = $"TableDef RowCount delta {rowCountDelta} moves count out of range ({nextRows}; max {LargeFileMode.MaxRowsPerTable}, A-04 D-LARGE-6)";
             return false;
         }
         for (int i = 0; i < incrementUniqueEntryCounts.Count; i++)
@@ -1742,11 +1748,6 @@ public sealed class TableDefCountsDelta(int rowCountDelta, uint? autoNumberFloor
             if (idx < 0 || w0Off < 0 || w1Off < 0 || w0Off + 4 > d.PageSize || w1Off + 4 > d.PageSize)
             {
                 failure = $"physical index {idx} counter at logical offset {w1Off} does not lie on the TableDef's first page";
-                return false;
-            }
-            if (BinaryPrimitives.ReadUInt32LittleEndian(firstPage.Slice((int)w1Off, 4)) == uint.MaxValue)
-            {
-                failure = $"physical index {idx} UniqueEntryCount overflows uint";
                 return false;
             }
         }
@@ -1806,12 +1807,8 @@ public sealed class TableDefCountsDelta(int rowCountDelta, uint? autoNumberFloor
             int idx = incrementUniqueEntryCounts[i];
             int w1Off = t.RealIndexRecordsOffset + (idx * t.RealIndexRecordBytes) + ix.UniqueEntryCount.Offset;
             uint curW1 = BinaryPrimitives.ReadUInt32LittleEndian(firstPage.Slice(w1Off, 4));
-            if (curW1 == uint.MaxValue)
-            {
-                failure = $"physical index {idx} UniqueEntryCount overflows uint";
-                return false;
-            }
-            BinaryPrimitives.WriteUInt32LittleEndian(firstPage.Slice(w1Off, 4), curW1 + 1U);
+            uint nextW1 = curW1 >= LargeFileMode.MaxRowsPerTable ? (uint)LargeFileMode.MaxRowsPerTable : curW1 + 1U;
+            BinaryPrimitives.WriteUInt32LittleEndian(firstPage.Slice(w1Off, 4), nextW1);
         }
         return true;
     }
@@ -1848,9 +1845,9 @@ public sealed class TableDefCountsDelta(int rowCountDelta, uint? autoNumberFloor
             }
         }
         long nextRows = (long)t.RowCount.Read(firstPage) + rowCountDelta;
-        if (nextRows < 0 || nextRows > uint.MaxValue)
+        if (nextRows < 0 || nextRows > LargeFileMode.MaxRowsPerTable)
         {
-            failure = $"TableDef RowCount delta {rowCountDelta} moves count out of range ({nextRows})";
+            failure = $"TableDef RowCount delta {rowCountDelta} moves count out of range ({nextRows}; max {LargeFileMode.MaxRowsPerTable}, A-04 D-LARGE-6)";
             return false;
         }
         for (int i = 0; i < incrementUniqueEntryCounts.Count; i++)
@@ -1861,13 +1858,6 @@ public sealed class TableDefCountsDelta(int rowCountDelta, uint? autoNumberFloor
             if (idx < 0 || w0Off < 0 || w1Off < 0 || w0Off + ix.EntryCount.Width > d.PageSize || w1Off + ix.UniqueEntryCount.Width > d.PageSize)
             {
                 failure = $"physical index {idx} counter at logical offset {w1Off} does not lie on the TableDef's first page";
-                return false;
-            }
-            if (ix.UniqueEntryCount.Width == 4
-                && ix.UniqueEntryCount.Order == ByteOrder.Little
-                && BinaryPrimitives.ReadUInt32LittleEndian(firstPage.Slice((int)w1Off, 4)) == uint.MaxValue)
-            {
-                failure = $"physical index {idx} UniqueEntryCount overflows uint";
                 return false;
             }
         }
@@ -2081,7 +2071,8 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
     {
         // A table with no owned data pages has zero committed rows even if a prior rolled-back CHECK statement left
         // TableDef.RowCount > 0 (evidence/r-q68-ready-gate/adox-autogenerate-and-ado-ddl-guid-accdb, 4081d67d77.a1 calls 126 -> 147).
-        IReadOnlyList<uint>? owned = UsageMaps.Pages(Seen(seen), _d, _table.OwnedMap, ExtentOf(seen), out TraversalFailure? ownedFailure);
+        RowLocator effectiveOwned = UsageMapRelocator.ResolveEffectiveMapLocator(_table, _table.OwnedMap, _cache, _d, seen, edits: null);
+        IReadOnlyList<uint>? owned = UsageMaps.Pages(Seen(seen), _d, effectiveOwned, ExtentOf(seen), out TraversalFailure? ownedFailure);
         return ownedFailure is null && owned is { Count: 0 };
     }
 
@@ -2248,7 +2239,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
             allocator = CreateAllocator();
             if (RewrittenRow(row, envelope, values, stored, allocator, seen, inStatement, inExplicitTransaction, hasPriorGlobalMapActivity, hasUnpublishedGlobalMapActivity, ref releasedAtClose, out chainExtentCapture, out string? rewriteFailure) is not { } rewritten)
             {
-                return NotWritten(rewriteFailure!);
+                return NotWrittenOrSizeLimit(allocator, rewriteFailure!);
             }
             edits.Clear();
             edits.AddRange(rewritten);
@@ -2260,7 +2251,12 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
         }
         foreach (PageEdit e in edits)
         {
-            AddUnique(footprint, new LockResource(e.Page, e.Role == PageRole.Map ? LockPurpose.Map : LockPurpose.DataPage));
+            AddUnique(footprint, new LockResource(e.Page, e.Role switch
+            {
+                PageRole.Map => LockPurpose.Map,
+                PageRole.Catalog => LockPurpose.TableDef,
+                _ => LockPurpose.DataPage,
+            }));
         }
         List<int> changedPhysical = [];
         foreach (IGrouping<int, IndexCheck> tree in semantics.Indexes.GroupBy(x => x.Physical.Number))
@@ -2284,7 +2280,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
                 {
                     if (!InsertIndexEntryForUpdate(index, root, values, seen, ref allocator, CreateAllocator, edits, footprint, out string? insFailure))
                     {
-                        return NotWritten(insFailure!);
+                        return NotWrittenOrSizeLimit(allocator, insFailure!);
                     }
                     // evidence/r-q79-ready-gate/ignorenulls-update-null-to-nonnull-word1 (ae1379f896.a1):
                     // UPDATE Null -> non-Null on an IgnoreNulls index (both new key 20 and dup key 10, on both
@@ -2323,12 +2319,17 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
             int beforeReleasedCount = releasedAtClose.Count;
             if (!UpdateIndexEntryCrossLeaf(physical, at, oldEntry!, newEntry!, allocator, seen, edits, releasedAtClose, out string? updateIdxFailure))
             {
-                return NotWritten($"{index.Logical.Name}: {updateIdxFailure ?? refused}");
+                return NotWrittenOrSizeLimit(allocator, $"{index.Logical.Name}: {updateIdxFailure ?? refused}");
             }
             for (int ei = beforeEditCount; ei < edits.Count; ei++)
             {
                 PageEdit pe = edits[ei];
-                AddUnique(footprint, new LockResource(pe.Page, pe.Role == PageRole.Map ? LockPurpose.Map : LockPurpose.IndexLeaf));
+                AddUnique(footprint, new LockResource(pe.Page, pe.Role switch
+                {
+                    PageRole.Map => LockPurpose.Map,
+                    PageRole.Catalog => LockPurpose.TableDef,
+                    _ => LockPurpose.IndexLeaf,
+                }));
             }
             for (int ri = beforeReleasedCount; ri < releasedAtClose.Count; ri++)
             {
@@ -2589,7 +2590,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
             byte[] externalPayload = ExternalLongValuePayload(c, prepared, spilled);
             if (PlaceExternalLongValue(c, externalPayload, allocator, seen, edits, out string? lvFailure, spilled: spilled, allowInteriorNextExtent: allocator.AllowInteriorReserved) is not { } reference)
             {
-                return NotWritten($"field {c.Name}: {lvFailure}");
+                return NotWrittenOrSizeLimit(allocator, $"field {c.Name}: {lvFailure}");
             }
             encoded[colIndex] = EncodedField.OfBytes(reference);
         }
@@ -2606,7 +2607,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
         }
         if (PlaceRowFromFreeMap(rowBytes!, extent, overflowTarget: false, allocator, seen, edits, out string? placeFailure) is not { } placed)
         {
-            return NotWritten(placeFailure!);
+            return NotWrittenOrSizeLimit(allocator, placeFailure!);
         }
         RowId root = RowId.From(placed);
         List<LockResource> footprint = [TableFootprints.Row(root)];
@@ -2684,11 +2685,16 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
             int before = edits.Count;
             if (!GrownTree(physical, targetLeaf, leaf, entries, newEntry, allocator, seen, edits, out string? growFailure, allowUncoveredRecompress: true))
             {
-                return NotWritten($"{index.Logical.Name}: leaf {targetLeaf}: {insertFailure}; {growFailure} (W-05/growth-structural-closure)");
+                return NotWrittenOrSizeLimit(allocator, $"{index.Logical.Name}: leaf {targetLeaf}: {insertFailure}; {growFailure} (W-05/growth-structural-closure)");
             }
             for (int e = before; e < edits.Count; e++)
             {
-                AddUnique(footprint, new LockResource(edits[e].Page, edits[e].Role == PageRole.Map ? LockPurpose.Map : LockPurpose.IndexLeaf));
+                AddUnique(footprint, new LockResource(edits[e].Page, edits[e].Role switch
+                {
+                    PageRole.Map => LockPurpose.Map,
+                    PageRole.Catalog => LockPurpose.TableDef,
+                    _ => LockPurpose.IndexLeaf,
+                }));
             }
         }
         if (externalAllocator is null && allocator.ZeroGapPages.Count > 0)
@@ -2700,9 +2706,14 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
         }
         foreach (PageEdit e in edits)
         {
-            if (e.Role is PageRole.Data or PageRole.Map)
+            if (e.Role is PageRole.Data or PageRole.Map or PageRole.Catalog)
             {
-                AddUnique(footprint, new LockResource(e.Page, e.Role == PageRole.Map ? LockPurpose.Map : LockPurpose.DataPage));
+                AddUnique(footprint, new LockResource(e.Page, e.Role switch
+                {
+                    PageRole.Map => LockPurpose.Map,
+                    PageRole.Catalog => LockPurpose.TableDef,
+                    _ => LockPurpose.DataPage,
+                }));
             }
         }
 
@@ -2799,15 +2810,21 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
         {
             return NotWritten("file page count is not supplied for delete usage-map check");
         }
-        // Full-validation bitmap membership check without page-list allocation for non-emptying deletes (Wave 7: SQL-13/ISAM-09);
-        // full page-list enumeration is deferred until emptiesPage == true.
+        // Full-validation bitmap membership check without page-list allocation for non-emptying deletes (Wave 7: SQL-13/ISAM-09),
+        // resolving D-LARGE-5 relocated usage map locators (W-13); full page-list enumeration is deferred until emptiesPage == true.
         PageSource seenSource = Seen(seen);
         ulong extent = ExtentOf(seen);
-        if (!UsageMaps.TryContainsValidatedPage(seenSource, _d, _table.OwnedMap, extent, root.Page, out _, out TraversalFailure? ownedCheckFailure))
+        RowLocator effectiveOwned = UsageMapRelocator.ResolveEffectiveMapLocator(_table, _table.OwnedMap, _cache, _d, seen, edits: null);
+        RowLocator effectiveFree = UsageMapRelocator.ResolveEffectiveMapLocator(_table, _table.FreeMap, _cache, _d, seen, edits: null);
+        if (!UsageMaps.TryContainsValidatedPage(seenSource, _d, effectiveOwned, extent, root.Page, out bool inOwnedMap, out TraversalFailure? ownedCheckFailure))
         {
             return NotWritten($"owned map cannot be read: {ownedCheckFailure?.Predicate}");
         }
-        if (!UsageMaps.TryContainsValidatedPage(seenSource, _d, _table.FreeMap, extent, root.Page, out bool inFreeMap, out TraversalFailure? freeCheckFailure))
+        if (!inOwnedMap)
+        {
+            return NotWritten($"data page {root.Page} is not in the table's owned map");
+        }
+        if (!UsageMaps.TryContainsValidatedPage(seenSource, _d, effectiveFree, extent, root.Page, out bool inFreeMap, out TraversalFailure? freeCheckFailure))
         {
             return NotWritten($"FreeMap cannot be read: {freeCheckFailure?.Predicate}");
         }
@@ -2878,12 +2895,12 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
         bool releasePage = false;
         if (emptiesPage)
         {
-            IReadOnlyList<uint>? owned = UsageMaps.Pages(seenSource, _d, _table.OwnedMap, ExtentOf(seen), out TraversalFailure? ownedFailure);
+            IReadOnlyList<uint>? owned = UsageMaps.Pages(seenSource, _d, effectiveOwned, ExtentOf(seen), out TraversalFailure? ownedFailure);
             if (owned is null)
             {
                 return NotWritten($"owned map cannot be read: {ownedFailure?.Predicate}");
             }
-            IReadOnlyList<uint>? freePages = UsageMaps.Pages(seenSource, _d, _table.FreeMap, ExtentOf(seen), out TraversalFailure? freeFailure);
+            IReadOnlyList<uint>? freePages = UsageMaps.Pages(seenSource, _d, effectiveFree, ExtentOf(seen), out TraversalFailure? freeFailure);
             if (freePages is null)
             {
                 return NotWritten($"FreeMap cannot be read: {freeFailure?.Predicate}");
@@ -2963,11 +2980,11 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
             int mapEditStart = edits.Count;
             if (!TryApplyMapBit(_table.FreeMap, root.Page, seen, edits, allocator, out string? rejoinFailure))
             {
-                return NotWritten($"data page {root.Page} rejoins the FreeMap: {rejoinFailure}");
+                return NotWrittenOrSizeLimit(allocator, $"data page {root.Page} rejoins the FreeMap: {rejoinFailure}");
             }
             for (int ei = mapEditStart; ei < edits.Count; ei++)
             {
-                AddUnique(footprint, new LockResource(edits[ei].Page, LockPurpose.Map));
+                AddUnique(footprint, new LockResource(edits[ei].Page, edits[ei].Role == PageRole.Catalog ? LockPurpose.TableDef : LockPurpose.Map));
             }
         }
         List<int> removedPhysical = [];
@@ -3035,7 +3052,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
                 }
                 int before = edits.Count;
                 int beforeReleased = lvReleasedAtClose.Count;
-                if (!UnlinkEmptyIndexLeaf(physical, target.Leaf, leaf, seen, edits, releasedAtCloseList: lvReleasedAtClose, out string? unlinkFailure))
+                if (!UnlinkEmptyIndexLeaf(physical, target.Leaf, leaf, seen, edits, releasedAtCloseList: lvReleasedAtClose, out string? unlinkFailure, hintEntry: oldEntry))
                 {
                     return NotWritten($"{index.Logical.Name}: {unlinkFailure}");
                 }
@@ -3151,18 +3168,39 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
         {
             return NotWritten("file page count is not supplied for the owned-map traversal");
         }
-        IReadOnlyList<uint>? owned = UsageMaps.Pages(Seen(seen), _d, _table.OwnedMap, ExtentOf(seen), out TraversalFailure? ownedFailure);
-        if (owned is null)
+        RowLocator effectiveOwned = UsageMapRelocator.ResolveEffectiveMapLocator(_table, _table.OwnedMap, _cache, _d, seen, edits: null);
+        ValidatedMapDeclaration? ownedDecl = UsageMaps.ReadValidated(Seen(seen), _d, effectiveOwned, ExtentOf(seen), out TraversalFailure? ownedFailure);
+        if (ownedDecl is null)
         {
             return NotWritten($"owned map cannot be read: {ownedFailure?.Predicate}");
+        }
+        // Peek up to 2 pages via streaming UsageMapPageCursor to check the exact 1-page retire-delete-au1 fast path
+        // without materializing a full owned-page list (A-04 §6.3, O2, P2).
+        uint firstOwnedPage = 0;
+        bool hasSingleOwnedPage = false;
+        using (var peekCursor = UsageMapPageCursor.FromValidated(Seen(seen), _d, ownedDecl, ExtentOf(seen)))
+        {
+            if (peekCursor.TryMoveNext(out firstOwnedPage, out TraversalFailure? peekFail1))
+            {
+                bool hasSecond = peekCursor.TryMoveNext(out _, out TraversalFailure? peekFail2);
+                if (peekFail2 is not null)
+                {
+                    return NotWritten($"owned map cannot be read: {peekFail2.Predicate}");
+                }
+                hasSingleOwnedPage = !hasSecond;
+            }
+            else if (peekFail1 is not null)
+            {
+                return NotWritten($"owned map cannot be read: {peekFail1.Predicate}");
+            }
         }
         List<IGrouping<int, IndexCheck>> trees = [.. semantics.Indexes.GroupBy(x => x.Physical.Number)];
         bool hasLongValue = _table.Columns.Any(c => c.UsesLongValueStorage) || _table.LongValueMaps.Count > 0;
 
         // Preserve the exact byte-identical recorded path for 1 data page, 1 leaf-root index, no LVAL, no overflow.
-        if (!hasLongValue && owned.Count == 1 && trees.Count == 1)
+        if (!hasLongValue && hasSingleOwnedPage && trees.Count == 1)
         {
-            uint singlePage = owned[0];
+            uint singlePage = firstOwnedPage;
             using PagePin? dataPin = Seen(seen).Pin(singlePage).Pin;
             if (dataPin is null)
             {
@@ -3239,83 +3277,133 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
             }
         }
 
-        IReadOnlyList<uint>? freePages = UsageMaps.Pages(Seen(seen), _d, _table.FreeMap, ExtentOf(seen), out TraversalFailure? freeFailure);
-        if (freePages is null)
+        RowLocator effectiveFree = UsageMapRelocator.ResolveEffectiveMapLocator(_table, _table.FreeMap, _cache, _d, seen, edits: null);
+        ValidatedMapDeclaration? freeMapDecl = UsageMaps.ReadValidated(Seen(seen), _d, effectiveFree, ExtentOf(seen), out TraversalFailure? freeFailure);
+        if (freeMapDecl is null)
         {
             return NotWritten($"FreeMap cannot be read: {freeFailure?.Predicate}");
         }
-        HashSet<uint> freeSet = [.. freePages];
         List<PageEdit> edits = [];
         List<uint> releasedAtClose = [];
-        HashSet<uint> releasedSet = [];
+        var releasedSet = new PageDedupSet();
         List<LockResource> footprint = [];
-
-        foreach (uint dataPage in owned)
+        var footprintPages = new HashSet<(ulong Page, LockPurpose Purpose)>();
+        void AddFootprint(uint pg, LockPurpose purpose)
         {
-            using PagePin? dataPin = Seen(seen).Pin(dataPage).Pin;
-            if (dataPin is null)
+            if (footprintPages.Add((pg, purpose)))
             {
-                return NotWritten($"data page {dataPage} could not be pinned");
+                footprint.Add(new LockResource(pg, purpose));
             }
-            if (dataPin.Bytes.Length != _d.PageSize || dataPin.Bytes[_d.DataPage.Kind.Offset] != 0x01 || DataPages.IsLvalPage(dataPin.Bytes, _d))
+        }
+
+        List<uint> clearedDataOwned = [];
+        List<uint> clearedDataFree = [];
+        using (var freeBmpHold = new SourceHold(Seen(seen)))
+        using (var ownedCursor = UsageMapPageCursor.FromValidated(Seen(seen), _d, ownedDecl, ExtentOf(seen)))
+        {
+            TraversalFailure? ownStepFail = null;
+            while (ownedCursor.TryMoveNext(out uint dataPage, out ownStepFail))
             {
-                continue;
-            }
-            int count = (int)_d.DataPage.RowCount.Read(dataPin.Bytes);
-            for (int i = 0; i < count; i++)
-            {
-                if (DataPages.CheckedSlot(dataPin.Bytes, i, _d, out string? slotFailure) is not { } slot)
+                using PagePin? dataPin = Seen(seen).Pin(dataPage).Pin;
+                if (dataPin is null)
                 {
-                    return NotWritten($"data page {dataPage} slot {i}: {slotFailure}");
+                    return NotWritten($"data page {dataPage} could not be pinned");
                 }
-                if (!slot.Deleted)
+                if (dataPin.Bytes.Length != _d.PageSize || dataPin.Bytes[_d.DataPage.Kind.Offset] != 0x01 || DataPages.IsLvalPage(dataPin.Bytes, _d))
                 {
-                    rows++;
+                    continue;
                 }
+                int count = (int)_d.DataPage.RowCount.Read(dataPin.Bytes);
+                for (int i = 0; i < count; i++)
+                {
+                    if (DataPages.CheckedSlot(dataPin.Bytes, i, _d, out string? slotFailure) is not { } slot)
+                    {
+                        return NotWritten($"data page {dataPage} slot {i}: {slotFailure}");
+                    }
+                    if (!slot.Deleted)
+                    {
+                        rows++;
+                    }
+                }
+                clearedDataOwned.Add(dataPage);
+                bool inFree = freeMapDecl.ContainsPage(Seen(seen), _d, dataPage, out _, out TraversalFailure? freeChkFail, freeBmpHold);
+                if (freeChkFail is not null)
+                {
+                    return NotWritten($"the FreeMap: {freeChkFail.Predicate}");
+                }
+                if (inFree)
+                {
+                    clearedDataFree.Add(dataPage);
+                }
+                if (releasedSet.Add(dataPage))
+                {
+                    releasedAtClose.Add(dataPage);
+                }
+                AddFootprint(dataPage, LockPurpose.DataPage);
             }
-            if (!TryApplyMapBit(_table.OwnedMap, dataPage, seen, edits, allocator: null, out string? ownFail, member: false))
+            if (ownStepFail is not null)
             {
-                return NotWritten($"the owned map: {ownFail}");
+                return NotWritten($"owned map cannot be read: {ownStepFail.Predicate}");
             }
-            if (freeSet.Contains(dataPage) && !TryApplyMapBit(_table.FreeMap, dataPage, seen, edits, allocator: null, out string? freeFail, member: false))
-            {
-                return NotWritten($"the FreeMap: {freeFail}");
-            }
-            if (releasedSet.Add(dataPage))
-            {
-                releasedAtClose.Add(dataPage);
-            }
-            AddUnique(footprint, new LockResource(dataPage, LockPurpose.DataPage));
+        }
+        if (!TryClearMapBitsBulk(_table.OwnedMap, clearedDataOwned, seen, edits, out string? ownBulkFail))
+        {
+            return NotWritten($"the owned map: {ownBulkFail}");
+        }
+        if (!TryClearMapBitsBulk(_table.FreeMap, clearedDataFree, seen, edits, out string? freeBulkFail))
+        {
+            return NotWritten($"the FreeMap: {freeBulkFail}");
         }
 
         foreach (LvalColumnMapSpec lv in _table.LongValueMaps)
         {
-            IReadOnlyList<uint>? lvOwned = UsageMaps.Pages(Seen(seen), _d, lv.OwnedMap, ExtentOf(seen), out TraversalFailure? lvOwnFail);
-            if (lvOwned is null)
-            {
-                return NotWritten($"LVAL owned map for column {lv.PhysicalNumber} cannot be read: {lvOwnFail?.Predicate}");
-            }
-            IReadOnlyList<uint>? lvFree = UsageMaps.Pages(Seen(seen), _d, lv.FreeMap, ExtentOf(seen), out TraversalFailure? lvFreeFail);
-            if (lvFree is null)
+            RowLocator effLvOwned = UsageMapRelocator.ResolveEffectiveMapLocator(_table, lv.OwnedMap, _cache, _d, seen, edits);
+            RowLocator effLvFree = UsageMapRelocator.ResolveEffectiveMapLocator(_table, lv.FreeMap, _cache, _d, seen, edits);
+            ValidatedMapDeclaration? lvFreeDecl = UsageMaps.ReadValidated(Seen(seen), _d, effLvFree, ExtentOf(seen), out TraversalFailure? lvFreeFail);
+            if (lvFreeDecl is null)
             {
                 return NotWritten($"LVAL free map for column {lv.PhysicalNumber} cannot be read: {lvFreeFail?.Predicate}");
             }
-            HashSet<uint> lvFreeSet = [.. lvFree];
-            foreach (uint lvPage in lvOwned)
+            List<uint> clearedLvOwned = [];
+            List<uint> clearedLvFree = [];
+            using var lvCursor = UsageMapPageCursor.Open(Seen(seen), _d, effLvOwned, ExtentOf(seen), out TraversalFailure? lvOwnFail);
+            if (lvOwnFail is not null)
             {
-                if (!TryApplyMapBit(lv.OwnedMap, lvPage, seen, edits, allocator: null, out string? lvOwnClearFail, member: false))
+                return NotWritten($"LVAL owned map for column {lv.PhysicalNumber} cannot be read: {lvOwnFail.Predicate}");
+            }
+            using (var lvFreeHold = new SourceHold(Seen(seen)))
+            {
+                TraversalFailure? lvStepFail = null;
+                while (lvCursor.TryMoveNext(out uint lvPage, out lvStepFail))
                 {
-                    return NotWritten($"the LVAL owned map: {lvOwnClearFail}");
+                    clearedLvOwned.Add(lvPage);
+                    bool inLvFree = lvFreeDecl.ContainsPage(Seen(seen), _d, lvPage, out _, out TraversalFailure? lvChkFail, lvFreeHold);
+                    if (lvChkFail is not null)
+                    {
+                        return NotWritten($"the LVAL free map: {lvChkFail.Predicate}");
+                    }
+                    if (inLvFree)
+                    {
+                        clearedLvFree.Add(lvPage);
+                    }
+                    if (releasedSet.Add(lvPage))
+                    {
+                        releasedAtClose.Add(lvPage);
+                    }
+                    AddFootprint(lvPage, LockPurpose.DataPage);
                 }
-                if (lvFreeSet.Contains(lvPage) && !TryApplyMapBit(lv.FreeMap, lvPage, seen, edits, allocator: null, out string? lvFreeClearFail, member: false))
+                if (lvStepFail is not null)
                 {
-                    return NotWritten($"the LVAL free map: {lvFreeClearFail}");
+                    return NotWritten($"LVAL owned map for column {lv.PhysicalNumber} cannot be read: {lvStepFail.Predicate}");
                 }
-                if (releasedSet.Add(lvPage))
-                {
-                    releasedAtClose.Add(lvPage);
-                }
-                AddUnique(footprint, new LockResource(lvPage, LockPurpose.DataPage));
+            }
+            if (!TryClearMapBitsBulk(lv.OwnedMap, clearedLvOwned, seen, edits, out string? lvOwnClearFail))
+            {
+                return NotWritten($"the LVAL owned map: {lvOwnClearFail}");
+            }
+            if (!TryClearMapBitsBulk(lv.FreeMap, clearedLvFree, seen, edits, out string? lvFreeClearFail))
+            {
+                return NotWritten($"the LVAL free map: {lvFreeClearFail}");
             }
         }
 
@@ -3342,26 +3430,34 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
             }
             else
             {
-                IReadOnlyList<uint>? idxOwned = UsageMaps.Pages(Seen(seen), _d, physical.OwnedMap, ExtentOf(seen), out TraversalFailure? idxOwnFail);
-                if (idxOwned is null)
+                RowLocator effIdxOwned = UsageMapRelocator.ResolveEffectiveMapLocator(_table, physical.OwnedMap, _cache, _d, seen, edits);
+                List<uint> clearedIdxPages = [];
+                using var idxCursor = UsageMapPageCursor.Open(Seen(seen), _d, effIdxOwned, ExtentOf(seen), out TraversalFailure? idxOwnFail);
+                if (idxOwnFail is not null)
                 {
-                    return NotWritten($"index {physical.Number} owned map cannot be read: {idxOwnFail?.Predicate}");
+                    return NotWritten($"index {physical.Number} owned map cannot be read: {idxOwnFail.Predicate}");
                 }
-                foreach (uint idxPage in idxOwned)
+                TraversalFailure? idxStepFail = null;
+                while (idxCursor.TryMoveNext(out uint idxPage, out idxStepFail))
                 {
                     if (idxPage == physical.RootPage)
                     {
                         continue;
                     }
-                    if (!TryApplyMapBit(physical.OwnedMap, idxPage, seen, edits, allocator: null, out string? idxClearFail, member: false))
-                    {
-                        return NotWritten($"index {physical.Number} owned map: {idxClearFail}");
-                    }
+                    clearedIdxPages.Add(idxPage);
                     if (releasedSet.Add(idxPage))
                     {
                         releasedAtClose.Add(idxPage);
                     }
-                    AddUnique(footprint, new LockResource(idxPage, LockPurpose.IndexLeaf));
+                    AddFootprint(idxPage, LockPurpose.IndexLeaf);
+                }
+                if (idxStepFail is not null)
+                {
+                    return NotWritten($"index {physical.Number} owned map cannot be read: {idxStepFail.Predicate}");
+                }
+                if (!TryClearMapBitsBulk(physical.OwnedMap, clearedIdxPages, seen, edits, out string? idxClearFail))
+                {
+                    return NotWritten($"index {physical.Number} owned map: {idxClearFail}");
                 }
                 byte[] emptied = new byte[_d.PageSize];
                 IndexPages.InitializeLeaf(emptied, _table.FirstPage, _d);
@@ -3704,7 +3800,12 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
         }
         for (int e = before; e < edits.Count; e++)
         {
-            AddUnique(footprint, new LockResource(edits[e].Page, edits[e].Role == PageRole.Map ? LockPurpose.Map : LockPurpose.IndexLeaf));
+            AddUnique(footprint, new LockResource(edits[e].Page, edits[e].Role switch
+            {
+                PageRole.Map => LockPurpose.Map,
+                PageRole.Catalog => LockPurpose.TableDef,
+                _ => LockPurpose.IndexLeaf,
+            }));
         }
         failure = null;
         return true;
@@ -3761,7 +3862,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
             int before = edits.Count;
             releasedAtClose ??= [];
             int beforeReleased = releasedAtClose.Count;
-            if (!UnlinkEmptyIndexLeaf(physical, target.Leaf, leaf, seen, edits, releasedAtCloseList: releasedAtClose, out string? unlinkFailure))
+            if (!UnlinkEmptyIndexLeaf(physical, target.Leaf, leaf, seen, edits, releasedAtCloseList: releasedAtClose, out string? unlinkFailure, hintEntry: oldEntry))
             {
                 failure = $"{index.Logical.Name}: {unlinkFailure}";
                 return false;
@@ -4160,7 +4261,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
                 && inStatement
                 && externalPayload.Length <= LongValuePlan.SingleRowPayloadMax
                 && _table.LongValueMaps.FirstOrDefault(m => m.PhysicalNumber == c.PhysicalNumber) is { } lvMapsBefore
-                && UsageMaps.Pages(Seen(seen), _d, lvMapsBefore.FreeMap, ExtentOf(seen), out _) is { Count: > 0 };
+                && UsageMaps.Pages(Seen(seen), _d, UsageMapRelocator.ResolveEffectiveMapLocator(_table, lvMapsBefore.FreeMap, _cache, _d, seen, longValueEdits), ExtentOf(seen), out _) is { Count: > 0 };
             if (PlaceExternalLongValue(c, externalPayload, allocator, seen, longValueEdits, out failure, clearedFreeLvalPages, spilled) is not { } reference)
             {
                 failure = $"field {c.Name}: {failure}";
@@ -4240,7 +4341,8 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
     /// </summary>
     private List<PageEdit>? OverflowedRow(RowId root, byte[] rowBytes, byte[] rootPage, PageAllocator allocator, PrivateOverlay? seen, List<PageEdit> edits, out string? failure)
     {
-        IReadOnlyList<uint>? freePages = UsageMaps.Pages(Seen(seen), _d, _table.FreeMap, ExtentOf(seen), out TraversalFailure? freeFailure);
+        RowLocator effectiveFree = UsageMapRelocator.ResolveEffectiveMapLocator(_table, _table.FreeMap, _cache, _d, seen, edits);
+        IReadOnlyList<uint>? freePages = UsageMaps.Pages(Seen(seen), _d, effectiveFree, ExtentOf(seen), out TraversalFailure? freeFailure);
         if (freePages is null)
         {
             failure = $"FreeMap cannot be read: {freeFailure?.Predicate}";
@@ -4261,12 +4363,13 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
     }
 
     /// <summary>
-    /// Monotonically synced page-image cache over a growing <c>pendingEdits</c> list (Wave 6: FMT-07), turning O(K^2)
-    /// repeated map-page delta replays during chained LVAL writes into O(K).
+    /// Monotonically synced page-image and relocated-map-locator cache over a growing <c>pendingEdits</c> list
+    /// (Wave 6: FMT-07; Wave 6 × D-LARGE-5 M8), keeping chained LVAL writes O(K) instead of O(K^2).
     /// </summary>
     private sealed class EffectivePageCache
     {
         public readonly Dictionary<uint, byte[]> Pages = [];
+        public readonly Dictionary<RowLocator, RowLocator> MapLocators = [];
         public int SyncedCount;
 
         public void Sync(IReadOnlyList<PageEdit>? pendingEdits)
@@ -4278,11 +4381,16 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
             if (pendingEdits.Count < SyncedCount)
             {
                 Pages.Clear();
+                MapLocators.Clear();
                 SyncedCount = 0;
             }
             for (int i = SyncedCount; i < pendingEdits.Count; i++)
             {
                 PageEdit e = pendingEdits[i];
+                if (e.Role == PageRole.Catalog)
+                {
+                    MapLocators.Clear();
+                }
                 if (Pages.TryGetValue(e.Page, out byte[]? img))
                 {
                     if (e.Delta is WholePage whole)
@@ -4354,6 +4462,11 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
     /// the inline window when all members fit in 512 pages, or promoting/extending to <c>0x01</c> + <c>0x05</c> bitmap
     /// pages via <paramref name="allocator"/> when pages span beyond 512.
     /// </summary>
+    private CompiledChange NotWrittenOrSizeLimit(PageAllocator? allocator, string detail) =>
+        allocator is { HitDatabaseSizeLimit: true }
+            ? new CompiledChange(null, detail, new MutationError(MutationError.DatabaseSizeLimit, MutationErrorSource.Database))
+            : NotWritten(detail);
+
     private bool TryApplyMapBit(
         RowLocator map,
         uint page,
@@ -4364,6 +4477,20 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
         bool member = true,
         EffectivePageCache? effectiveCache = null)
     {
+        if (effectiveCache is not null)
+        {
+            effectiveCache.Sync(edits);
+            if (!effectiveCache.MapLocators.TryGetValue(map, out RowLocator resolvedMap))
+            {
+                resolvedMap = UsageMapRelocator.ResolveEffectiveMapLocator(_table, map, _cache, _d, seen, edits);
+                effectiveCache.MapLocators[map] = resolvedMap;
+            }
+            map = resolvedMap;
+        }
+        else
+        {
+            map = UsageMapRelocator.ResolveEffectiveMapLocator(_table, map, _cache, _d, seen, edits);
+        }
         byte[]? mapBytes = ReadEffectivePage(map.Page, seen, edits, effectiveCache);
         if (mapBytes is null)
         {
@@ -4467,17 +4594,34 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
             failure = $"extending reference map {map} requires a page allocator";
             return false;
         }
-        int pointerCount = Math.Max(Math.Max(17, decl.BitmapPages.Count), block + 1);
+        int pointerCount = Math.Max(Math.Max(LargeFileMode.StandardMaxReferenceMapPointers, decl.BitmapPages.Count), block + 1);
+        if (pointerCount > allocator.MaxReferenceMapPointers)
+        {
+            allocator.MarkDatabaseSizeLimit();
+            failure = $"extending reference map {map} to {pointerCount} pointers exceeds ceiling of {allocator.MaxReferenceMapPointers} pointers";
+            return false;
+        }
         byte[] refDecl = new byte[_d.Map.ReferencePointersOffset + (pointerCount * _d.Map.ReferencePointerBytes)];
         _d.Map.Type.Write(refDecl, 1);
         for (int b = 0; b < decl.BitmapPages.Count; b++)
         {
             BinaryPrimitives.WriteUInt32LittleEndian(refDecl.AsSpan(_d.Map.ReferencePointersOffset + (b * 4), 4), decl.BitmapPages[b]);
         }
-        // Dry-run replacement on map.Page before allocating a bitmap page or emitting a growing DataPageReplaceRowDelta.
-        if (!DataPages.TryReplaceRow(mapBytes.ToArray(), map.Row, refDecl, _d, out failure))
+        // Dry-run replacement on map.Page before allocating a bitmap page; if full, dry-run D-LARGE-5 relocation.
+        bool fitsInPlace = DataPages.TryReplaceRow(mapBytes.ToArray(), map.Row, refDecl, _d, out failure);
+        if (!fitsInPlace)
         {
-            return false;
+            if (!allocator.AllowsUsageMapRelocation)
+            {
+                return false;
+            }
+            if (!UsageMapRelocator.TryOpenEffectiveTableDefView(_table.FirstPage, _cache, _d, seen, edits, out TableDefSegmentView? tdefView, out failure)
+                || tdefView is null
+                || !TableDefUsageMapLocator.TryFindLocatorOffset(tdefView, map, _d, out _, out failure)
+                || !DataPages.TryDeleteSlot(mapBytes.ToArray(), map.Row, _d, out failure))
+            {
+                return false;
+            }
         }
         if (!AllocatePageList(allocator, seen, edits, out uint newBmpPage, out failure))
         {
@@ -4490,9 +4634,13 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
         edits.Add(new PageEdit(newBmpPage, new WholePage(newBmpBytes), PageRole.Map));
 
         BinaryPrimitives.WriteUInt32LittleEndian(refDecl.AsSpan(_d.Map.ReferencePointersOffset + (block * 4), 4), newBmpPage);
-        edits.Add(new PageEdit(map.Page, new DataPageReplaceRowDelta(map.Row, refDecl, _d), PageRole.Map));
-        failure = null;
-        return true;
+        if (fitsInPlace)
+        {
+            edits.Add(new PageEdit(map.Page, new DataPageReplaceRowDelta(map.Row, refDecl, _d), PageRole.Map));
+            failure = null;
+            return true;
+        }
+        return UsageMapRelocator.RelocateUsageMapIfNeeded(_table.FirstPage, map, refDecl, _cache, _d, allocator, seen, edits, out _, out _, out failure, allowRelocation: true);
     }
 
     private bool TryPromoteObjectMapToReference(
@@ -4526,13 +4674,30 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
             long within = p % perBitmap;
             bmpBytes[m.BitmapPageBodyOffset + (int)(within / 8)] |= (byte)(1 << (int)(within % 8));
         }
-        int pointerCount = Math.Max(17, maxBlock + 1);
+        int pointerCount = Math.Max(LargeFileMode.StandardMaxReferenceMapPointers, maxBlock + 1);
+        if (pointerCount > allocator.MaxReferenceMapPointers)
+        {
+            allocator.MarkDatabaseSizeLimit();
+            failure = $"promoting map {map} to {pointerCount} pointers exceeds ceiling of {allocator.MaxReferenceMapPointers} pointers";
+            return false;
+        }
         byte[] refDecl = new byte[m.ReferencePointersOffset + (pointerCount * m.ReferencePointerBytes)];
         m.Type.Write(refDecl, 1);
-        // Dry-run replacement on map.Page before allocating bitmap pages or emitting a growing DataPageReplaceRowDelta.
-        if (!DataPages.TryReplaceRow(mapBytes.ToArray(), map.Row, refDecl, _d, out failure))
+        // Dry-run replacement on map.Page before allocating bitmap pages; if full, dry-run D-LARGE-5 relocation.
+        bool fitsInPlace = DataPages.TryReplaceRow(mapBytes.ToArray(), map.Row, refDecl, _d, out failure);
+        if (!fitsInPlace)
         {
-            return false;
+            if (!allocator.AllowsUsageMapRelocation)
+            {
+                return false;
+            }
+            if (!UsageMapRelocator.TryOpenEffectiveTableDefView(_table.FirstPage, _cache, _d, seen, edits, out TableDefSegmentView? tdefView, out failure)
+                || tdefView is null
+                || !TableDefUsageMapLocator.TryFindLocatorOffset(tdefView, map, _d, out _, out failure)
+                || !DataPages.TryDeleteSlot(mapBytes.ToArray(), map.Row, _d, out failure))
+            {
+                return false;
+            }
         }
         foreach ((int block, byte[] bmpBytes) in byBlock)
         {
@@ -4543,9 +4708,13 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
             edits.Add(new PageEdit(bmpPage, new WholePage(bmpBytes), PageRole.Map));
             BinaryPrimitives.WriteUInt32LittleEndian(refDecl.AsSpan(m.ReferencePointersOffset + (block * 4), 4), bmpPage);
         }
-        edits.Add(new PageEdit(map.Page, new DataPageReplaceRowDelta(map.Row, refDecl, _d), PageRole.Map));
-        failure = null;
-        return true;
+        if (fitsInPlace)
+        {
+            edits.Add(new PageEdit(map.Page, new DataPageReplaceRowDelta(map.Row, refDecl, _d), PageRole.Map));
+            failure = null;
+            return true;
+        }
+        return UsageMapRelocator.RelocateUsageMapIfNeeded(_table.FirstPage, map, refDecl, _cache, _d, allocator, seen, edits, out _, out _, out failure, allowRelocation: true);
     }
 
     /// <summary>The pages as <paramref name="seen"/> shows them: this Workspace's overlay over the committed images (task rf2n).</summary>
@@ -4809,7 +4978,8 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
         }
         if (payload.Length <= LongValuePlan.SingleRowPayloadMax)
         {
-            IReadOnlyList<uint>? free = UsageMaps.Pages(Seen(seen), _d, maps.FreeMap, ExtentOf(seen), out TraversalFailure? freeFailure);
+            RowLocator effLvFree = UsageMapRelocator.ResolveEffectiveMapLocator(_table, maps.FreeMap, _cache, _d, seen, edits);
+            IReadOnlyList<uint>? free = UsageMaps.Pages(Seen(seen), _d, effLvFree, ExtentOf(seen), out TraversalFailure? freeFailure);
             if (free is null)
             {
                 failure = $"the long-value free map cannot be read: {freeFailure?.Predicate}";
@@ -4985,7 +5155,8 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
         {
             RowLocator loc = plan.First;
             bool isAccdb = IsAccdb(seen);
-            IReadOnlyList<uint>? free = UsageMaps.Pages(Seen(seen), _d, maps.FreeMap, ExtentOf(seen), out TraversalFailure? freeFailure);
+            RowLocator effLvFree = UsageMapRelocator.ResolveEffectiveMapLocator(_table, maps.FreeMap, _cache, _d, seen, edits);
+            IReadOnlyList<uint>? free = UsageMaps.Pages(Seen(seen), _d, effLvFree, ExtentOf(seen), out TraversalFailure? freeFailure);
             if (free is null)
             {
                 failure = $"the long-value free map cannot be read: {freeFailure?.Predicate}";
@@ -5142,13 +5313,15 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
                 failure = chainFailure?.Predicate ?? "chained long value could not be walked";
                 return false;
             }
-            IReadOnlyList<uint>? owned = UsageMaps.Pages(Seen(seen), _d, maps.OwnedMap, ExtentOf(seen), out TraversalFailure? ownedFailure);
+            RowLocator effLvOwned = UsageMapRelocator.ResolveEffectiveMapLocator(_table, maps.OwnedMap, _cache, _d, seen, edits);
+            RowLocator effLvFree = UsageMapRelocator.ResolveEffectiveMapLocator(_table, maps.FreeMap, _cache, _d, seen, edits);
+            IReadOnlyList<uint>? owned = UsageMaps.Pages(Seen(seen), _d, effLvOwned, ExtentOf(seen), out TraversalFailure? ownedFailure);
             if (owned is null)
             {
                 failure = $"the long-value owned map cannot be read: {ownedFailure?.Predicate}";
                 return false;
             }
-            IReadOnlyList<uint>? free = UsageMaps.Pages(Seen(seen), _d, maps.FreeMap, ExtentOf(seen), out TraversalFailure? freeFailure);
+            IReadOnlyList<uint>? free = UsageMaps.Pages(Seen(seen), _d, effLvFree, ExtentOf(seen), out TraversalFailure? freeFailure);
             if (free is null)
             {
                 failure = $"the long-value free map cannot be read: {freeFailure?.Predicate}";
@@ -5274,14 +5447,48 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
     {
         failure = null;
         PageSource source = Seen(seen);
-        RowLocator map = _table.FreeMap;
+        RowLocator map = UsageMapRelocator.ResolveEffectiveMapLocator(_table, _table.FreeMap, _cache, _d, seen, edits);
+        bool HasPendingEditForPage(uint pageNum)
+        {
+            for (int i = 0; i < edits.Count; i++)
+            {
+                if (edits[i].Page == pageNum)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
         Span<byte> declStack = stackalloc byte[256];
         byte[]? rentedDecl = null;
         int declLen;
         try
         {
-            using (PinLeaseResult pin = source.PinLease(map.Page))
+            if (HasPendingEditForPage(map.Page))
             {
+                byte[]? effectiveMapBytes = ReadEffectivePage(map.Page, seen, edits);
+                if (effectiveMapBytes is null)
+                {
+                    failure = $"FreeMap cannot be read: map page {map.Page} could not be pinned";
+                    return null;
+                }
+                SlotView? slot = DataPages.CheckedSlot(effectiveMapBytes, map.Row, _d, out string? slotFailure);
+                if (slot is not { } s)
+                {
+                    failure = $"FreeMap cannot be read: map declaration: {slotFailure}";
+                    return null;
+                }
+                declLen = s.Length;
+                if (declLen > declStack.Length)
+                {
+                    rentedDecl = ArrayPool<byte>.Shared.Rent(declLen);
+                }
+                Span<byte> dst = rentedDecl is null ? declStack[..declLen] : rentedDecl.AsSpan(0, declLen);
+                effectiveMapBytes.AsSpan(s.Start, declLen).CopyTo(dst);
+            }
+            else
+            {
+                using PinLeaseResult pin = source.PinLease(map.Page);
                 if (!pin.Succeeded)
                 {
                     failure = $"FreeMap cannot be read: map page {map.Page} could not be pinned";
@@ -5322,54 +5529,100 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
                 }
                 if (type == 1
                     && m.ReferencePointerBytes == 4
-                    && decl.Length == m.ReferencePointersOffset + m.ReferencePointerBytes)
+                    && decl.Length >= m.ReferencePointersOffset + m.ReferencePointerBytes
+                    && (decl.Length - m.ReferencePointersOffset) % m.ReferencePointerBytes == 0)
                 {
-                    uint bitmapPage = BinaryPrimitives.ReadUInt32LittleEndian(decl.Slice(m.ReferencePointersOffset, 4));
-                    if (bitmapPage == 0)
+                    int pointerCount = (decl.Length - m.ReferencePointersOffset) / m.ReferencePointerBytes;
+                    if (pointerCount > MapDeclaration.MaxReferencePointers(_d))
                     {
-                        return AllocateAndInitializeDataPage(rowBytes, overflowTarget, allocator, seen, edits, out failure);
-                    }
-                    if (bitmapPage == map.Page)
-                    {
-                        failure = $"FreeMap cannot be read: usage map references its own map page {bitmapPage} as a bitmap page";
+                        failure = $"FreeMap cannot be read: reference map has {pointerCount} pointers, exceeding ceiling {MapDeclaration.MaxReferencePointers(_d)}";
                         return null;
                     }
-                    if (bitmapPage >= extent)
+                    long perBitmap = MapDeclaration.PerBitmapCapacity(_d);
+                    var seenBitmaps = new VisitedSet<uint>(stackalloc uint[16], pointerCount);
+                    for (int blk = 0; blk < pointerCount; blk++)
                     {
-                        failure = $"FreeMap cannot be read: bitmap page {bitmapPage} is beyond the file";
-                        return null;
+                        uint ptr = BinaryPrimitives.ReadUInt32LittleEndian(decl.Slice(m.ReferencePointersOffset + (blk * 4), 4));
+                        if (ptr == 0)
+                        {
+                            continue;
+                        }
+                        if (ptr == map.Page)
+                        {
+                            failure = $"FreeMap cannot be read: usage map references its own map page {ptr} as a bitmap page";
+                            return null;
+                        }
+                        if (!seenBitmaps.Add(ptr))
+                        {
+                            failure = $"FreeMap cannot be read: usage map references duplicate bitmap page {ptr}";
+                            return null;
+                        }
+                        if (ptr >= extent)
+                        {
+                            failure = $"FreeMap cannot be read: bitmap page {ptr} is beyond the file";
+                            return null;
+                        }
                     }
+
                     byte[] bitmapCopy = ArrayPool<byte>.Shared.Rent(_d.PageSize);
                     try
                     {
-                        int bmpLen;
-                        using (PinLeaseResult bmpPin = source.PinLease(bitmapPage))
+                        for (int blk = 0; blk < pointerCount; blk++)
                         {
-                            if (!bmpPin.Succeeded)
+                            uint bitmapPage = BinaryPrimitives.ReadUInt32LittleEndian(decl.Slice(m.ReferencePointersOffset + (blk * 4), 4));
+                            if (bitmapPage == 0)
                             {
-                                failure = $"FreeMap cannot be read: bitmap page {bitmapPage} could not be pinned";
+                                continue;
+                            }
+                            int bmpLen;
+                            if (HasPendingEditForPage(bitmapPage))
+                            {
+                                byte[]? effectiveBmp = ReadEffectivePage(bitmapPage, seen, edits);
+                                if (effectiveBmp is null)
+                                {
+                                    failure = $"FreeMap cannot be read: bitmap page {bitmapPage} could not be pinned";
+                                    return null;
+                                }
+                                bmpLen = effectiveBmp.Length;
+                                if (bmpLen < _d.Map.BitmapPageBodyOffset
+                                    || bmpLen > _d.PageSize
+                                    || effectiveBmp[_d.DataPage.Kind.Offset] != 0x05
+                                    || effectiveBmp[_d.DataPage.Kind.Offset + 1] != 0x01)
+                                {
+                                    failure = $"FreeMap cannot be read: bitmap page {bitmapPage} does not carry a valid 0x05/0x01 usage-map bitmap header";
+                                    return null;
+                                }
+                                effectiveBmp.AsSpan(0, bmpLen).CopyTo(bitmapCopy.AsSpan(0, bmpLen));
+                            }
+                            else
+                            {
+                                using PinLeaseResult bmpPin = source.PinLease(bitmapPage);
+                                if (!bmpPin.Succeeded)
+                                {
+                                    failure = $"FreeMap cannot be read: bitmap page {bitmapPage} could not be pinned";
+                                    return null;
+                                }
+                                bmpLen = bmpPin.Bytes.Length;
+                                if (bmpLen < _d.Map.BitmapPageBodyOffset
+                                    || bmpLen > _d.PageSize
+                                    || bmpPin.Bytes[_d.DataPage.Kind.Offset] != 0x05
+                                    || bmpPin.Bytes[_d.DataPage.Kind.Offset + 1] != 0x01)
+                                {
+                                    failure = $"FreeMap cannot be read: bitmap page {bitmapPage} does not carry a valid 0x05/0x01 usage-map bitmap header";
+                                    return null;
+                                }
+                                bmpPin.Bytes.CopyTo(bitmapCopy.AsSpan(0, bmpLen));
+                            }
+                            ReadOnlySpan<byte> body = bitmapCopy.AsSpan(_d.Map.BitmapPageBodyOffset, bmpLen - _d.Map.BitmapPageBodyOffset);
+                            if (TryPlaceFromBitmapSpan(body, blk * perBitmap, extent, rowBytes, overflowTarget, seen, edits, out RowLocator? placedRef, out bool refFailed, out string? refFail))
+                            {
+                                return placedRef;
+                            }
+                            if (refFailed)
+                            {
+                                failure = $"the {rowBytes.Length}-byte row: {refFail}";
                                 return null;
                             }
-                            bmpLen = bmpPin.Bytes.Length;
-                            if (bmpLen < _d.Map.BitmapPageBodyOffset
-                                || bmpLen > _d.PageSize
-                                || bmpPin.Bytes[_d.DataPage.Kind.Offset] != 0x05
-                                || bmpPin.Bytes[_d.DataPage.Kind.Offset + 1] != 0x01)
-                            {
-                                failure = $"FreeMap cannot be read: bitmap page {bitmapPage} does not carry a valid 0x05/0x01 usage-map bitmap header";
-                                return null;
-                            }
-                            bmpPin.Bytes.CopyTo(bitmapCopy.AsSpan(0, bmpLen));
-                        }
-                        ReadOnlySpan<byte> body = bitmapCopy.AsSpan(_d.Map.BitmapPageBodyOffset, bmpLen - _d.Map.BitmapPageBodyOffset);
-                        if (TryPlaceFromBitmapSpan(body, 0, extent, rowBytes, overflowTarget, seen, edits, out RowLocator? placedRef, out bool refFailed, out string? refFail))
-                        {
-                            return placedRef;
-                        }
-                        if (refFailed)
-                        {
-                            failure = $"the {rowBytes.Length}-byte row: {refFail}";
-                            return null;
                         }
                         return AllocateAndInitializeDataPage(rowBytes, overflowTarget, allocator, seen, edits, out failure);
                     }
@@ -5954,7 +6207,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
         IndexPageRules r = _d.IndexPage;
         Span<int> ends = stackalloc int[4096];
         PageSource source = Seen(seen);
-        for (int depth = 0; depth < 8; depth++)
+        for (int depth = 0; depth < 16; depth++)
         {
             using PinLeaseResult pin = source.PinLease(page);
             if (!pin.Succeeded || pin.Bytes.Length != _d.PageSize)
@@ -6000,7 +6253,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
             }
             page = next;
         }
-        failure = $"the index tree under {physical.RootPage} is deeper than eight levels";
+        failure = $"the index tree under {physical.RootPage} is deeper than sixteen levels";
         return null;
     }
 
@@ -6011,7 +6264,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
         uint page = physical.RootPage;
         IndexPageRules r = _d.IndexPage;
         Span<int> ends = stackalloc int[4096];
-        for (int depth = 0; depth < 8; depth++)
+        for (int depth = 0; depth < 16; depth++)
         {
             path.Add(page);
             byte[]? raw = ReadEffectivePage(page, seen, pendingEdits);
@@ -6051,7 +6304,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
             }
             page = next;
         }
-        failure = $"the index tree under {physical.RootPage} is deeper than eight levels";
+        failure = $"the index tree under {physical.RootPage} is deeper than sixteen levels";
         return null;
     }
 
@@ -6270,6 +6523,126 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
             out failure);
     }
 
+    private bool TryClearMapBitsBulk(
+        RowLocator map,
+        IReadOnlyList<uint> pages,
+        PrivateOverlay? seen,
+        List<PageEdit> edits,
+        out string? failure)
+    {
+        failure = null;
+        if (pages.Count == 0)
+        {
+            return true;
+        }
+        if (pages.Count == 1)
+        {
+            return TryApplyMapBit(map, pages[0], seen, edits, allocator: null, out failure, member: false);
+        }
+        RowLocator effectiveMap = UsageMapRelocator.ResolveEffectiveMapLocator(_table, map, _cache, _d, seen, edits);
+        byte[]? mapBytes = ReadEffectivePage(effectiveMap.Page, seen, edits);
+        if (mapBytes is null)
+        {
+            failure = $"map page {effectiveMap.Page} could not be read";
+            return false;
+        }
+        if (DataPages.CheckedSlot(mapBytes, effectiveMap.Row, _d, out failure) is not { } slot)
+        {
+            return false;
+        }
+        MapDeclaration? decl = MapDeclaration.Decode(mapBytes.AsSpan(slot.Start, slot.Length), _d, out failure);
+        if (decl is null)
+        {
+            return false;
+        }
+        MapRules m = _d.Map;
+        if (decl.IsInline)
+        {
+            byte[] clearMasks = new byte[_d.PageSize];
+            int minOff = int.MaxValue;
+            int maxOff = -1;
+            foreach (uint page in pages)
+            {
+                if (!MapPages.TryInlineBit(mapBytes, effectiveMap.Row, page, _d, out int off, out byte mask, out failure))
+                {
+                    return false;
+                }
+                clearMasks[off] |= mask;
+                if (off < minOff) minOff = off;
+                if (off > maxOff) maxOff = off;
+            }
+            if (maxOff >= minOff)
+            {
+                if (minOff == maxOff)
+                {
+                    edits.Add(new PageEdit(effectiveMap.Page, new BitDelta(minOff, 0, clearMasks[minOff]), PageRole.Map));
+                }
+                else
+                {
+                    int len = maxOff - minOff + 1;
+                    byte[] emptySet = new byte[len];
+                    byte[] clearSlice = new byte[len];
+                    clearMasks.AsSpan(minOff, len).CopyTo(clearSlice);
+                    edits.Add(new PageEdit(effectiveMap.Page, new BulkBitDelta(minOff, emptySet, clearSlice), PageRole.Map));
+                }
+            }
+            return true;
+        }
+
+        long perBitmap = (long)(_d.PageSize - m.BitmapPageBodyOffset) * 8;
+        int blockCount = decl.BitmapPages.Count;
+        var byBlock = new List<uint>?[blockCount];
+        foreach (uint page in pages)
+        {
+            long block64 = page / perBitmap;
+            if (block64 < 0 || block64 >= blockCount || decl.BitmapPages[(int)block64] == 0)
+            {
+                continue;
+            }
+            int b = (int)block64;
+            (byBlock[b] ??= []).Add(page);
+        }
+        byte[] blockClear = new byte[_d.PageSize];
+        for (int b = 0; b < blockCount; b++)
+        {
+            List<uint>? bucket = byBlock[b];
+            if (bucket is null || bucket.Count == 0)
+            {
+                continue;
+            }
+            uint bmpPage = decl.BitmapPages[b];
+            int minOff = int.MaxValue;
+            int maxOff = -1;
+            long blockBase = b * perBitmap;
+            foreach (uint page in bucket)
+            {
+                long within = page - blockBase;
+                int off = m.BitmapPageBodyOffset + (int)(within / 8);
+                byte mask = (byte)(1 << (int)(within % 8));
+                blockClear[off] |= mask;
+                if (off < minOff) minOff = off;
+                if (off > maxOff) maxOff = off;
+            }
+            if (maxOff >= minOff)
+            {
+                if (minOff == maxOff)
+                {
+                    edits.Add(new PageEdit(bmpPage, new BitDelta(minOff, 0, blockClear[minOff]), PageRole.Map));
+                }
+                else
+                {
+                    int len = maxOff - minOff + 1;
+                    byte[] emptySet = new byte[len];
+                    byte[] clearSlice = new byte[len];
+                    blockClear.AsSpan(minOff, len).CopyTo(clearSlice);
+                    edits.Add(new PageEdit(bmpPage, new BulkBitDelta(minOff, emptySet, clearSlice), PageRole.Map));
+                }
+                blockClear.AsSpan(minOff, maxOff - minOff + 1).Clear();
+            }
+        }
+        return true;
+    }
+
     private bool FindPathToIndexPage(
         PhysicalIndex physical,
         uint targetPage,
@@ -6279,19 +6652,84 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
         out List<uint> path,
         out string? failure)
     {
-        if (hintEntry is not null && LeafForInsert(physical, hintEntry, seen, pendingEdits, out path, out _) == targetPage)
+        if (hintEntry is not null && LeafForInsert(physical, hintEntry, seen, pendingEdits, out List<uint> hintPath, out _) is uint landed)
         {
-            failure = null;
-            return true;
+            if (landed == targetPage)
+            {
+                path = hintPath;
+                failure = null;
+                return true;
+            }
+            // A-04 §6.3 (P4): bounded right-sibling interior walk upward along hintPath before DFS fallback.
+            if (hintPath.Count >= 2)
+            {
+                uint[] resolved = [.. hintPath];
+                uint childToLocate = targetPage;
+                bool matchedUpward = false;
+                for (int parentIdx = resolved.Length - 2; parentIdx >= 0; parentIdx--)
+                {
+                    if (!TryFindChildInRightSiblingInteriors(resolved[parentIdx], childToLocate, seen, pendingEdits, out uint owningInterior))
+                    {
+                        break;
+                    }
+                    resolved[parentIdx + 1] = childToLocate;
+                    if (owningInterior == resolved[parentIdx])
+                    {
+                        matchedUpward = true;
+                        break;
+                    }
+                    childToLocate = owningInterior;
+                }
+                if (matchedUpward)
+                {
+                    path = [.. resolved];
+                    failure = null;
+                    return true;
+                }
+            }
         }
         path = [];
         failure = null;
         return FindPathDfs(physical.RootPage, targetPage, seen, pendingEdits, path, depth: 0);
     }
 
+    private bool TryFindChildInRightSiblingInteriors(
+        uint startInterior,
+        uint targetChild,
+        PrivateOverlay? seen,
+        List<PageEdit>? pendingEdits,
+        out uint owningInterior)
+    {
+        owningInterior = 0;
+        uint cur = startInterior;
+        for (int hops = 0; hops < 16 && cur != 0; hops++)
+        {
+            byte[]? raw = ReadEffectivePage(cur, seen, pendingEdits);
+            if (raw is null || IndexPages.Decode(raw, _d, out _) is not { } node || node.IsLeaf)
+            {
+                return false;
+            }
+            if (node.TailChild == targetChild)
+            {
+                owningInterior = cur;
+                return true;
+            }
+            foreach (byte[] fence in IndexPages.Entries(node))
+            {
+                if (ChildOf(fence) == targetChild)
+                {
+                    owningInterior = cur;
+                    return true;
+                }
+            }
+            cur = node.NextPeer;
+        }
+        return false;
+    }
+
     private bool FindPathDfs(uint page, uint targetPage, PrivateOverlay? seen, List<PageEdit>? pendingEdits, List<uint> path, int depth)
     {
-        if (depth >= 8)
+        if (depth >= 16)
         {
             return false;
         }
@@ -6340,7 +6778,8 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
         PrivateOverlay? seen,
         List<PageEdit> edits,
         List<uint>? releasedAtCloseList,
-        out string? failure)
+        out string? failure,
+        byte[]? hintEntry = null)
     {
         int editsStart = edits.Count;
         int releasedStart = releasedAtCloseList?.Count ?? 0;
@@ -6356,8 +6795,12 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
             }
         }
 
-        byte[][] leafEntries = IndexPages.Entries(leaf);
-        byte[]? hintKey = leafEntries.Length > 0 ? leafEntries[0] : null;
+        byte[]? hintKey = hintEntry;
+        if (hintKey is null)
+        {
+            byte[][] leafEntries = IndexPages.Entries(leaf);
+            hintKey = leafEntries.Length > 0 ? leafEntries[0] : null;
+        }
         if (!FindPathToIndexPage(physical, leafPage, hintKey, seen, edits, out List<uint> path, out failure) || path.Count < 2)
         {
             failure ??= $"path to index leaf {leafPage} under root {physical.RootPage} was not found";
@@ -6432,39 +6875,62 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
                 if (childCount == 1)
                 {
                     uint soleChild = tail != 0 ? tail : ChildOf(pEntries[0]);
-                    byte[]? soleRaw = ReadEffectivePage(soleChild, seen, edits);
-                    if (soleRaw is null)
+                    byte[]? collapsedRoot = null;
+                    for (int depth = 0; depth < 16; depth++)
                     {
-                        failure = $"sole child page {soleChild} cannot be read";
-                        RollbackUnlink();
-                        return false;
-                    }
-                    // BUG-CRB-089: strip any redundant peer BytePatch targeting soleChild emitted by this unlink
-                    // before unowning soleChild and collapsing its contents into RootPage.
-                    for (int i = edits.Count - 1; i >= editsStart; i--)
-                    {
-                        if (edits[i].Page == soleChild && edits[i].Role == PageRole.Index && edits[i].Delta is BytePatch)
+                        byte[]? soleRaw = ReadEffectivePage(soleChild, seen, edits);
+                        if (soleRaw is null)
                         {
-                            edits.RemoveAt(i);
+                            failure = $"sole child page {soleChild} cannot be read";
+                            RollbackUnlink();
+                            return false;
                         }
+                        // BUG-CRB-089: strip any redundant peer BytePatch targeting soleChild emitted by this unlink
+                        // before unowning soleChild and collapsing its contents into RootPage.
+                        for (int i = edits.Count - 1; i >= editsStart; i--)
+                        {
+                            if (edits[i].Page == soleChild && edits[i].Role == PageRole.Index && edits[i].Delta is BytePatch)
+                            {
+                                edits.RemoveAt(i);
+                            }
+                        }
+                        if (!TryApplyMapBit(physical.OwnedMap, soleChild, seen, edits, allocator: null, out failure, member: false))
+                        {
+                            RollbackUnlink();
+                            return false;
+                        }
+                        if (releasedAtCloseList is not null && !releasedAtCloseList.Contains(soleChild))
+                        {
+                            releasedAtCloseList.Add(soleChild);
+                        }
+                        // evidence/r-q114-engine-edges/index-interior-underflow-accdb (f9c896d211.a1.json):
+                        // if soleChild is a 0-fence single-child interior page (Count == 0, TailChild != 0),
+                        // keep collapsing through it so RootPage never stalls as a single-child interior root.
+                        if (IndexPages.Decode(soleRaw, _d, out _) is { } soleDecoded
+                            && !soleDecoded.IsLeaf
+                            && soleDecoded.Count == 0
+                            && soleDecoded.TailChild != 0)
+                        {
+                            soleChild = soleDecoded.TailChild;
+                            continue;
+                        }
+                        collapsedRoot = soleRaw.ToArray();
+                        IndexPages.SetPeers(collapsedRoot, 0, 0, _d);
+                        break;
                     }
-                    byte[] collapsedRoot = soleRaw.ToArray();
-                    IndexPages.SetPeers(collapsedRoot, 0, 0, _d);
-                    if (!TryApplyMapBit(physical.OwnedMap, soleChild, seen, edits, allocator: null, out failure, member: false))
+                    if (collapsedRoot is null)
                     {
+                        failure = $"root collapse under {physical.RootPage} exceeded maximum depth";
                         RollbackUnlink();
                         return false;
-                    }
-                    if (releasedAtCloseList is not null && !releasedAtCloseList.Contains(soleChild))
-                    {
-                        releasedAtCloseList.Add(soleChild);
                     }
                     edits.Add(new PageEdit(physical.RootPage, new WholePage(collapsedRoot), PageRole.Index));
                     failure = null;
                     return true;
                 }
                 byte[] updatedRoot = parentRaw.ToArray();
-                if (!IndexPages.TryMakeInterior(updatedRoot, pEntries, tail, parent.Level, _d, out failure))
+                int rootPrefix = pEntries.Count > 1 ? parent.PrefixLength : 0;
+                if (!IndexPages.TryMakeInterior(updatedRoot, pEntries, tail, parent.Level, _d, out failure, rootPrefix))
                 {
                     RollbackUnlink();
                     return false;
@@ -6497,19 +6963,21 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
                 continue;
             }
 
-            if (childCount == 1)
+            // evidence/r-q114-engine-edges/index-interior-underflow-accdb (f9c896d211.a1.json):
+            // a non-root interior page with childCount == 1 keeps its level and peers as a 0-fence interior page
+            // (Count == 0, TailChild == soleChild) until either a child split inserts a fence or its sole child empties
+            // and triggers parent unlinking (and root collapse when the root drops to 1 child).
+            if (childCount == 1 && tail == 0 && pEntries.Count == 1)
             {
-                // BUG-CRB-089: never write a 0-fence (Count == 0, TailChild != 0) non-root interior page;
-                // non-root interior single-child underflow / redistribution is not recorded.
-                failure = $"NotModelled.Index.NonRootInteriorSingleChildUnderflow: unlinking child {childToRemove} leaves non-root interior page {parentPage} with a single child; interior redistribution/merge is not recorded";
-                RollbackUnlink();
-                return false;
+                tail = ChildOf(pEntries[0]);
+                pEntries.Clear();
             }
 
             byte[] updatedInterior = parentRaw.ToArray();
             uint prevPeer = parent.PreviousPeer;
             uint nextPeer = parent.NextPeer;
-            if (!IndexPages.TryMakeInterior(updatedInterior, pEntries, tail, parent.Level, _d, out failure))
+            int interiorPrefix = pEntries.Count > 1 ? parent.PrefixLength : 0;
+            if (!IndexPages.TryMakeInterior(updatedInterior, pEntries, tail, parent.Level, _d, out failure, interiorPrefix))
             {
                 RollbackUnlink();
                 return false;
@@ -6588,7 +7056,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
 
         if (entries.Length <= 1)
         {
-            if (!UnlinkEmptyIndexLeaf(physical, at.Leaf, leaf, seen, edits, releasedAtClose, out failure))
+            if (!UnlinkEmptyIndexLeaf(physical, at.Leaf, leaf, seen, edits, releasedAtClose, out failure, hintEntry: oldEntry))
             {
                 return false;
             }

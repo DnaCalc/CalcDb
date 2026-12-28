@@ -24,6 +24,14 @@ internal static class Program
         {
             return Serve.Run();
         }
+        if (args.Length >= 2 && args[0] == "--mixed-lock-peer")
+        {
+            return MixedLockPeerProcess.Run(args[1..]);
+        }
+        if (args.Length >= 2 && args[0] == "--crash-peer")
+        {
+            return CrashPayloadPeerProcess.Run(args[1..]);
+        }
         if (args.Length is < 1 or > 2)
         {
             Console.Error.WriteLine("usage: CalcDb.Oracle.Worker <attempt-directory> [participant]");
@@ -420,6 +428,10 @@ internal sealed unsafe partial class Run : IDisposable
             "odbc32" => NativeOdbcProbes.Run(NextSeq(), path, probe, _attemptDir, _question),
             "oledb-com" => NativeOleDbProbes.Run(NextSeq(), path, probe, _attemptDir, _question),
             "net48-odbc" or "net48-oledb" => Net48ClientProbes.Run(NextSeq(), path, probe, _attemptDir, _question),
+            "real-clients" => RealClientProbes.Run(NextSeq(), path, probe, _attemptDir, _question),
+            "mixed-lock" => MixedLockProbes.Run(NextSeq(), path, probe, _attemptDir, _question),
+            "crash-payload" => CrashPayloadProbes.Run(NextSeq(), path, probe, _attemptDir, _question),
+            "oleaut-locale" => OleAutLocaleProbes.Run(NextSeq(), path, probe, _attemptDir, _question),
             _ => throw new InvalidOperationException($"Unsupported NativeApiProbe surface '{probe.Surface}'."),
         };
         RecordEvent(ev);
@@ -637,6 +649,7 @@ internal sealed unsafe partial class Run : IDisposable
     {
         ObjectArg o => _scope.Bound.ContainsKey(o.Name) ? null : o.Name,
         ByRefArg b => FindUnboundObjectArg(b.Inner),
+        VariantArrayArg va => va.Elements.Select(FindUnboundObjectArg).FirstOrDefault(x => x is not null),
         _ => null,
     };
 
@@ -897,6 +910,7 @@ internal sealed unsafe partial class Run : IDisposable
                 DateArg a => new Variant { Vt = 7, I8 = (long)Convert.ToUInt64(a.Bits, 16) },
                 CyArg a => new Variant { Vt = 6, I8 = a.Scaled },
                 BytesArg a => new Variant { Vt = 0x2000 | 17, Ptr = AllocBytes(Convert.FromHexString(a.Hex)) },
+                VariantArrayArg a => new Variant { Vt = 0x2000 | 12, Ptr = AllocVariantArray(a.Elements, index, byRefs) },
                 NullArg => new Variant { Vt = 1 },
                 BstrBytesArg a => new Variant { Vt = 8, Ptr = AllocBstrBytes(Convert.FromHexString(a.Hex)) },
                 EmptyArg => new Variant { Vt = 0 },
@@ -945,6 +959,42 @@ internal sealed unsafe partial class Run : IDisposable
         {
             return Native.SysAllocStringByteLen(p, (uint)bytes.Length);
         }
+    }
+
+    private nint AllocVariantArray(IReadOnlyList<Arg> elements, int index, List<ByRefSlot> byRefs)
+    {
+        nint psa = Native.SafeArrayCreateVector(12 /* VT_VARIANT */, 0, (uint)elements.Count);
+        if (psa == 0)
+        {
+            throw new InvalidOperationException("SAFEARRAY(VT_VARIANT) allocation failed.");
+        }
+        if (Native.SafeArrayAccessData(psa, out nint data) < 0)
+        {
+            _ = Native.SafeArrayDestroy(psa);
+            throw new InvalidOperationException("SAFEARRAY(VT_VARIANT) access failed.");
+        }
+        try
+        {
+            Variant* slots = (Variant*)data;
+            for (int i = 0; i < elements.Count; i++)
+            {
+                Variant el = BuildOne(elements[i], index, byRefs);
+                if ((el.Vt == 9 || el.Vt == 13) && el.Ptr != 0)
+                {
+                    // SafeArrayDestroy releases COM pointers inside VT_VARIANT elements; AddRef to preserve _scope.Bound ownership.
+                    _ = Native.AddRef(el.Ptr);
+                }
+                slots[i] = el;
+            }
+        }
+        catch
+        {
+            _ = Native.SafeArrayUnaccessData(psa);
+            _ = Native.SafeArrayDestroy(psa);
+            throw;
+        }
+        _ = Native.SafeArrayUnaccessData(psa);
+        return psa;
     }
 
     private static nint AllocBytes(byte[] bytes)

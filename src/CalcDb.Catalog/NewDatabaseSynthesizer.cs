@@ -29,7 +29,8 @@ public sealed record NewDatabaseRequest(
     string? Password = null,
     bool EncryptJet4 = false,
     byte[]? Jet4EncodingKey = null,
-    AgileEncryptionMaterial? AccdbEncryptionMaterial = null)
+    AgileEncryptionMaterial? AccdbEncryptionMaterial = null,
+    bool LargeFileMode = false)
 {
     /// <summary>General - Legacy sort order (<c>1033, 0, 0</c>) for <c>dbLangGeneral</c> Jet 4 MDB and ACCDB 2007 databases.</summary>
     public static TextSortOrder GeneralLegacySort { get; } = new(1033, 0, 0);
@@ -463,6 +464,10 @@ public static class NewDatabaseSynthesizer
         {
             throw new ArgumentException("dbEncrypt (Option=66) applies only to Jet 4 MDB.", nameof(request));
         }
+        if (request.LargeFileMode && request.Format == FileFormat.Jet4)
+        {
+            throw new ArgumentException("Large-File Mode is supported only on ACE ACCDB databases, not Jet 4 MDB (A-04 D-LARGE-1).", nameof(request));
+        }
 
         FormatDescriptor d = descriptor ?? FormatDescriptor.Jet4Family;
         uint sortTypeInfo = PackSortOrder(request.SortOrder);
@@ -659,6 +664,13 @@ public static class NewDatabaseSynthesizer
             // 0:Connect, 1:Database, 2:DateCreate, 3:DateUpdate, 4:Flags, 5:ForeignName, 6:Id,
             // 7:Lv, 8:LvExtra, 9:LvModule, 10:LvProp, 11:Name, 12:Owner, 13:ParentId,
             // 14:RmtInfoLong, 15:RmtInfoShort, 16:Type.
+            // A-04 §2.2 / D-LARGE-2 (evidence/r-large-1/lfm-prop-accdb b1675b0488.a1):
+            // when LargeFileMode is enabled on ACCDB, emit the 63-byte inline MR2 "CalcDbLargeMode"=True (0xFF)
+            // property in MSysDb.LvProp on Page 17 so the empty LargeCapable ACCDB stays exactly 42 pages.
+            EncodedField lvPropField = request.LargeFileMode && row.Id == MSysDbId
+                ? EncodedField.OfBytes(LongValuePlan.EncodeInline(LargeFileProperty.EncodeStandaloneBlob(enabled: true)))
+                : EncodedField.Null;
+
             EncodedField[] fields =
             [
                 EncodedField.Null,
@@ -671,7 +683,7 @@ public static class NewDatabaseSynthesizer
                 EncodedField.Null,
                 EncodedField.Null,
                 EncodedField.Null,
-                EncodedField.Null,
+                lvPropField,
                 EncodedField.OfBytes(nameBytes),
                 row.PlaintextOwnerSid is { } sid ? EncodedField.OfBytes(DefaultAdminSecurity.Mask(sid, sidKeystream)) : EncodedField.Null,
                 EncodedField.OfBytes(EncodeInt32LE(row.ParentId)),

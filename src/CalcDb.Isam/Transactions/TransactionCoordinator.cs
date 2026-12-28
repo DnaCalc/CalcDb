@@ -1669,9 +1669,10 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         {
             return;
         }
+        var seen = new PageDedupSet(target);
         foreach (uint page in items)
         {
-            if (!target.Contains(page))
+            if (seen.Add(page))
             {
                 target.Add(page);
             }
@@ -1684,9 +1685,10 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         {
             return;
         }
+        var seen = new PageDedupSet(target);
         foreach (uint page in items)
         {
-            if (!SharedSessionExtent.IsConsumed(cache, page) && !target.Contains(page))
+            if (!SharedSessionExtent.IsConsumed(cache, page) && seen.Add(page))
             {
                 target.Add(page);
             }
@@ -1703,9 +1705,10 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         {
             map[cache] = dest = [];
         }
+        var seen = new PageDedupSet(dest);
         foreach (uint page in items)
         {
-            if (!dest.Contains(page))
+            if (seen.Add(page))
             {
                 dest.Add(page);
             }
@@ -2441,7 +2444,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         for (int i = 0; i < edits.Count; i++)
         {
             PageEdit e = edits[i];
-            if (e.Page == globalMapPage && (e.Delta is BitDelta { Clear: not 0 } or DataPageReplaceRowDelta or WholePage))
+            if (e.Page == globalMapPage && (e.Delta is BitDelta { Clear: not 0 } or BulkBitDelta { ClearMasks: not null } or DataPageReplaceRowDelta or WholePage))
             {
                 return true;
             }
@@ -5386,10 +5389,11 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             {
                 _releaseAtClose[physical.File] = pages = [];
             }
+            var seen = new PageDedupSet(pages);
             for (int ri = 0; ri < releasedAtClose.Count; ri++)
             {
                 uint page = releasedAtClose[ri];
-                if (!pages.Contains(page))
+                if (seen.Add(page))
                 {
                     pages.Add(page);
                 }
@@ -7108,10 +7112,11 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                     {
                         _releaseAtClose[counters.File] = closePages = [];
                     }
+                    var closeSeen = new PageDedupSet(closePages);
                     for (int ai = 0; ai < ext.AllocatedPages.Count; ai++)
                     {
                         uint page = ext.AllocatedPages[ai];
-                        if (!closePages.Contains(page))
+                        if (closeSeen.Add(page))
                         {
                             closePages.Add(page);
                         }
@@ -7119,7 +7124,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                     for (int ui = 0; ui < ext.UnusedExtentPages.Count; ui++)
                     {
                         uint page = ext.UnusedExtentPages[ui];
-                        if (!closePages.Contains(page))
+                        if (closeSeen.Add(page))
                         {
                             closePages.Add(page);
                         }
@@ -8791,9 +8796,10 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                 if (_releaseAtClose.TryGetValue(cache, out List<uint>? exclRelease) && exclRelease.Count > 0)
                 {
                     List<uint> exclReleasePages = [];
+                    var exclDedup = new PageDedupSet();
                     foreach (uint page in exclRelease)
                     {
-                        if (!SharedSessionExtent.IsConsumed(cache, page) && !exclReleasePages.Contains(page))
+                        if (!SharedSessionExtent.IsConsumed(cache, page) && exclDedup.Add(page))
                         {
                             exclReleasePages.Add(page);
                         }
@@ -8805,12 +8811,13 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                             return (MutationOpen.Publication, OtherWorkspaceRollbackExtentDetail);
                         }
                         var exclAllocator = new PageAllocator(cache, FormatDescriptor.Jet4Family, cache.KnownExtentPages, allowPendingRollbackExtent: true);
-                        foreach (uint page in exclReleasePages)
+                        List<PageEdit> exclBulkEdits = [];
+                        if (!exclAllocator.TryFreeBulk(null, exclReleasePages, exclBulkEdits, out string? freeFail))
                         {
-                            if (exclAllocator.Free(null, page, out string? freeFail) is not { } free)
-                            {
-                                return (MutationOpen.Publication, $"the combined closing commit cannot free released page {page}: {freeFail}");
-                            }
+                            return (MutationOpen.Publication, $"the combined closing commit cannot free released pages: {freeFail}");
+                        }
+                        foreach (PageEdit free in exclBulkEdits)
+                        {
                             if (pendingDeferred.Edits.Any(pe => pe.Page == free.Page) || exclCloseEdits!.Any(ce => ce.Page == free.Page))
                             {
                                 return (MutationOpen.Publication, $"the combined closing commit cannot merge overlapping map page {free.Page}");
@@ -8860,6 +8867,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         List<PageEdit> frees = [];
         List<LockResource> footprint = [];
         List<uint> releasedPages = [];
+        var releaseDedup = new PageDedupSet();
         List<uint>? sharedRemaining = null;
         HashSet<uint>? sharedConsumed = null;
         bool hasSharedState = ownedRollbackExtent
@@ -8868,7 +8876,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         {
             foreach (uint page in sharedRemaining)
             {
-                if (!releasedPages.Contains(page))
+                if (releaseDedup.Add(page))
                 {
                     releasedPages.Add(page);
                 }
@@ -8880,7 +8888,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             {
                 if ((!hasSharedState || sharedConsumed is null || !sharedConsumed.Contains(page))
                     && !SharedSessionExtent.IsConsumed(cache, page)
-                    && !releasedPages.Contains(page))
+                    && releaseDedup.Add(page))
                 {
                     releasedPages.Add(page);
                 }
@@ -8891,7 +8899,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             foreach (uint page in rolledBack)
             {
                 if ((!hasSharedState || sharedConsumed is null || !sharedConsumed.Contains(page))
-                    && !releasedPages.Contains(page))
+                    && releaseDedup.Add(page))
                 {
                     releasedPages.Add(page);
                 }
@@ -8904,14 +8912,13 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                 return (MutationOpen.Publication, OtherWorkspaceRollbackExtentDetail);
             }
             var allocator = new PageAllocator(cache, FormatDescriptor.Jet4Family, cache.KnownExtentPages, allowPendingRollbackExtent: true);
-            HashSet<ulong> lockedMapPages = [];
-            foreach (uint page in releasedPages)
+            if (!allocator.TryFreeBulk(null, releasedPages, frees, out string? failure))
             {
-                if (allocator.Free(null, page, out string? failure) is not { } free)
-                {
-                    return (MutationOpen.Publication, $"the closing commit cannot free released page {page}: {failure}");
-                }
-                frees.Add(free);
+                return (MutationOpen.Publication, $"the closing commit cannot free released pages: {failure}");
+            }
+            HashSet<ulong> lockedMapPages = [];
+            foreach (PageEdit free in frees)
+            {
                 if (lockedMapPages.Add(free.Page))
                 {
                     footprint.Add(new LockResource(free.Page, LockPurpose.Map));

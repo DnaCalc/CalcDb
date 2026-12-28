@@ -2179,9 +2179,11 @@ internal static class ActionRoute
         {
             return false;
         }
+        const int MaxIndexedLockCandidates = 65_536;
         ReadOnlySpan<byte> prefix = keyBuf[..keyLen];
         List<RowId> hits = [];
-        if (!nav.TryCollectPrefix(prefix, hits, exactKey: false, excludeSelf: null, stopAfterFirst: false, out _))
+        if (!nav.TryCollectPrefix(prefix, hits, exactKey: false, excludeSelf: null, stopAfterFirst: false, MaxIndexedLockCandidates, out _, out bool exceededLockLimit)
+            || exceededLockLimit)
         {
             return false;
         }

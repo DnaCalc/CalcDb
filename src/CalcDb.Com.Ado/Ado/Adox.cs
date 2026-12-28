@@ -248,6 +248,10 @@ internal sealed unsafe class AdoxCatalogObject : AdoObject
 
     internal void EvictCachedView(string name) => _views?.Evict(name);
 
+    internal void EvictCachedProcedure(string name) => _procedures?.Evict(name);
+
+    internal void EvictCachedTable(string name) => _tables?.Evict(name);
+
     private CallResult PutActiveConnection(nint arg)
     {
         if (AdoxRegistration.IsNothingObject(arg))
@@ -332,6 +336,29 @@ internal sealed unsafe class AdoxTablesObject : AdoObject
             table.Release();
         }
         _tableObjects.Clear();
+    }
+
+    internal void Evict(string name)
+    {
+        if (_tableObjects.Remove(name, out AdoxTableObject? table))
+        {
+            table.Release();
+        }
+    }
+
+    internal static void RefreshTableMetadata(AdoOpenSession session, AdoxTableObject table)
+    {
+        if (CatalogTables(session, out _) is not { } tables)
+        {
+            return;
+        }
+        ListedTableEntry? live = tables.FirstOrDefault(t => string.Equals(t.Entry.Name, table.TableName, StringComparison.OrdinalIgnoreCase));
+        if (live is not null)
+        {
+            table.SetTableType(live.TableType);
+            table.MarkCatalogBound();
+            PopulateTableColumns(session, table, live);
+        }
     }
 
     protected override void OnFinalRelease()
@@ -563,11 +590,13 @@ internal sealed unsafe class AdoxTablesObject : AdoObject
             table.PopulateExistingColumn(col.Name, dataType, definedSize, precision, scale, col.IsAutoNumber, !nullable, columnAttributes, typeRefusal: null);
         }
 
-        // Populate Table.Indexes and Table.Keys (8efbd67ea8.a1 calls 234-239 ACCDB, 379-384 Jet 4 MDB).
+        // Populate Table.Indexes and Table.Keys (8efbd67ea8.a1 calls 234-239 ACCDB, 379-384 Jet 4 MDB;
+        // evidence/r-ado-stream-record-adox/adox-live-append-and-openschema-restrictions-accdb 86a16034a8.a1
+        // calls 84-95, 157-169).
         IndexDescriptorRules ixRules = session.Format.IndexDescriptor;
         var physByNum = def.PhysicalIndexes.ToDictionary(static p => p.Number);
-        var pkIndexes = new List<(string Name, bool IsUnique)>();
-        bool hasNonPrimaryIndex = false;
+        var pkIndexes = new List<(string Name, bool IsUnique, int IndexNulls)>();
+        var nonPkIndexes = new List<(string Name, bool IsUnique, int IndexNulls, bool IsForeignKey)>();
         bool hasNonPrimaryUniqueIndex = false;
         foreach (LogicalIndex logical in def.LogicalIndexes)
         {
@@ -582,62 +611,59 @@ internal sealed unsafe class AdoxTablesObject : AdoObject
             bool isPk = logical.IndexType == ixRules.PrimaryKeyType;
             bool isFk = logical.IndexType == ixRules.ForeignKeyType;
             bool isUnique = isPk || phys.Unique(ixRules);
+            int indexNulls = isPk ? 1 : (phys.IgnoreNulls(ixRules) ? 2 : (phys.Required(ixRules) ? 1 : 0));
             if (isPk)
             {
-                pkIndexes.Add((logical.Name, isUnique));
+                pkIndexes.Add((logical.Name, isUnique, indexNulls));
             }
             else
             {
-                hasNonPrimaryIndex = true;
+                nonPkIndexes.Add((logical.Name, isUnique, indexNulls, isFk));
                 if (isUnique && !isFk)
                 {
                     hasNonPrimaryUniqueIndex = true;
                 }
             }
         }
-        bool hasForeignKey = false;
+        var foreignKeys = new List<(string Name, string RelatedTable)>();
         if (session.Relationships(out _) is { } rels)
         {
             foreach (Relationship rel in rels)
             {
                 if (string.Equals(rel.ForeignTable, target.Entry.Name, StringComparison.OrdinalIgnoreCase))
                 {
-                    hasForeignKey = true;
-                    break;
+                    foreignKeys.Add((rel.Name, rel.Table));
                 }
             }
         }
 
-        // evidence/r-q109-ready-gate/lock-xproc-v12-and-adox-persist-edges-accdb-mdb (8efbd67ea8.a1 calls 234-239
-        // ACCDB, 379-384 Jet 4 MDB) records Table.Indexes and Table.Keys only for primary-key-only tables (Rich).
-        // Defer refusals to Indexes/Keys access so Catalog.Tables enumeration stays valid for tables with FKs/secondary indexes.
-        if (hasNonPrimaryIndex)
+        pkIndexes.Sort(static (a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name));
+        nonPkIndexes.Sort(static (a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name));
+        foreach ((string ixName, bool isUnique, int indexNulls) in pkIndexes)
         {
-            table.SetIndexesRefusal(Failure.NotModelled(
-                "NotModelled.AdoxTableIndexesNonPrimary",
-                $"ADOX.Table.Indexes on table '{target.Entry.Name}' with non-primary indexes is not recorded"));
+            table.PopulateExistingIndex(ixName, primaryKey: true, isUnique, indexNulls, isForeignKey: false);
         }
-        else
+        foreach ((string ixName, bool isUnique, int indexNulls, bool isFk) in nonPkIndexes)
         {
-            pkIndexes.Sort(static (a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name));
-            foreach ((string ixName, bool isUnique) in pkIndexes)
-            {
-                table.PopulateExistingIndex(ixName, primaryKey: true, isUnique);
-            }
+            table.PopulateExistingIndex(ixName, primaryKey: false, isUnique, indexNulls, isForeignKey: isFk);
         }
 
-        if (hasNonPrimaryUniqueIndex || hasForeignKey)
+        if (hasNonPrimaryUniqueIndex)
         {
             table.SetKeysRefusal(Failure.NotModelled(
                 "NotModelled.AdoxTableKeysNonPrimary",
-                $"ADOX.Table.Keys on table '{target.Entry.Name}' with foreign or non-primary unique keys is not recorded"));
+                $"ADOX.Table.Keys on table '{target.Entry.Name}' with non-primary unique keys is not recorded"));
         }
         else
         {
-            pkIndexes.Sort(static (a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name));
-            foreach ((string ixName, _) in pkIndexes)
+            foreach ((string ixName, _, _) in pkIndexes)
             {
                 table.PopulateExistingKey(ixName, keyType: 1 /* adKeyPrimary */, relatedTable: "");
+            }
+            foreignKeys.Sort(static (a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name));
+            foreach ((string fkName, string relTable) in foreignKeys)
+            {
+                table.PopulateExistingKey(fkName, keyType: 2 /* adKeyForeign */, relatedTable: relTable);
             }
         }
     }
@@ -818,6 +844,7 @@ internal sealed unsafe class AdoxTablesObject : AdoObject
                 "ADOX.Tables.Append on an ADO Connection whose catalog pages were modified by another in-process session is not recorded"));
         }
         session.Core.RefreshBeforeWrite(allPages: false);
+        _catalog!.ActiveConnection!.ClearErrors();
         if (session.OpenSchemaWriter(out string? writerFailure) is not { } writer)
         {
             return CallResult.Fail(Failure.NotModelled(
@@ -927,9 +954,32 @@ internal sealed unsafe class AdoxTablesObject : AdoObject
         }
         if (target.TableType == "TABLE" && session.IsTableInUse(target.Entry.Name))
         {
-            return CallResult.Fail(Failure.NotModelled(
-                "NotModelled.AdoxDeleteTableInUse",
-                $"ADOX.Tables.Delete on '{target.Entry.Name}' while held open by a Recordset is not recorded"));
+            // evidence/r-ado-stream-record-adox/adox-live-append-and-openschema-restrictions-accdb (86a16034a8.a1
+            // calls 226-236): deleting a table held open by a Recordset fails 0x80040E40 (ACE 3211), replaces
+            // Connection.Errors with one provider entry, and publishes no IErrorInfo.
+            string inUseDesc = $"The database engine could not lock table '{target.Entry.Name}' because it is already in use by another person or process.";
+            const int inUseHResult = unchecked((int)0x80040E40);
+            _catalog!.ActiveConnection!.ReplaceProviderErrors(
+            [
+                new AdoErrorEntry(
+                    inUseHResult,
+                    AceEngineSource,
+                    inUseDesc,
+                    "",
+                    5003009,
+                    "3211",
+                    -534316312),
+            ]);
+            return CallResult.Fail(new Failure(
+                FailureKind.Ado,
+                inUseHResult,
+                AceEngineSource,
+                inUseDesc,
+                "",
+                5003009)
+            {
+                PublishesErrorInfo = false,
+            });
         }
         if (session.Core.HasPendingExternalCatalogWrites())
         {
@@ -938,6 +988,7 @@ internal sealed unsafe class AdoxTablesObject : AdoObject
                 "ADOX.Tables.Delete on an ADO Connection whose catalog pages were modified by another in-process session is not recorded"));
         }
         session.Core.RefreshBeforeWrite(allPages: false);
+        _catalog!.ActiveConnection!.ClearErrors();
         if (session.OpenSchemaWriter(out string? writerFailure) is not { } writer)
         {
             return CallResult.Fail(Failure.NotModelled(
@@ -985,8 +1036,8 @@ internal sealed unsafe class AdoxViewsObject : AdoObject
         .Get("Count", static (self, _) => ((AdoxViewsObject)self).GetCount())
         .Method("Refresh", static (self, _) => ((AdoxViewsObject)self).Refresh())
         .Get("Item", static (self, args) => ((AdoxViewsObject)self).Item(args[0]))
-        .Method("Append", static (_, _) => CallResult.Fail(Failure.NotModelled("NotModelled.AdoxViewsAppend", "ADOX.Views.Append is not recorded")))
-        .Method("Delete", static (_, _) => CallResult.Fail(Failure.NotModelled("NotModelled.AdoxViewsDelete", "ADOX.Views.Delete is not recorded")));
+        .Method("Append", static (self, args) => ((AdoxViewsObject)self).Append(args[0], args[1]))
+        .Method("Delete", static (self, args) => ((AdoxViewsObject)self).Delete(args[0]));
 
     private AdoxCatalogObject? _catalog;
     private readonly Dictionary<string, AdoxViewObject> _viewObjects = new(StringComparer.OrdinalIgnoreCase);
@@ -1120,6 +1171,150 @@ internal sealed unsafe class AdoxViewsObject : AdoObject
         _viewObjects[target.Name] = view;
         return Object(view);
     }
+
+    private CallResult Append(nint nameArg, nint commandArg)
+    {
+        // evidence/r-ado-stream-record-adox/adox-live-append-and-openschema-restrictions-accdb (86a16034a8.a1
+        // calls 196-201): ADOX.Views.Append(name, cmd) creates a saved zero-parameter SELECT query in ACCDB.
+        if (ActiveSession(out CallResult? sessionErr) is not { } session)
+        {
+            return sessionErr!.Value;
+        }
+        if (_catalog!.ActiveConnection!.CheckNotConnectingOrExecuting(out CallResult? connRes))
+        {
+            return connRes!.Value;
+        }
+        if (session.ReadOnly)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxReadOnly", "ADOX.Views.Append on a read-only Connection is not recorded"));
+        }
+        if (!session.Profile.IsAce)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxNonAccdb", "ADOX.Views.Append on a non-ACCDB file is not recorded"));
+        }
+        if (session.Transactions.Depth != 0)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxInsideTransaction", "ADOX.Views.Append inside a transaction is not recorded"));
+        }
+        if (Args.Text(nameArg) is not { } name || string.IsNullOrWhiteSpace(name))
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxViewsAppendArgument", "ADOX.Views.Append requires a non-empty BSTR view name"));
+        }
+        if (AdoxRegistration.ObjectOf<CommandObject>(commandArg) is not { } cmd)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxViewsAppendArgument", "ADOX.Views.Append requires an ADODB.Command object"));
+        }
+        QueryDefinitionCompilation compiled = QueryDefinitionCompiler.Compile(cmd.CommandTextValue, isAdoDdl: true, allowOwnerAccess: true);
+        if (!compiled.Succeeded)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxViewsAppendSql", compiled.Failure?.Message ?? "ADOX.Views.Append SQL compilation failed"));
+        }
+        if (compiled.Family != QueryFamily.Select || compiled.Rows!.Any(static r => r.Attribute == QueryAttributes.Parameter))
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxViewsAppendBody", $"ADOX.Views.Append requires a zero-parameter SELECT query (got {compiled.Family})"));
+        }
+        if (session.Core.HasPendingExternalCatalogWrites())
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.CrossSessionDdlStaleCatalog", "ADOX.Views.Append on a Connection with stale catalog pages is not recorded"));
+        }
+        session.Core.RefreshBeforeWrite(allPages: false);
+        _catalog.ActiveConnection.ClearErrors();
+        if (session.OpenSchemaWriter(out string? writerFailure) is not { } writer)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.SchemaWriter", writerFailure ?? "SchemaWriter unavailable"));
+        }
+        ulong nowBits = SchemaWriter.DateBits(DateTime.Now);
+        SchemaOutcome outcome = writer.CreateQueryDef(
+            session.Transactions,
+            new CreateQueryDefRequest(name, compiled.Family, compiled.Rows!, IsAdoDdl: true),
+            nowBits,
+            nowBits,
+            out _);
+        if (outcome.PublishedAny || outcome.Succeeded)
+        {
+            session.SqlSchemaPublished(outcome.ExtentPages);
+            _catalog.ActiveConnection.IncrementDdlGeneration();
+        }
+        if (outcome.Refused is { } refused)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxViewsAppendRefused", refused.NotWritten ?? $"ADOX.Views.Append '{name}' refused with ACE error {refused.Error}"));
+        }
+        if (outcome.Accepted.Error is { } mutErr)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxViewsAppendAcceptedError", mutErr.Describe()));
+        }
+        return CallResult.Nothing;
+    }
+
+    private CallResult Delete(nint arg)
+    {
+        // evidence/r-ado-stream-record-adox/adox-live-append-and-openschema-restrictions-accdb (86a16034a8.a1
+        // calls 202-208): ADOX.Views.Delete(name) deletes the saved view query in ACCDB.
+        if (ActiveSession(out CallResult? sessionErr) is not { } session)
+        {
+            return sessionErr!.Value;
+        }
+        if (_catalog!.ActiveConnection!.CheckNotConnectingOrExecuting(out CallResult? connRes))
+        {
+            return connRes!.Value;
+        }
+        List<CatalogEntry> views = CatalogViews(session);
+        CatalogEntry? target = null;
+        if (AdoxRegistration.IsIntegerVariant(arg))
+        {
+            if (AdoArgs.Int32(arg) is int index && index >= 0 && index < views.Count)
+            {
+                target = views[index];
+            }
+        }
+        else if (Args.Text(arg) is { } name)
+        {
+            target = views.FirstOrDefault(v => string.Equals(v.Name, name, StringComparison.OrdinalIgnoreCase));
+        }
+        if (target is null)
+        {
+            return AdoxRegistration.ItemNotFound("ADOX.Views");
+        }
+        if (session.ReadOnly)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxReadOnly", "ADOX.Views.Delete on a read-only Connection is not recorded"));
+        }
+        if (!session.Profile.IsAce)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxNonAccdb", "ADOX.Views.Delete on a non-ACCDB file is not recorded"));
+        }
+        if (session.Transactions.Depth != 0)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxInsideTransaction", "ADOX.Views.Delete inside a transaction is not recorded"));
+        }
+        if (session.Core.HasPendingExternalCatalogWrites())
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.CrossSessionDdlStaleCatalog", "ADOX.Views.Delete on a Connection with stale catalog pages is not recorded"));
+        }
+        session.Core.RefreshBeforeWrite(allPages: false);
+        _catalog.ActiveConnection.ClearErrors();
+        if (session.OpenSchemaWriter(out string? writerFailure) is not { } writer)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.SchemaWriter", writerFailure ?? "SchemaWriter unavailable"));
+        }
+        SchemaOutcome outcome = writer.DeleteQueryDef(session.Transactions, target.Name, out _, isAdoDdl: true);
+        if (outcome.PublishedAny || outcome.Succeeded)
+        {
+            session.SqlSchemaPublished(outcome.ExtentPages);
+            _catalog.ActiveConnection.IncrementDdlGeneration();
+        }
+        if (outcome.Refused is { } refused)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxViewsDeleteRefused", refused.NotWritten ?? $"ADOX.Views.Delete '{target.Name}' refused with ACE error {refused.Error}"));
+        }
+        if (outcome.Accepted.Error is { } mutErr)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxViewsDeleteAcceptedError", mutErr.Describe()));
+        }
+        Evict(target.Name);
+        _catalog.EvictCachedTable(target.Name);
+        return CallResult.Nothing;
+    }
 }
 
 /// <summary>ADOX.View object in <see cref="AdoxViewsObject"/>.</summary>
@@ -1154,8 +1349,8 @@ internal sealed unsafe class AdoxProceduresObject : AdoObject
         .Get("Count", static (self, _) => ((AdoxProceduresObject)self).GetCount())
         .Method("Refresh", static (self, _) => ((AdoxProceduresObject)self).Refresh())
         .Get("Item", static (self, args) => ((AdoxProceduresObject)self).Item(args[0]))
-        .Method("Append", static (_, _) => CallResult.Fail(Failure.NotModelled("NotModelled.AdoxProceduresAppend", "ADOX.Procedures.Append is not recorded")))
-        .Method("Delete", static (_, _) => CallResult.Fail(Failure.NotModelled("NotModelled.AdoxProceduresDelete", "ADOX.Procedures.Delete is not recorded")));
+        .Method("Append", static (self, args) => ((AdoxProceduresObject)self).Append(args[0], args[1]))
+        .Method("Delete", static (self, args) => ((AdoxProceduresObject)self).Delete(args[0]));
 
     private AdoxCatalogObject? _catalog;
     private readonly Dictionary<string, AdoxProcedureObject> _procedureObjects = new(StringComparer.OrdinalIgnoreCase);
@@ -1176,6 +1371,14 @@ internal sealed unsafe class AdoxProceduresObject : AdoObject
             proc.Release();
         }
         _procedureObjects.Clear();
+    }
+
+    internal void Evict(string name)
+    {
+        if (_procedureObjects.Remove(name, out AdoxProcedureObject? proc))
+        {
+            proc.Release();
+        }
     }
 
     protected override void OnFinalRelease()
@@ -1308,6 +1511,154 @@ internal sealed unsafe class AdoxProceduresObject : AdoObject
         _procedureObjects[target.Name] = proc;
         return Object(proc);
     }
+
+    private CallResult Append(nint nameArg, nint commandArg)
+    {
+        // evidence/r-ado-stream-record-adox/adox-live-append-and-openschema-restrictions-accdb (86a16034a8.a1
+        // calls 213-215): ADOX.Procedures.Append(name, cmd) creates a saved parameterized query in ACCDB.
+        if (ActiveSession(out CallResult? sessionErr) is not { } session)
+        {
+            return sessionErr!.Value;
+        }
+        if (_catalog!.ActiveConnection!.CheckNotConnectingOrExecuting(out CallResult? connRes))
+        {
+            return connRes!.Value;
+        }
+        if (session.ReadOnly)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxReadOnly", "ADOX.Procedures.Append on a read-only Connection is not recorded"));
+        }
+        if (!session.Profile.IsAce)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxNonAccdb", "ADOX.Procedures.Append on a non-ACCDB file is not recorded"));
+        }
+        if (session.Transactions.Depth != 0)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxInsideTransaction", "ADOX.Procedures.Append inside a transaction is not recorded"));
+        }
+        if (Args.Text(nameArg) is not { } name || string.IsNullOrWhiteSpace(name))
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxProceduresAppendArgument", "ADOX.Procedures.Append requires a non-empty BSTR procedure name"));
+        }
+        if (AdoxRegistration.ObjectOf<CommandObject>(commandArg) is not { } cmd)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxProceduresAppendArgument", "ADOX.Procedures.Append requires an ADODB.Command object"));
+        }
+        QueryDefinitionCompilation compiled = QueryDefinitionCompiler.Compile(cmd.CommandTextValue, isAdoDdl: true);
+        if (!compiled.Succeeded)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxProceduresAppendSql", compiled.Failure?.Message ?? "ADOX.Procedures.Append SQL compilation failed"));
+        }
+        if (compiled.Family != QueryFamily.Select || !compiled.Rows!.Any(static r => r.Attribute == QueryAttributes.Parameter))
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoxProceduresAppendBody",
+                $"ADOX.Procedures.Append requires a parameterized SELECT query (got {compiled.Family})"));
+        }
+        if (session.Core.HasPendingExternalCatalogWrites())
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.CrossSessionDdlStaleCatalog", "ADOX.Procedures.Append on a Connection with stale catalog pages is not recorded"));
+        }
+        session.Core.RefreshBeforeWrite(allPages: false);
+        _catalog.ActiveConnection.ClearErrors();
+        if (session.OpenSchemaWriter(out string? writerFailure) is not { } writer)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.SchemaWriter", writerFailure ?? "SchemaWriter unavailable"));
+        }
+        ulong nowBits = SchemaWriter.DateBits(DateTime.Now);
+        SchemaOutcome outcome = writer.CreateQueryDef(
+            session.Transactions,
+            new CreateQueryDefRequest(name, compiled.Family, compiled.Rows!, IsAdoDdl: true),
+            nowBits,
+            nowBits,
+            out _);
+        if (outcome.PublishedAny || outcome.Succeeded)
+        {
+            session.SqlSchemaPublished(outcome.ExtentPages);
+            _catalog.ActiveConnection.IncrementDdlGeneration();
+        }
+        if (outcome.Refused is { } refused)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxProceduresAppendRefused", refused.NotWritten ?? $"ADOX.Procedures.Append '{name}' refused with ACE error {refused.Error}"));
+        }
+        if (outcome.Accepted.Error is { } mutErr)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxProceduresAppendAcceptedError", mutErr.Describe()));
+        }
+        return CallResult.Nothing;
+    }
+
+    private CallResult Delete(nint arg)
+    {
+        // evidence/r-ado-stream-record-adox/adox-live-append-and-openschema-restrictions-accdb (86a16034a8.a1
+        // calls 216-221): ADOX.Procedures.Delete(name) deletes the saved procedure query in ACCDB.
+        if (ActiveSession(out CallResult? sessionErr) is not { } session)
+        {
+            return sessionErr!.Value;
+        }
+        if (_catalog!.ActiveConnection!.CheckNotConnectingOrExecuting(out CallResult? connRes))
+        {
+            return connRes!.Value;
+        }
+        if (CatalogProcedures(session, out Failure? refusal) is not { } procedures)
+        {
+            return CallResult.Fail(refusal!);
+        }
+        CatalogEntry? target = null;
+        if (AdoxRegistration.IsIntegerVariant(arg))
+        {
+            if (AdoArgs.Int32(arg) is int index && index >= 0 && index < procedures.Count)
+            {
+                target = procedures[index];
+            }
+        }
+        else if (Args.Text(arg) is { } name)
+        {
+            target = procedures.FirstOrDefault(p => string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase));
+        }
+        if (target is null)
+        {
+            return AdoxRegistration.ItemNotFound("ADOX.Procedures");
+        }
+        if (session.ReadOnly)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxReadOnly", "ADOX.Procedures.Delete on a read-only Connection is not recorded"));
+        }
+        if (!session.Profile.IsAce)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxNonAccdb", "ADOX.Procedures.Delete on a non-ACCDB file is not recorded"));
+        }
+        if (session.Transactions.Depth != 0)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxInsideTransaction", "ADOX.Procedures.Delete inside a transaction is not recorded"));
+        }
+        if (session.Core.HasPendingExternalCatalogWrites())
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.CrossSessionDdlStaleCatalog", "ADOX.Procedures.Delete on a Connection with stale catalog pages is not recorded"));
+        }
+        session.Core.RefreshBeforeWrite(allPages: false);
+        _catalog.ActiveConnection.ClearErrors();
+        if (session.OpenSchemaWriter(out string? writerFailure) is not { } writer)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.SchemaWriter", writerFailure ?? "SchemaWriter unavailable"));
+        }
+        SchemaOutcome outcome = writer.DeleteQueryDef(session.Transactions, target.Name, out _, isAdoDdl: true);
+        if (outcome.PublishedAny || outcome.Succeeded)
+        {
+            session.SqlSchemaPublished(outcome.ExtentPages);
+            _catalog.ActiveConnection.IncrementDdlGeneration();
+        }
+        if (outcome.Refused is { } refused)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxProceduresDeleteRefused", refused.NotWritten ?? $"ADOX.Procedures.Delete '{target.Name}' refused with ACE error {refused.Error}"));
+        }
+        if (outcome.Accepted.Error is { } mutErr)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxProceduresDeleteAcceptedError", mutErr.Describe()));
+        }
+        Evict(target.Name);
+        return CallResult.Nothing;
+    }
 }
 
 /// <summary>ADOX.Procedure object in <see cref="AdoxProceduresObject"/>.</summary>
@@ -1413,8 +1764,8 @@ internal sealed unsafe class AdoxTableObject : AdoObject
         Failure? typeRefusal = null) =>
         _columns.PopulateExisting(name, dataType, definedSize, precision, numericScale, autoIncrement, required, attributes, typeRefusal);
 
-    internal void PopulateExistingIndex(string name, bool primaryKey, bool unique) =>
-        _indexes.PopulateExisting(name, primaryKey, unique);
+    internal void PopulateExistingIndex(string name, bool primaryKey, bool unique, int indexNulls = 1, bool isForeignKey = false) =>
+        _indexes.PopulateExisting(name, primaryKey, unique, indexNulls, isForeignKey);
 
     internal void PopulateExistingKey(string name, int keyType, string relatedTable) =>
         _keys.PopulateExisting(name, keyType, relatedTable);
@@ -1496,17 +1847,17 @@ internal sealed unsafe class AdoxTableObject : AdoObject
     }
 }
 
-/// <summary>ADOX.Indexes collection on <see cref="AdoxTableObject"/> (evidence/r-q109-ready-gate/lock-xproc-v12-and-adox-persist-edges-accdb-mdb 8efbd67ea8.a1 calls 234-236 ACCDB, 379-381 Jet 4 MDB).</summary>
+/// <summary>ADOX.Indexes collection on <see cref="AdoxTableObject"/> (evidence/r-q109-ready-gate 8efbd67ea8.a1; evidence/r-ado-stream-record-adox/adox-live-append-and-openschema-restrictions-accdb 86a16034a8.a1 calls 72-113).</summary>
 internal sealed unsafe class AdoxIndexesObject : AdoObject
 {
     private static readonly InterfaceDecl Decl = AdoxRegistration.Use(AdoxTypes.Indexes);
     private static readonly nint Vtable = DualEntries.Build(Decl);
     private static readonly OperationTable Operations = new OperationTable(Decl)
         .Get("Count", static (self, _) => ((AdoxIndexesObject)self).GetCount())
-        .Method("Refresh", static (_, _) => CallResult.Nothing)
+        .Method("Refresh", static (self, _) => ((AdoxIndexesObject)self).Refresh())
         .Get("Item", static (self, args) => ((AdoxIndexesObject)self).Item(args[0]))
-        .Method("Append", static (_, _) => CallResult.Fail(Failure.NotModelled("NotModelled.AdoxIndexesAppend", "ADOX.Indexes.Append is not recorded")))
-        .Method("Delete", static (_, _) => CallResult.Fail(Failure.NotModelled("NotModelled.AdoxIndexesDelete", "ADOX.Indexes.Delete is not recorded")));
+        .Method("Append", static (self, args) => ((AdoxIndexesObject)self).Append(args))
+        .Method("Delete", static (self, args) => ((AdoxIndexesObject)self).Delete(args[0]));
 
     private AdoxTableObject? _table;
     private readonly List<AdoxIndexObject> _items = [];
@@ -1533,11 +1884,20 @@ internal sealed unsafe class AdoxIndexesObject : AdoObject
         _items.Clear();
     }
 
-    internal void PopulateExisting(string name, bool primaryKey, bool unique) =>
-        _items.Add(new AdoxIndexObject(name, primaryKey, unique));
+    internal void PopulateExisting(string name, bool primaryKey, bool unique, int indexNulls = 1, bool isForeignKey = false) =>
+        _items.Add(new AdoxIndexObject(name, primaryKey, unique, indexNulls, clustered: false, isForeignKey));
 
     private CallResult GetCount() =>
         _refusal is { } r ? CallResult.Fail(r) : Int32(_items.Count);
+
+    private CallResult Refresh()
+    {
+        if (_table is { IsCatalogBound: true, ParentCatalog.ActiveConnection: { IsOpen: true, OpenSession: { } session } })
+        {
+            AdoxTablesObject.RefreshTableMetadata(session, _table);
+        }
+        return CallResult.Nothing;
+    }
 
     private CallResult Item(nint arg)
     {
@@ -1560,6 +1920,194 @@ internal sealed unsafe class AdoxIndexesObject : AdoObject
         return match is not null ? Object(match) : AdoxRegistration.ItemNotFound("ADOX.Indexes");
     }
 
+    private CallResult Append(ReadOnlySpan<nint> args)
+    {
+        if (_table is not { IsCatalogBound: true })
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoxDraftIndexesAppend",
+                "ADOX.Indexes.Append on a draft (non-catalog-bound) Table is not recorded"));
+        }
+        if (_table.ParentCatalog?.ActiveConnection is not { IsOpen: true, OpenSession: { } session } cn)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoxNoActiveConnection",
+                "ADOX.Indexes.Append requires an open CalcDb ADODB.Connection"));
+        }
+        if (cn.CheckNotConnectingOrExecuting(out CallResult? connRes))
+        {
+            return connRes!.Value;
+        }
+        if (session.ReadOnly)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxReadOnly", "ADOX.Indexes.Append on a read-only Connection is not recorded"));
+        }
+        if (!session.Profile.IsAce)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxNonAccdb", "ADOX.Indexes.Append on a non-ACCDB file is not recorded"));
+        }
+        if (session.Transactions.Depth != 0)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxInsideTransaction", "ADOX.Indexes.Append inside a transaction is not recorded"));
+        }
+        if (args.Length == 0 || args[0] == 0 || AdoxRegistration.ObjectOf<AdoxIndexObject>(args[0]) is not { } indexObj)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoxIndexesAppendArgument",
+                "ADOX.Indexes.Append with a non-Index object is not recorded"));
+        }
+        if (string.IsNullOrWhiteSpace(indexObj.IndexName) || indexObj.ColumnsCollection.Count != 1)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoxIndexesAppendShape",
+                "ADOX.Indexes.Append is recorded only for a single-column Index with a non-empty Name"));
+        }
+        if (indexObj.IsPrimaryKey || indexObj.IsUnique || indexObj.IsClustered)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoxIndexesAppendShape",
+                $"ADOX.Indexes.Append with PrimaryKey={indexObj.IsPrimaryKey}, Unique={indexObj.IsUnique}, Clustered={indexObj.IsClustered} is not recorded"));
+        }
+        if (indexObj.IndexNulls != 1)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoxIndexesAppendNulls",
+                $"ADOX.Indexes.Append with IndexNulls={indexObj.IndexNulls} is not recorded (only default adIndexNullsDisallow=1 is recorded)"));
+        }
+        if (session.Core.HasPendingExternalCatalogWrites())
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.CrossSessionDdlStaleCatalog", "ADOX.Indexes.Append on a Connection with stale catalog pages is not recorded"));
+        }
+        session.Core.RefreshBeforeWrite(allPages: false);
+        cn.ClearErrors();
+        if (session.OpenSchemaWriter(out string? writerFailure) is not { } writer)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.SchemaWriter", writerFailure ?? "SchemaWriter unavailable"));
+        }
+        string[] colNames = [.. indexObj.ColumnsCollection.Select(static c => c.ColumnName)];
+        var newIndex = new NewIndex(
+            indexObj.IndexName,
+            colNames,
+            PrimaryKey: indexObj.IsPrimaryKey,
+            Unique: indexObj.IsUnique && !indexObj.IsPrimaryKey,
+            DisallowNull: !indexObj.IsPrimaryKey && indexObj.IndexNulls == 1,
+            IgnoreNull: !indexObj.IsPrimaryKey && indexObj.IndexNulls == 2);
+        ulong nowBits = SchemaWriter.DateBits(DateTime.Now);
+        SchemaOutcome outcome = writer.CreateIndex(
+            session.Transactions,
+            new CreateIndexRequest(_table.TableName, newIndex, SchemaRoute.Sql),
+            nowBits);
+        if (outcome.PublishedAny || outcome.Succeeded)
+        {
+            session.SqlSchemaPublished(outcome.ExtentPages);
+            cn.IncrementDdlGeneration();
+        }
+        if (outcome.Refused is { } refused)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoxIndexesAppendRefused",
+                refused.NotWritten ?? $"ADOX.Indexes.Append '{indexObj.IndexName}' refused with ACE error {refused.Error}"));
+        }
+        if (outcome.Accepted.Error is { } mutErr)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxIndexesAppendAcceptedError", mutErr.Describe()));
+        }
+        AdoxTablesObject.RefreshTableMetadata(session, _table);
+        return CallResult.Nothing;
+    }
+
+    private CallResult Delete(nint arg)
+    {
+        if (_table is not { IsCatalogBound: true })
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoxDraftIndexesDelete",
+                "ADOX.Indexes.Delete on a draft Table is not recorded"));
+        }
+        if (_table.ParentCatalog?.ActiveConnection is not { IsOpen: true, OpenSession: { } session } cn)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoxNoActiveConnection",
+                "ADOX.Indexes.Delete requires an open CalcDb ADODB.Connection"));
+        }
+        if (cn.CheckNotConnectingOrExecuting(out CallResult? connRes))
+        {
+            return connRes!.Value;
+        }
+        if (session.ReadOnly)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxReadOnly", "ADOX.Indexes.Delete on a read-only Connection is not recorded"));
+        }
+        if (!session.Profile.IsAce)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxNonAccdb", "ADOX.Indexes.Delete on a non-ACCDB file is not recorded"));
+        }
+        if (session.Transactions.Depth != 0)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxInsideTransaction", "ADOX.Indexes.Delete inside a transaction is not recorded"));
+        }
+        AdoxIndexObject? target = null;
+        if (AdoxRegistration.IsIntegerVariant(arg))
+        {
+            if (AdoArgs.Int32(arg) is int index && index >= 0 && index < _items.Count)
+            {
+                target = _items[index];
+            }
+        }
+        else if (Args.Text(arg) is { } name)
+        {
+            target = _items.FirstOrDefault(i => string.Equals(i.IndexName, name, StringComparison.OrdinalIgnoreCase));
+        }
+        if (target is null)
+        {
+            return AdoxRegistration.ItemNotFound("ADOX.Indexes");
+        }
+        if (target.IsPrimaryKey)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoxIndexesDeletePrimaryKey",
+                $"ADOX.Indexes.Delete on primary key index '{target.IndexName}' is not recorded"));
+        }
+        if (target.IsForeignKey)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoxIndexesDeleteForeignKey",
+                $"ADOX.Indexes.Delete on foreign-key backing index '{target.IndexName}' is not recorded"));
+        }
+        if (session.Core.HasPendingExternalCatalogWrites())
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.CrossSessionDdlStaleCatalog", "ADOX.Indexes.Delete on a Connection with stale catalog pages is not recorded"));
+        }
+        session.Core.RefreshBeforeWrite(allPages: false);
+        cn.ClearErrors();
+        if (session.OpenSchemaWriter(out string? writerFailure) is not { } writer)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.SchemaWriter", writerFailure ?? "SchemaWriter unavailable"));
+        }
+        ulong nowBits = SchemaWriter.DateBits(DateTime.Now);
+        SchemaOutcome outcome = writer.DropIndex(
+            session.Transactions,
+            new DropIndexRequest(_table.TableName, target.IndexName, SchemaRoute.Sql),
+            nowBits);
+        if (outcome.PublishedAny || outcome.Succeeded)
+        {
+            session.SqlSchemaPublished(outcome.ExtentPages);
+            cn.IncrementDdlGeneration();
+        }
+        if (outcome.Refused is { } refused)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoxIndexesDeleteRefused",
+                refused.NotWritten ?? $"ADOX.Indexes.Delete '{target.IndexName}' refused with ACE error {refused.Error}"));
+        }
+        if (outcome.Accepted.Error is { } mutErr)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxIndexesDeleteAcceptedError", mutErr.Describe()));
+        }
+        AdoxTablesObject.RefreshTableMetadata(session, _table);
+        return CallResult.Nothing;
+    }
+
     protected override void OnFinalRelease()
     {
         _table = null;
@@ -1568,29 +2116,118 @@ internal sealed unsafe class AdoxIndexesObject : AdoObject
     }
 }
 
-/// <summary>ADOX.Index object in <see cref="AdoxIndexesObject"/>.</summary>
+/// <summary>ADOX.Index object (coclass CLSID {0000061E-0000-0010-8000-00AA006D2EA4}, default interface _Index).</summary>
 internal sealed unsafe class AdoxIndexObject : AdoObject
 {
     private static readonly InterfaceDecl Decl = AdoxRegistration.Use(AdoxTypes.Index);
     private static readonly nint Vtable = DualEntries.Build(Decl);
     private static readonly OperationTable Operations = new OperationTable(Decl)
         .Get("Name", static (self, _) => Text(((AdoxIndexObject)self).IndexName))
+        .Put("Name", static (self, args) => ((AdoxIndexObject)self).PutName(args[0]))
+        .Get("Clustered", static (self, _) => Bool(((AdoxIndexObject)self)._clustered))
+        .Put("Clustered", static (self, args) => ((AdoxIndexObject)self).PutClustered(args[0]))
+        .Get("IndexNulls", static (self, _) => Int32(((AdoxIndexObject)self)._indexNulls))
+        .Put("IndexNulls", static (self, args) => ((AdoxIndexObject)self).PutIndexNulls(args[0]))
         .Get("PrimaryKey", static (self, _) => Bool(((AdoxIndexObject)self)._primaryKey))
-        .Get("Unique", static (self, _) => Bool(((AdoxIndexObject)self)._unique));
+        .Put("PrimaryKey", static (self, args) => ((AdoxIndexObject)self).PutPrimaryKey(args[0]))
+        .Get("Unique", static (self, _) => Bool(((AdoxIndexObject)self)._unique))
+        .Put("Unique", static (self, args) => ((AdoxIndexObject)self).PutUnique(args[0]))
+        .Get("Columns", static (self, _) => Object(((AdoxIndexObject)self)._columns));
 
-    private readonly bool _primaryKey;
-    private readonly bool _unique;
+    private readonly AdoxColumnsObject _columns;
+    private string _name;
+    private bool _primaryKey;
+    private bool _unique;
+    private bool _clustered;
+    private int _indexNulls;
+    private readonly bool _isForeignKey;
 
-    public AdoxIndexObject(string name, bool primaryKey, bool unique) : base(Decl, Vtable, "ADOX.Index")
+    public AdoxIndexObject(string name = "", bool primaryKey = false, bool unique = false, int indexNulls = 1, bool clustered = false, bool isForeignKey = false) : base(Decl, Vtable, "ADOX.Index")
     {
-        IndexName = name;
+        _name = name;
         _primaryKey = primaryKey;
         _unique = unique;
+        _indexNulls = indexNulls;
+        _clustered = clustered;
+        _isForeignKey = isForeignKey;
+        _columns = new AdoxColumnsObject(table: null);
     }
 
-    internal string IndexName { get; }
+    public static int Create(HostBinding binding, nint outer, in Guid iid, nint* result) =>
+        Publish(new AdoxIndexObject(), outer, iid, result);
+
+    internal string IndexName => _name;
+
+    internal bool IsPrimaryKey => _primaryKey;
+
+    internal bool IsUnique => _unique;
+
+    internal bool IsClustered => _clustered;
+
+    internal bool IsForeignKey => _isForeignKey;
+
+    internal int IndexNulls => _indexNulls;
+
+    internal IReadOnlyList<AdoxColumnObject> ColumnsCollection => _columns.Items;
 
     protected override OperationTable Table => Operations;
+
+    private CallResult PutName(nint arg)
+    {
+        if (Args.Text(arg) is not { } name)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxIndexName", "ADOX.Index.Name requires a BSTR"));
+        }
+        _name = name;
+        return CallResult.Nothing;
+    }
+
+    private CallResult PutClustered(nint arg)
+    {
+        if (AdoArgs.Bool(arg) is not bool clustered)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxIndexClustered", "ADOX.Index.Clustered requires a Boolean"));
+        }
+        _clustered = clustered;
+        return CallResult.Nothing;
+    }
+
+    private CallResult PutIndexNulls(nint arg)
+    {
+        if (AdoArgs.Int32(arg) is not int nulls)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxIndexNulls", "ADOX.Index.IndexNulls requires AllowNullsEnum"));
+        }
+        _indexNulls = nulls;
+        return CallResult.Nothing;
+    }
+
+    private CallResult PutPrimaryKey(nint arg)
+    {
+        if (AdoArgs.Bool(arg) is not bool primary)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxIndexPrimaryKey", "ADOX.Index.PrimaryKey requires a Boolean"));
+        }
+        _primaryKey = primary;
+        return CallResult.Nothing;
+    }
+
+    private CallResult PutUnique(nint arg)
+    {
+        if (AdoArgs.Bool(arg) is not bool unique)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxIndexUnique", "ADOX.Index.Unique requires a Boolean"));
+        }
+        _unique = unique;
+        return CallResult.Nothing;
+    }
+
+    protected override void OnFinalRelease()
+    {
+        _columns.InvalidateTable();
+        _columns.Release();
+        base.OnFinalRelease();
+    }
 }
 
 /// <summary>ADOX.Keys collection on <see cref="AdoxTableObject"/> (evidence/r-q109-ready-gate/lock-xproc-v12-and-adox-persist-edges-accdb-mdb 8efbd67ea8.a1 calls 237-239, 255-276 ACCDB; 382-384, 400-421 Jet 4 MDB).</summary>
@@ -1600,10 +2237,10 @@ internal sealed unsafe class AdoxKeysObject : AdoObject
     private static readonly nint Vtable = DualEntries.Build(Decl);
     private static readonly OperationTable Operations = new OperationTable(Decl)
         .Get("Count", static (self, _) => ((AdoxKeysObject)self).GetCount())
-        .Method("Refresh", static (_, _) => CallResult.Nothing)
+        .Method("Refresh", static (self, _) => ((AdoxKeysObject)self).Refresh())
         .Get("Item", static (self, args) => ((AdoxKeysObject)self).Item(args[0]))
         .Method("Append", static (self, args) => ((AdoxKeysObject)self).Append(args))
-        .Method("Delete", static (_, _) => CallResult.Fail(Failure.NotModelled("NotModelled.AdoxKeysDelete", "ADOX.Keys.Delete is not recorded")));
+        .Method("Delete", static (self, args) => ((AdoxKeysObject)self).Delete(args[0]));
 
     private AdoxTableObject? _table;
     private readonly List<AdoxKeyObject> _items = [];
@@ -1638,6 +2275,15 @@ internal sealed unsafe class AdoxKeysObject : AdoObject
     private CallResult GetCount() =>
         _refusal is { } r ? CallResult.Fail(r) : Int32(_items.Count);
 
+    private CallResult Refresh()
+    {
+        if (_table is { IsCatalogBound: true, ParentCatalog.ActiveConnection: { IsOpen: true, OpenSession: { } session } })
+        {
+            AdoxTablesObject.RefreshTableMetadata(session, _table);
+        }
+        return CallResult.Nothing;
+    }
+
     private CallResult Item(nint arg)
     {
         if (_refusal is { } r)
@@ -1661,17 +2307,109 @@ internal sealed unsafe class AdoxKeysObject : AdoObject
 
     private CallResult Append(ReadOnlySpan<nint> args)
     {
-        if (_table is { IsCatalogBound: true })
-        {
-            return CallResult.Fail(Failure.NotModelled(
-                "NotModelled.AdoxLiveKeysAppend",
-                "Appending keys to a catalog-bound ADOX.Table via Keys.Append is not recorded"));
-        }
         if (args.Length == 0 || args[0] == 0 || AdoxRegistration.ObjectOf<AdoxKeyObject>(args[0]) is not { } keyObj)
         {
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.AdoxKeysAppendArgument",
                 "ADOX.Keys.Append with a non-Key object is not recorded"));
+        }
+        if (_table is { IsCatalogBound: true })
+        {
+            // evidence/r-ado-stream-record-adox/adox-live-append-and-openschema-restrictions-accdb (86a16034a8.a1
+            // calls 130-192): live Keys.Append supports PK (Type=1) and FK (Type=2) on catalog-bound ACCDB tables.
+            if (_table.ParentCatalog?.ActiveConnection is not { IsOpen: true, OpenSession: { } session } cn)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.AdoxNoActiveConnection",
+                    "ADOX.Keys.Append requires an open CalcDb ADODB.Connection"));
+            }
+            if (cn.CheckNotConnectingOrExecuting(out CallResult? connRes))
+            {
+                return connRes!.Value;
+            }
+            if (session.ReadOnly)
+            {
+                return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxReadOnly", "ADOX.Keys.Append on a read-only Connection is not recorded"));
+            }
+            if (!session.Profile.IsAce)
+            {
+                return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxNonAccdb", "ADOX.Keys.Append on a non-ACCDB file is not recorded"));
+            }
+            if (session.Transactions.Depth != 0)
+            {
+                return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxInsideTransaction", "ADOX.Keys.Append inside a transaction is not recorded"));
+            }
+            if (string.IsNullOrWhiteSpace(keyObj.KeyName) || keyObj.ColumnsCollection.Count == 0)
+            {
+                return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxLiveKeysAppendShape", "ADOX.Keys.Append requires a Key with a non-empty Name and at least one Column"));
+            }
+            if (keyObj.UpdateRule != 0 || keyObj.DeleteRule != 0)
+            {
+                return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxLiveKeysAppendRules", $"ADOX.Key '{keyObj.KeyName}' UpdateRule={keyObj.UpdateRule}/DeleteRule={keyObj.DeleteRule} is not recorded on live Keys.Append"));
+            }
+            if (session.Core.HasPendingExternalCatalogWrites())
+            {
+                return CallResult.Fail(Failure.NotModelled("NotModelled.CrossSessionDdlStaleCatalog", "ADOX.Keys.Append on a Connection with stale catalog pages is not recorded"));
+            }
+            session.Core.RefreshBeforeWrite(allPages: false);
+            cn.ClearErrors();
+            if (session.OpenSchemaWriter(out string? writerFailure) is not { } writer)
+            {
+                return CallResult.Fail(Failure.NotModelled("NotModelled.SchemaWriter", writerFailure ?? "SchemaWriter unavailable"));
+            }
+            string[] cols = [.. keyObj.ColumnsCollection.Select(static c => c.ColumnName)];
+            ulong nowBits = SchemaWriter.DateBits(DateTime.Now);
+            SchemaOutcome outcome;
+            if (keyObj.KeyType == 1) // adKeyPrimary
+            {
+                outcome = writer.CreateIndex(
+                    session.Transactions,
+                    new CreateIndexRequest(_table.TableName, new NewIndex(keyObj.KeyName, cols, PrimaryKey: true), SchemaRoute.Sql),
+                    nowBits);
+            }
+            else if (keyObj.KeyType == 2) // adKeyForeign
+            {
+                if (string.IsNullOrWhiteSpace(keyObj.RelatedTable))
+                {
+                    return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxLiveKeysAppend", $"ADOX foreign Key '{keyObj.KeyName}' requires RelatedTable"));
+                }
+                string[] refCols = new string[keyObj.ColumnsCollection.Count];
+                for (int i = 0; i < keyObj.ColumnsCollection.Count; i++)
+                {
+                    string rc = keyObj.ColumnsCollection[i].RelatedColumn;
+                    if (string.IsNullOrWhiteSpace(rc))
+                    {
+                        return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxLiveKeysAppend", $"ADOX foreign Key '{keyObj.KeyName}' requires RelatedColumn on every column"));
+                    }
+                    refCols[i] = rc;
+                }
+                outcome = writer.AddForeignKey(
+                    session.Transactions,
+                    new AddForeignKeyRequest(_table.TableName, new NewForeignKey(keyObj.KeyName, cols, keyObj.RelatedTable, refCols), SchemaRoute.Sql),
+                    nowBits,
+                    nowBits);
+            }
+            else
+            {
+                return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxLiveKeysAppend", $"ADOX.Keys.Append with Key Type={keyObj.KeyType} is not recorded"));
+            }
+            if (outcome.PublishedAny || outcome.Succeeded)
+            {
+                session.SqlSchemaPublished(outcome.ExtentPages);
+                cn.IncrementDdlGeneration();
+            }
+            if (outcome.Refused is { } refused)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.AdoxLiveKeysAppendRefused",
+                    refused.NotWritten ?? $"ADOX.Keys.Append '{keyObj.KeyName}' refused with ACE error {refused.Error}"));
+            }
+            if (outcome.Accepted.Error is { } mutErr)
+            {
+                return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxLiveKeysAppendAcceptedError", mutErr.Describe()));
+            }
+            AdoxTablesObject.RefreshTableMetadata(session, _table);
+            return CallResult.Nothing;
         }
         if (_items.Contains(keyObj))
         {
@@ -1681,6 +2419,93 @@ internal sealed unsafe class AdoxKeysObject : AdoObject
         }
         keyObj.AddRef();
         _items.Add(keyObj);
+        return CallResult.Nothing;
+    }
+
+    private CallResult Delete(nint arg)
+    {
+        if (_table is not { IsCatalogBound: true })
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxDraftKeysDelete", "ADOX.Keys.Delete on a draft Table is not recorded"));
+        }
+        if (_table.ParentCatalog?.ActiveConnection is not { IsOpen: true, OpenSession: { } session } cn)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxNoActiveConnection", "ADOX.Keys.Delete requires an open CalcDb ADODB.Connection"));
+        }
+        if (cn.CheckNotConnectingOrExecuting(out CallResult? connRes))
+        {
+            return connRes!.Value;
+        }
+        if (session.ReadOnly)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxReadOnly", "ADOX.Keys.Delete on a read-only Connection is not recorded"));
+        }
+        if (!session.Profile.IsAce)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxNonAccdb", "ADOX.Keys.Delete on a non-ACCDB file is not recorded"));
+        }
+        if (session.Transactions.Depth != 0)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxInsideTransaction", "ADOX.Keys.Delete inside a transaction is not recorded"));
+        }
+        AdoxKeyObject? target = null;
+        if (AdoxRegistration.IsIntegerVariant(arg))
+        {
+            if (AdoArgs.Int32(arg) is int index && index >= 0 && index < _items.Count)
+            {
+                target = _items[index];
+            }
+        }
+        else if (Args.Text(arg) is { } name)
+        {
+            target = _items.FirstOrDefault(k => string.Equals(k.KeyName, name, StringComparison.OrdinalIgnoreCase));
+        }
+        if (target is null)
+        {
+            return AdoxRegistration.ItemNotFound("ADOX.Keys");
+        }
+        if (session.Core.HasPendingExternalCatalogWrites())
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.CrossSessionDdlStaleCatalog", "ADOX.Keys.Delete on a Connection with stale catalog pages is not recorded"));
+        }
+        session.Core.RefreshBeforeWrite(allPages: false);
+        cn.ClearErrors();
+        if (session.OpenSchemaWriter(out string? writerFailure) is not { } writer)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.SchemaWriter", writerFailure ?? "SchemaWriter unavailable"));
+        }
+        ulong nowBits = SchemaWriter.DateBits(DateTime.Now);
+        SchemaOutcome outcome;
+        if (target.KeyType == 2) // adKeyForeign
+        {
+            outcome = writer.DeleteRelation(session.Transactions, new DeleteRelationRequest(target.KeyName, SchemaRoute.Sql), nowBits);
+        }
+        else if (target.KeyType == 1) // adKeyPrimary
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoxKeysDeletePrimaryKey",
+                $"ADOX.Keys.Delete on primary key '{target.KeyName}' is not recorded"));
+        }
+        else
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxKeysDelete", $"ADOX.Keys.Delete for Key Type={target.KeyType} is not recorded"));
+        }
+        if (outcome.PublishedAny || outcome.Succeeded)
+        {
+            session.SqlSchemaPublished(outcome.ExtentPages);
+            cn.IncrementDdlGeneration();
+        }
+        if (outcome.Refused is { } refused)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoxKeysDeleteRefused",
+                refused.NotWritten ?? $"ADOX.Keys.Delete '{target.KeyName}' refused with ACE error {refused.Error}"));
+        }
+        if (outcome.Accepted.Error is { } mutErr)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxKeysDeleteAcceptedError", mutErr.Describe()));
+        }
+        AdoxTablesObject.RefreshTableMetadata(session, _table);
         return CallResult.Nothing;
     }
 
@@ -1813,7 +2638,7 @@ internal sealed unsafe class AdoxColumnsObject : AdoObject
     private static readonly nint Vtable = DualEntries.Build(Decl);
     private static readonly OperationTable Operations = new OperationTable(Decl)
         .Get("Count", static (self, _) => ((AdoxColumnsObject)self).GetCount())
-        .Method("Refresh", static (_, _) => CallResult.Nothing)
+        .Method("Refresh", static (self, _) => ((AdoxColumnsObject)self).Refresh())
         .Get("Item", static (self, args) => ((AdoxColumnsObject)self).Item(args[0]))
         .Method("Append", static (self, args) => ((AdoxColumnsObject)self).Append(args));
 
@@ -1867,6 +2692,15 @@ internal sealed unsafe class AdoxColumnsObject : AdoObject
     private CallResult GetCount() =>
         _refusal is { } refusal ? CallResult.Fail(refusal) : Int32(_items.Count);
 
+    private CallResult Refresh()
+    {
+        if (_table is { IsCatalogBound: true, ParentCatalog.ActiveConnection: { IsOpen: true, OpenSession: { } session } })
+        {
+            AdoxTablesObject.RefreshTableMetadata(session, _table);
+        }
+        return CallResult.Nothing;
+    }
+
     private CallResult Item(nint arg)
     {
         if (_refusal is { } refusal)
@@ -1898,9 +2732,99 @@ internal sealed unsafe class AdoxColumnsObject : AdoObject
     {
         if (_table is { IsCatalogBound: true })
         {
-            return CallResult.Fail(Failure.NotModelled(
-                "NotModelled.AdoxLiveColumnsAppend",
-                "Appending columns to a catalog-bound ADOX.Table via Columns.Append is not recorded"));
+            // evidence/r-ado-stream-record-adox/adox-live-append-and-openschema-restrictions-accdb (86a16034a8.a1
+            // calls 28-69): live Columns.Append adds nullable or required columns to catalog-bound ACCDB tables
+            // via AlterAddColumn, and refuses pre-append Column.Properties("Default") with 0x80040E21.
+            if (_table.ParentCatalog?.ActiveConnection is not { IsOpen: true, OpenSession: { } session } cn)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.AdoxNoActiveConnection",
+                    "ADOX.Columns.Append requires an open CalcDb ADODB.Connection"));
+            }
+            if (cn.CheckNotConnectingOrExecuting(out CallResult? connRes))
+            {
+                return connRes!.Value;
+            }
+            if (session.ReadOnly)
+            {
+                return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxReadOnly", "ADOX.Columns.Append on a read-only Connection is not recorded"));
+            }
+            if (!session.Profile.IsAce)
+            {
+                return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxNonAccdb", "ADOX.Columns.Append on a non-ACCDB file is not recorded"));
+            }
+            if (session.Transactions.Depth != 0)
+            {
+                return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxInsideTransaction", "ADOX.Columns.Append inside a transaction is not recorded"));
+            }
+            if (args.Length == 0 || args[0] == 0 || AdoxRegistration.ObjectOf<AdoxColumnObject>(args[0]) is not { } liveCol)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.AdoxLiveColumnsAppendArgument",
+                    "Live ADOX.Columns.Append with a non-Column argument is not recorded"));
+            }
+            if (liveCol.HasModifiedProperty("Default"))
+            {
+                const int multiStepHr = unchecked((int)0x80040E21);
+                cn.ReplaceProviderErrors(
+                [
+                    new AdoErrorEntry(
+                        multiStepHr,
+                        AceEngineSource,
+                        MultipleStepDescription,
+                        "",
+                        5000000,
+                        "",
+                        0),
+                ]);
+                return CallResult.Fail(new Failure(
+                    FailureKind.Ado,
+                    multiStepHr,
+                    AceEngineSource,
+                    MultipleStepDescription,
+                    "",
+                    5000000)
+                {
+                    PublishesErrorInfo = false,
+                });
+            }
+            if (liveCol.ToNewField(out string? liveNotModelled, forLiveAlter: true) is not { } liveField)
+            {
+                return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxColumn", liveNotModelled!));
+            }
+            if (session.Core.HasPendingExternalCatalogWrites())
+            {
+                return CallResult.Fail(Failure.NotModelled("NotModelled.CrossSessionDdlStaleCatalog", "ADOX.Columns.Append on a Connection with stale catalog pages is not recorded"));
+            }
+            session.Core.RefreshBeforeWrite(allPages: false);
+            cn.ClearErrors();
+            if (session.OpenSchemaWriter(out string? writerFailure) is not { } writer)
+            {
+                return CallResult.Fail(Failure.NotModelled("NotModelled.SchemaWriter", writerFailure ?? "SchemaWriter unavailable"));
+            }
+            SchemaRoute route = liveField.Type is NewFieldType.Decimal or NewFieldType.Guid ? SchemaRoute.Ado : SchemaRoute.Sql;
+            ulong nowBits = SchemaWriter.DateBits(DateTime.Now);
+            SchemaOutcome outcome = writer.AlterAddColumn(
+                session.Transactions,
+                new AlterAddColumnRequest(_table.TableName, liveField, route),
+                nowBits);
+            if (outcome.PublishedAny || outcome.Succeeded)
+            {
+                session.SqlSchemaPublished(outcome.ExtentPages);
+                cn.IncrementDdlGeneration();
+            }
+            if (outcome.Refused is { } refused)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.AdoxLiveColumnsAppendRefused",
+                    refused.NotWritten ?? $"ADOX.Columns.Append '{liveCol.ColumnName}' refused with ACE error {refused.Error}"));
+            }
+            if (outcome.Accepted.Error is { } mutErr)
+            {
+                return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxLiveColumnsAppendAcceptedError", mutErr.Describe()));
+            }
+            AdoxTablesObject.RefreshTableMetadata(session, _table);
+            return CallResult.Nothing;
         }
         if (args.Length == 0 || args[0] == 0)
         {
@@ -2025,6 +2949,7 @@ internal sealed unsafe class AdoxColumnObject : AdoObject
     private int _precision;
     private byte _numericScale;
     private int _attributes;
+    private bool _attributesSet;
     private string _relatedColumn = "";
     private Failure? _typeRefusal;
 
@@ -2056,10 +2981,34 @@ internal sealed unsafe class AdoxColumnObject : AdoObject
 
     private CallResult PutAttributes(nint arg)
     {
-        _ = arg;
-        return CallResult.Fail(Failure.NotModelled(
-            "NotModelled.AdoxColumnAttributes",
-            "Setting ADOX.Column.Attributes is not recorded"));
+        // evidence/r-ado-stream-record-adox/adox-live-append-and-openschema-restrictions-accdb (86a16034a8.a1
+        // calls 30, 41, 51): Column.Attributes accepts ColumnAttributesEnum bitmask (0 = required, 1 = adColFixed,
+        // 2 = adColNullable, 3 = adColFixed | adColNullable).
+        if (AdoArgs.Int32(arg) is not int attrs || attrs is < 0 or > 3)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoxColumnAttributes",
+                "Setting ADOX.Column.Attributes outside 0..3 is not recorded"));
+        }
+        _attributes = attrs;
+        _attributesSet = true;
+        return CallResult.Nothing;
+    }
+
+    internal bool HasModifiedProperty(string name)
+    {
+        if (_slots is null)
+        {
+            return false;
+        }
+        foreach (PropertySlot slot in _slots)
+        {
+            if (slot.Modified && string.Equals(slot.Descriptor.Name, name, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     internal string RelatedColumn => _relatedColumn;
@@ -2160,7 +3109,7 @@ internal sealed unsafe class AdoxColumnObject : AdoObject
         return Object(_properties);
     }
 
-    internal NewField? ToNewField(out string? notModelled)
+    internal NewField? ToNewField(out string? notModelled, bool forLiveAlter = false)
     {
         if (_slots is not null)
         {
@@ -2179,8 +3128,12 @@ internal sealed unsafe class AdoxColumnObject : AdoObject
         }
         bool autoIncrement = ReadModifiedBool("Autoincrement") ?? false;
         bool? nullable = ReadModifiedBool("Nullable");
+        if (nullable is null && _attributesSet)
+        {
+            nullable = (_attributes & 2) != 0;
+        }
         bool autoGenerate = ReadModifiedBool("Jet OLEDB:AutoGenerate") ?? false;
-        bool unicodeCompression = ReadModifiedBool("Jet OLEDB:Compressed UNICODE Strings") ?? true;
+        bool unicodeCompression = ReadModifiedBool("Jet OLEDB:Compressed UNICODE Strings") ?? !forLiveAlter;
         bool required = nullable is bool n ? !n : true;
         bool requiredOther = nullable == false;
 

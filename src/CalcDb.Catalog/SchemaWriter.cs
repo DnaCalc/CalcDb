@@ -7914,9 +7914,10 @@ public sealed partial class SchemaWriter
             }
             byte requiredVersion = hasDateTime2 ? Ace2019VersionCode : Ace2016VersionCode;
             byte currentVersion = (byte)_d.Header.Version.Read(page0);
-            if (currentVersion < requiredVersion)
+            byte upgradedVersion = LargeFileMode.UpgradePreservingSeal(currentVersion, requiredVersion);
+            if (upgradedVersion != currentVersion)
             {
-                if (!work.Apply(new PageEdit(0, new BytePatch(_d.Header.Version.Offset, [requiredVersion]), PageRole.NativeState)))
+                if (!work.Apply(new PageEdit(0, new BytePatch(_d.Header.Version.Offset, [upgradedVersion]), PageRole.NativeState)))
                 {
                     return work.NotWritten();
                 }
@@ -13695,12 +13696,14 @@ public sealed partial class SchemaWriter
                 return NotWritten("page 0 could not be read for Ace2010 version upgrade");
             }
             byte currentVersion = (byte)_d.Header.Version.Read(page0);
-            if (currentVersion < Ace2010VersionCode)
+            byte upgradedVersion = LargeFileMode.UpgradePreservingSeal(currentVersion, Ace2010VersionCode);
+            if (upgradedVersion != currentVersion)
             {
                 // evidence/r-q97-ready-gate/compact-repair-and-encrypted-compact-kept-pages-accdb-mdb
                 // (b99afe390d.a1 call 15, accdb-before-compact page 0 +0x14 -> 0x03):
-                // appending a calculated column to an Ace2007 table upgrades page 0 offset 0x14 to Ace2010 (0x03).
-                if (!work.Apply(new PageEdit(0, new BytePatch(_d.Header.Version.Offset, [Ace2010VersionCode]), PageRole.NativeState)))
+                // appending a calculated column to an Ace2007 table upgrades page 0 offset 0x14 to Ace2010 (0x03),
+                // preserving any Page 0 0x80 LargeActive safety seal (A-04 §2.3 D-LARGE-3).
+                if (!work.Apply(new PageEdit(0, new BytePatch(_d.Header.Version.Offset, [upgradedVersion]), PageRole.NativeState)))
                 {
                     return work.NotWritten();
                 }
@@ -16288,9 +16291,10 @@ public sealed partial class SchemaWriter
                     : daoHasBigInt ? Ace2016VersionCode
                     : Ace2010VersionCode;
                 byte currentVersion = (byte)_d.Header.Version.Read(page0);
-                if (currentVersion < requiredVersion)
+                byte upgradedVersion = LargeFileMode.UpgradePreservingSeal(currentVersion, requiredVersion);
+                if (upgradedVersion != currentVersion)
                 {
-                    if (!work.Apply(new PageEdit(0, new BytePatch(_d.Header.Version.Offset, [requiredVersion]), PageRole.NativeState)))
+                    if (!work.Apply(new PageEdit(0, new BytePatch(_d.Header.Version.Offset, [upgradedVersion]), PageRole.NativeState)))
                     {
                         return work.NotWritten();
                     }
@@ -16345,9 +16349,10 @@ public sealed partial class SchemaWriter
                 // FCMinReadVer, FCMinWriteVer, FCMinDesignVer incrementally to MSysObjects.LvProp (3 slots per type).
                 byte requiredVersion = hasDateTime2 ? Ace2019VersionCode : Ace2016VersionCode;
                 byte currentVersion = (byte)_d.Header.Version.Read(page0);
-                if (currentVersion < requiredVersion)
+                byte upgradedVersion = LargeFileMode.UpgradePreservingSeal(currentVersion, requiredVersion);
+                if (upgradedVersion != currentVersion)
                 {
-                    if (!work.Apply(new PageEdit(0, new BytePatch(_d.Header.Version.Offset, [requiredVersion]), PageRole.NativeState)))
+                    if (!work.Apply(new PageEdit(0, new BytePatch(_d.Header.Version.Offset, [upgradedVersion]), PageRole.NativeState)))
                     {
                         return work.NotWritten();
                     }

@@ -1,0 +1,30 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-oleaut-locale-corpus/oleaut-dates-and-formatting-7lcids",
+  "bookRefs": [
+    "P1.1",
+    "R-EXPR-1",
+    "II-10",
+    "M-07"
+  ],
+  "description": "Direct Windows 11 x64 oleaut32.dll VarDateFromStr (flags 0 and VAR_CALENDAR_GREGORIAN), VarUdateFromDate, VarDateFromUdate, VarFormat, VarFormatNumber, VarFormatCurrency, VarFormatPercent, VarFormatDateTime, VarWeekdayName, and VarMonthName across all 7 target LCIDs (en-ZA, en-US, en-GB, de-DE, fr-FR, tr-TR, ja-JP), paired with ACE 16 SQL CDate/DateValue/TimeValue/DateAdd/DateDiff/DatePart (all firstdayofweek 0..7 x firstweekofyear 0..3)/Format/FormatCurrency/FormatPercent/FormatNumber.",
+  "callerSurface": "oleaut-locale/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "nativeApiProbe",
+    "modules"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {
+      "op": "nativeApiProbe",
+      "surface": "oleaut-locale",
+      "scenario": "dates-and-formatting-7lcids"
+    },
+    {
+      "op": "observeModules",
+      "label": "after-oleaut-dates-formatting"
+    }
+  ]
+}

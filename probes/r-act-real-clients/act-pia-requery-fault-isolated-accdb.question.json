@@ -1,0 +1,38 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-act-real-clients/act-pia-requery-fault-isolated-accdb",
+  "bookRefs": [
+    "P0.4",
+    "R-ORACLE-1",
+    "OR-REENTRY",
+    "9fkt"
+  ],
+  "description": "Formal isolated capture of the ACE Recordset.Requery(QueryDef) fault (qualified.md:230-237, task 9fkt) via isolated x64 .NET Framework 4.8 child processes (SetErrorMode suppressing WER dialogs, running under the attempt's kill-on-close job) across embedded ExcelDna.Interop.Dao PIA vtable (no-arg control, same QueryDef, other QueryDef, param-change + same QueryDef) and dynamic IDispatch, capturing exact exception / fault exit code and ACEDAO.DLL module identity without faulting the worker process.",
+  "callerSurface": "real-clients-pia-requery-isolated/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "nativeApiProbe",
+    "modules"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "main",
+      "fileName": "r-cat-1-accdb-queries.accdb",
+      "sha256": "d53c7ee6e0f16c69107e0be625e15f985312a22f5c03c74b05cb7f6744550b01",
+      "length": 241664,
+      "provenance": "r-cat-1.create-accdb-queries.775ce375fd.a1 qk1-775ce375fd3d6a4f780bce3c0cf531e4c036f1fac57a98eff28a604859920bd0 output:r-cat-1-accdb-queries.accdb"
+    }
+  ],
+  "program": [
+    {
+      "op": "nativeApiProbe",
+      "surface": "real-clients",
+      "scenario": "pia-requery-fault-isolated"
+    },
+    {
+      "op": "observeModules",
+      "label": "after-pia-requery-fault-isolated"
+    }
+  ]
+}

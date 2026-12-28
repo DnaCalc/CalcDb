@@ -1041,11 +1041,13 @@ internal sealed class CatalogRelationshipProbe(
                     failure = nav.LastFailure?.Predicate ?? $"index '{logicalIndex.Name}' traversal failed";
                     return false;
                 }
+                RowLocator effectiveOwned = UsageMapRelocator.ResolveEffectiveMapLocator(targetTable, targetTable.OwnedMap, context.Cache, context.Format, overlay, edits: null);
                 if (matches.Count == 0)
                 {
-                    if (!UsageMaps.TryFirstPage(source, context.Format, targetTable.OwnedMap, extent, out _, out TraversalFailure? ownedFail) && ownedFail is not null)
+                    if (effectiveOwned.Page != 0
+                        && !UsageMaps.TryContainsValidatedPage(source, context.Format, effectiveOwned, extent, 0, out _, out TraversalFailure? ownedFail))
                     {
-                        failure = ownedFail.Predicate;
+                        failure = ownedFail?.Predicate ?? $"owned map for '{logicalIndex.Name}' could not be validated";
                         return false;
                     }
                 }
@@ -1055,9 +1057,9 @@ internal sealed class CatalogRelationshipProbe(
                     for (int m = 0; m < matches.Count; m++)
                     {
                         RowId matchRow = matches[m];
-                        if (targetTable.OwnedMap.Page != 0 && matchRow.Page != lastVerifiedOwnedPage)
+                        if (effectiveOwned.Page != 0 && matchRow.Page != lastVerifiedOwnedPage)
                         {
-                            if (!UsageMaps.TryContainsValidatedPage(source, context.Format, targetTable.OwnedMap, extent, matchRow.Page, out bool pageOwned, out TraversalFailure? pageOwnerFail))
+                            if (!UsageMaps.TryContainsValidatedPage(source, context.Format, effectiveOwned, extent, matchRow.Page, out bool pageOwned, out TraversalFailure? pageOwnerFail))
                             {
                                 failure = pageOwnerFail?.Predicate ?? $"owned map for '{logicalIndex.Name}' could not be validated";
                                 return false;

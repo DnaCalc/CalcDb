@@ -286,21 +286,23 @@ public static class DatabaseCompactor
             }
             if (tdef!.Segments.Count != 1)
             {
-                // BUG-HRV-144; evidence/r-q84-ready-gate/compact-and-alter-multipage-tabledef-accdb (8615c973d3.a1) and
-                // evidence/r-q114-engine-edges/compact-multipage-tdef-and-calcmemo-accdb (3786ef449a.a1 WideT: 170 cols ->
-                // 168 cols after 2 drops = 6,051 bytes = 2 pages): 2-page ACCDB ordinary user TableDefs (with or without
-                // dropped columns) compact into a chained 2-page TableDef on ACCDB -> ACCDB. Jet 4 MDB, cross-format,
-                // >=3-page, and non-ordinary/backing tables stay gated.
-                bool admittedTwoPageAccdb = srcIsAccdb
+                // BUG-HRV-144; evidence/r-q84-ready-gate/compact-and-alter-multipage-tabledef-accdb (8615c973d3.a1),
+                // evidence/r-q114-engine-edges/compact-multipage-tdef-and-calcmemo-accdb (3786ef449a.a1 WideT: 2 pages),
+                // and evidence/r-ado-stream-record-adox/compact-3page-250col-tabledef-accdb (ca6689ca40.a1 Wide250:
+                // 250 cols -> 248 live cols after 2 drops = 8,855 bytes = 3 pages, 42->51->50 -> 41->53->52):
+                // >=2-page ACCDB ordinary user TableDefs (with or without dropped columns) compact into a chained
+                // multi-page TableDef on ACCDB -> ACCDB. Jet 4 MDB, cross-format, and non-ordinary/backing tables
+                // stay gated.
+                bool admittedMultiPageAccdb = srcIsAccdb
                     && dstIsAccdb
-                    && tdef.Segments.Count == 2
+                    && tdef.Segments.Count >= 2
                     && tdef.TableType == 0x4E
                     && !CatalogObjectClassifier.IsComplexBackingTableName(obj.Name);
-                if (!admittedTwoPageAccdb)
+                if (!admittedMultiPageAccdb)
                 {
                     return CompactResult.Fail(
                         CompactFailureKind.NotModelled,
-                        $"table '{obj.Name}' has a {tdef.Segments.Count}-page TableDef (only 2-page ACCDB->ACCDB ordinary TableDef compact is recorded)",
+                        $"table '{obj.Name}' has a {tdef.Segments.Count}-page TableDef (only ACCDB->ACCDB ordinary multi-page TableDef compact is recorded)",
                         "NotModelled.CompactMultiPageTableDef");
                 }
             }
@@ -1218,12 +1220,15 @@ public static class DatabaseCompactor
                     }
                     fixedOff = (ushort)(fixedOff + fixedWidth);
                 }
+                // Preserve source ColumnId on compact (evidence/r-q83-ready-gate/compact-dropped-and-altered-columns-accdb
+                // 2c3936be79.a1 Slots already has 0..4; evidence/r-ado-stream-record-adox/compact-3page-250col-tabledef-accdb
+                // ca6689ca40.a1 Wide250 preserves 0..49, 51..149, 151..249 across 3-page compact with dropped C050/C150).
                 colSpecs[i] = new ColumnSpec(
                     c.Name,
                     c.TypeCode,
                     (ushort)i,
                     newVarIdx,
-                    hasDroppedColumns ? (ushort)i : (ushort)c.ColumnId,
+                    (ushort)c.ColumnId,
                     // Update TypeInfo on ordinary Text columns and non-zero Memo columns; preserve TypeInfo=0 on
                     // Calculated columns (SchemaWriter: TypeInfo=0) and DAO/VersionHistory Memo columns.
                     !ScalarCodecs.IsCalculated(c, d.Payload) && (c.TypeCode == NativeTypes.Text || (c.TypeCode == NativeTypes.Memo && c.TypeInfo != 0)) ? sortTypeInfo : c.TypeInfo,
@@ -1426,27 +1431,26 @@ public static class DatabaseCompactor
             AutoNumberIncrement: srcDef.AutoNumberIncrement);
 
         int provisionalLen = TableDefEncoder.EncodedLength(provisionalSpec, d);
-        int singlePageMax = d.PageSize - d.TableDef.ContinuationDataOffset;
         int tdefPageCount = TableDefEncoder.RequiredPageCount(provisionalLen, d);
         if (tdefPageCount > 1)
         {
-            // BUG-HRV-144; evidence/r-q84-ready-gate/compact-and-alter-multipage-tabledef-accdb (8615c973d3.a1) and
-            // evidence/r-q114-engine-edges/compact-multipage-tdef-and-calcmemo-accdb (3786ef449a.a1 WideT: 2 pages,
-            // 170 -> 168 cols after drops): only 2-page ACCDB -> ACCDB ordinary TableDefs within the recorded final
-            // continuation free-space boundary are admitted.
+            // BUG-HRV-144; evidence/r-q84-ready-gate/compact-and-alter-multipage-tabledef-accdb (8615c973d3.a1),
+            // evidence/r-q114-engine-edges/compact-multipage-tdef-and-calcmemo-accdb (3786ef449a.a1 WideT: 2 pages),
+            // and evidence/r-ado-stream-record-adox/compact-3page-250col-tabledef-accdb (ca6689ca40.a1 Wide250: 3 pages,
+            // 8,855 bytes = 4096 + 4088 + 671, final continuation free = 3409):
+            // >=2-page ACCDB -> ACCDB ordinary TableDefs compact across RequiredPageCount continuation pages.
             bool admittedMultiPage = srcIsAccdb
                 && dstIsAccdb
-                && srcDef.Segments.Count == 2
-                && tdefPageCount == 2
+                && srcDef.Segments.Count >= 2
+                && tdefPageCount >= 2
                 && srcDef.TableType == 0x4E
                 && !CatalogObjectClassifier.IsComplexBackingTableName(source.Object.Name)
-                && provisionalLen > d.PageSize
-                && (provisionalLen - d.PageSize) <= (singlePageMax - d.TableDef.ContinuationDataOffset);
+                && provisionalLen > d.PageSize;
             if (!admittedMultiPage)
             {
                 return CompactResult.Fail(
                     CompactFailureKind.NotModelled,
-                    $"table '{source.Object.Name}' TableDef ({provisionalLen} bytes, {tdefPageCount} pages) exceeds single-page limit (only 2-page ACCDB->ACCDB ordinary TableDefs are recorded)",
+                    $"table '{source.Object.Name}' TableDef ({provisionalLen} bytes, {tdefPageCount} pages) exceeds single-page limit (only ACCDB->ACCDB ordinary multi-page TableDefs are recorded)",
                     "NotModelled.CompactMultiPageTableDef");
             }
         }

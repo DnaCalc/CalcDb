@@ -1,0 +1,50 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-lock-mixed-engine/lock-mixed-write-rebase-alloc-promote-accdb",
+  "bookRefs": [
+    "P0.7",
+    "R-LOCK-4",
+    "WRITE-REBASE",
+    "WRITE-ALLOC",
+    "WRITE-LV",
+    "WRITE-PROMOTE"
+  ],
+  "description": "Two-process concurrent writers across ACE/ACE, ACE/CalcDb, and CalcDb/ACE covering WRITE-REBASE (disjoint rows in same table/index committing A-then-B, B-then-A, and A-rollback+B-commit with kept after-image and independent ACE reopen), WRITE-ALLOC/LV (settling UnqualifiedRetiredPagePolicy via Page 1 global allocation map bits and LVAL page reuse across peer-open vs sole-opener and dbRecycleLVs 0 vs 1), and WRITE-PROMOTE (settling UnqualifiedPromotionPolicy via dbMaxLocksPerFile=10 lock scans and nested BeginTrans/CommitTrans/Rollback .laccdb byte-range lock release scans).",
+  "callerSurface": "mixed-lock-multiprocess/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "nativeApiProbe",
+    "modules"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "accdb",
+      "fileName": "r-lock-3-4-txn-main-accdb.accdb",
+      "sha256": "d13aa3a9aa41e0498f91377b1d936ddef59367392f9827944b37c17c0a7a6a44",
+      "length": 290816,
+      "provenance": "r-lock-3-4-txn.create-main-accdb.db5b43c583.a1 qk1-db5b43c583ceb22b806e9d627e0921a2e15d06f9284f9dd4fd5a368f02b1d490 output:r-lock-3-4-txn-main-accdb.accdb"
+    }
+  ],
+  "program": [
+    {
+      "op": "observeFiles",
+      "label": "before-write-rebase-alloc-promote",
+      "keep": true
+    },
+    {
+      "op": "nativeApiProbe",
+      "surface": "mixed-lock",
+      "scenario": "write-rebase-alloc-promote"
+    },
+    {
+      "op": "observeFiles",
+      "label": "after-write-rebase-alloc-promote",
+      "keep": true
+    },
+    {
+      "op": "observeModules",
+      "label": "after-write-rebase-alloc-promote"
+    }
+  ]
+}

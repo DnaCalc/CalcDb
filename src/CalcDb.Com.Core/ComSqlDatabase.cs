@@ -195,7 +195,22 @@ public sealed class LinkedTargetSession : IDisposable
                 return null;
             }
             ulong pageCount = file.GetExtent() / (ulong)format.PageSize;
-            PageCache cache = file.CreateCache(format.PageSize, DefaultCachePages, locks: null, cipher, out encryptedFile);
+            if (pageCount > LargeFileMode.LargeFileMaxPages)
+            {
+                error = LinkedTargetError.ReadFailure;
+                detail = $"linked database '{fullPath}' extent ({pageCount} pages) exceeds the 64 GiB RowLocator ceiling";
+                return null;
+            }
+            ulong initialExtentLimit = profile.IsAce && (profile.IsLargeFileSealed || pageCount > LargeFileMode.StandardMaxPages)
+                ? LargeFileMode.LargeFileMaxExtentBytes
+                : LargeFileMode.StandardMaxExtentBytes;
+            PageCache cache = file.CreateCache(
+                format.PageSize,
+                DefaultCachePages,
+                locks: null,
+                cipher,
+                out encryptedFile,
+                extentPolicy: new FileExtentPolicy(initialExtentLimit));
             CatalogSnapshot? catalog = CatalogBootstrap.Open(cache, format, pageCount, out CatalogFailure? catFail, readProperties: true);
             if (catalog is null)
             {

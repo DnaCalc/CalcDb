@@ -272,12 +272,12 @@ public sealed unsafe class Wave123AdoPersistAsyncOverflowByRefTests : ComManaged
         byte[] oddBaseTable = SpliceOddColumnProp(validBaseAdtg, baseColDescPos, bodyLen, propId: 0x0001);
         Assert.False(AdoAdtgCodec.TryDecode(oddBaseTable, out _, out Failure? oddTblErr));
         Assert.NotNull(oddTblErr);
-        Assert.Equal(AdoPersistence.InvalidSourceFormatMessage, oddTblErr!.Description);
+        Assert.Equal(AdoPersistence.InvalidAdtgStreamMessage, oddTblErr!.Description);
 
         byte[] oddBaseCol = SpliceOddColumnProp(validBaseAdtg, baseColDescPos, bodyLen, propId: 0x0002);
         Assert.False(AdoAdtgCodec.TryDecode(oddBaseCol, out _, out Failure? oddColErr));
         Assert.NotNull(oddColErr);
-        Assert.Equal(AdoPersistence.InvalidSourceFormatMessage, oddColErr!.Description);
+        Assert.Equal(AdoPersistence.InvalidAdtgStreamMessage, oddColErr!.Description);
     }
 
     private static int FindAdtgColumnDescriptorOffset(byte[] adtg)
@@ -335,7 +335,7 @@ public sealed unsafe class Wave123AdoPersistAsyncOverflowByRefTests : ComManaged
 
         Assert.False(AdoAdtgCodec.TryDecode(ms.ToArray(), out _, out Failure? decErr));
         Assert.NotNull(decErr);
-        Assert.Equal(AdoPersistence.InvalidSourceFormatMessage, decErr!.Description);
+        Assert.Equal(AdoPersistence.InvalidAdtgStreamMessage, decErr!.Description);
 
         static bool adtgTokenHasLen(byte tok) => tok is 0x02 or 0x03 or 0x06 or 0x10;
     }
