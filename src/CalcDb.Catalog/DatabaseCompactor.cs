@@ -7,8 +7,22 @@ using CalcDb.Foundation;
 
 namespace CalcDb.Catalog;
 
+/// <summary>Target Large-File Mode transition requested for <see cref="DatabaseCompactor.CompactFile"/> (A-04 §3.1, §6.4, <c>RQ-LARGE-04</c>).</summary>
+public enum TargetLargeFileMode : byte
+{
+    /// <summary>Preserve source mode: Standard stays Standard; LargeCapable/LargeActive auto-downgrades to LargeCapable (seal cleared) when representable &lt;= 524,287 pages, else LargeActive.</summary>
+    Preserve = 0,
+
+    /// <summary>Opt in to Large-File Mode (writes 63-byte inline <c>CalcDbLargeMode = True</c>; LargeCapable if representable &lt;= 524,287 pages, else LargeActive).</summary>
+    Enable = 1,
+
+    /// <summary>Opt out to Standard non-large ACCDB (strips <c>CalcDbLargeMode</c> and clears Page 0 <c>0x80</c> seal; refuses cleanly if compacted output fails ACE representability predicates or exceeds 524,287 pages).</summary>
+    Disable = 2,
+}
+
 /// <summary>
-/// Parameters for <see cref="DatabaseCompactor.Compact"/> (RB-CLEAN, RB-OPTIONS, RB-PUBLISH;
+/// Parameters for <see cref="DatabaseCompactor.Compact"/> and <see cref="DatabaseCompactor.CompactFile"/>
+/// (RB-CLEAN, RB-OPTIONS, RB-PUBLISH; A-04 §6.4 <c>RQ-LARGE-04</c>;
 /// <c>evidence/r-q51-codecs-props-compact/compact-*</c>, <c>evidence/r-cplx-rebuild/compact-*</c>).
 /// </summary>
 public sealed record CompactRequest(
@@ -24,9 +38,12 @@ public sealed record CompactRequest(
     bool DecryptJet4 = false,
     byte[]? Jet4EncodingKey = null,
     AgileEncryptionMaterial? AccdbEncryptionMaterial = null,
-    bool ResolveRelativeLinks = true);
+    bool ResolveRelativeLinks = true,
+    TargetLargeFileMode TargetLargeFileMode = TargetLargeFileMode.Preserve,
+    long? AvailableDestinationBytes = null,
+    int? SortMemoryBudgetBytes = null);
 
-/// <summary>Typed failure reason from <see cref="DatabaseCompactor.Compact"/>.</summary>
+/// <summary>Typed failure reason from <see cref="DatabaseCompactor.Compact"/> and <see cref="DatabaseCompactor.CompactFile"/>.</summary>
 public enum CompactFailureKind
 {
     None = 0,
@@ -48,6 +65,41 @@ public enum CompactFailureKind
 
     /// <summary>Feature outside the recorded compact set -> NotModelled.</summary>
     NotModelled,
+
+    /// <summary>Compacted live output exceeds target page ceiling (524,287 Standard or 16,777,216 LargeActive) or fails ACE down-conversion representability predicates -> DAO 3049.</summary>
+    SizeLimitExceeded,
+
+    /// <summary>Live-page disk-space preflight detected insufficient free space on the destination volume (A-04 §6.4, P7).</summary>
+    InsufficientSpace,
+
+    /// <summary>Conflicting or unsupported Large-File Mode option (e.g. Enable on Jet 4 MDB) -> DAO 3001.</summary>
+    InvalidArgument,
+}
+
+/// <summary>Result of streaming <see cref="DatabaseCompactor.CompactFile"/> (A-04 §6.4, <c>RQ-LARGE-04</c>).</summary>
+public sealed record CompactFileResult(
+    bool Succeeded,
+    ulong FinalPageCount = 0,
+    LargeFileState ResultingState = LargeFileState.Standard,
+    CompactFailureKind FailureKind = CompactFailureKind.None,
+    string? NotModelledTag = null,
+    string? Detail = null,
+    long EstimatedLiveBytes = 0,
+    int ExternalSortSpillRuns = 0)
+{
+    public static CompactFileResult Ok(
+        ulong finalPageCount,
+        LargeFileState resultingState,
+        long estimatedLiveBytes,
+        int externalSortSpillRuns) =>
+        new(true, finalPageCount, resultingState, CompactFailureKind.None, null, null, estimatedLiveBytes, externalSortSpillRuns);
+
+    public static CompactFileResult Fail(
+        CompactFailureKind kind,
+        string detail,
+        string? notModelledTag = null,
+        long estimatedLiveBytes = 0) =>
+        new(false, 0, LargeFileState.Standard, kind, notModelledTag, detail, estimatedLiveBytes, 0);
 }
 
 /// <summary>Result of <see cref="DatabaseCompactor.Compact"/>.</summary>
@@ -73,7 +125,7 @@ public sealed record CompactResult(
 /// <c>evidence/r-cplx-rebuild/compact-*</c>, <c>evidence/r-def-cat-txn/rb-compact-*</c>,
 /// <c>evidence/r-fix-cat-txn/compact-errors-table-singular</c>).
 /// </summary>
-public static class DatabaseCompactor
+public static partial class DatabaseCompactor
 {
     private const long MaxLvalBudgetBytes = 64L * 1024 * 1024;
 

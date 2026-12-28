@@ -136,8 +136,30 @@ internal sealed unsafe class AdoxCatalogObject : AdoObject
                 NullExcepSource = true,
             });
         }
+        bool? largeFileMode = null;
         foreach (ConnectionKey key in parsed.Keys)
         {
+            if (AceProperties.IsCalcDbLargeFileKey(key.Key))
+            {
+                if (!AceProperties.TryParseCalcDbLargeFileValue(key.Value, out bool parsedLarge))
+                {
+                    return CallResult.Fail(new Failure(
+                        FailureKind.Ado,
+                        unchecked((int)0x800A0BB9),
+                        "ADOX.Catalog",
+                        $"Invalid value '{key.Value}' for '{key.Key}' (expected True/False/1/0)."));
+                }
+                if (largeFileMode is bool prev && prev != parsedLarge)
+                {
+                    return CallResult.Fail(new Failure(
+                        FailureKind.Ado,
+                        unchecked((int)0x800A0BB9),
+                        "ADOX.Catalog",
+                        "Conflicting CalcDb Large-File Mode options in ADOX.Catalog.Create connection string."));
+                }
+                largeFileMode = parsedLarge;
+                continue;
+            }
             if (!string.Equals(key.Key, "Provider", StringComparison.OrdinalIgnoreCase)
                 && !string.Equals(key.Key, "Data Source", StringComparison.OrdinalIgnoreCase))
             {
@@ -198,7 +220,10 @@ internal sealed unsafe class AdoxCatalogObject : AdoObject
         }
 
         FormatDescriptor format = FormatDescriptor.Jet4Family;
-        NewDatabaseRequest request = NewDatabaseRequest.Accdb(NewDatabaseRequest.GeneralLegacySort);
+        NewDatabaseRequest request = NewDatabaseRequest.Accdb(NewDatabaseRequest.GeneralLegacySort) with
+        {
+            LargeFileMode = largeFileMode == true,
+        };
         byte[][] synthesizedPages = NewDatabaseSynthesizer.SynthesizePages(request, format);
         if (SessionFile.CreateNewExclusive(fullPath, out OpenResult opened) is not { } file)
         {

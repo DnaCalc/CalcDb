@@ -36,6 +36,14 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         public bool HasMutated { get; set; }
         public bool LastRollbackChangedShape { get; set; }
 
+        private AdoOpenSession? _lazySession;
+        private TableDefinition? _lazyTable;
+        private ulong _lazyExtent;
+        private RowId? _lastScannedRowId;
+        private string _lazyTableName = string.Empty;
+
+        public bool ScanComplete => _lazySession is null;
+
         public KeysetMembership(List<RowId> rowIds)
         {
             RowIds = rowIds;
@@ -44,6 +52,74 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             {
                 RowDepths.Add(0);
             }
+        }
+
+        public KeysetMembership(
+            List<RowId> initialRowIds,
+            AdoOpenSession? lazySession,
+            TableDefinition? lazyTable,
+            ulong lazyExtent,
+            RowId? lastScannedRowId,
+            string tableName)
+            : this(initialRowIds)
+        {
+            _lazySession = lazySession;
+            _lazyTable = lazyTable;
+            _lazyExtent = lazyExtent;
+            _lastScannedRowId = lastScannedRowId;
+            _lazyTableName = tableName;
+        }
+
+        /// <summary>
+        /// Progressively populate <see cref="RowIds"/> up to <paramref name="targetIndex"/> (inclusive) using a
+        /// short-lived <see cref="RowReader"/> that releases its <see cref="PagePin"/> immediately upon return
+        /// (no idle page pins, no stale transactional <see cref="PrivateOverlay"/>; A-04 §6.6, <c>P9</c>, <c>T-LARGE-15</c>).
+        /// </summary>
+        public bool EnsurePopulatedUpTo(int targetIndex, out Failure? failure)
+        {
+            failure = null;
+            if (_lazySession is null || _lazyTable is null || targetIndex < RowIds.Count)
+            {
+                return true;
+            }
+            using RowReader? scanReader = RowReader.Open(new PageSource(_lazySession.Cache), _lazySession.Format, _lazyTable, _lazyExtent, out TraversalFailure? openTf);
+            if (scanReader is null)
+            {
+                DisposeLazyReader();
+                failure = Failure.NotImplemented($"Keyset table scan failure for '{_lazyTableName}': {openTf?.Predicate}");
+                return false;
+            }
+            while (RowIds.Count <= targetIndex)
+            {
+                RowId? next = scanReader.Scan.Next(_lastScannedRowId);
+                if (next is { } rid)
+                {
+                    RowIds.Add(rid);
+                    RowDepths.Add(0);
+                    _lastScannedRowId = rid;
+                }
+                else
+                {
+                    TraversalFailure? scanFail = scanReader.Scan.LastFailure;
+                    DisposeLazyReader();
+                    if (scanFail is not null)
+                    {
+                        failure = Failure.NotImplemented($"Keyset table scan failure for '{_lazyTableName}': {scanFail.Predicate}");
+                        return false;
+                    }
+                    break;
+                }
+            }
+            return true;
+        }
+
+        public bool EnsureFullyPopulated(out Failure? failure) =>
+            EnsurePopulatedUpTo(int.MaxValue - 1, out failure);
+
+        public void DisposeLazyReader()
+        {
+            _lazySession = null;
+            _lazyTable = null;
         }
 
         public void NotifyPeerRowRemovedAt(KeysetRowSource source, int removedIndex)
@@ -316,18 +392,51 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             }
         }
 
+        // Lazy progressive keyset population (A-04 §6.6, P9, T-LARGE-15; Gate 4 Finding #4):
+        // when opened inside an active BeginTrans (overlay != null), populate eagerly so a later RollbackTrans
+        // can never leave a lazy scan pointing at a disposed PrivateOverlay. Outside a transaction, probe only
+        // the first row and dispose the temporary RowReader immediately (zero idle PagePins!).
         var rowIds = new List<RowId>();
-        RowId? prev = null;
-        while (reader.Scan.Next(prev) is { } next)
+        RowId? firstRow = null;
+        bool lazyPending = false;
+        using (RowReader? probeScanner = RowReader.Open(new PageSource(session.Cache, overlay), session.Format, table, extent, out TraversalFailure? scanOpenTf))
         {
-            rowIds.Add(next);
-            prev = next;
-        }
-        if (reader.Scan.LastFailure is { } scanFail)
-        {
-            reader.Dispose();
-            refusal = Failure.NotImplemented($"Keyset table scan failure for '{tableName}': {scanFail.Predicate}");
-            return null;
+            if (probeScanner is null)
+            {
+                reader.Dispose();
+                refusal = Failure.NotImplemented($"Keyset table scan failure for '{tableName}': {scanOpenTf?.Predicate}");
+                return null;
+            }
+            if (overlay is not null)
+            {
+                RowId? cur = probeScanner.Scan.Next(null);
+                while (cur is { } rid)
+                {
+                    rowIds.Add(rid);
+                    cur = probeScanner.Scan.Next(rid);
+                }
+                if (probeScanner.Scan.LastFailure is { } txnScanFail)
+                {
+                    reader.Dispose();
+                    refusal = Failure.NotImplemented($"Keyset table scan failure for '{tableName}': {txnScanFail.Predicate}");
+                    return null;
+                }
+            }
+            else
+            {
+                firstRow = probeScanner.Scan.Next(null);
+                if (probeScanner.Scan.LastFailure is { } scanFail)
+                {
+                    reader.Dispose();
+                    refusal = Failure.NotImplemented($"Keyset table scan failure for '{tableName}': {scanFail.Predicate}");
+                    return null;
+                }
+                if (firstRow is { } first)
+                {
+                    rowIds.Add(first);
+                    lazyPending = true;
+                }
+            }
         }
 
         IReadOnlyList<ComplexColumnInfo>? complexInfos = session.Sql.ComplexColumns(tableName, table, out _);
@@ -339,7 +448,10 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             return AdoFieldDescriptor.FromTableColumn(c, complexInfo: info, baseTableName: tableName).WithServerKeysetUpdatable(updatable);
         })];
         ColumnDescriptor[] columnMap = [.. table.Columns];
-        return new KeysetRowSource(session, tableName, table, columns, columnMap, rowIds, reader, overlay, extent, editContext, lockPessimistic, fromTable: true, fromSavedQuery: false);
+        var membership = lazyPending
+            ? new KeysetMembership(rowIds, session, table, extent, firstRow, tableName)
+            : new KeysetMembership(rowIds);
+        return new KeysetRowSource(session, tableName, table, columns, columnMap, membership, reader, overlay, extent, editContext, lockPessimistic, fromTable: true, fromSavedQuery: false);
     }
 
     /// <summary>
@@ -501,9 +613,29 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
 
     public IReadOnlyList<string> HeldTables => _heldTables;
 
-    public int KnownCount => _rowIds.Count;
+    /// <summary>Number of <see cref="RowId"/>s materialized so far without forcing full table population (diagnostic for lazy keyset tests).</summary>
+    internal int LoadedRowCount => _rowIds.Count;
 
-    public bool IsEmpty => _rowIds.Count == 0;
+    public int KnownCount
+    {
+        get
+        {
+            _membership.EnsureFullyPopulated(out _);
+            return _rowIds.Count;
+        }
+    }
+
+    public bool IsEmpty
+    {
+        get
+        {
+            if (_rowIds.Count == 0 && !_membership.ScanComplete)
+            {
+                _membership.EnsurePopulatedUpTo(0, out _);
+            }
+            return _rowIds.Count == 0;
+        }
+    }
 
     public bool IsUpdatable => _frame is not null;
 
@@ -606,6 +738,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
 
         DisposeOriginalSnapshot();
         DisposeFetchedRow();
+        _membership.DisposeLazyReader();
         _rowIds.Clear();
         _rowIds.AddRange(newRowIds);
         _rowDepths.Clear();
@@ -846,7 +979,14 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         return true;
     }
 
-    public int KeysetCount => _rowIds.Count;
+    public int KeysetCount
+    {
+        get
+        {
+            _membership.EnsureFullyPopulated(out _);
+            return _rowIds.Count;
+        }
+    }
 
     /// <summary>
     /// True when the current row was deleted via this keyset and has not yet been removed from <see cref="_rowIds"/>
@@ -882,7 +1022,15 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
     public bool TrySeek(int index, out Failure? failure)
     {
         failure = null;
-        if (index < 0 || index >= _rowIds.Count)
+        if (index < 0)
+        {
+            return false;
+        }
+        if (!_membership.EnsurePopulatedUpTo(index, out failure))
+        {
+            return false;
+        }
+        if (index >= _rowIds.Count)
         {
             return false;
         }
@@ -1810,6 +1958,10 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         }
 
         bool wasAddNew = _frame.Mode == EditMode.AddNew;
+        if (wasAddNew && !_membership.EnsureFullyPopulated(out refusal))
+        {
+            return false;
+        }
         if (!wasAddNew && _staleFetchedConflict)
         {
             // evidence/r-oledb-odbc/update-optimistic-conflict calls 24-27,
@@ -2112,6 +2264,10 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             ConsumeDeletedCurrent();
         }
         _membership.Peers.Remove(this);
+        if (_membership.Peers.Count == 0)
+        {
+            _membership.DisposeLazyReader();
+        }
         OnPeerRowRemovedAt = null;
         ReleaseExternalEditLock(transferToTransaction: false);
         if (_externalTableLockPage > 0)

@@ -19151,14 +19151,18 @@ public sealed partial class SchemaWriter
         }
         // evidence/r-q47-bigint-expr-edges/rel-multi-parent-accdb, rel-multi-parent-mdb,
         // evidence/r-q54-excl-ddl-ix-cmd/second-fk-negid-and-lvalchild-accdb, r-q54-excl-ddl-ix-cmd/second-fk-negid-and-lvalchild-mdb:
-        // MSysObjects Type 8 negative IDs step from 0x80000000 by maxNegativeId + 1 without reusing deleted IDs.
-        // If no live negative-Id row exists but MSysRelationships already owns a data page (meaning a sole/highest
-        // relation was previously deleted), refuse because reuse of 0x80000000 is not recorded.
-        if (maxNegativeId is null
+        // MSysObjects Type 8 negative IDs step from 0x80000000 by maxNegativeId + 1 while any negative row exists.
+        // evidence/r-ado-stream-record-adox/adox-live-append-and-openschema-restrictions-accdb (86a16034a8.a1,
+        // seq 168 c2Keys.Delete("FK_Child2_Parent") -> seq 187 cKeys.Append(FK_ChildT_Parent), final page 17 slot 22
+        // & page 8 offset 0x01E0): on ACCDB, when all negative-Id rows have been deleted (maxNegativeId is null) even
+        // though MSysRelationships already owns a data page, ACE 16 reuses 0x80000000 (int.MinValue). Jet 4 MDB has
+        // no retained record for sole-relation deletion + reuse and stays refused by name.
+        if (isJet4Mdb
+            && maxNegativeId is null
             && PinCopy(relationshipsTable.OwnedMap.Page) is { } relOwnedMapPage
             && MapPages.InlinePages(relOwnedMapPage, relationshipsTable.OwnedMap.Row, _d, out _) is { Count: > 0 })
         {
-            return new SchemaRefusal(null, "adding a FOREIGN KEY / Relation after deleting the sole/highest Relation (negative MSysObjects.Id reuse after deletion is not recorded; evidence/r-q47-bigint-expr-edges/rel-multi-parent-* deletes a middle relation only)");
+            return new SchemaRefusal(null, "adding a FOREIGN KEY / Relation on Jet 4 MDB after deleting the sole/highest Relation (negative MSysObjects.Id reuse after deletion is recorded on ACCDB only: evidence/r-ado-stream-record-adox/adox-live-append-and-openschema-restrictions-accdb)");
         }
         int nextId = overrideNextRelationshipId ?? (maxNegativeId is int maxNeg ? maxNeg + 1 : int.MinValue);
 
@@ -21289,8 +21293,35 @@ public sealed partial class SchemaWriter
         return pages;
     }
 
-    private bool TryValidateInlineFreeMapForDrop(RowLocator freeMap, string label, out string? failure)
+    private bool IsLargeFileModeEnabled()
     {
+        if (PinCopy(0) is not { } page0)
+        {
+            return false;
+        }
+        if (ProfileSelector.Select(page0, out FileProfile? profile, _d) != ProfileRefusal.None || profile is not { IsAce: true })
+        {
+            return false;
+        }
+        if (profile.IsLargeFileSealed)
+        {
+            return true;
+        }
+        return LargeFileProperty.TryRead(_catalog, new PageSource(_cache, _overlay), _d, out bool? enabled, out _)
+            && enabled == true;
+    }
+
+    private bool TryValidateInlineFreeMapForDrop(RowLocator freeMap, string label, out string? failure) =>
+        TryValidateFreeMapForDrop(freeMap, label, allowType1FreeMap: false, out _, out failure);
+
+    private bool TryValidateFreeMapForDrop(
+        RowLocator freeMap,
+        string label,
+        bool allowType1FreeMap,
+        out List<uint> extraBitmapPages,
+        out string? failure)
+    {
+        extraBitmapPages = [];
         var source = new PageSource(_cache, _overlay);
         using PagePin? pin = source.Pin(freeMap.Page).Pin;
         if (pin is null)
@@ -21310,11 +21341,114 @@ public sealed partial class SchemaWriter
         }
         if (!decl.IsInline)
         {
-            int bmpCount = decl.BitmapPages.Count(static p => p != 0);
-            failure = $"NotModelled.DropType1FreeMap: {label} uses a type-1 reference usage map ({bmpCount} bitmap page(s)), which is not recorded for DROP TABLE";
-            return false;
+            if (!allowType1FreeMap)
+            {
+                int bmpCount = decl.BitmapPages.Count(static p => p != 0);
+                failure = $"NotModelled.DropType1FreeMap: {label} uses a type-1 reference usage map ({bmpCount} bitmap page(s)), which is not recorded for DROP TABLE";
+                return false;
+            }
+            foreach (uint bmp in decl.BitmapPages)
+            {
+                if (bmp != 0)
+                {
+                    extraBitmapPages.Add(bmp);
+                }
+            }
         }
         failure = null;
+        return true;
+    }
+
+    private bool TryValidateRelocatedTableMaps(
+        CatalogEntry entry,
+        TableDefinition table,
+        out HashSet<uint> distinctMapPages,
+        out string? failure)
+    {
+        distinctMapPages = [];
+        failure = null;
+        string? localFailure = null;
+        var claimedByPage = new Dictionary<uint, HashSet<byte>>();
+        bool Claim(RowLocator loc, string label)
+        {
+            if (loc.Page == 0)
+            {
+                localFailure = $"{entry.Name}'s {label} references page 0";
+                return false;
+            }
+            if (!claimedByPage.TryGetValue(loc.Page, out HashSet<byte>? slots))
+            {
+                slots = [];
+                claimedByPage[loc.Page] = slots;
+            }
+            if (!slots.Add(loc.Row))
+            {
+                localFailure = $"{entry.Name}'s {label} duplicates map slot ({loc.Page},{loc.Row})";
+                return false;
+            }
+            return true;
+        }
+
+        if (!Claim(table.OwnedMap, "OwnedMap") || !Claim(table.FreeMap, "FreeMap"))
+        {
+            failure = localFailure;
+            return false;
+        }
+        foreach (PhysicalIndex phys in table.PhysicalIndexes)
+        {
+            if (!Claim(phys.OwnedMap, $"index {phys.Number} OwnedMap"))
+            {
+                failure = localFailure;
+                return false;
+            }
+        }
+        foreach (LvalColumnMapSpec lval in table.LongValueMaps)
+        {
+            if (!Claim(lval.OwnedMap, $"LVAL {lval.PhysicalNumber} OwnedMap")
+                || !Claim(lval.FreeMap, $"LVAL {lval.PhysicalNumber} FreeMap"))
+            {
+                failure = localFailure;
+                return false;
+            }
+        }
+
+        foreach ((uint mp, HashSet<byte> claimedSlots) in claimedByPage)
+        {
+            if (PinCopy(mp) is not { } mapPageBytes)
+            {
+                failure = $"{entry.Name}'s map page {mp} could not be read";
+                return false;
+            }
+            if (mapPageBytes[_d.DataPage.Kind.Offset] != 0x01
+                || DataPages.IsLvalPage(mapPageBytes, _d)
+                || _d.DataPage.Owner.Read(mapPageBytes) != 0)
+            {
+                failure = $"{entry.Name}'s map page {mp} is not a valid owner=0 UsageMap page";
+                return false;
+            }
+            ulong rowCount = _d.DataPage.RowCount.Read(mapPageBytes);
+            foreach (byte slot in claimedSlots)
+            {
+                if (slot >= rowCount || DataPages.CheckedSlot(mapPageBytes, slot, _d, out _) is not { Deleted: false })
+                {
+                    failure = $"{entry.Name}'s map slot ({mp},{slot}) is deleted or unreadable";
+                    return false;
+                }
+            }
+            for (ulong s = 0; s < rowCount; s++)
+            {
+                if (claimedSlots.Contains((byte)s))
+                {
+                    continue;
+                }
+                if (DataPages.CheckedSlot(mapPageBytes, (byte)s, _d, out _) is not { Deleted: true })
+                {
+                    failure = $"{entry.Name}'s map page {mp} has an unrelated live slot {s}";
+                    return false;
+                }
+            }
+            distinctMapPages.Add(mp);
+        }
         return true;
     }
 
@@ -21376,8 +21510,10 @@ public sealed partial class SchemaWriter
         TableDefinition Table,
         uint MapPage,
         List<uint> OwnedPages,
-        List<byte> SecondaryOwnedSlots,
-        List<byte> SecondaryFreeSlots,
+        List<(uint Page, byte Slot)> SecondaryOwnedSlots,
+        List<(uint Page, byte Slot)> SecondaryFreeSlots,
+        RowLocator OwnedMapLocator,
+        RowLocator FreeMapLocator,
         List<(int Offset, byte Mask)>? SameTxnIndexMapClears,
         bool DeleteAces,
         bool InSameTxn);
@@ -21392,38 +21528,70 @@ public sealed partial class SchemaWriter
         out string? failure)
     {
         plan = null;
-        if (table.Segments.Count != 1)
+        bool allowLargeMode = IsLargeFileModeEnabled();
+        if (table.Segments.Count != 1 && !allowLargeMode)
         {
             failure = $"NotModelled.DropMultiSegmentTableDef: DROP TABLE of '{entry.Name}' spanning {table.Segments.Count} TableDef pages is not recorded";
             return false;
         }
         uint mapPageNumber = table.OwnedMap.Page;
-        if (table.FreeMap.Page != mapPageNumber || PinCopy(mapPageNumber) is not { } mapPage)
+        byte[]? primaryMapPage = PinCopy(mapPageNumber);
+        List<uint> ownedPages = [];
+        HashSet<uint> ownedSet = [];
+        void AddOwnedPage(uint pg)
         {
-            failure = $"{entry.Name}'s maps are not on one readable map page";
-            return false;
+            if (ownedSet.Add(pg))
+            {
+                ownedPages.Add(pg);
+            }
         }
-        if (!TryValidateSinglePageTableMaps(entry, table, mapPage, enforceMapRowLimit: false, out failure))
-        {
-            return false;
-        }
-        if (!TryValidateInlineFreeMapForDrop(table.FreeMap, $"{entry.Name}'s FreeMap", out failure))
-        {
-            return false;
-        }
-
-        List<uint> ownedPages = [table.FirstPage, mapPageNumber];
-        HashSet<uint> ownedSet = [table.FirstPage, mapPageNumber];
         void AddOwned(IReadOnlyList<uint> pages)
         {
             foreach (uint pg in pages)
             {
-                if (ownedSet.Add(pg))
-                {
-                    ownedPages.Add(pg);
-                }
+                AddOwnedPage(pg);
             }
         }
+
+        foreach (var seg in table.Segments)
+        {
+            AddOwnedPage(seg.Page);
+        }
+        if (ownedPages.Count == 0)
+        {
+            AddOwnedPage(table.FirstPage);
+        }
+
+        if (allowLargeMode)
+        {
+            if (!TryValidateRelocatedTableMaps(entry, table, out HashSet<uint> distinctMapPages, out failure))
+            {
+                return false;
+            }
+            foreach (uint mp in distinctMapPages.Order())
+            {
+                AddOwnedPage(mp);
+            }
+        }
+        else
+        {
+            if (table.FreeMap.Page != mapPageNumber || primaryMapPage is null)
+            {
+                failure = $"{entry.Name}'s maps are not on one readable map page";
+                return false;
+            }
+            if (!TryValidateSinglePageTableMaps(entry, table, primaryMapPage, enforceMapRowLimit: false, out failure))
+            {
+                return false;
+            }
+            AddOwnedPage(mapPageNumber);
+        }
+
+        if (!TryValidateFreeMapForDrop(table.FreeMap, $"{entry.Name}'s FreeMap", allowLargeMode, out List<uint> freeMapBitmaps, out failure))
+        {
+            return false;
+        }
+        AddOwned(freeMapBitmaps);
 
         if (ReadMapPagesForDrop(table.OwnedMap, out string? dataMapFail) is not { } dataPages)
         {
@@ -21432,8 +21600,8 @@ public sealed partial class SchemaWriter
         }
         AddOwned(dataPages);
 
-        List<byte> secondaryOwnedSlots = [];
-        List<byte> secondaryFreeSlots = [];
+        List<(uint Page, byte Slot)> secondaryOwnedSlots = [];
+        List<(uint Page, byte Slot)> secondaryFreeSlots = [];
         List<(int Offset, byte Mask)>? sameTxnIndexMapClears = null;
         foreach (PhysicalIndex pi in table.PhysicalIndexes)
         {
@@ -21443,12 +21611,12 @@ public sealed partial class SchemaWriter
                 return false;
             }
             AddOwned(idxPages);
-            secondaryOwnedSlots.Add(pi.OwnedMap.Row);
-            if (inSameTxn || clearIndexMapBits)
+            secondaryOwnedSlots.Add((pi.OwnedMap.Page, pi.OwnedMap.Row));
+            if ((inSameTxn || clearIndexMapBits) && pi.OwnedMap.Page == mapPageNumber && primaryMapPage is not null)
             {
                 foreach (uint idxPg in idxPages)
                 {
-                    if (MapPages.TryInlineBit(mapPage, pi.OwnedMap.Row, idxPg, _d, out int bitOff, out byte bitMask, out _))
+                    if (MapPages.TryInlineBit(primaryMapPage, pi.OwnedMap.Row, idxPg, _d, out int bitOff, out byte bitMask, out _))
                     {
                         (sameTxnIndexMapClears ??= []).Add((bitOff, bitMask));
                     }
@@ -21462,16 +21630,17 @@ public sealed partial class SchemaWriter
                 failure = $"{entry.Name}'s LVAL column {lv.PhysicalNumber} OwnedMap: {lvMapFail}";
                 return false;
             }
-            if (!TryValidateInlineFreeMapForDrop(lv.FreeMap, $"{entry.Name}'s LVAL column {lv.PhysicalNumber} FreeMap", out failure))
+            if (!TryValidateFreeMapForDrop(lv.FreeMap, $"{entry.Name}'s LVAL column {lv.PhysicalNumber} FreeMap", allowLargeMode, out List<uint> lvFreeBitmaps, out failure))
             {
                 return false;
             }
             AddOwned(lvPages);
-            secondaryOwnedSlots.Add(lv.OwnedMap.Row);
-            secondaryFreeSlots.Add(lv.FreeMap.Row);
+            AddOwned(lvFreeBitmaps);
+            secondaryOwnedSlots.Add((lv.OwnedMap.Page, lv.OwnedMap.Row));
+            secondaryFreeSlots.Add((lv.FreeMap.Page, lv.FreeMap.Row));
         }
-        secondaryOwnedSlots.Sort();
-        secondaryFreeSlots.Sort();
+        secondaryOwnedSlots.Sort(static (a, b) => a.Page != b.Page ? a.Page.CompareTo(b.Page) : a.Slot.CompareTo(b.Slot));
+        secondaryFreeSlots.Sort(static (a, b) => a.Page != b.Page ? a.Page.CompareTo(b.Page) : a.Slot.CompareTo(b.Slot));
 
         plan = new DropTableTargetPlan(
             entry,
@@ -21480,6 +21649,8 @@ public sealed partial class SchemaWriter
             ownedPages,
             secondaryOwnedSlots,
             secondaryFreeSlots,
+            table.OwnedMap,
+            table.FreeMap,
             sameTxnIndexMapClears,
             deleteAces,
             inSameTxn);
@@ -21749,25 +21920,32 @@ public sealed partial class SchemaWriter
 
         foreach (DropTableTargetPlan plan in plans)
         {
-            foreach (byte slot in plan.SecondaryOwnedSlots)
+            foreach ((uint mapPage, byte slot) in plan.SecondaryOwnedSlots)
             {
-                if (!work.Apply(new PageEdit(plan.MapPage, new DataPageDeleteDelta(slot, _d), PageRole.Map)))
+                if (!work.Apply(new PageEdit(mapPage, new DataPageDeleteDelta(slot, _d), PageRole.Map)))
                 {
                     return work.NotWritten();
                 }
             }
-            foreach (byte slot in plan.SecondaryFreeSlots)
+            foreach ((uint mapPage, byte slot) in plan.SecondaryFreeSlots)
             {
-                if (!work.Apply(new PageEdit(plan.MapPage, new DataPageDeleteDelta(slot, _d), PageRole.Map)))
+                if (!work.Apply(new PageEdit(mapPage, new DataPageDeleteDelta(slot, _d), PageRole.Map)))
                 {
                     return work.NotWritten();
                 }
             }
-            if (!work.Apply(new PageEdit(plan.MapPage, new DataPageDeleteDelta(0, _d), PageRole.Map))
-                || !work.Apply(new PageEdit(plan.MapPage, new DataPageDeleteDelta(1, _d), PageRole.Map))
+            if (!work.Apply(new PageEdit(plan.OwnedMapLocator.Page, new DataPageDeleteDelta(plan.OwnedMapLocator.Row, _d), PageRole.Map))
+                || !work.Apply(new PageEdit(plan.FreeMapLocator.Page, new DataPageDeleteDelta(plan.FreeMapLocator.Row, _d), PageRole.Map))
                 || !work.Apply(new PageEdit(plan.Table.FirstPage, new BytePatch(_d.DataPage.Kind.Offset, [DroppedTableDefKind]), PageRole.Catalog)))
             {
                 return work.NotWritten();
+            }
+            for (int segIdx = 1; segIdx < plan.Table.Segments.Count; segIdx++)
+            {
+                if (!work.Apply(new PageEdit(plan.Table.Segments[segIdx].Page, new BytePatch(_d.DataPage.Kind.Offset, [DroppedTableDefKind]), PageRole.Catalog)))
+                {
+                    return work.NotWritten();
+                }
             }
         }
         return work.Change(_cache, releasedPages);
@@ -21954,16 +22132,16 @@ public sealed partial class SchemaWriter
                     }
                 }
             }
-            foreach (byte slot in plan.SecondaryOwnedSlots)
+            foreach ((uint mapPage, byte slot) in plan.SecondaryOwnedSlots)
             {
-                if (!work.Apply(new PageEdit(plan.MapPage, new DataPageDeleteDelta(slot, _d), PageRole.Map)))
+                if (!work.Apply(new PageEdit(mapPage, new DataPageDeleteDelta(slot, _d), PageRole.Map)))
                 {
                     return work.NotWritten();
                 }
             }
-            foreach (byte slot in plan.SecondaryFreeSlots)
+            foreach ((uint mapPage, byte slot) in plan.SecondaryFreeSlots)
             {
-                if (!work.Apply(new PageEdit(plan.MapPage, new DataPageDeleteDelta(slot, _d), PageRole.Map)))
+                if (!work.Apply(new PageEdit(mapPage, new DataPageDeleteDelta(slot, _d), PageRole.Map)))
                 {
                     return work.NotWritten();
                 }
@@ -21992,11 +22170,18 @@ public sealed partial class SchemaWriter
             {
                 tdefDropDelta = new BytePatch(_d.DataPage.Kind.Offset, [DroppedTableDefKind]);
             }
-            if (!work.Apply(new PageEdit(plan.MapPage, new DataPageDeleteDelta(0, _d), PageRole.Map))
-                || !work.Apply(new PageEdit(plan.MapPage, new DataPageDeleteDelta(1, _d), PageRole.Map))
+            if (!work.Apply(new PageEdit(plan.OwnedMapLocator.Page, new DataPageDeleteDelta(plan.OwnedMapLocator.Row, _d), PageRole.Map))
+                || !work.Apply(new PageEdit(plan.FreeMapLocator.Page, new DataPageDeleteDelta(plan.FreeMapLocator.Row, _d), PageRole.Map))
                 || !work.Apply(new PageEdit(plan.Table.FirstPage, tdefDropDelta, PageRole.Catalog)))
             {
                 return work.NotWritten();
+            }
+            for (int segIdx = 1; segIdx < plan.Table.Segments.Count; segIdx++)
+            {
+                if (!work.Apply(new PageEdit(plan.Table.Segments[segIdx].Page, new BytePatch(_d.DataPage.Kind.Offset, [DroppedTableDefKind]), PageRole.Catalog)))
+                {
+                    return work.NotWritten();
+                }
             }
         }
         return work.Change(_cache, releasedPages);

@@ -2854,25 +2854,32 @@ public sealed partial class SchemaWriter
             }
         }
 
-        foreach (byte slot in flatPlan.SecondaryOwnedSlots)
+        foreach ((uint slotPage, byte slot) in flatPlan.SecondaryOwnedSlots)
         {
-            if (!work.Apply(new PageEdit(flatPlan.MapPage, new DataPageDeleteDelta(slot, _d), PageRole.Map)))
+            if (!work.Apply(new PageEdit(slotPage, new DataPageDeleteDelta(slot, _d), PageRole.Map)))
             {
                 return work.NotWritten();
             }
         }
-        foreach (byte slot in flatPlan.SecondaryFreeSlots)
+        foreach ((uint slotPage, byte slot) in flatPlan.SecondaryFreeSlots)
         {
-            if (!work.Apply(new PageEdit(flatPlan.MapPage, new DataPageDeleteDelta(slot, _d), PageRole.Map)))
+            if (!work.Apply(new PageEdit(slotPage, new DataPageDeleteDelta(slot, _d), PageRole.Map)))
             {
                 return work.NotWritten();
             }
         }
-        if (!work.Apply(new PageEdit(flatPlan.MapPage, new DataPageDeleteDelta(0, _d), PageRole.Map))
-            || !work.Apply(new PageEdit(flatPlan.MapPage, new DataPageDeleteDelta(1, _d), PageRole.Map))
+        if (!work.Apply(new PageEdit(flatPlan.OwnedMapLocator.Page, new DataPageDeleteDelta(flatPlan.OwnedMapLocator.Row, _d), PageRole.Map))
+            || !work.Apply(new PageEdit(flatPlan.FreeMapLocator.Page, new DataPageDeleteDelta(flatPlan.FreeMapLocator.Row, _d), PageRole.Map))
             || !work.Apply(new PageEdit(flatPlan.Table.FirstPage, new BytePatch(_d.DataPage.Kind.Offset, [DroppedTableDefKind]), PageRole.Catalog)))
         {
             return work.NotWritten();
+        }
+        for (int segIdx = 1; segIdx < flatPlan.Table.Segments.Count; segIdx++)
+        {
+            if (!work.Apply(new PageEdit(flatPlan.Table.Segments[segIdx].Page, new BytePatch(_d.DataPage.Kind.Offset, [DroppedTableDefKind]), PageRole.Catalog)))
+            {
+                return work.NotWritten();
+            }
         }
 
         if (!ApplyMapBit(work, p.Overlay, complexIdxMapLoc, complexIdxRootPage, member: false, out _)

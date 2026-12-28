@@ -1465,7 +1465,8 @@ internal sealed unsafe class ConnectionObject : AdoObject
         int PropsModeValue,
         bool LockingModeExplicit,
         string? PropsDataSource,
-        Dictionary<string, OwnedVariant> InitValues);
+        Dictionary<string, OwnedVariant> InitValues,
+        bool? PropsLargeFileMode = null);
 
     private enum AsyncOpenOutcomeKind
     {
@@ -2356,7 +2357,10 @@ internal sealed unsafe class ConnectionObject : AdoObject
             {
                 return NotImplemented(UnrecordedOpenPropertiesReason(_session.EffectiveMode, _session.Profile.IsAce));
             }
-            return Object(_properties ??= CreateProperties(BuildOpenSlots(), HasNonDefaultOleDbServices(_session)));
+            return Object(_properties ??= CreateProperties(
+                BuildOpenSlots(),
+                HasNonDefaultOleDbServices(_session),
+                BuildOpenNamedOnlySlots()));
         }
         EffectiveProvider effective = Effective();
         switch (effective.Route)
@@ -2378,7 +2382,9 @@ internal sealed unsafe class ConnectionObject : AdoObject
                     }
                     _failedOpenModeRefreshPending = false;
                 }
-                return Object(_properties ??= CreateProperties(AceProperties.CreateClosed(_mode == 0 ? null : _mode)));
+                return Object(_properties ??= CreateProperties(
+                    AceProperties.CreateClosed(_mode == 0 ? null : _mode),
+                    initialNamedOnlySlots: BuildClosedNamedOnlySlots()));
             case ProviderRoute.Persistence:
                 return NotImplemented("Connection.Properties of the MSPersist route (ADO-PERSIST, W-09/events-persistence-inventory)");
             case ProviderRoute.Refused when effective.Name is EffectiveProvider.Default or EffectiveProvider.DefaultPinned:
@@ -2410,14 +2416,32 @@ internal sealed unsafe class ConnectionObject : AdoObject
         }
     }
 
-    private PropertiesObject CreateProperties(PropertySlot[] slots, bool restrictInventoryToNamedLookup = false) =>
-        new(slots, () => ErrorsCollection.Clear(), entries => ErrorsCollection.Replace(entries), restrictInventoryToNamedLookup: restrictInventoryToNamedLookup);
+    private PropertiesObject CreateProperties(
+        PropertySlot[] slots,
+        bool restrictInventoryToNamedLookup = false,
+        PropertySlot[]? initialNamedOnlySlots = null) =>
+        new(
+            slots,
+            () => ErrorsCollection.Clear(),
+            entries => ErrorsCollection.Replace(entries),
+            restrictInventoryToNamedLookup: restrictInventoryToNamedLookup,
+            initialNamedOnlySlots: initialNamedOnlySlots);
 
     private PropertySlot[] BuildOpenSlots()
     {
         AdoOpenSession s = _session!;
         return AceProperties.CreateOpen(s.OpenInitValues, s.DataSource, s.EffectiveMode, s.EngineType, s.LockingMode!.Value);
     }
+
+    private PropertySlot[] BuildOpenNamedOnlySlots()
+    {
+        AdoOpenSession s = _session!;
+        bool isLarge = s.Core.LargeFileState is LargeFileState.LargeCapable or LargeFileState.LargeActive;
+        return [AceProperties.CreateOpenCalcDbLargeFileSlot(isLarge)];
+    }
+
+    private static PropertySlot[] BuildClosedNamedOnlySlots() =>
+        [AceProperties.CreateClosedCalcDbLargeFileSlot()];
 
     /// <summary>
     /// Open(ConnectionString, UserID, Password, Options): resolves the effective provider first (II-12 §16), then opens
@@ -3053,6 +3077,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
         int propsModeValue = 16;
         bool lockingModeExplicit = false;
         string? propsDataSource = null;
+        bool? propsLargeFileMode = null;
 
         try
         {
@@ -3075,6 +3100,11 @@ internal sealed unsafe class ConnectionObject : AdoObject
                     {
                         propsDataSource = ReadText(slot.Value);
                     }
+                }
+                if (_properties.TryReadNamedOnlyBoolForOpen(AceProperties.CalcDbLargeFileModeName, out bool largePropVal, out bool largePropMod)
+                    && largePropMod)
+                {
+                    propsLargeFileMode = largePropVal;
                 }
             }
             else
@@ -3105,7 +3135,8 @@ internal sealed unsafe class ConnectionObject : AdoObject
             propsModeValue,
             lockingModeExplicit,
             propsDataSource,
-            initValues);
+            initValues,
+            propsLargeFileMode);
 
         if (options == 16)
         {
@@ -3193,7 +3224,10 @@ internal sealed unsafe class ConnectionObject : AdoObject
                     ErrorsCollection.Clear();
                     if (outcome.LockingMode is not null)
                     {
-                        _properties?.MarkStale(BuildOpenSlots, restrictInventoryToNamedLookup: HasNonDefaultOleDbServices(_session));
+                        _properties?.MarkStale(
+                            BuildOpenSlots,
+                            restrictInventoryToNamedLookup: HasNonDefaultOleDbServices(_session),
+                            nextNamedOnlySlots: BuildOpenNamedOnlySlots);
                     }
                     else
                     {
@@ -3254,6 +3288,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
             string? csDataSource = null;
             bool persistSecurityInfo = ReadBool(initValues["Persist Security Info"], false);
             bool lockingModeExplicit = request.LockingModeExplicit;
+            bool? requestedLargeFileMode = request.PropsLargeFileMode;
 
             foreach (ConnectionKey key in parsed.Keys)
             {
@@ -3276,6 +3311,33 @@ internal sealed unsafe class ConnectionObject : AdoObject
                 }
                 if (string.Equals(key.Key, "Provider", StringComparison.OrdinalIgnoreCase))
                 {
+                    continue;
+                }
+                if (AceProperties.IsCalcDbLargeFileKey(key.Key))
+                {
+                    if (!AceProperties.TryParseCalcDbLargeFileValue(key.Value, out bool parsedLarge))
+                    {
+                        DisposeValues(initValues);
+                        return new AsyncOpenOutcome
+                        {
+                            Kind = AsyncOpenOutcomeKind.FailProvider,
+                            PersistSecurityInfo = persistSecurityInfo,
+                            Scode = unchecked((int)0x800A0BB9),
+                            Description = $"Invalid value '{key.Value}' for '{key.Key}' (expected True/False/1/0).",
+                        };
+                    }
+                    if (requestedLargeFileMode is bool prevLarge && prevLarge != parsedLarge)
+                    {
+                        DisposeValues(initValues);
+                        return new AsyncOpenOutcome
+                        {
+                            Kind = AsyncOpenOutcomeKind.FailProvider,
+                            PersistSecurityInfo = persistSecurityInfo,
+                            Scode = unchecked((int)0x800A0BB9),
+                            Description = "Conflicting CalcDb Large-File Mode options in connection string / properties.",
+                        };
+                    }
+                    requestedLargeFileMode = parsedLarge;
                     continue;
                 }
                 if (!AceProperties.TryFindInitEntry(key.Key, out int dataType, out bool caseVariant))
@@ -3697,12 +3759,21 @@ internal sealed unsafe class ConnectionObject : AdoObject
 
             InProcessFileCoordinator coordinator = FileSessionPool.GetOrCreateCoordinator(full);
             ulong pages = file.GetExtent() / (ulong)format.PageSize;
+            ulong initialExtentLimit = profile.IsAce && (profile.IsLargeFileSealed || pages > LargeFileMode.StandardMaxPages)
+                ? LargeFileMode.LargeFileMaxExtentBytes
+                : LargeFileMode.StandardMaxExtentBytes;
             bool kept = false;
             EncryptedDatabaseFile? encryptedFile = null;
             ComDatabaseSession? freshCore = null;
             try
             {
-                PageCache cache = file.CreateCache(format.PageSize, CachePages, coordinator.Locks, cipher, out encryptedFile);
+                PageCache cache = file.CreateCache(
+                    format.PageSize,
+                    CachePages,
+                    coordinator.Locks,
+                    cipher,
+                    out encryptedFile,
+                    extentPolicy: new FileExtentPolicy(initialExtentLimit));
                 CatalogSnapshot? catalog = CatalogBootstrap.Open(cache, format, pages, out CatalogFailure? catalogFailure, readProperties: true);
                 if (catalog is null)
                 {
@@ -3720,6 +3791,120 @@ internal sealed unsafe class ConnectionObject : AdoObject
                 {
                     return BuildExclusiveConflictOutcome(dataSource, full, exclusive, shareDenyWrite, readOnly, persistSecurityInfo, raceHolderKind, raceHolderExclusive, raceHolderReadOnly, raceConflictFormat);
                 }
+
+                // Astra C1 (A-04 §2.1, §6.6, R-LARGE-1/LFM-OVER2G): unsealed ACCDB exceeding 524,287 pages must NEVER
+                // be admitted for ordinary shared read-write mutation before explicit exclusive validation & sealing.
+                LargeFileAdmissionDecision admissionDecision = freshCore.LargeFileAdmission;
+                if (admissionDecision.State == LargeFileState.UnsealedOversizedRecovery && !readOnly && !exclusive)
+                {
+                    return new AsyncOpenOutcome
+                    {
+                        Kind = AsyncOpenOutcomeKind.FailAce,
+                        PersistSecurityInfo = persistSecurityInfo,
+                        Scode = HResultFail,
+                        Description = admissionDecision.FailureDetail
+                            ?? "Unsealed oversized ACCDB (> 524,287 pages without Page 0 0x80 seal; Astra C1 UnsealedOversizedRecovery) requires read-only inspection or exclusive sealing/compaction.",
+                        HelpContext = 5003049,
+                        SqlState = "3049",
+                        NativeError = -78972086,
+                    };
+                }
+                if (pages > LargeFileMode.LargeFileMaxPages && profile.IsAce)
+                {
+                    return new AsyncOpenOutcome
+                    {
+                        Kind = AsyncOpenOutcomeKind.FailAce,
+                        PersistSecurityInfo = persistSecurityInfo,
+                        Scode = HResultFail,
+                        Description = admissionDecision.FailureDetail ?? "Database exceeds 64 GiB Large-File Mode ceiling.",
+                        HelpContext = 5003049,
+                        SqlState = "3049",
+                        NativeError = -78972086,
+                    };
+                }
+
+                // A-04 §§3.1, 6.6 (N8, T-LARGE-15): explicit CalcDb:Large File Mode / CalcDbLargeFile handling on Open.
+                if (requestedLargeFileMode is bool wantLarge)
+                {
+                    if (!profile.IsAce)
+                    {
+                        return new AsyncOpenOutcome
+                        {
+                            Kind = AsyncOpenOutcomeKind.FailProvider,
+                            PersistSecurityInfo = persistSecurityInfo,
+                            Scode = unchecked((int)0x800A0BB9),
+                            Description = "Large-File Mode is supported only on ACE ACCDB databases, not Jet 4 MDB (A-04 D-LARGE-1).",
+                        };
+                    }
+                    bool currentlyLarge = admissionDecision.State is LargeFileState.LargeCapable or LargeFileState.LargeActive;
+                    if (wantLarge && !currentlyLarge)
+                    {
+                        if (!exclusive || readOnly)
+                        {
+                            return new AsyncOpenOutcome
+                            {
+                                Kind = AsyncOpenOutcomeKind.FailProvider,
+                                PersistSecurityInfo = persistSecurityInfo,
+                                Scode = unchecked((int)0x800A0BB9),
+                                Description = "Enabling CalcDb:Large File Mode on a Standard ACCDB via Connection.Open requires exclusive read-write access (Mode=12).",
+                            };
+                        }
+                        using var optTxn = new TransactionCoordinator(new LockerId(1))
+                        {
+                            Publisher = freshCore,
+                            Clock = static () => TimeSpan.Zero,
+                        };
+                        var optWriter = new SchemaWriter(freshCore.Cache, format, freshCore.Catalog, freshCore.PageCount, decodedHeader.SortOrder);
+                        SchemaOutcome optOutcome = LargeFileProperty.TrySet(optWriter, optTxn, freshCore.Cache, format, freshCore.PageCount, enabled: true);
+                        if (!optOutcome.Succeeded)
+                        {
+                            return new AsyncOpenOutcome
+                            {
+                                Kind = AsyncOpenOutcomeKind.FailProvider,
+                                PersistSecurityInfo = persistSecurityInfo,
+                                Scode = HResultFail,
+                                Description = optOutcome.Refused?.Message ?? optOutcome.Refused?.NotWritten ?? optOutcome.Accepted.Detail ?? "Failed to enable CalcDbLargeMode.",
+                            };
+                        }
+                        freshCore.SchemaPublished(optOutcome.ExtentPages, static _ => false);
+                    }
+                    else if (!wantLarge && currentlyLarge)
+                    {
+                        if (admissionDecision.State == LargeFileState.LargeActive || !exclusive || readOnly)
+                        {
+                            return new AsyncOpenOutcome
+                            {
+                                Kind = AsyncOpenOutcomeKind.FailProvider,
+                                PersistSecurityInfo = persistSecurityInfo,
+                                Scode = unchecked((int)0x800A0BB9),
+                                Description = admissionDecision.State == LargeFileState.LargeActive
+                                    ? "Cannot disable CalcDb:Large File Mode on a LargeActive (0x80-sealed) database until compacted <= 524,287 pages."
+                                    : "Disabling CalcDb:Large File Mode on a LargeCapable ACCDB via Connection.Open requires exclusive read-write access (Mode=12).",
+                            };
+                        }
+                        using var optTxn = new TransactionCoordinator(new LockerId(1))
+                        {
+                            Publisher = freshCore,
+                            Clock = static () => TimeSpan.Zero,
+                        };
+                        var optWriter = new SchemaWriter(freshCore.Cache, format, freshCore.Catalog, freshCore.PageCount, decodedHeader.SortOrder);
+                        SchemaOutcome optOutcome = LargeFileProperty.TrySet(optWriter, optTxn, freshCore.Cache, format, freshCore.PageCount, enabled: null);
+                        if (!optOutcome.Succeeded)
+                        {
+                            return new AsyncOpenOutcome
+                            {
+                                Kind = AsyncOpenOutcomeKind.FailProvider,
+                                PersistSecurityInfo = persistSecurityInfo,
+                                Scode = HResultFail,
+                                Description = optOutcome.Refused?.Message ?? optOutcome.Refused?.NotWritten ?? optOutcome.Accepted.Detail ?? "Failed to disable CalcDbLargeMode.",
+                            };
+                        }
+                        freshCore.SchemaPublished(optOutcome.ExtentPages, static _ => false);
+                    }
+                    // Benign no-op when wantLarge == true and file is already LargeCapable/LargeActive (ADOX.Catalog.Create
+                    // post-create shared Connection.Open succeeds cleanly; A-04 §3.1, §6.6 N8) or wantLarge == false on Standard.
+                }
+
                 kept = true;
             }
             finally
@@ -3871,7 +4056,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
         _deletedRecordCommandTables?.Clear();
         ErrorsCollection.Clear();
         int closedMode = _mode == 0 ? 16 : _mode;
-        _properties?.MarkStale(() => AceProperties.CreateClosed(closedMode));
+        _properties?.MarkStale(() => AceProperties.CreateClosed(closedMode), nextNamedOnlySlots: BuildClosedNamedOnlySlots);
         if (closing.Failure is null)
         {
             AdoEvents.Disconnect(_events, this);
@@ -6025,7 +6210,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
     private void UpdateStateAfterFailedOpen(string? openText, bool persistSecurityInfo, bool stripExtendedProperties = false)
     {
         int closedMode = _mode == 0 ? 16 : _mode;
-        _properties?.MarkStale(() => AceProperties.CreateClosed(closedMode));
+        _properties?.MarkStale(() => AceProperties.CreateClosed(closedMode), nextNamedOnlySlots: BuildClosedNamedOnlySlots);
         _unrecordedFailedOpenModeStringPending = false;
         if (openText is not null)
         {
