@@ -11,8 +11,8 @@ namespace CalcDb.Com.OleDb;
 /// <c>IDBSchemaRowset</c> implementation over shared <c>CalcDb.Catalog</c> metadata
 /// (W-L5/commands-updates-consumers <c>wqqp</c>; <c>T-PLAT-51</c> / <c>OLE-MANAGED</c>; II-14 §§27, 30).
 /// Supports <c>DBSCHEMA_TABLES</c>, <c>DBSCHEMA_COLUMNS</c>, <c>DBSCHEMA_INDEXES</c>, and
-/// <c>DBSCHEMA_PRIMARY_KEYS</c>, and honestly refuses unmodelled schema GUIDs with
-/// <see cref="OleDbHResults.DB_E_NOTSUPPORTED"/> (<c>NotModelled.OleDbSchemaGuid</c>).
+/// <c>DBSCHEMA_PRIMARY_KEYS</c>, and returns <see cref="HResults.E_INVALIDARG"/> (<c>0x80070057</c>)
+/// for unsupported schema GUIDs (matching sealed <c>r-oledb-1-native/oledb-act-props-and-schema-accdb-mdb</c>).
 /// </summary>
 internal static unsafe class OleDbSchemaRowsets
 {
@@ -144,13 +144,13 @@ internal static unsafe class OleDbSchemaRowsets
         }
         else
         {
-            refusalReason = $"NotModelled.OleDbSchemaGuid({schemaGuid:D})";
+            // r-oledb-1-native/oledb-act-props-and-schema-accdb-mdb: unsupported schema GUID returns E_INVALIDARG (0x80070057).
             OleDbErrorPublisher.PublishSingle(
-                OleDbHResults.DB_E_NOTSUPPORTED,
+                HResults.E_INVALIDARG,
                 OleDbIids.IDBSchemaRowset,
-                $"Schema rowset GUID {{{schemaGuid:D}}} is not supported ({refusalReason}).",
+                $"The parameter is incorrect: schema rowset GUID {{{schemaGuid:D}}} is not supported.",
                 clsid: session.DataSource.IdentityInfo.Clsid);
-            return OleDbHResults.DB_E_NOTSUPPORTED;
+            return HResults.E_INVALIDARG;
         }
 
         if (rowsetOut is null)

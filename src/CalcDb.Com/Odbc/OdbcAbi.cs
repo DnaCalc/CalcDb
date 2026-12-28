@@ -807,6 +807,7 @@ internal static class OdbcAbiConstants
     public const ushort SQL_API_SQLCANCELHANDLE = 1550;
     public const ushort SQL_API_SQLCLOSECURSOR = 1003;
     public const ushort SQL_API_SQLCOLATTRIBUTE = 6;
+    public const ushort SQL_API_SQLCOLUMNS = 40;
     public const ushort SQL_API_SQLCONNECT = 7;
     public const ushort SQL_API_SQLCOPYDESC = 1004;
     public const ushort SQL_API_SQLDESCRIBECOL = 8;
@@ -818,6 +819,7 @@ internal static class OdbcAbiConstants
     public const ushort SQL_API_SQLEXECUTE = 12;
     public const ushort SQL_API_SQLFETCH = 13;
     public const ushort SQL_API_SQLFETCHSCROLL = 1021;
+    public const ushort SQL_API_SQLFOREIGNKEYS = 60;
     public const ushort SQL_API_SQLFREEHANDLE = 1006;
     public const ushort SQL_API_SQLFREESTMT = 16;
     public const ushort SQL_API_SQLGETCONNECTATTR = 1007;
@@ -830,11 +832,15 @@ internal static class OdbcAbiConstants
     public const ushort SQL_API_SQLGETFUNCTIONS = 44;
     public const ushort SQL_API_SQLGETINFO = 45;
     public const ushort SQL_API_SQLGETSTMTATTR = 1014;
+    public const ushort SQL_API_SQLGETTYPEINFO = 47;
     public const ushort SQL_API_SQLMORERESULTS = 61;
     public const ushort SQL_API_SQLNUMPARAMS = 63;
     public const ushort SQL_API_SQLNUMRESULTCOLS = 18;
     public const ushort SQL_API_SQLPARAMDATA = 48;
     public const ushort SQL_API_SQLPREPARE = 19;
+    public const ushort SQL_API_SQLPRIMARYKEYS = 65;
+    public const ushort SQL_API_SQLPROCEDURECOLUMNS = 66;
+    public const ushort SQL_API_SQLPROCEDURES = 67;
     public const ushort SQL_API_SQLPUTDATA = 49;
     public const ushort SQL_API_SQLROWCOUNT = 20;
     public const ushort SQL_API_SQLSETCONNECTATTR = 1016;
@@ -843,6 +849,42 @@ internal static class OdbcAbiConstants
     public const ushort SQL_API_SQLSETENVATTR = 1019;
     public const ushort SQL_API_SQLSETPOS = 68;
     public const ushort SQL_API_SQLSETSTMTATTR = 1020;
+    public const ushort SQL_API_SQLSPECIALCOLUMNS = 52;
+    public const ushort SQL_API_SQLSTATISTICS = 53;
+    public const ushort SQL_API_SQLTABLES = 54;
+
+    // Catalog & SQLSetPos constants (sql.h, sqlext.h)
+    public const short SQL_ALL_TYPES = 0;
+
+    public const ushort SQL_INDEX_UNIQUE = 0;
+    public const ushort SQL_INDEX_ALL = 1;
+    public const ushort SQL_QUICK = 0;
+    public const ushort SQL_ENSURE = 1;
+    public const short SQL_TABLE_STAT = 0;
+    public const short SQL_INDEX_CLUSTERED = 1;
+    public const short SQL_INDEX_HASHED = 2;
+    public const short SQL_INDEX_OTHER = 3;
+
+    public const ushort SQL_BEST_ROWID = 1;
+    public const ushort SQL_ROWVER = 2;
+    public const ushort SQL_SCOPE_CURROW = 0;
+    public const ushort SQL_SCOPE_TRANSACTION = 1;
+    public const ushort SQL_SCOPE_SESSION = 2;
+    public const short SQL_PC_UNKNOWN = 0;
+    public const short SQL_PC_NOT_PSEUDO = 1;
+    public const short SQL_PC_PSEUDO = 2;
+
+    public const short SQL_PT_UNKNOWN = 0;
+    public const short SQL_PT_PROCEDURE = 1;
+    public const short SQL_PT_FUNCTION = 2;
+
+    public const ushort SQL_POSITION = 0;
+    public const ushort SQL_REFRESH = 1;
+    public const ushort SQL_UPDATE = 2;
+    public const ushort SQL_DELETE = 3;
+    public const ushort SQL_LOCK_NO_CHANGE = 0;
+    public const ushort SQL_LOCK_EXCLUSIVE = 1;
+    public const ushort SQL_LOCK_UNLOCK = 2;
 
     /// <summary>Reads a caller-supplied <c>SQLWCHAR*</c> string using either <see cref="SQL_NTS"/> or an explicit character length.</summary>
     public static unsafe bool TryReadUnicodeChars(ushort* ptr, int charLength, out string text)

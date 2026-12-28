@@ -167,9 +167,18 @@ public sealed unsafe class OdbcBoundQueryStreamsTests
                         Assert.Equal(SQL_SUCCESS, Api.SQLGetFunctions(hDbc, fn, &sup));
                         Assert.Equal((ushort)SQL_TRUE, sup);
                     }
+                    foreach (ushort fn in new ushort[]
+                    {
+                        SQL_API_SQLSETPOS, SQL_API_SQLTABLES, SQL_API_SQLCOLUMNS, SQL_API_SQLSTATISTICS,
+                        SQL_API_SQLGETTYPEINFO, SQL_API_SQLSPECIALCOLUMNS, SQL_API_SQLPROCEDURES, SQL_API_SQLPROCEDURECOLUMNS,
+                    })
+                    {
+                        Assert.Equal(SQL_SUCCESS, Api.SQLGetFunctions(hDbc, fn, &sup));
+                        Assert.Equal((ushort)SQL_TRUE, sup);
+                    }
                     foreach (ushort unmodelledFn in new ushort[]
                     {
-                        SQL_API_SQLSETPOS, SQL_API_SQLBULKOPERATIONS,
+                        SQL_API_SQLPRIMARYKEYS, SQL_API_SQLFOREIGNKEYS, SQL_API_SQLBULKOPERATIONS,
                     })
                     {
                         Assert.Equal(SQL_SUCCESS, Api.SQLGetFunctions(hDbc, unmodelledFn, &sup));
@@ -194,11 +203,13 @@ public sealed unsafe class OdbcBoundQueryStreamsTests
                         Assert.Equal(OdbcStatementState.Allocated, stmtObj.State);
                     }
 
-                    // Refusal of OUTPUT/INOUT parameter direction on SELECT.
+                    // SQL_PARAM_OUTPUT refuses HYC00 (native 106); SQL_PARAM_INPUT_OUTPUT is admitted per sealed r-odbc-1-dm/odbc-fetch-array-getdata-needdata-accdb.
                     int dummyVal = 0;
                     Assert.Equal(SQL_ERROR, Api.SQLBindParameter(hStmt, 1, SQL_PARAM_OUTPUT, SQL_C_SLONG, SQL_INTEGER, 10, 0, &dummyVal, 0, null));
                     Assert.Equal("HYC00", ReadDiagSqlState(SQL_HANDLE_STMT, hStmt));
-                    Assert.Equal("NotModelled.OdbcOutputParameter", stmtObj.LastRefusalReason);
+                    Assert.Null(stmtObj.LastRefusalReason);
+                    Assert.Equal(SQL_SUCCESS, Api.SQLBindParameter(hStmt, 1, SQL_PARAM_INPUT_OUTPUT, SQL_C_SLONG, SQL_INTEGER, 10, 0, &dummyVal, 0, null));
+                    Assert.Equal(SQL_SUCCESS, Api.SQLFreeStmt(hStmt, SQL_RESET_PARAMS));
 
                     // Prepare parameterized SELECT with '?' inside literals ignored properly.
                     string sql = "SELECT ID, Code, L, Txt, '?' AS LiteralQ FROM Items WHERE L >= ? AND Code <> '?' ORDER BY ID";
@@ -708,7 +719,10 @@ public sealed unsafe class OdbcBoundQueryStreamsTests
 
                 nuint paramsProcessed = 0;
                 Assert.Equal(SQL_SUCCESS, Api.SQLSetStmtAttrW(hStmt, SQL_ATTR_PARAM_BIND_TYPE, (void*)paramStride, 0));
-                Assert.Equal(SQL_SUCCESS, Api.SQLSetStmtAttrW(hStmt, SQL_ATTR_PARAMSET_SIZE, (void*)setCount, 0));
+                // Sealed r-odbc-1-dm/odbc-txn-cancel-and-dml-accdb: ACEODBC refuses SQL_ATTR_PARAMSET_SIZE > 1 with HYC00 (native 106).
+                Assert.Equal(SQL_ERROR, Api.SQLSetStmtAttrW(hStmt, SQL_ATTR_PARAMSET_SIZE, (void*)setCount, 0));
+                Assert.Equal("HYC00", ReadDiagSqlState(SQL_HANDLE_STMT, hStmt));
+                Assert.Equal(SQL_SUCCESS, Api.SQLSetStmtAttrW(hStmt, SQL_ATTR_PARAMSET_SIZE, (void*)1, 0));
                 Assert.Equal(SQL_SUCCESS, Api.SQLSetStmtAttrW(hStmt, SQL_ATTR_PARAM_OPERATION_PTR, paramOps, 0));
                 Assert.Equal(SQL_SUCCESS, Api.SQLSetStmtAttrW(hStmt, SQL_ATTR_PARAM_STATUS_PTR, paramStatus, 0));
                 Assert.Equal(SQL_SUCCESS, Api.SQLSetStmtAttrW(hStmt, SQL_ATTR_PARAMS_PROCESSED_PTR, &paramsProcessed, 0));
@@ -719,34 +733,41 @@ public sealed unsafe class OdbcBoundQueryStreamsTests
 
                 Assert.Equal(SQL_SUCCESS, PrepareSql(hStmt, "SELECT Code FROM Items WHERE ID = ?"));
 
-                // Execute all 4 sets: set 0 & 3 succeed, set 1 ignored, set 2 errors -> SQL_SUCCESS_WITH_INFO!
-                Assert.Equal(SQL_SUCCESS_WITH_INFO, Api.SQLExecute(hStmt));
-                Assert.Equal((nuint)4, paramsProcessed);
-                Assert.Equal(SQL_PARAM_SUCCESS, paramStatus[0]);
-                Assert.Equal(SQL_PARAM_UNUSED, paramStatus[1]);
-                Assert.Equal(SQL_PARAM_ERROR, paramStatus[2]);
-                Assert.Equal(SQL_PARAM_SUCCESS, paramStatus[3]);
-
-                (string errState, nint errRow, int errCol) = ReadDiagCoordinates(hStmt, 1);
-                Assert.Equal("22018", errState);
-                Assert.Equal((nint)3, errRow); // 1-based set index 3!
-                Assert.Equal(1, errCol);
-
-                // Result set 1 (from set 0: ID=1 -> "a1").
+                // Set 0: valid ("1") -> SQL_SUCCESS, fetches "a1", SQLMoreResults -> SQL_NO_DATA.
                 ushort* codeBuf = stackalloc ushort[16];
                 nint codeInd = 0;
                 Assert.Equal(SQL_SUCCESS, Api.SQLBindCol(hStmt, 1, SQL_C_WCHAR, codeBuf, 32, &codeInd));
+                Assert.Equal(SQL_SUCCESS, Api.SQLExecute(hStmt));
+                Assert.Equal((nuint)1, paramsProcessed);
+                Assert.Equal(SQL_PARAM_SUCCESS, paramStatus[0]);
                 Assert.Equal(SQL_SUCCESS, Api.SQLFetch(hStmt));
                 Assert.Equal("a1", new string((char*)codeBuf));
                 Assert.Equal(SQL_NO_DATA, Api.SQLFetch(hStmt));
+                Assert.Equal(SQL_NO_DATA, Api.SQLMoreResults(hStmt));
 
-                // SQLMoreResults steps to result set 2 (from set 3: ID=4 -> "b4")!
-                Assert.Equal(SQL_SUCCESS, Api.SQLMoreResults(hStmt));
+                // Ignored single set -> SQL_PARAM_UNUSED.
+                paramOps[0] = SQL_PARAM_IGNORE;
+                Assert.Equal(SQL_SUCCESS, Api.SQLExecute(hStmt));
+                Assert.Equal((nuint)1, paramsProcessed);
+                Assert.Equal(SQL_PARAM_UNUSED, paramStatus[0]);
+
+                // Invalid cast ("badInt") -> SQL_ERROR / 22018 + SQL_PARAM_ERROR.
+                paramOps[0] = SQL_PARAM_PROCEED;
+                WriteParamText(paramBuf, 0, "badInt");
+                Assert.Equal(SQL_ERROR, Api.SQLExecute(hStmt));
+                Assert.Equal((nuint)1, paramsProcessed);
+                Assert.Equal(SQL_PARAM_ERROR, paramStatus[0]);
+                (string errState, nint errRow, int errCol) = ReadDiagCoordinates(hStmt, 1);
+                Assert.Equal("22018", errState);
+                Assert.Equal((nint)1, errRow);
+                Assert.Equal(1, errCol);
+
+                // Valid ("4") -> "b4".
+                WriteParamText(paramBuf, 0, "4");
+                Assert.Equal(SQL_SUCCESS, Api.SQLExecute(hStmt));
                 Assert.Equal(SQL_SUCCESS, Api.SQLFetch(hStmt));
                 Assert.Equal("b4", new string((char*)codeBuf));
                 Assert.Equal(SQL_NO_DATA, Api.SQLFetch(hStmt));
-
-                // No further result sets.
                 Assert.Equal(SQL_NO_DATA, Api.SQLMoreResults(hStmt));
 
                 AssertGuardsIntact(rawParamBuf, paramStride * setCount, guard);
@@ -891,16 +912,19 @@ public sealed unsafe class OdbcBoundQueryStreamsTests
 
                 Assert.Equal(SQL_SUCCESS, Api.SQLCloseCursor(hStmt));
 
-                // Honest SQL_GD_BLOCK refusal when RowArraySize > 1.
+                // Block-rowset SQLGetData when RowArraySize > 1 (sealed r-odbc-1-dm/odbc-fetch-array-getdata-needdata-accdb):
+                // reads row 1 of the current rowset before SQLSetPos, then row 2 after SQLSetPos(2, SQL_POSITION, SQL_LOCK_NO_CHANGE).
                 Assert.Equal(SQL_SUCCESS, Api.SQLFreeStmt(hStmt, SQL_UNBIND));
                 Assert.Equal(SQL_SUCCESS, Api.SQLSetStmtAttrW(hStmt, SQL_ATTR_ROW_ARRAY_SIZE, (void*)2, 0));
                 Assert.Equal(SQL_SUCCESS, ExecDirectSql(hStmt, "SELECT ID FROM Items ORDER BY ID"));
                 Assert.Equal(SQL_SUCCESS, Api.SQLFetch(hStmt));
                 int blockVal = 0;
-                Assert.Equal(SQL_ERROR, Api.SQLGetData(hStmt, 1, SQL_C_SLONG, &blockVal, 0, null));
-                Assert.Equal("HYC00", ReadDiagSqlState(SQL_HANDLE_STMT, hStmt));
-                Assert.True(OdbcDriver.Handles.TryGet(SQL_HANDLE_STMT, hStmt, out OdbcStatementHandle? stmtObj) && stmtObj is not null);
-                Assert.Equal("NotModelled.OdbcGetDataBlockRowset", stmtObj.LastRefusalReason);
+                nint blockInd = 0;
+                Assert.Equal(SQL_SUCCESS, Api.SQLGetData(hStmt, 1, SQL_C_SLONG, &blockVal, 0, &blockInd));
+                Assert.Equal(1, blockVal);
+                Assert.Equal(SQL_SUCCESS, Api.SQLSetPos(hStmt, 2, SQL_POSITION, SQL_LOCK_NO_CHANGE));
+                Assert.Equal(SQL_SUCCESS, Api.SQLGetData(hStmt, 1, SQL_C_SLONG, &blockVal, 0, &blockInd));
+                Assert.Equal(2, blockVal);
             }
             finally
             {
@@ -1043,14 +1067,16 @@ public sealed unsafe class OdbcBoundQueryStreamsTests
                 Assert.Equal("HY019", ReadDiagSqlState(SQL_HANDLE_STMT, hStmt));
                 Assert.Equal(OdbcStatementState.Prepared, stmtObj.State);
 
-                // --- Part E: Parameter-array DAE (2 sets, same opaque token, distinguished by ParamsProcessedPtr!) ---
+                // --- Part E: PARAMSET_SIZE > 1 refuses HYC00 (106); single-set DAE piecewise concat + status/processed tracking ---
                 nint* daeIndArr = stackalloc nint[2] { SQL_DATA_AT_EXEC, SQL_DATA_AT_EXEC };
                 ushort* pStatuses = stackalloc ushort[2];
                 nuint paramsProcessed = 0;
 
                 Assert.Equal(SQL_SUCCESS, PrepareSql(hStmt, "SELECT ID FROM Items WHERE Code = ?"));
                 Assert.Equal(SQL_SUCCESS, Api.SQLSetStmtAttrW(hStmt, SQL_ATTR_PARAM_BIND_TYPE, (void*)SQL_PARAM_BIND_BY_COLUMN, 0));
-                Assert.Equal(SQL_SUCCESS, Api.SQLSetStmtAttrW(hStmt, SQL_ATTR_PARAMSET_SIZE, (void*)2, 0));
+                Assert.Equal(SQL_ERROR, Api.SQLSetStmtAttrW(hStmt, SQL_ATTR_PARAMSET_SIZE, (void*)2, 0));
+                Assert.Equal("HYC00", ReadDiagSqlState(SQL_HANDLE_STMT, hStmt));
+                Assert.Equal(SQL_SUCCESS, Api.SQLSetStmtAttrW(hStmt, SQL_ATTR_PARAMSET_SIZE, (void*)1, 0));
                 Assert.Equal(SQL_SUCCESS, Api.SQLSetStmtAttrW(hStmt, SQL_ATTR_PARAM_STATUS_PTR, pStatuses, 0));
                 Assert.Equal(SQL_SUCCESS, Api.SQLSetStmtAttrW(hStmt, SQL_ATTR_PARAMS_PROCESSED_PTR, &paramsProcessed, 0));
                 Assert.Equal(SQL_SUCCESS, Api.SQLBindParameter(
@@ -1059,10 +1085,10 @@ public sealed unsafe class OdbcBoundQueryStreamsTests
 
                 Assert.Equal(SQL_NEED_DATA, Api.SQLExecute(hStmt));
 
-                // Set 1: supply "a" then "1" (concatenated wide pieces!) -> matches ID 1.
+                // Supply "a" then "1" (concatenated wide pieces!) -> matches ID 1.
                 Assert.Equal(SQL_NEED_DATA, Api.SQLParamData(hStmt, &returnedToken));
                 Assert.Equal(opaqueToken, returnedToken);
-                Assert.Equal((nuint)1, paramsProcessed); // 1-based set ordinal 1!
+                Assert.Equal((nuint)1, paramsProcessed);
                 fixed (char* pA = "a")
                 fixed (char* p1 = "1")
                 {
@@ -1070,29 +1096,16 @@ public sealed unsafe class OdbcBoundQueryStreamsTests
                     Assert.Equal(SQL_SUCCESS, Api.SQLPutData(hStmt, p1, SQL_NTS));
                 }
 
-                // Set 2: same opaque token, ParamsProcessedPtr advances to 2 -> supply "b4" -> matches ID 4.
-                Assert.Equal(SQL_NEED_DATA, Api.SQLParamData(hStmt, &returnedToken));
-                Assert.Equal(opaqueToken, returnedToken);
-                Assert.Equal((nuint)2, paramsProcessed); // 1-based set ordinal 2!
-                fixed (char* pB4 = "b4")
-                {
-                    Assert.Equal(SQL_SUCCESS, Api.SQLPutData(hStmt, pB4, 4));
-                }
-
-                // Final SQLParamData executes both sets!
+                // Final SQLParamData executes the set!
                 Assert.Equal(SQL_SUCCESS, Api.SQLParamData(hStmt, &returnedToken));
-                Assert.Equal((nuint)2, paramsProcessed);
+                Assert.Equal((nuint)1, paramsProcessed);
                 Assert.Equal(SQL_PARAM_SUCCESS, pStatuses[0]);
-                Assert.Equal(SQL_PARAM_SUCCESS, pStatuses[1]);
 
                 int resId = 0;
                 nint resInd = 0;
                 Assert.Equal(SQL_SUCCESS, Api.SQLBindCol(hStmt, 1, SQL_C_SLONG, &resId, 0, &resInd));
                 Assert.Equal(SQL_SUCCESS, Api.SQLFetch(hStmt));
                 Assert.Equal(1, resId);
-                Assert.Equal(SQL_SUCCESS, Api.SQLMoreResults(hStmt));
-                Assert.Equal(SQL_SUCCESS, Api.SQLFetch(hStmt));
-                Assert.Equal(4, resId);
                 Assert.Equal(SQL_NO_DATA, Api.SQLMoreResults(hStmt));
             }
             finally

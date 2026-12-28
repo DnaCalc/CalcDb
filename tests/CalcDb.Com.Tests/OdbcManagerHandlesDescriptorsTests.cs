@@ -257,8 +257,9 @@ public sealed unsafe class OdbcManagerHandlesDescriptorsTests
             Assert.Equal(SQL_SUCCESS, Api.SQLGetFunctions(hDbc, SQL_API_SQLCOPYDESC, &supported));
             Assert.Equal((ushort)SQL_TRUE, supported);
 
-            // Honest capability advertisement (II-14 §31): implemented functions return SQL_TRUE;
-            // unmodelled functions (SQLSetPos, SQLBulkOperations) remain SQL_FALSE.
+            // Honest capability advertisement (II-14 §31, r-odbc-1-dm/odbc-catalog-functions-accdb-mdb):
+            // implemented functions (including SQLSetPos and the 7 ACE catalog functions) return SQL_TRUE;
+            // ACE-unsupported catalog functions (SQLPrimaryKeys, SQLForeignKeys) and SQLBulkOperations remain SQL_FALSE.
             Assert.Equal(SQL_SUCCESS, Api.SQLGetFunctions(hDbc, SQL_API_SQLFETCH, &supported));
             Assert.Equal((ushort)SQL_TRUE, supported);
             Assert.Equal(SQL_SUCCESS, Api.SQLGetFunctions(hDbc, SQL_API_SQLGETDATA, &supported));
@@ -270,6 +271,12 @@ public sealed unsafe class OdbcManagerHandlesDescriptorsTests
             Assert.Equal(SQL_SUCCESS, Api.SQLGetFunctions(hDbc, SQL_API_SQLCANCELHANDLE, &supported));
             Assert.Equal((ushort)SQL_TRUE, supported);
             Assert.Equal(SQL_SUCCESS, Api.SQLGetFunctions(hDbc, SQL_API_SQLSETPOS, &supported));
+            Assert.Equal((ushort)SQL_TRUE, supported);
+            Assert.Equal(SQL_SUCCESS, Api.SQLGetFunctions(hDbc, SQL_API_SQLTABLES, &supported));
+            Assert.Equal((ushort)SQL_TRUE, supported);
+            Assert.Equal(SQL_SUCCESS, Api.SQLGetFunctions(hDbc, SQL_API_SQLPRIMARYKEYS, &supported));
+            Assert.Equal((ushort)SQL_FALSE, supported);
+            Assert.Equal(SQL_SUCCESS, Api.SQLGetFunctions(hDbc, SQL_API_SQLFOREIGNKEYS, &supported));
             Assert.Equal((ushort)SQL_FALSE, supported);
 
             // SQL_API_ODBC3_ALL_FUNCTIONS 250-word bitmask matches individual queries.
@@ -283,7 +290,16 @@ public sealed unsafe class OdbcManagerHandlesDescriptorsTests
             Assert.True(HasBit(bitmap, SQL_API_SQLENDTRAN));
             Assert.True(HasBit(bitmap, SQL_API_SQLCANCEL));
             Assert.True(HasBit(bitmap, SQL_API_SQLCANCELHANDLE));
-            Assert.False(HasBit(bitmap, SQL_API_SQLSETPOS));
+            Assert.True(HasBit(bitmap, SQL_API_SQLSETPOS));
+            Assert.True(HasBit(bitmap, SQL_API_SQLTABLES));
+            Assert.True(HasBit(bitmap, SQL_API_SQLCOLUMNS));
+            Assert.True(HasBit(bitmap, SQL_API_SQLSTATISTICS));
+            Assert.True(HasBit(bitmap, SQL_API_SQLGETTYPEINFO));
+            Assert.True(HasBit(bitmap, SQL_API_SQLSPECIALCOLUMNS));
+            Assert.True(HasBit(bitmap, SQL_API_SQLPROCEDURES));
+            Assert.True(HasBit(bitmap, SQL_API_SQLPROCEDURECOLUMNS));
+            Assert.False(HasBit(bitmap, SQL_API_SQLPRIMARYKEYS));
+            Assert.False(HasBit(bitmap, SQL_API_SQLFOREIGNKEYS));
             Assert.False(HasBit(bitmap, SQL_API_SQLBULKOPERATIONS));
         }
         finally
@@ -320,9 +336,10 @@ public sealed unsafe class OdbcManagerHandlesDescriptorsTests
             Assert.Equal(SQL_ERROR, Api.SQLGetEnvAttr(hEnv, SQL_ATTR_ODBC_VERSION, &ver, 0, null));
             Assert.Equal("HY010", ReadDiagSqlState(SQL_HANDLE_ENV, hEnv));
 
-            // ODBC 2.x refused cleanly (HYC00), invalid value rejected (HY024), ODBC 3.0 & 3.80 accepted.
-            Assert.Equal(SQL_ERROR, Api.SQLSetEnvAttr(hEnv, SQL_ATTR_ODBC_VERSION, (void*)SQL_OV_ODBC2, 0));
-            Assert.Equal("HYC00", ReadDiagSqlState(SQL_HANDLE_ENV, hEnv));
+            // ODBC 2.x, 3.0 & 3.80 accepted (sealed r-odbc-1-dm/odbc-load-info-state-accdb-mdb); invalid value rejected (HY024).
+            Assert.Equal(SQL_SUCCESS, Api.SQLSetEnvAttr(hEnv, SQL_ATTR_ODBC_VERSION, (void*)SQL_OV_ODBC2, 0));
+            Assert.Equal(SQL_SUCCESS, Api.SQLGetEnvAttr(hEnv, SQL_ATTR_ODBC_VERSION, &ver, 0, null));
+            Assert.Equal(SQL_OV_ODBC2, ver);
             Assert.Equal(SQL_ERROR, Api.SQLSetEnvAttr(hEnv, SQL_ATTR_ODBC_VERSION, (void*)999, 0));
             Assert.Equal("HY024", ReadDiagSqlState(SQL_HANDLE_ENV, hEnv));
             Assert.Equal(SQL_SUCCESS, Api.SQLSetEnvAttr(hEnv, SQL_ATTR_ODBC_VERSION, (void*)SQL_OV_ODBC3, 0));
@@ -431,7 +448,7 @@ public sealed unsafe class OdbcManagerHandlesDescriptorsTests
                 Assert.Equal((ushort)SQL_CB_CLOSE, GetInfoUShort(hDbc, SQL_CURSOR_ROLLBACK_BEHAVIOR));
                 Assert.Equal(SQL_TXN_READ_COMMITTED, GetInfoUInt(hDbc, SQL_DEFAULT_TXN_ISOLATION));
                 Assert.Equal(SQL_TXN_READ_COMMITTED, GetInfoUInt(hDbc, SQL_TXN_ISOLATION_OPTION));
-                Assert.Equal(SQL_GD_ANY_COLUMN | SQL_GD_ANY_ORDER | SQL_GD_BOUND, GetInfoUInt(hDbc, SQL_GETDATA_EXTENSIONS));
+                Assert.Equal(SQL_GD_ANY_COLUMN | SQL_GD_ANY_ORDER | SQL_GD_BLOCK | SQL_GD_BOUND, GetInfoUInt(hDbc, SQL_GETDATA_EXTENSIONS));
                 Assert.Equal(SQL_AM_NONE, GetInfoUInt(hDbc, SQL_ASYNC_MODE));
 
                 // SQLGetInfoW byte-unit truncation posts 01004 and reports exact full byte length.
@@ -1108,11 +1125,14 @@ public sealed unsafe class OdbcManagerHandlesDescriptorsTests
 
                 Assert.Equal(SQL_SUCCESS, Api.SQLSetStmtAttrW(hStmt1, SQL_ATTR_APP_PARAM_DESC, (void*)hExpApd, SQL_IS_POINTER));
                 Assert.Equal(SQL_SUCCESS, Api.SQLSetStmtAttrW(hStmt2, SQL_ATTR_APP_PARAM_DESC, (void*)hExpApd, SQL_IS_POINTER));
-                Assert.Equal(SQL_SUCCESS, Api.SQLSetStmtAttrW(hStmt1, SQL_ATTR_PARAMSET_SIZE, (void*)3, 0));
+                // SQL_ATTR_PARAMSET_SIZE > 1 refuses HYC00 (native 106) per sealed r-odbc-1-dm/odbc-txn-cancel-and-dml-accdb.
+                Assert.Equal(SQL_ERROR, Api.SQLSetStmtAttrW(hStmt1, SQL_ATTR_PARAMSET_SIZE, (void*)3, 0));
+                Assert.Equal("HYC00", ReadDiagSqlState(SQL_HANDLE_STMT, hStmt1));
 
-                nuint paramsetSize2 = 0;
-                Assert.Equal(SQL_SUCCESS, Api.SQLGetStmtAttrW(hStmt2, SQL_ATTR_PARAMSET_SIZE, &paramsetSize2, 0, null));
-                Assert.Equal((nuint)3, paramsetSize2);
+                Assert.Equal(SQL_SUCCESS, Api.SQLSetStmtAttrW(hStmt1, SQL_ATTR_PARAM_BIND_TYPE, (void*)64, 0));
+                uint paramBindType2 = 0;
+                Assert.Equal(SQL_SUCCESS, Api.SQLGetStmtAttrW(hStmt2, SQL_ATTR_PARAM_BIND_TYPE, &paramBindType2, 0, null));
+                Assert.Equal(64u, paramBindType2);
 
                 // SQL_INTERVAL + SQL_CODE_YEAR_TO_MONTH -> SQL_INTERVAL_YEAR_TO_MONTH (107).
                 Assert.Equal(SQL_SUCCESS, Api.SQLSetDescFieldW(hExpApd, 1, SQL_DESC_TYPE, (void*)SQL_INTERVAL, 0));
@@ -1189,7 +1209,7 @@ public sealed unsafe class OdbcManagerHandlesDescriptorsTests
                 Assert.Equal(SQL_SUCCESS, Api.SQLSetConnectAttrW(hDbc, SQL_ATTR_TXN_ISOLATION, (void*)SQL_TXN_READ_COMMITTED, 0));
                 Assert.Equal(SQL_ERROR, Api.SQLSetConnectAttrW(hDbc, SQL_ATTR_TXN_ISOLATION, (void*)SQL_TXN_SERIALIZABLE, 0));
                 Assert.Equal("HYC00", ReadDiagSqlState(SQL_HANDLE_DBC, hDbc));
-                Assert.Equal($"NotModelled.OdbcTransactionIsolation({SQL_TXN_SERIALIZABLE})", dbcObj.LastRefusalReason);
+                Assert.Null(dbcObj.LastRefusalReason);
 
                 // Finding 6: SQL_API_ALL_FUNCTIONS populates 100-element array and clears LastRefusalReason.
                 ushort* all100 = stackalloc ushort[SQL_API_ALL_FUNCTIONS_SIZE];
@@ -1203,7 +1223,10 @@ public sealed unsafe class OdbcManagerHandlesDescriptorsTests
                 Assert.Equal((ushort)SQL_TRUE, all100[SQL_API_SQLGETINFO]);
                 Assert.Equal((ushort)SQL_TRUE, all100[SQL_API_SQLFETCH]);
                 Assert.Equal((ushort)SQL_TRUE, all100[SQL_API_SQLCANCEL]);
-                Assert.Equal((ushort)SQL_FALSE, all100[SQL_API_SQLSETPOS]);
+                Assert.Equal((ushort)SQL_TRUE, all100[SQL_API_SQLSETPOS]);
+                Assert.Equal((ushort)SQL_TRUE, all100[SQL_API_SQLTABLES]);
+                Assert.Equal((ushort)SQL_FALSE, all100[SQL_API_SQLPRIMARYKEYS]);
+                Assert.Equal((ushort)SQL_FALSE, all100[SQL_API_SQLFOREIGNKEYS]);
                 Assert.Equal((ushort)SQL_FALSE, all100[SQL_API_SQLBULKOPERATIONS]);
                 Assert.Equal((ushort)SQL_FALSE, all100[0]);
 

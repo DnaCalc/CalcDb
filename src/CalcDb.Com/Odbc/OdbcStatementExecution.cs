@@ -182,23 +182,32 @@ internal sealed class OdbcGetDataCursor
 /// Active ODBC result cursor wrapping shared <see cref="SelectCursor"/> with explicit rowset positioning
 /// for forward-only and static-scrollable cursors (II-14 §§31–33; <c>T-PLAT-59</c>, <c>ODBC-FETCH</c>).
 /// </summary>
-internal sealed class OdbcResultCursor : IDisposable
+internal sealed unsafe class OdbcResultCursor : IDisposable
 {
-    private readonly SelectCursor _cursor;
+    private readonly SelectCursor? _cursor;
+    private readonly object?[][]? _inMemoryRows;
     private readonly bool _isScrollable;
     private readonly long _maxRows; // 0 = unlimited
     private bool _disposed;
 
-    // Position of underlying SelectCursor: -1 if empty/before, >= 0 when standing on 0-based row index, -2 if at EOF.
+    // Position of underlying SelectCursor / in-memory array: -1 if before, >= 0 on 0-based row, -2 if at EOF.
     private long _selectRowIndex;
     private bool _knownTotalRows;
     private long _totalRows;
 
-    // Current ODBC rowset window (1-based start row; 0 = before-start, -1 = after-end).
+    // Current ODBC rowset window (1-based start row; 0 = before-start).
     private long _rowsetStartOneBased;
     private long _rowsetLength;
+    private long _positionedRowInRowset = 1; // 1-based position within current rowset (default row 1; updated by SQLSetPos)
     private nuint _lastRowArraySize = 1;
     private bool _afterEnd;
+
+    // Scratch OwnedVariant for in-memory catalog rows (disposed on next read / Dispose).
+    private OwnedVariant? _scratchVariant;
+
+    // Cached rows of the current forward-only block rowset (ROW_ARRAY_SIZE > 1) so SQLGetData & SQLSetPos
+    // can address any row 1..CurrentRowsetLength without seeking backwards on a forward-only SelectCursor.
+    private List<(OwnedVariant? Value, SqlFailure? Failure)[]>? _forwardBlockCache;
 
     public OdbcResultCursor(
         SelectCursor cursor,
@@ -223,10 +232,36 @@ internal sealed class OdbcResultCursor : IDisposable
         }
     }
 
+    public OdbcResultCursor(
+        OdbcColumnMetadata[] columns,
+        object?[][] inMemoryRows,
+        bool isScrollable,
+        nuint maxRows)
+    {
+        _inMemoryRows = inMemoryRows;
+        Columns = columns;
+        _isScrollable = isScrollable;
+        _maxRows = maxRows > unchecked((nuint)long.MaxValue) ? long.MaxValue : (long)maxRows;
+
+        long count = inMemoryRows.Length;
+        if (_maxRows > 0 && count > _maxRows)
+        {
+            count = _maxRows;
+        }
+        _knownTotalRows = true;
+        _totalRows = count;
+        _selectRowIndex = count == 0 ? -2 : 0;
+    }
+
     public OdbcColumnMetadata[] Columns { get; }
     public bool IsScrollable => _isScrollable;
     public long CurrentRowsetStartOneBased => _rowsetStartOneBased;
     public long CurrentRowsetLength => _rowsetLength;
+    public long PositionedRowInRowset
+    {
+        get => _positionedRowInRowset;
+        internal set => _positionedRowInRowset = value;
+    }
     public nuint LastRowArraySize => _lastRowArraySize;
 
     /// <summary>
@@ -245,6 +280,8 @@ internal sealed class OdbcResultCursor : IDisposable
         rowCount = 0;
         fetchFailure = null;
         _lastRowArraySize = rowArraySize;
+        _positionedRowInRowset = 1;
+        ClearForwardBlockCache();
 
         long reqSize = rowArraySize > (nuint)int.MaxValue ? int.MaxValue : (long)rowArraySize;
         if (!_isScrollable)
@@ -339,7 +376,6 @@ internal sealed class OdbcResultCursor : IDisposable
                     }
                     else if (computed + reqSize - 1 >= 1)
                     {
-                        // ODBC 3.8 partial rowset clamp when negative FetchOffset falls before row 1 within rowset size.
                         reqSize = computed + reqSize - 1;
                         targetStartOneBased = 1;
                     }
@@ -356,7 +392,6 @@ internal sealed class OdbcResultCursor : IDisposable
             case SQL_FETCH_RELATIVE:
                 if (_rowsetStartOneBased == 0 && !_afterEnd)
                 {
-                    // Before start: positive relative acts like ABSOLUTE; <= 0 stays before start.
                     if (fetchOffset <= 0)
                     {
                         _rowsetLength = 0;
@@ -420,7 +455,6 @@ internal sealed class OdbcResultCursor : IDisposable
             return false;
         }
 
-        // Count how many rows exist starting at zeroBased up to reqSize (and MaxRows).
         long available = 1;
         long maxAllowed = _maxRows > 0 ? Math.Min(reqSize, _maxRows - zeroBased) : reqSize;
         while (available < maxAllowed)
@@ -436,7 +470,6 @@ internal sealed class OdbcResultCursor : IDisposable
             available++;
         }
 
-        // Re-seek back to start of rowset so caller iterates rows 0..available-1 cleanly.
         if (available > 1 && !TrySeekTo(zeroBased, out fetchFailure))
         {
             return false;
@@ -483,7 +516,6 @@ internal sealed class OdbcResultCursor : IDisposable
             return false;
         }
 
-        // Advance underlying SelectCursor from its current row to targetZeroBased.
         while (_selectRowIndex < targetZeroBased)
         {
             if (!TryAdvanceOne(out fetchFailure))
@@ -496,10 +528,9 @@ internal sealed class OdbcResultCursor : IDisposable
         }
 
         _rowsetStartOneBased = targetZeroBased + 1;
-        // For forward-only, we stream rows sequentially during fetch (actual count determined as we step up to reqSize).
         startZeroBased = targetZeroBased;
         rowCount = _maxRows > 0 ? Math.Min(reqSize, _maxRows - targetZeroBased) : reqSize;
-        _rowsetLength = 0; // Updated via SetActualForwardOnlyFetchedCount as rows are read.
+        _rowsetLength = 0;
         return true;
     }
 
@@ -513,7 +544,63 @@ internal sealed class OdbcResultCursor : IDisposable
         }
     }
 
-    /// <summary>Advances the underlying <see cref="SelectCursor"/> by one row, returning <see langword="false"/> at EOF or error.</summary>
+    /// <summary>
+    /// Captures all column values of row <paramref name="rowInRowsetZeroBased"/> into the forward-only block cache
+    /// when <c>ROW_ARRAY_SIZE &gt; 1</c> on a non-scrollable <see cref="SelectCursor"/> so <c>SQLGetData</c> and
+    /// <c>SQLSetPos(SQL_POSITION)</c> can read any column of any row in the block.
+    /// </summary>
+    internal void CaptureForwardBlockRow(long maxRowsetCount, long rowInRowsetZeroBased)
+    {
+        if (_isScrollable || _inMemoryRows is not null || _cursor is null || maxRowsetCount <= 1)
+        {
+            return;
+        }
+        if (rowInRowsetZeroBased < 0 || rowInRowsetZeroBased >= maxRowsetCount)
+        {
+            return;
+        }
+        _forwardBlockCache ??= [];
+        int colCount = Columns.Length;
+        (OwnedVariant? Value, SqlFailure? Failure)[] rowCopy = new (OwnedVariant?, SqlFailure?)[colCount];
+        // Register rowCopy before populating so Dispose/ClearForwardBlockCache cleans up partial allocations on throw.
+        while (_forwardBlockCache.Count <= rowInRowsetZeroBased)
+        {
+            _forwardBlockCache.Add([]);
+        }
+        _forwardBlockCache[(int)rowInRowsetZeroBased] = rowCopy;
+
+        for (int c = 0; c < colCount; c++)
+        {
+            if (_cursor.Read(c, out NativeVariant v, out SqlFailure? fail))
+            {
+                rowCopy[c] = (CloneVariant(in v), null);
+            }
+            else
+            {
+                rowCopy[c] = (null, fail);
+            }
+        }
+    }
+
+    private void ClearForwardBlockCache()
+    {
+        if (_forwardBlockCache is null)
+        {
+            return;
+        }
+        for (int r = 0; r < _forwardBlockCache.Count; r++)
+        {
+            (OwnedVariant? Value, SqlFailure? Failure)[] row = _forwardBlockCache[r];
+            for (int c = 0; c < row.Length; c++)
+            {
+                row[c].Value?.Dispose();
+                row[c] = default;
+            }
+        }
+        _forwardBlockCache = null;
+    }
+
+    /// <summary>Advances the underlying cursor by one row, returning <see langword="false"/> at EOF or error.</summary>
     public bool TryAdvanceOne(out SqlFailure? fetchFailure)
     {
         fetchFailure = null;
@@ -529,7 +616,18 @@ internal sealed class OdbcResultCursor : IDisposable
             return false;
         }
 
-        MoveOutcome outcome = _cursor.MoveNext();
+        if (_inMemoryRows is not null)
+        {
+            if (_selectRowIndex + 1 >= _totalRows)
+            {
+                _selectRowIndex = -2;
+                return false;
+            }
+            _selectRowIndex++;
+            return true;
+        }
+
+        MoveOutcome outcome = _cursor!.MoveNext();
         if (_cursor.FetchFailure is { } fail)
         {
             fetchFailure = fail;
@@ -558,6 +656,16 @@ internal sealed class OdbcResultCursor : IDisposable
         {
             return false;
         }
+        if (_inMemoryRows is not null)
+        {
+            if (targetZeroBased >= _totalRows)
+            {
+                _selectRowIndex = -2;
+                return false;
+            }
+            _selectRowIndex = targetZeroBased;
+            return true;
+        }
         if (_selectRowIndex == targetZeroBased)
         {
             return true;
@@ -565,7 +673,7 @@ internal sealed class OdbcResultCursor : IDisposable
 
         if (_selectRowIndex < 0)
         {
-            MoveOutcome first = _cursor.MoveFirst();
+            MoveOutcome first = _cursor!.MoveFirst();
             if (_cursor.FetchFailure is { } f1)
             {
                 fetchFailure = f1;
@@ -587,7 +695,7 @@ internal sealed class OdbcResultCursor : IDisposable
             return true;
         }
 
-        MoveOutcome moved = _cursor.Move(delta);
+        MoveOutcome moved = _cursor!.Move(delta);
         if (_cursor.FetchFailure is { } f2)
         {
             fetchFailure = f2;
@@ -617,7 +725,7 @@ internal sealed class OdbcResultCursor : IDisposable
             return true;
         }
 
-        MoveOutcome last = _cursor.MoveLast();
+        MoveOutcome last = _cursor!.MoveLast();
         if (_cursor.FetchFailure is { } fail)
         {
             fetchFailure = fail;
@@ -642,8 +750,148 @@ internal sealed class OdbcResultCursor : IDisposable
         return true;
     }
 
-    public bool ReadColumn(int zeroBasedColumn, out NativeVariant value, out SqlFailure? failure) =>
-        _cursor.Read(zeroBasedColumn, out value, out failure);
+    public bool ReadColumn(int zeroBasedColumn, out NativeVariant value, out SqlFailure? failure)
+    {
+        if (_inMemoryRows is not null)
+        {
+            failure = null;
+            if (_selectRowIndex < 0 || _selectRowIndex >= _inMemoryRows.Length)
+            {
+                value = default;
+                return false;
+            }
+            object? cell = _inMemoryRows[_selectRowIndex][zeroBasedColumn];
+            value = MaterializeCellVariant(cell);
+            return true;
+        }
+        return _cursor!.Read(zeroBasedColumn, out value, out failure);
+    }
+
+    /// <summary>
+    /// Reads column <paramref name="zeroBasedColumn"/> for row <paramref name="rowInRowsetZeroBased"/>
+    /// (0-based within the current rowset, supporting <c>SQLGetData</c> with or without <c>SQLSetPos</c>).
+    /// </summary>
+    public bool ReadRowsetColumn(long rowInRowsetZeroBased, int zeroBasedColumn, out NativeVariant value, out SqlFailure? failure)
+    {
+        failure = null;
+        if (_forwardBlockCache is not null &&
+            rowInRowsetZeroBased >= 0 &&
+            rowInRowsetZeroBased < _forwardBlockCache.Count)
+        {
+            (OwnedVariant? Value, SqlFailure? Failure)[] cachedRow = _forwardBlockCache[(int)rowInRowsetZeroBased];
+            if (zeroBasedColumn >= 0 && zeroBasedColumn < cachedRow.Length)
+            {
+                (OwnedVariant? cachedOv, SqlFailure? cachedFail) = cachedRow[zeroBasedColumn];
+                if (cachedFail is not null)
+                {
+                    value = default;
+                    failure = cachedFail;
+                    return false;
+                }
+                if (cachedOv is not null)
+                {
+                    value = *cachedOv.Pointer;
+                    return true;
+                }
+            }
+        }
+
+        long targetZeroBased = (_rowsetStartOneBased - 1) + rowInRowsetZeroBased;
+        if (_inMemoryRows is not null)
+        {
+            if (targetZeroBased < 0 || targetZeroBased >= _inMemoryRows.Length)
+            {
+                value = default;
+                return false;
+            }
+            value = MaterializeCellVariant(_inMemoryRows[targetZeroBased][zeroBasedColumn]);
+            return true;
+        }
+
+        if (_isScrollable && _selectRowIndex != targetZeroBased)
+        {
+            if (!TrySeekTo(targetZeroBased, out failure))
+            {
+                value = default;
+                return false;
+            }
+        }
+
+        return _cursor!.Read(zeroBasedColumn, out value, out failure);
+    }
+
+    private NativeVariant MaterializeCellVariant(object? cell)
+    {
+        _scratchVariant?.Dispose();
+        _scratchVariant = cell switch
+        {
+            null => OwnedVariant.Null(),
+            string s => OwnedVariant.FromText(s),
+            short s16 => OwnedVariant.FromInt16(s16),
+            int i32 => OwnedVariant.FromInt32(i32),
+            long i64 => OwnedVariant.FromInt64(i64),
+            bool b => OwnedVariant.FromBoolean(b),
+            _ => OwnedVariant.FromText(cell.ToString() ?? string.Empty),
+        };
+        return *_scratchVariant.Pointer;
+    }
+
+    private static OwnedVariant CloneVariant(in NativeVariant value)
+    {
+        VarType vt = (VarType)value.Vt;
+        switch (vt)
+        {
+            case VarType.Empty:
+            case VarType.Null:
+                return OwnedVariant.Null();
+            case VarType.I2:
+                return OwnedVariant.FromInt16(unchecked((short)value.Int64));
+            case VarType.I4:
+                return OwnedVariant.FromInt32(unchecked((int)value.Int64));
+            case VarType.I8:
+                return OwnedVariant.FromInt64(value.Int64);
+            case VarType.UI1:
+                return OwnedVariant.FromByte(unchecked((byte)value.Int64));
+            case VarType.R4:
+                {
+                    int bits = unchecked((int)value.Int64);
+                    return OwnedVariant.FromSingle(BitConverter.Int32BitsToSingle(bits));
+                }
+            case VarType.R8:
+                return OwnedVariant.FromDouble(value.Double);
+            case VarType.Currency:
+                return OwnedVariant.FromCurrency(value.Int64);
+            case VarType.Date:
+                return OwnedVariant.FromDate(value.Double);
+            case VarType.Bool:
+                return OwnedVariant.FromBoolean(unchecked((short)value.Int64) != 0);
+            case VarType.Decimal:
+                return OwnedVariant.FromDecimal(OwnedVariant.ReadDecimal(in value));
+            case VarType.Bstr:
+                return value.Pointer == 0
+                    ? OwnedVariant.NullBstr()
+                    : OwnedVariant.FromBstrBytes(Bstrs.Bytes(value.Pointer));
+            case VarType.Array | VarType.UI1:
+                {
+                    if (value.Pointer == 0)
+                    {
+                        return OwnedVariant.Null();
+                    }
+                    (int Lower, int Count)[] shape = SafeArrays.Shape(value.Pointer);
+                    int len = shape.Length == 1 ? shape[0].Count : 0;
+                    nint psa = SafeArrays.Create(VarType.UI1, (0, len));
+                    if (len > 0)
+                    {
+                        void* src = SafeArrays.ElementPointer(value.Pointer, shape[0].Lower);
+                        void* dst = SafeArrays.ElementPointer(psa, 0);
+                        new ReadOnlySpan<byte>(src, len).CopyTo(new Span<byte>(dst, len));
+                    }
+                    return OwnedVariant.TakeArray(psa, VarType.UI1);
+                }
+            default:
+                return OwnedVariant.Null();
+        }
+    }
 
     public void Dispose()
     {
@@ -652,7 +900,10 @@ internal sealed class OdbcResultCursor : IDisposable
             return;
         }
         _disposed = true;
-        _cursor.Dispose();
+        ClearForwardBlockCache();
+        _scratchVariant?.Dispose();
+        _scratchVariant = null;
+        _cursor?.Dispose();
     }
 }
 
@@ -998,12 +1249,13 @@ internal static unsafe class OdbcStatementExecutor
         {
             return stmt.Diagnostics.PostError("07009", 0, $"Invalid parameter number {parameterNumber}.");
         }
-        if (inputOutputType is SQL_PARAM_INPUT_OUTPUT or SQL_PARAM_OUTPUT)
+        if (inputOutputType == SQL_PARAM_OUTPUT)
         {
-            stmt.LastRefusalReason = "NotModelled.OdbcOutputParameter";
-            return stmt.Diagnostics.PostError("HYC00", 0, $"Parameter direction {inputOutputType} (OUTPUT/INPUT_OUTPUT) is not supported.");
+            // r-odbc-1-dm/odbc-fetch-array-getdata-needdata-accdb: ACEODBC refuses SQL_PARAM_OUTPUT with HYC00 (native 106),
+            // while admitting SQL_PARAM_INPUT and SQL_PARAM_INPUT_OUTPUT.
+            return stmt.Diagnostics.PostError("HYC00", 106, "Optional feature not implemented");
         }
-        if (inputOutputType != SQL_PARAM_INPUT)
+        if (inputOutputType is not (SQL_PARAM_INPUT or SQL_PARAM_INPUT_OUTPUT))
         {
             return stmt.Diagnostics.PostError("HY105", 0, $"Invalid InputOutputType {inputOutputType}.");
         }
@@ -1417,6 +1669,7 @@ internal static unsafe class OdbcStatementExecutor
             }
 
             rowsFetched++;
+            cursor.CaptureForwardBlockRow(maxRowsetCount, r);
             bool rowHadError = false;
             bool rowHadWarning = false;
 
@@ -1546,6 +1799,61 @@ internal static unsafe class OdbcStatementExecutor
         return SQL_SUCCESS;
     }
 
+    public static short SetPos(
+        OdbcStatementHandle stmt,
+        nuint rowNumber,
+        ushort operation,
+        ushort lockType)
+    {
+        if (stmt.HasActiveOperation)
+        {
+            return stmt.Diagnostics.PostError("HY010", 0, "Function sequence error: statement has an active operation.");
+        }
+        stmt.Diagnostics.Clear();
+        stmt.LastRefusalReason = null;
+
+        if (stmt.State is OdbcStatementState.NeedData or OdbcStatementState.SuspendedUnresolved)
+        {
+            return stmt.Diagnostics.PostError("HY010", 0, "Function sequence error: statement operation is active or unresolved.");
+        }
+        if (stmt.State != OdbcStatementState.CursorOpen || stmt.ActiveCursor is null || stmt.ActiveCursor.CurrentRowsetLength == 0)
+        {
+            return stmt.Diagnostics.PostError("24000", 0, "Invalid cursor state: no current rowset is positioned.");
+        }
+
+        if (lockType is not (SQL_LOCK_NO_CHANGE or SQL_LOCK_EXCLUSIVE or SQL_LOCK_UNLOCK))
+        {
+            return stmt.Diagnostics.PostError("HY092", 0, $"Invalid SQLSetPos LockType {lockType}.");
+        }
+        if (lockType != SQL_LOCK_NO_CHANGE)
+        {
+            stmt.LastRefusalReason = $"NotModelled.OdbcSetPosLockType({lockType})";
+            return stmt.Diagnostics.PostError("HYC00", 106, $"SQLSetPos LockType {lockType} is not supported; only SQL_LOCK_NO_CHANGE is supported.");
+        }
+
+        if (operation is not (SQL_POSITION or SQL_REFRESH or SQL_UPDATE or SQL_DELETE))
+        {
+            return stmt.Diagnostics.PostError("HY092", 0, $"Invalid SQLSetPos Operation {operation}.");
+        }
+        if (operation != SQL_POSITION)
+        {
+            stmt.LastRefusalReason = $"NotModelled.OdbcSetPosOperation({operation})";
+            return stmt.Diagnostics.PostError("HYC00", 106, $"SQLSetPos Operation {operation} is not supported; only SQL_POSITION is supported.");
+        }
+
+        OdbcResultCursor cursor = stmt.ActiveCursor;
+        if (rowNumber == 0 || rowNumber > (nuint)cursor.CurrentRowsetLength)
+        {
+            return stmt.Diagnostics.PostError("HY107", 0, $"Row value {rowNumber} out of range for current rowset length {cursor.CurrentRowsetLength}.");
+        }
+
+        // r-odbc-1-dm/odbc-fetch-array-getdata-needdata-accdb: position within the current block rowset for SQLGetData.
+        cursor.PositionedRowInRowset = (long)rowNumber;
+        stmt.CurrentRowNumber = (nuint)((cursor.CurrentRowsetStartOneBased - 1) + (long)rowNumber);
+        stmt.ActiveGetData = null;
+        return SQL_SUCCESS;
+    }
+
     public static short GetData(
         OdbcStatementHandle stmt,
         ushort columnNumber,
@@ -1569,14 +1877,13 @@ internal static unsafe class OdbcStatementExecutor
         {
             return stmt.Diagnostics.PostError("24000", 0, "Invalid cursor state: no current row is positioned.");
         }
-        if (stmt.ActiveCursor.LastRowArraySize > 1)
-        {
-            // Honest capability check: SQL_GETDATA_EXTENSIONS does not advertise SQL_GD_BLOCK while SQLSetPos is unmodelled.
-            stmt.LastRefusalReason = "NotModelled.OdbcGetDataBlockRowset";
-            return stmt.Diagnostics.PostError("HYC00", 0, "SQLGetData on multi-row block rowsets (SQL_GD_BLOCK) is not supported.");
-        }
 
         OdbcResultCursor cursor = stmt.ActiveCursor;
+        long rowInRowset = cursor.PositionedRowInRowset;
+        if (rowInRowset < 1 || rowInRowset > cursor.CurrentRowsetLength)
+        {
+            return stmt.Diagnostics.PostError("24000", 0, "Invalid cursor state: positioned row is outside the current rowset.");
+        }
         if (columnNumber < 1 || columnNumber > cursor.Columns.Length)
         {
             return stmt.Diagnostics.PostError("07009", 0, $"Invalid column number {columnNumber}.");
@@ -1617,7 +1924,7 @@ internal static unsafe class OdbcStatementExecutor
             resolvedCType = OdbcTypeMapping.ResolveDefaultCType(colMeta.ConciseType);
         }
 
-        long currentRowZeroBased = cursor.CurrentRowsetStartOneBased - 1;
+        long currentRowZeroBased = (cursor.CurrentRowsetStartOneBased - 1) + (rowInRowset - 1);
         OdbcGetDataCursor? active = stmt.ActiveGetData;
 
         // If continuing on the exact same (incarnation, row, column):
@@ -1634,7 +1941,7 @@ internal static unsafe class OdbcStatementExecutor
                     "07006",
                     0,
                     $"Restricted data type attribute violation: cannot switch SQLGetData TargetType mid-stream from {active.ResolvedCType} to {resolvedCType}.",
-                    rowNumber: 1,
+                    rowNumber: (nint)rowInRowset,
                     columnNumber: columnNumber);
             }
         }
@@ -1643,9 +1950,9 @@ internal static unsafe class OdbcStatementExecutor
             // Switching column or starting fresh retires any previous GetData cursor (II-14 §33).
             stmt.ActiveGetData = null;
 
-            if (!cursor.ReadColumn(columnNumber - 1, out NativeVariant val, out SqlFailure? readFail))
+            if (!cursor.ReadRowsetColumn(rowInRowset - 1, columnNumber - 1, out NativeVariant val, out SqlFailure? readFail))
             {
-                return PostSqlFailure(stmt, readFail!, rowNumber: 1, columnNumber: columnNumber);
+                return PostSqlFailure(stmt, readFail!, rowNumber: (nint)rowInRowset, columnNumber: columnNumber);
             }
 
             VarType vt = (VarType)val.Vt;
@@ -1653,7 +1960,7 @@ internal static unsafe class OdbcStatementExecutor
             {
                 if (strLenOrIndPtr is null)
                 {
-                    return stmt.Diagnostics.PostError("22002", 0, "Indicator variable required but not supplied.", rowNumber: 1, columnNumber: columnNumber);
+                    return stmt.Diagnostics.PostError("22002", 0, "Indicator variable required but not supplied.", rowNumber: (nint)rowInRowset, columnNumber: columnNumber);
                 }
                 *strLenOrIndPtr = SQL_NULL_DATA;
                 stmt.ActiveGetData = new OdbcGetDataCursor(stmt.ExecutionIncarnation, currentRowZeroBased, (short)columnNumber, resolvedCType, isNull: true, [])
@@ -1679,7 +1986,7 @@ internal static unsafe class OdbcStatementExecutor
                     explicitScale);
                 if (fixedOutcome.ReturnCode == SQL_ERROR)
                 {
-                    return stmt.Diagnostics.PostError(fixedOutcome.SqlState, 0, fixedOutcome.Message, rowNumber: 1, columnNumber: columnNumber);
+                    return stmt.Diagnostics.PostError(fixedOutcome.SqlState, 0, fixedOutcome.Message, rowNumber: (nint)rowInRowset, columnNumber: columnNumber);
                 }
 
                 stmt.ActiveGetData = new OdbcGetDataCursor(stmt.ExecutionIncarnation, currentRowZeroBased, (short)columnNumber, resolvedCType, isNull: false, [])
@@ -1687,14 +1994,14 @@ internal static unsafe class OdbcStatementExecutor
                     Exhausted = true,
                 };
                 return fixedOutcome.ReturnCode == SQL_SUCCESS_WITH_INFO
-                    ? stmt.Diagnostics.PostWarning(fixedOutcome.SqlState, 0, fixedOutcome.Message, rowNumber: 1, columnNumber: columnNumber)
+                    ? stmt.Diagnostics.PostWarning(fixedOutcome.SqlState, 0, fixedOutcome.Message, rowNumber: (nint)rowInRowset, columnNumber: columnNumber)
                     : SQL_SUCCESS;
             }
 
             // Variable-length type (SQL_C_BINARY, SQL_C_WCHAR, SQL_C_CHAR): materialize owned stream decoupled from LV pins.
             if (!OdbcDataTransfer.TryMaterializeForGetData(val, colMeta, resolvedCType, out byte[] payload, out string matState, out string matMsg))
             {
-                return stmt.Diagnostics.PostError(matState, 0, matMsg, rowNumber: 1, columnNumber: columnNumber);
+                return stmt.Diagnostics.PostError(matState, 0, matMsg, rowNumber: (nint)rowInRowset, columnNumber: columnNumber);
             }
 
             active = new OdbcGetDataCursor(stmt.ExecutionIncarnation, currentRowZeroBased, (short)columnNumber, resolvedCType, isNull: false, payload);
@@ -1702,7 +2009,7 @@ internal static unsafe class OdbcStatementExecutor
         }
 
         // Stream next chunk from active OdbcGetDataCursor.
-        return StreamNextGetDataChunk(stmt, active, targetValuePtr, bufferLength, strLenOrIndPtr, columnNumber);
+        return StreamNextGetDataChunk(stmt, active, targetValuePtr, bufferLength, strLenOrIndPtr, (nint)rowInRowset, columnNumber);
     }
 
     private static short StreamNextGetDataChunk(
@@ -1711,6 +2018,7 @@ internal static unsafe class OdbcStatementExecutor
         void* targetValuePtr,
         nint bufferLength,
         nint* strLenOrIndPtr,
+        nint rowNumber,
         ushort columnNumber)
     {
         int totalBytes = active.Payload.Length;
@@ -1734,7 +2042,7 @@ internal static unsafe class OdbcStatementExecutor
 
             if (active.ByteOffset < totalBytes)
             {
-                return stmt.Diagnostics.PostWarning("01004", 0, "Binary data, right truncated.", rowNumber: 1, columnNumber: columnNumber);
+                return stmt.Diagnostics.PostWarning("01004", 0, "Binary data, right truncated.", rowNumber: rowNumber, columnNumber: columnNumber);
             }
 
             active.Exhausted = true;
@@ -1755,7 +2063,7 @@ internal static unsafe class OdbcStatementExecutor
                     "01004",
                     0,
                     "String data, right truncated: buffer smaller than wide NUL terminator.",
-                    rowNumber: 1,
+                    rowNumber: rowNumber,
                     columnNumber: columnNumber);
             }
 
@@ -1775,7 +2083,7 @@ internal static unsafe class OdbcStatementExecutor
 
             if (active.ByteOffset < totalBytes)
             {
-                return stmt.Diagnostics.PostWarning("01004", 0, "String data, right truncated.", rowNumber: 1, columnNumber: columnNumber);
+                return stmt.Diagnostics.PostWarning("01004", 0, "String data, right truncated.", rowNumber: rowNumber, columnNumber: columnNumber);
             }
 
             active.Exhausted = true;
@@ -1794,7 +2102,7 @@ internal static unsafe class OdbcStatementExecutor
                 "01004",
                 0,
                 "String data, right truncated: buffer smaller than NUL terminator.",
-                rowNumber: 1,
+                rowNumber: rowNumber,
                 columnNumber: columnNumber);
         }
 
@@ -1812,7 +2120,7 @@ internal static unsafe class OdbcStatementExecutor
 
         if (active.ByteOffset < totalBytes)
         {
-            return stmt.Diagnostics.PostWarning("01004", 0, "String data, right truncated.", rowNumber: 1, columnNumber: columnNumber);
+            return stmt.Diagnostics.PostWarning("01004", 0, "String data, right truncated.", rowNumber: rowNumber, columnNumber: columnNumber);
         }
 
         active.Exhausted = true;
@@ -2331,7 +2639,12 @@ internal static unsafe class OdbcStatementExecutor
         nint paramsProcessedPtr = stmt.ImplicitIpd.RowsProcessedPtr;
 
         nuint paramSetSize = apdPlan.ArraySize;
-        int paramSetCount = paramSetSize > (nuint)int.MaxValue ? int.MaxValue : (int)paramSetSize;
+        if (paramSetSize > 1)
+        {
+            // r-odbc-1-dm/odbc-txn-cancel-and-dml-accdb: ACEODBC refuses parameter arrays (SQL_ATTR_PARAMSET_SIZE > 1) with HYC00 (native 106).
+            return stmt.Diagnostics.PostError("HYC00", 106, "Optional feature not implemented");
+        }
+        int paramSetCount = 1;
         uint paramBindType = apdPlan.BindType;
         nint paramBindOffset = apdPlan.BindOffsetPtr != 0 ? *(nint*)apdPlan.BindOffsetPtr : 0;
         ushort* paramOpPtr = (ushort*)apdPlan.ArrayStatusPtr;

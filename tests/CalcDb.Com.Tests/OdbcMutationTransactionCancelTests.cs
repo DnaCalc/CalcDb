@@ -350,7 +350,13 @@ public sealed unsafe class OdbcMutationTransactionCancelTests
                     nuint* processed = (nuint*)procBuf;
 
                     Assert.Equal(SQL_SUCCESS, PrepareSql(hStmt, "INSERT INTO ArrItems (ID, Code) VALUES (?, ?)"));
-                    Assert.Equal(SQL_SUCCESS, Api.SQLSetStmtAttrW(hStmt, SQL_ATTR_PARAMSET_SIZE, (void*)4, 0));
+                    // Sealed r-odbc-1-dm/odbc-txn-cancel-and-dml-accdb: ACEODBC refuses SQL_ATTR_PARAMSET_SIZE > 1 with HYC00 (native 106).
+                    Assert.Equal(SQL_ERROR, Api.SQLSetStmtAttrW(hStmt, SQL_ATTR_PARAMSET_SIZE, (void*)4, 0));
+                    var paramSetDiag = ReadDiagRec(SQL_HANDLE_STMT, hStmt, 1);
+                    Assert.Equal("HYC00", paramSetDiag.SqlState);
+                    Assert.Equal(106, paramSetDiag.NativeError);
+
+                    Assert.Equal(SQL_SUCCESS, Api.SQLSetStmtAttrW(hStmt, SQL_ATTR_PARAMSET_SIZE, (void*)1, 0));
                     Assert.Equal(SQL_SUCCESS, Api.SQLSetStmtAttrW(hStmt, SQL_ATTR_PARAM_BIND_TYPE, (void*)SQL_PARAM_BIND_BY_COLUMN, 0));
                     Assert.Equal(SQL_SUCCESS, Api.SQLSetStmtAttrW(hStmt, SQL_ATTR_PARAM_OPERATION_PTR, ops, 0));
                     Assert.Equal(SQL_SUCCESS, Api.SQLSetStmtAttrW(hStmt, SQL_ATTR_PARAM_STATUS_PTR, statuses, 0));
@@ -359,62 +365,42 @@ public sealed unsafe class OdbcMutationTransactionCancelTests
                     Assert.Equal(SQL_SUCCESS, Api.SQLBindParameter(hStmt, 1, SQL_PARAM_INPUT, SQL_C_SLONG, SQL_INTEGER, 10, 0, ids, sizeof(int), null));
                     Assert.Equal(SQL_SUCCESS, Api.SQLBindParameter(hStmt, 2, SQL_PARAM_INPUT, SQL_C_WCHAR, SQL_WVARCHAR, 20, 0, codeBuf, 20, codeInds));
 
-                    // Partial array success returns SQL_SUCCESS_WITH_INFO while preserving accepted sets 1 and 4.
-                    Assert.Equal(SQL_SUCCESS_WITH_INFO, Api.SQLExecute(hStmt));
-                    Assert.Equal((nuint)4, *processed);
+                    // Single-set DML sequence: insert 101 -> succeeds; duplicate 100 -> 23000/3022; ignored -> SQL_PARAM_UNUSED; insert 103 -> succeeds.
+                    Assert.Equal(SQL_SUCCESS, Api.SQLExecute(hStmt));
+                    Assert.Equal((nuint)1, *processed);
                     Assert.Equal(SQL_PARAM_SUCCESS, statuses[0]);
-                    Assert.Equal(SQL_PARAM_ERROR, statuses[1]);
-                    Assert.Equal(SQL_PARAM_UNUSED, statuses[2]);
-                    Assert.Equal(SQL_PARAM_SUCCESS, statuses[3]);
+                    nint rowCount = -1;
+                    Assert.Equal(SQL_SUCCESS, Api.SQLRowCount(hStmt, &rowCount));
+                    Assert.Equal((nint)1, rowCount);
 
-                    // Exact SQL_DIAG_ROW_COUNT and row-numbered 23000 diagnostic for set 2 (1-based row 2).
-                    Assert.Equal((nint)2, ReadDiagRowCount(hStmt));
+                    ids[0] = 100; // collides with seed 100 -> 23000 / native 3022.
+                    Assert.Equal(SQL_ERROR, Api.SQLExecute(hStmt));
+                    Assert.Equal(SQL_PARAM_ERROR, statuses[0]);
                     var diag = ReadDiagRec(SQL_HANDLE_STMT, hStmt, 1);
                     Assert.Equal("23000", diag.SqlState);
                     Assert.Equal(3022, diag.NativeError);
-                    nint diagRow = 0;
-                    Assert.Equal(SQL_SUCCESS, Api.SQLGetDiagFieldW(SQL_HANDLE_STMT, hStmt, 1, SQL_DIAG_ROW_NUMBER, &diagRow, 0, null));
-                    Assert.Equal((nint)2, diagRow);
+                    Assert.Equal((nint)0, ReadDiagRowCount(hStmt));
 
-                    nint rowCount = -1;
-                    Assert.Equal(SQL_SUCCESS, Api.SQLRowCount(hStmt, &rowCount));
-                    Assert.Equal((nint)2, rowCount);
+                    ops[0] = SQL_PARAM_IGNORE;
+                    ids[0] = 102;
+                    Assert.Equal(SQL_SUCCESS, Api.SQLExecute(hStmt));
+                    Assert.Equal(SQL_PARAM_UNUSED, statuses[0]);
 
-                    Assert.True(OdbcDriver.Handles.TryGet(SQL_HANDLE_STMT, hStmt, out OdbcStatementHandle? stmtObj) && stmtObj is not null);
-                    Assert.Equal(4, stmtObj.LastParameterSetReceipts.Count);
-                    Assert.Equal(OdbcParameterSetDisposition.Succeeded, stmtObj.LastParameterSetReceipts[0].Disposition);
-                    Assert.Equal(OdbcParameterSetDisposition.Failed, stmtObj.LastParameterSetReceipts[1].Disposition);
-                    Assert.Equal("23000", stmtObj.LastParameterSetReceipts[1].SqlState);
-                    Assert.Equal(OdbcParameterSetDisposition.Ignored, stmtObj.LastParameterSetReceipts[2].Disposition);
-                    Assert.Equal(OdbcParameterSetDisposition.Succeeded, stmtObj.LastParameterSetReceipts[3].Disposition);
+                    ops[0] = SQL_PARAM_PROCEED;
+                    ids[0] = 103;
+                    Assert.Equal(SQL_SUCCESS, Api.SQLExecute(hStmt));
+                    Assert.Equal(SQL_PARAM_SUCCESS, statuses[0]);
 
-                    // Now test a 3-set middle-key-violation inside manual transaction (AUTOCOMMIT_OFF), then explicit ROLLBACK!
+                    // Manual transaction (AUTOCOMMIT_OFF): insert 201, fail duplicate 101, then ROLLBACK -> 201 disappears while 100, 101, 103 remain!
                     Assert.Equal(SQL_SUCCESS, Api.SQLSetConnectAttrW(hDbc, SQL_ATTR_AUTOCOMMIT, (void*)SQL_AUTOCOMMIT_OFF, 0));
                     ids[0] = 201;
-                    ids[1] = 101; // collides with already-committed 101 -> 23000!
-                    ids[2] = 203;
-                    ops[2] = SQL_PARAM_PROCEED;
-                    Assert.Equal(SQL_SUCCESS, Api.SQLSetStmtAttrW(hStmt, SQL_ATTR_PARAMSET_SIZE, (void*)3, 0));
-                    Assert.Equal(SQL_SUCCESS_WITH_INFO, Api.SQLExecute(hStmt));
-                    Assert.Equal((nuint)3, *processed);
-                    Assert.Equal(SQL_PARAM_SUCCESS, statuses[0]);
-                    Assert.Equal(SQL_PARAM_ERROR, statuses[1]);
-                    Assert.Equal(SQL_PARAM_SUCCESS, statuses[2]);
-                    Assert.Equal((nint)2, ReadDiagRowCount(hStmt));
+                    Assert.Equal(SQL_SUCCESS, Api.SQLExecute(hStmt));
+                    ids[0] = 101;
+                    Assert.Equal(SQL_ERROR, Api.SQLExecute(hStmt));
+                    Assert.Equal("23000", ReadDiagRec(SQL_HANDLE_STMT, hStmt, 1).SqlState);
 
-                    // Roll back manual transaction -> 201 & 203 disappear while autocommit 100, 101, 103 remain!
                     Assert.Equal(SQL_SUCCESS, Api.SQLEndTran(SQL_HANDLE_DBC, hDbc, SQL_ROLLBACK));
                     Assert.Equal(SQL_SUCCESS, Api.SQLSetConnectAttrW(hDbc, SQL_ATTR_AUTOCOMMIT, (void*)SQL_AUTOCOMMIT_ON, 0));
-
-                    // All-sets-fail returns SQL_ERROR with SQLRowCount == 0 (prepared statement stays Prepared).
-                    ids[0] = 100;
-                    ids[1] = 101;
-                    Assert.Equal(SQL_SUCCESS, Api.SQLSetStmtAttrW(hStmt, SQL_ATTR_PARAMSET_SIZE, (void*)2, 0));
-                    Assert.Equal(SQL_ERROR, Api.SQLExecute(hStmt));
-                    Assert.Equal((nuint)2, *processed);
-                    Assert.Equal(SQL_PARAM_ERROR, statuses[0]);
-                    Assert.Equal(SQL_PARAM_ERROR, statuses[1]);
-                    Assert.Equal((nint)0, ReadDiagRowCount(hStmt));
 
                     AssertGuardsIntact(rawId, 4 * sizeof(int), guard);
                     AssertGuardsIntact(rawCode, 4 * 20, guard);

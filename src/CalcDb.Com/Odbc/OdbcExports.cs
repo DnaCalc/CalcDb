@@ -56,6 +56,14 @@ internal readonly unsafe struct OdbcFunctionTable
     public readonly delegate* unmanaged[Stdcall]<short, nint, short, short> SQLEndTran;
     public readonly delegate* unmanaged[Stdcall]<nint, short> SQLCancel;
     public readonly delegate* unmanaged[Stdcall]<short, nint, short> SQLCancelHandle;
+    public readonly delegate* unmanaged[Stdcall]<nint, nuint, ushort, ushort, short> SQLSetPos;
+    public readonly delegate* unmanaged[Stdcall]<nint, ushort*, short, ushort*, short, ushort*, short, ushort*, short, short> SQLTablesW;
+    public readonly delegate* unmanaged[Stdcall]<nint, ushort*, short, ushort*, short, ushort*, short, ushort*, short, short> SQLColumnsW;
+    public readonly delegate* unmanaged[Stdcall]<nint, ushort*, short, ushort*, short, ushort*, short, ushort, ushort, short> SQLStatisticsW;
+    public readonly delegate* unmanaged[Stdcall]<nint, short, short> SQLGetTypeInfoW;
+    public readonly delegate* unmanaged[Stdcall]<nint, ushort, ushort*, short, ushort*, short, ushort*, short, ushort, ushort, short> SQLSpecialColumnsW;
+    public readonly delegate* unmanaged[Stdcall]<nint, ushort*, short, ushort*, short, ushort*, short, short> SQLProceduresW;
+    public readonly delegate* unmanaged[Stdcall]<nint, ushort*, short, ushort*, short, ushort*, short, ushort*, short, short> SQLProcedureColumnsW;
 
     public OdbcFunctionTable(
         delegate* unmanaged[Stdcall]<short, nint, nint*, short> allocHandle,
@@ -99,7 +107,15 @@ internal readonly unsafe struct OdbcFunctionTable
         delegate* unmanaged[Stdcall]<nint, short> moreResults,
         delegate* unmanaged[Stdcall]<short, nint, short, short> endTran,
         delegate* unmanaged[Stdcall]<nint, short> cancel,
-        delegate* unmanaged[Stdcall]<short, nint, short> cancelHandle)
+        delegate* unmanaged[Stdcall]<short, nint, short> cancelHandle,
+        delegate* unmanaged[Stdcall]<nint, nuint, ushort, ushort, short> setPos,
+        delegate* unmanaged[Stdcall]<nint, ushort*, short, ushort*, short, ushort*, short, ushort*, short, short> tablesW,
+        delegate* unmanaged[Stdcall]<nint, ushort*, short, ushort*, short, ushort*, short, ushort*, short, short> columnsW,
+        delegate* unmanaged[Stdcall]<nint, ushort*, short, ushort*, short, ushort*, short, ushort, ushort, short> statisticsW,
+        delegate* unmanaged[Stdcall]<nint, short, short> getTypeInfoW,
+        delegate* unmanaged[Stdcall]<nint, ushort, ushort*, short, ushort*, short, ushort*, short, ushort, ushort, short> specialColumnsW,
+        delegate* unmanaged[Stdcall]<nint, ushort*, short, ushort*, short, ushort*, short, short> proceduresW,
+        delegate* unmanaged[Stdcall]<nint, ushort*, short, ushort*, short, ushort*, short, ushort*, short, short> procedureColumnsW)
     {
         SQLAllocHandle = allocHandle;
         SQLFreeHandle = freeHandle;
@@ -143,6 +159,14 @@ internal readonly unsafe struct OdbcFunctionTable
         SQLEndTran = endTran;
         SQLCancel = cancel;
         SQLCancelHandle = cancelHandle;
+        SQLSetPos = setPos;
+        SQLTablesW = tablesW;
+        SQLColumnsW = columnsW;
+        SQLStatisticsW = statisticsW;
+        SQLGetTypeInfoW = getTypeInfoW;
+        SQLSpecialColumnsW = specialColumnsW;
+        SQLProceduresW = proceduresW;
+        SQLProcedureColumnsW = procedureColumnsW;
     }
 }
 
@@ -195,7 +219,15 @@ internal static unsafe class OdbcExports
         &SQLMoreResults,
         &SQLEndTran,
         &SQLCancel,
-        &SQLCancelHandle);
+        &SQLCancelHandle,
+        &SQLSetPos,
+        &SQLTablesW,
+        &SQLColumnsW,
+        &SQLStatisticsW,
+        &SQLGetTypeInfoW,
+        &SQLSpecialColumnsW,
+        &SQLProceduresW,
+        &SQLProcedureColumnsW);
 
     [UnmanagedCallersOnly(EntryPoint = "SQLAllocHandle", CallConvs = [typeof(CallConvStdcall)])]
     public static short SQLAllocHandle(short handleType, nint inputHandle, nint* outputHandlePtr)
@@ -752,6 +784,188 @@ internal static unsafe class OdbcExports
     public static short SQLCancelHandle(short handleType, nint inputHandle)
     {
         try { return OdbcDriver.CancelHandle(handleType, inputHandle); }
+        catch (Exception) { return SQL_ERROR; }
+    }
+
+    [UnmanagedCallersOnly(EntryPoint = "SQLSetPos", CallConvs = [typeof(CallConvStdcall)])]
+    public static short SQLSetPos(nint hStmt, nuint rowNumber, ushort operation, ushort lockType)
+    {
+        try { return OdbcDriver.SetPos(hStmt, rowNumber, operation, lockType); }
+        catch (Exception) { return SQL_ERROR; }
+    }
+
+    // 7 ACE-supported ODBC catalog functions (W-L6, ODBC-CATALOG; r-odbc-1-dm/odbc-catalog-functions-accdb-mdb).
+    // SQLPrimaryKeysW and SQLForeignKeysW are intentionally NOT exported, matching ACEODBC.DLL (IM001 from DM).
+    [UnmanagedCallersOnly(EntryPoint = "SQLTablesW", CallConvs = [typeof(CallConvStdcall)])]
+    public static short SQLTablesW(
+        nint hStmt,
+        ushort* catalogName,
+        short nameLength1,
+        ushort* schemaName,
+        short nameLength2,
+        ushort* tableName,
+        short nameLength3,
+        ushort* tableType,
+        short nameLength4)
+    {
+        try
+        {
+            return OdbcDriver.TablesW(
+                hStmt,
+                catalogName,
+                nameLength1,
+                schemaName,
+                nameLength2,
+                tableName,
+                nameLength3,
+                tableType,
+                nameLength4);
+        }
+        catch (Exception) { return SQL_ERROR; }
+    }
+
+    [UnmanagedCallersOnly(EntryPoint = "SQLColumnsW", CallConvs = [typeof(CallConvStdcall)])]
+    public static short SQLColumnsW(
+        nint hStmt,
+        ushort* catalogName,
+        short nameLength1,
+        ushort* schemaName,
+        short nameLength2,
+        ushort* tableName,
+        short nameLength3,
+        ushort* columnName,
+        short nameLength4)
+    {
+        try
+        {
+            return OdbcDriver.ColumnsW(
+                hStmt,
+                catalogName,
+                nameLength1,
+                schemaName,
+                nameLength2,
+                tableName,
+                nameLength3,
+                columnName,
+                nameLength4);
+        }
+        catch (Exception) { return SQL_ERROR; }
+    }
+
+    [UnmanagedCallersOnly(EntryPoint = "SQLStatisticsW", CallConvs = [typeof(CallConvStdcall)])]
+    public static short SQLStatisticsW(
+        nint hStmt,
+        ushort* catalogName,
+        short nameLength1,
+        ushort* schemaName,
+        short nameLength2,
+        ushort* tableName,
+        short nameLength3,
+        ushort unique,
+        ushort reserved)
+    {
+        try
+        {
+            return OdbcDriver.StatisticsW(
+                hStmt,
+                catalogName,
+                nameLength1,
+                schemaName,
+                nameLength2,
+                tableName,
+                nameLength3,
+                unique,
+                reserved);
+        }
+        catch (Exception) { return SQL_ERROR; }
+    }
+
+    [UnmanagedCallersOnly(EntryPoint = "SQLGetTypeInfoW", CallConvs = [typeof(CallConvStdcall)])]
+    public static short SQLGetTypeInfoW(nint hStmt, short dataType)
+    {
+        try { return OdbcDriver.GetTypeInfoW(hStmt, dataType); }
+        catch (Exception) { return SQL_ERROR; }
+    }
+
+    [UnmanagedCallersOnly(EntryPoint = "SQLSpecialColumnsW", CallConvs = [typeof(CallConvStdcall)])]
+    public static short SQLSpecialColumnsW(
+        nint hStmt,
+        ushort identifierType,
+        ushort* catalogName,
+        short nameLength1,
+        ushort* schemaName,
+        short nameLength2,
+        ushort* tableName,
+        short nameLength3,
+        ushort scope,
+        ushort nullable)
+    {
+        try
+        {
+            return OdbcDriver.SpecialColumnsW(
+                hStmt,
+                identifierType,
+                catalogName,
+                nameLength1,
+                schemaName,
+                nameLength2,
+                tableName,
+                nameLength3,
+                scope,
+                nullable);
+        }
+        catch (Exception) { return SQL_ERROR; }
+    }
+
+    [UnmanagedCallersOnly(EntryPoint = "SQLProceduresW", CallConvs = [typeof(CallConvStdcall)])]
+    public static short SQLProceduresW(
+        nint hStmt,
+        ushort* catalogName,
+        short nameLength1,
+        ushort* schemaName,
+        short nameLength2,
+        ushort* procName,
+        short nameLength3)
+    {
+        try
+        {
+            return OdbcDriver.ProceduresW(
+                hStmt,
+                catalogName,
+                nameLength1,
+                schemaName,
+                nameLength2,
+                procName,
+                nameLength3);
+        }
+        catch (Exception) { return SQL_ERROR; }
+    }
+
+    [UnmanagedCallersOnly(EntryPoint = "SQLProcedureColumnsW", CallConvs = [typeof(CallConvStdcall)])]
+    public static short SQLProcedureColumnsW(
+        nint hStmt,
+        ushort* catalogName,
+        short nameLength1,
+        ushort* schemaName,
+        short nameLength2,
+        ushort* procName,
+        short nameLength3,
+        ushort* columnName,
+        short nameLength4)
+    {
+        try
+        {
+            return OdbcDriver.ProcedureColumnsW(
+                hStmt,
+                catalogName,
+                nameLength1,
+                schemaName,
+                nameLength2,
+                procName,
+                nameLength3,
+                columnName,
+                nameLength4);
+        }
         catch (Exception) { return SQL_ERROR; }
     }
 }

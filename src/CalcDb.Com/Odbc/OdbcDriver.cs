@@ -654,8 +654,8 @@ internal static unsafe class OdbcDriver
 
             // 32-bit SQLUINTEGER metadata.
             case SQL_GETDATA_EXTENSIONS:
-                // Honest per II-14 §§31, 33: advertise only qualified GetData extensions (SQL_GD_BLOCK stays unadvertised while SQLSetPos is unmodelled).
-                return WriteInfoUInt(SQL_GD_ANY_COLUMN | SQL_GD_ANY_ORDER | SQL_GD_BOUND, infoValuePtr, stringLengthPtr);
+                // W-L6 / r-odbc-1-dm/odbc-fetch-array-getdata-needdata-accdb: SQL_GD_BLOCK supported via SQLSetPos(SQL_POSITION).
+                return WriteInfoUInt(SQL_GD_ANY_COLUMN | SQL_GD_ANY_ORDER | SQL_GD_BLOCK | SQL_GD_BOUND, infoValuePtr, stringLengthPtr);
             case SQL_FETCH_DIRECTION:
                 return WriteInfoUInt(
                     SQL_FD_FETCH_NEXT | SQL_FD_FETCH_FIRST | SQL_FD_FETCH_LAST |
@@ -796,12 +796,8 @@ internal static unsafe class OdbcDriver
                 {
                     return env.Diagnostics.PostError("HY024", 0, $"Invalid SQL_ATTR_ODBC_VERSION value {(nuint)valuePtr}.");
                 }
-                if (odbcVer == SQL_OV_ODBC2)
-                {
-                    env.LastRefusalReason = "NotModelled.Odbc2Version";
-                    return env.Diagnostics.PostError("HYC00", 0, "ODBC 2.x compatibility mode is not implemented; use SQL_OV_ODBC3 or SQL_OV_ODBC3_80.");
-                }
-                if (odbcVer is not (SQL_OV_ODBC3 or SQL_OV_ODBC3_80))
+                // W-L6 / r-odbc-1-dm/odbc-load-info-state-accdb-mdb: SQL_OV_ODBC2, SQL_OV_ODBC3, and SQL_OV_ODBC3_80 are all accepted.
+                if (odbcVer is not (SQL_OV_ODBC2 or SQL_OV_ODBC3 or SQL_OV_ODBC3_80))
                 {
                     return env.Diagnostics.PostError("HY024", 0, $"Invalid SQL_ATTR_ODBC_VERSION value {odbcVer}.");
                 }
@@ -894,8 +890,8 @@ internal static unsafe class OdbcDriver
                 return SQL_SUCCESS;
 
             case SQL_ATTR_METADATA_ID:
-                WriteUIntAttr(dbc.MetadataId, valuePtr, stringLengthPtr);
-                return SQL_SUCCESS;
+                // W-L6 / r-odbc-1-dm/odbc-abi-desc-and-stmt-attrs-accdb: ACEODBC does not implement SQL_ATTR_METADATA_ID (HYC00, native 106 on Get & Set).
+                return dbc.Diagnostics.PostError("HYC00", 106, "Optional feature not implemented");
 
             case SQL_ATTR_AUTO_IPD:
                 WriteUIntAttr(dbc.AutoIpd, valuePtr, stringLengthPtr);
@@ -999,9 +995,9 @@ internal static unsafe class OdbcDriver
                 }
                 if (iso != SQL_TXN_READ_COMMITTED)
                 {
-                    // Honest per II-14 §31: matches advertised SQL_TXN_ISOLATION_OPTION == SQL_TXN_READ_COMMITTED.
-                    dbc.LastRefusalReason = $"NotModelled.OdbcTransactionIsolation({iso})";
-                    return dbc.Diagnostics.PostError("HYC00", 0, $"Transaction isolation level {iso} is not supported; only SQL_TXN_READ_COMMITTED is supported.");
+                    // W-L6 / r-odbc-1-dm/odbc-load-info-state-accdb-mdb: ACEODBC accepts only SQL_TXN_READ_COMMITTED (2)
+                    // and refuses READ_UNCOMMITTED (1), REPEATABLE_READ (4), and SERIALIZABLE (8) with HYC00 (native 106).
+                    return dbc.Diagnostics.PostError("HYC00", 106, "Optional feature not implemented");
                 }
                 dbc.TxnIsolation = SQL_TXN_READ_COMMITTED;
                 return SQL_SUCCESS;
@@ -1025,8 +1021,8 @@ internal static unsafe class OdbcDriver
                 {
                     return dbc.Diagnostics.PostError("HY024", 0, $"Invalid SQL_ATTR_METADATA_ID value {(nuint)valuePtr}.");
                 }
-                dbc.MetadataId = metaId;
-                return SQL_SUCCESS;
+                // W-L6 / r-odbc-1-dm/odbc-abi-desc-and-stmt-attrs-accdb: ACEODBC refuses SQL_ATTR_METADATA_ID (both SQL_FALSE and SQL_TRUE) with HYC00 (native 106).
+                return dbc.Diagnostics.PostError("HYC00", 106, "Optional feature not implemented");
 
             case SQL_ATTR_ASYNC_DBC_FUNCTIONS_ENABLE:
                 if (!TryReadUIntValue(valuePtr, out uint asyncDbc))
@@ -1184,8 +1180,8 @@ internal static unsafe class OdbcDriver
                 WriteUIntAttr(stmt.EnableAutoIpd, valuePtr, stringLengthPtr);
                 return SQL_SUCCESS;
             case SQL_ATTR_METADATA_ID:
-                WriteUIntAttr(stmt.MetadataId, valuePtr, stringLengthPtr);
-                return SQL_SUCCESS;
+                // W-L6 / r-odbc-1-dm/odbc-abi-desc-and-stmt-attrs-accdb: ACEODBC does not implement SQL_ATTR_METADATA_ID (HYC00, native 106 on Get & Set).
+                return stmt.Diagnostics.PostError("HYC00", 106, "Optional feature not implemented");
             case SQL_ATTR_ASYNC_ENABLE:
                 WriteUIntAttr(stmt.AsyncEnable, valuePtr, stringLengthPtr);
                 return SQL_SUCCESS;
@@ -1296,6 +1292,11 @@ internal static unsafe class OdbcDriver
                 if (rawULen == 0)
                 {
                     return stmt.Diagnostics.PostError("HY024", 0, "SQL_ATTR_PARAMSET_SIZE must be >= 1.");
+                }
+                if (rawULen > 1)
+                {
+                    // W-L6 / r-odbc-1-dm/odbc-txn-cancel-and-dml-accdb: ACEODBC refuses SQL_ATTR_PARAMSET_SIZE > 1 with HYC00 (native 106).
+                    return stmt.Diagnostics.PostError("HYC00", 106, "Optional feature not implemented");
                 }
                 stmt.ActiveApd.ArraySize = rawULen;
                 stmt.ActiveApd.BumpGeneration();
@@ -1434,15 +1435,8 @@ internal static unsafe class OdbcDriver
                 {
                     return stmt.Diagnostics.PostError("HY024", 0, $"Invalid SQL_ATTR_NOSCAN value {rawULen}.");
                 }
-                if (noscan == SQL_NOSCAN_ON)
-                {
-                    stmt.LastRefusalReason = "NotModelled.OdbcStmtAttrNoscan";
-                    return stmt.Diagnostics.PostError(
-                        "HYC00",
-                        0,
-                        "SQL_ATTR_NOSCAN = SQL_NOSCAN_ON is not implemented; only SQL_NOSCAN_OFF is supported.");
-                }
-                stmt.Noscan = SQL_NOSCAN_OFF;
+                // W-L6 / r-odbc-1-dm/odbc-abi-desc-and-stmt-attrs-accdb: ACEODBC accepts both SQL_NOSCAN_OFF (0) and SQL_NOSCAN_ON (1).
+                stmt.Noscan = noscan;
                 return SQL_SUCCESS;
 
             case SQL_ATTR_QUERY_TIMEOUT:
@@ -1507,8 +1501,8 @@ internal static unsafe class OdbcDriver
                 {
                     return stmt.Diagnostics.PostError("HY024", 0, $"Invalid SQL_ATTR_METADATA_ID value {rawULen}.");
                 }
-                stmt.MetadataId = stmtMetaId;
-                return SQL_SUCCESS;
+                // W-L6 / r-odbc-1-dm/odbc-abi-desc-and-stmt-attrs-accdb: ACEODBC refuses SQL_ATTR_METADATA_ID (both SQL_FALSE and SQL_TRUE) with HYC00 (native 106).
+                return stmt.Diagnostics.PostError("HYC00", 106, "Optional feature not implemented");
 
             case SQL_ATTR_ASYNC_ENABLE:
                 if (!TryReadUIntValue(valuePtr, out uint asyncEnable))
@@ -1933,6 +1927,131 @@ internal static unsafe class OdbcDriver
     public static short CancelHandle(short handleType, nint inputHandle) =>
         OdbcCancellationManager.CancelHandle(Handles, handleType, inputHandle);
 
+    public static short SetPos(nint hStmt, nuint rowNumber, ushort operation, ushort lockType)
+    {
+        if (!Handles.TryGet(SQL_HANDLE_STMT, hStmt, out OdbcStatementHandle? stmt) || stmt is null)
+        {
+            return SQL_INVALID_HANDLE;
+        }
+        return OdbcStatementExecutor.SetPos(stmt, rowNumber, operation, lockType);
+    }
+
+    public static short TablesW(
+        nint hStmt,
+        ushort* catalogName,
+        short nameLength1,
+        ushort* schemaName,
+        short nameLength2,
+        ushort* tableName,
+        short nameLength3,
+        ushort* tableType,
+        short nameLength4)
+    {
+        if (!Handles.TryGet(SQL_HANDLE_STMT, hStmt, out OdbcStatementHandle? stmt) || stmt is null)
+        {
+            return SQL_INVALID_HANDLE;
+        }
+        return OdbcCatalog.TablesW(stmt, catalogName, nameLength1, schemaName, nameLength2, tableName, nameLength3, tableType, nameLength4);
+    }
+
+    public static short ColumnsW(
+        nint hStmt,
+        ushort* catalogName,
+        short nameLength1,
+        ushort* schemaName,
+        short nameLength2,
+        ushort* tableName,
+        short nameLength3,
+        ushort* columnName,
+        short nameLength4)
+    {
+        if (!Handles.TryGet(SQL_HANDLE_STMT, hStmt, out OdbcStatementHandle? stmt) || stmt is null)
+        {
+            return SQL_INVALID_HANDLE;
+        }
+        return OdbcCatalog.ColumnsW(stmt, catalogName, nameLength1, schemaName, nameLength2, tableName, nameLength3, columnName, nameLength4);
+    }
+
+    public static short StatisticsW(
+        nint hStmt,
+        ushort* catalogName,
+        short nameLength1,
+        ushort* schemaName,
+        short nameLength2,
+        ushort* tableName,
+        short nameLength3,
+        ushort unique,
+        ushort reserved)
+    {
+        if (!Handles.TryGet(SQL_HANDLE_STMT, hStmt, out OdbcStatementHandle? stmt) || stmt is null)
+        {
+            return SQL_INVALID_HANDLE;
+        }
+        return OdbcCatalog.StatisticsW(stmt, catalogName, nameLength1, schemaName, nameLength2, tableName, nameLength3, unique, reserved);
+    }
+
+    public static short GetTypeInfoW(nint hStmt, short dataType)
+    {
+        if (!Handles.TryGet(SQL_HANDLE_STMT, hStmt, out OdbcStatementHandle? stmt) || stmt is null)
+        {
+            return SQL_INVALID_HANDLE;
+        }
+        return OdbcCatalog.GetTypeInfoW(stmt, dataType);
+    }
+
+    public static short SpecialColumnsW(
+        nint hStmt,
+        ushort identifierType,
+        ushort* catalogName,
+        short nameLength1,
+        ushort* schemaName,
+        short nameLength2,
+        ushort* tableName,
+        short nameLength3,
+        ushort scope,
+        ushort nullable)
+    {
+        if (!Handles.TryGet(SQL_HANDLE_STMT, hStmt, out OdbcStatementHandle? stmt) || stmt is null)
+        {
+            return SQL_INVALID_HANDLE;
+        }
+        return OdbcCatalog.SpecialColumnsW(stmt, identifierType, catalogName, nameLength1, schemaName, nameLength2, tableName, nameLength3, scope, nullable);
+    }
+
+    public static short ProceduresW(
+        nint hStmt,
+        ushort* catalogName,
+        short nameLength1,
+        ushort* schemaName,
+        short nameLength2,
+        ushort* procName,
+        short nameLength3)
+    {
+        if (!Handles.TryGet(SQL_HANDLE_STMT, hStmt, out OdbcStatementHandle? stmt) || stmt is null)
+        {
+            return SQL_INVALID_HANDLE;
+        }
+        return OdbcCatalog.ProceduresW(stmt, catalogName, nameLength1, schemaName, nameLength2, procName, nameLength3);
+    }
+
+    public static short ProcedureColumnsW(
+        nint hStmt,
+        ushort* catalogName,
+        short nameLength1,
+        ushort* schemaName,
+        short nameLength2,
+        ushort* procName,
+        short nameLength3,
+        ushort* columnName,
+        short nameLength4)
+    {
+        if (!Handles.TryGet(SQL_HANDLE_STMT, hStmt, out OdbcStatementHandle? stmt) || stmt is null)
+        {
+            return SQL_INVALID_HANDLE;
+        }
+        return OdbcCatalog.ProcedureColumnsW(stmt, catalogName, nameLength1, schemaName, nameLength2, procName, nameLength3, columnName, nameLength4);
+    }
+
     /// <summary>
     /// Internal test-cleanup helper to release OS file handles when a fault-injection test deliberately leaves
     /// a connection permanently <see cref="OdbcConnectionState.Unresolved"/> without recovery.
@@ -2139,6 +2258,7 @@ internal static unsafe class OdbcDriver
         SQL_API_SQLCANCELHANDLE,
         SQL_API_SQLCLOSECURSOR,
         SQL_API_SQLCOLATTRIBUTE,
+        SQL_API_SQLCOLUMNS,
         SQL_API_SQLCONNECT,
         SQL_API_SQLCOPYDESC,
         SQL_API_SQLDESCRIBECOL,
@@ -2162,18 +2282,25 @@ internal static unsafe class OdbcDriver
         SQL_API_SQLGETFUNCTIONS,
         SQL_API_SQLGETINFO,
         SQL_API_SQLGETSTMTATTR,
+        SQL_API_SQLGETTYPEINFO,
         SQL_API_SQLMORERESULTS,
         SQL_API_SQLNUMPARAMS,
         SQL_API_SQLNUMRESULTCOLS,
         SQL_API_SQLPARAMDATA,
         SQL_API_SQLPREPARE,
+        SQL_API_SQLPROCEDURECOLUMNS,
+        SQL_API_SQLPROCEDURES,
         SQL_API_SQLPUTDATA,
         SQL_API_SQLROWCOUNT,
         SQL_API_SQLSETCONNECTATTR,
         SQL_API_SQLSETDESCFIELD,
         SQL_API_SQLSETDESCREC,
         SQL_API_SQLSETENVATTR,
+        SQL_API_SQLSETPOS,
         SQL_API_SQLSETSTMTATTR,
+        SQL_API_SQLSPECIALCOLUMNS,
+        SQL_API_SQLSTATISTICS,
+        SQL_API_SQLTABLES,
     ];
 
     private static bool IsSupportedFunction(ushort id)
