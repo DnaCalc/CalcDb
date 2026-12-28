@@ -148,13 +148,20 @@ public static class UsageMapRelocator
         PageCache cache,
         FormatDescriptor d,
         PrivateOverlay? seen,
-        IReadOnlyList<PageEdit>? edits)
+        IReadOnlyList<PageEdit>? edits,
+        ulong knownStructuralSerial = 0)
     {
         bool anyTdefTouched = false;
+        bool hasStructuralCommits = cache.HasAnyStructuralCommit;
         for (int i = 0; i < table.Segments.Count && !anyTdefTouched; i++)
         {
             uint segPage = table.Segments[i].Page;
-            if (seen is not null && seen.PrivateImage(segPage) is not null)
+            if (hasStructuralCommits && cache.StructuralCommitSerial(segPage) > knownStructuralSerial)
+            {
+                anyTdefTouched = true;
+                break;
+            }
+            if (seen is not null && seen.HasStructuralPageChange(segPage))
             {
                 anyTdefTouched = true;
                 break;
@@ -163,7 +170,7 @@ public static class UsageMapRelocator
             {
                 for (int e = 0; e < edits.Count; e++)
                 {
-                    if (edits[e].Page == segPage)
+                    if (edits[e].Page == segPage && !edits[e].Delta.PreservesTableDefMapLocators)
                     {
                         anyTdefTouched = true;
                         break;
@@ -219,29 +226,31 @@ public static class UsageMapRelocator
         int physicalIndexNumber,
         RowLocator staticOwnedMap,
         PageSource source,
-        FormatDescriptor d)
+        FormatDescriptor d,
+        ulong knownStructuralSerial = 0)
     {
         if (tableDefFirstPage == 0 || staticOwnedMap.Page == 0)
         {
             return staticOwnedMap;
         }
         PrivateOverlay? overlay = source.Overlay;
-        if (overlay is null && !source.HasWorkingPages)
-        {
-            return staticOwnedMap;
-        }
-        if (!source.HasWorkingPages && overlay is not null && overlay.ChangedPageCount == 0)
+        bool hasStructuralCommits = source.Cache.HasAnyStructuralCommit;
+        if (!source.HasWorkingPages
+            && !hasStructuralCommits
+            && (overlay is null || overlay.ChangedPageCount == 0))
         {
             return staticOwnedMap;
         }
         bool anyTdefTouched = source.HasWorkingPages;
-        if (!anyTdefTouched && overlay is not null)
+        if (!anyTdefTouched)
         {
-            // Fast path: walk the TableDef continuation chain (typically 1 page) checking overlay membership in O(1).
+            // Fast path: walk the TableDef continuation chain (typically 1 page) checking overlay structural changes
+            // and committed structural serials in O(1) without allocating.
             uint seg = tableDefFirstPage;
             for (int depth = 0; seg != 0 && depth < 64; depth++)
             {
-                if (overlay.ContainsChangedPage(seg))
+                if ((hasStructuralCommits && source.Cache.StructuralCommitSerial(seg) > knownStructuralSerial)
+                    || (overlay is not null && overlay.HasStructuralPageChange(seg)))
                 {
                     anyTdefTouched = true;
                     break;
@@ -275,7 +284,9 @@ public static class UsageMapRelocator
     {
         TableDefSegmentView? view = TableDefSegmentView.Open(
             tableDefFirstPage,
-            p => source.Pin(p).Pin is { } pin ? CopyAndDispose(pin) : null,
+            p => source.TryGetWorkingPage(p, out byte[]? working) && working is not null
+                ? new ReadOnlyMemory<byte>(working)
+                : (source.Pin(p).Pin is { } pin ? CopyAndDispose(pin) : null),
             d,
             maxPages: 64,
             out _);

@@ -233,6 +233,11 @@ public sealed partial class PageCache
     private readonly Stack<ImageRecord> _imageRecordPool = new();
     private readonly Stack<PageEntry> _pageEntryPool = new();
     private readonly HashSet<LockerId> _rollbackExtentOwners = [];
+    private ulong _externalFullStructuralSerial;
+    private bool _hasAnyStructuralCommit;
+    private long _residentAdmissionSerial;
+    private int _admissionTrackingDepth;
+    private List<(long OldAdmittedSerial, ulong PageNumber)>? _trackedPreExistingEvictions;
     private readonly HashSet<LockerId> _abandonedRollbackExtentOwners = [];
     private readonly int _scanAllowance;
     private readonly int _maxWaiters;
@@ -576,6 +581,127 @@ public sealed partial class PageCache
             ImageId current = _pages.TryGetValue(pageNumber, out PageEntry? entry) ? entry.Current : DefaultImage(pageNumber);
             return _directory.TryGetValue(current, out ImageRecord? record) && record.Ready.HasValue;
         }
+    }
+
+    /// <summary>True once any page in this cache has received a structural commit or external invalidation.</summary>
+    public bool HasAnyStructuralCommit => Volatile.Read(ref _hasAnyStructuralCommit);
+
+    /// <summary>
+    /// Highest publication/invalidation serial at which <paramref name="pageNumber"/> received a structural commit
+    /// (at least one delta with <see cref="IPageDelta.PreservesTableDefMapLocators"/> equal to <see langword="false"/>)
+    /// or external refresh invalidation, or 0 when none has occurred. O(1) and allocation-free.
+    /// </summary>
+    public ulong StructuralCommitSerial(ulong pageNumber)
+    {
+        if (!Volatile.Read(ref _hasAnyStructuralCommit))
+        {
+            return 0;
+        }
+        lock (_latch)
+        {
+            ulong pageSerial = _pages.TryGetValue(pageNumber, out PageEntry? entry) ? entry.StructuralCommitSerial : 0;
+            return pageSerial >= _externalFullStructuralSerial ? pageSerial : _externalFullStructuralSerial;
+        }
+    }
+
+    /// <summary>Token returned by <see cref="BeginAdmissionTracking"/> and closed by <see cref="EndAdmissionTrackingAndCollect"/>.</summary>
+    public readonly record struct ResidentAdmissionScope(long AdmissionBefore, int EvictionHistoryStart);
+
+    /// <summary>Monotonic serial incremented each time a previously unresident page becomes resident in a cache frame.</summary>
+    public long ResidentAdmissionSerial => Volatile.Read(ref _residentAdmissionSerial);
+
+    /// <summary>
+    /// Begin an execution-scoped residency tracking window (Wave 17B): records the current admission serial and
+    /// activates pre-existing eviction logging so pages that were already resident before this scope are distinguished
+    /// from pages that became resident during the scope even under cache pressure. Zero-allocation on steady-state runs.
+    /// </summary>
+    public ResidentAdmissionScope BeginAdmissionTracking()
+    {
+        lock (_latch)
+        {
+            _admissionTrackingDepth++;
+            return new ResidentAdmissionScope(_residentAdmissionSerial, _trackedPreExistingEvictions?.Count ?? 0);
+        }
+    }
+
+    /// <summary>
+    /// End a tracking window started by <see cref="BeginAdmissionTracking"/> and, when <paramref name="collect"/> is
+    /// <see langword="true"/>, collect currently resident, reclaimable, unowned, native-backed current page numbers
+    /// that were unresident at scope start and became resident during the scope (excluding <paramref name="excludedPages"/>
+    /// and any page that was already resident at scope start and merely evicted/reloaded). Bounded to
+    /// <c>_slots[0.._allocatedSlots)</c> under <c>_latch</c>.
+    /// </summary>
+    public List<ulong>? EndAdmissionTrackingAndCollect(
+        ResidentAdmissionScope scope,
+        bool collect,
+        IReadOnlyCollection<ulong>? excludedPages = null)
+    {
+        lock (_latch)
+        {
+            List<ulong>? admitted = null;
+            if (collect && !_closed && _viewSerials.Count == 0 && _residentAdmissionSerial != scope.AdmissionBefore)
+            {
+                HashSet<ulong>? evictedPreExisting = null;
+                if (_trackedPreExistingEvictions is { Count: > 0 } evictions && scope.EvictionHistoryStart < evictions.Count)
+                {
+                    for (int ei = scope.EvictionHistoryStart; ei < evictions.Count; ei++)
+                    {
+                        (long oldSerial, ulong evictedPage) = evictions[ei];
+                        if (oldSerial <= scope.AdmissionBefore)
+                        {
+                            (evictedPreExisting ??= []).Add(evictedPage);
+                        }
+                    }
+                }
+                for (int i = 0; i < _allocatedSlots; i++)
+                {
+                    FrameSlot slot = _slots[i];
+                    if (slot.State != FrameState.Immutable
+                        || slot.AdmittedSerial <= scope.AdmissionBefore
+                        || slot.Record is not { } record
+                        || record.Ready is not { } ready
+                        || ready.Slot != i
+                        || ready.Generation != slot.Generation
+                        || record.Owners != 0
+                        || record.Source != ImageSource.Native
+                        || !Reclaimable(i))
+                    {
+                        continue;
+                    }
+                    ulong pageNumber = record.Id.Page.PageNumber;
+                    ImageId current = _pages.TryGetValue(pageNumber, out PageEntry? entry) ? entry.Current : DefaultImage(pageNumber);
+                    if (current != record.Id)
+                    {
+                        continue;
+                    }
+                    if (excludedPages is not null && excludedPages.Contains(pageNumber))
+                    {
+                        continue;
+                    }
+                    if (evictedPreExisting is not null && evictedPreExisting.Contains(pageNumber))
+                    {
+                        continue;
+                    }
+                    (admitted ??= []).Add(pageNumber);
+                }
+            }
+            if (_admissionTrackingDepth > 0)
+            {
+                _admissionTrackingDepth--;
+                if (_admissionTrackingDepth == 0)
+                {
+                    _trackedPreExistingEvictions?.Clear();
+                }
+            }
+            return admitted;
+        }
+    }
+
+    private void MarkFrameAdmittedLocked(FrameSlot frame)
+    {
+        long admittedSerial = _residentAdmissionSerial + 1;
+        Volatile.Write(ref _residentAdmissionSerial, admittedSerial);
+        frame.AdmittedSerial = admittedSerial;
     }
 
     /// <summary>
@@ -1067,6 +1193,7 @@ public sealed partial class PageCache
             }
             record.Loading = null;
             record.Ready = token.Frame;
+            MarkFrameAdmittedLocked(frame);
             if (retainedOnly && record.Source == ImageSource.Native)
             {
                 record.Source = ImageSource.ResidentOnly;
@@ -1700,12 +1827,22 @@ public sealed partial class PageCache
         FrameSlot frame = _slots[slot];
         if (frame.Record is { } record && record.Ready is { } ready && ready.Slot == slot)
         {
+            if (_admissionTrackingDepth > 0 && frame.AdmittedSerial > 0)
+            {
+                ulong pageNumber = record.Id.Page.PageNumber;
+                ImageId current = _pages.TryGetValue(pageNumber, out PageEntry? entry) ? entry.Current : DefaultImage(pageNumber);
+                if (current == record.Id)
+                {
+                    (_trackedPreExistingEvictions ??= []).Add((frame.AdmittedSerial, pageNumber));
+                }
+            }
             record.Ready = null;
             DropIfUnreferenced(record);
         }
         _evictions++;
         frame.Generation++;
         frame.Record = null;
+        frame.AdmittedSerial = 0;
         SetFrameState(frame, FrameState.Free);
         frame.ReferenceBit = false;
         _clockMeta[slot] = 0;
@@ -1717,6 +1854,7 @@ public sealed partial class PageCache
         FrameSlot frame = _slots[slot];
         frame.Generation++;
         frame.Record = null;
+        frame.AdmittedSerial = 0;
         SetFrameState(frame, FrameState.Free);
         frame.Handoff = 0;
         frame.ReferenceBit = false;
@@ -2041,6 +2179,7 @@ public sealed partial class PageCache
         public int SlotIndex { get; } = slotIndex;
         public Memory<byte> Backing { get; } = backing;
         public ulong Generation { get; set; }
+        public long AdmittedSerial { get; set; }
         public ImageRecord? Record { get; set; }
         public FrameState State { get; private set; }
         public int Pins { get; set; }
@@ -2113,6 +2252,9 @@ public sealed partial class PageCache
         /// <summary>The publication serial from which <see cref="Current"/> is the page's committed image.</summary>
         public ulong CurrentFrom { get; set; }
 
+        /// <summary>Highest serial at which this page received a structural commit or external refresh invalidation.</summary>
+        public ulong StructuralCommitSerial { get; set; }
+
         public ImageId? NativeSource { get; set; } = current;
         public PhysicalState State { get; set; }
         public int ActiveLoads { get; set; }
@@ -2130,6 +2272,7 @@ public sealed partial class PageCache
             Allocation = 0;
             Current = current;
             CurrentFrom = 0;
+            StructuralCommitSerial = 0;
             NativeSource = current;
             State = PhysicalState.Readable;
             ActiveLoads = 0;

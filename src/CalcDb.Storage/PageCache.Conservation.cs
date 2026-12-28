@@ -163,8 +163,45 @@ public sealed partial class PageCache
                 foreach ((ulong pageNumber, OverlayPage page) in overlay.Pages)
                 {
                     Expect(page.Current);
+                    int actualStructural = 0;
+                    int expectedAnchor = -1;
+                    for (int d = 0; d < page.Deltas.Count; d++)
+                    {
+                        (IPageDelta delta, byte[]? seen) = page.Deltas[d];
+                        if (!delta.PreservesTableDefMapLocators)
+                        {
+                            actualStructural++;
+                        }
+                        if (delta.ReplacesPage || !delta.IsDeterministicWholePageCompactable)
+                        {
+                            expectedAnchor = -1;
+                        }
+                        else if (ReferenceEquals(seen, OverlayPage.DerivedWholePageSeen))
+                        {
+                            if (expectedAnchor < 0 || delta.Footprint != DeltaFootprint.WholePage)
+                            {
+                                violations.Add($"Overlay page {pageNumber} delta {d} has DerivedWholePageSeen without a preceding concrete whole-page anchor.");
+                            }
+                        }
+                        else if (expectedAnchor < 0
+                            && delta.Footprint == DeltaFootprint.WholePage
+                            && seen is not null
+                            && seen.Length == PageSize)
+                        {
+                            expectedAnchor = d;
+                        }
+                    }
+                    if (page.StructuralDeltaCount != actualStructural)
+                    {
+                        violations.Add($"Overlay page {pageNumber} StructuralDeltaCount {page.StructuralDeltaCount} differs from actual {actualStructural}.");
+                    }
+                    if (page.WholePageAnchorIndex != expectedAnchor)
+                    {
+                        violations.Add($"Overlay page {pageNumber} WholePageAnchorIndex {page.WholePageAnchorIndex} differs from actual {expectedAnchor}.");
+                    }
                     int prevScope = 0;
                     int prevDeltaStart = 0;
+                    int prevStructuralStart = 0;
                     foreach (ScopeBefore entry in page.Befores)
                     {
                         if (entry.Scope <= prevScope || entry.Scope > overlay.Depth)
@@ -175,8 +212,46 @@ public sealed partial class PageCache
                         {
                             violations.Add($"Overlay page {pageNumber} scope {entry.Scope} has invalid DeltaStart {entry.DeltaStart} (prev {prevDeltaStart}, count {page.Deltas.Count}).");
                         }
+                        if (entry.StructuralDeltaStart < prevStructuralStart || entry.StructuralDeltaStart > page.StructuralDeltaCount)
+                        {
+                            violations.Add($"Overlay page {pageNumber} scope {entry.Scope} has invalid StructuralDeltaStart {entry.StructuralDeltaStart} (prev {prevStructuralStart}, count {page.StructuralDeltaCount}).");
+                        }
+                        else if (entry.DeltaStart >= 0 && entry.DeltaStart <= page.Deltas.Count)
+                        {
+                            int expectedPrefixStructural = 0;
+                            int expectedPrefixAnchor = -1;
+                            for (int d = 0; d < entry.DeltaStart; d++)
+                            {
+                                (IPageDelta delta, byte[]? seen) = page.Deltas[d];
+                                if (!delta.PreservesTableDefMapLocators)
+                                {
+                                    expectedPrefixStructural++;
+                                }
+                                if (delta.ReplacesPage || !delta.IsDeterministicWholePageCompactable)
+                                {
+                                    expectedPrefixAnchor = -1;
+                                }
+                                else if (expectedPrefixAnchor < 0
+                                    && delta.Footprint == DeltaFootprint.WholePage
+                                    && seen is not null
+                                    && !ReferenceEquals(seen, OverlayPage.DerivedWholePageSeen)
+                                    && seen.Length == PageSize)
+                                {
+                                    expectedPrefixAnchor = d;
+                                }
+                            }
+                            if (entry.StructuralDeltaStart != expectedPrefixStructural)
+                            {
+                                violations.Add($"Overlay page {pageNumber} scope {entry.Scope} StructuralDeltaStart {entry.StructuralDeltaStart} differs from prefix structural count {expectedPrefixStructural} before delta {entry.DeltaStart}.");
+                            }
+                            if (entry.WholePageAnchorStart != expectedPrefixAnchor)
+                            {
+                                violations.Add($"Overlay page {pageNumber} scope {entry.Scope} WholePageAnchorStart {entry.WholePageAnchorStart} differs from prefix anchor {expectedPrefixAnchor} before delta {entry.DeltaStart}.");
+                            }
+                        }
                         prevScope = entry.Scope;
                         prevDeltaStart = entry.DeltaStart;
+                        prevStructuralStart = entry.StructuralDeltaStart;
                         if (!expectedScopePages.TryGetValue(entry.Scope, out HashSet<ulong>? set))
                         {
                             expectedScopePages[entry.Scope] = set = [];

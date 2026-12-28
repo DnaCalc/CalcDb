@@ -311,6 +311,15 @@ public sealed class InProcessFileCoordinator
         }
     }
 
+    /// <summary>Record the exact locally written page-0 bytes before peer notification (Astra Wave 15 Major 2/3).</summary>
+    public void RecordLocalPage0Snapshot(byte[] page0Bytes)
+    {
+        lock (_gate)
+        {
+            _lastLocalPage0 = page0Bytes;
+        }
+    }
+
     /// <summary>
     /// Record that <paramref name="writer"/> (attributed to <paramref name="writerLocker"/> when known) flushed
     /// <paramref name="pages"/> to disk, growing extent to <paramref name="extentPages"/>.
@@ -319,15 +328,41 @@ public sealed class InProcessFileCoordinator
         ComDatabaseSession writer,
         IReadOnlyCollection<ulong> pages,
         ulong extentPages,
-        LockerId? writerLocker = null)
+        LockerId? writerLocker = null,
+        DateTime observedWriteUtc = default)
     {
         byte[]? page0Snapshot = null;
-        foreach (ulong page in pages)
+        if (pages is List<ulong> pageList)
         {
-            if (page == 0UL)
+            for (int i = 0; i < pageList.Count; i++)
             {
-                page0Snapshot = writer.ReadDiskPage0Snapshot();
-                break;
+                if (pageList[i] == 0UL)
+                {
+                    page0Snapshot = writer.ReadDiskPage0Snapshot();
+                    break;
+                }
+            }
+        }
+        else if (pages is ulong[] pageArr)
+        {
+            for (int i = 0; i < pageArr.Length; i++)
+            {
+                if (pageArr[i] == 0UL)
+                {
+                    page0Snapshot = writer.ReadDiskPage0Snapshot();
+                    break;
+                }
+            }
+        }
+        else
+        {
+            foreach (ulong page in pages)
+            {
+                if (page == 0UL)
+                {
+                    page0Snapshot = writer.ReadDiskPage0Snapshot();
+                    break;
+                }
             }
         }
         lock (_gate)
@@ -337,19 +372,29 @@ public sealed class InProcessFileCoordinator
             {
                 _lastLocalPage0 = page0Snapshot;
             }
-            try
+            if (observedWriteUtc != default)
             {
-                if (FullPath.Length > 0)
+                if (observedWriteUtc > _lastLocalWriteUtc)
                 {
-                    DateTime utc = File.GetLastWriteTimeUtc(FullPath);
-                    if (utc > _lastLocalWriteUtc)
-                    {
-                        _lastLocalWriteUtc = utc;
-                    }
+                    _lastLocalWriteUtc = observedWriteUtc;
                 }
             }
-            catch (IOException)
+            else
             {
+                try
+                {
+                    if (FullPath.Length > 0)
+                    {
+                        DateTime utc = File.GetLastWriteTimeUtc(FullPath);
+                        if (utc > _lastLocalWriteUtc)
+                        {
+                            _lastLocalWriteUtc = utc;
+                        }
+                    }
+                }
+                catch (IOException)
+                {
+                }
             }
             if (extentPages > _diskExtentPages)
             {
@@ -370,20 +415,44 @@ public sealed class InProcessFileCoordinator
                         continue;
                     }
                     int cap = Math.Max(1, peer.Cache.FrameCount);
-                    if (pending.Count + pages.Count > cap)
+                    if (pages is List<ulong> pl)
                     {
-                        pending.Clear();
-                        _fullRefreshPending.Add(peer);
-                        continue;
+                        for (int i = 0; i < pl.Count; i++)
+                        {
+                            pending.Add(pl[i]);
+                            if (pending.Count > cap)
+                            {
+                                pending.Clear();
+                                _fullRefreshPending.Add(peer);
+                                break;
+                            }
+                        }
                     }
-                    foreach (ulong page in pages)
+                    else if (pages is ulong[] pa)
                     {
-                        pending.Add(page);
+                        for (int i = 0; i < pa.Length; i++)
+                        {
+                            pending.Add(pa[i]);
+                            if (pending.Count > cap)
+                            {
+                                pending.Clear();
+                                _fullRefreshPending.Add(peer);
+                                break;
+                            }
+                        }
                     }
-                    if (pending.Count > cap)
+                    else
                     {
-                        pending.Clear();
-                        _fullRefreshPending.Add(peer);
+                        foreach (ulong page in pages)
+                        {
+                            pending.Add(page);
+                            if (pending.Count > cap)
+                            {
+                                pending.Clear();
+                                _fullRefreshPending.Add(peer);
+                                break;
+                            }
+                        }
                     }
                 }
             }

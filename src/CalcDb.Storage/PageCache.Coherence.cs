@@ -1,3 +1,5 @@
+using System.Buffers;
+
 namespace CalcDb.Storage;
 
 public enum ViewFailureKind
@@ -1001,8 +1003,8 @@ public sealed partial class PageCache
                     for (int i = Math.Max(checkFrom, 0); i < overlayPage.Deltas.Count; i++)
                     {
                         (IPageDelta delta, byte[]? seen) = overlayPage.Deltas[i];
-                        bool check = rebased && seen is not null;
-                        if (!ApplyDelta(page.PageNumber, final, delta, check ? (decoded, footprint) => footprint.Same(seen, decoded) : null))
+                        bool check = rebased && seen is not null && !ReferenceEquals(seen, OverlayPage.DerivedWholePageSeen);
+                        if (!ApplyDelta(page.PageNumber, final, delta, check ? (decoded, footprint) => footprint.Same(seen!, decoded) : null))
                         {
                             inputPin?.Dispose();
                             inputPin = null;
@@ -1566,6 +1568,13 @@ public sealed partial class PageCache
                 {
                     entry.Versions.RemoveAt(entry.Versions.Count - 1);
                 }
+                long priorAdmittedSerial = 0;
+                if (_directory.TryGetValue(old, out ImageRecord? oldRecord)
+                    && oldRecord.Ready is { } oldReady
+                    && _slots[oldReady.Slot].Generation == oldReady.Generation)
+                {
+                    priorAdmittedSerial = _slots[oldReady.Slot].AdmittedSerial;
+                }
                 var image = new ImageId(old.Page, ++_nextImageSerial);
                 if (page.FinalSlot is { } slot)
                 {
@@ -1574,6 +1583,14 @@ public sealed partial class PageCache
                     var record = new ImageRecord(image) { Source = ImageSource.Native, Ready = new FrameHandle(slot, frame.Generation) };
                     _directory[image] = record;
                     frame.Record = record;
+                    if (priorAdmittedSerial > 0)
+                    {
+                        frame.AdmittedSerial = priorAdmittedSerial;
+                    }
+                    else
+                    {
+                        MarkFrameAdmittedLocked(frame);
+                    }
                     SetFrameStateAndClass(frame, FrameState.Immutable, AdmissionClass.ReuseCandidate);
                     frame.ReferenceBit = true;
                     page.FinalSlot = null;
@@ -1601,6 +1618,14 @@ public sealed partial class PageCache
                         var record = new ImageRecord(image) { Source = ImageSource.Native, Ready = ready };
                         _directory[image] = record;
                         frame.Record = record;
+                        if (priorAdmittedSerial > 0)
+                        {
+                            frame.AdmittedSerial = priorAdmittedSerial;
+                        }
+                        else
+                        {
+                            MarkFrameAdmittedLocked(frame);
+                        }
                         SetFrameStateAndClass(frame, FrameState.Immutable, AdmissionClass.ReuseCandidate);
                         frame.ReferenceBit = true;
                     }
@@ -1631,6 +1656,12 @@ public sealed partial class PageCache
                 entry.NativeSource = image;
                 entry.State = PhysicalState.Readable;
                 entry.Publication = null;
+                if (attempt.Overlay.Pages.TryGetValue(page.PageNumber, out OverlayPage? committedOverlayPage)
+                    && committedOverlayPage.StructuralDeltaCount > 0)
+                {
+                    entry.StructuralCommitSerial = serial;
+                    Volatile.Write(ref _hasAnyStructuralCommit, true);
+                }
                 if (page.OwnsOld)
                 {
                     ReleaseOwner(old);
@@ -2287,23 +2318,82 @@ public sealed partial class PageCache
             failure = $"Rebase conflict on encrypted overlay page {pageNumber}: page changed concurrently while overlay footprints were captured in stored-ciphertext domain.";
             return false;
         }
-        for (int i = startIndex; i < deltas.Length; i++)
+        int lastWholeAnchorIndex = -1;
+        bool skippedSinceWholeAnchor = false;
+        byte[]? expectedScratch = null;
+        int expectedCursor = -1;
+        try
         {
-            (IPageDelta delta, byte[]? seen) = deltas[i];
-            if (skipDeltas is not null && skipDeltas.Contains(delta))
+            for (int i = startIndex; i < deltas.Length; i++)
             {
-                continue;
+                (IPageDelta delta, byte[]? seen) = deltas[i];
+                bool isDerivedWhole = ReferenceEquals(seen, OverlayPage.DerivedWholePageSeen);
+                bool isCompactable = delta.IsDeterministicWholePageCompactable;
+                if (!isCompactable)
+                {
+                    lastWholeAnchorIndex = -1;
+                    skippedSinceWholeAnchor = false;
+                    expectedCursor = -1;
+                }
+                else if (!isDerivedWhole && seen is not null && seen.Length == PageSize && lastWholeAnchorIndex < 0 && delta.Footprint == DeltaFootprint.WholePage)
+                {
+                    lastWholeAnchorIndex = i;
+                    skippedSinceWholeAnchor = false;
+                    expectedCursor = -1;
+                }
+                if (skipDeltas is not null && skipDeltas.Contains(delta))
+                {
+                    if (lastWholeAnchorIndex >= 0)
+                    {
+                        skippedSinceWholeAnchor = true;
+                    }
+                    continue;
+                }
+                DeltaFootprint fp = delta.Footprint;
+                if (checkFootprints && rebased && seen is not null && !fp.IsNone)
+                {
+                    if (isDerivedWhole)
+                    {
+                        if (skippedSinceWholeAnchor)
+                        {
+                            if (expectedCursor < 0)
+                            {
+                                expectedScratch ??= ArrayPool<byte>.Shared.Rent(PageSize);
+                                deltas[lastWholeAnchorIndex].Seen!.AsSpan(0, PageSize).CopyTo(expectedScratch);
+                                expectedCursor = lastWholeAnchorIndex;
+                            }
+                            Span<byte> expectedSpan = expectedScratch!.AsSpan(0, PageSize);
+                            while (expectedCursor < i)
+                            {
+                                deltas[expectedCursor].Delta.Apply(expectedSpan);
+                                expectedCursor++;
+                            }
+                            if (!fp.Same(expectedSpan, freshDecodedBase))
+                            {
+                                conflict = new RebaseConflict(pageNumber, i, fp);
+                                failure = $"Rebase conflict on overlay page {pageNumber}: delta {i} ({delta.GetType().Name}, footprint {fp}) was accepted over bytes another publication changed.";
+                                return false;
+                            }
+                        }
+                    }
+                    else if (!fp.Same(seen, freshDecodedBase))
+                    {
+                        conflict = new RebaseConflict(pageNumber, i, fp);
+                        failure = $"Rebase conflict on overlay page {pageNumber}: delta {i} ({delta.GetType().Name}, footprint {fp}) was accepted over bytes another publication changed.";
+                        return false;
+                    }
+                }
+                delta.Apply(freshDecodedBase);
             }
-            DeltaFootprint fp = delta.Footprint;
-            if (checkFootprints && rebased && seen is not null && !fp.IsNone && !fp.Same(seen, freshDecodedBase))
-            {
-                conflict = new RebaseConflict(pageNumber, i, fp);
-                failure = $"Rebase conflict on overlay page {pageNumber}: delta {i} ({delta.GetType().Name}, footprint {fp}) was accepted over bytes another publication changed.";
-                return false;
-            }
-            delta.Apply(freshDecodedBase);
+            return true;
         }
-        return true;
+        finally
+        {
+            if (expectedScratch is not null)
+            {
+                ArrayPool<byte>.Shared.Return(expectedScratch);
+            }
+        }
     }
 
     private static void Expect(PublicationAttempt attempt, PublicationStep step)

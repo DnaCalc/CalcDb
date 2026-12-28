@@ -244,7 +244,10 @@ public sealed unsafe class WindowsFile : IPositionedFile
                     }
                     // Pending or immediate: either way the same request settles through GetOverlappedResult. The
                     // registration is disposed before the slot is reused, so a late cancel cannot hit another request.
-                    reg = cancellation.Register(() => Kernel32.CancelIoEx(_handle, slot.Overlapped));
+                    if (cancellation.CanBeCanceled)
+                    {
+                        reg = cancellation.Register(() => Kernel32.CancelIoEx(_handle, slot.Overlapped));
+                    }
                     ok = Kernel32.GetOverlappedResult(_handle, slot.Overlapped, out count, wait: true);
                     error = ok ? 0 : Marshal.GetLastPInvokeError();
                     settled = true;
@@ -321,6 +324,42 @@ public sealed unsafe class WindowsFile : IPositionedFile
         }
     }
 
+    private static readonly long s_maxFileTimeUtc = DateTime.MaxValue.ToFileTimeUtc();
+
+    /// <summary>
+    /// Query both file extent and last-write UTC timestamp in one handle-based <c>GetFileInformationByHandle</c> call
+    /// without NTFS path resolution (W-01/perf Wave 15). Returns <see langword="true"/> only when the handle query
+    /// succeeded; <paramref name="lastWriteUtc"/> is <see langword="default"/> if the filesystem returned an unavailable
+    /// or out-of-range FILETIME so callers can fall back explicitly (Astra Minor 6).
+    /// </summary>
+    public bool TryGetExtentAndLastWriteUtc(out ulong extentBytes, out DateTime lastWriteUtc)
+    {
+        extentBytes = 0;
+        lastWriteUtc = default;
+        if (!Admit())
+        {
+            return false;
+        }
+        try
+        {
+            Kernel32.ByHandleFileInformation info;
+            if (!Kernel32.GetFileInformationByHandle(_handle, &info))
+            {
+                return false;
+            }
+            extentBytes = ((ulong)info.FileSizeHigh << 32) | info.FileSizeLow;
+            if (info.LastWriteTime > 0 && info.LastWriteTime <= s_maxFileTimeUtc)
+            {
+                lastWriteUtc = DateTime.FromFileTimeUtc(info.LastWriteTime);
+            }
+            return true;
+        }
+        finally
+        {
+            Settle();
+        }
+    }
+
     public ulong GetExtent()
     {
         if (!Admit())
@@ -385,11 +424,14 @@ public sealed unsafe class WindowsFile : IPositionedFile
                 CancellationTokenRegistration reg = default;
                 try
                 {
-                    reg = cancellation.Register(() =>
+                    if (cancellation.CanBeCanceled)
                     {
-                        Volatile.Write(ref cancelAsked, true);
-                        Kernel32.CancelIoEx(_handle, slot.Overlapped);
-                    });
+                        reg = cancellation.Register(() =>
+                        {
+                            Volatile.Write(ref cancelAsked, true);
+                            Kernel32.CancelIoEx(_handle, slot.Overlapped);
+                        });
+                    }
                     ok = Kernel32.GetOverlappedResult(_handle, slot.Overlapped, out _, wait: true);
                     error = ok ? 0 : Marshal.GetLastPInvokeError();
                     settled = true;

@@ -328,9 +328,35 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase, IDisposa
     private readonly Dictionary<LinkedTargetKey, LinkedTargetSession> _linkedTargets = new(LinkedTargetKeyComparer.Instance);
     private readonly Dictionary<TableDefinition, LinkedTargetSession> _linkedTableTargets = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<TableDefinition, (ComDatabaseSession Session, CatalogEntry? Entry)> _linkedTableSessions = new(ReferenceEqualityComparer.Instance);
+    private sealed class CatalogNameIndex(
+        CatalogSnapshot snapshot,
+        Dictionary<string, CatalogEntry>? localTablesByName,
+        Dictionary<string, CatalogEntry>? linkedAccessByNormName,
+        Dictionary<string, CatalogEntry>? linkedOdbcByNormName,
+        HashSet<string>? catalogQueryKeys)
+    {
+        public CatalogSnapshot Snapshot { get; } = snapshot;
+        public Dictionary<string, CatalogEntry>? LocalTablesByName { get; } = localTablesByName;
+        public Dictionary<string, CatalogEntry>? LinkedAccessByNormName { get; } = linkedAccessByNormName;
+        public Dictionary<string, CatalogEntry>? LinkedOdbcByNormName { get; } = linkedOdbcByNormName;
+        public HashSet<string>? CatalogQueryKeys { get; } = catalogQueryKeys;
+    }
+
+    private sealed class QueryNameIndex(
+        QueryCatalog snapshot,
+        HashSet<string>? containerKeys,
+        Dictionary<string, SavedQuery>? byName)
+    {
+        public QueryCatalog Snapshot { get; } = snapshot;
+        public HashSet<string>? ContainerKeys { get; } = containerKeys;
+        public Dictionary<string, SavedQuery>? ByName { get; } = byName;
+    }
+
     private readonly Dictionary<int, (int RealFlatTableId, ComDatabaseSession? Session, LinkedTargetSession? Target)> _linkedComplexFlatTokens = [];
     private readonly Dictionary<(ComDatabaseSession? Session, LinkedTargetSession? Target, int RealFlatTableId), int> _linkedComplexFlatTokenByTarget = [];
     private (LinkedTargetError Error, string FullPath, string? Detail)? _lastLinkedError;
+    private CatalogNameIndex? _catalogIndex;
+    private QueryNameIndex? _queryIndex;
 
     public (LinkedTargetError Error, string FullPath, string? Detail)? LastLinkedError => _lastLinkedError;
 
@@ -376,6 +402,8 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase, IDisposa
         _linkedTableSessions.Clear();
         _linkedComplexFlatTokens.Clear();
         _linkedComplexFlatTokenByTarget.Clear();
+        Volatile.Write(ref _catalogIndex, null);
+        Volatile.Write(ref _queryIndex, null);
         foreach (LinkedTargetSession target in _linkedTargets.Values)
         {
             target.Dispose();
@@ -535,13 +563,11 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase, IDisposa
         }
         if (host.Queries is { } catalog)
         {
-            return catalog.Queries.Any(q => SchemaWriter.TablesContainerNamesEqual(q.Name, name));
+            QueryNameIndex queryIndex = GetQueryIndex(catalog);
+            return queryIndex.ContainerKeys is not null && queryIndex.ContainerKeys.Contains(SchemaWriter.TablesContainerNameKey(name));
         }
-        return host.Catalog.TablesContainer is int container
-            && host.Catalog.Entries.Any(e =>
-                e.ParentId == container
-                && e.Type == host.Format.Catalog.QueryObjectType
-                && SchemaWriter.TablesContainerNamesEqual(e.Name, name));
+        CatalogNameIndex catalogIndex = GetCatalogIndex(host.Catalog);
+        return catalogIndex.CatalogQueryKeys is not null && catalogIndex.CatalogQueryKeys.Contains(SchemaWriter.TablesContainerNameKey(name));
     }
 
     /// <summary>
@@ -551,12 +577,18 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase, IDisposa
     /// </summary>
     public virtual string? SavedSelectSql(string name)
     {
-        if (host.Queries?.Queries.FirstOrDefault(q => string.Equals(q.Name, name, StringComparison.OrdinalIgnoreCase)) is { Family: QueryFamily.Select } q
-            && !q.Role(QueryAttributes.Parameter).Any()
-            && !q.Role(QueryAttributes.Options).Any(r => (r.Flag & 0x0004) != 0))
+        if (host.Queries is { } catalog)
         {
-            RenderedSql rendered = QueryDefinitionCompiler.RenderSql(q);
-            return rendered.Text;
+            QueryNameIndex queryIndex = GetQueryIndex(catalog);
+            if (queryIndex.ByName is not null
+                && queryIndex.ByName.TryGetValue(name, out SavedQuery? q)
+                && q.Family == QueryFamily.Select
+                && !q.Role(QueryAttributes.Parameter).Any()
+                && !q.Role(QueryAttributes.Options).Any(r => (r.Flag & 0x0004) != 0))
+            {
+                RenderedSql rendered = QueryDefinitionCompiler.RenderSql(q);
+                return rendered.Text;
+            }
         }
         return null;
     }
@@ -655,9 +687,17 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase, IDisposa
         || (LocalTable(name) is { } entry && (entry.Flags & unchecked((int)0x80000002)) != 0);
 
     /// <summary>A linked table: an MSysObjects row of type 4 (ODBC) or 6 (Access) under Tables.</summary>
-    public bool IsLinkedTable(string name) =>
-        host.Catalog.TablesContainer is int container
-        && host.Catalog.Entries.Any(e => e.ParentId == container && e.Type is 4 or 6 && NamesEqual(e.Name, name));
+    public bool IsLinkedTable(string name)
+    {
+        CatalogNameIndex index = GetCatalogIndex(host.Catalog);
+        if (index.LinkedAccessByNormName is null && index.LinkedOdbcByNormName is null)
+        {
+            return false;
+        }
+        string normalized = SchemaWriter.SafeNormalizeFormC(name);
+        return (index.LinkedAccessByNormName is not null && index.LinkedAccessByNormName.ContainsKey(normalized))
+            || (index.LinkedOdbcByNormName is not null && index.LinkedOdbcByNormName.ContainsKey(normalized));
+    }
 
     public bool IsTableInRelationship(string tableName) =>
         Relationships.Any(r => NamesEqual(r.Table, tableName) || NamesEqual(r.ForeignTable, tableName));
@@ -770,18 +810,96 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase, IDisposa
 
     private IReadOnlyList<Relationship> Relationships => host.Relationships(out _) ?? [];
 
-    private CatalogEntry? LocalTable(string name) =>
-        host.Catalog.LocalTables(host.Format).FirstOrDefault(e => string.Equals(e.Name, name, StringComparison.OrdinalIgnoreCase));
+    private CatalogNameIndex GetCatalogIndex(CatalogSnapshot catalog)
+    {
+        CatalogNameIndex? current = Volatile.Read(ref _catalogIndex);
+        if (current is not null && ReferenceEquals(current.Snapshot, catalog))
+        {
+            return current;
+        }
+        Dictionary<string, CatalogEntry>? localTablesByName = null;
+        Dictionary<string, CatalogEntry>? linkedAccessByNormName = null;
+        Dictionary<string, CatalogEntry>? linkedOdbcByNormName = null;
+        HashSet<string>? catalogQueryKeys = null;
+        if (catalog.TablesContainer is int container)
+        {
+            short localTableType = host.Format.Catalog.LocalTableType;
+            short queryObjectType = host.Format.Catalog.QueryObjectType;
+            IReadOnlyList<CatalogEntry> entries = catalog.Entries;
+            for (int i = 0; i < entries.Count; i++)
+            {
+                CatalogEntry e = entries[i];
+                if (e.ParentId != container)
+                {
+                    continue;
+                }
+                if (e.Type == localTableType)
+                {
+                    (localTablesByName ??= new(StringComparer.OrdinalIgnoreCase)).TryAdd(e.Name, e);
+                }
+                else if (e.Type == 6)
+                {
+                    (linkedAccessByNormName ??= new(StringComparer.OrdinalIgnoreCase)).TryAdd(SchemaWriter.SafeNormalizeFormC(e.Name), e);
+                }
+                else if (e.Type == 4)
+                {
+                    (linkedOdbcByNormName ??= new(StringComparer.OrdinalIgnoreCase)).TryAdd(SchemaWriter.SafeNormalizeFormC(e.Name), e);
+                }
+                else if (e.Type == queryObjectType)
+                {
+                    (catalogQueryKeys ??= new(StringComparer.OrdinalIgnoreCase)).Add(SchemaWriter.TablesContainerNameKey(e.Name));
+                }
+            }
+        }
+        var built = new CatalogNameIndex(catalog, localTablesByName, linkedAccessByNormName, linkedOdbcByNormName, catalogQueryKeys);
+        Volatile.Write(ref _catalogIndex, built);
+        return built;
+    }
 
-    private CatalogEntry? LinkedAccessTable(string name) =>
-        host.Catalog.TablesContainer is int container
-            ? host.Catalog.Entries.FirstOrDefault(e => e.ParentId == container && e.Type == 6 && NamesEqual(e.Name, name))
-            : null;
+    private QueryNameIndex GetQueryIndex(QueryCatalog catalog)
+    {
+        QueryNameIndex? current = Volatile.Read(ref _queryIndex);
+        if (current is not null && ReferenceEquals(current.Snapshot, catalog))
+        {
+            return current;
+        }
+        IReadOnlyList<SavedQuery> queries = catalog.Queries;
+        int count = queries.Count;
+        HashSet<string>? containerKeys = null;
+        Dictionary<string, SavedQuery>? byName = null;
+        if (count > 0)
+        {
+            containerKeys = new HashSet<string>(count, StringComparer.OrdinalIgnoreCase);
+            byName = new Dictionary<string, SavedQuery>(count, StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < count; i++)
+            {
+                SavedQuery q = queries[i];
+                containerKeys.Add(SchemaWriter.TablesContainerNameKey(q.Name));
+                byName.TryAdd(q.Name, q);
+            }
+        }
+        var built = new QueryNameIndex(catalog, containerKeys, byName);
+        Volatile.Write(ref _queryIndex, built);
+        return built;
+    }
 
-    private CatalogEntry? LinkedOdbcTable(string name) =>
-        host.Catalog.TablesContainer is int container
-            ? host.Catalog.Entries.FirstOrDefault(e => e.ParentId == container && e.Type == 4 && NamesEqual(e.Name, name))
-            : null;
+    private CatalogEntry? LocalTable(string name)
+    {
+        CatalogNameIndex index = GetCatalogIndex(host.Catalog);
+        return index.LocalTablesByName is not null && index.LocalTablesByName.TryGetValue(name, out CatalogEntry? entry) ? entry : null;
+    }
+
+    private CatalogEntry? LinkedAccessTable(string name)
+    {
+        CatalogNameIndex index = GetCatalogIndex(host.Catalog);
+        return index.LinkedAccessByNormName is not null && index.LinkedAccessByNormName.TryGetValue(SchemaWriter.SafeNormalizeFormC(name), out CatalogEntry? entry) ? entry : null;
+    }
+
+    private CatalogEntry? LinkedOdbcTable(string name)
+    {
+        CatalogNameIndex index = GetCatalogIndex(host.Catalog);
+        return index.LinkedOdbcByNormName is not null && index.LinkedOdbcByNormName.TryGetValue(SchemaWriter.SafeNormalizeFormC(name), out CatalogEntry? entry) ? entry : null;
+    }
 
     private static string? ExtractPasswordFromConnect(string? connect)
     {

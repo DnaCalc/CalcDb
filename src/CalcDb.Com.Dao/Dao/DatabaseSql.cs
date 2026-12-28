@@ -1884,41 +1884,54 @@ internal static class ActionRoute
                         {
                             return updateLockFailure!.Value;
                         }
-                        List<ulong>? unresidentTailPagesBefore = null;
-                        if (isPkEqualityUpdate
+                        bool trackNewlyResidentTailPages = isPkEqualityUpdate
                             && database.Session.HasExternalLockFile
                             && !database.Sql.IsLinkedTargetTable(plan.TargetTable)
-                            && externalUpdatePages is { Count: > 0 })
-                        {
-                            HashSet<ulong> ownedPages = database.Session.CollectTableDataPages(plan.TargetTable);
-                            foreach (ulong p in ownedPages)
-                            {
-                                if (!externalUpdatePages.Contains(p) && !database.Cache.IsPageResident(p))
-                                {
-                                    (unresidentTailPagesBefore ??= []).Add(p);
-                                }
-                            }
-                        }
+                            && externalUpdatePages is { Count: > 0 };
+                        ulong pageCountBefore = trackNewlyResidentTailPages ? database.PageCount : 0;
+                        PageCache.ResidentAdmissionScope admissionScope = default;
+                        int allocatedTrackStart = 0;
+                        bool admissionTrackingStarted = false;
+                        bool allocatedTrackingStarted = false;
                         bool executedOk = false;
                         try
                         {
+                            if (trackNewlyResidentTailPages)
+                            {
+                                admissionScope = database.Cache.BeginAdmissionTracking();
+                                admissionTrackingStarted = true;
+                                allocatedTrackStart = database.Workspace.Transactions.BeginAllocatedPageTracking();
+                                allocatedTrackingStarted = true;
+                            }
                             outcome = ActionExecutor.Execute(plan, database.Sql, options, values, source);
                             executedOk = outcome.Failure is null;
                         }
                         finally
                         {
-                            if (executedOk && unresidentTailPagesBefore is { Count: > 0 })
+                            try
                             {
-                                database.Cache.EvictUnpinnedCleanFramesIfNoActiveViews(unresidentTailPagesBefore);
+                                List<ulong>? newlyAdmitted = admissionTrackingStarted
+                                    ? database.Cache.EndAdmissionTrackingAndCollect(admissionScope, collect: executedOk, excludedPages: externalUpdatePages)
+                                    : null;
+                                HashSet<ulong>? allocatedPages = allocatedTrackingStarted
+                                    ? database.Workspace.Transactions.EndAllocatedPageTracking(database.Cache, allocatedTrackStart, collect: executedOk && newlyAdmitted is { Count: > 0 })
+                                    : null;
+                                if (executedOk && newlyAdmitted is { Count: > 0 })
+                                {
+                                    EvictNewlyResidentTableTailPagesBestEffort(database, plan.TargetTable, newlyAdmitted, pageCountBefore, allocatedPages);
+                                }
                             }
-                            SettleUpdateExternalLocks(database, externalUpdatePages, txnUpdatePages, succeeded: executedOk);
-                            if (!executedOk && outcome.Failure is { Number: 3035 } && externalUpdatePages is { Count: > 0 })
+                            finally
                             {
-                                // R-LOCK-4 WRITE-PROMOTE (evidence/r-lock-3-4-txn/write-promote-bulk-update cdad26b040.a1
-                                // calls a:21, b:27, a:28, a:32-33): when bulk UPDATE fails DAO 3035 (dbMaxLocksPerFile),
-                                // evict clean frames scanned by TryPrepareUpdateLocks so a peer's subsequent committed
-                                // UPDATE on the released pages is read fresh after Rollback instead of stale cache.
-                                database.Cache.EvictUnpinnedCleanFramesIfNoActiveViews(externalUpdatePages);
+                                SettleUpdateExternalLocks(database, externalUpdatePages, txnUpdatePages, succeeded: executedOk);
+                                if (!executedOk && outcome.Failure is { Number: 3035 } && externalUpdatePages is { Count: > 0 })
+                                {
+                                    // R-LOCK-4 WRITE-PROMOTE (evidence/r-lock-3-4-txn/write-promote-bulk-update cdad26b040.a1
+                                    // calls a:21, b:27, a:28, a:32-33): when bulk UPDATE fails DAO 3035 (dbMaxLocksPerFile),
+                                    // evict clean frames scanned by TryPrepareUpdateLocks so a peer's subsequent committed
+                                    // UPDATE on the released pages is read fresh after Rollback instead of stale cache.
+                                    database.Cache.EvictUnpinnedCleanFramesIfNoActiveViews(externalUpdatePages);
+                                }
                             }
                         }
                         if (outcome.Failure is null
@@ -2707,6 +2720,70 @@ internal static class ActionRoute
                 OleAut.SafeArrayDestroy(v.Pointer);
             }
             values[i] = default;
+        }
+    }
+
+    /// <summary>
+    /// Best-effort eviction of pre-existing, unresident data pages of <paramref name="targetTable"/> that were newly
+    /// admitted during a PK-equality <c>UPDATE</c> (Wave 17B: M1/M2/m1). Validated once with
+    /// <see cref="UsageMaps.ReadValidated"/> and guarded against transient storage exceptions so lock settlement and
+    /// the committed statement outcome are never disturbed.
+    /// </summary>
+    private static void EvictNewlyResidentTableTailPagesBestEffort(
+        DatabaseObject database,
+        TableDefinition targetTable,
+        List<ulong> newlyAdmitted,
+        ulong pageCountBefore,
+        HashSet<ulong>? allocatedPages)
+    {
+        try
+        {
+            var committedSource = new PageSource(database.Cache);
+            RowLocator effOwned = UsageMapRelocator.ResolveEffectiveMapLocator(
+                targetTable,
+                targetTable.OwnedMap,
+                database.Cache,
+                database.Format,
+                seen: null,
+                edits: null);
+            if (effOwned.Page == 0)
+            {
+                return;
+            }
+            ValidatedMapDeclaration? validatedMap = UsageMaps.ReadValidated(
+                committedSource,
+                database.Format,
+                effOwned,
+                database.PageCount,
+                out _);
+            if (validatedMap is null)
+            {
+                return;
+            }
+            List<ulong>? tailPagesToEvict = null;
+            for (int i = 0; i < newlyAdmitted.Count; i++)
+            {
+                ulong p = newlyAdmitted[i];
+                if (p >= pageCountBefore
+                    || p > uint.MaxValue
+                    || (allocatedPages is not null && allocatedPages.Contains(p)))
+                {
+                    continue;
+                }
+                if (validatedMap.ContainsPage(committedSource, database.Format, (uint)p, out _, out TraversalFailure? mapFail)
+                    && mapFail is null)
+                {
+                    (tailPagesToEvict ??= []).Add(p);
+                }
+            }
+            if (tailPagesToEvict is { Count: > 0 })
+            {
+                database.Cache.EvictUnpinnedCleanFramesIfNoActiveViews(tailPagesToEvict);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ObjectDisposedException)
+        {
+            // Best-effort cache eviction must never mask a committed UPDATE or prevent lock settlement.
         }
     }
 

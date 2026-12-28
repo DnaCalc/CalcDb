@@ -621,15 +621,14 @@ public sealed class PageAllocator
         }
 
         long perBitmap = (long)(_d.PageSize - m.BitmapPageBodyOffset) * 8;
-        HashSet<ulong>? overlayChanged = seen is { ChangedPages.Count: > 0 } ? [.. seen.ChangedPages] : null;
         GlobalAllocatorBlockHint? blockHint = !skipFirstFree && _handedOut.Count == 0 && _reservedBlockPages.Count == 0
             ? s_blockHints.GetOrCreateValue(_cache)
             : null;
-        ImageId page1Image = _pendingPage1 is null && (overlayChanged is null || !overlayChanged.Contains(m.GlobalMapPage))
+        ImageId page1Image = _pendingPage1 is null && (seen is null || !seen.ContainsChangedPage(m.GlobalMapPage))
             ? _cache.CurrentImage(m.GlobalMapPage)
             : default;
         int startBlock = blockHint is not null && page1Image != default
-            ? blockHint.ResolveStartBlock(_cache, decl, page1Image, overlayChanged, _pendingBitmaps)
+            ? blockHint.ResolveStartBlock(_cache, decl, page1Image, seen, _pendingBitmaps)
             : 0;
         for (int block = startBlock; block < decl.BitmapPages.Count; block++)
         {
@@ -750,7 +749,7 @@ public sealed class PageAllocator
                 && page1Image != default
                 && bmpImage != default
                 && !_pendingBitmaps.ContainsKey(bmpPage)
-                && (overlayChanged is null || !overlayChanged.Contains(bmpPage)))
+                && (seen is null || !seen.ContainsChangedPage(bmpPage)))
             {
                 s_blockHints.GetOrCreateValue(_cache).MarkBlockFull(block, bmpPage, bmpImage, page1Image);
             }
@@ -2075,7 +2074,7 @@ public sealed class PageAllocator
             PageCache cache,
             MapDeclaration decl,
             ImageId page1Image,
-            HashSet<ulong>? overlayChanged,
+            PrivateOverlay? seen,
             Dictionary<uint, byte[]> pendingBitmaps)
         {
             lock (_lock)
@@ -2095,7 +2094,7 @@ public sealed class PageAllocator
                 for (int b = 0; b < limit; b++)
                 {
                     uint bmp = decl.BitmapPages[b];
-                    if (bmp == 0 || bmp != _bitmapPages[b] || pendingBitmaps.ContainsKey(bmp) || (overlayChanged is not null && overlayChanged.Contains(bmp)))
+                    if (bmp == 0 || bmp != _bitmapPages[b] || pendingBitmaps.ContainsKey(bmp) || (seen is not null && seen.ContainsChangedPage(bmp)))
                     {
                         ClearBlockLocked(b);
                         return b;

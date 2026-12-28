@@ -14,7 +14,7 @@ namespace CalcDb.Isam;
 /// backing source/file, an open exclusive session's in-place <c>NewPassword</c> re-keying can re-encrypt pages 1..N
 /// on the inner file and swap the active cipher without invalidating held <c>PageCache</c> cursors (<c>R-ENC-1 ENC-LIFE</c>).
 /// </remarks>
-public sealed class EncryptedDatabaseFile : IPositionedFile, IPageSource
+public sealed class EncryptedDatabaseFile : IPositionedFile, IPageSource, IWriteBatchPositionedFile
 {
     /// <summary>Maximum crypto I/O chunk size for aligned encrypted ReadAt/WriteAt (A-04 §6.3, P10, N10: 4 MiB).</summary>
     public const int MaxCryptoChunkBytes = 4 * 1024 * 1024;
@@ -41,6 +41,10 @@ public sealed class EncryptedDatabaseFile : IPositionedFile, IPageSource
     public ulong Incarnation => _innerFile.Incarnation;
 
     public FileIdentity Identity => _innerFile.Identity;
+
+    public void BeginWriteBatch() => (_innerFile as IWriteBatchPositionedFile)?.BeginWriteBatch();
+
+    public void EndWriteBatch() => (_innerFile as IWriteBatchPositionedFile)?.EndWriteBatch();
 
     public IPositionedFile InnerFile => _innerFile;
 

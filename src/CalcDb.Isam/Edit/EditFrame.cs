@@ -250,7 +250,7 @@ public sealed class EditFrame : IDisposable
     private readonly TransactionCoordinator _workspace;
     private readonly EditCell[] _cells;
     private StringBuilder?[]? _stagedMemoChunks;
-    private MemoryStream?[]? _stagedBinaryChunks;
+    private SegmentedByteBuffer?[]? _stagedBinaryChunks;
     private NativeValue[] _indexCheckKeyScratch = [];
     private readonly bool[] _validateOnSet;
     private readonly CandidateRow _candidate;
@@ -1191,9 +1191,10 @@ public sealed class EditFrame : IDisposable
     }
 
     /// <summary>
-    /// Amortized O(chunk) OLE <c>AppendChunk</c> staging (Wave 6: FMT-05/COM-14): accumulates chunks in a per-column
-    /// <see cref="MemoryStream"/> and materializes lazily on <see cref="Read"/>, <see cref="CandidateValue"/>, or
-    /// <see cref="Update"/>, preserving ValidateOnSet rules and Discard/CancelUpdate semantics.
+    /// Amortized O(chunk) OLE <c>AppendChunk</c> staging (Wave 6: FMT-05/COM-14; Wave 17D: pooled segments):
+    /// accumulates chunks in a per-column <see cref="SegmentedByteBuffer"/> backed by <see cref="ArrayPool{T}"/>
+    /// without geometric doubling copies, materializing lazily on <see cref="Read"/>, <see cref="CandidateValue"/>, or
+    /// <see cref="Update"/> while preserving ValidateOnSet rules and Discard/CancelUpdate semantics.
     /// </summary>
     public EditOutcome AppendBinaryChunk(ColumnDescriptor column, ReadOnlySpan<byte> bytes, bool chunkStarted)
     {
@@ -1283,30 +1284,56 @@ public sealed class EditFrame : IDisposable
             validatedCell.Assigned = true;
             return EditOutcome.Ok;
         }
-        _stagedBinaryChunks ??= new MemoryStream?[_cells.Length];
+        _stagedBinaryChunks ??= new SegmentedByteBuffer?[_cells.Length];
         if (!chunkStarted)
         {
-            var ms = new MemoryStream(Math.Max(bytes.Length, 256));
-            ms.Write(bytes);
-            _stagedBinaryChunks[targetOrdinal] = ms;
+            var replacement = new SegmentedByteBuffer();
+            try
+            {
+                replacement.Append(bytes);
+            }
+            catch
+            {
+                replacement.Release();
+                throw;
+            }
+            SegmentedByteBuffer? previous = _stagedBinaryChunks[targetOrdinal];
+            _stagedBinaryChunks[targetOrdinal] = replacement;
+            previous?.Release();
         }
         else if (_stagedBinaryChunks[targetOrdinal] is { } existing)
         {
-            existing.Write(bytes);
+            existing.Append(bytes);
         }
         else if (_cells[targetOrdinal].State != CellState.Unset
             && _cells[targetOrdinal].Value is { Kind: NativeKind.LongBinary, Bytes: { Length: > 0 } prev })
         {
-            var ms = new MemoryStream(prev.Length + bytes.Length);
-            ms.Write(prev);
-            ms.Write(bytes);
-            _stagedBinaryChunks[targetOrdinal] = ms;
+            var buf = new SegmentedByteBuffer();
+            try
+            {
+                buf.Append(prev);
+                buf.Append(bytes);
+            }
+            catch
+            {
+                buf.Release();
+                throw;
+            }
+            _stagedBinaryChunks[targetOrdinal] = buf;
         }
         else
         {
-            var ms = new MemoryStream(Math.Max(bytes.Length, 256));
-            ms.Write(bytes);
-            _stagedBinaryChunks[targetOrdinal] = ms;
+            var buf = new SegmentedByteBuffer();
+            try
+            {
+                buf.Append(bytes);
+            }
+            catch
+            {
+                buf.Release();
+                throw;
+            }
+            _stagedBinaryChunks[targetOrdinal] = buf;
         }
         ref EditCell cell = ref _cells[targetOrdinal];
         cell.State = CellState.Accepted;
@@ -1323,7 +1350,14 @@ public sealed class EditFrame : IDisposable
         }
         if (_stagedBinaryChunks is not null)
         {
-            Array.Clear(_stagedBinaryChunks);
+            for (int i = 0; i < _stagedBinaryChunks.Length; i++)
+            {
+                if (_stagedBinaryChunks[i] is { } buf)
+                {
+                    buf.Release();
+                    _stagedBinaryChunks[i] = null;
+                }
+            }
         }
     }
 
@@ -1333,8 +1367,9 @@ public sealed class EditFrame : IDisposable
         {
             _stagedMemoChunks[ordinal] = null;
         }
-        if (_stagedBinaryChunks is not null)
+        if (_stagedBinaryChunks is not null && _stagedBinaryChunks[ordinal] is { } buf)
         {
+            buf.Release();
             _stagedBinaryChunks[ordinal] = null;
         }
     }
@@ -1347,9 +1382,9 @@ public sealed class EditFrame : IDisposable
             _stagedMemoChunks[ordinal] = null;
             _cells[ordinal].Value = new NativeValue(NativeKind.Text) { Text = text };
         }
-        if (_stagedBinaryChunks is not null && _stagedBinaryChunks[ordinal] is { } ms)
+        if (_stagedBinaryChunks is not null && _stagedBinaryChunks[ordinal] is { } buf)
         {
-            byte[] bytes = ms.ToArray();
+            byte[] bytes = buf.ToArrayAndRelease();
             _stagedBinaryChunks[ordinal] = null;
             _cells[ordinal].Value = new NativeValue(NativeKind.LongBinary) { Bytes = bytes };
         }
@@ -1372,12 +1407,111 @@ public sealed class EditFrame : IDisposable
         {
             for (int i = 0; i < _stagedBinaryChunks.Length; i++)
             {
-                if (_stagedBinaryChunks[i] is { } ms)
+                if (_stagedBinaryChunks[i] is { } buf)
                 {
-                    _cells[i].Value = new NativeValue(NativeKind.LongBinary) { Bytes = ms.ToArray() };
+                    _cells[i].Value = new NativeValue(NativeKind.LongBinary) { Bytes = buf.ToArrayAndRelease() };
                     _stagedBinaryChunks[i] = null;
                 }
             }
+        }
+    }
+
+    /// <summary>
+    /// Chunked byte accumulator backed by <see cref="ArrayPool{T}"/> segments (Wave 17D): eliminates
+    /// <see cref="MemoryStream"/> geometric doubling copies during repeated <c>AppendChunk</c> calls on large OLE
+    /// payloads while returning every rented segment on <see cref="ToArrayAndRelease"/> or <see cref="Release"/>.
+    /// </summary>
+    private sealed class SegmentedByteBuffer
+    {
+        private const int MinAdditionalSegmentBytes = 4_096;
+        private const int MaxPooledSegmentBytes = 65_536;
+
+        private readonly List<(byte[] Buffer, int Length)> _segments = [];
+        private int _totalLength;
+
+        public int Length => _totalLength;
+
+        public void Append(ReadOnlySpan<byte> bytes)
+        {
+            if (bytes.IsEmpty)
+            {
+                return;
+            }
+            int firstTake = 0;
+            int lastIndex = _segments.Count - 1;
+            if (lastIndex >= 0)
+            {
+                (byte[] tailBuf, int tailUsed) = _segments[lastIndex];
+                int space = tailBuf.Length - tailUsed;
+                if (space >= bytes.Length)
+                {
+                    bytes.CopyTo(tailBuf.AsSpan(tailUsed, bytes.Length));
+                    _segments[lastIndex] = (tailBuf, tailUsed + bytes.Length);
+                    _totalLength += bytes.Length;
+                    return;
+                }
+                firstTake = space;
+            }
+            int remaining = bytes.Length - firstTake;
+            int desired;
+            if (_segments.Count == 0)
+            {
+                desired = Math.Max(256, remaining);
+            }
+            else
+            {
+                int prevClamped = Math.Min(MaxPooledSegmentBytes, _segments[lastIndex].Buffer.Length);
+                int nextBucket = Math.Min(MaxPooledSegmentBytes, Math.Max(MinAdditionalSegmentBytes, prevClamped * 2));
+                desired = Math.Max(remaining, nextBucket);
+            }
+            _segments.EnsureCapacity(_segments.Count + 1);
+            byte[] rented = ArrayPool<byte>.Shared.Rent(desired);
+            try
+            {
+                bytes[firstTake..].CopyTo(rented.AsSpan(0, remaining));
+                _segments.Add((rented, remaining));
+                if (firstTake > 0)
+                {
+                    (byte[] tailBuf, int tailUsed) = _segments[lastIndex];
+                    bytes[..firstTake].CopyTo(tailBuf.AsSpan(tailUsed, firstTake));
+                    _segments[lastIndex] = (tailBuf, tailUsed + firstTake);
+                }
+                _totalLength += bytes.Length;
+            }
+            catch
+            {
+                ArrayPool<byte>.Shared.Return(rented);
+                throw;
+            }
+        }
+
+        public byte[] ToArrayAndRelease()
+        {
+            byte[] result = _totalLength == 0 ? [] : new byte[_totalLength];
+            int offset = 0;
+            for (int i = 0; i < _segments.Count; i++)
+            {
+                (byte[] buf, int used) = _segments[i];
+                if (used > 0)
+                {
+                    Buffer.BlockCopy(buf, 0, result, offset, used);
+                    offset += used;
+                }
+                ArrayPool<byte>.Shared.Return(buf);
+            }
+            _segments.Clear();
+            _totalLength = 0;
+            return result;
+        }
+
+        public void Release()
+        {
+            for (int i = 0; i < _segments.Count; i++)
+            {
+                ArrayPool<byte>.Shared.Return(_segments[i].Buffer);
+            }
+            _segments.Clear();
+            _totalLength = 0;
         }
     }
 
