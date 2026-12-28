@@ -22,6 +22,8 @@ public sealed class Wave113ProbesCompareHygieneTests
         "r-txn-flush",
         "r-odbc-1-dm",
         "r-oledb-1-native",
+        "r-act-real-clients",
+        "r-lock-mixed-engine",
     };
 
     [Fact]

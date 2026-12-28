@@ -1,0 +1,38 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-act-real-clients/act-sxs-propagation-and-coexist-accdb",
+  "bookRefs": [
+    "P0.4",
+    "ACT-SCOPE",
+    "ACT-PROPAGATE",
+    "ACT-COEXIST"
+  ],
+  "description": "In-process Win32 SxS activation contexts (CreateActCtxW / ActivateActCtx / DeactivateActCtx using CalcDb.Compat.manifest + CalcDbBootstrap and CalcDb.Own.manifest, zero HKCU mutation): verifies ACT-SCOPE (ACEDAO.DLL outside -> CalcDb.dll inside -> ACEDAO.DLL after deactivate), ACT-PROPAGATE (nested activation contexts, synchronous callback, new Thread inheritance vs warm ThreadPool non-inheritance), and ACT-COEXIST (simultaneous live ACE DAO.DBEngine.120 and CalcDb CalcDb.DBEngine reading/writing separate attempt-local .accdb files in the same process with exact loaded module identities).",
+  "callerSurface": "real-clients-sxs-coexist/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "nativeApiProbe",
+    "modules"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "accdb",
+      "fileName": "r-oledb-odbc-v2-accdb.accdb",
+      "sha256": "3616122cce29bd4b057713e17102cbcde53bad9f8f4f28fb479849313e87615e",
+      "length": 319488,
+      "provenance": "r-oledb-odbc.create-v2-accdb.551b9eab3f.a1 qk1-551b9eab3f01867d0425a9cf0bbaaacdcae9434bde42dfaf0499dbd826624272 output:r-oledb-odbc-v2-accdb.accdb"
+    }
+  ],
+  "program": [
+    {
+      "op": "nativeApiProbe",
+      "surface": "real-clients",
+      "scenario": "sxs-propagation-and-coexist"
+    },
+    {
+      "op": "observeModules",
+      "label": "after-sxs-propagation-and-coexist"
+    }
+  ]
+}

@@ -24,6 +24,10 @@ internal static class Program
         {
             return Serve.Run();
         }
+        if (args.Length >= 2 && args[0] == "--mixed-lock-peer")
+        {
+            return MixedLockPeerProcess.Run(args[1..]);
+        }
         if (args.Length is < 1 or > 2)
         {
             Console.Error.WriteLine("usage: CalcDb.Oracle.Worker <attempt-directory> [participant]");
@@ -420,6 +424,8 @@ internal sealed unsafe partial class Run : IDisposable
             "odbc32" => NativeOdbcProbes.Run(NextSeq(), path, probe, _attemptDir, _question),
             "oledb-com" => NativeOleDbProbes.Run(NextSeq(), path, probe, _attemptDir, _question),
             "net48-odbc" or "net48-oledb" => Net48ClientProbes.Run(NextSeq(), path, probe, _attemptDir, _question),
+            "real-clients" => RealClientProbes.Run(NextSeq(), path, probe, _attemptDir, _question),
+            "mixed-lock" => MixedLockProbes.Run(NextSeq(), path, probe, _attemptDir, _question),
             _ => throw new InvalidOperationException($"Unsupported NativeApiProbe surface '{probe.Surface}'."),
         };
         RecordEvent(ev);

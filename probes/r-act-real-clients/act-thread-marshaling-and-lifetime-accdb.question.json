@@ -1,0 +1,40 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-act-real-clients/act-thread-marshaling-and-lifetime-accdb",
+  "bookRefs": [
+    "P0.4",
+    "ACT-THREAD",
+    "OWNER-BUSY",
+    "FINAL-RELEASE",
+    "ENGINE-IDENTITY",
+    "ACT-NETLIFE"
+  ],
+  "description": "Cross-apartment COM marshaling (CoMarshalInterThreadInterfaceInStream / CoGetInterfaceAndReleaseStream) of live ACE 16 DAO.DBEngine.120, Workspace, Database, and Recordset from pumping STA-1 to STA-2 and MTA: ENGINE-IDENTITY (IUnknown identity, shared Workspaces(0), shared Errors, shared uncommitted transaction visibility vs direct apartment creation), OWNER-BUSY (bounded 150 ms non-pumping STA-1 window while STA-2 calls through proxy), FINAL-RELEASE (MTA holding last proxy references with open transaction and .laccdb slot), and ACT-NETLIFE (managed RCW drop + GC.Collect + GC.WaitForPendingFinalizers verifying .laccdb removal and uncommitted transaction rollback).",
+  "callerSurface": "real-clients-thread-marshal/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "nativeApiProbe",
+    "modules"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "accdb",
+      "fileName": "r-lock-3-4-txn-main-accdb.accdb",
+      "sha256": "d13aa3a9aa41e0498f91377b1d936ddef59367392f9827944b37c17c0a7a6a44",
+      "length": 290816,
+      "provenance": "r-lock-3-4-txn.create-main-accdb.db5b43c583.a1 qk1-db5b43c583ceb22b806e9d627e0921a2e15d06f9284f9dd4fd5a368f02b1d490 output:r-lock-3-4-txn-main-accdb.accdb"
+    }
+  ],
+  "program": [
+    {
+      "op": "nativeApiProbe",
+      "surface": "real-clients",
+      "scenario": "thread-marshaling-and-lifetime"
+    },
+    {
+      "op": "observeModules",
+      "label": "after-thread-marshaling-and-lifetime"
+    }
+  ]
+}
