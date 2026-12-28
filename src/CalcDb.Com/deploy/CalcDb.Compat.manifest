@@ -14,6 +14,7 @@
     <comClass clsid="{00000602-0000-0010-8000-00AA006D2EA4}" progid="ADOX.Catalog" threadingModel="Apartment" description="CalcDb 1.1 Catalog (ADOX compatibility)" />
     <comClass clsid="{00000609-0000-0010-8000-00AA006D2EA4}" progid="ADOX.Table" threadingModel="Apartment" description="CalcDb 1.1 Table (ADOX compatibility)" />
     <comClass clsid="{0000061B-0000-0010-8000-00AA006D2EA4}" progid="ADOX.Column" threadingModel="Apartment" description="CalcDb 1.1 Column (ADOX compatibility)" />
+    <comClass clsid="{0000061E-0000-0010-8000-00AA006D2EA4}" progid="ADOX.Index" threadingModel="Apartment" description="CalcDb 1.1 Index (ADOX compatibility)" />
     <comClass clsid="{00000621-0000-0010-8000-00AA006D2EA4}" progid="ADOX.Key" threadingModel="Apartment" description="CalcDb 1.1 Key (ADOX compatibility)" />
     <comClass clsid="{3BE786A0-0366-4F5C-9434-25CF162E475E}" progid="Microsoft.ACE.OLEDB.12.0" threadingModel="Apartment" description="CalcDb 1.1 OLE DB Provider (ACE compatibility)" />
   </file>

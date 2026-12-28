@@ -723,9 +723,21 @@ public sealed class Wave119DaoAdoQueryDefParamSchemaSafetyTests : ComManagedTest
             AdoRecordsetObject rsMissing = Recover<AdoRecordsetObject>(Ok(cn.Run(openSchema, [schema20, byRefMissing, byRefMissing])));
             Ok(Method(rsMissing, "Close"));
 
-            // ByRef Variant Array(...) refuses honestly as NotModelled.AdoOpenSchemaRestrictions (never fakes 0x800A0CB3).
-            Failure arrFail = Fail(cn.Run(openSchema, [schema20, byRefVarArr, byRefMissing]));
-            Assert.StartsWith("NotModelled.AdoOpenSchemaRestrictions", arrFail.Description, StringComparison.Ordinal);
+            // ByRef Variant Array(...) on adSchemaTables (20) now succeeds (86a16034a8.a1);
+            // unrecorded schema (adSchemaViews = 23) still refuses honestly as NotModelled.AdoOpenSchemaRestrictions.
+            AdoRecordsetObject rsArr = Recover<AdoRecordsetObject>(Ok(cn.Run(openSchema, [schema20, byRefVarArr, byRefMissing])));
+            Ok(Method(rsArr, "Close"));
+
+            nint schema23 = AllocByRefVariant(VarType.I4, 23);
+            try
+            {
+                Failure arrFail = Fail(cn.Run(openSchema, [schema23, byRefVarArr, byRefMissing]));
+                Assert.StartsWith("NotModelled.AdoOpenSchemaRestrictions", arrFail.Description, StringComparison.Ordinal);
+            }
+            finally
+            {
+                FreeManualCell(schema23);
+            }
 
             // ByRef Variant BSTR fails 0x800A0CB3 (r-q54-excl-ddl-ix-cmd/ado-openschema-accdb #112).
             Failure bstrFail = Fail(cn.Run(openSchema, [schema20, byRefBstr, byRefMissing]));

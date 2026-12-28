@@ -232,15 +232,24 @@ public sealed unsafe class Wave161Track2AdoAdtgAndRparTests : IDisposable
         OkVoid(Put(fs, "Value", DBNull.Value));
         OkVoid(Method(rs, "Update"));
 
-        CallResult saveNull = Method(rs, "Save", nullPath, AdPersistAdtg);
-        Assert.NotNull(saveNull.Failure);
-        Assert.Equal(FailureKind.NotModelled, saveNull.Failure!.Kind);
-        Assert.StartsWith("NotModelled.AdoPersistAdtgUpdateToNull:", saveNull.Failure.Description, StringComparison.Ordinal);
-
+        OkVoid(Method(rs, "Save", nullPath, AdPersistAdtg));
         OkVoid(Method(rs, "Close"));
         OkVoid(Method(cn, "Close"));
 
-        // Direct codec check for mixed base-table updatable snapshot (and BaseTableName==null with non-empty column BaseTableName, Gate 4 Finding 3).
+        // Reopen persisted update-to-Null ADTG (evidence/r-ado-stream-record-adox 0aa3112f59.a1) and verify pending state.
+        AdoRecordsetObject rsReload = CreateRecordset();
+        OkVoid(Method(rsReload, "Open", nullPath, MissingArg(), AdOpenStatic, AdLockBatchOptimistic, AdCmdFile));
+        Assert.Equal(2, IntValue(Get(rsReload, "Status")));
+        AdoFieldsObject rfl = As<AdoFieldsObject>(Get(rsReload, "Fields"));
+        AdoFieldObject rfs = As<AdoFieldObject>(Get(rfl, "Item", "S"));
+        CallResult rfsVal = Get(rfs, "Value");
+        Assert.Null(rfsVal.Failure);
+        Assert.True(rfsVal.HasScalar && rfsVal.Scalar.Vt == (ushort)VarType.Null);
+        rfsVal.ReleaseUntaken();
+        Assert.Equal("s1", TextValue(Get(rfs, "OriginalValue")));
+        OkVoid(Method(rsReload, "Close"));
+
+        // Direct codec check for mixed base-table updatable snapshot (multi-table ADTG, 0aa3112f59.a1).
         PersistedColumn[] mixedCols =
         [
             new("ID", 3, 4, 10, 255, 122, "W", "ID", true),
@@ -248,19 +257,28 @@ public sealed unsafe class Wave161Track2AdoAdtgAndRparTests : IDisposable
         ];
         using (var mixedData = new PersistedRecordsetData(mixedCols, [], "W", isUpdatable: true))
         {
-            _ = AdoAdtgCodec.Encode(mixedData, out Failure? multiTableRefusal);
-            Assert.NotNull(multiTableRefusal);
-            Assert.Equal(FailureKind.NotModelled, multiTableRefusal!.Kind);
-            Assert.StartsWith("NotModelled.AdoPersistAdtgMultiTable:", multiTableRefusal.Description, StringComparison.Ordinal);
+            byte[] mixedBytes = AdoAdtgCodec.Encode(mixedData, out Failure? multiTableErr);
+            Assert.Null(multiTableErr);
+            Assert.True(AdoAdtgCodec.TryDecode(mixedBytes, out PersistedRecordsetData? mixedDecoded, out Failure? mixedDecErr));
+            Assert.Null(mixedDecErr);
+            using (mixedDecoded!)
+            {
+                Assert.Equal("W", mixedDecoded!.Columns[0].BaseTableName);
+                Assert.Equal("T", mixedDecoded.Columns[1].BaseTableName);
+            }
         }
 
         PersistedColumn[] orphanBaseCols = [new("ID", 3, 4, 10, 255, 122, "W", "ID", true)];
         using (var orphanBaseData = new PersistedRecordsetData(orphanBaseCols, [], baseTableName: null, isUpdatable: true))
         {
-            _ = AdoAdtgCodec.Encode(orphanBaseData, out Failure? orphanRefusal);
-            Assert.NotNull(orphanRefusal);
-            Assert.Equal(FailureKind.NotModelled, orphanRefusal!.Kind);
-            Assert.StartsWith("NotModelled.AdoPersistAdtgMultiTable:", orphanRefusal.Description, StringComparison.Ordinal);
+            byte[] orphanBytes = AdoAdtgCodec.Encode(orphanBaseData, out Failure? orphanErr);
+            Assert.Null(orphanErr);
+            Assert.True(AdoAdtgCodec.TryDecode(orphanBytes, out PersistedRecordsetData? orphanDecoded, out Failure? orphanDecErr));
+            Assert.Null(orphanDecErr);
+            using (orphanDecoded!)
+            {
+                Assert.Equal("W", orphanDecoded!.Columns[0].BaseTableName);
+            }
         }
 
         // Clean updatable snapshot with BaseTableName == null preserves IsUpdatable == true via TokenRowsetProperties 0x7F/0x86 (Gate 4 Finding 3).
@@ -283,7 +301,7 @@ public sealed unsafe class Wave161Track2AdoAdtgAndRparTests : IDisposable
             }
         }
 
-        // TokenChangeRow (0x0A) with non-zero second mask (nullMask) refuses NotModelled.AdoPersistAdtgUpdateToNull on decode (Gate 4 Finding 4).
+        // TokenChangeRow (0x0A) with non-zero second mask (nullMask) decodes pending update-to-Null (0aa3112f59.a1).
         using (var modData = new PersistedRecordsetData(
             noBaseCols,
             [new(ClientRowState.Modified, [OwnedVariant.FromInt32(9)], [OwnedVariant.FromInt32(7)], [true], 1)],
@@ -300,13 +318,18 @@ public sealed unsafe class Wave161Track2AdoAdtgAndRparTests : IDisposable
             nullMaskPayload[changeTokIdx + 1] = 0x00; // nonNullMask = 0
             nullMaskPayload[changeTokIdx + 2] = 0x80; // nullMask = col 0
             nullMaskPayload[changeTokIdx + 3] = 0x0F; // TokenDone
-            Assert.False(AdoAdtgCodec.TryDecode(nullMaskPayload, out _, out Failure? decNullMaskErr));
-            Assert.NotNull(decNullMaskErr);
-            Assert.Equal(FailureKind.NotModelled, decNullMaskErr!.Kind);
-            Assert.StartsWith("NotModelled.AdoPersistAdtgUpdateToNull:", decNullMaskErr.Description, StringComparison.Ordinal);
+            Assert.True(AdoAdtgCodec.TryDecode(nullMaskPayload, out PersistedRecordsetData? decodedNullMask, out Failure? decNullMaskErr));
+            Assert.Null(decNullMaskErr);
+            using (decodedNullMask!)
+            {
+                Assert.Single(decodedNullMask!.Rows);
+                Assert.Equal(ClientRowState.Modified, decodedNullMask.Rows[0].State);
+                Assert.Equal(VarType.Null, decodedNullMask.Rows[0].Current[0].Type);
+                Assert.Equal(VarType.I4, decodedNullMask.Rows[0].Original[0].Type);
+            }
         }
 
-        // DB_NUMERIC sign byte > 1 rejected as malformed (Gate 4 Finding 4).
+        // DB_NUMERIC sign byte > 1 rejected as malformed (Gate 4 Finding 4; 0aa3112f59.a1 seq 306 InvalidAdtgStreamMessage).
         PersistedColumn[] decCols = [new("N", 131, 19, 18, 2, 122)];
         using (var decData = new PersistedRecordsetData(
             decCols,
@@ -322,7 +345,7 @@ public sealed unsafe class Wave161Track2AdoAdtgAndRparTests : IDisposable
             badSign[^18] = 2;
             Assert.False(AdoAdtgCodec.TryDecode(badSign, out _, out Failure? badSignErr));
             Assert.NotNull(badSignErr);
-            Assert.Equal(AdoPersistence.InvalidSourceFormatMessage, badSignErr!.Description);
+            Assert.Equal(AdoPersistence.InvalidAdtgStreamMessage, badSignErr!.Description);
         }
     }
 

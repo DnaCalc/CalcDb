@@ -4200,9 +4200,12 @@ internal sealed unsafe class ConnectionObject : AdoObject
         int? schemaId = args.Length > 0 && args[0] != 0 ? AdoArgs.Int32(args[0]) : null;
         if (schemaId is null || !AdoTypes.SchemaEnumDecl.Constants.Any(c => c.Value == schemaId.Value))
         {
+            // 86a16034a8.a1 seq 2440-2443: OpenSchema(9999, ...) clears Connection.Errors and fails 0x800A0BB9.
+            ClearErrors();
             return Fail(AdoErrors.ArgumentsWrongType);
         }
 
+        SchemaRestrictionValue[]? restrictions = null;
         if (args.Length > 1 && args[1] != 0)
         {
             NativeVariant rDeref = ByRefValues.Dereference(Args.Cell(args[1]));
@@ -4211,14 +4214,27 @@ internal sealed unsafe class ConnectionObject : AdoObject
                 VarType rVt = rDeref.Type;
                 if (rVt == (VarType.Array | VarType.Variant))
                 {
-                    return CallResult.Fail(Failure.NotModelled(
-                        "NotModelled.AdoOpenSchemaRestrictions",
-                        "Connection.OpenSchema with a VT_ARRAY|VT_VARIANT Restrictions argument is not recorded"));
+                    if (AdoSchema.IsAceUnsupportedSchema(schemaId.Value))
+                    {
+                        ClearErrors();
+                        return Fail(AdoErrors.OperationNotSupported);
+                    }
+                    if (!AdoSchema.TryParseRestrictions(schemaId.Value, rDeref.Pointer, out restrictions, out bool unsupportedRestriction, out Failure? restrictionRefusal))
+                    {
+                        if (unsupportedRestriction)
+                        {
+                            // 86a16034a8.a1 seq 2412-2429: too-many or wrong-type restriction elements clear Connection.Errors and fail 0x800A0CB3.
+                            ClearErrors();
+                            return Fail(AdoErrors.OperationNotSupported);
+                        }
+                        return CallResult.Fail(restrictionRefusal!);
+                    }
                 }
-                if (rVt is not (VarType.Empty or VarType.Null))
+                else if (rVt is not (VarType.Empty or VarType.Null))
                 {
                     // r-q54-excl-ddl-ix-cmd/ado-openschema-accdb #112, #120, #128; r-q54-excl-ddl-ix-cmd/ado-openschema-mdb #112, #120, #128;
                     // r-oledb-odbc/schema-others #251, #258, #265: scalar (BSTR/I4) or byte-array Restrictions fail 0x800A0CB3.
+                    ClearErrors();
                     return Fail(AdoErrors.OperationNotSupported);
                 }
             }
@@ -4234,6 +4250,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
                     && sDeref.Type == VarType.Bstr
                     && Bstrs.Chars(sDeref.Pointer).Equals("{00000000-0000-0000-0000-000000000000}".AsSpan(), StringComparison.OrdinalIgnoreCase))
                 {
+                    ClearErrors();
                     return Fail(AdoErrors.OperationNotSupported);
                 }
                 return CallResult.Fail(Failure.NotModelled(
@@ -4245,23 +4262,25 @@ internal sealed unsafe class ConnectionObject : AdoObject
         if (schemaId.Value == -1)
         {
             // r-oledb-odbc/schema-others #217: adSchemaProviderSpecific (-1) with omitted SchemaID fails 0x800A0BB9.
+            ClearErrors();
             return Fail(AdoErrors.ArgumentsWrongType);
         }
 
         if (AdoSchema.IsAceUnsupportedSchema(schemaId.Value))
         {
+            ClearErrors();
             return Fail(AdoErrors.OperationNotSupported);
         }
 
         _session.RefreshIfExternalOsWrite();
         _session.Core.RefreshConflictInvalidatedPages();
-        MemoryRowSource? rows = AdoSchema.TryBuild(_session, schemaId.Value, out Failure? refusal);
+        MemoryRowSource? rows = AdoSchema.TryBuild(_session, schemaId.Value, out Failure? refusal, restrictions);
         if (rows is null)
         {
             return CallResult.Fail(refusal!);
         }
 
-        ClearErrors();
+        // 86a16034a8.a1 seq 244..2343: succeeding OpenSchema preserves prior Connection.Errors entries (e.g. 3211).
         bool exactRecordCount = schemaId.Value is AdoSchema.AdSchemaDBInfoKeywords or AdoSchema.AdSchemaDBInfoLiterals;
         RecordsetObject rs = RecordsetObject.CreateOpenForSchema(this, rows, exactRecordCount);
         CallResult result = Object(rs);

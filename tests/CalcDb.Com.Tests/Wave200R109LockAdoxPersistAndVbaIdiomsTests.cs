@@ -520,18 +520,23 @@ public sealed unsafe class Wave200R109LockAdoxPersistAndVbaIdiomsTests : ComMana
         Assert.True(Method(cn, "Execute", "INSERT INTO ChildAx VALUES (10, 1, 'dup')").Failure is not null);
         Assert.True(Method(cn, "Execute", "INSERT INTO ChildAx VALUES (11, 999, 'bad')").Failure is not null);
 
-        // Verify refreshed ADOX.Tables sees ChildAx, while unrecorded FK-table Keys/Indexes enumeration refuses honestly.
+        // Verify refreshed ADOX.Tables sees ChildAx with PK+FK Keys and Indexes enumerated (86a16034a8.a1).
         Ok(Method(tbs, "Refresh"));
         DispatchObject tChild = Item(tbs, "ChildAx");
         Assert.Equal("ChildAx", TextValue(Ok(Get(tChild, "Name"))));
         DispatchObject tChildKeys = Recover<DispatchObject>(Ok(Get(tChild, "Keys")));
-        Failure childKeysRefusal = Fail(Get(tChildKeys, "Count"));
-        Assert.Equal(FailureKind.NotModelled, childKeysRefusal.Kind);
-        Assert.StartsWith("NotModelled.AdoxTableKeysNonPrimary:", childKeysRefusal.Description, StringComparison.Ordinal);
+        Assert.Equal(2, Int32Value(Ok(Get(tChildKeys, "Count"))));
+        Assert.Equal("PK_ChildAx", TextValue(Ok(Get(Item(tChildKeys, 0), "Name"))));
+        Assert.Equal(1, Int32Value(Ok(Get(Item(tChildKeys, 0), "Type"))));
+        Assert.Equal("FK_ChildAx_Parent", TextValue(Ok(Get(Item(tChildKeys, 1), "Name"))));
+        Assert.Equal(2, Int32Value(Ok(Get(Item(tChildKeys, 1), "Type"))));
+        Assert.Equal("Parent", TextValue(Ok(Get(Item(tChildKeys, 1), "RelatedTable"))));
         DispatchObject tChildIdx = Recover<DispatchObject>(Ok(Get(tChild, "Indexes")));
-        Failure childIdxRefusal = Fail(Get(tChildIdx, "Count"));
-        Assert.Equal(FailureKind.NotModelled, childIdxRefusal.Kind);
-        Assert.StartsWith("NotModelled.AdoxTableIndexesNonPrimary:", childIdxRefusal.Description, StringComparison.Ordinal);
+        Assert.Equal(2, Int32Value(Ok(Get(tChildIdx, "Count"))));
+        Assert.Equal("PK_ChildAx", TextValue(Ok(Get(Item(tChildIdx, 0), "Name"))));
+        Assert.True(BoolValue(Ok(Get(Item(tChildIdx, 0), "PrimaryKey"))));
+        Assert.Equal("FK_ChildAx_Parent", TextValue(Ok(Get(Item(tChildIdx, 1), "Name"))));
+        Assert.False(BoolValue(Ok(Get(Item(tChildIdx, 1), "PrimaryKey"))));
 
         // MSPersist Save (adPersistADTG=0 and adPersistXML=1) + adCmdFile reopen across all 10 rich types.
         AdoRecordsetObject rsSave = CreateAdoRecordset();
