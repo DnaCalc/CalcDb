@@ -3440,15 +3440,18 @@ public sealed class EditFrame : IDisposable
             {
                 continue;
             }
-            if (fp.KeyLeaf(index, row, _workspace.OverlayOf(fp.File)) is not { } leaf)
+            if (index.Physical.IgnoreNulls(fp.Format.IndexDescriptor)
+                && _originals is not null
+                && index.Columns.Count > 0
+                && index.Columns.All(c => _originals[c.Ordinal].Kind == NativeKind.Null))
             {
-                if (index.Physical.IgnoreNulls(fp.Format.IndexDescriptor)
-                    && _originals is not null
-                    && index.Columns.Count > 0
-                    && index.Columns.All(c => _originals[c.Ordinal].Kind == NativeKind.Null))
-                {
-                    continue;
-                }
+                continue;
+            }
+            byte[]? oldKey = _originals is not null
+                ? IndexEntryInsert.EncodeKey(index.Columns, index.Physical.Columns, _originals, out _, valuesByColumnOrdinal: true)
+                : null;
+            if (fp.KeyLeaf(index, row, _workspace.OverlayOf(fp.File), oldKey) is not { } leaf)
+            {
                 return new UpdateOutcome(null, MutationOpen.Conflict, $"the leaf holding row {row} in {index.Logical.Name} was not found");
             }
             if (!pages.Contains(leaf))

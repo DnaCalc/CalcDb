@@ -2837,15 +2837,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
             }
             byte[] oldEntry = EncodeEntry(oldKey, root);
             var navigator = new IndexNavigator(Seen(seen), _d, physical, _table.FirstPage);
-            IndexPosition? found = null;
-            for (IndexPosition? p = navigator.LowerBound(KeyBound.Low(oldKey)); p is { } at && navigator.KeyMatches(at, KeyBound.Low(oldKey)); p = navigator.Next(at))
-            {
-                if (at.Row == root)
-                {
-                    found = at;
-                    break;
-                }
-            }
+            IndexPosition? found = navigator.FindEntry(oldKey, root);
             if (found is not { } target)
             {
                 return NotWritten($"{index.Logical.Name}: the entry of row {root} is not under its stored key{(navigator.LastFailure is { } f ? ": " + f.Predicate : "")}");
@@ -2859,13 +2851,11 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
             {
                 return NotWritten($"{index.Logical.Name}: page {target.Leaf}: {leafFailure ?? "not an index leaf"}");
             }
-            byte[][] entries = IndexPages.Entries(leaf);
-            int ordinal = Array.FindIndex(entries, e => e.AsSpan().SequenceEqual(oldEntry));
-            if (ordinal < 0)
+            if (!LeafContainsEntry(leaf, target.Ordinal, oldKey, root))
             {
                 return NotWritten($"{index.Logical.Name}: leaf {target.Leaf} does not hold the row's stored entry");
             }
-            if (target.Leaf != physical.RootPage && entries.Length <= 1)
+            if (target.Leaf != physical.RootPage && leaf.Count <= 1)
             {
                 int before = edits.Count;
                 int beforeReleased = lvReleasedAtClose.Count;
@@ -3567,15 +3557,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
         }
         byte[] oldEntry = EncodeEntry(oldKey, root);
         var navigator = new IndexNavigator(Seen(seen), _d, physical, _table.FirstPage);
-        IndexPosition? found = null;
-        for (IndexPosition? p = navigator.LowerBound(KeyBound.Low(oldKey)); p is { } hit && navigator.KeyMatches(hit, KeyBound.Low(oldKey)); p = navigator.Next(hit))
-        {
-            if (hit.Row == root)
-            {
-                found = hit;
-                break;
-            }
-        }
+        IndexPosition? found = navigator.FindEntry(oldKey, root);
         if (found is not { } target)
         {
             failure = $"{index.Logical.Name}: the entry of row {root} is not under its stored key{(navigator.LastFailure is { } f ? ": " + f.Predicate : "")}";
@@ -3592,13 +3574,12 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
             failure = $"{index.Logical.Name}: page {target.Leaf}: {leafFailure ?? "not an index leaf"}";
             return false;
         }
-        byte[][] entries = IndexPages.Entries(leaf);
-        if (Array.FindIndex(entries, e => e.AsSpan().SequenceEqual(oldEntry)) < 0)
+        if (!LeafContainsEntry(leaf, target.Ordinal, oldKey, root))
         {
             failure = $"{index.Logical.Name}: leaf {target.Leaf} does not hold the row's stored entry";
             return false;
         }
-        if (target.Leaf != physical.RootPage && entries.Length <= 1)
+        if (target.Leaf != physical.RootPage && leaf.Count <= 1)
         {
             int before = edits.Count;
             releasedAtClose ??= [];
@@ -3655,15 +3636,33 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
         oldEntry = EncodeEntry(oldKey, root);
         newEntry = EncodeEntry(newKey, root);
         var navigator = new IndexNavigator(Seen(seen), _d, index.Physical, _table.FirstPage);
-        for (IndexPosition? p = navigator.LowerBound(KeyBound.Low(oldKey)); p is { } at && navigator.KeyMatches(at, KeyBound.Low(oldKey)); p = navigator.Next(at))
+        if (navigator.FindEntry(oldKey, root) is { } hit)
         {
-            if (at.Row == root)
-            {
-                return at;
-            }
+            return hit;
         }
         failure = $"{index.Logical.Name}: the entry of row {root} is not under its stored key{(navigator.LastFailure is { } f ? ": " + f.Predicate : "")}";
         return null;
+    }
+
+    private static bool LeafContainsEntry(IndexPage leaf, int hintOrdinal, ReadOnlySpan<byte> oldKey, RowId root)
+    {
+        if (hintOrdinal >= 0 && hintOrdinal < leaf.Count)
+        {
+            IndexEntryView hinted = leaf.Entry(hintOrdinal);
+            if (hinted.DataPage == root.Page && hinted.RowSlot == root.Row && hinted.Key.SequenceEqual(oldKey))
+            {
+                return true;
+            }
+        }
+        for (int i = 0; i < leaf.Count; i++)
+        {
+            IndexEntryView e = leaf.Entry(i);
+            if (e.DataPage == root.Page && e.RowSlot == root.Row && e.Key.SequenceEqual(oldKey))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     /// <summary>The stored key of one tree for a row's values (II-05 §§4–6: each field's contribution, then the long-key finish).</summary>

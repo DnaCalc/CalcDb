@@ -340,6 +340,177 @@ public sealed class IndexNavigator
     }
 
     /// <summary>
+    /// O(1) check whether <paramref name="at"/> still names its row on a live owned leaf, without falling back to a full
+    /// linear scan (Wave 5: ISAM-01/FMT-03).
+    /// </summary>
+    public IndexPosition? TryRevalidateInPlace(IndexPosition at)
+    {
+        LastFailure = null;
+        if (TryStaleSafeLeaf(at.Leaf, out _) is { } p && at.Ordinal >= 0 && at.Ordinal < p.Count)
+        {
+            IndexEntryView e = p.Entry(at.Ordinal);
+            if (e.DataPage == at.Row.Page && e.RowSlot == at.Row.Row)
+            {
+                return at;
+            }
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Exact O(log N) B-tree lookup for the entry carrying user key <paramref name="key"/> and row locator
+    /// <paramref name="row"/>, descending interior and leaf pages by serialized <c>(Key || DataPage || RowSlot)</c>
+    /// order (Wave 5: ISAM-01/ISAM-10/ISAM-12/SQL-12). Validates physical ownership of the target leaf and falls back
+    /// to a cycle-bounded scan of the <paramref name="key"/> equal range if duplicate entries are not strictly ordered
+    /// by row locator.
+    /// </summary>
+    public IndexPosition? FindEntry(ReadOnlySpan<byte> key, RowId row)
+    {
+        LastFailure = null;
+        uint page = Index.RootPage;
+        var seen = new VisitedSet<uint>(stackalloc uint[DescentBudget]);
+        while (true)
+        {
+            if (!seen.Add(page))
+            {
+                return Fail($"index {Index.Number}: descent revisits page {page} or exceeds {DescentBudget} pages", page);
+            }
+            if (Page(page) is not { } p)
+            {
+                return null;
+            }
+            int first = FirstEntryAtOrAfter(p, key, row);
+            if (p.IsLeaf)
+            {
+                if (first < p.Count)
+                {
+                    IndexEntryView e = p.Entry(first);
+                    if (e.DataPage == row.Page && e.RowSlot == row.Row && e.Key.SequenceEqual(key))
+                    {
+                        // Validate physical index ownership via Leaf() before accepting the direct hit.
+                        if (Leaf(page) is not { } ownedLeaf)
+                        {
+                            return null;
+                        }
+                        return At(page, first, ownedLeaf);
+                    }
+                }
+                break;
+            }
+            uint? child = first < p.Count ? p.Entry(first).ChildPage : null;
+            child ??= p.TailChild != 0 ? p.TailChild : p.Count > 0 ? p.Entry(p.Count - 1).ChildPage : null;
+            if (child is not uint next || next == 0)
+            {
+                return Fail($"index {Index.Number}: interior page {page} has no child to descend to", page);
+            }
+            page = next;
+        }
+        // Fallback: bounded scan of the equal-key range from LowerBound(Low(key)) in case an interior fence or leaf
+        // did not order duplicate keys strictly by serialized entry bytes.
+        KeyBound low = KeyBound.Low(key);
+        uint lastLeaf = 0;
+        var visitedLeaves = new VisitedSet<uint>(stackalloc uint[PeerWalkOnStack], PeerWalkBudget);
+        for (IndexPosition? at = LowerBound(low); at is { } p && KeyMatches(p, low); at = Next(p))
+        {
+            if (p.Leaf != lastLeaf)
+            {
+                if (!visitedLeaves.Add(p.Leaf))
+                {
+                    return Fail($"index {Index.Number}: leaf peer cycle at page {p.Leaf}", p.Leaf);
+                }
+                lastLeaf = p.Leaf;
+            }
+            if (p.Row == row && KeyEquals(p, key))
+            {
+                return p;
+            }
+        }
+        return null;
+    }
+
+    private static int FirstEntryAtOrAfter(IndexPage p, ReadOnlySpan<byte> key, RowId row)
+    {
+        int low = 0, high = p.Count;
+        while (low < high)
+        {
+            int mid = low + ((high - low) / 2);
+            if (CompareEntryTarget(p.Entry(mid), key, row, p.IsLeaf) >= 0)
+            {
+                high = mid;
+            }
+            else
+            {
+                low = mid + 1;
+            }
+        }
+        return low;
+    }
+
+    private static int CompareEntryTarget(IndexEntryView e, ReadOnlySpan<byte> key, RowId row, bool isLeaf)
+    {
+        // On interior pages of unique indexes, high-fence entries may carry a zero row trailer (0, 0);
+        // treat an exact-key zero-trailer fence as >= target so binary search descends into that child.
+        if (!isLeaf && e.DataPage == 0 && e.RowSlot == 0 && e.Key.SequenceEqual(key))
+        {
+            return 0;
+        }
+        // Compare serialized full entry bytes [Key || DataPage_BE3 || RowSlot] to match physical leaf/interior ordering
+        // even for prefix-ambiguous Binary encodings (e.g. empty Binary vs Binary [00]).
+        int eKeyLen = e.Key.Length;
+        int tKeyLen = key.Length;
+        int eTotal = eKeyLen + 4;
+        int tTotal = tKeyLen + 4;
+        int common = Math.Min(eTotal, tTotal);
+        int keyCommon = Math.Min(eKeyLen, tKeyLen);
+        int c = e.Key.ComparePrefix(key, keyCommon);
+        if (c != 0)
+        {
+            return c;
+        }
+        for (int i = keyCommon; i < common; i++)
+        {
+            byte eb = GetEntryByte(e, eKeyLen, i);
+            byte tb = GetTargetByte(key, tKeyLen, row, i);
+            if (eb != tb)
+            {
+                return eb.CompareTo(tb);
+            }
+        }
+        return eTotal.CompareTo(tTotal);
+    }
+
+    private static byte GetEntryByte(IndexEntryView e, int keyLen, int index)
+    {
+        if (index < keyLen)
+        {
+            IndexKeyView k = e.Key;
+            return index < k.Head.Length ? k.Head[index] : k.Tail[index - k.Head.Length];
+        }
+        return (index - keyLen) switch
+        {
+            0 => (byte)(e.DataPage >> 16),
+            1 => (byte)(e.DataPage >> 8),
+            2 => (byte)e.DataPage,
+            _ => e.RowSlot,
+        };
+    }
+
+    private static byte GetTargetByte(ReadOnlySpan<byte> key, int keyLen, RowId row, int index)
+    {
+        if (index < keyLen)
+        {
+            return key[index];
+        }
+        return (index - keyLen) switch
+        {
+            0 => (byte)(row.Page >> 16),
+            1 => (byte)(row.Page >> 8),
+            2 => (byte)row.Page,
+            _ => row.Row,
+        };
+    }
+
+    /// <summary>
     /// The entry naming this row, by walking the leaves in order (used when the current row moves to another index or a
     /// bookmark is assigned). Linear in the index size: a key-directed find needs every column's encoder, Text included.
     /// </summary>
