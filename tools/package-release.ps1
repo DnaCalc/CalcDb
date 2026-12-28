@@ -7,7 +7,7 @@
     <OutDir>\CalcDb-v<Version>-win-x64\ with LICENSE, docs/release/v<Version>/*, and deterministic
     SHA256SUMS.txt, and writes <OutDir>\CalcDb-v<Version>-win-x64.zip.
 .PARAMETER Version
-    Release version string (default: "1.1.1").
+    Release version string (default: "1.2.1").
 .PARAMETER OutDir
     Destination directory for the assembled bundle folder and zip (default: <repoRoot>\release).
 .PARAMETER NativeDir
@@ -19,7 +19,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = '1.1.1',
+    [string]$Version = '1.2.1',
     [string]$OutDir = (Join-Path (Split-Path $PSScriptRoot -Parent) 'release'),
     [string]$NativeDir = '',
     [switch]$RefreshArtifacts
@@ -34,7 +34,7 @@ $licensePath = Join-Path $repoRoot 'LICENSE'
 $comProject = Join-Path $repoRoot 'src\CalcDb.Com\CalcDb.Com.csproj'
 
 if ($Version -notmatch '^((\d+\.\d+)\.\d+)([.-][0-9A-Za-z.-]+)?$') {
-    throw "Version '$Version' must be a semantic version such as '1.1.0'."
+    throw "Version '$Version' must be a semantic version such as '1.2.1'."
 }
 $numericVersion = $Matches[1]
 $majorMinor = $Matches[2]
