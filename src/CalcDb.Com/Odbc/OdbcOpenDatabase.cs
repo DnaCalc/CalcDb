@@ -325,6 +325,24 @@ internal sealed class OdbcOpenDatabase : ISqlSessionHost, IDisposable
                 return false;
             }
 
+            ulong pageCount = file.GetExtent() / (ulong)format.PageSize;
+            if (pageCount > LargeFileMode.LargeFileMaxPages)
+            {
+                sqlState = "HY000";
+                nativeError = -1028;
+                message = $"Database '{fullPath}' ({pageCount} pages) exceeds the 64 GiB RowLocator ceiling.";
+                return false;
+            }
+            if (!profile.IsLargeFileSealed && pageCount > LargeFileMode.StandardMaxPages && !isReadOnly)
+            {
+                // Astra C1 (LFM-OVER2G): never admit an unsealed oversized file for ordinary shared RW mutation.
+                refusalReason = "Refused.UnsealedOversizedRecovery";
+                sqlState = "HY000";
+                nativeError = -1028;
+                message = $"Cannot open unsealed oversized database '{fullPath}' ({pageCount} pages > {LargeFileMode.StandardMaxPages} without Page 0 0x80 seal; Astra C1 UnsealedOversizedRecovery) for shared read-write access.";
+                return false;
+            }
+
             // BUG-PEER-LOCK-ADMISSION (W-11/W-12/W-L6): shared writable ODBC opens MUST acquire a companion
             // .laccdb/.ldb lock slot before catalog bootstrap; shared read-only opens join when permitted and
             // continue without a lock file only when the directory/lock file is access-denied or write-protected.
@@ -338,9 +356,17 @@ internal sealed class OdbcOpenDatabase : ISqlSessionHost, IDisposable
             }
 
             DatabaseHeader header = DatabaseHeader.Decode(headerBytes, format);
-            ulong pageCount = file.GetExtent() / (ulong)format.PageSize;
+            ulong initialExtentLimit = profile.IsAce && (profile.IsLargeFileSealed || pageCount > LargeFileMode.StandardMaxPages)
+                ? LargeFileMode.LargeFileMaxExtentBytes
+                : LargeFileMode.StandardMaxExtentBytes;
             coordinator = OdbcPathCoordinator.Acquire(fullPath);
-            PageCache cache = file.CreateCache(format.PageSize, DefaultCachePages, coordinator.Locks, cipher, out encryptedFile);
+            PageCache cache = file.CreateCache(
+                format.PageSize,
+                DefaultCachePages,
+                coordinator.Locks,
+                cipher,
+                out encryptedFile,
+                extentPolicy: new FileExtentPolicy(initialExtentLimit));
             CatalogSnapshot? catalog = CatalogBootstrap.Open(cache, format, pageCount, out CatalogFailure? catFail, readProperties: true);
             if (catalog is null)
             {

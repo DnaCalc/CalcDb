@@ -148,10 +148,13 @@ public sealed class ComDatabaseSession : IPublicationTarget
             _nativeLocks = lockFile.CreateRangeAdapter("session", disposeLockFileWithAdapter: false);
         }
         Cache = cache;
+        ExtentPolicy = file.ExtentPolicy ?? new FileExtentPolicy(LargeFileMode.LargeFileMaxExtentBytes);
         Profile = profile;
         Header = header;
         _extentPages = pageCount;
         Catalog = catalog;
+        LargeFileAdmission = EvaluateLargeFileAdmission(cache, profile.Descriptor, catalog, pageCount);
+        SyncExtentPolicyFromAdmission(LargeFileAdmission, profile.Descriptor);
         ReadOnly = readOnly;
         ReadOnlyAtOpen = readOnly;
         Exclusive = exclusive;
@@ -264,6 +267,9 @@ public sealed class ComDatabaseSession : IPublicationTarget
 
     /// <summary>True when this shared session holds a live companion <c>.laccdb</c>/<c>.ldb</c> lock file.</summary>
     public bool HasExternalLockFile => !Exclusive && _lockFile is not null && _nativeLocks is not null;
+
+    /// <summary>Probe whether companion lock slot <paramref name="slot"/> is actively held by a CalcDb session (<c>0x6000_0100 + slot</c>, A-04 §4.3).</summary>
+    public bool IsSlotHeldByCalcDb(int slot) => _lockFile is { } lf && lf.IsSlotHeldByCalcDb(slot);
 
     /// <summary>
     /// Establish or join the database-wide page-level vs row-level locking mode sentinel on the companion
@@ -1285,11 +1291,20 @@ public sealed class ComDatabaseSession : IPublicationTarget
 
     public PageCache Cache { get; }
 
-    public FileProfile Profile { get; }
+    /// <summary>Live file-extent policy shared with this session's <see cref="FilePageSource"/> (A-04 §§6.2, 6.6).</summary>
+    public FileExtentPolicy ExtentPolicy { get; }
+
+    public FileProfile Profile { get; private set; }
 
     public FormatDescriptor Format => Profile.Descriptor;
 
-    public DatabaseHeader Header { get; }
+    public DatabaseHeader Header { get; private set; }
+
+    /// <summary>Current Large-File Mode admission state (<c>Standard</c>, <c>LargeCapable</c>, <c>LargeActive</c>, or <c>UnsealedOversizedRecovery</c>; A-04 §2.1, <c>Astra C1</c>).</summary>
+    public LargeFileAdmissionDecision LargeFileAdmission { get; private set; }
+
+    /// <summary>Lifecycle state from <see cref="LargeFileAdmission"/>.</summary>
+    public LargeFileState LargeFileState => LargeFileAdmission.State;
 
     /// <summary>The catalog as committed; read again after each published catalog change.</summary>
     public CatalogSnapshot Catalog { get; private set; }
@@ -1492,6 +1507,12 @@ public sealed class ComDatabaseSession : IPublicationTarget
         if (ReadOnly)
         {
             failure = $"the {_ownerLabel} was opened read-only";
+            return null;
+        }
+        if (LargeFileState == LargeFileState.UnsealedOversizedRecovery)
+        {
+            failure = LargeFileAdmission.FailureDetail
+                ?? $"the {_ownerLabel} is an unsealed oversized database (Astra C1 UnsealedOversizedRecovery); ordinary writes are refused until Page 0 bit 0x80 is explicitly sealed";
             return null;
         }
         if (!Exclusive && !HasExternalLockFile)
@@ -1882,6 +1903,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
                 if (diskPage0 is not null)
                 {
                     _lastObservedDiskPage0 = diskPage0;
+                    TryAdoptExternalLargeFileSealLocked(diskPage0, diskExtent);
                 }
                 if (_firstPendingExternalOsTickMs == 0)
                 {
@@ -2560,6 +2582,367 @@ public sealed class ComDatabaseSession : IPublicationTarget
     }
 
     /// <summary>
+    /// Re-evaluate <see cref="LargeFileAdmission"/> from Page 0, current <see cref="PageCount"/>, and committed
+    /// <see cref="Catalog"/> (<c>MSysDb.LvProp("CalcDbLargeMode")</c>) and synchronize <see cref="ExtentPolicy"/>.
+    /// </summary>
+    public void RefreshLargeFileAdmission()
+    {
+        LargeFileAdmissionDecision decision = EvaluateLargeFileAdmission(Cache, Format, Catalog, PageCount);
+        if (decision.Profile is not null)
+        {
+            Profile = decision.Profile;
+        }
+        LargeFileAdmission = decision;
+        SyncExtentPolicyFromAdmission(decision, Format);
+    }
+
+    /// <summary>
+    /// Execute the monotonic two-phase <c>LargeCapable -&gt; LargeActive</c> Page 0 seal transition
+    /// (<see cref="LargeFileSealStateMachine"/>, A-04 §4.3, <c>D-LARGE-3</c>, <c>Astra C1</c>, <c>Astra C2</c>)
+    /// on this live session. Acquires <c>0x6000_0003</c> on the companion lock file (when shared), upgrades the OS
+    /// database handle to <see cref="Admission.Exclusive"/> (<c>FILE_SHARE_NONE</c>), re-verifies file identity,
+    /// writes &amp; flushes Page 0 bit <c>0x80</c> alone, reopens shared access, and rebases <see cref="Cache"/>,
+    /// <see cref="Profile"/>, <see cref="Header"/>, <see cref="LargeFileAdmission"/>, and <see cref="ExtentPolicy"/>.
+    /// Returns <see cref="LargeFileSealOutcomeKind.ExclusiveDenied"/> (<c>DAO 3704</c>) with 0 bytes written if any
+    /// peer holds the database open.
+    /// </summary>
+    public LargeFileSealOutcome TrySealLargeFileMode(bool allowUnsealedOversizedRecoverySeal = false)
+    {
+        NativeGrant? sealMutex = null;
+        INativeRangeAdapter? mutexAdapter = null;
+        if (!Exclusive)
+        {
+            lock (_nativeLockGate)
+            {
+                if (_nativeLocks is { } adapter)
+                {
+                    NativeRangeAcquireResult res = adapter.Acquire(CreateLockFileRequest(
+                        CompanionLockOffsets.LargeFileSealMutexOffset,
+                        1UL,
+                        NativeLockMode.Exclusive));
+                    if (res.Granted && res.Grant is not null)
+                    {
+                        sealMutex = res.Grant;
+                        mutexAdapter = adapter;
+                    }
+                    else
+                    {
+                        return new LargeFileSealOutcome(
+                            LargeFileSealOutcomeKind.ExclusiveDenied,
+                            LargeFileSealState.AbortedBeforeSeal,
+                            Page0SealDurablyFlushed: false,
+                            RequiresQuarantine: false,
+                            new MutationError(MutationError.ExclusiveAccessRequired, MutationErrorSource.Database),
+                            "Another CalcDb session currently holds the Phase 1 Page 0 seal coordination mutex (0x6000_0003).",
+                            [LargeFileSealState.Idle, LargeFileSealState.AcquiringExclusive, LargeFileSealState.AbortedBeforeSeal]);
+                    }
+                }
+            }
+        }
+
+        try
+        {
+            var ops = new SessionLargeFileSealOperations(this);
+            var sm = new LargeFileSealStateMachine(Format);
+            LargeFileSealOutcome outcome = sm.Execute(ops, allowUnsealedOversizedRecoverySeal);
+            // Gate 4 Finding #3: quarantine and close ordinary PageCache admission whenever seal flush durability
+            // is uncertain, post-seal reopen/rebase failed, or the underlying SessionFile handle was poisoned.
+            if (outcome.RequiresQuarantine
+                || outcome.Kind is LargeFileSealOutcomeKind.SharedReopenFailedAfterSeal or LargeFileSealOutcomeKind.RebaseFailedAfterSeal
+                || _file is { IsPoisoned: true })
+            {
+                QuarantineUnresolvedRecovery(
+                    outcome.Detail
+                    ?? "Page 0 Large-File Mode seal left the session handle poisoned or in an unresolved recovery state.");
+            }
+            return outcome;
+        }
+        finally
+        {
+            if (sealMutex is not null && mutexAdapter is not null)
+            {
+                mutexAdapter.Release(sealMutex);
+            }
+        }
+    }
+
+    private static LargeFileAdmissionDecision EvaluateLargeFileAdmission(
+        PageCache cache,
+        FormatDescriptor format,
+        CatalogSnapshot catalog,
+        ulong pageCount)
+    {
+        using PagePin? pin0 = cache.Pin(0).Pin;
+        if (pin0 is null)
+        {
+            return new LargeFileAdmissionDecision(
+                LargeFileState.Standard,
+                null,
+                ProfileRefusal.TooShort,
+                AllowsSharedReadWrite: false,
+                AllowsReadOnlyInspection: false,
+                AllowsExclusiveRecoveryAndSeal: false,
+                EffectiveMaxPages: 0,
+                FailureDetail: "Page 0 could not be read from cache.");
+        }
+        bool hasLargeProp = LargeFileProperty.TryRead(catalog, new PageSource(cache), format, out bool? enabled, out _)
+            && enabled == true;
+        return LargeFileAdmissionPolicy.Evaluate(pin0.Bytes, pageCount, hasLargeProp, format);
+    }
+
+    private void SyncExtentPolicyFromAdmission(LargeFileAdmissionDecision decision, FormatDescriptor format)
+    {
+        ulong targetBytes = decision.State is LargeFileState.LargeActive or LargeFileState.UnsealedOversizedRecovery
+            ? LargeFileMode.LargeFileMaxExtentBytes
+            : Math.Max(LargeFileMode.StandardMaxExtentBytes, decision.EffectiveMaxPages * (ulong)format.PageSize);
+        if (targetBytes > ExtentPolicy.CurrentMaxExtentBytes || decision.State == LargeFileState.Standard)
+        {
+            ExtentPolicy.CurrentMaxExtentBytes = targetBytes;
+        }
+    }
+
+    private void TryAdoptExternalLargeFileSealLocked(byte[] diskPage0, ulong diskExtentPages)
+    {
+        if (ProfileSelector.Select(diskPage0, out FileProfile? updatedProfile, Format) == ProfileRefusal.None
+            && updatedProfile is { IsAce: true }
+            && (updatedProfile.IsLargeFileSealed != Profile.IsLargeFileSealed || diskExtentPages > LargeFileMode.StandardMaxPages))
+        {
+            Profile = updatedProfile;
+            if (DatabaseHeader.TryDecode(diskPage0, Format, out DatabaseHeader? updatedHeader, out _) && updatedHeader is not null)
+            {
+                Header = updatedHeader;
+            }
+            bool hadProp = LargeFileAdmission.State == LargeFileState.LargeCapable
+                || (LargeFileAdmission.State == LargeFileState.LargeActive && !LargeFileAdmission.MissingLargeModeProperty);
+            LargeFileAdmission = LargeFileAdmissionPolicy.Evaluate(diskPage0, Math.Max(_extentPages, diskExtentPages), hadProp, Format);
+            SyncExtentPolicyFromAdmission(LargeFileAdmission, Format);
+        }
+    }
+
+    private sealed class SessionLargeFileSealOperations(ComDatabaseSession session) : ILargeFileSealOperations
+    {
+        private byte[]? _preSealDiskPage0;
+        private byte[]? _sealedPage0;
+        private ulong _verifiedExtentPages;
+        private bool _verifiedHasLargeProp;
+        private bool _swappedFromShared;
+
+        public bool TryQuiesce(out FileIdentity baselineIdentity, out string? failure)
+        {
+            if (session._recoveryQuarantineReason is { } quarantine)
+            {
+                baselineIdentity = new FileIdentity(string.Empty, string.Empty, "none");
+                failure = quarantine;
+                return false;
+            }
+            if (session._file is not { } file)
+            {
+                baselineIdentity = new FileIdentity(string.Empty, string.Empty, "none");
+                failure = $"The {session._ownerLabel} is closed.";
+                return false;
+            }
+            if (session.ReadOnly)
+            {
+                baselineIdentity = new FileIdentity(string.Empty, string.Empty, "none");
+                failure = $"Cannot seal a read-only {session._ownerLabel}.";
+                return false;
+            }
+            baselineIdentity = file.Identity;
+            failure = null;
+            return true;
+        }
+
+        public ExclusiveAcquireResult AcquireExclusive()
+        {
+            if (session._file is not { } file)
+            {
+                return ExclusiveAcquireResult.Error($"The {session._ownerLabel} is closed.");
+            }
+            if (session._fileCoordinator is { } coord && coord.HasOtherRegisteredSession(session))
+            {
+                return ExclusiveAcquireResult.PeerBusy("Another in-process session holds the database open (DAO 3704).");
+            }
+            return file.TryAcquireExclusiveForSeal(out _swappedFromShared);
+        }
+
+        public bool TryVerifyExclusiveIdentityAndReadState(
+            out FileIdentity exclusiveIdentity,
+            out byte[] page0,
+            out ulong extentPages,
+            out bool hasLargeModeProperty,
+            out string? failure)
+        {
+            page0 = new byte[session.Format.PageSize];
+            extentPages = 0;
+            hasLargeModeProperty = false;
+            if (session._file is not { } file)
+            {
+                exclusiveIdentity = new FileIdentity(string.Empty, string.Empty, "none");
+                failure = $"The {session._ownerLabel} is closed.";
+                return false;
+            }
+
+            exclusiveIdentity = file.ActiveHandleIdentity;
+            extentPages = file.GetExtent() / (ulong)session.Format.PageSize;
+            TransferReceipt read0 = file.ReadAt(0, page0);
+            if (read0.Status != TransferStatus.Complete || read0.ProvenPrefixBytes < (ulong)page0.Length)
+            {
+                failure = $"Failed to read Page 0 under exclusive seal admission (status={read0.Status}).";
+                return false;
+            }
+
+            // Gate 4 Finding #4: probe authoritative MSysDb.LvProp("CalcDbLargeMode") through a dedicated 64 GiB
+            // FilePageSource (never session._encryptedFile, whose ExtentPolicy may still be StandardMaxExtentBytes),
+            // wrapping with a non-disposed EncryptedDatabaseFile only when an active page cipher transforms page 1+.
+            var baseProbe = new FilePageSource(file, (uint)session.Format.PageSize, LargeFileMode.LargeFileMaxPageNumber, LargeFileMode.LargeFileMaxExtentBytes);
+            IPageSource probeSource = session._encryptedFile is { ActiveCipher: { } cipher } && cipher.Transforms(1)
+                ? new EncryptedDatabaseFile(file, baseProbe, session.Format.PageSize, cipher)
+                : baseProbe;
+            var probeCache = new PageCache(probeSource, file.Incarnation, session.Format.PageSize, 64);
+            probeCache.NoteExtent(extentPages);
+            hasLargeModeProperty = LargeFileProperty.TryRead(probeCache, session.Format, extentPages, out bool? enabled, out _)
+                && enabled == true;
+
+            _preSealDiskPage0 = page0;
+            _verifiedExtentPages = extentPages;
+            _verifiedHasLargeProp = hasLargeModeProperty;
+            failure = null;
+            return true;
+        }
+
+        public SealFlushResult WriteAndFlushSealedPage0(ReadOnlySpan<byte> sealedPage0)
+        {
+            if (session._file is not { } file)
+            {
+                return SealFlushResult.WriteFailed($"The {session._ownerLabel} is closed.");
+            }
+            byte[] copy = sealedPage0.ToArray();
+            TransferReceipt written = file.WriteAt(0, copy);
+            if (written.Status != TransferStatus.Complete || written.ProvenPrefixBytes < (ulong)copy.Length)
+            {
+                return written.ProvenPrefixBytes == 0
+                    ? SealFlushResult.WriteFailed($"Page 0 seal write failed before bytes were submitted (status={written.Status}, Win32={written.NativeError}).")
+                    : SealFlushResult.Uncertain($"Page 0 seal write partially completed ({written.ProvenPrefixBytes}/{copy.Length} bytes); on-disk state uncertain.");
+            }
+            FileOperationResult flushed = file.Flush();
+            if (!flushed.Succeeded)
+            {
+                return SealFlushResult.Uncertain($"Page 0 seal FlushFileBuffers failed (Win32={flushed.NativeError}); on-disk durability uncertain.");
+            }
+            _sealedPage0 = copy;
+            return SealFlushResult.Ok();
+        }
+
+        public bool TryReopenShared(out string? failure)
+        {
+            if (session._file is not { } file)
+            {
+                failure = $"The {session._ownerLabel} is closed.";
+                return false;
+            }
+            if (!_swappedFromShared)
+            {
+                failure = null;
+                return true;
+            }
+            _swappedFromShared = false;
+            return file.TryFinishExclusiveSealAndReopenShared(out failure);
+        }
+
+        public bool TryRebaseFreshBase(out string? failure)
+        {
+            if (session._file is not { } file)
+            {
+                failure = $"The {session._ownerLabel} is closed.";
+                return false;
+            }
+            byte[] page0 = _sealedPage0 ?? new byte[session.Format.PageSize];
+            if (_sealedPage0 is null)
+            {
+                TransferReceipt read0 = file.ReadAt(0, page0);
+                if (read0.Status != TransferStatus.Complete || read0.ProvenPrefixBytes < (ulong)page0.Length)
+                {
+                    failure = "Failed to reload sealed Page 0 during rebase.";
+                    return false;
+                }
+            }
+            session.ExtentPolicy.CurrentMaxExtentBytes = LargeFileMode.LargeFileMaxExtentBytes;
+            bool extentGrew = _verifiedExtentPages > session._extentPages;
+            session._extentPages = Math.Max(session._extentPages, _verifiedExtentPages);
+            session.Cache.NoteExtent(session._extentPages);
+
+            // Gate 4 Finding #2: refresh ALL clean cached frames (not only Page 0) and check the receipt before
+            // advancing the Page 0 baseline so external peer writes to pages 1..N are never masked.
+            ExternalInvalidationReceipt receipt = session.Cache.RefreshFromFile(pages: null);
+            if (receipt.SessionClosed || receipt.SkippedActiveLoadPages.Count > 0)
+            {
+                failure = receipt.SessionClosed
+                    ? "Page cache closed while rebasing fresh base after Page 0 seal."
+                    : $"Page cache skipped {receipt.SkippedActiveLoadPages.Count} active-load page(s) while rebasing after Page 0 seal.";
+                return false;
+            }
+
+            bool nonSealPage0Changed = false;
+            lock (session._externalRefreshGate)
+            {
+                if (session._lastObservedDiskPage0 is { Length: >= 21 } prevPage0
+                    && _preSealDiskPage0 is { Length: >= 21 } preSealPage0)
+                {
+                    nonSealPage0Changed = !prevPage0.AsSpan(0, 20).SequenceEqual(preSealPage0.AsSpan(0, 20))
+                        || ((prevPage0[20] & 0x7F) != (preSealPage0[20] & 0x7F))
+                        || !prevPage0.AsSpan(21).SequenceEqual(preSealPage0.AsSpan(21));
+                }
+            }
+
+            if (extentGrew || nonSealPage0Changed)
+            {
+                if (CatalogBootstrap.Open(session.Cache, session.Format, session.PageCount, out CatalogFailure? catFailure, readProperties: true) is not { } reloadedCatalog)
+                {
+                    failure = $"Failed to reload catalog while rebasing after Page 0 seal ({catFailure}).";
+                    return false;
+                }
+                session.Catalog = reloadedCatalog;
+                session._queries = null;
+                session._queriesFailure = null;
+                session._relationships = null;
+                session._checkConstraints = null;
+                session._relationshipContext = null;
+            }
+
+            if (ProfileSelector.Select(page0, out FileProfile? updatedProfile, session.Format) == ProfileRefusal.None
+                && updatedProfile is not null)
+            {
+                session.Profile = updatedProfile;
+            }
+            if (DatabaseHeader.TryDecode(page0, session.Format, out DatabaseHeader? updatedHeader, out _) && updatedHeader is not null)
+            {
+                session.Header = updatedHeader;
+            }
+            session.LargeFileAdmission = LargeFileAdmissionPolicy.Evaluate(page0, session._extentPages, _verifiedHasLargeProp, session.Format);
+            session.SyncExtentPolicyFromAdmission(session.LargeFileAdmission, session.Format);
+            lock (session._externalRefreshGate)
+            {
+                session._lastObservedDiskPage0 = page0;
+                if (file.LastLocalWriteUtc > session._lastObservedDiskWriteUtc)
+                {
+                    session._lastObservedDiskWriteUtc = file.LastLocalWriteUtc;
+                }
+            }
+            failure = null;
+            return true;
+        }
+
+        public void ReleaseExclusiveIfHeld()
+        {
+            if (_swappedFromShared && session._file is { } file)
+            {
+                _swappedFromShared = false;
+                file.ReleaseExclusiveSealIfHeld();
+            }
+        }
+    }
+
+    /// <summary>
     /// Reload the committed catalog after a published catalog change, grow the tracked extent, notify the owner, and
     /// invalidate cached edit contexts so subsequent lookups recompile against the updated TableDef and relationships
     /// (deferring disposal of semantics still held by live open recordsets until session close).
@@ -2573,6 +2956,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
             return "the catalog cannot be read after the catalog change: " + failure;
         }
         Catalog = catalog;
+        RefreshLargeFileAdmission();
         _fileCoordinator?.RecordCatalogChange(this, previous, catalog, Format);
         _queries = null;
         _queriesFailure = null;
@@ -3867,7 +4251,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
         // reports tableDefMissing = true while held TableDef/QueryDef descriptors stay untouched.
         if (hasPendingExternal || HasPendingExternalCatalogWrites())
         {
-            IPageSource diskSource = _encryptedFile ?? (IPageSource)new FilePageSource(file, (uint)Format.PageSize, 0xFFFFFF, uint.MaxValue);
+            IPageSource diskSource = _encryptedFile ?? (IPageSource)new FilePageSource(file, (uint)Format.PageSize, LargeFileMode.LargeFileMaxPageNumber, ExtentPolicy);
             var probeCache = new PageCache(diskSource, file.Incarnation, Format.PageSize, 32);
             if (CatalogBootstrap.Open(probeCache, Format, PageCount, out _, readProperties: false) is { } diskCatalog)
             {

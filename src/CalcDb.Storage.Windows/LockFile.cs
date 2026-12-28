@@ -47,11 +47,43 @@ public sealed class LockFile : ICompanionLockFile
     /// <summary>Length in bytes of an ACE 16 <c>dbDenyRead</c> / DDL exclusive table lock (<c>257</c>; <c>II-09 §20</c>, <c>P0.7</c>).</summary>
     public const ulong TableExclusiveRangeLength = CompanionLockOffsets.TableExclusiveRangeLength;
 
+    /// <summary>Split-band page threshold (<c>524,288</c>; A-04 §4.3, <c>D-LARGE-4</c>).</summary>
+    public const ulong HighBandThresholdPage = CompanionLockOffsets.HighBandThresholdPage;
+
+    /// <summary>Maximum lockable 0-based page number (<c>16,777,215 = 0x00FF_FFFF</c>; A-04 §4.3).</summary>
+    public const ulong MaxLockablePageNumber = CompanionLockOffsets.MaxLockablePageNumber;
+
+    /// <summary>Transient exclusive Phase 1 seal coordination mutex (<c>0x6000_0003</c>; A-04 §4.3).</summary>
+    public const ulong LargeFileSealMutexOffset = CompanionLockOffsets.LargeFileSealMutexOffset;
+
+    /// <summary>Per-slot CalcDb identity sentinel base (<c>0x6000_0100 + slot</c>; A-04 §4.3).</summary>
+    public const ulong CalcDbIdentitySentinelBase = CompanionLockOffsets.CalcDbIdentitySentinelBase;
+
+    /// <summary>64-bit high-band page/row lock base (<c>0x0001_0000_0000</c>; A-04 §4.3).</summary>
+    public const ulong PageLockHighBandBase = CompanionLockOffsets.PageLockHighBandBase;
+
+    /// <summary>64-bit high-band table-open read lock base (<c>0x0005_0000_0000</c>; A-04 §4.3).</summary>
+    public const ulong TableReadLockHighBandBase = CompanionLockOffsets.TableReadLockHighBandBase;
+
+    /// <summary>64-bit high-band table-open write-intent lock base (<c>0x0007_0000_0000</c>; A-04 §4.3).</summary>
+    public const ulong TableWriteIntentLockHighBandBase = CompanionLockOffsets.TableWriteIntentLockHighBandBase;
+
+    /// <summary>64-bit high-band <c>dbDenyWrite</c> table lock base (<c>0x0009_0000_0000</c>; A-04 §4.3).</summary>
+    public const ulong TableDenyWriteLockHighBandBase = CompanionLockOffsets.TableDenyWriteLockHighBandBase;
+
     public const int RecordBytes = CompanionLockOffsets.RecordBytes;
     public const int NameBytes = CompanionLockOffsets.NameBytes;
 
     /// <summary>The slots a session may take; the observed protocol counts from 1 and has no observed upper bound.</summary>
     public const int MaxSlots = CompanionLockOffsets.MaxSlots;
+
+    private const int MaxSealWaitRetries = 32;
+
+    public static bool IsHighBandPage(ulong pageNumber) =>
+        CompanionLockOffsets.IsHighBandPage(pageNumber);
+
+    public static ulong CalcDbIdentitySentinelOffset(int slot) =>
+        CompanionLockOffsets.CalcDbIdentitySentinelOffset(slot);
 
     public static ulong RowLockModeMarkerOffset(int slot) =>
         CompanionLockOffsets.RowLockModeMarkerOffset(slot);
@@ -76,15 +108,17 @@ public sealed class LockFile : ICompanionLockFile
 
     private readonly WindowsFile _file;
     private readonly LockReceipt _slotLock;
+    private readonly LockReceipt _identitySentinelLock;
     private int _disposed;
 
     [SupportedOSPlatform("windows")]
-    private LockFile(string path, WindowsFile file, int slot, LockReceipt slotLock)
+    private LockFile(string path, WindowsFile file, int slot, LockReceipt slotLock, LockReceipt identitySentinelLock)
     {
         Path = path;
         _file = file;
         Slot = slot;
         _slotLock = slotLock;
+        _identitySentinelLock = identitySentinelLock;
     }
 
     public string Path { get; }
@@ -316,6 +350,28 @@ public sealed class LockFile : ICompanionLockFile
         return false;
     }
 
+    /// <inheritdoc />
+    [SupportedOSPlatform("windows")]
+    public bool IsSlotHeldByCalcDb(int slot)
+    {
+        if (Volatile.Read(ref _disposed) != 0 || slot < 1 || slot > MaxSlots)
+        {
+            return false;
+        }
+        if (slot == Slot)
+        {
+            return true;
+        }
+        ulong offset = CalcDbIdentitySentinelOffset(slot);
+        LockReceipt probe = _file.Lock(offset, 1, exclusive: false, failImmediately: true);
+        if (probe.Outcome == LockOutcome.Granted)
+        {
+            _file.Unlock(probe);
+            return false;
+        }
+        return probe.Outcome == LockOutcome.Denied;
+    }
+
     /// <summary>
     /// Delete an orphaned companion <c>.laccdb</c>/<c>.ldb</c> lock file beside <paramref name="databasePath"/>
     /// only when it exists and no other handle has it open (verified via <see cref="Admission.Exclusive"/>),
@@ -353,8 +409,11 @@ public sealed class LockFile : ICompanionLockFile
     }
 
     /// <summary>
-    /// Join the database's lock file: open or create it, take the first slot whose lock byte is free, and write this
-    /// session's record there. Null with the Win32 error when the file cannot be opened or written, or no slot is free.
+    /// Join the database's lock file: open or create it, wait briefly across any transient Phase 1
+    /// <c>0x6000_0003</c> seal serialization, take the first slot whose CalcDb identity sentinel
+    /// (<c>0x6000_0100 + slot</c>) and ACE slot byte (<c>0x1000_0000 + slot</c>) are both free (acquiring the
+    /// identity sentinel BEFORE the slot lock per A-04 §4.3), and write this session's record there.
+    /// Null with the Win32 error when the file cannot be opened or written, or no slot is free.
     /// </summary>
     [SupportedOSPlatform("windows")]
     public static LockFile? Join(string databasePath, string computerName, string userName, out int? nativeError)
@@ -367,23 +426,56 @@ public sealed class LockFile : ICompanionLockFile
             nativeError = opened.NativeError;
             return null;
         }
+
+        // A-04 §4.3, T-LARGE-18: bounded retry across transient Phase 1 0x6000_0003 seal serialization.
+        for (int waitAttempt = 0; waitAttempt < MaxSealWaitRetries; waitAttempt++)
+        {
+            LockReceipt sealProbe = file.Lock(LargeFileSealMutexOffset, 1, exclusive: false, failImmediately: true);
+            if (sealProbe.Outcome == LockOutcome.Granted)
+            {
+                file.Unlock(sealProbe);
+                break;
+            }
+            if (sealProbe.Outcome != LockOutcome.Denied)
+            {
+                break;
+            }
+            if (waitAttempt < 4)
+            {
+                Thread.Yield();
+            }
+            else
+            {
+                Thread.Sleep(1);
+            }
+        }
+
         for (int slot = 1; slot <= MaxSlots; slot++)
         {
+            // A-04 §4.3: acquire per-slot CalcDb identity sentinel (0x6000_0100 + slot) BEFORE slot lock (0x1000_0000 + slot).
+            LockReceipt identityReceipt = file.Lock(CalcDbIdentitySentinelOffset(slot), 1, exclusive: true, failImmediately: true);
+            if (identityReceipt.Outcome != LockOutcome.Granted)
+            {
+                continue;
+            }
             LockReceipt receipt = file.Lock(SlotLockBase + (ulong)slot, 1, exclusive: true, failImmediately: true);
             if (receipt.Outcome != LockOutcome.Granted)
             {
+                file.Unlock(identityReceipt);
                 continue;
             }
             byte[] record = Record(computerName, userName);
             TransferReceipt written = file.WriteAt((ulong)((slot - 1) * RecordBytes), record);
             if (written.Status != TransferStatus.Complete)
             {
+                // Strict unlock order (A-04 §4.3): unlock 0x1000_0000 + slot BEFORE 0x6000_0100 + slot.
                 file.Unlock(receipt);
+                file.Unlock(identityReceipt);
                 file.Dispose();
                 nativeError = written.NativeError ?? -1;
                 return null;
             }
-            return new LockFile(path, file, slot, receipt);
+            return new LockFile(path, file, slot, receipt, identityReceipt);
         }
         file.Dispose();
         nativeError = -1;
@@ -395,7 +487,8 @@ public sealed class LockFile : ICompanionLockFile
         CompanionLockOffsets.EncodeSlotRecord(computerName, userName);
 
     /// <summary>
-    /// Leave: release the slot lock and close; when no other slot is held, delete the file, as the last ACE session does.
+    /// Leave: release the slot lock BEFORE the per-slot CalcDb identity sentinel (strict A-04 §4.3 / T-LARGE-18
+    /// unlock order) and close; when no other slot is held, delete the file, as the last ACE session does.
     /// A file that cannot be deleted (another opener holds it) is left in place.
     /// </summary>
     [SupportedOSPlatform("windows")]
@@ -406,6 +499,7 @@ public sealed class LockFile : ICompanionLockFile
             return;
         }
         _file.Unlock(_slotLock);
+        _file.Unlock(_identitySentinelLock);
         bool othersHold = false;
         for (int slot = 1; slot <= MaxSlots && !othersHold; slot++)
         {

@@ -186,7 +186,8 @@ internal sealed unsafe class OleDbDataSourceObject : ComObject
         }
 
         // r-oledb-odbc/error-open-failures (fd, fe): external ISAM Extended Properties (Excel/Text) are not Access files -> E_FAIL.
-        if (!string.IsNullOrWhiteSpace(_properties.ProviderString))
+        // Strip benign ;CalcDbLargeFile=1|0 tokens cleanly on open connection strings (A-04 §3.1, W-13/large-file-com-and-lock).
+        if (!string.IsNullOrWhiteSpace(StripCalcDbLargeFileTokens(_properties.ProviderString)))
         {
             LastRefusalReason = "NotModelled.OleDbExtendedProperties";
             return OleDbHResults.E_FAIL;
@@ -277,6 +278,24 @@ internal sealed unsafe class OleDbDataSourceObject : ComObject
                 return OleDbHResults.DB_SEC_E_AUTH_FAILED;
             }
 
+            ulong pageCount = file.GetExtent() / (ulong)format.PageSize;
+            if (pageCount > LargeFileMode.LargeFileMaxPages)
+            {
+                OleDbErrorPublisher.PublishSingle(OleDbHResults.E_FAIL, OleDbIids.IDBInitialize, $"Database '{fullPath}' ({pageCount} pages) exceeds the 64 GiB RowLocator ceiling.", clsid: IdentityInfo.Clsid);
+                return OleDbHResults.E_FAIL;
+            }
+            if (!profile.IsLargeFileSealed && pageCount > LargeFileMode.StandardMaxPages && !isReadOnly && (!isExclusive || !profile.IsAce))
+            {
+                // Astra C1 (LFM-OVER2G): never admit an unsealed oversized file for ordinary shared RW mutation.
+                LastRefusalReason = "Refused.UnsealedOversizedRecovery";
+                OleDbErrorPublisher.PublishSingle(
+                    OleDbHResults.E_FAIL,
+                    OleDbIids.IDBInitialize,
+                    $"Cannot open unsealed oversized database '{fullPath}' ({pageCount} pages > {LargeFileMode.StandardMaxPages} without Page 0 0x80 seal; Astra C1 UnsealedOversizedRecovery) for shared read-write access.",
+                    clsid: IdentityInfo.Clsid);
+                return OleDbHResults.E_FAIL;
+            }
+
             // BUG-PEER-LOCK-ADMISSION (W-11/W-12/W-L5): shared writable OLE DB opens MUST acquire a companion
             // .laccdb/.ldb lock slot before catalog bootstrap; shared read-only opens join when permitted and
             // continue without a lock file only when the directory/lock file is access-denied or write-protected.
@@ -296,9 +315,17 @@ internal sealed unsafe class OleDbDataSourceObject : ComObject
             }
 
             DatabaseHeader header = DatabaseHeader.Decode(headerBytes, format);
-            ulong pageCount = file.GetExtent() / (ulong)format.PageSize;
+            ulong initialExtentLimit = profile.IsAce && (profile.IsLargeFileSealed || pageCount > LargeFileMode.StandardMaxPages)
+                ? LargeFileMode.LargeFileMaxExtentBytes
+                : LargeFileMode.StandardMaxExtentBytes;
             var locks = new LocalLockManager();
-            PageCache cache = file.CreateCache(format.PageSize, DefaultCachePages, locks: locks, cipher, out encryptedFile);
+            PageCache cache = file.CreateCache(
+                format.PageSize,
+                DefaultCachePages,
+                locks: locks,
+                cipher,
+                out encryptedFile,
+                extentPolicy: new FileExtentPolicy(initialExtentLimit));
             CatalogSnapshot? catalog = CatalogBootstrap.Open(cache, format, pageCount, out _, readProperties: true);
             if (catalog is null)
             {
@@ -375,6 +402,34 @@ internal sealed unsafe class OleDbDataSourceObject : ComObject
             return HResults.E_UNEXPECTED;
         }
         return OleDbSessionObject.Create(this, outer, iid, sessionOut);
+    }
+
+    private static string StripCalcDbLargeFileTokens(string providerString)
+    {
+        if (string.IsNullOrWhiteSpace(providerString))
+        {
+            return string.Empty;
+        }
+        List<string>? remaining = null;
+        foreach (string rawToken in providerString.Split(';', StringSplitOptions.RemoveEmptyEntries))
+        {
+            string token = rawToken.Trim();
+            if (token.Length == 0)
+            {
+                continue;
+            }
+            int eq = token.IndexOf('=');
+            if (eq > 0 && token[..eq].Trim().Equals("CalcDbLargeFile", StringComparison.OrdinalIgnoreCase))
+            {
+                string val = token[(eq + 1)..].Trim();
+                if (val is "0" or "1")
+                {
+                    continue;
+                }
+            }
+            (remaining ??= []).Add(token);
+        }
+        return remaining is null ? string.Empty : string.Join(';', remaining);
     }
 
     protected override void OnFinalRelease()
