@@ -21968,7 +21968,7 @@ public sealed partial class SchemaWriter
             {
                 tdefDropDelta = new BytePatch(0, BuildSameTxnDroppedTableDefPage(plan.MapPage));
             }
-            else if (p.Overlay.ChangedPages.Contains(plan.Table.FirstPage))
+            else if (p.Overlay.ContainsChangedPage(plan.Table.FirstPage))
             {
                 // evidence/r-q94-ready-gate/txn-ddl-begintrans-commit-rollback-accdb-mdb (12304ba162.a1 accdb-after-commit page 46,
                 // mdb-after-commit page 23): dropping an existing persisted table whose TDEF was edited earlier in the same
