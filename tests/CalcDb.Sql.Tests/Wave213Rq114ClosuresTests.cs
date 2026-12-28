@@ -161,6 +161,12 @@ public sealed class Wave213Rq114ClosuresTests
         SavedQuery saved = Assert.Single(queries!.Queries, q => q.Entry.Id == createdId);
         Assert.Equal(expectedFamily, saved.Family);
 
+        // Wave 214 Track 1: QuerySql.Render itself renders all 12 r-q114 shapes (used by SchemaCatalogMetadata, ADO, ODBC)
+        // identically to QueryDefinitionCompiler.RenderSql.
+        RenderedSql catalogRendered = QuerySql.Render(saved);
+        Assert.Null(catalogRendered.NotModelled);
+        Assert.Equal(expectedRenderedSql, catalogRendered.Text);
+
         RenderedSql rendered = QueryDefinitionCompiler.RenderSql(saved);
         Assert.Null(rendered.NotModelled);
         Assert.Equal(expectedRenderedSql, rendered.Text);
@@ -170,6 +176,7 @@ public sealed class Wave213Rq114ClosuresTests
     [InlineData("SELECT *, t.ID + 1 AS X FROM T1 AS t", "NotModelled.QueryDefMixedStar")]
     [InlineData("SELECT s.ID FROM ((SELECT ID FROM T1) AS s INNER JOIN T2 ON s.ID = T2.ID) INNER JOIN T3 ON T2.ID = T3.ID", "NotModelled.QueryDefSubquery")]
     [InlineData("SELECT DISTINCT s.ID, T2.B FROM (SELECT ID FROM T1 WHERE V > 0) AS s INNER JOIN T2 ON s.ID = T2.ID", "NotModelled.QueryDefSubquery")]
+    [InlineData("SELECT s1.ID, s2.B FROM (SELECT ID FROM T1) AS s1 INNER JOIN (SELECT ID, B FROM T2) AS s2 ON s1.ID = s2.ID", "NotModelled.QueryDefSubquery")]
     public void QueryDefComplexShapes_unrecorded_neighbours_stay_refused(string sql, string expectedNotModelled)
     {
         QueryDefinitionCompilation compiled = QueryDefinitionCompiler.Compile(sql);
@@ -216,5 +223,78 @@ public sealed class Wave213Rq114ClosuresTests
         Assert.True(cur.Read(1, out NativeVariant c1, out SqlFailure? f1), f1?.ToString());
         Assert.Equal(16, c0.Int64);
         Assert.Equal(32768, c1.Int64);
+    }
+
+    [Fact]
+    public void QuerySql_Render_refuses_unrecorded_rq114_neighbors()
+    {
+        using WritableSqlFixture db = CreateFreshAccdb();
+        Assert.True(ActionExecutor.Execute("CREATE TABLE T1 (ID LONG CONSTRAINT PK_T1 PRIMARY KEY, V LONG)", db, 128).Succeeded);
+        Assert.True(ActionExecutor.Execute("CREATE TABLE T2 (ID LONG CONSTRAINT PK_T2 PRIMARY KEY, B LONG)", db, 128).Succeeded);
+
+        SchemaWriter? writer = db.OpenSchemaWriter(out string? writerFail);
+        Assert.True(writer is not null, writerFail);
+        ulong nowBits = db.NowDateBits();
+
+        static QueryRow Row(byte attr, string? expr = null, short? flag = null, string? n1 = null, string? n2 = null, byte ord = 1) =>
+            new(default, 0, attr, expr, flag, null, n1, n2, [0, 0, 0, ord]);
+
+        // Unrecorded neighbor 1: UPDATE with RIGHT JOIN (only INNER/LEFT JOIN without DISTINCTROW is observed in r-q114).
+        QueryRow[] updRightRows =
+        [
+            Row(QueryAttributes.Start, flag: 0),
+            Row(QueryAttributes.End),
+            Row(QueryAttributes.Type, flag: 48),
+            Row(QueryAttributes.Source, n1: "T1", ord: 1),
+            Row(QueryAttributes.Source, n1: "T2", ord: 2),
+            Row(QueryAttributes.Output, expr: "T2.B", flag: 0, n2: "T1.V"),
+            Row(QueryAttributes.Join, expr: "T1.ID = T2.ID", flag: 3, n1: "T1", n2: "T2"),
+        ];
+        SchemaOutcome o1 = writer!.CreateQueryDef(db.Workspace, new CreateQueryDefRequest("QUpdRight", QueryFamily.Update, updRightRows), nowBits, nowBits, out int id1);
+        Assert.True(o1.Succeeded, o1.Refused?.NotWritten);
+        db.OnSchemaPublished(o1.ExtentPages);
+
+        // Unrecorded neighbor 2: SELECT with derived-table source inside a LEFT JOIN (only INNER JOIN is observed in r-q114).
+        QueryRow[] derivedLeftRows =
+        [
+            Row(QueryAttributes.Start, flag: 0),
+            Row(QueryAttributes.End),
+            Row(QueryAttributes.Source, expr: "SELECT ID FROM T1", flag: 0, n2: "s", ord: 1),
+            Row(QueryAttributes.Source, n1: "T2", ord: 2),
+            Row(QueryAttributes.Output, expr: "s.ID", flag: 0),
+            Row(QueryAttributes.Join, expr: "s.ID = T2.ID", flag: 2, n1: "s", n2: "T2"),
+        ];
+        writer = db.OpenSchemaWriter(out writerFail);
+        Assert.True(writer is not null, writerFail);
+        SchemaOutcome o2 = writer!.CreateQueryDef(db.Workspace, new CreateQueryDefRequest("QSubqLeft", QueryFamily.Select, derivedLeftRows), nowBits, nowBits, out int id2);
+        Assert.True(o2.Succeeded, o2.Refused?.NotWritten);
+        db.OnSchemaPublished(o2.ExtentPages);
+
+        // Unrecorded neighbor 3: SELECT DISTINCT with mixed * and expression (only plain Options=Star is observed).
+        QueryRow[] distinctMixedStarRows =
+        [
+            Row(QueryAttributes.Start, flag: 0),
+            Row(QueryAttributes.End),
+            Row(QueryAttributes.Options, flag: 3),
+            Row(QueryAttributes.Source, n1: "T1"),
+            Row(QueryAttributes.Output, expr: "ID + 1", flag: 0, n1: "X"),
+        ];
+        writer = db.OpenSchemaWriter(out writerFail);
+        Assert.True(writer is not null, writerFail);
+        SchemaOutcome o3 = writer!.CreateQueryDef(db.Workspace, new CreateQueryDefRequest("QDistinctStar", QueryFamily.Select, distinctMixedStarRows), nowBits, nowBits, out int id3);
+        Assert.True(o3.Succeeded, o3.Refused?.NotWritten);
+        db.OnSchemaPublished(o3.ExtentPages);
+
+        (CalcDb.Isam.Edit.MutationOpen closeOpen, string? closeDetail) = db.Workspace.PublishCloseCommit(db.Cache);
+        Assert.Equal(CalcDb.Isam.Edit.MutationOpen.None, closeOpen);
+        Assert.Null(closeDetail);
+        db.OnSchemaPublished(db.PageCount);
+
+        QueryCatalog? queries = QueryCatalog.Read(db.Cache, D, db.Catalog, db.PageCount, out string? qFail);
+        Assert.True(queries is not null, qFail);
+
+        Assert.NotNull(QuerySql.Render(Assert.Single(queries!.Queries, q => q.Entry.Id == id1)).NotModelled);
+        Assert.NotNull(QuerySql.Render(Assert.Single(queries.Queries, q => q.Entry.Id == id2)).NotModelled);
+        Assert.NotNull(QuerySql.Render(Assert.Single(queries.Queries, q => q.Entry.Id == id3)).NotModelled);
     }
 }

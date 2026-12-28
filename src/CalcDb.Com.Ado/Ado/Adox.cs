@@ -1000,7 +1000,7 @@ internal sealed unsafe class AdoxTablesObject : AdoObject
                 inUseHResult,
                 AceEngineSource,
                 inUseDesc,
-                "",
+                null,
                 5003009)
             {
                 PublishesErrorInfo = false,
@@ -2807,7 +2807,7 @@ internal sealed unsafe class AdoxColumnsObject : AdoObject
                     multiStepHr,
                     AceEngineSource,
                     MultipleStepDescription,
-                    "",
+                    null,
                     5000000)
                 {
                     PublishesErrorInfo = false,
