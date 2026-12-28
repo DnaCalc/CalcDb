@@ -466,44 +466,53 @@ public static class NativeProgramExecutor
     {
         ProgramProgress progress = program.Progress;
         IReadOnlyList<NativeEffect> effects = program.Effects;
-        while (progress.NextEffect < effects.Count)
+        IWriteBatchPositionedFile? batchFile = file as IWriteBatchPositionedFile;
+        batchFile?.BeginWriteBatch();
+        try
         {
-            int step = progress.NextEffect;
-            NativeEffect effect = effects[step];
-            if (Checkpoint(program, step, classify, cancellation) is { } handedOff)
+            while (progress.NextEffect < effects.Count)
             {
-                return handedOff;
-            }
-            foreach (int predecessor in effect.Predecessors)
-            {
-                if (progress[predecessor].State != EffectState.Completed)
+                int step = progress.NextEffect;
+                NativeEffect effect = effects[step];
+                if (Checkpoint(program, step, classify, cancellation) is { } handedOff)
                 {
-                    throw new InvalidOperationException($"Step {step} would be submitted before its predecessor {predecessor} settled.");
+                    return handedOff;
                 }
+                foreach (int predecessor in effect.Predecessors)
+                {
+                    if (progress[predecessor].State != EffectState.Completed)
+                    {
+                        throw new InvalidOperationException($"Step {step} would be submitted before its predecessor {predecessor} settled.");
+                    }
+                }
+                ref EffectReceipt receipt = ref progress.Receipt(step);
+                receipt.State = EffectState.Started;
+                switch (effect.Kind)
+                {
+                    case EffectKind.Flush:
+                        Flush(file, ref receipt, progress, step);
+                        break;
+                    case EffectKind.ResizeExtent when effect.Growth == ExtentGrowth.SetEndOfFile:
+                        SetExtent(file, effect, ref receipt);
+                        break;
+                    case EffectKind.ResizeExtent when effect.Growth == ExtentGrowth.WriteLastByte:
+                        WriteLastByteExtent(file, program.ExtentBefore, effect, ref receipt, progress, program.Policy.CaptureLimit);
+                        break;
+                    default:
+                        Transfer(file, effect, ref receipt, progress, program.Policy.CaptureLimit);
+                        break;
+                }
+                if (receipt.State != EffectState.Completed)
+                {
+                    Stop(progress, step, receipt.Cause);
+                    return new NativeOutcome(receipt.State == EffectState.Uncertain ? NativeOutcomeKind.Uncertain : NativeOutcomeKind.KnownFailure, step, receipt.Cause);
+                }
+                progress.NextEffect = step + 1;
             }
-            ref EffectReceipt receipt = ref progress.Receipt(step);
-            receipt.State = EffectState.Started;
-            switch (effect.Kind)
-            {
-                case EffectKind.Flush:
-                    Flush(file, ref receipt, progress, step);
-                    break;
-                case EffectKind.ResizeExtent when effect.Growth == ExtentGrowth.SetEndOfFile:
-                    SetExtent(file, effect, ref receipt);
-                    break;
-                case EffectKind.ResizeExtent when effect.Growth == ExtentGrowth.WriteLastByte:
-                    WriteLastByteExtent(file, program.ExtentBefore, effect, ref receipt, progress, program.Policy.CaptureLimit);
-                    break;
-                default:
-                    Transfer(file, effect, ref receipt, progress, program.Policy.CaptureLimit);
-                    break;
-            }
-            if (receipt.State != EffectState.Completed)
-            {
-                Stop(progress, step, receipt.Cause);
-                return new NativeOutcome(receipt.State == EffectState.Uncertain ? NativeOutcomeKind.Uncertain : NativeOutcomeKind.KnownFailure, step, receipt.Cause);
-            }
-            progress.NextEffect = step + 1;
+        }
+        finally
+        {
+            batchFile?.EndWriteBatch();
         }
         lock (progress)
         {

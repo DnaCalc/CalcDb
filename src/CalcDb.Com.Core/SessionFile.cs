@@ -16,7 +16,7 @@ namespace CalcDb.Com;
 /// <see cref="TakeWriterLease"/> therefore checks the file's identity and the bytes of the pages the publication will
 /// overwrite before it admits the write. The writer lease is held until the session closes.
 /// </summary>
-public sealed class SessionFile : IPositionedFile
+public sealed class SessionFile : IPositionedFile, IWriteBatchPositionedFile
 {
     /// <summary>
     /// Refcounted OS file handle shared across simultaneous in-process <see cref="ComDatabaseSession"/>s on the same
@@ -477,8 +477,9 @@ public sealed class SessionFile : IPositionedFile
             }
         }
 
-        public TransferReceipt WriteAt(ulong offset, ReadOnlyMemory<byte> buffer, CancellationToken cancellation)
+        public TransferReceipt WriteAt(ulong offset, ReadOnlyMemory<byte> buffer, bool captureMetadata, out ulong observedExtentBytes, CancellationToken cancellation)
         {
+            observedExtentBytes = 0;
             lock (_ioGate)
             {
                 if (_handle is not { } handle)
@@ -486,15 +487,92 @@ public sealed class SessionFile : IPositionedFile
                     return PoisonedTransfer(offset, buffer.Length);
                 }
                 TransferReceipt receipt = handle.WriteAt(offset, buffer, cancellation);
-                if (receipt.Status == TransferStatus.Complete)
+                if (receipt.Status == TransferStatus.Complete && captureMetadata)
                 {
-                    DateTime utc = ReadLastWriteUtc(_fullPath);
+                    if (handle.TryGetExtentAndLastWriteUtc(out observedExtentBytes, out DateTime utc))
+                    {
+                        if (utc == default)
+                        {
+                            utc = ReadLastWriteUtc(_fullPath);
+                        }
+                        if (utc > _lastLocalWriteUtc)
+                        {
+                            _lastLocalWriteUtc = utc;
+                        }
+                    }
+                    else
+                    {
+                        try
+                        {
+                            observedExtentBytes = handle.GetExtent();
+                        }
+                        catch (IOException)
+                        {
+                            observedExtentBytes = offset + (ulong)buffer.Length;
+                        }
+                        utc = ReadLastWriteUtc(_fullPath);
+                        if (utc > _lastLocalWriteUtc)
+                        {
+                            _lastLocalWriteUtc = utc;
+                        }
+                    }
+                }
+                return receipt;
+            }
+        }
+
+        public bool TryGetExtentAndLastWriteUtc(out ulong extentBytes, out DateTime lastWriteUtc)
+        {
+            lock (_ioGate)
+            {
+                if (_handle is { } handle && handle.TryGetExtentAndLastWriteUtc(out extentBytes, out lastWriteUtc))
+                {
+                    if (lastWriteUtc == default)
+                    {
+                        lastWriteUtc = ReadLastWriteUtc(_fullPath);
+                    }
+                    return true;
+                }
+                extentBytes = _handle is { } fallback ? fallback.GetExtent() : 0UL;
+                lastWriteUtc = ReadLastWriteUtc(_fullPath);
+                return _handle is not null;
+            }
+        }
+
+        public ulong RefreshLastLocalWriteAndExtent(ulong minimumExtentBytes)
+        {
+            lock (_ioGate)
+            {
+                if (_handle is not { } handle)
+                {
+                    return minimumExtentBytes;
+                }
+                if (handle.TryGetExtentAndLastWriteUtc(out ulong extentBytes, out DateTime utc))
+                {
+                    if (utc == default)
+                    {
+                        utc = ReadLastWriteUtc(_fullPath);
+                    }
                     if (utc > _lastLocalWriteUtc)
                     {
                         _lastLocalWriteUtc = utc;
                     }
+                    return extentBytes >= minimumExtentBytes ? extentBytes : minimumExtentBytes;
                 }
-                return receipt;
+                DateTime fallbackUtc = ReadLastWriteUtc(_fullPath);
+                if (fallbackUtc > _lastLocalWriteUtc)
+                {
+                    _lastLocalWriteUtc = fallbackUtc;
+                }
+                try
+                {
+                    ulong fallbackExtent = handle.GetExtent();
+                    return fallbackExtent >= minimumExtentBytes ? fallbackExtent : minimumExtentBytes;
+                }
+                catch (IOException)
+                {
+                    return minimumExtentBytes;
+                }
             }
         }
 
@@ -507,7 +585,9 @@ public sealed class SessionFile : IPositionedFile
                     return new FileOperationResult(false, _poisonNativeError ?? ErrorInvalidHandle, "FlushFileBuffers");
                 }
                 FileOperationResult result = handle.Flush();
-                DateTime utc = ReadLastWriteUtc(_fullPath);
+                DateTime utc = handle.TryGetExtentAndLastWriteUtc(out _, out DateTime handleUtc) && handleUtc != default
+                    ? handleUtc
+                    : ReadLastWriteUtc(_fullPath);
                 if (utc > _lastLocalWriteUtc)
                 {
                     _lastLocalWriteUtc = utc;
@@ -591,6 +671,12 @@ public sealed class SessionFile : IPositionedFile
     }
 
     private readonly SharedBacking _backing;
+    private readonly Lock _batchGate = new();
+    private List<ulong>? _batchedPages;
+    private List<ulong>? _dispatchPages;
+    private ulong _batchedMaxEndOffset;
+    private int _writeBatchDepth;
+    private bool _dispatchingBatch;
     private int _pageSize;
     private FileExtentPolicy? _extentPolicy;
     private TemporarySpillFile? _spill;
@@ -668,8 +754,19 @@ public sealed class SessionFile : IPositionedFile
         return true;
     }
 
-    /// <summary>Optional callback invoked whenever <see cref="WriteAt"/> writes complete page bytes to the OS file, with the written page numbers and current extent in pages.</summary>
+    /// <summary>
+    /// Optional callback invoked whenever <see cref="WriteAt"/> writes complete page bytes to the OS file, with the
+    /// written page numbers and current extent in pages. Callbacks must not retain the passed collection reference
+    /// beyond the call (it may be reused across batched publications).
+    /// </summary>
     public Action<IReadOnlyCollection<ulong>, ulong>? OnPagesWritten { get; set; }
+
+    /// <summary>
+    /// Optional callback invoked immediately when a full page-0 write completes, supplying the exact locally written
+    /// page-0 bytes so in-process peers never misclassify opening/closing commit-counter brackets as external OS writes
+    /// during a batched publication (Astra Wave 15 Major 2/3).
+    /// </summary>
+    internal Action<byte[]>? OnLocalPage0Written { get; set; }
 
     /// <summary>Optional callback invoked after <see cref="Flush"/> succeeds, reporting the updated local write UTC timestamp.</summary>
     public Action<DateTime>? OnFlushed { get; set; }
@@ -807,29 +904,158 @@ public sealed class SessionFile : IPositionedFile
     public string? TakeWriterLease(PageCache cache, IReadOnlyCollection<ulong> pages, IFormatPageCipher? cipher = null) =>
         _backing.TakeWriterLease(cache, pages, ref _holdsWriterLease, cipher);
 
+    public bool TryGetExtentAndLastWriteUtc(out ulong extentBytes, out DateTime lastWriteUtc) =>
+        _backing.TryGetExtentAndLastWriteUtc(out extentBytes, out lastWriteUtc);
+
+    public void BeginWriteBatch()
+    {
+        lock (_batchGate)
+        {
+            _writeBatchDepth++;
+        }
+    }
+
+    public void EndWriteBatch()
+    {
+        bool flushNow;
+        lock (_batchGate)
+        {
+            if (_writeBatchDepth > 0)
+            {
+                _writeBatchDepth--;
+            }
+            flushNow = _writeBatchDepth == 0;
+        }
+        if (flushNow)
+        {
+            FlushBatchedWriteNotifications();
+        }
+    }
+
+    private bool FlushBatchedWriteNotifications()
+    {
+        List<ulong>? pagesToNotify;
+        ulong minimumExtentBytes;
+        bool usingReusableDispatch = false;
+        lock (_batchGate)
+        {
+            if (_batchedPages is null || _batchedPages.Count == 0)
+            {
+                return false;
+            }
+            minimumExtentBytes = _batchedMaxEndOffset;
+            _batchedMaxEndOffset = 0;
+            if (!_dispatchingBatch)
+            {
+                _dispatchingBatch = true;
+                usingReusableDispatch = true;
+                pagesToNotify = _batchedPages;
+                _batchedPages = _dispatchPages ?? [];
+                _batchedPages.Clear();
+                _dispatchPages = null;
+            }
+            else
+            {
+                pagesToNotify = [.. _batchedPages];
+                _batchedPages.Clear();
+            }
+        }
+        try
+        {
+            // Never allow a metadata lookup failure to drop completed page notifications or mask a write failure (Astra Major 1).
+            ulong extentBytes = _backing.RefreshLastLocalWriteAndExtent(minimumExtentBytes);
+            if (OnPagesWritten is { } onWritten && _pageSize > 0)
+            {
+                onWritten(pagesToNotify, extentBytes / (ulong)_pageSize);
+            }
+        }
+        finally
+        {
+            if (usingReusableDispatch)
+            {
+                pagesToNotify.Clear();
+                lock (_batchGate)
+                {
+                    _dispatchPages = pagesToNotify;
+                    _dispatchingBatch = false;
+                }
+            }
+        }
+        return true;
+    }
+
     public TransferReceipt ReadAt(ulong offset, Memory<byte> buffer, CancellationToken cancellation = default) =>
         Own(_backing.ReadAt(offset, buffer, cancellation));
 
     public TransferReceipt WriteAt(ulong offset, ReadOnlyMemory<byte> buffer, CancellationToken cancellation = default)
     {
-        TransferReceipt receipt = Own(_backing.WriteAt(offset, buffer, cancellation));
-        if (receipt.Status == TransferStatus.Complete && OnPagesWritten is { } onWritten && _pageSize > 0 && buffer.Length > 0)
+        bool touchesPage0 = _pageSize > 0 && buffer.Length > 0 && offset < (ulong)_pageSize;
+        bool batched;
+        lock (_batchGate)
         {
-            ulong firstPage = offset / (ulong)_pageSize;
-            ulong lastPage = (offset + (ulong)buffer.Length - 1) / (ulong)_pageSize;
-            ulong[] pages = new ulong[lastPage - firstPage + 1];
-            for (ulong p = firstPage; p <= lastPage; p++)
+            batched = _writeBatchDepth > 0;
+        }
+        // Page-0 writes (commit-counter brackets) are rare (at most 2 per publication) and update external-write
+        // detection immediately so peers never misclassify in-flight local brackets as external OS writes (Astra Major 2/3).
+        bool deferNotification = batched && !touchesPage0;
+        TransferReceipt receipt = Own(_backing.WriteAt(offset, buffer, captureMetadata: !deferNotification, out ulong observedExtentBytes, cancellation));
+        if (receipt.Status == TransferStatus.Complete && _pageSize > 0 && buffer.Length > 0)
+        {
+            if (touchesPage0 && offset == 0 && buffer.Length >= _pageSize)
             {
-                pages[p - firstPage] = p;
+                OnLocalPage0Written?.Invoke(buffer.Span[.._pageSize].ToArray());
             }
-            ulong extentPages = _backing.GetExtent() / (ulong)_pageSize;
-            onWritten(pages, extentPages);
+            ulong firstPage = offset / (ulong)_pageSize;
+            ulong endOffset = offset + (ulong)buffer.Length;
+            ulong lastPage = (endOffset - 1) / (ulong)_pageSize;
+            if (deferNotification)
+            {
+                bool appended = false;
+                lock (_batchGate)
+                {
+                    if (_writeBatchDepth > 0)
+                    {
+                        List<ulong> list = _batchedPages ??= new List<ulong>(16);
+                        for (ulong p = firstPage; p <= lastPage; p++)
+                        {
+                            if (list.Count == 0 || list[^1] != p)
+                            {
+                                list.Add(p);
+                            }
+                        }
+                        if (endOffset > _batchedMaxEndOffset)
+                        {
+                            _batchedMaxEndOffset = endOffset;
+                        }
+                        appended = true;
+                    }
+                }
+                if (appended)
+                {
+                    return receipt;
+                }
+                observedExtentBytes = _backing.RefreshLastLocalWriteAndExtent(endOffset);
+            }
+            if (OnPagesWritten is { } onWritten)
+            {
+                ulong[] pages = new ulong[lastPage - firstPage + 1];
+                for (ulong p = firstPage; p <= lastPage; p++)
+                {
+                    pages[p - firstPage] = p;
+                }
+                ulong extentPages = Math.Max(observedExtentBytes, endOffset) / (ulong)_pageSize;
+                onWritten(pages, extentPages);
+            }
         }
         return receipt;
     }
 
     public FileOperationResult Flush()
     {
+        // Drain any pending (including callback-reentrant) write notifications before FlushFileBuffers (Astra Minor 5).
+        while (FlushBatchedWriteNotifications())
+        {
+        }
         FileOperationResult result = _backing.Flush();
         if (result.Succeeded)
         {
@@ -862,5 +1088,6 @@ public sealed class SessionFile : IPositionedFile
     }
 
     /// <summary>A receipt of the current handle, named by the session's incarnation (the program and cache check it).</summary>
-    private TransferReceipt Own(TransferReceipt receipt) => receipt with { FileIncarnation = Incarnation };
+    private TransferReceipt Own(TransferReceipt receipt) =>
+        receipt.FileIncarnation == Incarnation ? receipt : receipt with { FileIncarnation = Incarnation };
 }

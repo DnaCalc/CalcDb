@@ -83,6 +83,17 @@ public interface IPositionedFile : IDisposable
     FileOperationResult SetExtent(ulong extent);
 }
 
+/// <summary>
+/// Optional hook for <see cref="IPositionedFile"/> implementations that coalesce per-page metadata observations and
+/// peer-invalidation notifications across a multi-page native publication while preserving exact notifications before
+/// <see cref="IPositionedFile.Flush"/> and on failure or exception exit (W-01/perf Wave 15).
+/// </summary>
+public interface IWriteBatchPositionedFile
+{
+    void BeginWriteBatch();
+    void EndWriteBatch();
+}
+
 /// <summary>The outcome of a non-transfer file operation (flush, extent change), with its own possible effects.</summary>
 public sealed record FileOperationResult(bool Succeeded, int? NativeError, string Operation)
 {
