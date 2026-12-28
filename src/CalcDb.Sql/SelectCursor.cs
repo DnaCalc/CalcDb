@@ -1774,7 +1774,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         in NativeVariant leftOperand,
         out NativeVariant result,
         out ExpressionFailure? failure,
-        Dictionary<BoundSubquery, NativeVariant[]>? decorrelatedExistsCache = null)
+        SubqueryExecutionCache? cache = null)
     {
         result = default;
         failure = null;
@@ -1796,10 +1796,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             return sub.Kind switch
             {
-                SubqueryKind.Exists => EvaluateExists(sub, parameters, outerValues, database, out result, out failure, decorrelatedExistsCache),
-                SubqueryKind.Scalar => EvaluateScalar(sub, parameters, outerValues, database, out result, out failure),
+                SubqueryKind.Exists => EvaluateExists(sub, parameters, outerValues, database, out result, out failure, cache),
+                SubqueryKind.Scalar => EvaluateScalar(sub, parameters, outerValues, database, out result, out failure, cache),
                 SubqueryKind.In or SubqueryKind.NotIn or SubqueryKind.Any or SubqueryKind.All =>
-                    EvaluateSetOrQuantified(sub, parameters, outerValues, database, leftOperand, out result, out failure),
+                    EvaluateSetOrQuantified(sub, parameters, outerValues, database, leftOperand, out result, out failure, cache),
                 _ => FailUnmodelled(sub, out result, out failure),
             };
         }
@@ -1822,6 +1822,229 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         }
     }
 
+    internal sealed class SubqueryExecutionCache : IDisposable
+    {
+        public Dictionary<BoundSubquery, NativeVariant[]>? DecorrelatedExists;
+        public Dictionary<BoundSubquery, NativeVariant>? UncorrelatedScalars;
+        public Dictionary<BoundSubquery, bool>? UncorrelatedExists;
+        public Dictionary<BoundSubquery, CachedSetSubquery>? UncorrelatedSets;
+        public Dictionary<BoundSubquery, CachedExistsProbe>? CorrelatedExistsProbes;
+
+        public void Dispose()
+        {
+            if (DecorrelatedExists is not null)
+            {
+                foreach (NativeVariant[] keys in DecorrelatedExists.Values)
+                {
+                    for (int i = 0; i < keys.Length; i++)
+                    {
+                        SelectValues.Clear(ref keys[i]);
+                    }
+                }
+                DecorrelatedExists.Clear();
+            }
+            if (UncorrelatedScalars is not null)
+            {
+                foreach (NativeVariant val in UncorrelatedScalars.Values)
+                {
+                    NativeVariant copy = val;
+                    SelectValues.Clear(ref copy);
+                }
+                UncorrelatedScalars.Clear();
+            }
+            UncorrelatedExists?.Clear();
+            if (UncorrelatedSets is not null)
+            {
+                foreach (CachedSetSubquery set in UncorrelatedSets.Values)
+                {
+                    set.Dispose();
+                }
+                UncorrelatedSets.Clear();
+            }
+            if (CorrelatedExistsProbes is not null)
+            {
+                foreach (CachedExistsProbe probe in CorrelatedExistsProbes.Values)
+                {
+                    probe.Dispose();
+                }
+                CorrelatedExistsProbes.Clear();
+            }
+        }
+    }
+
+    internal sealed class CachedSetSubquery(
+        bool isEmpty,
+        bool hasNull,
+        NativeVariant[] values,
+        HashSet<int>? int32Set,
+        ExpressionFailure? deferredFailure) : IDisposable
+    {
+        public static readonly CachedSetSubquery Empty = new(isEmpty: true, hasNull: false, [], null, null);
+
+        public bool IsEmpty { get; } = isEmpty;
+
+        public bool HasNull { get; } = hasNull;
+
+        public NativeVariant[] Values { get; } = values;
+
+        public HashSet<int>? Int32Set { get; } = int32Set;
+
+        public ExpressionFailure? DeferredFailure { get; } = deferredFailure;
+
+        public void Dispose()
+        {
+            for (int i = 0; i < Values.Length; i++)
+            {
+                SelectValues.Clear(ref Values[i]);
+            }
+        }
+    }
+
+    internal sealed class CachedExistsProbe(
+        RowReader reader,
+        IndexNavigator? indexNav,
+        bool indexAscending,
+        int outerIndex,
+        bool slotDeclaredIntegral) : IDisposable
+    {
+        public RowReader Reader { get; } = reader;
+
+        public IndexNavigator? IndexNav { get; } = indexNav;
+
+        public FieldKeyCodec LongCodec { get; } = new(NativeTypes.Long, Sort: null);
+
+        public bool IndexAscending { get; } = indexAscending;
+
+        public int OuterIndex { get; } = outerIndex;
+
+        public bool SlotDeclaredIntegral { get; } = slotDeclaredIntegral;
+
+        public void Dispose() => Reader.Dispose();
+    }
+
+    private static bool IsUncorrelatedSubqueryCacheable(BoundSubquery sub) =>
+        sub.OuterBindings.Count == 0 && IsPlanDeterministic(sub.Plan);
+
+    private static bool IsExpressionDeterministic(BoundExpression? expr) =>
+        expr is null || (!expr.HasVolatileOrHostCall && !expr.UsesDomainFunctions);
+
+    private static bool IsSourceNodeDeterministic(SourceNode? node)
+    {
+        switch (node)
+        {
+            case null or TableNode:
+                return true;
+            case CrossNode c:
+                for (int i = 0; i < c.Items.Count; i++)
+                {
+                    if (!IsSourceNodeDeterministic(c.Items[i]))
+                    {
+                        return false;
+                    }
+                }
+                return true;
+            case JoinNode j:
+                return IsExpressionDeterministic(j.On)
+                    && IsExpressionDeterministic(j.CrossSideOn)
+                    && IsExpressionDeterministic(j.PreservedOnFilter)
+                    && IsSourceNodeDeterministic(j.Left)
+                    && IsSourceNodeDeterministic(j.Right);
+            default:
+                return false;
+        }
+    }
+
+    private static bool IsPlanDeterministic(BoundSelect plan)
+    {
+        if (plan.HostContext is not null || plan.IsCrosstab)
+        {
+            return false;
+        }
+        if (plan.Arms is { } arms)
+        {
+            for (int i = 0; i < arms.Count; i++)
+            {
+                if (!IsPlanDeterministic(arms[i]))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (!IsExpressionDeterministic(plan.Where)
+            || !IsExpressionDeterministic(plan.Having)
+            || !IsSourceNodeDeterministic(plan.Tree))
+        {
+            return false;
+        }
+        for (int i = 0; i < plan.ColumnList.Count; i++)
+        {
+            ResultColumn rc = plan.ColumnList[i];
+            if (!IsExpressionDeterministic(rc.Program))
+            {
+                return false;
+            }
+            if (rc.ConditionalPlan is { } cp
+                && (!IsExpressionDeterministic(cp.Condition)
+                    || !IsExpressionDeterministic(cp.IsNullTarget)
+                    || !IsExpressionDeterministic(cp.TrueBranch)
+                    || !IsExpressionDeterministic(cp.FalseBranch)))
+            {
+                return false;
+            }
+        }
+        for (int i = 0; i < plan.Keys.Count; i++)
+        {
+            if (!IsExpressionDeterministic(plan.Keys[i]))
+            {
+                return false;
+            }
+        }
+        for (int i = 0; i < plan.Order.Count; i++)
+        {
+            if (!IsExpressionDeterministic(plan.Order[i].Program))
+            {
+                return false;
+            }
+        }
+        for (int i = 0; i < plan.Aggregates.Count; i++)
+        {
+            if (!IsExpressionDeterministic(plan.Aggregates[i].Argument))
+            {
+                return false;
+            }
+        }
+        for (int i = 0; i < plan.Sources.Count; i++)
+        {
+            if (plan.Sources[i].Subquery is { } derived && !IsPlanDeterministic(derived))
+            {
+                return false;
+            }
+        }
+        for (int i = 0; i < plan.Subqueries.Count; i++)
+        {
+            BoundSubquery inner = plan.Subqueries[i];
+            if (!IsPlanDeterministic(inner.Plan))
+            {
+                return false;
+            }
+            for (int b = 0; b < inner.OuterBindings.Count; b++)
+            {
+                if (!IsExpressionDeterministic(inner.OuterBindings[b].Expression))
+                {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private static bool IsPlainInt32SetContract(BoundSubquery sub) =>
+        sub.Kind is SubqueryKind.In or SubqueryKind.NotIn
+        && sub.Comparison == ScalarOperation.Equal
+        && sub.LeftContract.Declared is VarType.Empty or VarType.I4 or VarType.I2 or VarType.UI1
+        && sub.RightContract.Declared is VarType.Empty or VarType.I4 or VarType.I2 or VarType.UI1;
+
     private static bool EvaluateExists(
         BoundSubquery sub,
         NativeVariant[] parameters,
@@ -1829,13 +2052,24 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         ISqlDatabase database,
         out NativeVariant result,
         out ExpressionFailure? failure,
-        Dictionary<BoundSubquery, NativeVariant[]>? decorrelatedExistsCache = null)
+        SubqueryExecutionCache? cache = null)
     {
         result = default;
         failure = null;
         if (sub.DecorrelatedTop is { } decorr)
         {
-            return EvaluateDecorrelatedExistsTop(sub, decorr, parameters, outerValues!, database, decorrelatedExistsCache, out result, out failure);
+            Dictionary<BoundSubquery, NativeVariant[]>? decCache = cache is not null
+                ? (cache.DecorrelatedExists ??= new Dictionary<BoundSubquery, NativeVariant[]>(ReferenceEqualityComparer.Instance))
+                : null;
+            return EvaluateDecorrelatedExistsTop(sub, decorr, parameters, outerValues!, database, decCache, out result, out failure);
+        }
+        bool cacheUncorrelated = cache is not null && IsUncorrelatedSubqueryCacheable(sub);
+        if (cacheUncorrelated
+            && cache!.UncorrelatedExists is { } existsCache
+            && existsCache.TryGetValue(sub, out bool cachedExists))
+        {
+            result = ScalarLiterals.Boolean(cachedExists);
+            return true;
         }
         BoundSelect plan = sub.Plan;
         // r-sql-1/sub-exists-demand, r-q-expr-sql/sub-corr-shapes: plain single-table EXISTS never evaluates SELECT
@@ -1844,22 +2078,154 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             && plan.Tree is null && plan.Sources.Count == 1 && plan.Sources[0].Subquery is null
             && plan.ComplexExpansionList.Count == 0)
         {
-            RowReader? reader = database.OpenRows(plan.Sources[0].Table, out string? storage);
-            if (reader is null)
+            CachedExistsProbe? cachedProbe = null;
+            RowReader? ownedReader = null;
+            try
             {
-                failure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.Storage", storage ?? "the table cannot be read");
-                return false;
-            }
-            // r-q2-wire/feff-compare-copy #22: WHERE reads raw stored Text without QueryTextRoundTrip.
-            reader.QueryTextRoundTrip = false;
-            using (reader)
-            {
+                RowReader reader;
+                bool canReuseProbe = cache is not null && !cacheUncorrelated && IsPlanDeterministic(plan);
+                if (canReuseProbe)
+                {
+                    cache!.CorrelatedExistsProbes ??= new Dictionary<BoundSubquery, CachedExistsProbe>(ReferenceEqualityComparer.Instance);
+                    if (!cache.CorrelatedExistsProbes.TryGetValue(sub, out cachedProbe))
+                    {
+                        RowReader? opened = database.OpenRows(plan.Sources[0].Table, out string? storage);
+                        if (opened is null)
+                        {
+                            failure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.Storage", storage ?? "the table cannot be read");
+                            return false;
+                        }
+                        try
+                        {
+                            // r-q2-wire/feff-compare-copy #22: WHERE reads raw stored Text without QueryTextRoundTrip.
+                            opened.QueryTextRoundTrip = false;
+                            IndexNavigator? nav = null;
+                            bool asc = true;
+                            int outerIdx = -1;
+                            bool slotDeclaredIntegral = false;
+                            if (plan.Where is not null
+                                && sub.OuterBindings.Count > 0
+                                && plan.Where.TryGetSimpleFieldOuterEquality(
+                                    BoundSelect.OuterSlot0,
+                                    BoundSelect.OuterSlot0 + sub.OuterBindings.Count,
+                                    out ColumnBinding eqField,
+                                    out int oIdx,
+                                    out bool slotInt)
+                                && eqField.Source == 0
+                                && eqField.Column is { TypeCode: NativeTypes.Long, CalculatedResultType: null })
+                            {
+                                TableDefinition tbl = plan.Sources[0].Table;
+                                IndexDescriptorRules idxRules = FormatDescriptor.Jet4Family.IndexDescriptor;
+                                PhysicalIndex? bestPi = null;
+                                foreach (PhysicalIndex pi in tbl.PhysicalIndexes)
+                                {
+                                    if (pi.Columns.Count > 0
+                                        && pi.Columns[0].PhysicalNumber == eqField.Column.PhysicalNumber
+                                        && !pi.IgnoreNulls(idxRules))
+                                    {
+                                        if (bestPi is null || pi.Columns.Count < bestPi.Columns.Count)
+                                        {
+                                            bestPi = pi;
+                                        }
+                                    }
+                                }
+                                if (bestPi is not null)
+                                {
+                                    IndexNavigator? openedNav = database.OpenIndex(tbl, bestPi, out string? idxFailure);
+                                    if (idxFailure is null && openedNav is not null)
+                                    {
+                                        nav = openedNav;
+                                        asc = bestPi.Columns[0].Ascending;
+                                        outerIdx = oIdx;
+                                        slotDeclaredIntegral = slotInt;
+                                    }
+                                }
+                            }
+                            cachedProbe = new CachedExistsProbe(opened, nav, asc, outerIdx, slotDeclaredIntegral);
+                            cache.CorrelatedExistsProbes[sub] = cachedProbe;
+                        }
+                        catch
+                        {
+                            opened.Dispose();
+                            throw;
+                        }
+                    }
+                    reader = cachedProbe.Reader;
+                }
+                else
+                {
+                    ownedReader = database.OpenRows(plan.Sources[0].Table, out string? storage);
+                    if (ownedReader is null)
+                    {
+                        failure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.Storage", storage ?? "the table cannot be read");
+                        return false;
+                    }
+                    // r-q2-wire/feff-compare-copy #22: WHERE reads raw stored Text without QueryTextRoundTrip.
+                    ownedReader.QueryTextRoundTrip = false;
+                    reader = ownedReader;
+                }
+
                 var row = new ExistsRow(reader, parameters, outerValues ?? [], plan, database);
+                if (cachedProbe?.IndexNav is { } indexNav && outerValues is not null)
+                {
+                    NativeVariant outerVal = outerValues[cachedProbe.OuterIndex];
+                    if (outerVal.Vt == (ushort)VarType.Null && cachedProbe.SlotDeclaredIntegral)
+                    {
+                        result = ScalarLiterals.Boolean(false);
+                        return true;
+                    }
+                    if (outerVal.Vt == (ushort)VarType.I4
+                        || (cachedProbe.SlotDeclaredIntegral && outerVal.Vt is (ushort)VarType.I2 or (ushort)VarType.UI1))
+                    {
+                        int keyVal = outerVal.Vt == (ushort)VarType.I4
+                            ? (int)outerVal.Int64
+                            : outerVal.Vt == (ushort)VarType.I2
+                                ? (short)outerVal.Int64
+                                : (byte)outerVal.Int64;
+                        Span<byte> keyBuf = stackalloc byte[16];
+                        if (IndexKeys.TryWriteField(keyBuf, cachedProbe.LongCodec, cachedProbe.IndexAscending, new KeyValue(KeyValueKind.Integer, Integer: keyVal), out int keyLen))
+                        {
+                            ReadOnlySpan<byte> prefix = keyBuf[..keyLen];
+                            KeyBound stopBound = KeyBound.After(prefix);
+                            for (IndexPosition? p = indexNav.LowerBound(KeyBound.Low(prefix)); p is { } at; p = indexNav.Next(at))
+                            {
+                                if (indexNav.IsAtOrAfter(at, stopBound) || indexNav.LastFailure is not null)
+                                {
+                                    break;
+                                }
+                                reader.Position(at.Row);
+                                RowTest test = plan.Where!.Test(row);
+                                if (test == RowTest.Failed)
+                                {
+                                    failure = plan.Where.LastFailure!;
+                                    return false;
+                                }
+                                if (test == RowTest.Match)
+                                {
+                                    result = ScalarLiterals.Boolean(true);
+                                    return true;
+                                }
+                            }
+                            if (indexNav.LastFailure is { } nf)
+                            {
+                                failure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.Storage", nf.Predicate);
+                                return false;
+                            }
+                            result = ScalarLiterals.Boolean(false);
+                            return true;
+                        }
+                    }
+                }
+
                 for (RowId? rid = reader.Scan.Next(null); rid is { } r; rid = reader.Scan.Next(r))
                 {
                     reader.Position(r);
                     if (plan.Where is null)
                     {
+                        if (cacheUncorrelated)
+                        {
+                            (cache!.UncorrelatedExists ??= new Dictionary<BoundSubquery, bool>(ReferenceEqualityComparer.Instance))[sub] = true;
+                        }
                         result = ScalarLiterals.Boolean(true);
                         return true;
                     }
@@ -1871,6 +2237,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     }
                     if (test == RowTest.Match)
                     {
+                        if (cacheUncorrelated)
+                        {
+                            (cache!.UncorrelatedExists ??= new Dictionary<BoundSubquery, bool>(ReferenceEqualityComparer.Instance))[sub] = true;
+                        }
                         result = ScalarLiterals.Boolean(true);
                         return true;
                     }
@@ -1880,8 +2250,16 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     failure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.Storage", st.Predicate);
                     return false;
                 }
+                if (cacheUncorrelated)
+                {
+                    (cache!.UncorrelatedExists ??= new Dictionary<BoundSubquery, bool>(ReferenceEqualityComparer.Instance))[sub] = false;
+                }
                 result = ScalarLiterals.Boolean(false);
                 return true;
+            }
+            finally
+            {
+                ownedReader?.Dispose();
             }
         }
 
@@ -1893,7 +2271,12 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         }
         using (child)
         {
-            result = ScalarLiterals.Boolean(!child.Eof);
+            bool exists = !child.Eof;
+            if (cacheUncorrelated)
+            {
+                (cache!.UncorrelatedExists ??= new Dictionary<BoundSubquery, bool>(ReferenceEqualityComparer.Instance))[sub] = exists;
+            }
+            result = ScalarLiterals.Boolean(exists);
             return true;
         }
     }
@@ -2033,10 +2416,19 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         NativeVariant[]? outerValues,
         ISqlDatabase database,
         out NativeVariant result,
-        out ExpressionFailure? failure)
+        out ExpressionFailure? failure,
+        SubqueryExecutionCache? cache = null)
     {
         result = default;
         failure = null;
+        bool cacheable = cache is not null && IsUncorrelatedSubqueryCacheable(sub);
+        if (cacheable
+            && cache!.UncorrelatedScalars is { } scalarCache
+            && scalarCache.TryGetValue(sub, out NativeVariant cachedValue))
+        {
+            result = SelectValues.Copy(cachedValue);
+            return true;
+        }
         SelectCursor? child = OpenSubquery(sub.Plan, database, parameters, outerValues, out SqlFailure? sf);
         if (child is null)
         {
@@ -2048,6 +2440,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             if (child.Eof)
             {
                 // r-q53-conv-abspos-subq-loc/subq-scalar-corr-dao-*, r-sql-1/sub-scalar: 0-row scalar subquery -> Null.
+                if (cacheable)
+                {
+                    (cache!.UncorrelatedScalars ??= new Dictionary<BoundSubquery, NativeVariant>(ReferenceEqualityComparer.Instance))[sub] = ScalarLiterals.Null;
+                }
                 result = ScalarLiterals.Null;
                 return true;
             }
@@ -2072,6 +2468,20 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 failure = ExpressionFailure.Ace(ExpressionPhase.Evaluate, 3354, SqlMessages.SubqueryMultipleRows) with { Site = sub.Site };
                 return false;
             }
+            if (cacheable)
+            {
+                NativeVariant cacheCopy = SelectValues.Copy(copy);
+                try
+                {
+                    (cache!.UncorrelatedScalars ??= new Dictionary<BoundSubquery, NativeVariant>(ReferenceEqualityComparer.Instance))[sub] = cacheCopy;
+                }
+                catch
+                {
+                    SelectValues.Clear(ref cacheCopy);
+                    SelectValues.Clear(ref copy);
+                    throw;
+                }
+            }
             result = copy;
             return true;
         }
@@ -2084,20 +2494,139 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         ISqlDatabase database,
         in NativeVariant leftOperand,
         out NativeVariant result,
-        out ExpressionFailure? failure)
+        out ExpressionFailure? failure,
+        SubqueryExecutionCache? cache = null)
     {
         result = default;
         failure = null;
-        SelectCursor? child = OpenSubquery(sub.Plan, database, parameters, outerValues, out SqlFailure? sf);
-        if (child is null)
+        if (cache is not null && IsUncorrelatedSubqueryCacheable(sub))
         {
-            failure = ToExpressionFailure(sf!, sub.Site);
+            const int MaxCachedSetRows = 65_536;
+            cache.UncorrelatedSets ??= new Dictionary<BoundSubquery, CachedSetSubquery>(ReferenceEqualityComparer.Instance);
+            bool cacheAvailable = cache.UncorrelatedSets.TryGetValue(sub, out CachedSetSubquery? cached);
+            if (!cacheAvailable)
+            {
+                SelectCursor? child = OpenSubquery(sub.Plan, database, parameters, outerValues: null, out SqlFailure? sf);
+                if (child is null)
+                {
+                    failure = ToExpressionFailure(sf!, sub.Site);
+                    return false;
+                }
+                bool exceededLimit = false;
+                using (child)
+                {
+                    if (child.Eof)
+                    {
+                        cached = CachedSetSubquery.Empty;
+                    }
+                    else
+                    {
+                        var values = new List<NativeVariant>();
+                        bool hasNull = false;
+                        bool allInt32 = IsPlainInt32SetContract(sub);
+                        HashSet<int>? int32Set = allInt32 ? new HashSet<int>() : null;
+                        ExpressionFailure? deferredFailure = null;
+                        int rowCount = 0;
+                        try
+                        {
+                            while (!child.Eof)
+                            {
+                                if (++rowCount > MaxCachedSetRows)
+                                {
+                                    exceededLimit = true;
+                                    break;
+                                }
+                                if (!child.Read(0, out NativeVariant elem, out SqlFailure? rf, anyOrder: true, out _))
+                                {
+                                    deferredFailure = ToExpressionFailure(rf!, sub.Site);
+                                    break;
+                                }
+                                if (elem.Vt == (ushort)VarType.Null)
+                                {
+                                    hasNull = true;
+                                }
+                                else
+                                {
+                                    NativeVariant copied = SelectValues.Copy(elem);
+                                    try
+                                    {
+                                        values.Add(copied);
+                                    }
+                                    catch
+                                    {
+                                        SelectValues.Clear(ref copied);
+                                        throw;
+                                    }
+                                    if (allInt32)
+                                    {
+                                        if (elem.Vt == (ushort)VarType.I4)
+                                        {
+                                            int32Set!.Add((int)elem.Int64);
+                                        }
+                                        else
+                                        {
+                                            allInt32 = false;
+                                            int32Set = null;
+                                        }
+                                    }
+                                }
+                                child.MoveNext();
+                                if (child.FetchFailure is { } ff)
+                                {
+                                    deferredFailure = ToExpressionFailure(ff, sub.Site);
+                                    break;
+                                }
+                            }
+                            if (!exceededLimit)
+                            {
+                                if (deferredFailure is not null)
+                                {
+                                    int32Set = null;
+                                }
+                                cached = new CachedSetSubquery(isEmpty: false, hasNull, [.. values], int32Set, deferredFailure);
+                                values.Clear();
+                            }
+                        }
+                        finally
+                        {
+                            for (int i = 0; i < values.Count; i++)
+                            {
+                                NativeVariant v = values[i];
+                                SelectValues.Clear(ref v);
+                            }
+                        }
+                    }
+                }
+                if (!exceededLimit && cached is not null)
+                {
+                    try
+                    {
+                        cache.UncorrelatedSets[sub] = cached;
+                        cacheAvailable = true;
+                    }
+                    catch
+                    {
+                        cached.Dispose();
+                        throw;
+                    }
+                }
+            }
+            if (cacheAvailable && cached is not null)
+            {
+                return EvaluateCachedSetOrQuantified(sub, cached, leftOperand, out result, out failure);
+            }
+        }
+
+        SelectCursor? uncachedChild = OpenSubquery(sub.Plan, database, parameters, outerValues, out SqlFailure? usf);
+        if (uncachedChild is null)
+        {
+            failure = ToExpressionFailure(usf!, sub.Site);
             return false;
         }
-        using (child)
+        using (uncachedChild)
         {
             // r-sql-1/sub-in-quantified: empty subquery yields False for IN/ANY and True for NOT IN/ALL even when left is Null.
-            if (child.Eof)
+            if (uncachedChild.Eof)
             {
                 result = ScalarLiterals.Boolean(sub.Kind is SubqueryKind.NotIn or SubqueryKind.All);
                 return true;
@@ -2116,9 +2645,9 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     && TryReadExtendedDateTimePayload(leftOperand, out ExtendedDateTimeValue leftDt2))
                 {
                     bool sawDt2Null = false;
-                    while (!child.Eof)
+                    while (!uncachedChild.Eof)
                     {
-                        if (!child.Read(0, out NativeVariant elem, out SqlFailure? rf, anyOrder: true, out _))
+                        if (!uncachedChild.Read(0, out NativeVariant elem, out SqlFailure? rf, anyOrder: true, out _))
                         {
                             failure = ToExpressionFailure(rf!, sub.Site);
                             return false;
@@ -2140,8 +2669,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             failure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.FieldType", $"non-DATETIME2 value in {sub.Kind} subquery") with { Site = sub.Site };
                             return false;
                         }
-                        child.MoveNext();
-                        if (child.FetchFailure is { } ff)
+                        uncachedChild.MoveNext();
+                        if (uncachedChild.FetchFailure is { } ff)
                         {
                             failure = ToExpressionFailure(ff, sub.Site);
                             return false;
@@ -2155,9 +2684,9 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             ScalarDescriptor desc = ScalarDescriptor.Binary(sub.Comparison, sub.Site, sub.LeftContract, sub.RightContract);
             bool sawNull = false;
-            while (!child.Eof)
+            while (!uncachedChild.Eof)
             {
-                if (!child.Read(0, out NativeVariant elem, out SqlFailure? rf, anyOrder: true, out _))
+                if (!uncachedChild.Read(0, out NativeVariant elem, out SqlFailure? rf, anyOrder: true, out _))
                 {
                     failure = ToExpressionFailure(rf!, sub.Site);
                     return false;
@@ -2203,8 +2732,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         }
                     }
                 }
-                child.MoveNext();
-                if (child.FetchFailure is { } ff)
+                uncachedChild.MoveNext();
+                if (uncachedChild.FetchFailure is { } ff)
                 {
                     failure = ToExpressionFailure(ff, sub.Site);
                     return false;
@@ -2213,6 +2742,115 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             result = sawNull ? ScalarLiterals.Null : ScalarLiterals.Boolean(sub.Kind is SubqueryKind.NotIn or SubqueryKind.All);
             return true;
         }
+    }
+
+    private static bool EvaluateCachedSetOrQuantified(
+        BoundSubquery sub,
+        CachedSetSubquery cached,
+        in NativeVariant leftOperand,
+        out NativeVariant result,
+        out ExpressionFailure? failure)
+    {
+        result = default;
+        failure = null;
+        if (cached.IsEmpty)
+        {
+            result = ScalarLiterals.Boolean(sub.Kind is SubqueryKind.NotIn or SubqueryKind.All);
+            return true;
+        }
+        if (leftOperand.Vt == (ushort)VarType.Null)
+        {
+            result = ScalarLiterals.Null;
+            return true;
+        }
+        if (leftOperand.Vt == (ushort)(VarType.Array | VarType.UI1))
+        {
+            if (sub.Kind == SubqueryKind.In
+                && sub.Plan.Columns[0].FieldType == 26
+                && TryReadExtendedDateTimePayload(leftOperand, out ExtendedDateTimeValue leftDt2))
+            {
+                for (int i = 0; i < cached.Values.Length; i++)
+                {
+                    if (TryReadExtendedDateTimePayload(cached.Values[i], out ExtendedDateTimeValue elemDt2))
+                    {
+                        if (leftDt2.CompareTo(elemDt2) == 0)
+                        {
+                            result = ScalarLiterals.Boolean(true);
+                            return true;
+                        }
+                    }
+                    else
+                    {
+                        failure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.FieldType", $"non-DATETIME2 value in {sub.Kind} subquery") with { Site = sub.Site };
+                        return false;
+                    }
+                }
+                if (cached.DeferredFailure is { } dt2Fail)
+                {
+                    failure = dt2Fail;
+                    return false;
+                }
+                result = cached.HasNull ? ScalarLiterals.Null : ScalarLiterals.Boolean(false);
+                return true;
+            }
+            failure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.FieldType", $"byte-array or DATETIME2 left operand in {sub.Kind} subquery") with { Site = sub.Site };
+            return false;
+        }
+        if (cached.Int32Set is { } intSet && leftOperand.Vt == (ushort)VarType.I4)
+        {
+            bool found = intSet.Contains((int)leftOperand.Int64);
+            result = sub.Kind == SubqueryKind.In
+                ? (found ? ScalarLiterals.Boolean(true) : (cached.HasNull ? ScalarLiterals.Null : ScalarLiterals.Boolean(false)))
+                : (found ? ScalarLiterals.Boolean(false) : (cached.HasNull ? ScalarLiterals.Null : ScalarLiterals.Boolean(true)));
+            return true;
+        }
+        ScalarDescriptor desc = ScalarDescriptor.Binary(sub.Comparison, sub.Site, sub.LeftContract, sub.RightContract);
+        bool sawNull = cached.HasNull;
+        for (int i = 0; i < cached.Values.Length; i++)
+        {
+            NativeVariant elem = cached.Values[i];
+            if (elem.Vt == (ushort)(VarType.Array | VarType.UI1))
+            {
+                failure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.FieldType", $"byte-array or DATETIME2 value in {sub.Kind} subquery") with { Site = sub.Site };
+                return false;
+            }
+            ScalarOutcome cmp = ScalarKernel.Apply(desc, leftOperand, elem, sub.Plan.Context);
+            if (!cmp.Succeeded)
+            {
+                ScalarFailure f = cmp.Failure;
+                failure = f.Kind == ScalarFailureKind.NotModelled
+                    ? ExpressionFailure.Open(ExpressionPhase.Evaluate, $"NotModelled.{f.Case}", f.Describe()) with { Site = sub.Site }
+                    : ExpressionFailure.Ace(ExpressionPhase.Evaluate, f.Number, AceError.Describe(f.Number)) with { Site = sub.Site };
+                return false;
+            }
+            if (cmp.Value.Vt == (ushort)VarType.Null)
+            {
+                sawNull = true;
+            }
+            else
+            {
+                bool matched = (short)cmp.Value.Int64 != 0;
+                switch (sub.Kind)
+                {
+                    case SubqueryKind.In or SubqueryKind.Any when matched:
+                        result = ScalarLiterals.Boolean(true);
+                        return true;
+                    case SubqueryKind.NotIn when matched:
+                        result = ScalarLiterals.Boolean(false);
+                        return true;
+                    case SubqueryKind.All when !matched:
+                        result = ScalarLiterals.Boolean(false);
+                        return true;
+                }
+            }
+        }
+        if (cached.DeferredFailure is { } df)
+        {
+            failure = df;
+            return false;
+        }
+        result = sawNull ? ScalarLiterals.Null : ScalarLiterals.Boolean(sub.Kind is SubqueryKind.NotIn or SubqueryKind.All);
+        return true;
     }
 
     private static unsafe bool TryReadExtendedDateTimePayload(in NativeVariant v, out ExtendedDateTimeValue dt2)
@@ -2844,31 +3482,19 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             return slot >= BoundSelect.OuterSlot0 ? outerValues[slot - BoundSelect.OuterSlot0] : _slots[(_group * _slotWidth) + slot];
         }
 
-        private Dictionary<BoundSubquery, NativeVariant[]>? _decorrelatedExistsCache;
+        private SubqueryExecutionCache? _subqueryCache;
 
-        private void ClearDecorrelatedExistsCache()
+        private void ClearSubqueryCache()
         {
-            if (_decorrelatedExistsCache is null)
-            {
-                return;
-            }
-            foreach (NativeVariant[] keys in _decorrelatedExistsCache.Values)
-            {
-                for (int i = 0; i < keys.Length; i++)
-                {
-                    SelectValues.Clear(ref keys[i]);
-                }
-            }
-            _decorrelatedExistsCache.Clear();
+            _subqueryCache?.Dispose();
+            _subqueryCache = null;
         }
 
         bool IExpressionRow.EvaluateSubquery(int subqueryId, in NativeVariant leftOperand, out NativeVariant result, out ExpressionFailure? failure)
         {
             BoundSubquery sub = plan.Subqueries[subqueryId];
-            Dictionary<BoundSubquery, NativeVariant[]>? cache = sub.DecorrelatedTop is not null
-                ? (_decorrelatedExistsCache ??= new Dictionary<BoundSubquery, NativeVariant[]>(ReferenceEqualityComparer.Instance))
-                : null;
-            return SelectCursor.EvaluateSubquery(sub, this, parameters, database, leftOperand, out result, out failure, cache);
+            _subqueryCache ??= new SubqueryExecutionCache();
+            return SelectCursor.EvaluateSubquery(sub, this, parameters, database, leftOperand, out result, out failure, _subqueryCache);
         }
 
         bool IExpressionRow.EvaluateDomain(DomainFunction function, ReadOnlySpan<NativeVariant> args, int site, out NativeVariant result, out ExpressionFailure? failure) =>
@@ -2896,7 +3522,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 }
             }
             ClearSortedColumnCache();
-            ClearDecorrelatedExistsCache();
+            ClearSubqueryCache();
             if (_pivotCells is not null)
             {
                 for (int i = 0; i < _pivotCells.Length; i++)
@@ -3090,7 +3716,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             finally
             {
-                ClearDecorrelatedExistsCache();
+                ClearSubqueryCache();
             }
         }
 
@@ -3378,6 +4004,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 }
             }
             ClearSlots(_keys);
+            ClearSubqueryCache();
             (PopulationMode popMode, string? popOpenName, string? popOpenDetail) = ClassifyPopulation(plan, kind, hasSubquery);
             return new Prepared
             {

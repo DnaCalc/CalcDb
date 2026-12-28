@@ -422,6 +422,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
     private readonly bool _usesSlots;
     private readonly bool _usesSubqueries;
     private readonly bool _usesDomainFunctions;
+    private readonly bool _hasVolatileOrHostCall;
     private readonly Slot[] _stack;
     private bool _holdsResult;
     private nint[] _ownedTexts;
@@ -447,6 +448,20 @@ public sealed unsafe partial class BoundExpression : IDisposable
         _usesSlots = b.UsesSlots;
         _usesSubqueries = b.UsesSubqueries;
         _usesDomainFunctions = b.UsesDomainFunctions;
+        bool hasVolatileOrHost = false;
+        for (int i = 0; i < _program.Length; i++)
+        {
+            Instruction ins = _program[i];
+            if (ins.Op == Op.HostCall
+                || (ins.Op == Op.CallFunction
+                    && ins.Function is ExprFunction.Now or ExprFunction.Date or ExprFunction.Time
+                        or ExprFunction.Timer or ExprFunction.Rnd or ExprFunction.GenGUID))
+            {
+                hasVolatileOrHost = true;
+                break;
+            }
+        }
+        _hasVolatileOrHostCall = hasVolatileOrHost;
         _stack = new Slot[Math.Max(1, b.MaxDepth)];
         _ownedTexts = b.OwnedTexts.Count == 0 ? ownedTexts : [.. ownedTexts, .. b.OwnedTexts];
         _scratch = new nint[_fields.Length];
@@ -499,6 +514,61 @@ public sealed unsafe partial class BoundExpression : IDisposable
 
     /// <summary>Whether the expression contains any SQL domain aggregate call (<c>DLookup</c>, <c>DCount</c>, …).</summary>
     public bool UsesDomainFunctions => _usesDomainFunctions;
+
+    /// <summary>Whether the expression invokes a host function or a volatile built-in function (Now/Date/Time/Timer/Rnd/GenGUID).</summary>
+    public bool HasVolatileOrHostCall => _hasVolatileOrHostCall;
+
+    /// <summary>
+    /// Recognizes a pure integral equality <c>field = outerSlot</c> or <c>outerSlot = field</c> with no other operations,
+    /// no GUID/DATETIME2/Boolean slot tags, and plain integral operand contracts (for correlated <c>EXISTS</c> index seek).
+    /// </summary>
+    public bool TryGetSimpleFieldOuterEquality(
+        int outerSlotMin,
+        int outerSlotMaxExclusive,
+        out ColumnBinding field,
+        out int outerSlotIndex,
+        out bool slotDeclaredIntegral)
+    {
+        field = default;
+        outerSlotIndex = -1;
+        slotDeclaredIntegral = false;
+        if (_program.Length != 3
+            || _program[2].Op != Op.Binary
+            || _program[2].Flag)
+        {
+            return false;
+        }
+        ScalarDescriptor desc = _descriptors[_program[2].Descriptor];
+        if (desc.Operation != ScalarOperation.Equal
+            || desc.First.Declared is not (VarType.Empty or VarType.I4 or VarType.I2 or VarType.UI1)
+            || desc.Second.Declared is not (VarType.Empty or VarType.I4 or VarType.I2 or VarType.UI1))
+        {
+            return false;
+        }
+        Instruction a = _program[0];
+        Instruction b = _program[1];
+        if (a.Flag || b.Flag || a.ExtendedDateTimeFlag || b.ExtendedDateTimeFlag || a.GuidFlag || b.GuidFlag)
+        {
+            return false;
+        }
+        if (a.Op == Op.LoadField && b.Op == Op.LoadSlot
+            && b.Operand >= outerSlotMin && b.Operand < outerSlotMaxExclusive)
+        {
+            field = _fields[a.Operand];
+            outerSlotIndex = b.Operand - outerSlotMin;
+            slotDeclaredIntegral = desc.Second.Declared is VarType.I4 or VarType.I2 or VarType.UI1;
+            return true;
+        }
+        if (a.Op == Op.LoadSlot && b.Op == Op.LoadField
+            && a.Operand >= outerSlotMin && a.Operand < outerSlotMaxExclusive)
+        {
+            field = _fields[b.Operand];
+            outerSlotIndex = a.Operand - outerSlotMin;
+            slotDeclaredIntegral = desc.First.Declared is VarType.I4 or VarType.I2 or VarType.UI1;
+            return true;
+        }
+        return false;
+    }
 
     /// <summary>The field when the whole expression is one field reference.</summary>
     public ColumnBinding? BareField => _program.Length == 1 && _program[0].Op == Op.LoadField ? _fields[_program[0].Operand] : null;
