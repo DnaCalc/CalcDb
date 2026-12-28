@@ -1,6 +1,6 @@
 # II-03. VFS, pager and page cache
 
-Book **v1.2** · 2026-12-27 · [Release record](00-book-release.md).
+Book **v1.2.1** · 2026-12-28 · [Release record](00-book-release.md).
 
 The recommended implementation is a bounded pool of stable, immutable page images above buffered, explicitly positioned I/O. Each Workspace/Connection locker owns separate mutable images and accepted deltas; several such overlays may coexist. Native page references determine what to fetch; a visibility resolver determines which image may satisfy the fetch. The pager never writes an uncommitted image to the database merely to evict it. It executes the transaction coordinator's ordered native write program.
 

@@ -1,6 +1,6 @@
 # I-04. Format, rows, long values and allocation
 
-Book **v1.2** · 2026-12-27 · [Release record](00-book-release.md).
+Book **v1.2.1** · 2026-12-28 · [Release record](00-book-release.md).
 
 **Requirement trace:** Primary: RQ-PROD-03, RQ-PROD-04, RQ-PROD-05, RQ-STORE-03, RQ-FMT-01, RQ-FMT-02, RQ-FMT-03. Shared obligations: RQ-LATE-01, RQ-LATE-03, RQ-LATE-04, RQ-OUT-01, RQ-OUT-02, RQ-SRC-01, RQ-ORACLE-02, RQ-STORE-01, RQ-STORE-02, RQ-TYPE-01. Full requirement text and Part II ownership are in I-16.
 
@@ -102,7 +102,7 @@ R-FMT-1/2 and R-PRESERVE-1 compare ACE-created fixtures, CalcDb mutations, ACE/A
 
 ## Deciding experiments
 
-The full fixtures, captures, branch choices and effort estimates are in [A-02](A-02-experiments.md); the complete source ledger is in [A-01](A-01-sources.md). By v1.2, `R-FMT-1`, `R-FMT-2`, and `R-PRESERVE-1` are empirically observed and sealed against real ACE 16 builds in `evidence/` (including `r-fmt-1/`, `r-fmt-2*`, `r-preserve-1/`, `r-q-fmt-sort/`, `r-q44`–`r-q113`), while `R-WASM-1`, `R-ODBC-1` Driver Manager, and hardware power-loss `R-CRASH-1` cuts remain unexecuted.
+The full fixtures, captures, branch choices and effort estimates are in [A-02](A-02-experiments.md); the complete source ledger is in [A-01](A-01-sources.md). By v1.2.1, `R-FMT-1`, `R-FMT-2`, and `R-PRESERVE-1` are empirically observed and sealed against real ACE 16 builds in `evidence/` (including `r-fmt-1/`, `r-fmt-2*`, `r-preserve-1/`, `r-q-fmt-sort/`, `r-q44`–`r-q115`, `r-access-reopen-preservation/`), while `R-WASM-1`, hardware power-loss `R-CRASH-1` cuts, and SMB `WRITE-NET` remain unexecuted.
 
 **R-FMT-1 (L)** selects file-visible descriptor boundaries from independently created Jet 4/ACE fixtures, starting after R-ORACLE-1. Unexplained signatures or byte ranges remain explicit and block claims of support for affected writes; the [full card](A-02-experiments.md#r-fmt-1--format-families-descriptors-and-minimal-valid-files) defines the discriminating creation and inspection cases.
 

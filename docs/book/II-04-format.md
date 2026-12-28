@@ -1,6 +1,6 @@
 # II-04. Format, rows, long values and allocation
 
-Book **v1.2** · 2026-12-27 · [Release record](00-book-release.md).
+Book **v1.2.1** · 2026-12-28 · [Release record](00-book-release.md).
 
 This chapter specifies the physical layer that turns a checked page image into a row, a field or a long value, and turns an accepted logical change into complete native page images and reference changes. **The preferred design is a compiled format description, raw-preserving row edits and an allocator that plans the complete map/reference change before publishing it.** Concrete Jet 4/ACE structures drive that design below. II-03 supplies page identity, pins, positioned I/O and phase-image execution; it does not decide what a field or allocation bit means.
 
@@ -473,30 +473,30 @@ Decode the first three numerical components by their specified widths and leave 
 
 ### 5.5 Date/Time Extended: 42 bytes and 100 ns units
 
-Sealed ACE 16 captures (`evidence/r-sort-3/create-nums-accdb/`, `evidence/r-q-fmt-sort/dt2-ticks-accdb/`, `evidence/r-q49-dt2-draftprops/dt2-*`, `evidence/r-q104-ready-gate/`, `evidence/r-q108-ready-gate/`) close `RQ-TYPE-01` and show that ACE 16's 42-byte `DATETIME2` (`TypeCode = 0x14`, `Length = 42`, fixed `Flags = 0x03`, format version bump to `0x06` with `FCMin*Ver = "16.0.12600.10000"`) uses **three route-specific stored layouts** rather than the single layout in pinned `ColumnImpl`:
+Sealed ACE 16 captures (`evidence/r-sort-3/create-nums-accdb/`, `evidence/r-q-fmt-sort/dt2-ticks-accdb/`, `evidence/r-q49-dt2-draftprops/dt2-*`, `evidence/r-q87-ready-gate/` `1f7121b281.a1`, `evidence/r-q104-ready-gate/`, `evidence/r-q108-ready-gate/`) close `RQ-TYPE-01` and show that ACE 16's 42-byte `DATETIME2` (`TypeCode = 0x14`, `Length = 42`, fixed `Flags = 0x03`, format version bump to `0x06` with `FCMin*Ver = "16.0.12600.10000"`) uses **three route-specific stored ASCII layouts** (plus ADO's `DBTIMESTAMP` write path) rather than the single layout in pinned `ColumnImpl`:
 
 1. **Table-type DAO `Field.Value` put (15 day digits, scale 7):**
 
 | Offset / length | Encoding | Meaning |
 | --- | --- | --- |
-| `0 / 15` | ASCII decimal digits, zero-padded | Day count since `0001-01-01` (`0001-01-01` = `0`) |
+| `0 / 15` | ASCII decimal digits, zero-padded | Day count since `0001-01-01` (`0001-01-01` = `0`; `OleEpochDays` for `1899-12-30` = **`693593`**) |
 | `15 / 1` | `3A` | Colon separator |
 | `16 / 12` | ASCII decimal digits, zero-padded | Whole seconds since midnight |
 | `28 / 7` | ASCII decimal digits | Fraction of a second in 100-nanosecond units (`10^-7` s) |
 | `35 / 2` | `3A 37` | `:7` scale suffix |
 | `37 / 5` | Five zero/slack bytes | NUL terminator plus trailing slack (byte 40 may carry non-deterministic slack across repeats) |
 
-Observed ACE 16 examples (`evidence/r-sort-3/create-nums-accdb/`): `000000000693594:0000000432000000000:7` (`1899-12-30 12:00:00`) and `000000000730119:0000000432005000000:7` (`2000-01-01 12:00:00.5`).
+Observed ACE 16 examples (`evidence/r-sort-3/create-nums-accdb/`): `000000000693593:0000000432000000000:7` (`1899-12-30 12:00:00`, `OleEpochDays = 693593`) and `000000000730119:0000000432005000000:7` (`2000-01-01 12:00:00.5`).
 
 2. **SQL `INSERT` literal (19 day digits, scale 7 — `%019:%019:7\0`):** matches the pinned 42-byte reference layout (`0 / 19` day digits, `19 / 1` colon `3A`, `20 / 12` whole seconds, `32 / 7` fraction, `39 / 3` `3A 37 00`; e.g., `0000000000000000001:0000000037231234567:7\0` for `0001-01-02 01:02:03.1234567`).
-3. **SQL `UPDATE` and table-opened DAO Dynaset `Edit` (19 day digits, scale 0 — `%019:%019:0\0`):** stores `19` day digits, `:`, `12` whole seconds + `7` zero fraction digits, `:0\0`, truncating fractional seconds to `.0000000` (`evidence/r-q49-dt2-draftprops/dt2-update-invalid-accdb/`, `evidence/r-q104-ready-gate/dao-recordcount-fetchfailure-and-fieldtype-edges-accdb-mdb/` page 50).
+3. **SQL `UPDATE` and table-opened DAO Dynaset `Edit` (19 day digits, scale 0 — `%019:%019:0\0`):** stores `19` day digits, `:`, **`19` zero-padded whole-second digits** (e.g., `0000000000000739679:0000000000000049501:0\0`), `:0\0`, truncating fractional seconds to `.0000000` (`evidence/r-q49-dt2-draftprops/dt2-update-invalid-accdb/`, `evidence/r-q104-ready-gate/dao-recordcount-fetchfailure-and-fieldtype-edges-accdb-mdb/` page 50).
 
 Because ACE frames all 42 raw row bytes directly into its 55-byte II-05 index key (five 8-byte chunks separated by `09`, then 2 bytes + six `00` + `02`), `'0'` (`0x30`) sorts before `':'` (`0x3A`) at byte 15, explaining why SQL-inserted 19-digit rows order ahead of equal or later table-type DAO 15-digit rows in native index scans (`evidence/r-q-fmt-sort/dt2-ticks-accdb/`).
 
-**Observed rounding, bounds, and public surface (`dt2-ticks-accdb`, `r-q49`, `r-q108`):**
+**Observed rounding, bounds, and public surface (`dt2-ticks-accdb`, `r-q49`, `r-q87`, `r-q108`):**
 - Seven fractional decimal digits (100 ns increments; Microsoft's "1 nanosecond" doc phrasing conflicts with actual 100 ns storage). The 8th fractional digit rounds **half up** (not half-to-even, and not truncated): `.00000005 -> .0000001`, `.12345665 -> .1234567`, `.99999995` carries into the next second; `9999-12-31 23:59:59.99999995` is accepted and reads back as `"12/31/9999 24:00:00.0000000"`.
 - Year `0` (`0000-12-31 23:59:59.9999999`) and year `10000` are refused: a DAO recordset put fails `0x80020009` (row stays `Null`) and a SQL literal fails `3464`.
-- DAO exposes `Field.Type = 26`, `Size = 42`, `Attributes = 1`, reads `VT_BSTR` `"MM/DD/YYYY HH:MM:SS.fffffff"` (ISO/date-only/time-only strings, `#date#`, `VT_DATE`, and `Null` accepted on put), and `CStr(V)` on a `DATETIME2` value fails with `0x800A0BFF`. ADO exposes `Field.Type = 135`, `DefinedSize = 42`, `Precision = 255`, `Scale = 255`, and refuses non-Null reads/puts (`0x80040E21`/`0x80020005`/`0x80040E39`).
+- DAO exposes `Field.Type = 26`, `Size = 42`, `Attributes = 1`, reads `VT_BSTR` `"MM/DD/YYYY HH:MM:SS.fffffff"` (ISO/date-only/time-only strings, `#date#`, `VT_DATE`, and `Null` accepted on put), and `CStr(V)` on a `DATETIME2` value fails with `0x800A0BFF`. ADO exposes `Field.Type = 135`, `DefinedSize = 42`, `Precision = 255`, `Scale = 255`: **ADO `VT_DATE` writes to `DATETIME2` succeed** (`r-q87-ready-gate` `1f7121b281.a1`), storing raw zero-padded `DBTIMESTAMP` bytes, while non-Null ADO reads fail `0x80040E21` and unsupported non-`VT_DATE` non-Null puts fail `0x80020005`/`0x80040E21`/`0x80040E39`.
 
 The exact physical decoder recognizes both 15-digit (`:` at 15) and 19-digit (`:` at 19) forms and both `:7` and `:0` scale trailers while retaining the original 42 raw bytes for untouched relocation and index-key emission. Parse digits using checked arithmetic; valid day counts run `0..3,652,058`, whole seconds `< 86400` (plus the observed carry-to-`24:00:00` boundary), and fraction `< 10^7`. An extended value never travels through `Double`, ordinary `DATE`, or a millisecond timestamp as its storage representation.[^col][^extended]
 
