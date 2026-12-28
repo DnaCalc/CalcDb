@@ -769,7 +769,7 @@ internal sealed unsafe class DBEngineObject : DaoObject
         }
 
         // 4. Parse DstLocale (optional arg 2).
-        if (ParseCompactDstLocale(args.Length > 2 ? args[2] : 0, out TextSortOrder? dstSortOrder, out ushort? dstCodePage, out bool dstInvalidLocaleSentinel, out string? dstPassword, out bool clearPassword) is { } dstLocaleFail)
+        if (ParseCompactDstLocale(args.Length > 2 ? args[2] : 0, out TextSortOrder? dstSortOrder, out ushort? dstCodePage, out bool dstInvalidLocaleSentinel, out string? dstPassword, out bool clearPassword, out bool? dstLargeFileMode) is { } dstLocaleFail)
         {
             return dstLocaleFail;
         }
@@ -848,11 +848,17 @@ internal sealed unsafe class DBEngineObject : DaoObject
             return CallResult.Fail(Failure.NotModelled("NotModelled.CompactSourceFormat", $"CompactDatabase source format {srcProfile.Format} is not recorded"));
         }
 
-        // Option bit rules (RB-OPTIONS; evidence/r-cplx-rebuild/options-version, negative-open-and-compact):
+        // Option bit rules (RB-OPTIONS; evidence/r-cplx-rebuild/options-version, negative-open-and-compact;
+        // evidence/r-large-1/lfm-opts-accdb 62acdb5b77.a1; evidence/r-large-1-supplement/lfm-opts-create-matrix-accdb 2c8268e005.a1):
+        // - High Large-File-Mode bit masks 0x20000000 / 0x40000000 / 0x60000000 -> 3001 InvalidArgument.
         // - ACCDB + dbEncrypt(2) or dbDecrypt(4) -> 3001 InvalidArgument.
         // - MDB + dbVersion140(256) -> 3914 CollatingNotSupportedForFormat.
         // - ACCDB + dbVersion140(256) -> NotModelled.CompactAce2010 (ACE 2010 format is outside W-L1).
         // - Undefined option bit 1024 -> ignored, keeps source format (negative-open-and-compact step 84).
+        if ((optionFlags & (0x2000_0000 | 0x4000_0000)) != 0)
+        {
+            return Fail(3001, DaoErrors.InvalidArgument);
+        }
         if (srcIsAccdb && (optionFlags & 6) != 0)
         {
             return Fail(3001, DaoErrors.InvalidArgument);
@@ -897,6 +903,11 @@ internal sealed unsafe class DBEngineObject : DaoObject
         if ((encryptJet4 || decryptJet4) && targetFormat != FileFormat.Jet4)
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.CompactEncryptDecrypt", $"CompactDatabase Jet 4 MDB to {targetFormat} with encrypt/decrypt option {optionFlags} is not recorded"));
+        }
+        if (targetFormat == FileFormat.Jet4 && dstLargeFileMode == true)
+        {
+            // A-04 §§1.2, 3.2: Large-File Mode is ACCDB-only; Jet 4 MDB opt-in fails DAO 3001.
+            return Fail(3001, DaoErrors.InvalidArgument);
         }
 
         // Ace2010 sources are admitted for:
@@ -995,13 +1006,15 @@ internal sealed unsafe class DBEngineObject : DaoObject
         out ushort? dstCodePage,
         out bool dstInvalidLocaleSentinel,
         out string? dstPassword,
-        out bool clearPassword)
+        out bool clearPassword,
+        out bool? largeFileMode)
     {
         sortOrder = null;
         dstCodePage = null;
         dstInvalidLocaleSentinel = false;
         dstPassword = null;
         clearPassword = false;
+        largeFileMode = null;
         if (arg == 0)
         {
             return null;
@@ -1057,6 +1070,25 @@ internal sealed unsafe class DBEngineObject : DaoObject
                 }
                 continue;
             }
+            if (key.Equals("CalcDbLargeFile", StringComparison.OrdinalIgnoreCase))
+            {
+                // A-04 §§3.1, 3.2; evidence/r-large-1/lfm-opts-accdb 62acdb5b77.a1;
+                // evidence/r-large-1-supplement/lfm-opts-create-matrix-accdb 2c8268e005.a1:
+                // standalone or combined ;CalcDbLargeFile=1|0 (last-wins on duplicates; invalid values fail DAO 3001).
+                if (value == "1")
+                {
+                    largeFileMode = true;
+                }
+                else if (value == "0")
+                {
+                    largeFileMode = false;
+                }
+                else
+                {
+                    return Fail(3001, DaoErrors.InvalidArgument);
+                }
+                continue;
+            }
             if (key.Equals("LANGID", StringComparison.OrdinalIgnoreCase))
             {
                 if (!WorkspaceObject.TryParseLocaleNumber(value, out int parsed))
@@ -1102,7 +1134,7 @@ internal sealed unsafe class DBEngineObject : DaoObject
         }
         if (langId is null)
         {
-            if (codePage is null && country is null && (dstPassword is not null || clearPassword))
+            if (codePage is null && country is null && (dstPassword is not null || clearPassword || largeFileMode is not null))
             {
                 return null;
             }
@@ -2688,6 +2720,16 @@ internal sealed unsafe class WorkspaceObject : DaoObject
                 continue;
             }
             string key = rawToken[..eq].Trim();
+            if (key.Equals("CalcDbLargeFile", StringComparison.OrdinalIgnoreCase))
+            {
+                // A-04 §3.1: accept and strip ;CalcDbLargeFile=1|0 cleanly on OpenDatabase Connect strings.
+                string largeVal = rawToken[(eq + 1)..].Trim();
+                if (largeVal is not ("0" or "1"))
+                {
+                    return OpenConnectParseResult.InvalidArgument;
+                }
+                continue;
+            }
             if (!key.Equals("PWD", StringComparison.OrdinalIgnoreCase) || sawPwd)
             {
                 return OpenConnectParseResult.NotModelled;
@@ -2749,7 +2791,7 @@ internal sealed unsafe class WorkspaceObject : DaoObject
             return CallResult.Fail(Failure.NotImplemented("CreateDatabase with a non-text Locale argument"));
         }
 
-        if (ValidateCreateLocale(locale, out TextSortOrder sortOrder, out int? parsedCodePage, out int? parsedCountry, out bool hasCountry, out bool hasUnparsedCp, out bool hasUnparsedCountry, out string? password) is { } localeFailure)
+        if (ValidateCreateLocale(locale, out TextSortOrder sortOrder, out int? parsedCodePage, out int? parsedCountry, out bool hasCountry, out bool hasUnparsedCp, out bool hasUnparsedCountry, out string? password, out bool? largeFileMode) is { } localeFailure)
         {
             return localeFailure;
         }
@@ -2757,6 +2799,12 @@ internal sealed unsafe class WorkspaceObject : DaoObject
         if (ValidateCreateOption(args.Length > 2 ? args[2] : 0, out FileFormat format, out bool encryptJet4) is { } optionFailure)
         {
             return optionFailure;
+        }
+
+        if (format == FileFormat.Jet4 && largeFileMode == true)
+        {
+            // A-04 §§1.2, 3.1, 3.2: Jet 4 MDB (dbVersion40 / Option 64 / 66 / 192) refuses ;CalcDbLargeFile=1 with DAO 3001.
+            return Fail(3001, DaoErrors.InvalidArgument);
         }
 
         bool hasCodePage = parsedCodePage is not null;
@@ -2884,9 +2932,14 @@ internal sealed unsafe class WorkspaceObject : DaoObject
             FileFormat.Ace2010 => NewDatabaseRequest.Accdb2010(),
             _ => NewDatabaseRequest.Accdb(sortOrder),
         };
-        if (password is not null || encryptJet4)
+        if (password is not null || encryptJet4 || largeFileMode == true)
         {
-            request = request with { Password = password, EncryptJet4 = encryptJet4 };
+            request = request with
+            {
+                Password = password,
+                EncryptJet4 = encryptJet4,
+                LargeFileMode = largeFileMode == true,
+            };
         }
         CallResult result = DatabaseObject.Create(this, name, request, out DatabaseObject? database);
         if (database is not null)
@@ -2907,7 +2960,7 @@ internal sealed unsafe class WorkspaceObject : DaoObject
         return arg != 0 && Args.TypeOf(arg) == VarType.Bstr ? "" : null;
     }
 
-    private CallResult? ValidateCreateLocale(string locale, out TextSortOrder sortOrder, out int? codePage, out int? parsedCountry, out bool hasCountry, out bool hasUnparsedCp, out bool hasUnparsedCountry, out string? password)
+    private CallResult? ValidateCreateLocale(string locale, out TextSortOrder sortOrder, out int? codePage, out int? parsedCountry, out bool hasCountry, out bool hasUnparsedCp, out bool hasUnparsedCountry, out string? password, out bool? largeFileMode)
     {
         sortOrder = NewDatabaseRequest.GeneralLegacySort;
         codePage = null;
@@ -2916,6 +2969,7 @@ internal sealed unsafe class WorkspaceObject : DaoObject
         hasUnparsedCp = false;
         hasUnparsedCountry = false;
         password = null;
+        largeFileMode = null;
 
         // r-sort-3/create-locale-spellings: "" -> 3001, missing leading ';' -> 3170.
         // r-q62-ready-gate/create-locale-remaining-and-lu-accdb (3cdb3850c2.a1): bare ';' -> 3424,
@@ -2967,6 +3021,26 @@ internal sealed unsafe class WorkspaceObject : DaoObject
                     return Fail(3031, "Not a valid password.");
                 }
                 password = rawPwd;
+                continue;
+            }
+            if (key.Equals("CalcDbLargeFile", StringComparison.OrdinalIgnoreCase))
+            {
+                // A-04 §§3.1, 3.2; evidence/r-large-1/lfm-opts-accdb 62acdb5b77.a1;
+                // evidence/r-large-1-supplement/lfm-opts-create-matrix-accdb 2c8268e005.a1:
+                // must accompany a valid LANGID (standalone ;CalcDbLargeFile=1|0 falls through to DAO 3424);
+                // duplicate/conflicting 0/1 tokens use last-wins; invalid values fail DAO 3001.
+                if (value == "1")
+                {
+                    largeFileMode = true;
+                }
+                else if (value == "0")
+                {
+                    largeFileMode = false;
+                }
+                else
+                {
+                    return Fail(3001, DaoErrors.InvalidArgument);
+                }
                 continue;
             }
             if (key.Equals("LANGID", StringComparison.OrdinalIgnoreCase))

@@ -93,6 +93,22 @@ public sealed class InProcessFileCoordinator
         }
     }
 
+    /// <summary>True when another in-process <see cref="ComDatabaseSession"/> besides <paramref name="session"/> is registered on this file.</summary>
+    public bool HasOtherRegisteredSession(ComDatabaseSession session)
+    {
+        lock (_gate)
+        {
+            foreach (ComDatabaseSession existing in _sessions.Keys)
+            {
+                if (!ReferenceEquals(existing, session))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
     public bool TryGetFormat(out FileFormat format)
     {
         lock (_gate)
