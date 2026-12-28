@@ -215,6 +215,135 @@ internal static unsafe class CompositeIndexSeek
     }
 
     /// <summary>
+    /// Attempts to narrow one base-table slot of a multi-table <c>SELECT</c> using a physical B-tree index over
+    /// top-level <c>AND</c> conjuncts of <c>WHERE</c> that constrain <paramref name="slot"/>.
+    /// Candidates are returned sorted in ascending physical <c>(Page, Row)</c> order, matching <c>ScanAll</c>.
+    /// </summary>
+    internal static bool TryCollectSlotCandidates(
+        BoundSelect plan,
+        int slot,
+        ISqlDatabase database,
+        NativeVariant[] parameters,
+        out List<RowId>? candidates,
+        out SqlFailure? failure)
+    {
+        candidates = null;
+        failure = null;
+
+        if (plan.Where is not { UsesSubqueries: false, UsesDomainFunctions: false, HasVolatileOrHostCall: false }
+            || plan.ComplexExpansionList.Count > 0
+            || plan.Syntax.Where?.Syntax.Root is not { } root
+            || slot < 0
+            || slot >= plan.Sources.Count)
+        {
+            return false;
+        }
+
+        SourceSlot source = plan.Sources[slot];
+        if (source.Subquery is not null || source.Table is not { PhysicalIndexes.Count: > 0 } table)
+        {
+            return false;
+        }
+
+        var conjuncts = new List<SyntaxNode>(4);
+        FlattenAndConjuncts(root, conjuncts);
+        if (conjuncts.Count == 0)
+        {
+            return false;
+        }
+
+        IndexDescriptorRules idxRules = FormatDescriptor.Jet4Family.IndexDescriptor;
+
+        if (conjuncts.Count == 1
+            && TryMatchNullComparison(table, source, plan, parameters, conjuncts[0], out ColumnDescriptor? nullCol))
+        {
+            bool hasNonIgnoreNullsIndex = table.PhysicalIndexes.Any(pi =>
+                pi.Columns.Count > 0
+                && pi.Columns[0].PhysicalNumber == nullCol!.PhysicalNumber
+                && !pi.IgnoreNulls(idxRules));
+            if (hasNonIgnoreNullsIndex)
+            {
+                candidates = [];
+                return true;
+            }
+        }
+
+        int pkPhysicalNumber = -1;
+        foreach (LogicalIndex li in table.LogicalIndexes)
+        {
+            if (li.IndexType == idxRules.PrimaryKeyType
+                && li.PhysicalNumber >= 0
+                && li.PhysicalNumber < table.PhysicalIndexes.Count)
+            {
+                pkPhysicalNumber = li.PhysicalNumber;
+                break;
+            }
+        }
+
+        var colBounds = new Dictionary<int, ColumnPredicates>();
+        for (int ci = 0; ci < conjuncts.Count; ci++)
+        {
+            ExtractConjunctBounds(table, source, plan, parameters, database, conjuncts[ci], ci, colBounds);
+        }
+        if (colBounds.Count == 0)
+        {
+            return false;
+        }
+
+        SeekCandidate? best = null;
+        foreach (PhysicalIndex pi in table.PhysicalIndexes)
+        {
+            bool isPk = pi.Number == pkPhysicalNumber;
+            SeekCandidate? cand = EvaluateIndex(table, pi, isPk, idxRules, colBounds, conjuncts.Count, preserveIndexOrderIfPurePk: false);
+            if (cand is not null && (best is null || IsBetterCandidate(cand, best, preferPurePk: false)))
+            {
+                best = cand;
+            }
+        }
+        if (best is null)
+        {
+            return false;
+        }
+
+        IndexNavigator? nav = database.OpenIndex(table, best.Index, out string? indexFailure);
+        if (indexFailure is not null)
+        {
+            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.Storage", indexFailure);
+            return false;
+        }
+        if (nav is null)
+        {
+            return false;
+        }
+
+        KeyBound startBound = best.StartExclusive ? KeyBound.After(best.StartKey) : KeyBound.Low(best.StartKey);
+        KeyBound stopBound = best.StopExclusive ? KeyBound.Low(best.StopKey) : KeyBound.After(best.StopKey);
+
+        var matched = new List<RowId>();
+        for (IndexPosition? p = nav.LowerBound(startBound); p is { } at; p = nav.Next(at))
+        {
+            if (nav.IsAtOrAfter(at, stopBound) || nav.LastFailure is not null)
+            {
+                break;
+            }
+            matched.Add(at.Row);
+        }
+        if (nav.LastFailure is { } navFailure)
+        {
+            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.Storage", navFailure.Predicate);
+            return false;
+        }
+
+        if (matched.Count > 1)
+        {
+            matched.Sort(static (a, b) => a.Page != b.Page ? a.Page.CompareTo(b.Page) : a.Row.CompareTo(b.Row));
+        }
+
+        candidates = matched;
+        return true;
+    }
+
+    /// <summary>
     /// Returns <see langword="true"/> when <paramref name="plan"/>'s single-table <c>WHERE</c> pins an exact
     /// equality prefix on all leading columns <c>0..^1</c> of compound index <paramref name="index"/>
     /// (used by <c>SelectCursor.Preparer.DynasetTieSign</c> for <c>evidence/r-q105-ready-gate/sql-composite-index-seek-range-and-roworder-accdb-mdb</c>
@@ -970,6 +1099,37 @@ internal static unsafe class CompositeIndexSeek
         {
             if (string.Equals(c.Name, colName, StringComparison.OrdinalIgnoreCase))
             {
+                if (dot < 0 && plan.Sources.Count > 1)
+                {
+                    for (int si = 0; si < plan.Sources.Count; si++)
+                    {
+                        SourceSlot other = plan.Sources[si];
+                        if (ReferenceEquals(other, source))
+                        {
+                            continue;
+                        }
+                        if (other.Subquery is { } sub)
+                        {
+                            for (int oi = 0; oi < sub.Columns.Count; oi++)
+                            {
+                                if (string.Equals(sub.Columns[oi].Name, colName, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    return false;
+                                }
+                            }
+                        }
+                        else if (other.Table is { } otherTable)
+                        {
+                            foreach (ColumnDescriptor oc in otherTable.Columns)
+                            {
+                                if (string.Equals(oc.Name, colName, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                }
                 col = c;
                 return true;
             }
@@ -1022,12 +1182,29 @@ internal static unsafe class CompositeIndexSeek
         }
         if (!p.Declared)
         {
-            // Undeclared parameter must not shadow a table column.
-            foreach (ColumnDescriptor c in table.Columns)
+            // Undeclared parameter must not shadow any source table column.
+            for (int si = 0; si < plan.Sources.Count; si++)
             {
-                if (string.Equals(c.Name, name, StringComparison.OrdinalIgnoreCase))
+                SourceSlot s = plan.Sources[si];
+                if (s.Subquery is { } sub)
                 {
-                    return false;
+                    for (int oi = 0; oi < sub.Columns.Count; oi++)
+                    {
+                        if (string.Equals(sub.Columns[oi].Name, name, StringComparison.OrdinalIgnoreCase))
+                        {
+                            return false;
+                        }
+                    }
+                }
+                else if (s.Table is { } st)
+                {
+                    foreach (ColumnDescriptor c in st.Columns)
+                    {
+                        if (string.Equals(c.Name, name, StringComparison.OrdinalIgnoreCase))
+                        {
+                            return false;
+                        }
+                    }
                 }
             }
         }
