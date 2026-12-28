@@ -952,6 +952,123 @@ public sealed class NativeRowAndDataPageTests
         }
     }
 
+    [Fact]
+    public void Wave19_CanDeleteSlot_matches_TryDeleteSlot_and_IsEmpty()
+    {
+        byte[] page = EmptyDataPage(owner: 50);
+        Assert.True(DataPages.TryAppendRow(page, [0x01, 0x02, 0x03, 0x04], D, out byte s0, out _));
+        Assert.True(DataPages.TryAppendRow(page, [0x10, 0x20, 0x30, 0x40, 0x50], D, out byte s1, out _));
+
+        // Deleting s0 leaves s1 alive -> not empty, matches trial TryDeleteSlot.
+        Assert.True(DataPages.CanDeleteSlot(page, s0, D, out bool empties0, out string? err0), err0);
+        Assert.False(empties0);
+        byte[] copy0 = page.ToArray();
+        Assert.True(DataPages.TryDeleteSlot(copy0, s0, D, out string? tryErr0), tryErr0);
+        Assert.False(DataPages.IsEmpty(copy0, D));
+
+        // Deleting s1 from copy0 empties the page.
+        Assert.True(DataPages.CanDeleteSlot(copy0, s1, D, out bool empties1, out string? err1), err1);
+        Assert.True(empties1);
+        byte[] copy1 = copy0.ToArray();
+        Assert.True(DataPages.TryDeleteSlot(copy1, s1, D, out string? tryErr1), tryErr1);
+        Assert.True(DataPages.IsEmpty(copy1, D));
+
+        // Deleting an already-deleted slot fails with the same outcome as TryDeleteSlot.
+        Assert.False(DataPages.CanDeleteSlot(copy0, s0, D, out _, out string? delErr));
+        Assert.NotNull(delErr);
+
+        // LVAL page is refused.
+        byte[] lval = EmptyDataPage(owner: 0);
+        "LVAL"u8.CopyTo(lval.AsSpan(D.DataPage.Owner.Offset));
+        Assert.False(DataPages.CanDeleteSlot(lval, 0, D, out _, out string? lvalErr));
+        Assert.NotNull(lvalErr);
+    }
+
+    [Fact]
+    public void Wave19_EncodedFieldInput_inline_matches_EncodedField_and_preserves_record_api()
+    {
+        // Preserved EncodedField public record API: named constructor arguments, Deconstruct, init/with.
+        var original = new EncodedField(IsNull: false, Boolean: false, Bytes: [1, 2, 3, 4]);
+        (bool isNull, bool boolean, byte[]? bytes) = original;
+        Assert.False(isNull);
+        Assert.False(boolean);
+        Assert.Equal([1, 2, 3, 4], bytes);
+        EncodedField mutated = original with { IsNull = true };
+        Assert.True(mutated.IsNull);
+
+        TableDefinition table = MakeTable(
+            maxColumns: 5,
+            variableColumns: 1,
+            columns:
+            [
+                FixedCol("B", 0, NativeTypes.Byte, 1, 0),
+                FixedCol("I", 1, NativeTypes.Long, 4, 1),
+                FixedCol("D", 2, NativeTypes.Double, 8, 5),
+                FixedCol("G", 3, NativeTypes.Guid, 16, 13),
+                VarCol("T", 4, NativeTypes.Text, 50, 0),
+            ]);
+
+        byte[] bBytes = [0x2A];
+        byte[] iBytes = [0x01, 0x00, 0x00, 0x00];
+        byte[] dBytes = BitConverter.GetBytes(3.141592653589793);
+        byte[] gBytes = [0, 1, 0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+        byte[] tBytes = [0xFF, 0xFE, (byte)'h', (byte)'i'];
+
+        EncodedField[] arrayFields =
+        [
+            EncodedField.OfBytes(bBytes),
+            EncodedField.OfBytes(iBytes),
+            EncodedField.OfBytes(dBytes),
+            EncodedField.OfBytes(gBytes),
+            EncodedField.OfBytes(tBytes),
+        ];
+        EncodedFieldInput[] inlineFields =
+        [
+            EncodedFieldInput.OfInlineBytes(bBytes),
+            EncodedFieldInput.OfInlineBytes(iBytes),
+            EncodedFieldInput.OfInlineBytes(dBytes),
+            EncodedFieldInput.OfInlineBytes(gBytes),
+            EncodedFieldInput.OfBytes(tBytes),
+        ];
+        Assert.True(inlineFields[0].HasInlineBytes);
+        Assert.True(inlineFields[3].HasInlineBytes);
+        Assert.False(EncodedFieldInput.OfInlineBytes(new byte[17]).HasInlineBytes);
+
+        Assert.True(RowEncoder.TryEncode(table, arrayFields, D, out byte[]? expectedRow, out string? errA), errA);
+        Assert.True(RowEncoder.TryEncode(table, (ReadOnlySpan<EncodedFieldInput>)inlineFields, D, out byte[]? actualRow, out string? errB), errB);
+        Assert.Equal(expectedRow, actualRow);
+    }
+
+    [Fact]
+    public void Wave21_TryAppendPrefixedRow_matches_TryAppendRow_and_handles_overlap()
+    {
+        byte[] pageA = EmptyDataPage(owner: 0);
+        "LVAL"u8.CopyTo(pageA.AsSpan(D.DataPage.Owner.Offset));
+        byte[] pageB = pageA.ToArray();
+
+        byte[] prefix = [0x01, 0x02, 0x03, 0x04];
+        byte[] payload = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60];
+        byte[] combined = [.. prefix, .. payload];
+
+        Assert.True(DataPages.TryAppendRow(pageA, combined, D, out byte slotA, out string? errA, lval: true), errA);
+        Assert.True(DataPages.TryAppendPrefixedRow(pageB, prefix, payload, D, out byte slotB, out string? errB, lval: true), errB);
+        Assert.Equal(slotA, slotB);
+        Assert.Equal(pageA, pageB);
+
+        // Astra Wave 21 m2: payload overlapping prefixDest inside destination page still produces exact prefix || payload.
+        byte[] pageC = EmptyDataPage(owner: 0);
+        "LVAL"u8.CopyTo(pageC.AsSpan(D.DataPage.Owner.Offset));
+        int targetStart = D.PageSize - combined.Length;
+        payload.CopyTo(pageC.AsSpan(targetStart, payload.Length));
+        Assert.True(DataPages.TryAppendPrefixedRow(pageC, prefix, pageC.AsSpan(targetStart, payload.Length), D, out byte slotC, out string? errC, lval: true), errC);
+        Assert.Equal(slotA, slotC);
+        Assert.Equal(combined, pageC.AsSpan(targetStart, combined.Length).ToArray());
+
+        // Empty prefix + empty payload returns false cleanly.
+        Assert.False(DataPages.TryAppendPrefixedRow(pageC, [], [], D, out _, out string? emptyErr, lval: true));
+        Assert.NotNull(emptyErr);
+    }
+
     private static byte[] EmptyDataPage(uint owner)
     {
         byte[] page = new byte[D.PageSize];

@@ -1,5 +1,7 @@
 using System.Buffers;
+using System.Collections.Immutable;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 
 namespace CalcDb.Storage;
 
@@ -179,6 +181,18 @@ public sealed class PrivateOverlay : IDisposable
 
     internal ulong MutationGenerationValue { get; set; }
 
+    internal ulong CachedSnapshotGeneration { get; set; } = ulong.MaxValue;
+
+    internal ImmutableArray<(ulong Page, ImageId Image)> CachedSnapshot { get; set; }
+
+    /// <summary>Advance mutation generation and immediately drop any obsolete cached snapshot array (Astra Wave 20 #3).</summary>
+    internal void AdvanceMutationGeneration()
+    {
+        MutationGenerationValue++;
+        CachedSnapshot = default;
+        CachedSnapshotGeneration = ulong.MaxValue;
+    }
+
     internal PageCache Cache => _cache;
 
     internal void RecordScopePage(int scope, ulong pageNumber) => ScopePages[scope - 1].Add(pageNumber);
@@ -207,6 +221,14 @@ public sealed class PrivateOverlay : IDisposable
 
     /// <summary>The current private revision of <paramref name="pageNumber"/>, if this locker changed it.</summary>
     public ImageId? PrivateImage(ulong pageNumber) => _cache.OverlayImage(this, pageNumber);
+
+    /// <summary>
+    /// Atomically capture this overlay's <see cref="MutationGeneration"/> and every <c>(Page, PrivateImage)</c> pair
+    /// under a single cache latch, reusing a generation-keyed cached <see cref="ImmutableArray{T}"/> when the overlay
+    /// has not mutated since the previous snapshot (Wave 20C).
+    /// </summary>
+    public (ulong Generation, ImmutableArray<(ulong Page, ImageId Image)> Pages) SnapshotPageImages() =>
+        _cache.OverlayPageImagesSnapshot(this);
 
     /// <summary>Apply an accepted delta in the open scope (BeginPageEdit, II-03 §5.1).</summary>
     public EditResult Edit(ulong pageNumber, IPageDelta delta)
@@ -487,6 +509,37 @@ public sealed partial class PageCache
         }
     }
 
+    internal (ulong Generation, ImmutableArray<(ulong Page, ImageId Image)> Pages) OverlayPageImagesSnapshot(PrivateOverlay overlay)
+    {
+        lock (_latch)
+        {
+            ulong gen = overlay.MutationGenerationValue;
+            if (overlay.CachedSnapshotGeneration == gen && !overlay.CachedSnapshot.IsDefault)
+            {
+                return (gen, overlay.CachedSnapshot);
+            }
+            int count = overlay.Pages.Count;
+            ImmutableArray<(ulong Page, ImageId Image)> snapshot;
+            if (count == 0)
+            {
+                snapshot = [];
+            }
+            else
+            {
+                var arr = new (ulong Page, ImageId Image)[count];
+                int i = 0;
+                foreach (KeyValuePair<ulong, OverlayPage> kv in overlay.Pages)
+                {
+                    arr[i++] = (kv.Key, kv.Value.Current);
+                }
+                snapshot = ImmutableCollectionsMarshal.AsImmutableArray(arr);
+            }
+            overlay.CachedSnapshot = snapshot;
+            overlay.CachedSnapshotGeneration = gen;
+            return (gen, snapshot);
+        }
+    }
+
     internal EditResult EditOverlay(PrivateOverlay overlay, ulong pageNumber, IPageDelta delta)
     {
         ArgumentOutOfRangeException.ThrowIfEqual(pageNumber, ulong.MaxValue);
@@ -496,7 +549,8 @@ public sealed partial class PageCache
         bool isCompactable = delta.IsDeterministicWholePageCompactable;
         bool isWholePageFootprint = isCompactable && !replacesPage && footprint == DeltaFootprint.WholePage;
         bool omitWholePageSeen = false;
-        ImageId? copyFrom;
+        ImageId? copyFrom = null;
+        bool copyFromCurrentPage = false;
         ImageId baseImage;
         ImageId leasedImage = default;
         ImageId copySourceLeasedImage = default;
@@ -520,7 +574,17 @@ public sealed partial class PageCache
                     return new EditResult(null, PinFailureKind.NoSource, $"Page {pageNumber} has no image in the locker's view.");
                 }
                 baseImage = selected.Value;
-                copyFrom = replacesPage ? null : baseImage;
+                if (!replacesPage)
+                {
+                    if (overlay.View is null)
+                    {
+                        copyFromCurrentPage = true;
+                    }
+                    else
+                    {
+                        copyFrom = baseImage;
+                    }
+                }
             }
             else
             {
@@ -591,7 +655,7 @@ public sealed partial class PageCache
                     scratchSpan.CopyTo(inPlace.Span);
                     OverlayPage page = overlay.Pages[pageNumber];
                     RecordOverlayDelta(page, delta, seenInPlace, preservesMapLocators, replacesPage, isCompactable, isWholePageFootprint);
-                    overlay.MutationGenerationValue++;
+                    overlay.AdvanceMutationGeneration();
                     return new EditResult(page.Current, null);
                 }
             }
@@ -620,7 +684,17 @@ public sealed partial class PageCache
         int? slot;
         try
         {
-            if (copyFrom is { } from)
+            if (copyFromCurrentPage)
+            {
+                PinResult pinned = Pin(pageNumber);
+                if (!pinned.Succeeded)
+                {
+                    return new EditResult(null, pinned.Failure, pinned.Detail);
+                }
+                source = pinned.Pin;
+                baseImage = source!.Image;
+            }
+            else if (copyFrom is { } from)
             {
                 PinResult pinned = Pin(from);
                 if (!pinned.Succeeded)
@@ -709,7 +783,7 @@ public sealed partial class PageCache
                 {
                     overlay.MaxPagePlusOneCache = pageNumber + 1UL;
                 }
-                overlay.MutationGenerationValue++;
+                overlay.AdvanceMutationGeneration();
             }
             else
             {
@@ -728,7 +802,7 @@ public sealed partial class PageCache
                 }
                 page.Current = revision;
                 RecordOverlayDelta(page, delta, seen, preservesMapLocators, replacesPage, isCompactable, isWholePageFootprint);
-                overlay.MutationGenerationValue++;
+                overlay.AdvanceMutationGeneration();
             }
             return new EditResult(revision, null);
         }
@@ -886,7 +960,7 @@ public sealed partial class PageCache
             {
                 overlay.MaxPagePlusOneValid = false;
             }
-            overlay.MutationGenerationValue++;
+            overlay.AdvanceMutationGeneration();
             return true;
         }
     }
@@ -925,10 +999,12 @@ public sealed partial class PageCache
         if (overlay.Pages.Count > 0)
         {
             overlay.Pages.Clear();
-            overlay.MutationGenerationValue++;
+            overlay.AdvanceMutationGeneration();
         }
         overlay.MaxPagePlusOneCache = 0;
         overlay.MaxPagePlusOneValid = true;
+        overlay.CachedSnapshot = default;
+        overlay.CachedSnapshotGeneration = ulong.MaxValue;
     }
 
     /// <summary>Remove the innermost scope (II-03 §5.1): its deltas go, its pages return to their scope-before revision.</summary>
@@ -967,7 +1043,7 @@ public sealed partial class PageCache
         }
         if (touched.Count > 0)
         {
-            overlay.MutationGenerationValue++;
+            overlay.AdvanceMutationGeneration();
         }
         touched.Clear();
         overlay.Depth--;
@@ -1101,7 +1177,9 @@ public sealed partial class PageCache
         FrameSlot frame = _slots[slot];
         _reserved--;
         var id = new ImageId(page, ++_nextImageSerial);
-        var record = new ImageRecord(id) { Source = ImageSource.ResidentOnly, Owners = 1, Locker = locker.Value, Ready = new FrameHandle(slot, frame.Generation) };
+        ImageRecord record = RentImageRecord(id, ImageSource.ResidentOnly, locker.Value);
+        record.Owners = 1;
+        record.Ready = new FrameHandle(slot, frame.Generation);
         _directory[id] = record;
         frame.Record = record;
         SetFrameStateAndClass(frame, FrameState.MutablePrivate, AdmissionClass.ReuseCandidate);
@@ -1128,7 +1206,15 @@ public sealed partial class PageCache
         return frame.Backing;
     }
 
-    private void ReturnLease(ImageId image) => _slots[_directory[image].Ready!.Value.Slot].IoReferences--;
+    private void ReturnLease(ImageId image)
+    {
+        FrameSlot frame = _slots[_directory[image].Ready!.Value.Slot];
+        frame.IoReferences--;
+        if (frame.IoReferences == 0)
+        {
+            MarkClockCandidateIfEligible(frame.SlotIndex, frame);
+        }
+    }
 
     private void Seal(ImageId image)
     {

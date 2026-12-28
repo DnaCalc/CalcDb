@@ -15,5 +15,6 @@
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="CalcDb.Isam.Tests" />
+    <InternalsVisibleTo Include="CalcDb.Catalog" />
   </ItemGroup>
 </Project>

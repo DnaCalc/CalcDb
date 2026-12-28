@@ -341,6 +341,23 @@ public static class DdlParser
         return p.Statement(out failure);
     }
 
+    /// <summary>
+    /// Parse a DDL statement into a parser-owned <see cref="DdlParseResult"/> carrying the normalized SQL, dialect flag,
+    /// and exclusive statement-or-failure outcome so hosts can reuse one parse across refusal checks, lock planning, and
+    /// <see cref="ActionExecutor.Execute(DdlParseResult, ISqlActionDatabase, int, ActionErrorSource, Func{SqlFailure, bool}?, bool, CancellationToken)"/>
+    /// without risk of mismatched SQL or dialect (Wave 23A).
+    /// </summary>
+    public static DdlParseResult ParseResult(string source, bool allowAdoCheck = false)
+    {
+        if (!SqlParser.NormalizeSource(ref source, out SqlFailure? normFailure))
+        {
+            return new DdlParseResult(source, allowAdoCheck, statement: null, failure: normFailure!, normalizationFailed: true);
+        }
+        var p = new Parser(source, allowAdoCheck);
+        DdlStatement? statement = p.Statement(out SqlFailure? parseFailure);
+        return new DdlParseResult(source, allowAdoCheck, statement, parseFailure, normalizationFailed: false);
+    }
+
     private sealed class Parser(string s, bool allowAdoCheck)
     {
         private enum IdentifierMode : byte
@@ -2121,4 +2138,35 @@ public static class DdlParser
             return new AlterTableStatement(s, tableName, action);
         }
     }
+}
+
+/// <summary>
+/// Parser-owned DDL parse outcome carrying the normalized SQL, dialect flag, and exclusive statement-or-failure result
+/// so hosts can safely reuse a single parse across refusal checks, lock planning, and execution (Wave 23A).
+/// </summary>
+public sealed class DdlParseResult
+{
+    internal DdlParseResult(
+        string normalizedSql,
+        bool allowAdoCheck,
+        DdlStatement? statement,
+        SqlFailure? failure,
+        bool normalizationFailed)
+    {
+        if ((statement is null) == (failure is null))
+        {
+            throw new InvalidOperationException("DdlParseResult must contain either a Statement or a Failure, not both or neither.");
+        }
+        NormalizedSql = normalizedSql;
+        AllowAdoCheck = allowAdoCheck;
+        Statement = statement;
+        Failure = failure;
+        NormalizationFailed = normalizationFailed;
+    }
+
+    public string NormalizedSql { get; }
+    public bool AllowAdoCheck { get; }
+    public DdlStatement? Statement { get; }
+    public SqlFailure? Failure { get; }
+    internal bool NormalizationFailed { get; }
 }

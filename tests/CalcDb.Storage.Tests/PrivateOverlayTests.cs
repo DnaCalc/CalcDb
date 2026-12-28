@@ -692,4 +692,211 @@ public sealed class PrivateOverlayTests
 
         Conservation.Settled(cache);
     }
+
+    [Fact]
+    public void Wave18_superseded_private_frames_are_recycled_without_growing_demand_allocated_blocks()
+    {
+        // Wave 18: committing inner operation scopes releases superseded private revisions, whose frames must be
+        // recycled before AllocateNextBlock() allocates additional 256 KiB blocks, while preserving nested rollback,
+        // active-pin safety, repin unlisting, and full cache conservation.
+        var file = new ControlledFile(PageSize);
+        var cache = new PageCache(file, 1, PageSize, frameCount: 4096, framesPerBlock: 64);
+
+        using (PrivateOverlay ov = cache.CreateOverlay(A))
+        {
+            // Simulate 500 transactional operations each touching 4 pages inside an operation scope (2,000 private revisions).
+            for (int op = 0; op < 500; op++)
+            {
+                byte[]? beforeRollback1 = null;
+                if (op % 25 == 24)
+                {
+                    using PagePin snap = ov.Pin(1).Pin!;
+                    beforeRollback1 = snap.Bytes.ToArray();
+                }
+                ov.BeginScope();
+                for (ulong pg = 1; pg <= 4; pg++)
+                {
+                    Assert.True(ov.Edit(pg, new BytePatch((int)(10 + (op % 200)), [(byte)(op & 0xFF)])).Succeeded);
+                }
+                if (op % 25 == 24)
+                {
+                    ov.RollbackScope();
+                    using PagePin afterRb = ov.Pin(1).Pin!;
+                    Assert.Equal(beforeRollback1, afterRb.Bytes.ToArray());
+                }
+                else
+                {
+                    ov.CommitScope();
+                }
+            }
+
+            // Must stay within a single 64-frame block instead of growing to 2,000+ frames!
+            Assert.Equal(64, cache.AllocatedFrameCount);
+            Assert.True(cache.Counters.PrivateFrameReuses >= 1500, $"Expected >= 1500 private frame reuses, got {cache.Counters.PrivateFrameReuses}");
+            Conservation.Conserved(cache);
+
+            // Verify pinned dead private frame is NOT recycled while pinned, retains exact bytes, and becomes reusable once unpinned.
+            ov.BeginScope();
+            ImageId heldImage;
+            FrameHandle heldFrame;
+            byte[] heldSnapshot;
+            using (PagePin held = ov.Pin(1).Pin!)
+            {
+                heldImage = held.Image;
+                heldFrame = held.Frame;
+                heldSnapshot = held.Bytes.ToArray();
+
+                Assert.True(ov.Edit(1, new BytePatch(50, [0xAB])).Succeeded);
+                ov.CommitScope();
+                Conservation.Conserved(cache);
+
+                // Competing edits must not touch held's frame while pinned.
+                for (int k = 0; k < 80; k++)
+                {
+                    ov.BeginScope();
+                    Assert.True(ov.Edit(2, new BytePatch(60, [(byte)k])).Succeeded);
+                    ov.CommitScope();
+                }
+                Assert.Equal(heldSnapshot, held.Bytes.ToArray());
+                Assert.True(cache.IsResident(heldImage));
+                Conservation.Conserved(cache);
+            }
+            // Now held is disposed -> listed on _reclaimablePrivateHead; verify repin via both Pin and PinLease unlists cleanly.
+            Conservation.Conserved(cache);
+            using (PagePin repin = cache.Pin(heldImage).Pin!)
+            {
+                Assert.Equal(heldFrame, repin.Frame);
+                Assert.Equal(heldSnapshot, repin.Bytes.ToArray());
+                Conservation.Conserved(cache);
+            }
+            using (PinLeaseResult releasePin = cache.PinLease(heldImage))
+            {
+                Assert.True(releasePin.Succeeded);
+                Assert.Equal(heldFrame, releasePin.Frame);
+                Assert.Equal(heldSnapshot, releasePin.Bytes.ToArray());
+                Conservation.Conserved(cache);
+            }
+            // Subsequent edit consumes the freed private frame, retiring heldImage.
+            ov.BeginScope();
+            Assert.True(ov.Edit(3, new BytePatch(70, [0xCD])).Succeeded);
+            ov.CommitScope();
+            Assert.False(cache.IsResident(heldImage));
+            Conservation.Conserved(cache);
+
+            using PublicationAttempt pub = cache.BeginPublication(ov).Attempt!;
+            Assert.True(pub.Run(file).Succeeded);
+        }
+
+        using (PagePin published1 = cache.Pin(1).Pin!)
+        {
+            Assert.Equal((byte)0xAB, published1.Bytes[50]);
+        }
+        using (PagePin published3 = cache.Pin(3).Pin!)
+        {
+            Assert.Equal((byte)0xCD, published3.Bytes[70]);
+        }
+        Conservation.Settled(cache);
+    }
+
+    [Fact]
+    public void Wave18_repeated_publications_recycle_superseded_committed_frames_without_growing_blocks()
+    {
+        // Wave 18 Major 1: repeated independent publications on the same page without views or RetainBeforeImages must
+        // enlist the superseded committed frame onto the recycling list so AllocatedFrameCount stays at 1 block (3 frames).
+        var file = new ControlledFile(PageSize);
+        var cache = new PageCache(file, 1, PageSize, frameCount: 6, framesPerBlock: 3);
+
+        for (int round = 1; round <= 20; round++)
+        {
+            using PrivateOverlay ov = cache.CreateOverlay(A);
+            Assert.True(ov.Edit(1, new BytePatch(16, [(byte)round])).Succeeded);
+            using PublicationAttempt pub = cache.BeginPublication(ov).Attempt!;
+            Assert.True(pub.Run(file).Succeeded);
+            Conservation.Settled(cache);
+        }
+
+        Assert.Equal(3, cache.AllocatedFrameCount);
+        using (PagePin latest = cache.Pin(1).Pin!)
+        {
+            Assert.Equal((byte)20, latest.Bytes[16]);
+        }
+        Conservation.Settled(cache);
+    }
+
+    [Fact]
+    public void Wave18_fresh_current_pin_retries_when_prior_image_is_published_and_recycled()
+    {
+        // Wave 18 Major 2: a fresh Pin(ulong) / PinLease(ulong) / viewless overlay edit whose selected committed image
+        // is superseded and recycled still succeeds by retrying against the new current binding.
+        var file = new ControlledFile(PageSize);
+        var cache = new PageCache(file, 1, PageSize, frameCount: 6, framesPerBlock: 3);
+
+        ImageId initial;
+        using (PagePin p0 = cache.Pin(1).Pin!)
+        {
+            initial = p0.Image;
+        }
+        // Publish replacement B and pin pages 2..3 so all 3 frames in the block are consumed, forcing initial frame A to be recycled.
+        for (int round = 1; round <= 4; round++)
+        {
+            using PrivateOverlay ov = cache.CreateOverlay(A);
+            Assert.True(ov.Edit(1, new BytePatch(24, [(byte)(0x40 + round)])).Succeeded);
+            using PublicationAttempt pub = cache.BeginPublication(ov).Attempt!;
+            Assert.True(pub.Run(file).Succeeded);
+        }
+        using (PagePin p2 = cache.Pin(2).Pin!) { Assert.NotNull(p2); }
+        using (PagePin p3 = cache.Pin(3).Pin!) { Assert.NotNull(p3); }
+        Assert.False(cache.IsResident(initial));
+        // Explicit Pin(oldImageId) still honestly returns NoSource.
+        Assert.Equal(PinFailureKind.NoSource, cache.Pin(initial).Failure);
+        // Fresh Pin(ulong) and PinLease(ulong) always return the current binding.
+        PinResult fresh = cache.Pin(1UL);
+        Assert.True(fresh.Succeeded);
+        using (PagePin freshPin = fresh.Pin!)
+        {
+            Assert.Equal((byte)0x44, freshPin.Bytes[24]);
+        }
+        using (PinLeaseResult freshLease = cache.PinLease(1UL))
+        {
+            Assert.True(freshLease.Succeeded);
+            Assert.Equal((byte)0x44, freshLease.Bytes[24]);
+        }
+        Conservation.Settled(cache);
+    }
+
+    [Fact]
+    public void Wave20_SnapshotPageImages_caches_by_generation_and_invalidates_on_edit_and_rollback()
+    {
+        var file = new ControlledFile(PageSize);
+        var cache = new PageCache(file, 1, PageSize, frameCount: 16);
+        using PrivateOverlay ov = cache.CreateOverlay(A);
+
+        // Empty overlay returns non-default empty snapshot.
+        (ulong gen0, var snap0) = ov.SnapshotPageImages();
+        Assert.False(snap0.IsDefault);
+        Assert.Empty(snap0);
+
+        // Edit page 1 -> generation advances, new snapshot returned and cached on repeat calls.
+        Assert.True(ov.Edit(1, new BytePatch(8, [0x11])).Succeeded);
+        (ulong gen1, var snap1a) = ov.SnapshotPageImages();
+        (ulong gen1b, var snap1b) = ov.SnapshotPageImages();
+        Assert.True(gen1 > gen0);
+        Assert.Equal(gen1, gen1b);
+        Assert.Equal(snap1a, snap1b);
+        Assert.Single(snap1a);
+        Assert.Equal(1UL, snap1a[0].Page);
+
+        // Nested scope edit + rollback advances generation and drops previous snapshot cleanly.
+        ov.BeginScope();
+        Assert.True(ov.Edit(2, new BytePatch(16, [0x22])).Succeeded);
+        (ulong gen2, var snap2) = ov.SnapshotPageImages();
+        Assert.True(gen2 > gen1);
+        Assert.Equal(2, snap2.Length);
+        ov.RollbackScope();
+        (ulong gen3, var snap3) = ov.SnapshotPageImages();
+        Assert.True(gen3 > gen2);
+        Assert.Single(snap3);
+        Assert.Equal(1UL, snap3[0].Page);
+        Conservation.Conserved(cache);
+    }
 }

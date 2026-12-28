@@ -2573,9 +2573,15 @@ internal sealed unsafe class DatabaseObject : DaoObject
     /// an MSysRelationships that cannot be read (the binder's 3281 and 3383 read it). A statement that does not parse
     /// is left to the executor, which answers it.
     /// </summary>
-    public Failure? DdlRefusal(string sql)
+    public Failure? DdlRefusal(string sql) => DdlRefusal(DdlParser.Parse(sql, out _));
+
+    /// <summary>Single-parse overload of <see cref="DdlRefusal(string)"/> reusing a parser-owned <see cref="DdlParseResult"/> (Wave 23A).</summary>
+    public Failure? DdlRefusal(DdlParseResult parsed) => DdlRefusal(parsed.Statement);
+
+    /// <summary>Single-parse overload of <see cref="DdlRefusal(string)"/> reusing an already parsed <see cref="DdlStatement"/> (Wave 23A).</summary>
+    public Failure? DdlRefusal(DdlStatement? statement)
     {
-        foreach (string table in DdlTargets(DdlParser.Parse(sql, out _)))
+        foreach (string table in DdlTargets(statement))
         {
             switch (SharedHold(table))
             {

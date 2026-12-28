@@ -569,9 +569,48 @@ public static class FieldDecoder
         {
             return located;
         }
+        return ReadLocatedBytes(bytes, column, cache, row.View, d, longValueBudget, queryTextRoundTrip);
+    }
+
+    /// <summary>
+    /// Decode one column directly from an already-opened <see cref="RowEnvelope"/> over a pinned non-overflow row body
+    /// (Wave 19A), avoiding a second page pin and envelope open in <see cref="Transactions.SameWidthWriter.CompileDelete"/>.
+    /// </summary>
+    internal static NativeValue ReadFromBody(
+        ReadOnlySpan<byte> body,
+        in RowEnvelope envelope,
+        int knownFixedEnd,
+        ColumnDescriptor column,
+        PageSource cache,
+        FormatDescriptor d,
+        long longValueBudget = DefaultLongValueBudget,
+        bool queryTextRoundTrip = false)
+    {
+        FieldRead read = envelope.ReadField(column, knownFixedEnd);
+        switch (read.Outcome)
+        {
+            case FieldOutcome.Malformed:
+                return NativeValue.Fail(read.Failure!);
+            case FieldOutcome.Null:
+                return NativeValue.Null;
+            case FieldOutcome.Boolean:
+                return new NativeValue(NativeKind.Boolean) { Boolean = read.Value };
+        }
+        return ReadLocatedBytes(body[read.Start..read.End], column, cache, view: null, d, longValueBudget, queryTextRoundTrip);
+    }
+
+    private static NativeValue ReadLocatedBytes(
+        ReadOnlySpan<byte> bytes,
+        ColumnDescriptor column,
+        PageSource cache,
+        ReadView? view,
+        FormatDescriptor d,
+        long longValueBudget,
+        bool queryTextRoundTrip)
+    {
         if (ScalarCodecs.IsCalculated(column, d.Payload))
         {
-            return ReadCalculated(bytes, column, cache, row.View, d, longValueBudget);
+            return ReadCalculated(bytes, column, cache, view, d, longValueBudget);
         }
         switch (column.TypeCode)
         {
@@ -592,7 +631,7 @@ public static class FieldDecoder
                         CostCounters.Current.LongValuePayloadBytes += inline.Length;
                         return DecodeText(inline, AllowCompressedText(column, inline, LongValueForm.Inline, queryTextRoundTrip));
                     }
-                    byte[]? payload = LongValueReader.Read(plan, bytes, cache, d, longValueBudget, out TraversalFailure? lvFailure, row.View);
+                    byte[]? payload = LongValueReader.Read(plan, bytes, cache, d, longValueBudget, out TraversalFailure? lvFailure, view);
                     if (payload is null)
                     {
                         return NativeValue.Fail(lvFailure!.Predicate);
@@ -602,7 +641,7 @@ public static class FieldDecoder
                 }
             case NativeTypes.Ole:
                 {
-                    byte[]? payload = LongValue(bytes, cache, row.View, d, longValueBudget, out _, out string? failure);
+                    byte[]? payload = LongValue(bytes, cache, view, d, longValueBudget, out _, out string? failure);
                     if (payload is null)
                     {
                         return NativeValue.Fail(failure!);

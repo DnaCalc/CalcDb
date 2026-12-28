@@ -121,6 +121,34 @@ public static unsafe class ActionExecutor
     /// <summary>Whether <paramref name="source"/> is an ADO route (<c>Connection.Execute</c> or <c>Command.Execute</c>).</summary>
     internal static bool IsAdo(ActionErrorSource source) => source is ActionErrorSource.Ado or ActionErrorSource.AdoCommand;
 
+    /// <summary>Bind and execute a parser-owned <see cref="DdlParseResult"/> without re-parsing (Wave 23A).</summary>
+    public static ActionOutcome Execute(
+        DdlParseResult parsedDdl,
+        ISqlActionDatabase database,
+        int options = 0,
+        ActionErrorSource source = ActionErrorSource.Database,
+        Func<SqlFailure, bool>? acceptsFailure = null,
+        bool abortOnSuccess = false,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(parsedDdl);
+        bool expectedAdoCheck = source == ActionErrorSource.Ado;
+        if (parsedDdl.AllowAdoCheck != expectedAdoCheck)
+        {
+            throw new ArgumentException(
+                $"DdlParseResult dialect mismatch: parsed with allowAdoCheck={parsedDdl.AllowAdoCheck}, executed on route {source}.",
+                nameof(parsedDdl));
+        }
+        cancellationToken.ThrowIfCancellationRequested();
+        if (parsedDdl.NormalizationFailed)
+        {
+            return ActionOutcome.Fail(parsedDdl.Failure!);
+        }
+        return abortOnSuccess
+            ? ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.AdoRecordsetOpenAction", "Action SQL in Recordset.Open (only the failing case is recorded in r-ado-1b/errors-by-route #49-50)"))
+            : DdlExecutor.Execute(parsedDdl, database, options, source, acceptsFailure);
+    }
+
     /// <summary>Parse, bind and execute a SQL action or DDL statement.</summary>
     public static ActionOutcome Execute(
         string sql,

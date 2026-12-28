@@ -1708,17 +1708,24 @@ internal static class ActionRoute
             preParsed?.Dispose();
             return inheritedRefused;
         }
-        if (ddl && database.DdlRefusal(sql) is { } refused)
-        {
-            preParsed?.Dispose();
-            return CallResult.Fail(refused);
-        }
-        List<ulong>? externalDdlPages = null;
+        // Wave 23A: parse each DDL statement once into a parser-owned DdlParseResult and share it across refusal
+        // checks, lock planning, and execution.
+        DdlParseResult? ddlParse = null;
         DdlStatement? ddlParsed = null;
         if (ddl)
         {
+            ddlParse = DdlParser.ParseResult(sql, allowAdoCheck: source == ActionErrorSource.Ado);
+            ddlParsed = ddlParse.Statement;
+            if (database.DdlRefusal(ddlParse) is { } refused)
+            {
+                preParsed?.Dispose();
+                return CallResult.Fail(refused);
+            }
+        }
+        List<ulong>? externalDdlPages = null;
+        if (ddl)
+        {
             database.RefreshIfExternalOsWrite();
-            ddlParsed = DdlParser.Parse(sql, out _);
             bool isMissingDropTable = ddlParsed is DropTableStatement { TableNames.Count: 1 } drop
                 && database.Sql.Table(drop.TableNames[0]) is null;
             if (!isMissingDropTable && database.HasPendingExternalCatalogWrites())
@@ -1949,7 +1956,9 @@ internal static class ActionRoute
             {
                 preParsed?.Dispose();
                 database.Sql.ClearLastLinkedError();
-                outcome = ActionExecutor.Execute(sql, database.Sql, options, values, source);
+                outcome = ddlParse is not null
+                    ? ActionExecutor.Execute(ddlParse, database.Sql, options, source)
+                    : ActionExecutor.Execute(sql, database.Sql, options, values, source);
             }
             if (ddl && outcome.Failure is null && database.Workspace.Transactions.Depth > 0)
             {

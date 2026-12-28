@@ -40,4 +40,44 @@ public static class TextOrder
             }
         }
     }
+
+    /// <summary>
+    /// Pre-encode a text's whole comparison key into <paramref name="destination"/> for repeated comparisons against
+    /// the same right-hand operand via <see cref="CompareWithEncodedRight"/> (Wave 22D).
+    /// </summary>
+    public static bool TryEncodeWholeKey(SortDescriptor sort, ReadOnlySpan<char> text, Span<byte> destination, out int written)
+    {
+        int maxBytes = TextKeys.MaxPayloadBytes(sort, text.Length);
+        if (maxBytes > destination.Length)
+        {
+            written = 0;
+            return false;
+        }
+        written = TextKeys.Encode(sort, text, ascending: true, destination, TextKeyExtent.WholeSeekArgument);
+        return true;
+    }
+
+    /// <summary>
+    /// Compare <paramref name="left"/> against a pre-encoded whole seek key <paramref name="encodedRight"/> produced by
+    /// <see cref="TryEncodeWholeKey"/> (Wave 22D: avoids re-encoding a fixed needle on every candidate window inside
+    /// <c>InStr</c>).
+    /// </summary>
+    public static int CompareWithEncodedRight(SortDescriptor sort, ReadOnlySpan<char> left, ReadOnlySpan<byte> encodedRight)
+    {
+        int leftBytes = TextKeys.MaxPayloadBytes(sort, left.Length);
+        byte[]? rentedLeft = leftBytes > StackKeyBytes ? ArrayPool<byte>.Shared.Rent(leftBytes) : null;
+        Span<byte> a = rentedLeft is null ? stackalloc byte[leftBytes] : rentedLeft.AsSpan(0, leftBytes);
+        try
+        {
+            int la = TextKeys.Encode(sort, left, ascending: true, a, TextKeyExtent.WholeSeekArgument);
+            return a[..la].SequenceCompareTo(encodedRight);
+        }
+        finally
+        {
+            if (rentedLeft is not null)
+            {
+                ArrayPool<byte>.Shared.Return(rentedLeft);
+            }
+        }
+    }
 }

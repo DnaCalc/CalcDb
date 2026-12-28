@@ -484,8 +484,38 @@ public sealed class IndexEntryInsert(byte[] newEntry, FormatDescriptor d) : IPag
         IReadOnlyList<NativeValue> values,
         out string? failure,
         bool valuesByColumnOrdinal = false,
-        bool allowCatalogUnsupportedSentinel = false)
+        bool allowCatalogUnsupportedSentinel = false) =>
+        EncodeKeyOrEntry(columns, keyColumns, values, out failure, appendTrailer: false, root: default, valuesByColumnOrdinal, allowCatalogUnsupportedSentinel);
+
+    /// <summary>
+    /// Encode an index key directly into a single leaf-entry buffer (<c>key || 4-byte RowId trailer</c>; Wave 19C),
+    /// eliminating the intermediate key array allocation on every index insert, delete, and bulk index build.
+    /// </summary>
+    internal static byte[]? EncodeEntryDirect(
+        IReadOnlyList<ColumnDescriptor> columns,
+        IReadOnlyList<IndexColumn> keyColumns,
+        IReadOnlyList<NativeValue> values,
+        RowId root,
+        out string? failure,
+        bool valuesByColumnOrdinal = false,
+        bool allowCatalogUnsupportedSentinel = false) =>
+        EncodeKeyOrEntry(columns, keyColumns, values, out failure, appendTrailer: true, root: root, valuesByColumnOrdinal, allowCatalogUnsupportedSentinel);
+
+    [SkipLocalsInit]
+    private static byte[]? EncodeKeyOrEntry(
+        IReadOnlyList<ColumnDescriptor> columns,
+        IReadOnlyList<IndexColumn> keyColumns,
+        IReadOnlyList<NativeValue> values,
+        out string? failure,
+        bool appendTrailer,
+        RowId root,
+        bool valuesByColumnOrdinal,
+        bool allowCatalogUnsupportedSentinel)
     {
+        if (appendTrailer && root.Page > LargeFileMode.LargeFileMaxPageNumber)
+        {
+            throw new InvalidOperationException($"Index leaf entry data page {root.Page} exceeds 24-bit ceiling {LargeFileMode.LargeFileMaxPageNumber} (0x00FF_FFFF; A-04 §4.1).");
+        }
         failure = null;
         int colCount = columns.Count;
         int capacity = 0;
@@ -562,7 +592,18 @@ public sealed class IndexEntryInsert(byte[] newEntry, FormatDescriptor d) : IPag
                 }
                 length += written;
             }
-            return key[..IndexKeys.FinishComposite(key, length)].ToArray();
+            int finishedLen = IndexKeys.FinishComposite(key, length);
+            if (!appendTrailer)
+            {
+                return key[..finishedLen].ToArray();
+            }
+            byte[] entry = GC.AllocateUninitializedArray<byte>(finishedLen + 4);
+            key[..finishedLen].CopyTo(entry);
+            entry[finishedLen] = (byte)(root.Page >> 16);
+            entry[finishedLen + 1] = (byte)(root.Page >> 8);
+            entry[finishedLen + 2] = (byte)root.Page;
+            entry[finishedLen + 3] = root.Row;
+            return entry;
         }
         finally
         {
@@ -1682,6 +1723,27 @@ public sealed class IndexEntryDelete(byte[] oldEntry, FormatDescriptor d) : IPag
             failure = "not an index leaf";
             return false;
         }
+        return TryValidateDeleteFromBoundaries(page, ends, count, prefixLength, oldEntry, d, out deleteIndex, out failureKind, out failure);
+    }
+
+    /// <summary>
+    /// Shared post-boundary-scan delete validation (first-match membership + strict surviving-entry ordering)
+    /// used by both <see cref="TryValidateDelete"/> and <see cref="SameWidthWriter"/>'s fast leaf descent
+    /// (Wave 19B; preserves exact duplicate-entry semantics without rescanning boundaries).
+    /// </summary>
+    internal static bool TryValidateDeleteFromBoundaries(
+        ReadOnlySpan<byte> page,
+        ReadOnlySpan<int> ends,
+        int count,
+        int prefixLength,
+        ReadOnlySpan<byte> oldEntry,
+        FormatDescriptor d,
+        out int deleteIndex,
+        out DeleteValidationKind failureKind,
+        out string? failure)
+    {
+        deleteIndex = -1;
+        failureKind = DeleteValidationKind.None;
         if (count == 0 || oldEntry.Length == 0)
         {
             failureKind = DeleteValidationKind.MissingEntry;
@@ -2449,6 +2511,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
         {
             footprint.Add(TableFootprints.Row(row.Data));
         }
+        HashSet<LockResource>? updateFootprintSet = null;
         foreach (PageEdit e in edits)
         {
             AddUnique(footprint, new LockResource(e.Page, e.Role switch
@@ -2456,7 +2519,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
                 PageRole.Map => LockPurpose.Map,
                 PageRole.Catalog => LockPurpose.TableDef,
                 _ => LockPurpose.DataPage,
-            }));
+            }), ref updateFootprintSet);
         }
         List<int>? changedPhysical = null;
         IReadOnlyList<IndexCheck> distinctIndexes = semantics.DistinctPhysicalIndexes;
@@ -2686,9 +2749,11 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
         }
         values = NormalizeMaskBooleans(values);
         IReadOnlyList<ColumnDescriptor> columns = _table.Columns;
-        var encoded = new EncodedField[columns.Count];
-        List<(int Index, ColumnDescriptor Column, PreparedLongValue LongValue)> longValues = [];
-        List<int> inlineCandidates = [];
+        InlineEncodedFieldInputs32 inlineEncoded = default;
+        Span<EncodedFieldInput> encoded = columns.Count <= 32 ? ((Span<EncodedFieldInput>)inlineEncoded)[..columns.Count] : new EncodedFieldInput[columns.Count];
+        Span<byte> fixedScratch = stackalloc byte[16];
+        List<(int Index, ColumnDescriptor Column, PreparedLongValue LongValue)>? longValues = null;
+        List<int>? inlineCandidates = null;
         for (int i = 0; i < columns.Count; i++)
         {
             ColumnDescriptor c = columns[i];
@@ -2709,13 +2774,14 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
                     // evidence/r-q88-ready-gate/calc-append-after-drop-and-broken-insert-accdb (862886c39b.a1 p4 page 46):
                     // an invalidated calculated column (ExtendedFlags 0x40, bit 0x80 cleared) stores raw NULL (0 bytes,
                     // null-bitmap bit 0) on INSERT instead of the 23-byte calculated NULL wrapper.
-                    encoded[i] = EncodedField.Null;
+                    encoded[i] = EncodedFieldInput.Null;
                     continue;
                 }
-                if (!FieldEncoder.TryEncodeCalculated(v, c, _d, out encoded[i], out string? calcFailure))
+                if (!FieldEncoder.TryEncodeCalculated(v, c, _d, out EncodedField calcEncoded, out string? calcFailure))
                 {
                     return NotWritten($"field {c.Name}: {calcFailure}");
                 }
+                encoded[i] = EncodedFieldInput.From(calcEncoded);
                 continue;
             }
             if ((c.UsesLongValueStorage && v.Kind != NativeKind.Null)
@@ -2725,17 +2791,18 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
                 {
                     return NotWritten($"field {c.Name}: {lvFailure}");
                 }
+                longValues ??= [];
                 int lvIndex = longValues.Count;
                 longValues.Add((i, c, prepared));
                 if (prepared.IsInlineCandidate)
                 {
-                    inlineCandidates.Add(lvIndex);
-                    encoded[i] = EncodedField.OfBytes(LongValuePlan.EncodeInline(prepared.Payload));
+                    (inlineCandidates ??= []).Add(lvIndex);
+                    encoded[i] = EncodedFieldInput.OfBytes(LongValuePlan.EncodeInline(prepared.Payload!));
                 }
                 else
                 {
                     // 12-byte placeholder while measuring whether inline-sized LV columns fit the 4,060-byte row ceiling.
-                    encoded[i] = EncodedField.OfBytes(new byte[LongValuePlan.DefinitionBytes]);
+                    encoded[i] = EncodedFieldInput.OfBytes(new byte[LongValuePlan.DefinitionBytes]);
                 }
                 continue;
             }
@@ -2745,23 +2812,36 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
                 {
                     return NotWritten($"a {v.Kind} value for the Yes/No field {c.Name}");
                 }
-                encoded[i] = EncodedField.OfBoolean(v.Boolean);
+                encoded[i] = EncodedFieldInput.OfBoolean(v.Boolean);
                 continue;
             }
             if (v.Kind == NativeKind.Null)
             {
-                encoded[i] = EncodedField.Null;
+                encoded[i] = EncodedFieldInput.Null;
                 continue;
             }
             if (c.IsFixed)
             {
                 int width = NativeTypes.FixedWidth(c.TypeCode) ?? c.Length;
-                byte[] bytes = new byte[width];
-                if (!FieldEncoder.TryEncodeFixed(v, c, _d, bytes, out string? encodeFailure))
+                if (width <= fixedScratch.Length)
                 {
-                    return NotWritten($"field {c.Name}: {encodeFailure}");
+                    Span<byte> dest = fixedScratch[..width];
+                    dest.Clear();
+                    if (!FieldEncoder.TryEncodeFixed(v, c, _d, dest, out string? encodeFailure))
+                    {
+                        return NotWritten($"field {c.Name}: {encodeFailure}");
+                    }
+                    encoded[i] = EncodedFieldInput.OfInlineBytes(dest);
                 }
-                encoded[i] = EncodedField.OfBytes(bytes);
+                else
+                {
+                    byte[] bytes = new byte[width];
+                    if (!FieldEncoder.TryEncodeFixed(v, c, _d, bytes, out string? encodeFailure))
+                    {
+                        return NotWritten($"field {c.Name}: {encodeFailure}");
+                    }
+                    encoded[i] = EncodedFieldInput.OfBytes(bytes);
+                }
             }
             else
             {
@@ -2769,14 +2849,14 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
                 {
                     return NotWritten($"field {c.Name}: {encodeFailure}");
                 }
-                encoded[i] = EncodedField.OfBytes(bytes!);
+                encoded[i] = EncodedFieldInput.OfBytes(bytes!);
             }
         }
         // R-FMT-2 "LV form selection" (evidence/r-q22-lv-open/lv-inline-tight-3958, lv-inline-tight-3960,
         // lv-inline-two-memos-60): the 64-byte inline limit is per column, and a <= 64-byte value spills to a single
         // LVAL row when inlining it would make the data row exceed 4,060 bytes.
         int spilledInlineIndex = -1;
-        if (inlineCandidates.Count > 0 && MeasureEncodedRowBytes(encoded) is { } tentativeBytes && tentativeBytes > RowEncoder.MaxOrdinaryRowBytes)
+        if (inlineCandidates is { Count: > 0 } && MeasureEncodedRowBytes(encoded) is { } tentativeBytes && tentativeBytes > RowEncoder.MaxOrdinaryRowBytes)
         {
             if (inlineCandidates.Count > 1)
             {
@@ -2792,24 +2872,39 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
         // unclosed shared session holds a page-1 extent reservation (evidence/r-dec-read/{accdb,mdb}-{dao-put,sql-literal},
         // r-q62-ready-gate/cross-session-refresh-cache-idle8-accdb), allowPastExtentGap permits allocating at candidate > ExtentPages.
         ulong extent = precomputedExtent ?? ExtentOf(seen);
-        PageAllocator allocator = externalAllocator ?? new PageAllocator(_cache, _d, extent, sessionReservedPages, allowNonContiguousReserved: allowNonContiguousReserved, reusableExtentSession: reusableExtentSession, allowInteriorReserved: allowInteriorReserved, allowPastExtentGap: allowPastExtentGap, allowedInteriorFreePages: allowedInteriorFreePages);
-        List<PageEdit> edits = [];
-        for (int lvIndex = 0; lvIndex < longValues.Count; lvIndex++)
+        PageAllocator? allocator = externalAllocator;
+        var allocatorSpec = new LazyAllocatorSpec(
+            _cache,
+            _d,
+            extent,
+            sessionReservedPages,
+            allowNonContiguousReserved,
+            reusableExtentSession,
+            allowInteriorReserved,
+            allowPastExtentGap,
+            allowedInteriorFreePages);
+        IReadOnlyList<IndexCheck> distinctIndexes = semantics.DistinctPhysicalIndexes;
+        List<PageEdit> edits = new(distinctIndexes.Count + 2);
+        if (longValues is { Count: > 0 })
         {
-            (int colIndex, ColumnDescriptor c, PreparedLongValue prepared) = longValues[lvIndex];
-            if (prepared.IsInlineCandidate && lvIndex != spilledInlineIndex)
+            for (int lvIndex = 0; lvIndex < longValues.Count; lvIndex++)
             {
-                continue;
+                (int colIndex, ColumnDescriptor c, PreparedLongValue prepared) = longValues[lvIndex];
+                if (prepared.IsInlineCandidate && lvIndex != spilledInlineIndex)
+                {
+                    continue;
+                }
+                bool spilled = lvIndex == spilledInlineIndex;
+                ReadOnlySpan<byte> externalPayload = ExternalLongValuePayload(c, in prepared, spilled);
+                PageAllocator activeAllocator = allocatorSpec.GetOrCreate(ref allocator);
+                if (PlaceExternalLongValue(c, externalPayload, activeAllocator, seen, edits, out string? lvFailure, spilled: spilled, allowInteriorNextExtent: activeAllocator.AllowInteriorReserved) is not { } reference)
+                {
+                    return NotWrittenOrSizeLimit(activeAllocator, $"field {c.Name}: {lvFailure}");
+                }
+                encoded[colIndex] = EncodedFieldInput.OfBytes(reference);
             }
-            bool spilled = lvIndex == spilledInlineIndex;
-            ReadOnlySpan<byte> externalPayload = ExternalLongValuePayload(c, in prepared, spilled);
-            if (PlaceExternalLongValue(c, externalPayload, allocator, seen, edits, out string? lvFailure, spilled: spilled, allowInteriorNextExtent: allocator.AllowInteriorReserved) is not { } reference)
-            {
-                return NotWrittenOrSizeLimit(allocator, $"field {c.Name}: {lvFailure}");
-            }
-            encoded[colIndex] = EncodedField.OfBytes(reference);
         }
-        if (!RowEncoder.TryEncode(_table, encoded, _d, out byte[]? rowBytes, out string? rowFailure, allowDroppedColumns: true))
+        if (!RowEncoder.TryEncode(_table, (ReadOnlySpan<EncodedFieldInput>)encoded, _d, out byte[]? rowBytes, out string? rowFailure, allowDroppedColumns: true))
         {
             // evidence/r-q-fmt-sort/wide-accdb (calls 139, 155, 171): inserting an ordinary row (no AutoNumber, no
             // long-value columns, no calculated columns) exceeding MaxOrdinaryRowBytes (4,060) fails 3047 ("Record is too large.").
@@ -2820,14 +2915,13 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
             }
             return NotWritten($"row encoding: {rowFailure}");
         }
-        if (PlaceRowFromFreeMap(rowBytes!, extent, overflowTarget: false, allocator, seen, edits, out string? placeFailure) is not { } placed)
+        if (PlaceRowFromFreeMap(rowBytes!, extent, overflowTarget: false, ref allocator, in allocatorSpec, seen, edits, out string? placeFailure) is not { } placed)
         {
-            return NotWrittenOrSizeLimit(allocator, placeFailure!);
+            return allocator is not null ? NotWrittenOrSizeLimit(allocator, placeFailure!) : NotWritten(placeFailure!);
         }
         RowId root = RowId.From(placed);
-        List<LockResource> footprint = [TableFootprints.Row(root)];
-        List<int> incrementUnique = [];
-        IReadOnlyList<IndexCheck> distinctIndexes = semantics.DistinctPhysicalIndexes;
+        List<LockResource> footprint = new(distinctIndexes.Count + 3) { TableFootprints.Row(root) };
+        List<int>? incrementUnique = null;
         for (int idx = 0; idx < distinctIndexes.Count; idx++)
         {
             IndexCheck index = distinctIndexes[idx];
@@ -2844,12 +2938,12 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
                     return NotWritten($"{index.Logical.Name}: partial-Null key in multi-column IgnoreNulls index (ACE entry rule is recorded only for 2-column ascending Long/Text)");
                 }
             }
-            byte[]? newKey = Key(index, values, out string? keyFailure);
-            if (newKey is null)
+            byte[]? newEntry = Entry(index, values, root, out string? keyFailure);
+            if (newEntry is null)
             {
                 return NotWritten($"{index.Logical.Name}: {keyFailure}");
             }
-            byte[] newEntry = EncodeEntry(newKey, root);
+            ReadOnlySpan<byte> newKey = newEntry.AsSpan(0, newEntry.Length - 4);
             if (LeafForInsert(physical, newEntry, seen, out string? descentFailure) is not { } targetLeaf)
             {
                 return NotWritten($"{index.Logical.Name}: {descentFailure}");
@@ -2874,17 +2968,18 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
             }
             if (!keyPresentKnown)
             {
+                byte[] newKeyBytes = newKey.ToArray();
                 var navigator = new IndexNavigator(Seen(seen), _d, physical, _table.FirstPage);
-                IndexPosition? lb = navigator.LowerBound(KeyBound.Low(newKey));
+                IndexPosition? lb = navigator.LowerBound(KeyBound.Low(newKeyBytes));
                 if (navigator.LastFailure is { } navFailure)
                 {
                     return NotWritten($"{index.Logical.Name}: {navFailure.Predicate}");
                 }
-                keyPresent = lb is { } hit && navigator.KeyMatches(hit, KeyBound.Low(newKey));
+                keyPresent = lb is { } hit && navigator.KeyMatches(hit, KeyBound.Low(newKeyBytes));
             }
             if (!keyPresent)
             {
-                incrementUnique.Add(physical.Number);
+                (incrementUnique ??= new(distinctIndexes.Count)).Add(physical.Number);
             }
             if (canApply)
             {
@@ -2898,9 +2993,10 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
             }
             byte[][] entries = IndexPages.Entries(leaf);
             int before = edits.Count;
-            if (!GrownTree(physical, targetLeaf, leaf, entries, newEntry, allocator, seen, edits, out string? growFailure, allowUncoveredRecompress: true))
+            PageAllocator growAllocator = allocatorSpec.GetOrCreate(ref allocator);
+            if (!GrownTree(physical, targetLeaf, leaf, entries, newEntry, growAllocator, seen, edits, out string? growFailure, allowUncoveredRecompress: true))
             {
-                return NotWrittenOrSizeLimit(allocator, $"{index.Logical.Name}: leaf {targetLeaf}: {insertFailure}; {growFailure} (W-05/growth-structural-closure)");
+                return NotWrittenOrSizeLimit(growAllocator, $"{index.Logical.Name}: leaf {targetLeaf}: {insertFailure}; {growFailure} (W-05/growth-structural-closure)");
             }
             for (int e = before; e < edits.Count; e++)
             {
@@ -2912,13 +3008,14 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
                 }));
             }
         }
-        if (externalAllocator is null && allocator.ZeroGapPages.Count > 0)
+        if (externalAllocator is null && allocator is { ZeroGapPages.Count: > 0 })
         {
             foreach (uint gapPage in allocator.ZeroGapPages)
             {
                 edits.Add(new PageEdit(gapPage, new WholePage(new byte[_d.PageSize]), PageRole.Data));
             }
         }
+        HashSet<LockResource>? footprintSet = null;
         foreach (PageEdit e in edits)
         {
             if (e.Role is PageRole.Data or PageRole.Map or PageRole.Catalog)
@@ -2928,10 +3025,11 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
                     PageRole.Map => LockPurpose.Map,
                     PageRole.Catalog => LockPurpose.TableDef,
                     _ => LockPurpose.DataPage,
-                }));
+                }), ref footprintSet);
             }
         }
 
+        int[] incrementUniqueArr = incrementUnique is { Count: > 0 } ? [.. incrementUnique] : [];
         if (!deferTableDefCountUpdate)
         {
             using PinLeaseResult tdefPin = Seen(seen).PinLease(_table.FirstPage);
@@ -2939,24 +3037,24 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
             {
                 return NotWritten($"TableDef page {_table.FirstPage} could not be pinned");
             }
-            if (!TableDefCountsDelta.CanApply(tdefPin.Bytes, +1, autoNumberFloor, reseedAutoNumber, incrementUnique, [], _d, out string? tdefFailure))
+            if (!TableDefCountsDelta.CanApply(tdefPin.Bytes, +1, autoNumberFloor, reseedAutoNumber, incrementUniqueArr, [], _d, out string? tdefFailure))
             {
                 return NotWritten($"TableDef {_table.FirstPage}: {tdefFailure}");
             }
-            edits.Add(new PageEdit(_table.FirstPage, new TableDefCountsDelta(+1, autoNumberFloor, [.. incrementUnique], [], _d, reseedAutoNumber, complexAutoNumberFloor), PageRole.Catalog));
+            edits.Add(new PageEdit(_table.FirstPage, new TableDefCountsDelta(+1, autoNumberFloor, incrementUniqueArr, [], _d, reseedAutoNumber, complexAutoNumberFloor), PageRole.Catalog));
             AddUnique(footprint, new LockResource(_table.FirstPage, LockPurpose.TableDef));
         }
-        IReadOnlyList<uint> newlyReserved = externalAllocator is null && allocator.NewlyReservedExtentPages.Count > 0 ? [.. allocator.NewlyReservedExtentPages] : [];
+        IReadOnlyList<uint> newlyReserved = externalAllocator is null && allocator is { NewlyReservedExtentPages.Count: > 0 } ? [.. allocator.NewlyReservedExtentPages] : [];
         return new CompiledChange(new PhysicalChange(_cache, edits, footprint, root)
         {
-            AllocatedGlobalMapPages = externalAllocator is null && allocator.AllocatedCount > 0 ? [.. allocator.AllocatedPages] : [],
-            BaseExtentPages = externalAllocator is null && allocator.AllocatedCount > 0 ? Math.Max(_pageCount, _cache.KnownExtentPages) : 0,
-            ConsumedReservedPages = externalAllocator is null && allocator.ConsumedReservedPages.Count > 0 ? [.. allocator.ConsumedReservedPages] : [],
-            HasReservedExtent = newlyReserved.Count > 0 || (externalAllocator is null && allocator.AllocatedNextExtent),
-            AllocatedNextExtent = externalAllocator is null && allocator.AllocatedNextExtent,
+            AllocatedGlobalMapPages = externalAllocator is null && allocator is { AllocatedCount: > 0 } ? [.. allocator.AllocatedPages] : [],
+            BaseExtentPages = externalAllocator is null && allocator is { AllocatedCount: > 0 } ? Math.Max(_pageCount, _cache.KnownExtentPages) : 0,
+            ConsumedReservedPages = externalAllocator is null && allocator is { ConsumedReservedPages.Count: > 0 } ? [.. allocator.ConsumedReservedPages] : [],
+            HasReservedExtent = newlyReserved.Count > 0 || (externalAllocator is null && allocator is { AllocatedNextExtent: true }),
+            AllocatedNextExtent = externalAllocator is null && allocator is { AllocatedNextExtent: true },
             ReservedExtentPages = newlyReserved,
             ReleasedAtClose = newlyReserved,
-            DeferredEntryIncrements = deferTableDefCountUpdate ? [.. incrementUnique] : null,
+            DeferredEntryIncrements = deferTableDefCountUpdate ? incrementUniqueArr : null,
         }, null);
     }
 
@@ -3043,8 +3141,8 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
         {
             return NotWritten($"FreeMap cannot be read: {freeCheckFailure?.Predicate}");
         }
-        using PagePin? dataPin = seenSource.Pin(root.Page).Pin;
-        if (dataPin is null)
+        using PinLeaseResult dataPin = seenSource.PinLease(root.Page);
+        if (!dataPin.Succeeded)
         {
             return NotWritten($"data page {root.Page} could not be pinned");
         }
@@ -3060,19 +3158,23 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
         {
             return NotWritten($"row {root} is an overflow row: overflow-body delete is not written (W-05/growth-structural-closure)");
         }
-        using RowView? resolved = RowResolver.Resolve(Seen(seen), _d, root, out TraversalFailure? resolveFailure);
-        if (resolved is not { } row)
+        if (dataPin.Bytes[_d.DataPage.Kind.Offset] == _d.DataPage.ReleasedDataKind)
         {
-            return NotWritten($"row {root} cannot be read: {resolveFailure?.Predicate ?? "deleted"}");
+            return NotWritten($"row {root} cannot be read: deleted");
         }
-        if (!RowEnvelope.TryOpen(row.Body, _d, out RowEnvelope envelope, out string? envelopeFailure))
+        if (dataPin.Bytes[_d.DataPage.Kind.Offset] != 0x01 || DataPages.IsLvalPage(dataPin.Bytes, _d))
+        {
+            return NotWritten($"row {root} cannot be read: page {root.Page} is not an ordinary data page");
+        }
+        ReadOnlySpan<byte> rowBody = dataPin.Bytes.Slice(slotView.Start, slotView.Length);
+        if (!RowEnvelope.TryOpen(rowBody, _d, out RowEnvelope envelope, out string? envelopeFailure))
         {
             return NotWritten($"row {root}: {envelopeFailure}");
         }
         IReadOnlyList<ColumnDescriptor> columns = _table.Columns;
-        var allocator = new PageAllocator(_cache, _d, ExtentOf(seen));
-        List<PageEdit> lvEdits = [];
-        List<uint> lvReleasedAtClose = [];
+        PageAllocator? allocator = null;
+        List<PageEdit>? lvEdits = null;
+        List<uint>? lvReleasedAtClose = null;
         int knownFixedEnd = _table.KnownFixedEnd(envelope.ColumnCount, _d);
         for (int i = 0; i < columns.Count; i++)
         {
@@ -3084,19 +3186,20 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
                 {
                     return NotWritten($"field {c.Name} of row {root}: {lvRead.Failure ?? $"unexpected field outcome {lvRead.Outcome}"}");
                 }
+                allocator ??= new PageAllocator(_cache, _d, extent);
+                lvEdits ??= [];
+                lvReleasedAtClose ??= [];
                 // R-FMT-2 "LV form selection and Overflow / deletion" (evidence/r-q19-growth-open/lv-op-delete-row-single,
                 // lv-op-delete-row-chain; evidence/r-q22-lv-open/lv-free-timing-delete-chain) and R-CAT-1 CAT-Q r-q39
                 // (evidence/r-q39-querydef-bytes/delete-querydef-*, sql-put-*): DELETE removes a single LVAL row from its
                 // page (or retires an emptied catalog LVAL page to Close), or clears a chain's pages from the LV owned map.
-                if (!RemoveLongValue(c, row.Body[lvRead.Start..lvRead.End], allocator, seen, lvEdits, clearedFreeLvalPages: null, out string? lvFailure, catalogDelete: catalogDelete, releasedAtClose: lvReleasedAtClose, allowChainedCatalogOleReleaseAtClose: allowChainedCatalogOleReleaseAtClose, allowEmptySingleLvalReleaseAtClose: allowEmptySingleLvalReleaseAtClose, allowEmptyMemoSingleLvalReleaseAtClose: allowEmptyMemoSingleLvalReleaseAtClose))
+                if (!RemoveLongValue(c, rowBody[lvRead.Start..lvRead.End], allocator, seen, lvEdits, clearedFreeLvalPages: null, out string? lvFailure, catalogDelete: catalogDelete, releasedAtClose: lvReleasedAtClose, allowChainedCatalogOleReleaseAtClose: allowChainedCatalogOleReleaseAtClose, allowEmptySingleLvalReleaseAtClose: allowEmptySingleLvalReleaseAtClose, allowEmptyMemoSingleLvalReleaseAtClose: allowEmptyMemoSingleLvalReleaseAtClose))
                 {
                     return NotWritten($"field {c.Name} of row {root}: {lvFailure}");
                 }
             }
         }
-        Span<byte> dataCopy = _d.PageSize <= 4096 ? stackalloc byte[_d.PageSize] : new byte[_d.PageSize];
-        dataPin.Bytes.CopyTo(dataCopy);
-        if (!DataPages.TryDeleteSlot(dataCopy, root.Row, _d, out string? deleteFailure))
+        if (!DataPages.CanDeleteSlot(dataPin.Bytes, root.Row, _d, out bool emptiesPage, out string? deleteFailure))
         {
             return NotWritten($"data page {root.Page}: {deleteFailure}");
         }
@@ -3106,16 +3209,16 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
         // emptying data page P releases it (kind 01 -> 09, cleared from OwnedMap and FreeMap, freed in page 1 at
         // Database.Close) if and only if the table's FreeMap already holds a page Q < P at that moment; otherwise P
         // stays owned (kind 01), empty and compacted, and joins the FreeMap.
-        bool emptiesPage = DataPages.IsEmpty(dataCopy, _d);
         bool releasePage = false;
         if (emptiesPage)
         {
-            IReadOnlyList<uint>? owned = UsageMaps.Pages(seenSource, _d, effectiveOwned, ExtentOf(seen), out TraversalFailure? ownedFailure);
+            ulong latestExtent = ExtentOf(seen);
+            IReadOnlyList<uint>? owned = UsageMaps.Pages(seenSource, _d, effectiveOwned, latestExtent, out TraversalFailure? ownedFailure);
             if (owned is null)
             {
                 return NotWritten($"owned map cannot be read: {ownedFailure?.Predicate}");
             }
-            IReadOnlyList<uint>? freePages = UsageMaps.Pages(seenSource, _d, effectiveFree, ExtentOf(seen), out TraversalFailure? freeFailure);
+            IReadOnlyList<uint>? freePages = UsageMaps.Pages(seenSource, _d, effectiveFree, latestExtent, out TraversalFailure? freeFailure);
             if (freePages is null)
             {
                 return NotWritten($"FreeMap cannot be read: {freeFailure?.Predicate}");
@@ -3133,7 +3236,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
                 return NotWritten($"table-type recordset Delete emptying data page {root.Page} of a {owned.Count}-page table is not recorded (R-FMT-2 Overflow / deletion and Map ownership)");
             }
             releasePage = freePages.Any(q => q < root.Page);
-            using PagePin? page0 = Seen(seen).Pin(0).Pin;
+            using PinLeaseResult page0 = seenSource.PinLease(0);
             // evidence/r-cplx-rebuild/create-rb-bloat-mdb (26774ada63.a1 call 19),
             // evidence/r-q104-ready-gate/ddl-unique-fk-and-alter-constraints-accdb-mdb (6ff0510799.a1 calls 211 & 219),
             // evidence/r-q111-ready-gate/allocator-lval-replace-and-txn-rollback-pages-accdb-mdb (f242ae3412.a1 hbm0 -> hbm1 -> hbm2):
@@ -3142,7 +3245,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
             // owned (kind 01) in FreeMap when it is the lowest page (releasePage == false), matching ACCDB;
             // transactional and non-SQL MDB emptied data pages remain refused by name.
             bool isRecordedMdbSqlEmptyKeep = !releasePage && allowMdbSinglePageEmpty;
-            if (page0 is not null
+            if (page0.Succeeded
                 && !DatabaseHeader.IsAccdb(page0.Bytes, _d)
                 && !(releasePage && allowMdbEmptiedDataPageRelease)
                 && !(catalogDelete && !releasePage)
@@ -3152,22 +3255,35 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
             }
         }
 
-        List<PageEdit> edits = [.. lvEdits, new PageEdit(root.Page, new DataPageDeleteDelta(root.Row, _d, releasePage), PageRole.Data)];
-        List<LockResource> footprint = [TableFootprints.Row(root)];
-        foreach (PageEdit e in lvEdits)
+        IReadOnlyList<IndexCheck> distinctIndexes = semantics.DistinctPhysicalIndexes;
+        List<PageEdit> edits = new((lvEdits?.Count ?? 0) + distinctIndexes.Count + 2);
+        if (lvEdits is { Count: > 0 })
         {
-            AddUnique(footprint, new LockResource(e.Page, e.Role == PageRole.Map ? LockPurpose.Map : LockPurpose.DataPage));
+            edits.AddRange(lvEdits);
         }
-        foreach (uint lvReleased in lvReleasedAtClose)
+        edits.Add(new PageEdit(root.Page, new DataPageDeleteDelta(root.Row, _d, releasePage), PageRole.Data));
+        List<LockResource> footprint = new((lvEdits?.Count ?? 0) + distinctIndexes.Count + 3) { TableFootprints.Row(root) };
+        HashSet<LockResource>? deleteFootprintSet = null;
+        if (lvEdits is { Count: > 0 })
         {
-            AddUnique(footprint, new LockResource(lvReleased, LockPurpose.DataPage));
+            foreach (PageEdit e in lvEdits)
+            {
+                AddUnique(footprint, new LockResource(e.Page, e.Role == PageRole.Map ? LockPurpose.Map : LockPurpose.DataPage), ref deleteFootprintSet);
+            }
+        }
+        if (lvReleasedAtClose is { Count: > 0 })
+        {
+            foreach (uint lvReleased in lvReleasedAtClose)
+            {
+                AddUnique(footprint, new LockResource(lvReleased, LockPurpose.DataPage), ref deleteFootprintSet);
+            }
         }
         if (releasePage)
         {
-            lvReleasedAtClose.Add(root.Page);
+            (lvReleasedAtClose ??= []).Add(root.Page);
             AddUnique(footprint, new LockResource(root.Page, LockPurpose.DataPage));
         }
-        uint[] releasedAtClose = [.. lvReleasedAtClose];
+        uint[] releasedAtClose = lvReleasedAtClose is { Count: > 0 } ? [.. lvReleasedAtClose] : [];
         if (releasePage)
         {
             int mapEditStart = edits.Count;
@@ -3193,6 +3309,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
             // noroom-middle-room-last-grow-row2-plus-30; evidence/r-q20-delete-pages/slot-delete-*, where-empty-first, where-empty-middle,
             // dynaset-empty-all-desc; evidence/r-q19-growth-open/split-empty-left-leaf page 45).
             int mapEditStart = edits.Count;
+            allocator ??= new PageAllocator(_cache, _d, ExtentOf(seen));
             if (!TryApplyMapBit(_table.FreeMap, root.Page, seen, edits, allocator, out string? rejoinFailure))
             {
                 return NotWrittenOrSizeLimit(allocator, $"data page {root.Page} rejoins the FreeMap: {rejoinFailure}");
@@ -3202,19 +3319,26 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
                 AddUnique(footprint, new LockResource(edits[ei].Page, edits[ei].Role == PageRole.Catalog ? LockPurpose.TableDef : LockPurpose.Map));
             }
         }
-        IReadOnlyList<IndexCheck> distinctIndexes = semantics.DistinctPhysicalIndexes;
         List<int> removedPhysical = distinctIndexes.Count == 0 ? [] : new List<int>(distinctIndexes.Count);
         NativeValue[]? stored = distinctIndexes.Count == 0 ? null : new NativeValue[columns.Count];
-        bool[]? decoded = distinctIndexes.Count == 0 ? null : new bool[columns.Count];
+        Span<bool> decoded = distinctIndexes.Count == 0
+            ? []
+            : columns.Count <= 64
+                ? stackalloc bool[columns.Count]
+                : new bool[columns.Count];
+        if (!decoded.IsEmpty)
+        {
+            decoded.Clear();
+        }
         for (int idxPos = 0; idxPos < distinctIndexes.Count; idxPos++)
         {
             IndexCheck index = distinctIndexes[idxPos];
             PhysicalIndex physical = index.Physical;
             foreach (ColumnDescriptor c in index.Columns)
             {
-                if (!decoded![c.Ordinal])
+                if (!decoded[c.Ordinal])
                 {
-                    stored![c.Ordinal] = FieldDecoder.Read(row, _table, c, Seen(seen), _d);
+                    stored![c.Ordinal] = FieldDecoder.ReadFromBody(rowBody, in envelope, knownFixedEnd, c, seenSource, _d);
                     if (stored[c.Ordinal].Kind == NativeKind.Failed)
                     {
                         return NotWritten($"field {c.Name} of row {root} cannot be read: {stored[c.Ordinal].Failure}");
@@ -3234,19 +3358,20 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
                     return NotWritten($"{index.Logical.Name}: partial-Null key in multi-column IgnoreNulls index (ACE entry rule is recorded only for 2-column ascending Long/Text)");
                 }
             }
-            byte[]? oldKey = Key(index, stored!, out string? keyFailure);
-            if (oldKey is null)
+            byte[]? oldEntry = Entry(index, stored!, root, out string? keyFailure);
+            if (oldEntry is null)
             {
                 return NotWritten($"{index.Logical.Name}: {keyFailure}");
             }
-            byte[] oldEntry = EncodeEntry(oldKey, root);
+            ReadOnlySpan<byte> oldKey = oldEntry.AsSpan(0, oldEntry.Length - 4);
             uint targetLeaf;
             int leafEntryCount;
             IndexPage? emptyLeafDecoded = null;
             if (!TryFindAndAnalyzeDeleteLeafFast(physical, oldKey, oldEntry, seen, out targetLeaf, out leafEntryCount, out emptyLeafDecoded))
             {
+                byte[] oldKeyBytes = oldKey.ToArray();
                 var navigator = new IndexNavigator(Seen(seen), _d, physical, _table.FirstPage);
-                IndexPosition? found = navigator.FindEntry(oldKey, root);
+                IndexPosition? found = navigator.FindEntry(oldKeyBytes, root);
                 if (found is not { } target)
                 {
                     return NotWritten($"{index.Logical.Name}: the entry of row {root} is not under its stored key{(navigator.LastFailure is { } f ? ": " + f.Predicate : "")}");
@@ -3278,6 +3403,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
             if (targetLeaf != physical.RootPage && leafEntryCount <= 1)
             {
                 int before = edits.Count;
+                lvReleasedAtClose ??= [];
                 int beforeReleased = lvReleasedAtClose.Count;
                 if (!UnlinkEmptyIndexLeaf(physical, targetLeaf, emptyLeafDecoded!, seen, edits, releasedAtCloseList: lvReleasedAtClose, out string? unlinkFailure, hintEntry: oldEntry))
                 {
@@ -3302,7 +3428,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
             removedPhysical.Add(physical.Number);
         }
 
-        if (allocator.ZeroGapPages.Count > 0)
+        if (allocator is { ZeroGapPages.Count: > 0 })
         {
             foreach (uint gapPage in allocator.ZeroGapPages)
             {
@@ -3310,8 +3436,9 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
                 AddUnique(footprint, new LockResource(gapPage, LockPurpose.DataPage));
             }
         }
-        IReadOnlyList<uint> allocatedGlobalMapPages = allocator.AllocatedCount > 0 ? [.. allocator.AllocatedPages] : [];
-        ulong baseExtentPages = allocator.AllocatedCount > 0 ? Math.Max(_pageCount, _cache.KnownExtentPages) : 0;
+        IReadOnlyList<uint> allocatedGlobalMapPages = allocator is { AllocatedCount: > 0 } ? [.. allocator.AllocatedPages] : [];
+        ulong baseExtentPages = allocator is { AllocatedCount: > 0 } ? Math.Max(_pageCount, _cache.KnownExtentPages) : 0;
+        int[] removedPhysicalArr = removedPhysical.Count == 0 ? [] : [.. removedPhysical];
 
         if (deferTableDefCounts)
         {
@@ -3319,7 +3446,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
             {
                 AllocatedGlobalMapPages = allocatedGlobalMapPages,
                 BaseExtentPages = baseExtentPages,
-                DeferredEntryDecrements = [.. removedPhysical],
+                DeferredEntryDecrements = removedPhysicalArr,
                 ReleasedAtClose = releasedAtClose,
             }, null);
         }
@@ -3328,11 +3455,11 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
         {
             return NotWritten($"TableDef page {_table.FirstPage} could not be pinned");
         }
-        if (!TableDefCountsDelta.CanApply(tdefPin.Bytes, -1, null, false, [], removedPhysical, _d, out string? tdefFailure))
+        if (!TableDefCountsDelta.CanApply(tdefPin.Bytes, -1, null, false, [], removedPhysicalArr, _d, out string? tdefFailure))
         {
             return NotWritten($"TableDef {_table.FirstPage}: {tdefFailure}");
         }
-        edits.Add(new PageEdit(_table.FirstPage, new TableDefCountsDelta(-1, null, [], [.. removedPhysical], _d), PageRole.Catalog));
+        edits.Add(new PageEdit(_table.FirstPage, new TableDefCountsDelta(-1, null, [], removedPhysicalArr, _d), PageRole.Catalog));
         AddUnique(footprint, new LockResource(_table.FirstPage, LockPurpose.TableDef));
         return new CompiledChange(new PhysicalChange(_cache, edits, footprint)
         {
@@ -3970,6 +4097,27 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
         }
     }
 
+    private static void AddUnique(List<LockResource> list, LockResource resource, ref HashSet<LockResource>? seenSet)
+    {
+        if (seenSet is not null)
+        {
+            if (seenSet.Add(resource))
+            {
+                list.Add(resource);
+            }
+            return;
+        }
+        if (list.Contains(resource))
+        {
+            return;
+        }
+        list.Add(resource);
+        if (list.Count >= 16)
+        {
+            seenSet = new HashSet<LockResource>(list);
+        }
+    }
+
     private readonly record struct ChainExtentReserveCapture(uint FirstFreeBefore, byte[] GlobalMapBefore);
 
     private bool InsertIndexEntryForUpdate(
@@ -4147,6 +4295,16 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
             index.Columns,
             index.Physical.Columns,
             values,
+            out failure,
+            valuesByColumnOrdinal: true,
+            allowCatalogUnsupportedSentinel: allowCatalogUnsupportedSentinel);
+
+    private byte[]? Entry(IndexCheck index, IReadOnlyList<NativeValue> values, RowId root, out string? failure) =>
+        IndexEntryInsert.EncodeEntryDirect(
+            index.Columns,
+            index.Physical.Columns,
+            values,
+            root,
             out failure,
             valuesByColumnOrdinal: true,
             allowCatalogUnsupportedSentinel: allowCatalogUnsupportedSentinel);
@@ -5024,7 +5182,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
     /// (<c>evidence/r-q22-lv-open/lv-inline-tight-3958</c> vs <c>lv-inline-tight-3960</c>; R-FMT-2 r-q36 zero-fixed
     /// padding <c>evidence/r-q36-publication-bytes/zf-*</c>).
     /// </summary>
-    private long? MeasureEncodedRowBytes(EncodedField[] fields)
+    private long? MeasureEncodedRowBytes(ReadOnlySpan<EncodedField> fields)
     {
         IReadOnlyList<ColumnDescriptor> columns = _table.Columns;
         int c = _table.MaxColumns;
@@ -5039,6 +5197,30 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
             if (!columns[i].IsFixed && !columns[i].IsMaskBoolean && !fields[i].IsNull)
             {
                 variableBytes += fields[i].Bytes?.Length ?? 0;
+            }
+        }
+        int v = _table.VariableColumns;
+        int maskBytes = (c + 7) / 8;
+        long eod = v == 0 ? Math.Max(fixedEnd, _d.Row.FixedBase + 2) : fixedEnd + variableBytes;
+        long trailerBytes = v > 0 ? 4L + (2L * v) : 0L;
+        return eod + trailerBytes + maskBytes;
+    }
+
+    private long? MeasureEncodedRowBytes(ReadOnlySpan<EncodedFieldInput> fields)
+    {
+        IReadOnlyList<ColumnDescriptor> columns = _table.Columns;
+        int c = _table.MaxColumns;
+        if (c <= 0 || columns.Count == 0 || columns.Count > c || fields.Length != columns.Count)
+        {
+            return null;
+        }
+        int fixedEnd = _table.KnownFixedEnd(c, _d);
+        long variableBytes = 0;
+        for (int i = 0; i < columns.Count; i++)
+        {
+            if (!columns[i].IsFixed && !columns[i].IsMaskBoolean && !fields[i].IsNull)
+            {
+                variableBytes += fields[i].ByteLength;
             }
         }
         int v = _table.VariableColumns;
@@ -5313,7 +5495,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
         int chunkMax = LongValuePlan.ChainChunkPayloadMax;
         int count = (payload.Length + chunkMax - 1) / chunkMax;
         uint[] pages = new uint[count];
-        List<PageEdit> globalEdits = [];
+        List<PageEdit> globalEdits = new(count);
         for (int i = 0; i < count; i++)
         {
             if (!AllocatePageList(allocator, seen, globalEdits, out uint taken, out failure, allowInteriorNextExtent: allowInteriorNextExtent))
@@ -5323,42 +5505,35 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
             }
             pages[i] = taken;
         }
+        edits.EnsureCapacity(edits.Count + globalEdits.Count + (count * 2));
         edits.AddRange(globalEdits);
         uint stamp = _ticks();
-        byte[] chunkRow = ArrayPool<byte>.Shared.Rent(4 + chunkMax);
-        try
+        Span<byte> nextLocator = stackalloc byte[4];
+        var effectiveCache = new EffectivePageCache();
+        for (int i = 0; i < count; i++)
         {
-            var effectiveCache = new EffectivePageCache();
-            for (int i = 0; i < count; i++)
+            int start = i * chunkMax;
+            int length = Math.Min(chunkMax, payload.Length - start);
+            if (i + 1 < count)
             {
-                int start = i * chunkMax;
-                int length = Math.Min(chunkMax, payload.Length - start);
-                if (i + 1 < count)
-                {
-                    new RowLocator(pages[i + 1], 0).Encode(chunkRow.AsSpan(0, 4));
-                }
-                else
-                {
-                    chunkRow.AsSpan(0, 4).Clear();
-                }
-                payload.Slice(start, length).CopyTo(chunkRow.AsSpan(4, length));
-                byte[] bytesOfPage = new byte[_d.PageSize];
-                DataPages.InitializeLval(bytesOfPage, i == 0 ? stamp : 0, _d);
-                if (!DataPages.TryAppendRow(bytesOfPage, chunkRow.AsSpan(0, 4 + length), _d, out _, out failure, lval: true))
-                {
-                    return null;
-                }
-                edits.Add(new PageEdit(pages[i], new WholePage(bytesOfPage), PageRole.Data));
-                if (!TryApplyMapBit(maps.OwnedMap, pages[i], seen, edits, allocator, out failure, effectiveCache: effectiveCache))
-                {
-                    failure = $"the long-value owned map: {failure}";
-                    return null;
-                }
+                new RowLocator(pages[i + 1], 0).Encode(nextLocator);
             }
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(chunkRow);
+            else
+            {
+                nextLocator.Clear();
+            }
+            byte[] bytesOfPage = new byte[_d.PageSize];
+            DataPages.InitializeLval(bytesOfPage, i == 0 ? stamp : 0, _d);
+            if (!DataPages.TryAppendPrefixedRow(bytesOfPage, nextLocator, payload.Slice(start, length), _d, out _, out failure, lval: true))
+            {
+                return null;
+            }
+            edits.Add(new PageEdit(pages[i], new WholePage(bytesOfPage), PageRole.Data));
+            if (!TryApplyMapBit(maps.OwnedMap, pages[i], seen, edits, allocator, out failure, effectiveCache: effectiveCache))
+            {
+                failure = $"the long-value owned map: {failure}";
+                return null;
+            }
         }
         failure = null;
         return LongValuePlan.EncodeReference(LongValueForm.Chain, (uint)payload.Length, new RowLocator(pages[0], 0), stamp);
@@ -5701,11 +5876,42 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
     /// </summary>
     private const int FreeMapJoinsAbove = 2040;
 
+    [InlineArray(32)]
+    private struct InlineEncodedFieldInputs32
+    {
+        private EncodedFieldInput _element0;
+    }
+
+    private readonly struct LazyAllocatorSpec(
+        PageCache cache,
+        FormatDescriptor d,
+        ulong extent,
+        IReadOnlyList<uint>? sessionReservedPages,
+        bool allowNonContiguousReserved,
+        bool reusableExtentSession,
+        bool allowInteriorReserved,
+        bool allowPastExtentGap,
+        IReadOnlyCollection<uint>? allowedInteriorFreePages)
+    {
+        public PageAllocator GetOrCreate(ref PageAllocator? allocator) =>
+            allocator ??= new PageAllocator(
+                cache,
+                d,
+                extent,
+                sessionReservedPages,
+                allowNonContiguousReserved: allowNonContiguousReserved,
+                reusableExtentSession: reusableExtentSession,
+                allowInteriorReserved: allowInteriorReserved,
+                allowPastExtentGap: allowPastExtentGap,
+                allowedInteriorFreePages: allowedInteriorFreePages);
+    }
+
     private RowLocator? PlaceRowFromFreeMap(
         byte[] rowBytes,
         ulong extent,
         bool overflowTarget,
-        PageAllocator allocator,
+        ref PageAllocator? allocator,
+        in LazyAllocatorSpec allocatorSpec,
         PrivateOverlay? seen,
         List<PageEdit> edits,
         out string? failure)
@@ -5790,7 +5996,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
                         failure = $"the {rowBytes.Length}-byte row: {inlineFail}";
                         return null;
                     }
-                    return AllocateAndInitializeDataPage(rowBytes, overflowTarget, allocator, seen, edits, out failure);
+                    return AllocateAndInitializeDataPage(rowBytes, overflowTarget, allocatorSpec.GetOrCreate(ref allocator), seen, edits, out failure);
                 }
                 if (type == 1
                     && m.ReferencePointerBytes == 4
@@ -5889,7 +6095,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
                                 return null;
                             }
                         }
-                        return AllocateAndInitializeDataPage(rowBytes, overflowTarget, allocator, seen, edits, out failure);
+                        return AllocateAndInitializeDataPage(rowBytes, overflowTarget, allocatorSpec.GetOrCreate(ref allocator), seen, edits, out failure);
                     }
                     finally
                     {
@@ -5911,7 +6117,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
             failure = $"FreeMap cannot be read: {freeFailure?.Predicate}";
             return null;
         }
-        RowLocator? fallback = PlaceRow(rowBytes, freePages, overflowTarget, allocator, seen, edits, out string? placeFailure);
+        RowLocator? fallback = PlaceRow(rowBytes, freePages, overflowTarget, allocatorSpec.GetOrCreate(ref allocator), seen, edits, out string? placeFailure);
         if (fallback is null)
         {
             failure = $"the {rowBytes.Length}-byte row: {placeFailure}";
@@ -6467,11 +6673,12 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
 
     /// <summary>
     /// Zero-allocation span-based B-tree descent + leaf delete analysis for <see cref="CompileDelete"/>
-    /// (W-01/perf Wave 13B): descends using <see cref="PinLeaseResult"/> and stack-allocated boundary arrays,
-    /// validates TableDef ownership and physical index OwnedMap membership, and runs
-    /// <see cref="IndexEntryDelete.TryAnalyzeLeafDelete"/> directly on the pinned leaf bytes. Returns
-    /// <see langword="false"/> to fall back to <see cref="IndexNavigator.FindEntry"/> whenever the direct landing
-    /// misses (e.g. duplicate-spanning leaves) or encounters any structural anomaly so exact error strings are preserved.
+    /// (W-01/perf Wave 13B, Wave 19B): descends using <see cref="PinLeaseResult"/> and stack-allocated boundary arrays,
+    /// validates TableDef ownership and physical index OwnedMap membership, confirms binary-search membership, and
+    /// reuses the scanned boundary array directly in <see cref="IndexEntryDelete.TryValidateDeleteFromBoundaries"/>
+    /// for shared first-match and strict surviving-entry validation. Returns <see langword="false"/> to fall back to
+    /// <see cref="IndexNavigator.FindEntry"/> whenever the direct landing misses (e.g. duplicate-spanning leaves) or
+    /// encounters any structural anomaly so exact error strings are preserved.
     /// </summary>
     [SkipLocalsInit]
     private bool TryFindAndAnalyzeDeleteLeafFast(
@@ -6538,14 +6745,17 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
                         leafLow = mid + 1;
                     }
                 }
-                if (leafLow >= count || IndexEntryInsert.CompareEntryWithoutTrailer(area, ends, prefixLength, leafLow, 0, oldEntry) != 0)
+                if (count == 0 || oldEntry.Length == 0 || leafLow >= count || IndexEntryInsert.CompareEntryWithoutTrailer(area, ends, prefixLength, leafLow, 0, oldEntry) != 0)
                 {
                     return false;
                 }
-                if (!IndexEntryDelete.TryAnalyzeLeafDelete(pin.Bytes, oldEntry, _d, out leafEntryCount, out _, out _))
+                // Reuse the already-scanned boundary array ends[0..count) via the shared post-boundary-scan validator
+                // (Wave 19B), preserving exact first-match membership and strict surviving-entry ordering semantics.
+                if (!IndexEntryDelete.TryValidateDeleteFromBoundaries(pin.Bytes, ends, count, prefixLength, oldEntry, _d, out _, out _, out _))
                 {
                     return false;
                 }
+                leafEntryCount = count;
                 if (page != physical.RootPage && leafEntryCount <= 1)
                 {
                     emptyLeafDecoded = IndexPages.Decode(pin.Bytes, _d, out _);

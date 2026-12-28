@@ -1226,4 +1226,109 @@ public sealed class Wave210LargeFileCoreTests
         Assert.NotNull(failUnaligned);
         Assert.Contains("4-byte", failUnaligned!.Predicate, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public void Wave19_PageAllocator_invalidates_cached_max_pages_when_evicted_page0_is_sealed_and_refreshed()
+    {
+        // Astra Wave 19 Finding 1:
+        // 1. Warm PageAllocator on an unsealed ACCDB -> caches StandardMaxPages.
+        // 2. Evict Page 0 from a tiny cache so its PageEntry is trimmed from _pages/_directory.
+        // 3. Seal Page 0 durably in the backing file and call cache.RefreshFromFile(pages: null).
+        // 4. Construct a new PageAllocator: StructuralCommitSerial(0) changed via _externalFullStructuralSerial,
+        //    so the stale StandardMaxPages entry is invalidated and page 524,287 is now permitted.
+        NewDatabaseRequest request = NewDatabaseRequest.AccdbGeneral(FixedTimestamp) with { LargeFileMode = true };
+        byte[][] pages = NewDatabaseSynthesizer.SynthesizePages(request, D);
+        using var virtualFile = new SparseVirtualDatabaseFile(pages, virtualExtentPages: 64);
+        var source = new FilePageSource(virtualFile, (uint)D.PageSize, LargeFileMode.LargeFileMaxPageNumber, LargeFileMode.LargeFileMaxExtentBytes);
+        var cache = new PageCache(source, virtualFile.Incarnation, D.PageSize, 2);
+
+        // Step 1: Warm default-max-pages cache while Page 0 is unsealed.
+        var allocatorBefore = new PageAllocator(cache, D, extentPages: 64);
+        Assert.Equal(LargeFileMode.StandardMaxPages, allocatorBefore.MaxPages);
+
+        // Step 2: Evict Page 0 by pinning 4 other pages in a 2-frame cache.
+        for (ulong p = 1; p <= 4; p++)
+        {
+            using PagePin? pin = cache.Pin(p).Pin;
+            Assert.NotNull(pin);
+        }
+
+        // Step 3: Seal Page 0 directly in the underlying file (matching auto-seal) and full-refresh the cache.
+        byte[] sealedPage0 = virtualFile.GetPageCopy(0);
+        sealedPage0[D.Header.Version.Offset] |= LargeFileMode.LargeSealBit;
+        virtualFile.SetPage(0, sealedPage0);
+        cache.RefreshFromFile(pages: null);
+
+        // Step 4: Newly constructed PageAllocator must observe LargeFileMaxPages despite Page 0 eviction.
+        var allocatorAfter = new PageAllocator(cache, D, extentPages: LargeFileMode.StandardMaxPages);
+        Assert.Equal(LargeFileMode.LargeFileMaxPages, allocatorAfter.MaxPages);
+    }
+
+    [Fact]
+    public void Wave21_PageAllocator_rejects_inline_uint_wraparound()
+    {
+        // Astra Wave 21 B1: inlineBase near uint.MaxValue with a high bit set must not wrap around onto page 1.
+        NewDatabaseRequest request = NewDatabaseRequest.AccdbGeneral(FixedTimestamp);
+        byte[][] pages = NewDatabaseSynthesizer.SynthesizePages(request, D);
+        byte[] wrappedDecl = new byte[D.Map.InlineBitmapOffset + 4];
+        D.Map.Type.Write(wrappedDecl, 0);
+        D.Map.InlineBase.Write(wrappedDecl, 0xFFFF_FFF8u);
+        wrappedDecl[D.Map.InlineBitmapOffset + 1] = 0x02; // bit 9 -> 0xFFFF_FFF8 + 9 = 0x1_0000_0001 (wraps to 1 in uint32!)
+        byte[] page1 = pages[1].ToArray();
+        Assert.True(DataPages.TryReplaceRow(page1, D.Map.GlobalFreeSlot, wrappedDecl, D, out string? replErr), replErr);
+        pages[1] = page1;
+
+        using var virtualFile = new SparseVirtualDatabaseFile(pages, virtualExtentPages: 64);
+        var source = new FilePageSource(virtualFile, (uint)D.PageSize, LargeFileMode.StandardMaxPageNumber, LargeFileMode.StandardMaxExtentBytes);
+        var cache = new PageCache(source, virtualFile.Incarnation, D.PageSize, 16);
+        var allocator = new PageAllocator(cache, D, extentPages: 64);
+        List<PageEdit> edits = [];
+        Assert.False(allocator.TryAllocate(null, edits, out uint allocated, out string? fail));
+        Assert.True(allocator.HitDatabaseSizeLimit);
+        Assert.Equal(0u, allocated);
+        Assert.NotNull(fail);
+    }
+
+    [Fact]
+    public void Wave21_PageAllocator_reference_cursor_observes_bitmap_refresh_and_one_frame_cache()
+    {
+        // Astra Wave 21 M1 & M3:
+        // 1. Reference-map allocation must succeed even in a 1-frame cache (Page 1 lease released before pinning bitmap).
+        // 2. Refreshing only the 0x05 bitmap page to free a lower page (page 16) after allocating page 80 must be
+        //    observed by the SAME PageAllocator instance on its next TryAllocate call.
+        NewDatabaseRequest request = NewDatabaseRequest.AccdbGeneral(FixedTimestamp);
+        byte[][] pages = NewDatabaseSynthesizer.SynthesizePages(request, D);
+        const uint bmpPage = 42;
+        byte[] bmp = new byte[D.PageSize];
+        bmp[0] = 0x05;
+        bmp[1] = 0x01;
+        // Mark pages 80 and 81 free in Block 0.
+        bmp[D.Map.BitmapPageBodyOffset + (80 / 8)] |= (byte)(1 << (80 % 8));
+        bmp[D.Map.BitmapPageBodyOffset + (81 / 8)] |= (byte)(1 << (81 % 8));
+        uint[] ptrs = new uint[LargeFileMode.StandardMaxReferenceMapPointers];
+        ptrs[0] = bmpPage;
+        byte[] refDecl = MapDeclaration.EncodeReference(ptrs, D);
+        byte[] page1 = pages[1].ToArray();
+        Assert.True(DataPages.TryReplaceRow(page1, D.Map.GlobalFreeSlot, refDecl, D, out string? replErr), replErr);
+        pages[1] = page1;
+
+        using var virtualFile = new SparseVirtualDatabaseFile(pages, virtualExtentPages: 128);
+        virtualFile.SetPage(bmpPage, bmp);
+        var source = new FilePageSource(virtualFile, (uint)D.PageSize, LargeFileMode.StandardMaxPageNumber, LargeFileMode.StandardMaxExtentBytes);
+        // 1-frame cache verifies Astra M3 (Page 1 lease released before bitmap pin).
+        var cache = new PageCache(source, virtualFile.Incarnation, D.PageSize, 1);
+        var allocator = new PageAllocator(cache, D, extentPages: 128);
+        List<PageEdit> edits = [];
+
+        Assert.True(allocator.TryAllocate(null, edits, out uint first, out string? err1), err1);
+        Assert.Equal(80u, first);
+
+        // Now free page 16 directly in the 0x05 bitmap page (Page 1 untouched!) and refresh only bmpPage (Astra M1).
+        bmp[D.Map.BitmapPageBodyOffset + (16 / 8)] |= (byte)(1 << (16 % 8));
+        virtualFile.SetPage(bmpPage, bmp);
+        cache.RefreshFromFile([bmpPage]);
+
+        Assert.True(allocator.TryAllocate(null, edits, out uint second, out string? err2), err2);
+        Assert.Equal(16u, second);
+    }
 }

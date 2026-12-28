@@ -3315,7 +3315,39 @@ public static class DdlExecutor
         ISqlActionDatabase database,
         int options = 0,
         ActionErrorSource source = ActionErrorSource.Database,
+        Func<SqlFailure, bool>? acceptsFailure = null) =>
+        ExecuteCore(sql, preParsed: null, database, options, source, acceptsFailure);
+
+    /// <summary>Bind and execute a parser-owned <see cref="DdlParseResult"/> without re-parsing (Wave 23A).</summary>
+    public static ActionOutcome Execute(
+        DdlParseResult parsed,
+        ISqlActionDatabase database,
+        int options = 0,
+        ActionErrorSource source = ActionErrorSource.Database,
         Func<SqlFailure, bool>? acceptsFailure = null)
+    {
+        ArgumentNullException.ThrowIfNull(parsed);
+        bool expectedAdoCheck = source == ActionErrorSource.Ado;
+        if (parsed.AllowAdoCheck != expectedAdoCheck)
+        {
+            throw new ArgumentException(
+                $"DdlParseResult dialect mismatch: parsed with allowAdoCheck={parsed.AllowAdoCheck}, executed on route {source}.",
+                nameof(parsed));
+        }
+        if (parsed.NormalizationFailed)
+        {
+            return ActionOutcome.Fail(parsed.Failure!);
+        }
+        return ExecuteCore(parsed.NormalizedSql, parsed, database, options, source, acceptsFailure);
+    }
+
+    private static ActionOutcome ExecuteCore(
+        string sql,
+        DdlParseResult? preParsed,
+        ISqlActionDatabase database,
+        int options,
+        ActionErrorSource source,
+        Func<SqlFailure, bool>? acceptsFailure)
     {
         if ((options & ~AdmittedOptionsMask) != 0)
         {
@@ -3330,7 +3362,17 @@ public static class DdlExecutor
             return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.AdoCommandDdl", "DDL via ADODB.Command.Execute is not recorded"));
         }
         SchemaRoute route = source == ActionErrorSource.Ado ? SchemaRoute.Ado : SchemaRoute.Sql;
-        DdlStatement? stmt = DdlParser.Parse(sql, out SqlFailure? failure, allowAdoCheck: route == SchemaRoute.Ado);
+        SqlFailure? failure;
+        DdlStatement? stmt;
+        if (preParsed is not null)
+        {
+            stmt = preParsed.Statement;
+            failure = preParsed.Failure;
+        }
+        else
+        {
+            stmt = DdlParser.Parse(sql, out failure, allowAdoCheck: route == SchemaRoute.Ado);
+        }
         if (stmt is null)
         {
             if (failure is { IsNotModelled: false, Number: 3292 }

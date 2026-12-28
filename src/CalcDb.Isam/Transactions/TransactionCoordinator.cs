@@ -4692,14 +4692,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                         throw new InvalidOperationException("Workspace/frame generation changed during writable lease acquisition.");
                     }
 
-                    ulong publishedExtent = p.Cache.KnownExtentPages;
-                    foreach (ulong page in p.Overlay.ChangedPages)
-                    {
-                        if (page + 1UL > publishedExtent)
-                        {
-                            publishedExtent = page + 1UL;
-                        }
-                    }
+                    ulong publishedExtent = Math.Max(p.Cache.KnownExtentPages, p.Overlay.MaxChangedPagePlusOne);
 
                     PublicationStart start = p.Cache.BeginPublication(p.Overlay, retainBeforeImages: true);
                     if (start.Attempt is not { } pubAttempt)

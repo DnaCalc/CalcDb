@@ -56,6 +56,33 @@ public sealed class PageAllocator
     private readonly List<uint> _zeroGapPages = [];
     private byte[]? _pendingPage1;
     private readonly Dictionary<uint, byte[]> _pendingBitmaps = [];
+    // Wave 21B: validated per-allocator scan cursors avoiding repeated 4 KiB Page-1 / bitmap copies and
+    // O(P^2) already-handed-out candidate skips during multi-page allocations (e.g. 65-page LVAL chains).
+    private bool _inlineCursorValid;
+    private PrivateOverlay? _inlineCursorOverlay;
+    private ulong _inlineCursorOverlayGen;
+    private ImageId _inlineCursorPage1Image;
+    private ulong _inlineCursorPage1Serial;
+    private int _inlineCursorByte;
+    private bool _refCursorValid;
+    private PrivateOverlay? _refCursorOverlay;
+    private ulong _refCursorOverlayGen;
+    private ImageId _refCursorPage1Image;
+    private ulong _refCursorPage1Serial;
+    private int _refCursorBlock;
+    private int _refCursorByte;
+    private uint _refCursorBmpPage;
+    private bool _refCursorWasPendingBmp;
+    private ImageId _refCursorBmpImage;
+    private ulong _refCursorBmpSerial;
+    private List<(uint Page, ImageId Image, ulong Serial)>? _refCursorSkippedBlocks;
+
+    private void InvalidateScanCursors()
+    {
+        _inlineCursorValid = false;
+        _refCursorValid = false;
+        _refCursorSkippedBlocks?.Clear();
+    }
 
     /// <summary>Whether this allocator promoted page 1 to a reference map or allocated a new <c>0x05</c> bitmap page.</summary>
     public bool PromotedOrExtendedGlobalMap { get; private set; }
@@ -153,17 +180,8 @@ public sealed class PageAllocator
         AllowsUsageMapRelocation = allowUsageMapRelocation ?? (MaxPages > LargeFileMode.StandardMaxPages);
     }
 
-    private static ulong DetectDefaultMaxPages(PageCache cache, FormatDescriptor d)
-    {
-        using PagePin? page0 = cache.Pin(0).Pin;
-        if (page0 is not null
-            && ProfileSelector.Select(page0.Bytes, out FileProfile? profile, d) == ProfileRefusal.None
-            && profile is { IsAce: true, IsLargeFileSealed: true })
-        {
-            return LargeFileMode.LargeFileMaxPages;
-        }
-        return LargeFileMode.StandardMaxPages;
-    }
+    private static ulong DetectDefaultMaxPages(PageCache cache, FormatDescriptor d) =>
+        s_blockHints.GetOrCreateValue(cache).ResolveDefaultMaxPages(cache, d);
 
     private bool FailSizeLimit(ulong requestedPage, out string failure)
     {
@@ -357,6 +375,7 @@ public sealed class PageAllocator
                 _newlyReservedExtentPages.AddRange(newlyReservedBefore);
                 _zeroGapPages.Clear();
                 _zeroGapPages.AddRange(zeroGapBefore);
+                InvalidateScanCursors();
             }
 
             if (!TryAllocateCore(seen, allowMultiEdit: true, out _, edits, out page, out failure, ignoreSessionReservedGuard: true))
@@ -464,6 +483,7 @@ public sealed class PageAllocator
             {
                 _pendingPage1 ??= globalMapBefore.ToArray();
                 _pendingPage1[offset] &= (byte)~clearMask;
+                InvalidateScanCursors();
             }
             else
             {
@@ -471,6 +491,7 @@ public sealed class PageAllocator
                 {
                     pendingBmp = globalMapBefore.ToArray();
                     _pendingBitmaps[targetPage] = pendingBmp;
+                    InvalidateScanCursors();
                 }
                 pendingBmp[offset] &= (byte)~clearMask;
             }
@@ -559,67 +580,149 @@ public sealed class PageAllocator
         }
         ExtentPages = Math.Max(ExtentPages, ExtentOf(_cache, ExtentPages, seen));
         MapRules m = _d.Map;
-        if (!TryReadGlobalPage1(seen, out byte[] page1, out failure)
-            || DecodeGlobalFreeDeclaration(page1, out MapDeclaration? decl, out failure) is false)
-        {
-            return false;
-        }
+        // Wave 21B: read Page 1 zero-copy via PinLease (or directly from _pendingPage1) without allocating a
+        // 4 KiB page copy or decoding/copying the inline bitmap array on every allocation. For reference maps,
+        // release page1Lease immediately after decoding the declaration so 1-frame caches stay valid (Astra M3).
+        ulong page1SerialBefore = _pendingPage1 is null ? _cache.StructuralCommitSerial(m.GlobalMapPage) : 0;
+        PinLeaseResult page1Lease = _pendingPage1 is null
+            ? (seen is null ? _cache.PinLease(m.GlobalMapPage) : seen.PinLease(m.GlobalMapPage))
+            : default;
+        MapDeclaration? refDecl = null;
+        ImageId page1LeaseImage = default;
+        ulong page1Serial = 0;
+        ulong overlayGen = seen?.MutationGeneration ?? 0;
         bool skippedFirst = false;
-        if (decl!.IsInline)
+        try
         {
-            int bitLimit = decl.InlineBitmap.Length * 8;
-            for (int bit = 0; bit < bitLimit; bit++)
+            if (_pendingPage1 is null && !page1Lease.Succeeded)
             {
-                if ((decl.InlineBitmap[bit / 8] & (1 << (bit % 8))) == 0)
-                {
-                    continue;
-                }
-                uint candidate = decl.InlineBase + (uint)bit;
-                if (candidate >= MaxPages)
-                {
-                    return FailSizeLimit(candidate, out failure);
-                }
-                if (_handedOut.Contains(candidate) || _reservedBlockPages.Contains(candidate))
-                {
-                    continue;
-                }
-                if (skipFirstFree && !skippedFirst)
-                {
-                    skippedFirst = true;
-                    continue;
-                }
-                // r-q62-ready-gate/cross-session-refresh-cache-idle8-accdb (dcc762e017.a1): a prior shared session's
-                // unclosed page-1 extent reservation can leave candidate > ExtentPages; Extend file (gap zero-filled)
-                // and allocate starting at candidate when _allowPastExtentGap is enabled.
-                if (!_allowPastExtentGap && candidate > ExtentPages)
-                {
-                    failure = $"the lowest free page {candidate} is past the extent {ExtentPages}: pages in between would be neither free nor written";
-                    return false;
-                }
-                if (!MapPages.TryInlineBit(page1, m.GlobalFreeSlot, candidate, _d, out int offset, out byte mask, out failure))
-                {
-                    return false;
-                }
-                if (_pendingPage1 is not null)
-                {
-                    _pendingPage1[offset] &= (byte)~mask;
-                }
-                singleEdit = new PageEdit(m.GlobalMapPage, new BitDelta(offset, 0, mask), PageRole.Map);
-                multiEdits?.Add(singleEdit);
-                MarkHandedOut(candidate);
-                ExtentPages = Math.Max(ExtentPages, candidate + 1UL);
-                page = candidate;
-                failure = null;
-                return true;
-            }
-            if (!allowMultiEdit)
-            {
-                failure = "the global map's inline window requires promotion to reference form (use TryAllocate)";
+                failure = $"the global map page {m.GlobalMapPage} could not be pinned";
                 return false;
             }
-            return TryPromoteInlineToReference(page1, decl, multiEdits!, out page, out failure);
+            ReadOnlySpan<byte> page1Span = _pendingPage1 is not null ? _pendingPage1 : page1Lease.Bytes;
+            page1LeaseImage = _pendingPage1 is null ? page1Lease.Image : default;
+            page1Serial = _pendingPage1 is null ? _cache.StructuralCommitSerial(m.GlobalMapPage) : 0;
+            if (DataPages.CheckedSlot(page1Span, m.GlobalFreeSlot, _d, out failure) is not { } globalSlot)
+            {
+                failure = "the global map: " + failure;
+                return false;
+            }
+            ReadOnlySpan<byte> declSpan = page1Span.Slice(globalSlot.Start, globalSlot.Length);
+            if (declSpan.Length < 1)
+            {
+                failure = "the global map: empty declaration";
+                return false;
+            }
+            byte mapType = (byte)m.Type.Read(declSpan);
+            if (mapType == 0)
+            {
+                if (declSpan.Length < m.InlineBitmapOffset)
+                {
+                    failure = "the global map: inline declaration shorter than its base";
+                    return false;
+                }
+                uint inlineBase = (uint)m.InlineBase.Read(declSpan);
+                ReadOnlySpan<byte> inlineBitmap = declSpan[m.InlineBitmapOffset..];
+                int startByte = !skipFirstFree
+                    && _inlineCursorValid
+                    && ReferenceEquals(_inlineCursorOverlay, seen)
+                    && _inlineCursorOverlayGen == overlayGen
+                    && _inlineCursorPage1Image == page1LeaseImage
+                    && _inlineCursorPage1Serial == page1Serial
+                    && page1Serial == page1SerialBefore
+                        ? Math.Clamp(_inlineCursorByte, 0, inlineBitmap.Length)
+                        : 0;
+                for (int byteIdx = startByte; byteIdx < inlineBitmap.Length; byteIdx++)
+                {
+                    byte b = inlineBitmap[byteIdx];
+                    if (b == 0)
+                    {
+                        continue;
+                    }
+                    for (int bitInByte = 0; bitInByte < 8; bitInByte++)
+                    {
+                        byte mask = (byte)(1 << bitInByte);
+                        if ((b & mask) == 0)
+                        {
+                            continue;
+                        }
+                        // Compute in ulong before checking MaxPages so malformed inlineBase near uint.MaxValue
+                        // cannot wrap around onto page 0/1 (Astra Wave 21 B1).
+                        ulong candidate64 = (ulong)inlineBase + (ulong)((byteIdx * 8) + bitInByte);
+                        if (candidate64 >= MaxPages)
+                        {
+                            return FailSizeLimit(candidate64, out failure);
+                        }
+                        uint candidate = (uint)candidate64;
+                        if (_handedOut.Contains(candidate) || _reservedBlockPages.Contains(candidate))
+                        {
+                            continue;
+                        }
+                        if (skipFirstFree && !skippedFirst)
+                        {
+                            skippedFirst = true;
+                            continue;
+                        }
+                        // r-q62-ready-gate/cross-session-refresh-cache-idle8-accdb (dcc762e017.a1): a prior shared session's
+                        // unclosed page-1 extent reservation can leave candidate > ExtentPages; Extend file (gap zero-filled)
+                        // and allocate starting at candidate when _allowPastExtentGap is enabled.
+                        if (!_allowPastExtentGap && candidate > ExtentPages)
+                        {
+                            failure = $"the lowest free page {candidate} is past the extent {ExtentPages}: pages in between would be neither free nor written";
+                            return false;
+                        }
+                        int offset = globalSlot.Start + m.InlineBitmapOffset + byteIdx;
+                        if (_pendingPage1 is not null)
+                        {
+                            _pendingPage1[offset] &= (byte)~mask;
+                        }
+                        singleEdit = new PageEdit(m.GlobalMapPage, new BitDelta(offset, 0, mask), PageRole.Map);
+                        multiEdits?.Add(singleEdit);
+                        MarkHandedOut(candidate);
+                        ExtentPages = Math.Max(ExtentPages, candidate + 1UL);
+                        if (!skipFirstFree && page1Serial == page1SerialBefore)
+                        {
+                            _inlineCursorValid = true;
+                            _inlineCursorOverlay = seen;
+                            _inlineCursorOverlayGen = overlayGen;
+                            _inlineCursorPage1Image = page1LeaseImage;
+                            _inlineCursorPage1Serial = page1Serial;
+                            _inlineCursorByte = byteIdx;
+                        }
+                        page = candidate;
+                        failure = null;
+                        return true;
+                    }
+                }
+                if (!allowMultiEdit)
+                {
+                    failure = "the global map's inline window requires promotion to reference form (use TryAllocate)";
+                    return false;
+                }
+                MapDeclaration? inlineDecl = MapDeclaration.Decode(declSpan, _d, out failure);
+                if (inlineDecl is null)
+                {
+                    failure = "the global map: " + failure;
+                    return false;
+                }
+                byte[] page1Copy = _pendingPage1 ?? page1Span.ToArray();
+                page1Lease.Dispose();
+                return TryPromoteInlineToReference(page1Copy, inlineDecl, multiEdits!, out page, out failure);
+            }
+
+            refDecl = MapDeclaration.Decode(declSpan, _d, out failure);
+            if (refDecl is null)
+            {
+                failure = "the global map: " + failure;
+                return false;
+            }
+        }
+        finally
+        {
+            page1Lease.Dispose();
         }
 
+        MapDeclaration decl = refDecl;
         long perBitmap = (long)(_d.PageSize - m.BitmapPageBodyOffset) * 8;
         GlobalAllocatorBlockHint? blockHint = !skipFirstFree && _handedOut.Count == 0 && _reservedBlockPages.Count == 0
             ? s_blockHints.GetOrCreateValue(_cache)
@@ -627,9 +730,49 @@ public sealed class PageAllocator
         ImageId page1Image = _pendingPage1 is null && (seen is null || !seen.ContainsChangedPage(m.GlobalMapPage))
             ? _cache.CurrentImage(m.GlobalMapPage)
             : default;
-        int startBlock = blockHint is not null && page1Image != default
-            ? blockHint.ResolveStartBlock(_cache, decl, page1Image, seen, _pendingBitmaps)
-            : 0;
+
+        // Validate every earlier skipped block's bitmap image and structural serial before allowing the reference
+        // scan cursor to skip ahead, so bitmap-only publications/refreshes cannot hide newly freed lower pages (Astra M1).
+        bool useRefCursor = !skipFirstFree
+            && _refCursorValid
+            && page1Serial == page1SerialBefore
+            && ReferenceEquals(_refCursorOverlay, seen)
+            && _refCursorOverlayGen == overlayGen
+            && _refCursorPage1Image == page1LeaseImage
+            && _refCursorPage1Serial == page1Serial
+            && _refCursorBlock >= 0
+            && _refCursorBlock < decl.BitmapPages.Count;
+        if (useRefCursor && _refCursorBlock > 0)
+        {
+            if (_refCursorSkippedBlocks is null || _refCursorSkippedBlocks.Count != _refCursorBlock)
+            {
+                useRefCursor = false;
+            }
+            else
+            {
+                for (int sb = 0; sb < _refCursorBlock; sb++)
+                {
+                    (uint skippedPage, ImageId skippedImg, ulong skippedSerial) = _refCursorSkippedBlocks[sb];
+                    if (skippedPage == 0
+                        || decl.BitmapPages[sb] != skippedPage
+                        || _pendingBitmaps.ContainsKey(skippedPage)
+                        || (seen is not null && seen.ContainsChangedPage(skippedPage))
+                        || _cache.CurrentImage(skippedPage) != skippedImg
+                        || _cache.StructuralCommitSerial(skippedPage) != skippedSerial)
+                    {
+                        useRefCursor = false;
+                        break;
+                    }
+                }
+            }
+        }
+
+        int startBlock = useRefCursor
+            ? _refCursorBlock
+            : blockHint is not null && page1Image != default
+                ? blockHint.ResolveStartBlock(_cache, decl, page1Image, seen, _pendingBitmaps)
+                : 0;
+        List<(uint Page, ImageId Image, ulong Serial)>? newlySkippedBlocks = null;
         for (int block = startBlock; block < decl.BitmapPages.Count; block++)
         {
             uint bmpPage = decl.BitmapPages[block];
@@ -640,14 +783,53 @@ public sealed class PageAllocator
                     failure = "the global map requires a new bitmap page (use TryAllocate)";
                     return false;
                 }
-                return TryAllocateNewBitmapBlock(page1, decl, block, multiEdits!, out page, out failure);
+                if (!TryReadGlobalPage1(seen, out byte[] page1Copy, out failure))
+                {
+                    return false;
+                }
+                return TryAllocateNewBitmapBlock(page1Copy, decl, block, multiEdits!, out page, out failure);
             }
-            if (!TryReadBitmapPage(bmpPage, seen, out byte[] bmpBytes, out ImageId bmpImage, out failure))
+            bool hasPendingBmp = _pendingBitmaps.TryGetValue(bmpPage, out byte[]? pendingBmpRead);
+            ulong bmpSerialBefore = !hasPendingBmp ? _cache.StructuralCommitSerial(bmpPage) : 0;
+            using PinLeaseResult bmpLease = !hasPendingBmp
+                ? (seen is null ? _cache.PinLease(bmpPage) : seen.PinLease(bmpPage))
+                : default;
+            if (!hasPendingBmp)
             {
-                return false;
+                if (!bmpLease.Succeeded)
+                {
+                    failure = $"global bitmap page {bmpPage} could not be pinned";
+                    return false;
+                }
+                if (bmpLease.Bytes.Length != _d.PageSize || bmpLease.Bytes[_d.DataPage.Kind.Offset] != 0x05)
+                {
+                    failure = $"page {bmpPage} is not a valid 0x05 global bitmap page";
+                    return false;
+                }
             }
+            ReadOnlySpan<byte> bmpBytes = hasPendingBmp ? pendingBmpRead! : bmpLease.Bytes;
+            ImageId bmpImage = hasPendingBmp ? default : bmpLease.Image;
+            ulong bmpSerial = !hasPendingBmp ? _cache.StructuralCommitSerial(bmpPage) : 0;
+
+            // W-13 A-04 §6.3 N9: disable cursor shortcut on block 16 whenever tail restoration is eligible so a
+            // partial scan never suppresses restoring pages 524,287..556,511 (Astra Wave 21 M2).
+            bool block16N9Eligible = block == 16
+                && allowMultiEdit
+                && MaxPages > LargeFileMode.StandardMaxPages
+                && decl.BitmapPages.Count == LargeFileMode.StandardMaxReferenceMapPointers
+                && ExtentPages <= LargeFileMode.StandardMaxPages;
+            bool blockCursorValid = useRefCursor
+                && block == startBlock
+                && !block16N9Eligible
+                && _refCursorBmpPage == bmpPage
+                && _refCursorWasPendingBmp == hasPendingBmp
+                && (hasPendingBmp || (bmpImage == _refCursorBmpImage && bmpSerial == _refCursorBmpSerial && bmpSerial == bmpSerialBefore));
+            int blockStartByte = blockCursorValid
+                ? Math.Clamp(_refCursorByte, m.BitmapPageBodyOffset, _d.PageSize)
+                : m.BitmapPageBodyOffset;
+            bool startedAtBlockStart = blockStartByte == m.BitmapPageBodyOffset;
             bool skippedAnyInBlock = false;
-            for (int off = m.BitmapPageBodyOffset; off < _d.PageSize; off++)
+            for (int off = blockStartByte; off < _d.PageSize; off++)
             {
                 byte b = bmpBytes[off];
                 if (b == 0)
@@ -688,14 +870,63 @@ public sealed class PageAllocator
                         failure = $"the lowest free page {candidate} is past the extent {ExtentPages}: pages in between would be neither free nor written";
                         return false;
                     }
-                    if (_pendingBitmaps.TryGetValue(bmpPage, out byte[]? pendingBmp))
+                    if (hasPendingBmp)
                     {
-                        pendingBmp[off] &= (byte)~mask;
+                        pendingBmpRead![off] &= (byte)~mask;
                     }
                     singleEdit = new PageEdit(bmpPage, new BitDelta(off, 0, mask), PageRole.Map);
                     multiEdits?.Add(singleEdit);
                     MarkHandedOut(candidate);
                     ExtentPages = Math.Max(ExtentPages, candidate + 1UL);
+                    if (!skipFirstFree && page1Serial == page1SerialBefore && (hasPendingBmp || bmpSerial == bmpSerialBefore))
+                    {
+                        bool canRecordCursor = block == 0
+                            || (useRefCursor && block == startBlock)
+                            || (startBlock == 0 && newlySkippedBlocks is not null && newlySkippedBlocks.Count == block);
+                        if (canRecordCursor)
+                        {
+                            if (block == 0)
+                            {
+                                _refCursorSkippedBlocks?.Clear();
+                            }
+                            else if (!(useRefCursor && block == startBlock))
+                            {
+                                _refCursorSkippedBlocks ??= new List<(uint, ImageId, ulong)>(block);
+                                _refCursorSkippedBlocks.Clear();
+                                _refCursorSkippedBlocks.AddRange(newlySkippedBlocks!);
+                            }
+                            _refCursorValid = true;
+                            _refCursorOverlay = seen;
+                            _refCursorOverlayGen = overlayGen;
+                            _refCursorPage1Image = page1LeaseImage;
+                            _refCursorPage1Serial = page1Serial;
+                            _refCursorBlock = block;
+                            _refCursorByte = off;
+                            _refCursorBmpPage = bmpPage;
+                            _refCursorWasPendingBmp = hasPendingBmp;
+                            _refCursorBmpImage = bmpImage;
+                            _refCursorBmpSerial = bmpSerial;
+                        }
+                        else if (useRefCursor && block > startBlock && newlySkippedBlocks is not null && _refCursorSkippedBlocks is not null && _refCursorSkippedBlocks.Count + newlySkippedBlocks.Count == block)
+                        {
+                            _refCursorSkippedBlocks.AddRange(newlySkippedBlocks);
+                            _refCursorValid = true;
+                            _refCursorOverlay = seen;
+                            _refCursorOverlayGen = overlayGen;
+                            _refCursorPage1Image = page1LeaseImage;
+                            _refCursorPage1Serial = page1Serial;
+                            _refCursorBlock = block;
+                            _refCursorByte = off;
+                            _refCursorBmpPage = bmpPage;
+                            _refCursorWasPendingBmp = hasPendingBmp;
+                            _refCursorBmpImage = bmpImage;
+                            _refCursorBmpSerial = bmpSerial;
+                        }
+                        else
+                        {
+                            _refCursorValid = false;
+                        }
+                    }
                     page = candidate;
                     failure = null;
                     return true;
@@ -704,12 +935,7 @@ public sealed class PageAllocator
             // A-04 §6.3 (N9): if block 16 (523,776..556,511) had its tail bits >= 511 zeroed by an earlier ACE 3049
             // rollback before transitioning to LargeActive, restore bits [startBit..32,735] so pages 524,287..556,511
             // are never stranded when crossing 2 GiB.
-            if (block == 16
-                && allowMultiEdit
-                && !skippedAnyInBlock
-                && MaxPages > LargeFileMode.StandardMaxPages
-                && decl.BitmapPages.Count == LargeFileMode.StandardMaxReferenceMapPointers
-                && ExtentPages <= LargeFileMode.StandardMaxPages)
+            if (block16N9Eligible && startedAtBlockStart && !skippedAnyInBlock)
             {
                 long block16Base = 16L * perBitmap;
                 int startBit = (int)Math.Max(LargeFileMode.StandardMaxPages - (ulong)block16Base, ExtentPages - (ulong)block16Base);
@@ -733,6 +959,7 @@ public sealed class PageAllocator
                         }
                         updatedBmp[m.BitmapPageBodyOffset + (startBit / 8)] &= (byte)~(1 << (startBit % 8));
                         _pendingBitmaps[bmpPage] = updatedBmp;
+                        InvalidateScanCursors();
                         byte[] clearMasks = new byte[tailLen];
                         clearMasks[0] = (byte)(1 << (startBit % 8));
                         singleEdit = new PageEdit(bmpPage, new BulkBitDelta(firstByteOff, setMasks, clearMasks), PageRole.Map);
@@ -745,13 +972,18 @@ public sealed class PageAllocator
                     }
                 }
             }
-            if (!skippedAnyInBlock
-                && page1Image != default
+            if (startedAtBlockStart
+                && !skippedAnyInBlock
+                && !hasPendingBmp
                 && bmpImage != default
-                && !_pendingBitmaps.ContainsKey(bmpPage)
+                && bmpSerial == bmpSerialBefore
                 && (seen is null || !seen.ContainsChangedPage(bmpPage)))
             {
-                s_blockHints.GetOrCreateValue(_cache).MarkBlockFull(block, bmpPage, bmpImage, page1Image);
+                if (page1Image != default)
+                {
+                    s_blockHints.GetOrCreateValue(_cache).MarkBlockFull(block, bmpPage, bmpImage, page1Image);
+                }
+                (newlySkippedBlocks ??= []).Add((bmpPage, bmpImage, bmpSerial));
             }
         }
         if (!allowMultiEdit)
@@ -759,7 +991,11 @@ public sealed class PageAllocator
             failure = "the global map requires extending with a new bitmap page (use TryAllocate)";
             return false;
         }
-        return TryAllocateNewBitmapBlock(page1, decl, decl.BitmapPages.Count, multiEdits!, out page, out failure);
+        if (!TryReadGlobalPage1(seen, out byte[] page1ExtendCopy, out failure))
+        {
+            return false;
+        }
+        return TryAllocateNewBitmapBlock(page1ExtendCopy, decl, decl.BitmapPages.Count, multiEdits!, out page, out failure);
     }
 
     private bool TryPromoteInlineToReference(
@@ -842,6 +1078,7 @@ public sealed class PageAllocator
         }
 
         _pendingPage1 = newPage1;
+        InvalidateScanCursors();
         for (int b = 0; b < bitmapCount; b++)
         {
             _pendingBitmaps[bitmapPages[b]] = blockBitmaps[b];
@@ -943,6 +1180,7 @@ public sealed class PageAllocator
             }
 
             _pendingPage1 = boundaryPage1;
+            InvalidateScanCursors();
             _pendingBitmaps[actualBmpPage] = actualBmpBytes;
             _pendingBitmaps[nextBmpPage] = nextBmpBytes;
             edits.Add(new PageEdit(actualBmpPage, new WholePage(actualBmpBytes.ToArray()), PageRole.Map));
@@ -1032,6 +1270,7 @@ public sealed class PageAllocator
         }
 
         _pendingPage1 = newPage1;
+        InvalidateScanCursors();
         for (int i = 0; i < missingBlocks.Count; i++)
         {
             _pendingBitmaps[newBitmapPages[i]] = blockBitmaps[i];
@@ -1282,6 +1521,7 @@ public sealed class PageAllocator
                     {
                         _pendingPage1[off] |= masks[off];
                     }
+                    InvalidateScanCursors();
                 }
             }
             return true;
@@ -1358,6 +1598,7 @@ public sealed class PageAllocator
                     {
                         pendingBmp[off] |= blockMasks[off];
                     }
+                    InvalidateScanCursors();
                 }
                 blockMasks.AsSpan(minOff, maxOff - minOff + 1).Clear();
                 hint?.NotifyBlockMayHaveFree(b);
@@ -1394,6 +1635,7 @@ public sealed class PageAllocator
             if (mutatePending && _pendingPage1 is not null)
             {
                 _pendingPage1[offset] |= mask;
+                InvalidateScanCursors();
             }
             return new PageEdit(m.GlobalMapPage, new BitDelta(offset, mask, 0), PageRole.Map);
         }
@@ -1415,6 +1657,7 @@ public sealed class PageAllocator
         if (mutatePending && _pendingBitmaps.TryGetValue(loc.BitmapPage, out byte[]? pendingBmp))
         {
             pendingBmp[bmpOffset] |= loc.Bit;
+            InvalidateScanCursors();
         }
         if (mutatePending && s_blockHints.TryGetValue(_cache, out GlobalAllocatorBlockHint? existingHint))
         {
@@ -1718,6 +1961,7 @@ public sealed class PageAllocator
             if (targetPage == m.GlobalMapPage && _pendingPage1 is not null)
             {
                 _pendingPage1[offset] &= (byte)~clearMask;
+                InvalidateScanCursors();
             }
             else if (_pendingBitmaps.TryGetValue(targetPage, out byte[]? pendingBmp))
             {
@@ -2069,6 +2313,50 @@ public sealed class PageAllocator
         private ImageId _page1Image;
         private ulong _verifiedSerial = ulong.MaxValue;
         private int _firstFreeBlockHint;
+        private bool _hasCachedMaxPages;
+        private ImageId _page0Image;
+        private ulong _page0StructuralSerial;
+        private FormatDescriptor? _page0Format;
+        private ulong _cachedMaxPages;
+
+        public ulong ResolveDefaultMaxPages(PageCache cache, FormatDescriptor d)
+        {
+            ImageId page0Id = cache.CurrentImage(0);
+            ulong page0Serial = cache.StructuralCommitSerial(0);
+            lock (_lock)
+            {
+                if (_hasCachedMaxPages
+                    && _page0Image == page0Id
+                    && _page0StructuralSerial == page0Serial
+                    && ReferenceEquals(_page0Format, d))
+                {
+                    return _cachedMaxPages;
+                }
+            }
+            ulong serialBefore = cache.StructuralCommitSerial(0);
+            using PinLeaseResult page0 = cache.PinLease(0);
+            if (!page0.Succeeded)
+            {
+                return LargeFileMode.StandardMaxPages;
+            }
+            ulong resolved = ProfileSelector.Select(page0.Bytes, out FileProfile? profile, d) == ProfileRefusal.None
+                && profile is { IsAce: true, IsLargeFileSealed: true }
+                    ? LargeFileMode.LargeFileMaxPages
+                    : LargeFileMode.StandardMaxPages;
+            ulong serialAfter = cache.StructuralCommitSerial(0);
+            if (serialBefore == serialAfter && cache.CurrentImage(0) == page0.Image)
+            {
+                lock (_lock)
+                {
+                    _page0Image = page0.Image;
+                    _page0StructuralSerial = serialAfter;
+                    _page0Format = d;
+                    _cachedMaxPages = resolved;
+                    _hasCachedMaxPages = true;
+                }
+            }
+            return resolved;
+        }
 
         public int ResolveStartBlock(
             PageCache cache,

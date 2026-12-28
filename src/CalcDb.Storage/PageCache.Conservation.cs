@@ -113,6 +113,69 @@ public sealed partial class PageCache
                 violations.Add($"{scanFrames} Scan-class immutable frames but _scanFrames is {_scanFrames}.");
             }
 
+            // Audit the intrusive _reclaimablePrivateHead doubly-linked list for cycles, reciprocal links, bounds,
+            // exact membership, and eligibility (Wave 18).
+            HashSet<int>? visitedReclaimable = null;
+            int expectedPrev = -1;
+            int cur = _reclaimablePrivateHead;
+            while (cur >= 0)
+            {
+                if (cur >= boundedAllocated || _slots[cur] is not { } rf)
+                {
+                    violations.Add($"Reclaimable-private list node {cur} is outside allocated slots 0..{boundedAllocated - 1}.");
+                    break;
+                }
+                visitedReclaimable ??= [];
+                if (!visitedReclaimable.Add(cur))
+                {
+                    violations.Add($"Reclaimable-private list contains a cycle at slot {cur}.");
+                    break;
+                }
+                if (!rf.InReclaimablePrivate)
+                {
+                    violations.Add($"Reclaimable-private list slot {cur} has InReclaimablePrivate=false.");
+                }
+                if (rf.ReclaimablePrivatePrev != expectedPrev)
+                {
+                    violations.Add($"Reclaimable-private list slot {cur} has Prev={rf.ReclaimablePrivatePrev}, expected {expectedPrev}.");
+                }
+                if (rf.Pins != 0 || rf.IoReferences != 0 || rf.Handoff != 0
+                    || rf.State is not (FrameState.Immutable or FrameState.MutablePrivate)
+                    || rf.Record is not { Source: ImageSource.ResidentOnly, Owners: 0, Loading: null, Spill: null, Ready: { } rr } rec
+                    || rr.Slot != cur
+                    || rr.Generation != rf.Generation)
+                {
+                    violations.Add($"Reclaimable-private list slot {cur} is not eligible for private recycling (state={rf.State}, pins={rf.Pins}, io={rf.IoReferences}, handoff={rf.Handoff}).");
+                }
+                else
+                {
+                    ulong pg = rec.Id.Page.PageNumber;
+                    ImageId currImg = _pages.TryGetValue(pg, out PageEntry? pe) ? pe.Current : DefaultImage(pg);
+                    if (rec.Id == currImg || NativeBacks(rec.Id))
+                    {
+                        violations.Add($"Reclaimable-private list slot {cur} holds current or native-backed image {rec.Id}.");
+                    }
+                }
+                expectedPrev = cur;
+                cur = rf.ReclaimablePrivateNext;
+            }
+            for (int i = 0; i < boundedAllocated; i++)
+            {
+                if (_slots[i] is not { } f)
+                {
+                    continue;
+                }
+                bool inWalk = visitedReclaimable is not null && visitedReclaimable.Contains(i);
+                if (f.InReclaimablePrivate && !inWalk)
+                {
+                    violations.Add($"Slot {i} has InReclaimablePrivate=true but is not reachable from _reclaimablePrivateHead.");
+                }
+                if (!f.InReclaimablePrivate && (f.ReclaimablePrivatePrev != -1 || f.ReclaimablePrivateNext != -1))
+                {
+                    violations.Add($"Slot {i} has InReclaimablePrivate=false but non-sentinel links ({f.ReclaimablePrivatePrev}, {f.ReclaimablePrivateNext}).");
+                }
+            }
+
             int tokens = 0, nativeTokens = 0, spillRecords = 0, owners = 0;
             foreach (ImageRecord record in _directory.Values)
             {

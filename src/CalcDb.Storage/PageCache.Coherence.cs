@@ -1,4 +1,6 @@
 using System.Buffers;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 
 namespace CalcDb.Storage;
 
@@ -1042,13 +1044,9 @@ public sealed partial class PageCache
                         FrameSlot frame = _slots[builtSlot];
                         _reserved--;
                         var finalImage = new ImageId(page.Old.Page, ++_nextImageSerial);
-                        var record = new ImageRecord(finalImage)
-                        {
-                            Source = ImageSource.ResidentOnly,
-                            Owners = 1,
-                            Locker = attempt.Overlay.Locker.Value,
-                            Ready = new FrameHandle(builtSlot, frame.Generation),
-                        };
+                        ImageRecord record = RentImageRecord(finalImage, ImageSource.ResidentOnly, attempt.Overlay.Locker.Value);
+                        record.Owners = 1;
+                        record.Ready = new FrameHandle(builtSlot, frame.Generation);
                         _directory[finalImage] = record;
                         frame.Record = record;
                         SetFrameStateAndClass(frame, FrameState.Immutable, AdmissionClass.ReuseCandidate);
@@ -1254,7 +1252,9 @@ public sealed partial class PageCache
                         }
                         else
                         {
-                            record = new ImageRecord(page.Old) { Source = ImageSource.ResidentOnly, Owners = 1, Ready = new FrameHandle(slot.Value, frame.Generation) };
+                            record = RentImageRecord(page.Old, ImageSource.ResidentOnly);
+                            record.Owners = 1;
+                            record.Ready = new FrameHandle(slot.Value, frame.Generation);
                             _directory[page.Old] = record;
                         }
                         frame.Record = record;
@@ -1339,8 +1339,8 @@ public sealed partial class PageCache
         {
             return SettleStopped(attempt, null, "The file extent could not be read: " + exception.Message);
         }
-        List<PreparedRevision> revisions = [];
-        List<Dependency> dependencies = [];
+        List<PreparedRevision> revisions = new(attempt.Pages.Count + 2);
+        List<Dependency> dependencies = new(attempt.Pages.Count + 2);
         PageBracket? bracket = options.Bracket;
         int? bracketBeforeId = null;
         int? bracketBodyId = null;
@@ -1580,7 +1580,8 @@ public sealed partial class PageCache
                 {
                     FrameSlot frame = _slots[slot];
                     _reserved--;
-                    var record = new ImageRecord(image) { Source = ImageSource.Native, Ready = new FrameHandle(slot, frame.Generation) };
+                    ImageRecord record = RentImageRecord(image, ImageSource.Native);
+                    record.Ready = new FrameHandle(slot, frame.Generation);
                     _directory[image] = record;
                     frame.Record = record;
                     if (priorAdmittedSerial > 0)
@@ -1615,7 +1616,13 @@ public sealed partial class PageCache
                         finalRecord.Ready = null;
                         finalRecord.Owners = 0;
                         _directory.Remove(finalId);
-                        var record = new ImageRecord(image) { Source = ImageSource.Native, Ready = ready };
+                        if (_imageRecordPool.Count < MaxPoolSize)
+                        {
+                            finalRecord.Reset(default, ImageSource.Native);
+                            _imageRecordPool.Push(finalRecord);
+                        }
+                        ImageRecord record = RentImageRecord(image, ImageSource.Native);
+                        record.Ready = ready;
                         _directory[image] = record;
                         frame.Record = record;
                         if (priorAdmittedSerial > 0)
@@ -1666,6 +1673,12 @@ public sealed partial class PageCache
                 {
                     ReleaseOwner(old);
                     page.OwnsOld = false;
+                }
+                else if (superseded is not null
+                    && superseded.Ready is { } supersededReady
+                    && _slots[supersededReady.Slot].Generation == supersededReady.Generation)
+                {
+                    MarkClockCandidateIfEligible(supersededReady.Slot, _slots[supersededReady.Slot]);
                 }
             }
             DiscardOverlayUnderLatch(attempt.Overlay);
@@ -2419,17 +2432,33 @@ public sealed partial class PageCache
 
     private static PageSpan ComputeChangedSpan(ReadOnlySpan<byte> before, ReadOnlySpan<byte> after)
     {
-        int length = before.Length;
-        int first = 0;
-        while (first < length && before[first] == after[first])
+        if (before.Length != after.Length)
         {
-            first++;
+            throw new ArgumentException($"Changed-span buffers must have equal length ({before.Length} vs {after.Length}).", nameof(after));
         }
+        int length = before.Length;
+        int first = before.CommonPrefixLength(after);
         if (first == length)
         {
             return new PageSpan(0, 0);
         }
-        int last = length - 1;
+        int end = length;
+        if (Vector256.IsHardwareAccelerated)
+        {
+            while (end - first >= Vector256<byte>.Count
+                && Vector256.LoadUnsafe(ref MemoryMarshal.GetReference(before), (nuint)(end - Vector256<byte>.Count))
+                    == Vector256.LoadUnsafe(ref MemoryMarshal.GetReference(after), (nuint)(end - Vector256<byte>.Count)))
+            {
+                end -= Vector256<byte>.Count;
+            }
+        }
+        while (end - first >= sizeof(ulong)
+            && MemoryMarshal.Read<ulong>(before.Slice(end - sizeof(ulong), sizeof(ulong)))
+                == MemoryMarshal.Read<ulong>(after.Slice(end - sizeof(ulong), sizeof(ulong))))
+        {
+            end -= sizeof(ulong);
+        }
+        int last = end - 1;
         while (last > first && before[last] == after[last])
         {
             last--;
