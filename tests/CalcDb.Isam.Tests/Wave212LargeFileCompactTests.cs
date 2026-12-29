@@ -667,7 +667,7 @@ public sealed class Wave212LargeFileCompactTests : IDisposable
             Assert.False(audit.HasAnyDamage, string.Join("; ", audit.Entries.Select(e => e.DefectEvidence)));
             Assert.Empty(audit.Entries);
 
-            // (b) CompactFile(..., Disable) -> Standard (<= 524,287 pages, 0x80 cleared, CalcDbLargeMode stripped).
+            // (b) CompactFile(..., Disable) -> Standard (<= 524,287 pages, 0x80 cleared, CalcDbLargeFile stripped).
             string dstDisablePath = TempPath("compacted-standard.accdb");
             using (var dstDisable = new OsSparsePositionedFile(dstDisablePath, createSparse: true))
             {
@@ -701,7 +701,7 @@ public sealed class Wave212LargeFileCompactTests : IDisposable
                 Assert.Equal((30, "Near-39GiB", "Row at 39 GiB"), rows[2]);
             }
 
-            // (c) CompactFile(..., Preserve) -> auto-downgrades LargeActive -> LargeCapable (0x80 cleared, CalcDbLargeMode=True).
+            // (c) CompactFile(..., Preserve) -> auto-downgrades LargeActive -> LargeCapable (0x80 cleared, CalcDbLargeFile=True).
             string dstPreservePath = TempPath("compacted-preserve.accdb");
             using (var dstPreserve = new OsSparsePositionedFile(dstPreservePath, createSparse: true))
             {
@@ -1100,13 +1100,13 @@ public sealed class Wave212LargeFileCompactTests : IDisposable
             Assert.Contains(rep.Entries, static e => e.RecoveryAction == "ReportUnsealedOversizedAccdb");
         }
 
-        // (b) Missing CalcDbLargeMode on sealed file.
+        // (b) Missing CalcDbLargeFile on sealed file.
         byte[] std = SynthesizeTestImage(FileFormat.Ace2007);
         std[D.Header.Version.Offset] |= LargeFileMode.LargeSealBit;
         using (var sealedNoProp = new MemoryDatabaseFile(std, D.PageSize))
         {
             DamageAuditReport rep = DamageClassifier.AuditFile(sealedNoProp);
-            Assert.Contains(rep.Entries, static e => e.RecoveryAction == "ReportMissingCalcDbLargeModeOnSealedFile");
+            Assert.Contains(rep.Entries, static e => e.RecoveryAction == "ReportMissingCalcDbLargeFileOnSealedFile");
         }
 
         // (c) Block 512 non-zero tail bit detection (bit 16,384 set on block 512 bitmap page).
@@ -1172,7 +1172,7 @@ public sealed class Wave212LargeFileCompactTests : IDisposable
     }
 
     // -------------------------------------------------------------------------
-    // 4. Deliverable 5 & T-LARGE-17: SchemaWriter negative-Id reuse (86a16034a8.a1) & Large-Mode DROP TABLE
+    // 4. Deliverable 5 & T-LARGE-17: SchemaWriter negative-Id reuse (86a16034a8.a1) & Large-File DROP TABLE
     // -------------------------------------------------------------------------
 
     [Fact]

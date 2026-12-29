@@ -92,17 +92,14 @@ internal static class AceProperties
     private const int ReadWriteAttr = 1537;
 
     /// <summary>
-    /// CalcDb proprietary Large-File Mode ADO/OLE DB property name (<c>VT_BOOL</c>, lookup-by-name-only so
-    /// <c>Connection.Properties.Count</c> stays strictly ACE-exact at 31 closed / 101 open; A-04 §§3.1, 6.6, <c>T-LARGE-15</c>, <c>N8</c>).
+    /// CalcDb proprietary Large-File Mode ADO/OLE DB property and connection-string key name (<c>"CalcDbLargeFile"</c>,
+    /// <c>VT_BOOL</c>, lookup-by-name-only so <c>Connection.Properties.Count</c> stays strictly ACE-exact at 31 closed /
+    /// 101 open; A-04 §§3.1, 6.6, Book v1.3 <c>RC-65</c>, <c>T-LARGE-15</c>, <c>N8</c>).
     /// </summary>
-    internal const string CalcDbLargeFileModeName = "CalcDb:Large File Mode";
-
-    /// <summary>Short connection-string alias for Large-File Mode (<c>;CalcDbLargeFile=1|0</c>; A-04 §3.1, §6.6).</summary>
-    internal const string CalcDbLargeFileTokenName = "CalcDbLargeFile";
+    internal const string CalcDbLargeFilePropertyName = "CalcDbLargeFile";
 
     public static bool IsCalcDbLargeFileKey(string key) =>
-        string.Equals(key, CalcDbLargeFileModeName, StringComparison.OrdinalIgnoreCase)
-        || string.Equals(key, CalcDbLargeFileTokenName, StringComparison.OrdinalIgnoreCase);
+        string.Equals(key, CalcDbLargeFilePropertyName, StringComparison.OrdinalIgnoreCase);
 
     public static bool TryParseCalcDbLargeFileValue(string value, out bool enabled)
     {
@@ -125,10 +122,10 @@ internal static class AceProperties
     }
 
     public static PropertySlot CreateClosedCalcDbLargeFileSlot() =>
-        new(new PropertyDescriptor(CalcDbLargeFileModeName, 11, ReadWriteAttr), OwnedVariant.FromBoolean(false), PropertySlotKind.ClosedInit);
+        new(new PropertyDescriptor(CalcDbLargeFilePropertyName, 11, ReadWriteAttr), OwnedVariant.FromBoolean(false), PropertySlotKind.ClosedInit);
 
-    public static PropertySlot CreateOpenCalcDbLargeFileSlot(bool isLargeMode) =>
-        new(new PropertyDescriptor(CalcDbLargeFileModeName, 11, ReadOnlyAttr), OwnedVariant.FromBoolean(isLargeMode), PropertySlotKind.OpenReadOnly);
+    public static PropertySlot CreateOpenCalcDbLargeFileSlot(bool isLargeFile) =>
+        new(new PropertyDescriptor(CalcDbLargeFilePropertyName, 11, ReadOnlyAttr), OwnedVariant.FromBoolean(isLargeFile), PropertySlotKind.OpenReadOnly);
 
     private static readonly (string Name, int Type, int Attributes, Func<OwnedVariant> Value)[] InitInventory =
     [
@@ -948,7 +945,7 @@ internal sealed class PropertiesObject : AdoObject
     }
 
     /// <summary>
-    /// Read a lookup-by-name-only boolean slot (such as <c>"CalcDb:Large File Mode"</c>) before Open without
+    /// Read a lookup-by-name-only boolean slot (such as <c>"CalcDbLargeFile"</c>) before Open without
     /// altering enumerated <see cref="ReadSlotsForOpen"/> count (31/101; A-04 §6.6, N8).
     /// </summary>
     public unsafe bool TryReadNamedOnlyBoolForOpen(string name, out bool value, out bool modified)

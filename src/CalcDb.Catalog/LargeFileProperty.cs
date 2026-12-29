@@ -6,14 +6,14 @@ using CalcDb.Storage;
 namespace CalcDb.Catalog;
 
 /// <summary>
-/// Persisted <c>MSysDb.LvProp</c> <c>"CalcDbLargeMode"</c> (<c>dbBoolean = 1</c>, payload <c>0xFF</c> = <c>True</c>,
-/// <c>0x00</c> = <c>False</c>) opt-in marker helpers (A-04 §2.2, <c>D-LARGE-2</c>, <c>RQ-LARGE-02</c>;
-/// qualified byte-for-byte by <c>evidence/r-large-1/lfm-prop-accdb</c> <c>b1675b0488.a1</c>).
+/// Persisted <c>MSysDb.LvProp</c> <c>"CalcDbLargeFile"</c> (<c>dbBoolean = 1</c>, payload <c>0xFF</c> = <c>True</c>,
+/// <c>0x00</c> = <c>False</c>) opt-in marker helpers (A-04 §2.2, <c>D-LARGE-2</c>, <c>RQ-LARGE-02</c>, Book v1.3 <c>RC-65</c>;
+/// 15-char 63-byte inline MR2 layout verified by <c>evidence/r-large-1/lfm-prop-accdb</c> <c>b1675b0488.a1</c>).
 /// </summary>
 public static class LargeFileProperty
 {
-    /// <summary>Persisted DAO property name in <c>MSysDb.LvProp</c> (<c>"CalcDbLargeMode"</c>, 15 UTF-16 chars).</summary>
-    public const string Name = LargeFileMode.LargeModePropertyName;
+    /// <summary>Persisted DAO property name in <c>MSysDb.LvProp</c> (<c>"CalcDbLargeFile"</c>, 15 UTF-16 chars).</summary>
+    public const string Name = LargeFileMode.LargeFilePropertyName;
 
     /// <summary>
     /// MR2 value-record flags byte for user-defined <c>MSysDb.LvProp</c> properties (<c>0x00</c>, observed on Page 17
@@ -21,17 +21,17 @@ public static class LargeFileProperty
     /// </summary>
     public const byte PropertyFlags = 0x00;
 
-    /// <summary>Exact byte length of a standalone MR2 blob holding only <c>"CalcDbLargeMode"</c> (<c>63 &lt;= 64</c> inline limit).</summary>
+    /// <summary>Exact byte length of a standalone MR2 blob holding only <c>"CalcDbLargeFile"</c> (<c>63 &lt;= 64</c> inline limit).</summary>
     public const int StandaloneBlobBytes = 63;
 
-    /// <summary>Create the <see cref="StoredProperty"/> record for <c>"CalcDbLargeMode"</c> (<c>0xFF</c> or <c>0x00</c>).</summary>
+    /// <summary>Create the <see cref="StoredProperty"/> record for <c>"CalcDbLargeFile"</c> (<c>0xFF</c> or <c>0x00</c>).</summary>
     public static StoredProperty CreateStoredProperty(bool enabled) =>
         new(Name, PropertyFlags, NativeTypes.Boolean, [enabled ? (byte)0xFF : (byte)0x00]);
 
     /// <summary>
-    /// Encode the standalone 63-byte MR2 blob holding only <c>"CalcDbLargeMode"</c> (fits inline on Page 17 inside
+    /// Encode the standalone 63-byte MR2 blob holding only <c>"CalcDbLargeFile"</c> (fits inline on Page 17 inside
     /// <see cref="LongValuePlan.InlinePayloadMax"/> = 64 bytes so an empty <see cref="LargeFileState.LargeCapable"/>
-    /// ACCDB stays exactly 42 pages, 100% ACE-readable per <c>b1675b0488.a1</c>).
+    /// ACCDB stays exactly 42 pages, 100% ACE-readable; 15-char 63-byte inline MR2 layout per <c>b1675b0488.a1</c>).
     /// </summary>
     public static byte[] EncodeStandaloneBlob(bool enabled = true)
     {
@@ -44,7 +44,7 @@ public static class LargeFileProperty
     }
 
     /// <summary>
-    /// Decode <c>"CalcDbLargeMode"</c> from an already-materialized MR2 property blob.
+    /// Decode <c>"CalcDbLargeFile"</c> from an already-materialized MR2 property blob.
     /// Sets <paramref name="enabled"/> to <see langword="null"/> when absent, <see langword="true"/> /
     /// <see langword="false"/> when present and valid, or returns <see langword="false"/> with <paramref name="failure"/>
     /// when the MR2 blob or property payload is malformed.
@@ -115,7 +115,7 @@ public static class LargeFileProperty
     }
 
     /// <summary>
-    /// Read <c>MSysDb.LvProp</c> <c>"CalcDbLargeMode"</c> from <paramref name="snapshot"/> (supporting inline Page 17,
+    /// Read <c>MSysDb.LvProp</c> <c>"CalcDbLargeFile"</c> from <paramref name="snapshot"/> (supporting inline Page 17,
     /// external <c>SingleRow</c>, and external <c>Chain</c> LVAL storage seamlessly).
     /// </summary>
     public static bool TryRead(
@@ -162,7 +162,7 @@ public static class LargeFileProperty
     }
 
     /// <summary>
-    /// Open the catalog snapshot and read <c>MSysDb.LvProp</c> <c>"CalcDbLargeMode"</c> from <paramref name="cache"/>
+    /// Open the catalog snapshot and read <c>MSysDb.LvProp</c> <c>"CalcDbLargeFile"</c> from <paramref name="cache"/>
     /// (seeing unpublished edits in <paramref name="overlay"/> when supplied).
     /// </summary>
     public static bool TryRead(
@@ -186,7 +186,7 @@ public static class LargeFileProperty
 
     /// <summary>
     /// Evaluate <see cref="LargeFileAdmissionPolicy"/> from Page 0, physical extent <paramref name="pageCount"/>, and
-    /// <c>MSysDb.LvProp("CalcDbLargeMode")</c> in <paramref name="cache"/> (Astra C1: separates unsealed oversized
+    /// <c>MSysDb.LvProp("CalcDbLargeFile")</c> in <paramref name="cache"/> (Astra C1: separates unsealed oversized
     /// detection from ordinary shared write admission).
     /// </summary>
     public static LargeFileAdmissionDecision EvaluateAdmission(
@@ -216,11 +216,11 @@ public static class LargeFileProperty
         ProfileRefusal refusal = ProfileSelector.Select(page0, out FileProfile? profile, d);
         if (refusal != ProfileRefusal.None || profile is null)
         {
-            return LargeFileAdmissionPolicy.Evaluate(page0, pageCount, hasLargeModeProperty: false, d);
+            return LargeFileAdmissionPolicy.Evaluate(page0, pageCount, hasLargeFileProperty: false, d);
         }
         if (!profile.IsAce)
         {
-            return LargeFileAdmissionPolicy.Evaluate(page0, pageCount, hasLargeModeProperty: false, d);
+            return LargeFileAdmissionPolicy.Evaluate(page0, pageCount, hasLargeFileProperty: false, d);
         }
 
         bool hasLargeProp = false;
@@ -236,7 +236,7 @@ public static class LargeFileProperty
     }
 
     /// <summary>
-    /// Write, toggle, or remove <c>MSysDb.LvProp</c> <c>"CalcDbLargeMode"</c> on an existing ACCDB through
+    /// Write, toggle, or remove <c>MSysDb.LvProp</c> <c>"CalcDbLargeFile"</c> on an existing ACCDB through
     /// <see cref="SchemaWriter.MutateUserProperty"/> (automatically promoting from inline Page 17 to external
     /// <c>SingleRow</c>/<c>Chain</c> when Page 17 lacks space, matching <c>b1675b0488.a1</c> Case B).
     /// Refuses Jet 4 MDB cleanly, refuses mutation inside <c>BeginTrans</c> (<c>DAO 3246</c>, A-04 §2.2), and refuses
@@ -270,13 +270,13 @@ public static class LargeFileProperty
             if (!profile.IsAce)
             {
                 return new SchemaOutcome(
-                    new SchemaRefusal(3001, null, "Large-File Mode property 'CalcDbLargeMode' is supported only on ACE ACCDB databases, not Jet 4 MDB (A-04 D-LARGE-1)."),
+                    new SchemaRefusal(3001, null, "Large-File Mode property 'CalcDbLargeFile' is supported only on ACE ACCDB databases, not Jet 4 MDB (A-04 D-LARGE-1)."),
                     default,
                     pageCount);
             }
             if (workspace.Depth > 0)
             {
-                // A-04 §2.2: mutating CalcDbLargeMode inside BeginTrans is refused with DAO 3246.
+                // A-04 §2.2: mutating CalcDbLargeFile inside BeginTrans is refused with DAO 3246.
                 return new SchemaOutcome(
                     new SchemaRefusal(3246, null, "Operation not supported in transactions."),
                     default,
@@ -284,7 +284,7 @@ public static class LargeFileProperty
             }
             if (profile.IsLargeFileSealed && enabled != true)
             {
-                // A-04 §3.1: disabling/removing CalcDbLargeMode on a LargeActive (0x80-sealed) file fails DAO 3219 until compacted <= 524,287 pages.
+                // A-04 §3.1: disabling/removing CalcDbLargeFile on a LargeActive (0x80-sealed) file fails DAO 3219 until compacted <= 524,287 pages.
                 return new SchemaOutcome(
                     new SchemaRefusal(3219, null, "Invalid operation."),
                     default,
@@ -297,7 +297,7 @@ public static class LargeFileProperty
                 return new SchemaOutcome(
                     new SchemaRefusal(
                         enabled != true ? 3219 : 3001,
-                        $"ACCDB extent of {pageCount} pages exceeds {LargeFileMode.StandardMaxPages} pages without Page 0 0x80 seal (Astra C1 UnsealedOversizedRecovery): exclusive validation and sealing is required before mutating CalcDbLargeMode.",
+                        $"ACCDB extent of {pageCount} pages exceeds {LargeFileMode.StandardMaxPages} pages without Page 0 0x80 seal (Astra C1 UnsealedOversizedRecovery): exclusive validation and sealing is required before mutating CalcDbLargeFile.",
                         enabled != true ? "Invalid operation." : "Invalid argument."),
                     default,
                     pageCount);

@@ -7078,17 +7078,17 @@ internal sealed unsafe class DatabaseObject : DaoObject
             return InheritedWriteRefusal($"Property mutation on {objectLabel}");
         }
         TransactionCoordinator workspace = _workspace.Transactions;
-        bool isLargeModeDatabaseProp = string.Equals(objectLabel, "Database (MSysDb)", StringComparison.Ordinal)
-            && string.Equals(propertyName, LargeFileMode.LargeModePropertyName, StringComparison.OrdinalIgnoreCase);
-        if (isLargeModeDatabaseProp)
+        bool isLargeFileDatabaseProp = string.Equals(objectLabel, "Database (MSysDb)", StringComparison.Ordinal)
+            && string.Equals(propertyName, LargeFileMode.LargeFilePropertyName, StringComparison.OrdinalIgnoreCase);
+        if (isLargeFileDatabaseProp)
         {
             // Gate 4 Finding #7: refresh shared Page 0 state before checking Profile.IsLargeFileSealed / PageCount
             // so a peer's 0x02 -> 0x82 seal cannot be bypassed by a stale shared handle.
             _session.RefreshBeforeWrite(allPages: false);
-            // Book v1.2 Extension Addendum A-04 §§2.2, 3.1, D-LARGE-2, Astra C1:
-            // - Jet 4 MDB refuses CalcDbLargeMode opt-in/mutation with DAO 3001.
-            // - Mutating CalcDbLargeMode inside BeginTrans (any depth, shared or exclusive) fails DAO 3246.
-            // - Disabling or deleting CalcDbLargeMode on a LargeActive (0x80-sealed) or UnsealedOversizedRecovery file fails DAO 3219.
+            // Book v1.3 Extension Addendum A-04 §§2.2, 3.1, D-LARGE-2, RC-65, Astra C1:
+            // - Jet 4 MDB refuses CalcDbLargeFile opt-in/mutation with DAO 3001.
+            // - Mutating CalcDbLargeFile inside BeginTrans (any depth, shared or exclusive) fails DAO 3246.
+            // - Disabling or deleting CalcDbLargeFile on a LargeActive (0x80-sealed) or UnsealedOversizedRecovery file fails DAO 3219.
             if (!Profile.IsAce)
             {
                 return Fail(3001, DaoErrors.InvalidArgument);

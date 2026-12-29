@@ -695,8 +695,8 @@ public static class NewDatabaseSynthesizer
             // 0:Connect, 1:Database, 2:DateCreate, 3:DateUpdate, 4:Flags, 5:ForeignName, 6:Id,
             // 7:Lv, 8:LvExtra, 9:LvModule, 10:LvProp, 11:Name, 12:Owner, 13:ParentId,
             // 14:RmtInfoLong, 15:RmtInfoShort, 16:Type.
-            // A-04 §2.2 / D-LARGE-2 (evidence/r-large-1/lfm-prop-accdb b1675b0488.a1):
-            // when LargeFileMode is enabled on ACCDB, emit the 63-byte inline MR2 "CalcDbLargeMode"=True (0xFF)
+            // A-04 §2.2 / D-LARGE-2 (15-char 63-byte inline MR2 layout verified by evidence/r-large-1/lfm-prop-accdb b1675b0488.a1):
+            // when LargeFileMode is enabled on ACCDB, emit the 63-byte inline MR2 "CalcDbLargeFile"=True (0xFF)
             // property in MSysDb.LvProp on Page 17 so the empty LargeCapable ACCDB stays exactly 42 pages.
             EncodedField lvPropField = request.LargeFileMode && row.Id == MSysDbId
                 ? EncodedField.OfBytes(LongValuePlan.EncodeInline(LargeFileProperty.EncodeStandaloneBlob(enabled: true)))

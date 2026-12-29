@@ -3101,7 +3101,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
                         propsDataSource = ReadText(slot.Value);
                     }
                 }
-                if (_properties.TryReadNamedOnlyBoolForOpen(AceProperties.CalcDbLargeFileModeName, out bool largePropVal, out bool largePropMod)
+                if (_properties.TryReadNamedOnlyBoolForOpen(AceProperties.CalcDbLargeFilePropertyName, out bool largePropVal, out bool largePropMod)
                     && largePropMod)
                 {
                     propsLargeFileMode = largePropVal;
@@ -3823,7 +3823,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
                     };
                 }
 
-                // A-04 §§3.1, 6.6 (N8, T-LARGE-15): explicit CalcDb:Large File Mode / CalcDbLargeFile handling on Open.
+                // A-04 §§3.1, 6.6 (N8, T-LARGE-15, Book v1.3 RC-65): explicit CalcDbLargeFile handling on Open.
                 if (requestedLargeFileMode is bool wantLarge)
                 {
                     if (!profile.IsAce)
@@ -3846,7 +3846,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
                                 Kind = AsyncOpenOutcomeKind.FailProvider,
                                 PersistSecurityInfo = persistSecurityInfo,
                                 Scode = unchecked((int)0x800A0BB9),
-                                Description = "Enabling CalcDb:Large File Mode on a Standard ACCDB via Connection.Open requires exclusive read-write access (Mode=12).",
+                                Description = "Enabling CalcDbLargeFile on a Standard ACCDB via Connection.Open requires exclusive read-write access (Mode=12).",
                             };
                         }
                         using var optTxn = new TransactionCoordinator(new LockerId(1))
@@ -3863,7 +3863,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
                                 Kind = AsyncOpenOutcomeKind.FailProvider,
                                 PersistSecurityInfo = persistSecurityInfo,
                                 Scode = HResultFail,
-                                Description = optOutcome.Refused?.Message ?? optOutcome.Refused?.NotWritten ?? optOutcome.Accepted.Detail ?? "Failed to enable CalcDbLargeMode.",
+                                Description = optOutcome.Refused?.Message ?? optOutcome.Refused?.NotWritten ?? optOutcome.Accepted.Detail ?? "Failed to enable CalcDbLargeFile.",
                             };
                         }
                         freshCore.SchemaPublished(optOutcome.ExtentPages, static _ => false);
@@ -3878,8 +3878,8 @@ internal sealed unsafe class ConnectionObject : AdoObject
                                 PersistSecurityInfo = persistSecurityInfo,
                                 Scode = unchecked((int)0x800A0BB9),
                                 Description = admissionDecision.State == LargeFileState.LargeActive
-                                    ? "Cannot disable CalcDb:Large File Mode on a LargeActive (0x80-sealed) database until compacted <= 524,287 pages."
-                                    : "Disabling CalcDb:Large File Mode on a LargeCapable ACCDB via Connection.Open requires exclusive read-write access (Mode=12).",
+                                    ? "Cannot disable CalcDbLargeFile on a LargeActive (0x80-sealed) database until compacted <= 524,287 pages."
+                                    : "Disabling CalcDbLargeFile on a LargeCapable ACCDB via Connection.Open requires exclusive read-write access (Mode=12).",
                             };
                         }
                         using var optTxn = new TransactionCoordinator(new LockerId(1))
@@ -3896,7 +3896,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
                                 Kind = AsyncOpenOutcomeKind.FailProvider,
                                 PersistSecurityInfo = persistSecurityInfo,
                                 Scode = HResultFail,
-                                Description = optOutcome.Refused?.Message ?? optOutcome.Refused?.NotWritten ?? optOutcome.Accepted.Detail ?? "Failed to disable CalcDbLargeMode.",
+                                Description = optOutcome.Refused?.Message ?? optOutcome.Refused?.NotWritten ?? optOutcome.Accepted.Detail ?? "Failed to disable CalcDbLargeFile.",
                             };
                         }
                         freshCore.SchemaPublished(optOutcome.ExtentPages, static _ => false);

@@ -150,15 +150,15 @@ public sealed class Wave210LargeFileFormatTests
         byte[] accdb = MakeHeader(FileFormat.Ace2007);
 
         // 1. Standard (<= 524,287 pages, no property, no seal).
-        LargeFileAdmissionDecision standard = LargeFileAdmissionPolicy.Evaluate(accdb, LargeFileMode.StandardMaxPages, hasLargeModeProperty: false, D);
+        LargeFileAdmissionDecision standard = LargeFileAdmissionPolicy.Evaluate(accdb, LargeFileMode.StandardMaxPages, hasLargeFileProperty: false, D);
         Assert.Equal(LargeFileState.Standard, standard.State);
         Assert.True(standard.AllowsSharedReadWrite);
         Assert.True(standard.AllowsReadOnlyInspection);
         Assert.False(standard.AllowsExclusiveRecoveryAndSeal);
         Assert.Equal(LargeFileMode.StandardMaxPages, standard.EffectiveMaxPages);
 
-        // 2. LargeCapable (<= 524,287 pages, CalcDbLargeMode=True, no seal).
-        LargeFileAdmissionDecision capable = LargeFileAdmissionPolicy.Evaluate(accdb, LargeFileMode.StandardMaxPages, hasLargeModeProperty: true, D);
+        // 2. LargeCapable (<= 524,287 pages, CalcDbLargeFile=True, no seal).
+        LargeFileAdmissionDecision capable = LargeFileAdmissionPolicy.Evaluate(accdb, LargeFileMode.StandardMaxPages, hasLargeFileProperty: true, D);
         Assert.Equal(LargeFileState.LargeCapable, capable.State);
         Assert.True(capable.AllowsSharedReadWrite);
         Assert.True(capable.AllowsReadOnlyInspection);
@@ -166,45 +166,45 @@ public sealed class Wave210LargeFileFormatTests
         Assert.Equal(LargeFileMode.StandardMaxPages, capable.EffectiveMaxPages);
 
         // 3. Astra C1: UnsealedOversizedRecovery (extent > 524,287 pages, 0x80 CLEAR) — NEVER admitted as shared RW!
-        LargeFileAdmissionDecision oversizedWithProp = LargeFileAdmissionPolicy.Evaluate(accdb, LargeFileMode.StandardMaxPages + 1UL, hasLargeModeProperty: true, D);
+        LargeFileAdmissionDecision oversizedWithProp = LargeFileAdmissionPolicy.Evaluate(accdb, LargeFileMode.StandardMaxPages + 1UL, hasLargeFileProperty: true, D);
         Assert.Equal(LargeFileState.UnsealedOversizedRecovery, oversizedWithProp.State);
         Assert.False(oversizedWithProp.AllowsSharedReadWrite);
         Assert.True(oversizedWithProp.AllowsReadOnlyInspection);
         Assert.True(oversizedWithProp.AllowsExclusiveRecoveryAndSeal);
-        Assert.False(oversizedWithProp.MissingLargeModeProperty);
+        Assert.False(oversizedWithProp.MissingLargeFileProperty);
         Assert.Contains("LFM-OVER2G", oversizedWithProp.FailureDetail!, StringComparison.Ordinal);
 
-        LargeFileAdmissionDecision oversizedWithoutProp = LargeFileAdmissionPolicy.Evaluate(accdb, LargeFileMode.StandardMaxPages + 100UL, hasLargeModeProperty: false, D);
+        LargeFileAdmissionDecision oversizedWithoutProp = LargeFileAdmissionPolicy.Evaluate(accdb, LargeFileMode.StandardMaxPages + 100UL, hasLargeFileProperty: false, D);
         Assert.Equal(LargeFileState.UnsealedOversizedRecovery, oversizedWithoutProp.State);
         Assert.False(oversizedWithoutProp.AllowsSharedReadWrite);
         Assert.True(oversizedWithoutProp.AllowsReadOnlyInspection);
         Assert.True(oversizedWithoutProp.AllowsExclusiveRecoveryAndSeal);
-        Assert.True(oversizedWithoutProp.MissingLargeModeProperty);
+        Assert.True(oversizedWithoutProp.MissingLargeFileProperty);
 
         // 4. LargeActive (0x80 SET, up to 16,777,216 pages = 64 GiB).
         Assert.True(DatabaseHeader.TrySetLargeFileSeal(accdb, D, out _));
-        LargeFileAdmissionDecision active = LargeFileAdmissionPolicy.Evaluate(accdb, LargeFileMode.LargeFileMaxPages, hasLargeModeProperty: true, D);
+        LargeFileAdmissionDecision active = LargeFileAdmissionPolicy.Evaluate(accdb, LargeFileMode.LargeFileMaxPages, hasLargeFileProperty: true, D);
         Assert.Equal(LargeFileState.LargeActive, active.State);
         Assert.True(active.AllowsSharedReadWrite);
         Assert.True(active.AllowsReadOnlyInspection);
         Assert.Equal(LargeFileMode.LargeFileMaxPages, active.EffectiveMaxPages);
-        Assert.False(active.MissingLargeModeProperty);
+        Assert.False(active.MissingLargeFileProperty);
 
-        // Sealed LargeActive with missing property still opens LargeActive, flagging MissingLargeModeProperty.
-        LargeFileAdmissionDecision orphanActive = LargeFileAdmissionPolicy.Evaluate(accdb, 600_000UL, hasLargeModeProperty: false, D);
+        // Sealed LargeActive with missing property still opens LargeActive, flagging MissingLargeFileProperty.
+        LargeFileAdmissionDecision orphanActive = LargeFileAdmissionPolicy.Evaluate(accdb, 600_000UL, hasLargeFileProperty: false, D);
         Assert.Equal(LargeFileState.LargeActive, orphanActive.State);
         Assert.True(orphanActive.AllowsSharedReadWrite);
-        Assert.True(orphanActive.MissingLargeModeProperty);
+        Assert.True(orphanActive.MissingLargeFileProperty);
 
         // Beyond 64 GiB (16,777,217 pages) is refused cleanly.
-        LargeFileAdmissionDecision over64G = LargeFileAdmissionPolicy.Evaluate(accdb, LargeFileMode.LargeFileMaxPages + 1UL, hasLargeModeProperty: true, D);
+        LargeFileAdmissionDecision over64G = LargeFileAdmissionPolicy.Evaluate(accdb, LargeFileMode.LargeFileMaxPages + 1UL, hasLargeFileProperty: true, D);
         Assert.False(over64G.AllowsSharedReadWrite);
         Assert.False(over64G.AllowsReadOnlyInspection);
         Assert.False(over64G.AllowsExclusiveRecoveryAndSeal);
 
         // Oversized Jet 4 MDB: read-only inspection only, NEVER shared RW, NEVER sealable.
         byte[] mdb = MakeHeader(FileFormat.Jet4);
-        LargeFileAdmissionDecision oversizedMdb = LargeFileAdmissionPolicy.Evaluate(mdb, LargeFileMode.StandardMaxPages + 1UL, hasLargeModeProperty: false, D);
+        LargeFileAdmissionDecision oversizedMdb = LargeFileAdmissionPolicy.Evaluate(mdb, LargeFileMode.StandardMaxPages + 1UL, hasLargeFileProperty: false, D);
         Assert.Equal(LargeFileState.UnsealedOversizedRecovery, oversizedMdb.State);
         Assert.False(oversizedMdb.AllowsSharedReadWrite);
         Assert.True(oversizedMdb.AllowsReadOnlyInspection);

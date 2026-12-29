@@ -2759,7 +2759,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
 
     /// <summary>
     /// Re-evaluate <see cref="LargeFileAdmission"/> from Page 0, current <see cref="PageCount"/>, and committed
-    /// <see cref="Catalog"/> (<c>MSysDb.LvProp("CalcDbLargeMode")</c>) and synchronize <see cref="ExtentPolicy"/>.
+    /// <see cref="Catalog"/> (<c>MSysDb.LvProp("CalcDbLargeFile")</c>) and synchronize <see cref="ExtentPolicy"/>.
     /// </summary>
     public void RefreshLargeFileAdmission()
     {
@@ -2944,7 +2944,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
                 Header = updatedHeader;
             }
             bool hadProp = LargeFileAdmission.State == LargeFileState.LargeCapable
-                || (LargeFileAdmission.State == LargeFileState.LargeActive && !LargeFileAdmission.MissingLargeModeProperty);
+                || (LargeFileAdmission.State == LargeFileState.LargeActive && !LargeFileAdmission.MissingLargeFileProperty);
             LargeFileAdmission = LargeFileAdmissionPolicy.Evaluate(diskPage0, Math.Max(_extentPages, diskExtentPages), hadProp, Format);
             SyncExtentPolicyFromAdmission(LargeFileAdmission, Format);
         }
@@ -3000,12 +3000,12 @@ public sealed class ComDatabaseSession : IPublicationTarget
             out FileIdentity exclusiveIdentity,
             out byte[] page0,
             out ulong extentPages,
-            out bool hasLargeModeProperty,
+            out bool hasLargeFileProperty,
             out string? failure)
         {
             page0 = new byte[session.Format.PageSize];
             extentPages = 0;
-            hasLargeModeProperty = false;
+            hasLargeFileProperty = false;
             if (session._file is not { } file)
             {
                 exclusiveIdentity = new FileIdentity(string.Empty, string.Empty, "none");
@@ -3022,7 +3022,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
                 return false;
             }
 
-            // Gate 4 Finding #4: probe authoritative MSysDb.LvProp("CalcDbLargeMode") through a dedicated 64 GiB
+            // Gate 4 Finding #4: probe authoritative MSysDb.LvProp("CalcDbLargeFile") through a dedicated 64 GiB
             // FilePageSource (never session._encryptedFile, whose ExtentPolicy may still be StandardMaxExtentBytes),
             // wrapping with a non-disposed EncryptedDatabaseFile only when an active page cipher transforms page 1+.
             var baseProbe = new FilePageSource(file, (uint)session.Format.PageSize, LargeFileMode.LargeFileMaxPageNumber, LargeFileMode.LargeFileMaxExtentBytes);
@@ -3031,12 +3031,12 @@ public sealed class ComDatabaseSession : IPublicationTarget
                 : baseProbe;
             var probeCache = new PageCache(probeSource, file.Incarnation, session.Format.PageSize, 64);
             probeCache.NoteExtent(extentPages);
-            hasLargeModeProperty = LargeFileProperty.TryRead(probeCache, session.Format, extentPages, out bool? enabled, out _)
+            hasLargeFileProperty = LargeFileProperty.TryRead(probeCache, session.Format, extentPages, out bool? enabled, out _)
                 && enabled == true;
 
             _preSealDiskPage0 = page0;
             _verifiedExtentPages = extentPages;
-            _verifiedHasLargeProp = hasLargeModeProperty;
+            _verifiedHasLargeProp = hasLargeFileProperty;
             failure = null;
             return true;
         }

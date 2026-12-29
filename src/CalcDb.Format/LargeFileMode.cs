@@ -68,9 +68,10 @@ public static class LargeFileMode
     /// <summary>
     /// Persisted <c>MSysDb.LvProp</c> <c>dbBoolean</c> (<c>NativeTypes.Boolean = 1</c>) opt-in property name
     /// (15 UTF-16 chars, exact 63-byte inline MR2 blob on Page 17, keeping an empty <see cref="LargeFileState.LargeCapable"/>
-    /// ACCDB at 42 pages; <c>D-LARGE-2</c>, <c>evidence/r-large-1/lfm-prop-accdb</c> <c>b1675b0488.a1</c>).
+    /// ACCDB at 42 pages; <c>D-LARGE-2</c>, Book v1.3 <c>RC-65</c>; 15-char 63-byte inline MR2 layout verified by
+    /// <c>evidence/r-large-1/lfm-prop-accdb</c> <c>b1675b0488.a1</c>).
     /// </summary>
-    public const string LargeModePropertyName = "CalcDbLargeMode";
+    public const string LargeFilePropertyName = "CalcDbLargeFile";
 
     /// <summary>
     /// Maximum live rows per individual table (<c>2,147,483,647 = int.MaxValue</c>) so signed 32-bit COM/DAO/ADO APIs
@@ -107,7 +108,7 @@ public enum LargeFileState : byte
     Standard = 0,
 
     /// <summary>
-    /// Opted-in ACCDB (<c>MSysDb.LvProp("CalcDbLargeMode") = True</c>) currently within ACE's <c>524,287</c>-page
+    /// Opted-in ACCDB (<c>MSysDb.LvProp("CalcDbLargeFile") = True</c>) currently within ACE's <c>524,287</c>-page
     /// ceiling with an unmodified Page 0 (<c>0x80</c> clear). Fully ACE-readable, ACE-writable, and ACE-compactable.
     /// </summary>
     LargeCapable = 1,
@@ -139,7 +140,7 @@ public sealed record LargeFileAdmissionDecision(
     bool AllowsReadOnlyInspection,
     bool AllowsExclusiveRecoveryAndSeal,
     ulong EffectiveMaxPages,
-    bool MissingLargeModeProperty = false,
+    bool MissingLargeFileProperty = false,
     string? FailureDetail = null)
 {
     public bool IsProfileAdmitted => ProfileRefusal == ProfileRefusal.None && Profile is not null;
@@ -154,12 +155,12 @@ public static class LargeFileAdmissionPolicy
 {
     /// <summary>
     /// Classify a file from its stored Page 0 bytes, physical extent in pages, and persisted
-    /// <c>MSysDb.LvProp("CalcDbLargeMode")</c> boolean flag.
+    /// <c>MSysDb.LvProp("CalcDbLargeFile")</c> boolean flag.
     /// </summary>
     public static LargeFileAdmissionDecision Evaluate(
         ReadOnlySpan<byte> page0,
         ulong extentPages,
-        bool hasLargeModeProperty,
+        bool hasLargeFileProperty,
         FormatDescriptor? descriptor = null)
     {
         FormatDescriptor d = descriptor ?? FormatDescriptor.Jet4Family;
@@ -200,7 +201,7 @@ public static class LargeFileAdmissionPolicy
                 AllowsReadOnlyInspection: true,
                 AllowsExclusiveRecoveryAndSeal: false,
                 EffectiveMaxPages: LargeFileMode.StandardMaxPages,
-                FailureDetail: hasLargeModeProperty ? "Jet 4 MDB ignores CalcDbLargeMode opt-in (Large-File Mode is ACCDB-only)." : null);
+                FailureDetail: hasLargeFileProperty ? "Jet 4 MDB ignores CalcDbLargeFile opt-in (Large-File Mode is ACCDB-only)." : null);
         }
 
         if (extentPages > LargeFileMode.LargeFileMaxPages)
@@ -213,7 +214,7 @@ public static class LargeFileAdmissionPolicy
                 AllowsReadOnlyInspection: false,
                 AllowsExclusiveRecoveryAndSeal: false,
                 EffectiveMaxPages: LargeFileMode.LargeFileMaxPages,
-                MissingLargeModeProperty: profile.IsLargeFileSealed && !hasLargeModeProperty,
+                MissingLargeFileProperty: profile.IsLargeFileSealed && !hasLargeFileProperty,
                 FailureDetail: $"ACCDB extent of {extentPages} pages exceeds the 64 GiB ({LargeFileMode.LargeFileMaxPages}-page) RowLocator ceiling.");
         }
 
@@ -227,7 +228,7 @@ public static class LargeFileAdmissionPolicy
                 AllowsReadOnlyInspection: true,
                 AllowsExclusiveRecoveryAndSeal: true,
                 EffectiveMaxPages: LargeFileMode.LargeFileMaxPages,
-                MissingLargeModeProperty: !hasLargeModeProperty);
+                MissingLargeFileProperty: !hasLargeFileProperty);
         }
 
         if (extentPages > LargeFileMode.StandardMaxPages)
@@ -242,11 +243,11 @@ public static class LargeFileAdmissionPolicy
                 AllowsReadOnlyInspection: true,
                 AllowsExclusiveRecoveryAndSeal: true,
                 EffectiveMaxPages: LargeFileMode.LargeFileMaxPages,
-                MissingLargeModeProperty: !hasLargeModeProperty,
+                MissingLargeFileProperty: !hasLargeFileProperty,
                 FailureDetail: $"ACCDB extent of {extentPages} pages exceeds {LargeFileMode.StandardMaxPages} pages without Page 0 0x80 safety seal (LFM-OVER2G hazard); ordinary shared write is refused until exclusively validated and sealed.");
         }
 
-        if (hasLargeModeProperty)
+        if (hasLargeFileProperty)
         {
             return new LargeFileAdmissionDecision(
                 LargeFileState.LargeCapable,

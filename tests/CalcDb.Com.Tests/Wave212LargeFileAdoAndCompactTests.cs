@@ -16,10 +16,10 @@ namespace CalcDb.Com.Tests;
 /// Wave 212 Track 1 (<c>W-13/large-file-compact</c>, Book v1.2 Extension Addendum <c>A-04</c> §§3.2, 6.6;
 /// <c>T-LARGE-15</c>, <c>N8</c>, <c>Astra C1</c>):
 /// <list type="bullet">
-///   <item>ADO <c>"CalcDb:Large File Mode"</c> (<c>VT_BOOL</c>) lookup-by-name-only property keeping
+///   <item>ADO <c>"CalcDbLargeFile"</c> (<c>VT_BOOL</c>) lookup-by-name-only property keeping
 ///     <c>Connection.Properties.Count</c> strictly unchanged (<c>31</c> closed / <c>101</c> open);</item>
-///   <item>ADO <c>Connection.Open</c> &amp; <c>ADOX.Catalog.Create</c> with <c>CalcDb:Large File Mode=True</c> and
-///     <c>;CalcDbLargeFile=1|0</c>, benign reopen of an already-large DB (<c>N8</c>), exclusive RW opt-in/opt-out,
+///   <item>ADO <c>Connection.Open</c> &amp; <c>ADOX.Catalog.Create</c> with <c>CalcDbLargeFile=True|False|1|0</c>,
+///     benign reopen of an already-large DB (<c>N8</c>), exclusive RW opt-in/opt-out,
 ///     shared-open refusal, and <c>Astra C1</c> (<c>UnsealedOversizedRecovery</c>) refusal on shared RW open;</item>
 ///   <item>Lazy progressive <c>KeysetRowSource</c> population (reading 5 rows of a 250-row table loads &lt;= 10 keys
 ///     upfront while preserving full <c>RecordCount</c>, <c>Bookmark</c>, <c>Move*</c>, <c>Update</c>, <c>AddNew</c>,
@@ -88,21 +88,21 @@ public sealed unsafe class Wave212LargeFileAdoAndCompactTests : ComManagedTestBa
     }
 
     // -------------------------------------------------------------------------
-    // 1. T-LARGE-15: ADO Properties("CalcDb:Large File Mode") lookup-by-name-only (Count = 31 / 101)
+    // 1. T-LARGE-15: ADO Properties("CalcDbLargeFile") lookup-by-name-only (Count = 31 / 101)
     // -------------------------------------------------------------------------
 
     [Fact]
-    public void T_LARGE_15_ADO_CalcDbLargeFileMode_property_is_lookup_by_name_only_and_preserves_exact_Count()
+    public void T_LARGE_15_ADO_CalcDbLargeFile_property_is_lookup_by_name_only_and_preserves_exact_Count()
     {
         string stdPath = TempPath(".accdb");
         File.WriteAllBytes(stdPath, SynthesizeDb(FileFormat.Ace2007));
 
-        // (a) Closed ACE Connection: Properties.Count == 31, lookup by name finds "CalcDb:Large File Mode" == false.
+        // (a) Closed ACE Connection: Properties.Count == 31, lookup by name finds "CalcDbLargeFile" == false.
         AdoConnectionObject cn = CreateAdoConnection();
         Ok(Put(cn, "Provider", AceProvider));
         DispatchObject closedProps = Recover<DispatchObject>(Ok(Get(cn, "Properties")));
         Assert.Equal(31, Int32Value(Ok(Get(closedProps, "Count"))));
-        DispatchObject closedLargeProp = Item(closedProps, AceProperties.CalcDbLargeFileModeName);
+        DispatchObject closedLargeProp = Item(closedProps, AceProperties.CalcDbLargeFilePropertyName);
         Assert.False(BoolValue(Ok(Get(closedLargeProp, "Value"))));
 
         // Setting the closed property keeps Count strictly 31.
@@ -117,14 +117,14 @@ public sealed unsafe class Wave212LargeFileAdoAndCompactTests : ComManagedTestBa
 
         DispatchObject openProps = Recover<DispatchObject>(Ok(Get(cn, "Properties")));
         Assert.Equal(101, Int32Value(Ok(Get(openProps, "Count"))));
-        DispatchObject openLargeProp = Item(openProps, AceProperties.CalcDbLargeFileModeName);
+        DispatchObject openLargeProp = Item(openProps, AceProperties.CalcDbLargeFilePropertyName);
         Assert.False(BoolValue(Ok(Get(openLargeProp, "Value"))));
         Ok(Method(cn, "Close"));
 
-        // (b) Exclusive RW opt-in via ConnectionString CalcDb:Large File Mode=True transitions Standard -> LargeCapable.
+        // (b) Exclusive RW opt-in via ConnectionString CalcDbLargeFile=True transitions Standard -> LargeCapable.
         AdoConnectionObject cnOptIn = CreateAdoConnection();
         Ok(Put(cnOptIn, "Mode", 12)); // adModeShareExclusive
-        Ok(Method(cnOptIn, "Open", $"Provider={AceProvider};Data Source={stdPath};CalcDb:Large File Mode=True"));
+        Ok(Method(cnOptIn, "Open", $"Provider={AceProvider};Data Source={stdPath};CalcDbLargeFile=True"));
         Ok(Method(cnOptIn, "Close"));
         Assert.Equal(LargeFileState.LargeCapable, LargeFileSealTool.InspectStatus(stdPath).State);
 
@@ -133,26 +133,26 @@ public sealed unsafe class Wave212LargeFileAdoAndCompactTests : ComManagedTestBa
         Ok(Method(cnReopen, "Open", $"Provider={AceProvider};Data Source={stdPath};CalcDbLargeFile=1"));
         DispatchObject reopenProps = Recover<DispatchObject>(Ok(Get(cnReopen, "Properties")));
         Assert.Equal(101, Int32Value(Ok(Get(reopenProps, "Count"))));
-        Assert.True(BoolValue(Ok(Get(Item(reopenProps, AceProperties.CalcDbLargeFileModeName), "Value"))));
+        Assert.True(BoolValue(Ok(Get(Item(reopenProps, AceProperties.CalcDbLargeFilePropertyName), "Value"))));
         Ok(Method(cnReopen, "Close"));
 
-        // (d) Exclusive RW opt-out via CalcDb:Large File Mode=False transitions LargeCapable -> Standard.
+        // (d) Exclusive RW opt-out via CalcDbLargeFile=False transitions LargeCapable -> Standard.
         AdoConnectionObject cnOptOut = CreateAdoConnection();
         Ok(Put(cnOptOut, "Mode", 12)); // adModeShareExclusive
-        Ok(Method(cnOptOut, "Open", $"Provider={AceProvider};Data Source={stdPath};CalcDb:Large File Mode=False"));
+        Ok(Method(cnOptOut, "Open", $"Provider={AceProvider};Data Source={stdPath};CalcDbLargeFile=False"));
         Ok(Method(cnOptOut, "Close"));
         Assert.Equal(LargeFileState.Standard, LargeFileSealTool.InspectStatus(stdPath).State);
 
         // (e) Shared RW opt-in on Standard ACCDB refuses cleanly; invalid/conflicting tokens fail 0x800A0BB9!
         AdoConnectionObject cnSharedFail = CreateAdoConnection();
-        _ = Fail(Method(cnSharedFail, "Open", $"Provider={AceProvider};Data Source={stdPath};CalcDb:Large File Mode=True"));
+        _ = Fail(Method(cnSharedFail, "Open", $"Provider={AceProvider};Data Source={stdPath};CalcDbLargeFile=True"));
 
         AdoConnectionObject cnBadVal = CreateAdoConnection();
         Failure badValFail = Fail(Method(cnBadVal, "Open", $"Provider={AceProvider};Data Source={stdPath};CalcDbLargeFile=2"));
         Assert.Equal(unchecked((int)0x800A0BB9), badValFail.Scode);
 
         AdoConnectionObject cnConflict = CreateAdoConnection();
-        Failure conflictFail = Fail(Method(cnConflict, "Open", $"Provider={AceProvider};Data Source={stdPath};CalcDb:Large File Mode=True;CalcDbLargeFile=0"));
+        Failure conflictFail = Fail(Method(cnConflict, "Open", $"Provider={AceProvider};Data Source={stdPath};CalcDbLargeFile=True;CalcDbLargeFile=0"));
         Assert.Equal(unchecked((int)0x800A0BB9), conflictFail.Scode);
     }
 
@@ -166,14 +166,14 @@ public sealed unsafe class Wave212LargeFileAdoAndCompactTests : ComManagedTestBa
         var localHeld = new List<nint>();
         try
         {
-            // (a) ADOX.Catalog.Create with CalcDb:Large File Mode=True creates 42-page LargeCapable ACCDB & reopens cleanly (N8).
+            // (a) ADOX.Catalog.Create with CalcDbLargeFile=True creates 42-page LargeCapable ACCDB & reopens cleanly (N8).
             string pathProp = TempPath(".accdb");
             AdoxCatalogObject cat1 = CreateAdoxCatalog(localHeld);
-            Ok(Method(cat1, "Create", $"Provider={AceProvider};Data Source={pathProp};CalcDb:Large File Mode=True"));
+            Ok(Method(cat1, "Create", $"Provider={AceProvider};Data Source={pathProp};CalcDbLargeFile=True"));
             AdoConnectionObject active1 = Recover<AdoConnectionObject>(Ok(Get(cat1, "ActiveConnection")));
             DispatchObject props1 = Recover<DispatchObject>(Ok(Get(active1, "Properties")));
             Assert.Equal(101, Int32Value(Ok(Get(props1, "Count"))));
-            Assert.True(BoolValue(Ok(Get(Item(props1, AceProperties.CalcDbLargeFileModeName), "Value"))));
+            Assert.True(BoolValue(Ok(Get(Item(props1, AceProperties.CalcDbLargeFilePropertyName), "Value"))));
             Ok(Method(active1, "Close"));
             Assert.Equal(42L * 4096L, new FileInfo(pathProp).Length);
             Assert.Equal(LargeFileState.LargeCapable, LargeFileSealTool.InspectStatus(pathProp).State);
@@ -214,7 +214,7 @@ public sealed unsafe class Wave212LargeFileAdoAndCompactTests : ComManagedTestBa
 
             AdoConnectionObject cnAfterSeal = CreateAdoConnection();
             Ok(Method(cnAfterSeal, "Open", $"Provider={AceProvider};Data Source={pathTok}"));
-            Assert.True(BoolValue(Ok(Get(Item(Recover<DispatchObject>(Ok(Get(cnAfterSeal, "Properties"))), AceProperties.CalcDbLargeFileModeName), "Value"))));
+            Assert.True(BoolValue(Ok(Get(Item(Recover<DispatchObject>(Ok(Get(cnAfterSeal, "Properties"))), AceProperties.CalcDbLargeFilePropertyName), "Value"))));
             Ok(Method(cnAfterSeal, "Close"));
         }
         finally
@@ -332,12 +332,12 @@ public sealed unsafe class Wave212LargeFileAdoAndCompactTests : ComManagedTestBa
         File.WriteAllBytes(plainPath, SynthesizeDb(FileFormat.Ace2016));
         Assert.Equal(LargeFileState.Standard, LargeFileSealTool.InspectStatus(plainPath).State);
 
-        LargeFileModeToggleOutcome en = LargeFileSealTool.Enable(plainPath);
+        LargeFileToggleOutcome en = LargeFileSealTool.Enable(plainPath);
         Assert.True(en.Succeeded, en.Detail);
         Assert.Equal(LargeFileState.LargeCapable, en.ResultingState);
         Assert.Equal(LargeFileState.LargeCapable, LargeFileSealTool.InspectStatus(plainPath).State);
 
-        LargeFileModeToggleOutcome dis = LargeFileSealTool.Disable(plainPath);
+        LargeFileToggleOutcome dis = LargeFileSealTool.Disable(plainPath);
         Assert.True(dis.Succeeded, dis.Detail);
         Assert.Equal(LargeFileState.Standard, dis.ResultingState);
         Assert.Equal(LargeFileState.Standard, LargeFileSealTool.InspectStatus(plainPath).State);
@@ -348,7 +348,7 @@ public sealed unsafe class Wave212LargeFileAdoAndCompactTests : ComManagedTestBa
         Assert.Equal(LargeFileState.LargeActive, LargeFileSealTool.InspectStatus(plainPath).State);
 
         // Disabling a sealed LargeActive file MUST refuse (requires CompactFile Disable).
-        LargeFileModeToggleOutcome disSealed = LargeFileSealTool.Disable(plainPath);
+        LargeFileToggleOutcome disSealed = LargeFileSealTool.Disable(plainPath);
         Assert.False(disSealed.Succeeded);
         Assert.Equal(LargeFileState.LargeActive, disSealed.ResultingState);
 
@@ -356,7 +356,7 @@ public sealed unsafe class Wave212LargeFileAdoAndCompactTests : ComManagedTestBa
         string encPath = TempPath(".accdb");
         File.WriteAllBytes(encPath, SynthesizeDb(FileFormat.Ace2019, password: "pwd"));
         Assert.False(LargeFileSealTool.Enable(encPath, "wrong").Succeeded);
-        LargeFileModeToggleOutcome encEn = LargeFileSealTool.Enable(encPath, "pwd");
+        LargeFileToggleOutcome encEn = LargeFileSealTool.Enable(encPath, "pwd");
         Assert.True(encEn.Succeeded, encEn.Detail);
         Assert.Equal(LargeFileState.LargeCapable, encEn.ResultingState);
         LargeFileSealOutcome encSeal = LargeFileSealTool.SealExplicitly(encPath, "pwd");
@@ -366,7 +366,7 @@ public sealed unsafe class Wave212LargeFileAdoAndCompactTests : ComManagedTestBa
         // (c) Jet 4 MDB refuses Enable cleanly (A-04 D-LARGE-1).
         string mdbPath = TempPath(".mdb");
         File.WriteAllBytes(mdbPath, SynthesizeDb(FileFormat.Jet4));
-        LargeFileModeToggleOutcome mdbEn = LargeFileSealTool.Enable(mdbPath);
+        LargeFileToggleOutcome mdbEn = LargeFileSealTool.Enable(mdbPath);
         Assert.False(mdbEn.Succeeded);
     }
 }

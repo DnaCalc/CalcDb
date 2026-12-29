@@ -21589,8 +21589,8 @@ public sealed partial class SchemaWriter
         out string? failure)
     {
         plan = null;
-        bool allowLargeMode = IsLargeFileModeEnabled();
-        if (table.Segments.Count != 1 && !allowLargeMode)
+        bool allowLargeFile = IsLargeFileModeEnabled();
+        if (table.Segments.Count != 1 && !allowLargeFile)
         {
             failure = $"NotModelled.DropMultiSegmentTableDef: DROP TABLE of '{entry.Name}' spanning {table.Segments.Count} TableDef pages is not recorded";
             return false;
@@ -21623,7 +21623,7 @@ public sealed partial class SchemaWriter
             AddOwnedPage(table.FirstPage);
         }
 
-        if (allowLargeMode)
+        if (allowLargeFile)
         {
             if (!TryValidateRelocatedTableMaps(entry, table, out HashSet<uint> distinctMapPages, out failure))
             {
@@ -21648,7 +21648,7 @@ public sealed partial class SchemaWriter
             AddOwnedPage(mapPageNumber);
         }
 
-        if (!TryValidateFreeMapForDrop(table.FreeMap, $"{entry.Name}'s FreeMap", allowLargeMode, out List<uint> freeMapBitmaps, out failure))
+        if (!TryValidateFreeMapForDrop(table.FreeMap, $"{entry.Name}'s FreeMap", allowLargeFile, out List<uint> freeMapBitmaps, out failure))
         {
             return false;
         }
@@ -21691,7 +21691,7 @@ public sealed partial class SchemaWriter
                 failure = $"{entry.Name}'s LVAL column {lv.PhysicalNumber} OwnedMap: {lvMapFail}";
                 return false;
             }
-            if (!TryValidateFreeMapForDrop(lv.FreeMap, $"{entry.Name}'s LVAL column {lv.PhysicalNumber} FreeMap", allowLargeMode, out List<uint> lvFreeBitmaps, out failure))
+            if (!TryValidateFreeMapForDrop(lv.FreeMap, $"{entry.Name}'s LVAL column {lv.PhysicalNumber} FreeMap", allowLargeFile, out List<uint> lvFreeBitmaps, out failure))
             {
                 return false;
             }
