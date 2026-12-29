@@ -1,6 +1,6 @@
 # II-04. Format, rows, long values and allocation
 
-Book **v1.2.1** · 2026-12-28 · [Release record](00-book-release.md).
+Book **v1.3** · 2026-12-29 · [Release record](00-book-release.md).
 
 This chapter specifies the physical layer that turns a checked page image into a row, a field or a long value, and turns an accepted logical change into complete native page images and reference changes. **The preferred design is a compiled format description, raw-preserving row edits and an allocator that plans the complete map/reference change before publishing it.** Concrete Jet 4/ACE structures drive that design below. II-03 supplies page identity, pins, positioned I/O and phase-image execution; it does not decide what a field or allocation bit means.
 
@@ -916,7 +916,7 @@ For an owner whose native map roles have been validated, preflight checks `Avail
 
 An inline map has type byte `00`, a little-endian four-byte base page at `+1`, then low-bit-first membership bits at `+5`. The represented capacity is derived from the **actual declaration-row extent**: `(row_length − 5) × 8`. The Jet4 creator uses 64 bitmap bytes, making a 69-byte declaration and a 512-page window. A reference declaration has type byte `01` followed by little-endian four-byte bitmap-page numbers at `+1`; its capacity is derived from `floor((row_length − 1) / 4)`. [^maps][^fmt]
 
-A bitmap page is kind `05`; the creator emits `05 01 00 00`, and bits begin at byte 4. Thus one 4096-byte bitmap covers `(4096 − 4) × 8 = 32736` database page numbers. A 69-byte reference declaration holds 17 pointers, representing 556512 pages. On native `.accdb`, ACE 16's observed hard ceiling is `524,287` pages (`2,147,479,552` bytes = `2 GiB - 4 KiB`, `DAO 3049`; Block `16` bitmap page `523,776` leaves page `524,287` and tail bits unallocatable, `evidence/r-large-1/lfm-limit-and-page1-accdb/`); the opt-in `64 GiB` Large-File Mode extension (UsageMap relocation, Page 0 `0x80` seal, `MSysDb.LvProp` `"CalcDbLargeMode"`) is specified separately in Extension Addendum [A-04](A-04-large-file-mode.md).
+A bitmap page is kind `05`; the creator emits `05 01 00 00`, and bits begin at byte 4. Thus one 4096-byte bitmap covers `(4096 − 4) × 8 = 32736` database page numbers. A 69-byte reference declaration holds 17 pointers, representing 556512 pages. On native `.accdb`, ACE 16's observed hard ceiling is `524,287` pages (`2,147,479,552` bytes = `2 GiB - 4 KiB`, `DAO 3049`; Block `16` bitmap page `523,776` leaves page `524,287` and tail bits unallocatable, `evidence/r-large-1/lfm-limit-and-page1-accdb/`); the opt-in `64 GiB` Large-File Mode extension (UsageMap relocation, Page 0 `0x80` seal, `MSysDb.LvProp` `"CalcDbLargeFile"`) is specified separately in Extension Addendum [A-04](A-04-large-file-mode.md).
 
 For page number `p`, a reference map selects pointer index `p / 32736`; inside that bitmap, bit position is `p % 32736`, byte offset `4 + floor(bit / 8)`, mask `1 << (bit % 8)`. For an inline map use `p − base` instead. Object and global maps must retain separate missing-block/implicit-bit semantics. In the reference, absent object blocks mean no members, whereas newly created global blocks are initialized with free bits set. A zero pointer is not permission to read page zero.
 

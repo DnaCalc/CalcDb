@@ -15,8 +15,8 @@ that hold for all work, then points into the design book, which holds the detail
 
 ## Status
 
-- **Design:** *The Book of CalcDb* **v1.2.1** (2026-12-28, refining `book-v1.2`,
-  `569c1605`, with `book-manifest.v1.2.1.json` verified by `tools/verify-book.ps1`) is
+- **Design:** *The Book of CalcDb* **v1.3** (2026-12-29, refining `book-v1.2.1`,
+  with `book-manifest.v1.3.json` verified by `tools/verify-book.ps1`) is
   the design authority. Its [scope statement](docs/book/00-scope.md) governs if this
   README and the book ever disagree. The 32 core chapters (Part I and Part II) remain a
   100% pure ACE-compatible specification; opt-in 64 GiB `.accdb` Large-File Mode lives
@@ -35,7 +35,7 @@ that hold for all work, then points into the design book, which holds the detail
   [qualification ledger](docs/work/qualified.md). Only live browser `R-WASM-1`, hardware
   power-loss / kernel-driver `R-CRASH-1` cuts, and multi-machine SMB `WRITE-NET` remain
   unexecuted.
-- **Approach:** [The Plan](docs/the-plan.md) (companion to *The Book of CalcDb* v1.2.1)
+- **Approach:** [The Plan](docs/the-plan.md) (companion to *The Book of CalcDb* v1.3)
   says how we undertake the work. Everyone working on CalcDb reads it in full. The book
   stays the authority for scope and design.
 - **External inputs** that CalcDb consumes but does not build are listed in
@@ -91,8 +91,8 @@ probes/                         oracle questions, by book card
 evidence/                       retained answer records; fixtures and small answer artifacts as <sha256>.gz
 docs/work/                      implementation register and tooling notes
 docs/the-plan.md                The Plan: implementation approach, companion to the book
-docs/book/                      The Book of CalcDb v1.2.1: 40 book-content files + companion + manifests
-docs/The-Book-of-CalcDb.v1.1.pdf  rendered v1.1 PDF (v1.2.1 PDF build deferred follow-up)
+docs/book/                      The Book of CalcDb v1.3: 40 book-content files + companion + manifests
+docs/The-Book-of-CalcDb.v1.1.pdf  rendered v1.1 PDF (v1.3 PDF build deferred follow-up)
 docs/calcdb-one-pager.md/.pdf   one-page project summary
 docs/research/cleanroom-r1/     reviewed clean-room concept notes (FrankenSqlite, asupersync)
 tools/book-pdf/                 the PDF build for the book (see its README.txt)
@@ -112,9 +112,9 @@ PRD-01 to PRD-09 and the work list PRW-01 to PRW-58) are in git history at tag
 The book has two parts on the same sixteen topics. Part I gives each topic's design
 and decisions briefly; Part II gives the full design with algorithms, figures and
 tests. [00-book-release.md](docs/book/00-book-release.md) records the release, and
-[book-manifest.v1.2.1.json](docs/book/book-manifest.v1.2.1.json) gives the reading order
-and the SHA-256 of every file (preserving `book-manifest.v1.2.json` and
-`book-manifest.v1.1.json` intact).
+[book-manifest.v1.3.json](docs/book/book-manifest.v1.3.json) gives the reading order
+and the SHA-256 of every file (preserving `book-manifest.v1.2.1.json`,
+`book-manifest.v1.2.json`, and `book-manifest.v1.1.json` intact).
 
 | # | Topic | Part I | Part II |
 | --- | --- | --- | --- |
@@ -139,7 +139,7 @@ and the SHA-256 of every file (preserving `book-manifest.v1.2.json` and
 | --- | --- |
 | [A-01 Source ledger](docs/book/A-01-sources.md) · 149k | Every source, its version, licence and permitted use (fact, exact material, concept). |
 | [A-02 Experiments](docs/book/A-02-experiments.md) · 135k | The 34 active experiment cards (33 core + `R-LARGE-1`, plus retired `R-CRASH-2`): questions, fixtures, procedures and sealed empirical outcomes. |
-| [A-03 Reconciliation audit](docs/book/A-03-reconciliation-audit.md) · 46k | The 83 core ACE + 6 `RQ-LARGE` requirements with their owning sections, completion criteria and `RC-01`–`64` correction register. |
+| [A-03 Reconciliation audit](docs/book/A-03-reconciliation-audit.md) · 46k | The 83 core ACE + 6 `RQ-LARGE` requirements with their owning sections, completion criteria and `RC-01`–`66` correction register. |
 | [A-04 Large-File Mode](docs/book/A-04-large-file-mode.md) · 26k | Formally demarcated opt-in Extension Addendum (`64 GiB` `.accdb`, `RQ-LARGE-01`–`06`, `D-LARGE-1`–`6`, `T-LARGE-01`–`18`, `W-13`). |
 | [Stage-0 plan](docs/book/00-stage0-plan.md) · 25k | The book's planning reference: inputs, decisions and outline. |
 | [Working record](docs/book/book-record.md) · 9k | Counts and state of the manuscript. |

@@ -1,6 +1,6 @@
 # A-01. Source ledger and permitted use
 
-Book **v1.2.1** · 2026-12-28 · [Release record](00-book-release.md).
+Book **v1.3** · 2026-12-29 · [Release record](00-book-release.md).
 
 This is the full ledger for material cited in the chapters, experiment cards, Extension Addendum [A-04](A-04-large-file-mode.md) and current authority records. The working record keeps source counts and a pointer here; the complete source/version/use/licence ledger is not duplicated there. Source IDs are stable; retired IDs are not reused. The input inventory in the plan separately records files read, including reviewed concept reports not cited by a chapter.
 

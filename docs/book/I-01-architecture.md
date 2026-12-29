@@ -1,6 +1,6 @@
 # I-01. Architecture and compatibility boundaries
 
-Book **v1.2.1** · 2026-12-28 · [Release record](00-book-release.md).
+Book **v1.3** · 2026-12-29 · [Release record](00-book-release.md).
 
 **Requirement trace:** Primary: RQ-PROD-01, RQ-OUT-01, RQ-OUT-02, RQ-SRC-01, RQ-SRC-02, RQ-PORT-01, RQ-ARCH-01. Shared obligations: RQ-PROD-03, RQ-PROD-06, RQ-COM-03, RQ-SRC-03, RQ-ISAM-01. Full requirement text and Part II ownership are in I-16.
 

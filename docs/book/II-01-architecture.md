@@ -1,6 +1,6 @@
 # II-01. Architecture and compatibility boundaries
 
-Book **v1.2.1** · 2026-12-28 · [Release record](00-book-release.md).
+Book **v1.3** · 2026-12-29 · [Release record](00-book-release.md).
 
 This chapter deepens I-01 into library contracts, owned state and executable paths. [Scope and context](00-scope.md), §§S1–S7, states the current product boundaries. By v1.2.1, **`5,523` sealed JSON captures across `200` folders** (`evidence/`, `4,513/4,513` wide-eligible `Complete`) ground the core engine against real multi-module Windows x64 Office Click-to-Run ACE 16 builds (`ACEDAO`/`ACECORE`/`ACEES`/`ACEWSTR`/`ACEOLEDB`/`ACEODBC` `16.0.20527.20196` → `16.0.20729.20116`, `ACEERR` `16.0.20527.20016`, `ACEINTL` `16.0.20326.20022`, plus live Access 16 `16.0.20729.20116`), updating the original supplied `ACEDAO.DLL` **16.0.20527.20016** baseline (and separate PRD-02 `Apartment` report on Office C2R x64 **16.0.20527.20150**). Live browser `R-WASM-1` and hardware power-loss / kernel-driver `R-CRASH-1` cuts (plus multi-machine SMB `WRITE-NET`) remain explicitly unexecuted. Every capture records the actually loaded component binaries and host configuration. The decision and implementation record remains in book-record.[^oracle]
 
