@@ -705,13 +705,13 @@ public sealed unsafe class Wave191R104AdoLock6FetchFailureAndR102QdParamsTests :
             HResultDao3464,
             Fail(Method(mdb, "OpenRecordset", "SELECT ID FROM TFail WHERE CInt(S) > 0 ORDER BY ID", DbOpenDynaset)).Scode);
 
-        // evidence/r-q109-ready-gate/vba-dao-ado-idioms-and-recordcount-matrix-accdb-mdb (765275189b.a1 calls 471-476):
-        // Jet 4 MDB plain single-table ORDER BY ForwardOnly reports RecordCount = 1 at open; unordered MDB ForwardOnly stays refused.
+        // evidence/r-q117-dao-count-and-positions/plain-mdb (calls 673..912):
+        // Jet 4 MDB ForwardOnly reports RecordCount = 1 at open across both ordered and unordered SELECT shapes.
         DispatchObject mFwd = Recover<DispatchObject>(Ok(Method(mdb, "OpenRecordset", "SELECT ID, 1 / (ID - 2) AS Q FROM TFail ORDER BY ID", DbOpenForwardOnly)));
         Assert.Equal(1, Int32Value(Ok(Get(mFwd, "RecordCount"))));
         Ok(Method(mFwd, "Close"));
         DispatchObject mFwdUnordered = Recover<DispatchObject>(Ok(Method(mdb, "OpenRecordset", "SELECT ID, 1 / (ID - 2) AS Q FROM TFail", DbOpenForwardOnly)));
-        AssertNotModelled(Get(mFwdUnordered, "RecordCount"), "NotModelled.QueryRecordCount.Mdb");
+        Assert.Equal(1, Int32Value(Ok(Get(mFwdUnordered, "RecordCount"))));
         Ok(Method(mFwdUnordered, "Close"));
         Ok(Method(mdb, "Close"));
     }

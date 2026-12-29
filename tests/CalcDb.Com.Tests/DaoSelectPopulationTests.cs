@@ -210,7 +210,7 @@ public sealed unsafe class DaoSelectPopulationTests : IDisposable
             SelectRecordsetObject distinct = OpenSelect(db, "SELECT DISTINCT N FROM T ORDER BY N", type);
             Assert.Equal(1, IntValue(Ok(Get(distinct, "RecordCount"))));
             Ok(Method(distinct, "MoveNext"));
-            AssertNotModelled(Get(distinct, "RecordCount"), "NotModelled.QueryRecordCount.DistinctPartialMove");
+            Assert.Equal(2, IntValue(Ok(Get(distinct, "RecordCount"))));
             Ok(Method(distinct, "MoveLast"));
             Assert.Equal(7, IntValue(Ok(Get(distinct, "RecordCount"))));
             Ok(Method(distinct, "Close"));
@@ -218,7 +218,7 @@ public sealed unsafe class DaoSelectPopulationTests : IDisposable
             SelectRecordsetObject top3 = OpenSelect(db, "SELECT TOP 3 ID, N FROM T ORDER BY N DESC, ID", type);
             Assert.Equal(1, IntValue(Ok(Get(top3, "RecordCount"))));
             Ok(Method(top3, "MoveNext"));
-            AssertNotModelled(Get(top3, "RecordCount"), "NotModelled.QueryRecordCount.TopPartialMove");
+            Assert.Equal(2, IntValue(Ok(Get(top3, "RecordCount"))));
             Ok(Method(top3, "MoveLast"));
             Assert.Equal(3, IntValue(Ok(Get(top3, "RecordCount"))));
             Ok(Method(top3, "Close"));
@@ -260,7 +260,7 @@ public sealed unsafe class DaoSelectPopulationTests : IDisposable
         Ok(Method(fwd, "Requery"));
         Ok(Method(fwd, "Close"));
         SelectRecordsetObject fwdUnordered = OpenSelect(accdb, "SELECT ID, V FROM R", 8);
-        AssertNotModelled(Get(fwdUnordered, "RecordCount"), "NotModelled.QueryRecordCount.ForwardOnly");
+        Assert.Equal(1, IntValue(Ok(Get(fwdUnordered, "RecordCount"))));
         Ok(Method(fwdUnordered, "Close"));
         SelectRecordsetObject mdbFwd = OpenSelect(mdb, "SELECT ID, V FROM R ORDER BY ID", 8);
         Assert.Equal(1, IntValue(Ok(Get(mdbFwd, "RecordCount"))));
@@ -274,7 +274,7 @@ public sealed unsafe class DaoSelectPopulationTests : IDisposable
         AssertNotModelled(Method(mdbFwd, "Requery"), "NotModelled.QueryRecordsetRequery");
         Ok(Method(mdbFwd, "Close"));
         SelectRecordsetObject mdbFwdUnordered = OpenSelect(mdb, "SELECT ID, V FROM R", 8);
-        AssertNotModelled(Get(mdbFwdUnordered, "RecordCount"), "NotModelled.QueryRecordCount.Mdb");
+        Assert.Equal(1, IntValue(Ok(Get(mdbFwdUnordered, "RecordCount"))));
         Ok(Method(mdbFwdUnordered, "Close"));
 
         // Non-QueryDef Requery arguments raise 3421 (Data type conversion error); actual QueryDef argument remains refused by name
@@ -309,12 +309,12 @@ public sealed unsafe class DaoSelectPopulationTests : IDisposable
         Ok(Method(inner, "Close"));
         Ok(Method(ord, "Close"));
 
-        // Unordered single-table SELECT dynaset: RecordCount is 1 at open (r-cursor-1b/open-argument-shapes),
-        // post-move RecordCount is refused by name; depth-0 Requery refreshes the cursor (r-dao-1-err-1/err-partial-lock calls #41, #45).
+        // Unordered single-table SELECT dynaset: Mode 2 (1 at open -> 8 after MoveNext; evidence/r-q117-dao-count-and-positions/plain-accdb call 5);
+        // depth-0 Requery refreshes the cursor (r-dao-1-err-1/err-partial-lock calls #41, #45).
         SelectRecordsetObject noOrd = OpenSelect(accdb, "SELECT ID, V FROM R", 2);
         Assert.Equal(1, IntValue(Ok(Get(noOrd, "RecordCount"))));
         Ok(Method(noOrd, "MoveNext"));
-        AssertNotModelled(Get(noOrd, "RecordCount"), "NotModelled.QueryRecordCount.UnorderedDynasetMove");
+        Assert.Equal(8, IntValue(Ok(Get(noOrd, "RecordCount"))));
         Ok(Method(noOrd, "Requery"));
         Ok(Method(noOrd, "Close"));
 

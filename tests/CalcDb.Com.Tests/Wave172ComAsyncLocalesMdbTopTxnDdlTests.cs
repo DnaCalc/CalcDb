@@ -257,8 +257,8 @@ public sealed unsafe class Wave172ComAsyncLocalesMdbTopTxnDdlTests : ComManagedT
                 db, "OpenRecordset", "SELECT TOP 5 Id, Left(K, 10) AS Pfx FROM TIncr ORDER BY K, Id", DbOpenSnapshot)));
             try
             {
-                // Unrecorded RecordCount on Jet 4 MDB SELECT TOP stays refused by name rather than guessed.
-                AssertNotModelled(Get(rsTop, "RecordCount"), "NotModelled.QueryRecordCount.Mdb");
+                // evidence/r-q117-dao-count-and-positions/summary-mdb: Jet 4 MDB SELECT TOP streams row-by-row (1 at open).
+                Assert.Equal(1, Int32Value(Ok(Get(rsTop, "RecordCount"))));
 
                 (int Id, string S)[] rows = ReadIdTextRows(Ok(Method(rsTop, "GetRows", 10)));
                 Assert.Equal(
@@ -296,7 +296,8 @@ public sealed unsafe class Wave172ComAsyncLocalesMdbTopTxnDdlTests : ComManagedT
                 db, "OpenRecordset", "SELECT TOP 5 Code, CloseVal FROM Prices ORDER BY Code", DbOpenSnapshot)));
             try
             {
-                AssertNotModelled(Get(yahooTop, "RecordCount"), "NotModelled.QueryRecordCount.Mdb");
+                // evidence/r-q117-dao-count-and-positions/summary-mdb: Jet 4 MDB heap SELECT TOP streams row-by-row (1 at open).
+                Assert.Equal(1, Int32Value(Ok(Get(yahooTop, "RecordCount"))));
                 List<string> codes = [];
                 while (!BoolValue(Ok(Get(yahooTop, "EOF"))))
                 {

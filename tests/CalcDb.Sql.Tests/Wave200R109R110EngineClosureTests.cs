@@ -155,12 +155,13 @@ public sealed class Wave200R109R110EngineClosureTests
             Assert.Equal(-1, RecordCountOf(cur));
         }
 
-        // Empty ForwardOnly stays refused by name (negative boundary)
+        // Empty ForwardOnly reports 0 (evidence/r-q117-dao-count-and-positions/plain-accdb call 882, plain-mdb)
         using (BoundSelect plan = Prepare(db, "SELECT ID, V FROM T WHERE ID < 0 ORDER BY ID"))
         using (SelectCursor cur = Open(plan, db, ResultKind.ForwardOnly))
         {
-            Assert.False(cur.TryRecordCount(out _, out string? openName, out _));
-            Assert.Equal("NotModelled.QueryRecordCount.ForwardOnly", openName);
+            Assert.Equal(0, RecordCountOf(cur));
+            Assert.True(cur.Bof);
+            Assert.True(cur.Eof);
         }
 
         foreach (ResultKind kind in new[] { ResultKind.Snapshot, ResultKind.Dynaset })
@@ -284,14 +285,13 @@ public sealed class Wave200R109R110EngineClosureTests
                 Assert.Equal(3, RecordCountOf(cur));
             }
 
-            // Negative boundary: >2-row GROUP BY TOP partial MoveNext refuses by name before MoveLast
+            // >2-row GROUP BY TOP streams row-by-row (1 -> 2 -> 3; evidence/r-q117-dao-count-and-positions/summary-accdb calls 341, 1529)
             using (BoundSelect plan = Prepare(db, "SELECT TOP 3 Tag, Sum(V) AS S FROM T GROUP BY Tag ORDER BY Tag"))
             using (SelectCursor cur = Open(plan, db, kind))
             {
                 Assert.Equal(1, RecordCountOf(cur));
                 Assert.Equal(MoveOutcome.Moved, cur.MoveNext());
-                Assert.False(cur.TryRecordCount(out _, out string? openName, out _));
-                Assert.Equal("NotModelled.QueryRecordCount.GroupByTopPartialMove", openName);
+                Assert.Equal(2, RecordCountOf(cur));
                 Assert.Equal(MoveOutcome.Moved, cur.MoveLast());
                 Assert.Equal(3, RecordCountOf(cur));
             }
@@ -775,7 +775,9 @@ public sealed class Wave200R109R110EngineClosureTests
         Dictionary<string, byte[]> q109Snaps = ReadKeptSnapshots("r-q109-ready-gate", "vba-dao-ado-idioms-and-recordcount-matrix-accdb-mdb");
         using (var db = new WritableSqlFixture(q109Snaps["ha0"]))
         {
-            // Finding 2: ForwardOnly mid-stream row >= 3 stays refused; UNION ALL row >= 3 & BOF stay refused.
+            // evidence/r-q117-dao-count-and-positions/plain-accdb, join-union-pivot-accdb:
+            // ForwardOnly streams 1 -> 2 -> 3; UNION ALL streams 1 -> 2 -> 3 and preserves 3 at BOF;
+            // INNER JOIN preserves 2 at BOF after MoveLast.
             using (BoundSelect plan = Prepare(db, "SELECT ID, V FROM T ORDER BY ID"))
             using (SelectCursor cur = Open(plan, db, ResultKind.ForwardOnly))
             {
@@ -783,8 +785,7 @@ public sealed class Wave200R109R110EngineClosureTests
                 Assert.Equal(MoveOutcome.Moved, cur.MoveNext());
                 Assert.Equal(2, RecordCountOf(cur));
                 Assert.Equal(MoveOutcome.Moved, cur.MoveNext());
-                Assert.False(cur.TryRecordCount(out _, out string? fwdOpen, out _));
-                Assert.Equal("NotModelled.QueryRecordCount.ForwardOnly", fwdOpen);
+                Assert.Equal(3, RecordCountOf(cur));
             }
 
             using (BoundSelect plan = Prepare(db, "SELECT ID, V FROM T UNION ALL SELECT ID, V FROM T"))
@@ -794,16 +795,13 @@ public sealed class Wave200R109R110EngineClosureTests
                 Assert.Equal(MoveOutcome.Moved, cur.MoveNext());
                 Assert.Equal(2, RecordCountOf(cur));
                 Assert.Equal(MoveOutcome.Moved, cur.MoveNext());
-                Assert.False(cur.TryRecordCount(out _, out string? uOpen, out _));
-                Assert.Equal("NotModelled.QueryRecordCount.UnionAll", uOpen);
+                Assert.Equal(3, RecordCountOf(cur));
                 _ = cur.MoveFirst();
                 _ = cur.MovePrevious();
                 Assert.True(cur.Bof);
-                Assert.False(cur.TryRecordCount(out _, out string? bofOpen, out _));
-                Assert.Equal("NotModelled.QueryRecordCount.UnionAll", bofOpen);
+                Assert.Equal(3, RecordCountOf(cur));
             }
 
-            // Finding 2: INNER JOIN 2-row BOF stays refused.
             using (BoundSelect plan = Prepare(db, "SELECT T.ID, T2.W FROM T INNER JOIN T2 ON T.ID = T2.FK"))
             using (SelectCursor cur = Open(plan, db, ResultKind.Snapshot))
             {
@@ -812,8 +810,7 @@ public sealed class Wave200R109R110EngineClosureTests
                 _ = cur.MoveFirst();
                 _ = cur.MovePrevious();
                 Assert.True(cur.Bof);
-                Assert.False(cur.TryRecordCount(out _, out string? joinBofOpen, out _));
-                Assert.Equal("NotModelled.QueryRecordCount.InnerJoinPartialMove", joinBofOpen);
+                Assert.Equal(2, RecordCountOf(cur));
             }
         }
 

@@ -756,17 +756,18 @@ public sealed unsafe class Wave162Defects1And3CollectAndMdbRecordCountTests : Co
             Assert.Equal(FailureKind.NotImplemented, Fail(Method(tblFwd, "MoveLast", 1)).Kind);
             Ok(Method(tblFwd, "Close"));
 
-            // SELECT forward-only (8) and dbForwardOnly option (256) stay refused for Edit/MoveLast/RecordCount and >65,536 GetRows (r-q105 745e81e868.a1).
+            // SELECT forward-only (8) reports 1 at open (evidence/r-q117-dao-count-and-positions/plain-mdb) while Edit/MoveLast(1)/>65,536 GetRows stay refused;
+            // dbForwardOnly option (256) post-move RecordCount stays refused as NotModelled.QueryRecordCount.ForwardOnlyOption.
             SelectRecordsetObject selFwd = Recover<SelectRecordsetObject>(Ok(Method(mdb, "OpenRecordset", "SELECT Code FROM Groups", 8)));
             AssertNotModelled(Put(selFwd, "Collect", "Code", "X"), "NotModelled.QueryRecordsetEdit");
             Assert.Equal(FailureKind.NotImplemented, Fail(Method(selFwd, "MoveLast", 1)).Kind);
-            AssertNotModelled(Get(selFwd, "RecordCount"), "NotModelled.QueryRecordCount.Mdb");
+            Assert.Equal(1, Int32Value(Ok(Get(selFwd, "RecordCount"))));
             AssertNotModelled(Method(selFwd, "GetRows", 65_537), "NotModelled.GetRowsCountCeiling");
             Ok(Method(selFwd, "Close"));
 
             SelectRecordsetObject selOpt256 = Recover<SelectRecordsetObject>(Ok(Method(mdb, "OpenRecordset", "SELECT DISTINCT [Group] FROM Groups", 4, 256)));
             Ok(Method(selOpt256, "MoveNext"));
-            AssertNotModelled(Get(selOpt256, "RecordCount"), "NotModelled.QueryRecordCount.Mdb");
+            AssertNotModelled(Get(selOpt256, "RecordCount"), "NotModelled.QueryRecordCount.ForwardOnlyOption");
             AssertNotModelled(Method(selOpt256, "GetRows", 301), "NotModelled.GetRowsCountCeiling");
             Ok(Method(selOpt256, "Close"));
 
@@ -778,9 +779,9 @@ public sealed unsafe class Wave162Defects1And3CollectAndMdbRecordCountTests : Co
             Ok(Method(selExpr, "CancelUpdate"));
             Ok(Method(selExpr, "Close"));
 
-            // Multi-column MDB SELECT DISTINCT before MoveLast stays refused with NotModelled.QueryRecordCount.Mdb.
+            // Multi-column unindexed MDB SELECT DISTINCT is eager full at open (evidence/r-q117-dao-count-and-positions/summary-mdb).
             SelectRecordsetObject multiDistinct = Recover<SelectRecordsetObject>(Ok(Method(mdb, "OpenRecordset", "SELECT DISTINCT Code, [Group] FROM Groups", 2)));
-            AssertNotModelled(Get(multiDistinct, "RecordCount"), "NotModelled.QueryRecordCount.Mdb");
+            Assert.True(Int32Value(Ok(Get(multiDistinct, "RecordCount"))) > 0);
             Ok(Method(multiDistinct, "Close"));
 
             // 1-arg Fields PropertyPut on SELECT Recordset stays refused (only table-type 1 is recorded).
@@ -802,16 +803,16 @@ public sealed unsafe class Wave162Defects1And3CollectAndMdbRecordCountTests : Co
                 InvokeByName(mdb, "TableDefs", InvokeKind.PropertyPut, vCode, vVal),
                 3001, "DAO.Database", "Invalid argument.", expectedErrorInfo: true);
 
-            // Unrecorded MDB SELECT RecordCount shapes (GROUP BY, UNION, TOP) stay refused with NotModelled.QueryRecordCount.Mdb.
-            foreach (string sql in new[]
+            // Jet 4 MDB GROUP BY, UNION, and TOP RecordCount match ACCDB (evidence/r-q117-dao-count-and-positions/summary-mdb, join-union-pivot-mdb).
+            foreach ((string sql, int expectedOpenCount) in new (string, int)[]
             {
-                "SELECT [Group], Count(*) AS C FROM Groups GROUP BY [Group] ORDER BY [Group]",
-                "SELECT Code FROM Groups WHERE [Group]='Banks' UNION SELECT Code FROM Groups WHERE [Group]='Gold'",
-                "SELECT TOP 2 Code FROM Groups ORDER BY Code",
+                ("SELECT [Group], Count(*) AS C FROM Groups GROUP BY [Group] ORDER BY [Group]", 4),
+                ("SELECT Code FROM Groups WHERE [Group]='Banks' UNION SELECT Code FROM Groups WHERE [Group]='Gold'", 5),
+                ("SELECT TOP 2 Code FROM Groups ORDER BY Code", 1),
             })
             {
                 SelectRecordsetObject rs = Recover<SelectRecordsetObject>(Ok(Method(mdb, "OpenRecordset", sql, 2)));
-                AssertNotModelled(Get(rs, "RecordCount"), "NotModelled.QueryRecordCount.Mdb");
+                Assert.Equal(expectedOpenCount, Int32Value(Ok(Get(rs, "RecordCount"))));
                 Ok(Method(rs, "Close"));
             }
 

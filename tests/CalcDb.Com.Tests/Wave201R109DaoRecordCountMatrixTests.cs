@@ -196,7 +196,7 @@ public sealed unsafe class Wave201R109DaoRecordCountMatrixTests : IDisposable
         DatabaseObject accdb = OpenKeptR109Snapshot("ha0", ".accdb");
         DatabaseObject mdb = OpenKeptR109Snapshot("hm0", ".mdb");
 
-        // Mid-stream row 3 (>2) on recorded ForwardOnly refuses on BOTH ACCDB and MDB (not bypassed on ACCDB).
+        // evidence/r-q117-dao-count-and-positions/plain-accdb, plain-mdb: ForwardOnly streams 1 -> 2 -> 3 across ACCDB and MDB.
         foreach (DatabaseObject db in new[] { accdb, mdb })
         {
             SelectRecordsetObject midFwd = OpenSelect(db, "SELECT ID, V FROM T ORDER BY ID", DbOpenForwardOnly);
@@ -204,61 +204,59 @@ public sealed unsafe class Wave201R109DaoRecordCountMatrixTests : IDisposable
             Ok(Method(midFwd, "MoveNext"));
             Assert.Equal(2, IntValue(Ok(Get(midFwd, "RecordCount"))));
             Ok(Method(midFwd, "MoveNext"));
-            AssertNotModelled(Get(midFwd, "RecordCount"), "NotModelled.QueryRecordCount.ForwardOnly");
+            Assert.Equal(3, IntValue(Ok(Get(midFwd, "RecordCount"))));
             Ok(Method(midFwd, "Close"));
         }
 
-        // ForwardOnly with WHERE or unordered or empty refuses honestly on ACCDB and MDB.
-        foreach (string sql in new[]
+        // ForwardOnly unordered, WHERE, and empty report 1, 1, and 0 identically on ACCDB and MDB (plain-accdb, plain-mdb).
+        foreach ((string sql, int expectedOpenCount) in new (string, int)[]
         {
-            "SELECT ID, V FROM T",
-            "SELECT ID, V FROM T WHERE ID > 0 ORDER BY ID",
-            "SELECT ID, V FROM T WHERE ID < 0 ORDER BY ID",
+            ("SELECT ID, V FROM T", 1),
+            ("SELECT ID, V FROM T WHERE ID > 0 ORDER BY ID", 1),
+            ("SELECT ID, V FROM T WHERE ID < 0 ORDER BY ID", 0),
         })
         {
             SelectRecordsetObject aRs = OpenSelect(accdb, sql, DbOpenForwardOnly);
-            AssertNotModelled(Get(aRs, "RecordCount"), "NotModelled.QueryRecordCount.ForwardOnly");
+            Assert.Equal(expectedOpenCount, IntValue(Ok(Get(aRs, "RecordCount"))));
             Ok(Method(aRs, "Close"));
 
             SelectRecordsetObject mRs = OpenSelect(mdb, sql, DbOpenForwardOnly);
-            AssertNotModelled(Get(mRs, "RecordCount"), "NotModelled.QueryRecordCount.Mdb");
+            Assert.Equal(expectedOpenCount, IntValue(Ok(Get(mRs, "RecordCount"))));
             Ok(Method(mRs, "Close"));
         }
 
-        // Unrecorded Jet 4 MDB shapes stay refused as NotModelled.QueryRecordCount.Mdb (never silently widened).
-        foreach (string mdbUnrecordedSql in new[]
+        // Jet 4 MDB shapes now match ACCDB identically (evidence/r-q117-dao-count-and-positions/summary-mdb, join-union-pivot-mdb).
+        foreach ((string mdbSql, int expectedOpenCount) in new (string, int)[]
         {
-            "SELECT ID, V FROM T UNION ALL SELECT ID, V FROM T ORDER BY ID",
-            "SELECT ID, V FROM T WHERE ID = 1 UNION SELECT ID, V FROM T WHERE ID = 2",
-            "SELECT Tag, Sum(V) AS S FROM T GROUP BY Tag ORDER BY Tag",
-            "SELECT TOP 2 ID, V FROM T ORDER BY ID",
-            "SELECT TOP 50 PERCENT Tag, Sum(V) AS S FROM T GROUP BY Tag ORDER BY Tag",
-            "SELECT T.ID, T2.W FROM T RIGHT JOIN T2 ON T.ID = T2.FK ORDER BY T2.ID",
+            ("SELECT ID, V FROM T UNION ALL SELECT ID, V FROM T ORDER BY ID", 8),
+            ("SELECT ID, V FROM T WHERE ID = 1 UNION SELECT ID, V FROM T WHERE ID = 2", 2),
+            ("SELECT Tag, Sum(V) AS S FROM T GROUP BY Tag ORDER BY Tag", 3),
+            ("SELECT TOP 2 ID, V FROM T ORDER BY ID", 1),
+            ("SELECT TOP 50 PERCENT Tag, Sum(V) AS S FROM T GROUP BY Tag ORDER BY Tag", 1),
+            ("SELECT T.ID, T2.W FROM T RIGHT JOIN T2 ON T.ID = T2.FK ORDER BY T2.ID", 3),
         })
         {
             foreach (int rsType in new[] { DbOpenSnapshot, DbOpenDynaset })
             {
-                SelectRecordsetObject rs = OpenSelect(mdb, mdbUnrecordedSql, rsType);
-                AssertNotModelled(Get(rs, "RecordCount"), "NotModelled.QueryRecordCount.Mdb");
+                SelectRecordsetObject rs = OpenSelect(mdb, mdbSql, rsType);
+                Assert.Equal(expectedOpenCount, IntValue(Ok(Get(rs, "RecordCount"))));
                 Ok(Method(rs, "Close"));
             }
         }
 
-        // Unrecorded Jet 4 MDB ordered LEFT JOIN without WHERE: Snapshot (4) refuses at open and Dynaset (2) refuses after MoveNext
-        // (unmoved updatable-join Dynaset RecordCount is separately recorded by evidence/r-q50-jk44-ddl-vis/dao-opt-join-seechanges-mdb;
-        // MDB INNER JOIN ... ORDER BY is now recorded by evidence/r-q115-tbo-recordcount-roworder).
+        // Jet 4 MDB ordered LEFT JOIN without WHERE is eager full (4) on both Snapshot and Dynaset (join-union-pivot-mdb).
         foreach (string mdbJoinOrderSql in new[]
         {
             "SELECT T.ID, T2.W FROM T LEFT JOIN T2 ON T.ID = T2.FK ORDER BY T.ID",
         })
         {
             SelectRecordsetObject snap = OpenSelect(mdb, mdbJoinOrderSql, DbOpenSnapshot);
-            AssertNotModelled(Get(snap, "RecordCount"), "NotModelled.QueryRecordCount.Mdb");
+            Assert.Equal(4, IntValue(Ok(Get(snap, "RecordCount"))));
             Ok(Method(snap, "Close"));
 
             SelectRecordsetObject dyn = OpenSelect(mdb, mdbJoinOrderSql, DbOpenDynaset);
             Ok(Method(dyn, "MoveNext"));
-            AssertNotModelled(Get(dyn, "RecordCount"), "NotModelled.QueryRecordCount.Mdb");
+            Assert.Equal(4, IntValue(Ok(Get(dyn, "RecordCount"))));
             Ok(Method(dyn, "Close"));
         }
 
