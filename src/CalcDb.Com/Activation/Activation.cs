@@ -30,48 +30,48 @@ internal sealed record ClassDescriptor(Guid Clsid, string ProgId, string Descrip
 internal static unsafe class ActivationProfile
 {
     /// <summary>CalcDb's own DBEngine class, CalcDb.DBEngine.</summary>
-    public static readonly ClassDescriptor OwnDBEngine = new(TypeLibrary.OwnDBEngineClsid, "CalcDb.DBEngine", "CalcDb 1.2 DAO DBEngine", ActivationRole.Own, DBEngineObject.Create);
+    public static readonly ClassDescriptor OwnDBEngine = new(TypeLibrary.OwnDBEngineClsid, "CalcDb.DBEngine", "CalcDb 1.3 DAO DBEngine", ActivationRole.Own, DBEngineObject.Create);
 
     /// <summary>DAO.DBEngine.120 as R-ACT-1 ACT-NAME captured it on the reference build.</summary>
-    public static readonly ClassDescriptor CompatibilityDBEngine = new(new Guid("CD7791B9-43FD-42C5-AE42-8DD2811F0419"), "DAO.DBEngine.120", "CalcDb 1.2 DBEngine (DAO compatibility)", ActivationRole.Compatibility, DBEngineObject.Create);
+    public static readonly ClassDescriptor CompatibilityDBEngine = new(new Guid("CD7791B9-43FD-42C5-AE42-8DD2811F0419"), "DAO.DBEngine.120", "CalcDb 1.3 DBEngine (DAO compatibility)", ActivationRole.Compatibility, DBEngineObject.Create);
 
     /// <summary>CalcDb's own ADO classes (W-09/construction-policy).</summary>
-    public static readonly ClassDescriptor OwnConnection = new(TypeLibrary.OwnConnectionClsid, "CalcDb.Connection", "CalcDb 1.2 ADO Connection", ActivationRole.Own, ConnectionObject.Create);
+    public static readonly ClassDescriptor OwnConnection = new(TypeLibrary.OwnConnectionClsid, "CalcDb.Connection", "CalcDb 1.3 ADO Connection", ActivationRole.Own, ConnectionObject.Create);
 
-    public static readonly ClassDescriptor OwnRecordset = new(TypeLibrary.OwnRecordsetClsid, "CalcDb.Recordset", "CalcDb 1.2 ADO Recordset", ActivationRole.Own, Ado.RecordsetObject.Create);
+    public static readonly ClassDescriptor OwnRecordset = new(TypeLibrary.OwnRecordsetClsid, "CalcDb.Recordset", "CalcDb 1.3 ADO Recordset", ActivationRole.Own, Ado.RecordsetObject.Create);
 
-    public static readonly ClassDescriptor OwnCommand = new(TypeLibrary.OwnCommandClsid, "CalcDb.Command", "CalcDb 1.2 ADO Command", ActivationRole.Own, CommandObject.Create);
+    public static readonly ClassDescriptor OwnCommand = new(TypeLibrary.OwnCommandClsid, "CalcDb.Command", "CalcDb 1.3 ADO Command", ActivationRole.Own, CommandObject.Create);
 
-    public static readonly ClassDescriptor OwnStream = new(TypeLibrary.OwnStreamClsid, "CalcDb.Stream", "CalcDb 1.2 ADO Stream", ActivationRole.Own, StreamObject.Create);
+    public static readonly ClassDescriptor OwnStream = new(TypeLibrary.OwnStreamClsid, "CalcDb.Stream", "CalcDb 1.3 ADO Stream", ActivationRole.Own, StreamObject.Create);
 
-    public static readonly ClassDescriptor OwnRecord = new(TypeLibrary.OwnRecordClsid, "CalcDb.Record", "CalcDb 1.2 ADO Record", ActivationRole.Own, RecordObject.Create);
+    public static readonly ClassDescriptor OwnRecord = new(TypeLibrary.OwnRecordClsid, "CalcDb.Record", "CalcDb 1.3 ADO Record", ActivationRole.Own, RecordObject.Create);
 
     /// <summary>The ADODB classes as R-ACT-1 ACT-NAME captured them on the reference build (msado15.dll's CLSIDs).</summary>
-    public static readonly ClassDescriptor CompatibilityConnection = new(new Guid("00000514-0000-0010-8000-00AA006D2EA4"), "ADODB.Connection", "CalcDb 1.2 Connection (ADO compatibility)", ActivationRole.Compatibility, ConnectionObject.Create);
+    public static readonly ClassDescriptor CompatibilityConnection = new(new Guid("00000514-0000-0010-8000-00AA006D2EA4"), "ADODB.Connection", "CalcDb 1.3 Connection (ADO compatibility)", ActivationRole.Compatibility, ConnectionObject.Create);
 
-    public static readonly ClassDescriptor CompatibilityRecordset = new(new Guid("00000535-0000-0010-8000-00AA006D2EA4"), "ADODB.Recordset", "CalcDb 1.2 Recordset (ADO compatibility)", ActivationRole.Compatibility, Ado.RecordsetObject.Create);
+    public static readonly ClassDescriptor CompatibilityRecordset = new(new Guid("00000535-0000-0010-8000-00AA006D2EA4"), "ADODB.Recordset", "CalcDb 1.3 Recordset (ADO compatibility)", ActivationRole.Compatibility, Ado.RecordsetObject.Create);
 
-    public static readonly ClassDescriptor CompatibilityCommand = new(new Guid("00000507-0000-0010-8000-00AA006D2EA4"), "ADODB.Command", "CalcDb 1.2 Command (ADO compatibility)", ActivationRole.Compatibility, CommandObject.Create);
+    public static readonly ClassDescriptor CompatibilityCommand = new(new Guid("00000507-0000-0010-8000-00AA006D2EA4"), "ADODB.Command", "CalcDb 1.3 Command (ADO compatibility)", ActivationRole.Compatibility, CommandObject.Create);
 
-    public static readonly ClassDescriptor CompatibilityStream = new(new Guid("00000566-0000-0010-8000-00AA006D2EA4"), "ADODB.Stream", "CalcDb 1.2 Stream (ADO compatibility)", ActivationRole.Compatibility, StreamObject.Create);
+    public static readonly ClassDescriptor CompatibilityStream = new(new Guid("00000566-0000-0010-8000-00AA006D2EA4"), "ADODB.Stream", "CalcDb 1.3 Stream (ADO compatibility)", ActivationRole.Compatibility, StreamObject.Create);
 
-    public static readonly ClassDescriptor CompatibilityRecord = new(new Guid("00000560-0000-0010-8000-00AA006D2EA4"), "ADODB.Record", "CalcDb 1.2 Record (ADO compatibility)", ActivationRole.Compatibility, RecordObject.Create);
+    public static readonly ClassDescriptor CompatibilityRecord = new(new Guid("00000560-0000-0010-8000-00AA006D2EA4"), "ADODB.Record", "CalcDb 1.3 Record (ADO compatibility)", ActivationRole.Compatibility, RecordObject.Create);
 
-    public static readonly ClassDescriptor CompatibilityCatalog = new(new Guid("00000602-0000-0010-8000-00AA006D2EA4"), "ADOX.Catalog", "CalcDb 1.2 Catalog (ADOX compatibility)", ActivationRole.Compatibility, AdoxCatalogObject.Create);
+    public static readonly ClassDescriptor CompatibilityCatalog = new(new Guid("00000602-0000-0010-8000-00AA006D2EA4"), "ADOX.Catalog", "CalcDb 1.3 Catalog (ADOX compatibility)", ActivationRole.Compatibility, AdoxCatalogObject.Create);
 
-    public static readonly ClassDescriptor CompatibilityTable = new(new Guid("00000609-0000-0010-8000-00AA006D2EA4"), "ADOX.Table", "CalcDb 1.2 Table (ADOX compatibility)", ActivationRole.Compatibility, AdoxTableObject.Create);
+    public static readonly ClassDescriptor CompatibilityTable = new(new Guid("00000609-0000-0010-8000-00AA006D2EA4"), "ADOX.Table", "CalcDb 1.3 Table (ADOX compatibility)", ActivationRole.Compatibility, AdoxTableObject.Create);
 
-    public static readonly ClassDescriptor CompatibilityColumn = new(new Guid("0000061B-0000-0010-8000-00AA006D2EA4"), "ADOX.Column", "CalcDb 1.2 Column (ADOX compatibility)", ActivationRole.Compatibility, AdoxColumnObject.Create);
+    public static readonly ClassDescriptor CompatibilityColumn = new(new Guid("0000061B-0000-0010-8000-00AA006D2EA4"), "ADOX.Column", "CalcDb 1.3 Column (ADOX compatibility)", ActivationRole.Compatibility, AdoxColumnObject.Create);
 
-    public static readonly ClassDescriptor CompatibilityIndex = new(new Guid("0000061E-0000-0010-8000-00AA006D2EA4"), "ADOX.Index", "CalcDb 1.2 Index (ADOX compatibility)", ActivationRole.Compatibility, AdoxIndexObject.Create);
+    public static readonly ClassDescriptor CompatibilityIndex = new(new Guid("0000061E-0000-0010-8000-00AA006D2EA4"), "ADOX.Index", "CalcDb 1.3 Index (ADOX compatibility)", ActivationRole.Compatibility, AdoxIndexObject.Create);
 
-    public static readonly ClassDescriptor CompatibilityKey = new(new Guid("00000621-0000-0010-8000-00AA006D2EA4"), "ADOX.Key", "CalcDb 1.2 Key (ADOX compatibility)", ActivationRole.Compatibility, AdoxKeyObject.Create);
+    public static readonly ClassDescriptor CompatibilityKey = new(new Guid("00000621-0000-0010-8000-00AA006D2EA4"), "ADOX.Key", "CalcDb 1.3 Key (ADOX compatibility)", ActivationRole.Compatibility, AdoxKeyObject.Create);
 
     /// <summary>CalcDb's own OLE DB provider data-source class (W-L5/factory-rowset, <c>mzxs</c>; II-14 §27, §30).</summary>
-    public static readonly ClassDescriptor OwnOleDbProvider = new(OleDbDataSourceObject.OwnClsid, OleDbDataSourceObject.OwnProgId, "CalcDb 1.2 OLE DB Provider", ActivationRole.Own, OleDbDataSourceObject.CreateOwn);
+    public static readonly ClassDescriptor OwnOleDbProvider = new(OleDbDataSourceObject.OwnClsid, OleDbDataSourceObject.OwnProgId, "CalcDb 1.3 OLE DB Provider", ActivationRole.Own, OleDbDataSourceObject.CreateOwn);
 
     /// <summary>Compatibility OLE DB provider identity <c>Microsoft.ACE.OLEDB.12.0</c> (<c>r-q2-ado-misc/ole-act-datasource-routes</c>; active host binding only).</summary>
-    public static readonly ClassDescriptor CompatibilityOleDbProvider = new(OleDbDataSourceObject.CompatibilityClsid, OleDbDataSourceObject.CompatibilityProgId, "CalcDb 1.2 OLE DB Provider (ACE compatibility)", ActivationRole.Compatibility, OleDbDataSourceObject.CreateCompatibility);
+    public static readonly ClassDescriptor CompatibilityOleDbProvider = new(OleDbDataSourceObject.CompatibilityClsid, OleDbDataSourceObject.CompatibilityProgId, "CalcDb 1.3 OLE DB Provider (ACE compatibility)", ActivationRole.Compatibility, OleDbDataSourceObject.CreateCompatibility);
 
     public static IReadOnlyList<ClassDescriptor> Classes { get; } =
     [

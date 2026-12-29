@@ -54,12 +54,12 @@ public sealed unsafe partial class DualTypeLibAndRegistrationSwitcherTests
                 DaoTypes.Library,
                 expectedOwnLibId: TypeLibrary.OwnDaoLibId,
                 expectedOwnName: "CalcDbDAO",
-                expectedOwnHelp: "CalcDb 1.2 DAO Object Library",
+                expectedOwnHelp: "CalcDb 1.3 DAO Object Library",
                 expectedCompatHelp: "Microsoft Office 16.0 Access database engine Object Library",
                 expectedOwnTypeHelp: new Dictionary<string, string>(StringComparer.Ordinal)
                 {
-                    ["DBEngine"] = "CalcDb 1.2 DAO Database Engine",
-                    ["PrivDBEngine"] = "CalcDb 1.2 DAO Private Database Engine",
+                    ["DBEngine"] = "CalcDb 1.3 DAO Database Engine",
+                    ["PrivDBEngine"] = "CalcDb 1.3 DAO Private Database Engine",
                 },
                 expectedCompatTypeHelp: new Dictionary<string, string>(StringComparer.Ordinal)
                 {
@@ -76,15 +76,15 @@ public sealed unsafe partial class DualTypeLibAndRegistrationSwitcherTests
                 AdoTypes.Library,
                 expectedOwnLibId: TypeLibrary.OwnAdodbLibId,
                 expectedOwnName: "CalcDbADODB",
-                expectedOwnHelp: "CalcDb 1.2 ActiveX Data Objects Library",
+                expectedOwnHelp: "CalcDb 1.3 ActiveX Data Objects Library",
                 expectedCompatHelp: "Microsoft ActiveX Data Objects 6.1 Library",
                 expectedOwnTypeHelp: new Dictionary<string, string>(StringComparer.Ordinal)
                 {
-                    ["Connection"] = "CalcDb 1.2 ADO Connection",
-                    ["Recordset"] = "CalcDb 1.2 ADO Recordset",
-                    ["Command"] = "CalcDb 1.2 ADO Command",
-                    ["Stream"] = "CalcDb 1.2 ADO Stream",
-                    ["Record"] = "CalcDb 1.2 ADO Record",
+                    ["Connection"] = "CalcDb 1.3 ADO Connection",
+                    ["Recordset"] = "CalcDb 1.3 ADO Recordset",
+                    ["Command"] = "CalcDb 1.3 ADO Command",
+                    ["Stream"] = "CalcDb 1.3 ADO Stream",
+                    ["Record"] = "CalcDb 1.3 ADO Record",
                 },
                 expectedCompatTypeHelp: new Dictionary<string, string>(StringComparer.Ordinal),
                 expectedCreatableClsids: new Dictionary<string, Guid>(StringComparer.Ordinal)
@@ -681,8 +681,8 @@ public sealed unsafe partial class DualTypeLibAndRegistrationSwitcherTests
         XDocument ownDoc = XDocument.Load(Path.Combine(root, "src", "CalcDb.Com", "deploy", "CalcDb.Own.manifest"));
         XDocument compatDoc = XDocument.Load(Path.Combine(root, "src", "CalcDb.Com", "deploy", "CalcDb.Compat.manifest"));
 
-        Assert.Equal("1.2.3.0", (string?)ownDoc.Root?.Element(asm + "assemblyIdentity")?.Attribute("version"));
-        Assert.Equal("1.2.3.0", (string?)compatDoc.Root?.Element(asm + "assemblyIdentity")?.Attribute("version"));
+        Assert.Equal("1.3.0.0", (string?)ownDoc.Root?.Element(asm + "assemblyIdentity")?.Attribute("version"));
+        Assert.Equal("1.3.0.0", (string?)compatDoc.Root?.Element(asm + "assemblyIdentity")?.Attribute("version"));
 
         Dictionary<Guid, (string ProgId, string Description)> ownManifest = ownDoc
             .Descendants(asm + "comClass")
@@ -703,7 +703,7 @@ public sealed unsafe partial class DualTypeLibAndRegistrationSwitcherTests
             Assert.Equal(c.Description, entry.Description);
         }
 
-        Assert.Equal(new Version(1, 2, 3, 0), typeof(TypeLibrary).Assembly.GetName().Version);
-        Assert.Equal(new Version(1, 2, 3, 0), typeof(ActivationProfile).Assembly.GetName().Version);
+        Assert.Equal(new Version(1, 3, 0, 0), typeof(TypeLibrary).Assembly.GetName().Version);
+        Assert.Equal(new Version(1, 3, 0, 0), typeof(ActivationProfile).Assembly.GetName().Version);
     }
 }

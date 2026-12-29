@@ -3,19 +3,19 @@
      CalcDb.dll, with Apartment threading as PRD-02 decides (system ADO registers Recordset and Command as Both).
      CalcDb serves them only under an Active host binding (I-HOST-1 HOST-BOOT). -->
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity type="win32" name="CalcDb.Compat" version="1.2.3.0" processorArchitecture="amd64" />
+  <assemblyIdentity type="win32" name="CalcDb.Compat" version="1.3.0.0" processorArchitecture="amd64" />
   <file name="CalcDb.dll">
-    <comClass clsid="{CD7791B9-43FD-42C5-AE42-8DD2811F0419}" progid="DAO.DBEngine.120" threadingModel="Apartment" description="CalcDb 1.2 DBEngine (DAO compatibility)" />
-    <comClass clsid="{00000514-0000-0010-8000-00AA006D2EA4}" progid="ADODB.Connection" threadingModel="Apartment" description="CalcDb 1.2 Connection (ADO compatibility)" />
-    <comClass clsid="{00000535-0000-0010-8000-00AA006D2EA4}" progid="ADODB.Recordset" threadingModel="Apartment" description="CalcDb 1.2 Recordset (ADO compatibility)" />
-    <comClass clsid="{00000507-0000-0010-8000-00AA006D2EA4}" progid="ADODB.Command" threadingModel="Apartment" description="CalcDb 1.2 Command (ADO compatibility)" />
-    <comClass clsid="{00000566-0000-0010-8000-00AA006D2EA4}" progid="ADODB.Stream" threadingModel="Apartment" description="CalcDb 1.2 Stream (ADO compatibility)" />
-    <comClass clsid="{00000560-0000-0010-8000-00AA006D2EA4}" progid="ADODB.Record" threadingModel="Apartment" description="CalcDb 1.2 Record (ADO compatibility)" />
-    <comClass clsid="{00000602-0000-0010-8000-00AA006D2EA4}" progid="ADOX.Catalog" threadingModel="Apartment" description="CalcDb 1.2 Catalog (ADOX compatibility)" />
-    <comClass clsid="{00000609-0000-0010-8000-00AA006D2EA4}" progid="ADOX.Table" threadingModel="Apartment" description="CalcDb 1.2 Table (ADOX compatibility)" />
-    <comClass clsid="{0000061B-0000-0010-8000-00AA006D2EA4}" progid="ADOX.Column" threadingModel="Apartment" description="CalcDb 1.2 Column (ADOX compatibility)" />
-    <comClass clsid="{0000061E-0000-0010-8000-00AA006D2EA4}" progid="ADOX.Index" threadingModel="Apartment" description="CalcDb 1.2 Index (ADOX compatibility)" />
-    <comClass clsid="{00000621-0000-0010-8000-00AA006D2EA4}" progid="ADOX.Key" threadingModel="Apartment" description="CalcDb 1.2 Key (ADOX compatibility)" />
-    <comClass clsid="{3BE786A0-0366-4F5C-9434-25CF162E475E}" progid="Microsoft.ACE.OLEDB.12.0" threadingModel="Apartment" description="CalcDb 1.2 OLE DB Provider (ACE compatibility)" />
+    <comClass clsid="{CD7791B9-43FD-42C5-AE42-8DD2811F0419}" progid="DAO.DBEngine.120" threadingModel="Apartment" description="CalcDb 1.3 DBEngine (DAO compatibility)" />
+    <comClass clsid="{00000514-0000-0010-8000-00AA006D2EA4}" progid="ADODB.Connection" threadingModel="Apartment" description="CalcDb 1.3 Connection (ADO compatibility)" />
+    <comClass clsid="{00000535-0000-0010-8000-00AA006D2EA4}" progid="ADODB.Recordset" threadingModel="Apartment" description="CalcDb 1.3 Recordset (ADO compatibility)" />
+    <comClass clsid="{00000507-0000-0010-8000-00AA006D2EA4}" progid="ADODB.Command" threadingModel="Apartment" description="CalcDb 1.3 Command (ADO compatibility)" />
+    <comClass clsid="{00000566-0000-0010-8000-00AA006D2EA4}" progid="ADODB.Stream" threadingModel="Apartment" description="CalcDb 1.3 Stream (ADO compatibility)" />
+    <comClass clsid="{00000560-0000-0010-8000-00AA006D2EA4}" progid="ADODB.Record" threadingModel="Apartment" description="CalcDb 1.3 Record (ADO compatibility)" />
+    <comClass clsid="{00000602-0000-0010-8000-00AA006D2EA4}" progid="ADOX.Catalog" threadingModel="Apartment" description="CalcDb 1.3 Catalog (ADOX compatibility)" />
+    <comClass clsid="{00000609-0000-0010-8000-00AA006D2EA4}" progid="ADOX.Table" threadingModel="Apartment" description="CalcDb 1.3 Table (ADOX compatibility)" />
+    <comClass clsid="{0000061B-0000-0010-8000-00AA006D2EA4}" progid="ADOX.Column" threadingModel="Apartment" description="CalcDb 1.3 Column (ADOX compatibility)" />
+    <comClass clsid="{0000061E-0000-0010-8000-00AA006D2EA4}" progid="ADOX.Index" threadingModel="Apartment" description="CalcDb 1.3 Index (ADOX compatibility)" />
+    <comClass clsid="{00000621-0000-0010-8000-00AA006D2EA4}" progid="ADOX.Key" threadingModel="Apartment" description="CalcDb 1.3 Key (ADOX compatibility)" />
+    <comClass clsid="{3BE786A0-0366-4F5C-9434-25CF162E475E}" progid="Microsoft.ACE.OLEDB.12.0" threadingModel="Apartment" description="CalcDb 1.3 OLE DB Provider (ACE compatibility)" />
   </file>
 </assembly>
