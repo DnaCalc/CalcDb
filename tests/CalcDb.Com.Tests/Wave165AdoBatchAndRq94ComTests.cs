@@ -361,26 +361,25 @@ public sealed unsafe class Wave165AdoBatchAndRq94ComTests : IDisposable
         AssertWritableSnapshotProperties(dbWritable, "SELECT id, g, x FROM FD1", expectedPrecision: 38, expectedScale: 0);
         AssertWritableSnapshotProperties(dbWritable, "SELECT id, g, x FROM FD2", expectedPrecision: 28, expectedScale: 4);
 
-        // Negative boundary (Gate 4 Finding #1): direct Field.* getters on FD1.x (which has stored LvProp Required=False)
-        // stay refused by name as NotModelled.FieldProperties.StoredColumnProperties.
+        // r-q120-dao-field-info-and-querydef-fields/field-info-base-*: direct Field.AllowZeroLength reads stored LvProp
+        // (returning False when unset on FD1.x).
         SelectRecordsetObject fd1Snap = As<SelectRecordsetObject>(Method(dbWritable, "OpenRecordset", "SELECT id, g, x FROM FD1", 4));
         SelectFieldObject fd1X = As<SelectFieldObject>(Get(As<SelectFieldsObject>(Get(fd1Snap, "Fields")), "Item", 2));
-        Failure directRefused = Fail(Get(fd1X, "AllowZeroLength"));
-        Assert.Equal(FailureKind.NotModelled, directRefused.Kind);
-        Assert.StartsWith("NotModelled.FieldProperties.StoredColumnProperties:", directRefused.Description, StringComparison.Ordinal);
+        Assert.False(BoolVal(Get(fd1X, "AllowZeroLength")));
         OkVoid(Method(fd1Snap, "Close"));
         OkVoid(Method(dbWritable, "Close"));
 
-        // Negative boundary: writable MDB snapshot base column Properties remains refused by name.
+        // r-q120-dao-field-info-and-querydef-fields/field-properties-mdb: writable MDB snapshot base column exposes 24-item Field.Properties.
         string mdbPath = Path.Combine(_dir, "par1-snap-props.mdb");
         DaoDatabaseObject mdb = CreateDaoDatabase(mdbPath, DbVersion40);
         OkVoid(Method(mdb, "Execute", "CREATE TABLE FM (id LONG)", DbFailOnError));
         SelectRecordsetObject mdbSnap = As<SelectRecordsetObject>(Method(mdb, "OpenRecordset", "SELECT id FROM FM", 4));
         SelectFieldsObject mdbFields = As<SelectFieldsObject>(Get(mdbSnap, "Fields"));
         SelectFieldObject mdbId = As<SelectFieldObject>(Get(mdbFields, "Item", 0));
-        Failure mdbRefused = Fail(Get(mdbId, "Properties"));
-        Assert.Equal(FailureKind.NotModelled, mdbRefused.Kind);
-        Assert.StartsWith("NotModelled.FieldProperties.CursorType:", mdbRefused.Description, StringComparison.Ordinal);
+        DispatchObject mdbProps = As<DispatchObject>(Get(mdbId, "Properties"));
+        Assert.Equal((short)24, Int16Val(Get(mdbProps, "Count")));
+        Assert.Equal((short)1033, Int16Val(Get(As<DispatchObject>(Get(mdbProps, "Item", "Precision")), "Value")));
+        Assert.Equal((short)0, Int16Val(Get(As<DispatchObject>(Get(mdbProps, "Item", "Scale")), "Value")));
         OkVoid(Method(mdbSnap, "Close"));
         OkVoid(Method(mdb, "Close"));
     }

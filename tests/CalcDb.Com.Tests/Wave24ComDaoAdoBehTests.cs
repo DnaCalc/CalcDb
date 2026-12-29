@@ -212,7 +212,7 @@ public sealed unsafe class Wave24ComDaoAdoBehTests : IDisposable
         QueryDefObject qSel = Recover<QueryDefObject>(Ok(Method(selDb, "CreateQueryDef", "QSel", "SELECT ID, A, B * 2 AS Twice FROM T WHERE B > 5 ORDER BY ID;")));
         DispatchObject twiceField = FieldObj(qSel, "Twice");
         AssertQueryField(twiceField, "Twice", expectedType: 4, expectedSize: 4, expectedSourceTable: "T", expectedSourceField: "B");
-        AssertNotModelled(Get(twiceField, "Properties"), "NotModelled.QueryFieldProperties");
+        Assert.Equal((short)24, Int16Value(Ok(Get(Recover<DispatchObject>(Ok(Get(twiceField, "Properties"))), "Count"))));
         Ok(Method(selDb, "Close"));
 
         DatabaseObject selReopened = OpenDaoPath(selPath, readOnly: true);
@@ -227,7 +227,7 @@ public sealed unsafe class Wave24ComDaoAdoBehTests : IDisposable
         DispatchObject uniTextField = FieldObj(qUni, "A");
         AssertQueryField(FieldObj(qUni, "ID"), "ID", expectedType: 4, expectedSize: 4, expectedSourceTable: "", expectedSourceField: "");
         AssertQueryField(uniTextField, "A", expectedType: 10, expectedSize: 255, expectedSourceTable: "", expectedSourceField: "");
-        AssertNotModelled(Get(uniTextField, "Properties"), "NotModelled.QueryFieldProperties");
+        Assert.Equal((short)24, Int16Value(Ok(Get(Recover<DispatchObject>(Ok(Get(uniTextField, "Properties"))), "Count"))));
         Ok(Method(uniDb, "Close"));
 
         DatabaseObject uniReopened = OpenDaoPath(uniPath, readOnly: true);

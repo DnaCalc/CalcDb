@@ -782,12 +782,12 @@ public sealed unsafe class DaoSelectBinaryChunkGetRowsTests : IDisposable
         AssertNotModelled(Method(emptyMemo, "GetChunk", -1, 4), "NotModelled.GetChunkNegativeState");
         Ok(Method(emptyLvRs, "Close"));
 
-        // Column-origin gating: GetChunk refuses expression columns; FieldSize refuses unrecorded expression origins
-        // (only ACCDB dynaset Long expression 3259 is recorded).
+        // Column-origin gating: GetChunk refuses expression columns; FieldSize on non-LV expressions fails 3259
+        // across ACCDB and MDB cursors 2, 4, 8 (r-q120-dao-field-info-and-querydef-fields/field-properties-{accdb,mdb}).
         SelectRecordsetObject exprSnap = Recover<SelectRecordsetObject>(Ok(Method(db, "OpenRecordset",
             "SELECT ID, FLong + 1 AS X FROM T ORDER BY ID", 4)));
         SelectFieldObject exprSnapX = Object<SelectFieldObject>(Object<SelectFieldsObject>(exprSnap, "Fields"), "Item", "X");
-        AssertNotModelled(Get(exprSnapX, "FieldSize"), "NotModelled.FieldSizeColumnOrigin");
+        AssertDaoError(Get(exprSnapX, "FieldSize"), 3259, "DAO.Field", publishesErrorInfo: false);
         AssertNotModelled(Method(exprSnapX, "GetChunk", 0, 4), "NotModelled.GetChunkColumnOrigin");
         Ok(Method(exprSnap, "Close"));
 
@@ -795,14 +795,7 @@ public sealed unsafe class DaoSelectBinaryChunkGetRowsTests : IDisposable
             "SELECT ID, FLong + 1 AS X FROM T ORDER BY ID", 2)));
         SelectFieldObject exprDynX = Object<SelectFieldObject>(Object<SelectFieldsObject>(exprDyn, "Fields"), "Item", "X");
         AssertNotModelled(Method(exprDynX, "GetChunk", 0, 4), "NotModelled.GetChunkColumnOrigin");
-        if (ext == ".accdb")
-        {
-            AssertDaoError(Get(exprDynX, "FieldSize"), 3259, "DAO.Field", publishesErrorInfo: false);
-        }
-        else
-        {
-            AssertNotModelled(Get(exprDynX, "FieldSize"), "NotModelled.FieldSizeColumnOrigin");
-        }
+        AssertDaoError(Get(exprDynX, "FieldSize"), 3259, "DAO.Field", publishesErrorInfo: false);
         Ok(Method(exprDyn, "Close"));
 
         // Non-LV 3259 wins over BOF/EOF 3021; Closed 3267 wins over non-LV 3259; arg errors win over Closed & non-LV.

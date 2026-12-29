@@ -82,8 +82,10 @@ public sealed class QueryMetadataFactsTests(ITestOutputHelper output)
             Assert.Equal(4, id.Size);
             Assert.Equal(true, plan.TryColumnDataUpdatable(0, ResultKind.Dynaset, out string? duOpen0));
             Assert.Null(duOpen0);
-            Assert.Null(plan.TryColumnDataUpdatable(0, ResultKind.Snapshot, out string? snapOpen0));
-            Assert.Equal("NotModelled.FieldDataUpdatable.ReadOnlyCursor", snapOpen0);
+            Assert.Equal(false, plan.TryColumnDataUpdatable(0, ResultKind.Snapshot, out string? snapOpen0));
+            Assert.Null(snapOpen0);
+            Assert.Equal(false, plan.TryColumnDataUpdatable(0, ResultKind.ForwardOnly, out string? fwdOpen0));
+            Assert.Null(fwdOpen0);
 
             ResultColumn label = plan.Columns[1];
             Assert.Equal(ColumnOrigin.BaseColumn, label.Origin);
@@ -106,6 +108,8 @@ public sealed class QueryMetadataFactsTests(ITestOutputHelper output)
             Assert.Null(sumTwo.SourceColumn);
             Assert.Null(sumTwo.SourceTable);
             Assert.Null(sumTwo.SourceField);
+            Assert.Equal("P", sumTwo.DaoSourceTable);
+            Assert.Equal("", sumTwo.DaoSourceField);
             Assert.Equal(false, plan.TryColumnDataUpdatable(3, ResultKind.Dynaset, out _));
 
             ResultColumn constNum = plan.Columns[4];
@@ -173,11 +177,12 @@ public sealed class QueryMetadataFactsTests(ITestOutputHelper output)
             Assert.Null(col.SourceColumn);
             Assert.Equal("", col.SourceTable);
             Assert.Equal("", col.SourceField);
-            Assert.Null(derivedUnion.TryColumnDataUpdatable(0, ResultKind.Dynaset, out string? duOpen));
-            Assert.Equal("NotModelled.FieldDataUpdatable.ColumnOrigin", duOpen);
+            Assert.Equal(false, derivedUnion.TryColumnDataUpdatable(0, ResultKind.Dynaset, out string? duOpen));
+            Assert.Null(duOpen);
         }
 
         // r-cat-1/querydefs call 7[13].10[0].3 (QNested: SELECT B FROM QBase): non-union derived column keeps inner SourceTable/SourceField.
+        // r-q120-dao-field-info-and-querydef-fields/field-info-base-{accdb,mdb}: plain single-table derived column inherits DataUpdatable = True on Dynaset.
         using (BoundSelect derivedBase = Prepare("SELECT Name FROM (SELECT Name FROM P) AS Q"))
         {
             ResultColumn col = Assert.Single(derivedBase.Columns);
@@ -185,6 +190,8 @@ public sealed class QueryMetadataFactsTests(ITestOutputHelper output)
             Assert.Null(col.SourceColumn);
             Assert.Equal("P", col.SourceTable);
             Assert.Equal("Name", col.SourceField);
+            Assert.Equal(true, derivedBase.TryColumnDataUpdatable(0, ResultKind.Dynaset, out string? duOpen));
+            Assert.Null(duOpen);
         }
 
         using (BoundSelect param = Prepare("PARAMETERS pVal Long; SELECT pVal AS OutVal FROM P"))
@@ -253,8 +260,8 @@ public sealed class QueryMetadataFactsTests(ITestOutputHelper output)
         Assert.Equal(ResultKind.Snapshot, snap!.Kind);
         Assert.Equal(false, snap.Updatable);
         Assert.Null(snap.UpdatableOpen);
-        Assert.Null(snap.FieldDataUpdatable(0, out string? snapFieldOpen));
-        Assert.Equal("NotModelled.FieldDataUpdatable.ReadOnlyCursor", snapFieldOpen);
+        Assert.Equal(false, snap.FieldDataUpdatable(0, out string? snapFieldOpen));
+        Assert.Null(snapFieldOpen);
         Assert.Equal(false, snap.FieldDataUpdatable(1, out _));
     }
 

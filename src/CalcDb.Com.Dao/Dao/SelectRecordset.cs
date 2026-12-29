@@ -8442,19 +8442,19 @@ internal sealed unsafe class SelectFieldObject : DaoObject
         .Get("Size", (self, args) => Live(self, f => f.Size()))
         .Get("Attributes", (self, args) => Live(self, f => f.Attributes()))
         .Get("SourceTable", (self, args) => Live(self, f => f.SourceTable()))
-        .Get("SourceField", (self, args) => Live(self, f => Origin(f.Column.SourceField, "SourceField", f.Column.Name)))
+        .Get("SourceField", (self, args) => Live(self, f => Origin(f.Column.DaoSourceField, "SourceField", f.Column.Name)))
         .Get("DataUpdatable", (self, args) => Live(self, f => f.DataUpdatable()))
         .Get("Required", (self, args) => Live(self, f => f.Required()))
         .Get("OrdinalPosition", (self, args) => Live(self, f => Int16(f._ordinal)))
         .Get("CollatingOrder", (self, args) => Live(self, f => f.DirectCollatingOrder()))
-        .Get("AllowZeroLength", (self, args) => Live(self, f => f.DirectUnsetColumnProperty("AllowZeroLength", Bool(false))))
-        .Get("ValidationRule", (self, args) => Live(self, f => f.DirectUnsetColumnProperty("ValidationRule", Text(""))))
-        .Get("ValidationText", (self, args) => Live(self, f => f.DirectUnsetColumnProperty("ValidationText", Text(""))))
-        .Get("DefaultValue", (self, args) => Live(self, f => f.DirectUnsetColumnProperty("DefaultValue", Text(""))))
+        .Get("AllowZeroLength", (self, args) => Live(self, f => f.DirectColumnProperty("AllowZeroLength", Bool(false))))
+        .Get("ValidationRule", (self, args) => Live(self, f => f.DirectColumnProperty("ValidationRule", Text(""), allowStored: false)))
+        .Get("ValidationText", (self, args) => Live(self, f => f.DirectColumnProperty("ValidationText", Text(""), allowStored: false)))
+        .Get("DefaultValue", (self, args) => Live(self, f => f.DirectColumnProperty("DefaultValue", Text(""))))
         .Get("CollectionIndex", (self, args) => Live(self, f => Int16(f._ordinal)))
         .Get("ComplexType", (self, args) => Live(self, f => f.Fail(3219, DaoErrors.InvalidOperation)))
         .Get("ForeignName", (self, args) => Live(self, f => f.Fail(3219, DaoErrors.InvalidOperation)))
-        .Get("Expression", (self, args) => Live(self, f => f.DirectUnsetColumnProperty("Expression", Text(""))))
+        .Get("Expression", (self, args) => Live(self, f => f.DirectColumnProperty("Expression", Text(""))))
         .Get("AppendOnly", (self, args) => Live(self, f => f.AppendOnly()))
         .Get("ValidateOnSet", (self, args) => Live(self, f => f.GetValidateOnSet()))
         .Put("ValidateOnSet", (self, args) => { nint value = args[^1]; return Live(self, f => f.SetValidateOnSet(value)); })
@@ -8527,8 +8527,11 @@ internal sealed unsafe class SelectFieldObject : DaoObject
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.FieldSizeType", $"Field.FieldSize of the column {Column.Name}, whose type is not identified"));
         }
-        bool allowedOrigin = Column.Origin == ColumnOrigin.BaseColumn
-            || (Column.Origin == ColumnOrigin.Expression && !Recordset.IsMdb && Recordset.RecordsetType == 2 && type == 4);
+        bool isLvType = type is 12 or 11;
+        bool allowedOrigin = isLvType
+            ? Column.Origin == ColumnOrigin.BaseColumn
+            : Column.Origin is ColumnOrigin.BaseColumn or ColumnOrigin.GroupKey or ColumnOrigin.Expression
+                or ColumnOrigin.Aggregate or ColumnOrigin.Union;
         if (!allowedOrigin)
         {
             return CallResult.Fail(Failure.NotModelled(
@@ -8901,9 +8904,35 @@ internal sealed unsafe class SelectFieldObject : DaoObject
             : f.Recordset.TransactionRefusal("Field") ?? op(f);
     }
 
-    private CallResult FieldType() => Recordset.Cursor.FieldType(_ordinal, out string? open) is int type
-        ? Int16(type)
-        : CallResult.Fail(Failure.NotModelled(open ?? "NotModelled.ExpressionFieldType", $"Field.Type of the column {Column.Name}"));
+    private bool IsStandaloneAllNullIIf =>
+        Column.IsAllNullIIf
+        && Recordset.Plan.Columns.Count == 1
+        && Recordset.RecordsetType is 2 or 4 or 8;
+
+    private bool IsMultiColDynasetAllNullIIf =>
+        Column.IsAllNullIIf
+        && Recordset.Plan.Columns.Count > 1
+        && _ordinal > 0
+        && Recordset.RecordsetType == 2;
+
+    private CallResult FieldType()
+    {
+        if (IsStandaloneAllNullIIf)
+        {
+            // evidence/r-q120-dao-field-info-and-querydef-fields/field-info-expr-agg-join-{accdb,mdb}:
+            // standalone constant-condition all-Null IIf(True, Null, Null) reports Type = 0, Size = 0, Attributes = 1 across 2/4/8.
+            return Int16(0);
+        }
+        if (IsMultiColDynasetAllNullIIf)
+        {
+            // evidence/r-q120-dao-field-info-and-querydef-fields/field-info-expr-agg-join-{accdb,mdb}:
+            // multi-column Dynaset constant-condition all-Null IIf reports Field.Type = 9 (Size = 0, Attributes = 1).
+            return Int16(9);
+        }
+        return Recordset.Cursor.FieldType(_ordinal, out string? open) is int type
+            ? Int16(type)
+            : CallResult.Fail(Failure.NotModelled(open ?? "NotModelled.ExpressionFieldType", $"Field.Type of the column {Column.Name}"));
+    }
 
     /// <summary>
     /// Size: reads <see cref="ResultColumn.Size"/> when Sql provides it (base columns, GROUP BY keys, aggregates,
@@ -8921,6 +8950,10 @@ internal sealed unsafe class SelectFieldObject : DaoObject
     /// </summary>
     private CallResult Size()
     {
+        if (IsStandaloneAllNullIIf || IsMultiColDynasetAllNullIIf)
+        {
+            return Int32(0);
+        }
         if (Column.Size is int s)
         {
             return Int32(s);
@@ -8984,11 +9017,12 @@ internal sealed unsafe class SelectFieldObject : DaoObject
             }
             return type switch
             {
+                0 => Int32(0),
                 3 => Int32(2),
                 4 => Int32(4),
                 5 or 7 or 8 or 16 => Int32(8),
                 9 or 10 => Int32(0),
-                20 => Int32(16),
+                15 or 20 => Int32(16),
                 26 => Int32(42),
                 _ => CallResult.Fail(Failure.NotModelled("NotModelled.FieldSize.ExpressionType", $"Field.Size of an expression column of DAO type {type} ({Column.Name}: not recorded)")),
             };
@@ -8999,12 +9033,17 @@ internal sealed unsafe class SelectFieldObject : DaoObject
             {
                 return CallResult.Fail(Failure.NotModelled(open ?? "NotModelled.FieldSize", $"Field.Size of the union column {Column.Name}, whose type is not identified"));
             }
-            if (unionType == 10)
+            return unionType switch
             {
-                // r-q74-lab-ready-gate BUG-HRV-017: UNION dbText (10) columns report Size = 255.
-                return Int32(255);
-            }
-            return CallResult.Fail(Failure.NotModelled("NotModelled.FieldSize", $"Field.Size of union column {Column.Name} of DAO type {unionType}"));
+                1 or 2 => Int32(1),
+                3 => Int32(2),
+                4 or 6 => Int32(4),
+                5 or 7 or 8 => Int32(8),
+                // r-q74-lab-ready-gate BUG-HRV-017, r-q120-dao-field-info-and-querydef-fields/field-info-base-{accdb,mdb}:
+                // UNION dbText (10) columns report Size = 255.
+                10 => Int32(255),
+                _ => CallResult.Fail(Failure.NotModelled("NotModelled.FieldSize", $"Field.Size of union column {Column.Name} of DAO type {unionType}")),
+            };
         }
         return CallResult.Fail(Failure.NotModelled("NotModelled.FieldSize", $"Field.Size of the computed column {Column.Name}"));
     }
@@ -9018,25 +9057,16 @@ internal sealed unsafe class SelectFieldObject : DaoObject
     /// so dbUpdatableField cannot drift from DataUpdatable). Returns null on success with <paramref name="updatable"/>
     /// set, or the named refusal when no retained record decides it.
     /// </summary>
-    private CallResult? TryDataUpdatable(out bool updatable, bool allowAutoNumber = false)
+    private CallResult? TryDataUpdatable(out bool updatable)
     {
         updatable = false;
-        if (Column.SourceColumn?.Column is { CalculatedResultType: not null })
-        {
-            return CallResult.Fail(Failure.NotModelled("NotModelled.FieldDataUpdatable.CalculatedColumn", $"Field.DataUpdatable of the calculated column {Column.Name} (not recorded)"));
-        }
         if (Recordset.Database.InheritedWritable)
         {
             return DatabaseObject.InheritedWriteRefusal("SELECT Field.DataUpdatable");
         }
-        if (Recordset.Database.ReadOnly || (Recordset.Options & 4) != 0)
-        {
-            updatable = false;
-            return null;
-        }
-        // Snapshot / ForwardOnly cursors on base columns report DataUpdatable = False and Attributes 1/2
-        // even on writable databases (r-fix-cursor-dao/updatable-members-rw #28-#41, r-fix-wire-ado/create-param #1219-#1279).
-        if (Column.Origin == ColumnOrigin.BaseColumn && Recordset.Cursor.Kind is ResultKind.Snapshot or ResultKind.ForwardOnly)
+        if (Recordset.Database.ReadOnly
+            || (Recordset.Options & 4) != 0
+            || Recordset.Cursor.Kind is ResultKind.Snapshot or ResultKind.ForwardOnly)
         {
             updatable = false;
             return null;
@@ -9045,85 +9075,78 @@ internal sealed unsafe class SelectFieldObject : DaoObject
         {
             return CallResult.Fail(Failure.NotModelled(open ?? "NotModelled.FieldDataUpdatable", $"Field.DataUpdatable of the column {Column.Name}"));
         }
-        if (!allowAutoNumber && result && Column.SourceColumn?.Column is { IsAutoNumber: true })
-        {
-            return CallResult.Fail(Failure.NotModelled("NotModelled.FieldDataUpdatable.AutoNumber", $"Field.DataUpdatable of the AutoNumber column {Column.Name} on a writable open (not recorded)"));
-        }
         updatable = result;
         return null;
     }
 
     /// <summary>
-    /// DataUpdatable (R-CURSOR-1 CUR-PROV): False on a read-only database (r-def-cursor-dao/prov-alias-fields-metadata,
-    /// query-field-metadata-aggregates, query-field-metadata-expressions); on a writable open, the SQL cursor's
-    /// <see cref="SelectCursor.FieldDataUpdatable"/>, or named when no retained record decides it. Calculated columns
-    /// on a writable open are not recorded and are refused by name.
+    /// DataUpdatable (R-CURSOR-1 CUR-PROV): False on a read-only database, Snapshot (4), or ForwardOnly (8); on a
+    /// writable Dynaset, the SQL cursor's <see cref="SelectCursor.FieldDataUpdatable"/> (including AutoNumber and ACCDB
+    /// calculated columns per <c>evidence/r-q120-dao-field-info-and-querydef-fields/*</c>), or named when unrecorded.
     /// </summary>
-    private CallResult DataUpdatable() => TryDataUpdatable(out bool updatable, allowAutoNumber: true) ?? Bool(updatable);
+    private CallResult DataUpdatable() => TryDataUpdatable(out bool updatable) ?? Bool(updatable);
 
     /// <summary>
-    /// Attributes (FieldAttributeEnum; R-CURSOR-1 CUR-PROV):
+    /// Attributes (FieldAttributeEnum; R-CURSOR-1 CUR-PROV, <c>evidence/r-q120-dao-field-info-and-querydef-fields/*</c>):
     /// <list type="bullet">
-    /// <item>BaseColumn and GroupKey: <see cref="ColumnFacts.Attributes"/> of the base table's column with this field's
-    /// DataUpdatable bit (dbFixedField 1 / dbVariableField 2, plus dbUpdatableField 32 when updatable; r-def-cursor-dao/
-    /// prov-alias-fields-metadata, prov-distinct-distinctrow-plain, prov-aggregate-groupby, prov-union-crosstab,
-    /// recordset-field-properties, r-fix-cursor-dao/field-metadata-rw, prov-sources-errors-per-call, r-def-expr-sql/
-    /// str-memo-versus-text-expressions).</item>
-    /// <item>Expression: dbFixedField 1 for recorded fixed types 3, 4, 5, 7, 8, 20 and Null-literal/operator 9
-    /// (<see cref="ColumnTypeRule.NullAtOpen"/>; r-def-cursor-dao/query-field-metadata-expressions 7a9ed77bec.a1 call 173),
-    /// dbVariableField 2 for Text 10 and BigInt 16, and dbVariableField 2 on ACCDB Snapshot (4) for <c>IIf</c>
-    /// expression projections of GUID 15, Binary/VarBinary/LongBinary 9 (<see cref="ColumnTypeRule.Bound"/> with null
-    /// SourceTable/SourceField), and DateTime2 26 (evidence/r-q104-ready-gate/dao-recordcount-fetchfailure-and-fieldtype-edges-accdb-mdb
-    /// db321fee93.a1 calls 201-251; r-def-cursor-dao/prov-alias-fields-metadata, recordset-field-properties,
-    /// r-fix-cursor-dao/field-metadata-rw, r-expr-1b/meta-conversion-field-types, meta-memo-functions,
-    /// meta-text-function-field-types, r-def-expr-sql/str-memo-versus-text-expressions).</item>
-    /// <item>Aggregate: 1 for recorded types 3, 4, 7, 8 and 2 for Text 10 (r-def-cursor-dao/query-field-metadata-aggregates,
-    /// prov-aggregate-groupby, prov-union-crosstab, r-fix-cursor-dao/field-metadata-rw, prov-sources-errors-per-call).</item>
-    /// <item>Union: 1 for recorded Long 4 (r-def-cursor-dao/prov-union-crosstab, r-fix-cursor-dao/prov-sources-errors-per-call).</item>
+    /// <item>BaseColumn, GroupKey, and DerivedColumn over a base column: <see cref="ColumnFacts.Attributes"/> (or
+    /// calculated-column result-type fixed/variable bits) ORed with <c>dbUpdatableField</c> (32) when updatable.</item>
+    /// <item>Expression, Aggregate, Union, and non-base DerivedColumn: <c>dbFixedField</c> (1) for fixed types
+    /// {0, 1, 2, 3, 4, 5, 6, 7, 8, 20} and <c>NullAtOpen</c> Binary (9); <c>dbVariableField</c> (2) for bound Binary (9)
+    /// and variable types {10, 11, 12, 15, 16, 26}.</item>
     /// </list>
-    /// Any other origin or unrecorded type is refused by name.
     /// </summary>
     private CallResult Attributes()
     {
         switch (Column.Origin)
         {
-            case ColumnOrigin.BaseColumn or ColumnOrigin.GroupKey when Column.SourceColumn is { } sc:
+            case ColumnOrigin.BaseColumn or ColumnOrigin.GroupKey or ColumnOrigin.DerivedColumn when Column.UnderlyingSourceColumn() is { } sc:
                 {
                     if (TryDataUpdatable(out bool updatable) is { } refused)
                     {
                         return refused;
                     }
+                    if (sc.Column.CalculatedResultType is byte calcType)
+                    {
+                        return Int32(QueryFieldObject.CalculatedFieldAttributes(calcType, updatable));
+                    }
                     return ColumnFacts.Attributes(sc.Column, updatable) is int attributes
                         ? Int32(attributes)
-                        : CallResult.Fail(Failure.NotModelled("NotModelled.FieldAttributes", $"Field.Attributes of the column {Column.Name} (calculated, auto-GUID or hyperlink: not recorded)"));
+                        : CallResult.Fail(Failure.NotModelled("NotModelled.FieldAttributes", $"Field.Attributes of the column {Column.Name} (auto-GUID or hyperlink: not recorded)"));
+                }
+            case ColumnOrigin.DerivedColumn:
+                {
+                    if (Recordset.Cursor.FieldType(_ordinal, out string? open) is not int type)
+                    {
+                        return CallResult.Fail(Failure.NotModelled(open ?? "NotModelled.FieldAttributes.FieldType", $"Field.Attributes of the derived column {Column.Name}, whose type is not identified"));
+                    }
+                    return type == 4
+                        ? Int32(1)
+                        : CallResult.Fail(Failure.NotModelled("NotModelled.FieldAttributes.ColumnOrigin", $"Field.Attributes of a derived column of DAO type {type} ({Column.Name}: not recorded)"));
                 }
             case ColumnOrigin.Expression:
             case ColumnOrigin.GroupKey when Column.IsGroupExpressionKey:
                 {
+                    if (IsStandaloneAllNullIIf || IsMultiColDynasetAllNullIIf)
+                    {
+                        return Int32(1);
+                    }
                     if (Recordset.Cursor.FieldType(_ordinal, out string? open) is not int type)
                     {
                         return CallResult.Fail(Failure.NotModelled(open ?? "NotModelled.FieldAttributes.FieldType", $"Field.Attributes of the expression column {Column.Name}, whose type is not identified"));
                     }
-                    bool isRecordedAccdbSnapshotIIf = Column.Origin == ColumnOrigin.Expression
-                        && !Column.IsScalarSubquery
-                        && !Recordset.IsMdb
-                        && Recordset.RecordsetType == 4
-                        && Column.SourceTable is null
-                        && Column.SourceField is null;
                     return type switch
                     {
-                        3 or 4 or 5 or 7 or 8 or 20 => Int32(1),
-                        // r-def-cursor-dao/query-field-metadata-expressions (7a9ed77bec.a1 call 173): Null-literal/operator
-                        // expression (TypeRule == NullAtOpen, Field.Type 9) has Attributes = 1 (dbFixedField).
+                        0 or 3 or 4 or 5 or 7 or 8 or 20 => Int32(1),
+                        // r-def-cursor-dao/query-field-metadata-expressions (7a9ed77bec.a1 call 173),
+                        // r-q120-dao-field-info-and-querydef-fields/field-info-expr-agg-join-{accdb,mdb}:
+                        // Null-literal/operator expression (TypeRule == NullAtOpen, Field.Type 9) has Attributes = 1 (dbFixedField).
                         9 when Column.TypeRule == ColumnTypeRule.NullAtOpen => Int32(1),
-                        // evidence/r-q104-ready-gate/dao-recordcount-fetchfailure-and-fieldtype-edges-accdb-mdb (db321fee93.a1
-                        // calls 201-251): ACCDB Snapshot (4) IIf expression projections of GUID (15), Binary/VarBinary/LongBinary
-                        // (9, TypeRule == Bound, SourceTable/SourceField == null, excluding LiteralKind.Bytes "" and single-col
-                        // Switch), BigInt (16), and DateTime2 (26) report Attributes = 2 (dbVariableField), while Dec18 -> Double (7)
-                        // reports Attributes = 1 (dbFixedField).
-                        9 when Column.TypeRule == ColumnTypeRule.Bound && isRecordedAccdbSnapshotIIf => Int32(2),
-                        15 or 26 when isRecordedAccdbSnapshotIIf => Int32(2),
-                        10 or 16 => Int32(2),
+                        // r-q104-ready-gate/dao-recordcount-fetchfailure-and-fieldtype-edges-accdb-mdb,
+                        // r-q120-dao-field-info-and-querydef-fields/field-info-base-{accdb,mdb}, field-info-expr-agg-join-{accdb,mdb}:
+                        // bound Binary (0xFF literal or IIf over Binary/OLE) and GUID/Text/BigInt/DateTime2 report Attributes = 2.
+                        9 when Column.TypeRule == ColumnTypeRule.Bound => Int32(2),
+                        10 or 15 or 16 or 26 => Int32(2),
                         _ => CallResult.Fail(Failure.NotModelled("NotModelled.FieldAttributes.ExpressionType", $"Field.Attributes of an expression column of DAO type {type} ({Column.Name}: not recorded)")),
                     };
                 }
@@ -9135,7 +9158,7 @@ internal sealed unsafe class SelectFieldObject : DaoObject
                     }
                     return type switch
                     {
-                        3 or 4 or 7 or 8 or 20 => Int32(1),
+                        3 or 4 or 5 or 6 or 7 or 8 or 20 => Int32(1),
                         10 or 16 or 26 => Int32(2),
                         _ => CallResult.Fail(Failure.NotModelled("NotModelled.FieldAttributes.AggregateType", $"Field.Attributes of an aggregate column of DAO type {type} ({Column.Name}: not recorded)")),
                     };
@@ -9148,7 +9171,8 @@ internal sealed unsafe class SelectFieldObject : DaoObject
                     }
                     return type switch
                     {
-                        4 => Int32(1),
+                        1 or 2 or 3 or 4 or 5 or 6 or 7 or 8 or 20 => Int32(1),
+                        10 => Int32(2),
                         _ => CallResult.Fail(Failure.NotModelled("NotModelled.FieldAttributes.UnionType", $"Field.Attributes of a union column of DAO type {type} ({Column.Name}: not recorded)")),
                     };
                 }
@@ -9162,72 +9186,44 @@ internal sealed unsafe class SelectFieldObject : DaoObject
     }
 
     /// <summary>
-    /// Required (R-CURSOR-1 CUR-PROV): False for expressions, aggregates and union columns (r-def-cursor-dao/
-    /// prov-alias-fields-metadata, query-field-metadata-aggregates, query-field-metadata-expressions,
-    /// prov-aggregate-groupby, prov-union-crosstab, recordset-field-properties, r-fix-cursor-dao/field-metadata-rw,
-    /// prov-sources-errors-per-call). For a BaseColumn or GroupKey, reads the base column's stored Required property
-    /// through the catalog's property blob: False when unset or False (all retained records); refused by name when the
-    /// base column stores Required True (no retained record reads Required on a query recordset over a Required column).
+    /// Required (R-CURSOR-1 CUR-PROV; <c>evidence/r-q120-dao-field-info-and-querydef-fields/*</c>):
+    /// False for expressions, aggregates, union columns, and non-base derived columns; for a BaseColumn, GroupKey, or
+    /// base-backed DerivedColumn, reads the base column's stored Required property through the catalog's property blob.
     /// </summary>
     private CallResult Required()
     {
-        switch (Column.Origin)
+        if (Column.UnderlyingSourceColumn() is { } sc)
         {
-            case ColumnOrigin.BaseColumn or ColumnOrigin.GroupKey when Column.SourceColumn is { } sc:
-                {
-                    if (!Recordset.TryTableBlob(sc.TableName, out PropertyBlob? blob, out string? blobFailure))
-                    {
-                        return CallResult.Fail(Failure.NotModelled("NotModelled.FieldRequired.PropertyBlob", $"Field.Required of {Column.Name} when table {sc.TableName}'s property blob cannot be read: {blobFailure}"));
-                    }
-                    CallResult stored = ColumnFacts.Stored(blob, sc.Column, "Required", Bool(false));
-                    if (stored.Failure is not null)
-                    {
-                        return stored;
-                    }
-                    return stored.HasScalar && (VarType)stored.Scalar.Vt == VarType.Bool && stored.Scalar.Int64 == 0
-                        ? Bool(false)
-                        : CallResult.Fail(Failure.NotModelled("NotModelled.FieldRequired.RequiredBaseColumn", $"Field.Required of query column {Column.Name} over Required base column {sc.TableName}.{sc.Column.Name} (not recorded)"));
-                }
-            case ColumnOrigin.Expression or ColumnOrigin.Aggregate or ColumnOrigin.Union:
-                return Bool(false);
-            default:
-                return CallResult.Fail(Failure.NotModelled("NotModelled.FieldRequired.ColumnOrigin", $"Field.Required of a {Column.Origin} column ({Column.Name}: not recorded)"));
+            if (!Recordset.TryTableBlob(sc.TableName, out PropertyBlob? blob, out string? blobFailure))
+            {
+                return CallResult.Fail(Failure.NotModelled("NotModelled.FieldRequired.PropertyBlob", $"Field.Required of {Column.Name} when table {sc.TableName}'s property blob cannot be read: {blobFailure}"));
+            }
+            return ColumnFacts.Stored(blob, sc.Column, "Required", Bool(false));
         }
+        return Column.Origin is ColumnOrigin.Expression or ColumnOrigin.Aggregate or ColumnOrigin.Union or ColumnOrigin.DerivedColumn
+            ? Bool(false)
+            : CallResult.Fail(Failure.NotModelled("NotModelled.FieldRequired.ColumnOrigin", $"Field.Required of a {Column.Origin} column ({Column.Name}: not recorded)"));
     }
 
     /// <summary>
-    /// Properties (R-DAO-1 DAO-PROP; r-def-cursor-dao/recordset-field-properties, r-fix-cursor-dao/field-metadata-rw):
-    /// the 24 built-in properties in ACE's TableDef/Recordset field order (Inherited False; Value, Precision and Scale
-    /// taking the field's own DAO type), on the dynaset base-column and single-column-expression shapes those two
-    /// records enumerate. Any cursor type, column kind, stored column property, or property value those records do not
-    /// decide is refused by name.
+    /// Properties (R-DAO-1 DAO-PROP; r-def-cursor-dao/recordset-field-properties, r-fix-cursor-dao/field-metadata-rw,
+    /// r-q120-dao-field-info-and-querydef-fields/field-properties-{accdb,mdb}, field-info-calculated-accdb):
+    /// the 24 built-in properties in ACE's TableDef/Recordset field order (plus stored properties such as
+    /// <c>ResultType</c> on ACCDB calculated columns) across Dynaset (2), Snapshot (4), and ForwardOnly (8), ACCDB and
+    /// Jet 4 MDB, writable and read-only.
     /// </summary>
     private CallResult PropertiesCollection()
     {
-        if (Recordset.RecordsetType is not (2 or 4))
+        if (Recordset.RecordsetType is not (2 or 4 or 8))
         {
-            return CallResult.Fail(Failure.NotModelled("NotModelled.FieldProperties.CursorType", $"Field.Properties on a type {Recordset.RecordsetType} query recordset (only dynaset and snapshot are recorded)"));
+            return CallResult.Fail(Failure.NotModelled("NotModelled.FieldProperties.CursorType", $"Field.Properties on a type {Recordset.RecordsetType} query recordset (only dynaset, snapshot and forward-only are recorded)"));
         }
-        bool isBase = Column.Origin == ColumnOrigin.BaseColumn && Column.SourceColumn is not null;
-        // evidence/r-par-1/create-fold 5441f0887c.a1 call 825 and evidence/r-par-1/create-fold2 d4013c5c6f.a1 call 726:
-        // writable ACCDB snapshot base columns expose Field.Properties (Precision/Scale; DecimalPlaces -> 3270).
-        // Writable MDB snapshot base columns remain unrecorded and refused by name.
-        if (Recordset.RecordsetType == 4 && !Recordset.Database.ReadOnly && isBase && Recordset.IsMdb)
-        {
-            return CallResult.Fail(Failure.NotModelled("NotModelled.FieldProperties.CursorType", $"Field.Properties on a writable-database MDB snapshot base column ({Column.Name}: not recorded)"));
-        }
-        bool isSingleColumnExpr = Column.Origin == ColumnOrigin.Expression
-            && Column.SourceTable is { Length: > 0 }
-            && Column.SourceField is { Length: > 0 };
-        bool isSnapshotMeta = Recordset.RecordsetType == 4 && (
-            isBase
-            || isSingleColumnExpr
-            || (Column.Origin == ColumnOrigin.Expression && Column.IsScalarSubquery)
-            || (Column.Origin == ColumnOrigin.GroupKey && !Column.IsGroupExpressionKey)
-            || (Column.Origin == ColumnOrigin.DerivedColumn && Column.SourceTable == "" && Column.SourceField == "")
-            || Column.Origin == ColumnOrigin.Aggregate
-            || Column.Origin == ColumnOrigin.Union);
-        if (Recordset.RecordsetType == 2 ? (!isBase && !isSingleColumnExpr) : !isSnapshotMeta)
+        bool isRecordedOrigin = Column.Origin is ColumnOrigin.BaseColumn or ColumnOrigin.GroupKey
+            or ColumnOrigin.Expression or ColumnOrigin.Aggregate or ColumnOrigin.Union
+            // r-sql-1/eq-cross-type call 48: Snapshot SELECT DISTINCT over derived UNION (SourceTable/SourceField = "").
+            || (Recordset.RecordsetType == 4 && Column.Origin == ColumnOrigin.DerivedColumn
+                && Column.SourceTable == "" && Column.SourceField == "");
+        if (!isRecordedOrigin)
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.FieldProperties.ColumnOrigin", $"Field.Properties of a {Column.Origin} column ({Column.Name}: not recorded)"));
         }
@@ -9235,27 +9231,53 @@ internal sealed unsafe class SelectFieldObject : DaoObject
         {
             return CallResult.Fail(Failure.NotModelled(typeOpen ?? "NotModelled.FieldProperties.FieldType", $"Field.Properties of the column {Column.Name}, whose type is not identified"));
         }
-        if (Column.SourceColumn is { } sc)
+        PropertyMap? calculatedStoredMap = null;
+        if (Column.UnderlyingSourceColumn() is { } sc)
         {
             if (sc.Column.CalculatedResultType is not null)
             {
-                return CallResult.Fail(Failure.NotModelled("NotModelled.FieldProperties.CalculatedColumn", $"Field.Properties of the calculated column {Column.Name} (not recorded)"));
+                // evidence/r-q120-dao-field-info-and-querydef-fields/field-info-calculated-accdb call 124:
+                // ACCDB writable Dynaset calculated Text column (C_text) exposes 25 properties (24 built-ins + ResultType).
+                if (Recordset.IsMdb || Recordset.RecordsetType != 2 || Recordset.Database.ReadOnly || fieldType != 10)
+                {
+                    return CallResult.Fail(Failure.NotModelled(
+                        "NotModelled.FieldProperties.CalculatedColumn",
+                        $"Field.Properties of calculated column {Column.Name} (type {fieldType}) on {(Recordset.IsMdb ? "MDB" : "ACCDB")} type {Recordset.RecordsetType} (not recorded)"));
+                }
+                if (!Recordset.TryTableBlob(sc.TableName, out PropertyBlob? calcBlob, out string? calcBlobFailure))
+                {
+                    return CallResult.Fail(Failure.NotModelled("NotModelled.FieldProperties.PropertyBlob", $"Field.Properties of {Column.Name} when table {sc.TableName}'s property blob cannot be read: {calcBlobFailure}"));
+                }
+                calculatedStoredMap = calcBlob?.Map(PropertySectionKind.ColumnValues, sc.Column.Name);
             }
-            bool allowDefaultRequiredFalse = !Recordset.IsMdb
-                && Recordset.RecordsetType == 4
-                && Column.Origin == ColumnOrigin.BaseColumn;
-            if (HasStoredColumnProperties(sc.TableName, sc.Column.Name, allowDefaultRequiredFalse) is { } refused)
+            else
             {
-                return refused;
+                bool allowDefaultRequiredFalse = Recordset.RecordsetType == 4 && Column.Origin == ColumnOrigin.BaseColumn;
+                if (HasStoredColumnProperties(sc.TableName, sc.Column.Name, allowDefaultRequiredFalse) is { } refused)
+                {
+                    return refused;
+                }
             }
         }
-        else if (isSingleColumnExpr && HasStoredColumnProperties(Column.SourceTable!, Column.SourceField!) is { } refused)
+        else if (Column.Origin == ColumnOrigin.Expression
+            && Column.SourceTable is { Length: > 0 } st
+            && Column.SourceField is { Length: > 0 } sf
+            && HasStoredColumnProperties(st, sf) is { } refused)
         {
             return refused;
         }
+        PropertySpec[] builtIns = BuildPropertySpecs((short)fieldType);
+        PropertySpec[] specs = BuiltInProperties.With(builtIns, calculatedStoredMap);
+        if (calculatedStoredMap is not null
+            && specs.Skip(builtIns.Length).Any(static s => !string.Equals(s.Name, "ResultType", StringComparison.OrdinalIgnoreCase)))
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.FieldProperties.CalculatedColumn",
+                $"Field.Properties of calculated column {Column.Name} with extra stored column properties (not recorded)"));
+        }
         return PropertiesObject.CachedResult(
             ref _properties,
-            () => new PropertiesObject(this, BuildPropertySpecs((short)fieldType), holdsOwner: true, onOwnerReleased: ClearPropertiesCache));
+            () => new PropertiesObject(this, specs, holdsOwner: true, onOwnerReleased: ClearPropertiesCache));
     }
 
     private void ClearPropertiesCache(PropertiesObject properties)
@@ -9328,15 +9350,13 @@ internal sealed unsafe class SelectFieldObject : DaoObject
             PropertySpec.BuiltIn("ValidateOnSet", Boolean, owner => Live(owner, f => f.GetValidateOnSet())),
             PropertySpec.BuiltIn("DataUpdatable", Boolean),
             PropertySpec.BuiltIn("ForeignName", Memo, owner => Live(owner, f => f.Fail(3219, DaoErrors.InvalidOperation))),
-            PropertySpec.BuiltIn("DefaultValue", Memo, owner => Live(owner, _ => Text(""))),
-            PropertySpec.BuiltIn("ValidationRule", Memo, owner => Live(owner, _ => Text(""))),
-            PropertySpec.BuiltIn("ValidationText", Memo, owner => Live(owner, _ => Text(""))),
+            PropertySpec.BuiltIn("DefaultValue", Memo, owner => Live(owner, f => f.DirectColumnProperty("DefaultValue", Text("")))),
+            PropertySpec.BuiltIn("ValidationRule", Memo, owner => Live(owner, f => f.DirectColumnProperty("ValidationRule", Text(""), allowStored: false))),
+            PropertySpec.BuiltIn("ValidationText", Memo, owner => Live(owner, f => f.DirectColumnProperty("ValidationText", Text(""), allowStored: false))),
             PropertySpec.BuiltIn("Required", Boolean),
-            PropertySpec.BuiltIn("AllowZeroLength", Boolean, owner => Live(owner, _ => Bool(false))),
-            PropertySpec.BuiltIn("AppendOnly", Boolean, owner => Live(owner, f => fieldType != Memo
-                ? Bool(false)
-                : CallResult.Fail(Failure.NotModelled("NotModelled.FieldProperties.AppendOnly", $"Field.Properties(\"AppendOnly\") of Memo query column {f.Column.Name} (not recorded)")))),
-            PropertySpec.BuiltIn("Expression", Memo, owner => Live(owner, _ => Text(""))),
+            PropertySpec.BuiltIn("AllowZeroLength", Boolean, owner => Live(owner, f => f.DirectColumnProperty("AllowZeroLength", Bool(false)))),
+            PropertySpec.BuiltIn("AppendOnly", Boolean, owner => Live(owner, f => f.PropertyAppendOnly(fieldType))),
+            PropertySpec.BuiltIn("Expression", Memo, owner => Live(owner, f => f.DirectColumnProperty("Expression", Text("")))),
             PropertySpec.BuiltIn("FieldSize", Long),
             PropertySpec.BuiltIn("OriginalValue", Long, owner => Live(owner, f => f.Fail(3251, DaoErrors.NotSupportedForType))),
             PropertySpec.BuiltIn("VisibleValue", Long, owner => Live(owner, f => f.Fail(3251, DaoErrors.NotSupportedForType))),
@@ -9380,7 +9400,7 @@ internal sealed unsafe class SelectFieldObject : DaoObject
                 "NotModelled.FieldProperties.AppendOnly",
                 $"Field.AppendOnly of Memo column {Column.Name} (not recorded)"));
         }
-        return DirectUnsetColumnProperty("AppendOnly", Bool(false));
+        return DirectColumnProperty("AppendOnly", Bool(false));
     }
 
     private CallResult GetValidateOnSet()
@@ -9412,25 +9432,44 @@ internal sealed unsafe class SelectFieldObject : DaoObject
         return CallResult.Nothing;
     }
 
-    private CallResult DirectUnsetColumnProperty(string member, CallResult unset)
+    private CallResult PropertyAppendOnly(short fieldType)
     {
-        if (Column.SourceColumn is { } sc)
+        if (fieldType != 12)
         {
-            if (sc.Column.CalculatedResultType is not null)
+            return Bool(false);
+        }
+        // evidence/r-q120-dao-field-info-and-querydef-fields/field-properties-{accdb,mdb}:
+        // non-AppendOnly Memo base column Field.Properties("AppendOnly") returns False across cursors 2, 4, 8.
+        if (Column.UnderlyingSourceColumn() is { } sc
+            && Recordset.TryTableBlob(sc.TableName, out PropertyBlob? blob, out _)
+            && !ColumnFacts.IsAppendOnly(blob, sc.Column))
+        {
+            return Bool(false);
+        }
+        return CallResult.Fail(Failure.NotModelled(
+            "NotModelled.FieldProperties.AppendOnly",
+            $"Field.Properties(\"AppendOnly\") of Memo query column {Column.Name} (not recorded)"));
+    }
+
+    private CallResult DirectColumnProperty(string member, CallResult unset, bool allowStored = true)
+    {
+        if (Column.UnderlyingSourceColumn() is { } sc)
+        {
+            if (!Recordset.TryTableBlob(sc.TableName, out PropertyBlob? blob, out string? blobFailure))
             {
                 return CallResult.Fail(Failure.NotModelled(
-                    "NotModelled.FieldProperties.CalculatedColumn",
-                    $"Field.{member} of the calculated column {Column.Name} (not recorded)"));
+                    "NotModelled.FieldProperties.PropertyBlob",
+                    $"Field.{member} of {Column.Name} when table {sc.TableName}'s property blob cannot be read: {blobFailure}"));
             }
-            if (HasStoredColumnProperties(sc.TableName, sc.Column.Name) is { } refused)
+            if (!allowStored
+                && blob?.Map(PropertySectionKind.ColumnValues, sc.Column.Name)?.Properties
+                    .Any(p => string.Equals(p.Name, member, StringComparison.OrdinalIgnoreCase)) == true)
             {
-                return refused;
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.FieldProperties.StoredColumnProperties",
+                    $"Field.{member} of query column {Column.Name} whose source column {sc.TableName}.{sc.Column.Name} stores {member} (not recorded)"));
             }
-        }
-        else if (Column.SourceTable is { Length: > 0 } st && Column.SourceField is { Length: > 0 } sf
-            && HasStoredColumnProperties(st, sf) is { } refused)
-        {
-            return refused;
+            return ColumnFacts.Stored(blob, sc.Column, member, unset);
         }
         return unset;
     }
@@ -9526,9 +9565,20 @@ internal sealed unsafe class SelectFieldObject : DaoObject
                 return Int16(1033);
             }
         }
-        if (!Recordset.HasGroupBy && Column.Origin == ColumnOrigin.Aggregate)
+        if (Column.SourceColumn is { Column.CalculatedResultType: not null } calcSc
+            && !Recordset.IsMdb
+            && Recordset.RecordsetType == 2
+            && !Recordset.Database.ReadOnly
+            && fieldType == 10
+            && (ushort)calcSc.Column.TypeInfo == 0)
         {
-            if (Recordset.RecordsetType == 4)
+            // evidence/r-q120-dao-field-info-and-querydef-fields/field-info-calculated-accdb call 124[22]:
+            // ACCDB writable Dynaset calculated Text column with neutral TypeInfo (0) reports Precision = VT_I2 0.
+            return Int16(0);
+        }
+        if (!Recordset.HasGroupBy && Column.Origin == ColumnOrigin.Aggregate && !Recordset.Plan.IsSoleUnfilteredSingleTableCount)
+        {
+            if (Recordset.RecordsetType is 2 or 4 or 8)
             {
                 return Fail(3021, DaoErrors.NoCurrentRecord);
             }
@@ -9604,9 +9654,9 @@ internal sealed unsafe class SelectFieldObject : DaoObject
                 return Int16(0);
             }
         }
-        if (!Recordset.HasGroupBy && Column.Origin == ColumnOrigin.Aggregate)
+        if (!Recordset.HasGroupBy && Column.Origin == ColumnOrigin.Aggregate && !Recordset.Plan.IsSoleUnfilteredSingleTableCount)
         {
-            if (Recordset.RecordsetType == 4)
+            if (Recordset.RecordsetType is 2 or 4 or 8)
             {
                 return Fail(3021, DaoErrors.NoCurrentRecord);
             }
@@ -9644,7 +9694,7 @@ internal sealed unsafe class SelectFieldObject : DaoObject
 
     private CallResult SourceTable()
     {
-        if (Column.SourceTable is { } table)
+        if (Column.DaoSourceTable is { } table)
         {
             return Text(table);
         }
