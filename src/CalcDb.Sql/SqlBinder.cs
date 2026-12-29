@@ -78,6 +78,15 @@ public interface ISqlDatabase
     /// <paramref name="name"/> is not a linked table (II-14 §18, R-LINK-1, BUG-CRB-042).
     /// </summary>
     SqlFailure? TryResolveLinkedTableFailure(string name) => null;
+
+    /// <summary>
+    /// Optional monotonic catalog schema generation incremented after DDL changes so <see cref="Planning.PreparedPlanCache"/>
+    /// invalidates stale cached plans cleanly (W-14 Phase 4, II-11 §32).
+    /// </summary>
+    long SchemaGeneration => PlanCache?.CurrentSchemaGeneration ?? 0;
+
+    /// <summary>Optional session-scoped bounded LRU <see cref="Planning.PreparedPlanCache"/> for this database host.</summary>
+    Planning.PreparedPlanCache? PlanCache => null;
 }
 
 /// <summary>One FROM source occurrence (II-11 §2: each occurrence is its own slot, even for one table twice).</summary>
@@ -1088,6 +1097,9 @@ public sealed class BoundSelect : IDisposable
     /// <summary>Optional host extension context attached when binding this query (null for standalone behavior).</summary>
     public ExpressionHostContext? HostContext { get; }
 
+    /// <summary>Catalog schema generation observed when this query was bound (used by <c>PreparedPlanCache</c> to reject stale pre-DDL plans).</summary>
+    public long BoundSchemaGeneration { get; private set; }
+
     /// <summary>Query-level portability summary aggregated across all bound clauses, subqueries, and derived views (II-10 §22, RQ-EXPR-03).</summary>
     public PortabilityRequirements Portability { get; private set; } = PortabilityRequirements.Portable;
 
@@ -1839,6 +1851,7 @@ public sealed class BoundSelect : IDisposable
     {
         ExpressionHostContext? effectiveHostContext = hostContext ?? database.HostContext;
         var bound = new BoundSelect(syntax, database.Context, parameters, ownsSyntax: false, effectiveHostContext);
+        bound.BoundSchemaGeneration = database.SchemaGeneration;
         failure = new Binder(bound, syntax, database, allowRepeatedSingleSourceColumn: false).RunFromOnly();
         if (failure is not null)
         {
@@ -1870,6 +1883,7 @@ public sealed class BoundSelect : IDisposable
         ExpressionContext context = ansi92Like ? database.Context.WithAnsi92Like(true) : database.Context;
         ExpressionHostContext? effectiveHostContext = hostContext ?? database.HostContext;
         var bound = new BoundSelect(syntax, context, parameters, ownsSyntax, effectiveHostContext);
+        bound.BoundSchemaGeneration = database.SchemaGeneration;
         if (effectiveBindContext.RecursionDepth > SqlBindContext.MaxRecursionDepth)
         {
             failure = SqlFailure.Ace(SqlPhase.Bind, 3360, "Query is too complex.");

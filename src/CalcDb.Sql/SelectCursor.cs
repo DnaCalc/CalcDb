@@ -10,6 +10,7 @@ using CalcDb.Isam;
 using CalcDb.Isam.Edit;
 using CalcDb.Isam.Transactions;
 using CalcDb.Sql.Planning;
+using CalcDb.Sql.Specialization;
 using CalcDb.Sql.Spill;
 using CalcDb.Values;
 using CalcDb.Values.Scalar;
@@ -224,8 +225,27 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
     private SqlFailure? _stickyFetchFailure;
     private SqlFailure? _lastPausedWhereFailure;
     private bool _reachedEnd;
+    private bool _navigatedToEof;
+    private bool _disposed;
     private int _group = -1;
     private int _derivedRow = -1;
+
+    // Live K-PLAN diagnostic state (II-11 §32, T-SQL-82, W-14 Phase 4)
+    private readonly SqlExecutionOptions? _executionOptions;
+    private readonly long _openSchemaGeneration;
+    private readonly bool _executedIndexSeek;
+    private readonly string? _executedIndexSeekTable;
+    private readonly bool _executedIndexOnlyExtrema;
+    private readonly bool _executedGraceHashJoin;
+    private readonly bool _executedSpill;
+    private readonly PlanOperatorKind? _spilledOperatorKind;
+    private readonly long _spillTempWriteBytes;
+    private readonly long _spillTempReadBytes;
+    private readonly long _spillRunPartitionCount;
+    private readonly long _spillPeakOwnerBytes;
+    private PhysicalPlan? _installedPhysicalPlan;
+    private PlanExecutionTracker? _lazyPlanTracker;
+    private long _reportedOutputRows;
 
     /// <summary>Whether the open identified the row order of a join (used by joined UPDATE to guard duplicate-target ordering).</summary>
     internal bool JoinOrderIdentified { get; }
@@ -236,10 +256,253 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
     /// <summary>Whether <c>TOP n ... ORDER BY</c> expanded ties past the requested cutoff count.</summary>
     internal bool TopExpandedTies { get; }
 
+    /// <summary>
+    /// The unified W-14 <see cref="PhysicalPlan"/> attached to this cursor after <see cref="CaptureInstalledPlanDiagnostic"/>
+    /// has been called (null until lazily requested to keep hot-loop open overhead at zero).
+    /// </summary>
+    public PhysicalPlan? InstalledPhysicalPlan => _installedPhysicalPlan;
+
+    /// <summary>
+    /// Compiles (or retrieves from <paramref name="cache"/> / <see cref="ISqlDatabase.PlanCache"/>) the unified W-14
+    /// <see cref="PhysicalPlan"/> and captures a pre-execution <c>K-PLAN</c> <see cref="InstalledPlanDiagnostic"/>
+    /// (<see cref="InstalledPlanDiagnostic.HasExecuted"/> == <see langword="false"/>) without executing the query or
+    /// adding proprietary SQL syntax (II-11 §32, T-SQL-82, W-14 Phase 4).
+    /// </summary>
+    public static (PhysicalPlan Plan, InstalledPlanDiagnostic PreExecutionDiagnostic) ExplainPlan(
+        BoundSelect plan,
+        ISqlDatabase database,
+        ResultKind kind = ResultKind.Snapshot,
+        WorkloadFamily workloadFamily = WorkloadFamily.BulkSqlResidentOrSpilled,
+        PreparedPlanCache? cache = null)
+    {
+        ArgumentNullException.ThrowIfNull(plan);
+        ArgumentNullException.ThrowIfNull(database);
+        PreparedPlanCache? activeCache = cache ?? database.PlanCache;
+        if (activeCache is not null)
+        {
+            CachedQueryPlan cached = activeCache.GetOrPlan(plan, database, kind, workloadFamily);
+            return (cached.PhysicalPlan, cached.CapturePreExecutionDiagnostic());
+        }
+        LogicalPlan logical = LogicalPlanBuilder.Build(plan, database, kind);
+        OptimizedLogicalPlan optimized = LogicalOptimizer.Optimize(logical);
+        var selector = new AccessPathSelector();
+        long planGen = Math.Max(1L, plan.BoundSchemaGeneration > 0 ? plan.BoundSchemaGeneration : database.SchemaGeneration);
+        PhysicalPlan physical = selector.Plan(optimized, workloadFamily, planGeneration: planGen);
+        InstalledPlanDiagnostic preDiag = physical.Template.BeginExecution().CaptureSnapshot();
+        return (physical, preDiag);
+    }
+
+    /// <summary>
+    /// Captures a live <c>K-PLAN</c> <see cref="InstalledPlanDiagnostic"/> (<see cref="InstalledPlanDiagnostic.SchemaVersion"/> == 1)
+    /// describing the installed physical operators, logical/physical rewrite decisions, observed output rows, spill bytes/runs,
+    /// and honest runtime continuation events for this cursor execution (II-11 §32, T-SQL-82, T-EVID-38, W-14 Phase 4).
+    /// Never reports <see cref="InstalledPlanDiagnostic.ExecutedIndexSeek"/> as true when the cursor fell back to a table scan
+    /// or full B-tree index scan. On cursors without an external <see cref="SqlExecutionOptions.PlanTracker"/>,
+    /// <paramref name="workloadFamily"/> and <paramref name="cache"/> apply when the lazy tracker is first initialized;
+    /// subsequent calls on the same cursor return updated snapshots from that tracker.
+    /// </summary>
+    public InstalledPlanDiagnostic CaptureInstalledPlanDiagnostic(
+        WorkloadFamily workloadFamily = WorkloadFamily.BulkSqlResidentOrSpilled,
+        PreparedPlanCache? cache = null)
+    {
+        if (_executionOptions?.PlanTracker is { } externalTracker)
+        {
+            SyncLiveTrackerState(externalTracker, rootOperatorId: null);
+            return externalTracker.CaptureSnapshot();
+        }
+
+        if (_lazyPlanTracker is null)
+        {
+            PreparedPlanCache? activeCache = cache ?? _executionOptions?.PlanCache ?? _database.PlanCache;
+            long effectiveGen = _openSchemaGeneration > 0
+                ? _openSchemaGeneration
+                : (_plan.BoundSchemaGeneration > 0 ? _plan.BoundSchemaGeneration : _database.SchemaGeneration);
+            PhysicalPlan physical;
+            if (activeCache is not null)
+            {
+                // Gate 4 B-1: pass open-time SchemaGeneration so a pre-DDL cursor NEVER admits a stale plan under a post-DDL generation.
+                physical = activeCache.GetOrPlan(
+                    _plan,
+                    _database,
+                    Kind,
+                    workloadFamily,
+                    schemaGenerationOverride: effectiveGen > 0 ? effectiveGen : null).PhysicalPlan;
+            }
+            else
+            {
+                LogicalPlan logical = LogicalPlanBuilder.Build(_plan, _database, Kind);
+                OptimizedLogicalPlan optimized = LogicalOptimizer.Optimize(logical);
+                var selector = new AccessPathSelector();
+                physical = selector.Plan(optimized, workloadFamily, planGeneration: Math.Max(1L, effectiveGen));
+            }
+            _installedPhysicalPlan = physical;
+            PlanExecutionTracker tracker = physical.Template.BeginExecution();
+            tracker.MarkExecutionStarted(physical.Root.OperatorId);
+
+            // Gate 4 B-2: verify each physical operator node individually against what SelectCursor actually executed.
+            bool matchedExecutedSeekNode = false;
+            int spillOpId = physical.Root.OperatorId;
+            bool matchedExactSpillKind = false;
+            foreach (PhysicalPlanNode node in physical.EnumerateNodes())
+            {
+                PlanOperatorKind mappedKind = node.ToInstalledOperatorNode().Kind;
+                if (_spilledOperatorKind is { } targetSpillKind && mappedKind == targetSpillKind)
+                {
+                    spillOpId = node.OperatorId;
+                    matchedExactSpillKind = true;
+                }
+                else if (!matchedExactSpillKind
+                    && mappedKind is PlanOperatorKind.Join or PlanOperatorKind.Sort or PlanOperatorKind.HashAggregate or PlanOperatorKind.HashDistinct or PlanOperatorKind.Top)
+                {
+                    spillOpId = node.OperatorId;
+                }
+
+                switch (node.Kind)
+                {
+                    case PhysicalOperatorKind.IndexSeek:
+                    case PhysicalOperatorKind.MultiIndexSeek:
+                        if (!matchedExecutedSeekNode
+                            && !_isSubquery
+                            && _executedIndexSeek
+                            && _executedIndexSeekTable is not null
+                            && string.Equals(node.SourceName, _executedIndexSeekTable, StringComparison.OrdinalIgnoreCase))
+                        {
+                            matchedExecutedSeekNode = true;
+                            tracker.MarkOperatorExecuted(node.OperatorId);
+                        }
+                        else
+                        {
+                            // T-SQL-82 honesty: never claim ExecutedIndexSeek == true when this scan fell back to a table scan or full index scan!
+                            tracker.RecordContinuation(
+                                PlanContinuationEventKind.QualifiedPhysicalSegmentReplaced,
+                                node.OperatorId,
+                                oldSegmentId: node.SegmentId,
+                                newSegmentId: $"table-scan:{node.SourceName}",
+                                cause: "SelectCursor executed table scan or full index scan instead of planned index seek",
+                                acceptedSemanticFrontier: 0,
+                                retainedInputReceipt: $"kind={Kind},graceHash={_executedGraceHashJoin},spilled={_executedSpill}");
+                        }
+                        break;
+
+                    case PhysicalOperatorKind.IndexOnlyExtrema:
+                        if (_executedIndexOnlyExtrema)
+                        {
+                            tracker.MarkOperatorExecuted(node.OperatorId);
+                        }
+                        else
+                        {
+                            tracker.RecordContinuation(
+                                PlanContinuationEventKind.QualifiedPhysicalSegmentReplaced,
+                                node.OperatorId,
+                                oldSegmentId: node.SegmentId,
+                                newSegmentId: $"table-scan-aggregate:{node.SourceName}",
+                                cause: "SelectCursor executed table scan aggregation instead of index-only extrema",
+                                acceptedSemanticFrontier: 0,
+                                retainedInputReceipt: $"kind={Kind}");
+                        }
+                        break;
+
+                    case PhysicalOperatorKind.CoveringIndexScan:
+                        // Gate 4 B-2: SelectCursor always fetches base rows via RowReader rather than covering-only index decoding.
+                        tracker.RecordContinuation(
+                            PlanContinuationEventKind.QualifiedPhysicalSegmentReplaced,
+                            node.OperatorId,
+                            oldSegmentId: node.SegmentId,
+                            newSegmentId: $"table-scan:{node.SourceName}",
+                            cause: "SelectCursor reads base table rows instead of covering-only index scan",
+                            acceptedSemanticFrontier: 0,
+                            retainedInputReceipt: $"kind={Kind}");
+                        break;
+
+                    default:
+                        tracker.MarkOperatorExecuted(node.OperatorId);
+                        break;
+                }
+            }
+
+            if (_executedSpill)
+            {
+                // Gate 4 M-4 & m-4: populate measured spill counters on the exact operator that spilled.
+                PlanOperatorExecutionCounters spillCounters = tracker.CountersFor(spillOpId);
+                if (_spillTempWriteBytes > 0)
+                {
+                    spillCounters.AddTempWriteBytes(_spillTempWriteBytes);
+                }
+                if (_spillTempReadBytes > 0)
+                {
+                    spillCounters.AddTempReadBytes(_spillTempReadBytes);
+                }
+                if (_spillRunPartitionCount > 0)
+                {
+                    spillCounters.AddRunPartitionCount(_spillRunPartitionCount);
+                }
+                if (_spillPeakOwnerBytes > 0)
+                {
+                    spillCounters.RecordPeakOwnerBytes(_spillPeakOwnerBytes);
+                }
+                tracker.RecordContinuation(
+                    PlanContinuationEventKind.RunSpilled,
+                    spillOpId,
+                    oldSegmentId: "resident",
+                    newSegmentId: "spilled-continuation",
+                    cause: "operator exceeded ordinary memory budget and spilled to temporary storage",
+                    acceptedSemanticFrontier: _store.ObservedCount,
+                    retainedInputReceipt: $"kind={Kind},graceHash={_executedGraceHashJoin},writeBytes={_spillTempWriteBytes},readBytes={_spillTempReadBytes},runs={_spillRunPartitionCount}");
+            }
+            _lazyPlanTracker = tracker;
+        }
+
+        SyncLiveTrackerState(_lazyPlanTracker, _installedPhysicalPlan?.Root.OperatorId);
+        return _lazyPlanTracker.CaptureSnapshot();
+    }
+
+    private void SyncLiveTrackerState(PlanExecutionTracker tracker, int? rootOperatorId)
+    {
+        long observed = _store.ObservedCount;
+        long delta = observed - _reportedOutputRows;
+        if (delta > 0 && rootOperatorId is int rootOpId)
+        {
+            PlanOperatorExecutionCounters counters = tracker.CountersFor(rootOpId);
+            counters.AddInputOccurrences(delta);
+            counters.AddOutputOccurrences(delta);
+            _reportedOutputRows = observed;
+        }
+
+        // Gate 4 M-3: never overwrite caller-supplied terminal dispositions ("Failed", "Cancelled", "Completed").
+        if (_stickyFetchFailure is not null)
+        {
+            tracker.MarkCompletedIfActive("Failed");
+        }
+        else if (_navigatedToEof || (_position.Eof && _store.ObservedCount == 0))
+        {
+            tracker.MarkCompletedIfActive("Completed");
+        }
+        else if (_disposed)
+        {
+            tracker.MarkCompletedIfActive("Disposed");
+        }
+        else
+        {
+            tracker.MarkExecutionStarted(rootOperatorId);
+        }
+    }
+
     private SelectCursor(BoundSelect plan, RowReader?[] readers, Prepared prepared, ResultKind kind, bool skipDeletedRows = false)
     {
         _plan = plan;
         _database = prepared.Database;
+        _executionOptions = prepared.ExecutionOptions;
+        _openSchemaGeneration = prepared.OpenSchemaGeneration;
+        _executedIndexSeek = prepared.ExecutedIndexSeek;
+        _executedIndexSeekTable = prepared.ExecutedIndexSeekTable;
+        _executedIndexOnlyExtrema = prepared.ExecutedIndexOnlyExtrema;
+        _executedGraceHashJoin = prepared.ExecutedGraceHashJoin;
+        _executedSpill = prepared.ExecutedSpill;
+        _spilledOperatorKind = prepared.SpilledOperatorKind;
+        _spillTempWriteBytes = prepared.SpillTempWriteBytes;
+        _spillTempReadBytes = prepared.SpillTempReadBytes;
+        _spillRunPartitionCount = prepared.SpillRunPartitionCount;
+        _spillPeakOwnerBytes = prepared.SpillPeakOwnerBytes;
         Kind = kind;
         JoinOrderIdentified = prepared.JoinOrderIdentified;
         TwoTableOuterSlot = prepared.TwoTableOuterSlot;
@@ -1239,6 +1502,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         if (trackEnd && FetchFailure is null)
         {
             _reachedEnd = true;
+        }
+        if (_position.Eof && FetchFailure is null)
+        {
+            _navigatedToEof = true;
         }
         return outcome;
     }
@@ -3017,6 +3284,15 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
 
     public void Dispose()
     {
+        _disposed = true;
+        if (_executionOptions?.PlanTracker is { } externalTracker)
+        {
+            SyncLiveTrackerState(externalTracker, rootOperatorId: null);
+        }
+        else if (_lazyPlanTracker is not null)
+        {
+            SyncLiveTrackerState(_lazyPlanTracker, _installedPhysicalPlan?.Root.OperatorId);
+        }
         for (int i = 0; i < _constants.Length; i++)
         {
             SelectValues.Clear(ref _constants[i]);
@@ -3240,6 +3516,30 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
 
         /// <summary>Per-row <c>MoveNext</c> failures (ACE 3071) recorded for pure <c>UNION ALL</c> failing rows (<c>r-sql-1/union-error-order</c>).</summary>
         public Dictionary<int, SqlFailure>? UnionRowMoveFailures { get; init; }
+
+        public SqlExecutionOptions? ExecutionOptions { get; init; }
+
+        public long OpenSchemaGeneration { get; init; }
+
+        public bool ExecutedIndexSeek { get; init; }
+
+        public string? ExecutedIndexSeekTable { get; init; }
+
+        public bool ExecutedIndexOnlyExtrema { get; init; }
+
+        public bool ExecutedGraceHashJoin { get; init; }
+
+        public bool ExecutedSpill { get; init; }
+
+        public PlanOperatorKind? SpilledOperatorKind { get; init; }
+
+        public long SpillTempWriteBytes { get; init; }
+
+        public long SpillTempReadBytes { get; init; }
+
+        public long SpillRunPartitionCount { get; init; }
+
+        public long SpillPeakOwnerBytes { get; init; }
     }
 
     /// <summary>
@@ -3565,6 +3865,16 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         private bool _recordedOrderedTwoTableInnerJoin;
         private int _twoTableMaxSideRows;
         private int _distinctRowSource = -1;
+        private bool _executedIndexSeek;
+        private string? _executedIndexSeekTable;
+        private bool _executedIndexOnlyExtrema;
+        private bool _executedGraceHashJoin;
+        private bool _executedSpill;
+        private PlanOperatorKind? _spilledOperatorKind;
+        private long _spillTempWriteBytes;
+        private long _spillTempReadBytes;
+        private long _spillRunPartitionCount;
+        private long _spillPeakOwnerBytes;
         private TextCollation? Collation => plan.Context.DatabaseOrder;
 
         IRecordCursor? IExpressionRow.Source(int source) => _nullExtended[source] ? null : readers[source];
@@ -4130,6 +4440,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             {
                 if (TryFloatIndexRangeRows(out List<ResultRow>? floatRows, out failure))
                 {
+                    _executedIndexSeek = true;
+                    _executedIndexSeekTable = plan.Sources[0].TableName;
                     if (floatRows is not null && !hasOrder)
                     {
                         floatRows.Sort(static (a, b) => a.Root.Page != b.Root.Page ? a.Root.Page.CompareTo(b.Root.Page) : a.Root.Row.CompareTo(b.Root.Row));
@@ -4167,6 +4479,13 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     return null;
                 }
             }
+            // Gate 4 B-2: ONLY streamCandidates (CompositeIndexSeek / MultiIndexSeekOp) is an actual index seek;
+            // streamIndex alone is a full B-tree index scan and must NEVER be reported as ExecutedIndexSeek!
+            if (streamCandidates is not null && plan.Sources.Count == 1 && plan.Sources[0].Subquery is null)
+            {
+                _executedIndexSeek = true;
+                _executedIndexSeekTable = plan.Sources[0].TableName;
+            }
             ClearSlots(_keys);
             ClearSubqueryCache();
             bool singleDynasetUsesIndex = kind == ResultKind.Dynaset && (streamIndex is not null || streamCandidates is not null);
@@ -4187,6 +4506,9 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 ? streamCandidates.Length
                 : 0;
             (PopulationMode popMode, string? popOpenName, string? popOpenDetail) = ClassifyPopulation(plan, kind, hasSubquery, singleDynasetUsesIndex);
+            long openSchemaGeneration = plan.BoundSchemaGeneration > 0
+                ? plan.BoundSchemaGeneration
+                : database.SchemaGeneration;
             return new Prepared
             {
                 Database = database,
@@ -4224,6 +4546,18 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 StreamIndex = streamIndex,
                 StreamCandidates = streamCandidates,
                 UnionRowMoveFailures = _unionRowMoveFailures,
+                ExecutionOptions = executionOptions,
+                OpenSchemaGeneration = openSchemaGeneration,
+                ExecutedIndexSeek = _executedIndexSeek,
+                ExecutedIndexSeekTable = _executedIndexSeekTable,
+                ExecutedIndexOnlyExtrema = _executedIndexOnlyExtrema,
+                ExecutedGraceHashJoin = _executedGraceHashJoin,
+                ExecutedSpill = _executedSpill,
+                SpilledOperatorKind = _spilledOperatorKind,
+                SpillTempWriteBytes = _spillTempWriteBytes,
+                SpillTempReadBytes = _spillTempReadBytes,
+                SpillRunPartitionCount = _spillRunPartitionCount,
+                SpillPeakOwnerBytes = _spillPeakOwnerBytes,
             };
         }
 
@@ -4854,6 +5188,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             }
                             if (floatRows is not null)
                             {
+                                _executedIndexSeek = true;
+                                _executedIndexSeekTable = plan.Sources[0].TableName;
                                 probedRows = floatRows;
                                 return true;
                             }
@@ -5403,6 +5739,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             if (TryFloatIndexRangeRows(out List<ResultRow>? floatIndexRows, out failure))
             {
+                _executedIndexSeek = true;
+                _executedIndexSeekTable = plan.Sources[0].TableName;
                 if (floatIndexRows is not null)
                 {
                     floatIndexRows.Sort(static (a, b) => a.Root.Page != b.Root.Page ? a.Root.Page.CompareTo(b.Root.Page) : a.Root.Row.CompareTo(b.Root.Row));
@@ -5421,6 +5759,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 && (CompositeIndexSeek.TryCollectCandidates(plan, database, parameters, requiredIndex: null, preserveIndexOrderIfPurePk: false, out RowId[]? intCandidates, out _, out failure)
                     || (failure is null && MultiIndexSeekOp.TryCollectMultiSeekCandidates(plan, database, parameters, out intCandidates, out failure))))
             {
+                _executedIndexSeek = true;
+                _executedIndexSeekTable = plan.Sources[0].TableName;
                 foreach (RowId r in intCandidates!)
                 {
                     var row = new ResultRow(r, -1, roots.Count);
@@ -8956,9 +9296,16 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     return true;
                 }
 
+                _executedGraceHashJoin = true;
                 // Gate 4 M-5: partition spill emits rows in partition order rather than recorded storage/index order.
                 if (grace.DidSpill)
                 {
+                    _executedSpill = true;
+                    _spilledOperatorKind = PlanOperatorKind.Join;
+                    _spillTempWriteBytes += grace.SpillTempWriteBytes;
+                    _spillTempReadBytes += grace.SpillTempReadBytes;
+                    _spillRunPartitionCount += Math.Max(1, grace.SpillPartitionCount);
+                    _spillPeakOwnerBytes = Math.Max(_spillPeakOwnerBytes, budget.PeakOrdinaryUsedBytes);
                     _joinOrderIdentified = false;
                     _recordedOrderedTwoTableInnerJoin = false;
                 }
@@ -9167,6 +9514,16 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 }
 
                 didSpill = grace.DidSpill;
+                _executedGraceHashJoin = true;
+                if (didSpill)
+                {
+                    _executedSpill = true;
+                    _spilledOperatorKind = PlanOperatorKind.Join;
+                    _spillTempWriteBytes += grace.SpillTempWriteBytes;
+                    _spillTempReadBytes += grace.SpillTempReadBytes;
+                    _spillRunPartitionCount += Math.Max(1, grace.SpillPartitionCount);
+                    _spillPeakOwnerBytes = Math.Max(_spillPeakOwnerBytes, budget.PeakOrdinaryUsedBytes);
+                }
                 maxMatchesPerOuter = localMax;
                 multiMatchRuns = didSpill ? null : localRuns;
                 return true;
@@ -9175,93 +9532,6 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             {
                 ClearProbe(keyBuf, keyPairs.Count);
             }
-        }
-
-        private bool TryBuildMultiTableLongHashJoin(
-            JoinNode join,
-            bool rightPreserved,
-            List<RowId?[]> inner,
-            out int outerKeySlot,
-            out ColumnDescriptor? outerKeyCol,
-            out Dictionary<int, (int Head, int Tail)>? buckets,
-            out int[]? nextIdx)
-        {
-            outerKeySlot = -1;
-            outerKeyCol = null;
-            buckets = null;
-            nextIdx = null;
-            if (join.CrossSideOn is not null
-                || join.OnSyntax?.Syntax.Root is not { Kind: SyntaxKind.Binary, Operation: ScalarOperation.Equal, Left.Kind: SyntaxKind.Name, Right.Kind: SyntaxKind.Name }
-                || join.On is not { UsesSlots: false, UsesSubqueries: false, UsesDomainFunctions: false, Fields.Count: 2 })
-            {
-                return false;
-            }
-            ColumnBinding f0 = join.On.Fields[0];
-            ColumnBinding f1 = join.On.Fields[1];
-            if (f0.Column is not { TypeCode: NativeTypes.Long, CalculatedResultType: null }
-                || f1.Column is not { TypeCode: NativeTypes.Long, CalculatedResultType: null })
-            {
-                return false;
-            }
-            SourceNode outerNode = rightPreserved ? join.Right : join.Left;
-            SourceNode innerNode = rightPreserved ? join.Left : join.Right;
-            int innerKeySlot;
-            ColumnDescriptor innerKeyCol;
-            if (outerNode.Slots.Contains(f0.Source) && innerNode.Slots.Contains(f1.Source))
-            {
-                outerKeySlot = f0.Source;
-                outerKeyCol = f0.Column;
-                innerKeySlot = f1.Source;
-                innerKeyCol = f1.Column;
-            }
-            else if (outerNode.Slots.Contains(f1.Source) && innerNode.Slots.Contains(f0.Source))
-            {
-                outerKeySlot = f1.Source;
-                outerKeyCol = f1.Column;
-                innerKeySlot = f0.Source;
-                innerKeyCol = f0.Column;
-            }
-            else
-            {
-                return false;
-            }
-            if (readers[outerKeySlot] is null || readers[innerKeySlot] is not { } innerReader)
-            {
-                return false;
-            }
-            var map = new Dictionary<int, (int Head, int Tail)>(inner.Count);
-            int[] next = inner.Count > 0 ? new int[inner.Count] : [];
-            for (int idx = 0; idx < inner.Count; idx++)
-            {
-                if (inner[idx][innerKeySlot] is not { } rid)
-                {
-                    continue;
-                }
-                innerReader.Position(rid);
-                FieldResult fr = innerReader.Read(innerKeyCol);
-                if (!fr.Succeeded)
-                {
-                    return false;
-                }
-                if (fr.Value.Kind != NativeKind.Long)
-                {
-                    continue;
-                }
-                int key = (int)fr.Value.Integer;
-                next[idx] = -1;
-                if (map.TryGetValue(key, out (int Head, int Tail) chain))
-                {
-                    next[chain.Tail] = idx;
-                    map[key] = (chain.Head, idx);
-                }
-                else
-                {
-                    map[key] = (idx, idx);
-                }
-            }
-            buckets = map;
-            nextIdx = next;
-            return true;
         }
 
         /// <summary>
@@ -9693,92 +9963,6 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         int maxMatchesPerOuter = 0;
                         List<(int Start, int Count)>? multiMatchRuns = null;
                         bool multiGraceSpilled = false;
-                        if (TryBuildMultiTableLongHashJoin(join, rightPreserved, inner, out int outerKeySlot, out ColumnDescriptor? outerKeyCol, out Dictionary<int, (int Head, int Tail)>? multiBuckets, out int[]? multiNextIdx))
-                        {
-                            RowReader outerKeyReader = readers[outerKeySlot]!;
-                            bool fallbackNested = false;
-                            foreach (RowId?[] o in outer)
-                            {
-                                if (join.PreservedOnFilter is { } preservedFilter)
-                                {
-                                    StandOn(o);
-                                    RowTest preservedTest = preservedFilter.Test(this);
-                                    if (preservedTest == RowTest.Failed)
-                                    {
-                                        failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.OnFailure", preservedFilter.LastFailure!.ToString());
-                                        return null;
-                                    }
-                                    if (preservedTest == RowTest.NoMatch)
-                                    {
-                                        continue;
-                                    }
-                                }
-                                int outerStart = list.Count;
-                                int matches = 0;
-                                if (o[outerKeySlot] is { } outerRid)
-                                {
-                                    outerKeyReader.Position(outerRid);
-                                    FieldResult fr = outerKeyReader.Read(outerKeyCol!);
-                                    if (!fr.Succeeded)
-                                    {
-                                        fallbackNested = true;
-                                        break;
-                                    }
-                                    if (fr.Value.Kind == NativeKind.Long && multiBuckets!.TryGetValue((int)fr.Value.Integer, out (int Head, int Tail) chain))
-                                    {
-                                        for (int idx = chain.Head; idx != -1; idx = multiNextIdx![idx])
-                                        {
-                                            if (list.Count >= PairBudget)
-                                            {
-                                                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.JoinSize", $"hash join exceeded {PairBudget} materialized pairs");
-                                                return null;
-                                            }
-                                            RowId?[] i = inner[idx];
-                                            var emitted = new RowId?[width];
-                                            for (int s = 0; s < width; s++)
-                                            {
-                                                emitted[s] = o[s] ?? i[s];
-                                            }
-                                            matches++;
-                                            list.Add(emitted);
-                                        }
-                                    }
-                                }
-                                if (matches > 1)
-                                {
-                                    (multiMatchRuns ??= []).Add((outerStart, matches));
-                                }
-                                if (matches > maxMatchesPerOuter)
-                                {
-                                    maxMatchesPerOuter = matches;
-                                }
-                                if (matches == 0 && join.Kind != JoinKind.Inner)
-                                {
-                                    if (join.PreservedOnFilter is not null)
-                                    {
-                                        failure = SqlFailure.Open(
-                                            SqlPhase.Open,
-                                            "NotModelled.OuterJoinPreservedSideOnPredicate",
-                                            "a preserved-side row passing a LEFT JOIN preserved-side ON predicate with zero inner matches is not recorded (pre-filter vs inner-join demotion is undecided)");
-                                        return null;
-                                    }
-                                    if (list.Count >= PairBudget)
-                                    {
-                                        failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.JoinSize", $"hash join exceeded {PairBudget} materialized pairs");
-                                        return null;
-                                    }
-                                    list.Add((RowId?[])o.Clone());
-                                }
-                            }
-                            if (fallbackNested)
-                            {
-                                list.Clear();
-                                maxMatchesPerOuter = 0;
-                                multiMatchRuns = null;
-                                goto MultiTableNestedFallback;
-                            }
-                            goto MultiTableJoinDone;
-                        }
                         if (TryExecuteMultiTableGraceHashJoin(join, rightPreserved, outer, inner, width, list, ref maxMatchesPerOuter, ref multiMatchRuns, out multiGraceSpilled, out failure))
                         {
                             if (failure is not null)
@@ -9787,7 +9971,6 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             }
                             goto MultiTableJoinDone;
                         }
-                    MultiTableNestedFallback:
                         if ((long)outer.Count * inner.Count > PairBudget)
                         {
                             failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.JoinSize", $"{outer.Count} x {inner.Count} candidate pairs: the nested loop is bounded at {PairBudget}");
@@ -10749,6 +10932,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 && plan.Parameters.Count == 0
                 && IndexOnlyExtremaOp.TryExecuteSingleTableExtrema(plan, database, parameters, executionOptions?.PlanTracker, out NativeVariant extremaVal, out failure))
             {
+                _executedIndexOnlyExtrema = true;
                 _slotWidth = 1;
                 _slots.Add(extremaVal);
                 rows = [new ResultRow(default, 0, 0)];
@@ -11961,13 +12145,21 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     return null;
                 }
 
+                int observedRuns = preFallbackSpilledRuns + Math.Max(spilledRunsBeforeFinish, sorter.SpilledRunCount);
+                int observedMergePasses = preFallbackMergePasses + sorter.MergePassCount;
+                if (observedRuns > 0 || observedMergePasses > 0)
+                {
+                    _executedSpill = true;
+                    _spilledOperatorKind = PlanOperatorKind.Sort;
+                    _spillRunPartitionCount += Math.Max(1, observedRuns);
+                    _spillPeakOwnerBytes = Math.Max(_spillPeakOwnerBytes, GetSpillBudget().PeakOrdinaryUsedBytes);
+                }
+
                 if (executionOptions?.PlanTracker is { } sortTracker)
                 {
                     int sortOp = executionOptions.SortOperatorId;
                     sortTracker.MarkOperatorExecuted(sortOp);
                     sortTracker.CountersFor(sortOp).RecordPeakOwnerBytes(GetSpillBudget().PeakOrdinaryUsedBytes);
-                    int observedRuns = preFallbackSpilledRuns + Math.Max(spilledRunsBeforeFinish, sorter.SpilledRunCount);
-                    int observedMergePasses = preFallbackMergePasses + sorter.MergePassCount;
                     if (observedRuns > 0 || observedMergePasses > 0)
                     {
                         sortTracker.RecordContinuation(
@@ -12378,6 +12570,14 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     {
                         ClearProbe(prevKeys, k);
                     }
+                }
+
+                if (heap.DidSpill)
+                {
+                    _executedSpill = true;
+                    _spilledOperatorKind = PlanOperatorKind.Sort;
+                    _spillRunPartitionCount += 1;
+                    _spillPeakOwnerBytes = Math.Max(_spillPeakOwnerBytes, budget.PeakOrdinaryUsedBytes);
                 }
 
                 if (executionOptions.PlanTracker is { } sortTracker)
@@ -13955,6 +14155,13 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             {
                 return null;
             }
+            if (distinct.SpilledToContinuation)
+            {
+                _executedSpill = true;
+                _spilledOperatorKind = PlanOperatorKind.HashDistinct;
+                _spillRunPartitionCount += 1;
+                _spillPeakOwnerBytes = Math.Max(_spillPeakOwnerBytes, GetSpillBudget().PeakOrdinaryUsedBytes);
+            }
             if (executionOptions?.PlanTracker is { } hashTracker)
             {
                 int hashOp = executionOptions.HashOperatorId;
@@ -15090,14 +15297,21 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 {
                     return null;
                 }
+                int totalRuns = preFallbackSpilledRuns + store.SpilledRunCount;
+                int totalEvictions = preFallbackEvictions + store.EvictionCount;
+                int totalReloads = preFallbackReloads + store.ReloadCount;
+                if (totalRuns > 0 || totalEvictions > 0)
+                {
+                    _executedSpill = true;
+                    _spilledOperatorKind = PlanOperatorKind.HashAggregate;
+                    _spillRunPartitionCount += Math.Max(1, Math.Max(totalRuns, totalEvictions));
+                    _spillPeakOwnerBytes = Math.Max(_spillPeakOwnerBytes, GetSpillBudget().PeakOrdinaryUsedBytes);
+                }
                 if (executionOptions?.PlanTracker is { } aggTracker)
                 {
                     int aggOp = executionOptions.HashOperatorId;
                     aggTracker.MarkOperatorExecuted(aggOp);
                     aggTracker.CountersFor(aggOp).RecordPeakOwnerBytes(GetSpillBudget().PeakOrdinaryUsedBytes);
-                    int totalRuns = preFallbackSpilledRuns + store.SpilledRunCount;
-                    int totalEvictions = preFallbackEvictions + store.EvictionCount;
-                    int totalReloads = preFallbackReloads + store.ReloadCount;
                     if (totalRuns > 0 || totalEvictions > 0)
                     {
                         aggTracker.RecordContinuation(

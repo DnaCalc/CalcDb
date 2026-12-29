@@ -3407,7 +3407,7 @@ public static class DdlExecutor
                     SchemaOutcome flushOutcome = decWriter.FlushPendingRolledBackPages(database.Workspace);
                     if (flushOutcome.PublishedAny)
                     {
-                        decSchemaDb.OnSchemaPublished(flushOutcome.ExtentPages);
+                        NotifySchemaPublished(decSchemaDb, flushOutcome.ExtentPages);
                     }
                     if (!flushOutcome.Succeeded && flushOutcome.Accepted.Open != MutationOpen.None)
                     {
@@ -3445,6 +3445,21 @@ public static class DdlExecutor
         return Execute(plan, database, options, source, acceptsFailure);
     }
 
+    /// <summary>
+    /// Publishes a schema mutation to <paramref name="schemaDb"/> and guarantees its <see cref="ISqlDatabase.PlanCache"/>
+    /// is invalidated exactly once even if <see cref="ISqlSchemaDatabase.OnSchemaPublished"/> does not invalidate it.
+    /// </summary>
+    internal static void NotifySchemaPublished(ISqlSchemaDatabase schemaDb, ulong extentPages)
+    {
+        Planning.PreparedPlanCache? cache = schemaDb.PlanCache;
+        long beforeGen = cache?.CurrentSchemaGeneration ?? 0;
+        schemaDb.OnSchemaPublished(extentPages);
+        if (cache is not null && cache.CurrentSchemaGeneration == beforeGen)
+        {
+            cache.InvalidateSchema();
+        }
+    }
+
     private static ActionOutcome ExecuteDuplicateCreateTable(
         CreateTableStatement ct,
         SqlFailure bindFailure,
@@ -3475,7 +3490,7 @@ public static class DdlExecutor
         SchemaOutcome outcome = writer.CreateTable(database.Workspace, request, schemaDb.NowDateBits(), schemaDb.NowDateBits());
         if (outcome.PublishedAny || outcome.Succeeded)
         {
-            schemaDb.OnSchemaPublished(outcome.ExtentPages);
+            NotifySchemaPublished(schemaDb, outcome.ExtentPages);
         }
         if (outcome.Refused is { } refused)
         {
@@ -3599,7 +3614,7 @@ public static class DdlExecutor
             SchemaOutcome multiOutcome = writer.DropTables(database.Workspace, multiDrops);
             if (multiOutcome.PublishedAny || multiOutcome.Succeeded)
             {
-                schemaDb.OnSchemaPublished(multiOutcome.ExtentPages);
+                NotifySchemaPublished(schemaDb, multiOutcome.ExtentPages);
             }
             if (multiOutcome.Succeeded)
             {
@@ -3677,7 +3692,7 @@ public static class DdlExecutor
             {
                 if (outcome.PublishedAny)
                 {
-                    schemaDb.OnSchemaPublished(outcome.ExtentPages);
+                    NotifySchemaPublished(schemaDb, outcome.ExtentPages);
                 }
                 return ActionOutcome.Fail(SqlFailure.Ace(SqlPhase.Execute, sizeErr.Number, sizeErr.Describe()));
             }
@@ -3685,7 +3700,7 @@ public static class DdlExecutor
 
         if (outcome.PublishedAny || outcome.Succeeded)
         {
-            schemaDb.OnSchemaPublished(outcome.ExtentPages);
+            NotifySchemaPublished(schemaDb, outcome.ExtentPages);
         }
         if (outcome.Succeeded)
         {

@@ -594,6 +594,22 @@ public sealed class PlanExecutionTracker
         }
     }
 
+    /// <summary>
+    /// Sets the completion disposition only if the execution is still active (<c>NotExecuted</c> or <c>Running</c>),
+    /// preserving terminal outcomes such as <c>Failed</c>, <c>Cancelled</c>, or <c>Completed</c> (Gate 4 M-3).
+    /// </summary>
+    public void MarkCompletedIfActive(string disposition)
+    {
+        lock (_lock)
+        {
+            _hasExecuted = true;
+            if (_completionDisposition is "NotExecuted" or "Running")
+            {
+                _completionDisposition = disposition;
+            }
+        }
+    }
+
     public PlanContinuationEvent RecordContinuation(
         PlanContinuationEventKind kind,
         int operatorId,

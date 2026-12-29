@@ -1,5 +1,6 @@
 using CalcDb.Expressions;
 using CalcDb.Format;
+using CalcDb.Sql.Planning;
 using CalcDb.Values.Scalar;
 
 namespace CalcDb.Sql.Specialization;
@@ -91,7 +92,8 @@ public sealed class SpecializedPlanInstallation
         int? distinctOrAggregateOperatorId,
         int? workerOperatorId,
         int? topOperatorId,
-        int projectOperatorId)
+        int projectOperatorId,
+        PhysicalPlan? unifiedPhysicalPlan = null)
     {
         Bound = bound;
         Template = template;
@@ -110,6 +112,7 @@ public sealed class SpecializedPlanInstallation
         WorkerOperatorId = workerOperatorId;
         TopOperatorId = topOperatorId;
         ProjectOperatorId = projectOperatorId;
+        UnifiedPhysicalPlan = unifiedPhysicalPlan;
     }
 
     public BoundSelect Bound { get; }
@@ -123,6 +126,13 @@ public sealed class SpecializedPlanInstallation
     public SpecializationGateDecision? WorkerGateDecision { get; }
     public SqlCostBreakdown SerialCostEstimate { get; }
     public SqlCostBreakdown SelectedCostEstimate { get; }
+
+    /// <summary>
+    /// The unified W-14 cost-based <see cref="PhysicalPlan"/> compiled for this query through
+    /// <see cref="LogicalPlanBuilder"/> -&gt; <see cref="LogicalOptimizer"/> -&gt; <see cref="AccessPathSelector"/>
+    /// (reused via <see cref="PreparedPlanCache"/> when configured on the database or execution options).
+    /// </summary>
+    public PhysicalPlan? UnifiedPhysicalPlan { get; }
 
     public int ScanOperatorId { get; }
     public int? SortOperatorId { get; }
@@ -174,7 +184,9 @@ public static class SqlSpecializationPlanner
                 : 100.0;
         double estimatedRowBytes = activeStats is not null && activeStats.EstimatedAverageRowBytes > 0
             ? activeStats.EstimatedAverageRowBytes
-            : 64.0;
+            : primaryTable is not null
+                ? CatalogStatisticsProvider.EstimateAverageRowBytes(primaryTable)
+                : 64.0;
         double estimatedPages = Math.Max(1.0, (estimatedRows * estimatedRowBytes) / 4096.0);
 
         bool hasHostOrForeign = bound.Portability.IsNonPortable
@@ -876,6 +888,28 @@ public static class SqlSpecializationPlanner
 
         SqlCostBreakdown selectedCost = useWorkerPreparation ? workerCost : serialCost;
 
+        // Unify with the W-14 cost-based planner (reusing PreparedPlanCache when no custom CostModel/TableStatistics override is supplied).
+        ResultKind unifiedCursorKind = options.RequiresUpdateProvenance ? ResultKind.Dynaset : ResultKind.Snapshot;
+        bool hasCustomPlanInputs = options.CostModel is not null || options.TableStatistics is not null;
+        PhysicalPlan unifiedPhysicalPlan;
+        PreparedPlanCache? activeCache = hasCustomPlanInputs ? null : (options.ExecutionOptions?.PlanCache ?? database.PlanCache);
+        if (activeCache is not null)
+        {
+            unifiedPhysicalPlan = activeCache.GetOrPlan(
+                bound,
+                database,
+                unifiedCursorKind,
+                options.WorkloadFamily,
+                schemaGenerationOverride: options.PlanGeneration > 1 ? options.PlanGeneration : null).PhysicalPlan;
+        }
+        else
+        {
+            LogicalPlan logical = LogicalPlanBuilder.Build(bound, database, unifiedCursorKind);
+            OptimizedLogicalPlan optimized = LogicalOptimizer.Optimize(logical);
+            var selector = new AccessPathSelector(costModel: costModel);
+            unifiedPhysicalPlan = selector.Plan(optimized, options.WorkloadFamily, planGeneration: options.PlanGeneration);
+        }
+
         return new SpecializedPlanInstallation(
             bound: bound,
             template: template,
@@ -893,7 +927,8 @@ public static class SqlSpecializationPlanner
             distinctOrAggregateOperatorId: distinctOrAggOpId,
             workerOperatorId: workerOpId,
             topOperatorId: topOpId,
-            projectOperatorId: projectOpId);
+            projectOperatorId: projectOpId,
+            unifiedPhysicalPlan: unifiedPhysicalPlan);
     }
 
     private static RewriteDecision EvaluateRule1IndexRange(
@@ -938,7 +973,7 @@ public static class SqlSpecializationPlanner
         }
 
         var conjuncts = new List<SyntaxNode>();
-        FlattenAnd(root, conjuncts);
+        LogicalPlanBuilder.FlattenAnd(root, conjuncts);
 
         IndexDescriptorRules idxRules = FormatDescriptor.Jet4Family.IndexDescriptor;
         bool sawIgnoreNullsCandidate = false;
@@ -949,7 +984,7 @@ public static class SqlSpecializationPlanner
             {
                 continue;
             }
-            ColumnDescriptor? col = table.Columns.FirstOrDefault(c => c.PhysicalNumber == pi.Columns[0].PhysicalNumber);
+            ColumnDescriptor? col = CatalogStatisticsProvider.FindColumnByPhysicalNumber(table, pi.Columns[0].PhysicalNumber);
             if (col is null || col.TypeCode is not (NativeTypes.Byte or NativeTypes.Integer or NativeTypes.Long))
             {
                 continue;
@@ -1226,20 +1261,9 @@ public static class SqlSpecializationPlanner
             return false;
         }
         int dot = raw.LastIndexOf('.');
-        string name = dot >= 0 ? raw[(dot + 1)..] : raw;
+        string name = NullSafety.StripBrackets(dot >= 0 ? raw[(dot + 1)..] : raw);
         ColumnDescriptor? col = table.Columns.FirstOrDefault(c => string.Equals(c.Name, name, StringComparison.OrdinalIgnoreCase));
         return col is not null && col.TypeCode == typeCode;
-    }
-
-    private static void FlattenAnd(SyntaxNode node, List<SyntaxNode> output)
-    {
-        if (node.Kind == SyntaxKind.Binary && node.Operation == ScalarOperation.And && node.Left is not null && node.Right is not null)
-        {
-            FlattenAnd(node.Left, output);
-            FlattenAnd(node.Right, output);
-            return;
-        }
-        output.Add(node);
     }
 
     private static bool TryExtractIntegerBound(
@@ -1333,11 +1357,7 @@ public static class SqlSpecializationPlanner
             return false;
         }
         int dot = node.Text.LastIndexOf('.');
-        string name = dot >= 0 ? node.Text[(dot + 1)..] : node.Text;
-        if (name.Length >= 2 && name[0] == '[' && name[^1] == ']')
-        {
-            name = name[1..^1];
-        }
+        string name = NullSafety.StripBrackets(dot >= 0 ? node.Text[(dot + 1)..] : node.Text);
         return string.Equals(name, col.Name, StringComparison.OrdinalIgnoreCase);
     }
 

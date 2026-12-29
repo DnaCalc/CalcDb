@@ -387,4 +387,7 @@ public sealed class SqlExecutionOptions
 
     /// <summary>Installed operator ID receiving hash/aggregate spill continuation events when <see cref="PlanTracker"/> is set.</summary>
     public int HashOperatorId { get; init; } = 1;
+
+    /// <summary>Optional bounded LRU plan cache consulted by <see cref="SelectCursor.CaptureInstalledPlanDiagnostic"/> and <see cref="SelectCursor.ExplainPlan"/>.</summary>
+    public CalcDb.Sql.Planning.PreparedPlanCache? PlanCache { get; init; }
 }

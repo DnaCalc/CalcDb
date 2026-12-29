@@ -85,6 +85,7 @@ public sealed unsafe class GraceHashJoinOp : IDisposable
     {
         public readonly TempFileOwner Owner;
         public ulong ByteLength;
+        public ulong BytesRead;
         public long RecordCount;
         private readonly List<byte> _writeBuffer = new(4096);
         private bool _disposed;
@@ -194,6 +195,7 @@ public sealed unsafe class GraceHashJoinOp : IDisposable
                         return false;
                     }
                 }
+                BytesRead += totalLen;
 
                 if (!TempRecordCodec.TryDecode(
                     frame,
@@ -317,12 +319,93 @@ public sealed unsafe class GraceHashJoinOp : IDisposable
         }
     }
 
+    private long _retiredSpillWriteBytes;
+    private long _retiredSpillReadBytes;
+    private int _retiredSpillPartitionCount;
+
     public bool DidSpill => _spilledToPartitions || _usingSortMerge || _nullBuildPartition is not null;
     public bool UsedSortMergeFallback => _usingSortMerge;
     public bool SawBuildNull => _sawBuildNull;
     public long BuildRowCount => _buildRowCount;
     public long ProbeRowCount => _probeRowCount;
     public int PartitionCount => _partitionCount;
+
+    /// <summary>Total bytes written to temporary spill files/partitions by this join execution (Gate 4 M-4).</summary>
+    public long SpillTempWriteBytes
+    {
+        get
+        {
+            long total = _retiredSpillWriteBytes;
+            if (_buildPartitions is not null)
+            {
+                for (int i = 0; i < _buildPartitions.Length; i++)
+                {
+                    if (_buildPartitions[i] is { } p) total += (long)p.ByteLength;
+                }
+            }
+            if (_probePartitions is not null)
+            {
+                for (int i = 0; i < _probePartitions.Length; i++)
+                {
+                    if (_probePartitions[i] is { } p) total += (long)p.ByteLength;
+                }
+            }
+            if (_nullBuildPartition is not null) total += (long)_nullBuildPartition.ByteLength;
+            return total;
+        }
+    }
+
+    /// <summary>Total bytes read back from temporary spill files/partitions by this join execution (Gate 4 M-4).</summary>
+    public long SpillTempReadBytes
+    {
+        get
+        {
+            long total = _retiredSpillReadBytes;
+            if (_buildPartitions is not null)
+            {
+                for (int i = 0; i < _buildPartitions.Length; i++)
+                {
+                    if (_buildPartitions[i] is { } p) total += (long)p.BytesRead;
+                }
+            }
+            if (_probePartitions is not null)
+            {
+                for (int i = 0; i < _probePartitions.Length; i++)
+                {
+                    if (_probePartitions[i] is { } p) total += (long)p.BytesRead;
+                }
+            }
+            if (_nullBuildPartition is not null) total += (long)_nullBuildPartition.BytesRead;
+            return total;
+        }
+    }
+
+    /// <summary>Number of non-empty temporary spill partitions or sort-merge runs created by this join execution (Gate 4 M-4).</summary>
+    public int SpillPartitionCount
+    {
+        get
+        {
+            int count = _retiredSpillPartitionCount;
+            if (_buildPartitions is not null)
+            {
+                for (int i = 0; i < _buildPartitions.Length; i++)
+                {
+                    if (_buildPartitions[i] is { RecordCount: > 0 }) count++;
+                }
+            }
+            if (_probePartitions is not null)
+            {
+                for (int i = 0; i < _probePartitions.Length; i++)
+                {
+                    if (_probePartitions[i] is { RecordCount: > 0 }) count++;
+                }
+            }
+            if (_nullBuildPartition is { RecordCount: > 0 }) count++;
+            if (_buildMergeSorter is not null) count += _buildMergeSorter.SpilledRunCount;
+            if (_probeMergeSorter is not null) count += _probeMergeSorter.SpilledRunCount;
+            return count;
+        }
+    }
 
     /// <summary>Admits one row from the build (right) side into the Grace-Hash join.</summary>
     public bool TryAddBuildRow(
@@ -1484,11 +1567,29 @@ public sealed unsafe class GraceHashJoinOp : IDisposable
             {
                 if (_buildPartitions is not null)
                 {
-                    for (int p = 0; p < _buildPartitions.Length; p++) _buildPartitions[p]?.Dispose(_tempStore);
+                    for (int p = 0; p < _buildPartitions.Length; p++)
+                    {
+                        if (_buildPartitions[p] is { } bp)
+                        {
+                            _retiredSpillWriteBytes += (long)bp.ByteLength;
+                            _retiredSpillReadBytes += (long)bp.BytesRead;
+                            if (bp.RecordCount > 0) _retiredSpillPartitionCount++;
+                            bp.Dispose(_tempStore);
+                        }
+                    }
                 }
                 if (_probePartitions is not null)
                 {
-                    for (int p = 0; p < _probePartitions.Length; p++) _probePartitions[p]?.Dispose(_tempStore);
+                    for (int p = 0; p < _probePartitions.Length; p++)
+                    {
+                        if (_probePartitions[p] is { } pp)
+                        {
+                            _retiredSpillWriteBytes += (long)pp.ByteLength;
+                            _retiredSpillReadBytes += (long)pp.BytesRead;
+                            if (pp.RecordCount > 0) _retiredSpillPartitionCount++;
+                            pp.Dispose(_tempStore);
+                        }
+                    }
                 }
                 _buildPartitions = null;
                 _probePartitions = null;

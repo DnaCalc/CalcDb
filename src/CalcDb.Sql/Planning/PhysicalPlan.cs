@@ -159,6 +159,7 @@ public sealed class PhysicalPlan
     {
         Root = root;
         LogicalPlan = logicalPlan;
+        CursorKind = logicalPlan.Plan.CursorKind;
         WorkloadFamily = workloadFamily;
         RewriteDecisions = allDecisions;
         PlanGeneration = planGeneration;
@@ -166,8 +167,28 @@ public sealed class PhysicalPlan
         Template = BuildTemplate();
     }
 
+    private PhysicalPlan(
+        PhysicalPlanNode root,
+        ResultKind cursorKind,
+        WorkloadFamily workloadFamily,
+        IReadOnlyList<RewriteDecision> allDecisions,
+        long planGeneration,
+        string bindingContextId,
+        InstalledPlanTemplate template)
+    {
+        Root = root;
+        LogicalPlan = null;
+        CursorKind = cursorKind;
+        WorkloadFamily = workloadFamily;
+        RewriteDecisions = allDecisions;
+        PlanGeneration = planGeneration;
+        BindingContextId = bindingContextId;
+        Template = template;
+    }
+
     public PhysicalPlanNode Root { get; }
-    public OptimizedLogicalPlan LogicalPlan { get; }
+    public OptimizedLogicalPlan? LogicalPlan { get; }
+    public ResultKind CursorKind { get; }
     public WorkloadFamily WorkloadFamily { get; }
     public IReadOnlyList<RewriteDecision> RewriteDecisions { get; }
     public long PlanGeneration { get; }
@@ -175,6 +196,15 @@ public sealed class PhysicalPlan
     public InstalledPlanTemplate Template { get; }
 
     public double TotalEstimatedCost => Root.Cost.TotalNetCost;
+
+    /// <summary>
+    /// Returns a cache-safe immutable copy detached from the transient <see cref="OptimizedLogicalPlan"/> /
+    /// <see cref="BoundSelect"/> graph so cached plans never pin disposed query syntax or expressions (Gate 4 M-2).
+    /// </summary>
+    public PhysicalPlan DetachForCache() =>
+        LogicalPlan is null
+            ? this
+            : new PhysicalPlan(Root, CursorKind, WorkloadFamily, RewriteDecisions, PlanGeneration, BindingContextId, Template);
 
     public string FormatPlan() => Root.FormatPlan();
 
@@ -211,7 +241,7 @@ public sealed class PhysicalPlan
         return new InstalledPlanTemplate(
             planGeneration: PlanGeneration,
             bindingContextId: BindingContextId,
-            logicalDemandPolicy: $"{LogicalPlan.Plan.CursorKind}; {Root.Contract.FormatCompact()}",
+            logicalDemandPolicy: $"{CursorKind}; {Root.Contract.FormatCompact()}",
             deliveredOrdering: Root.DeliveredOrder.Describe(),
             keyDescriptors: keyDescriptors,
             resourceCapabilities: $"Workload={WorkloadFamily}; Spillable=ExternalMergeSort,GraceHashJoin,TopNHeap",
