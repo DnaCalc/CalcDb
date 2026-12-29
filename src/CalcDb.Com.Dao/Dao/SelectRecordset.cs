@@ -3074,7 +3074,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             return Fail(3219, DaoErrors.InvalidOperation);
         }
 
-        bool isEffectivelyEmpty = _emptyAllDeleted || _selectBeforeAndAfter || (IsAtBof && IsAtEof);
+        bool isEffectivelyEmpty = !_keyset.HasLiveAddedRows && (_emptyAllDeleted || _selectBeforeAndAfter || (IsAtBof && IsAtEof));
         if (isEffectivelyEmpty && direction is FindDirection.First or FindDirection.Last)
         {
             // evidence/r-q119-dao-find-seek-recovery/find-empty-args-seek-accdb, find-empty-args-seek-mdb (empS2/empS4):
