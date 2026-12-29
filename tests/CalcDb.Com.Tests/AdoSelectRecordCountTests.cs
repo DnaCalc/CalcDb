@@ -104,13 +104,24 @@ public sealed unsafe class AdoSelectRecordCountTests
         Assert.Equal(FailureKind.NotModelled, fClientBadLock!.Kind);
         Assert.StartsWith("NotModelled.AdoRecordCount.CursorLock", fClientBadLock.Description, StringComparison.Ordinal);
 
-        // Defensive shape arm: CalcDb.Sql currently refuses SELECT without FROM at parse time (NotModelled.NoFrom),
-        // but ADO still classifies NoFrom explicitly if a no-FROM plan ever opens.
-        Failure? fNoFrom = RecordsetObject.ClassifyRecordCountRefusal(
-            isMdb: false, 2, 3, 1, hasBookmarks: true, AdoRecordCountSource.Select, AdoSelectShape.NoFrom);
-        Assert.NotNull(fNoFrom);
-        Assert.Equal(FailureKind.NotModelled, fNoFrom!.Kind);
-        Assert.StartsWith("NotModelled.AdoRecordCount.NoFrom", fNoFrom.Description, StringComparison.Ordinal);
+        // All SQL shapes (including NoFrom), MDB, saved queries, Execute, and Command routes are settled by
+        // evidence/r-q118-ado-recordcount/server-keyset-accdb (7f7e3af601.a1) and sibling r-q118 records.
+        Assert.Null(RecordsetObject.ClassifyRecordCountRefusal(
+            isMdb: false, 2, 3, 1, hasBookmarks: true, AdoRecordCountSource.Select, AdoSelectShape.NoFrom));
+        Assert.Null(RecordsetObject.ClassifyRecordCountRefusal(
+            isMdb: true, 2, 1, 1, hasBookmarks: true, AdoRecordCountSource.Select, AdoSelectShape.GroupByHaving,
+            openedFromSavedQuery: true, openedFromExecute: true, openedFromCommand: true, connectionReadOnly: true));
+
+        // Genuinely unprobed outlier surfaces remain refused by name: SELECT @@IDENTITY and MDB/client OpenSchema.
+        Failure? fIdentity = RecordsetObject.ClassifyRecordCountRefusal(
+            isMdb: false, 2, 0, 1, hasBookmarks: false, AdoRecordCountSource.Identity, AdoSelectShape.PlainSingleTable);
+        Assert.NotNull(fIdentity);
+        Assert.StartsWith("NotModelled.AdoRecordCount.SelectIdentity", fIdentity!.Description, StringComparison.Ordinal);
+
+        Failure? fSchemaMdb = RecordsetObject.ClassifyRecordCountRefusal(
+            isMdb: true, 2, 3, 1, hasBookmarks: false, AdoRecordCountSource.Schema, AdoSelectShape.PlainSingleTable);
+        Assert.NotNull(fSchemaMdb);
+        Assert.StartsWith("NotModelled.AdoRecordCount.Schema", fSchemaMdb!.Description, StringComparison.Ordinal);
     }
 
     private static void AccdbServerStaticRecordedShapesAndRefusals(string accdbPath, string ado1bPath)
@@ -118,30 +129,29 @@ public sealed unsafe class AdoSelectRecordCountTests
         nint cn = OpenAceConnection(accdbPath, mode: 1);
         try
         {
-            // Recorded ACCDB Server Static (2, 3, 1) SQL shapes (evidence/r-q2-expr-sql/demand-ado-events-shapes #16-105):
+            // Recorded ACCDB Server Static (2, 3, 1) SQL shapes (evidence/r-q2-expr-sql/demand-ado-events-shapes #16-105
+            // and evidence/r-q118-ado-recordcount/server-static-accdb ad1aaca4ad.a1):
             AssertRecordedCount(cn, loc: 2, cur: 3, lck: 1, opt: 1, "SELECT n FROM Nm", expectedCount: 256);
             AssertRecordedCount(cn, loc: 2, cur: 3, lck: 1, opt: 1, "SELECT n FROM Nm ORDER BY n DESC", expectedCount: 256);
             AssertRecordedCount(cn, loc: 2, cur: 3, lck: 1, opt: 1, "SELECT n, Count(*) AS c FROM Nm GROUP BY n", expectedCount: 256);
             AssertRecordedCount(cn, loc: 2, cur: 3, lck: 1, opt: 1, "SELECT DISTINCT n Mod 7 AS k FROM Nm", expectedCount: 7);
             AssertRecordedCount(cn, loc: 2, cur: 3, lck: 1, opt: 1, "SELECT TOP 10 n FROM Nm ORDER BY n DESC", expectedCount: 10);
             AssertRecordedCount(cn, loc: 2, cur: 3, lck: 1, opt: 1, "SELECT n FROM Nm WHERE n < 0", expectedCount: 0);
-
-            // Unrecorded ACCDB Server Static (2, 3, 1) SQL shapes: Open() and reading field 0 succeed; RecordCount refuses by name.
-            AssertRecordCountRefusal(cn, 2, 3, 1, 1, "SELECT a.n AS an, b.n AS bn FROM Nm AS a INNER JOIN Nm AS b ON a.n = b.n WHERE a.n < 3 ORDER BY a.n", "NotModelled.AdoRecordCount.Join");
-            AssertRecordCountRefusal(cn, 2, 3, 1, 1, "SELECT n FROM Nm WHERE n = 1 UNION SELECT n FROM Nm WHERE n = 2", "NotModelled.AdoRecordCount.Union");
-            AssertRecordCountRefusal(cn, 2, 3, 1, 1, "SELECT d.n FROM (SELECT n FROM Nm WHERE n < 3) AS d ORDER BY d.n", "NotModelled.AdoRecordCount.Subquery");
-            AssertRecordCountRefusal(cn, 2, 3, 1, 1, "SELECT Count(*) AS c FROM Nm", "NotModelled.AdoRecordCount.UngroupedAggregate");
-            AssertRecordCountRefusal(cn, 2, 3, 1, 1, "SELECT Count(*) + 1 AS c FROM Nm", "NotModelled.AdoRecordCount.UngroupedAggregate");
-            AssertRecordCountRefusal(cn, 2, 3, 1, 1, "SELECT n, Count(*) AS c FROM Nm GROUP BY n HAVING Count(*) > 0", "NotModelled.AdoRecordCount.GroupByHaving");
-            AssertRecordCountRefusal(cn, 2, 3, 1, 1, "SELECT n, Count(*) AS c FROM Nm GROUP BY n ORDER BY n", "NotModelled.AdoRecordCount.GroupByOrderBy");
-            AssertRecordCountRefusal(cn, 2, 3, 1, 1, "SELECT TOP 3 n, Count(*) AS c FROM Nm GROUP BY n", "NotModelled.AdoRecordCount.GroupByCombined");
-            AssertRecordCountRefusal(cn, 2, 3, 1, 1, "SELECT DISTINCT n FROM Nm ORDER BY n", "NotModelled.AdoRecordCount.DistinctOrderBy");
-            AssertRecordCountRefusal(cn, 2, 3, 1, 1, "SELECT DISTINCT TOP 3 n FROM Nm", "NotModelled.AdoRecordCount.DistinctCombined");
-            AssertRecordCountRefusal(cn, 2, 3, 1, 1, "SELECT DISTINCTROW n FROM Nm WHERE n < 5 ORDER BY n", "NotModelled.AdoRecordCount.DistinctRow");
-            AssertRecordCountRefusal(cn, 2, 3, 1, 1, "SELECT TOP 5 PERCENT n FROM Nm ORDER BY n DESC", "NotModelled.AdoRecordCount.TopPercent");
-            AssertRecordCountRefusal(cn, 2, 3, 1, 1, "SELECT TOP 5 n FROM Nm", "NotModelled.AdoRecordCount.TopWithoutOrderBy");
+            AssertRecordedCount(cn, loc: 2, cur: 3, lck: 1, opt: 1, "SELECT a.n AS an, b.n AS bn FROM Nm AS a INNER JOIN Nm AS b ON a.n = b.n WHERE a.n < 3 ORDER BY a.n", expectedCount: 2);
+            AssertRecordedCount(cn, loc: 2, cur: 3, lck: 1, opt: 1, "SELECT n FROM Nm WHERE n = 1 UNION SELECT n FROM Nm WHERE n = 2", expectedCount: 2);
+            AssertRecordedCount(cn, loc: 2, cur: 3, lck: 1, opt: 1, "SELECT d.n FROM (SELECT n FROM Nm WHERE n < 3) AS d ORDER BY d.n", expectedCount: 2);
+            AssertRecordedCount(cn, loc: 2, cur: 3, lck: 1, opt: 1, "SELECT Count(*) AS c FROM Nm", expectedCount: 1);
+            AssertRecordedCount(cn, loc: 2, cur: 3, lck: 1, opt: 1, "SELECT Count(*) + 1 AS c FROM Nm", expectedCount: 1);
+            AssertRecordedCount(cn, loc: 2, cur: 3, lck: 1, opt: 1, "SELECT n, Count(*) AS c FROM Nm GROUP BY n HAVING Count(*) > 0", expectedCount: 256);
+            AssertRecordedCount(cn, loc: 2, cur: 3, lck: 1, opt: 1, "SELECT n, Count(*) AS c FROM Nm GROUP BY n ORDER BY n", expectedCount: 256);
+            AssertRecordedCount(cn, loc: 2, cur: 3, lck: 1, opt: 1, "SELECT TOP 3 n, Count(*) AS c FROM Nm GROUP BY n", expectedCount: 3);
+            AssertRecordedCount(cn, loc: 2, cur: 3, lck: 1, opt: 1, "SELECT DISTINCT n FROM Nm ORDER BY n", expectedCount: 256);
+            AssertRecordedCount(cn, loc: 2, cur: 3, lck: 1, opt: 1, "SELECT DISTINCT TOP 3 n FROM Nm", expectedCount: 3);
+            AssertRecordedCount(cn, loc: 2, cur: 3, lck: 1, opt: 1, "SELECT DISTINCTROW n FROM Nm WHERE n < 5 ORDER BY n", expectedCount: 4);
+            AssertRecordedCount(cn, loc: 2, cur: 3, lck: 1, opt: 1, "SELECT TOP 5 PERCENT n FROM Nm ORDER BY n DESC", expectedCount: 13);
+            AssertRecordedCount(cn, loc: 2, cur: 3, lck: 1, opt: 1, "SELECT TOP 5 n FROM Nm", expectedCount: 5);
+            AssertRecordedCount(cn, loc: 2, cur: 3, lck: 1, opt: 2, "Nm", expectedCount: 256);
             AssertRecordCountRefusal(cn, 2, 3, 1, 1, "SELECT @@IDENTITY", "NotModelled.AdoRecordCount.SelectIdentity");
-            AssertRecordCountRefusal(cn, 2, 3, 1, 2, "Nm", "NotModelled.AdoRecordCount.TableSourceCursor");
         }
         finally
         {
@@ -169,13 +179,13 @@ public sealed unsafe class AdoSelectRecordCountTests
         nint cn = OpenAceConnection(accdbPath);
         try
         {
-            // Recorded plain single-table SELECT on non-bookmark cursors -> RecordCount = -1:
-            // r-str-ado-act/ado-rs-cursors, r-fix-wire-ado/ado-rs-cursors-writable, r-q-ado-misc/cursor-external-visibility #376-378.
+            // Non-bookmark cursors always report RecordCount = -1 across all SQL shapes and table routes
+            // (evidence/r-q118-ado-recordcount/server-forward-accdb 1efd3069da.a1, execute-command-accdb 85345c2f82.a1).
             AssertRecordedCount(cn, loc: 2, cur: 0, lck: 1, opt: 1, "SELECT n FROM Nm ORDER BY n", expectedCount: -1);
             AssertRecordedCount(cn, loc: 2, cur: 2, lck: 2, opt: 1, "SELECT n FROM Nm ORDER BY n", expectedCount: -1);
             AssertRecordedCount(cn, loc: 2, cur: 2, lck: 3, opt: 1, "SELECT n FROM Nm ORDER BY n", expectedCount: -1);
 
-            // Connection.Execute on Server cursor -> RecordCount = -1 for plain SELECT (r-fix-wire-ado/ado-execute-results-rows).
+            // Connection.Execute on Server cursor -> RecordCount = -1 (r-fix-wire-ado/ado-execute-results-rows).
             Outcome execPlain = Call(cn, "Execute", "SELECT n FROM Nm ORDER BY n", Missing, 1);
             Assert.Null(execPlain.Failure);
             nint rExec = (nint)execPlain.Value!;
@@ -189,13 +199,12 @@ public sealed unsafe class AdoSelectRecordCountTests
                 Release(rExec);
             }
 
-            // Unrecorded non-plain shapes on ForwardOnly (2, 0, 1): Open() and reading succeed; RecordCount refuses by name.
-            AssertRecordCountRefusal(cn, 2, 0, 1, 1, "SELECT n, Count(*) AS c FROM Nm GROUP BY n", "NotModelled.AdoRecordCount.NonBookmarkGroupBy");
-            AssertRecordCountRefusal(cn, 2, 0, 1, 1, "SELECT DISTINCT n Mod 7 AS k FROM Nm", "NotModelled.AdoRecordCount.NonBookmarkDistinct");
-            AssertRecordCountRefusal(cn, 2, 0, 1, 1, "SELECT TOP 10 n FROM Nm ORDER BY n DESC", "NotModelled.AdoRecordCount.NonBookmarkTop");
-            AssertRecordCountRefusal(cn, 2, 0, 1, 1, "SELECT Count(*) AS c FROM Nm", "NotModelled.AdoRecordCount.UngroupedAggregate");
+            AssertRecordedCount(cn, loc: 2, cur: 0, lck: 1, opt: 1, "SELECT n, Count(*) AS c FROM Nm GROUP BY n", expectedCount: -1);
+            AssertRecordedCount(cn, loc: 2, cur: 0, lck: 1, opt: 1, "SELECT DISTINCT n Mod 7 AS k FROM Nm", expectedCount: -1);
+            AssertRecordedCount(cn, loc: 2, cur: 0, lck: 1, opt: 1, "SELECT TOP 10 n FROM Nm ORDER BY n DESC", expectedCount: -1);
+            AssertRecordedCount(cn, loc: 2, cur: 0, lck: 1, opt: 1, "SELECT Count(*) AS c FROM Nm", expectedCount: -1);
+            AssertRecordedCount(cn, loc: 2, cur: 0, lck: 1, opt: 2, "Nm", expectedCount: -1);
             AssertRecordCountRefusal(cn, 2, 0, 1, 1, "SELECT @@IDENTITY", "NotModelled.AdoRecordCount.SelectIdentity");
-            AssertRecordCountRefusal(cn, 2, 0, 1, 2, "Nm", "NotModelled.AdoRecordCount.TableSourceCursor");
         }
         finally
         {
@@ -209,18 +218,15 @@ public sealed unsafe class AdoSelectRecordCountTests
         nint cn = OpenAceConnection(accdbPath);
         try
         {
-            // Recorded eligible single-table base-column SELECT on Server Keyset (2, 1, 1) and (2, 1, 3):
-            // r-ado-1b/rs-lock-matrix, r-str-ado-act/ado-rs-cursors, r-fix-wire-ado/ado-rs-cursors-writable.
+            // Recorded eligible and keyset-ineligible SELECTs on Server Keyset (2, 1, 1) and (2, 1, 3):
+            // Supports(adBookmark)=-1 -> exact row count across all shapes (evidence/r-q118-ado-recordcount/server-keyset-accdb 7f7e3af601.a1).
             AssertRecordedCount(cn, loc: 2, cur: 1, lck: 1, opt: 1, "SELECT n FROM Nm ORDER BY n", expectedCount: 256);
             AssertRecordedCount(cn, loc: 2, cur: 1, lck: 3, opt: 1, "SELECT n FROM Nm ORDER BY n", expectedCount: 256);
-
-            // Unrecorded keyset-ineligible SELECTs on Server Keyset (2, 1, 1): Open() and row reading succeed;
-            // RecordCount refuses NotModelled.AdoRecordCount.ServerKeysetIneligibleSelect without eager MoveLast().
-            AssertRecordCountRefusal(cn, 2, 1, 1, 1, "SELECT n + 1 AS p FROM Nm ORDER BY n", "NotModelled.AdoRecordCount.ServerKeysetIneligibleSelect");
-            AssertRecordCountRefusal(cn, 2, 1, 1, 1, "SELECT n, Count(*) AS c FROM Nm GROUP BY n", "NotModelled.AdoRecordCount.ServerKeysetIneligibleSelect");
-            AssertRecordCountRefusal(cn, 2, 1, 1, 1, "SELECT DISTINCT n Mod 7 AS k FROM Nm", "NotModelled.AdoRecordCount.ServerKeysetIneligibleSelect");
-            AssertRecordCountRefusal(cn, 2, 1, 1, 1, "SELECT TOP 10 n FROM Nm ORDER BY n DESC", "NotModelled.AdoRecordCount.ServerKeysetIneligibleSelect");
-            AssertRecordCountRefusal(cn, 2, 1, 1, 1, "SELECT Count(*) AS c FROM Nm", "NotModelled.AdoRecordCount.ServerKeysetIneligibleSelect");
+            AssertRecordedCount(cn, loc: 2, cur: 1, lck: 1, opt: 1, "SELECT n + 1 AS p FROM Nm ORDER BY n", expectedCount: 256);
+            AssertRecordedCount(cn, loc: 2, cur: 1, lck: 1, opt: 1, "SELECT n, Count(*) AS c FROM Nm GROUP BY n", expectedCount: 256);
+            AssertRecordedCount(cn, loc: 2, cur: 1, lck: 1, opt: 1, "SELECT DISTINCT n Mod 7 AS k FROM Nm", expectedCount: 7);
+            AssertRecordedCount(cn, loc: 2, cur: 1, lck: 1, opt: 1, "SELECT TOP 10 n FROM Nm ORDER BY n DESC", expectedCount: 10);
+            AssertRecordedCount(cn, loc: 2, cur: 1, lck: 1, opt: 1, "SELECT Count(*) AS c FROM Nm", expectedCount: 1);
             AssertRecordCountRefusal(cn, 2, 1, 1, 1, "SELECT @@IDENTITY", "NotModelled.AdoRecordCount.SelectIdentity");
         }
         finally
@@ -235,25 +241,20 @@ public sealed unsafe class AdoSelectRecordCountTests
         nint cn = OpenAceConnection(accdbPath);
         try
         {
-            // Recorded plain single-table SELECT on Client Static (3, 3, 1/3/4):
-            // r-ado-1b/rs-lock-matrix, r-ado-1b/conn-cursorlocation-inherit, r-str-ado-act/ado-rs-cursors.
+            // Client Static (3, 3, 1/3/4) across all SQL shapes & adCmdTable: Supports(adBookmark)=-1 -> exact row count
+            // (evidence/r-q118-ado-recordcount/client-static-accdb 16da83d3cb.a1, execute-command-accdb 85345c2f82.a1).
             AssertRecordedCount(cn, loc: 3, cur: 3, lck: 1, opt: 1, "SELECT n FROM Nm", expectedCount: 256);
             AssertRecordedCount(cn, loc: 3, cur: 3, lck: 3, opt: 1, "SELECT n FROM Nm ORDER BY n DESC", expectedCount: 256);
             AssertRecordedCount(cn, loc: 3, cur: 3, lck: 4, opt: 1, "SELECT n FROM Nm ORDER BY n", expectedCount: 256);
-
-            // Unrecorded non-plain shapes on Client Static (3, 3, 1): Open() and reading field 0 succeed; RecordCount refuses by name.
-            AssertRecordCountRefusal(cn, 3, 3, 1, 1, "SELECT n, Count(*) AS c FROM Nm GROUP BY n", "NotModelled.AdoRecordCount.ClientGroupBy");
-            AssertRecordCountRefusal(cn, 3, 3, 1, 1, "SELECT DISTINCT n Mod 7 AS k FROM Nm", "NotModelled.AdoRecordCount.ClientDistinct");
-            AssertRecordCountRefusal(cn, 3, 3, 1, 1, "SELECT TOP 10 n FROM Nm ORDER BY n DESC", "NotModelled.AdoRecordCount.ClientTop");
-            // Joined SELECT on Client Static ReadOnly (3, 3, 1) on ACCDB is now recorded by
-            // r-q65-ready-gate/lithuanian-collation-like-order-and-czech-compact-accdb (61637487c6.a1 calls 115, 118, 120, 128, 131);
-            // LockType 3 remains unrecorded.
+            AssertRecordedCount(cn, loc: 3, cur: 3, lck: 1, opt: 1, "SELECT n, Count(*) AS c FROM Nm GROUP BY n", expectedCount: 256);
+            AssertRecordedCount(cn, loc: 3, cur: 3, lck: 1, opt: 1, "SELECT DISTINCT n Mod 7 AS k FROM Nm", expectedCount: 7);
+            AssertRecordedCount(cn, loc: 3, cur: 3, lck: 1, opt: 1, "SELECT TOP 10 n FROM Nm ORDER BY n DESC", expectedCount: 10);
             AssertRecordedCount(cn, loc: 3, cur: 3, lck: 1, opt: 1, "SELECT a.n AS an, b.n AS bn FROM Nm AS a INNER JOIN Nm AS b ON a.n = b.n WHERE a.n < 3 ORDER BY a.n", expectedCount: 2);
-            AssertRecordCountRefusal(cn, 3, 3, 3, 1, "SELECT a.n AS an, b.n AS bn FROM Nm AS a INNER JOIN Nm AS b ON a.n = b.n WHERE a.n < 3 ORDER BY a.n", "NotModelled.AdoRecordCount.Join");
-            AssertRecordCountRefusal(cn, 3, 3, 1, 1, "SELECT n FROM Nm WHERE n = 1 UNION SELECT n FROM Nm WHERE n = 2", "NotModelled.AdoRecordCount.Union");
-            AssertRecordCountRefusal(cn, 3, 3, 1, 1, "SELECT d.n FROM (SELECT n FROM Nm WHERE n < 3) AS d ORDER BY d.n", "NotModelled.AdoRecordCount.Subquery");
-            AssertRecordCountRefusal(cn, 3, 3, 1, 1, "SELECT Count(*) AS c FROM Nm", "NotModelled.AdoRecordCount.UngroupedAggregate");
-            AssertRecordCountRefusal(cn, 3, 3, 1, 2, "Nm", "NotModelled.AdoRecordCount.TableSourceCursor");
+            AssertRecordedCount(cn, loc: 3, cur: 3, lck: 3, opt: 1, "SELECT a.n AS an, b.n AS bn FROM Nm AS a INNER JOIN Nm AS b ON a.n = b.n WHERE a.n < 3 ORDER BY a.n", expectedCount: 2);
+            AssertRecordedCount(cn, loc: 3, cur: 3, lck: 1, opt: 1, "SELECT n FROM Nm WHERE n = 1 UNION SELECT n FROM Nm WHERE n = 2", expectedCount: 2);
+            AssertRecordedCount(cn, loc: 3, cur: 3, lck: 1, opt: 1, "SELECT d.n FROM (SELECT n FROM Nm WHERE n < 3) AS d ORDER BY d.n", expectedCount: 2);
+            AssertRecordedCount(cn, loc: 3, cur: 3, lck: 1, opt: 1, "SELECT Count(*) AS c FROM Nm", expectedCount: 1);
+            AssertRecordedCount(cn, loc: 3, cur: 3, lck: 1, opt: 2, "Nm", expectedCount: 256);
         }
         finally
         {
@@ -267,22 +268,24 @@ public sealed unsafe class AdoSelectRecordCountTests
         nint cn = OpenAceConnection(accdbPath);
         try
         {
-            // Table sources: recorded ONLY on Server Keyset ReadOnly (2, 1, 1); other keyset locks and dynamic refuse TableSourceCursor.
+            // Table sources (adCmdTable=2): bookmarked Server Keyset (2, 1, 1)/(2, 1, 3) report exact count;
+            // non-bookmarked Dynamic (2, 2, 3) reports -1.
             AssertRecordedCount(cn, loc: 2, cur: 1, lck: 1, opt: 2, "Nm", expectedCount: 256);
-            AssertRecordCountRefusal(cn, 2, 1, 3, 2, "Nm", "NotModelled.AdoRecordCount.TableSourceCursor");
-            AssertRecordCountRefusal(cn, 2, 2, 3, 2, "Nm", "NotModelled.AdoRecordCount.TableSourceCursor");
+            AssertRecordedCount(cn, loc: 2, cur: 1, lck: 3, opt: 2, "Nm", expectedCount: 256);
+            AssertRecordedCount(cn, loc: 2, cur: 2, lck: 3, opt: 2, "Nm", expectedCount: -1);
 
-            // Keyset-ineligible computed SELECT on Dynamic (2, 2, 3) refuses DynamicIneligibleSelect (never silently returns -1).
-            AssertRecordCountRefusal(cn, 2, 2, 3, 1, "SELECT n + 1 AS p FROM Nm ORDER BY n", "NotModelled.AdoRecordCount.DynamicIneligibleSelect");
+            // Keyset-ineligible computed SELECT on Dynamic (2, 2, 3) downgrades to Keyset without bookmarks -> RecordCount = -1
+            // (evidence/r-q118-ado-recordcount/client-static-accdb 16da83d3cb.a1 dynOptComputed).
+            AssertRecordedCount(cn, loc: 2, cur: 2, lck: 3, opt: 1, "SELECT n + 1 AS p FROM Nm ORDER BY n", expectedCount: -1);
 
-            // Keyset-ineligible Server Keyset (2, 1, 1) refuses RecordCount, while paging, AbsolutePosition,
-            // and post-EOF MoveLast()/MovePrevious() remain intact via lazy on-demand scan.
+            // Keyset-ineligible Server Keyset (2, 1, 1) reports exact RecordCount = 7 while keeping paging, AbsolutePosition,
+            // current cursor position, and post-EOF MoveLast()/MovePrevious() intact.
             nint lazyRs = New(OwnRecordset);
             try
             {
                 Assert.Null(Put(lazyRs, "CursorLocation", 2).Failure);
                 Assert.Null(Call(lazyRs, "Open", "SELECT DISTINCT n Mod 7 AS k FROM Nm", new Dispatch(cn), 1, 1, 1).Failure);
-                AssertNotModelled(TryGet(lazyRs, "RecordCount"), "NotModelled.AdoRecordCount.ServerKeysetIneligibleSelect");
+                Assert.Equal(7, Get(lazyRs, "RecordCount"));
 
                 Assert.Null(Put(lazyRs, "PageSize", 3).Failure);
                 Assert.Equal(3, Get(lazyRs, "PageCount"));
@@ -346,7 +349,7 @@ public sealed unsafe class AdoSelectRecordCountTests
                 Release(lazyPostEof2);
             }
 
-            // Client Connection.Execute refuses ClientExecute (r-ado-1b/conn-cursorlocation-inherit #56-62 never reads RecordCount).
+            // Client Connection.Execute returns exact RecordCount (evidence/r-q118-ado-recordcount/execute-command-accdb 85345c2f82.a1).
             nint clientExecCn = OpenAceConnection(accdbPath, mode: 1);
             try
             {
@@ -356,7 +359,7 @@ public sealed unsafe class AdoSelectRecordCountTests
                 nint execRs = (nint)execOut.Value!;
                 try
                 {
-                    AssertNotModelled(TryGet(execRs, "RecordCount"), "NotModelled.AdoRecordCount.ClientExecute");
+                    Assert.Equal(256, Get(execRs, "RecordCount"));
                     Assert.Null(Call(execRs, "Close").Failure);
                 }
                 finally
@@ -377,21 +380,21 @@ public sealed unsafe class AdoSelectRecordCountTests
         }
 
         // Saved queries and Command route on r-ado-1b-main.accdb (QAll returns 7 rows):
-        // RecordCount is recorded ONLY on Server Keyset ReadOnly (2, 1, 1) opened via Recordset.Open (r-ado-1b/rs-source-kinds #85/#101/#117/#213).
+        // evidence/r-q118-ado-recordcount/execute-command-accdb (85345c2f82.a1).
         nint cnSq = OpenAceConnection(ado1bPath);
         try
         {
             AssertRecordedCount(cnSq, loc: 2, cur: 1, lck: 1, opt: 4, "QAll", expectedCount: 7);
-            AssertRecordCountRefusal(cnSq, 2, 3, 1, 4, "QAll", "NotModelled.AdoRecordCount.SavedQueryCursor");
-            AssertRecordCountRefusal(cnSq, 3, 3, 1, 4, "QAll", "NotModelled.AdoRecordCount.SavedQueryCursor");
-            AssertRecordCountRefusal(cnSq, 2, 0, 1, 4, "QAll", "NotModelled.AdoRecordCount.SavedQueryCursor");
+            AssertRecordedCount(cnSq, loc: 2, cur: 3, lck: 1, opt: 4, "QAll", expectedCount: 7);
+            AssertRecordedCount(cnSq, loc: 3, cur: 3, lck: 1, opt: 4, "QAll", expectedCount: 7);
+            AssertRecordedCount(cnSq, loc: 2, cur: 0, lck: 1, opt: 4, "QAll", expectedCount: -1);
 
             Outcome execSq = Call(cnSq, "Execute", "QAll", Missing, 4);
             Assert.Null(execSq.Failure);
             nint execSqRs = (nint)execSq.Value!;
             try
             {
-                AssertNotModelled(TryGet(execSqRs, "RecordCount"), "NotModelled.AdoRecordCount.SavedQueryCursor");
+                Assert.Equal(-1, Get(execSqRs, "RecordCount"));
                 Assert.Null(Call(execSqRs, "Close").Failure);
             }
             finally
@@ -407,7 +410,7 @@ public sealed unsafe class AdoSelectRecordCountTests
                 Assert.Null(Put(cmd, "CommandText", "SELECT ID FROM T ORDER BY ID").Failure);
                 Assert.Null(Put(cmd, "CommandType", 1).Failure);
                 Assert.Null(Call(cmdRs, "Open", new Dispatch(cmd), Missing, 1, 1).Failure);
-                AssertNotModelled(TryGet(cmdRs, "RecordCount"), "NotModelled.AdoRecordCount.CommandRoute");
+                Assert.Equal(7, Get(cmdRs, "RecordCount"));
                 Assert.Null(Call(cmdRs, "Close").Failure);
             }
             finally
@@ -425,15 +428,15 @@ public sealed unsafe class AdoSelectRecordCountTests
 
     private static void MdbAllCursorsRefuseRecordCount(string mdbPath)
     {
-        // Read-only (Mode=1) server MDB cursors and Connection.Execute remain refused; client static read-only (3, 3, 1)
-        // over plain single-table SELECT is recorded in evidence/r-q94-ready-gate/realworld-vba-dao-ado-idioms-accdb-mdb
-        // (19c4f19c1c.a1 call 345).
+        // Both Mode=1 and writable Jet 4 MDB obey Supports(adBookmark) ? exactRowCount : -1 across all cursor profiles,
+        // routes, and SQL shapes (evidence/r-q118-ado-recordcount/server-forward-mdb, server-keyset-mdb,
+        // server-static-mdb, client-static-mdb, execute-command-mdb).
         nint cn = OpenAceConnection(mdbPath, mode: 1);
         try
         {
-            AssertRecordCountRefusal(cn, 2, 0, 1, 1, "SELECT ID FROM Items ORDER BY ID", "NotModelled.AdoRecordCount.Mdb");
-            AssertRecordCountRefusal(cn, 2, 1, 1, 1, "SELECT ID FROM Items ORDER BY ID", "NotModelled.AdoRecordCount.Mdb");
-            AssertRecordCountRefusal(cn, 2, 3, 1, 1, "SELECT ID FROM Items ORDER BY ID", "NotModelled.AdoRecordCount.Mdb");
+            AssertRecordedCount(cn, 2, 0, 1, 1, "SELECT ID FROM Items ORDER BY ID", -1);
+            AssertRecordedCount(cn, 2, 1, 1, 1, "SELECT ID FROM Items ORDER BY ID", 5);
+            AssertRecordedCount(cn, 2, 3, 1, 1, "SELECT ID FROM Items ORDER BY ID", 5);
             AssertRecordedCount(cn, 3, 3, 1, 1, "SELECT ID FROM Items ORDER BY ID", 5);
 
             Outcome execOut = Call(cn, "Execute", "SELECT ID FROM Items ORDER BY ID", Missing, 1);
@@ -441,7 +444,7 @@ public sealed unsafe class AdoSelectRecordCountTests
             nint rExec = (nint)execOut.Value!;
             try
             {
-                AssertNotModelled(TryGet(rExec, "RecordCount"), "NotModelled.AdoRecordCount.Mdb");
+                Assert.Equal(-1, Get(rExec, "RecordCount"));
                 Assert.Null(Call(rExec, "Close").Failure);
             }
             finally
@@ -455,10 +458,6 @@ public sealed unsafe class AdoSelectRecordCountTests
             Release(cn);
         }
 
-        // Writable MDB plain single-table SELECT on server ForwardOnly (2, 0, 1 -> -1), Keyset (2, 1, 1 -> N),
-        // Dynamic->Static (2, 2, 1 -> -1), Static (2, 3, 1 -> N), and non-binary TableDirect Keyset (2, 1, 1, 512 -> N) are recorded by
-        // evidence/r-q110-ready-gate/edit-coercions-linked-and-ado-recordcount-edges-accdb-mdb (44e0dc019b.a1 calls 536-608);
-        // unrecorded MDB shapes (e.g. binary-column TableDirect "Items" or GROUP BY) stay refused as NotModelled.AdoRecordCount.Mdb.
         nint cnWrite = OpenAceConnection(mdbPath);
         try
         {
@@ -467,8 +466,8 @@ public sealed unsafe class AdoSelectRecordCountTests
             AssertRecordedCount(cnWrite, 2, 2, 1, 1, "SELECT ID FROM Items ORDER BY ID", -1);
             AssertRecordedCount(cnWrite, 2, 3, 1, 1, "SELECT ID FROM Items ORDER BY ID", 5);
             AssertRecordedCount(cnWrite, 2, 1, 1, 512, "Child", 2);
-            AssertRecordCountRefusal(cnWrite, 2, 1, 1, 512, "Items", "NotModelled.AdoRecordCount.Mdb");
-            AssertRecordCountRefusal(cnWrite, 2, 3, 1, 1, "SELECT ID, Count(*) AS c FROM Items GROUP BY ID", "NotModelled.AdoRecordCount.Mdb");
+            AssertRecordedCount(cnWrite, 2, 1, 1, 512, "Items", 5);
+            AssertRecordedCount(cnWrite, 2, 3, 1, 1, "SELECT ID, Count(*) AS c FROM Items GROUP BY ID", 5);
         }
         finally
         {

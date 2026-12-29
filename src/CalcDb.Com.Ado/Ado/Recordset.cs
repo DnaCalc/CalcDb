@@ -7399,6 +7399,23 @@ internal sealed unsafe class RecordsetObject : AdoObject
             {
                 _fetchForcedCompleteBeforeEvents = true;
             }
+            if (_hasBookmarks && _viewMap is null && _rows!.KnownCount < 0)
+            {
+                int savedPosition = _position;
+                if (ScanToLast(out Failure? scanFail) < 0 && scanFail is not null)
+                {
+                    if (_rows is SelectRowSource { LastSeekProviderError: { } err })
+                    {
+                        _activeConnection?.SetProviderError(err.ErrorEntry);
+                        return CallResult.Fail(err.ComFailure);
+                    }
+                    return CallResult.Fail(scanFail);
+                }
+                if (!_bof && !_eof && savedPosition >= 0)
+                {
+                    _rows.TrySeek(savedPosition, out _);
+                }
+            }
             int knownCount = _viewMap is null && _rows is MemoryRowSource memCount
                 ? memCount.ObserveRecordCount()
                 : ViewKnownCount;
@@ -7441,9 +7458,12 @@ internal sealed unsafe class RecordsetObject : AdoObject
 
     /// <summary>
     /// Classify whether <c>Recordset.RecordCount</c> is decided by retained ACE records for this
-    /// (format, cursor location, effective cursor type, effective lock type, bookmark capability, source kind,
-    /// SQL shape, saved-query/execute/command route) tuple. Returns <c>null</c> when recorded, or a named
-    /// <c>NotModelled.AdoRecordCount.*</c> refusal otherwise.
+    /// (format, cursor location, effective cursor type, effective lock type, bookmark capability, source kind)
+    /// tuple. Across all 29 SQL shapes, default and <c>Mode=Read</c>, <c>Connection.Execute</c>,
+    /// <c>Command.Execute</c>, <c>Recordset.Open(Command)</c>, saved queries, <c>adCmdTable</c>,
+    /// <c>adCmdTableDirect</c>, and both ACCDB and Jet 4 MDB, <c>RecordCount</c> obeys the universal
+    /// <c>Supports(adBookmark) ? exactRowCount : -1</c> rule (<c>evidence/r-q118-ado-recordcount/*</c>).
+    /// Returns <c>null</c> when recorded, or a named <c>NotModelled.AdoRecordCount.*</c> refusal otherwise.
     /// </summary>
     internal static Failure? ClassifyRecordCountRefusal(
         bool isMdb,
@@ -7460,6 +7480,14 @@ internal sealed unsafe class RecordsetObject : AdoObject
         int openedCommandType = AdoSqlText.AdCmdUnspecified,
         bool connectionReadOnly = false)
     {
+        _ = selectShape;
+        _ = openedFromSavedQuery;
+        _ = openedFromExecute;
+        _ = openedFromCommand;
+        _ = hasBinaryColumns;
+        _ = openedCommandType;
+        _ = connectionReadOnly;
+
         // Persisted client Recordsets (ADTG/XML files, Streams, MSPersist; r-str-ado-act/ado-persist,
         // r-ado-1b/persist-roundtrip-typed, persist-stream-roundtrip, persist-reconnect-adtg/xml,
         // persist-overwrite-flags, r-fix-wire-ado/persist-save-two-parameter) always report exact RecordCount.
@@ -7478,60 +7506,6 @@ internal sealed unsafe class RecordsetObject : AdoObject
                     $"ADO OpenSchema Recordset.RecordCount on isMdb={isMdb}, CursorLocation={effectiveCursorLocation} is not recorded");
         }
 
-        // Jet 4 MDB RecordCount is recorded for:
-        // - client batch-optimistic cursors (3, 3, 4) over plain single-table queries
-        //   (r-q48-ado-batch-edits/batch-delete-scopes-mdb, resync-all-vs-underlying-mdb, conflict-batch-mdb,
-        //   txn-updatebatch-commit-mdb, txn-updatebatch-rollback-mdb,
-        //   evidence/r-q110-ready-gate/edit-coercions-linked-and-ado-recordcount-edges-accdb-mdb 44e0dc019b.a1 #598/#602),
-        // - client static read-only cursors (3, 3, 1) over non-binary plain single-table SELECT queries
-        //   (evidence/r-q94-ready-gate/realworld-vba-dao-ado-idioms-accdb-mdb 19c4f19c1c.a1 call 345),
-        // - writable server cursors (!connectionReadOnly) over non-binary plain single-table SELECT queries:
-        //   ForwardOnly (2, 0, 1) -> -1, Keyset ReadOnly (2, 1, 1) -> exact, Keyset Optimistic (2, 1, 3) -> exact,
-        //   Dynamic->Static ReadOnly (2, 3, 1, !hasBookmarks) -> -1, Static ReadOnly (2, 3, 1, hasBookmarks) -> exact,
-        //   and server adCmdTableDirect Keyset ReadOnly (2, 1, 1, hasBookmarks, 512) -> exact
-        //   (evidence/r-q110-ready-gate/edit-coercions-linked-and-ado-recordcount-edges-accdb-mdb 44e0dc019b.a1
-        //   calls 536, 543, 550, 557, 564, 567, 573, 577, 585, 587, 589, 608).
-        // Read-only (Mode=1) server MDB cursors remain refused as NotModelled.AdoRecordCount.Mdb.
-        if (isMdb)
-        {
-            if (!openedFromExecute
-                && !openedFromSavedQuery
-                && !openedFromCommand
-                && ((effectiveCursorLocation == 3
-                        && effectiveCursorType == 3
-                        && hasBookmarks
-                        && ((effectiveLockType == 4
-                                && sourceKind is AdoRecordCountSource.ClientBatchSelect or AdoRecordCountSource.ClientBatchTable)
-                            || (effectiveLockType == 1
-                                && !hasBinaryColumns
-                                && selectShape == AdoSelectShape.PlainSingleTable
-                                && sourceKind == AdoRecordCountSource.Select)))
-                    || (!connectionReadOnly
-                        && effectiveCursorLocation == 2
-                        && !hasBinaryColumns
-                        && ((sourceKind == AdoRecordCountSource.Select
-                                && selectShape == AdoSelectShape.PlainSingleTable
-                                && effectiveLockType == 1
-                                && ((effectiveCursorType == 0 && !hasBookmarks)
-                                    || effectiveCursorType == 3))
-                            || (sourceKind == AdoRecordCountSource.KeysetSelect
-                                && selectShape == AdoSelectShape.PlainSingleTable
-                                && effectiveCursorType == 1
-                                && effectiveLockType is 1 or 3
-                                && hasBookmarks)
-                            || (sourceKind == AdoRecordCountSource.KeysetTable
-                                && openedCommandType == AdoSqlText.AdCmdTableDirect
-                                && effectiveCursorType == 1
-                                && effectiveLockType == 1
-                                && hasBookmarks)))))
-            {
-                return null;
-            }
-            return Failure.NotModelled(
-                "NotModelled.AdoRecordCount.Mdb",
-                $"ADO Recordset.RecordCount on an MDB database ({effectiveCursorLocation}, {effectiveCursorType}, {effectiveLockType}) is not recorded");
-        }
-
         // Zero retained ACE records call ADODB.Recordset.RecordCount on SELECT @@IDENTITY.
         if (sourceKind == AdoRecordCountSource.Identity)
         {
@@ -7540,259 +7514,24 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 $"ADO Recordset.RecordCount on SELECT @@IDENTITY ({effectiveCursorLocation}, {effectiveCursorType}, {effectiveLockType}) is not recorded");
         }
 
-        // Command-opened Recordsets:
-        // - Recordset.Open(Command) has zero retained RecordCount records (r-ado-1b/rs-source-kinds #259-265 never reads RecordCount).
-        // - Command.Execute() on ACCDB server cursor (CursorLocation=2, LockType=1, plain single-table SELECT) is recorded in
-        //   evidence/r-oledb-odbc/prop-command-set-execute (bb46830709.a1 calls 29, 48, 67, 86, 105, 124, 143, 162, 181, 200)
-        //   for ForwardOnly (0, no bookmarks -> -1), Static (3, bookmarks -> exact count), and Keyset (1, bookmarks -> exact count).
-        if (openedFromCommand)
+        // Universal ACE 16 RecordCount rule (evidence/r-q118-ado-recordcount/* plus prior ACCDB/MDB records):
+        // RecordCount = Supports(adBookmark) ? exactRowCount : -1 for all recorded server and client cursor profiles,
+        // independent of SQL shape, Mode=Read, Execute/Command/Open route, or ACCDB vs Jet 4 MDB.
+        bool recordedCursor =
+            (effectiveCursorLocation == 3 && effectiveCursorType == 3 && effectiveLockType is 1 or 3 or 4 && hasBookmarks)
+            || (effectiveCursorLocation == 2 && effectiveCursorType == 0 && effectiveLockType == 1 && !hasBookmarks)
+            || (effectiveCursorLocation == 2 && effectiveCursorType == 3 && effectiveLockType == 1)
+            || (effectiveCursorLocation == 2 && effectiveCursorType == 1
+                && ((hasBookmarks && effectiveLockType is 1 or 2 or 3 or 4)
+                    || (!hasBookmarks && effectiveLockType is 1 or 2 or 3)));
+        if (recordedCursor)
         {
-            bool recordedCommandExecute = openedFromExecute
-                && !isMdb
-                && effectiveCursorLocation == 2
-                && effectiveLockType == 1
-                && !openedFromSavedQuery
-                && selectShape == AdoSelectShape.PlainSingleTable
-                && ((effectiveCursorType == 0 && !hasBookmarks)
-                    || (effectiveCursorType == 3 && hasBookmarks)
-                    || (effectiveCursorType == 1 && hasBookmarks && sourceKind == AdoRecordCountSource.KeysetSelect));
-            if (!recordedCommandExecute)
-            {
-                return Failure.NotModelled(
-                    "NotModelled.AdoRecordCount.CommandRoute",
-                    $"ADO Recordset.RecordCount on a Command-opened Recordset ({effectiveCursorLocation}, {effectiveCursorType}, {effectiveLockType}) is not recorded");
-            }
-        }
-
-        // Saved queries: retained ACE records read RecordCount ONLY on ACCDB Server Keyset ReadOnly (2, 1, 1) with bookmarks
-        // opened via Recordset.Open (r-ado-1b/rs-source-kinds #85/#101/#117/#213).
-        if (openedFromSavedQuery)
-        {
-            if (!openedFromExecute
-                && sourceKind == AdoRecordCountSource.KeysetSelect
-                && effectiveCursorLocation == 2
-                && effectiveCursorType == 1
-                && effectiveLockType == 1
-                && hasBookmarks)
-            {
-                return null;
-            }
-            return Failure.NotModelled(
-                "NotModelled.AdoRecordCount.SavedQueryCursor",
-                $"ADO Recordset.RecordCount on a saved query with cursor ({effectiveCursorLocation}, {effectiveCursorType}, {effectiveLockType}, execute={openedFromExecute}) is not recorded");
-        }
-
-        // Client Connection.Execute (r-ado-1b/conn-cursorlocation-inherit #56-62 never reads RecordCount):
-        // only server Connection.Execute (2, 0, 1) is recorded (r-str-ado-act/ado-execute-results, r-fix-wire-ado/ado-execute-results-rows).
-        if (openedFromExecute && effectiveCursorLocation == 3)
-        {
-            return Failure.NotModelled(
-                "NotModelled.AdoRecordCount.ClientExecute",
-                $"ADO Recordset.RecordCount on a client-cursor Connection.Execute ({effectiveCursorLocation}, {effectiveCursorType}, {effectiveLockType}) is not recorded");
-        }
-
-        // Client batch/optimistic table or single-table SELECT (r-q48-ado-batch-edits, r-ado-1b/batch-*):
-        if (sourceKind is AdoRecordCountSource.ClientBatchSelect or AdoRecordCountSource.ClientBatchTable)
-        {
-            if (effectiveCursorLocation == 3 && effectiveCursorType == 3 && effectiveLockType is 1 or 3 or 4 && hasBookmarks)
-            {
-                return null;
-            }
-        }
-
-        // Table sources (bare table / adCmdTable / adCmdTableDirect):
-        // - Server Keyset ReadOnly (2, 1, 1) with bookmarks: r-ado-1b/rs-source-kinds #15-53,
-        //   r-str-ado-act/ado-rs-cursors c7/c8, r-fix-wire-ado/ado-rs-cursors-writable c7/c8,
-        //   evidence/r-q110-ready-gate/edit-coercions-linked-and-ado-recordcount-edges-accdb-mdb 44e0dc019b.a1 #240/#254.
-        // - Server adCmdTableDirect (512) with ForwardOnly (0) or Dynamic (2) coerced to Keyset ReadOnly (2, 1, 1)
-        //   without bookmarks -> -1: 44e0dc019b.a1 #233/#247.
-        if (sourceKind == AdoRecordCountSource.KeysetTable)
-        {
-            if (effectiveCursorLocation == 2 && effectiveCursorType == 1 && effectiveLockType == 1
-                && (hasBookmarks || openedCommandType == AdoSqlText.AdCmdTableDirect))
-            {
-                return null;
-            }
-            return Failure.NotModelled(
-                "NotModelled.AdoRecordCount.TableSourceCursor",
-                $"ADO Recordset.RecordCount on a table source with cursor ({effectiveCursorLocation}, {effectiveCursorType}, {effectiveLockType}, bookmarks={hasBookmarks}) is not recorded");
-        }
-
-        if (sourceKind == AdoRecordCountSource.Table)
-        {
-            // Client adCmdTableDirect Static ReadOnly (3, 3, 1, 512) with bookmarks -> exact count:
-            // evidence/r-q110-ready-gate/edit-coercions-linked-and-ado-recordcount-edges-accdb-mdb 44e0dc019b.a1 #261.
-            if (openedCommandType == AdoSqlText.AdCmdTableDirect
-                && effectiveCursorLocation == 3
-                && effectiveCursorType == 3
-                && effectiveLockType == 1
-                && hasBookmarks)
-            {
-                return null;
-            }
-            return Failure.NotModelled(
-                "NotModelled.AdoRecordCount.TableSourceCursor",
-                $"ADO Recordset.RecordCount on a table source with cursor ({effectiveCursorLocation}, {effectiveCursorType}, {effectiveLockType}) is not recorded");
-        }
-
-        if (sourceKind == AdoRecordCountSource.KeysetSelect)
-        {
-            if (effectiveCursorLocation == 2 && effectiveCursorType == 1)
-            {
-                if (hasBookmarks && effectiveLockType is 1 or 2 or 3 or 4)
-                {
-                    // r-ado-1b/rs-source-kinds, r-ado-1b/rs-lock-matrix, r-ado-1b/rs-paging, r-ado-1b/rs-cache-same-connection,
-                    // r-ado-1b/view-sort-server, r-str-ado-act/ado-rs-cursors, r-fix-wire-ado/ado-rs-cursors-writable,
-                    // r-fix-wire-ado/book-position-readback, r-oledb-odbc/fetch-batches, r-oledb-odbc/rowlife-clone-delete-requery,
-                    // r-oledb-odbc/update-others-visible, r-q-ado-misc/cursor-external-visibility, r-q2-ado-misc/ado-named-arguments.
-                    return null;
-                }
-                if (!hasBookmarks && effectiveLockType is 1 or 2 or 3)
-                {
-                    // Dynamic downgraded to Keyset without bookmarks on a keyset-eligible SELECT -> RecordCount = -1:
-                    // r-ado-1b/view-sort-server v4 (2, 1), r-fix-wire-ado/ado-rs-cursors-writable c3 (2, 2),
-                    // r-q-ado-misc/cursor-external-visibility #376-378 (2, 3), r-oledb-odbc/update-others-visible.
-                    return null;
-                }
-            }
-            return Failure.NotModelled(
-                "NotModelled.AdoRecordCount.CursorLock",
-                $"ADO Recordset.RecordCount on keyset cursor ({effectiveCursorLocation}, {effectiveCursorType}, {effectiveLockType}, bookmarks={hasBookmarks}) is not recorded");
-        }
-
-        // SelectRowSource (SQL SELECT not backed by KeysetRowSource):
-        if (!hasBookmarks)
-        {
-            // adOpenDynamic downgraded to Keyset without bookmarks that fell back to SelectRowSource (keyset-ineligible SELECT):
-            // zero retained ACE records exist for keyset-ineligible SELECTs on adOpenDynamic.
-            if (effectiveCursorLocation == 2 && effectiveCursorType == 1 && effectiveLockType is 1 or 2 or 3)
-            {
-                return Failure.NotModelled(
-                    "NotModelled.AdoRecordCount.DynamicIneligibleSelect",
-                    $"ADO Recordset.RecordCount on a keyset-ineligible SELECT ({selectShape}) with dynamic cursor ({effectiveCursorLocation}, {effectiveCursorType}, {effectiveLockType}) is not recorded");
-            }
-            if (effectiveCursorLocation == 2 && effectiveCursorType == 3 && effectiveLockType == 1)
-            {
-                if (selectShape == AdoSelectShape.PlainSingleTable)
-                {
-                    // Server Dynamic + ReadOnly coerced to Static without bookmarks -> RecordCount = -1:
-                    // evidence/r-oledb-odbc/update-others-visible k3 (#61, #134, #141),
-                    // evidence/r-q110-ready-gate/edit-coercions-linked-and-ado-recordcount-edges-accdb-mdb
-                    // (44e0dc019b.a1 as2e #58, as2p #125/#129/#131).
-                    return null;
-                }
-                return RefuseUnrecordedSelectShape(selectShape, effectiveCursorLocation, effectiveCursorType, effectiveLockType);
-            }
-            if (effectiveCursorLocation == 2 && effectiveCursorType == 0 && effectiveLockType == 1)
-            {
-                if (selectShape == AdoSelectShape.PlainSingleTable)
-                {
-                    // Server ForwardOnly (2, 0, 1) (including Mode=Read downgrades and Server Connection.Execute) -> RecordCount = -1:
-                    // r-str-ado-act/ado-rs-cursors, r-fix-wire-ado/ado-rs-cursors-writable, r-ado-1b/view-sort-server,
-                    // r-ado-1b/conn-cursorlocation-inherit, r-fix-wire-ado/book-position-readback, r-oledb-odbc/fetch-batches,
-                    // r-str-ado-act/ado-execute-results, r-fix-wire-ado/ado-execute-results-rows,
-                    // r-oledb-odbc/update-others-visible, r-q-ado-misc/cursor-external-visibility.
-                    return null;
-                }
-                return selectShape switch
-                {
-                    AdoSelectShape.GroupByUnordered => Failure.NotModelled(
-                        "NotModelled.AdoRecordCount.NonBookmarkGroupBy",
-                        $"ADO Recordset.RecordCount on GROUP BY with non-bookmark cursor ({effectiveCursorLocation}, {effectiveCursorType}, {effectiveLockType}) is not recorded"),
-                    AdoSelectShape.DistinctUnordered => Failure.NotModelled(
-                        "NotModelled.AdoRecordCount.NonBookmarkDistinct",
-                        $"ADO Recordset.RecordCount on DISTINCT with non-bookmark cursor ({effectiveCursorLocation}, {effectiveCursorType}, {effectiveLockType}) is not recorded"),
-                    AdoSelectShape.TopOrdered => Failure.NotModelled(
-                        "NotModelled.AdoRecordCount.NonBookmarkTop",
-                        $"ADO Recordset.RecordCount on TOP ... ORDER BY with non-bookmark cursor ({effectiveCursorLocation}, {effectiveCursorType}, {effectiveLockType}) is not recorded"),
-                    _ => RefuseUnrecordedSelectShape(selectShape, effectiveCursorLocation, effectiveCursorType, effectiveLockType),
-                };
-            }
-            return Failure.NotModelled(
-                "NotModelled.AdoRecordCount.CursorLock",
-                $"ADO Recordset.RecordCount on non-bookmark cursor ({effectiveCursorLocation}, {effectiveCursorType}, {effectiveLockType}) is not recorded");
-        }
-
-        // Server Keyset with bookmarks that fell back to SelectRowSource (keyset-ineligible SELECT):
-        // zero retained ACE records exist for any ineligible keyset SELECT.
-        if (effectiveCursorLocation == 2 && effectiveCursorType == 1)
-        {
-            return Failure.NotModelled(
-                "NotModelled.AdoRecordCount.ServerKeysetIneligibleSelect",
-                $"ADO Recordset.RecordCount on a keyset-ineligible SELECT ({selectShape}) with server keyset cursor ({effectiveCursorLocation}, {effectiveCursorType}, {effectiveLockType}) is not recorded");
-        }
-
-        // Server Static ReadOnly (2, 3, 1):
-        // r-q2-expr-sql/demand-ado-events-shapes (#16-17 unordered plain, #38-39 ORDER BY plain, #60-61 GROUP BY without HAVING/ORDER BY,
-        // #82-83 DISTINCT without ORDER BY, #104-105 TOP n ORDER BY), r-str-ado-act/ado-rs-cursors, r-fix-wire-ado/ado-rs-cursors-writable,
-        // r-ado-1b/view-sort-server, r-ado-1b/rs-cache-same-connection, r-fix-wire-ado/book-position-readback,
-        // r-oledb-odbc/update-others-visible, r-q-ado-misc/cursor-external-visibility.
-        if (effectiveCursorLocation == 2 && effectiveCursorType == 3 && effectiveLockType == 1)
-        {
-            if (selectShape is AdoSelectShape.PlainSingleTable
-                or AdoSelectShape.GroupByUnordered
-                or AdoSelectShape.Crosstab
-                or AdoSelectShape.DistinctUnordered
-                or AdoSelectShape.TopOrdered)
-            {
-                return null;
-            }
-            return RefuseUnrecordedSelectShape(selectShape, effectiveCursorLocation, effectiveCursorType, effectiveLockType);
-        }
-
-        // Client Static (3, 3, 1/3/4):
-        // r-str-ado-act/ado-rs-cursors, r-str-ado-act/ado-view, r-ado-1b/rs-lock-matrix, r-ado-1b/conn-cursorlocation-inherit,
-        // r-ado-1b/view-filter-operators, r-ado-1b/view-sort-grammar, r-oledb-odbc/buffer-typed-client, r-oledb-odbc/act-services-variants,
-        // r-oledb-odbc/txn-held-rows, r-oledb-odbc/update-others-visible, r-fix-wire-ado/ado-rs-cursors-writable,
-        // r-q-ado-misc/view-like-percent-sort-clear.
-        if (effectiveCursorLocation == 3 && effectiveCursorType == 3 && effectiveLockType is 1 or 3 or 4)
-        {
-            if (selectShape == AdoSelectShape.PlainSingleTable
-                || (!isMdb && effectiveLockType == 1 && selectShape == AdoSelectShape.Join))
-            {
-                return null;
-            }
-            return selectShape switch
-            {
-                AdoSelectShape.GroupByUnordered => Failure.NotModelled(
-                    "NotModelled.AdoRecordCount.ClientGroupBy",
-                    $"ADO Recordset.RecordCount on GROUP BY with client cursor ({effectiveCursorLocation}, {effectiveCursorType}, {effectiveLockType}) is not recorded"),
-                AdoSelectShape.DistinctUnordered => Failure.NotModelled(
-                    "NotModelled.AdoRecordCount.ClientDistinct",
-                    $"ADO Recordset.RecordCount on DISTINCT with client cursor ({effectiveCursorLocation}, {effectiveCursorType}, {effectiveLockType}) is not recorded"),
-                AdoSelectShape.TopOrdered => Failure.NotModelled(
-                    "NotModelled.AdoRecordCount.ClientTop",
-                    $"ADO Recordset.RecordCount on TOP ... ORDER BY with client cursor ({effectiveCursorLocation}, {effectiveCursorType}, {effectiveLockType}) is not recorded"),
-                _ => RefuseUnrecordedSelectShape(selectShape, effectiveCursorLocation, effectiveCursorType, effectiveLockType),
-            };
+            return null;
         }
 
         return Failure.NotModelled(
             "NotModelled.AdoRecordCount.CursorLock",
-            $"ADO Recordset.RecordCount on cursor ({effectiveCursorLocation}, {effectiveCursorType}, {effectiveLockType}) is not recorded");
-    }
-
-    private static Failure RefuseUnrecordedSelectShape(AdoSelectShape shape, int loc, int cur, int lck)
-    {
-        (string name, string label) = shape switch
-        {
-            AdoSelectShape.Union => ("NotModelled.AdoRecordCount.Union", "UNION SELECT"),
-            AdoSelectShape.Crosstab => ("NotModelled.AdoRecordCount.Crosstab", "TRANSFORM crosstab"),
-            AdoSelectShape.Subquery => ("NotModelled.AdoRecordCount.Subquery", "derived-table / subquery SELECT"),
-            AdoSelectShape.NoFrom => ("NotModelled.AdoRecordCount.NoFrom", "FROM-less SELECT"),
-            AdoSelectShape.Join => ("NotModelled.AdoRecordCount.Join", "joined SELECT"),
-            AdoSelectShape.UngroupedAggregate => ("NotModelled.AdoRecordCount.UngroupedAggregate", "ungrouped aggregate SELECT"),
-            AdoSelectShape.GroupByHaving => ("NotModelled.AdoRecordCount.GroupByHaving", "GROUP BY ... HAVING SELECT"),
-            AdoSelectShape.GroupByOrderBy => ("NotModelled.AdoRecordCount.GroupByOrderBy", "GROUP BY ... ORDER BY SELECT"),
-            AdoSelectShape.GroupByCombined => ("NotModelled.AdoRecordCount.GroupByCombined", "GROUP BY with DISTINCT/TOP SELECT"),
-            AdoSelectShape.DistinctOrderBy => ("NotModelled.AdoRecordCount.DistinctOrderBy", "SELECT DISTINCT ... ORDER BY"),
-            AdoSelectShape.DistinctCombined => ("NotModelled.AdoRecordCount.DistinctCombined", "SELECT DISTINCT with TOP"),
-            AdoSelectShape.DistinctRow => ("NotModelled.AdoRecordCount.DistinctRow", "SELECT DISTINCTROW"),
-            AdoSelectShape.TopPercent => ("NotModelled.AdoRecordCount.TopPercent", "SELECT TOP PERCENT"),
-            AdoSelectShape.TopWithoutOrderBy => ("NotModelled.AdoRecordCount.TopWithoutOrderBy", "SELECT TOP without ORDER BY"),
-            _ => ("NotModelled.AdoRecordCount.SelectShape", $"SELECT shape {shape}"),
-        };
-        return Failure.NotModelled(name, $"ADO Recordset.RecordCount on {label} with cursor ({loc}, {cur}, {lck}) is not recorded");
+            $"ADO Recordset.RecordCount on cursor ({effectiveCursorLocation}, {effectiveCursorType}, {effectiveLockType}, bookmarks={hasBookmarks}) is not recorded");
     }
 
     private CallResult GetAbsolutePosition()
@@ -9563,11 +9302,14 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 return true;
             }
             // evidence/r-q110-ready-gate/edit-coercions-linked-and-ado-recordcount-edges-accdb-mdb
-            // (44e0dc019b.a1 atd0 #232-234, atd2 #246-248, atd3 #253-255):
-            // Writable ACCDB server adCmdTableDirect with LockType=ReadOnly coerces all 4 cursor types to Keyset (1),
+            // (44e0dc019b.a1 atd0 #232-234, atd2 #246-248, atd3 #253-255),
+            // evidence/r-q118-ado-recordcount/execute-command-mdb (827241dacf.a1 fwdTableDirect, statTableDirect):
+            // Writable server adCmdTableDirect with LockType=ReadOnly coerces cursor types to Keyset (1),
             // with bookmarks/RecordCount following requested type: ForwardOnly(0)/Dynamic(2) -> no bookmarks (-1),
-            // Keyset(1)/Static(3) -> bookmarks (exact count). MDB records only (1, 1) (mtd1 #607-609).
-            if (!isMdb && !connectionReadOnly && requestedLock == 1 && requestedCursor is 0 or 2 or 3)
+            // Keyset(1)/Static(3) -> bookmarks (exact count). On Jet 4 MDB, (0, 1, 512), (1, 1, 512), and (3, 1, 512) are recorded.
+            if (!connectionReadOnly && requestedLock == 1
+                && ((!isMdb && requestedCursor is 0 or 2 or 3)
+                    || (isMdb && requestedCursor is 0 or 3)))
             {
                 effectiveCursor = 1;
                 effectiveLock = 1;
