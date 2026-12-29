@@ -7,6 +7,7 @@ using CalcDb.Com.Declarations;
 using CalcDb.Com.Host;
 using CalcDb.Foundation;
 using CalcDb.Values;
+using CalcDb.Sql;
 
 using AdoConnectionObject = CalcDb.Com.Ado.ConnectionObject;
 using AdoRecordsetObject = CalcDb.Com.Ado.RecordsetObject;
@@ -407,7 +408,9 @@ public sealed unsafe class Wave157Track2Tests : IDisposable
         Assert.Contains("NotModelled.ExpressionFieldType", mixFail.Description);
         Ok(Method(rsMixed, "Close"));
 
-        // Shape classification without SQL re-parse: verify BoundSelect-backed AdoSelectShape directly via client static RecordCount.
+        // Shape classification without SQL re-parse: verify BoundSelect-backed AdoSelectShape directly and
+        // confirm client static RecordCount obeys Supports(adBookmark) ? exactRowCount : -1
+        // (evidence/r-q118-ado-recordcount/client-static-accdb 16da83d3cb.a1).
         {
             AdoRecordsetObject rsPlain = CreateAdoRecordset();
             Ok(Put(rsPlain, "CursorLocation", 3));
@@ -415,20 +418,25 @@ public sealed unsafe class Wave157Track2Tests : IDisposable
             Assert.Equal(2, Int32Value(Ok(Get(rsPlain, "RecordCount"))));
             Ok(Method(rsPlain, "Close"));
         }
-        foreach ((string shapeSql, string expectedRefusal) in new (string, string)[]
+        foreach ((string shapeSql, AdoSelectShape expectedShape, int expectedCount) in new (string, AdoSelectShape, int)[]
         {
-            ("SELECT 1 AS X", "NotModelled.AdoRecordCount.NoFrom"),
-            ("SELECT COUNT(*) AS C FROM D", "NotModelled.AdoRecordCount.UngroupedAggregate"),
-            ("SELECT ID FROM D GROUP BY ID", "NotModelled.AdoRecordCount.ClientGroupBy"),
-            ("SELECT ID FROM D GROUP BY ID ORDER BY ID", "NotModelled.AdoRecordCount.GroupByOrderBy"),
-            ("SELECT ID FROM (SELECT ID FROM D) AS Sub ORDER BY ID", "NotModelled.AdoRecordCount.Subquery"),
+            ("SELECT 1 AS X", AdoSelectShape.NoFrom, 1),
+            ("SELECT COUNT(*) AS C FROM D", AdoSelectShape.UngroupedAggregate, 1),
+            ("SELECT ID FROM D GROUP BY ID", AdoSelectShape.GroupByUnordered, 2),
+            ("SELECT ID FROM D GROUP BY ID ORDER BY ID", AdoSelectShape.GroupByOrderBy, 2),
+            ("SELECT ID FROM (SELECT ID FROM D) AS Sub ORDER BY ID", AdoSelectShape.Subquery, 2),
         })
         {
+            using BoundSelect? plan = BoundSelect.Prepare(shapeSql, cn.OpenSession!.SqlWithViews, out SqlFailure? prepFail, ansi92Like: true);
+            Assert.NotNull(plan);
+            Assert.Null(prepFail);
+            Assert.Equal(expectedShape, SelectRowSource.ClassifySelectShape(plan!));
+
             AdoRecordsetObject shapeRs = CreateAdoRecordset();
             Ok(Put(shapeRs, "CursorLocation", 3));
             Ok(Method(shapeRs, "Open", shapeSql, cn, 3, 1));
-            Failure shapeFail = Fail(Get(shapeRs, "RecordCount"));
-            Assert.Contains(expectedRefusal, shapeFail.Description);
+            Assert.Equal(-1, BoolValue(Ok(Method(shapeRs, "Supports", 8192))));
+            Assert.Equal(expectedCount, Int32Value(Ok(Get(shapeRs, "RecordCount"))));
             Ok(Method(shapeRs, "Close"));
         }
 

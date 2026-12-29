@@ -587,44 +587,40 @@ public sealed unsafe class Wave201ComAdoLinkEditDistinctTests : ComManagedTestBa
         Assert.Equal(3, Int32Value(Ok(Get(s1o, "RecordCount"))));
         Ok(Method(s1o, "Close"));
 
-        // Server TableDirect (512): Keyset ReadOnly recorded on both ACCDB & MDB;
-        // ACCDB also records server Dynamic+Optimistic (2,2,3 -> cur 1, rc -1), server TableDirect 0/2/3, and client TableDirect (3,3,1).
+        // Server TableDirect (512): Keyset ReadOnly, ForwardOnly->Keyset (-1), and Static->Keyset (N) recorded on both ACCDB & MDB
+        // (evidence/r-q110-ready-gate/edit-coercions-linked-and-ado-recordcount-edges-accdb-mdb 44e0dc019b.a1,
+        // evidence/r-q118-ado-recordcount/execute-command-accdb 85345c2f82.a1,
+        // evidence/r-q118-ado-recordcount/execute-command-mdb 827241dacf.a1);
+        // ACCDB also records server Dynamic+Optimistic (2,2,3 -> cur 1, rc -1), server TableDirect 2, and client TableDirect (3,3,1);
+        // adCmdTable (2) with (3, 3, 1) reports exact count 5 on both ACCDB and MDB.
         AssertAdoMatrix(cn, loc: 2, reqCur: 1, reqLck: 1, opt: 512, "TRc", expRc: 5, expCur: 1, expLck: 1);
+        AssertAdoMatrix(cn, loc: 2, reqCur: 0, reqLck: 1, opt: 512, "TRc", expRc: -1, expCur: 1, expLck: 1);
+        AssertAdoMatrix(cn, loc: 2, reqCur: 3, reqLck: 1, opt: 512, "TRc", expRc: 5, expCur: 1, expLck: 1);
+        AssertAdoMatrix(cn, loc: 3, reqCur: 3, reqLck: 1, opt: 2, "TRc", expRc: 5, expCur: 3, expLck: 1);
         if (dbVersion == DbVersion120)
         {
             AssertAdoMatrix(cn, loc: 2, reqCur: 2, reqLck: 3, opt: 1, "SELECT ID, V FROM TRc ORDER BY ID", expRc: -1, expCur: 1, expLck: 3);
-            AssertAdoMatrix(cn, loc: 2, reqCur: 0, reqLck: 1, opt: 512, "TRc", expRc: -1, expCur: 1, expLck: 1);
             AssertAdoMatrix(cn, loc: 2, reqCur: 2, reqLck: 1, opt: 512, "TRc", expRc: -1, expCur: 1, expLck: 1);
-            AssertAdoMatrix(cn, loc: 2, reqCur: 3, reqLck: 1, opt: 512, "TRc", expRc: 5, expCur: 1, expLck: 1);
             AssertAdoMatrix(cn, loc: 3, reqCur: 3, reqLck: 1, opt: 512, "TRc", expRc: 5, expCur: 3, expLck: 1);
-
-            // Negative boundary: adCmdTable (2) with (3, 3, 1) stays refused as NotModelled.AdoRecordCount.TableSourceCursor.
-            AdoRecordsetObject badCmdTable = OpenAdoRs(cn, 3, 3, 1, 2, "TRc");
-            AssertNotModelled(Get(badCmdTable, "RecordCount"), "NotModelled.AdoRecordCount.TableSourceCursor");
-            Ok(Method(badCmdTable, "Close"));
         }
         else
         {
             // Negative boundaries on MDB:
-            // - Unrecorded MDB adCmdTableDirect cursor types (0/2/3) and client TableDirect refuse NotModelled.AdoCursorLock.
-            AdoRecordsetObject mdbTd0 = CreateAdoRecordset();
-            Ok(Put(mdbTd0, "CursorLocation", 2));
-            AssertNotModelled(Method(mdbTd0, "Open", "TRc", cn, 0, 1, 512), "NotModelled.AdoCursorLock");
+            // - Unrecorded MDB adCmdTableDirect Dynamic (2) and client TableDirect refuse NotModelled.AdoCursorLock.
+            AdoRecordsetObject mdbTd2 = CreateAdoRecordset();
+            Ok(Put(mdbTd2, "CursorLocation", 2));
+            AssertNotModelled(Method(mdbTd2, "Open", "TRc", cn, 2, 1, 512), "NotModelled.AdoCursorLock");
 
             AdoRecordsetObject mdbTdClient = CreateAdoRecordset();
             Ok(Put(mdbTdClient, "CursorLocation", 3));
             AssertNotModelled(Method(mdbTdClient, "Open", "TRc", cn, 3, 1, 512), "NotModelled.AdoCursorLock");
 
-            // - Non-plain GROUP BY on writable MDB refuses NotModelled.AdoRecordCount.Mdb.
-            AdoRecordsetObject mdbGroup = OpenAdoRs(cn, 2, 3, 1, 1, "SELECT ID, Count(*) AS C FROM TRc GROUP BY ID");
-            AssertNotModelled(Get(mdbGroup, "RecordCount"), "NotModelled.AdoRecordCount.Mdb");
-            Ok(Method(mdbGroup, "Close"));
+            // - Non-plain GROUP BY on MDB (2, 3, 1) reports exact count 5 (evidence/r-q118-ado-recordcount/server-static-mdb aa7c4e3af4.a1).
+            AssertAdoMatrix(cn, loc: 2, reqCur: 3, reqLck: 1, opt: 1, "SELECT ID, Count(*) AS C FROM TRc GROUP BY ID", expRc: 5, expCur: 3, expLck: 1);
 
-            // - Read-only (Mode=1) server MDB refuses NotModelled.AdoRecordCount.Mdb.
+            // - Read-only (Mode=1) server MDB Keyset (2, 1, 1) reports exact count 5 (evidence/r-q118-ado-recordcount/server-static-mdb aa7c4e3af4.a1).
             AdoConnectionObject cnRo = OpenAceConnection(path, mode: 1);
-            AdoRecordsetObject mdbRoServer = OpenAdoRs(cnRo, 2, 1, 1, 1, "SELECT ID, V FROM TRc ORDER BY ID");
-            AssertNotModelled(Get(mdbRoServer, "RecordCount"), "NotModelled.AdoRecordCount.Mdb");
-            Ok(Method(mdbRoServer, "Close"));
+            AssertAdoMatrix(cnRo, loc: 2, reqCur: 1, reqLck: 1, opt: 1, "SELECT ID, V FROM TRc ORDER BY ID", expRc: 5, expCur: 1, expLck: 1);
         }
     }
 

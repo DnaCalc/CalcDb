@@ -708,8 +708,9 @@ public sealed unsafe class AdoSelectBinaryChunkGetRowsTests
                 Release(rsBatchBin);
             }
 
-            // Finding 5 (block 2): Connection.Execute on a Client cursor (3, 3, 1) selecting OLE succeeds at Execute
-            // (metadata, ID readable); RecordCount refuses NotModelled.AdoRecordCount.ClientExecute and the unrecorded OLE cell refuses by name.
+            // Connection.Execute on a Client cursor (3, 3, 1) selecting OLE succeeds at Execute
+            // (metadata, ID readable, exact RecordCount = 5 per r-q118-ado-recordcount/execute-command-accdb)
+            // and the unrecorded OLE cell refuses by name.
             nint clientExecCn = OpenAceConnection(oledbPath, mode: 1);
             try
             {
@@ -719,7 +720,7 @@ public sealed unsafe class AdoSelectBinaryChunkGetRowsTests
                 nint clientExecRs = (nint)execOut.Value!;
                 try
                 {
-                    AssertNotModelled(TryGet(clientExecRs, "RecordCount"), "NotModelled.AdoRecordCount.ClientExecute");
+                    Assert.Equal(5, Get(clientExecRs, "RecordCount"));
                     nint flds = (nint)Get(clientExecRs, "Fields")!;
                     nint fid = (nint)Get(flds, "Item", "ID")!;
                     nint fb = (nint)Get(flds, "Item", "B")!;
@@ -1068,11 +1069,11 @@ public sealed unsafe class AdoSelectBinaryChunkGetRowsTests
             Release(rwCn);
         }
 
-        // --- Finding 5 (block 3): Recordset.Open(Command) Binary/OLE route refusal ---
+        // --- Recordset.Open(Command) Binary/OLE cell refusal (RecordCount = 4 per r-q118-ado-recordcount/execute-command-accdb) ---
         nint sqCn = OpenAceConnection(ado4Path, mode: 1);
         try
         {
-            // Open(Command) selecting OLE succeeds (metadata, ID readable); RecordCount refuses NotModelled.AdoRecordCount.CommandRoute and Field.Value refuses NotModelled.AdoSqlBinaryRoute.
+            // Open(Command) selecting OLE succeeds (metadata, ID readable, exact RecordCount = 4); Field.Value refuses NotModelled.AdoSqlBinaryRoute.
             nint cmd = New(OwnCommand);
             nint cmdRs = New(OwnRecordset);
             try
@@ -1082,7 +1083,7 @@ public sealed unsafe class AdoSelectBinaryChunkGetRowsTests
                 Assert.Null(Put(cmd, "CommandType", 1).Failure);
                 Assert.Null(Put(cmdRs, "CursorLocation", 3).Failure);
                 Assert.Null(Call(cmdRs, "Open", new Dispatch(cmd), Missing, 3, 1).Failure);
-                AssertNotModelled(TryGet(cmdRs, "RecordCount"), "NotModelled.AdoRecordCount.CommandRoute");
+                Assert.Equal(4, Get(cmdRs, "RecordCount"));
                 nint flds = (nint)Get(cmdRs, "Fields")!;
                 nint fid = (nint)Get(flds, "Item", "ID")!;
                 nint fb = (nint)Get(flds, "Item", "B")!;
@@ -1142,15 +1143,14 @@ public sealed unsafe class AdoSelectBinaryChunkGetRowsTests
                 Release(mExec);
             }
 
-            // Finding 5 (block 4): MDB Server Static (2, 3, 1) OLE succeeds at Open (metadata, ID readable);
-            // RecordCount refuses NotModelled.AdoRecordCount.Mdb (zero retained MDB ADO RecordCount records) and
-            // B.Value refuses NotModelled.AdoSqlBinaryMdb.
+            // MDB Server Static (2, 3, 1) OLE succeeds at Open (metadata, ID readable, exact RecordCount = 7
+            // per r-q118-ado-recordcount/server-static-mdb) and B.Value refuses NotModelled.AdoSqlBinaryMdb.
             nint mStatic = New(OwnRecordset);
             try
             {
                 Assert.Null(Put(mStatic, "CursorLocation", 2).Failure);
                 Assert.Null(Call(mStatic, "Open", "SELECT ID, B FROM T ORDER BY ID", new Dispatch(mdbCn), 3, 1, 1).Failure);
-                AssertNotModelled(TryGet(mStatic, "RecordCount"), "NotModelled.AdoRecordCount.Mdb");
+                Assert.Equal(7, Get(mStatic, "RecordCount"));
                 nint flds = (nint)Get(mStatic, "Fields")!;
                 nint fid = (nint)Get(flds, "Item", "ID")!;
                 nint fb = (nint)Get(flds, "Item", "B")!;
@@ -1205,11 +1205,12 @@ public sealed unsafe class AdoSelectBinaryChunkGetRowsTests
             Release(mdbCn);
         }
 
-        // Finding 5 (block 5): MDB Binary (204) on Client Static (3, 3, 1) is recorded by
-        // evidence/r-q109-ready-gate/lock-xproc-v12-and-adox-persist-edges-accdb-mdb (8efbd67ea8.a1 calls 426-430, 439-454),
-        // so Bin.Value returns the binary bytes while RecordCount refuses NotModelled.AdoRecordCount.Mdb,
-        // ActualSize refuses AdoActualSizeBinaryCursor, GetRows refuses AdoGetRowsBinaryMdb, and GetString refuses
-        // binary cell formatting; unrecorded Server ForwardOnly (2, 0, 1) MDB Binary still refuses NotModelled.AdoSqlBinaryMdb.
+        // MDB Binary (204) on Client Static (3, 3, 1) is recorded by
+        // evidence/r-q109-ready-gate/lock-xproc-v12-and-adox-persist-edges-accdb-mdb (8efbd67ea8.a1 calls 426-430, 439-454)
+        // and RecordCount = 5 by evidence/r-q118-ado-recordcount/client-static-mdb (c3ff81f544.a1),
+        // so Bin.Value returns the binary bytes and RecordCount returns 5 while ActualSize refuses AdoActualSizeBinaryCursor,
+        // GetRows refuses AdoGetRowsBinaryMdb, and GetString refuses binary cell formatting; unrecorded Server ForwardOnly
+        // (2, 0, 1) MDB Binary still refuses NotModelled.AdoSqlBinaryMdb.
         nint mdbBinCn = OpenAceConnection(mdbBinPath, mode: 1);
         try
         {
@@ -1218,7 +1219,7 @@ public sealed unsafe class AdoSelectBinaryChunkGetRowsTests
             {
                 Assert.Null(Put(rs, "CursorLocation", 3).Failure);
                 Assert.Null(Call(rs, "Open", "SELECT ID, Bin FROM Items ORDER BY ID", new Dispatch(mdbBinCn), 3, 1, 1).Failure);
-                AssertNotModelled(TryGet(rs, "RecordCount"), "NotModelled.AdoRecordCount.Mdb");
+                Assert.Equal(5, Get(rs, "RecordCount"));
                 nint flds = (nint)Get(rs, "Fields")!;
                 nint fid = (nint)Get(flds, "Item", "ID")!;
                 nint fbin = (nint)Get(flds, "Item", "Bin")!;
