@@ -32,9 +32,12 @@ internal sealed record AdoFieldDescriptor(
     bool IsComplexChildValue = false,
     string? BaseTableName = null,
     bool IsKeyColumn = false,
-    bool HasUnrecordedKeyColumnShape = false,
     string? ExpressionBaseColumnName = null,
     string? ExpressionBaseTableName = null,
+    string? ServerOnlyBaseTableName = null,
+    bool? PropertyIsAutoIncrementOverride = null,
+    int OriginColumnPhysicalNumber = -1,
+    int OriginSourceIndex = -1,
     Failure? PrecisionScaleRefusal = null,
     Failure? AttributesRefusal = null)
 {
@@ -42,8 +45,9 @@ internal sealed record AdoFieldDescriptor(
 
     internal string? PropertyBaseTableName => BaseTableName ?? ExpressionBaseTableName;
 
-    internal bool HasRecordedFieldPropertyBaseOrigin =>
-        !string.IsNullOrEmpty(PropertyBaseColumnName) && !string.IsNullOrEmpty(PropertyBaseTableName);
+    internal string? ServerPropertyBaseTableName => PropertyBaseTableName ?? ServerOnlyBaseTableName;
+
+    internal bool PropertyIsAutoIncrement => PropertyIsAutoIncrementOverride ?? (BaseColumn?.IsAutoNumber ?? false);
 
     internal static bool IsPrimaryKeyColumn(TableDefinition? table, FormatDescriptor? format, ColumnDescriptor col)
     {
@@ -72,32 +76,103 @@ internal sealed record AdoFieldDescriptor(
     }
 
     /// <summary>
-    /// True when the base table has a composite primary key or a non-PK unique index, where Client Optimistic (3,3,3)
-    /// <c>Field.Properties("KEYCOLUMN")</c> is not recorded (only single-column PK without extra unique indexes is
-    /// recorded in evidence/r-q81-ready-gate/ado-server-rs-and-field-properties-accdb 3d1ef04b43.a1).
+    /// Computes client-cursor <c>Field.Properties("KEYCOLUMN")</c> across all projected columns per base table
+    /// (evidence/r-q121-ado-field-props-and-binary-getrows/field-props-keys-and-miss-accdb f1639a74eb.a1,
+    /// field-props-keys-and-miss-mdb ee8a3c19db.a1, field-props-client-accdb 2c3b6f3497.a1,
+    /// field-props-client-mdb 9f017a74b5.a1):
+    /// per base table source, the primary key wins iff all PK columns are projected (by base column, alias,
+    /// group key, derived saved-query column, or single-column expression); otherwise the first non-PK UNIQUE
+    /// index whose columns are all projected wins; repeated projections of winning key columns all mark True;
+    /// heap tables and partial key projections mark False.
     /// </summary>
-    internal static bool HasUnrecordedTableKeyColumnShape(TableDefinition? table, FormatDescriptor? format)
+    internal static void AssignClientKeyColumns(
+        AdoFieldDescriptor[] columns,
+        Func<string, TableDefinition?> resolveTable,
+        FormatDescriptor? format)
     {
-        if (table is null || format is null)
+        if (format is null || columns.Length == 0)
         {
-            return false;
+            return;
         }
-        LogicalIndex? pkLogical = table.LogicalIndexes.FirstOrDefault(ix => ix.IndexType == format.IndexDescriptor.PrimaryKeyType);
-        PhysicalIndex? pkPhys = pkLogical is null
-            ? null
-            : table.PhysicalIndexes.FirstOrDefault(p => p.Number == pkLogical.PhysicalNumber);
-        if (pkPhys is not null && pkPhys.Columns.Count > 1)
+        var groups = new Dictionary<(string TableKey, int SourceIndex), (string TableName, List<(int ColIdx, int PhysNum)> Entries)>();
+        for (int i = 0; i < columns.Length; i++)
         {
-            return true;
-        }
-        foreach (PhysicalIndex phys in table.PhysicalIndexes)
-        {
-            if (phys.Unique(format.IndexDescriptor) && (pkPhys is null || phys.Number != pkPhys.Number))
+            AdoFieldDescriptor col = columns[i];
+            if (col.IsKeyColumn)
             {
-                return true;
+                columns[i] = col with { IsKeyColumn = false };
+            }
+            if (string.IsNullOrEmpty(col.PropertyBaseTableName) || col.OriginColumnPhysicalNumber < 0 || col.OriginSourceIndex == AmbiguousSelfJoinSourceIndex)
+            {
+                continue;
+            }
+            int srcIdx = col.OriginSourceIndex >= 0 ? col.OriginSourceIndex : 0;
+            var key = (col.PropertyBaseTableName.ToUpperInvariant(), srcIdx);
+            if (!groups.TryGetValue(key, out (string TableName, List<(int ColIdx, int PhysNum)> Entries) grp))
+            {
+                grp = (col.PropertyBaseTableName, []);
+                groups[key] = grp;
+            }
+            grp.Entries.Add((i, col.OriginColumnPhysicalNumber));
+        }
+
+        foreach ((string tableName, List<(int ColIdx, int PhysNum)> entries) in groups.Values)
+        {
+            TableDefinition? table = resolveTable(tableName);
+            if (table is null)
+            {
+                continue;
+            }
+            var projectedPhys = new HashSet<int>();
+            foreach ((_, int physNum) in entries)
+            {
+                projectedPhys.Add(physNum);
+            }
+
+            LogicalIndex? pkLogical = table.LogicalIndexes.FirstOrDefault(ix => ix.IndexType == format.IndexDescriptor.PrimaryKeyType);
+            PhysicalIndex? pkPhys = pkLogical is null
+                ? null
+                : table.PhysicalIndexes.FirstOrDefault(p => p.Number == pkLogical.PhysicalNumber);
+
+            PhysicalIndex? winningKey = null;
+            if (pkPhys is not null
+                && pkPhys.Columns.Count > 0
+                && pkPhys.Columns.All(ic => projectedPhys.Contains(ic.PhysicalNumber)))
+            {
+                winningKey = pkPhys;
+            }
+            else
+            {
+                foreach (PhysicalIndex phys in table.PhysicalIndexes)
+                {
+                    if (phys.Unique(format.IndexDescriptor)
+                        && phys.Columns.Count > 0
+                        && (pkPhys is null || phys.Number != pkPhys.Number)
+                        && phys.Columns.All(ic => projectedPhys.Contains(ic.PhysicalNumber)))
+                    {
+                        winningKey = phys;
+                        break;
+                    }
+                }
+            }
+
+            if (winningKey is null)
+            {
+                continue;
+            }
+            var keyPhys = new HashSet<int>();
+            foreach (IndexColumn ixCol in winningKey.Columns)
+            {
+                keyPhys.Add(ixCol.PhysicalNumber);
+            }
+            foreach ((int colIdx, int physNum) in entries)
+            {
+                if (keyPhys.Contains(physNum))
+                {
+                    columns[colIdx] = columns[colIdx] with { IsKeyColumn = true };
+                }
             }
         }
-        return false;
     }
     // FieldAttributeEnum bit combinations observed in r-ado-1b/fields-meta-mdb & fields-meta-expressions:
     //   2 (adFldMayDefer) | 8 (adFldUnknownUpdatable) | 16 (adFldFixed) | 32 (adFldIsNullable) | 64 (adFldMayBeNull) | 128 (adFldLong)
@@ -132,7 +207,6 @@ internal sealed record AdoFieldDescriptor(
         ComplexColumnInfo? complexInfo = null,
         string? baseTableName = null,
         bool isKeyColumn = false,
-        bool hasUnrecordedKeyColumnShape = false,
         bool allowFixedChar = false)
     {
         string name = aliasName ?? col.Name;
@@ -144,7 +218,7 @@ internal sealed record AdoFieldDescriptor(
                 // evidence/r-cplx-rebuild/read-cx-ado (f6ba571307.a1) calls 23-32 (a1/a2) and 50-54 (a5):
                 // Through ADO, complex columns (dbComplexText 109, dbAttachment 101) report adLongVarWChar (203),
                 // DefinedSize=536870910, Precision=255, NumericScale=255, Attributes=234 (AttrBaseLongNullable).
-                return new(name, 203, 536870910, 255, 255, AttrBaseLongNullable, true, col, sourceIndex, ComplexInfo: complexInfo, BaseTableName: baseTableName, IsKeyColumn: isKeyColumn, HasUnrecordedKeyColumnShape: hasUnrecordedKeyColumnShape);
+                return new(name, 203, 536870910, 255, 255, AttrBaseLongNullable, true, col, sourceIndex, ComplexInfo: complexInfo, BaseTableName: baseTableName, IsKeyColumn: isKeyColumn, OriginColumnPhysicalNumber: col.PhysicalNumber, OriginSourceIndex: sourceIndex);
             }
             return Refused(
                 name,
@@ -208,14 +282,13 @@ internal sealed record AdoFieldDescriptor(
         {
             return desc;
         }
-        return baseTableName is null && !isKeyColumn && !hasUnrecordedKeyColumnShape
-            ? desc
-            : desc with
-            {
-                BaseTableName = baseTableName ?? desc.BaseTableName,
-                IsKeyColumn = isKeyColumn,
-                HasUnrecordedKeyColumnShape = hasUnrecordedKeyColumnShape,
-            };
+        return desc with
+        {
+            BaseTableName = baseTableName ?? desc.BaseTableName,
+            IsKeyColumn = isKeyColumn,
+            OriginColumnPhysicalNumber = col.PhysicalNumber,
+            OriginSourceIndex = sourceIndex,
+        };
     }
 
     /// <summary>
@@ -232,7 +305,8 @@ internal sealed record AdoFieldDescriptor(
         Func<string, string, ComplexColumnInfo?>? resolveComplexColumn = null,
         Func<string, TableDefinition?>? resolveTable = null,
         FormatDescriptor? format = null,
-        bool allowFixedChar = false)
+        bool allowFixedChar = false,
+        bool allowSameTableMultiColServerOrigin = false)
     {
         if (col.Origin == ColumnOrigin.BaseColumn && col.SourceColumn is { } src)
         {
@@ -248,8 +322,7 @@ internal sealed record AdoFieldDescriptor(
             }
             TableDefinition? tbl = baseTableName is not null && resolveTable is not null ? resolveTable(baseTableName) : null;
             bool isKeyColumn = format is not null && IsPrimaryKeyColumn(tbl, format, src.Column);
-            bool unrecordedKeyShape = format is not null && HasUnrecordedTableKeyColumnShape(tbl, format);
-            return FromTableColumn(src.Column, col.Name, src.SourceIndex, info, baseTableName, isKeyColumn, unrecordedKeyShape, allowFixedChar);
+            return FromTableColumn(src.Column, col.Name, src.SourceIndex, info, baseTableName, isKeyColumn, allowFixedChar);
         }
 
         if (col.Origin == ColumnOrigin.BaseColumn && col.SourceColumn is null)
@@ -261,7 +334,22 @@ internal sealed record AdoFieldDescriptor(
         {
             // r-q53-conv-abspos-subq-loc/subq-grp-decagg-ado-*: bare GROUP BY key preserves base column ADO type/size
             // (e.g. Grp VARCHAR(10) -> adVarWChar(202), DefinedSize=10), reading its value from SelectCursor group slots.
-            return FromTableColumn(groupSrc.Column, col.Name, -1) with { IsBaseTableColumn = false, BaseColumn = null };
+            // evidence/r-q121-ado-field-props-and-binary-getrows/field-props-server-accdb (82ffda6a77.a1),
+            // field-props-client-accdb (2c3b6f3497.a1): bare GROUP BY key retains BASECOLUMNNAME, BASETABLENAME,
+            // ISAUTOINCREMENT, and client KEYCOLUMN participation.
+            string? groupTable = sources is not null && groupSrc.SourceIndex >= 0 && groupSrc.SourceIndex < sources.Count
+                ? sources[groupSrc.SourceIndex].TableName
+                : groupSrc.TableName;
+            return FromTableColumn(groupSrc.Column, col.Name, -1) with
+            {
+                IsBaseTableColumn = false,
+                BaseColumn = null,
+                BaseTableName = string.IsNullOrEmpty(groupTable) ? null : groupTable,
+                ExpressionBaseColumnName = groupSrc.Column.Name,
+                PropertyIsAutoIncrementOverride = groupSrc.Column.IsAutoNumber,
+                OriginColumnPhysicalNumber = groupSrc.Column.PhysicalNumber,
+                OriginSourceIndex = groupSrc.SourceIndex,
+            };
         }
 
         if (col.Origin == ColumnOrigin.Aggregate)
@@ -287,7 +375,7 @@ internal sealed record AdoFieldDescriptor(
                 // expression Decimal reports adNumeric (131), DefinedSize=19, Attr=114, server ActualSize=16 / client ActualSize=19.
                 int decAttr = col.Origin == ColumnOrigin.Union ? AttrBaseFixedNullable : AttrExprFixed;
                 AdoFieldDescriptor decDesc = new(col.Name, 131, 19, prec, scale, decAttr, false, null, -1, DecimalActualSize19OnServer: false);
-                return WithExpressionBaseOrigin(decDesc, col, resolveTable, format);
+                return WithFieldPropertyOrigin(decDesc, col, sources, resolveTable, allowSameTableMultiColServerOrigin);
             }
             return Refused(
                 col.Name,
@@ -327,43 +415,118 @@ internal sealed record AdoFieldDescriptor(
             16 => new(col.Name, 20, 8, 255, 255, AttrExprVar, false, null, -1),
             _ => Refused(col.Name, "NotModelled.AdoFieldType", $"ADO Field metadata for DAO Field.Type {daoType} ('{col.Name}') is not recorded"),
         };
-        return WithExpressionBaseOrigin(exprDesc, col, resolveTable, format);
+        return WithFieldPropertyOrigin(exprDesc, col, sources, resolveTable, allowSameTableMultiColServerOrigin);
+    }
+
+    private const int AmbiguousSelfJoinSourceIndex = -2;
+
+    private static int ResolveOriginSourceIndex(IReadOnlyList<SourceSlot>? sources, string tableName)
+    {
+        if (sources is null || sources.Count == 0)
+        {
+            return 0;
+        }
+        int found = -1;
+        for (int i = 0; i < sources.Count; i++)
+        {
+            if (string.Equals(sources[i].TableName, tableName, StringComparison.OrdinalIgnoreCase))
+            {
+                if (found >= 0)
+                {
+                    // Duplicate base table in a self-join: do not collapse expression onto source 0.
+                    return AmbiguousSelfJoinSourceIndex;
+                }
+                found = i;
+            }
+        }
+        return found >= 0 ? found : 0;
     }
 
     /// <summary>
-    /// Propagates <c>BASECOLUMNNAME</c>/<c>BASETABLENAME</c> origin for an ungrouped single-column expression referencing
-    /// a non-AutoNumber, non-primary-key base column (e.g. <c>Balance * 2 AS DoubleBal</c> in
-    /// evidence/r-q81-ready-gate/ado-server-rs-and-field-properties-accdb 3d1ef04b43.a1 calls 46[2] and 78[2]).
-    /// Expressions over AutoNumber/PK columns, constants, aggregates, or multi-column expressions remain without base origin.
+    /// Propagates <c>BASECOLUMNNAME</c>/<c>BASETABLENAME</c>/<c>ISAUTOINCREMENT</c>/<c>KEYCOLUMN</c> origin for:
+    /// (1) <see cref="ColumnOrigin.DerivedColumn"/> (e.g. <c>SELECT * FROM QSel</c>): inherits base table/column,
+    /// <c>ISAUTOINCREMENT</c>, and key participation from the saved query's base column;
+    /// (2) ungrouped single-column <see cref="ColumnOrigin.Expression"/> (e.g. <c>ID + 1</c>, <c>L * 2</c>, <c>Left(Txt, 3)</c>,
+    /// <c>L + L</c>, <c>K1 + 1</c>): propagates <c>BASECOLUMNNAME</c>, <c>BASETABLENAME</c>, and key participation while
+    /// keeping <c>ISAUTOINCREMENT = False</c>;
+    /// (3) ungrouped same-table multi-column <see cref="ColumnOrigin.Expression"/> (e.g. <c>Txt &amp; CStr(L)</c>):
+    /// sets <see cref="ServerOnlyBaseTableName"/> (server reports <c>BASETABLENAME</c> with <c>BASECOLUMNNAME = NULL</c>,
+    /// while client clears both)
+    /// (evidence/r-q121-ado-field-props-and-binary-getrows/field-props-server-accdb 82ffda6a77.a1,
+    /// field-props-server-mdb 723240074f.a1, field-props-client-accdb 2c3b6f3497.a1,
+    /// field-props-client-mdb 9f017a74b5.a1).
     /// </summary>
-    private static AdoFieldDescriptor WithExpressionBaseOrigin(
+    private static AdoFieldDescriptor WithFieldPropertyOrigin(
         AdoFieldDescriptor desc,
         ResultColumn col,
+        IReadOnlyList<SourceSlot>? sources,
         Func<string, TableDefinition?>? resolveTable,
-        FormatDescriptor? format)
+        bool allowSameTableMultiColServerOrigin)
     {
-        if (desc.MetadataRefusal is not null
-            || col.Origin != ColumnOrigin.Expression
-            || resolveTable is null
-            || format is null
-            || string.IsNullOrEmpty(col.SourceTable)
-            || string.IsNullOrEmpty(col.SourceField))
+        if (desc.MetadataRefusal is not null)
         {
             return desc;
         }
-        TableDefinition? tbl = resolveTable(col.SourceTable);
-        ColumnDescriptor? srcCol = tbl?.Columns.FirstOrDefault(
-            c => string.Equals(c.Name, col.SourceField, StringComparison.OrdinalIgnoreCase));
-        if (srcCol is null || srcCol.IsAutoNumber || IsPrimaryKeyColumn(tbl, format, srcCol))
+        if (col.Origin == ColumnOrigin.DerivedColumn)
+        {
+            if (resolveTable is null || string.IsNullOrEmpty(col.SourceTable) || string.IsNullOrEmpty(col.SourceField))
+            {
+                return desc;
+            }
+            TableDefinition? tbl = resolveTable(col.SourceTable);
+            ColumnDescriptor? srcCol = tbl?.Columns.FirstOrDefault(
+                c => string.Equals(c.Name, col.SourceField, StringComparison.OrdinalIgnoreCase));
+            if (srcCol is null)
+            {
+                return desc;
+            }
+            return desc with
+            {
+                ExpressionBaseColumnName = srcCol.Name,
+                ExpressionBaseTableName = col.SourceTable,
+                PropertyIsAutoIncrementOverride = srcCol.IsAutoNumber,
+                OriginColumnPhysicalNumber = srcCol.PhysicalNumber,
+                OriginSourceIndex = ResolveOriginSourceIndex(sources, col.SourceTable),
+            };
+        }
+        if (col.Origin != ColumnOrigin.Expression)
         {
             return desc;
         }
-        return desc with
+        if (!string.IsNullOrEmpty(col.SourceTable) && !string.IsNullOrEmpty(col.SourceField))
         {
-            ExpressionBaseColumnName = srcCol.Name,
-            ExpressionBaseTableName = col.SourceTable,
-            HasUnrecordedKeyColumnShape = HasUnrecordedTableKeyColumnShape(tbl, format),
-        };
+            if (resolveTable is null)
+            {
+                return desc;
+            }
+            TableDefinition? tbl = resolveTable(col.SourceTable);
+            ColumnDescriptor? srcCol = tbl?.Columns.FirstOrDefault(
+                c => string.Equals(c.Name, col.SourceField, StringComparison.OrdinalIgnoreCase));
+            if (srcCol is null)
+            {
+                return desc;
+            }
+            return desc with
+            {
+                ExpressionBaseColumnName = srcCol.Name,
+                ExpressionBaseTableName = col.SourceTable,
+                OriginColumnPhysicalNumber = srcCol.PhysicalNumber,
+                OriginSourceIndex = ResolveOriginSourceIndex(sources, col.SourceTable),
+            };
+        }
+        // Same-table multi-column expression: SqlBinder leaves SourceTable/SourceField null (whereas constants,
+        // aggregates, DISTINCT computed columns, and subquery expressions set them to "").
+        if (allowSameTableMultiColServerOrigin
+            && col.SourceTable is null
+            && col.SourceField is null
+            && !col.IsScalarSubquery
+            && !col.IsGroupExpressionKey
+            && sources is { Count: 1 }
+            && !string.IsNullOrEmpty(sources[0].TableName))
+        {
+            return desc with { ServerOnlyBaseTableName = sources[0].TableName };
+        }
+        return desc;
     }
 
     /// <summary>
@@ -1750,12 +1913,6 @@ internal sealed unsafe class AdoFieldObject : AdoObject
         {
             return NotImplemented("Field.Properties on a closed Recordset (not recorded)");
         }
-        if (rs.IsMdb)
-        {
-            return CallResult.Fail(Failure.NotModelled(
-                "NotModelled.AdoFieldPropertiesMdb",
-                "Field.Properties on a Jet 4 MDB Recordset is not recorded"));
-        }
         if (Desc.AdoType == 130)
         {
             return CallResult.Fail(Failure.NotModelled(
@@ -1764,76 +1921,46 @@ internal sealed unsafe class AdoFieldObject : AdoObject
         }
         if (rs.IsClientCursor)
         {
-            if (rs.CurrentCursorTypeValue != 3 || rs.CurrentLockTypeValue is not (1 or 3))
+            if (rs.CurrentCursorTypeValue != 3 || rs.CurrentLockTypeValue is not (1 or 3 or 4))
             {
                 return CallResult.Fail(Failure.NotModelled(
                     "NotModelled.AdoClientFieldPropertiesWritable",
-                    $"Field.Properties on client cursor ({rs.CurrentCursorTypeValue}, {rs.CurrentLockTypeValue}) (only (3, 1) and (3, 3) are recorded)"));
+                    $"Field.Properties on client cursor ({rs.CurrentCursorTypeValue}, {rs.CurrentLockTypeValue}) (only (3, 1), (3, 3), and (3, 4) are recorded)"));
             }
-            if (!rs.IsDirectSqlSelectSource)
+            if (!rs.IsRecordedFieldPropertiesSource)
             {
                 return CallResult.Fail(Failure.NotModelled(
                     "NotModelled.AdoFieldPropertiesSource",
-                    "Field.Properties outside a direct SQL SELECT Recordset is not recorded"));
+                    "Field.Properties on this Recordset source is not recorded"));
             }
-            if (rs.CurrentLockTypeValue == 1)
-            {
-                if (!Desc.IsBaseTableColumn)
-                {
-                    return CallResult.Fail(Failure.NotModelled(
-                        "NotModelled.AdoFieldPropertiesExpression",
-                        $"Field.Properties on non-base-table column '{Desc.Name}' is not recorded"));
-                }
-                _properties ??= new PropertiesObject(
-                    AceProperties.CreateFieldClientReadOnlySlots(),
-                    () => _fields.ClearRecordsetConnectionErrors(),
-                    static _ => { },
-                    PropertiesMode.Field);
-                return Object(_properties);
-            }
-            // Client optimistic (3, 3, 3) (evidence/r-q81-ready-gate/ado-server-rs-and-field-properties-accdb 3d1ef04b43.a1 calls 78-84):
-            // base columns and single-column non-AutoNumber/non-PK expressions expose 9 properties with populated
-            // BASECOLUMNNAME, BASETABLENAME, KEYCOLUMN, ISAUTOINCREMENT, and writable OPTIMIZE.
-            if (!Desc.HasRecordedFieldPropertyBaseOrigin)
-            {
-                return CallResult.Fail(Failure.NotModelled(
-                    "NotModelled.AdoFieldPropertiesExpression",
-                    $"Field.Properties on non-base-table column '{Desc.Name}' is not recorded"));
-            }
-            if (Desc.HasUnrecordedKeyColumnShape)
-            {
-                return CallResult.Fail(Failure.NotModelled(
-                    "NotModelled.AdoFieldPropertiesKeyColumn",
-                    $"Client optimistic (3,3,3) Field.Properties on table with composite primary key or non-PK unique index ('{Desc.Name}') is not recorded"));
-            }
+            // evidence/r-q121-ado-field-props-and-binary-getrows/field-props-client-accdb (2c3b6f3497.a1),
+            // field-props-client-mdb (9f017a74b5.a1), field-props-keys-and-miss-accdb (f1639a74eb.a1),
+            // field-props-keys-and-miss-mdb (ee8a3c19db.a1):
+            // Client ReadOnly (3,3,1) exposes 9 slots with NULL base/table and False KEYCOLUMN/ISAUTOINCREMENT;
+            // Client Optimistic (3,3,3) and Client Batch (3,3,4) expose 9 slots with populated base/table,
+            // per-base-table KEYCOLUMN, and ISAUTOINCREMENT; OPTIMIZE is writable (True/False) on all three;
+            // out-of-range ordinals and unknown BSTR names fail 0x800A0CC1 (IErrorInfo absent, Errors.Count=0).
             _properties ??= new PropertiesObject(
-                AceProperties.CreateFieldClientOptimisticSlots(Desc),
+                rs.CurrentLockTypeValue == 1
+                    ? AceProperties.CreateFieldClientReadOnlySlots(Desc)
+                    : AceProperties.CreateFieldClientOptimisticSlots(Desc),
                 () => _fields.ClearRecordsetConnectionErrors(),
                 static _ => { },
-                PropertiesMode.Field);
+                PropertiesMode.Field,
+                allowStringMiss: true);
             return Object(_properties);
         }
-        if ((rs.CurrentCursorTypeValue, rs.CurrentLockTypeValue) is not ((0, 1) or (1, 1) or (1, 3)))
+        if ((rs.CurrentCursorTypeValue, rs.CurrentLockTypeValue) is not ((0, 1) or (1, 1) or (1, 3) or (3, 1)))
         {
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.AdoServerFieldPropertiesCursor",
-                $"Field.Properties on server cursor ({rs.CurrentCursorTypeValue}, {rs.CurrentLockTypeValue}) (only (0, 1), (1, 1), and (1, 3) are recorded)"));
+                $"Field.Properties on server cursor ({rs.CurrentCursorTypeValue}, {rs.CurrentLockTypeValue}) (only (0, 1), (1, 1), (1, 3), and (3, 1) are recorded)"));
         }
-        if (!rs.IsDirectSqlSelectSource)
+        if (!rs.IsRecordedFieldPropertiesSource)
         {
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.AdoFieldPropertiesSource",
-                "Field.Properties outside a direct SQL SELECT Recordset is not recorded"));
-        }
-        bool isServerKeysetOptimistic = rs.CurrentCursorTypeValue == 1 && rs.CurrentLockTypeValue == 3;
-        bool hasOrigin = isServerKeysetOptimistic
-            ? Desc.HasRecordedFieldPropertyBaseOrigin
-            : Desc.IsBaseTableColumn && Desc.BaseColumn is not null && !string.IsNullOrEmpty(Desc.BaseTableName);
-        if (!hasOrigin)
-        {
-            return CallResult.Fail(Failure.NotModelled(
-                "NotModelled.AdoFieldPropertiesExpression",
-                $"Field.Properties on non-base-table column '{Desc.Name}' is not recorded"));
+                "Field.Properties on this Recordset source is not recorded"));
         }
         if (rs.DatabaseCollatingOrder is int collating && collating != 1033)
         {
@@ -1841,12 +1968,17 @@ internal sealed unsafe class AdoFieldObject : AdoObject
                 "NotModelled.AdoFieldPropertiesCollatingOrder",
                 $"Field.Properties on database with collating order {collating} (only General 1033 is recorded)"));
         }
+        // evidence/r-q121-ado-field-props-and-binary-getrows/field-props-server-accdb (82ffda6a77.a1),
+        // field-props-server-mdb (723240074f.a1), field-props-keys-and-miss-accdb (f1639a74eb.a1),
+        // field-props-keys-and-miss-mdb (ee8a3c19db.a1):
+        // Server cursors (2,0,1), (2,1,1), (2,1,3), (2,3,1) on ACCDB & Jet 4 MDB expose identical 5-slot
+        // Field.Properties with out-of-range ordinals and unknown BSTR names failing 0x800A0CC1 (IErrorInfo absent).
         _properties ??= new PropertiesObject(
             AceProperties.CreateFieldServerSlots(Desc),
             () => _fields.ClearRecordsetConnectionErrors(),
             static _ => { },
             PropertiesMode.Field,
-            allowStringMiss: isServerKeysetOptimistic);
+            allowStringMiss: true);
         return Object(_properties);
     }
 

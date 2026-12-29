@@ -362,13 +362,16 @@ public sealed unsafe class Wave86ComAdoOledbAndDaoTailsTests : IDisposable
         Assert.Equal(5, IntVal(Get(ksProps, "Count")));
         OkVoid(Method(ksRo, "Close"));
 
-        // Non-base expression column refuses server Field.Properties by name.
+        // Single-column expression on server Connection.Execute propagates BASECOLUMNNAME/BASETABLENAME with ISAUTOINCREMENT=False
+        // (evidence/r-q121-ado-field-props-and-binary-getrows/field-props-server-accdb 82ffda6a77.a1).
         AdoRecordsetObject exprRs = As<AdoRecordsetObject>(Method(cn, "Execute", "SELECT ID + 1 AS NextId FROM Items", Missing, 1));
         AdoFieldsObject exprFields = As<AdoFieldsObject>(Get(exprRs, "Fields"));
         AdoFieldObject fExpr = As<AdoFieldObject>(Get(exprFields, "Item", 0));
-        Failure exprFail = Fail(Get(fExpr, "Properties"));
-        Assert.Equal(HResults.E_NOTIMPL, exprFail.Scode);
-        Assert.Contains("NotModelled.AdoFieldPropertiesExpression", exprFail.Description, StringComparison.Ordinal);
+        AdoPropertiesObject exprProps = As<AdoPropertiesObject>(Get(fExpr, "Properties"));
+        Assert.Equal(5, IntVal(Get(exprProps, "Count")));
+        Assert.Equal("ID", Str(Get(As<AdoPropertyObject>(Get(exprProps, "Item", "BASECOLUMNNAME")), "Value")));
+        Assert.Equal("Items", Str(Get(As<AdoPropertyObject>(Get(exprProps, "Item", "BASETABLENAME")), "Value")));
+        Assert.False(BoolVal(Get(As<AdoPropertyObject>(Get(exprProps, "Item", "ISAUTOINCREMENT")), "Value")));
         OkVoid(Method(exprRs, "Close"));
 
         // 2) Client read-only Field.Properties (evidence/r-oledb-odbc/buffer-typed-client #19-47):
@@ -411,16 +414,20 @@ public sealed unsafe class Wave86ComAdoOledbAndDaoTailsTests : IDisposable
         OkVoid(Method(cli, "Close"));
         OkVoid(Method(cn, "Close"));
 
-        // Client writable cursor Field.Properties stays refused by name.
+        // Client Batch (3, 3, 4) Field.Properties exposes the same 9-slot inventory as Client Optimistic (3, 3, 3)
+        // (evidence/r-q121-ado-field-props-and-binary-getrows/field-props-client-accdb 2c3b6f3497.a1).
         ConnectionObject cnRw = OpenAce(path);
         AdoRecordsetObject cliRw = CreateAdoRecordset();
         OkVoid(Put(cliRw, "CursorLocation", 3));
         OkVoid(Method(cliRw, "Open", "SELECT ID, Code FROM Items ORDER BY ID", cnRw, 3, 4, 1));
         AdoFieldsObject cliRwFields = As<AdoFieldsObject>(Get(cliRw, "Fields"));
         AdoFieldObject fRw = As<AdoFieldObject>(Get(cliRwFields, "Item", 0));
-        Failure rwFail = Fail(Get(fRw, "Properties"));
-        Assert.Equal(HResults.E_NOTIMPL, rwFail.Scode);
-        Assert.Contains("NotModelled.AdoClientFieldPropertiesWritable", rwFail.Description, StringComparison.Ordinal);
+        AdoPropertiesObject rwProps = As<AdoPropertiesObject>(Get(fRw, "Properties"));
+        Assert.Equal(9, IntVal(Get(rwProps, "Count")));
+        Assert.Equal("ID", Str(Get(As<AdoPropertyObject>(Get(rwProps, "Item", "BASECOLUMNNAME")), "Value")));
+        Assert.Equal("Items", Str(Get(As<AdoPropertyObject>(Get(rwProps, "Item", "BASETABLENAME")), "Value")));
+        Assert.True(BoolVal(Get(As<AdoPropertyObject>(Get(rwProps, "Item", "KEYCOLUMN")), "Value")));
+        Assert.True(BoolVal(Get(As<AdoPropertyObject>(Get(rwProps, "Item", "ISAUTOINCREMENT")), "Value")));
         OkVoid(Method(cliRw, "Close"));
         OkVoid(Method(cnRw, "Close"));
     }
@@ -686,17 +693,18 @@ public sealed unsafe class Wave86ComAdoOledbAndDaoTailsTests : IDisposable
         Assert.Equal(1240640, ovfFail.HelpContext);
         Assert.Equal(cmd.Declaration.Iid, ovfFail.ErrorInfoIid);
 
-        // 6) fetch-batches (#27-49 ForwardOnly CacheSize=-1, #70-92 Keyset CacheSize=3):
+        // 6) fetch-batches (#27-49 ForwardOnly CacheSize=-1, #70-92 Keyset CacheSize=3),
+        //    evidence/r-q121-ado-field-props-and-binary-getrows/getrows-zero-and-edges-accdb (d04897bb98.a1):
         AdoRecordsetObject fw = CreateAdoRecordset();
         OkVoid(Put(fw, "CursorLocation", 2));
         OkVoid(Method(fw, "Open", "SELECT ID FROM Items ORDER BY ID", cn, 0, 1, 1));
         OkVoid(Put(fw, "CacheSize", -1));
         Failure fwZero = Fail(Method(fw, "GetRows", 0, Missing, Missing));
         Assert.Equal(unchecked((int)0x800A0C93), fwZero.Scode);
-        // Non-EOF navigation/read before EOF() consumes the pending ForwardOnly GetRows(0) state refuses by name.
-        Failure fwPendingBof = Fail(Get(fw, "BOF"));
-        Assert.Equal(HResults.E_NOTIMPL, fwPendingBof.Scode);
-        Assert.Contains("NotModelled.AdoForwardGetRowsZeroPending", fwPendingBof.Description, StringComparison.Ordinal);
+        // Unrecorded navigation (MoveFirst) before consuming the pending ForwardOnly GetRows(0) state still refuses by name.
+        Failure fwPendingMoveFirst = Fail(Method(fw, "MoveFirst"));
+        Assert.Equal(HResults.E_NOTIMPL, fwPendingMoveFirst.Scode);
+        Assert.Contains("NotModelled.AdoForwardGetRowsZeroPending", fwPendingMoveFirst.Description, StringComparison.Ordinal);
         Failure fwEofBack = Fail(Get(fw, "EOF"));
         Assert.Equal(unchecked((int)0x80040E24), fwEofBack.Scode);
         Assert.Equal("Rowset does not support fetching backward.", fwEofBack.Description);

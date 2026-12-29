@@ -700,9 +700,18 @@ public sealed unsafe class AdoReadViewBulkAndPropsTests
             Assert.Equal(HResults.E_NOTIMPL, Call(rs, "GetString", 1).Failure!.Value.Scode); // StringFormat != 2
             Assert.Equal(HResults.E_NOTIMPL, Call(rs, "GetString", 2, 1, 123).Failure!.Value.Scode); // non-BSTR delimiter
 
-            // GetRows with a SAFEARRAY Fields argument refused by name (E_NOTIMPL).
+            // GetRows with a 1-D VariantArray of BSTR column names succeeds (reads rows 3 and 4, leaving EOF=true)
+            // (evidence/r-q121-ado-field-props-and-binary-getrows/binary-getrows-alltypes-accdb 28879229d7.a1).
             Outcome arrFieldsOut = CallGetRowsWithFieldArray(rs, "ID", "Code");
-            Assert.Equal(HResults.E_NOTIMPL, arrFieldsOut.Failure!.Value.Scode);
+            Assert.Null(arrFieldsOut.Failure);
+            object[,] arrGrid = (object[,])arrFieldsOut.Value!;
+            Assert.Equal(2, arrGrid.GetLength(0));
+            Assert.Equal(2, arrGrid.GetLength(1));
+            Assert.Equal(3, arrGrid[0, 0]);
+            Assert.Equal("b3", arrGrid[1, 0]);
+            Assert.Equal(4, arrGrid[0, 1]);
+            Assert.Equal("b4", arrGrid[1, 1]);
+            Assert.Equal(true, Get(rs, "EOF"));
 
             Assert.Null(Call(rs, "Close").Failure);
             Release(rs);
@@ -931,14 +940,28 @@ public sealed unsafe class AdoReadViewBulkAndPropsTests
             Assert.Null(Call(binRs, "Close").Failure);
             Release(binRs);
 
-            // adCmdTable GetRows over Binary/OLE is unrecorded -> refused by name (Finding 3).
+            // adCmdTable GetRows over Binary/OLE succeeds on Client Static (3,3,1)
+            // (evidence/r-q121-ado-field-props-and-binary-getrows/binary-getrows-items-routes-accdb 4f957f0be1.a1 calls 433-446).
             nint tblBinRs = New(OwnRecordset);
             Assert.Null(Put(tblBinRs, "CursorLocation", 3).Failure);
             Assert.Null(Call(tblBinRs, "Open", "T", new Dispatch(aCn), 3, 1, 2).Failure);
             Outcome tblGetRows = Call(tblBinRs, "GetRows", -1, 1, "B");
-            Assert.NotNull(tblGetRows.Failure);
-            Assert.Equal(HResults.E_NOTIMPL, tblGetRows.Failure!.Value.Scode);
-            Assert.Contains("NotModelled.AdoGetRowsBinaryCursor", tblGetRows.Failure!.Value.Description!, StringComparison.Ordinal);
+            Assert.Null(tblGetRows.Failure);
+            object[,] tblGrid = (object[,])tblGetRows.Value!;
+            Assert.Equal(1, tblGrid.GetLength(0));
+            Assert.Equal(bGrid.GetLength(1), tblGrid.GetLength(1));
+            for (int r = 0; r < tblGrid.GetLength(1); r++)
+            {
+                if (ReferenceEquals(bGrid[0, r], DBNull.Value))
+                {
+                    Assert.Same(DBNull.Value, tblGrid[0, r]);
+                }
+                else
+                {
+                    Assert.Equal((byte[])bGrid[0, r], Assert.IsType<byte[]>(tblGrid[0, r]));
+                }
+            }
+            Assert.Equal(true, Get(tblBinRs, "EOF"));
             Assert.Null(Call(tblBinRs, "Close").Failure);
             Release(tblBinRs);
 

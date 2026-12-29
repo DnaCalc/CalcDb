@@ -23,7 +23,7 @@ internal static unsafe class AdoBulk
         {
             return rs.FailChunkNavigation("GetRows");
         }
-        if (rs.RefuseIfPendingForwardGetRowsZero("GetRows") is { } pendingZeroFail)
+        if (rs.ConsumePendingForwardGetRowsZero() is { } pendingZeroFail)
         {
             return pendingZeroFail;
         }
@@ -43,20 +43,24 @@ internal static unsafe class AdoBulk
             if (r == 0)
             {
                 // evidence/r-oledb-odbc/fetch-batches (#27-33 ForwardOnly CacheSize=-1, #70-76 Keyset CacheSize=3),
-                // evidence/r-q104-ready-gate/ado-odbc-fetch-batches-and-cursor-edges-accdb (9a5522abcf.a1 calls 42, 68, 103, 130):
-                // GetRows(0) on a live row fails 0x800A0C93 (NotAllowedInContext) across ACCDB server ForwardOnly
-                // (CacheSize 1 or -1), server Keyset (LockType 1 CacheSize 3 or LockType 3 CacheSize 1), and client
-                // Static/Batch (LockType 1 or 4, CacheSize 1); unrecorded cursors/states refuse by name.
-                bool recordedZero = !rs.IsMdb
-                    && !rs.IsAtBofOrEof
-                    && ((!rs.IsClientCursor
-                            && ((rs.CurrentCursorTypeValue == 0 && rs.CurrentLockTypeValue == 1 && rs.CacheSizeValue is 1 or -1)
-                                || (rs.CurrentCursorTypeValue == 1 && rs.CurrentLockTypeValue == 1 && rs.CacheSizeValue == 3)
-                                || (rs.CurrentCursorTypeValue == 1 && rs.CurrentLockTypeValue == 3 && rs.CacheSizeValue == 1)))
-                        || (rs.IsClientCursor
-                            && rs.CurrentCursorTypeValue == 3
-                            && rs.CurrentLockTypeValue is 1 or 4
-                            && rs.CacheSizeValue == 1));
+                // evidence/r-q104-ready-gate/ado-odbc-fetch-batches-and-cursor-edges-accdb (9a5522abcf.a1 calls 42, 68, 103, 130),
+                // evidence/r-q121-ado-field-props-and-binary-getrows/getrows-zero-and-edges-accdb (d04897bb98.a1),
+                // getrows-zero-and-edges-mdb (95642c8ea4.a1):
+                // GetRows(0) fails 0x800A0C93 (NotAllowedInContext) across ACCDB & Jet 4 MDB on live row, EOF, empty,
+                // and BOF across server ForwardOnly (2,0,1 CacheSize 1; CacheSize -1 on live row only), server Keyset
+                // (2,1,1 CacheSize 1, or CacheSize 3 on ACCDB; 2,1,3 CacheSize 1), server Static (2,3,1 CacheSize 1),
+                // and client Static/Batch (3,3,1; 3,3,4 CacheSize 1).
+                bool recordedZero = (!rs.IsClientCursor
+                        && ((rs.CurrentCursorTypeValue == 0 && rs.CurrentLockTypeValue == 1
+                                && (rs.CacheSizeValue == 1 || (rs.CacheSizeValue == -1 && !rs.IsAtBofOrEof)))
+                            || (rs.CurrentCursorTypeValue == 1 && rs.CurrentLockTypeValue == 1
+                                && (rs.CacheSizeValue == 1 || (!rs.IsMdb && rs.CacheSizeValue == 3)))
+                            || (rs.CurrentCursorTypeValue == 1 && rs.CurrentLockTypeValue == 3 && rs.CacheSizeValue == 1)
+                            || (rs.CurrentCursorTypeValue == 3 && rs.CurrentLockTypeValue == 1 && rs.CacheSizeValue == 1)))
+                    || (rs.IsClientCursor
+                        && rs.CurrentCursorTypeValue == 3
+                        && rs.CurrentLockTypeValue is 1 or 4
+                        && rs.CacheSizeValue == 1);
                 if (!recordedZero)
                 {
                     return CallResult.Fail(Failure.NotModelled(
@@ -83,9 +87,11 @@ internal static unsafe class AdoBulk
             return fieldsFailure!.Value;
         }
 
-        // Base-table Binary (204) and OLE (205) GetRows is recorded only on ACCDB SQL Recordset.Open Client Static ReadOnly (3, 3, 1)
-        // with 1-argument GetRows(-1) and omitted Start and Fields
-        // (evidence/r-wire/ado-getrows-tags #270/#296, evidence/r-fix-wire-ado/ado-write-values-text-binary #1378/#1404).
+        // Base-table Binary (204) and OLE (205) GetRows across ACCDB and Jet 4 MDB
+        // (evidence/r-q121-ado-field-props-and-binary-getrows/binary-getrows-alltypes-accdb 28879229d7.a1,
+        // binary-getrows-alltypes-mdb 903d4e2167.a1, binary-getrows-items-routes-accdb 4f957f0be1.a1,
+        // binary-getrows-items-routes-mdb bfacb77f51.a1): admitted on SQL Recordset.Open, Connection.Execute,
+        // and adCmdTable over recorded server (2,0,1), (2,1,1), (2,1,3), (2,3,1) and client (3,3,1), (3,3,4) cursors.
         AdoFieldDescriptor[] allCols = rs.ColumnDescriptors;
         for (int i = 0; i < colOrdinals!.Length; i++)
         {
@@ -96,26 +102,11 @@ internal static unsafe class AdoBulk
                     "NotModelled.AdoFixedCharGetRows",
                     $"Recordset.GetRows over fixed-length NCHAR column '{colDesc.Name}' (adWChar 130) is not recorded"));
             }
-            if (colDesc.IsBaseTableColumn && colDesc.AdoType is 204 or 205)
+            if (colDesc.IsBaseTableColumn && colDesc.AdoType is 204 or 205 && !rs.IsRecordedGetRowsBinaryCursor)
             {
-                if (rs.IsMdb)
-                {
-                    return CallResult.Fail(Failure.NotModelled(
-                        "NotModelled.AdoGetRowsBinaryMdb",
-                        $"Recordset.GetRows over MDB field '{colDesc.Name}' (type {colDesc.AdoType}) is not recorded"));
-                }
-                if (rs.OpenedSelectContext is not { Route: AdoSelectRoute.RecordsetOpenSql, IsMdb: false, CursorLocation: 3, CursorType: 3, LockType: 1 })
-                {
-                    return CallResult.Fail(Failure.NotModelled(
-                        "NotModelled.AdoGetRowsBinaryCursor",
-                        $"Recordset.GetRows over field '{colDesc.Name}' (type {colDesc.AdoType}) is recorded only on ACCDB SQL Recordset.Open Client Static ReadOnly (3, 3, 1)"));
-                }
-                if (!rs.IsRecordedGetRowsBinaryArgShape)
-                {
-                    return CallResult.Fail(Failure.NotModelled(
-                        "NotModelled.AdoGetRowsBinaryArgs",
-                        $"Recordset.GetRows over field '{colDesc.Name}' (type {colDesc.AdoType}) is recorded only with 1-arg GetRows(-1) and omitted Start and Fields"));
-                }
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.AdoGetRowsBinaryCursor",
+                    $"Recordset.GetRows over field '{colDesc.Name}' (type {colDesc.AdoType}) on this cursor/route is not recorded"));
             }
         }
 
@@ -488,14 +479,22 @@ internal static unsafe class AdoBulk
         }
 
         // evidence/r-fix-wire-ado/ado-bulk-elements (#27), evidence/r-str-ado-act/ado-bulk (#17),
-        // evidence/r-q104-ready-gate/ado-odbc-fetch-batches-and-cursor-edges-accdb (9a5522abcf.a1 calls 79-81, 114-116):
-        // BookmarkEnum Start values: adBookmarkCurrent (0) at BOF/EOF -> 0x800A0BCD; adBookmarkFirst (1) -> row 0;
-        // adBookmarkLast (2) on bookmarkable non-empty ACCDB cursor -> last row; out-of-range integer -> 0x800A0BB9.
+        // evidence/r-q104-ready-gate/ado-odbc-fetch-batches-and-cursor-edges-accdb (9a5522abcf.a1 calls 79-81, 114-116),
+        // evidence/r-q121-ado-field-props-and-binary-getrows/binary-getrows-alltypes-accdb (28879229d7.a1 calls 104, 119, 134),
+        // getrows-zero-and-edges-accdb (d04897bb98.a1 call 54):
+        // Explicit BookmarkEnum Start on a non-bookmarkable cursor (e.g. ForwardOnly 2,0,1) fails 0x800A0CB3
+        // (BookmarksNotSupported); on bookmarkable cursors: adBookmarkFirst (1) -> row 0; adBookmarkCurrent (0)
+        // at BOF/EOF -> 0x800A0BCD; adBookmarkLast (2) -> last row; out-of-range integer -> 0x800A0BB9.
         VarType startVt = (VarType)startDeref.Vt;
         if (startVt is VarType.I2 or VarType.I4 && AdoArgs.Int32((nint)(&startDeref)) is int bmEnum)
         {
             if (bmEnum == 1)
             {
+                if (!rs.HasBookmarks)
+                {
+                    failure = rs.FailBookmarksNotSupported();
+                    return false;
+                }
                 startIndex = 0;
                 return true;
             }
@@ -545,9 +544,51 @@ internal static unsafe class AdoBulk
         }
 
         // evidence/r-fix-wire-ado/ado-bulk-elements, evidence/r-str-ado-act/ado-bulk,
-        // evidence/r-q104-ready-gate/ado-odbc-fetch-batches-and-cursor-edges-accdb (9a5522abcf.a1 calls 80, 115):
-        // omitted, a single BSTR column name, or a single in-range integer ordinal on ACCDB.
+        // evidence/r-q104-ready-gate/ado-odbc-fetch-batches-and-cursor-edges-accdb (9a5522abcf.a1 calls 80, 115),
+        // evidence/r-q121-ado-field-props-and-binary-getrows/binary-getrows-alltypes-accdb (28879229d7.a1),
+        // binary-getrows-alltypes-mdb (903d4e2167.a1):
+        // omitted, a single BSTR column name, a single in-range integer ordinal, or a 1-D VariantArray of BSTR/ordinal field selectors.
         VarType vt = (VarType)fieldsDeref.Vt;
+        if (vt == (VarType.Array | VarType.Variant))
+        {
+            if (fieldsDeref.Pointer == 0)
+            {
+                failure = CallResult.Fail(Failure.NotImplemented("Recordset.GetRows with null VariantArray Fields (not recorded)"));
+                return false;
+            }
+            (int Lower, int Count)[] shape = SafeArrays.Shape(fieldsDeref.Pointer);
+            if (shape.Length != 1 || shape[0].Count <= 0)
+            {
+                failure = CallResult.Fail(Failure.NotImplemented("Recordset.GetRows with empty or multi-dimensional VariantArray Fields (not recorded)"));
+                return false;
+            }
+            int lower = shape[0].Lower;
+            int count = shape[0].Count;
+            var result = new int[count];
+            for (int i = 0; i < count; i++)
+            {
+                NativeVariant elem = ByRefValues.Dereference((NativeVariant*)SafeArrays.ElementPointer(fieldsDeref.Pointer, lower + i));
+                VarType elemVt = (VarType)elem.Vt;
+                if (elemVt == VarType.Bstr)
+                {
+                    string elemName = elem.Pointer == 0 ? "" : Bstrs.Chars(elem.Pointer).ToString();
+                    int elemOrd = AdoFilterExpression.FindColumnOrdinal(cols, elemName);
+                    if (elemOrd < 0)
+                    {
+                        failure = CallResult.Fail(Failure.NotImplemented($"Recordset.GetRows with unknown VariantArray column '{elemName}' (not recorded)"));
+                        return false;
+                    }
+                    result[i] = elemOrd;
+                }
+                else
+                {
+                    failure = CallResult.Fail(Failure.NotImplemented($"Recordset.GetRows with VariantArray element of VarType {elemVt} (only VT_BSTR column names are recorded)"));
+                    return false;
+                }
+            }
+            ordinals = result;
+            return true;
+        }
         if (!rs.IsMdb && vt is VarType.I2 or VarType.I4 && AdoArgs.Int32((nint)(&fieldsDeref)) is int fieldOrd)
         {
             if (fieldOrd >= 0 && fieldOrd < cols.Length)
@@ -560,7 +601,7 @@ internal static unsafe class AdoBulk
         }
         if (vt != VarType.Bstr)
         {
-            failure = CallResult.Fail(Failure.NotImplemented($"Recordset.GetRows with Fields of VarType {vt} (only omitted, single BSTR column name, or in-range ACCDB integer ordinal is recorded)"));
+            failure = CallResult.Fail(Failure.NotImplemented($"Recordset.GetRows with Fields of VarType {vt} (only omitted, single BSTR column name, 1-D VariantArray, or in-range ACCDB integer ordinal is recorded)"));
             return false;
         }
 

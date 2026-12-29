@@ -447,6 +447,10 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
                 : null;
             return AdoFieldDescriptor.FromTableColumn(c, complexInfo: info, baseTableName: tableName).WithServerKeysetUpdatable(updatable);
         })];
+        AdoFieldDescriptor.AssignClientKeyColumns(
+            columns,
+            tblName => string.Equals(tblName, tableName, StringComparison.OrdinalIgnoreCase) ? table : null,
+            session.Format);
         ColumnDescriptor[] columnMap = [.. table.Columns];
         var membership = lazyPending
             ? new KeysetMembership(rowIds, session, table, extent, firstRow, tableName)
@@ -547,6 +551,10 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
                     .WithServerKeysetUpdatable(updatable);
                 columnMap[i] = select.Columns[i].SourceColumn!.Column;
             }
+            AdoFieldDescriptor.AssignClientKeyColumns(
+                columns,
+                tblName => string.Equals(tblName, tableName, StringComparison.OrdinalIgnoreCase) ? table : null,
+                session.Format);
 
             var rowIds = new List<RowId>();
             if (!select.Eof)

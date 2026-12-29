@@ -528,11 +528,26 @@ public sealed unsafe class AdoExecuteAndRecordsetTests
             Assert.Equal(HResults.E_NOTIMPL, Call(rs, "Find", "ID = 1").Failure!.Value.Scode);
             Assert.Equal(HResults.E_NOTIMPL, Call(rs, "Save", "out.xml", 1).Failure!.Value.Scode);
 
+            // evidence/r-q121-ado-field-props-and-binary-getrows/field-props-server-accdb (82ffda6a77.a1):
+            // Server Keyset (2, 1, 3) adCmdTable Field.Properties now exposes the 5-slot server inventory.
             nint flds = (nint)Get(rs, "Fields")!;
             nint fT = (nint)Get(flds, "Item", "T")!;
-            Assert.Equal(HResults.E_NOTIMPL, Invoke(fT, "Properties", 2).Failure!.Value.Scode);
+            nint fpT = (nint)Get(fT, "Properties")!;
+            Assert.Equal(5, Get(fpT, "Count"));
+            Release(fpT);
             Release(fT);
             Release(flds);
+
+            // Unrecorded server cursor (2, 1, 2) Field.Properties stays refused by name.
+            nint rsPess = New(OwnRecordset);
+            Assert.Null(Call(rsPess, "Open", "K", new Dispatch(cn), 1, 2, 2).Failure);
+            nint pessFlds = (nint)Get(rsPess, "Fields")!;
+            nint pessT = (nint)Get(pessFlds, "Item", "T")!;
+            Assert.Equal(HResults.E_NOTIMPL, Invoke(pessT, "Properties", 2).Failure!.Value.Scode);
+            Release(pessT);
+            Release(pessFlds);
+            Assert.Null(Call(rsPess, "Close").Failure);
+            Release(rsPess);
 
             Assert.Null(Call(rs, "Close").Failure);
             Release(rs);

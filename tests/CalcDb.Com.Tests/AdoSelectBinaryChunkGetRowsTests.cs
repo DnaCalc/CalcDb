@@ -379,20 +379,25 @@ public sealed unsafe class AdoSelectBinaryChunkGetRowsTests
                     Assert.Equal(1, Get(fid, "Value"));
                     Assert.Equal(new byte[] { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 }, (byte[])Get(fb, "Value")!);
                     Assert.Equal(16, ((byte[])Get(fbin, "Value")!).Length);
-                    // ActualSize on (2, 3, 1) SQL Binary/OLE is unrecorded -> refused by name.
-                    AssertNotModelled(TryGet(fb, "ActualSize"), "NotModelled.AdoActualSizeBinaryCursor");
-                    AssertNotModelled(TryGet(fbin, "ActualSize"), "NotModelled.AdoActualSizeBinaryCursor");
+                    // evidence/r-q121-ado-field-props-and-binary-getrows/binary-getrows-items-routes-accdb (4f957f0be1.a1):
+                    // Server Static (2, 3, 1) reports exact ActualSize and VT_NULL/0 for SQL NULL & 0-byte Binary/OLE.
+                    Assert.Equal(10, Get(fb, "ActualSize"));
+                    Assert.Equal(16, Get(fbin, "ActualSize"));
 
-                    // Row 2 (Null) and Row 3 (0-byte empty): ID readable, Binary/OLE Value refused by name.
+                    // Row 2 (Null) and Row 3 (0-byte empty): Value=VT_NULL, ActualSize=0.
                     Assert.Null(Call(srvStatic, "MoveNext").Failure);
                     Assert.Equal(2, Get(fid, "Value"));
-                    AssertNotModelled(TryGet(fb, "Value"), "NotModelled.AdoSqlBinaryNullOnServerStatic");
-                    AssertNotModelled(TryGet(fbin, "Value"), "NotModelled.AdoSqlBinaryNullOnServerStatic");
+                    Assert.Same(DBNull.Value, Get(fb, "Value"));
+                    Assert.Same(DBNull.Value, Get(fbin, "Value"));
+                    Assert.Equal(0, Get(fb, "ActualSize"));
+                    Assert.Equal(0, Get(fbin, "ActualSize"));
 
                     Assert.Null(Call(srvStatic, "MoveNext").Failure);
                     Assert.Equal(3, Get(fid, "Value"));
-                    AssertNotModelled(TryGet(fb, "Value"), "NotModelled.AdoSqlBinaryNullOnServerStatic");
-                    AssertNotModelled(TryGet(fbin, "Value"), "NotModelled.AdoSqlBinaryNullOnServerStatic");
+                    Assert.Same(DBNull.Value, Get(fb, "Value"));
+                    Assert.Same(DBNull.Value, Get(fbin, "Value"));
+                    Assert.Equal(0, Get(fb, "ActualSize"));
+                    Assert.Equal(0, Get(fbin, "ActualSize"));
                 }
                 finally
                 {
@@ -514,8 +519,9 @@ public sealed unsafe class AdoSelectBinaryChunkGetRowsTests
     }
 
     /// <summary>
-    /// Replays Binary and OLE GetRows(-1) on Client Static ReadOnly (3, 3, 1) from evidence/r-wire/ado-getrows-tags,
-    /// and verifies Finding 3 refusals for non-SQL table routes and non-1-arg GetRows(-1) argument shapes.
+    /// Replays Binary and OLE GetRows on Client Static ReadOnly (3, 3, 1) from evidence/r-wire/ado-getrows-tags
+    /// and evidence/r-q121-ado-field-props-and-binary-getrows/binary-getrows-alltypes-accdb (28879229d7.a1) /
+    /// binary-getrows-items-routes-accdb (4f957f0be1.a1) across all recorded argument shapes and adCmdTable.
     /// </summary>
     private static void GetRows_BinaryAndOle_ClientStatic(string wireDaoPath, string oledbPath)
     {
@@ -528,11 +534,24 @@ public sealed unsafe class AdoSelectBinaryChunkGetRowsTests
             {
                 Assert.Null(Put(rBin, "CursorLocation", 3).Failure);
                 Assert.Null(Call(rBin, "Open", "SELECT ID, FBin FROM W WHERE ID BETWEEN 1000 AND 1099 ORDER BY ID", new Dispatch(cn), 3, 1, 1).Failure);
-                // Finding 3: non-1-arg GetRows(-1) argument shapes over Binary refuse NotModelled.AdoGetRowsBinaryArgs.
-                AssertNotModelled(Call(rBin, "GetRows"), "NotModelled.AdoGetRowsBinaryArgs");
-                AssertNotModelled(Call(rBin, "GetRows", 1), "NotModelled.AdoGetRowsBinaryArgs");
-                AssertNotModelled(Call(rBin, "GetRows", -1, 1), "NotModelled.AdoGetRowsBinaryArgs");
-                AssertNotModelled(Call(rBin, "GetRows", -1, Missing, "FBin"), "NotModelled.AdoGetRowsBinaryArgs");
+                // evidence/r-q121-ado-field-props-and-binary-getrows/binary-getrows-alltypes-accdb (28879229d7.a1):
+                // all GetRows argument shapes over Binary succeed on Client Static (3, 3, 1).
+                object?[,] oneRow = CallGetRows(rBin, 1);
+                Assert.Equal(2, oneRow.GetLength(0));
+                Assert.Equal(1, oneRow.GetLength(1));
+                Assert.Equal(1000, oneRow[0, 0]);
+                Assert.Same(DBNull.Value, oneRow[1, 0]);
+                object?[,] fromFirst = CallGetRows(rBin, -1, 1);
+                Assert.Equal(2, fromFirst.GetLength(0));
+                Assert.Equal(8, fromFirst.GetLength(1));
+                object?[,] namedCol = CallGetRows(rBin, -1, 1, "FBin");
+                Assert.Equal(1, namedCol.GetLength(0));
+                Assert.Equal(8, namedCol.GetLength(1));
+                Assert.Null(Call(rBin, "MoveFirst").Failure);
+                object?[,] defaultAll = CallGetRows(rBin);
+                Assert.Equal(2, defaultAll.GetLength(0));
+                Assert.Equal(8, defaultAll.GetLength(1));
+                Assert.Null(Call(rBin, "MoveFirst").Failure);
 
                 object?[,] binGrid = CallGetRows(rBin, -1);
                 Assert.Equal(2, binGrid.GetLength(0));
@@ -605,7 +624,8 @@ public sealed unsafe class AdoSelectBinaryChunkGetRowsTests
             Release(cn);
         }
 
-        // Finding 3: adCmdTable (2) over a table with Binary/OLE columns refuses GetRows(-1) with NotModelled.AdoGetRowsBinaryCursor.
+        // adCmdTable (2) over a table with Binary/OLE columns succeeds GetRows(-1)
+        // (evidence/r-q121-ado-field-props-and-binary-getrows/binary-getrows-items-routes-accdb 4f957f0be1.a1).
         nint tblCn = OpenAceConnection(oledbPath, mode: 1);
         try
         {
@@ -614,7 +634,10 @@ public sealed unsafe class AdoSelectBinaryChunkGetRowsTests
             {
                 Assert.Null(Put(rTable, "CursorLocation", 3).Failure);
                 Assert.Null(Call(rTable, "Open", "Items", new Dispatch(tblCn), 3, 1, 2).Failure);
-                AssertNotModelled(Call(rTable, "GetRows", -1), "NotModelled.AdoGetRowsBinaryCursor");
+                object?[,] tblGrid = CallGetRows(rTable, -1);
+                Assert.Equal(16, tblGrid.GetLength(0));
+                Assert.Equal(5, tblGrid.GetLength(1));
+                Assert.Equal(true, Get(rTable, "EOF"));
                 Assert.Null(Call(rTable, "Close").Failure);
             }
             finally
@@ -688,12 +711,17 @@ public sealed unsafe class AdoSelectBinaryChunkGetRowsTests
                 {
                     Assert.Equal(1, Get(fid, "Value"));
                     Assert.Equal(204, Get(fbin, "Type"));
-                    // Live (3, 3, 4) SQL Field.Value & ActualSize return byte[] / byte count on Binary (204); GetString/GetRows stay refused.
+                    // Live (3, 3, 4) SQL Field.Value, ActualSize, and GetRows(-1) succeed on Binary (204); GetString stays refused.
                     byte[] binVal = Assert.IsType<byte[]>(Get(fbin, "Value"));
                     Assert.Equal(16, binVal.Length);
                     Assert.Equal(16, Get(fbin, "ActualSize"));
                     AssertNotModelled(Call(rsBatchBin, "GetString"), "NotModelled.AdoSqlBinaryCursor");
-                    AssertNotModelled(Call(rsBatchBin, "GetRows", -1), "NotModelled.AdoGetRowsBinaryCursor");
+                    object?[,] batchGrid = CallGetRows(rsBatchBin, -1);
+                    Assert.Equal(2, batchGrid.GetLength(0));
+                    Assert.Equal(5, batchGrid.GetLength(1));
+                    Assert.Equal(16, Assert.IsType<byte[]>(batchGrid[1, 0]).Length);
+                    Assert.Same(DBNull.Value, batchGrid[1, 1]);
+                    Assert.Equal(true, Get(rsBatchBin, "EOF"));
                 }
                 finally
                 {
@@ -709,8 +737,8 @@ public sealed unsafe class AdoSelectBinaryChunkGetRowsTests
             }
 
             // Connection.Execute on a Client cursor (3, 3, 1) selecting OLE succeeds at Execute
-            // (metadata, ID readable, exact RecordCount = 5 per r-q118-ado-recordcount/execute-command-accdb)
-            // and the unrecorded OLE cell refuses by name.
+            // (metadata, ID, OLE Value & ActualSize, exact RecordCount = 5 per r-q118-ado-recordcount/execute-command-accdb
+            // and evidence/r-q121-ado-field-props-and-binary-getrows/binary-getrows-items-routes-accdb 4f957f0be1.a1).
             nint clientExecCn = OpenAceConnection(oledbPath, mode: 1);
             try
             {
@@ -728,8 +756,10 @@ public sealed unsafe class AdoSelectBinaryChunkGetRowsTests
                     {
                         Assert.Equal(1, Get(fid, "Value"));
                         Assert.Equal(205, Get(fb, "Type"));
-                        AssertNotModelled(TryGet(fb, "Value"), "NotModelled.AdoSqlBinaryCursor");
-                        AssertNotModelled(TryGet(fb, "ActualSize"), "NotModelled.AdoActualSizeBinaryCursor");
+                        // evidence/r-q121-ado-field-props-and-binary-getrows/binary-getrows-items-routes-accdb (4f957f0be1.a1):
+                        // Client Connection.Execute (3, 3, 1) OLE Field.Value and ActualSize succeed.
+                        Assert.Equal(new byte[] { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 }, Assert.IsType<byte[]>(Get(fb, "Value")));
+                        Assert.Equal(10, Get(fb, "ActualSize"));
                     }
                     finally
                     {
@@ -765,12 +795,36 @@ public sealed unsafe class AdoSelectBinaryChunkGetRowsTests
                     Release(fb);
                     Release(flds);
                 }
-                AssertNotModelled(Call(execRs, "GetRows", -1), "NotModelled.AdoGetRowsBinaryCursor");
+                // evidence/r-q121-ado-field-props-and-binary-getrows/binary-getrows-items-routes-accdb (4f957f0be1.a1):
+                // Server Connection.Execute (2, 0, 1) GetRows(-1) on OLE succeeds.
+                object?[,] execGrid = CallGetRows(execRs, -1);
+                Assert.Equal(2, execGrid.GetLength(0));
+                Assert.Equal(5, execGrid.GetLength(1));
+                Assert.Equal(new byte[] { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 }, Assert.IsType<byte[]>(execGrid[1, 0]));
+                Assert.Equal(true, Get(execRs, "EOF"));
                 Assert.Null(Call(execRs, "Close").Failure);
             }
             finally
             {
                 Release(execRs);
+            }
+
+            // Server ForwardOnly (2, 0, 1) GetRows(-1) on OLE succeeds (tested on a dedicated cursor so sf stays on row 1).
+            nint sfGetRows = New(OwnRecordset);
+            try
+            {
+                Assert.Null(Put(sfGetRows, "CursorLocation", 2).Failure);
+                Assert.Null(Call(sfGetRows, "Open", "SELECT ID, B, M, Txt FROM Items ORDER BY ID", new Dispatch(cn), 0, 1, 1).Failure);
+                object?[,] sfGrid = CallGetRows(sfGetRows, -1);
+                Assert.Equal(4, sfGrid.GetLength(0));
+                Assert.Equal(5, sfGrid.GetLength(1));
+                Assert.Equal(new byte[] { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 }, Assert.IsType<byte[]>(sfGrid[1, 0]));
+                Assert.Equal(true, Get(sfGetRows, "EOF"));
+                Assert.Null(Call(sfGetRows, "Close").Failure);
+            }
+            finally
+            {
+                Release(sfGetRows);
             }
 
             // Server ForwardOnly (2, 0, 1): Findings 1, 4, 6, 7, 8 refusals.
@@ -779,7 +833,6 @@ public sealed unsafe class AdoSelectBinaryChunkGetRowsTests
             {
                 Assert.Null(Put(sf, "CursorLocation", 2).Failure);
                 Assert.Null(Call(sf, "Open", "SELECT ID, B, M, Txt FROM Items ORDER BY ID", new Dispatch(cn), 0, 1, 1).Failure);
-                AssertNotModelled(Call(sf, "GetRows", -1), "NotModelled.AdoGetRowsBinaryCursor");
                 nint flds = (nint)Get(sf, "Fields")!;
                 nint fid = (nint)Get(flds, "Item", "ID")!;
                 nint fb = (nint)Get(flds, "Item", "B")!;
@@ -940,7 +993,7 @@ public sealed unsafe class AdoSelectBinaryChunkGetRowsTests
                 Release(cf);
             }
 
-            // Server Static (2, 3, 1): GetChunk and GetRows on OLE remain refused by name.
+            // Server Static (2, 3, 1): GetChunk on OLE remains refused by name; GetRows(-1) succeeds.
             {
                 nint rs = New(OwnRecordset);
                 try
@@ -958,7 +1011,11 @@ public sealed unsafe class AdoSelectBinaryChunkGetRowsTests
                         Release(fb);
                         Release(flds);
                     }
-                    AssertNotModelled(Call(rs, "GetRows", -1), "NotModelled.AdoGetRowsBinaryCursor");
+                    object?[,] stGrid = CallGetRows(rs, -1);
+                    Assert.Equal(2, stGrid.GetLength(0));
+                    Assert.Equal(5, stGrid.GetLength(1));
+                    Assert.Equal(new byte[] { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 }, Assert.IsType<byte[]>(stGrid[1, 0]));
+                    Assert.Equal(true, Get(rs, "EOF"));
                     Assert.Null(Call(rs, "Close").Failure);
                 }
                 finally
@@ -967,16 +1024,20 @@ public sealed unsafe class AdoSelectBinaryChunkGetRowsTests
                 }
             }
 
-            // Client BatchOptimistic (3, 3, 4): GetRows(-1) on unconsumed OLE cursor stays refused, while
-            // Field.GetChunk(3) on OLE is now recorded (evidence/r-q101-ready-gate/ado-appendchunk-and-binary-cursor-accdb
-            // ac0e9be10d.a1 call 583).
+            // Client BatchOptimistic (3, 3, 4): GetRows(-1) and Field.GetChunk(3) on OLE both succeed
+            // (evidence/r-q101-ready-gate/ado-appendchunk-and-binary-cursor-accdb ac0e9be10d.a1 call 583;
+            // evidence/r-q121-ado-field-props-and-binary-getrows/binary-getrows-items-routes-accdb 4f957f0be1.a1).
             {
                 nint rs = New(OwnRecordset);
                 try
                 {
                     Assert.Null(Put(rs, "CursorLocation", 3).Failure);
                     Assert.Null(Call(rs, "Open", "SELECT ID, B FROM Items ORDER BY ID", new Dispatch(cn), 3, 4, 1).Failure);
-                    AssertNotModelled(Call(rs, "GetRows", -1), "NotModelled.AdoGetRowsBinaryCursor");
+                    object?[,] cbGrid = CallGetRows(rs, -1);
+                    Assert.Equal(2, cbGrid.GetLength(0));
+                    Assert.Equal(5, cbGrid.GetLength(1));
+                    Assert.Equal(new byte[] { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 }, Assert.IsType<byte[]>(cbGrid[1, 0]));
+                    Assert.Null(Call(rs, "MoveFirst").Failure);
                     nint flds = (nint)Get(rs, "Fields")!;
                     nint fb = (nint)Get(flds, "Item", "B")!;
                     try
@@ -1114,11 +1175,14 @@ public sealed unsafe class AdoSelectBinaryChunkGetRowsTests
             Release(sqCn);
         }
 
-        // --- MDB refusals ---
+        // --- MDB binary/OLE reads & remaining refusals ---
+        // evidence/r-q121-ado-field-props-and-binary-getrows/binary-getrows-alltypes-mdb (903d4e2167.a1),
+        // binary-getrows-items-routes-mdb (bfacb77f51.a1): MDB Connection.Execute, Server Static, Client Static,
+        // and Server ForwardOnly Binary/OLE Value, ActualSize, and GetRows succeed identically to ACCDB;
+        // MDB GetChunk on (3, 3, 1) still refuses NotModelled.AdoGetChunkMdb.
         nint mdbCn = OpenAceConnection(mdbPath, mode: 1);
         try
         {
-            // MDB Connection.Execute OLE -> Open succeeds, B.Value refuses NotModelled.AdoSqlBinaryMdb.
             nint mExec = (nint)Call(mdbCn, "Execute", "SELECT ID, B FROM T ORDER BY ID", Missing, 1).Value!;
             try
             {
@@ -1128,7 +1192,8 @@ public sealed unsafe class AdoSelectBinaryChunkGetRowsTests
                 try
                 {
                     Assert.Equal(1, Get(fid, "Value"));
-                    AssertNotModelled(TryGet(fb, "Value"), "NotModelled.AdoSqlBinaryMdb");
+                    Assert.Equal(new byte[] { 0x00, 0x01, 0x02, 0xFF, 0x00 }, Assert.IsType<byte[]>(Get(fb, "Value")));
+                    Assert.Equal(5, Get(fb, "ActualSize"));
                 }
                 finally
                 {
@@ -1143,8 +1208,6 @@ public sealed unsafe class AdoSelectBinaryChunkGetRowsTests
                 Release(mExec);
             }
 
-            // MDB Server Static (2, 3, 1) OLE succeeds at Open (metadata, ID readable, exact RecordCount = 7
-            // per r-q118-ado-recordcount/server-static-mdb) and B.Value refuses NotModelled.AdoSqlBinaryMdb.
             nint mStatic = New(OwnRecordset);
             try
             {
@@ -1158,8 +1221,8 @@ public sealed unsafe class AdoSelectBinaryChunkGetRowsTests
                 {
                     Assert.Equal(1, Get(fid, "Value"));
                     Assert.Equal(205, Get(fb, "Type"));
-                    AssertNotModelled(TryGet(fb, "Value"), "NotModelled.AdoSqlBinaryMdb");
-                    AssertNotModelled(TryGet(fb, "ActualSize"), "NotModelled.AdoActualSizeBinaryCursor");
+                    Assert.Equal(new byte[] { 0x00, 0x01, 0x02, 0xFF, 0x00 }, Assert.IsType<byte[]>(Get(fb, "Value")));
+                    Assert.Equal(5, Get(fb, "ActualSize"));
                 }
                 finally
                 {
@@ -1174,7 +1237,6 @@ public sealed unsafe class AdoSelectBinaryChunkGetRowsTests
                 Release(mStatic);
             }
 
-            // MDB GetChunk and MDB GetRows on OLE -> NotModelled.AdoGetChunkMdb / NotModelled.AdoGetRowsBinaryMdb.
             nint mClient = New(OwnRecordset);
             try
             {
@@ -1191,7 +1253,11 @@ public sealed unsafe class AdoSelectBinaryChunkGetRowsTests
                     Release(fb);
                     Release(flds);
                 }
-                AssertNotModelled(Call(mClient, "GetRows", -1), "NotModelled.AdoGetRowsBinaryMdb");
+                object?[,] mGrid = CallGetRows(mClient, -1);
+                Assert.Equal(2, mGrid.GetLength(0));
+                Assert.Equal(7, mGrid.GetLength(1));
+                Assert.Equal(new byte[] { 0x00, 0x01, 0x02, 0xFF, 0x00 }, Assert.IsType<byte[]>(mGrid[1, 0]));
+                Assert.Same(DBNull.Value, mGrid[1, 1]);
                 Assert.Null(Call(mClient, "Close").Failure);
             }
             finally
@@ -1205,12 +1271,8 @@ public sealed unsafe class AdoSelectBinaryChunkGetRowsTests
             Release(mdbCn);
         }
 
-        // MDB Binary (204) on Client Static (3, 3, 1) is recorded by
-        // evidence/r-q109-ready-gate/lock-xproc-v12-and-adox-persist-edges-accdb-mdb (8efbd67ea8.a1 calls 426-430, 439-454)
-        // and RecordCount = 5 by evidence/r-q118-ado-recordcount/client-static-mdb (c3ff81f544.a1),
-        // so Bin.Value returns the binary bytes and RecordCount returns 5 while ActualSize refuses AdoActualSizeBinaryCursor,
-        // GetRows refuses AdoGetRowsBinaryMdb, and GetString refuses binary cell formatting; unrecorded Server ForwardOnly
-        // (2, 0, 1) MDB Binary still refuses NotModelled.AdoSqlBinaryMdb.
+        // MDB Binary (204) on Client Static (3, 3, 1) and Server ForwardOnly (2, 0, 1): Value, ActualSize, and GetRows
+        // succeed identically to ACCDB while GetString stays refused.
         nint mdbBinCn = OpenAceConnection(mdbBinPath, mode: 1);
         try
         {
@@ -1227,10 +1289,14 @@ public sealed unsafe class AdoSelectBinaryChunkGetRowsTests
                 {
                     Assert.Equal(1, Get(fid, "Value"));
                     Assert.Equal(204, Get(fbin, "Type"));
-                    Assert.IsType<byte[]>(Get(fbin, "Value"));
-                    AssertNotModelled(TryGet(fbin, "ActualSize"), "NotModelled.AdoActualSizeBinaryCursor");
+                    Assert.Equal(16, Assert.IsType<byte[]>(Get(fbin, "Value")).Length);
+                    Assert.Equal(16, Get(fbin, "ActualSize"));
                     Assert.Equal(HResults.E_NOTIMPL, Call(rs, "GetString").Failure?.Scode);
-                    AssertNotModelled(Call(rs, "GetRows", -1), "NotModelled.AdoGetRowsBinaryMdb");
+                    object?[,] mdbBinGrid = CallGetRows(rs, -1);
+                    Assert.Equal(2, mdbBinGrid.GetLength(0));
+                    Assert.Equal(5, mdbBinGrid.GetLength(1));
+                    Assert.Equal(16, Assert.IsType<byte[]>(mdbBinGrid[1, 0]).Length);
+                    Assert.Same(DBNull.Value, mdbBinGrid[1, 1]);
                 }
                 finally
                 {
@@ -1254,7 +1320,8 @@ public sealed unsafe class AdoSelectBinaryChunkGetRowsTests
                 nint fbin = (nint)Get(flds, "Item", "Bin")!;
                 try
                 {
-                    AssertNotModelled(TryGet(fbin, "Value"), "NotModelled.AdoSqlBinaryMdb");
+                    Assert.Equal(16, Assert.IsType<byte[]>(Get(fbin, "Value")).Length);
+                    Assert.Equal(16, Get(fbin, "ActualSize"));
                 }
                 finally
                 {
@@ -1337,18 +1404,36 @@ public sealed unsafe class AdoSelectBinaryChunkGetRowsTests
         }
     }
 
-    private static object?[,] CallGetRows(nint rs, int numRows)
+    private static object?[,] CallGetRows(nint rs, params object[] args)
     {
         int dispId = GetDispId(rs, "GetRows");
-        NativeVariant arg = VariantOf(numRows);
-        DispParams dp = new() { Args = (nint)(&arg), ArgCount = 1 };
+        NativeVariant* raw = stackalloc NativeVariant[Math.Max(args.Length, 1)];
+        for (int i = 0; i < args.Length; i++)
+        {
+            raw[args.Length - 1 - i] = VariantOf(args[i]);
+        }
+        DispParams dp = new() { Args = args.Length == 0 ? 0 : (nint)raw, ArgCount = (uint)args.Length };
         NativeVariant result = default;
         ExcepInfo ex = default;
         uint argErr;
         nint* vt = *(nint**)rs;
         Guid iidNull = Guid.Empty;
-        int hr = ((delegate* unmanaged<nint, int, Guid*, uint, ushort, DispParams*, NativeVariant*, ExcepInfo*, uint*, int>)vt[6])(
-            rs, dispId, &iidNull, 1033, 1, &dp, &result, &ex, &argErr);
+        int hr;
+        try
+        {
+            hr = ((delegate* unmanaged<nint, int, Guid*, uint, ushort, DispParams*, NativeVariant*, ExcepInfo*, uint*, int>)vt[6])(
+                rs, dispId, &iidNull, 1033, 1, &dp, &result, &ex, &argErr);
+        }
+        finally
+        {
+            for (int i = 0; i < args.Length; i++)
+            {
+                if (raw[i].Vt == (ushort)VarType.Bstr && raw[i].Pointer != 0)
+                {
+                    Marshal.FreeBSTR(raw[i].Pointer);
+                }
+            }
+        }
         Assert.Equal(0, hr);
         Assert.Equal((ushort)(VarType.Array | VarType.Variant), result.Vt);
         nint psa = result.Pointer;

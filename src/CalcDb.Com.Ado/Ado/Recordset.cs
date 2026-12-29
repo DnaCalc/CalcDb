@@ -119,6 +119,7 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
     private readonly AdoSelectContext _context;
     private readonly AdoSelectShape _shape;
     private readonly bool _isSavedQuery;
+    private readonly bool _hasSavedQueryFromSource;
     private readonly bool _stickyAtOpen;
     private SqlFailure? _lastFetchFailure;
     private long _lastFetchRecordCount = -1;
@@ -135,7 +136,8 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
         int knownCount,
         AdoSelectContext context,
         AdoSelectShape shape,
-        bool isSavedQuery)
+        bool isSavedQuery,
+        bool hasSavedQueryFromSource)
     {
         _session = session;
         _plan = plan;
@@ -145,6 +147,7 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
         _context = context;
         _shape = shape;
         _isSavedQuery = isSavedQuery;
+        _hasSavedQueryFromSource = hasSavedQueryFromSource;
         _stickyAtOpen = cursor.FetchFailure is not null;
         _knownCount = knownCount;
         _cursorIndex = cursor.Eof ? -1 : 0;
@@ -153,6 +156,8 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
     public AdoSelectContext Context => _context;
 
     public AdoSelectShape Shape => _shape;
+
+    public bool HasSavedQueryFromSource => _hasSavedQueryFromSource;
 
     internal PersistedColumn[] BuildPersistColumns(AdoOpenSession session)
     {
@@ -306,8 +311,13 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
         AdoFieldDescriptor[] columns = BuildSelectColumns(session, plan, cursor, out AdoSelectShape shape, allowFixedChar);
 
         string[] heldTables = [.. plan.Sources.Where(s => s.TableName.Length > 0).Select(s => s.TableName).Distinct(StringComparer.OrdinalIgnoreCase)];
+        bool hasSavedQueryFromSource = !plan.HasSubqueryFromSource
+            && plan.Sources.Count == 1
+            && plan.Sources[0].TableName.Length == 0
+            && !string.IsNullOrEmpty(plan.Sources[0].ScopeName)
+            && session.FindSavedQuery(plan.Sources[0].ScopeName) is not null;
         int knownCount = cursor.Eof ? 0 : -1;
-        return new SelectRowSource(session, plan, cursor, columns, heldTables, knownCount, context, shape, isSavedQuery);
+        return new SelectRowSource(session, plan, cursor, columns, heldTables, knownCount, context, shape, isSavedQuery, hasSavedQueryFromSource);
     }
 
     internal static bool TryPrepareColumns(AdoOpenSession session, string sql, out AdoFieldDescriptor[] columns)
@@ -351,6 +361,7 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
             return infos?.FirstOrDefault(i => string.Equals(i.ColumnName, columnName, StringComparison.OrdinalIgnoreCase));
         }
         shape = ClassifySelectShape(plan);
+        bool allowSameTableMultiColServerOrigin = !plan.HasGroupBy && !plan.IsGrouped && plan.Parameters.Count == 0;
         for (int i = 0; i < colCount; i++)
         {
             int? daoType;
@@ -364,8 +375,18 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
                 daoType = resultCols[i].FieldType;
                 typeOpen = resultCols[i].TypeOpen;
             }
-            columns[i] = AdoFieldDescriptor.FromSelectColumn(resultCols[i], daoType, typeOpen, plan.Sources, ResolveComplexColumn, ResolveTable, session.Format, allowFixedChar);
+            columns[i] = AdoFieldDescriptor.FromSelectColumn(
+                resultCols[i],
+                daoType,
+                typeOpen,
+                plan.Sources,
+                ResolveComplexColumn,
+                ResolveTable,
+                session.Format,
+                allowFixedChar,
+                allowSameTableMultiColServerOrigin);
         }
+        AdoFieldDescriptor.AssignClientKeyColumns(columns, ResolveTable, session.Format);
         return columns;
     }
 
@@ -650,40 +671,6 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
             return null;
         }
 
-        if (desc.IsBaseTableColumn && desc.AdoType is 204 or 205 && (VarType)sqlVal.Vt == VarType.Null)
-        {
-            // Finding 9: ACCDB Server Static (2, 3, 1) records only non-null Binary/OLE values
-            // (evidence/r-q-wire/str-odd-bstr-into-binary #211-309); Null and 0-byte cells refuse by name
-            // (stored as per-cell sentinels during Materialize so Open() on SELECT * still succeeds for c4).
-            if (!_context.IsMdb
-                && _context.Route == AdoSelectRoute.RecordsetOpenSql
-                && (_context.CursorLocation, _context.CursorType, _context.LockType) == (2, 3, 1))
-            {
-                failure = Failure.NotModelled(
-                    "NotModelled.AdoSqlBinaryNullOnServerStatic",
-                    $"ADO SQL SELECT read of Null or 0-byte Binary/OLE column '{desc.Name}' on ACCDB Server Static (2, 3, 1) is not recorded");
-                return null;
-            }
-
-            // Finding 9: MDB OLE (205) records non-null and SQL NULL OLE (evidence/r-ado-1b/fields-meta-mdb),
-            // never 0-byte empty OLE; distinguish 0-byte OLE via the positioned IRecordCursor and refuse by name.
-            if (_context.IsMdb && desc.AdoType == 205 && desc.BaseColumn is { } mdbBaseCol)
-            {
-                IRecordCursor? reader = ((IExpressionRow)_cursor).Source(desc.BaseSourceIndex);
-                if (reader is not null)
-                {
-                    FieldResult raw = reader.Read(mdbBaseCol);
-                    if (raw.Succeeded && raw.Value.Kind is NativeKind.Binary or NativeKind.LongBinary)
-                    {
-                        failure = Failure.NotModelled(
-                            "NotModelled.AdoSqlBinaryEmptyOnMdb",
-                            $"ADO SQL SELECT read of 0-byte empty OLE column '{desc.Name}' on MDB is not recorded");
-                        return null;
-                    }
-                }
-            }
-        }
-
         return AdoFieldValues.FromSqlVariant(sqlVal, desc, isClientCursor, out failure);
     }
 
@@ -964,36 +951,22 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
     private bool IsRecordedBinaryOrOleRead(int adoType, out Failure? refusal)
     {
         refusal = null;
-        if (_context.IsMdb)
-        {
-            // evidence/r-ado-1b/fields-meta-mdb: MDB SQL SELECT records OLE (205) on Recordset.Open
-            // Server ForwardOnly ReadOnly (2, 0, 1) and Client Static ReadOnly (3, 3, 1).
-            // evidence/r-q109-ready-gate/lock-xproc-v12-and-adox-persist-edges-accdb-mdb (8efbd67ea8.a1
-            // calls 426-430, 439-454): MDB SQL SELECT records Binary (204) on Recordset.Open Client Static ReadOnly (3, 3, 1).
-            if (_context.Route == AdoSelectRoute.RecordsetOpenSql
-                && ((adoType == 205 && (_context.CursorLocation, _context.CursorType, _context.LockType) is (2, 0, 1) or (3, 3, 1))
-                    || (adoType == 204 && (_context.CursorLocation, _context.CursorType, _context.LockType) is (3, 3, 1))))
-            {
-                return true;
-            }
-            refusal = Failure.NotModelled(
-                "NotModelled.AdoSqlBinaryMdb",
-                $"ADO SQL SELECT read of field type {adoType} on MDB ({_context.Route}, loc={_context.CursorLocation}, type={_context.CursorType}, lock={_context.LockType}) is not recorded");
-            return false;
-        }
-
+        // evidence/r-q121-ado-field-props-and-binary-getrows/binary-getrows-alltypes-accdb (28879229d7.a1),
+        // binary-getrows-alltypes-mdb (903d4e2167.a1), binary-getrows-items-routes-accdb (4f957f0be1.a1),
+        // binary-getrows-items-routes-mdb (bfacb77f51.a1):
+        // Binary (204) and OLE (205) reads are uniform across ACCDB and Jet 4 MDB on SQL Recordset.Open
+        // server (2,0,1), (2,1,1), (2,1,3), (2,3,1) and client (3,3,1), (3,3,4), and Connection.Execute
+        // (2,0,1) and (3,3,1). Unrecorded routes (Open(Command), Command.Execute, SavedQuery) and cursors stay refused.
         bool recorded = (_context.Route, _context.CursorLocation, _context.CursorType, _context.LockType, adoType) switch
         {
-            // evidence/r-oledb-odbc/buffer-typed-client, r-wire/ado-getrows-tags, r-fix-wire-ado/ado-write-values-text-binary,
-            // r-oledb-odbc/stream-getchunk, r-str-ado-act/ado-rs-read-close, r-ado-1b/view-sort-grammar, r-ado-1b/persist-roundtrip-typed:
-            (AdoSelectRoute.RecordsetOpenSql, 3, 3, 1, 204 or 205) => true,
-            // evidence/r-oledb-odbc/stream-getchunk (sf), r-str-ado-act/ado-rs-cursors (c1), r-fix-wire-ado/ado-rs-cursors-writable (c1),
-            // evidence/r-q101-ready-gate/ado-appendchunk-and-binary-cursor-accdb (ac0e9be10d.a1 calls 309-396):
             (AdoSelectRoute.RecordsetOpenSql, 2, 0, 1, 204 or 205) => true,
-            // evidence/r-q-wire/str-odd-bstr-into-binary (#211-309), r-str-ado-act/ado-rs-cursors (c4), r-fix-wire-ado/ado-rs-cursors-writable (c4):
+            (AdoSelectRoute.RecordsetOpenSql, 2, 1, 1, 204 or 205) => true,
+            (AdoSelectRoute.RecordsetOpenSql, 2, 1, 3, 204 or 205) => true,
             (AdoSelectRoute.RecordsetOpenSql, 2, 3, 1, 204 or 205) => true,
-            // evidence/r-oledb-odbc/buffer-typed-server, r-oledb-odbc/stream-appendchunk:
+            (AdoSelectRoute.RecordsetOpenSql, 3, 3, 1, 204 or 205) => true,
+            (AdoSelectRoute.RecordsetOpenSql, 3, 3, 4, 204 or 205) => true,
             (AdoSelectRoute.ConnectionExecuteSql, 2, 0, 1, 204 or 205) => true,
+            (AdoSelectRoute.ConnectionExecuteSql, 3, 3, 1, 204 or 205) => true,
             _ => false,
         };
         if (recorded)
@@ -1004,7 +977,7 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
             _context.Route is AdoSelectRoute.RecordsetOpenSql or AdoSelectRoute.ConnectionExecuteSql
                 ? "NotModelled.AdoSqlBinaryCursor"
                 : "NotModelled.AdoSqlBinaryRoute",
-            $"ADO SQL SELECT read of field type {adoType} on ACCDB ({_context.Route}, loc={_context.CursorLocation}, type={_context.CursorType}, lock={_context.LockType}) is not recorded");
+            $"ADO SQL SELECT read of field type {adoType} on {(_context.IsMdb ? "MDB" : "ACCDB")} ({_context.Route}, loc={_context.CursorLocation}, type={_context.CursorType}, lock={_context.LockType}) is not recorded");
         return false;
     }
 
@@ -1127,6 +1100,10 @@ internal sealed class TableRowSource : IAdoRowSource
                 : null;
             return AdoFieldDescriptor.FromTableColumn(c, complexInfo: info, baseTableName: tableName);
         })];
+        AdoFieldDescriptor.AssignClientKeyColumns(
+            columns,
+            tblName => string.Equals(tblName, tableName, StringComparison.OrdinalIgnoreCase) ? table : null,
+            session.Format);
         var rowIds = new List<RowId>();
         bool fullyScanned = false;
         if (cursor.Eof)
@@ -2072,33 +2049,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 rs._getStringNonBstrDelimiter = false;
             }
         }
-        // Inspect raw GetRows arguments (dispId 1016) before DispatchObject fills default Rows=-1
-        // (Finding 3: evidence/r-wire/ado-getrows-tags #270/#296 and evidence/r-fix-wire-ado/ado-write-values-text-binary #1378/#1404
-        // record only 1-arg by-value VT_I4 GetRows(-1) with omitted Start and Fields over Binary/OLE).
-        if (dispId == 1016 && (flags & 1) != 0)
-        {
-            RecordsetObject rs = Recover<RecordsetObject>(self);
-            rs._getRowsRecordedBinaryArgShape = HasRecordedGetRowsBinaryArgShape(parameters);
-            try
-            {
-                return _baseInvoke(self, dispId, iid, lcid, flags, parameters, result, info, argError);
-            }
-            finally
-            {
-                rs._getRowsRecordedBinaryArgShape = false;
-            }
-        }
         return _baseInvoke(self, dispId, iid, lcid, flags, parameters, result, info, argError);
-    }
-
-    private static bool HasRecordedGetRowsBinaryArgShape(DispParams* parameters)
-    {
-        if (parameters is null || parameters->ArgCount != 1 || parameters->NamedArgCount != 0 || parameters->Args == 0)
-        {
-            return false;
-        }
-        NativeVariant* cell = Args.Cell(parameters->Args);
-        return (VarType)cell->Vt == VarType.I4 && (int)cell->Int64 == -1;
     }
 
     private static bool HasNonBstrGetStringDelimiter(DispParams* parameters)
@@ -2259,7 +2210,6 @@ internal sealed unsafe class RecordsetObject : AdoObject
     private int _closedDdlGeneration;
     private bool _isClone;
     private bool _getStringNonBstrDelimiter;
-    private bool _getRowsRecordedBinaryArgShape;
 
     // Open-state cursor fields:
     private IAdoRowSource? _rows;
@@ -2274,6 +2224,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
     private Failure? _recordCountRefusal;
     private bool _openedFromExecute;
     private bool _openedFromSavedQuery;
+    private bool _openedFromSavedQuerySelect;
     private bool _openedFromCommand;
     private bool _openedWithAsyncFetch;
     private bool _openedWithAsyncFetchNonBlocking;
@@ -2360,8 +2311,6 @@ internal sealed unsafe class RecordsetObject : AdoObject
 
     internal AdoSelectContext? OpenedSelectContext => _openedSelectContext;
 
-    internal bool IsRecordedGetRowsBinaryArgShape => _getRowsRecordedBinaryArgShape;
-
     internal bool HasActiveChunkState =>
         _chunkFieldOrdinal >= 0
         || (_chunkConsumedOrdinals is not null && _chunkConsumedOrdinals.Count > 0);
@@ -2418,18 +2367,66 @@ internal sealed unsafe class RecordsetObject : AdoObject
 
     internal bool HasBookmarks => _hasBookmarks;
 
-    internal bool IsDirectSqlSelectSource =>
-        !_openedFromSavedQuery
-        && _selectShape == AdoSelectShape.PlainSingleTable
-        && _recordCountSource is AdoRecordCountSource.Select or AdoRecordCountSource.KeysetSelect or AdoRecordCountSource.ClientBatchSelect;
+    internal bool IsRecordedFieldPropertiesSource =>
+        !_openedFromCommand
+        && _openedCommandType != AdoSqlText.AdCmdTableDirect
+        && _openedCommandType != AdoSqlText.AdCmdStoredProc
+        && _recordCountSource is not (AdoRecordCountSource.Persisted or AdoRecordCountSource.Schema or AdoRecordCountSource.Identity)
+        && (_recordCountSource is AdoRecordCountSource.Table or AdoRecordCountSource.KeysetTable or AdoRecordCountSource.ClientBatchTable
+            || (_openedFromSavedQuerySelect && _selectShape == AdoSelectShape.Subquery)
+            || (_recordCountSource is AdoRecordCountSource.Select or AdoRecordCountSource.KeysetSelect or AdoRecordCountSource.ClientBatchSelect
+                && _selectShape is AdoSelectShape.PlainSingleTable
+                    or AdoSelectShape.DistinctUnordered
+                    or AdoSelectShape.DistinctOrderBy
+                    or AdoSelectShape.UngroupedAggregate
+                    or AdoSelectShape.GroupByUnordered
+                    or AdoSelectShape.GroupByOrderBy
+                    or AdoSelectShape.Join));
+
+    internal bool IsRecordedGetRowsBinaryCursor =>
+        !_openedFromCommand
+        && !_openedFromSavedQuery
+        && _openedCommandType != AdoSqlText.AdCmdTableDirect
+        && _openedCommandType != AdoSqlText.AdCmdStoredProc
+        && _recordCountSource is not (AdoRecordCountSource.Persisted or AdoRecordCountSource.Schema or AdoRecordCountSource.Identity)
+        && ((_openedSelectContext is { Route: AdoSelectRoute.RecordsetOpenSql }
+                && (_effectiveCursorLocation, _effectiveCursorType, _effectiveLockType) is (2, 0, 1) or (2, 1, 1) or (2, 1, 3) or (2, 3, 1) or (3, 3, 1) or (3, 3, 4))
+            || (_openedSelectContext is { Route: AdoSelectRoute.ConnectionExecuteSql }
+                && (_effectiveCursorLocation, _effectiveCursorType, _effectiveLockType) is (2, 0, 1) or (3, 3, 1))
+            || (!_openedFromExecute
+                && _recordCountSource is AdoRecordCountSource.Table or AdoRecordCountSource.KeysetTable or AdoRecordCountSource.ClientBatchTable
+                && (_effectiveCursorLocation, _effectiveCursorType, _effectiveLockType) is (2, 0, 1) or (2, 1, 1) or (2, 3, 1) or (3, 3, 1) or (3, 3, 4))
+            || (!_openedFromExecute
+                && _recordCountSource is AdoRecordCountSource.KeysetSelect or AdoRecordCountSource.ClientBatchSelect
+                && (_effectiveCursorLocation, _effectiveCursorType, _effectiveLockType) is (2, 1, 1) or (2, 1, 3) or (3, 3, 4)));
 
     internal int? DatabaseCollatingOrder => _activeConnection?.OpenSession?.SortOrder?.Identifier;
+
+    internal CallResult? ConsumePendingForwardGetRowsZero()
+    {
+        if (!_pendingForwardGetRowsZeroBackwards)
+        {
+            return null;
+        }
+        // evidence/r-oledb-odbc/fetch-batches (#28-33),
+        // evidence/r-q121-ado-field-props-and-binary-getrows/getrows-zero-and-edges-accdb (d04897bb98.a1),
+        // getrows-zero-and-edges-mdb (95642c8ea4.a1):
+        // ForwardOnly CacheSize=-1 after GetRows(0) fails the very first subsequent member call
+        // (EOF, BOF, AbsolutePosition, GetRows, MoveNext, or Field.Value) with 0x80040E24 (IRowset)
+        // and transitions to BOF=True, EOF=True.
+        _pendingForwardGetRowsZeroBackwards = false;
+        _bof = true;
+        _eof = true;
+        MappedProviderError err = AdoSqlErrors.CannotFetchBackwards();
+        ReportProviderError(err);
+        return CallResult.Fail(err.ComFailure);
+    }
 
     internal CallResult? RefuseIfPendingForwardGetRowsZero(string member) =>
         _pendingForwardGetRowsZeroBackwards
             ? CallResult.Fail(Failure.NotModelled(
                 "NotModelled.AdoForwardGetRowsZeroPending",
-                $"Recordset.{member} after ForwardOnly CacheSize=-1 GetRows(0) before EOF() is not recorded"))
+                $"Recordset.{member} after ForwardOnly CacheSize=-1 GetRows(0) before consuming 0x80040E24 is not recorded"))
             : null;
 
     /// <summary>
@@ -3140,6 +3137,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 : null;
         AdoRecordCountSource rcSource = ClassifyRecordCountSource(rowSource);
         AdoSelectShape selectShape = rowSource is SelectRowSource srsShape ? srsShape.Shape : AdoSelectShape.PlainSingleTable;
+        bool openedFromSavedQuerySelect = rowSource is SelectRowSource { HasSavedQueryFromSource: true };
         bool openedFromSavedQuery = rowSource is KeysetRowSource { IsSavedQuery: true }
             || rowSource is ClientBatchRowSource { IsSavedQuery: true }
             || openedSelect is { Route: AdoSelectRoute.SavedQuery };
@@ -3175,6 +3173,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
             openedSelect,
             openedFromExecute: false,
             openedFromSavedQuery: openedFromSavedQuery,
+            openedFromSavedQuerySelect: openedFromSavedQuerySelect,
             openedFromCommand: openedFromCommand,
             recordCountSource: rcSource,
             selectShape: selectShape,
@@ -3371,6 +3370,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 : null;
         AdoRecordCountSource rcSource = ClassifyRecordCountSource(rowSource);
         AdoSelectShape selectShape = rowSource is SelectRowSource srsShape ? srsShape.Shape : AdoSelectShape.PlainSingleTable;
+        bool openedFromSavedQuerySelect = !isCanceledEmpty && rowSource is SelectRowSource { HasSavedQueryFromSource: true };
         bool openedFromSavedQuery = !isCanceledEmpty && (rowSource is KeysetRowSource { IsSavedQuery: true }
             || openedSelect is { Route: AdoSelectRoute.SavedQuery });
         bool openedFromCommand = selectContext.Route == AdoSelectRoute.CommandExecuteSql;
@@ -3403,6 +3403,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
             openedSelectContext: openedSelect,
             openedFromExecute: true,
             openedFromSavedQuery: openedFromSavedQuery,
+            openedFromSavedQuerySelect: openedFromSavedQuerySelect,
             openedFromCommand: openedFromCommand,
             recordCountSource: rcSource,
             selectShape: selectShape);
@@ -3569,6 +3570,8 @@ internal sealed unsafe class RecordsetObject : AdoObject
     internal CallResult FailNotAllowedInContext() => FailAdo(AdoErrors.NotAllowedInContext);
 
     internal CallResult FailNoCurrentRecord() => FailAdo(AdoErrors.NoCurrentRecord);
+
+    internal CallResult FailBookmarksNotSupported() => FailAdo(AdoErrors.BookmarksNotSupported);
 
     internal void OnGetRowsZeroFailed()
     {
@@ -5643,6 +5646,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 _openedSelectContext,
                 openedFromExecute: _openedFromExecute,
                 openedFromSavedQuery: _openedFromSavedQuery,
+                openedFromSavedQuerySelect: _openedFromSavedQuerySelect,
                 openedFromCommand: _openedFromCommand,
                 recordCountSource: _recordCountSource,
                 selectShape: _selectShape);
@@ -5701,6 +5705,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 _openedSelectContext,
                 openedFromExecute: _openedFromExecute,
                 openedFromSavedQuery: _openedFromSavedQuery,
+                openedFromSavedQuerySelect: _openedFromSavedQuerySelect,
                 openedFromCommand: _openedFromCommand,
                 recordCountSource: _recordCountSource,
                 selectShape: _selectShape);
@@ -5739,6 +5744,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
             _openedSelectContext,
             openedFromExecute: _openedFromExecute,
             openedFromSavedQuery: _openedFromSavedQuery,
+            openedFromSavedQuerySelect: _openedFromSavedQuerySelect,
             openedFromCommand: _openedFromCommand,
             recordCountSource: _recordCountSource,
             selectShape: _selectShape);
@@ -6040,12 +6046,33 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 _effectiveLockType == 4 ? PropertiesMode.ClientRecordset : PropertiesMode.ClientOptimisticAccdb);
             return Object(_properties);
         }
+        bool isTableDirect = _openedCommandType == AdoSqlText.AdCmdTableDirect;
+        if (_isMdb
+            && !_openedFromSavedQuery
+            && !isTableDirect
+            && _recordCountSource is AdoRecordCountSource.Select or AdoRecordCountSource.KeysetSelect or AdoRecordCountSource.KeysetTable or AdoRecordCountSource.Table
+            && (_requestedCursorType, _requestedLockType, _effectiveCursorType, _effectiveLockType) == (0, 1, 0, 1))
+        {
+            // evidence/r-q121-ado-field-props-and-binary-getrows/field-props-keys-and-miss-mdb (ee8a3c19db.a1 calls 635-639):
+            // Jet 4 MDB server ForwardOnly (2,0,1) Recordset.Properties unknown BSTR miss -> 0x800A0CC1 (IErrorInfo absent).
+            _properties ??= new PropertiesObject(
+                AceProperties.CreateServerRecordsetSlots(
+                    _effectiveCursorType,
+                    _effectiveLockType,
+                    _hasBookmarks,
+                    isTableDirect: false,
+                    othersChangesVisible: false),
+                ClearConnectionErrors,
+                entries => _activeConnection?.SetProviderError(entries[0]),
+                PropertiesMode.ServerRecordsetMdbForwardMissOnly,
+                allowStringMiss: true);
+            return Object(_properties);
+        }
         if (_isMdb || _openedFromSavedQuery
             || _recordCountSource is not (AdoRecordCountSource.Select or AdoRecordCountSource.KeysetSelect or AdoRecordCountSource.KeysetTable or AdoRecordCountSource.Table))
         {
             return NotImplemented($"Recordset.Properties on server cursor (isMdb={_isMdb}, savedQuery={_openedFromSavedQuery}, source={_recordCountSource}) is not recorded");
         }
-        bool isTableDirect = _openedCommandType == AdoSqlText.AdCmdTableDirect;
         bool fullServerRecorded = (_requestedCursorType, _requestedLockType, _effectiveCursorType, _effectiveLockType, isTableDirect) switch
         {
             (0, 1, 0, 1, false) => true,
@@ -6060,9 +6087,12 @@ internal sealed unsafe class RecordsetObject : AdoObject
         if (fullServerRecorded)
         {
             bool othersChangesVisible = _effectiveCursorType == 1;
+            // evidence/r-q81-ready-gate/ado-server-rs-and-field-properties-accdb (3d1ef04b43.a1 call 43),
+            // evidence/r-q121-ado-field-props-and-binary-getrows/field-props-keys-and-miss-accdb (f1639a74eb.a1 calls 635-639):
+            // unknown BSTR property lookup fails 0x800A0CC1 (IErrorInfo absent) on Server Keyset (2,1,3) and Server ForwardOnly (2,0,1).
             bool allowStringMiss = !isTableDirect
-                && _requestedCursorType == 1 && _requestedLockType == 3
-                && _effectiveCursorType == 1 && _effectiveLockType == 3;
+                && ((_requestedCursorType == 1 && _requestedLockType == 3 && _effectiveCursorType == 1 && _effectiveLockType == 3)
+                    || (_requestedCursorType == 0 && _requestedLockType == 1 && _effectiveCursorType == 0 && _effectiveLockType == 1));
             _properties ??= new PropertiesObject(
                 AceProperties.CreateServerRecordsetSlots(
                     _effectiveCursorType,
@@ -7328,7 +7358,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         {
             return FailAdo(AdoErrors.ObjectClosed);
         }
-        if (RefuseIfPendingForwardGetRowsZero("BOF") is { } pendingZeroBof)
+        if (ConsumePendingForwardGetRowsZero() is { } pendingZeroBof)
         {
             return pendingZeroBof;
         }
@@ -7347,16 +7377,9 @@ internal sealed unsafe class RecordsetObject : AdoObject
         {
             return FailAdo(AdoErrors.ObjectClosed);
         }
-        if (_pendingForwardGetRowsZeroBackwards)
+        if (ConsumePendingForwardGetRowsZero() is { } pendingZeroEof)
         {
-            // evidence/r-oledb-odbc/fetch-batches (#28-33): ForwardOnly CacheSize=-1 after GetRows(0)
-            // fails next EOF() with 0x80040E24 (IRowset) and transitions to BOF=True, EOF=True.
-            _pendingForwardGetRowsZeroBackwards = false;
-            _bof = true;
-            _eof = true;
-            MappedProviderError err = AdoSqlErrors.CannotFetchBackwards();
-            ReportProviderError(err);
-            return CallResult.Fail(err.ComFailure);
+            return pendingZeroEof;
         }
         EnsureInitialPositionRealized();
         SyncClientBatchPosition();
@@ -7549,7 +7572,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         {
             return unconsumedAbsPos;
         }
-        if (RefuseIfPendingForwardGetRowsZero("AbsolutePosition") is { } pendingZeroPos)
+        if (ConsumePendingForwardGetRowsZero() is { } pendingZeroPos)
         {
             return pendingZeroPos;
         }
@@ -7564,7 +7587,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
         }
         if (_eof)
         {
-            return Int32(_hasBookmarks ? -3 : -1);
+            // evidence/r-q121-ado-field-props-and-binary-getrows/binary-getrows-alltypes-accdb (28879229d7.a1 calls 73, 92),
+            // getrows-zero-and-edges-accdb (d04897bb98.a1 call 45): non-empty cursor at EOF (!BOF && EOF) reports
+            // adPosEOF (-3) even on ForwardOnly cursors without bookmarks.
+            return Int32(-3);
         }
         if (_rows is ClientBatchRowSource absCb && (absCb.IsDeletedCurrent || absCb.NoCurrentAfterCancelAdd))
         {
@@ -9425,6 +9451,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         AdoSelectContext? openedSelectContext = null,
         bool openedFromExecute = false,
         bool openedFromSavedQuery = false,
+        bool openedFromSavedQuerySelect = false,
         bool openedFromCommand = false,
         AdoRecordCountSource recordCountSource = AdoRecordCountSource.Select,
         AdoSelectShape selectShape = AdoSelectShape.PlainSingleTable,
@@ -9465,6 +9492,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
             connectionReadOnly);
         _openedFromExecute = openedFromExecute;
         _openedFromSavedQuery = openedFromSavedQuery;
+        _openedFromSavedQuerySelect = openedFromSavedQuerySelect;
         _openedFromCommand = openedFromCommand;
         _openedWithAsyncFetch = openedWithAsyncFetch;
         _openedWithAsyncFetchNonBlocking = openedWithAsyncFetchNonBlocking;
@@ -9627,6 +9655,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         _recordCountRefusal = null;
         _openedFromExecute = false;
         _openedFromSavedQuery = false;
+        _openedFromSavedQuerySelect = false;
         _openedFromCommand = false;
         _openedWithAsyncFetch = false;
         _openedWithAsyncFetchNonBlocking = false;
@@ -9844,7 +9873,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         {
             return unconsumedNext;
         }
-        if (RefuseIfPendingForwardGetRowsZero("MoveNext") is { } pendingZeroNext)
+        if (ConsumePendingForwardGetRowsZero() is { } pendingZeroNext)
         {
             return pendingZeroNext;
         }
@@ -10359,7 +10388,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         {
             return unconsumedRead;
         }
-        if (RefuseIfPendingForwardGetRowsZero("Field.Value") is { } pendingZeroVal)
+        if (ConsumePendingForwardGetRowsZero() is { } pendingZeroVal)
         {
             return pendingZeroVal;
         }
@@ -10967,7 +10996,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 $"Field.ActualSize of field type {desc.AdoType} on SQL SELECT ({ctx.Route}, mdb={ctx.IsMdb}, loc={ctx.CursorLocation}, type={ctx.CursorType}, lock={ctx.LockType}) is not recorded"));
         }
         if (_rows is ClientBatchRowSource { Buffer.IsLiveBinaryGuard: true } cbAct
-            && (!cbAct.IsBatchOptimistic || (_isMdb && desc.AdoType != 205))
+            && !cbAct.IsBatchOptimistic
             && desc.AdoType is 204 or 205)
         {
             return CallResult.Fail(Failure.NotModelled(
@@ -11059,27 +11088,21 @@ internal sealed unsafe class RecordsetObject : AdoObject
 
     private static bool IsRecordedSqlBinaryActualSize(AdoSelectContext ctx, int adoType)
     {
-        if (ctx.IsMdb)
-        {
-            // evidence/r-ado-1b/fields-meta-mdb: MDB SQL SELECT ActualSize on OLE (205) on Recordset.Open (2, 0, 1) and (3, 3, 1);
-            // evidence/r-q108-ready-gate/ado-appendchunk-and-readonly-actions-accdb-mdb (1f936240d0.a1 calls 316-383, 413, 423):
-            // MDB Server Keyset (2, 1, 3) and Client Batch (3, 3, 4).
-            return adoType == 205
-                && ctx.Route == AdoSelectRoute.RecordsetOpenSql
-                && (ctx.CursorLocation, ctx.CursorType, ctx.LockType) is (2, 0, 1) or (2, 1, 3) or (3, 3, 1) or (3, 3, 4);
-        }
+        // evidence/r-q121-ado-field-props-and-binary-getrows/binary-getrows-alltypes-accdb (28879229d7.a1),
+        // binary-getrows-alltypes-mdb (903d4e2167.a1), binary-getrows-items-routes-accdb (4f957f0be1.a1),
+        // binary-getrows-items-routes-mdb (bfacb77f51.a1):
+        // Binary (204) and OLE (205) Field.ActualSize is uniform across ACCDB and Jet 4 MDB on SQL Recordset.Open
+        // server (2,0,1), (2,1,1), (2,1,3), (2,3,1) and client (3,3,1), (3,3,4), and Connection.Execute (2,0,1), (3,3,1).
         return (ctx.Route, ctx.CursorLocation, ctx.CursorType, ctx.LockType, adoType) switch
         {
-            // evidence/r-oledb-odbc/buffer-typed-client, r-oledb-odbc/stream-getchunk, r-str-ado-act/ado-rs-read-close:
+            (AdoSelectRoute.RecordsetOpenSql, 2, 0, 1, 204 or 205) => true,
+            (AdoSelectRoute.RecordsetOpenSql, 2, 1, 1, 204 or 205) => true,
+            (AdoSelectRoute.RecordsetOpenSql, 2, 1, 3, 204 or 205) => true,
+            (AdoSelectRoute.RecordsetOpenSql, 2, 3, 1, 204 or 205) => true,
             (AdoSelectRoute.RecordsetOpenSql, 3, 3, 1, 204 or 205) => true,
             (AdoSelectRoute.RecordsetOpenSql, 3, 3, 4, 204 or 205) => true,
-            // evidence/r-oledb-odbc/stream-getchunk (sf), evidence/r-q101-ready-gate/ado-appendchunk-and-binary-cursor-accdb (ac0e9be10d.a1 calls 325, 332, 339):
-            (AdoSelectRoute.RecordsetOpenSql, 2, 0, 1, 204 or 205) => true,
-            // evidence/r-oledb-odbc/stream-appendchunk (389512d0b0.a1 calls 23, 27, 39, 64),
-            // evidence/r-q101-ready-gate/ado-appendchunk-and-binary-cursor-accdb (ac0e9be10d.a1 calls 413, 420, 427):
-            (AdoSelectRoute.RecordsetOpenSql, 2, 1, 3, 204 or 205) => true,
-            // evidence/r-oledb-odbc/buffer-typed-server:
             (AdoSelectRoute.ConnectionExecuteSql, 2, 0, 1, 204 or 205) => true,
+            (AdoSelectRoute.ConnectionExecuteSql, 3, 3, 1, 204 or 205) => true,
             _ => false,
         };
     }

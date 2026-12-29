@@ -415,14 +415,11 @@ internal sealed unsafe class ClientRowBuffer
                 : null;
             return AdoFieldDescriptor.FromTableColumn(c, complexInfo: info, baseTableName: tableName);
         })];
-        if (columns.Any(static c => c.AdoType is 204 or 205))
-        {
-            // Keep Binary (204) / OLE (205) guard symmetric with TryOpenSelect.
-            refusal = Failure.NotModelled(
-                "NotModelled.AdoClientBatchTableBinary",
-                $"Client batch table open on '{tableName}' with Binary/OLE column is not recorded");
-            return null;
-        }
+        AdoFieldDescriptor.AssignClientKeyColumns(
+            columns,
+            tblName => string.Equals(tblName, tableName, StringComparison.OrdinalIgnoreCase) ? table : null,
+            session.Format);
+        bool hasBinaryOrOleColumn = columns.Any(static c => c.AdoType is 204 or 205);
         ColumnDescriptor[] columnMap = [.. table.Columns];
         int[] pkOrdinals = ResolvePrimaryKeyOrdinals(table, session.Format, columnMap);
 
@@ -448,7 +445,7 @@ internal sealed unsafe class ClientRowBuffer
             return null;
         }
 
-        return new ClientRowBuffer(session, tableName, table, editContext, columns, columnMap, pkOrdinals, rows);
+        return new ClientRowBuffer(session, tableName, table, editContext, columns, columnMap, pkOrdinals, rows, liveBinaryGuard: hasBinaryOrOleColumn);
     }
 
     public static ClientRowBuffer? TryOpenSelect(
@@ -547,6 +544,10 @@ internal sealed unsafe class ClientRowBuffer
                 }
                 columnMap[i] = select.Columns[i].SourceColumn!.Column;
             }
+            AdoFieldDescriptor.AssignClientKeyColumns(
+                columns,
+                tblName => string.Equals(tblName, tableName, StringComparison.OrdinalIgnoreCase) ? table : null,
+                session.Format);
 
             var rowIds = new List<RowId>();
             if (!select.Eof)
@@ -3031,7 +3032,7 @@ internal sealed class ClientBatchRowSource : IAdoRowSource
                 $"Reading field '{_buffer.Columns[ordinal].Name}' after unrecorded Client Batch AppendChunk is not recorded");
             return null;
         }
-        if (_buffer.IsLiveBinaryGuard && (!_isBatchOptimistic || (_buffer.IsMdb && _buffer.Columns[ordinal].AdoType != 205)) && _buffer.Columns[ordinal].AdoType is 204 or 205)
+        if (_buffer.IsLiveBinaryGuard && !_isBatchOptimistic && _buffer.Columns[ordinal].AdoType is 204 or 205)
         {
             failure = Failure.NotModelled(
                 "NotModelled.AdoSqlBinaryCursor",
@@ -3062,7 +3063,7 @@ internal sealed class ClientBatchRowSource : IAdoRowSource
                 $"Reading field '{_buffer.Columns[ordinal].Name}' after unrecorded Client Batch AppendChunk is not recorded");
             return default;
         }
-        if (_buffer.IsLiveBinaryGuard && (!_isBatchOptimistic || (_buffer.IsMdb && _buffer.Columns[ordinal].AdoType != 205)) && _buffer.Columns[ordinal].AdoType is 204 or 205)
+        if (_buffer.IsLiveBinaryGuard && !_isBatchOptimistic && _buffer.Columns[ordinal].AdoType is 204 or 205)
         {
             failure = Failure.NotModelled(
                 "NotModelled.AdoSqlBinaryCursor",
