@@ -30,12 +30,16 @@ This session runs standalone on Linux (or a single remote checkout without the W
 
 1. **Branch discipline:** Work on a clean feature branch created from `master` (e.g., `w14/query-planner`, or sequential phase commits on that branch). **Never** rewrite or force-push `master`. Push your feature branch so the Windows integration machine can run NativeAOT Checkpoint #71 and `calcdb-oracle compare-set` before merging to `master`.
 2. **SDK prerequisite (`.NET 11`):** Check `dotnet --version`. [global.json](../../global.json) requires `.NET 11.0.100` (`rollForward: latestFeature`). If `.NET 11` is not preinstalled in the container, install it into `$HOME/.dotnet` via Microsoft's official `dotnet-install.sh --channel 11.0` and prepend `$HOME/.dotnet` to `PATH`.
-3. **Inner-loop fast build & tests (SQL-focused):**
+3. **C# navigation, edits, and live diagnostics (`roslynskills` MCP):**
+   - Check whether the `roslynskills` MCP server is available in this remote session (see `AGENTS.md` for exact inline tool call shapes).
+   - When available, treat `roslynskills` MCP as your primary C# tool: pass **`workspace_path: "<repo-root>/CalcDb.Sql.slnf"`** for fast, low-memory inner-loop indexing (`roslyn_search`, `roslyn_member`, `roslyn_context`, `roslyn_nav_*`, `roslyn_diag_snapshot`), and use **`roslyn_edit_transaction`** (`format: true`, `abort_on_new_errors: true`, `include_diagnostics: true`) for single-round-trip verified edits without waiting for MSBuild. Use `<repo-root>/CalcDb.slnx` when auditing cross-project callers in `CalcDb.Com.*`. Stop the daemon (`roslyn_run` `daemon.stop` + verify `daemon.list`) when finishing.
+   - If `roslynskills` MCP is not available in the remote container (or encounters a Linux-specific issue), fall back cleanly to `rg`/`read_file`/`edit_file` + `dotnet test`, and note the exact behaviour/error in your handback report.
+4. **Inner-loop fast build & tests (SQL-focused):**
    ```bash
    dotnet test CalcDb.Sql.slnf --verbosity minimal
    ```
    (Or targeted filters such as `dotnet test tests/CalcDb.Sql.Tests/CalcDb.Sql.Tests.csproj --filter "FullyQualifiedName~W14|FullyQualifiedName~SelectReplayTests"`.)
-4. **Full portable Linux verification (all 8 portable test suites — must be 100% green at every phase exit):**
+5. **Full portable Linux verification (all 8 portable test suites — must be 100% green at every phase exit):**
    - `tests/CalcDb.Values.Tests/CalcDb.Values.Tests.csproj`
    - `tests/CalcDb.Format.Tests/CalcDb.Format.Tests.csproj`
    - `tests/CalcDb.Storage.Tests/CalcDb.Storage.Tests.csproj`
@@ -45,7 +49,7 @@ This session runs standalone on Linux (or a single remote checkout without the W
    - `tests/CalcDb.Evidence.Tests/CalcDb.Evidence.Tests.csproj`
    - `tests/CalcDb.Corpus.Tests/CalcDb.Corpus.Tests.csproj`
    *(Skip Windows-only `CalcDb.Com.Tests` and `CalcDb.Com` NativeAOT on Linux — they will be verified on Windows during integration.)*
-5. **Bookkeeping files:** Do **not** edit `docs/work/register.md`, `qualified.md`, `compare-baseline*.tsv`, or `process-log.md` on the feature branch — include your proposed bookkeeping summary in your final report instead (per `AGENTS.md`).
+6. **Bookkeeping files:** Do **not** edit `docs/work/register.md`, `qualified.md`, `compare-baseline*.tsv`, or `process-log.md` on the feature branch — include your proposed bookkeeping summary in your final report instead (per `AGENTS.md`).
 
 ---
 
@@ -126,4 +130,5 @@ When all 4 phases are complete on your feature branch and pushed to `origin`:
    - Summary of unified architecture, retired ad-hoc paths, and net line delta in `SelectCursor.cs` / `Specialization/`
    - Exact test counts across all 8 portable suites (including `SelectReplayTests` matched/mismatched)
    - Any `CalcDb.Com.*` signature touches or new tests to verify on Windows NativeAOT Checkpoint #71
+   - **`roslynskills` MCP on Linux report:** whether `roslynskills` MCP was available, whether `WorkspaceHost` loaded `CalcDb.Sql.slnf` cleanly on Linux `.NET 11`, call usage/responsiveness, and any Linux-specific issues observed
    - Proposed `docs/work/register.md` row(s)
