@@ -32,7 +32,7 @@ namespace CalcDb.Com.Tests;
 ///     retries past <c>524,287</c> pages; shared fails <c>3704</c> with 0 bytes written; <c>Standard</c> preserves
 ///     <c>3049</c>).</item>
 ///   <item>ACE 16 interop layout verification (<c>T-LARGE-03</c>/<c>T-LARGE-04</c>): CalcDb-created <c>LargeCapable</c>
-///     stays exact 42 pages unsealed (<c>0x02</c>) with inline 63 B <c>CalcDbLargeMode</c>, and once sealed to
+///     stays exact 42 pages unsealed (<c>0x02</c>) with inline 63 B <c>CalcDbLargeFile</c>, and once sealed to
 ///     <c>LargeActive</c> flips only <c>page0[20]</c> by <c>0x80</c> (<c>0x82</c>).</item>
 /// </list>
 /// All crossing tests use NTFS sparse files (<c>&lt; 2 MiB</c> real disk allocation, <c>&lt; 5 s</c> runtime).
@@ -438,7 +438,7 @@ public sealed class Wave213LargeFileAutoSealTests : ComManagedTestBase
     [Fact]
     public void NativeCompanionSession_auto_seal_on_3049_crossing_exclusive_vs_shared_vs_standard()
     {
-        static bool ReadLargeModeProp(IPositionedFile file)
+        static bool ReadLargeFileProp(IPositionedFile file)
         {
             ulong extentPages = file.GetExtent() / (ulong)D.PageSize;
             var src = new FilePageSource(file, (uint)D.PageSize, LargeFileMode.LargeFileMaxPageNumber, LargeFileMode.LargeFileMaxExtentBytes);
@@ -458,7 +458,7 @@ public sealed class Wave213LargeFileAutoSealTests : ComManagedTestBase
             exclusive: true,
             out NativeCompanionSession? exclSession,
             out string? exclFail,
-            readHasLargeModeProperty: ReadLargeModeProp), exclFail);
+            readHasLargeFileProperty: ReadLargeFileProp), exclFail);
         Assert.NotNull(exclSession);
         using (exclSession)
         {
@@ -499,7 +499,7 @@ public sealed class Wave213LargeFileAutoSealTests : ComManagedTestBase
             exclusive: false,
             out NativeCompanionSession? sharedSession,
             out string? sharedFail,
-            readHasLargeModeProperty: ReadLargeModeProp), sharedFail);
+            readHasLargeFileProperty: ReadLargeFileProp), sharedFail);
         Assert.NotNull(sharedSession);
         using (sharedSession)
         {
@@ -525,7 +525,7 @@ public sealed class Wave213LargeFileAutoSealTests : ComManagedTestBase
             exclusive: true,
             out NativeCompanionSession? stdSession,
             out string? stdFail,
-            readHasLargeModeProperty: ReadLargeModeProp), stdFail);
+            readHasLargeFileProperty: ReadLargeFileProp), stdFail);
         Assert.NotNull(stdSession);
         using (stdSession)
         {

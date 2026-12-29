@@ -409,7 +409,7 @@ public static class DamageClassifier
             return UnrecoverableReport(profile.Format, sourceLength, sha256, pageCount, isEncrypted: false, entries, suppressedObjectCount);
         }
 
-        // 3b. Sealed LargeActive ACCDB orphan-property check (A-04 §2.3): flag missing CalcDbLargeMode property on MSysDb.
+        // 3b. Sealed LargeActive ACCDB orphan-property check (A-04 §2.3): flag missing CalcDbLargeFile property on MSysDb.
         if (profile.IsAce && profile.IsLargeFileSealed)
         {
             DatabaseCompactor.SourceObjectRow? msysDbRow = srcObjects.FirstOrDefault(static o =>
@@ -427,9 +427,9 @@ public static class DamageClassifier
                     ObjectName: "MSysDb",
                     DamageClass: DamageClass.BrokenCatalogLink,
                     OutcomeKind: SalvageOutcomeKind.Uncertain,
-                    RecoveryAction: "ReportMissingCalcDbLargeModeOnSealedFile",
+                    RecoveryAction: "ReportMissingCalcDbLargeFileOnSealedFile",
                     DestinationAssociation: null,
-                    DefectEvidence: "Page 0 carries the 0x80 LargeActive safety seal, but MSysDb.LvProp is missing CalcDbLargeMode = True."));
+                    DefectEvidence: "Page 0 carries the 0x80 LargeActive safety seal, but MSysDb.LvProp is missing CalcDbLargeFile = True."));
             }
         }
 

@@ -10,12 +10,12 @@ using Microsoft.Win32.SafeHandles;
 namespace CalcDb.Oracle.Runner;
 
 /// <summary>
-/// Operator CLI for Large-File Mode administration (<c>calcdb-oracle large-mode status|seal|enable|disable &lt;file.accdb&gt; [--password &lt;pwd&gt;]</c>;
-/// Book v1.2 Extension Addendum A-04 §§3.1, 4.3, <c>RQ-LARGE-02</c>, <c>RQ-LARGE-03</c>, <c>D-LARGE-2</c>, <c>D-LARGE-3</c>, <c>Astra C1</c>).
+/// Operator CLI for Large-File Mode administration (<c>calcdb-oracle large-file status|seal|enable|disable &lt;file.accdb&gt; [--password &lt;pwd&gt;]</c>;
+/// Book v1.3 Extension Addendum A-04 §§3.1, 4.3, <c>RQ-LARGE-02</c>, <c>RQ-LARGE-03</c>, <c>D-LARGE-2</c>, <c>D-LARGE-3</c>, <c>RC-65</c>, <c>Astra C1</c>).
 /// Uses exclusive OS file admission (<see cref="FileShare.None"/>) for <c>seal</c>, <c>enable</c>, and <c>disable</c>
 /// and strictly read-only shared access for <c>status</c>.
 /// </summary>
-internal static class LargeModeCommand
+internal static class LargeFileCommand
 {
     public static int Run(string[] args)
     {
@@ -81,14 +81,14 @@ internal static class LargeModeCommand
 
     private static int InvalidAction(string action)
     {
-        Console.Error.WriteLine($"error: unknown large-mode subcommand '{action}'");
+        Console.Error.WriteLine($"error: unknown large-file subcommand '{action}'");
         PrintUsage();
         return 2;
     }
 
     private static void PrintUsage()
     {
-        Console.Error.WriteLine("usage: calcdb-oracle large-mode status|seal|enable|disable <file.accdb> [--password <pwd>]");
+        Console.Error.WriteLine("usage: calcdb-oracle large-file status|seal|enable|disable <file.accdb> [--password <pwd>]");
     }
 
     private static int RunStatus(string fullPath, string password)
@@ -128,7 +128,7 @@ internal static class LargeModeCommand
                     Console.Error.WriteLine($"error: {authFailure ?? "Not a valid password."}");
                     return 1;
                 }
-                hasLargeProp = TryReadLargeModeProperty(file, format, extentPages, cipher);
+                hasLargeProp = TryReadLargeFileProperty(file, format, extentPages, cipher);
             }
 
             LargeFileAdmissionDecision decision = LargeFileAdmissionPolicy.Evaluate(page0, extentPages, hasLargeProp, format);
@@ -294,7 +294,7 @@ internal static class LargeModeCommand
         }
     }
 
-    private static bool TryReadLargeModeProperty(
+    private static bool TryReadLargeFileProperty(
         IPositionedFile file,
         FormatDescriptor format,
         ulong extentPages,
@@ -361,13 +361,13 @@ internal static class LargeModeCommand
             out FileIdentity exclusiveIdentity,
             out byte[] page0,
             out ulong extentPages,
-            out bool hasLargeModeProperty,
+            out bool hasLargeFileProperty,
             out string? failure)
         {
             FormatDescriptor format = FormatDescriptor.Jet4Family;
             page0 = new byte[format.PageSize];
             extentPages = 0;
-            hasLargeModeProperty = false;
+            hasLargeFileProperty = false;
             if (_exclusiveFile is not { } file)
             {
                 exclusiveIdentity = EmptyIdentity;
@@ -403,7 +403,7 @@ internal static class LargeModeCommand
                     failure = AuthenticationFailure;
                     return false;
                 }
-                hasLargeModeProperty = TryReadLargeModeProperty(file, format, extentPages, cipher);
+                hasLargeFileProperty = TryReadLargeFileProperty(file, format, extentPages, cipher);
             }
             failure = null;
             return true;

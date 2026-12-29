@@ -211,13 +211,13 @@ public static partial class DatabaseCompactor
 
         // 5. Determine target Large-File Mode intent (Preserve / Enable / Disable) & update MSysDb.LvProp accordingly.
         bool srcHasLargeProp = LargeFileProperty.TryRead(catalog, srcPages, d, out bool? largePropVal, out _) && largePropVal == true;
-        bool dstWantsLargeMode = request.TargetLargeFileMode switch
+        bool dstWantsLargeFile = request.TargetLargeFileMode switch
         {
             TargetLargeFileMode.Enable => true,
             TargetLargeFileMode.Disable => false,
             _ => dstIsAccdb && (srcHasLargeProp || srcProfile.IsLargeFileSealed),
         };
-        uint targetMaxPages = dstWantsLargeMode ? LargeFileMode.LargeFileMaxPages : LargeFileMode.StandardMaxPages;
+        uint targetMaxPages = dstWantsLargeFile ? LargeFileMode.LargeFileMaxPages : LargeFileMode.StandardMaxPages;
 
         // 6. Read ONLY user table TableDefs (zero user rows materialized in RAM!).
         bool isMdbToAccdb = !srcIsAccdb && dstIsAccdb;
@@ -335,10 +335,10 @@ public static partial class DatabaseCompactor
             srcAces = [.. srcAces!.Where(a => !discardedCompactErrorIds.Contains(a.ObjectId))];
         }
 
-        // Apply MSysDb.LvProp CalcDbLargeMode mutation in srcObjects copy before building target objects.
+        // Apply MSysDb.LvProp CalcDbLargeFile mutation in srcObjects copy before building target objects.
         if (dstIsAccdb)
         {
-            srcObjects = UpdateMSysDbLargeModeProperty(srcObjects, dstWantsLargeMode);
+            srcObjects = UpdateMSysDbLargeFileProperty(srcObjects, dstWantsLargeFile);
         }
 
         // Resolve target encryption & password.
@@ -593,11 +593,11 @@ public static partial class DatabaseCompactor
             }
             resultingState = LargeFileState.Standard;
         }
-        else if (dstWantsLargeMode)
+        else if (dstWantsLargeFile)
         {
             if (aceRepresentable)
             {
-                // Auto-downgrade LargeActive -> LargeCapable (seal cleared, CalcDbLargeMode = True preserved).
+                // Auto-downgrade LargeActive -> LargeCapable (seal cleared, CalcDbLargeFile = True preserved).
                 resultingState = LargeFileState.LargeCapable;
             }
             else
@@ -853,7 +853,7 @@ public static partial class DatabaseCompactor
         return result;
     }
 
-    private static List<SourceObjectRow> UpdateMSysDbLargeModeProperty(List<SourceObjectRow> srcObjects, bool enableLargeMode)
+    private static List<SourceObjectRow> UpdateMSysDbLargeFileProperty(List<SourceObjectRow> srcObjects, bool enableLargeFile)
     {
         var updated = new List<SourceObjectRow>(srcObjects.Count);
         foreach (SourceObjectRow row in srcObjects)
@@ -864,23 +864,23 @@ public static partial class DatabaseCompactor
                 continue;
             }
 
-            byte[]? newLvProp = MutateLargeModePropertyBlob(row.LvPropPayload, enableLargeMode);
+            byte[]? newLvProp = MutateLargeFilePropertyBlob(row.LvPropPayload, enableLargeFile);
             updated.Add(row with { LvPropPayload = newLvProp });
         }
         return updated;
     }
 
-    private static byte[]? MutateLargeModePropertyBlob(byte[]? currentBytes, bool enableLargeMode)
+    private static byte[]? MutateLargeFilePropertyBlob(byte[]? currentBytes, bool enableLargeFile)
     {
         if (currentBytes is null || currentBytes.Length == 0)
         {
-            return enableLargeMode ? LargeFileProperty.EncodeStandaloneBlob(enabled: true) : null;
+            return enableLargeFile ? LargeFileProperty.EncodeStandaloneBlob(enabled: true) : null;
         }
 
         PropertyBlob? parsed = PropertyBlob.Read(currentBytes, out _);
         if (parsed is null || parsed.OpaqueSections != 0)
         {
-            return enableLargeMode ? currentBytes : null;
+            return enableLargeFile ? currentBytes : null;
         }
 
         var nextMaps = new List<PropertyMap>(parsed.Maps.Count + 1);
@@ -903,7 +903,7 @@ public static partial class DatabaseCompactor
                 }
                 keptProps.Add(prop);
             }
-            if (enableLargeMode)
+            if (enableLargeFile)
             {
                 keptProps.Add(LargeFileProperty.CreateStoredProperty(true));
             }
@@ -913,7 +913,7 @@ public static partial class DatabaseCompactor
             }
         }
 
-        if (enableLargeMode && !sawObjectMap)
+        if (enableLargeFile && !sawObjectMap)
         {
             nextMaps.Insert(0, new PropertyMap(PropertySectionKind.ObjectValues, "", [LargeFileProperty.CreateStoredProperty(true)]));
         }
@@ -922,7 +922,7 @@ public static partial class DatabaseCompactor
         {
             return null;
         }
-        if (enableLargeMode && nextMaps.Count == 1
+        if (enableLargeFile && nextMaps.Count == 1
             && nextMaps[0].Kind == PropertySectionKind.ObjectValues
             && nextMaps[0].Properties.Count == 1
             && string.Equals(nextMaps[0].Properties[0].Name, LargeFileProperty.Name, StringComparison.OrdinalIgnoreCase))

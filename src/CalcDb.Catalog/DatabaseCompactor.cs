@@ -13,10 +13,10 @@ public enum TargetLargeFileMode : byte
     /// <summary>Preserve source mode: Standard stays Standard; LargeCapable/LargeActive auto-downgrades to LargeCapable (seal cleared) when representable &lt;= 524,287 pages, else LargeActive.</summary>
     Preserve = 0,
 
-    /// <summary>Opt in to Large-File Mode (writes 63-byte inline <c>CalcDbLargeMode = True</c>; LargeCapable if representable &lt;= 524,287 pages, else LargeActive).</summary>
+    /// <summary>Opt in to Large-File Mode (writes 63-byte inline <c>CalcDbLargeFile = True</c>; LargeCapable if representable &lt;= 524,287 pages, else LargeActive).</summary>
     Enable = 1,
 
-    /// <summary>Opt out to Standard non-large ACCDB (strips <c>CalcDbLargeMode</c> and clears Page 0 <c>0x80</c> seal; refuses cleanly if compacted output fails ACE representability predicates or exceeds 524,287 pages).</summary>
+    /// <summary>Opt out to Standard non-large ACCDB (strips <c>CalcDbLargeFile</c> and clears Page 0 <c>0x80</c> seal; refuses cleanly if compacted output fails ACE representability predicates or exceeds 524,287 pages).</summary>
     Disable = 2,
 }
 

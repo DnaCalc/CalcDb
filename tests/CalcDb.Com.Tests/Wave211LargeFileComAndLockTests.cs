@@ -19,9 +19,9 @@ namespace CalcDb.Com.Tests;
 /// <c>T-LARGE-02</c>, <c>T-LARGE-04</c>, <c>T-LARGE-11</c>, <c>T-LARGE-15</c>):
 /// <list type="bullet">
 ///   <item><c>DBEngine.CreateDatabase</c> <c>;LANGID=...;CalcDbLargeFile=1|0</c> matrix (42-page inline 63 B
-///     <c>CalcDbLargeMode=True</c>, standalone <c>DAO 3424</c>, <c>0x20000000</c>/<c>0x40000000</c> <c>DAO 3001</c>,
+///     <c>CalcDbLargeFile=True</c>, standalone <c>DAO 3424</c>, <c>0x20000000</c>/<c>0x40000000</c> <c>DAO 3001</c>,
 ///     Jet 4 MDB <c>DAO 3001</c>, last-wins duplicate tokens, invalid value <c>DAO 3001</c>).</item>
-///   <item><c>Database.Properties("CalcDbLargeMode")</c> read/write/delete, <c>DAO 3246</c> in <c>BeginTrans</c>,
+///   <item><c>Database.Properties("CalcDbLargeFile")</c> read/write/delete, <c>DAO 3246</c> in <c>BeginTrans</c>,
 ///     <c>DAO 3219</c> disabling on <c>LargeActive</c>, and <c>DAO 3001</c> on Jet 4 MDB.</item>
 ///   <item><c>Astra C1</c> unsealed oversized (<c>&gt; 524,287</c> pages, bit <c>0x80</c> clear) shared-RW refusal
 ///     across DAO, OLE DB, and ODBC, read-only inspection admission, and explicit exclusive recovery sealing via
@@ -64,20 +64,20 @@ public sealed unsafe class Wave211LargeFileComAndLockTests : ComManagedTestBase
     {
         DBEngineObject eng = CreateDaoEngine(fresh: true);
 
-        // (a) ;LANGID=...;CalcDbLargeFile=1 -> exact 42-page LargeCapable ACCDB with 63-byte inline CalcDbLargeMode=True (0xFF).
+        // (a) ;LANGID=...;CalcDbLargeFile=1 -> exact 42-page LargeCapable ACCDB with 63-byte inline CalcDbLargeFile=True (0xFF).
         string largePath = TempPath(".accdb");
         DatabaseObject dbLarge = Recover<DatabaseObject>(Ok(Method(eng, "CreateDatabase", largePath, DbLangGeneral + ";CalcDbLargeFile=1", DbVersion120)));
         Assert.Equal(LargeFileState.LargeCapable, dbLarge.Session.LargeFileState);
         Assert.False(dbLarge.Profile.IsLargeFileSealed);
         Assert.Equal(42UL, dbLarge.Session.PageCount);
         DispatchObject largeProps = Recover<DispatchObject>(Ok(Get(dbLarge, "Properties")));
-        DispatchObject largeProp = Item(largeProps, LargeFileMode.LargeModePropertyName);
+        DispatchObject largeProp = Item(largeProps, LargeFileMode.LargeFilePropertyName);
         Assert.True(BoolValue(Ok(Get(largeProp, "Value"))));
         Ok(Method(dbLarge, "Close"));
         Assert.Equal(42L * 4096L, new FileInfo(largePath).Length);
         Assert.Equal((byte)0x02, File.ReadAllBytes(largePath)[20]);
 
-        // (b) ;LANGID=...;CalcDbLargeFile=0 -> Standard ACCDB (no CalcDbLargeMode property).
+        // (b) ;LANGID=...;CalcDbLargeFile=0 -> Standard ACCDB (no CalcDbLargeFile property).
         string stdPath = TempPath(".accdb");
         DatabaseObject dbStd = Recover<DatabaseObject>(Ok(Method(eng, "CreateDatabase", stdPath, DbLangGeneral + ";CalcDbLargeFile=0", DbVersion120)));
         Assert.Equal(LargeFileState.Standard, dbStd.Session.LargeFileState);
@@ -139,7 +139,7 @@ public sealed unsafe class Wave211LargeFileComAndLockTests : ComManagedTestBase
         Assert.Equal((byte)0x02, ReadPage0VersionByte(cmpOk));
         DatabaseObject cmpDb = OpenDaoPath(cmpOk, exclusive: false, readOnly: true, engine: eng);
         Assert.Equal(LargeFileState.LargeCapable, cmpDb.Session.LargeFileState);
-        Assert.True(BoolValue(Ok(Get(Item(Recover<DispatchObject>(Ok(Get(cmpDb, "Properties"))), LargeFileMode.LargeModePropertyName), "Value"))));
+        Assert.True(BoolValue(Ok(Get(Item(Recover<DispatchObject>(Ok(Get(cmpDb, "Properties"))), LargeFileMode.LargeFilePropertyName), "Value"))));
         Ok(Method(cmpDb, "Close"));
         AssertDaoError(Method(eng, "CompactDatabase", stdPath, TempPath(".accdb"), ";CalcDbLargeFile=2"), 3001);
         AssertDaoError(Method(eng, "CompactDatabase", stdPath, TempPath(".accdb"), DbLangGeneral, 0x2000_0000), 3001);
@@ -148,17 +148,17 @@ public sealed unsafe class Wave211LargeFileComAndLockTests : ComManagedTestBase
     }
 
     // -------------------------------------------------------------------------
-    // 2. Database.Properties("CalcDbLargeMode") lifecycle + 3246 / 3219 / 3001
+    // 2. Database.Properties("CalcDbLargeFile") lifecycle + 3246 / 3219 / 3001
     // -------------------------------------------------------------------------
 
     [Fact]
-    public void Database_Properties_CalcDbLargeMode_enforces_3246_in_txn_3219_on_LargeActive_and_3001_on_MDB()
+    public void Database_Properties_CalcDbLargeFile_enforces_3246_in_txn_3219_on_LargeActive_and_3001_on_MDB()
     {
         string accdbPath = TempPath(".accdb");
         string mdbPath = TempPath(".mdb");
         DBEngineObject eng = CreateDaoEngine(fresh: true);
 
-        // (a) Standard ACCDB -> Append CalcDbLargeMode=True transitions live session to LargeCapable.
+        // (a) Standard ACCDB -> Append CalcDbLargeFile=True transitions live session to LargeCapable.
         DatabaseObject db = CreateDaoDatabase(accdbPath, options: DbVersion120, engine: eng);
         Assert.Equal(LargeFileState.Standard, db.Session.LargeFileState);
 
@@ -166,35 +166,35 @@ public sealed unsafe class Wave211LargeFileComAndLockTests : ComManagedTestBase
         DispatchObject ws = db.Workspace;
         Ok(Method(ws, "BeginTrans"));
         DispatchObject propsInTxn = Recover<DispatchObject>(Ok(Get(db, "Properties")));
-        DispatchObject propInTxn = Recover<DispatchObject>(Ok(Method(db, "CreateProperty", LargeFileMode.LargeModePropertyName, 1, true)));
+        DispatchObject propInTxn = Recover<DispatchObject>(Ok(Method(db, "CreateProperty", LargeFileMode.LargeFilePropertyName, 1, true)));
         AssertDaoError(Method(propsInTxn, "Append", propInTxn), 3246);
         Ok(Method(ws, "Rollback"));
 
         // Outside transaction: Append succeeds and updates live LargeFileState -> LargeCapable.
         DispatchObject props = Recover<DispatchObject>(Ok(Get(db, "Properties")));
-        DispatchObject prop = Recover<DispatchObject>(Ok(Method(db, "CreateProperty", LargeFileMode.LargeModePropertyName, 1, true)));
+        DispatchObject prop = Recover<DispatchObject>(Ok(Method(db, "CreateProperty", LargeFileMode.LargeFilePropertyName, 1, true)));
         Ok(Method(props, "Append", prop));
         Assert.Equal(LargeFileState.LargeCapable, db.Session.LargeFileState);
 
         // Toggle to False -> back to Standard; toggle back to True -> LargeCapable.
-        DispatchObject liveProp = Item(props, LargeFileMode.LargeModePropertyName);
+        DispatchObject liveProp = Item(props, LargeFileMode.LargeFilePropertyName);
         Ok(Put(liveProp, "Value", false));
         Assert.Equal(LargeFileState.Standard, db.Session.LargeFileState);
         Ok(Put(liveProp, "Value", true));
         Assert.Equal(LargeFileState.LargeCapable, db.Session.LargeFileState);
 
-        // Seal to LargeActive -> disabling or deleting CalcDbLargeMode MUST fail DAO 3219 (A-04 §3.1)!
+        // Seal to LargeActive -> disabling or deleting CalcDbLargeFile MUST fail DAO 3219 (A-04 §3.1)!
         LargeFileSealOutcome seal = db.Session.TrySealLargeFileMode();
         Assert.True(seal.Succeeded);
         Assert.Equal(LargeFileState.LargeActive, db.Session.LargeFileState);
         AssertDaoError(Put(liveProp, "Value", false), 3219);
-        AssertDaoError(Method(props, "Delete", LargeFileMode.LargeModePropertyName), 3219);
+        AssertDaoError(Method(props, "Delete", LargeFileMode.LargeFilePropertyName), 3219);
         Ok(Method(db, "Close"));
 
-        // (b) Jet 4 MDB refuses CalcDbLargeMode property append with DAO 3001 (A-04 D-LARGE-1).
+        // (b) Jet 4 MDB refuses CalcDbLargeFile property append with DAO 3001 (A-04 D-LARGE-1).
         DatabaseObject mdb = CreateDaoDatabase(mdbPath, options: DbVersion40, engine: eng);
         DispatchObject mdbProps = Recover<DispatchObject>(Ok(Get(mdb, "Properties")));
-        DispatchObject mdbProp = Recover<DispatchObject>(Ok(Method(mdb, "CreateProperty", LargeFileMode.LargeModePropertyName, 1, true)));
+        DispatchObject mdbProp = Recover<DispatchObject>(Ok(Method(mdb, "CreateProperty", LargeFileMode.LargeFilePropertyName, 1, true)));
         AssertDaoError(Method(mdbProps, "Append", mdbProp), 3001);
         Ok(Method(mdb, "Close"));
     }
@@ -548,7 +548,7 @@ public sealed unsafe class Wave211LargeFileComAndLockTests : ComManagedTestBase
         Ok(Method(setup, "Execute", "INSERT INTO Items VALUES (2, 'beta')", 128));
         Ok(Method(setup, "Close"));
 
-        // (a) CompactDatabase(stdSrc, dstEnable, ";CalcDbLargeFile=1") -> LargeCapable (CalcDbLargeMode=True, page0[20] & 0x80 == 0).
+        // (a) CompactDatabase(stdSrc, dstEnable, ";CalcDbLargeFile=1") -> LargeCapable (CalcDbLargeFile=True, page0[20] & 0x80 == 0).
         string dstEnable = TempPath(".accdb");
         Ok(Method(eng, "CompactDatabase", stdSrc, dstEnable, ";CalcDbLargeFile=1"));
         Assert.Equal((byte)0x02, ReadPage0VersionByte(dstEnable));
@@ -556,11 +556,11 @@ public sealed unsafe class Wave211LargeFileComAndLockTests : ComManagedTestBase
         Assert.Equal(LargeFileState.LargeCapable, dbEnable.Session.LargeFileState);
         Assert.False(dbEnable.Profile.IsLargeFileSealed);
         DispatchObject enableProps = Recover<DispatchObject>(Ok(Get(dbEnable, "Properties")));
-        Assert.True(BoolValue(Ok(Get(Item(enableProps, LargeFileMode.LargeModePropertyName), "Value"))));
+        Assert.True(BoolValue(Ok(Get(Item(enableProps, LargeFileMode.LargeFilePropertyName), "Value"))));
         AssertItemsIntact(dbEnable);
         Ok(Method(dbEnable, "Close"));
 
-        // (b) CompactDatabase(dstEnable, dstDisableFromCapable, ";CalcDbLargeFile=0") -> Standard, CalcDbLargeMode stripped, bit 0x80 clear.
+        // (b) CompactDatabase(dstEnable, dstDisableFromCapable, ";CalcDbLargeFile=0") -> Standard, CalcDbLargeFile stripped, bit 0x80 clear.
         string dstDisableFromCapable = TempPath(".accdb");
         Ok(Method(eng, "CompactDatabase", dstEnable, dstDisableFromCapable, ";CalcDbLargeFile=0"));
         Assert.Equal((byte)0x02, ReadPage0VersionByte(dstDisableFromCapable));
@@ -568,7 +568,7 @@ public sealed unsafe class Wave211LargeFileComAndLockTests : ComManagedTestBase
         Assert.Equal(LargeFileState.Standard, dbDisableCapable.Session.LargeFileState);
         Assert.False(dbDisableCapable.Profile.IsLargeFileSealed);
         DispatchObject disableCapableProps = Recover<DispatchObject>(Ok(Get(dbDisableCapable, "Properties")));
-        AssertDaoError(Get(disableCapableProps, "Item", LargeFileMode.LargeModePropertyName), 3270);
+        AssertDaoError(Get(disableCapableProps, "Item", LargeFileMode.LargeFilePropertyName), 3270);
         AssertItemsIntact(dbDisableCapable);
         Ok(Method(dbDisableCapable, "Close"));
 
@@ -577,7 +577,7 @@ public sealed unsafe class Wave211LargeFileComAndLockTests : ComManagedTestBase
         Assert.Equal((byte)0x82, ReadPage0VersionByte(sparseLargeActive));
         Assert.True(new FileInfo(sparseLargeActive).Length > (long)LargeFileMode.StandardMaxExtentBytes);
 
-        // (c) CompactDatabase(sparseLargeActive, dstDisableFromActive, ";CalcDbLargeFile=0") -> Standard, bit 0x80 cleared, CalcDbLargeMode stripped!
+        // (c) CompactDatabase(sparseLargeActive, dstDisableFromActive, ";CalcDbLargeFile=0") -> Standard, bit 0x80 cleared, CalcDbLargeFile stripped!
         string dstDisableFromActive = TempPath(".accdb");
         Ok(Method(eng, "CompactDatabase", sparseLargeActive, dstDisableFromActive, ";CalcDbLargeFile=0"));
         Assert.Equal((byte)0x02, ReadPage0VersionByte(dstDisableFromActive));
@@ -586,11 +586,11 @@ public sealed unsafe class Wave211LargeFileComAndLockTests : ComManagedTestBase
         Assert.Equal(LargeFileState.Standard, dbDisableActive.Session.LargeFileState);
         Assert.False(dbDisableActive.Profile.IsLargeFileSealed);
         DispatchObject disableActiveProps = Recover<DispatchObject>(Ok(Get(dbDisableActive, "Properties")));
-        AssertDaoError(Get(disableActiveProps, "Item", LargeFileMode.LargeModePropertyName), 3270);
+        AssertDaoError(Get(disableActiveProps, "Item", LargeFileMode.LargeFilePropertyName), 3270);
         AssertItemsIntact(dbDisableActive);
         Ok(Method(dbDisableActive, "Close"));
 
-        // (d) CompactDatabase(sparseLargeActive, dstPreserve) (default Preserve) -> auto-downgrades to LargeCapable (0x80 cleared, CalcDbLargeMode=True)!
+        // (d) CompactDatabase(sparseLargeActive, dstPreserve) (default Preserve) -> auto-downgrades to LargeCapable (0x80 cleared, CalcDbLargeFile=True)!
         string dstPreserve = TempPath(".accdb");
         Ok(Method(eng, "CompactDatabase", sparseLargeActive, dstPreserve));
         Assert.Equal((byte)0x02, ReadPage0VersionByte(dstPreserve));
@@ -599,7 +599,7 @@ public sealed unsafe class Wave211LargeFileComAndLockTests : ComManagedTestBase
         Assert.Equal(LargeFileState.LargeCapable, dbPreserve.Session.LargeFileState);
         Assert.False(dbPreserve.Profile.IsLargeFileSealed);
         DispatchObject preserveProps = Recover<DispatchObject>(Ok(Get(dbPreserve, "Properties")));
-        Assert.True(BoolValue(Ok(Get(Item(preserveProps, LargeFileMode.LargeModePropertyName), "Value"))));
+        Assert.True(BoolValue(Ok(Get(Item(preserveProps, LargeFileMode.LargeFilePropertyName), "Value"))));
         AssertItemsIntact(dbPreserve);
         Ok(Method(dbPreserve, "Close"));
 

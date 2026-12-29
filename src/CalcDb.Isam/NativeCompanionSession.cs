@@ -34,7 +34,7 @@ public sealed class NativeCompanionSession : IPublicationTarget, IDisposable
     private readonly ICompanionLockFile? _lockFile;
     private readonly INativeRangeAdapter? _nativeLocks;
     private readonly FileExtentPolicy _extentPolicy;
-    private readonly Func<IPositionedFile, bool>? _readHasLargeModeProperty;
+    private readonly Func<IPositionedFile, bool>? _readHasLargeFileProperty;
     private readonly bool _ownsHandles;
     private readonly Lock _nativeLockGate = new();
     private readonly Lock _refreshGate = new();
@@ -68,13 +68,13 @@ public sealed class NativeCompanionSession : IPublicationTarget, IDisposable
         bool exclusive,
         LockerId locker,
         bool ownsHandles,
-        Func<IPositionedFile, bool>? readHasLargeModeProperty)
+        Func<IPositionedFile, bool>? readHasLargeFileProperty)
     {
         _databaseFile = databaseFile;
         _lockFile = lockFile;
         _nativeLocks = nativeLocks;
         _extentPolicy = extentPolicy;
-        _readHasLargeModeProperty = readHasLargeModeProperty;
+        _readHasLargeFileProperty = readHasLargeFileProperty;
         Cache = cache;
         Transactions = transactions;
         Profile = profile;
@@ -161,7 +161,7 @@ public sealed class NativeCompanionSession : IPublicationTarget, IDisposable
         LocalLockManager? localLocks = null,
         LockerId? locker = null,
         bool ownsHandles = true,
-        Func<IPositionedFile, bool>? readHasLargeModeProperty = null)
+        Func<IPositionedFile, bool>? readHasLargeFileProperty = null)
     {
         ArgumentNullException.ThrowIfNull(handles);
         return TryOpen(
@@ -175,7 +175,7 @@ public sealed class NativeCompanionSession : IPublicationTarget, IDisposable
             localLocks,
             locker,
             ownsHandles,
-            readHasLargeModeProperty);
+            readHasLargeFileProperty);
     }
 
     /// <summary>
@@ -194,7 +194,7 @@ public sealed class NativeCompanionSession : IPublicationTarget, IDisposable
         LocalLockManager? localLocks = null,
         LockerId? locker = null,
         bool ownsHandles = true,
-        Func<IPositionedFile, bool>? readHasLargeModeProperty = null)
+        Func<IPositionedFile, bool>? readHasLargeFileProperty = null)
     {
         ArgumentNullException.ThrowIfNull(databaseFile);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(cachePages);
@@ -244,11 +244,11 @@ public sealed class NativeCompanionSession : IPublicationTarget, IDisposable
         }
 
         ulong extentPages = extentBytes / (ulong)profile.Descriptor.PageSize;
-        bool hasLargeModeProp = readHasLargeModeProperty is not null && readHasLargeModeProperty(databaseFile);
+        bool hasLargeFileProp = readHasLargeFileProperty is not null && readHasLargeFileProperty(databaseFile);
         LargeFileAdmissionDecision admissionDecision = LargeFileAdmissionPolicy.Evaluate(
             page0,
             extentPages,
-            hasLargeModeProperty: hasLargeModeProp,
+            hasLargeFileProperty: hasLargeFileProp,
             profile.Descriptor);
         if (!admissionDecision.IsProfileAdmitted || extentPages > LargeFileMode.LargeFileMaxPages)
         {
@@ -312,7 +312,7 @@ public sealed class NativeCompanionSession : IPublicationTarget, IDisposable
                 exclusive,
                 effectiveLocker,
                 ownsHandles,
-                readHasLargeModeProperty);
+                readHasLargeFileProperty);
 
             if (!readOnly)
             {
@@ -1017,16 +1017,16 @@ public sealed class NativeCompanionSession : IPublicationTarget, IDisposable
 
     /// <summary>
     /// Execute monotonic Phase 1 Page 0 sealing (<see cref="LargeFileSealStateMachine"/>, A-04 §4.3, <c>Astra C2</c>)
-    /// on an already-exclusive writable <see cref="NativeCompanionSession"/> (or when <paramref name="hasLargeModeProperty"/>
-    /// is verified via <paramref name="readHasLargeModeProperty"/>). Updates <see cref="Profile"/>, <see cref="Header"/>,
+    /// on an already-exclusive writable <see cref="NativeCompanionSession"/> (or when <c>CalcDbLargeFile</c>
+    /// is verified via <paramref name="readHasLargeFileProperty"/>). Updates <see cref="Profile"/>, <see cref="Header"/>,
     /// <see cref="LargeFileAdmission"/>, <see cref="ExtentPolicy"/>, and <see cref="Cache"/> monotonically on success.
     /// </summary>
     public LargeFileSealOutcome TrySealExclusive(
-        Func<IPositionedFile, bool> readHasLargeModeProperty,
+        Func<IPositionedFile, bool> readHasLargeFileProperty,
         bool allowUnsealedOversizedRecoverySeal = false)
     {
-        ArgumentNullException.ThrowIfNull(readHasLargeModeProperty);
-        var ops = new ExclusiveSessionSealOperations(this, readHasLargeModeProperty);
+        ArgumentNullException.ThrowIfNull(readHasLargeFileProperty);
+        var ops = new ExclusiveSessionSealOperations(this, readHasLargeFileProperty);
         var sm = new LargeFileSealStateMachine(Format);
         LargeFileSealOutcome outcome = sm.Execute(ops, allowUnsealedOversizedRecoverySeal);
         // Gate 4 Finding #3: quarantine and close ordinary PageCache admission on uncertain or post-seal failure.
@@ -1093,7 +1093,7 @@ public sealed class NativeCompanionSession : IPublicationTarget, IDisposable
         {
             return null;
         }
-        Func<IPositionedFile, bool> probe = _readHasLargeModeProperty ?? (static _ => false);
+        Func<IPositionedFile, bool> probe = _readHasLargeFileProperty ?? (static _ => false);
         return TrySealExclusive(probe, allowUnsealedOversizedRecoverySeal: false);
     }
 
@@ -1384,7 +1384,7 @@ public sealed class NativeCompanionSession : IPublicationTarget, IDisposable
                 Header = updatedHeader;
             }
             bool prevHadProp = LargeFileAdmission.State == LargeFileState.LargeCapable
-                || (LargeFileAdmission.State == LargeFileState.LargeActive && !LargeFileAdmission.MissingLargeModeProperty);
+                || (LargeFileAdmission.State == LargeFileState.LargeActive && !LargeFileAdmission.MissingLargeFileProperty);
             LargeFileAdmission = LargeFileAdmissionPolicy.Evaluate(diskPage0, extentPages, prevHadProp, Format);
             if (updatedProfile.IsAce && (updatedProfile.IsLargeFileSealed || extentPages > LargeFileMode.StandardMaxPages))
             {
@@ -1395,7 +1395,7 @@ public sealed class NativeCompanionSession : IPublicationTarget, IDisposable
 
     private sealed class ExclusiveSessionSealOperations(
         NativeCompanionSession session,
-        Func<IPositionedFile, bool> readHasLargeModeProperty) : ILargeFileSealOperations
+        Func<IPositionedFile, bool> readHasLargeFileProperty) : ILargeFileSealOperations
     {
         private byte[]? _sealedPage0;
         private ulong _verifiedExtentPages;
@@ -1427,22 +1427,22 @@ public sealed class NativeCompanionSession : IPublicationTarget, IDisposable
             out FileIdentity exclusiveIdentity,
             out byte[] page0,
             out ulong extentPages,
-            out bool hasLargeModeProperty,
+            out bool hasLargeFileProperty,
             out string? failure)
         {
             exclusiveIdentity = session._databaseFile.Identity;
             page0 = new byte[session.Format.PageSize];
             extentPages = session._databaseFile.GetExtent() / (ulong)session.Format.PageSize;
-            hasLargeModeProperty = false;
+            hasLargeFileProperty = false;
             TransferReceipt read = session._databaseFile.ReadAt(0, page0);
             if (read.Status != TransferStatus.Complete || read.ProvenPrefixBytes < (ulong)page0.Length)
             {
                 failure = $"Failed to read Page 0 under exclusive seal admission (status={read.Status}).";
                 return false;
             }
-            hasLargeModeProperty = readHasLargeModeProperty(session._databaseFile);
+            hasLargeFileProperty = readHasLargeFileProperty(session._databaseFile);
             _verifiedExtentPages = extentPages;
-            _verifiedHasLargeProp = hasLargeModeProperty;
+            _verifiedHasLargeProp = hasLargeFileProperty;
             failure = null;
             return true;
         }

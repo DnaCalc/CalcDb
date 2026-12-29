@@ -55,7 +55,7 @@ public enum LargeFileSealOutcomeKind : byte
 
     /// <summary>
     /// Target file is not eligible for sealing (e.g., Jet 4 MDB, malformed Page 0, or <c>Standard</c> file without
-    /// <c>CalcDbLargeMode</c> opt-in); aborted cleanly before writing Page 0 (0 bytes modified).
+    /// <c>CalcDbLargeFile</c> opt-in); aborted cleanly before writing Page 0 (0 bytes modified).
     /// </summary>
     NotEligible = 5,
 
@@ -126,13 +126,13 @@ public interface ILargeFileSealOperations
 
     /// <summary>
     /// Under exclusive admission, re-verify the open handle's identity, read stored Page 0, physical extent in pages,
-    /// and whether <c>MSysDb.LvProp("CalcDbLargeMode")</c> is <c>True</c>.
+    /// and whether <c>MSysDb.LvProp("CalcDbLargeFile")</c> is <c>True</c>.
     /// </summary>
     bool TryVerifyExclusiveIdentityAndReadState(
         out FileIdentity exclusiveIdentity,
         out byte[] page0,
         out ulong extentPages,
-        out bool hasLargeModeProperty,
+        out bool hasLargeFileProperty,
         out string? failure);
 
     /// <summary>Write and durably <c>Flush()</c> the sealed Page 0 (<c>Version | 0x80</c>) alone as a single-page barrier.</summary>
@@ -262,7 +262,7 @@ public sealed class LargeFileSealStateMachine
                     out FileIdentity exclusiveIdentity,
                     out byte[] page0,
                     out ulong extentPages,
-                    out bool hasLargeModeProperty,
+                    out bool hasLargeFileProperty,
                     out string? verifyFailure))
             {
                 ReleaseExclusive(operations, ref exclusiveHeld);
@@ -280,7 +280,7 @@ public sealed class LargeFileSealStateMachine
                     detail: $"File identity changed between quiesce ({baselineIdentity}) and exclusive admission ({exclusiveIdentity}); aborted before seal.");
             }
 
-            LargeFileAdmissionDecision decision = LargeFileAdmissionPolicy.Evaluate(page0, extentPages, hasLargeModeProperty, _d);
+            LargeFileAdmissionDecision decision = LargeFileAdmissionPolicy.Evaluate(page0, extentPages, hasLargeFileProperty, _d);
             if (!decision.IsProfileAdmitted || decision.Profile is null || !decision.Profile.IsAce)
             {
                 ReleaseExclusive(operations, ref exclusiveHeld);

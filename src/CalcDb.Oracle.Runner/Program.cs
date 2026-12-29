@@ -64,12 +64,12 @@ internal static partial class Program
         Console.OutputEncoding = System.Text.Encoding.UTF8;
         if (args.Length == 0)
         {
-            Console.Error.WriteLine("usage: calcdb-oracle submit|run|status|freeze|retain|show|inspect|inspect-image|file-compare|batch|compare-set|compare-stops|verify-ace|reuse|broker|ask|fixtures|seal|prune|reduce|etw-check|large-mode [options]");
+            Console.Error.WriteLine("usage: calcdb-oracle submit|run|status|freeze|retain|show|inspect|inspect-image|file-compare|batch|compare-set|compare-stops|verify-ace|reuse|broker|ask|fixtures|seal|prune|reduce|etw-check|large-file [options]");
             return 2;
         }
-        if (args[0] == "large-mode")
+        if (args[0] == "large-file")
         {
-            return LargeModeCommand.Run(args);
+            return LargeFileCommand.Run(args);
         }
         if (args[0] == "desktop-run" && OperatingSystem.IsWindows())
         {

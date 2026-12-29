@@ -12,7 +12,7 @@ namespace CalcDb.Isam.Tests;
 /// <summary>
 /// Wave 210 Track 1 (<c>W-13/large-file-core</c>, Book v1.2 Addendum <c>A-04</c>, <c>Astra C1</c>/<c>C2</c>/<c>C3</c>):
 /// <list type="bullet">
-///   <item><c>NewDatabaseSynthesizer</c> 42-page <c>LargeCapable</c> ACCDB with exact 63-byte inline <c>CalcDbLargeMode = True</c> (<c>0xFF</c>, <c>b1675b0488.a1</c>) + external <c>SingleRow</c> read/write/toggle/refusal;</item>
+///   <item><c>NewDatabaseSynthesizer</c> 42-page <c>LargeCapable</c> ACCDB with exact 63-byte inline <c>CalcDbLargeFile = True</c> (<c>0xFF</c>, 15-char layout per <c>b1675b0488.a1</c>) + external <c>SingleRow</c> read/write/toggle/refusal;</item>
 ///   <item>Exact <c>StandardMaxPages = 524,287</c> wall (<c>DAO 3049</c> clean rollback) over virtual sparse <see cref="IPositionedFile"/> (0 disk bytes);</item>
 ///   <item><c>LargeActive</c> multi-block GlobalMap (&gt;17 ptrs up to 513 ptrs / 64 GiB) + <c>ulong</c> byte-offset safety past 2 GiB, 32 GiB, and 64 GiB (Block 512 tail clear);</item>
 ///   <item><c>D-LARGE-5</c> UsageMap relocation to dedicated <c>owner = 0</c> page with 0 <see cref="NativeImageInspector"/> Fault findings;</item>
@@ -255,17 +255,18 @@ public sealed class Wave210LargeFileCoreTests
         Assert.Equal(ProfileRefusal.None, ProfileSelector.Select(pages[0], out FileProfile? profile, D));
         Assert.False(profile!.IsLargeFileSealed);
 
-        // Standalone MR2 blob matches sealed evidence/r-large-1/lfm-prop-accdb (b1675b0488.a1) byte-for-byte!
+        // Standalone 63-byte MR2 blob ("CalcDbLargeFile" = True, 15 UTF-16 chars) matches the 63-byte inline MR2 framing
+        // verified by sealed evidence/r-large-1/lfm-prop-accdb (b1675b0488.a1) byte-for-byte (with Book v1.3 RC-65 name)!
         byte[] expectedInlineField = Convert.FromHexString(
             "3f0000800000000000000000"
-            + "4d5232002600000080001e00430061006c006300440062004c0061007200670065004d006f0064006500"
+            + "4d5232002600000080001e00430061006c006300440062004c006100720067006500460069006c006500"
             + "1500000000000600000000000900000100000100ff");
         byte[] actualStandalone = LargeFileProperty.EncodeStandaloneBlob(enabled: true);
         Assert.Equal(63, actualStandalone.Length);
         Assert.Equal(expectedInlineField, LongValuePlan.EncodeInline(actualStandalone));
 
         // Verify the exact 75-byte inline LvProp sequence appears on Page 17!
-        Assert.True(pages[17].AsSpan().IndexOf(expectedInlineField) >= 0, "Expected exact 75-byte inline CalcDbLargeMode LvProp on Page 17.");
+        Assert.True(pages[17].AsSpan().IndexOf(expectedInlineField) >= 0, "Expected exact 75-byte inline CalcDbLargeFile LvProp on Page 17.");
 
         // Read back through CatalogBootstrap + LargeFileProperty + LargeFileAdmissionPolicy.
         byte[] image = NewDatabaseSynthesizer.SynthesizeImage(request, D);
@@ -292,7 +293,7 @@ public sealed class Wave210LargeFileCoreTests
     [Fact]
     public void LargeFileProperty_TrySet_toggles_promotes_external_SingleRow_and_refuses_Jet4_BeginTrans_and_LargeActive_disable()
     {
-        // Start with Standard ACCDB, append AppTitle + CalcDbLargeMode so LvProp promotes to external SingleRow (b1675b0488.a1 Case B).
+        // Start with Standard ACCDB, append AppTitle + CalcDbLargeFile so LvProp promotes to external SingleRow (b1675b0488.a1 Case B).
         byte[] accdbImage = NewDatabaseSynthesizer.SynthesizeImage(NewDatabaseRequest.AccdbGeneral(FixedTimestamp), D);
         using (var sess = new MemorySession(accdbImage, exclusive: true))
         {
@@ -302,7 +303,7 @@ public sealed class Wave210LargeFileCoreTests
             CatalogSnapshot snap = CatalogBootstrap.Open(sess.Cache, D, sess.Pages, out _, readProperties: true)!;
             CatalogEntry msysDb = LargeFileProperty.FindMSysDbEntry(snap, D)!;
 
-            // Append AppTitle (text) to push MSysDb.LvProp past 64 bytes once CalcDbLargeMode is added -> external SingleRow LVAL.
+            // Append AppTitle (text) to push MSysDb.LvProp past 64 bytes once CalcDbLargeFile is added -> external SingleRow LVAL.
             Assert.True(TextCodec.TryEncode("MyLargeApplicationTitle", unicodeCompression: false, out byte[]? titleBytes, out _));
             SchemaOutcome r1 = sess.Writer().MutateUserProperty(
                 sess.Workspace,
@@ -750,7 +751,7 @@ public sealed class Wave210LargeFileCoreTests
         public FileIdentity ExclusiveIdentity { get; set; } = new("VOL-7", "FILE-100", "NtfsFileId");
         public byte[] DiskPage0 { get; set; }
         public ulong ExtentPages { get; set; } = LargeFileMode.StandardMaxPages;
-        public bool HasLargeModeProperty { get; set; } = true;
+        public bool HasLargeFileProperty { get; set; } = true;
         public bool QuiesceSucceeds { get; set; } = true;
         public ExclusiveAcquireResult AcquireResult { get; set; } = ExclusiveAcquireResult.Ok();
         public bool VerifySucceeds { get; set; } = true;
@@ -776,13 +777,13 @@ public sealed class Wave210LargeFileCoreTests
             out FileIdentity exclusiveIdentity,
             out byte[] page0,
             out ulong extentPages,
-            out bool hasLargeModeProperty,
+            out bool hasLargeFileProperty,
             out string? failure)
         {
             exclusiveIdentity = ExclusiveIdentity;
             page0 = DiskPage0.ToArray();
             extentPages = ExtentPages;
-            hasLargeModeProperty = HasLargeModeProperty;
+            hasLargeFileProperty = HasLargeFileProperty;
             failure = VerifySucceeds ? null : "verify io failed";
             return VerifySucceeds;
         }
@@ -897,7 +898,7 @@ public sealed class Wave210LargeFileCoreTests
 
         // 3. Standard (non-opted-in) file or Jet 4 MDB -> NotEligible, AbortedBeforeSeal, 0 writes.
         {
-            var stdOps = new FakeSealOps(MakePlainAccdbPage0()) { HasLargeModeProperty = false };
+            var stdOps = new FakeSealOps(MakePlainAccdbPage0()) { HasLargeFileProperty = false };
             LargeFileSealOutcome stdRes = new LargeFileSealStateMachine(D).Execute(stdOps);
             Assert.Equal(LargeFileSealOutcomeKind.NotEligible, stdRes.Kind);
             Assert.Equal(LargeFileSealState.AbortedBeforeSeal, stdRes.FinalState);
@@ -906,7 +907,7 @@ public sealed class Wave210LargeFileCoreTests
             byte[] mdbPage0 = new byte[D.PageSize];
             Span<byte> sid = stackalloc byte[2];
             DatabaseHeaderEncoder.Encode(mdbPage0, FileFormat.Jet4, NewDatabaseRequest.GeneralLegacySort, 1252, BitConverter.DoubleToUInt64Bits(FixedTimestamp.ToOADate()), D, sid);
-            var mdbOps = new FakeSealOps(mdbPage0) { HasLargeModeProperty = true };
+            var mdbOps = new FakeSealOps(mdbPage0) { HasLargeFileProperty = true };
             LargeFileSealOutcome mdbRes = new LargeFileSealStateMachine(D).Execute(mdbOps);
             Assert.Equal(LargeFileSealOutcomeKind.NotEligible, mdbRes.Kind);
             Assert.Equal(0, mdbOps.WriteCalls);
@@ -914,7 +915,7 @@ public sealed class Wave210LargeFileCoreTests
 
         // 4. Astra C1 UnsealedOversizedRecovery: refused by default, allowed with explicit recovery seal flag.
         {
-            var ops = new FakeSealOps(MakePlainAccdbPage0()) { ExtentPages = LargeFileMode.StandardMaxPages + 10UL, HasLargeModeProperty = false };
+            var ops = new FakeSealOps(MakePlainAccdbPage0()) { ExtentPages = LargeFileMode.StandardMaxPages + 10UL, HasLargeFileProperty = false };
             LargeFileSealOutcome defaultDenied = new LargeFileSealStateMachine(D).Execute(ops, allowUnsealedOversizedRecoverySeal: false);
             Assert.Equal(LargeFileSealOutcomeKind.NotEligible, defaultDenied.Kind);
             Assert.Equal(0, ops.WriteCalls);

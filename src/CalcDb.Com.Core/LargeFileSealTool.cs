@@ -9,7 +9,7 @@ using CalcDb.Storage.Windows;
 namespace CalcDb.Com;
 
 /// <summary>Result of <see cref="LargeFileSealTool.Enable"/> or <see cref="LargeFileSealTool.Disable"/>.</summary>
-public sealed record LargeFileModeToggleOutcome(
+public sealed record LargeFileToggleOutcome(
     bool Succeeded,
     LargeFileState ResultingState,
     int? ErrorNumber,
@@ -17,8 +17,8 @@ public sealed record LargeFileModeToggleOutcome(
 
 /// <summary>
 /// Standalone engine entry point for explicit exclusive Large-File Mode sealing, enabling, disabling, and status inspection
-/// (engine backend for <c>calcdb-tool large-mode enable|disable|seal|status</c>;
-/// Book v1.2 Extension Addendum A-04 §§3.1, 4.3, <c>D-LARGE-2</c>, <c>D-LARGE-3</c>, <c>RQ-LARGE-03</c>, <c>Astra C1</c>, <c>Astra C2</c>).
+/// (engine backend for <c>calcdb-oracle large-file enable|disable|seal|status</c>;
+/// Book v1.3 Extension Addendum A-04 §§3.1, 4.3, <c>D-LARGE-2</c>, <c>D-LARGE-3</c>, <c>RQ-LARGE-03</c>, <c>RC-65</c>, <c>Astra C1</c>, <c>Astra C2</c>).
 /// <para>
 /// Supports explicit exclusive sealing (<c>FILE_SHARE_NONE</c> -> verify identity -> flush Page 0 bit <c>0x80</c>
 /// alone) of BOTH <see cref="LargeFileState.LargeCapable"/> AND <see cref="LargeFileState.UnsealedOversizedRecovery"/>
@@ -29,28 +29,28 @@ public sealed record LargeFileModeToggleOutcome(
 public static class LargeFileSealTool
 {
     /// <summary>
-    /// Opt <paramref name="path"/> into Large-File Mode (<c>MSysDb.LvProp("CalcDbLargeMode") = True</c>) under
+    /// Opt <paramref name="path"/> into Large-File Mode (<c>MSysDb.LvProp("CalcDbLargeFile") = True</c>) under
     /// exclusive OS file admission (<see cref="Admission.Exclusive"/> / <c>FILE_SHARE_NONE</c>).
     /// </summary>
-    public static LargeFileModeToggleOutcome Enable(string path, string? password = null) =>
-        SetLargeModeProperty(path, password, enabled: true);
+    public static LargeFileToggleOutcome Enable(string path, string? password = null) =>
+        SetLargeFileProperty(path, password, enabled: true);
 
     /// <summary>
-    /// Opt <paramref name="path"/> out of Large-File Mode (removing <c>MSysDb.LvProp("CalcDbLargeMode")</c>) under
+    /// Opt <paramref name="path"/> out of Large-File Mode (removing <c>MSysDb.LvProp("CalcDbLargeFile")</c>) under
     /// exclusive OS file admission. Refuses <see cref="LargeFileState.LargeActive"/> and
     /// <see cref="LargeFileState.UnsealedOversizedRecovery"/> with <c>DAO 3219</c> until compacted &lt;= 524,287 pages.
     /// </summary>
-    public static LargeFileModeToggleOutcome Disable(string path, string? password = null) =>
-        SetLargeModeProperty(path, password, enabled: null);
+    public static LargeFileToggleOutcome Disable(string path, string? password = null) =>
+        SetLargeFileProperty(path, password, enabled: null);
 
-    private static LargeFileModeToggleOutcome SetLargeModeProperty(string path, string? password, bool? enabled)
+    private static LargeFileToggleOutcome SetLargeFileProperty(string path, string? password, bool? enabled)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
         string fullPath = Path.GetFullPath(path);
 
         if (FileSessionPool.FindCoordinator(fullPath) is { IsEmpty: false })
         {
-            return new LargeFileModeToggleOutcome(
+            return new LargeFileToggleOutcome(
                 false,
                 LargeFileState.Standard,
                 MutationError.ExclusiveAccessRequired,
@@ -60,7 +60,7 @@ public static class LargeFileSealTool
         OpenResult opened = WindowsFile.Open(fullPath, Admission.Exclusive);
         if (opened.File is not { } file)
         {
-            return new LargeFileModeToggleOutcome(
+            return new LargeFileToggleOutcome(
                 false,
                 LargeFileState.Standard,
                 opened.SharingViolation ? MutationError.ExclusiveAccessRequired : 3044,
@@ -75,25 +75,25 @@ public static class LargeFileSealTool
             ulong extentBytes = file.GetExtent();
             if (extentBytes < (ulong)format.PageSize)
             {
-                return new LargeFileModeToggleOutcome(false, LargeFileState.Standard, 3343, $"Database file '{fullPath}' is shorter than one page.");
+                return new LargeFileToggleOutcome(false, LargeFileState.Standard, 3343, $"Database file '{fullPath}' is shorter than one page.");
             }
             byte[] page0 = new byte[format.PageSize];
             TransferReceipt read0 = file.ReadAt(0, page0);
             if (read0.Status != TransferStatus.Complete || read0.ProvenPrefixBytes < (ulong)page0.Length)
             {
-                return new LargeFileModeToggleOutcome(false, LargeFileState.Standard, 3043, $"Failed to read Page 0 from '{fullPath}' (status={read0.Status}).");
+                return new LargeFileToggleOutcome(false, LargeFileState.Standard, 3043, $"Failed to read Page 0 from '{fullPath}' (status={read0.Status}).");
             }
             if (ProfileSelector.Select(page0, out FileProfile? profile, format) != ProfileRefusal.None || profile is null)
             {
-                return new LargeFileModeToggleOutcome(false, LargeFileState.Standard, 3343, "Unrecognized database format.");
+                return new LargeFileToggleOutcome(false, LargeFileState.Standard, 3343, "Unrecognized database format.");
             }
             if (!profile.IsAce)
             {
-                return new LargeFileModeToggleOutcome(false, LargeFileState.Standard, 3001, "Large-File Mode is supported only on ACE ACCDB databases, not Jet 4 MDB (A-04 D-LARGE-1).");
+                return new LargeFileToggleOutcome(false, LargeFileState.Standard, 3001, "Large-File Mode is supported only on ACE ACCDB databases, not Jet 4 MDB (A-04 D-LARGE-1).");
             }
             if (!DatabaseProtection.TryAuthenticate(page0, password ?? string.Empty, out _, out IFormatPageCipher cipher, out string? authFailure, format))
             {
-                return new LargeFileModeToggleOutcome(
+                return new LargeFileToggleOutcome(
                     false,
                     profile.IsLargeFileSealed ? LargeFileState.LargeActive : LargeFileState.Standard,
                     3031,
@@ -119,7 +119,7 @@ public static class LargeFileSealTool
             CatalogSnapshot? catalog = CatalogBootstrap.Open(cache, format, extentPages, out CatalogFailure? catFail, readProperties: true);
             if (catalog is null)
             {
-                return new LargeFileModeToggleOutcome(false, LargeFileState.Standard, 3343, $"Catalog could not be opened: {catFail}");
+                return new LargeFileToggleOutcome(false, LargeFileState.Standard, 3343, $"Catalog could not be opened: {catFail}");
             }
 
             DatabaseHeader header = DatabaseHeader.Decode(page0, format);
@@ -133,15 +133,15 @@ public static class LargeFileSealTool
             if (!outcome.Succeeded)
             {
                 int err = outcome.Refused?.Error ?? outcome.Accepted.Error?.Number ?? 3219;
-                string detail = outcome.Refused?.Message ?? outcome.Refused?.NotWritten ?? outcome.Accepted.Detail ?? "Failed to update CalcDbLargeMode property.";
+                string detail = outcome.Refused?.Message ?? outcome.Refused?.NotWritten ?? outcome.Accepted.Detail ?? "Failed to update CalcDbLargeFile property.";
                 LargeFileAdmissionDecision curDecision = LargeFileProperty.EvaluateAdmission(cache, format, extentPages, out _);
-                return new LargeFileModeToggleOutcome(false, curDecision.State, err, detail);
+                return new LargeFileToggleOutcome(false, curDecision.State, err, detail);
             }
 
             file.Flush();
             ulong finalPages = file.GetExtent() / (ulong)format.PageSize;
             LargeFileAdmissionDecision after = LargeFileProperty.EvaluateAdmission(cache, format, finalPages, out _);
-            return new LargeFileModeToggleOutcome(true, after.State, null, null);
+            return new LargeFileToggleOutcome(true, after.State, null, null);
         }
     }
 
@@ -233,7 +233,7 @@ public static class LargeFileSealTool
             ulong extentBytes = file.GetExtent();
             if (extentBytes < (ulong)page0.Length)
             {
-                return LargeFileAdmissionPolicy.Evaluate(ReadOnlySpan<byte>.Empty, 0UL, hasLargeModeProperty: false, format);
+                return LargeFileAdmissionPolicy.Evaluate(ReadOnlySpan<byte>.Empty, 0UL, hasLargeFileProperty: false, format);
             }
             TransferReceipt read0 = file.ReadAt(0, page0);
             if (read0.Status != TransferStatus.Complete || read0.ProvenPrefixBytes < (ulong)page0.Length)
@@ -267,13 +267,13 @@ public static class LargeFileSealTool
                         EffectiveMaxPages: 0,
                         FailureDetail: authFailure ?? "Not a valid password.");
                 }
-                hasLargeProp = TryReadLargeModeProperty(file, format, extentPages, cipher);
+                hasLargeProp = TryReadLargeFileProperty(file, format, extentPages, cipher);
             }
             return LargeFileAdmissionPolicy.Evaluate(page0, extentPages, hasLargeProp, format);
         }
     }
 
-    private static bool TryReadLargeModeProperty(
+    private static bool TryReadLargeFileProperty(
         WindowsFile file,
         FormatDescriptor format,
         ulong extentPages,
@@ -349,13 +349,13 @@ public static class LargeFileSealTool
             out FileIdentity exclusiveIdentity,
             out byte[] page0,
             out ulong extentPages,
-            out bool hasLargeModeProperty,
+            out bool hasLargeFileProperty,
             out string? failure)
         {
             FormatDescriptor format = FormatDescriptor.Jet4Family;
             page0 = new byte[format.PageSize];
             extentPages = 0;
-            hasLargeModeProperty = false;
+            hasLargeFileProperty = false;
             if (_exclusiveFile is not { } file)
             {
                 exclusiveIdentity = EmptyIdentity;
@@ -391,7 +391,7 @@ public static class LargeFileSealTool
                     failure = AuthenticationFailure;
                     return false;
                 }
-                hasLargeModeProperty = TryReadLargeModeProperty(file, format, extentPages, cipher);
+                hasLargeFileProperty = TryReadLargeFileProperty(file, format, extentPages, cipher);
             }
             failure = null;
             return true;
