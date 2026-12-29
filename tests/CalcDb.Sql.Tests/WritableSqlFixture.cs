@@ -112,8 +112,13 @@ internal sealed class WritableSqlFixture : ISqlSchemaDatabase, IPublicationTarge
         return new SchemaWriter(_cache, D, _catalog, PageCount, _sortOrder, Workspace.OverlayOf(_cache));
     }
 
+    public CalcDb.Sql.Planning.PreparedPlanCache PlanCache { get; } = new();
+
+    public long SchemaGeneration => PlanCache.CurrentSchemaGeneration;
+
     public void OnSchemaPublished(ulong extentPages)
     {
+        PlanCache.InvalidateSchema();
         PrivateOverlay? overlay = Workspace.OverlayOf(_cache);
         if (overlay is null)
         {

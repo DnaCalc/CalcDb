@@ -402,16 +402,7 @@ public sealed record InstalledPlanDiagnostic(
         {
             return false;
         }
-        for (int i = 0; i < ContinuationEvents.Count; i++)
-        {
-            PlanContinuationEvent ev = ContinuationEvents[i];
-            if (ev.OperatorId == operatorId
-                && ev.Kind == PlanContinuationEventKind.QualifiedPhysicalSegmentReplaced)
-            {
-                return false;
-            }
-        }
-        return true;
+        return !WasOperatorReplaced(operatorId);
     }
 
     /// <summary>
@@ -466,6 +457,45 @@ public sealed record InstalledPlanDiagnostic(
             SpillFiles: spillFiles,
             Completion: CompletionDisposition,
             Counters: new ReadOnlyDictionary<string, long>(map));
+    }
+
+    /// <summary>
+    /// Returns true ONLY when at least one join operator was installed as <see cref="PlanImplementationKind.HashSpillable"/>
+    /// (<c>GraceHashJoin</c>), actually executed, and was NOT replaced by a runtime fallback (II-11 §32, T-SQL-82).
+    /// </summary>
+    public bool ExecutedGraceHashJoin()
+    {
+        if (!HasExecuted)
+        {
+            return false;
+        }
+        for (int i = 0; i < OperatorGraph.Count; i++)
+        {
+            InstalledOperatorNode node = OperatorGraph[i];
+            if (node.Kind == PlanOperatorKind.Join
+                && node.ChosenImplementation == PlanImplementationKind.HashSpillable
+                && node.WasExecuted
+                && !node.WasReplacedByFallback
+                && !WasOperatorReplaced(node.OperatorId))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private bool WasOperatorReplaced(int operatorId)
+    {
+        for (int i = 0; i < ContinuationEvents.Count; i++)
+        {
+            PlanContinuationEvent ev = ContinuationEvents[i];
+            if (ev.OperatorId == operatorId
+                && ev.Kind == PlanContinuationEventKind.QualifiedPhysicalSegmentReplaced)
+            {
+                return true;
+            }
+        }
+        return false;
     }
 }
 
@@ -591,6 +621,22 @@ public sealed class PlanExecutionTracker
         {
             _hasExecuted = true;
             _completionDisposition = disposition;
+        }
+    }
+
+    /// <summary>
+    /// Sets the completion disposition only if the execution is still active (<c>NotExecuted</c> or <c>Running</c>),
+    /// preserving terminal outcomes such as <c>Failed</c>, <c>Cancelled</c>, or <c>Completed</c> (Gate 4 M-3).
+    /// </summary>
+    public void MarkCompletedIfActive(string disposition)
+    {
+        lock (_lock)
+        {
+            _hasExecuted = true;
+            if (_completionDisposition is "NotExecuted" or "Running")
+            {
+                _completionDisposition = disposition;
+            }
         }
     }
 
