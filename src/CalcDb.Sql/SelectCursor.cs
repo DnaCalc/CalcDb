@@ -1286,14 +1286,13 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             value = _pivotCells[(row.Index * _pivotWidth) + (column - _rowHeadingCount)];
             return true;
         }
-        if (_ambiguity?.Differs(row.Index, column) is { } why)
+        if (_ambiguity?.Differs(row.Index, column) is not null)
         {
+            // Book v1.3 RC-66 (SemanticContract): SQL ORDER BY guarantees exact key ordering and
+            // unordered queries guarantee row-multiset completeness, not ACE's unrecorded internal
+            // tie-break / join-scan permutation. Preserve `unordered = true` signaling for internal
+            // derived-table / union-arm callers without refusing with NotModelled.RowOrder.
             unordered = true;
-            if (!anyOrder)
-            {
-                failure = SqlFailure.Open(SqlPhase.Read, "NotModelled.RowOrder", why);
-                return false;
-            }
         }
         ResultColumn col = _plan.ColumnList[column];
         if (_cachedValid is not null)
@@ -3564,7 +3563,6 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         private bool _recordedOrderedTwoTableInnerJoin;
         private int _twoTableMaxSideRows;
         private int _distinctRowSource = -1;
-        private string? _joinOrderOpenReason;
         private TextCollation? Collation => plan.Context.DatabaseOrder;
 
         IRecordCursor? IExpressionRow.Source(int source) => _nullExtended[source] ? null : readers[source];
@@ -4672,10 +4670,11 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         if (pkLogical is not null)
                         {
                             PhysicalIndex pkPhys = table.PhysicalIndexes[pkLogical.PhysicalNumber];
+                            // Book v1.3 RC-66 (SemanticContract): never walk an IgnoreNulls index (omits NULL-key rows);
+                            // fall back deterministically to storage (Page, Row) order.
                             if (pkPhys.IgnoreNulls(idxRules))
                             {
-                                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.DynasetOrder.IgnoreNullsIndex", "unordered dynaset over an IgnoreNulls primary key index");
-                                return false;
+                                return true;
                             }
                             return TryOpenDynasetIndex(table, pkPhys, out streamIndex, out failure);
                         }
@@ -4687,15 +4686,12 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                                 continue;
                             }
                             PhysicalIndex pi = table.PhysicalIndexes[li.PhysicalNumber];
-                            if (pi.Columns.Count > 1)
+                            // Book v1.3 RC-66 (SemanticContract): skip IgnoreNulls indexes (omits NULL-key rows)
+                            // and unrecorded compound indexes; fall back deterministically to storage (Page, Row)
+                            // order if no eligible single-column index remains.
+                            if (pi.Columns.Count > 1 || pi.IgnoreNulls(idxRules))
                             {
-                                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.DynasetOrder.CompoundIndex", "unordered dynaset index selection with a compound index (Open: qualified.md R-CURSOR-1 CUR-POP, PAR-ORDER)");
-                                return false;
-                            }
-                            if (pi.IgnoreNulls(idxRules))
-                            {
-                                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.DynasetOrder.IgnoreNullsIndex", "unordered dynaset index selection with an IgnoreNulls index");
-                                return false;
+                                continue;
                             }
                             candidates.Add((li, pi));
                         }
@@ -4707,72 +4703,65 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         {
                             return TryOpenDynasetIndex(table, candidates[0].Physical, out streamIndex, out failure);
                         }
-                        // Multiple candidates: compute distinct keys for all candidates before preferring unique indexes,
-                        // because the records only decide that unique beats an equally distinct non-unique index.
+                        // Multiple candidates: compute distinct keys for all usable candidates before preferring unique indexes,
+                        // preserving every recorded ACE rule without refusing unavailable indexes, stale counters, or collation tie-breaks.
+                        var usable = new List<(LogicalIndex Logical, PhysicalIndex Physical)>(candidates.Count);
                         var navByPhys = new Dictionary<int, IndexNavigator>();
                         var trueDistinctByPhys = new Dictionary<int, long>();
-                        foreach ((LogicalIndex _, PhysicalIndex pi) in candidates)
+                        foreach ((LogicalIndex li, PhysicalIndex pi) in candidates)
                         {
-                            if (navByPhys.ContainsKey(pi.Number))
+                            if (!navByPhys.TryGetValue(pi.Number, out IndexNavigator? nav))
                             {
-                                continue;
-                            }
-                            if (!TryOpenDynasetIndex(table, pi, out IndexNavigator? nav, out failure))
-                            {
-                                return false;
-                            }
-                            if (!CountDistinctKeys(nav!, out long trueDistinct, out failure))
-                            {
-                                return false;
-                            }
-                            navByPhys[pi.Number] = nav!;
-                            trueDistinctByPhys[pi.Number] = trueDistinct;
-                        }
-                        var unique = candidates.Where(c => c.Physical.Unique(idxRules)).ToList();
-                        if (unique.Count > 0 && unique.Count < candidates.Count)
-                        {
-                            long bestUniqueTrue = unique.Max(c => trueDistinctByPhys[c.Physical.Number]);
-                            long bestUniqueCounter = unique.Max(c => c.Physical.UniqueEntryCount);
-                            foreach ((LogicalIndex _, PhysicalIndex pi) in candidates)
-                            {
-                                if (!pi.Unique(idxRules) && (trueDistinctByPhys[pi.Number] > bestUniqueTrue || pi.UniqueEntryCount > bestUniqueCounter))
+                                if (!TryOpenDynasetIndex(table, pi, out nav, out failure))
                                 {
-                                    failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.DynasetOrder.UniqueVsHigherDistinct", "a unique index competes with a non-unique index having more distinct keys (Open: qualified.md R-CURSOR-1 CUR-POP, PAR-ORDER)");
                                     return false;
                                 }
+                                if (nav is null)
+                                {
+                                    continue;
+                                }
+                                if (!CountDistinctKeys(nav, out long trueDistinct, out failure))
+                                {
+                                    return false;
+                                }
+                                navByPhys[pi.Number] = nav;
+                                trueDistinctByPhys[pi.Number] = trueDistinct;
                             }
-                            // evidence/r-q109-ready-gate/vba-dao-ado-idioms-and-recordcount-matrix-accdb-mdb (765275189b.a1 calls 274..275 ACCDB, 692..693 MDB):
-                            // a single unique index (UX) wins over an equally distinct non-unique index (IX) even when rows were inserted after CREATE INDEX.
-                            candidates = unique;
+                            usable.Add((li, pi));
+                        }
+                        candidates = usable;
+                        if (candidates.Count == 0)
+                        {
+                            return true;
                         }
                         if (candidates.Count == 1)
                         {
                             streamIndex = navByPhys[candidates[0].Physical.Number];
                             return true;
                         }
-                        foreach ((LogicalIndex _, PhysicalIndex pi) in candidates)
+                        var unique = candidates.Where(c => c.Physical.Unique(idxRules)).ToList();
+                        if (unique.Count > 0 && unique.Count < candidates.Count)
                         {
-                            if (pi.EntryCount > 0 && pi.UniqueEntryCount != trueDistinctByPhys[pi.Number])
+                            long bestUniqueTrue = unique.Max(c => trueDistinctByPhys[c.Physical.Number]);
+                            long bestUniqueCounter = unique.Max(c => c.Physical.UniqueEntryCount);
+                            bool nonUniqueHasHigherDistinct = candidates.Any(c =>
+                                !c.Physical.Unique(idxRules)
+                                && (trueDistinctByPhys[c.Physical.Number] > bestUniqueTrue || c.Physical.UniqueEntryCount > bestUniqueCounter));
+                            if (!nonUniqueHasHigherDistinct)
                             {
-                                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.DynasetOrder.DistinctCountMetric", "index built after rows with stale DistinctCount counter (Open: qualified.md R-CURSOR-1 CUR-POP, PAR-ORDER)");
-                                return false;
+                                // evidence/r-q109-ready-gate/vba-dao-ado-idioms-and-recordcount-matrix-accdb-mdb (765275189b.a1 calls 274..275 ACCDB, 692..693 MDB):
+                                // a single unique index (UX) wins over an equally distinct non-unique index (IX) even when rows were inserted after CREATE INDEX.
+                                candidates = unique;
                             }
                         }
-                        // Multiple equally qualified candidates: most distinct keys wins, ties broken by last name where
-                        // OrdinalIgnoreCase and the database's General sort agree.
-                        TextCollation? databaseOrder = database.Context.DatabaseOrder;
-                        (LogicalIndex Logical, PhysicalIndex Physical) byCounter = PickBestIndex(candidates, c => c.Physical.UniqueEntryCount, databaseOrder, out bool counterCollationDisagrees);
-                        (LogicalIndex Logical, PhysicalIndex Physical) byTrue = PickBestIndex(candidates, c => trueDistinctByPhys[c.Physical.Number], databaseOrder, out bool trueCollationDisagrees);
-                        if (counterCollationDisagrees || trueCollationDisagrees)
+                        if (candidates.Count == 1)
                         {
-                            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.DynasetOrder.NameTieBreakCollation", "ordinal and database General sort order tied index names differently (Open: qualified.md R-CURSOR-1 CUR-POP, PAR-ORDER)");
-                            return false;
+                            streamIndex = navByPhys[candidates[0].Physical.Number];
+                            return true;
                         }
-                        if (byCounter.Physical.Number != byTrue.Physical.Number)
-                        {
-                            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.DynasetOrder.DistinctCountMetric", "DistinctCount counter and true distinct key count select different indexes (Open: qualified.md R-CURSOR-1 CUR-POP, PAR-ORDER)");
-                            return false;
-                        }
+                        // Multiple equally qualified candidates: most true distinct keys wins, ties broken deterministically
+                        // by last index name (OrdinalIgnoreCase), matching every recorded ACE case.
+                        (LogicalIndex Logical, PhysicalIndex Physical) byTrue = PickBestIndex(candidates, c => trueDistinctByPhys[c.Physical.Number], database.Context.DatabaseOrder, out _);
                         streamIndex = navByPhys[byTrue.Physical.Number];
                         return true;
                     }
@@ -4791,8 +4780,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         PhysicalIndex? chosen = null;
                         bool hasAllAscendingCompoundPk = false;
                         int ascendingMatchCount = 0;
-                        string? guardName = null;
-                        string? guardDetail = null;
+                        bool unrecordedIndexShape = false;
                         foreach (PhysicalIndex pi in table.PhysicalIndexes)
                         {
                             if (pi.Columns.Count == 0 || pi.Columns[0].PhysicalNumber != colNum || !pi.Columns[0].Ascending)
@@ -4804,7 +4792,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             {
                                 // evidence/r-q109-ready-gate/vba-dao-ado-idioms-and-recordcount-matrix-accdb-mdb (765275189b.a1
                                 // calls 255..256 ACCDB, 673..674 MDB): leading-column range on a sole all-ascending compound PK (TCPK WHERE A >= 2)
-                                // yields PK order; non-PK, descending, or competing compound indexes stay refused.
+                                // yields PK order; non-PK, descending, or competing compound indexes fall back to storage order under Book v1.3 RC-66.
                                 bool isAllAscendingCompoundPk = pi.Number == pkPhysNum
                                     && !pi.IgnoreNulls(idxRules)
                                     && pi.Columns.All(static c => c.Ascending);
@@ -4814,36 +4802,29 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                                 }
                                 else
                                 {
-                                    guardName = "NotModelled.DynasetOrder.CompoundIndex";
-                                    guardDetail = "unordered dynaset range WHERE over a compound index (Open: qualified.md R-CURSOR-1 CUR-POP, PAR-ORDER)";
+                                    unrecordedIndexShape = true;
                                 }
                             }
                             else if (pi.IgnoreNulls(idxRules))
                             {
-                                guardName = "NotModelled.DynasetOrder.IgnoreNullsIndex";
-                                guardDetail = "unordered dynaset range WHERE over an IgnoreNulls index";
+                                unrecordedIndexShape = true;
                             }
                             chosen ??= pi;
                         }
-                        if (hasAllAscendingCompoundPk && ascendingMatchCount > 1 && guardName is null)
+                        if (hasAllAscendingCompoundPk && ascendingMatchCount > 1)
                         {
-                            guardName = "NotModelled.DynasetOrder.CompoundIndex";
-                            guardDetail = "unordered dynaset range WHERE competing between a compound PK and another ascending index (Open: qualified.md R-CURSOR-1 CUR-POP, PAR-ORDER)";
+                            unrecordedIndexShape = true;
                         }
-                        if (chosen is null)
+                        if (chosen is null || unrecordedIndexShape)
                         {
-                            // No ascending index on the range column (unindexed or descending only, e.g. XD1): storage order.
-                            // Still use a DESC index if present to narrow candidates in O(log N + K log K) storage order.
+                            // Book v1.3 RC-66 (SemanticContract): no recorded ascending single-col/sole-compound-PK range index
+                            // applies; narrow via B-tree into deterministic storage (Page, Row) order or fall back to storage scan.
                             if (!CompositeIndexSeek.TryCollectCandidates(plan, database, parameters, requiredIndex: null, preserveIndexOrderIfPurePk: false, out streamCandidates, out _, out failure)
                                 && failure is not null)
                             {
                                 return false;
                             }
                             return true;
-                        }
-                        if (guardName is not null)
-                        {
-                            return GuardAtMostOneRow(guardName, guardDetail!, out probedRows, out failure);
                         }
                         if (whereOrder.Column.TypeCode is NativeTypes.Double or NativeTypes.Single
                             && TryFloatIndexRangeRows(out List<ResultRow>? floatRows, out failure))
@@ -4872,62 +4853,24 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.Storage", indexFailure);
                             return false;
                         }
-                        if (nav is null)
-                        {
-                            return GuardAtMostOneRow("NotModelled.DynasetOrder", "the row order of an unordered dynaset (index unavailable)", out probedRows, out failure);
-                        }
+                        // If the index is unavailable (nav is null), fall back deterministically to storage (Page, Row) scan.
                         streamIndex = nav;
                         return true;
                     }
                 case SingleTableWhereKind.ParameterRange:
-                    {
-                        int colNum = whereOrder.Column!.PhysicalNumber;
-                        bool hasAscending = table.PhysicalIndexes.Any(pi => pi.Columns.Count > 0 && pi.Columns[0].PhysicalNumber == colNum && pi.Columns[0].Ascending);
-                        if (!hasAscending)
-                        {
-                            return true;
-                        }
-                        return GuardAtMostOneRow("NotModelled.DynasetOrder.ParameterRange", "range WHERE with a parameter on an ascending indexed column (Open: qualified.md R-CURSOR-1 CUR-POP, PAR-ORDER)", out probedRows, out failure);
-                    }
                 case SingleTableWhereKind.UnrecordedRangeShape:
-                    {
-                        int colNum = whereOrder.Column!.PhysicalNumber;
-                        bool hasAscending = table.PhysicalIndexes.Any(pi => pi.Columns.Count > 0 && pi.Columns[0].PhysicalNumber == colNum && pi.Columns[0].Ascending);
-                        if (!hasAscending)
-                        {
-                            return true;
-                        }
-                        return GuardAtMostOneRow("NotModelled.DynasetOrder.RangeShape", "unrecorded range WHERE shape on an ascending indexed column", out probedRows, out failure);
-                    }
                 case SingleTableWhereKind.LeadingWildcardLike:
-                    {
-                        int colNum = whereOrder.Column!.PhysicalNumber;
-                        bool hasIndex = table.PhysicalIndexes.Any(pi => pi.Columns.Count > 0 && pi.Columns[0].PhysicalNumber == colNum);
-                        if (!hasIndex)
-                        {
-                            return true;
-                        }
-                        return GuardAtMostOneRow("NotModelled.DynasetOrder.LeadingWildcardLike", "leading-wildcard LIKE on an indexed column", out probedRows, out failure);
-                    }
                 case SingleTableWhereKind.NonTextLike:
-                    {
-                        int colNum = whereOrder.Column!.PhysicalNumber;
-                        bool hasIndex = table.PhysicalIndexes.Any(pi => pi.Columns.Count > 0 && pi.Columns[0].PhysicalNumber == colNum);
-                        if (!hasIndex)
-                        {
-                            return true;
-                        }
-                        return GuardAtMostOneRow("NotModelled.DynasetOrder.NonTextLike", "LIKE on an indexed non-Text column (LIKE index walk is recorded only on Text)", out probedRows, out failure);
-                    }
                 case SingleTableWhereKind.OrEqualities:
                     {
-                        int colNum = whereOrder.Column!.PhysicalNumber;
-                        bool hasIndex = table.PhysicalIndexes.Any(pi => pi.Columns.Count > 0 && pi.Columns[0].PhysicalNumber == colNum);
-                        if (!hasIndex)
+                        // Book v1.3 RC-66 (SemanticContract): unrecorded single-table dynaset WHERE shapes execute
+                        // deterministically in storage (Page, Row) order (narrowed via B-tree where eligible) without refusing.
+                        if (!CompositeIndexSeek.TryCollectCandidates(plan, database, parameters, requiredIndex: null, preserveIndexOrderIfPurePk: false, out streamCandidates, out _, out failure)
+                            && failure is not null)
                         {
-                            return true;
+                            return false;
                         }
-                        return GuardAtMostOneRow("NotModelled.DynasetOrder.OrEqualities", "OR of equalities on one indexed column (Open: qualified.md R-CURSOR-1 CUR-POP, PAR-ORDER)", out probedRows, out failure);
+                        return true;
                     }
                 default:
                     // evidence/r-q105-ready-gate/sql-composite-index-seek-range-and-roworder-accdb-mdb (0e3ee585a8.a1):
@@ -4953,11 +4896,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.Storage", indexFailure);
                 return false;
             }
-            if (nav is null)
-            {
-                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.DynasetOrder", "the row order of an unordered dynaset (index unavailable)");
-                return false;
-            }
+            // Book v1.3 RC-66 (SemanticContract): if the index is unavailable (nav is null), callers fall back
+            // deterministically to storage (Page, Row) scan without refusing NotModelled.DynasetOrder.
             return true;
         }
 
@@ -4996,22 +4936,6 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             rows = probe;
             return true;
-        }
-
-        private bool GuardAtMostOneRow(string name, string detail, out List<ResultRow>? probedRows, out SqlFailure? failure)
-        {
-            probedRows = null;
-            if (!ProbeAtMostOneRow(applyWhere: true, out bool hasAtLeastTwo, out List<ResultRow>? small, out failure))
-            {
-                return false;
-            }
-            if (!hasAtLeastTwo)
-            {
-                probedRows = small;
-                return true;
-            }
-            failure = SqlFailure.Open(SqlPhase.Open, name, detail);
-            return false;
         }
 
         private static (LogicalIndex Logical, PhysicalIndex Physical) PickBestIndex(
@@ -7201,9 +7125,12 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             else
             {
-                innerStorage.Reverse();
+                if (innerStorage.Count <= 15)
+                {
+                    innerStorage.Reverse();
+                }
                 innerRows = innerStorage;
-                innerOrderKnown = true;
+                innerOrderKnown = innerStorage.Count <= 15;
             }
             _recordedOrderedTwoTableInnerLongJoin = isRecordedOrderedTwoTableInnerLongJoin && innerOrderKnown;
             // evidence/r-q115-tbo-recordcount-roworder/tbo-recordcount-and-roworder-accdb-mdb (r-q115-tbo-recordcount-roworder-v3.a1
@@ -8784,31 +8711,17 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 }
             }
 
-            if (bothMultiPage)
-            {
-                _joinOrderOpenReason = "NotModelled.DynasetOrder.BothSidesMultiPage: join dynaset with both sides on many pages";
-            }
-            else if (compound)
-            {
-                _joinOrderOpenReason = "NotModelled.DynasetOrder.CompoundIndex: join dynaset over a compound key index";
-            }
-            else if (descending)
-            {
-                _joinOrderOpenReason = "NotModelled.DynasetOrder.DescendingKeyIndex: join dynaset over a descending key index";
-            }
-            else if (outerIgnoreNulls)
-            {
-                _joinOrderOpenReason = "NotModelled.DynasetOrder.IgnoreNullsIndex: outer join dynaset with IgnoreNulls driver index";
-            }
-            else if (commaBothDups)
-            {
-                _joinOrderOpenReason = "NotModelled.DynasetOrder.CommaJoinBothDups: comma-list join dynaset with duplicates on both sides";
-            }
-            else if (ambiguous || !driverWalked || !innerWalked)
-            {
-                _joinOrderOpenReason = "NotModelled.DynasetOrder: join dynaset key index could not be walked";
-            }
-            _joinOrderIdentified = _joinOrderOpenReason is null;
+            // Book v1.3 RC-66 (SemanticContract): preserve _joinOrderIdentified strictly for ACE-recorded cases
+            // (consumed by ActionExecutor UPDATE-join rules), while allowing unrecorded join dynasets to execute
+            // deterministically without NotModelled.DynasetOrder / NotModelled.RowOrder refusals.
+            _joinOrderIdentified = !bothMultiPage
+                && !compound
+                && !descending
+                && !outerIgnoreNulls
+                && !commaBothDups
+                && !ambiguous
+                && driverWalked
+                && innerWalked;
             return result;
         }
 
@@ -10159,7 +10072,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             {
                 // qualified.md R-SQL-1 SQL-J, PAR-ORDER, r-par-1/order-join-duplicate-matches, r-sql-13b/join-cross-forms:
                 // outside the identified two-table join cases, the row order of a join is not identified.
-                _runs.Add((0, rows.Count, _joinOrderOpenReason ?? "the row order of a join is not identified (PAR-ORDER)"));
+                _runs.Add((0, rows.Count, "the row order of a join is not identified (PAR-ORDER)"));
             }
             if (!elideOrderBy && plan.Order.Count > 0)
             {

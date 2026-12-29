@@ -445,32 +445,36 @@ public sealed class Wave176Track1Tests(ITestOutputHelper output)
         ExecSqlOk(db, "INSERT INTO DText VALUES ('bb')");
         ExecSqlOk(db, "CREATE TABLE OutTbl (ID LONG)");
 
-        // 1. Standalone SELECT without WHERE refuses NotModelled.RowOrder.
-        AssertSelectReadRefusesRowOrder(
+        // Book v1.3 RC-66 (SemanticContract): WHERE-less 3-way comma-join SELECT, SELECT ... INTO, and INSERT ... SELECT
+        // execute deterministically with exact row-multiset counts.
+
+        // 1. Standalone SELECT without WHERE returns exact 1,000 rows (10 x 10 x 10).
+        AssertSelectReadReturnsCount(
             db,
             "SELECT d1.X * 100 + d2.X * 10 + d3.X FROM D AS d1, D AS d2, D AS d3",
-            ResultKind.Snapshot);
+            ResultKind.Snapshot,
+            1000);
 
-        // 2. SELECT ... INTO without WHERE refuses NotModelled.RowOrder.
+        // 2. SELECT ... INTO without WHERE succeeds with exact 1,000 rows.
         ActionOutcome mk = ActionExecutor.Execute(
             "SELECT d1.X * 100 + d2.X * 10 + d3.X AS ID INTO MkOut FROM D AS d1, D AS d2, D AS d3",
             db,
             DbFailOnError);
-        Assert.False(mk.Succeeded);
-        Assert.Equal("NotModelled.RowOrder", mk.Failure?.NotModelled);
+        Assert.True(mk.Succeeded, mk.Failure?.ToString());
+        Assert.Equal(1000, mk.RecordsAffected);
 
-        // 3. Unrecorded INSERT ... SELECT WHERE-less 3-way shapes refuse NotModelled.RowOrder.
-        string[] refused =
+        // 3. Previously refused WHERE-less 3-way INSERT ... SELECT shapes succeed with exact counts.
+        (string Sql, int ExpectedRows)[] cases =
         [
-            "INSERT INTO OutTbl (ID) SELECT d1.X * 100 + d2.X * 10 + d3.X FROM D AS d1, D AS d2, D2 AS d3",
-            "INSERT INTO OutTbl (ID) SELECT Len(d1.X) * 100 + Len(d2.X) * 10 + Len(d3.X) FROM DText AS d1, DText AS d2, DText AS d3",
-            "INSERT INTO OutTbl (ID) SELECT d1.X * 100 + d2.X * 10 + d3.X FROM D11 AS d1, D11 AS d2, D11 AS d3",
+            ("INSERT INTO OutTbl (ID) SELECT d1.X * 100 + d2.X * 10 + d3.X FROM D AS d1, D AS d2, D2 AS d3", 1000),
+            ("INSERT INTO OutTbl (ID) SELECT Len(d1.X) * 100 + Len(d2.X) * 10 + Len(d3.X) FROM DText AS d1, DText AS d2, DText AS d3", 8),
+            ("INSERT INTO OutTbl (ID) SELECT d1.X * 100 + d2.X * 10 + d3.X FROM D11 AS d1, D11 AS d2, D11 AS d3", 1331),
         ];
-        foreach (string sql in refused)
+        foreach ((string sql, int expectedRows) in cases)
         {
             ActionOutcome r = ActionExecutor.Execute(sql, db, DbFailOnError);
-            Assert.False(r.Succeeded, $"Expected NotModelled.RowOrder for: {sql}");
-            Assert.Equal("NotModelled.RowOrder", r.Failure?.NotModelled);
+            Assert.True(r.Succeeded, $"{sql}: {r.Failure}");
+            Assert.Equal(expectedRows, r.RecordsAffected);
         }
     }
 
@@ -765,15 +769,19 @@ public sealed class Wave176Track1Tests(ITestOutputHelper output)
         return rows;
     }
 
-    private static void AssertSelectReadRefusesRowOrder(WritableSqlFixture db, string sql, ResultKind kind)
+    private static void AssertSelectReadReturnsCount(WritableSqlFixture db, string sql, ResultKind kind, int expectedCount)
     {
         using BoundSelect? plan = BoundSelect.Prepare(sql, db, out SqlFailure? bindFail);
         Assert.Null(bindFail);
-        using SelectCursor? cursor = SelectCursor.Open(plan!, db, kind, out SqlFailure? openFail);
+        using SelectCursor? cur = SelectCursor.Open(plan!, db, kind, out SqlFailure? openFail);
         Assert.Null(openFail);
-        Assert.Equal(MoveOutcome.Moved, cursor!.MoveFirst());
-        Assert.False(cursor.Read(0, out _, out SqlFailure? readFail));
-        Assert.Equal("NotModelled.RowOrder", readFail?.NotModelled);
+        int count = 0;
+        for (MoveOutcome m = cur!.MoveFirst(); m == MoveOutcome.Moved; m = cur.MoveNext())
+        {
+            Assert.True(cur.Read(0, out _, out SqlFailure? rf), rf?.ToString());
+            count++;
+        }
+        Assert.Equal(expectedCount, count);
     }
 
     private static void AssertNativeImageMatched(string context, byte[] oracleImage, byte[] candidateImage)

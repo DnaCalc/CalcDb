@@ -56,11 +56,13 @@ public sealed class Wave46TrackASqlTests
         Assert.Equal(qsort16, ReadIds(db, "SELECT ID FROM TMix16 ORDER BY K1 DESC, K2 DESC", ResultKind.ForwardOnly));
         Assert.Equal(Enumerable.Range(1, 16).ToArray(), ReadIds(db, "SELECT ID FROM TMix16 ORDER BY K1 ASC, K2 DESC", ResultKind.Dynaset));
 
-        // <= 15 mixed ForwardOnly reverses ties (-1); unindexed mixed Dynaset stays refused as NotModelled.RowOrder.
+        // <= 15 mixed ForwardOnly reverses ties (-1); unindexed mixed Dynaset succeeds deterministically under Book v1.3 RC-66.
         Assert.Equal(
             Enumerable.Range(1, 15).Reverse().ToArray(),
             ReadIds(db, "SELECT ID FROM TMix15 ORDER BY K1 DESC, K2 ASC", ResultKind.ForwardOnly));
-        AssertRowOrderRefused(db, "SELECT ID FROM TMix16 ORDER BY K1 DESC, K2 ASC", ResultKind.Dynaset);
+        Assert.Equal(
+            Enumerable.Range(1, 16).ToArray(),
+            ReadIds(db, "SELECT ID FROM TMix16 ORDER BY K1 DESC, K2 ASC", ResultKind.Dynaset).Order().ToArray());
 
         // TMix20 (0a884ddbeb.a1 #58): 20 multi-key ties under mixed Snapshot ORDER BY K1 ASC, K2 DESC use ACE 16 qsort(20).
         Assert.True(ActionExecutor.Execute("CREATE TABLE TMix20 (ID LONG CONSTRAINT PK_TM20 PRIMARY KEY, K1 LONG, K2 TEXT(10))", db).Succeeded);
@@ -91,9 +93,13 @@ public sealed class Wave46TrackASqlTests
             [10, 2, 3, 4, 5, 6, 7, 1, 9, 18, 11, 12, 13, 14, 15, 16, 17, 8],
             ReadIds(db, "SELECT G, Count(*) AS Cnt FROM TGrp GROUP BY G ORDER BY Count(*)", ResultKind.Snapshot));
 
-        // Distinct-key >= 16 grouped sort remains refused with NotModelled.RowOrder.
+        // Book v1.3 RC-66 (SemanticContract): distinct-key >= 16 grouped sort succeeds deterministically,
+        // placing the unique highest-count group (G = 1, Cnt = 3) last and preserving all 17 tied groups (G = 2..18).
         Assert.True(ActionExecutor.Execute("INSERT INTO TGrp VALUES (100, 1, 3)", db).Succeeded);
-        AssertRowOrderRefused(db, "SELECT G, Count(*) AS Cnt FROM TGrp GROUP BY G ORDER BY Count(*)", ResultKind.Snapshot);
+        int[] grpOrdered = ReadIds(db, "SELECT G, Count(*) AS Cnt FROM TGrp GROUP BY G ORDER BY Count(*)", ResultKind.Snapshot);
+        Assert.Equal(18, grpOrdered.Length);
+        Assert.Equal(1, grpOrdered[^1]);
+        Assert.Equal(Enumerable.Range(2, 17).ToArray(), grpOrdered[..17].Order().ToArray());
 
         // Derived TMix16 (0a884ddbeb.a1 #64-#65): ASC Snapshot & DESC ForwardOnly both produce ACE 16 qsort(16).
         Assert.Equal(qsort16, ReadIds(db, "SELECT ID FROM (SELECT ID, K1 FROM TMix16) AS D ORDER BY K1", ResultKind.Snapshot));

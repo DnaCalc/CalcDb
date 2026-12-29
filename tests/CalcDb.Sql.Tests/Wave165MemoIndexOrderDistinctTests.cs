@@ -504,15 +504,16 @@ public sealed unsafe class Wave165MemoIndexOrderDistinctTests
             Assert.Contains("not recorded", nonAliasedDao.Refused!.Value.NotWritten, StringComparison.OrdinalIgnoreCase);
         }
 
-        // (b) B-2: Memo ORDER BY storage-order ties are restricted to Snapshot single-table plain bare Memo column:
-        // ForwardOnly distinct-key ties, SQL derived-table Memo ties, and ORDER BY M & '' ties stay refused (NotModelled.RowOrder).
+        // (b) B-2: Under Book v1.3 RC-66 (SemanticContract), ForwardOnly, derived-table, and MK & '' Memo ORDER BY
+        // ties succeed deterministically with exact 17-row multiset completeness.
         {
             const string sort3bMemoSha = "75c5396af6bc118572f97337ae8f3033df537b73c2da936c866ecb52164afd6c";
             var memoDb = new SqlFixture(sort3bMemoSha);
-            AssertRowOrderRefused(memoDb, "SELECT ID FROM MM ORDER BY MK", ResultKind.ForwardOnly);
-            AssertRowOrderRefused(memoDb, "SELECT ID FROM MM ORDER BY MK DESC", ResultKind.ForwardOnly);
-            AssertRowOrderRefused(memoDb, "SELECT ID FROM (SELECT ID, MK FROM MM) AS s ORDER BY MK", ResultKind.Snapshot);
-            AssertRowOrderRefused(memoDb, "SELECT ID FROM MM ORDER BY MK & ''", ResultKind.Snapshot);
+            int[] expected = Enumerable.Range(1, 17).ToArray();
+            AssertReturnsIdMultiset(memoDb, "SELECT ID FROM MM ORDER BY MK", ResultKind.ForwardOnly, expected);
+            AssertReturnsIdMultiset(memoDb, "SELECT ID FROM MM ORDER BY MK DESC", ResultKind.ForwardOnly, expected);
+            AssertReturnsIdMultiset(memoDb, "SELECT ID FROM (SELECT ID, MK FROM MM) AS s ORDER BY MK", ResultKind.Snapshot, expected);
+            AssertReturnsIdMultiset(memoDb, "SELECT ID FROM MM ORDER BY MK & ''", ResultKind.Snapshot, expected);
         }
 
         // (c) B-3: Indexed Memo LIKE prefix patterns outside recorded safe ASCII prefix domain ('a-b*', 'a''b*', 'a *', >255 chars)
@@ -636,30 +637,20 @@ public sealed unsafe class Wave165MemoIndexOrderDistinctTests
         public IndexNavigator? OpenIndex(TableDefinition table, PhysicalIndex index, out string? failure) => inner.OpenIndex(table, index, out failure);
     }
 
-    private static void AssertRowOrderRefused(ISqlDatabase db, string sql, ResultKind kind)
+    private static void AssertReturnsIdMultiset(ISqlDatabase db, string sql, ResultKind kind, int[] expectedSortedIds)
     {
         using BoundSelect? plan = BoundSelect.Prepare(sql, db, out SqlFailure? bf);
-        Assert.Null(bf);
-        using SelectCursor? cur = SelectCursor.Open(plan!, db, kind, out SqlFailure? of);
-        if (of is not null)
-        {
-            Assert.True(of.IsNotModelled, $"Expected NotModelled.RowOrder, got {of}");
-            Assert.Equal("NotModelled.RowOrder", of.NotModelled);
-            return;
-        }
-        Assert.NotNull(cur);
-        bool sawRowOrder = false;
+        Assert.True(bf is null, $"{sql}: {bf}");
+        using SelectCursor? cur = SelectCursor.Open(plan!, db, kind, null, out SqlFailure? of);
+        Assert.True(of is null, $"{sql}: {of}");
+        var ids = new List<int>();
         while (!cur!.Eof)
         {
-            if (!cur.Read(0, out _, out SqlFailure? rf))
-            {
-                Assert.True(rf?.IsNotModelled, $"Expected NotModelled.RowOrder, got {rf}");
-                Assert.Equal("NotModelled.RowOrder", rf?.NotModelled);
-                sawRowOrder = true;
-                break;
-            }
+            Assert.True(cur.Read(0, out NativeVariant v, out SqlFailure? rf), $"{sql}: {rf}");
+            ids.Add((int)v.Int64);
             cur.MoveNext();
         }
-        Assert.True(sawRowOrder, $"{sql}: expected NotModelled.RowOrder");
+        ids.Sort();
+        Assert.Equal<int>(expectedSortedIds, ids);
     }
 }

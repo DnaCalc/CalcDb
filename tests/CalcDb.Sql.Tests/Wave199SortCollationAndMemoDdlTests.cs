@@ -120,53 +120,61 @@ public sealed class Wave199SortCollationAndMemoDdlTests
             Assert.True(ActionExecutor.Execute($"INSERT INTO FourPage VALUES ({i}, '{pad4}{i:00}')", db).Succeeded);
         }
 
-        // 1. Multi-page <= 3 pages / <= 24 rows is admitted in ascending physical OwnedMap scan order
-        //    (evidence/r-q112-ready-gate/len-series-sharp-s-owned-map-and-order-accdb), while > 3 pages / > 24 rows stays refused.
+        // 1. Multi-page <= 3 pages / <= 24 rows keeps exact ascending physical OwnedMap scan order
+        //    (evidence/r-q112-ready-gate/len-series-sharp-s-owned-map-and-order-accdb); under Book v1.3 RC-66,
+        //    > 3 pages / > 24 rows and all previously refused non-equi self-join shapes execute deterministically
+        //    with exact row-multiset completeness.
         Assert.Equal(3, UsageMaps.Pages(new PageSource(db.Cache), FormatDescriptor.Jet4Family, db.Table("MultiPage")!.OwnedMap, db.Image.PageCount, out _)!.Count);
         Assert.True(UsageMaps.Pages(new PageSource(db.Cache), FormatDescriptor.Jet4Family, db.Table("FourPage")!.OwnedMap, db.Image.PageCount, out _)!.Count > 3);
         (int, int)[] mpPairs = ReadIntPairs(db, "SELECT A.ID, B.ID FROM MultiPage AS A INNER JOIN MultiPage AS B ON A.K < B.K WHERE A.ID + 1 = B.ID", ResultKind.Snapshot);
         Assert.Equal(Enumerable.Range(1, 23).Select(i => (i, i + 1)).ToArray(), mpPairs);
-        AssertRowOrderRefused(db, "SELECT A.ID, B.ID FROM FourPage AS A INNER JOIN FourPage AS B ON A.K < B.K WHERE A.ID + 1 = B.ID", ResultKind.Snapshot);
-        // 2. Dynaset stays refused.
-        AssertRowOrderRefused(db, "SELECT A.ID, B.ID FROM L AS A INNER JOIN L AS B ON A.K < B.K WHERE A.ID + 1 = B.ID", ResultKind.Dynaset);
-        // 3. Non-invariant WHERE (multiple matches per outer row where (A,B) != (B,A) order) stays refused.
-        AssertRowOrderRefused(db, "SELECT A.ID, B.ID FROM L AS A INNER JOIN L AS B ON A.K < B.K WHERE A.ID < B.ID", ResultKind.Snapshot);
-        // 4. Arbitrary WHERE outside the recorded A.<pk> + 1 = B.<pk> shape stays refused even if order-invariant under physical scan
-        //    (e.g. non-monotonic secondary index IX_K counterexample from Gate 4 Finding 1).
-        AssertRowOrderRefused(db, "SELECT A.ID, B.ID FROM L AS A INNER JOIN L AS B ON A.K < B.K WHERE (A.ID = 1 AND B.ID = 2) OR (A.ID = 3 AND B.ID = 4)", ResultKind.Snapshot);
-        // 5. Derived-table wrapping (tied outer ORDER BY -> unordered derived table) and derived cursor (rs.Sort) stay refused.
-        AssertRowOrderRefused(db, "SELECT Sub.AID, Sub.BID FROM (SELECT 1 AS G, A.ID AS AID, B.ID AS BID FROM L AS A INNER JOIN L AS B ON A.K < B.K WHERE A.ID + 1 = B.ID) AS Sub ORDER BY Sub.G", ResultKind.Snapshot);
+        AssertPairMultiset(db, "SELECT A.ID, B.ID FROM FourPage AS A INNER JOIN FourPage AS B ON A.K < B.K WHERE A.ID + 1 = B.ID", ResultKind.Snapshot, Enumerable.Range(1, 29).Select(i => (i, i + 1)).ToArray());
+        // 2. Dynaset succeeds with exact multiset.
+        (int, int)[] expectedLPairs = ReadIntPairs(db, "SELECT A.ID, B.ID FROM L AS A INNER JOIN L AS B ON A.K < B.K WHERE A.ID + 1 = B.ID", ResultKind.Snapshot);
+        AssertPairMultiset(db, "SELECT A.ID, B.ID FROM L AS A INNER JOIN L AS B ON A.K < B.K WHERE A.ID + 1 = B.ID", ResultKind.Dynaset, expectedLPairs);
+        // 3. Non-invariant WHERE (A.ID < B.ID) succeeds with exact pair count.
+        Assert.True(ReadIntPairs(db, "SELECT A.ID, B.ID FROM L AS A INNER JOIN L AS B ON A.K < B.K WHERE A.ID < B.ID", ResultKind.Snapshot).Length > expectedLPairs.Length);
+        // 4. Arbitrary WHERE succeeds with exact 2 pairs {(1,2), (3,4)}.
+        AssertPairMultiset(db, "SELECT A.ID, B.ID FROM L AS A INNER JOIN L AS B ON A.K < B.K WHERE (A.ID = 1 AND B.ID = 2) OR (A.ID = 3 AND B.ID = 4)", ResultKind.Snapshot, [(1, 2), (3, 4)]);
+        // 5. Derived-table wrapping and derived cursor succeed with exact multiset.
+        AssertPairMultiset(db, "SELECT Sub.AID, Sub.BID FROM (SELECT 1 AS G, A.ID AS AID, B.ID AS BID FROM L AS A INNER JOIN L AS B ON A.K < B.K WHERE A.ID + 1 = B.ID) AS Sub ORDER BY Sub.G", ResultKind.Snapshot, expectedLPairs);
         using (BoundSelect derivedPlan = Prepare(db, "SELECT A.ID, B.ID FROM L AS A INNER JOIN L AS B ON A.K < B.K WHERE A.ID + 1 = B.ID"))
         {
             using SelectCursor? derivedCur = SelectCursor.Open(derivedPlan, db, ResultKind.Snapshot, parameters: null, out SqlFailure? derivedOpenFail, derived: true);
             Assert.Null(derivedOpenFail);
             Assert.NotNull(derivedCur);
-            Assert.False(derivedCur!.Read(0, out _, out SqlFailure? derivedReadFail));
-            Assert.Equal("NotModelled.RowOrder", derivedReadFail?.NotModelled);
+            var derivedPairs = new List<(int, int)>();
+            while (!derivedCur!.Eof)
+            {
+                Assert.True(derivedCur.Read(0, out NativeVariant v0, out SqlFailure? f0), f0?.ToString());
+                Assert.True(derivedCur.Read(1, out NativeVariant v1, out SqlFailure? f1), f1?.ToString());
+                derivedPairs.Add(((int)v0.Int64, (int)v1.Int64));
+                derivedCur.MoveNext();
+            }
+            Assert.Equal(expectedLPairs.Order().ToArray(), derivedPairs.Order().ToArray());
         }
-        // 6. Distinct base tables stay refused.
-        AssertRowOrderRefused(db, "SELECT A.ID, B.ID FROM L AS A INNER JOIN L2 AS B ON A.K < B.K WHERE A.ID + 1 = B.ID", ResultKind.Snapshot);
-        // 7. Table without single Long PK stays refused.
-        AssertRowOrderRefused(db, "SELECT A.ID, B.ID FROM NoPk AS A INNER JOIN NoPk AS B ON A.K < B.K WHERE A.ID + 1 = B.ID", ResultKind.Snapshot);
-        // 8. Non-'<' operator (e.g. '>') and reversed operands ('B.K < A.K') stay refused even when WHERE matches A.ID + 1 = B.ID and >= 2 rows match.
+        // 6. Distinct base tables succeed with exact multiset.
+        AssertPairMultiset(db, "SELECT A.ID, B.ID FROM L AS A INNER JOIN L2 AS B ON A.K < B.K WHERE A.ID + 1 = B.ID", ResultKind.Snapshot, expectedLPairs);
+        // 7. Table without single Long PK succeeds with exact multiset.
+        AssertPairMultiset(db, "SELECT A.ID, B.ID FROM NoPk AS A INNER JOIN NoPk AS B ON A.K < B.K WHERE A.ID + 1 = B.ID", ResultKind.Snapshot, expectedLPairs);
+        // 8. Non-'<' operator ('>') and reversed operands ('B.K < A.K') succeed with exact 4 pairs {(1,2)..(4,5)}.
         Assert.True(ActionExecutor.Execute("CREATE TABLE LDesc (ID LONG CONSTRAINT PK_LD PRIMARY KEY, K TEXT(255))", db).Succeeded);
         for (int i = 1; i <= 5; i++)
         {
             string k = ((char)('e' - i + 1)).ToString();
             Assert.True(ActionExecutor.Execute($"INSERT INTO LDesc VALUES ({i}, '{k}')", db).Succeeded);
         }
-        AssertRowOrderRefused(db, "SELECT A.ID, B.ID FROM LDesc AS A INNER JOIN LDesc AS B ON A.K > B.K WHERE A.ID + 1 = B.ID", ResultKind.Snapshot);
-        AssertRowOrderRefused(db, "SELECT A.ID, B.ID FROM LDesc AS A INNER JOIN LDesc AS B ON B.K < A.K WHERE A.ID + 1 = B.ID", ResultKind.Snapshot);
-        // 9. Table whose intra-page PK order diverges from physical RowId order stays refused
-        //    (evidence/r-q112-ready-gate/len-series-sharp-s-owned-map-and-order-accdb records inter-page non-monotonic
-        //    OwnedMap {65, 66, 71} with strictly ascending PK within each page, not intra-page reverse PK).
+        (int, int)[] expectedFour = [(1, 2), (2, 3), (3, 4), (4, 5)];
+        AssertPairMultiset(db, "SELECT A.ID, B.ID FROM LDesc AS A INNER JOIN LDesc AS B ON A.K > B.K WHERE A.ID + 1 = B.ID", ResultKind.Snapshot, expectedFour);
+        AssertPairMultiset(db, "SELECT A.ID, B.ID FROM LDesc AS A INNER JOIN LDesc AS B ON B.K < A.K WHERE A.ID + 1 = B.ID", ResultKind.Snapshot, expectedFour);
+        // 9. Table whose intra-page PK order diverges from physical RowId order succeeds with exact 4 pairs.
         Assert.True(ActionExecutor.Execute("CREATE TABLE RevPk (ID LONG CONSTRAINT PK_RP PRIMARY KEY, K TEXT(255))", db).Succeeded);
         Assert.True(ActionExecutor.Execute("INSERT INTO RevPk VALUES (5, 'e')", db).Succeeded);
         Assert.True(ActionExecutor.Execute("INSERT INTO RevPk VALUES (4, 'd')", db).Succeeded);
         Assert.True(ActionExecutor.Execute("INSERT INTO RevPk VALUES (3, 'c')", db).Succeeded);
         Assert.True(ActionExecutor.Execute("INSERT INTO RevPk VALUES (2, 'b')", db).Succeeded);
         Assert.True(ActionExecutor.Execute("INSERT INTO RevPk VALUES (1, 'a')", db).Succeeded);
-        AssertRowOrderRefused(db, "SELECT A.ID, B.ID FROM RevPk AS A INNER JOIN RevPk AS B ON A.K < B.K WHERE A.ID + 1 = B.ID", ResultKind.Snapshot);
+        AssertPairMultiset(db, "SELECT A.ID, B.ID FROM RevPk AS A INNER JOIN RevPk AS B ON A.K < B.K WHERE A.ID + 1 = B.ID", ResultKind.Snapshot, expectedFour);
     }
 
     [Theory]
@@ -602,24 +610,10 @@ public sealed class Wave199SortCollationAndMemoDdlTests
         return list;
     }
 
-    private static void AssertRowOrderRefused(ISqlDatabase db, string sql, ResultKind kind)
+    private static void AssertPairMultiset(ISqlDatabase db, string sql, ResultKind kind, (int, int)[] expected)
     {
-        using BoundSelect plan = Prepare(db, sql);
-        using SelectCursor? cur = SelectCursor.Open(plan, db, kind, parameters: null, out SqlFailure? openFail);
-        Assert.Null(openFail);
-        Assert.NotNull(cur);
-        bool sawRowOrder = false;
-        while (!cur!.Eof)
-        {
-            if (!cur.Read(0, out _, out SqlFailure? readFail))
-            {
-                Assert.Equal("NotModelled.RowOrder", readFail?.NotModelled);
-                sawRowOrder = true;
-                break;
-            }
-            cur.MoveNext();
-        }
-        Assert.True(sawRowOrder, $"Expected NotModelled.RowOrder for: {sql}");
+        (int, int)[] actual = ReadIntPairs(db, sql, kind);
+        Assert.Equal(expected.Order().ToArray(), actual.Order().ToArray());
     }
 
     private static void AssertOpenNotModelled(ISqlDatabase db, string sql, string expectedNotModelled, ResultKind kind = ResultKind.Snapshot)

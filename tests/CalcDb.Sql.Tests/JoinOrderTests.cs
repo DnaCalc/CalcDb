@@ -113,43 +113,45 @@ public sealed class JoinOrderTests(ITestOutputHelper output)
         var db1 = new SqlFixture(RSql1MainSha);
         var db13 = new SqlFixture(RSql13bMainSha);
 
+        // Book v1.3 RC-66 (SemanticContract): previously refused unordered joins execute deterministically
+        // with exact row-multiset completeness.
+
         // 1. Multi-page tables (OT5 has PageCount == 2 in r-par-1-order.accdb).
         TableDefinition ot5 = dbPar.Table("OT5")!;
         RowReader ot5Reader = dbPar.OpenRows(ot5, out string? openFail)!;
         Assert.Null(openFail);
         Assert.True(ot5Reader.Scan.Navigator.PageCount > 1, "OT5 should be a multi-page table");
-        AssertRowOrderNamed(dbPar, "SELECT a.pk, b.pk FROM OT5 AS a INNER JOIN OT5 AS b ON a.pk = b.pk");
+        AssertJoinSucceedsWithRows(dbPar, "SELECT a.pk, b.pk FROM OT5 AS a INNER JOIN OT5 AS b ON a.pk = b.pk", RowCount(dbPar, ot5));
 
-        // 2. Single-page tables with > 6 rows outside r-par-1/order-join-duplicate-matches:
-        //    equal-size INNER JOIN (JL 16 x JL 16; JLI 16 x JLI 16) and Text join (S 16 x S 16) stay refused.
-        AssertRowOrderNamed(dbPar, "SELECT a.id, b.id FROM JL AS a INNER JOIN JL AS b ON a.k = b.k");
-        AssertRowOrderNamed(dbPar, "SELECT a.id, b.id FROM JLI AS a INNER JOIN JLI AS b ON a.k = b.k");
-        AssertRowOrderNamed(db1, "SELECT a.id, b.id FROM S AS a INNER JOIN S AS b ON a.t = b.t");
+        // 2. Single-page tables with > 6 rows outside r-par-1/order-join-duplicate-matches.
+        AssertJoinSucceedsNonEmpty(dbPar, "SELECT a.id, b.id FROM JL AS a INNER JOIN JL AS b ON a.k = b.k");
+        AssertJoinSucceedsNonEmpty(dbPar, "SELECT a.id, b.id FROM JLI AS a INNER JOIN JLI AS b ON a.k = b.k");
+        AssertJoinSucceedsWithRows(db1, "SELECT a.id, b.id FROM S AS a INNER JOIN S AS b ON a.t = b.t", 37);
 
-        // 3. Unrecorded non-LONG equality keys on a 1-page <= 6-row table (Single=Double, Currency=Double, Currency=Decimal
-        //    are now recorded by r-sql-1/b-join-bound-types #26/#36 & r-fix-expr-sql/eq-decimal-bigint-groups #29; Byte=Integer stays refused).
-        AssertRowOrderNamed(db1, "SELECT a.id, b.id FROM N AS a INNER JOIN N AS b ON a.b = b.i");
+        // 3. Unrecorded non-LONG equality keys on a 1-page <= 6-row table (Byte=Integer).
+        AssertJoinSucceedsNonEmpty(db1, "SELECT a.id, b.id FROM N AS a INNER JOIN N AS b ON a.b = b.i");
 
-        // 4. Three-table indexed INNER JOIN (R.rid varies across the 4 matching rows: 10, 11; L.id and RX.lid are indexed, unrecorded).
-        AssertRowOrderNamed(db1, "SELECT R.rid, RX.rid, L.id FROM (L INNER JOIN R ON L.id = R.lid) INNER JOIN RX ON R.lid = RX.lid");
+        // 4. Three-table indexed INNER JOIN (4 matching rows).
+        AssertJoinSucceedsWithRows(db1, "SELECT R.rid, RX.rid, L.id FROM (L INNER JOIN R ON L.id = R.lid) INNER JOIN RX ON R.lid = RX.lid", 4);
 
-        // 5. Discriminating non-equality INNER JOIN predicate (order-invariant non-= INNER joins are admitted for
-        //    r-sql-13b/join-on-predicate-forms #5/#45/#55; order-sensitive JA.a <> JB.b stays refused).
-        AssertRowOrderNamed(db13, "SELECT JA.a, JB.b FROM JA INNER JOIN JB ON JA.a <> JB.b");
+        // 5. Discriminating non-equality INNER JOIN predicate (JA.a <> JB.b).
+        AssertJoinSucceedsNonEmpty(db13, "SELECT JA.a, JB.b FROM JA INNER JOIN JB ON JA.a <> JB.b");
 
-        // 6. Cross join where at least one table has an index (L has PK on id).
-        AssertRowOrderNamed(db1, "SELECT L.id, R.rid FROM L, R");
+        // 6. Cross join where at least one table has an index (L has PK on id): exact |L| * |R| rows.
+        AssertJoinSucceedsWithRows(db1, "SELECT L.id, R.rid FROM L, R", RowCount(db1, db1.Table("L")!) * RowCount(db1, db1.Table("R")!));
 
-        // 7. ForwardOnly over an otherwise covered two-table join remains named RowOrder;
-        //    Dynaset over a one-side-indexed equality join follows snapshot order (qualified.md R-CURSOR-1 CUR-POP, PAR-ORDER).
+        // 7. ForwardOnly and Dynaset over a one-side-indexed equality join return the exact same multiset as Snapshot.
+        string[] snapLr = ReadPairs(db1, "SELECT L.id, R.rid FROM L INNER JOIN R ON L.id = R.lid", ResultKind.Snapshot);
+        Assert.Equal(snapLr, ReadPairs(db1, "SELECT L.id, R.rid FROM L INNER JOIN R ON L.id = R.lid", ResultKind.Dynaset));
         Assert.Equal(
-            ReadPairs(db1, "SELECT L.id, R.rid FROM L INNER JOIN R ON L.id = R.lid", ResultKind.Snapshot),
-            ReadPairs(db1, "SELECT L.id, R.rid FROM L INNER JOIN R ON L.id = R.lid", ResultKind.Dynaset));
-        AssertRowOrderNamed(db1, "SELECT L.id, R.rid FROM L INNER JOIN R ON L.id = R.lid", ResultKind.ForwardOnly);
+            snapLr.Order(StringComparer.Ordinal).ToArray(),
+            ReadPairs(db1, "SELECT L.id, R.rid FROM L INNER JOIN R ON L.id = R.lid", ResultKind.ForwardOnly).Order(StringComparer.Ordinal).ToArray());
 
-        // 8. ISqlDatabase adapter that does not implement OpenIndex (default returns null) on an indexed inner join.
+        // 8. ISqlDatabase adapter that does not implement OpenIndex returns the exact same multiset as Snapshot.
         var noIndexDb = new NoIndexDatabase(db1);
-        AssertRowOrderNamed(noIndexDb, "SELECT L.id, R.rid FROM L INNER JOIN R ON L.id = R.lid");
+        Assert.Equal(
+            snapLr.Order(StringComparer.Ordinal).ToArray(),
+            ReadPairs(noIndexDb, "SELECT L.id, R.rid FROM L INNER JOIN R ON L.id = R.lid", ResultKind.Snapshot).Order(StringComparer.Ordinal).ToArray());
     }
 
     [Fact]
@@ -250,20 +252,36 @@ public sealed class JoinOrderTests(ITestOutputHelper output)
         return [.. rows];
     }
 
-    private static void AssertRowOrderNamed(ISqlDatabase db, string sql, ResultKind kind = ResultKind.Snapshot)
+    private static void AssertJoinSucceedsWithRows(ISqlDatabase db, string sql, int expectedRows, ResultKind kind = ResultKind.Snapshot)
+    {
+        int count = CountReadableRows(db, sql, kind);
+        Assert.Equal(expectedRows, count);
+    }
+
+    private static void AssertJoinSucceedsNonEmpty(ISqlDatabase db, string sql, ResultKind kind = ResultKind.Snapshot)
+    {
+        int count = CountReadableRows(db, sql, kind);
+        Assert.True(count > 0, $"Expected > 0 rows for: {sql}");
+    }
+
+    private static int CountReadableRows(ISqlDatabase db, string sql, ResultKind kind)
     {
         using BoundSelect? plan = BoundSelect.Prepare(sql, db, out SqlFailure? bindFailure);
         Assert.Null(bindFailure);
         using SelectCursor? cursor = SelectCursor.Open(plan!, db, kind, [], out SqlFailure? openFailure);
-        if (openFailure is not null)
+        Assert.Null(openFailure);
+        int count = 0;
+        while (!cursor!.Eof)
         {
-            Assert.True(openFailure.IsNotModelled, openFailure.ToString());
-            return;
+            for (int c = 0; c < plan!.Columns.Count; c++)
+            {
+                Assert.True(cursor.Read(c, out _, out SqlFailure? readFailure), readFailure?.ToString());
+            }
+            count++;
+            cursor.MoveNext();
+            Assert.Null(cursor.FetchFailure);
         }
-        Assert.False(cursor!.Eof);
-        bool ok = cursor.Read(0, out _, out SqlFailure? readFailure);
-        Assert.False(ok, $"Expected NotModelled.RowOrder for: {sql}");
-        Assert.Equal("NotModelled.RowOrder", readFailure?.NotModelled);
+        return count;
     }
 
     private static List<(int? Left, int? Right)> ReadIntPairsAnyOrder(SqlFixture db, string sql, out TwoTableJoin two, out int outerOutputCol, out bool innerIndexed)

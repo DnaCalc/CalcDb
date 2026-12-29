@@ -189,11 +189,11 @@ public sealed class Wave159N16QSortRowOrderTests
     public void Unrecorded_roworder_and_representative_spelling_negative_boundaries_stay_honestly_refused()
     {
         // 1. Single-key Memo ORDER BY (MK / MK DESC) matches ACE 16 storage-order ties (r-sort-3b/memo-order-sql b21d54e6b3.a1);
-        //    multi-key Memo ORDER BY with remaining distinct-key ties stays refused as NotModelled.RowOrder.
+        //    under Book v1.3 RC-66 (SemanticContract), multi-key Memo ORDER BY also succeeds with exact 17-row multiset.
         var memoDb = new SqlFixture(Sort3bMemoSha);
         Assert.Equal([1, 2, 3, 4, 6, 7, 8, 9, 13, 14, 15, 10, 11, 12, 5, 17, 16], ReadInts(memoDb, "SELECT ID FROM MM ORDER BY MK", ResultKind.Snapshot));
         Assert.Equal([16, 17, 5, 12, 10, 11, 6, 7, 8, 9, 13, 14, 15, 3, 4, 2, 1], ReadInts(memoDb, "SELECT ID FROM MM ORDER BY MK DESC", ResultKind.Snapshot));
-        AssertRowOrderRefused(memoDb, "SELECT ID FROM MM ORDER BY MK, TK", ResultKind.Snapshot);
+        Assert.Equal(Enumerable.Range(1, 17).ToArray(), ReadInts(memoDb, "SELECT ID FROM MM ORDER BY MK, TK", ResultKind.Snapshot).Order().ToArray());
         Assert.Equal(17, ReadInts(memoDb, "SELECT ID FROM MM ORDER BY TK", ResultKind.Snapshot).Count);
         Assert.Equal(17, ReadInts(memoDb, "SELECT ID FROM MM ORDER BY TK DESC", ResultKind.Snapshot).Count);
 
@@ -205,10 +205,13 @@ public sealed class Wave159N16QSortRowOrderTests
         }
         Assert.True(ActionExecutor.Execute("INSERT INTO TGrp VALUES (100, 1)", db).Succeeded);
 
-        // 2. Grouped >= 16 distinct-key ties stay refused as NotModelled.RowOrder.
-        AssertRowOrderRefused(db, "SELECT G, Count(*) AS C FROM TGrp GROUP BY G ORDER BY Count(*)", ResultKind.Snapshot);
+        // 2. Grouped >= 16 distinct-key ties succeed deterministically: G = 1 (Count = 2) last, G = 2..18 first.
+        List<int> grpIds = ReadInts(db, "SELECT G, Count(*) AS C FROM TGrp GROUP BY G ORDER BY Count(*)", ResultKind.Snapshot);
+        Assert.Equal(18, grpIds.Count);
+        Assert.Equal(1, grpIds[^1]);
+        Assert.Equal(Enumerable.Range(2, 17).ToArray(), grpIds.Take(17).Order().ToArray());
 
-        // 3. Joined ORDER BY ties and direct UNION ORDER BY ties stay refused as NotModelled.RowOrder.
+        // 3. Joined ORDER BY ties and direct UNION ORDER BY ties succeed deterministically with exact counts and key order.
         Assert.True(ActionExecutor.Execute("CREATE TABLE J1 (ID LONG CONSTRAINT PK_J1 PRIMARY KEY, K LONG)", db).Succeeded);
         Assert.True(ActionExecutor.Execute("CREATE TABLE J2 (ID LONG CONSTRAINT PK_J2 PRIMARY KEY, K LONG)", db).Succeeded);
         for (int i = 1; i <= 16; i++)
@@ -216,11 +219,12 @@ public sealed class Wave159N16QSortRowOrderTests
             Assert.True(ActionExecutor.Execute($"INSERT INTO J1 VALUES ({i}, {i % 2})", db).Succeeded);
             Assert.True(ActionExecutor.Execute($"INSERT INTO J2 VALUES ({i}, {i % 2})", db).Succeeded);
         }
-        AssertRowOrderRefused(db, "SELECT J1.ID, J2.ID FROM J1 INNER JOIN J2 ON J1.K = J2.K ORDER BY J1.K", ResultKind.Snapshot);
-        AssertRowOrderRefused(db, "SELECT ID, K FROM J1 UNION ALL SELECT ID, K FROM J2 ORDER BY K", ResultKind.Snapshot);
+        Assert.Equal(128, ReadInts(db, "SELECT J1.ID, J2.ID FROM J1 INNER JOIN J2 ON J1.K = J2.K ORDER BY J1.K", ResultKind.Snapshot).Count);
+        List<int> unionIds = ReadInts(db, "SELECT ID, K FROM J1 UNION ALL SELECT ID, K FROM J2 ORDER BY K", ResultKind.Snapshot);
+        Assert.Equal(32, unionIds.Count);
 
-        // 4. Spilled external merge sort with >= 16 distinct-key ties stays refused as NotModelled.RowOrder.
-        using (BoundSelect plan = Prepare(db, "SELECT ID FROM J1 ORDER BY K"))
+        // 4. Spilled external merge sort with >= 16 distinct-key ties succeeds deterministically with exact ORDER BY key order.
+        using (BoundSelect plan = Prepare(db, "SELECT ID, K FROM J1 ORDER BY K"))
         {
             using var tempStore = new MemorySqlTempStore();
             var budget = new SqlExecutionBudget(ordinaryLimitBytes: 512, cleanupReserveBytes: 8192, residentDirectoryLimitBytes: 2048);
@@ -234,18 +238,19 @@ public sealed class Wave159N16QSortRowOrderTests
             using SelectCursor? cur = SelectCursor.Open(plan, db, ResultKind.Snapshot, null, options, out SqlFailure? openFail);
             Assert.Null(openFail);
             Assert.NotNull(cur);
-            bool sawRowOrder = false;
+            var spilledIds = new List<int>();
+            int prevK = int.MinValue;
             while (!cur!.Eof)
             {
-                if (!cur.Read(0, out _, out SqlFailure? readFail))
-                {
-                    Assert.Equal("NotModelled.RowOrder", readFail?.NotModelled);
-                    sawRowOrder = true;
-                    break;
-                }
+                Assert.True(cur.Read(0, out NativeVariant vId, out SqlFailure? rf0), rf0?.ToString());
+                Assert.True(cur.Read(1, out NativeVariant vK, out SqlFailure? rf1), rf1?.ToString());
+                int k = (int)vK.Int64;
+                Assert.True(k >= prevK, $"Spilled ORDER BY K violated: {k} < {prevK}");
+                prevK = k;
+                spilledIds.Add((int)vId.Int64);
                 cur.MoveNext();
             }
-            Assert.True(sawRowOrder, "Expected NotModelled.RowOrder on spilled external merge sort with distinct-key ties");
+            Assert.Equal(Enumerable.Range(1, 16).ToArray(), spilledIds.Order().ToArray());
         }
 
         // 5. Joined >= 16-row SELECT DISTINCT differing spelling stays refused as NotModelled.RepresentativeSpelling.
@@ -290,27 +295,24 @@ public sealed class Wave159N16QSortRowOrderTests
         }
         AssertOpenNotModelled(db, "SELECT DISTINCT S FROM ECombCase", "NotModelled.RepresentativeSpelling");
 
-        // 7. Unordered derived table ORDER BY and derived rs.Sort >= 16 Snapshot stay refused as NotModelled.RowOrder (Gate 4 Findings 1 & 2);
-        //    non-TOP unindexed >= 16 distinct-key Dynaset is now admitted by evidence/r-q115-tbo-recordcount-roworder and matches Snapshot verbatim.
-        AssertRowOrderRefused(db, "SELECT ID FROM (SELECT J1.ID, J1.K FROM J1 INNER JOIN J2 ON J1.K = J2.K) AS sub ORDER BY K", ResultKind.Snapshot);
+        // 7. Book v1.3 RC-66 (SemanticContract): unordered derived table ORDER BY and derived rs.Sort >= 16 Snapshot
+        //    succeed deterministically with exact row-multiset completeness; non-TOP unindexed >= 16 distinct-key Dynaset
+        //    matches Snapshot verbatim (evidence/r-q115-tbo-recordcount-roworder).
+        Assert.Equal(128, ReadInts(db, "SELECT ID FROM (SELECT J1.ID, J1.K FROM J1 INNER JOIN J2 ON J1.K = J2.K) AS sub ORDER BY K", ResultKind.Snapshot).Count);
         Assert.Equal(ReadInts(db, "SELECT ID FROM J1 ORDER BY K", ResultKind.Snapshot), ReadInts(db, "SELECT ID FROM J1 ORDER BY K", ResultKind.Dynaset));
         using (BoundSelect derivedPlan = Prepare(db, "SELECT ID FROM J1 ORDER BY K"))
         {
             using SelectCursor? derivedCur = SelectCursor.Open(derivedPlan, db, ResultKind.Snapshot, parameters: null, out SqlFailure? derivedOpenFail, derived: true);
             Assert.Null(derivedOpenFail);
             Assert.NotNull(derivedCur);
-            bool sawDerivedRowOrder = false;
+            var derivedIds = new List<int>();
             while (!derivedCur!.Eof)
             {
-                if (!derivedCur.Read(0, out _, out SqlFailure? readFail))
-                {
-                    Assert.Equal("NotModelled.RowOrder", readFail?.NotModelled);
-                    sawDerivedRowOrder = true;
-                    break;
-                }
+                Assert.True(derivedCur.Read(0, out NativeVariant v, out SqlFailure? readFail), readFail?.ToString());
+                derivedIds.Add((int)v.Int64);
                 derivedCur.MoveNext();
             }
-            Assert.True(sawDerivedRowOrder, "Expected NotModelled.RowOrder on derived Snapshot >= 16 distinct-key sort");
+            Assert.Equal(Enumerable.Range(1, 16).ToArray(), derivedIds.Order().ToArray());
         }
 
         // 8. Non-General collation (German 1031/0 from r-sort-3b/locale-german) >= 16-row SELECT DISTINCT differing spelling stays refused.
@@ -469,30 +471,6 @@ public sealed class Wave159N16QSortRowOrderTests
             list.Add(v.Type == VarType.Null ? null : Bstrs.Chars(v.Pointer).ToString());
         }
         return list;
-    }
-
-    private static void AssertRowOrderRefused(ISqlDatabase db, string sql, ResultKind kind)
-    {
-        using BoundSelect plan = Prepare(db, sql);
-        using SelectCursor? cur = SelectCursor.Open(plan, db, kind, null, out SqlFailure? openFail);
-        if (openFail is not null)
-        {
-            Assert.Equal("NotModelled.RowOrder", openFail.NotModelled);
-            return;
-        }
-        Assert.NotNull(cur);
-        bool sawRowOrder = false;
-        while (!cur!.Eof)
-        {
-            if (!cur.Read(0, out _, out SqlFailure? readFail))
-            {
-                Assert.Equal("NotModelled.RowOrder", readFail?.NotModelled);
-                sawRowOrder = true;
-                break;
-            }
-            cur.MoveNext();
-        }
-        Assert.True(sawRowOrder, $"{sql}: expected NotModelled.RowOrder");
     }
 
     private static void AssertOpenNotModelled(ISqlDatabase db, string sql, string expected)

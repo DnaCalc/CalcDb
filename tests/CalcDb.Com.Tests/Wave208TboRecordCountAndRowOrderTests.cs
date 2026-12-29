@@ -202,16 +202,44 @@ public sealed unsafe class Wave208TboRecordCountAndRowOrderTests : IDisposable
             "OpenRecordset",
             "SELECT Shareholders.Name, Holdings.NoOfShares FROM Holdings RIGHT JOIN Shareholders ON Holdings.ShareholderCode = Shareholders.Code ORDER BY Holdings.NoOfShares DESC",
             DbOpenSnapshot)));
-        Assert.True(Ok(Get(rj, "RecordCount")).Scalar.Int64 > 0);
+        int rjCount = IntValue(Ok(Get(rj, "RecordCount")));
+        Assert.True(rjCount > 0);
         Ok(Method(rj, "Close"));
 
-        // RIGHT JOIN ... ORDER BY with tied rows stays refused as NotModelled.RowOrder.
+        // Book v1.3 RC-66 (SemanticContract): RIGHT JOIN ... ORDER BY with tied rows now succeeds on Dynaset,
+        // returning exact row count and monotonically descending NoOfShares (Null last).
         SelectRecordsetObject rjTies = Recover<SelectRecordsetObject>(Ok(Method(
             db,
             "OpenRecordset",
             "SELECT Shareholders.Name, Holdings.NoOfShares FROM Holdings RIGHT JOIN Shareholders ON Holdings.ShareholderCode = Shareholders.Code ORDER BY Holdings.NoOfShares DESC",
             DbOpenDynaset)));
-        AssertNotModelled(Method(rjTies, "GetRows", 25), "NotModelled.RowOrder");
+        int rjDynCount = IntValue(Ok(Get(rjTies, "RecordCount")));
+        Assert.Equal(rjCount, rjDynCount);
+        DispatchObject rjFields = Recover<DispatchObject>(Ok(Get(rjTies, "Fields")));
+        DispatchObject fShares = Recover<DispatchObject>(Ok(Get(rjFields, "Item", 1)));
+        bool sawNull = false;
+        long prevShares = long.MaxValue;
+        int seenRows = 0;
+        while (!BoolValue(Ok(Get(rjTies, "EOF"))))
+        {
+            CallResult valRes = Ok(Get(fShares, "Value"));
+            NativeVariant v = valRes.HasScalar ? valRes.Scalar : *valRes.Value!.Pointer;
+            if ((VarType)v.Vt == VarType.Null)
+            {
+                sawNull = true;
+            }
+            else
+            {
+                Assert.False(sawNull, "NULL must appear after non-NULL values under ORDER BY DESC");
+                long cur = (VarType)v.Vt == VarType.R8 ? (long)v.Double : v.Int64;
+                Assert.True(cur <= prevShares, $"Expected DESC order: {cur} <= {prevShares}");
+                prevShares = cur;
+            }
+            valRes.ReleaseUntaken();
+            seenRows++;
+            Ok(Method(rjTies, "MoveNext"));
+        }
+        Assert.Equal(rjCount, seenRows);
         Ok(Method(rjTies, "Close"));
 
         // Jet 4 MDB LEFT JOIN ... ORDER BY without WHERE is eager full (evidence/r-q117-dao-count-and-positions/join-union-pivot-mdb).

@@ -142,39 +142,43 @@ public sealed class Wave175TwoWayJoinAndAdoTxnDdlTests
         ExecSqlOk(db, "INSERT INTO DOut VALUES (1)");
         ExecSqlOk(db, "CREATE TABLE OutTbl (Id LONG)");
 
-        // 1. Standalone SELECT refuses NotModelled.RowOrder.
-        AssertSelectReadRefusesRowOrder(
+        // Book v1.3 RC-66 (SemanticContract): 2-way comma-join SELECT, SELECT ... INTO, and INSERT ... SELECT
+        // execute deterministically with exact row-multiset counts on both ACCDB and Jet 4 MDB.
+
+        // 1. Standalone SELECT returns exact 20 rows (0..19).
+        AssertSelectReadReturnsCount(
             db,
             "SELECT a.N * 10 + b.N + 1 FROM D AS a, D AS b WHERE (a.N * 10 + b.N) < 20",
-            ResultKind.Snapshot);
+            ResultKind.Snapshot,
+            20);
 
-        // 2. SELECT ... INTO refuses NotModelled.RowOrder.
+        // 2. SELECT ... INTO succeeds with exact 20 rows.
         ActionOutcome mk = ActionExecutor.Execute(
             "SELECT a.N * 10 + b.N + 1 AS Id INTO MkOut2 FROM D AS a, D AS b WHERE (a.N * 10 + b.N) < 20",
             db,
             DbFailOnError);
-        Assert.False(mk.Succeeded);
-        Assert.Equal("NotModelled.RowOrder", mk.Failure?.NotModelled);
+        Assert.True(mk.Succeeded, mk.Failure?.ToString());
+        Assert.Equal(20, mk.RecordsAffected);
 
-        // 3. Unrecorded 2-way INSERT ... SELECT shapes refuse NotModelled.RowOrder.
-        string[] refusedInserts =
+        // 3. Previously refused 2-way INSERT ... SELECT shapes succeed with exact row counts.
+        (string Sql, int ExpectedRows)[] insertCases =
         [
-            "INSERT INTO OutTbl (Id) SELECT a.N * 10 + b.N + 1 FROM D AS a, D AS b WHERE (a.N * 10 + b.N) <= 20",
-            "INSERT INTO OutTbl (Id) SELECT a.N * 10 + b.N + 1 FROM D AS a, D AS b WHERE (a.N * 10 + b.N) > 20",
-            "INSERT INTO OutTbl (Id) SELECT a.N * 10 + b.N + 1 FROM D AS a, D AS b WHERE (a.N * 10 - b.N) < 20",
-            "INSERT INTO OutTbl (Id) SELECT a.N * 10 + b.N + 1 FROM D AS a, D2 AS b WHERE (a.N * 10 + b.N) < 20",
-            "INSERT INTO OutTbl (Id) SELECT a.N * 10 + b.N + 1 FROM DUnidx AS a, DUnidx AS b WHERE (a.N * 10 + b.N) < 20",
-            "INSERT INTO OutTbl (Id) SELECT a.N * 10 + b.N + 1 FROM DOut AS a, DOut AS b WHERE (a.N * 10 + b.N) < 20",
-            "INSERT INTO OutTbl (Id) SELECT a.N * 10 + b.N + 1 FROM D11 AS a, D11 AS b WHERE (a.N * 10 + b.N) < 20",
+            ("INSERT INTO OutTbl (Id) SELECT a.N * 10 + b.N + 1 FROM D AS a, D AS b WHERE (a.N * 10 + b.N) <= 20", 21),
+            ("INSERT INTO OutTbl (Id) SELECT a.N * 10 + b.N + 1 FROM D AS a, D AS b WHERE (a.N * 10 + b.N) > 20", 79),
+            ("INSERT INTO OutTbl (Id) SELECT a.N * 10 + b.N + 1 FROM D AS a, D AS b WHERE (a.N * 10 - b.N) < 20", 29),
+            ("INSERT INTO OutTbl (Id) SELECT a.N * 10 + b.N + 1 FROM D AS a, D2 AS b WHERE (a.N * 10 + b.N) < 20", 20),
+            ("INSERT INTO OutTbl (Id) SELECT a.N * 10 + b.N + 1 FROM DUnidx AS a, DUnidx AS b WHERE (a.N * 10 + b.N) < 20", 20),
+            ("INSERT INTO OutTbl (Id) SELECT a.N * 10 + b.N + 1 FROM DOut AS a, DOut AS b WHERE (a.N * 10 + b.N) < 20", 6),
+            ("INSERT INTO OutTbl (Id) SELECT a.N * 10 + b.N + 1 FROM D11 AS a, D11 AS b WHERE (a.N * 10 + b.N) < 20", 21),
         ];
-        foreach (string sql in refusedInserts)
+        foreach ((string sql, int expectedRows) in insertCases)
         {
             ActionOutcome res = ActionExecutor.Execute(sql, db, DbFailOnError);
-            Assert.False(res.Succeeded, $"Expected NotModelled.RowOrder for: {sql}");
-            Assert.Equal("NotModelled.RowOrder", res.Failure?.NotModelled);
+            Assert.True(res.Succeeded, $"{sql}: {res.Failure}");
+            Assert.Equal(expectedRows, res.RecordsAffected);
         }
 
-        // 4. Jet 4 MDB 2-way self-comma-join INSERT ... SELECT stays refused as NotModelled.RowOrder (r-q95 is ACCDB-only).
+        // 4. Jet 4 MDB 2-way self-comma-join INSERT ... SELECT succeeds with exact 20 rows.
         byte[] emptyMdb = NewDatabaseSynthesizer.SynthesizeImage(
             NewDatabaseRequest.Jet4MdbGeneral(new DateTime(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc)));
         using var mdb = new WritableSqlFixture(emptyMdb);
@@ -188,8 +192,8 @@ public sealed class Wave175TwoWayJoinAndAdoTxnDdlTests
             "INSERT INTO OutMdb (Id) SELECT a.N * 10 + b.N + 1 FROM D AS a, D AS b WHERE (a.N * 10 + b.N) < 20",
             mdb,
             DbFailOnError);
-        Assert.False(mdbRes.Succeeded);
-        Assert.Equal("NotModelled.RowOrder", mdbRes.Failure?.NotModelled);
+        Assert.True(mdbRes.Succeeded, mdbRes.Failure?.ToString());
+        Assert.Equal(20, mdbRes.RecordsAffected);
     }
 
     // =========================================================================
@@ -549,15 +553,19 @@ public sealed class Wave175TwoWayJoinAndAdoTxnDdlTests
         return Convert.FromHexString(ev.Bytes!);
     }
 
-    private static void AssertSelectReadRefusesRowOrder(WritableSqlFixture db, string sql, ResultKind kind)
+    private static void AssertSelectReadReturnsCount(WritableSqlFixture db, string sql, ResultKind kind, int expectedCount)
     {
         using BoundSelect? plan = BoundSelect.Prepare(sql, db, out SqlFailure? bindFail);
         Assert.Null(bindFail);
-        using SelectCursor? cursor = SelectCursor.Open(plan!, db, kind, out SqlFailure? openFail);
+        using SelectCursor? cur = SelectCursor.Open(plan!, db, kind, out SqlFailure? openFail);
         Assert.Null(openFail);
-        Assert.Equal(MoveOutcome.Moved, cursor!.MoveFirst());
-        Assert.False(cursor.Read(0, out _, out SqlFailure? readFail));
-        Assert.Equal("NotModelled.RowOrder", readFail?.NotModelled);
+        int count = 0;
+        for (MoveOutcome m = cur!.MoveFirst(); m == MoveOutcome.Moved; m = cur.MoveNext())
+        {
+            Assert.True(cur.Read(0, out _, out SqlFailure? rf), rf?.ToString());
+            count++;
+        }
+        Assert.Equal(expectedCount, count);
     }
 
     private static List<(RowId Root, object?[] Values)> ScanTableRows(byte[] image, string tableName)

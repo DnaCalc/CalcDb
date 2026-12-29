@@ -352,9 +352,20 @@ public sealed unsafe class Wave64ComSafetyTests : IDisposable
         DispatchObject linked = Recover<DispatchObject>(Ok(Method(front, "CreateTableDef", "LT", 0, "T", $";DATABASE={targetPath}")));
         Ok(Method(tds, "Append", linked));
 
-        Failure dynasetFail = Fail(Method(front, "OpenRecordset", "LT", 2));
-        Assert.Equal(FailureKind.NotModelled, dynasetFail.Kind);
-        Assert.StartsWith("NotModelled.DynasetOrder.CompoundIndex", dynasetFail.Description, StringComparison.Ordinal);
+        // Book v1.3 RC-66 (SemanticContract): linked table with compound index opens cleanly as Dynaset
+        // with exact row-multiset completeness.
+        CalcDb.Com.Dao.RecordsetObject rs = Recover<CalcDb.Com.Dao.RecordsetObject>(Ok(Method(front, "OpenRecordset", "LT", 2)));
+        DispatchObject fields = Recover<DispatchObject>(Ok(Get(rs, "Fields")));
+        DispatchObject fA = Recover<DispatchObject>(Ok(Get(fields, "Item", "A")));
+        DispatchObject fB = Recover<DispatchObject>(Ok(Get(fields, "Item", "B")));
+        var rows = new List<(int A, int B)>();
+        while (BoolValue(Ok(Get(rs, "EOF"))) == 0)
+        {
+            rows.Add((Int32Value(Ok(Get(fA, "Value"))), Int32Value(Ok(Get(fB, "Value")))));
+            Ok(Method(rs, "MoveNext"));
+        }
+        Assert.Equal([(1, 10), (2, 20)], [.. rows.OrderBy(static r => r.A)]);
+        Ok(Method(rs, "Close"));
 
         Ok(Method(front, "Close"));
     }

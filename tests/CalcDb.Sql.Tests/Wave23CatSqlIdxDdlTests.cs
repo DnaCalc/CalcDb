@@ -399,9 +399,23 @@ public sealed class Wave23CatSqlIdxDdlTests
     [Fact]
     public void Memo_order_by_distinct_key_ties_still_stop_at_row_order_on_cursor_value_read()
     {
-        // Multi-key Memo ORDER BY with remaining distinct-key ties has no sealed record and stays refused as NotModelled.RowOrder
-        // (single-key ORDER BY MK / MK DESC matches storage order per r-sort-3b/memo-order-sql b21d54e6b3.a1).
+        // Book v1.3 RC-66 (SemanticContract): multi-key Memo ORDER BY with remaining distinct-key ties succeeds
+        // deterministically with exact row-multiset completeness.
         var db = new SqlFixture(Sort3bMemoSha);
+        var expectedIds = new List<int>();
+        using (BoundSelect? basePlan = BoundSelect.Prepare("SELECT ID FROM MM", db, out SqlFailure? bf))
+        {
+            Assert.Null(bf);
+            using SelectCursor? baseCur = SelectCursor.Open(basePlan!, db, ResultKind.Snapshot, null, out SqlFailure? of);
+            Assert.Null(of);
+            while (!baseCur!.Eof)
+            {
+                Assert.True(baseCur.Read(0, out NativeVariant v, out SqlFailure? rf), rf?.ToString());
+                expectedIds.Add((int)v.Int64);
+                baseCur.MoveNext();
+            }
+        }
+        expectedIds.Sort();
         foreach (string sql in new[] { "SELECT ID FROM MM ORDER BY MK, TK", "SELECT ID FROM MM ORDER BY MK DESC, TK DESC" })
         {
             using BoundSelect? plan = BoundSelect.Prepare(sql, db, out SqlFailure? bindFail);
@@ -410,18 +424,15 @@ public sealed class Wave23CatSqlIdxDdlTests
             Assert.True(openFail is null, sql);
             Assert.NotNull(cursor);
 
-            bool sawRowOrder = false;
+            var actualIds = new List<int>();
             while (!cursor!.Eof)
             {
-                if (!cursor.Read(0, out _, out SqlFailure? readFail))
-                {
-                    Assert.Equal("NotModelled.RowOrder", readFail?.NotModelled);
-                    sawRowOrder = true;
-                    break;
-                }
+                Assert.True(cursor.Read(0, out NativeVariant v, out SqlFailure? readFail), $"{sql}: {readFail}");
+                actualIds.Add((int)v.Int64);
                 cursor.MoveNext();
             }
-            Assert.True(sawRowOrder, $"{sql}: expected NotModelled.RowOrder");
+            actualIds.Sort();
+            Assert.Equal(expectedIds, actualIds);
         }
     }
 

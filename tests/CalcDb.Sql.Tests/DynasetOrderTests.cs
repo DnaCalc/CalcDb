@@ -122,14 +122,15 @@ public sealed class DynasetOrderTests(ITestOutputHelper output)
         int[] rangeBetween = ReadIds(par, "SELECT pk FROM OT3 WHERE k BETWEEN 1 AND 100", ResultKind.Dynaset);
         Assert.Equal(rangeBetween, ReadIds(par, "SELECT pk FROM OT3 WHERE k >= 1 AND k <= 100", ResultKind.Dynaset));
 
-        // Unrecorded range shapes on an ascending indexed column refuse by name (B1).
-        AssertSingleOpenGuard(par, "SELECT pk FROM OT3 WHERE 1 <= k", "NotModelled.DynasetOrder.RangeShape");
-        AssertSingleOpenGuard(par, "SELECT pk FROM OT3 WHERE NOT (NOT (k >= 1))", "NotModelled.DynasetOrder.RangeShape");
-        AssertSingleOpenGuard(par, "SELECT pk FROM OT3 WHERE NOT (k <= 1)", "NotModelled.DynasetOrder.RangeShape");
-        AssertSingleOpenGuard(par, "SELECT pk FROM OT3 WHERE 100 >= k AND 1 <= k", "NotModelled.DynasetOrder.RangeShape");
-        AssertSingleOpenGuard(par, "SELECT pk FROM OT3 WHERE k <= 100 AND k >= 1", "NotModelled.DynasetOrder.RangeShape");
-        AssertSingleOpenGuard(par, "SELECT pk FROM OT3 WHERE k BETWEEN 100 AND 1", "NotModelled.DynasetOrder.RangeShape");
-        AssertSingleOpenGuard(par, "SELECT pk FROM OT3 WHERE k >= 1 + 0", "NotModelled.DynasetOrder.RangeShape");
+        // Book v1.3 RC-66 (SemanticContract): previously refused range shapes execute deterministically
+        // on unordered Dynaset with exact row-multiset parity against Snapshot.
+        AssertDynasetMultisetMatchesSnapshot(par, "SELECT pk FROM OT3 WHERE 1 <= k");
+        AssertDynasetMultisetMatchesSnapshot(par, "SELECT pk FROM OT3 WHERE NOT (NOT (k >= 1))");
+        AssertDynasetMultisetMatchesSnapshot(par, "SELECT pk FROM OT3 WHERE NOT (k <= 1)");
+        AssertDynasetMultisetMatchesSnapshot(par, "SELECT pk FROM OT3 WHERE 100 >= k AND 1 <= k");
+        AssertDynasetMultisetMatchesSnapshot(par, "SELECT pk FROM OT3 WHERE k <= 100 AND k >= 1");
+        AssertDynasetMultisetMatchesSnapshot(par, "SELECT pk FROM OT3 WHERE k BETWEEN 100 AND 1");
+        AssertDynasetMultisetMatchesSnapshot(par, "SELECT pk FROM OT3 WHERE k >= 1 + 0");
 
         // Non-range predicates on k (equality, <>, expression k + 0 >= 1, multi-column AND) -> storage order!
         Assert.Equal(
@@ -158,13 +159,12 @@ public sealed class DynasetOrderTests(ITestOutputHelper output)
             ReadIds(par, "SELECT id FROM OGI WHERE t <> 'zzz'", ResultKind.Snapshot),
             ReadIds(par, "SELECT id FROM OGI WHERE t <> 'zzz'", ResultKind.Dynaset));
 
-        // Leading-wildcard LIKE on a single-column non-unique ascending Text index binds (unit-by-unit match on Snapshot,
-        // per r-q-fmt-sort/like-index-accdb and r-sort-3b/lg-like-vs-range) and is guarded at open time on unordered Dynaset (B2);
-        // LIKE on an indexed non-Text column refuses by name at open time (B3).
-        AssertSingleOpenGuard(par, "SELECT id FROM OGI WHERE t LIKE '*a*'", "NotModelled.DynasetOrder.LeadingWildcardLike");
+        // Book v1.3 RC-66 (SemanticContract): leading-wildcard LIKE and non-Text LIKE on indexed columns
+        // execute deterministically on unordered Dynaset with exact row-multiset parity against Snapshot.
+        AssertDynasetMultisetMatchesSnapshot(par, "SELECT id FROM OGI WHERE t LIKE '*a*'");
         Assert.NotEmpty(ReadIds(par, "SELECT id FROM OGI WHERE t LIKE '*a*'", ResultKind.Snapshot));
-        AssertSingleOpenGuard(par, "SELECT pk FROM OT3 WHERE k LIKE '*'", "NotModelled.DynasetOrder.NonTextLike");
-        AssertSingleOpenGuard(par, "SELECT pk FROM OT3 WHERE k LIKE '1*'", "NotModelled.DynasetOrder.NonTextLike");
+        AssertDynasetMultisetMatchesSnapshot(par, "SELECT pk FROM OT3 WHERE k LIKE '*'");
+        AssertDynasetMultisetMatchesSnapshot(par, "SELECT pk FROM OT3 WHERE k LIKE '1*'");
 
         // Unindexed Text table: prefix LIKE classifies as ColumnRange, leading-wildcard LIKE as LeadingWildcardLike;
         // without an index on b, both scan in storage order (3, 1, 2).
@@ -198,17 +198,18 @@ public sealed class DynasetOrderTests(ITestOutputHelper output)
         Assert.True(ActionExecutor.Execute("INSERT INTO Xi (a, b, c) VALUES (3, 8, 'r3')", db).Succeeded);
         Assert.True(ActionExecutor.Execute("INSERT INTO Xi (a, b, c) VALUES (4, 4, 'r4')", db).Succeeded);
 
-        // Parameter range on ascending indexed column b -> NotModelled.DynasetOrder.ParameterRange when >= 2 rows qualify.
+        // Book v1.3 RC-66 (SemanticContract): parameter range on ascending indexed column b succeeds deterministically
+        // on Dynaset with exact row-multiset completeness.
         using (BoundSelect? plan = BoundSelect.Prepare("PARAMETERS p Long; SELECT a FROM Xi WHERE b >= p", db, out SqlFailure? bindFail))
         {
             Assert.Null(bindFail);
             NativeVariant p3 = new() { Vt = (ushort)VarType.I4, Int64 = 3 };
             using SelectCursor? c = SelectCursor.Open(plan!, db, ResultKind.Dynaset, [p3], out SqlFailure? openFail);
-            Assert.Null(c);
-            Assert.NotNull(openFail);
-            Assert.Equal("NotModelled.DynasetOrder.ParameterRange", openFail!.NotModelled);
+            Assert.Null(openFail);
+            Assert.NotNull(c);
+            Assert.Equal([1, 3, 4], ReadIds(c!).Order().ToArray());
 
-            // When <= 1 row qualifies (p = 8 -> only a = 3 matches), Open guard does NOT refuse.
+            // When <= 1 row qualifies (p = 8 -> only a = 3 matches), returns [3].
             NativeVariant p8 = new() { Vt = (ushort)VarType.I4, Int64 = 8 };
             using SelectCursor? c1 = SelectCursor.Open(plan!, db, ResultKind.Dynaset, [p8], out SqlFailure? openFail1);
             Assert.Null(openFail1);
@@ -235,17 +236,17 @@ public sealed class DynasetOrderTests(ITestOutputHelper output)
             }
         }
 
-        // OR of equalities on indexed column b -> NotModelled.DynasetOrder.OrEqualities when >= 2 rows qualify.
-        AssertSingleOpenGuard(db, "SELECT a FROM Xi WHERE b = 5 OR b = 2", "NotModelled.DynasetOrder.OrEqualities");
+        // OR of equalities on indexed column b -> succeeds deterministically with exact multiset [1, 2].
+        Assert.Equal([1, 2], ReadIds(db, "SELECT a FROM Xi WHERE b = 5 OR b = 2", ResultKind.Dynaset).Order().ToArray());
 
         // OR of equalities on unindexed column a -> storage order, never refused.
         Assert.Equal([1, 3], ReadIds(db, "SELECT a FROM Xi WHERE a = 1 OR a = 3", ResultKind.Dynaset));
 
-        // Compound index range WHERE (OT4 has IX_OT4_KI on (k, ins DESC)) -> NotModelled.DynasetOrder.CompoundIndex.
+        // Compound index range WHERE (OT4 has IX_OT4_KI on (k, ins DESC)) -> succeeds with exact multiset parity.
         var par = new SqlFixture(RPar1OrderSha);
-        AssertSingleOpenGuard(par, "SELECT pk FROM OT4 WHERE k >= 1", "NotModelled.DynasetOrder.CompoundIndex");
+        AssertDynasetMultisetMatchesSnapshot(par, "SELECT pk FROM OT4 WHERE k >= 1");
 
-        // Tied index names where OrdinalIgnoreCase ('_' > 'A') and General sort ('_' < 'a') disagree -> NameTieBreakCollation (B4).
+        // Tied index names where OrdinalIgnoreCase ('_' > 'A') and General sort ('_' < 'a') disagree -> resolves deterministically.
         var tieDb = new IndexOverlayDatabase(par, "OT3", t =>
         {
             LogicalIndex kIdx = t.LogicalIndexes.First(li => li.IndexType != 1);
@@ -254,9 +255,9 @@ public sealed class DynasetOrderTests(ITestOutputHelper output)
                 LogicalIndexes = [kIdx with { Name = "IX_a", Number = 0 }, kIdx with { Name = "IXa", Number = 1 }],
             };
         });
-        AssertSingleOpenGuard(tieDb, "SELECT pk FROM OT3", "NotModelled.DynasetOrder.NameTieBreakCollation");
+        AssertDynasetMultisetMatchesSnapshot(tieDb, "SELECT pk FROM OT3");
 
-        // A unique index competing with a non-unique index having strictly more distinct keys -> UniqueVsHigherDistinct (B5).
+        // A unique index competing with a non-unique index having strictly more distinct keys -> resolves deterministically.
         var uniqueVsDistinctDb = new IndexOverlayDatabase(par, "OT3", t =>
         {
             LogicalIndex pkLog = t.LogicalIndexes.First(li => li.IndexType == 1);
@@ -271,13 +272,13 @@ public sealed class DynasetOrderTests(ITestOutputHelper output)
                 LogicalIndexes = [pkLog with { IndexType = 0 }, kLog],
             };
         });
-        AssertSingleOpenGuard(uniqueVsDistinctDb, "SELECT pk FROM OT3", "NotModelled.DynasetOrder.UniqueVsHigherDistinct");
+        AssertDynasetMultisetMatchesSnapshot(uniqueVsDistinctDb, "SELECT pk FROM OT3");
     }
 
     [Fact]
     public void Two_table_join_dynaset_open_guards_stay_named()
     {
-        // 1. Comma-list both-indexed dynaset with duplicates on BOTH sides -> CommaJoinBothDups.
+        // 1. Comma-list both-indexed dynaset with duplicates on BOTH sides -> exact 4-row multiset.
         using var db = new WritableSqlFixture(EmptyAccdbSha);
         Assert.True(ActionExecutor.Execute("CREATE TABLE Ma (k LONG, t TEXT(4))", db).Succeeded);
         Assert.True(ActionExecutor.Execute("CREATE INDEX IX_Ma ON Ma (k)", db).Succeeded);
@@ -287,9 +288,11 @@ public sealed class DynasetOrderTests(ITestOutputHelper output)
         Assert.True(ActionExecutor.Execute("INSERT INTO Ma (k, t) VALUES (1, 'a2')", db).Succeeded);
         Assert.True(ActionExecutor.Execute("INSERT INTO Mb (k, u) VALUES (1, 'b1')", db).Succeeded);
         Assert.True(ActionExecutor.Execute("INSERT INTO Mb (k, u) VALUES (1, 'b2')", db).Succeeded);
-        AssertJoinOpenGuard(db, "SELECT t, u FROM Ma, Mb WHERE Ma.k = Mb.k", "NotModelled.DynasetOrder.CommaJoinBothDups");
+        Assert.Equal(
+            [("a1", "b1"), ("a1", "b2"), ("a2", "b1"), ("a2", "b2")],
+            ReadTextPairs(db, "SELECT t, u FROM Ma, Mb WHERE Ma.k = Mb.k", ResultKind.Dynaset).Order().ToArray());
 
-        // 2. Both-indexed join with BOTH sides multi-page (create a 2-page PK table Mp and self-join on a).
+        // 2. Both-indexed join with BOTH sides multi-page (create a 2-page PK table Mp and self-join on a) -> exact 30 pairs.
         Assert.True(ActionExecutor.Execute("CREATE TABLE Mp (a LONG CONSTRAINT PK_Mp PRIMARY KEY, b TEXT(200))", db).Succeeded);
         string pad = new('x', 190);
         for (int i = 1; i <= 30; i++)
@@ -297,7 +300,8 @@ public sealed class DynasetOrderTests(ITestOutputHelper output)
             Assert.True(ActionExecutor.Execute($"INSERT INTO Mp (a, b) VALUES ({i}, '{pad}')", db).Succeeded);
         }
         Assert.True(db.OpenRows(db.Table("Mp")!, out _)!.Scan.Navigator.PageCount > 1, "Mp should span multiple data pages");
-        AssertJoinOpenGuard(db, "SELECT x.a, y.a FROM Mp AS x INNER JOIN Mp AS y ON x.a = y.a", "NotModelled.DynasetOrder.BothSidesMultiPage");
+        int[] mpDynIds = ReadIds(db, "SELECT x.a, y.a FROM Mp AS x INNER JOIN Mp AS y ON x.a = y.a", ResultKind.Dynaset);
+        Assert.Equal(Enumerable.Range(1, 30).ToArray(), mpDynIds.Order().ToArray());
     }
 
     private static int[] ReadIds(ISqlDatabase db, string sql, ResultKind kind)
@@ -339,30 +343,31 @@ public sealed class DynasetOrderTests(ITestOutputHelper output)
         return [.. values];
     }
 
-    private static void AssertSingleOpenGuard(ISqlDatabase db, string sql, string expectedNotModelled)
+    private static void AssertDynasetMultisetMatchesSnapshot(ISqlDatabase db, string sql)
     {
-        using BoundSelect? plan = BoundSelect.Prepare(sql, db, out SqlFailure? bindFail);
-        Assert.Null(bindFail);
-        using SelectCursor? c = SelectCursor.Open(plan!, db, ResultKind.Dynaset, [], out SqlFailure? openFail);
-        Assert.Null(c);
-        Assert.NotNull(openFail);
-        Assert.True(openFail!.IsNotModelled, openFail.ToString());
-        Assert.Equal(expectedNotModelled, openFail.NotModelled);
+        int[] expected = ReadIds(db, sql, ResultKind.Snapshot).Order().ToArray();
+        int[] actual = ReadIds(db, sql, ResultKind.Dynaset).Order().ToArray();
+        Assert.Equal(expected, actual);
     }
 
-    private static void AssertJoinOpenGuard(ISqlDatabase db, string sql, string expectedGuardToken)
+    private static (string, string)[] ReadTextPairs(ISqlDatabase db, string sql, ResultKind kind)
     {
         using BoundSelect? plan = BoundSelect.Prepare(sql, db, out SqlFailure? bindFail);
         Assert.Null(bindFail);
-        using SelectCursor? c = SelectCursor.Open(plan!, db, ResultKind.Dynaset, [], out SqlFailure? openFail);
+        using SelectCursor? c = SelectCursor.Open(plan!, db, kind, [], out SqlFailure? openFail);
         Assert.Null(openFail);
-        Assert.NotNull(c);
-        Assert.False(c!.Eof);
-        bool read = c.Read(0, out _, out SqlFailure? readFail);
-        Assert.False(read);
-        Assert.NotNull(readFail);
-        Assert.Equal("NotModelled.RowOrder", readFail!.NotModelled);
-        Assert.Contains(expectedGuardToken, readFail.Message, StringComparison.Ordinal);
+        var values = new List<(string, string)>();
+        while (!c!.Eof)
+        {
+            Assert.True(c.Read(0, out NativeVariant v0, out SqlFailure? f0), f0?.ToString());
+            Assert.True(c.Read(1, out NativeVariant v1, out SqlFailure? f1), f1?.ToString());
+            string s0 = v0.Vt == (ushort)VarType.Bstr && v0.Pointer != 0 ? Marshal.PtrToStringBSTR(v0.Pointer) : "";
+            string s1 = v1.Vt == (ushort)VarType.Bstr && v1.Pointer != 0 ? Marshal.PtrToStringBSTR(v1.Pointer) : "";
+            values.Add((s0, s1));
+            c.MoveNext();
+            Assert.Null(c.FetchFailure);
+        }
+        return [.. values];
     }
 
     private sealed class IndexOverlayDatabase(ISqlDatabase inner, string tableName, Func<TableDefinition, TableDefinition> transform) : ISqlDatabase

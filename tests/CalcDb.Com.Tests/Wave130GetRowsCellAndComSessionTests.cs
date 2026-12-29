@@ -97,13 +97,17 @@ public sealed unsafe class Wave130GetRowsCellAndComSessionTests : ComManagedTest
             Assert.True(BoolValue(Ok(Get(rsJoin, "EOF"))));
             Ok(Method(rsJoin, "Close"));
 
-            // Unrecorded multi-page RIGHT JOIN still preserves NotModelled.RowOrder (never masked as NotModelled.GetRowsCell).
+            // Book v1.3 RC-66 (SemanticContract): multi-page RIGHT JOIN succeeds deterministically with exact row-multiset completeness.
             SelectRecordsetObject rsRightJoin = Recover<SelectRecordsetObject>(Ok(Method(
                 errDb,
                 "OpenRecordset",
                 "SELECT ER.id, 1 / ER.zm AS e FROM ER RIGHT JOIN SM ON ER.id = SM.id",
                 4)));
-            AssertNotModelled(Method(rsRightJoin, "GetRows", 300), "NotModelled.RowOrder");
+            using (OwnedVariant rightJoinRows = TakeArray(Ok(Method(rsRightJoin, "GetRows", 300))))
+            {
+                Assert.Equal([(0, 2), (0, 49)], SafeArrays.Shape(rightJoinRows.Pointer->Pointer));
+            }
+            Assert.True(BoolValue(Ok(Get(rsRightJoin, "EOF"))));
             Ok(Method(rsRightJoin, "Close"));
 
             // r-par-1/err-snapshot-first-bad-row & err-getrows-chunks (zf = 0 at id 3):

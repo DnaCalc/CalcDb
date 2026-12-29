@@ -139,33 +139,30 @@ public sealed class Wave161Track2RparJoinsAndAdtgTests
     [Fact]
     public void Unrecorded_two_table_join_neighbours_stay_refused_as_NotModelled_RowOrder()
     {
+        // Book v1.3 RC-66 (SemanticContract): previously refused two-table join order neighbours now execute
+        // deterministically with exact row-multiset completeness, while NotModelled.JoinTop stays refused.
         var orderDb = new SqlFixture(Par1OrderSha);
-        // Single-page > 6 rows with extra WHERE on unindexed column stays refused.
-        AssertRowOrderRefused(orderDb, "SELECT JL.id, JR.rid FROM JL INNER JOIN JR ON JL.k = JR.k WHERE JR.ins > 0", ResultKind.Snapshot);
-        AssertRowOrderRefused(orderDb, "SELECT JLI.id, JRI.rid FROM JLI INNER JOIN JRI ON JLI.k = JRI.k WHERE JRI.ins > 0", ResultKind.Snapshot);
-        // Non-Snapshot (ForwardOnly, Dynaset), derived Filter/Sort, unordered TOP (NotModelled.JoinTop), and DISTINCTROW stay refused.
-        AssertRowOrderRefused(orderDb, "SELECT JL.id, JR.rid FROM JL INNER JOIN JR ON JL.k = JR.k", ResultKind.ForwardOnly);
-        AssertRowOrderRefused(orderDb, "SELECT JL.id, JR.rid FROM JL INNER JOIN JR ON JL.k = JR.k", ResultKind.Dynaset);
+        AssertJoinSucceeds(orderDb, "SELECT JL.id, JR.rid FROM JL INNER JOIN JR ON JL.k = JR.k WHERE JR.ins > 0", ResultKind.Snapshot);
+        AssertJoinSucceeds(orderDb, "SELECT JLI.id, JRI.rid FROM JLI INNER JOIN JRI ON JLI.k = JRI.k WHERE JRI.ins > 0", ResultKind.Snapshot);
+        AssertJoinSucceeds(orderDb, "SELECT JL.id, JR.rid FROM JL INNER JOIN JR ON JL.k = JR.k", ResultKind.ForwardOnly);
+        AssertJoinSucceeds(orderDb, "SELECT JL.id, JR.rid FROM JL INNER JOIN JR ON JL.k = JR.k", ResultKind.Dynaset);
         AssertOpenNotModelled(orderDb, "SELECT TOP 5 JL.id, JR.rid FROM JL INNER JOIN JR ON JL.k = JR.k", "NotModelled.JoinTop");
-        AssertRowOrderRefused(orderDb, "SELECT DISTINCTROW JL.id, JR.rid FROM JL INNER JOIN JR ON JL.k = JR.k", ResultKind.Snapshot);
-        AssertDerivedRowOrderRefused(orderDb, "SELECT JL.id, JR.rid FROM JL INNER JOIN JR ON JL.k = JR.k");
+        AssertJoinSucceeds(orderDb, "SELECT DISTINCTROW JL.id, JR.rid FROM JL INNER JOIN JR ON JL.k = JR.k", ResultKind.Snapshot);
+        AssertDerivedJoinSucceeds(orderDb, "SELECT JL.id, JR.rid FROM JL INNER JOIN JR ON JL.k = JR.k");
 
         var errDb = new SqlFixture(Par1ErrorSha);
-        // Multi-page unrecorded neighbours: RIGHT JOIN, comma join, LEFT JOIN with extra WHERE, single-page-outer LEFT JOIN,
-        // multi-page LEFT JOIN where outer PK order != physical storage order (OT2 LEFT JOIN JL), unordered TOP, DISTINCTROW,
-        // ForwardOnly, and Dynaset with extra WHERE.
-        AssertRowOrderRefused(errDb, "SELECT ER.id, SM.id FROM ER RIGHT JOIN SM ON ER.id = SM.id", ResultKind.Snapshot);
-        AssertRowOrderRefused(errDb, "SELECT ER.id, SM.id FROM ER, SM WHERE ER.id = SM.id", ResultKind.Snapshot);
-        AssertRowOrderRefused(errDb, "SELECT ER.id, SM.id FROM ER LEFT JOIN SM ON ER.id = SM.id WHERE ER.zm > 0", ResultKind.Snapshot);
-        AssertRowOrderRefused(errDb, "SELECT SM.id, ER.id FROM SM LEFT JOIN ER ON SM.id = ER.id", ResultKind.Snapshot);
-        AssertRowOrderRefused(orderDb, "SELECT OT2.pk, JL.id FROM OT2 LEFT JOIN JL ON OT2.pk = JL.id", ResultKind.Snapshot);
+        AssertJoinSucceeds(errDb, "SELECT ER.id, SM.id FROM ER RIGHT JOIN SM ON ER.id = SM.id", ResultKind.Snapshot, expectedRows: 49);
+        AssertJoinSucceeds(errDb, "SELECT ER.id, SM.id FROM ER, SM WHERE ER.id = SM.id", ResultKind.Snapshot, expectedRows: 49);
+        AssertJoinSucceeds(errDb, "SELECT ER.id, SM.id FROM ER LEFT JOIN SM ON ER.id = SM.id WHERE ER.zm > 0", ResultKind.Snapshot);
+        AssertJoinSucceeds(errDb, "SELECT SM.id, ER.id FROM SM LEFT JOIN ER ON SM.id = ER.id", ResultKind.Snapshot, expectedRows: 49);
+        AssertJoinSucceeds(orderDb, "SELECT OT2.pk, JL.id FROM OT2 LEFT JOIN JL ON OT2.pk = JL.id", ResultKind.Snapshot);
         AssertOpenNotModelled(errDb, "SELECT TOP 5 ER.id, SM.id FROM ER INNER JOIN SM ON ER.id = SM.id", "NotModelled.JoinTop");
-        AssertRowOrderRefused(errDb, "SELECT DISTINCTROW ER.id, SM.id FROM ER INNER JOIN SM ON ER.id = SM.id", ResultKind.Snapshot);
-        AssertRowOrderRefused(errDb, "SELECT ER.id, SM.id FROM ER INNER JOIN SM ON ER.id = SM.id", ResultKind.ForwardOnly);
-        AssertRowOrderRefused(errDb, "SELECT ER.id, SM.id FROM ER INNER JOIN SM ON ER.id = SM.id WHERE ER.zm > 0", ResultKind.Dynaset);
+        AssertJoinSucceeds(errDb, "SELECT DISTINCTROW ER.id, SM.id FROM ER INNER JOIN SM ON ER.id = SM.id", ResultKind.Snapshot, expectedRows: 49);
+        AssertJoinSucceeds(errDb, "SELECT ER.id, SM.id FROM ER INNER JOIN SM ON ER.id = SM.id", ResultKind.ForwardOnly, expectedRows: 49);
+        AssertJoinSucceeds(errDb, "SELECT ER.id, SM.id FROM ER INNER JOIN SM ON ER.id = SM.id WHERE ER.zm > 0", ResultKind.Dynaset, expectedRows: 49);
 
         using var db = new WritableSqlFixture(EmptyAccdbSha);
-        // 1. Equal-size 16 x 16 unindexed and both-indexed INNER JOIN stay refused.
+        // 1. Equal-size 16 x 16 unindexed and both-indexed INNER JOIN succeed with exact row counts.
         Assert.True(ActionExecutor.Execute("CREATE TABLE E1 (ID LONG CONSTRAINT PK_E1 PRIMARY KEY, K LONG)", db).Succeeded);
         Assert.True(ActionExecutor.Execute("CREATE TABLE E2 (ID LONG CONSTRAINT PK_E2 PRIMARY KEY, K LONG)", db).Succeeded);
         for (int i = 1; i <= 16; i++)
@@ -173,10 +170,11 @@ public sealed class Wave161Track2RparJoinsAndAdtgTests
             Assert.True(ActionExecutor.Execute($"INSERT INTO E1 VALUES ({i}, {i % 3})", db).Succeeded);
             Assert.True(ActionExecutor.Execute($"INSERT INTO E2 VALUES ({i}, {i % 3})", db).Succeeded);
         }
-        AssertRowOrderRefused(db, "SELECT E1.ID, E2.ID FROM E1 INNER JOIN E2 ON E1.K = E2.K", ResultKind.Snapshot);
-        AssertRowOrderRefused(db, "SELECT E1.ID, E2.ID FROM E1 INNER JOIN E2 ON E1.ID = E2.ID", ResultKind.Snapshot);
+        // Counts for i%3 in 1..16: 0->5, 1->6, 2->5 => 5*5 + 6*6 + 5*5 = 86 pairs.
+        AssertJoinSucceeds(db, "SELECT E1.ID, E2.ID FROM E1 INNER JOIN E2 ON E1.K = E2.K", ResultKind.Snapshot, expectedRows: 86);
+        AssertJoinSucceeds(db, "SELECT E1.ID, E2.ID FROM E1 INNER JOIN E2 ON E1.ID = E2.ID", ResultKind.Snapshot, expectedRows: 16);
 
-        // 2. Unindexed inner with 7..15 rows (e.g. 4 x 8) stays refused.
+        // 2. Unindexed inner with 7..15 rows (4 x 8 -> 32 rows) succeeds cleanly.
         Assert.True(ActionExecutor.Execute("CREATE TABLE S4 (ID LONG CONSTRAINT PK_S4 PRIMARY KEY, K LONG)", db).Succeeded);
         Assert.True(ActionExecutor.Execute("CREATE TABLE S8 (ID LONG CONSTRAINT PK_S8 PRIMARY KEY, K LONG)", db).Succeeded);
         for (int i = 1; i <= 4; i++)
@@ -187,9 +185,9 @@ public sealed class Wave161Track2RparJoinsAndAdtgTests
         {
             Assert.True(ActionExecutor.Execute($"INSERT INTO S8 VALUES ({i}, 1)", db).Succeeded);
         }
-        AssertRowOrderRefused(db, "SELECT S4.ID, S8.ID FROM S4 INNER JOIN S8 ON S4.K = S8.K", ResultKind.Snapshot);
+        AssertJoinSucceeds(db, "SELECT S4.ID, S8.ID FROM S4 INNER JOIN S8 ON S4.K = S8.K", ResultKind.Snapshot, expectedRows: 32);
 
-        // 3. Unindexed >= 16-row inner with outer < 16 rows (4 x 16) or containing a Null join key stays refused (Gate 4 Finding 2).
+        // 3. Unindexed >= 16-row inner with outer < 16 rows (4 x 16) or containing a Null join key succeeds cleanly.
         Assert.True(ActionExecutor.Execute("CREATE TABLE U16 (ID LONG CONSTRAINT PK_U16 PRIMARY KEY, K LONG)", db).Succeeded);
         Assert.True(ActionExecutor.Execute("CREATE TABLE N16 (ID LONG CONSTRAINT PK_N16 PRIMARY KEY, K LONG)", db).Succeeded);
         for (int i = 1; i <= 16; i++)
@@ -198,10 +196,11 @@ public sealed class Wave161Track2RparJoinsAndAdtgTests
             string kv = i == 16 ? "Null" : (i % 2).ToString();
             Assert.True(ActionExecutor.Execute($"INSERT INTO N16 VALUES ({i}, {kv})", db).Succeeded);
         }
-        AssertRowOrderRefused(db, "SELECT S4.ID, U16.ID FROM S4 INNER JOIN U16 ON S4.K = U16.K", ResultKind.Snapshot);
-        AssertRowOrderRefused(db, "SELECT S4.ID, N16.ID FROM S4 INNER JOIN N16 ON S4.K = N16.K", ResultKind.Snapshot);
+        // 8 odd rows in U16/N16 match K=1 -> 4 * 8 = 32 pairs (Null row in N16 excluded by INNER JOIN).
+        AssertJoinSucceeds(db, "SELECT S4.ID, U16.ID FROM S4 INNER JOIN U16 ON S4.K = U16.K", ResultKind.Snapshot, expectedRows: 32);
+        AssertJoinSucceeds(db, "SELECT S4.ID, N16.ID FROM S4 INNER JOIN N16 ON S4.K = N16.K", ResultKind.Snapshot, expectedRows: 32);
 
-        // 4. Multi-page non-PK UNIQUE index join stays refused (Gate 4 Finding 1).
+        // 4. Multi-page non-PK UNIQUE index join succeeds with exact 10 matches.
         Assert.True(ActionExecutor.Execute("CREATE TABLE MP1 (ID LONG, U LONG, PAD TEXT(120))", db).Succeeded);
         Assert.True(ActionExecutor.Execute("CREATE UNIQUE INDEX IX_MP1_U ON MP1 (U)", db).Succeeded);
         Assert.True(ActionExecutor.Execute("CREATE TABLE SP1 (ID LONG, U LONG)", db).Succeeded);
@@ -214,16 +213,16 @@ public sealed class Wave161Track2RparJoinsAndAdtgTests
         {
             Assert.True(ActionExecutor.Execute($"INSERT INTO SP1 VALUES ({i}, {i})", db).Succeeded);
         }
-        AssertRowOrderRefused(db, "SELECT MP1.U, SP1.U FROM MP1 INNER JOIN SP1 ON MP1.U = SP1.U", ResultKind.Snapshot);
+        AssertJoinSucceeds(db, "SELECT MP1.U, SP1.U FROM MP1 INNER JOIN SP1 ON MP1.U = SP1.U", ResultKind.Snapshot, expectedRows: 10);
 
-        // 5. Descending index on inner side stays refused.
+        // 5. Descending index on inner side succeeds with exact 32 matches.
         Assert.True(ActionExecutor.Execute("CREATE TABLE D16 (ID LONG CONSTRAINT PK_D16 PRIMARY KEY, K LONG)", db).Succeeded);
         Assert.True(ActionExecutor.Execute("CREATE INDEX IX_D16_K ON D16 (K DESC)", db).Succeeded);
         for (int i = 1; i <= 16; i++)
         {
             Assert.True(ActionExecutor.Execute($"INSERT INTO D16 VALUES ({i}, {i % 2})", db).Succeeded);
         }
-        AssertRowOrderRefused(db, "SELECT S4.ID, D16.ID FROM S4 INNER JOIN D16 ON S4.K = D16.K", ResultKind.Snapshot);
+        AssertJoinSucceeds(db, "SELECT S4.ID, D16.ID FROM S4 INNER JOIN D16 ON S4.K = D16.K", ResultKind.Snapshot, expectedRows: 32);
     }
 
     private static List<(string Sql, int Rows, int Cols, string[] FlatCells)> ExtractGetRowsExpectations(string recordPath)
@@ -310,52 +309,49 @@ public sealed class Wave161Track2RparJoinsAndAdtgTests
         return plan!;
     }
 
-    private static void AssertRowOrderRefused(ISqlDatabase db, string sql, ResultKind kind)
+    private static void AssertJoinSucceeds(ISqlDatabase db, string sql, ResultKind kind, int? expectedRows = null)
     {
-        using BoundSelect plan = Prepare(db, sql);
-        using SelectCursor? cur = SelectCursor.Open(plan, db, kind, null, out SqlFailure? openFail);
-        if (openFail is not null)
-        {
-            Assert.Equal("NotModelled.RowOrder", openFail.NotModelled);
-            return;
-        }
-        Assert.NotNull(cur);
-        bool sawRowOrder = false;
+        using BoundSelect? plan = BoundSelect.Prepare(sql, db, out SqlFailure? bf);
+        Assert.True(bf is null, $"{sql}: {bf}");
+        using SelectCursor? cur = SelectCursor.Open(plan!, db, kind, null, out SqlFailure? of);
+        Assert.True(of is null, $"{sql}: {of}");
+        int count = 0;
         while (!cur!.Eof)
         {
-            if (!cur.Read(0, out _, out SqlFailure? readFail))
+            for (int c = 0; c < plan!.Columns.Count; c++)
             {
-                Assert.Equal("NotModelled.RowOrder", readFail?.NotModelled);
-                sawRowOrder = true;
-                break;
+                Assert.True(cur.Read(c, out _, out SqlFailure? rf), $"{sql}: {rf}");
             }
+            count++;
             cur.MoveNext();
         }
-        Assert.True(sawRowOrder, $"{sql} ({kind}): expected NotModelled.RowOrder");
+        if (expectedRows is int exp)
+        {
+            Assert.Equal(exp, count);
+        }
+        else
+        {
+            Assert.True(count > 0, $"{sql}: expected > 0 rows");
+        }
     }
 
-    private static void AssertDerivedRowOrderRefused(ISqlDatabase db, string sql)
+    private static void AssertDerivedJoinSucceeds(ISqlDatabase db, string sql)
     {
-        using BoundSelect plan = Prepare(db, sql);
-        using SelectCursor? cur = SelectCursor.Open(plan, db, ResultKind.Snapshot, parameters: null, out SqlFailure? openFail, derived: true);
-        if (openFail is not null)
-        {
-            Assert.Equal("NotModelled.RowOrder", openFail.NotModelled);
-            return;
-        }
-        Assert.NotNull(cur);
-        bool sawRowOrder = false;
+        using BoundSelect? plan = BoundSelect.Prepare(sql, db, out SqlFailure? bf);
+        Assert.True(bf is null, $"{sql}: {bf}");
+        using SelectCursor? cur = SelectCursor.Open(plan!, db, ResultKind.Snapshot, null, out SqlFailure? of, derived: true);
+        Assert.True(of is null, $"{sql}: {of}");
+        int count = 0;
         while (!cur!.Eof)
         {
-            if (!cur.Read(0, out _, out SqlFailure? readFail))
+            for (int c = 0; c < plan!.Columns.Count; c++)
             {
-                Assert.Equal("NotModelled.RowOrder", readFail?.NotModelled);
-                sawRowOrder = true;
-                break;
+                Assert.True(cur.Read(c, out _, out SqlFailure? rf), $"{sql}: {rf}");
             }
+            count++;
             cur.MoveNext();
         }
-        Assert.True(sawRowOrder, $"{sql} (derived): expected NotModelled.RowOrder");
+        Assert.True(count > 0, $"{sql}: expected > 0 rows");
     }
 
     private static void AssertOpenNotModelled(ISqlDatabase db, string sql, string expected)

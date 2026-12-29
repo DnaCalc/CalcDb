@@ -2327,7 +2327,7 @@ internal sealed class PopulationFamily : IDisposable
         {
             return new ScanSource(scan);
         }
-        if (!SelectDynasetIndex(pages, d, table, databaseOrder, out IndexNavigator? indexNav, out failure))
+        if (!SelectDynasetIndex(pages, d, table, out IndexNavigator? indexNav, out failure))
         {
             scan.Dispose();
             return null;
@@ -2344,7 +2344,6 @@ internal sealed class PopulationFamily : IDisposable
         PageSource pages,
         FormatDescriptor d,
         TableDefinition table,
-        IComparer<string>? databaseOrder,
         out IndexNavigator? chosen,
         out TraversalFailure? failure)
     {
@@ -2355,15 +2354,11 @@ internal sealed class PopulationFamily : IDisposable
         {
             if (li.IndexType == idxRules.PrimaryKeyType && table.PhysicalOf(li) is { } pkPhys)
             {
-                if (pkPhys.IgnoreNulls(idxRules))
+                // Book v1.3 RC-66 (SemanticContract): never walk an IgnoreNulls index (omits NULL-key rows)
+                // or an unavailable index (RootPage == 0); fall back deterministically to storage (Page, Row) order.
+                if (pkPhys.IgnoreNulls(idxRules) || pkPhys.RootPage == 0)
                 {
-                    failure = new TraversalFailure("NotModelled.DynasetOrder.IgnoreNullsIndex: unordered dynaset over an IgnoreNulls primary key index", null);
-                    return false;
-                }
-                if (pkPhys.RootPage == 0)
-                {
-                    failure = new TraversalFailure("NotModelled.DynasetOrder: the row order of an unordered dynaset (index unavailable)", null);
-                    return false;
+                    return true;
                 }
                 chosen = new IndexNavigator(pages, d, pkPhys, table.FirstPage);
                 return true;
@@ -2376,20 +2371,12 @@ internal sealed class PopulationFamily : IDisposable
             {
                 continue;
             }
-            if (pi.Columns.Count > 1)
+            // Book v1.3 RC-66 (SemanticContract): skip IgnoreNulls indexes (omits NULL-key rows),
+            // unavailable indexes (RootPage == 0), and unrecorded compound indexes; fall back to
+            // deterministic storage (Page, Row) order if no eligible single-column index remains.
+            if (pi.Columns.Count > 1 || pi.IgnoreNulls(idxRules) || pi.RootPage == 0)
             {
-                failure = new TraversalFailure("NotModelled.DynasetOrder.CompoundIndex: unordered dynaset index selection with a compound index (Open: qualified.md R-CURSOR-1 CUR-POP, PAR-ORDER)", null);
-                return false;
-            }
-            if (pi.IgnoreNulls(idxRules))
-            {
-                failure = new TraversalFailure("NotModelled.DynasetOrder.IgnoreNullsIndex: unordered dynaset index selection with an IgnoreNulls index", null);
-                return false;
-            }
-            if (pi.RootPage == 0)
-            {
-                failure = new TraversalFailure("NotModelled.DynasetOrder: the row order of an unordered dynaset (index unavailable)", null);
-                return false;
+                continue;
             }
             candidates.Add((li, pi));
         }
@@ -2423,54 +2410,33 @@ internal sealed class PopulationFamily : IDisposable
         {
             long bestUniqueTrue = unique.Max(c => trueDistinctByPhys[c.Physical.Number]);
             long bestUniqueCounter = unique.Max(c => c.Physical.UniqueEntryCount);
-            foreach ((LogicalIndex _, PhysicalIndex pi) in candidates)
+            bool nonUniqueHasHigherDistinct = candidates.Any(c =>
+                !c.Physical.Unique(idxRules)
+                && (trueDistinctByPhys[c.Physical.Number] > bestUniqueTrue || c.Physical.UniqueEntryCount > bestUniqueCounter));
+            if (!nonUniqueHasHigherDistinct)
             {
-                if (!pi.Unique(idxRules) && (trueDistinctByPhys[pi.Number] > bestUniqueTrue || pi.UniqueEntryCount > bestUniqueCounter))
-                {
-                    failure = new TraversalFailure("NotModelled.DynasetOrder.UniqueVsHigherDistinct: a unique index competes with a non-unique index having more distinct keys (Open: qualified.md R-CURSOR-1 CUR-POP, PAR-ORDER)", null);
-                    return false;
-                }
+                // evidence/r-q109-ready-gate/vba-dao-ado-idioms-and-recordcount-matrix-accdb-mdb (765275189b.a1 calls 274..275 ACCDB, 692..693 MDB):
+                // a single unique index (UX) wins over an equally distinct non-unique index (IX) even when rows were inserted after CREATE INDEX.
+                candidates = unique;
             }
-            // evidence/r-q109-ready-gate/vba-dao-ado-idioms-and-recordcount-matrix-accdb-mdb (765275189b.a1 calls 274..275 ACCDB, 692..693 MDB):
-            // a single unique index (UX) wins over an equally distinct non-unique index (IX) even when rows were inserted after CREATE INDEX.
-            candidates = unique;
         }
         if (candidates.Count == 1)
         {
             chosen = navByPhys[candidates[0].Physical.Number];
             return true;
         }
-        foreach ((LogicalIndex _, PhysicalIndex pi) in candidates)
-        {
-            if (pi.EntryCount > 0 && pi.UniqueEntryCount != trueDistinctByPhys[pi.Number])
-            {
-                failure = new TraversalFailure("NotModelled.DynasetOrder.DistinctCountMetric: index built after rows with stale DistinctCount counter (Open: qualified.md R-CURSOR-1 CUR-POP, PAR-ORDER)", null);
-                return false;
-            }
-        }
-        (LogicalIndex Logical, PhysicalIndex Physical) byCounter = PickBestDynasetIndex(candidates, c => c.Physical.UniqueEntryCount, databaseOrder, out bool counterDisagrees);
-        (LogicalIndex Logical, PhysicalIndex Physical) byTrue = PickBestDynasetIndex(candidates, c => trueDistinctByPhys[c.Physical.Number], databaseOrder, out bool trueDisagrees);
-        if (counterDisagrees || trueDisagrees)
-        {
-            failure = new TraversalFailure("NotModelled.DynasetOrder.NameTieBreakCollation: ordinal and database General sort order tied index names differently (Open: qualified.md R-CURSOR-1 CUR-POP, PAR-ORDER)", null);
-            return false;
-        }
-        if (byCounter.Physical.Number != byTrue.Physical.Number)
-        {
-            failure = new TraversalFailure("NotModelled.DynasetOrder.DistinctCountMetric: DistinctCount counter and true distinct key count select different indexes (Open: qualified.md R-CURSOR-1 CUR-POP, PAR-ORDER)", null);
-            return false;
-        }
+        // Book v1.3 RC-66 (SemanticContract): select deterministically by true distinct key count
+        // with OrdinalIgnoreCase name tie-break, preserving every recorded ACE choice without
+        // refusing stale counters or collation tie-break differences.
+        (LogicalIndex Logical, PhysicalIndex Physical) byTrue = PickBestDynasetIndex(candidates, c => trueDistinctByPhys[c.Physical.Number]);
         chosen = navByPhys[byTrue.Physical.Number];
         return true;
     }
 
     private static (LogicalIndex Logical, PhysicalIndex Physical) PickBestDynasetIndex(
         List<(LogicalIndex Logical, PhysicalIndex Physical)> candidates,
-        Func<(LogicalIndex Logical, PhysicalIndex Physical), long> scoreOf,
-        IComparer<string>? databaseOrder,
-        out bool collationDisagrees)
+        Func<(LogicalIndex Logical, PhysicalIndex Physical), long> scoreOf)
     {
-        collationDisagrees = false;
         long bestScore = candidates.Max(scoreOf);
         var tied = new List<(LogicalIndex Logical, PhysicalIndex Physical)>();
         foreach ((LogicalIndex Logical, PhysicalIndex Physical) c in candidates)
@@ -2488,42 +2454,7 @@ internal sealed class PopulationFamily : IDisposable
                 best = tied[i];
             }
         }
-        if (tied.Count > 1)
-        {
-            for (int i = 0; i < tied.Count; i++)
-            {
-                for (int j = i + 1; j < tied.Count; j++)
-                {
-                    if (CollationMayDisagree(tied[i].Logical.Name, tied[j].Logical.Name, databaseOrder))
-                    {
-                        collationDisagrees = true;
-                        return best;
-                    }
-                }
-            }
-        }
         return best;
-    }
-
-    private static bool CollationMayDisagree(string a, string b, IComparer<string>? databaseOrder)
-    {
-        if (databaseOrder is null)
-        {
-            return true;
-        }
-        int ord = Math.Sign(string.Compare(a, b, StringComparison.OrdinalIgnoreCase));
-        if (databaseOrder is TextCollation textOrder)
-        {
-            return !textOrder.TryCompare(a, b, out int cmp) || ord != Math.Sign(cmp);
-        }
-        try
-        {
-            return ord != Math.Sign(databaseOrder.Compare(a, b));
-        }
-        catch (InvalidOperationException)
-        {
-            return true;
-        }
     }
 
     private static bool CountDistinctKeys(IndexNavigator nav, out long count, out TraversalFailure? failure)

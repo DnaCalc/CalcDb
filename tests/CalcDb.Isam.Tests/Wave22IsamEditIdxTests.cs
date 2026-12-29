@@ -496,9 +496,9 @@ public sealed class Wave22IsamEditIdxTests
     }
 
     /// <summary>
-    /// Verifies honest <c>NotModelled.DynasetOrder.*</c> refusals on table-opened dynasets with <c>&gt;= 2</c> rows when
-    /// an IgnoreNulls PK/index or compound non-PK index is present, and clean tie-break refusal when index names differ
-    /// on characters outside ASCII alphanumeric without a host <see cref="IComparer{T}"/> collation.
+    /// Book v1.3 RC-66 (SemanticContract): table-opened dynasets with <c>&gt;= 2</c> rows execute deterministically
+    /// with exact row-multiset completeness when an IgnoreNulls PK/index, compound non-PK index, or collation-disagreeing
+    /// index name tie-break is present (falling back to storage order instead of walking IgnoreNulls/compound indexes).
     /// </summary>
     [Fact]
     public void Dynaset_table_cursor_refuses_unrecorded_index_rules_cleanly_when_two_or_more_rows_exist()
@@ -506,17 +506,33 @@ public sealed class Wave22IsamEditIdxTests
         (PageCache cache, ulong pages, TableDefinition big) = OpenReadOnly(Q2Main, "Big");
         var source = new PageSource(cache);
 
-        // Synthetic IgnoreNulls flag on PK_Big must refuse when >= 2 rows exist.
+        static List<long> DrainAllIds(PopulationCursor cursor)
+        {
+            var ids = new List<long>();
+            while (!cursor.Eof)
+            {
+                ids.Add(ReadId(cursor));
+                _ = cursor.MoveNext();
+            }
+            return ids;
+        }
+
+        using PopulationCursor baselineSnap = PopulationCursor.Open(source, D, big, pages, forwardOnly: false, out TraversalFailure? baseFail, snapshot: true)!;
+        Assert.Null(baseFail);
+        List<long> expectedIds = DrainAllIds(baselineSnap);
+        Assert.Equal(2048, expectedIds.Count);
+        List<long> expectedSorted = [.. expectedIds.OrderBy(static x => x)];
+
+        // Synthetic IgnoreNulls flag on PK_Big must never walk the IgnoreNulls index; falls back to complete storage order.
         PhysicalIndex pk = big.PhysicalIndexes[0];
         var ignoreNullsPk = pk with { Flags = (byte)(pk.Flags | D.IndexDescriptor.IgnoreNullsFlag) };
         TableDefinition ignoreNullsTable = big with { PhysicalIndexes = [ignoreNullsPk] };
 
-        PopulationCursor? refused = PopulationCursor.Open(source, D, ignoreNullsTable, pages, forwardOnly: false, out TraversalFailure? fail, snapshot: false);
-        Assert.Null(refused);
-        Assert.NotNull(fail);
-        Assert.StartsWith("NotModelled.DynasetOrder.IgnoreNullsIndex:", fail.Predicate);
+        using PopulationCursor ignoreNullsCur = PopulationCursor.Open(source, D, ignoreNullsTable, pages, forwardOnly: false, out TraversalFailure? fail, snapshot: false)!;
+        Assert.Null(fail);
+        Assert.Equal(expectedIds, DrainAllIds(ignoreNullsCur));
 
-        // Non-PK compound index must refuse cleanly when >= 2 rows exist.
+        // Non-PK compound index falls back cleanly to complete storage order when >= 2 rows exist.
         LogicalIndex nonPk = big.LogicalIndexes[0] with { Name = "IX_Compound", IndexType = 0 };
         PhysicalIndex compoundPhys = pk with
         {
@@ -525,10 +541,9 @@ public sealed class Wave22IsamEditIdxTests
         };
         TableDefinition compoundTable = big with { LogicalIndexes = [nonPk], PhysicalIndexes = [compoundPhys] };
 
-        PopulationCursor? compoundRefused = PopulationCursor.Open(source, D, compoundTable, pages, forwardOnly: false, out TraversalFailure? compoundFail, snapshot: false);
-        Assert.Null(compoundRefused);
-        Assert.NotNull(compoundFail);
-        Assert.StartsWith("NotModelled.DynasetOrder.CompoundIndex:", compoundFail.Predicate);
+        using PopulationCursor compoundCur = PopulationCursor.Open(source, D, compoundTable, pages, forwardOnly: false, out TraversalFailure? compoundFail, snapshot: false)!;
+        Assert.Null(compoundFail);
+        Assert.Equal(expectedIds, DrainAllIds(compoundCur));
 
         // Single-row table bypasses unrecorded index ambiguity and opens in storage order cleanly.
         using var rCursor1b = new ReplayFixture(RCursor1bMain);
@@ -553,40 +568,47 @@ public sealed class Wave22IsamEditIdxTests
         Assert.Null(oneRowFail);
         Assert.Equal(1, ReadId(oneRowOk));
 
-        // Tied non-PK indexes must refuse NameTieBreakCollation when databaseOrder is null or disagrees with OrdinalIgnoreCase.
+        // Tied non-PK indexes resolve deterministically by OrdinalIgnoreCase regardless of databaseOrder / collation disagreement.
         LogicalIndex ixA = big.LogicalIndexes[0] with { Name = "IX", Number = 0, PhysicalNumber = 0, IndexType = 0 };
         LogicalIndex ixB = big.LogicalIndexes[0] with { Name = "IX ", Number = 1, PhysicalNumber = 1, IndexType = 0 };
         PhysicalIndex phys0 = pk with { Number = 0, Flags = D.IndexDescriptor.UniqueFlag };
         PhysicalIndex phys1 = pk with { Number = 1, Flags = D.IndexDescriptor.UniqueFlag };
         TableDefinition tiedTable = big with { LogicalIndexes = [ixA, ixB], PhysicalIndexes = [phys0, phys1] };
 
-        Assert.Null(PopulationCursor.Open(source, D, tiedTable, pages, forwardOnly: false, out TraversalFailure? noCollationFail, snapshot: false));
-        Assert.NotNull(noCollationFail);
-        Assert.StartsWith("NotModelled.DynasetOrder.NameTieBreakCollation:", noCollationFail.Predicate);
+        using (PopulationCursor noCollationCur = PopulationCursor.Open(source, D, tiedTable, pages, forwardOnly: false, out TraversalFailure? noCollationFail, snapshot: false)!)
+        {
+            Assert.Null(noCollationFail);
+            Assert.Equal(expectedSorted, DrainAllIds(noCollationCur));
+        }
 
         IComparer<string> trailingSpaceEqual = Comparer<string>.Create(static (x, y) => string.Compare(x?.TrimEnd(), y?.TrimEnd(), StringComparison.OrdinalIgnoreCase));
-        Assert.Null(PopulationCursor.Open(source, D, tiedTable, pages, forwardOnly: false, out TraversalFailure? disagreeFail, snapshot: false, databaseOrder: trailingSpaceEqual));
-        Assert.NotNull(disagreeFail);
-        Assert.StartsWith("NotModelled.DynasetOrder.NameTieBreakCollation:", disagreeFail.Predicate);
+        using (PopulationCursor disagreeCur = PopulationCursor.Open(source, D, tiedTable, pages, forwardOnly: false, out TraversalFailure? disagreeFail, snapshot: false, databaseOrder: trailingSpaceEqual)!)
+        {
+            Assert.Null(disagreeFail);
+            Assert.Equal(expectedSorted, DrainAllIds(disagreeCur));
+        }
 
         using PopulationCursor agreed = PopulationCursor.Open(source, D, tiedTable, pages, forwardOnly: false, out TraversalFailure? agreedFail, snapshot: false, databaseOrder: StringComparer.OrdinalIgnoreCase)!;
         Assert.Null(agreedFail);
         Assert.Equal(1, ReadId(agreed));
 
-        // Throwing IComparer<string> (e.g. non-General DatabaseCollation.Compare wrapper) or TryCompare == false
-        // must refuse NameTieBreakCollation rather than propagating InvalidOperationException.
+        // Throwing IComparer<string> or non-General DatabaseCollation never throws or refuses; resolves deterministically.
         LogicalIndex ixUnrec = big.LogicalIndexes[0] with { Name = "IX_\u263A", Number = 0, PhysicalNumber = 0, IndexType = 0 };
         TableDefinition unrecTable = big with { LogicalIndexes = [ixUnrec, ixB], PhysicalIndexes = [phys0, phys1] };
 
         IComparer<string> throwingComparer = Comparer<string>.Create(static (_, _) => throw new InvalidOperationException("Unrecorded character"));
-        Assert.Null(PopulationCursor.Open(source, D, unrecTable, pages, forwardOnly: false, out TraversalFailure? throwFail, snapshot: false, databaseOrder: throwingComparer));
-        Assert.NotNull(throwFail);
-        Assert.StartsWith("NotModelled.DynasetOrder.NameTieBreakCollation:", throwFail.Predicate);
+        using (PopulationCursor throwCur = PopulationCursor.Open(source, D, unrecTable, pages, forwardOnly: false, out TraversalFailure? throwFail, snapshot: false, databaseOrder: throwingComparer)!)
+        {
+            Assert.Null(throwFail);
+            Assert.Equal(expectedSorted, DrainAllIds(throwCur));
+        }
 
         DatabaseCollation french = DatabaseCollation.For(new TextSortOrder(LocaleTextKeys.FrenchId, 0, 0))!;
-        Assert.Null(PopulationCursor.Open(source, D, unrecTable, pages, forwardOnly: false, out TraversalFailure? tryFail, snapshot: false, databaseOrder: french));
-        Assert.NotNull(tryFail);
-        Assert.StartsWith("NotModelled.DynasetOrder.NameTieBreakCollation:", tryFail.Predicate);
+        using (PopulationCursor tryCur = PopulationCursor.Open(source, D, unrecTable, pages, forwardOnly: false, out TraversalFailure? tryFail, snapshot: false, databaseOrder: french)!)
+        {
+            Assert.Null(tryFail);
+            Assert.Equal(expectedSorted, DrainAllIds(tryCur));
+        }
 
         // IndexNavigator.BeforeDeleted clamps safely when a deleted ordinal exceeds the current leaf count.
         var nav = new IndexNavigator(source, D, pk, big.FirstPage);

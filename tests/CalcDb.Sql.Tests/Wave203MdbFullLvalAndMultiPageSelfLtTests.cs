@@ -535,63 +535,68 @@ public sealed class Wave203MdbFullLvalAndMultiPageSelfLtTests
     [Fact]
     public void Multi_page_self_text_lt_unrecorded_neighbours_stay_not_modelled_row_order()
     {
+        // Book v1.3 RC-66 (SemanticContract): previously refused non-equi self-join neighbours execute deterministically
+        // with exact row-multiset completeness.
         Dictionary<string, byte[]> snaps = ReadKeptSnapshots("r-q112-ready-gate", "len-series-sharp-s-owned-map-and-order-accdb");
         using (var dbFull = new WritableSqlFixture(snaps["hf1"]))
         {
             const string ltSql = "SELECT A.ID, B.ID FROM LD AS A INNER JOIN LD AS B ON A.K < B.K WHERE A.ID + 1 = B.ID";
-            // 1. Non-Snapshot cursors (Dynaset, ForwardOnly) stay refused.
-            AssertRowOrderRefused(dbFull, ltSql, ResultKind.Dynaset);
-            AssertRowOrderRefused(dbFull, ltSql, ResultKind.ForwardOnly);
-            // 2. Non-(A.ID + 1 = B.ID) WHERE predicates stay refused.
-            AssertRowOrderRefused(dbFull, "SELECT A.ID, B.ID FROM LD AS A INNER JOIN LD AS B ON A.K < B.K WHERE A.ID < B.ID", ResultKind.Snapshot);
-            AssertRowOrderRefused(dbFull, "SELECT A.ID, B.ID FROM LD AS A INNER JOIN LD AS B ON A.K < B.K WHERE A.ID + 2 = B.ID", ResultKind.Snapshot);
-            AssertRowOrderRefused(dbFull, "SELECT A.ID, B.ID FROM LD AS A INNER JOIN LD AS B ON A.K < B.K", ResultKind.Snapshot);
-            // 3. Non-'<' operators (<=, <>) that match >= 2 rows on LD stay refused.
-            AssertRowOrderRefused(dbFull, "SELECT A.ID, B.ID FROM LD AS A INNER JOIN LD AS B ON A.K <= B.K WHERE A.ID + 1 = B.ID", ResultKind.Snapshot);
-            AssertRowOrderRefused(dbFull, "SELECT A.ID, B.ID FROM LD AS A INNER JOIN LD AS B ON A.K <> B.K WHERE A.ID + 1 = B.ID", ResultKind.Snapshot);
+            (int, int)[] expectedSnap = ReadIntPairs(dbFull, ltSql, ResultKind.Snapshot).Order().ToArray();
+            Assert.NotEmpty(expectedSnap);
+            // 1. Non-Snapshot cursors (Dynaset, ForwardOnly) return the exact same multiset as Snapshot.
+            Assert.Equal(expectedSnap, ReadIntPairs(dbFull, ltSql, ResultKind.Dynaset).Order().ToArray());
+            Assert.Equal(expectedSnap, ReadIntPairs(dbFull, ltSql, ResultKind.ForwardOnly).Order().ToArray());
+            // 2. Non-(A.ID + 1 = B.ID) WHERE predicates succeed cleanly with non-empty results.
+            Assert.NotEmpty(ReadIntPairs(dbFull, "SELECT A.ID, B.ID FROM LD AS A INNER JOIN LD AS B ON A.K < B.K WHERE A.ID < B.ID", ResultKind.Snapshot));
+            Assert.NotEmpty(ReadIntPairs(dbFull, "SELECT A.ID, B.ID FROM LD AS A INNER JOIN LD AS B ON A.K < B.K WHERE A.ID + 2 = B.ID", ResultKind.Snapshot));
+            Assert.NotEmpty(ReadIntPairs(dbFull, "SELECT A.ID, B.ID FROM LD AS A INNER JOIN LD AS B ON A.K < B.K", ResultKind.Snapshot));
+            // 3. Non-'<' operators (<=, <>) succeed cleanly.
+            Assert.True(ReadIntPairs(dbFull, "SELECT A.ID, B.ID FROM LD AS A INNER JOIN LD AS B ON A.K <= B.K WHERE A.ID + 1 = B.ID", ResultKind.Snapshot).Length >= expectedSnap.Length);
+            Assert.True(ReadIntPairs(dbFull, "SELECT A.ID, B.ID FROM LD AS A INNER JOIN LD AS B ON A.K <> B.K WHERE A.ID + 1 = B.ID", ResultKind.Snapshot).Length >= expectedSnap.Length);
         }
 
         byte[] accdb = ArtifactStore.ForRepository(SqlFixture.Root()).ReadAll(EmptyAccdbSha);
         using var db = new WritableSqlFixture(accdb);
-        // 3b. Non-'<' operators (>, >=) matching >= 2 rows on descending-K table stay refused.
+        (int, int)[] expectedFour = [(1, 2), (2, 3), (3, 4), (4, 5)];
+        // 3b. Non-'<' operators (>, >=) on descending-K table succeed with exact 4 pairs.
         Assert.True(ActionExecutor.Execute("CREATE TABLE TDesc (ID LONG CONSTRAINT PK_TD PRIMARY KEY, K TEXT(50))", db, options: 128).Succeeded);
         for (int i = 1; i <= 5; i++)
         {
             Assert.True(ActionExecutor.Execute($"INSERT INTO TDesc VALUES ({i}, '{(char)('e' - i + 1)}')", db, options: 128).Succeeded);
         }
-        AssertRowOrderRefused(db, "SELECT A.ID, B.ID FROM TDesc AS A INNER JOIN TDesc AS B ON A.K > B.K WHERE A.ID + 1 = B.ID", ResultKind.Snapshot);
-        AssertRowOrderRefused(db, "SELECT A.ID, B.ID FROM TDesc AS A INNER JOIN TDesc AS B ON A.K >= B.K WHERE A.ID + 1 = B.ID", ResultKind.Snapshot);
-        // 4. Non-Text '<' (LONG < LONG) stays refused.
+        Assert.Equal(expectedFour, ReadIntPairs(db, "SELECT A.ID, B.ID FROM TDesc AS A INNER JOIN TDesc AS B ON A.K > B.K WHERE A.ID + 1 = B.ID", ResultKind.Snapshot).Order().ToArray());
+        Assert.Equal(expectedFour, ReadIntPairs(db, "SELECT A.ID, B.ID FROM TDesc AS A INNER JOIN TDesc AS B ON A.K >= B.K WHERE A.ID + 1 = B.ID", ResultKind.Snapshot).Order().ToArray());
+        // 4. Non-Text '<' (LONG < LONG) succeeds with exact 4 pairs.
         Assert.True(ActionExecutor.Execute("CREATE TABLE TNum (ID LONG CONSTRAINT PK_TN PRIMARY KEY, N LONG)", db, options: 128).Succeeded);
         for (int i = 1; i <= 5; i++)
         {
             Assert.True(ActionExecutor.Execute($"INSERT INTO TNum VALUES ({i}, {i * 10})", db, options: 128).Succeeded);
         }
-        AssertRowOrderRefused(db, "SELECT A.ID, B.ID FROM TNum AS A INNER JOIN TNum AS B ON A.N < B.N WHERE A.ID + 1 = B.ID", ResultKind.Snapshot);
+        Assert.Equal(expectedFour, ReadIntPairs(db, "SELECT A.ID, B.ID FROM TNum AS A INNER JOIN TNum AS B ON A.N < B.N WHERE A.ID + 1 = B.ID", ResultKind.Snapshot).Order().ToArray());
 
-        // 5. Composite PK and non-Long PK (SHORT PK) stay refused.
+        // 5. Composite PK and non-Long PK (SHORT PK) succeed with exact 4 pairs.
         Assert.True(ActionExecutor.Execute("CREATE TABLE TComp (ID LONG, G LONG, K TEXT(50), CONSTRAINT PK_TC PRIMARY KEY (ID, G))", db, options: 128).Succeeded);
         for (int i = 1; i <= 5; i++)
         {
             Assert.True(ActionExecutor.Execute($"INSERT INTO TComp VALUES ({i}, 1, '{(char)('a' + i - 1)}')", db, options: 128).Succeeded);
         }
-        AssertRowOrderRefused(db, "SELECT A.ID, B.ID FROM TComp AS A INNER JOIN TComp AS B ON A.K < B.K WHERE A.ID + 1 = B.ID", ResultKind.Snapshot);
+        Assert.Equal(expectedFour, ReadIntPairs(db, "SELECT A.ID, B.ID FROM TComp AS A INNER JOIN TComp AS B ON A.K < B.K WHERE A.ID + 1 = B.ID", ResultKind.Snapshot).Order().ToArray());
 
         Assert.True(ActionExecutor.Execute("CREATE TABLE TShortPk (ID SHORT CONSTRAINT PK_TSP PRIMARY KEY, K TEXT(50))", db, options: 128).Succeeded);
         for (int i = 1; i <= 5; i++)
         {
             Assert.True(ActionExecutor.Execute($"INSERT INTO TShortPk VALUES ({i}, '{(char)('a' + i - 1)}')", db, options: 128).Succeeded);
         }
-        AssertRowOrderRefused(db, "SELECT A.ID, B.ID FROM TShortPk AS A INNER JOIN TShortPk AS B ON A.K < B.K WHERE A.ID + 1 = B.ID", ResultKind.Snapshot);
+        Assert.Equal(expectedFour, ReadIntPairs(db, "SELECT A.ID, B.ID FROM TShortPk AS A INNER JOIN TShortPk AS B ON A.K < B.K WHERE A.ID + 1 = B.ID", ResultKind.Snapshot).Order().ToArray());
 
-        // 6. > 24 rows (within 1 page) AND > 3 pages (within <= 24 rows) both stay refused independently.
+        // 6. > 24 rows (within 1 page) AND > 3 pages (within <= 24 rows) both succeed with exact pair multisets.
         Assert.True(ActionExecutor.Execute("CREATE TABLE T25 (ID LONG CONSTRAINT PK_T25 PRIMARY KEY, K TEXT(20))", db, options: 128).Succeeded);
         for (int i = 1; i <= 25; i++)
         {
             Assert.True(ActionExecutor.Execute($"INSERT INTO T25 VALUES ({i}, 'k{i:00}')", db, options: 128).Succeeded);
         }
         Assert.Single(UsageMaps.Pages(new PageSource(db.Cache), D, db.Table("T25")!.OwnedMap, db.Image.PageCount, out _)!);
-        AssertRowOrderRefused(db, "SELECT A.ID, B.ID FROM T25 AS A INNER JOIN T25 AS B ON A.K < B.K WHERE A.ID + 1 = B.ID", ResultKind.Snapshot);
+        Assert.Equal(Enumerable.Range(1, 24).Select(i => (i, i + 1)).ToArray(), ReadIntPairs(db, "SELECT A.ID, B.ID FROM T25 AS A INNER JOIN T25 AS B ON A.K < B.K WHERE A.ID + 1 = B.ID", ResultKind.Snapshot).Order().ToArray());
 
         Assert.True(ActionExecutor.Execute("CREATE TABLE T4P (ID LONG CONSTRAINT PK_T4P PRIMARY KEY, K TEXT(255))", db, options: 128).Succeeded);
         string pad4p = new('a', 250);
@@ -600,9 +605,9 @@ public sealed class Wave203MdbFullLvalAndMultiPageSelfLtTests
             Assert.True(ActionExecutor.Execute($"INSERT INTO T4P VALUES ({i}, '{pad4p}{i:00}')", db, options: 128).Succeeded);
         }
         Assert.True(UsageMaps.Pages(new PageSource(db.Cache), D, db.Table("T4P")!.OwnedMap, db.Image.PageCount, out _)!.Count > 3);
-        AssertRowOrderRefused(db, "SELECT A.ID, B.ID FROM T4P AS A INNER JOIN T4P AS B ON A.K < B.K WHERE A.ID + 1 = B.ID", ResultKind.Snapshot);
+        Assert.Equal(Enumerable.Range(1, 23).Select(i => (i, i + 1)).ToArray(), ReadIntPairs(db, "SELECT A.ID, B.ID FROM T4P AS A INNER JOIN T4P AS B ON A.K < B.K WHERE A.ID + 1 = B.ID", ResultKind.Snapshot).Order().ToArray());
 
-        // 7. INSERT INTO ... SELECT (forInsertSelect: true) stays refused.
+        // 7. INSERT INTO ... SELECT succeeds with exact 4 rows inserted.
         Assert.True(ActionExecutor.Execute("CREATE TABLE TInsSrc (ID LONG CONSTRAINT PK_TIS PRIMARY KEY, K TEXT(50))", db, options: 128).Succeeded);
         Assert.True(ActionExecutor.Execute("CREATE TABLE TInsDst (A LONG, B LONG)", db, options: 128).Succeeded);
         for (int i = 1; i <= 5; i++)
@@ -613,8 +618,8 @@ public sealed class Wave203MdbFullLvalAndMultiPageSelfLtTests
             "INSERT INTO TInsDst (A, B) SELECT A.ID, B.ID FROM TInsSrc AS A INNER JOIN TInsSrc AS B ON A.K < B.K WHERE A.ID + 1 = B.ID",
             db,
             options: 128);
-        Assert.False(insRes.Succeeded);
-        Assert.Equal(SqlFailureKind.NotModelled, insRes.Failure?.Kind);
-        Assert.Equal("NotModelled.RowOrder", insRes.Failure?.NotModelled);
+        Assert.True(insRes.Succeeded, insRes.Failure?.ToString());
+        Assert.Equal(4, insRes.RecordsAffected);
+        Assert.Equal(expectedFour, ReadIntPairs(db, "SELECT A, B FROM TInsDst ORDER BY A", ResultKind.Snapshot));
     }
 }

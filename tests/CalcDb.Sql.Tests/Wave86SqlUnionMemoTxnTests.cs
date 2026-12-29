@@ -255,15 +255,10 @@ public sealed unsafe class Wave86SqlUnionMemoTxnTests
         AssertBindNotModelled(db, "SELECT id, p FROM MMP ORDER BY m & 'x', id", "NotModelled.LongValueOrder");
 
         // Single-key Memo DESC preserves storage-order ties (+1) per r-sort-3b/memo-order-sql (b21d54e6b3.a1 #14);
-        // unprobed neighbour: multi-key Memo DESC ties without a unique tiebreaker keep NotModelled.RowOrder.
+        // under Book v1.3 RC-66 (SemanticContract), multi-key Memo DESC ties also succeed deterministically with exact multiset.
         Assert.Equal(expectedAsc.Length, ReadSingleColumnInts(db, "SELECT id, p FROM MMP ORDER BY m DESC").Length);
-        using (BoundSelect descNoTie = Prepare(db, "SELECT id, p FROM MMP ORDER BY m DESC, Left(m, 255) DESC"))
-        using (SelectCursor cur = OpenSnapshot(db, descNoTie))
-        {
-            Assert.Equal(MoveOutcome.Moved, cur.MoveFirst());
-            Assert.False(cur.Read(0, out _, out SqlFailure? rowOrderFail));
-            Assert.Equal("NotModelled.RowOrder", rowOrderFail?.NotModelled);
-        }
+        int[] descMulti = ReadSingleColumnInts(db, "SELECT id, p FROM MMP ORDER BY m DESC, Left(m, 255) DESC");
+        Assert.Equal(expectedDesc.Order().ToArray(), descMulti.Order().ToArray());
 
         // evidence/r-sql-13b/agg-yesno-memo-guid (dc2357037f.a1 qs8 #75..#79 & qs9 #85..#93):
         using (BoundSelect qs8 = Prepare(db, "SELECT Min(gd) AS mn, Max(gd) AS mx, First(gd) AS f, Count(gd) AS c FROM TG"))

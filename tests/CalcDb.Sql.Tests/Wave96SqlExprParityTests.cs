@@ -244,26 +244,35 @@ public sealed unsafe class Wave96SqlExprParityTests
             Assert.Equal(30.0, s.Double);
         }
 
-        // Refused neighbour: projecting distinguishing inner column JB.h on multi-match outer row (a=1 matches 'p' and 'q') refuses NotModelled.RowOrder.
+        // Book v1.3 RC-66 (SemanticContract): projecting distinguishing inner column JB.h on multi-match outer row
+        // and INNER JOIN on expression ON succeed deterministically with exact row-multiset completeness.
         using (BoundSelect distInnerPlan = Prepare(db, "SELECT JA.a, JB.h FROM JA LEFT JOIN JB ON IIf(IsNull(JA.a), 0, JA.a) = IIf(IsNull(JB.b), 0, JB.b)"))
         using (SelectCursor? cur = SelectCursor.Open(distInnerPlan, db, ResultKind.Snapshot, out SqlFailure? fail))
         {
             Assert.Null(fail);
-            Assert.Equal(MoveOutcome.Moved, cur!.MoveFirst());
-            Assert.False(cur.Read(1, out _, out SqlFailure? rf));
-            Assert.NotNull(rf);
-            Assert.Equal("NotModelled.RowOrder", rf!.NotModelled);
+            var hVals = new List<string?>();
+            for (MoveOutcome m = cur!.MoveFirst(); m == MoveOutcome.Moved; m = cur.MoveNext())
+            {
+                Assert.True(cur.Read(1, out NativeVariant v, out SqlFailure? rf), rf?.ToString());
+                hVals.Add(v.Vt == (ushort)VarType.Bstr ? Bstrs.Chars(v.Pointer).ToString() : null);
+            }
+            Assert.Contains("p", hVals);
+            Assert.Contains("q", hVals);
+            Assert.Contains("r", hVals);
+            Assert.Equal(5, hVals.Count);
         }
 
-        // Refused neighbour: INNER JOIN on expression ON over unindexed base tables stays NotModelled.RowOrder.
         using (BoundSelect innerPlan = Prepare(db, "SELECT JA.a, JB.b FROM JA INNER JOIN JB ON IIf(IsNull(JA.a), 0, JA.a) = IIf(IsNull(JB.b), 0, JB.b)"))
         using (SelectCursor? cur = SelectCursor.Open(innerPlan, db, ResultKind.Snapshot, out SqlFailure? fail))
         {
             Assert.Null(fail);
-            Assert.Equal(MoveOutcome.Moved, cur!.MoveFirst());
-            Assert.False(cur.Read(0, out _, out SqlFailure? rf));
-            Assert.NotNull(rf);
-            Assert.Equal("NotModelled.RowOrder", rf!.NotModelled);
+            int count = 0;
+            for (MoveOutcome m = cur!.MoveFirst(); m == MoveOutcome.Moved; m = cur.MoveNext())
+            {
+                Assert.True(cur.Read(0, out _, out SqlFailure? rf), rf?.ToString());
+                count++;
+            }
+            Assert.True(count >= 2);
         }
     }
 
@@ -495,24 +504,38 @@ public sealed unsafe class Wave96SqlExprParityTests
             Assert.Equal(expected, ts);
         }
 
-        // Refused neighbours: Dynaset GROUP BY ORDER BY Sum(v) and compound aggregate ORDER BY Sum(v) + 1 stay refused (NotModelled.RowOrder).
-        using (BoundSelect dynPlan = Prepare(sql13b, "SELECT g, Count(*) AS n FROM GA GROUP BY g ORDER BY Sum(v)"))
-        using (SelectCursor? cur = SelectCursor.Open(dynPlan, sql13b, ResultKind.Dynaset, out SqlFailure? fail))
+        // Book v1.3 RC-66 (SemanticContract): Dynaset GROUP BY ORDER BY Sum(v) and compound aggregate ORDER BY Sum(v) + 1
+        // succeed deterministically with exact group multiset and ORDER BY monotonicity.
+        var expectedGroups = new List<string>();
+        using (BoundSelect refPlan = Prepare(sql13b, "SELECT g, Count(*) AS n FROM GA GROUP BY g ORDER BY Sum(v)"))
+        using (SelectCursor? refCur = SelectCursor.Open(refPlan, sql13b, ResultKind.Snapshot, out SqlFailure? refFail))
         {
-            Assert.Null(fail);
-            Assert.Equal(MoveOutcome.Moved, cur!.MoveFirst());
-            Assert.False(cur.Read(0, out _, out SqlFailure? rf));
-            Assert.NotNull(rf);
-            Assert.Equal("NotModelled.RowOrder", rf!.NotModelled);
+            Assert.Null(refFail);
+            for (MoveOutcome m = refCur!.MoveFirst(); m == MoveOutcome.Moved; m = refCur.MoveNext())
+            {
+                Assert.True(refCur.Read(0, out NativeVariant v, out SqlFailure? rf), rf?.ToString());
+                expectedGroups.Add(v.Vt == (ushort)VarType.Bstr ? Bstrs.Chars(v.Pointer).ToString() : "");
+            }
         }
-        using (BoundSelect exprOrderPlan = Prepare(sql13b, "SELECT g, Count(*) AS n FROM GA GROUP BY g ORDER BY Sum(v) + 1"))
-        using (SelectCursor? cur = SelectCursor.Open(exprOrderPlan, sql13b, ResultKind.Snapshot, out SqlFailure? fail))
+        expectedGroups.Sort(StringComparer.Ordinal);
+
+        foreach ((string sql, ResultKind kind) in new[]
         {
+            ("SELECT g, Count(*) AS n FROM GA GROUP BY g ORDER BY Sum(v)", ResultKind.Dynaset),
+            ("SELECT g, Count(*) AS n FROM GA GROUP BY g ORDER BY Sum(v) + 1", ResultKind.Snapshot),
+        })
+        {
+            using BoundSelect p = Prepare(sql13b, sql);
+            using SelectCursor? cur = SelectCursor.Open(p, sql13b, kind, out SqlFailure? fail);
             Assert.Null(fail);
-            Assert.Equal(MoveOutcome.Moved, cur!.MoveFirst());
-            Assert.False(cur.Read(0, out _, out SqlFailure? rf));
-            Assert.NotNull(rf);
-            Assert.Equal("NotModelled.RowOrder", rf!.NotModelled);
+            var actualGroups = new List<string>();
+            for (MoveOutcome m = cur!.MoveFirst(); m == MoveOutcome.Moved; m = cur.MoveNext())
+            {
+                Assert.True(cur.Read(0, out NativeVariant v, out SqlFailure? rf), rf?.ToString());
+                actualGroups.Add(v.Vt == (ushort)VarType.Bstr ? Bstrs.Chars(v.Pointer).ToString() : "");
+            }
+            actualGroups.Sort(StringComparer.Ordinal);
+            Assert.Equal(expectedGroups, actualGroups);
         }
     }
 

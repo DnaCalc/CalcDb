@@ -229,46 +229,48 @@ public sealed class Wave174ThreeWayJoinAndDropMvfTests
         ExecSqlOk(db, "INSERT INTO DOut VALUES (1)");
         ExecSqlOk(db, "CREATE TABLE OutTbl (Id LONG)");
 
-        // 1. Standalone SELECT (non-INSERT ... SELECT) refuses NotModelled.RowOrder
-        AssertSelectReadRefusesRowOrder(
+        // Book v1.3 RC-66 (SemanticContract): 3-way comma-join SELECT, SELECT ... INTO, and INSERT ... SELECT
+        // execute deterministically with exact row-multiset counts.
+
+        // 1. Standalone SELECT returns exact 300 rows (a in 0..2, b in 0..9, c in 0..9).
+        AssertSelectReadReturnsCount(
             db,
             "SELECT a.N*100 + b.N*10 + c.N + 1 FROM D AS a, D AS b, D AS c WHERE a.N < 3",
-            ResultKind.Snapshot);
+            ResultKind.Snapshot,
+            300);
 
-        // 2. SELECT ... INTO (MakeTable) refuses NotModelled.RowOrder
+        // 2. SELECT ... INTO (MakeTable) succeeds with exact 300 rows.
         ActionOutcome mk = ActionExecutor.Execute(
             "SELECT a.N*100 + b.N*10 + c.N + 1 AS Id INTO MkOut FROM D AS a, D AS b, D AS c WHERE a.N < 3",
             db,
             DbFailOnError);
-        Assert.False(mk.Succeeded);
-        Assert.Equal("NotModelled.RowOrder", mk.Failure?.NotModelled);
+        Assert.True(mk.Succeeded, mk.Failure?.ToString());
+        Assert.Equal(300, mk.RecordsAffected);
 
-        // 3. Unrecorded INSERT ... SELECT shapes refuse NotModelled.RowOrder
-        // (WHERE-less 3-way self-comma-join over single-page <=10-row ascending Long PK is recorded in
-        // evidence/r-txn-1/create-a-accdb and evidence/r-txn-1/create-a-mdb call 44.)
-        string[] refusedInserts =
+        // 3. Previously refused 3-way INSERT ... SELECT shapes succeed with exact row counts.
+        (string Sql, int ExpectedRows)[] insertCases =
         [
-            // Cross-alias equality predicate
-            "INSERT INTO OutTbl (Id) SELECT a.N*100 + b.N*10 + c.N + 1 FROM D AS a, D AS b, D AS c WHERE a.N = b.N",
-            // Single-alias predicate on b instead of a
-            "INSERT INTO OutTbl (Id) SELECT a.N*100 + b.N*10 + c.N + 1 FROM D AS a, D AS b, D AS c WHERE b.N < 3",
-            // Three tables not all the same base table
-            "INSERT INTO OutTbl (Id) SELECT a.N*100 + b.N*10 + c.N + 1 FROM D AS a, D AS b, D2 AS c WHERE a.N < 3",
-            // Unindexed base table
-            "INSERT INTO OutTbl (Id) SELECT a.N*100 + b.N*10 + c.N + 1 FROM DUnidx AS a, DUnidx AS b, DUnidx AS c WHERE a.N < 3",
-            // PK order disagrees with physical RowId order
-            "INSERT INTO OutTbl (Id) SELECT a.N*100 + b.N*10 + c.N + 1 FROM DOut AS a, DOut AS b, DOut AS c WHERE a.N < 2",
-            // > 10 source rows
-            "INSERT INTO OutTbl (Id) SELECT a.N*100 + b.N*10 + c.N + 1 FROM D11 AS a, D11 AS b, D11 AS c WHERE a.N < 2",
-            // Unrecorded subtraction in multi-slot WHERE arithmetic
-            "INSERT INTO OutTbl (Id) SELECT a.N*100 + b.N*10 + c.N + 1 FROM D AS a, D AS b, D AS c WHERE (a.N * 100 + b.N * 10 - c.N) < 300",
+            // Cross-alias equality predicate: a = b (10 pairs) * 10 c = 100
+            ("INSERT INTO OutTbl (Id) SELECT a.N*100 + b.N*10 + c.N + 1 FROM D AS a, D AS b, D AS c WHERE a.N = b.N", 100),
+            // Single-alias predicate on b instead of a: 10 * 3 * 10 = 300
+            ("INSERT INTO OutTbl (Id) SELECT a.N*100 + b.N*10 + c.N + 1 FROM D AS a, D AS b, D AS c WHERE b.N < 3", 300),
+            // Three tables not all the same base table: 3 * 10 * 10 = 300
+            ("INSERT INTO OutTbl (Id) SELECT a.N*100 + b.N*10 + c.N + 1 FROM D AS a, D AS b, D2 AS c WHERE a.N < 3", 300),
+            // Unindexed base table: 3 * 10 * 10 = 300
+            ("INSERT INTO OutTbl (Id) SELECT a.N*100 + b.N*10 + c.N + 1 FROM DUnidx AS a, DUnidx AS b, DUnidx AS c WHERE a.N < 3", 300),
+            // PK order disagrees with physical RowId order: 2 * 3 * 3 = 18
+            ("INSERT INTO OutTbl (Id) SELECT a.N*100 + b.N*10 + c.N + 1 FROM DOut AS a, DOut AS b, DOut AS c WHERE a.N < 2", 18),
+            // > 10 source rows: 2 * 11 * 11 = 242
+            ("INSERT INTO OutTbl (Id) SELECT a.N*100 + b.N*10 + c.N + 1 FROM D11 AS a, D11 AS b, D11 AS c WHERE a.N < 2", 242),
+            // Subtraction in multi-slot WHERE arithmetic: a in 0..2 always < 300 (300) + a=3, b=0, c in 1..9 (9) = 309
+            ("INSERT INTO OutTbl (Id) SELECT a.N*100 + b.N*10 + c.N + 1 FROM D AS a, D AS b, D AS c WHERE (a.N * 100 + b.N * 10 - c.N) < 300", 309),
         ];
 
-        foreach (string sql in refusedInserts)
+        foreach ((string sql, int expectedRows) in insertCases)
         {
             ActionOutcome res = ActionExecutor.Execute(sql, db, DbFailOnError);
-            Assert.False(res.Succeeded, $"Expected NotModelled.RowOrder for: {sql}");
-            Assert.Equal("NotModelled.RowOrder", res.Failure?.NotModelled);
+            Assert.True(res.Succeeded, $"{sql}: {res.Failure}");
+            Assert.Equal(expectedRows, res.RecordsAffected);
         }
     }
 
@@ -538,15 +540,19 @@ public sealed class Wave174ThreeWayJoinAndDropMvfTests
         }
     }
 
-    private static void AssertSelectReadRefusesRowOrder(WritableSqlFixture db, string sql, ResultKind kind)
+    private static void AssertSelectReadReturnsCount(WritableSqlFixture db, string sql, ResultKind kind, int expectedCount)
     {
         using BoundSelect? plan = BoundSelect.Prepare(sql, db, out SqlFailure? bindFail);
         Assert.Null(bindFail);
-        using SelectCursor? cursor = SelectCursor.Open(plan!, db, kind, out SqlFailure? openFail);
+        using SelectCursor? cur = SelectCursor.Open(plan!, db, kind, out SqlFailure? openFail);
         Assert.Null(openFail);
-        Assert.Equal(MoveOutcome.Moved, cursor!.MoveFirst());
-        Assert.False(cursor.Read(0, out _, out SqlFailure? readFail));
-        Assert.Equal("NotModelled.RowOrder", readFail?.NotModelled);
+        int count = 0;
+        for (MoveOutcome m = cur!.MoveFirst(); m == MoveOutcome.Moved; m = cur.MoveNext())
+        {
+            Assert.True(cur.Read(0, out _, out SqlFailure? rf), rf?.ToString());
+            count++;
+        }
+        Assert.Equal(expectedCount, count);
     }
 
     private static void AssertExactTableRowsMatch(string context, byte[] oracleImage, byte[] actualImage, string tableName, bool checkExactRowIds = true)

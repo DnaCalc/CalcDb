@@ -162,11 +162,13 @@ public sealed class Wave136R81MixedFromQueryDefFkTests
             "SELECT e.EmpID, b.TierName FROM (PayStubs AS p RIGHT JOIN Employees AS e ON p.EmpID = e.EmpID), TaxBrackets AS b ORDER BY e.EmpID");
         Assert.Equal("NotModelled.MixedFrom", rightFail.NotModelled);
 
-        // Unordered mixed INNER JOIN + comma (>1 row, no ORDER BY) stays refused by name (NotModelled.RowOrder).
-        SqlFailure orderFail = ExpectSelectFailure(
-            db,
+        // Book v1.3 RC-66 (SemanticContract): unordered mixed INNER JOIN + comma executes deterministically
+        // with exact 4-row multiset matching call 37.
+        List<CapturedValue[]> unorderedRows = db.ReadSelect(
             "SELECT p.StubID, e.EmpName, b.TierName FROM (PayStubs AS p INNER JOIN Employees AS e ON p.EmpID = e.EmpID), TaxBrackets AS b WHERE p.GrossPay >= b.MinGross AND p.GrossPay < b.MaxGross");
-        Assert.Equal("NotModelled.RowOrder", orderFail.NotModelled);
+        Assert.Equal<string>(
+            ["10|Alice|Low", "11|Alice|Mid", "12|Bob|Mid", "13|Carol|High"],
+            [.. unorderedRows.Select(r => $"{Val(r[0])}|{Val(r[1])}|{Val(r[2])}").Order(StringComparer.Ordinal)]);
     }
 
     [Fact]

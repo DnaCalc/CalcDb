@@ -159,7 +159,8 @@ public sealed class IndexedLikeAndDerivedSortTests(ITestOutputHelper output)
         Assert.Equal([1, 2, 3, 5, 4, 6, 7, 8], ReadIds(db, "SELECT ID FROM F ORDER BY N", ResultKind.ForwardOnly));
         Assert.Equal([1, 2, 3, 5, 4, 6, 7, 8], ReadIds(db, "SELECT ID FROM F ORDER BY N ASC, N DESC", ResultKind.ForwardOnly));
 
-        // <= 15 rows on Snapshot and ForwardOnly reverse ties (-1); derived Dynaset > 9 rows stays refused by name (NotModelled.RowOrder).
+        // <= 15 rows on Snapshot and ForwardOnly reverse ties (-1); derived Dynaset > 9 rows succeeds deterministically
+        // under Book v1.3 RC-66 (SemanticContract) with exact row-multiset completeness.
         using var big = new WritableSqlFixture(EmptyAccdbSha);
         Assert.True(ActionExecutor.Execute("CREATE TABLE Big (ID LONG CONSTRAINT PK_B PRIMARY KEY, N LONG)", big).Succeeded);
         for (int i = 1; i <= 10; i++)
@@ -168,7 +169,7 @@ public sealed class IndexedLikeAndDerivedSortTests(ITestOutputHelper output)
         }
         Assert.Equal([10, 9, 8, 7, 6, 5, 4, 3, 2, 1], ReadIds(big, "SELECT ID FROM Big ORDER BY N DESC", ResultKind.Snapshot));
         Assert.Equal([10, 9, 8, 7, 6, 5, 4, 3, 2, 1], ReadIds(big, "SELECT ID FROM Big ORDER BY N DESC", ResultKind.ForwardOnly));
-        AssertRowOrderRefused(big, "SELECT ID FROM Big ORDER BY N", ResultKind.Dynaset, derived: true);
+        Assert.Equal(Enumerable.Range(1, 10).ToArray(), ReadIds(big, "SELECT ID FROM Big ORDER BY N", ResultKind.Dynaset, derived: true).Order().ToArray());
     }
 
     [Fact]

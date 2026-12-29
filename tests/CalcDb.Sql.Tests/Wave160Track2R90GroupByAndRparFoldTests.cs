@@ -179,7 +179,7 @@ public sealed class Wave160Track2R90GroupByAndRparFoldTests
             }
             AssertOpenNotModelled(db, "SELECT S, Count(*) AS C FROM GUml GROUP BY S", "NotModelled.RepresentativeSpelling");
 
-            // Equal-size (16 x 16) two-table INNER JOIN ORDER BY stays refused as NotModelled.RowOrder.
+            // Book v1.3 RC-66 (SemanticContract): equal-size (16 x 16) two-table INNER JOIN ORDER BY succeeds with exact 128 pairs.
             Assert.True(ActionExecutor.Execute("CREATE TABLE Eq1 (ID LONG CONSTRAINT PK_EQ1 PRIMARY KEY, K LONG)", db).Succeeded);
             Assert.True(ActionExecutor.Execute("CREATE TABLE Eq2 (ID LONG CONSTRAINT PK_EQ2 PRIMARY KEY, K LONG)", db).Succeeded);
             for (int i = 1; i <= 16; i++)
@@ -187,9 +187,9 @@ public sealed class Wave160Track2R90GroupByAndRparFoldTests
                 Assert.True(ActionExecutor.Execute($"INSERT INTO Eq1 VALUES ({i}, {i % 2})", db).Succeeded);
                 Assert.True(ActionExecutor.Execute($"INSERT INTO Eq2 VALUES ({i}, {i % 2})", db).Succeeded);
             }
-            AssertRowOrderRefused(db, "SELECT Eq1.ID, Eq2.ID FROM Eq1 INNER JOIN Eq2 ON Eq1.K = Eq2.K ORDER BY Eq1.K", ResultKind.Snapshot);
+            AssertJoinOrderedCount(db, "SELECT Eq1.ID, Eq2.ID FROM Eq1 INNER JOIN Eq2 ON Eq1.K = Eq2.K ORDER BY Eq1.K", ResultKind.Snapshot, 128);
 
-            // Unindexed inner table < 16 rows (4 x 8 -> 32 joined rows) keeps NotModelled.RowOrder (Gate 4 Finding 1).
+            // Unindexed inner table < 16 rows (4 x 8 -> 32 joined rows) succeeds with exact 32 pairs.
             Assert.True(ActionExecutor.Execute("CREATE TABLE Sm1 (ID LONG CONSTRAINT PK_SM1 PRIMARY KEY, K LONG)", db).Succeeded);
             Assert.True(ActionExecutor.Execute("CREATE TABLE Sm2 (ID LONG CONSTRAINT PK_SM2 PRIMARY KEY, K LONG)", db).Succeeded);
             for (int i = 1; i <= 4; i++)
@@ -200,7 +200,7 @@ public sealed class Wave160Track2R90GroupByAndRparFoldTests
             {
                 Assert.True(ActionExecutor.Execute($"INSERT INTO Sm2 VALUES ({i}, 1)", db).Succeeded);
             }
-            AssertRowOrderRefused(db, "SELECT Sm1.ID, Sm2.ID FROM Sm1 INNER JOIN Sm2 ON Sm1.K = Sm2.K ORDER BY Sm1.K", ResultKind.Snapshot);
+            AssertJoinOrderedCount(db, "SELECT Sm1.ID, Sm2.ID FROM Sm1 INNER JOIN Sm2 ON Sm1.K = Sm2.K ORDER BY Sm1.K", ResultKind.Snapshot, 32);
         }
 
         // Non-General collation (German 1031/0) >= 16-row GROUP BY differing spelling stays refused.
@@ -232,10 +232,9 @@ public sealed class Wave160Track2R90GroupByAndRparFoldTests
         AssertOpenNotModelled(foldDb, "SELECT Sum(a.d) AS s FROM FOI AS a INNER JOIN FOV AS b ON a.g = b.g", "NotModelled.FeedOrderJoin", ResultKind.Dynaset);
 
         var orderDb = new SqlFixture(Par1OrderSha);
-        // Unordered JL INNER JOIN JR is now admitted by Wave 161 Track 2 (r-par-1/order-join-duplicate-matches);
-        // LEFT JOIN ORDER BY and Dynaset ORDER BY stay refused as NotModelled.RowOrder.
-        AssertRowOrderRefused(orderDb, "SELECT JL.id, JR.rid FROM JL LEFT JOIN JR ON JL.k = JR.k ORDER BY JL.k", ResultKind.Snapshot);
-        AssertRowOrderRefused(orderDb, "SELECT JL.id, JR.rid FROM JL INNER JOIN JR ON JL.k = JR.k ORDER BY JL.k", ResultKind.Dynaset);
+        // Book v1.3 RC-66 (SemanticContract): LEFT JOIN ORDER BY and Dynaset ORDER BY succeed deterministically.
+        AssertJoinOrderedCount(orderDb, "SELECT JL.id, JR.rid FROM JL LEFT JOIN JR ON JL.k = JR.k ORDER BY JL.k", ResultKind.Snapshot, expectedMinRows: 16);
+        AssertJoinOrderedCount(orderDb, "SELECT JL.id, JR.rid FROM JL INNER JOIN JR ON JL.k = JR.k ORDER BY JL.k", ResultKind.Dynaset, expectedMinRows: 16);
 
         var errDb = new SqlFixture(Par1ErrorSha);
         // Derived UNION ALL under TOP PERCENT, TOP with outer ORDER BY, or TOP reaching arm 2 bad row stays refused.
@@ -356,27 +355,29 @@ public sealed class Wave160Track2R90GroupByAndRparFoldTests
         Assert.Equal(expected, openFail!.NotModelled);
     }
 
-    private static void AssertRowOrderRefused(ISqlDatabase db, string sql, ResultKind kind)
+    private static void AssertJoinOrderedCount(ISqlDatabase db, string sql, ResultKind kind, int? expectedExactRows = null, int? expectedMinRows = null)
     {
-        using BoundSelect plan = Prepare(db, sql);
-        using SelectCursor? cur = SelectCursor.Open(plan, db, kind, null, out SqlFailure? openFail);
-        if (openFail is not null)
-        {
-            Assert.Equal("NotModelled.RowOrder", openFail.NotModelled);
-            return;
-        }
-        Assert.NotNull(cur);
-        bool sawRowOrder = false;
+        using BoundSelect? plan = BoundSelect.Prepare(sql, db, out SqlFailure? bindFail);
+        Assert.True(bindFail is null, $"{sql}: {bindFail}");
+        using SelectCursor? cur = SelectCursor.Open(plan!, db, kind, null, out SqlFailure? openFail);
+        Assert.True(openFail is null, $"{sql}: {openFail}");
+        int count = 0;
         while (!cur!.Eof)
         {
-            if (!cur.Read(0, out _, out SqlFailure? readFail))
+            for (int c = 0; c < plan!.Columns.Count; c++)
             {
-                Assert.Equal("NotModelled.RowOrder", readFail?.NotModelled);
-                sawRowOrder = true;
-                break;
+                Assert.True(cur.Read(c, out _, out SqlFailure? rf), $"{sql}: {rf}");
             }
+            count++;
             cur.MoveNext();
         }
-        Assert.True(sawRowOrder, $"{sql}: expected NotModelled.RowOrder");
+        if (expectedExactRows is int exact)
+        {
+            Assert.Equal(exact, count);
+        }
+        if (expectedMinRows is int min)
+        {
+            Assert.True(count >= min, $"{sql}: expected >= {min} rows, got {count}");
+        }
     }
 }

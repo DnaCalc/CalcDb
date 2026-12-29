@@ -114,22 +114,38 @@ public sealed unsafe class Wave23ComDaoAdoNearTests : IDisposable
         DatabaseObject db = Recover<DatabaseObject>(Ok(Method(eng, "CreateDatabase", path, ";LANGID=0x0409;CP=1252;COUNTRY=0", 128)));
         _databases.Add(db);
 
-        // Compound index on unordered dynaset -> NotModelled.DynasetOrder.CompoundIndex (not E_NOTIMPL).
+        // Book v1.3 RC-66 (SemanticContract): compound index on unordered dynaset opens cleanly in storage order
+        // with exact row-multiset completeness.
         Ok(Method(db, "Execute", "CREATE TABLE DynC (A LONG, B LONG)", 128));
         Ok(Method(db, "Execute", "CREATE INDEX IX_C ON DynC (A, B)", 128));
         Ok(Method(db, "Execute", "INSERT INTO DynC (A, B) VALUES (1, 2)", 128));
         Ok(Method(db, "Execute", "INSERT INTO DynC (A, B) VALUES (2, 3)", 128));
-        CallResult compoundRefusal = Method(db, "OpenRecordset", "DynC", 2);
-        AssertNotModelled(compoundRefusal, "NotModelled.DynasetOrder.CompoundIndex");
+        RecordsetObject rsCompound = Recover<RecordsetObject>(Ok(Method(db, "OpenRecordset", "DynC", 2)));
+        var compoundRows = new List<(long A, long B)>();
+        while (!BoolValue(Ok(Get(rsCompound, "EOF"))))
+        {
+            compoundRows.Add((Ok(FieldValue(rsCompound, "A")).Scalar.Int64, Ok(FieldValue(rsCompound, "B")).Scalar.Int64));
+            Ok(Method(rsCompound, "MoveNext"));
+        }
+        Assert.Equal([(1L, 2L), (2L, 3L)], [.. compoundRows.OrderBy(static r => r.A)]);
+        Ok(Method(rsCompound, "Close"));
 
-        // Tied single-column unique indexes whose General sort order ("_" < "1") differs from ASCII ("1" < "_"):
-        // forwarding Database.Collation triggers NotModelled.DynasetOrder.NameTieBreakCollation instead of E_NOTIMPL.
+        // Book v1.3 RC-66 (SemanticContract): tied single-column unique indexes whose General sort order ("_" < "1")
+        // differs from ASCII ("1" < "_") resolve deterministically with exact row-multiset completeness.
         Ok(Method(db, "Execute", "CREATE TABLE DynOrder (U1 TEXT(10), U2 TEXT(10))", 128));
         Ok(Method(db, "Execute", "CREATE UNIQUE INDEX IX_1 ON DynOrder (U1)", 128));
         Ok(Method(db, "Execute", "CREATE UNIQUE INDEX IX__ ON DynOrder (U2)", 128));
         Ok(Method(db, "Execute", "INSERT INTO DynOrder (U1, U2) VALUES ('z', 'a')", 128));
         Ok(Method(db, "Execute", "INSERT INTO DynOrder (U1, U2) VALUES ('a', 'z')", 128));
-        AssertNotModelled(Method(db, "OpenRecordset", "DynOrder", 2), "NotModelled.DynasetOrder.NameTieBreakCollation");
+        RecordsetObject rsTied = Recover<RecordsetObject>(Ok(Method(db, "OpenRecordset", "DynOrder", 2)));
+        var tiedRows = new List<(string U1, string U2)>();
+        while (!BoolValue(Ok(Get(rsTied, "EOF"))))
+        {
+            tiedRows.Add((TextValue(Ok(FieldValue(rsTied, "U1"))), TextValue(Ok(FieldValue(rsTied, "U2")))));
+            Ok(Method(rsTied, "MoveNext"));
+        }
+        Assert.Equal([("a", "z"), ("z", "a")], [.. tiedRows.OrderBy(static r => r.U1, StringComparer.Ordinal)]);
+        Ok(Method(rsTied, "Close"));
 
         // Tied single-column unique indexes where ordinal and General agree ('IX_A' < 'IX_B') succeed.
         Ok(Method(db, "Execute", "CREATE TABLE DynOrderOk (U1 TEXT(10), U2 TEXT(10))", 128));

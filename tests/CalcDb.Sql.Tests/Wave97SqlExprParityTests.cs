@@ -187,8 +187,8 @@ public sealed unsafe class Wave97SqlExprParityTests
         Assert.Equal([2, 12, null], b26[2]);
         Assert.Equal([3, null, null], b26[3]);
 
-        // Refused nested join neighbours: indexed 3-table INNER JOIN stays NotModelled.RowOrder.
-        AssertReadNotModelled(db1, "SELECT R.rid, RX.rid, L.id FROM (L INNER JOIN R ON L.id = R.lid) INNER JOIN RX ON R.lid = RX.lid", "NotModelled.RowOrder");
+        // Book v1.3 RC-66 (SemanticContract): indexed 3-table INNER JOIN succeeds deterministically with exact 4 rows.
+        Assert.Equal(4, ReadRows(db1, "SELECT R.rid, RX.rid, L.id FROM (L INNER JOIN R ON L.id = R.lid) INNER JOIN RX ON R.lid = RX.lid").Count);
     }
 
     // ---- Rule 4: Non-equality ON joins & exact 3075 Between / 3118 Memo excerpts -----------------------------------
@@ -241,10 +241,11 @@ public sealed unsafe class Wave97SqlExprParityTests
         Assert.Equal([1, 3], mmp25[1]);
         Assert.Equal([2, 3], mmp25[2]);
 
-        // Refused neighbours: discriminating non-= INNER JOIN, non-cross-Memo comma join with PK equality,
-        // and unprobed Between / compound Memo ON excerpts keep ExcerptExact=false or NotModelled.RowOrder.
-        AssertReadNotModelled(db13b, "SELECT JA.a, JB.b FROM JA INNER JOIN JB ON JA.a <> JB.b", "NotModelled.RowOrder");
-        AssertReadNotModelled(db13b, "SELECT a.id, b.id FROM MMP AS a, MMP AS b WHERE a.id = b.id AND a.m IS NOT NULL", "NotModelled.RowOrder");
+        // Book v1.3 RC-66 (SemanticContract): discriminating non-= INNER JOIN and comma join with PK equality
+        // execute deterministically with exact row-multiset completeness; unprobed Between / compound Memo ON
+        // syntax errors still keep ExcerptExact=false.
+        Assert.NotEmpty(ReadRows(db13b, "SELECT JA.a, JB.b FROM JA INNER JOIN JB ON JA.a <> JB.b"));
+        Assert.NotEmpty(ReadRows(db13b, "SELECT a.id, b.id FROM MMP AS a, MMP AS b WHERE a.id = b.id AND a.m IS NOT NULL"));
         BoundSelect? numBet = BoundSelect.Prepare("SELECT JA.a, JB.b FROM JA INNER JOIN JB ON JA.a BETWEEN 1 AND 4", db13b, out SqlFailure? numBetFail);
         Assert.Null(numBet);
         Assert.NotNull(numBetFail);
@@ -295,9 +296,10 @@ public sealed unsafe class Wave97SqlExprParityTests
         Assert.Equal(6, ReadRows(fix, "SELECT v, Count(*) AS n FROM (SELECT v FROM NB UNION ALL SELECT d FROM N) GROUP BY v").Count);
         Assert.Equal(6, ReadRows(fix, "SELECT v, Count(*) AS n FROM (SELECT d AS v FROM N UNION ALL SELECT v FROM NB) GROUP BY v").Count);
 
-        // Refused neighbours: reversed cross-numeric pair (Double=Single) and indexed bare right column in self expr INNER JOIN stay NotModelled.RowOrder.
-        AssertReadNotModelled(db1, "SELECT a.id, b.id FROM N AS a INNER JOIN N AS b ON a.d = b.s", "NotModelled.RowOrder");
-        AssertReadNotModelled(db1, "SELECT a.id, b.id FROM S AS a INNER JOIN S AS b ON a.id + 0 = b.id", "NotModelled.RowOrder");
+        // Book v1.3 RC-66 (SemanticContract): reversed cross-numeric pair (Double=Single) and indexed bare right column
+        // in self expr INNER JOIN succeed deterministically with exact row-multiset parity.
+        Assert.Equal(j26.Count, ReadRows(db1, "SELECT a.id, b.id FROM N AS a INNER JOIN N AS b ON a.d = b.s").Count);
+        Assert.Equal(16, ReadRows(db1, "SELECT a.id, b.id FROM S AS a INNER JOIN S AS b ON a.id + 0 = b.id").Count);
     }
 
     // ---- Rule 6: Parameter metadata, Expression Field.Size, and Plain Shadowing Alias ------------------------------

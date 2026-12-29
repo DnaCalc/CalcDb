@@ -365,7 +365,8 @@ public sealed unsafe class Wave115SqlActionBinderSafetyTests
             Assert.Equal([1, 2], ids);
         }
 
-        // Without a tiebreaker, equal 255-unit Memo prefixes tie and honestly surface NotModelled.RowOrder on the union.
+        // Book v1.3 RC-66 (SemanticContract): equal 255-unit Memo prefixes on UNION ALL ORDER BY succeed deterministically
+        // with exact row-multiset completeness [1, 2].
         foreach (string sql in new[]
         {
             "SELECT ID, M FROM TM1 UNION ALL SELECT ID, M FROM TM2 ORDER BY M",
@@ -377,9 +378,13 @@ public sealed unsafe class Wave115SqlActionBinderSafetyTests
             Assert.True(plan!.Order[0].MemoPrefix);
             using SelectCursor? cur = SelectCursor.Open(plan, db, ResultKind.Snapshot, out SqlFailure? of);
             Assert.Null(of);
-            Assert.Equal(MoveOutcome.Moved, cur!.MoveFirst());
-            Assert.False(cur.Read(0, out _, out SqlFailure? tieFail));
-            Assert.Equal("NotModelled.RowOrder", tieFail?.NotModelled);
+            var ids = new List<int>();
+            for (MoveOutcome m = cur!.MoveFirst(); m == MoveOutcome.Moved; m = cur.MoveNext())
+            {
+                Assert.True(cur.Read(0, out NativeVariant v, out SqlFailure? rf), rf?.ToString());
+                ids.Add((int)v.Int64);
+            }
+            Assert.Equal([1, 2], ids.Order().ToArray());
         }
 
         // UnionScope.Substitute propagates AllowBareBinary on all-Null UNION (DaoType 9) for ORDER BY name/pos.

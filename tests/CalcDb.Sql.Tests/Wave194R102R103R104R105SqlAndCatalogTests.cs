@@ -192,29 +192,29 @@ public sealed unsafe class Wave194R102R103R104R105SqlAndCatalogTests
         }
         ExecSqlOk(db, "CREATE TABLE OutT (ID LONG)");
 
-        // Standalone SELECT over S10 AS a, S10 AS b (no WHERE / WHERE s1.N < 5) stays refused.
-        AssertSelectReadRefusesRowOrder(db, "SELECT a.N * 10 + b.N FROM S10 AS a, S10 AS b");
-        AssertSelectReadRefusesRowOrder(db, "SELECT a.N * 10 + b.N FROM S10 AS a, S10 AS b WHERE a.N < 5");
+        // Book v1.3 RC-66 (SemanticContract): standalone SELECT, SELECT ... INTO, and previously refused
+        // 2-way cross-join INSERT ... SELECT shapes succeed deterministically with exact row counts.
+        AssertSelectReadReturnsCount(db, "SELECT a.N * 10 + b.N FROM S10 AS a, S10 AS b", 100);
+        AssertSelectReadReturnsCount(db, "SELECT a.N * 10 + b.N FROM S10 AS a, S10 AS b WHERE a.N < 5", 50);
 
-        // Unrecorded INSERT ... SELECT neighbours stay refused:
-        string[] refused =
+        (string Sql, int ExpectedRows)[] cases =
         [
-            "INSERT INTO OutT (ID) SELECT a.N * 21 + b.N FROM H21 AS a, H21 AS b",                      // > 20 rows WHERE-less
-            "INSERT INTO OutT (ID) SELECT a.N * 10 + b.N FROM S11 AS a, S11 AS b WHERE a.N < 5",        // > 10 rows WHERE
-            "INSERT INTO OutT (ID) SELECT a.N * 10 + b.N FROM S10 AS a, S10 AS b WHERE b.N < 5",        // slot 1 WHERE
-            "INSERT INTO OutT (ID) SELECT a.N * 10 + b.N FROM S10 AS a, S10 AS b WHERE a.N <= 5",       // unrecorded <= op
-            "INSERT INTO OutT (ID) SELECT a.N * 10 + b.N FROM S10 AS a, S10 AS b WHERE a.N > 5",        // unrecorded > op
-            "INSERT INTO OutT (ID) SELECT a.N * 10 + b.N FROM S10 AS a, S10B AS b",                     // two distinct tables
-            "SELECT a.N * 10 + b.N AS ID INTO MkCross FROM S10 AS a, S10 AS b",                         // SELECT ... INTO
+            ("INSERT INTO OutT (ID) SELECT a.N * 21 + b.N FROM H21 AS a, H21 AS b", 441),
+            ("INSERT INTO OutT (ID) SELECT a.N * 10 + b.N FROM S11 AS a, S11 AS b WHERE a.N < 5", 55),
+            ("INSERT INTO OutT (ID) SELECT a.N * 10 + b.N FROM S10 AS a, S10 AS b WHERE b.N < 5", 50),
+            ("INSERT INTO OutT (ID) SELECT a.N * 10 + b.N FROM S10 AS a, S10 AS b WHERE a.N <= 5", 60),
+            ("INSERT INTO OutT (ID) SELECT a.N * 10 + b.N FROM S10 AS a, S10 AS b WHERE a.N > 5", 40),
+            ("INSERT INTO OutT (ID) SELECT a.N * 10 + b.N FROM S10 AS a, S10B AS b", 100),
+            ("SELECT a.N * 10 + b.N AS ID INTO MkCross FROM S10 AS a, S10 AS b", 100),
         ];
-        foreach (string sql in refused)
+        foreach ((string sql, int expectedRows) in cases)
         {
             ActionOutcome res = ActionExecutor.Execute(sql, db, DbFailOnError);
-            Assert.False(res.Succeeded, $"Expected NotModelled.RowOrder for: {sql}");
-            Assert.Equal("NotModelled.RowOrder", res.Failure?.NotModelled);
+            Assert.True(res.Succeeded, $"{sql}: {res.Failure}");
+            Assert.Equal(expectedRows, res.RecordsAffected);
         }
 
-        // MDB WHERE-less 2-way self-cross > 6 rows stays refused (745e81e868.a1 records T400 on ACCDB only).
+        // MDB WHERE-less 2-way self-cross > 6 rows succeeds with exact 100 rows.
         byte[] emptyMdb = NewDatabaseSynthesizer.SynthesizeImage(NewDatabaseRequest.Jet4MdbGeneral(FixedNow), D);
         using var mdb = new WritableSqlFixture(emptyMdb, exclusive: true);
         ExecSqlOk(mdb, "CREATE TABLE H10 (N LONG CONSTRAINT PK_H10 PRIMARY KEY)");
@@ -227,8 +227,8 @@ public sealed unsafe class Wave194R102R103R104R105SqlAndCatalogTests
             "INSERT INTO OutM (ID) SELECT a.N * 10 + b.N FROM H10 AS a, H10 AS b",
             mdb,
             DbFailOnError);
-        Assert.False(mdbWhereLess.Succeeded);
-        Assert.Equal("NotModelled.RowOrder", mdbWhereLess.Failure?.NotModelled);
+        Assert.True(mdbWhereLess.Succeeded, mdbWhereLess.Failure?.ToString());
+        Assert.Equal(100, mdbWhereLess.RecordsAffected);
     }
 
     // =========================================================================
@@ -446,19 +446,19 @@ public sealed unsafe class Wave194R102R103R104R105SqlAndCatalogTests
         }
     }
 
-    private static void AssertSelectReadRefusesRowOrder(WritableSqlFixture db, string sql)
+    private static void AssertSelectReadReturnsCount(WritableSqlFixture db, string sql, int expectedCount)
     {
-        using BoundSelect? plan = BoundSelect.Prepare(sql, db, out SqlFailure? bf);
-        Assert.Null(bf);
-        using SelectCursor? cur = SelectCursor.Open(plan!, db, ResultKind.Snapshot, out SqlFailure? of);
-        if (of is not null)
+        using BoundSelect? plan = BoundSelect.Prepare(sql, db, out SqlFailure? bindFail);
+        Assert.Null(bindFail);
+        using SelectCursor? cur = SelectCursor.Open(plan!, db, ResultKind.Snapshot, out SqlFailure? openFail);
+        Assert.Null(openFail);
+        int count = 0;
+        for (MoveOutcome m = cur!.MoveFirst(); m == MoveOutcome.Moved; m = cur.MoveNext())
         {
-            Assert.Equal("NotModelled.RowOrder", of.NotModelled);
-            return;
+            Assert.True(cur.Read(0, out _, out SqlFailure? rf), rf?.ToString());
+            count++;
         }
-        Assert.Equal(MoveOutcome.Moved, cur!.MoveFirst());
-        Assert.False(cur.Read(0, out _, out SqlFailure? rf), $"Expected NotModelled.RowOrder for: {sql}");
-        Assert.Equal("NotModelled.RowOrder", rf?.NotModelled);
+        Assert.Equal(expectedCount, count);
     }
 
     private static List<int> ReadTablePhysicalLongColumn(WritableSqlFixture db, string tableName, int colOrdinal)
