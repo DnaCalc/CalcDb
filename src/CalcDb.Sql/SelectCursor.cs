@@ -7227,22 +7227,59 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 {
                     if (TryProduceTwoTableLongHashJoin(two, join: null, outerSlot, innerSlot, outerRows, innerRows, out List<RowId?[]>? hashPairs, out bool _, out failure))
                     {
-                        _whereConsumedByTwoTableHash = two.IsCommaJoin;
-                        return hashPairs;
+                        if (failure is { FailureCode: "HashJoinMemoryLimit" } && executionOptions?.TempStore is not null)
+                        {
+                            failure = null;
+                        }
+                        else
+                        {
+                            _whereConsumedByTwoTableHash = two.IsCommaJoin;
+                            return hashPairs;
+                        }
                     }
-                    if (failure is not null)
+                    else if (failure is not null)
                     {
-                        return null;
+                        if (failure.FailureCode == "HashJoinMemoryLimit" && executionOptions?.TempStore is not null)
+                        {
+                            failure = null;
+                        }
+                        else
+                        {
+                            return null;
+                        }
                     }
                     if (TryProduceTwoTableTextHashJoin(two, join: null, outerSlot, innerSlot, outerRows, innerRows, out List<RowId?[]>? textHashPairs, out bool _, out failure))
                     {
-                        _whereConsumedByTwoTableHash = two.IsCommaJoin;
-                        return textHashPairs;
+                        if (failure is { FailureCode: "HashJoinMemoryLimit" } && executionOptions?.TempStore is not null)
+                        {
+                            failure = null;
+                        }
+                        else
+                        {
+                            _whereConsumedByTwoTableHash = two.IsCommaJoin;
+                            return textHashPairs;
+                        }
                     }
-                    if (failure is not null)
+                    else if (failure is not null)
                     {
-                        return null;
+                        if (failure.FailureCode == "HashJoinMemoryLimit" && executionOptions?.TempStore is not null)
+                        {
+                            failure = null;
+                        }
+                        else
+                        {
+                            return null;
+                        }
                     }
+                }
+                if (TryProduceTwoTableGraceHashJoin(two, join: null, outerSlot, innerSlot, outerRows, innerRows, out List<RowId?[]>? graceCommaPairs, out bool graceCommaConsumedWhere, out failure))
+                {
+                    _whereConsumedByTwoTableHash = graceCommaConsumedWhere;
+                    return graceCommaPairs;
+                }
+                if (failure is not null)
+                {
+                    return null;
                 }
                 if ((long)outerRows.Count * innerRows.Count > PairBudget)
                 {
@@ -7269,22 +7306,59 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             {
                 if (TryProduceTwoTableLongHashJoin(two, join, outerSlot, innerSlot, outerRows, innerRows, out List<RowId?[]>? hashList, out bool longConsumedWhere, out failure))
                 {
-                    _whereConsumedByTwoTableHash = longConsumedWhere;
-                    return hashList;
+                    if (failure is { FailureCode: "HashJoinMemoryLimit" } && executionOptions?.TempStore is not null)
+                    {
+                        failure = null;
+                    }
+                    else
+                    {
+                        _whereConsumedByTwoTableHash = longConsumedWhere;
+                        return hashList;
+                    }
                 }
-                if (failure is not null)
+                else if (failure is not null)
                 {
-                    return null;
+                    if (failure.FailureCode == "HashJoinMemoryLimit" && executionOptions?.TempStore is not null)
+                    {
+                        failure = null;
+                    }
+                    else
+                    {
+                        return null;
+                    }
                 }
                 if (TryProduceTwoTableTextHashJoin(two, join, outerSlot, innerSlot, outerRows, innerRows, out List<RowId?[]>? textHashList, out bool textConsumedWhere, out failure))
                 {
-                    _whereConsumedByTwoTableHash = textConsumedWhere;
-                    return textHashList;
+                    if (failure is { FailureCode: "HashJoinMemoryLimit" } && executionOptions?.TempStore is not null)
+                    {
+                        failure = null;
+                    }
+                    else
+                    {
+                        _whereConsumedByTwoTableHash = textConsumedWhere;
+                        return textHashList;
+                    }
                 }
-                if (failure is not null)
+                else if (failure is not null)
                 {
-                    return null;
+                    if (failure.FailureCode == "HashJoinMemoryLimit" && executionOptions?.TempStore is not null)
+                    {
+                        failure = null;
+                    }
+                    else
+                    {
+                        return null;
+                    }
                 }
+            }
+            if (TryProduceTwoTableGraceHashJoin(two, join, outerSlot, innerSlot, outerRows, innerRows, out List<RowId?[]>? graceList, out bool graceConsumedWhere, out failure))
+            {
+                _whereConsumedByTwoTableHash = graceConsumedWhere;
+                return graceList;
+            }
+            if (failure is not null)
+            {
+                return null;
             }
             if ((long)outerRows.Count * innerRows.Count > PairBudget)
             {
@@ -8519,6 +8593,590 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
         }
 
+        private static bool IsSmallExactIntegralJoinType(byte typeCode) => typeCode is
+            NativeTypes.Boolean or NativeTypes.Byte or NativeTypes.Integer or NativeTypes.Long;
+
+        private static bool AreJoinColumnTypesCompatibleForHash(ColumnDescriptor a, ColumnDescriptor b)
+        {
+            if (a.CalculatedResultType is not null || b.CalculatedResultType is not null)
+            {
+                return false;
+            }
+            byte ta = a.TypeCode;
+            byte tb = b.TypeCode;
+            if (ta == tb)
+            {
+                return IsSmallExactIntegralJoinType(ta)
+                    || ta is NativeTypes.BigInt or NativeTypes.Currency or NativeTypes.Single
+                        or NativeTypes.Double or NativeTypes.Numeric or NativeTypes.DateTime or NativeTypes.Text;
+            }
+            // Exact congruence with OLE Automation VarCmp (StandIns.Compare.cs §§125-208):
+            // - Small exact integers (Boolean/Byte/Integer/Long) compare losslessly against each other and against
+            //   BigInt (exact Int64), Currency (exact Int128 * 10000), Single (exact double), and Double (exact double).
+            // - Single vs Double narrows Double->Single; Currency vs Float rounds Float->Currency; BigInt vs Currency can
+            //   overflow; Decimal vs non-Decimal rounds/coerces to Decimal — all stay on BoundExpression scalar '='.
+            bool aSmall = IsSmallExactIntegralJoinType(ta);
+            bool bSmall = IsSmallExactIntegralJoinType(tb);
+            if (aSmall && bSmall)
+            {
+                return true;
+            }
+            if (aSmall && tb is NativeTypes.BigInt or NativeTypes.Currency or NativeTypes.Single or NativeTypes.Double)
+            {
+                return true;
+            }
+            if (bSmall && ta is NativeTypes.BigInt or NativeTypes.Currency or NativeTypes.Single or NativeTypes.Double)
+            {
+                return true;
+            }
+            return false;
+        }
+
+        private static bool TryReadColumnVariantForJoin(RowReader reader, ColumnDescriptor col, out NativeVariant value)
+        {
+            value = default;
+            FieldResult fr = reader.Read(col);
+            if (!fr.Succeeded)
+            {
+                return false;
+            }
+            NativeValue v = fr.Value;
+            switch (v.Kind)
+            {
+                case NativeKind.Null:
+                    value = new NativeVariant { Vt = (ushort)VarType.Null };
+                    return true;
+                case NativeKind.Boolean:
+                    value = new NativeVariant { Vt = (ushort)VarType.I2, Int64 = v.Boolean ? -1 : 0 };
+                    return true;
+                case NativeKind.Byte:
+                    value = new NativeVariant { Vt = (ushort)VarType.UI1, Int64 = (byte)v.Integer };
+                    return true;
+                case NativeKind.Integer:
+                    value = new NativeVariant { Vt = (ushort)VarType.I2, Int64 = (short)v.Integer };
+                    return true;
+                case NativeKind.Long:
+                    value = new NativeVariant { Vt = (ushort)VarType.I4, Int64 = (int)v.Integer };
+                    return true;
+                case NativeKind.BigInt:
+                    value = new NativeVariant { Vt = (ushort)VarType.I8, Int64 = v.Integer };
+                    return true;
+                case NativeKind.Currency:
+                    value = new NativeVariant { Vt = (ushort)VarType.Currency, Int64 = v.Integer };
+                    return true;
+                case NativeKind.Single:
+                {
+                    float f = BitConverter.Int32BitsToSingle((int)(uint)v.Bits);
+                    // Gate 4 B-6: SQL scalar '=' returns FALSE for NaN = NaN (fall back to BoundExpression) and
+                    // treats -0.0 = +0.0 as TRUE (normalize -0.0f -> +0.0f before RelationalHash/RelationalOrder).
+                    if (float.IsNaN(f))
+                    {
+                        return false;
+                    }
+                    uint normBits = f == 0f ? 0u : (uint)v.Bits;
+                    value = new NativeVariant { Vt = (ushort)VarType.R4, Int64 = normBits };
+                    return true;
+                }
+                case NativeKind.Double:
+                {
+                    double d = BitConverter.UInt64BitsToDouble(v.Bits);
+                    if (double.IsNaN(d))
+                    {
+                        return false;
+                    }
+                    long normBits = d == 0.0 ? 0L : (long)v.Bits;
+                    value = new NativeVariant { Vt = (ushort)VarType.R8, Int64 = normBits };
+                    return true;
+                }
+                case NativeKind.DateTime:
+                {
+                    double d = BitConverter.UInt64BitsToDouble(v.Bits);
+                    if (double.IsNaN(d))
+                    {
+                        return false;
+                    }
+                    long normBits = d == 0.0 ? 0L : (long)v.Bits;
+                    value = new NativeVariant { Vt = (ushort)VarType.Date, Int64 = normBits };
+                    return true;
+                }
+                case NativeKind.Decimal:
+                    if (!v.Decimal.FitsAutomation) return false;
+                    // Gate 4 B-5: match BoundExpression.Decimal word-projection for DAO DECIMAL(38, 0)
+                    // (r-dec-read/accdb-daofield-sql-literal #74/#77/#85/#116, r-ado-1b/param-decimal-scale #70).
+                    if (col is { CalculatedResultType: null, NumericPrecision: 38, NumericScale: 0 })
+                    {
+                        value = OwnedVariant.DecimalCell(new DecimalValue(
+                            0,
+                            v.Decimal.Negative,
+                            v.Decimal.High32,
+                            (v.Decimal.Low64 & 0xFFFF_FFFFUL) << 32));
+                        return true;
+                    }
+                    value = OwnedVariant.DecimalCell(new DecimalValue(v.Decimal.Scale, v.Decimal.Negative, v.Decimal.High32, v.Decimal.Low64));
+                    return true;
+                case NativeKind.Text:
+                    value = new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = Bstrs.FromBytes(MemoryMarshal.AsBytes(v.Text.AsSpan())) };
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        private bool TryExtractPureEquiJoinKeyPairs(
+            SyntaxNode? root,
+            IReadOnlyList<int> outerSlots,
+            IReadOnlyList<int> innerSlots,
+            out List<(int OuterSlot, ColumnDescriptor OuterCol, int InnerSlot, ColumnDescriptor InnerCol)> pairs)
+        {
+            pairs = [];
+            if (root is null)
+            {
+                return false;
+            }
+            var conjuncts = new List<SyntaxNode>(4);
+            LogicalPlanBuilder.FlattenAnd(root, conjuncts);
+            if (conjuncts.Count == 0)
+            {
+                return false;
+            }
+            for (int i = 0; i < conjuncts.Count; i++)
+            {
+                SyntaxNode c = conjuncts[i];
+                if (c.Kind != SyntaxKind.Binary
+                    || c.Operation != ScalarOperation.Equal
+                    || c.Left is not { Kind: SyntaxKind.Name, IsParameterMarker: false, Text: { Length: > 0 } lt }
+                    || c.Right is not { Kind: SyntaxKind.Name, IsParameterMarker: false, Text: { Length: > 0 } rt })
+                {
+                    return false;
+                }
+                if (!NullSafety.TryResolveColumn(lt, plan.Sources, out int ls, out ColumnDescriptor? lc, out _) || lc is null
+                    || !NullSafety.TryResolveColumn(rt, plan.Sources, out int rs, out ColumnDescriptor? rc, out _) || rc is null)
+                {
+                    return false;
+                }
+                if (!AreJoinColumnTypesCompatibleForHash(lc, rc))
+                {
+                    return false;
+                }
+                if (outerSlots.Contains(ls) && innerSlots.Contains(rs))
+                {
+                    pairs.Add((ls, lc, rs, rc));
+                }
+                else if (outerSlots.Contains(rs) && innerSlots.Contains(ls))
+                {
+                    pairs.Add((rs, rc, ls, lc));
+                }
+                else
+                {
+                    return false;
+                }
+            }
+            return pairs.Count > 0;
+        }
+
+        /// <summary>
+        /// General compound-key, multi-type, spillable two-table Grace-Hash Join seam (W-14 Phase 3):
+        /// handles compound equi-joins, non-Long/non-Text scalar equi-joins, mixed numeric equi-joins, and
+        /// budgeted spill fallback whenever in-memory Long/Text hash joins exceed budget with an <see cref="ISqlTempStore"/>.
+        /// </summary>
+        private bool TryProduceTwoTableGraceHashJoin(
+            TwoTableJoin two,
+            JoinNode? join,
+            int outerSlot,
+            int innerSlot,
+            List<RowId> outerRows,
+            List<RowId> innerRows,
+            out List<RowId?[]>? pairs,
+            out bool consumedWhere,
+            out SqlFailure? failure)
+        {
+            pairs = null;
+            consumedWhere = false;
+            failure = null;
+
+            bool isComma = join is null;
+            if (isComma && two.HasExtraWhere)
+            {
+                return false;
+            }
+            if (join is not null && (join.CrossSideOn is not null || join.PreservedOnFilter is not null
+                || join.On is not { UsesSlots: false, UsesSubqueries: false, UsesDomainFunctions: false }))
+            {
+                return false;
+            }
+            if (readers[outerSlot] is null || readers[innerSlot] is null)
+            {
+                return false;
+            }
+
+            // Preserve R-SORT-3 shortened-key CRC16 collision semantics (TestTwoTableJoinCondition) whenever both sides
+            // hold ascending single-column Text indexes and the pair count fits within PairBudget.
+            if (two is
+                {
+                    Form: TwoTableJoinForm.InnerEquality,
+                    IsCommaJoin: false,
+                    LeftIndex: { Columns: [{ Ascending: true }] },
+                    RightIndex: { Columns: [{ Ascending: true }] },
+                    LeftKey: { TypeCode: NativeTypes.Text },
+                    RightKey: { TypeCode: NativeTypes.Text },
+                }
+                && (long)outerRows.Count * innerRows.Count <= PairBudget)
+            {
+                return false;
+            }
+
+            SyntaxNode? predRoot = isComma ? plan.Syntax.Where?.Syntax.Root : join!.OnSyntax?.Syntax.Root;
+            if (!TryExtractPureEquiJoinKeyPairs(predRoot, [outerSlot], [innerSlot], out var keyPairs))
+            {
+                return false;
+            }
+
+            // Preserve recorded exact order for tiny nested-loop cases unless spill/TempStore is active or pairs > 256.
+            if (_joinOrderIdentified && executionOptions?.TempStore is null && (long)outerRows.Count * innerRows.Count <= 256 && keyPairs.Count == 1)
+            {
+                return false;
+            }
+
+            bool hasTextKey = false;
+            var keySpecs = new SqlKeyColumnSpec[keyPairs.Count];
+            for (int k = 0; k < keyPairs.Count; k++)
+            {
+                byte tc = keyPairs[k].OuterCol.TypeCode;
+                if (tc == NativeTypes.Text || keyPairs[k].InnerCol.TypeCode == NativeTypes.Text)
+                {
+                    hasTextKey = true;
+                }
+                keySpecs[k] = new SqlKeyColumnSpec(Descending: false, MemoPrefix: false, IsGuid: false, BareNativeType: tc == keyPairs[k].InnerCol.TypeCode ? tc : null, UseIndexedPrefix: false);
+            }
+            if (hasTextKey && Collation is not DatabaseCollation { Sort: not null })
+            {
+                return false;
+            }
+
+            LogicalJoinKind graceKind = join is null || join.Kind == JoinKind.Inner
+                ? LogicalJoinKind.Inner
+                : LogicalJoinKind.Left; // SelectTwoTable already oriented outerSlot to the preserved side for LEFT & RIGHT!
+
+            var comparer = new SqlKeyComparer(Collation, keySpecs, useCompositeIndexKeys: false);
+            SqlExecutionBudget budget = executionOptions?.Budget is not null
+                ? GetSpillBudget()
+                : new SqlExecutionBudget(64L * 1024 * 1024, 64 * 1024);
+
+            using var grace = new GraceHashJoinOp(
+                graceKind,
+                comparer,
+                keyCount: keyPairs.Count,
+                buildPayloadCount: 2, // (inner.Page, inner.Row)
+                probePayloadCount: 2, // (outer.Page, outer.Row)
+                budget,
+                tempStore: executionOptions?.TempStore,
+                options: executionOptions,
+                tracker: executionOptions?.PlanTracker,
+                operatorId: executionOptions?.HashOperatorId ?? 1,
+                cancellation: cancellationToken);
+
+            RowReader innerReader = readers[innerSlot]!;
+            RowReader outerReader = readers[outerSlot]!;
+            var keyBuf = new NativeVariant[keyPairs.Count];
+            var payloadBuf = new NativeVariant[2];
+            var resultList = new List<RowId?[]>();
+
+            try
+            {
+                // Build phase over innerRows
+                for (int i = 0; i < innerRows.Count; i++)
+                {
+                    RowId r = innerRows[i];
+                    innerReader.Position(r);
+                    for (int k = 0; k < keyPairs.Count; k++)
+                    {
+                        if (!TryReadColumnVariantForJoin(innerReader, keyPairs[k].InnerCol, out keyBuf[k]))
+                        {
+                            ClearProbe(keyBuf, k);
+                            return false;
+                        }
+                    }
+                    payloadBuf[0] = new NativeVariant { Vt = (ushort)VarType.I4, Int64 = r.Page };
+                    payloadBuf[1] = new NativeVariant { Vt = (ushort)VarType.I4, Int64 = r.Row };
+                    bool ok = grace.TryAddBuildRow(keyBuf, payloadBuf, orderToken: i, provenanceHandle: (uint)i, out failure);
+                    ClearProbe(keyBuf, keyPairs.Count);
+                    if (!ok)
+                    {
+                        return true;
+                    }
+                }
+                if (!grace.TryFinishBuild(out failure))
+                {
+                    return true;
+                }
+
+                SqlFailure? EmitMatch(GraceJoinMatch m)
+                {
+                    if (resultList.Count >= PairBudget)
+                    {
+                        return SqlFailure.Open(SqlPhase.Open, "NotModelled.JoinSize", $"hash join exceeded {PairBudget} materialized pairs");
+                    }
+                    var t = new RowId?[2];
+                    if (m.HasLeft)
+                    {
+                        t[outerSlot] = new RowId((uint)(int)m.LeftPayload[0].Int64, (byte)(int)m.LeftPayload[1].Int64);
+                    }
+                    if (m.HasRight)
+                    {
+                        t[innerSlot] = new RowId((uint)(int)m.RightPayload[0].Int64, (byte)(int)m.RightPayload[1].Int64);
+                    }
+                    resultList.Add(t);
+                    return null;
+                }
+
+                // Probe phase over outerRows
+                for (int i = 0; i < outerRows.Count; i++)
+                {
+                    RowId o = outerRows[i];
+                    outerReader.Position(o);
+                    for (int k = 0; k < keyPairs.Count; k++)
+                    {
+                        if (!TryReadColumnVariantForJoin(outerReader, keyPairs[k].OuterCol, out keyBuf[k]))
+                        {
+                            ClearProbe(keyBuf, k);
+                            return false;
+                        }
+                    }
+                    payloadBuf[0] = new NativeVariant { Vt = (ushort)VarType.I4, Int64 = o.Page };
+                    payloadBuf[1] = new NativeVariant { Vt = (ushort)VarType.I4, Int64 = o.Row };
+                    bool ok = grace.TryProbeRow(keyBuf, payloadBuf, orderToken: i, provenanceHandle: (uint)i, EmitMatch, out failure);
+                    ClearProbe(keyBuf, keyPairs.Count);
+                    if (!ok)
+                    {
+                        return true;
+                    }
+                }
+                if (!grace.TryFinishProbe(EmitMatch, out failure))
+                {
+                    return true;
+                }
+
+                // Gate 4 M-5: partition spill emits rows in partition order rather than recorded storage/index order.
+                if (grace.DidSpill)
+                {
+                    _joinOrderIdentified = false;
+                    _recordedOrderedTwoTableInnerJoin = false;
+                }
+
+                pairs = resultList;
+                consumedWhere = isComma && two.IsCommaJoin;
+                return true;
+            }
+            finally
+            {
+                ClearProbe(keyBuf, keyPairs.Count);
+            }
+        }
+
+        /// <summary>
+        /// General compound-key, multi-type, spillable multi-table Grace-Hash Join seam (W-14 Phase 3):
+        /// handles multi-table joins on compound or non-Long scalar equality keys without quadratic <see cref="PairBudget"/> blowup.
+        /// </summary>
+        private bool TryExecuteMultiTableGraceHashJoin(
+            JoinNode join,
+            bool rightPreserved,
+            List<RowId?[]> outer,
+            List<RowId?[]> inner,
+            int width,
+            List<RowId?[]> list,
+            ref int maxMatchesPerOuter,
+            ref List<(int Start, int Count)>? multiMatchRuns,
+            out bool didSpill,
+            out SqlFailure? failure)
+        {
+            didSpill = false;
+            failure = null;
+            if (join.CrossSideOn is not null
+                || join.PreservedOnFilter is not null
+                || join.On is not { UsesSlots: false, UsesSubqueries: false, UsesDomainFunctions: false })
+            {
+                return false;
+            }
+
+            SourceNode outerNode = rightPreserved ? join.Right : join.Left;
+            SourceNode innerNode = rightPreserved ? join.Left : join.Right;
+            if (!TryExtractPureEquiJoinKeyPairs(join.OnSyntax?.Syntax.Root, outerNode.Slots, innerNode.Slots, out var keyPairs))
+            {
+                return false;
+            }
+
+            for (int k = 0; k < keyPairs.Count; k++)
+            {
+                if (readers[keyPairs[k].OuterSlot] is null || readers[keyPairs[k].InnerSlot] is null)
+                {
+                    return false;
+                }
+            }
+
+            // Keep tiny single-page recorded joins on nested loop unless TempStore is configured or compound/large!
+            if (executionOptions?.TempStore is null && (long)outer.Count * inner.Count <= 256 && keyPairs.Count == 1)
+            {
+                return false;
+            }
+
+            bool hasTextKey = false;
+            var keySpecs = new SqlKeyColumnSpec[keyPairs.Count];
+            for (int k = 0; k < keyPairs.Count; k++)
+            {
+                byte tc = keyPairs[k].OuterCol.TypeCode;
+                if (tc == NativeTypes.Text || keyPairs[k].InnerCol.TypeCode == NativeTypes.Text)
+                {
+                    hasTextKey = true;
+                }
+                keySpecs[k] = new SqlKeyColumnSpec(Descending: false, MemoPrefix: false, IsGuid: false, BareNativeType: tc == keyPairs[k].InnerCol.TypeCode ? tc : null, UseIndexedPrefix: false);
+            }
+            if (hasTextKey && Collation is not DatabaseCollation { Sort: not null })
+            {
+                return false;
+            }
+
+            LogicalJoinKind graceKind = join.Kind == JoinKind.Inner
+                ? LogicalJoinKind.Inner
+                : LogicalJoinKind.Left; // outer/inner are already oriented by rightPreserved!
+
+            var comparer = new SqlKeyComparer(Collation, keySpecs, useCompositeIndexKeys: false);
+            SqlExecutionBudget budget = executionOptions?.Budget is not null
+                ? GetSpillBudget()
+                : new SqlExecutionBudget(64L * 1024 * 1024, 64 * 1024);
+
+            using var grace = new GraceHashJoinOp(
+                graceKind,
+                comparer,
+                keyCount: keyPairs.Count,
+                buildPayloadCount: 1, // inner index
+                probePayloadCount: 1, // outer index
+                budget,
+                tempStore: executionOptions?.TempStore,
+                options: executionOptions,
+                tracker: executionOptions?.PlanTracker,
+                operatorId: executionOptions?.HashOperatorId ?? 1,
+                cancellation: cancellationToken);
+
+            var keyBuf = new NativeVariant[keyPairs.Count];
+            var payloadBuf = new NativeVariant[1];
+            var matchCountsByOuter = new int[outer.Count];
+            int localMax = maxMatchesPerOuter;
+            List<(int Start, int Count)>? localRuns = multiMatchRuns;
+
+            try
+            {
+                // Build over inner tuples
+                for (int i = 0; i < inner.Count; i++)
+                {
+                    RowId?[] tup = inner[i];
+                    for (int k = 0; k < keyPairs.Count; k++)
+                    {
+                        if (tup[keyPairs[k].InnerSlot] is not { } rid)
+                        {
+                            keyBuf[k] = new NativeVariant { Vt = (ushort)VarType.Null };
+                        }
+                        else
+                        {
+                            RowReader rr = readers[keyPairs[k].InnerSlot]!;
+                            rr.Position(rid);
+                            if (!TryReadColumnVariantForJoin(rr, keyPairs[k].InnerCol, out keyBuf[k]))
+                            {
+                                ClearProbe(keyBuf, k);
+                                return false;
+                            }
+                        }
+                    }
+                    payloadBuf[0] = new NativeVariant { Vt = (ushort)VarType.I4, Int64 = i };
+                    bool ok = grace.TryAddBuildRow(keyBuf, payloadBuf, orderToken: i, provenanceHandle: (uint)i, out failure);
+                    ClearProbe(keyBuf, keyPairs.Count);
+                    if (!ok)
+                    {
+                        return true;
+                    }
+                }
+                if (!grace.TryFinishBuild(out failure))
+                {
+                    return true;
+                }
+
+                SqlFailure? EmitMultiMatch(GraceJoinMatch m)
+                {
+                    if (list.Count >= PairBudget)
+                    {
+                        return SqlFailure.Open(SqlPhase.Open, "NotModelled.JoinSize", $"hash join exceeded {PairBudget} materialized pairs");
+                    }
+                    int oi = (int)m.LeftPayload[0].Int64;
+                    RowId?[] o = outer[oi];
+                    if (m.HasRight)
+                    {
+                        int ii = (int)m.RightPayload[0].Int64;
+                        RowId?[] inn = inner[ii];
+                        var emitted = new RowId?[width];
+                        for (int s = 0; s < width; s++)
+                        {
+                            emitted[s] = o[s] ?? inn[s];
+                        }
+                        list.Add(emitted);
+                        int cnt = ++matchCountsByOuter[oi];
+                        if (cnt > localMax) localMax = cnt;
+                    }
+                    else
+                    {
+                        list.Add((RowId?[])o.Clone());
+                    }
+                    return null;
+                }
+
+                for (int i = 0; i < outer.Count; i++)
+                {
+                    int startIdx = list.Count;
+                    RowId?[] tup = outer[i];
+                    for (int k = 0; k < keyPairs.Count; k++)
+                    {
+                        if (tup[keyPairs[k].OuterSlot] is not { } rid)
+                        {
+                            keyBuf[k] = new NativeVariant { Vt = (ushort)VarType.Null };
+                        }
+                        else
+                        {
+                            RowReader rr = readers[keyPairs[k].OuterSlot]!;
+                            rr.Position(rid);
+                            if (!TryReadColumnVariantForJoin(rr, keyPairs[k].OuterCol, out keyBuf[k]))
+                            {
+                                ClearProbe(keyBuf, k);
+                                list.Clear();
+                                return false;
+                            }
+                        }
+                    }
+                    payloadBuf[0] = new NativeVariant { Vt = (ushort)VarType.I4, Int64 = i };
+                    bool ok = grace.TryProbeRow(keyBuf, payloadBuf, orderToken: i, provenanceHandle: (uint)i, EmitMultiMatch, out failure);
+                    ClearProbe(keyBuf, keyPairs.Count);
+                    if (!ok)
+                    {
+                        return true;
+                    }
+                    if (!grace.DidSpill && list.Count - startIdx > 1)
+                    {
+                        (localRuns ??= []).Add((startIdx, list.Count - startIdx));
+                    }
+                }
+                if (!grace.TryFinishProbe(EmitMultiMatch, out failure))
+                {
+                    return true;
+                }
+
+                didSpill = grace.DidSpill;
+                maxMatchesPerOuter = localMax;
+                multiMatchRuns = didSpill ? null : localRuns;
+                return true;
+            }
+            finally
+            {
+                ClearProbe(keyBuf, keyPairs.Count);
+            }
+        }
+
         private bool TryBuildMultiTableLongHashJoin(
             JoinNode join,
             bool rightPreserved,
@@ -9034,6 +9692,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         var probeTuple = new RowId?[width];
                         int maxMatchesPerOuter = 0;
                         List<(int Start, int Count)>? multiMatchRuns = null;
+                        bool multiGraceSpilled = false;
                         if (TryBuildMultiTableLongHashJoin(join, rightPreserved, inner, out int outerKeySlot, out ColumnDescriptor? outerKeyCol, out Dictionary<int, (int Head, int Tail)>? multiBuckets, out int[]? multiNextIdx))
                         {
                             RowReader outerKeyReader = readers[outerKeySlot]!;
@@ -9120,6 +9779,14 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             }
                             goto MultiTableJoinDone;
                         }
+                        if (TryExecuteMultiTableGraceHashJoin(join, rightPreserved, outer, inner, width, list, ref maxMatchesPerOuter, ref multiMatchRuns, out multiGraceSpilled, out failure))
+                        {
+                            if (failure is not null)
+                            {
+                                return null;
+                            }
+                            goto MultiTableJoinDone;
+                        }
                     MultiTableNestedFallback:
                         if ((long)outer.Count * inner.Count > PairBudget)
                         {
@@ -9188,19 +9855,19 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             }
                         }
                     MultiTableJoinDone:
-                        if (isRecordedInnerSelfExprEq)
+                        if (!multiGraceSpilled && isRecordedInnerSelfExprEq)
                         {
                             // r-sql-1/b-join-bound-types (#16/#20 Left(a.m, 255) = b.t): outer=right forward, inner=left forward.
                             _joinOrderIdentified = true;
                         }
-                        else if (isRecordedInnerSmallNonEqCandidate && IsInnerJoinOrderInvariant(left, right, list))
+                        else if (!multiGraceSpilled && isRecordedInnerSmallNonEqCandidate && IsInnerJoinOrderInvariant(left, right, list))
                         {
                             // r-sql-13b/join-on-predicate-forms (#5 <, #45 OR, #55 OR/IS NULL): admit only when
                             // outer=left/inner=right forward and outer=right/inner=left forward produce the exact same
                             // row-id sequence; discriminating non-= INNER JOINs (e.g. JA.a <> JB.b) stay NotModelled.RowOrder.
                             _joinOrderIdentified = true;
                         }
-                        else if (isTopBaseTwoTableSnapshotNoWhere
+                        else if (!multiGraceSpilled && isTopBaseTwoTableSnapshotNoWhere
                             && join.Kind == JoinKind.Left
                             && join.PreservedOnFilter is null
                             && !isEqualityOn
@@ -9215,7 +9882,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             // outer=left forward, inner=right forward (multi-matches proven forward by #25 <> and #135 IN).
                             _joinOrderIdentified = true;
                         }
-                        else if (ReferenceEquals(join, plan.Tree)
+                        else if (!multiGraceSpilled && ReferenceEquals(join, plan.Tree)
                             && kind == ResultKind.Snapshot
                             && plan.Where is null
                             && join.Kind is JoinKind.Inner or JoinKind.Left

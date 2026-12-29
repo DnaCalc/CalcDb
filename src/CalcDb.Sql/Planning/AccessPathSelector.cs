@@ -77,6 +77,14 @@ public sealed class AccessPathSelector
         return new PhysicalPlan(root, optimized, workloadFamily, decisions, planGeneration);
     }
 
+    internal PhysicalPlanNode LowerSubtree(
+        LogicalNode node,
+        BoundSelect bound,
+        CalibratedUnitCosts unitCosts,
+        ref int nextOpId,
+        List<RewriteDecision> decisions) =>
+        LowerNode(node, bound, unitCosts, ref nextOpId, decisions);
+
     /// <summary>
     /// Evaluates and prices all semantically admissible access paths for a <see cref="LogicalScan"/>:
     /// <c>TableScan</c>, <c>IndexSeek</c> (composite prefix + trailing range), <c>MultiIndexSeek</c> (<c>IN</c>/<c>OR</c>),
@@ -960,28 +968,8 @@ public sealed class AccessPathSelector
 
             case LogicalJoin join:
             {
-                BoundSelect rightBound = join.IsSubqueryJoin && join.RightSubqueryBound is not null
-                    ? join.RightSubqueryBound
-                    : bound;
-                PhysicalPlanNode left = LowerNode(join.Left, bound, unitCosts, ref nextOpId, decisions);
-                PhysicalPlanNode right = LowerNode(join.Right, rightBound, unitCosts, ref nextOpId, decisions);
-                int opId = nextOpId++;
-                double outRows = _stats.EstimateJoinCardinality(join.Kind, left.EstimatedRows, right.EstimatedRows);
-                var counts = new EstimatedOperationCounts(0, 0, left.EstimatedRows + right.EstimatedRows, left.EstimatedRows * Math.Min(right.EstimatedRows, 64.0), 0, right.EstimatedRows * 48.0, 0, 0.5);
-                return new PhysicalPlanNode(
-                    OperatorId: opId,
-                    Kind: PhysicalOperatorKind.NestedLoopJoin,
-                    SegmentId: $"join:{opId}",
-                    SourceName: $"{left.SourceName} x {right.SourceName}",
-                    Detail: join.FormatHeader(),
-                    Contract: join.Contract,
-                    DeliveredOrder: PhysicalOrderProperty.Unordered,
-                    EstimatedRows: outRows,
-                    EstimatedCounts: counts,
-                    Cost: AddCosts(AddCosts(left.Cost, right.Cost), _costModel.Estimate(counts, unitCosts)),
-                    Children: [left, right],
-                    JoinKind: join.Kind,
-                    NullAwareAnti: join.NullAwareAnti);
+                var dpccp = new DpccpJoinEnumerator(this);
+                return dpccp.LowerJoin(join, bound, unitCosts, ref nextOpId, decisions);
             }
 
             case LogicalValues vals:
@@ -1447,7 +1435,7 @@ public sealed class AccessPathSelector
         return CatalogStatisticsProvider.IsLosslessCoveringIndex(table, index);
     }
 
-    private static bool IsSupportedTextSortForSeek(ColumnDescriptor col)
+    internal static bool IsSupportedTextSortForSeek(ColumnDescriptor col)
     {
         if (!IndexKeys.IsText(col.TypeCode))
         {
