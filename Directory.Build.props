@@ -1,9 +1,9 @@
 <Project>
   <!-- One build configuration for all CalcDb C# projects (The Plan §2.2, §3: .NET 11). -->
   <PropertyGroup>
-    <Version>1.2.2</Version>
-    <AssemblyVersion>1.2.2.0</AssemblyVersion>
-    <FileVersion>1.2.2.0</FileVersion>
+    <Version>1.2.3</Version>
+    <AssemblyVersion>1.2.3.0</AssemblyVersion>
+    <FileVersion>1.2.3.0</FileVersion>
     <Product>CalcDb</Product>
     <Company>DNAKode</Company>
     <Description>CalcDb — Clean-room ACE/Jet-compatible Access database engine (ACCDB/MDB)</Description>

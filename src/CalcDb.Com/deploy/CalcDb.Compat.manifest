@@ -3,7 +3,7 @@
      CalcDb.dll, with Apartment threading as PRD-02 decides (system ADO registers Recordset and Command as Both).
      CalcDb serves them only under an Active host binding (I-HOST-1 HOST-BOOT). -->
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity type="win32" name="CalcDb.Compat" version="1.2.2.0" processorArchitecture="amd64" />
+  <assemblyIdentity type="win32" name="CalcDb.Compat" version="1.2.3.0" processorArchitecture="amd64" />
   <file name="CalcDb.dll">
     <comClass clsid="{CD7791B9-43FD-42C5-AE42-8DD2811F0419}" progid="DAO.DBEngine.120" threadingModel="Apartment" description="CalcDb 1.2 DBEngine (DAO compatibility)" />
     <comClass clsid="{00000514-0000-0010-8000-00AA006D2EA4}" progid="ADODB.Connection" threadingModel="Apartment" description="CalcDb 1.2 Connection (ADO compatibility)" />

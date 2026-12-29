@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <!-- CalcDb's own identities (II-13 §16): the explicit standalone deployment of CalcDb.DBEngine and CalcDb's ADO classes. -->
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity type="win32" name="CalcDb.Own" version="1.2.2.0" processorArchitecture="amd64" />
+  <assemblyIdentity type="win32" name="CalcDb.Own" version="1.2.3.0" processorArchitecture="amd64" />
   <file name="CalcDb.dll">
     <comClass clsid="{D44A3A3E-4FD9-4426-A7B7-8351E8421EBF}" progid="CalcDb.DBEngine" threadingModel="Apartment" description="CalcDb 1.2 DAO DBEngine" />
     <comClass clsid="{B29F5595-8BF1-4AA8-9397-1F2F10F3A101}" progid="CalcDb.Connection" threadingModel="Apartment" description="CalcDb 1.2 ADO Connection" />
