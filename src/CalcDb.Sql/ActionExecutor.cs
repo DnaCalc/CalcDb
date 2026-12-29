@@ -440,7 +440,7 @@ public static unsafe class ActionExecutor
             SchemaOutcome dupOutcome = writer.CreateTable(database.Workspace, createRequest, dupNow, dupNow);
             if (dupOutcome.PublishedAny)
             {
-                schemaDb.OnSchemaPublished(dupOutcome.ExtentPages);
+                DdlExecutor.NotifySchemaPublished(schemaDb, dupOutcome.ExtentPages);
             }
             return ActionOutcome.Fail(dupFail);
         }
@@ -608,12 +608,16 @@ public static unsafe class ActionExecutor
                 }
                 if (!createOutcome.Succeeded && DdlExecutor.IsSchemaDatabaseSizeLimit(createOutcome))
                 {
+                    if (createOutcome.PublishedAny)
+                    {
+                        DdlExecutor.NotifySchemaPublished(schemaDb, createOutcome.ExtentPages);
+                    }
                     return ActionOutcome.Fail(SqlFailure.Ace(SqlPhase.Execute, sizeErr.Number, sizeErr.Describe()));
                 }
             }
             if (createOutcome.PublishedAny)
             {
-                schemaDb.OnSchemaPublished(createOutcome.ExtentPages);
+                DdlExecutor.NotifySchemaPublished(schemaDb, createOutcome.ExtentPages);
             }
             if (!createOutcome.Succeeded)
             {
