@@ -199,6 +199,11 @@ function Get-ScopedBuildProjects(
     $rootSet = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach ($cp in $ChangedProjects) { [void] $rootSet.Add($cp) }
     foreach ($t in $Tests) { [void] $rootSet.Add("CalcDb.$t.Tests") }
+    # CalcDb.Evidence.Tests and CalcDb.Corpus.Tests load CalcDb.Oracle.Worker dynamically by path/reflection
+    # rather than via <ProjectReference>, so include it whenever either suite runs under scoped builds.
+    if ($Tests -contains "Evidence" -or $Tests -contains "Corpus") {
+        [void] $rootSet.Add("CalcDb.Oracle.Worker")
+    }
     if ($IncludeReverseDependents -and $changedSet.Count -gt 0) {
         foreach ($projName in $Projects.Keys) {
             if ($rootSet.Contains($projName)) { continue }

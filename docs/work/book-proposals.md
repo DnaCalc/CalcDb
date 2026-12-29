@@ -440,3 +440,18 @@ entries (NativeTextKeyTests: 15,097 of 15,133 match, the rest the kana residual 
   CalcDb impact, 18 scaling/operational risks `P1..P18`, 7 core optimizations `O1..O7`, sparse-file test families
   `T-LARGE-01..18`, and phased roadmap `W-13`).
 
+## II-11 (SQL `SELECT DISTINCT` over nullable `UNIQUE` index): ACE `ORDER BY k ASC` uncollapsed-`Null` quirk (Wave 218, 2026-12-29)
+
+- **Evidence.** In `evidence/r-q122-standalone-unique-ddl/text-unique-nulls-and-drop-{accdb,mdb}` and
+  `long-unique-nulls-and-drop-{accdb,mdb}`, when a table has a nullable standalone `UNIQUE` index (`flags=0x81`,
+  `IgnoreNulls=False`) containing multiple rows with `k IS NULL`, ACE 16 evaluates `SELECT DISTINCT k FROM T ORDER BY k ASC`
+  using the `UNIQUE` index without deduplicating `Null` keys, returning every `Null` row uncollapsed, whereas
+  `SELECT DISTINCT k FROM T ORDER BY k DESC` and `SELECT k FROM T GROUP BY k` collapse `Null` to a single row.
+- **Decision (intentional accepted difference).** This is an ACE query-optimizer defect (assuming a `UNIQUE` index scan
+  already guarantees `DISTINCT` uniqueness despite SQL `Null != Null` index multiplicity), not a SQL semantic rule to
+  emulate. CalcDb preserves standard SQL `SELECT DISTINCT` `Null`-collapsing across both `ASC` and `DESC`, consistent
+  with `GROUP BY` and Book `v1.3` `II-11` (`SemanticContract` / `W-14`).
+- **Proposed text.** Record in `II-11` / `A-03` accepted differences: "When a nullable `UNIQUE` index holds multiple
+  `Null` entries, ACE's index-elided `SELECT DISTINCT ... ORDER BY k ASC` returns duplicate `Null` rows; CalcDb collapses
+  `Null` to one row uniformly in `ASC`, `DESC`, and `GROUP BY`."
+
