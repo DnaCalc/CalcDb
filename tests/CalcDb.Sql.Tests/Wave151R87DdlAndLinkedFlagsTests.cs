@@ -476,11 +476,11 @@ public sealed class Wave151R87DdlAndLinkedFlagsTests
             Assert.Equal("NotModelled.SchemaWriter",
                 ActionExecutor.Execute("ALTER TABLE T ADD COLUMN G1 LONG, G2 LONG", db, DbFailOnError).Failure?.NotModelled);
 
-            // 2-col standalone UNIQUE without PK: named, 3-col, ADO, non-Long, NOT NULL -> refused
-            Assert.Equal("NotModelled.DdlUniqueConstraint",
-                ActionExecutor.Execute("CREATE TABLE Uq2Named (A LONG, B LONG, CONSTRAINT UQ_AB UNIQUE (A, B))", db, DbFailOnError).Failure?.NotModelled);
-            Assert.Equal("NotModelled.DdlUniqueConstraint",
-                ActionExecutor.Execute("CREATE TABLE Uq2Ado (A LONG, B LONG, UNIQUE (A, B))", db, DbFailOnError, source: ActionErrorSource.Ado).Failure?.NotModelled);
+            // 2-col standalone Long UNIQUE without PK (named/unnamed, SQL/ADO) is now admitted
+            // (evidence/r-q122-standalone-unique-ddl/long-unique-ddl-dao-accdb L5/L6, long-unique-ddl-ado-accdb L5/L6);
+            // non-Long 2-col UNIQUE and 2-col UNIQUE with NOT NULL stay refused.
+            Assert.True(ActionExecutor.Execute("CREATE TABLE Uq2Named (A LONG, B LONG, CONSTRAINT UQ_AB UNIQUE (A, B))", db, DbFailOnError).Succeeded);
+            Assert.True(ActionExecutor.Execute("CREATE TABLE Uq2Ado (A LONG, B LONG, UNIQUE (A, B))", db, DbFailOnError, source: ActionErrorSource.Ado).Succeeded);
             Assert.Equal("NotModelled.DdlUniqueConstraint",
                 ActionExecutor.Execute("CREATE TABLE Uq2Txt (A LONG, B TEXT(10), UNIQUE (A, B))", db, DbFailOnError).Failure?.NotModelled);
             Assert.Equal("NotModelled.DdlColumnNotNull",
@@ -526,8 +526,9 @@ public sealed class Wave151R87DdlAndLinkedFlagsTests
                 ActionExecutor.Execute("ALTER TABLE Tm ADD COLUMN X1 LONG, X2 LONG", mdb, DbFailOnError).Failure?.NotModelled);
             Assert.Equal("NotModelled.SchemaWriter",
                 ActionExecutor.Execute("ALTER TABLE Tm DROP COLUMN C, E", mdb, DbFailOnError).Failure?.NotModelled);
-            Assert.Equal("NotModelled.SchemaWriter",
-                ActionExecutor.Execute("CREATE TABLE Uq2Mdb (A LONG, B LONG, UNIQUE (A, B))", mdb, DbFailOnError).Failure?.NotModelled);
+            // evidence/r-q122-standalone-unique-ddl/long-unique-ddl-dao-mdb (8a343b0d0d.a1 L6):
+            // shared Jet 4 MDB 2-col standalone Long UNIQUE without PK is now admitted.
+            Assert.True(ActionExecutor.Execute("CREATE TABLE Uq2Mdb (A LONG, B LONG, UNIQUE (A, B))", mdb, DbFailOnError).Succeeded);
             Assert.Equal("NotModelled.SchemaWriter",
                 ActionExecutor.Execute("DROP INDEX IX_A ON Tm", mdb, DbFailOnError).Failure?.NotModelled);
         }
