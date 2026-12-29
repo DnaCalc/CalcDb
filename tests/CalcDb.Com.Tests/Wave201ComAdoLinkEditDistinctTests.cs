@@ -618,7 +618,7 @@ public sealed unsafe class Wave201ComAdoLinkEditDistinctTests : ComManagedTestBa
             // - Non-plain GROUP BY on MDB (2, 3, 1) reports exact count 5 (evidence/r-q118-ado-recordcount/server-static-mdb aa7c4e3af4.a1).
             AssertAdoMatrix(cn, loc: 2, reqCur: 3, reqLck: 1, opt: 1, "SELECT ID, Count(*) AS C FROM TRc GROUP BY ID", expRc: 5, expCur: 3, expLck: 1);
 
-            // - Read-only (Mode=1) server MDB Keyset (2, 1, 1) reports exact count 5 (evidence/r-q118-ado-recordcount/server-keyset-mdb 1e767b783b.a1).
+            // - Read-only (Mode=1) server MDB Keyset (2, 1, 1) reports exact count 5 (evidence/r-q118-ado-recordcount/server-static-mdb aa7c4e3af4.a1).
             AdoConnectionObject cnRo = OpenAceConnection(path, mode: 1);
             AssertAdoMatrix(cnRo, loc: 2, reqCur: 1, reqLck: 1, opt: 1, "SELECT ID, V FROM TRc ORDER BY ID", expRc: 5, expCur: 1, expLck: 1);
         }

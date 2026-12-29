@@ -1166,7 +1166,9 @@ public sealed unsafe class AdoReadViewBulkAndPropsTests
             Assert.Equal(false, Get(rc1, "EOF"));
             // evidence/r-q118-ado-recordcount/execute-command-accdb (85345c2f82.a1):
             // Recordset.Open(Command, 1, 1) with Supports(adBookmark)=-1 reports exact RecordCount (7 for QAll).
-            Assert.Equal(-1, Get(rc1, "Supports", 8192));
+            Outcome rc1Supports = Call(rc1, "Supports", 8192);
+            Assert.Null(rc1Supports.Failure);
+            Assert.Equal(true, rc1Supports.Value);
             Assert.Equal(7, Get(rc1, "RecordCount"));
             Assert.Null(Call(rc1, "Close").Failure);
             Release(rc1);

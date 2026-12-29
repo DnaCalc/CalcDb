@@ -164,7 +164,35 @@ public sealed unsafe class Wave216AdoRecordCountTests : ComManagedTestBase
         Ok(Method(rsKeyGrp, "MoveNext"));
         Assert.Equal(20, Int32Value(Ok(Get(Item(flds, "V"), "Value"))));
         Assert.Equal(3, Int32Value(Ok(Get(rsKeyGrp, "RecordCount"))));
+
+        // Post-Move(1000) EOF RecordCount check: EOF/BOF stay unchanged and MovePrevious lands on last row (V = 30).
+        Ok(Method(rsKeyGrp, "Move", 1000));
+        Assert.True(BoolValue(Ok(Get(rsKeyGrp, "EOF"))));
+        Assert.False(BoolValue(Ok(Get(rsKeyGrp, "BOF"))));
+        Assert.Equal(3, Int32Value(Ok(Get(rsKeyGrp, "RecordCount"))));
+        Assert.True(BoolValue(Ok(Get(rsKeyGrp, "EOF"))));
+        Assert.False(BoolValue(Ok(Get(rsKeyGrp, "BOF"))));
+        Ok(Method(rsKeyGrp, "MovePrevious"));
+        Assert.False(BoolValue(Ok(Get(rsKeyGrp, "EOF"))));
+        Assert.Equal(30, Int32Value(Ok(Get(Item(flds, "V"), "Value"))));
         Ok(Method(rsKeyGrp, "Close"));
+
+        // BOF (after MovePrevious from row 0) RecordCount check before KnownCount is populated:
+        // BOF/EOF stay unchanged and MoveNext lands on first row (V = 10).
+        var rsKeyBof = CreateAdoRecordset();
+        Ok(Put(rsKeyBof, "CursorLocation", 2));
+        Ok(Method(rsKeyBof, "Open", "SELECT V, Count(*) AS C FROM T GROUP BY V ORDER BY V", cn, 1, 1, 1));
+        Ok(Method(rsKeyBof, "MovePrevious"));
+        Assert.True(BoolValue(Ok(Get(rsKeyBof, "BOF"))));
+        Assert.False(BoolValue(Ok(Get(rsKeyBof, "EOF"))));
+        Assert.Equal(3, Int32Value(Ok(Get(rsKeyBof, "RecordCount"))));
+        Assert.True(BoolValue(Ok(Get(rsKeyBof, "BOF"))));
+        Assert.False(BoolValue(Ok(Get(rsKeyBof, "EOF"))));
+        Ok(Method(rsKeyBof, "MoveNext"));
+        Assert.False(BoolValue(Ok(Get(rsKeyBof, "BOF"))));
+        var bofFlds = Recover<DispatchObject>(Ok(Get(rsKeyBof, "Fields")));
+        Assert.Equal(10, Int32Value(Ok(Get(Item(bofFlds, "V"), "Value"))));
+        Ok(Method(rsKeyBof, "Close"));
 
         // Non-bookmarked server forward-only on aggregate/GROUP BY/adCmdTableDirect: Supports(adBookmark)=False -> -1.
         var rsFwd = CreateAdoRecordset();

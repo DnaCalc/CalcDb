@@ -46,9 +46,9 @@ public sealed unsafe class AdoSelectRecordCountTests
                 AccdbServerStaticRecordedShapesAndRefusals(accdbPath, ado1bPath);
                 AccdbNonBookmarkCursors(accdbPath);
                 AccdbServerKeysetEligibleAndIneligible(accdbPath);
-                AccdbClientStaticRecordedAndRefusals(accdbPath);
+                AccdbClientStaticRecorded(accdbPath);
                 AccdbRoutesAndLazyKeysetNavigation(accdbPath, ado1bPath);
-                MdbAllCursorsRefuseRecordCount(mdbPath);
+                MdbRecordedRecordCount(mdbPath);
 
                 Assert.False(IsLoaded("msado15.dll"));
                 Assert.False(IsLoaded("ACEOLEDB.DLL"));
@@ -236,7 +236,7 @@ public sealed unsafe class AdoSelectRecordCountTests
         }
     }
 
-    private static void AccdbClientStaticRecordedAndRefusals(string accdbPath)
+    private static void AccdbClientStaticRecorded(string accdbPath)
     {
         nint cn = OpenAceConnection(accdbPath);
         try
@@ -426,7 +426,7 @@ public sealed unsafe class AdoSelectRecordCountTests
         }
     }
 
-    private static void MdbAllCursorsRefuseRecordCount(string mdbPath)
+    private static void MdbRecordedRecordCount(string mdbPath)
     {
         // Both Mode=1 and writable Jet 4 MDB obey Supports(adBookmark) ? exactRowCount : -1 across all cursor profiles,
         // routes, and SQL shapes (evidence/r-q118-ado-recordcount/server-forward-mdb, server-keyset-mdb,

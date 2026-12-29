@@ -7462,7 +7462,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
     /// tuple. Across all 29 SQL shapes, default and <c>Mode=Read</c>, <c>Connection.Execute</c>,
     /// <c>Command.Execute</c>, <c>Recordset.Open(Command)</c>, saved queries, <c>adCmdTable</c>,
     /// <c>adCmdTableDirect</c>, and both ACCDB and Jet 4 MDB, <c>RecordCount</c> obeys the universal
-    /// <c>Supports(adBookmark) ? exactRowCount : -1</c> rule (<c>evidence/r-q118-ado-recordcount/*</c>).
+    /// <c>Supports(adBookmark) ? exactRowCount : -1</c> rule (<c>evidence/r-q118-ado-recordcount/server-keyset-accdb</c>,
+    /// <c>evidence/r-q118-ado-recordcount/server-static-accdb</c>, <c>evidence/r-q118-ado-recordcount/server-forward-accdb</c>,
+    /// <c>evidence/r-q118-ado-recordcount/client-static-accdb</c>, <c>evidence/r-q118-ado-recordcount/execute-command-accdb</c>,
+    /// and their Jet 4 MDB counterparts).
     /// Returns <c>null</c> when recorded, or a named <c>NotModelled.AdoRecordCount.*</c> refusal otherwise.
     /// </summary>
     internal static Failure? ClassifyRecordCountRefusal(
@@ -7514,7 +7517,9 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 $"ADO Recordset.RecordCount on SELECT @@IDENTITY ({effectiveCursorLocation}, {effectiveCursorType}, {effectiveLockType}) is not recorded");
         }
 
-        // Universal ACE 16 RecordCount rule (evidence/r-q118-ado-recordcount/* plus prior ACCDB/MDB records):
+        // Universal ACE 16 RecordCount rule (evidence/r-q118-ado-recordcount/server-keyset-accdb, server-keyset-mdb,
+        // server-static-accdb, server-static-mdb, server-forward-accdb, server-forward-mdb, client-static-accdb,
+        // client-static-mdb, execute-command-accdb, execute-command-mdb plus prior ACCDB/MDB records):
         // RecordCount = Supports(adBookmark) ? exactRowCount : -1 for all recorded server and client cursor profiles,
         // independent of SQL shape, Mode=Read, Execute/Command/Open route, or ACCDB vs Jet 4 MDB.
         bool recordedCursor =
