@@ -123,19 +123,20 @@ public sealed class JoinOrderTests(ITestOutputHelper output)
         Assert.True(ot5Reader.Scan.Navigator.PageCount > 1, "OT5 should be a multi-page table");
         AssertJoinSucceedsWithRows(dbPar, "SELECT a.pk, b.pk FROM OT5 AS a INNER JOIN OT5 AS b ON a.pk = b.pk", RowCount(dbPar, ot5));
 
-        // 2. Single-page tables with > 6 rows outside r-par-1/order-join-duplicate-matches.
-        AssertJoinSucceedsNonEmpty(dbPar, "SELECT a.id, b.id FROM JL AS a INNER JOIN JL AS b ON a.k = b.k");
-        AssertJoinSucceedsNonEmpty(dbPar, "SELECT a.id, b.id FROM JLI AS a INNER JOIN JLI AS b ON a.k = b.k");
+        // 2. Single-page tables with > 6 rows outside r-par-1/order-join-duplicate-matches:
+        //    verify exact pair multisets against ORDER BY 1, 2.
+        AssertJoinMultisetMatchesOrdered(dbPar, "SELECT a.id, b.id FROM JL AS a INNER JOIN JL AS b ON a.k = b.k");
+        AssertJoinMultisetMatchesOrdered(dbPar, "SELECT a.id, b.id FROM JLI AS a INNER JOIN JLI AS b ON a.k = b.k");
         AssertJoinSucceedsWithRows(db1, "SELECT a.id, b.id FROM S AS a INNER JOIN S AS b ON a.t = b.t", 37);
 
         // 3. Unrecorded non-LONG equality keys on a 1-page <= 6-row table (Byte=Integer).
-        AssertJoinSucceedsNonEmpty(db1, "SELECT a.id, b.id FROM N AS a INNER JOIN N AS b ON a.b = b.i");
+        AssertJoinMultisetMatchesOrdered(db1, "SELECT a.id, b.id FROM N AS a INNER JOIN N AS b ON a.b = b.i");
 
         // 4. Three-table indexed INNER JOIN (4 matching rows).
         AssertJoinSucceedsWithRows(db1, "SELECT R.rid, RX.rid, L.id FROM (L INNER JOIN R ON L.id = R.lid) INNER JOIN RX ON R.lid = RX.lid", 4);
 
         // 5. Discriminating non-equality INNER JOIN predicate (JA.a <> JB.b).
-        AssertJoinSucceedsNonEmpty(db13, "SELECT JA.a, JB.b FROM JA INNER JOIN JB ON JA.a <> JB.b");
+        AssertJoinMultisetMatchesOrdered(db13, "SELECT JA.a, JB.b FROM JA INNER JOIN JB ON JA.a <> JB.b");
 
         // 6. Cross join where at least one table has an index (L has PK on id): exact |L| * |R| rows.
         AssertJoinSucceedsWithRows(db1, "SELECT L.id, R.rid FROM L, R", RowCount(db1, db1.Table("L")!) * RowCount(db1, db1.Table("R")!));
@@ -258,10 +259,12 @@ public sealed class JoinOrderTests(ITestOutputHelper output)
         Assert.Equal(expectedRows, count);
     }
 
-    private static void AssertJoinSucceedsNonEmpty(ISqlDatabase db, string sql, ResultKind kind = ResultKind.Snapshot)
+    private static void AssertJoinMultisetMatchesOrdered(ISqlDatabase db, string sql, ResultKind kind = ResultKind.Snapshot)
     {
-        int count = CountReadableRows(db, sql, kind);
-        Assert.True(count > 0, $"Expected > 0 rows for: {sql}");
+        string[] expected = ReadPairs(db, sql + " ORDER BY 1, 2", ResultKind.Snapshot);
+        Assert.NotEmpty(expected);
+        string[] actual = ReadPairs(db, sql, kind);
+        Assert.Equal(expected.Order(StringComparer.Ordinal).ToArray(), actual.Order(StringComparer.Ordinal).ToArray());
     }
 
     private static int CountReadableRows(ISqlDatabase db, string sql, ResultKind kind)

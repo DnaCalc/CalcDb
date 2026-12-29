@@ -186,24 +186,4 @@ public sealed class Wave46TrackASqlTests
         return [.. ids];
     }
 
-    private static void AssertRowOrderRefused(ISqlDatabase db, string sql, ResultKind kind)
-    {
-        using BoundSelect? plan = BoundSelect.Prepare(sql, db, out SqlFailure? bindFail);
-        Assert.True(bindFail is null, bindFail?.ToString());
-        using SelectCursor? cursor = SelectCursor.Open(plan!, db, kind, null, out SqlFailure? openFail);
-        Assert.True(openFail is null, openFail?.ToString());
-        Assert.NotNull(cursor);
-        bool sawRowOrder = false;
-        while (!cursor!.Eof)
-        {
-            if (!cursor.Read(0, out _, out SqlFailure? readFail))
-            {
-                Assert.Equal("NotModelled.RowOrder", readFail?.NotModelled);
-                sawRowOrder = true;
-                break;
-            }
-            cursor.MoveNext();
-        }
-        Assert.True(sawRowOrder, $"Expected NotModelled.RowOrder for: {sql}");
-    }
 }

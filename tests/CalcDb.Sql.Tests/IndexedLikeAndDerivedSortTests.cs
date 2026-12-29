@@ -383,27 +383,6 @@ public sealed class IndexedLikeAndDerivedSortTests(ITestOutputHelper output)
         return [.. ids];
     }
 
-    private static void AssertRowOrderRefused(ISqlDatabase db, string sql, ResultKind kind, bool derived = false)
-    {
-        using BoundSelect? plan = BoundSelect.Prepare(sql, db, out SqlFailure? bindFail);
-        Assert.Null(bindFail);
-        using SelectCursor? cursor = SelectCursor.Open(plan!, db, kind, null, out SqlFailure? openFail, derived);
-        Assert.Null(openFail);
-        Assert.NotNull(cursor);
-        bool sawRowOrder = false;
-        while (!cursor!.Eof)
-        {
-            if (!cursor.Read(0, out _, out SqlFailure? readFail))
-            {
-                Assert.Equal("NotModelled.RowOrder", readFail?.NotModelled);
-                sawRowOrder = true;
-                break;
-            }
-            cursor.MoveNext();
-        }
-        Assert.True(sawRowOrder, $"Expected NotModelled.RowOrder for: {sql}");
-    }
-
     private static void AssertBindNotModelled(ISqlDatabase db, string sql, string expectedNotModelled)
     {
         using BoundSelect? plan = BoundSelect.Prepare(sql, db, out SqlFailure? bindFail);

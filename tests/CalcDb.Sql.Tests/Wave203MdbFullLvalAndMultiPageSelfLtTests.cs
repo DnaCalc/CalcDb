@@ -107,14 +107,6 @@ public sealed class Wave203MdbFullLvalAndMultiPageSelfLtTests
         return [.. rows];
     }
 
-    private static void AssertRowOrderRefused(ISqlDatabase db, string sql, ResultKind kind)
-    {
-        using BoundSelect plan = Prepare(db, sql);
-        using SelectCursor cur = Open(plan, db, kind);
-        Assert.False(cur.Read(0, out _, out SqlFailure? readFail), $"Expected NotModelled.RowOrder for ({kind}): {sql}");
-        Assert.Equal("NotModelled.RowOrder", readFail?.NotModelled);
-    }
-
     private static void AssertPageBytesEqual(byte[] expectedImage, byte[] actualImage, int page, int ignoreStart = -1, int ignoreLength = 0)
     {
         int pageOffset = page * D.PageSize;
@@ -546,13 +538,20 @@ public sealed class Wave203MdbFullLvalAndMultiPageSelfLtTests
             // 1. Non-Snapshot cursors (Dynaset, ForwardOnly) return the exact same multiset as Snapshot.
             Assert.Equal(expectedSnap, ReadIntPairs(dbFull, ltSql, ResultKind.Dynaset).Order().ToArray());
             Assert.Equal(expectedSnap, ReadIntPairs(dbFull, ltSql, ResultKind.ForwardOnly).Order().ToArray());
-            // 2. Non-(A.ID + 1 = B.ID) WHERE predicates succeed cleanly with non-empty results.
-            Assert.NotEmpty(ReadIntPairs(dbFull, "SELECT A.ID, B.ID FROM LD AS A INNER JOIN LD AS B ON A.K < B.K WHERE A.ID < B.ID", ResultKind.Snapshot));
-            Assert.NotEmpty(ReadIntPairs(dbFull, "SELECT A.ID, B.ID FROM LD AS A INNER JOIN LD AS B ON A.K < B.K WHERE A.ID + 2 = B.ID", ResultKind.Snapshot));
-            Assert.NotEmpty(ReadIntPairs(dbFull, "SELECT A.ID, B.ID FROM LD AS A INNER JOIN LD AS B ON A.K < B.K", ResultKind.Snapshot));
-            // 3. Non-'<' operators (<=, <>) succeed cleanly.
-            Assert.True(ReadIntPairs(dbFull, "SELECT A.ID, B.ID FROM LD AS A INNER JOIN LD AS B ON A.K <= B.K WHERE A.ID + 1 = B.ID", ResultKind.Snapshot).Length >= expectedSnap.Length);
-            Assert.True(ReadIntPairs(dbFull, "SELECT A.ID, B.ID FROM LD AS A INNER JOIN LD AS B ON A.K <> B.K WHERE A.ID + 1 = B.ID", ResultKind.Snapshot).Length >= expectedSnap.Length);
+            // 2. Non-(A.ID + 1 = B.ID) WHERE predicates succeed cleanly with exact multiset matching ORDER BY A.ID, B.ID.
+            foreach (string extraSql in new[]
+            {
+                "SELECT A.ID, B.ID FROM LD AS A INNER JOIN LD AS B ON A.K < B.K WHERE A.ID < B.ID",
+                "SELECT A.ID, B.ID FROM LD AS A INNER JOIN LD AS B ON A.K < B.K WHERE A.ID + 2 = B.ID",
+                "SELECT A.ID, B.ID FROM LD AS A INNER JOIN LD AS B ON A.K < B.K",
+                "SELECT A.ID, B.ID FROM LD AS A INNER JOIN LD AS B ON A.K <= B.K WHERE A.ID + 1 = B.ID",
+                "SELECT A.ID, B.ID FROM LD AS A INNER JOIN LD AS B ON A.K <> B.K WHERE A.ID + 1 = B.ID",
+            })
+            {
+                (int, int)[] orderedRef = ReadIntPairs(dbFull, extraSql + " ORDER BY A.ID, B.ID", ResultKind.Snapshot);
+                Assert.NotEmpty(orderedRef);
+                Assert.Equal(orderedRef, ReadIntPairs(dbFull, extraSql, ResultKind.Snapshot).Order().ToArray());
+            }
         }
 
         byte[] accdb = ArtifactStore.ForRepository(SqlFixture.Root()).ReadAll(EmptyAccdbSha);

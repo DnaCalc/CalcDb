@@ -814,7 +814,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         return found;
     }
 
-    internal static SelectCursor? OpenCore(BoundSelect plan, ISqlDatabase database, ResultKind kind, IReadOnlyList<NativeVariant?>? parameters, bool[]? observableColumns, out SqlFailure? failure, bool derived = false, bool queryTextRoundTrip = true, SqlExecutionOptions? executionOptions = null, bool elideOrderBy = false, bool isDerivedTable = false, bool allowRecordedDaoBigIntParameters = false, int? derivedRowLimit = null, bool forInsertSelect = false, bool skipDeletedRows = false, CancellationToken cancellationToken = default)
+    internal static SelectCursor? OpenCore(BoundSelect plan, ISqlDatabase database, ResultKind kind, IReadOnlyList<NativeVariant?>? parameters, bool[]? observableColumns, out SqlFailure? failure, bool derived = false, bool queryTextRoundTrip = true, SqlExecutionOptions? executionOptions = null, bool elideOrderBy = false, bool isDerivedTable = false, bool allowRecordedDaoBigIntParameters = false, int? derivedRowLimit = null, bool forInsertSelect = false, bool skipDeletedRows = false, bool trackUnordered = false, CancellationToken cancellationToken = default)
     {
         if (!CheckOwnerAccessAndParametersFailure(plan, out failure))
         {
@@ -953,7 +953,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 HashOperatorId = executionOptions.HashOperatorId,
             }
             : executionOptions;
-        var preparing = new Preparer(plan, readers, kind, values, database, observableColumns, outerValues: [], isSubquery: false, derived, effectiveOptions, elideOrderBy, isDerivedTable, forceEmptyRows, derivedRowLimit, forInsertSelect, skipDeletedRows, cancellationToken);
+        var preparing = new Preparer(plan, readers, kind, values, database, observableColumns, outerValues: [], isSubquery: false, derived, effectiveOptions, elideOrderBy, isDerivedTable, forceEmptyRows, derivedRowLimit, forInsertSelect, skipDeletedRows, trackUnordered, cancellationToken);
         Prepared? prepared = preparing.Run(out failure);
         if (prepared is null)
         {
@@ -3518,6 +3518,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         int? derivedRowLimit = null,
         bool forInsertSelect = false,
         bool skipDeletedRows = false,
+        bool trackUnordered = false,
         CancellationToken cancellationToken = default) : IExpressionRow
     {
         private bool UseSpill => executionOptions is not null && (executionOptions.Budget is not null || executionOptions.TempStore is not null);
@@ -4103,10 +4104,16 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         }
                     }
                 }
-                ambiguity = Ambiguous(rows, out failure);
-                if (failure is not null)
+                // Book v1.3 RC-66 (SemanticContract): top-level cursors never refuse NotModelled.RowOrder, so only
+                // compute Ambiguous when an internal derived-table or UNION-arm caller explicitly tracks `unordered`
+                // (avoids eager O(R*C) Open-time evaluation and double volatile/UDF calls on top-level queries).
+                if (trackUnordered)
                 {
-                    return null;
+                    ambiguity = Ambiguous(rows, out failure);
+                    if (failure is not null)
+                    {
+                        return null;
+                    }
                 }
             }
             else if (kind == ResultKind.Dynaset)
@@ -4618,13 +4625,13 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
 
         /// <summary>
         /// Single-table unordered dynaset order (qualified.md R-CURSOR-1 CUR-POP, R-SQL-1 SQL-J, PAR-ORDER;
-        /// evidence/r-q14-dynaset-order/*):
-        /// - No WHERE: PK, else unique index, else index with most distinct keys (ties by last name, OrdinalIgnoreCase);
-        ///   no indexes -> storage order.
-        /// - WHERE = single range on one bare column with an ascending index: that ascending index's order.
-        /// - Any other WHERE: storage order, even with a primary key.
-        /// Open cases (compound non-PK indexes, IgnoreNulls, DistinctCount vs true distinct count disagreement,
-        /// parameter range, OR of equalities on an indexed column) are refused by name only when &gt;= 2 rows qualify.
+        /// evidence/r-q14-dynaset-order/*; Book v1.3 RC-66 SemanticContract):
+        /// - No WHERE: non-IgnoreNulls PK, else unique index (unless a non-unique index has more distinct keys),
+        ///   else non-IgnoreNulls single-column index with most true distinct keys (ties by last name, OrdinalIgnoreCase);
+        ///   IgnoreNulls/unavailable/compound-only/unindexed tables fall back deterministically to storage (Page, Row) order.
+        /// - WHERE = single range on one bare column with a recorded ascending non-IgnoreNulls index: that index's order.
+        /// - Any other WHERE (including previously refused compound/IgnoreNulls/parameter/LIKE/OR shapes): deterministic
+        ///   storage (Page, Row) order (narrowed via B-tree where eligible) without refusing NotModelled.DynasetOrder.
         /// </summary>
         private bool SelectSingleDynaset(out IndexNavigator? streamIndex, out RowId[]? streamCandidates, out List<ResultRow>? probedRows, out SqlFailure? failure)
         {
@@ -5204,7 +5211,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     && sub.ArmAll.All(static all => all)
                         ? (int)Math.Floor(topLimit.Count)
                         : null;
-                SelectCursor? child = OpenCore(sub, database, ResultKind.Snapshot, CopyNullableParameters(), referenced, out failure, executionOptions: executionOptions, elideOrderBy: elideInnerOrder, isDerivedTable: true, derivedRowLimit: subRowLimit, skipDeletedRows: skipDeletedRows, cancellationToken: cancellationToken);
+                SelectCursor? child = OpenCore(sub, database, ResultKind.Snapshot, CopyNullableParameters(), referenced, out failure, executionOptions: executionOptions, elideOrderBy: elideInnerOrder, isDerivedTable: true, derivedRowLimit: subRowLimit, skipDeletedRows: skipDeletedRows, trackUnordered: true, cancellationToken: cancellationToken);
                 if (child is null)
                 {
                     return null;
@@ -9909,7 +9916,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 return cached;
             }
             bool[] referenced = plan.Sources[sourceIndex].ReferencedColumns!;
-            SelectCursor? child = OpenCore(sub, database, ResultKind.Snapshot, CopyNullableParameters(), referenced, out failure, executionOptions: executionOptions, isDerivedTable: true, skipDeletedRows: skipDeletedRows, cancellationToken: cancellationToken);
+            SelectCursor? child = OpenCore(sub, database, ResultKind.Snapshot, CopyNullableParameters(), referenced, out failure, executionOptions: executionOptions, isDerivedTable: true, skipDeletedRows: skipDeletedRows, trackUnordered: true, cancellationToken: cancellationToken);
             if (child is null)
             {
                 return null;
@@ -10159,7 +10166,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 {
                     break;
                 }
-                SelectCursor? cursor = OpenCore(arms[a], database, ResultKind.Snapshot, values, observableColumns: null, out failure, executionOptions: executionOptions, isDerivedTable: isDerivedTable, skipDeletedRows: skipDeletedRows, cancellationToken: cancellationToken);
+                SelectCursor? cursor = OpenCore(arms[a], database, ResultKind.Snapshot, values, observableColumns: null, out failure, executionOptions: executionOptions, isDerivedTable: isDerivedTable, skipDeletedRows: skipDeletedRows, trackUnordered: true, cancellationToken: cancellationToken);
                 if (cursor is null)
                 {
                     return null;

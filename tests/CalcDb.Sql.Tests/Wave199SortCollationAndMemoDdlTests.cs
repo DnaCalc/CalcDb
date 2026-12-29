@@ -132,8 +132,9 @@ public sealed class Wave199SortCollationAndMemoDdlTests
         // 2. Dynaset succeeds with exact multiset.
         (int, int)[] expectedLPairs = ReadIntPairs(db, "SELECT A.ID, B.ID FROM L AS A INNER JOIN L AS B ON A.K < B.K WHERE A.ID + 1 = B.ID", ResultKind.Snapshot);
         AssertPairMultiset(db, "SELECT A.ID, B.ID FROM L AS A INNER JOIN L AS B ON A.K < B.K WHERE A.ID + 1 = B.ID", ResultKind.Dynaset, expectedLPairs);
-        // 3. Non-invariant WHERE (A.ID < B.ID) succeeds with exact pair count.
-        Assert.True(ReadIntPairs(db, "SELECT A.ID, B.ID FROM L AS A INNER JOIN L AS B ON A.K < B.K WHERE A.ID < B.ID", ResultKind.Snapshot).Length > expectedLPairs.Length);
+        // 3. Non-invariant WHERE (A.ID < B.ID) succeeds with exact 10 pairs {(i,j) : 1 <= i < j <= 5}.
+        (int, int)[] expectedAllLt = (from i in Enumerable.Range(1, 5) from j in Enumerable.Range(i + 1, 5 - i) select (i, j)).ToArray();
+        AssertPairMultiset(db, "SELECT A.ID, B.ID FROM L AS A INNER JOIN L AS B ON A.K < B.K WHERE A.ID < B.ID", ResultKind.Snapshot, expectedAllLt);
         // 4. Arbitrary WHERE succeeds with exact 2 pairs {(1,2), (3,4)}.
         AssertPairMultiset(db, "SELECT A.ID, B.ID FROM L AS A INNER JOIN L AS B ON A.K < B.K WHERE (A.ID = 1 AND B.ID = 2) OR (A.ID = 3 AND B.ID = 4)", ResultKind.Snapshot, [(1, 2), (3, 4)]);
         // 5. Derived-table wrapping and derived cursor succeed with exact multiset.

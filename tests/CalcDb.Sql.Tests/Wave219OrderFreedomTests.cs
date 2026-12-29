@@ -5,6 +5,8 @@ using CalcDb.Isam;
 using CalcDb.Sql.Spill;
 using CalcDb.Values;
 using CalcDb.Foundation;
+using CalcDb.Expressions;
+using CalcDb.Expressions.Host;
 
 namespace CalcDb.Sql.Tests;
 
@@ -409,5 +411,81 @@ public sealed class Wave219OrderFreedomTests
         public IndexNavigator? OpenIndex(TableDefinition table, PhysicalIndex index, out string? failure) => inner.OpenIndex(table, index, out failure);
 
         public CalcDb.Values.Scalar.ExpressionContext Context => inner.Context;
+    }
+
+    [Fact]
+    public void Top_level_unordered_join_evaluates_projected_udf_lazily_on_read_not_eagerly_at_open()
+    {
+        // Gate 4 Finding 1 regression: top-level cursors skip Ambiguous(rows) at Open, so projected UDFs/volatiles
+        // on unordered joins are NOT eagerly invoked during Open and are evaluated lazily on Read.
+        using var db = new WritableSqlFixture(EmptyAccdbSha);
+        ExecOk(db, "CREATE TABLE LA (ID LONG CONSTRAINT PK_LA PRIMARY KEY)");
+        ExecOk(db, "CREATE TABLE LB (ID LONG CONSTRAINT PK_LB PRIMARY KEY)");
+        ExecOk(db, "INSERT INTO LA VALUES (1)");
+        ExecOk(db, "INSERT INTO LA VALUES (2)");
+        ExecOk(db, "INSERT INTO LB VALUES (10)");
+        ExecOk(db, "INSERT INTO LB VALUES (20)");
+
+        int udfCalls = 0;
+        string cap = HostCapabilityIds.OptInDnaHost("Wave219Host", "TrackLazy");
+        var publisher = new SandboxPolicyPublisher(SandboxPolicy.CreateOptInDnaHost([cap], SandboxMode.Mode2, allowAccessHostFunctions: true));
+        using var scope = new HostOperationScope();
+        var registry = new HostFunctionRegistry();
+        using var owner = new DelegateInvokerOwner("Wave219Host", req =>
+        {
+            udfCalls++;
+            int arg = (int)req.Arguments[0].ReadBorrowedVariant().Int64;
+            return HostInvokeOutcome.Success(OwnedVariant.FromDouble((arg * 100.0) + udfCalls));
+        });
+        registry.Register(new FunctionRegistration
+        {
+            CanonicalName = "TrackLazy",
+            ProviderIdentity = "Wave219Host",
+            SemanticFamily = FunctionSemanticFamily.OptInDnaHost,
+            ArgumentContracts = [ArgumentContract.ByValTyped("id", 0, VarType.I4)],
+            PolicyCapabilityIdentity = cap,
+            InvokerOwner = owner,
+        });
+        publisher.GrantCapability(cap);
+        ExpressionHostContext hostCtx = ExpressionHostContext.OptInDnaHost(registry, publisher, operationScope: scope);
+
+        using BoundSelect? plan = BoundSelect.Prepare(
+            "SELECT LA.ID, TrackLazy(LA.ID) AS U FROM LA, LB",
+            db,
+            out SqlFailure? bindFail,
+            hostContext: hostCtx);
+        Assert.Null(bindFail);
+
+        using SelectCursor? cur = SelectCursor.Open(plan!, db, ResultKind.Snapshot, out SqlFailure? openFail);
+        Assert.Null(openFail);
+        // Zero eager UDF calls at Open!
+        Assert.Equal(0, udfCalls);
+
+        Assert.Equal(MoveOutcome.Moved, cur!.MoveFirst());
+        Assert.True(cur.Read(1, out _, out SqlFailure? rf0), rf0?.ToString());
+        Assert.Equal(1, udfCalls);
+
+        int rows = 1;
+        while (cur.MoveNext() == MoveOutcome.Moved)
+        {
+            Assert.True(cur.Read(1, out _, out SqlFailure? rf), rf?.ToString());
+            rows++;
+        }
+        Assert.Equal(4, rows);
+        Assert.Equal(4, udfCalls);
+    }
+
+    private sealed class DelegateInvokerOwner(
+        string providerIdentity,
+        Func<HostInvokeRequest, HostInvokeOutcome> invoke) : IHostInvokerOwner
+    {
+        public string ProviderIdentity { get; } = providerIdentity;
+        public long ProviderIncarnation => 1;
+        public HostApartmentContext ApartmentContext => HostApartmentContext.Portable;
+        public IHostInvokerOwner Retain() => this;
+        public HostInvokeOutcome Invoke(HostInvokeRequest request) => invoke(request);
+        public void Dispose()
+        {
+        }
     }
 }
