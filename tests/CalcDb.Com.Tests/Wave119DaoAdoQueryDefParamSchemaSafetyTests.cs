@@ -24,7 +24,8 @@ namespace CalcDb.Com.Tests;
 ///   <item><see cref="QueryDefObject"/> held <see cref="ParameterObject"/> invalidation/rebind on SQL rewrite and draft append,
 ///     <c>_unusableTextParameter</c> preservation across <see cref="QueryDefObject.ApplySavedSqlUpdate"/>
 ///     (<c>r-fix-wire-ado/param-select-text-fresh</c> #279–#315), and <see cref="QueryFieldsObject"/> <c>_NewEnum</c>
-///     plus honest <c>NotModelled.QueryDefFieldsAppend</c> refusal (<c>r-dao-1b/coll-append-delete-unsupported</c> #38).</item>
+///     plus <c>QueryDef.Fields.Append</c> (<c>Missing</c> 3001, <c>Null</c> 3421, live <c>Field</c> 3273 per <c>r-q120</c>;
+///     unrecorded VarTypes such as <c>VT_I4</c> stay refused with <c>NotModelled.QueryDefFieldsAppend</c>).</item>
 ///   <item><see cref="DaoLongValueChunks.AppendChunk"/> unified <see cref="Bstrs"/> allocator usage (Rule 1).</item>
 ///   <item><see cref="IndexObject.Rebind"/> column-name matching for held index field wrappers.</item>
 ///   <item>Draft <see cref="PropertyObject.PutType"/> refusal after <c>Value</c> is set (<c>NotModelled.DraftPropertyTypeChangeAfterValue</c>)
@@ -257,11 +258,10 @@ public sealed class Wave119DaoAdoQueryDefParamSchemaSafetyTests : ComManagedTest
             Marshal.Release(slot.Pointer);
             slot = default;
 
-            // r-dao-1b/coll-append-delete-unsupported call 38: Delete fails 3273.
+            // r-dao-1b/coll-append-delete-unsupported call 38, r-q120-dao-field-info-and-querydef-fields/qdf-lifecycle-*:
+            // Delete and Append(valid Field) both fail 3273 (MethodNotApplicable).
             AssertDaoError(Method(qf, "Delete", "ID"), 3273, "DAO.Fields");
-            // QueryDef.Fields.Append is unrecorded -> honest NotModelled.QueryDefFieldsAppend refusal.
-            Failure appendFail = Fail(Method(qf, "Append", Item(qf, 0)));
-            Assert.StartsWith("NotModelled.QueryDefFieldsAppend", appendFail.Description, StringComparison.Ordinal);
+            AssertDaoError(Method(qf, "Append", Item(qf, 0)), 3273, "DAO.Fields");
 
             // Closing database invalidates enumerator -> Next returns 0x800A0D5C (DAO 3420).
             Ok(Method(db, "Close"));

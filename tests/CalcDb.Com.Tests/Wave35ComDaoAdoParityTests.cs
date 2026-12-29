@@ -176,12 +176,13 @@ public sealed unsafe class Wave35ComDaoAdoParityTests : IDisposable
         Assert.Equal("E", TextValue(Ok(Get(Item(rsAfterDropFields, 3), "Name"))));
         Ok(Method(rsAfterDrop, "Close"));
 
-        // Without pre-open Fields access, accessing Fields on a resolved QueryDef after OpenRecordset stays refused.
+        // r-q120-dao-field-info-and-querydef-fields/qdf-lifecycle-*: QueryDef.Fields lazily materializes after OpenRecordset/Close.
         QueryDefObject qAfterOnly = Recover<QueryDefObject>(Ok(Method(dbStar, "CreateQueryDef", "QAfterOnly", "SELECT ID FROM T;")));
         SelectRecordsetObject rsAfterOnly = Recover<SelectRecordsetObject>(Ok(Method(qAfterOnly, "OpenRecordset", 4)));
         Ok(Method(rsAfterOnly, "Close"));
         DispatchObject fAfterOnly = Recover<DispatchObject>(Ok(Get(qAfterOnly, "Fields")));
-        AssertNotModelled(Get(fAfterOnly, "Count"), "NotModelled.QueryDefFieldsAfterOpen");
+        Assert.Equal((short)1, Int16Value(Ok(Get(fAfterOnly, "Count"))));
+        Assert.Equal("ID", TextValue(Ok(Get(Item(fAfterOnly, 0), "Name"))));
     }
 
     [Fact]

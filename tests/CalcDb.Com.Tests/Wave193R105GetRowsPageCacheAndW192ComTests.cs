@@ -451,24 +451,23 @@ public sealed unsafe class Wave193R105GetRowsPageCacheAndW192ComTests : IDisposa
         Assert.Equal(1, Int32Val(Ok(Get(fn, "Attributes"))));
         OkVoid(Method(rsNull, "Close"));
 
-        // Negative boundaries for Field.Attributes:
-        // - LiteralKind.Bytes (0xFF) has SourceTable == "" (not an IIf projection) -> stays refused by name.
-        // - Non-Snapshot ACCDB cursor (dynaset=2) IIf Attributes -> stays refused by name.
+        // r-q120-dao-field-info-and-querydef-fields/field-info-expr-agg-join-{accdb,mdb} & field-info-base-{accdb,mdb}:
+        // - LiteralKind.Bytes (0xFF) reports Attributes = 2 (dbVariableField).
+        // - Dynaset (2) and Jet 4 MDB IIf projections of GUID and Binary/VarBinary/LongBinary also report Attributes = 2.
         SelectRecordsetObject rsHex = As<SelectRecordsetObject>(Method(db, "OpenRecordset", "SELECT 0xFF AS B FROM FT", 4));
-        AssertNotModelled(Get(As<DispatchObject>(Get(As<DispatchObject>(Get(rsHex, "Fields")), "Item", 0)), "Attributes"),
-            "NotModelled.FieldAttributes.ExpressionType");
+        Assert.Equal(2, Int32Val(Ok(Get(As<DispatchObject>(Get(As<DispatchObject>(Get(rsHex, "Fields")), "Item", 0)), "Attributes"))));
         OkVoid(Method(rsHex, "Close"));
 
         SelectRecordsetObject rsIifDyn = As<SelectRecordsetObject>(Method(db, "OpenRecordset",
             "SELECT ID, IIf(ID = 1, G, Null) AS IG, IIf(ID = 1, Bin16, Null) AS IB16 FROM FT ORDER BY ID", 2));
         DispatchObject fldsDyn = As<DispatchObject>(Get(rsIifDyn, "Fields"));
-        AssertNotModelled(Get(As<DispatchObject>(Get(fldsDyn, "Item", 1)), "Attributes"), "NotModelled.FieldAttributes.ExpressionType");
-        AssertNotModelled(Get(As<DispatchObject>(Get(fldsDyn, "Item", 2)), "Attributes"), "NotModelled.FieldAttributes.ExpressionType");
+        Assert.Equal(2, Int32Val(Ok(Get(As<DispatchObject>(Get(fldsDyn, "Item", 1)), "Attributes"))));
+        Assert.Equal(2, Int32Val(Ok(Get(As<DispatchObject>(Get(fldsDyn, "Item", 2)), "Attributes"))));
         OkVoid(Method(rsIifDyn, "Close"));
 
         OkVoid(Method(db, "Close"));
 
-        // Jet 4 MDB (calls 554-589): Name/Type/Size match db321fee93.a1; unrecorded MDB IIf Attributes stays refused by name.
+        // Jet 4 MDB (db321fee93.a1 calls 554-589 & r-q120 field-info-base-mdb): Name/Type/Size/Attributes match ACCDB.
         DaoDatabaseObject mdb = As<DaoDatabaseObject>(Method(eng, "OpenDatabase", mdbPath, false, true));
         SelectRecordsetObject mrs = As<SelectRecordsetObject>(Method(mdb, "OpenRecordset",
             "SELECT ID, IIf(ID = 1, G, Null) AS IG, IIf(ID = 1, Bin16, Null) AS IB16, IIf(ID = 1, VBin, Null) AS IVB, "
@@ -476,8 +475,8 @@ public sealed unsafe class Wave193R105GetRowsPageCacheAndW192ComTests : IDisposa
         DispatchObject mflds = As<DispatchObject>(Get(mrs, "Fields"));
         Assert.Equal((short)15, Int16Val(Ok(Get(As<DispatchObject>(Get(mflds, "Item", 1)), "Type"))));
         Assert.Equal(16, Int32Val(Ok(Get(As<DispatchObject>(Get(mflds, "Item", 1)), "Size"))));
-        AssertNotModelled(Get(As<DispatchObject>(Get(mflds, "Item", 1)), "Attributes"), "NotModelled.FieldAttributes.ExpressionType");
-        AssertNotModelled(Get(As<DispatchObject>(Get(mflds, "Item", 2)), "Attributes"), "NotModelled.FieldAttributes.ExpressionType");
+        Assert.Equal(2, Int32Val(Ok(Get(As<DispatchObject>(Get(mflds, "Item", 1)), "Attributes"))));
+        Assert.Equal(2, Int32Val(Ok(Get(As<DispatchObject>(Get(mflds, "Item", 2)), "Attributes"))));
         Assert.Equal(1, Int32Val(Ok(Get(As<DispatchObject>(Get(mflds, "Item", 5)), "Attributes"))));
         using (OwnedVariant mgrid = TakeArray(Ok(Method(mrs, "GetRows", 5))))
         {

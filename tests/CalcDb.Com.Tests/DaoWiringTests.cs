@@ -496,7 +496,8 @@ public sealed unsafe class DaoWiringTests : IDisposable
         SelectRecordsetObject rs = Recover<SelectRecordsetObject>(Ok(Method(qd, "OpenRecordset", 4)));
         Assert.Equal((VarType.I4, 2L), Scalar(Get(Object<SelectFieldObject>(Object<SelectFieldsObject>(rs, "Fields"), "Item", 0), "Value")));
         Assert.Equal("two", Text(Get(Object<SelectFieldObject>(Object<SelectFieldsObject>(rs, "Fields"), "Item", 1), "Value")));
-        Named(Get(before, "Count")); // QueryDef.Fields after an open is not recorded
+        // evidence/r-q120-dao-field-info-and-querydef-fields/qdf-lifecycle-{accdb,mdb}: QueryDef.Fields stays live after OpenRecordset.
+        Assert.Equal((VarType.I2, 2L), Scalar(Get(before, "Count")));
         Fails(Method(qd, "Execute"), 3065, "DAO.QueryDef", errorInfo: false);
     }
 

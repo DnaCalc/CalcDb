@@ -1319,12 +1319,22 @@ public sealed unsafe partial class ComHostExtensionTests
                         }
                         finally { _ = ReleaseCom(fRes.Pointer); }
 
-                        // Detach -> pre-open QueryDef.Fields MUST invalidate stale _preOpenFieldColumns instead of returning Count = 2.
+                        // Detach -> QueryDef.Fields is lazily materialized (qdf-schema-alter-*), so Count MUST invalidate
+                        // the cached field snapshot on HostContext detach instead of returning stale Count = 2.
                         db.HostContext = null;
                         fRes = default;
-                        Assert.NotEqual(HResults.S_OK, ((delegate* unmanaged<nint, int, Guid*, uint, ushort, DispParams*, NativeVariant*, ExcepInfo*, uint*, int>)(*(nint**)qdfFields)[6])(
+                        Assert.Equal(HResults.S_OK, ((delegate* unmanaged<nint, int, Guid*, uint, ushort, DispParams*, NativeVariant*, ExcepInfo*, uint*, int>)(*(nint**)qdfFields)[6])(
                             qdfFields, GetDispId(qdfFields, "Fields"), &iidNull, 1033, (ushort)InvokeKind.PropertyGet, &fGetDp, &fRes, &fEx, null));
                         FreeExcepInfo(ref fEx);
+                        try
+                        {
+                            NativeVariant cntRes = default;
+                            ExcepInfo cntEx = default;
+                            Assert.NotEqual(HResults.S_OK, ((delegate* unmanaged<nint, int, Guid*, uint, ushort, DispParams*, NativeVariant*, ExcepInfo*, uint*, int>)(*(nint**)fRes.Pointer)[6])(
+                                fRes.Pointer, GetDispId(fRes.Pointer, "Count"), &iidNull, 1033, (ushort)InvokeKind.PropertyGet, &fGetDp, &cntRes, &cntEx, null));
+                            FreeExcepInfo(ref cntEx);
+                        }
+                        finally { _ = ReleaseCom(fRes.Pointer); }
 
                         // Re-attach x3 -> QueryDef.Fields rebinds cleanly.
                         db.HostContext = hostX3;

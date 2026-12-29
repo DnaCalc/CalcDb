@@ -411,7 +411,7 @@ public sealed unsafe class DaoSelectMetadataTests : IDisposable
 
         // Base column on a writable ACCDB snapshot: DataUpdatable is False and Attributes is 1 (r-fix-cursor-dao/updatable-members-rw #28-#41,
         // r-fix-wire-ado/create-param #1219-#1279), Properties exposes Precision/Scale (r-par-1/create-fold #825, r-par-1/create-fold2 #726),
-        // while forward-only (type 8) still refuses Properties (NotModelled.FieldProperties.CursorType);
+        // and forward-only (type 8) also exposes the 24-item Properties collection (r-q120-dao-field-info-and-querydef-fields/field-properties-*);
         // typed expressions on the same snapshot report DataUpdatable False and Attributes 1 (r-fix-cursor-dao/field-metadata-rw),
         // while an unrecorded expression whose static type Sql leaves open (all-Null IIf; bare literal 7 is now statically
         // typed per r-wire/expr-literal-tags) refuses Size and Attributes with NotModelled.ExpressionFieldType.
@@ -434,78 +434,83 @@ public sealed unsafe class DaoSelectMetadataTests : IDisposable
         AssertNotModelled(Get(lit, "Attributes"), "NotModelled.ExpressionFieldType");
         Ok(Method(snap, "Close"));
 
+        // Forward-only (type 8) exposes the 24-item Field.Properties collection (r-q120-dao-field-info-and-querydef-fields/field-properties-*).
         SelectRecordsetObject fwdOnly = Recover<SelectRecordsetObject>(Ok(Method(db, "OpenRecordset", "SELECT ID FROM T WHERE ID = 1", 8)));
         SelectFieldObject fwdId = Object<SelectFieldObject>(Object<SelectFieldsObject>(fwdOnly, "Fields"), "Item", 0);
-        AssertNotModelled(Get(fwdId, "Properties"), "NotModelled.FieldProperties.CursorType");
+        PropertiesObject fwdIdProps = Object<PropertiesObject>(fwdId, "Properties");
+        Assert.Equal((short)24, Int16Value(Ok(Get(fwdIdProps, "Count"))));
+        Assert.Equal((short)1033, Int16Value(Ok(Get(Object<PropertyObject>(fwdIdProps, "Item", "Precision"), "Value"))));
+        Assert.Equal((short)0, Int16Value(Ok(Get(Object<PropertyObject>(fwdIdProps, "Item", "Scale"), "Value"))));
+        AssertDaoError(Get(fwdIdProps, "Item", "DecimalPlaces"), 3270, "DAO.Properties");
         Ok(Method(fwdOnly, "Close"));
 
-        // Multi-column expression: SourceTable/SourceField not identified (NotModelled.FieldSource), Properties refused;
-        // DataUpdatable False, Attributes 1, Required False.
+        // Multi-column same-table expression: SourceTable = "T", SourceField = "", DataUpdatable False, Attributes 1, Required False, Properties Count = 24
+        // (r-q120-dao-field-info-and-querydef-fields/field-info-expr-agg-join-*, field-properties-*).
         SelectRecordsetObject multi = Recover<SelectRecordsetObject>(Ok(Method(db, "OpenRecordset", "SELECT ID, ID + N AS SumTwo FROM T", 2)));
         SelectFieldObject sumTwo = Object<SelectFieldObject>(Object<SelectFieldsObject>(multi, "Fields"), "Item", 1);
         Assert.False(BoolValue(Ok(Get(sumTwo, "DataUpdatable"))));
         Assert.Equal(1, Int32Value(Ok(Get(sumTwo, "Attributes"))));
         Assert.False(BoolValue(Ok(Get(sumTwo, "Required"))));
-        AssertNotModelled(Get(sumTwo, "SourceTable"), "NotModelled.FieldSource");
-        AssertNotModelled(Get(sumTwo, "SourceField"), "NotModelled.FieldSource");
-        AssertNotModelled(Get(sumTwo, "Properties"), "NotModelled.FieldProperties.ColumnOrigin");
+        Assert.Equal("T", TextValue(Ok(Get(sumTwo, "SourceTable"))));
+        Assert.Equal("", TextValue(Ok(Get(sumTwo, "SourceField"))));
+        Assert.Equal((short)24, Int16Value(Ok(Get(Object<PropertiesObject>(sumTwo, "Properties"), "Count"))));
         Ok(Method(multi, "Close"));
 
-        // Derived UNION column: DataUpdatable, Attributes, Required, and Properties refused by name.
+        // Derived UNION column: DataUpdatable False, Attributes 1, Required False, SourceTable/SourceField "",
+        // while Field.Properties on DerivedColumn stays refused (NotModelled.FieldProperties.ColumnOrigin: not probed in r-q120).
         SelectRecordsetObject derived = Recover<SelectRecordsetObject>(Ok(Method(db, "OpenRecordset", "SELECT ID FROM (SELECT ID FROM T UNION ALL SELECT ID FROM PA) AS U", 2)));
         SelectFieldObject derivedId = Object<SelectFieldObject>(Object<SelectFieldsObject>(derived, "Fields"), "Item", 0);
-        AssertNotModelled(Get(derivedId, "DataUpdatable"), "NotModelled.FieldDataUpdatable.ColumnOrigin");
-        AssertNotModelled(Get(derivedId, "Attributes"), "NotModelled.FieldAttributes.ColumnOrigin");
-        AssertNotModelled(Get(derivedId, "Required"), "NotModelled.FieldRequired.ColumnOrigin");
+        Assert.False(BoolValue(Ok(Get(derivedId, "DataUpdatable"))));
+        Assert.Equal(1, Int32Value(Ok(Get(derivedId, "Attributes"))));
+        Assert.False(BoolValue(Ok(Get(derivedId, "Required"))));
         AssertNotModelled(Get(derivedId, "Properties"), "NotModelled.FieldProperties.ColumnOrigin");
         Assert.Equal("", TextValue(Ok(Get(derivedId, "SourceTable"))));
         Assert.Equal("", TextValue(Ok(Get(derivedId, "SourceField"))));
         Ok(Method(derived, "Close"));
 
-        // Union of Text columns: Attributes refused by name (only Long 4 is recorded for Union columns),
-        // Properties refused by name (Union origin not enumerated).
+        // Union of Text columns: Attributes 2, Required False, Properties Count 24 (r-q120-dao-field-info-and-querydef-fields/*).
         SelectRecordsetObject textUnion = Recover<SelectRecordsetObject>(Ok(Method(db, "OpenRecordset", "SELECT S FROM T UNION SELECT V FROM PA", 2)));
         SelectFieldObject unionS = Object<SelectFieldObject>(Object<SelectFieldsObject>(textUnion, "Fields"), "Item", 0);
-        AssertNotModelled(Get(unionS, "Attributes"), "NotModelled.FieldAttributes.UnionType");
-        AssertNotModelled(Get(unionS, "Properties"), "NotModelled.FieldProperties.ColumnOrigin");
+        Assert.Equal(2, Int32Value(Ok(Get(unionS, "Attributes"))));
+        Assert.Equal((short)24, Int16Value(Ok(Get(Object<PropertiesObject>(unionS, "Properties"), "Count"))));
         Assert.False(BoolValue(Ok(Get(unionS, "Required"))));
         Ok(Method(textUnion, "Close"));
 
-        // Aggregate and GroupKey: Properties refused by name (not enumerated by any retained record).
+        // Aggregate and GroupKey: Properties Count 24 (r-q120-dao-field-info-and-querydef-fields/field-properties-*).
         SelectRecordsetObject gb = Recover<SelectRecordsetObject>(Ok(Method(db, "OpenRecordset", "SELECT N, Count(*) AS Cn FROM T GROUP BY N", 2)));
         SelectFieldsObject gbFields = Object<SelectFieldsObject>(gb, "Fields");
-        AssertNotModelled(Get(Object<SelectFieldObject>(gbFields, "Item", 0), "Properties"), "NotModelled.FieldProperties.ColumnOrigin");
-        AssertNotModelled(Get(Object<SelectFieldObject>(gbFields, "Item", 1), "Properties"), "NotModelled.FieldProperties.ColumnOrigin");
+        Assert.Equal((short)24, Int16Value(Ok(Get(Object<PropertiesObject>(Object<SelectFieldObject>(gbFields, "Item", 0), "Properties"), "Count"))));
+        Assert.Equal((short)24, Int16Value(Ok(Get(Object<PropertiesObject>(Object<SelectFieldObject>(gbFields, "Item", 1), "Properties"), "Count"))));
         Ok(Method(gb, "Close"));
 
-        // Base column with Required = True (R.Rq NOT NULL) and stored ValidationRule (R.Vv):
-        // Required refuses RequiredBaseColumn; Properties refuses StoredColumnProperties.
+        // Base column with Required = True (R.Rq NOT NULL) reports Required = True (r-q120-dao-field-info-and-querydef-fields/field-info-base-*);
+        // stored ValidationRule (R.Vv) still refuses Properties with StoredColumnProperties.
         SelectRecordsetObject reqRs = Recover<SelectRecordsetObject>(Ok(Method(db, "OpenRecordset", "SELECT Rq, Vv FROM R", 2)));
         SelectFieldsObject reqFields = Object<SelectFieldsObject>(reqRs, "Fields");
         SelectFieldObject rqField = Object<SelectFieldObject>(reqFields, "Item", 0);
         SelectFieldObject vvField = Object<SelectFieldObject>(reqFields, "Item", 1);
-        AssertNotModelled(Get(rqField, "Required"), "NotModelled.FieldRequired.RequiredBaseColumn");
+        Assert.True(BoolValue(Ok(Get(rqField, "Required"))));
         AssertNotModelled(Get(vvField, "Properties"), "NotModelled.FieldProperties.StoredColumnProperties");
         Ok(Method(reqRs, "Close"));
 
-        // Properties: DateTime Precision is 1033 (r-q54-excl-ddl-ix-cmd/field-meta-and-lockwait-*); Memo AppendOnly stays refused.
+        // Properties: DateTime Precision is 1033 (r-q54-excl-ddl-ix-cmd/field-meta-and-lockwait-*);
+        // non-AppendOnly Memo Properties("AppendOnly") is False (r-q120-dao-field-info-and-querydef-fields/field-properties-*).
         SelectRecordsetObject typesRs = Recover<SelectRecordsetObject>(Ok(Method(db, "OpenRecordset", "SELECT D, Mm FROM T WHERE ID = 1", 2)));
         SelectFieldsObject typesFields = Object<SelectFieldsObject>(typesRs, "Fields");
         PropertiesObject dProps = Object<PropertiesObject>(Object<SelectFieldObject>(typesFields, "Item", 0), "Properties");
         Assert.Equal((short)1033, Int16Value(Ok(Get(Object<PropertyObject>(dProps, "Item", "Precision"), "Value"))));
         PropertiesObject mmProps = Object<PropertiesObject>(Object<SelectFieldObject>(typesFields, "Item", 1), "Properties");
-        AssertNotModelled(Get(Object<PropertyObject>(mmProps, "Item", "AppendOnly"), "Value"), "NotModelled.FieldProperties.AppendOnly");
+        Assert.False(BoolValue(Ok(Get(Object<PropertyObject>(mmProps, "Item", "AppendOnly"), "Value"))));
         Ok(Method(typesRs, "Close"));
 
-        // AutoNumber base column on a writable open: DataUpdatable returns True (matching ACE 16), while
-        // writable AutoNumber Attributes stay refused by name (NotModelled.FieldDataUpdatable.AutoNumber);
-        // a read-only open reports False and 17.
+        // AutoNumber base column on a writable Dynaset: DataUpdatable True, Attributes 49 (1 | 16 | 32)
+        // (r-q120-dao-field-info-and-querydef-fields/field-info-base-*); a read-only open reports False and 17.
         DatabaseObject richRw = Open(Dao1bRich, readOnly: false);
         SelectRecordsetObject autoRw = Recover<SelectRecordsetObject>(Ok(Method(richRw, "OpenRecordset", "SELECT K, TLong FROM Typed", 2)));
         SelectFieldsObject autoRwFields = Object<SelectFieldsObject>(autoRw, "Fields");
         SelectFieldObject autoK = Object<SelectFieldObject>(autoRwFields, "Item", 0);
         Assert.True(BoolValue(Ok(Get(autoK, "DataUpdatable"))));
-        AssertNotModelled(Get(autoK, "Attributes"), "NotModelled.FieldDataUpdatable.AutoNumber");
+        Assert.Equal(49, Int32Value(Ok(Get(autoK, "Attributes"))));
         Assert.True(BoolValue(Ok(Get(Object<SelectFieldObject>(autoRwFields, "Item", 1), "DataUpdatable"))));
         Assert.Equal(33, Int32Value(Ok(Get(Object<SelectFieldObject>(autoRwFields, "Item", 1), "Attributes"))));
         Ok(Method(autoRw, "Close"));

@@ -87,8 +87,11 @@ internal sealed unsafe class QueryDefObject : DaoObject
     private PropertiesObject? _properties;
     private BoundSelect? _plan;
     private BoundAction? _action;
-    private IReadOnlyList<ResultColumn>? _preOpenFieldColumns;
-    private bool[]? _preOpenDataUpdatable;
+    private IReadOnlyList<ResultColumn>? _fieldSnapshot;
+    private bool?[]? _fieldSnapshotUpdatable;
+    private IReadOnlyList<UnresolvedQueryColumn>? _unresolvedFieldSnapshot;
+    private ExpressionHostContext? _fieldSnapshotHostContext;
+    private bool _fieldSnapshotMaterialized;
     private int _recordsAffected;
     private SqlFailure? _planFailure;
     private bool _planMade;
@@ -376,8 +379,7 @@ internal sealed unsafe class QueryDefObject : DaoObject
         _unusableTextParameter = [];
         _plan?.Dispose();
         _plan = null;
-        _preOpenFieldColumns = null;
-        _preOpenDataUpdatable = null;
+        ClearFieldsSnapshot();
         _action?.Dispose();
         _action = null;
         _planFailure = null;
@@ -790,8 +792,7 @@ internal sealed unsafe class QueryDefObject : DaoObject
         _unusableTextParameter = [];
         _plan?.Dispose();
         _plan = null;
-        _preOpenFieldColumns = null;
-        _preOpenDataUpdatable = null;
+        ClearFieldsSnapshot();
         _action?.Dispose();
         _action = null;
         _planFailure = null;
@@ -1003,8 +1004,7 @@ internal sealed unsafe class QueryDefObject : DaoObject
             }
             if (hostContextChanged)
             {
-                _preOpenFieldColumns = null;
-                _preOpenDataUpdatable = null;
+                ClearFieldsSnapshot();
             }
             _values = [];
             _parameterTypeMismatch = [];
@@ -1317,34 +1317,113 @@ internal sealed unsafe class QueryDefObject : DaoObject
         return matched;
     }
 
-    internal IReadOnlyList<ResultColumn>? PreOpenFieldColumns => _preOpenFieldColumns;
-
-    /// <summary>
-    /// Re-bind cached QueryDef.Fields metadata after an explicit <c>QueryDef.Fields.Refresh()</c>
-    /// (evidence/r-fix-expr-sql/parameter-lifecycle-no-requery-argument calls 98-100: after <c>ALTER TABLE One ADD COLUMN X LONG</c>,
-    /// <c>q.Fields.Refresh()</c> updates <c>Count</c> from 1 to 2).
-    /// </summary>
-    internal void RefreshFieldsSnapshot()
+    private void ClearFieldsSnapshot()
     {
-        _preOpenFieldColumns = null;
-        _preOpenDataUpdatable = null;
-        if (!Opened && Plan() is { IsCrosstab: false, Parameters.Count: 0 } plan)
-        {
-            _preOpenFieldColumns = [.. plan.Columns];
-            if (plan.Sources.Count == 1)
-            {
-                var flags = new bool[plan.Columns.Count];
-                for (int i = 0; i < flags.Length; i++)
-                {
-                    flags[i] = plan.TryColumnDataUpdatable(i, ResultKind.Dynaset, out _) == true;
-                }
-                _preOpenDataUpdatable = flags;
-            }
-        }
+        _fieldSnapshot = null;
+        _fieldSnapshotUpdatable = null;
+        _unresolvedFieldSnapshot = null;
+        _fieldSnapshotHostContext = null;
+        _fieldSnapshotMaterialized = false;
     }
 
-    internal bool PreOpenColumnDataUpdatable(int ordinal) =>
-        _preOpenDataUpdatable is { } flags && (uint)ordinal < (uint)flags.Length && flags[ordinal];
+    internal IReadOnlyList<ResultColumn>? FieldSnapshotColumns => _fieldSnapshot;
+
+    internal IReadOnlyList<UnresolvedQueryColumn>? UnresolvedFieldSnapshotColumns => _unresolvedFieldSnapshot;
+
+    internal bool HasMaterializedFields => _fieldSnapshotMaterialized;
+
+    /// <summary>
+    /// Lazily materialize <c>QueryDef.Fields</c> on first <c>Count</c>/<c>Item</c>/enumeration (or re-materialize on
+    /// explicit <c>Fields.Refresh()</c>), per <c>evidence/r-q120-dao-field-info-and-querydef-fields/qdf-lifecycle-*</c>,
+    /// <c>qdf-schema-alter-*</c>, and <c>qdf-transform-projections-*</c>.
+    /// </summary>
+    internal CallResult? MaterializeFieldsSnapshot(QueryFieldsObject fields, bool isRefresh)
+    {
+        ExpressionHostContext? currentHost = Database.EffectiveHostContext;
+        if (!isRefresh && _fieldSnapshotMaterialized && ReferenceEquals(_fieldSnapshotHostContext, currentHost))
+        {
+            return null;
+        }
+        BoundSelect? plan = Plan();
+        if (plan is not null)
+        {
+            if (plan.IsCrosstab)
+            {
+                if (plan.HasFixedCrosstabPivotIn)
+                {
+                    IReadOnlyList<ResultColumn> fixedCols = plan.FixedCrosstabColumns();
+                    _fieldSnapshot = fixedCols;
+                    _fieldSnapshotUpdatable = new bool?[fixedCols.Count];
+                    Array.Fill(_fieldSnapshotUpdatable, false);
+                    _unresolvedFieldSnapshot = null;
+                    _fieldSnapshotHostContext = currentHost;
+                    _fieldSnapshotMaterialized = true;
+                    return null;
+                }
+                if (plan.Parameters.Count > 0)
+                {
+                    // qdf-transform-projections-{accdb,mdb} calls 90..140: parameterized dynamic TRANSFORM has Count = 0
+                    // (before/after param set, during/after OpenRecordset) and Fields.Refresh() fails 3061 from DAO.Fields.
+                    if (isRefresh)
+                    {
+                        return fields.Fail(3061, $"Too few parameters. Expected {plan.Parameters.Count}.");
+                    }
+                    _fieldSnapshot = [];
+                    _fieldSnapshotUpdatable = [];
+                    _unresolvedFieldSnapshot = null;
+                    _fieldSnapshotHostContext = currentHost;
+                    _fieldSnapshotMaterialized = true;
+                    return null;
+                }
+                using SelectCursor? cursor = SelectCursor.Open(plan, Database.Sql, ResultKind.Snapshot, parameters: null, out SqlFailure? openFail);
+                if (cursor is null)
+                {
+                    return openFail switch
+                    {
+                        { IsNotModelled: false } => fields.Fail(openFail.Number, openFail.Message),
+                        { NotModelled: { } code } => CallResult.Fail(Failure.NotModelled(code, openFail.Message)),
+                        _ => CallResult.Fail(Failure.NotImplemented(openFail?.Message ?? $"QueryDef.Fields of crosstab '{CurrentName}'")),
+                    };
+                }
+                _fieldSnapshot = [.. cursor.Columns];
+                _fieldSnapshotUpdatable = new bool?[cursor.Columns.Count];
+                Array.Fill(_fieldSnapshotUpdatable, false);
+                _unresolvedFieldSnapshot = null;
+                _fieldSnapshotHostContext = currentHost;
+                _fieldSnapshotMaterialized = true;
+                return null;
+            }
+            var cols = new ResultColumn[plan.Columns.Count];
+            var flags = new bool?[plan.Columns.Count];
+            for (int i = 0; i < cols.Length; i++)
+            {
+                cols[i] = plan.Columns[i];
+                flags[i] = plan.TryColumnDataUpdatable(i, ResultKind.Dynaset, out _);
+            }
+            _fieldSnapshot = cols;
+            _fieldSnapshotUpdatable = flags;
+            _unresolvedFieldSnapshot = null;
+            _fieldSnapshotHostContext = currentHost;
+            _fieldSnapshotMaterialized = true;
+            return null;
+        }
+        if (UnresolvedColumnsList() is { Count: > 0 } unresolved)
+        {
+            _fieldSnapshot = null;
+            _fieldSnapshotUpdatable = null;
+            _unresolvedFieldSnapshot = [.. unresolved];
+            _fieldSnapshotHostContext = currentHost;
+            _fieldSnapshotMaterialized = true;
+            return null;
+        }
+        QueryFamily? family = EffectiveFamily;
+        return CallResult.Fail(Failure.NotImplemented(_planFailure is { } f
+            ? $"QueryDef.Fields of '{CurrentName}' whose SQL does not bind here: {f.NotModelled ?? f.Number.ToString(System.Globalization.CultureInfo.InvariantCulture)} {f.Message}"
+            : $"QueryDef.Fields of a {family?.ToString() ?? "unclassified"} query (the binder reads SELECT; W-06, W-07)"));
+    }
+
+    internal bool? SnapshotColumnDataUpdatable(int ordinal) =>
+        _fieldSnapshotUpdatable is { } flags && (uint)ordinal < (uint)flags.Length ? flags[ordinal] : null;
 
     internal bool HasUnresolvedColumns() =>
         (Plan() is null && UnresolvedColumnsList() is { Count: > 0 })
@@ -1423,6 +1502,7 @@ internal sealed unsafe class QueryDefObject : DaoObject
         if (family is QueryFamily.Update or QueryFamily.Delete or QueryFamily.Append or QueryFamily.MakeTable
             or QueryFamily.DataDefinition or QueryFamily.PassThrough)
         {
+            _fields = null;
             if (_emptyFields is { } existingEmpty)
             {
                 return Object(existingEmpty);
@@ -1443,63 +1523,12 @@ internal sealed unsafe class QueryDefObject : DaoObject
             createdEmpty.Release();
             return emptyResult;
         }
-        if (!Opened && _planMade && !ReferenceEquals(_planHostContext, Database.EffectiveHostContext))
+        if (!ReferenceEquals(_fieldSnapshotHostContext, Database.EffectiveHostContext) && _fieldSnapshotMaterialized)
         {
-            _preOpenFieldColumns = null;
-            _preOpenDataUpdatable = null;
+            ClearFieldsSnapshot();
         }
-        if (_preOpenFieldColumns is null)
-        {
-            if (Plan() is { } plan && !Opened)
-            {
-                if (plan.IsCrosstab)
-                {
-                    if (plan.Parameters.Count > 0)
-                    {
-                        // r-sql-2-3/pivot-schema-lifetime, r-fix-expr-sql/pivot-dynaset-requery: parameterized
-                        // crosstab QueryDef.Fields is empty both before and after setting parameter values or opening.
-                        _preOpenFieldColumns = [];
-                    }
-                    else
-                    {
-                        using SelectCursor? cursor = SelectCursor.Open(plan, Database.Sql, ResultKind.Snapshot, parameters: null, out SqlFailure? openFail);
-                        if (cursor is null)
-                        {
-                            return openFail switch
-                            {
-                                { IsNotModelled: false } => Fail(openFail.Number, openFail.Message),
-                                { NotModelled: { } code } => CallResult.Fail(Failure.NotModelled(code, openFail.Message)),
-                                _ => CallResult.Fail(Failure.NotImplemented(openFail?.Message ?? $"QueryDef.Fields of crosstab '{CurrentName}'")),
-                            };
-                        }
-                        _preOpenFieldColumns = [.. cursor.Columns];
-                        _preOpenDataUpdatable = new bool[cursor.Columns.Count];
-                    }
-                }
-                else if (plan.Parameters.Count == 0)
-                {
-                    // r-cat-1/select-star calls 6, 19, 33, 39: a non-parameterized QueryDef whose Fields was materialized before
-                    // OpenRecordset keeps its pre-open/pre-DDL field metadata even across later OpenRecordset and ALTER TABLE changes.
-                    _preOpenFieldColumns = [.. plan.Columns];
-                    if (plan.Sources.Count == 1)
-                    {
-                        var flags = new bool[plan.Columns.Count];
-                        for (int i = 0; i < flags.Length; i++)
-                        {
-                            flags[i] = plan.TryColumnDataUpdatable(i, ResultKind.Dynaset, out _) == true;
-                        }
-                        _preOpenDataUpdatable = flags;
-                    }
-                }
-            }
-            else if (Plan() is null && UnresolvedColumnsList() is not { Count: > 0 })
-            {
-                return CallResult.Fail(Failure.NotImplemented(_planFailure is { } f
-                    ? $"QueryDef.Fields of '{CurrentName}' whose SQL does not bind here: {f.NotModelled ?? f.Number.ToString(System.Globalization.CultureInfo.InvariantCulture)} {f.Message}"
-                    : $"QueryDef.Fields of a {family?.ToString() ?? "unclassified"} query (the binder reads SELECT; W-06, W-07)"));
-            }
-        }
-        // r-wire/ident-collections calls 24-25: QueryDef.Fields returns the same COM identity while held.
+        // r-wire/ident-collections calls 24-25; r-q120-dao-field-info-and-querydef-fields/qdf-schema-alter-*:
+        // QueryDef.Fields returns the same COM identity while held and materializes lazily on first Count/Item/enumeration.
         if (_fields is not null)
         {
             return Object(_fields);
@@ -2167,37 +2196,48 @@ internal sealed unsafe class ParameterObject : DaoObject
 }
 
 /// <summary>
-/// QueryDef.Fields of a select query before an open (qualified.md R-SQL-3 SQL-META: readable before assignment): the
-/// bound columns in select-list order, Item by name or ordinal (3265 otherwise). After an open of the QueryDef its members
-/// are named: the records read them before one.
+/// QueryDef.Fields of a row-returning query (qualified.md R-SQL-3 SQL-META;
+/// <c>evidence/r-q120-dao-field-info-and-querydef-fields/qdf-lifecycle-*</c>, <c>qdf-schema-alter-*</c>,
+/// <c>qdf-transform-projections-*</c>): lazily materialized on first <c>Count</c>/<c>Item</c>/enumeration (independent
+/// of <c>OpenRecordset</c>/<c>Close</c>), cached on the <c>QueryDef</c> until <c>Fields.Refresh()</c>, with held
+/// <c>Field</c> COM identity tracked by column name (<c>3420</c> when dropped after <c>Refresh()</c>).
 /// </summary>
 internal sealed unsafe class QueryFieldsObject : DaoObject, IDaoEnumerableCollection
 {
     private static readonly InterfaceDecl Decl = DaoTypes.Fields;
     private static readonly nint Vtable = DualEntries.Build(Decl);
     private static readonly OperationTable Operations = new OperationTable(Decl)
-        .Get("Count", (self, args) => Live(self, f => Int16(f.ColumnCount)))
+        .Get("Count", (self, args) => Live(self, f => f.CountResult()))
         .Get("Item", (self, args) => { nint index = args[0]; return Live(self, f => f.Item(index)); })
-        .Method("_NewEnum", (self, args) => Live(self, f => NewEnumResult(f)))
-        .Method("Append", (self, args) => Live(self, _ => CallResult.Fail(Failure.NotModelled(
-            "NotModelled.QueryDefFieldsAppend",
-            "QueryDef.Fields.Append is not recorded in evidence/r-dao-1b/coll-append-delete-unsupported"))))
+        .Method("_NewEnum", (self, args) => Live(self, f => f.NewEnumChecked()))
+        .Method("Append", (self, args) => { nint arg = args[0]; return Live(self, f => f.Append(arg)); })
         .Method("Delete", (self, args) => Live(self, f => f.Fail(3273, DaoErrors.MethodNotApplicable))) // r-dao-1b/coll-append-delete-unsupported call 38
         .Method("Refresh", (self, args) => Live(self, f => f.Refresh()));
+
+    private readonly record struct FieldIdentityKey(string Name, int Occurrence);
+
+    private sealed class FieldIdentityKeyComparer : IEqualityComparer<FieldIdentityKey>
+    {
+        public static readonly FieldIdentityKeyComparer Instance = new();
+
+        public bool Equals(FieldIdentityKey x, FieldIdentityKey y) =>
+            x.Occurrence == y.Occurrence && string.Equals(x.Name, y.Name, StringComparison.OrdinalIgnoreCase);
+
+        public int GetHashCode(FieldIdentityKey obj) =>
+            HashCode.Combine(StringComparer.OrdinalIgnoreCase.GetHashCode(obj.Name), obj.Occurrence);
+    }
 
     private IReadOnlyList<ResultColumn>? _namesFor;
     private IReadOnlyList<QueryDefObject.UnresolvedQueryColumn>? _unresolvedNamesFor;
     private CollectionNames? _names;
     private int _heldGeneration;
-    private int _heldSchemaGeneration;
-    private readonly Dictionary<int, QueryFieldObject> _held = [];
+    private readonly Dictionary<FieldIdentityKey, QueryFieldObject> _held = new(FieldIdentityKeyComparer.Instance);
 
-    /// <summary>A collection per Fields get; holds its QueryDef, whose pre-open snapshot or current plan its columns are.</summary>
+    /// <summary>A collection per Fields get; holds its QueryDef, whose lazily materialized snapshot its columns are.</summary>
     public QueryFieldsObject(QueryDefObject query) : base(Decl, Vtable, query.Engine, "DAO.Fields")
     {
         Query = query;
         _heldGeneration = query.SqlGeneration;
-        _heldSchemaGeneration = query.Database.SqlSchemaGeneration;
         query.AddRef();
     }
 
@@ -2209,29 +2249,19 @@ internal sealed unsafe class QueryFieldsObject : DaoObject, IDaoEnumerableCollec
 
     public QueryDefObject Query { get; }
 
-    public IReadOnlyList<ResultColumn> Columns => Query.PreOpenFieldColumns ?? Query.Plan()?.Columns ?? [];
+    public IReadOnlyList<ResultColumn> Columns => Query.FieldSnapshotColumns ?? [];
 
     public IReadOnlyList<QueryDefObject.UnresolvedQueryColumn> UnresolvedColumns =>
-        Query.PreOpenFieldColumns is null && Query.Plan() is null ? Query.UnresolvedColumnsList() ?? [] : [];
+        Query.FieldSnapshotColumns is null ? Query.UnresolvedFieldSnapshotColumns ?? [] : [];
 
-    public int ColumnCount
-    {
-        get
-        {
-            SyncSchemaAndRefreshHeld();
-            return Columns is { Count: > 0 } cols ? cols.Count : UnresolvedColumns.Count;
-        }
-    }
+    public int ColumnCount => Columns is { Count: > 0 } cols ? cols.Count : UnresolvedColumns.Count;
 
     public override bool Invalid => Query.Invalid;
 
     protected override OperationTable Table => Operations;
 
     public static CallResult Live<T>(T self, Func<T, CallResult> op, QueryDefObject query) where T : DaoObject =>
-        query.Invalid ? self.Fail(3420, DaoErrors.ObjectInvalid)
-        : query.Opened && query.PreOpenFieldColumns is null && !query.HasUnresolvedColumns() && query.Plan() is not { IsCrosstab: true, Parameters.Count: > 0 }
-            ? CallResult.Fail(Failure.NotModelled("NotModelled.QueryDefFieldsAfterOpen", "QueryDef.Fields after an OpenRecordset of the QueryDef (SQL-META records it before one)"))
-        : op(self);
+        query.Invalid ? self.Fail(3420, DaoErrors.ObjectInvalid) : op(self);
 
     private static CallResult Live(ComObject self, Func<QueryFieldsObject, CallResult> op)
     {
@@ -2239,43 +2269,79 @@ internal sealed unsafe class QueryFieldsObject : DaoObject, IDaoEnumerableCollec
         return Live(f, op, f.Query);
     }
 
-    private CallResult Refresh()
+    private CallResult? EnsureMaterialized()
     {
-        Query.RefreshFieldsSnapshot();
-        _heldGeneration = Query.SqlGeneration;
-        _heldSchemaGeneration = Query.Database.SqlSchemaGeneration;
-        _namesFor = null;
-        _unresolvedNamesFor = null;
-        _names = null;
-        _held.Clear();
-        return CallResult.Nothing;
-    }
-
-    private void SyncSchemaAndRefreshHeld()
-    {
-        if (_heldGeneration != Query.SqlGeneration || _heldSchemaGeneration != Query.Database.SqlSchemaGeneration)
+        if (_heldGeneration != Query.SqlGeneration)
         {
             _heldGeneration = Query.SqlGeneration;
-            _heldSchemaGeneration = Query.Database.SqlSchemaGeneration;
             _namesFor = null;
             _unresolvedNamesFor = null;
             _names = null;
             _held.Clear();
         }
+        CallResult? error = Query.MaterializeFieldsSnapshot(this, isRefresh: false);
+        if (error is not null)
+        {
+            return error;
+        }
+        SyncNames();
+        return null;
     }
 
-    private void EnsureNamesSynced()
+    private CallResult CountResult() =>
+        EnsureMaterialized() is { } err ? err : Int16(ColumnCount);
+
+    private CallResult NewEnumChecked() =>
+        EnsureMaterialized() is { } err ? err : NewEnumResult(this);
+
+    private CallResult Append(nint arg)
     {
-        SyncSchemaAndRefreshHeld();
+        // evidence/r-q120-dao-field-info-and-querydef-fields/qdf-lifecycle-{accdb,mdb} calls 2217-2228:
+        // Missing -> 3001 with IErrorInfo; Null -> 3421 with IErrorInfo; live DAO Field -> 3273 without IErrorInfo.
+        if (arg == 0)
+        {
+            return Fail(3001, DaoErrors.InvalidArgument, publishesErrorInfo: true);
+        }
+        VarType vt = Args.TypeOf(arg);
+        if (vt == VarType.Null)
+        {
+            return Fail(3421, DaoErrors.ConversionError, publishesErrorInfo: true);
+        }
+        if (Args.ObjectOf<DaoObject>(arg) is { } obj && ReferenceEquals(obj.Declaration, DaoTypes.Field3))
+        {
+            return Fail(3273, DaoErrors.MethodNotApplicable);
+        }
+        return CallResult.Fail(Failure.NotModelled(
+            "NotModelled.QueryDefFieldsAppend",
+            $"QueryDef.Fields.Append with argument VarType {vt} is not recorded"));
+    }
+
+    private CallResult Refresh()
+    {
+        if (_heldGeneration != Query.SqlGeneration)
+        {
+            _heldGeneration = Query.SqlGeneration;
+            _namesFor = null;
+            _unresolvedNamesFor = null;
+            _names = null;
+            _held.Clear();
+        }
+        if (Query.MaterializeFieldsSnapshot(this, isRefresh: true) is { } err)
+        {
+            return err;
+        }
+        SyncNames();
+        ReconcileHeldByName();
+        return CallResult.Nothing;
+    }
+
+    private void SyncNames()
+    {
         IReadOnlyList<ResultColumn> cols = Columns;
         if (cols.Count > 0)
         {
             if (!ReferenceEquals(_namesFor, cols))
             {
-                if (_namesFor is not null || _unresolvedNamesFor is not null)
-                {
-                    _held.Clear();
-                }
                 _namesFor = cols;
                 _unresolvedNamesFor = null;
                 _names = new CollectionNames([.. cols.Select(c => c.Name)]);
@@ -2283,13 +2349,9 @@ internal sealed unsafe class QueryFieldsObject : DaoObject, IDaoEnumerableCollec
         }
         else
         {
-            IReadOnlyList<QueryDefObject.UnresolvedQueryColumn> unresolved = _unresolvedNamesFor ?? UnresolvedColumns;
-            if (!ReferenceEquals(_unresolvedNamesFor, unresolved))
+            IReadOnlyList<QueryDefObject.UnresolvedQueryColumn> unresolved = UnresolvedColumns;
+            if (!ReferenceEquals(_unresolvedNamesFor, unresolved) || _names is null)
             {
-                if (_namesFor is not null || _unresolvedNamesFor is not null)
-                {
-                    _held.Clear();
-                }
                 _unresolvedNamesFor = unresolved;
                 _namesFor = null;
                 _names = new CollectionNames([.. unresolved.Select(u => u.Name)]);
@@ -2297,9 +2359,67 @@ internal sealed unsafe class QueryFieldsObject : DaoObject, IDaoEnumerableCollec
         }
     }
 
+    private void ReconcileHeldByName()
+    {
+        if (_held.Count == 0)
+        {
+            return;
+        }
+        var currentOrdinals = new Dictionary<FieldIdentityKey, int>(FieldIdentityKeyComparer.Instance);
+        var seen = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        int count = ColumnCount;
+        for (int i = 0; i < count; i++)
+        {
+            string name = NameAt(i);
+            seen.TryGetValue(name, out int occ);
+            seen[name] = occ + 1;
+            currentOrdinals[new FieldIdentityKey(name, occ)] = i;
+        }
+        List<FieldIdentityKey>? dropped = null;
+        foreach (KeyValuePair<FieldIdentityKey, QueryFieldObject> entry in _held)
+        {
+            if (currentOrdinals.TryGetValue(entry.Key, out int newOrdinal))
+            {
+                entry.Value.Ordinal = newOrdinal;
+            }
+            else
+            {
+                entry.Value.Invalidate();
+                (dropped ??= []).Add(entry.Key);
+            }
+        }
+        if (dropped is not null)
+        {
+            foreach (FieldIdentityKey key in dropped)
+            {
+                _held.Remove(key);
+            }
+        }
+    }
+
+    private string NameAt(int ordinal) =>
+        Columns.Count > 0 ? Columns[ordinal].Name : UnresolvedColumns[ordinal].Name;
+
+    private FieldIdentityKey IdentityKeyAt(int ordinal)
+    {
+        string name = NameAt(ordinal);
+        int occurrence = 0;
+        for (int i = 0; i < ordinal; i++)
+        {
+            if (string.Equals(NameAt(i), name, StringComparison.OrdinalIgnoreCase))
+            {
+                occurrence++;
+            }
+        }
+        return new FieldIdentityKey(name, occurrence);
+    }
+
     private CallResult Item(nint index)
     {
-        EnsureNamesSynced();
+        if (EnsureMaterialized() is { } err)
+        {
+            return err;
+        }
         int? ordinal = CollectionLookup.Find(index, _names!, out bool objectIndex);
         if (objectIndex)
         {
@@ -2309,42 +2429,54 @@ internal sealed unsafe class QueryFieldsObject : DaoObject, IDaoEnumerableCollec
         {
             return Fail(3265, DaoErrors.ItemNotFound);
         }
-        if (_held.TryGetValue(i, out QueryFieldObject? held))
+        FieldIdentityKey key = IdentityKeyAt(i);
+        if (_held.TryGetValue(key, out QueryFieldObject? held))
         {
+            held.Ordinal = i;
             return Object(held);
         }
-        var field = new QueryFieldObject(this, i);
-        _held[i] = field;
+        var field = new QueryFieldObject(this, i, key.Name, key.Occurrence);
+        _held[key] = field;
         CallResult result = Object(field);
         field.Release();
         return result;
     }
 
-    public void Released(int ordinal, QueryFieldObject field)
+    public void Released(string name, int occurrence, QueryFieldObject field)
     {
-        if (_held.TryGetValue(ordinal, out QueryFieldObject? current) && ReferenceEquals(current, field))
+        var key = new FieldIdentityKey(name, occurrence);
+        if (_held.TryGetValue(key, out QueryFieldObject? current) && ReferenceEquals(current, field))
         {
-            _held.Remove(ordinal);
+            _held.Remove(key);
         }
     }
 
     bool IDaoEnumerableCollection.IsEnumInvalid => Invalid;
     string IDaoEnumerableCollection.EnumClosedSource => Source;
-    int IDaoEnumerableCollection.EnumCount => ColumnCount;
+    int IDaoEnumerableCollection.EnumCount
+    {
+        get
+        {
+            EnsureMaterialized();
+            return ColumnCount;
+        }
+    }
     void IDaoEnumerableCollection.AddRefCollection() => AddRef();
     void IDaoEnumerableCollection.ReleaseCollection() => Release();
 
     nint IDaoEnumerableCollection.EnumDispatchAt(int index)
     {
-        EnsureNamesSynced();
+        EnsureMaterialized();
         nint dispatch;
-        if (_held.TryGetValue(index, out QueryFieldObject? held))
+        FieldIdentityKey key = IdentityKeyAt(index);
+        if (_held.TryGetValue(key, out QueryFieldObject? held))
         {
+            held.Ordinal = index;
             held.QueryInterface(ComIids.IDispatch, &dispatch);
             return dispatch;
         }
-        var field = new QueryFieldObject(this, index);
-        _held[index] = field;
+        var field = new QueryFieldObject(this, index, key.Name, key.Occurrence);
+        _held[key] = field;
         field.QueryInterface(ComIids.IDispatch, &dispatch);
         field.Release();
         return dispatch;
@@ -2352,11 +2484,12 @@ internal sealed unsafe class QueryFieldsObject : DaoObject, IDaoEnumerableCollec
 }
 
 /// <summary>
-/// A column of a select or union QueryDef before an open (<c>r-dao-1b/querydef-fields-members</c>; qualified.md R-SQL-3
-/// SQL-META): Name, Type, Size, Attributes, CollatingOrder, CollectionIndex (0), DataUpdatable, OrdinalPosition,
-/// SourceTable, SourceField, Required, AllowZeroLength, DefaultValue, ValidationRule, ValidationText, Expression (""),
-/// Properties (24 built-ins + base column stored properties), and ACE's standard definition-field refusals (Value 3219
-/// with IErrorInfo, ComplexType/ForeignName/ValidateOnSet 3219, FieldSize 3267, OriginalValue/VisibleValue 3251).
+/// A column of a row-returning QueryDef (<c>r-dao-1b/querydef-fields-members</c>,
+/// <c>r-q120-dao-field-info-and-querydef-fields/*</c>; qualified.md R-SQL-3 SQL-META): Name, Type, Size, Attributes,
+/// CollatingOrder, CollectionIndex (0), DataUpdatable, OrdinalPosition, SourceTable, SourceField, Required,
+/// AllowZeroLength, DefaultValue, ValidationRule, ValidationText, Expression (""), Properties (24 built-ins + base
+/// column stored properties), and ACE's standard definition-field refusals (Value 3219 with IErrorInfo,
+/// ComplexType/ForeignName/ValidateOnSet 3219, FieldSize 3267, OriginalValue/VisibleValue 3251).
 /// </summary>
 internal sealed unsafe class QueryFieldObject : DaoObject
 {
@@ -2366,17 +2499,17 @@ internal sealed unsafe class QueryFieldObject : DaoObject
         .Get("Name", (self, args) => Live(self, f => Text(f.FieldName)))
         .Get("Type", (self, args) => Live(self, f => f.IsUnresolved
             ? Int16(f.UnresolvedDaoType)
-            : f.Column is { TypeRule: ColumnTypeRule.Bound, FieldType: int type }
+            : f.ResolvedFieldType() is int type
                 ? Int16(type)
-                : CallResult.Fail(Failure.NotModelled(f.Column.TypeOpen ?? "NotModelled.ExpressionFieldType", $"QueryDef Field.Type of the column {f.Column.Name} before an open"))))
+                : CallResult.Fail(Failure.NotModelled(f.Column.TypeOpen ?? "NotModelled.ExpressionFieldType", $"QueryDef Field.Type of the column {f.Column.Name}"))))
         .Get("Size", (self, args) => Live(self, f => f.ResolvedOnly("Size", () => f.Size())))
         .Get("Attributes", (self, args) => Live(self, f => f.ResolvedOnly("Attributes", () => f.Attributes())))
         .Get("CollatingOrder", (self, args) => Live(self, f => f.ResolvedOnly("CollatingOrder", () => f.CollatingOrder())))
         .Get("CollectionIndex", (self, args) => Live(self, f => f.ResolvedOnly("CollectionIndex", () => f.RecordedMember("CollectionIndex", () => Int16(0)))))
-        .Get("OrdinalPosition", (self, args) => Live(self, f => f.ResolvedOnly("OrdinalPosition", () => f.RecordedMember("OrdinalPosition", () => Int16(f._ordinal)))))
+        .Get("OrdinalPosition", (self, args) => Live(self, f => f.ResolvedOnly("OrdinalPosition", () => f.RecordedMember("OrdinalPosition", () => Int16(f.Ordinal)))))
         .Get("DataUpdatable", (self, args) => Live(self, f => f.ResolvedOnly("DataUpdatable", () => f.DataUpdatable())))
-        .Get("SourceTable", (self, args) => Live(self, f => f.ResolvedOnly("SourceTable", () => f.OriginText(f.Column.SourceTable, "SourceTable"))))
-        .Get("SourceField", (self, args) => Live(self, f => f.ResolvedOnly("SourceField", () => f.OriginText(f.Column.SourceField, "SourceField"))))
+        .Get("SourceTable", (self, args) => Live(self, f => f.ResolvedOnly("SourceTable", () => f.OriginText(f.Column.DaoSourceTable, "SourceTable"))))
+        .Get("SourceField", (self, args) => Live(self, f => f.ResolvedOnly("SourceField", () => f.OriginText(f.Column.DaoSourceField, "SourceField"))))
         .Get("AllowZeroLength", (self, args) => Live(self, f => f.ResolvedOnly("AllowZeroLength", () => f.BaseStored("AllowZeroLength", Bool(false)))))
         .Get("Required", (self, args) => Live(self, f => f.ResolvedOnly("Required", () => f.BaseStored("Required", Bool(false)))))
         .Get("DefaultValue", (self, args) => Live(self, f => f.ResolvedOnly("DefaultValue", () => f.BaseStored("DefaultValue", Text("")))))
@@ -2393,37 +2526,54 @@ internal sealed unsafe class QueryFieldObject : DaoObject
         .Get("Properties", (self, args) => Live(self, f => f.ResolvedOnly("Properties", () => f.PropertiesCollection())));
 
     private readonly QueryFieldsObject _fields;
-    private readonly int _ordinal;
+    private readonly string _cachedName;
+    private readonly int _cachedOccurrence;
     private readonly int _generation;
+    private bool _invalidated;
     private PropertiesObject? _properties;
 
-    public QueryFieldObject(QueryFieldsObject fields, int ordinal) : base(Decl, Vtable, fields.Engine, "DAO.Field")
+    internal int Ordinal { get; set; }
+
+    public QueryFieldObject(QueryFieldsObject fields, int ordinal, string cachedName, int cachedOccurrence) : base(Decl, Vtable, fields.Engine, "DAO.Field")
     {
         _fields = fields;
-        _ordinal = ordinal;
+        Ordinal = ordinal;
+        _cachedName = cachedName;
+        _cachedOccurrence = cachedOccurrence;
         _generation = fields.Query.SqlGeneration;
         fields.AddRef();
     }
 
+    internal void Invalidate() => _invalidated = true;
+
     private bool IsUnresolved =>
-        (_fields.Columns.Count == 0 && (uint)_ordinal < (uint)_fields.UnresolvedColumns.Count)
-        || ((uint)_ordinal < (uint)_fields.Columns.Count
-            && _fields.Columns[_ordinal] is { Origin: ColumnOrigin.Parameter, TypeRule: ColumnTypeRule.NotModelled, FieldType: null });
+        (_fields.Columns.Count == 0 && (uint)Ordinal < (uint)_fields.UnresolvedColumns.Count)
+        || ((uint)Ordinal < (uint)_fields.Columns.Count
+            && _fields.Columns[Ordinal] is { Origin: ColumnOrigin.Parameter, TypeRule: ColumnTypeRule.NotModelled, FieldType: null });
 
-    private string FieldName => _fields.Columns.Count > 0 ? Column.Name : _fields.UnresolvedColumns[_ordinal].Name;
+    private string FieldName => _fields.Columns.Count > 0 ? Column.Name : _fields.UnresolvedColumns[Ordinal].Name;
 
-    private int UnresolvedDaoType => _fields.Columns.Count == 0 && (uint)_ordinal < (uint)_fields.UnresolvedColumns.Count
-        ? _fields.UnresolvedColumns[_ordinal].DaoType
+    private int UnresolvedDaoType => _fields.Columns.Count == 0 && (uint)Ordinal < (uint)_fields.UnresolvedColumns.Count
+        ? _fields.UnresolvedColumns[Ordinal].DaoType
         : _fields.Query.AreFromSourcesBaseTablesOnly() ? 9 : 0;
 
-    private ResultColumn Column => _fields.Columns[_ordinal];
+    private ResultColumn Column => _fields.Columns[Ordinal];
+
+    private bool IsMultiColAllNullIIf => Column.IsAllNullIIf && _fields.Columns.Count > 1 && Ordinal > 0;
+
+    private int? ResolvedFieldType() =>
+        IsMultiColAllNullIIf
+            ? 9
+            : Column is { TypeRule: ColumnTypeRule.Bound, FieldType: int type }
+                ? type
+                : null;
 
     private CallResult ResolvedOnly(string member, Func<CallResult> op) =>
         IsUnresolved
             ? CallResult.Fail(Failure.NotModelled("NotModelled.QueryFieldMember", $"QueryDef Field.{member} of unresolved column {FieldName} is not recorded"))
             : op();
 
-    public override bool Invalid => _fields.Invalid;
+    public override bool Invalid => _invalidated || _fields.Invalid;
 
     protected override OperationTable Table => Operations;
 
@@ -2432,50 +2582,22 @@ internal sealed unsafe class QueryFieldObject : DaoObject
         var f = (QueryFieldObject)self;
         return QueryFieldsObject.Live(
             f,
-            field => field._generation != field._fields.Query.SqlGeneration || (uint)field._ordinal >= (uint)field._fields.ColumnCount
+            field => field._generation != field._fields.Query.SqlGeneration
                 ? CallResult.Fail(Failure.NotModelled(
                     "NotModelled.HeldQueryFieldAfterSqlPut",
                     "accessing a held QueryDef.Field after QueryDef.SQL rewrite is not recorded (qualified.md R-CAT-1 CAT-Q r-q39)"))
-                : op(field),
+                : field._invalidated || (uint)field.Ordinal >= (uint)field._fields.ColumnCount
+                    ? field.Fail(3420, DaoErrors.ObjectInvalid)
+                    : op(field),
             f._fields.Query);
     }
 
-    private bool IsSingleTableNonDistinctSelect()
-    {
-        if (_fields.Query.PreOpenFieldColumns is not null)
-        {
-            return _fields.Query.PreOpenColumnDataUpdatable(_ordinal);
-        }
-        return _fields.Query.Plan() is { Sources.Count: 1 } plan
-            && (uint)_ordinal < (uint)plan.Columns.Count
-            && plan.TryColumnDataUpdatable(_ordinal, ResultKind.Dynaset, out _) == true;
-    }
-
-    private bool IsRecordedUnionLongColumn() =>
-        Column.Origin == ColumnOrigin.Union && Column is { TypeRule: ColumnTypeRule.Bound, FieldType: 4 };
-
-    private bool IsRecordedUnionColumn() =>
-        Column.Origin == ColumnOrigin.Union && Column is { TypeRule: ColumnTypeRule.Bound, FieldType: 4 or 10 };
-
-    private bool IsRecordedExpressionOrAggregate() =>
-        Column.Origin is ColumnOrigin.Expression or ColumnOrigin.Aggregate
-        && Column is { TypeRule: ColumnTypeRule.Bound, FieldType: 4 or 7 };
-
-    private bool IsRecordedCrosstabPivotColumn() =>
-        Column.IsCrosstabPivot && Column is { TypeRule: ColumnTypeRule.Bound, FieldType: 3 or 4 or 5 or 7 or 8 or 10 or 20 };
+    private bool? ColumnDataUpdatable() => _fields.Query.SnapshotColumnDataUpdatable(Ordinal);
 
     private bool IsRecordedQueryField() =>
-        (Column.Origin is ColumnOrigin.BaseColumn or ColumnOrigin.GroupKey && Column.SourceColumn is not null)
-        || IsRecordedUnionLongColumn()
-        || IsRecordedCrosstabPivotColumn();
-
-    private bool IsRecordedQueryFieldSize() =>
-        (Column.Origin is ColumnOrigin.BaseColumn or ColumnOrigin.GroupKey && Column.SourceColumn is not null)
-        || (Column.Origin == ColumnOrigin.DerivedColumn && Column.Size is not null)
-        || (Column.Origin == ColumnOrigin.Parameter && Column.Size is not null)
-        || IsRecordedUnionColumn()
-        || IsRecordedExpressionOrAggregate()
-        || IsRecordedCrosstabPivotColumn();
+        Column.Origin is ColumnOrigin.BaseColumn or ColumnOrigin.GroupKey or ColumnOrigin.Expression
+            or ColumnOrigin.Aggregate or ColumnOrigin.Union or ColumnOrigin.DerivedColumn
+        || Column.IsCrosstabPivot;
 
     private CallResult RecordedMember(string member, Func<CallResult> op) =>
         IsRecordedQueryField()
@@ -2484,86 +2606,142 @@ internal sealed unsafe class QueryFieldObject : DaoObject
 
     private CallResult Size()
     {
-        if (!IsRecordedQueryFieldSize())
+        if (IsMultiColAllNullIIf)
         {
-            return CallResult.Fail(Failure.NotModelled("NotModelled.QueryFieldSize", $"QueryDef Field.Size of {Column.Origin} column {Column.Name} is not recorded"));
+            return Int32(0);
         }
         if (Column.Size is int s)
         {
             return Int32(s);
         }
-        if (Column.SourceColumn is { } sc && ColumnFacts.Size(sc.Column) is int colSize)
+        if (Column.UnderlyingSourceColumn() is { } sc && ColumnFacts.Size(sc.Column) is int colSize)
         {
             return Int32(colSize);
         }
+        int? type = ResolvedFieldType();
         if (Column.Origin is ColumnOrigin.Expression or ColumnOrigin.Aggregate)
         {
-            return Column.FieldType switch
+            return type switch
             {
                 3 => Int32(2),
                 4 => Int32(4),
                 5 or 7 or 8 => Int32(8),
-                10 => Int32(255),
+                // evidence/r-q120-dao-field-info-and-querydef-fields/qdf-transform-projections-{accdb,mdb}:
+                // Text expressions (Left(S, 3)) and Text aggregates (Min(S)) report Size = 0 on QueryDef.Fields.
+                10 => Int32(0),
                 20 => Int32(16),
-                _ => CallResult.Fail(Failure.NotModelled("NotModelled.QueryFieldSize", $"QueryDef Field.Size of {Column.Origin} column {Column.Name} (type {Column.FieldType})")),
+                _ => CallResult.Fail(Failure.NotModelled("NotModelled.QueryFieldSize", $"QueryDef Field.Size of {Column.Origin} column {Column.Name} (type {type})")),
             };
         }
         if (Column.Origin == ColumnOrigin.Union)
         {
-            return Column.FieldType switch
+            return type switch
             {
                 4 => Int32(4),
                 10 => Int32(255),
-                _ => CallResult.Fail(Failure.NotModelled("NotModelled.QueryFieldSize", $"QueryDef Field.Size of Union column {Column.Name} (type {Column.FieldType})")),
+                _ => CallResult.Fail(Failure.NotModelled("NotModelled.QueryFieldSize", $"QueryDef Field.Size of Union column {Column.Name} (type {type})")),
             };
         }
         return CallResult.Fail(Failure.NotModelled("NotModelled.QueryFieldSize", $"QueryDef Field.Size of column {Column.Name}"));
     }
 
-    private CallResult DataUpdatable() => Column.Origin switch
-    {
-        ColumnOrigin.BaseColumn when Column.SourceColumn is not null && IsSingleTableNonDistinctSelect() => Bool(true),
-        ColumnOrigin.GroupKey when Column.SourceColumn is not null => Bool(false),
-        _ when IsRecordedUnionLongColumn() || IsRecordedCrosstabPivotColumn() => Bool(false),
-        _ => CallResult.Fail(Failure.NotModelled("NotModelled.QueryFieldDataUpdatable", $"QueryDef Field.DataUpdatable of {Column.Origin} column {Column.Name} is not recorded")),
-    };
+    private CallResult DataUpdatable() =>
+        ColumnDataUpdatable() is bool updatable
+            ? Bool(updatable)
+            : CallResult.Fail(Failure.NotModelled("NotModelled.QueryFieldDataUpdatable", $"QueryDef Field.DataUpdatable of {Column.Origin} column {Column.Name} is not recorded"));
 
-    private CallResult Attributes() => Column.Origin switch
+    private CallResult Attributes()
     {
-        ColumnOrigin.BaseColumn when Column.SourceColumn is { } sc && IsSingleTableNonDistinctSelect() =>
-            ColumnFacts.Attributes(sc.Column, updatable: true) is int attrs
-                ? Int32(attrs)
-                : CallResult.Fail(Failure.NotModelled("NotModelled.FieldAttributes", $"QueryDef Field.Attributes of column {Column.Name}")),
-        ColumnOrigin.GroupKey when Column.SourceColumn is { } sc =>
-            ColumnFacts.Attributes(sc.Column, updatable: false) is int attrs
-                ? Int32(attrs)
-                : CallResult.Fail(Failure.NotModelled("NotModelled.FieldAttributes", $"QueryDef Field.Attributes of column {Column.Name}")),
-        _ when IsRecordedUnionLongColumn() => Int32(1),
-        _ when IsRecordedCrosstabPivotColumn() => Column.FieldType switch
+        if (IsMultiColAllNullIIf)
         {
-            3 or 4 or 5 or 7 or 8 or 20 => Int32(1),
-            10 => Int32(2),
-            _ => CallResult.Fail(Failure.NotModelled("NotModelled.QueryFieldAttributes", $"QueryDef Field.Attributes of pivot column {Column.Name} (type {Column.FieldType})")),
-        },
-        _ => CallResult.Fail(Failure.NotModelled("NotModelled.QueryFieldAttributes", $"QueryDef Field.Attributes of {Column.Origin} column {Column.Name} is not recorded")),
-    };
+            return Int32(1);
+        }
+        if (Column.Origin is ColumnOrigin.BaseColumn or ColumnOrigin.GroupKey or ColumnOrigin.DerivedColumn
+            && Column.UnderlyingSourceColumn() is { } sc)
+        {
+            if (ColumnDataUpdatable() is not bool updatable)
+            {
+                return CallResult.Fail(Failure.NotModelled("NotModelled.QueryFieldAttributes", $"QueryDef Field.Attributes of {Column.Origin} column {Column.Name} is not recorded"));
+            }
+            return ColumnFacts.Attributes(sc.Column, updatable) is int attrs
+                ? Int32(attrs)
+                : CallResult.Fail(Failure.NotModelled("NotModelled.FieldAttributes", $"QueryDef Field.Attributes of column {Column.Name}"));
+        }
+        int? type = ResolvedFieldType();
+        if (Column.IsCrosstabPivot)
+        {
+            return type switch
+            {
+                3 or 4 or 5 or 7 or 8 or 20 => Int32(1),
+                10 => Int32(2),
+                _ => CallResult.Fail(Failure.NotModelled("NotModelled.QueryFieldAttributes", $"QueryDef Field.Attributes of pivot column {Column.Name} (type {type})")),
+            };
+        }
+        if (Column.Origin == ColumnOrigin.Expression)
+        {
+            return type switch
+            {
+                4 => Int32(1),
+                10 => Int32(2),
+                _ => CallResult.Fail(Failure.NotModelled("NotModelled.QueryFieldAttributes", $"QueryDef Field.Attributes of Expression column {Column.Name} (type {type})")),
+            };
+        }
+        if (Column.Origin == ColumnOrigin.Aggregate)
+        {
+            return type switch
+            {
+                4 or 7 => Int32(1),
+                10 => Int32(2),
+                _ => CallResult.Fail(Failure.NotModelled("NotModelled.QueryFieldAttributes", $"QueryDef Field.Attributes of Aggregate column {Column.Name} (type {type})")),
+            };
+        }
+        if (Column.Origin == ColumnOrigin.Union)
+        {
+            return type switch
+            {
+                4 => Int32(1),
+                10 => Int32(2),
+                _ => CallResult.Fail(Failure.NotModelled("NotModelled.QueryFieldAttributes", $"QueryDef Field.Attributes of Union column {Column.Name} (type {type})")),
+            };
+        }
+        if (Column.Origin == ColumnOrigin.DerivedColumn && type == 4)
+        {
+            return Int32(1);
+        }
+        return CallResult.Fail(Failure.NotModelled("NotModelled.QueryFieldAttributes", $"QueryDef Field.Attributes of {Column.Origin} column {Column.Name} is not recorded"));
+    }
 
-    private CallResult CollatingOrder() => Column.Origin switch
+    internal static int CalculatedFieldAttributes(byte resultType, bool updatable)
     {
-        ColumnOrigin.BaseColumn or ColumnOrigin.GroupKey when Column.SourceColumn is { } sc => ColumnFacts.TryCollatingOrder(sc.Column, out int co)
-            ? Int32(co)
-            : CallResult.Fail(Failure.NotModelled("NotModelled.FieldCollatingOrder", $"QueryDef Field.CollatingOrder of column '{sc.Column.Name}' with sort TypeInfo 0x{sc.Column.TypeInfo:X8} (sort order is not recorded)")),
-        _ when IsRecordedUnionLongColumn() || IsRecordedCrosstabPivotColumn() =>
-            _fields.Query.Database.Header.SortOrder is { Reserved: 0 } dbSort && dbSort != NewDatabaseRequest.UnsupportedLang9999Sort
+        int fixedOrVar = resultType is NativeTypes.Boolean or NativeTypes.Byte or NativeTypes.Integer
+            or NativeTypes.Long or NativeTypes.Currency or NativeTypes.Single or NativeTypes.Double
+            or NativeTypes.DateTime or NativeTypes.Numeric
+            ? 1
+            : 2;
+        return fixedOrVar | (updatable ? 32 : 0);
+    }
+
+    private CallResult CollatingOrder()
+    {
+        if (Column.UnderlyingSourceColumn() is { } sc)
+        {
+            return ColumnFacts.TryCollatingOrder(sc.Column, out int co)
+                ? Int32(co)
+                : CallResult.Fail(Failure.NotModelled("NotModelled.FieldCollatingOrder", $"QueryDef Field.CollatingOrder of column '{sc.Column.Name}' with sort TypeInfo 0x{sc.Column.TypeInfo:X8} (sort order is not recorded)"));
+        }
+        if (IsRecordedQueryField())
+        {
+            return _fields.Query.Database.Header.SortOrder is { Reserved: 0 } dbSort && dbSort != NewDatabaseRequest.UnsupportedLang9999Sort
                 ? Int32(dbSort.Identifier)
-                : CallResult.Fail(Failure.NotModelled("NotModelled.QueryFieldCollatingOrder", $"QueryDef Field.CollatingOrder of {Column.Origin} column {Column.Name} with unrecorded sort order {_fields.Query.Database.Header.SortOrder}")),
-        _ => CallResult.Fail(Failure.NotModelled("NotModelled.QueryFieldCollatingOrder", $"QueryDef Field.CollatingOrder of {Column.Origin} column {Column.Name} is not recorded")),
-    };
+                : CallResult.Fail(Failure.NotModelled("NotModelled.QueryFieldCollatingOrder", $"QueryDef Field.CollatingOrder of {Column.Origin} column {Column.Name} with unrecorded sort order {_fields.Query.Database.Header.SortOrder}"));
+        }
+        return CallResult.Fail(Failure.NotModelled("NotModelled.QueryFieldCollatingOrder", $"QueryDef Field.CollatingOrder of {Column.Origin} column {Column.Name} is not recorded"));
+    }
 
     private CallResult OriginText(string? value, string member) => Column.Origin switch
     {
         ColumnOrigin.BaseColumn or ColumnOrigin.GroupKey or ColumnOrigin.Expression or ColumnOrigin.Aggregate or ColumnOrigin.DerivedColumn when value is not null => Text(value),
-        _ when IsRecordedUnionColumn() => Text(""),
+        ColumnOrigin.Union => Text(""),
         _ => CallResult.Fail(Failure.NotModelled("NotModelled.QueryFieldSource", $"QueryDef Field.{member} of {Column.Origin} column {Column.Name} is not recorded")),
     };
 
@@ -2578,11 +2756,7 @@ internal sealed unsafe class QueryFieldObject : DaoObject
 
     private CallResult BaseStored(string propName, CallResult unset)
     {
-        if (IsRecordedUnionLongColumn() || IsRecordedCrosstabPivotColumn())
-        {
-            return unset;
-        }
-        if (Column.Origin is ColumnOrigin.BaseColumn or ColumnOrigin.GroupKey && Column.SourceColumn is { } sc)
+        if (Column.UnderlyingSourceColumn() is { } sc)
         {
             PropertyBlob? blob = BaseTableBlob(sc.TableName, out string? failure);
             if (failure is not null)
@@ -2591,12 +2765,16 @@ internal sealed unsafe class QueryFieldObject : DaoObject
             }
             return ColumnFacts.Stored(blob, sc.Column, propName, unset);
         }
+        if (IsRecordedQueryField())
+        {
+            return unset;
+        }
         return CallResult.Fail(Failure.NotModelled("NotModelled.QueryFieldProperty", $"QueryDef Field.{propName} of {Column.Origin} column {Column.Name} is not recorded"));
     }
 
     private CallResult PropertiesCollection()
     {
-        if (Column is not { TypeRule: ColumnTypeRule.Bound, FieldType: int type } || !IsRecordedQueryField())
+        if (ResolvedFieldType() is not int type || !IsRecordedQueryField())
         {
             return CallResult.Fail(Failure.NotModelled(Column.TypeOpen ?? "NotModelled.QueryFieldProperties", $"QueryDef Field.Properties of {Column.Origin} column {Column.Name} is not recorded"));
         }
@@ -2605,7 +2783,7 @@ internal sealed unsafe class QueryFieldObject : DaoObject
             return Object(existing);
         }
         PropertyMap? columnMap = null;
-        if (Column.Origin is ColumnOrigin.BaseColumn or ColumnOrigin.GroupKey && Column.SourceColumn is { } sc)
+        if (Column.UnderlyingSourceColumn() is { } sc)
         {
             PropertyBlob? blob = BaseTableBlob(sc.TableName, out string? failure);
             if (failure is not null)
@@ -2614,7 +2792,8 @@ internal sealed unsafe class QueryFieldObject : DaoObject
             }
             columnMap = blob?.Map(PropertySectionKind.ColumnValues, sc.Column.Name);
         }
-        // r-dao-1b/querydef-fields-members only reads fProperties.Count (24/25/24); entries are not enumerated.
+        // r-dao-1b/querydef-fields-members, r-q120-dao-field-info-and-querydef-fields/qdf-*:
+        // QueryDef.Field.Properties exposes 24 built-in properties (+ stored column properties on base columns).
         int count = BuiltInProperties.With(BuiltInProperties.TableDefField((short)type), columnMap).Length;
         return PropertiesObject.CachedResult(
             ref _properties,
@@ -2633,7 +2812,7 @@ internal sealed unsafe class QueryFieldObject : DaoObject
     {
         MarkFinalReleased();
         _properties = null;
-        _fields.Released(_ordinal, this);
+        _fields.Released(_cachedName, _cachedOccurrence, this);
         _fields.Release();
     }
 }

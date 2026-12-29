@@ -555,6 +555,53 @@ public sealed class ResultColumn
     internal bool IsDomainFunctionCall { get; set; }
 
     /// <summary>
+    /// Base table name for a same-table multi-column expression (e.g. <c>ID + N</c>, <c>IIf(ID &gt; 0, S, Null)</c>).
+    /// Kept separate from <see cref="SourceTable"/> (which stays <see langword="null"/> alongside <see cref="SourceField"/>)
+    /// so ADO client vs server origin rules remain distinct while DAO <see cref="DaoSourceTable"/> / <see cref="DaoSourceField"/>
+    /// expose <c>(&lt;Table&gt;, "")</c> (<c>evidence/r-q120-dao-field-info-and-querydef-fields/field-info-expr-agg-join-{accdb,mdb}</c>).
+    /// </summary>
+    public string? SameTableMultiColumnSourceTable { get; internal set; }
+
+    /// <summary>DAO <c>Field.SourceTable</c>, including same-table multi-column expressions.</summary>
+    public string? DaoSourceTable => SourceTable ?? SameTableMultiColumnSourceTable;
+
+    /// <summary>DAO <c>Field.SourceField</c>, reporting <c>""</c> for same-table multi-column expressions.</summary>
+    public string? DaoSourceField => SourceField ?? (SameTableMultiColumnSourceTable is not null ? "" : null);
+
+    /// <summary>
+    /// True when this column projects an all-Null <c>IIf(cond, Null, Null)</c> expression
+    /// (<c>evidence/r-q120-dao-field-info-and-querydef-fields/field-info-expr-agg-join-{accdb,mdb}</c>,
+    /// <c>qdf-transform-projections-{accdb,mdb}</c>).
+    /// </summary>
+    public bool IsAllNullIIf { get; internal set; }
+
+    /// <summary>
+    /// When <see cref="Origin"/> is <see cref="ColumnOrigin.DerivedColumn"/>, the inner derived-table column it projects,
+    /// allowing COM metadata to trace underlying base-column attributes and stored properties without exposing a direct
+    /// outer <see cref="SourceColumn"/> edit binding.
+    /// </summary>
+    public ResultColumn? DerivedInnerColumn { get; internal set; }
+
+    internal int DerivedSourceIndex { get; set; } = -1;
+
+    internal int DerivedColumnIndex { get; set; } = -1;
+
+    /// <summary>Walks through any <see cref="DerivedInnerColumn"/> chain to the underlying base-table <see cref="ColumnSource"/>, if any.</summary>
+    public ColumnSource? UnderlyingSourceColumn()
+    {
+        ResultColumn? current = this;
+        while (current is not null)
+        {
+            if (current.SourceColumn is { } sc)
+            {
+                return sc;
+            }
+            current = current.DerivedInnerColumn;
+        }
+        return null;
+    }
+
+    /// <summary>
     /// Whether the column is a constant that contains a function call: it is evaluated once at OpenRecordset (qualified.md
     /// R-EXPR-1 EXPR-STAGE, r-q3-sql/constant-phase); a constant of operators over literals alone is evaluated at the read.
     /// An In list counts with the calls: <c>5 In ('5')</c>, <c>5 In (1, '5')</c> and <c>'5' In (5)</c> fail 3464 at open
@@ -580,6 +627,10 @@ public sealed class ResultColumn
         ConditionalPlan = ConditionalPlan,
         IsExtendedDateTimeIIf = IsExtendedDateTimeIIf,
         IsDomainFunctionCall = IsDomainFunctionCall,
+        IsAllNullIIf = IsAllNullIIf,
+        DerivedInnerColumn = DerivedInnerColumn,
+        DerivedSourceIndex = DerivedSourceIndex,
+        DerivedColumnIndex = DerivedColumnIndex,
         SourceColumn = SourceColumn,
         TypeRule = TypeRule,
         FieldType = FieldType,
@@ -589,6 +640,7 @@ public sealed class ResultColumn
         Size = Size,
         SourceTable = SourceTable,
         SourceField = SourceField,
+        SameTableMultiColumnSourceTable = SameTableMultiColumnSourceTable,
     };
 }
 
@@ -1458,10 +1510,57 @@ public sealed class BoundSelect : IDisposable
         return null;
     }
 
+    /// <summary>True when this crosstab query specifies a fixed <c>PIVOT ... IN (...)</c> heading list.</summary>
+    public bool HasFixedCrosstabPivotIn => Crosstab?.PivotIn is not null;
+
+    /// <summary>
+    /// True when this SELECT is an ungrouped, unfiltered, single-base-table query whose sole projected column is
+    /// <c>Count(*)</c> or <c>Count(col)</c> (<c>evidence/r-q120-dao-field-info-and-querydef-fields/field-properties-{accdb,mdb}</c>:
+    /// ACE reports <c>Precision = 1033</c>, <c>Scale = 0</c> rather than <c>3021</c>).
+    /// </summary>
+    public bool IsSoleUnfilteredSingleTableCount =>
+        !IsUnion
+        && !IsCrosstab
+        && Keys.Count == 0
+        && Where is null
+        && Having is null
+        && Top is null
+        && Predicate == SelectPredicate.All
+        && SourceList.Count == 1
+        && SourceList[0].Subquery is null
+        && ColumnList.Count == 1
+        && ColumnList[0].Origin == ColumnOrigin.Aggregate
+        && Aggregates.Count == 1
+        && (Aggregates[0].Kind == AggregateKind.CountRows
+            || (Aggregates[0].Kind == AggregateKind.Count && Aggregates[0].SourceColumn is not null));
+
+    /// <summary>
+    /// Static output columns of a fixed-<c>IN</c> <c>TRANSFORM</c> crosstab (row headings + row aggregates + fixed
+    /// <c>PIVOT ... IN (...)</c> headings in list order), readable without executing the query
+    /// (<c>evidence/r-q120-dao-field-info-and-querydef-fields/qdf-transform-projections-{accdb,mdb}</c>).
+    /// </summary>
+    public IReadOnlyList<ResultColumn> FixedCrosstabColumns()
+    {
+        if (Crosstab is not { PivotIn: { } pivotIn } xtab)
+        {
+            return [];
+        }
+        var cols = new List<ResultColumn>(ColumnList.Count + pivotIn.Count);
+        cols.AddRange(ColumnList);
+        foreach (BoundPivotInEntry entry in pivotIn)
+        {
+            ResultColumn pivotCol = xtab.TransformTemplate.WithName(entry.Heading);
+            pivotCol.IsCrosstabPivot = true;
+            cols.Add(pivotCol);
+        }
+        return cols;
+    }
+
     /// <summary>
     /// Whether column <paramref name="columnIndex"/> has DAO <c>Field.DataUpdatable</c> true for <paramref name="kind"/>
     /// (assuming a writable database and no <c>dbReadOnly</c> option), per qualified.md R-CURSOR-1 CUR-PROV
-    /// (r-fix-cursor-dao/field-metadata-rw, r-def-cursor-dao/prov-*, r-cursor-1b/option-join-updatability).
+    /// (r-fix-cursor-dao/field-metadata-rw, r-def-cursor-dao/prov-*, r-cursor-1b/option-join-updatability,
+    /// r-q120-dao-field-info-and-querydef-fields/*).
     /// Note that under <c>dbOpenDynaset</c> with <c>dbForwardOnly</c> (option 256), ACE reports <c>Recordset.Updatable = 0</c>
     /// while base fields still report <c>DataUpdatable = -1</c> (r-cursor-1b/option-join-updatability), so the COM layer
     /// passes <see cref="ResultKind.Dynaset"/> here for <c>dbOpenDynaset | dbForwardOnly</c>.
@@ -1469,6 +1568,13 @@ public sealed class BoundSelect : IDisposable
     public bool? TryColumnDataUpdatable(int columnIndex, ResultKind kind, out string? open)
     {
         open = null;
+        if (kind is ResultKind.Snapshot or ResultKind.ForwardOnly)
+        {
+            // evidence/r-q120-dao-field-info-and-querydef-fields/field-info-base-{accdb,mdb},
+            // field-info-expr-agg-join-{accdb,mdb}, field-info-calculated-accdb:
+            // Snapshot (4) and ForwardOnly (8) cursors always report Field.DataUpdatable = False.
+            return false;
+        }
         if (IsCrosstab)
         {
             // r-def-cursor-dao/prov-union-crosstab calls 33[0..2].4: crosstab row-heading and pivot columns all have DataUpdatable = 0.
@@ -1481,6 +1587,26 @@ public sealed class BoundSelect : IDisposable
             // prov-aggregate-groupby, prov-union-crosstab.
             return false;
         }
+        if (col.Origin == ColumnOrigin.DerivedColumn
+            && col.DerivedSourceIndex >= 0
+            && col.DerivedColumnIndex >= 0
+            && SourceList[col.DerivedSourceIndex].Subquery is { } innerSub)
+        {
+            // evidence/r-q120-dao-field-info-and-querydef-fields/field-info-base-{accdb,mdb},
+            // qdf-transform-projections-{accdb,mdb}:
+            // single-source derived-table columns inherit updatability from the inner query when the outer query
+            // is a plain non-grouped, non-DISTINCT, non-UNION single-source SELECT.
+            if (Grouped || Predicate == SelectPredicate.Distinct || IsUnion)
+            {
+                return false;
+            }
+            if (SourceList.Count == 1 && kind == ResultKind.Dynaset && Top is null && Predicate == SelectPredicate.All)
+            {
+                return innerSub.TryColumnDataUpdatable(col.DerivedColumnIndex, ResultKind.Dynaset, out open);
+            }
+            open = "NotModelled.FieldDataUpdatable.ColumnOrigin";
+            return null;
+        }
         if (col.Origin != ColumnOrigin.BaseColumn)
         {
             open = "NotModelled.FieldDataUpdatable.ColumnOrigin";
@@ -1488,11 +1614,35 @@ public sealed class BoundSelect : IDisposable
         }
         if (kind == ResultKind.Dynaset)
         {
-            return TryUpdatable(ResultKind.Dynaset, out open);
+            if (TryUpdatable(ResultKind.Dynaset, out open) is bool updatable)
+            {
+                return updatable;
+            }
+            // evidence/r-q120-dao-field-info-and-querydef-fields/field-info-base-{accdb,mdb}:
+            // two-table inner-equality comma join (FROM Typed, Parent WHERE Typed.K = Parent.ID) and single-equality
+            // non-bare-column LEFT JOIN (FROM Grand LEFT JOIN Parent ON Grand.GID = Parent.ID + 10) report DataUpdatable = False.
+            if (SourceList.Count == 2
+                && SourceList[0].Subquery is null
+                && SourceList[1].Subquery is null
+                && Predicate == SelectPredicate.All
+                && Top is null
+                && ((TwoTable is { IsCommaJoin: true, Form: TwoTableJoinForm.InnerEquality, HasExtraWhere: false })
+                    || (TwoTable is null
+                        && Tree is JoinNode { Kind: JoinKind.Left, Left: TableNode { Slots: [0] }, Right: TableNode { Slots: [1] } } leftJoin
+                        && IsSingleNonBareEquality(leftJoin.OnSyntax.Syntax.Root))))
+            {
+                open = null;
+                return false;
+            }
+            return null;
         }
         open = "NotModelled.FieldDataUpdatable.ReadOnlyCursor";
         return null;
     }
+
+    private static bool IsSingleNonBareEquality(SyntaxNode? root) =>
+        root is { Kind: SyntaxKind.Binary, Operation: ScalarOperation.Equal, Left: { } left, Right: { } right }
+        && !(left.Kind == SyntaxKind.Name && right.Kind == SyntaxKind.Name);
 
     private static bool HasSingleColumnUniqueIndex(TableDefinition table, ColumnDescriptor column)
     {
@@ -5721,6 +5871,9 @@ public sealed class BoundSelect : IDisposable
                     (int dSrc, int dCol) = DecodeDerivedSlot(derivedSlot);
                     ResultColumn innerCol = bound.SourceList[dSrc].Subquery!.Columns[dCol];
                     column.Origin = ColumnOrigin.DerivedColumn;
+                    column.DerivedInnerColumn = innerCol;
+                    column.DerivedSourceIndex = dSrc;
+                    column.DerivedColumnIndex = dCol;
                     column.TypeRule = innerCol.TypeRule;
                     column.FieldType = innerCol.FieldType;
                     column.TypeOpen = innerCol.TypeOpen;
@@ -5738,6 +5891,7 @@ public sealed class BoundSelect : IDisposable
                         // r-cat-1/querydefs (7[13].10[0].3 QNested): non-union derived/saved-query columns propagate inner SourceTable/SourceField like Star.
                         column.SourceTable = innerCol.SourceTable;
                         column.SourceField = innerCol.SourceField;
+                        column.SameTableMultiColumnSourceTable = innerCol.SameTableMultiColumnSourceTable;
                     }
                 }
                 else if (program.BareSlot is int complexSlot && complexSlot >= ComplexSlot0 && complexSlot < ParameterSlot0)
@@ -6356,6 +6510,12 @@ public sealed class BoundSelect : IDisposable
             if (root is { Kind: SyntaxKind.Call, Text: { } iifFn, Items.Count: 3 }
                 && iifFn.Equals("IIf", StringComparison.OrdinalIgnoreCase))
             {
+                if (IsNullLiteral(root.Items[1])
+                    && IsNullLiteral(root.Items[2])
+                    && ((column.ConditionalPlan is { Condition.IsConstant: true }) || column.Program.IsConstant))
+                {
+                    column.IsAllNullIIf = true;
+                }
                 // evidence/r-q104-ready-gate/dao-recordcount-fetchfailure-and-fieldtype-edges-accdb-mdb (db321fee93.a1 calls 201-299, 554-588):
                 // IIf GUID projection reports Field.Type 15, Field.Size 16; IIf(cond, D2, Null) reports (26, 42) with truncated subseconds.
                 if (type == 15)
@@ -6382,7 +6542,19 @@ public sealed class BoundSelect : IDisposable
                 column.SourceTable = "";
                 column.SourceField = "";
             }
-            else if (group is null && column.ConditionalPlan is null)
+            else if (group is null && column.ConditionalPlan is { } cp)
+            {
+                if (bound.Predicate == SelectPredicate.Distinct)
+                {
+                    column.SourceTable = "";
+                    column.SourceField = "";
+                }
+                else
+                {
+                    AssignExpressionSourceOrigin(column, cp);
+                }
+            }
+            else if (group is null)
             {
                 if (bound.Predicate == SelectPredicate.Distinct || column.Program.IsConstant || column.Program.UsesSubqueries)
                 {
@@ -6396,26 +6568,86 @@ public sealed class BoundSelect : IDisposable
                 else if (!column.Program.UsesSlots && !column.Program.UsesDomainFunctions && column.Program.Fields.Count > 0)
                 {
                     // r-fix-cursor-dao/field-metadata-rw, r-def-cursor-dao/query-field-metadata-expressions,
-                    // r-sql-1/b-output-names: an ungrouped expression referencing one base column carries that
-                    // column's SourceTable and SourceField (DataUpdatable stays False via Origin == Expression).
-                    ColumnBinding first = column.Program.Fields[0];
-                    bool singleColumn = true;
-                    for (int i = 1; i < column.Program.Fields.Count; i++)
-                    {
-                        ColumnBinding other = column.Program.Fields[i];
-                        if (other.Source != first.Source || other.Column.PhysicalNumber != first.Column.PhysicalNumber)
-                        {
-                            singleColumn = false;
-                            break;
-                        }
-                    }
-                    if (singleColumn)
-                    {
-                        column.SourceTable = bound.SourceList[first.Source].TableName;
-                        column.SourceField = first.Column.Name;
-                    }
+                    // r-sql-1/b-output-names, r-q120-dao-field-info-and-querydef-fields/field-info-expr-agg-join-{accdb,mdb},
+                    // field-info-base-{accdb,mdb}, qdf-transform-projections-{accdb,mdb}:
+                    // single-column expression carries SourceTable and SourceField; multi-column same-table expression
+                    // carries SourceTable and SourceField = "" (DataUpdatable stays False via Origin == Expression).
+                    AssignFieldsSourceOrigin(column, column.Program.Fields);
                 }
             }
+        }
+
+        private void AssignFieldsSourceOrigin(ResultColumn column, IReadOnlyList<ColumnBinding> fields)
+        {
+            if (fields.Count == 0)
+            {
+                return;
+            }
+            ColumnBinding first = fields[0];
+            if (bound.SourceList[first.Source].Subquery is not null)
+            {
+                return;
+            }
+            bool singleColumn = true;
+            bool singleTable = true;
+            for (int i = 1; i < fields.Count; i++)
+            {
+                ColumnBinding other = fields[i];
+                if (other.Source != first.Source)
+                {
+                    singleTable = false;
+                    singleColumn = false;
+                    break;
+                }
+                if (other.Column.PhysicalNumber != first.Column.PhysicalNumber)
+                {
+                    singleColumn = false;
+                }
+            }
+            if (singleColumn)
+            {
+                column.SourceTable = bound.SourceList[first.Source].TableName;
+                column.SourceField = first.Column.Name;
+            }
+            else if (singleTable)
+            {
+                column.SameTableMultiColumnSourceTable = bound.SourceList[first.Source].TableName;
+            }
+        }
+
+        private void AssignExpressionSourceOrigin(ResultColumn column, IIfProjectionPlan plan)
+        {
+            List<ColumnBinding> all = [];
+            static bool Collect(BoundExpression? expr, List<ColumnBinding> dest)
+            {
+                if (expr is null)
+                {
+                    return true;
+                }
+                if (expr.UsesSlots || expr.UsesDomainFunctions || expr.UsesSubqueries)
+                {
+                    return false;
+                }
+                for (int i = 0; i < expr.Fields.Count; i++)
+                {
+                    dest.Add(expr.Fields[i]);
+                }
+                return true;
+            }
+            if (!Collect(plan.Condition, all)
+                || !Collect(plan.IsNullTarget, all)
+                || !Collect(plan.TrueBranch, all)
+                || !Collect(plan.FalseBranch, all))
+            {
+                return;
+            }
+            if (all.Count == 0)
+            {
+                column.SourceTable = "";
+                column.SourceField = "";
+                return;
+            }
+            AssignFieldsSourceOrigin(column, all);
         }
 
         /// <summary>
@@ -7082,6 +7314,12 @@ public sealed class BoundSelect : IDisposable
                 // r-expr-1b/cond-switch-choose-forms (#181/#187): Switch(1 = 1, 1.5) is 7 (Double); inner is VT_DECIMAL.
                 // Single-kind DecimalLiteral in IIf/Choose has no retained record and stays refused.
                 OperandKind.DecimalLiteral when kind == ConditionalKind.Switch => new(OperandKind.Double, 7, false),
+                // evidence/r-q120-dao-field-info-and-querydef-fields/field-info-base-{accdb,mdb}:
+                // IIf(cond, col, Null) over YesNo (3, Size 2), Byte (4, Size 4), Single (7, Size 8), Currency (5, Size 8).
+                OperandKind.YesNo when kind == ConditionalKind.IIf && hasNullValueArm => new(OperandKind.Integer, 3, false),
+                OperandKind.Byte when kind == ConditionalKind.IIf && hasNullValueArm => new(OperandKind.Long, 4, false),
+                OperandKind.Single when kind == ConditionalKind.IIf && hasNullValueArm => new(OperandKind.Double, 7, false),
+                OperandKind.Currency when kind == ConditionalKind.IIf && hasNullValueArm => new(OperandKind.Currency, 5, innerMatches),
                 // evidence/r-q104-ready-gate/dao-recordcount-fetchfailure-and-fieldtype-edges-accdb-mdb (db321fee93.a1 calls 201-280, 554-588):
                 // IIf(cond, col, Null) over GUID (15, 16), Binary/VarBinary/LongBinary (9, 0), Decimal(18,4) -> Double (7, 8),
                 // BigInt (16, 8), DateTime2 (26, 42); and IIf(IsNull(G), {guid}, G) -> GUID (15, 16).
@@ -7981,6 +8219,9 @@ public sealed class BoundSelect : IDisposable
                         var column = new ResultColumn(innerCol.Name, program)
                         {
                             Origin = ColumnOrigin.DerivedColumn,
+                            DerivedInnerColumn = innerCol,
+                            DerivedSourceIndex = s.Index,
+                            DerivedColumnIndex = i,
                             TypeRule = innerCol.TypeRule,
                             FieldType = innerCol.FieldType,
                             TypeOpen = innerCol.TypeOpen,
@@ -7989,6 +8230,7 @@ public sealed class BoundSelect : IDisposable
                             DecimalScale = innerCol.DecimalScale,
                             SourceTable = innerCol.Origin == ColumnOrigin.Union ? "" : innerCol.SourceTable,
                             SourceField = innerCol.Origin == ColumnOrigin.Union ? "" : innerCol.SourceField,
+                            SameTableMultiColumnSourceTable = innerCol.Origin == ColumnOrigin.Union ? null : innerCol.SameTableMultiColumnSourceTable,
                         };
                         bound.ColumnList.Add(column);
                     }
