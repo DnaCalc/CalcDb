@@ -3351,7 +3351,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         CursorFailure? failure = Cursor switch
         {
             TableCursor t => t.SetPercentPosition(percent),
-            PopulationCursor p => p.SetPercentPosition(percent),
+            PopulationCursor p => SetPopulationPercentPosition(p, percent),
             _ => CursorFailure.NotObserved,
         };
         if (failure is null)
@@ -3945,6 +3945,56 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         _properties = null;
         _fields = null;
         Database.Release();
+    }
+
+    private static CursorFailure? SetPopulationPercentPosition(PopulationCursor cursor, float percent)
+    {
+        long count = cursor.RecordCount;
+        if (count <= 0)
+        {
+            // Delegate empty case through SetAbsolutePosition(0) so rollback guards precede NoCurrentRecord (3021).
+            return cursor.SetAbsolutePosition(0);
+        }
+        if (!TryComputePercentPositionTarget(percent, count, out int target))
+        {
+            _ = cursor.PercentPosition(out CursorFailure? rollbackProbe);
+            return rollbackProbe == CursorFailure.NotObserved ? CursorFailure.NotObserved : CursorFailure.OutOfRange;
+        }
+        return cursor.SetAbsolutePosition(target);
+    }
+
+    /// <summary>
+    /// Maps a coerced DAO <c>PercentPosition</c> Single value over <paramref name="count"/> populated rows to its
+    /// 0-based target ordinal using ACE 16's x64 IEEE-754 Single multiplication and truncation semantics
+    /// (<c>evidence/r-q117-dao-count-and-positions/positions-put-args-edges-accdb</c> calls 413..467, 1105;
+    /// <c>evidence/r-q117-dao-count-and-positions/positions-put-args-edges-mdb</c>;
+    /// <c>evidence/r-cursor-1b/percent-assign-bounds</c>):
+    /// <c>scaled = (percent * (float)count) / 100.0f</c>, truncated via signed 64-bit integer conversion and narrowed
+    /// to 32-bit <c>LONG</c>; returns <see langword="true"/> when the resulting ordinal lies in <c>[0, count]</c>
+    /// (with <c>target == count</c> clamping to <c>count - 1</c> at the caller), or <see langword="false"/> for 3001.
+    /// </summary>
+    internal static bool TryComputePercentPositionTarget(float percent, long count, out int target)
+    {
+        target = 0;
+        if (!float.IsFinite(percent))
+        {
+            return false;
+        }
+        float scaled = (percent * (float)count) / 100.0f;
+        if (!float.IsFinite(scaled))
+        {
+            return false;
+        }
+        long asInt64 = scaled >= -9223372036854775808.0f && scaled < 9223372036854775808.0f
+            ? (long)scaled
+            : long.MinValue;
+        int ordinal = unchecked((int)asInt64);
+        if (ordinal < 0 || ordinal > count)
+        {
+            return false;
+        }
+        target = ordinal;
+        return true;
     }
 }
 

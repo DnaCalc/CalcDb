@@ -111,10 +111,11 @@ public sealed class SelectPopulationTests(SelectPopulationTests.Fixtures fixture
     }
 
     [Fact]
-    public void Unordered_dynaset_reports_open_count_only_and_refuses_after_any_move()
+    public void Unordered_dynaset_populates_in_500_row_chunks_and_empty_stays_zero()
     {
-        // r-cursor-1b/open-argument-shapes, r-fix-cursor-dao/open-argument-shapes-rw:
-        // unordered single-table SELECT dynaset is recorded at open (1) only; post-move RecordCount is refused.
+        // evidence/r-q117-dao-count-and-positions/plain-accdb (calls 5..27, 263..271):
+        // unordered single-table SELECT dynaset follows Mode 2 (1 at open & BOF, +500 on first forward move -> 8, 8 at MoveLast);
+        // empty result set reports 0 even after failed MoveFirst.
         SqlFixture db = fixtures.DefCursorDaoMain;
         using BoundSelect plan = Prepare(db, "SELECT ID, N FROM T");
 
@@ -122,27 +123,27 @@ public sealed class SelectPopulationTests(SelectPopulationTests.Fixtures fixture
         {
             AssertCount(c, 1);
             Assert.Equal(MoveOutcome.Moved, c.MoveNext());
-            AssertRefused(c, "NotModelled.QueryRecordCount.UnorderedDynasetMove");
+            AssertCount(c, 8);
         }
 
         using (SelectCursor c = Open(plan, db, ResultKind.Dynaset))
         {
             Assert.Equal(MoveOutcome.Moved, c.MoveLast());
-            AssertRefused(c, "NotModelled.QueryRecordCount.UnorderedDynasetMove");
+            AssertCount(c, 8);
         }
 
         using (SelectCursor c = Open(plan, db, ResultKind.Dynaset))
         {
             Assert.Equal(MoveOutcome.ReachedBoundary, c.MovePrevious());
             Assert.True(c.Bof);
-            AssertRefused(c, "NotModelled.QueryRecordCount.UnorderedDynasetMove");
+            AssertCount(c, 1);
         }
 
         using BoundSelect emptyPlan = Prepare(db, "SELECT ID, N FROM T WHERE ID < 0");
         using SelectCursor empty = Open(emptyPlan, db, ResultKind.Dynaset);
         AssertCount(empty, 0);
         Assert.Equal(MoveOutcome.NoCurrentRecord, empty.MoveFirst());
-        AssertRefused(empty, "NotModelled.QueryRecordCount.UnorderedDynasetMove");
+        AssertCount(empty, 0);
     }
 
     [Fact]
@@ -182,26 +183,26 @@ public sealed class SelectPopulationTests(SelectPopulationTests.Fixtures fixture
     {
         SqlFixture db = fixtures.DefCursorDaoMain;
 
-        // r-def-cursor-dao/pos-query-distinct-groupby, r-fix-cursor-dao/pos-query-sources-rw:
-        // SELECT DISTINCT ... ORDER BY is 1 at open, full (7) after MoveLast; partial move is refused.
+        // evidence/r-q117-dao-count-and-positions/summary-accdb (calls 533, 1721), r-def-cursor-dao/pos-query-distinct-groupby:
+        // non-unique indexed SELECT DISTINCT ... ORDER BY streams row-by-row (1 -> 2 -> ... -> 7 at MoveLast).
         using (BoundSelect plan = Prepare(db, "SELECT DISTINCT N FROM T ORDER BY N"))
         {
             using SelectCursor c = Open(plan, db, kind);
             AssertCount(c, 1);
             Assert.Equal(MoveOutcome.Moved, c.MoveNext());
-            AssertRefused(c, "NotModelled.QueryRecordCount.DistinctPartialMove");
+            AssertCount(c, 2);
             Assert.Equal(MoveOutcome.Moved, c.MoveLast());
             AssertCount(c, 7);
         }
 
-        // r-def-cursor-dao/pos-query-top, r-fix-cursor-dao/pos-query-sources-rw:
-        // SELECT TOP n ... ORDER BY is 1 at open, full (with ties) after MoveLast; partial move is refused.
+        // evidence/r-q117-dao-count-and-positions/summary-accdb (calls 935, 2123), r-def-cursor-dao/pos-query-top:
+        // SELECT TOP n ... ORDER BY streams row-by-row (1 -> 2 -> ... -> full with ties at MoveLast).
         using (BoundSelect top3Plan = Prepare(db, "SELECT TOP 3 ID, N FROM T ORDER BY N DESC, ID"))
         {
             using SelectCursor c = Open(top3Plan, db, kind);
             AssertCount(c, 1);
             Assert.Equal(MoveOutcome.Moved, c.MoveNext());
-            AssertRefused(c, "NotModelled.QueryRecordCount.TopPartialMove");
+            AssertCount(c, 2);
             Assert.Equal(MoveOutcome.Moved, c.MoveLast());
             AssertCount(c, 3);
         }
@@ -244,10 +245,10 @@ public sealed class SelectPopulationTests(SelectPopulationTests.Fixtures fixture
     [Theory]
     [InlineData(ResultKind.Dynaset)]
     [InlineData(ResultKind.Snapshot)]
-    public void Distinct_and_top_boundary_states_and_bof_refusal(ResultKind kind)
+    public void Distinct_and_top_boundary_states_match_row_by_row_streaming(ResultKind kind)
     {
-        // Unrecorded boundary invariants around LazyOpenAndComplete (DISTINCT / TOP):
-        // BOF and pre-end MoveFirst refuse by name; EOF walk and post-MoveLast MoveFirst report full count; empty sets report 0.
+        // evidence/r-q117-dao-count-and-positions/summary-accdb (calls 533, 935, 1721, 2123):
+        // BOF and pre-end MoveFirst preserve observed count (1); EOF walk and post-MoveLast MoveFirst report full count; empty sets report 0.
         SqlFixture db = fixtures.DefCursorDaoMain;
 
         using (BoundSelect distinctPlan = Prepare(db, "SELECT DISTINCT N FROM T ORDER BY N"))
@@ -256,12 +257,12 @@ public sealed class SelectPopulationTests(SelectPopulationTests.Fixtures fixture
             {
                 Assert.Equal(MoveOutcome.ReachedBoundary, bof.MovePrevious());
                 Assert.True(bof.Bof);
-                AssertRefused(bof, "NotModelled.QueryRecordCount.DistinctPartialMove");
+                AssertCount(bof, 1);
             }
             using (SelectCursor first = Open(distinctPlan, db, kind))
             {
                 Assert.Equal(MoveOutcome.Moved, first.MoveFirst());
-                AssertRefused(first, "NotModelled.QueryRecordCount.DistinctPartialMove");
+                AssertCount(first, 1);
                 Assert.Equal(MoveOutcome.Moved, first.MoveLast());
                 AssertCount(first, 7);
                 Assert.Equal(MoveOutcome.Moved, first.MoveFirst());
@@ -282,7 +283,7 @@ public sealed class SelectPopulationTests(SelectPopulationTests.Fixtures fixture
         {
             Assert.Equal(MoveOutcome.ReachedBoundary, bof.MovePrevious());
             Assert.True(bof.Bof);
-            AssertRefused(bof, "NotModelled.QueryRecordCount.TopPartialMove");
+            AssertCount(bof, 1);
         }
 
         using (BoundSelect emptyDistinct = Prepare(db, "SELECT DISTINCT N FROM T WHERE ID < 0 ORDER BY N"))
@@ -298,32 +299,34 @@ public sealed class SelectPopulationTests(SelectPopulationTests.Fixtures fixture
     }
 
     [Theory]
-    [InlineData("SELECT ID, N FROM T", ResultKind.ForwardOnly, "NotModelled.QueryRecordCount.ForwardOnly")]
-    [InlineData("SELECT ID FROM T WHERE ID <= 2 UNION ALL SELECT ID FROM T WHERE ID <= 2 ORDER BY ID", ResultKind.Dynaset, "NotModelled.QueryRecordCount.UnionAll")]
-    [InlineData("SELECT ID FROM T WHERE ID <= 2 UNION SELECT ID + 10 FROM T WHERE ID = 3 UNION SELECT ID + 20 FROM T WHERE ID > 6 ORDER BY ID", ResultKind.Snapshot, "NotModelled.QueryRecordCount.UnionOrderBy")]
-    [InlineData("SELECT ID FROM T WHERE ID = 1 UNION SELECT ID FROM T WHERE ID = 2 UNION SELECT ID FROM T WHERE ID = 3 UNION SELECT ID FROM T WHERE ID = 4", ResultKind.Dynaset, "NotModelled.QueryRecordCount.UnionArity")]
-    [InlineData("SELECT DISTINCT ID FROM T UNION SELECT ID FROM T", ResultKind.Dynaset, "NotModelled.QueryRecordCount.UnionCombined")]
-    [InlineData("SELECT ID FROM (SELECT ID FROM T) AS S ORDER BY ID", ResultKind.Dynaset, "NotModelled.QueryRecordCount.Subquery")]
-    [InlineData("SELECT PA.ID AS PAID, CH.ID AS CHID FROM PA LEFT JOIN CH ON PA.ID = CH.PID", ResultKind.Dynaset, "NotModelled.QueryRecordCount.JoinWithoutOrderBy")]
-    [InlineData("SELECT PA.ID AS PAID, CH.ID AS CHID FROM PA RIGHT JOIN CH ON PA.ID = CH.PID ORDER BY CH.ID", ResultKind.Snapshot, "NotModelled.QueryRecordCount.JoinKind")]
-    [InlineData("SELECT PA.ID AS PAID, CH.ID AS CHID FROM PA, CH ORDER BY PA.ID, CH.ID", ResultKind.Dynaset, "NotModelled.QueryRecordCount.JoinKind")]
-    [InlineData("SELECT DISTINCT PA.ID AS PAID FROM PA LEFT JOIN CH ON PA.ID = CH.PID ORDER BY PA.ID", ResultKind.Dynaset, "NotModelled.QueryRecordCount.JoinCombined")]
-    [InlineData("SELECT N, Count(*) AS C FROM T GROUP BY N", ResultKind.Dynaset, "NotModelled.QueryRecordCount.GroupByWithoutOrderBy")]
-    [InlineData("SELECT N, Count(*) AS C FROM T GROUP BY N HAVING Count(*) > 1 ORDER BY N", ResultKind.Dynaset, "NotModelled.QueryRecordCount.GroupByHaving")]
-    [InlineData("SELECT N, Count(*) AS C FROM T GROUP BY N HAVING Count(*) > 1 ORDER BY N", ResultKind.Snapshot, "NotModelled.QueryRecordCount.GroupByHaving")]
-    [InlineData("SELECT Count(*) AS C FROM T", ResultKind.Snapshot, "NotModelled.QueryRecordCount.UngroupedAggregate")]
-    [InlineData("SELECT TOP 50 PERCENT N, Count(*) AS C FROM T GROUP BY N ORDER BY N", ResultKind.Dynaset, "NotModelled.QueryRecordCount.GroupByCombined")]
-    [InlineData("SELECT DISTINCTROW N FROM T ORDER BY N", ResultKind.Dynaset, "NotModelled.QueryRecordCount.DistinctRow")]
-    [InlineData("SELECT DISTINCT N FROM T", ResultKind.Dynaset, "NotModelled.QueryRecordCount.DistinctWithoutOrderBy")]
-    [InlineData("SELECT DISTINCT TOP 3 N FROM T ORDER BY N", ResultKind.Snapshot, "NotModelled.QueryRecordCount.DistinctCombined")]
-    [InlineData("SELECT TOP 3 ID, N FROM T", ResultKind.Dynaset, "NotModelled.QueryRecordCount.TopWithoutOrderBy")]
-    [InlineData("SELECT TOP 50 PERCENT ID, N FROM T ORDER BY ID", ResultKind.Snapshot, "NotModelled.QueryRecordCount.TopPercent")]
-    public void Unrecorded_shapes_and_kinds_refuse_RecordCount_by_name(string sql, ResultKind kind, string expectedOpenName)
+    [InlineData("SELECT ID, N FROM T", ResultKind.ForwardOnly, 1)]
+    [InlineData("SELECT ID FROM T WHERE ID <= 2 UNION ALL SELECT ID FROM T WHERE ID <= 2 ORDER BY ID", ResultKind.Dynaset, 4)]
+    [InlineData("SELECT ID FROM T WHERE ID <= 2 UNION SELECT ID + 10 FROM T WHERE ID = 3 UNION SELECT ID + 20 FROM T WHERE ID > 6 ORDER BY ID", ResultKind.Snapshot, 5)]
+    [InlineData("SELECT ID FROM T WHERE ID = 1 UNION SELECT ID FROM T WHERE ID = 2 UNION SELECT ID FROM T WHERE ID = 3 UNION SELECT ID FROM T WHERE ID = 4", ResultKind.Dynaset, 4)]
+    [InlineData("SELECT DISTINCT ID FROM T UNION SELECT ID FROM T", ResultKind.Dynaset, 8)]
+    [InlineData("SELECT ID FROM (SELECT ID FROM T) AS S ORDER BY ID", ResultKind.Dynaset, 1)]
+    [InlineData("SELECT PA.ID AS PAID, CH.ID AS CHID FROM PA LEFT JOIN CH ON PA.ID = CH.PID", ResultKind.Dynaset, 1)]
+    [InlineData("SELECT PA.ID AS PAID, CH.ID AS CHID FROM PA RIGHT JOIN CH ON PA.ID = CH.PID ORDER BY CH.ID", ResultKind.Snapshot, 3)]
+    [InlineData("SELECT PA.ID AS PAID, CH.ID AS CHID FROM PA, CH ORDER BY PA.ID, CH.ID", ResultKind.Dynaset, 9)]
+    [InlineData("SELECT DISTINCT PA.ID AS PAID FROM PA LEFT JOIN CH ON PA.ID = CH.PID ORDER BY PA.ID", ResultKind.Dynaset, 3)]
+    [InlineData("SELECT N, Count(*) AS C FROM T GROUP BY N", ResultKind.Dynaset, 7)]
+    [InlineData("SELECT N, Count(*) AS C FROM T GROUP BY N HAVING Count(*) > 1 ORDER BY N", ResultKind.Dynaset, 1)]
+    [InlineData("SELECT N, Count(*) AS C FROM T GROUP BY N HAVING Count(*) > 1 ORDER BY N", ResultKind.Snapshot, 1)]
+    [InlineData("SELECT Count(*) AS C FROM T", ResultKind.Snapshot, 1)]
+    [InlineData("SELECT TOP 50 PERCENT N, Count(*) AS C FROM T GROUP BY N ORDER BY N", ResultKind.Dynaset, 1)]
+    [InlineData("SELECT DISTINCTROW N FROM T ORDER BY N", ResultKind.Dynaset, 1)]
+    [InlineData("SELECT DISTINCT N FROM T", ResultKind.Dynaset, 1)]
+    [InlineData("SELECT DISTINCT TOP 3 N FROM T ORDER BY N", ResultKind.Snapshot, 1)]
+    [InlineData("SELECT TOP 3 ID, N FROM T", ResultKind.Dynaset, 1)]
+    [InlineData("SELECT TOP 50 PERCENT ID, N FROM T ORDER BY ID", ResultKind.Snapshot, 1)]
+    public void Recorded_r_q117_shapes_report_exact_open_population_count(string sql, ResultKind kind, long expectedOpenCount)
     {
+        // evidence/r-q117-dao-count-and-positions/plain-accdb, summary-accdb, join-union-pivot-accdb:
+        // all 20 previously refused query shapes now follow ACE 16's 4 general population modes.
         SqlFixture db = fixtures.DefCursorDaoMain;
         using BoundSelect plan = Prepare(db, sql);
         using SelectCursor c = Open(plan, db, kind);
-        AssertRefused(c, expectedOpenName);
+        AssertCount(c, expectedOpenCount);
     }
 
     private static BoundSelect Prepare(SqlFixture db, string sql)

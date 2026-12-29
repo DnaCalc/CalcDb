@@ -179,7 +179,11 @@ public sealed unsafe class Wave71ComSeriousBugsTests : ComManagedTestBase
             Assert.Equal(3421, fPct.Number);
             Assert.True(fPct.PublishesErrorInfo);
         }
-        Assert.StartsWith("NotModelled.AbsolutePositionArgumentConversion", Fail(Put(selDyn, "AbsolutePosition", 1e20)).Description, StringComparison.Ordinal);
+        // evidence/r-q117-dao-count-and-positions/positions-put-args-edges-accdb (call 935):
+        // SELECT Recordset AbsolutePosition = 1e20 overflows VT_I4 -> DAO 3001 with IErrorInfo populated.
+        Failure fOverflow = Fail(Put(selDyn, "AbsolutePosition", 1e20));
+        Assert.Equal(3001, fOverflow.Number);
+        Assert.True(fOverflow.PublishesErrorInfo);
         Ok(Method(selDyn, "MoveLast"));
         Ok(Put(selDyn, "AbsolutePosition", Empty()));
         Assert.Equal(0, Int32Value(Ok(Get(selDyn, "AbsolutePosition"))));

@@ -398,18 +398,18 @@ public sealed unsafe class Wave21DaoErrLifeTests : IDisposable
             }
         }
 
-        // Unrecorded query shapes (RIGHT JOIN ... ORDER BY) refuse by name on AbsolutePosition/PercentPosition (including at EOF) instead of returning -1/3021.
+        // evidence/r-q117-dao-count-and-positions/positions-get-accdb: RIGHT JOIN ... ORDER BY supports shape-independent AbsolutePosition/PercentPosition (0/0% at open, -1/3021 at EOF).
         SelectRecordsetObject rj = Recover<SelectRecordsetObject>(Ok(Method(
             db,
             "OpenRecordset",
             "SELECT PA.ID AS PAID, CH.ID AS CHID FROM PA RIGHT JOIN CH ON PA.ID = CH.PID ORDER BY CH.ID",
             4)));
-        AssertNotModelled(Get(rj, "AbsolutePosition"), "NotModelled.QueryRecordCount.JoinKind");
-        AssertNotModelled(Get(rj, "PercentPosition"), "NotModelled.QueryRecordCount.JoinKind");
+        Assert.Equal(0, Int32Value(Ok(Get(rj, "AbsolutePosition"))));
+        Assert.Equal(0f, SingleValue(Ok(Get(rj, "PercentPosition"))));
         Ok(Method(rj, "MoveLast"));
         Ok(Method(rj, "MoveNext"));
-        AssertNotModelled(Get(rj, "AbsolutePosition"), "NotModelled.QueryRecordCount.JoinKind");
-        AssertNotModelled(Get(rj, "PercentPosition"), "NotModelled.QueryRecordCount.JoinKind");
+        Assert.Equal(-1, Int32Value(Ok(Get(rj, "AbsolutePosition"))));
+        AssertDaoError(Get(rj, "PercentPosition"), 3021, "DAO.Recordset", errorInfo: false);
         Ok(Method(rj, "Close"));
     }
 

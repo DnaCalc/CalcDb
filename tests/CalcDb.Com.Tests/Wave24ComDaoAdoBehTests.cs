@@ -160,10 +160,10 @@ public sealed unsafe class Wave24ComDaoAdoBehTests : IDisposable
         // unordered dynaset after AddNew+Update refuses partial RecordCount, lands on prior position,
         // and reports RecordCount == 9 once populated via MoveLast (#121).
         DatabaseObject db = OpenDao(DefCursorMainAccdb, readOnly: false);
-        // Partial move without full population still refuses UnorderedDynasetMove; MoveLast populates full count (8 -> 9 after AddNew).
+        // evidence/r-q117-dao-count-and-positions/plain-accdb (call 5): unordered dynaset populates chunk-500 on first MoveNext (8) and MoveLast (8 -> 9 after AddNew).
         SelectRecordsetObject partialRs = Recover<SelectRecordsetObject>(Ok(Method(db, "OpenRecordset", "SELECT ID, N FROM T", 2)));
         Ok(Method(partialRs, "MoveNext"));
-        AssertNotModelled(Get(partialRs, "RecordCount"), "NotModelled.QueryRecordCount.UnorderedDynasetMove");
+        Assert.Equal(8, Int32Value(Ok(Get(partialRs, "RecordCount"))));
         Ok(Method(partialRs, "MoveLast"));
         Assert.Equal(8, Int32Value(Ok(Get(partialRs, "RecordCount"))));
         Ok(Method(partialRs, "Close"));

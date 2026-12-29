@@ -196,14 +196,13 @@ public sealed unsafe class Wave208TboRecordCountAndRowOrderTests : IDisposable
         File.WriteAllBytes(path, dbBytes!);
         DatabaseObject db = Recover<DatabaseObject>(Ok(Method(_engine.DefaultWorkspace, "OpenDatabase", path, false, true)));
 
-        // RIGHT JOIN ... ORDER BY remains unrecorded on both ACCDB (JoinKind) and MDB (Mdb).
-        string expectedRcCode = ext == ".mdb" ? "NotModelled.QueryRecordCount.Mdb" : "NotModelled.QueryRecordCount.JoinKind";
+        // RIGHT JOIN ... ORDER BY is eager full on both ACCDB and MDB (evidence/r-q117-dao-count-and-positions/join-union-pivot-accdb, join-union-pivot-mdb).
         SelectRecordsetObject rj = Recover<SelectRecordsetObject>(Ok(Method(
             db,
             "OpenRecordset",
             "SELECT Shareholders.Name, Holdings.NoOfShares FROM Holdings RIGHT JOIN Shareholders ON Holdings.ShareholderCode = Shareholders.Code ORDER BY Holdings.NoOfShares DESC",
             DbOpenSnapshot)));
-        AssertNotModelled(Get(rj, "RecordCount"), expectedRcCode);
+        Assert.True(Ok(Get(rj, "RecordCount")).Scalar.Int64 > 0);
         Ok(Method(rj, "Close"));
 
         // RIGHT JOIN ... ORDER BY with tied rows stays refused as NotModelled.RowOrder.
@@ -215,7 +214,7 @@ public sealed unsafe class Wave208TboRecordCountAndRowOrderTests : IDisposable
         AssertNotModelled(Method(rjTies, "GetRows", 25), "NotModelled.RowOrder");
         Ok(Method(rjTies, "Close"));
 
-        // Unrecorded MDB LEFT JOIN ... ORDER BY without WHERE stays refused as NotModelled.QueryRecordCount.Mdb.
+        // Jet 4 MDB LEFT JOIN ... ORDER BY without WHERE is eager full (evidence/r-q117-dao-count-and-positions/join-union-pivot-mdb).
         if (ext == ".mdb")
         {
             SelectRecordsetObject lj = Recover<SelectRecordsetObject>(Ok(Method(
@@ -223,7 +222,7 @@ public sealed unsafe class Wave208TboRecordCountAndRowOrderTests : IDisposable
                 "OpenRecordset",
                 "SELECT Holdings.ShareCode, Shareholders.Name FROM Holdings LEFT JOIN Shareholders ON Holdings.ShareholderCode = Shareholders.Code ORDER BY Holdings.NoOfShares DESC",
                 DbOpenSnapshot)));
-            AssertNotModelled(Get(lj, "RecordCount"), "NotModelled.QueryRecordCount.Mdb");
+            Assert.True(Ok(Get(lj, "RecordCount")).Scalar.Int64 > 0);
             Ok(Method(lj, "Close"));
         }
 

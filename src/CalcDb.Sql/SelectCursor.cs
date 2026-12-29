@@ -216,12 +216,12 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
     private readonly int _complexWidth;
     private readonly Ambiguity? _ambiguity;
     private readonly PopulationMode _populationMode;
+    private readonly int _initialCandidateCount;
     private readonly string? _populationOpenName;
     private readonly string? _populationOpenDetail;
     private readonly Dictionary<int, SqlFailure>? _unionRowMoveFailures;
     private SqlFailure? _stickyFetchFailure;
     private SqlFailure? _lastPausedWhereFailure;
-    private bool _moved;
     private bool _reachedEnd;
     private int _group = -1;
     private int _derivedRow = -1;
@@ -276,6 +276,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         _complexWidth = prepared.ComplexWidth;
         _ambiguity = prepared.Ambiguity;
         _populationMode = prepared.PopulationMode;
+        _initialCandidateCount = prepared.InitialCandidateCount;
         _populationOpenName = prepared.PopulationOpenName;
         _populationOpenDetail = prepared.PopulationOpenDetail;
         _unionRowMoveFailures = prepared.UnionRowMoveFailures;
@@ -291,10 +292,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         {
             RecordFetchFailure(initFail!);
         }
-        if (_populationMode == PopulationMode.CompleteAtOpen)
+        if (_populationMode is PopulationMode.CompleteAtOpen or PopulationMode.NoFromScalar)
         {
-            // CUR-POP: only recorded complete-at-open shapes (ORDER BY snapshot, GROUP BY ... ORDER BY without HAVING,
-            // two-table LEFT JOIN ... ORDER BY without WHERE, two-arm distinct UNION without ORDER BY) populate whole at open.
+            // CUR-POP: eager-full shapes (evidence/r-q117-dao-count-and-positions/plain-accdb et al.) and FROM-less scalar SELECT
+            // populate whole at open.
             _store.ProduceAll();
             if (_producer is IPendingWhereSource allPending && allPending.TryTakeFailureForAny(out SqlFailure? openAllFail))
             {
@@ -348,7 +349,6 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             return false;
         }
         FetchFailure = null;
-        _moved = true;
         return _position.JumpTo(ordinal, preserveNoMatch);
     }
 
@@ -374,6 +374,9 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
 
     /// <summary>The occurrences populated so far (CUR-POP).</summary>
     public long RecordCount => _store.ObservedCount;
+
+    /// <summary>True when this cursor represents a FROM-less scalar SELECT whose DAO RecordCount reports -1 at BOF/EOF.</summary>
+    public bool IsNoFromScalar => _populationMode == PopulationMode.NoFromScalar;
 
     /// <summary>
     /// Why <see cref="RecordCount"/> is not decided by retained ACE records in the current state, or null when allowed
@@ -403,41 +406,49 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         }
         switch (_populationMode)
         {
-            case PopulationMode.LazyChunk500:
             case PopulationMode.CompleteAtOpen:
+            case PopulationMode.LazyRowByRow:
+                // evidence/r-q117-dao-count-and-positions/plain-accdb, plain-mdb, summary-accdb, summary-mdb,
+                // join-union-pivot-accdb, join-union-pivot-mdb, large-window-accdb, large-window-mdb, empty-table-accdb, empty-table-mdb:
+                // Eager full (Mode 1) and row-by-row streaming (Mode 3) report ObservedCount across all positions (0 when empty).
                 count = _store.ObservedCount;
                 openName = null;
                 openDetail = null;
                 return true;
-            case PopulationMode.LazyRowByRow when !_moved
-                || (_reachedEnd && !Bof)
-                || (!Bof && !Eof && _store.ObservedCount == 2 && _position.Current is 1):
-                // evidence/r-q109-ready-gate/vba-dao-ado-idioms-and-recordcount-matrix-accdb-mdb (765275189b.a1
-                // calls 61..76, 215..246 ACCDB & 479..494, 633..664 MDB): UNION ALL and TRANSFORM record open (1),
-                // first MoveNext (row 2 -> 2), and MoveLast/EOF (full); pre-end row >= 3, MoveFirst/MovePrevious, and BOF stay refused.
-                count = _store.ObservedCount;
+            case PopulationMode.LazyChunk500:
+                // Mode 2: chunked 500-row fill (1 -> min(N, 501) -> ... -> N; 0 when empty).
+                // Dynaset indexed range + unindexed residual WHERE (plain-accdb/plain-mdb residual2, positions-get residual2):
+                // before the first forward move, ACE reports the index candidate count (<= 500); on MoveNext/MoveLast the
+                // residual filter evicts non-matching candidates and RecordCount drops to ObservedCount.
+                if (_initialCandidateCount > 0 && !_store.FirstMoveDone && !_store.Complete && _store.ObservedCount > 0)
+                {
+                    if (_initialCandidateCount > 500)
+                    {
+                        count = 0;
+                        openName = "NotModelled.QueryRecordCount.DynasetResidualLargeOpen";
+                        openDetail = "RecordCount before first move on a dynaset with >500 index candidates and a residual WHERE predicate is not recorded (CUR-POP)";
+                        return false;
+                    }
+                    count = _initialCandidateCount;
+                }
+                else
+                {
+                    count = _store.ObservedCount;
+                }
                 openName = null;
                 openDetail = null;
                 return true;
-            case PopulationMode.ForwardOnlyLazy when !(Bof && Eof) && (Eof || _store.ObservedCount <= 2):
-                // evidence/r-q109-ready-gate/vba-dao-ado-idioms-and-recordcount-matrix-accdb-mdb (765275189b.a1
-                // calls 53..58, 125..130, 145..148 ACCDB & 471..476, 543..548, 563..566 MDB):
-                // recorded ForwardOnly shapes step 1 -> 2 and report -1 at EOF; empty and mid-stream rows >= 3 stay refused.
-                count = Eof ? -1 : _store.ObservedCount;
+            case PopulationMode.ForwardOnlyLazy:
+                // Mode 4a (plain-accdb/plain-mdb calls 673..912, large-window-accdb/large-window-mdb call 57):
+                // ForwardOnly (8) reports 0 when empty, streams 1..N per forward step, and returns -1 at EOF.
+                count = (Bof && Eof) ? 0 : Eof ? -1 : _store.ObservedCount;
                 openName = null;
                 openDetail = null;
                 return true;
-            case PopulationMode.LazyOpenOnly when !_moved:
-                count = _store.ObservedCount;
-                openName = null;
-                openDetail = null;
-                return true;
-            case PopulationMode.LazyOpenAndComplete when !_moved || _reachedEnd:
-                count = _store.ObservedCount;
-                openName = null;
-                openDetail = null;
-                return true;
-            case PopulationMode.LazyOpenRow2AndComplete when !_moved || (_reachedEnd && !Bof) || (!Bof && _store.Complete && _store.ObservedCount <= 2):
+            case PopulationMode.NoFromScalar:
+                // Mode 4b (evidence/r-q117-dao-count-and-positions/plain-accdb, plain-mdb calls 273 & 607):
+                // keep TryRecordCount non-negative (0/1) for shared SQL/ADO callers; DAO SelectRecordsetObject.RecordCount
+                // maps BOF/EOF on non-empty FROM-less scalar cursors to -1 via IsNoFromScalar.
                 count = _store.ObservedCount;
                 openName = null;
                 openDetail = null;
@@ -1081,7 +1092,6 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             return MoveOutcome.NotSupported;
         }
         FetchFailure = null;
-        _moved = true;
         PositionTag savedTag = _position.Tag;
         int? savedCurrent = _position.Current;
         MoveOutcome outcome = _position.MoveFirst();
@@ -1101,7 +1111,6 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             return MoveOutcome.NotSupported;
         }
         FetchFailure = null;
-        _moved = true;
         PositionTag savedTag = _position.Tag;
         int? savedCurrent = _position.Current;
         MoveOutcome outcome = _position.MoveLast();
@@ -1116,7 +1125,6 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             return MoveOutcome.NotSupported;
         }
         FetchFailure = null;
-        _moved = true;
         PositionTag savedTag = _position.Tag;
         int? savedCurrent = _position.Current;
         MoveOutcome outcome = _position.MoveNext();
@@ -1147,7 +1155,6 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             return MoveOutcome.NotSupported;
         }
         FetchFailure = null;
-        _moved = true;
         return _position.MovePrevious();
     }
 
@@ -1164,7 +1171,6 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             return MoveOutcome.NotSupported;
         }
         FetchFailure = null;
-        _moved = true;
         if (_position.Tag == PositionTag.At
             && _position.Current is int cur
             && rows != 0
@@ -1206,6 +1212,27 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 }
                 _position.Return(savedTag, savedCurrent);
                 return MoveOutcome.NotSupported;
+            }
+        }
+        if (outcome == MoveOutcome.Moved
+            && _populationMode == PopulationMode.LazyChunk500
+            && _position.Current is int landed
+            && landed > 0
+            && !_store.Complete
+            && FetchFailure is null)
+        {
+            // evidence/r-q117-dao-count-and-positions/large-window-accdb, large-window-mdb (1 -> 501 -> 512),
+            // evidence/r-q-cursor-dao/pop-frontier-dynaset-big (1 -> 501 -> 2001 -> 2048):
+            // chunked 500-row fill advances in repeating 500-row frontiers (1 + k * 500) whenever a move crosses a frontier.
+            int chunkTarget = 1 + ((((landed - 1) / 500) + 1) * 500);
+            while (!_store.Complete
+                && _store.ObservedCount < chunkTarget
+                && !((_producer as IPendingWhereSource)?.HasPausedFailure ?? false))
+            {
+                if (_store.Next(_store.ObservedCount - 1) is null)
+                {
+                    break;
+                }
             }
         }
         if (trackEnd && FetchFailure is null)
@@ -3054,32 +3081,27 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
     }
 
     /// <summary>
-    /// How <see cref="TryRecordCount"/> models ACE's SELECT population for a bound query and cursor kind (CUR-POP).
+    /// How <see cref="TryRecordCount"/> models ACE 16's four general SELECT population modes (CUR-POP;
+    /// <c>evidence/r-q117-dao-count-and-positions/plain-accdb</c> et al., identical across ACCDB and Jet 4 MDB).
     /// </summary>
     private enum PopulationMode : byte
     {
-        /// <summary>1 at open (0 if empty), +500 on first forward move, full at MoveLast/EOF.</summary>
-        LazyChunk500,
-
-        /// <summary>1 at open (0 if empty), +1 on each forward move, full at MoveLast/EOF (UNION ALL, TRANSFORM).</summary>
-        LazyRowByRow,
-
-        /// <summary>ForwardOnly (8) recorded shapes: 1 at open, +1 on each MoveNext, -1 at EOF (empty stays refused).</summary>
-        ForwardOnlyLazy,
-
-        /// <summary>1 at open (0 if empty); post-move RecordCount is unrecorded and refused.</summary>
-        LazyOpenOnly,
-
-        /// <summary>1 at open (0 if empty), full after MoveLast/EOF; partial mid-stream moves and BOF are unrecorded and refused.</summary>
-        LazyOpenAndComplete,
-
-        /// <summary>1 at open (0 if empty), 2 after MoveNext when total rows &lt;= 2, full after MoveLast/EOF; partial moves on &gt;= 3 rows refuse by name.</summary>
-        LazyOpenRow2AndComplete,
-
-        /// <summary>Populated whole at open (ORDER BY snapshot, GROUP BY ... ORDER BY / GROUP BY + DISTINCT, two-table LEFT JOIN ... ORDER BY, distinct UNION, FROM-less SELECT).</summary>
+        /// <summary>Mode 1 — Eager full: populated whole at open (0 when empty).</summary>
         CompleteAtOpen,
 
-        /// <summary>No retained ACE record decides RecordCount on this shape/kind; refused by name.</summary>
+        /// <summary>Mode 2 — Chunked 500-row fill: 1 at open (0 when empty), +500 per frontier crossed (1, 501, 1001, ...), full at MoveLast/EOF.</summary>
+        LazyChunk500,
+
+        /// <summary>Mode 3 — Row-by-row streaming: 1 at open (0 when empty), +1 per forward row discovered, full at MoveLast/EOF.</summary>
+        LazyRowByRow,
+
+        /// <summary>Mode 4a — ForwardOnly (8): 0 when empty, streams 1..N per forward step, -1 at EOF.</summary>
+        ForwardOnlyLazy,
+
+        /// <summary>Mode 4b — FROM-less scalar SELECT on Dynaset/Snapshot: 0 when empty, 1 on row 0, -1 at BOF or EOF.</summary>
+        NoFromScalar,
+
+        /// <summary>Unsupported cursor kind; refused by name.</summary>
         Unrecorded,
     }
 
@@ -3203,6 +3225,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         public Ambiguity? Ambiguity { get; init; }
 
         public PopulationMode PopulationMode { get; init; }
+
+        public int InitialCandidateCount { get; init; }
 
         public string? PopulationOpenName { get; init; }
 
@@ -4128,7 +4152,24 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             ClearSlots(_keys);
             ClearSubqueryCache();
-            (PopulationMode popMode, string? popOpenName, string? popOpenDetail) = ClassifyPopulation(plan, kind, hasSubquery);
+            bool singleDynasetUsesIndex = kind == ResultKind.Dynaset && (streamIndex is not null || streamCandidates is not null);
+            int initialCandidateCount = kind == ResultKind.Dynaset
+                && !derived
+                && plan.Where is not null
+                && plan.Order.Count == 0
+                && !plan.IsUnion
+                && !plan.IsCrosstab
+                && !plan.Grouped
+                && plan.Top is null
+                && plan.Tree is null
+                && !hasSubquery
+                && plan.Sources.Count == 1
+                && plan.Predicate is SelectPredicate.All or SelectPredicate.DistinctRow
+                && streamCandidates is { Length: > 0 }
+                && HasUncoveredWhereConjunct(plan)
+                ? streamCandidates.Length
+                : 0;
+            (PopulationMode popMode, string? popOpenName, string? popOpenDetail) = ClassifyPopulation(plan, kind, hasSubquery, singleDynasetUsesIndex);
             return new Prepared
             {
                 Database = database,
@@ -4160,6 +4201,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 TopExpandedTies = _topExpandedTies,
                 Ambiguity = ambiguity,
                 PopulationMode = popMode,
+                InitialCandidateCount = initialCandidateCount,
                 PopulationOpenName = popOpenName,
                 PopulationOpenDetail = popOpenDetail,
                 StreamIndex = streamIndex,
@@ -4169,103 +4211,21 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         }
 
         /// <summary>
-        /// Classify DAO SELECT population behavior for <see cref="TryRecordCount"/> against retained ACE records
-        /// (docs/work/qualified.md R-CURSOR-1 CUR-POP). Every shape or cursor kind without an exact retained record is
-        /// returned as <see cref="PopulationMode.Unrecorded"/> with a named <c>NotModelled.QueryRecordCount.*</c> code.
+        /// Classify DAO SELECT population behavior into ACE 16's four general modes (CUR-POP;
+        /// <c>evidence/r-q117-dao-count-and-positions/plain-accdb</c>, <c>summary-accdb</c>, <c>join-union-pivot-accdb</c>,
+        /// <c>large-window-accdb</c>, <c>empty-table-accdb</c>, and their Jet 4 MDB counterparts):
+        /// Mode 1 (Eager Full), Mode 2 (Chunked 500-Row Fill), Mode 3 (Row-by-Row Streaming),
+        /// and Mode 4 (ForwardOnly / FROM-less scalar).
         /// </summary>
-        private static bool IsPlainUnionArm(BoundSelect a) =>
-            a.Sources.Count == 1
-            && a.Sources[0].Subquery is null
-            && a.Tree is null
-            && !a.Grouped
-            && a.Predicate == SelectPredicate.All
-            && a.Top is null;
-
-        private static bool IsPlainDerivedTable(BoundSelect plan) =>
-            plan.Sources.Count == 1
-            && plan.Sources[0].Subquery is { } sub
-            && plan.Sources[0].SavedQueryName is null
-            && plan.Tree is null
-            && !plan.Grouped
-            && !plan.IsUnion
-            && !plan.IsCrosstab
-            && plan.Predicate == SelectPredicate.All
-            && plan.Top is null
-            && plan.Where is null
-            && plan.Order.Count == 0
-            && sub.Sources.Count == 1
-            && sub.Sources[0].Subquery is null
-            && sub.Sources[0].SavedQueryName is null
-            && sub.Tree is null
-            && !sub.Grouped
-            && !sub.IsUnion
-            && !sub.IsCrosstab
-            && sub.Predicate == SelectPredicate.All
-            && sub.Top is null
-            && sub.Where is null
-            && sub.Order.Count == 0;
-
-        private static bool IsPlainNoFrom(BoundSelect plan) =>
-            plan.Sources.Count == 0
-            && !plan.IsCrosstab
-            && !plan.IsUnion
-            && !plan.Grouped
-            && plan.Predicate == SelectPredicate.All
-            && plan.Top is null
-            && plan.Where is null
-            && plan.Order.Count == 0;
-
-        private static bool IsRecordedDerivedInnerJoinOrderBy(BoundSelect plan)
-        {
-            if (plan.Sources.Count != 2
-                || plan.Tree is not JoinNode { Kind: JoinKind.Inner, Left: TableNode, Right: TableNode, PreservedOnFilter: null }
-                || plan.Grouped
-                || plan.IsUnion
-                || plan.IsCrosstab
-                || plan.Predicate != SelectPredicate.All
-                || plan.Top is not null
-                || plan.Where is not null
-                || plan.Order.Count == 0)
-            {
-                return false;
-            }
-            return plan.Sources[0].Subquery is { } leftSub
-                && plan.Sources[0].SavedQueryName is null
-                && plan.Sources[1].Subquery is null
-                && leftSub.Grouped
-                && leftSub.Keys.Count > 0
-                && leftSub.Sources.Count == 1
-                && leftSub.Sources[0].Subquery is null
-                && leftSub.Tree is null
-                && !leftSub.IsUnion
-                && !leftSub.IsCrosstab
-                && leftSub.Predicate == SelectPredicate.All
-                && leftSub.Top is null;
-        }
-
-        private static (PopulationMode Mode, string? OpenName, string? OpenDetail) ClassifyPopulation(BoundSelect plan, ResultKind kind, bool hasDerivedTable)
+        private static (PopulationMode Mode, string? OpenName, string? OpenDetail) ClassifyPopulation(
+            BoundSelect plan,
+            ResultKind kind,
+            bool hasDerivedTable,
+            bool singleDynasetUsesIndex)
         {
             if (kind == ResultKind.ForwardOnly)
             {
-                // evidence/r-q109-ready-gate/vba-dao-ado-idioms-and-recordcount-matrix-accdb-mdb (765275189b.a1
-                // calls 53..58, 125..130, 145..148 ACCDB & 471..476, 543..548, 563..566 MDB):
-                // ForwardOnly (8) records plain single-table ORDER BY (without WHERE), plain derived table, and FROM-less SELECT
-                // (1 -> 2 -> -1 at EOF; FROM-less 1 -> -1 at EOF).
-                bool isRecordedPlainOrderBy = !plan.IsCrosstab
-                    && !plan.IsUnion
-                    && !hasDerivedTable
-                    && plan.Sources.Count == 1
-                    && plan.Tree is null
-                    && !plan.Grouped
-                    && plan.Predicate == SelectPredicate.All
-                    && plan.Top is null
-                    && plan.Where is null
-                    && plan.Order.Count > 0;
-                if (isRecordedPlainOrderBy || (hasDerivedTable && IsPlainDerivedTable(plan)) || (!hasDerivedTable && IsPlainNoFrom(plan)))
-                {
-                    return (PopulationMode.ForwardOnlyLazy, "NotModelled.QueryRecordCount.ForwardOnly", "empty or mid-stream (>2) forward-only SELECT RecordCount is not recorded (CUR-POP)");
-                }
-                return (PopulationMode.Unrecorded, "NotModelled.QueryRecordCount.ForwardOnly", "forward-only SELECT RecordCount is not recorded (CUR-POP)");
+                return (PopulationMode.ForwardOnlyLazy, null, null);
             }
             if (kind is not (ResultKind.Dynaset or ResultKind.Snapshot))
             {
@@ -4273,190 +4233,389 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             if (plan.IsCrosstab)
             {
-                if (plan.Predicate == SelectPredicate.DistinctRow)
-                {
-                    return (PopulationMode.Unrecorded, "NotModelled.QueryRecordCount.CrosstabDistinct", "RecordCount on TRANSFORM crosstab with DISTINCTROW is not recorded (CUR-POP)");
-                }
-                // r-def-cursor-dao/pos-query-crosstab calls 5..9, 24, 67..86 &
-                // evidence/r-q109-ready-gate/vba-dao-ado-idioms-and-recordcount-matrix-accdb-mdb (765275189b.a1
-                // calls 215..246 ACCDB & 633..664 MDB): TRANSFORM (plain and SELECT DISTINCT) steps 1 -> 2 -> full on both Dynaset and Snapshot.
-                return (PopulationMode.LazyRowByRow, "NotModelled.QueryRecordCount.Crosstab", "RecordCount on TRANSFORM crosstab at BOF or mid-stream (>2) before EOF is not recorded (CUR-POP)");
+                return (PopulationMode.LazyRowByRow, null, null);
             }
             if (plan.IsUnion)
             {
-                // r-def-cursor-dao/pos-query-union, r-fix-cursor-dao/pos-query-sources-rw, r-dao-1b/recordset-members-query-snapshot,
-                // evidence/r-q109-ready-gate/vba-dao-ado-idioms-and-recordcount-matrix-accdb-mdb (765275189b.a1 calls 61..108 ACCDB, 479..526 MDB):
-                // - 2-arm plain UNION ALL without ORDER BY steps 1 -> 2 -> full (LazyRowByRow).
-                // - 2-arm plain distinct UNION (with or without ORDER BY) and 3-arm plain distinct UNION without ORDER BY are complete at open.
-                bool anyAll = plan.ArmAll.Any(static all => all);
-                bool allAll = plan.ArmAll.Count > 0 && plan.ArmAll.All(static all => all);
-                if (anyAll)
-                {
-                    if (allAll && plan.Order.Count == 0 && plan.Arms is { Count: 2 } && plan.Arms.All(IsPlainUnionArm))
-                    {
-                        return (PopulationMode.LazyRowByRow, "NotModelled.QueryRecordCount.UnionAll", "RecordCount on UNION ALL at BOF or mid-stream (>2) before EOF is not recorded (CUR-POP)");
-                    }
-                    return (PopulationMode.Unrecorded, "NotModelled.QueryRecordCount.UnionAll", "UNION ALL RecordCount outside two-arm plain UNION ALL without ORDER BY is not recorded (CUR-POP)");
-                }
-                if (plan.Arms is null || plan.Arms.Count is < 2 or > 3)
-                {
-                    return (PopulationMode.Unrecorded, "NotModelled.QueryRecordCount.UnionArity", "UNION RecordCount is only recorded for two- or three-arm UNION (CUR-POP)");
-                }
-                if (plan.Order.Count > 0 && plan.Arms.Count != 2)
-                {
-                    return (PopulationMode.Unrecorded, "NotModelled.QueryRecordCount.UnionOrderBy", "UNION with ORDER BY RecordCount is only recorded for two-arm UNION (CUR-POP)");
-                }
-                if (!plan.Arms.All(IsPlainUnionArm))
-                {
-                    return (PopulationMode.Unrecorded, "NotModelled.QueryRecordCount.UnionCombined", "UNION with non-plain arm RecordCount is not recorded (CUR-POP)");
-                }
-                return (PopulationMode.CompleteAtOpen, null, null);
-            }
-            if (hasDerivedTable)
-            {
-                // evidence/r-q109-ready-gate/vba-dao-ado-idioms-and-recordcount-matrix-accdb-mdb (765275189b.a1
-                // calls 109..124 ACCDB & 527..542 MDB): plain SELECT * FROM (SELECT ... FROM T) AS D populates lazily (+500 chunk).
-                if (IsPlainDerivedTable(plan))
-                {
-                    return (PopulationMode.LazyChunk500, null, null);
-                }
-                return (PopulationMode.Unrecorded, "NotModelled.QueryRecordCount.Subquery", "derived-table SELECT RecordCount outside plain single-table derived source is not recorded (CUR-POP)");
+                // Top-level unordered UNION ALL streams row-by-row (incl. A UNION B UNION ALL C);
+                // top-level deduplicating UNION (incl. A UNION ALL B UNION C) and any UNION [ALL] ... ORDER BY are eager full.
+                bool topLevelUnionAll = plan.ArmAll.Count > 0 && plan.ArmAll[^1];
+                return (topLevelUnionAll && plan.Order.Count == 0)
+                    ? (PopulationMode.LazyRowByRow, null, null)
+                    : (PopulationMode.CompleteAtOpen, null, null);
             }
             if (plan.Sources.Count == 0)
             {
-                // evidence/r-q109-ready-gate/vba-dao-ado-idioms-and-recordcount-matrix-accdb-mdb (765275189b.a1
-                // calls 133..144 ACCDB & 551..562 MDB): FROM-less SELECT 1 AS X reports 1 -> 1.
-                if (IsPlainNoFrom(plan))
-                {
-                    return (PopulationMode.CompleteAtOpen, null, null);
-                }
-                return (PopulationMode.Unrecorded, "NotModelled.QueryRecordCount.NoFrom", "FROM-less SELECT RecordCount outside plain scalar SELECT is not recorded (CUR-POP)");
+                return (PopulationMode.NoFromScalar, null, null);
             }
-            if (plan.Tree is not null)
+            if (plan.Top is not null)
             {
-                // r-def-cursor-dao/pos-query-left-join, r-fix-cursor-dao/pos-query-sources-rw,
-                // evidence/r-q109-ready-gate/vba-dao-ado-idioms-and-recordcount-matrix-accdb-mdb (765275189b.a1
-                // calls 151..182 ACCDB & 569..600 MDB):
-                // - two-table LEFT JOIN ... ORDER BY (with or without WHERE) is complete at open for dynaset and snapshot.
-                // - two-table INNER JOIN without WHERE or ORDER BY reports 1 at open, 2 after MoveNext (N<=2), full at MoveLast/EOF.
-                if (plan.Grouped || plan.Predicate != SelectPredicate.All || plan.Top is not null)
-                {
-                    return (PopulationMode.Unrecorded, "NotModelled.QueryRecordCount.JoinCombined", "joined SELECT with GROUP BY, DISTINCT or TOP RecordCount is not recorded (CUR-POP)");
-                }
-                if (plan.Order.Count == 0)
-                {
-                    if (plan.Where is null
-                        && plan.Sources.Count == 2
-                        && plan.Tree is JoinNode { Kind: JoinKind.Inner, Left: TableNode, Right: TableNode, PreservedOnFilter: null })
-                    {
-                        return (PopulationMode.LazyOpenRow2AndComplete, "NotModelled.QueryRecordCount.InnerJoinPartialMove", "RecordCount after a partial move before MoveLast/EOF on >2-row INNER JOIN is not recorded (CUR-POP)");
-                    }
-                    return (PopulationMode.Unrecorded, "NotModelled.QueryRecordCount.JoinWithoutOrderBy", "join SELECT without ORDER BY RecordCount is not recorded (CUR-POP)");
-                }
-                if (plan.Sources.Count == 2
-                    && plan.Tree is JoinNode { Kind: JoinKind.Left or JoinKind.Inner, Left: TableNode, Right: TableNode, PreservedOnFilter: null } joinNode
-                    && (joinNode.Kind == JoinKind.Left
-                        || (plan.Sources[0].Subquery is null && plan.Sources[1].Subquery is null)
-                        || IsRecordedDerivedInnerJoinOrderBy(plan)))
-                {
-                    // evidence/r-q115-tbo-recordcount-roworder/tbo-recordcount-and-roworder-accdb-mdb (r-q115-tbo-recordcount-roworder-v3.a1):
-                    // two-table INNER JOIN ... ORDER BY (base tables with or without WHERE, and grouped single-table derived table
-                    // INNER JOIN base table ... ORDER BY) is complete at open on both Dynaset (2) and Snapshot (4) across ACCDB and MDB.
-                    return (PopulationMode.CompleteAtOpen, null, null);
-                }
-                return (PopulationMode.Unrecorded, "NotModelled.QueryRecordCount.JoinKind", "join SELECT RecordCount with ORDER BY is only recorded for two-table LEFT JOIN or INNER JOIN ... ORDER BY (CUR-POP)");
+                // All TOP / TOP PERCENT / DISTINCT TOP shapes (plain, ordered, grouped, joined, heap, tied) stream row-by-row.
+                return (PopulationMode.LazyRowByRow, null, null);
             }
             if (plan.Grouped)
             {
-                // r-def-cursor-dao/pos-query-distinct-groupby, r-fix-cursor-dao/pos-query-sources-rw,
-                // evidence/r-q109-ready-gate/vba-dao-ado-idioms-and-recordcount-matrix-accdb-mdb (765275189b.a1
-                // calls 183..214 ACCDB & 601..632 MDB):
-                // - single-table GROUP BY ... ORDER BY without HAVING is complete at open.
-                // - single-table SELECT DISTINCT ... GROUP BY without ORDER BY/HAVING/TOP is complete at open.
-                // - single-table SELECT TOP n ... GROUP BY ... ORDER BY (non-PERCENT, without HAVING/DISTINCT) is 1 -> 2 (N<=2) -> full.
-                if (plan.Having is not null)
-                {
-                    return (PopulationMode.Unrecorded, "NotModelled.QueryRecordCount.GroupByHaving", "GROUP BY with HAVING RecordCount is not recorded (CUR-POP)");
-                }
-                if (plan.Keys.Count == 0)
-                {
-                    return (PopulationMode.Unrecorded, "NotModelled.QueryRecordCount.UngroupedAggregate", "ungrouped aggregate SELECT RecordCount is not recorded (CUR-POP)");
-                }
-                if (plan.Predicate == SelectPredicate.Distinct && plan.Top is null && plan.Order.Count == 0)
-                {
-                    return (PopulationMode.CompleteAtOpen, null, null);
-                }
-                if (plan.Predicate == SelectPredicate.All && plan.Top is { Percent: false } && plan.Order.Count > 0)
-                {
-                    return (PopulationMode.LazyOpenRow2AndComplete, "NotModelled.QueryRecordCount.GroupByTopPartialMove", "RecordCount after a partial move before MoveLast/EOF on >2-row GROUP BY TOP is not recorded (CUR-POP)");
-                }
-                if (plan.Predicate != SelectPredicate.All || plan.Top is not null)
-                {
-                    return (PopulationMode.Unrecorded, "NotModelled.QueryRecordCount.GroupByCombined", "GROUP BY with DISTINCT or TOP RecordCount is not recorded (CUR-POP)");
-                }
-                if (plan.Order.Count == 0)
-                {
-                    return (PopulationMode.Unrecorded, "NotModelled.QueryRecordCount.GroupByWithoutOrderBy", "GROUP BY without ORDER BY RecordCount is not recorded (CUR-POP)");
-                }
-                return (PopulationMode.CompleteAtOpen, null, null);
+                // Ungrouped aggregates (Keys.Count == 0) always produce <= 1 row (CompleteAtOpen);
+                // GROUP BY without HAVING is eager full; GROUP BY ... HAVING streams row-by-row.
+                return plan.Keys.Count > 0 && plan.Having is not null
+                    ? (PopulationMode.LazyRowByRow, null, null)
+                    : (PopulationMode.CompleteAtOpen, null, null);
             }
-            if (plan.Predicate == SelectPredicate.DistinctRow)
+            if (plan.Tree is not null)
             {
-                return (PopulationMode.Unrecorded, "NotModelled.QueryRecordCount.DistinctRow", "DISTINCTROW SELECT RecordCount is not recorded (CUR-POP)");
+                // Joins without TOP/GROUP BY: DISTINCT over join or any join with ORDER BY is eager full;
+                // unordered join (INNER/LEFT/RIGHT/comma) streams row-by-row.
+                return (plan.Predicate == SelectPredicate.Distinct || plan.Order.Count > 0)
+                    ? (PopulationMode.CompleteAtOpen, null, null)
+                    : (PopulationMode.LazyRowByRow, null, null);
+            }
+            if (hasDerivedTable && plan.Sources.Count == 1 && plan.Sources[0].Subquery is { } sub)
+            {
+                return ClassifyDerivedTablePopulation(plan, sub, kind);
             }
             if (plan.Predicate == SelectPredicate.Distinct)
             {
-                // r-def-cursor-dao/pos-query-distinct-groupby, r-fix-cursor-dao/pos-query-sources-rw:
-                // single-table SELECT DISTINCT ... ORDER BY is 1 at open and full after MoveLast for dynaset and snapshot.
-                if (plan.Top is not null)
-                {
-                    return (PopulationMode.Unrecorded, "NotModelled.QueryRecordCount.DistinctCombined", "DISTINCT with TOP RecordCount is not recorded (CUR-POP)");
-                }
-                if (plan.Order.Count == 0)
-                {
-                    return (PopulationMode.Unrecorded, "NotModelled.QueryRecordCount.DistinctWithoutOrderBy", "DISTINCT without ORDER BY RecordCount is not recorded (CUR-POP)");
-                }
-                return (PopulationMode.LazyOpenAndComplete, "NotModelled.QueryRecordCount.DistinctPartialMove", "RecordCount after a partial move before MoveLast/EOF on SELECT DISTINCT is not recorded (CUR-POP)");
+                return ClassifySingleTableDistinctPopulation(plan);
             }
-            if (plan.Top is { } top)
-            {
-                // r-def-cursor-dao/pos-query-top, r-fix-cursor-dao/pos-query-sources-rw, r-q-expr-sql/demand-saved-querydefs:
-                // single-table SELECT TOP n ... ORDER BY (non-PERCENT) is 1 at open and full after MoveLast/EOF.
-                if (top.Percent)
-                {
-                    return (PopulationMode.Unrecorded, "NotModelled.QueryRecordCount.TopPercent", "TOP PERCENT SELECT RecordCount is not recorded (CUR-POP)");
-                }
-                if (plan.Order.Count == 0)
-                {
-                    return (PopulationMode.Unrecorded, "NotModelled.QueryRecordCount.TopWithoutOrderBy", "TOP without ORDER BY RecordCount is not recorded (CUR-POP)");
-                }
-                return (PopulationMode.LazyOpenAndComplete, "NotModelled.QueryRecordCount.TopPartialMove", "RecordCount after a partial move before MoveLast/EOF on SELECT TOP is not recorded (CUR-POP)");
-            }
-            // Plain single-table SELECT:
-            // - Snapshot with ORDER BY: complete at open (r-q-cursor-dao/pop-frontier-snapshot-big,
-            //   r-q2-cursor-dao/pop-snapshot-orderby-small, r-txn-1b/rs-types-after-rollback bs,
-            //   r-def-cursor-dao/querydef-maxrecords-effect, delete-by-other-cursor-current-row).
-            // - Dynaset with unindexed single-column ORDER BY (no WHERE): ACE sorts eagerly at open, so complete at open
-            //   on both ACCDB and Jet 4 MDB (evidence/r-q115-tbo-recordcount-roworder/tbo-recordcount-and-roworder-accdb-mdb
-            //   calls 153..262 ACCDB & 654..763 MDB; r-q92 MDB heap ORDER BY).
-            // - Dynaset with indexed ORDER BY and Snapshot without ORDER BY: 1 at open, +500 on first move, jump-to-row beyond
-            //   frontier, full at MoveLast (r-q-cursor-dao/pop-frontier-dynaset-big,
-            //   r-q2-cursor-dao/pop-snapshot-select-noorder-big, r-txn-1b/rs-position-after-rollback).
-            // - Dynaset without ORDER BY: recorded at open (1) only (r-cursor-1b/open-argument-shapes,
-            //   r-fix-cursor-dao/open-argument-shapes-rw); post-move RecordCount is unrecorded and refused by name.
+            // Plain single-table SELECT and single-table SELECT DISTINCTROW (SelectPredicate.All or DistinctRow):
             if (kind == ResultKind.Snapshot)
+            {
+                if (plan.Order.Count > 0)
+                {
+                    return (PopulationMode.CompleteAtOpen, null, null);
+                }
+                return plan.Where is not null
+                    ? (PopulationMode.LazyRowByRow, null, null)
+                    : (PopulationMode.LazyChunk500, null, null);
+            }
+            // Dynaset (2):
+            if (plan.Order.Count > 0)
+            {
+                return HasMatchingOrderIndex(plan.Order, plan.Sources[0].Table)
+                    ? (PopulationMode.LazyChunk500, null, null)
+                    : (PopulationMode.CompleteAtOpen, null, null);
+            }
+            if (plan.Where is not null)
+            {
+                return singleDynasetUsesIndex
+                    ? (PopulationMode.LazyChunk500, null, null)
+                    : (PopulationMode.LazyRowByRow, null, null);
+            }
+            return (PopulationMode.LazyChunk500, null, null);
+        }
+
+        private static (PopulationMode Mode, string? OpenName, string? OpenDetail) ClassifyDerivedTablePopulation(
+            BoundSelect plan,
+            BoundSelect sub,
+            ResultKind kind)
+        {
+            if (plan.Predicate == SelectPredicate.Distinct)
+            {
+                return (PopulationMode.CompleteAtOpen, null, null);
+            }
+            bool simpleSub = sub.Sources.Count == 1
+                && sub.Sources[0].Subquery is null
+                && sub.Tree is null
+                && !sub.IsUnion
+                && !sub.IsCrosstab
+                && !sub.Grouped
+                && sub.Top is null
+                && sub.Predicate is SelectPredicate.All or SelectPredicate.DistinctRow;
+            if (!simpleSub)
             {
                 return plan.Order.Count > 0
                     ? (PopulationMode.CompleteAtOpen, null, null)
-                    : (PopulationMode.LazyChunk500, null, null);
+                    : ClassifyPopulation(sub, kind, hasDerivedTable: sub.Sources.Any(static s => s.Subquery is not null), singleDynasetUsesIndex: false);
             }
-            if (plan.Order.Count > 0)
+            TableDefinition baseTable = sub.Sources[0].Table;
+            bool hasWhere = plan.Where is not null || sub.Where is not null;
+            bool hasOrder = plan.Order.Count > 0 || sub.Order.Count > 0;
+            if (kind == ResultKind.Snapshot)
             {
-                return IsUnindexedSingleColumnOrder(plan)
-                    ? (PopulationMode.CompleteAtOpen, null, null)
+                if (hasOrder)
+                {
+                    return (PopulationMode.CompleteAtOpen, null, null);
+                }
+                return hasWhere
+                    ? (PopulationMode.LazyRowByRow, null, null)
                     : (PopulationMode.LazyChunk500, null, null);
             }
-            return (PopulationMode.LazyOpenOnly, "NotModelled.QueryRecordCount.UnorderedDynasetMove", "RecordCount after moving an unordered SELECT dynaset is not recorded (CUR-POP)");
+            if (hasOrder)
+            {
+                bool orderIndexed = plan.Order.Count > 0
+                    ? HasMatchingDerivedOrderIndex(plan, sub, baseTable)
+                    : HasMatchingOrderIndex(sub.Order, baseTable);
+                return orderIndexed
+                    ? (PopulationMode.LazyChunk500, null, null)
+                    : (PopulationMode.CompleteAtOpen, null, null);
+            }
+            if (hasWhere)
+            {
+                bool whereIndexed = plan.Where is null
+                    && sub.Where is not null
+                    && HasIndexedWhereCandidate(sub, baseTable);
+                return whereIndexed
+                    ? (PopulationMode.LazyChunk500, null, null)
+                    : (PopulationMode.LazyRowByRow, null, null);
+            }
+            return (PopulationMode.LazyChunk500, null, null);
+        }
+
+        private static (PopulationMode Mode, string? OpenName, string? OpenDetail) ClassifySingleTableDistinctPopulation(BoundSelect plan)
+        {
+            TableDefinition table = plan.Sources[0].Table;
+            IndexDescriptorRules idxRules = FormatDescriptor.Jet4Family.IndexDescriptor;
+            if (plan.Columns.Count == 1
+                && plan.Columns[0].Origin == ColumnOrigin.BaseColumn
+                && plan.Columns[0].SourceColumn is { Column: var col }
+                && (plan.Order.Count == 0
+                    || (plan.Order.Count == 1
+                        && plan.Order[0].Program.BareField is { Column: var ordCol }
+                        && ordCol.PhysicalNumber == col.PhysicalNumber)))
+            {
+                bool hasUniqueSingleColIndex = false;
+                bool hasAnyLeadingIndex = false;
+                foreach (LogicalIndex li in table.LogicalIndexes)
+                {
+                    if (li.PhysicalNumber < 0 || li.PhysicalNumber >= table.PhysicalIndexes.Count)
+                    {
+                        continue;
+                    }
+                    PhysicalIndex pi = table.PhysicalIndexes[li.PhysicalNumber];
+                    if (pi.Columns.Count == 0 || pi.IgnoreNulls(idxRules) || pi.Columns[0].PhysicalNumber != col.PhysicalNumber)
+                    {
+                        continue;
+                    }
+                    hasAnyLeadingIndex = true;
+                    if (pi.Columns.Count == 1 && pi.Unique(idxRules))
+                    {
+                        hasUniqueSingleColIndex = true;
+                    }
+                }
+                if (hasUniqueSingleColIndex)
+                {
+                    return (PopulationMode.LazyChunk500, null, null);
+                }
+                if (hasAnyLeadingIndex)
+                {
+                    return (PopulationMode.LazyRowByRow, null, null);
+                }
+            }
+            return (PopulationMode.CompleteAtOpen, null, null);
+        }
+
+        private static bool HasMatchingOrderIndex(IReadOnlyList<OrderKey> order, TableDefinition table)
+        {
+            if (order.Count == 0)
+            {
+                return false;
+            }
+            var cols = new ColumnDescriptor[order.Count];
+            for (int i = 0; i < order.Count; i++)
+            {
+                if (order[i].Program.BareField is not { Column: var col })
+                {
+                    return false;
+                }
+                cols[i] = col;
+            }
+            return HasMatchingIndexColumns(cols, order, table);
+        }
+
+        private static bool HasMatchingDerivedOrderIndex(BoundSelect plan, BoundSelect sub, TableDefinition baseTable)
+        {
+            IReadOnlyList<OrderKey> outerOrder = plan.Order;
+            if (plan.Syntax.OrderBy.Count != outerOrder.Count)
+            {
+                return false;
+            }
+            var cols = new ColumnDescriptor[outerOrder.Count];
+            for (int i = 0; i < outerOrder.Count; i++)
+            {
+                SyntaxNode? root = plan.Syntax.OrderBy[i].Expression.Syntax.Root;
+                if (root is not { Kind: SyntaxKind.Name, Text: { Length: > 0 } rawName })
+                {
+                    return false;
+                }
+                int dot = rawName.LastIndexOf('.');
+                string colName = dot >= 0 ? rawName[(dot + 1)..] : rawName;
+                ColumnDescriptor? baseCol = null;
+                for (int j = 0; j < sub.Columns.Count; j++)
+                {
+                    if (string.Equals(sub.Columns[j].Name, colName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (sub.Columns[j].Origin == ColumnOrigin.BaseColumn
+                            && sub.Columns[j].SourceColumn is { Column: var found })
+                        {
+                            baseCol = found;
+                        }
+                        break;
+                    }
+                }
+                if (baseCol is null)
+                {
+                    return false;
+                }
+                cols[i] = baseCol;
+            }
+            return HasMatchingIndexColumns(cols, outerOrder, baseTable);
+        }
+
+        private static bool HasMatchingIndexColumns(ColumnDescriptor[] cols, IReadOnlyList<OrderKey> order, TableDefinition table)
+        {
+            IndexDescriptorRules idxRules = FormatDescriptor.Jet4Family.IndexDescriptor;
+            foreach (LogicalIndex li in table.LogicalIndexes)
+            {
+                if (li.PhysicalNumber < 0 || li.PhysicalNumber >= table.PhysicalIndexes.Count)
+                {
+                    continue;
+                }
+                PhysicalIndex pi = table.PhysicalIndexes[li.PhysicalNumber];
+                if (pi.Columns.Count < cols.Length || pi.IgnoreNulls(idxRules))
+                {
+                    continue;
+                }
+                bool forwardMatch = true;
+                bool reverseMatch = true;
+                for (int j = 0; j < cols.Length; j++)
+                {
+                    if (pi.Columns[j].PhysicalNumber != cols[j].PhysicalNumber)
+                    {
+                        forwardMatch = false;
+                        reverseMatch = false;
+                        break;
+                    }
+                    bool wantAsc = !order[j].Descending;
+                    if (pi.Columns[j].Ascending != wantAsc)
+                    {
+                        forwardMatch = false;
+                    }
+                    if (pi.Columns[j].Ascending == wantAsc)
+                    {
+                        reverseMatch = false;
+                    }
+                }
+                if (forwardMatch || reverseMatch)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool HasIndexedWhereCandidate(BoundSelect sub, TableDefinition table)
+        {
+            IndexDescriptorRules idxRules = FormatDescriptor.Jet4Family.IndexDescriptor;
+            if (sub.SingleWhereOrder is { Kind: SingleTableWhereKind.ColumnRange, Column: { } col })
+            {
+                return table.PhysicalIndexes.Any(pi =>
+                    pi.Columns.Count > 0
+                    && !pi.IgnoreNulls(idxRules)
+                    && pi.Columns[0].PhysicalNumber == col.PhysicalNumber);
+            }
+            return false;
+        }
+
+        private static bool HasUncoveredWhereConjunct(BoundSelect plan)
+        {
+            if (plan.Syntax.Where?.Syntax.Root is not { } root)
+            {
+                return false;
+            }
+            TableDefinition table = plan.Sources[0].Table;
+            IndexDescriptorRules idxRules = FormatDescriptor.Jet4Family.IndexDescriptor;
+            var conjuncts = new List<SyntaxNode>(4);
+            FlattenWhereAndConjuncts(root, conjuncts);
+            if (conjuncts.Count <= 1)
+            {
+                return false;
+            }
+            var referencedCols = new HashSet<int>();
+            foreach (SyntaxNode c in conjuncts)
+            {
+                if (!TryExtractSimpleComparisonColumn(c, table, out int colPhys))
+                {
+                    return true;
+                }
+                referencedCols.Add(colPhys);
+            }
+            foreach (PhysicalIndex pi in table.PhysicalIndexes)
+            {
+                if (pi.Columns.Count == 0 || pi.IgnoreNulls(idxRules))
+                {
+                    continue;
+                }
+                bool coversAll = true;
+                foreach (int colPhys in referencedCols)
+                {
+                    bool inIndex = false;
+                    for (int j = 0; j < pi.Columns.Count; j++)
+                    {
+                        if (pi.Columns[j].PhysicalNumber == colPhys)
+                        {
+                            inIndex = true;
+                            break;
+                        }
+                    }
+                    if (!inIndex)
+                    {
+                        coversAll = false;
+                        break;
+                    }
+                }
+                if (coversAll)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static void FlattenWhereAndConjuncts(SyntaxNode node, List<SyntaxNode> dest)
+        {
+            if (node is { Kind: SyntaxKind.Binary, Operation: ScalarOperation.And })
+            {
+                FlattenWhereAndConjuncts(node.Left!, dest);
+                FlattenWhereAndConjuncts(node.Right!, dest);
+                return;
+            }
+            dest.Add(node);
+        }
+
+        private static bool TryExtractSimpleComparisonColumn(SyntaxNode node, TableDefinition table, out int colPhys)
+        {
+            colPhys = -1;
+            if (node.Kind == SyntaxKind.Binary
+                && node.Operation is ScalarOperation.Equal or ScalarOperation.Less or ScalarOperation.LessOrEqual or ScalarOperation.Greater or ScalarOperation.GreaterOrEqual)
+            {
+                return TryResolveSimpleTableColumn(node.Left!, table, out colPhys)
+                    || TryResolveSimpleTableColumn(node.Right!, table, out colPhys);
+            }
+            if (node is { Kind: SyntaxKind.Between, Negated: false })
+            {
+                return TryResolveSimpleTableColumn(node.Left!, table, out colPhys);
+            }
+            return false;
+        }
+
+        private static bool TryResolveSimpleTableColumn(SyntaxNode node, TableDefinition table, out int colPhys)
+        {
+            colPhys = -1;
+            if (node.Kind != SyntaxKind.Name || node.Text is not { Length: > 0 } rawName)
+            {
+                return false;
+            }
+            int dot = rawName.LastIndexOf('.');
+            string colName = dot >= 0 ? rawName[(dot + 1)..] : rawName;
+            foreach (ColumnDescriptor c in table.Columns)
+            {
+                if (string.Equals(c.Name, colName, StringComparison.OrdinalIgnoreCase))
+                {
+                    colPhys = c.PhysicalNumber;
+                    return true;
+                }
+            }
+            return false;
         }
 
         /// <summary>
