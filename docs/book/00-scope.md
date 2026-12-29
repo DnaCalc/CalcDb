@@ -1,6 +1,6 @@
 # Scope and context
 
-Book **v1.2.1** · 2026-12-28 · [Release record](00-book-release.md).
+Book **v1.3** · 2026-12-29 · [Release record](00-book-release.md).
 
 This preamble states the book's current scope. The source and decision provenance is in [A-01](A-01-sources.md); the detailed requirement map is in [I-16](I-16-development.md). Later owner decisions govern any conflict with an earlier input.
 

@@ -1,6 +1,6 @@
 # II-03. VFS, pager and page cache
 
-Book **v1.2.1** · 2026-12-28 · [Release record](00-book-release.md).
+Book **v1.3** · 2026-12-29 · [Release record](00-book-release.md).
 
 The recommended implementation is a bounded pool of stable, immutable page images above buffered, explicitly positioned I/O. Each Workspace/Connection locker owns separate mutable images and accepted deltas; several such overlays may coexist. Native page references determine what to fetch; a visibility resolver determines which image may satisfy the fetch. The pager never writes an uncommitted image to the database merely to evict it. It executes the transaction coordinator's ordered native write program.
 
@@ -14,7 +14,7 @@ Qualification uses the [common terminology](book-record.md#terminology). The nat
 
 ### 1.1 Geometry and bootstrap
 
-Use **4,096 bytes per page** for the Jet 4 profile and the inspected ACE-family profiles. Number pages from zero. Page 17 therefore occupies `[0x00011000, 0x00012000)`. The number in a native page reference is not a byte offset, a frame number or a pointer. Every conversion uses checked arithmetic and the selected file profile's limits. On native `.accdb`, ACE 16's observed hard extent ceiling is `524,287` pages (`2,147,479,552` bytes = `2 GiB - 4 KiB`; `DAO 3049`, `evidence/r-large-1/lfm-limit-and-page1-accdb/`); the opt-in `64 GiB` Large-File Mode extension (UsageMap relocation, Page 0 `0x80` seal, `MSysDb.LvProp` `"CalcDbLargeMode"`) is specified separately in Extension Addendum [A-04](A-04-large-file-mode.md).[^format]
+Use **4,096 bytes per page** for the Jet 4 profile and the inspected ACE-family profiles. Number pages from zero. Page 17 therefore occupies `[0x00011000, 0x00012000)`. The number in a native page reference is not a byte offset, a frame number or a pointer. Every conversion uses checked arithmetic and the selected file profile's limits. On native `.accdb`, ACE 16's observed hard extent ceiling is `524,287` pages (`2,147,479,552` bytes = `2 GiB - 4 KiB`; `DAO 3049`, `evidence/r-large-1/lfm-limit-and-page1-accdb/`); the opt-in `64 GiB` Large-File Mode extension (UsageMap relocation, Page 0 `0x80` seal, `MSysDb.LvProp` `"CalcDbLargeFile"`) is specified separately in Extension Addendum [A-04](A-04-large-file-mode.md).[^format]
 
 Bootstrap has no validated page size yet. Read a bounded header prefix through the byte-oriented VFS, identify the admitted signature and complete format/version fields, then obtain the full page using the selected descriptor. The inspected reference places the format code at byte 20; CalcDb's probe reads at least bytes 0–23 so adjacent version bytes cannot be silently ignored. Do not select a disk format from the installed ACEDAO.DLL version or the filename extension. An Office 2016-family engine can open several native formats. R-FMT-1 supplies the accepted signatures, version combinations, feature restrictions and malformed-header outcomes; an unfamiliar combination is not silently treated as Jet 4.[^format]
 

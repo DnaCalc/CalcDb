@@ -1,6 +1,6 @@
 # II-02. Values, strings and ownership algorithms
 
-Book **v1.2.1** · 2026-12-28 · [Release record](00-book-release.md).
+Book **v1.3** · 2026-12-29 · [Release record](00-book-release.md).
 
 This chapter specifies the value and ownership algorithms for peer **C#/.NET 11** and **Rust** implementations. It develops **RQ-VAL-01**, **RQ-VAL-03** and **RQ-TYPE-01**, and supports **RQ-COM-01**, **RQ-PORT-03** and the shared semantics required by **RQ-VAL-02**. Its binding contracts are **K-VALUE**, **K-STRING**, **K-PAGE**, **K-ADMISSION**, **K-THREAD**, **K-ERROR** and **K-EXPR**. By v1.2.1, Windows x64 layout, BSTR/SAFEARRAY/VARIANT behavior, `DATETIME2` (`RQ-TYPE-01`), `R-STRING-1`, SSE2 transcendental bit patterns, and the 7-LCID `oleaut32.dll` locale corpus (`evidence/r-oleaut-locale-corpus/`) are empirically verified against real Windows x64 `oleaut32.dll` and sealed ACE 16 captures (`5,523` records across `200` folders in `evidence/`), while live browser `R-WASM-1` (`Wasm32Ilp32` 16-byte `VARIANT` / 24-byte `SAFEARRAY`) and completion of the off-Windows CalcVBA `oleaut32`-compatible subset remain open.
 

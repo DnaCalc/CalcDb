@@ -1,6 +1,6 @@
 # II-06. Catalog, properties and QueryDefs
 
-Book **v1.2.1** · 2026-12-28 · [Release record](00-book-release.md).
+Book **v1.3** · 2026-12-29 · [Release record](00-book-release.md).
 
 **Requirement trace:** Primary RQ-SQL-08. Shared obligations: RQ-PROD-03, RQ-PROD-04, RQ-DAO-01, RQ-PROD-05, RQ-STORE-03, RQ-FMT-01, RQ-SQL-02, RQ-SQL-03, RQ-SQL-04, RQ-SQL-06, RQ-DAO-03, RQ-DAO-04, RQ-EXPR-03, RQ-CALL-03, RQ-CALL-04, RQ-LATE-02, RQ-LATE-03, RQ-LATE-04 and RQ-OUT-01. The full scope text is in I-16. K-CATALOG uses II-04's native row/LV codecs and II-05's index mutation service; binding and object-model adapters consume the resulting descriptors.
 
@@ -251,7 +251,7 @@ Access Name AutoCorrect is a separate source of application-side behavior. Micro
 
 ## 5. Native property grammar and payload codecs
 
-The property service binds a catalog object's native `LvProp` value to an immutable `RawPropertyBlob`, an ordered structural directory, and optional decoded property values. It retains the outer long-value identity separately from offsets inside the assembled blob. The inner property records do not own database pages. Reading, extending or replacing `LvProp` uses II-04's ordinary row and long-value machinery; property framing begins only after that machinery has produced an admitted byte sequence. The pinned reference's save path updates the system-catalog property column at the retained row identity. Within the pure ACE `.accdb` specification, `MSysDb.LvProp` carries only native Access/user properties within ACE's `524,287`-page ceiling (`2 GiB - 4 KiB`, `DAO 3049`); the opt-in `64 GiB` Large-File Mode extension (which persists an inline `MSysDb.LvProp` `"CalcDbLargeMode"` `0xFF` property alongside Page 0's `0x80` seal and UsageMap relocation) is specified separately in Extension Addendum [A-04](A-04-large-file-mode.md).[^s8p-maps]
+The property service binds a catalog object's native `LvProp` value to an immutable `RawPropertyBlob`, an ordered structural directory, and optional decoded property values. It retains the outer long-value identity separately from offsets inside the assembled blob. The inner property records do not own database pages. Reading, extending or replacing `LvProp` uses II-04's ordinary row and long-value machinery; property framing begins only after that machinery has produced an admitted byte sequence. The pinned reference's save path updates the system-catalog property column at the retained row identity. Within the pure ACE `.accdb` specification, `MSysDb.LvProp` carries only native Access/user properties within ACE's `524,287`-page ceiling (`2 GiB - 4 KiB`, `DAO 3049`); the opt-in `64 GiB` Large-File Mode extension (which persists an inline `MSysDb.LvProp` `"CalcDbLargeFile"` `0xFF` property alongside Page 0's `0x80` seal and UsageMap relocation) is specified separately in Extension Addendum [A-04](A-04-large-file-mode.md).[^s8p-maps]
 
 Use this separation for RQ-SQL-08, RQ-DAO-03, RQ-DAO-04, RQ-STORE-03 and RQ-PROD-05. A property collection presented by DAO is a semantic view of an object. Some built-in properties come from descriptors or object state; the adapter must not equate that collection with the records physically present in one `LvProp` blob.
 

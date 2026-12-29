@@ -1,16 +1,16 @@
 # The Book of CalcDb: PDF rendering and independent Claude review
 
-Book **v1.2.1** · 2026-12-28 · PDF and independent-review companion.
+Book **v1.3** · 2026-12-29 · PDF and independent-review companion.
 
 ## 1. Edition and evidence
 
-The v1.2.1 manuscript contains **40 book-content Markdown files plus this companion: 41 Markdown files**. The scope preamble, `00-scope.md`, follows the release record, and the formally demarcated Extension Addendum `A-04-large-file-mode.md` follows `A-03-reconciliation-audit.md` so the 32 Part I/II chapters remain a 100% pure ACE-compatible specification. A packaged edition also has `book-manifest.v1.2.1.json` (preserving `book-manifest.v1.2.json` and `book-manifest.v1.1.json` intact); the manifest is the forty-second archive member, not a chapter. Use the supplied v1.2.1 sources as the baseline and read `00-book-release.md` for the version policy.
+The v1.3 manuscript contains **40 book-content Markdown files plus this companion: 41 Markdown files**. The scope preamble, `00-scope.md`, follows the release record, and the formally demarcated Extension Addendum `A-04-large-file-mode.md` follows `A-03-reconciliation-audit.md` so the 32 Part I/II chapters remain a 100% pure ACE-compatible specification. A packaged edition also has `book-manifest.v1.3.json` (preserving `book-manifest.v1.2.1.json`, `book-manifest.v1.2.json`, and `book-manifest.v1.1.json` intact); the manifest is the forty-second archive member, not a chapter. Use the supplied v1.3 sources as the baseline and read `00-book-release.md` for the version policy.
 
-`A-03-reconciliation-audit.md` is the v1.2.1 author reconciliation. It records all **83 core ACE requirement outcomes** plus the **6 demarcated Extension Addendum outcomes (`RQ-LARGE-01`–`06`)** owned by `A-04-large-file-mode.md`, nine completion criteria, preserved historical `RC-01`–`56`, and appended `RC-57`–`64`. Challenge its stated closures, gaps and limits as well as its covered designs; document completion does not substitute for independent verification. The separately supplied `A-04-review.claude-fable-5.2.v1.0.md` remains the external historical independent review of v1.0, distinct from Extension Addendum `A-04-large-file-mode.md`. It is a historical revision input, not a review of v1.2.1, and is not overwritten by the new review described here (`A-05-review.v1.2.1.md`).
+`A-03-reconciliation-audit.md` is the v1.3 author reconciliation. It records all **83 core ACE requirement outcomes** plus the **6 demarcated Extension Addendum outcomes (`RQ-LARGE-01`–`06`)** owned by `A-04-large-file-mode.md`, nine completion criteria, preserved historical `RC-01`–`64`, and appended `RC-65`–`66`. Challenge its stated closures, gaps and limits as well as its covered designs; document completion does not substitute for independent verification. The separately supplied `A-04-review.claude-fable-5.2.v1.0.md` remains the external historical independent review of v1.0, distinct from Extension Addendum `A-04-large-file-mode.md`. It is a historical revision input, not a review of v1.3, and is not overwritten by the new review described here (`A-05-review.v1.3.md`).
 
-**Evidence boundary.** Book v1.2.1 rests on **`5,523` sealed JSON black-box captures across `200` folders** (`evidence/`, `188` comparable folders with `4,513/4,513` wide-eligible `Complete` and `0` incomplete; including `21` Large-File Mode records in `evidence/r-large-1/` + `r-large-1-supplement/`, real `odbc32.dll` + `ACEODBC.DLL` `r-odbc-1-dm/`, native `ACEOLEDB.DLL` `r-oledb-1-native/`, pumped-STA `ADO-ASYNC` `r-ado-async-pumped/`, Access 16 `R-UDF-1` & reopen preservation, `.NET 4.8`/`.NET 11`/SxS, `II-09 §20` mixed-engine locking, ETW `dbForceOSFlush` write-order traces, and 7-LCID `oleaut32.dll`) and working C#/.NET 11 realizations of the `81/81` core construction slices (`29` complete + `52` partial register rows at the `book-v1.2` audit baseline, advancing through Waves 206–210). Only **two** experiment domains remain **explicitly specified and unexecuted** in v1.2.1: live browser `R-WASM-1` (OPFS/SAB/Web Locks) and hardware power-loss / kernel-driver `R-CRASH-1` cuts (plus multi-machine SMB `WRITE-NET`). Figures are rendered by the PDF build. The rendering report records the pages and assets actually inspected; a version update does not establish visual inspection or close the remaining unexecuted domains.
+**Evidence boundary.** Book v1.3 rests on **`5,523` sealed JSON black-box captures across `200` folders** (`evidence/`, `188` comparable folders with `4,513/4,513` wide-eligible `Complete` and `0` incomplete; including `21` Large-File Mode records in `evidence/r-large-1/` + `r-large-1-supplement/`, real `odbc32.dll` + `ACEODBC.DLL` `r-odbc-1-dm/`, native `ACEOLEDB.DLL` `r-oledb-1-native/`, pumped-STA `ADO-ASYNC` `r-ado-async-pumped/`, Access 16 `R-UDF-1` & reopen preservation, `.NET 4.8`/`.NET 11`/SxS, `II-09 §20` mixed-engine locking, ETW `dbForceOSFlush` write-order traces, and 7-LCID `oleaut32.dll`) and working C#/.NET 11 realizations of the `81/81` core construction slices (`29` complete + `52` partial register rows at the `book-v1.2` audit baseline, advancing through Waves 206–210). Only **two** experiment domains remain **explicitly specified and unexecuted** in v1.3: live browser `R-WASM-1` (OPFS/SAB/Web Locks) and hardware power-loss / kernel-driver `R-CRASH-1` cuts (plus multi-machine SMB `WRITE-NET`). Figures are rendered by the PDF build. The rendering report records the pages and assets actually inspected; a version update does not establish visual inspection or close the remaining unexecuted domains.
 
-Preserve the original v1.2.1 archive and any supplied manifest unchanged. The tasks below create derived PDFs and a separate review appendix. They do not authorize automatic changes to the manuscript or reversion to the v1.0, v1.1, or v1.2 packs.
+Preserve the original v1.3 archive and any supplied manifest unchanged. The tasks below create derived PDFs and a separate review appendix. They do not authorize automatic changes to the manuscript or reversion to the v1.0, v1.1, v1.2, or v1.2.1 packs.
 
 ## 2. Recommended sequence
 
@@ -33,8 +33,8 @@ Use a readable single-column technical-book layout. The original page estimates 
 Give this prompt to an agent with filesystem access and the ability to run a PDF toolchain. Supply the archive or its extracted directory. Replace the input location if needed.
 
 ```text
-Render The Book of CalcDb, using the v1.2.1 sources from
-calcdb-book.v1.2.1.zip, into a professional, searchable PDF.
+Render The Book of CalcDb, using the v1.3 sources from
+calcdb-book.v1.3.zip, into a professional, searchable PDF.
 
 This is a rendering task. Treat all existing book and input files as
 read-only. Do not revise technical content, update book-record.md,
@@ -45,16 +45,16 @@ templates and generated assets only.
 
 INPUTS AND ORDER
 
-Read 00-book-release.md, 00-scope.md, book-manifest.v1.2.1.json,
+Read 00-book-release.md, 00-scope.md, book-manifest.v1.3.json,
 book-record.md and 00-stage0-plan.md. Verify the actual archive contents
 against the supplied manifest and record SHA-256 hashes before building.
 If no manifest is supplied, record that limitation and derive an explicit
-build inventory from the actual v1.2.1 files and the order below; do not
+build inventory from the actual v1.3 files and the order below; do not
 claim a manifest comparison. Do not use a filename glob or the archive's
 incidental order as the reading order.
 
 Build one complete edition in this order:
-1. A generated title page and table of contents identifying Book v1.2.1,
+1. A generated title page and table of contents identifying Book v1.3,
    followed by 00-book-release.md and 00-scope.md as release front matter.
 2. Part I: I-01 through I-16, in numeric chapter order.
 3. Part II: II-01 through II-16, in numeric chapter order.
@@ -138,7 +138,7 @@ claim every page was checked at full resolution if only samples were.
 
 DELIVERABLES
 
-- The-Book-of-CalcDb.v1.2.1.pdf, with all canonical material accounted for.
+- The-Book-of-CalcDb.v1.3.pdf, with all canonical material accounted for.
 - A rerunnable build command/script, configuration, filters/templates,
   manifest, required assets and recorded tool/font versions.
 - A concise rendering report: actual page count, structural checks,
@@ -172,7 +172,7 @@ Select the verified identifier with Claude Code's `--model` option. Record the a
 
 | Input | Purpose |
 | --- | --- |
-| All 40 book-content files from `book-manifest.v1.2.1.json` | The reviewed baseline, including `00-scope.md`, `A-01`/`A-02`/`A-03`, Extension Addendum `A-04-large-file-mode.md`, release front matter, plan and record; this guide is companion instruction material |
+| All 40 book-content files from `book-manifest.v1.3.json` | The reviewed baseline, including `00-scope.md`, `A-01`/`A-02`/`A-03`, Extension Addendum `A-04-large-file-mode.md`, release front matter, plan and record; this guide is companion instruction material |
 | `gpt6pro-book-prompt.md` | Original assignment and completion criteria; its authoring commands are not review write authority |
 | `decisions.md`, `work.md`, and `docs/work/book-v1.2-change-ledger.md` | Settled v1.1 `PRD-01`–`09` / `PRW-01`–`58` (`PRW-37` dropped) and v1.2 `PRD-v1.2-01`–`08` / `CR-v1.2-01`–`38` owner decisions |
 | `A-04-review.claude-fable-5.2.v1.0.md` | Historical external v1.0 review and finding provenance (distinct from Book v1.2's Extension Addendum `A-04-large-file-mode.md`) |
@@ -185,9 +185,9 @@ The original scope source remains in A-01 as provenance. Use `00-scope.md`, sect
 
 The nine first-stage files are `frankensqlite-report.stage1-part1.md` through `frankensqlite-report.stage1-part3.md`, and `asupersync-report.stage1-part1.md` through `asupersync-report.stage1-part6.md`. Do not assume the book archive contains these original inputs. A missing permitted report must be recorded as a limitation, not replaced by excluded online source material.
 
-A-03's conclusions apply only to the edition and evidence it names. The independent reviewer checks the current v1.2.1 files and tests the audit's applicable conclusions rather than treating an earlier edition's result as current proof. The reviewer writes a separate v1.2.1 review appendix (`A-05-review.v1.2.1.md`) and leaves `A-03`, Extension Addendum `A-04-large-file-mode.md`, and the historical v1.0 review `A-04-review.claude-fable-5.2.v1.0.md` unchanged.
+A-03's conclusions apply only to the edition and evidence it names. The independent reviewer checks the current v1.3 files and tests the audit's applicable conclusions rather than treating an earlier edition's result as current proof. The reviewer writes a separate v1.3 review appendix (`A-05-review.v1.3.md`) and leaves `A-03`, Extension Addendum `A-04-large-file-mode.md`, and the historical v1.0 review `A-04-review.claude-fable-5.2.v1.0.md` unchanged.
 
-Keep an untouched archive elsewhere. Use genuine read-only permissions or a read-only mount where practical, plus a before/after hash comparison. Give the reviewer a writable output location for `A-05-review.v1.2.1.md`. Temporary analysis files may live outside the source tree; the sole final review deliverable is that appendix.
+Keep an untouched archive elsewhere. Use genuine read-only permissions or a read-only mount where practical, plus a before/after hash comparison. Give the reviewer a writable output location for `A-05-review.v1.3.md`. Temporary analysis files may live outside the source tree; the sole final review deliverable is that appendix.
 
 ### If using claude.ai instead
 
@@ -205,10 +205,10 @@ Copy the complete prompt below. It intentionally overrides the original author's
 
 ```text
 Conduct an independent technical review of The Book of CalcDb, baseline
-Book v1.2.1, using Claude Fable 5.2.
+Book v1.3, using Claude Fable 5.2.
 
 Your sole final deliverable is one new Markdown review appendix:
-A-05-review.v1.2.1.md
+A-05-review.v1.3.md
 
 WRITE AUTHORITY
 
@@ -360,7 +360,7 @@ Apply these settled v1.2 premises:
 
 12. Check Extension Addendum A-04-large-file-mode.md both internally and
     against the core ACE seam pointers: verify the 524,287-page Standard
-    ceiling (DAO 3049), 63-byte inline MSysDb.LvProp "CalcDbLargeMode"
+    ceiling (DAO 3049), 63-byte inline MSysDb.LvProp "CalcDbLargeFile"
     (0xFF), mandatory Page 0 0x80 seal (DAO 3956 plaintext / 3343
     encrypted, 0 bytes modified), exclusive OS file admission
     (FILE_SHARE_NONE / Linux exclusive whole-file gate) for one-time
@@ -526,8 +526,8 @@ unchanged. Do not apply recommendations to the book.
 ### Prompt 4: continue the same review
 
 ```text
-Continue the independent v1.2.1 review from the coverage table and open
-cross-references in A-05-review.v1.2.1.md. Preserve the
+Continue the independent v1.3 review from the coverage table and open
+cross-references in A-05-review.v1.3.md. Preserve the
 baseline, approved corrections, source restrictions and appendix-only
 write rule. Read the next unreviewed material in full, update this same
 appendix, and continue the cross-book checks. Do not restart, create
@@ -539,7 +539,7 @@ it.
 ### Prompt 5: challenge the findings before final delivery
 
 ```text
-Perform the final challenge pass on A-05-review.v1.2.1.md.
+Perform the final challenge pass on A-05-review.v1.3.md.
 Re-read the complete source context behind every retained major or
 critical finding. Look for false positives caused by ignored corrections,
 provisional status, experiment conditions, cross-chapter resolutions or the
@@ -553,7 +553,7 @@ check.
 
 ## 6. What a useful review should establish
 
-The strongest review supplies concrete counterexamples, names the exact mechanism or requirement at issue, and proposes the smallest useful correction or deciding experiment. It should leave adequate existing decisions intact. Where v1.2.1 cites sealed ACE 16 / driver / Access 16 captures (`5,523` records across `200` folders), the reviewer should verify that promoted mechanisms are consistent across Parts I/II, `A-02`, `A-03` and `A-04-large-file-mode.md`; where experiments remain unexecuted (`R-WASM-1`, hardware power-loss `R-CRASH-1`, multi-machine SMB `WRITE-NET`), the reviewer should test whether the specified probes actually settle the remaining choices.
+The strongest review supplies concrete counterexamples, names the exact mechanism or requirement at issue, and proposes the smallest useful correction or deciding experiment. It should leave adequate existing decisions intact. Where v1.3 cites sealed ACE 16 / driver / Access 16 captures (`5,523` records across `200` folders), the reviewer should verify that promoted mechanisms are consistent across Parts I/II, `A-02`, `A-03` and `A-04-large-file-mode.md`; where experiments remain unexecuted (`R-WASM-1`, hardware power-loss `R-CRASH-1`, multi-machine SMB `WRITE-NET`), the reviewer should test whether the specified probes actually settle the remaining choices.
 
 A final appendix should state both manuscript coverage and external-source verification coverage. Reading every source-ledger row is not the same as checking every referenced document. Likewise, a PDF successfully opening is not evidence that its tables, diagrams and navigation are correct.
 

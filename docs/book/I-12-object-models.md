@@ -1,6 +1,6 @@
 # I-12. DAO, ADO and observable object behavior
 
-Book **v1.2.1** · 2026-12-28 · [Release record](00-book-release.md).
+Book **v1.3** · 2026-12-29 · [Release record](00-book-release.md).
 
 **Requirement trace:** Primary: RQ-SEM-03, RQ-DAO-01, RQ-DAO-03, RQ-DAO-04, RQ-ADO-01, RQ-ADO-02. Shared obligations: RQ-PROD-03, RQ-PROD-04, RQ-FMT-01, RQ-PROD-02, RQ-SQL-03, RQ-SQL-08, RQ-DAO-02, RQ-COM-01, RQ-COM-02, RQ-LATE-05, RQ-LATE-06, RQ-ORACLE-02, RQ-ISAM-01, RQ-VAL-03, RQ-EXPR-01, RQ-CALL-01, RQ-CALL-04, RQ-PORT-02, RQ-LEDGER-01, RQ-HOST-01. Full requirement text and Part II ownership are in I-16.
 
@@ -8,7 +8,7 @@ Book **v1.2.1** · 2026-12-28 · [Release record](00-book-release.md).
 
 **RQ-DAO-01, RQ-ADO-01, RQ-ISAM-01, RQ-LATE-05 and RQ-LATE-06.**
 
-**D-OBJECT-1 — Decided.** DAO priority is decided; DAO, ADO, OLE DB and ODBC are **permanent peer adapters** over the shared catalog, cursor, transaction, expression and metadata services across peer implementation targets (C#/.NET 11 and Rust), without routing ADO through OLE DB C-ABI structures. Adapters implement observable object behavior: construction, collection lookup, parameter defaults, requested and effective cursor settings, lifecycle transitions and error publication. They do not create another storage engine, constraint checker or coercion implementation. Opt-in 64 GiB Large-File Mode preserves the identical DAO/ADO COM ABI and is specified separately in Extension Addendum [A-04](A-04-large-file-mode.md) (`;CalcDbLargeFile=1|0` connect/compact option and `MSysDb.LvProp` `"CalcDbLargeMode"`).
+**D-OBJECT-1 — Decided.** DAO priority is decided; DAO, ADO, OLE DB and ODBC are **permanent peer adapters** over the shared catalog, cursor, transaction, expression and metadata services across peer implementation targets (C#/.NET 11 and Rust), without routing ADO through OLE DB C-ABI structures. Adapters implement observable object behavior: construction, collection lookup, parameter defaults, requested and effective cursor settings, lifecycle transitions and error publication. They do not create another storage engine, constraint checker or coercion implementation. Opt-in 64 GiB Large-File Mode preserves the identical DAO/ADO COM ABI and is specified separately in Extension Addendum [A-04](A-04-large-file-mode.md) (`;CalcDbLargeFile=1|0` connect/compact option and `MSysDb.LvProp` `"CalcDbLargeFile"`).
 
 Recognize every member of the selected target interfaces. Keep interface exposure separate from the capabilities needed to execute a particular call. PRD-03/04 exclude non-ACE database providers and legacy MDB workgroup security; their named refusals stay counted as scope dispositions, not as matched ACE behavior. `MSPersist` belongs to the supported connectionless persistence route [U-PRD-01-09; U-PRW-01-58/PRW-53]. Encryption, linked tables, complex/calculated/history fields, native compact/repair, ACE-compatible OLE DB and ACE-compatible ODBC 3.8 (`W-L1`–`W-L6`, with no ODBC Driver Manager built inside CalcDb) are in core scope (`R-OLEDB-1` and `R-ODBC-1` now empirically sealed). Their members and contexts remain visible in the inventory. An operation that ACE rejects in the same context can be a matched case; an unimplemented operation that ACE accepts is a compatibility failure. Missing or unresolved cases never become matches through a generic unsupported result.
 
