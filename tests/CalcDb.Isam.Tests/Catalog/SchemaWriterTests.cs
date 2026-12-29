@@ -567,10 +567,13 @@ public sealed partial class SchemaWriterTests
 
         // LVAL + inline PK is now recorded (evidence/r-q34-ddl-sweep/lval-pk-memo-accdb-dao); keep unrecorded inline
         // constraint, NOT NULL, and map-capacity boundaries refused by name.
-        // evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb (p3 UqNamed):
-        // single-column SQL Long UNIQUE without PK is admitted; 2-column UNIQUE without PK stays refused by name.
+        // evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb (p3 UqNamed),
+        // evidence/r-q122-standalone-unique-ddl/long-unique-ddl-dao-accdb (80793e22c2.a1 L5):
+        // 1-2 column SQL Long UNIQUE without PK is admitted; 3-column Long UNIQUE and 2-column Text UNIQUE without PK stay refused by name.
         Assert.Null(w.Check(new("T", [Long("a")], SchemaRoute.Sql, [new("UX_T", ["a"], PrimaryKey: false, Unique: true)])));
-        Assert.NotNull(w.Check(new("T", [Long("a"), Long("b")], SchemaRoute.Sql, [new("UX_T2", ["a", "b"], PrimaryKey: false, Unique: true)]))?.NotWritten);
+        Assert.Null(w.Check(new("T", [Long("a"), Long("b")], SchemaRoute.Sql, [new("UX_T2", ["a", "b"], PrimaryKey: false, Unique: true)])));
+        Assert.NotNull(w.Check(new("T", [Long("a"), Long("b"), Long("c")], SchemaRoute.Sql, [new("UX_T3", ["a", "b", "c"], PrimaryKey: false, Unique: true)]))?.NotWritten);
+        Assert.NotNull(w.Check(new("T", [Text("a"), Text("b")], SchemaRoute.Sql, [new("UX_T2S", ["a", "b"], PrimaryKey: false, Unique: true)]))?.NotWritten);
         // 1-2 col Long/Text UNIQUE after PK is now recorded (evidence/r-q34-ddl-sweep/uq-*); keep 3-col, non-(Long/Text), and LVAL+2-col UNIQUE refused.
         Assert.NotNull(w.Check(new("T", [Long("id"), Long("a"), Long("b"), Long("c")], SchemaRoute.Sql, [new("PK_T", ["id"], PrimaryKey: true), new("UX_3", ["a", "b", "c"], PrimaryKey: false, Unique: true)]))?.NotWritten);
         Assert.NotNull(w.Check(new("T", [Long("id"), new("d", NewFieldType.Double)], SchemaRoute.Sql, [new("PK_T", ["id"], PrimaryKey: true), new("UX_D", ["d"], PrimaryKey: false, Unique: true)]))?.NotWritten);
