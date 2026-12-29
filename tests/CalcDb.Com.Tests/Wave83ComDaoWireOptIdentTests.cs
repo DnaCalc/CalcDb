@@ -1159,10 +1159,13 @@ public sealed unsafe class Wave83ComDaoWireOptIdentTests : IDisposable
         AssertNotModelledInvoke(q, "OpenRecordset", InvokeKind.Method, "NotModelled.QueryDefOpenRecordsetLockEdit", 4, 0, 2);
         InvokeVoid(q, "Close");
 
-        // Seek(">=", Missing) sole key refuses by name (only "=" on 1-col required non-Yes/No index is recorded in opt-seek)
+        // Seek(">=", Missing) sole key is recorded in evidence/r-q119-dao-find-seek-recovery/find-empty-args-seek-accdb
+        // (empty 0-column key prefix matching first index entry); unrecorded Seek("<", Missing) stays refused by name.
         RecordsetObject tbl = InvokeObject<RecordsetObject>(db, "OpenRecordset", InvokeKind.Method, "W", 1);
         InvokeVoid(tbl, "Index", InvokeKind.PropertyPut, "PK_W");
-        AssertNotModelledInvoke(tbl, "Seek", InvokeKind.Method, "NotModelled.SeekMissingSoleKey", ">=", Missing);
+        InvokeVoid(tbl, "Seek", InvokeKind.Method, ">=", Missing);
+        Assert.False(InvokeBool(tbl, "NoMatch"));
+        AssertNotModelledInvoke(tbl, "Seek", InvokeKind.Method, "NotModelled.SeekMissingSoleKey", "<", Missing);
         InvokeVoid(tbl, "Close");
 
         // SelectRecordset Move with non-empty byte-array or BSTR StartBookmark, or Empty/Null on forward-only/dynaset, refuses by name

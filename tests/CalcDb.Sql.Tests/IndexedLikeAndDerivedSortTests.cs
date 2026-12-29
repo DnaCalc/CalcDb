@@ -350,7 +350,7 @@ public sealed class IndexedLikeAndDerivedSortTests(ITestOutputHelper output)
         Assert.Equal("NotModelled.IndexedLike", generalAlikeFail?.NotModelled);
 
         // DAO FindCriteria admits recorded 'LIKE *' as false constant (NoMatch -1, r-cursor-1b/find-like-patterns #276)
-        // and keeps unrecorded non-ASCII 'LIKE' patterns refused as NotModelled.FindIndexedText.
+        // and non-ASCII 'LIKE' patterns (evidence/r-q119-dao-find-seek-recovery/find-indexed-text-accdb, find-indexed-text-mdb).
         var findContext = new CalcDb.Values.Scalar.ExpressionContext(
             db.Context.Lcid,
             db.Context.Compare,
@@ -360,8 +360,9 @@ public sealed class IndexedLikeAndDerivedSortTests(ITestOutputHelper output)
         Assert.NotNull(findStar);
         Assert.Null(findStarFail);
 
-        Assert.Null(FindCriteria.Bind("K LIKE '\u00E9*'", schema, findContext, out ExpressionFailure? findNonAsciiFail));
-        Assert.Equal("NotModelled.FindIndexedText", findNonAsciiFail?.NotModelled);
+        using FindCriteria? findNonAscii = FindCriteria.Bind("K LIKE '\u00E9*'", schema, findContext, out ExpressionFailure? findNonAsciiFail);
+        Assert.NotNull(findNonAscii);
+        Assert.Null(findNonAsciiFail);
     }
 
     private static int[] ReadIds(ISqlDatabase db, string sql, ResultKind kind = ResultKind.Snapshot, bool derived = false)

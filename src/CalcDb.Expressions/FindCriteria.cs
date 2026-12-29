@@ -13,6 +13,7 @@ namespace CalcDb.Expressions;
 public sealed class FindCriteria : IRowPredicate, IDisposable
 {
     private readonly BoundExpression _expression;
+    private bool _skippedDeleted;
 
     private FindCriteria(string text, BoundExpression expression)
     {
@@ -23,10 +24,11 @@ public sealed class FindCriteria : IRowPredicate, IDisposable
     /// <summary>The criteria text it was bound from.</summary>
     public string Text { get; }
 
-    /// <summary>The failure of the last row test; a deleted row seen during Find is unrecorded and stays named.</summary>
-    public ExpressionFailure? LastFailure => _expression.LastFailure is { IsNotModelled: false, Number: 3167 }
-        ? ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.FindDeletedRecord", "Find criteria encountered a deleted row (not recorded)")
-        : _expression.LastFailure;
+    /// <summary>
+    /// The failure of the last row test; deleted rows encountered during Find are skipped without raising 3167
+    /// (evidence/r-q119-dao-find-seek-recovery/find-sql-and-deleted-accdb, find-sql-and-deleted-mdb).
+    /// </summary>
+    public ExpressionFailure? LastFailure => _skippedDeleted ? null : _expression.LastFailure;
 
     /// <summary>Parse, bind and admit a criteria; null with ACE's error (3077, 3070, 3072, 3001) or a named case.</summary>
     public static FindCriteria? Bind(
@@ -56,7 +58,17 @@ public sealed class FindCriteria : IRowPredicate, IDisposable
         return null;
     }
 
-    public RowTest Test(IRecordCursor cursor) => _expression.Test(cursor);
+    public RowTest Test(IRecordCursor cursor)
+    {
+        _skippedDeleted = false;
+        RowTest result = _expression.Test(cursor);
+        if (result == RowTest.Failed && _expression.LastFailure is { IsNotModelled: false, Number: 3167 })
+        {
+            _skippedDeleted = true;
+            return RowTest.NoMatch;
+        }
+        return result;
+    }
 
     public void Dispose() => _expression.Dispose();
 }

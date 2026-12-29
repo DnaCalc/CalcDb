@@ -192,55 +192,50 @@ public sealed unsafe class DispatchScalarCoercionTests : IDisposable
             AssertInvokeNotModelled(rs, "PercentPosition", InvokeKind.PropertyPut, "NotModelled.RecordsetArgumentConversion", RawDouble(1e39));
             AssertInvokeDaoError(rs, "PercentPosition", InvokeKind.PropertyPut, 3421, "DAO.Recordset", publishesErrorInfo: true, expectedArgErr: 0u, RawNull());
 
-            // Seek p0 (r-cursor-1b/seek-operator-spelling, r-wire/opt-seek; ByRef of admitted types: r-q2-cursor-dao/byref-dao-move-seek call 46):
-            // unrecorded VarTypes (by value or ByRef) and nested ByRef refused; Null -> 3421, Missing -> 3001.
+            // Seek p0 (r-cursor-1b/seek-operator-spelling, r-wire/opt-seek; ByRef: r-q2-cursor-dao/byref-dao-move-seek;
+            // R8/Date & ByRef across ACCDB/MDB: evidence/r-q119-dao-find-seek-recovery/find-empty-args-seek-accdb, find-empty-args-seek-mdb):
+            // unrecorded VarTypes (Single, Decimal) and nested ByRef refused; R8/Date coerce and raise 3001 (invalid op) on table or 3251 on dynaset; Null -> 3421, Missing -> 3001.
             foreach (NativeVariant bad in new[]
             {
-                RawDouble(1.0),
-                RawDate(1.0),
-                RawByRef(VarType.R8, (nint)(&byRefDouble)),
-                RawByRef(VarType.Variant, (nint)(&innerDouble)),
+                RawSingle(1.0f),
+                RawDecimal(1m),
                 RawByRef(VarType.Variant, (nint)(&nestedByRefBstr)),
             })
             {
                 AssertInvokeNotModelled(rs, "Seek", InvokeKind.Method, "NotModelled.SeekComparisonType", bad, RawInt32(1));
             }
+            AssertInvokeDaoError(rs, "Seek", InvokeKind.Method, 3251, "DAO.Recordset", publishesErrorInfo: false, expectedArgErr: 0u, RawDouble(1.0), RawInt32(1));
+            AssertInvokeDaoError(rs, "Seek", InvokeKind.Method, 3251, "DAO.Recordset", publishesErrorInfo: false, expectedArgErr: 0u, RawDate(1.0), RawInt32(1));
+            AssertInvokeDaoError(rs, "Seek", InvokeKind.Method, 3251, "DAO.Recordset", publishesErrorInfo: false, expectedArgErr: 0u, RawByRef(VarType.R8, (nint)(&byRefDouble)), RawInt32(1));
+            AssertInvokeDaoError(rs, "Seek", InvokeKind.Method, 3251, "DAO.Recordset", publishesErrorInfo: false, expectedArgErr: 0u, RawByRef(VarType.Variant, (nint)(&innerDouble)), RawInt32(1));
             AssertInvokeDaoError(rs, "Seek", InvokeKind.Method, 3421, "DAO.Recordset", publishesErrorInfo: true, expectedArgErr: 1u, RawNull(), RawInt32(1));
             AssertInvokeDaoError(rs, "Seek", InvokeKind.Method, 3001, "DAO.Recordset", publishesErrorInfo: true, expectedArgErr: 1u, RawMissing(), RawInt32(1));
 
-            // FindFirst/FindNext p0 (r-cursor-1b/find-expression-forms; ByRef: r-q2-cursor-dao/byref-dao-move-seek call 26, r-q35-byref-args/dao-rs-findlast):
-            // unrecorded VarTypes (by value or ByRef) and nested ByRef refused on both.
+            // FindFirst/FindNext/FindLast/FindPrevious p0 (evidence/r-q119-dao-find-seek-recovery/find-empty-args-seek-accdb, find-empty-args-seek-mdb):
+            // Bstr/Empty/Null/I2/I4/R8/Date/Bool and one-level ByRef are admitted across all four Find* methods;
+            // unrecorded VarTypes (Single, Decimal) and nested ByRef stay refused as NotModelled.FindCriteriaType.
             foreach (NativeVariant bad in new[]
             {
                 RawSingle(1.0f),
-                RawDate(1.0),
                 RawDecimal(1m),
-                RawByRef(VarType.Date, (nint)(&byRefDate)),
-                RawByRef(VarType.Variant, (nint)(&innerDate)),
                 RawByRef(VarType.Variant, (nint)(&nestedByRefBstr)),
             })
             {
                 AssertInvokeNotModelled(rs, "FindFirst", InvokeKind.Method, "NotModelled.FindCriteriaType", bad);
                 AssertInvokeNotModelled(rs, "FindNext", InvokeKind.Method, "NotModelled.FindCriteriaType", bad);
-            }
-            AssertInvokeDaoError(rs, "FindFirst", InvokeKind.Method, 3421, "DAO.Recordset", publishesErrorInfo: true, expectedArgErr: 0u, RawNull());
-
-            // FindLast/FindPrevious p0 (r-wire/opt-find-criteria seq 47, 50, 53, 56; ByRef on ACCDB: r-q35-byref-args/dao-rs-findlast):
-            // only Bstr and Null (by value or ByRef on ACCDB) are recorded; unadmitted/nested ByRef refused.
-            foreach (NativeVariant bad in new[]
-            {
-                RawInt32(1),
-                RawDouble(1.0),
-                RawBool(true),
-                RawEmpty(),
-                RawByRef(VarType.I4, (nint)(&byRefI4)),
-                RawByRef(VarType.Variant, (nint)(&innerEmpty)),
-                RawByRef(VarType.Variant, (nint)(&nestedByRefBstr)),
-            })
-            {
                 AssertInvokeNotModelled(rs, "FindLast", InvokeKind.Method, "NotModelled.FindCriteriaType", bad);
                 AssertInvokeNotModelled(rs, "FindPrevious", InvokeKind.Method, "NotModelled.FindCriteriaType", bad);
             }
+            AssertInvokeDaoError(rs, "FindFirst", InvokeKind.Method, 3001, "DAO.Recordset", publishesErrorInfo: false, expectedArgErr: 0u, RawDate(1.0));
+            AssertInvokeDaoError(rs, "FindFirst", InvokeKind.Method, 3001, "DAO.Recordset", publishesErrorInfo: false, expectedArgErr: 0u, RawByRef(VarType.Date, (nint)(&byRefDate)));
+            AssertInvokeDaoError(rs, "FindFirst", InvokeKind.Method, 3001, "DAO.Recordset", publishesErrorInfo: false, expectedArgErr: 0u, RawByRef(VarType.Variant, (nint)(&innerDate)));
+            AssertInvokeDaoError(rs, "FindFirst", InvokeKind.Method, 3421, "DAO.Recordset", publishesErrorInfo: true, expectedArgErr: 0u, RawNull());
+            AssertInvokeDaoError(rs, "FindLast", InvokeKind.Method, 3001, "DAO.Recordset", publishesErrorInfo: false, expectedArgErr: 0u, RawInt32(1));
+            AssertInvokeDaoError(rs, "FindLast", InvokeKind.Method, 3001, "DAO.Recordset", publishesErrorInfo: false, expectedArgErr: 0u, RawDouble(1.0));
+            AssertInvokeOk(rs, "FindLast", InvokeKind.Method, RawBool(true));
+            AssertInvokeDaoError(rs, "FindLast", InvokeKind.Method, 3077, "DAO.Recordset", publishesErrorInfo: false, expectedArgErr: 0u, RawEmpty());
+            AssertInvokeDaoError(rs, "FindLast", InvokeKind.Method, 3001, "DAO.Recordset", publishesErrorInfo: false, expectedArgErr: 0u, RawByRef(VarType.I4, (nint)(&byRefI4)));
+            AssertInvokeDaoError(rs, "FindLast", InvokeKind.Method, 3077, "DAO.Recordset", publishesErrorInfo: false, expectedArgErr: 0u, RawByRef(VarType.Variant, (nint)(&innerEmpty)));
             AssertInvokeDaoError(rs, "FindLast", InvokeKind.Method, 3421, "DAO.Recordset", publishesErrorInfo: true, expectedArgErr: 0u, RawNull());
             AssertInvokeDaoError(rs, "FindPrevious", InvokeKind.Method, 3001, "DAO.Recordset", publishesErrorInfo: true, expectedArgErr: 0u, RawMissing());
         }
@@ -724,14 +719,12 @@ public sealed unsafe class DispatchScalarCoercionTests : IDisposable
             DaoRecordsetObject mdbRs = Recover<DaoRecordsetObject>(Ok(Method(mdb, "OpenRecordset", "T", 2)));
             AssertInvokeNotModelled(mdbRs, "PercentPosition", InvokeKind.PropertyPut, "NotModelled.PercentPositionArgumentType",
                 RawByRef(VarType.I4, (nint)(&ppI4)));
-            AssertInvokeNotModelled(mdbRs, "FindFirst", InvokeKind.Method, "NotModelled.FindCriteriaType",
-                RawByRef(VarType.Bstr, (nint)(&critLast)));
-            AssertInvokeNotModelled(mdbRs, "FindLast", InvokeKind.Method, "NotModelled.FindCriteriaType",
-                RawByRef(VarType.Bstr, (nint)(&critLast)));
-            AssertInvokeNotModelled(mdbRs, "FindNext", InvokeKind.Method, "NotModelled.FindCriteriaType",
-                RawByRef(VarType.Bstr, (nint)(&critNext)));
-            AssertInvokeNotModelled(mdbRs, "FindPrevious", InvokeKind.Method, "NotModelled.FindCriteriaType",
-                RawByRef(VarType.Bstr, (nint)(&critPrev)));
+            // Jet 4 MDB FindFirst/FindLast/FindNext/FindPrevious with ByRef BSTR are recorded in
+            // evidence/r-q119-dao-find-seek-recovery/find-empty-args-seek-mdb.
+            AssertInvokeOk(mdbRs, "FindFirst", InvokeKind.Method, RawByRef(VarType.Bstr, (nint)(&critLast)));
+            AssertInvokeOk(mdbRs, "FindLast", InvokeKind.Method, RawByRef(VarType.Bstr, (nint)(&critLast)));
+            AssertInvokeOk(mdbRs, "FindNext", InvokeKind.Method, RawByRef(VarType.Bstr, (nint)(&critNext)));
+            AssertInvokeOk(mdbRs, "FindPrevious", InvokeKind.Method, RawByRef(VarType.Bstr, (nint)(&critPrev)));
             // Jet 4 MDB Move with ByRef I4 is recorded by evidence/r-q94-ready-gate/distinct-memo-and-w163-com-edges-accdb-mdb
             // (calls 155-166); unrecorded MDB ByRef BSTR stays refused as NotModelled.MoveArgumentType.
             AssertInvokeNotModelled(mdbRs, "Move", InvokeKind.Method, "NotModelled.MoveArgumentType",

@@ -787,9 +787,13 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         {
             return !IsMdb || (VarType)ByRefValues.Dereference(Args.Cell(args[0])).Vt == VarType.I4;
         }
-        return !IsMdb && (
-            member.Name is "FindFirst" or "FindLast" or "FindNext" or "FindPrevious" or "Seek"
-            || (member.Name == "PercentPosition" && member.Kind == InvokeKind.PropertyPut));
+        if (member.Name is "FindFirst" or "FindLast" or "FindNext" or "FindPrevious" or "Seek")
+        {
+            // evidence/r-q119-dao-find-seek-recovery/find-empty-args-seek-accdb, find-empty-args-seek-mdb:
+            // one-level typed & Variant ByRef on Find*(Criteria) and Seek(Comparison) work identically on ACCDB and MDB.
+            return true;
+        }
+        return !IsMdb && member.Name == "PercentPosition" && member.Kind == InvokeKind.PropertyPut;
     }
 
     protected override Failure? ScalarArgumentRefusal(MemberDecl member, int parameter, VarType sourceType, bool fromByRef) => (member.Name, parameter) switch
@@ -823,12 +827,10 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             Failure.NotModelled("NotModelled.PercentPositionArgumentType", $"Recordset.PercentPosition put with {sourceType} argument (only I4, R4, R8, BSTR, Empty and Null are recorded)"),
         ("AbsolutePosition", 0) when member.Kind == InvokeKind.PropertyPut && sourceType is not (VarType.I4 or VarType.R8 or VarType.Bstr or VarType.Empty or VarType.Null) =>
             Failure.NotModelled("NotModelled.AbsolutePositionArgumentType", $"Recordset.AbsolutePosition put with {sourceType} argument (only I4, R8, BSTR, Empty and Null are recorded)"),
-        ("Seek", 0) when sourceType is not (VarType.Bstr or VarType.Empty or VarType.Null or VarType.I4 or VarType.Bool) =>
-            Failure.NotModelled("NotModelled.SeekComparisonType", $"Recordset.Seek comparison with {sourceType} argument (only BSTR, Empty, Null, I4 and Bool are recorded)"),
-        ("FindFirst" or "FindNext", 0) when sourceType is not (VarType.Bstr or VarType.Empty or VarType.Null or VarType.I4 or VarType.R8 or VarType.Bool) =>
-            Failure.NotModelled("NotModelled.FindCriteriaType", $"Recordset.{member.Name} criteria with {sourceType} argument (only BSTR, Empty, Null, I4, R8 and Bool are recorded)"),
-        ("FindLast" or "FindPrevious", 0) when sourceType is not (VarType.Bstr or VarType.Null) =>
-            Failure.NotModelled("NotModelled.FindCriteriaType", $"Recordset.{member.Name} criteria with {sourceType} argument (only BSTR and Null are recorded)"),
+        ("Seek", 0) when sourceType is not (VarType.Bstr or VarType.Empty or VarType.Null or VarType.I2 or VarType.I4 or VarType.R8 or VarType.Date or VarType.Bool) =>
+            Failure.NotModelled("NotModelled.SeekComparisonType", $"Recordset.Seek comparison with {sourceType} argument (only BSTR, Empty, Null, I2, I4, R8, Date and Bool are recorded)"),
+        ("FindFirst" or "FindLast" or "FindNext" or "FindPrevious", 0) when sourceType is not (VarType.Bstr or VarType.Empty or VarType.Null or VarType.I2 or VarType.I4 or VarType.R8 or VarType.Date or VarType.Bool) =>
+            Failure.NotModelled("NotModelled.FindCriteriaType", $"Recordset.{member.Name} criteria with {sourceType} argument (only BSTR, Empty, Null, I2, I4, R8, Date and Bool are recorded)"),
         _ => null,
     };
 
@@ -848,9 +850,9 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             $"Recordset.{member.Name} parameter {conversion.Parameter} ({conversion.SourceType}) failed coercion with 0x{conversion.HResult:X8} (not recorded)"),
     };
 
-    /// <summary>The FindFirst/FindNext criteria coerces a VT_BOOL as "True" (VARIANT_ALPHABOOL; R-CURSOR-1 CUR-FIND, find-expression-forms against findfirst-fresh-recordset).</summary>
+    /// <summary>Find* criteria coerces VT_BOOL as "True"/"False" (VARIANT_ALPHABOOL; R-CURSOR-1 CUR-FIND, evidence/r-q119-dao-find-seek-recovery/find-empty-args-seek-accdb, find-empty-args-seek-mdb).</summary>
     protected override ushort CoercionFlags(MemberDecl member, int parameter) =>
-        parameter == 0 && member.Name is "FindFirst" or "FindNext" ? VariantAlphaBool : (ushort)0;
+        parameter == 0 && member.Name is "FindFirst" or "FindLast" or "FindNext" or "FindPrevious" ? VariantAlphaBool : (ushort)0;
 
     private const ushort VariantAlphaBool = 0x2;
 
@@ -1068,15 +1070,36 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             }
             if (!hasLaterKey)
             {
-                // r-wire/opt-seek calls 30-32: Seek("=", DISP_E_PARAMNOTFOUND) with no later key on a 1-column
-                // non-nullable (Required) non-Yes/No index (PK_W) sets NoMatch = True and leaves no current record
-                // (Field.Value -> 3021); whereas a leading Missing followed by a later key
-                // (r-cursor-1/seek-arguments call 89, r-q-cursor-dao/seek-omission-positions) truncates to an empty
-                // prefix and matches the first row. Nullable or Yes/No 1-column indexes (which would discriminate
-                // Null-key lookup vs unconditional NoMatch) and non-"=" operators stay refused by name.
+                // evidence/r-q119-dao-find-seek-recovery/find-empty-args-seek-accdb, find-empty-args-seek-mdb (skey calls
+                // 4614..4842): when the cursor has a current record, omitted sole Key1 (DISP_E_PARAMNOTFOUND) acts as a
+                // 0-column empty key prefix across required, nullable, Yes/No, and composite indexes ('=', '>', '>=' match
+                // the first index entry; '<=' misses with NoMatch=True and 3021).
+                // evidence/r-wire/opt-seek (call 31): Seek("=", DISP_E_PARAMNOTFOUND) after a prior missed Seek
+                // (NoMatch=True, no current record) on a 1-column required non-Yes/No index misses with NoMatch=True.
+                if (!table.NoMatch
+                    && table.CurrentRow is not null
+                    && op.Value is SeekOperator.Equal or SeekOperator.Greater or SeekOperator.GreaterOrEqual or SeekOperator.LessOrEqual)
+                {
+                    IndexRefusal emptyPrefixRefusal = table.Seek(op.Value, ReadOnlySpan<SeekKey>.Empty, out _);
+                    if (emptyPrefixRefusal == IndexRefusal.None)
+                    {
+                        _readsNullAfterAddNewMoveZero = false;
+                        ClearStaleSetIndexFlags();
+                        CaptureSeeChangesRow();
+                    }
+                    return emptyPrefixRefusal switch
+                    {
+                        IndexRefusal.None => CallResult.Nothing,
+                        IndexRefusal.KeyNotEncodable => CallResult.Fail(Failure.NotImplemented("Seek on an index whose key this codec cannot encode (GUID, Binary and NUMERIC keys are W-04/private-codecs)")),
+                        IndexRefusal.SortOrderNotModelled => CallResult.Fail(Failure.NotImplemented("NotModelled.SortOrder: an indexed Text seek on a sort order outside General, General - Legacy and General 97 (TextSeek)")),
+                        _ => CallResult.Fail(Failure.NotImplemented("Seek: " + emptyPrefixRefusal + " " + table.LastTraversalFailure?.Predicate)),
+                    };
+                }
                 ColumnDescriptor? soleColumn = columns == 1 ? keyColumns[0] : null;
                 bool requiredIndex = physical.Required(Database.Format.IndexDescriptor);
-                if (op.Value != SeekOperator.Equal
+                if (!table.NoMatch
+                    || table.CurrentRow is not null
+                    || op.Value != SeekOperator.Equal
                     || columns != 1
                     || soleColumn is null
                     || soleColumn.TypeCode == NativeTypes.Boolean
@@ -1084,7 +1107,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
                 {
                     return CallResult.Fail(Failure.NotModelled(
                         "NotModelled.SeekMissingSoleKey",
-                        $"Recordset.Seek('{op.Value}', DISP_E_PARAMNOTFOUND) without a later key on a {columns}-column index (required={requiredIndex}, type={soleColumn?.TypeCode}) is not recorded"));
+                        $"Recordset.Seek('{op.Value}', DISP_E_PARAMNOTFOUND) without a later key on a {columns}-column index (required={requiredIndex}, type={soleColumn?.TypeCode}, noMatch={table.NoMatch}) is not recorded"));
                 }
                 ReadOnlySpan<SeekKey> missKey = [new SeekKey(KeyValue.Null, InexactAbove: true)];
                 IndexRefusal missRefusal = table.Seek(SeekOperator.Equal, missKey, out _);
@@ -1110,16 +1133,17 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         for (int i = 0; i < keys.Length; i++)
         {
             ColumnDescriptor? column = keyColumns[i];
-            // Key1 (p1) admits one-level ByRef (typed VT_BYREF|T and VT_BYREF|VT_VARIANT) as by-value on ACCDB
-            // (r-q2-cursor-dao/byref-dao-move-seek call 46); MDB, nested ByRef and ByRef on Key2..Key13 are refused by name.
+            // Key1 and Key2 admit one-level ByRef (typed VT_BYREF|T and VT_BYREF|VT_VARIANT) as by-value on ACCDB and MDB
+            // (r-q2-cursor-dao/byref-dao-move-seek call 46; evidence/r-q119-dao-find-seek-recovery/find-empty-args-seek-accdb,
+            // find-empty-args-seek-mdb calls 4503..4600); nested ByRef and ByRef on Key3..Key13 are refused by name.
             NativeVariant* rawKey = Args.Cell(args[1 + i]);
-            NativeVariant keyCell = i == 0 && !IsMdb ? ByRefValues.Dereference(rawKey) : *rawKey;
+            NativeVariant keyCell = i <= 1 ? ByRefValues.Dereference(rawKey) : *rawKey;
             if (((VarType)keyCell.Vt & VarType.ByRef) != 0
                 || (((VarType)rawKey->Vt & VarType.ByRef) != 0 && TypedCall.IsMissing(&keyCell)))
             {
                 return CallResult.Fail(Failure.NotModelled(
                     "NotModelled.SeekKeyArgumentType",
-                    $"Recordset.Seek Key{i + 1} with {(VarType)rawKey->Vt} argument (only by-value, or ACCDB one-level ByRef on Key1, is recorded)"));
+                    $"Recordset.Seek Key{i + 1} with {(VarType)rawKey->Vt} argument (only by-value, or one-level ByRef on Key1/Key2, is recorded)"));
             }
             KeyArgumentFailure failure = KeyArgumentFailure.NotEncoded;
             SeekKey? key = column is null ? null
@@ -1501,22 +1525,34 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             return CallResult.Fail(Failure.NotModelled("NotModelled.CloneRequeryMove", "Find on a clone after the clone called Requery (not recorded)"));
         }
         ReadOnlySpan<char> text = argument != 0 && Args.TypeOf(argument) == VarType.Bstr ? Bstrs.Chars(Args.Cell(argument)->Pointer) : (Args.Text(argument) ?? "").AsSpan();
-        FindCriteria? criteria = Criteria(text, out ExpressionFailure? failure);
         if (Cursor is not PopulationCursor { ForwardOnly: false } cursor)
         {
             if (EditPending("Find") is { } pending)
             {
                 return pending;
             }
-            if (criteria is null)
+            if (Cursor is TableCursor)
             {
-                return CallResult.Fail(Failure.NotModelled("NotModelled.FindRefusalOrder", "a criteria that does not bind on a table-type or forward-only recordset: which error ACE reports first is not recorded (CUR-FIND)"));
+                // evidence/r-q119-dao-find-seek-recovery/find-miss-recovery-accdb, find-miss-recovery-mdb (refused1):
+                // OpenTable (1) raises 3251 before criteria parse/bind on all 4 Find* methods.
+                return Fail(3251, DaoErrors.NotSupportedForType);
             }
-            return Cursor is TableCursor ? Fail(3251, DaoErrors.NotSupportedForType) : Fail(3219, DaoErrors.InvalidOperation);
-        }
-        if (failure is { IsNotModelled: true })
-        {
-            return Published(failure);
+            // evidence/r-q119-dao-find-seek-recovery/find-miss-recovery-accdb, find-miss-recovery-mdb (refused8):
+            // OpenForwardOnly (8) raises 3219 before parse on FindFirst/FindLast, and parses/binds first (3070/3077)
+            // on FindNext/FindPrevious.
+            if (direction is FindDirection.Next or FindDirection.Previous)
+            {
+                FindCriteria? foCriteria = Criteria(text, out ExpressionFailure? foFail);
+                if (foFail is { IsNotModelled: true })
+                {
+                    return Published(foFail);
+                }
+                if (foCriteria is null && foFail is { Phase: not ExpressionPhase.Admit })
+                {
+                    return Published(foFail);
+                }
+            }
+            return Fail(3219, DaoErrors.InvalidOperation);
         }
         if (UnpublishedRead("Find") is { } unpublished)
         {
@@ -1527,7 +1563,22 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         DiscardEditFrame(); // FindFirst and its siblings discard a pending edit (CUR-EDIT)
         DiscardComplexChildStage();
         _staleEditModeAfterCloneCloseAbort = false;
-        FindResult result = criteria is null ? cursor.CriteriaFailed(direction) : cursor.Find(direction, criteria);
+        if (cursor.IsEffectivelyEmpty && direction is FindDirection.First or FindDirection.Last)
+        {
+            // evidence/r-q119-dao-find-seek-recovery/find-empty-args-seek-accdb, find-empty-args-seek-mdb (empN2/empN4):
+            // FindFirst and FindLast short-circuit on an empty recordset before criteria parse/bind, setting NoMatch=True.
+            _ = cursor.CriteriaFailed(direction);
+            _readsNullAfterAddNewMoveZero = false;
+            CaptureSeeChangesRow();
+            return CallResult.Nothing;
+        }
+        FindCriteria? criteria = Criteria(text, out ExpressionFailure? failure);
+        if (failure is { IsNotModelled: true })
+        {
+            return Published(failure);
+        }
+        bool isAdmitOnly = criteria is null && failure is { IsNotModelled: false, Phase: ExpressionPhase.Admit, Number: 3001 };
+        FindResult result = criteria is null ? cursor.CriteriaFailed(direction, isAdmitOnly) : cursor.Find(direction, criteria);
         if (result.Outcome is FindOutcome.Found or FindOutcome.NotFound)
         {
             _readsNullAfterAddNewMoveZero = false;
@@ -1551,6 +1602,13 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     private ExpressionSchema? _schema;
     private ExpressionContext? _context;
 
+    private sealed class SnapshotFindSchema(TableDefinition table) : ExpressionSchema(table)
+    {
+        public override bool IsSnapshotFind => true;
+
+        public override bool LeadsIndex(ColumnBinding field) => false;
+    }
+
     /// <summary>The bound criteria for this text: the kept one when text and effective host context match, else a new binding (kept when it binds).</summary>
     private FindCriteria? Criteria(ReadOnlySpan<char> text, out ExpressionFailure? failure)
     {
@@ -1566,7 +1624,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         {
             return kept;
         }
-        _schema ??= new ExpressionSchema(Cursor.Table);
+        _schema ??= RecordsetType == 4 ? new SnapshotFindSchema(Cursor.Table) : new ExpressionSchema(Cursor.Table);
         _context ??= Database.CreateExpressionContext(ExpressionUse.Find);
         FindCriteria? bound = FindCriteria.Bind(text.ToString(), _schema, _context, out failure, hostContext);
         if (bound is not null)
