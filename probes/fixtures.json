@@ -1539,6 +1539,20 @@
     "length": 106496,
     "provenance": "r-q-fmt-sort.fx-noop-mdb.6ac89378e7.a1 qk1-6ac89378e7e52a0bc83d6d36600a2b220d53dbc793d2d30d6cd0390d77c0e423 output:r-q-fmt-sort-noop-mdb.mdb"
   },
+  "r-q119-find-text-accdb": {
+    "role": "main",
+    "fileName": "r-q119-find-text-accdb.accdb",
+    "sha256": "7d02ed9dd7e8a22b95618d42cfe7ce7f4b46f8c513dfbd8836eeb7687b3cd95e",
+    "length": 249856,
+    "provenance": "r-q119-create-find-text-accdb.a1 qk1-4595805438b9a7b85508d9ed4cfa99eee948cb124e59562afbc9541efafdd7ff output:r-q119-find-text-accdb.accdb"
+  },
+  "r-q119-find-text-mdb": {
+    "role": "main",
+    "fileName": "r-q119-find-text-mdb.mdb",
+    "sha256": "299b678efdbd42015dc70174568f815f34fe0eef71a02c5780c662d1a71f8302",
+    "length": 155648,
+    "provenance": "r-q119-create-find-text-mdb.a1 qk1-5a56ad5b04a46af9294a79adfe517f475edc814b64eb8caa0c97cf8dcaa1b01b output:r-q119-find-text-mdb.mdb"
+  },
   "r-q13-calcdb-new-accdb": {
     "role": "main",
     "fileName": "r-fmt-1-accdb-empty.accdb",
