@@ -352,6 +352,13 @@ public class ExpressionSchema
     /// <summary>Whether this schema is binding a SQL WHERE clause (allows GUID text equality forms).</summary>
     public virtual bool IsWhereContext => false;
 
+    /// <summary>
+    /// Whether this schema is binding a DAO Snapshot (<c>dbOpenSnapshot</c>) <c>Find*</c> criteria
+    /// (evidence/r-q119-dao-find-seek-recovery/find-indexed-text-accdb, find-indexed-text-mdb): snapshots do not apply
+    /// the dynaset leading-index text quirks and evaluate positive wildcard-free <c>LIKE</c> via ACE's snapshot rule.
+    /// </summary>
+    public virtual bool IsSnapshotFind => false;
+
     /// <summary>Whether an index of the field's table has this column first.</summary>
     public virtual bool LeadsIndex(ColumnBinding field) => _indexedFirst.Contains(field.Column.PhysicalNumber);
 
@@ -1300,12 +1307,11 @@ public sealed unsafe partial class BoundExpression : IDisposable
                         Unwind(sp);
                         return false;
                     }
-                    if (ins.Flag && IndexedSubjectOpen(stack[sp - 1].Value))
-                    {
-                        Unwind(sp);
-                        return false;
-                    }
-                    r = ScalarKernel.Match(_descriptors[ins.Descriptor], stack[sp - 1].Value, _patterns[ins.Operand]!, _active);
+                    // evidence/r-q119-dao-find-seek-recovery/find-indexed-text-accdb, find-indexed-text-mdb:
+                    // In DAO Find, `S Not Like '*'` evaluates Null to Null (NoMatch), never matching NULL rows.
+                    r = ins.Flag && (VarType)stack[sp - 1].Value.Vt == VarType.Null
+                        ? ScalarOutcome.Of(ScalarLiterals.Null)
+                        : ScalarKernel.Match(_descriptors[ins.Descriptor], stack[sp - 1].Value, _patterns[ins.Operand]!, _active);
                     Release(ref stack[sp - 1]);
                     sp--;
                     // r-def-expr-sql/expr-operator-spellings call 224: VarType('a' Like 'a' Like 'a') = 11, TypeName = "Boolean"
@@ -3249,17 +3255,6 @@ public sealed unsafe partial class BoundExpression : IDisposable
         return TextSearchStatus.NotFound;
     }
 
-    /// <summary>CUR-FIND indexed Text: a non-ASCII subject under an indexed Like may take a collation range (R-SORT-3 LIKE-RANGE-01/05).</summary>
-    private bool IndexedSubjectOpen(in NativeVariant subject)
-    {
-        if (subject.Vt == (ushort)VarType.Bstr && !System.Text.Ascii.IsValid(Bstrs.Chars(subject.Pointer)))
-        {
-            LastFailure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.FindIndexedText", "a non-ASCII value under Like on a Text column that leads an index");
-            return true;
-        }
-        return false;
-    }
-
     /// <summary>
     /// Evaluate indexed Text <c>K LIKE '&lt;prefix&gt;*'</c> using the database's General-family collation prefix
     /// (qualified.md R-SORT-3 LIKE-RANGE-01/05).
@@ -4238,23 +4233,28 @@ public sealed unsafe partial class BoundExpression : IDisposable
                 // 0; Find Q <> Null finds the rows where Q is not Null).
                 return IsNull(node.Left!, negated: true, node.Offset, at);
             }
-            if (Find)
+            if (Find && node.Operation == ScalarOperation.Equal && !schema.IsSnapshotFind)
             {
-                if (node.Operation == ScalarOperation.Equal
-                    && node.Left is { Kind: SyntaxKind.Name } eqField
-                    && node.Right is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Text } eqLit
+                (SyntaxNode? eqField, SyntaxNode? eqLit) = (node.Left, node.Right) switch
+                {
+                    ({ Kind: SyntaxKind.Name }, { Kind: SyntaxKind.Literal, Literal: LiteralKind.Text }) => (node.Left, node.Right),
+                    ({ Kind: SyntaxKind.Literal, Literal: LiteralKind.Text }, { Kind: SyntaxKind.Name }) => (node.Right, node.Left),
+                    _ => ((SyntaxNode?)null, (SyntaxNode?)null),
+                };
+                if (eqField is not null
+                    && eqLit is not null
                     && Indexed(eqField) is { } eqCol
                     && IsIndexedText(eqCol)
                     && (eqLit.DoubledDelimiter || (eqLit.Text is "" && eqCol.Column.TypeCode == NativeTypes.Text)))
                 {
-                    // r-cursor-1b/find-text-quotes calls 60/69 (`S = 'O''Brien'`), 132/141 (`S = "a""b"`):
-                    // indexed-Text Find equality against a literal whose spelling doubles its delimiter returns NoMatch (-1).
-                    // evidence/r-q89-ready-gate/timer-and-find-indexed-text-accdb (baa537adde.a1 calls 127..130):
-                    // indexed-Text Find equality against an empty string literal (`S = ''`) returns NoMatch (-1) even when
-                    // a row stores S = '' (CUR-FIND miss positioning then resets FindFirst to row 1).
+                    // r-cursor-1b/find-text-quotes calls 60/69 (`S = 'O''Brien'`), 132/141 (`S = "a""b"`),
+                    // evidence/r-q89-ready-gate/timer-and-find-indexed-text-accdb (calls 127..130 `S = ''`), and
+                    // evidence/r-q119-dao-find-seek-recovery/find-indexed-text-accdb, find-indexed-text-mdb:
+                    // on a dynaset whose Text column leads an index, equality (in either operand order) against '' or a
+                    // doubled-delimiter literal returns NoMatch (-1); all non-equality comparisons (<>, <, <=, >, >=),
+                    // cross-quoted literals, trailing spaces, case folding, non-ASCII, and snapshots evaluate normally.
                     return FalseBooleanLiteral();
                 }
-                CheckIndexedText(node.Left!, node.Right!, like: false);
             }
             if (node.Operation is ScalarOperation.Equal or ScalarOperation.NotEqual)
             {
@@ -4460,24 +4460,36 @@ public sealed unsafe partial class BoundExpression : IDisposable
             }
             bool effectiveAnsi92 = ansi92Like || node.Alike;
             SyntaxNode pattern = node.Right!;
-            if (Find)
+            if (Find && !node.Negated && pattern is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Text, Text: { } likeText } likeLit)
             {
-                if (!node.Negated
-                    && node.Left is { Kind: SyntaxKind.Name } likeField
-                    && pattern is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Text, Text: { } likeText } likeLit
+                if (schema.IsSnapshotFind)
+                {
+                    // evidence/r-q119-dao-find-seek-recovery/find-indexed-text-accdb, find-indexed-text-mdb (TI(4), TU(4), SQL TI/TU(4)):
+                    // DAO Snapshot positive LIKE '' on a Text subject returns NoMatch (-1).
+                    if (likeText.Length == 0 && IsSnapshotTextSubject(node.Left!))
+                    {
+                        return FalseBooleanLiteral();
+                    }
+                }
+                else if (node.Left is { Kind: SyntaxKind.Name } likeField
                     && Indexed(likeField) is { } likeCol
                     && IsIndexedText(likeCol)
-                    && (likeText == "*" || (likeLit.DoubledDelimiter && System.Text.Ascii.IsValid(likeText) && IsCollationPrefixPattern(likeText, effectiveAnsi92, out _))))
+                    && (likeText == "*"
+                        || (likeLit.DoubledDelimiter
+                            && IsCollationPrefixPattern(likeText, effectiveAnsi92, out string likePrefix)
+                            && likePrefix.Length > 0
+                            && likePrefix[^1] is not ('\'' or '"'))))
                 {
-                    // r-cursor-1b/find-like-patterns calls 276/285/294 (`S Like '*'`) and 411/420 (`S Like 'O''B*'`):
-                    // indexed-Text Find LIKE against '*' alone or an ASCII prefix literal with a doubled delimiter returns NoMatch (-1);
-                    // non-prefix doubled-delimiter patterns stay NotModelled.FindIndexedText (qualified.md:2078).
+                    // r-cursor-1b/find-like-patterns calls 276/285/294 (`S Like '*'`) and 411/420 (`S Like 'O''B*'`), and
+                    // evidence/r-q119-dao-find-seek-recovery/find-indexed-text-accdb, find-indexed-text-mdb:
+                    // on a dynaset whose Text column leads an index, positive LIKE '*' and prefix LIKE with a doubled
+                    // delimiter followed by non-delimiter characters before '*' (`O''B*`, `O''Brien*`) return NoMatch (-1);
+                    // patterns ending in the doubled delimiter before '*' (`O''*`, `a''*`, `a""*`), non-prefix patterns,
+                    // NOT LIKE, and non-ASCII patterns evaluate identically to an unindexed scan.
                     return FalseBooleanLiteral();
                 }
-                CheckIndexedText(node.Left!, pattern, like: true);
             }
             ColumnBinding? likeColumn = node.Left is { Kind: SyntaxKind.Name } name ? Indexed(name) : null;
-            bool findIndexed = Find && likeColumn is { } findCol && IsIndexedText(findCol);
             IndexedTextLikeKind queryIndexed = Query && likeColumn is { } queryCol
                 ? schema.QueryIndexedLike(queryCol)
                 : IndexedTextLikeKind.None;
@@ -4726,13 +4738,25 @@ public sealed unsafe partial class BoundExpression : IDisposable
             int depth = subject.Depth;
             if (pattern is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Text })
             {
-                Program.Add(new Instruction(Op.LikeConstant, Patterns.Count, Descriptor(ScalarOperation.Like, node.Offset, 2, subject.Contract, OperandContract.Literal), findIndexed));
-                Patterns.Add(LikePattern.Compile(pattern.Text, effectiveAnsi92));
+                string patternText = pattern.Text!;
+                if (Find && schema.IsSnapshotFind && !node.Negated && IsSnapshotTextSubject(node.Left!) && patternText.Length > 0 && patternText.AsSpan().IndexOfAny("*?#[") < 0)
+                {
+                    if (patternText.Length == 1)
+                    {
+                        throw Open("NotModelled.FindSnapshotSingleCharLike", "DAO Snapshot positive LIKE with a 1-character wildcard-free literal is not recorded");
+                    }
+                    // evidence/r-q119-dao-find-seek-recovery/find-indexed-text-accdb, find-indexed-text-mdb (TI(4), TU(4), SQL TI/TU(4)):
+                    // DAO Snapshot positive LIKE with a wildcard-free literal (length >= 2) on a Text subject drops its final
+                    // character and matches as '<prefix>*' (e.g. 'AlphX' -> 'Alph*' matches 'Alpha'/'alpha '; 'O''Brien' -> "O'Brie*").
+                    patternText = string.Concat(patternText.AsSpan(0, patternText.Length - 1), "*");
+                }
+                Program.Add(new Instruction(Op.LikeConstant, Patterns.Count, Descriptor(ScalarOperation.Like, node.Offset, 2, subject.Contract, OperandContract.Literal), Flag: Find && node.Negated));
+                Patterns.Add(LikePattern.Compile(patternText, effectiveAnsi92));
             }
             else
             {
                 Bound p = Bind(pattern, at + 1);
-                Program.Add(new Instruction(Op.LikeValue, effectiveAnsi92 ? 1 : 0, Descriptor(ScalarOperation.Like, node.Offset, 2, subject.Contract, p.Contract), findIndexed));
+                Program.Add(new Instruction(Op.LikeValue, effectiveAnsi92 ? 1 : 0, Descriptor(ScalarOperation.Like, node.Offset, 2, subject.Contract, p.Contract), Flag: false));
                 depth = Math.Max(depth, p.Depth + 1);
             }
             if (node.Negated)
@@ -5925,6 +5949,20 @@ public sealed unsafe partial class BoundExpression : IDisposable
         private bool IsIndexedText(ColumnBinding field) => field.Column.TypeCode is NativeTypes.Text or NativeTypes.Memo && schema.LeadsIndex(field);
 
         /// <summary>The field a name resolves to, without raising its failure (the indexed-Text checks only look).</summary>
+        private bool IsSnapshotTextSubject(SyntaxNode subject)
+        {
+            if (subject.Kind != SyntaxKind.Name || subject.Text is null)
+            {
+                return false;
+            }
+            if (schema.Substitute(subject) is { } slot)
+            {
+                return slot.Declared == VarType.Bstr && !slot.IsExtendedDateTime;
+            }
+            return schema.Resolve(subject, out _) is { } col
+                && col.Column.TypeCode is NativeTypes.Text or NativeTypes.Memo;
+        }
+
         private ColumnBinding? Indexed(SyntaxNode name) => schema.Substitute(name) is null ? schema.Resolve(name.Text!, out _) : null;
 
         private Bound FalseBooleanLiteral()
@@ -5932,31 +5970,6 @@ public sealed unsafe partial class BoundExpression : IDisposable
             Program.Add(new Instruction(Op.LoadConstant, Constants.Count, 0));
             Constants.Add(ScalarLiterals.Boolean(false));
             return new Bound(StaticType.Boolean, OperandContract.BooleanLiteral, 1);
-        }
-
-        /// <summary>
-        /// CUR-FIND indexed Text (qualified.md): unrecorded combinations — non-equality or swapped-operand doubled delimiters
-        /// or empty-string literals on indexed Text, NOT LIKE with doubled delimiter or <c>*</c>, and non-ASCII patterns —
-        /// stay named NotModelled.FindIndexedText.
-        /// </summary>
-        private void CheckIndexedText(SyntaxNode left, SyntaxNode right, bool like)
-        {
-            (SyntaxNode? field, SyntaxNode? literal) = (left, right) switch
-            {
-                ({ Kind: SyntaxKind.Name }, { Kind: SyntaxKind.Literal, Literal: LiteralKind.Text }) => (left, right),
-                ({ Kind: SyntaxKind.Literal, Literal: LiteralKind.Text }, { Kind: SyntaxKind.Name }) when !like => (right, left),
-                _ => ((SyntaxNode?)null, (SyntaxNode?)null),
-            };
-            if (field is null || literal is null || Indexed(field) is not { } column || !IsIndexedText(column))
-            {
-                return;
-            }
-            if (literal.DoubledDelimiter
-                || (!like && literal.Text is "" && column.Column.TypeCode == NativeTypes.Text)
-                || (like && (literal.Text == "*" || !System.Text.Ascii.IsValid(literal.Text))))
-            {
-                throw Open("NotModelled.FindIndexedText", $"{column.Column.Name} leads an index: a literal with a doubled delimiter, empty string, Like '*' or a non-ASCII pattern is answered by a rule not identified (qualified.md CUR-FIND indexed Text)");
-            }
         }
 
         private static bool HasDisallowedMemoLikePrefixChar(SortDescriptor sort, string text)

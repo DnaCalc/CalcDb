@@ -68,12 +68,13 @@ public sealed class DeletedRecordTests
         (TableDefinition table, ExpressionContext ctx) = LoadTableR();
         using var cursor = new FailingCursor(table, CursorFailure.DeletedRecord, "row deleted");
 
+        // evidence/r-q119-dao-find-seek-recovery/find-sql-and-deleted-accdb, find-sql-and-deleted-mdb:
+        // Find skips externally deleted rows cleanly without raising 3167.
         using FindCriteria? criteria = FindCriteria.Bind("ID = 1", new ExpressionSchema(table), ctx, out ExpressionFailure? bindFail);
         Assert.Null(bindFail);
         Assert.NotNull(criteria);
-        Assert.Equal(RowTest.Failed, criteria.Test(cursor));
-        Assert.True(criteria.LastFailure?.IsNotModelled);
-        Assert.Equal("NotModelled.FindDeletedRecord", criteria.LastFailure?.NotModelled);
+        Assert.Equal(RowTest.NoMatch, criteria.Test(cursor));
+        Assert.Null(criteria.LastFailure);
 
         var binder = new ExpressionRuleBinder(ctx);
         using IMutationRule? rule = binder.BindFieldRule(table, table.Columns.First(c => c.Name == "V"), "> 0", out string? notAdmitted);

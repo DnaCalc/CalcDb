@@ -52,8 +52,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         .Get("Bookmark", (self, args) => Live(self, r => r.GetBookmark()))
         .Put("Bookmark", (self, args) => { nint value = args[^1]; return Live(self, r => r.SetBookmark(value)); })
         .Get("LastModified", (self, args) => Live(self, r => r.LastModified()))
-        .Get("EOF", (self, args) => Live(self, r => Bool(r.IsAtEof)))
-        .Get("BOF", (self, args) => Live(self, r => r.WhereFailureGuard("BOF") ?? Bool(r.IsAtBof)))
+        .Get("EOF", (self, args) => Live(self, r => Bool(r.IsAtEof || r._findRetainedEof)))
+        .Get("BOF", (self, args) => Live(self, r => r.WhereFailureGuard("BOF") ?? Bool(r.IsAtBof || r._findRetainedBof)))
         .Get("NoMatch", (self, args) => Live(self, r => Bool(r._noMatch)))
         .Get("AbsolutePosition", (self, args) => Live(self, r => r.AbsolutePosition()))
         .Put("AbsolutePosition", (self, args) => { nint value = args[^1]; return Live(self, r => r.SetAbsolutePosition(value)); })
@@ -435,6 +435,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     private string _filter = "";
     private string _sort = "";
     private bool _noMatch;
+    private bool _findRetainedBof;
+    private bool _findRetainedEof;
     private int _selectOrdinalValue;
     private int _maxVisitedOrdinal = -1;
     private int _selectOrdinal
@@ -715,9 +717,9 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
 
     private CallResult ReadRowIdField(RowId? rowId, int ordinal, bool fromCollect)
     {
-        if (fromCollect)
+        if (fromCollect && _appendOnly)
         {
-            return CallResult.Fail(Failure.NotModelled("NotModelled.QueryRecordsetAppendOnlyCollect", "Recordset.Collect on an appended SELECT recordset row (not recorded)"));
+            return CallResult.Fail(Failure.NotModelled("NotModelled.QueryRecordsetAppendOnlyCollect", "Recordset.Collect on an append-only SELECT recordset row (not recorded)"));
         }
         if (!_isSingleTableRowSelect || Plan.Sources[0].Table is not { } table)
         {
@@ -1567,7 +1569,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             return !IsMdb || (VarType)ByRefValues.Dereference(Args.Cell(args[0])).Vt == VarType.I4;
         }
-        return !IsMdb && member.Name is "FindFirst" or "FindLast" or "FindNext" or "FindPrevious";
+        return member.Name is "FindFirst" or "FindLast" or "FindNext" or "FindPrevious";
     }
 
     protected override Failure? ScalarArgumentRefusal(MemberDecl member, int parameter, VarType sourceType, bool fromByRef) => (member.Name, parameter) switch
@@ -1614,21 +1616,17 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             Failure.NotModelled(
                 "NotModelled.PercentPositionArgumentType",
                 $"Recordset.PercentPosition put with {sourceType} argument (only I4, I2, UI1, R4, R8, Date, Currency, BSTR, Bool, Empty and Null are recorded)"),
-        ("FindFirst" or "FindNext", 0) when sourceType is not (
-            VarType.Bstr or VarType.Empty or VarType.Null or VarType.I4 or VarType.R8 or VarType.Bool) =>
+        ("FindFirst" or "FindLast" or "FindNext" or "FindPrevious", 0) when sourceType is not (
+            VarType.Bstr or VarType.Empty or VarType.Null or VarType.I2 or VarType.I4 or VarType.R8 or VarType.Date or VarType.Bool) =>
             Failure.NotModelled(
                 "NotModelled.FindCriteriaType",
-                $"Recordset.{member.Name} criteria with {sourceType} argument (only BSTR, Empty, Null, I4, R8 and Bool are recorded)"),
-        ("FindLast" or "FindPrevious", 0) when sourceType is not (VarType.Bstr or VarType.Null) =>
-            Failure.NotModelled(
-                "NotModelled.FindCriteriaType",
-                $"Recordset.{member.Name} criteria with {sourceType} argument (only BSTR and Null are recorded)"),
+                $"Recordset.{member.Name} criteria with {sourceType} argument (only BSTR, Empty, Null, I2, I4, R8, Date and Bool are recorded)"),
         _ => null,
     };
 
-    /// <summary>The FindFirst/FindNext criteria coerces a VT_BOOL as "True" (VARIANT_ALPHABOOL; R-CURSOR-1 CUR-FIND).</summary>
+    /// <summary>Find* criteria coerces VT_BOOL as "True"/"False" (VARIANT_ALPHABOOL; R-CURSOR-1 CUR-FIND, evidence/r-q119-dao-find-seek-recovery/find-empty-args-seek-accdb, find-empty-args-seek-mdb).</summary>
     protected override ushort CoercionFlags(MemberDecl member, int parameter) =>
-        parameter == 0 && member.Name is "FindFirst" or "FindNext" ? VariantAlphaBool : (ushort)0;
+        parameter == 0 && member.Name is "FindFirst" or "FindLast" or "FindNext" or "FindPrevious" ? VariantAlphaBool : (ushort)0;
 
     private const ushort VariantAlphaBool = 0x2;
 
@@ -1786,6 +1784,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         }
         DiscardEditFrame();
         DiscardComplexChildStage();
+        _findRetainedBof = false;
+        _findRetainedEof = false;
         return CallResult.Nothing;
     }
 
@@ -1954,6 +1954,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             _addedRowIndex = addedSlot;
             _selectOrdinal = addedSlot >= 0 ? (int)cursorCount + addedSlot : -1;
         }
+        _findRetainedBof = false;
+        _findRetainedEof = false;
         _movedSinceOpen = true;
         CaptureNewlyPopulatedSnapshotRows(_selectOrdinal);
         CaptureSeeChangesRow();
@@ -2071,6 +2073,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             _addedRowIndex = firstAdded;
             _addedRowBof = false;
             _addedRowEof = false;
+            _findRetainedBof = false;
+            _findRetainedEof = false;
             _noMatch = false;
             _selectOrdinal = (int)Math.Max(0, Cursor.RecordCount) + firstAdded;
             _movedSinceOpen = true;
@@ -2086,6 +2090,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             _addedRowIndex = -1;
             _addedRowBof = false;
             _addedRowEof = false;
+            _findRetainedBof = false;
+            _findRetainedEof = false;
             _noMatch = false;
             _selectOrdinal = -1;
             return Fail(3021, DaoErrors.NoCurrentRecord);
@@ -2099,6 +2105,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             _addedRowIndex = -1;
             _addedRowBof = false;
             _addedRowEof = false;
+            _findRetainedBof = false;
+            _findRetainedEof = false;
             _noMatch = false;
             _selectOrdinal = Cursor.Bof || Cursor.Eof ? -1 : rawOrd;
             _lastRowViaDirectMoveLast = false;
@@ -2155,6 +2163,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             _deletedCursorOrdinal = -1;
             _deletedAddedRowIndex = -1;
             _noMatch = false;
+            _findRetainedBof = false;
+            _findRetainedEof = false;
             _addedRowIndex = lastAdded;
             _addedRowBof = false;
             _addedRowEof = false;
@@ -2179,6 +2189,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             _addedRowIndex = -1;
             _addedRowBof = false;
             _addedRowEof = false;
+            _findRetainedBof = false;
+            _findRetainedEof = false;
             _noMatch = false;
             _selectOrdinal = -1;
             return Fail(3021, DaoErrors.NoCurrentRecord);
@@ -2285,6 +2297,9 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         }
         int prevOrdinal = _deletedCurrent ? _deletedCursorOrdinal : _selectOrdinal;
         bool wasBof = Cursor.Bof;
+        bool hadRetainedBof = _findRetainedBof;
+        bool hadRetainedEof = _findRetainedEof;
+        bool hadNoMatch = _noMatch;
         int nextOrdinal = wasBof ? 0 : prevOrdinal + 1;
         MoveOutcome outcome = StepCursorNextNonDeleted(ref nextOrdinal);
         if (outcome == MoveOutcome.ReachedBoundary && Cursor.Eof && _keyset.FirstLiveIndex() is int firstIdx)
@@ -2293,6 +2308,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             _deletedCursorOrdinal = -1;
             _deletedAddedRowIndex = -1;
             _noMatch = false;
+            _findRetainedBof = false;
+            _findRetainedEof = false;
             _addedRowIndex = firstIdx;
             _addedRowBof = false;
             _addedRowEof = false;
@@ -2308,7 +2325,20 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             _deletedCursorOrdinal = -1;
             _deletedAddedRowIndex = -1;
             _addedRowBof = false;
-            _noMatch = false;
+            if (outcome == MoveOutcome.ReachedBoundary && Cursor.Eof && (hadRetainedBof || hadRetainedEof))
+            {
+                // evidence/r-q119-dao-find-seek-recovery/find-miss-recovery-accdb, find-miss-recovery-mdb (calls 1802, 2382):
+                // stepping past EOF from a FindLast miss started at BOF retains BOF=True alongside EOF=True and keeps NoMatch=True.
+                _findRetainedBof = hadRetainedBof;
+                _findRetainedEof = false;
+                _noMatch = hadNoMatch;
+            }
+            else
+            {
+                _findRetainedBof = false;
+                _findRetainedEof = false;
+                _noMatch = false;
+            }
             _selectOrdinal = Cursor.Bof || Cursor.Eof ? -1 : nextOrdinal;
             _lastRowViaDirectMoveLast = false;
             if (_selectOrdinal > 0)
@@ -2483,15 +2513,32 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         }
         int prevOrdinal = _deletedCurrent ? _deletedCursorOrdinal : _selectOrdinal;
         bool wasEof = Cursor.Eof;
+        bool hadRetainedBof = _findRetainedBof;
+        bool hadRetainedEof = _findRetainedEof;
+        bool hadNoMatch = _noMatch;
         int prevOrd = wasEof ? (int)Math.Max(0, Cursor.RecordCount) - 1 : prevOrdinal - 1;
-        CallResult result = Moved(StepCursorPreviousNonDeleted(ref prevOrd));
+        MoveOutcome prevOutcome = StepCursorPreviousNonDeleted(ref prevOrd);
+        CallResult result = Moved(prevOutcome);
         if (result.Failure is null)
         {
             _deletedCurrent = false;
             _deletedCursorOrdinal = -1;
             _deletedAddedRowIndex = -1;
             _addedRowBof = false;
-            _noMatch = false;
+            if (prevOutcome == MoveOutcome.ReachedBoundary && Cursor.Bof && (hadRetainedBof || hadRetainedEof))
+            {
+                // evidence/r-q119-dao-find-seek-recovery/find-miss-recovery-accdb, find-miss-recovery-mdb (calls 1875, 2455):
+                // stepping before BOF from a FindFirst miss started at EOF retains EOF=True alongside BOF=True and keeps NoMatch=True.
+                _findRetainedEof = hadRetainedEof;
+                _findRetainedBof = false;
+                _noMatch = hadNoMatch;
+            }
+            else
+            {
+                _findRetainedBof = false;
+                _findRetainedEof = false;
+                _noMatch = false;
+            }
             _selectOrdinal = Cursor.Bof || Cursor.Eof ? -1 : prevOrd;
             _lastRowViaDirectMoveLast = false;
             if (_selectOrdinal > 0)
@@ -2890,6 +2937,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             _addedRowIndex = -1;
             _addedRowBof = false;
             _addedRowEof = false;
+            _findRetainedBof = false;
+            _findRetainedEof = false;
             _noMatch = false;
             _selectOrdinal = target;
             _movedSinceOpen = true;
@@ -2921,6 +2970,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             _addedRowIndex = addedIdx;
             _addedRowBof = false;
             _addedRowEof = false;
+            _findRetainedBof = false;
+            _findRetainedEof = false;
             _noMatch = false;
             _selectOrdinal = target;
             _movedSinceOpen = true;
@@ -2994,76 +3045,51 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             return wf;
         }
-        if (RecordsetType == 8 || (_options & 256) != 0)
-        {
-            return Fail(3219, DaoErrors.InvalidOperation);
-        }
-        bool recordedSnapshotFind = _isSingleTableRowSelect && RecordsetType == 4 && _hasOrderBy && !_isLazyUnorderedSnapshot;
-        if (!((_isSingleTableRowSelect && RecordsetType == 2) || recordedSnapshotFind || (_isUpdatableJoin && RecordsetType == 2)))
+        if (Plan.IsCrosstab || (RecordsetType is not (2 or 4 or 8) && (_options & 256) == 0))
         {
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.QueryRecordsetFind",
-                $"Recordset.Find{direction} on a non-dynaset or complex SELECT recordset (only single-table dynaset, ordered single-table snapshot and keyed 2-table join dynasets are recorded)"));
+                $"Recordset.Find{direction} on a crosstab or unsupported-type ({RecordsetType}) SELECT recordset is not recorded"));
         }
         ReadOnlySpan<char> text = argument != 0 && Args.TypeOf(argument) == VarType.Bstr
             ? Bstrs.Chars(Args.Cell(argument)->Pointer)
             : (Args.Text(argument) ?? "").AsSpan();
-        BoundExpression? criteria = BindSelectCriteria(text, out ExpressionFailure? exprFailure);
-        if (criteria is null)
+        if (RecordsetType == 8 || (_options & 256) != 0)
         {
-            if (exprFailure!.IsNotModelled)
+            // evidence/r-q119-dao-find-seek-recovery/find-miss-recovery-accdb, find-miss-recovery-mdb:
+            // ForwardOnly (8) raises 3219 before parse on FindFirst/FindLast, and parses/binds first (3070/3077)
+            // on FindNext/FindPrevious before raising 3219.
+            if (direction is FindDirection.Next or FindDirection.Previous)
             {
-                return CallResult.Fail(Failure.NotModelled(exprFailure.NotModelled!, exprFailure.Message));
-            }
-            DiscardEditFrame();
-            DiscardComplexChildStage();
-            if (_joinFrames is not null)
-            {
-                _joinFrames[0]?.Discard();
-                _joinFrames[1]?.Discard();
-                _dirtyJoinSource = -1;
-                _joinCurrentChildAbsent = false;
-                _joinAddNew = false;
-            }
-            if (direction == FindDirection.First)
-            {
-                if (_emptyAllDeleted || _selectBeforeAndAfter || _deletedRows is { Count: > 0 } || _deletedJoinChildRows is { Count: > 0 } || _keyset.HasAnyAddedSlots)
+                BoundExpression? foCriteria = BindSelectCriteria(text, out ExpressionFailure? foFail);
+                if (foFail is { IsNotModelled: true })
                 {
-                    return CallResult.Fail(Failure.NotModelled(
-                        "NotModelled.QueryRecordsetFindFailureAfterDelete",
-                        "FindFirst criteria failure on a SELECT recordset with deleted or added rows is not recorded"));
+                    return CallResult.Fail(Failure.NotModelled(foFail.NotModelled!, foFail.Message));
                 }
-                if (Cursor.MoveFirst() is MoveOutcome.Moved or MoveOutcome.ReachedBoundary)
+                if (foCriteria is null && foFail is { Phase: not ExpressionPhase.Admit })
                 {
-                    // r-wire/opt-find-criteria calls 10-12: a FindFirst criteria failure moves a non-empty recordset
-                    // to its first row while leaving NoMatch unchanged (matching PopulationCursor.CriteriaFailed).
-                    _selectOrdinal = 0;
-                    _deletedCurrent = false;
-                    _deletedCursorOrdinal = -1;
-                    _deletedAddedRowIndex = -1;
-                    _emptyAllDeleted = false;
-                    _addedRowIndex = -1;
-                    _addedRowBof = false;
-                    _addedRowEof = false;
-                    _movedSinceOpen = true;
-                    _lastRowViaDirectMoveLast = false;
-                    CaptureSeeChangesRow();
+                    return Fail(foFail.Number, foFail.Message);
                 }
             }
-            return Fail(exprFailure.Number, exprFailure.Message);
+            return Fail(3219, DaoErrors.InvalidOperation);
         }
-        DiscardEditFrame();
-        DiscardComplexChildStage();
-        if (_joinFrames is not null)
+
+        bool isEffectivelyEmpty = !_keyset.HasLiveAddedRows && (_emptyAllDeleted || _selectBeforeAndAfter || (IsAtBof && IsAtEof));
+        if (isEffectivelyEmpty && direction is FindDirection.First or FindDirection.Last)
         {
-            _joinFrames[0]?.Discard();
-            _joinFrames[1]?.Discard();
-            _dirtyJoinSource = -1;
-            _joinCurrentChildAbsent = false;
-            _joinAddNew = false;
+            // evidence/r-q119-dao-find-seek-recovery/find-empty-args-seek-accdb, find-empty-args-seek-mdb (empS2/empS4):
+            // FindFirst and FindLast short-circuit on an empty SELECT recordset before criteria parse/bind, setting NoMatch=True.
+            DiscardPendingFindEdits();
+            _noMatch = true;
+            _findRetainedBof = false;
+            _findRetainedEof = false;
+            return CallResult.Nothing;
         }
+
         bool savedAtBof = IsAtBof;
         bool savedAtEof = IsAtEof;
+        bool savedRetainedBof = _findRetainedBof;
+        bool savedRetainedEof = _findRetainedEof;
         int savedOrdinal = _selectOrdinal;
         bool savedDeletedCurrent = _deletedCurrent;
         int savedDeletedCursorOrd = _deletedCursorOrdinal;
@@ -3074,9 +3100,52 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         bool savedAddedEof = _addedRowEof;
         bool savedEmptyAllDeleted = _emptyAllDeleted;
 
+        BoundExpression? criteria = BindSelectCriteria(text, out ExpressionFailure? exprFailure);
+        if (criteria is null)
+        {
+            if (exprFailure!.IsNotModelled)
+            {
+                return CallResult.Fail(Failure.NotModelled(exprFailure.NotModelled!, exprFailure.Message));
+            }
+            DiscardPendingFindEdits();
+            bool isAdmitOnly = exprFailure is { IsNotModelled: false, Phase: ExpressionPhase.Admit, Number: 3001 };
+            if (isAdmitOnly && !HasSelectFindCandidates(direction, savedAtBof, savedAtEof, savedOrdinal, savedDeletedCurrent, savedDeletedCursorOrd, savedDeletedAddedIdx, savedAtAddedRow, savedAddedIndex, isEffectivelyEmpty))
+            {
+                // evidence/r-q119-dao-find-seek-recovery/find-empty-args-seek-accdb, find-empty-args-seek-mdb (fargS2/fargS4):
+                // non-boolean value criteria (3001) succeed with NoMatch=True when FindNext/FindPrevious has 0 candidate rows.
+                _noMatch = true;
+                return CallResult.Nothing;
+            }
+            RepositionAfterFindError(
+                direction,
+                savedAtBof,
+                savedAtEof,
+                savedRetainedBof,
+                savedRetainedEof,
+                savedOrdinal,
+                savedDeletedCurrent,
+                savedDeletedCursorOrd,
+                savedDeletedAddedIdx,
+                savedAtAddedRow,
+                savedAddedIndex,
+                savedAddedBof,
+                savedAddedEof,
+                savedEmptyAllDeleted);
+            return Fail(exprFailure.Number, exprFailure.Message);
+        }
+
+        DiscardPendingFindEdits();
+        if (isEffectivelyEmpty)
+        {
+            _noMatch = true;
+            _findRetainedBof = false;
+            _findRetainedEof = false;
+            return CallResult.Nothing;
+        }
+
         if (direction is FindDirection.First or FindDirection.Next)
         {
-            if (direction == FindDirection.Next && savedAtEof)
+            if (direction == FindDirection.Next && (savedAtBof || savedAtEof))
             {
                 _noMatch = true;
                 return CallResult.Nothing;
@@ -3090,7 +3159,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             }
             int curOrdForNext = savedDeletedCurrent ? savedDeletedCursorOrd : savedOrdinal;
             int startOrd = direction == FindDirection.Next
-                ? (savedAtBof ? 0 : curOrdForNext + 1)
+                ? curOrdForNext + 1
                 : 0;
             MoveOutcome startOutcome;
             int ord;
@@ -3110,9 +3179,12 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 {
                     if (!MoveCursorToFindStart(startOrd, out startOutcome, out CallResult? moveFailure))
                     {
-                        RestoreCursorAfterFindFailure(
+                        RepositionAfterFindError(
+                            direction,
                             savedAtBof,
                             savedAtEof,
+                            savedRetainedBof,
+                            savedRetainedEof,
                             savedOrdinal,
                             savedDeletedCurrent,
                             savedDeletedCursorOrd,
@@ -3143,25 +3215,12 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                     {
                         if (rowFailure is { } failRes)
                         {
-                            if (direction == FindDirection.First && ord == 0)
-                            {
-                                // r-wire/opt-find-criteria calls 25-27: FindFirst failure on row 0 keeps row 0 current and leaves NoMatch unchanged.
-                                _selectOrdinal = 0;
-                                _deletedCurrent = false;
-                                _deletedCursorOrdinal = -1;
-                                _deletedAddedRowIndex = -1;
-                                _emptyAllDeleted = false;
-                                _addedRowIndex = -1;
-                                _addedRowBof = false;
-                                _addedRowEof = false;
-                                _movedSinceOpen = true;
-                                _lastRowViaDirectMoveLast = false;
-                                CaptureSeeChangesRow();
-                                return failRes;
-                            }
-                            RestoreCursorAfterFindFailure(
+                            RepositionAfterFindError(
+                                direction,
                                 savedAtBof,
                                 savedAtEof,
+                                savedRetainedBof,
+                                savedRetainedEof,
                                 savedOrdinal,
                                 savedDeletedCurrent,
                                 savedDeletedCursorOrd,
@@ -3205,9 +3264,12 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 {
                     if (addFailure is { } failAdd)
                     {
-                        RestoreCursorAfterFindFailure(
+                        RepositionAfterFindError(
+                            direction,
                             savedAtBof,
                             savedAtEof,
+                            savedRetainedBof,
+                            savedRetainedEof,
                             savedOrdinal,
                             savedDeletedCurrent,
                             savedDeletedCursorOrd,
@@ -3225,7 +3287,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         }
         else
         {
-            if (direction == FindDirection.Previous && savedAtBof)
+            if (direction == FindDirection.Previous && (savedAtBof || savedAtEof))
             {
                 _noMatch = true;
                 return CallResult.Nothing;
@@ -3233,7 +3295,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
 
             if ((_isSingleTableRowSelect || _isUpdatableJoin) && _keyset.HasLiveAddedRows)
             {
-                int? addedStart = direction == FindDirection.Last || savedAtEof
+                int? addedStart = direction == FindDirection.Last
                     ? _keyset.SlotCount - 1
                     : savedAtAddedRow
                         ? savedAddedIndex - 1
@@ -3242,9 +3304,12 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 {
                     if (addFailure is { } failAdd)
                     {
-                        RestoreCursorAfterFindFailure(
+                        RepositionAfterFindError(
+                            direction,
                             savedAtBof,
                             savedAtEof,
+                            savedRetainedBof,
+                            savedRetainedEof,
                             savedOrdinal,
                             savedDeletedCurrent,
                             savedDeletedCursorOrd,
@@ -3262,7 +3327,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
 
             MoveOutcome backOutcome;
             int backOrd;
-            if (direction == FindDirection.Last || savedAtEof || savedAtAddedRow || (savedDeletedCurrent && savedDeletedAddedIdx >= 0))
+            if (direction == FindDirection.Last || savedAtAddedRow || (savedDeletedCurrent && savedDeletedAddedIdx >= 0))
             {
                 backOutcome = Cursor.MoveLast();
                 if (Cursor.FetchFailure is null)
@@ -3288,9 +3353,12 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                     backOrd = curOrdForPrev - 1;
                     if (!MoveCursorToFindStart(backOrd, out backOutcome, out CallResult? moveBackFailure))
                     {
-                        RestoreCursorAfterFindFailure(
+                        RepositionAfterFindError(
+                            direction,
                             savedAtBof,
                             savedAtEof,
+                            savedRetainedBof,
+                            savedRetainedEof,
                             savedOrdinal,
                             savedDeletedCurrent,
                             savedDeletedCursorOrd,
@@ -3326,9 +3394,12 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                     {
                         if (rowFailure is { } failRes)
                         {
-                            RestoreCursorAfterFindFailure(
+                            RepositionAfterFindError(
+                                direction,
                                 savedAtBof,
                                 savedAtEof,
+                                savedRetainedBof,
+                                savedRetainedEof,
                                 savedOrdinal,
                                 savedDeletedCurrent,
                                 savedDeletedCursorOrd,
@@ -3359,12 +3430,15 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             }
         }
 
-        // r-q74-lab-ready-gate 09ce34c140.a1 calls 271-293: NoMatch restores prior position for FindNext/FindPrevious,
-        // first row for FindFirst, or last row for FindLast (empty stays at boundary) and returns S_OK with NoMatch = True.
+        // evidence/r-q119-dao-find-seek-recovery/find-miss-recovery-accdb, find-miss-recovery-mdb:
+        // NoMatch positions at row 0 for FindFirst, last row for FindLast (retaining prior BOF/EOF),
+        // and restores prior position for FindNext/FindPrevious.
         RestoreNoMatchPosition(
             direction,
             savedAtBof,
             savedAtEof,
+            savedRetainedBof,
+            savedRetainedEof,
             savedOrdinal,
             savedDeletedCurrent,
             savedDeletedCursorOrd,
@@ -3408,7 +3482,18 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             // Position SelectCursor's underlying RowReader onto the current ordinal unconditionally before criteria.Test
             // (CurrentCursorSingleTableRowId calls Cursor.Read -> Stand(row)); short-circuiting when _deletedRows is null
             // would leave _readers[0] positioned at whatever row was last read or scanned.
-            RowId? currentRowId = CurrentCursorSingleTableRowId();
+            RowId? currentRowId = CurrentCursorSingleTableRowId(out bool externallyDeleted);
+            if (externallyDeleted)
+            {
+                // evidence/r-q119-dao-find-seek-recovery/find-sql-and-deleted-accdb, find-sql-and-deleted-mdb (rsSql):
+                // A row deleted externally before a lazy dynaset keyset ever populated past row 0 is absent from the
+                // populated keyset (decreasing RecordCount and shifting later AbsolutePositions).
+                if (!_familyPopulatedHere && RecordsetType == 2 && ord > 0 && (_deletedOrdinals ??= []).Add(ord))
+                {
+                    _deletedBaseCount++;
+                }
+                return false;
+            }
             if ((_deletedOrdinals is { Count: > 0 } && _deletedOrdinals.Contains(ord))
                 || (currentRowId is { } rid && _deletedRows is { Count: > 0 } && _deletedRows.Contains(rid)))
             {
@@ -3421,15 +3506,33 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             {
                 return false;
             }
-            PositionJoinCursorSources();
-            if (_deletedJoinChildRows is not null
-                && (((IExpressionRow)Cursor).Source(_joinChildSource) as RowReader)?.Current is { } childRid
-                && _deletedJoinChildRows.Contains(childRid))
+            if (_isUpdatableJoin)
             {
-                return false;
+                if (!PositionJoinCursorSources(out bool externallyDeleted) || externallyDeleted)
+                {
+                    return false;
+                }
+                if (_deletedJoinChildRows is not null
+                    && (((IExpressionRow)Cursor).Source(_joinChildSource) as RowReader)?.Current is { } childRid
+                    && _deletedJoinChildRows.Contains(childRid))
+                {
+                    return false;
+                }
             }
         }
-        RowTest tested = criteria.Test((IExpressionRow)Cursor);
+        var projectedRow = new SelectProjectedRow(Cursor);
+        RowTest tested = criteria.Test(projectedRow);
+        if (projectedRow.SawDeletedRow)
+        {
+            return false;
+        }
+        if (projectedRow.ReadFailure is { } readFail)
+        {
+            failureResult = readFail.IsNotModelled
+                ? CallResult.Fail(Failure.NotModelled(readFail.NotModelled!, readFail.Message))
+                : Fail(readFail.Number, readFail.Message);
+            return true;
+        }
         if (tested == RowTest.Match)
         {
             _emptyAllDeleted = false;
@@ -3439,6 +3542,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             _addedRowIndex = -1;
             _addedRowBof = false;
             _addedRowEof = false;
+            _findRetainedBof = false;
+            _findRetainedEof = false;
             _noMatch = false;
             _selectOrdinal = ord;
             _movedSinceOpen = true;
@@ -3449,6 +3554,10 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         }
         if (tested == RowTest.Failed && criteria.LastFailure is { } evalFailure)
         {
+            if (!evalFailure.IsNotModelled && evalFailure.Number == 3167)
+            {
+                return false;
+            }
             failureResult = evalFailure.IsNotModelled
                 ? CallResult.Fail(Failure.NotModelled(evalFailure.NotModelled!, evalFailure.Message))
                 : Fail(evalFailure.Number, evalFailure.Message);
@@ -3497,6 +3606,13 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             return false;
         }
+        if (criteria.UsesSlotInRange(0, int.MaxValue))
+        {
+            failureResult = CallResult.Fail(Failure.NotModelled(
+                "NotModelled.QueryRecordsetAddedRowExpressionFind",
+                "Find on a projected expression alias over an added SELECT recordset row (not recorded)"));
+            return true;
+        }
         ComDatabaseSession primarySession = PrimarySession;
         ulong extent = PageAllocator.ExtentOf(primarySession.Cache, primarySession.PageCount, Database.Workspace.Transactions.OverlayOf(primarySession.Cache));
         if (RowReader.Open(new PageSource(primarySession.Cache, Database.Workspace.Transactions), primarySession.Format, table, extent, out TraversalFailure? openFailure) is not { } reader)
@@ -3543,6 +3659,13 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             || Plan.Sources[_joinChildSource].Table is not { } childTable)
         {
             return false;
+        }
+        if (criteria.UsesSlotInRange(0, int.MaxValue))
+        {
+            failureResult = CallResult.Fail(Failure.NotModelled(
+                "NotModelled.QueryRecordsetAddedRowExpressionFind",
+                "Find on a projected expression alias over an added joined SELECT recordset row (not recorded)"));
+            return true;
         }
         ComDatabaseSession parentSession = SessionOfSource(0, out _);
         ulong parentExtent = PageAllocator.ExtentOf(parentSession.Cache, parentSession.PageCount, Database.Workspace.Transactions.OverlayOf(parentSession.Cache));
@@ -3615,6 +3738,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         _addedRowIndex = slotIndex;
         _addedRowBof = false;
         _addedRowEof = false;
+        _findRetainedBof = false;
+        _findRetainedEof = false;
         _noMatch = false;
         _selectOrdinal = (int)Math.Max(0, Cursor.RecordCount) + slotIndex;
         _movedSinceOpen = true;
@@ -3625,6 +3750,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         FindDirection direction,
         bool savedAtBof,
         bool savedAtEof,
+        bool savedRetainedBof,
+        bool savedRetainedEof,
         int savedOrdinal,
         bool savedDeletedCurrent,
         int savedDeletedCursorOrd,
@@ -3635,6 +3762,9 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         bool savedAddedEof,
         bool savedEmptyAllDeleted)
     {
+        bool retainBof = savedAtBof || savedRetainedBof;
+        bool retainEof = savedAtEof || savedRetainedEof;
+
         if (direction == FindDirection.First)
         {
             MoveOutcome firstOutcome = StepCursorFirstNonDeleted(out int firstOrd);
@@ -3647,6 +3777,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 _addedRowIndex = -1;
                 _addedRowBof = false;
                 _addedRowEof = false;
+                _findRetainedBof = retainBof;
+                _findRetainedEof = retainEof;
                 _selectOrdinal = firstOrd;
                 _movedSinceOpen = true;
                 _noMatch = true;
@@ -3663,6 +3795,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 _addedRowIndex = firstAdded;
                 _addedRowBof = false;
                 _addedRowEof = false;
+                _findRetainedBof = retainBof;
+                _findRetainedEof = retainEof;
                 _selectOrdinal = (int)Math.Max(0, Cursor.RecordCount) + firstAdded;
                 _movedSinceOpen = true;
                 _noMatch = true;
@@ -3675,6 +3809,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             _addedRowIndex = -1;
             _addedRowBof = false;
             _addedRowEof = false;
+            _findRetainedBof = false;
+            _findRetainedEof = false;
             _selectOrdinal = -1;
             if (Cursor.FetchFailure is null && !_keyset.HasLiveAddedRows && (_deletedRows is { Count: > 0 } || _deletedJoinChildRows is { Count: > 0 } || _deletedOrdinals is { Count: > 0 } || _keyset.HasAnyAddedSlots))
             {
@@ -3705,6 +3841,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 _addedRowIndex = lastAdded;
                 _addedRowBof = false;
                 _addedRowEof = false;
+                _findRetainedBof = retainBof;
+                _findRetainedEof = retainEof;
                 _selectOrdinal = (int)Math.Max(0, Cursor.RecordCount) + lastAdded;
                 _movedSinceOpen = true;
                 _noMatch = true;
@@ -3729,6 +3867,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 _addedRowIndex = -1;
                 _addedRowBof = false;
                 _addedRowEof = false;
+                _findRetainedBof = retainBof;
+                _findRetainedEof = retainEof;
                 _selectOrdinal = lastOrd;
                 _movedSinceOpen = true;
                 _noMatch = true;
@@ -3742,6 +3882,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             _addedRowIndex = -1;
             _addedRowBof = false;
             _addedRowEof = false;
+            _findRetainedBof = false;
+            _findRetainedEof = false;
             _selectOrdinal = -1;
             if (Cursor.FetchFailure is null && !_keyset.HasLiveAddedRows && (_deletedRows is { Count: > 0 } || _deletedJoinChildRows is { Count: > 0 } || _deletedOrdinals is { Count: > 0 } || _keyset.HasAnyAddedSlots))
             {
@@ -3752,6 +3894,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         }
 
         _noMatch = true;
+        _findRetainedBof = savedRetainedBof;
+        _findRetainedEof = savedRetainedEof;
         RestoreSavedPosition(
             savedAtBof,
             savedAtEof,
@@ -3766,9 +3910,12 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             savedEmptyAllDeleted);
     }
 
-    private void RestoreCursorAfterFindFailure(
+    private void RepositionAfterFindError(
+        FindDirection direction,
         bool savedAtBof,
         bool savedAtEof,
+        bool savedRetainedBof,
+        bool savedRetainedEof,
         int savedOrdinal,
         bool savedDeletedCurrent,
         int savedDeletedCursorOrd,
@@ -3783,9 +3930,13 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             return;
         }
-        RestoreSavedPosition(
+        bool keepNoMatch = _noMatch;
+        RestoreNoMatchPosition(
+            direction,
             savedAtBof,
             savedAtEof,
+            savedRetainedBof,
+            savedRetainedEof,
             savedOrdinal,
             savedDeletedCurrent,
             savedDeletedCursorOrd,
@@ -3795,6 +3946,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             savedAddedBof,
             savedAddedEof,
             savedEmptyAllDeleted);
+        _noMatch = keepNoMatch;
     }
 
     private void RestoreSavedPosition(
@@ -3909,7 +4061,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             return kept;
         }
-        _schema ??= new SelectFindSchema(Plan, Cursor.Columns);
+        _schema ??= new SelectFindSchema(Plan, Cursor.Columns, isSnapshotFind: RecordsetType == 4, useBaseBindings: _isSingleTableRowSelect || _isUpdatableJoin);
         _context ??= Database.CreateExpressionContext(ExpressionUse.Find);
         string textStr = text.ToString();
         BoundExpression? bound = BoundExpression.Compile(textStr, _schema, _context, hostContext, out failure);
@@ -3939,76 +4091,197 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     private sealed class SelectFindSchema : ExpressionSchema
     {
         private readonly Dictionary<string, ColumnBinding> _bindings = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, SlotBinding> _slotBindings = new(StringComparer.OrdinalIgnoreCase);
         private readonly HashSet<string> _ambiguous = new(StringComparer.OrdinalIgnoreCase);
-        private readonly HashSet<string> _expressionAliases = new(StringComparer.OrdinalIgnoreCase);
         private readonly HashSet<(int SourceIndex, int PhysicalNumber)> _indexedFirst = [];
+        private readonly bool _isSnapshotFind;
 
-        public SelectFindSchema(BoundSelect plan, IReadOnlyList<ResultColumn> columns)
+        public SelectFindSchema(BoundSelect plan, IReadOnlyList<ResultColumn> columns, bool isSnapshotFind, bool useBaseBindings)
         {
-            var projectedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (ResultColumn col in columns)
+            _isSnapshotFind = isSnapshotFind;
+            var leafCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < columns.Count; i++)
             {
-                if (col.Name.Length > 0)
+                ResultColumn col = columns[i];
+                if (col.Name.Length == 0)
                 {
-                    projectedNames.Add(col.Name);
+                    continue;
                 }
-                if (col.Origin == ColumnOrigin.BaseColumn && col.SourceColumn is { } sc)
+                int dot = col.Name.LastIndexOf('.');
+                string leaf = dot >= 0 ? col.Name[(dot + 1)..] : col.Name;
+                if (leaf.Length > 0)
                 {
-                    if (_bindings.TryGetValue(col.Name, out ColumnBinding existing)
-                        && (existing.Source != sc.SourceIndex || existing.Column.PhysicalNumber != sc.Column.PhysicalNumber))
-                    {
-                        _ambiguous.Add(col.Name);
-                    }
-                    else
-                    {
-                        _bindings[col.Name] = new ColumnBinding(sc.SourceIndex, sc.Column);
-                    }
-                }
-                else if (col.Name.Length > 0)
-                {
-                    _expressionAliases.Add(col.Name);
+                    leafCounts[leaf] = leafCounts.GetValueOrDefault(leaf) + 1;
                 }
             }
-            for (int s = 0; s < plan.Sources.Count; s++)
+            foreach ((string leaf, int count) in leafCounts)
             {
-                if (plan.Sources[s].Table is { } table)
+                if (count > 1)
                 {
-                    foreach (ColumnDescriptor c in table.Columns)
+                    _ambiguous.Add(leaf);
+                }
+            }
+
+            for (int i = 0; i < columns.Count; i++)
+            {
+                ResultColumn col = columns[i];
+                if (col.Name.Length == 0)
+                {
+                    continue;
+                }
+                bool bindAsBase = useBaseBindings
+                    && col.Origin == ColumnOrigin.BaseColumn
+                    && col.SourceColumn is { } sc;
+                if (bindAsBase)
+                {
+                    ColumnSource baseCol = col.SourceColumn!;
+                    ColumnBinding binding = new(baseCol.SourceIndex, baseCol.Column);
+                    RegisterBaseBinding(col.Name, binding);
+                    if (baseCol.SourceIndex < plan.Sources.Count)
                     {
-                        if (projectedNames.Contains(c.Name))
+                        SourceSlot src = plan.Sources[baseCol.SourceIndex];
+                        if (!string.IsNullOrEmpty(src.ScopeName)
+                            && !col.Name.Contains('.')
+                            && string.Equals(col.Name, baseCol.Column.Name, StringComparison.OrdinalIgnoreCase))
                         {
-                            continue;
-                        }
-                        if (_bindings.TryGetValue(c.Name, out ColumnBinding existing))
-                        {
-                            if (existing.Source != s || existing.Column.PhysicalNumber != c.PhysicalNumber)
-                            {
-                                _ambiguous.Add(c.Name);
-                            }
-                        }
-                        else
-                        {
-                            _bindings[c.Name] = new ColumnBinding(s, c);
+                            RegisterBaseBinding($"{src.ScopeName}.{col.Name}", binding);
                         }
                     }
-                    foreach (int phys in IndexLeaders(table))
+                }
+                else
+                {
+                    VarType declared = col.FieldType switch
                     {
-                        _indexedFirst.Add((s, phys));
+                        1 => VarType.Bool,
+                        2 => VarType.UI1,
+                        3 => VarType.I2,
+                        4 => VarType.I4,
+                        5 => VarType.Currency,
+                        6 => VarType.R4,
+                        7 => VarType.R8,
+                        8 => VarType.Date,
+                        10 or 12 or 26 => VarType.Bstr,
+                        20 => VarType.Decimal,
+                        _ => VarType.Variant,
+                    };
+                    SlotBinding slot = new(
+                        Slot: i,
+                        Declared: declared,
+                        Type: col.FieldType == 1 ? StaticType.Boolean : StaticType.Value,
+                        Origin: OperandOrigin.Field,
+                        IsExtendedDateTime: col.FieldType == 26,
+                        IsGuid: col.FieldType == 15);
+                    RegisterSlotBinding(col.Name, slot);
+                    if (col.Origin == ColumnOrigin.BaseColumn && col.SourceColumn is { } bsc && bsc.SourceIndex < plan.Sources.Count)
+                    {
+                        SourceSlot src = plan.Sources[bsc.SourceIndex];
+                        if (!string.IsNullOrEmpty(src.ScopeName)
+                            && !col.Name.Contains('.')
+                            && string.Equals(col.Name, bsc.Column.Name, StringComparison.OrdinalIgnoreCase))
+                        {
+                            RegisterSlotBinding($"{src.ScopeName}.{col.Name}", slot);
+                        }
                     }
                 }
             }
+
+            if (useBaseBindings && !_isSnapshotFind)
+            {
+                for (int s = 0; s < plan.Sources.Count; s++)
+                {
+                    if (plan.Sources[s].Table is { } table)
+                    {
+                        foreach (int phys in IndexLeaders(table))
+                        {
+                            _indexedFirst.Add((s, phys));
+                        }
+                    }
+                }
+            }
+        }
+
+        private void RegisterBaseBinding(string name, ColumnBinding binding)
+        {
+            if (_bindings.TryGetValue(name, out ColumnBinding existing))
+            {
+                if (existing.Source != binding.Source || existing.Column.PhysicalNumber != binding.Column.PhysicalNumber)
+                {
+                    _ambiguous.Add(name);
+                }
+            }
+            else if (_slotBindings.ContainsKey(name))
+            {
+                _ambiguous.Add(name);
+            }
+            else
+            {
+                _bindings[name] = binding;
+            }
+        }
+
+        private void RegisterSlotBinding(string name, SlotBinding slot)
+        {
+            if (_slotBindings.TryGetValue(name, out SlotBinding existing))
+            {
+                if (existing.Slot != slot.Slot)
+                {
+                    _ambiguous.Add(name);
+                }
+            }
+            else if (_bindings.ContainsKey(name))
+            {
+                _ambiguous.Add(name);
+            }
+            else
+            {
+                _slotBindings[name] = slot;
+            }
+        }
+
+        private static bool IsSingleBracketedDottedName(SyntaxNode node) =>
+            node.Bracketed
+            && node.Text is { } text
+            && text.Contains('.')
+            && node.RawText is { } raw
+            && raw.Length >= 2
+            && raw[0] == '['
+            && raw[^1] == ']'
+            && !raw.Contains("].[", StringComparison.Ordinal);
+
+        public override bool IsSnapshotFind => _isSnapshotFind;
+
+        public override SlotBinding? Substitute(SyntaxNode node)
+        {
+            if (node.Kind != SyntaxKind.Name || node.Text is not { } name)
+            {
+                return null;
+            }
+            if (IsSingleBracketedDottedName(node) || _ambiguous.Contains(name))
+            {
+                return null;
+            }
+            return _slotBindings.TryGetValue(name, out SlotBinding slot) ? slot : null;
+        }
+
+        public override ColumnBinding? Resolve(SyntaxNode node, out ExpressionFailure? failure)
+        {
+            if (IsSingleBracketedDottedName(node))
+            {
+                // evidence/r-q119-dao-find-seek-recovery/find-sql-and-deleted-accdb, find-sql-and-deleted-mdb (ambig2/ambig4):
+                // single-bracketed dotted reference '[PA.ID]' raises DAO 3345.
+                failure = ExpressionFailure.Ace(ExpressionPhase.Bind, 3345, $"Unknown or invalid field reference '{node.RawText}'.") with { Subject = node.RawText };
+                return null;
+            }
+            return Resolve(node.Text!, out failure);
         }
 
         public override ColumnBinding? Resolve(string name, out ExpressionFailure? failure)
         {
             if (_ambiguous.Contains(name))
             {
-                failure = ExpressionFailure.Open(ExpressionPhase.Bind, "NotModelled.QueryRecordsetFindAmbiguousColumn", $"FindFirst with ambiguous column '{name}' across joined sources (not recorded)");
-                return null;
-            }
-            if (_expressionAliases.Contains(name))
-            {
-                failure = ExpressionFailure.Open(ExpressionPhase.Bind, "NotModelled.QueryRecordsetFindExpressionAlias", $"FindFirst on projected expression alias '{name}' (not recorded)");
+                // evidence/r-q119-dao-find-seek-recovery/find-sql-and-deleted-accdb, find-sql-and-deleted-mdb (ambig2/ambig4):
+                // bare ambiguous projected column name across joined tables raises DAO 3079.
+                failure = ExpressionFailure.Ace(ExpressionPhase.Bind, 3079, $"The specified field '{name}' could refer to more than one table listed in the FROM clause of your SQL statement.") with { Subject = name };
                 return null;
             }
             if (_bindings.TryGetValue(name, out ColumnBinding binding))
@@ -4023,8 +4296,106 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         public override bool LeadsIndex(ColumnBinding field) => _indexedFirst.Contains((field.Source, field.Column.PhysicalNumber));
     }
 
-    private RowId? CurrentCursorSingleTableRowId()
+    private sealed class SelectProjectedRow(SelectCursor cursor) : IExpressionRow
     {
+        public bool SawDeletedRow { get; private set; }
+        public SqlFailure? ReadFailure { get; private set; }
+
+        public IRecordCursor? Source(int source) => ((IExpressionRow)cursor).Source(source);
+
+        public NativeVariant Slot(int slot)
+        {
+            if (!cursor.Read(slot, out NativeVariant value, out SqlFailure? fail))
+            {
+                if (fail is { IsNotModelled: false, Number: 3167 })
+                {
+                    SawDeletedRow = true;
+                }
+                else if (fail is not null)
+                {
+                    ReadFailure ??= fail;
+                }
+                return new NativeVariant { Vt = (ushort)VarType.Null };
+            }
+            return value;
+        }
+    }
+
+    private void DiscardPendingFindEdits()
+    {
+        DiscardEditFrame();
+        DiscardComplexChildStage();
+        if (_joinFrames is not null)
+        {
+            _joinFrames[0]?.Discard();
+            _joinFrames[1]?.Discard();
+            _dirtyJoinSource = -1;
+            _joinCurrentChildAbsent = false;
+            _joinAddNew = false;
+        }
+    }
+
+    private bool HasSelectFindCandidates(
+        FindDirection direction,
+        bool savedAtBof,
+        bool savedAtEof,
+        int savedOrdinal,
+        bool savedDeletedCurrent,
+        int savedDeletedCursorOrd,
+        int savedDeletedAddedIdx,
+        bool savedAtAddedRow,
+        int savedAddedIndex,
+        bool isEffectivelyEmpty)
+    {
+        if (isEffectivelyEmpty)
+        {
+            return false;
+        }
+        if (direction is FindDirection.First or FindDirection.Last)
+        {
+            return true;
+        }
+        if (savedAtBof || savedAtEof)
+        {
+            return false;
+        }
+        if (direction == FindDirection.Previous)
+        {
+            if (savedAtAddedRow)
+            {
+                return true;
+            }
+            int ord = savedDeletedCurrent ? (savedDeletedAddedIdx >= 0 ? (int)Cursor.RecordCount : savedDeletedCursorOrd) : savedOrdinal;
+            return ord > 0;
+        }
+        if (savedAtAddedRow)
+        {
+            for (int i = savedAddedIndex + 1; i < _keyset.SlotCount; i++)
+            {
+                if (_keyset.SlotAt(i) is { Primary: not null } or { Secondary: not null })
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (_keyset.HasLiveAddedRows)
+        {
+            return true;
+        }
+        int curOrd = savedDeletedCurrent ? savedDeletedCursorOrd : savedOrdinal;
+        if (Cursor.TryRecordCount(out long totalCount, out _, out _) && totalCount >= 0)
+        {
+            return curOrd + 1 < totalCount;
+        }
+        return true;
+    }
+
+    private RowId? CurrentCursorSingleTableRowId() => CurrentCursorSingleTableRowId(out _);
+
+    private RowId? CurrentCursorSingleTableRowId(out bool externallyDeleted)
+    {
+        externallyDeleted = false;
         if (!_isSingleTableRowSelect || Cursor.Bof || Cursor.Eof)
         {
             return null;
@@ -4038,11 +4409,50 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 break;
             }
         }
-        if (baseOrdinal < 0 || !Cursor.Read(baseOrdinal, out _, out _))
+        if (baseOrdinal < 0)
         {
             return null;
         }
+        if (!Cursor.Read(baseOrdinal, out _, out SqlFailure? readFail))
+        {
+            if (readFail is { IsNotModelled: false, Number: 3167 })
+            {
+                externallyDeleted = true;
+            }
+            return null;
+        }
         return (((IExpressionRow)Cursor).Source(0) as RowReader)?.Current;
+    }
+
+    private bool PositionJoinCursorSources(out bool externallyDeleted)
+    {
+        externallyDeleted = false;
+        bool p0 = false, p1 = false;
+        for (int i = 0; i < Cursor.Columns.Count && !(p0 && p1); i++)
+        {
+            if (Cursor.Columns[i] is { Origin: ColumnOrigin.BaseColumn, SourceColumn: { } sc })
+            {
+                if (sc.SourceIndex == 0 && !p0)
+                {
+                    if (!Cursor.Read(i, out _, out SqlFailure? fail0) && fail0 is { IsNotModelled: false, Number: 3167 })
+                    {
+                        externallyDeleted = true;
+                        return false;
+                    }
+                    p0 = true;
+                }
+                else if (sc.SourceIndex == 1 && !p1)
+                {
+                    if (!Cursor.Read(i, out _, out SqlFailure? fail1) && fail1 is { IsNotModelled: false, Number: 3167 })
+                    {
+                        externallyDeleted = true;
+                        return false;
+                    }
+                    p1 = true;
+                }
+            }
+        }
+        return true;
     }
 
     private void PositionJoinCursorSources()
@@ -4176,6 +4586,11 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         _lostCurrentAfterWhereFailure = false;
         if (outcome is MoveOutcome.Moved or MoveOutcome.ReachedBoundary)
         {
+            if (outcome == MoveOutcome.Moved)
+            {
+                _findRetainedBof = false;
+                _findRetainedEof = false;
+            }
             _movedSinceOpen = true;
             CaptureSeeChangesRow();
         }
@@ -4409,6 +4824,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 }
                 if (IsOnAddedRow)
                 {
+                    _findRetainedBof = false;
+                    _findRetainedEof = false;
                     _noMatch = false;
                     _movedSinceOpen = true;
                     CaptureSeeChangesRow();
@@ -5281,6 +5698,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         _deletedCursorOrdinal = -1;
         _deletedAddedRowIndex = -1;
         _emptyAllDeleted = false;
+        _findRetainedBof = false;
+        _findRetainedEof = false;
         _selectBeforeAndAfter = false;
         _deletedRows = null;
         _deletedOrdinals = null;

@@ -242,6 +242,8 @@ internal sealed class RowBinding : IDisposable
         return read;
     }
 
+    public bool IsDeleted(RowId current) => Bind(current, null) is { Failure: CursorFailure.DeletedRecord };
+
     /// <summary>Binds the current row under <paramref name="view"/> (null: the current images) if needed; null when it is bound, else the failure.</summary>
     private FieldResult? Bind(RowId? current, ReadView? view)
     {
@@ -2683,11 +2685,43 @@ public sealed class PopulationCursor : IRecordCursor, IRowPositioned, IMutableCu
     /// <summary>True when page 0 positively selects the Jet 4 MDB profile (false for ACCDB or any rejected page 0).</summary>
     public bool IsMdbFile => _family.IsMdbFile();
 
-    public bool Bof => _position.Bof;
+    private bool _findRetainedBof;
+    private bool _findRetainedEof;
 
-    public bool Eof => _position.Eof;
+    public bool Bof => _position.Bof || _findRetainedBof;
+
+    public bool Eof => _position.Eof || _findRetainedEof;
 
     public bool NoMatch => _position.NoMatch;
+
+    /// <summary>True when the cursor has no live rows (empty table/set).</summary>
+    public bool IsEffectivelyEmpty => _position.Tag == PositionTag.Empty && _family.Store.Next(null) is null;
+
+    /// <summary>True when a directional Find has at least one candidate row to inspect.</summary>
+    public bool HasFindCandidates(FindDirection direction)
+    {
+        if (IsEffectivelyEmpty)
+        {
+            return false;
+        }
+        OccurrenceStore<RowId> store = _family.Store;
+        return direction switch
+        {
+            FindDirection.First or FindDirection.Last => store.Next(null) is not null,
+            FindDirection.Next => _position.Tag switch
+            {
+                PositionTag.At => store.Next(_position.Current) is not null,
+                PositionTag.Deleted when _position.DeletedAnchor is int da => store.NextAfterDeleted(da) is not null,
+                _ => false,
+            },
+            _ => _position.Tag switch
+            {
+                PositionTag.At => store.Previous(_position.Current) is not null,
+                PositionTag.Deleted when _position.DeletedAnchor is int da => store.PreviousBeforeDeleted(da) is not null,
+                _ => false,
+            },
+        };
+    }
 
     /// <summary>The occurrences populated so far (CUR-POP).</summary>
     public long RecordCount => _family.Store.ObservedCount;
@@ -2720,6 +2754,8 @@ public sealed class PopulationCursor : IRecordCursor, IRowPositioned, IMutableCu
 
     internal void DeletedOwnRow()
     {
+        _findRetainedBof = false;
+        _findRetainedEof = false;
         _row.Unbind();
         _position.MarkDeleted();
     }
@@ -2728,6 +2764,8 @@ public sealed class PopulationCursor : IRecordCursor, IRowPositioned, IMutableCu
     {
         if (_position.Tag == PositionTag.At && _position.Current == deletedOrdinal)
         {
+            _findRetainedBof = false;
+            _findRetainedEof = false;
             _row.Unbind();
             _position.MarkDeletedBySibling();
         }
@@ -2745,6 +2783,8 @@ public sealed class PopulationCursor : IRecordCursor, IRowPositioned, IMutableCu
     internal void ResetForRequery(OccurrenceStore<RowId> store)
     {
         _bookmarkInvalidAnchorDeleted = false;
+        _findRetainedBof = false;
+        _findRetainedEof = false;
         _row.Unbind();
         _position.ResetForRequery(store);
     }
@@ -2752,6 +2792,8 @@ public sealed class PopulationCursor : IRecordCursor, IRowPositioned, IMutableCu
     internal void MarkSiblingRequeried(OccurrenceStore<RowId> store)
     {
         _bookmarkInvalidAnchorDeleted = false;
+        _findRetainedBof = false;
+        _findRetainedEof = false;
         _row.Unbind();
         _position.MarkRequeried(store);
     }
@@ -2759,6 +2801,8 @@ public sealed class PopulationCursor : IRecordCursor, IRowPositioned, IMutableCu
     internal void MarkCloneRequeried(OccurrenceStore<RowId> store)
     {
         _bookmarkInvalidAnchorDeleted = false;
+        _findRetainedBof = false;
+        _findRetainedEof = false;
         _row.Unbind();
         _position.MarkCloneRequeried(store);
     }
@@ -2772,6 +2816,8 @@ public sealed class PopulationCursor : IRecordCursor, IRowPositioned, IMutableCu
         if (_position.Tag == PositionTag.At && _position.Current is int ord && ord >= savedCount)
         {
             _bookmarkInvalidAnchorDeleted = false;
+            _findRetainedBof = false;
+            _findRetainedEof = false;
             _position.MarkRolledBackNoCurrent();
         }
     }
@@ -2864,6 +2910,8 @@ public sealed class PopulationCursor : IRecordCursor, IRowPositioned, IMutableCu
         }
         int clamped = (int)Math.Min(target, count - 1);
         _bookmarkInvalidAnchorDeleted = false;
+        _findRetainedBof = false;
+        _findRetainedEof = false;
         _row.Unbind();
         return _position.Seek(clamped) ? null : CursorFailure.OutOfRange;
     }
@@ -2913,19 +2961,102 @@ public sealed class PopulationCursor : IRecordCursor, IRowPositioned, IMutableCu
             return CursorFailure.OutOfRange;
         }
         _bookmarkInvalidAnchorDeleted = false;
+        _findRetainedBof = false;
+        _findRetainedEof = false;
         _row.Unbind();
         return _position.Seek((int)Math.Min((long)target, count - 1)) ? null : CursorFailure.OutOfRange;
     }
 
-    public MoveOutcome MoveFirst() => _family.UnrecordedRollback is not null ? MoveOutcome.NotModelled : Moved(_position.MoveFirst());
+    public MoveOutcome MoveFirst()
+    {
+        if (_family.UnrecordedRollback is not null)
+        {
+            return MoveOutcome.NotModelled;
+        }
+        _findRetainedBof = false;
+        _findRetainedEof = false;
+        return Moved(_position.MoveFirst());
+    }
 
-    public MoveOutcome MoveLast() => _family.UnrecordedRollback is not null || _family.PureNavigationRollback ? MoveOutcome.NotModelled : Moved(_position.MoveLast());
+    public MoveOutcome MoveLast()
+    {
+        if (_family.UnrecordedRollback is not null || _family.PureNavigationRollback)
+        {
+            return MoveOutcome.NotModelled;
+        }
+        _findRetainedBof = false;
+        _findRetainedEof = false;
+        return Moved(_position.MoveLast());
+    }
 
-    public MoveOutcome MoveNext() => _family.UnrecordedRollback is not null || _family.PureNavigationRollback ? MoveOutcome.NotModelled : Moved(_position.MoveNext());
+    public MoveOutcome MoveNext()
+    {
+        if (_family.UnrecordedRollback is not null || _family.PureNavigationRollback)
+        {
+            return MoveOutcome.NotModelled;
+        }
+        bool hadRetainedBof = _findRetainedBof;
+        bool hadRetainedEof = _findRetainedEof;
+        bool hadNoMatch = _position.NoMatch;
+        MoveOutcome outcome = Moved(_position.MoveNext());
+        if (outcome == MoveOutcome.Moved)
+        {
+            _findRetainedBof = false;
+            _findRetainedEof = false;
+        }
+        else if (outcome == MoveOutcome.ReachedBoundary && (hadRetainedBof || hadRetainedEof))
+        {
+            // evidence/r-q119-dao-find-seek-recovery/find-miss-recovery-accdb, find-miss-recovery-mdb (calls 330, 910):
+            // stepping past EOF from a FindLast miss started at BOF retains BOF=True alongside EOF=True and keeps NoMatch=True.
+            _findRetainedBof = hadRetainedBof;
+            _findRetainedEof = false;
+            if (hadNoMatch)
+            {
+                _position.FindFailed();
+            }
+        }
+        return outcome;
+    }
 
-    public MoveOutcome MovePrevious() => _family.UnrecordedRollback is not null || _family.PureNavigationRollback ? MoveOutcome.NotModelled : Moved(_position.MovePrevious());
+    public MoveOutcome MovePrevious()
+    {
+        if (_family.UnrecordedRollback is not null || _family.PureNavigationRollback)
+        {
+            return MoveOutcome.NotModelled;
+        }
+        bool hadRetainedBof = _findRetainedBof;
+        bool hadRetainedEof = _findRetainedEof;
+        bool hadNoMatch = _position.NoMatch;
+        MoveOutcome outcome = Moved(_position.MovePrevious());
+        if (outcome == MoveOutcome.Moved)
+        {
+            _findRetainedBof = false;
+            _findRetainedEof = false;
+        }
+        else if (outcome == MoveOutcome.ReachedBoundary && (hadRetainedBof || hadRetainedEof))
+        {
+            // evidence/r-q119-dao-find-seek-recovery/find-miss-recovery-accdb, find-miss-recovery-mdb (calls 403, 983):
+            // stepping before BOF from a FindFirst miss started at EOF retains EOF=True alongside BOF=True and keeps NoMatch=True.
+            _findRetainedEof = hadRetainedEof;
+            _findRetainedBof = false;
+            if (hadNoMatch)
+            {
+                _position.FindFailed();
+            }
+        }
+        return outcome;
+    }
 
-    public MoveOutcome Move(long rows) => _family.UnrecordedRollback is not null || _family.PureNavigationRollback ? MoveOutcome.NotModelled : Moved(_position.Move(rows));
+    public MoveOutcome Move(long rows)
+    {
+        if (_family.UnrecordedRollback is not null || _family.PureNavigationRollback)
+        {
+            return MoveOutcome.NotModelled;
+        }
+        _findRetainedBof = false;
+        _findRetainedEof = false;
+        return Moved(_position.Move(rows));
+    }
 
     private MoveOutcome Moved(MoveOutcome outcome)
     {
@@ -2998,6 +3129,8 @@ public sealed class PopulationCursor : IRecordCursor, IRowPositioned, IMutableCu
             return CursorFailure.NotObserved;
         }
         _bookmarkInvalidAnchorDeleted = false;
+        _findRetainedBof = false;
+        _findRetainedEof = false;
         if (KeysetBookmark.Decode(bookmark, @base) is not int ordinal || ordinal >= _family.Store.ObservedCount)
         {
             _row.Unbind();
@@ -3048,7 +3181,8 @@ public sealed class PopulationCursor : IRecordCursor, IRowPositioned, IMutableCu
     /// Find (R-CURSOR-1 CUR-FIND, qualified.md): FindFirst tests from the first occurrence forward, FindLast from the last
     /// backward (populating the store), FindNext and FindPrevious from the occurrence after or before the current one; no
     /// wrap. A match becomes current and clears NoMatch. A miss sets NoMatch: FindFirst leaves the first row current,
-    /// FindNext and FindPrevious the row that was current; where a FindLast miss leaves the cursor is not recorded. At
+    /// FindLast populates and leaves the last row current (retaining prior BOF/EOF), and FindNext/FindPrevious leave the
+    /// row that was current (evidence/r-q119-dao-find-seek-recovery/find-miss-recovery-accdb, find-miss-recovery-mdb). At
     /// BOF or EOF FindNext and FindPrevious test nothing; an empty recordset sets NoMatch. A failing test is
     /// <see cref="CriteriaFailed"/>'s rule. A forward-only cursor does not Find (the adapter refuses it, 3219). A test
     /// past the first row populates the first move's chunk, as a snapshot's Find does on ACE (r-q12-snapshot-fix/
@@ -3083,6 +3217,8 @@ public sealed class PopulationCursor : IRecordCursor, IRowPositioned, IMutableCu
         OccurrenceStore<RowId> store = _family.Store;
         PositionTag tag = _position.Tag;
         int? current = _position.Current;
+        bool savedBof = Bof;
+        bool savedEof = Eof;
         if (tag is PositionTag.CloneRequeried or PositionTag.RolledBackNoCurrent)
         {
             return new FindResult(FindOutcome.NotModelled);
@@ -3094,7 +3230,7 @@ public sealed class PopulationCursor : IRecordCursor, IRowPositioned, IMutableCu
             // (evidence/r-expr-locale/invoke-1033 calls 120..143); FindLast/FindNext/FindPrevious stay named.
             return new FindResult(FindOutcome.NotModelled);
         }
-        if (effectivelyEmpty || (direction is FindDirection.Next or FindDirection.Previous && tag != PositionTag.At))
+        if (effectivelyEmpty || (direction is FindDirection.Next or FindDirection.Previous && tag is not (PositionTag.At or PositionTag.Deleted)))
         {
             _position.FindFailed();
             return new FindResult(FindOutcome.NotFound);
@@ -3104,12 +3240,20 @@ public sealed class PopulationCursor : IRecordCursor, IRowPositioned, IMutableCu
         {
             FindDirection.First => store.Next(null),
             FindDirection.Last => store.Previous(null),
+            FindDirection.Next when tag == PositionTag.Deleted => _position.DeletedAnchor is int da ? store.NextAfterDeleted(da) : null,
             FindDirection.Next => store.Next(current),
+            FindDirection.Previous when tag == PositionTag.Deleted => _position.DeletedAnchor is int da ? store.PreviousBeforeDeleted(da) : null,
             _ => store.Previous(current),
         };
         for (int? at = start; at is int ordinal; at = forward ? store.Next(ordinal) : store.Previous(ordinal))
         {
             _row.Unbind();
+            if (_family.Snapshot is null && _row.IsDeleted(store[ordinal]))
+            {
+                // evidence/r-q119-dao-find-seek-recovery/find-sql-and-deleted-accdb, find-sql-and-deleted-mdb:
+                // skip externally deleted rows cleanly without evaluating row expressions or raising 3167.
+                continue;
+            }
             _position.Seek(ordinal);
             if (_family.Snapshot is { } snapshot)
             {
@@ -3125,11 +3269,15 @@ public sealed class PopulationCursor : IRecordCursor, IRowPositioned, IMutableCu
             switch (test)
             {
                 case RowTest.Match:
+                    _findRetainedBof = false;
+                    _findRetainedEof = false;
                     _position.FindFound(ordinal);
                     return new FindResult(FindOutcome.Found);
                 case RowTest.Failed:
                     _row.Unbind();
                     _position.Return(tag, current);
+                    _findRetainedBof = savedBof && !_position.Bof;
+                    _findRetainedEof = savedEof && !_position.Eof;
                     return CriteriaFailed(direction);
             }
         }
@@ -3137,15 +3285,33 @@ public sealed class PopulationCursor : IRecordCursor, IRowPositioned, IMutableCu
         switch (direction)
         {
             case FindDirection.First:
-                // find-expression-forms: FindFirst "1=0" and "N > ID * 10" from row 2 end on row 1.
-                _position.Seek(0);
-                break;
-            case FindDirection.Last when tag == PositionTag.At && current == store.ObservedCount - 1:
-                _position.Return(tag, current); // the last row: where it was and the search start agree
+                // evidence/r-q119-dao-find-seek-recovery/find-miss-recovery-accdb, find-miss-recovery-mdb:
+                // FindFirst miss lands on AbsPos=0 (first row) while retaining prior BOF/EOF flags.
+                if (store.Next(null) is int first)
+                {
+                    _position.Seek(first);
+                    _findRetainedBof = savedBof;
+                    _findRetainedEof = savedEof;
+                }
+                else
+                {
+                    _position.Return(tag, current);
+                }
                 break;
             case FindDirection.Last:
-                _position.Return(tag, current);
-                return new FindResult(FindOutcome.NotModelled, FindOpen.FindLastMissPosition);
+                // evidence/r-q119-dao-find-seek-recovery/find-miss-recovery-accdb, find-miss-recovery-mdb:
+                // FindLast miss populates to full count and lands on AbsPos=count-1 while retaining prior BOF/EOF flags.
+                if (store.Previous(null) is int last)
+                {
+                    _position.Seek(last);
+                    _findRetainedBof = savedBof;
+                    _findRetainedEof = savedEof;
+                }
+                else
+                {
+                    _position.Return(tag, current);
+                }
+                break;
             default:
                 _position.Return(tag, current);
                 break;
@@ -3155,37 +3321,64 @@ public sealed class PopulationCursor : IRecordCursor, IRowPositioned, IMutableCu
     }
 
     /// <summary>
-    /// A Find whose criteria failed, before the search or on a row (CUR-FIND): NoMatch is unchanged, and FindFirst leaves
-    /// the first row current (find-expression-forms: syntax, name and acceptance failures from row 2 end on row 1). For
-    /// FindNext, FindPrevious and FindLast the records hold only failures on the first row, where the first row and the
-    /// row that was current agree; elsewhere the position is <see cref="FindOpen.FailurePosition"/>. On an empty
-    /// recordset, and at BOF or EOF for FindNext and FindPrevious, whether the failure is reported at all is
-    /// <see cref="FindOpen.FailureWithoutSearch"/>.
+    /// A Find whose criteria failed, before the search or on a row (CUR-FIND;
+    /// evidence/r-q119-dao-find-seek-recovery/find-error-state-accdb, find-error-state-mdb,
+    /// find-empty-args-seek-accdb, find-empty-args-seek-mdb):
+    /// On an empty cursor, FindFirst/FindLast short-circuit to NoMatch=True (NotFound) and FindNext/FindPrevious
+    /// report parse/bind errors while leaving NoMatch unchanged (or NoMatch=True when <paramref name="isAdmitOnly"/>).
+    /// On a non-empty cursor, an admission-only non-boolean criteria (<paramref name="isAdmitOnly"/>) with 0 candidate
+    /// rows returns NotFound; otherwise NoMatch is preserved, FindFirst positions on AbsPos=0, FindLast populates and
+    /// positions on AbsPos=count-1 (both retaining prior BOF/EOF flags), and FindNext/FindPrevious keep position.
     /// </summary>
-    public FindResult CriteriaFailed(FindDirection direction)
+    public FindResult CriteriaFailed(FindDirection direction, bool isAdmitOnly = false)
     {
         OccurrenceStore<RowId> store = _family.Store;
         PositionTag tag = _position.Tag;
+        bool savedBof = Bof;
+        bool savedEof = Eof;
         bool effectivelyEmpty = tag == PositionTag.Empty && store.Next(null) is null;
         if (tag == PositionTag.Empty && !effectivelyEmpty && direction != FindDirection.First)
         {
             return new FindResult(FindOutcome.NotModelled);
         }
-        if (effectivelyEmpty || (direction is FindDirection.Next or FindDirection.Previous && tag != PositionTag.At))
+        if (effectivelyEmpty)
         {
-            return new FindResult(FindOutcome.NotModelled, FindOpen.FailureWithoutSearch);
+            if (direction is FindDirection.First or FindDirection.Last || isAdmitOnly)
+            {
+                _position.FindFailed();
+                return new FindResult(FindOutcome.NotFound);
+            }
+            return new FindResult(FindOutcome.Failed);
+        }
+        if (isAdmitOnly && !HasFindCandidates(direction))
+        {
+            _position.FindFailed();
+            return new FindResult(FindOutcome.NotFound);
         }
         if (direction == FindDirection.First)
         {
             _row.Unbind();
-            _position.Seek(0);
+            if (store.Next(null) is int first)
+            {
+                _position.Seek(first);
+                _findRetainedBof = savedBof;
+                _findRetainedEof = savedEof;
+            }
             return new FindResult(FindOutcome.Failed);
         }
-        if (tag == PositionTag.At && _position.Current == 0 && (direction != FindDirection.Last || (store.Complete && store.ObservedCount == 1)))
+        if (direction == FindDirection.Last)
         {
+            _row.Unbind();
+            if (store.Previous(null) is int last)
+            {
+                _position.Seek(last);
+                _findRetainedBof = savedBof;
+                _findRetainedEof = savedEof;
+            }
+            _family.Snapshot?.Stamp(store, _row);
             return new FindResult(FindOutcome.Failed);
         }
-        return new FindResult(FindOutcome.NotModelled, FindOpen.FailurePosition);
+        return new FindResult(FindOutcome.Failed);
     }
 
     public void Dispose()

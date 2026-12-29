@@ -109,11 +109,9 @@ public sealed class Wave21FindAndSortTests(ITestOutputHelper output)
             Assert.NotNull(ok);
         }
 
-        // Indexed F / FI (r-cursor-1b/find-text-quotes calls 60/69/132/141, find-like-patterns calls 276/285/294/411/420;
-        // r-fix-cursor-dao/find-text-quotes-unindexed call 660, find-like-patterns-unindexed call 1179):
-        // single-delimiter quotes and non-indexed columns (P, Q on FI) match; recorded doubled-delimiter '=' / 'LIKE'
-        // and 'LIKE *' on indexed S bind cleanly and evaluate false (NoMatch = -1); unrecorded comparisons ('<>',
-        // swapped operands, 'NOT LIKE', non-ASCII LIKE patterns) stay NotModelled.FindIndexedText.
+        // Indexed F / FI (r-cursor-1b/find-text-quotes, find-like-patterns; r-fix-cursor-dao/find-text-quotes-unindexed,
+        // find-like-patterns-unindexed; evidence/r-q119-dao-find-seek-recovery/find-indexed-text-accdb, find-indexed-text-mdb):
+        // all indexed-Text Find comparison/LIKE/non-ASCII forms bind cleanly (no NotModelled.FindIndexedText).
         var fSchema = new ExpressionSchema(cursorDb.Table("F")!);
         var fiSchema = new ExpressionSchema(fixDb.Table("FI")!);
         foreach (string expr in new[] { "P Like '*'", "Q Like '*'" })
@@ -124,19 +122,15 @@ public sealed class Wave21FindAndSortTests(ITestOutputHelper output)
         }
         foreach (ExpressionSchema indexedSchema in new[] { fSchema, fiSchema })
         {
-            foreach (string expr in new[] { "S = \"O'Brien\"", "S = 'a\"b'", "S Like 'a[\"]b'", "S = 'O''Brien'", "S = \"a\"\"b\"", "S Like 'O''B*'", "S Like '*'" })
+            foreach (string expr in new[]
+            {
+                "S = \"O'Brien\"", "S = 'a\"b'", "S Like 'a[\"]b'", "S = 'O''Brien'", "S = \"a\"\"b\"", "S Like 'O''B*'", "S Like '*'",
+                "S <> 'O''Brien'", "'O''Brien' = S", "S Not Like 'O''B*'", "S Not Like '*'", "S Like '*O''B*'", "S Like 'a''b'", "S Like '\u00E9*'",
+            })
             {
                 using FindCriteria? ok = FindCriteria.Bind(expr, indexedSchema, findContext, out ExpressionFailure? fail);
                 Assert.Null(fail);
                 Assert.NotNull(ok);
-            }
-
-            foreach (string expr in new[] { "S <> 'O''Brien'", "'O''Brien' = S", "S Not Like 'O''B*'", "S Not Like '*'", "S Like '*O''B*'", "S Like 'a''b'", "S Like '\u00E9*'" })
-            {
-                using FindCriteria? refused = FindCriteria.Bind(expr, indexedSchema, findContext, out ExpressionFailure? fail);
-                Assert.Null(refused);
-                Assert.NotNull(fail);
-                Assert.Equal("NotModelled.FindIndexedText", fail!.NotModelled);
             }
         }
     }

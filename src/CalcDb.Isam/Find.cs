@@ -49,15 +49,6 @@ public enum FindOpen
 {
     None,
 
-    /// <summary>Where a FindLast miss leaves the cursor (its search start, the last row, or where it was).</summary>
-    FindLastMissPosition,
-
-    /// <summary>Where a failing FindNext, FindPrevious or FindLast leaves the cursor away from the first row.</summary>
-    FailurePosition,
-
-    /// <summary>Whether a criteria failure is reported on an empty recordset, or at BOF or EOF where FindNext and FindPrevious do not search.</summary>
-    FailureWithoutSearch,
-
     /// <summary>A snapshot's Find tested a row whose population no record decides: an earlier Find's open extent (<see cref="SnapshotValues"/>, CUR-POP Open).</summary>
     UndecidedSnapshotValue,
 }

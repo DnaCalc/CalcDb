@@ -91,11 +91,18 @@ public sealed class FindReplayTests(ITestOutputHelper output)
             Assert.Equal(1L, indexed.Read(idCol).Value.Integer);
             Assert.Equal("Alpha", indexed.Read(sCol).Value.Text);
 
-            // Unrecorded swapped-operand / non-equality empty-string forms on indexed Text refuse as NotModelled.FindIndexedText.
-            Assert.Null(FindCriteria.Bind("'' = S", new ExpressionSchema(tx), ctx, out ExpressionFailure? swappedFail));
-            Assert.Equal("NotModelled.FindIndexedText", swappedFail?.NotModelled);
-            Assert.Null(FindCriteria.Bind("S <> ''", new ExpressionSchema(tx), ctx, out ExpressionFailure? neqFail));
-            Assert.Equal("NotModelled.FindIndexedText", neqFail?.NotModelled);
+            // evidence/r-q119-dao-find-seek-recovery/find-indexed-text-accdb, find-indexed-text-mdb:
+            // swapped '' = S returns NotFound on indexed Text, while S <> '' matches non-empty rows normally.
+            using FindCriteria swappedEmpty = FindCriteria.Bind("'' = S", new ExpressionSchema(tx), ctx, out ExpressionFailure? swappedFail)!;
+            Assert.Null(swappedFail);
+            Assert.Equal(FindOutcome.NotFound, indexed.Find(FindDirection.First, swappedEmpty).Outcome);
+            Assert.True(indexed.NoMatch);
+
+            using FindCriteria neqEmpty = FindCriteria.Bind("S <> ''", new ExpressionSchema(tx), ctx, out ExpressionFailure? neqFail)!;
+            Assert.Null(neqFail);
+            Assert.Equal(FindOutcome.Found, indexed.Find(FindDirection.First, neqEmpty).Outcome);
+            Assert.False(indexed.NoMatch);
+            Assert.Equal(1L, indexed.Read(idCol).Value.Integer);
         }
 
         // Control: same table schema with no index leading on S matches row 6 (ID=6, '').

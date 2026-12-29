@@ -835,9 +835,16 @@ public sealed unsafe class Wave116DaoAdoLifecycleSelectRsTests : IDisposable
                 Assert.True(BoolOf(Get(rs, "BOF")));
                 Assert.False(BoolOf(Get(rs, "EOF")));
 
-                // FindNext from _addedRowBof scans into added rows and finds ID=20.
+                // CUR-FIND (evidence/r-cursor-1b/find-empty-and-ends, evidence/r-q119-dao-find-seek-recovery/find-miss-recovery-accdb):
+                // FindNext at BOF does not search (returns NoMatch=True, keeping BOF=True); FindFirst from _addedRowBof scans into added rows and finds ID=20.
                 Ok(Method(rs, "FindNext", "ID = 20"));
+                Assert.True(BoolOf(Get(rs, "NoMatch")));
+                Assert.True(BoolOf(Get(rs, "BOF")));
+                Assert.False(BoolOf(Get(rs, "EOF")));
+                Ok(Method(rs, "FindFirst", "ID = 20"));
                 Assert.False(BoolOf(Get(rs, "NoMatch")));
+                Assert.False(BoolOf(Get(rs, "BOF")));
+                Assert.False(BoolOf(Get(rs, "EOF")));
                 Assert.Equal(20, IntOf(Get(fId, "Value")));
             }
             finally
