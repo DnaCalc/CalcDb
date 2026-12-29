@@ -1176,139 +1176,173 @@ public sealed class BrowserStorageBroker
         }
 
         AcquisitionAttempt attempt = new(attemptId, requestedPath, requestedRights, createIfAbsent, reservation);
+        // Register the continuation completion token BEFORE invoking WorkDispatcher.DispatchAsync so that
+        // InlineBrowserWorkDispatcher (which runs synchronously into NamespaceBackend.AcquireEntryAsync before
+        // returning an incomplete Task) never leaves a race window where ReclaimOrphanedHandlesAfterCallerLoss
+        // snapshots zero pending continuations while an acquisition is already suspended mid-flight (II-14 §8, T-PLAT-12).
+        TaskCompletionSource continuationCompletion = new(TaskCreationOptions.RunContinuationsAsynchronously);
         lock (_gate)
         {
             _acquisitions.Add(attempt);
+            _pendingAsyncContinuations.RemoveAll(static t => t.IsCompleted);
+            _pendingAsyncContinuations.Add(continuationCompletion.Task);
         }
 
         uint cancelGenAtStart = Mailbox.LoadCancellationGeneration();
         bool alreadyCancelledBeforeStart = cancelGenAtStart > Volatile.Read(ref _acknowledgedCancellationGeneration);
 
         // Start exactly one owned async continuation through WorkDispatcher (single-thread-safe inline by default; II-14 §§4, 6; T-PLAT-05).
-        Task continuation = WorkDispatcher.DispatchAsync(async () =>
+        Task? continuation;
+        try
         {
-            try
+            continuation = WorkDispatcher.DispatchAsync(async () =>
             {
-                attempt.BeginLookup();
-
-                // Check cancellation BEFORE issuing getFileHandle(create=true) so pre-call cancellation preserves KnownAbsent (II-14 §5).
-                if (alreadyCancelledBeforeStart || Mailbox.LoadCancellationGeneration() != cancelGenAtStart)
-                {
-                    attempt.RequestCancel("Cancelled before async backend acquisition.");
-                    HandleTable.ReleaseReservation(reservation);
-                    PublishAcquisitionOutcome(claimed, attempt, BrowserMailboxTerminalStatus.Cancelled, 0, BrokerHandle.Absent);
-                    return;
-                }
-
-                if (createIfAbsent)
-                {
-                    attempt.RecordCreationRequested();
-                }
-
-                BrowserNamespaceOpenResult openResult = await NamespaceBackend.AcquireEntryAsync(
-                    resolution.CanonicalEntryKey,
-                    requestedPath,
-                    requestedRights,
-                    createIfAbsent,
-                    exclusiveCreate,
-                    attempt,
-                    CancellationToken.None);
-
-                // Re-check session failure and cancellation after await (II-14 §§5, 6).
-                bool cancelledAfterAwait = Mailbox.LoadCancellationGeneration() != cancelGenAtStart;
-                bool sessionFailed = Mailbox.LoadSessionFailure() == BrowserSessionFailureState.Failed ||
-                                     Mailbox.LoadFailureRequest() != BrowserFailureRequestReason.None;
-
-                if (!openResult.Succeeded || openResult.Binding is null || openResult.BackendHandle is null)
-                {
-                    attempt.MarkFailed(openResult.FailureDetail ?? "Backend acquisition failed.");
-                    HandleTable.ReleaseReservation(reservation);
-                    if (!sessionFailed)
-                    {
-                        PublishAcquisitionOutcome(
-                            claimed,
-                            attempt,
-                            cancelledAfterAwait ? BrowserMailboxTerminalStatus.Cancelled : BrowserMailboxTerminalStatus.Failed,
-                            openResult.NativeCauseCode ?? BrowserReceiptTranslator.MapExceptionCause(openResult.ExceptionName),
-                            BrokerHandle.Absent);
-                    }
-                    return;
-                }
-
-                attempt.RecordEntryObserved(openResult.Binding, openResult.ExistedBefore);
-
-                if (cancelledAfterAwait || sessionFailed)
-                {
-                    // Late acquired handle MUST still be owned and explicitly closed before settling (II-14 §5, WASM-OPEN).
-                    attempt.RequestCancel(sessionFailed ? "Session failed during async acquisition." : "Cancelled while async acquisition was in flight.");
-                    BrokerHandle tempToken = new(HandleTable.SessionNonce, reservation.Slot, 0);
-                    attempt.RecordHandleAcquired(tempToken);
-                    attempt.SettleCleanup(() => openResult.BackendHandle.Close(), "Closed late acquired backend handle after cancellation/failure.");
-                    HandleTable.ReleaseReservation(reservation);
-
-                    if (!sessionFailed)
-                    {
-                        PublishAcquisitionOutcome(claimed, attempt, BrowserMailboxTerminalStatus.Cancelled, 0, BrokerHandle.Absent);
-                    }
-                    return;
-                }
-
-                // Bind into pre-reserved slot; if anything fails unexpectedly, close backend handle so it never leaks (II-14 §5).
-                BrokerHandle acquiredHandle;
                 try
                 {
-                    acquiredHandle = HandleTable.BindReservedSlot(reservation, openResult.Binding, openResult.BackendHandle);
-                }
-                catch
-                {
-                    attempt.MarkFailed("Handle table insertion failed unexpectedly.", cleanupOwed: true);
-                    attempt.SettleCleanup(() => openResult.BackendHandle.Close(), "Closed backend handle after table insertion failure.");
-                    HandleTable.ReleaseReservation(reservation);
-                    PublishAcquisitionOutcome(claimed, attempt, BrowserMailboxTerminalStatus.Failed, BrowserReceiptTranslator.CauseBackendException, BrokerHandle.Absent);
-                    return;
-                }
+                    attempt.BeginLookup();
 
-                attempt.RecordHandleAcquired(acquiredHandle);
-                bool published = PublishAcquisitionOutcome(claimed, attempt, BrowserMailboxTerminalStatus.Complete, 0, acquiredHandle);
-                if (published)
-                {
-                    attempt.MarkPublished();
-                }
-                else
-                {
-                    // Publication failed or session died before Done: retire handle under per-slot lock and close only if we retired it (II-14 §5).
-                    Lock slotLock = _perSlotLocks.GetOrAdd(acquiredHandle.Slot, static _ => new Lock());
-                    bool retiredHere;
-                    lock (slotLock)
+                    // Check cancellation BEFORE issuing getFileHandle(create=true) so pre-call cancellation preserves KnownAbsent (II-14 §5).
+                    if (alreadyCancelledBeforeStart || Mailbox.LoadCancellationGeneration() != cancelGenAtStart)
                     {
-                        retiredHere = HandleTable.TryRetireHandle(acquiredHandle, out _);
+                        attempt.RequestCancel("Cancelled before async backend acquisition.");
+                        HandleTable.ReleaseReservation(reservation);
+                        PublishAcquisitionOutcome(claimed, attempt, BrowserMailboxTerminalStatus.Cancelled, 0, BrokerHandle.Absent);
+                        return;
                     }
-                    attempt.MarkFailed("Session failed or broker stopped before acquisition publication.", cleanupOwed: true);
-                    attempt.SettleCleanup(
-                        retiredHere ? () => openResult.BackendHandle.Close() : null,
-                        retiredHere
-                            ? "Closed acquired backend handle after failed publication."
-                            : "Handle already retired and closed by caller-loss reclamation.");
-                }
-            }
-            catch (Exception ex)
-            {
-                attempt.MarkFailed($"Async acquisition threw {ex.GetType().Name}: {ex.Message}");
-                HandleTable.ReleaseReservation(reservation);
-                if (Mailbox.LoadSessionFailure() == BrowserSessionFailureState.Live)
-                {
-                    PublishAcquisitionOutcome(claimed, attempt, BrowserMailboxTerminalStatus.Failed, BrowserReceiptTranslator.CauseBackendException, BrokerHandle.Absent);
-                }
-            }
-        });
 
-        lock (_gate)
+                    if (createIfAbsent)
+                    {
+                        attempt.RecordCreationRequested();
+                    }
+
+                    BrowserNamespaceOpenResult openResult = await NamespaceBackend.AcquireEntryAsync(
+                        resolution.CanonicalEntryKey,
+                        requestedPath,
+                        requestedRights,
+                        createIfAbsent,
+                        exclusiveCreate,
+                        attempt,
+                        CancellationToken.None);
+
+                    // Re-check session failure and cancellation after await (II-14 §§5, 6).
+                    bool cancelledAfterAwait = Mailbox.LoadCancellationGeneration() != cancelGenAtStart;
+                    bool sessionFailed = Mailbox.LoadSessionFailure() == BrowserSessionFailureState.Failed ||
+                                         Mailbox.LoadFailureRequest() != BrowserFailureRequestReason.None;
+
+                    if (!openResult.Succeeded || openResult.Binding is null || openResult.BackendHandle is null)
+                    {
+                        attempt.MarkFailed(openResult.FailureDetail ?? "Backend acquisition failed.");
+                        HandleTable.ReleaseReservation(reservation);
+                        if (!sessionFailed)
+                        {
+                            PublishAcquisitionOutcome(
+                                claimed,
+                                attempt,
+                                cancelledAfterAwait ? BrowserMailboxTerminalStatus.Cancelled : BrowserMailboxTerminalStatus.Failed,
+                                openResult.NativeCauseCode ?? BrowserReceiptTranslator.MapExceptionCause(openResult.ExceptionName),
+                                BrokerHandle.Absent);
+                        }
+                        return;
+                    }
+
+                    attempt.RecordEntryObserved(openResult.Binding, openResult.ExistedBefore);
+
+                    if (cancelledAfterAwait || sessionFailed)
+                    {
+                        // Late acquired handle MUST still be owned and explicitly closed before settling (II-14 §5, WASM-OPEN).
+                        attempt.RequestCancel(sessionFailed ? "Session failed during async acquisition." : "Cancelled while async acquisition was in flight.");
+                        BrokerHandle tempToken = new(HandleTable.SessionNonce, reservation.Slot, 0);
+                        attempt.RecordHandleAcquired(tempToken);
+                        attempt.SettleCleanup(() => openResult.BackendHandle.Close(), "Closed late acquired backend handle after cancellation/failure.");
+                        HandleTable.ReleaseReservation(reservation);
+
+                        if (!sessionFailed)
+                        {
+                            PublishAcquisitionOutcome(claimed, attempt, BrowserMailboxTerminalStatus.Cancelled, 0, BrokerHandle.Absent);
+                        }
+                        return;
+                    }
+
+                    // Bind into pre-reserved slot; if anything fails unexpectedly, close backend handle so it never leaks (II-14 §5).
+                    BrokerHandle acquiredHandle;
+                    try
+                    {
+                        acquiredHandle = HandleTable.BindReservedSlot(reservation, openResult.Binding, openResult.BackendHandle);
+                    }
+                    catch
+                    {
+                        attempt.MarkFailed("Handle table insertion failed unexpectedly.", cleanupOwed: true);
+                        attempt.SettleCleanup(() => openResult.BackendHandle.Close(), "Closed backend handle after table insertion failure.");
+                        HandleTable.ReleaseReservation(reservation);
+                        PublishAcquisitionOutcome(claimed, attempt, BrowserMailboxTerminalStatus.Failed, BrowserReceiptTranslator.CauseBackendException, BrokerHandle.Absent);
+                        return;
+                    }
+
+                    attempt.RecordHandleAcquired(acquiredHandle);
+                    bool published = PublishAcquisitionOutcome(claimed, attempt, BrowserMailboxTerminalStatus.Complete, 0, acquiredHandle);
+                    if (published)
+                    {
+                        attempt.MarkPublished();
+                    }
+                    else
+                    {
+                        // Publication failed or session died before Done: retire handle under per-slot lock and close only if we retired it (II-14 §5).
+                        Lock slotLock = _perSlotLocks.GetOrAdd(acquiredHandle.Slot, static _ => new Lock());
+                        bool retiredHere;
+                        lock (slotLock)
+                        {
+                            retiredHere = HandleTable.TryRetireHandle(acquiredHandle, out _);
+                        }
+                        attempt.MarkFailed("Session failed or broker stopped before acquisition publication.", cleanupOwed: true);
+                        attempt.SettleCleanup(
+                            retiredHere ? () => openResult.BackendHandle.Close() : null,
+                            retiredHere
+                                ? "Closed acquired backend handle after failed publication."
+                                : "Handle already retired and closed by caller-loss reclamation.");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    attempt.MarkFailed($"Async acquisition threw {ex.GetType().Name}: {ex.Message}");
+                    HandleTable.ReleaseReservation(reservation);
+                    if (Mailbox.LoadSessionFailure() == BrowserSessionFailureState.Live)
+                    {
+                        PublishAcquisitionOutcome(claimed, attempt, BrowserMailboxTerminalStatus.Failed, BrowserReceiptTranslator.CauseBackendException, BrokerHandle.Absent);
+                    }
+                }
+                finally
+                {
+                    continuationCompletion.TrySetResult();
+                }
+            });
+        }
+        catch
         {
-            _pendingAsyncContinuations.RemoveAll(static t => t.IsCompleted);
-            if (!continuation.IsCompleted)
+            continuationCompletion.TrySetResult();
+            lock (_gate)
             {
-                _pendingAsyncContinuations.Add(continuation);
+                _pendingAsyncContinuations.RemoveAll(static t => t.IsCompleted);
             }
+            throw;
+        }
+
+        if (continuation is null || continuation.IsCompleted)
+        {
+            continuationCompletion.TrySetResult();
+            lock (_gate)
+            {
+                _pendingAsyncContinuations.RemoveAll(static t => t.IsCompleted);
+            }
+        }
+        else
+        {
+            // Safety net in case a custom IBrowserWorkDispatcher completes/cancels the returned Task without invoking the lambda.
+            _ = continuation.ContinueWith(
+                static (_, state) => ((TaskCompletionSource)state!).TrySetResult(),
+                continuationCompletion,
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
         }
     }
 

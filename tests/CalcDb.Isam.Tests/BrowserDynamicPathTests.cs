@@ -1227,15 +1227,12 @@ public sealed class BrowserDynamicPathTests
         Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref hit) == 1, TimeSpan.FromSeconds(20)));
         Assert.Equal(1, cohort1.HandleTable.ReservedCount);
 
-        // Caller dies mid-acquisition; release late OPFS handle concurrently with reclamation.
-        Task releaseLateHandleTask = Task.Run(async () =>
-        {
-            await Task.Delay(25).ConfigureAwait(false);
-            midGate.SetResult();
-        });
+        // Caller dies mid-acquisition: release the late OPFS handle deterministically via the supervisor's
+        // failure observer only AFTER DeclareFailure has quarantined the mailbox and transitioned the session
+        // to Failed, eliminating any Task.Delay race against SimulateCallerWorkerLoss (II-14 §8, T-PLAT-12).
+        using IDisposable releaseLateHandleOnFailure = cohort1.Supervisor.RegisterFailureObserver(_ => midGate.TrySetResult());
 
         BrowserCallerLossReport report = cohort1.SimulateCallerWorkerLoss("Caller worker terminated mid-acquisition.");
-        await releaseLateHandleTask.WaitAsync(TimeSpan.FromSeconds(20));
 
         // Caller's blocked acquisition exited via EndSession (BrowserCohortAbandonedException), never returning a handle!
         await Assert.ThrowsAsync<BrowserCohortAbandonedException>(() => callerTask.WaitAsync(TimeSpan.FromSeconds(20)));
@@ -1873,6 +1870,71 @@ public sealed class BrowserDynamicPathTests
         rwCache.Dispose();
         rwFile.Dispose();
         Assert.Equal(0, rwCohort.HandleTable.ActiveCount);
+        Assert.Equal(0, nsBackend.OpenBackendsCount);
+    }
+
+    [Fact]
+    public async Task WasmCallerLoss_MidAcquisition_TracksPendingContinuationBeforeDispatchAsyncReturns()
+    {
+        // Regression test for flk-bdp (II-14 §8, T-PLAT-12): BrowserStorageBroker.StartAsyncAcquisition must register
+        // its pending continuation BEFORE invoking WorkDispatcher.DispatchAsync so ReclaimOrphanedHandlesAfterCallerLoss
+        // cannot snapshot zero pending continuations while InlineBrowserWorkDispatcher is still inside AcquireEntryAsync.
+        byte[] fixtureBytes = LoadFrozenFixtureBytes(T1Accdb);
+        BrowserMount mount = new("opfs-closs-prereg", "https://app.example", "/opfs", mountIncarnation: 10);
+        InMemoryBrowserNamespaceBackend nsBackend = new(mount);
+        nsBackend.RegisterFile("work/prereg.accdb", fixtureBytes, BrowserAccessRights.ReadOnly);
+
+        using ManualResetEventSlim enteredBeforeDispatchReturned = new(false);
+        using ManualResetEventSlim allowDispatchReturn = new(false);
+        TaskCompletionSource midGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        nsBackend.OnBeforeAcquireAsync = (_, _) =>
+        {
+            enteredBeforeDispatchReturned.Set();
+            Assert.True(allowDispatchReturn.Wait(TimeSpan.FromSeconds(20)));
+            return midGate.Task;
+        };
+
+        using BrowserDynamicBrokerCohort cohort = new(mount, nsBackend);
+        using BrowserDynamicRouteAcquirer acquirer = new(cohort);
+        ActiveDeploymentBinding binding = CreateBrowserBinding(defaultRoute: StorageRouteKind.BrokerOwnedHandle);
+
+        Task<BrowserRouteAcquireResult> callerTask = Task.Factory.StartNew(() =>
+            acquirer.TryAcquireDynamic(new BrowserOpenRouteRequest(
+                "work/prereg.accdb", ReadOnly: true, Exclusive: false, Connect: "", binding, binding.CallDomain)),
+            TaskCreationOptions.LongRunning);
+
+        try
+        {
+            // Freeze execution inside OnBeforeAcquireAsync BEFORE WorkDispatcher.DispatchAsync returns.
+            Assert.True(enteredBeforeDispatchReturned.Wait(TimeSpan.FromSeconds(20)));
+            Assert.Equal(1, cohort.HandleTable.ReservedCount);
+
+            _ = cohort.Supervisor.DeclareFailure(
+                FailureObservationKind.WorkerError,
+                "Caller worker lost before DispatchAsync returned.",
+                BrowserFailureExitKind.EndSession);
+
+            // Even while DispatchAsync has not returned yet, reclamation MUST already see the pending continuation.
+            using CancellationTokenSource preCancelled = new();
+            preCancelled.Cancel();
+            BrowserCallerLossReclamationReport beforeReturn =
+                await cohort.Broker.ReclaimOrphanedHandlesAfterCallerLossAsync(preCancelled.Token);
+            Assert.False(beforeReturn.DrainCompletedWithinTimeout);
+            Assert.True(beforeReturn.MailboxQuarantined);
+        }
+        finally
+        {
+            allowDispatchReturn.Set();
+            midGate.TrySetResult();
+        }
+
+        // Once the late acquisition finishes, reclamation drains and settles the late handle with zero leaks.
+        BrowserCallerLossReclamationReport settled = await cohort.Broker.ReclaimOrphanedHandlesAfterCallerLossAsync();
+        await Assert.ThrowsAsync<BrowserCohortAbandonedException>(() => callerTask.WaitAsync(TimeSpan.FromSeconds(20)));
+        Assert.True(settled.DrainCompletedWithinTimeout);
+        Assert.Equal(1, settled.LateAcquisitionsSettledCount);
+        Assert.Equal(0, settled.RemainingActiveHandles);
+        Assert.Equal(0, settled.RemainingReservedSlots);
         Assert.Equal(0, nsBackend.OpenBackendsCount);
     }
 }

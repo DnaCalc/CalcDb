@@ -60,6 +60,7 @@ public sealed class Wave212LargeFileStoragePerfTests : IDisposable
 
         // Measure 10,000 consecutive pressure-spilling revisions.
         long spillsBefore = cache.Counters.SpillWrites;
+        long probesBefore = cache.Counters.Probes;
         var sw = Stopwatch.StartNew();
         for (int i = 0; i < spillEdits; i++)
         {
@@ -68,10 +69,17 @@ public sealed class Wave212LargeFileStoragePerfTests : IDisposable
         sw.Stop();
 
         long spillsDone = cache.Counters.SpillWrites - spillsBefore;
+        long probesDone = cache.Counters.Probes - probesBefore;
         Assert.Equal(spillEdits, spillsDone);
-        // On O(N^2) this scanned ~40M+ slots (> 1-5s); with O(1) direct reclaim + _spillHand it completes in tens of ms.
+        // Deterministic O(N) algorithmic bound: O(1) direct reclaim of the just-spilled slot + rotating _spillHand
+        // keeps CLOCK probes O(spillEdits) (vs ~40M+ probes under an O(N^2) frame-scan regression).
         Assert.True(
-            sw.ElapsedMilliseconds < 2000,
+            probesDone <= spillEdits * 4L,
+            $"Spilling {spillEdits} frames under pressure performed {probesDone} CLOCK probes (expected O(N) <= {spillEdits * 4L}, no O(N^2) scan).");
+        // Conservative parallel-contention wall-clock guard (passes in ~250 ms isolated and ~3 s under heavy
+        // 10-project parallel CPU contention; the old O(N^2) cliff took ~21.6 s).
+        Assert.True(
+            sw.ElapsedMilliseconds < 8000,
             $"Spilling {spillEdits} frames under pressure took {sw.ElapsedMilliseconds} ms (expected O(N) fast path, no O(N^2) cliff).");
     }
 
