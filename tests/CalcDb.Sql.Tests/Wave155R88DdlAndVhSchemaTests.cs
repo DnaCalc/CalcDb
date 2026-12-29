@@ -396,22 +396,23 @@ public sealed class Wave155R88DdlAndVhSchemaTests
         Assert.Equal("NotModelled.SchemaWriter",
             ActionExecutor.Execute("ALTER TABLE BigPage ADD COLUMN C COUNTER", db, DbFailOnError).Failure?.NotModelled);
 
-        // 2. CREATE TABLE (A LONG NOT NULL UNIQUE) boundaries
-        // Gate 4 Finding 4: multi-column table with inline NOT NULL UNIQUE without PK stays refused on both ACCDB and MDB.
-        Assert.Equal("NotModelled.DdlColumnNotNull",
-            ActionExecutor.Execute("CREATE TABLE UqNnMulti (A LONG NOT NULL UNIQUE, B LONG)", db, DbFailOnError).Failure?.NotModelled);
-        Assert.Equal("NotModelled.DdlColumnNotNull",
-            ActionExecutor.Execute("CREATE TABLE UqNnNamed (A LONG NOT NULL CONSTRAINT UQ_A UNIQUE)", db, DbFailOnError).Failure?.NotModelled);
+        // 2. Standalone NOT NULL UNIQUE without PK:
+        // evidence/r-q122-standalone-unique-ddl/long-unique-ddl-dao-accdb, long-unique-ddl-dao-mdb,
+        // long-unique-ddl-ado-accdb, long-unique-ddl-ado-mdb (L7-L9) and text-unique-ddl-dao-accdb,
+        // text-unique-ddl-dao-mdb (T6-T8) admit single-column Text/Long NOT NULL UNIQUE (multi-col table,
+        // inline named/unnamed or table-level named, SQL/ADO, ACCDB/MDB); table-level unnamed NOT NULL UNIQUE,
+        // 2-col NOT NULL UNIQUE, sibling NOT NULL, and LvProp > 64B spill stay refused.
+        Assert.True(ActionExecutor.Execute("CREATE TABLE UqNnMulti (A LONG NOT NULL UNIQUE, B LONG)", db, DbFailOnError).Succeeded);
+        Assert.True(ActionExecutor.Execute("CREATE TABLE UqNnNamed (A LONG NOT NULL CONSTRAINT UQ_A UNIQUE)", db, DbFailOnError).Succeeded);
+        Assert.True(ActionExecutor.Execute("CREATE TABLE UqNnTblNamed (A LONG NOT NULL, CONSTRAINT UQ_A2 UNIQUE (A))", db, DbFailOnError).Succeeded);
         Assert.Equal("NotModelled.DdlColumnNotNull",
             ActionExecutor.Execute("CREATE TABLE UqNnTbl (A LONG NOT NULL, UNIQUE (A))", db, DbFailOnError).Failure?.NotModelled);
         Assert.Equal("NotModelled.DdlColumnNotNull",
             ActionExecutor.Execute("CREATE TABLE UqNn2Col (A LONG NOT NULL, B LONG NOT NULL, UNIQUE (A, B))", db, DbFailOnError).Failure?.NotModelled);
         Assert.Equal("NotModelled.DdlColumnNotNull",
             ActionExecutor.Execute("CREATE TABLE UqNnSibling (A LONG UNIQUE, B LONG NOT NULL)", db, DbFailOnError).Failure?.NotModelled);
-        Assert.Equal("NotModelled.DdlUniqueConstraint",
-            ActionExecutor.Execute("CREATE TABLE UqNnAdo (A LONG NOT NULL UNIQUE)", db, DbFailOnError, source: ActionErrorSource.Ado).Failure?.NotModelled);
-        Assert.Equal("NotModelled.DdlUniqueConstraint",
-            ActionExecutor.Execute("CREATE TABLE UqNnText (A TEXT(10) NOT NULL UNIQUE)", db, DbFailOnError).Failure?.NotModelled);
+        Assert.True(ActionExecutor.Execute("CREATE TABLE UqNnAdo (A LONG NOT NULL UNIQUE)", db, DbFailOnError, source: ActionErrorSource.Ado).Succeeded);
+        Assert.True(ActionExecutor.Execute("CREATE TABLE UqNnText (A TEXT(10) NOT NULL UNIQUE)", db, DbFailOnError).Succeeded);
         // Long column name spilling LvProp past 64 bytes alongside standalone UNIQUE stays refused!
         string longCol = new('X', 30);
         Assert.Equal("NotModelled.SchemaWriter",

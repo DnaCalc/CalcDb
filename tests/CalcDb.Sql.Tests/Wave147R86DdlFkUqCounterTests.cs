@@ -279,9 +279,9 @@ public sealed class Wave147R86DdlFkUqCounterTests
             Assert.True(ActionExecutor.Execute("CREATE TABLE T1 (X LONG)", db, DbFailOnError).Succeeded);
             Assert.True(ActionExecutor.Execute("CREATE TABLE T2 (X LONG)", db, DbFailOnError).Succeeded);
 
-            // ADO route stays refused for newly admitted ACCDB SQL shapes.
-            Assert.Equal("NotModelled.DdlUniqueConstraint",
-                ActionExecutor.Execute("CREATE TABLE UqAdo (A LONG UNIQUE)", db, DbFailOnError, source: ActionErrorSource.Ado).Failure?.NotModelled);
+            // evidence/r-q122-standalone-unique-ddl/long-unique-ddl-ado-accdb (c167a5fac7.a1 L2):
+            // standalone ADO Long UNIQUE without PK is now admitted; ADO FK without PK and single-arg COUNTER stay refused.
+            Assert.True(ActionExecutor.Execute("CREATE TABLE UqAdo (A LONG UNIQUE)", db, DbFailOnError, source: ActionErrorSource.Ado).Succeeded);
             Assert.Equal("NotModelled.DdlForeignKey",
                 ActionExecutor.Execute("CREATE TABLE FkAdo (B LONG, CONSTRAINT FK_Ado FOREIGN KEY (B) REFERENCES P1 (A))", db, DbFailOnError, source: ActionErrorSource.Ado).Failure?.NotModelled);
             Assert.Equal("NotModelled.DdlForeignKey",
@@ -293,11 +293,12 @@ public sealed class Wave147R86DdlFkUqCounterTests
             Assert.Equal("NotModelled.DdlCounterSingleArg",
                 ActionExecutor.Execute("CREATE TABLE C1Ado (ID COUNTER(1), V LONG)", db, DbFailOnError, source: ActionErrorSource.Ado).Failure?.NotModelled);
 
-            // 2-column unnamed UNIQUE without PK is now admitted (evidence/r-q87-ready-gate/ddl-multi-add-col-and-2col-unique-accdb p2);
-            // named 2-column UNIQUE, 3-column UNIQUE, and multi-column FK without PK stay refused.
+            // 2-column unnamed & named Long UNIQUE without PK are now admitted
+            // (evidence/r-q87-ready-gate/ddl-multi-add-col-and-2col-unique-accdb p2;
+            // evidence/r-q122-standalone-unique-ddl/long-unique-ddl-dao-accdb L5/L6);
+            // 3-column UNIQUE and multi-column FK without PK stay refused.
             Assert.True(ActionExecutor.Execute("CREATE TABLE Uq2NoPk (A LONG, B LONG, UNIQUE (A, B))", db, DbFailOnError).Succeeded);
-            Assert.Equal("NotModelled.DdlUniqueConstraint",
-                ActionExecutor.Execute("CREATE TABLE Uq2NamedNoPk (A LONG, B LONG, CONSTRAINT UQ_AB UNIQUE (A, B))", db, DbFailOnError).Failure?.NotModelled);
+            Assert.True(ActionExecutor.Execute("CREATE TABLE Uq2NamedNoPk (A LONG, B LONG, CONSTRAINT UQ_AB UNIQUE (A, B))", db, DbFailOnError).Succeeded);
             Assert.Equal("NotModelled.DdlUniqueConstraint",
                 ActionExecutor.Execute("CREATE TABLE Uq3NoPk (A LONG, B LONG, C LONG, UNIQUE (A, B, C))", db, DbFailOnError).Failure?.NotModelled);
             Assert.Equal("NotModelled.DdlForeignKey",
@@ -309,12 +310,13 @@ public sealed class Wave147R86DdlFkUqCounterTests
             Assert.True(ActionExecutor.Execute("CREATE TABLE FkAnonWithPk (ID LONG CONSTRAINT PK_FkW PRIMARY KEY, B LONG REFERENCES P1 (A))", db, DbFailOnError).Succeeded);
             Assert.Equal("NotModelled.DdlForeignKey",
                 ActionExecutor.Execute("CREATE TABLE Fk2AnonWithPk (ID LONG CONSTRAINT PK_Fk2W PRIMARY KEY, A LONG, B LONG, FOREIGN KEY (A, B) REFERENCES P2 (A, B))", db, DbFailOnError).Failure?.NotModelled);
-            // evidence/r-q88-ready-gate/ddl-add-counter-notnull-uq-tilde-numeric-accdb-mdb (6b9988aeca.a1 p3 Cc11):
-            // inline single-column Long NOT NULL UNIQUE without PK succeeds; sibling NOT NULL, named/table-level NOT NULL UNIQUE,
-            // and BIGINT/DATETIME2 combined with standalone UNIQUE stay refused.
+            // evidence/r-q88-ready-gate/ddl-add-counter-notnull-uq-tilde-numeric-accdb-mdb (6b9988aeca.a1 p3 Cc11),
+            // evidence/r-q122-standalone-unique-ddl/long-unique-ddl-dao-accdb (80793e22c2.a1 L7, L8, L9):
+            // single-column Long NOT NULL UNIQUE without PK (inline named/unnamed, table-level named) succeeds;
+            // table-level unnamed NOT NULL UNIQUE, sibling NOT NULL, and BIGINT/DATETIME2 combined with standalone UNIQUE stay refused.
             Assert.True(ActionExecutor.Execute("CREATE TABLE UqNnNoPk (A LONG NOT NULL UNIQUE)", db, DbFailOnError).Succeeded);
-            Assert.Equal("NotModelled.DdlColumnNotNull",
-                ActionExecutor.Execute("CREATE TABLE UqNamedNnNoPk (A LONG NOT NULL CONSTRAINT UQ_A UNIQUE)", db, DbFailOnError).Failure?.NotModelled);
+            Assert.True(ActionExecutor.Execute("CREATE TABLE UqNamedNnNoPk (A LONG NOT NULL CONSTRAINT UQ_A UNIQUE)", db, DbFailOnError).Succeeded);
+            Assert.True(ActionExecutor.Execute("CREATE TABLE UqTblNamedNnNoPk (A LONG NOT NULL, CONSTRAINT UQ_A2 UNIQUE (A))", db, DbFailOnError).Succeeded);
             Assert.Equal("NotModelled.DdlColumnNotNull",
                 ActionExecutor.Execute("CREATE TABLE UqTblNnNoPk (A LONG NOT NULL, UNIQUE (A))", db, DbFailOnError).Failure?.NotModelled);
             // Gate 4 Finding 4: sibling NOT NULL and BIGINT/DATETIME2 combined with standalone UNIQUE stay refused.
@@ -447,8 +449,9 @@ public sealed class Wave147R86DdlFkUqCounterTests
             Assert.True(ActionExecutor.Execute("CREATE TABLE T1 (X LONG)", mdb, DbFailOnError).Succeeded);
             Assert.True(ActionExecutor.Execute("CREATE TABLE T2 (X LONG)", mdb, DbFailOnError).Succeeded);
 
-            Assert.Equal("NotModelled.SchemaWriter",
-                ActionExecutor.Execute("CREATE TABLE UqMdb (A LONG UNIQUE)", mdb, DbFailOnError).Failure?.NotModelled);
+            // evidence/r-q122-standalone-unique-ddl/long-unique-ddl-dao-mdb (8a343b0d0d.a1 L2):
+            // shared Jet 4 MDB standalone Long UNIQUE without PK is now admitted.
+            Assert.True(ActionExecutor.Execute("CREATE TABLE UqMdb (A LONG UNIQUE)", mdb, DbFailOnError).Succeeded);
             Assert.Equal("NotModelled.SchemaWriter",
                 ActionExecutor.Execute("CREATE TABLE FkMdb (B LONG, CONSTRAINT FK_Mdb FOREIGN KEY (B) REFERENCES P1 (A))", mdb, DbFailOnError).Failure?.NotModelled);
             // evidence/r-q89-ready-gate/ddl-char-fixed-and-zero-col-fk-ref-accdb-mdb (f7209ae831.a1 mdb-p3 Cc29):

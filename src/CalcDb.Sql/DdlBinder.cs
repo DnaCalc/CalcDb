@@ -956,22 +956,44 @@ public static class DdlBinder
         }
         else if (uniqueConstraints.Count > 0)
         {
-            // evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb (fe54e1aabd.a1 p2 UqAnon, p3 UqNamed):
-            // shared ACCDB SQL CREATE TABLE with a single ascending nullable Long UNIQUE constraint (named or unnamed) and no PK.
-            // evidence/r-q87-ready-gate/ddl-multi-add-col-and-2col-unique-accdb (ce8b1c4425.a1 p2 Cc9):
-            // shared ACCDB SQL CREATE TABLE with a 2-column unnamed ascending nullable Long UNIQUE (A, B) constraint and no PK.
-            if (route != SchemaRoute.Sql || uniqueConstraints.Count != 1 || foreignKeys.Count > 0)
+            // evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb (fe54e1aabd.a1 p2 UqAnon, p3 UqNamed),
+            // evidence/r-q87-ready-gate/ddl-multi-add-col-and-2col-unique-accdb (ce8b1c4425.a1 p2 Cc9),
+            // evidence/r-q88-ready-gate/ddl-add-counter-notnull-uq-tilde-numeric-accdb-mdb (6b9988aeca.a1 p3 Cc11),
+            // evidence/r-q122-standalone-unique-ddl/text-unique-ddl-dao-accdb, text-unique-ddl-dao-mdb,
+            // text-unique-ddl-ado-accdb, text-unique-ddl-ado-mdb, long-unique-ddl-dao-accdb, long-unique-ddl-dao-mdb,
+            // long-unique-ddl-ado-accdb, long-unique-ddl-ado-mdb:
+            // shared ACCDB & Jet 4 MDB SQL/ADO CREATE TABLE with one standalone ascending UNIQUE constraint (no PK):
+            //   - 1-column Text or Long (inline named/unnamed, table-level named/unnamed when nullable;
+            //     inline named/unnamed or table-level named when NOT NULL on the UNIQUE column);
+            //   - 2-column composite Long (table-level, named or unnamed, nullable);
+            // plus evidence/r-sort-3b/memo-index-ddl (0507afe592.a1 call 74 MI4):
+            //   - single-column ACCDB SQL Memo table with table-level named ascending UNIQUE.
+            if (route is not (SchemaRoute.Sql or SchemaRoute.Ado) || uniqueConstraints.Count != 1 || foreignKeys.Count > 0)
             {
-                return Fail(BindOpen("NotModelled.DdlUniqueConstraint", "UNIQUE constraints without a PRIMARY KEY other than one SQL Long UNIQUE constraint (1-column named/unnamed or 2-column unnamed) are not modelled in SchemaWriter"), out failure);
+                return Fail(BindOpen("NotModelled.DdlUniqueConstraint", "UNIQUE constraints without a PRIMARY KEY other than one SQL/ADO Text/Long UNIQUE constraint (1-column Text/Long or 2-column Long) are not modelled in SchemaWriter"), out failure);
+            }
+            if (columns.Any(static c => c.DefaultExpression is not null))
+            {
+                return Fail(BindOpen("NotModelled.DdlUniqueConstraint", "CREATE TABLE combining UNIQUE without PRIMARY KEY with column DEFAULT is not recorded (evidence/r-q122-standalone-unique-ddl/long-unique-ddl-ado-accdb)"), out failure);
+            }
+            if (columns.Any(static c => c.WithCompression))
+            {
+                return Fail(BindOpen("NotModelled.DdlWithCompression", "CREATE TABLE combining UNIQUE without PRIMARY KEY with WITH COMPRESSION is not recorded"), out failure);
+            }
+            if (columns.Any(static c => c.DataType.Kind is DdlTypeKind.Counter or DdlTypeKind.Decimal or DdlTypeKind.Binary or DdlTypeKind.VarBinary or DdlTypeKind.Guid
+                || (c.DataType.Kind == DdlTypeKind.Text && c.DataType.Size == 0)))
+            {
+                return Fail(BindOpen("NotModelled.DdlUniqueConstraint", "CREATE TABLE combining UNIQUE without PRIMARY KEY with Counter, Decimal, Binary, VarBinary, Guid, or TEXT(0) columns is not recorded (evidence/r-q122-standalone-unique-ddl/text-unique-ddl-dao-accdb, evidence/r-q122-standalone-unique-ddl/long-unique-ddl-dao-accdb)"), out failure);
             }
             (string? uqName, IReadOnlyList<string> uqCols) = uniqueConstraints[0];
-            if (uqCols.Count != 1 && !(uqCols.Count == 2 && uqName is null))
+            if (uqCols.Count is < 1 or > 2)
             {
-                return Fail(BindOpen("NotModelled.DdlUniqueConstraint", $"UNIQUE constraint without PRIMARY KEY with {uqCols.Count} column(s) (named={uqName is not null}) is not modelled in SchemaWriter (evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb records 1-column named/unnamed; evidence/r-q87-ready-gate/ddl-multi-add-col-and-2col-unique-accdb records 2-column unnamed)"), out failure);
+                return Fail(BindOpen("NotModelled.DdlUniqueConstraint", $"UNIQUE constraint without PRIMARY KEY with {uqCols.Count} column(s) is not modelled in SchemaWriter (evidence/r-q122-standalone-unique-ddl/long-unique-ddl-dao-accdb records 1-2 columns)"), out failure);
             }
             // evidence/r-sort-3b/memo-index-ddl (0507afe592.a1 call 74 MI4; frozen r-sort-3b-memo-index-ddl.accdb p56):
             // shared ACCDB SQL CREATE TABLE with a single Memo column and a table-level named ascending UNIQUE constraint (no PK).
-            bool isRecordedSingleMemoUnique = columns.Count == 1
+            bool isRecordedSingleMemoUnique = route == SchemaRoute.Sql
+                && columns.Count == 1
                 && uqCols.Count == 1
                 && uqName is not null
                 && !uniqueIsInline[0]
@@ -988,13 +1010,12 @@ public static class DdlBinder
                     return Fail(uqUndecided ?? BindAce(3409, SqlMessages.InvalidIndexOrRelationField(uqColName)), out failure);
                 }
                 DdlColumnDef uqCol = columns[uqIdx];
-                if (uqCol.DataType.Kind != DdlTypeKind.Long && !isRecordedSingleMemoUnique)
+                bool colTypeAllowed = uqCols.Count == 1
+                    ? uqCol.DataType.Kind is DdlTypeKind.Long or DdlTypeKind.Text || isRecordedSingleMemoUnique
+                    : uqCol.DataType.Kind == DdlTypeKind.Long;
+                if (!colTypeAllowed)
                 {
-                    return Fail(BindOpen("NotModelled.DdlUniqueConstraint", $"UNIQUE without PRIMARY KEY on {uqCol.DataType.Kind} column '{uqCol.Name}' is not recorded (evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb and evidence/r-q87-ready-gate/ddl-multi-add-col-and-2col-unique-accdb record Long only)"), out failure);
-                }
-                if (uqCol.WithCompression)
-                {
-                    return Fail(BindOpen("NotModelled.DdlWithCompression", $"WITH COMPRESSION on UNIQUE column '{uqCol.Name}' is not recorded"), out failure);
+                    return Fail(BindOpen("NotModelled.DdlUniqueConstraint", $"UNIQUE without PRIMARY KEY on {uqCol.DataType.Kind} column '{uqCol.Name}' ({uqCols.Count}-column constraint) is not recorded (evidence/r-q122-standalone-unique-ddl/text-unique-ddl-dao-accdb and evidence/r-q122-standalone-unique-ddl/long-unique-ddl-dao-accdb record 1-column Text/Long and 2-column Long)"), out failure);
                 }
                 uqBoundCols.Add(uqCol.Name);
             }
@@ -1008,18 +1029,19 @@ public static class DdlBinder
                     notNullIdx = cIdx;
                 }
             }
-            // evidence/r-q88-ready-gate/ddl-add-counter-notnull-uq-tilde-numeric-accdb-mdb (6b9988aeca.a1
-            // mdb-p3-cc11 & accdb-p3-cc11: CREATE TABLE Cc11 (A LONG NOT NULL UNIQUE)) and
-            // r-def-expr-sql/ddl-column-clauses (Cc11): single-column table with inline unnamed SQL Long NOT NULL UNIQUE without PK.
-            bool isRecordedInlineNotNullUnique = stmt.Columns.Count == 1
-                && notNullCount == 1
-                && uqName is null
+            // evidence/r-q88-ready-gate/ddl-add-counter-notnull-uq-tilde-numeric-accdb-mdb (6b9988aeca.a1 p3 Cc11),
+            // evidence/r-q122-standalone-unique-ddl/text-unique-ddl-dao-accdb (T6-T8), text-unique-ddl-ado-accdb (T6-T8),
+            // long-unique-ddl-dao-accdb (L7-L9), long-unique-ddl-ado-accdb (L7-L9) (plus matching MDB records):
+            // single-column Text or Long standalone UNIQUE with NOT NULL on the UNIQUE column itself (inline named/unnamed
+            // or table-level named) sets Field.Required=-1 while keeping the UNIQUE index flags=0x81 / ix.Required=False.
+            bool isRecordedSingleColNotNullUnique = notNullCount == 1
                 && uqCols.Count == 1
-                && uniqueIsInline[0]
+                && !isRecordedSingleMemoUnique
+                && (uniqueIsInline[0] || uqName is not null)
                 && NamesEqual(stmt.Columns[notNullIdx].Name, uqBoundCols[0]);
-            if (notNullCount > 0 && !isRecordedInlineNotNullUnique)
+            if (notNullCount > 0 && !isRecordedSingleColNotNullUnique)
             {
-                return Fail(BindOpen("NotModelled.DdlColumnNotNull", $"CREATE TABLE combining UNIQUE without PRIMARY KEY with NOT NULL column on {route} route is not recorded"), out failure);
+                return Fail(BindOpen("NotModelled.DdlColumnNotNull", $"CREATE TABLE combining UNIQUE without PRIMARY KEY with NOT NULL column on {route} route is recorded only for single-column Text/Long inline (named/unnamed) or table-level named UNIQUE with NOT NULL on the UNIQUE column itself"), out failure);
             }
             if (firstLvalIdx >= 0 && !isRecordedSingleMemoUnique)
             {

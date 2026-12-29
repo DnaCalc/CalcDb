@@ -1553,37 +1553,37 @@ public sealed partial class SchemaWriter
                 return new SchemaRefusal(null, "CREATE TABLE with indexes other than one SQL/ADO PRIMARY KEY (optionally followed by 1–2 ascending UNIQUE constraints on SQL, or one named UNIQUE on ADO) is not recorded (r-q11 create-primary-key, r-q34-ddl-sweep, evidence/r-q104-ready-gate/ddl-unique-fk-and-alter-constraints-accdb-mdb)");
             }
             NewIndex pk = request.AllIndexes[0];
-            bool isRecordedStandaloneSqlUnique = !isJet4Mdb
-                && !exclusiveSession
-                && request.Route == SchemaRoute.Sql
+            // evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb (fe54e1aabd.a1 p2 UqAnon, p3 UqNamed),
+            // evidence/r-q87-ready-gate/ddl-multi-add-col-and-2col-unique-accdb (ce8b1c4425.a1 p2 Cc9),
+            // evidence/r-q88-ready-gate/ddl-add-counter-notnull-uq-tilde-numeric-accdb-mdb (6b9988aeca.a1 p3 Cc11),
+            // evidence/r-q122-standalone-unique-ddl/text-unique-ddl-dao-accdb, text-unique-ddl-dao-mdb,
+            // text-unique-ddl-ado-accdb, text-unique-ddl-ado-mdb, long-unique-ddl-dao-accdb, long-unique-ddl-dao-mdb,
+            // long-unique-ddl-ado-accdb, long-unique-ddl-ado-mdb:
+            // shared ACCDB & Jet 4 MDB SQL/ADO CREATE TABLE with one standalone ascending UNIQUE constraint (no PK):
+            //   - 1-column Text or Long (named or unnamed, nullable or NOT NULL on the UNIQUE column);
+            //   - 2-column composite Long (named or unnamed, nullable).
+            bool isRecordedStandaloneUnique = !exclusiveSession
+                && request.Route is SchemaRoute.Sql or SchemaRoute.Ado
+                && !request.IsAdox
+                && !request.IsMakeTable
+                && request.ValidationRule is null
+                && request.ValidationText is null
                 && request.AllIndexes.Count == 1
                 && !request.HasForeignKeys
                 && request.CheckConstraint is null
+                && !hasDefault
                 && firstLvalIdx < 0
-                && requiredFields.Count == 0
+                && request.Fields.All(static f =>
+                    !f.UnicodeCompression
+                    && !f.FixedLayout
+                    && f.Type is not (NewFieldType.Counter or NewFieldType.Decimal or NewFieldType.Binary or NewFieldType.VarBinary or NewFieldType.Guid))
                 && !pk.PrimaryKey
                 && pk.Unique
                 && !pk.DisallowNull
                 && !pk.IgnoreNull
-                && (pk.Fields.Count == 1 || (pk.Fields.Count == 2 && pk.IsGeneratedName))
-                && (pk.Descending is null || pk.Descending.All(d => !d));
-            // evidence/r-q88-ready-gate/ddl-add-counter-notnull-uq-tilde-numeric-accdb-mdb (6b9988aeca.a1 mdb-p3-cc11, accdb-p3-cc11):
-            // shared ACCDB & Jet 4 MDB SQL single-column table with unnamed ascending NOT NULL Long UNIQUE without PK (inline LvProp, flags=0x81).
-            bool isRecordedStandaloneNotNullSqlUnique = !exclusiveSession
-                && request.Route == SchemaRoute.Sql
-                && request.Fields.Count == 1
-                && request.AllIndexes.Count == 1
-                && !request.HasForeignKeys
-                && request.CheckConstraint is null
-                && firstLvalIdx < 0
-                && requiredFields.Count == 1
-                && !pk.PrimaryKey
-                && pk.Unique
-                && !pk.DisallowNull
-                && !pk.IgnoreNull
-                && pk.IsGeneratedName
-                && pk.Fields.Count == 1
-                && (pk.Descending is null || !pk.Descending[0]);
+                && (pk.Descending is null || pk.Descending.All(d => !d))
+                && ((pk.Fields.Count == 1 && requiredFields.Count is 0 or 1)
+                    || (pk.Fields.Count == 2 && requiredFields.Count == 0));
             // evidence/r-sort-3b/memo-index-ddl (0507afe592.a1 call 74 MI4; frozen r-sort-3b-memo-index-ddl.accdb p56):
             // shared ACCDB SQL single-column Memo table with a named ascending UNIQUE constraint (no PK).
             bool isRecordedStandaloneSqlMemoUnique = !isJet4Mdb
@@ -1610,17 +1610,9 @@ public sealed partial class SchemaWriter
                 && !pk.IsGeneratedName
                 && pk.Fields.Count == 1
                 && (pk.Descending is null || !pk.Descending[0]);
-            if (isRecordedStandaloneSqlUnique || isRecordedStandaloneNotNullSqlUnique || isRecordedStandaloneSqlMemoUnique)
+            if (isRecordedStandaloneUnique || isRecordedStandaloneSqlMemoUnique)
             {
-                // evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb (fe54e1aabd.a1 p2 UqAnon, p3 UqNamed):
-                // 1-column named/unnamed ascending nullable Long UNIQUE without PK;
-                // evidence/r-q87-ready-gate/ddl-multi-add-col-and-2col-unique-accdb (ce8b1c4425.a1 p2 Cc9):
-                // 2-column unnamed ascending nullable Long UNIQUE without PK (flags=0x81);
-                // evidence/r-q88-ready-gate/ddl-add-counter-notnull-uq-tilde-numeric-accdb-mdb (6b9988aeca.a1 p3 Cc11):
-                // 1-column unnamed ascending NOT NULL Long UNIQUE without PK on ACCDB and Jet 4 MDB;
-                // evidence/r-sort-3b/memo-index-ddl (0507afe592.a1 call 74 MI4; frozen r-sort-3b-memo-index-ddl.accdb p56):
-                // 1-column named ascending Memo UNIQUE without PK on shared ACCDB SQL.
-                if (IndexRefusal(pk, fieldTypes, allowText: false, route: request.Route) is { } uqAloneRefused)
+                if (IndexRefusal(pk, fieldTypes, allowText: isRecordedStandaloneUnique && pk.Fields.Count == 1, route: request.Route) is { } uqAloneRefused)
                 {
                     return uqAloneRefused;
                 }
@@ -1631,13 +1623,15 @@ public sealed partial class SchemaWriter
                         return new SchemaRefusal(null, uqAloneUndecided ?? $"index {pk.Name} names field {uqAloneFieldName}, which the table does not have once");
                     }
                     NewField uqAloneField = request.Fields[uqAloneIdx];
-                    bool requiredMismatch = isRecordedStandaloneNotNullSqlUnique ? !uqAloneField.Required : uqAloneField.Required;
+                    bool requiredMismatch = requiredFields.Count == 1 ? !uqAloneField.Required : uqAloneField.Required;
                     bool expectedTypeMatch = isRecordedStandaloneSqlMemoUnique
                         ? uqAloneField.Type == NewFieldType.Memo
-                        : uqAloneField.Type == NewFieldType.Long;
+                        : pk.Fields.Count == 1
+                            ? uqAloneField.Type is NewFieldType.Long or NewFieldType.Text && !uqAloneField.FixedLayout
+                            : uqAloneField.Type == NewFieldType.Long;
                     if (uqAloneField.Expression is not null || !expectedTypeMatch || requiredMismatch || uqAloneField.UnicodeCompression)
                     {
-                        return new SchemaRefusal(null, $"standalone UNIQUE index {pk.Name} on {uqAloneField.Type} column '{uqAloneField.Name}' with Required={uqAloneField.Required} is not recorded (evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb, r-q87-ready-gate/ddl-multi-add-col-and-2col-unique-accdb, r-q88-ready-gate/ddl-add-counter-notnull-uq-tilde-numeric-accdb-mdb, and evidence/r-sort-3b/memo-index-ddl)");
+                        return new SchemaRefusal(null, $"standalone UNIQUE index {pk.Name} on {uqAloneField.Type} column '{uqAloneField.Name}' with Required={uqAloneField.Required} is not recorded (evidence/r-q122-standalone-unique-ddl/text-unique-ddl-dao-accdb, evidence/r-q122-standalone-unique-ddl/long-unique-ddl-dao-accdb, evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb, evidence/r-q87-ready-gate/ddl-multi-add-col-and-2col-unique-accdb, evidence/r-q88-ready-gate/ddl-add-counter-notnull-uq-tilde-numeric-accdb-mdb, and evidence/r-sort-3b/memo-index-ddl)");
                     }
                 }
             }
@@ -4288,7 +4282,8 @@ public sealed partial class SchemaWriter
                         || request.CheckConstraint is not null
                         || (!exclusiveSession
                             && (request.AllIndexes.Count == 0
-                                || (request.AllIndexes.All(i => i.PrimaryKey)
+                                || ((request.AllIndexes.All(i => i.PrimaryKey)
+                                        || (request.AllIndexes.Count == 1 && !request.AllIndexes[0].PrimaryKey && request.AllIndexes[0].Unique))
                                     && _catalog.LocalTables(_d).All(e => (e.Flags & unchecked((int)0x80000002)) != 0 || e.Name.StartsWith("MSys", StringComparison.OrdinalIgnoreCase)))
                                 || request.Fields.Any(f => f.Required || f.Type == NewFieldType.Guid)
                                 || (request.Route == SchemaRoute.Sql && isJet4MdbCreate)
