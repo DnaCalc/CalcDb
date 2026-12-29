@@ -250,6 +250,9 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
     /// <summary>Whether the open identified the row order of a join (used by joined UPDATE to guard duplicate-target ordering).</summary>
     internal bool JoinOrderIdentified { get; }
 
+    /// <summary>Whether a join executed through <see cref="GraceHashJoinOp"/> during open.</summary>
+    internal bool ExecutedGraceHashJoin => _executedGraceHashJoin;
+
     /// <summary>For a 2-table join executed via <c>ProduceTwoTable</c>, the outer driver slot (0 or 1); otherwise -1.</summary>
     internal int TwoTableOuterSlot { get; }
 
@@ -412,6 +415,24 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             cause: "SelectCursor reads base table rows instead of covering-only index scan",
                             acceptedSemanticFrontier: 0,
                             retainedInputReceipt: $"kind={Kind}");
+                        break;
+
+                    case PhysicalOperatorKind.GraceHashJoin:
+                        if (_executedGraceHashJoin)
+                        {
+                            tracker.MarkOperatorExecuted(node.OperatorId);
+                        }
+                        else
+                        {
+                            tracker.RecordContinuation(
+                                PlanContinuationEventKind.QualifiedPhysicalSegmentReplaced,
+                                node.OperatorId,
+                                oldSegmentId: node.SegmentId,
+                                newSegmentId: $"join-fallback:{node.SourceName}",
+                                cause: "SelectCursor executed nested-loop or specialized in-memory join instead of GraceHashJoinOp",
+                                acceptedSemanticFrontier: 0,
+                                retainedInputReceipt: $"kind={Kind},graceHash={_executedGraceHashJoin},spilled={_executedSpill}");
+                        }
                         break;
 
                     default:
@@ -8934,19 +8955,36 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         private static bool IsSmallExactIntegralJoinType(byte typeCode) => typeCode is
             NativeTypes.Boolean or NativeTypes.Byte or NativeTypes.Integer or NativeTypes.Long;
 
-        private static bool AreJoinColumnTypesCompatibleForHash(ColumnDescriptor a, ColumnDescriptor b)
+        private static bool IsSupportedJoinNativeType(byte typeCode) =>
+            IsSmallExactIntegralJoinType(typeCode)
+            || typeCode is NativeTypes.BigInt or NativeTypes.Currency or NativeTypes.Single
+                or NativeTypes.Double or NativeTypes.Numeric or NativeTypes.DateTime or NativeTypes.Text;
+
+        private static bool TryMapDaoFieldTypeToJoinNativeType(int daoFieldType, out byte nativeType)
         {
-            if (a.CalculatedResultType is not null || b.CalculatedResultType is not null)
+            // Gate 4 B-1: derived Boolean columns (DAO FieldType 1) are intentionally excluded so
+            // ScalarKernel's NotModelled.BooleanComparison refusal for BooleanOrigin.Derived stays intact.
+            switch (daoFieldType)
             {
-                return false;
+                case 2: nativeType = NativeTypes.Byte; return true;
+                case 3: nativeType = NativeTypes.Integer; return true;
+                case 4: nativeType = NativeTypes.Long; return true;
+                case 5: nativeType = NativeTypes.Currency; return true;
+                case 6: nativeType = NativeTypes.Single; return true;
+                case 7: nativeType = NativeTypes.Double; return true;
+                case 8: nativeType = NativeTypes.DateTime; return true;
+                case 10: nativeType = NativeTypes.Text; return true;
+                case 16: nativeType = NativeTypes.BigInt; return true;
+                case 20: nativeType = NativeTypes.Numeric; return true;
+                default: nativeType = 0; return false;
             }
-            byte ta = a.TypeCode;
-            byte tb = b.TypeCode;
+        }
+
+        private static bool AreJoinNativeTypesCompatibleForHash(byte ta, byte tb)
+        {
             if (ta == tb)
             {
-                return IsSmallExactIntegralJoinType(ta)
-                    || ta is NativeTypes.BigInt or NativeTypes.Currency or NativeTypes.Single
-                        or NativeTypes.Double or NativeTypes.Numeric or NativeTypes.DateTime or NativeTypes.Text;
+                return IsSupportedJoinNativeType(ta);
             }
             // Exact congruence with OLE Automation VarCmp (StandIns.Compare.cs §§125-208):
             // - Small exact integers (Boolean/Byte/Integer/Long) compare losslessly against each other and against
@@ -8968,6 +9006,266 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 return true;
             }
             return false;
+        }
+
+        private static bool AreJoinColumnTypesCompatibleForHash(ColumnDescriptor a, ColumnDescriptor b)
+        {
+            if (a.CalculatedResultType is not null || b.CalculatedResultType is not null)
+            {
+                return false;
+            }
+            return AreJoinNativeTypesCompatibleForHash(a.TypeCode, b.TypeCode);
+        }
+
+        private static bool IsCompatibleWithTypeMask(byte actualNt, uint mask)
+        {
+            uint others = mask & ~(1u << actualNt);
+            while (others != 0)
+            {
+                int bit = System.Numerics.BitOperations.TrailingZeroCount(others);
+                if (!AreJoinNativeTypesCompatibleForHash(actualNt, (byte)bit))
+                {
+                    return false;
+                }
+                others &= others - 1;
+            }
+            return true;
+        }
+
+        private readonly record struct PureEquiJoinKeyEndpoint(
+            int Slot,
+            ColumnDescriptor? BaseColumn,
+            int DerivedColumnIndex,
+            byte? KnownNativeType)
+        {
+            public bool IsDerived => BaseColumn is null;
+        }
+
+        private readonly record struct PureEquiJoinKeyPair(
+            PureEquiJoinKeyEndpoint Outer,
+            PureEquiJoinKeyEndpoint Inner);
+
+        private bool TryResolveJoinKeyEndpoint(string name, out PureEquiJoinKeyEndpoint endpoint)
+        {
+            endpoint = default;
+            if (!NullSafety.TryResolveColumn(name, plan.Sources, out int slot, out ColumnDescriptor? baseCol, out int derivedColIdx))
+            {
+                return false;
+            }
+            if (baseCol is not null)
+            {
+                if (baseCol.CalculatedResultType is not null || !IsSupportedJoinNativeType(baseCol.TypeCode))
+                {
+                    return false;
+                }
+                endpoint = new PureEquiJoinKeyEndpoint(slot, baseCol, -1, baseCol.TypeCode);
+                return true;
+            }
+            if (derivedColIdx < 0 || plan.Sources[slot].Subquery is not { } sub || (uint)derivedColIdx >= (uint)sub.Columns.Count)
+            {
+                return false;
+            }
+            if (plan.Sources[slot].ReferencedColumns is { } refs && !refs[derivedColIdx])
+            {
+                return false;
+            }
+            ResultColumn rc = sub.Columns[derivedColIdx];
+            // Gate 4 B-1: ScalarKernel classifies derived StaticType.Boolean columns as BooleanOrigin.Derived
+            // and refuses comparisons with NotModelled.BooleanComparison; keep them on BoundExpression.
+            if (rc.Program.Type == StaticType.Boolean)
+            {
+                return false;
+            }
+            byte? knownNt;
+            if (rc.FieldType is int ft)
+            {
+                if (!TryMapDaoFieldTypeToJoinNativeType(ft, out byte nt))
+                {
+                    return false;
+                }
+                knownNt = nt;
+            }
+            else if (rc.NonNullType is int nnt)
+            {
+                if (!TryMapDaoFieldTypeToJoinNativeType(nnt, out byte nt))
+                {
+                    return false;
+                }
+                knownNt = nt;
+            }
+            else if (rc.SourceColumn?.Column is { } srcCol)
+            {
+                // Gate 4 M-2: use BoundSelect.EffectiveType(srcCol) (not raw TypeCode) and exclude BooleanOrigin.Derived.
+                byte effType = BoundSelect.EffectiveType(srcCol);
+                if (effType == NativeTypes.Boolean || !IsSupportedJoinNativeType(effType))
+                {
+                    return false;
+                }
+                knownNt = effType;
+            }
+            else
+            {
+                knownNt = null;
+            }
+            endpoint = new PureEquiJoinKeyEndpoint(slot, null, derivedColIdx, knownNt);
+            return true;
+        }
+
+        private static bool TryReadDerivedVariantForJoin(
+            in NativeVariant src,
+            byte? otherKnownNativeType,
+            ref uint seenTypeMask,
+            out NativeVariant value)
+        {
+            value = default;
+            if (src.Vt == (ushort)VarType.Null)
+            {
+                value = new NativeVariant { Vt = (ushort)VarType.Null };
+                return true;
+            }
+            byte actualNt;
+            switch ((VarType)src.Vt)
+            {
+                // Gate 4 B-1: runtime VarType.Bool in a derived column is BooleanOrigin.Derived -> fall back to BoundExpression.
+                case VarType.UI1:
+                    actualNt = NativeTypes.Byte;
+                    value = new NativeVariant { Vt = (ushort)VarType.UI1, Int64 = (byte)src.Int64 };
+                    break;
+                case VarType.I2:
+                    actualNt = NativeTypes.Integer;
+                    value = new NativeVariant { Vt = (ushort)VarType.I2, Int64 = (short)src.Int64 };
+                    break;
+                case VarType.I4:
+                    actualNt = NativeTypes.Long;
+                    value = new NativeVariant { Vt = (ushort)VarType.I4, Int64 = (int)src.Int64 };
+                    break;
+                case VarType.I8:
+                    actualNt = NativeTypes.BigInt;
+                    value = new NativeVariant { Vt = (ushort)VarType.I8, Int64 = src.Int64 };
+                    break;
+                case VarType.Currency:
+                    actualNt = NativeTypes.Currency;
+                    value = new NativeVariant { Vt = (ushort)VarType.Currency, Int64 = src.Int64 };
+                    break;
+                case VarType.R4:
+                    {
+                        float f = BitConverter.Int32BitsToSingle((int)(uint)src.Int64);
+                        if (float.IsNaN(f))
+                        {
+                            return false;
+                        }
+                        actualNt = NativeTypes.Single;
+                        uint normBits = f == 0f ? 0u : (uint)src.Int64;
+                        value = new NativeVariant { Vt = (ushort)VarType.R4, Int64 = normBits };
+                        break;
+                    }
+                case VarType.R8:
+                    {
+                        double d = BitConverter.UInt64BitsToDouble((ulong)src.Int64);
+                        if (double.IsNaN(d))
+                        {
+                            return false;
+                        }
+                        actualNt = NativeTypes.Double;
+                        long normBits = d == 0.0 ? 0L : src.Int64;
+                        value = new NativeVariant { Vt = (ushort)VarType.R8, Int64 = normBits };
+                        break;
+                    }
+                case VarType.Date:
+                    {
+                        double d = BitConverter.UInt64BitsToDouble((ulong)src.Int64);
+                        if (double.IsNaN(d))
+                        {
+                            return false;
+                        }
+                        actualNt = NativeTypes.DateTime;
+                        long normBits = d == 0.0 ? 0L : src.Int64;
+                        value = new NativeVariant { Vt = (ushort)VarType.Date, Int64 = normBits };
+                        break;
+                    }
+                case VarType.Decimal:
+                    actualNt = NativeTypes.Numeric;
+                    value = src;
+                    break;
+                case VarType.Bstr:
+                    // Borrow read-only BSTR pointer owned by _joinedDerived; ClearOwnedKeyBuf leaves owned=false untouched.
+                    actualNt = NativeTypes.Text;
+                    value = src;
+                    break;
+                default:
+                    return false;
+            }
+            if (otherKnownNativeType is byte otherNt && !AreJoinNativeTypesCompatibleForHash(actualNt, otherNt))
+            {
+                value = default;
+                return false;
+            }
+            if (!IsCompatibleWithTypeMask(actualNt, seenTypeMask))
+            {
+                value = default;
+                return false;
+            }
+            seenTypeMask |= 1u << actualNt;
+            return true;
+        }
+
+        private bool TryReadJoinEndpointVariant(
+            RowId?[] tup,
+            PureEquiJoinKeyEndpoint endpoint,
+            byte? otherKnownNativeType,
+            ref uint seenTypeMask,
+            out NativeVariant value,
+            out bool owned)
+        {
+            value = default;
+            owned = false;
+            if (tup[endpoint.Slot] is not { } rid)
+            {
+                value = new NativeVariant { Vt = (ushort)VarType.Null };
+                return true;
+            }
+            if (!endpoint.IsDerived)
+            {
+                RowReader rr = readers[endpoint.Slot]!;
+                rr.Position(rid);
+                if (!TryReadColumnVariantForJoin(rr, endpoint.BaseColumn!, out value))
+                {
+                    return false;
+                }
+                owned = true;
+                if (value.Vt != (ushort)VarType.Null)
+                {
+                    byte actualNt = endpoint.BaseColumn!.TypeCode;
+                    if (!IsCompatibleWithTypeMask(actualNt, seenTypeMask))
+                    {
+                        SelectValues.Clear(ref value);
+                        owned = false;
+                        return false;
+                    }
+                    seenTypeMask |= 1u << actualNt;
+                }
+                return true;
+            }
+
+            int rowIdx = checked((int)SelectCursor.PackJoinedDerivedRow(rid));
+            NativeVariant src = _joinedDerived![endpoint.Slot]![rowIdx][endpoint.DerivedColumnIndex];
+            return TryReadDerivedVariantForJoin(src, otherKnownNativeType, ref seenTypeMask, out value);
+        }
+
+        private static void ClearOwnedKeyBuf(NativeVariant[] buf, bool[] owned, int count)
+        {
+            for (int k = 0; k < count; k++)
+            {
+                if (owned[k])
+                {
+                    SelectValues.Clear(ref buf[k]);
+                    owned[k] = false;
+                }
+                else
+                {
+                    buf[k] = default;
+                }
+            }
         }
 
         private static bool TryReadColumnVariantForJoin(RowReader reader, ColumnDescriptor col, out NativeVariant value)
@@ -9003,40 +9301,40 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     value = new NativeVariant { Vt = (ushort)VarType.Currency, Int64 = v.Integer };
                     return true;
                 case NativeKind.Single:
-                {
-                    float f = BitConverter.Int32BitsToSingle((int)(uint)v.Bits);
-                    // Gate 4 B-6: SQL scalar '=' returns FALSE for NaN = NaN (fall back to BoundExpression) and
-                    // treats -0.0 = +0.0 as TRUE (normalize -0.0f -> +0.0f before RelationalHash/RelationalOrder).
-                    if (float.IsNaN(f))
                     {
-                        return false;
+                        float f = BitConverter.Int32BitsToSingle((int)(uint)v.Bits);
+                        // Gate 4 B-6: SQL scalar '=' returns FALSE for NaN = NaN (fall back to BoundExpression) and
+                        // treats -0.0 = +0.0 as TRUE (normalize -0.0f -> +0.0f before RelationalHash/RelationalOrder).
+                        if (float.IsNaN(f))
+                        {
+                            return false;
+                        }
+                        uint normBits = f == 0f ? 0u : (uint)v.Bits;
+                        value = new NativeVariant { Vt = (ushort)VarType.R4, Int64 = normBits };
+                        return true;
                     }
-                    uint normBits = f == 0f ? 0u : (uint)v.Bits;
-                    value = new NativeVariant { Vt = (ushort)VarType.R4, Int64 = normBits };
-                    return true;
-                }
                 case NativeKind.Double:
-                {
-                    double d = BitConverter.UInt64BitsToDouble(v.Bits);
-                    if (double.IsNaN(d))
                     {
-                        return false;
+                        double d = BitConverter.UInt64BitsToDouble(v.Bits);
+                        if (double.IsNaN(d))
+                        {
+                            return false;
+                        }
+                        long normBits = d == 0.0 ? 0L : (long)v.Bits;
+                        value = new NativeVariant { Vt = (ushort)VarType.R8, Int64 = normBits };
+                        return true;
                     }
-                    long normBits = d == 0.0 ? 0L : (long)v.Bits;
-                    value = new NativeVariant { Vt = (ushort)VarType.R8, Int64 = normBits };
-                    return true;
-                }
                 case NativeKind.DateTime:
-                {
-                    double d = BitConverter.UInt64BitsToDouble(v.Bits);
-                    if (double.IsNaN(d))
                     {
-                        return false;
+                        double d = BitConverter.UInt64BitsToDouble(v.Bits);
+                        if (double.IsNaN(d))
+                        {
+                            return false;
+                        }
+                        long normBits = d == 0.0 ? 0L : (long)v.Bits;
+                        value = new NativeVariant { Vt = (ushort)VarType.Date, Int64 = normBits };
+                        return true;
                     }
-                    long normBits = d == 0.0 ? 0L : (long)v.Bits;
-                    value = new NativeVariant { Vt = (ushort)VarType.Date, Int64 = normBits };
-                    return true;
-                }
                 case NativeKind.Decimal:
                     if (!v.Decimal.FitsAutomation) return false;
                     // Gate 4 B-5: match BoundExpression.Decimal word-projection for DAO DECIMAL(38, 0)
@@ -9064,7 +9362,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             SyntaxNode? root,
             IReadOnlyList<int> outerSlots,
             IReadOnlyList<int> innerSlots,
-            out List<(int OuterSlot, ColumnDescriptor OuterCol, int InnerSlot, ColumnDescriptor InnerCol)> pairs)
+            out List<PureEquiJoinKeyPair> pairs)
         {
             pairs = [];
             if (root is null)
@@ -9087,22 +9385,24 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 {
                     return false;
                 }
-                if (!NullSafety.TryResolveColumn(lt, plan.Sources, out int ls, out ColumnDescriptor? lc, out _) || lc is null
-                    || !NullSafety.TryResolveColumn(rt, plan.Sources, out int rs, out ColumnDescriptor? rc, out _) || rc is null)
+                if (!TryResolveJoinKeyEndpoint(lt, out PureEquiJoinKeyEndpoint leftEp)
+                    || !TryResolveJoinKeyEndpoint(rt, out PureEquiJoinKeyEndpoint rightEp))
                 {
                     return false;
                 }
-                if (!AreJoinColumnTypesCompatibleForHash(lc, rc))
+                if (leftEp.KnownNativeType is byte ta
+                    && rightEp.KnownNativeType is byte tb
+                    && !AreJoinNativeTypesCompatibleForHash(ta, tb))
                 {
                     return false;
                 }
-                if (outerSlots.Contains(ls) && innerSlots.Contains(rs))
+                if (outerSlots.Contains(leftEp.Slot) && innerSlots.Contains(rightEp.Slot))
                 {
-                    pairs.Add((ls, lc, rs, rc));
+                    pairs.Add(new PureEquiJoinKeyPair(leftEp, rightEp));
                 }
-                else if (outerSlots.Contains(rs) && innerSlots.Contains(ls))
+                else if (outerSlots.Contains(rightEp.Slot) && innerSlots.Contains(leftEp.Slot))
                 {
-                    pairs.Add((rs, rc, ls, lc));
+                    pairs.Add(new PureEquiJoinKeyPair(rightEp, leftEp));
                 }
                 else
                 {
@@ -9179,14 +9479,19 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             var keySpecs = new SqlKeyColumnSpec[keyPairs.Count];
             for (int k = 0; k < keyPairs.Count; k++)
             {
-                byte tc = keyPairs[k].OuterCol.TypeCode;
-                if (tc == NativeTypes.Text || keyPairs[k].InnerCol.TypeCode == NativeTypes.Text)
+                if (keyPairs[k].Outer.IsDerived || keyPairs[k].Inner.IsDerived)
+                {
+                    return false;
+                }
+                byte tc = keyPairs[k].Outer.BaseColumn!.TypeCode;
+                byte ic = keyPairs[k].Inner.BaseColumn!.TypeCode;
+                if (tc == NativeTypes.Text || ic == NativeTypes.Text)
                 {
                     hasTextKey = true;
                 }
-                keySpecs[k] = new SqlKeyColumnSpec(Descending: false, MemoPrefix: false, IsGuid: false, BareNativeType: tc == keyPairs[k].InnerCol.TypeCode ? tc : null, UseIndexedPrefix: false);
+                keySpecs[k] = new SqlKeyColumnSpec(Descending: false, MemoPrefix: false, IsGuid: false, BareNativeType: tc == ic ? tc : null, UseIndexedPrefix: false);
             }
-            if (hasTextKey && Collation is not DatabaseCollation { Sort: not null })
+            if (hasTextKey && (plan.Context.Compare != TextCompareMode.Database || Collation is not DatabaseCollation { Sort: not null }))
             {
                 return false;
             }
@@ -9228,7 +9533,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     innerReader.Position(r);
                     for (int k = 0; k < keyPairs.Count; k++)
                     {
-                        if (!TryReadColumnVariantForJoin(innerReader, keyPairs[k].InnerCol, out keyBuf[k]))
+                        if (!TryReadColumnVariantForJoin(innerReader, keyPairs[k].Inner.BaseColumn!, out keyBuf[k]))
                         {
                             ClearProbe(keyBuf, k);
                             return false;
@@ -9274,7 +9579,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     outerReader.Position(o);
                     for (int k = 0; k < keyPairs.Count; k++)
                     {
-                        if (!TryReadColumnVariantForJoin(outerReader, keyPairs[k].OuterCol, out keyBuf[k]))
+                        if (!TryReadColumnVariantForJoin(outerReader, keyPairs[k].Outer.BaseColumn!, out keyBuf[k]))
                         {
                             ClearProbe(keyBuf, k);
                             return false;
@@ -9294,7 +9599,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     return true;
                 }
 
-                _executedGraceHashJoin = true;
+                if (!grace.UsedSortMergeFallback)
+                {
+                    _executedGraceHashJoin = true;
+                }
                 // Gate 4 M-5: partition spill emits rows in partition order rather than recorded storage/index order.
                 if (grace.DidSpill)
                 {
@@ -9320,7 +9628,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
 
         /// <summary>
         /// General compound-key, multi-type, spillable multi-table Grace-Hash Join seam (W-14 Phase 3):
-        /// handles multi-table joins on compound or non-Long scalar equality keys without quadratic <see cref="PairBudget"/> blowup.
+        /// handles multi-table and derived-table joins on bare or compound equality keys without quadratic
+        /// <see cref="PairBudget"/> blowup, building on the smaller side to minimize memory footprint.
         /// </summary>
         private bool TryExecuteMultiTableGraceHashJoin(
             JoinNode join,
@@ -9338,21 +9647,41 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             failure = null;
             if (join.CrossSideOn is not null
                 || join.PreservedOnFilter is not null
-                || join.On is not { UsesSlots: false, UsesSubqueries: false, UsesDomainFunctions: false })
+                || join.On is not { UsesSubqueries: false, UsesDomainFunctions: false })
             {
                 return false;
             }
 
             SourceNode outerNode = rightPreserved ? join.Right : join.Left;
             SourceNode innerNode = rightPreserved ? join.Left : join.Right;
-            if (!TryExtractPureEquiJoinKeyPairs(join.OnSyntax?.Syntax.Root, outerNode.Slots, innerNode.Slots, out var keyPairs))
+            if (!TryExtractPureEquiJoinKeyPairs(join.OnSyntax?.Syntax.Root, outerNode.Slots, innerNode.Slots, out List<PureEquiJoinKeyPair> keyPairs))
             {
                 return false;
             }
 
             for (int k = 0; k < keyPairs.Count; k++)
             {
-                if (readers[keyPairs[k].OuterSlot] is null || readers[keyPairs[k].InnerSlot] is null)
+                PureEquiJoinKeyEndpoint oep = keyPairs[k].Outer;
+                PureEquiJoinKeyEndpoint iep = keyPairs[k].Inner;
+                if (oep.IsDerived)
+                {
+                    if (_joinedDerived?[oep.Slot] is null)
+                    {
+                        return false;
+                    }
+                }
+                else if (readers[oep.Slot] is null)
+                {
+                    return false;
+                }
+                if (iep.IsDerived)
+                {
+                    if (_joinedDerived?[iep.Slot] is null)
+                    {
+                        return false;
+                    }
+                }
+                else if (readers[iep.Slot] is null)
                 {
                     return false;
                 }
@@ -9364,25 +9693,42 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 return false;
             }
 
-            bool hasTextKey = false;
+            bool mayHaveTextKey = false;
             var keySpecs = new SqlKeyColumnSpec[keyPairs.Count];
             for (int k = 0; k < keyPairs.Count; k++)
             {
-                byte tc = keyPairs[k].OuterCol.TypeCode;
-                if (tc == NativeTypes.Text || keyPairs[k].InnerCol.TypeCode == NativeTypes.Text)
+                byte? ot = keyPairs[k].Outer.KnownNativeType;
+                byte? it = keyPairs[k].Inner.KnownNativeType;
+                if (ot is null or NativeTypes.Text || it is null or NativeTypes.Text)
                 {
-                    hasTextKey = true;
+                    mayHaveTextKey = true;
                 }
-                keySpecs[k] = new SqlKeyColumnSpec(Descending: false, MemoPrefix: false, IsGuid: false, BareNativeType: tc == keyPairs[k].InnerCol.TypeCode ? tc : null, UseIndexedPrefix: false);
+                byte? bareNative = ot is byte ob && it is byte ib && ob == ib ? ob : null;
+                keySpecs[k] = new SqlKeyColumnSpec(Descending: false, MemoPrefix: false, IsGuid: false, BareNativeType: bareNative, UseIndexedPrefix: false);
             }
-            if (hasTextKey && Collation is not DatabaseCollation { Sort: not null })
+            if (mayHaveTextKey && (plan.Context.Compare != TextCompareMode.Database || Collation is not DatabaseCollation { Sort: not null }))
             {
                 return false;
             }
 
+            // Empty preserved/inner short-circuit: matches nested-loop semantics (join.On is never evaluated).
+            if (outer.Count == 0 || (inner.Count == 0 && join.Kind == JoinKind.Inner))
+            {
+                _executedGraceHashJoin = true;
+                return true;
+            }
+
+            // Build the hash table on the smaller side:
+            // - INNER: build on smaller side with LogicalJoinKind.Inner.
+            // - LEFT/RIGHT (outer already oriented to preserved side by rightPreserved):
+            //   if outer is smaller than inner, build on outer with LogicalJoinKind.Right (preserves unmatched + NULL-key build rows!);
+            //   otherwise build on inner with LogicalJoinKind.Left (preserves unmatched + NULL-key probe rows!).
+            bool buildOuter = outer.Count < inner.Count;
             LogicalJoinKind graceKind = join.Kind == JoinKind.Inner
                 ? LogicalJoinKind.Inner
-                : LogicalJoinKind.Left; // outer/inner are already oriented by rightPreserved!
+                : buildOuter
+                    ? LogicalJoinKind.Right
+                    : LogicalJoinKind.Left;
 
             var comparer = new SqlKeyComparer(Collation, keySpecs, useCompositeIndexKeys: false);
             SqlExecutionBudget budget = executionOptions?.Budget is not null
@@ -9393,8 +9739,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 graceKind,
                 comparer,
                 keyCount: keyPairs.Count,
-                buildPayloadCount: 1, // inner index
-                probePayloadCount: 1, // outer index
+                buildPayloadCount: 1, // build-side index (outer index when buildOuter, else inner index)
+                probePayloadCount: 1, // probe-side index (inner index when buildOuter, else outer index)
                 budget,
                 tempStore: executionOptions?.TempStore,
                 options: executionOptions,
@@ -9403,37 +9749,35 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 cancellation: cancellationToken);
 
             var keyBuf = new NativeVariant[keyPairs.Count];
+            var keyOwned = new bool[keyPairs.Count];
+            var seenTypeMasks = new uint[keyPairs.Count];
             var payloadBuf = new NativeVariant[1];
             var matchCountsByOuter = new int[outer.Count];
             int localMax = maxMatchesPerOuter;
             List<(int Start, int Count)>? localRuns = multiMatchRuns;
+            List<(int OuterIdx, int InnerIdx, RowId?[] Tuple)>? builtMatches = buildOuter ? [] : null;
+            List<RowId?[]> buildSide = buildOuter ? outer : inner;
+            List<RowId?[]> probeSide = buildOuter ? inner : outer;
 
             try
             {
-                // Build over inner tuples
-                for (int i = 0; i < inner.Count; i++)
+                // Build phase over smaller side
+                for (int i = 0; i < buildSide.Count; i++)
                 {
-                    RowId?[] tup = inner[i];
+                    RowId?[] tup = buildSide[i];
                     for (int k = 0; k < keyPairs.Count; k++)
                     {
-                        if (tup[keyPairs[k].InnerSlot] is not { } rid)
+                        PureEquiJoinKeyEndpoint ep = buildOuter ? keyPairs[k].Outer : keyPairs[k].Inner;
+                        byte? otherKnown = buildOuter ? keyPairs[k].Inner.KnownNativeType : keyPairs[k].Outer.KnownNativeType;
+                        if (!TryReadJoinEndpointVariant(tup, ep, otherKnown, ref seenTypeMasks[k], out keyBuf[k], out keyOwned[k]))
                         {
-                            keyBuf[k] = new NativeVariant { Vt = (ushort)VarType.Null };
-                        }
-                        else
-                        {
-                            RowReader rr = readers[keyPairs[k].InnerSlot]!;
-                            rr.Position(rid);
-                            if (!TryReadColumnVariantForJoin(rr, keyPairs[k].InnerCol, out keyBuf[k]))
-                            {
-                                ClearProbe(keyBuf, k);
-                                return false;
-                            }
+                            ClearOwnedKeyBuf(keyBuf, keyOwned, k);
+                            return false;
                         }
                     }
                     payloadBuf[0] = new NativeVariant { Vt = (ushort)VarType.I4, Int64 = i };
                     bool ok = grace.TryAddBuildRow(keyBuf, payloadBuf, orderToken: i, provenanceHandle: (uint)i, out failure);
-                    ClearProbe(keyBuf, keyPairs.Count);
+                    ClearOwnedKeyBuf(keyBuf, keyOwned, keyPairs.Count);
                     if (!ok)
                     {
                         return true;
@@ -9446,62 +9790,82 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
 
                 SqlFailure? EmitMultiMatch(GraceJoinMatch m)
                 {
-                    if (list.Count >= PairBudget)
+                    int emittedCount = buildOuter ? builtMatches!.Count : list.Count;
+                    if (emittedCount >= PairBudget)
                     {
                         return SqlFailure.Open(SqlPhase.Open, "NotModelled.JoinSize", $"hash join exceeded {PairBudget} materialized pairs");
                     }
-                    int oi = (int)m.LeftPayload[0].Int64;
-                    RowId?[] o = outer[oi];
-                    if (m.HasRight)
+                    if (buildOuter)
                     {
-                        int ii = (int)m.RightPayload[0].Int64;
-                        RowId?[] inn = inner[ii];
-                        var emitted = new RowId?[width];
-                        for (int s = 0; s < width; s++)
+                        int oi = (int)m.RightPayload[0].Int64;
+                        RowId?[] o = outer[oi];
+                        if (m.HasLeft)
                         {
-                            emitted[s] = o[s] ?? inn[s];
+                            int ii = (int)m.LeftPayload[0].Int64;
+                            RowId?[] inn = inner[ii];
+                            var emitted = new RowId?[width];
+                            for (int s = 0; s < width; s++)
+                            {
+                                emitted[s] = o[s] ?? inn[s];
+                            }
+                            builtMatches!.Add((oi, ii, emitted));
+                            int cnt = ++matchCountsByOuter[oi];
+                            if (cnt > localMax) localMax = cnt;
                         }
-                        list.Add(emitted);
-                        int cnt = ++matchCountsByOuter[oi];
-                        if (cnt > localMax) localMax = cnt;
+                        else
+                        {
+                            builtMatches!.Add((oi, -1, (RowId?[])o.Clone()));
+                        }
                     }
                     else
                     {
-                        list.Add((RowId?[])o.Clone());
+                        int oi = (int)m.LeftPayload[0].Int64;
+                        RowId?[] o = outer[oi];
+                        if (m.HasRight)
+                        {
+                            int ii = (int)m.RightPayload[0].Int64;
+                            RowId?[] inn = inner[ii];
+                            var emitted = new RowId?[width];
+                            for (int s = 0; s < width; s++)
+                            {
+                                emitted[s] = o[s] ?? inn[s];
+                            }
+                            list.Add(emitted);
+                            int cnt = ++matchCountsByOuter[oi];
+                            if (cnt > localMax) localMax = cnt;
+                        }
+                        else
+                        {
+                            list.Add((RowId?[])o.Clone());
+                        }
                     }
                     return null;
                 }
 
-                for (int i = 0; i < outer.Count; i++)
+                // Probe phase over larger side
+                for (int i = 0; i < probeSide.Count; i++)
                 {
                     int startIdx = list.Count;
-                    RowId?[] tup = outer[i];
+                    RowId?[] tup = probeSide[i];
                     for (int k = 0; k < keyPairs.Count; k++)
                     {
-                        if (tup[keyPairs[k].OuterSlot] is not { } rid)
+                        PureEquiJoinKeyEndpoint ep = buildOuter ? keyPairs[k].Inner : keyPairs[k].Outer;
+                        byte? otherKnown = buildOuter ? keyPairs[k].Outer.KnownNativeType : keyPairs[k].Inner.KnownNativeType;
+                        if (!TryReadJoinEndpointVariant(tup, ep, otherKnown, ref seenTypeMasks[k], out keyBuf[k], out keyOwned[k]))
                         {
-                            keyBuf[k] = new NativeVariant { Vt = (ushort)VarType.Null };
-                        }
-                        else
-                        {
-                            RowReader rr = readers[keyPairs[k].OuterSlot]!;
-                            rr.Position(rid);
-                            if (!TryReadColumnVariantForJoin(rr, keyPairs[k].OuterCol, out keyBuf[k]))
-                            {
-                                ClearProbe(keyBuf, k);
-                                list.Clear();
-                                return false;
-                            }
+                            ClearOwnedKeyBuf(keyBuf, keyOwned, k);
+                            list.Clear();
+                            return false;
                         }
                     }
                     payloadBuf[0] = new NativeVariant { Vt = (ushort)VarType.I4, Int64 = i };
                     bool ok = grace.TryProbeRow(keyBuf, payloadBuf, orderToken: i, provenanceHandle: (uint)i, EmitMultiMatch, out failure);
-                    ClearProbe(keyBuf, keyPairs.Count);
+                    ClearOwnedKeyBuf(keyBuf, keyOwned, keyPairs.Count);
                     if (!ok)
                     {
                         return true;
                     }
-                    if (!grace.DidSpill && list.Count - startIdx > 1)
+                    if (!buildOuter && !grace.DidSpill && list.Count - startIdx > 1)
                     {
                         (localRuns ??= []).Add((startIdx, list.Count - startIdx));
                     }
@@ -9512,7 +9876,46 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 }
 
                 didSpill = grace.DidSpill;
-                _executedGraceHashJoin = true;
+                if (buildOuter)
+                {
+                    if (!didSpill && builtMatches!.Count > 1)
+                    {
+                        builtMatches.Sort(static (a, b) =>
+                        {
+                            int c = a.OuterIdx.CompareTo(b.OuterIdx);
+                            return c != 0 ? c : a.InnerIdx.CompareTo(b.InnerIdx);
+                        });
+                    }
+                    int baseIdx = list.Count;
+                    list.EnsureCapacity(baseIdx + builtMatches!.Count);
+                    for (int idx = 0; idx < builtMatches.Count; idx++)
+                    {
+                        list.Add(builtMatches[idx].Tuple);
+                    }
+                    if (!didSpill && join.Kind != JoinKind.Inner && builtMatches.Count > 1)
+                    {
+                        int runStart = 0;
+                        while (runStart < builtMatches.Count)
+                        {
+                            int runOuter = builtMatches[runStart].OuterIdx;
+                            int runEnd = runStart + 1;
+                            while (runEnd < builtMatches.Count && builtMatches[runEnd].OuterIdx == runOuter)
+                            {
+                                runEnd++;
+                            }
+                            if (runEnd - runStart > 1)
+                            {
+                                (localRuns ??= []).Add((baseIdx + runStart, runEnd - runStart));
+                            }
+                            runStart = runEnd;
+                        }
+                    }
+                }
+
+                if (!grace.UsedSortMergeFallback)
+                {
+                    _executedGraceHashJoin = true;
+                }
                 if (didSpill)
                 {
                     _executedSpill = true;
@@ -9528,7 +9931,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             finally
             {
-                ClearProbe(keyBuf, keyPairs.Count);
+                ClearOwnedKeyBuf(keyBuf, keyOwned, keyPairs.Count);
             }
         }
 
@@ -10107,7 +10510,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                                 }
                             }
                         }
-                        if (ReferenceEquals(join, plan.Tree)
+                        if (!multiGraceSpilled && ReferenceEquals(join, plan.Tree)
                             && kind is ResultKind.Snapshot or ResultKind.Dynaset
                             && !derived
                             && !plan.Grouped

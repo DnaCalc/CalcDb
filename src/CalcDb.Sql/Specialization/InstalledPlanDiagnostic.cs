@@ -402,16 +402,7 @@ public sealed record InstalledPlanDiagnostic(
         {
             return false;
         }
-        for (int i = 0; i < ContinuationEvents.Count; i++)
-        {
-            PlanContinuationEvent ev = ContinuationEvents[i];
-            if (ev.OperatorId == operatorId
-                && ev.Kind == PlanContinuationEventKind.QualifiedPhysicalSegmentReplaced)
-            {
-                return false;
-            }
-        }
-        return true;
+        return !WasOperatorReplaced(operatorId);
     }
 
     /// <summary>
@@ -466,6 +457,45 @@ public sealed record InstalledPlanDiagnostic(
             SpillFiles: spillFiles,
             Completion: CompletionDisposition,
             Counters: new ReadOnlyDictionary<string, long>(map));
+    }
+
+    /// <summary>
+    /// Returns true ONLY when at least one join operator was installed as <see cref="PlanImplementationKind.HashSpillable"/>
+    /// (<c>GraceHashJoin</c>), actually executed, and was NOT replaced by a runtime fallback (II-11 §32, T-SQL-82).
+    /// </summary>
+    public bool ExecutedGraceHashJoin()
+    {
+        if (!HasExecuted)
+        {
+            return false;
+        }
+        for (int i = 0; i < OperatorGraph.Count; i++)
+        {
+            InstalledOperatorNode node = OperatorGraph[i];
+            if (node.Kind == PlanOperatorKind.Join
+                && node.ChosenImplementation == PlanImplementationKind.HashSpillable
+                && node.WasExecuted
+                && !node.WasReplacedByFallback
+                && !WasOperatorReplaced(node.OperatorId))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private bool WasOperatorReplaced(int operatorId)
+    {
+        for (int i = 0; i < ContinuationEvents.Count; i++)
+        {
+            PlanContinuationEvent ev = ContinuationEvents[i];
+            if (ev.OperatorId == operatorId
+                && ev.Kind == PlanContinuationEventKind.QualifiedPhysicalSegmentReplaced)
+            {
+                return true;
+            }
+        }
+        return false;
     }
 }
 

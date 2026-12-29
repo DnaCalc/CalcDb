@@ -943,11 +943,13 @@ public sealed class DpccpJoinEnumerator
         {
             return false;
         }
-        if (!NullSafety.TryResolveColumn(lt, sources, out int ls, out ColumnDescriptor? lc, out _) || lc is null)
+        if (!NullSafety.TryResolveColumn(lt, sources, out int ls, out ColumnDescriptor? lc, out int lDerived)
+            || (lc is null && lDerived < 0))
         {
             return false;
         }
-        if (!NullSafety.TryResolveColumn(rt, sources, out int rs, out ColumnDescriptor? rc, out _) || rc is null)
+        if (!NullSafety.TryResolveColumn(rt, sources, out int rs, out ColumnDescriptor? rc, out int rDerived)
+            || (rc is null && rDerived < 0))
         {
             return false;
         }
@@ -957,10 +959,10 @@ public sealed class DpccpJoinEnumerator
         }
         leftLeaf = ll;
         leftSlot = ls;
-        leftColPhys = lc.PhysicalNumber;
+        leftColPhys = lc?.PhysicalNumber ?? -1;
         rightLeaf = rl;
         rightSlot = rs;
-        rightColPhys = rc.PhysicalNumber;
+        rightColPhys = rc?.PhysicalNumber ?? -1;
         return true;
     }
 
@@ -986,34 +988,42 @@ public sealed class DpccpJoinEnumerator
             }
             if (join.IsSubqueryJoin)
             {
-                bool lOuter = NullSafety.TryResolveColumn(lt, leftBound.Sources, out int loSlot, out ColumnDescriptor? loCol, out _) && loCol is not null;
-                bool rInner = NullSafety.TryResolveColumn(rt, rightBound.Sources, out int riSlot, out ColumnDescriptor? riCol, out _) && riCol is not null;
+                bool lOuter = NullSafety.TryResolveColumn(lt, leftBound.Sources, out int loSlot, out ColumnDescriptor? loCol, out int loDerived)
+                    && (loCol is not null || loDerived >= 0);
+                bool rInner = NullSafety.TryResolveColumn(rt, rightBound.Sources, out int riSlot, out ColumnDescriptor? riCol, out int riDerived)
+                    && (riCol is not null || riDerived >= 0);
                 if (lOuter && rInner)
                 {
-                    pairs.Add((loSlot, loCol!.PhysicalNumber, riSlot, riCol!.PhysicalNumber));
+                    pairs.Add((loSlot, loCol?.PhysicalNumber ?? -1, riSlot, riCol?.PhysicalNumber ?? -1));
                     continue;
                 }
-                bool rOuter = NullSafety.TryResolveColumn(rt, leftBound.Sources, out int roSlot, out ColumnDescriptor? roCol, out _) && roCol is not null;
-                bool lInner = NullSafety.TryResolveColumn(lt, rightBound.Sources, out int liSlot, out ColumnDescriptor? liCol, out _) && liCol is not null;
+                bool rOuter = NullSafety.TryResolveColumn(rt, leftBound.Sources, out int roSlot, out ColumnDescriptor? roCol, out int roDerived)
+                    && (roCol is not null || roDerived >= 0);
+                bool lInner = NullSafety.TryResolveColumn(lt, rightBound.Sources, out int liSlot, out ColumnDescriptor? liCol, out int liDerived)
+                    && (liCol is not null || liDerived >= 0);
                 if (rOuter && lInner)
                 {
-                    pairs.Add((roSlot, roCol!.PhysicalNumber, liSlot, liCol!.PhysicalNumber));
+                    pairs.Add((roSlot, roCol?.PhysicalNumber ?? -1, liSlot, liCol?.PhysicalNumber ?? -1));
                 }
                 continue;
             }
 
-            if (NullSafety.TryResolveColumn(lt, leftBound.Sources, out int ls, out ColumnDescriptor? lc, out _) && lc is not null
-                && NullSafety.TryResolveColumn(rt, leftBound.Sources, out int rs, out ColumnDescriptor? rc, out _) && rc is not null)
+            if (NullSafety.TryResolveColumn(lt, leftBound.Sources, out int ls, out ColumnDescriptor? lc, out int lDerived)
+                && (lc is not null || lDerived >= 0)
+                && NullSafety.TryResolveColumn(rt, leftBound.Sources, out int rs, out ColumnDescriptor? rc, out int rDerived)
+                && (rc is not null || rDerived >= 0))
             {
+                int lPhys = lc?.PhysicalNumber ?? -1;
+                int rPhys = rc?.PhysicalNumber ?? -1;
                 bool lInLeft = join.Left.OutputSlots.Contains(ls) && join.Right.OutputSlots.Contains(rs);
                 bool rInLeft = join.Left.OutputSlots.Contains(rs) && join.Right.OutputSlots.Contains(ls);
                 if (lInLeft)
                 {
-                    pairs.Add((ls, lc.PhysicalNumber, rs, rc.PhysicalNumber));
+                    pairs.Add((ls, lPhys, rs, rPhys));
                 }
                 else if (rInLeft)
                 {
-                    pairs.Add((rs, rc.PhysicalNumber, ls, lc.PhysicalNumber));
+                    pairs.Add((rs, rPhys, ls, lPhys));
                 }
             }
         }
@@ -1095,13 +1105,16 @@ public sealed class DpccpJoinEnumerator
         for (int i = 0; i < eqPairs.Count; i++)
         {
             var ep = eqPairs[i];
-            ColumnDescriptor? rc = CatalogStatisticsProvider.FindColumnByPhysicalNumber(table, ep.RightColPhys);
-            ColumnDescriptor? lc = ResolveSlotColumn(leftBound, ep.LeftSlot, ep.LeftColPhys);
-            if (rc is null || !IsColumnEligibleForIndexOrMergeJoin(rc, dbCollation))
+            if (ep.LeftColPhys < 0 || ep.RightColPhys < 0)
             {
                 continue;
             }
-            if (lc is not null && (!IsColumnEligibleForIndexOrMergeJoin(lc, dbCollation) || !AreColumnsTypeCompatibleForIndexOrMerge(lc, rc)))
+            ColumnDescriptor? rc = CatalogStatisticsProvider.FindColumnByPhysicalNumber(table, ep.RightColPhys);
+            ColumnDescriptor? lc = ResolveSlotColumn(leftBound, ep.LeftSlot, ep.LeftColPhys);
+            if (rc is null || lc is null
+                || !IsColumnEligibleForIndexOrMergeJoin(rc, dbCollation)
+                || !IsColumnEligibleForIndexOrMergeJoin(lc, dbCollation)
+                || !AreColumnsTypeCompatibleForIndexOrMerge(lc, rc))
             {
                 continue;
             }
@@ -1149,6 +1162,10 @@ public sealed class DpccpJoinEnumerator
         BoundSelect rightBound,
         DatabaseCollation? dbCollation)
     {
+        if (leadingKey.LeftColPhys < 0 || leadingKey.RightColPhys < 0)
+        {
+            return false;
+        }
         if (leftOrder.Kind is not (PhysicalOrderKind.IndexOrder or PhysicalOrderKind.ExplicitKeys)
             || rightOrder.Kind is not (PhysicalOrderKind.IndexOrder or PhysicalOrderKind.ExplicitKeys)
             || leftOrder.Keys.IsDefaultOrEmpty
