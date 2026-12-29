@@ -931,7 +931,8 @@ public sealed unsafe class AdoEventsTests
     // Replays r-q65-ready-gate/lithuanian-collation-like-order-and-czech-compact-accdb (61637487c6.a1 calls 109-144).
     private static void ReplayAsyncFetchClientStatic(string dbPath)
     {
-        // Ordered 10,000-row self-cross-join over K (unordered join stays honestly refused under PAR-ORDER NotModelled.RowOrder).
+        // Ordered 10,000-row self-cross-join over K (Book v1.3 RC-66 SemanticContract lifts NotModelled.RowOrder so the
+        // unordered 4-way cross-join also opens cleanly with all 10,000 rows).
         const string crossJoinSql = "SELECT a.ID AS x FROM K AS a, K AS b, K AS c, K AS d ORDER BY a.ID, b.ID, c.ID, d.ID";
         nint cn = OpenAceConnection(dbPath);
         try
@@ -940,7 +941,9 @@ public sealed unsafe class AdoEventsTests
             try
             {
                 Assert.Null(Put(rUnordered, "CursorLocation", 3).Failure);
-                AssertError(Call(rUnordered, "Open", "SELECT a.ID AS x FROM K AS a, K AS b, K AS c, K AS d", new Dispatch(cn), 3, 1, 33), HResults.E_NOTIMPL);
+                Assert.Null(Call(rUnordered, "Open", "SELECT a.ID AS x FROM K AS a, K AS b, K AS c, K AS d", new Dispatch(cn), 3, 1, 33).Failure);
+                Assert.Equal(10000, Get(rUnordered, "RecordCount"));
+                Assert.Null(Call(rUnordered, "Close").Failure);
             }
             finally
             {
