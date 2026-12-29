@@ -1,0 +1,860 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q123-rc66-accepted-drift/rc66-accepted-drift-mdb",
+  "bookRefs": [
+    "W-14",
+    "RC-66",
+    "R-SQL-1",
+    "R-DAO-1"
+  ],
+  "description": "Live ACE 16 RC-66 accepted-drift witness (MDB): read-only DAO Snapshot & Dynaset GetRows(100) across Q1 FeedOrderIndex, Q2 FeedOrderJoin (INNER + RIGHT on FactJ & RightDim), Q3 FeedOrderDerived (Seq ASC/DESC), Q4 RowOrder (>20 tied joined rows per bucket), Q5 JoinTop (unordered TOP 5 over join), and Q6 RepresentativeSpelling (24-row joined GROUP BY & DISTINCT with ASCII/umlaut casing).",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "main",
+      "fileName": "r-q123-rc66-drift-mdb.mdb",
+      "sha256": "9d4941789ea125946c8d9b132f7f12ddebbf11f52b493449dce87a8bcda6b220",
+      "length": 221184,
+      "provenance": "r-q123-rc66-accepted-drift.create-drift-mdb.1c05ef4ada.a1 qk1-1c05ef4adae527b9c6e80b6169bd99e15d5f6be75b1bbe844bd4309b6cb5bead output:r-q123-rc66-drift-mdb.mdb"
+    }
+  ],
+  "program": [
+    {
+      "op": "observeFiles",
+      "label": "before-open",
+      "keep": false
+    },
+    {
+      "op": "observeModules",
+      "label": "before-create"
+    },
+    {
+      "op": "create",
+      "progId": "DAO.DBEngine.120",
+      "bind": "eng"
+    },
+    {
+      "op": "observeModules",
+      "label": "after-create"
+    },
+    {
+      "op": "invoke",
+      "target": "eng",
+      "member": "Version",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "eng",
+      "member": "OpenDatabase",
+      "kind": "method",
+      "args": [
+        {
+          "type": "inputPath",
+          "role": "main"
+        },
+        {
+          "type": "bool",
+          "value": false
+        },
+        {
+          "type": "bool",
+          "value": true
+        }
+      ],
+      "bind": "db"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "Version",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT Grp, SUM(Val) AS S, FIRST(Val) AS F, LAST(Val) AS L FROM FactF WHERE Tag = 'A' GROUP BY Grp ORDER BY Grp"
+        },
+        {
+          "type": "i4",
+          "value": 4
+        }
+      ],
+      "bind": "q1_snap"
+    },
+    {
+      "op": "invoke",
+      "target": "q1_snap",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 100
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "q1_snap",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "q1_snap"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT Grp, SUM(Val) AS S, FIRST(Val) AS F, LAST(Val) AS L FROM FactF WHERE Tag = 'A' GROUP BY Grp ORDER BY Grp"
+        },
+        {
+          "type": "i4",
+          "value": 2
+        }
+      ],
+      "bind": "q1_dyna"
+    },
+    {
+      "op": "invoke",
+      "target": "q1_dyna",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 100
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "q1_dyna",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "q1_dyna"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT D.GId, SUM(F.Val) AS S, FIRST(F.Val) AS F, LAST(F.Val) AS L FROM DimG AS D INNER JOIN FactJ AS F ON D.GId = F.GId GROUP BY D.GId ORDER BY D.GId"
+        },
+        {
+          "type": "i4",
+          "value": 4
+        }
+      ],
+      "bind": "q2a_snap"
+    },
+    {
+      "op": "invoke",
+      "target": "q2a_snap",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 100
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "q2a_snap",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "q2a_snap"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT D.GId, SUM(F.Val) AS S, FIRST(F.Val) AS F, LAST(F.Val) AS L FROM DimG AS D INNER JOIN FactJ AS F ON D.GId = F.GId GROUP BY D.GId ORDER BY D.GId"
+        },
+        {
+          "type": "i4",
+          "value": 2
+        }
+      ],
+      "bind": "q2a_dyna"
+    },
+    {
+      "op": "invoke",
+      "target": "q2a_dyna",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 100
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "q2a_dyna",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "q2a_dyna"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT D.Bucket, SUM(F.Val) AS S FROM DimG AS D INNER JOIN FactJ AS F ON D.GId = F.GId GROUP BY D.Bucket ORDER BY D.Bucket"
+        },
+        {
+          "type": "i4",
+          "value": 4
+        }
+      ],
+      "bind": "q2b_snap"
+    },
+    {
+      "op": "invoke",
+      "target": "q2b_snap",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 100
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "q2b_snap",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "q2b_snap"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT F.GId, SUM(F.Val) AS S FROM DimG AS D RIGHT JOIN FactJ AS F ON D.GId = F.GId GROUP BY F.GId ORDER BY F.GId"
+        },
+        {
+          "type": "i4",
+          "value": 4
+        }
+      ],
+      "bind": "q2c_snap"
+    },
+    {
+      "op": "invoke",
+      "target": "q2c_snap",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 100
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "q2c_snap",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "q2c_snap"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT R.GId, SUM(R.RVal) AS S, FIRST(R.RVal) AS F, LAST(R.RVal) AS L FROM DimG AS D RIGHT JOIN RightDim AS R ON D.GId = R.GId GROUP BY R.GId ORDER BY R.GId"
+        },
+        {
+          "type": "i4",
+          "value": 4
+        }
+      ],
+      "bind": "q2d_snap"
+    },
+    {
+      "op": "invoke",
+      "target": "q2d_snap",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 100
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "q2d_snap",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "q2d_snap"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT Grp, SUM(Val) AS S, FIRST(Val) AS F, LAST(Val) AS L FROM (SELECT Grp, Seq, Val FROM FactF WHERE Tag = 'A' ORDER BY Seq ASC) AS sub GROUP BY Grp ORDER BY Grp"
+        },
+        {
+          "type": "i4",
+          "value": 4
+        }
+      ],
+      "bind": "q3a_snap"
+    },
+    {
+      "op": "invoke",
+      "target": "q3a_snap",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 100
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "q3a_snap",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "q3a_snap"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT Grp, SUM(Val) AS S, FIRST(Val) AS F, LAST(Val) AS L FROM (SELECT Grp, Seq, Val FROM FactF WHERE Tag = 'A' ORDER BY Seq ASC) AS sub GROUP BY Grp ORDER BY Grp"
+        },
+        {
+          "type": "i4",
+          "value": 2
+        }
+      ],
+      "bind": "q3a_dyna"
+    },
+    {
+      "op": "invoke",
+      "target": "q3a_dyna",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 100
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "q3a_dyna",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "q3a_dyna"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT Grp, SUM(Val) AS S, FIRST(Val) AS F, LAST(Val) AS L FROM (SELECT Grp, Seq, Val FROM FactF WHERE Tag = 'A' ORDER BY Seq DESC) AS sub GROUP BY Grp ORDER BY Grp"
+        },
+        {
+          "type": "i4",
+          "value": 4
+        }
+      ],
+      "bind": "q3b_snap"
+    },
+    {
+      "op": "invoke",
+      "target": "q3b_snap",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 100
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "q3b_snap",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "q3b_snap"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT Grp, SUM(Val) AS S, FIRST(Val) AS F, LAST(Val) AS L FROM (SELECT Grp, Seq, Val FROM FactF WHERE Tag = 'A' ORDER BY Seq DESC) AS sub GROUP BY Grp ORDER BY Grp"
+        },
+        {
+          "type": "i4",
+          "value": 2
+        }
+      ],
+      "bind": "q3b_dyna"
+    },
+    {
+      "op": "invoke",
+      "target": "q3b_dyna",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 100
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "q3b_dyna",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "q3b_dyna"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT D.Bucket, D.GId, F.FId FROM DimG AS D INNER JOIN FactJ AS F ON D.GId = F.GId ORDER BY D.Bucket ASC"
+        },
+        {
+          "type": "i4",
+          "value": 4
+        }
+      ],
+      "bind": "q4_snap"
+    },
+    {
+      "op": "invoke",
+      "target": "q4_snap",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 100
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "q4_snap",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "q4_snap"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT D.Bucket, D.GId, F.FId FROM DimG AS D INNER JOIN FactJ AS F ON D.GId = F.GId ORDER BY D.Bucket ASC"
+        },
+        {
+          "type": "i4",
+          "value": 2
+        }
+      ],
+      "bind": "q4_dyna"
+    },
+    {
+      "op": "invoke",
+      "target": "q4_dyna",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 100
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "q4_dyna",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "q4_dyna"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT TOP 5 D.GId, F.FId FROM DimG AS D INNER JOIN FactJ AS F ON D.GId = F.GId"
+        },
+        {
+          "type": "i4",
+          "value": 4
+        }
+      ],
+      "bind": "q5_snap"
+    },
+    {
+      "op": "invoke",
+      "target": "q5_snap",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 100
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "q5_snap",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "q5_snap"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT TOP 5 D.GId, F.FId FROM DimG AS D INNER JOIN FactJ AS F ON D.GId = F.GId"
+        },
+        {
+          "type": "i4",
+          "value": 2
+        }
+      ],
+      "bind": "q5_dyna"
+    },
+    {
+      "op": "invoke",
+      "target": "q5_dyna",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 100
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "q5_dyna",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "q5_dyna"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT A.Code, SUM(A.Amt) AS TotalAmt FROM SpellA AS A INNER JOIN SpellB AS B ON A.Id = B.SId GROUP BY A.Code ORDER BY A.Code"
+        },
+        {
+          "type": "i4",
+          "value": 4
+        }
+      ],
+      "bind": "q6a_snap"
+    },
+    {
+      "op": "invoke",
+      "target": "q6a_snap",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 100
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "q6a_snap",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "q6a_snap"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT A.Code, SUM(A.Amt) AS TotalAmt FROM SpellA AS A INNER JOIN SpellB AS B ON A.Id = B.SId GROUP BY A.Code ORDER BY A.Code"
+        },
+        {
+          "type": "i4",
+          "value": 2
+        }
+      ],
+      "bind": "q6a_dyna"
+    },
+    {
+      "op": "invoke",
+      "target": "q6a_dyna",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 100
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "q6a_dyna",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "q6a_dyna"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT DISTINCT A.Code FROM SpellA AS A INNER JOIN SpellB AS B ON A.Id = B.SId ORDER BY A.Code"
+        },
+        {
+          "type": "i4",
+          "value": 4
+        }
+      ],
+      "bind": "q6b_snap"
+    },
+    {
+      "op": "invoke",
+      "target": "q6b_snap",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 100
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "q6b_snap",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "q6b_snap"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT DISTINCT A.Code FROM SpellA AS A INNER JOIN SpellB AS B ON A.Id = B.SId ORDER BY A.Code"
+        },
+        {
+          "type": "i4",
+          "value": 2
+        }
+      ],
+      "bind": "q6b_dyna"
+    },
+    {
+      "op": "invoke",
+      "target": "q6b_dyna",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 100
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "q6b_dyna",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "q6b_dyna"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "observeModules",
+      "label": "after-close"
+    },
+    {
+      "op": "observeFiles",
+      "label": "after-close",
+      "keep": false
+    }
+  ]
+}
