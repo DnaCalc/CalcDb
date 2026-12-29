@@ -864,8 +864,9 @@ public sealed unsafe class BrowserQueryWriteTests
         {
             long baselineQueryStateBytes = budget.Snapshot().QueryStateBytes;
 
-            // 1. ORDER BY + TOP query over BigSha spills to broker-backed spill pool and matches native CalcDb.Sql!
-            const string orderSql = "SELECT TOP 25 ID, V FROM Big ORDER BY V, ID";
+            // 1. Unbounded ORDER BY query over BigSha spills to broker-backed spill pool and matches native CalcDb.Sql
+            //    (W-14 TopNHeapOp keeps small TOP k queries within 16 KB without spilling; full ORDER BY exercises spill).
+            const string orderSql = "SELECT ID, V FROM Big ORDER BY V, ID";
             List<string[]> expectedOrder = DrainNativeSql(nativeBig, orderSql);
 
             PortableServiceResult<PortableDaoRecordset> rsRes = db.OpenRecordset(orderSql, PortableDaoTypeCatalog.DbOpenSnapshot);
@@ -1455,7 +1456,7 @@ public sealed unsafe class BrowserQueryWriteTests
 
             PortableDaoDatabase bigDb = spillLossHarness.DbEngine.OpenDatabase("big.accdb", readOnly: true).Value!;
             PortableDaoRecordset spillingRs = bigDb.OpenRecordset(
-                "SELECT TOP 10 ID, V FROM Big ORDER BY V, ID",
+                "SELECT ID, V FROM Big ORDER BY V, ID",
                 PortableDaoTypeCatalog.DbOpenSnapshot).Value!;
             Assert.True(spillingRs.SpillBackingsUsed > 0);
 
@@ -1478,12 +1479,12 @@ public sealed unsafe class BrowserQueryWriteTests
             try
             {
                 PortableDaoRecordset recoveredRs = recoveredDb.OpenRecordset(
-                    "SELECT TOP 5 ID, V FROM Big ORDER BY V, ID",
+                    "SELECT TOP 500 ID, V FROM Big ORDER BY V, ID",
                     PortableDaoTypeCatalog.DbOpenSnapshot).Value!;
                 try
                 {
                     Assert.True(recoveredRs.SpillBackingsUsed > 0);
-                    Assert.Equal(5, DrainBrowserRecordset(recoveredRs).Count);
+                    Assert.Equal(500, DrainBrowserRecordset(recoveredRs).Count);
                 }
                 finally
                 {
