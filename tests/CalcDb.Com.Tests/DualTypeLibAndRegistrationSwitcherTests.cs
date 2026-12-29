@@ -681,8 +681,8 @@ public sealed unsafe partial class DualTypeLibAndRegistrationSwitcherTests
         XDocument ownDoc = XDocument.Load(Path.Combine(root, "src", "CalcDb.Com", "deploy", "CalcDb.Own.manifest"));
         XDocument compatDoc = XDocument.Load(Path.Combine(root, "src", "CalcDb.Com", "deploy", "CalcDb.Compat.manifest"));
 
-        Assert.Equal("1.2.1.0", (string?)ownDoc.Root?.Element(asm + "assemblyIdentity")?.Attribute("version"));
-        Assert.Equal("1.2.1.0", (string?)compatDoc.Root?.Element(asm + "assemblyIdentity")?.Attribute("version"));
+        Assert.Equal("1.2.2.0", (string?)ownDoc.Root?.Element(asm + "assemblyIdentity")?.Attribute("version"));
+        Assert.Equal("1.2.2.0", (string?)compatDoc.Root?.Element(asm + "assemblyIdentity")?.Attribute("version"));
 
         Dictionary<Guid, (string ProgId, string Description)> ownManifest = ownDoc
             .Descendants(asm + "comClass")
@@ -703,7 +703,7 @@ public sealed unsafe partial class DualTypeLibAndRegistrationSwitcherTests
             Assert.Equal(c.Description, entry.Description);
         }
 
-        Assert.Equal(new Version(1, 2, 1, 0), typeof(TypeLibrary).Assembly.GetName().Version);
-        Assert.Equal(new Version(1, 2, 1, 0), typeof(ActivationProfile).Assembly.GetName().Version);
+        Assert.Equal(new Version(1, 2, 2, 0), typeof(TypeLibrary).Assembly.GetName().Version);
+        Assert.Equal(new Version(1, 2, 2, 0), typeof(ActivationProfile).Assembly.GetName().Version);
     }
 }
