@@ -82,4 +82,8 @@ function Pct($x) { "{0:P0}" -f $x }
 "| Rules found wrong after landing | (register, process log) | more than one a day |"
 "| Children stopped waiting for a record | (child reports) | more than one per stretch |"
 "| Merge minutes per landing | (landings) | above 5 min |"
+$acceptedTests = @(Select-String (Join-Path $repo 'tests') -Include '*.cs' -Recurse -Pattern '\[Trait\("Category",\s*"AcceptedDifference"\)\]' -ErrorAction SilentlyContinue).Count
+$acceptedRules = @(Select-String (Join-Path $repo 'src/CalcDb.Corpus/CallTraceComparison.cs') -Pattern '^\s*new\([A-Za-z0-9_]+,\s*"Owner,' -ErrorAction SilentlyContinue).Count
+
 "| Book contradictions found | (book-proposals.md) | rising |"
+"| AcceptedDifference tests; corpus rules | $acceptedTests; $acceptedRules | any new entry without explicit owner approval |"
