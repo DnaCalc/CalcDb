@@ -513,6 +513,7 @@ public sealed class Wave120EvidenceBrokerScheduleSafetyTests : IDisposable
                 'CalcDb.Com.Tests'      = [pscustomobject]@{ Proj = 'tests/CalcDb.Com.Tests/CalcDb.Com.Tests.csproj'; Refs = @('CalcDb.Com.Dao') }
                 'CalcDb.Evidence'       = [pscustomobject]@{ Proj = 'src/CalcDb.Evidence/CalcDb.Evidence.csproj'; Refs = @() }
                 'CalcDb.Oracle.Worker'  = [pscustomobject]@{ Proj = 'src/CalcDb.Oracle.Worker/CalcDb.Oracle.Worker.csproj'; Refs = @('CalcDb.Evidence') }
+                'CalcDb.Oracle.Dialogs' = [pscustomobject]@{ Proj = 'src/CalcDb.Oracle.Dialogs/CalcDb.Oracle.Dialogs.csproj'; Refs = @('CalcDb.Evidence') }
                 'CalcDb.Evidence.Tests' = [pscustomobject]@{ Proj = 'tests/CalcDb.Evidence.Tests/CalcDb.Evidence.Tests.csproj'; Refs = @('CalcDb.Evidence') }
                 'CalcDb.Corpus'         = [pscustomobject]@{ Proj = 'src/CalcDb.Corpus/CalcDb.Corpus.csproj'; Refs = @('CalcDb.Evidence') }
                 'CalcDb.Corpus.Tests'   = [pscustomobject]@{ Proj = 'tests/CalcDb.Corpus.Tests/CalcDb.Corpus.Tests.csproj'; Refs = @('CalcDb.Corpus') }
@@ -566,33 +567,38 @@ public sealed class Wave120EvidenceBrokerScheduleSafetyTests : IDisposable
             ],
             comPlan.Projects);
 
+        // Evidence/Corpus tests load CalcDb.Oracle.Worker dynamically by path/reflection, so probeDefault includes it.
         var probePlan = ReadPlan(doc.RootElement, "probeDefault");
         Assert.True(probePlan.Scoped);
         Assert.Equal(
             [
                 "src/CalcDb.Corpus/CalcDb.Corpus.csproj",
                 "src/CalcDb.Evidence/CalcDb.Evidence.csproj",
+                "src/CalcDb.Oracle.Worker/CalcDb.Oracle.Worker.csproj",
                 "tests/CalcDb.Corpus.Tests/CalcDb.Corpus.Tests.csproj",
                 "tests/CalcDb.Evidence.Tests/CalcDb.Evidence.Tests.csproj",
             ],
             probePlan.Projects);
 
-        // Non--Fast default landing includes unreferenced leaf executables (CalcDb.Oracle.Worker) depending on CalcDb.Evidence.
+        // Non--Fast default landing includes unreferenced leaf executables (CalcDb.Oracle.Dialogs) depending on CalcDb.Evidence.
         var evidDefaultPlan = ReadPlan(doc.RootElement, "evidDefault");
         Assert.True(evidDefaultPlan.Scoped);
         Assert.Contains("src/CalcDb.Oracle.Worker/CalcDb.Oracle.Worker.csproj", evidDefaultPlan.Projects);
+        Assert.Contains("src/CalcDb.Oracle.Dialogs/CalcDb.Oracle.Dialogs.csproj", evidDefaultPlan.Projects);
         Assert.DoesNotContain("src/CalcDb.Perf/CalcDb.Perf.csproj", evidDefaultPlan.Projects);
 
-        // -Fast iteration (-IncludeReverseDependents:$false) omits unreferenced leaf executables.
+        // -Fast iteration (-IncludeReverseDependents:$false) still builds reflection-loaded CalcDb.Oracle.Worker
+        // for Evidence.Tests, while omitting unreferenced leaf executables such as CalcDb.Oracle.Dialogs.
         var evidFastPlan = ReadPlan(doc.RootElement, "evidFast");
         Assert.True(evidFastPlan.Scoped);
-        Assert.DoesNotContain("src/CalcDb.Oracle.Worker/CalcDb.Oracle.Worker.csproj", evidFastPlan.Projects);
+        Assert.Contains("src/CalcDb.Oracle.Worker/CalcDb.Oracle.Worker.csproj", evidFastPlan.Projects);
+        Assert.DoesNotContain("src/CalcDb.Oracle.Dialogs/CalcDb.Oracle.Dialogs.csproj", evidFastPlan.Projects);
 
         foreach (string fullCase in new[] { "everything", "snapshot", "questions", "publish", "docsOnly", "areaFilter" })
         {
             var plan = ReadPlan(doc.RootElement, fullCase);
             Assert.False(plan.Scoped, $"Expected full-solution fallback for '{fullCase}'.");
-            Assert.Equal(11, plan.Projects.Length);
+            Assert.Equal(12, plan.Projects.Length);
         }
     }
 
