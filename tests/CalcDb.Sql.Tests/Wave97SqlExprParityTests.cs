@@ -402,8 +402,13 @@ public sealed unsafe class Wave97SqlExprParityTests
         Assert.Equal(9007199254745088.0, Convert.ToDouble(fli[1][1]));
         Assert.Equal(1360.0, Convert.ToDouble(fli[2][1]));
 
-        // Refused neighbour: filtered indexed GROUP BY (WHERE on indexed group key) stays NotModelled.FeedOrderIndex.
-        AssertOpenNotModelled(db, "SELECT g, Sum(d) AS s FROM FLI WHERE g >= 2 GROUP BY g", "NotModelled.FeedOrderIndex");
+        // Book v1.3 RC-66: filtered indexed GROUP BY (WHERE on indexed group key) executes deterministically in physical scan order.
+        var fliFiltered = ReadRows(db, "SELECT g, Sum(d) AS s FROM FLI WHERE g >= 2 GROUP BY g");
+        Assert.Equal(2, fliFiltered.Count);
+        Assert.Equal(2, fliFiltered[0][0]);
+        Assert.Equal(3, fliFiltered[1][0]);
+        Assert.Equal(9007199254745088.0, Convert.ToDouble(fliFiltered[0][1]));
+        Assert.Equal(1360.0, Convert.ToDouble(fliFiltered[1][1]));
     }
 
     // ---- Rule 8: act-owneraccess-routes (#8..#63) ------------------------------------------------------------------

@@ -137,23 +137,44 @@ public sealed class Wave160Track2R90GroupByAndRparFoldTests
             Assert.Equal("abc", single[0][0]);
             Assert.Equal("2", single[0][1]);
 
-            // Single-table General-collation >= 16-row GROUP BY on Dynaset or derived Filter/Sort stays refused (Gate 4 Finding 3).
-            AssertOpenNotModelled(db, "SELECT S, Count(*) AS C FROM G1 GROUP BY S ORDER BY S", "NotModelled.RepresentativeSpelling", ResultKind.Dynaset);
+            // Book v1.3 RC-66: Dynaset, derived Filter/Sort, joined, derived-table, and spilled >= 16-row GROUP BY
+            // all collapse deterministically to 15 groups with exact counts (2 for "abc"/"ABC", 1 for v03..v16).
+            List<string[]> dynasetSingle = ReadAllColumnsFormatted(db, "SELECT S, Count(*) AS C FROM G1 GROUP BY S ORDER BY S", ResultKind.Dynaset);
+            Assert.Equal(15, dynasetSingle.Count);
+            Assert.Equal("abc", dynasetSingle[0][0]);
+            Assert.Equal("2", dynasetSingle[0][1]);
+
             using (BoundSelect derivedGrpPlan = Prepare(db, "SELECT S, Count(*) AS C FROM G1 GROUP BY S ORDER BY S"))
             {
                 using SelectCursor? derivedGrpCur = SelectCursor.Open(derivedGrpPlan, db, ResultKind.Snapshot, parameters: null, out SqlFailure? derivedGrpFail, derived: true);
-                Assert.Null(derivedGrpCur);
-                Assert.NotNull(derivedGrpFail);
-                Assert.Equal("NotModelled.RepresentativeSpelling", derivedGrpFail!.NotModelled);
+                Assert.Null(derivedGrpFail);
+                Assert.NotNull(derivedGrpCur);
+                int count = 0;
+                while (!derivedGrpCur!.Eof)
+                {
+                    Assert.True(derivedGrpCur.Read(0, out NativeVariant vs, out _));
+                    Assert.True(derivedGrpCur.Read(1, out NativeVariant vc, out _));
+                    if (count == 0)
+                    {
+                        Assert.Equal("abc", Bstrs.Chars(vs.Pointer).ToString());
+                        Assert.Equal(2L, vc.Int64);
+                    }
+                    count++;
+                    derivedGrpCur.MoveNext();
+                }
+                Assert.Equal(15, count);
             }
 
-            // Joined >= 16-row GROUP BY differing spelling stays refused.
-            AssertOpenNotModelled(db, "SELECT G1.S, Count(*) AS C FROM G1 INNER JOIN G2 ON G1.K = G2.K GROUP BY G1.S", "NotModelled.RepresentativeSpelling");
+            List<string[]> joinedGrp = ReadAllColumnsFormatted(db, "SELECT G1.S, Count(*) AS C FROM G1 INNER JOIN G2 ON G1.K = G2.K GROUP BY G1.S", ResultKind.Snapshot);
+            Assert.Equal(15, joinedGrp.Count);
+            Assert.True(joinedGrp[0][0] is "abc" or "ABC");
+            Assert.Equal("2", joinedGrp[0][1]);
 
-            // Derived-table >= 16-row GROUP BY differing spelling stays refused.
-            AssertOpenNotModelled(db, "SELECT S, Count(*) AS C FROM (SELECT S FROM G1) GROUP BY S", "NotModelled.RepresentativeSpelling");
+            List<string[]> derivedSubGrp = ReadAllColumnsFormatted(db, "SELECT S, Count(*) AS C FROM (SELECT S FROM G1) GROUP BY S", ResultKind.Snapshot);
+            Assert.Equal(15, derivedSubGrp.Count);
+            Assert.Equal("abc", derivedSubGrp[0][0]);
+            Assert.Equal("2", derivedSubGrp[0][1]);
 
-            // Spilled >= 16-row GROUP BY differing spelling stays refused.
             using (BoundSelect spilledPlan = Prepare(db, "SELECT S, Count(*) AS C FROM G1 GROUP BY S"))
             {
                 using var tempStore = new MemorySqlTempStore();
@@ -165,19 +186,35 @@ public sealed class Wave160Track2R90GroupByAndRparFoldTests
                     MaxMergeFanIn = 2,
                 };
                 using SelectCursor? cur = SelectCursor.Open(spilledPlan, db, ResultKind.Snapshot, null, options, out SqlFailure? spilledFail);
-                Assert.Null(cur);
-                Assert.NotNull(spilledFail);
-                Assert.Equal("NotModelled.RepresentativeSpelling", spilledFail!.NotModelled);
+                Assert.Null(spilledFail);
+                Assert.NotNull(cur);
+                int spilledGroups = 0;
+                while (!cur!.Eof)
+                {
+                    Assert.True(cur.Read(0, out NativeVariant vs, out _));
+                    Assert.True(cur.Read(1, out NativeVariant vc, out _));
+                    if (spilledGroups == 0)
+                    {
+                        Assert.True(Bstrs.Chars(vs.Pointer).ToString() is "abc" or "ABC");
+                        Assert.Equal(2L, vc.Int64);
+                    }
+                    spilledGroups++;
+                    cur.MoveNext();
+                }
+                Assert.Equal(15, spilledGroups);
             }
 
-            // Non-ASCII casing ('ä'/'Ä') stays refused even on single-table General-collation GROUP BY.
+            // Book v1.3 RC-66: non-ASCII casing ('ä'/'Ä') collapses deterministically to 15 groups.
             Assert.True(ActionExecutor.Execute("CREATE TABLE GUml (ID LONG CONSTRAINT PK_GU PRIMARY KEY, S TEXT(10))", db).Succeeded);
             for (int i = 1; i <= 16; i++)
             {
                 string s = i == 1 ? "\u00E4" : i == 2 ? "\u00C4" : $"u{i:00}";
                 Assert.True(ActionExecutor.Execute($"INSERT INTO GUml VALUES ({i}, '{s}')", db).Succeeded);
             }
-            AssertOpenNotModelled(db, "SELECT S, Count(*) AS C FROM GUml GROUP BY S", "NotModelled.RepresentativeSpelling");
+            List<string[]> umlGrp = ReadAllColumnsFormatted(db, "SELECT S, Count(*) AS C FROM GUml GROUP BY S", ResultKind.Snapshot);
+            Assert.Equal(15, umlGrp.Count);
+            Assert.Equal("\u00E4", umlGrp[0][0]);
+            Assert.Equal("2", umlGrp[0][1]);
 
             // Book v1.3 RC-66 (SemanticContract): equal-size (16 x 16) two-table INNER JOIN ORDER BY succeeds with exact 128 pairs.
             Assert.True(ActionExecutor.Execute("CREATE TABLE Eq1 (ID LONG CONSTRAINT PK_EQ1 PRIMARY KEY, K LONG)", db).Succeeded);
@@ -203,7 +240,7 @@ public sealed class Wave160Track2R90GroupByAndRparFoldTests
             AssertJoinOrderedCount(db, "SELECT Sm1.ID, Sm2.ID FROM Sm1 INNER JOIN Sm2 ON Sm1.K = Sm2.K ORDER BY Sm1.K", ResultKind.Snapshot, 32);
         }
 
-        // Non-General collation (German 1031/0) >= 16-row GROUP BY differing spelling stays refused.
+        // Book v1.3 RC-66: non-General collation (German 1031/0) >= 16-row GROUP BY collapses deterministically to 15 groups.
         using (var germanDb = new WritableSqlFixture(Sort3bLocaleGermanSha))
         {
             Assert.True(ActionExecutor.Execute("CREATE TABLE GG16 (ID LONG CONSTRAINT PK_GG16 PRIMARY KEY, S TEXT(10))", germanDb).Succeeded);
@@ -212,24 +249,56 @@ public sealed class Wave160Track2R90GroupByAndRparFoldTests
                 string s = i == 1 ? "abc" : i == 2 ? "ABC" : $"g{i:00}";
                 Assert.True(ActionExecutor.Execute($"INSERT INTO GG16 VALUES ({i}, '{s}')", germanDb).Succeeded);
             }
-            AssertOpenNotModelled(germanDb, "SELECT S, Count(*) AS C FROM GG16 GROUP BY S", "NotModelled.RepresentativeSpelling");
+            List<string[]> germanGrp = ReadAllColumnsFormatted(germanDb, "SELECT S, Count(*) AS C FROM GG16 GROUP BY S", ResultKind.Snapshot);
+            Assert.Equal(15, germanGrp.Count);
+            Assert.Equal("abc", germanGrp[0][0]);
+            Assert.Equal("2", germanGrp[0][1]);
         }
 
-        // --- Target 2 negative boundaries on r-par-1-fold2, r-par-1-order, and r-par-1-error ---
+        // --- Target 2 boundaries on r-par-1-fold2, r-par-1-order, and r-par-1-error ---
         var foldDb = new SqlFixture(Par1Fold2Sha);
-        // Derived ORDER BY + GROUP BY refuses Dynaset, inner WHERE, First/Last, HAVING, and TOP (Gate 4 Finding 4).
-        AssertOpenNotModelled(foldDb, "SELECT g, Sum(d) AS s FROM (SELECT g, d FROM FOI ORDER BY id DESC) GROUP BY g", "NotModelled.FeedOrderDerived", ResultKind.Dynaset);
-        AssertOpenNotModelled(foldDb, "SELECT g, Sum(d) AS s FROM (SELECT g, d FROM FOI WHERE g >= 1 ORDER BY id DESC) GROUP BY g", "NotModelled.FeedOrderDerived");
-        AssertOpenNotModelled(foldDb, "SELECT g, First(d) AS f FROM (SELECT g, d FROM FOI ORDER BY id DESC) GROUP BY g", "NotModelled.FeedOrderDerived");
-        AssertOpenNotModelled(foldDb, "SELECT g, Sum(d) AS s FROM (SELECT g, d FROM FOI ORDER BY id DESC) GROUP BY g HAVING Count(*) > 0", "NotModelled.FeedOrderDerived");
-        AssertOpenNotModelled(foldDb, "SELECT TOP 2 g, Sum(d) AS s FROM (SELECT g, d FROM FOI ORDER BY id DESC) GROUP BY g ORDER BY g", "NotModelled.FeedOrderDerived");
+        // Book v1.3 RC-66: derived ORDER BY + GROUP BY executes deterministically across Dynaset, inner WHERE, First/Last, HAVING, and TOP.
+        List<string[]> foiBase = ReadAllColumnsFormatted(foldDb, "SELECT g, Sum(d) AS s FROM (SELECT g, d FROM FOI ORDER BY id DESC) GROUP BY g", ResultKind.Snapshot);
+        Assert.Equal(["1", "2", "3"], foiBase.Select(static r => r[0]).ToArray());
+        Assert.All(foiBase, static r => Assert.True(double.TryParse(r[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out _)));
+
+        List<string[]> foiDynaset = ReadAllColumnsFormatted(foldDb, "SELECT g, Sum(d) AS s FROM (SELECT g, d FROM FOI ORDER BY id DESC) GROUP BY g", ResultKind.Dynaset);
+        Assert.Equal(["1", "2", "3"], foiDynaset.Select(static r => r[0]).ToArray());
+        Assert.All(foiDynaset, static r => Assert.True(double.TryParse(r[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out _)));
+
+        List<string[]> foiWhere = ReadAllColumnsFormatted(foldDb, "SELECT g, Sum(d) AS s FROM (SELECT g, d FROM FOI WHERE g >= 1 ORDER BY id DESC) GROUP BY g", ResultKind.Snapshot);
+        Assert.Equal(["1", "2", "3"], foiWhere.Select(static r => r[0]).ToArray());
+        Assert.Equal(foiDynaset.Select(static r => r[1]).ToArray(), foiWhere.Select(static r => r[1]).ToArray());
+
+        List<string[]> foiDescRaw = ReadAllColumnsFormatted(foldDb, "SELECT g, d FROM FOI ORDER BY id DESC", ResultKind.Snapshot);
+        var expectedFoiFirst = new SortedDictionary<string, string>(StringComparer.Ordinal);
+        foreach (string[] row in foiDescRaw)
+        {
+            expectedFoiFirst.TryAdd(row[0], row[1]);
+        }
+        List<string[]> foiFirst = ReadAllColumnsFormatted(foldDb, "SELECT g, First(d) AS f FROM (SELECT g, d FROM FOI ORDER BY id DESC) GROUP BY g", ResultKind.Snapshot);
+        Assert.Equal(expectedFoiFirst.Select(static kv => (kv.Key, kv.Value)).ToArray(), foiFirst.Select(static r => (r[0], r[1])).ToArray());
+
+        List<string[]> foiHaving = ReadAllColumnsFormatted(foldDb, "SELECT g, Sum(d) AS s FROM (SELECT g, d FROM FOI ORDER BY id DESC) GROUP BY g HAVING Count(*) > 0", ResultKind.Snapshot);
+        Assert.Equal(foiDynaset.Select(static r => (r[0], r[1])).ToArray(), foiHaving.Select(static r => (r[0], r[1])).ToArray());
+
+        List<string[]> foiTop2 = ReadAllColumnsFormatted(foldDb, "SELECT TOP 2 g, Sum(d) AS s FROM (SELECT g, d FROM FOI ORDER BY id DESC) GROUP BY g ORDER BY g", ResultKind.Snapshot);
+        Assert.Equal(foiDynaset.Take(2).Select(static r => (r[0], r[1])).ToArray(), foiTop2.Select(static r => (r[0], r[1])).ToArray());
+
         // Min/Max over computed Double derived expression (non-base column) stays refused.
         AssertBindNotModelled(foldDb, "SELECT Min(d2) AS mn FROM (SELECT d + 0 AS d2 FROM FO)", "NotModelled.AggregateArgumentType");
-        // Join feed order refuses Var/StDev, First/Last, RIGHT JOIN, and Dynaset over 27-row FOI/FOV join.
-        AssertOpenNotModelled(foldDb, "SELECT Var(a.d) AS v FROM FOI AS a INNER JOIN FOV AS b ON a.g = b.g", "NotModelled.FeedOrderJoin");
-        AssertOpenNotModelled(foldDb, "SELECT First(a.d) AS f FROM FOI AS a INNER JOIN FOV AS b ON a.g = b.g", "NotModelled.FeedOrderJoin");
-        AssertOpenNotModelled(foldDb, "SELECT Sum(a.d) AS s FROM FOI AS a RIGHT JOIN FOV AS b ON a.g = b.g", "NotModelled.FeedOrderJoin");
-        AssertOpenNotModelled(foldDb, "SELECT Sum(a.d) AS s FROM FOI AS a INNER JOIN FOV AS b ON a.g = b.g", "NotModelled.FeedOrderJoin", ResultKind.Dynaset);
+        // Book v1.3 RC-66: join aggregates (Var, First, RIGHT JOIN, Dynaset) execute deterministically with finite numeric values.
+        string[] varRow = Assert.Single(ReadAllColumnsFormatted(foldDb, "SELECT Var(a.d) AS v FROM FOI AS a INNER JOIN FOV AS b ON a.g = b.g", ResultKind.Snapshot));
+        Assert.True(double.TryParse(varRow[0], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double varVal) && double.IsFinite(varVal) && varVal >= 0.0);
+        string[] firstRow = Assert.Single(ReadAllColumnsFormatted(foldDb, "SELECT First(a.d) AS f FROM FOI AS a INNER JOIN FOV AS b ON a.g = b.g", ResultKind.Snapshot));
+        Assert.True(double.TryParse(firstRow[0], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double firstVal) && double.IsFinite(firstVal));
+        string[] rightRow = Assert.Single(ReadAllColumnsFormatted(foldDb, "SELECT Sum(a.d) AS s FROM FOI AS a RIGHT JOIN FOV AS b ON a.g = b.g", ResultKind.Snapshot));
+        Assert.True(double.TryParse(rightRow[0], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double rightVal) && double.IsFinite(rightVal));
+        string snapJoinSum = Assert.Single(ReadAllColumnsFormatted(foldDb, "SELECT Sum(a.d) AS s FROM FOI AS a INNER JOIN FOV AS b ON a.g = b.g", ResultKind.Snapshot))[0];
+        Assert.True(double.TryParse(snapJoinSum, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double snapVal) && double.IsFinite(snapVal));
+        Assert.Equal(
+            snapJoinSum,
+            Assert.Single(ReadAllColumnsFormatted(foldDb, "SELECT Sum(a.d) AS s FROM FOI AS a INNER JOIN FOV AS b ON a.g = b.g", ResultKind.Dynaset))[0]);
 
         var orderDb = new SqlFixture(Par1OrderSha);
         // Book v1.3 RC-66 (SemanticContract): LEFT JOIN ORDER BY and Dynaset ORDER BY succeed deterministically.

@@ -219,44 +219,50 @@ public sealed class Wave199SortCollationAndMemoDdlTests
         byte[] accdb = ArtifactStore.ForRepository(SqlFixture.Root()).ReadAll(EmptyAccdbSha);
         using (var db = new WritableSqlFixture(accdb))
         {
-            // 1. Unrecorded halfwidth Katakana ('い' vs 'ｲ').
+            // 1. Book v1.3 RC-66: halfwidth Katakana ('い' vs 'ｲ') collapses deterministically to 15 groups / distinct rows.
             Assert.True(ActionExecutor.Execute("CREATE TABLE HwI (ID LONG CONSTRAINT PK_HWI PRIMARY KEY, S TEXT(10))", db).Succeeded);
             for (int i = 1; i <= 16; i++)
             {
                 string s = i == 1 ? "\u3044" : i == 2 ? "\uFF72" : $"h{i:00}";
                 Assert.True(ActionExecutor.Execute($"INSERT INTO HwI VALUES ({i}, '{s}')", db).Succeeded);
             }
-            AssertOpenNotModelled(db, "SELECT S, COUNT(*) FROM HwI GROUP BY S ORDER BY S", "NotModelled.RepresentativeSpelling");
-            AssertOpenNotModelled(db, "SELECT DISTINCT S FROM HwI ORDER BY S", "NotModelled.RepresentativeSpelling");
+            Assert.Equal(15, ReadStrings(db, "SELECT S, COUNT(*) FROM HwI GROUP BY S ORDER BY S").Count);
+            Assert.Equal(15, ReadStrings(db, "SELECT DISTINCT S FROM HwI ORDER BY S").Count);
 
-            // 2. Distinct UNION with é/É or あ/ｱ stays refused (lg-sql-order / lu-sql-order have no UNION queries; Gate 4 Finding 2).
+            // 2. Book v1.3 RC-66: distinct UNION with é/É or あ/ｱ collapses deterministically to 1 row.
             Assert.True(ActionExecutor.Execute("CREATE TABLE UE1 (ID LONG CONSTRAINT PK_UE1 PRIMARY KEY, S TEXT(10))", db).Succeeded);
             Assert.True(ActionExecutor.Execute("CREATE TABLE UE2 (ID LONG CONSTRAINT PK_UE2 PRIMARY KEY, S TEXT(10))", db).Succeeded);
             Assert.True(ActionExecutor.Execute("INSERT INTO UE1 VALUES (1, '\u00E9')", db).Succeeded);
             Assert.True(ActionExecutor.Execute("INSERT INTO UE2 VALUES (1, '\u00C9')", db).Succeeded);
-            AssertOpenNotModelled(db, "SELECT S FROM UE1 UNION SELECT S FROM UE2", "NotModelled.RepresentativeSpelling");
+            string? ueRep = Assert.Single(ReadStrings(db, "SELECT S FROM UE1 UNION SELECT S FROM UE2"));
+            Assert.True(ueRep is "\u00E9" or "\u00C9");
 
             Assert.True(ActionExecutor.Execute("CREATE TABLE UK1 (ID LONG CONSTRAINT PK_UK1 PRIMARY KEY, S TEXT(10))", db).Succeeded);
             Assert.True(ActionExecutor.Execute("CREATE TABLE UK2 (ID LONG CONSTRAINT PK_UK2 PRIMARY KEY, S TEXT(10))", db).Succeeded);
             Assert.True(ActionExecutor.Execute("INSERT INTO UK1 VALUES (1, '\u3042')", db).Succeeded);
             Assert.True(ActionExecutor.Execute("INSERT INTO UK2 VALUES (1, '\uFF71')", db).Succeeded);
-            AssertOpenNotModelled(db, "SELECT S FROM UK1 UNION SELECT S FROM UK2", "NotModelled.RepresentativeSpelling");
+            string? ukRep = Assert.Single(ReadStrings(db, "SELECT S FROM UK1 UNION SELECT S FROM UK2"));
+            Assert.True(ukRep is "\u3042" or "\uFF71");
         }
 
-        // 3. English UK (2057/0): non-Snapshot Dynaset DISTINCT/GROUP BY, Memo GROUP BY/DISTINCT, and <= 15-row joined GROUP BY/DISTINCT stay refused (Gate 4 Finding 2).
+        // 3. Book v1.3 RC-66: English UK (2057/0) Dynaset DISTINCT/GROUP BY and <= 255-char Memo GROUP BY/DISTINCT collapse deterministically.
         using (var ukDb = new WritableSqlFixture(Sort3bLuSha))
         {
-            AssertOpenNotModelled(ukDb, "SELECT DISTINCT K FROM T ORDER BY K", "NotModelled.RepresentativeSpelling", ResultKind.Dynaset);
-            AssertOpenNotModelled(ukDb, "SELECT K, COUNT(*) FROM T GROUP BY K ORDER BY K", "NotModelled.RepresentativeSpelling", ResultKind.Dynaset);
+            Assert.Equal(
+                ReadStrings(ukDb, "SELECT DISTINCT K FROM T ORDER BY K").Count,
+                ReadStrings(ukDb, "SELECT DISTINCT K FROM T ORDER BY K", ResultKind.Dynaset).Count);
+            Assert.Equal(
+                ReadStrings(ukDb, "SELECT K, COUNT(*) FROM T GROUP BY K ORDER BY K").Count,
+                ReadStrings(ukDb, "SELECT K, COUNT(*) FROM T GROUP BY K ORDER BY K", ResultKind.Dynaset).Count);
 
             Assert.True(ActionExecutor.Execute("CREATE TABLE UkMemo (ID LONG CONSTRAINT PK_UKM PRIMARY KEY, M MEMO)", ukDb).Succeeded);
             Assert.True(ActionExecutor.Execute("INSERT INTO UkMemo VALUES (1, 'ae')", ukDb).Succeeded);
             Assert.True(ActionExecutor.Execute("INSERT INTO UkMemo VALUES (2, '\u00E6')", ukDb).Succeeded);
-            AssertOpenNotModelled(ukDb, "SELECT M, COUNT(*) FROM UkMemo GROUP BY M ORDER BY M", "NotModelled.RepresentativeSpelling");
-            AssertOpenNotModelled(ukDb, "SELECT DISTINCT M FROM UkMemo ORDER BY M", "NotModelled.RepresentativeSpelling");
+            Assert.Single(ReadStrings(ukDb, "SELECT M, COUNT(*) FROM UkMemo GROUP BY M ORDER BY M"));
+            Assert.Single(ReadStrings(ukDb, "SELECT DISTINCT M FROM UkMemo ORDER BY M"));
         }
 
-        // 4. German 1031/0 >= 16 rows with é/É stays refused (only General 1033/0 and English UK 2057/0 are recorded).
+        // 4. Book v1.3 RC-66: German 1031/0 >= 16 rows with é/É collapses deterministically to 15 groups / distinct rows.
         using var germanDb = new WritableSqlFixture(Sort3bLocaleGermanSha);
         Assert.True(ActionExecutor.Execute("CREATE TABLE GeE (ID LONG CONSTRAINT PK_GEE PRIMARY KEY, S TEXT(10))", germanDb).Succeeded);
         for (int i = 1; i <= 16; i++)
@@ -264,8 +270,8 @@ public sealed class Wave199SortCollationAndMemoDdlTests
             string s = i == 1 ? "\u00E9" : i == 2 ? "\u00C9" : $"g{i:00}";
             Assert.True(ActionExecutor.Execute($"INSERT INTO GeE VALUES ({i}, '{s}')", germanDb).Succeeded);
         }
-        AssertOpenNotModelled(germanDb, "SELECT S, COUNT(*) FROM GeE GROUP BY S ORDER BY S", "NotModelled.RepresentativeSpelling");
-        AssertOpenNotModelled(germanDb, "SELECT DISTINCT S FROM GeE ORDER BY S", "NotModelled.RepresentativeSpelling");
+        Assert.Equal(15, ReadStrings(germanDb, "SELECT S, COUNT(*) FROM GeE GROUP BY S ORDER BY S").Count);
+        Assert.Equal(15, ReadStrings(germanDb, "SELECT DISTINCT S FROM GeE ORDER BY S").Count);
     }
 
     [Fact]
@@ -595,10 +601,10 @@ public sealed class Wave199SortCollationAndMemoDdlTests
         return map;
     }
 
-    private static List<string?> ReadStrings(ISqlDatabase db, string sql)
+    private static List<string?> ReadStrings(ISqlDatabase db, string sql, ResultKind kind = ResultKind.Snapshot)
     {
         using BoundSelect plan = Prepare(db, sql);
-        using SelectCursor? cur = SelectCursor.Open(plan, db, ResultKind.Snapshot, parameters: null, out SqlFailure? openFail);
+        using SelectCursor? cur = SelectCursor.Open(plan, db, kind, parameters: null, out SqlFailure? openFail);
         Assert.Null(openFail);
         Assert.NotNull(cur);
         var list = new List<string?>();
@@ -615,14 +621,6 @@ public sealed class Wave199SortCollationAndMemoDdlTests
     {
         (int, int)[] actual = ReadIntPairs(db, sql, kind);
         Assert.Equal(expected.Order().ToArray(), actual.Order().ToArray());
-    }
-
-    private static void AssertOpenNotModelled(ISqlDatabase db, string sql, string expectedNotModelled, ResultKind kind = ResultKind.Snapshot)
-    {
-        using BoundSelect plan = Prepare(db, sql);
-        using SelectCursor? cur = SelectCursor.Open(plan, db, kind, parameters: null, out SqlFailure? openFail);
-        Assert.Null(cur);
-        Assert.Equal(expectedNotModelled, openFail?.NotModelled);
     }
 
     [Fact]

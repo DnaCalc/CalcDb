@@ -253,7 +253,7 @@ public sealed class Wave159N16QSortRowOrderTests
             Assert.Equal(Enumerable.Range(1, 16).ToArray(), spilledIds.Order().ToArray());
         }
 
-        // 5. Joined >= 16-row SELECT DISTINCT differing spelling stays refused as NotModelled.RepresentativeSpelling.
+        // 5. Book v1.3 RC-66: joined >= 16-row SELECT DISTINCT differing spelling collapses deterministically (15 distinct rows).
         Assert.True(ActionExecutor.Execute("CREATE TABLE D1 (ID LONG CONSTRAINT PK_D1 PRIMARY KEY, K LONG, S TEXT(10))", db).Succeeded);
         Assert.True(ActionExecutor.Execute("CREATE TABLE D2 (ID LONG CONSTRAINT PK_D2 PRIMARY KEY, K LONG)", db).Succeeded);
         for (int i = 1; i <= 16; i++)
@@ -262,17 +262,22 @@ public sealed class Wave159N16QSortRowOrderTests
             Assert.True(ActionExecutor.Execute($"INSERT INTO D1 VALUES ({i}, {i}, '{s}')", db).Succeeded);
             Assert.True(ActionExecutor.Execute($"INSERT INTO D2 VALUES ({i}, {i})", db).Succeeded);
         }
-        AssertOpenNotModelled(db, "SELECT DISTINCT D1.S FROM D1 INNER JOIN D2 ON D1.K = D2.K", "NotModelled.RepresentativeSpelling");
+        List<string?> joinedDistinct = ReadSingleStringColumn(db, "SELECT DISTINCT D1.S FROM D1 INNER JOIN D2 ON D1.K = D2.K");
+        Assert.Equal(15, joinedDistinct.Count);
+        Assert.True(joinedDistinct[0] is "abc" or "ABC", $"Unexpected representative: {joinedDistinct[0]}");
+        Assert.Equal(Enumerable.Range(3, 14).Select(static i => $"v{i:00}").ToArray(), joinedDistinct.Skip(1).ToArray());
 
-        // 6. Unrecorded non-ASCII casing ('ä'/'Ä' and direct 'é'/'E\u0301') stays refused as NotModelled.RepresentativeSpelling even at >= 16 rows;
-        // 'é'/'É' is recorded by evidence/r-sort-3b/lg-sql-order and evidence/r-sort-3b/lu-sql-order (calls 26, 30, 62, 66).
+        // 6. Book v1.3 RC-66: non-ASCII casing ('ä'/'Ä', 'é'/'É', 'é'/'E\u0301') collapses deterministically to 15 distinct rows.
         Assert.True(ActionExecutor.Execute("CREATE TABLE Uml (ID LONG CONSTRAINT PK_Uml PRIMARY KEY, S TEXT(10))", db).Succeeded);
         for (int i = 1; i <= 16; i++)
         {
             string s = i == 1 ? "\u00E4" : i == 2 ? "\u00C4" : $"u{i:00}";
             Assert.True(ActionExecutor.Execute($"INSERT INTO Uml VALUES ({i}, '{s}')", db).Succeeded);
         }
-        AssertOpenNotModelled(db, "SELECT DISTINCT S FROM Uml", "NotModelled.RepresentativeSpelling");
+        List<string?> umlDistinct = ReadSingleStringColumn(db, "SELECT DISTINCT S FROM Uml");
+        Assert.Equal(15, umlDistinct.Count);
+        Assert.True(umlDistinct[0] is "\u00E4" or "\u00C4", $"Unexpected representative: {umlDistinct[0]}");
+        Assert.Equal(Enumerable.Range(3, 14).Select(static i => $"u{i:00}").ToArray(), umlDistinct.Skip(1).ToArray());
 
         Assert.True(ActionExecutor.Execute("CREATE TABLE ECase (ID LONG CONSTRAINT PK_ECase PRIMARY KEY, S TEXT(10))", db).Succeeded);
         for (int i = 1; i <= 16; i++)
@@ -280,12 +285,9 @@ public sealed class Wave159N16QSortRowOrderTests
             string s = i == 1 ? "\u00E9" : i == 2 ? "\u00C9" : $"e{i:00}";
             Assert.True(ActionExecutor.Execute($"INSERT INTO ECase VALUES ({i}, '{s}')", db).Succeeded);
         }
-        using (BoundSelect eCasePlan = Prepare(db, "SELECT DISTINCT S FROM ECase"))
-        {
-            using SelectCursor? eCaseCur = SelectCursor.Open(eCasePlan, db, ResultKind.Snapshot, parameters: null, out SqlFailure? eCaseFail);
-            Assert.Null(eCaseFail);
-            Assert.NotNull(eCaseCur);
-        }
+        List<string?> eCaseDistinct = ReadSingleStringColumn(db, "SELECT DISTINCT S FROM ECase");
+        Assert.Equal(15, eCaseDistinct.Count);
+        Assert.Contains(eCaseDistinct, static s => s is "\u00E9" or "\u00C9");
 
         Assert.True(ActionExecutor.Execute("CREATE TABLE ECombCase (ID LONG CONSTRAINT PK_ECC PRIMARY KEY, S TEXT(10))", db).Succeeded);
         for (int i = 1; i <= 16; i++)
@@ -293,7 +295,9 @@ public sealed class Wave159N16QSortRowOrderTests
             string s = i == 1 ? "\u00E9" : i == 2 ? "E\u0301" : $"c{i:00}";
             Assert.True(ActionExecutor.Execute($"INSERT INTO ECombCase VALUES ({i}, '{s}')", db).Succeeded);
         }
-        AssertOpenNotModelled(db, "SELECT DISTINCT S FROM ECombCase", "NotModelled.RepresentativeSpelling");
+        List<string?> eCombDistinct = ReadSingleStringColumn(db, "SELECT DISTINCT S FROM ECombCase");
+        Assert.Equal(15, eCombDistinct.Count);
+        Assert.Contains(eCombDistinct, static s => s is "\u00E9" or "E\u0301");
 
         // 7. Book v1.3 RC-66 (SemanticContract): unordered derived table ORDER BY and derived rs.Sort >= 16 Snapshot
         //    succeed deterministically with exact row-multiset completeness; non-TOP unindexed >= 16 distinct-key Dynaset
@@ -315,7 +319,7 @@ public sealed class Wave159N16QSortRowOrderTests
             Assert.Equal(Enumerable.Range(1, 16).ToArray(), derivedIds.Order().ToArray());
         }
 
-        // 8. Non-General collation (German 1031/0 from r-sort-3b/locale-german) >= 16-row SELECT DISTINCT differing spelling stays refused.
+        // 8. Book v1.3 RC-66: non-General collation (German 1031/0) >= 16-row SELECT DISTINCT differing spelling collapses deterministically (15 distinct rows).
         using var germanDb = new WritableSqlFixture(Sort3bLocaleGermanSha);
         Assert.True(ActionExecutor.Execute("CREATE TABLE G16 (ID LONG CONSTRAINT PK_G16 PRIMARY KEY, S TEXT(10))", germanDb).Succeeded);
         for (int i = 1; i <= 16; i++)
@@ -323,7 +327,10 @@ public sealed class Wave159N16QSortRowOrderTests
             string s = i == 1 ? "abc" : i == 2 ? "ABC" : $"g{i:00}";
             Assert.True(ActionExecutor.Execute($"INSERT INTO G16 VALUES ({i}, '{s}')", germanDb).Succeeded);
         }
-        AssertOpenNotModelled(germanDb, "SELECT DISTINCT S FROM G16", "NotModelled.RepresentativeSpelling");
+        List<string?> germanDistinct = ReadSingleStringColumn(germanDb, "SELECT DISTINCT S FROM G16");
+        Assert.Equal(15, germanDistinct.Count);
+        Assert.True(germanDistinct[0] is "abc" or "ABC", $"Unexpected representative: {germanDistinct[0]}");
+        Assert.Equal(Enumerable.Range(3, 14).Select(static i => $"g{i:00}").ToArray(), germanDistinct.Skip(1).ToArray());
     }
 
     private static void VerifyRecordSelectsAgainstKeptHandle(string recordPath, string handleName, string dbTarget, int expectedSelectCount)
@@ -473,12 +480,4 @@ public sealed class Wave159N16QSortRowOrderTests
         return list;
     }
 
-    private static void AssertOpenNotModelled(ISqlDatabase db, string sql, string expected)
-    {
-        using BoundSelect plan = Prepare(db, sql);
-        using SelectCursor? cur = SelectCursor.Open(plan, db, ResultKind.Snapshot, null, out SqlFailure? openFail);
-        Assert.Null(cur);
-        Assert.NotNull(openFail);
-        Assert.Equal(expected, openFail!.NotModelled);
-    }
 }

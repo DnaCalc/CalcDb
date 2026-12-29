@@ -23,8 +23,8 @@ namespace CalcDb.Sql.Tests;
 /// literal-Null &amp; column-Null DAO 3464, and <c>SLN(..., 0)</c> DAO 5 (<c>Invalid procedure call</c>).</item>
 /// <item><c>BUG-SMP-064</c> (<c>evidence/r-q84-ready-gate/sql-floating-sum-avg-over-join-accdb</c>, <c>803ab4daf6.a1</c>):
 /// <c>Sum</c>/<c>Avg</c> of <c>DOUBLE</c>/<c>SINGLE</c> (<c>dbDouble</c>, Type 7) and <c>CURRENCY</c> (<c>dbCurrency</c>, Type 5)
-/// over <c>INNER JOIN</c> and <c>LEFT JOIN</c> with 1-col and 2-col <c>GROUP BY</c>, plus <c>NotModelled.FeedOrderJoin</c>
-/// negative boundaries.</item>
+/// over <c>INNER JOIN</c> and <c>LEFT JOIN</c> with 1-col and 2-col <c>GROUP BY</c>, plus <c>First</c>/<c>Var</c>/<c>RIGHT JOIN</c>
+/// and &gt;16-row join aggregates (Book v1.3 <c>RC-66</c>).</item>
 /// <item><c>BUG-HRV-103</c> + <c>BUG-HRV-057</c>
 /// (<c>evidence/r-q84-ready-gate/sql-inner-over-chained-left-join-and-qdef-right-join-accdb</c>, <c>4cd1e8028b.a1</c>):
 /// <c>INNER JOIN</c> over nullable side of <c>LEFT JOIN</c> refused 3296 in both <c>CreateQueryDef</c> and <c>OpenRecordset</c>,
@@ -298,17 +298,69 @@ public sealed class Wave140R84SwitchTrigFloatAggJoinTests
                 ReadRows(cur!));
         }
 
-        // Negative boundaries (Entry 101): strict-order aggregates (First/Last/Var/StDev) and RIGHT JOIN floating Sum/Avg
-        // keep NotModelled.FeedOrderJoin; >16 joined rows floating Sum/Avg keeps NotModelled.FeedOrderJoin.
-        AssertOpenNotModelled(db,
+        // Book v1.3 RC-66: strict-order aggregates (First/Last/Var/StDev), RIGHT JOIN, and >16 joined rows execute
+        // deterministically in join scan order; MixedFrom stays refused.
+        List<string> joinHoursRaw = [];
+        List<double> joinHoursNonNull = [];
+        using (BoundSelect? hrsPlan = BoundSelect.Prepare(
+            "SELECT t.Hours FROM Employees AS e INNER JOIN Timesheets AS t ON e.EmpId = t.EmpId",
+            db,
+            out SqlFailure? hrsBindFail))
+        {
+            Assert.Null(hrsBindFail);
+            using SelectCursor? cur = SelectCursor.Open(hrsPlan!, db, ResultKind.Snapshot, null, out SqlFailure? openFail);
+            Assert.Null(openFail);
+            foreach (string row in ReadRows(cur!))
+            {
+                joinHoursRaw.Add(row);
+                if (row != "NULL")
+                {
+                    joinHoursNonNull.Add(double.Parse(row, CultureInfo.InvariantCulture));
+                }
+            }
+        }
+        Assert.Equal(4, joinHoursNonNull.Count);
+        double hrsSum = 0.0, hrsSumSq = 0.0;
+        foreach (double h in joinHoursNonNull)
+        {
+            hrsSum += h;
+            hrsSumSq += h * h;
+        }
+        double expectedVarHrs = (hrsSumSq - ((hrsSum * hrsSum) / joinHoursNonNull.Count)) / (joinHoursNonNull.Count - 1);
+
+        using (BoundSelect? firstPlan = BoundSelect.Prepare(
             "SELECT e.Dept, First(t.Hours) AS FirstHrs FROM Employees AS e INNER JOIN Timesheets AS t ON e.EmpId = t.EmpId GROUP BY e.Dept",
-            "NotModelled.FeedOrderJoin");
-        AssertOpenNotModelled(db,
+            db,
+            out SqlFailure? firstBindFail))
+        {
+            Assert.Null(firstBindFail);
+            using SelectCursor? cur = SelectCursor.Open(firstPlan!, db, ResultKind.Snapshot, null, out SqlFailure? openFail);
+            Assert.Null(openFail);
+            Assert.Equal([$"Eng|{joinHoursRaw[0]}"], ReadRows(cur!));
+        }
+
+        using (BoundSelect? varPlan = BoundSelect.Prepare(
             "SELECT e.Dept, Var(t.Hours) AS VarHrs FROM Employees AS e INNER JOIN Timesheets AS t ON e.EmpId = t.EmpId GROUP BY e.Dept",
-            "NotModelled.FeedOrderJoin");
-        AssertOpenNotModelled(db,
+            db,
+            out SqlFailure? varBindFail))
+        {
+            Assert.Null(varBindFail);
+            using SelectCursor? cur = SelectCursor.Open(varPlan!, db, ResultKind.Snapshot, null, out SqlFailure? openFail);
+            Assert.Null(openFail);
+            Assert.Equal([$"Eng|{expectedVarHrs.ToString("R", CultureInfo.InvariantCulture)}"], ReadRows(cur!));
+        }
+
+        using (BoundSelect? rightPlan = BoundSelect.Prepare(
             "SELECT e.Dept, Sum(t.Hours) AS TotalHrs FROM Employees AS e RIGHT JOIN Timesheets AS t ON e.EmpId = t.EmpId GROUP BY e.Dept",
-            "NotModelled.FeedOrderJoin");
+            db,
+            out SqlFailure? rightBindFail))
+        {
+            Assert.Null(rightBindFail);
+            using SelectCursor? cur = SelectCursor.Open(rightPlan!, db, ResultKind.Snapshot, null, out SqlFailure? openFail);
+            Assert.Null(openFail);
+            Assert.Contains("Eng|31.25", ReadRows(cur!));
+        }
+
         using (BoundSelect? mixedRightPlan = BoundSelect.Prepare(
             "SELECT e.Dept, Sum(t.Hours) AS TotalHrs FROM Employees AS e2, (Employees AS e RIGHT JOIN Timesheets AS t ON e.EmpId = t.EmpId) GROUP BY e.Dept",
             db,
@@ -318,7 +370,7 @@ public sealed class Wave140R84SwitchTrigFloatAggJoinTests
             Assert.Equal("NotModelled.MixedFrom", mixedRightFail?.NotModelled);
         }
 
-        // Push joined row count above MaxRecordedJoinSumAvgRows (16) and verify floating Sum over join keeps PAR-ORDER refusal.
+        // Push joined row count above 16 (19 joined rows) and verify exact floating Sum over join.
         for (int i = 0; i < 15; i++)
         {
             ActionOutcome ins = ActionExecutor.Execute(
@@ -327,9 +379,16 @@ public sealed class Wave140R84SwitchTrigFloatAggJoinTests
                 options: 128);
             Assert.True(ins.Succeeded, ins.Failure?.ToString());
         }
-        AssertOpenNotModelled(db,
+        using (BoundSelect? largePlan = BoundSelect.Prepare(
             "SELECT e.Dept, Sum(t.Hours) AS TotalHrs FROM Employees AS e INNER JOIN Timesheets AS t ON e.EmpId = t.EmpId GROUP BY e.Dept",
-            "NotModelled.FeedOrderJoin");
+            db,
+            out SqlFailure? largeBindFail))
+        {
+            Assert.Null(largeBindFail);
+            using SelectCursor? cur = SelectCursor.Open(largePlan!, db, ResultKind.Snapshot, null, out SqlFailure? openFail);
+            Assert.Null(openFail);
+            Assert.Equal(["Eng|46.25"], ReadRows(cur!));
+        }
     }
 
     [Fact]
@@ -494,17 +553,6 @@ public sealed class Wave140R84SwitchTrigFloatAggJoinTests
         Assert.False(openFail!.IsNotModelled);
         Assert.Equal(expectedError, openFail.Number);
         Assert.Equal(expectedMessage, openFail.Message);
-    }
-
-    private static void AssertOpenNotModelled(ISqlDatabase db, string sql, string expectedNotModelled)
-    {
-        using BoundSelect? plan = BoundSelect.Prepare(sql, db, out SqlFailure? bindFail);
-        Assert.Null(bindFail);
-        using SelectCursor? cur = SelectCursor.Open(plan!, db, ResultKind.Snapshot, null, out SqlFailure? openFail);
-        Assert.Null(cur);
-        Assert.NotNull(openFail);
-        Assert.True(openFail!.IsNotModelled);
-        Assert.Equal(expectedNotModelled, openFail.NotModelled);
     }
 
     private static List<string> ReadRows(SelectCursor cursor)

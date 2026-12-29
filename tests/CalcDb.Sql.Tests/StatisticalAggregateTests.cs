@@ -264,7 +264,7 @@ public sealed class StatisticalAggregateTests
     /// unindexed FL, indexed GROUP BY (FLI, call 15: physical scan order already holds the rotated row order),
     /// derived bare-column <c>ORDER BY</c> over FL (calls 25..55: ACE elides the inner <c>ORDER BY</c> and scans
     /// FL in physical order), and plain FO match bit-for-bit; non-elided derived tables with <c>TOP</c> +
-    /// <c>ORDER BY</c> refuse cleanly with <c>NotModelled.FeedOrderDerived</c>.
+    /// <c>ORDER BY</c> execute deterministically in derived order (Book v1.3 RC-66).
     /// </summary>
     [Fact]
     public void Double_large_and_routes_match_and_guard_unrecorded_feed_orders()
@@ -339,7 +339,30 @@ public sealed class StatisticalAggregateTests
             AssertDoubleExact(cur, 4, 198984290546117.9);
         }
 
-        AssertOpenNotModelled(db, "SELECT Var(d) AS v FROM (SELECT TOP 10 d FROM FL WHERE g = 2 ORDER BY d DESC)", "NotModelled.FeedOrderDerived");
+        // Book v1.3 RC-66: derived TOP 10 with ORDER BY feeding Var(d) executes deterministically in derived order.
+        var top10 = new List<double>();
+        using (BoundSelect innerPlan = Prepare(db, "SELECT TOP 10 d FROM FL WHERE g = 2 ORDER BY d DESC"))
+        using (SelectCursor innerCur = OpenSnapshot(db, innerPlan))
+        {
+            while (!innerCur.Eof)
+            {
+                top10.Add(ReadVariant(innerCur, 0).Double);
+                innerCur.MoveNext();
+            }
+        }
+        Assert.Equal(4097, top10.Count);
+        double sum = 0.0, sumSq = 0.0;
+        foreach (double x in top10)
+        {
+            sum += x;
+            sumSq += x * x;
+        }
+        double expectedTop10Var = (sumSq - ((sum * sum) / top10.Count)) / (top10.Count - 1);
+        using (BoundSelect plan = Prepare(db, "SELECT Var(d) AS v FROM (SELECT TOP 10 d FROM FL WHERE g = 2 ORDER BY d DESC)"))
+        using (SelectCursor cur = OpenSnapshot(db, plan))
+        {
+            AssertDoubleExact(cur, 0, expectedTop10Var);
+        }
     }
 
     /// <summary>
@@ -605,12 +628,4 @@ public sealed class StatisticalAggregateTests
         Assert.Equal(number, failure!.Number);
     }
 
-    private static void AssertOpenNotModelled(SqlFixture db, string sql, string expectedNotModelled)
-    {
-        using BoundSelect plan = Prepare(db, sql);
-        using SelectCursor? cur = SelectCursor.Open(plan, db, ResultKind.Snapshot, out SqlFailure? failure);
-        Assert.Null(cur);
-        Assert.NotNull(failure);
-        Assert.Equal(expectedNotModelled, failure!.NotModelled);
-    }
 }

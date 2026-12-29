@@ -208,9 +208,32 @@ public sealed unsafe class Wave86SqlUnionMemoTxnTests
             AssertDoubleExact(foldDb, $"SELECT Sum(d) AS s FROM (SELECT d FROM FL WHERE g = 3 ORDER BY {orderBy})", 0.0);
         }
 
-        // Unprobed neighbours: derived subquery with TOP + ORDER BY or outer GROUP BY keep NotModelled.FeedOrderDerived.
-        AssertOpenNotModelled(db, "SELECT First(d) AS f FROM (SELECT TOP 2 d FROM AG WHERE g = 9 ORDER BY id DESC)", "NotModelled.FeedOrderDerived");
-        AssertOpenNotModelled(db, "SELECT g, First(d) AS f FROM (SELECT g, d FROM AG ORDER BY id DESC) GROUP BY g", "NotModelled.FeedOrderDerived");
+        // Book v1.3 RC-66: derived subquery with TOP + ORDER BY or outer GROUP BY executes deterministically in derived order.
+        string?[] innerTop2 = ReadSingleColumnText(db, Prepare(db, "SELECT TOP 2 d FROM AG WHERE g = 9 ORDER BY id DESC"));
+        Assert.Equal(2, innerTop2.Length);
+        Assert.Equal(innerTop2[0], Assert.Single(ReadSingleColumnText(db, Prepare(db, "SELECT First(d) AS f FROM (SELECT TOP 2 d FROM AG WHERE g = 9 ORDER BY id DESC)"))));
+
+        var expectedFirstByGroup = new SortedDictionary<int, string?>();
+        using (BoundSelect innerAll = Prepare(db, "SELECT g, d FROM AG ORDER BY id DESC"))
+        using (SelectCursor innerCur = OpenSnapshot(db, innerAll))
+        {
+            for (MoveOutcome m = innerCur.MoveFirst(); m == MoveOutcome.Moved; m = innerCur.MoveNext())
+            {
+                int g = int.Parse(ReadFormatted(innerCur, 0)!, System.Globalization.CultureInfo.InvariantCulture);
+                string? d = ReadFormatted(innerCur, 1);
+                expectedFirstByGroup.TryAdd(g, d);
+            }
+        }
+        using (BoundSelect grpDerived = Prepare(db, "SELECT g, First(d) AS f FROM (SELECT g, d FROM AG ORDER BY id DESC) GROUP BY g"))
+        using (SelectCursor cur = OpenSnapshot(db, grpDerived))
+        {
+            var actual = new List<(int G, string? First)>();
+            for (MoveOutcome m = cur.MoveFirst(); m == MoveOutcome.Moved; m = cur.MoveNext())
+            {
+                actual.Add((int.Parse(ReadFormatted(cur, 0)!, System.Globalization.CultureInfo.InvariantCulture), ReadFormatted(cur, 1)));
+            }
+            Assert.Equal(expectedFirstByGroup.Select(static kv => (kv.Key, kv.Value)).ToArray(), actual.ToArray());
+        }
 
         // evidence/r-sql-1/j-on-variants (df5ed6b170.a1 jo5 #46 & jo6 #56):
         // LEFT JOIN WHERE CLng(L.name) > 0 fails ACE 3464 at OpenRecordset; WHERE R.qty > Null returns 0 rows.

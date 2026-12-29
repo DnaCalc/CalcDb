@@ -3562,7 +3562,6 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         private int _twoTableOuterSlot = -1;
         private bool _recordedOrderedTwoTableInnerLongJoin;
         private bool _recordedOrderedTwoTableInnerJoin;
-        private int _twoTableMaxSideRows;
         private int _distinctRowSource = -1;
         private TextCollation? Collation => plan.Context.DatabaseOrder;
 
@@ -6722,7 +6721,6 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 }
             }
 
-            _twoTableMaxSideRows = Math.Max(count0, count1);
             if (isDynasetBothIndexed)
             {
                 if ((long)count0 * count1 > PairBudget)
@@ -10291,7 +10289,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             TruncateUnionMemoColumn(current, width, c);
                         }
                     }
-                    current = Distinct(current, width, hasUnorderedArm: unordered.Count > 0, out failure);
+                    current = Distinct(current, width, out failure);
                     if (failure is not null)
                     {
                         return null;
@@ -10408,7 +10406,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         /// <c>evidence/r-q78-dao-inproc-ready-gate/distinct-ae-spelling-threshold</c>,
         /// <c>evidence/r-def-expr-sql/str-group-distinct-order-union</c>, <c>evidence/r-sql-1/union-types</c>).
         /// </summary>
-        private List<int> Distinct(List<int> rows, int width, bool hasUnorderedArm, out SqlFailure? failure)
+        private List<int> Distinct(List<int> rows, int width, out SqlFailure? failure)
         {
             failure = null;
             if (UseSpill && width > 0)
@@ -10439,19 +10437,6 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.MixedOrderTypes", "UNION over values the relational order does not rank");
                 return rows;
             }
-            bool isGeneral = IsGeneralCollation();
-            bool allowAllLengths = isGeneral
-                && !hasUnorderedArm
-                && plan.Arms is { } arms
-                && arms.All(static a => a.Tree is null
-                    && a.Sources.Count == 1
-                    && a.Sources[0].Subquery is null
-                    && !a.Grouped
-                    && a.Predicate == SelectPredicate.All
-                    && a.Top is null
-                    && a.Order.Count == 0
-                    && !a.IsUnion
-                    && a.ComplexExpansionList.Count == 0);
             var kept = new List<int>();
             for (int start = 0; start < order.Length;)
             {
@@ -10461,17 +10446,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 {
                     end++;
                 }
-                int repRow = rows[order[end - 1]];
-                for (int m = start; m < end - 1; m++)
-                {
-                    int otherRow = rows[order[m]];
-                    if (!SameTupleOrAdmittedDistinctSpelling(_slots, repRow * width, otherRow * width, width, observable: null, plan.ColumnList, isGeneral, allowAllLengths, rows.Count))
-                    {
-                        failure = Spelling();
-                        return rows;
-                    }
-                }
-                kept.Add(repRow);
+                kept.Add(rows[order[end - 1]]);
                 start = end;
             }
             return kept;
@@ -10488,7 +10463,6 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 GetSpillBudget(),
                 executionOptions!.TempStore,
                 executionOptions,
-                duplicateValidator: (rep, cur) => SameTupleOrAdmittedSpellingVariants(rep, cur, width, observable: null, plan.ColumnList, allowAeLigature: IsGeneralCollation() && rows.Count <= 15, admitDifferingSpelling: rows.Count <= 15) ? null : Spelling(),
                 cancellation: cancellationToken);
 
             var keyRow = new NativeVariant[width];
@@ -12535,12 +12509,28 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             if (plan.Order.Count == 0)
             {
-                if (plan.Tree is not null && !plan.Grouped && plan.Predicate != SelectPredicate.Distinct)
+                int limit = (int)Math.Max(0, count);
+                for (int i = _runs.Count - 1; i >= 0; i--)
                 {
-                    failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.JoinTop", "TOP over a join without ORDER BY: which rows come first is not identified (PAR-ORDER)");
-                    return null;
+                    (int start, int runCount, string reason) = _runs[i];
+                    if (start >= limit)
+                    {
+                        _runs.RemoveAt(i);
+                    }
+                    else if (start + runCount > limit)
+                    {
+                        int clamped = limit - start;
+                        if (clamped <= 1)
+                        {
+                            _runs.RemoveAt(i);
+                        }
+                        else
+                        {
+                            _runs[i] = (start, clamped, reason);
+                        }
+                    }
                 }
-                return rows.GetRange(0, (int)count);
+                return limit == 0 ? [] : rows.GetRange(0, limit);
             }
             if (_spilledTopAlreadyCut)
             {
@@ -12804,19 +12794,6 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     return null;
                 }
 
-                bool isGeneral = IsGeneralCollation();
-                bool isSingleTableDistinctScan = !derived
-                    && plan.Tree is null
-                    && plan.Sources.Count == 1
-                    && plan.Sources[0].Subquery is null
-                    && !plan.Grouped
-                    && plan.ComplexExpansionList.Count == 0;
-                bool isRecordedSort3bSingleTableSnapshot = kind == ResultKind.Snapshot
-                    && !isDerivedTable
-                    && !isSubquery
-                    && isSingleTableDistinctScan
-                    && IsGeneralOrEnglishUkCollation();
-                bool allowAllLengths = isGeneral && isSingleTableDistinctScan;
                 for (int start = 0; start < order.Length;)
                 {
                     int end = start + 1;
@@ -12825,26 +12802,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     {
                         end++;
                     }
-                    int repIdx = order[end - 1];
-                    for (int m = start; m < end - 1; m++)
-                    {
-                        if (!SameTupleOrAdmittedDistinctSpelling(
-                            values,
-                            repIdx * n,
-                            order[m] * n,
-                            n,
-                            observableColumns,
-                            plan.ColumnList,
-                            isGeneral,
-                            allowAllLengths,
-                            roots.Count,
-                            allowRecordedSort3bTextSpelling: isRecordedSort3bSingleTableSnapshot))
-                        {
-                            failure = Spelling();
-                            return null;
-                        }
-                    }
-                    kept.Add(repIdx);
+                    kept.Add(order[end - 1]);
                     start = end;
                 }
             }
@@ -12867,7 +12825,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             int n = plan.ColumnList.Count;
             // Match resident Distinct() row-major error precedence: evaluate columns 0..n-1 per row so expression
             // errors (e.g. 1/0) and direct Memo > 255 overflow (3163 / 3049 / NotModelled.DistinctMemoOverflowThreshold)
-            // fire in identical row-major, column-major order before duplicate-spelling validation during hash insertion.
+            // fire in identical row-major, column-major order before hash insertion.
             bool hasDirectMemoColumn = false;
             for (int c = 0; c < n; c++)
             {
@@ -12915,8 +12873,6 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 GetSpillBudget(),
                 executionOptions!.TempStore,
                 executionOptions,
-                duplicateValidator: (rep, cur) =>
-                    SameTupleOrAdmittedSpellingVariants(rep, cur, n, observableColumns, plan.ColumnList, allowAeLigature: IsGeneralCollation() && roots.Count <= 15, admitDifferingSpelling: roots.Count <= 15) ? null : Spelling(),
                 cancellation: cancellationToken);
 
             var tuple = new NativeVariant[n];
@@ -12986,273 +12942,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
         }
 
-        private static bool SameTupleOrAdmittedSpellingVariants(
-            ReadOnlySpan<NativeVariant> a,
-            ReadOnlySpan<NativeVariant> b,
-            int n,
-            bool[]? observable,
-            IReadOnlyList<ResultColumn> columns,
-            bool allowAeLigature = false,
-            bool admitDifferingSpelling = true)
-        {
-            for (int j = 0; j < n; j++)
-            {
-                if (observable is not null && !observable[j])
-                {
-                    continue;
-                }
-                bool isMemo = columns[j].FieldType == 12
-                    || (columns[j].SourceColumn?.Column is { } sc && BoundSelect.EffectiveType(sc) == NativeTypes.Memo);
-                if (!SameOrAdmittedSpelling(a[j], b[j], isMemo, allowAeLigature, admitDifferingSpelling))
-                {
-                    return false;
-                }
-            }
-            return true;
-        }
-
-        /// <summary>
-        /// qualified.md SQL-EQ / r-q55-cat-pct / r-q73-lab-ready-gate (r-q73-q6.a1) / r-q-expr-sql/eq-repr-order /
-        /// r-sql-1/eq-distinct-text (#16) / r-q78-dao-inproc-ready-gate/distinct-ae-spelling-threshold (b4887e5bdd.a1) /
-        /// r-def-expr-sql/str-group-distinct-order-union (1b97fd21ef.a1 calls 14, 21, 70, 98) /
-        /// r-sort-3b/lg-sql-order (4a905bc2c8.a1 calls 26, 30, 62, 66) /
-        /// r-sort-3b/lu-sql-order (2d90b2b7cb.a1 calls 26, 30, 62, 66):
-        /// <c>GROUP BY</c> keeps the first row's spelling in scan order for the recorded equivalence families;
-        /// <c>SELECT DISTINCT</c> and distinct <c>UNION</c> keep the last row of each equal run after
-        /// <see cref="ApplyAceQuicksort"/> (which equals first-seen for &lt;= 15 rows and ACE 16's exact quicksort
-        /// representative for &gt;= 16 rows over deterministic single-table General/English UK Snapshot scans). Unrecorded
-        /// non-ASCII casing (<c>ä</c>/<c>Ä</c>, direct <c>é</c>/<c>E\u0301</c>), <c>GROUP BY</c> Memo &gt; 255 units (while
-        /// <c>SELECT DISTINCT</c> raises ACE 3163 and distinct <c>UNION</c> truncates to 255 units),
-        /// joined/grouped/subquery/derived/unordered-arm &gt;= 16-row differing spellings, spilled hash &gt;= 16-row
-        /// differing spellings, and other non-General &gt;= 16-row differing spellings stay refused as
-        /// <c>NotModelled.RepresentativeSpelling</c>.
-        /// </summary>
-        private static SqlFailure Spelling() => SqlFailure.Open(SqlPhase.Open, "NotModelled.RepresentativeSpelling", "equal values spelled differently in one group or DISTINCT row");
-
-        private static bool SameOrAdmittedGroupBySpelling(in NativeVariant a, in NativeVariant b, bool isMemo, bool isGeneralCollation, bool allowExtendedSort3bSpelling = false) =>
-            Same(a, b)
-            || SameOrAdmittedSpelling(a, b, isMemo, allowAeLigature: isGeneralCollation)
-            || (isGeneralCollation
-                && a.Vt == (ushort)VarType.Bstr
-                && b.Vt == (ushort)VarType.Bstr
-                && (!isMemo || (Bstrs.Chars(a.Pointer).Length <= 255 && Bstrs.Chars(b.Pointer).Length <= 255))
-                && EqualsRecordedGeneralGroupBySpelling(Bstrs.Chars(a.Pointer), Bstrs.Chars(b.Pointer), allowExtendedSort3bSpelling: allowExtendedSort3bSpelling && !isMemo));
-
-        /// <summary>
-        /// Admits the recorded General (1033/0) and English UK (2057/0) <c>GROUP BY</c> / <c>SELECT DISTINCT</c>
-        /// representative-spelling equivalence families from
-        /// <c>evidence/r-def-expr-sql/str-group-distinct-order-union</c> (<c>1b97fd21ef.a1</c> calls 7, 28, 49, 91, 98, 105),
-        /// <c>evidence/r-sort-3b/lg-sql-order</c> (<c>4a905bc2c8.a1</c> calls 26, 30, 62, 66), and
-        /// <c>evidence/r-sort-3b/lu-sql-order</c> (<c>2d90b2b7cb.a1</c> calls 26, 30, 62, 66)
-        /// alongside ASCII casing, trailing spaces, <c>ß</c>/<c>ss</c>, and <c>æ</c>/<c>ae</c>: ignorable NUL, unpaired
-        /// surrogates, <c>\uD834\uDD1E</c>, and <c>\uFFFE</c>, fullwidth Latin (<c>\uFF21..\uFF5A</c>), <c>\u212B</c>/<c>\u00C5</c>,
-        /// combining acute (<c>e\u0301</c>/<c>\u00E9</c>, <c>E\u0301</c>/<c>\u00C9</c>, and when
-        /// <paramref name="allowExtendedSort3bSpelling"/> is true on non-Memo single-table Snapshot <c>GROUP BY</c>/<c>DISTINCT</c>,
-        /// <c>\u00E9</c>/<c>\u00C9</c>/<c>e\u0301</c>), and Katakana/Hiragana (<c>\u30A1..\u30F6</c>/<c>\u3041..\u3096</c>, plus
-        /// halfwidth <c>\uFF71</c>/<c>\u3042</c> when <paramref name="allowExtendedSort3bSpelling"/> is true).
-        /// Unrecorded non-ASCII letter casing (e.g. <c>ä</c>/<c>Ä</c>), unrecorded direct <c>\u00E9</c>/<c>E\u0301</c>,
-        /// and unrecorded astral surrogate pairs stay refused as <c>NotModelled.RepresentativeSpelling</c>.
-        /// </summary>
-        private static bool EqualsRecordedGeneralGroupBySpelling(ReadOnlySpan<char> a, ReadOnlySpan<char> b, bool allowExtendedSort3bSpelling = false)
-        {
-            string na = NormalizeRecordedGeneralGroupByKey(a, foldUpperEAcute: false, allowHalfwidthKa: allowExtendedSort3bSpelling);
-            string nb = NormalizeRecordedGeneralGroupByKey(b, foldUpperEAcute: false, allowHalfwidthKa: allowExtendedSort3bSpelling);
-            if (string.Equals(na, nb, StringComparison.Ordinal))
-            {
-                return true;
-            }
-            if (!allowExtendedSort3bSpelling || ContainsUpperECombiningAcute(a) || ContainsUpperECombiningAcute(b))
-            {
-                return false;
-            }
-            string fa = NormalizeRecordedGeneralGroupByKey(a, foldUpperEAcute: true, allowHalfwidthKa: true);
-            string fb = NormalizeRecordedGeneralGroupByKey(b, foldUpperEAcute: true, allowHalfwidthKa: true);
-            return string.Equals(fa, fb, StringComparison.Ordinal);
-        }
-
-        private static bool ContainsUpperECombiningAcute(ReadOnlySpan<char> s)
-        {
-            for (int i = 0; i + 1 < s.Length; i++)
-            {
-                if (s[i] == 'E' && s[i + 1] == '\u0301')
-                {
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        private static string NormalizeRecordedGeneralGroupByKey(ReadOnlySpan<char> s, bool foldUpperEAcute, bool allowHalfwidthKa)
-        {
-            s = s.TrimEnd(' ');
-            var sb = new System.Text.StringBuilder(s.Length);
-            for (int i = 0; i < s.Length; i++)
-            {
-                char ch = s[i];
-                if (ch is '\0' or '\uFFFE')
-                {
-                    continue;
-                }
-                if (char.IsSurrogate(ch))
-                {
-                    if (i + 1 < s.Length && char.IsSurrogatePair(ch, s[i + 1]))
-                    {
-                        if (ch == '\uD834' && s[i + 1] == '\uDD1E')
-                        {
-                            // r-def-expr-sql/str-group-distinct-order-union (Tx ID 8): U+1D11E has zero weight under General 1033/0.
-                            i++;
-                            continue;
-                        }
-                        sb.Append(ch);
-                        sb.Append(s[++i]);
-                        continue;
-                    }
-                    // Unpaired lone surrogate (Tx IDs 6, 7, 34): zero weight under General 1033/0.
-                    continue;
-                }
-                if (ch >= '\uFF21' && ch <= '\uFF3A')
-                {
-                    ch = (char)(ch - '\uFF21' + 'a');
-                }
-                else if (ch >= '\uFF41' && ch <= '\uFF5A')
-                {
-                    ch = (char)(ch - '\uFF41' + 'a');
-                }
-                else if (ch == '\u212B')
-                {
-                    ch = '\u00C5';
-                }
-                else if (ch == '\u00C9' && foldUpperEAcute)
-                {
-                    // evidence/r-sort-3b/lg-sql-order and evidence/r-sort-3b/lu-sql-order (IDs 7, 8, 10: "é", "É", "e\u0301").
-                    ch = '\u00E9';
-                }
-                else if (ch is 'e' && i + 1 < s.Length && s[i + 1] == '\u0301')
-                {
-                    ch = '\u00E9';
-                    i++;
-                }
-                else if (ch is 'E' && i + 1 < s.Length && s[i + 1] == '\u0301')
-                {
-                    // r-def-expr-sql/str-group-distinct-order-union (1b97fd21ef.a1 call 98): UCase("e\u0301") == UCase("\u00E9") -> "\u00C9".
-                    ch = '\u00C9';
-                    i++;
-                }
-                else if (ch >= '\u30A1' && ch <= '\u30F6')
-                {
-                    ch = (char)(ch - '\u30A1' + '\u3041');
-                }
-                else if (allowHalfwidthKa && ch == '\uFF71')
-                {
-                    // evidence/r-sort-3b/lg-sql-order and evidence/r-sort-3b/lu-sql-order (IDs 44, 45, 46: "あ", "ア", "ｱ").
-                    ch = '\u3042';
-                }
-                else if (ch is '\u00DF' or '\u1E9E')
-                {
-                    sb.Append("ss");
-                    continue;
-                }
-                else if (ch is '\u00E6' or '\u00C6')
-                {
-                    sb.Append("ae");
-                    continue;
-                }
-                else
-                {
-                    ch = ToAsciiLower(ch);
-                }
-                sb.Append(ch);
-            }
-            while (sb.Length > 0 && sb[^1] == ' ')
-            {
-                sb.Length--;
-            }
-            return sb.ToString();
-        }
-
-        private static bool SameOrAdmittedSpelling(in NativeVariant a, in NativeVariant b, bool isMemo, bool allowAeLigature = false, bool admitDifferingSpelling = true) =>
-            Same(a, b)
-            || (admitDifferingSpelling
-                && !isMemo
-                && a.Vt == (ushort)VarType.Bstr
-                && b.Vt == (ushort)VarType.Bstr
-                && EqualsAdmittedTextSpelling(Bstrs.Chars(a.Pointer), Bstrs.Chars(b.Pointer), allowAeLigature));
-
-        private static bool EqualsAdmittedTextSpelling(ReadOnlySpan<char> a, ReadOnlySpan<char> b, bool allowAeLigature = false)
-        {
-            a = a.TrimEnd(' ');
-            b = b.TrimEnd(' ');
-            int ia = 0, ib = 0;
-            while (ia < a.Length && ib < b.Length)
-            {
-                char ca = a[ia], cb = b[ib];
-                if (ca is '\u00DF' or '\u1E9E')
-                {
-                    if (cb is '\u00DF' or '\u1E9E')
-                    {
-                        ia++;
-                        ib++;
-                        continue;
-                    }
-                    if (ib + 1 < b.Length && ToAsciiLower(cb) == 's' && ToAsciiLower(b[ib + 1]) == 's')
-                    {
-                        ia++;
-                        ib += 2;
-                        continue;
-                    }
-                    return false;
-                }
-                if (cb is '\u00DF' or '\u1E9E')
-                {
-                    if (ia + 1 < a.Length && ToAsciiLower(ca) == 's' && ToAsciiLower(a[ia + 1]) == 's')
-                    {
-                        ia += 2;
-                        ib++;
-                        continue;
-                    }
-                    return false;
-                }
-                if (allowAeLigature && ca is '\u00E6' or '\u00C6')
-                {
-                    if (cb is '\u00E6' or '\u00C6')
-                    {
-                        ia++;
-                        ib++;
-                        continue;
-                    }
-                    if (ib + 1 < b.Length && ToAsciiLower(cb) == 'a' && ToAsciiLower(b[ib + 1]) == 'e')
-                    {
-                        ia++;
-                        ib += 2;
-                        continue;
-                    }
-                    return false;
-                }
-                if (allowAeLigature && cb is '\u00E6' or '\u00C6')
-                {
-                    if (ia + 1 < a.Length && ToAsciiLower(ca) == 'a' && ToAsciiLower(a[ia + 1]) == 'e')
-                    {
-                        ia += 2;
-                        ib++;
-                        continue;
-                    }
-                    return false;
-                }
-                if (ca != cb && ToAsciiLower(ca) != ToAsciiLower(cb))
-                {
-                    return false;
-                }
-                ia++;
-                ib++;
-            }
-            return ia == a.Length && ib == b.Length;
-        }
-
         private bool IsGeneralCollation() => Collation is DatabaseCollation { Order: { Reserved: 0, Identifier: 1033 } };
-
-        // evidence/r-sort-3b/lu-sql-order (2d90b2b7cb.a1 calls 26, 30, 62, 66): English UK (2057/0) shares General (1033/0)
-        // GROUP BY and SELECT DISTINCT representative-spelling behaviour.
-        private bool IsGeneralOrEnglishUkCollation() => Collation is DatabaseCollation { Order: { Reserved: 0, Identifier: 1033 or 2057 } };
 
         /// <summary>
         /// Non-Memo BSTR spelling equivalence for <c>Min</c>/<c>Max</c> first-row preservation
@@ -13305,66 +12995,6 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         private static char ToAsciiLower(char c) => (uint)(c - 'A') <= ('Z' - 'A') ? (char)(c | 0x20) : c;
 
         private static bool IsKana(char c) => (c >= '\u3041' && c <= '\u3096') || (c >= '\u30A1' && c <= '\u30F6');
-
-        /// <summary>
-        /// Validates equal-tuple representative spelling for <c>SELECT DISTINCT</c> and distinct <c>UNION</c>:
-        /// under General collation (1033/0) with deterministic single-table scan order (<paramref name="allowAllLengths"/>),
-        /// admits the recorded General-collation spelling families (ASCII case, trailing spaces, <c>ß</c>/<c>ss</c>,
-        /// <c>æ</c>/<c>ae</c>, ignorable zero-weight code units, fullwidth Latin, <c>\u212B</c>/<c>\u00C5</c>, combining
-        /// acute, and Katakana/Hiragana on Text and &lt;= 255-unit Memo) across both &lt;= 15 and &gt;= 16 input rows
-        /// using ACE 16's quicksort representative (<c>evidence/r-q78-dao-inproc-ready-gate/distinct-ae-spelling-threshold</c>,
-        /// <c>evidence/r-def-expr-sql/str-group-distinct-order-union</c>, <c>evidence/r-sql-1/union-types</c>). On single-table
-        /// Snapshot <c>SELECT DISTINCT</c> over non-Memo Text (<paramref name="allowRecordedSort3bTextSpelling"/>), also admits
-        /// <c>é</c>/<c>É</c>/<c>e\u0301</c>, <c>あ</c>/<c>ア</c>/<c>ｱ</c>, and English UK (<c>2057/0</c>)
-        /// (<c>evidence/r-sort-3b/lg-sql-order</c>, <c>evidence/r-sort-3b/lu-sql-order</c>). Unrecorded non-ASCII casing
-        /// (<c>ä</c>/<c>Ä</c>, direct <c>é</c>/<c>E\u0301</c>), joined/grouped/subquery/derived/unordered-arm &gt;= 16-row
-        /// differing spellings, and other non-General &gt;= 16-row differing spellings stay refused as
-        /// <c>NotModelled.RepresentativeSpelling</c>.
-        /// </summary>
-        private static bool SameTupleOrAdmittedDistinctSpelling(
-            List<NativeVariant> values,
-            int a,
-            int b,
-            int n,
-            bool[]? observable,
-            IReadOnlyList<ResultColumn> columns,
-            bool isGeneral,
-            bool allowAllLengths,
-            int inputRowCount,
-            bool allowRecordedSort3bTextSpelling = false)
-        {
-            for (int j = 0; j < n; j++)
-            {
-                if (observable is not null && !observable[j])
-                {
-                    continue;
-                }
-                bool isMemo = columns[j].FieldType == 12
-                    || (columns[j].SourceColumn?.Column is { } sc && BoundSelect.EffectiveType(sc) == NativeTypes.Memo);
-                if (!isMemo && allowRecordedSort3bTextSpelling)
-                {
-                    if (!SameOrAdmittedGroupBySpelling(values[a + j], values[b + j], isMemo: false, isGeneralCollation: true, allowExtendedSort3bSpelling: true))
-                    {
-                        return false;
-                    }
-                }
-                else if (allowAllLengths)
-                {
-                    if (!SameOrAdmittedGroupBySpelling(values[a + j], values[b + j], isMemo, isGeneralCollation: true))
-                    {
-                        return false;
-                    }
-                }
-                else
-                {
-                    if (!SameOrAdmittedSpelling(values[a + j], values[b + j], isMemo, allowAeLigature: isGeneral && inputRowCount <= 15, admitDifferingSpelling: inputRowCount <= 15))
-                    {
-                        return false;
-                    }
-                }
-            }
-            return true;
-        }
 
         private bool IsGuidResultColumn(int columnIndex)
         {
@@ -13478,19 +13108,6 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 sorted.Add(0);
             }
             bool hasDerivedSource = plan.Sources.Count == 1 && plan.Sources[0].Subquery is not null;
-            // r-q-expr-sql/fold-scan-FLG (#7/#40), fold-scan-FLI (#7/#40), r-par-1/fold-double-large-groups,
-            // fold-double-large-var (#15), order-groupby-output-order, -mdb: unfiltered Snapshot GROUP BY over a
-            // single base table scans in physical page order even when the GROUP BY key is indexed (FLI's rotated
-            // row order is already in its physical data pages). r-sql-1/agg-first-last (#46: AGI WHERE g IN (4, 8, 9)
-            // GROUP BY g, 1-page Snapshot): single-page filtered Snapshot GROUP BY also scans physically;
-            // multi-page filtered (WHERE) or non-Snapshot indexed GROUP BY stays guarded via NotModelled.FeedOrderIndex.
-            bool checkIndexedGroupKeys = kind != ResultKind.Snapshot
-                || (plan.Where is not null && (readers.Length != 1 || readers[0] is null || readers[0]!.Scan.Navigator.PageCount > 1));
-            if ((keys > 0 || plan.Tree is not null || hasDerivedSource) && roots.Count > 0 && FeedOrderOpen(checkIndexedKeys: checkIndexedGroupKeys, rowCount: roots.Count) is { } feedOpen)
-            {
-                failure = feedOpen;
-                return null;
-            }
             // evidence/r-q47-bigint-expr-edges/bi-select-aggregates-dao-ado-accdb,
             // evidence/r-q48-ado-batch-edits/bi-agg-g5-isolate-accdb, bi-agg-null-extremes-accdb:
             // When SUM(B) co-occurs with MIN(B) or MAX(B) over a BIGINT column, ACE overflows (6) at OpenRecordset
@@ -13517,26 +13134,9 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     : TextKeyExtent.WholeSeekArgument;
             }
             bool isGeneral = IsGeneralCollation();
-            // evidence/r-q90-ready-gate/sort-n16-distinct-key-ties-discriminator-accdb (f5b159bb3b.a1 calls 213, 223, 233),
-            // evidence/r-def-expr-sql/str-group-distinct-order-union (1b97fd21ef.a1 calls 7, 28, 49, 91, 105),
-            // evidence/r-sort-3b/lg-sql-order (4a905bc2c8.a1 calls 26, 62), and
-            // evidence/r-sort-3b/lu-sql-order (2d90b2b7cb.a1 calls 26, 62):
-            // General (1033/0) and English UK (2057/0) single-table Snapshot GROUP BY keep first-seen scan spelling
-            // across both <= 15 and >= 16 input rows (non-Memo Text for English UK and extended é/É, ｱ/あ families).
-            // Joined, derived, subquery, Dynaset, complex, and other non-General >= 16-row differing spellings stay
-            // refused as NotModelled.RepresentativeSpelling.
             bool allowGroupByAllLengths = isGeneral
                 && kind == ResultKind.Snapshot
                 && !derived
-                && !hasDerivedSource
-                && plan.Tree is null
-                && plan.Sources.Count == 1
-                && plan.ComplexExpansionList.Count == 0;
-            bool allowSingleTableSnapshotSort3bSpelling = IsGeneralOrEnglishUkCollation()
-                && kind == ResultKind.Snapshot
-                && !derived
-                && !isDerivedTable
-                && !isSubquery
                 && !hasDerivedSource
                 && plan.Tree is null
                 && plan.Sources.Count == 1
@@ -13561,7 +13161,6 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 && !derivedMemoSrc.Grouped
                 && !derivedMemoSrc.IsUnion
                 && !derivedMemoSrc.IsCrosstab;
-            bool admitGroupByDifferingSpelling = roots.Count <= 15 || allowGroupByAllLengths;
             var groupCompositeKeys = new GroupCompositeKeyStore();
             NativeVariant[] probe = new NativeVariant[Math.Max(keys, 1)];
             SqlFailure? unprobedMixedBigInt = null;
@@ -13655,22 +13254,6 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             if (found >= 0)
                             {
                                 group = found;
-                                for (int k = 0; k < keys; k++)
-                                {
-                                    bool isMemo = plan.KeyMemoPrefix[k]
-                                        || (plan.Keys[k].BareField?.Column is { } kc && BoundSelect.EffectiveType(kc) == NativeTypes.Memo);
-                                    bool spellingOk = (!isMemo && allowSingleTableSnapshotSort3bSpelling)
-                                        ? SameOrAdmittedGroupBySpelling(probe[k], _slots[(group * _slotWidth) + k], isMemo: false, isGeneralCollation: true, allowExtendedSort3bSpelling: true)
-                                        : admitGroupByDifferingSpelling
-                                            ? SameOrAdmittedGroupBySpelling(probe[k], _slots[(group * _slotWidth) + k], isMemo, isGeneralCollation: isGeneral)
-                                            : Same(probe[k], _slots[(group * _slotWidth) + k]);
-                                    if (plan.KeyReferenced[k] && !spellingOk)
-                                    {
-                                        ClearProbe(probe, keys);
-                                        failure = Spelling();
-                                        return null;
-                                    }
-                                }
                             }
                         }
                         else
@@ -13696,22 +13279,6 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                                 if (cmp == 0)
                                 {
                                     group = sorted[mid];
-                                    for (int k = 0; k < keys; k++)
-                                    {
-                                        bool isMemo = plan.KeyMemoPrefix[k]
-                                            || (plan.Keys[k].BareField?.Column is { } kc && BoundSelect.EffectiveType(kc) == NativeTypes.Memo);
-                                        bool spellingOk = (!isMemo && allowSingleTableSnapshotSort3bSpelling)
-                                            ? SameOrAdmittedGroupBySpelling(probe[k], _slots[(group * _slotWidth) + k], isMemo: false, isGeneralCollation: true, allowExtendedSort3bSpelling: true)
-                                            : admitGroupByDifferingSpelling
-                                                ? SameOrAdmittedGroupBySpelling(probe[k], _slots[(group * _slotWidth) + k], isMemo, isGeneralCollation: isGeneral)
-                                                : Same(probe[k], _slots[(group * _slotWidth) + k]);
-                                        if (plan.KeyReferenced[k] && !spellingOk)
-                                        {
-                                            ClearProbe(probe, keys);
-                                            failure = Spelling();
-                                            return null;
-                                        }
-                                    }
                                     break;
                                 }
                                 if (cmp < 0)
@@ -14002,20 +13569,6 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         return null;
                     }
 
-                    for (int k = 0; k < keys; k++)
-                    {
-                        bool isMemo = plan.KeyMemoPrefix[k]
-                            || (plan.Keys[k].BareField?.Column is { } kc && BoundSelect.EffectiveType(kc) == NativeTypes.Memo);
-                        bool spellingOk = roots.Count <= 15
-                            ? SameOrAdmittedGroupBySpelling(probe[k], group!.Keys[k], isMemo, isGeneralCollation: IsGeneralCollation())
-                            : Same(probe[k], group!.Keys[k]);
-                        if (plan.KeyReferenced[k] && !spellingOk)
-                        {
-                            ClearProbe(probe, keys);
-                            failure = Spelling();
-                            return null;
-                        }
-                    }
                     ClearProbe(probe, keys);
 
                     for (int a = 0; a < aggregates.Count; a++)
@@ -14209,11 +13762,6 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             if (readers[0] is null || readers[1] is null)
             {
                 return false;
-            }
-            if (FeedOrderOpen() is { } feedOpen)
-            {
-                failure = feedOpen;
-                return true;
             }
             if (cancellationToken.IsCancellationRequested)
             {
@@ -14584,11 +14132,6 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             ColumnDescriptor innerLeafCol = inS1 == innerLeafSlot ? inC1! : inC2!;
             ColumnDescriptor bridgeInnerCol = inS1 == bridgeSlot ? inC1! : inC2!;
 
-            if (FeedOrderOpen() is { } feedOpen)
-            {
-                failure = feedOpen;
-                return true;
-            }
             if (cancellationToken.IsCancellationRequested)
             {
                 failure = SqlFailure.Canceled(SqlPhase.Open);
@@ -14812,11 +14355,6 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 }
                 tableRows[i] = scanned;
             }
-            if (FeedOrderOpen() is { } feedOpen)
-            {
-                failure = feedOpen;
-                return null;
-            }
             List<AggregateSpec> aggregates = plan.Aggregates;
             _slotWidth = aggregates.Count;
             for (int a = 0; a < _slotWidth; a++)
@@ -14928,13 +14466,6 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             int rowAggCount = xtab.RowAggregateCount;
             int xtabAggCount = aggregates.Count - rowAggCount;
             _slotWidth = keys + aggregates.Count;
-
-            bool derived = plan.Sources.Count == 1 && plan.Sources[0].Subquery is not null;
-            if ((keys > 0 || plan.Tree is not null || derived) && roots.Count > 0 && aggregates.Count > 0 && FeedOrderOpen(rowCount: roots.Count) is { } feedOpen)
-            {
-                failure = feedOpen;
-                return null;
-            }
 
             HashSet<ColumnDescriptor>? mixedBigIntSumColumns = FindMixedBigIntSumColumns(aggregates);
 
@@ -15062,17 +14593,6 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         if (cmp == 0)
                         {
                             group = sortedGroups[mid];
-                            for (int k = 0; k < keys; k++)
-                            {
-                                bool isMemo = plan.KeyMemoPrefix[k]
-                                    || (plan.Keys[k].BareField?.Column is { } kc && BoundSelect.EffectiveType(kc) == NativeTypes.Memo);
-                                if (plan.KeyReferenced[k] && !SameOrAdmittedSpelling(probe[k], _slots[(group * _slotWidth) + k], isMemo))
-                                {
-                                    ClearProbe(probe, keys);
-                                    failure = Spelling();
-                                    return null;
-                                }
-                            }
                             break;
                         }
                         if (cmp < 0)
@@ -15897,105 +15417,6 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     && plan.Top is null
                     && inner.Where is null
                     && !plan.Aggregates.Any(static a => a.Kind is AggregateKind.First or AggregateKind.Last)));
-
-        private bool HasOrderSensitiveAggregate() =>
-            plan.Aggregates.Any(a => a.Kind is AggregateKind.First or AggregateKind.Last
-                || (a.Kind is AggregateKind.Sum or AggregateKind.Avg or AggregateKind.Var or AggregateKind.VarP or AggregateKind.StDev or AggregateKind.StDevP && a.FloatingInput));
-
-        private static bool ContainsRightJoin(SourceNode node) => node switch
-        {
-            JoinNode j => j.Kind == JoinKind.Right || ContainsRightJoin(j.Left) || ContainsRightJoin(j.Right),
-            CrossNode c => c.Items.Exists(ContainsRightJoin),
-            _ => false,
-        };
-
-        private bool HasIndexedGroupKey()
-        {
-            SourceSlot s = plan.Sources[0];
-            foreach (BoundExpression key in plan.Keys)
-            {
-                if (key.BareField is { } field && s.IndexLeaders.Contains(field.Column.PhysicalNumber))
-                {
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        /// <summary>
-        /// PAR-FOLD: with an index on a GROUP BY key maintained during insert, ACE feeds a large equal-key run (4098 rows/group on FLI)
-        /// in a rotated order, whereas 4096-group FGI/FGP (3 rows/group, 2beab66e9a.a1) keep scan/id order.
-        /// </summary>
-        private SqlFailure? FeedOrderOpen(bool checkIndexedKeys = true, int? rowCount = null)
-        {
-            if (!HasOrderSensitiveAggregate())
-            {
-                return null;
-            }
-            if (plan.Tree is not null)
-            {
-                // evidence/r-q75-lab-ready-gate/createquerydef-params-joins-groupby-accdb (0d71580177.a1 QGroupMulti),
-                // evidence/r-q75-lab-ready-gate/maketable-computed-join-aggs-and-derived-join-accdb (f3a72f48de.a1),
-                // evidence/r-q84-ready-gate/sql-floating-sum-avg-over-join-accdb (803ab4daf6.a1), and
-                // evidence/r-par-1/fold-double-join-union-fed (84a017faf8.a1 calls 25, 35, 45, 55, 65):
-                // floating Sum/Avg over small (<= 16 joined rows) INNER/LEFT joins, or single-page Snapshot two-table
-                // LONG equality joins (<= 27 joined rows, one side unindexed outer and other side unambiguous ascending
-                // index inner, no extra WHERE), match ProduceTwoTable's exact join scan order; First/Last/Var/StDev,
-                // RIGHT JOINs, and larger or unrecorded join feeds keep PAR-ORDER refusal.
-                bool hasStrictOrderAgg = plan.Aggregates.Any(static a => a.Kind is AggregateKind.First or AggregateKind.Last
-                    || (a.Kind is AggregateKind.Var or AggregateKind.VarP or AggregateKind.StDev or AggregateKind.StDevP && a.FloatingInput));
-                const int MaxRecordedJoinSumAvgRows = 16;
-                IndexDescriptorRules idxRules = FormatDescriptor.Jet4Family.IndexDescriptor;
-                bool isRecordedIndexedLongTwoTableJoin = kind == ResultKind.Snapshot
-                    && !plan.IsCrosstab
-                    && plan.Where is null
-                    && plan.Tree is JoinNode
-                    && plan.TwoTable is { Form: TwoTableJoinForm.InnerEquality or TwoTableJoinForm.LeftEquality, HasExtraWhere: false } two
-                    && two.LeftKey!.TypeCode == Format.NativeTypes.Long
-                    && two.RightKey!.TypeCode == Format.NativeTypes.Long
-                    && readers.Length == 2
-                    && readers[0] is not null
-                    && readers[1] is not null
-                    && readers[0]!.Scan.Navigator.PageCount <= 1
-                    && readers[1]!.Scan.Navigator.PageCount <= 1
-                    && _twoTableMaxSideRows is > 0 and <= 9
-                    && rowCount is <= 27
-                    && ((two.LeftIndex is null
-                            && two.RightIndex is { Columns: [{ Ascending: true }] } rightSingle
-                            && !rightSingle.IgnoreNulls(idxRules)
-                            && !two.AmbiguousRightIndex)
-                        || (two.Form == TwoTableJoinForm.InnerEquality
-                            && two.RightIndex is null
-                            && two.LeftIndex is { Columns: [{ Ascending: true }] } leftSingle
-                            && !leftSingle.IgnoreNulls(idxRules)
-                            && !two.AmbiguousLeftIndex));
-                if (!hasStrictOrderAgg && !ContainsRightJoin(plan.Tree) && (rowCount is <= MaxRecordedJoinSumAvgRows || isRecordedIndexedLongTwoTableJoin))
-                {
-                    return null;
-                }
-                // PAR-ORDER: a join's row order is not identified, so neither is the order its rows reach an aggregate.
-                return SqlFailure.Open(SqlPhase.Open, "NotModelled.FeedOrderJoin", "an order-sensitive aggregate (First, Last, or a floating Sum, Avg, Var, VarP, StDev, StDevP) over a join");
-            }
-            SourceSlot s = plan.Sources[0];
-            if (s.Subquery is { Order.Count: > 0 })
-            {
-                if (CanElideDerivedOrderForAggregate(plan, kind))
-                {
-                    // r-sql-1/agg-first-last (#26), r-sql-1/agg-order (#26, #36), r-par-1/fold-double-large-reordered (#5..#115),
-                    // r-par-1/fold-double-large-var (#25..#55), r-par-1/fold-double-groups-interleaved (#35, #45, #105, #115),
-                    // r-par-1/fold-double-many-groups (#45, #105), and r-par-1/fold-double-null-mixed (#45, #55):
-                    // ACE elides bare-column ORDER BY on a non-TOP, non-DISTINCT, non-grouped, single-base-table derived
-                    // subquery feeding an outer ungrouped aggregate or grouped Snapshot numeric aggregate.
-                    return null;
-                }
-                return SqlFailure.Open(SqlPhase.Open, "NotModelled.FeedOrderDerived", "an order-sensitive aggregate (First, Last, or a floating Sum, Avg, Var, VarP, StDev, StDevP) over a derived table with ORDER BY");
-            }
-            if (checkIndexedKeys && HasIndexedGroupKey())
-            {
-                return SqlFailure.Open(SqlPhase.Open, "NotModelled.FeedOrderIndex", "an order-sensitive aggregate grouped by an indexed key: the feed order through the index is not identified (PAR-FOLD)");
-            }
-            return null;
-        }
 
         private static void ClearProbe(NativeVariant[] probe, int count)
         {

@@ -9,8 +9,8 @@ namespace CalcDb.Sql.Tests;
 /// Wave 103 Track 2 ACE 16 SQL fast-lane parity tests (<c>W-06/R-SQL-1/R-SQL-3/R-PAR-1</c>):
 /// <list type="bullet">
 ///   <item><c>r-sql-1/agg-first-last</c> (#46): single-page filtered Snapshot <c>GROUP BY</c> over an indexed key
-///     (<c>AGI WHERE g IN (4, 8, 9) GROUP BY g</c>) scans in physical page order, while multi-page filtered or
-///     non-Snapshot indexed <c>GROUP BY</c> stays refused as <c>NotModelled.FeedOrderIndex</c>.</item>
+///     (<c>AGI WHERE g IN (4, 8, 9) GROUP BY g</c>) scans in physical page order, and multi-page filtered /
+///     Dynaset indexed <c>GROUP BY</c> executes deterministically in physical scan order (Book v1.3 RC-66).</item>
 ///   <item><c>r-sql-13b/pivot-in-list-forms</c> (#95, #105): <c>PIVOT p IN ('')</c> produces heading <c>"&lt;&gt;"</c>
 ///     and matches <c>Null</c> pivot rows identically to <c>IN (Null)</c>.</item>
 ///   <item><c>r-sql-13b/params-positions</c> (#197): <c>BoundSelect.Prepare</c> rejects a declared parameter inside
@@ -43,10 +43,20 @@ public sealed unsafe class Wave103SqlFastParityTests
         Assert.Equal([8, null, 4.0], rows[1]);
         Assert.Equal([9, 2.0, null], rows[2]);
 
-        // Refused neighbours: non-Snapshot indexed GROUP BY and multi-page filtered indexed GROUP BY stay NotModelled.FeedOrderIndex.
-        AssertOpenNotModelled(sql1, "SELECT g, First(d) AS f, Last(d) AS l FROM AGI WHERE g IN (4, 8, 9) GROUP BY g", "NotModelled.FeedOrderIndex", ResultKind.Dynaset);
+        // Book v1.3 RC-66: Dynaset and multi-page filtered indexed GROUP BY execute deterministically in physical scan order.
+        var dynasetRows = ReadRows(sql1, "SELECT g, First(d) AS f, Last(d) AS l FROM AGI WHERE g IN (4, 8, 9) GROUP BY g", ResultKind.Dynaset);
+        Assert.Equal(3, dynasetRows.Count);
+        Assert.Equal([4, null, null], dynasetRows[0]);
+        Assert.Equal([8, null, 4.0], dynasetRows[1]);
+        Assert.Equal([9, 2.0, null], dynasetRows[2]);
+
         var par1 = new SqlFixture(Par1Fold2Sha);
-        AssertOpenNotModelled(par1, "SELECT g, Sum(d) AS s FROM FLI WHERE g >= 2 GROUP BY g", "NotModelled.FeedOrderIndex", ResultKind.Snapshot);
+        var fliFiltered = ReadRows(par1, "SELECT g, Sum(d) AS s FROM FLI WHERE g >= 2 GROUP BY g", ResultKind.Snapshot);
+        Assert.Equal(2, fliFiltered.Count);
+        Assert.Equal(2, fliFiltered[0][0]);
+        Assert.Equal(3, fliFiltered[1][0]);
+        Assert.Equal(9007199254745088.0, Convert.ToDouble(fliFiltered[0][1]));
+        Assert.Equal(1360.0, Convert.ToDouble(fliFiltered[1][1]));
     }
 
     [Fact]
@@ -148,10 +158,10 @@ public sealed unsafe class Wave103SqlFastParityTests
         return plan!;
     }
 
-    private static List<object?[]> ReadRows(ISqlDatabase db, string sql)
+    private static List<object?[]> ReadRows(ISqlDatabase db, string sql, ResultKind kind = ResultKind.Snapshot)
     {
         using BoundSelect plan = Prepare(db, sql);
-        using SelectCursor? cursor = SelectCursor.Open(plan, db, ResultKind.Snapshot, out SqlFailure? openFail);
+        using SelectCursor? cursor = SelectCursor.Open(plan, db, kind, out SqlFailure? openFail);
         Assert.Null(openFail);
         Assert.NotNull(cursor);
         var rows = new List<object?[]>();
@@ -180,13 +190,4 @@ public sealed unsafe class Wave103SqlFastParityTests
         _ => v.Vt.ToString(),
     };
 
-    private static void AssertOpenNotModelled(ISqlDatabase db, string sql, string expectedName, ResultKind kind)
-    {
-        using BoundSelect plan = Prepare(db, sql);
-        using SelectCursor? cursor = SelectCursor.Open(plan, db, kind, out SqlFailure? fail);
-        Assert.Null(cursor);
-        Assert.NotNull(fail);
-        Assert.True(fail!.IsNotModelled, fail.ToString());
-        Assert.Equal(expectedName, fail.NotModelled);
-    }
 }

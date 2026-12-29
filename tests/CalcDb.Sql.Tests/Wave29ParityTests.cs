@@ -161,7 +161,7 @@ public sealed unsafe class Wave29ParityTests
             [null, "", " abc", "abc", "\u00E4bc", "abc\0x", "abc\0y", "\u00E6", "b", new string('p', 55) + "1", new string('p', 55) + "2"],
             distinctValues);
 
-        // Non-ASCII casing ('ä' vs 'Ä') has no record in r-q55-cat-pct/distinct-groupby-casing-rep-spelling and stays refused.
+        // Book v1.3 RC-66: non-ASCII casing ('ä' vs 'Ä') collapses deterministically without NotModelled.RepresentativeSpelling.
         const string emptyAccdbSha = "ea467b4c6d6472bc6819b0ddbe535612db76cc9d6bf2bf581d08f149c3765df8";
         using var umlautDb = new WritableSqlFixture(emptyAccdbSha);
         Assert.True(ActionExecutor.Execute("CREATE TABLE U (ID LONG CONSTRAINT PK_U PRIMARY KEY, K TEXT(20))", umlautDb).Succeeded);
@@ -169,13 +169,21 @@ public sealed unsafe class Wave29ParityTests
         Assert.True(ActionExecutor.Execute("INSERT INTO U VALUES (2, '\u00C4')", umlautDb).Succeeded);
         using BoundSelect uPlan = Prepare(umlautDb, "SELECT DISTINCT K FROM U");
         using SelectCursor? uCur = SelectCursor.Open(uPlan, umlautDb, ResultKind.Snapshot, out SqlFailure? uFail);
-        Assert.Null(uCur);
-        Assert.Equal("NotModelled.RepresentativeSpelling", uFail?.NotModelled);
+        Assert.Null(uFail);
+        Assert.NotNull(uCur);
+        Assert.Equal(MoveOutcome.Moved, uCur!.MoveFirst());
+        Assert.True(uCur.Read(0, out NativeVariant uVal, out _));
+        Assert.Equal("\u00E4", Bstrs.Chars(uVal.Pointer).ToString());
+        Assert.Equal(MoveOutcome.ReachedBoundary, uCur.MoveNext());
 
         using BoundSelect uAscPlan = Prepare(umlautDb, "SELECT COUNT(*) FROM U GROUP BY K ORDER BY AscW(K)");
         using SelectCursor? uAscCur = SelectCursor.Open(uAscPlan, umlautDb, ResultKind.Snapshot, out SqlFailure? uAscFail);
-        Assert.Null(uAscCur);
-        Assert.Equal("NotModelled.RepresentativeSpelling", uAscFail?.NotModelled);
+        Assert.Null(uAscFail);
+        Assert.NotNull(uAscCur);
+        Assert.Equal(MoveOutcome.Moved, uAscCur!.MoveFirst());
+        Assert.True(uAscCur.Read(0, out NativeVariant uCnt, out _));
+        Assert.Equal(2L, uCnt.Int64);
+        Assert.Equal(MoveOutcome.ReachedBoundary, uAscCur.MoveNext());
     }
 
     private static BoundSelect Prepare(ISqlDatabase db, string sql)

@@ -139,14 +139,18 @@ public sealed class Wave161Track2RparJoinsAndAdtgTests
     [Fact]
     public void Unrecorded_two_table_join_neighbours_stay_refused_as_NotModelled_RowOrder()
     {
-        // Book v1.3 RC-66 (SemanticContract): previously refused two-table join order neighbours now execute
-        // deterministically with exact row-multiset completeness, while NotModelled.JoinTop stays refused.
+        // Book v1.3 RC-66 (SemanticContract): previously refused two-table join order neighbours and TOP over join
+        // without ORDER BY now execute deterministically with exact row-multiset / prefix completeness.
         var orderDb = new SqlFixture(Par1OrderSha);
         AssertJoinMultisetMatchesOrdered(orderDb, "SELECT JL.id, JR.rid FROM JL INNER JOIN JR ON JL.k = JR.k WHERE JR.ins > 0", ResultKind.Snapshot);
         AssertJoinMultisetMatchesOrdered(orderDb, "SELECT JLI.id, JRI.rid FROM JLI INNER JOIN JRI ON JLI.k = JRI.k WHERE JRI.ins > 0", ResultKind.Snapshot);
         AssertJoinMultisetMatchesOrdered(orderDb, "SELECT JL.id, JR.rid FROM JL INNER JOIN JR ON JL.k = JR.k", ResultKind.ForwardOnly);
         AssertJoinMultisetMatchesOrdered(orderDb, "SELECT JL.id, JR.rid FROM JL INNER JOIN JR ON JL.k = JR.k", ResultKind.Dynaset);
-        AssertOpenNotModelled(orderDb, "SELECT TOP 5 JL.id, JR.rid FROM JL INNER JOIN JR ON JL.k = JR.k", "NotModelled.JoinTop");
+        List<(int?, int?)> fullOrderJoin = ReadNullableIntPairs(orderDb, "SELECT JL.id, JR.rid FROM JL INNER JOIN JR ON JL.k = JR.k", ResultKind.Snapshot, derived: false);
+        List<(int?, int?)> top5OrderJoin = ReadNullableIntPairs(orderDb, "SELECT TOP 5 JL.id, JR.rid FROM JL INNER JOIN JR ON JL.k = JR.k", ResultKind.Snapshot, derived: false);
+        Assert.Equal(5, top5OrderJoin.Count);
+        Assert.Equal(5, top5OrderJoin.Distinct().Count());
+        Assert.All(top5OrderJoin, pair => Assert.Contains(pair, fullOrderJoin));
         AssertJoinMultisetMatchesOrdered(orderDb, "SELECT DISTINCTROW JL.id, JR.rid FROM JL INNER JOIN JR ON JL.k = JR.k", ResultKind.Snapshot);
         AssertDerivedJoinSucceeds(orderDb, "SELECT JL.id, JR.rid FROM JL INNER JOIN JR ON JL.k = JR.k");
 
@@ -156,7 +160,8 @@ public sealed class Wave161Track2RparJoinsAndAdtgTests
         AssertJoinMultisetMatchesOrdered(errDb, "SELECT ER.id, SM.id FROM ER LEFT JOIN SM ON ER.id = SM.id WHERE ER.zm > 0", ResultKind.Snapshot);
         AssertJoinSucceeds(errDb, "SELECT SM.id, ER.id FROM SM LEFT JOIN ER ON SM.id = ER.id", ResultKind.Snapshot, expectedRows: 49);
         AssertJoinMultisetMatchesOrdered(orderDb, "SELECT OT2.pk, JL.id FROM OT2 LEFT JOIN JL ON OT2.pk = JL.id", ResultKind.Snapshot);
-        AssertOpenNotModelled(errDb, "SELECT TOP 5 ER.id, SM.id FROM ER INNER JOIN SM ON ER.id = SM.id", "NotModelled.JoinTop");
+        List<(int?, int?)> fullErrJoin = ReadNullableIntPairs(errDb, "SELECT ER.id, SM.id FROM ER INNER JOIN SM ON ER.id = SM.id", ResultKind.Snapshot, derived: false);
+        Assert.Equal(fullErrJoin.Take(5).ToList(), ReadNullableIntPairs(errDb, "SELECT TOP 5 ER.id, SM.id FROM ER INNER JOIN SM ON ER.id = SM.id", ResultKind.Snapshot, derived: false));
         AssertJoinSucceeds(errDb, "SELECT DISTINCTROW ER.id, SM.id FROM ER INNER JOIN SM ON ER.id = SM.id", ResultKind.Snapshot, expectedRows: 49);
         AssertJoinSucceeds(errDb, "SELECT ER.id, SM.id FROM ER INNER JOIN SM ON ER.id = SM.id", ResultKind.ForwardOnly, expectedRows: 49);
         AssertJoinSucceeds(errDb, "SELECT ER.id, SM.id FROM ER INNER JOIN SM ON ER.id = SM.id WHERE ER.zm > 0", ResultKind.Dynaset, expectedRows: 49);
@@ -323,15 +328,6 @@ public sealed class Wave161Track2RparJoinsAndAdtgTests
         Assert.Equal(
             expected.OrderBy(static p => p.Item1).ThenBy(static p => p.Item2).ToList(),
             actual.OrderBy(static p => p.Item1).ThenBy(static p => p.Item2).ToList());
-    }
-
-    private static void AssertOpenNotModelled(ISqlDatabase db, string sql, string expected)
-    {
-        using BoundSelect plan = Prepare(db, sql);
-        using SelectCursor? cur = SelectCursor.Open(plan, db, ResultKind.Snapshot, null, out SqlFailure? openFail);
-        Assert.Null(cur);
-        Assert.NotNull(openFail);
-        Assert.Equal(expected, openFail!.NotModelled);
     }
 
     private static void AssertJoinMultisetMatchesOrdered(ISqlDatabase db, string sql, ResultKind kind)

@@ -237,6 +237,104 @@ public sealed unsafe class Wave219OrderFreedomTests : IDisposable
         Ok(Method(db, "Close"));
     }
 
+    [Theory]
+    [InlineData(".accdb", DbVersion120)]
+    [InlineData(".mdb", DbVersion40)]
+    public void Holdings_indexed_double_sum_having_join_succeeds_across_dao_and_ado(string ext, int createOption)
+    {
+        string path = Path.Combine(_tempDir, $"holdings-randval{ext}");
+
+        DBEngineObject eng = CreateDaoEngine();
+        DatabaseObject seedDb = Recover<DatabaseObject>(Ok(Method(eng, "CreateDatabase", path, DbLangGeneral, createOption)));
+        Ok(Method(seedDb, "Execute", "CREATE TABLE Shareholders (Code TEXT(12) CONSTRAINT PK_Sh PRIMARY KEY, Name TEXT(60))", 128));
+        Ok(Method(seedDb, "Execute", "CREATE TABLE Holdings (HoldingID COUNTER CONSTRAINT PK_H PRIMARY KEY, ShareholderCode TEXT(12), [Date] DATETIME, RandValue DOUBLE, Remarks TEXT(120))", 128));
+        Ok(Method(seedDb, "Execute", "CREATE INDEX IX_H_Sh ON Holdings (ShareholderCode)", 128));
+
+        Ok(Method(seedDb, "Execute", "INSERT INTO Shareholders (Code, Name) VALUES ('SH001', 'Alpha Sovereign Fund')", 128));
+        Ok(Method(seedDb, "Execute", "INSERT INTO Shareholders (Code, Name) VALUES ('SH002', 'Beta Pension Trust')", 128));
+        Ok(Method(seedDb, "Execute", "INSERT INTO Shareholders (Code, Name) VALUES ('SH003', 'Gamma Retail Holdings')", 128));
+        Ok(Method(seedDb, "Execute", "INSERT INTO Shareholders (Code, Name) VALUES ('SH004', 'Delta Infrastructure Partners')", 128));
+
+        DispatchObject workspaces = Recover<DispatchObject>(Ok(Get(eng, "Workspaces")));
+        WorkspaceObject ws = Recover<WorkspaceObject>(Ok(Get(workspaces, "Item", 0)));
+        Ok(Method(ws, "BeginTrans"));
+        string pad = new('x', 80);
+        for (int i = 0; i < 40; i++)
+        {
+            Ok(Method(seedDb, "Execute", $"INSERT INTO Holdings (ShareholderCode, [Date], RandValue, Remarks) VALUES ('SH001', #27 Nov 2026#, 40000000.0, '{pad}')", 128));
+            Ok(Method(seedDb, "Execute", $"INSERT INTO Holdings (ShareholderCode, [Date], RandValue, Remarks) VALUES ('SH002', #27 Nov 2026#, 62500000.0, '{pad}')", 128));
+            Ok(Method(seedDb, "Execute", $"INSERT INTO Holdings (ShareholderCode, [Date], RandValue, Remarks) VALUES ('SH003', #27 Nov 2026#, 10000000.0, '{pad}')", 128));
+            Ok(Method(seedDb, "Execute", $"INSERT INTO Holdings (ShareholderCode, [Date], RandValue, Remarks) VALUES ('SH004', #27 Nov 2026#, 25000000.0, '{pad}')", 128));
+            Ok(Method(seedDb, "Execute", $"INSERT INTO Holdings (ShareholderCode, [Date], RandValue, Remarks) VALUES ('SH003', #26 Nov 2026#, 500000000.0, '{pad}')", 128));
+        }
+        Ok(Method(ws, "CommitTrans"));
+        Ok(Method(seedDb, "Close"));
+
+        const string sql =
+            """
+            SELECT     S.Name, H.MyRandValue
+            FROM (SELECT       H.ShareholderCode, SUM(H.RandValue) As MyRandValue
+                  FROM         Holdings As H
+                  WHERE        H.Date = #27 Nov 2026#
+                  GROUP BY     H.ShareholderCode
+                  HAVING       SUM(H.RandValue) >= 1000000000.000000) As H
+            INNER JOIN Shareholders As S
+                  ON H.ShareholderCode = S.Code
+            ORDER BY H.MyRandValue DESC
+            """;
+
+        (string Name, double Value)[] expected =
+        [
+            ("Beta Pension Trust", 2_500_000_000.0),
+            ("Alpha Sovereign Fund", 1_600_000_000.0),
+            ("Delta Infrastructure Partners", 1_000_000_000.0),
+        ];
+
+        // DAO Dynaset & Snapshot.
+        DatabaseObject daoDb = Recover<DatabaseObject>(Ok(Method(eng, "OpenDatabase", path, false, true)));
+        foreach (int openType in new[] { DbOpenDynaset, DbOpenSnapshot })
+        {
+            SelectRecordsetObject rs = Recover<SelectRecordsetObject>(Ok(Method(daoDb, "OpenRecordset", sql, openType)));
+            Assert.Equal(expected, DrainNameAndDouble(rs));
+            Ok(Method(rs, "Close"));
+        }
+        Ok(Method(daoDb, "Close"));
+
+        // ADO Recordset.
+        AdoConnectionObject cn = OpenAdoPath(path);
+        AdoRecordsetObject ars = CreateAdoRecordset();
+        Ok(Method(ars, "Open", sql, cn, 3, 1));
+        Assert.Equal(expected, DrainNameAndDouble(ars));
+        Ok(Method(ars, "Close"));
+        Ok(Method(cn, "Close"));
+    }
+
+    private (string Name, double Value)[] DrainNameAndDouble(DispatchObject rs)
+    {
+        DispatchObject fields = Recover<DispatchObject>(Ok(Get(rs, "Fields")));
+        DispatchObject fName = Recover<DispatchObject>(Ok(Get(fields, "Item", "Name")));
+        DispatchObject fVal = Recover<DispatchObject>(Ok(Get(fields, "Item", "MyRandValue")));
+        var rows = new List<(string, double)>();
+        while (!BoolValue(Ok(Get(rs, "EOF"))))
+        {
+            CallResult nRes = Ok(Get(fName, "Value"));
+            NativeVariant nv = nRes.HasScalar ? nRes.Scalar : *nRes.Value!.Pointer;
+            Assert.Equal(VarType.Bstr, (VarType)nv.Vt);
+            string name = nv.Pointer == 0 ? "" : Marshal.PtrToStringBSTR(nv.Pointer);
+            nRes.ReleaseUntaken();
+
+            CallResult vRes = Ok(Get(fVal, "Value"));
+            NativeVariant vv = vRes.HasScalar ? vRes.Scalar : *vRes.Value!.Pointer;
+            Assert.Equal(VarType.R8, (VarType)vv.Vt);
+            double val = vv.Double;
+            vRes.ReleaseUntaken();
+
+            rows.Add((name, val));
+            Ok(Method(rs, "MoveNext"));
+        }
+        return [.. rows];
+    }
+
     private static void VerifyTboGetRows(
         CallResult gr,
         (string ShareCode, string Name, double DateNum, int NoOfShares)[] expectedMultiset,
