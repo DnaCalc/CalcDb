@@ -3542,8 +3542,8 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             uint current;
             if (_participants.TryGetValue(cache, out FileParticipant? participant) && participant.Overlay.ContainsChangedPage(tdefPage))
             {
-                using PagePin? pin = participant.Overlay.Pin(tdefPage).Pin;
-                if (pin is null || pin.Bytes.Length != d.PageSize || pin.Bytes[d.DataPage.Kind.Offset] != 0x02)
+                using PinLeaseResult pin = participant.Overlay.PinLease(tdefPage);
+                if (!pin.Succeeded || pin.Bytes.Length != d.PageSize || pin.Bytes[d.DataPage.Kind.Offset] != 0x02)
                 {
                     continue;
                 }
@@ -3551,8 +3551,8 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             }
             else
             {
-                using PagePin? pin = cache.Pin(tdefPage).Pin;
-                if (pin is null || pin.Bytes.Length != d.PageSize || pin.Bytes[d.DataPage.Kind.Offset] != 0x02)
+                using PinLeaseResult pin = cache.PinLease(tdefPage);
+                if (!pin.Succeeded || pin.Bytes.Length != d.PageSize || pin.Bytes[d.DataPage.Kind.Offset] != 0x02)
                 {
                     continue;
                 }
@@ -3882,8 +3882,8 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             {
                 continue;
             }
-            using PagePin? pin = cache.Pin(page).Pin;
-            if (pin is not null && pin.Bytes.Length == d.PageSize && pin.Bytes[d.DataPage.Kind.Offset] == 0x02)
+            using PinLeaseResult pin = cache.PinLease(page);
+            if (pin.Succeeded && pin.Bytes.Length == d.PageSize && pin.Bytes[d.DataPage.Kind.Offset] == 0x02)
             {
                 callback(cache, (uint)page, (uint)d.TableDef.AutoNumber.Read(pin.Bytes));
             }
@@ -3921,15 +3921,15 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
     /// </summary>
     private static bool? AccdbHeader(PageCache cache)
     {
-        using PagePin? page0 = cache.Pin(0).Pin;
-        return page0 is null ? null : DatabaseHeader.IsAccdb(page0.Bytes, FormatDescriptor.Jet4Family);
+        using PinLeaseResult page0 = cache.PinLease(0);
+        return page0.Succeeded ? DatabaseHeader.IsAccdb(page0.Bytes, FormatDescriptor.Jet4Family) : null;
     }
 
     /// <summary>Whether <paramref name="cache"/>'s page 0 positively selects the Jet 4 MDB profile.</summary>
     private static bool Jet4MdbHeader(PageCache cache)
     {
-        using PagePin? page0 = cache.Pin(0).Pin;
-        return page0 is not null
+        using PinLeaseResult page0 = cache.PinLease(0);
+        return page0.Succeeded
             && ProfileSelector.Select(page0.Bytes, out FileProfile? profile, FormatDescriptor.Jet4Family) == ProfileRefusal.None
             && profile!.Format == FileFormat.Jet4;
     }
@@ -3937,8 +3937,8 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
     /// <summary>Whether <paramref name="cache"/>'s page 0 selects a Jet 4 MDB or ACCDB header carrying the u16LE commit counters at offsets 3584 and 3586.</summary>
     private static bool HasCommitCounterHeader(PageCache cache)
     {
-        using PagePin? page0 = cache.Pin(0).Pin;
-        return page0 is not null && DatabaseHeader.HasCommitCounter(page0.Bytes, FormatDescriptor.Jet4Family);
+        using PinLeaseResult page0 = cache.PinLease(0);
+        return page0.Succeeded && DatabaseHeader.HasCommitCounter(page0.Bytes, FormatDescriptor.Jet4Family);
     }
 
     private bool IsExclusive(PageCache cache) => Publisher?.IsExclusiveSession(cache) ?? false;
@@ -3949,8 +3949,8 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
 
     private static (bool IsAce, ulong Current) CommitCounterStateAt(PageCache cache, FieldRule rule)
     {
-        using PagePin? page0 = cache.Pin(0).Pin;
-        if (page0 is null)
+        using PinLeaseResult page0 = cache.PinLease(0);
+        if (!page0.Succeeded)
         {
             return (false, 0);
         }
@@ -4653,9 +4653,9 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                         bool needCounterEdit = !p.Overlay.ContainsChangedPage(0UL);
                         if (!needCounterEdit && page0HadContentEdit)
                         {
-                            using PagePin? cached0 = p.Cache.Pin(0, AdmissionClass.ReuseCandidate, cancellation).Pin;
-                            using PagePin? overlay0 = new PageSource(p.Cache, p.Overlay).Pin(0).Pin;
-                            needCounterEdit = cached0 is null || overlay0 is null
+                            using PinLeaseResult cached0 = p.Cache.PinLease(0, AdmissionClass.ReuseCandidate, cancellation);
+                            using PinLeaseResult overlay0 = new PageSource(p.Cache, p.Overlay).PinLease(0);
+                            needCounterEdit = !cached0.Succeeded || !overlay0.Succeeded
                                 || counterRule.Read(overlay0.Bytes) == counterRule.Read(cached0.Bytes);
                         }
                         if (needCounterEdit)
@@ -5966,16 +5966,16 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             }
             foreach ((uint tdefPage, _) in nestedCounters.Snapshots)
             {
-                using PagePin? tpin = preParent.Cache.Pin(tdefPage).Pin;
-                if (tpin is null && !preParent.Overlay.ContainsChangedPage(tdefPage))
+                using PinLeaseResult tpin = preParent.Cache.PinLease(tdefPage);
+                if (!tpin.Succeeded && !preParent.Overlay.ContainsChangedPage(tdefPage))
                 {
                     return new ResolutionOutcome(null, MutationOpen.Publication, $"TableDef page {tdefPage} has no readable image for inner Rollback", top.Changes.Count);
                 }
             }
             if (nestedCounters.TookPage && AccdbHeader(nestedCounters.File) is true)
             {
-                using PagePin? gpin = preParent.Cache.Pin(dPre.Map.GlobalMapPage).Pin;
-                if (gpin is null && !preParent.Overlay.ContainsChangedPage(dPre.Map.GlobalMapPage))
+                using PinLeaseResult gpin = preParent.Cache.PinLease(dPre.Map.GlobalMapPage);
+                if (!gpin.Succeeded && !preParent.Overlay.ContainsChangedPage(dPre.Map.GlobalMapPage))
                 {
                     return new ResolutionOutcome(null, MutationOpen.Publication, $"page {dPre.Map.GlobalMapPage} has no readable image for inner Rollback", top.Changes.Count);
                 }
@@ -6222,14 +6222,14 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                     {
                         if (p.Overlay.ContainsChangedPage(catPage))
                         {
-                            using PagePin? catPin = p.Overlay.Pin(catPage).Pin;
-                            if (catPin is not null && TableDefCounterSnapshotDelta.Capture(catPin.Bytes, dRb) is { } snap)
+                            using PinLeaseResult catPin = p.Overlay.PinLease(catPage);
+                            if (catPin.Succeeded && TableDefCounterSnapshotDelta.Capture(catPin.Bytes, dRb) is { } snap)
                             {
                                 countEdits.Add(new PageEdit(catPage, snap, PageRole.Catalog));
                                 if (trackAccdbExtentReuse)
                                 {
-                                    using PagePin? baseCatPin = p.Cache.Pin(catPage).Pin;
-                                    if (baseCatPin is not null && TableDefCounterSnapshotDelta.Capture(baseCatPin.Bytes, dRb) is { } baseSnap)
+                                    using PinLeaseResult baseCatPin = p.Cache.PinLease(catPage);
+                                    if (baseCatPin.Succeeded && TableDefCounterSnapshotDelta.Capture(baseCatPin.Bytes, dRb) is { } baseSnap)
                                     {
                                         int rcDelta = (int)snap.RowCount - (int)baseSnap.RowCount;
                                         int idxLimit = Math.Min(baseSnap.UniqueEntryCounts.Count, snap.UniqueEntryCounts.Count);
@@ -6309,9 +6309,9 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                         {
                             continue;
                         }
-                        using PagePin? basePin = p.Cache.Pin(catPage).Pin;
-                        using PagePin? ovPin = p.Overlay.Pin(catPage).Pin;
-                        if (basePin is not null && ovPin is not null
+                        using PinLeaseResult basePin = p.Cache.PinLease(catPage);
+                        using PinLeaseResult ovPin = p.Overlay.PinLease(catPage);
+                        if (basePin.Succeeded && ovPin.Succeeded
                             && TableDefCounterSnapshotDelta.Capture(basePin.Bytes, dRb) is { } baseSnap
                             && TableDefCounterSnapshotDelta.Capture(ovPin.Bytes, dRb) is { } ovSnap)
                         {
@@ -6367,8 +6367,8 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                     List<PageEdit> edits = [];
                     foreach (uint tpage in tpages)
                     {
-                        using PagePin? tpin = nonAutoPart.Overlay.Pin(tpage).Pin;
-                        if (tpin is not null && TableDefCounterSnapshotDelta.Capture(tpin.Bytes, dOuterNonAuto) is { } tsnap)
+                        using PinLeaseResult tpin = nonAutoPart.Overlay.PinLease(tpage);
+                        if (tpin.Succeeded && TableDefCounterSnapshotDelta.Capture(tpin.Bytes, dOuterNonAuto) is { } tsnap)
                         {
                             edits.Add(new PageEdit(tpage, tsnap, PageRole.Catalog));
                         }
@@ -6753,8 +6753,8 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             return false;
         }
         FormatDescriptor dNonAuto = FormatDescriptor.Jet4Family;
-        using PagePin? pinNonAuto = nonAutoParticipant.Overlay.Pin(targetTdefPage).Pin;
-        if (pinNonAuto is not null && TableDefCounterSnapshotDelta.Capture(pinNonAuto.Bytes, dNonAuto) is { } snapNonAuto)
+        using PinLeaseResult pinNonAuto = nonAutoParticipant.Overlay.PinLease(targetTdefPage);
+        if (pinNonAuto.Succeeded && TableDefCounterSnapshotDelta.Capture(pinNonAuto.Bytes, dNonAuto) is { } snapNonAuto)
         {
             file = nonAutoFile;
             tableDefPage = targetTdefPage;
@@ -6819,8 +6819,8 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             return null;
         }
         FormatDescriptor d = FormatDescriptor.Jet4Family;
-        using PagePin? pin = participant.Overlay.Pin(onlyTdefPage).Pin;
-        if (pin is null || TableDefCounterSnapshotDelta.Capture(pin.Bytes, d) is not { } snap)
+        using PinLeaseResult pin = participant.Overlay.PinLease(onlyTdefPage);
+        if (!pin.Succeeded || TableDefCounterSnapshotDelta.Capture(pin.Bytes, d) is not { } snap)
         {
             return null;
         }
@@ -6868,8 +6868,8 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                 bool emptyBeforeTxn = false;
                 if (AccdbHeader(cache) is true)
                 {
-                    using PagePin? tdef = cache.Pin(tdefPage).Pin;
-                    if (tdef is not null && tdef.Bytes.Length == d.PageSize && tdef.Bytes[d.DataPage.Kind.Offset] == 0x02)
+                    using PinLeaseResult tdef = cache.PinLease(tdefPage);
+                    if (tdef.Succeeded && tdef.Bytes.Length == d.PageSize && tdef.Bytes[d.DataPage.Kind.Offset] == 0x02)
                     {
                         emptyBeforeTxn = d.TableDef.RowCount.Read(tdef.Bytes) == 0;
                     }
@@ -6906,9 +6906,9 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         foreach (((PageCache cache, uint tdefPage), AutoNumberMark mark) in marks)
         {
             uint stored;
-            using (PagePin? tdef = cache.Pin(tdefPage).Pin)
+            using (PinLeaseResult tdef = cache.PinLease(tdefPage))
             {
-                if (tdef is null || tdef.Bytes.Length != d.PageSize || tdef.Bytes[d.DataPage.Kind.Offset] != 0x02)
+                if (!tdef.Succeeded || tdef.Bytes.Length != d.PageSize || tdef.Bytes[d.DataPage.Kind.Offset] != 0x02)
                 {
                     return null;
                 }
@@ -7599,8 +7599,8 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         List<(uint TableDefPage, TableDefCounterSnapshotDelta Snapshot)> snapshots = [];
         foreach (uint tdefPage in tdefPages)
         {
-            using PagePin? pin = participant.Overlay.Pin(tdefPage).Pin;
-            if (pin is null || TableDefCounterSnapshotDelta.Capture(pin.Bytes, d) is not { } snap)
+            using PinLeaseResult pin = participant.Overlay.PinLease(tdefPage);
+            if (!pin.Succeeded || TableDefCounterSnapshotDelta.Capture(pin.Bytes, d) is not { } snap)
             {
                 limitation = new ResolutionOutcome(null, MutationOpen.Publication, $"TableDef page {tdefPage}: the counters the statement reached cannot be read");
                 return null;

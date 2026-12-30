@@ -119,8 +119,8 @@ public static class LogicalPlanBuilder
         // 4. WHERE filter (CNF-split conjuncts)
         if (bound.Where is not null)
         {
-            ImmutableArray<LogicalPredicate> wherePreds = ExtractPredicates(bound.Where, bound.Syntax.Where?.Syntax.Root, bound.Sources);
-            EffectClass whereEffect = CombinePredicateEffects(wherePreds, SemanticContractClassifier.ClassifyExpression(bound.Where, bound.Syntax.Where?.Syntax.Root, bound.Sources));
+            ImmutableArray<LogicalPredicate> wherePreds = ExtractPredicates(bound.Where, bound.Syntax.Where?.Syntax.Root, bound.Sources, bound.Parameters);
+            EffectClass whereEffect = CombinePredicateEffects(wherePreds, SemanticContractClassifier.ClassifyExpression(bound.Where, bound.Syntax.Where?.Syntax.Root, bound.Sources, parameters: bound.Parameters));
             current = new LogicalFilter(
                 NodeId: nextId++,
                 Contract: new SemanticContract(
@@ -145,7 +145,7 @@ public static class LogicalPlanBuilder
                     : $"key#{i}";
                 groupKeys.Add(keyText);
                 SyntaxNode? keyRoot = i < bound.Syntax.GroupBy.Count ? bound.Syntax.GroupBy[i].Syntax.Root : null;
-                aggEffect = SemanticContract.Combine(aggEffect, SemanticContractClassifier.ClassifyExpression(bound.Keys[i], keyRoot, bound.Sources));
+                aggEffect = SemanticContract.Combine(aggEffect, SemanticContractClassifier.ClassifyExpression(bound.Keys[i], keyRoot, bound.Sources, parameters: bound.Parameters));
             }
 
             var aggItems = ImmutableArray.CreateBuilder<LogicalAggregateItem>(bound.Aggregates.Count);
@@ -156,7 +156,7 @@ public static class LogicalPlanBuilder
                 bool orderSens = SemanticContractClassifier.IsOrderSensitiveAggregate(agg);
                 anyOrderSensitive |= orderSens;
                 EffectClass itemEff = agg.Argument is not null
-                    ? SemanticContractClassifier.ClassifyExpression(agg.Argument, agg.Node, bound.Sources)
+                    ? SemanticContractClassifier.ClassifyExpression(agg.Argument, agg.Node, bound.Sources, parameters: bound.Parameters)
                     : EffectClass.PureTotal;
                 aggEffect = SemanticContract.Combine(aggEffect, itemEff);
                 ImmutableHashSet<LogicalColumnRef> cols = agg.Argument is not null
@@ -180,7 +180,9 @@ public static class LogicalPlanBuilder
                     Order: aggOrder,
                     Effect: aggEffect,
                     Provenance: ProvenanceRequirement.None,
-                    NullRejectedSlots: ImmutableHashSet<int>.Empty),
+                    NullRejectedSlots: ImmutableHashSet<int>.Empty,
+                    TieOrder: rootContract.TieOrder,
+                    RepresentativeSpelling: rootContract.RepresentativeSpelling),
                 Child: current,
                 GroupKeyTexts: groupKeys.ToImmutable(),
                 Aggregates: aggItems.ToImmutable(),
@@ -188,15 +190,17 @@ public static class LogicalPlanBuilder
 
             if (bound.Having is not null)
             {
-                ImmutableArray<LogicalPredicate> havingPreds = ExtractPredicates(bound.Having, bound.Syntax.Having?.Syntax.Root, bound.Sources);
-                EffectClass havingEff = CombinePredicateEffects(havingPreds, SemanticContractClassifier.ClassifyExpression(bound.Having, bound.Syntax.Having?.Syntax.Root, bound.Sources));
+                ImmutableArray<LogicalPredicate> havingPreds = ExtractPredicates(bound.Having, bound.Syntax.Having?.Syntax.Root, bound.Sources, bound.Parameters);
+                EffectClass havingEff = CombinePredicateEffects(havingPreds, SemanticContractClassifier.ClassifyExpression(bound.Having, bound.Syntax.Having?.Syntax.Root, bound.Sources, parameters: bound.Parameters));
                 current = new LogicalFilter(
                     NodeId: nextId++,
                     Contract: new SemanticContract(
                         Order: current.Contract.Order,
                         Effect: SemanticContract.Combine(current.Contract.Effect, havingEff),
                         Provenance: ProvenanceRequirement.None,
-                        NullRejectedSlots: ImmutableHashSet<int>.Empty),
+                        NullRejectedSlots: ImmutableHashSet<int>.Empty,
+                        TieOrder: rootContract.TieOrder,
+                        RepresentativeSpelling: rootContract.RepresentativeSpelling),
                     Child: current,
                     Predicates: havingPreds,
                     IsHaving: true);
@@ -212,7 +216,9 @@ public static class LogicalPlanBuilder
                     Order: OrderRequirement.Any,
                     Effect: SemanticContract.Combine(current.Contract.Effect, rootContract.Effect),
                     Provenance: ProvenanceRequirement.None,
-                    NullRejectedSlots: ImmutableHashSet<int>.Empty),
+                    NullRejectedSlots: ImmutableHashSet<int>.Empty,
+                    TieOrder: rootContract.TieOrder,
+                    RepresentativeSpelling: rootContract.RepresentativeSpelling),
                 Child: current,
                 RowHeadingCount: xt.RowHeadingCount,
                 PivotInCount: xt.PivotIn?.Count ?? 0,
@@ -225,9 +231,16 @@ public static class LogicalPlanBuilder
         for (int i = 0; i < bound.ColumnList.Count; i++)
         {
             ResultColumn rc = bound.ColumnList[i];
-            EffectClass colEff = SemanticContractClassifier.ClassifyExpression(rc.Program, rc.Root, bound.Sources);
+            EffectClass colEff = SemanticContractClassifier.ClassifyExpression(rc.Program, rc.Root, bound.Sources, parameters: bound.Parameters);
             projEffect = SemanticContract.Combine(projEffect, colEff);
             ImmutableHashSet<LogicalColumnRef> cols = CollectBoundColumns(rc.Program, bound.Sources);
+            if (rc.ConditionalPlan is { } cp)
+            {
+                if (cp.Condition is not null) cols = cols.Union(CollectBoundColumns(cp.Condition, bound.Sources));
+                if (cp.IsNullTarget is not null) cols = cols.Union(CollectBoundColumns(cp.IsNullTarget, bound.Sources));
+                if (cp.TrueBranch is not null) cols = cols.Union(CollectBoundColumns(cp.TrueBranch, bound.Sources));
+                if (cp.FalseBranch is not null) cols = cols.Union(CollectBoundColumns(cp.FalseBranch, bound.Sources));
+            }
             if (rc.SourceColumn is { } sc)
             {
                 cols = cols.Add(new LogicalColumnRef(sc.SourceIndex, sc.Column.Ordinal, sc.Column.PhysicalNumber, sc.Column.Name, sc.Column.TypeCode));
@@ -241,7 +254,9 @@ public static class LogicalPlanBuilder
                 Order: current.Contract.Order,
                 Effect: projEffect,
                 Provenance: rootContract.Provenance,
-                NullRejectedSlots: ImmutableHashSet<int>.Empty),
+                NullRejectedSlots: ImmutableHashSet<int>.Empty,
+                TieOrder: rootContract.TieOrder,
+                RepresentativeSpelling: rootContract.RepresentativeSpelling),
             Child: current,
             Projections: projections.ToImmutable());
 
@@ -255,7 +270,9 @@ public static class LogicalPlanBuilder
                     Order: OrderRequirement.Any,
                     Effect: current.Contract.Effect,
                     Provenance: isDistinctRow ? rootContract.Provenance : ProvenanceRequirement.None,
-                    NullRejectedSlots: ImmutableHashSet<int>.Empty),
+                    NullRejectedSlots: ImmutableHashSet<int>.Empty,
+                    TieOrder: rootContract.TieOrder,
+                    RepresentativeSpelling: rootContract.RepresentativeSpelling),
                 Child: current,
                 IsDistinctRow: isDistinctRow);
         }
@@ -325,10 +342,10 @@ public static class LogicalPlanBuilder
                     _ => LogicalJoinKind.Inner,
                 };
                 ImmutableArray<LogicalPredicate> onPreds = j.On is not null
-                    ? ExtractPredicates(j.On, j.OnSyntax.Syntax.Root, bound.Sources)
+                    ? ExtractPredicates(j.On, j.OnSyntax.Syntax.Root, bound.Sources, bound.Parameters)
                     : ImmutableArray<LogicalPredicate>.Empty;
                 EffectClass onEff = j.On is not null
-                    ? CombinePredicateEffects(onPreds, SemanticContractClassifier.ClassifyExpression(j.On, j.OnSyntax.Syntax.Root, bound.Sources))
+                    ? CombinePredicateEffects(onPreds, SemanticContractClassifier.ClassifyExpression(j.On, j.OnSyntax.Syntax.Root, bound.Sources, parameters: bound.Parameters))
                     : EffectClass.PureTotal;
                 EffectClass combinedEff = SemanticContract.Combine(
                     SemanticContract.Combine(left.Contract.Effect, right.Contract.Effect),
@@ -445,7 +462,7 @@ public static class LogicalPlanBuilder
         for (int i = 0; i < bound.Order.Count; i++)
         {
             SyntaxNode? ordRoot = i < bound.Syntax.OrderBy.Count ? bound.Syntax.OrderBy[i].Expression.Syntax.Root : null;
-            sortEffect = SemanticContract.Combine(sortEffect, SemanticContractClassifier.ClassifyExpression(bound.Order[i].Program, ordRoot, bound.Sources));
+            sortEffect = SemanticContract.Combine(sortEffect, SemanticContractClassifier.ClassifyExpression(bound.Order[i].Program, ordRoot, bound.Sources, parameters: bound.Parameters));
         }
 
         return new LogicalSort(
@@ -457,7 +474,9 @@ public static class LogicalPlanBuilder
                     hasOrderSensitiveAggregate: rootContract.Order.HasOrderSensitiveAggregate),
                 Effect: sortEffect,
                 Provenance: rootContract.Provenance,
-                NullRejectedSlots: ImmutableHashSet<int>.Empty),
+                NullRejectedSlots: ImmutableHashSet<int>.Empty,
+                TieOrder: rootContract.TieOrder,
+                RepresentativeSpelling: rootContract.RepresentativeSpelling),
             Child: child,
             Keys: keys);
     }
@@ -480,7 +499,9 @@ public static class LogicalPlanBuilder
                 Order: rootContract.Order with { TopWithTies = withTies },
                 Effect: child.Contract.Effect,
                 Provenance: rootContract.Provenance,
-                NullRejectedSlots: ImmutableHashSet<int>.Empty),
+                NullRejectedSlots: ImmutableHashSet<int>.Empty,
+                TieOrder: rootContract.TieOrder,
+                RepresentativeSpelling: rootContract.RepresentativeSpelling),
             Child: child,
             Count: top.Count,
             Percent: top.Percent,
@@ -532,7 +553,8 @@ public static class LogicalPlanBuilder
     internal static ImmutableArray<LogicalPredicate> ExtractPredicates(
         BoundExpression boundExpr,
         SyntaxNode? root,
-        IReadOnlyList<SourceSlot> sources)
+        IReadOnlyList<SourceSlot> sources,
+        IReadOnlyList<QueryParameter>? parameters = null)
     {
         if (root is null)
         {
@@ -559,7 +581,7 @@ public static class LogicalPlanBuilder
             var cols = ImmutableHashSet.CreateBuilder<LogicalColumnRef>();
             CollectSyntaxReferences(c, sources, slots, cols);
 
-            EffectClass syntaxEff = SemanticContractClassifier.ClassifySyntax(c, sources);
+            EffectClass syntaxEff = SemanticContractClassifier.ClassifySyntax(c, sources, parameters: parameters);
             EffectClass eff = conjuncts.Count == 1
                 ? SemanticContract.Combine(boundBaseEffect, syntaxEff)
                 : SyntaxContainsCallOrSubquery(c)

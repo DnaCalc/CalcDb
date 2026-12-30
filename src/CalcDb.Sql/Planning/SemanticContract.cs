@@ -528,13 +528,47 @@ public static class NullSafety
 }
 
 /// <summary>
-/// Four-dimensional semantic contract attached to every logical and physical plan node (Book v1.3 I-11, II-11 §3.1, RC-66, W-14).
+/// Policy governing row ordering within equal <c>ORDER BY</c> keys (ties)
+/// (Book v1.3 RC-66 <c>RC66-AD-01..06</c>, II-11 §3.1, W-14 C-4).
+/// </summary>
+public enum TieOrderPolicy : byte
+{
+    /// <summary>Tie order is unconstrained (e.g. ORDER BY covers a PK/unique key, unordered query, or accepted-drift joined Dynaset per RC66-AD-01).</summary>
+    ArbitraryTies = 0,
+
+    /// <summary>Ties break in reverse storage order (e.g. indexed DESC Dynaset without TOP per R-SORT-3 / DynasetTieSign).</summary>
+    ReverseStorageTies = 1,
+
+    /// <summary>When resident in memory, match recorded ACE 16 quicksort tie permutation (<c>ApplyAceQuicksort</c> / <c>r-par-1</c>); spilled execution may break ties arbitrarily.</summary>
+    ExactAceQuicksortIfResident = 2,
+
+    /// <summary>Preserve input storage <c>(Page, Row)</c> order among tied rows (e.g. storage-ordered scan or indexed ASC Dynaset).</summary>
+    PreserveStorageTies = 3,
+}
+
+/// <summary>
+/// Policy governing which collation-equal text spelling is emitted for a <c>GROUP BY</c>, <c>DISTINCT</c>, or <c>UNION</c> key
+/// (Book v1.3 RC-66 <c>RC66-AD-07</c>, II-11 §3.1, W-14 C-4).
+/// </summary>
+public enum RepresentativeSpellingPolicy : byte
+{
+    /// <summary>Any collation-equal input spelling from the group/distinct partition is admissible (e.g. joined GROUP BY/DISTINCT per RC66-AD-07, non-General collation, or spilled execution).</summary>
+    AnyInputRepresentative = 0,
+
+    /// <summary>When resident on single-table General-collation Snapshot (or General Snapshot UNION), preserve the recorded ACE 16 quicksort representative spelling.</summary>
+    RecordedAceQuicksortRepresentative = 1,
+}
+
+/// <summary>
+/// Multi-dimensional semantic contract attached to every logical and physical plan node (Book v1.3 I-11, II-11 §3.1, RC-66, W-14).
 /// </summary>
 public sealed record SemanticContract(
     OrderRequirement Order,
     EffectClass Effect,
     ProvenanceRequirement Provenance,
-    ImmutableHashSet<int> NullRejectedSlots)
+    ImmutableHashSet<int> NullRejectedSlots,
+    TieOrderPolicy TieOrder = TieOrderPolicy.ArbitraryTies,
+    RepresentativeSpellingPolicy RepresentativeSpelling = RepresentativeSpellingPolicy.AnyInputRepresentative)
 {
     public static EffectClass Combine(EffectClass a, EffectClass b) => a >= b ? a : b;
 
@@ -549,7 +583,9 @@ public sealed record SemanticContract(
 
     public string FormatCompact() =>
         $"order={Order.Describe()}; effect={Effect}; prov={Provenance.Describe()}"
-        + (NullRejectedSlots is { Count: > 0 } ? $"; nullRej=[{string.Join(",", NullRejectedSlots.Order())}]" : "");
+        + (NullRejectedSlots is { Count: > 0 } ? $"; nullRej=[{string.Join(",", NullRejectedSlots.Order())}]" : "")
+        + (TieOrder != TieOrderPolicy.ArbitraryTies ? $"; ties={TieOrder}" : "")
+        + (RepresentativeSpelling != RepresentativeSpellingPolicy.AnyInputRepresentative ? $"; spelling={RepresentativeSpelling}" : "");
 }
 
 /// <summary>
@@ -589,7 +625,8 @@ public static class SemanticContractClassifier
         BoundExpression? bound,
         SyntaxNode? syntax,
         IReadOnlyList<SourceSlot>? sources = null,
-        IReadOnlyList<SourceSlot>? outerSources = null)
+        IReadOnlyList<SourceSlot>? outerSources = null,
+        IReadOnlyList<QueryParameter>? parameters = null)
     {
         EffectClass result = EffectClass.PureTotal;
 
@@ -613,7 +650,7 @@ public static class SemanticContractClassifier
 
         if (syntax is not null)
         {
-            result = SemanticContract.Combine(result, ClassifySyntax(syntax, sources, outerSources));
+            result = SemanticContract.Combine(result, ClassifySyntax(syntax, sources, outerSources, parameters));
         }
 
         return result;
@@ -623,7 +660,8 @@ public static class SemanticContractClassifier
     public static EffectClass ClassifySyntax(
         SyntaxNode node,
         IReadOnlyList<SourceSlot>? sources = null,
-        IReadOnlyList<SourceSlot>? outerSources = null)
+        IReadOnlyList<SourceSlot>? outerSources = null,
+        IReadOnlyList<QueryParameter>? parameters = null)
     {
         switch (node.Kind)
         {
@@ -633,14 +671,14 @@ public static class SemanticContractClassifier
                 return EffectClass.PureTotal;
 
             case SyntaxKind.IsNull:
-                return node.Left is not null ? ClassifySyntax(node.Left, sources, outerSources) : EffectClass.PureTotal;
+                return node.Left is not null ? ClassifySyntax(node.Left, sources, outerSources, parameters) : EffectClass.PureTotal;
 
             case SyntaxKind.Unary:
             {
-                EffectClass child = node.Left is not null ? ClassifySyntax(node.Left, sources, outerSources) : EffectClass.PureTotal;
+                EffectClass child = node.Left is not null ? ClassifySyntax(node.Left, sources, outerSources, parameters) : EffectClass.PureTotal;
                 if (node.Operation == ScalarOperation.Not)
                 {
-                    return IsSafeLogicalOperand(node.Left, sources, outerSources)
+                    return IsSafeLogicalOperand(node.Left, sources, outerSources, parameters)
                         ? child
                         : SemanticContract.Combine(child, EffectClass.PureFallible);
                 }
@@ -654,8 +692,8 @@ public static class SemanticContractClassifier
 
             case SyntaxKind.Binary:
             {
-                EffectClass l = node.Left is not null ? ClassifySyntax(node.Left, sources, outerSources) : EffectClass.PureTotal;
-                EffectClass r = node.Right is not null ? ClassifySyntax(node.Right, sources, outerSources) : EffectClass.PureTotal;
+                EffectClass l = node.Left is not null ? ClassifySyntax(node.Left, sources, outerSources, parameters) : EffectClass.PureTotal;
+                EffectClass r = node.Right is not null ? ClassifySyntax(node.Right, sources, outerSources, parameters) : EffectClass.PureTotal;
                 EffectClass combined = SemanticContract.Combine(l, r);
 
                 switch (node.Operation)
@@ -665,16 +703,16 @@ public static class SemanticContractClassifier
                     case ScalarOperation.Xor:
                     case ScalarOperation.Eqv:
                     case ScalarOperation.Imp:
-                        if (!IsSafeLogicalOperand(node.Left, sources, outerSources)
-                            || !IsSafeLogicalOperand(node.Right, sources, outerSources))
+                        if (!IsSafeLogicalOperand(node.Left, sources, outerSources, parameters)
+                            || !IsSafeLogicalOperand(node.Right, sources, outerSources, parameters))
                         {
                             return SemanticContract.Combine(combined, EffectClass.PureFallible);
                         }
                         return combined;
 
                     case ScalarOperation.Concatenate:
-                        if (!IsSafeConcatOperand(node.Left, sources, outerSources)
-                            || !IsSafeConcatOperand(node.Right, sources, outerSources))
+                        if (!IsSafeConcatOperand(node.Left, sources, outerSources, parameters)
+                            || !IsSafeConcatOperand(node.Right, sources, outerSources, parameters))
                         {
                             return SemanticContract.Combine(combined, EffectClass.PureFallible);
                         }
@@ -687,7 +725,7 @@ public static class SemanticContractClassifier
                     case ScalarOperation.Greater:
                     case ScalarOperation.GreaterOrEqual:
                         // Comparing incompatible static types (e.g., Text column = Number literal) can throw ACE 3464 Type Mismatch.
-                        if (!AreComparisonOperandsTypeSafe(node.Left, node.Right, sources, outerSources))
+                        if (!AreComparisonOperandsTypeSafe(node.Left, node.Right, sources, outerSources, parameters))
                         {
                             return SemanticContract.Combine(combined, EffectClass.PureFallible);
                         }
@@ -710,23 +748,23 @@ public static class SemanticContractClassifier
 
             case SyntaxKind.Like:
             {
-                EffectClass l = node.Left is not null ? ClassifySyntax(node.Left, sources, outerSources) : EffectClass.PureTotal;
-                EffectClass r = node.Right is not null ? ClassifySyntax(node.Right, sources, outerSources) : EffectClass.PureTotal;
+                EffectClass l = node.Left is not null ? ClassifySyntax(node.Left, sources, outerSources, parameters) : EffectClass.PureTotal;
+                EffectClass r = node.Right is not null ? ClassifySyntax(node.Right, sources, outerSources, parameters) : EffectClass.PureTotal;
                 EffectClass combined = SemanticContract.Combine(l, r);
                 // LIKE is PureTotal only when the pattern is a literal Text/Null (dynamic patterns can throw ACE 93)
                 // and LHS is Text/Numeric/Date/Bool/Null (not Binary/OLE/Unknown).
                 bool safePattern = node.Right is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Text or LiteralKind.Null };
-                bool safeLhs = IsSafeConcatOperand(node.Left, sources, outerSources);
+                bool safeLhs = IsSafeConcatOperand(node.Left, sources, outerSources, parameters);
                 return safePattern && safeLhs ? combined : SemanticContract.Combine(combined, EffectClass.PureFallible);
             }
 
             case SyntaxKind.Between:
             {
-                EffectClass acc = node.Left is not null ? ClassifySyntax(node.Left, sources, outerSources) : EffectClass.PureTotal;
+                EffectClass acc = node.Left is not null ? ClassifySyntax(node.Left, sources, outerSources, parameters) : EffectClass.PureTotal;
                 for (int i = 0; i < node.Items.Count; i++)
                 {
-                    acc = SemanticContract.Combine(acc, ClassifySyntax(node.Items[i], sources, outerSources));
-                    if (!AreComparisonOperandsTypeSafe(node.Left, node.Items[i], sources, outerSources))
+                    acc = SemanticContract.Combine(acc, ClassifySyntax(node.Items[i], sources, outerSources, parameters));
+                    if (!AreComparisonOperandsTypeSafe(node.Left, node.Items[i], sources, outerSources, parameters))
                     {
                         acc = SemanticContract.Combine(acc, EffectClass.PureFallible);
                     }
@@ -736,11 +774,11 @@ public static class SemanticContractClassifier
 
             case SyntaxKind.In:
             {
-                EffectClass acc = node.Left is not null ? ClassifySyntax(node.Left, sources, outerSources) : EffectClass.PureTotal;
+                EffectClass acc = node.Left is not null ? ClassifySyntax(node.Left, sources, outerSources, parameters) : EffectClass.PureTotal;
                 for (int i = 0; i < node.Items.Count; i++)
                 {
-                    acc = SemanticContract.Combine(acc, ClassifySyntax(node.Items[i], sources, outerSources));
-                    if (!AreComparisonOperandsTypeSafe(node.Left, node.Items[i], sources, outerSources))
+                    acc = SemanticContract.Combine(acc, ClassifySyntax(node.Items[i], sources, outerSources, parameters));
+                    if (!AreComparisonOperandsTypeSafe(node.Left, node.Items[i], sources, outerSources, parameters))
                     {
                         acc = SemanticContract.Combine(acc, EffectClass.PureFallible);
                     }
@@ -767,13 +805,13 @@ public static class SemanticContractClassifier
                 else if (TextTotalFunctions.Contains(fn))
                 {
                     acc = node.Items.Count == 1
-                        && InferComparisonDomain(node.Items[0], sources, outerSources) is ComparisonDomain.Text or ComparisonDomain.Null
+                        && InferComparisonDomain(node.Items[0], sources, outerSources, parameters) is ComparisonDomain.Text or ComparisonDomain.Null
                         ? EffectClass.PureTotal
                         : EffectClass.PureFallible;
                 }
                 else if (fn.Equals("IIf", StringComparison.OrdinalIgnoreCase))
                 {
-                    acc = node.Items.Count == 3 && IsSafeLogicalOperand(node.Items[0], sources, outerSources)
+                    acc = node.Items.Count == 3 && IsSafeLogicalOperand(node.Items[0], sources, outerSources, parameters)
                         ? EffectClass.PureTotal
                         : EffectClass.PureFallible;
                 }
@@ -784,7 +822,7 @@ public static class SemanticContractClassifier
 
                 for (int i = 0; i < node.Items.Count; i++)
                 {
-                    acc = SemanticContract.Combine(acc, ClassifySyntax(node.Items[i], sources, outerSources));
+                    acc = SemanticContract.Combine(acc, ClassifySyntax(node.Items[i], sources, outerSources, parameters));
                 }
                 return acc;
             }
@@ -794,7 +832,7 @@ public static class SemanticContractClassifier
             case SyntaxKind.InSubquery:
             case SyntaxKind.QuantifiedComparison:
             {
-                EffectClass acc = node.Left is not null ? ClassifySyntax(node.Left, sources, outerSources) : EffectClass.PureTotal;
+                EffectClass acc = node.Left is not null ? ClassifySyntax(node.Left, sources, outerSources, parameters) : EffectClass.PureTotal;
                 return SemanticContract.Combine(acc, EffectClass.PureFallible);
             }
 
@@ -823,61 +861,303 @@ public static class SemanticContractClassifier
         ProvenanceRequirement provenance = ClassifyProvenance(bound, kind);
         OrderRequirement order = ClassifyOrder(bound, kind);
         ImmutableHashSet<int> nullRejected = ClassifyNullRejectedSlots(bound);
+        TieOrderPolicy tieOrder = ClassifyTieOrder(bound, kind, order);
+        RepresentativeSpellingPolicy repSpelling = ClassifyRepresentativeSpelling(bound, kind);
 
-        return new SemanticContract(order, effect, provenance, nullRejected);
+        return new SemanticContract(order, effect, provenance, nullRejected, tieOrder, repSpelling);
+    }
+
+    /// <summary>
+    /// Classifies <see cref="TieOrderPolicy"/> deterministically from <c>ORDER BY</c> uniqueness (PK / unique index /
+    /// GROUP BY / DISTINCT coverage), cursor kind (<see cref="ResultKind"/>), and Book v1.3 <c>RC-66</c> (<c>RC66-AD-01..06</c>).
+    /// </summary>
+    internal static TieOrderPolicy ClassifyTieOrder(BoundSelect bound, ResultKind kind, OrderRequirement order)
+    {
+        if (order.Kind != OrderRequirementKind.ExplicitOrderBy)
+        {
+            return order.Kind == OrderRequirementKind.ExactStorageOrder
+                ? TieOrderPolicy.PreserveStorageTies
+                : TieOrderPolicy.ArbitraryTies;
+        }
+
+        // If ORDER BY uniquely determines every row (PK/Required-Unique index on single table, all GROUP BY keys,
+        // or all DISTINCT output columns), no ties can exist -> ArbitraryTies!
+        if (OrderByGuaranteesUniqueness(bound, order))
+        {
+            return TieOrderPolicy.ArbitraryTies;
+        }
+
+        bool isSingleBaseTable = bound.Tree is null
+            && !bound.IsUnion
+            && !bound.IsCrosstab
+            && !bound.Grouped
+            && bound.Predicate == SelectPredicate.All
+            && bound.Sources.Count == 1
+            && bound.Sources[0].Subquery is null;
+
+        // Book v1.3 RC-66 (RC66-AD-01): joined ORDER BY ties on Dynaset / ForwardOnly have arbitrary tie order.
+        if (bound.Sources.Count > 1 && kind is ResultKind.Dynaset or ResultKind.ForwardOnly)
+        {
+            return TieOrderPolicy.ArbitraryTies;
+        }
+
+        // Single-table Dynaset without TOP follows DynasetTieSign on indexed ORDER BY keys:
+        // ASC leading key preserves storage ties, DESC leading key reverses storage ties (R-SORT-3 / PAR-ORDER).
+        if (isSingleBaseTable && kind == ResultKind.Dynaset && bound.Top is null && !order.OrderKeys.IsDefaultOrEmpty)
+        {
+            OrderKeyRequirement lead = order.OrderKeys[0];
+            if (lead.SourceSlot == 0 && lead.ColumnPhysicalNumber >= 0)
+            {
+                TableDefinition table = bound.Sources[0].Table;
+                IndexDescriptorRules idxRules = FormatDescriptor.Jet4Family.IndexDescriptor;
+                bool hasLeadingIndex = false;
+                for (int i = 0; i < table.PhysicalIndexes.Count; i++)
+                {
+                    PhysicalIndex pi = table.PhysicalIndexes[i];
+                    if (pi.Columns.Count > 0
+                        && !pi.IgnoreNulls(idxRules)
+                        && pi.Columns[0].PhysicalNumber == lead.ColumnPhysicalNumber)
+                    {
+                        hasLeadingIndex = true;
+                        break;
+                    }
+                }
+                if (hasLeadingIndex)
+                {
+                    return lead.Descending ? TieOrderPolicy.ReverseStorageTies : TieOrderPolicy.PreserveStorageTies;
+                }
+            }
+        }
+
+        // Snapshot (including joined Snapshot per RC66-AD-01 q4_snap / r-par-1), ForwardOnly single-table,
+        // and TOP+Dynaset use ACE 16's in-memory quicksort permutation when resident!
+        if (kind == ResultKind.Snapshot || bound.Top is not null || isSingleBaseTable)
+        {
+            return TieOrderPolicy.ExactAceQuicksortIfResident;
+        }
+
+        return TieOrderPolicy.ArbitraryTies;
+    }
+
+    /// <summary>
+    /// Classifies <see cref="RepresentativeSpellingPolicy"/> deterministically from query shape, cursor kind,
+    /// General collation (<c>1033</c>), and Book v1.3 <c>RC-66</c> (<c>RC66-AD-07</c>).
+    /// </summary>
+    internal static RepresentativeSpellingPolicy ClassifyRepresentativeSpelling(BoundSelect bound, ResultKind kind)
+    {
+        bool hasRepresentativeCollapse = bound.Grouped
+            || bound.Predicate == SelectPredicate.Distinct
+            || (bound.IsUnion && bound.ArmAll.Any(static isAll => !isAll));
+        if (!hasRepresentativeCollapse)
+        {
+            return RepresentativeSpellingPolicy.AnyInputRepresentative;
+        }
+
+        bool isGeneral = bound.Context.DatabaseOrder is DatabaseCollation { Order: { Reserved: 0, Identifier: 1033 } };
+        if (!isGeneral || kind != ResultKind.Snapshot)
+        {
+            return RepresentativeSpellingPolicy.AnyInputRepresentative;
+        }
+
+        // RC66-AD-07: joined GROUP BY / DISTINCT representative spelling is AnyInputRepresentative;
+        // single-table General-collation Snapshot GROUP BY / DISTINCT (and General Snapshot UNION)
+        // preserve the recorded ACE 16 quicksort representative spelling when resident!
+        bool isSingleBaseTable = bound.Tree is null
+            && !bound.IsUnion
+            && bound.Sources.Count == 1
+            && bound.Sources[0].Subquery is null;
+
+        if (isSingleBaseTable || bound.IsUnion)
+        {
+            return RepresentativeSpellingPolicy.RecordedAceQuicksortRepresentative;
+        }
+
+        return RepresentativeSpellingPolicy.AnyInputRepresentative;
+    }
+
+    private static bool OrderByGuaranteesUniqueness(BoundSelect bound, OrderRequirement order)
+    {
+        if (order.OrderKeys.IsDefaultOrEmpty)
+        {
+            return false;
+        }
+
+        // 1. Single base table (no joins/unions/grouping/MVF expansion): ORDER BY covers all columns of PK or a non-IgnoreNulls Required Unique index.
+        if (bound.Tree is null
+            && !bound.IsUnion
+            && !bound.IsCrosstab
+            && !bound.Grouped
+            && bound.ComplexExpansionList.Count == 0
+            && bound.Sources.Count == 1
+            && bound.Sources[0].Subquery is null)
+        {
+            TableDefinition table = bound.Sources[0].Table;
+            var orderedPhysCols = new HashSet<int>();
+            for (int i = 0; i < order.OrderKeys.Length; i++)
+            {
+                OrderKeyRequirement k = order.OrderKeys[i];
+                if (k.SourceSlot == 0 && k.ColumnPhysicalNumber >= 0 && !k.MemoPrefix)
+                {
+                    orderedPhysCols.Add(k.ColumnPhysicalNumber);
+                }
+            }
+            if (orderedPhysCols.Count > 0)
+            {
+                IndexDescriptorRules idxRules = FormatDescriptor.Jet4Family.IndexDescriptor;
+                var pkPhysNumbers = new HashSet<int>();
+                for (int i = 0; i < table.LogicalIndexes.Count; i++)
+                {
+                    if (table.LogicalIndexes[i].IndexType == idxRules.PrimaryKeyType)
+                    {
+                        pkPhysNumbers.Add(table.LogicalIndexes[i].PhysicalNumber);
+                    }
+                }
+                for (int i = 0; i < table.PhysicalIndexes.Count; i++)
+                {
+                    PhysicalIndex pi = table.PhysicalIndexes[i];
+                    if (pi.Columns.Count == 0 || pi.IgnoreNulls(idxRules))
+                    {
+                        continue;
+                    }
+                    bool isUniqueNonNull = pkPhysNumbers.Contains(pi.Number)
+                        || (pi.Unique(idxRules) && pi.Required(idxRules));
+                    if (!isUniqueNonNull)
+                    {
+                        continue;
+                    }
+                    bool coversAll = true;
+                    for (int c = 0; c < pi.Columns.Count; c++)
+                    {
+                        if (!orderedPhysCols.Contains(pi.Columns[c].PhysicalNumber))
+                        {
+                            coversAll = false;
+                            break;
+                        }
+                    }
+                    if (coversAll)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        // 2. GROUP BY: if ORDER BY covers every GROUP BY key, each output group is unique (no ties).
+        if (bound.Grouped && bound.Keys.Count > 0)
+        {
+            bool allKeysCovered = true;
+            for (int g = 0; g < bound.Keys.Count; g++)
+            {
+                BoundExpression gk = bound.Keys[g];
+                string? gText = g < bound.Syntax.GroupBy.Count
+                    ? bound.Syntax.Source[bound.Syntax.GroupBy[g].Start..bound.Syntax.GroupBy[g].End].Trim()
+                    : null;
+                bool matched = false;
+                for (int o = 0; o < order.OrderKeys.Length; o++)
+                {
+                    OrderKeyRequirement ok = order.OrderKeys[o];
+                    if (ok.MemoPrefix)
+                    {
+                        continue;
+                    }
+                    if (gk.BareField is { } bf
+                        && ok.SourceSlot == bf.Source
+                        && ok.ColumnPhysicalNumber == bf.Column.PhysicalNumber)
+                    {
+                        matched = true;
+                        break;
+                    }
+                    if (gText is not null && string.Equals(ok.ExpressionText, gText, StringComparison.OrdinalIgnoreCase))
+                    {
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched)
+                {
+                    allKeysCovered = false;
+                    break;
+                }
+            }
+            if (allKeysCovered)
+            {
+                return true;
+            }
+        }
+
+        // 3. SELECT DISTINCT: if ORDER BY covers every projected output column, no ties can exist.
+        if (bound.Predicate == SelectPredicate.Distinct && bound.ColumnList.Count > 0)
+        {
+            var coveredOutputs = new HashSet<int>();
+            for (int o = 0; o < order.OrderKeys.Length; o++)
+            {
+                OrderKeyRequirement ok = order.OrderKeys[o];
+                if (!ok.MemoPrefix && ok.OutputColumnIndex >= 0)
+                {
+                    coveredOutputs.Add(ok.OutputColumnIndex);
+                }
+            }
+            if (coveredOutputs.Count >= bound.ColumnList.Count)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     internal static EffectClass ClassifySelectEffect(BoundSelect bound, IReadOnlyList<SourceSlot>? outerSources = null)
     {
+        IReadOnlyList<QueryParameter> parameters = bound.Parameters;
         EffectClass effect = bound.Portability.IsNonPortable || bound.HostContext is not null
             ? EffectClass.HostCallback
             : EffectClass.PureTotal;
 
         if (bound.Where is not null)
         {
-            effect = SemanticContract.Combine(effect, ClassifyExpression(bound.Where, bound.Syntax.Where?.Syntax.Root, bound.Sources, outerSources));
+            effect = SemanticContract.Combine(effect, ClassifyExpression(bound.Where, bound.Syntax.Where?.Syntax.Root, bound.Sources, outerSources, parameters));
         }
         if (bound.Having is not null)
         {
-            effect = SemanticContract.Combine(effect, ClassifyExpression(bound.Having, bound.Syntax.Having?.Syntax.Root, bound.Sources, outerSources));
+            effect = SemanticContract.Combine(effect, ClassifyExpression(bound.Having, bound.Syntax.Having?.Syntax.Root, bound.Sources, outerSources, parameters));
         }
         for (int i = 0; i < bound.ColumnList.Count; i++)
         {
             ResultColumn rc = bound.ColumnList[i];
-            effect = SemanticContract.Combine(effect, ClassifyExpression(rc.Program, rc.Root, bound.Sources, outerSources));
+            effect = SemanticContract.Combine(effect, ClassifyExpression(rc.Program, rc.Root, bound.Sources, outerSources, parameters));
             if (rc.ConditionalPlan is { } cp)
             {
-                effect = SemanticContract.Combine(effect, ClassifyExpression(cp.Condition, null, bound.Sources, outerSources));
-                effect = SemanticContract.Combine(effect, ClassifyExpression(cp.TrueBranch, null, bound.Sources, outerSources));
-                effect = SemanticContract.Combine(effect, ClassifyExpression(cp.FalseBranch, null, bound.Sources, outerSources));
+                effect = SemanticContract.Combine(effect, ClassifyExpression(cp.Condition, null, bound.Sources, outerSources, parameters));
+                effect = SemanticContract.Combine(effect, ClassifyExpression(cp.TrueBranch, null, bound.Sources, outerSources, parameters));
+                effect = SemanticContract.Combine(effect, ClassifyExpression(cp.FalseBranch, null, bound.Sources, outerSources, parameters));
             }
         }
         for (int i = 0; i < bound.Keys.Count; i++)
         {
             SyntaxNode? keyRoot = i < bound.Syntax.GroupBy.Count ? bound.Syntax.GroupBy[i].Syntax.Root : null;
-            effect = SemanticContract.Combine(effect, ClassifyExpression(bound.Keys[i], keyRoot, bound.Sources, outerSources));
+            effect = SemanticContract.Combine(effect, ClassifyExpression(bound.Keys[i], keyRoot, bound.Sources, outerSources, parameters));
         }
         for (int i = 0; i < bound.Aggregates.Count; i++)
         {
             AggregateSpec agg = bound.Aggregates[i];
             if (agg.Argument is not null)
             {
-                effect = SemanticContract.Combine(effect, ClassifyExpression(agg.Argument, agg.Node, bound.Sources, outerSources));
+                effect = SemanticContract.Combine(effect, ClassifyExpression(agg.Argument, agg.Node, bound.Sources, outerSources, parameters));
             }
         }
         for (int i = 0; i < bound.Order.Count; i++)
         {
             SyntaxNode? ordRoot = i < bound.Syntax.OrderBy.Count ? bound.Syntax.OrderBy[i].Expression.Syntax.Root : null;
-            effect = SemanticContract.Combine(effect, ClassifyExpression(bound.Order[i].Program, ordRoot, bound.Sources, outerSources));
+            effect = SemanticContract.Combine(effect, ClassifyExpression(bound.Order[i].Program, ordRoot, bound.Sources, outerSources, parameters));
         }
         if (bound.Tree is not null)
         {
-            effect = SemanticContract.Combine(effect, ClassifySourceTreeEffect(bound.Tree, bound.Sources, outerSources));
+            effect = SemanticContract.Combine(effect, ClassifySourceTreeEffect(bound.Tree, bound.Sources, outerSources, parameters));
         }
         if (bound.Crosstab is { } xt)
         {
-            effect = SemanticContract.Combine(effect, ClassifyExpression(xt.Transform, null, bound.Sources, outerSources));
-            effect = SemanticContract.Combine(effect, ClassifyExpression(xt.Pivot, null, bound.Sources, outerSources));
+            effect = SemanticContract.Combine(effect, ClassifyExpression(xt.Transform, null, bound.Sources, outerSources, parameters));
+            effect = SemanticContract.Combine(effect, ClassifyExpression(xt.Pivot, null, bound.Sources, outerSources, parameters));
         }
         if (bound.Arms is not null)
         {
@@ -899,18 +1179,22 @@ public static class SemanticContractClassifier
             effect = SemanticContract.Combine(effect, ClassifySelectEffect(sub.Plan, bound.Sources));
             for (int o = 0; o < sub.OuterBindings.Count; o++)
             {
-                effect = SemanticContract.Combine(effect, ClassifyExpression(sub.OuterBindings[o].Expression, null, bound.Sources, outerSources));
+                effect = SemanticContract.Combine(effect, ClassifyExpression(sub.OuterBindings[o].Expression, null, bound.Sources, outerSources, parameters));
             }
         }
         return effect;
     }
 
-    private static EffectClass ClassifySourceTreeEffect(SourceNode node, IReadOnlyList<SourceSlot> sources, IReadOnlyList<SourceSlot>? outerSources = null) => node switch
+    private static EffectClass ClassifySourceTreeEffect(
+        SourceNode node,
+        IReadOnlyList<SourceSlot> sources,
+        IReadOnlyList<SourceSlot>? outerSources = null,
+        IReadOnlyList<QueryParameter>? parameters = null) => node switch
     {
         JoinNode j => SemanticContract.Combine(
-            SemanticContract.Combine(ClassifySourceTreeEffect(j.Left, sources, outerSources), ClassifySourceTreeEffect(j.Right, sources, outerSources)),
-            ClassifyExpression(j.On, j.OnSyntax.Syntax.Root, sources, outerSources)),
-        CrossNode c => c.Items.Aggregate(EffectClass.PureTotal, (acc, item) => SemanticContract.Combine(acc, ClassifySourceTreeEffect(item, sources, outerSources))),
+            SemanticContract.Combine(ClassifySourceTreeEffect(j.Left, sources, outerSources, parameters), ClassifySourceTreeEffect(j.Right, sources, outerSources, parameters)),
+            ClassifyExpression(j.On, j.OnSyntax.Syntax.Root, sources, outerSources, parameters)),
+        CrossNode c => c.Items.Aggregate(EffectClass.PureTotal, (acc, item) => SemanticContract.Combine(acc, ClassifySourceTreeEffect(item, sources, outerSources, parameters))),
         _ => EffectClass.PureTotal,
     };
 
@@ -1061,7 +1345,11 @@ public static class SemanticContractClassifier
         return null;
     }
 
-    private static bool IsSafeLogicalOperand(SyntaxNode? node, IReadOnlyList<SourceSlot>? sources, IReadOnlyList<SourceSlot>? outerSources)
+    private static bool IsSafeLogicalOperand(
+        SyntaxNode? node,
+        IReadOnlyList<SourceSlot>? sources,
+        IReadOnlyList<SourceSlot>? outerSources,
+        IReadOnlyList<QueryParameter>? parameters = null)
     {
         if (node is null)
         {
@@ -1089,17 +1377,21 @@ public static class SemanticContractClassifier
                     || fn.Equals("IsEmpty", StringComparison.OrdinalIgnoreCase);
             }
             default:
-                return InferComparisonDomain(node, sources, outerSources) is ComparisonDomain.Boolean or ComparisonDomain.Numeric or ComparisonDomain.Null;
+                return InferComparisonDomain(node, sources, outerSources, parameters) is ComparisonDomain.Boolean or ComparisonDomain.Numeric or ComparisonDomain.Null;
         }
     }
 
-    private static bool IsSafeConcatOperand(SyntaxNode? node, IReadOnlyList<SourceSlot>? sources, IReadOnlyList<SourceSlot>? outerSources)
+    private static bool IsSafeConcatOperand(
+        SyntaxNode? node,
+        IReadOnlyList<SourceSlot>? sources,
+        IReadOnlyList<SourceSlot>? outerSources,
+        IReadOnlyList<QueryParameter>? parameters = null)
     {
         if (node is null)
         {
             return false;
         }
-        return InferComparisonDomain(node, sources, outerSources) is ComparisonDomain.Text
+        return InferComparisonDomain(node, sources, outerSources, parameters) is ComparisonDomain.Text
             or ComparisonDomain.Numeric
             or ComparisonDomain.DateTime
             or ComparisonDomain.Boolean
@@ -1114,14 +1406,15 @@ public static class SemanticContractClassifier
         SyntaxNode? left,
         SyntaxNode? right,
         IReadOnlyList<SourceSlot>? sources,
-        IReadOnlyList<SourceSlot>? outerSources = null)
+        IReadOnlyList<SourceSlot>? outerSources = null,
+        IReadOnlyList<QueryParameter>? parameters = null)
     {
         if (left is null || right is null)
         {
             return false;
         }
-        ComparisonDomain d1 = InferComparisonDomain(left, sources, outerSources);
-        ComparisonDomain d2 = InferComparisonDomain(right, sources, outerSources);
+        ComparisonDomain d1 = InferComparisonDomain(left, sources, outerSources, parameters);
+        ComparisonDomain d2 = InferComparisonDomain(right, sources, outerSources, parameters);
         if (d1 == ComparisonDomain.Null || d2 == ComparisonDomain.Null)
         {
             return true; // Comparing anything to Null yields Null (never throws 3464).
@@ -1147,7 +1440,8 @@ public static class SemanticContractClassifier
     internal static ComparisonDomain InferComparisonDomain(
         SyntaxNode node,
         IReadOnlyList<SourceSlot>? sources,
-        IReadOnlyList<SourceSlot>? outerSources = null)
+        IReadOnlyList<SourceSlot>? outerSources = null,
+        IReadOnlyList<QueryParameter>? parameters = null)
     {
         switch (node.Kind)
         {
@@ -1167,6 +1461,18 @@ public static class SemanticContractClassifier
                 return ComparisonDomain.Numeric;
 
             case SyntaxKind.Name when !node.IsParameterMarker && !string.IsNullOrEmpty(node.Text):
+                // Declared parameters shadow column names and carry a guaranteed adapted DAO type at Open.
+                if (parameters is { Count: > 0 })
+                {
+                    string stripped = NullSafety.StripBrackets(node.Text);
+                    for (int i = 0; i < parameters.Count; i++)
+                    {
+                        if (parameters[i].Declared && parameters[i].Is(stripped))
+                        {
+                            return FieldTypeToDomain(parameters[i].DaoType);
+                        }
+                    }
+                }
                 if (sources is not null
                     && NullSafety.TryResolveColumn(node.Text, sources, out int slotIndex, out ColumnDescriptor? col, out int derivedIdx))
                 {
@@ -1211,7 +1517,7 @@ public static class SemanticContractClassifier
 
     internal static ComparisonDomain FieldTypeToDomain(int? daoFieldType) => daoFieldType switch
     {
-        2 or 3 or 4 or 5 or 6 or 7 or 20 or 23 => ComparisonDomain.Numeric, // Byte, Integer, Long, Currency, Single, Double, Decimal, BigInt
+        2 or 3 or 4 or 5 or 6 or 7 or 16 or 19 or 20 or 23 => ComparisonDomain.Numeric, // Byte, Integer, Long, Currency, Single, Double, BigInt (16/19/23), Decimal
         10 or 12 => ComparisonDomain.Text, // Text, Memo
         8 or 26 => ComparisonDomain.DateTime, // Date, DateTime2
         1 => ComparisonDomain.Boolean,

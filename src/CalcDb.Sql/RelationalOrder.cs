@@ -18,10 +18,22 @@ namespace CalcDb.Sql;
 public static unsafe class RelationalOrder
 {
     /// <summary>
-    /// Compare two bare GUID column values (<c>"{guid {...}}"</c> BSTR or Null) using ACE's byte-swapped
-    /// <see cref="ScalarCodecs.GuidTextOrder"/> (<c>evidence/r-q-fmt-sort/guid-order-accdb</c> call 128,
-    /// <c>evidence/r-sort-3/keys-order-sql-accdb</c> call 43). Used when a composite sort falls back to
-    /// per-key comparison (for instance alongside a mixed-type or Decimal key).
+    /// Parses a DAO/ACE GUID BSTR (<c>"{guid {...}}"</c>) into its 16-byte <see cref="Guid"/> value.
+    /// </summary>
+    internal static bool TryParseGuidBstr(ReadOnlySpan<char> chars, out Guid guid)
+    {
+        guid = default;
+        return chars.Length >= 8
+            && chars.StartsWith("{guid ", StringComparison.OrdinalIgnoreCase)
+            && chars.EndsWith('}')
+            && Guid.TryParse(chars[6..^1], out guid);
+    }
+
+    /// <summary>
+    /// Compare two bare GUID column values (<c>"{guid {...}}"</c> BSTR, 16-byte <c>VT_ARRAY|VT_UI1</c>, or Null)
+    /// using ACE's byte-swapped <see cref="ScalarCodecs.GuidTextOrder"/> (<c>evidence/r-q-fmt-sort/guid-order-accdb</c>
+    /// call 128, <c>evidence/r-sort-3/keys-order-sql-accdb</c> call 43). Used when a composite sort falls back to
+    /// per-key comparison (for instance alongside a mixed-type or Decimal key) and for GUID equi-joins.
     /// </summary>
     public static bool TryCompareGuid(in NativeVariant a, in NativeVariant b, out int order)
     {
@@ -32,27 +44,44 @@ public static unsafe class RelationalOrder
             order = aNull == bNull ? 0 : aNull ? -1 : 1;
             return true;
         }
-        if (a.Vt != (ushort)VarType.Bstr || b.Vt != (ushort)VarType.Bstr
-            || !TryWriteGuidOrderBytes(Bstrs.Chars(a.Pointer), out GuidBytes ga)
-            || !TryWriteGuidOrderBytes(Bstrs.Chars(b.Pointer), out GuidBytes gb))
+        if (!TryWriteGuidOrderBytes(in a, out GuidBytes ga)
+            || !TryWriteGuidOrderBytes(in b, out GuidBytes gb))
         {
             return false;
         }
         order = ga.AsSpan().SequenceCompareTo(gb.AsSpan());
         return true;
 
-        static bool TryWriteGuidOrderBytes(ReadOnlySpan<char> chars, out GuidBytes ordered)
+        static bool TryWriteGuidOrderBytes(in NativeVariant v, out GuidBytes ordered)
         {
             ordered = default;
-            if (chars.Length < 8 || !chars.StartsWith("{guid ", StringComparison.OrdinalIgnoreCase) || !chars.EndsWith("}")
-                || !Guid.TryParse(chars[6..^1], out Guid g))
+            if (v.Vt == (ushort)VarType.Bstr)
             {
-                return false;
+                if (v.Pointer == 0 || !TryParseGuidBstr(Bstrs.Chars(v.Pointer), out Guid g))
+                {
+                    return false;
+                }
+                Span<byte> raw = stackalloc byte[16];
+                _ = g.TryWriteBytes(raw);
+                ScalarCodecs.GuidTextOrder(raw, ordered.AsSpan());
+                return true;
             }
-            Span<byte> raw = stackalloc byte[16];
-            _ = g.TryWriteBytes(raw);
-            ScalarCodecs.GuidTextOrder(raw, ordered.AsSpan());
-            return true;
+            if (v.Vt == (ushort)(VarType.Array | VarType.UI1))
+            {
+                if (v.Pointer == 0)
+                {
+                    return false;
+                }
+                (int lower, int count)[] shape = SafeArrays.Shape(v.Pointer);
+                if (shape.Length != 1 || shape[0].count != 16)
+                {
+                    return false;
+                }
+                ReadOnlySpan<byte> raw = new(SafeArrays.ElementPointer(v.Pointer, shape[0].lower), 16);
+                ScalarCodecs.GuidTextOrder(raw, ordered.AsSpan());
+                return true;
+            }
+            return false;
         }
     }
 

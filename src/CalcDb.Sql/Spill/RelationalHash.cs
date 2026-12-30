@@ -522,8 +522,7 @@ public static unsafe class RelationalHash
             ReadOnlySpan<char> chars = Bstrs.Chars(value.Pointer);
             if (isGuid)
             {
-                if (chars.Length < 8 || !chars.StartsWith("{guid ", StringComparison.OrdinalIgnoreCase) || !chars.EndsWith("}")
-                    || !Guid.TryParse(chars[6..^1], out Guid g))
+                if (!RelationalOrder.TryParseGuidBstr(chars, out Guid g))
                 {
                     return false;
                 }
@@ -614,6 +613,17 @@ public static unsafe class RelationalHash
             ReadOnlySpan<byte> bytes = shape[0].count == 0
                 ? default
                 : new ReadOnlySpan<byte>(SafeArrays.ElementPointer(value.Pointer, shape[0].lower), shape[0].count);
+            if (isGuid)
+            {
+                if (bytes.Length != 16)
+                {
+                    return false;
+                }
+                Span<byte> ordered = stackalloc byte[16];
+                ScalarCodecs.GuidTextOrder(bytes, ordered);
+                hash = HashBytes(ordered, seed ^ 0xE7037ED1A0B428DBUL);
+                return true;
+            }
             hash = HashBytes(bytes, seed ^ 0x589965CC75374CC3UL);
             return true;
         }

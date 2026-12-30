@@ -1,8 +1,10 @@
 using System.Collections.Immutable;
 using System.Runtime.InteropServices;
 
+using CalcDb.Expressions;
 using CalcDb.Format;
 using CalcDb.Isam;
+using CalcDb.Sql.Execution;
 using CalcDb.Sql.Specialization;
 using CalcDb.Sql.Spill;
 using CalcDb.Values;
@@ -127,18 +129,35 @@ public struct PhysicalRow
     public RowId PrimaryRowId;
     public RowId?[]? TupleRowIds;
     public NativeVariant[]? MaterializedValues;
+    public ColumnSemanticFlags[]? MaterializedFlags;
     public long OrderToken;
 
     public readonly bool HasMaterializedValues => MaterializedValues is not null;
 
+    public readonly bool HasMaterializedFlags => MaterializedFlags is not null;
+
     public static PhysicalRow FromRowId(RowId rowId, long orderToken) =>
         new() { PrimaryRowId = rowId, OrderToken = orderToken };
 
-    public static PhysicalRow FromValues(NativeVariant[] values, long orderToken, RowId primaryRowId = default) =>
-        new() { PrimaryRowId = primaryRowId, MaterializedValues = values, OrderToken = orderToken };
+    public static PhysicalRow FromValues(
+        NativeVariant[] values,
+        long orderToken,
+        RowId primaryRowId = default,
+        ColumnSemanticFlags[]? flags = null) =>
+        new()
+        {
+            PrimaryRowId = primaryRowId,
+            MaterializedValues = values,
+            MaterializedFlags = flags,
+            OrderToken = orderToken,
+        };
 
-    public static PhysicalRow FromTuple(RowId?[] tuple, long orderToken) =>
-        new() { TupleRowIds = tuple, OrderToken = orderToken };
+    public static PhysicalRow FromTuple(RowId?[]? tuple, long orderToken, bool requiresBaseRowIds = true) =>
+        new()
+        {
+            TupleRowIds = requiresBaseRowIds ? tuple : null,
+            OrderToken = orderToken,
+        };
 }
 
 /// <summary>
@@ -174,33 +193,26 @@ public sealed class PhysicalExecutionContext
     public BoundSelect BoundSelect { get; }
     public ResultKind CursorKind { get; }
     public NativeVariant[] Parameters { get; }
+    public NativeVariant[] OuterValues { get; init; } = [];
     public SqlExecutionOptions? ExecutionOptions { get; }
     public SqlExecutionBudget Budget { get; }
     public ISqlTempStore? TempStore { get; }
     public PlanExecutionTracker? Tracker { get; }
     public CancellationToken CancellationToken { get; }
+    public bool QueryTextRoundTrip { get; init; } = true;
+    public bool SkipDeletedRows { get; init; }
+    public bool IsSubquery { get; init; }
 
     public void MarkOperatorExecuted(int operatorId) => Tracker?.MarkOperatorExecuted(operatorId);
 
-    public PlanOperatorExecutionCounters? TryCounters(int operatorId)
-    {
-        if (Tracker is null)
-        {
-            return null;
-        }
-        try
-        {
-            return Tracker.CountersFor(operatorId);
-        }
-        catch (ArgumentOutOfRangeException)
-        {
-            return null;
-        }
-    }
+    public PlanOperatorExecutionCounters? TryCounters(int operatorId) =>
+        Tracker is not null && Tracker.TryGetCounters(operatorId, out PlanOperatorExecutionCounters? counters)
+            ? counters
+            : null;
 }
 
 /// <summary>
-/// Unified portable scalar pull operator interface (Book v1.3 I-11, II-11 §4, W-14 Phase 2).
+/// Unified portable scalar/batched pull operator interface (Book v1.3 I-11, II-11 §4, Master Plan §5.3, W-14).
 /// </summary>
 public interface IPhysicalOperator : IDisposable
 {
@@ -209,4 +221,31 @@ public interface IPhysicalOperator : IDisposable
     bool Open(PhysicalExecutionContext context, out SqlFailure? failure);
 
     PullStatus PullNext(PhysicalExecutionContext context, out PhysicalRow row, out SqlFailure? failure);
+
+    /// <summary>
+    /// Pulls up to <see cref="RowBatch.Capacity"/> rows into <paramref name="batch"/> for blocking or exhaust pipeline
+    /// segments. Incremental <see cref="OccurrenceStore{T}"/> cursors MUST call scalar <see cref="PullNext"/> to
+    /// preserve lazy-chunk error timing (Book II-11 §4, <c>T-SQL-19</c>).
+    /// </summary>
+    PullStatus PullBatch(PhysicalExecutionContext context, ref RowBatch batch, out SqlFailure? failure)
+    {
+        batch.Clear();
+        failure = null;
+        int capacity = batch.Capacity;
+        for (int i = 0; i < capacity; i++)
+        {
+            PullStatus status = PullNext(context, out PhysicalRow row, out failure);
+            if (status == PullStatus.Failure)
+            {
+                batch.Clear();
+                return PullStatus.Failure;
+            }
+            if (status == PullStatus.End)
+            {
+                return batch.Count > 0 ? PullStatus.Row : PullStatus.End;
+            }
+            batch.AppendRow(ref row);
+        }
+        return PullStatus.Row;
+    }
 }

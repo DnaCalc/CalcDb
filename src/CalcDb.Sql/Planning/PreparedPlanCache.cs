@@ -1,7 +1,9 @@
 using System.Collections.Immutable;
+using System.Numerics;
 using System.Text;
 
 using CalcDb.Expressions;
+using CalcDb.Format;
 using CalcDb.Sql.Specialization;
 
 namespace CalcDb.Sql.Planning;
@@ -31,29 +33,84 @@ public readonly record struct PlanCacheKey(
     ResultKind CursorKind,
     WorkloadFamily WorkloadFamily,
     bool WithOwnerAccess = false,
-    bool HasHostContext = false);
+    bool HasHostContext = false,
+    int CardinalityBucket = 0);
 
 /// <summary>
-/// Immutable cached planner artifact storing the compiled <see cref="Planning.PhysicalPlan"/> and shared
-/// <see cref="InstalledPlanTemplate"/> (II-11 §32: "A topology shared as an immutable description still has
-/// distinct execution IDs and state"). Never holds mutable per-execution state or disposed <see cref="BoundSelect"/>
-/// references: call <see cref="BeginExecution"/> to obtain a fresh <see cref="PlanExecutionTracker"/> with a distinct
-/// <see cref="PlanExecutionTracker.ExecutionId"/>.
+/// Immutable, cacheable compiled query template storing the detached <see cref="Planning.PhysicalPlan"/>
+/// (carrying immutable <see cref="ExpressionProgram"/>s and <see cref="TupleSchema"/>), shared
+/// <see cref="InstalledPlanTemplate"/>, parameter descriptors, normalized source SQL, and referenced tables
+/// (Master Plan §5.4, H-4, Perf-7, II-11 §32). Holds zero mutable execution state and zero unmanaged handles.
+/// </summary>
+public sealed class CompiledQueryTemplate
+{
+    public CompiledQueryTemplate(
+        PlanCacheKey key,
+        PhysicalPlan physicalPlan,
+        TupleSchema outputSchema,
+        ImmutableArray<QueryParameter> parameters,
+        ImmutableHashSet<string> referencedTables,
+        string sourceSql = "",
+        bool ansi92Like = false)
+    {
+        ArgumentNullException.ThrowIfNull(physicalPlan);
+        ArgumentNullException.ThrowIfNull(outputSchema);
+        Key = key;
+        PhysicalPlan = physicalPlan.DetachForCache();
+        OutputSchema = outputSchema;
+        Parameters = parameters.IsDefault ? ImmutableArray<QueryParameter>.Empty : parameters;
+        ReferencedTables = referencedTables ?? ImmutableHashSet<string>.Empty.WithComparer(StringComparer.OrdinalIgnoreCase);
+        SourceSql = string.IsNullOrEmpty(sourceSql) ? key.QueryKey : sourceSql;
+        Ansi92Like = ansi92Like;
+    }
+
+    public PlanCacheKey Key { get; }
+    public PhysicalPlan PhysicalPlan { get; }
+    public TupleSchema OutputSchema { get; }
+    public InstalledPlanTemplate PlanTemplate => PhysicalPlan.Template;
+    public ImmutableArray<QueryParameter> Parameters { get; }
+    public IReadOnlySet<string> ReferencedTables { get; }
+    public string SourceSql { get; }
+    public bool Ansi92Like { get; }
+    public ResultKind CursorKind => Key.CursorKind;
+    public long SchemaGeneration => Key.SchemaGeneration;
+    public int CardinalityBucket => Key.CardinalityBucket;
+
+    /// <summary>Starts a fresh per-execution diagnostic tracker with a unique <see cref="PlanExecutionTracker.ExecutionId"/>.</summary>
+    public PlanExecutionTracker BeginExecution() => PhysicalPlan.Template.BeginExecution();
+}
+
+/// <summary>
+/// Immutable cached planner artifact storing the compiled <see cref="Planning.PhysicalPlan"/>,
+/// <see cref="CompiledQueryTemplate"/>, and shared <see cref="InstalledPlanTemplate"/> (II-11 §32: "A topology shared
+/// as an immutable description still has distinct execution IDs and state"). Never holds mutable per-execution state
+/// or disposed <see cref="BoundSelect"/> references: call <see cref="BeginExecution"/> to obtain a fresh
+/// <see cref="PlanExecutionTracker"/> with a distinct <see cref="PlanExecutionTracker.ExecutionId"/>.
 /// </summary>
 public sealed class CachedQueryPlan
 {
     internal CachedQueryPlan(
         PlanCacheKey key,
         PhysicalPlan physicalPlan,
-        ImmutableHashSet<string> referencedTables)
+        ImmutableHashSet<string> referencedTables,
+        CompiledQueryTemplate? compiledTemplate = null)
     {
         Key = key;
         PhysicalPlan = physicalPlan;
         ReferencedTables = referencedTables;
+        CompiledTemplate = compiledTemplate ?? new CompiledQueryTemplate(
+            key,
+            physicalPlan,
+            physicalPlan.Root.OutputSchema ?? TupleSchema.Empty,
+            ImmutableArray<QueryParameter>.Empty,
+            referencedTables,
+            key.QueryKey,
+            key.WildcardMode == SqlWildcardMode.Ansi92);
     }
 
     public PlanCacheKey Key { get; }
     public PhysicalPlan PhysicalPlan { get; }
+    public CompiledQueryTemplate CompiledTemplate { get; }
     public InstalledPlanTemplate Template => PhysicalPlan.Template;
     public long SchemaGeneration => Key.SchemaGeneration;
     public IReadOnlySet<string> ReferencedTables { get; }
@@ -223,6 +280,64 @@ public sealed class PreparedPlanCache
         return sb.ToString();
     }
 
+    /// <summary>
+    /// Computes a coarse cardinality bucket over <paramref name="tableNames"/> using
+    /// <c>BitOperations.Log2((ulong)rowCount + 1) &gt;&gt; 1</c> (Master Plan §5.4, H-4) so staging tables growing from
+    /// 0 rows to large row counts automatically produce a distinct <see cref="PlanCacheKey"/> and re-optimize.
+    /// </summary>
+    public static int ComputeCardinalityBucket(ISqlDatabase database, IEnumerable<string> tableNames)
+    {
+        ArgumentNullException.ThrowIfNull(database);
+        ArgumentNullException.ThrowIfNull(tableNames);
+
+        List<string>? uniqueSorted = null;
+        string? singleTable = null;
+        foreach (string name in tableNames)
+        {
+            if (string.IsNullOrEmpty(name))
+            {
+                continue;
+            }
+            if (singleTable is null)
+            {
+                singleTable = name;
+            }
+            else if (!string.Equals(singleTable, name, StringComparison.OrdinalIgnoreCase))
+            {
+                if (uniqueSorted is null)
+                {
+                    uniqueSorted = [singleTable, name];
+                }
+                else if (!uniqueSorted.Contains(name, StringComparer.OrdinalIgnoreCase))
+                {
+                    uniqueSorted.Add(name);
+                }
+            }
+        }
+
+        if (singleTable is null)
+        {
+            return 0;
+        }
+        if (uniqueSorted is null)
+        {
+            TableDefinition? tbl = database.Table(singleTable);
+            ulong rows = tbl is not null ? tbl.RowCount : 0UL;
+            return BitOperations.Log2(rows + 1UL) >> 1;
+        }
+
+        uniqueSorted.Sort(StringComparer.OrdinalIgnoreCase);
+        int combined = 17;
+        for (int i = 0; i < uniqueSorted.Count; i++)
+        {
+            TableDefinition? tbl = database.Table(uniqueSorted[i]);
+            ulong rows = tbl is not null ? tbl.RowCount : 0UL;
+            int bucket = BitOperations.Log2(rows + 1UL) >> 1;
+            combined = (combined * 31) + bucket;
+        }
+        return combined;
+    }
+
     /// <summary>Builds a deterministic <see cref="PlanCacheKey"/> from a bound query and database context.</summary>
     public PlanCacheKey BuildKey(
         BoundSelect bound,
@@ -246,6 +361,7 @@ public sealed class PreparedPlanCache
         string dbOrder = bound.Context.DatabaseOrder?.Identity ?? "None";
         string textOrder = bound.Context.TextOrder?.Identity ?? "None";
         string collationKey = $"DB:{dbOrder}|Text:{textOrder}|Cmp:{bound.Context.Compare}|Use:{bound.Context.Use}";
+        int cardinalityBucket = ComputeCardinalityBucket(database, CollectReferencedTables(bound));
         return new PlanCacheKey(
             normalized,
             effectiveGen,
@@ -255,7 +371,8 @@ public sealed class PreparedPlanCache
             cursorKind,
             workloadFamily,
             WithOwnerAccess: bound.WithOwnerAccess,
-            HasHostContext: bound.HostContext is not null);
+            HasHostContext: bound.HostContext is not null,
+            CardinalityBucket: cardinalityBucket);
     }
 
     /// <summary>Attempts a cache lookup; refreshes LRU recency on hit.</summary>
@@ -290,12 +407,26 @@ public sealed class PreparedPlanCache
             planFactory,
             referencedTables is null ? null : () => referencedTables);
 
-    private CachedQueryPlan GetOrAddCore(
-        PlanCacheKey key,
-        Func<PhysicalPlan> planFactory,
-        Func<IReadOnlyCollection<string>>? referencedTablesFactory)
+    /// <summary>Attempts a cache lookup for a <see cref="CompiledQueryTemplate"/>; refreshes LRU recency on hit.</summary>
+    public bool TryGetTemplate(PlanCacheKey key, out CompiledQueryTemplate? template)
     {
-        ArgumentNullException.ThrowIfNull(planFactory);
+        if (TryGet(key, out CachedQueryPlan? cached) && cached is not null)
+        {
+            template = cached.CompiledTemplate;
+            return true;
+        }
+        template = null;
+        return false;
+    }
+
+    /// <summary>
+    /// Looks up <paramref name="key"/> in the bounded LRU cache or compiles via <paramref name="templateFactory"/> on miss.
+    /// </summary>
+    public CompiledQueryTemplate GetOrAddTemplate(
+        PlanCacheKey key,
+        Func<CompiledQueryTemplate> templateFactory)
+    {
+        ArgumentNullException.ThrowIfNull(templateFactory);
 
         long startInvalidationSeq;
         lock (_lock)
@@ -304,44 +435,101 @@ public sealed class PreparedPlanCache
             {
                 _hits++;
                 MoveToFrontUnsafe(existing);
-                return existing.Value.Value;
+                return existing.Value.Value.CompiledTemplate;
             }
             _misses++;
             startInvalidationSeq = _invalidationSeq;
         }
 
-        // Gate 4 M-2: detach transient BoundSelect / OptimizedLogicalPlan before admitting to cache.
-        PhysicalPlan compiled = planFactory().DetachForCache();
-        IReadOnlyCollection<string>? collected = referencedTablesFactory?.Invoke();
-        var tables = collected is null
-            ? ImmutableHashSet<string>.Empty.WithComparer(StringComparer.OrdinalIgnoreCase)
-            : collected.ToImmutableHashSet(StringComparer.OrdinalIgnoreCase);
-        var entry = new CachedQueryPlan(key, compiled, tables);
+        CompiledQueryTemplate compiled = templateFactory();
+        bool hasHostBound = key.HasHostContext || compiled.PhysicalPlan.HasHostBoundPrograms();
+        ImmutableHashSet<string> tables = compiled.ReferencedTables is ImmutableHashSet<string> ihs
+            ? ihs
+            : compiled.ReferencedTables.ToImmutableHashSet(StringComparer.OrdinalIgnoreCase);
+        if (hasHostBound)
+        {
+            return compiled;
+        }
+        var entry = new CachedQueryPlan(key, compiled.PhysicalPlan, tables, compiled);
 
         lock (_lock)
         {
-            // Never admit a plan compiled under an obsolete schema generation or concurrently invalidated table.
             if (key.SchemaGeneration < _schemaGeneration)
             {
-                return entry;
+                return compiled;
             }
             foreach (string tbl in tables)
             {
                 if (_tableEpochs.TryGetValue(tbl, out long tableSeq) && tableSeq > startInvalidationSeq)
                 {
-                    return entry;
+                    return compiled;
                 }
             }
 
             if (_map.TryGetValue(key, out LinkedListNode<CacheNode>? raced))
             {
                 MoveToFrontUnsafe(raced);
-                return raced.Value.Value;
+                return raced.Value.Value.CompiledTemplate;
             }
 
             InsertFrontUnsafe(key, entry);
-            return entry;
+            return compiled;
         }
+    }
+
+    /// <summary>
+    /// End-to-end cached compilation entry point producing an immutable <see cref="CompiledQueryTemplate"/>
+    /// sharing the same LRU cache slot as <see cref="GetOrPlan"/> (Master Plan §5.4, H-4, Perf-7).
+    /// </summary>
+    public CompiledQueryTemplate GetOrCompileTemplate(
+        BoundSelect bound,
+        ISqlDatabase database,
+        ResultKind cursorKind = ResultKind.Snapshot,
+        WorkloadFamily workloadFamily = WorkloadFamily.BulkSqlResidentOrSpilled,
+        string? queryKey = null,
+        CatalogStatisticsProvider? stats = null,
+        SqlCostModel? costModel = null,
+        long? schemaGenerationOverride = null)
+    {
+        ArgumentNullException.ThrowIfNull(bound);
+        ArgumentNullException.ThrowIfNull(database);
+
+        PlanCacheKey key = BuildKey(bound, database, cursorKind, workloadFamily, queryKey, schemaGenerationOverride);
+        if (key.HasHostContext)
+        {
+            return BuildTemplateUncached(key, bound, database, cursorKind, workloadFamily, stats, costModel);
+        }
+        return GetOrAddTemplate(
+            key,
+            () => BuildTemplateUncached(key, bound, database, cursorKind, workloadFamily, stats, costModel));
+    }
+
+    private static CompiledQueryTemplate BuildTemplateUncached(
+        PlanCacheKey key,
+        BoundSelect bound,
+        ISqlDatabase database,
+        ResultKind cursorKind,
+        WorkloadFamily workloadFamily,
+        CatalogStatisticsProvider? stats,
+        SqlCostModel? costModel)
+    {
+        LogicalPlan logical = LogicalPlanBuilder.Build(bound, database, cursorKind);
+        OptimizedLogicalPlan optimized = LogicalOptimizer.Optimize(logical);
+        var selector = new AccessPathSelector(stats, costModel);
+        PhysicalPlan rawPhysical = selector.Plan(optimized, workloadFamily, planGeneration: key.SchemaGeneration);
+        bool hostBound = rawPhysical.HasHostBoundPrograms();
+        PhysicalPlan physical = rawPhysical.DetachForCache();
+        TupleSchema outputSchema = physical.Root.OutputSchema ?? AccessPathSelector.BuildOutputSchema(bound);
+        ImmutableArray<QueryParameter> paramDescriptors = [.. bound.Parameters];
+        ImmutableHashSet<string> tables = CollectReferencedTables(bound).ToImmutableHashSet(StringComparer.OrdinalIgnoreCase);
+        return new CompiledQueryTemplate(
+            hostBound ? key with { HasHostContext = true } : key,
+            physical,
+            outputSchema,
+            paramDescriptors,
+            tables,
+            bound.Source,
+            bound.Ansi92Like);
     }
 
     /// <summary>
@@ -371,7 +559,78 @@ public sealed class PreparedPlanCache
                 var selector = new AccessPathSelector(stats, costModel);
                 return selector.Plan(optimized, workloadFamily, planGeneration: key.SchemaGeneration);
             },
-            () => CollectReferencedTables(bound));
+            () => CollectReferencedTables(bound),
+            bound);
+    }
+
+    private CachedQueryPlan GetOrAddCore(
+        PlanCacheKey key,
+        Func<PhysicalPlan> planFactory,
+        Func<IReadOnlyCollection<string>>? referencedTablesFactory,
+        BoundSelect? bound = null)
+    {
+        ArgumentNullException.ThrowIfNull(planFactory);
+
+        long startInvalidationSeq;
+        lock (_lock)
+        {
+            if (_map.TryGetValue(key, out LinkedListNode<CacheNode>? existing))
+            {
+                _hits++;
+                MoveToFrontUnsafe(existing);
+                return existing.Value.Value;
+            }
+            _misses++;
+            startInvalidationSeq = _invalidationSeq;
+        }
+
+        // Gate 4 M-2 & B-2: check host-bound programs BEFORE DetachForCache strips them; never admit host-bound plans to cache!
+        PhysicalPlan rawCompiled = planFactory();
+        bool hasHostBound = key.HasHostContext || rawCompiled.HasHostBoundPrograms();
+        PhysicalPlan compiled = rawCompiled.DetachForCache();
+        IReadOnlyCollection<string>? collected = referencedTablesFactory?.Invoke();
+        var tables = collected is null
+            ? ImmutableHashSet<string>.Empty.WithComparer(StringComparer.OrdinalIgnoreCase)
+            : collected.ToImmutableHashSet(StringComparer.OrdinalIgnoreCase);
+        CompiledQueryTemplate template = new(
+            hasHostBound ? key with { HasHostContext = true } : key,
+            compiled,
+            compiled.Root.OutputSchema ?? (bound is not null ? AccessPathSelector.BuildOutputSchema(bound) : TupleSchema.Empty),
+            bound is not null ? [.. bound.Parameters] : ImmutableArray<QueryParameter>.Empty,
+            tables,
+            bound?.Source ?? key.QueryKey,
+            bound?.Ansi92Like ?? (key.WildcardMode == SqlWildcardMode.Ansi92));
+        var entry = new CachedQueryPlan(key, compiled, tables, template);
+
+        if (hasHostBound)
+        {
+            return entry;
+        }
+
+        lock (_lock)
+        {
+            // Never admit a plan compiled under an obsolete schema generation or concurrently invalidated table.
+            if (key.SchemaGeneration < _schemaGeneration)
+            {
+                return entry;
+            }
+            foreach (string tbl in tables)
+            {
+                if (_tableEpochs.TryGetValue(tbl, out long tableSeq) && tableSeq > startInvalidationSeq)
+                {
+                    return entry;
+                }
+            }
+
+            if (_map.TryGetValue(key, out LinkedListNode<CacheNode>? raced))
+            {
+                MoveToFrontUnsafe(raced);
+                return raced.Value.Value;
+            }
+
+            InsertFrontUnsafe(key, entry);
+            return entry;
+        }
     }
 
     /// <summary>

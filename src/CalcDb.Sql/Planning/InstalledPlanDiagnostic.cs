@@ -419,20 +419,52 @@ public sealed record InstalledPlanDiagnostic(
 
         if (HasExecuted)
         {
+            long maxInputOccurrences = 0;
             foreach (PlanOperatorExecutionCountersSnapshot c in OperatorCounters.Values)
             {
                 if (!c.IsActualMeasured)
                 {
                     continue;
                 }
-                if (c.InputOccurrences > demandedRows)
+                if (c.InputOccurrences > maxInputOccurrences)
                 {
-                    demandedRows = c.InputOccurrences;
+                    maxInputOccurrences = c.InputOccurrences;
                 }
                 demandedBytes += c.BytesDecoded;
                 spillBytes += c.TempWriteBytes + c.TempReadBytes;
                 spillFiles += c.RunPartitionCount;
             }
+
+            long rootDemanded = 0;
+            if (OperatorGraph.Count > 0)
+            {
+                HashSet<int>? childIds = null;
+                for (int i = 0; i < OperatorGraph.Count; i++)
+                {
+                    IReadOnlyList<int> inputs = OperatorGraph[i].ChildOperatorIds;
+                    for (int j = 0; j < inputs.Count; j++)
+                    {
+                        (childIds ??= []).Add(inputs[j]);
+                    }
+                }
+                for (int i = 0; i < OperatorGraph.Count; i++)
+                {
+                    int opId = OperatorGraph[i].OperatorId;
+                    if (childIds is not null && childIds.Contains(opId))
+                    {
+                        continue;
+                    }
+                    if (OperatorCounters.TryGetValue(opId, out PlanOperatorExecutionCountersSnapshot? rootC) && rootC.IsActualMeasured)
+                    {
+                        long candidate = Math.Max(rootC.InputOccurrences, rootC.OutputOccurrences);
+                        if (candidate > rootDemanded)
+                        {
+                            rootDemanded = candidate;
+                        }
+                    }
+                }
+            }
+            demandedRows = rootDemanded > 0 ? rootDemanded : maxInputOccurrences;
         }
 
         string graph = string.Join(" -> ", OperatorGraph.Select(static n =>
@@ -460,8 +492,9 @@ public sealed record InstalledPlanDiagnostic(
     }
 
     /// <summary>
-    /// Returns true ONLY when at least one join operator was installed as <see cref="PlanImplementationKind.HashSpillable"/>
-    /// (<c>GraceHashJoin</c>), actually executed, and was NOT replaced by a runtime fallback (II-11 §32, T-SQL-82).
+    /// Returns true ONLY when at least one join operator either was installed as <see cref="PlanImplementationKind.HashSpillable"/>
+    /// (<c>GraceHashJoin</c>), actually executed, and was NOT replaced by a non-hash fallback, OR was replaced at runtime
+    /// by an executed <c>grace-hj:</c> segment (II-11 §32, T-SQL-82).
     /// </summary>
     public bool ExecutedGraceHashJoin()
     {
@@ -472,11 +505,87 @@ public sealed record InstalledPlanDiagnostic(
         for (int i = 0; i < OperatorGraph.Count; i++)
         {
             InstalledOperatorNode node = OperatorGraph[i];
-            if (node.Kind == PlanOperatorKind.Join
-                && node.ChosenImplementation == PlanImplementationKind.HashSpillable
+            if (node.Kind != PlanOperatorKind.Join)
+            {
+                continue;
+            }
+            if (node.ChosenImplementation == PlanImplementationKind.HashSpillable
                 && node.WasExecuted
                 && !node.WasReplacedByFallback
                 && !WasOperatorReplaced(node.OperatorId))
+            {
+                return true;
+            }
+            if (node.WasExecuted
+                && node.WasReplacedByFallback
+                && node.ActiveSegmentId is { } activeSeg
+                && activeSeg.StartsWith("grace-hj:", StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Returns true ONLY when at least one join operator executed live as an <c>IndexedNestedLoopJoin</c> (<c>inlj:</c>)
+    /// without being replaced by a fallback segment (II-11 §32, T-SQL-82, Wave R7).
+    /// </summary>
+    public bool ExecutedIndexedNestedLoopJoin()
+    {
+        if (!HasExecuted)
+        {
+            return false;
+        }
+        for (int i = 0; i < OperatorGraph.Count; i++)
+        {
+            InstalledOperatorNode node = OperatorGraph[i];
+            if (node.Kind != PlanOperatorKind.Join || !node.WasExecuted)
+            {
+                continue;
+            }
+            if (!node.WasReplacedByFallback
+                && !WasOperatorReplaced(node.OperatorId)
+                && node.SegmentId.StartsWith("inlj:", StringComparison.Ordinal))
+            {
+                return true;
+            }
+            if (node.WasReplacedByFallback
+                && node.ActiveSegmentId is { } activeSeg
+                && activeSeg.StartsWith("inlj:", StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Returns true ONLY when at least one join operator executed live as a <c>MergeJoin</c> (<c>merge-join:</c>)
+    /// without being replaced by a fallback segment (II-11 §32, T-SQL-82, Wave R7).
+    /// </summary>
+    public bool ExecutedMergeJoin()
+    {
+        if (!HasExecuted)
+        {
+            return false;
+        }
+        for (int i = 0; i < OperatorGraph.Count; i++)
+        {
+            InstalledOperatorNode node = OperatorGraph[i];
+            if (node.Kind != PlanOperatorKind.Join || !node.WasExecuted)
+            {
+                continue;
+            }
+            if (!node.WasReplacedByFallback
+                && !WasOperatorReplaced(node.OperatorId)
+                && node.SegmentId.StartsWith("merge-join:", StringComparison.Ordinal))
+            {
+                return true;
+            }
+            if (node.WasReplacedByFallback
+                && node.ActiveSegmentId is { } activeSeg
+                && activeSeg.StartsWith("merge-join:", StringComparison.Ordinal))
             {
                 return true;
             }
@@ -585,6 +694,9 @@ public sealed class PlanExecutionTracker
         return c;
     }
 
+    public bool TryGetCounters(int operatorId, out PlanOperatorExecutionCounters? counters) =>
+        _counters.TryGetValue(operatorId, out counters);
+
     public void MarkExecutionStarted(int? primaryOperatorId = null)
     {
         lock (_lock)
@@ -637,6 +749,21 @@ public sealed class PlanExecutionTracker
             {
                 _completionDisposition = disposition;
             }
+        }
+    }
+
+    internal bool HasContinuation(PlanContinuationEventKind kind, int operatorId)
+    {
+        lock (_lock)
+        {
+            for (int i = 0; i < _events.Count; i++)
+            {
+                if (_events[i].Kind == kind && _events[i].OperatorId == operatorId)
+                {
+                    return true;
+                }
+            }
+            return false;
         }
     }
 

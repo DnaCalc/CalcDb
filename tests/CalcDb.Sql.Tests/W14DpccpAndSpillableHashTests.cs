@@ -694,11 +694,56 @@ public sealed unsafe class W14DpccpAndSpillableHashTests
             Assert.Equal(expectedVal, rows[i].Value, precision: 6);
         }
 
-        Assert.True(cursor.ExecutedGraceHashJoin, "Expected SelectCursor to execute GraceHashJoinOp for derived-table equi-join.");
+        // Wave R7: Shareholders has PK_SH on Code and H has 300 derived rows vs 15,000 Shareholders ->
+        // DpccpJoinEnumerator plans INLJ and live Family 3 genuinely executes IndexedNestedLoopJoinOp (300 seeks, 0 inner scans)!
+        Assert.True(cursor.ExecutedIndexedNestedLoopJoin, "Expected SelectCursor to execute live IndexedNestedLoopJoinOp against PK_SH.");
+        Assert.Equal(300L, cursor.ExecutedInljSeekCount);
         InstalledPlanDiagnostic diag = cursor.CaptureInstalledPlanDiagnostic();
         Assert.True(diag.HasExecuted);
         Assert.Equal("Completed", diag.CompletionDisposition);
-        Assert.True(diag.ExecutedGraceHashJoin(), "Expected K-PLAN InstalledPlanDiagnostic.ExecutedGraceHashJoin() to report true.");
+        Assert.True(diag.ExecutedIndexedNestedLoopJoin(), "Expected K-PLAN InstalledPlanDiagnostic.ExecutedIndexedNestedLoopJoin() to report true.");
+        Assert.DoesNotContain(diag.ContinuationEvents, c => c.Kind == PlanContinuationEventKind.QualifiedPhysicalSegmentReplaced);
+
+        // Companion unindexed 300 x 15,000 = 4,500,000-pair check: without a PK/index on Code, live Family 3 MUST execute GraceHashJoinOperator!
+        ExecOk(db, "CREATE TABLE ShareholdersNoPk (Code TEXT(20), Name TEXT(60))");
+        for (int start = 1; start <= 15000; start += 2500)
+        {
+            int end = Math.Min(start + 2499, 15000);
+            ExecOk(db, $"INSERT INTO ShareholdersNoPk (Code, Name) SELECT 'SH' & Format(N, '00000'), 'Shareholder ' & N FROM Nums WHERE N >= {start} AND N <= {end}");
+        }
+        db.OnSchemaPublished(db.PageCount);
+
+        const string unindexedSql =
+            "SELECT S.Name, H.MyRandValue " +
+            "FROM (SELECT H.ShareholderCode, SUM(H.RandValue) AS MyRandValue " +
+            "      FROM Holdings AS H " +
+            "      WHERE H.[Date] = #27 Nov 2026# " +
+            "      GROUP BY H.ShareholderCode " +
+            "      HAVING SUM(H.RandValue) >= 1000000000.000000) AS H " +
+            "INNER JOIN ShareholdersNoPk AS S ON H.ShareholderCode = S.Code " +
+            "ORDER BY H.MyRandValue DESC";
+
+        using BoundSelect? unidxPlan = BoundSelect.Prepare(unindexedSql, db, out SqlFailure? ubf);
+        Assert.True(unidxPlan is not null && ubf is null, $"Bind failed: {ubf}");
+        using SelectCursor? unidxCursor = SelectCursor.Open(unidxPlan!, db, ResultKind.Snapshot, null, out SqlFailure? uof);
+        Assert.True(unidxCursor is not null && uof is null, $"Open failed: {uof}");
+
+        var unidxRows = new List<(string Name, double Value)>();
+        unidxCursor!.MoveFirst();
+        while (!unidxCursor.Eof)
+        {
+            Assert.Null(unidxCursor.FetchFailure);
+            Assert.True(unidxCursor.Read(0, out NativeVariant nameVar, out SqlFailure? rf0), rf0?.ToString());
+            Assert.True(unidxCursor.Read(1, out NativeVariant valVar, out SqlFailure? rf1), rf1?.ToString());
+            unidxRows.Add((FormatVariant(nameVar), valVar.Double));
+            unidxCursor.MoveNext();
+        }
+        Assert.Equal(rows, unidxRows);
+        Assert.True(unidxCursor.ExecutedGraceHashJoin, "Expected unindexed 300x15,000 derived join to execute live GraceHashJoinOperator.");
+        InstalledPlanDiagnostic unidxDiag = unidxCursor.CaptureInstalledPlanDiagnostic();
+        Assert.True(unidxDiag.HasExecuted);
+        Assert.Equal("Completed", unidxDiag.CompletionDisposition);
+        Assert.True(unidxDiag.ExecutedGraceHashJoin(), "Expected K-PLAN InstalledPlanDiagnostic.ExecutedGraceHashJoin() to report true.");
     }
 
     [Fact]
@@ -760,11 +805,17 @@ public sealed unsafe class W14DpccpAndSpillableHashTests
             "LEFT JOIN BaseItems AS B ON (D.GrpId = B.GrpId AND D.Code = B.Code) " +
             "ORDER BY D.GrpId, D.Code, B.Label",
 
-            // 4. Derived-to-derived INNER JOIN (both sides derived, > 256 pairs!)
+            // 4. Derived-to-derived INNER JOIN (both sides GROUP BY Code -> live MergeJoinOp in Wave R7!)
             "SELECT A.Code, A.Total, B.Cnt " +
             "FROM (SELECT Code, SUM(Amt) AS Total FROM Txns GROUP BY Code) AS A " +
             "INNER JOIN (SELECT Code, COUNT(*) AS Cnt FROM BaseItems GROUP BY Code) AS B ON A.Code = B.Code " +
             "ORDER BY A.Code",
+
+            // 5. Derived-to-derived INNER JOIN on non-leading group key -> live GraceHashJoinOperator + spill!
+            "SELECT A.GrpId, A.Code, A.Total, B.Cnt " +
+            "FROM (SELECT GrpId, Code, SUM(Amt) AS Total FROM Txns GROUP BY GrpId, Code) AS A " +
+            "INNER JOIN (SELECT Code, COUNT(*) AS Cnt FROM BaseItems GROUP BY Code) AS B ON A.Code = B.Code " +
+            "ORDER BY A.GrpId, A.Code",
         ];
 
         foreach (string sql in queries)
@@ -788,12 +839,21 @@ public sealed unsafe class W14DpccpAndSpillableHashTests
                 resCursor.MoveNext();
             }
             Assert.NotEmpty(resident);
-            Assert.True(resCursor.ExecutedGraceHashJoin, $"Expected GraceHashJoinOp execution for: {sql}");
             InstalledPlanDiagnostic diag = resCursor.CaptureInstalledPlanDiagnostic();
             bool plannedGrace = resCursor.InstalledPhysicalPlan!.EnumerateNodes().Any(static n => n.Kind == PhysicalOperatorKind.GraceHashJoin);
-            if (plannedGrace)
+            bool plannedMerge = resCursor.InstalledPhysicalPlan!.EnumerateNodes().Any(static n => n.Kind == PhysicalOperatorKind.MergeJoin);
+            if (plannedMerge)
             {
-                Assert.True(diag.ExecutedGraceHashJoin(), $"Expected K-PLAN ExecutedGraceHashJoin() for: {sql}");
+                Assert.True(resCursor.ExecutedMergeJoin, $"Expected live MergeJoinOp execution for sorted derived-to-derived join: {sql}");
+                Assert.True(diag.ExecutedMergeJoin(), $"Expected K-PLAN ExecutedMergeJoin() for: {sql}");
+            }
+            else
+            {
+                Assert.True(resCursor.ExecutedGraceHashJoin, $"Expected GraceHashJoinOperator execution for: {sql}");
+                if (plannedGrace)
+                {
+                    Assert.True(diag.ExecutedGraceHashJoin(), $"Expected K-PLAN ExecutedGraceHashJoin() for: {sql}");
+                }
             }
 
             using var store = new MemorySqlTempStore();

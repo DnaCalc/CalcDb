@@ -198,8 +198,8 @@ public static class LargeFileProperty
     {
         failure = null;
         var source = new PageSource(cache, overlay);
-        using PagePin? page0Pin = source.Pin(0).Pin;
-        if (page0Pin is null)
+        using PinLeaseResult page0Pin = source.PinLease(0);
+        if (!page0Pin.Succeeded)
         {
             failure = "page 0 could not be pinned";
             return new LargeFileAdmissionDecision(
@@ -256,9 +256,9 @@ public static class LargeFileProperty
         ArgumentNullException.ThrowIfNull(cache);
         ArgumentNullException.ThrowIfNull(d);
 
-        using (PagePin? page0Pin = new PageSource(cache).Pin(0).Pin)
+        using (PinLeaseResult page0Pin = new PageSource(cache).PinLease(0))
         {
-            if (page0Pin is null)
+            if (!page0Pin.Succeeded)
             {
                 return new SchemaOutcome(new SchemaRefusal(null, "page 0 could not be read"), default, pageCount);
             }

@@ -365,7 +365,9 @@ public sealed unsafe class Wave186R99NotModelledExprTests
         });
         publisher.GrantCapability(nzCap);
         ExpressionHostContext hostCtx = ExpressionHostContext.AccessApplicationEval(registry, publisher);
+#pragma warning disable CS0618 // TEMPORARY_W14B_SHIM: legacy BoundExpression test caller
         using BoundExpression? hostNz = BoundExpression.Compile("Nz(Null, 5)", new ExpressionSchema(tableT), db.Context, hostCtx, out ExpressionFailure? hostFail);
+#pragma warning restore CS0618
         Assert.Null(hostFail);
         Assert.NotNull(hostNz);
         Assert.True(hostNz!.Evaluate(new EmptyExprRow()), hostNz.LastFailure?.ToString());

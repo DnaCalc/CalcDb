@@ -683,10 +683,10 @@ public sealed class EditFrame : IDisposable
                 PrivateOverlay? attOverlay = _workspace.OverlayOf(attCheckWriter.File);
                 if (attCheckWriter.IsAccdb(attOverlay))
                 {
-                    using PagePin? attTdefPin = (attOverlay is not null
-                        ? new PageSource(attCheckWriter.File, attOverlay).Pin(s.Table.FirstPage)
-                        : attCheckWriter.File.Pin(s.Table.FirstPage)).Pin;
-                    ulong attLiveRows = attTdefPin is not null
+                    using PinLeaseResult attTdefPin = attOverlay is not null
+                        ? new PageSource(attCheckWriter.File, attOverlay).PinLease(s.Table.FirstPage)
+                        : attCheckWriter.File.PinLease(s.Table.FirstPage);
+                    ulong attLiveRows = attTdefPin.Succeeded
                         ? FormatDescriptor.Jet4Family.TableDef.RowCount.Read(attTdefPin.Bytes)
                         : (ulong)s.Table.RowCount;
                     // R-COMPLEX-1 / R-FMT-2 (evidence/r-q78-dao-inproc-ready-gate/att-nonempty-3058-pages fce50923ad.a1):
@@ -2281,10 +2281,10 @@ public sealed class EditFrame : IDisposable
                         && s.Table.LogicalIndexes.Any(l => l.PhysicalNumber == 2
                             && string.Equals(l.Name, "IdxFKPrimaryScalar", StringComparison.Ordinal));
                     PrivateOverlay? liveOverlay = _workspace.OverlayOf(nullWriter.File);
-                    using PagePin? liveTdefPin = (liveOverlay is not null
-                        ? new PageSource(nullWriter.File, liveOverlay).Pin(s.Table.FirstPage)
-                        : nullWriter.File.Pin(s.Table.FirstPage)).Pin;
-                    ulong liveRowCount = liveTdefPin is not null
+                    using PinLeaseResult liveTdefPin = liveOverlay is not null
+                        ? new PageSource(nullWriter.File, liveOverlay).PinLease(s.Table.FirstPage)
+                        : nullWriter.File.PinLease(s.Table.FirstPage);
+                    ulong liveRowCount = liveTdefPin.Succeeded
                         ? FormatDescriptor.Jet4Family.TableDef.RowCount.Read(liveTdefPin.Bytes)
                         : (ulong)s.Table.RowCount;
                     bool recordedNonEmptyAttachment3058 = liveRowCount > 0
@@ -2597,9 +2597,9 @@ public sealed class EditFrame : IDisposable
                 List<LogicalIndex> childFks = [.. s.Table.LogicalIndexes.Where(l => l.IndexType == fkType && l.RelatedTableType != 1)];
                 bool hasPkAt0 = s.Table.LogicalIndexes.Any(l => l.PhysicalNumber == 0 && l.IndexType == pkType);
                 ulong liveRowCount;
-                using (PagePin? tdefPin = fkSingleWriter.File.Pin(s.Table.FirstPage).Pin)
+                using (PinLeaseResult tdefPin = fkSingleWriter.File.PinLease(s.Table.FirstPage))
                 {
-                    liveRowCount = tdefPin is not null
+                    liveRowCount = tdefPin.Succeeded
                         ? FormatDescriptor.Jet4Family.TableDef.RowCount.Read(tdefPin.Bytes)
                         : (ulong)s.Table.RowCount;
                 }
@@ -4932,8 +4932,8 @@ public sealed class EditFrame : IDisposable
 
         ReadOnlyMemory<byte>? ReadPage(uint page)
         {
-            using PagePin? pin = source.Pin(page).Pin;
-            return pin is null ? null : pin.Bytes.ToArray();
+            using PinLeaseResult pin = source.PinLease(page);
+            return pin.Succeeded ? pin.Bytes.ToArray() : null;
         }
 
         TableDefSegmentView? ccView = TableDefSegmentView.Open(18u, ReadPage, d, 64, out string? ccViewFail);
@@ -5067,8 +5067,8 @@ public sealed class EditFrame : IDisposable
 
         ReadOnlyMemory<byte>? ReadPage(uint page)
         {
-            using PagePin? pin = source.Pin(page).Pin;
-            return pin is null ? null : pin.Bytes.ToArray();
+            using PinLeaseResult pin = source.PinLease(page);
+            return pin.Succeeded ? pin.Bytes.ToArray() : null;
         }
 
         TableDefSegmentView? ccView = TableDefSegmentView.Open(18u, ReadPage, d, 64, out string? ccViewFail);

@@ -286,7 +286,7 @@ public static class UsageMapRelocator
             tableDefFirstPage,
             p => source.TryGetWorkingPage(p, out byte[]? working) && working is not null
                 ? new ReadOnlyMemory<byte>(working)
-                : (source.Pin(p).Pin is { } pin ? CopyAndDispose(pin) : null),
+                : PinCopyAndDispose(source, p),
             d,
             maxPages: 64,
             out _);
@@ -303,12 +303,10 @@ public static class UsageMapRelocator
         return staticOwnedMap;
     }
 
-    private static ReadOnlyMemory<byte> CopyAndDispose(PagePin pin)
+    private static ReadOnlyMemory<byte>? PinCopyAndDispose(PageSource source, uint page)
     {
-        using (pin)
-        {
-            return new ReadOnlyMemory<byte>(pin.Bytes.ToArray());
-        }
+        using PinLeaseResult pin = source.PinLease(page);
+        return pin.Succeeded ? new ReadOnlyMemory<byte>(pin.Bytes.ToArray()) : null;
     }
 
     internal static bool TryOpenEffectiveTableDefView(
@@ -347,8 +345,8 @@ public static class UsageMapRelocator
                 }
                 else if (bytes is null)
                 {
-                    using PagePin? pin = new PageSource(cache, seen).Pin(page).Pin;
-                    if (pin is null)
+                    using PinLeaseResult pin = new PageSource(cache, seen).PinLease(page);
+                    if (!pin.Succeeded)
                     {
                         return null;
                     }
@@ -361,8 +359,8 @@ public static class UsageMapRelocator
         {
             return bytes;
         }
-        using PagePin? basePin = new PageSource(cache, seen).Pin(page).Pin;
-        return basePin?.Bytes.ToArray();
+        using PinLeaseResult basePin = new PageSource(cache, seen).PinLease(page);
+        return basePin.Succeeded ? basePin.Bytes.ToArray() : null;
     }
 
     private static bool AllocatePage(PageAllocator allocator, PrivateOverlay? seen, List<PageEdit> globalEdits, out uint page, out string? failure)

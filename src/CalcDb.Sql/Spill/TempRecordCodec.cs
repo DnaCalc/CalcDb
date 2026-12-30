@@ -944,6 +944,602 @@ public static unsafe class TempRecordCodec
         return true;
     }
 
+    /// <summary>
+    /// Computes the exact encoded byte length of <paramref name="cells"/> without allocating or performing
+    /// chunk/owner-table side effects (Perf-5 / H-2).
+    /// </summary>
+    public static bool TryMeasureEncodedLength(
+        ReadOnlySpan<NativeVariant> cells,
+        out int encodedBytes,
+        out SqlFailure? failure,
+        TempCodecContext? context = null) =>
+        TryMeasureEncodedLength(cells, ReadOnlySpan<NativeVariant>.Empty, out encodedBytes, out failure, context);
+
+    /// <summary>
+    /// Computes the exact encoded byte length of two contiguous logical cell segments
+    /// (<paramref name="firstCells"/> followed by <paramref name="secondCells"/>) without allocating or performing
+    /// chunk/owner-table side effects (Perf-5 / H-2).
+    /// </summary>
+    public static bool TryMeasureEncodedLength(
+        ReadOnlySpan<NativeVariant> firstCells,
+        ReadOnlySpan<NativeVariant> secondCells,
+        out int encodedBytes,
+        out SqlFailure? failure,
+        TempCodecContext? context = null)
+    {
+        encodedBytes = 0;
+        failure = null;
+        int totalCells = checked(firstCells.Length + secondCells.Length);
+        if (totalCells > ushort.MaxValue)
+        {
+            failure = SqlFailure.TempWork(SqlPhase.Open, "TempWork.TooManyCells", $"cell count {totalCells} exceeds ushort.MaxValue");
+            return false;
+        }
+        int maxFrame = context?.MaxRecordFrameBytes ?? TempCodecContext.DefaultMaxRecordFrameBytes;
+        if (maxFrame < HeaderBytes)
+        {
+            failure = SqlFailure.ResourceExceeded(
+                SqlPhase.Open,
+                "Resource.TempRecordFrameTooLarge",
+                $"encoded temporary record minimum length {HeaderBytes} exceeds limit {maxFrame}");
+            return false;
+        }
+
+        long total = HeaderBytes;
+        for (int i = 0; i < firstCells.Length; i++)
+        {
+            if (!TryMeasureCellLength(in firstCells[i], context, out int cellBytes, out failure))
+            {
+                return false;
+            }
+            total += cellBytes;
+            if (total > maxFrame)
+            {
+                failure = SqlFailure.ResourceExceeded(
+                    SqlPhase.Open,
+                    "Resource.TempRecordFrameTooLarge",
+                    $"encoded temporary record length {total} exceeds limit {maxFrame}");
+                return false;
+            }
+        }
+        for (int i = 0; i < secondCells.Length; i++)
+        {
+            if (!TryMeasureCellLength(in secondCells[i], context, out int cellBytes, out failure))
+            {
+                return false;
+            }
+            total += cellBytes;
+            if (total > maxFrame)
+            {
+                failure = SqlFailure.ResourceExceeded(
+                    SqlPhase.Open,
+                    "Resource.TempRecordFrameTooLarge",
+                    $"encoded temporary record length {total} exceeds limit {maxFrame}");
+                return false;
+            }
+        }
+
+        encodedBytes = (int)total;
+        return true;
+    }
+
+    /// <summary>
+    /// Encodes <paramref name="cells"/> directly into <paramref name="destination"/> without allocating.
+    /// When <paramref name="destination"/> is too small, returns <c>false</c> with <paramref name="bufferTooSmall"/>
+    /// set to <c>true</c>, <paramref name="bytesWritten"/> set to the exact required byte length, <paramref name="failure"/>
+    /// set to <c>null</c>, and zero side effects on <paramref name="context"/> (Perf-5 / H-2).
+    /// </summary>
+    public static bool TryEncode(
+        ReadOnlySpan<NativeVariant> cells,
+        long orderToken,
+        uint provenanceHandle,
+        uint keyDescriptorId,
+        uint flags,
+        Span<byte> destination,
+        out int bytesWritten,
+        out bool bufferTooSmall,
+        out SqlFailure? failure,
+        TempCodecContext? context = null,
+        CancellationToken cancellation = default) =>
+        TryEncode(
+            cells,
+            ReadOnlySpan<NativeVariant>.Empty,
+            orderToken,
+            provenanceHandle,
+            keyDescriptorId,
+            flags,
+            destination,
+            out bytesWritten,
+            out bufferTooSmall,
+            out failure,
+            context,
+            cancellation);
+
+    /// <summary>
+    /// Encodes two cell spans (<paramref name="firstCells"/> followed by <paramref name="secondCells"/>) directly into
+    /// <paramref name="destination"/> without intermediate <see cref="NativeVariant"/> or <see cref="byte"/> array
+    /// allocations. When <paramref name="destination"/> is too small, returns <c>false</c> with
+    /// <paramref name="bufferTooSmall"/> set to <c>true</c>, <paramref name="bytesWritten"/> set to the exact required
+    /// byte length, <paramref name="failure"/> set to <c>null</c>, and zero side effects on <paramref name="context"/>
+    /// (Perf-5 / H-2).
+    /// </summary>
+    public static bool TryEncode(
+        ReadOnlySpan<NativeVariant> firstCells,
+        ReadOnlySpan<NativeVariant> secondCells,
+        long orderToken,
+        uint provenanceHandle,
+        uint keyDescriptorId,
+        uint flags,
+        Span<byte> destination,
+        out int bytesWritten,
+        out bool bufferTooSmall,
+        out SqlFailure? failure,
+        TempCodecContext? context = null,
+        CancellationToken cancellation = default)
+    {
+        bytesWritten = 0;
+        bufferTooSmall = false;
+        if (!TryMeasureEncodedLength(firstCells, secondCells, out int totalBytes, out failure, context))
+        {
+            return false;
+        }
+        if (totalBytes > destination.Length)
+        {
+            bytesWritten = totalBytes;
+            bufferTooSmall = true;
+            return false;
+        }
+        if (!TryEncodeMeasuredIntoSpan(
+            firstCells,
+            secondCells,
+            totalBytes,
+            orderToken,
+            provenanceHandle,
+            keyDescriptorId,
+            flags,
+            destination[..totalBytes],
+            out failure,
+            context,
+            cancellation))
+        {
+            return false;
+        }
+        bytesWritten = totalBytes;
+        return true;
+    }
+
+    /// <summary>
+    /// Encodes <paramref name="cells"/> directly into an <see cref="IBufferWriter{T}"/> without intermediate
+    /// <see cref="byte"/> array allocation (Perf-5 / H-2).
+    /// </summary>
+    public static bool TryEncode(
+        ReadOnlySpan<NativeVariant> cells,
+        long orderToken,
+        uint provenanceHandle,
+        uint keyDescriptorId,
+        uint flags,
+        IBufferWriter<byte> destination,
+        out int bytesWritten,
+        out SqlFailure? failure,
+        TempCodecContext? context = null,
+        CancellationToken cancellation = default) =>
+        TryEncode(
+            cells,
+            ReadOnlySpan<NativeVariant>.Empty,
+            orderToken,
+            provenanceHandle,
+            keyDescriptorId,
+            flags,
+            destination,
+            out bytesWritten,
+            out failure,
+            context,
+            cancellation);
+
+    /// <summary>
+    /// Encodes two cell spans (<paramref name="firstCells"/> followed by <paramref name="secondCells"/>) directly into
+    /// an <see cref="IBufferWriter{T}"/> without intermediate array allocations (Perf-5 / H-2).
+    /// </summary>
+    public static bool TryEncode(
+        ReadOnlySpan<NativeVariant> firstCells,
+        ReadOnlySpan<NativeVariant> secondCells,
+        long orderToken,
+        uint provenanceHandle,
+        uint keyDescriptorId,
+        uint flags,
+        IBufferWriter<byte> destination,
+        out int bytesWritten,
+        out SqlFailure? failure,
+        TempCodecContext? context = null,
+        CancellationToken cancellation = default)
+    {
+        ArgumentNullException.ThrowIfNull(destination);
+        bytesWritten = 0;
+        if (!TryMeasureEncodedLength(firstCells, secondCells, out int totalBytes, out failure, context))
+        {
+            return false;
+        }
+        Span<byte> target = destination.GetSpan(totalBytes);
+        if (!TryEncodeMeasuredIntoSpan(
+            firstCells,
+            secondCells,
+            totalBytes,
+            orderToken,
+            provenanceHandle,
+            keyDescriptorId,
+            flags,
+            target[..totalBytes],
+            out failure,
+            context,
+            cancellation))
+        {
+            return false;
+        }
+        destination.Advance(totalBytes);
+        bytesWritten = totalBytes;
+        return true;
+    }
+
+    private static bool TryMeasureCellLength(
+        in NativeVariant cell,
+        TempCodecContext? context,
+        out int cellBytes,
+        out SqlFailure? failure)
+    {
+        cellBytes = 0;
+        failure = null;
+        ushort tag = cell.Vt;
+        VarType vt = (VarType)tag;
+
+        switch (vt)
+        {
+            case VarType.Empty or VarType.Null:
+                cellBytes = CellHeaderBytes;
+                return true;
+
+            case VarType.I1 or VarType.UI1:
+                cellBytes = CellHeaderBytes + 1;
+                return true;
+
+            case VarType.I2 or VarType.UI2 or VarType.Bool:
+                cellBytes = CellHeaderBytes + 2;
+                return true;
+
+            case VarType.I4 or VarType.UI4 or VarType.Error or VarType.Int or VarType.UInt or VarType.R4:
+                cellBytes = CellHeaderBytes + 4;
+                return true;
+
+            case VarType.I8 or VarType.UI8 or VarType.Currency or VarType.R8 or VarType.Date:
+                cellBytes = CellHeaderBytes + 8;
+                return true;
+
+            case VarType.Decimal:
+            {
+                DecimalValue dec = OwnedVariant.ReadDecimal(cell);
+                if (dec.Scale > TargetDeclarations.WindowsX64.Decimal.MaxScale)
+                {
+                    failure = SqlFailure.TempWork(SqlPhase.Open, "TempWork.InvalidDecimalScale", $"invalid Decimal scale {dec.Scale}");
+                    return false;
+                }
+                cellBytes = CellHeaderBytes + 14;
+                return true;
+            }
+
+            case VarType.Bstr:
+            {
+                if (cell.Pointer == 0)
+                {
+                    cellBytes = CellHeaderBytes;
+                    return true;
+                }
+                int len = Bstrs.Bytes(cell.Pointer).Length;
+                cellBytes = context is not null && context.TempStore is not null && len > context.ChunkThresholdBytes
+                    ? CellHeaderBytes + TempChunkExtent.EncodedBytes
+                    : checked(CellHeaderBytes + len);
+                return true;
+            }
+
+            case VarType.Array | VarType.UI1:
+            {
+                if (cell.Pointer == 0)
+                {
+                    cellBytes = CellHeaderBytes;
+                    return true;
+                }
+                (int Lower, int Count)[] shape = SafeArrays.Shape(cell.Pointer);
+                if (shape.Length != 1 || shape[0].Count < 0)
+                {
+                    failure = SqlFailure.TempWork(SqlPhase.Open, "TempWork.UnsupportedArrayShape", "only 1D non-negative UI1 SAFEARRAYs are supported by TempRecordCodec");
+                    return false;
+                }
+                int count = shape[0].Count;
+                cellBytes = context is not null && context.TempStore is not null && count > context.ChunkThresholdBytes
+                    ? CellHeaderBytes + TempChunkExtent.EncodedBytes
+                    : checked(CellHeaderBytes + 8 + count);
+                return true;
+            }
+
+            case VarType.Unknown or VarType.Dispatch:
+            {
+                if (cell.Pointer == 0)
+                {
+                    cellBytes = CellHeaderBytes;
+                    return true;
+                }
+                if (context?.OwnerTable is null)
+                {
+                    failure = SqlFailure.TempWork(
+                        SqlPhase.Open,
+                        "TempWork.NonSpillableWithoutOwnerTable",
+                        $"non-spillable {vt} value requires a TempOwnerTable");
+                    return false;
+                }
+                cellBytes = CellHeaderBytes + TempOwnerHandle.EncodedBytes;
+                return true;
+            }
+
+            default:
+                failure = SqlFailure.TempWork(SqlPhase.Open, "TempWork.UnsupportedVarType", $"unsupported VARIANT tag {vt} (0x{tag:X4}) in TempRecordCodec");
+                return false;
+        }
+    }
+
+    private static bool TryEncodeMeasuredIntoSpan(
+        ReadOnlySpan<NativeVariant> firstCells,
+        ReadOnlySpan<NativeVariant> secondCells,
+        int totalBytes,
+        long orderToken,
+        uint provenanceHandle,
+        uint keyDescriptorId,
+        uint flags,
+        Span<byte> destination,
+        out SqlFailure? failure,
+        TempCodecContext? context,
+        CancellationToken cancellation)
+    {
+        failure = null;
+        int totalCells = firstCells.Length + secondCells.Length;
+        Span<byte> hdr = destination[..HeaderBytes];
+        BinaryPrimitives.WriteUInt32LittleEndian(hdr[0..], (uint)totalBytes);
+        BinaryPrimitives.WriteUInt16LittleEndian(hdr[4..], CodecVersion);
+        BinaryPrimitives.WriteUInt16LittleEndian(hdr[6..], (ushort)totalCells);
+        BinaryPrimitives.WriteInt64LittleEndian(hdr[8..], orderToken);
+        BinaryPrimitives.WriteUInt32LittleEndian(hdr[16..], provenanceHandle);
+        BinaryPrimitives.WriteUInt32LittleEndian(hdr[20..], keyDescriptorId);
+        BinaryPrimitives.WriteUInt32LittleEndian(hdr[24..], flags);
+        BinaryPrimitives.WriteUInt32LittleEndian(hdr[28..], 0u);
+
+        int pos = HeaderBytes;
+        List<TempOwnerHandle>? registeredHandles = null;
+        bool committed = false;
+        try
+        {
+            for (int i = 0; i < firstCells.Length; i++)
+            {
+                if (!TryEncodeCellToSpan(in firstCells[i], destination, ref pos, context, cancellation, ref registeredHandles, out failure))
+                {
+                    return false;
+                }
+            }
+            for (int i = 0; i < secondCells.Length; i++)
+            {
+                if (!TryEncodeCellToSpan(in secondCells[i], destination, ref pos, context, cancellation, ref registeredHandles, out failure))
+                {
+                    return false;
+                }
+            }
+            committed = true;
+            return true;
+        }
+        finally
+        {
+            if (!committed)
+            {
+                ReleaseRegisteredHandles(context, registeredHandles);
+            }
+        }
+    }
+
+    private static bool TryEncodeCellToSpan(
+        in NativeVariant cell,
+        Span<byte> destination,
+        ref int pos,
+        TempCodecContext? context,
+        CancellationToken cancellation,
+        ref List<TempOwnerHandle>? registeredHandles,
+        out SqlFailure? failure)
+    {
+        failure = null;
+        ushort tag = cell.Vt;
+        VarType vt = (VarType)tag;
+
+        switch (vt)
+        {
+            case VarType.Empty or VarType.Null:
+                WriteCellHeader(destination.Slice(pos, CellHeaderBytes), tag, TempCellPayloadKind.Inline, 0);
+                pos += CellHeaderBytes;
+                return true;
+
+            case VarType.I1 or VarType.UI1:
+            {
+                Span<byte> span = destination.Slice(pos, CellHeaderBytes + 1);
+                WriteCellHeader(span, tag, TempCellPayloadKind.Inline, 1);
+                span[CellHeaderBytes] = (byte)cell.Int64;
+                pos += CellHeaderBytes + 1;
+                return true;
+            }
+
+            case VarType.I2 or VarType.UI2 or VarType.Bool:
+            {
+                Span<byte> span = destination.Slice(pos, CellHeaderBytes + 2);
+                WriteCellHeader(span, tag, TempCellPayloadKind.Inline, 2);
+                BinaryPrimitives.WriteInt16LittleEndian(span[CellHeaderBytes..], (short)cell.Int64);
+                pos += CellHeaderBytes + 2;
+                return true;
+            }
+
+            case VarType.I4 or VarType.UI4 or VarType.Error or VarType.Int or VarType.UInt or VarType.R4:
+            {
+                Span<byte> span = destination.Slice(pos, CellHeaderBytes + 4);
+                WriteCellHeader(span, tag, TempCellPayloadKind.Inline, 4);
+                BinaryPrimitives.WriteInt32LittleEndian(span[CellHeaderBytes..], (int)cell.Int64);
+                pos += CellHeaderBytes + 4;
+                return true;
+            }
+
+            case VarType.I8 or VarType.UI8 or VarType.Currency or VarType.R8 or VarType.Date:
+            {
+                Span<byte> span = destination.Slice(pos, CellHeaderBytes + 8);
+                WriteCellHeader(span, tag, TempCellPayloadKind.Inline, 8);
+                BinaryPrimitives.WriteInt64LittleEndian(span[CellHeaderBytes..], cell.Int64);
+                pos += CellHeaderBytes + 8;
+                return true;
+            }
+
+            case VarType.Decimal:
+            {
+                DecimalValue dec = OwnedVariant.ReadDecimal(cell);
+                if (dec.Scale > TargetDeclarations.WindowsX64.Decimal.MaxScale)
+                {
+                    failure = SqlFailure.TempWork(SqlPhase.Open, "TempWork.InvalidDecimalScale", $"invalid Decimal scale {dec.Scale}");
+                    return false;
+                }
+                Span<byte> span = destination.Slice(pos, CellHeaderBytes + 14);
+                WriteCellHeader(span, tag, TempCellPayloadKind.Inline, 14);
+                span[CellHeaderBytes] = dec.Scale;
+                span[CellHeaderBytes + 1] = dec.Negative ? (byte)1 : (byte)0;
+                BinaryPrimitives.WriteUInt32LittleEndian(span[(CellHeaderBytes + 2)..], dec.High32);
+                BinaryPrimitives.WriteUInt64LittleEndian(span[(CellHeaderBytes + 6)..], dec.Low64);
+                pos += CellHeaderBytes + 14;
+                return true;
+            }
+
+            case VarType.Bstr:
+            {
+                if (cell.Pointer == 0)
+                {
+                    WriteCellHeader(destination.Slice(pos, CellHeaderBytes), tag, TempCellPayloadKind.NullPointer, 0);
+                    pos += CellHeaderBytes;
+                    return true;
+                }
+                ReadOnlySpan<byte> bytes = Bstrs.Bytes(cell.Pointer);
+                if (context is not null && context.TempStore is not null && bytes.Length > context.ChunkThresholdBytes)
+                {
+                    if (!context.TryWriteChunk(bytes, arrayLowerBound: 0, cancellation, out TempChunkExtent extent, out failure))
+                    {
+                        return false;
+                    }
+                    int chunkTotal = CellHeaderBytes + TempChunkExtent.EncodedBytes;
+                    Span<byte> cspan = destination.Slice(pos, chunkTotal);
+                    WriteCellHeader(cspan, tag, TempCellPayloadKind.ChunkExtent, TempChunkExtent.EncodedBytes);
+                    extent.Write(cspan[CellHeaderBytes..]);
+                    pos += chunkTotal;
+                    return true;
+                }
+                int total = checked(CellHeaderBytes + bytes.Length);
+                Span<byte> span = destination.Slice(pos, total);
+                WriteCellHeader(span, tag, TempCellPayloadKind.Inline, (uint)bytes.Length);
+                bytes.CopyTo(span[CellHeaderBytes..]);
+                pos += total;
+                return true;
+            }
+
+            case VarType.Array | VarType.UI1:
+            {
+                if (cell.Pointer == 0)
+                {
+                    WriteCellHeader(destination.Slice(pos, CellHeaderBytes), tag, TempCellPayloadKind.NullPointer, 0);
+                    pos += CellHeaderBytes;
+                    return true;
+                }
+                (int Lower, int Count)[] shape = SafeArrays.Shape(cell.Pointer);
+                if (shape.Length != 1 || shape[0].Count < 0)
+                {
+                    failure = SqlFailure.TempWork(SqlPhase.Open, "TempWork.UnsupportedArrayShape", "only 1D non-negative UI1 SAFEARRAYs are supported by TempRecordCodec");
+                    return false;
+                }
+                (int lower, int count) = shape[0];
+                ReadOnlySpan<byte> elemBytes = count == 0
+                    ? default
+                    : new ReadOnlySpan<byte>(SafeArrays.ElementPointer(cell.Pointer, lower), count);
+
+                if (context is not null && context.TempStore is not null && elemBytes.Length > context.ChunkThresholdBytes)
+                {
+                    if (!context.TryWriteChunk(elemBytes, lower, cancellation, out TempChunkExtent extent, out failure))
+                    {
+                        return false;
+                    }
+                    int chunkTotal = CellHeaderBytes + TempChunkExtent.EncodedBytes;
+                    Span<byte> cspan = destination.Slice(pos, chunkTotal);
+                    WriteCellHeader(cspan, tag, TempCellPayloadKind.ChunkExtent, TempChunkExtent.EncodedBytes);
+                    extent.Write(cspan[CellHeaderBytes..]);
+                    pos += chunkTotal;
+                    return true;
+                }
+
+                int payloadLen = checked(8 + count);
+                int total = checked(CellHeaderBytes + payloadLen);
+                Span<byte> span = destination.Slice(pos, total);
+                WriteCellHeader(span, tag, TempCellPayloadKind.Inline, (uint)payloadLen);
+                BinaryPrimitives.WriteInt32LittleEndian(span[CellHeaderBytes..], lower);
+                BinaryPrimitives.WriteInt32LittleEndian(span[(CellHeaderBytes + 4)..], count);
+                if (count > 0)
+                {
+                    elemBytes.CopyTo(span[(CellHeaderBytes + 8)..]);
+                }
+                pos += total;
+                return true;
+            }
+
+            case VarType.Unknown or VarType.Dispatch:
+            {
+                if (cell.Pointer == 0)
+                {
+                    WriteCellHeader(destination.Slice(pos, CellHeaderBytes), tag, TempCellPayloadKind.NullPointer, 0);
+                    pos += CellHeaderBytes;
+                    return true;
+                }
+                if (context?.OwnerTable is null)
+                {
+                    failure = SqlFailure.TempWork(
+                        SqlPhase.Open,
+                        "TempWork.NonSpillableWithoutOwnerTable",
+                        $"non-spillable {vt} value requires a TempOwnerTable");
+                    return false;
+                }
+                // I-02 / D-VALUE-1 / K-VALUE / T-SQL-55 (BUG-CRB-015): grow tracking list BEFORE retaining
+                // COM reference / registering in TempOwnerTable so OOM cannot strand an active handle.
+                int cellBytes = CellHeaderBytes + TempOwnerHandle.EncodedBytes;
+                registeredHandles ??= [];
+                registeredHandles.EnsureCapacity(registeredHandles.Count + 1);
+
+                _ = SelectValues.AddRefUnknown(cell.Pointer);
+                if (!context.OwnerTable.TryRegister(
+                        vt,
+                        cell.Pointer,
+                        null,
+                        chargedBytes: 256,
+                        releaseCallback: static p => _ = SelectValues.ReleaseUnknown(p),
+                        out TempOwnerHandle handle,
+                        out failure))
+                {
+                    _ = SelectValues.ReleaseUnknown(cell.Pointer);
+                    return false;
+                }
+                registeredHandles.Add(handle);
+                Span<byte> span = destination.Slice(pos, cellBytes);
+                WriteCellHeader(span, tag, TempCellPayloadKind.OwnerTableHandle, TempOwnerHandle.EncodedBytes);
+                handle.Write(span[CellHeaderBytes..]);
+                pos += cellBytes;
+                return true;
+            }
+
+            default:
+                failure = SqlFailure.TempWork(SqlPhase.Open, "TempWork.UnsupportedVarType", $"unsupported VARIANT tag {vt} (0x{tag:X4}) in TempRecordCodec");
+                return false;
+        }
+    }
+
     private static Span<byte> AppendSpan(List<byte> destination, int byteCount)
     {
         int offset = destination.Count;
@@ -1179,12 +1775,116 @@ public static unsafe class TempRecordCodec
         int? expectedCellCount = null,
         TempCodecContext? context = null)
     {
-        header = default;
         cells = [];
         bytesConsumed = 0;
+        if (!TryValidateFrame(frame, out header, out failure, expectedKeyDescriptorId, expectedCellCount, context))
+        {
+            return false;
+        }
+        if (header.CellCount == 0)
+        {
+            cells = [];
+            bytesConsumed = (int)header.TotalLength;
+            return true;
+        }
+
+        NativeVariant[] decoded = new NativeVariant[header.CellCount];
+        if (!TryDecodeCellsInto(frame, in header, decoded, Span<NativeVariant>.Empty, context, out failure))
+        {
+            header = default;
+            return false;
+        }
+        cells = decoded;
+        bytesConsumed = (int)header.TotalLength;
+        return true;
+    }
+
+    /// <summary>
+    /// Validates and decodes <paramref name="frame"/> directly into caller-supplied <paramref name="destination"/>
+    /// without allocating a per-row <see cref="NativeVariant"/> array (Perf-5 / H-2, T-SQL-54).
+    /// On failure after partial cell decoding, releases only initialized cells written by this call.
+    /// </summary>
+    public static bool TryDecode(
+        ReadOnlySpan<byte> frame,
+        Span<NativeVariant> destination,
+        out TempRecordHeader header,
+        out int cellCount,
+        out int bytesConsumed,
+        out SqlFailure? failure,
+        uint? expectedKeyDescriptorId = null,
+        int? expectedCellCount = null,
+        TempCodecContext? context = null)
+    {
+        cellCount = 0;
+        bytesConsumed = 0;
+        if (!TryValidateFrame(frame, out header, out failure, expectedKeyDescriptorId, expectedCellCount, context))
+        {
+            return false;
+        }
+        if (destination.Length < header.CellCount)
+        {
+            failure = SqlFailure.TempWork(
+                SqlPhase.Open,
+                "TempWork.DecodeDestinationTooSmall",
+                $"decode destination length {destination.Length} is smaller than record cell count {header.CellCount}");
+            header = default;
+            return false;
+        }
+        if (header.CellCount > 0
+            && !TryDecodeCellsInto(frame, in header, destination[..header.CellCount], Span<NativeVariant>.Empty, context, out failure))
+        {
+            header = default;
+            return false;
+        }
+        cellCount = header.CellCount;
+        bytesConsumed = (int)header.TotalLength;
+        return true;
+    }
+
+    /// <summary>
+    /// Validates and decodes <paramref name="frame"/> directly into two caller-supplied reusable
+    /// <see cref="NativeVariant"/> destination spans (<paramref name="firstDestination"/> followed by
+    /// <paramref name="secondDestination"/>) without allocating per-row arrays (Perf-5 / H-2, T-SQL-54).
+    /// On failure after partial cell decoding, releases only initialized cells written by this call.
+    /// </summary>
+    public static bool TryDecode(
+        ReadOnlySpan<byte> frame,
+        Span<NativeVariant> firstDestination,
+        Span<NativeVariant> secondDestination,
+        out TempRecordHeader header,
+        out int bytesConsumed,
+        out SqlFailure? failure,
+        uint? expectedKeyDescriptorId = null,
+        TempCodecContext? context = null)
+    {
+        bytesConsumed = 0;
+        int expectedCells = checked(firstDestination.Length + secondDestination.Length);
+        if (!TryValidateFrame(frame, out header, out failure, expectedKeyDescriptorId, expectedCells, context))
+        {
+            return false;
+        }
+        if (expectedCells > 0
+            && !TryDecodeCellsInto(frame, in header, firstDestination, secondDestination, context, out failure))
+        {
+            header = default;
+            return false;
+        }
+        bytesConsumed = (int)header.TotalLength;
+        return true;
+    }
+
+    private static bool TryValidateFrame(
+        ReadOnlySpan<byte> frame,
+        out TempRecordHeader header,
+        out SqlFailure? failure,
+        uint? expectedKeyDescriptorId,
+        int? expectedCellCount,
+        TempCodecContext? context)
+    {
+        header = default;
         failure = null;
 
-        int maxFrame = context?.MaxRecordFrameBytes ?? (16 * 1024 * 1024);
+        int maxFrame = context?.MaxRecordFrameBytes ?? TempCodecContext.DefaultMaxRecordFrameBytes;
         if (frame.Length < HeaderBytes)
         {
             failure = SqlFailure.TempWork(SqlPhase.Open, "TempWork.TruncatedRecordHeader", $"record truncated ({frame.Length} < {HeaderBytes} bytes)");
@@ -1247,7 +1947,7 @@ public static unsafe class TempRecordCodec
             return false;
         }
 
-        // Pre-allocation framing scan: validate all cell offsets and payload lengths before allocating NativeVariant[].
+        // Pre-allocation framing scan: validate all cell offsets and payload lengths before decoding any cell.
         int scan = HeaderBytes;
         for (int i = 0; i < cellCount; i++)
         {
@@ -1297,14 +1997,20 @@ public static unsafe class TempRecordCodec
         }
 
         header = new TempRecordHeader(totalLength, codecVersion, cellCount, orderToken, provenanceHandle, keyDescriptorId, flags, reserved);
-        if (cellCount == 0)
-        {
-            cells = [];
-            bytesConsumed = (int)totalLength;
-            return true;
-        }
+        return true;
+    }
 
-        NativeVariant[] decoded = new NativeVariant[cellCount];
+    private static bool TryDecodeCellsInto(
+        ReadOnlySpan<byte> frame,
+        in TempRecordHeader header,
+        Span<NativeVariant> firstDestination,
+        Span<NativeVariant> secondDestination,
+        TempCodecContext? context,
+        out SqlFailure? failure)
+    {
+        failure = null;
+        int cellCount = header.CellCount;
+        int firstLen = firstDestination.Length;
         int initialized = 0;
         int pos = HeaderBytes;
         try
@@ -1315,21 +2021,20 @@ public static unsafe class TempRecordCodec
                 var kind = (TempCellPayloadKind)BinaryPrimitives.ReadUInt16LittleEndian(frame[(pos + 2)..]);
                 uint payloadLen = BinaryPrimitives.ReadUInt32LittleEndian(frame[(pos + 4)..]);
                 ReadOnlySpan<byte> payload = frame.Slice(pos + CellHeaderBytes, (int)payloadLen);
-                if (!TryDecodeCell((VarType)tag, kind, payload, context, out decoded[i], out failure))
+                ref NativeVariant target = ref (i < firstLen ? ref firstDestination[i] : ref secondDestination[i - firstLen]);
+                if (!TryDecodeCell((VarType)tag, kind, payload, context, out target, out failure))
                 {
-                    ReleaseInitialized(decoded, initialized);
+                    ReleaseInitialized(firstDestination, secondDestination, initialized);
                     return false;
                 }
                 initialized++;
                 pos += CellHeaderBytes + (int)payloadLen;
             }
-            cells = decoded;
-            bytesConsumed = (int)totalLength;
             return true;
         }
         catch (Exception ex)
         {
-            ReleaseInitialized(decoded, initialized);
+            ReleaseInitialized(firstDestination, secondDestination, initialized);
             failure = SqlFailure.TempWork(SqlPhase.Open, "TempWork.DecodeException", $"failed to decode temporary record: {ex.Message}");
             return false;
         }
@@ -1548,11 +2253,17 @@ public static unsafe class TempRecordCodec
         return total;
     }
 
-    private static void ReleaseInitialized(NativeVariant[] decoded, int count)
+    private static void ReleaseInitialized(Span<NativeVariant> first, Span<NativeVariant> second, int count)
     {
-        for (int i = 0; i < count; i++)
+        int firstCount = Math.Min(count, first.Length);
+        for (int i = 0; i < firstCount; i++)
         {
-            SelectValues.Clear(ref decoded[i]);
+            SelectValues.Clear(ref first[i]);
+        }
+        int secondCount = count - firstCount;
+        for (int i = 0; i < secondCount; i++)
+        {
+            SelectValues.Clear(ref second[i]);
         }
     }
 }

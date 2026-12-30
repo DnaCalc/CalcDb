@@ -1,10 +1,12 @@
 using System.Buffers.Binary;
+using System.Collections.Immutable;
 using System.Globalization;
 
 using CalcDb.Expressions;
 using CalcDb.Format;
 using CalcDb.Foundation;
 using CalcDb.Isam;
+using CalcDb.Sql.Execution;
 using CalcDb.Sql.Specialization;
 using CalcDb.Sql.Spill;
 using CalcDb.Values;
@@ -222,35 +224,77 @@ public static unsafe class CoveringIndexKeyDecoder
     }
 }
 
-/// <summary>Full base-table scan physical pull operator (II-11 §§4, 33, W-14 Phase 2).</summary>
+/// <summary>Full base-table scan physical pull operator with optional fused residual <see cref="ExpressionProgram"/> filter, column pushdown, and vectorized <see cref="PullBatch"/> (II-11 §§4, 33, Master Plan §5.3, W-14).</summary>
 public sealed class TableScanOp : IPhysicalOperator
 {
     private readonly TableDefinition _table;
+    private readonly ExpressionProgram? _predicateProgram;
+    private readonly int[]? _pushedColumnOrdinals;
+    private readonly RowReader? _externalReader;
+
+    private RowReader? _ownedReader;
     private RowReader? _reader;
+    private ExpressionEvaluator? _predicateEvaluator;
+    private OperatorExpressionRow? _evalRow;
     private RowId? _current;
     private long _token;
     private bool _started;
+    private bool _eof;
     private bool _disposed;
 
-    public TableScanOp(PhysicalPlanNode metadata, TableDefinition table)
+    public TableScanOp(
+        PhysicalPlanNode metadata,
+        TableDefinition table,
+        ExpressionProgram? predicateProgram = null,
+        int[]? pushedColumnOrdinals = null,
+        RowReader? sharedReader = null)
     {
         Metadata = metadata;
         _table = table;
+        _predicateProgram = predicateProgram ?? metadata.PredicateProgram;
+        _pushedColumnOrdinals = pushedColumnOrdinals;
+        _externalReader = sharedReader;
     }
 
     public PhysicalPlanNode Metadata { get; }
 
+    public IReadOnlyList<int>? PushedColumnOrdinals => _pushedColumnOrdinals;
+
     public bool Open(PhysicalExecutionContext context, out SqlFailure? failure)
     {
         failure = null;
-        _reader = context.Database.OpenRows(_table, out string? storageFail);
-        if (_reader is null)
+        if (_externalReader is not null)
         {
-            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.Storage", storageFail ?? "table cannot be read");
-            return false;
+            _reader = _externalReader;
         }
+        else
+        {
+            _ownedReader?.Dispose();
+            _ownedReader = context.Database.OpenRows(_table, out string? storageFail);
+            if (_ownedReader is null)
+            {
+                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.Storage", storageFail ?? "table cannot be read");
+                return false;
+            }
+            _ownedReader.QueryTextRoundTrip = context.QueryTextRoundTrip;
+            _reader = _ownedReader;
+        }
+
+        _predicateEvaluator?.Dispose();
+        _predicateEvaluator = _predicateProgram?.CreateEvaluator();
+        if (_predicateEvaluator is not null)
+        {
+            _evalRow = new OperatorExpressionRow(context);
+            _evalRow.BindReader(_reader);
+        }
+        else
+        {
+            _evalRow = null;
+        }
+
         _current = null;
         _started = false;
+        _eof = false;
         _token = 0;
         context.MarkOperatorExecuted(Metadata.OperatorId);
         return true;
@@ -265,29 +309,127 @@ public sealed class TableScanOp : IPhysicalOperator
             failure = SqlFailure.Open(SqlPhase.Open, "OperationCancelled", "query execution cancelled");
             return PullStatus.Failure;
         }
-        if (_reader is null)
+        if (_eof || _reader is null)
         {
-            return PullStatus.End;
-        }
-
-        _current = _started ? _reader.Scan.Next(_current) : _reader.Scan.Next(null);
-        _started = true;
-        if (_current is not { } id)
-        {
-            if (_reader.Scan.LastFailure is { } scanFail)
-            {
-                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.Storage", scanFail.Predicate);
-                return PullStatus.Failure;
-            }
             return PullStatus.End;
         }
 
         PlanOperatorExecutionCounters? c = context.TryCounters(Metadata.OperatorId);
-        c?.AddInputOccurrences(1);
-        c?.AddOutputOccurrences(1);
-        c?.AddNativePageAcquisitions(1);
+        while (true)
+        {
+            _current = _started ? _reader.Scan.Next(_current) : _reader.Scan.Next(null);
+            _started = true;
+            if (_current is not { } id)
+            {
+                _eof = true;
+                if (_reader.Scan.LastFailure is { } scanFail)
+                {
+                    failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.Storage", scanFail.Predicate);
+                    return PullStatus.Failure;
+                }
+                return PullStatus.End;
+            }
 
-        row = PhysicalRow.FromRowId(id, _token++);
+            c?.AddInputOccurrences(1);
+            c?.AddNativePageAcquisitions(1);
+
+            if (_predicateEvaluator is not null)
+            {
+                _reader.Position(id);
+                RowTest verdict = FilterOp.TestPredicateRaw(_reader, _predicateEvaluator, _evalRow!, context, out ExpressionFailure? exprFail);
+                if (verdict == RowTest.NoMatch)
+                {
+                    continue;
+                }
+                if (verdict == RowTest.Failed)
+                {
+                    if (context.SkipDeletedRows && !exprFail!.IsNotModelled && exprFail.Number == 3167)
+                    {
+                        continue;
+                    }
+                    SqlPhase errPhase = context.IsSubquery
+                        || context.BoundSelect.IsDomainAggregate
+                        || _predicateEvaluator.LastFailureWasSubqueryOrDomain
+                        ? SqlPhase.Open
+                        : SqlPhase.Fetch;
+                    string src = context.BoundSelect.Source;
+                    failure = SqlFailure.Of(exprFail!, errPhase, src, 0, src.Length);
+                    return PullStatus.Failure;
+                }
+            }
+
+            c?.AddOutputOccurrences(1);
+            row = PhysicalRow.FromRowId(id, _token++);
+            return PullStatus.Row;
+        }
+    }
+
+    public PullStatus PullBatch(PhysicalExecutionContext context, ref RowBatch batch, out SqlFailure? failure)
+    {
+        batch.Clear();
+        failure = null;
+        if (context.CancellationToken.IsCancellationRequested)
+        {
+            failure = SqlFailure.Open(SqlPhase.Open, "OperationCancelled", "query execution cancelled");
+            return PullStatus.Failure;
+        }
+        if (_eof || _reader is null)
+        {
+            return PullStatus.End;
+        }
+
+        int cap = batch.Capacity;
+        PlanOperatorExecutionCounters? c = context.TryCounters(Metadata.OperatorId);
+
+        while (batch.Count < cap)
+        {
+            _current = _started ? _reader.Scan.Next(_current) : _reader.Scan.Next(null);
+            _started = true;
+            if (_current is not { } id)
+            {
+                _eof = true;
+                if (_reader.Scan.LastFailure is { } scanFail)
+                {
+                    batch.Clear();
+                    failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.Storage", scanFail.Predicate);
+                    return PullStatus.Failure;
+                }
+                return batch.Count > 0 ? PullStatus.Row : PullStatus.End;
+            }
+
+            c?.AddInputOccurrences(1);
+            c?.AddNativePageAcquisitions(1);
+
+            if (_predicateEvaluator is not null)
+            {
+                _reader.Position(id);
+                RowTest verdict = FilterOp.TestPredicateRaw(_reader, _predicateEvaluator, _evalRow!, context, out ExpressionFailure? exprFail);
+                if (verdict == RowTest.NoMatch)
+                {
+                    continue;
+                }
+                if (verdict == RowTest.Failed)
+                {
+                    if (context.SkipDeletedRows && !exprFail!.IsNotModelled && exprFail.Number == 3167)
+                    {
+                        continue;
+                    }
+                    batch.Clear();
+                    SqlPhase errPhase = context.IsSubquery
+                        || context.BoundSelect.IsDomainAggregate
+                        || _predicateEvaluator.LastFailureWasSubqueryOrDomain
+                        ? SqlPhase.Open
+                        : SqlPhase.Fetch;
+                    string src = context.BoundSelect.Source;
+                    failure = SqlFailure.Of(exprFail!, errPhase, src, 0, src.Length);
+                    return PullStatus.Failure;
+                }
+            }
+
+            c?.AddOutputOccurrences(1);
+            batch.AppendRowId(id, _token++);
+        }
+
         return PullStatus.Row;
     }
 
@@ -295,31 +437,48 @@ public sealed class TableScanOp : IPhysicalOperator
     {
         if (_disposed) return;
         _disposed = true;
-        _reader?.Dispose();
+        _predicateEvaluator?.Dispose();
+        _predicateEvaluator = null;
+        _ownedReader?.Dispose();
+        _ownedReader = null;
         _reader = null;
     }
 }
 
 /// <summary>
-/// Unified B-tree index seek / ordered index scan pull operator (unifying <see cref="CompositeIndexSeek"/>;
-/// Book v1.3 II-11 §33, T-SQL-13..16, W-14 Phase 2).
+/// Unified B-tree index seek / ordered index scan pull operator (unifying <see cref="CompositeIndexSeek"/> and live
+/// parameterized <see cref="SargableBoundSpec"/> resolution at <see cref="Open"/>; Book v1.3 II-11 §33, T-SQL-13..16,
+/// Master Plan §5.3, W-14).
 /// </summary>
 public sealed class IndexSeekOp : IPhysicalOperator
 {
     private readonly TableDefinition _table;
     private readonly PhysicalIndex _index;
-    private readonly byte[]? _startKey;
-    private readonly bool _startExclusive;
-    private readonly byte[]? _stopKey;
-    private readonly bool _stopExclusive;
+    private readonly byte[]? _staticStartKey;
+    private readonly bool _staticStartExclusive;
+    private readonly byte[]? _staticStopKey;
+    private readonly bool _staticStopExclusive;
     private readonly bool _reverse;
     private readonly bool _useCompositeSeek;
     private readonly bool _preserveIndexOrderIfPurePk;
+    private readonly ImmutableArray<SargableBoundSpec> _seekBounds;
+    private readonly ExpressionProgram? _residualPredicateProgram;
+    private readonly bool _sortByRowId;
+    private readonly RowReader? _externalReader;
 
+    private byte[]? _activeStartKey;
+    private bool _activeStartExclusive;
+    private byte[]? _activeStopKey;
+    private bool _activeStopExclusive;
+    private bool _alwaysEmpty;
     private IndexNavigator? _nav;
     private IndexPosition? _pos;
     private RowId[]? _compositeCandidates;
     private int _compositeIdx;
+    private RowReader? _ownedReader;
+    private RowReader? _activeReader;
+    private ExpressionEvaluator? _residualEvaluator;
+    private OperatorExpressionRow? _evalRow;
     private long _token;
     private bool _disposed;
 
@@ -333,18 +492,26 @@ public sealed class IndexSeekOp : IPhysicalOperator
         bool stopExclusive = false,
         bool reverse = false,
         bool useCompositeSeek = false,
-        bool preserveIndexOrderIfPurePk = false)
+        bool preserveIndexOrderIfPurePk = false,
+        ImmutableArray<SargableBoundSpec> seekBounds = default,
+        ExpressionProgram? residualPredicateProgram = null,
+        bool sortByRowId = false,
+        RowReader? sharedReader = null)
     {
         Metadata = metadata;
         _table = table;
         _index = index;
-        _startKey = startKey;
-        _startExclusive = startExclusive;
-        _stopKey = stopKey;
-        _stopExclusive = stopExclusive;
+        _staticStartKey = startKey;
+        _staticStartExclusive = startExclusive;
+        _staticStopKey = stopKey;
+        _staticStopExclusive = stopExclusive;
         _reverse = reverse;
         _useCompositeSeek = useCompositeSeek;
         _preserveIndexOrderIfPurePk = preserveIndexOrderIfPurePk;
+        _seekBounds = seekBounds.IsDefault ? metadata.SeekBounds : seekBounds;
+        _residualPredicateProgram = residualPredicateProgram ?? metadata.PredicateProgram;
+        _sortByRowId = sortByRowId;
+        _externalReader = sharedReader;
     }
 
     public PhysicalPlanNode Metadata { get; }
@@ -355,7 +522,67 @@ public sealed class IndexSeekOp : IPhysicalOperator
         _token = 0;
         _compositeCandidates = null;
         _compositeIdx = 0;
+        _alwaysEmpty = false;
+        _activeStartKey = _staticStartKey;
+        _activeStartExclusive = _staticStartExclusive;
+        _activeStopKey = _staticStopKey;
+        _activeStopExclusive = _staticStopExclusive;
 
+        // Prepare optional fused residual filter evaluator/reader.
+        _residualEvaluator?.Dispose();
+        _residualEvaluator = _residualPredicateProgram?.CreateEvaluator();
+        if (_residualEvaluator is not null)
+        {
+            if (_externalReader is not null)
+            {
+                _activeReader = _externalReader;
+            }
+            else if (_residualPredicateProgram!.Fields.Count > 0)
+            {
+                _ownedReader?.Dispose();
+                _ownedReader = context.Database.OpenRows(_table, out string? storageFail);
+                if (_ownedReader is null)
+                {
+                    failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.Storage", storageFail ?? "table cannot be read");
+                    return false;
+                }
+                _ownedReader.QueryTextRoundTrip = context.QueryTextRoundTrip;
+                _activeReader = _ownedReader;
+            }
+            _evalRow = new OperatorExpressionRow(context);
+            _evalRow.BindReader(_activeReader);
+        }
+        else
+        {
+            _evalRow = null;
+            _activeReader = null;
+        }
+
+        // 1. Live resolution of parameterized / literal / pure-expression SargableBoundSpecs at Open (Master Plan §5.3, C-3).
+        if (_activeStartKey is null && _activeStopKey is null && !_seekBounds.IsDefaultOrEmpty && !_useCompositeSeek)
+        {
+            SargableBoundResolver.ResolvedSeekRange resolved = SargableBoundResolver.TryResolveRange(
+                _table,
+                _index,
+                _seekBounds,
+                context);
+            // Gate 4 m-3: never short-circuit AlwaysEmpty when residual/WHERE is not PureTotal (r-par-1 error order)!
+            if (resolved.AlwaysEmpty && Metadata.Contract.Effect == EffectClass.PureTotal)
+            {
+                _alwaysEmpty = true;
+                context.MarkOperatorExecuted(Metadata.OperatorId);
+                return true;
+            }
+            if (resolved.Resolved && !resolved.AlwaysEmpty)
+            {
+                _activeStartKey = resolved.StartKey;
+                _activeStartExclusive = resolved.StartExclusive;
+                _activeStopKey = resolved.StopKey;
+                _activeStopExclusive = resolved.StopExclusive;
+            }
+        }
+
+        // 2. CompositeIndexSeek delegation when requested explicitly.
         if (_useCompositeSeek
             && CompositeIndexSeek.TryCollectCandidates(
                 context.BoundSelect,
@@ -392,11 +619,50 @@ public sealed class IndexSeekOp : IPhysicalOperator
             return false;
         }
 
+        // 3. When ExactStorageOrder is required on a range/seek, collect candidate RowIds from B-tree and sort by (Page, Row).
+        if (_sortByRowId)
+        {
+            var matched = new List<RowId>();
+            IndexPosition? p = _activeStartKey is not null
+                ? _nav.LowerBound(_activeStartExclusive ? KeyBound.After(_activeStartKey) : KeyBound.Low(_activeStartKey))
+                : _nav.First();
+            PlanOperatorExecutionCounters? counters = context.TryCounters(Metadata.OperatorId);
+            counters?.AddComparisonHashProbes(1);
+            for (; p is { } at; p = _nav.Next(at))
+            {
+                if (_activeStopKey is not null)
+                {
+                    KeyBound sb = _activeStopExclusive ? KeyBound.Low(_activeStopKey) : KeyBound.After(_activeStopKey);
+                    if (_nav.IsAtOrAfter(at, sb))
+                    {
+                        break;
+                    }
+                }
+                if (_nav.LastFailure is not null)
+                {
+                    break;
+                }
+                matched.Add(at.Row);
+            }
+            if (_nav.LastFailure is { } sortNavFail)
+            {
+                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.Storage", sortNavFail.Predicate);
+                return false;
+            }
+            if (matched.Count > 1)
+            {
+                matched.Sort(static (a, b) => a.Page != b.Page ? a.Page.CompareTo(b.Page) : a.Row.CompareTo(b.Row));
+            }
+            _compositeCandidates = matched.Count == 0 ? [] : [.. matched];
+            context.MarkOperatorExecuted(Metadata.OperatorId);
+            return true;
+        }
+
         if (_reverse)
         {
-            if (_stopKey is not null)
+            if (_activeStopKey is not null)
             {
-                KeyBound upper = _stopExclusive ? KeyBound.Low(_stopKey) : KeyBound.After(_stopKey);
+                KeyBound upper = _activeStopExclusive ? KeyBound.Low(_activeStopKey) : KeyBound.After(_activeStopKey);
                 _pos = _nav.Before(_nav.LowerBound(upper));
             }
             else
@@ -406,9 +672,9 @@ public sealed class IndexSeekOp : IPhysicalOperator
         }
         else
         {
-            if (_startKey is not null)
+            if (_activeStartKey is not null)
             {
-                KeyBound lower = _startExclusive ? KeyBound.After(_startKey) : KeyBound.Low(_startKey);
+                KeyBound lower = _activeStartExclusive ? KeyBound.After(_activeStartKey) : KeyBound.Low(_activeStartKey);
                 _pos = _nav.LowerBound(lower);
             }
             else
@@ -436,79 +702,117 @@ public sealed class IndexSeekOp : IPhysicalOperator
             failure = SqlFailure.Open(SqlPhase.Open, "OperationCancelled", "query execution cancelled");
             return PullStatus.Failure;
         }
-
-        PlanOperatorExecutionCounters? c = context.TryCounters(Metadata.OperatorId);
-
-        if (_compositeCandidates is not null)
-        {
-            if (_compositeIdx >= _compositeCandidates.Length)
-            {
-                return PullStatus.End;
-            }
-            RowId rid = _compositeCandidates[_compositeIdx++];
-            c?.AddInputOccurrences(1);
-            c?.AddOutputOccurrences(1);
-            row = PhysicalRow.FromRowId(rid, _token++);
-            return PullStatus.Row;
-        }
-
-        if (_nav is null || _pos is not { } at)
+        if (_alwaysEmpty)
         {
             return PullStatus.End;
         }
 
-        if (_reverse)
+        PlanOperatorExecutionCounters? c = context.TryCounters(Metadata.OperatorId);
+
+        while (true)
         {
-            if (_startKey is not null)
+            RowId candidateRow;
+            if (_compositeCandidates is not null)
             {
-                KeyBound lower = _startExclusive ? KeyBound.After(_startKey) : KeyBound.Low(_startKey);
-                if (!_nav.IsAtOrAfter(at, lower))
+                if (_compositeIdx >= _compositeCandidates.Length)
                 {
-                    _pos = null;
                     return PullStatus.End;
                 }
+                candidateRow = _compositeCandidates[_compositeIdx++];
+                c?.AddInputOccurrences(1);
             }
-        }
-        else
-        {
-            if (_stopKey is not null)
+            else
             {
-                KeyBound stop = _stopExclusive ? KeyBound.Low(_stopKey) : KeyBound.After(_stopKey);
-                if (_nav.IsAtOrAfter(at, stop))
+                if (_nav is null || _pos is not { } at)
                 {
-                    _pos = null;
                     return PullStatus.End;
                 }
+
+                if (_reverse)
+                {
+                    if (_activeStartKey is not null)
+                    {
+                        KeyBound lower = _activeStartExclusive ? KeyBound.After(_activeStartKey) : KeyBound.Low(_activeStartKey);
+                        if (!_nav.IsAtOrAfter(at, lower))
+                        {
+                            _pos = null;
+                            return PullStatus.End;
+                        }
+                    }
+                }
+                else
+                {
+                    if (_activeStopKey is not null)
+                    {
+                        KeyBound stop = _activeStopExclusive ? KeyBound.Low(_activeStopKey) : KeyBound.After(_activeStopKey);
+                        if (_nav.IsAtOrAfter(at, stop))
+                        {
+                            _pos = null;
+                            return PullStatus.End;
+                        }
+                    }
+                }
+
+                if (_nav.LastFailure is { } navFail)
+                {
+                    failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.Storage", navFail.Predicate);
+                    _pos = null;
+                    return PullStatus.Failure;
+                }
+
+                candidateRow = at.Row;
+                _pos = _reverse ? _nav.Previous(at) : _nav.Next(at);
+                if (_nav.LastFailure is { } stepFail)
+                {
+                    failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.Storage", stepFail.Predicate);
+                    _pos = null;
+                    return PullStatus.Failure;
+                }
+
+                c?.AddInputOccurrences(1);
+                c?.AddComparisonHashProbes(1);
             }
-        }
 
-        if (_nav.LastFailure is { } navFail)
-        {
-            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.Storage", navFail.Predicate);
-            _pos = null;
-            return PullStatus.Failure;
-        }
+            if (_residualEvaluator is not null)
+            {
+                _activeReader?.Position(candidateRow);
+                RowTest verdict = FilterOp.TestPredicateRaw(_activeReader, _residualEvaluator, _evalRow!, context, out ExpressionFailure? exprFail);
+                if (verdict == RowTest.NoMatch)
+                {
+                    continue;
+                }
+                if (verdict == RowTest.Failed)
+                {
+                    if (context.SkipDeletedRows && !exprFail!.IsNotModelled && exprFail.Number == 3167)
+                    {
+                        continue;
+                    }
+                    SqlPhase errPhase = context.IsSubquery
+                        || context.BoundSelect.IsDomainAggregate
+                        || _residualEvaluator.LastFailureWasSubqueryOrDomain
+                        ? SqlPhase.Open
+                        : SqlPhase.Fetch;
+                    string src = context.BoundSelect.Source;
+                    failure = SqlFailure.Of(exprFail!, errPhase, src, 0, src.Length);
+                    return PullStatus.Failure;
+                }
+            }
 
-        RowId currentRow = at.Row;
-        _pos = _reverse ? _nav.Previous(at) : _nav.Next(at);
-        if (_nav.LastFailure is { } stepFail)
-        {
-            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.Storage", stepFail.Predicate);
-            _pos = null;
-            return PullStatus.Failure;
+            c?.AddOutputOccurrences(1);
+            row = PhysicalRow.FromRowId(candidateRow, _token++);
+            return PullStatus.Row;
         }
-
-        c?.AddInputOccurrences(1);
-        c?.AddOutputOccurrences(1);
-        c?.AddComparisonHashProbes(1);
-        row = PhysicalRow.FromRowId(currentRow, _token++);
-        return PullStatus.Row;
     }
 
     public void Dispose()
     {
         if (_disposed) return;
         _disposed = true;
+        _residualEvaluator?.Dispose();
+        _residualEvaluator = null;
+        _ownedReader?.Dispose();
+        _ownedReader = null;
+        _activeReader = null;
         _nav = null;
         _pos = null;
         _compositeCandidates = null;
@@ -517,16 +821,25 @@ public sealed class IndexSeekOp : IPhysicalOperator
 
 /// <summary>
 /// Deduplicated multi-range B-tree index seek for <c>col IN (v1, ..., vk)</c> and <c>col = v1 OR col = v2 ...</c>
-/// (Book v1.3 II-11 §33, T-SQL-18, W-14 Phase 2). Deduplicates candidate <see cref="RowId"/>s across overlapping
-/// seeks while preserving true row multiplicity and deterministic <c>(Page, Row)</c> storage order.
+/// supporting both literal keys and live parameterized <see cref="SargableBoundSpec"/>s
+/// (Book v1.3 II-11 §33, T-SQL-18, Master Plan §5.3, W-14). Deduplicates candidate <see cref="RowId"/>s across
+/// overlapping seeks while preserving true row multiplicity and deterministic <c>(Page, Row)</c> storage order.
 /// </summary>
 public sealed unsafe class MultiIndexSeekOp : IPhysicalOperator
 {
     private readonly TableDefinition _table;
     private readonly PhysicalIndex _index;
-    private readonly IReadOnlyList<byte[]> _encodedSeekKeys;
+    private readonly IReadOnlyList<byte[]>? _staticEncodedSeekKeys;
+    private readonly ImmutableArray<SargableBoundSpec> _seekBounds;
+    private readonly ExpressionProgram? _residualPredicateProgram;
+    private readonly RowReader? _externalReader;
+
     private RowId[]? _dedupedCandidates;
     private int _cursor;
+    private RowReader? _ownedReader;
+    private RowReader? _activeReader;
+    private ExpressionEvaluator? _residualEvaluator;
+    private OperatorExpressionRow? _evalRow;
     private long _token;
     private bool _disposed;
 
@@ -539,7 +852,23 @@ public sealed unsafe class MultiIndexSeekOp : IPhysicalOperator
         Metadata = metadata;
         _table = table;
         _index = index;
-        _encodedSeekKeys = encodedSeekKeys;
+        _staticEncodedSeekKeys = encodedSeekKeys;
+    }
+
+    public MultiIndexSeekOp(
+        PhysicalPlanNode metadata,
+        TableDefinition table,
+        PhysicalIndex index,
+        ImmutableArray<SargableBoundSpec> seekBounds,
+        ExpressionProgram? residualPredicateProgram = null,
+        RowReader? sharedReader = null)
+    {
+        Metadata = metadata;
+        _table = table;
+        _index = index;
+        _seekBounds = seekBounds.IsDefault ? metadata.SeekBounds : seekBounds;
+        _residualPredicateProgram = residualPredicateProgram ?? metadata.PredicateProgram;
+        _externalReader = sharedReader;
     }
 
     public PhysicalPlanNode Metadata { get; }
@@ -549,6 +878,59 @@ public sealed unsafe class MultiIndexSeekOp : IPhysicalOperator
         failure = null;
         _cursor = 0;
         _token = 0;
+
+        _residualEvaluator?.Dispose();
+        _residualEvaluator = _residualPredicateProgram?.CreateEvaluator();
+        if (_residualEvaluator is not null)
+        {
+            if (_externalReader is not null)
+            {
+                _activeReader = _externalReader;
+            }
+            else if (_residualPredicateProgram!.Fields.Count > 0)
+            {
+                _ownedReader?.Dispose();
+                _ownedReader = context.Database.OpenRows(_table, out string? storageFail);
+                if (_ownedReader is null)
+                {
+                    failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.Storage", storageFail ?? "table cannot be read");
+                    return false;
+                }
+                _ownedReader.QueryTextRoundTrip = context.QueryTextRoundTrip;
+                _activeReader = _ownedReader;
+            }
+            _evalRow = new OperatorExpressionRow(context);
+            _evalRow.BindReader(_activeReader);
+        }
+        else
+        {
+            _evalRow = null;
+            _activeReader = null;
+        }
+
+        IReadOnlyList<byte[]> keysToSeek;
+        if (_staticEncodedSeekKeys is not null)
+        {
+            keysToSeek = _staticEncodedSeekKeys;
+        }
+        else if (!_seekBounds.IsDefaultOrEmpty
+            && SargableBoundResolver.TryResolveMultiSeekKeys(_table, _index, _seekBounds, context, out List<byte[]>? liveKeys)
+            && liveKeys is not null)
+        {
+            keysToSeek = liveKeys;
+        }
+        else
+        {
+            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.MultiIndexSeekBounds", "unable to resolve multi-index seek keys");
+            return false;
+        }
+
+        if (keysToSeek.Count == 0)
+        {
+            _dedupedCandidates = [];
+            context.MarkOperatorExecuted(Metadata.OperatorId);
+            return true;
+        }
 
         IndexNavigator? nav = context.Database.OpenIndex(_table, _index, out string? indexFail);
         if (indexFail is not null)
@@ -566,14 +948,14 @@ public sealed unsafe class MultiIndexSeekOp : IPhysicalOperator
         var seen = new HashSet<RowId>();
         var list = new List<RowId>();
 
-        for (int k = 0; k < _encodedSeekKeys.Count; k++)
+        for (int k = 0; k < keysToSeek.Count; k++)
         {
             if (context.CancellationToken.IsCancellationRequested)
             {
                 failure = SqlFailure.Canceled(SqlPhase.Open);
                 return false;
             }
-            byte[] key = _encodedSeekKeys[k];
+            byte[] key = keysToSeek[k];
             KeyBound start = KeyBound.Low(key);
             KeyBound stop = KeyBound.After(key);
             c?.AddComparisonHashProbes(1);
@@ -612,20 +994,54 @@ public sealed unsafe class MultiIndexSeekOp : IPhysicalOperator
     {
         row = default;
         failure = null;
-        if (_dedupedCandidates is null || _cursor >= _dedupedCandidates.Length)
+        if (_dedupedCandidates is null)
         {
             return PullStatus.End;
         }
         PlanOperatorExecutionCounters? c = context.TryCounters(Metadata.OperatorId);
-        c?.AddOutputOccurrences(1);
-        row = PhysicalRow.FromRowId(_dedupedCandidates[_cursor++], _token++);
-        return PullStatus.Row;
+        while (_cursor < _dedupedCandidates.Length)
+        {
+            RowId rid = _dedupedCandidates[_cursor++];
+            if (_residualEvaluator is not null)
+            {
+                _activeReader?.Position(rid);
+                RowTest verdict = FilterOp.TestPredicateRaw(_activeReader, _residualEvaluator, _evalRow!, context, out ExpressionFailure? exprFail);
+                if (verdict == RowTest.NoMatch)
+                {
+                    continue;
+                }
+                if (verdict == RowTest.Failed)
+                {
+                    if (context.SkipDeletedRows && !exprFail!.IsNotModelled && exprFail.Number == 3167)
+                    {
+                        continue;
+                    }
+                    SqlPhase errPhase = context.IsSubquery
+                        || context.BoundSelect.IsDomainAggregate
+                        || _residualEvaluator.LastFailureWasSubqueryOrDomain
+                        ? SqlPhase.Open
+                        : SqlPhase.Fetch;
+                    string src = context.BoundSelect.Source;
+                    failure = SqlFailure.Of(exprFail!, errPhase, src, 0, src.Length);
+                    return PullStatus.Failure;
+                }
+            }
+            c?.AddOutputOccurrences(1);
+            row = PhysicalRow.FromRowId(rid, _token++);
+            return PullStatus.Row;
+        }
+        return PullStatus.End;
     }
 
     public void Dispose()
     {
         if (_disposed) return;
         _disposed = true;
+        _residualEvaluator?.Dispose();
+        _residualEvaluator = null;
+        _ownedReader?.Dispose();
+        _ownedReader = null;
+        _activeReader = null;
         _dedupedCandidates = null;
     }
 
@@ -1019,9 +1435,10 @@ public sealed unsafe class MultiIndexSeekOp : IPhysicalOperator
 }
 
 /// <summary>
-/// Zero-data-page covering index scan/seek operator (Book v1.3 II-11 §§3.1, 33, W-14 Phase 2).
+/// Zero-data-page covering index scan/seek operator (Book v1.3 II-11 §§3.1, 33, Master Plan §5.3, W-14).
 /// Strictly decodes ONLY provably lossless fixed scalar keys via <see cref="CoveringIndexKeyDecoder"/>
 /// on non-<c>IgnoreNulls</c> indexes when <see cref="ProvenanceRequirement.RequiresBaseRowIds"/> is false.
+/// Supports live parameterized <see cref="SargableBoundSpec"/> seek bounds and vectorized <see cref="PullBatch"/>.
 /// NEVER opens a <see cref="RowReader"/> or touches base table data pages!
 /// </summary>
 public sealed class CoveringIndexScanOp : IPhysicalOperator
@@ -1029,12 +1446,19 @@ public sealed class CoveringIndexScanOp : IPhysicalOperator
     private readonly TableDefinition _table;
     private readonly PhysicalIndex _index;
     private readonly int[] _projectedIndexPositions;
-    private readonly byte[]? _startKey;
-    private readonly bool _startExclusive;
-    private readonly byte[]? _stopKey;
-    private readonly bool _stopExclusive;
+    private readonly ColumnSemanticFlags[] _projectedFixedFlags;
+    private readonly byte[]? _staticStartKey;
+    private readonly bool _staticStartExclusive;
+    private readonly byte[]? _staticStopKey;
+    private readonly bool _staticStopExclusive;
     private readonly bool _reverse;
+    private readonly ImmutableArray<SargableBoundSpec> _seekBounds;
 
+    private byte[]? _activeStartKey;
+    private bool _activeStartExclusive;
+    private byte[]? _activeStopKey;
+    private bool _activeStopExclusive;
+    private bool _alwaysEmpty;
     private IndexNavigator? _nav;
     private IndexPosition? _pos;
     private byte[] _keyBuffer = new byte[520];
@@ -1050,17 +1474,38 @@ public sealed class CoveringIndexScanOp : IPhysicalOperator
         bool startExclusive = false,
         byte[]? stopKey = null,
         bool stopExclusive = false,
-        bool reverse = false)
+        bool reverse = false,
+        ImmutableArray<SargableBoundSpec> seekBounds = default)
     {
         Metadata = metadata;
         _table = table;
         _index = index;
         _projectedIndexPositions = projectedIndexPositions;
-        _startKey = startKey;
-        _startExclusive = startExclusive;
-        _stopKey = stopKey;
-        _stopExclusive = stopExclusive;
+        _staticStartKey = startKey;
+        _staticStartExclusive = startExclusive;
+        _staticStopKey = stopKey;
+        _staticStopExclusive = stopExclusive;
         _reverse = reverse;
+        _seekBounds = seekBounds.IsDefault ? metadata.SeekBounds : seekBounds;
+        _projectedFixedFlags = BuildProjectedFixedFlags(table, index, projectedIndexPositions);
+    }
+
+    private static ColumnSemanticFlags[] BuildProjectedFixedFlags(TableDefinition table, PhysicalIndex index, int[] projectedPositions)
+    {
+        var flags = new ColumnSemanticFlags[projectedPositions.Length];
+        for (int i = 0; i < projectedPositions.Length; i++)
+        {
+            int pos = projectedPositions[i];
+            if ((uint)pos < (uint)index.Columns.Count)
+            {
+                ColumnDescriptor? col = CatalogStatisticsProvider.FindColumnByPhysicalNumber(table, index.Columns[pos].PhysicalNumber);
+                if (col is not null)
+                {
+                    flags[i] = ColumnSemanticFlags.StoredField | ProjectOp.FlagsForColumn(col);
+                }
+            }
+        }
+        return flags;
     }
 
     public PhysicalPlanNode Metadata { get; }
@@ -1069,13 +1514,52 @@ public sealed class CoveringIndexScanOp : IPhysicalOperator
     {
         failure = null;
         _token = 0;
+        _alwaysEmpty = false;
+        _activeStartKey = _staticStartKey;
+        _activeStartExclusive = _staticStartExclusive;
+        _activeStopKey = _staticStopKey;
+        _activeStopExclusive = _staticStopExclusive;
 
         // Enforce non-negotiable covering safety invariants at Open too!
+        if (Metadata.Contract.Provenance.RequiresBaseRowIds)
+        {
+            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.CoveringIndexIneligible", "CoveringIndexScanOp requires ProvenanceRequirement.None");
+            return false;
+        }
         IndexDescriptorRules idxRules = FormatDescriptor.Jet4Family.IndexDescriptor;
         if (_index.IgnoreNulls(idxRules) || !CatalogStatisticsProvider.IsLosslessCoveringIndex(_table, _index))
         {
             failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.CoveringIndexIneligible", $"index #{_index.Number} is not lossless/complete for covering scan");
             return false;
+        }
+
+        if (_activeStartKey is null && _activeStopKey is null && !_seekBounds.IsDefaultOrEmpty)
+        {
+            SargableBoundResolver.ResolvedSeekRange resolved = SargableBoundResolver.TryResolveRange(
+                _table,
+                _index,
+                _seekBounds,
+                context);
+            // Gate 4 B-1: CoveringIndexScanOp runs without a residual base-table filter, so EVERY seek bound MUST be
+            // fully resolved and enforced! Never silently fall back to an unfiltered full index scan!
+            if (!resolved.Resolved || !resolved.AllBoundsEnforced)
+            {
+                failure = SqlFailure.Open(
+                    SqlPhase.Open,
+                    "NotModelled.CoveringIndexIneligible",
+                    "CoveringIndexScanOp seek bounds could not be fully enforced without a residual filter");
+                return false;
+            }
+            if (resolved.AlwaysEmpty)
+            {
+                _alwaysEmpty = true;
+                context.MarkOperatorExecuted(Metadata.OperatorId);
+                return true;
+            }
+            _activeStartKey = resolved.StartKey;
+            _activeStartExclusive = resolved.StartExclusive;
+            _activeStopKey = resolved.StopKey;
+            _activeStopExclusive = resolved.StopExclusive;
         }
 
         _nav = context.Database.OpenIndex(_table, _index, out string? indexFail);
@@ -1092,14 +1576,14 @@ public sealed class CoveringIndexScanOp : IPhysicalOperator
 
         if (_reverse)
         {
-            _pos = _stopKey is not null
-                ? _nav.Before(_nav.LowerBound(_stopExclusive ? KeyBound.Low(_stopKey) : KeyBound.After(_stopKey)))
+            _pos = _activeStopKey is not null
+                ? _nav.Before(_nav.LowerBound(_activeStopExclusive ? KeyBound.Low(_activeStopKey) : KeyBound.After(_activeStopKey)))
                 : _nav.Last();
         }
         else
         {
-            _pos = _startKey is not null
-                ? _nav.LowerBound(_startExclusive ? KeyBound.After(_startKey) : KeyBound.Low(_startKey))
+            _pos = _activeStartKey is not null
+                ? _nav.LowerBound(_activeStartExclusive ? KeyBound.After(_activeStartKey) : KeyBound.Low(_activeStartKey))
                 : _nav.First();
         }
 
@@ -1123,34 +1607,22 @@ public sealed class CoveringIndexScanOp : IPhysicalOperator
             _pos = null;
             return PullStatus.Failure;
         }
-        if (_nav is null || _pos is not { } at)
+        if (_alwaysEmpty || _nav is null || _pos is not { } at)
         {
             return PullStatus.End;
         }
 
-        if (_reverse)
+        bool withinBounds = IsWithinBounds(at);
+        if (_nav.LastFailure is { } boundFail)
         {
-            if (_startKey is not null)
-            {
-                KeyBound lower = _startExclusive ? KeyBound.After(_startKey) : KeyBound.Low(_startKey);
-                if (!_nav.IsAtOrAfter(at, lower))
-                {
-                    _pos = null;
-                    return PullStatus.End;
-                }
-            }
+            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.Storage", boundFail.Predicate);
+            _pos = null;
+            return PullStatus.Failure;
         }
-        else
+        if (!withinBounds)
         {
-            if (_stopKey is not null)
-            {
-                KeyBound stop = _stopExclusive ? KeyBound.Low(_stopKey) : KeyBound.After(_stopKey);
-                if (_nav.IsAtOrAfter(at, stop))
-                {
-                    _pos = null;
-                    return PullStatus.End;
-                }
-            }
+            _pos = null;
+            return PullStatus.End;
         }
 
         if (!_nav.TryCopyKeyBytes(at, ref _keyBuffer, out int keyLen))
@@ -1169,12 +1641,26 @@ public sealed class CoveringIndexScanOp : IPhysicalOperator
         }
 
         var projected = new NativeVariant[_projectedIndexPositions.Length];
-        for (int i = 0; i < _projectedIndexPositions.Length; i++)
+        var flags = new ColumnSemanticFlags[_projectedIndexPositions.Length];
+        try
         {
-            int idxPos = _projectedIndexPositions[i];
-            projected[i] = SelectValues.Copy(allIndexCols[idxPos]);
+            for (int i = 0; i < _projectedIndexPositions.Length; i++)
+            {
+                int idxPos = _projectedIndexPositions[i];
+                NativeVariant val = SelectValues.Copy(allIndexCols[idxPos]);
+                projected[i] = val;
+                ColumnSemanticFlags fl = _projectedFixedFlags[i];
+                if (val.Vt is (ushort)VarType.Null or (ushort)VarType.Empty)
+                {
+                    fl &= ~ColumnSemanticFlags.Guid;
+                }
+                flags[i] = fl;
+            }
         }
-        CoveringIndexKeyDecoder.ClearDecoded(allIndexCols);
+        finally
+        {
+            CoveringIndexKeyDecoder.ClearDecoded(allIndexCols);
+        }
 
         RowId rid = at.Row;
         _pos = _reverse ? _nav.Previous(at) : _nav.Next(at);
@@ -1191,8 +1677,127 @@ public sealed class CoveringIndexScanOp : IPhysicalOperator
         c?.AddOutputOccurrences(1);
         c?.AddBytesDecoded(keyLen);
 
-        row = PhysicalRow.FromValues(projected, _token++, rid);
+        row = PhysicalRow.FromValues(projected, _token++, rid, flags);
         return PullStatus.Row;
+    }
+
+    public PullStatus PullBatch(PhysicalExecutionContext context, ref RowBatch batch, out SqlFailure? failure)
+    {
+        batch.Clear();
+        failure = null;
+        if (context.CancellationToken.IsCancellationRequested)
+        {
+            failure = SqlFailure.Canceled(SqlPhase.Open);
+            _pos = null;
+            return PullStatus.Failure;
+        }
+        if (_alwaysEmpty || _nav is null)
+        {
+            return PullStatus.End;
+        }
+
+        int cap = batch.Capacity;
+        var allIndexCols = new NativeVariant[_index.Columns.Count];
+        PlanOperatorExecutionCounters? c = context.TryCounters(Metadata.OperatorId);
+
+        while (batch.Count < cap && _pos is { } at)
+        {
+            bool withinBounds = IsWithinBounds(at);
+            if (_nav.LastFailure is { } boundFail)
+            {
+                batch.Clear();
+                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.Storage", boundFail.Predicate);
+                _pos = null;
+                return PullStatus.Failure;
+            }
+            if (!withinBounds)
+            {
+                _pos = null;
+                break;
+            }
+            if (!_nav.TryCopyKeyBytes(at, ref _keyBuffer, out int keyLen))
+            {
+                batch.Clear();
+                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.Storage", _nav.LastFailure?.Predicate ?? "failed to read covering index key bytes");
+                _pos = null;
+                return PullStatus.Failure;
+            }
+            if (!CoveringIndexKeyDecoder.TryDecodeKeyEntry(_keyBuffer.AsSpan(0, keyLen), _table, _index, allIndexCols))
+            {
+                batch.Clear();
+                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.Storage", "failed to decode lossless covering index key");
+                _pos = null;
+                return PullStatus.Failure;
+            }
+
+            try
+            {
+                int slot = batch.AllocateSlot(at.Row, _token++);
+                Span<NativeVariant> dstVals = batch.MutableRowValues(slot);
+                Span<ColumnSemanticFlags> dstFlags = batch.HasFlags ? batch.MutableRowFlags(slot) : Span<ColumnSemanticFlags>.Empty;
+                int copyCount = Math.Min(dstVals.Length, _projectedIndexPositions.Length);
+                for (int i = 0; i < copyCount; i++)
+                {
+                    int idxPos = _projectedIndexPositions[i];
+                    NativeVariant val = SelectValues.Copy(allIndexCols[idxPos]);
+                    dstVals[i] = val;
+                    if (!dstFlags.IsEmpty)
+                    {
+                        ColumnSemanticFlags fl = _projectedFixedFlags[i];
+                        if (val.Vt is (ushort)VarType.Null or (ushort)VarType.Empty)
+                        {
+                            fl &= ~ColumnSemanticFlags.Guid;
+                        }
+                        dstFlags[i] = fl;
+                    }
+                }
+            }
+            finally
+            {
+                CoveringIndexKeyDecoder.ClearDecoded(allIndexCols);
+            }
+
+            _pos = _reverse ? _nav.Previous(at) : _nav.Next(at);
+            if (_nav.LastFailure is { } stepFail)
+            {
+                batch.Clear();
+                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.Storage", stepFail.Predicate);
+                _pos = null;
+                return PullStatus.Failure;
+            }
+            c?.AddInputOccurrences(1);
+            c?.AddOutputOccurrences(1);
+            c?.AddBytesDecoded(keyLen);
+        }
+
+        return batch.Count > 0 ? PullStatus.Row : PullStatus.End;
+    }
+
+    private bool IsWithinBounds(IndexPosition at)
+    {
+        if (_reverse)
+        {
+            if (_activeStartKey is not null)
+            {
+                KeyBound lower = _activeStartExclusive ? KeyBound.After(_activeStartKey) : KeyBound.Low(_activeStartKey);
+                if (!_nav!.IsAtOrAfter(at, lower))
+                {
+                    return false;
+                }
+            }
+        }
+        else
+        {
+            if (_activeStopKey is not null)
+            {
+                KeyBound stop = _activeStopExclusive ? KeyBound.Low(_activeStopKey) : KeyBound.After(_activeStopKey);
+                if (_nav!.IsAtOrAfter(at, stop))
+                {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     public void Dispose()
@@ -1215,9 +1820,11 @@ public sealed class IndexOnlyExtremaOp : IPhysicalOperator
     private readonly IndexExtremaKind _extremaKind;
     private readonly int _targetIndexColumnPosition;
     private readonly byte[]? _prefixKeyBytes;
+    private readonly ImmutableArray<SargableBoundSpec> _prefixBounds;
 
     private bool _emitted;
     private NativeVariant _result;
+    private ColumnSemanticFlags _resultFlags;
     private bool _hasResult;
     private bool _disposed;
 
@@ -1227,7 +1834,8 @@ public sealed class IndexOnlyExtremaOp : IPhysicalOperator
         PhysicalIndex index,
         IndexExtremaKind extremaKind,
         int targetIndexColumnPosition = 0,
-        byte[]? prefixKeyBytes = null)
+        byte[]? prefixKeyBytes = null,
+        ImmutableArray<SargableBoundSpec> prefixBounds = default)
     {
         Metadata = metadata;
         _table = table;
@@ -1235,6 +1843,7 @@ public sealed class IndexOnlyExtremaOp : IPhysicalOperator
         _extremaKind = extremaKind;
         _targetIndexColumnPosition = targetIndexColumnPosition;
         _prefixKeyBytes = prefixKeyBytes;
+        _prefixBounds = prefixBounds.IsDefault ? metadata.SeekBounds : prefixBounds;
     }
 
     public PhysicalPlanNode Metadata { get; }
@@ -1261,6 +1870,30 @@ public sealed class IndexOnlyExtremaOp : IPhysicalOperator
                 failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.CoveringIndexIneligible", "IndexOnlyExtrema requires a provably lossless index");
                 return false;
             }
+        }
+
+        byte[]? activePrefix = _prefixKeyBytes;
+        if (activePrefix is null && _targetIndexColumnPosition > 0 && !_prefixBounds.IsDefaultOrEmpty)
+        {
+            SargableBoundResolver.ResolvedSeekRange resolvedPrefix = SargableBoundResolver.TryResolveRange(
+                _table,
+                _index,
+                _prefixBounds,
+                context);
+            if (resolvedPrefix.AlwaysEmpty)
+            {
+                _result = new NativeVariant { Vt = (ushort)VarType.Null };
+                _resultFlags = ColumnSemanticFlags.None;
+                _hasResult = true;
+                context.MarkOperatorExecuted(Metadata.OperatorId);
+                return true;
+            }
+            if (!resolvedPrefix.Resolved || resolvedPrefix.StartKey is not { Length: > 0 })
+            {
+                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.CoveringIndexIneligible", "IndexOnlyExtrema failed to resolve prefix bounds");
+                return false;
+            }
+            activePrefix = resolvedPrefix.StartKey;
         }
 
         IndexNavigator? nav = context.Database.OpenIndex(_table, _index, out string? indexFail);
@@ -1302,6 +1935,7 @@ public sealed class IndexOnlyExtremaOp : IPhysicalOperator
                 return false;
             }
             _result = new NativeVariant { Vt = (ushort)VarType.I4, Int64 = (uint)(int)count };
+            _resultFlags = ColumnSemanticFlags.None;
             _hasResult = true;
             return true;
         }
@@ -1313,11 +1947,11 @@ public sealed class IndexOnlyExtremaOp : IPhysicalOperator
         byte nonNullMarker = colAsc ? (byte)0x7F : (byte)0x80;
 
         byte[] seekPrefix;
-        if (_prefixKeyBytes is { Length: > 0 })
+        if (activePrefix is { Length: > 0 })
         {
-            seekPrefix = new byte[_prefixKeyBytes.Length + 1];
-            _prefixKeyBytes.CopyTo(seekPrefix, 0);
-            seekPrefix[_prefixKeyBytes.Length] = nonNullMarker;
+            seekPrefix = new byte[activePrefix.Length + 1];
+            activePrefix.CopyTo(seekPrefix, 0);
+            seekPrefix[activePrefix.Length] = nonNullMarker;
         }
         else
         {
@@ -1340,6 +1974,7 @@ public sealed class IndexOnlyExtremaOp : IPhysicalOperator
         if (hit is not { } pos)
         {
             _result = new NativeVariant { Vt = (ushort)VarType.Null };
+            _resultFlags = ColumnSemanticFlags.None;
             _hasResult = true;
             return true;
         }
@@ -1355,6 +1990,7 @@ public sealed class IndexOnlyExtremaOp : IPhysicalOperator
         if (keyLen < seekPrefix.Length || !keyBuf.AsSpan(0, seekPrefix.Length).SequenceEqual(seekPrefix))
         {
             _result = new NativeVariant { Vt = (ushort)VarType.Null };
+            _resultFlags = ColumnSemanticFlags.None;
             _hasResult = true;
             return true;
         }
@@ -1370,6 +2006,10 @@ public sealed class IndexOnlyExtremaOp : IPhysicalOperator
         CoveringIndexKeyDecoder.ClearDecoded(decoded);
         // Gate 4 B-1: normalize MIN/MAX VARIANT types to match SelectCursor.Finish / SqlBinder.cs:9205,9213.
         _result = NormalizeExtremaVariant(rawVal);
+        ColumnDescriptor? targetColDesc = CatalogStatisticsProvider.FindColumnByPhysicalNumber(_table, targetIc.PhysicalNumber);
+        _resultFlags = targetColDesc is not null && _result.Vt != (ushort)VarType.Null
+            ? ProjectOp.FlagsForColumn(targetColDesc)
+            : ColumnSemanticFlags.None;
         _hasResult = true;
         c?.AddInputOccurrences(1);
         c?.AddBytesDecoded(keyLen);
@@ -1394,7 +2034,7 @@ public sealed class IndexOnlyExtremaOp : IPhysicalOperator
         _emitted = true;
         PlanOperatorExecutionCounters? c = context.TryCounters(Metadata.OperatorId);
         c?.AddOutputOccurrences(1);
-        row = PhysicalRow.FromValues([SelectValues.Copy(_result)], 0);
+        row = PhysicalRow.FromValues([SelectValues.Copy(_result)], 0, default, [_resultFlags]);
         return PullStatus.Row;
     }
 
@@ -1403,6 +2043,7 @@ public sealed class IndexOnlyExtremaOp : IPhysicalOperator
         if (_hasResult)
         {
             SelectValues.Clear(ref _result);
+            _resultFlags = ColumnSemanticFlags.None;
             _hasResult = false;
         }
     }

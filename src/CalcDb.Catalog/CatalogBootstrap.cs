@@ -185,8 +185,8 @@ public static class CatalogBootstrap
         {
             return true;
         }
-        using PagePin? pin = source.Pin(d.Catalog.ObjectTableRoot).Pin;
-        return pin is null || pin.Bytes[d.DataPage.Kind.Offset] == 0x02;
+        using PinLeaseResult pin = source.PinLease(d.Catalog.ObjectTableRoot);
+        return !pin.Succeeded || pin.Bytes[d.DataPage.Kind.Offset] == 0x02;
     }
 
     private static readonly ConditionalWeakTable<PageCache, CatalogFragmentCache> s_fragmentCaches = new();
@@ -1028,8 +1028,8 @@ public static class CatalogBootstrap
 
     internal static ReadOnlyMemory<byte>? Page(PageSource source, uint page)
     {
-        using PagePin? pin = source.Pin(page).Pin;
-        return pin?.Bytes.ToArray();
+        using PinLeaseResult pin = source.PinLease(page);
+        return pin.Succeeded ? pin.Bytes.ToArray() : null;
     }
 
     internal static ReadOnlyMemory<byte>? Page(PageCache cache, uint page) => Page(new PageSource(cache), page);

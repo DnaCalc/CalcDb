@@ -493,7 +493,7 @@ public sealed partial class PageCache
             {
                 throw new InvalidOperationException($"Page {pageNumber} has an active load in progress.");
             }
-            ulong serial = _viewCount > 0 ? Interlocked.Increment(ref _published) : _published;
+            ulong serial = Interlocked.Increment(ref _published);
             RetireNativeSourceUnderLatch(entry, oldCurrent, oldRecord, serial, out _);
         }
     }

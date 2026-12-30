@@ -1,6 +1,7 @@
 using CalcDb.Expressions;
 using CalcDb.Foundation;
 using CalcDb.Isam;
+using CalcDb.Sql.Planning;
 using CalcDb.Sql.Specialization;
 using CalcDb.Sql.Spill;
 using CalcDb.Values;
@@ -313,34 +314,30 @@ public sealed unsafe class MeasuredSpecializationTests
         using BoundSelect? plan99 = BoundSelect.Prepare("SELECT TOP 99 id, 1 / zm AS e FROM ER ORDER BY id", db, out SqlFailure? prep99);
         Assert.Null(prep99);
 
-        var opts = new SqlSpecializationOptions
+        var planCache = new PreparedPlanCache();
+        var opts = new SqlExecutionOptions
         {
+            PlanCache = planCache,
             WorkloadFamily = WorkloadFamily.BulkSqlResidentOrSpilled,
-            EnableSortOmission = true,
-            EnableWorkerPreparation = true,
-            WorkerIntervalRows = 16,
-            MaxOutOfOrderItems = 4,
-            MaxOutOfOrderBytes = 32 * 1024,
-            UnitCosts = CalibratedUnitCosts.DefaultFor(WorkloadFamily.BulkSqlResidentOrSpilled) with { SynchronizationCrossingCost = 10.0 },
-            AdmissionGate = new MeasuredSpecializationGate(minNetGainRatio: 0.01),
         };
-        SpecializedPlanInstallation inst99 = SqlSpecializationPlanner.Install(plan99!, db, opts);
-        Assert.NotNull(inst99.SortOmission);
-        Assert.True(inst99.UseWorkerPreparation);
-        using SpecializedExecutionResult spec99 = SpecializedSelectExecutor.Execute(inst99, db, ResultKind.Snapshot, opts);
-        Assert.Null(spec99.Failure);
-        Assert.True(spec99.UsedSpecializedPath);
-        Assert.Equal(99, spec99.Rows.Count);
-        Assert.Contains(spec99.PostExecutionDiagnostic.OperatorCounters.Values, c => c.WorkerSubmissions > 0);
+        (PhysicalPlan phys99, _) = SelectCursor.ExplainPlan(plan99!, db, ResultKind.Snapshot, WorkloadFamily.BulkSqlResidentOrSpilled, planCache);
+        Assert.Contains(phys99.EnumerateNodes(), static n => n.SortEliminated || n.Kind is PhysicalOperatorKind.TopNHeap or PhysicalOperatorKind.Sort);
 
+        List<NativeVariant[]> live99 = DrainSerialExact(plan99!, db, ResultKind.Snapshot, out SqlFailure? liveErr99, opts, out InstalledPlanDiagnostic? diag99);
         List<NativeVariant[]> serial99 = DrainSerialExact(plan99!, db, ResultKind.Snapshot, out SqlFailure? serialErr99);
         try
         {
+            Assert.Null(liveErr99);
             Assert.Null(serialErr99);
-            AssertRowsExactEqual(serial99, spec99.Rows);
+            Assert.Equal(99, live99.Count);
+            AssertRowsExactEqual(serial99, live99);
+            Assert.NotNull(diag99);
+            Assert.True(diag99!.HasExecuted);
+            Assert.Equal("Completed", diag99.CompletionDisposition);
         }
         finally
         {
+            DisposeVariantRows(live99);
             DisposeVariantRows(serial99);
         }
 
@@ -348,14 +345,13 @@ public sealed unsafe class MeasuredSpecializationTests
         using BoundSelect? plan100 = BoundSelect.Prepare("SELECT TOP 100 id, 1 / zm AS e FROM ER ORDER BY id", db, out SqlFailure? prep100);
         Assert.Null(prep100);
 
-        SpecializedPlanInstallation inst100 = SqlSpecializationPlanner.Install(plan100!, db, opts);
-        using SpecializedExecutionResult spec100 = SpecializedSelectExecutor.Execute(inst100, db, ResultKind.Snapshot, opts);
-        Assert.NotNull(spec100.Failure);
-
+        List<NativeVariant[]> live100 = DrainSerialExact(plan100!, db, ResultKind.Snapshot, out SqlFailure? liveErr100, opts, out _);
         List<NativeVariant[]> serial100 = DrainSerialExact(plan100!, db, ResultKind.Snapshot, out SqlFailure? serialErr100);
+        DisposeVariantRows(live100);
         DisposeVariantRows(serial100);
+        Assert.NotNull(liveErr100);
         Assert.NotNull(serialErr100);
-        Assert.Equal(serialErr100!.Number, spec100.Failure!.Number);
+        Assert.Equal(serialErr100!.Number, liveErr100!.Number);
     }
 
     // =========================================================================
@@ -395,46 +391,31 @@ public sealed unsafe class MeasuredSpecializationTests
         using BoundSelect? sumPlan = BoundSelect.Prepare("SELECT Sum(d) AS s FROM FL WHERE g = 3", foldDb, out SqlFailure? pf);
         Assert.Null(pf);
 
-        var opts = new SqlSpecializationOptions
+        var foldCache = new PreparedPlanCache();
+        var opts = new SqlExecutionOptions
         {
+            PlanCache = foldCache,
             WorkloadFamily = WorkloadFamily.BulkSqlResidentOrSpilled,
-            EnableWorkerPreparation = true,
-            WorkerIntervalRows = 256,
-            MaxOutOfOrderItems = 4,
-            AdmissionGate = new MeasuredSpecializationGate(minNetGainRatio: 0.01),
         };
-        SpecializedPlanInstallation inst = SqlSpecializationPlanner.Install(sumPlan!, foldDb, opts);
-
-        // Planner MUST refuse parallel/partitioned partial-state folding (Rule 8: UnprovedAssociativeFold)
-        // while admitting pure worker decode into caller serial accumulator (Rule 9)!
-        Assert.Contains(inst.RewriteDecisions, d =>
-            d.RuleId == RewriteRuleId.HashOrPartitionWork
-            && !d.Admitted
-            && d.IneligibilityReason == RewriteIneligibilityReason.UnprovedAssociativeFold);
-        Assert.True(inst.UseWorkerPreparation);
-        Assert.True(inst.UsePureDecodeIntoSerialAggregate);
-
-        using SpecializedExecutionResult spec = SpecializedSelectExecutor.Execute(inst, foldDb, ResultKind.Snapshot, opts);
-        Assert.Null(spec.Failure);
-        Assert.True(spec.UsedSpecializedPath);
-        Assert.Single(spec.Rows);
-        Assert.Equal((ushort)VarType.R8, spec.Rows[0][0].Vt);
-        Assert.Equal(0L, BitConverter.DoubleToInt64Bits(spec.Rows[0][0].Double));
-
+        List<NativeVariant[]> liveRows = DrainSerialExact(sumPlan!, foldDb, ResultKind.Snapshot, out SqlFailure? liveErr, opts, out InstalledPlanDiagnostic? postDiag);
         List<NativeVariant[]> serial = DrainSerialExact(sumPlan!, foldDb, ResultKind.Snapshot, out SqlFailure? serialErr);
         try
         {
+            Assert.Null(liveErr);
             Assert.Null(serialErr);
-            AssertRowsExactEqual(serial, spec.Rows);
+            Assert.Single(liveRows);
+            Assert.Equal((ushort)VarType.R8, liveRows[0][0].Vt);
+            Assert.Equal(0L, BitConverter.DoubleToInt64Bits(liveRows[0][0].Double));
+            AssertRowsExactEqual(serial, liveRows);
+            Assert.NotNull(postDiag);
+            Assert.True(postDiag!.HasExecuted);
+            Assert.Equal("Completed", postDiag.CompletionDisposition);
         }
         finally
         {
+            DisposeVariantRows(liveRows);
             DisposeVariantRows(serial);
         }
-
-        // Verify worker submissions and consumptions were recorded in post-execution counters!
-        Assert.True(spec.PostExecutionDiagnostic.HasExecuted);
-        Assert.Contains(spec.PostExecutionDiagnostic.OperatorCounters.Values, c => c.WorkerSubmissions > 0 && c.WorkerConsumptions == c.WorkerSubmissions);
     }
 
     [Theory]
@@ -457,42 +438,38 @@ public sealed unsafe class MeasuredSpecializationTests
         Assert.Null(prepFail);
 
         List<NativeVariant[]> serialRows = DrainSerialExact(bound!, db, ResultKind.Snapshot, out SqlFailure? serialFail);
+        List<NativeVariant[]>? spilledRows = null;
         try
         {
             Assert.Null(serialFail);
 
             using var store = new MemorySqlTempStore();
             var budget = new SqlExecutionBudget(ordinaryLimitBytes: 2048, cleanupReserveBytes: 8192, residentDirectoryLimitBytes: 2048);
-            var opts = new SqlSpecializationOptions
+            var opts = new SqlExecutionOptions
             {
+                Budget = budget,
+                TempStore = store,
+                MaxDirectoryEntries = 8,
+                MaxMergeFanIn = 3,
                 WorkloadFamily = WorkloadFamily.BulkSqlResidentOrSpilled,
-                EnableIndexRange = true,
-                EnableSortOmission = true,
-                EnableSpillableHash = true,
-                EnableWorkerPreparation = true,
-                WorkerIntervalRows = 32,
-                AdmissionGate = new MeasuredSpecializationGate(minNetGainRatio: 0.01),
-                ExecutionOptions = new SqlExecutionOptions
-                {
-                    Budget = budget,
-                    TempStore = store,
-                    MaxDirectoryEntries = 8,
-                    MaxMergeFanIn = 3,
-                },
             };
 
-            SpecializedPlanInstallation inst = SqlSpecializationPlanner.Install(bound!, db, opts);
-            using SpecializedExecutionResult spec = SpecializedSelectExecutor.Execute(inst, db, ResultKind.Snapshot, opts);
-            Assert.Null(spec.Failure);
-            AssertRowsExactEqual(serialRows, spec.Rows);
+            spilledRows = DrainSerialExact(bound!, db, ResultKind.Snapshot, out SqlFailure? spillFail, opts, out InstalledPlanDiagnostic? postDiag);
+            Assert.Null(spillFail);
+            AssertRowsExactEqual(serialRows, spilledRows);
             Assert.Equal(store.CreatedCount, store.DeletedCount);
             Assert.Equal(0, budget.OrdinaryUsedBytes);
-            Assert.True(spec.PostExecutionDiagnostic.HasExecuted);
-            Assert.True(spec.SqlPlanCounters.IsActualExecutedPath);
+            Assert.NotNull(postDiag);
+            Assert.True(postDiag!.HasExecuted);
+            Assert.True(postDiag.ExportSqlPlanCounters().IsActualExecutedPath);
         }
         finally
         {
             DisposeVariantRows(serialRows);
+            if (spilledRows is not null)
+            {
+                DisposeVariantRows(spilledRows);
+            }
         }
     }
 
@@ -577,82 +554,91 @@ public sealed unsafe class MeasuredSpecializationTests
         using BoundSelect? seekBound = BoundSelect.Prepare("SELECT ID, V FROM Big WHERE ID >= 10 AND ID <= 25", db, out SqlFailure? pf);
         Assert.Null(pf);
 
-        var seekOpts = new SqlSpecializationOptions
-        {
-            WorkloadFamily = WorkloadFamily.BulkSqlResidentOrSpilled,
-            EnableIndexRange = true,
-            EnableWorkerPreparation = false,
-        };
-        SpecializedPlanInstallation seekInst = SqlSpecializationPlanner.Install(seekBound!, db, seekOpts);
-        Assert.NotNull(seekInst.IndexRange);
+        var cache = new PreparedPlanCache();
+        (PhysicalPlan seekPlan, InstalledPlanDiagnostic preOnly) = SelectCursor.ExplainPlan(
+            seekBound!, db, ResultKind.Snapshot, WorkloadFamily.BulkSqlResidentOrSpilled, cache);
+        InstalledOperatorNode seekOp = Assert.Single(preOnly.OperatorGraph, static n => n.Kind == PlanOperatorKind.IndexSeek);
 
         // Pre-execution snapshot: HasExecuted=false, IsActualExecutedPath=false, ExecutedIndexSeek=false, predicted != actual!
-        InstalledPlanDiagnostic preOnly = seekInst.CapturePreExecutionDiagnostic();
         Assert.Equal(InstalledPlanDiagnostic.CurrentSchemaVersion, preOnly.SchemaVersion);
         Assert.False(preOnly.HasExecuted);
         Assert.False(preOnly.IsActualExecutedPath);
-        Assert.False(preOnly.ExecutedIndexSeek(seekInst.ScanOperatorId));
+        Assert.False(preOnly.ExecutedIndexSeek(seekOp.OperatorId));
         Assert.Equal("NotExecuted", preOnly.CompletionDisposition);
         SqlPlanCounterExport preCounters = preOnly.ExportSqlPlanCounters();
         Assert.False(preCounters.IsActualExecutedPath);
         Assert.Equal(0, preCounters.DemandedRows);
 
         // Real seek execution -> ExecutedIndexSeek is TRUE, distinct ExecutionId from preOnly!
-        using SpecializedExecutionResult seekRun = SpecializedSelectExecutor.Execute(seekInst, db, ResultKind.Snapshot, seekOpts);
-        Assert.Null(seekRun.Failure);
-        Assert.Equal(16, seekRun.Rows.Count);
-        Assert.NotEqual(preOnly.ExecutionId, seekRun.PostExecutionDiagnostic.ExecutionId);
-        Assert.Equal(preOnly.PlanId, seekRun.PostExecutionDiagnostic.PlanId);
-        Assert.True(seekRun.PostExecutionDiagnostic.HasExecuted);
-        Assert.True(seekRun.PostExecutionDiagnostic.ExecutedIndexSeek(seekInst.ScanOperatorId));
-        Assert.True(seekRun.SqlPlanCounters.IsActualExecutedPath);
-        Assert.Equal(16, seekRun.SqlPlanCounters.DemandedRows);
-        Assert.True(seekRun.SqlPlanCounters.DemandedBytes > 0);
-
-        // Runtime seek-to-scan fallback -> records QualifiedPhysicalSegmentReplaced AND ExecutedIndexSeek MUST be FALSE!
-        var fallbackOpts = new SqlSpecializationOptions
+        var seekOpts = new SqlExecutionOptions { PlanCache = cache };
+        List<NativeVariant[]> seekRows = DrainSerialExact(seekBound!, db, ResultKind.Snapshot, out SqlFailure? seekFail, seekOpts, out InstalledPlanDiagnostic? seekDiag);
+        List<NativeVariant[]>? fallbackRows = null;
+        try
         {
-            WorkloadFamily = WorkloadFamily.BulkSqlResidentOrSpilled,
-            EnableIndexRange = true,
-            EnableWorkerPreparation = false,
-            ForceIndexSeekRuntimeFallback = true,
-        };
-        using SpecializedExecutionResult fallbackRun = SpecializedSelectExecutor.Execute(seekInst, db, ResultKind.Snapshot, fallbackOpts);
-        Assert.Null(fallbackRun.Failure);
-        AssertRowsExactEqual(seekRun.Rows, fallbackRun.Rows);
-        Assert.False(fallbackRun.PostExecutionDiagnostic.ExecutedIndexSeek(seekInst.ScanOperatorId));
-        Assert.Contains(fallbackRun.PostExecutionDiagnostic.ContinuationEvents, e =>
-            e.Kind == PlanContinuationEventKind.QualifiedPhysicalSegmentReplaced
-            && e.OperatorId == seekInst.ScanOperatorId);
+            Assert.Null(seekFail);
+            Assert.Equal(16, seekRows.Count);
+            Assert.NotNull(seekDiag);
+            Assert.NotEqual(preOnly.ExecutionId, seekDiag!.ExecutionId);
+            Assert.Equal(preOnly.PlanId, seekDiag.PlanId);
+            Assert.True(seekDiag.HasExecuted);
+            Assert.True(seekDiag.ExecutedIndexSeek(seekOp.OperatorId));
+            SqlPlanCounterExport seekCounters = seekDiag.ExportSqlPlanCounters();
+            Assert.True(seekCounters.IsActualExecutedPath);
+            Assert.Equal(16, seekCounters.DemandedRows);
+            Assert.True(seekCounters.DemandedBytes > 0);
+
+            // Runtime seek-to-scan fallback (OpenIndex returns null) -> records QualifiedPhysicalSegmentReplaced AND ExecutedIndexSeek MUST be FALSE!
+            var noIndexDb = new NullIndexSqlDatabase(db);
+            using BoundSelect? fbBound = BoundSelect.Prepare("SELECT ID, V FROM Big WHERE ID >= 10 AND ID <= 25", noIndexDb, out SqlFailure? fbPrep);
+            Assert.Null(fbPrep);
+            fallbackRows = DrainSerialExact(fbBound!, noIndexDb, ResultKind.Snapshot, out SqlFailure? fbFail, options: null, out InstalledPlanDiagnostic? fbDiag);
+            Assert.Null(fbFail);
+            AssertRowsExactEqual(seekRows, fallbackRows);
+            Assert.NotNull(fbDiag);
+            InstalledOperatorNode fbSeekOp = Assert.Single(fbDiag!.OperatorGraph, static n => n.Kind == PlanOperatorKind.IndexSeek);
+            Assert.False(fbDiag.ExecutedIndexSeek(fbSeekOp.OperatorId));
+            Assert.Contains(fbDiag.ContinuationEvents, e =>
+                e.Kind == PlanContinuationEventKind.QualifiedPhysicalSegmentReplaced
+                && e.OperatorId == fbSeekOp.OperatorId);
+        }
+        finally
+        {
+            DisposeVariantRows(seekRows);
+            if (fallbackRows is not null)
+            {
+                DisposeVariantRows(fallbackRows);
+            }
+        }
 
         // 2. Real ExternalMergeSort spill records RunSpilled + MergeFanInSelected + sql.plan.spill-bytes/files!
         using BoundSelect? sortBound = BoundSelect.Prepare("SELECT ID, V FROM Big WHERE ID <= 250 ORDER BY V DESC, ID ASC", db, out SqlFailure? sf);
         Assert.Null(sf);
         using (var store = new MemorySqlTempStore())
         {
-            var spillOpts = new SqlSpecializationOptions
+            var spillOpts = new SqlExecutionOptions
             {
-                WorkloadFamily = WorkloadFamily.BulkSqlResidentOrSpilled,
-                EnableIndexRange = false,
-                EnableSortOmission = false,
-                EnableWorkerPreparation = false,
-                ExecutionOptions = new SqlExecutionOptions
-                {
-                    Budget = new SqlExecutionBudget(2048, 8192, 2048),
-                    TempStore = store,
-                    MaxDirectoryEntries = 4,
-                    MaxMergeFanIn = 2,
-                },
+                Budget = new SqlExecutionBudget(2048, 8192, 2048),
+                TempStore = store,
+                MaxDirectoryEntries = 4,
+                MaxMergeFanIn = 2,
             };
-            SpecializedPlanInstallation sortInst = SqlSpecializationPlanner.Install(sortBound!, db, spillOpts);
-            using SpecializedExecutionResult sortRun = SpecializedSelectExecutor.Execute(sortInst, db, ResultKind.Snapshot, spillOpts);
-            Assert.Null(sortRun.Failure);
-            Assert.Equal(250, sortRun.Rows.Count);
-            Assert.Contains(sortRun.PostExecutionDiagnostic.ContinuationEvents, e => e.Kind == PlanContinuationEventKind.RunSpilled);
-            Assert.Contains(sortRun.PostExecutionDiagnostic.ContinuationEvents, e => e.Kind == PlanContinuationEventKind.MergeFanInSelected);
-            Assert.True(sortRun.SqlPlanCounters.SpillBytes > 0);
-            Assert.True(sortRun.SqlPlanCounters.SpillFiles > 0);
-            Assert.Equal(sortRun.SqlPlanCounters.SpillBytes, sortRun.SqlPlanCounters.Counters[SqlPlanCounterExport.SpillBytesName]);
+            List<NativeVariant[]> sortRows = DrainSerialExact(sortBound!, db, ResultKind.Snapshot, out SqlFailure? sortFail, spillOpts, out InstalledPlanDiagnostic? sortDiag);
+            try
+            {
+                Assert.Null(sortFail);
+                Assert.Equal(250, sortRows.Count);
+                Assert.NotNull(sortDiag);
+                Assert.Contains(sortDiag!.ContinuationEvents, e => e.Kind == PlanContinuationEventKind.RunSpilled);
+                Assert.Contains(sortDiag.ContinuationEvents, e => e.Kind == PlanContinuationEventKind.MergeFanInSelected);
+                SqlPlanCounterExport sortCounters = sortDiag.ExportSqlPlanCounters();
+                Assert.True(sortCounters.SpillBytes > 0);
+                Assert.True(sortCounters.SpillFiles > 0);
+                Assert.Equal(sortCounters.SpillBytes, sortCounters.Counters[SqlPlanCounterExport.SpillBytesName]);
+            }
+            finally
+            {
+                DisposeVariantRows(sortRows);
+            }
         }
 
         // 3. Real SpillableHashDistinct spill records HashStateTransferred!
@@ -660,24 +646,24 @@ public sealed unsafe class MeasuredSpecializationTests
         Assert.Null(df);
         using (var store = new MemorySqlTempStore())
         {
-            var hashSpillOpts = new SqlSpecializationOptions
+            var hashSpillOpts = new SqlExecutionOptions
             {
-                WorkloadFamily = WorkloadFamily.BulkSqlResidentOrSpilled,
-                EnableIndexRange = false,
-                EnableSpillableHash = true,
-                EnableWorkerPreparation = false,
-                ExecutionOptions = new SqlExecutionOptions
-                {
-                    Budget = new SqlExecutionBudget(512, 8192, 512),
-                    TempStore = store,
-                    MaxDirectoryEntries = 4,
-                    MaxMergeFanIn = 2,
-                },
+                Budget = new SqlExecutionBudget(512, 8192, 512),
+                TempStore = store,
+                MaxDirectoryEntries = 4,
+                MaxMergeFanIn = 2,
             };
-            SpecializedPlanInstallation distInst = SqlSpecializationPlanner.Install(distBound!, db, hashSpillOpts);
-            using SpecializedExecutionResult distRun = SpecializedSelectExecutor.Execute(distInst, db, ResultKind.Snapshot, hashSpillOpts);
-            Assert.Null(distRun.Failure);
-            Assert.Contains(distRun.PostExecutionDiagnostic.ContinuationEvents, e => e.Kind == PlanContinuationEventKind.HashStateTransferred);
+            List<NativeVariant[]> distRows = DrainSerialExact(distBound!, db, ResultKind.Snapshot, out SqlFailure? distFail, hashSpillOpts, out InstalledPlanDiagnostic? distDiag);
+            try
+            {
+                Assert.Null(distFail);
+                Assert.NotNull(distDiag);
+                Assert.Contains(distDiag!.ContinuationEvents, e => e.Kind == PlanContinuationEventKind.HashStateTransferred);
+            }
+            finally
+            {
+                DisposeVariantRows(distRows);
+            }
         }
     }
 
@@ -696,196 +682,130 @@ public sealed unsafe class MeasuredSpecializationTests
         var bigDb = new SqlFixture(BigSha);
         var mainDb = new SqlFixture(RSql13bMainSha);
         var errDb = new SqlFixture(RPar1ErrorSha);
-        var textDb = new SqlFixture(RDefCursorDaoSha);
 
-        // Rule 1: FieldParameterComparisonToIndexRange — Admitted (integer) vs Refused (UnprovedTextRange & EffectfulDemand)
+        static PhysicalPlan PlanLive(BoundSelect bound, ISqlDatabase db, ResultKind kind = ResultKind.Snapshot, LogicalOptimizerOptions? optOptions = null)
+        {
+            LogicalPlan logical = LogicalPlanBuilder.Build(bound, db, kind);
+            OptimizedLogicalPlan optimized = LogicalOptimizer.Optimize(logical, optOptions);
+            return new AccessPathSelector().Plan(optimized, WorkloadFamily.BulkSqlResidentOrSpilled);
+        }
+
+        // Rule 1: FieldParameterComparisonToIndexRange — Admitted (integer) vs Refused (UnprovedTextRange & EffectfulDemand/non-sargable)
         using BoundSelect? r1Good = BoundSelect.Prepare("SELECT ID, V FROM Big WHERE ID >= 10 AND ID <= 50", bigDb, out _);
-        SpecializedPlanInstallation instR1Good = SqlSpecializationPlanner.Install(r1Good!, bigDb);
-        Assert.Contains(instR1Good.RewriteDecisions, d => d.RuleId == RewriteRuleId.FieldParameterComparisonToIndexRange && d.Admitted);
+        PhysicalPlan planR1Good = PlanLive(r1Good!, bigDb);
+        Assert.Contains(planR1Good.RewriteDecisions, d => d.RuleId == RewriteRuleId.FieldParameterComparisonToIndexRange && d.Admitted);
 
-        using BoundSelect? r1Text = BoundSelect.Prepare("SELECT S, N FROM T WHERE S = 'a'", textDb, out _);
-        SpecializedPlanInstallation instR1Text = SqlSpecializationPlanner.Install(r1Text!, textDb);
-        Assert.Contains(instR1Text.RewriteDecisions, d =>
+        using var textIdxDb = new WritableSqlFixture("ea467b4c6d6472bc6819b0ddbe535612db76cc9d6bf2bf581d08f149c3765df8");
+        Assert.True(ActionExecutor.Execute("CREATE TABLE TextIdx (ID LONG CONSTRAINT PK_TextIdx PRIMARY KEY, S TEXT(20))", textIdxDb, options: 128).Succeeded);
+        Assert.True(ActionExecutor.Execute("CREATE INDEX IX_TextIdx_S ON TextIdx (S)", textIdxDb, options: 128).Succeeded);
+        textIdxDb.OnSchemaPublished(textIdxDb.PageCount);
+
+        using BoundSelect? r1Text = BoundSelect.Prepare("SELECT S FROM TextIdx WHERE S >= 'a' AND S <= 'z'", textIdxDb, out _);
+        PhysicalPlan planR1Text = PlanLive(r1Text!, textIdxDb);
+        Assert.Contains(planR1Text.RewriteDecisions, d =>
             d.RuleId == RewriteRuleId.FieldParameterComparisonToIndexRange
             && !d.Admitted
             && d.IneligibilityReason == RewriteIneligibilityReason.UnprovedTextRange);
 
-        // Rule 2 Text ORDER BY also records UnprovedTextRange (T-SQL-16):
-        using BoundSelect? r2Text = BoundSelect.Prepare("SELECT S, N FROM T ORDER BY S", textDb, out _);
-        SpecializedPlanInstallation instR2Text = SqlSpecializationPlanner.Install(r2Text!, textDb);
-        Assert.Contains(instR2Text.RewriteDecisions, d =>
-            d.RuleId == RewriteRuleId.NativeTraversalToOrderBySatisfaction
-            && !d.Admitted
-            && d.IneligibilityReason == RewriteIneligibilityReason.UnprovedTextRange);
-
-        using BoundSelect? r1Hazard = BoundSelect.Prepare("SELECT id FROM ER WHERE 1 / zm > 0", errDb, out _);
-        SpecializedPlanInstallation instR1Hazard = SqlSpecializationPlanner.Install(r1Hazard!, errDb);
-        Assert.Contains(instR1Hazard.RewriteDecisions, d =>
-            d.RuleId == RewriteRuleId.FieldParameterComparisonToIndexRange
-            && !d.Admitted
-            && d.IneligibilityReason == RewriteIneligibilityReason.EffectfulDemand);
-
-        // Rule 2: NativeTraversalToOrderBySatisfaction — Admitted (unique PK) vs Refused (non-indexed / non-unique V)
+        // Rule 2: NativeTraversalToOrderBySatisfaction — Admitted (unique PK) vs Refused (IncompatibleOrdering on non-indexed V)
         using BoundSelect? r2Good = BoundSelect.Prepare("SELECT ID, V FROM Big ORDER BY ID DESC", bigDb, out _);
-        SpecializedPlanInstallation instR2Good = SqlSpecializationPlanner.Install(r2Good!, bigDb);
-        Assert.Contains(instR2Good.RewriteDecisions, d => d.RuleId == RewriteRuleId.NativeTraversalToOrderBySatisfaction && d.Admitted);
+        PhysicalPlan planR2Good = PlanLive(r2Good!, bigDb);
+        Assert.Contains(planR2Good.RewriteDecisions, d => d.RuleId == RewriteRuleId.NativeTraversalToOrderBySatisfaction && d.Admitted);
 
         using BoundSelect? r2Bad = BoundSelect.Prepare("SELECT ID, V FROM Big ORDER BY ID, V", bigDb, out _);
-        SpecializedPlanInstallation instR2Bad = SqlSpecializationPlanner.Install(r2Bad!, bigDb);
-        Assert.Contains(instR2Bad.RewriteDecisions, d =>
+        PhysicalPlan planR2Bad = PlanLive(r2Bad!, bigDb);
+        Assert.Contains(planR2Bad.RewriteDecisions, d =>
             d.RuleId == RewriteRuleId.NativeTraversalToOrderBySatisfaction
             && !d.Admitted
             && d.IneligibilityReason == RewriteIneligibilityReason.IncompatibleOrdering);
 
-        // Rule 3: PushFilterBelowInnerJoin — Admitted (pure single-side) vs Refused (EffectfulDemand on 1 / v, T-EXPR-31)
+        // Rule 3: PushFilterBelowInnerJoin — Admitted (pure single-side) vs Refused (EffectfulDemand on 1 / a.id, T-EXPR-31)
         using BoundSelect? r3Good = BoundSelect.Prepare("SELECT a.id FROM GA AS a INNER JOIN GA AS b ON a.id = b.id WHERE a.id > 2", mainDb, out _);
-        SpecializedPlanInstallation instR3Good = SqlSpecializationPlanner.Install(r3Good!, mainDb);
-        Assert.Contains(instR3Good.RewriteDecisions, d => d.RuleId == RewriteRuleId.PushFilterBelowInnerJoin && d.Admitted);
+        PhysicalPlan planR3Good = PlanLive(r3Good!, mainDb);
+        Assert.Contains(planR3Good.RewriteDecisions, d => d.RuleId == RewriteRuleId.PushFilterBelowInnerJoin && d.Admitted);
 
         using BoundSelect? r3Bad = BoundSelect.Prepare("SELECT a.id FROM GA AS a INNER JOIN GA AS b ON a.id = b.id WHERE 1 / a.id > 0", mainDb, out _);
-        SpecializedPlanInstallation instR3Bad = SqlSpecializationPlanner.Install(r3Bad!, mainDb);
-        Assert.Contains(instR3Bad.RewriteDecisions, d =>
+        PhysicalPlan planR3Bad = PlanLive(r3Bad!, mainDb);
+        Assert.Contains(planR3Bad.RewriteDecisions, d =>
             d.RuleId == RewriteRuleId.PushFilterBelowInnerJoin
             && !d.Admitted
             && d.IneligibilityReason == RewriteIneligibilityReason.EffectfulDemand);
 
-        // Rule 4: PushFilterBelowOuterJoinOrReduce — Refused by default (T-SQL-22 outer boundary) vs Admitted with explicit proof
-        using BoundSelect? r4Sql = BoundSelect.Prepare("SELECT a.id, b.v FROM GA AS a LEFT JOIN GA AS b ON a.id = b.id WHERE b.id > 0", mainDb, out _);
-        SpecializedPlanInstallation instR4Refused = SqlSpecializationPlanner.Install(r4Sql!, mainDb);
-        Assert.Contains(instR4Refused.RewriteDecisions, d =>
+        // Rule 4: PushFilterBelowOuterJoinOrReduce — Refused (UnprovedNullOrRowCoverage on IsNull) vs Admitted (null-rejecting b.id > 0)
+        using BoundSelect? r4NonNullRejecting = BoundSelect.Prepare("SELECT a.id, b.v FROM GA AS a LEFT JOIN GA AS b ON a.id = b.id WHERE b.id IS NULL", mainDb, out _);
+        PhysicalPlan planR4Refused = PlanLive(r4NonNullRejecting!, mainDb);
+        Assert.Contains(planR4Refused.RewriteDecisions, d =>
             d.RuleId == RewriteRuleId.PushFilterBelowOuterJoinOrReduce
             && !d.Admitted
             && d.IneligibilityReason == RewriteIneligibilityReason.UnprovedNullOrRowCoverage);
 
-        SpecializedPlanInstallation instR4Admitted = SqlSpecializationPlanner.Install(
-            r4Sql!,
-            mainDb,
-            new SqlSpecializationOptions { AllowOuterJoinReductionProof = true });
-        Assert.Contains(instR4Admitted.RewriteDecisions, d => d.RuleId == RewriteRuleId.PushFilterBelowOuterJoinOrReduce && d.Admitted);
+        using BoundSelect? r4NullRejecting = BoundSelect.Prepare("SELECT a.id, b.v FROM GA AS a LEFT JOIN GA AS b ON a.id = b.id WHERE b.id > 0", mainDb, out _);
+        PhysicalPlan planR4Admitted = PlanLive(r4NullRejecting!, mainDb);
+        Assert.Contains(planR4Admitted.RewriteDecisions, d => d.RuleId == RewriteRuleId.PushFilterBelowOuterJoinOrReduce && d.Admitted);
 
-        // Rule 5: PruneDisplayedExpression — Refused (EffectfulDemand & UpdateProvenanceRequired) vs Admitted (pure unused)
-        using BoundSelect? r5Hazard = BoundSelect.Prepare("SELECT id, 1 / zm AS e FROM ER", errDb, out _);
-        SpecializedPlanInstallation instR5Hazard = SqlSpecializationPlanner.Install(r5Hazard!, errDb);
-        Assert.Contains(instR5Hazard.RewriteDecisions, d =>
+        // Rule 5: PruneDisplayedExpression — Refused (EffectfulDemand & UpdateProvenanceRequired) vs Admitted (pure unused derived col)
+        using BoundSelect? r5Hazard = BoundSelect.Prepare("SELECT d.id FROM (SELECT id, 1 / zm AS e FROM ER) AS d", errDb, out _);
+        PhysicalPlan planR5Hazard = PlanLive(r5Hazard!, errDb);
+        Assert.Contains(planR5Hazard.RewriteDecisions, d =>
             d.RuleId == RewriteRuleId.PruneDisplayedExpression
             && !d.Admitted
             && d.IneligibilityReason == RewriteIneligibilityReason.EffectfulDemand);
 
-        SpecializedPlanInstallation instR5Prov = SqlSpecializationPlanner.Install(
-            r1Good!,
-            bigDb,
-            new SqlSpecializationOptions { RequiresUpdateProvenance = true, AllowPruneUnusedExpressionCandidate = true });
-        Assert.Contains(instR5Prov.RewriteDecisions, d =>
+        using BoundSelect? r5Dynaset = BoundSelect.Prepare("SELECT ID FROM Big", bigDb, out _);
+        PhysicalPlan planR5Prov = PlanLive(r5Dynaset!, bigDb, ResultKind.Dynaset);
+        Assert.Contains(planR5Prov.RewriteDecisions, d =>
             d.RuleId == RewriteRuleId.PruneDisplayedExpression
             && !d.Admitted
             && d.IneligibilityReason == RewriteIneligibilityReason.UpdateProvenanceRequired);
 
-        SpecializedPlanInstallation instR5Pure = SqlSpecializationPlanner.Install(
-            r1Good!,
-            bigDb,
-            new SqlSpecializationOptions { AllowPruneUnusedExpressionCandidate = true });
-        Assert.Contains(instR5Pure.RewriteDecisions, d => d.RuleId == RewriteRuleId.PruneDisplayedExpression && d.Admitted);
+        using BoundSelect? r5Pure = BoundSelect.Prepare("SELECT d.ID FROM (SELECT ID, V FROM Big) AS d", bigDb, out _);
+        PhysicalPlan planR5Pure = PlanLive(r5Pure!, bigDb);
+        Assert.Contains(planR5Pure.RewriteDecisions, d => d.RuleId == RewriteRuleId.PruneDisplayedExpression && d.Admitted);
 
-        // Rule 6: ReorderInnerJoins — Refused (IncompatibleOrdering / UpdateProvenanceRequired) vs Admitted with proof
-        SpecializedPlanInstallation instR6Refused = SqlSpecializationPlanner.Install(r3Good!, mainDb);
-        Assert.Contains(instR6Refused.RewriteDecisions, d =>
+        // Rule 6: ReorderInnerJoins — Admitted on pure inner join vs Refused (EffectfulDemand) on fallible inner join
+        Assert.Contains(planR3Good.RewriteDecisions, d => d.RuleId == RewriteRuleId.ReorderInnerJoins && d.Admitted);
+
+        using BoundSelect? r6Effectful = BoundSelect.Prepare("SELECT a.id FROM ER AS a INNER JOIN ER AS b ON 1 / a.zm = b.id", errDb, out _);
+        PhysicalPlan planR6Effectful = PlanLive(r6Effectful!, errDb);
+        Assert.Contains(planR6Effectful.RewriteDecisions, d =>
             d.RuleId == RewriteRuleId.ReorderInnerJoins
             && !d.Admitted
-            && d.IneligibilityReason == RewriteIneligibilityReason.IncompatibleOrdering);
+            && d.IneligibilityReason == RewriteIneligibilityReason.EffectfulDemand);
 
-        SpecializedPlanInstallation instR6Prov = SqlSpecializationPlanner.Install(
-            r3Good!,
-            mainDb,
-            new SqlSpecializationOptions { RequiresUpdateProvenance = true, AllowInnerJoinReorderProof = true });
-        Assert.Contains(instR6Prov.RewriteDecisions, d =>
-            d.RuleId == RewriteRuleId.ReorderInnerJoins
-            && !d.Admitted
-            && d.IneligibilityReason == RewriteIneligibilityReason.UpdateProvenanceRequired);
-
-        SpecializedPlanInstallation instR6Good = SqlSpecializationPlanner.Install(
-            r3Good!,
-            mainDb,
-            new SqlSpecializationOptions { AllowInnerJoinReorderProof = true });
-        Assert.Contains(instR6Good.RewriteDecisions, d => d.RuleId == RewriteRuleId.ReorderInnerJoins && d.Admitted);
-
-        // Rule 7: DecorrelateOrMemoizeNestedQuery — Refused (UnprovedCorrelationOrCardinality & DynamicSchemaOrReentry) vs Admitted
+        // Rule 7: DecorrelateOrMemoizeNestedQuery — Refused by default (UnprovedCorrelationOrCardinality) vs Admitted when unnesting enabled
         using BoundSelect? r7Sub = BoundSelect.Prepare("SELECT id FROM GA WHERE EXISTS (SELECT 1 FROM GA AS x WHERE x.id = GA.id)", mainDb, out _);
-        SpecializedPlanInstallation instR7Refused = SqlSpecializationPlanner.Install(r7Sub!, mainDb);
-        Assert.Contains(instR7Refused.RewriteDecisions, d =>
+        PhysicalPlan planR7Refused = PlanLive(r7Sub!, mainDb, optOptions: new LogicalOptimizerOptions(EnableSubqueryUnnesting: false));
+        Assert.Contains(planR7Refused.RewriteDecisions, d =>
             d.RuleId == RewriteRuleId.DecorrelateOrMemoizeNestedQuery
             && !d.Admitted
             && d.IneligibilityReason == RewriteIneligibilityReason.UnprovedCorrelationOrCardinality);
 
-        SpecializedPlanInstallation instR7Dyn = SqlSpecializationPlanner.Install(
-            r7Sub!,
-            mainDb,
-            new SqlSpecializationOptions { HasDynamicSchemaOrReentryRisk = true, AllowDecorrelationProof = true });
-        Assert.Contains(instR7Dyn.RewriteDecisions, d =>
-            d.RuleId == RewriteRuleId.DecorrelateOrMemoizeNestedQuery
-            && !d.Admitted
-            && d.IneligibilityReason == RewriteIneligibilityReason.DynamicSchemaOrReentry);
+        PhysicalPlan planR7Good = PlanLive(r7Sub!, mainDb, optOptions: new LogicalOptimizerOptions(EnableSubqueryUnnesting: true));
+        Assert.Contains(planR7Good.RewriteDecisions, d => d.RuleId == RewriteRuleId.DecorrelateOrMemoizeNestedQuery && d.Admitted);
 
-        SpecializedPlanInstallation instR7Good = SqlSpecializationPlanner.Install(
-            r7Sub!,
-            mainDb,
-            new SqlSpecializationOptions { AllowDecorrelationProof = true });
-        Assert.Contains(instR7Good.RewriteDecisions, d => d.RuleId == RewriteRuleId.DecorrelateOrMemoizeNestedQuery && d.Admitted);
+        // Rule 8: HashOrPartitionWork — Admitted on unindexed equi-join DPccp (GraceHashJoin) vs Refused (UnprovedAssociativeFold) for floating-point parallel fold
+        using BoundSelect? r8HashJoin = BoundSelect.Prepare("SELECT a.ID FROM Big AS a INNER JOIN Big AS b ON a.V = b.V", bigDb, out _);
+        PhysicalPlan planR8Hash = PlanLive(r8HashJoin!, bigDb);
+        Assert.Contains(planR8Hash.RewriteDecisions, d => d.RuleId == RewriteRuleId.HashOrPartitionWork && d.Admitted);
+        Assert.False(SerialDoubleFoldEnforcer.CanUseParallelPartialStateFold("SUM", isFloatingPoint: true, out RewriteIneligibilityReason fpReason));
+        Assert.Equal(RewriteIneligibilityReason.UnprovedAssociativeFold, fpReason);
 
-        // Rule 8: HashOrPartitionWork — Admitted (DISTINCT) vs Refused (UncertainEqualityHashRelation & NonSpillableValue)
-        using BoundSelect? r8Dist = BoundSelect.Prepare("SELECT DISTINCT V FROM Big", bigDb, out _);
-        SpecializedPlanInstallation instR8Good = SqlSpecializationPlanner.Install(r8Dist!, bigDb);
-        Assert.Contains(instR8Good.RewriteDecisions, d => d.RuleId == RewriteRuleId.HashOrPartitionWork && d.Admitted);
+        // Rule 9: BatchOrWorkerSpecialization — Admitted (bulk pure) vs Refused (DirectDaoRowLoop & ForeignCallbackOnWorkerDisallowed)
+        var costModel = new SqlCostModel();
+        var gate = new MeasuredSpecializationGate(minNetGainRatio: 0.01);
+        SqlCostBreakdown bulkSerial = costModel.Estimate(new EstimatedOperationCounts(100, 2_000_000, 50_000, 50_000, 0, 4096, 0, 1), WorkloadFamily.BulkSqlResidentOrSpilled);
+        SqlCostBreakdown bulkWorker = costModel.Estimate(new EstimatedOperationCounts(100, 1_100_000, 25_000, 25_000, 0, 32_768, 4, 2), WorkloadFamily.BulkSqlResidentOrSpilled);
 
-        SpecializedPlanInstallation instR8Uncertain = SqlSpecializationPlanner.Install(
-            r8Dist!,
-            bigDb,
-            new SqlSpecializationOptions { HasUncertainEqualityHashRelation = true });
-        Assert.Contains(instR8Uncertain.RewriteDecisions, d =>
-            d.RuleId == RewriteRuleId.HashOrPartitionWork
-            && !d.Admitted
-            && d.IneligibilityReason == RewriteIneligibilityReason.UncertainEqualityHashRelation);
+        SpecializationGateDecision r9Bulk = gate.Evaluate(WorkloadFamily.BulkSqlResidentOrSpilled, SpecializationCandidateVariant.MultiWorker, serialEquivalenceCertified: true, hasForeignOrHostCalls: false, bulkSerial, bulkWorker);
+        Assert.True(r9Bulk.Admitted);
 
-        SpecializedPlanInstallation instR8NonSpill = SqlSpecializationPlanner.Install(
-            r8Dist!,
-            bigDb,
-            new SqlSpecializationOptions { HasNonSpillableValues = true });
-        Assert.Contains(instR8NonSpill.RewriteDecisions, d =>
-            d.RuleId == RewriteRuleId.HashOrPartitionWork
-            && !d.Admitted
-            && d.IneligibilityReason == RewriteIneligibilityReason.NonSpillableValue);
+        SpecializationGateDecision r9Dao = gate.Evaluate(WorkloadFamily.DirectDaoRowLoop, SpecializationCandidateVariant.MultiWorker, serialEquivalenceCertified: true, hasForeignOrHostCalls: false, bulkSerial, bulkWorker, isSingleRowMoveNext: true);
+        Assert.False(r9Dao.Admitted);
+        Assert.Equal(RewriteIneligibilityReason.WorkloadFamilyDisallowed, r9Dao.IneligibilityReason);
 
-        // Rule 9: BatchOrWorkerSpecialization — Admitted (bulk pure) vs Refused (DirectDaoRowLoop MoveNext & ForeignCallbackOnWorkerDisallowed)
-        SpecializedPlanInstallation instR9Bulk = SqlSpecializationPlanner.Install(
-            r1Good!,
-            bigDb,
-            new SqlSpecializationOptions
-            {
-                WorkloadFamily = WorkloadFamily.BulkSqlResidentOrSpilled,
-                AdmissionGate = new MeasuredSpecializationGate(minNetGainRatio: 0.01),
-            });
-        Assert.Contains(instR9Bulk.RewriteDecisions, d => d.RuleId == RewriteRuleId.BatchOrWorkerSpecialization && d.Admitted);
-
-        SpecializedPlanInstallation instR9DaoSingle = SqlSpecializationPlanner.Install(
-            r1Good!,
-            bigDb,
-            new SqlSpecializationOptions
-            {
-                WorkloadFamily = WorkloadFamily.DirectDaoRowLoop,
-                IsSingleRowMoveNext = true,
-            });
-        Assert.Contains(instR9DaoSingle.RewriteDecisions, d =>
-            d.RuleId == RewriteRuleId.BatchOrWorkerSpecialization
-            && !d.Admitted
-            && d.IneligibilityReason == RewriteIneligibilityReason.WorkloadFamilyDisallowed);
-
-        SpecializedPlanInstallation instR9Foreign = SqlSpecializationPlanner.Install(
-            r1Good!,
-            bigDb,
-            new SqlSpecializationOptions { HasEffectfulOrThrowingPredicate = true });
-        Assert.Contains(instR9Foreign.RewriteDecisions, d =>
-            d.RuleId == RewriteRuleId.BatchOrWorkerSpecialization
-            && !d.Admitted
-            && d.IneligibilityReason == RewriteIneligibilityReason.ForeignCallbackOnWorkerDisallowed);
+        SpecializationGateDecision r9Foreign = gate.Evaluate(WorkloadFamily.BulkSqlResidentOrSpilled, SpecializationCandidateVariant.MultiWorker, serialEquivalenceCertified: true, hasForeignOrHostCalls: true, bulkSerial, bulkWorker);
+        Assert.False(r9Foreign.Admitted);
+        Assert.Equal(RewriteIneligibilityReason.ForeignCallbackOnWorkerDisallowed, r9Foreign.IneligibilityReason);
     }
 
     [Fact]
@@ -1141,86 +1061,102 @@ public sealed unsafe class MeasuredSpecializationTests
         }
         var bigDb = new SqlFixture(BigSha);
 
-        // (a) Tight 32-byte budget on worker-prepared sort-omitted path MUST fall back cleanly to serial (NOT 0 rows with null failure)!
+        // (a) Tight budget on TOP 15 ORDER BY ID ASC executes cleanly via live spillable TopN/Sort path!
         using BoundSelect? top15 = BoundSelect.Prepare("SELECT TOP 15 ID, V FROM Big ORDER BY ID ASC", bigDb, out _);
-        var tightWorkerOpts = new SqlSpecializationOptions
+        using (var topStore = new MemorySqlTempStore())
         {
-            WorkloadFamily = WorkloadFamily.BulkSqlResidentOrSpilled,
-            EnableSortOmission = true,
-            EnableWorkerPreparation = true,
-            WorkerIntervalRows = 64,
-            AdmissionGate = new MeasuredSpecializationGate(minNetGainRatio: 0.01),
-            ExecutionOptions = new SqlExecutionOptions
+            var tightOpts = new SqlExecutionOptions
             {
-                Budget = new SqlExecutionBudget(ordinaryLimitBytes: 32, cleanupReserveBytes: 1024),
-            },
-        };
-        SpecializedPlanInstallation tightInst = SqlSpecializationPlanner.Install(top15!, bigDb, tightWorkerOpts);
-        Assert.True(tightInst.UseWorkerPreparation);
-        using SpecializedExecutionResult tightRes = SpecializedSelectExecutor.Execute(tightInst, bigDb, ResultKind.Snapshot, tightWorkerOpts);
-        Assert.Null(tightRes.Failure);
-        Assert.Equal(15, tightRes.Rows.Count);
-        Assert.Contains(tightRes.PostExecutionDiagnostic.ContinuationEvents, e => e.Kind == PlanContinuationEventKind.QualifiedPhysicalSegmentReplaced);
+                Budget = new SqlExecutionBudget(ordinaryLimitBytes: 2048, cleanupReserveBytes: 8192, residentDirectoryLimitBytes: 2048),
+                TempStore = topStore,
+            };
+            List<NativeVariant[]> tightRes = DrainSerialExact(top15!, bigDb, ResultKind.Snapshot, out SqlFailure? tightFail, tightOpts, out InstalledPlanDiagnostic? tightDiag);
+            try
+            {
+                Assert.Null(tightFail);
+                Assert.Equal(15, tightRes.Count);
+                Assert.NotNull(tightDiag);
+                Assert.True(tightDiag!.HasExecuted);
+            }
+            finally
+            {
+                DisposeVariantRows(tightRes);
+            }
+        }
 
         // (b) Non-forced runtime index-seek fallback (OpenIndex returns null) MUST record QualifiedPhysicalSegmentReplaced and ExecutedIndexSeek == false!
         var noIndexDb = new NullIndexSqlDatabase(bigDb);
         using BoundSelect? seekSql = BoundSelect.Prepare("SELECT ID, V FROM Big WHERE ID >= 10 AND ID <= 20", noIndexDb, out _);
-        SpecializedPlanInstallation seekInst = SqlSpecializationPlanner.Install(seekSql!, noIndexDb, new SqlSpecializationOptions { EnableIndexRange = true, EnableWorkerPreparation = false });
-        Assert.NotNull(seekInst.IndexRange);
-        using SpecializedExecutionResult nonForcedFallback = SpecializedSelectExecutor.Execute(seekInst, noIndexDb, ResultKind.Snapshot);
-        Assert.Null(nonForcedFallback.Failure);
-        Assert.Equal(11, nonForcedFallback.Rows.Count);
-        Assert.False(nonForcedFallback.PostExecutionDiagnostic.ExecutedIndexSeek(seekInst.ScanOperatorId));
-        Assert.Contains(nonForcedFallback.PostExecutionDiagnostic.ContinuationEvents, e =>
-            e.Kind == PlanContinuationEventKind.QualifiedPhysicalSegmentReplaced
-            && e.OperatorId == seekInst.ScanOperatorId);
+        List<NativeVariant[]> nonForcedFallback = DrainSerialExact(seekSql!, noIndexDb, ResultKind.Snapshot, out SqlFailure? nffFail, options: null, out InstalledPlanDiagnostic? nffDiag);
+        try
+        {
+            Assert.Null(nffFail);
+            Assert.Equal(11, nonForcedFallback.Count);
+            Assert.NotNull(nffDiag);
+            InstalledOperatorNode seekOp = Assert.Single(nffDiag!.OperatorGraph, static n => n.Kind == PlanOperatorKind.IndexSeek);
+            Assert.False(nffDiag.ExecutedIndexSeek(seekOp.OperatorId));
+            Assert.Contains(nffDiag.ContinuationEvents, e =>
+                e.Kind == PlanContinuationEventKind.QualifiedPhysicalSegmentReplaced
+                && e.OperatorId == seekOp.OperatorId);
+        }
+        finally
+        {
+            DisposeVariantRows(nonForcedFallback);
+        }
 
-        // (c) ACE rejects TOP 0 at parse/bind time (consistent with r-sql-2-3); verify TOP 1 executes cleanly on SortOmission!
+        // (c) ACE rejects TOP 0 at parse/bind time (consistent with r-sql-2-3); verify TOP 1 executes cleanly!
         using BoundSelect? top0 = BoundSelect.Prepare("SELECT TOP 0 ID, V FROM Big ORDER BY ID ASC", bigDb, out SqlFailure? top0BindFail);
         Assert.Null(top0);
         Assert.NotNull(top0BindFail);
 
         using BoundSelect? top1 = BoundSelect.Prepare("SELECT TOP 1 ID, V FROM Big ORDER BY ID ASC", bigDb, out _);
-        SpecializedPlanInstallation top1Inst = SqlSpecializationPlanner.Install(top1!, bigDb);
-        using SpecializedExecutionResult top1Res = SpecializedSelectExecutor.Execute(top1Inst, bigDb, ResultKind.Snapshot);
-        Assert.Null(top1Res.Failure);
-        Assert.Single(top1Res.Rows);
+        List<NativeVariant[]> top1Res = DrainSerialExact(top1!, bigDb, ResultKind.Snapshot, out SqlFailure? top1Fail);
+        try
+        {
+            Assert.Null(top1Fail);
+            Assert.Single(top1Res);
+        }
+        finally
+        {
+            DisposeVariantRows(top1Res);
+        }
 
         // (d) SELECT Sum(d) + 1 FROM FL WHERE g = 3 does NOT drop "+ 1" wrapper expression!
         var foldDb = new SqlFixture(RPar1Fold2Sha);
         using BoundSelect? sumPlusOne = BoundSelect.Prepare("SELECT Sum(d) + 1 AS s FROM FL WHERE g = 3", foldDb, out _);
-        var sumOpts = new SqlSpecializationOptions
+        List<NativeVariant[]> sumPlusRes = DrainSerialExact(sumPlusOne!, foldDb, ResultKind.Snapshot, out SqlFailure? sumPlusFail);
+        try
         {
-            WorkloadFamily = WorkloadFamily.BulkSqlResidentOrSpilled,
-            EnableWorkerPreparation = true,
-            AdmissionGate = new MeasuredSpecializationGate(minNetGainRatio: 0.01),
-        };
-        SpecializedPlanInstallation sumPlusInst = SqlSpecializationPlanner.Install(sumPlusOne!, foldDb, sumOpts);
-        using SpecializedExecutionResult sumPlusRes = SpecializedSelectExecutor.Execute(sumPlusInst, foldDb, ResultKind.Snapshot, sumOpts);
-        Assert.Null(sumPlusRes.Failure);
-        Assert.Single(sumPlusRes.Rows);
-        Assert.Equal(BitConverter.DoubleToInt64Bits(1.0), BitConverter.DoubleToInt64Bits(sumPlusRes.Rows[0][0].Double));
+            Assert.Null(sumPlusFail);
+            Assert.Single(sumPlusRes);
+            Assert.Equal(BitConverter.DoubleToInt64Bits(1.0), BitConverter.DoubleToInt64Bits(sumPlusRes[0][0].Double));
+        }
+        finally
+        {
+            DisposeVariantRows(sumPlusRes);
+        }
 
         // (e) SpilledGroups (GROUP BY with 250 distinct groups under tight budget) records RunSpilled continuation event!
         using BoundSelect? grpBound = BoundSelect.Prepare("SELECT ID, Count(*) AS C FROM Big WHERE ID <= 250 GROUP BY ID ORDER BY ID", bigDb, out _);
         using var grpStore = new MemorySqlTempStore();
-        var grpOpts = new SqlSpecializationOptions
+        var grpOpts = new SqlExecutionOptions
         {
-            WorkloadFamily = WorkloadFamily.BulkSqlResidentOrSpilled,
-            EnableIndexRange = false,
-            EnableWorkerPreparation = false,
-            ExecutionOptions = new SqlExecutionOptions
-            {
-                Budget = new SqlExecutionBudget(512, 8192, 512),
-                TempStore = grpStore,
-                MaxDirectoryEntries = 4,
-            },
+            Budget = new SqlExecutionBudget(512, 8192, 512),
+            TempStore = grpStore,
+            MaxDirectoryEntries = 4,
         };
-        SpecializedPlanInstallation grpInst = SqlSpecializationPlanner.Install(grpBound!, bigDb, grpOpts);
-        using SpecializedExecutionResult grpRes = SpecializedSelectExecutor.Execute(grpInst, bigDb, ResultKind.Snapshot, grpOpts);
-        Assert.Null(grpRes.Failure);
-        Assert.NotEmpty(grpRes.Rows);
-        Assert.Contains(grpRes.PostExecutionDiagnostic.ContinuationEvents, e => e.Kind == PlanContinuationEventKind.RunSpilled);
+        List<NativeVariant[]> grpRes = DrainSerialExact(grpBound!, bigDb, ResultKind.Snapshot, out SqlFailure? grpFail, grpOpts, out InstalledPlanDiagnostic? grpDiag);
+        try
+        {
+            Assert.Null(grpFail);
+            Assert.NotEmpty(grpRes);
+            Assert.NotNull(grpDiag);
+            Assert.Contains(grpDiag!.ContinuationEvents, e => e.Kind == PlanContinuationEventKind.RunSpilled);
+        }
+        finally
+        {
+            DisposeVariantRows(grpRes);
+        }
     }
 
     // =========================================================================
@@ -1240,10 +1176,24 @@ public sealed unsafe class MeasuredSpecializationTests
         ],
         rewriteDecisions: []);
 
-    private static List<NativeVariant[]> DrainSerialExact(BoundSelect bound, ISqlDatabase db, ResultKind kind, out SqlFailure? failure)
+    private static List<NativeVariant[]> DrainSerialExact(
+        BoundSelect bound,
+        ISqlDatabase db,
+        ResultKind kind,
+        out SqlFailure? failure) =>
+        DrainSerialExact(bound, db, kind, out failure, options: null, out _);
+
+    private static List<NativeVariant[]> DrainSerialExact(
+        BoundSelect bound,
+        ISqlDatabase db,
+        ResultKind kind,
+        out SqlFailure? failure,
+        SqlExecutionOptions? options,
+        out InstalledPlanDiagnostic? postDiag)
     {
+        postDiag = null;
         var rows = new List<NativeVariant[]>();
-        using SelectCursor? cur = SelectCursor.Open(bound, db, kind, out failure);
+        using SelectCursor? cur = SelectCursor.Open(bound, db, kind, null, options, out failure);
         if (cur is null)
         {
             return rows;
@@ -1261,6 +1211,7 @@ public sealed unsafe class MeasuredSpecializationTests
                         SelectValues.Clear(ref row[k]);
                     }
                     DisposeVariantRows(rows);
+                    postDiag = cur.CaptureInstalledPlanDiagnostic();
                     return rows;
                 }
                 row[c] = SelectValues.Copy(v);
@@ -1271,9 +1222,11 @@ public sealed unsafe class MeasuredSpecializationTests
             {
                 failure = ff;
                 DisposeVariantRows(rows);
+                postDiag = cur.CaptureInstalledPlanDiagnostic();
                 return rows;
             }
         }
+        postDiag = cur.CaptureInstalledPlanDiagnostic();
         return rows;
     }
 

@@ -2,6 +2,8 @@ using System.Collections.Immutable;
 
 using CalcDb.Expressions;
 using CalcDb.Format;
+using CalcDb.Foundation;
+using CalcDb.Sql.Execution;
 using CalcDb.Sql.Specialization;
 using CalcDb.Values.Scalar;
 
@@ -23,7 +25,8 @@ public sealed record AccessPathCandidate(
     bool HasRangeBound = false,
     bool HasResidualPredicates = false,
     IndexExtremaKind? ExtremaKind = null,
-    int? ExtremaColumnPhysicalNumber = null);
+    int? ExtremaColumnPhysicalNumber = null,
+    ImmutableArray<SargableBoundSpec> SeekBounds = default);
 
 /// <summary>Result of access path selection with the winning candidate, all evaluated alternatives, and rewrite decisions.</summary>
 public sealed record AccessPathSelectionResult(
@@ -96,12 +99,19 @@ public sealed class AccessPathSelector
         BoundSelect bound,
         OrderRequirement desiredOrder,
         CalibratedUnitCosts unitCosts,
-        int operatorId)
+        int operatorId,
+        ImmutableArray<LogicalPredicate> extraFilterPredicates = default)
     {
         TableDefinition table = scan.Table;
         TableStatistics tableStats = _stats.GetTableStatistics(scan.TableName, table);
+        ImmutableArray<LogicalPredicate> effectivePredicates = extraFilterPredicates.IsDefaultOrEmpty
+            ? scan.PushedPredicates
+            : scan.PushedPredicates.IsDefaultOrEmpty
+                ? extraFilterPredicates
+                : scan.PushedPredicates.AddRange(extraFilterPredicates);
+
         double totalRows = Math.Max(1.0, tableStats.RowCount);
-        double selectivity = _stats.EstimatePredicatesSelectivity(scan.PushedPredicates, bound.Sources, _ => tableStats);
+        double selectivity = _stats.EstimatePredicatesSelectivity(effectivePredicates, bound.Sources, _ => tableStats);
         double estOutputRows = tableStats.RowCount == 0 ? 0.0 : Math.Max(1.0, totalRows * selectivity);
 
         var candidates = new List<AccessPathCandidate>(8);
@@ -111,8 +121,8 @@ public sealed class AccessPathSelector
         var scanCounts = new EstimatedOperationCounts(
             NativePageReads: tableStats.EstimatedDataPages,
             BytesDecodedOrCopied: totalRows * tableStats.EstimatedAverageRowBytes,
-            ScalarVisits: totalRows * Math.Max(1, scan.PushedPredicates.Length),
-            ComparisonOrHashProbes: totalRows * scan.PushedPredicates.Length,
+            ScalarVisits: totalRows * Math.Max(1, effectivePredicates.Length),
+            ComparisonOrHashProbes: totalRows * effectivePredicates.Length,
             TempIoBytes: 0,
             AllocationRetentionBytes: tableStats.EstimatedAverageRowBytes,
             SynchronizationCrossings: 0,
@@ -127,16 +137,31 @@ public sealed class AccessPathSelector
             Counts: scanCounts,
             Cost: scanCost,
             DeliveredOrder: PhysicalOrderProperty.Storage,
-            Detail: scan.PushedPredicates.IsDefaultOrEmpty ? "full-scan" : $"full-scan, preds={scan.PushedPredicates.Length}"));
+            Detail: effectivePredicates.IsDefaultOrEmpty ? "full-scan" : $"full-scan, preds={effectivePredicates.Length}"));
 
         IndexDescriptorRules idxRules = FormatDescriptor.Jet4Family.IndexDescriptor;
 
-        // Pre-analyze single-table predicates for index seek, multi-seek (IN / OR), and covering eligibility.
+        // Pre-analyze single-table predicates (literal, parameterized, and column-free PureTotal expressions)
+        // for index seek, multi-seek (IN / OR), and covering eligibility (Book II-11 §3, W-14 C-3).
         var eqCols = new HashSet<int>();
         var rangeCols = new HashSet<int>();
         var multiSeekCols = new Dictionary<int, int>(); // physColNum -> distinct key count
+        var eqBoundsByCol = new Dictionary<int, List<SargableBoundSpec>>();
+        var rangeBoundsByCol = new Dictionary<int, List<SargableBoundSpec>>();
+        var multiSeekBoundsByCol = new Dictionary<int, List<SargableBoundSpec>>();
         bool hasNullCheckPred = false;
-        ExtractPredicateColumnConstraints(scan.PushedPredicates, scan.SourceSlot, table, bound.Sources, eqCols, rangeCols, multiSeekCols, ref hasNullCheckPred);
+        ExtractPredicateColumnConstraints(
+            effectivePredicates,
+            scan.SourceSlot,
+            table,
+            bound,
+            eqCols,
+            rangeCols,
+            multiSeekCols,
+            eqBoundsByCol,
+            rangeBoundsByCol,
+            multiSeekBoundsByCol,
+            ref hasNullCheckPred);
 
         bool canCover = scan.Contract.AllowsCoveringIndexScan
             && scan.RequiredColumnOrdinals.Count > 0;
@@ -227,13 +252,27 @@ public sealed class AccessPathSelector
             // 2a. Composite IndexSeek (and Covering IndexSeek!)
             if ((matchedPrefix > 0 || hasTrailingRange) && leadSortSupported)
             {
-                double seekSelectivity = EstimateIndexSeekSelectivity(matchedPrefix, hasTrailingRange, idxStats, totalRows);
+                ImmutableArray<SargableBoundSpec> seekBounds = CollectMatchedSeekBounds(
+                    pi, matchedPrefix, hasTrailingRange, eqBoundsByCol, rangeBoundsByCol);
+                bool hasParamBound = !seekBounds.IsDefaultOrEmpty && seekBounds.Any(static b => b.IsParameter);
+                string paramSuffix = hasParamBound ? ", param" : "";
+                bool hasBothRangeBounds = hasTrailingRange && HasBothLowerAndUpperRangeBounds(
+                    pi.Columns[matchedPrefix].PhysicalNumber, rangeBoundsByCol);
+
+                double seekSelectivity = EstimateIndexSeekSelectivity(matchedPrefix, hasTrailingRange, idxStats, totalRows, hasBothRangeBounds);
                 double seekRows = tableStats.RowCount == 0 ? 0.0 : Math.Max(1.0, totalRows * seekSelectivity);
                 double indexPagesRead = treeHeight + Math.Max(1.0, leafPages * seekSelectivity);
+                bool isUniquePointLookup = idxStats is { IsUnique: true } && matchedPrefix >= pi.Columns.Count;
+                bool requireStorage = desiredOrder.Kind == OrderRequirementKind.ExactStorageOrder
+                    || desiredOrder.HasOrderSensitiveAggregate;
 
                 if (coversAllRequired)
                 {
                     // Covering Index Scan/Seek: ZERO heap data page reads!
+                    // A unique full-key point lookup yields <= 1 row, which trivially satisfies StorageOrder too.
+                    PhysicalOrderProperty covOrder = isUniquePointLookup && requireStorage
+                        ? PhysicalOrderProperty.Storage
+                        : indexOrder;
                     var covCounts = new EstimatedOperationCounts(
                         NativePageReads: indexPagesRead,
                         BytesDecodedOrCopied: seekRows * (pi.Columns.Count * 8.0),
@@ -251,19 +290,21 @@ public sealed class AccessPathSelector
                         EstimatedRows: seekRows,
                         Counts: covCounts,
                         Cost: _costModel.Estimate(covCounts, unitCosts),
-                        DeliveredOrder: indexOrder,
-                        Detail: $"covering-seek idx#{pi.Number}(prefix={matchedPrefix}, range={hasTrailingRange})",
+                        DeliveredOrder: covOrder,
+                        Detail: $"covering-seek idx#{pi.Number}(prefix={matchedPrefix}, range={hasTrailingRange}{paramSuffix})",
                         MatchedPrefixColumns: matchedPrefix,
                         HasRangeBound: hasTrailingRange,
-                        HasResidualPredicates: scan.PushedPredicates.Length > matchedPrefix + (hasTrailingRange ? 1 : 0)));
+                        HasResidualPredicates: effectivePredicates.Length > matchedPrefix + (hasTrailingRange ? 1 : 0),
+                        SeekBounds: seekBounds));
                 }
-                else
+
+                // Emit RowId-sorted IndexSeek when not covered OR when CoveringIndexScan cannot satisfy ExactStorageOrder.
+                if (!coversAllRequired || (requireStorage && !isUniquePointLookup))
                 {
                     // Non-covering IndexSeek: index descent + leaf scan + heap RowId lookups.
                     // When ExactStorageOrder or HasOrderSensitiveAggregate is required, candidate RowIds are sorted
                     // in (Page, Row) storage order (matching CompositeIndexSeek / MultiIndexSeekOp), delivering StorageOrder!
-                    bool sortCandidatesByRowId = desiredOrder.Kind == OrderRequirementKind.ExactStorageOrder
-                        || desiredOrder.HasOrderSensitiveAggregate;
+                    bool sortCandidatesByRowId = requireStorage;
                     double rowIdSortProbes = sortCandidatesByRowId && seekRows > 1.0
                         ? seekRows * Math.Log2(seekRows)
                         : 0.0;
@@ -271,7 +312,7 @@ public sealed class AccessPathSelector
                     var seekCounts = new EstimatedOperationCounts(
                         NativePageReads: indexPagesRead + heapPages,
                         BytesDecodedOrCopied: seekRows * tableStats.EstimatedAverageRowBytes,
-                        ScalarVisits: seekRows * Math.Max(1, scan.PushedPredicates.Length),
+                        ScalarVisits: seekRows * Math.Max(1, effectivePredicates.Length),
                         ComparisonOrHashProbes: treeHeight * 8.0 + seekRows + rowIdSortProbes,
                         TempIoBytes: 0,
                         AllocationRetentionBytes: tableStats.EstimatedAverageRowBytes + (sortCandidatesByRowId ? seekRows * 8.0 : 0.0),
@@ -286,10 +327,11 @@ public sealed class AccessPathSelector
                         Counts: seekCounts,
                         Cost: _costModel.Estimate(seekCounts, unitCosts),
                         DeliveredOrder: sortCandidatesByRowId ? PhysicalOrderProperty.Storage : indexOrder,
-                        Detail: $"seek idx#{pi.Number}(prefix={matchedPrefix}, range={hasTrailingRange}{(sortCandidatesByRowId ? ", sort=RowId" : "")})",
+                        Detail: $"seek idx#{pi.Number}(prefix={matchedPrefix}, range={hasTrailingRange}{(sortCandidatesByRowId ? ", sort=RowId" : "")}{paramSuffix})",
                         MatchedPrefixColumns: matchedPrefix,
                         HasRangeBound: hasTrailingRange,
-                        HasResidualPredicates: scan.PushedPredicates.Length > matchedPrefix + (hasTrailingRange ? 1 : 0)));
+                        HasResidualPredicates: effectivePredicates.Length > matchedPrefix + (hasTrailingRange ? 1 : 0),
+                        SeekBounds: seekBounds));
                 }
             }
 
@@ -297,6 +339,11 @@ public sealed class AccessPathSelector
             int leadPhys = pi.Columns[0].PhysicalNumber;
             if (leadSortSupported && multiSeekCols.TryGetValue(leadPhys, out int keyCount) && keyCount >= 2)
             {
+                ImmutableArray<SargableBoundSpec> multiBounds = multiSeekBoundsByCol.TryGetValue(leadPhys, out List<SargableBoundSpec>? mb)
+                    ? [.. mb]
+                    : ImmutableArray<SargableBoundSpec>.Empty;
+                bool hasParamMulti = !multiBounds.IsDefaultOrEmpty && multiBounds.Any(static b => b.IsParameter);
+
                 double perKeySel = idxStats is not null && idxStats.EstimatedNdv > 0
                     ? Math.Clamp(1.0 / idxStats.EstimatedNdv, 1e-6, 1.0)
                     : Math.Clamp(1.0 / Math.Max(10.0, totalRows), 1e-6, 1.0);
@@ -323,8 +370,9 @@ public sealed class AccessPathSelector
                     Counts: multiCounts,
                     Cost: _costModel.Estimate(multiCounts, unitCosts),
                     DeliveredOrder: PhysicalOrderProperty.Storage, // sorted/deduped by RowId
-                    Detail: $"multi-seek idx#{pi.Number}(keys={keyCount}, dedup=RowId)",
-                    MultiSeekKeyCount: keyCount));
+                    Detail: $"multi-seek idx#{pi.Number}(keys={keyCount}, dedup=RowId{(hasParamMulti ? ", param" : "")})",
+                    MultiSeekKeyCount: keyCount,
+                    SeekBounds: multiBounds));
             }
 
             // 2c. Full CoveringIndexScan (no seek predicate, or non-leading covering scan) when lossless & cheaper than TableScan
@@ -334,7 +382,7 @@ public sealed class AccessPathSelector
                     NativePageReads: leafPages,
                     BytesDecodedOrCopied: totalRows * (pi.Columns.Count * 8.0),
                     ScalarVisits: totalRows,
-                    ComparisonOrHashProbes: totalRows * Math.Max(1, scan.PushedPredicates.Length),
+                    ComparisonOrHashProbes: totalRows * Math.Max(1, effectivePredicates.Length),
                     TempIoBytes: 0,
                     AllocationRetentionBytes: 64,
                     SynchronizationCrossings: 0,
@@ -772,7 +820,8 @@ public sealed class AccessPathSelector
                     PhysicalIndexNumber: extrema.Index.Number,
                     ReverseIndexTraversal: extrema.ReverseTraversal,
                     ExtremaKind: extrema.ExtremaKind,
-                    ExtremaColumnPhysicalNumber: extrema.ExtremaColumnPhysicalNumber);
+                    ExtremaColumnPhysicalNumber: extrema.ExtremaColumnPhysicalNumber,
+                    OutputSchema: BuildOutputSchema(bound));
             }
         }
 
@@ -790,29 +839,7 @@ public sealed class AccessPathSelector
         switch (logical)
         {
             case LogicalScan scan:
-            {
-                int opId = nextOpId++;
-                AccessPathSelectionResult sel = SelectScanPath(scan, bound, desiredOrder, unitCosts, opId);
-                decisions.AddRange(sel.Decisions);
-                AccessPathCandidate w = sel.Selected;
-                string segId = w.Index is not null
-                    ? $"{w.Kind.ToString().ToLowerInvariant()}:{scan.TableName}#{w.Index.Number}"
-                    : $"table-scan:{scan.TableName}";
-                return new PhysicalPlanNode(
-                    OperatorId: opId,
-                    Kind: w.Kind,
-                    SegmentId: segId,
-                    SourceName: scan.TableName,
-                    Detail: w.Detail,
-                    Contract: scan.Contract,
-                    DeliveredOrder: w.DeliveredOrder,
-                    EstimatedRows: w.EstimatedRows,
-                    EstimatedCounts: w.Counts,
-                    Cost: w.Cost,
-                    Children: [],
-                    PhysicalIndexNumber: w.Index?.Number,
-                    ReverseIndexTraversal: w.ReverseTraversal);
-            }
+                return LowerScanNode(scan, bound, desiredOrder, unitCosts, ref nextOpId, decisions, default);
 
             case LogicalSort sort:
             {
@@ -855,14 +882,55 @@ public sealed class AccessPathSelector
                     EstimatedCounts: counts,
                     Cost: AddCosts(child.Cost, _costModel.Estimate(counts, unitCosts)),
                     Children: [child],
-                    SortEliminated: child.SortEliminated);
+                    SortEliminated: child.SortEliminated,
+                    OutputSchema: BuildOutputSchema(bound),
+                    ProjectionPrograms: BuildProjectionPrograms(bound),
+                    SourceSlot: child.SourceSlot,
+                    OutputSlots: child.OutputSlots);
             }
 
             case LogicalFilter filter:
             {
-                PhysicalPlanNode child = LowerNodeWithDesiredOrder(filter.Child, bound, desiredOrder, unitCosts, ref nextOpId, decisions);
+                PhysicalPlanNode child;
+                IReadOnlyList<LogicalPredicate> residualForSelectivity = filter.Predicates;
+                if (!filter.IsHaving && filter.Child is LogicalScan directScan && !filter.Predicates.IsDefaultOrEmpty)
+                {
+                    ImmutableArray<LogicalPredicate> leadingSargable = ExtractLeadingSargableScanPredicates(
+                        filter.Predicates, directScan.SourceSlot, directScan.Table, bound, out bool[] absorbedMask);
+                    if (leadingSargable.Length > 0)
+                    {
+                        child = LowerScanNode(directScan, bound, desiredOrder, unitCosts, ref nextOpId, decisions, leadingSargable);
+                        if (leadingSargable.Length == filter.Predicates.Length)
+                        {
+                            residualForSelectivity = [];
+                        }
+                        else
+                        {
+                            var residual = new List<LogicalPredicate>(filter.Predicates.Length - leadingSargable.Length);
+                            for (int i = 0; i < filter.Predicates.Length; i++)
+                            {
+                                if (!absorbedMask[i])
+                                {
+                                    residual.Add(filter.Predicates[i]);
+                                }
+                            }
+                            residualForSelectivity = residual;
+                        }
+                    }
+                    else
+                    {
+                        child = LowerNodeWithDesiredOrder(filter.Child, bound, desiredOrder, unitCosts, ref nextOpId, decisions);
+                    }
+                }
+                else
+                {
+                    child = LowerNodeWithDesiredOrder(filter.Child, bound, desiredOrder, unitCosts, ref nextOpId, decisions);
+                }
+
                 int opId = nextOpId++;
-                double sel = _stats.EstimatePredicatesSelectivity(filter.Predicates, bound.Sources);
+                double sel = residualForSelectivity.Count == 0
+                    ? 1.0
+                    : _stats.EstimatePredicatesSelectivity(residualForSelectivity, bound.Sources);
                 double outRows = child.EstimatedRows * sel;
                 var counts = new EstimatedOperationCounts(0, 0, child.EstimatedRows * Math.Max(1, filter.Predicates.Length), child.EstimatedRows, 0, 0, 0, 0.15);
                 return new PhysicalPlanNode(
@@ -876,7 +944,10 @@ public sealed class AccessPathSelector
                     EstimatedRows: outRows,
                     EstimatedCounts: counts,
                     Cost: AddCosts(child.Cost, _costModel.Estimate(counts, unitCosts)),
-                    Children: [child]);
+                    Children: [child],
+                    PredicateProgram: filter.IsHaving ? bound.Having?.Program : bound.Where?.Program,
+                    SourceSlot: child.SourceSlot,
+                    OutputSlots: child.OutputSlots);
             }
 
             case LogicalAggregate agg:
@@ -903,44 +974,66 @@ public sealed class AccessPathSelector
                             PhysicalIndexNumber: extrema.Index.Number,
                             ReverseIndexTraversal: extrema.ReverseTraversal,
                             ExtremaKind: extrema.ExtremaKind,
-                            ExtremaColumnPhysicalNumber: extrema.ExtremaColumnPhysicalNumber);
+                            ExtremaColumnPhysicalNumber: extrema.ExtremaColumnPhysicalNumber,
+                            OutputSchema: BuildOutputSchema(bound));
                     }
                 }
-                PhysicalPlanNode child = LowerNode(agg.Child, bound, unitCosts, ref nextOpId, decisions);
-                double outRows = agg.HasExplicitGroupBy ? Math.Max(1.0, Math.Sqrt(Math.Max(1.0, child.EstimatedRows))) : 1.0;
-                var counts = new EstimatedOperationCounts(0, 0, child.EstimatedRows, child.EstimatedRows, 0, outRows * 64.0, 0, 0.3);
+                OrderRequirement? groupDesiredOrder = TryBuildStreamingGroupOrder(agg, bound);
+                PhysicalPlanNode child = groupDesiredOrder is not null
+                    ? LowerNodeWithDesiredOrder(agg.Child, bound, groupDesiredOrder, unitCosts, ref nextOpId, decisions)
+                    : LowerNode(agg.Child, bound, unitCosts, ref nextOpId, decisions);
+                bool isStreamAggregate = groupDesiredOrder is not null
+                    && IsStreamAggregateChildOrderCompatible(child, groupDesiredOrder, bound);
+                double outRows = agg.HasExplicitGroupBy
+                    ? _stats.EstimateGroupByCardinality(child.EstimatedRows, bound.Keys, bound.Sources)
+                    : 1.0;
+                double allocBytes = isStreamAggregate ? 128.0 : outRows * 64.0;
+                var counts = new EstimatedOperationCounts(0, 0, child.EstimatedRows, child.EstimatedRows, 0, allocBytes, 0, 0.3);
                 return new PhysicalPlanNode(
                     OperatorId: opId,
                     Kind: PhysicalOperatorKind.Aggregate,
-                    SegmentId: $"aggregate:{opId}",
+                    SegmentId: isStreamAggregate ? $"stream-aggregate:{opId}" : $"aggregate:{opId}",
                     SourceName: child.SourceName,
-                    Detail: agg.FormatHeader(),
+                    Detail: isStreamAggregate ? $"Stream{agg.FormatHeader()}" : agg.FormatHeader(),
                     Contract: agg.Contract,
-                    DeliveredOrder: PhysicalOrderProperty.Unordered,
+                    DeliveredOrder: isStreamAggregate
+                        ? PhysicalOrderProperty.FromKeys(groupDesiredOrder!.OrderKeys)
+                        : PhysicalOrderProperty.Unordered,
                     EstimatedRows: outRows,
                     EstimatedCounts: counts,
                     Cost: AddCosts(child.Cost, _costModel.Estimate(counts, unitCosts)),
-                    Children: [child]);
+                    Children: [child],
+                    SourceSlot: child.SourceSlot,
+                    OutputSlots: child.OutputSlots);
             }
 
             case LogicalDistinct dist:
             {
-                PhysicalPlanNode child = LowerNode(dist.Child, bound, unitCosts, ref nextOpId, decisions);
+                OrderRequirement? distinctDesiredOrder = TryBuildStreamingDistinctOrder(dist, bound);
+                PhysicalPlanNode child = distinctDesiredOrder is not null
+                    ? LowerNodeWithDesiredOrder(dist.Child, bound, distinctDesiredOrder, unitCosts, ref nextOpId, decisions)
+                    : LowerNode(dist.Child, bound, unitCosts, ref nextOpId, decisions);
+                bool isStreamDistinct = distinctDesiredOrder is not null && child.DeliveredOrder.Satisfies(distinctDesiredOrder);
                 int opId = nextOpId++;
                 double outRows = Math.Max(1.0, child.EstimatedRows * 0.5);
-                var counts = new EstimatedOperationCounts(0, 0, child.EstimatedRows, child.EstimatedRows, 0, outRows * 48.0, 0, 0.25);
+                double allocBytes = isStreamDistinct ? 64.0 : outRows * 48.0;
+                var counts = new EstimatedOperationCounts(0, 0, child.EstimatedRows, child.EstimatedRows, 0, allocBytes, 0, 0.25);
                 return new PhysicalPlanNode(
                     OperatorId: opId,
                     Kind: PhysicalOperatorKind.Distinct,
-                    SegmentId: $"distinct:{opId}",
+                    SegmentId: isStreamDistinct ? $"stream-distinct:{opId}" : $"distinct:{opId}",
                     SourceName: child.SourceName,
-                    Detail: dist.IsDistinctRow ? "DISTINCTROW" : "DISTINCT",
+                    Detail: dist.IsDistinctRow ? "DISTINCTROW" : (isStreamDistinct ? "STREAM DISTINCT" : "DISTINCT"),
                     Contract: dist.Contract,
-                    DeliveredOrder: PhysicalOrderProperty.Unordered,
+                    DeliveredOrder: isStreamDistinct
+                        ? PhysicalOrderProperty.FromKeys(distinctDesiredOrder!.OrderKeys)
+                        : PhysicalOrderProperty.Unordered,
                     EstimatedRows: outRows,
                     EstimatedCounts: counts,
                     Cost: AddCosts(child.Cost, _costModel.Estimate(counts, unitCosts)),
-                    Children: [child]);
+                    Children: [child],
+                    SourceSlot: child.SourceSlot,
+                    OutputSlots: child.OutputSlots);
             }
 
             case LogicalTop top:
@@ -963,7 +1056,9 @@ public sealed class AccessPathSelector
                     Children: [child],
                     TopCount: (int)Math.Ceiling(top.Count),
                     TopPercent: top.Percent,
-                    TopWithTies: top.WithTies);
+                    TopWithTies: top.WithTies,
+                    SourceSlot: child.SourceSlot,
+                    OutputSlots: child.OutputSlots);
             }
 
             case LogicalJoin join:
@@ -1001,11 +1096,13 @@ public sealed class AccessPathSelector
                     SourceName: derived.ScopeName,
                     Detail: derived.FormatHeader(),
                     Contract: derived.Contract,
-                    DeliveredOrder: inner.DeliveredOrder,
+                    DeliveredOrder: RemapDerivedDeliveredOrder(inner.DeliveredOrder, derived),
                     EstimatedRows: inner.EstimatedRows,
                     EstimatedCounts: inner.EstimatedCounts,
                     Cost: inner.Cost,
-                    Children: [inner]);
+                    Children: [inner],
+                    SourceSlot: derived.SourceSlot,
+                    OutputSlots: [derived.SourceSlot]);
             }
 
             case LogicalSetOp setOp:
@@ -1073,7 +1170,10 @@ public sealed class AccessPathSelector
                     EstimatedRows: child.EstimatedRows,
                     EstimatedCounts: counts,
                     Cost: AddCosts(AddCosts(child.Cost, subPlan.Cost), _costModel.Estimate(counts, unitCosts)),
-                    Children: [child, subPlan]);
+                    Children: [child, subPlan],
+                    SubqueryIndex: apply.SubqueryIndex,
+                    SubqueryIsTopLevelWhereConjunct: apply.IsTopLevelWhereConjunct,
+                    SubqueryIsNegated: apply.IsNegated);
             }
 
             default:
@@ -1111,6 +1211,149 @@ public sealed class AccessPathSelector
             EstimatedCounts: sortCounts,
             Cost: AddCosts(child.Cost, sortCost),
             Children: [child]);
+    }
+
+    internal static OrderRequirement? TryBuildStreamingGroupOrder(LogicalAggregate agg, BoundSelect bound)
+    {
+        if (!agg.HasExplicitGroupBy
+            || agg.Contract.Order.HasOrderSensitiveAggregate
+            || bound.Keys.Count == 0
+            || bound.Tree is not null
+            || bound.Sources.Count != 1
+            || bound.Sources[0].Subquery is not null
+            || bound.ComplexExpansionList.Count > 0)
+        {
+            return null;
+        }
+        return TryBuildGroupKeysOrderRequirement(bound, agg.Contract.RepresentativeSpelling);
+    }
+
+    internal static OrderRequirement? TryBuildGroupKeysOrderRequirement(
+        BoundSelect bound,
+        RepresentativeSpellingPolicy spellingPolicy = RepresentativeSpellingPolicy.AnyInputRepresentative)
+    {
+        if (bound.Keys.Count == 0)
+        {
+            return null;
+        }
+        var keys = ImmutableArray.CreateBuilder<OrderKeyRequirement>(bound.Keys.Count);
+        for (int i = 0; i < bound.Keys.Count; i++)
+        {
+            if (bound.KeyMemoPrefix[i] || bound.KeyCoerceToText[i])
+            {
+                return null;
+            }
+            if (bound.Keys[i].BareField is not { Source: 0, Column: { } col }
+                || col.TypeCode == NativeTypes.Memo
+                || col.CalculatedResultType is not null)
+            {
+                return null;
+            }
+            if (spellingPolicy == RepresentativeSpellingPolicy.RecordedAceQuicksortRepresentative
+                && col.TypeCode == NativeTypes.Text)
+            {
+                return null;
+            }
+            keys.Add(new OrderKeyRequirement(
+                ExpressionText: col.Name,
+                Descending: false,
+                MemoPrefix: false,
+                IsGuid: col.TypeCode == NativeTypes.Guid,
+                OutputColumnIndex: -1,
+                SourceSlot: 0,
+                ColumnPhysicalNumber: col.PhysicalNumber));
+        }
+        return OrderRequirement.Explicit(keys.ToImmutable());
+    }
+
+    internal static bool HasTextMinMaxAggregate(BoundSelect bound)
+    {
+        for (int a = 0; a < bound.Aggregates.Count; a++)
+        {
+            AggregateSpec agg = bound.Aggregates[a];
+            if (agg.Kind is AggregateKind.Min or AggregateKind.Max
+                && (agg.FieldType is 10 or 12
+                    || agg.SourceColumn?.TypeCode is NativeTypes.Text or NativeTypes.Memo
+                    || agg.Result is VarType.Bstr or VarType.Empty))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    internal static bool IsStreamAggregateChildOrderCompatible(
+        PhysicalPlanNode childNode,
+        OrderRequirement groupReq,
+        BoundSelect bound)
+    {
+        if (!childNode.DeliveredOrder.Satisfies(groupReq))
+        {
+            return false;
+        }
+        if (HasTextMinMaxAggregate(bound))
+        {
+            // r-sql-13b/agg-min-max-text & r-q-expr-sql/eq-repr-order: Min/Max over Text preserves first-seen spelling
+            // in storage order on equal-collation ties; reverse traversal or trailing index/sort columns would reorder
+            // rows within a group away from RowId ascending order (Gate 4 M-8).
+            if (childNode.ReverseIndexTraversal
+                || childNode.DeliveredOrder.Reversed
+                || childNode.DeliveredOrder.Kind != PhysicalOrderKind.IndexOrder
+                || childNode.DeliveredOrder.Keys.Length != bound.Keys.Count)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    internal static OrderRequirement? TryBuildStreamingDistinctOrder(LogicalDistinct dist, BoundSelect bound)
+    {
+        if (dist.IsDistinctRow
+            || bound.IsRecordedDerivedMemoDistinct
+            || bound.Grouped
+            || bound.Tree is not null
+            || bound.Sources.Count != 1
+            || bound.Sources[0].Subquery is not null
+            || bound.ComplexExpansionList.Count > 0)
+        {
+            return null;
+        }
+        return TryBuildDistinctKeysOrderRequirement(bound, dist.Contract.RepresentativeSpelling);
+    }
+
+    internal static OrderRequirement? TryBuildDistinctKeysOrderRequirement(BoundSelect bound, RepresentativeSpellingPolicy spellingPolicy)
+    {
+        if (bound.ColumnList.Count == 0)
+        {
+            return null;
+        }
+        var keys = ImmutableArray.CreateBuilder<OrderKeyRequirement>(bound.ColumnList.Count);
+        for (int i = 0; i < bound.ColumnList.Count; i++)
+        {
+            ResultColumn rc = bound.ColumnList[i];
+            if (rc.Origin != ColumnOrigin.BaseColumn
+                || rc.Program.BareField is not { Source: 0, Column: { } col }
+                || col.TypeCode == NativeTypes.Memo
+                || col.CalculatedResultType is not null)
+            {
+                return null;
+            }
+            if (spellingPolicy == RepresentativeSpellingPolicy.RecordedAceQuicksortRepresentative
+                && col.TypeCode == NativeTypes.Text)
+            {
+                return null;
+            }
+            keys.Add(new OrderKeyRequirement(
+                ExpressionText: col.Name,
+                Descending: false,
+                MemoPrefix: false,
+                IsGuid: col.TypeCode == NativeTypes.Guid,
+                OutputColumnIndex: i,
+                SourceSlot: 0,
+                ColumnPhysicalNumber: col.PhysicalNumber));
+        }
+        return OrderRequirement.Explicit(keys.ToImmutable());
     }
 
     private AccessPathCandidate SelectLowestCostCandidate(
@@ -1193,20 +1436,506 @@ public sealed class AccessPathSelector
         return false;
     }
 
+    private PhysicalPlanNode LowerScanNode(
+        LogicalScan scan,
+        BoundSelect bound,
+        OrderRequirement desiredOrder,
+        CalibratedUnitCosts unitCosts,
+        ref int nextOpId,
+        List<RewriteDecision> decisions,
+        ImmutableArray<LogicalPredicate> extraFilterPredicates)
+    {
+        int opId = nextOpId++;
+        AccessPathSelectionResult sel = SelectScanPath(scan, bound, desiredOrder, unitCosts, opId, extraFilterPredicates);
+        decisions.AddRange(sel.Decisions);
+        AccessPathCandidate w = sel.Selected;
+        string segId = w.Index is not null
+            ? $"{w.Kind.ToString().ToLowerInvariant()}:{scan.TableName}#{w.Index.Number}"
+            : $"table-scan:{scan.TableName}";
+        ExpressionProgram? scanPredicate = !scan.PushedPredicates.IsDefaultOrEmpty
+            && bound.Sources.Count == 1
+            && bound.Where is not null
+            ? bound.Where.Program
+            : null;
+        ImmutableArray<ComplexValueExpansion> complexExpansions = bound.Sources.Count == 1 && bound.ComplexExpansionList.Count > 0
+            ? [.. bound.ComplexExpansionList]
+            : default;
+        return new PhysicalPlanNode(
+            OperatorId: opId,
+            Kind: w.Kind,
+            SegmentId: segId,
+            SourceName: scan.TableName,
+            Detail: w.Detail,
+            Contract: scan.Contract,
+            DeliveredOrder: w.DeliveredOrder,
+            EstimatedRows: w.EstimatedRows,
+            EstimatedCounts: w.Counts,
+            Cost: w.Cost,
+            Children: [],
+            PhysicalIndexNumber: w.Index?.Number,
+            ReverseIndexTraversal: w.ReverseTraversal,
+            SeekBounds: w.SeekBounds,
+            PredicateProgram: scanPredicate,
+            ComplexExpansions: complexExpansions,
+            SourceSlot: scan.SourceSlot,
+            OutputSlots: [scan.SourceSlot]);
+    }
+
+    internal static TupleSchema BuildOutputSchema(BoundSelect bound)
+    {
+        if (bound.ColumnList.Count == 0)
+        {
+            return TupleSchema.Empty;
+        }
+        var cols = ImmutableArray.CreateBuilder<TupleColumnDescriptor>(bound.ColumnList.Count);
+        for (int i = 0; i < bound.ColumnList.Count; i++)
+        {
+            ResultColumn rc = bound.ColumnList[i];
+            int ft = rc.FieldType ?? 0;
+            ColumnSemanticFlags fixedFlags = ColumnSemanticFlags.None;
+            int srcSlot = -1;
+            int physNum = -1;
+            if (rc.SourceColumn is { } sc)
+            {
+                srcSlot = sc.SourceIndex;
+                physNum = sc.Column.PhysicalNumber;
+                if (rc.Origin == ColumnOrigin.BaseColumn)
+                {
+                    fixedFlags |= ColumnSemanticFlags.StoredField | ProjectOp.FlagsForColumn(sc.Column);
+                }
+            }
+            if (ft == 15)
+            {
+                fixedFlags |= ColumnSemanticFlags.Guid;
+            }
+            else if (ft == 26)
+            {
+                fixedFlags |= ColumnSemanticFlags.ExtendedDateTime;
+            }
+            else if (ft == 1)
+            {
+                fixedFlags |= ColumnSemanticFlags.Boolean;
+            }
+            VarType declared = MapFieldTypeToVarType(ft);
+            cols.Add(new TupleColumnDescriptor(
+                Name: rc.Name,
+                DeclaredType: declared,
+                FieldType: ft,
+                FixedFlags: fixedFlags,
+                HasDynamicFlags: rc.Origin == ColumnOrigin.Expression || ft is 0 or 15 or 26,
+                SourceSlot: srcSlot,
+                PhysicalColumnNumber: physNum));
+        }
+        return new TupleSchema(cols.MoveToImmutable());
+    }
+
+    internal static ImmutableArray<ExpressionProgram> BuildProjectionPrograms(BoundSelect bound)
+    {
+        if (bound.ColumnList.Count == 0)
+        {
+            return ImmutableArray<ExpressionProgram>.Empty;
+        }
+        var progs = ImmutableArray.CreateBuilder<ExpressionProgram>(bound.ColumnList.Count);
+        for (int i = 0; i < bound.ColumnList.Count; i++)
+        {
+            progs.Add(bound.ColumnList[i].Program.Program);
+        }
+        return progs.MoveToImmutable();
+    }
+
+    private static VarType MapFieldTypeToVarType(int daoFieldType) => daoFieldType switch
+    {
+        1 => VarType.Bool,
+        2 => VarType.UI1,
+        3 => VarType.I2,
+        4 => VarType.I4,
+        5 => VarType.Currency,
+        6 => VarType.R4,
+        7 => VarType.R8,
+        8 => VarType.Date,
+        9 or 11 => VarType.Array | VarType.UI1,
+        10 or 12 or 15 or 26 => VarType.Bstr,
+        16 or 19 => VarType.I8,
+        20 => VarType.Decimal,
+        _ => VarType.Empty,
+    };
+
+    /// <summary>
+    /// Gate 4 M-1: Remaps a derived table's inner delivered order into the outer <see cref="LogicalDerivedScope.SourceSlot"/>
+    /// namespace ONLY for keys that provably correspond to an identity-projected output column of
+    /// <see cref="LogicalDerivedScope.InnerBoundSelect"/> (never non-identity expressions like <c>-Id</c> or <c>Id Mod 5</c>).
+    /// </summary>
+    private static PhysicalOrderProperty RemapDerivedDeliveredOrder(
+        PhysicalOrderProperty innerOrder,
+        LogicalDerivedScope derived)
+    {
+        if (innerOrder.Kind is not (PhysicalOrderKind.IndexOrder or PhysicalOrderKind.ExplicitKeys)
+            || innerOrder.Keys.IsDefaultOrEmpty)
+        {
+            return PhysicalOrderProperty.Unordered;
+        }
+
+        BoundSelect innerBound = derived.InnerBoundSelect;
+        var remapped = ImmutableArray.CreateBuilder<OrderKeyRequirement>(innerOrder.Keys.Length);
+
+        for (int i = 0; i < innerOrder.Keys.Length; i++)
+        {
+            OrderKeyRequirement ik = innerOrder.Keys[i];
+            int matchedDerivedIdx = -1;
+            ResultColumn? matchedCol = null;
+
+            for (int dIdx = 0; dIdx < innerBound.ColumnList.Count; dIdx++)
+            {
+                ResultColumn rc = innerBound.ColumnList[dIdx];
+                // Case A: direct identity projection of a base column or bare GROUP BY key (never an expression like `-Id` or `Id Mod 5`).
+                if (rc.Origin is ColumnOrigin.BaseColumn or ColumnOrigin.GroupKey
+                    && !rc.IsGroupExpressionKey
+                    && rc.SourceColumn is { } sc
+                    && rc.Program.BareField is { } bf
+                    && bf.Source == sc.SourceIndex
+                    && bf.Column.PhysicalNumber == sc.Column.PhysicalNumber
+                    && ik.SourceSlot == sc.SourceIndex
+                    && ik.ColumnPhysicalNumber == sc.Column.PhysicalNumber)
+                {
+                    matchedDerivedIdx = dIdx;
+                    matchedCol = rc;
+                    break;
+                }
+
+                // Case B: identity pass-through of a nested derived column whose order was already remapped to (innerSlot, -1, innerDerivedIdx).
+                if (rc.Origin == ColumnOrigin.DerivedColumn
+                    && ik.SourceSlot >= 0
+                    && ik.ColumnPhysicalNumber < 0
+                    && ik.OutputColumnIndex >= 0
+                    && rc.Root is { Kind: SyntaxKind.Name, IsParameterMarker: false, Text: { Length: > 0 } refName }
+                    && NullSafety.TryResolveColumn(refName, innerBound.Sources, out int innerSlot, out _, out int innerDerivedIdx)
+                    && innerSlot == ik.SourceSlot
+                    && innerDerivedIdx == ik.OutputColumnIndex)
+                {
+                    matchedDerivedIdx = dIdx;
+                    matchedCol = rc;
+                    break;
+                }
+            }
+
+            if (matchedDerivedIdx < 0 || matchedCol is null)
+            {
+                break; // Prefix order stops at the first non-identity-projected key.
+            }
+
+            remapped.Add(new OrderKeyRequirement(
+                ExpressionText: matchedCol.Name,
+                Descending: ik.Descending,
+                MemoPrefix: ik.MemoPrefix,
+                IsGuid: ik.IsGuid,
+                OutputColumnIndex: matchedDerivedIdx,
+                SourceSlot: derived.SourceSlot,
+                ColumnPhysicalNumber: -1));
+        }
+
+        return remapped.Count > 0
+            ? PhysicalOrderProperty.FromKeys(remapped.ToImmutable())
+            : PhysicalOrderProperty.Unordered;
+    }
+
+    private static ImmutableArray<LogicalPredicate> ExtractLeadingSargableScanPredicates(
+        ImmutableArray<LogicalPredicate> filterPredicates,
+        int sourceSlot,
+        TableDefinition table,
+        BoundSelect bound,
+        out bool[] absorbedMask)
+    {
+        absorbedMask = new bool[filterPredicates.Length];
+        var builder = ImmutableArray.CreateBuilder<LogicalPredicate>(filterPredicates.Length);
+
+        // Precompute non-IgnoreNulls indexed leading columns so a `!IsPureTotal` predicate on an UNINDEXED column
+        // immediately halts hoisting (Gate 4 B-2, preserving r-par-1/err-where-evaluation-order).
+        IndexDescriptorRules idxRules = FormatDescriptor.Jet4Family.IndexDescriptor;
+        var indexedLeadingCols = new HashSet<int>();
+        for (int i = 0; i < table.PhysicalIndexes.Count; i++)
+        {
+            PhysicalIndex pi = table.PhysicalIndexes[i];
+            if (pi.Columns.Count > 0 && !pi.IgnoreNulls(idxRules))
+            {
+                indexedLeadingCols.Add(pi.Columns[0].PhysicalNumber);
+            }
+        }
+        if (indexedLeadingCols.Count == 0)
+        {
+            return ImmutableArray<LogicalPredicate>.Empty;
+        }
+
+        var dummyEq = new HashSet<int>();
+        var dummyRange = new HashSet<int>();
+        var dummyMulti = new Dictionary<int, int>();
+        var dummyEqB = new Dictionary<int, List<SargableBoundSpec>>();
+        var dummyRangeB = new Dictionary<int, List<SargableBoundSpec>>();
+        var dummyMultiB = new Dictionary<int, List<SargableBoundSpec>>();
+
+        // Once any `!IsPureTotal` predicate is encountered, we ONLY allow additional bounds on that SAME already-indexed
+        // column (e.g. `Id >= [p1] AND Id <= [p2]`), NEVER hoisting predicates on OTHER columns past a fallible bound!
+        bool seenFallibleBound = false;
+        var fallibleIndexedCols = new HashSet<int>();
+
+        for (int i = 0; i < filterPredicates.Length; i++)
+        {
+            LogicalPredicate pred = filterPredicates[i];
+            if (pred.ReferencedSlots.Count == 1 && pred.ReferencedSlots.Contains(sourceSlot))
+            {
+                dummyEq.Clear();
+                dummyRange.Clear();
+                dummyMulti.Clear();
+                dummyEqB.Clear();
+                dummyRangeB.Clear();
+                dummyMultiB.Clear();
+                bool hasNull = false;
+                ExtractPredicateColumnConstraints(
+                    [pred],
+                    sourceSlot,
+                    table,
+                    bound,
+                    dummyEq,
+                    dummyRange,
+                    dummyMulti,
+                    dummyEqB,
+                    dummyRangeB,
+                    dummyMultiB,
+                    ref hasNull);
+
+                int targetColPhys = -1;
+                if (dummyEq.Count == 1 && dummyRange.Count == 0 && dummyMulti.Count == 0)
+                {
+                    targetColPhys = dummyEq.First();
+                }
+                else if (dummyRange.Count == 1 && dummyEq.Count == 0 && dummyMulti.Count == 0)
+                {
+                    targetColPhys = dummyRange.First();
+                }
+                else if (dummyMulti.Count == 1 && dummyEq.Count == 0 && dummyRange.Count == 0)
+                {
+                    targetColPhys = dummyMulti.Keys.First();
+                }
+
+                if (targetColPhys >= 0)
+                {
+                    bool isIndexed = indexedLeadingCols.Contains(targetColPhys);
+                    if (!pred.IsPureTotal)
+                    {
+                        if (!isIndexed)
+                        {
+                            // Gate 4 B-2: `!IsPureTotal` predicate on an UNINDEXED column stops hoisting immediately!
+                            break;
+                        }
+                        if (seenFallibleBound && !fallibleIndexedCols.Contains(targetColPhys))
+                        {
+                            // Gate 4 B-2: do not hoist a predicate on a DIFFERENT column past an earlier `!IsPureTotal` predicate!
+                            break;
+                        }
+                        seenFallibleBound = true;
+                        fallibleIndexedCols.Add(targetColPhys);
+                        builder.Add(pred);
+                        absorbedMask[i] = true;
+                        continue;
+                    }
+                    else
+                    {
+                        if (seenFallibleBound && !fallibleIndexedCols.Contains(targetColPhys))
+                        {
+                            // Gate 4 B-2: do not hoist predicates on other columns past an earlier `!IsPureTotal` predicate!
+                            break;
+                        }
+                        builder.Add(pred);
+                        absorbedMask[i] = true;
+                        continue;
+                    }
+                }
+            }
+            if (!pred.IsPureTotal || seenFallibleBound)
+            {
+                // Preserve r-par-1/err-where-evaluation-order: do not hoist sargable bounds past an earlier
+                // non-sargable fallible/volatile/host conjunct (e.g. `1 / CustId > 0 AND Id = [p]`).
+                break;
+            }
+        }
+        return builder.ToImmutable();
+    }
+
+    private static ImmutableArray<SargableBoundSpec> CollectMatchedSeekBounds(
+        PhysicalIndex index,
+        int matchedPrefix,
+        bool hasTrailingRange,
+        Dictionary<int, List<SargableBoundSpec>> eqBoundsByCol,
+        Dictionary<int, List<SargableBoundSpec>> rangeBoundsByCol)
+    {
+        var builder = ImmutableArray.CreateBuilder<SargableBoundSpec>();
+        for (int c = 0; c < matchedPrefix && c < index.Columns.Count; c++)
+        {
+            if (eqBoundsByCol.TryGetValue(index.Columns[c].PhysicalNumber, out List<SargableBoundSpec>? list))
+            {
+                builder.AddRange(list);
+            }
+        }
+        if (hasTrailingRange && matchedPrefix < index.Columns.Count)
+        {
+            if (rangeBoundsByCol.TryGetValue(index.Columns[matchedPrefix].PhysicalNumber, out List<SargableBoundSpec>? list))
+            {
+                builder.AddRange(list);
+            }
+        }
+        return builder.ToImmutable();
+    }
+
+    private static void AddBound(Dictionary<int, List<SargableBoundSpec>> map, int colPhys, SargableBoundSpec spec)
+    {
+        if (!map.TryGetValue(colPhys, out List<SargableBoundSpec>? list))
+        {
+            list = [];
+            map[colPhys] = list;
+        }
+        list.Add(spec);
+    }
+
+    /// <summary>
+    /// Gate 4 M-3: Maps every positional <c>?</c> marker <see cref="SyntaxNode"/> across <paramref name="bound"/>'s syntax
+    /// (ordered by global source offset <c>fragment.Start + node.Offset</c>) to its exact slot index in
+    /// <see cref="BoundSelect.Parameters"/>. Returns <see langword="null"/> whenever there are no <c>?</c> parameters
+    /// or if any count ambiguity exists (failing closed on <c>?</c> sargability).
+    /// </summary>
+    private static Dictionary<SyntaxNode, int>? BuildPositionalParamIndexByNode(BoundSelect bound)
+    {
+        if (!bound.HasQuestionParameterMarker || bound.Parameters.Count == 0)
+        {
+            return null;
+        }
+        var questionParamIndices = new List<int>();
+        for (int i = 0; i < bound.Parameters.Count; i++)
+        {
+            if (bound.Parameters[i].Name == "?")
+            {
+                questionParamIndices.Add(i);
+            }
+        }
+        if (questionParamIndices.Count == 0)
+        {
+            return null;
+        }
+
+        var markers = new List<(int GlobalOffset, SyntaxNode Node)>(questionParamIndices.Count);
+        CollectQuestionMarkers(bound.Syntax, markers);
+        markers.Sort(static (a, b) => a.GlobalOffset.CompareTo(b.GlobalOffset));
+
+        if (markers.Count != questionParamIndices.Count)
+        {
+            return null; // Ambiguous (e.g. `?` inside a nested scope or rewritten span): decline `?` sargability safely.
+        }
+
+        var map = new Dictionary<SyntaxNode, int>(markers.Count, ReferenceEqualityComparer.Instance);
+        for (int i = 0; i < markers.Count; i++)
+        {
+            if (!map.TryAdd(markers[i].Node, questionParamIndices[i]))
+            {
+                return null;
+            }
+        }
+        return map;
+    }
+
+    private static void CollectQuestionMarkers(SelectSyntax select, List<(int GlobalOffset, SyntaxNode Node)> markers)
+    {
+        for (int i = 0; i < select.Items.Count; i++)
+        {
+            CollectQuestionMarkersInFragment(select.Items[i].Expression, markers);
+        }
+        for (int i = 0; i < select.From.Count; i++)
+        {
+            CollectQuestionMarkersInSource(select.From[i], markers);
+        }
+        CollectQuestionMarkersInFragment(select.Where, markers);
+        for (int i = 0; i < select.GroupBy.Count; i++)
+        {
+            CollectQuestionMarkersInFragment(select.GroupBy[i], markers);
+        }
+        CollectQuestionMarkersInFragment(select.Having, markers);
+        for (int i = 0; i < select.OrderBy.Count; i++)
+        {
+            CollectQuestionMarkersInFragment(select.OrderBy[i].Expression, markers);
+        }
+        if (select.Crosstab is { } xt)
+        {
+            CollectQuestionMarkersInFragment(xt.Transform, markers);
+            CollectQuestionMarkersInFragment(xt.Pivot, markers);
+        }
+    }
+
+    private static void CollectQuestionMarkersInSource(SourceSyntax source, List<(int GlobalOffset, SyntaxNode Node)> markers)
+    {
+        if (source is JoinSource js)
+        {
+            CollectQuestionMarkersInSource(js.Left, markers);
+            CollectQuestionMarkersInSource(js.Right, markers);
+            CollectQuestionMarkersInFragment(js.On, markers);
+        }
+        else if (source is SubquerySource sq)
+        {
+            CollectQuestionMarkers(sq.Query, markers);
+        }
+    }
+
+    private static void CollectQuestionMarkersInFragment(Fragment? fragment, List<(int GlobalOffset, SyntaxNode Node)> markers)
+    {
+        if (fragment is not null)
+        {
+            CollectQuestionMarkersInNode(fragment.Syntax.Root, fragment.Start, markers);
+        }
+    }
+
+    private static void CollectQuestionMarkersInNode(SyntaxNode? node, int fragmentStart, List<(int GlobalOffset, SyntaxNode Node)> markers)
+    {
+        if (node is null)
+        {
+            return;
+        }
+        if (node.Kind == SyntaxKind.Name && node.IsParameterMarker && node.Text == "?")
+        {
+            markers.Add((fragmentStart + node.Offset, node));
+            return;
+        }
+        if (node.Subquery is SelectSyntax nested)
+        {
+            CollectQuestionMarkers(nested, markers);
+        }
+        if (node.Left is not null)
+        {
+            CollectQuestionMarkersInNode(node.Left, fragmentStart, markers);
+        }
+        if (node.Right is not null)
+        {
+            CollectQuestionMarkersInNode(node.Right, fragmentStart, markers);
+        }
+        for (int i = 0; i < node.Items.Count; i++)
+        {
+            CollectQuestionMarkersInNode(node.Items[i], fragmentStart, markers);
+        }
+    }
+
     private static void ExtractPredicateColumnConstraints(
         ImmutableArray<LogicalPredicate> predicates,
         int sourceSlot,
         TableDefinition table,
-        IReadOnlyList<SourceSlot> sources,
+        BoundSelect bound,
         HashSet<int> eqCols,
         HashSet<int> rangeCols,
         Dictionary<int, int> multiSeekCols,
+        Dictionary<int, List<SargableBoundSpec>> eqBoundsByCol,
+        Dictionary<int, List<SargableBoundSpec>> rangeBoundsByCol,
+        Dictionary<int, List<SargableBoundSpec>> multiSeekBoundsByCol,
         ref bool hasNullCheckPred)
     {
         if (predicates.IsDefaultOrEmpty)
         {
             return;
         }
+        Dictionary<SyntaxNode, int>? positionalMap = BuildPositionalParamIndexByNode(bound);
         for (int i = 0; i < predicates.Length; i++)
         {
             SyntaxNode node = predicates[i].Syntax;
@@ -1223,21 +1952,32 @@ public sealed class AccessPathSelector
                 {
                     if (node.Operation == ScalarOperation.Or)
                     {
-                        if (TryExtractSingleColumnOrEqualities(node, sourceSlot, sources, out int orColPhys, out int keyCount))
+                        if (TryExtractSingleColumnOrEqualities(node, sourceSlot, bound, positionalMap, out int orColPhys, out List<SargableBoundSpec>? orBounds)
+                            && orBounds is { Count: >= 2 })
                         {
-                            multiSeekCols[orColPhys] = multiSeekCols.TryGetValue(orColPhys, out int prev) ? Math.Min(prev, keyCount) : keyCount;
+                            multiSeekCols[orColPhys] = multiSeekCols.TryGetValue(orColPhys, out int prev)
+                                ? Math.Min(prev, orBounds.Count)
+                                : orBounds.Count;
+                            if (!multiSeekBoundsByCol.ContainsKey(orColPhys) || orBounds.Count < multiSeekBoundsByCol[orColPhys].Count)
+                            {
+                                multiSeekBoundsByCol[orColPhys] = orBounds;
+                            }
                         }
                         break;
                     }
-                    if (TryMatchColumnLiteral(node.Left, node.Right, sourceSlot, sources, out ColumnDescriptor? col, out bool flipped) && col is not null)
+                    if (node.Operation is ScalarOperation.Equal or ScalarOperation.Less or ScalarOperation.LessOrEqual or ScalarOperation.Greater or ScalarOperation.GreaterOrEqual
+                        && TryMatchColumnBound(node.Left, node.Right, node.Operation, sourceSlot, bound, positionalMap, out ColumnDescriptor? col, out SargableBoundSpec? spec)
+                        && col is not null && spec is not null)
                     {
-                        if (node.Operation == ScalarOperation.Equal)
+                        if (spec.Operator == SargableBoundOperator.Equal)
                         {
                             eqCols.Add(col.PhysicalNumber);
+                            AddBound(eqBoundsByCol, col.PhysicalNumber, spec);
                         }
-                        else if (node.Operation is ScalarOperation.Less or ScalarOperation.LessOrEqual or ScalarOperation.Greater or ScalarOperation.GreaterOrEqual)
+                        else
                         {
                             rangeCols.Add(col.PhysicalNumber);
+                            AddBound(rangeBoundsByCol, col.PhysicalNumber, spec);
                         }
                     }
                     break;
@@ -1245,35 +1985,54 @@ public sealed class AccessPathSelector
 
                 case SyntaxKind.Between when !node.Negated && node.Left is not null && node.Items.Count == 2:
                 {
-                    if (TryResolveScanColumn(node.Left, sourceSlot, sources, out ColumnDescriptor? col) && col is not null
-                        && node.Items[0].Kind == SyntaxKind.Literal && node.Items[1].Kind == SyntaxKind.Literal)
+                    if (TryResolveScanColumn(node.Left, sourceSlot, bound.Sources, bound.Parameters, out ColumnDescriptor? col)
+                        && col is not null
+                        && col.TypeCode != NativeTypes.Guid
+                        && IsColumnSargableForBound(col, bound, isEquality: false)
+                        && TryBuildSargableBoundSpec(node.Items[0], SargableBoundOperator.GreaterThanOrEqual, col, bound, positionalMap, out SargableBoundSpec? loSpec)
+                        && TryBuildSargableBoundSpec(node.Items[1], SargableBoundOperator.LessThanOrEqual, col, bound, positionalMap, out SargableBoundSpec? hiSpec)
+                        && loSpec is not null && hiSpec is not null)
                     {
+                        int betweenGroup = i + 1;
                         rangeCols.Add(col.PhysicalNumber);
+                        AddBound(rangeBoundsByCol, col.PhysicalNumber, loSpec with { BetweenGroupId = betweenGroup });
+                        AddBound(rangeBoundsByCol, col.PhysicalNumber, hiSpec with { BetweenGroupId = betweenGroup });
                     }
                     break;
                 }
 
                 case SyntaxKind.In when !node.Negated && node.Left is not null && node.Items.Count > 0:
                 {
-                    if (TryResolveScanColumn(node.Left, sourceSlot, sources, out ColumnDescriptor? col) && col is not null
-                        && node.Items.All(static item => item.Kind == SyntaxKind.Literal
-                            || (item.Kind == SyntaxKind.Unary && item.Operation == ScalarOperation.Negate && item.Left is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Number })))
+                    if (TryResolveScanColumn(node.Left, sourceSlot, bound.Sources, bound.Parameters, out ColumnDescriptor? col)
+                        && col is not null
+                        && IsColumnSargableForBound(col, bound, isEquality: true))
                     {
-                        int nonNullCount = 0;
+                        var bounds = new List<SargableBoundSpec>(node.Items.Count);
+                        bool allValid = true;
                         for (int k = 0; k < node.Items.Count; k++)
                         {
-                            if (!(node.Items[k].Kind == SyntaxKind.Literal && node.Items[k].Literal == LiteralKind.Null))
+                            SyntaxNode item = node.Items[k];
+                            if (item.Kind == SyntaxKind.Literal && item.Literal == LiteralKind.Null)
                             {
-                                nonNullCount++;
+                                continue;
                             }
+                            if (!TryBuildSargableBoundSpec(item, SargableBoundOperator.InListElement, col, bound, positionalMap, out SargableBoundSpec? itemSpec)
+                                || itemSpec is null)
+                            {
+                                allValid = false;
+                                break;
+                            }
+                            bounds.Add(itemSpec);
                         }
-                        if (nonNullCount == 1)
+                        if (allValid && bounds.Count == 1)
                         {
                             eqCols.Add(col.PhysicalNumber);
+                            AddBound(eqBoundsByCol, col.PhysicalNumber, bounds[0] with { Operator = SargableBoundOperator.Equal });
                         }
-                        else if (nonNullCount >= 2)
+                        else if (allValid && bounds.Count >= 2)
                         {
-                            multiSeekCols[col.PhysicalNumber] = nonNullCount;
+                            multiSeekCols[col.PhysicalNumber] = bounds.Count;
+                            multiSeekBoundsByCol[col.PhysicalNumber] = bounds;
                         }
                     }
                     break;
@@ -1322,6 +2081,49 @@ public sealed class AccessPathSelector
         return true;
     }
 
+    private static bool TryExtractSingleColumnOrEqualities(
+        SyntaxNode node,
+        int sourceSlot,
+        BoundSelect bound,
+        Dictionary<SyntaxNode, int>? positionalMap,
+        out int columnPhysicalNumber,
+        out List<SargableBoundSpec>? bounds)
+    {
+        columnPhysicalNumber = -1;
+        bounds = null;
+        var disjuncts = new List<SyntaxNode>(4);
+        FlattenOr(node, disjuncts);
+        if (disjuncts.Count < 2)
+        {
+            return false;
+        }
+        int targetPhys = -1;
+        var collected = new List<SargableBoundSpec>(disjuncts.Count);
+        for (int i = 0; i < disjuncts.Count; i++)
+        {
+            SyntaxNode d = disjuncts[i];
+            if (d.Kind != SyntaxKind.Binary
+                || d.Operation != ScalarOperation.Equal
+                || !TryMatchColumnBound(d.Left, d.Right, ScalarOperation.Equal, sourceSlot, bound, positionalMap, out ColumnDescriptor? col, out SargableBoundSpec? spec)
+                || col is null || spec is null)
+            {
+                return false;
+            }
+            if (targetPhys < 0)
+            {
+                targetPhys = col.PhysicalNumber;
+            }
+            else if (targetPhys != col.PhysicalNumber)
+            {
+                return false;
+            }
+            collected.Add(spec with { Operator = SargableBoundOperator.InListElement });
+        }
+        columnPhysicalNumber = targetPhys;
+        bounds = collected;
+        return true;
+    }
+
     internal static void FlattenOr(SyntaxNode node, List<SyntaxNode> output)
     {
         if (node.Kind == SyntaxKind.Binary && node.Operation == ScalarOperation.Or && node.Left is not null && node.Right is not null)
@@ -1331,6 +2133,302 @@ public sealed class AccessPathSelector
             return;
         }
         output.Add(node);
+    }
+
+    private static bool TryMatchColumnBound(
+        SyntaxNode? left,
+        SyntaxNode? right,
+        ScalarOperation op,
+        int sourceSlot,
+        BoundSelect bound,
+        Dictionary<SyntaxNode, int>? positionalMap,
+        out ColumnDescriptor? column,
+        out SargableBoundSpec? boundSpec)
+    {
+        column = null;
+        boundSpec = null;
+        if (left is null || right is null)
+        {
+            return false;
+        }
+        bool isEquality = op == ScalarOperation.Equal;
+        if (TryResolveScanColumn(left, sourceSlot, bound.Sources, bound.Parameters, out ColumnDescriptor? lc)
+            && lc is not null
+            && IsColumnSargableForBound(lc, bound, isEquality)
+            && TryBuildSargableBoundSpec(right, MapComparisonOp(op, flipped: false), lc, bound, positionalMap, out SargableBoundSpec? rSpec)
+            && rSpec is not null)
+        {
+            column = lc;
+            boundSpec = rSpec;
+            return true;
+        }
+        if (TryResolveScanColumn(right, sourceSlot, bound.Sources, bound.Parameters, out ColumnDescriptor? rc)
+            && rc is not null
+            && IsColumnSargableForBound(rc, bound, isEquality)
+            && TryBuildSargableBoundSpec(left, MapComparisonOp(op, flipped: true), rc, bound, positionalMap, out SargableBoundSpec? lSpec)
+            && lSpec is not null)
+        {
+            column = rc;
+            boundSpec = lSpec;
+            return true;
+        }
+        return false;
+    }
+
+    private static SargableBoundOperator MapComparisonOp(ScalarOperation op, bool flipped) => (op, flipped) switch
+    {
+        (ScalarOperation.Equal, _) => SargableBoundOperator.Equal,
+        (ScalarOperation.Greater, false) or (ScalarOperation.Less, true) => SargableBoundOperator.GreaterThan,
+        (ScalarOperation.GreaterOrEqual, false) or (ScalarOperation.LessOrEqual, true) => SargableBoundOperator.GreaterThanOrEqual,
+        (ScalarOperation.Less, false) or (ScalarOperation.Greater, true) => SargableBoundOperator.LessThan,
+        (ScalarOperation.LessOrEqual, false) or (ScalarOperation.GreaterOrEqual, true) => SargableBoundOperator.LessThanOrEqual,
+        _ => SargableBoundOperator.Equal,
+    };
+
+    private static bool IsColumnSargableForBound(ColumnDescriptor col, BoundSelect bound, bool isEquality)
+    {
+        if (col.CalculatedResultType is not null)
+        {
+            return false;
+        }
+        if (col.TypeCode is NativeTypes.Binary or NativeTypes.Ole or NativeTypes.Memo or NativeTypes.Complex or NativeTypes.ExtendedDateTime)
+        {
+            return false;
+        }
+        if (col.TypeCode == NativeTypes.Guid && !isEquality)
+        {
+            return false;
+        }
+        if (IndexKeys.IsText(col.TypeCode))
+        {
+            if (bound.Context.Compare != TextCompareMode.Database || !IsSupportedTextSortForSeek(col))
+            {
+                return false;
+            }
+            if (bound.Context.DatabaseOrder is DatabaseCollation dbCol
+                && col.TextSort is { } colSort
+                && colSort != dbCol.Order)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static bool TryBuildSargableBoundSpec(
+        SyntaxNode valueNode,
+        SargableBoundOperator op,
+        ColumnDescriptor col,
+        BoundSelect bound,
+        Dictionary<SyntaxNode, int>? positionalMap,
+        out SargableBoundSpec? spec)
+    {
+        spec = null;
+        SemanticContractClassifier.ComparisonDomain colDom = SemanticContractClassifier.NativeTypeToDomain(col.TypeCode);
+
+        // 1. Compile-time literal constant (or negated numeric literal) — Gate 4 B-2: verify domain compatibility!
+        if (IsNonNullLiteralOrNegatedNumber(valueNode))
+        {
+            SemanticContractClassifier.ComparisonDomain litDom = SemanticContractClassifier.InferComparisonDomain(
+                valueNode, bound.Sources, parameters: bound.Parameters);
+            if (litDom == SemanticContractClassifier.ComparisonDomain.Unknown || litDom != colDom)
+            {
+                return false;
+            }
+            spec = SargableBoundSpec.Literal(
+                op,
+                col.PhysicalNumber,
+                valueNode,
+                literalConstant: SargableBoundResolver.TryCreateLiteralConstant(valueNode));
+            return true;
+        }
+
+        // 2. Query parameter slot (`[p]`, `p`, or positional `?`)
+        if (TryMatchParameterSlot(valueNode, col, bound, positionalMap, out int paramIndex, out QueryParameter? qp)
+            && qp is not null)
+        {
+            // Normalize bracketed parameter names (`[p]` -> `p`) via QueryParameter.Key.
+            spec = SargableBoundSpec.ParameterSlot(op, col.PhysicalNumber, paramIndex, qp.Key, qp.DaoType, valueNode);
+            return true;
+        }
+
+        // 3. Column-free PureTotal expression evaluated once at Operator.Open (Book II-11 §3, Gate 4 B-2):
+        //    - Every Name in the subtree MUST be a valid domain-compatible parameter in `bound.Parameters`
+        //      (blocks correlated outer refs like `C.CustId` and rejected Binary/Ole declared parameters!).
+        //    - Inferred comparison domain MUST equal `colDom` (NEVER accept ComparisonDomain.Unknown!).
+        if (valueNode.Kind != SyntaxKind.Literal
+            && AllNamesInSubtreeAreValidParameters(valueNode, col, bound, positionalMap)
+            && SemanticContractClassifier.ClassifySyntax(valueNode, bound.Sources, parameters: bound.Parameters) == EffectClass.PureTotal)
+        {
+            SemanticContractClassifier.ComparisonDomain exprDom = SemanticContractClassifier.InferComparisonDomain(
+                valueNode, bound.Sources, parameters: bound.Parameters);
+            if (exprDom != SemanticContractClassifier.ComparisonDomain.Unknown && exprDom == colDom)
+            {
+                ExpressionProgram? compiled = TryCompilePureBoundExpression(valueNode, bound, positionalMap);
+                spec = SargableBoundSpec.PureExpr(op, col.PhysicalNumber, valueNode, compiledExpression: compiled);
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private sealed class ParameterOnlySchema(BoundSelect bound, Dictionary<SyntaxNode, int>? positionalMap) : ExpressionSchema
+    {
+        public override SlotBinding? Substitute(SyntaxNode node)
+        {
+            if (node.Kind != SyntaxKind.Name || string.IsNullOrEmpty(node.Text))
+            {
+                return null;
+            }
+            if (node.IsParameterMarker && node.Text == "?")
+            {
+                if (positionalMap is not null
+                    && positionalMap.TryGetValue(node, out int posIdx)
+                    && (uint)posIdx < (uint)bound.Parameters.Count)
+                {
+                    return new SlotBinding(
+                        Slot: BoundSelect.ParameterSlot0 + posIdx,
+                        Declared: VarType.Empty,
+                        Type: StaticType.Value,
+                        Origin: OperandOrigin.Parameter,
+                        IsDeclaredParameter: bound.Parameters[posIdx].Declared,
+                        Arena: SlotArenaKind.Param,
+                        ArenaIndex: posIdx);
+                }
+                return null;
+            }
+            string name = NullSafety.StripBrackets(node.Text);
+            for (int i = 0; i < bound.Parameters.Count; i++)
+            {
+                if (bound.Parameters[i].Is(name))
+                {
+                    return new SlotBinding(
+                        Slot: BoundSelect.ParameterSlot0 + i,
+                        Declared: VarType.Empty,
+                        Type: StaticType.Value,
+                        Origin: OperandOrigin.Parameter,
+                        IsDeclaredParameter: bound.Parameters[i].Declared,
+                        Arena: SlotArenaKind.Param,
+                        ArenaIndex: i);
+                }
+            }
+            return null;
+        }
+    }
+
+    private static ExpressionProgram? TryCompilePureBoundExpression(
+        SyntaxNode valueNode,
+        BoundSelect bound,
+        Dictionary<SyntaxNode, int>? positionalMap)
+    {
+        var schema = new ParameterOnlySchema(bound, positionalMap);
+        return ExpressionProgram.Bind(valueNode, schema, bound.Context, out _);
+    }
+
+    private static bool TryMatchParameterSlot(
+        SyntaxNode node,
+        ColumnDescriptor col,
+        BoundSelect bound,
+        Dictionary<SyntaxNode, int>? positionalMap,
+        out int paramIndex,
+        out QueryParameter? parameter)
+    {
+        paramIndex = -1;
+        parameter = null;
+        if (node.Kind != SyntaxKind.Name || string.IsNullOrEmpty(node.Text) || bound.Parameters.Count == 0)
+        {
+            return false;
+        }
+
+        // Gate 4 M-3: resolve positional `?` strictly by exact SyntaxNode ordered by global AST offset.
+        if (node.IsParameterMarker && node.Text == "?")
+        {
+            if (positionalMap is not null
+                && positionalMap.TryGetValue(node, out int posIdx)
+                && (uint)posIdx < (uint)bound.Parameters.Count)
+            {
+                paramIndex = posIdx;
+                parameter = bound.Parameters[posIdx];
+                return true;
+            }
+            return false;
+        }
+
+        if (node.Text.Contains('.', StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        string name = NullSafety.StripBrackets(node.Text);
+        int matchedIdx = -1;
+        for (int i = 0; i < bound.Parameters.Count; i++)
+        {
+            if (bound.Parameters[i].Is(name))
+            {
+                if (matchedIdx >= 0)
+                {
+                    return false;
+                }
+                matchedIdx = i;
+            }
+        }
+        if (matchedIdx < 0)
+        {
+            return false;
+        }
+
+        QueryParameter qp = bound.Parameters[matchedIdx];
+        if (!qp.Declared)
+        {
+            // Undeclared parameter must not shadow any source column.
+            if (NullSafety.TryResolveColumn(node.Text, bound.Sources, out _, out _, out _))
+            {
+                return false;
+            }
+        }
+        else
+        {
+            // Declared parameter must match the indexed column's comparison domain (e.g. avoid Text/Binary param on Long).
+            SemanticContractClassifier.ComparisonDomain pDom = SemanticContractClassifier.FieldTypeToDomain(qp.DaoType);
+            SemanticContractClassifier.ComparisonDomain cDom = SemanticContractClassifier.NativeTypeToDomain(col.TypeCode);
+            if (pDom == SemanticContractClassifier.ComparisonDomain.Unknown || pDom != cDom)
+            {
+                return false;
+            }
+        }
+
+        paramIndex = matchedIdx;
+        parameter = qp;
+        return true;
+    }
+
+    private static bool AllNamesInSubtreeAreValidParameters(
+        SyntaxNode node,
+        ColumnDescriptor col,
+        BoundSelect bound,
+        Dictionary<SyntaxNode, int>? positionalMap)
+    {
+        if (node.Kind == SyntaxKind.Name)
+        {
+            return TryMatchParameterSlot(node, col, bound, positionalMap, out _, out _);
+        }
+        if (node.Left is not null && !AllNamesInSubtreeAreValidParameters(node.Left, col, bound, positionalMap))
+        {
+            return false;
+        }
+        if (node.Right is not null && !AllNamesInSubtreeAreValidParameters(node.Right, col, bound, positionalMap))
+        {
+            return false;
+        }
+        for (int i = 0; i < node.Items.Count; i++)
+        {
+            if (!AllNamesInSubtreeAreValidParameters(node.Items[i], col, bound, positionalMap))
+            {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static bool TryMatchColumnLiteral(
@@ -1365,12 +2463,35 @@ public sealed class AccessPathSelector
         (node.Kind == SyntaxKind.Literal && node.Literal != LiteralKind.Null)
         || (node.Kind == SyntaxKind.Unary && node.Operation == ScalarOperation.Negate && node.Left is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Number });
 
-    private static bool TryResolveScanColumn(SyntaxNode node, int sourceSlot, IReadOnlyList<SourceSlot> sources, out ColumnDescriptor? column)
+    private static bool TryResolveScanColumn(
+        SyntaxNode node,
+        int sourceSlot,
+        IReadOnlyList<SourceSlot> sources,
+        out ColumnDescriptor? column) =>
+        TryResolveScanColumn(node, sourceSlot, sources, parameters: null, out column);
+
+    private static bool TryResolveScanColumn(
+        SyntaxNode node,
+        int sourceSlot,
+        IReadOnlyList<SourceSlot> sources,
+        IReadOnlyList<QueryParameter>? parameters,
+        out ColumnDescriptor? column)
     {
         column = null;
         if (node.Kind != SyntaxKind.Name || node.IsParameterMarker || string.IsNullOrEmpty(node.Text))
         {
             return false;
+        }
+        if (parameters is { Count: > 0 })
+        {
+            string unbracketed = NullSafety.StripBrackets(node.Text);
+            for (int i = 0; i < parameters.Count; i++)
+            {
+                if (parameters[i].Declared && parameters[i].Is(unbracketed))
+                {
+                    return false;
+                }
+            }
         }
         if (NullSafety.TryResolveColumn(node.Text, sources, out int slot, out ColumnDescriptor? col, out _)
             && slot == sourceSlot
@@ -1444,7 +2565,30 @@ public sealed class AccessPathSelector
         return col.TextSort is { } order && SortDescriptors.For(order, out _) is not null;
     }
 
-    private static double EstimateIndexSeekSelectivity(int matchedPrefix, bool hasRange, IndexStatistics? idxStats, double totalRows)
+    private static bool HasBothLowerAndUpperRangeBounds(int colPhys, Dictionary<int, List<SargableBoundSpec>> rangeBoundsByCol)
+    {
+        if (!rangeBoundsByCol.TryGetValue(colPhys, out List<SargableBoundSpec>? list) || list.Count < 2)
+        {
+            return false;
+        }
+        bool hasLower = false;
+        bool hasUpper = false;
+        for (int i = 0; i < list.Count; i++)
+        {
+            SargableBoundOperator op = list[i].Operator;
+            if (op is SargableBoundOperator.GreaterThan or SargableBoundOperator.GreaterThanOrEqual)
+            {
+                hasLower = true;
+            }
+            else if (op is SargableBoundOperator.LessThan or SargableBoundOperator.LessThanOrEqual)
+            {
+                hasUpper = true;
+            }
+        }
+        return hasLower && hasUpper;
+    }
+
+    private static double EstimateIndexSeekSelectivity(int matchedPrefix, bool hasRange, IndexStatistics? idxStats, double totalRows, bool hasBothRangeBounds = false)
     {
         double sel = 1.0;
         if (matchedPrefix > 0)
@@ -1464,7 +2608,7 @@ public sealed class AccessPathSelector
         }
         if (hasRange)
         {
-            sel *= 0.25;
+            sel *= hasBothRangeBounds ? 0.10 : 0.25;
         }
         return Math.Clamp(sel, 1e-6, 1.0);
     }

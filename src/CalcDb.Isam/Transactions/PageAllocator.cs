@@ -1306,8 +1306,8 @@ public sealed class PageAllocator
             return true;
         }
         MapRules m = _d.Map;
-        using PagePin? pin = (seen is null ? _cache.Pin(m.GlobalMapPage) : seen.Pin(m.GlobalMapPage)).Pin;
-        if (pin is null)
+        using PinLeaseResult pin = seen is null ? _cache.PinLease(m.GlobalMapPage) : seen.PinLease(m.GlobalMapPage);
+        if (!pin.Succeeded)
         {
             page1 = [];
             failure = $"the global map page {m.GlobalMapPage} could not be pinned";
@@ -1330,8 +1330,8 @@ public sealed class PageAllocator
             failure = null;
             return true;
         }
-        using PagePin? pin = (seen is null ? _cache.Pin(bitmapPage) : seen.Pin(bitmapPage)).Pin;
-        if (pin is null)
+        using PinLeaseResult pin = seen is null ? _cache.PinLease(bitmapPage) : seen.PinLease(bitmapPage);
+        if (!pin.Succeeded)
         {
             bmpBytes = [];
             failure = $"global bitmap page {bitmapPage} could not be pinned";
@@ -1903,8 +1903,8 @@ public sealed class PageAllocator
             else if (targetPage != m.GlobalMapPage
                 && (effectiveMap.Length != _d.PageSize || effectiveMap[_d.DataPage.Kind.Offset] != 0x05))
             {
-                using PagePin? pin = new PageSource(_cache, overlay: null).Pin(targetPage).Pin;
-                if (pin is null)
+                using PinLeaseResult pin = new PageSource(_cache, overlay: null).PinLease(targetPage);
+                if (!pin.Succeeded)
                 {
                     failure = $"global bitmap page {targetPage} could not be read";
                     return false;
@@ -2149,8 +2149,8 @@ public sealed class PageAllocator
         byte[]? overlayMap = null;
         if (overlay is not null)
         {
-            using PagePin? pin = new PageSource(_cache, overlay).Pin(targetPage).Pin;
-            if (pin is null)
+            using PinLeaseResult pin = new PageSource(_cache, overlay).PinLease(targetPage);
+            if (!pin.Succeeded)
             {
                 failure = $"page {targetPage} could not be read from the overlay";
                 return false;

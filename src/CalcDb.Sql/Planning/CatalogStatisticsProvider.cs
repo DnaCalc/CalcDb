@@ -408,6 +408,8 @@ public sealed class CatalogStatisticsProvider
     {
         leftRows = Math.Max(0.0, leftRows);
         rightRows = Math.Max(0.0, rightRows);
+        double maxLeft = Math.Max(1.0, leftRows);
+        double maxRight = Math.Max(1.0, rightRows);
 
         switch (kind)
         {
@@ -420,8 +422,8 @@ public sealed class CatalogStatisticsProvider
                 {
                     return 0.0;
                 }
-                double lNdv = Math.Max(1.0, leftKeyNdv ?? leftRows);
-                double rNdv = Math.Max(1.0, rightKeyNdv ?? rightRows);
+                double lNdv = leftKeyNdv is > 0 ? Math.Clamp(leftKeyNdv.Value, 1.0, maxLeft) : maxLeft;
+                double rNdv = rightKeyNdv is > 0 ? Math.Clamp(rightKeyNdv.Value, 1.0, maxRight) : maxRight;
                 double matchFrac = hasEquiKey ? Math.Clamp(rNdv / lNdv, 0.05, 1.0) : 0.5;
                 return Math.Max(1.0, leftRows * matchFrac);
             }
@@ -449,8 +451,12 @@ public sealed class CatalogStatisticsProvider
                 }
                 else if (hasEquiKey)
                 {
-                    double lNdv = Math.Max(1.0, leftKeyNdv ?? Math.Max(1.0, leftRows * 0.5));
-                    double rNdv = Math.Max(1.0, rightKeyNdv ?? Math.Max(1.0, rightRows * 0.5));
+                    double lNdv = leftKeyNdv is > 0
+                        ? Math.Clamp(leftKeyNdv.Value, 1.0, maxLeft)
+                        : Math.Max(1.0, leftRows * 0.5);
+                    double rNdv = rightKeyNdv is > 0
+                        ? Math.Clamp(rightKeyNdv.Value, 1.0, maxRight)
+                        : Math.Max(1.0, rightRows * 0.5);
                     double maxNdv = Math.Max(lNdv, rNdv);
                     innerEst = Math.Max(1.0, (leftRows * rightRows) / maxNdv);
                 }
@@ -467,6 +473,52 @@ public sealed class CatalogStatisticsProvider
                 };
             }
         }
+    }
+
+    /// <summary>
+    /// Estimates output group count for an explicit <c>GROUP BY</c> using leading-column
+    /// <see cref="IndexStatistics.EstimatedNdv"/> when available (&gt; 0), safely clamped to <c>[1, inputRows]</c>,
+    /// falling back to <c>Sqrt(inputRows)</c> when no leading index NDV is known (W-14 C-2).
+    /// </summary>
+    public double EstimateGroupByCardinality(
+        double inputRows,
+        IReadOnlyList<BoundExpression> groupKeys,
+        IReadOnlyList<SourceSlot> sources)
+    {
+        double clampedInput = Math.Max(1.0, inputRows);
+        if (groupKeys.Count == 0)
+        {
+            return 1.0;
+        }
+
+        double? estimatedNdv = null;
+        for (int i = 0; i < groupKeys.Count; i++)
+        {
+            if (groupKeys[i].BareField is not { } bf)
+            {
+                continue;
+            }
+            if ((uint)bf.Source >= (uint)sources.Count || sources[bf.Source].Subquery is not null)
+            {
+                continue;
+            }
+            SourceSlot slot = sources[bf.Source];
+            TableStatistics ts = GetTableStatistics(slot.TableName, slot.Table);
+            IndexStatistics? idx = ts.FindBestIndexForLeadingColumn(bf.Column.PhysicalNumber);
+            if (idx is not null && idx.EstimatedNdv > 0)
+            {
+                estimatedNdv = estimatedNdv is null
+                    ? idx.EstimatedNdv
+                    : Math.Min(clampedInput, estimatedNdv.Value * idx.EstimatedNdv);
+            }
+        }
+
+        if (estimatedNdv is > 0)
+        {
+            return Math.Clamp(estimatedNdv.Value, 1.0, clampedInput);
+        }
+
+        return Math.Clamp(Math.Sqrt(clampedInput), 1.0, clampedInput);
     }
 
     private static TableStatistics ComputeTableStatistics(

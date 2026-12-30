@@ -344,7 +344,7 @@ public sealed partial class PageCache
     internal bool OmitViewAdmissionHoldForTest { get; set; }
 
     /// <summary>The latest publication serial: written under the latch, read without it (a holder's cheap staleness check).</summary>
-    public ulong PublishedSerial => Interlocked.Read(ref _published);
+    public ulong PublishedSerial => Environment.Is64BitProcess ? Volatile.Read(ref _published) : Interlocked.Read(ref _published);
 
     /// <summary>
     /// SelectAndRegisterReadView (II-09 §12): register a view of the published bindings. While a publication holds the
@@ -2018,14 +2018,17 @@ public sealed partial class PageCache
                     rb.ExtentAfter < rb.ExtentBefore
                     && rb.Effects.Any(e => e.Kind == EffectKind.ResizeExtent && rb.Progress[e.Step].State == EffectState.Completed))
                 || (attempt.Program is { } original && original.ExtentAfter > original.ExtentBefore && actualRestoredExtent < original.ExtentAfter);
+            bool mutated = false;
             if (truncated)
             {
                 ClampExtent(actualRestoredExtent / (ulong)PageSize);
+                mutated = true;
             }
             foreach (AttemptPage page in attempt.Pages)
             {
                 PageEntry entry = GetOrCreateEntry(page.PageNumber);
                 entry.Current = page.Old;
+                mutated = true;
                 entry.NativeSource = page.Old;
                 entry.State = PhysicalState.Readable;
                 entry.Publication = null;
@@ -2052,6 +2055,10 @@ public sealed partial class PageCache
                 }
                 TrimEntry(entry);
             }
+            if (mutated)
+            {
+                Interlocked.Increment(ref _published);
+            }
             DiscardOverlayUnderLatch(attempt.Overlay);
             attempt.Overlay.Publishing = false;
             attempt.Failure = null;
@@ -2072,6 +2079,7 @@ public sealed partial class PageCache
         Dictionary<ulong, PageEffectOutcome> byPage = rollbackProgram.PageOutcomes().ToDictionary(o => o.PageNumber);
         lock (_latch)
         {
+            bool mutated = false;
             foreach (AttemptPage page in attempt.Pages)
             {
                 if (!byPage.TryGetValue(page.PageNumber, out PageEffectOutcome? o))
@@ -2082,6 +2090,7 @@ public sealed partial class PageCache
                 if (o.Disposition == PageDisposition.HoldsRevision)
                 {
                     entry.Current = page.Old;
+                    mutated = true;
                     entry.NativeSource = page.Old;
                     entry.State = PhysicalState.Readable;
                     if (page.OwnsOld)
@@ -2095,6 +2104,10 @@ public sealed partial class PageCache
                 {
                     entry.State = PhysicalState.Uncertain;
                 }
+            }
+            if (mutated)
+            {
+                Interlocked.Increment(ref _published);
             }
             attempt.Failure = failure;
             attempt.Step = PublicationStep.NeedsResolution;

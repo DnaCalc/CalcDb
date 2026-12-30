@@ -72,6 +72,14 @@ public readonly ref struct RowEnvelope
         return true;
     }
 
+    /// <summary>
+    /// Reconstruct a <see cref="RowEnvelope"/> from already-validated <paramref name="columnCount"/> and
+    /// <paramref name="maskStart"/> obtained via <see cref="TryOpen"/> over the same <paramref name="body"/>
+    /// (Perf-3 H-1), avoiding repeated envelope validation on every column decode of a bound row.
+    /// </summary>
+    public static RowEnvelope FromValidated(ReadOnlySpan<byte> body, int columnCount, int maskStart, FormatDescriptor d) =>
+        new(body, columnCount, maskStart, d);
+
     public bool MaskBit(int physical) => physical >= 0 && physical < ColumnCount && (_body[MaskStart + (physical / 8)] & (1 << (physical % 8))) != 0;
 
     /// <summary>

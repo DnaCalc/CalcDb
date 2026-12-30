@@ -14,7 +14,7 @@ namespace CalcDb.Sql.Tests;
 /// invalidation, targeted table invalidation, concurrent invalidation staleness guard), <see cref="SelectCursor.ExplainPlan"/>,
 /// live <see cref="SelectCursor.CaptureInstalledPlanDiagnostic"/> honesty (index seek vs table scan fallback,
 /// index-only extrema, multi-table DPccp + spilled Grace-Hash, demanded row counters, and completion transitions),
-/// and <see cref="SqlSpecializationPlanner"/> unification.
+/// and live <see cref="PreparedPlanCache"/> + <see cref="SelectCursor"/> unification.
 /// </summary>
 public sealed class W14PlanCacheAndKPlanTests
 {
@@ -398,19 +398,20 @@ public sealed class W14PlanCacheAndKPlanTests
             Assert.All(dynDiag.OperatorGraph, n => Assert.False(dynDiag.ExecutedIndexSeek(n.OperatorId)));
         }
 
-        // 6. Gate 4 B-2 & M-6 (unconditional): when planner plans CoveringIndexScan (OrderId-only ORDER BY OrderId)
-        //    but SelectCursor reads base rows via RowReader, it honestly records QualifiedPhysicalSegmentReplaced.
+        // 6. Wave R5 live CoveringIndexScanOp: SELECT OrderId FROM Orders ORDER BY OrderId executes directly through
+        //    CoveringIndexScanOp with zero base-table RowReader opens and zero QualifiedPhysicalSegmentReplaced events!
         using BoundSelect? coveringPlan = BoundSelect.Prepare("SELECT OrderId FROM Orders ORDER BY OrderId", db, out SqlFailure? bfCov);
         Assert.Null(bfCov);
         using (SelectCursor? covCursor = SelectCursor.Open(coveringPlan!, db, ResultKind.Snapshot, null, out SqlFailure? covFail))
         {
             Assert.Null(covFail);
-            InstalledPlanDiagnostic covDiag = covCursor!.CaptureInstalledPlanDiagnostic();
+            Assert.True(covCursor!.ExecutedCoveringIndexScan);
+            InstalledPlanDiagnostic covDiag = covCursor.CaptureInstalledPlanDiagnostic();
             Assert.True(covDiag.HasExecuted);
             PhysicalPlanNode? covNode = covCursor.InstalledPhysicalPlan!.EnumerateNodes()
                 .FirstOrDefault(static n => n.Kind == PhysicalOperatorKind.CoveringIndexScan);
             Assert.NotNull(covNode);
-            Assert.Contains(covDiag.ContinuationEvents,
+            Assert.DoesNotContain(covDiag.ContinuationEvents,
                 e => e.OperatorId == covNode!.OperatorId
                      && e.Kind == PlanContinuationEventKind.QualifiedPhysicalSegmentReplaced);
         }
@@ -495,42 +496,43 @@ public sealed class W14PlanCacheAndKPlanTests
     }
 
     [Fact]
-    public void SqlSpecializationPlanner_UnifiesWithW14PhysicalPlanAndPreparedPlanCache()
+    public void PreparedPlanCache_AndLiveSelectCursor_UnifyPhysicalPlanAndDynasetProvenance()
     {
         using WritableSqlFixture db = CreateFixture();
         using BoundSelect? plan = BoundSelect.Prepare("SELECT OrderId, Amount FROM Orders WHERE CustId = 5", db, out SqlFailure? bf);
         Assert.Null(bf);
 
         var cache = new PreparedPlanCache();
-        var opts = new SqlSpecializationOptions
-        {
-            ExecutionOptions = new SqlExecutionOptions { PlanCache = cache },
-        };
+        var opts = new SqlExecutionOptions { PlanCache = cache };
 
-        SpecializedPlanInstallation inst1 = SqlSpecializationPlanner.Install(plan!, db, opts);
-        SpecializedPlanInstallation inst2 = SqlSpecializationPlanner.Install(plan!, db, opts);
+        using SelectCursor? cur1 = SelectCursor.Open(plan!, db, ResultKind.Snapshot, null, opts, out SqlFailure? f1);
+        using SelectCursor? cur2 = SelectCursor.Open(plan!, db, ResultKind.Snapshot, null, opts, out SqlFailure? f2);
+        Assert.Null(f1);
+        Assert.Null(f2);
 
-        Assert.NotNull(inst1.UnifiedPhysicalPlan);
-        Assert.Same(inst1.UnifiedPhysicalPlan, inst2.UnifiedPhysicalPlan);
+        // Wave R8: InstalledPhysicalPlan is populated directly at Open (before CaptureInstalledPlanDiagnostic!)
+        // and reused identically from PreparedPlanCache across executions with distinct ExecutionIds.
+        Assert.NotNull(cur1!.InstalledPhysicalPlan);
+        Assert.Same(cur1.InstalledPhysicalPlan, cur2!.InstalledPhysicalPlan);
         Assert.Equal(1, cache.Misses);
         Assert.Equal(1, cache.Hits);
-        Assert.True(HasPhysicalKind(inst1.UnifiedPhysicalPlan!, PhysicalOperatorKind.IndexSeek));
+        Assert.True(HasPhysicalKind(cur1.InstalledPhysicalPlan!, PhysicalOperatorKind.IndexSeek));
 
-        // Gate 4 M-5: RequiresUpdateProvenance propagates Dynaset provenance (forbids covering-only scan)
-        // and custom CostModel bypasses the shared cache cleanly.
+        InstalledPlanDiagnostic d1 = cur1.CaptureInstalledPlanDiagnostic();
+        InstalledPlanDiagnostic d2 = cur2.CaptureInstalledPlanDiagnostic();
+        Assert.Equal(d1.PlanId, d2.PlanId);
+        Assert.NotEqual(d1.ExecutionId, d2.ExecutionId);
+        Assert.Same(cur1.InstalledPhysicalPlan, cur2.InstalledPhysicalPlan);
+
+        // Gate 4 M-5: Dynaset cursor kind propagates update provenance (forbids covering-only index scan).
         using BoundSelect? covCandidate = BoundSelect.Prepare("SELECT OrderId FROM Orders", db, out SqlFailure? bfCov);
         Assert.Null(bfCov);
-        SpecializedPlanInstallation updatable = SqlSpecializationPlanner.Install(
-            covCandidate!,
-            db,
-            new SqlSpecializationOptions
-            {
-                RequiresUpdateProvenance = true,
-                ExecutionOptions = new SqlExecutionOptions { PlanCache = cache },
-            });
-        Assert.Equal(ResultKind.Dynaset, updatable.UnifiedPhysicalPlan!.CursorKind);
-        Assert.False(updatable.UnifiedPhysicalPlan.Root.Contract.AllowsCoveringIndexScan);
-        Assert.False(HasPhysicalKind(updatable.UnifiedPhysicalPlan, PhysicalOperatorKind.CoveringIndexScan));
+        using SelectCursor? updatableCur = SelectCursor.Open(covCandidate!, db, ResultKind.Dynaset, null, opts, out SqlFailure? fUpd);
+        Assert.Null(fUpd);
+        Assert.NotNull(updatableCur!.InstalledPhysicalPlan);
+        Assert.Equal(ResultKind.Dynaset, updatableCur.InstalledPhysicalPlan!.CursorKind);
+        Assert.False(updatableCur.InstalledPhysicalPlan.Root.Contract.AllowsCoveringIndexScan);
+        Assert.False(HasPhysicalKind(updatableCur.InstalledPhysicalPlan, PhysicalOperatorKind.CoveringIndexScan));
     }
 
     private static bool HasPhysicalKind(PhysicalPlan plan, PhysicalOperatorKind kind) =>
