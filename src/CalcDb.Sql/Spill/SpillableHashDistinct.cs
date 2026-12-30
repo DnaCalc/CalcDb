@@ -132,7 +132,12 @@ public sealed class SpillableHashTable : IDisposable
 
     public int RehashCount { get; private set; }
 
-    public int SpilledRunCount => _spillSorter?.SpilledRunCount ?? 0;
+    private int _finalSpilledRunCount;
+    private long _finalTotalSpillWriteBytes;
+
+    public int SpilledRunCount => _spillSorter is not null ? _spillSorter.SpilledRunCount : _finalSpilledRunCount;
+
+    public long TotalSpillWriteBytes => _spillSorter is not null ? _spillSorter.TotalSpillWriteBytes : _finalTotalSpillWriteBytes;
 
     /// <summary>
     /// Admit one record into the hash table. When unique mode is selected, collapses SQL-equal duplicates via
@@ -423,6 +428,7 @@ public sealed class SpillableHashTable : IDisposable
             return true;
         }
 
+        int spilledRunsBeforeFinish = _spillSorter.SpilledRunCount;
         if (!_spillSorter.TryFinish(out SortMergeCursor? mergeCursor, out failure))
         {
             _spillSorter.Dispose();
@@ -430,6 +436,8 @@ public sealed class SpillableHashTable : IDisposable
             return false;
         }
 
+        _finalSpilledRunCount = Math.Max(spilledRunsBeforeFinish, _spillSorter.SpilledRunCount);
+        _finalTotalSpillWriteBytes = _spillSorter.TotalSpillWriteBytes;
         _spillSorter.Dispose();
         _spillSorter = null;
         cursor = HashDrainCursor.CreateSpilled(
@@ -1229,6 +1237,10 @@ public sealed class SpillableHashDistinct : IDisposable
     public long HashCollisionCount => _table.HashCollisionCount;
 
     public int RehashCount => _table.RehashCount;
+
+    public int SpilledRunCount => _table.SpilledRunCount;
+
+    public long TotalSpillWriteBytes => _table.TotalSpillWriteBytes;
 
     public bool TryInsert(
         ReadOnlySpan<NativeVariant> keyCells,

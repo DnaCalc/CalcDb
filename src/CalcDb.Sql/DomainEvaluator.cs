@@ -1512,7 +1512,7 @@ internal static unsafe class DomainEvaluator
         public NativeVariant Slot(int slot) => ScalarLiterals.Null;
 
         public bool EvaluateSubquery(int subqueryId, in NativeVariant leftOperand, out NativeVariant result, out ExpressionFailure? failure) =>
-            SelectCursor.EvaluateSubquery(subqueries[subqueryId], this, [], database, leftOperand, out result, out failure);
+            CalcDb.Sql.Execution.SubqueryApplyOp.EvaluateSubquery(subqueries[subqueryId], this, [], database, leftOperand, out result, out failure);
 
         public bool EvaluateDomain(DomainFunction function, ReadOnlySpan<NativeVariant> args, int site, out NativeVariant result, out ExpressionFailure? failure) =>
             DomainEvaluator.Evaluate(database, function, args, site, out result, out failure, hostContext, ansi92Like);

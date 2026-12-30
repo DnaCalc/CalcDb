@@ -1170,7 +1170,10 @@ public sealed class AccessPathSelector
                     EstimatedRows: child.EstimatedRows,
                     EstimatedCounts: counts,
                     Cost: AddCosts(AddCosts(child.Cost, subPlan.Cost), _costModel.Estimate(counts, unitCosts)),
-                    Children: [child, subPlan]);
+                    Children: [child, subPlan],
+                    SubqueryIndex: apply.SubqueryIndex,
+                    SubqueryIsTopLevelWhereConjunct: apply.IsTopLevelWhereConjunct,
+                    SubqueryIsNegated: apply.IsNegated);
             }
 
             default:

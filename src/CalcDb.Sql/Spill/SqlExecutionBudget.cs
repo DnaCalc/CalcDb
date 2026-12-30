@@ -421,6 +421,9 @@ public sealed class SqlExecutionOptions
     /// <summary>Installed operator ID receiving hash/aggregate spill continuation events when <see cref="PlanTracker"/> is set.</summary>
     public int HashOperatorId { get; init; } = 1;
 
-    /// <summary>Optional bounded LRU plan cache consulted by <see cref="SelectCursor.CaptureInstalledPlanDiagnostic"/> and <see cref="SelectCursor.ExplainPlan"/>.</summary>
+    /// <summary>Optional bounded LRU plan cache consulted by <see cref="SelectCursor.Open(BoundSelect, ISqlDatabase, ResultKind, IReadOnlyList{NativeVariant?}?, SqlExecutionOptions?, out SqlFailure?, bool, CancellationToken)"/> and <see cref="SelectCursor.ExplainPlan"/>.</summary>
     public CalcDb.Sql.Planning.PreparedPlanCache? PlanCache { get; init; }
+
+    /// <summary>Workload family guiding <see cref="CalcDb.Sql.Planning.AccessPathSelector"/> cost calibration at cursor open (II-11 §35).</summary>
+    public CalcDb.Sql.Specialization.WorkloadFamily WorkloadFamily { get; init; } = CalcDb.Sql.Specialization.WorkloadFamily.BulkSqlResidentOrSpilled;
 }

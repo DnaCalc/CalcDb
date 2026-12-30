@@ -134,6 +134,8 @@ public sealed class ExternalMergeSort : IDisposable
 
     public int ResidentCount => _resident.Count;
 
+    public long TotalSpillWriteBytes { get; private set; }
+
     internal long MaxObservedFrameBytes => _maxObservedFrameBytes;
 
     internal bool TryFlushResidentRun(out SqlFailure? failure) => FlushResidentRun(out failure);
@@ -564,6 +566,7 @@ public sealed class ExternalMergeSort : IDisposable
 
         // finish_and_publish_run: only publish once all bytes and framing checks succeeded.
         manifest.Publish((ulong)_resident.Count, payloadStart, payloadEnd, payloadCrc);
+        TotalSpillWriteBytes += checked((long)payloadEnd);
         _publishedRuns.Add(manifest);
         _directoryLeases.Add(dirLease);
 
@@ -766,6 +769,7 @@ public sealed class ExternalMergeSort : IDisposable
 
         // Publish replacement output run BEFORE retiring predecessor input runs (T-SQL-57 / II-11 §18).
         outManifest.Publish(writtenCount, payloadStart, payloadEnd, payloadCrc);
+        TotalSpillWriteBytes += checked((long)payloadEnd);
 
         for (int i = 0; i < count; i++)
         {

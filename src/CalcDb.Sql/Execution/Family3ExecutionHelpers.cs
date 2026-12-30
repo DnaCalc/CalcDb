@@ -41,6 +41,18 @@ internal delegate RowTest JoinTuplePredicate(RowId?[] tuple, out SqlFailure? fai
 /// <summary>Evaluates a 3-valued join predicate against a candidate multi-table tuple.</summary>
 internal delegate JoinPredicate3VlResult JoinTuplePredicate3Vl(RowId?[] tuple, out SqlFailure? failure);
 
+/// <summary>Per-operator join execution telemetry keyed by <see cref="PhysicalPlanNode.OperatorId"/> (Gate 4 M-1).</summary>
+internal readonly record struct PerOperatorJoinTelemetry(
+    int OperatorId,
+    PhysicalOperatorKind ExecutedKind,
+    long SeekCount,
+    long InnerScanCount,
+    bool Spilled,
+    long SpillTempWriteBytes,
+    long SpillTempReadBytes,
+    long SpillRunPartitionCount,
+    long SpillPeakOwnerBytes);
+
 /// <summary>
 /// Live join execution telemetry recorded during Family 3 operator execution and surfaced on
 /// <see cref="SelectCursor"/> and <see cref="SelectCursor.CaptureInstalledPlanDiagnostic"/> (Wave R7).
@@ -59,6 +71,7 @@ internal struct JoinExecutionTelemetry
     public long SpillTempReadBytes;
     public long SpillRunPartitionCount;
     public long SpillPeakOwnerBytes;
+    public List<PerOperatorJoinTelemetry>? PerOperator;
 
     public void MergeFrom(in JoinExecutionTelemetry other)
     {
@@ -78,6 +91,11 @@ internal struct JoinExecutionTelemetry
             {
                 SpillPeakOwnerBytes = other.SpillPeakOwnerBytes;
             }
+        }
+        if (other.PerOperator is { Count: > 0 } otherOps)
+        {
+            PerOperator ??= new List<PerOperatorJoinTelemetry>(otherOps.Count);
+            PerOperator.AddRange(otherOps);
         }
     }
 }
@@ -2339,6 +2357,7 @@ internal static unsafe class Family3JoinExecutor
             host.Kind,
             host.Parameters,
             host.ExecutionOptions,
+            tracker: host.LivePlanTracker,
             cancellationToken: host.CancellationToken)
         {
             SkipDeletedRows = host.SkipDeletedRows,
@@ -2576,7 +2595,10 @@ internal static unsafe class Family3JoinExecutor
 
     internal static JoinExecutionTelemetry CollectJoinTelemetry(List<IPhysicalOperator> liveJoinOps)
     {
-        var t = new JoinExecutionTelemetry();
+        var t = new JoinExecutionTelemetry
+        {
+            PerOperator = liveJoinOps.Count > 0 ? new List<PerOperatorJoinTelemetry>(liveJoinOps.Count) : null,
+        };
         for (int i = 0; i < liveJoinOps.Count; i++)
         {
             switch (liveJoinOps[i])
@@ -2585,8 +2607,21 @@ internal static unsafe class Family3JoinExecutor
                     t.ExecutedIndexedNestedLoopJoin = true;
                     t.InljSeekCount += inlj.SeekCount;
                     t.InljInnerScanCount += inlj.InnerScanCount;
+                    t.PerOperator!.Add(new PerOperatorJoinTelemetry(
+                        inlj.Metadata.OperatorId,
+                        PhysicalOperatorKind.IndexedNestedLoopJoin,
+                        inlj.SeekCount,
+                        inlj.InnerScanCount,
+                        Spilled: false,
+                        SpillTempWriteBytes: 0,
+                        SpillTempReadBytes: 0,
+                        SpillRunPartitionCount: 0,
+                        SpillPeakOwnerBytes: 0));
                     break;
                 case GraceHashJoinOperator ghj:
+                    PhysicalOperatorKind ghjExecKind = ghj.UsedSortMergeFallback
+                        ? PhysicalOperatorKind.MergeJoin
+                        : PhysicalOperatorKind.GraceHashJoin;
                     if (!ghj.UsedSortMergeFallback)
                     {
                         t.ExecutedGraceHashJoin = true;
@@ -2595,23 +2630,54 @@ internal static unsafe class Family3JoinExecutor
                     {
                         t.ExecutedMergeJoin = true;
                     }
+                    long partCount = ghj.DidSpill ? Math.Max(1, ghj.SpillPartitionCount) : 0;
                     if (ghj.DidSpill)
                     {
                         t.Spilled = true;
                         t.SpillTempWriteBytes += ghj.SpillTempWriteBytes;
                         t.SpillTempReadBytes += ghj.SpillTempReadBytes;
-                        t.SpillRunPartitionCount += Math.Max(1, ghj.SpillPartitionCount);
+                        t.SpillRunPartitionCount += partCount;
                         if (ghj.PeakOwnerBytes > t.SpillPeakOwnerBytes)
                         {
                             t.SpillPeakOwnerBytes = ghj.PeakOwnerBytes;
                         }
                     }
+                    t.PerOperator!.Add(new PerOperatorJoinTelemetry(
+                        ghj.Metadata.OperatorId,
+                        ghjExecKind,
+                        SeekCount: 0,
+                        InnerScanCount: 0,
+                        Spilled: ghj.DidSpill,
+                        SpillTempWriteBytes: ghj.SpillTempWriteBytes,
+                        SpillTempReadBytes: ghj.SpillTempReadBytes,
+                        SpillRunPartitionCount: partCount,
+                        SpillPeakOwnerBytes: ghj.PeakOwnerBytes));
                     break;
-                case MergeJoinOp:
+                case MergeJoinOp mj:
                     t.ExecutedMergeJoin = true;
+                    t.PerOperator!.Add(new PerOperatorJoinTelemetry(
+                        mj.Metadata.OperatorId,
+                        PhysicalOperatorKind.MergeJoin,
+                        SeekCount: 0,
+                        InnerScanCount: 0,
+                        Spilled: false,
+                        SpillTempWriteBytes: 0,
+                        SpillTempReadBytes: 0,
+                        SpillRunPartitionCount: 0,
+                        SpillPeakOwnerBytes: 0));
                     break;
-                case NestedLoopJoinOp:
+                case NestedLoopJoinOp nlj:
                     t.ExecutedNestedLoopJoin = true;
+                    t.PerOperator!.Add(new PerOperatorJoinTelemetry(
+                        nlj.Metadata.OperatorId,
+                        PhysicalOperatorKind.NestedLoopJoin,
+                        SeekCount: 0,
+                        InnerScanCount: 0,
+                        Spilled: false,
+                        SpillTempWriteBytes: 0,
+                        SpillTempReadBytes: 0,
+                        SpillRunPartitionCount: 0,
+                        SpillPeakOwnerBytes: 0));
                     break;
             }
         }
@@ -6170,7 +6236,7 @@ internal static unsafe class Family3JoinExecutor
 /// </summary>
 internal static class SelectPopulationClassifier
 {
-    internal static (SelectCursor.PopulationMode Mode, string? OpenName, string? OpenDetail) ClassifyPopulation(
+    internal static (PopulationMode Mode, string? OpenName, string? OpenDetail) ClassifyPopulation(
         BoundSelect plan,
         ResultKind kind,
         bool hasDerivedTable,
@@ -6178,42 +6244,42 @@ internal static class SelectPopulationClassifier
     {
         if (kind == ResultKind.ForwardOnly)
         {
-            return (SelectCursor.PopulationMode.ForwardOnlyLazy, null, null);
+            return (PopulationMode.ForwardOnlyLazy, null, null);
         }
         if (kind is not (ResultKind.Dynaset or ResultKind.Snapshot))
         {
-            return (SelectCursor.PopulationMode.Unrecorded, "NotModelled.QueryRecordCount.ResultKind", $"SELECT RecordCount on cursor kind {kind} is not recorded");
+            return (PopulationMode.Unrecorded, "NotModelled.QueryRecordCount.ResultKind", $"SELECT RecordCount on cursor kind {kind} is not recorded");
         }
         if (plan.IsCrosstab)
         {
-            return (SelectCursor.PopulationMode.LazyRowByRow, null, null);
+            return (PopulationMode.LazyRowByRow, null, null);
         }
         if (plan.IsUnion)
         {
             bool topLevelUnionAll = plan.ArmAll.Count > 0 && plan.ArmAll[^1];
             return (topLevelUnionAll && plan.Order.Count == 0)
-                ? (SelectCursor.PopulationMode.LazyRowByRow, null, null)
-                : (SelectCursor.PopulationMode.CompleteAtOpen, null, null);
+                ? (PopulationMode.LazyRowByRow, null, null)
+                : (PopulationMode.CompleteAtOpen, null, null);
         }
         if (plan.Sources.Count == 0)
         {
-            return (SelectCursor.PopulationMode.NoFromScalar, null, null);
+            return (PopulationMode.NoFromScalar, null, null);
         }
         if (plan.Top is not null)
         {
-            return (SelectCursor.PopulationMode.LazyRowByRow, null, null);
+            return (PopulationMode.LazyRowByRow, null, null);
         }
         if (plan.Grouped)
         {
             return plan.Keys.Count > 0 && plan.Having is not null
-                ? (SelectCursor.PopulationMode.LazyRowByRow, null, null)
-                : (SelectCursor.PopulationMode.CompleteAtOpen, null, null);
+                ? (PopulationMode.LazyRowByRow, null, null)
+                : (PopulationMode.CompleteAtOpen, null, null);
         }
         if (plan.Tree is not null)
         {
             return (plan.Predicate == SelectPredicate.Distinct || plan.Order.Count > 0)
-                ? (SelectCursor.PopulationMode.CompleteAtOpen, null, null)
-                : (SelectCursor.PopulationMode.LazyRowByRow, null, null);
+                ? (PopulationMode.CompleteAtOpen, null, null)
+                : (PopulationMode.LazyRowByRow, null, null);
         }
         if (hasDerivedTable && plan.Sources.Count == 1 && plan.Sources[0].Subquery is { } sub)
         {
@@ -6227,35 +6293,35 @@ internal static class SelectPopulationClassifier
         {
             if (plan.Order.Count > 0)
             {
-                return (SelectCursor.PopulationMode.CompleteAtOpen, null, null);
+                return (PopulationMode.CompleteAtOpen, null, null);
             }
             return plan.Where is not null
-                ? (SelectCursor.PopulationMode.LazyRowByRow, null, null)
-                : (SelectCursor.PopulationMode.LazyChunk500, null, null);
+                ? (PopulationMode.LazyRowByRow, null, null)
+                : (PopulationMode.LazyChunk500, null, null);
         }
         if (plan.Order.Count > 0)
         {
             return HasMatchingOrderIndex(plan.Order, plan.Sources[0].Table)
-                ? (SelectCursor.PopulationMode.LazyChunk500, null, null)
-                : (SelectCursor.PopulationMode.CompleteAtOpen, null, null);
+                ? (PopulationMode.LazyChunk500, null, null)
+                : (PopulationMode.CompleteAtOpen, null, null);
         }
         if (plan.Where is not null)
         {
             return singleDynasetUsesIndex
-                ? (SelectCursor.PopulationMode.LazyChunk500, null, null)
-                : (SelectCursor.PopulationMode.LazyRowByRow, null, null);
+                ? (PopulationMode.LazyChunk500, null, null)
+                : (PopulationMode.LazyRowByRow, null, null);
         }
-        return (SelectCursor.PopulationMode.LazyChunk500, null, null);
+        return (PopulationMode.LazyChunk500, null, null);
     }
 
-    private static (SelectCursor.PopulationMode Mode, string? OpenName, string? OpenDetail) ClassifyDerivedTablePopulation(
+    private static (PopulationMode Mode, string? OpenName, string? OpenDetail) ClassifyDerivedTablePopulation(
         BoundSelect plan,
         BoundSelect sub,
         ResultKind kind)
     {
         if (plan.Predicate == SelectPredicate.Distinct)
         {
-            return (SelectCursor.PopulationMode.CompleteAtOpen, null, null);
+            return (PopulationMode.CompleteAtOpen, null, null);
         }
         bool simpleSub = sub.Sources.Count == 1
             && sub.Sources[0].Subquery is null
@@ -6268,7 +6334,7 @@ internal static class SelectPopulationClassifier
         if (!simpleSub)
         {
             return plan.Order.Count > 0
-                ? (SelectCursor.PopulationMode.CompleteAtOpen, null, null)
+                ? (PopulationMode.CompleteAtOpen, null, null)
                 : ClassifyPopulation(sub, kind, hasDerivedTable: sub.Sources.Any(static s => s.Subquery is not null), singleDynasetUsesIndex: false);
         }
         TableDefinition baseTable = sub.Sources[0].Table;
@@ -6276,10 +6342,10 @@ internal static class SelectPopulationClassifier
         bool hasOrder = plan.Order.Count > 0 || sub.Order.Count > 0;
         if (kind == ResultKind.Snapshot)
         {
-            if (hasOrder) return (SelectCursor.PopulationMode.CompleteAtOpen, null, null);
+            if (hasOrder) return (PopulationMode.CompleteAtOpen, null, null);
             return hasWhere
-                ? (SelectCursor.PopulationMode.LazyRowByRow, null, null)
-                : (SelectCursor.PopulationMode.LazyChunk500, null, null);
+                ? (PopulationMode.LazyRowByRow, null, null)
+                : (PopulationMode.LazyChunk500, null, null);
         }
         if (hasOrder)
         {
@@ -6287,8 +6353,8 @@ internal static class SelectPopulationClassifier
                 ? HasMatchingDerivedOrderIndex(plan, sub, baseTable)
                 : HasMatchingOrderIndex(sub.Order, baseTable);
             return orderIndexed
-                ? (SelectCursor.PopulationMode.LazyChunk500, null, null)
-                : (SelectCursor.PopulationMode.CompleteAtOpen, null, null);
+                ? (PopulationMode.LazyChunk500, null, null)
+                : (PopulationMode.CompleteAtOpen, null, null);
         }
         if (hasWhere)
         {
@@ -6296,13 +6362,13 @@ internal static class SelectPopulationClassifier
                 && sub.Where is not null
                 && HasIndexedWhereCandidate(sub, baseTable);
             return whereIndexed
-                ? (SelectCursor.PopulationMode.LazyChunk500, null, null)
-                : (SelectCursor.PopulationMode.LazyRowByRow, null, null);
+                ? (PopulationMode.LazyChunk500, null, null)
+                : (PopulationMode.LazyRowByRow, null, null);
         }
-        return (SelectCursor.PopulationMode.LazyChunk500, null, null);
+        return (PopulationMode.LazyChunk500, null, null);
     }
 
-    private static (SelectCursor.PopulationMode Mode, string? OpenName, string? OpenDetail) ClassifySingleTableDistinctPopulation(BoundSelect plan)
+    private static (PopulationMode Mode, string? OpenName, string? OpenDetail) ClassifySingleTableDistinctPopulation(BoundSelect plan)
     {
         TableDefinition table = plan.Sources[0].Table;
         IndexDescriptorRules idxRules = FormatDescriptor.Jet4Family.IndexDescriptor;
@@ -6324,10 +6390,10 @@ internal static class SelectPopulationClassifier
                 hasAnyLeadingIndex = true;
                 if (pi.Columns.Count == 1 && pi.Unique(idxRules)) hasUniqueSingleColIndex = true;
             }
-            if (hasUniqueSingleColIndex) return (SelectCursor.PopulationMode.LazyChunk500, null, null);
-            if (hasAnyLeadingIndex) return (SelectCursor.PopulationMode.LazyRowByRow, null, null);
+            if (hasUniqueSingleColIndex) return (PopulationMode.LazyChunk500, null, null);
+            if (hasAnyLeadingIndex) return (PopulationMode.LazyRowByRow, null, null);
         }
-        return (SelectCursor.PopulationMode.CompleteAtOpen, null, null);
+        return (PopulationMode.CompleteAtOpen, null, null);
     }
 
     private static bool HasMatchingOrderIndex(IReadOnlyList<OrderKey> order, TableDefinition table)

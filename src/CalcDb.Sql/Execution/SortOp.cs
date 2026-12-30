@@ -862,6 +862,7 @@ public sealed unsafe class SortOp : IPhysicalOperator
         bool allEqualToFirst = true;
         int preFallbackSpilledRuns = 0;
         int preFallbackMergePasses = 0;
+        long preFallbackSpillWriteBytes = 0;
         Dictionary<int, NativeVariant[]>? sortRawKeyCache = null;
         Dictionary<int, bool[]>? sortRawKeyIsDt2 = null;
         Dictionary<int, bool[]>? sortRowPopulated = null;
@@ -1057,6 +1058,7 @@ public sealed unsafe class SortOp : IPhysicalOperator
                                 return null;
                             }
                         }
+                        preFallbackSpillWriteBytes += sorter.TotalSpillWriteBytes;
                         sorter.Dispose();
                         sorter = relationalSorter;
                         comparer = relationalComparer;
@@ -1143,16 +1145,26 @@ public sealed unsafe class SortOp : IPhysicalOperator
 
             int observedRuns = preFallbackSpilledRuns + Math.Max(spilledRunsBeforeFinish, sorter.SpilledRunCount);
             int observedMergePasses = preFallbackMergePasses + sorter.MergePassCount;
-            if (observedRuns > 0 || observedMergePasses > 0)
-            {
-                host.RecordSpill(PlanOperatorKind.Sort, Math.Max(1, observedRuns), host.GetSpillBudget().PeakOrdinaryUsedBytes);
-            }
+            long spillWriteBytes = preFallbackSpillWriteBytes + sorter.TotalSpillWriteBytes;
 
-            if (host.ExecutionOptions?.PlanTracker is { } sortTracker)
+            if (host.LivePlanTracker is { } sortTracker)
             {
-                int sortOp = host.ExecutionOptions.SortOperatorId;
+                int sortOp = host.ExecutionOptions?.PlanTracker is not null
+                    ? host.ExecutionOptions.SortOperatorId
+                    : host.ResolveOperatorId(PlanOperatorKind.Sort);
                 sortTracker.MarkOperatorExecuted(sortOp);
-                sortTracker.CountersFor(sortOp).RecordPeakOwnerBytes(host.GetSpillBudget().PeakOrdinaryUsedBytes);
+                if (sortTracker.TryGetCounters(sortOp, out PlanOperatorExecutionCounters? sortCounters))
+                {
+                    sortCounters!.RecordPeakOwnerBytes(host.GetSpillBudget().PeakOrdinaryUsedBytes);
+                    if (spillWriteBytes > 0)
+                    {
+                        sortCounters.AddTempWriteBytes(spillWriteBytes);
+                    }
+                    if (observedRuns > 0 || observedMergePasses > 0)
+                    {
+                        sortCounters.AddRunPartitionCount(Math.Max(1, observedRuns));
+                    }
+                }
                 if (observedRuns > 0 || observedMergePasses > 0)
                 {
                     sortTracker.RecordContinuation(
@@ -1162,18 +1174,19 @@ public sealed unsafe class SortOp : IPhysicalOperator
                         newSegmentId: $"sort-spilled-runs:{Math.Max(observedRuns, 1)}",
                         cause: "ordinary memory budget triggered external merge-sort run spill",
                         acceptedSemanticFrontier: rows.Count,
-                        retainedInputReceipt: $"runs={Math.Max(observedRuns, 1)},rows={rows.Count}");
+                        retainedInputReceipt: $"runs={Math.Max(observedRuns, 1)},rows={rows.Count},writeBytes={spillWriteBytes}");
                 }
                 if (observedMergePasses > 0)
                 {
+                    int maxFanIn = host.ExecutionOptions?.MaxMergeFanIn ?? 16;
                     sortTracker.RecordContinuation(
                         PlanContinuationEventKind.MergeFanInSelected,
                         sortOp,
                         oldSegmentId: $"sort-spilled-runs:{Math.Max(observedRuns, 1)}",
-                        newSegmentId: $"sort-merge-fanin:{host.ExecutionOptions.MaxMergeFanIn}",
+                        newSegmentId: $"sort-merge-fanin:{maxFanIn}",
                         cause: $"selected bounded merge fan-in across {observedMergePasses} pass(es)",
                         acceptedSemanticFrontier: rows.Count,
-                        retainedInputReceipt: $"passes={observedMergePasses},maxFanIn={host.ExecutionOptions.MaxMergeFanIn}");
+                        retainedInputReceipt: $"passes={observedMergePasses},maxFanIn={maxFanIn}");
                 }
             }
 

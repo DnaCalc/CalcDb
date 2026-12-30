@@ -24,7 +24,10 @@ public readonly record struct Family1PipelineInfo(
     bool UsesStreamAggregate = false,
     bool UsesTopNHeap = false,
     bool UsesJoin = false,
-    bool UsesDerivedScope = false);
+    bool UsesDerivedScope = false,
+    bool UsesSetOp = false,
+    bool UsesCrosstab = false,
+    bool UsesSubqueryApply = false);
 
 /// <summary>
 /// Compiles and instantiates live executable Family 1 + Family 2 <see cref="IPhysicalOperator"/> trees from an
@@ -309,6 +312,201 @@ public static class PhysicalPlanBuilder
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// Returns true if <paramref name="root"/> consists solely of Family 1, Family 2, Family 3, and Family 4 physical
+    /// operators (<c>SetOp</c>, <c>Crosstab</c>, <c>SubqueryApply</c>, <c>Values</c>, plus all Family 1–3 operators;
+    /// Master Plan §§5.3–5.4, Wave R8).
+    /// </summary>
+    public static bool IsFamily1To4PlanTree(PhysicalPlanNode root)
+    {
+        ArgumentNullException.ThrowIfNull(root);
+        switch (root.Kind)
+        {
+            case PhysicalOperatorKind.TableScan:
+            case PhysicalOperatorKind.IndexSeek:
+            case PhysicalOperatorKind.MultiIndexSeek:
+            case PhysicalOperatorKind.CoveringIndexScan:
+            case PhysicalOperatorKind.IndexOnlyExtrema:
+            case PhysicalOperatorKind.Values:
+                return root.Children.IsDefaultOrEmpty;
+
+            case PhysicalOperatorKind.DerivedScope:
+                return !root.Children.IsDefaultOrEmpty && root.Children.Length == 1;
+
+            case PhysicalOperatorKind.SetOp:
+                if (root.Children.IsDefaultOrEmpty)
+                {
+                    return false;
+                }
+                for (int i = 0; i < root.Children.Length; i++)
+                {
+                    if (!IsFamily1To4PlanTree(root.Children[i]))
+                    {
+                        return false;
+                    }
+                }
+                return true;
+
+            case PhysicalOperatorKind.Crosstab:
+                return !root.Children.IsDefaultOrEmpty
+                    && root.Children.Length == 1
+                    && IsFamily1To4PlanTree(root.Children[0]);
+
+            case PhysicalOperatorKind.SubqueryApply:
+                return !root.Children.IsDefaultOrEmpty
+                    && root.Children.Length == 2
+                    && IsFamily1To4PlanTree(root.Children[0])
+                    && IsFamily1To4PlanTree(root.Children[1]);
+
+            case PhysicalOperatorKind.Filter:
+            case PhysicalOperatorKind.Project:
+            case PhysicalOperatorKind.ComplexUnnest:
+            case PhysicalOperatorKind.Sort:
+            case PhysicalOperatorKind.TopNHeap:
+            case PhysicalOperatorKind.Distinct:
+            case PhysicalOperatorKind.Aggregate:
+                return !root.Children.IsDefaultOrEmpty
+                    && root.Children.Length == 1
+                    && IsFamily1To4PlanTree(root.Children[0]);
+
+            case PhysicalOperatorKind.NestedLoopJoin:
+            case PhysicalOperatorKind.IndexedNestedLoopJoin:
+            case PhysicalOperatorKind.GraceHashJoin:
+            case PhysicalOperatorKind.MergeJoin:
+                return !root.Children.IsDefaultOrEmpty
+                    && root.Children.Length == 2
+                    && IsFamily1To4PlanTree(root.Children[0])
+                    && IsFamily1To4PlanTree(root.Children[1]);
+
+            default:
+                return false;
+        }
+    }
+
+    /// <summary>
+    /// Attempts to instantiate a live <see cref="IPhysicalOperator"/> tree from a Family 1, Family 2, Family 3, or
+    /// Family 4 <see cref="PhysicalPlanNode"/> (<see cref="SetOp"/>, <see cref="CrosstabOp"/>,
+    /// <see cref="SubqueryApplyOp"/>; Wave R8).
+    /// </summary>
+    public static bool TryBuildFamily1To4(
+        PhysicalPlanNode root,
+        BoundSelect bound,
+        ISqlDatabase database,
+        out IPhysicalOperator? operatorRoot,
+        out Family1PipelineInfo info,
+        RowReader? sharedReader = null,
+        int?[]? effectiveFieldTypes = null,
+        bool includeProjectOp = true)
+    {
+        ArgumentNullException.ThrowIfNull(root);
+        ArgumentNullException.ThrowIfNull(bound);
+        ArgumentNullException.ThrowIfNull(database);
+
+        if (IsFamily1To3PlanTree(root)
+            && TryBuildFamily1To3(root, bound, database, out operatorRoot, out info, sharedReader, effectiveFieldTypes, includeProjectOp))
+        {
+            return true;
+        }
+
+        operatorRoot = null;
+        info = default;
+        if (!IsFamily1To4PlanTree(root))
+        {
+            return false;
+        }
+
+        // UNION / UNION ALL (SetOp at root or beneath Sort/Top/Project)
+        if (bound.IsUnion && FindNodeKind(root, PhysicalOperatorKind.SetOp) is { } setNode)
+        {
+            operatorRoot = new SetOp(setNode, bound);
+            info = new Family1PipelineInfo(
+                LeafKind: PhysicalOperatorKind.SetOp,
+                UsesIndexSeek: false,
+                UsesCoveringIndexScan: false,
+                UsesIndexOnlyExtrema: false,
+                UsesComplexUnnest: false,
+                MaterializesOutputRows: true,
+                PhysicalIndexNumber: null,
+                SourceTableName: setNode.SourceName,
+                UsesSetOp: true);
+            return true;
+        }
+
+        // TRANSFORM ... PIVOT (Crosstab at root or beneath Sort/Project)
+        if (bound.IsCrosstab && FindNodeKind(root, PhysicalOperatorKind.Crosstab) is { } xtabNode)
+        {
+            operatorRoot = new CrosstabOp(xtabNode, bound);
+            info = new Family1PipelineInfo(
+                LeafKind: PhysicalOperatorKind.Crosstab,
+                UsesIndexSeek: false,
+                UsesCoveringIndexScan: false,
+                UsesIndexOnlyExtrema: false,
+                UsesComplexUnnest: false,
+                MaterializesOutputRows: true,
+                PhysicalIndexNumber: null,
+                SourceTableName: xtabNode.SourceName,
+                UsesCrosstab: true);
+            return true;
+        }
+
+        // Single-table plan containing SubqueryApply
+        if (bound.Sources.Count == 1
+            && bound.Sources[0].Subquery is null
+            && bound.Sources[0].Table is { } table
+            && bound.Subqueries.Count > 0)
+        {
+            var state = new BuildState { LeafKind = PhysicalOperatorKind.TableScan };
+            IPhysicalOperator? built = BuildNode(
+                root,
+                bound,
+                table,
+                sharedReader,
+                effectiveFieldTypes,
+                includeProjectOp,
+                allowFamily2: true,
+                ref state);
+            if (built is not null)
+            {
+                operatorRoot = built;
+                info = new Family1PipelineInfo(
+                    LeafKind: state.LeafKind,
+                    UsesIndexSeek: state.UsesIndexSeek,
+                    UsesCoveringIndexScan: state.UsesCovering,
+                    UsesIndexOnlyExtrema: state.UsesExtrema,
+                    UsesComplexUnnest: state.HasComplexUnnest,
+                    MaterializesOutputRows: state.ChildMaterializesValues || (includeProjectOp && root.Kind == PhysicalOperatorKind.Project),
+                    PhysicalIndexNumber: state.PhysIdxNum,
+                    SourceTableName: bound.Sources[0].TableName,
+                    UsesStreamDistinct: state.UsesStreamDistinct,
+                    UsesStreamAggregate: state.UsesStreamAggregate,
+                    UsesTopNHeap: state.UsesTopNHeap,
+                    UsesSubqueryApply: state.UsesSubqueryApply);
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static PhysicalPlanNode? FindNodeKind(PhysicalPlanNode node, PhysicalOperatorKind kind)
+    {
+        if (node.Kind == kind)
+        {
+            return node;
+        }
+        if (!node.Children.IsDefaultOrEmpty)
+        {
+            for (int i = 0; i < node.Children.Length; i++)
+            {
+                if (FindNodeKind(node.Children[i], kind) is { } found)
+                {
+                    return found;
+                }
+            }
+        }
+        return null;
     }
 
     /// <summary>
@@ -942,6 +1140,7 @@ public static class PhysicalPlanBuilder
         public bool UsesStreamDistinct;
         public bool UsesStreamAggregate;
         public bool UsesTopNHeap;
+        public bool UsesSubqueryApply;
     }
 
     private static bool TryBuildCore(
@@ -1518,6 +1717,35 @@ public static class PhysicalPlanBuilder
                     childMaterializesValues: state.ChildMaterializesValues,
                     materializedWidth: state.MaterializedWidth,
                     coveringPhysicalToSlot: topCovering);
+            }
+
+            case PhysicalOperatorKind.SubqueryApply:
+            {
+                if (node.Children.IsDefaultOrEmpty
+                    || node.Children.Length < 1
+                    || node.SubqueryIndex < 0
+                    || node.SubqueryIndex >= bound.Subqueries.Count)
+                {
+                    return null;
+                }
+                IPhysicalOperator? child = BuildNode(
+                    node.Children[0], bound, table, sharedReader, effectiveFieldTypes, includeProjectOp, allowFamily2, ref state);
+                if (child is null)
+                {
+                    return null;
+                }
+                state.UsesSubqueryApply = true;
+                BoundSubquery sub = bound.Subqueries[node.SubqueryIndex];
+                bool filterByExists = sub.Kind == SubqueryKind.Exists
+                    && node.SubqueryIsTopLevelWhereConjunct
+                    && !node.SubqueryIsNegated;
+                return new SubqueryApplyOp(
+                    node,
+                    child,
+                    sub,
+                    outerTable: table,
+                    sharedOuterReader: sharedReader,
+                    filterByExistsResult: filterByExists);
             }
 
             default:

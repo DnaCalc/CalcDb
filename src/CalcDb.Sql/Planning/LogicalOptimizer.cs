@@ -1632,7 +1632,63 @@ public static class LogicalOptimizer
                 return j with { Left = newLeft, Right = newRight };
             }
             case LogicalDerivedScope d:
-                return d with { Child = PruneProjectionsAndScanColumns(d.Child, d.InnerBoundSelect, decisions, seenKeys) };
+            {
+                LogicalNode innerChild = d.Child;
+                if (d.SourceSlot >= 0
+                    && d.SourceSlot < bound.Sources.Count
+                    && bound.Sources[d.SourceSlot].ReferencedColumns is { } refCols
+                    && innerChild is LogicalProject innerProj)
+                {
+                    var updated = ImmutableArray.CreateBuilder<LogicalProjection>(innerProj.Projections.Length);
+                    bool changed = false;
+                    for (int i = 0; i < innerProj.Projections.Length; i++)
+                    {
+                        LogicalProjection lp = innerProj.Projections[i];
+                        bool isReferenced = i < refCols.Length ? refCols[i] : true;
+                        if (!isReferenced && !lp.IsPruned)
+                        {
+                            if (lp.Effect != EffectClass.PureTotal)
+                            {
+                                RecordDecisionOnce(
+                                    decisions,
+                                    seenKeys,
+                                    $"prune-derived-effect:{innerProj.NodeId}:{lp.OutputIndex}",
+                                    new RewriteDecision(
+                                        RewriteRuleId.PruneDisplayedExpression,
+                                        innerProj.NodeId,
+                                        Admitted: false,
+                                        RewriteIneligibilityReason.EffectfulDemand,
+                                        $"Preserved unreferenced derived projection '{lp.Name}' due to {lp.Effect} effect class."));
+                                updated.Add(lp);
+                            }
+                            else
+                            {
+                                RecordDecisionOnce(
+                                    decisions,
+                                    seenKeys,
+                                    $"prune-derived-pure:{innerProj.NodeId}:{lp.OutputIndex}",
+                                    new RewriteDecision(
+                                        RewriteRuleId.PruneDisplayedExpression,
+                                        innerProj.NodeId,
+                                        Admitted: true,
+                                        RewriteIneligibilityReason.None,
+                                        $"Pruned unreferenced pure derived projection '{lp.Name}'."));
+                                updated.Add(lp with { IsPruned = true });
+                                changed = true;
+                            }
+                        }
+                        else
+                        {
+                            updated.Add(lp);
+                        }
+                    }
+                    if (changed)
+                    {
+                        innerChild = innerProj with { Projections = updated.ToImmutable() };
+                    }
+                }
+                return d with { Child = PruneProjectionsAndScanColumns(innerChild, d.InnerBoundSelect, decisions, seenKeys) };
+            }
             case LogicalAggregate a:
                 return a with { Child = ApplyScanColumnPruning(a.Child, bound, requiredBySlot, decisions, seenKeys) };
             case LogicalDistinct dist:

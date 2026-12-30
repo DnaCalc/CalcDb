@@ -474,14 +474,14 @@ public sealed unsafe class Wave192R104DdlFkFieldTypeAndMdbInteriorTests
             AssertBindNotModelled(db, "SELECT ID, IIf(ID = 1, Bin16, G) AS Bad FROM FT", "NotModelled.FieldType");
             AssertBindNotModelled(db, "SELECT ID, IIf(IsNull(Bin16), Bin16, Null) AS Bad FROM FT", "NotModelled.FieldType");
 
-            // Specialization planner must NOT emit a specialized executor for ConditionalPlan projections (Gate 4 #1).
+            // Live W-14B planner must NOT emit a covering-only index scan for ConditionalPlan projections (Gate 4 #1).
             using (BoundSelect specPlan = Prepare(db, "SELECT ID, IIf(ID = 1, G, Null) AS IG FROM FT ORDER BY ID"))
             {
-                SpecializedPlanInstallation specInst = SqlSpecializationPlanner.Install(specPlan, db);
-                Assert.False(specInst.UseWorkerPreparation);
-                Assert.Null(specInst.SortOmission);
+                (CalcDb.Sql.Planning.PhysicalPlan phys, _) = SelectCursor.ExplainPlan(specPlan, db, ResultKind.Snapshot);
+                Assert.DoesNotContain(phys.EnumerateNodes(), static n => n.Kind == CalcDb.Sql.Planning.PhysicalOperatorKind.CoveringIndexScan);
                 using SelectCursor specCur = SelectCursor.Open(specPlan, db, ResultKind.Snapshot, [], new SqlExecutionOptions(), out SqlFailure? specFail)!;
                 Assert.Null(specFail);
+                Assert.False(specCur.ExecutedCoveringIndexScan);
                 Assert.Equal("{guid {11111111-2222-3333-4444-555555555555}}", ReadBstr(specCur, 1));
             }
 

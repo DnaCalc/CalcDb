@@ -216,7 +216,7 @@ internal sealed class OperatorExpressionRow(PhysicalExecutionContext context) : 
     public EvalCell GroupSlot(int index) => TupleColumn(index);
 
     public bool EvaluateSubquery(int subqueryId, in NativeVariant leftOperand, out NativeVariant result, out ExpressionFailure? failure) =>
-        SelectCursor.EvaluateSubquery(context.BoundSelect.Subqueries[subqueryId], this, context.Parameters, context.Database, leftOperand, out result, out failure);
+        SubqueryApplyOp.EvaluateSubquery(context.BoundSelect.Subqueries[subqueryId], this, context.Parameters, context.Database, leftOperand, out result, out failure);
 
     public bool EvaluateDomain(DomainFunction function, ReadOnlySpan<NativeVariant> args, int site, out NativeVariant result, out ExpressionFailure? failure) =>
         DomainEvaluator.Evaluate(context.Database, function, args, site, out result, out failure, context.BoundSelect.HostContext, context.BoundSelect.Ansi92Like);
@@ -278,8 +278,8 @@ public sealed class FilterOp : IPhysicalOperator
         _evaluator = _predicateProgram.CreateEvaluator();
         _evalRow = new OperatorExpressionRow(context);
 
-        // Open a base-table RowReader only when the predicate actually reads base table fields and no shared reader was supplied.
-        if (_predicateProgram.Fields.Count > 0)
+        // Open a base-table RowReader when the predicate reads base fields or evaluates correlated subqueries.
+        if (_predicateProgram.Fields.Count > 0 || _predicateProgram.UsesSubqueries)
         {
             if (_externalReader is not null)
             {

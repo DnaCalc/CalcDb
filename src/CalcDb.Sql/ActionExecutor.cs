@@ -3759,7 +3759,7 @@ public static unsafe class ActionExecutor
                 failure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.Subquery", "subquery in this action context");
                 return false;
             }
-            return SelectCursor.EvaluateSubquery(subqueries[subqueryId], this, parameters, database, leftOperand, out result, out failure);
+            return CalcDb.Sql.Execution.SubqueryApplyOp.EvaluateSubquery(subqueries[subqueryId], this, parameters, database, leftOperand, out result, out failure);
         }
 
         public bool EvaluateDomain(DomainFunction function, ReadOnlySpan<NativeVariant> args, int site, out NativeVariant result, out ExpressionFailure? failure) =>
@@ -3808,7 +3808,7 @@ public static unsafe class ActionExecutor
         public NativeVariant Slot(int slot) => _inner.Slot(slot);
 
         public bool EvaluateSubquery(int subqueryId, in NativeVariant leftOperand, out NativeVariant result, out ExpressionFailure? failure) =>
-            SelectCursor.EvaluateSubquery(subqueries[subqueryId], this, paramValues, database, leftOperand, out result, out failure);
+            CalcDb.Sql.Execution.SubqueryApplyOp.EvaluateSubquery(subqueries[subqueryId], this, paramValues, database, leftOperand, out result, out failure);
 
         public bool EvaluateDomain(DomainFunction function, ReadOnlySpan<NativeVariant> args, int site, out NativeVariant result, out ExpressionFailure? failure) =>
             _inner.EvaluateDomain(function, args, site, out result, out failure);

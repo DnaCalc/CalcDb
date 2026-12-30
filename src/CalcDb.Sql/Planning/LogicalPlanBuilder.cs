@@ -234,6 +234,13 @@ public static class LogicalPlanBuilder
             EffectClass colEff = SemanticContractClassifier.ClassifyExpression(rc.Program, rc.Root, bound.Sources, parameters: bound.Parameters);
             projEffect = SemanticContract.Combine(projEffect, colEff);
             ImmutableHashSet<LogicalColumnRef> cols = CollectBoundColumns(rc.Program, bound.Sources);
+            if (rc.ConditionalPlan is { } cp)
+            {
+                if (cp.Condition is not null) cols = cols.Union(CollectBoundColumns(cp.Condition, bound.Sources));
+                if (cp.IsNullTarget is not null) cols = cols.Union(CollectBoundColumns(cp.IsNullTarget, bound.Sources));
+                if (cp.TrueBranch is not null) cols = cols.Union(CollectBoundColumns(cp.TrueBranch, bound.Sources));
+                if (cp.FalseBranch is not null) cols = cols.Union(CollectBoundColumns(cp.FalseBranch, bound.Sources));
+            }
             if (rc.SourceColumn is { } sc)
             {
                 cols = cols.Add(new LogicalColumnRef(sc.SourceIndex, sc.Column.Ordinal, sc.Column.PhysicalNumber, sc.Column.Name, sc.Column.TypeCode));

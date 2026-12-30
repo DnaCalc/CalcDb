@@ -465,6 +465,8 @@ public sealed class SpillableAggregateStore : IDisposable
 
     public int SpilledRunCount => _runs.Count;
 
+    public long TotalSpillWriteBytes { get; private set; }
+
     public int EvictionCount { get; private set; }
 
     public int ReloadCount { get; private set; }
@@ -888,6 +890,7 @@ public sealed class SpillableAggregateStore : IDisposable
         }
 
         manifest.Publish((ulong)toEvict.Count, payloadStart, payloadEnd, payloadCrc);
+        TotalSpillWriteBytes += checked((long)payloadEnd);
         _runs.Add(manifest);
         _runDirLeases.Add(dirLease);
         EvictionCount++;

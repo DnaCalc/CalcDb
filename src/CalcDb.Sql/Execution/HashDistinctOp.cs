@@ -897,16 +897,27 @@ public sealed class HashDistinctOp : IPhysicalOperator
         {
             return null;
         }
-        if (distinct.SpilledToContinuation)
+        long spillWriteBytes = distinct.TotalSpillWriteBytes;
+        int spillRuns = Math.Max(distinct.SpilledRunCount, distinct.SpilledToContinuation ? 1 : 0);
+        if (host.LivePlanTracker is { } hashTracker)
         {
-            host.RecordSpill(PlanOperatorKind.HashDistinct, 1, host.GetSpillBudget().PeakOrdinaryUsedBytes);
-        }
-        if (host.ExecutionOptions?.PlanTracker is { } hashTracker)
-        {
-            int hashOp = host.ExecutionOptions.HashOperatorId;
+            int hashOp = host.ExecutionOptions?.PlanTracker is not null
+                ? host.ExecutionOptions.HashOperatorId
+                : host.ResolveOperatorId(PlanOperatorKind.HashDistinct);
             hashTracker.MarkOperatorExecuted(hashOp);
-            hashTracker.CountersFor(hashOp).AddComparisonHashProbes(roots.Count + distinct.HashCollisionCount);
-            hashTracker.CountersFor(hashOp).RecordPeakOwnerBytes(host.GetSpillBudget().PeakOrdinaryUsedBytes);
+            if (hashTracker.TryGetCounters(hashOp, out PlanOperatorExecutionCounters? hashCounters))
+            {
+                hashCounters!.AddComparisonHashProbes(roots.Count + distinct.HashCollisionCount);
+                hashCounters.RecordPeakOwnerBytes(host.GetSpillBudget().PeakOrdinaryUsedBytes);
+                if (spillWriteBytes > 0)
+                {
+                    hashCounters.AddTempWriteBytes(spillWriteBytes);
+                }
+                if (distinct.SpilledToContinuation)
+                {
+                    hashCounters.AddRunPartitionCount(spillRuns);
+                }
+            }
             if (distinct.SpilledToContinuation)
             {
                 hashTracker.RecordContinuation(
@@ -916,7 +927,7 @@ public sealed class HashDistinctOp : IPhysicalOperator
                     newSegmentId: "hash-distinct-ordered-spill",
                     cause: "hash table exceeded ordinary budget or directory cap and transferred to ordered spill continuation",
                     acceptedSemanticFrontier: roots.Count,
-                    retainedInputReceipt: $"collisions={distinct.HashCollisionCount},rehashes={distinct.RehashCount}");
+                    retainedInputReceipt: $"runs={spillRuns},collisions={distinct.HashCollisionCount},rehashes={distinct.RehashCount},writeBytes={spillWriteBytes}");
             }
         }
         using (cursor!)

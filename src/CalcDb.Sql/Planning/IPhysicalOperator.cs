@@ -205,21 +205,10 @@ public sealed class PhysicalExecutionContext
 
     public void MarkOperatorExecuted(int operatorId) => Tracker?.MarkOperatorExecuted(operatorId);
 
-    public PlanOperatorExecutionCounters? TryCounters(int operatorId)
-    {
-        if (Tracker is null)
-        {
-            return null;
-        }
-        try
-        {
-            return Tracker.CountersFor(operatorId);
-        }
-        catch (ArgumentOutOfRangeException)
-        {
-            return null;
-        }
-    }
+    public PlanOperatorExecutionCounters? TryCounters(int operatorId) =>
+        Tracker is not null && Tracker.TryGetCounters(operatorId, out PlanOperatorExecutionCounters? counters)
+            ? counters
+            : null;
 }
 
 /// <summary>

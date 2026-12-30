@@ -71,6 +71,8 @@ internal interface IFamily2ExecutionHost : IExpressionRow
     void ClampUndecidedRuns(int limit);
     void RemoveUndecidedRunsFrom(int start);
     void RecordSpill(PlanOperatorKind kind, long runPartitionCount, long peakOwnerBytes);
+    PlanExecutionTracker? LivePlanTracker { get; }
+    int ResolveOperatorId(PlanOperatorKind kind);
 
     List<RowId>? ScanAll(int sourceSlot, out SqlFailure? failure);
     bool? WhereCurrent(out SqlFailure? failure);

@@ -1170,6 +1170,7 @@ public sealed class HashAggregateOp : IPhysicalOperator
         int preFallbackSpilledRuns = 0;
         int preFallbackEvictions = 0;
         int preFallbackReloads = 0;
+        long preFallbackSpillWriteBytes = 0;
         Func<ExpressionFailure, SqlFailure> mapFail = host.At;
         bool isDerivedOrSubquery = host.IsDerivedTable || host.IsSubquery;
         List<NativeVariant> slots = host.Slots;
@@ -1237,6 +1238,7 @@ public sealed class HashAggregateOp : IPhysicalOperator
                             Family2ExecutionHelpers.ClearProbe(probe, keys);
                             return null;
                         }
+                        preFallbackSpillWriteBytes += store.TotalSpillWriteBytes;
                         store.Dispose();
                         store = relationalStore;
                         comparer = relationalComparer;
@@ -1321,18 +1323,25 @@ public sealed class HashAggregateOp : IPhysicalOperator
             int totalRuns = preFallbackSpilledRuns + store.SpilledRunCount;
             int totalEvictions = preFallbackEvictions + store.EvictionCount;
             int totalReloads = preFallbackReloads + store.ReloadCount;
-            if (totalRuns > 0 || totalEvictions > 0)
+            long spillWriteBytes = preFallbackSpillWriteBytes + store.TotalSpillWriteBytes;
+            if (host.LivePlanTracker is { } aggTracker)
             {
-                host.RecordSpill(
-                    PlanOperatorKind.HashAggregate,
-                    Math.Max(1, Math.Max(totalRuns, totalEvictions)),
-                    host.GetSpillBudget().PeakOrdinaryUsedBytes);
-            }
-            if (host.ExecutionOptions?.PlanTracker is { } aggTracker)
-            {
-                int aggOp = host.ExecutionOptions.HashOperatorId;
+                int aggOp = host.ExecutionOptions?.PlanTracker is not null
+                    ? host.ExecutionOptions.HashOperatorId
+                    : host.ResolveOperatorId(PlanOperatorKind.HashAggregate);
                 aggTracker.MarkOperatorExecuted(aggOp);
-                aggTracker.CountersFor(aggOp).RecordPeakOwnerBytes(host.GetSpillBudget().PeakOrdinaryUsedBytes);
+                if (aggTracker.TryGetCounters(aggOp, out PlanOperatorExecutionCounters? aggCounters))
+                {
+                    aggCounters!.RecordPeakOwnerBytes(host.GetSpillBudget().PeakOrdinaryUsedBytes);
+                    if (spillWriteBytes > 0)
+                    {
+                        aggCounters.AddTempWriteBytes(spillWriteBytes);
+                    }
+                    if (totalRuns > 0 || totalEvictions > 0)
+                    {
+                        aggCounters.AddRunPartitionCount(Math.Max(1, Math.Max(totalRuns, totalEvictions)));
+                    }
+                }
                 if (totalRuns > 0 || totalEvictions > 0)
                 {
                     aggTracker.RecordContinuation(
@@ -1342,7 +1351,7 @@ public sealed class HashAggregateOp : IPhysicalOperator
                         newSegmentId: $"aggregate-spilled-runs:{totalRuns}",
                         cause: $"aggregate store evicted {totalEvictions} batch(es) to temporary runs",
                         acceptedSemanticFrontier: roots.Count,
-                        retainedInputReceipt: $"runs={totalRuns},evictions={totalEvictions},reloads={totalReloads}");
+                        retainedInputReceipt: $"runs={totalRuns},evictions={totalEvictions},reloads={totalReloads},writeBytes={spillWriteBytes}");
                 }
             }
             return rows;

@@ -217,7 +217,7 @@ public sealed class ProjectOp : IPhysicalOperator
                     _conditionalEvaluators[i] = new SelectProjectionCoercer.ConditionalEvaluators(condPlan);
                     needsBaseReader = true;
                 }
-                else if (_projectionPrograms[i].Fields.Count > 0)
+                else if (_projectionPrograms[i].Fields.Count > 0 || _projectionPrograms[i].UsesSubqueries)
                 {
                     needsBaseReader = true;
                 }

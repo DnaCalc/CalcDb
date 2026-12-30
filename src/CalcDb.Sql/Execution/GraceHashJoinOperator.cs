@@ -211,7 +211,7 @@ public sealed class GraceHashJoinOperator : IPhysicalOperator
             options: opts,
             nullAwareAnti: _nullAwareAnti,
             tracker: opts?.PlanTracker ?? context.Tracker,
-            operatorId: opts?.HashOperatorId ?? Metadata.OperatorId,
+            operatorId: opts?.PlanTracker is not null ? opts.HashOperatorId : Metadata.OperatorId,
             cancellation: context.CancellationToken);
 
         // Build phase: drain ONLY the smaller build input into GraceHashJoinOp (spilling cleanly to 64 KiB partitions on overflow).

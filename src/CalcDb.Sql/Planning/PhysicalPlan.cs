@@ -192,7 +192,10 @@ public sealed record PhysicalPlanNode(
     ImmutableArray<int> OutputSlots = default,
     ImmutableArray<PhysicalEquiJoinKey> EquiJoinKeys = default,
     bool BuildRight = true,
-    bool HasResidualJoinPredicates = false)
+    bool HasResidualJoinPredicates = false,
+    int SubqueryIndex = -1,
+    bool SubqueryIsTopLevelWhereConjunct = false,
+    bool SubqueryIsNegated = false)
 {
     public string FormatPlan()
     {

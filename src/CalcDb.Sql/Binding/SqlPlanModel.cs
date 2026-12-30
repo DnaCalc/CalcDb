@@ -2034,20 +2034,24 @@ public sealed partial class BoundSelect : IDisposable
 
     internal void SetGrouped() => Grouped = true;
 
-    private sealed record CachedFamily1PlanEntry(ResultKind Kind, long SchemaGen, int CardBucket, Planning.PhysicalPlan Plan);
+    private sealed record CachedPhysicalPlanEntry(ResultKind Kind, CalcDb.Sql.Specialization.WorkloadFamily WorkloadFamily, long SchemaGen, int CardBucket, Planning.PhysicalPlan Plan);
 
-    private CachedFamily1PlanEntry? _cachedFamily1Plan;
+    private CachedPhysicalPlanEntry? _cachedPhysicalPlan;
 
-    internal Planning.PhysicalPlan? TryGetCachedFamily1Plan(ResultKind kind, long schemaGen, int cardBucket)
+    internal Planning.PhysicalPlan? TryGetCachedPhysicalPlan(ResultKind kind, CalcDb.Sql.Specialization.WorkloadFamily workloadFamily, long schemaGen, int cardBucket)
     {
-        CachedFamily1PlanEntry? cached = Volatile.Read(ref _cachedFamily1Plan);
-        return cached is not null && cached.Kind == kind && cached.SchemaGen == schemaGen && cached.CardBucket == cardBucket
+        CachedPhysicalPlanEntry? cached = Volatile.Read(ref _cachedPhysicalPlan);
+        return cached is not null
+            && cached.Kind == kind
+            && cached.WorkloadFamily == workloadFamily
+            && cached.SchemaGen == schemaGen
+            && cached.CardBucket == cardBucket
             ? cached.Plan
             : null;
     }
 
-    internal void SetCachedFamily1Plan(ResultKind kind, long schemaGen, int cardBucket, Planning.PhysicalPlan plan) =>
-        Volatile.Write(ref _cachedFamily1Plan, new CachedFamily1PlanEntry(kind, schemaGen, cardBucket, plan));
+    internal void SetCachedPhysicalPlan(ResultKind kind, CalcDb.Sql.Specialization.WorkloadFamily workloadFamily, long schemaGen, int cardBucket, Planning.PhysicalPlan plan) =>
+        Volatile.Write(ref _cachedPhysicalPlan, new CachedPhysicalPlanEntry(kind, workloadFamily, schemaGen, cardBucket, plan));
 
 
     internal sealed class DomainPlan(
