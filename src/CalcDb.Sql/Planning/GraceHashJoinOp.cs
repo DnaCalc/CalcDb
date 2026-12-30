@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Binary;
 
 using CalcDb.Expressions;
@@ -83,11 +84,15 @@ public sealed unsafe class GraceHashJoinOp : IDisposable
 
     private sealed class PartitionStream : IDisposable
     {
+        internal const int IoBufferSize = 64 * 1024; // 65536 bytes (Perf-5 / H-2)
+
         public readonly TempFileOwner Owner;
         public ulong ByteLength;
         public ulong BytesRead;
         public long RecordCount;
-        private readonly List<byte> _writeBuffer = new(4096);
+        private ulong _flushedLength;
+        private byte[]? _writeBuf;
+        private int _writePos;
         private bool _disposed;
 
         public PartitionStream(TempFileOwner owner) => Owner = owner;
@@ -102,32 +107,126 @@ public sealed unsafe class GraceHashJoinOp : IDisposable
             CancellationToken cancellation = default)
         {
             failure = null;
-            int totalCells = keys.Length + payload.Length;
-            var combined = new NativeVariant[totalCells];
-            keys.CopyTo(combined.AsSpan(0, keys.Length));
-            payload.CopyTo(combined.AsSpan(keys.Length, payload.Length));
+            if (cancellation.IsCancellationRequested)
+            {
+                failure = SqlFailure.Canceled(SqlPhase.Open);
+                return false;
+            }
 
-            _writeBuffer.Clear();
-            if (!TempRecordCodec.TryEncode(
-                combined,
+            _writeBuf ??= ArrayPool<byte>.Shared.Rent(IoBufferSize);
+            int remaining = IoBufferSize - _writePos;
+            if (TempRecordCodec.TryEncode(
+                keys,
+                payload,
                 orderToken,
                 provenanceHandle,
                 JoinRecordKeyDescriptorId,
                 flags: 0,
-                _writeBuffer,
+                _writeBuf.AsSpan(_writePos, remaining),
+                out int written,
+                out bool bufferTooSmall,
                 out failure,
                 cancellation: cancellation))
+            {
+                _writePos += written;
+                ByteLength += (ulong)written;
+                RecordCount++;
+                return true;
+            }
+
+            if (!bufferTooSmall)
             {
                 return false;
             }
 
-            byte[] frameBytes = _writeBuffer.ToArray();
-            if (!TempStoreIo.TryWriteExact(store, Owner, ByteLength, frameBytes, cancellation, out failure))
+            // Record did not fit in remaining buffer tail: flush currently buffered bytes as one chunk first.
+            if (_writePos > 0 && !TryFlushBufferedWrites(store, cancellation, out failure))
             {
                 return false;
             }
-            ByteLength += (ulong)frameBytes.Length;
-            RecordCount++;
+
+            if (written <= IoBufferSize)
+            {
+                if (!TempRecordCodec.TryEncode(
+                    keys,
+                    payload,
+                    orderToken,
+                    provenanceHandle,
+                    JoinRecordKeyDescriptorId,
+                    flags: 0,
+                    _writeBuf.AsSpan(0, IoBufferSize),
+                    out written,
+                    out _,
+                    out failure,
+                    cancellation: cancellation))
+                {
+                    return false;
+                }
+                _writePos = written;
+                ByteLength += (ulong)written;
+                RecordCount++;
+                return true;
+            }
+
+            // Oversized record (> 64 KiB): encode directly into a pooled oversized buffer and write through.
+            byte[] oversized = ArrayPool<byte>.Shared.Rent(written);
+            try
+            {
+                if (!TempRecordCodec.TryEncode(
+                    keys,
+                    payload,
+                    orderToken,
+                    provenanceHandle,
+                    JoinRecordKeyDescriptorId,
+                    flags: 0,
+                    oversized.AsSpan(0, written),
+                    out int encodedLen,
+                    out _,
+                    out failure,
+                    cancellation: cancellation))
+                {
+                    return false;
+                }
+                if (!TempStoreIo.TryWriteExact(store, Owner, _flushedLength, oversized.AsMemory(0, encodedLen), cancellation, out failure))
+                {
+                    return false;
+                }
+                _flushedLength += (ulong)encodedLen;
+                ByteLength += (ulong)encodedLen;
+                RecordCount++;
+                return true;
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(oversized, clearArray: false);
+            }
+        }
+
+        /// <summary>Flushes any trailing buffered write bytes and returns the pooled 64 KiB write buffer.</summary>
+        public bool TrySealForRead(ISqlTempStore store, CancellationToken cancellation, out SqlFailure? failure)
+        {
+            failure = null;
+            if (_writePos > 0 && !TryFlushBufferedWrites(store, cancellation, out failure))
+            {
+                return false;
+            }
+            ReturnWriteBuffer();
+            return true;
+        }
+
+        private bool TryFlushBufferedWrites(ISqlTempStore store, CancellationToken cancellation, out SqlFailure? failure)
+        {
+            failure = null;
+            if (_writePos == 0 || _writeBuf is null)
+            {
+                return true;
+            }
+            if (!TempStoreIo.TryWriteExact(store, Owner, _flushedLength, _writeBuf.AsMemory(0, _writePos), cancellation, out failure))
+            {
+                return false;
+            }
+            _flushedLength += (ulong)_writePos;
+            _writePos = 0;
             return true;
         }
 
@@ -154,93 +253,213 @@ public sealed unsafe class GraceHashJoinOp : IDisposable
             {
                 return true;
             }
-
-            int expectedCells = keyCount + payloadCount;
-            byte[] headerBuf = new byte[TempRecordCodec.HeaderBytes];
-            ulong offset = 0;
-
-            while (offset < ByteLength)
+            if (!TrySealForRead(store, cancellation, out failure))
             {
-                if (shouldStop is not null && shouldStop())
-                {
-                    return true;
-                }
-                if (cancellation.IsCancellationRequested)
-                {
-                    failure = SqlFailure.Canceled(SqlPhase.Open);
-                    return false;
-                }
-                if (!TempStoreIo.TryReadExact(store, Owner, offset, headerBuf, cancellation, out failure))
-                {
-                    return false;
-                }
-                uint totalLen = BinaryPrimitives.ReadUInt32LittleEndian(headerBuf);
-                if (totalLen < TempRecordCodec.HeaderBytes || offset + totalLen > ByteLength)
-                {
-                    failure = SqlFailure.TempWork(SqlPhase.Open, "TempWork.CorruptJoinPartition", $"Invalid join partition frame length {totalLen} at offset {offset}.");
-                    return false;
-                }
-                byte[] frame = new byte[totalLen];
-                headerBuf.CopyTo(frame, 0);
-                if (totalLen > TempRecordCodec.HeaderBytes)
-                {
-                    if (!TempStoreIo.TryReadExact(
-                        store,
-                        Owner,
-                        offset + TempRecordCodec.HeaderBytes,
-                        frame.AsMemory(TempRecordCodec.HeaderBytes),
-                        cancellation,
-                        out failure))
-                    {
-                        return false;
-                    }
-                }
-                BytesRead += totalLen;
-
-                if (!TempRecordCodec.TryDecode(
-                    frame,
-                    out TempRecordHeader hdr,
-                    out NativeVariant[] allCells,
-                    out _,
-                    out failure,
-                    expectedKeyDescriptorId: JoinRecordKeyDescriptorId,
-                    expectedCellCount: expectedCells))
-                {
-                    return false;
-                }
-
-                var keys = new NativeVariant[keyCount];
-                var payload = new NativeVariant[payloadCount];
-                Array.Copy(allCells, 0, keys, 0, keyCount);
-                Array.Copy(allCells, keyCount, payload, 0, payloadCount);
-
-                try
-                {
-                    failure = onRecord(keys, payload, hdr.OrderToken, hdr.ProvenanceHandle);
-                    if (failure is not null)
-                    {
-                        return false;
-                    }
-                }
-                finally
-                {
-                    ClearCells(keys);
-                    ClearCells(payload);
-                }
-
-                offset += totalLen;
+                return false;
             }
-            return true;
+
+            byte[] readBuf = ArrayPool<byte>.Shared.Rent(IoBufferSize);
+            NativeVariant[] keys = keyCount == 0 ? [] : new NativeVariant[keyCount];
+            NativeVariant[] payload = payloadCount == 0 ? [] : new NativeVariant[payloadCount];
+
+            try
+            {
+                ulong filePos = 0;
+                int bufPos = 0;
+                int bufEnd = 0;
+                ulong recordOffset = 0;
+
+                while (recordOffset < ByteLength)
+                {
+                    if (shouldStop is not null && shouldStop())
+                    {
+                        return true;
+                    }
+                    if (cancellation.IsCancellationRequested)
+                    {
+                        failure = SqlFailure.Canceled(SqlPhase.Open);
+                        return false;
+                    }
+
+                    int available = bufEnd - bufPos;
+                    if (available < TempRecordCodec.HeaderBytes)
+                    {
+                        if (available > 0 && bufPos > 0)
+                        {
+                            Buffer.BlockCopy(readBuf, bufPos, readBuf, 0, available);
+                        }
+                        bufPos = 0;
+                        bufEnd = available;
+
+                        int toRead = (int)Math.Min((ulong)(IoBufferSize - bufEnd), ByteLength - filePos);
+                        if (bufEnd + toRead < TempRecordCodec.HeaderBytes)
+                        {
+                            failure = SqlFailure.TempWork(
+                                SqlPhase.Open,
+                                "TempWork.CorruptJoinPartition",
+                                $"Truncated join partition header at offset {recordOffset} (remaining {ByteLength - recordOffset} < {TempRecordCodec.HeaderBytes}).");
+                            return false;
+                        }
+                        if (!TempStoreIo.TryReadExact(store, Owner, filePos, readBuf.AsMemory(bufEnd, toRead), cancellation, out failure))
+                        {
+                            return false;
+                        }
+                        filePos += (ulong)toRead;
+                        bufEnd += toRead;
+                        available = bufEnd;
+                    }
+
+                    uint totalLen = BinaryPrimitives.ReadUInt32LittleEndian(readBuf.AsSpan(bufPos, TempRecordCodec.HeaderBytes));
+                    if (totalLen < TempRecordCodec.HeaderBytes || totalLen > ByteLength - recordOffset)
+                    {
+                        failure = SqlFailure.TempWork(
+                            SqlPhase.Open,
+                            "TempWork.CorruptJoinPartition",
+                            $"Invalid join partition frame length {totalLen} at offset {recordOffset}.");
+                        return false;
+                    }
+
+                    TempRecordHeader hdr;
+                    if (totalLen <= (uint)IoBufferSize)
+                    {
+                        if (available < (int)totalLen)
+                        {
+                            if (available > 0 && bufPos > 0)
+                            {
+                                Buffer.BlockCopy(readBuf, bufPos, readBuf, 0, available);
+                            }
+                            bufPos = 0;
+                            bufEnd = available;
+
+                            int toRead = (int)Math.Min((ulong)(IoBufferSize - bufEnd), ByteLength - filePos);
+                            if (bufEnd + toRead < (int)totalLen)
+                            {
+                                failure = SqlFailure.TempWork(
+                                    SqlPhase.Open,
+                                    "TempWork.CorruptJoinPartition",
+                                    $"Truncated join partition frame of length {totalLen} at offset {recordOffset}.");
+                                return false;
+                            }
+                            if (!TempStoreIo.TryReadExact(store, Owner, filePos, readBuf.AsMemory(bufEnd, toRead), cancellation, out failure))
+                            {
+                                return false;
+                            }
+                            filePos += (ulong)toRead;
+                            bufEnd += toRead;
+                        }
+
+                        ReadOnlySpan<byte> frameSpan = readBuf.AsSpan(bufPos, (int)totalLen);
+                        bufPos += (int)totalLen;
+                        BytesRead += totalLen;
+
+                        if (!TempRecordCodec.TryDecode(
+                            frameSpan,
+                            keys,
+                            payload,
+                            out hdr,
+                            out _,
+                            out failure,
+                            expectedKeyDescriptorId: JoinRecordKeyDescriptorId))
+                        {
+                            return false;
+                        }
+                    }
+                    else
+                    {
+                        if (totalLen > (uint)TempCodecContext.DefaultMaxRecordFrameBytes)
+                        {
+                            failure = SqlFailure.TempWork(
+                                SqlPhase.Open,
+                                "TempWork.InvalidRecordLength",
+                                $"record length {totalLen} outside [32, {TempCodecContext.DefaultMaxRecordFrameBytes}]");
+                            return false;
+                        }
+                        int frameLen = (int)totalLen;
+                        byte[] oversized = ArrayPool<byte>.Shared.Rent(frameLen);
+                        try
+                        {
+                            // Since totalLen > IoBufferSize >= available, all buffered bytes belong to this oversized record.
+                            int copied = available;
+                            if (copied > 0)
+                            {
+                                Buffer.BlockCopy(readBuf, bufPos, oversized, 0, copied);
+                            }
+                            bufPos = 0;
+                            bufEnd = 0;
+
+                            int remaining = frameLen - copied;
+                            if (!TempStoreIo.TryReadExact(store, Owner, filePos, oversized.AsMemory(copied, remaining), cancellation, out failure))
+                            {
+                                return false;
+                            }
+                            filePos += (ulong)remaining;
+                            BytesRead += totalLen;
+
+                            if (!TempRecordCodec.TryDecode(
+                                oversized.AsSpan(0, frameLen),
+                                keys,
+                                payload,
+                                out hdr,
+                                out _,
+                                out failure,
+                                expectedKeyDescriptorId: JoinRecordKeyDescriptorId))
+                            {
+                                return false;
+                            }
+                        }
+                        finally
+                        {
+                            ArrayPool<byte>.Shared.Return(oversized, clearArray: false);
+                        }
+                    }
+
+                    try
+                    {
+                        failure = onRecord(keys, payload, hdr.OrderToken, hdr.ProvenanceHandle);
+                        if (failure is not null)
+                        {
+                            return false;
+                        }
+                    }
+                    finally
+                    {
+                        ClearCells(keys);
+                        ClearCells(payload);
+                    }
+
+                    recordOffset += totalLen;
+                }
+                return true;
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(readBuf, clearArray: false);
+            }
+        }
+
+        private void ReturnWriteBuffer()
+        {
+            byte[]? buf = _writeBuf;
+            if (buf is not null)
+            {
+                _writeBuf = null;
+                _writePos = 0;
+                ArrayPool<byte>.Shared.Return(buf, clearArray: false);
+            }
         }
 
         public void Dispose(ISqlTempStore store)
         {
             if (_disposed) return;
             _disposed = true;
+            ReturnWriteBuffer();
             store.TryCloseAndDelete(Owner, out _);
         }
 
-        public void Dispose() { }
+        public void Dispose()
+        {
+            ReturnWriteBuffer();
+        }
     }
 
     // Resident hash table state (FIFO bucket chains preserve exact inner build order!)
@@ -528,6 +747,20 @@ public sealed unsafe class GraceHashJoinOp : IDisposable
     public bool TryFinishBuild(out SqlFailure? failure)
     {
         failure = null;
+        if (_spilledToPartitions && _buildPartitions is not null)
+        {
+            for (int p = 0; p < _buildPartitions.Length; p++)
+            {
+                if (!_buildPartitions[p].TrySealForRead(_tempStore!, _cancellation, out failure))
+                {
+                    return false;
+                }
+            }
+        }
+        if (_nullBuildPartition is not null && !_nullBuildPartition.TrySealForRead(_tempStore!, _cancellation, out failure))
+        {
+            return false;
+        }
         _buildFinished = true;
         return true;
     }
@@ -666,6 +899,15 @@ public sealed unsafe class GraceHashJoinOp : IDisposable
                 return EmitUnmatchedNullBuildRows(onMatch, out failure);
             }
             return true;
+        }
+
+        // Seal all probe partition write buffers before executing partitions so write buffers return to ArrayPool early.
+        for (int p = 0; p < _partitionCount; p++)
+        {
+            if (!_probePartitions![p].TrySealForRead(_tempStore!, _cancellation, out failure))
+            {
+                return false;
+            }
         }
 
         // Partitioned Grace-Hash execution: process each partition p = 0..P-1 in bounded memory!
@@ -853,6 +1095,15 @@ public sealed unsafe class GraceHashJoinOp : IDisposable
                 }, out failure, _cancellation))
                 {
                     return false;
+                }
+
+                for (int i = 0; i < subP; i++)
+                {
+                    if (!subBuild[i].TrySealForRead(_tempStore!, _cancellation, out failure)
+                        || !subProbe[i].TrySealForRead(_tempStore!, _cancellation, out failure))
+                    {
+                        return false;
+                    }
                 }
 
                 for (int i = 0; i < subP; i++)
