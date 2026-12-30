@@ -262,7 +262,7 @@ public sealed partial class BoundSelect
         private void AssignExpressionSourceOrigin(ResultColumn column, IIfProjectionPlan plan)
         {
             List<ColumnBinding> all = [];
-            static bool Collect(BoundExpression? expr, List<ColumnBinding> dest)
+            static bool Collect(ExpressionProgram? expr, List<ColumnBinding> dest)
             {
                 if (expr is null)
                 {
@@ -1735,7 +1735,7 @@ public sealed partial class BoundSelect
         private bool TryBindRecordedIIfProjection(
             SyntaxNode root,
             Fragment fragment,
-            out BoundExpression? dummyProgram,
+            out ExpressionProgram? dummyProgram,
             out IIfProjectionPlan? plan,
             out SqlFailure? failure)
         {
@@ -1774,8 +1774,8 @@ public sealed partial class BoundSelect
             {
                 return false;
             }
-            BoundExpression? condExpr = null;
-            BoundExpression? isNullTarget = null;
+            ExpressionProgram? condExpr = null;
+            ExpressionProgram? isNullTarget = null;
             SyntaxNode condNode = root.Items[0];
             if (condNode is { Kind: SyntaxKind.Call, Text: { } condFn, Items.Count: 1 }
                 && condFn.Equals("IsNull", StringComparison.OrdinalIgnoreCase)
@@ -1796,31 +1796,31 @@ public sealed partial class BoundSelect
                 }
                 if (condExpr!.UsesSubqueries || condExpr.UsesDomainFunctions || condExpr.Portability.IsNonPortable)
                 {
-                    condExpr.Dispose();
+                    _ = condExpr.ReleaseHostFunctions();
                     return false;
                 }
             }
-            if (Program(root.Items[1], fragment, _scope, out BoundExpression? trueBranch, allowBareBinary: true, allowBareGuid: true) is { } trueFail)
+            if (Program(root.Items[1], fragment, _scope, out ExpressionProgram? trueBranch, allowBareBinary: true, allowBareGuid: true) is { } trueFail)
             {
-                condExpr?.Dispose();
-                isNullTarget?.Dispose();
+                _ = condExpr?.ReleaseHostFunctions();
+                _ = isNullTarget?.ReleaseHostFunctions();
                 failure = trueFail;
                 return true;
             }
-            if (Program(root.Items[2], fragment, _scope, out BoundExpression? falseBranch, allowBareBinary: true, allowBareGuid: true) is { } falseFail)
+            if (Program(root.Items[2], fragment, _scope, out ExpressionProgram? falseBranch, allowBareBinary: true, allowBareGuid: true) is { } falseFail)
             {
-                condExpr?.Dispose();
-                isNullTarget?.Dispose();
-                trueBranch?.Dispose();
+                _ = condExpr?.ReleaseHostFunctions();
+                _ = isNullTarget?.ReleaseHostFunctions();
+                _ = trueBranch?.ReleaseHostFunctions();
                 failure = falseFail;
                 return true;
             }
             if (Program(new SyntaxNode { Kind = SyntaxKind.Literal, Literal = LiteralKind.Null, Value = ScalarLiterals.Null }, fragment, _scope, out dummyProgram) is { } dummyFail)
             {
-                condExpr?.Dispose();
-                isNullTarget?.Dispose();
-                trueBranch?.Dispose();
-                falseBranch?.Dispose();
+                _ = condExpr?.ReleaseHostFunctions();
+                _ = isNullTarget?.ReleaseHostFunctions();
+                _ = trueBranch?.ReleaseHostFunctions();
+                _ = falseBranch?.ReleaseHostFunctions();
                 failure = dummyFail;
                 return true;
             }

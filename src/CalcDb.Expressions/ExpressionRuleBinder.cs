@@ -45,7 +45,7 @@ public enum FieldRuleForm : byte
 }
 
 /// <summary>
-/// The default and validation adapters of II-10 §21 over the one expression service (<see cref="BoundExpression"/>), as
+/// The default and validation adapters of II-10 §21 over the one expression service (<see cref="ExpressionProgram"/>), as
 /// the ISAM's <see cref="IMutationRuleBinder"/> asks for them (W-05/edit-frames). Beside <see cref="FindCriteria"/>, the
 /// Find adapter: it adds no evaluator. The DAO adapter compiles a table's <see cref="MutationSemantics"/> through it.
 /// <list type="bullet">

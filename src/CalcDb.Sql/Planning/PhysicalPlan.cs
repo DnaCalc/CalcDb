@@ -80,7 +80,7 @@ public sealed record SargableBoundSpec(
     int ParameterIndex = -1,
     string? ParameterName = null,
     int ParameterDaoType = 0,
-    BoundExpression? PureExpression = null,
+    ExpressionProgram? PureExpression = null,
     ExpressionProgram? CompiledExpression = null,
     ConstantEntry? LiteralConstant = null,
     int BetweenGroupId = 0)
@@ -124,7 +124,7 @@ public sealed record SargableBoundSpec(
         SargableBoundOperator op,
         int columnPhysicalNumber,
         SyntaxNode syntax,
-        BoundExpression? boundExpression = null,
+        ExpressionProgram? boundExpression = null,
         string? expressionText = null,
         ExpressionProgram? compiledExpression = null) =>
         new(
@@ -134,7 +134,7 @@ public sealed record SargableBoundSpec(
             expressionText ?? LogicalPlanBuilder.FormatSyntaxBrief(syntax),
             ValueSyntax: syntax,
             PureExpression: boundExpression,
-            CompiledExpression: compiledExpression ?? boundExpression?.Program);
+            CompiledExpression: compiledExpression ?? boundExpression);
 
     public string FormatCompact() => Kind switch
     {
@@ -449,7 +449,7 @@ public sealed class PhysicalPlan
             }
         }
 
-        // Strip transient ComplexValueExpansion items that pin disposable BoundExpression instances,
+        // Strip transient ComplexValueExpansion items that pin query-scoped expression programs,
         // and strip any host-bound ExpressionPrograms (Gate 4 B-2), while preserving pure immutable
         // OutputSchema, PredicateProgram, ProjectionPrograms, and cache-safe SargableBoundSpec payloads.
         bool complexChanged = !node.ComplexExpansions.IsDefaultOrEmpty;

@@ -44,6 +44,9 @@ public sealed class StreamAggregateOp : IPhysicalOperator
     private bool _emittedEmptyGlobal;
     private bool _allowGroupByAllLengths;
     private SqlFailure? _unprobedMixedBigInt;
+    private ExpressionEvaluator[]? _keyEvaluators;
+    private ExpressionEvaluator?[]? _aggArgEvaluators;
+    private ExpressionEvaluator? _havingEvaluator;
     private bool _opened;
     private bool _disposed;
 
@@ -223,6 +226,7 @@ public sealed class StreamAggregateOp : IPhysicalOperator
                         _bound,
                         _evalRow!,
                         keys,
+                        _keyEvaluators ??= HashAggregateOp.CreateKeyEvaluators(_bound),
                         _probeKeys!,
                         _allowGroupByAllLengths,
                         allowDerivedBaseMemo: false,
@@ -266,9 +270,10 @@ public sealed class StreamAggregateOp : IPhysicalOperator
                         (_currentKeys, _probeKeys) = (_probeKeys, _currentKeys);
                         _hasActiveGroup = true;
                         BindRow(inputRow);
+                        _aggArgEvaluators ??= HashAggregateOp.CreateAggArgEvaluators(_bound);
                         for (int a = 0; a < aggregates.Count; a++)
                         {
-                            if (!AggregateEvaluator.Step(_bound, _evalRow!, aggregates[a], ref _currentStates![a], _mixedBigIntSumColumns, ref _unprobedMixedBigInt, mapFail, out failure))
+                            if (!AggregateEvaluator.Step(_bound, _evalRow!, aggregates[a], _aggArgEvaluators[a], ref _currentStates![a], _mixedBigIntSumColumns, ref _unprobedMixedBigInt, mapFail, out failure))
                             {
                                 if (completedRow is not null)
                                 {
@@ -299,9 +304,10 @@ public sealed class StreamAggregateOp : IPhysicalOperator
             }
 
             // Step current input row into active group's accumulators.
+            _aggArgEvaluators ??= HashAggregateOp.CreateAggArgEvaluators(_bound);
             for (int a = 0; a < aggregates.Count; a++)
             {
-                if (!AggregateEvaluator.Step(_bound, _evalRow!, aggregates[a], ref _currentStates![a], _mixedBigIntSumColumns, ref _unprobedMixedBigInt, mapFail, out failure))
+                if (!AggregateEvaluator.Step(_bound, _evalRow!, aggregates[a], _aggArgEvaluators[a], ref _currentStates![a], _mixedBigIntSumColumns, ref _unprobedMixedBigInt, mapFail, out failure))
                 {
                     ReleasePhysicalRowValues(ref inputRow);
                     ClearCurrentGroup();
@@ -359,11 +365,12 @@ public sealed class StreamAggregateOp : IPhysicalOperator
         {
             _evalRow!.BindReader(null);
             _evalRow.BindTuple(vals, null);
-            RowTest t = having.Test(_evalRow);
+            ExpressionEvaluator havingEval = _havingEvaluator ??= having.CreateEvaluator();
+            RowTest t = havingEval.Test(_evalRow);
             if (t == RowTest.Failed)
             {
                 Family2ExecutionHelpers.ClearProbe(vals, slotWidth);
-                failure = mapFail(having.LastFailure!);
+                failure = mapFail(havingEval.LastFailure!);
                 return false;
             }
             if (t == RowTest.NoMatch)
@@ -432,6 +439,12 @@ public sealed class StreamAggregateOp : IPhysicalOperator
 
     private void ResetExecutionState()
     {
+        SelectProjectionCoercer.DisposeEvaluators(_keyEvaluators);
+        _keyEvaluators = null;
+        SelectProjectionCoercer.DisposeEvaluators(_aggArgEvaluators);
+        _aggArgEvaluators = null;
+        _havingEvaluator?.Dispose();
+        _havingEvaluator = null;
         ClearCurrentGroup();
         if (_probeKeys is not null)
         {

@@ -298,7 +298,7 @@ public sealed unsafe class Wave62ComAdoDaoPolishTests : IDisposable
         var fixedNow = new DateTime(2026, 12, 5, 2, 53, 48, 900);
         float expectedSingle = (float)fixedNow.TimeOfDay.TotalSeconds;
         double expectedDouble = expectedSingle;
-        using IDisposable clock = CalcDb.Expressions.BoundExpression.PushClock(() => fixedNow);
+        using IDisposable clock = CalcDb.Expressions.ExpressionProgram.PushClock(() => fixedNow);
 
         string path = NewTempAccdbPath();
         DatabaseObject seedDb = Recover<DatabaseObject>(Ok(Method(OpenEngine(), "CreateDatabase", path, ";LANGID=0x0409;CP=1252;COUNTRY=0", 128)));

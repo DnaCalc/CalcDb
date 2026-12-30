@@ -596,7 +596,7 @@ public sealed unsafe class Wave22ComAdoDaoTests : IDisposable
         // Replays evidence/r-ado-1b/fields-meta-expressions calls 15..164 (e1..e18 including Now() AS e18 -> adDate(7),
         // DefinedSize=8, Prec=255, Scale=255, Attr=114, ActualSize=8; CDec(L) AS x1 -> 0x80040E14 / 3075).
         var fixedNow = new DateTime(2026, 4, 5, 13, 45, 29);
-        using IDisposable clock = CalcDb.Expressions.BoundExpression.PushClock(() => fixedNow);
+        using IDisposable clock = CalcDb.Expressions.ExpressionProgram.PushClock(() => fixedNow);
 
         AdoConnectionObject cn = OpenAdo(Ado1bMainAccdb);
         AdoRecordsetObject rs = CreateAdoRecordset();

@@ -89,8 +89,7 @@ public sealed partial class BoundSelect
             {
                 return null;
             }
-#pragma warning disable CS0618 // TEMPORARY_W14B_SHIM: migrated to ExpressionProgram in Wave R5
-            BoundExpression? expr = BoundExpression.Bind(
+            ExpressionProgram? expr = ExpressionProgram.Bind(
                 new SyntaxNode { Kind = SyntaxKind.Name, Text = name, Offset = node.Offset },
                 outerScope,
                 context,
@@ -98,10 +97,9 @@ public sealed partial class BoundSelect
                 out ExpressionFailure? err,
                 allowBareBinary: true,
                 allowBareGuid: true);
-#pragma warning restore CS0618
             if (expr is null || err is not null)
             {
-                expr?.Dispose();
+                _ = expr?.ReleaseHostFunctions();
                 ExpressionFailure resolvedFailure = err
                     ?? ExpressionFailure.Open(ExpressionPhase.Bind, "NotModelled.OuterColumn", $"outer correlated reference '{name}' could not be bound");
                 _failures[name] = resolvedFailure;
@@ -224,7 +222,7 @@ public sealed partial class BoundSelect
         {
             foreach (OuterBinding ob in outerBindings)
             {
-                ob.Expression.Dispose();
+                _ = ob.Expression.ReleaseHostFunctions();
             }
             ExpressionFailure ef = subFailure!.IsNotModelled
                 ? ExpressionFailure.Open(ExpressionPhase.Bind, subFailure.NotModelled!, subFailure.Message) with { Site = node.Offset }
@@ -236,7 +234,7 @@ public sealed partial class BoundSelect
             subPlan.Dispose();
             foreach (OuterBinding ob in outerBindings)
             {
-                ob.Expression.Dispose();
+                _ = ob.Expression.ReleaseHostFunctions();
             }
             // r-q53-conv-abspos-subq-loc/subq-in-exists-dao-*, r-sql-1/sub-scalar: non-EXISTS subquery with >1 column fails 3306.
             return (null, ExpressionFailure.Ace(ExpressionPhase.Bind, 3306, SqlMessages.SubqueryMultipleColumns) with { Site = node.Offset });
@@ -249,7 +247,7 @@ public sealed partial class BoundSelect
             subPlan.Dispose();
             foreach (OuterBinding ob in outerBindings)
             {
-                ob.Expression.Dispose();
+                _ = ob.Expression.ReleaseHostFunctions();
             }
             // r-sql-13b/memo-compare-scope #612, #629: Memo/OLE column in non-EXISTS subquery fails 3342.
             return (null, ExpressionFailure.Ace(ExpressionPhase.Bind, 3342, $"Invalid Memo, OLE, or Hyperlink Object in subquery '{colName}'.") with { Site = node.Offset });
@@ -271,7 +269,7 @@ public sealed partial class BoundSelect
                 subPlan.Dispose();
                 foreach (OuterBinding ob in outerBindings)
                 {
-                    ob.Expression.Dispose();
+                    _ = ob.Expression.ReleaseHostFunctions();
                 }
                 return (null, ExpressionFailure.Open(ExpressionPhase.Bind, "NotModelled.FieldType", $"GUID field '{colName}' in a subquery") with { Site = node.Offset });
             }
@@ -282,7 +280,7 @@ public sealed partial class BoundSelect
             subPlan.Dispose();
             foreach (OuterBinding ob in outerBindings)
             {
-                ob.Expression.Dispose();
+                _ = ob.Expression.ReleaseHostFunctions();
             }
             return (null, ExpressionFailure.Open(ExpressionPhase.Bind, "NotModelled.FieldType", $"GUID left operand against non-GUID column '{colName}' in a {kind} subquery") with { Site = node.Offset });
         }
@@ -299,7 +297,7 @@ public sealed partial class BoundSelect
                 subPlan.Dispose();
                 foreach (OuterBinding ob in outerBindings)
                 {
-                    ob.Expression.Dispose();
+                    _ = ob.Expression.ReleaseHostFunctions();
                 }
                 return (null, ExpressionFailure.Open(ExpressionPhase.Bind, "NotModelled.FieldType", $"DATETIME2 operand or column '{colName}' in a {kind} subquery") with { Site = node.Offset });
             }
@@ -322,7 +320,7 @@ public sealed partial class BoundSelect
                 subPlan.Dispose();
                 foreach (OuterBinding ob in outerBindings)
                 {
-                    ob.Expression.Dispose();
+                    _ = ob.Expression.ReleaseHostFunctions();
                 }
                 return (null, existsTopFailure);
             }
@@ -552,8 +550,7 @@ public sealed partial class BoundSelect
         decorrelatedPlan.SourceList.Add(innerSlot);
         try
         {
-#pragma warning disable CS0618 // TEMPORARY_W14B_SHIM: migrated to ExpressionProgram in Wave R5
-            BoundExpression? keyExpr = BoundExpression.Bind(
+            ExpressionProgram? keyExpr = ExpressionProgram.Bind(
                 innerSide,
                 innerScope,
                 subPlan.Context,
@@ -561,10 +558,9 @@ public sealed partial class BoundSelect
                 out ExpressionFailure? keyErr,
                 allowBareBinary: false,
                 allowBareGuid: false);
-#pragma warning restore CS0618
             if (keyExpr is null || keyErr is not null)
             {
-                keyExpr?.Dispose();
+                _ = keyExpr?.ReleaseHostFunctions();
                 decorrelatedPlan.Dispose();
                 return keyErr ?? Refuse("failed to bind decorrelated EXISTS TOP inner key column");
             }
@@ -598,12 +594,11 @@ public sealed partial class BoundSelect
                 }
                 innerScope.InWhere = true;
                 innerScope.TreatAliasesAsParameters = true;
-                BoundExpression? localWhereExpr;
+                ExpressionProgram? localWhereExpr;
                 ExpressionFailure? whereErr;
                 try
                 {
-#pragma warning disable CS0618 // TEMPORARY_W14B_SHIM: migrated to ExpressionProgram in Wave R5
-                    localWhereExpr = BoundExpression.Bind(
+                    localWhereExpr = ExpressionProgram.Bind(
                         localWhereRoot,
                         innerScope,
                         subPlan.Context,
@@ -611,7 +606,6 @@ public sealed partial class BoundSelect
                         out whereErr,
                         allowBareBinary: false,
                         allowBareGuid: false);
-#pragma warning restore CS0618
                 }
                 finally
                 {
@@ -620,7 +614,7 @@ public sealed partial class BoundSelect
                 }
                 if (localWhereExpr is null || whereErr is not null)
                 {
-                    localWhereExpr?.Dispose();
+                    _ = localWhereExpr?.ReleaseHostFunctions();
                     decorrelatedPlan.Dispose();
                     return whereErr ?? Refuse("failed to bind decorrelated EXISTS TOP local WHERE predicate");
                 }
@@ -640,12 +634,11 @@ public sealed partial class BoundSelect
                 bool allowOrderBinary = boundOrder.Program.BareField?.Column.TypeCode == NativeTypes.Binary;
                 bool allowOrderGuid = boundOrder.IsGuid || boundOrder.Program.BareField?.Column.TypeCode == NativeTypes.Guid;
                 innerScope.TreatAliasesAsParameters = true;
-                BoundExpression? orderExpr;
+                ExpressionProgram? orderExpr;
                 ExpressionFailure? orderErr;
                 try
                 {
-#pragma warning disable CS0618 // TEMPORARY_W14B_SHIM: migrated to ExpressionProgram in Wave R5
-                    orderExpr = BoundExpression.Bind(
+                    orderExpr = ExpressionProgram.Bind(
                         orderRoot,
                         innerScope,
                         subPlan.Context,
@@ -653,7 +646,6 @@ public sealed partial class BoundSelect
                         out orderErr,
                         allowBareBinary: allowOrderBinary,
                         allowBareGuid: allowOrderGuid);
-#pragma warning restore CS0618
                 }
                 finally
                 {
@@ -661,7 +653,7 @@ public sealed partial class BoundSelect
                 }
                 if (orderExpr is null || orderErr is not null)
                 {
-                    orderExpr?.Dispose();
+                    _ = orderExpr?.ReleaseHostFunctions();
                     decorrelatedPlan.Dispose();
                     return orderErr ?? Refuse("failed to bind decorrelated EXISTS TOP ORDER BY key");
                 }

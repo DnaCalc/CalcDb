@@ -193,6 +193,11 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
     private readonly List<NativeVariant> _slots;
     private readonly int _slotWidth;
     private readonly List<NativeVariant> _derivedSlots;
+    private SelectProjectionCoercer.ColumnEvaluatorSet? _columnEvaluators;
+    private ExpressionEvaluator? _whereEvaluator;
+
+    internal ExpressionEvaluator? GetWhereEvaluator() =>
+        _plan.Where is { } where ? (_whereEvaluator ??= where.CreateEvaluator()) : null;
     private readonly int _derivedWidth;
     private readonly List<NativeVariant[]>?[]? _joinedDerived;
     private readonly long[]? _joinedDerivedRow;
@@ -1487,7 +1492,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         {
             RefreshUpdatedTwoTableJoinTuple(row, two, joinOn);
         }
-        if (!SelectProjectionCoercer.TryEvaluateColumn(col, this, _plan.Context, SqlPhase.Read, _plan.Source, out NativeVariant rawValue, out ColumnSemanticFlags rawFlags, out SqlFailure? evalFailure))
+        _columnEvaluators ??= new SelectProjectionCoercer.ColumnEvaluatorSet(_columns);
+        if (!_columnEvaluators.TryEvaluate(column, this, _plan.Context, SqlPhase.Read, _plan.Source, out NativeVariant rawValue, out ColumnSemanticFlags rawFlags, out SqlFailure? evalFailure))
         {
             failure = evalFailure;
             return false;
@@ -1609,7 +1615,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
     /// side if the current tuple no longer satisfies <paramref name="joinOn"/> (R-CURSOR-1 CUR-PROV;
     /// <c>evidence/r-def-cursor-dao/prov-join-field-change</c> calls 15-17[0..1]).
     /// </summary>
-    private void RefreshUpdatedTwoTableJoinTuple(ResultRow row, TwoTableJoin two, BoundExpression joinOn)
+    private void RefreshUpdatedTwoTableJoinTuple(ResultRow row, TwoTableJoin two, ExpressionProgram joinOn)
     {
         if (_readers.Length != 2 || _nullExtended[0] || _nullExtended[1])
         {
@@ -1618,7 +1624,12 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         bool leftUnique = two.LeftIndex is { Flags: byte lf } && (lf & 0x01) != 0;
         bool rightUnique = two.RightIndex is { Flags: byte rf } && (rf & 0x01) != 0;
         int parentSlot = leftUnique && !rightUnique ? 0 : rightUnique && !leftUnique ? 1 : -1;
-        if (parentSlot < 0 || joinOn.Test(this) != RowTest.NoMatch)
+        if (parentSlot < 0)
+        {
+            return;
+        }
+        using ExpressionEvaluator joinEval = joinOn.CreateEvaluator();
+        if (joinEval.Test(this) != RowTest.NoMatch)
         {
             return;
         }
@@ -1628,7 +1639,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         for (RowId? candidate = parentReader.Scan.Next(null); candidate is { } rid; candidate = parentReader.Scan.Next(rid))
         {
             parentReader.Position(rid);
-            if (joinOn.Test(this) == RowTest.Match)
+            if (joinEval.Test(this) == RowTest.Match)
             {
                 _tuples[baseIndex + parentSlot] = rid;
                 return;
@@ -1669,7 +1680,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
     bool IExpressionRow.EvaluateDomain(DomainFunction function, ReadOnlySpan<NativeVariant> args, int site, out NativeVariant result, out bool isExtendedDateTime, out ExpressionFailure? failure) =>
         DomainEvaluator.Evaluate(_database, function, args, site, out result, out isExtendedDateTime, out failure, _plan.HostContext, _plan.Ansi92Like);
 
-    internal static RowTest TestWhereRaw(RowReader reader, BoundExpression where, SelectCursor owner, out ExpressionFailure? failure)
+    internal static RowTest TestWhereRaw(RowReader reader, ExpressionEvaluator where, SelectCursor owner, out ExpressionFailure? failure)
     {
         reader.QueryTextRoundTrip = false;
         try
@@ -1726,6 +1737,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 SelectValues.Clear(ref _pivotCells[i]);
             }
         }
+        _columnEvaluators?.Dispose();
+        _columnEvaluators = null;
+        _whereEvaluator?.Dispose();
+        _whereEvaluator = null;
         (_producer as IDisposable)?.Dispose();
         if (_materializedRows is not null)
         {

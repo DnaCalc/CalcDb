@@ -155,7 +155,7 @@ public sealed unsafe class ExpressionSyntax : IDisposable
     /// <summary>
     /// Parse <paramref name="source"/> for a calculated-column expression, recognizing parenthesized SQL subquery forms
     /// (<c>(SELECT …)</c>, <c>EXISTS (SELECT …)</c>, <c>x [NOT] IN (SELECT …)</c>, <c>x &lt;cmp&gt; ANY|SOME|ALL (SELECT …)</c>)
-    /// so <see cref="BoundExpression.CompileCalculated"/> reaches ACE 3859 instead of failing <c>NotModelled.Subquery</c>
+    /// so <see cref="ExpressionProgram.CompileCalculated"/> reaches ACE 3859 instead of failing <c>NotModelled.Subquery</c>
     /// during parsing.
     /// </summary>
     internal static ExpressionSyntax ParseCalculated(ReadOnlySpan<char> source) =>

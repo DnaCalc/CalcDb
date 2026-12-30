@@ -526,8 +526,8 @@ internal static unsafe class DomainEvaluator
                         programCacheKey,
                         new CachedDomainProgram
                         {
-                            ExprProgram = plan.ExprProgram?.Program,
-                            CriteriaProgram = plan.CriteriaProgram?.Program,
+                            ExprProgram = plan.ExprProgram,
+                            CriteriaProgram = plan.CriteriaProgram,
                             ExprFieldType = plan.ExprFieldType,
                             BareColumnNativeType = bareNative,
                             BareColumnName = bareColDesc?.Name,
@@ -887,13 +887,15 @@ internal static unsafe class DomainEvaluator
             && BoundSelect.EffectiveType(dt2Col) == NativeTypes.ExtendedDateTime)
             || plan.ExprFieldType == 26;
 
+        using ExpressionEvaluator? critEval = plan.CriteriaProgram?.CreateEvaluator();
+        using ExpressionEvaluator? exprEval = isCountStar ? null : plan.ExprProgram?.CreateEvaluator();
         var acc = new DomainAccumulator(function, isCountStar, exprIsBareGuid, exprIsDt2, effectiveContext.DatabaseOrder, site);
         try
         {
             for (RowId? rid = reader.Scan.Next(null); rid is { } r; rid = reader.Scan.Next(r))
             {
                 reader.Position(r);
-                if (plan.CriteriaProgram is { } crit)
+                if (critEval is not null)
                 {
                     // r-q2-wire/feff-compare-copy #22: criteria reads raw stored Text without QueryTextRoundTrip,
                     // matching SelectCursor.TestWhereRaw so leading U+FEFF is not stripped during matching.
@@ -901,7 +903,7 @@ internal static unsafe class DomainEvaluator
                     bool critOk;
                     try
                     {
-                        critOk = crit.Evaluate(row);
+                        critOk = critEval.Evaluate(row);
                     }
                     finally
                     {
@@ -909,10 +911,10 @@ internal static unsafe class DomainEvaluator
                     }
                     if (!critOk)
                     {
-                        failure = crit.LastFailure! with { FromDomainFunction = true };
+                        failure = critEval.LastFailure! with { FromDomainFunction = true };
                         return false;
                     }
-                    if (!TryIsTruthy(crit.Value, effectiveContext, site, out bool match, out failure))
+                    if (!TryIsTruthy(critEval.Value, effectiveContext, site, out bool match, out failure))
                     {
                         return false;
                     }
@@ -931,15 +933,14 @@ internal static unsafe class DomainEvaluator
                     continue;
                 }
 
-                BoundExpression expr = plan.ExprProgram!;
-                if (!expr.Evaluate(row))
+                if (!exprEval!.Evaluate(row))
                 {
-                    failure = expr.LastFailure! with { FromDomainFunction = true };
+                    failure = exprEval.LastFailure! with { FromDomainFunction = true };
                     return false;
                 }
-                bool valIsGuid = expr.ValueIsGuid || exprIsBareGuid;
-                bool valIsDt2 = expr.ValueIsExtendedDateTime || exprIsDt2;
-                if (!acc.AddValue(expr.Value, valIsGuid, valIsDt2, out bool done, out failure))
+                bool valIsGuid = exprEval.ValueIsGuid || exprIsBareGuid;
+                bool valIsDt2 = exprEval.ValueIsExtendedDateTime || exprIsDt2;
+                if (!acc.AddValue(exprEval.Value, valIsGuid, valIsDt2, out bool done, out failure))
                 {
                     return false;
                 }

@@ -7,7 +7,7 @@ using CalcDb.Values.Scalar;
 namespace CalcDb.Sql;
 
 /// <summary>One bound <c>SET column = expression</c> assignment of an <c>UPDATE</c> action (II-11 §24).</summary>
-public sealed record BoundAssignment(ColumnDescriptor Column, BoundExpression Value, Fragment Syntax, int SourceSlot = 0);
+public sealed record BoundAssignment(ColumnDescriptor Column, ExpressionProgram Value, Fragment Syntax, int SourceSlot = 0);
 
 /// <summary>
 /// A bound single-table action plan (W-07/actions; II-11 §§22–28): target table, destination columns, bound RHS/VALUES/WHERE
@@ -17,7 +17,7 @@ public sealed record BoundAssignment(ColumnDescriptor Column, BoundExpression Va
 public sealed class BoundAction : IDisposable
 {
     private readonly ActionSyntax _syntax;
-    private readonly List<BoundExpression> _ownedExpressions = [];
+    private readonly List<ExpressionProgram> _ownedExpressions = [];
     private readonly List<BoundSubquery> _subqueries = [];
 
     private BoundAction(
@@ -82,7 +82,7 @@ public sealed class BoundAction : IDisposable
     internal bool HasExplicitInsertColumns => _syntax.TargetColumns is not null;
 
     /// <summary>Bound value expressions of <c>INSERT INTO … VALUES</c> or a FROM-less <c>INSERT INTO … SELECT</c>.</summary>
-    public IReadOnlyList<BoundExpression> InsertValues => _insertValues;
+    public IReadOnlyList<ExpressionProgram> InsertValues => _insertValues;
 
     internal IReadOnlyList<Fragment> InsertValueFragments => _insertValueFragments;
 
@@ -93,7 +93,7 @@ public sealed class BoundAction : IDisposable
     public IReadOnlyList<BoundAssignment> Assignments => _assignments;
 
     /// <summary>Bound WHERE predicate of <c>UPDATE</c> or <c>DELETE</c>, or null.</summary>
-    public BoundExpression? Where { get; private set; }
+    public ExpressionProgram? Where { get; private set; }
 
     /// <summary>Target table fields for <c>SELECT ... INTO</c> (R-SQL-2 SQL-ACT-MAKE; r-q52-ddl-make-domain/maketable-*).</summary>
     public IReadOnlyList<NewField> MakeTableFields => _makeTableFields;
@@ -104,7 +104,7 @@ public sealed class BoundAction : IDisposable
     internal Fragment? WhereSyntax => _syntax.Where;
 
     private readonly List<ColumnDescriptor> _insertColumns = [];
-    private readonly List<BoundExpression> _insertValues = [];
+    private readonly List<ExpressionProgram> _insertValues = [];
     private readonly List<Fragment> _insertValueFragments = [];
     private readonly List<BoundAssignment> _assignments = [];
     private readonly List<NewField> _makeTableFields = [];
@@ -413,7 +413,7 @@ public sealed class BoundAction : IDisposable
         {
             Fragment value = _syntax.Values[i];
             bool allowBareBinary = _insertColumns[i].TypeCode is NativeTypes.Binary or NativeTypes.Ole;
-            if (BindExpression(value, scope, out BoundExpression? expr, allowBareBinary) is { } ef)
+            if (BindExpression(value, scope, out ExpressionProgram? expr, allowBareBinary) is { } ef)
             {
                 return ef;
             }
@@ -497,7 +497,7 @@ public sealed class BoundAction : IDisposable
             {
                 return SqlFailure.Open(SqlPhase.Bind, "NotModelled.InsertConstantSelectStar", "SELECT * without FROM in INSERT INTO");
             }
-            if (BindExpression(item.Expression, scope, out BoundExpression? expr) is { } ef)
+            if (BindExpression(item.Expression, scope, out ExpressionProgram? expr) is { } ef)
             {
                 return ef;
             }
@@ -589,7 +589,7 @@ public sealed class BoundAction : IDisposable
             }
             bool allowBareBinary = col.TypeCode is NativeTypes.Binary or NativeTypes.Ole;
             bool allowBareGuid = col.TypeCode == NativeTypes.Guid;
-            if (BindExpression(a.Value, scope, out BoundExpression? rhs, allowBareBinary, allowBareGuid) is { } rf)
+            if (BindExpression(a.Value, scope, out ExpressionProgram? rhs, allowBareBinary, allowBareGuid) is { } rf)
             {
                 return rf;
             }
@@ -599,7 +599,7 @@ public sealed class BoundAction : IDisposable
         if (_syntax.Where is { } where)
         {
             scope.InWhere = true;
-            if (BindExpression(where, scope, out BoundExpression? boundWhere) is { } wf)
+            if (BindExpression(where, scope, out ExpressionProgram? boundWhere) is { } wf)
             {
                 return wf;
             }
@@ -727,7 +727,7 @@ public sealed class BoundAction : IDisposable
             }
             bool allowBareBinary = col.TypeCode is NativeTypes.Binary or NativeTypes.Ole;
             bool allowBareGuid = col.TypeCode == NativeTypes.Guid;
-            if (BindExpression(a.Value, scope, out BoundExpression? rhs, allowBareBinary, allowBareGuid) is { } rf)
+            if (BindExpression(a.Value, scope, out ExpressionProgram? rhs, allowBareBinary, allowBareGuid) is { } rf)
             {
                 return rf;
             }
@@ -737,7 +737,7 @@ public sealed class BoundAction : IDisposable
         if (_syntax.Where is { } where)
         {
             scope.InWhere = true;
-            if (BindExpression(where, scope, out BoundExpression? boundWhere) is { } wf)
+            if (BindExpression(where, scope, out ExpressionProgram? boundWhere) is { } wf)
             {
                 return wf;
             }
@@ -855,7 +855,7 @@ public sealed class BoundAction : IDisposable
                 {
                     InWhere = true,
                 };
-                if (BindExpression(joinedWhere, scope, out BoundExpression? boundWhere) is { } wf)
+                if (BindExpression(joinedWhere, scope, out ExpressionProgram? boundWhere) is { } wf)
                 {
                     return wf;
                 }
@@ -876,7 +876,7 @@ public sealed class BoundAction : IDisposable
             {
                 InWhere = true,
             };
-            if (BindExpression(where, scope, out BoundExpression? boundWhere) is { } wf)
+            if (BindExpression(where, scope, out ExpressionProgram? boundWhere) is { } wf)
             {
                 return wf;
             }
@@ -918,14 +918,12 @@ public sealed class BoundAction : IDisposable
         return null;
     }
 
-    private SqlFailure? BindExpression(Fragment fragment, BoundSelect.SourceScope scope, out BoundExpression? bound, bool allowBareBinary = false, bool allowBareGuid = false)
+    private SqlFailure? BindExpression(Fragment fragment, BoundSelect.SourceScope scope, out ExpressionProgram? bound, bool allowBareBinary = false, bool allowBareGuid = false)
     {
-#pragma warning disable CS0618 // TEMPORARY_W14B_SHIM: migrated to ExpressionProgram in Wave R5
-        bound = BoundExpression.Bind(fragment.Syntax.Root!, scope, Context, HostContext, out ExpressionFailure? f, allowBareBinary: allowBareBinary, allowBareGuid: allowBareGuid);
-#pragma warning restore CS0618
+        bound = ExpressionProgram.Bind(fragment.Syntax.Root!, scope, Context, HostContext, out ExpressionFailure? f, allowBareBinary: allowBareBinary, allowBareGuid: allowBareGuid);
         if (f is not null)
         {
-            bound?.Dispose();
+            _ = bound?.ReleaseHostFunctions();
             bound = null;
             return SqlFailure.Of(f, SqlPhase.Bind, Source, fragment.Start, fragment.End);
         }
@@ -936,7 +934,7 @@ public sealed class BoundAction : IDisposable
     private PortabilityRequirements ComputePortability()
     {
         PortabilityRequirements acc = SourceSelect?.Portability ?? UpdateSelect?.Portability ?? PortabilityRequirements.Portable;
-        foreach (BoundExpression e in _ownedExpressions)
+        foreach (ExpressionProgram e in _ownedExpressions)
         {
             acc = acc.Union(e.Portability);
         }
@@ -949,20 +947,22 @@ public sealed class BoundAction : IDisposable
 
     public void Dispose()
     {
-        foreach (BoundExpression e in _ownedExpressions)
+        Exception? firstEx = null;
+        foreach (ExpressionProgram e in _ownedExpressions)
         {
-            e.Dispose();
+            BoundSelect.ReleaseProgram(e, ref firstEx);
         }
         _ownedExpressions.Clear();
         foreach (BoundSubquery sub in _subqueries)
         {
-            sub.Dispose();
+            try { sub.Dispose(); } catch (Exception ex) { firstEx ??= ex; }
         }
         _subqueries.Clear();
-        SourceSelect?.Dispose();
+        try { SourceSelect?.Dispose(); } catch (Exception ex) { firstEx ??= ex; }
         SourceSelect = null;
-        UpdateSelect?.Dispose();
+        try { UpdateSelect?.Dispose(); } catch (Exception ex) { firstEx ??= ex; }
         UpdateSelect = null;
         _syntax.Dispose();
+        BoundSelect.ThrowIfAny(firstEx);
     }
 }

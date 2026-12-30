@@ -589,7 +589,7 @@ public sealed record SemanticContract(
 }
 
 /// <summary>
-/// Classifies <see cref="BoundSelect"/>, <see cref="BoundExpression"/>, and <see cref="SyntaxNode"/> into
+/// Classifies <see cref="BoundSelect"/>, <see cref="ExpressionProgram"/>, and <see cref="SyntaxNode"/> into
 /// explicit <see cref="SemanticContract"/> values (II-11 §§3.1, 34, W-14).
 /// </summary>
 public static class SemanticContractClassifier
@@ -622,7 +622,7 @@ public static class SemanticContractClassifier
     /// Classifies an expression's <see cref="EffectClass"/> combining bound flags and syntax inspection.
     /// </summary>
     public static EffectClass ClassifyExpression(
-        BoundExpression? bound,
+        ExpressionProgram? bound,
         SyntaxNode? syntax,
         IReadOnlyList<SourceSlot>? sources = null,
         IReadOnlyList<SourceSlot>? outerSources = null,
@@ -1048,7 +1048,7 @@ public static class SemanticContractClassifier
             bool allKeysCovered = true;
             for (int g = 0; g < bound.Keys.Count; g++)
             {
-                BoundExpression gk = bound.Keys[g];
+                ExpressionProgram gk = bound.Keys[g];
                 string? gText = g < bound.Syntax.GroupBy.Count
                     ? bound.Syntax.Source[bound.Syntax.GroupBy[g].Start..bound.Syntax.GroupBy[g].End].Trim()
                     : null;

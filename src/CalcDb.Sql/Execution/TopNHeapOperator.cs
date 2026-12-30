@@ -551,14 +551,16 @@ public sealed class TopNHeapOperator : IPhysicalOperator
             }
             else
             {
-                if (!key.Program.Evaluate(_evalRow!))
+                _orderKeyEvaluators ??= new ExpressionEvaluator?[_bound.Order.Count];
+                ExpressionEvaluator keyEval = _orderKeyEvaluators[j] ??= key.Program.CreateEvaluator();
+                if (!keyEval.Evaluate(_evalRow!))
                 {
                     Family2ExecutionHelpers.ClearProbe(dest, j);
-                    failure = SqlFailure.Of(key.Program.LastFailure!, SqlPhase.Open, _bound.Source, 0, _bound.Source.Length);
+                    failure = SqlFailure.Of(keyEval.LastFailure!, SqlPhase.Open, _bound.Source, 0, _bound.Source.Length);
                     return false;
                 }
-                kv = key.Program.Value;
-                kvIsDt2 = key.Program.ValueIsExtendedDateTime;
+                kv = keyEval.Value;
+                kvIsDt2 = keyEval.ValueIsExtendedDateTime;
             }
             if (key.CoerceToText && kv.Vt is not (ushort)VarType.Null and not (ushort)VarType.Empty && (kvIsDt2 || kv.Vt != (ushort)VarType.Bstr))
             {
@@ -604,8 +606,12 @@ public sealed class TopNHeapOperator : IPhysicalOperator
         list.Clear();
     }
 
+    private ExpressionEvaluator?[]? _orderKeyEvaluators;
+
     private void ResetExecutionState()
     {
+        SelectProjectionCoercer.DisposeEvaluators(_orderKeyEvaluators);
+        _orderKeyEvaluators = null;
         ClearPhysicalRowList(_bufferedRows);
         _bufferedRows = null;
         _bufferedPos = 0;
@@ -681,6 +687,7 @@ public sealed class TopNHeapOperator : IPhysicalOperator
         var payloadRow = new NativeVariant[4];
         NativeVariant[]? firstKeyRow = null;
         bool allEqualToFirst = true;
+        var orderKeyEvals = new ExpressionEvaluator?[k];
 
         try
         {
@@ -717,14 +724,15 @@ public sealed class TopNHeapOperator : IPhysicalOperator
                     }
                     else
                     {
-                        if (!key.Program.Evaluate(host))
+                        ExpressionEvaluator keyEval = orderKeyEvals[j] ??= key.Program.CreateEvaluator();
+                        if (!keyEval.Evaluate(host))
                         {
                             Family2ExecutionHelpers.ClearProbe(keyRow, j);
-                            failure = host.At(key.Program.LastFailure!);
+                            failure = host.At(keyEval.LastFailure!);
                             return null;
                         }
-                        kv = key.Program.Value;
-                        kvIsDt2 = key.Program.ValueIsExtendedDateTime;
+                        kv = keyEval.Value;
+                        kvIsDt2 = keyEval.ValueIsExtendedDateTime;
                     }
                     if (kvIsDt2 && !key.CoerceToText
                         && ((oc >= 0 && oc < plan.ColumnList.Count && plan.ColumnList[oc].IsDomainFunctionCall)
@@ -889,6 +897,7 @@ public sealed class TopNHeapOperator : IPhysicalOperator
         }
         finally
         {
+            SelectProjectionCoercer.DisposeEvaluators(orderKeyEvals);
             if (firstKeyRow is not null)
             {
                 Family2ExecutionHelpers.ClearProbe(firstKeyRow, k);

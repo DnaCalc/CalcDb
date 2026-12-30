@@ -114,6 +114,12 @@ public sealed class ComDatabaseSession : IPublicationTarget
     private Dictionary<int, TableEditContext>? _editContexts;
     private List<MutationSemantics>? _retiredSemantics;
     private ExpressionRuleBinder? _ruleBinder;
+
+    /// <summary>
+    /// Session-scoped bounded LRU cache of compiled, immutable <see cref="ExpressionProgram"/> instances
+    /// (Master Plan <c>Perf-7</c>), invalidated whenever catalog or table schema changes.
+    /// </summary>
+    public ExpressionProgramCache ExpressionPrograms { get; } = new();
     private CalcDb.Expressions.DatabaseCollation? _collation;
     private bool _collationMade;
     private DateTime _lastObservedDiskWriteUtc;
@@ -2571,6 +2577,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
             return "the catalog cannot be read after refresh: " + failure;
         }
         Catalog = catalog;
+        ExpressionPrograms.InvalidateSchema();
         _fileCoordinator?.ClearExternallyDroppedTables(this);
         _queries = null;
         _queriesFailure = null;
@@ -3187,6 +3194,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
                     return false;
                 }
                 session.Catalog = reloadedCatalog;
+                session.ExpressionPrograms.InvalidateSchema();
                 session._queries = null;
                 session._queriesFailure = null;
                 session._relationships = null;
@@ -3242,6 +3250,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
             return "the catalog cannot be read after the catalog change: " + failure;
         }
         Catalog = catalog;
+        ExpressionPrograms.InvalidateSchema();
         RefreshLargeFileAdmission();
         _fileCoordinator?.RecordCatalogChange(this, previous, catalog, Format);
         _queries = null;
@@ -3518,6 +3527,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
 
     public void DisposeAll()
     {
+        ExpressionPrograms.Clear();
         List<Exception>? failures = null;
         foreach (Action step in new Action[] { DisposeEditContexts, DisposeLockFile, DisposeFile })
         {
@@ -3643,6 +3653,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
 
     private void RetireEditContext(int tableId)
     {
+        ExpressionPrograms.InvalidateSchema();
         if (_editContexts is not null && _editContexts.Remove(tableId, out TableEditContext? existing))
         {
             (_retiredSemantics ??= []).Add(existing.Semantics);
@@ -3651,7 +3662,12 @@ public sealed class ComDatabaseSession : IPublicationTarget
 
     private void RetireEditContextsForPages(IReadOnlyList<ulong> invalidatedPages)
     {
-        if (_editContexts is null || _editContexts.Count == 0 || invalidatedPages.Count == 0)
+        if (invalidatedPages.Count == 0)
+        {
+            return;
+        }
+        ExpressionPrograms.InvalidateSchema();
+        if (_editContexts is null || _editContexts.Count == 0)
         {
             return;
         }
@@ -3689,6 +3705,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
 
     private void RetireAllEditContexts()
     {
+        ExpressionPrograms.InvalidateSchema();
         if (_editContexts is not { Count: > 0 } contexts)
         {
             return;

@@ -98,7 +98,7 @@ public sealed unsafe class Wave157Track2Tests : IDisposable
         // resetting to ID=1/'Alpha' (calls 63..132), and ADO SELECT Timer() (calls 132..153).
         var fixedNow = new DateTime(2026, 12, 20, 10, 15, 23, 476);
         double expectedTimerDouble = (float)fixedNow.TimeOfDay.TotalSeconds;
-        using IDisposable clock = CalcDb.Expressions.BoundExpression.PushClock(() => fixedNow);
+        using IDisposable clock = CalcDb.Expressions.ExpressionProgram.PushClock(() => fixedNow);
 
         string path = NewTempAccdbPath();
         DBEngineObject eng = OpenEngine();

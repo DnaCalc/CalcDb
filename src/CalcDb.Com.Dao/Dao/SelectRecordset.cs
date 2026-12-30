@@ -493,7 +493,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     private bool _emptyAllDeleted;
     private bool _selectBeforeAndAfter;
     private List<(ColumnDescriptor Column, NativeVariant Value)>? _joinAddParentValues;
-    private BoundExpression? _criteria;
+    private ExpressionEvaluator? _criteriaEvaluator;
+    private bool _criteriaOwnsProgramHostFunctions;
     private string? _criteriaText;
     private ExpressionHostContext? _criteriaHostContext;
     private ExpressionSchema? _schema;
@@ -3097,7 +3098,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             // on FindNext/FindPrevious before raising 3219.
             if (direction is FindDirection.Next or FindDirection.Previous)
             {
-                BoundExpression? foCriteria = BindSelectCriteria(text, out ExpressionFailure? foFail);
+                ExpressionEvaluator? foCriteria = BindSelectCriteria(text, out ExpressionFailure? foFail);
                 if (foFail is { IsNotModelled: true })
                 {
                     return CallResult.Fail(Failure.NotModelled(foFail.NotModelled!, foFail.Message));
@@ -3136,7 +3137,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         bool savedAddedEof = _addedRowEof;
         bool savedEmptyAllDeleted = _emptyAllDeleted;
 
-        BoundExpression? criteria = BindSelectCriteria(text, out ExpressionFailure? exprFailure);
+        ExpressionEvaluator? criteria = BindSelectCriteria(text, out ExpressionFailure? exprFailure);
         if (criteria is null)
         {
             if (exprFailure!.IsNotModelled)
@@ -3509,7 +3510,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         return true;
     }
 
-    private bool TestCurrentFindCursorRow(BoundExpression criteria, int ord, out bool matched, out CallResult? failureResult)
+    private bool TestCurrentFindCursorRow(ExpressionEvaluator criteria, int ord, out bool matched, out CallResult? failureResult)
     {
         matched = false;
         failureResult = null;
@@ -3631,7 +3632,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         public NativeVariant Slot(int slot) => default;
     }
 
-    private bool TryFindInAddedRows(BoundExpression criteria, int startIndex, int step, out CallResult? failureResult)
+    private bool TryFindInAddedRows(ExpressionEvaluator criteria, int startIndex, int step, out CallResult? failureResult)
     {
         if (_isUpdatableJoin)
         {
@@ -3642,7 +3643,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             return false;
         }
-        if (criteria.UsesSlotInRange(0, int.MaxValue))
+        if (criteria.Program.UsesSlotInRange(0, int.MaxValue))
         {
             failureResult = CallResult.Fail(Failure.NotModelled(
                 "NotModelled.QueryRecordsetAddedRowExpressionFind",
@@ -3687,7 +3688,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         }
     }
 
-    private bool TryFindInAddedJoinRows(BoundExpression criteria, int startIndex, int step, out CallResult? failureResult)
+    private bool TryFindInAddedJoinRows(ExpressionEvaluator criteria, int startIndex, int step, out CallResult? failureResult)
     {
         failureResult = null;
         if (startIndex < 0 || startIndex >= _keyset.SlotCount
@@ -3696,7 +3697,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             return false;
         }
-        if (criteria.UsesSlotInRange(0, int.MaxValue))
+        if (criteria.Program.UsesSlotInRange(0, int.MaxValue))
         {
             failureResult = CallResult.Fail(Failure.NotModelled(
                 "NotModelled.QueryRecordsetAddedRowExpressionFind",
@@ -4082,37 +4083,77 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         }
     }
 
-    private BoundExpression? BindSelectCriteria(ReadOnlySpan<char> text, out ExpressionFailure? failure)
+    private void DisposeCriteria()
+    {
+        ExpressionEvaluator? eval = _criteriaEvaluator;
+        bool ownsHost = _criteriaOwnsProgramHostFunctions;
+        _criteriaEvaluator = null;
+        _criteriaOwnsProgramHostFunctions = false;
+        _criteriaText = null;
+        _criteriaHostContext = null;
+        if (eval is null)
+        {
+            return;
+        }
+        Exception? firstEx = null;
+        try
+        {
+            eval.Dispose();
+        }
+        catch (Exception ex)
+        {
+            firstEx = ex;
+        }
+        if (ownsHost)
+        {
+            Exception? hostEx = eval.Program.ReleaseHostFunctions();
+            firstEx ??= hostEx;
+        }
+        if (firstEx is not null)
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(firstEx);
+        }
+    }
+
+    private ExpressionEvaluator? BindSelectCriteria(ReadOnlySpan<char> text, out ExpressionFailure? failure)
     {
         failure = null;
         ExpressionHostContext? hostContext = Database.EffectiveHostContext;
         if (!ReferenceEquals(_criteriaHostContext, hostContext))
         {
-            _criteria?.Dispose();
-            _criteria = null;
-            _criteriaText = null;
-            _criteriaHostContext = null;
+            DisposeCriteria();
         }
-        if (_criteria is { } kept && _criteriaText is { } keptText && text.SequenceEqual(keptText))
+        if (_criteriaEvaluator is { } kept && _criteriaText is { } keptText && text.SequenceEqual(keptText))
         {
             return kept;
         }
         _schema ??= new SelectFindSchema(Plan, Cursor.Columns, isSnapshotFind: RecordsetType == 4, useBaseBindings: _isSingleTableRowSelect || _isUpdatableJoin);
         _context ??= Database.CreateExpressionContext(ExpressionUse.Find);
         string textStr = text.ToString();
-        BoundExpression? bound = BoundExpression.Compile(textStr, _schema, _context, hostContext, out failure);
-        if (bound is null)
+        ExpressionProgram? program = ExpressionProgram.Compile(textStr, _schema, _context, hostContext, out failure);
+        if (program is null)
         {
             return null;
         }
-        switch (bound.Type)
+        switch (program.Type)
         {
             case StaticType.Boolean or StaticType.Null:
-                _criteria?.Dispose();
-                _criteria = bound;
+                ExpressionEvaluator eval;
+                try
+                {
+                    eval = program.CreateEvaluator();
+                }
+                catch
+                {
+                    _ = program.ReleaseHostFunctions();
+                    throw;
+                }
+                DisposeCriteria();
+                _criteriaEvaluator = eval;
+                _criteriaOwnsProgramHostFunctions = true;
                 _criteriaText = textStr;
                 _criteriaHostContext = hostContext;
-                return bound;
+                return eval;
             case StaticType.Value:
                 failure = ExpressionFailure.Ace(ExpressionPhase.Admit, 3001, ExpressionMessages.InvalidArgument);
                 break;
@@ -4120,7 +4161,10 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 failure = ExpressionFailure.Open(ExpressionPhase.Admit, "NotModelled.CriteriaType", "a criteria whose type depends on its operands (CVar): whether Find admits it is not recorded");
                 break;
         }
-        bound.Dispose();
+        if (program.ReleaseHostFunctions() is { } releaseEx)
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(releaseEx);
+        }
         return null;
     }
 
@@ -8474,10 +8518,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             _seeChangesValues = null;
             ClearSnapshotRows();
             Cursor.Dispose();
-            _criteria?.Dispose();
-            _criteria = null;
-            _criteriaText = null;
-            _criteriaHostContext = null;
+            DisposeCriteria();
             if (_selectFamily is { } fam)
             {
                 fam.Live.Remove(this);

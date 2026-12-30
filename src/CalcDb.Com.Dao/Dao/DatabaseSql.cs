@@ -2219,14 +2219,15 @@ internal static class ActionRoute
             return false;
         }
         var rowAdapter = new UpdatePredicateRow(reader, values);
+        using ExpressionEvaluator whereEval = plan.Where.CreateEvaluator();
         for (int i = 0; i < hits.Count; i++)
         {
             RowId rowId = hits[i];
             reader.Position(rowId);
-            RowTest verdict = plan.Where.Test(rowAdapter);
+            RowTest verdict = whereEval.Test(rowAdapter);
             if (verdict == RowTest.Failed)
             {
-                if (!plan.Where.LastFailure!.IsNotModelled && plan.Where.LastFailure.Number == 3167)
+                if (!whereEval.LastFailure!.IsNotModelled && whereEval.LastFailure.Number == 3167)
                 {
                     continue;
                 }
@@ -2301,14 +2302,15 @@ internal static class ActionRoute
                     return true;
                 }
                 UpdatePredicateRow? rowAdapter = plan.Where is not null ? new UpdatePredicateRow(cursor, values) : null;
+                using ExpressionEvaluator? whereEval = plan.Where?.CreateEvaluator();
                 for (MoveOutcome step = cursor.MoveFirst(); step == MoveOutcome.Moved; step = cursor.MoveNext())
                 {
-                    if (plan.Where is not null)
+                    if (whereEval is not null)
                     {
-                        RowTest verdict = plan.Where.Test(rowAdapter!);
+                        RowTest verdict = whereEval.Test(rowAdapter!);
                         if (verdict == RowTest.Failed)
                         {
-                            if (!plan.Where.LastFailure!.IsNotModelled && plan.Where.LastFailure.Number == 3167)
+                            if (!whereEval.LastFailure!.IsNotModelled && whereEval.LastFailure.Number == 3167)
                             {
                                 continue;
                             }
@@ -2510,15 +2512,16 @@ internal static class ActionRoute
                     return false;
                 }
                 UpdatePredicateRow? whereRow = plan.Where is not null ? new UpdatePredicateRow(scanCursor, null) : null;
+                using ExpressionEvaluator? whereEval = plan.Where?.CreateEvaluator();
                 for (MoveOutcome step = scanCursor.MoveFirst(); step == MoveOutcome.Moved; step = scanCursor.MoveNext())
                 {
                     if (scanCursor.CurrentRow is not { } rid || !unlockedSet.Contains(rid.Page))
                     {
                         continue;
                     }
-                    if (plan.Where is not null)
+                    if (whereEval is not null)
                     {
-                        RowTest verdict = plan.Where.Test(whereRow!);
+                        RowTest verdict = whereEval.Test(whereRow!);
                         if (verdict == RowTest.Failed)
                         {
                             failure = CallResult.Fail(Failure.NotModelled(
@@ -2559,11 +2562,16 @@ internal static class ActionRoute
 
             var evalRow = new UpdatePredicateRow(cursor, null);
             var evaluated = new NativeVariant[plan.Assignments.Count];
+            var assignEvaluators = new ExpressionEvaluator[plan.Assignments.Count];
             int affected = 0;
             int maxLocks = database.Workspace.Transactions.MaxLocksPerFile;
             HashSet<ulong> touchedPages = [];
             try
             {
+                for (int i = 0; i < plan.Assignments.Count; i++)
+                {
+                    assignEvaluators[i] = plan.Assignments[i].Value.CreateEvaluator();
+                }
                 for (int r = 0; r < candidates.Count; r++)
                 {
                     RowId rowId = candidates[r];
@@ -2579,7 +2587,7 @@ internal static class ActionRoute
 
                     for (int i = 0; i < plan.Assignments.Count; i++)
                     {
-                        if (!plan.Assignments[i].Value.Evaluate(evalRow))
+                        if (!assignEvaluators[i].Evaluate(evalRow))
                         {
                             ClearEvaluatedVariants(evaluated);
                             failure = CallResult.Fail(Failure.NotModelled(
@@ -2587,7 +2595,7 @@ internal static class ActionRoute
                                 "non-dbFailOnError partial-page UPDATE with failing SET expression is not recorded"));
                             return false;
                         }
-                        evaluated[i] = CloneEvaluatedVariant(plan.Assignments[i].Value.Value);
+                        evaluated[i] = CloneEvaluatedVariant(assignEvaluators[i].Value);
                     }
 
                     if (touchedPages.Add(rowId.Page)
@@ -2680,6 +2688,10 @@ internal static class ActionRoute
             }
             finally
             {
+                for (int i = 0; i < assignEvaluators.Length; i++)
+                {
+                    assignEvaluators[i]?.Dispose();
+                }
                 ClearEvaluatedVariants(evaluated);
                 frame.Discard();
             }

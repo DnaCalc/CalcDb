@@ -265,7 +265,7 @@ public sealed class ActionReplayTests(ITestOutputHelper output)
             DateTime captureLocal = capture.Environment?.UserDefaultLcid == 7177
                 ? TimeZoneInfo.ConvertTimeBySystemTimeZoneId(r.RetainedUtc.UtcDateTime, "South Africa Standard Time")
                 : r.RetainedUtc.ToLocalTime().DateTime;
-            using IDisposable clockScope = BoundExpression.PushClock(() => captureLocal);
+            using IDisposable clockScope = ExpressionProgram.PushClock(() => captureLocal);
 
             foreach (CaptureEvent rawEvent in events)
             {

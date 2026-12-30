@@ -240,7 +240,7 @@ public sealed unsafe class Wave49TrackAComTests : IDisposable
     {
         // 1. fields-meta-expressions (407ca4cf1d.a1 calls 15..59, r-ado-1b calls 15..19, 32..36): e1..e18 identical metadata across CursorLocation 2 & 3, CDec(L) 3075.
         var fixedNow = new DateTime(2026, 4, 5, 13, 45, 29, 0);
-        using IDisposable clock = CalcDb.Expressions.BoundExpression.PushClock(() => fixedNow);
+        using IDisposable clock = CalcDb.Expressions.ExpressionProgram.PushClock(() => fixedNow);
         string path = CopyFixture(Ado1bMainAccdb, ".accdb");
         AdoConnectionObject cn = OpenAdoPath(path);
         const string sql18 = "SELECT L + 1 AS e1, L * 1.5 AS e2, D / 2 AS e3, S & 'x' AS e4, Len(S) AS e5, "

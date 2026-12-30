@@ -876,7 +876,7 @@ public static unsafe class ActionExecutor
             int useCount = 0;
             for (int v = 0; v < plan.InsertValues.Count; v++)
             {
-                BoundExpression expr = plan.InsertValues[v];
+                ExpressionProgram expr = plan.InsertValues[v];
                 if (!expr.UsesSlotInRange(slot, slot + 1))
                 {
                     continue;
@@ -1032,10 +1032,10 @@ public static unsafe class ActionExecutor
             {
                 for (int i = 0; i < plan.InsertValues.Count; i++)
                 {
-                    BoundExpression expr = plan.InsertValues[i];
-                    if (!expr.Evaluate(evalRow))
+                    using ExpressionEvaluator eval = plan.InsertValues[i].CreateEvaluator();
+                    if (!eval.Evaluate(evalRow))
                     {
-                        SqlFailure ef = MapExpressionFailure(expr.LastFailure!, plan.Source, plan.InsertValueFragments[i]);
+                        SqlFailure ef = MapExpressionFailure(eval.LastFailure!, plan.Source, plan.InsertValueFragments[i]);
                         if (ef.IsNotModelled)
                         {
                             return ActionOutcome.Fail(ef);
@@ -1044,7 +1044,7 @@ public static unsafe class ActionExecutor
                             ? ActionOutcome.Fail(ef)
                             : ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.InsertExpressionErrorWithoutFailOnError", $"INSERT expression error without dbFailOnError: {ef}"));
                     }
-                    if (!ConvertForColumn(expr.Value, plan.InsertColumns[i], plan.Context, errorSource, out converted[i], out SqlFailure? convFail, allowGuidLiteralText: expr.ValueIsGuid, valueIsExtendedDateTime: expr.ValueIsExtendedDateTime))
+                    if (!ConvertForColumn(eval.Value, plan.InsertColumns[i], plan.Context, errorSource, out converted[i], out SqlFailure? convFail, allowGuidLiteralText: eval.ValueIsGuid, valueIsExtendedDateTime: eval.ValueIsExtendedDateTime))
                     {
                         // r-dec-read/{accdb,mdb}-sql-literal (1cb8bad712.a1 call 20): DECIMAL precision overflow (3761)
                         // fails Database.Execute INSERT VALUES even without dbFailOnError, leaving no row inserted.
@@ -1657,57 +1657,69 @@ public static unsafe class ActionExecutor
 
             try
             {
-                for (long r = 0; r < candidates.Count; r++)
+                var assignmentEvaluators = new ExpressionEvaluator[plan.Assignments.Count];
+                try
                 {
-                    RowId rowId = candidates[r];
-                    if (cursor.SetBookmark(TableBookmark.Encode(rowId)) is { } bmFail)
+                    for (int a = 0; a < plan.Assignments.Count; a++)
                     {
-                        if (bmFail == CursorFailure.InvalidBookmark)
+                        assignmentEvaluators[a] = plan.Assignments[a].Value.CreateEvaluator();
+                    }
+                    for (long r = 0; r < candidates.Count; r++)
+                    {
+                        RowId rowId = candidates[r];
+                        if (cursor.SetBookmark(TableBookmark.Encode(rowId)) is { } bmFail)
                         {
-                            // Peer deleted the row after candidate collection (R-SQL-2 ACT-SEL-03/04: 3197).
-                            if (failOnError)
+                            if (bmFail == CursorFailure.InvalidBookmark)
                             {
-                                return ActionOutcome.Fail(SqlFailure.Ace(SqlPhase.Execute, MutationError.WriteConflict, new MutationError(MutationError.WriteConflict, MutationErrorSource.Database).Describe()));
+                                // Peer deleted the row after candidate collection (R-SQL-2 ACT-SEL-03/04: 3197).
+                                if (failOnError)
+                                {
+                                    return ActionOutcome.Fail(SqlFailure.Ace(SqlPhase.Execute, MutationError.WriteConflict, new MutationError(MutationError.WriteConflict, MutationErrorSource.Database).Describe()));
+                                }
+                                continue;
                             }
-                            continue;
+                            return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.Storage", $"UPDATE bookmark failed on {rowId}: {bmFail}"));
                         }
-                        return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.Storage", $"UPDATE bookmark failed on {rowId}: {bmFail}"));
-                    }
 
-                    // R-SQL-2 ACT-UPD-01 (r-sql-2-3/act-upd-assign): evaluate EVERY SET RHS against the original stored
-                    // row before calling Edit/Assign so `SET V = W, W = V` swaps cleanly in either textual order.
-                    if (!EvaluateUpdateRow(plan, evalRow, errorSource, failOnError, evaluated, out bool rowConvertedToNull, out bool rowDeleted, out SqlFailure? evalFail))
-                    {
-                        ClearAll(evaluated);
-                        if (rowDeleted)
+                        // R-SQL-2 ACT-UPD-01 (r-sql-2-3/act-upd-assign): evaluate EVERY SET RHS against the original stored
+                        // row before calling Edit/Assign so `SET V = W, W = V` swaps cleanly in either textual order.
+                        if (!EvaluateUpdateRow(plan, assignmentEvaluators, evalRow, errorSource, failOnError, evaluated, out bool rowConvertedToNull, out bool rowDeleted, out SqlFailure? evalFail))
                         {
-                            continue;
-                        }
-                        return ActionOutcome.Fail(evalFail!);
-                    }
-
-                    ulong dataPage = rowId.Page;
-                    if (!heldDataPages.Contains(dataPage))
-                    {
-                        if ((long)TransactionCoordinator.BulkUpdateBaseLockCount + heldDataPages.Count + 1 > maxLocks)
-                        {
-                            // R-LOCK-1 / R-TXN-1 (evidence/r-q94-ready-gate/maxlocksperfile-and-copyfromrecordset-shape-accdb
-                            // 53113f13f1.a1 calls 34-82; evidence/r-txn-1b/implicit-exhaustion-failonerror;
-                            // evidence/r-txn-1b/implicit-exhaustion-nofail; evidence/r-txn-1/exhaust-locks-commit):
-                            // Exceeding dbMaxLocksPerFile stops immediately with DAO 3035 ("System resource exceeded.",
-                            // RecordsAffected=0) regardless of dbFailOnError. Depth 0 commits rows updated on earlier
-                            // locked pages; depth >= 1 aborts only this statement via ActionExecutor.Execute.
                             ClearAll(evaluated);
-                            return ActionOutcome.Fail(SqlFailure.Ace(SqlPhase.Execute, 3035, "System resource exceeded."));
+                            if (rowDeleted)
+                            {
+                                continue;
+                            }
+                            return ActionOutcome.Fail(evalFail!);
                         }
-                        heldDataPages.Add(dataPage);
-                        stmtNewDataPages?.Add(dataPage);
-                    }
 
-                    if (!ApplyEvaluatedUpdateRow(plan, frame, database.Workspace, failOnError, evaluated, rowConvertedToNull, ref affected, out SqlFailure? writeFail, allowEmptyLongBinary: errorSource == ActionErrorSource.AdoCommand))
-                    {
-                        return ActionOutcome.Fail(writeFail!);
+                        ulong dataPage = rowId.Page;
+                        if (!heldDataPages.Contains(dataPage))
+                        {
+                            if ((long)TransactionCoordinator.BulkUpdateBaseLockCount + heldDataPages.Count + 1 > maxLocks)
+                            {
+                                // R-LOCK-1 / R-TXN-1 (evidence/r-q94-ready-gate/maxlocksperfile-and-copyfromrecordset-shape-accdb
+                                // 53113f13f1.a1 calls 34-82; evidence/r-txn-1b/implicit-exhaustion-failonerror;
+                                // evidence/r-txn-1b/implicit-exhaustion-nofail; evidence/r-txn-1/exhaust-locks-commit):
+                                // Exceeding dbMaxLocksPerFile stops immediately with DAO 3035 ("System resource exceeded.",
+                                // RecordsAffected=0) regardless of dbFailOnError. Depth 0 commits rows updated on earlier
+                                // locked pages; depth >= 1 aborts only this statement via ActionExecutor.Execute.
+                                ClearAll(evaluated);
+                                return ActionOutcome.Fail(SqlFailure.Ace(SqlPhase.Execute, 3035, "System resource exceeded."));
+                            }
+                            heldDataPages.Add(dataPage);
+                            stmtNewDataPages?.Add(dataPage);
+                        }
+
+                        if (!ApplyEvaluatedUpdateRow(plan, frame, database.Workspace, failOnError, evaluated, rowConvertedToNull, ref affected, out SqlFailure? writeFail, allowEmptyLongBinary: errorSource == ActionErrorSource.AdoCommand))
+                        {
+                            return ActionOutcome.Fail(writeFail!);
+                        }
                     }
+                }
+                finally
+                {
+                    Execution.SelectProjectionCoercer.DisposeEvaluators(assignmentEvaluators);
                 }
 
                 return ActionOutcome.Ok(affected);
@@ -1848,29 +1860,35 @@ public static unsafe class ActionExecutor
 
         Dictionary<RowId, Dictionary<int, NativeValue>>? liveOverlayByRow = allowLiveTargetOverlay ? [] : null;
         var joinedRow = new JoinedActionRowContext(joinCursor, plan.Subqueries, database, paramValues);
+        using ExpressionEvaluator? whereEval = plan.Where?.CreateEvaluator();
+        var assignmentEvaluators = new ExpressionEvaluator[plan.Assignments.Count];
         bool keepRows = false;
         try
         {
+            for (int a = 0; a < plan.Assignments.Count; a++)
+            {
+                assignmentEvaluators[a] = plan.Assignments[a].Value.CreateEvaluator();
+            }
             for (; !joinCursor.Eof; joinCursor.MoveNext())
             {
                 if (!joinCursor.PrepareCurrentTupleRow(targetSlots[0], out RowId? firstRowId))
                 {
                     break;
                 }
-                if (plan.Where is { } where)
+                if (whereEval is not null)
                 {
-                    RowTest test = where.Test(joinedRow);
+                    RowTest test = whereEval.Test(joinedRow);
                     if (test == RowTest.NoMatch)
                     {
                         continue;
                     }
                     if (test == RowTest.Failed)
                     {
-                        if (!where.LastFailure!.IsNotModelled && where.LastFailure.Number == 3167)
+                        if (!whereEval.LastFailure!.IsNotModelled && whereEval.LastFailure.Number == 3167)
                         {
                             continue;
                         }
-                        return ActionOutcome.Fail(MapWhereFailure(plan, where.LastFailure!));
+                        return ActionOutcome.Fail(MapWhereFailure(plan, whereEval.LastFailure!));
                     }
                 }
                 var rowIds = new RowId[targetSlots.Count];
@@ -1934,7 +1952,7 @@ public static unsafe class ActionExecutor
                         liveOverlayByRow.TryGetValue(rowIds[0], out Dictionary<int, NativeValue>? rowOverrides) ? rowOverrides : null);
                 }
                 var evaluated = new NativeVariant[plan.Assignments.Count];
-                if (!EvaluateUpdateRow(plan, joinedRow, errorSource, failOnError, evaluated, out bool rowConvertedToNull, out bool rowDeleted, out SqlFailure? evalFail))
+                if (!EvaluateUpdateRow(plan, assignmentEvaluators, joinedRow, errorSource, failOnError, evaluated, out bool rowConvertedToNull, out bool rowDeleted, out SqlFailure? evalFail))
                 {
                     ClearAll(evaluated);
                     if (rowDeleted)
@@ -2115,6 +2133,7 @@ public static unsafe class ActionExecutor
         }
         finally
         {
+            Execution.SelectProjectionCoercer.DisposeEvaluators(assignmentEvaluators);
             if (!keepRows)
             {
                 foreach ((_, NativeVariant[] values, _) in rows)
@@ -2155,6 +2174,7 @@ public static unsafe class ActionExecutor
 
     private static bool EvaluateUpdateRow(
         BoundAction plan,
+        ExpressionEvaluator[] assignmentEvaluators,
         IExpressionRow evalRow,
         ActionErrorSource errorSource,
         bool failOnError,
@@ -2168,9 +2188,10 @@ public static unsafe class ActionExecutor
         for (int i = 0; i < plan.Assignments.Count; i++)
         {
             BoundAssignment assign = plan.Assignments[i];
-            if (!assign.Value.Evaluate(evalRow))
+            ExpressionEvaluator eval = assignmentEvaluators[i];
+            if (!eval.Evaluate(evalRow))
             {
-                ExpressionFailure rawFail = assign.Value.LastFailure!;
+                ExpressionFailure rawFail = eval.LastFailure!;
                 if (!rawFail.IsNotModelled && rawFail.Number == 3167)
                 {
                     // evidence/r-q106-ready-gate/action-deleted-record-and-multiuser-lock-edges-accdb-mdb
@@ -2196,7 +2217,7 @@ public static unsafe class ActionExecutor
             }
 
             bool bigintExpr = assign.Value.Fields.Any(f => f.Column.TypeCode == NativeTypes.BigInt);
-            if (!ConvertForColumn(assign.Value.Value, assign.Column, plan.Context, errorSource, out evaluated[i], out SqlFailure? convFail, r8OverflowAs6: bigintExpr, allowGuidLiteralText: assign.Value.ValueIsGuid, valueIsExtendedDateTime: assign.Value.ValueIsExtendedDateTime))
+            if (!ConvertForColumn(eval.Value, assign.Column, plan.Context, errorSource, out evaluated[i], out SqlFailure? convFail, r8OverflowAs6: bigintExpr, allowGuidLiteralText: eval.ValueIsGuid, valueIsExtendedDateTime: eval.ValueIsExtendedDateTime))
             {
                 if (convFail!.IsNotModelled || failOnError)
                 {
@@ -2473,26 +2494,27 @@ public static unsafe class ActionExecutor
         var seenRowIds = new HashSet<RowId>();
         bool hasDuplicateTarget = false;
         var joinedRow = new JoinedActionRowContext(joinCursor, plan.Subqueries, database, paramValues);
+        using ExpressionEvaluator? whereEval = plan.Where?.CreateEvaluator();
         for (; !joinCursor.Eof; joinCursor.MoveNext())
         {
             if (!joinCursor.PrepareCurrentTupleRow(plan.UpdateTargetSlot, out RowId? maybeRowId))
             {
                 break;
             }
-            if (plan.Where is { } where)
+            if (whereEval is not null)
             {
-                RowTest test = where.Test(joinedRow);
+                RowTest test = whereEval.Test(joinedRow);
                 if (test == RowTest.NoMatch)
                 {
                     continue;
                 }
                 if (test == RowTest.Failed)
                 {
-                    if (!where.LastFailure!.IsNotModelled && where.LastFailure.Number == 3167)
+                    if (!whereEval.LastFailure!.IsNotModelled && whereEval.LastFailure.Number == 3167)
                     {
                         continue;
                     }
-                    return ActionOutcome.Fail(MapWhereFailure(plan, where.LastFailure!));
+                    return ActionOutcome.Fail(MapWhereFailure(plan, whereEval.LastFailure!));
                 }
             }
             if (maybeRowId is not { } rowId)
@@ -2882,6 +2904,7 @@ public static unsafe class ActionExecutor
                                     return null;
                                 }
                                 using (verifyReader)
+                                using (ExpressionEvaluator whereEval = plan.Where.CreateEvaluator())
                                 {
                                     var evalRow = new ActionRowContext(verifyReader, paramValues, plan.Subqueries, database, plan.HostContext);
                                     var verified = new RowIdChunkedList();
@@ -2889,7 +2912,7 @@ public static unsafe class ActionExecutor
                                     {
                                         RowId id = indexed[i];
                                         verifyReader.Position(id);
-                                        switch (plan.Where.Test(evalRow))
+                                        switch (whereEval.Test(evalRow))
                                         {
                                             case RowTest.Match:
                                                 verified.Add(id);
@@ -2897,11 +2920,11 @@ public static unsafe class ActionExecutor
                                             case RowTest.NoMatch:
                                                 break;
                                             case RowTest.Failed:
-                                                if (!plan.Where.LastFailure!.IsNotModelled && plan.Where.LastFailure.Number == 3167)
+                                                if (!whereEval.LastFailure!.IsNotModelled && whereEval.LastFailure.Number == 3167)
                                                 {
                                                     break;
                                                 }
-                                                failure = MapWhereFailure(plan, plan.Where.LastFailure!);
+                                                failure = MapWhereFailure(plan, whereEval.LastFailure!);
                                                 return null;
                                         }
                                     }
@@ -2922,18 +2945,19 @@ public static unsafe class ActionExecutor
             return null;
         }
         using (reader)
+        using (ExpressionEvaluator? whereEval = plan.Where?.CreateEvaluator())
         {
             var evalRow = new ActionRowContext(reader, paramValues, plan.Subqueries, database, plan.HostContext);
             var ids = new RowIdChunkedList();
             for (RowId? root = reader.Scan.Next(null); root is { } id; root = reader.Scan.Next(id))
             {
-                if (plan.Where is null)
+                if (whereEval is null)
                 {
                     ids.Add(id);
                     continue;
                 }
                 reader.Position(id);
-                switch (plan.Where.Test(evalRow))
+                switch (whereEval.Test(evalRow))
                 {
                     case RowTest.Match:
                         ids.Add(id);
@@ -2941,13 +2965,13 @@ public static unsafe class ActionExecutor
                     case RowTest.NoMatch:
                         break;
                     case RowTest.Failed:
-                        if (!plan.Where.LastFailure!.IsNotModelled && plan.Where.LastFailure.Number == 3167)
+                        if (!whereEval.LastFailure!.IsNotModelled && whereEval.LastFailure.Number == 3167)
                         {
                             // evidence/r-q106-ready-gate/action-deleted-record-and-multiuser-lock-edges-accdb-mdb
                             // (c25c5afc7d.a1 calls 52-57, 95-100 ACCDB; 247-252, 282-287 MDB): UPDATE/DELETE skip peer-deleted rows cleanly.
                             break;
                         }
-                        failure = MapWhereFailure(plan, plan.Where.LastFailure!);
+                        failure = MapWhereFailure(plan, whereEval.LastFailure!);
                         return null;
                 }
             }
@@ -3834,7 +3858,7 @@ public static unsafe class ActionExecutor
         return ExpressionUsesBigInt(select, select.ColumnList[colIndex].Program);
     }
 
-    private static bool ExpressionUsesBigInt(BoundSelect select, BoundExpression expr)
+    private static bool ExpressionUsesBigInt(BoundSelect select, ExpressionProgram expr)
     {
         if (expr.Fields.Any(static f => f.Column.TypeCode == NativeTypes.BigInt))
         {

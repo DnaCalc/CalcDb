@@ -271,8 +271,15 @@ internal sealed unsafe class SelectCursorPreparer(
         return slot >= BoundSelect.OuterSlot0 ? outerValues[slot - BoundSelect.OuterSlot0] : _slots[(_group * _slotWidth) + slot];
     }
 
+    private SelectProjectionCoercer.ColumnEvaluatorSet? _columnEvaluators;
+    private ExpressionEvaluator? _whereEvaluator;
+
     private void ClearSubqueryCache()
     {
+        _columnEvaluators?.Dispose();
+        _columnEvaluators = null;
+        _whereEvaluator?.Dispose();
+        _whereEvaluator = null;
         _subqueryCache?.Dispose();
         _subqueryCache = null;
     }
@@ -895,7 +902,8 @@ internal sealed unsafe class SelectCursorPreparer(
         owned = default;
         failure = null;
         ResultColumn col = plan.ColumnList[column];
-        if (!SelectProjectionCoercer.TryEvaluateColumn(col, this, plan.Context, phase, plan.Source, out NativeVariant rawValue, out ColumnSemanticFlags rawFlags, out failure))
+        _columnEvaluators ??= new SelectProjectionCoercer.ColumnEvaluatorSet(plan.ColumnList);
+        if (!_columnEvaluators.TryEvaluate(column, this, plan.Context, phase, plan.Source, out NativeVariant rawValue, out ColumnSemanticFlags rawFlags, out failure))
         {
             return false;
         }
@@ -991,9 +999,10 @@ internal sealed unsafe class SelectCursorPreparer(
             {
                 continue;
             }
-            if (!c.Program.Evaluate(this))
+            using ExpressionEvaluator constEval = c.Program.CreateEvaluator();
+            if (!constEval.Evaluate(this))
             {
-                ExpressionFailure f = c.Program.LastFailure!;
+                ExpressionFailure f = constEval.LastFailure!;
                 if (f.IsNotModelled)
                 {
                     failure = At(f);
@@ -1005,7 +1014,7 @@ internal sealed unsafe class SelectCursorPreparer(
                     // the failure is the read's; the read evaluates the column again.
                     continue;
                 }
-                if (Fold(c, out _reads[i]) is { } folded)
+                if (Fold(c, constEval, out _reads[i]) is { } folded)
                 {
                     failure = folded;
                     return null;
@@ -1017,7 +1026,7 @@ internal sealed unsafe class SelectCursorPreparer(
             }
             if (c.Origin == ColumnOrigin.Expression && !(plan.SuppressUnboundExpressionProjection && c.TypeRule != ColumnTypeRule.Bound))
             {
-                if (SelectProjectionCoercer.TryProjectValue(c.Program.Value, _types[i], plan.Context, SqlPhase.Read, out NativeVariant projected, out SqlFailure? projFailure, c.Program.ValueIsExtendedDateTime, allowDomainExtendedDateTimeText: c.IsDomainFunctionCall && plan.Predicate != SelectPredicate.Distinct && !plan.IsUnion))
+                if (SelectProjectionCoercer.TryProjectValue(constEval.Value, _types[i], plan.Context, SqlPhase.Read, out NativeVariant projected, out SqlFailure? projFailure, constEval.ValueIsExtendedDateTime, allowDomainExtendedDateTimeText: c.IsDomainFunctionCall && plan.Predicate != SelectPredicate.Distinct && !plan.IsUnion))
                 {
                     _constants[i] = projected;
                 }
@@ -1028,18 +1037,18 @@ internal sealed unsafe class SelectCursorPreparer(
                 }
                 else
                 {
-                    _constants[i] = Copy(c.Program.Value);
-                    _constantIsGuid[i] = c.Program.ValueIsGuid;
+                    _constants[i] = Copy(constEval.Value);
+                    _constantIsGuid[i] = constEval.ValueIsGuid;
                 }
             }
-            else if (c.Origin == ColumnOrigin.Parameter && SelectProjectionCoercer.TryProjectParameterValue(c.Program.Value, _types[i], out NativeVariant paramProjected))
+            else if (c.Origin == ColumnOrigin.Parameter && SelectProjectionCoercer.TryProjectParameterValue(constEval.Value, _types[i], out NativeVariant paramProjected))
             {
                 _constants[i] = paramProjected;
             }
             else
             {
-                _constants[i] = Copy(c.Program.Value);
-                _constantIsGuid[i] = c.Program.ValueIsGuid;
+                _constants[i] = Copy(constEval.Value);
+                _constantIsGuid[i] = constEval.ValueIsGuid;
             }
             if (c.TypeRule == ColumnTypeRule.NullAtOpen && (_constants[i].Vt == (ushort)VarType.Null || c.NonNullType is not null))
             {
@@ -2094,10 +2103,10 @@ internal sealed unsafe class SelectCursorPreparer(
     /// A constant with a function call whose evaluation failed (qualified.md R-EXPR-1 EXPR-STAGE, r-q3-sql/constant-phase
     /// and constant-phase-2): ACE evaluates it once at open with oleaut32's operator rules.
     /// </summary>
-    private SqlFailure? Fold(ResultColumn c, out SqlFailure? read)
+    private SqlFailure? Fold(ResultColumn c, ExpressionEvaluator eval, out SqlFailure? read)
     {
         read = null;
-        ExpressionFailure first = c.Program.LastFailure!;
+        ExpressionFailure first = eval.LastFailure!;
         if (first.Number != AceError.Overflow || c.Program.BoundHostFunctions.Count > 0)
         {
             return At(first);
@@ -2113,9 +2122,9 @@ internal sealed unsafe class SelectCursorPreparer(
             read = SqlFailure.Ace(SqlPhase.Read, AceError.Overflow, AceError.Describe(AceError.Overflow));
             return null;
         }
-        if (!c.Program.Evaluate(this, plan.Context.Folding))
+        if (!eval.Evaluate(this, plan.Context.Folding))
         {
-            return At(c.Program.LastFailure!);
+            return At(eval.LastFailure!);
         }
         if (root.Kind == SyntaxKind.Call)
         {
@@ -2246,7 +2255,7 @@ internal sealed unsafe class SelectCursorPreparer(
             if (plan.Where is not null)
             {
                 var filterMeta = unnestMeta with { OperatorId = 3, Kind = PhysicalOperatorKind.Filter, SegmentId = $"filter:{plan.Sources[0].TableName}" };
-                pipe = new FilterOp(filterMeta, pipe, plan.Where.Program, table, sharedReader: reader, childCarriesComplexSlots: true);
+                pipe = new FilterOp(filterMeta, pipe, plan.Where, table, sharedReader: reader, childCarriesComplexSlots: true);
             }
             using (pipe)
             {
@@ -2550,16 +2559,17 @@ internal sealed unsafe class SelectCursorPreparer(
         }
         RowTest t;
         ExpressionFailure? domainWhereFailure = null;
+        ExpressionEvaluator whereEval = _whereEvaluator ??= where.CreateEvaluator();
         try
         {
             if (plan.IsDomainAggregate)
             {
-                if (!where.Evaluate(this))
+                if (!whereEval.Evaluate(this))
                 {
-                    domainWhereFailure = where.LastFailure;
+                    domainWhereFailure = whereEval.LastFailure;
                     t = RowTest.Failed;
                 }
-                else if (!DomainEvaluator.TryIsTruthy(where.Value, plan.Context, site: 0, out bool match, out domainWhereFailure))
+                else if (!DomainEvaluator.TryIsTruthy(whereEval.Value, plan.Context, site: 0, out bool match, out domainWhereFailure))
                 {
                     t = RowTest.Failed;
                 }
@@ -2570,7 +2580,7 @@ internal sealed unsafe class SelectCursorPreparer(
             }
             else
             {
-                t = where.Test(this);
+                t = whereEval.Test(this);
             }
         }
         finally
@@ -2587,12 +2597,12 @@ internal sealed unsafe class SelectCursorPreparer(
         }
         if (t == RowTest.Failed)
         {
-            ExpressionFailure wf = domainWhereFailure ?? where.LastFailure!;
+            ExpressionFailure wf = domainWhereFailure ?? whereEval.LastFailure!;
             if (skipDeletedRows && !wf.IsNotModelled && wf.Number == 3167)
             {
                 return false;
             }
-            if (wf.IsNotModelled || isSubquery || plan.IsDomainAggregate || where.LastFailureWasSubqueryOrDomain)
+            if (wf.IsNotModelled || isSubquery || plan.IsDomainAggregate || whereEval.LastFailureWasSubqueryOrDomain)
             {
                 failure = At(wf);
                 return null;
@@ -2602,11 +2612,11 @@ internal sealed unsafe class SelectCursorPreparer(
                 && plan.Sources[0].Subquery is null
                 && !plan.Grouped
                 && ((wf.Number == AceError.TypeMismatch
-                        && (((where.LastFailureWasStoredBooleanComparison
-                                || where.LastFailureWasStoredTypedComparison
-                                || where.LastFailureWasBetweenTypeMismatch
+                        && (((whereEval.LastFailureWasStoredBooleanComparison
+                                || whereEval.LastFailureWasStoredTypedComparison
+                                || whereEval.LastFailureWasBetweenTypeMismatch
                                 || where.Fields.Count > 0) && plan.Order.Count > 0)
-                            || where.LastFailureWasExtendedDateTimeComparison))
+                            || whereEval.LastFailureWasExtendedDateTimeComparison))
                     || (wf.Number == AceError.DivisionByZero && plan.Order.Count > 0 && where.Fields.Count > 0)
                     || (wf.Number is AceError.InvalidPatternString or AceError.InvalidUseOfNull && plan.Order.Count > 0)))
             {
@@ -2641,7 +2651,8 @@ internal sealed unsafe class SelectCursorPreparer(
         reader.QueryTextRoundTrip = false;
         try
         {
-            return plan.Where!.Test(this);
+            ExpressionEvaluator whereEval = _whereEvaluator ??= plan.Where!.CreateEvaluator();
+            return whereEval.Test(this);
         }
         finally
         {

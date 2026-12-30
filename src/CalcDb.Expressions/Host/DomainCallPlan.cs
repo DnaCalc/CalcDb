@@ -660,7 +660,7 @@ public sealed class DomainCallPlan : IDisposable
                     $"Host namespace '{node.Text}'"));
             }
 
-            // Match BoundExpression's zero-arg host PropertyGet resolution so host property references inside
+            // Match ExpressionProgram's zero-arg host PropertyGet resolution so host property references inside
             // domain fragments are tracked as host dependencies instead of misclassified Portable.
             if (hostContext?.Registry is { } propReg)
             {

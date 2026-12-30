@@ -228,19 +228,19 @@ internal sealed class JoinNode : SourceNode
 
     public Fragment OnSyntax { get; }
 
-    public BoundExpression? On { get; set; }
+    public ExpressionProgram? On { get; set; }
 
     /// <summary>
     /// Preserved-side-only ON conjunct(s) on a parenthesized two-table base <c>LEFT JOIN</c>
     /// (<c>evidence/r-q76-lab-ready-gate/having-without-groupby-and-join-on-conjuncts</c> <c>60c3603df0.a1</c> calls 47-48).
     /// </summary>
-    public BoundExpression? PreservedOnFilter { get; set; }
+    public ExpressionProgram? PreservedOnFilter { get; set; }
 
     /// <summary>
     /// Cross-side-only ON conjunct(s) paired with <see cref="PreservedOnFilter"/> so preserved-side conjuncts are evaluated
     /// once per outer row without re-evaluating inside the inner loop.
     /// </summary>
-    public BoundExpression? CrossSideOn { get; set; }
+    public ExpressionProgram? CrossSideOn { get; set; }
 }
 
 internal sealed class CrossNode : SourceNode
@@ -477,7 +477,7 @@ public enum ResultAggregateKind : byte
 /// <summary>A result column (II-11 §3 result schema): its name, its DAO metadata and the program that computes it.</summary>
 public sealed class ResultColumn
 {
-    internal ResultColumn(string name, BoundExpression program, SyntaxNode? root = null)
+    internal ResultColumn(string name, ExpressionProgram program, SyntaxNode? root = null)
     {
         Name = name;
         Program = program;
@@ -542,7 +542,7 @@ public sealed class ResultColumn
 
     public string? SourceField { get; internal set; }
 
-    internal BoundExpression Program { get; }
+    internal ExpressionProgram Program { get; }
 
     /// <summary>The select item's expression (borrowed from the bound statement's syntax); null for a <c>*</c> column.</summary>
     internal SyntaxNode? Root { get; }
@@ -654,25 +654,27 @@ public sealed class ResultColumn
 }
 
 internal sealed class IIfProjectionPlan(
-    BoundExpression? condition,
-    BoundExpression? isNullTarget,
-    BoundExpression trueBranch,
-    BoundExpression falseBranch) : IDisposable
+    ExpressionProgram? condition,
+    ExpressionProgram? isNullTarget,
+    ExpressionProgram trueBranch,
+    ExpressionProgram falseBranch) : IDisposable
 {
-    public BoundExpression? Condition { get; } = condition;
+    public ExpressionProgram? Condition { get; } = condition;
 
-    public BoundExpression? IsNullTarget { get; } = isNullTarget;
+    public ExpressionProgram? IsNullTarget { get; } = isNullTarget;
 
-    public BoundExpression TrueBranch { get; } = trueBranch;
+    public ExpressionProgram TrueBranch { get; } = trueBranch;
 
-    public BoundExpression FalseBranch { get; } = falseBranch;
+    public ExpressionProgram FalseBranch { get; } = falseBranch;
 
     public void Dispose()
     {
-        Condition?.Dispose();
-        IsNullTarget?.Dispose();
-        TrueBranch.Dispose();
-        FalseBranch.Dispose();
+        Exception? firstEx = null;
+        BoundSelect.ReleaseProgram(Condition, ref firstEx);
+        BoundSelect.ReleaseProgram(IsNullTarget, ref firstEx);
+        BoundSelect.ReleaseProgram(TrueBranch, ref firstEx);
+        BoundSelect.ReleaseProgram(FalseBranch, ref firstEx);
+        BoundSelect.ThrowIfAny(firstEx);
     }
 }
 
@@ -694,7 +696,7 @@ internal enum AggregateKind : byte
 }
 
 /// <summary>An aggregate occurrence: its function, its argument over the input row, and its result type.</summary>
-internal sealed class AggregateSpec(AggregateKind kind, SyntaxNode node, BoundExpression? argument, VarType result, int fieldType, ColumnDescriptor? sourceColumn = null, bool floatingInput = false, bool decimalSumToDouble = false)
+internal sealed class AggregateSpec(AggregateKind kind, SyntaxNode node, ExpressionProgram? argument, VarType result, int fieldType, ColumnDescriptor? sourceColumn = null, bool floatingInput = false, bool decimalSumToDouble = false)
 {
     /// <summary>
     /// Whether a Sum, Avg, Var, VarP, StDev or StDevP adds floating values (a Double or Single field, a Double expression
@@ -712,7 +714,7 @@ internal sealed class AggregateSpec(AggregateKind kind, SyntaxNode node, BoundEx
 
     public SyntaxNode Node { get; } = node;
 
-    public BoundExpression? Argument { get; } = argument;
+    public ExpressionProgram? Argument { get; } = argument;
 
     /// <summary>The result's VARIANT type (Count VT_I4; Sum and Avg VT_R8 or VT_CY; Min, Max, First, Last the argument's, Byte as Long).</summary>
     public VarType Result { get; } = result;
@@ -728,7 +730,7 @@ internal sealed class AggregateSpec(AggregateKind kind, SyntaxNode node, BoundEx
 /// <see cref="BoundSelect.ColumnList"/>[<paramref name="OutputColumnIndex"/>] so positional <c>ORDER BY</c>
 /// does not duplicate embedded subqueries or double-dispose the program.
 /// </summary>
-internal sealed record OrderKey(BoundExpression Program, bool Descending, bool MemoPrefix = false, bool CoerceToText = false, bool IsGuid = false, int OutputColumnIndex = -1);
+internal sealed record OrderKey(ExpressionProgram Program, bool Descending, bool MemoPrefix = false, bool CoerceToText = false, bool IsGuid = false, int OutputColumnIndex = -1);
 
 /// <summary>The role of an embedded SQL subquery inside an expression (R-SQL-1 SQL-SUB-03/04).</summary>
 internal enum SubqueryKind : byte
@@ -743,7 +745,7 @@ internal enum SubqueryKind : byte
 
 /// <summary>One outer correlated value evaluated in the immediate enclosing query and supplied to a subquery via <see cref="BoundSelect.OuterSlot0"/>.</summary>
 internal sealed record OuterBinding(
-    BoundExpression Expression,
+    ExpressionProgram Expression,
     VarType Declared,
     StaticType Type,
     bool IsExtendedDateTime,
@@ -816,13 +818,15 @@ internal sealed class BoundSubquery(
 
     public void Dispose()
     {
-        DecorrelatedTop?.Dispose();
-        Plan.Dispose();
+        Exception? firstEx = null;
+        try { DecorrelatedTop?.Dispose(); } catch (Exception ex) { firstEx ??= ex; }
+        try { Plan.Dispose(); } catch (Exception ex) { firstEx ??= ex; }
         foreach (OuterBinding ob in OuterBindings)
         {
-            ob.Expression.Dispose();
+            BoundSelect.ReleaseProgram(ob.Expression, ref firstEx);
         }
         OuterBindings.Clear();
+        BoundSelect.ThrowIfAny(firstEx);
     }
 }
 
@@ -846,19 +850,19 @@ internal sealed record BoundPivotInEntry(
     decimal? DecimalValue = null);
 
 internal sealed class BoundCrosstab(
-    BoundExpression transform,
+    ExpressionProgram transform,
     ResultColumn transformTemplate,
-    BoundExpression pivot,
+    ExpressionProgram pivot,
     int? pivotDaoType,
     IReadOnlyList<BoundPivotInEntry>? pivotIn,
     int rowHeadingCount,
     int rowAggregateCount) : IDisposable
 {
-    public BoundExpression Transform { get; } = transform;
+    public ExpressionProgram Transform { get; } = transform;
 
     public ResultColumn TransformTemplate { get; } = transformTemplate;
 
-    public BoundExpression Pivot { get; } = pivot;
+    public ExpressionProgram Pivot { get; } = pivot;
 
     public int? PivotDaoType { get; } = pivotDaoType;
 
@@ -870,8 +874,10 @@ internal sealed class BoundCrosstab(
 
     public void Dispose()
     {
-        Transform.Dispose();
-        Pivot.Dispose();
+        Exception? firstEx = null;
+        BoundSelect.ReleaseProgram(Transform, ref firstEx);
+        BoundSelect.ReleaseProgram(Pivot, ref firstEx);
+        BoundSelect.ThrowIfAny(firstEx);
     }
 }
 
@@ -1032,7 +1038,7 @@ public sealed record ComplexValueExpansion(
     TableDefinition FlatTable,
     ColumnDescriptor FkColumn,
     ColumnDescriptor ValueColumn,
-    BoundExpression ValueReader,
+    ExpressionProgram ValueReader,
     int SlotIndex);
 
 /// <summary>
@@ -1184,12 +1190,12 @@ public sealed partial class BoundSelect : IDisposable
     /// </summary>
     internal bool HasMvfInnerJoin { get; set; }
 
-    internal BoundExpression? Where { get; private set; }
+    internal ExpressionProgram? Where { get; private set; }
 
     /// <summary>Whether the SELECT groups (GROUP BY or an aggregate): its rows are groups and its columns read slots.</summary>
     internal bool Grouped { get; private set; }
 
-    internal List<BoundExpression> Keys { get; } = [];
+    internal List<ExpressionProgram> Keys { get; } = [];
 
     /// <summary>For each GROUP BY key, whether it is a Memo column (compared on the first 255 UTF-16 units, R-SORT-3 Length510).</summary>
     internal List<bool> KeyMemoPrefix { get; } = [];
@@ -1208,7 +1214,7 @@ public sealed partial class BoundSelect : IDisposable
 
     internal List<AggregateSpec> Aggregates { get; } = [];
 
-    internal BoundExpression? Having { get; private set; }
+    internal ExpressionProgram? Having { get; private set; }
 
     internal List<OrderKey> Order { get; } = [];
 
@@ -1317,7 +1323,7 @@ public sealed partial class BoundSelect : IDisposable
     /// </summary>
     public bool ReferencesSourceColumn(int sourceIndex, ColumnDescriptor column)
     {
-        static bool ExprUses(BoundExpression? expr, int slotIndex, ColumnDescriptor col)
+        static bool ExprUses(ExpressionProgram? expr, int slotIndex, ColumnDescriptor col)
         {
             if (expr is null)
             {
@@ -1355,7 +1361,7 @@ public sealed partial class BoundSelect : IDisposable
         {
             return true;
         }
-        foreach (BoundExpression key in Keys)
+        foreach (ExpressionProgram key in Keys)
         {
             if (ExprUses(key, sourceIndex, column))
             {
@@ -1732,7 +1738,7 @@ public sealed partial class BoundSelect : IDisposable
         {
             acc = acc.Union(Having.Portability);
         }
-        foreach (BoundExpression k in Keys)
+        foreach (ExpressionProgram k in Keys)
         {
             acc = acc.Union(k.Portability);
         }
@@ -1854,56 +1860,74 @@ public sealed partial class BoundSelect : IDisposable
         }
     }
 
+    internal static void ReleaseProgram(ExpressionProgram? program, ref Exception? firstException)
+    {
+        if (program is not null)
+        {
+            Exception? ex = program.ReleaseHostFunctions();
+            firstException ??= ex;
+        }
+    }
+
+    internal static void ThrowIfAny(Exception? firstException)
+    {
+        if (firstException is not null)
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(firstException);
+        }
+    }
+
     public void Dispose()
     {
+        Exception? firstEx = null;
         if (Arms is not null)
         {
             foreach (BoundSelect arm in Arms)
             {
-                arm.Dispose();
+                try { arm.Dispose(); } catch (Exception ex) { firstEx ??= ex; }
             }
             Arms = null;
         }
         foreach (ResultColumn c in ColumnList)
         {
-            c.Program.Dispose();
-            c.ConditionalPlan?.Dispose();
+            ReleaseProgram(c.Program, ref firstEx);
+            try { c.ConditionalPlan?.Dispose(); } catch (Exception ex) { firstEx ??= ex; }
         }
         if (Tree is not null)
         {
-            DisposeTree(Tree);
+            DisposeTree(Tree, ref firstEx);
             Tree = null;
         }
-        Where?.Dispose();
-        Having?.Dispose();
-        foreach (BoundExpression k in Keys)
+        ReleaseProgram(Where, ref firstEx);
+        ReleaseProgram(Having, ref firstEx);
+        foreach (ExpressionProgram k in Keys)
         {
-            k.Dispose();
+            ReleaseProgram(k, ref firstEx);
         }
         foreach (AggregateSpec a in Aggregates)
         {
-            a.Argument?.Dispose();
+            ReleaseProgram(a.Argument, ref firstEx);
         }
         foreach (OrderKey o in Order)
         {
             if (o.OutputColumnIndex < 0)
             {
-                o.Program.Dispose();
+                ReleaseProgram(o.Program, ref firstEx);
             }
         }
-        Crosstab?.Dispose();
+        try { Crosstab?.Dispose(); } catch (Exception ex) { firstEx ??= ex; }
         Crosstab = null;
         foreach (SourceSlot s in SourceList)
         {
-            s.Subquery?.Dispose();
+            try { s.Subquery?.Dispose(); } catch (Exception ex) { firstEx ??= ex; }
         }
         foreach (BoundSubquery sub in Subqueries)
         {
-            sub.Dispose();
+            try { sub.Dispose(); } catch (Exception ex) { firstEx ??= ex; }
         }
         foreach (ComplexValueExpansion exp in ComplexExpansionList)
         {
-            exp.ValueReader.Dispose();
+            ReleaseProgram(exp.ValueReader, ref firstEx);
         }
         SourceList.Clear();
         Subqueries.Clear();
@@ -1918,23 +1942,24 @@ public sealed partial class BoundSelect : IDisposable
         {
             _syntax.Dispose();
         }
+        ThrowIfAny(firstEx);
     }
 
-    private static void DisposeTree(SourceNode node)
+    private static void DisposeTree(SourceNode node, ref Exception? firstEx)
     {
         switch (node)
         {
             case JoinNode j:
-                j.On?.Dispose();
-                j.PreservedOnFilter?.Dispose();
-                j.CrossSideOn?.Dispose();
-                DisposeTree(j.Left);
-                DisposeTree(j.Right);
+                ReleaseProgram(j.On, ref firstEx);
+                ReleaseProgram(j.PreservedOnFilter, ref firstEx);
+                ReleaseProgram(j.CrossSideOn, ref firstEx);
+                DisposeTree(j.Left, ref firstEx);
+                DisposeTree(j.Right, ref firstEx);
                 break;
             case CrossNode c:
                 foreach (SourceNode item in c.Items)
                 {
-                    DisposeTree(item);
+                    DisposeTree(item, ref firstEx);
                 }
                 break;
         }
@@ -2024,13 +2049,13 @@ public sealed partial class BoundSelect : IDisposable
         }
     }
 
-    internal void SetWhere(BoundExpression where) => Where = where;
+    internal void SetWhere(ExpressionProgram where) => Where = where;
 
     internal void SetTwoTable(TwoTableJoin two) => TwoTable = two;
 
     internal void SetSingleWhereOrder(SingleTableWhereOrder order) => SingleWhereOrder = order;
 
-    internal void SetHaving(BoundExpression having) => Having = having;
+    internal void SetHaving(ExpressionProgram having) => Having = having;
 
     internal void SetGrouped() => Grouped = true;
 
@@ -2055,15 +2080,15 @@ public sealed partial class BoundSelect : IDisposable
 
 
     internal sealed class DomainPlan(
-        BoundExpression? exprProgram,
-        BoundExpression? criteriaProgram,
+        ExpressionProgram? exprProgram,
+        ExpressionProgram? criteriaProgram,
         List<BoundSubquery> subqueries,
         PortabilityRequirements portability,
         int? exprFieldType = null) : IDisposable
     {
-        public BoundExpression? ExprProgram { get; } = exprProgram;
+        public ExpressionProgram? ExprProgram { get; } = exprProgram;
 
-        public BoundExpression? CriteriaProgram { get; } = criteriaProgram;
+        public ExpressionProgram? CriteriaProgram { get; } = criteriaProgram;
 
         public List<BoundSubquery> Subqueries { get; } = subqueries;
 
@@ -2074,13 +2099,15 @@ public sealed partial class BoundSelect : IDisposable
 
         public void Dispose()
         {
-            ExprProgram?.Dispose();
-            CriteriaProgram?.Dispose();
+            Exception? firstEx = null;
+            ReleaseProgram(ExprProgram, ref firstEx);
+            ReleaseProgram(CriteriaProgram, ref firstEx);
             foreach (BoundSubquery sub in Subqueries)
             {
-                sub.Dispose();
+                try { sub.Dispose(); } catch (Exception ex) { firstEx ??= ex; }
             }
             Subqueries.Clear();
+            ThrowIfAny(firstEx);
         }
     }
 }

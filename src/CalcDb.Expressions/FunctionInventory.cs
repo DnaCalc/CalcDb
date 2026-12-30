@@ -19,7 +19,7 @@ public enum FunctionAvailability : byte
     NotAvailableInQuery,
 }
 
-/// <summary>Expression-layer functions evaluated directly in <see cref="BoundExpression"/> rather than as one <see cref="ScalarOperation"/>.</summary>
+/// <summary>Expression-layer functions evaluated directly in <see cref="ExpressionEvaluator"/> rather than as one <see cref="ScalarOperation"/>.</summary>
 internal enum ExprFunction : byte
 {
     None,
@@ -318,7 +318,7 @@ public static class FunctionInventory
         Expr("IsMissing", ExprFunction.IsMissing, StaticType.Boolean);
         Expr("IsObject", ExprFunction.IsObject, StaticType.Boolean);
         // evidence/r-q58-ready-gate/ddl-ado-guid-default-genguid-accdb: GenGUID() is available only in DefaultValue expressions
-        // (queries continue to fail 3085 and Find fails 3072 via BoundExpression.Builder.Call).
+        // (queries continue to fail 3085 and Find fails 3072 via ExpressionProgram.Builder.Call).
         Expr("GenGUID", ExprFunction.GenGUID, StaticType.Value);
 
         // Standalone ACE unknown functions (3085 in queries, 3072 in Find):

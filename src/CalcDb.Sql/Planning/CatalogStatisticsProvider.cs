@@ -482,7 +482,7 @@ public sealed class CatalogStatisticsProvider
     /// </summary>
     public double EstimateGroupByCardinality(
         double inputRows,
-        IReadOnlyList<BoundExpression> groupKeys,
+        IReadOnlyList<ExpressionProgram> groupKeys,
         IReadOnlyList<SourceSlot> sources)
     {
         double clampedInput = Math.Max(1.0, inputRows);

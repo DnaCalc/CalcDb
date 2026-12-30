@@ -255,6 +255,9 @@ public sealed class HashAggregateOp : IPhysicalOperator
             && _bound.Sources[0].Subquery is null
             && _bound.ComplexExpansionList.Count == 0;
 
+        ExpressionEvaluator[] keyEvaluators = CreateKeyEvaluators(_bound);
+        ExpressionEvaluator?[] aggArgEvaluators = CreateAggArgEvaluators(_bound);
+        using ExpressionEvaluator? havingEval = _bound.Having?.CreateEvaluator();
         try
         {
             while (true)
@@ -278,7 +281,7 @@ public sealed class HashAggregateOp : IPhysicalOperator
                 InputRowCount++;
                 BindStandaloneRow(row);
 
-                if (!EvaluateGroupKeys(_bound, _evalRow!, keys, probe, allowGroupByAllLengths, allowDerivedBaseMemo: false, isDerivedOrSubquery: context.IsSubquery, mapFail, out failure))
+                if (!EvaluateGroupKeys(_bound, _evalRow!, keys, keyEvaluators, probe, allowGroupByAllLengths, allowDerivedBaseMemo: false, isDerivedOrSubquery: context.IsSubquery, mapFail, out failure))
                 {
                     ReleasePhysicalRowValues(ref row);
                     Family2ExecutionHelpers.ClearProbe(probe, keys);
@@ -389,7 +392,7 @@ public sealed class HashAggregateOp : IPhysicalOperator
 
                 for (int a = 0; a < aggregates.Count; a++)
                 {
-                    if (!AggregateEvaluator.Step(_bound, _evalRow!, aggregates[a], ref CollectionsMarshal.AsSpan(states)[(group * aggregates.Count) + a], mixedBigIntSumColumns, ref unprobedMixedBigInt, mapFail, out failure))
+                    if (!AggregateEvaluator.Step(_bound, _evalRow!, aggregates[a], aggArgEvaluators[a], ref CollectionsMarshal.AsSpan(states)[(group * aggregates.Count) + a], mixedBigIntSumColumns, ref unprobedMixedBigInt, mapFail, out failure))
                     {
                         ReleasePhysicalRowValues(ref row);
                         return false;
@@ -440,16 +443,16 @@ public sealed class HashAggregateOp : IPhysicalOperator
                     groupRow[c] = slots[(g * slotWidth) + c];
                     slots[(g * slotWidth) + c] = default;
                 }
-                if (_bound.Having is { } having)
+                if (havingEval is not null)
                 {
                     _evalRow!.BindReader(null);
                     _evalRow.BindTuple(groupRow, null);
-                    RowTest t = having.Test(_evalRow);
+                    RowTest t = havingEval.Test(_evalRow);
                     if (t == RowTest.Failed)
                     {
                         Family2ExecutionHelpers.ClearProbe(groupRow, slotWidth);
                         ClearOutputRows(output);
-                        failure = mapFail(having.LastFailure!);
+                        failure = mapFail(havingEval.LastFailure!);
                         return false;
                     }
                     if (t == RowTest.NoMatch)
@@ -471,6 +474,8 @@ public sealed class HashAggregateOp : IPhysicalOperator
         }
         finally
         {
+            SelectProjectionCoercer.DisposeEvaluators(keyEvaluators);
+            SelectProjectionCoercer.DisposeEvaluators(aggArgEvaluators);
             ReleaseLeases();
             Family2ExecutionHelpers.ClearProbe(probe, keys);
             compositeKeys.Dispose();
@@ -581,6 +586,9 @@ public sealed class HashAggregateOp : IPhysicalOperator
             return true;
         }
 
+        ExpressionEvaluator[] keyEvaluators = CreateKeyEvaluators(_bound);
+        ExpressionEvaluator?[] aggArgEvaluators = CreateAggArgEvaluators(_bound);
+        using ExpressionEvaluator? havingEval = _bound.Having?.CreateEvaluator();
         try
         {
             // Import any preloaded resident groups from an on-demand budget overflow transition!
@@ -629,7 +637,7 @@ public sealed class HashAggregateOp : IPhysicalOperator
                 {
                     AggregateState st = AggregateEvaluator.ToAggregateState(pendGrp!.Accumulators[a]);
                     pendGrp.Accumulators[a].Value = default;
-                    if (!AggregateEvaluator.Step(_bound, _evalRow!, aggregates[a], ref st, mixedBigIntSumColumns, ref unprobedMixedBigInt, mapFail, out failure))
+                    if (!AggregateEvaluator.Step(_bound, _evalRow!, aggregates[a], aggArgEvaluators[a], ref st, mixedBigIntSumColumns, ref unprobedMixedBigInt, mapFail, out failure))
                     {
                         SelectValues.Clear(ref st.Value);
                         return false;
@@ -662,7 +670,7 @@ public sealed class HashAggregateOp : IPhysicalOperator
 
                 InputRowCount++;
                 BindStandaloneRow(row);
-                if (!EvaluateGroupKeys(_bound, _evalRow!, keys, probe, allowGroupByAllLengths, allowDerivedBaseMemo: false, isDerivedOrSubquery: context.IsSubquery, mapFail, out failure))
+                if (!EvaluateGroupKeys(_bound, _evalRow!, keys, keyEvaluators, probe, allowGroupByAllLengths, allowDerivedBaseMemo: false, isDerivedOrSubquery: context.IsSubquery, mapFail, out failure))
                 {
                     ReleasePhysicalRowValues(ref row);
                     Family2ExecutionHelpers.ClearProbe(probe, keys);
@@ -688,7 +696,7 @@ public sealed class HashAggregateOp : IPhysicalOperator
                 {
                     AggregateState st = AggregateEvaluator.ToAggregateState(group!.Accumulators[a]);
                     group.Accumulators[a].Value = default;
-                    if (!AggregateEvaluator.Step(_bound, _evalRow!, aggregates[a], ref st, mixedBigIntSumColumns, ref unprobedMixedBigInt, mapFail, out failure))
+                    if (!AggregateEvaluator.Step(_bound, _evalRow!, aggregates[a], aggArgEvaluators[a], ref st, mixedBigIntSumColumns, ref unprobedMixedBigInt, mapFail, out failure))
                     {
                         SelectValues.Clear(ref st.Value);
                         ReleasePhysicalRowValues(ref row);
@@ -731,15 +739,15 @@ public sealed class HashAggregateOp : IPhysicalOperator
                                 return finFail;
                             }
                         }
-                        if (_bound.Having is { } having)
+                        if (havingEval is not null)
                         {
                             _evalRow!.BindReader(null);
                             _evalRow.BindTuple(rowVals, null);
-                            RowTest t = having.Test(_evalRow);
+                            RowTest t = havingEval.Test(_evalRow);
                             if (t == RowTest.Failed)
                             {
                                 Family2ExecutionHelpers.ClearProbe(rowVals, slotWidth);
-                                return mapFail(having.LastFailure!);
+                                return mapFail(havingEval.LastFailure!);
                             }
                             if (t == RowTest.NoMatch)
                             {
@@ -787,6 +795,8 @@ public sealed class HashAggregateOp : IPhysicalOperator
         }
         finally
         {
+            SelectProjectionCoercer.DisposeEvaluators(keyEvaluators);
+            SelectProjectionCoercer.DisposeEvaluators(aggArgEvaluators);
             Family2ExecutionHelpers.ClearProbe(probe, keys);
             store.Dispose();
         }
@@ -969,12 +979,14 @@ public sealed class HashAggregateOp : IPhysicalOperator
         Func<ExpressionFailure, SqlFailure> mapFail = host.At;
         bool isDerivedOrSubquery = host.IsDerivedTable || host.IsSubquery;
 
+        ExpressionEvaluator[] keyEvaluators = CreateKeyEvaluators(plan);
+        ExpressionEvaluator?[] aggArgEvaluators = CreateAggArgEvaluators(plan);
         try
         {
             foreach (ResultRow root in roots)
             {
                 host.Stand(root);
-                if (!EvaluateGroupKeys(plan, host, keys, probe, allowGroupByAllLengths, allowDerivedBaseMemoGroupBy, isDerivedOrSubquery, mapFail, out failure))
+                if (!EvaluateGroupKeys(plan, host, keys, keyEvaluators, probe, allowGroupByAllLengths, allowDerivedBaseMemoGroupBy, isDerivedOrSubquery, mapFail, out failure))
                 {
                     Family2ExecutionHelpers.ClearProbe(probe, keys);
                     return null;
@@ -1045,7 +1057,7 @@ public sealed class HashAggregateOp : IPhysicalOperator
 
                 for (int a = 0; a < aggregates.Count; a++)
                 {
-                    if (!AggregateEvaluator.Step(plan, host, aggregates[a], ref CollectionsMarshal.AsSpan(states)[(group * aggregates.Count) + a], mixedBigIntSumColumns, ref unprobedMixedBigInt, mapFail, out failure))
+                    if (!AggregateEvaluator.Step(plan, host, aggregates[a], aggArgEvaluators[a], ref CollectionsMarshal.AsSpan(states)[(group * aggregates.Count) + a], mixedBigIntSumColumns, ref unprobedMixedBigInt, mapFail, out failure))
                     {
                         return null;
                     }
@@ -1066,6 +1078,8 @@ public sealed class HashAggregateOp : IPhysicalOperator
         }
         finally
         {
+            SelectProjectionCoercer.DisposeEvaluators(keyEvaluators);
+            SelectProjectionCoercer.DisposeEvaluators(aggArgEvaluators);
             Family2ExecutionHelpers.ClearProbe(probe, keys);
             groupCompositeKeys.Dispose();
         }
@@ -1090,15 +1104,16 @@ public sealed class HashAggregateOp : IPhysicalOperator
         }
 
         var rows = new List<ResultRow>();
+        using ExpressionEvaluator? havingEval = plan.Having?.CreateEvaluator();
         foreach (int g in sorted)
         {
-            if (plan.Having is { } having)
+            if (havingEval is not null)
             {
                 host.CurrentGroup = g;
-                RowTest t = having.Test(host);
+                RowTest t = havingEval.Test(host);
                 if (t == RowTest.Failed)
                 {
-                    failure = host.At(having.LastFailure!);
+                    failure = host.At(havingEval.LastFailure!);
                     return null;
                 }
                 if (t == RowTest.NoMatch)
@@ -1175,12 +1190,15 @@ public sealed class HashAggregateOp : IPhysicalOperator
         bool isDerivedOrSubquery = host.IsDerivedTable || host.IsSubquery;
         List<NativeVariant> slots = host.Slots;
 
+        ExpressionEvaluator[] keyEvaluators = CreateKeyEvaluators(plan);
+        ExpressionEvaluator?[] aggArgEvaluators = CreateAggArgEvaluators(plan);
+        using ExpressionEvaluator? havingEval = plan.Having?.CreateEvaluator();
         try
         {
             foreach (ResultRow root in roots)
             {
                 host.Stand(root);
-                if (!EvaluateGroupKeys(plan, host, keys, probe, allowGroupByAllLengths, allowDerivedBaseMemoGroupBy, isDerivedOrSubquery, mapFail, out failure))
+                if (!EvaluateGroupKeys(plan, host, keys, keyEvaluators, probe, allowGroupByAllLengths, allowDerivedBaseMemoGroupBy, isDerivedOrSubquery, mapFail, out failure))
                 {
                     Family2ExecutionHelpers.ClearProbe(probe, keys);
                     return null;
@@ -1256,7 +1274,7 @@ public sealed class HashAggregateOp : IPhysicalOperator
                 {
                     AggregateState st = AggregateEvaluator.ToAggregateState(group!.Accumulators[a]);
                     group.Accumulators[a].Value = default;
-                    if (!AggregateEvaluator.Step(plan, host, aggregates[a], ref st, mixedBigIntSumColumns, ref unprobedMixedBigInt, mapFail, out failure))
+                    if (!AggregateEvaluator.Step(plan, host, aggregates[a], aggArgEvaluators[a], ref st, mixedBigIntSumColumns, ref unprobedMixedBigInt, mapFail, out failure))
                     {
                         SelectValues.Clear(ref st.Value);
                         return null;
@@ -1299,13 +1317,13 @@ public sealed class HashAggregateOp : IPhysicalOperator
                                 return finFail;
                             }
                         }
-                        if (plan.Having is { } having)
+                        if (havingEval is not null)
                         {
                             host.CurrentGroup = g;
-                            RowTest t = having.Test(host);
+                            RowTest t = havingEval.Test(host);
                             if (t == RowTest.Failed)
                             {
-                                return host.At(having.LastFailure!);
+                                return host.At(havingEval.LastFailure!);
                             }
                             if (t == RowTest.NoMatch)
                             {
@@ -1358,6 +1376,8 @@ public sealed class HashAggregateOp : IPhysicalOperator
         }
         finally
         {
+            SelectProjectionCoercer.DisposeEvaluators(keyEvaluators);
+            SelectProjectionCoercer.DisposeEvaluators(aggArgEvaluators);
             store.Dispose();
         }
     }
@@ -1410,6 +1430,8 @@ public sealed class HashAggregateOp : IPhysicalOperator
 
         int[] idx = new int[slotsList.Count];
         int steps = 0;
+        ExpressionEvaluator?[] aggArgEvaluators = CreateAggArgEvaluators(plan);
+        using ExpressionEvaluator? havingEval = plan.Having?.CreateEvaluator();
         try
         {
             while (true)
@@ -1427,7 +1449,7 @@ public sealed class HashAggregateOp : IPhysicalOperator
                 {
                     for (int a = 0; a < aggregates.Count; a++)
                     {
-                        if (!AggregateEvaluator.Step(plan, host, aggregates[a], ref states[a], mixedBigIntSumColumns, ref unprobedMixedBigInt, mapFail, out failure))
+                        if (!AggregateEvaluator.Step(plan, host, aggregates[a], aggArgEvaluators[a], ref states[a], mixedBigIntSumColumns, ref unprobedMixedBigInt, mapFail, out failure))
                         {
                             return null;
                         }
@@ -1464,13 +1486,13 @@ public sealed class HashAggregateOp : IPhysicalOperator
                 }
             }
             var rows = new List<ResultRow>(1);
-            if (plan.Having is { } having)
+            if (havingEval is not null)
             {
                 host.CurrentGroup = 0;
-                RowTest t = having.Test(host);
+                RowTest t = havingEval.Test(host);
                 if (t == RowTest.Failed)
                 {
-                    failure = host.At(having.LastFailure!);
+                    failure = host.At(havingEval.LastFailure!);
                     return null;
                 }
                 if (t == RowTest.NoMatch)
@@ -1483,6 +1505,7 @@ public sealed class HashAggregateOp : IPhysicalOperator
         }
         finally
         {
+            SelectProjectionCoercer.DisposeEvaluators(aggArgEvaluators);
             for (int a = 0; a < states.Length; a++)
             {
                 SelectValues.Clear(ref states[a].Value);
@@ -1490,10 +1513,31 @@ public sealed class HashAggregateOp : IPhysicalOperator
         }
     }
 
+    internal static ExpressionEvaluator[] CreateKeyEvaluators(BoundSelect plan)
+    {
+        var arr = new ExpressionEvaluator[plan.Keys.Count];
+        for (int i = 0; i < arr.Length; i++)
+        {
+            arr[i] = plan.Keys[i].CreateEvaluator();
+        }
+        return arr;
+    }
+
+    internal static ExpressionEvaluator?[] CreateAggArgEvaluators(BoundSelect plan)
+    {
+        var arr = new ExpressionEvaluator?[plan.Aggregates.Count];
+        for (int i = 0; i < arr.Length; i++)
+        {
+            arr[i] = plan.Aggregates[i].Argument?.CreateEvaluator();
+        }
+        return arr;
+    }
+
     internal static bool EvaluateGroupKeys(
         BoundSelect plan,
         IExpressionRow row,
         int keys,
+        ExpressionEvaluator[] keyEvaluators,
         NativeVariant[] probe,
         bool allowGroupByAllLengths,
         bool allowDerivedBaseMemo,
@@ -1504,14 +1548,15 @@ public sealed class HashAggregateOp : IPhysicalOperator
         failure = null;
         for (int k = 0; k < keys; k++)
         {
-            BoundExpression key = plan.Keys[k];
-            if (!key.Evaluate(row))
+            ExpressionProgram key = plan.Keys[k];
+            ExpressionEvaluator keyEval = keyEvaluators[k];
+            if (!keyEval.Evaluate(row))
             {
                 Family2ExecutionHelpers.ClearProbe(probe, k);
-                failure = mapFail(key.LastFailure!);
+                failure = mapFail(keyEval.LastFailure!);
                 return false;
             }
-            if (key.ValueIsExtendedDateTime && key.UsesDomainFunctions)
+            if (keyEval.ValueIsExtendedDateTime && key.UsesDomainFunctions)
             {
                 Family2ExecutionHelpers.ClearProbe(probe, k);
                 failure = SqlFailure.Open(
@@ -1520,9 +1565,9 @@ public sealed class HashAggregateOp : IPhysicalOperator
                     "GROUP BY over a DATETIME2 domain-function expression is not recorded");
                 return false;
             }
-            if (plan.KeyCoerceToText[k] && key.Value.Vt is not (ushort)VarType.Null and not (ushort)VarType.Empty && (key.ValueIsExtendedDateTime || key.Value.Vt != (ushort)VarType.Bstr))
+            if (plan.KeyCoerceToText[k] && keyEval.Value.Vt is not (ushort)VarType.Null and not (ushort)VarType.Empty && (keyEval.ValueIsExtendedDateTime || keyEval.Value.Vt != (ushort)VarType.Bstr))
             {
-                if (!SelectProjectionCoercer.TryProjectValue(key.Value, 10, plan.Context, SqlPhase.Open, out NativeVariant asText, out failure, key.ValueIsExtendedDateTime))
+                if (!SelectProjectionCoercer.TryProjectValue(keyEval.Value, 10, plan.Context, SqlPhase.Open, out NativeVariant asText, out failure, keyEval.ValueIsExtendedDateTime))
                 {
                     Family2ExecutionHelpers.ClearProbe(probe, k);
                     failure ??= SqlFailure.Open(SqlPhase.Open, "NotModelled.MixedOrderTypes", "GROUP BY text coercion failed");
@@ -1531,7 +1576,7 @@ public sealed class HashAggregateOp : IPhysicalOperator
                 probe[k] = asText;
                 continue;
             }
-            if (plan.KeyMemoPrefix[k] && key.Value.Vt == (ushort)VarType.Bstr && Bstrs.Chars(key.Value.Pointer).Length > 255)
+            if (plan.KeyMemoPrefix[k] && keyEval.Value.Vt == (ushort)VarType.Bstr && Bstrs.Chars(keyEval.Value.Pointer).Length > 255)
             {
                 bool isCalculatedMemo = key.BareField?.Column is { } memoCol && memoCol.CalculatedResultType == NativeTypes.Memo;
                 if (plan.KeyReferenced[k])
@@ -1549,11 +1594,11 @@ public sealed class HashAggregateOp : IPhysicalOperator
                     }
                     // evidence/r-q93-ready-gate/memo-index-and-order-by-memo-accdb-mdb (75e53236cb.a1 calls 71, 166 ACCDB & MDB):
                     // GROUP BY over a plain Memo column on single-table General-collation Snapshot groups on the 255-character prefix and returns 255-character truncated BSTRs.
-                    probe[k] = new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = Family2ExecutionHelpers.AllocBstrPrefix(key.Value.Pointer, 255) };
+                    probe[k] = new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = Family2ExecutionHelpers.AllocBstrPrefix(keyEval.Value.Pointer, 255) };
                     continue;
                 }
             }
-            probe[k] = SelectValues.Copy(key.Value);
+            probe[k] = SelectValues.Copy(keyEval.Value);
         }
         return true;
     }

@@ -261,21 +261,34 @@ public sealed unsafe class CrosstabOp : IPhysicalOperator
         }
 
         SqlFailure? unprobedMixedBigInt = null;
+        var keyEvaluators = new ExpressionEvaluator[keys];
+        var aggArgEvaluators = new ExpressionEvaluator?[aggregates.Count];
+        using ExpressionEvaluator pivotEval = xtab.Pivot.CreateEvaluator();
+        using ExpressionEvaluator transformEval = xtab.Transform.CreateEvaluator();
         try
         {
+            for (int k = 0; k < keys; k++)
+            {
+                keyEvaluators[k] = plan.Keys[k].CreateEvaluator();
+            }
+            for (int a = 0; a < aggregates.Count; a++)
+            {
+                aggArgEvaluators[a] = aggregates[a].Argument?.CreateEvaluator();
+            }
             foreach (ResultRow root in roots)
             {
                 host.Stand(root);
                 for (int k = 0; k < keys; k++)
                 {
-                    BoundExpression key = plan.Keys[k];
-                    if (!key.Evaluate(host))
+                    ExpressionProgram key = plan.Keys[k];
+                    ExpressionEvaluator keyEval = keyEvaluators[k];
+                    if (!keyEval.Evaluate(host))
                     {
                         Family2ExecutionHelpers.ClearProbe(probe, k);
-                        failure = host.At(key.LastFailure!);
+                        failure = host.At(keyEval.LastFailure!);
                         return null;
                     }
-                    if (key.ValueIsExtendedDateTime && key.UsesDomainFunctions)
+                    if (keyEval.ValueIsExtendedDateTime && key.UsesDomainFunctions)
                     {
                         Family2ExecutionHelpers.ClearProbe(probe, k);
                         failure = SqlFailure.Open(
@@ -284,9 +297,9 @@ public sealed unsafe class CrosstabOp : IPhysicalOperator
                             "GROUP BY over a DATETIME2 domain-function expression is not recorded");
                         return null;
                     }
-                    if (plan.KeyCoerceToText[k] && key.Value.Vt is not (ushort)VarType.Null and not (ushort)VarType.Empty && (key.ValueIsExtendedDateTime || key.Value.Vt != (ushort)VarType.Bstr))
+                    if (plan.KeyCoerceToText[k] && keyEval.Value.Vt is not (ushort)VarType.Null and not (ushort)VarType.Empty && (keyEval.ValueIsExtendedDateTime || keyEval.Value.Vt != (ushort)VarType.Bstr))
                     {
-                        if (!SelectProjectionCoercer.TryProjectValue(key.Value, 10, plan.Context, SqlPhase.Open, out NativeVariant asText, out failure, key.ValueIsExtendedDateTime))
+                        if (!SelectProjectionCoercer.TryProjectValue(keyEval.Value, 10, plan.Context, SqlPhase.Open, out NativeVariant asText, out failure, keyEval.ValueIsExtendedDateTime))
                         {
                             Family2ExecutionHelpers.ClearProbe(probe, k);
                             failure ??= SqlFailure.Open(SqlPhase.Open, "NotModelled.MixedOrderTypes", "GROUP BY text coercion failed");
@@ -295,13 +308,13 @@ public sealed unsafe class CrosstabOp : IPhysicalOperator
                         probe[k] = asText;
                         continue;
                     }
-                    if (plan.KeyMemoPrefix[k] && plan.KeyReferenced[k] && key.Value.Vt == (ushort)VarType.Bstr && Bstrs.Chars(key.Value.Pointer).Length > 255)
+                    if (plan.KeyMemoPrefix[k] && plan.KeyReferenced[k] && keyEval.Value.Vt == (ushort)VarType.Bstr && Bstrs.Chars(keyEval.Value.Pointer).Length > 255)
                     {
                         Family2ExecutionHelpers.ClearProbe(probe, k);
                         failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.GroupByLongValue", "projected GROUP BY Memo longer than 255 units (qualified.md R-SORT-3 Length510)");
                         return null;
                     }
-                    probe[k] = SelectValues.Copy(key.Value);
+                    probe[k] = SelectValues.Copy(keyEval.Value);
                 }
 
                 int probeKeyLen = 0;
@@ -386,16 +399,16 @@ public sealed unsafe class CrosstabOp : IPhysicalOperator
                 }
                 Family2ExecutionHelpers.ClearProbe(probe, keys);
 
-                if (!xtab.Pivot.Evaluate(host))
+                if (!pivotEval.Evaluate(host))
                 {
-                    failure = host.At(xtab.Pivot.LastFailure!);
+                    failure = host.At(pivotEval.LastFailure!);
                     return null;
                 }
-                NativeVariant pivotVal = xtab.Pivot.Value;
+                NativeVariant pivotVal = pivotEval.Value;
                 int bucketIndex;
                 if (xtab.PivotIn is { } fixedEntries)
                 {
-                    bool isDt2Pivot = xtab.PivotDaoType == 26 || xtab.Pivot.ValueIsExtendedDateTime;
+                    bool isDt2Pivot = xtab.PivotDaoType == 26 || pivotEval.ValueIsExtendedDateTime;
                     bucketIndex = MatchFixedPivotBucket(pivotVal, fixedEntries, fixedTextVariants!, collation, isDt2Pivot, out failure);
                     if (failure is not null)
                     {
@@ -413,7 +426,7 @@ public sealed unsafe class CrosstabOp : IPhysicalOperator
 
                 for (int a = 0; a < rowAggCount; a++)
                 {
-                    if (!AggregateEvaluator.Step(plan, host, aggregates[a], ref CollectionsMarshal.AsSpan(rowStates)[(group * rowAggCount) + a], mixedBigIntSumColumns, ref unprobedMixedBigInt, host.At, out failure))
+                    if (!AggregateEvaluator.Step(plan, host, aggregates[a], aggArgEvaluators[a], ref CollectionsMarshal.AsSpan(rowStates)[(group * rowAggCount) + a], mixedBigIntSumColumns, ref unprobedMixedBigInt, host.At, out failure))
                     {
                         return null;
                     }
@@ -428,7 +441,7 @@ public sealed unsafe class CrosstabOp : IPhysicalOperator
                     }
                     for (int a = 0; a < xtabAggCount; a++)
                     {
-                        if (!AggregateEvaluator.Step(plan, host, aggregates[rowAggCount + a], ref cell[a], mixedBigIntSumColumns, ref unprobedMixedBigInt, host.At, out failure))
+                        if (!AggregateEvaluator.Step(plan, host, aggregates[rowAggCount + a], aggArgEvaluators[rowAggCount + a], ref cell[a], mixedBigIntSumColumns, ref unprobedMixedBigInt, host.At, out failure))
                         {
                             return null;
                         }
@@ -593,15 +606,15 @@ public sealed unsafe class CrosstabOp : IPhysicalOperator
                             return null;
                         }
                     }
-                    if (!xtab.Transform.Evaluate(host))
+                    if (!transformEval.Evaluate(host))
                     {
-                        failure = host.At(xtab.Transform.LastFailure!);
+                        failure = host.At(transformEval.LastFailure!);
                         return null;
                     }
                     NativeVariant cellVal;
                     SqlFailure? projFailure = null;
                     if (xtab.TransformTemplate.Origin == ColumnOrigin.Expression
-                        && SelectProjectionCoercer.TryProjectValue(xtab.Transform.Value, xtab.TransformTemplate.FieldType, plan.Context, SqlPhase.Open, out NativeVariant projected, out projFailure, xtab.Transform.ValueIsExtendedDateTime))
+                        && SelectProjectionCoercer.TryProjectValue(transformEval.Value, xtab.TransformTemplate.FieldType, plan.Context, SqlPhase.Open, out NativeVariant projected, out projFailure, transformEval.ValueIsExtendedDateTime))
                     {
                         cellVal = projected;
                     }
@@ -612,7 +625,7 @@ public sealed unsafe class CrosstabOp : IPhysicalOperator
                     }
                     else
                     {
-                        cellVal = SelectValues.Copy(xtab.Transform.Value);
+                        cellVal = SelectValues.Copy(transformEval.Value);
                     }
                     pivotCells[(r * pivotCount) + p] = cellVal;
                     for (int a = 0; a < xtabAggCount; a++)
@@ -635,6 +648,8 @@ public sealed unsafe class CrosstabOp : IPhysicalOperator
         }
         finally
         {
+            SelectProjectionCoercer.DisposeEvaluators(keyEvaluators);
+            SelectProjectionCoercer.DisposeEvaluators(aggArgEvaluators);
             Family2ExecutionHelpers.ClearProbe(probe, keys);
             groupCompositeKeys.Dispose();
             if (fixedTextVariants is not null)

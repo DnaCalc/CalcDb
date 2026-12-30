@@ -340,16 +340,12 @@ public sealed class IndexedLikeAndDerivedSortTests(ITestOutputHelper output)
             db.Context.Compare,
             new DatabaseCollation(SortDescriptors.General, "1033/1"),
             CalcDb.Values.Scalar.ExpressionUse.Query);
-#pragma warning disable CS0618 // TEMPORARY_W14B_SHIM: legacy BoundExpression test caller
-        using (BoundExpression? generalLike = BoundExpression.Compile("K LIKE 'a*'", schema, generalContext, out ExpressionFailure? generalLikeFail))
-        {
-            Assert.NotNull(generalLike);
-            Assert.Null(generalLikeFail);
-        }
-        Assert.Null(BoundExpression.Compile("K NOT LIKE '*a*'", schema, generalContext, out ExpressionFailure? generalNonPrefixNotLikeFail));
+        ExpressionProgram? generalLike = ExpressionProgram.Compile("K LIKE 'a*'", schema, generalContext, out ExpressionFailure? generalLikeFail);
+        Assert.NotNull(generalLike);
+        Assert.Null(generalLikeFail);
+        Assert.Null(ExpressionProgram.Compile("K NOT LIKE '*a*'", schema, generalContext, out ExpressionFailure? generalNonPrefixNotLikeFail));
         Assert.Equal("NotModelled.IndexedLike", generalNonPrefixNotLikeFail?.NotModelled);
-        Assert.Null(BoundExpression.Compile("K ALIKE 'a%'", schema, generalContext, out ExpressionFailure? generalAlikeFail));
-#pragma warning restore CS0618
+        Assert.Null(ExpressionProgram.Compile("K ALIKE 'a%'", schema, generalContext, out ExpressionFailure? generalAlikeFail));
         Assert.Equal("NotModelled.IndexedLike", generalAlikeFail?.NotModelled);
 
         // DAO FindCriteria admits recorded 'LIKE *' as false constant (NoMatch -1, r-cursor-1b/find-like-patterns #276)

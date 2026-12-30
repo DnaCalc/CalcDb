@@ -551,7 +551,7 @@ public static class LogicalPlanBuilder
     }
 
     internal static ImmutableArray<LogicalPredicate> ExtractPredicates(
-        BoundExpression boundExpr,
+        ExpressionProgram boundExpr,
         SyntaxNode? root,
         IReadOnlyList<SourceSlot> sources,
         IReadOnlyList<QueryParameter>? parameters = null)
@@ -649,7 +649,7 @@ public static class LogicalPlanBuilder
         }
     }
 
-    private static ImmutableHashSet<LogicalColumnRef> CollectBoundColumns(BoundExpression expr, IReadOnlyList<SourceSlot> sources)
+    private static ImmutableHashSet<LogicalColumnRef> CollectBoundColumns(ExpressionProgram expr, IReadOnlyList<SourceSlot> sources)
     {
         if (expr.Fields.Count == 0)
         {

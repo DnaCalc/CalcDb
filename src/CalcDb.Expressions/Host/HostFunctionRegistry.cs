@@ -576,7 +576,7 @@ public sealed class FunctionDescriptor
     public IHostInvokerOwner RetainInvokerOutsideLock() => InvokerOwner.Retain();
 }
 
-/// <summary>A bound host-function occurrence retained by a <see cref="BoundExpression"/> (II-10 §22).</summary>
+/// <summary>A bound host-function occurrence retained by an <see cref="ExpressionProgram"/> (II-10 §22).</summary>
 public sealed class BoundFunction : IDisposable
 {
     private HostInvokerLease? _lease;
@@ -1562,9 +1562,9 @@ public sealed class HostFunctionRegistry : IDisposable
 }
 
 /// <summary>
-/// Explicit opt-in host context attached to <see cref="BoundExpression.Bind(ExpressionSyntax, ExpressionSchema, ExpressionContext, ExpressionHostContext?, out ExpressionFailure?)"/>
-/// and <see cref="BoundExpression.Evaluate"/> (II-10 §§22–27).
-/// When null, <see cref="BoundExpression"/> preserves 100% standalone scalar/SQL behavior.
+/// Explicit opt-in host context attached to <see cref="ExpressionProgram.Bind(ExpressionSyntax, ExpressionSchema, ExpressionContext, ExpressionHostContext?, out ExpressionFailure?)"/>
+/// and <see cref="ExpressionEvaluator.Evaluate(IExpressionRow)"/> (II-10 §§22–27).
+/// When null, <see cref="ExpressionProgram"/> preserves 100% standalone scalar/SQL behavior.
 /// </summary>
 public sealed class ExpressionHostContext
 {

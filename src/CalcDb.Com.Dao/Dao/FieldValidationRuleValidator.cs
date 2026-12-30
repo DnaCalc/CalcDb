@@ -47,7 +47,28 @@ internal static class FieldValidationRuleValidator
     public const string MissingParenthesisDescription =
         "Missing ), ], or Item in table-level validation expression.";
 
-    public static Failure? Validate(string tableName, TableDefinition table, ColumnDescriptor column, string text, ExpressionContext context)
+    private static ExpressionProgram? CompileCached(
+        ExpressionProgramCache? cache,
+        string source,
+        string scopeKey,
+        ExpressionContext context,
+        Func<ExpressionProgram?> compile)
+    {
+        if (cache is null)
+        {
+            return compile();
+        }
+        var key = new ExpressionProgramCacheKey(
+            source,
+            cache.CurrentSchemaGeneration,
+            scopeKey,
+            ExpressionProgramCache.BuildCollationKey(context),
+            context.Use,
+            HasHostContext: false);
+        return cache.GetOrAdd(key, compile);
+    }
+
+    public static Failure? Validate(string tableName, TableDefinition table, ColumnDescriptor column, string text, ExpressionContext context, ExpressionProgramCache? cache = null)
     {
         if (text.Length == 0)
         {
@@ -99,7 +120,13 @@ internal static class FieldValidationRuleValidator
             return Failure.NotImplemented($"Field.ValidationRule put with unrecorded syntax error ({syntax.Failure?.Message}; qualified.md r-q37 Open)");
         }
 
-        using BoundExpression? bound = BoundExpression.Compile(source, new ExpressionSchema(table), context, out ExpressionFailure? bindFailure);
+        ExpressionFailure? bindFailure = null;
+        ExpressionProgram? bound = CompileCached(
+            cache,
+            source,
+            $"table:{table.FirstPage}:{tableName}",
+            context,
+            () => ExpressionProgram.Compile(source, new ExpressionSchema(table), context, out bindFailure));
         if (bound is null)
         {
             if (bindFailure is { IsNotModelled: true })
@@ -169,7 +196,7 @@ internal static class FieldValidationRuleValidator
     /// (<c>evidence/r-cat-1/field-rules</c> calls 26–35, <c>evidence/r-cat-1b/field-defaultvalue-inputs-text</c>,
     /// <c>evidence/r-q56-dao-ddl-props/field-default-required-put-accdb</c>).
     /// </summary>
-    public static Failure? ValidateDefaultValue(string tableName, ColumnDescriptor column, string text, ExpressionContext context, bool isAccdb = true)
+    public static Failure? ValidateDefaultValue(string tableName, ColumnDescriptor column, string text, ExpressionContext context, bool isAccdb = true, ExpressionProgramCache? cache = null)
     {
         if (text.Length == 0)
         {
@@ -258,7 +285,13 @@ internal static class FieldValidationRuleValidator
             context.TextOrder,
             context.Ansi92Like);
 
-        using BoundExpression? bound = BoundExpression.Compile(source, EmptySchema.Instance, evalContext, out ExpressionFailure? bindFailure);
+        ExpressionFailure? bindFailure = null;
+        ExpressionProgram? bound = CompileCached(
+            cache,
+            source,
+            "empty-default",
+            evalContext,
+            () => ExpressionProgram.Compile(source, EmptySchema.Instance, evalContext, out bindFailure));
         if (bound is null)
         {
             if (bindFailure is { IsNotModelled: true })
@@ -283,9 +316,10 @@ internal static class FieldValidationRuleValidator
             return Failure.NotImplemented($"Field.DefaultValue put that fails binding ({bindFailure?.Number}: {bindFailure?.Message}; not recorded)");
         }
 
-        if (!bound.Evaluate(EmptyRow.Instance))
+        using ExpressionEvaluator evaluator = bound.CreateEvaluator();
+        if (!evaluator.Evaluate(EmptyRow.Instance, evalContext))
         {
-            ExpressionFailure? evalFail = bound.LastFailure;
+            ExpressionFailure? evalFail = evaluator.LastFailure;
             if (evalFail is { IsNotModelled: true })
             {
                 return Failure.NotModelled(evalFail.NotModelled ?? "NotModelled.DefaultValueEval", evalFail.Message);
@@ -303,7 +337,7 @@ internal static class FieldValidationRuleValidator
             return Failure.NotImplemented($"Field.DefaultValue put evaluation failure ({evalFail?.Number}: {evalFail?.Message}; not recorded)");
         }
 
-        NativeVariant evaluated = bound.Value;
+        NativeVariant evaluated = evaluator.Value;
         if (evaluated.Vt == (ushort)VarType.Null)
         {
             return null;
@@ -426,7 +460,7 @@ internal static class FieldValidationRuleValidator
     /// <see cref="CalcDb.Catalog.SchemaWriter.SetTableValidationProperty"/>.</item>
     /// </list>
     /// </summary>
-    public static Failure? ValidateTableRule(TableDefinition table, string text, ExpressionContext context)
+    public static Failure? ValidateTableRule(TableDefinition table, string text, ExpressionContext context, ExpressionProgramCache? cache = null)
     {
         if (text.Length == 0)
         {
@@ -451,7 +485,13 @@ internal static class FieldValidationRuleValidator
             return Failure.NotImplemented($"TableDef.ValidationRule put with unrecorded syntax error ({syntax.Failure?.Message}; only missing-operator 3320 is recorded in evidence/r-q42-field-rule-and/edge-forms-accdb, edge-forms-mdb, evidence/r-q59-ready-gate/valrule-clear-and-field-edges-accdb, and valrule-mdb-table-and-field)");
         }
 
-        using BoundExpression? bound = BoundExpression.Compile(trimmed, new ExpressionSchema(table), context, out ExpressionFailure? bindFailure);
+        ExpressionFailure? bindFailure = null;
+        ExpressionProgram? bound = CompileCached(
+            cache,
+            trimmed,
+            $"table:{table.FirstPage}",
+            context,
+            () => ExpressionProgram.Compile(trimmed, new ExpressionSchema(table), context, out bindFailure));
         if (bound is null)
         {
             if (bindFailure is { IsNotModelled: true })

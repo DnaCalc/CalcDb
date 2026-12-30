@@ -945,7 +945,7 @@ public sealed class AccessPathSelector
                     EstimatedCounts: counts,
                     Cost: AddCosts(child.Cost, _costModel.Estimate(counts, unitCosts)),
                     Children: [child],
-                    PredicateProgram: filter.IsHaving ? bound.Having?.Program : bound.Where?.Program,
+                    PredicateProgram: filter.IsHaving ? bound.Having : bound.Where,
                     SourceSlot: child.SourceSlot,
                     OutputSlots: child.OutputSlots);
             }
@@ -1455,7 +1455,7 @@ public sealed class AccessPathSelector
         ExpressionProgram? scanPredicate = !scan.PushedPredicates.IsDefaultOrEmpty
             && bound.Sources.Count == 1
             && bound.Where is not null
-            ? bound.Where.Program
+            ? bound.Where
             : null;
         ImmutableArray<ComplexValueExpansion> complexExpansions = bound.Sources.Count == 1 && bound.ComplexExpansionList.Count > 0
             ? [.. bound.ComplexExpansionList]
@@ -1538,7 +1538,7 @@ public sealed class AccessPathSelector
         var progs = ImmutableArray.CreateBuilder<ExpressionProgram>(bound.ColumnList.Count);
         for (int i = 0; i < bound.ColumnList.Count; i++)
         {
-            progs.Add(bound.ColumnList[i].Program.Program);
+            progs.Add(bound.ColumnList[i].Program);
         }
         return progs.MoveToImmutable();
     }
@@ -2264,7 +2264,7 @@ public sealed class AccessPathSelector
                 valueNode, bound.Sources, parameters: bound.Parameters);
             if (exprDom != SemanticContractClassifier.ComparisonDomain.Unknown && exprDom == colDom)
             {
-                ExpressionProgram? compiled = TryCompilePureBoundExpression(valueNode, bound, positionalMap);
+                ExpressionProgram? compiled = TryCompilePureExpressionProgram(valueNode, bound, positionalMap);
                 spec = SargableBoundSpec.PureExpr(op, col.PhysicalNumber, valueNode, compiledExpression: compiled);
                 return true;
             }
@@ -2317,7 +2317,7 @@ public sealed class AccessPathSelector
         }
     }
 
-    private static ExpressionProgram? TryCompilePureBoundExpression(
+    private static ExpressionProgram? TryCompilePureExpressionProgram(
         SyntaxNode valueNode,
         BoundSelect bound,
         Dictionary<SyntaxNode, int>? positionalMap)

@@ -134,7 +134,7 @@ public sealed unsafe class ComplexUnnestOp : IPhysicalOperator
         _valueEvaluators = new ExpressionEvaluator[_expansions.Length];
         for (int i = 0; i < _expansions.Length; i++)
         {
-            _valueEvaluators[i] = _expansions[i].ValueReader.Program.CreateEvaluator();
+            _valueEvaluators[i] = _expansions[i].ValueReader.CreateEvaluator();
         }
 
         context.MarkOperatorExecuted(Metadata.OperatorId);

@@ -177,7 +177,7 @@ public sealed class SelectReplayTests(ITestOutputHelper output)
             _captureLocal = capture.Environment?.UserDefaultLcid == 7177
                 ? TimeZoneInfo.ConvertTimeBySystemTimeZoneId(r.RetainedUtc.UtcDateTime, "South Africa Standard Time")
                 : r.RetainedUtc.ToLocalTime().DateTime;
-            using IDisposable clockScope = BoundExpression.PushClock(() => _captureLocal);
+            using IDisposable clockScope = ExpressionProgram.PushClock(() => _captureLocal);
             foreach (InvokeEvent e in events.OfType<InvokeEvent>())
             {
                 if (e.Member == "OpenDatabase" && e.Bind is { } dbName && e.ExcepInfo is null)

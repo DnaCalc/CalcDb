@@ -293,7 +293,7 @@ internal sealed class FilteredScan(SelectCursor owner, RowId[]? candidates = nul
             return null;
         }
         RowReader reader = owner.PrimaryReader;
-        BoundExpression? where = owner.Plan.Where;
+        ExpressionEvaluator? where = owner.GetWhereEvaluator();
         if (candidates is not null)
         {
             while (_candidatePos < candidates.Length)
@@ -406,7 +406,7 @@ internal sealed class FilteredIndexScan(SelectCursor owner, IndexNavigator navig
             return null;
         }
         RowReader reader = owner.PrimaryReader;
-        BoundExpression? where = owner.Plan.Where;
+        ExpressionEvaluator? where = owner.GetWhereEvaluator();
         IndexPosition? pos = _last is { } prev ? navigator.Next(prev) : navigator.First();
         for (; pos is { } p; pos = navigator.Next(p))
         {

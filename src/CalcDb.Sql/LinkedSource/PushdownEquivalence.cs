@@ -116,7 +116,7 @@ public sealed record LinkedUpdateMap(
 /// <summary>One ORDER BY key in a <see cref="DemandDescriptor"/>.</summary>
 public sealed record OrderKeyDemand(
     SyntaxNode? Syntax,
-    BoundExpression? Bound,
+    ExpressionProgram? Bound,
     bool Descending,
     string Label);
 
@@ -129,9 +129,9 @@ public sealed record DemandDescriptor(
     ExpressionContext SqlContext,
     PortabilityRequirements? Portability = null,
     SyntaxNode? FilterSyntax = null,
-    BoundExpression? FilterBound = null,
+    ExpressionProgram? FilterBound = null,
     IReadOnlyList<SyntaxNode>? ProjectedSyntaxes = null,
-    IReadOnlyList<BoundExpression>? ProjectedBounds = null,
+    IReadOnlyList<ExpressionProgram>? ProjectedBounds = null,
     TopClause? Top = null,
     IReadOnlyList<OrderKeyDemand>? OrderBy = null,
     SelectPredicate Predicate = SelectPredicate.All,
@@ -144,10 +144,10 @@ public sealed record DemandDescriptor(
     bool IsUnionOrCrosstab = false,
     bool HasComplexExpansions = false,
     IReadOnlyList<SyntaxNode>? GroupBySyntaxes = null,
-    IReadOnlyList<BoundExpression>? GroupByBounds = null,
+    IReadOnlyList<ExpressionProgram>? GroupByBounds = null,
     SyntaxNode? HavingSyntax = null,
-    BoundExpression? HavingBound = null,
-    IReadOnlyList<BoundExpression>? AggregateArgumentBounds = null)
+    ExpressionProgram? HavingBound = null,
+    IReadOnlyList<ExpressionProgram>? AggregateArgumentBounds = null)
 {
     /// <summary>
     /// Build a <see cref="DemandDescriptor"/> from a bound <see cref="BoundSelect"/>, capturing
@@ -164,7 +164,7 @@ public sealed record DemandDescriptor(
         }
 
         var projectedSyntaxes = new List<SyntaxNode>(select.Columns.Count);
-        var projectedBounds = new List<BoundExpression>(select.Columns.Count);
+        var projectedBounds = new List<ExpressionProgram>(select.Columns.Count);
         foreach (ResultColumn col in select.Columns)
         {
             portabilityItems.Add(col.Program.Portability);
@@ -184,14 +184,14 @@ public sealed record DemandDescriptor(
             }
         }
 
-        var groupByBounds = new List<BoundExpression>(select.Keys.Count);
-        foreach (BoundExpression keyExpr in select.Keys)
+        var groupByBounds = new List<ExpressionProgram>(select.Keys.Count);
+        foreach (ExpressionProgram keyExpr in select.Keys)
         {
             portabilityItems.Add(keyExpr.Portability);
             groupByBounds.Add(keyExpr);
         }
 
-        var aggregateArgBounds = new List<BoundExpression>(select.Aggregates.Count);
+        var aggregateArgBounds = new List<ExpressionProgram>(select.Aggregates.Count);
         foreach (AggregateSpec agg in select.Aggregates)
         {
             if (agg.Argument is not null)
@@ -537,7 +537,7 @@ public static class PushdownEquivalenceChecker
                 localResiduals.Add("LocalProjection");
             }
 
-            foreach (BoundExpression projBound in demand.ProjectedBounds)
+            foreach (ExpressionProgram projBound in demand.ProjectedBounds)
             {
                 if (projBound.Portability.IsNonPortable || projBound.BoundHostFunctions.Count > 0 || projBound.UsesDomainFunctions)
                 {
@@ -583,11 +583,11 @@ public static class PushdownEquivalenceChecker
                 && demand.HavingSyntax is null;
             bool hasTextColumn = hasNoClauseSyntax
                 || (demand.ProjectedSyntaxes?.Any(p => p.Kind == SyntaxKind.Star || InvolvesTextOperand(p, binding.Schema)) ?? false)
-                || (demand.ProjectedBounds?.Any(BoundExpressionInvolvesText) ?? false)
+                || (demand.ProjectedBounds?.Any(ExpressionProgramInvolvesText) ?? false)
                 || (demand.GroupBySyntaxes?.Any(g => InvolvesTextOperand(g, binding.Schema)) ?? false)
-                || (demand.GroupByBounds?.Any(BoundExpressionInvolvesText) ?? false)
+                || (demand.GroupByBounds?.Any(ExpressionProgramInvolvesText) ?? false)
                 || (demand.HavingSyntax is not null && InvolvesTextOperand(demand.HavingSyntax, binding.Schema))
-                || (demand.HavingBound is not null && BoundExpressionInvolvesText(demand.HavingBound));
+                || (demand.HavingBound is not null && ExpressionProgramInvolvesText(demand.HavingBound));
             if (hasTextColumn && !IsTextCollationCompatible(demand.SqlContext, caps.Filter))
             {
                 AddUnique(discriminators, PushdownDiscriminator.CollationMismatch);
@@ -619,7 +619,7 @@ public static class PushdownEquivalenceChecker
 
             if (demand.GroupByBounds is not null)
             {
-                foreach (BoundExpression groupBound in demand.GroupByBounds)
+                foreach (ExpressionProgram groupBound in demand.GroupByBounds)
                 {
                     if (groupBound.Portability.IsNonPortable || groupBound.BoundHostFunctions.Count > 0 || groupBound.UsesDomainFunctions)
                     {
@@ -647,7 +647,7 @@ public static class PushdownEquivalenceChecker
 
             if (demand.AggregateArgumentBounds is not null)
             {
-                foreach (BoundExpression aggArg in demand.AggregateArgumentBounds)
+                foreach (ExpressionProgram aggArg in demand.AggregateArgumentBounds)
                 {
                     if (aggArg.Portability.IsNonPortable || aggArg.BoundHostFunctions.Count > 0 || aggArg.UsesDomainFunctions)
                     {
@@ -854,7 +854,7 @@ public static class PushdownEquivalenceChecker
         }
         if (demand.ProjectedBounds is not null)
         {
-            foreach (BoundExpression projBound in demand.ProjectedBounds)
+            foreach (ExpressionProgram projBound in demand.ProjectedBounds)
             {
                 if (projBound.Portability.IsNonPortable || projBound.BoundHostFunctions.Count > 0 || projBound.UsesDomainFunctions)
                 {
@@ -876,7 +876,7 @@ public static class PushdownEquivalenceChecker
         }
         if (demand.GroupByBounds is not null)
         {
-            foreach (BoundExpression groupBound in demand.GroupByBounds)
+            foreach (ExpressionProgram groupBound in demand.GroupByBounds)
             {
                 if (groupBound.Portability.IsNonPortable || groupBound.BoundHostFunctions.Count > 0 || groupBound.UsesDomainFunctions)
                 {
@@ -898,7 +898,7 @@ public static class PushdownEquivalenceChecker
         }
         if (demand.AggregateArgumentBounds is not null)
         {
-            foreach (BoundExpression aggArg in demand.AggregateArgumentBounds)
+            foreach (ExpressionProgram aggArg in demand.AggregateArgumentBounds)
             {
                 if (aggArg.Portability.IsNonPortable || aggArg.BoundHostFunctions.Count > 0 || aggArg.UsesDomainFunctions)
                 {
@@ -939,7 +939,7 @@ public static class PushdownEquivalenceChecker
 
     private static void InspectFilterNode(
         SyntaxNode? syntax,
-        BoundExpression? bound,
+        ExpressionProgram? bound,
         ExpressionContext context,
         SourceBinding binding,
         bool projectionHasErroringEval,
@@ -1581,7 +1581,7 @@ public static class PushdownEquivalenceChecker
                 }
                 bool needsCollationCheck = key.Syntax is null
                     || InvolvesTextOperand(key.Syntax, binding.Schema)
-                    || BoundExpressionInvolvesText(key.Bound)
+                    || ExpressionProgramInvolvesText(key.Bound)
                     || IsPositionalTextOrderKey(key, demand, binding.Schema);
                 if (needsCollationCheck)
                 {
@@ -1626,7 +1626,7 @@ public static class PushdownEquivalenceChecker
             && string.Equals(filter.ComparisonCollationIdentity, expected, StringComparison.OrdinalIgnoreCase);
     }
 
-    private static bool BoundExpressionInvolvesText(BoundExpression? bound)
+    private static bool ExpressionProgramInvolvesText(ExpressionProgram? bound)
     {
         if (bound is null)
         {
@@ -1690,7 +1690,7 @@ public static class PushdownEquivalenceChecker
         return ordinal >= 1
             && demand.ProjectedBounds is not null
             && idx < demand.ProjectedBounds.Count
-            && BoundExpressionInvolvesText(demand.ProjectedBounds[idx]);
+            && ExpressionProgramInvolvesText(demand.ProjectedBounds[idx]);
     }
 
     private static bool InvolvesTextOperand(SyntaxNode? node, SourceSchema schema)

@@ -125,7 +125,7 @@ public sealed partial class BoundSelect
                 }
                 if (orderIndex < bound.Order.Count)
                 {
-                    BoundExpression ordProg = bound.Order[orderIndex].Program;
+                    ExpressionProgram ordProg = bound.Order[orderIndex].Program;
                     bool matchesProjected =
                         (ordProg.BareField is ColumnBinding ordField
                             && bound.ColumnList.Any(c => IsUnaliasedColumn(c)
@@ -182,7 +182,7 @@ public sealed partial class BoundSelect
         /// embedded subqueries, break derived/complex Binary/GUID slots, or double-evaluate volatile expressions.
         /// Bare complex columns (<c>NativeTypes.Complex</c>) remain refused for <c>ORDER BY</c>.
         /// </summary>
-        private SqlFailure? BindPlainPositionKey(ResultColumn target, OrderItem o, out BoundExpression? key, out SyntaxNode keyRoot)
+        private SqlFailure? BindPlainPositionKey(ResultColumn target, OrderItem o, out ExpressionProgram? key, out SyntaxNode keyRoot)
         {
             key = null;
             if (target.ConditionalPlan is not null)
@@ -364,7 +364,7 @@ public sealed partial class BoundSelect
                 bool allowBareBinaryKey = Field(k.Syntax.Root!) is { TypeCode: NativeTypes.Binary };
                 bool allowBareGuidKey = Field(k.Syntax.Root!) is { TypeCode: NativeTypes.Guid };
                 _scope.TreatAliasesAsParameters = true;
-                SqlFailure? kf = Program(k, _scope, out BoundExpression? key, allowBareBinary: allowBareBinaryKey, allowBareGuid: allowBareGuidKey);
+                SqlFailure? kf = Program(k, _scope, out ExpressionProgram? key, allowBareBinary: allowBareBinaryKey, allowBareGuid: allowBareGuidKey);
                 _scope.TreatAliasesAsParameters = false;
                 if (kf is not null)
                 {
@@ -374,7 +374,7 @@ public sealed partial class BoundSelect
                 {
                     if (EffectiveType(field.Column) == NativeTypes.Ole)
                     {
-                        key.Dispose();
+                        _ = key.ReleaseHostFunctions();
                         return Open("NotModelled.GroupByLongValue", "GROUP BY an OLE field");
                     }
                     // evidence/r-q100-ready-gate/sql-mixed-order-subquery-and-distinct-memo-accdb (d1cd977115.a1 calls 172-175):
@@ -394,7 +394,7 @@ public sealed partial class BoundSelect
                     {
                         // evidence/r-q108-ready-gate/sql-aggregates-mixed-order-and-subquery-types-accdb-mdb (3ea204a5af.a1
                         // calls 1340 ACCDB & 2429 MDB): GROUP BY over 3-way nested IIf (Long + Text + Date) fails 3464.
-                        key.Dispose();
+                        _ = key.ReleaseHostFunctions();
                         return SqlFailure.Ace(SqlPhase.Bind, 3464, SqlMessages.DataTypeMismatch);
                     }
                     // r-q53-conv-abspos-subq-loc/groupby-expr-decagg-dao-*, subq-grp-decagg-ado-*,
@@ -458,7 +458,7 @@ public sealed partial class BoundSelect
                 }
                 else
                 {
-                    key.Dispose();
+                    _ = key.ReleaseHostFunctions();
                     return Open("NotModelled.GroupByExpression", "a GROUP BY key containing a subquery");
                 }
             }
@@ -469,7 +469,7 @@ public sealed partial class BoundSelect
             ref ResultColumn column,
             string? explicitAlias,
             SyntaxNode root,
-            BoundExpression program,
+            ExpressionProgram program,
             List<SyntaxNode> keys,
             List<ColumnBinding?> keyFieldTypes,
             List<StaticTypeResult> keyStaticTypes,
@@ -718,7 +718,7 @@ public sealed partial class BoundSelect
                 output.Item = orderExpr.Text(syntax.Source);
                 _scope.TreatAliasesAsParameters = true;
                 bool[] savedKeyRefs = [.. bound.KeyReferenced];
-                SqlFailure? of = Program(orderExpr, output, out BoundExpression? key, allowBareBinary: isBinaryOrder, allowBareGuid: isGuidOrder);
+                SqlFailure? of = Program(orderExpr, output, out ExpressionProgram? key, allowBareBinary: isBinaryOrder, allowBareGuid: isGuidOrder);
                 _scope.TreatAliasesAsParameters = false;
                 if (of is not null)
                 {
@@ -738,7 +738,7 @@ public sealed partial class BoundSelect
                 bool memoPrefix = bareGroupKey && bound.KeyMemoPrefix[key!.BareSlot!.Value];
                 if (!memoPrefix && Walk(orderRoot).Any(n => (output.KeyColumn(n) is { } kc && EffectiveType(kc) == NativeTypes.Memo) || output.Aggregate(n)?.FieldType == 12))
                 {
-                    key.Dispose();
+                    _ = key.ReleaseHostFunctions();
                     return Open("NotModelled.LongValueOrder", "ORDER BY over a Memo expression or aggregate in a grouped SELECT");
                 }
                 bound.Order.Add(new OrderKey(key!, o.Descending, memoPrefix, IsMixedTextIIf(orderRoot), isGuidOrder));
@@ -788,7 +788,7 @@ public sealed partial class BoundSelect
                 output.Item = item.Alias is { } itemAlias && item.Expression!.Syntax.Root is { Kind: SyntaxKind.Name }
                     ? itemAlias
                     : item.Expression!.Text(syntax.Source);
-                if (Program(item.Expression, output, out BoundExpression? program, allowBareBinary: true, allowBareGuid: true) is { } f)
+                if (Program(item.Expression, output, out ExpressionProgram? program, allowBareBinary: true, allowBareGuid: true) is { } f)
                 {
                     return f;
                 }
@@ -812,7 +812,7 @@ public sealed partial class BoundSelect
                     // r-sql-13b/group-aggregate-placement call 45: SELECT Count(*) AS n FROM GA HAVING v > 3
                     // applies the aggregate-free HAVING predicate as a pre-aggregation row filter (returns n = 6).
                     _scope.InWhere = true;
-                    SqlFailure? hwf = Program(having, _scope, out BoundExpression? hw);
+                    SqlFailure? hwf = Program(having, _scope, out ExpressionProgram? hw);
                     _scope.InWhere = false;
                     if (hwf is not null)
                     {
@@ -828,7 +828,7 @@ public sealed partial class BoundSelect
                     }
                     output.Item = having.Text(syntax.Source);
                     _scope.TreatAliasesAsParameters = true;
-                    SqlFailure? hf = Program(having, output, out BoundExpression? h);
+                    SqlFailure? hf = Program(having, output, out ExpressionProgram? h);
                     _scope.TreatAliasesAsParameters = false;
                     if (hf is not null)
                     {
@@ -890,7 +890,7 @@ public sealed partial class BoundSelect
                 output.Item = item.Alias is { } itemAlias && item.Expression!.Syntax.Root is { Kind: SyntaxKind.Name }
                     ? itemAlias
                     : item.Expression!.Text(syntax.Source);
-                if (Program(item.Expression, output, out BoundExpression? program) is { } f)
+                if (Program(item.Expression, output, out ExpressionProgram? program) is { } f)
                 {
                     return f;
                 }
@@ -920,7 +920,7 @@ public sealed partial class BoundSelect
             }
             string transformName = xtab.TransformAlias ?? xtab.Transform.Text(syntax.Source).Trim();
             output.Item = transformName;
-            if (Program(xtab.Transform, output, out BoundExpression? transformProgram) is { } tf)
+            if (Program(xtab.Transform, output, out ExpressionProgram? transformProgram) is { } tf)
             {
                 return tf;
             }
@@ -928,7 +928,7 @@ public sealed partial class BoundSelect
             var transformTemplate = new ResultColumn(transformName, transformProgram!, xtab.Transform.Syntax.Root);
             if (BindGroupedColumnMetadata(ref transformTemplate, xtab.TransformAlias ?? transformName, xtab.Transform.Syntax.Root!, transformProgram!, keys, keyFieldTypes, keyStaticTypes, output) is { } tmf)
             {
-                transformProgram!.Dispose();
+                _ = transformProgram!.ReleaseHostFunctions();
                 return tmf;
             }
             transformTemplate.SourceTable = "";
@@ -936,17 +936,17 @@ public sealed partial class BoundSelect
             transformTemplate.IsCrosstabPivot = true;
 
             _scope.TreatAliasesAsParameters = true;
-            SqlFailure? pf = Program(xtab.Pivot, _scope, out BoundExpression? pivotProgram);
+            SqlFailure? pf = Program(xtab.Pivot, _scope, out ExpressionProgram? pivotProgram);
             _scope.TreatAliasesAsParameters = false;
             if (pf is not null)
             {
-                transformProgram!.Dispose();
+                _ = transformProgram!.ReleaseHostFunctions();
                 return pf;
             }
             if (pivotProgram!.UsesSubqueries)
             {
-                transformProgram!.Dispose();
-                pivotProgram.Dispose();
+                _ = transformProgram!.ReleaseHostFunctions();
+                _ = pivotProgram.ReleaseHostFunctions();
                 return Open("NotModelled.PivotSubquery", "subquery inside crosstab PIVOT expression");
             }
             int? pivotDaoType = pivotProgram.BareField is { } pField
@@ -967,8 +967,8 @@ public sealed partial class BoundSelect
             {
                 if (!p.Declared)
                 {
-                    transformProgram!.Dispose();
-                    pivotProgram.Dispose();
+                    _ = transformProgram!.ReleaseHostFunctions();
+                    _ = pivotProgram.ReleaseHostFunctions();
                     return SqlFailure.Ace(SqlPhase.Bind, 3070, $"The Microsoft Access database engine does not recognize '{p.Name}' as a valid field name or expression.");
                 }
             }
@@ -983,8 +983,8 @@ public sealed partial class BoundSelect
                     BoundPivotInEntry entry = CrosstabHeading.ParseInEntry(item, pivotDaoType);
                     if (!seenHeadings.TryAdd(entry.Heading, entry.Heading))
                     {
-                        transformProgram!.Dispose();
-                        pivotProgram.Dispose();
+                        _ = transformProgram!.ReleaseHostFunctions();
+                        _ = pivotProgram.ReleaseHostFunctions();
                         return SqlFailure.Ace(SqlPhase.Bind, 3104, $"Cannot specify fixed column heading '{seenHeadings[entry.Heading]}' in a crosstab query more than once.");
                     }
                     pivotIn.Add(entry);
@@ -992,8 +992,8 @@ public sealed partial class BoundSelect
                 int totalCols = rowHeadingCount + pivotIn.Count;
                 if (totalCols > 255)
                 {
-                    transformProgram!.Dispose();
-                    pivotProgram.Dispose();
+                    _ = transformProgram!.ReleaseHostFunctions();
+                    _ = pivotProgram.ReleaseHostFunctions();
                     return SqlFailure.Ace(SqlPhase.Bind, 3205, $"Too many crosstab column headers ({totalCols}).");
                 }
             }
@@ -1048,7 +1048,7 @@ public sealed partial class BoundSelect
             // Sum/Avg/Min/Max on Ole still fail 3115 and on Binary still fail 3464 below.
             bool allowBareBinaryArg = Field(node.Items[0]) is { TypeCode: NativeTypes.Binary }
                 || (kind == AggregateKind.Count && Field(node.Items[0]) is { TypeCode: NativeTypes.Ole });
-            if (Program(node.Items[0], fragment, _scope, out BoundExpression? argument, allowBareBinary: allowBareBinaryArg, allowBareGuid: node.Items[0].Kind == SyntaxKind.Name) is { } f)
+            if (Program(node.Items[0], fragment, _scope, out ExpressionProgram? argument, allowBareBinary: allowBareBinaryArg, allowBareGuid: node.Items[0].Kind == SyntaxKind.Name) is { } f)
             {
                 return f;
             }
@@ -1061,7 +1061,7 @@ public sealed partial class BoundSelect
             {
                 if (ExpressionAggregateRule(kind, node.Items[0], argument) is not { } er)
                 {
-                    argument.Dispose();
+                    _ = argument.ReleaseHostFunctions();
                     return Open("NotModelled.AggregateArgumentType", $"{node.Text} of an expression: no recorded rule for its kind and static type");
                 }
                 bound.Aggregates.Add(new AggregateSpec(kind, node, argument, er.Result, er.Type, floatingInput: er.Floating, decimalSumToDouble: er.DecimalSumToDouble));
@@ -1071,7 +1071,7 @@ public sealed partial class BoundSelect
             if ((t is NativeTypes.Memo or NativeTypes.Ole && kind is AggregateKind.Sum or AggregateKind.Avg or AggregateKind.Min or AggregateKind.Max)
                 || (t == NativeTypes.Memo && kind is AggregateKind.StDev or AggregateKind.StDevP or AggregateKind.Var or AggregateKind.VarP))
             {
-                argument.Dispose();
+                _ = argument.ReleaseHostFunctions();
                 // qualified.md SQL-AGG: Min/Max/Sum(Memo) fail 3115 (r-sql-13b/agg-yesno-memo-guid);
                 // evidence/r-q100-ready-gate/expr-agg-types-and-indexed-like-accdb (c4f1f292cf.a1 calls 108-113) and
                 // evidence/r-q108-ready-gate/sql-aggregates-mixed-order-and-subquery-types-accdb-mdb (3ea204a5af.a1):
@@ -1080,7 +1080,7 @@ public sealed partial class BoundSelect
             }
             if (t == NativeTypes.ExtendedDateTime && kind is AggregateKind.Sum or AggregateKind.Avg or AggregateKind.StDev or AggregateKind.StDevP or AggregateKind.Var or AggregateKind.VarP)
             {
-                argument.Dispose();
+                _ = argument.ReleaseHostFunctions();
                 // evidence/r-q49-dt2-draftprops/dt2-select-aggregates-dao-ado-accdb and
                 // evidence/r-q108-ready-gate/sql-aggregates-mixed-order-and-subquery-types-accdb-mdb (3ea204a5af.a1):
                 // SUM/AVG/STDEV/STDEVP/VAR/VARP(DT2) fail 3464.
@@ -1088,7 +1088,7 @@ public sealed partial class BoundSelect
             }
             if (t == NativeTypes.Binary && kind is AggregateKind.Sum or AggregateKind.Avg or AggregateKind.StDev or AggregateKind.StDevP or AggregateKind.Var or AggregateKind.VarP)
             {
-                argument.Dispose();
+                _ = argument.ReleaseHostFunctions();
                 // evidence/r-q100-ready-gate/expr-agg-types-and-indexed-like-accdb (c4f1f292cf.a1 calls 130-133) and
                 // evidence/r-q108-ready-gate/sql-aggregates-mixed-order-and-subquery-types-accdb-mdb (3ea204a5af.a1):
                 // Sum/Avg/StDev/StDevP/Var/VarP(Binary) fail 3464.
@@ -1096,7 +1096,7 @@ public sealed partial class BoundSelect
             }
             if (t == NativeTypes.Guid && kind is AggregateKind.Sum or AggregateKind.Avg or AggregateKind.StDev or AggregateKind.StDevP or AggregateKind.Var or AggregateKind.VarP)
             {
-                argument.Dispose();
+                _ = argument.ReleaseHostFunctions();
                 // r-sql-13b/agg-yesno-memo-guid #85, evidence/r-q100-ready-gate/expr-agg-types-and-indexed-like-accdb (c4f1f292cf.a1 calls 120-123), and
                 // evidence/r-q108-ready-gate/sql-aggregates-mixed-order-and-subquery-types-accdb-mdb (3ea204a5af.a1):
                 // Sum/Avg/StDev/StDevP/Var/VarP(GUID) fail ACE 3600 ("Aggregation expressions cannot use GUIDs.").
@@ -1106,7 +1106,7 @@ public sealed partial class BoundSelect
                 && kind is AggregateKind.Var or AggregateKind.VarP or AggregateKind.StDev or AggregateKind.StDevP
                 && field.Column.NumericScale is not (<= 4 or 20))
             {
-                argument.Dispose();
+                _ = argument.ReleaseHostFunctions();
                 // r-par-1/fold-decimal-avg-var-forms (FD scale 4), r-fix-expr-sql/fold-decimal-avg-var-forms (FD0 scale 0, FD20 scale 20):
                 // Decimal variance sum-rounding threshold between scale 4 and scale 20 is unrecorded.
                 return Open("NotModelled.DecimalVarianceScale", $"{node.Text} over DECIMAL({field.Column.NumericPrecision},{field.Column.NumericScale}): only scales 0..4 and 20 are recorded");
@@ -1171,7 +1171,7 @@ public sealed partial class BoundSelect
             };
             if (rule is not { } r)
             {
-                argument.Dispose();
+                _ = argument.ReleaseHostFunctions();
                 return Open("NotModelled.AggregateArgumentType", $"{node.Text} of a native type {t} field: no recorded rule");
             }
             bool floating = kind is AggregateKind.Sum or AggregateKind.Avg or AggregateKind.Var or AggregateKind.VarP or AggregateKind.StDev or AggregateKind.StDevP
@@ -1220,7 +1220,7 @@ public sealed partial class BoundSelect
         /// whose static type is not identified and every other kind/type pair (First and Last of any expression among
         /// them) stay named.
         /// </summary>
-        private (VarType Result, int Type, bool Floating, bool DecimalSumToDouble)? ExpressionAggregateRule(AggregateKind kind, SyntaxNode root, BoundExpression argument)
+        private (VarType Result, int Type, bool Floating, bool DecimalSumToDouble)? ExpressionAggregateRule(AggregateKind kind, SyntaxNode root, ExpressionProgram argument)
         {
             if (argument.BareSlot is int slot && slot >= DerivedSlot0 && slot < ComplexSlot0)
             {

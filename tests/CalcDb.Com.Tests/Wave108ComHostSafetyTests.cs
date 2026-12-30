@@ -68,23 +68,39 @@ public sealed unsafe class Wave108ComHostSafetyTests
             session.PolicyPublisher.GrantCapability("dna.host.safetyhost.gettrackedobj");
 
             // 1. One-shot Evaluate returns VT_DISPATCH (IsObject = -1), retains 0 occurrences, and frees COM object on Dispose.
-            using (BoundExpression expr = BoundExpression.Compile("IsObject(GetTrackedObj())", new EmptySchema(), QueryContext, session.Context, out ExpressionFailure? bf)!)
             {
+                ExpressionProgram prog = ExpressionProgram.Compile("IsObject(GetTrackedObj())", new EmptySchema(), QueryContext, session.Context, out ExpressionFailure? bf)!;
                 Assert.Null(bf);
-                Assert.True(expr.Evaluate(EmptyRow.Instance), expr.LastFailure?.ToString());
-                Assert.Equal((ushort)VarType.I2, expr.Value.Vt);
-                Assert.Equal(-1, unchecked((short)expr.Value.Int64));
-                Assert.Equal(0, session.OperationScope.AcceptedOccurrenceCount);
+                try
+                {
+                    using ExpressionEvaluator expr = prog.CreateEvaluator();
+                    Assert.True(expr.Evaluate(EmptyRow.Instance), expr.LastFailure?.ToString());
+                    Assert.Equal((ushort)VarType.I2, expr.Value.Vt);
+                    Assert.Equal(-1, unchecked((short)expr.Value.Int64));
+                    Assert.Equal(0, session.OperationScope.AcceptedOccurrenceCount);
+                }
+                finally
+                {
+                    _ = prog.ReleaseHostFunctions();
+                }
             }
             Assert.Equal(1, Volatile.Read(ref finalReleases));
 
             // 2. Explicit occurrence retains one COM AddRef in OperationScope; ComHostExtensionSession.Dispose releases it.
-            using (BoundExpression expr = BoundExpression.Compile("GetTrackedObj()", new EmptySchema(), QueryContext, session.Context, out ExpressionFailure? bf)!)
             {
+                ExpressionProgram prog = ExpressionProgram.Compile("GetTrackedObj()", new EmptySchema(), QueryContext, session.Context, out ExpressionFailure? bf)!;
                 Assert.Null(bf);
-                Assert.True(expr.Evaluate(EmptyRow.Instance, explicitInputOccurrence: 501), expr.LastFailure?.ToString());
-                Assert.Equal((ushort)VarType.Dispatch, expr.Value.Vt);
-                Assert.Equal(1, session.OperationScope.AcceptedOccurrenceCount);
+                try
+                {
+                    using ExpressionEvaluator expr = prog.CreateEvaluator();
+                    Assert.True(expr.Evaluate(EmptyRow.Instance, explicitInputOccurrence: 501), expr.LastFailure?.ToString());
+                    Assert.Equal((ushort)VarType.Dispatch, expr.Value.Vt);
+                    Assert.Equal(1, session.OperationScope.AcceptedOccurrenceCount);
+                }
+                finally
+                {
+                    _ = prog.ReleaseHostFunctions();
+                }
             }
             // Still alive because OperationScope holds the accepted-occurrence clone for occurrence 501.
             Assert.Equal(1, Volatile.Read(ref finalReleases));
@@ -412,23 +428,31 @@ public sealed unsafe class Wave108ComHostSafetyTests
             });
             session.PolicyPublisher.GrantCapability("dna.host.safetyhost.gettrackedobj");
 
-            using (BoundExpression expr = BoundExpression.Compile("GetTrackedObj()", new EmptySchema(), QueryContext, session.Context, out ExpressionFailure? bf)!)
             {
+                ExpressionProgram prog = ExpressionProgram.Compile("GetTrackedObj()", new EmptySchema(), QueryContext, session.Context, out ExpressionFailure? bf)!;
                 Assert.Null(bf);
-                Assert.True(expr.Evaluate(EmptyRow.Instance, explicitInputOccurrence: 801), expr.LastFailure?.ToString());
-                Assert.Equal(1, hostCom.InvokeCount);
-                Assert.Equal(1, session.OperationScope.AcceptedOccurrenceCount);
+                try
+                {
+                    using ExpressionEvaluator expr = prog.CreateEvaluator();
+                    Assert.True(expr.Evaluate(EmptyRow.Instance, explicitInputOccurrence: 801), expr.LastFailure?.ToString());
+                    Assert.Equal(1, hostCom.InvokeCount);
+                    Assert.Equal(1, session.OperationScope.AcceptedOccurrenceCount);
 
-                // Replay occurrence 801: triggers reentrant ClearAcceptedOccurrences() inside COM AddRef outside _sync!
-                clearOnNextAddRef = true;
-                Assert.True(expr.Evaluate(EmptyRow.Instance, explicitInputOccurrence: 801), expr.LastFailure?.ToString());
-                Assert.True(reenteredClear);
-                Assert.Equal(1, hostCom.InvokeCount); // Replayed, not re-invoked.
-                Assert.Equal((ushort)VarType.Dispatch, expr.Value.Vt);
-                Assert.Equal(0, session.OperationScope.AcceptedOccurrenceCount);
-                Assert.Equal(0, Volatile.Read(ref finalReleases)); // Replayed result still alive on stack slot 0.
+                    // Replay occurrence 801: triggers reentrant ClearAcceptedOccurrences() inside COM AddRef outside _sync!
+                    clearOnNextAddRef = true;
+                    Assert.True(expr.Evaluate(EmptyRow.Instance, explicitInputOccurrence: 801), expr.LastFailure?.ToString());
+                    Assert.True(reenteredClear);
+                    Assert.Equal(1, hostCom.InvokeCount); // Replayed, not re-invoked.
+                    Assert.Equal((ushort)VarType.Dispatch, expr.Value.Vt);
+                    Assert.Equal(0, session.OperationScope.AcceptedOccurrenceCount);
+                    Assert.Equal(0, Volatile.Read(ref finalReleases)); // Replayed result still alive on stack slot 0.
+                }
+                finally
+                {
+                    _ = prog.ReleaseHostFunctions();
+                }
             }
-            // Disposing BoundExpression releases the replayed result; final COM release reaches 1 cleanly.
+            // Disposing ExpressionEvaluator releases the replayed result; final COM release reaches 1 cleanly.
             Assert.Equal(1, Volatile.Read(ref finalReleases));
         }
         finally

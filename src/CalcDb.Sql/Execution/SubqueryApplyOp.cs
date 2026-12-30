@@ -425,13 +425,13 @@ public sealed class SubqueryApplyOp : IPhysicalOperator
             {
                 for (int i = 0; i < sub.OuterBindings.Count; i++)
                 {
-                    BoundExpression expr = sub.OuterBindings[i].Expression;
-                    if (!expr.Evaluate(outerRow))
+                    using ExpressionEvaluator eval = sub.OuterBindings[i].Expression.CreateEvaluator();
+                    if (!eval.Evaluate(outerRow))
                     {
-                        failure = expr.LastFailure!;
+                        failure = eval.LastFailure!;
                         return false;
                     }
-                    outerValues[i] = SelectValues.Copy(expr.Value);
+                    outerValues[i] = SelectValues.Copy(eval.Value);
                 }
             }
             return sub.Kind switch
@@ -465,7 +465,7 @@ public sealed class SubqueryApplyOp : IPhysicalOperator
     private static bool IsUncorrelatedSubqueryCacheable(BoundSubquery sub) =>
         sub.OuterBindings.Count == 0 && IsPlanDeterministic(sub.Plan);
 
-    private static bool IsExpressionDeterministic(BoundExpression? expr) =>
+    private static bool IsExpressionDeterministic(ExpressionProgram? expr) =>
         expr is null || (!expr.HasVolatileOrHostCall && !expr.UsesDomainFunctions);
 
     private static bool IsSourceNodeDeterministic(SourceNode? node)
@@ -727,6 +727,7 @@ public sealed class SubqueryApplyOp : IPhysicalOperator
                         {
                             ReadOnlySpan<byte> prefix = keyBuf[..keyLen];
                             KeyBound stopBound = KeyBound.After(prefix);
+                            using ExpressionEvaluator whereEval = plan.Where!.CreateEvaluator();
                             for (IndexPosition? p = indexNav.LowerBound(KeyBound.Low(prefix)); p is { } at; p = indexNav.Next(at))
                             {
                                 if (indexNav.IsAtOrAfter(at, stopBound) || indexNav.LastFailure is not null)
@@ -734,10 +735,10 @@ public sealed class SubqueryApplyOp : IPhysicalOperator
                                     break;
                                 }
                                 reader.Position(at.Row);
-                                RowTest test = plan.Where!.Test(row);
+                                RowTest test = whereEval.Test(row);
                                 if (test == RowTest.Failed)
                                 {
-                                    failure = plan.Where.LastFailure!;
+                                    failure = whereEval.LastFailure!;
                                     return false;
                                 }
                                 if (test == RowTest.Match)
@@ -757,10 +758,11 @@ public sealed class SubqueryApplyOp : IPhysicalOperator
                     }
                 }
 
+                using ExpressionEvaluator? scanWhereEval = plan.Where?.CreateEvaluator();
                 for (RowId? rid = reader.Scan.Next(null); rid is { } r; rid = reader.Scan.Next(r))
                 {
                     reader.Position(r);
-                    if (plan.Where is null)
+                    if (scanWhereEval is null)
                     {
                         if (cacheUncorrelated)
                         {
@@ -769,10 +771,10 @@ public sealed class SubqueryApplyOp : IPhysicalOperator
                         result = ScalarLiterals.Boolean(true);
                         return true;
                     }
-                    RowTest test = plan.Where.Test(row);
+                    RowTest test = scanWhereEval.Test(row);
                     if (test == RowTest.Failed)
                     {
-                        failure = plan.Where.LastFailure!;
+                        failure = scanWhereEval.LastFailure!;
                         return false;
                     }
                     if (test == RowTest.Match)

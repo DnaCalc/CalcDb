@@ -20,16 +20,16 @@ internal static unsafe class SelectProjectionCoercer
 {
     /// <summary>
     /// Owned per-operator evaluator bundle for a <see cref="ResultColumn"/>'s <see cref="IIfProjectionPlan"/>
-    /// so <see cref="ProjectOp"/> executes without mutating <see cref="BoundExpression"/> instances.
+    /// so <see cref="ProjectOp"/> executes without mutating shared <see cref="ExpressionProgram"/> instances.
     /// </summary>
     internal sealed class ConditionalEvaluators : IDisposable
     {
         public ConditionalEvaluators(IIfProjectionPlan plan)
         {
-            Condition = plan.Condition?.Program.CreateEvaluator();
-            IsNullTarget = plan.IsNullTarget?.Program.CreateEvaluator();
-            TrueBranch = plan.TrueBranch.Program.CreateEvaluator();
-            FalseBranch = plan.FalseBranch.Program.CreateEvaluator();
+            Condition = plan.Condition?.CreateEvaluator();
+            IsNullTarget = plan.IsNullTarget?.CreateEvaluator();
+            TrueBranch = plan.TrueBranch.CreateEvaluator();
+            FalseBranch = plan.FalseBranch.CreateEvaluator();
         }
 
         public ExpressionEvaluator? Condition { get; }
@@ -47,6 +47,63 @@ internal static unsafe class SelectProjectionCoercer
     }
 
     /// <summary>
+    /// Lazily-populated, disposable per-execution cache of <see cref="ExpressionEvaluator"/> and
+    /// <see cref="ConditionalEvaluators"/> instances indexed by output column ordinal.
+    /// </summary>
+    internal sealed class ColumnEvaluatorSet(IReadOnlyList<ResultColumn> columns) : IDisposable
+    {
+        private readonly ExpressionEvaluator?[] _evaluators = new ExpressionEvaluator?[columns.Count];
+        private readonly ConditionalEvaluators?[] _conditionals = new ConditionalEvaluators?[columns.Count];
+
+        public bool TryEvaluate(
+            int columnIndex,
+            IExpressionRow source,
+            ExpressionContext context,
+            SqlPhase phase,
+            string sqlSource,
+            out NativeVariant value,
+            out ColumnSemanticFlags flags,
+            out SqlFailure? failure)
+        {
+            ResultColumn col = columns[columnIndex];
+            if (col.ConditionalPlan is { } cp)
+            {
+                ConditionalEvaluators ce = _conditionals[columnIndex] ??= new ConditionalEvaluators(cp);
+                return TryEvaluateWithEvaluator(null!, ce, source, context, phase, sqlSource, out value, out flags, out failure);
+            }
+            ExpressionEvaluator eval = _evaluators[columnIndex] ??= col.Program.CreateEvaluator();
+            return TryEvaluateWithEvaluator(eval, null, source, context, phase, sqlSource, out value, out flags, out failure);
+        }
+
+        public void Dispose()
+        {
+            for (int i = 0; i < _evaluators.Length; i++)
+            {
+                _evaluators[i]?.Dispose();
+                _evaluators[i] = null;
+            }
+            for (int i = 0; i < _conditionals.Length; i++)
+            {
+                _conditionals[i]?.Dispose();
+                _conditionals[i] = null;
+            }
+        }
+    }
+
+    internal static void DisposeEvaluators(ExpressionEvaluator?[]? evaluators)
+    {
+        if (evaluators is null)
+        {
+            return;
+        }
+        for (int i = 0; i < evaluators.Length; i++)
+        {
+            evaluators[i]?.Dispose();
+            evaluators[i] = null;
+        }
+    }
+
+    /// <summary>
     /// Returns true when reading a bare stored <c>Decimal</c> column with precision &gt; 28 whose value is non-Null
     /// (r-dec-read/accdb-daofield-sql-literal #73/#74/#116 &amp; r-ado-1b/param-decimal-scale #29).
     /// </summary>
@@ -54,70 +111,6 @@ internal static unsafe class SelectProjectionCoercer
         col.Origin is ColumnOrigin.BaseColumn or ColumnOrigin.GroupKey
         && col.SourceColumn is { Column: { TypeCode: NativeTypes.Numeric, CalculatedResultType: null, NumericPrecision: > 28 } }
         && value.Vt != (ushort)VarType.Null;
-
-    /// <summary>
-    /// Evaluates one <see cref="ResultColumn"/> using its <see cref="BoundExpression"/> (or <see cref="IIfProjectionPlan"/>),
-    /// returning the raw value and all 5 <see cref="ColumnSemanticFlags"/>.
-    /// </summary>
-    public static bool TryEvaluateColumn(
-        ResultColumn col,
-        IExpressionRow source,
-        ExpressionContext context,
-        SqlPhase phase,
-        string sqlSource,
-        out NativeVariant value,
-        out ColumnSemanticFlags flags,
-        out SqlFailure? failure)
-    {
-        value = default;
-        flags = ColumnSemanticFlags.None;
-        failure = null;
-        if (col.ConditionalPlan is { } cp)
-        {
-            bool condTrue;
-            if (cp.IsNullTarget is { } target)
-            {
-                if (!target.Evaluate(source))
-                {
-                    failure = SqlFailure.Of(target.LastFailure!, phase, sqlSource, 0, sqlSource.Length);
-                    return false;
-                }
-                condTrue = target.Value.Vt == (ushort)VarType.Null;
-            }
-            else
-            {
-                BoundExpression cond = cp.Condition!;
-                if (!cond.Evaluate(source))
-                {
-                    failure = SqlFailure.Of(cond.LastFailure!, phase, sqlSource, 0, sqlSource.Length);
-                    return false;
-                }
-                if (!TryCoerceConditionToBool(cond.Value, context, phase, out condTrue, out failure))
-                {
-                    return false;
-                }
-            }
-            BoundExpression branch = condTrue ? cp.TrueBranch : cp.FalseBranch;
-            if (!branch.Evaluate(source))
-            {
-                failure = SqlFailure.Of(branch.LastFailure!, phase, sqlSource, 0, sqlSource.Length);
-                return false;
-            }
-            value = branch.Value;
-            flags = branch.ValueFlags;
-            return true;
-        }
-
-        BoundExpression program = col.Program;
-        if (!program.Evaluate(source))
-        {
-            failure = SqlFailure.Of(program.LastFailure!, phase, sqlSource, 0, sqlSource.Length);
-            return false;
-        }
-        value = program.Value;
-        flags = program.ValueFlags;
-        return true;
-    }
 
     /// <summary>
     /// Evaluates one column using owned <see cref="ExpressionEvaluator"/> / <see cref="ConditionalEvaluators"/>
@@ -352,7 +345,7 @@ internal static unsafe class SelectProjectionCoercer
             switch ((VarType)source.Vt)
             {
                 // SQL True/False literals in Switch arms (mo4 call 182: Switch(..., ID=5, True) -> ffff) evaluate to
-                // VT_I2 (-1 / 0) in BoundExpression; non-boolean VT_I2 values remain unrecorded and stay refused below.
+                // VT_I2 (-1 / 0) in ExpressionEvaluator; non-boolean VT_I2 values remain unrecorded and stay refused below.
                 case VarType.Bool:
                 case VarType.I2 when (short)source.Int64 is -1 or 0:
                     BinaryPrimitives.WriteInt16LittleEndian(stackBuf, (short)source.Int64);

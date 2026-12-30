@@ -260,7 +260,7 @@ public sealed class Wave23CatSqlIdxDdlTests
         Assert.Equal("Wrong number of arguments used with function in query expression 'CDec(L'.", cdecFailure.Message);
 
         var fixedNow = new DateTime(2026, 4, 5, 13, 45, 29);
-        using IDisposable clock = CalcDb.Expressions.BoundExpression.PushClock(() => fixedNow);
+        using IDisposable clock = CalcDb.Expressions.ExpressionProgram.PushClock(() => fixedNow);
 
         using BoundSelect? nowPlan = BoundSelect.Prepare(
             "SELECT L + 1 AS e1, Now() AS e18, Date() AS d1, Time() AS t1 FROM T ORDER BY ID",
@@ -317,7 +317,7 @@ public sealed class Wave23CatSqlIdxDdlTests
 
         var fixedNow = new DateTime(2026, 12, 5, 2, 53, 48, 827);
         double expected = (double)(float)fixedNow.TimeOfDay.TotalSeconds;
-        using IDisposable clock = CalcDb.Expressions.BoundExpression.PushClock(() => fixedNow);
+        using IDisposable clock = CalcDb.Expressions.ExpressionProgram.PushClock(() => fixedNow);
 
         using BoundSelect? plan = BoundSelect.Prepare("SELECT Timer() AS T1 FROM T ORDER BY ID", db, out SqlFailure? prepFail);
         Assert.Null(prepFail);

@@ -95,57 +95,76 @@ public sealed unsafe partial class ComHostExtensionTests
             FunctionDescriptor propDesc = Assert.Single(registered, d => d.CanonicalName == "HostTag");
             Assert.Equal(HostMemberKind.PropertyGet, propDesc.MemberKind);
 
-            // Evaluate via BoundExpression.Bind + Evaluate through genuine IDispatch::Invoke.
+            // Evaluate via ExpressionProgram.Compile + ExpressionEvaluator.Evaluate through genuine IDispatch::Invoke.
             var exprHost = ExpressionHostContext.AccessApplicationEval(registry);
 
-            using (BoundExpression echo = BoundExpression.Compile("CalcDbEcho(42)", Schema, QueryContext, exprHost, out ExpressionFailure? echoFail)!)
+            static void EvalWithHost(
+                ExpressionProgram? program,
+                Action<ExpressionEvaluator> assertBody)
             {
+                Assert.NotNull(program);
+                try
+                {
+                    using ExpressionEvaluator eval = program!.CreateEvaluator();
+                    assertBody(eval);
+                }
+                finally
+                {
+                    _ = program!.ReleaseHostFunctions();
+                }
+            }
+
+            {
+                ExpressionProgram? echo = ExpressionProgram.Compile("CalcDbEcho(42)", Schema, QueryContext, exprHost, out ExpressionFailure? echoFail);
                 Assert.Null(echoFail);
-                Assert.True(echo.Evaluate(EmptyRow.Instance));
-                Assert.Equal(VarType.I4, (VarType)echo.Value.Vt);
-                Assert.Equal(42, (int)echo.Value.Int64);
+                EvalWithHost(echo, eval =>
+                {
+                    Assert.True(eval.Evaluate(EmptyRow.Instance));
+                    Assert.Equal(VarType.I4, (VarType)eval.Value.Vt);
+                    Assert.Equal(42, (int)eval.Value.Int64);
+                });
             }
 
             // Optional omission preserves VT_ERROR DISP_E_PARAMNOTFOUND (0x80020004) and typed default 7.
-            using (BoundExpression opt0 = BoundExpression.Compile("CalcDbOpt()", Schema, QueryContext, exprHost, out _)!)
+            EvalWithHost(ExpressionProgram.Compile("CalcDbOpt()", Schema, QueryContext, exprHost, out _), opt0 =>
             {
                 Assert.True(opt0.Evaluate(EmptyRow.Instance));
                 Assert.Equal("True|Error|7", Marshal.PtrToStringBSTR(opt0.Value.Pointer));
-            }
+            });
 
-            using (BoundExpression optNull = BoundExpression.Compile("CalcDbOpt(Null)", Schema, QueryContext, exprHost, out _)!)
+            EvalWithHost(ExpressionProgram.Compile("CalcDbOpt(Null)", Schema, QueryContext, exprHost, out _), optNull =>
             {
                 Assert.True(optNull.Evaluate(EmptyRow.Instance));
                 Assert.Equal("False|Null|7", Marshal.PtrToStringBSTR(optNull.Value.Pointer));
-            }
+            });
 
             // Automation coercion ("2" -> 4.0) and failure ("abc" -> 13 in AccessApplicationEval).
-            using (BoundExpression dblOk = BoundExpression.Compile("CalcDbDouble('2')", Schema, QueryContext, exprHost, out _)!)
+            EvalWithHost(ExpressionProgram.Compile("CalcDbDouble('2')", Schema, QueryContext, exprHost, out _), dblOk =>
             {
                 Assert.True(dblOk.Evaluate(EmptyRow.Instance));
                 Assert.Equal(4.0, dblOk.Value.Double);
-            }
+            });
 
-            using (BoundExpression dblBad = BoundExpression.Compile("CalcDbDouble('abc')", Schema, QueryContext, exprHost, out _)!)
+            EvalWithHost(ExpressionProgram.Compile("CalcDbDouble('abc')", Schema, QueryContext, exprHost, out _), dblBad =>
             {
                 Assert.False(dblBad.Evaluate(EmptyRow.Instance));
                 Assert.Equal(13, dblBad.LastFailure!.Number);
-            }
+            });
 
             // VT_BOOL True normalizes to VT_I2 -1 in expressions.
-            using (BoundExpression boolExpr = BoundExpression.Compile("CalcDbEnvOk()", Schema, QueryContext, exprHost, out _)!)
+            EvalWithHost(ExpressionProgram.Compile("CalcDbEnvOk()", Schema, QueryContext, exprHost, out _), boolExpr =>
             {
                 Assert.True(boolExpr.Evaluate(EmptyRow.Instance));
                 Assert.Equal(VarType.I2, (VarType)boolExpr.Value.Vt);
                 Assert.Equal(-1, unchecked((short)boolExpr.Value.Int64));
-            }
+            });
 
             // PropertyGet imported from ITypeInfo resolves and evaluates.
-            using (BoundExpression propExpr = BoundExpression.Compile("HostTag", Schema, QueryContext, exprHost, out _)!)
+            EvalWithHost(ExpressionProgram.Compile("HostTag", Schema, QueryContext, exprHost, out _), propExpr =>
             {
                 Assert.True(propExpr.Evaluate(EmptyRow.Instance));
                 Assert.Equal("com-host-v1", Marshal.PtrToStringBSTR(propExpr.Value.Pointer));
-            }
+            });
 
             // Reverse DISPPARAMS puArgErr mapping back to logical source argument index (T-EXPR-53).
             // CalcDbCheckArgs(a, b, c) fails on whichever argument is negative, reporting rgvarg index (2 - logicalIdx).
@@ -552,10 +571,18 @@ public sealed unsafe partial class ComHostExtensionTests
 
                     var pub = new SandboxPolicyPublisher(SandboxPolicy.CreateOptInDnaHost(["dna.host.comudf.stahost.calcdbecho"]));
                     var exprHost = ExpressionHostContext.OptInDnaHost(mtaRegistry, pub);
-                    using BoundExpression expr = BoundExpression.Compile("CalcDbEcho(123)", Schema, QueryContext, exprHost, out ExpressionFailure? fail)!;
+                    ExpressionProgram prog = ExpressionProgram.Compile("CalcDbEcho(123)", Schema, QueryContext, exprHost, out ExpressionFailure? fail)!;
                     Assert.Null(fail);
-                    Assert.True(expr.Evaluate(EmptyRow.Instance));
-                    Assert.Equal(123, (int)expr.Value.Int64);
+                    try
+                    {
+                        using ExpressionEvaluator expr = prog.CreateEvaluator();
+                        Assert.True(expr.Evaluate(EmptyRow.Instance));
+                        Assert.Equal(123, (int)expr.Value.Int64);
+                    }
+                    finally
+                    {
+                        _ = prog.ReleaseHostFunctions();
+                    }
                 }
                 finally
                 {
@@ -692,13 +719,13 @@ public sealed unsafe partial class ComHostExtensionTests
                         Assert.Equal(HResults.E_NOTIMPL, findEx.Scode);
                         FreeExcepInfo(ref findEx);
 
-                        using (BoundExpression? missingNz = db.CompileExpression("Nz('a', 'b')", Schema, ExpressionUse.Query, out ExpressionFailure? nzFail))
                         {
+                            ExpressionProgram? missingNz = db.CompileExpression("Nz('a', 'b')", Schema, ExpressionUse.Query, out ExpressionFailure? nzFail);
                             Assert.Null(missingNz);
                             Assert.Equal(3085, nzFail!.Number);
                         }
-                        using (BoundExpression? missingHostExpr = db.CompileExpression("CalcDbEcho(42)", Schema, ExpressionUse.Query, out ExpressionFailure? standaloneFail))
                         {
+                            ExpressionProgram? missingHostExpr = db.CompileExpression("CalcDbEcho(42)", Schema, ExpressionUse.Query, out ExpressionFailure? standaloneFail);
                             Assert.Null(missingHostExpr);
                             Assert.True(standaloneFail!.IsNotModelled);
                         }
@@ -730,11 +757,19 @@ public sealed unsafe partial class ComHostExtensionTests
                         _ = ReleaseCom(fldsPtr);
 
                         // Direct CompileExpression + ByRef mutation through host session.
-                        using (BoundExpression hostedExpr = db.CompileExpression("CalcDbEcho(42)", Schema, ExpressionUse.Query, out ExpressionFailure? hostedFail)!)
                         {
+                            ExpressionProgram hostedProg = db.CompileExpression("CalcDbEcho(42)", Schema, ExpressionUse.Query, out ExpressionFailure? hostedFail)!;
                             Assert.Null(hostedFail);
-                            Assert.True(hostedExpr.Evaluate(EmptyRow.Instance));
-                            Assert.Equal(42, (int)hostedExpr.Value.Int64);
+                            try
+                            {
+                                using ExpressionEvaluator hostedExpr = hostedProg.CreateEvaluator();
+                                Assert.True(hostedExpr.Evaluate(EmptyRow.Instance));
+                                Assert.Equal(42, (int)hostedExpr.Value.Int64);
+                            }
+                            finally
+                            {
+                                _ = hostedProg.ReleaseHostFunctions();
+                            }
                         }
 
                         FunctionDescriptor pairDesc = Assert.Single(registered, d => d.CanonicalName == "MutatePair");

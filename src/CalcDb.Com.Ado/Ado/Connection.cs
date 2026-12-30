@@ -6648,11 +6648,12 @@ internal sealed unsafe class ConnectionObject : AdoObject
                 return true;
             }
             AdoUpdatePredicateRow? rowAdapter = plan.Where is not null ? new AdoUpdatePredicateRow(cursor, values) : null;
+            using ExpressionEvaluator? whereEval = plan.Where?.CreateEvaluator();
             for (MoveOutcome step = cursor.MoveFirst(); step == MoveOutcome.Moved; step = cursor.MoveNext())
             {
-                if (plan.Where is not null)
+                if (whereEval is not null)
                 {
-                    RowTest verdict = plan.Where.Test(rowAdapter!);
+                    RowTest verdict = whereEval.Test(rowAdapter!);
                     if (verdict == RowTest.Failed)
                     {
                         // Defer expression/subquery failures to ActionExecutor.Execute.

@@ -1018,7 +1018,7 @@ public sealed partial class BoundSelect
                 }
                 return new SqlFailure(SqlPhase.Bind, 3075, $"Between operator without And{SqlFailure.QueryExpression}{join.OnSyntax.Text(syntax.Source)}'.") { ExcerptExact = false };
             }
-            BoundExpression? program;
+            ExpressionProgram? program;
             SqlFailure? bindFailure;
             _bindingJoinOn = true;
             _mvfJoinBindRefusal = null;
@@ -1032,7 +1032,7 @@ public sealed partial class BoundSelect
             }
             if (_mvfJoinBindRefusal is { } mvfRefusal)
             {
-                program?.Dispose();
+                _ = program?.ReleaseHostFunctions();
                 return mvfRefusal;
             }
             if (bindFailure is not null)
@@ -1215,18 +1215,16 @@ public sealed partial class BoundSelect
                             return Open("NotModelled.OuterJoinPreservedSideOnPredicate", "an outer join ON predicate restricted to the preserved side outside the recorded ordered two-table base LEFT JOIN shape (ACE's answer not recorded)");
                         }
                         SyntaxNode preservedRoot = Conjoin(preservedOnlyNodes);
-#pragma warning disable CS0618 // TEMPORARY_W14B_SHIM: migrated to ExpressionProgram in Wave R5
-                        BoundExpression? preservedProgram = BoundExpression.Bind(preservedRoot, _scope, bound.Context, bound.HostContext, out ExpressionFailure? pf);
+                        ExpressionProgram? preservedProgram = ExpressionProgram.Bind(preservedRoot, _scope, bound.Context, bound.HostContext, out ExpressionFailure? pf);
                         if (preservedProgram is null)
                         {
                             return SqlFailure.Of(pf!, SqlPhase.Bind, syntax.Source, join.OnSyntax.Start, join.OnSyntax.End);
                         }
                         SyntaxNode crossSideRoot = Conjoin(crossSideNodes);
-                        BoundExpression? crossSideProgram = BoundExpression.Bind(crossSideRoot, _scope, bound.Context, bound.HostContext, out ExpressionFailure? cf);
-#pragma warning restore CS0618
+                        ExpressionProgram? crossSideProgram = ExpressionProgram.Bind(crossSideRoot, _scope, bound.Context, bound.HostContext, out ExpressionFailure? cf);
                         if (crossSideProgram is null)
                         {
-                            preservedProgram.Dispose();
+                            _ = preservedProgram.ReleaseHostFunctions();
                             return SqlFailure.Of(cf!, SqlPhase.Bind, syntax.Source, join.OnSyntax.Start, join.OnSyntax.End);
                         }
                         join.PreservedOnFilter = preservedProgram;

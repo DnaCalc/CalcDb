@@ -912,7 +912,7 @@ internal static unsafe class CompositeIndexSeek
             {
                 return;
             }
-            // Access BETWEEN swaps bounds when low > high (BoundExpression.cs:1575; qualified.md R-EXPR-1 Branch D: Between).
+            // Access BETWEEN swaps bounds when low > high (ExpressionEvaluator; qualified.md R-EXPR-1 Branch D: Between).
             bool reversedBetween = a!.AscBytes.AsSpan().SequenceCompareTo(b!.AscBytes) > 0;
             BoundAtom lo = reversedBetween
                 ? new BoundAtom(b.Value, b.AscBytes, b.IsFloatZero, b.IsParameter, isReversedBetween: true, conjunctIndex)

@@ -556,7 +556,7 @@ internal static unsafe class SargableBoundResolver
 
             case SargableBoundKind.PureExpression:
             {
-                ExpressionProgram? prog = spec.CompiledExpression ?? spec.PureExpression?.Program;
+                ExpressionProgram? prog = spec.CompiledExpression ?? spec.PureExpression;
                 if (prog is null)
                 {
                     return false;

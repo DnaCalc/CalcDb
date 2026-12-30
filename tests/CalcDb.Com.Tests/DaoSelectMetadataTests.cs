@@ -320,7 +320,7 @@ public sealed unsafe class DaoSelectMetadataTests : IDisposable
         // readOnly: true) and evidence/r-fix-cursor-dao/field-metadata-rw (call 22, 24[0..13].*, readOnly: false).
         const string sql = "SELECT N + 1 AS A1, N * 1.5 AS A2, S & 'x' AS A3, IIf(N > 20, 'a', 'b') AS A4, CInt(N) AS A5, CDbl(N) AS A6, Format(D, 'yyyy') AS A7, Now() AS A8, Null AS A9, True AS A10, 'lit' AS A11, 7 AS A12, 7.5 AS A13, #1/1/2020# AS A14 FROM T WHERE ID = 1";
         var fixedNow = new DateTime(2026, 4, 5, 13, 45, 29, 0);
-        using IDisposable clock = CalcDb.Expressions.BoundExpression.PushClock(() => fixedNow);
+        using IDisposable clock = CalcDb.Expressions.ExpressionProgram.PushClock(() => fixedNow);
 
         (string Name, short Type, int Size, int Attr, string SrcTable, string SrcField, int Collate)[] expected =
         [

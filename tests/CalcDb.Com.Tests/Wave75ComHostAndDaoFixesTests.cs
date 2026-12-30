@@ -61,35 +61,44 @@ public sealed unsafe partial class Wave75ComHostAndDaoFixesTests : ComManagedTes
                 ExpressionUse.Query);
 
             // Parameterized COM PropertyGet invokes IDispatch::Invoke with InvokeKind.PropertyGet and arg 7.
-            using (BoundExpression? expr = BoundExpression.Compile("CellAt(7)", schema, ctx, session.Context, out ExpressionFailure? bf, out SandboxAdmissionCause cause))
             {
+                ExpressionProgram? prog = ExpressionProgram.Compile("CellAt(7)", schema, ctx, session.Context, out ExpressionFailure? bf, out SandboxAdmissionCause cause);
                 Assert.Null(bf);
+                Assert.NotNull(prog);
                 Assert.Equal(SandboxAdmissionCause.Allowed, cause);
-                Assert.True(expr!.Evaluate(EmptyExprRow.Instance), expr.LastFailure?.ToString());
-                Assert.Equal(707, (int)expr.Value.Int64);
-                Assert.Equal((ushort)InvokeKind.PropertyGet, comHost.LastInvokeFlags);
-                Assert.Equal(7, comHost.LastArgValue);
+                try
+                {
+                    using ExpressionEvaluator expr = prog!.CreateEvaluator();
+                    Assert.True(expr.Evaluate(EmptyExprRow.Instance), expr.LastFailure?.ToString());
+                    Assert.Equal(707, (int)expr.Value.Int64);
+                    Assert.Equal((ushort)InvokeKind.PropertyGet, comHost.LastInvokeFlags);
+                    Assert.Equal(7, comHost.LastArgValue);
+                }
+                finally
+                {
+                    _ = prog!.ReleaseHostFunctions();
+                }
             }
 
             // 0-arg CellAt() is refused with BindingTypeFailure.
-            using (BoundExpression? bad0 = BoundExpression.Compile("CellAt()", schema, ctx, session.Context, out ExpressionFailure? bf0, out SandboxAdmissionCause cause0))
             {
+                ExpressionProgram? bad0 = ExpressionProgram.Compile("CellAt()", schema, ctx, session.Context, out ExpressionFailure? bf0, out SandboxAdmissionCause cause0);
                 Assert.Null(bad0);
                 Assert.NotNull(bf0);
                 Assert.Equal(SandboxAdmissionCause.BindingTypeFailure, cause0);
             }
 
             // Registered COM method referenced without () fails BindingTypeFailure instead of silently degrading to Null.
-            using (BoundExpression? bareFn = BoundExpression.Compile("Ping", schema, ctx, session.Context, out ExpressionFailure? bfBare, out SandboxAdmissionCause causeBare))
             {
+                ExpressionProgram? bareFn = ExpressionProgram.Compile("Ping", schema, ctx, session.Context, out ExpressionFailure? bfBare, out SandboxAdmissionCause causeBare);
                 Assert.Null(bareFn);
                 Assert.NotNull(bfBare);
                 Assert.Equal(SandboxAdmissionCause.BindingTypeFailure, causeBare);
             }
 
             // Argument bind failure inside a host call must dispose HostInvokerLease without leaking COM refs (Gate 4 Finding 1).
-            using (BoundExpression? badArg = BoundExpression.Compile("CellAt(NoSuchFunction())", schema, ctx, session.Context, out ExpressionFailure? bfArg, out _))
             {
+                ExpressionProgram? badArg = ExpressionProgram.Compile("CellAt(NoSuchFunction())", schema, ctx, session.Context, out ExpressionFailure? bfArg, out _);
                 Assert.Null(badArg);
                 Assert.NotNull(bfArg);
             }

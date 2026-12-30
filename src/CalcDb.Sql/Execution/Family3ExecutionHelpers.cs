@@ -342,7 +342,7 @@ internal static unsafe class Family3ExecutionHelpers
         // - Small exact integers (Boolean/Byte/Integer/Long) compare losslessly against each other and against
         //   BigInt (exact Int64), Currency (exact Int128 * 10000), Single (exact double), and Double (exact double).
         // - Single vs Double narrows Double->Single; Currency vs Float rounds Float->Currency; BigInt vs Currency can
-        //   overflow; Decimal vs non-Decimal rounds/coerces to Decimal — all stay on BoundExpression scalar '='.
+        //   overflow; Decimal vs non-Decimal rounds/coerces to Decimal — all stay on ExpressionEvaluator scalar '='.
         bool aSmall = IsSmallExactIntegralJoinType(ta);
         bool bSmall = IsSmallExactIntegralJoinType(tb);
         if (aSmall && bSmall)
@@ -424,7 +424,7 @@ internal static unsafe class Family3ExecutionHelpers
         }
         ResultColumn rc = sub.Columns[derivedColIdx];
         // Gate 4 B-1: ScalarKernel classifies derived StaticType.Boolean columns as BooleanOrigin.Derived
-        // and refuses comparisons with NotModelled.BooleanComparison; keep them on BoundExpression.
+        // and refuses comparisons with NotModelled.BooleanComparison; keep them on ExpressionEvaluator.
         if (rc.Program.Type == StaticType.Boolean)
         {
             return false;
@@ -595,7 +595,7 @@ internal static unsafe class Family3ExecutionHelpers
         byte actualNt;
         switch ((VarType)src.Vt)
         {
-            // Gate 4 B-1: runtime VarType.Bool in a derived column is BooleanOrigin.Derived -> fall back to BoundExpression.
+            // Gate 4 B-1: runtime VarType.Bool in a derived column is BooleanOrigin.Derived -> fall back to ExpressionEvaluator.
             case VarType.UI1:
                 actualNt = NativeTypes.Byte;
                 value = new NativeVariant { Vt = (ushort)VarType.UI1, Int64 = (byte)src.Int64 };
@@ -788,7 +788,7 @@ internal static unsafe class Family3ExecutionHelpers
             case NativeKind.Single:
                 {
                     float f = BitConverter.Int32BitsToSingle((int)(uint)v.Bits);
-                    // Gate 4 B-6: SQL scalar '=' returns FALSE for NaN = NaN (fall back to BoundExpression) and
+                    // Gate 4 B-6: SQL scalar '=' returns FALSE for NaN = NaN (fall back to ExpressionEvaluator) and
                     // treats -0.0 = +0.0 as TRUE (normalize -0.0f -> +0.0f before RelationalHash/RelationalOrder).
                     if (float.IsNaN(f))
                     {
@@ -822,7 +822,7 @@ internal static unsafe class Family3ExecutionHelpers
                 }
             case NativeKind.Decimal:
                 if (!v.Decimal.FitsAutomation) return false;
-                // Gate 4 B-5: match BoundExpression.Decimal word-projection for DAO DECIMAL(38, 0)
+                // Gate 4 B-5: match ExpressionEvaluator Decimal word-projection for DAO DECIMAL(38, 0)
                 // (r-dec-read/accdb-daofield-sql-literal #74/#77/#85/#116, r-ado-1b/param-decimal-scale #70).
                 if (col is { CalculatedResultType: null, NumericPrecision: 38, NumericScale: 0 })
                 {
@@ -1371,7 +1371,7 @@ internal static unsafe class Family3ExecutionHelpers
         return true;
     }
 
-    public static bool HasExactTwoTableEqualityPredicate(BoundExpression? expr, ColumnDescriptor leftCol, ColumnDescriptor rightCol)
+    public static bool HasExactTwoTableEqualityPredicate(ExpressionProgram? expr, ColumnDescriptor leftCol, ColumnDescriptor rightCol)
     {
         if (expr is not { UsesSlots: false, UsesSubqueries: false, UsesDomainFunctions: false, Fields.Count: 2 })
         {
@@ -1625,13 +1625,13 @@ internal static unsafe class Family3ExecutionHelpers
         return list;
     }
 
-    public static RowTest TestTwoTableJoinCondition(IFamily3ExecutionHost host, JoinNode join, TwoTableJoin two, out SqlFailure? failure)
+    public static RowTest TestTwoTableJoinCondition(IFamily3ExecutionHost host, ExpressionEvaluator joinOnEval, TwoTableJoin two, out SqlFailure? failure)
     {
         failure = null;
-        RowTest test = join.On!.Test(host);
+        RowTest test = joinOnEval.Test(host);
         if (test == RowTest.Failed)
         {
-            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.OnFailure", join.On.LastFailure!.ToString());
+            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.OnFailure", joinOnEval.LastFailure!.ToString());
             return RowTest.Failed;
         }
         if (test == RowTest.NoMatch)
@@ -3446,12 +3446,13 @@ internal static unsafe class Family3JoinExecutor
         LogicalJoinKind nljKind = isComma
             ? LogicalJoinKind.Cross
             : joinNode2!.Kind == JoinKind.Inner ? LogicalJoinKind.Inner : LogicalJoinKind.Left; // outerSlot is already preserved side!
+        using ExpressionEvaluator? nljOnEval = isComma ? null : joinNode2!.On!.CreateEvaluator();
         JoinTuplePredicate? nljPred = isComma
             ? null
             : (RowId?[] tup, out SqlFailure? condFail) =>
             {
                 host.StandOn(tup);
-                return Family3ExecutionHelpers.TestTwoTableJoinCondition(host, joinNode2!, two, out condFail);
+                return Family3ExecutionHelpers.TestTwoTableJoinCondition(host, nljOnEval!, two, out condFail);
             };
         using var nlj = new NestedLoopJoinOp(
             nljMeta,
@@ -3564,11 +3565,12 @@ internal static unsafe class Family3JoinExecutor
             Family3ExecutionHelpers.DefaultSyntheticContract);
 
         // For Text joins, verify via TestTwoTableJoinCondition to respect R-SORT-3 semantics.
-        JoinTuplePredicate? textVerify = innerKey.TypeCode == NativeTypes.Text
+        using ExpressionEvaluator? textVerifyEval = innerKey.TypeCode == NativeTypes.Text ? join.On!.CreateEvaluator() : null;
+        JoinTuplePredicate? textVerify = textVerifyEval is not null
             ? (RowId?[] tup, out SqlFailure? condFail) =>
             {
                 host.StandOn(tup);
-                return Family3ExecutionHelpers.TestTwoTableJoinCondition(host, join, two, out condFail);
+                return Family3ExecutionHelpers.TestTwoTableJoinCondition(host, textVerifyEval, two, out condFail);
             }
             : null;
 
@@ -3841,6 +3843,7 @@ internal static unsafe class Family3JoinExecutor
             var outerMatches = new int[outerRows.Count];
             var innerMatches = new int[innerRows.Count];
             var matched = new List<(int O, int I, RowId?[] Tuple)>();
+            using ExpressionEvaluator whereEval = plan.Where!.CreateEvaluator();
             int steps = 0;
             for (int oi = 0; oi < outerRows.Count; oi++)
             {
@@ -3855,10 +3858,10 @@ internal static unsafe class Family3JoinExecutor
                     t[outerSlot] = outerRows[oi];
                     t[innerSlot] = innerRows[ii];
                     host.StandOn(t);
-                    RowTest test = plan.Where!.Test(host);
+                    RowTest test = whereEval.Test(host);
                     if (test == RowTest.Failed)
                     {
-                        ExpressionFailure wf = plan.Where.LastFailure!;
+                        ExpressionFailure wf = whereEval.LastFailure!;
                         failure = wf.IsNotModelled
                             ? host.At(wf)
                             : SqlFailure.Open(SqlPhase.Open, "NotModelled.WhereFailureAtOpen", wf.ToString());
@@ -3885,6 +3888,7 @@ internal static unsafe class Family3JoinExecutor
             result = [];
             PhysicalPlanNode nljMeta = Family2ExecutionHelpers.CreateSyntheticNode(1, PhysicalOperatorKind.NestedLoopJoin, "nlj:1", "dynaset-both-indexed", Family3ExecutionHelpers.DefaultSyntheticContract);
             LogicalJoinKind nljKind = join.Kind == JoinKind.Inner ? LogicalJoinKind.Inner : LogicalJoinKind.Left;
+            using ExpressionEvaluator joinOnEval = join.On!.CreateEvaluator();
             using var nlj = new NestedLoopJoinOp(
                 nljMeta,
                 new RowIdListOp(outerRows, outerSlot, nljMeta),
@@ -3896,7 +3900,7 @@ internal static unsafe class Family3JoinExecutor
                 predicate: (RowId?[] tup, out SqlFailure? condFail) =>
                 {
                     host.StandOn(tup);
-                    return Family3ExecutionHelpers.TestTwoTableJoinCondition(host, join, two, out condFail);
+                    return Family3ExecutionHelpers.TestTwoTableJoinCondition(host, joinOnEval, two, out condFail);
                 });
             var ctx = new PhysicalExecutionContext(host.Database, plan, host.Kind, host.Parameters, host.ExecutionOptions, cancellationToken: host.CancellationToken);
             if (!nlj.Open(ctx, out failure)) return null;
@@ -4222,16 +4226,18 @@ internal static unsafe class Family3JoinExecutor
                         // Streaming NestedLoopJoinOp with ZERO PairBudget cap!
                         PhysicalPlanNode nljMeta = Family2ExecutionHelpers.CreateSyntheticNode(1, PhysicalOperatorKind.NestedLoopJoin, "nlj:1", "source-node", Family3ExecutionHelpers.DefaultSyntheticContract);
                         LogicalJoinKind nljKind = join.Kind == JoinKind.Inner ? LogicalJoinKind.Inner : LogicalJoinKind.Left; // outer is already oriented to preserved side!
-                        BoundExpression innerOn = join.CrossSideOn ?? join.On!;
-                        JoinTuplePredicate? preservedPred = join.PreservedOnFilter is { } pf
+                        ExpressionProgram innerOn = join.CrossSideOn ?? join.On!;
+                        using ExpressionEvaluator? preservedEval = join.PreservedOnFilter?.CreateEvaluator();
+                        using ExpressionEvaluator innerOnEval = innerOn.CreateEvaluator();
+                        JoinTuplePredicate? preservedPred = preservedEval is not null
                             ? (RowId?[] tup, out SqlFailure? pfFail) =>
                             {
                                 pfFail = null;
                                 host.StandOn(tup);
-                                RowTest pt = pf.Test(host);
+                                RowTest pt = preservedEval.Test(host);
                                 if (pt == RowTest.Failed)
                                 {
-                                    pfFail = SqlFailure.Open(SqlPhase.Open, "NotModelled.OnFailure", pf.LastFailure!.ToString());
+                                    pfFail = SqlFailure.Open(SqlPhase.Open, "NotModelled.OnFailure", preservedEval.LastFailure!.ToString());
                                 }
                                 return pt;
                             }
@@ -4246,10 +4252,10 @@ internal static unsafe class Family3JoinExecutor
                             {
                                 onFail = null;
                                 host.StandOn(tup);
-                                RowTest t = innerOn.Test(host);
+                                RowTest t = innerOnEval.Test(host);
                                 if (t == RowTest.Failed)
                                 {
-                                    onFail = SqlFailure.Open(SqlPhase.Open, "NotModelled.OnFailure", innerOn.LastFailure!.ToString());
+                                    onFail = SqlFailure.Open(SqlPhase.Open, "NotModelled.OnFailure", innerOnEval.LastFailure!.ToString());
                                 }
                                 return t;
                             },
@@ -5302,6 +5308,7 @@ internal static unsafe class Family3JoinExecutor
 
         PhysicalPlanNode nljMeta = Family2ExecutionHelpers.CreateSyntheticNode(1, PhysicalOperatorKind.NestedLoopJoin, "nlj-nested:1", "nested-long", Family3ExecutionHelpers.DefaultSyntheticContract);
         LogicalJoinKind nljKind = join.Kind == JoinKind.Inner ? LogicalJoinKind.Inner : LogicalJoinKind.Left;
+        using ExpressionEvaluator joinOnEval = join.On!.CreateEvaluator();
         using var nlj = new NestedLoopJoinOp(
             nljMeta,
             new TupleListOp(outer, nljMeta),
@@ -5312,10 +5319,10 @@ internal static unsafe class Family3JoinExecutor
             {
                 onFail = null;
                 host.StandOn(tup);
-                RowTest test = join.On!.Test(host);
+                RowTest test = joinOnEval.Test(host);
                 if (test == RowTest.Failed)
                 {
-                    onFail = SqlFailure.Open(SqlPhase.Open, "NotModelled.OnFailure", join.On.LastFailure!.ToString());
+                    onFail = SqlFailure.Open(SqlPhase.Open, "NotModelled.OnFailure", joinOnEval.LastFailure!.ToString());
                 }
                 return test;
             },
@@ -5470,6 +5477,7 @@ internal static unsafe class Family3JoinExecutor
                     }
                     var probeRows = new RowId?[width];
                     var probeComplex = new NativeVariant[complexWidth];
+                    using ExpressionEvaluator joinOnEval = join.On!.CreateEvaluator();
                     try
                     {
                         int step = 0;
@@ -5488,11 +5496,11 @@ internal static unsafe class Family3JoinExecutor
                                 for (int c = 0; c < complexWidth; c++) probeComplex[c] = complexInLeft[c] ? oComplex[c] : iComplex[c];
                                 host.StandOn(probeRows);
                                 host.ProbeComplex = probeComplex;
-                                RowTest test = join.On!.Test(host);
+                                RowTest test = joinOnEval.Test(host);
                                 if (test == RowTest.Failed)
                                 {
                                     ClearComplexRowList(list);
-                                    failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.OnFailure", join.On.LastFailure!.ToString());
+                                    failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.OnFailure", joinOnEval.LastFailure!.ToString());
                                     return null;
                                 }
                                 if (test == RowTest.Match)
@@ -5577,26 +5585,38 @@ internal static unsafe class Family3JoinExecutor
                 using (flatReader)
                 {
                     var evalRow = new ComplexFlatEvalRow(flatReader);
-                    for (RowId? cr = flatReader.Scan.Next(null); cr is { } childRow; cr = flatReader.Scan.Next(childRow))
+                    var valueEvals = new ExpressionEvaluator[indices.Count];
+                    try
                     {
-                        flatReader.Position(childRow);
-                        FieldResult childFk = flatReader.Read(leader.FkColumn);
-                        if (!childFk.Succeeded || childFk.Value.Kind != NativeKind.Long || (int)childFk.Value.Integer != fkId)
-                        {
-                            continue;
-                        }
-                        var tuple = new NativeVariant[indices.Count];
                         for (int m = 0; m < indices.Count; m++)
                         {
-                            if (!TryEvaluateExpansionValue(plan.ComplexExpansionList[indices[m]], evalRow, out tuple[m], out failure))
-                            {
-                                for (int u = 0; u < m; u++) SelectValues.Clear(ref tuple[u]);
-                                foreach (NativeVariant[] prior in tuples) ClearTuple(prior);
-                                for (int k = 0; k < g; k++) foreach (NativeVariant[] prior in perGroup[k]) ClearTuple(prior);
-                                return false;
-                            }
+                            valueEvals[m] = plan.ComplexExpansionList[indices[m]].ValueReader.CreateEvaluator();
                         }
-                        tuples.Add(tuple);
+                        for (RowId? cr = flatReader.Scan.Next(null); cr is { } childRow; cr = flatReader.Scan.Next(childRow))
+                        {
+                            flatReader.Position(childRow);
+                            FieldResult childFk = flatReader.Read(leader.FkColumn);
+                            if (!childFk.Succeeded || childFk.Value.Kind != NativeKind.Long || (int)childFk.Value.Integer != fkId)
+                            {
+                                continue;
+                            }
+                            var tuple = new NativeVariant[indices.Count];
+                            for (int m = 0; m < indices.Count; m++)
+                            {
+                                if (!TryEvaluateExpansionValue(plan.ComplexExpansionList[indices[m]], valueEvals[m], evalRow, out tuple[m], out failure))
+                                {
+                                    for (int u = 0; u < m; u++) SelectValues.Clear(ref tuple[u]);
+                                    foreach (NativeVariant[] prior in tuples) ClearTuple(prior);
+                                    for (int k = 0; k < g; k++) foreach (NativeVariant[] prior in perGroup[k]) ClearTuple(prior);
+                                    return false;
+                                }
+                            }
+                            tuples.Add(tuple);
+                        }
+                    }
+                    finally
+                    {
+                        SelectProjectionCoercer.DisposeEvaluators(valueEvals);
                     }
                     if (flatReader.Scan.LastFailure is { } scanFail)
                     {
@@ -5669,17 +5689,18 @@ internal static unsafe class Family3JoinExecutor
 
     internal static bool TryEvaluateExpansionValue(
         ComplexValueExpansion exp,
+        ExpressionEvaluator valueEval,
         IExpressionRow evalRow,
         out NativeVariant value,
         out SqlFailure? failure)
     {
         failure = null;
-        if (!exp.ValueReader.Evaluate(evalRow))
+        if (!valueEval.Evaluate(evalRow))
         {
             value = new NativeVariant { Vt = (ushort)VarType.Null };
             return true;
         }
-        NativeVariant evalVal = exp.ValueReader.Value;
+        NativeVariant evalVal = valueEval.Value;
         if (exp.Info.ComplexTypeObjectId == ComplexColumnsCatalog.ComplexTypeAttachmentObjectId
             && exp.ValueColumn.TypeCode == NativeTypes.Ole
             && string.Equals(exp.ValueColumn.Name, "FileData", StringComparison.OrdinalIgnoreCase)
@@ -5732,7 +5753,7 @@ internal static unsafe class Family3JoinExecutor
         BoundSelect plan = host.Plan;
         RowReader?[] readers = host.Readers;
         JoinNode? join = plan.Tree as JoinNode;
-        BoundExpression? pred = join is not null ? join.On : plan.Where;
+        ExpressionProgram? pred = join is not null ? join.On : plan.Where;
         if (two.LeftKey is null || two.RightKey is null || !Family3ExecutionHelpers.HasExactTwoTableEqualityPredicate(pred, two.LeftKey, two.RightKey))
         {
             return false;
@@ -5921,6 +5942,7 @@ internal static unsafe class Family3JoinExecutor
 
                 RowId?[]? probeTuple = null;
                 int oi = 0;
+                using ExpressionEvaluator? joinOnEval = join?.On?.CreateEvaluator();
                 for (RowId? root = outerReader.Scan.Next(null); root is { } o; root = outerReader.Scan.Next(o))
                 {
                     if ((oi++ & 4095) == 0 && host.CancellationToken.IsCancellationRequested)
@@ -5948,9 +5970,9 @@ internal static unsafe class Family3JoinExecutor
                             probeTuple[outerSlot] = o;
                             probeTuple[innerSlot] = innerRows[hitIdx];
                             host.StandOn(probeTuple);
-                            if (join is not null)
+                            if (joinOnEval is not null)
                             {
-                                RowTest test = Family3ExecutionHelpers.TestTwoTableJoinCondition(host, join, two, out SqlFailure? condFail);
+                                RowTest test = Family3ExecutionHelpers.TestTwoTableJoinCondition(host, joinOnEval, two, out SqlFailure? condFail);
                                 if (condFail is not null) { failure = condFail; return true; }
                                 if (test != RowTest.Match) continue;
                             }
@@ -6617,26 +6639,38 @@ internal static class SelectPopulationClassifier
                 using (flatReader)
                 {
                     var evalRow = new SingleReaderRow(flatReader);
-                    for (RowId? cr = flatReader.Scan.Next(null); cr is { } childRow; cr = flatReader.Scan.Next(childRow))
+                    var valueEvals = new ExpressionEvaluator[indices.Count];
+                    try
                     {
-                        flatReader.Position(childRow);
-                        FieldResult childFk = flatReader.Read(leader.FkColumn);
-                        if (!childFk.Succeeded || childFk.Value.Kind != NativeKind.Long || (int)childFk.Value.Integer != fkId)
-                        {
-                            continue;
-                        }
-                        var tuple = new NativeVariant[indices.Count];
                         for (int m = 0; m < indices.Count; m++)
                         {
-                            if (!Family3JoinExecutor.TryEvaluateExpansionValue(plan.ComplexExpansionList[indices[m]], evalRow, out tuple[m], out failure))
-                            {
-                                for (int u = 0; u < m; u++) SelectValues.Clear(ref tuple[u]);
-                                foreach (NativeVariant[] priorTuple in tuples) Family3JoinExecutor.ClearTuple(priorTuple);
-                                for (int k = 0; k < g; k++) foreach (NativeVariant[] priorTuple in perGroup[k]) Family3JoinExecutor.ClearTuple(priorTuple);
-                                return false;
-                            }
+                            valueEvals[m] = plan.ComplexExpansionList[indices[m]].ValueReader.CreateEvaluator();
                         }
-                        tuples.Add(tuple);
+                        for (RowId? cr = flatReader.Scan.Next(null); cr is { } childRow; cr = flatReader.Scan.Next(childRow))
+                        {
+                            flatReader.Position(childRow);
+                            FieldResult childFk = flatReader.Read(leader.FkColumn);
+                            if (!childFk.Succeeded || childFk.Value.Kind != NativeKind.Long || (int)childFk.Value.Integer != fkId)
+                            {
+                                continue;
+                            }
+                            var tuple = new NativeVariant[indices.Count];
+                            for (int m = 0; m < indices.Count; m++)
+                            {
+                                if (!Family3JoinExecutor.TryEvaluateExpansionValue(plan.ComplexExpansionList[indices[m]], valueEvals[m], evalRow, out tuple[m], out failure))
+                                {
+                                    for (int u = 0; u < m; u++) SelectValues.Clear(ref tuple[u]);
+                                    foreach (NativeVariant[] priorTuple in tuples) Family3JoinExecutor.ClearTuple(priorTuple);
+                                    for (int k = 0; k < g; k++) foreach (NativeVariant[] priorTuple in perGroup[k]) Family3JoinExecutor.ClearTuple(priorTuple);
+                                    return false;
+                                }
+                            }
+                            tuples.Add(tuple);
+                        }
+                    }
+                    finally
+                    {
+                        SelectProjectionCoercer.DisposeEvaluators(valueEvals);
                     }
                     if (flatReader.Scan.LastFailure is { } scanFail)
                     {

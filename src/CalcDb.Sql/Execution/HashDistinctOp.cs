@@ -603,9 +603,10 @@ public sealed class HashDistinctOp : IPhysicalOperator
             _evalRow!.BindTuple(row.MaterializedValues, row.MaterializedFlags);
         }
 
+        _columnEvaluators ??= new SelectProjectionCoercer.ColumnEvaluatorSet(_bound.ColumnList);
         for (int c = 0; c < width; c++)
         {
-            if (!Family2ExecutionHelpers.EvaluateStandaloneProjectedColumn(_bound, c, _effectiveFieldTypes, _evalRow!, SqlPhase.Open, out NativeVariant v, out failure))
+            if (!Family2ExecutionHelpers.EvaluateStandaloneProjectedColumn(_bound, c, _effectiveFieldTypes, _evalRow!, _columnEvaluators, SqlPhase.Open, out NativeVariant v, out failure))
             {
                 Family2ExecutionHelpers.ClearProbe(dest, c);
                 return false;
@@ -647,8 +648,12 @@ public sealed class HashDistinctOp : IPhysicalOperator
         list.Clear();
     }
 
+    private SelectProjectionCoercer.ColumnEvaluatorSet? _columnEvaluators;
+
     private void ResetExecutionState()
     {
+        _columnEvaluators?.Dispose();
+        _columnEvaluators = null;
         ClearPhysicalRowList(_residentOutput);
         _residentOutput = null;
         _residentPos = 0;

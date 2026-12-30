@@ -1414,12 +1414,12 @@ public static class PhysicalPlanBuilder
                 // HashAggregateOp and StreamAggregateOp already evaluate bound.Having directly on group slots.
                 if (state.ChildIsAggregate
                     && bound.Having is not null
-                    && (ReferenceEquals(node.PredicateProgram, bound.Having.Program)
+                    && (ReferenceEquals(node.PredicateProgram, bound.Having)
                         || node.Detail.StartsWith("Filter(HAVING", StringComparison.OrdinalIgnoreCase)))
                 {
                     return child;
                 }
-                ExpressionProgram? predProg = node.PredicateProgram ?? bound.Where?.Program;
+                ExpressionProgram? predProg = node.PredicateProgram ?? bound.Where;
                 if (predProg is null || state.ChildPredicateAlreadyFused)
                 {
                     return child;

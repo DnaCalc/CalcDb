@@ -33,7 +33,7 @@ public sealed class Wave187ClockDefaultAndRollbackCounterTests
     public void Draft_TableDefs_Append_clock_default_range_check_matches_r_q99_overflow_matrix()
     {
         // Fixed clock at 2026-04-01 10:00:00 (Timer() = 36000.0 > 32767, Date() = 46113, Now() = 46113.41666..., Time() = 0.41666...):
-        using IDisposable clock1 = BoundExpression.PushClock(() => new DateTime(2026, 4, 1, 10, 0, 0, DateTimeKind.Unspecified));
+        using IDisposable clock1 = ExpressionProgram.PushClock(() => new DateTime(2026, 4, 1, 10, 0, 0, DateTimeKind.Unspecified));
         byte[] baseImg = NewDatabaseSynthesizer.SynthesizeImage(NewDatabaseRequest.AccdbGeneral(FixedTs), D);
 
         // Byte (0..255): Timer()=36000, Timer()+40000, Date(), Now() overflow (6); Time()=0.4167 succeeds.
@@ -66,7 +66,7 @@ public sealed class Wave187ClockDefaultAndRollbackCounterTests
         Assert.True(TryCreateDraftTableWithDefault(baseImg, "TI_OK", NewFieldType.Short, "=Time()").Succeeded);
 
         // At 01:00:00 (Timer()=3600), YesNo refuses NotModelled.YesNoClockDefaultRange for the unprobed (255, 32767] band.
-        using IDisposable clock2 = BoundExpression.PushClock(() => new DateTime(2026, 4, 1, 1, 0, 0, DateTimeKind.Unspecified));
+        using IDisposable clock2 = ExpressionProgram.PushClock(() => new DateTime(2026, 4, 1, 1, 0, 0, DateTimeKind.Unspecified));
         SchemaOutcome yesNoMid = TryCreateDraftTableWithDefault(baseImg, "TY_MID", NewFieldType.YesNo, "=Timer()");
         Assert.NotNull(yesNoMid.Refused);
         Assert.Null(yesNoMid.Refused!.Value.Error);
@@ -78,7 +78,7 @@ public sealed class Wave187ClockDefaultAndRollbackCounterTests
     {
         // Clock with sub-millisecond fractional component so Timer() / Now() / Time() have > 4 fractional digits:
         // 2026-04-01 01:02:03.456789 -> Timer() (VT_R4 3723.457) / Now() / Time() scale-round (half-to-even) to scale 4.
-        using IDisposable clock = BoundExpression.PushClock(() => new DateTime(2026, 4, 1, 1, 2, 3, 456, 789, DateTimeKind.Unspecified));
+        using IDisposable clock = ExpressionProgram.PushClock(() => new DateTime(2026, 4, 1, 1, 2, 3, 456, 789, DateTimeKind.Unspecified));
         byte[] image = NewDatabaseSynthesizer.SynthesizeImage(NewDatabaseRequest.AccdbGeneral(FixedTs), D);
 
         var mem = new MemoryDatabaseFile([.. image], D.PageSize);

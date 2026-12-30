@@ -201,11 +201,12 @@ internal static class ExternalSqlLockGuard
                     ActionPredicateRow? rowAdapter = plan.Where is not null
                         ? new ActionPredicateRow(cursor, parameters)
                         : null;
+                    using ExpressionEvaluator? whereEval = plan.Where?.CreateEvaluator();
                     for (MoveOutcome step = cursor.MoveFirst(); step == MoveOutcome.Moved; step = cursor.MoveNext())
                     {
-                        if (plan.Where is not null)
+                        if (whereEval is not null)
                         {
-                            RowTest verdict = plan.Where.Test(rowAdapter!);
+                            RowTest verdict = whereEval.Test(rowAdapter!);
                             if (verdict == RowTest.Failed || rowAdapter!.AccessedUnsupportedSlot)
                             {
                                 // Gate 4 Finding #6: if WHERE hits a subquery slot or fails evaluation,

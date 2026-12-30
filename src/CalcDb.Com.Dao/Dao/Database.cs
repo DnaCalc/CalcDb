@@ -760,8 +760,10 @@ internal sealed unsafe class DatabaseObject : DaoObject
         }
     }
 
-    public BoundExpression? CompileExpression(string source, ExpressionSchema schema, ExpressionUse use, out ExpressionFailure? failure) =>
-        BoundExpression.Compile(source, schema, CreateExpressionContext(use), EffectiveHostContext, out failure);
+    public ExpressionProgram? CompileExpression(string source, ExpressionSchema schema, ExpressionUse use, out ExpressionFailure? failure) =>
+        ExpressionProgram.Compile(source, schema, CreateExpressionContext(use), EffectiveHostContext, out failure);
+
+    internal ExpressionProgramCache ExpressionPrograms => _session.ExpressionPrograms;
 
     public bool Closed => _closed || _session.Closed;
 
@@ -5007,7 +5009,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         string textValue)
     {
         if (property == FieldValidationProperty.ValidationRule
-            && FieldValidationRuleValidator.ValidateTableRule(definition, textValue, CreateExpressionContext(ExpressionUse.ValidationRule)) is { } validationFailure)
+            && FieldValidationRuleValidator.ValidateTableRule(definition, textValue, CreateExpressionContext(ExpressionUse.ValidationRule), _workspace.Transactions.Depth == 0 ? _session.ExpressionPrograms : null) is { } validationFailure)
         {
             return CallResult.Fail(validationFailure);
         }
@@ -5216,7 +5218,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
             return precheck;
         }
         if (property == FieldMetadataProperty.DefaultValue
-            && FieldValidationRuleValidator.ValidateDefaultValue(tableDef.Name, column, defaultValue!, CreateExpressionContext(ExpressionUse.DefaultValue), isAccdb: Profile.IsAce) is { } validationFailure)
+            && FieldValidationRuleValidator.ValidateDefaultValue(tableDef.Name, column, defaultValue!, CreateExpressionContext(ExpressionUse.DefaultValue), isAccdb: Profile.IsAce, cache: _workspace.Transactions.Depth == 0 ? _session.ExpressionPrograms : null) is { } validationFailure)
         {
             return CallResult.Fail(validationFailure);
         }
@@ -5311,7 +5313,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
             return precheck;
         }
         if (property == FieldValidationProperty.ValidationRule
-            && FieldValidationRuleValidator.Validate(tableDef.Name, def!, column, textValue!, CreateExpressionContext(ExpressionUse.ValidationRule)) is { } validationFailure)
+            && FieldValidationRuleValidator.Validate(tableDef.Name, def!, column, textValue!, CreateExpressionContext(ExpressionUse.ValidationRule), _workspace.Transactions.Depth == 0 ? _session.ExpressionPrograms : null) is { } validationFailure)
         {
             return CallResult.Fail(validationFailure);
         }

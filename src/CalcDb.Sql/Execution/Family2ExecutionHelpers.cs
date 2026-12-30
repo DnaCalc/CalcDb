@@ -333,7 +333,7 @@ internal static unsafe class Family2ExecutionHelpers
 
     public static bool IsGuidGroupKey(BoundSelect plan, int keyIndex)
     {
-        BoundExpression key = plan.Keys[keyIndex];
+        ExpressionProgram key = plan.Keys[keyIndex];
         if (key.BareField?.Column.TypeCode == NativeTypes.Guid)
         {
             return true;
@@ -437,6 +437,7 @@ internal static unsafe class Family2ExecutionHelpers
         int columnIndex,
         int?[]? effectiveTypes,
         IExpressionRow row,
+        SelectProjectionCoercer.ColumnEvaluatorSet columnEvaluators,
         SqlPhase phase,
         out NativeVariant owned,
         out SqlFailure? failure)
@@ -447,7 +448,7 @@ internal static unsafe class Family2ExecutionHelpers
         int? fieldType = effectiveTypes is not null && columnIndex < effectiveTypes.Length
             ? effectiveTypes[columnIndex]
             : col.FieldType;
-        if (!SelectProjectionCoercer.TryEvaluateColumn(col, row, plan.Context, phase, plan.Source, out NativeVariant rawValue, out ColumnSemanticFlags flags, out failure))
+        if (!columnEvaluators.TryEvaluate(columnIndex, row, plan.Context, phase, plan.Source, out NativeVariant rawValue, out ColumnSemanticFlags flags, out failure))
         {
             return false;
         }
@@ -1094,6 +1095,7 @@ internal static unsafe class AggregateEvaluator
         BoundSelect plan,
         IExpressionRow row,
         AggregateSpec a,
+        ExpressionEvaluator? argEvaluator,
         ref AggregateState s,
         HashSet<ColumnDescriptor>? mixedBigIntSumColumns,
         ref SqlFailure? unprobedMixedBigInt,
@@ -1106,7 +1108,7 @@ internal static unsafe class AggregateEvaluator
             s.Count++;
             return true;
         }
-        BoundExpression argument = a.Argument!;
+        ExpressionEvaluator argument = argEvaluator!;
         if (!argument.Evaluate(row))
         {
             failure = mapFailure(argument.LastFailure!);
