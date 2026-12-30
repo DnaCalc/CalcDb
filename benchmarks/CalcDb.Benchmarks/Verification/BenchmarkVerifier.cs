@@ -128,6 +128,27 @@ public static class BenchmarkVerifier
         RunCase("Catalog.CreateTablesBatch(C=50)", e => RunMutation(new CatalogBenchmarks { Objects = 50 }, b => b.SetupEngine(e), b => b.IterationSetup(), b => b.CreateTablesBatch(), b => b.IterationCleanup(), b => b.GlobalCleanup()));
         RunCase("Catalog.CreateIndexPopulated(C=50)", e => RunMutation(new CatalogBenchmarks { Objects = 50 }, b => b.SetupEngine(e), b => b.IterationSetup(), b => b.CreateIndexPopulated(), b => b.IterationCleanup(), b => b.GlobalCleanup()));
 
+        // 9. AdoBenchmarks (N=500)
+        RunCase("Ado.GetRows(N=500)", e => RunRead(new AdoBenchmarks { N = 500 }, b => b.SetupFor(e), b => b.AdoGetRows(), b => b.GlobalCleanup()));
+        RunCase("Ado.GetString(N=500)", e => RunRead(new AdoBenchmarks { N = 500 }, b => b.SetupFor(e), b => b.AdoGetString(), b => b.GlobalCleanup()));
+        RunCase("Ado.GetRowsAndGetString(N=500)", e => RunRead(new AdoBenchmarks { N = 500 }, b => b.SetupFor(e), b => b.AdoGetRowsAndGetString(), b => b.GlobalCleanup()));
+
+        // 10. PreparedQueryLoopBenchmarks (Iterations=100)
+        RunCase("PreparedQuery.QueryDefParamLoop(I=100)", e => RunRead(new PreparedQueryLoopBenchmarks { Iterations = 100 }, b => b.SetupFor(e), b => b.QueryDefParamLoop(), b => b.GlobalCleanup()));
+        RunCase("PreparedQuery.AdHocSqlParamLoop(I=100)", e => RunRead(new PreparedQueryLoopBenchmarks { Iterations = 100 }, b => b.SetupFor(e), b => b.AdHocSqlParamLoop(), b => b.GlobalCleanup()));
+
+        // 11. WideGetRowsBenchmarks (N=1000)
+        RunCase("WideGetRows.SnapshotMoveLastGetRows(N=1000)", e => RunRead(new WideGetRowsBenchmarks { N = 1000 }, b => b.SetupFor(e), b => b.SnapshotMoveLastGetRows(), b => b.GlobalCleanup()));
+        RunCase("WideGetRows.DynasetMoveLastGetRows(N=1000)", e => RunRead(new WideGetRowsBenchmarks { N = 1000 }, b => b.SetupFor(e), b => b.DynasetMoveLastGetRows(), b => b.GlobalCleanup()));
+        RunCase("WideGetRows.SnapshotMoveNextWideLoop(N=1000)", e => RunRead(new WideGetRowsBenchmarks { N = 1000 }, b => b.SetupFor(e), b => b.SnapshotMoveNextWideLoop(), b => b.GlobalCleanup()));
+        RunCase("WideGetRows.DynasetMoveNextWideLoop(N=1000)", e => RunRead(new WideGetRowsBenchmarks { N = 1000 }, b => b.SetupFor(e), b => b.DynasetMoveNextWideLoop(), b => b.GlobalCleanup()));
+
+        // 12. LargeJoinAndSpillBenchmarks (N=2000)
+        RunCase("LargeJoin.DerivedJoinPk(N=2000)", e => RunRead(new LargeJoinAndSpillBenchmarks { N = 2000 }, b => b.SetupFor(e), b => b.DerivedJoinPk(), b => b.GlobalCleanup()));
+        RunCase("LargeJoin.StarJoin4Way(N=2000)", e => RunRead(new LargeJoinAndSpillBenchmarks { N = 2000 }, b => b.SetupFor(e), b => b.StarJoin4Way(), b => b.GlobalCleanup()));
+        RunCase("LargeJoin.Top50Ordered(N=2000)", e => RunRead(new LargeJoinAndSpillBenchmarks { N = 2000 }, b => b.SetupFor(e), b => b.Top50Ordered(), b => b.GlobalCleanup()));
+        RunCase("LargeJoin.GroupByHighCard(N=2000)", e => RunRead(new LargeJoinAndSpillBenchmarks { N = 2000 }, b => b.SetupFor(e), b => b.GroupByHighCard(), b => b.GlobalCleanup()));
+
         int passedCount = results.Count(r => r.Passed);
         Console.WriteLine();
         Console.WriteLine($"Verification summary: {passedCount}/{results.Count} cases matched ACE.");

@@ -46,6 +46,15 @@ public static class PerfFixtureFactory
     public static string GetExprAliasFixture() =>
         EnsureFixture("expr-alias", BuildExprAlias);
 
+    public static string GetWideFixture(int n) =>
+        EnsureFixture($"wide-n{n}", db => BuildWide(db, n));
+
+    public static string GetPreparedQueryFixture(int categories, int rowsPerCategory) =>
+        EnsureFixture($"qdf-c{categories}-r{rowsPerCategory}", db => BuildPreparedQuery(db, categories, rowsPerCategory));
+
+    public static string GetLargeJoinFixture(int n) =>
+        EnsureFixture($"largejoin-n{n}", db => BuildLargeJoin(db, n));
+
     public static void EnsureAllDefaultFixtures()
     {
         foreach (int n in new[] { 500, 2000 })
@@ -68,6 +77,15 @@ public static class PerfFixtureFactory
             _ = GetCatalogFixture(c);
         }
         _ = GetExprAliasFixture();
+        foreach (int n in new[] { 500, 1000, 4000 })
+        {
+            _ = GetWideFixture(n);
+        }
+        _ = GetPreparedQueryFixture(200, 10);
+        foreach (int n in new[] { 2000, 5000 })
+        {
+            _ = GetLargeJoinFixture(n);
+        }
     }
 
     private static string EnsureFixture(string name, Action<Pia.Database> populate)
@@ -425,6 +443,121 @@ public static class PerfFixtureFactory
         {
             f[0].Value = i;
             f[1].Value = i / 16.0;
+        });
+    }
+
+    private static void BuildWide(Pia.Database db, int n)
+    {
+        db.Execute(
+            "CREATE TABLE WideT (" +
+            "Id LONG CONSTRAINT PK_WideT PRIMARY KEY, " +
+            "I4 LONG, " +
+            "Dbl DOUBLE, " +
+            "Cur CURRENCY, " +
+            "Dt DATETIME, " +
+            "Txt1 TEXT(40), " +
+            "Txt2 TEXT(40), " +
+            "OptLong LONG, " +
+            "OptTxt TEXT(30), " +
+            "Flag YESNO)",
+            Pia.RecordsetOptionEnum.dbFailOnError);
+
+        DateTime baseDate = new(2020, 1, 1);
+        PopulateTable(db, "WideT", ["Id", "I4", "Dbl", "Cur", "Dt", "Txt1", "Txt2", "OptLong", "OptTxt", "Flag"], n, (f, i) =>
+        {
+            f[0].Value = i;
+            f[1].Value = (i * 37) % 100_000;
+            f[2].Value = (i % 10_000) * 0.25;
+            f[3].Value = (decimal)((i % 50_000) + ((i % 4) * 0.25));
+            f[4].Value = baseDate.AddDays(i % 1825);
+            f[5].Value = $"Row-{i:D6}";
+            f[6].Value = $"Grp-{i % 250:D4}";
+            f[7].Value = i % 7 == 0 ? DBNull.Value : i * 3;
+            f[8].Value = i % 5 == 0 ? DBNull.Value : $"Opt-{i % 100:D3}";
+            f[9].Value = (i & 1) == 0;
+        });
+    }
+
+    private static void BuildPreparedQuery(Pia.Database db, int categories, int rowsPerCategory)
+    {
+        db.Execute(
+            "CREATE TABLE Items (ItemId LONG CONSTRAINT PK_Items PRIMARY KEY, CategoryId LONG, Amount DOUBLE, Code TEXT(24))",
+            Pia.RecordsetOptionEnum.dbFailOnError);
+        db.Execute("CREATE INDEX IX_Items_Category ON Items (CategoryId)", Pia.RecordsetOptionEnum.dbFailOnError);
+
+        int total = categories * rowsPerCategory;
+        PopulateTable(db, "Items", ["ItemId", "CategoryId", "Amount", "Code"], total, (f, i) =>
+        {
+            f[0].Value = i;
+            f[1].Value = 1 + ((i - 1) % categories);
+            f[2].Value = (i % 500) * 0.5;
+            f[3].Value = $"ITEM-{i:D6}";
+        });
+
+        Pia.QueryDef? qd = null;
+        try
+        {
+            qd = db.CreateQueryDef("Q_ByCategory", "PARAMETERS pCat Long; SELECT ItemId, Amount, Code FROM Items WHERE CategoryId = [pCat] ORDER BY ItemId;");
+        }
+        finally
+        {
+            DaoRelease.Release(ref qd);
+        }
+    }
+
+    private static void BuildLargeJoin(Pia.Database db, int n)
+    {
+        db.Execute("CREATE TABLE Shareholders (ShareholderId LONG CONSTRAINT PK_Shareholders PRIMARY KEY, HolderName TEXT(40), CountryCode LONG)", Pia.RecordsetOptionEnum.dbFailOnError);
+        db.Execute("CREATE TABLE Holdings (HoldingId LONG CONSTRAINT PK_Holdings PRIMARY KEY, ShareholderId LONG, Shares DOUBLE)", Pia.RecordsetOptionEnum.dbFailOnError);
+        db.Execute("CREATE TABLE DimRegion (RegionId LONG CONSTRAINT PK_DimRegion PRIMARY KEY, RegionCode TEXT(12), Active LONG)", Pia.RecordsetOptionEnum.dbFailOnError);
+        db.Execute("CREATE TABLE DimProduct (ProductId LONG CONSTRAINT PK_DimProduct PRIMARY KEY, CategoryCode TEXT(12), Tier LONG)", Pia.RecordsetOptionEnum.dbFailOnError);
+        db.Execute("CREATE TABLE DimChannel (ChannelId LONG CONSTRAINT PK_DimChannel PRIMARY KEY, ChannelName TEXT(16), IsOnline LONG)", Pia.RecordsetOptionEnum.dbFailOnError);
+        db.Execute("CREATE TABLE FactSales (SaleId LONG CONSTRAINT PK_FactSales PRIMARY KEY, RegionId LONG, ProductId LONG, ChannelId LONG, Amount DOUBLE, Units LONG)", Pia.RecordsetOptionEnum.dbFailOnError);
+        db.Execute("CREATE INDEX IX_FactSales_Region ON FactSales (RegionId)", Pia.RecordsetOptionEnum.dbFailOnError);
+        db.Execute("CREATE INDEX IX_FactSales_Product ON FactSales (ProductId)", Pia.RecordsetOptionEnum.dbFailOnError);
+        db.Execute("CREATE INDEX IX_FactSales_Channel ON FactSales (ChannelId)", Pia.RecordsetOptionEnum.dbFailOnError);
+        db.Execute("CREATE TABLE BigT (Id LONG CONSTRAINT PK_BigT PRIMARY KEY, Val LONG, GrpKey LONG, Tag TEXT(20))", Pia.RecordsetOptionEnum.dbFailOnError);
+
+        int shareholders = n * 4;
+        int groups = Math.Max(40, n / 20);
+        PopulateTable(db, "Shareholders", ["ShareholderId", "HolderName", "CountryCode"], shareholders, (f, i) =>
+        {
+            f[0].Value = i;
+            f[1].Value = $"Holder-{i:D6}";
+            f[2].Value = 1 + (i % 195);
+        });
+        PopulateTable(db, "Holdings", ["HoldingId", "ShareholderId", "Shares"], groups * 5, (f, i) =>
+        {
+            int g = (i - 1) % groups;
+            int lot = (i - 1) / groups;
+            int shId = 1 + ((g * 31) % shareholders);
+            f[0].Value = i;
+            f[1].Value = shId;
+            f[2].Value = ((g + 1) * 10.0) + (lot * 0.25);
+        });
+
+        PopulateTable(db, "DimRegion", ["RegionId", "RegionCode", "Active"], 20, (f, i) => { f[0].Value = i; f[1].Value = $"REG-{i:D2}"; f[2].Value = i <= 2 ? 1 : 0; });
+        PopulateTable(db, "DimProduct", ["ProductId", "CategoryCode", "Tier"], 100, (f, i) => { f[0].Value = i; f[1].Value = $"CAT-{i % 10:D2}"; f[2].Value = i <= 10 ? 1 : 2; });
+        PopulateTable(db, "DimChannel", ["ChannelId", "ChannelName", "IsOnline"], 10, (f, i) => { f[0].Value = i; f[1].Value = $"CHN-{i:D2}"; f[2].Value = i <= 2 ? 1 : 0; });
+        PopulateTable(db, "FactSales", ["SaleId", "RegionId", "ProductId", "ChannelId", "Amount", "Units"], n, (f, i) =>
+        {
+            f[0].Value = i;
+            f[1].Value = 1 + ((i * 7) % 20);
+            f[2].Value = 1 + ((i * 13) % 100);
+            f[3].Value = 1 + ((i * 3) % 10);
+            f[4].Value = ((i % 1000) + 1) * 0.5;
+            f[5].Value = 1 + (i % 10);
+        });
+
+        int distinctGroups = Math.Max(100, n / 5);
+        PopulateTable(db, "BigT", ["Id", "Val", "GrpKey", "Tag"], n, (f, i) =>
+        {
+            int val = (int)(((long)i * 2654435761L) % n);
+            if (val < 0) val += n;
+            f[0].Value = i;
+            f[1].Value = val;
+            f[2].Value = (i - 1) % distinctGroups;
+            f[3].Value = $"Tag-{i % 100:D2}";
         });
     }
 

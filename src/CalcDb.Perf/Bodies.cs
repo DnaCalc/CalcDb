@@ -1,9 +1,24 @@
 namespace CalcDb.Perf;
 
 /// <summary>A failed member call inside a measured body: the sample keeps it as its outcome.</summary>
-internal sealed class MeasuredCallException(string member, int hr) : Exception($"{member} failed with {Native.Hr(hr)}")
+internal sealed class MeasuredCallException : Exception
 {
-    public int HResult2 { get; } = hr;
+    public MeasuredCallException(string member, int hr, string? detail = null)
+        : base(FormatMessage(member, hr, detail))
+    {
+        HResult2 = hr;
+    }
+
+    public int HResult2 { get; }
+
+    private static string FormatMessage(string member, int hr, string? detail)
+    {
+        string? err = detail ?? Native.ConsumeErrorInfo() ?? Native.LastInvokeError;
+        Native.LastInvokeError = null;
+        return string.IsNullOrEmpty(err)
+            ? $"{member} failed with {Native.Hr(hr)}"
+            : $"{member} failed with {Native.Hr(hr)} ({err})";
+    }
 }
 
 /// <summary>
@@ -46,11 +61,93 @@ internal unsafe interface ILane
 /// </summary>
 internal unsafe struct VtableLane(nint recordset) : ILane
 {
+    public static readonly Guid IidDatabase = new("00000071-0000-0010-8000-00AA006D2EA4");
     public static readonly Guid IidRecordset = new("00000031-0000-0010-8000-00AA006D2EA4");
     public static readonly Guid IidField = new("00000051-0000-0010-8000-00AA006D2EA4");
     public static readonly Guid IidFields = new("00000053-0000-0010-8000-00AA006D2EA4");
+    public static readonly Guid IidQueryDef = new("00000079-0000-0010-8000-00AA006D2EA4");
+    public static readonly Guid IidParameters = new("00000083-0000-0010-8000-00AA006D2EA4");
+    public static readonly Guid IidParameter = new("00000081-0000-0010-8000-00AA006D2EA4");
 
     private static nint Entry(nint obj, int byteOffset) => (*(nint**)obj)[byteOffset / 8];
+
+    public static nint DatabaseOpenRecordset(nint dbTyped, nint sqlBstr, int rsType)
+    {
+        Variant typeVar = new() { Vt = Native.VtI4, Int64 = rsType };
+        Variant missing = Native.Missing;
+        nint rs = 0;
+        int hr = ((delegate* unmanaged<nint, nint, Variant, Variant, Variant, nint*, int>)Entry(dbTyped, 376))(
+            dbTyped, sqlBstr, typeVar, missing, missing, &rs);
+        return hr < 0 ? throw new MeasuredCallException("Database.OpenRecordset", hr) : rs;
+    }
+
+    public static nint QueryDefParameters(nint qdfTyped)
+    {
+        nint prms = 0;
+        int hr = ((delegate* unmanaged<nint, nint*, int>)Entry(qdfTyped, 192))(qdfTyped, &prms);
+        return hr < 0 ? throw new MeasuredCallException("QueryDef.Parameters", hr) : prms;
+    }
+
+    public static nint ParametersItem(nint prmsTyped, int ordinal)
+    {
+        Variant idx = new() { Vt = Native.VtI2, Int64 = ordinal };
+        nint prm = 0;
+        int hr = ((delegate* unmanaged<nint, Variant, nint*, int>)Entry(prmsTyped, 80))(prmsTyped, idx, &prm);
+        return hr < 0 ? throw new MeasuredCallException("Parameters.Item", hr) : prm;
+    }
+
+    public static void ParameterPutValue(nint prmTyped, Variant value)
+    {
+        int hr = ((delegate* unmanaged<nint, Variant, int>)Entry(prmTyped, 80))(prmTyped, value);
+        if (hr < 0)
+        {
+            throw new MeasuredCallException("Parameter.Value=", hr);
+        }
+    }
+
+    public static nint QueryDefOpenRecordset(nint qdfTyped, int rsType)
+    {
+        Variant typeVar = new() { Vt = Native.VtI4, Int64 = rsType };
+        Variant missing = Native.Missing;
+        nint rs = 0;
+        int hr = ((delegate* unmanaged<nint, Variant, Variant, Variant, nint*, int>)Entry(qdfTyped, 280))(
+            qdfTyped, typeVar, missing, missing, &rs);
+        return hr < 0 ? throw new MeasuredCallException("QueryDef.OpenRecordset", hr) : rs;
+    }
+
+    public void MoveFirst()
+    {
+        int hr = ((delegate* unmanaged<nint, int>)Entry(recordset, 456))(recordset);
+        if (hr < 0)
+        {
+            throw new MeasuredCallException("MoveFirst", hr);
+        }
+    }
+
+    public void MoveLast()
+    {
+        int hr = ((delegate* unmanaged<nint, int, int>)Entry(recordset, 720))(recordset, 0);
+        if (hr < 0)
+        {
+            throw new MeasuredCallException("MoveLast", hr);
+        }
+    }
+
+    public int RecordCount()
+    {
+        int count = 0;
+        int hr = ((delegate* unmanaged<nint, int*, int>)Entry(recordset, 224))(recordset, &count);
+        return hr < 0 ? throw new MeasuredCallException("RecordCount", hr) : count;
+    }
+
+    public void Close()
+    {
+        int hr = ((delegate* unmanaged<nint, int>)Entry(recordset, 392))(recordset);
+        if (hr < 0)
+        {
+            throw new MeasuredCallException("Close", hr);
+        }
+    }
 
     public bool Eof()
     {
@@ -269,12 +366,49 @@ internal unsafe struct DispatchLane : ILane
 /// <summary>What one timed pass consumed: rows, sink, text units and the client's own exact call counts.</summary>
 internal readonly record struct PassResult(long Rows, long Sink, long TextUnits, long Entries, long Releases);
 
+/// <summary>Pre-resolved ADODB.Recordset DISPIDs for <c>ado-getrows-getstring</c> (GetIDsOfNames outside timed pass).</summary>
+internal readonly record struct AdoDispIds(int Open, int GetRows, int MoveFirst, int GetString, int Close)
+{
+    public static AdoDispIds Resolve(nint rsDisp)
+    {
+        Check(Native.GetId(rsDisp, "Open", out int open), "GetIDsOfNames ADODB.Recordset.Open");
+        Check(Native.GetId(rsDisp, "GetRows", out int getRows), "GetIDsOfNames ADODB.Recordset.GetRows");
+        Check(Native.GetId(rsDisp, "MoveFirst", out int moveFirst), "GetIDsOfNames ADODB.Recordset.MoveFirst");
+        Check(Native.GetId(rsDisp, "GetString", out int getString), "GetIDsOfNames ADODB.Recordset.GetString");
+        Check(Native.GetId(rsDisp, "Close", out int close), "GetIDsOfNames ADODB.Recordset.Close");
+        return new AdoDispIds(open, getRows, moveFirst, getString, close);
+    }
+
+    private static void Check(int hr, string what)
+    {
+        if (hr < 0)
+        {
+            throw new MeasuredCallException(what, hr);
+        }
+    }
+}
+
+internal enum ConsumerMode
+{
+    XorClng,
+    XorLength,
+    XorMixed,
+}
+
 /// <summary>
 /// The loop bodies of II-15 §26, from one template: only the value statement differs. The reused slot <c>v</c> is
 /// cleared before each get, as an assignment to a Variant variable releases its old value. The consumer is fixed per case.
 /// </summary>
 internal static unsafe class Bodies
 {
+    private static ConsumerMode ParseConsumer(string consumer) => consumer switch
+    {
+        "xor-clng" => ConsumerMode.XorClng,
+        "xor-length" => ConsumerMode.XorLength,
+        "xor-mixed" => ConsumerMode.XorMixed,
+        _ => throw new InvalidDataException("unknown consumer " + consumer),
+    };
+
     public static PassResult Run<TLane>(ref TLane lane, PerformanceCase c, nint cachedField, nint cachedFields, Variant* index)
         where TLane : struct, ILane
     {
@@ -288,12 +422,344 @@ internal static unsafe class Bodies
         };
     }
 
+    /// <summary>
+    /// Classic VBA multi-column row loop: <c>Do Until rs.EOF : For col = 0 To k-1 : v = f(col).Value : Next : rs.MoveNext : Loop</c>
+    /// using cached Field objects acquired at setup (v1.3.1-master-plan §4.1).
+    /// </summary>
+    public static PassResult RunRowLoopAllCols<TLane>(ref TLane lane, PerformanceCase c, ReadOnlySpan<nint> cachedFields)
+        where TLane : struct, ILane
+    {
+        Variant v = default;
+        long rows = 0, sink = 0, units = 0, entries = 0;
+        ConsumerMode mode = ParseConsumer(c.Consumer);
+        try
+        {
+            while (true)
+            {
+                entries++;
+                if (lane.Eof() || rows >= c.MaxRows)
+                {
+                    break;
+                }
+                for (int col = 0; col < cachedFields.Length; col++)
+                {
+                    _ = Native.VariantClear(&v);
+                    lane.Value(cachedFields[col], &v);
+                    entries++;
+                    Consume(&v, mode, ref sink, ref units);
+                }
+                rows++;
+                lane.MoveNext();
+                entries++;
+            }
+        }
+        finally
+        {
+            _ = Native.VariantClear(&v);
+        }
+        return new PassResult(rows, sink, units, entries, 0);
+    }
+
+    /// <summary>
+    /// Full DAO <c>OpenRecordset -&gt; MoveLast -&gt; RecordCount -&gt; MoveFirst -&gt; GetRows(RecordCount) -&gt; Close</c>
+    /// pattern (v1.3.1-master-plan §4.1), consuming all returned cells into the parity sink.
+    /// </summary>
+    public static PassResult RunOpenMoveLastGetRows(nint dbTyped, nint sqlBstr, PerformanceCase c)
+    {
+        nint rs = 0;
+        Variant batch = default;
+        long rows = 0, sink = 0, units = 0, entries = 0, releases = 0;
+        ConsumerMode mode = ParseConsumer(c.Consumer);
+        try
+        {
+            rs = VtableLane.DatabaseOpenRecordset(dbTyped, sqlBstr, c.RecordsetType);
+            entries++;
+            var lane = new VtableLane(rs);
+            lane.MoveLast();
+            entries++;
+            int count = lane.RecordCount();
+            entries++;
+            lane.MoveFirst();
+            entries++;
+            int want = (int)Math.Min(Math.Max(count, 0), c.MaxRows);
+            lane.GetRows(want, &batch);
+            entries++;
+            ConsumeSafeArray(&batch, mode, allCols: true, singleColOrdinal: c.FieldOrdinal, maxRows: c.MaxRows, ref rows, ref sink, ref units);
+            lane.Close();
+            entries++;
+        }
+        finally
+        {
+            _ = Native.VariantClear(&batch);
+            if (rs != 0)
+            {
+                _ = Native.Release(rs);
+                releases++;
+            }
+        }
+        return new PassResult(rows, sink, units, entries, releases);
+    }
+
+    /// <summary>
+    /// Full DAO SQL query lifecycle inside the timed pass: <c>OpenRecordset -&gt; Fields -&gt; Item(0..k-1) -&gt;
+    /// EOF/Value/MoveNext drain -&gt; Close</c>, so SQL planning, join, TopN, and aggregation cost are all measured.
+    /// </summary>
+    public static PassResult RunSqlOpenDrain(nint dbTyped, nint sqlBstr, PerformanceCase c)
+    {
+        nint rs = 0, fields = 0;
+        nint[] cachedFields = new nint[c.ColumnCount];
+        Variant v = default;
+        long rows = 0, sink = 0, units = 0, entries = 0, releases = 0;
+        ConsumerMode mode = ParseConsumer(c.Consumer);
+        try
+        {
+            rs = VtableLane.DatabaseOpenRecordset(dbTyped, sqlBstr, c.RecordsetType);
+            entries++;
+            var lane = new VtableLane(rs);
+            fields = lane.Fields();
+            entries++;
+            for (int col = 0; col < c.ColumnCount; col++)
+            {
+                Variant idx = new() { Vt = Native.VtI2, Int64 = col };
+                cachedFields[col] = lane.Item(fields, &idx);
+                entries++;
+            }
+            while (true)
+            {
+                entries++;
+                if (lane.Eof() || rows >= c.MaxRows)
+                {
+                    break;
+                }
+                for (int col = 0; col < cachedFields.Length; col++)
+                {
+                    _ = Native.VariantClear(&v);
+                    lane.Value(cachedFields[col], &v);
+                    entries++;
+                    Consume(&v, mode, ref sink, ref units);
+                }
+                rows++;
+                lane.MoveNext();
+                entries++;
+            }
+            lane.Close();
+            entries++;
+        }
+        finally
+        {
+            _ = Native.VariantClear(&v);
+            for (int col = 0; col < cachedFields.Length; col++)
+            {
+                if (cachedFields[col] != 0)
+                {
+                    _ = Native.Release(cachedFields[col]);
+                    releases++;
+                }
+            }
+            if (fields != 0)
+            {
+                _ = Native.Release(fields);
+                releases++;
+            }
+            if (rs != 0)
+            {
+                _ = Native.Release(rs);
+                releases++;
+            }
+        }
+        return new PassResult(rows, sink, units, entries, releases);
+    }
+
+    /// <summary>
+    /// Parameterized <c>QueryDef</c> loop (v1.3.1-master-plan §4.1): <see cref="PerformanceCase.MaxRows"/> iterations of
+    /// <c>qdf.Parameters(0) = i : Set rs = qdf.OpenRecordset(type) : rs.GetRows(batchSize) : rs.Close</c>.
+    /// </summary>
+    public static PassResult RunQdfParamLoop(nint qdfTyped, PerformanceCase c)
+    {
+        Variant batch = default;
+        long iterations = 0, sink = 0, units = 0, entries = 0, releases = 0;
+        ConsumerMode mode = ParseConsumer(c.Consumer);
+        try
+        {
+            for (long i = 1; i <= c.MaxRows; i++)
+            {
+                nint prms = 0, prm = 0, rs = 0;
+                try
+                {
+                    prms = VtableLane.QueryDefParameters(qdfTyped);
+                    entries++;
+                    prm = VtableLane.ParametersItem(prms, 0);
+                    entries++;
+                    VtableLane.ParameterPutValue(prm, new Variant { Vt = Native.VtI4, Int64 = (int)i });
+                    entries++;
+                    rs = VtableLane.QueryDefOpenRecordset(qdfTyped, c.RecordsetType);
+                    entries++;
+                    var lane = new VtableLane(rs);
+                    _ = Native.VariantClear(&batch);
+                    lane.GetRows(c.BatchSize, &batch);
+                    entries++;
+                    long batchRows = 0;
+                    ConsumeSafeArray(&batch, mode, allCols: true, singleColOrdinal: 0, maxRows: c.BatchSize, ref batchRows, ref sink, ref units);
+                    sink ^= batchRows;
+                    lane.Close();
+                    entries++;
+                    iterations++;
+                }
+                finally
+                {
+                    if (rs != 0)
+                    {
+                        _ = Native.Release(rs);
+                        releases++;
+                    }
+                    if (prm != 0)
+                    {
+                        _ = Native.Release(prm);
+                        releases++;
+                    }
+                    if (prms != 0)
+                    {
+                        _ = Native.Release(prms);
+                        releases++;
+                    }
+                }
+            }
+        }
+        finally
+        {
+            _ = Native.VariantClear(&batch);
+        }
+        return new PassResult(iterations, sink, units, entries, releases);
+    }
+
+    /// <summary>
+    /// ADODB bulk pipeline (v1.3.1-master-plan §4.1): <c>rs.Open(sql, conn, adOpenStatic=3, adLockReadOnly=1, adCmdText=1)</c>,
+    /// <c>rs.GetRows()</c>, <c>rs.MoveFirst()</c>, <c>rs.GetString()</c>, <c>rs.Close()</c> over <c>IDispatch</c>.
+    /// </summary>
+    public static PassResult RunAdoGetRowsGetString(nint rsDisp, nint connDisp, nint sqlBstr, AdoDispIds ids, PerformanceCase c)
+    {
+        Variant rowsVar = default;
+        Variant strVar = default;
+        Variant dummy = default;
+        long rows = 0, sink = 0, units = 0, entries = 0;
+        ConsumerMode mode = ParseConsumer(c.Consumer);
+        try
+        {
+            Span<Variant> openArgs = stackalloc Variant[5];
+            openArgs[0] = new Variant { Vt = Native.VtBstr, Pointer = sqlBstr };
+            openArgs[1] = new Variant { Vt = Native.VtDispatch, Pointer = connDisp };
+            openArgs[2] = new Variant { Vt = Native.VtI4, Int64 = 3 }; // adOpenStatic
+            openArgs[3] = new Variant { Vt = Native.VtI4, Int64 = 1 }; // adLockReadOnly
+            openArgs[4] = new Variant { Vt = Native.VtI4, Int64 = 1 }; // adCmdText
+            CheckAdo(Native.Invoke(rsDisp, ids.Open, Native.DispatchMethod, openArgs, &dummy), "ADODB.Recordset.Open");
+            _ = Native.VariantClear(&dummy);
+            entries++;
+
+            CheckAdo(Native.Invoke(rsDisp, ids.GetRows, Native.DispatchMethod, [], &rowsVar), "ADODB.Recordset.GetRows");
+            entries++;
+            ConsumeSafeArray(&rowsVar, mode, allCols: true, singleColOrdinal: 0, maxRows: c.MaxRows, ref rows, ref sink, ref units);
+            _ = Native.VariantClear(&rowsVar);
+
+            CheckAdo(Native.Invoke(rsDisp, ids.MoveFirst, Native.DispatchMethod, [], &dummy), "ADODB.Recordset.MoveFirst");
+            _ = Native.VariantClear(&dummy);
+            entries++;
+
+            CheckAdo(Native.Invoke(rsDisp, ids.GetString, Native.DispatchMethod, [], &strVar), "ADODB.Recordset.GetString");
+            entries++;
+            if (strVar.Vt != Native.VtBstr)
+            {
+                throw new MeasuredCallException($"ADODB.Recordset.GetString returned VARTYPE {strVar.Vt}", unchecked((int)0x80020005));
+            }
+            uint len = Native.SysStringLen(strVar.Pointer);
+            uint hash = 2166136261u;
+            char* chars = (char*)strVar.Pointer;
+            for (uint i = 0; i < len; i++)
+            {
+                hash = (hash ^ chars[i]) * 16777619u;
+            }
+            sink ^= (long)len ^ ((long)hash << 16);
+            units += len;
+            _ = Native.VariantClear(&strVar);
+
+            CheckAdo(Native.Invoke(rsDisp, ids.Close, Native.DispatchMethod, [], &dummy), "ADODB.Recordset.Close");
+            _ = Native.VariantClear(&dummy);
+            entries++;
+        }
+        finally
+        {
+            _ = Native.VariantClear(&rowsVar);
+            _ = Native.VariantClear(&strVar);
+            _ = Native.VariantClear(&dummy);
+        }
+        return new PassResult(rows, sink, units, entries, 0);
+    }
+
+    private static void CheckAdo(int hr, string what)
+    {
+        if (hr < 0)
+        {
+            throw new MeasuredCallException(what, hr);
+        }
+    }
+
+    private static void ConsumeSafeArray(Variant* batch, ConsumerMode mode, bool allCols, int singleColOrdinal, long maxRows, ref long rows, ref long sink, ref long units)
+    {
+        if ((batch->Vt & Native.VtArray) == 0 || batch->Pointer == 0)
+        {
+            return;
+        }
+        nint psa = batch->Pointer;
+        if (Native.SafeArrayGetDim(psa) != 2)
+        {
+            throw new MeasuredCallException("GetRows SAFEARRAY rank != 2", unchecked((int)0x80004005));
+        }
+        CheckSa(Native.SafeArrayGetLBound(psa, 1, out int colL), "SafeArrayGetLBound(dim 1)");
+        CheckSa(Native.SafeArrayGetUBound(psa, 1, out int colU), "SafeArrayGetUBound(dim 1)");
+        CheckSa(Native.SafeArrayGetLBound(psa, 2, out int rowL), "SafeArrayGetLBound(dim 2)");
+        CheckSa(Native.SafeArrayGetUBound(psa, 2, out int rowU), "SafeArrayGetUBound(dim 2)");
+        int numCols = colU - colL + 1;
+        int numRows = rowU - rowL + 1;
+        if (numRows <= 0 || numCols <= 0 || (!allCols && (singleColOrdinal < 0 || singleColOrdinal >= numCols)))
+        {
+            return;
+        }
+        int hrAccess = Native.SafeArrayAccessData(psa, out nint pvData);
+        if (hrAccess < 0)
+        {
+            throw new MeasuredCallException("SafeArrayAccessData", hrAccess);
+        }
+        try
+        {
+            Variant* cells = (Variant*)pvData;
+            for (int r = 0; r < numRows && rows < maxRows; r++)
+            {
+                int rowBase = r * numCols;
+                if (allCols)
+                {
+                    for (int col = 0; col < numCols; col++)
+                    {
+                        Consume(&cells[rowBase + col], mode, ref sink, ref units);
+                    }
+                }
+                else
+                {
+                    Consume(&cells[rowBase + singleColOrdinal], mode, ref sink, ref units);
+                }
+                rows++;
+            }
+        }
+        finally
+        {
+            _ = Native.SafeArrayUnaccessData(psa);
+        }
+    }
+
     private static PassResult RunScan<TLane>(ref TLane lane, PerformanceCase c, nint cachedField, nint cachedFields, Variant* index)
         where TLane : struct, ILane
     {
         Variant v = default;
         long rows = 0, sink = 0, units = 0, entries = 0, releases = 0;
-        bool clng = c.Consumer == "xor-clng";
+        ConsumerMode mode = ParseConsumer(c.Consumer);
         try
         {
             while (true)
@@ -309,7 +775,7 @@ internal static unsafe class Bodies
                         _ = Native.VariantClear(&v);
                         lane.Value(cachedField, &v);
                         entries++;
-                        Consume(&v, clng, ref sink, ref units);
+                        Consume(&v, mode, ref sink, ref units);
                         break;
                     case "repeated":
                         for (int k = 0; k < c.Repeat; k++)
@@ -317,7 +783,7 @@ internal static unsafe class Bodies
                             _ = Native.VariantClear(&v);
                             lane.Value(cachedField, &v);
                             entries++;
-                            Consume(&v, clng, ref sink, ref units);
+                            Consume(&v, mode, ref sink, ref units);
                         }
                         break;
                     case "cached-fields":
@@ -328,7 +794,7 @@ internal static unsafe class Bodies
                         entries += 2;
                         _ = Native.Release(field);
                         releases++;
-                        Consume(&v, clng, ref sink, ref units);
+                        Consume(&v, mode, ref sink, ref units);
                         break;
                     }
                     default: // named, ordinal: rs.Fields(index).Value
@@ -341,7 +807,7 @@ internal static unsafe class Bodies
                         _ = Native.Release(field);
                         _ = Native.Release(fields);
                         releases += 2;
-                        Consume(&v, clng, ref sink, ref units);
+                        Consume(&v, mode, ref sink, ref units);
                         break;
                     }
                 }
@@ -371,7 +837,7 @@ internal static unsafe class Bodies
         Variant v = default;
         Variant key = new() { Vt = Native.VtI4 };
         long rows = 0, sink = 0, units = 0, entries = 0;
-        bool clng = c.Consumer == "xor-clng";
+        ConsumerMode mode = ParseConsumer(c.Consumer);
         nint equal = Native.SysAllocString("=");
         try
         {
@@ -386,7 +852,7 @@ internal static unsafe class Bodies
                 _ = Native.VariantClear(&v);
                 lane.Value(cachedField, &v);
                 entries += 3;
-                Consume(&v, clng, ref sink, ref units);
+                Consume(&v, mode, ref sink, ref units);
                 rows++;
             }
         }
@@ -407,7 +873,7 @@ internal static unsafe class Bodies
     {
         Variant batch = default;
         long rows = 0, sink = 0, units = 0, entries = 0;
-        bool clng = c.Consumer == "xor-clng";
+        ConsumerMode mode = ParseConsumer(c.Consumer);
         try
         {
             while (true)
@@ -425,38 +891,11 @@ internal static unsafe class Bodies
                 {
                     break;
                 }
-                nint psa = batch.Pointer;
-                if (Native.SafeArrayGetDim(psa) != 2)
-                {
-                    throw new MeasuredCallException("GetRows SAFEARRAY rank != 2", unchecked((int)0x80004005));
-                }
-                CheckSa(Native.SafeArrayGetLBound(psa, 1, out int colL), "SafeArrayGetLBound(dim 1)");
-                CheckSa(Native.SafeArrayGetUBound(psa, 1, out int colU), "SafeArrayGetUBound(dim 1)");
-                CheckSa(Native.SafeArrayGetLBound(psa, 2, out int rowL), "SafeArrayGetLBound(dim 2)");
-                CheckSa(Native.SafeArrayGetUBound(psa, 2, out int rowU), "SafeArrayGetUBound(dim 2)");
-                int numCols = colU - colL + 1;
-                int numRows = rowU - rowL + 1;
-                if (numRows <= 0 || numCols <= 0 || c.FieldOrdinal < 0 || c.FieldOrdinal >= numCols)
+                long beforeRows = rows;
+                ConsumeSafeArray(&batch, mode, allCols: false, singleColOrdinal: c.FieldOrdinal, maxRows: c.MaxRows, ref rows, ref sink, ref units);
+                if (rows == beforeRows)
                 {
                     break;
-                }
-                int hrAccess = Native.SafeArrayAccessData(psa, out nint pvData);
-                if (hrAccess < 0)
-                {
-                    throw new MeasuredCallException("SafeArrayAccessData", hrAccess);
-                }
-                try
-                {
-                    Variant* cells = (Variant*)pvData;
-                    for (int r = 0; r < numRows && rows < c.MaxRows; r++)
-                    {
-                        Consume(&cells[(r * numCols) + c.FieldOrdinal], clng, ref sink, ref units);
-                        rows++;
-                    }
-                }
-                finally
-                {
-                    _ = Native.SafeArrayUnaccessData(psa);
                 }
             }
         }
@@ -485,7 +924,7 @@ internal static unsafe class Bodies
     {
         Variant v = default;
         long rows = 0, sink = 0, units = 0, entries = 0;
-        bool clng = c.Consumer == "xor-clng";
+        ConsumerMode mode = ParseConsumer(c.Consumer);
         try
         {
             for (long k = 0; k < c.MaxRows; k++)
@@ -501,7 +940,7 @@ internal static unsafe class Bodies
                 _ = Native.VariantClear(&v);
                 lane.Value(cachedField, &v);
                 entries++;
-                Consume(&v, clng, ref sink, ref units);
+                Consume(&v, mode, ref sink, ref units);
                 rows++;
             }
         }
@@ -553,9 +992,12 @@ internal static unsafe class Bodies
         return new PassResult(rows, sink, units, entries, 0);
     }
 
-    private static void Consume(Variant* v, bool clng, ref long sink, ref long units)
+    private static void Consume(Variant* v, bool clng, ref long sink, ref long units) =>
+        Consume(v, clng ? ConsumerMode.XorClng : ConsumerMode.XorLength, ref sink, ref units);
+
+    private static void Consume(Variant* v, ConsumerMode mode, ref long sink, ref long units)
     {
-        if (clng)
+        if (mode == ConsumerMode.XorClng)
         {
             Variant i4 = default;
             int hr = Native.VariantChangeType(&i4, v, 0, Native.VtI4);
@@ -566,12 +1008,82 @@ internal static unsafe class Bodies
             sink ^= (int)i4.Int64;
             return;
         }
-        if (v->Vt != Native.VtBstr)
+        if (mode == ConsumerMode.XorLength)
         {
-            throw new MeasuredCallException($"xor-length of VARTYPE {v->Vt}", unchecked((int)0x80020005));
+            if (v->Vt != Native.VtBstr)
+            {
+                throw new MeasuredCallException($"xor-length of VARTYPE {v->Vt}", unchecked((int)0x80020005));
+            }
+            uint length = Native.SysStringLen(v->Pointer);
+            sink ^= length;
+            units += length;
+            return;
         }
-        uint length = Native.SysStringLen(v->Pointer);
-        sink ^= length;
-        units += length;
+
+        // ConsumerMode.XorMixed: deterministic parity digest over all common Access/COM VARIANT types.
+        switch (v->Vt)
+        {
+            case Native.VtEmpty:
+            case Native.VtNull:
+                sink ^= 0x5A5A5A5AL;
+                return;
+            case Native.VtI2:
+                sink ^= (short)v->Int64;
+                return;
+            case Native.VtI4:
+                sink ^= (int)v->Int64;
+                return;
+            case Native.VtUI1:
+                sink ^= (byte)v->Int64;
+                return;
+            case Native.VtBool:
+                sink ^= (short)v->Int64 != 0 ? 1L : 0L;
+                return;
+            case Native.VtR4:
+                sink ^= (long)Math.Round(BitConverter.Int32BitsToSingle((int)v->Int64) * 100.0);
+                return;
+            case Native.VtR8:
+                sink ^= (long)Math.Round(BitConverter.Int64BitsToDouble(v->Int64) * 100.0);
+                return;
+            case Native.VtCy:
+                sink ^= v->Int64;
+                return;
+            case Native.VtDate:
+                sink ^= (long)Math.Round(BitConverter.Int64BitsToDouble(v->Int64) * 86400.0);
+                return;
+            case Native.VtBstr:
+            {
+                uint length = Native.SysStringLen(v->Pointer);
+                sink ^= length;
+                if (length > 0 && v->Pointer != 0)
+                {
+                    sink ^= (long)(*(char*)v->Pointer) << 16;
+                }
+                units += length;
+                return;
+            }
+            case Native.VtDecimal:
+            {
+                Variant cy = default;
+                int hr = Native.VariantChangeType(&cy, v, 0, Native.VtCy);
+                if (hr < 0)
+                {
+                    throw new MeasuredCallException("CCur(Decimal)", hr);
+                }
+                sink ^= cy.Int64;
+                return;
+            }
+            default:
+            {
+                Variant i4 = default;
+                int hr = Native.VariantChangeType(&i4, v, 0, Native.VtI4);
+                if (hr < 0)
+                {
+                    throw new MeasuredCallException($"xor-mixed VARTYPE {v->Vt}", hr);
+                }
+                sink ^= (int)i4.Int64;
+                return;
+            }
+        }
     }
 }

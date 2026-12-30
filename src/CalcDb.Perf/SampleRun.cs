@@ -36,7 +36,11 @@ internal static unsafe class SampleRun
         string? failure = null;
         string? workDir = null;
         CandidateDeployment? candidate = null;
-        nint engine = 0, db = 0, rs = 0, rsTyped = 0, field = 0, fields = 0;
+        nint engine = 0, db = 0, dbTyped = 0, rs = 0, rsTyped = 0, field = 0, fields = 0, qdfs = 0, qdf = 0, qdfTyped = 0;
+        nint adoConn = 0, adoRs = 0;
+        nint sqlBstr = 0;
+        nint[] multiFields = [];
+        nint[] multiFieldsTyped = [];
         int coHr = Native.CoInitializeEx(0, 2); // COINIT_APARTMENTTHREADED: the priority caller is one STA
         try
         {
@@ -46,7 +50,7 @@ internal static unsafe class SampleRun
             }
             workDir = Path.Combine(Path.GetTempPath(), "calcdb-perf", o.Require("run-id"), $"b{o.Require("block")}-p{o.Require("position")}");
             Directory.CreateDirectory(workDir);
-            copy = CopyFixture(repo, c.Fixture, workDir);
+            copy = CopyFixture(repo, c.Fixture, workDir, out long actualFileLength);
             if (implementation == "calcdb")
             {
                 string deployment = Path.GetFullPath(o.Get("deployment") ?? Path.Combine(repo, "artifacts", "native"));
@@ -62,98 +66,304 @@ internal static unsafe class SampleRun
             {
                 throw new InvalidDataException("unknown implementation " + implementation);
             }
-            int hr = Native.CLSIDFromProgID("DAO.DBEngine.120", out Guid clsid);
-            hr = hr < 0 ? hr : Native.CoCreateInstance(clsid, 0, 1, Native.IidIDispatch, out engine);
-            if (hr < 0)
-            {
-                throw new MeasuredCallException("create DAO.DBEngine.120", hr);
-            }
-            string engineModule = Native.ModuleOfObject(engine) ?? "(unknown)";
-            config = Configuration(implementation, engineModule, o.Get("desktop") ?? "unknown");
 
-            long t0 = Native.Qpc();
-            bool readOnly = c.Body != "edit-loop";
-            db = InvokeObject(engine, "OpenDatabase", [Bstr(copy.Destination), Bool(false), Bool(readOnly)]);
-            rs = InvokeObject(db, "OpenRecordset", [Bstr(c.Table), I4(c.RecordsetType)]);
-            long t1 = Native.Qpc();
-            open = new Interval(t0, t1);
+            if (c.Body == "ado-getrows-getstring")
+            {
+                int hrAdo = Native.CLSIDFromProgID("ADODB.Connection", out Guid connClsid);
+                hrAdo = hrAdo < 0 ? hrAdo : Native.CoCreateInstance(connClsid, 0, 1, Native.IidIDispatch, out adoConn);
+                if (hrAdo < 0)
+                {
+                    throw new MeasuredCallException("create ADODB.Connection", hrAdo);
+                }
+                string connModule = Native.ModuleOfObject(adoConn) ?? "(unknown)";
+                VerifyAdoProvenance(implementation, "ADODB.Connection", connModule);
+                config = Configuration(implementation, connModule, o.Get("desktop") ?? "unknown");
 
-            t0 = Native.Qpc();
-            fields = InvokePropertyObject(rs, "Fields");
-            field = InvokeObject(fields, "Item", [Bstr(c.Field)], Native.DispatchMethod | Native.DispatchPropertyGet);
-            t1 = Native.Qpc();
-            acquire = new Interval(t0, t1);
-            if (c.Index is { } indexName)
-            {
-                SetIndex(rs, indexName);
-            }
-            int fieldType = (int)InvokeScalar(field, "Type");
-            int fieldSize = (int)InvokeScalar(field, "Size");
-            nint typedField = field, typedFields = fields;
-            if (c.Surface == "native-vtable/x64")
-            {
-                Check(Native.QueryInterface(rs, VtableLane.IidRecordset, out rsTyped), "QueryInterface Recordset");
-                Check(Native.QueryInterface(field, VtableLane.IidField, out typedField), "QueryInterface Field");
-                Check(Native.QueryInterface(fields, VtableLane.IidFields, out typedFields), "QueryInterface Fields");
-            }
-            // VBA passes a string literal as a BSTR and a numeric literal 0 as VT_I2; one index for the whole run.
-            Variant index = c.Body == "named" ? Bstr(c.Field) : new Variant { Vt = Native.VtI2, Int64 = c.FieldOrdinal };
-            try
-            {
+                long t0Ado = Native.Qpc();
+                string connStr = $"Provider=Microsoft.ACE.OLEDB.12.0;Data Source={copy.Destination};Mode=Read;";
+                InvokeVoidArgs(adoConn, "Open", [Bstr(connStr)]);
+                long t1Ado = Native.Qpc();
+                open = new Interval(t0Ado, t1Ado);
+
+                t0Ado = Native.Qpc();
+                int hrRs = Native.CLSIDFromProgID("ADODB.Recordset", out Guid rsClsid);
+                hrRs = hrRs < 0 ? hrRs : Native.CoCreateInstance(rsClsid, 0, 1, Native.IidIDispatch, out adoRs);
+                if (hrRs < 0)
+                {
+                    throw new MeasuredCallException("create ADODB.Recordset", hrRs);
+                }
+                string rsModule = Native.ModuleOfObject(adoRs) ?? "(unknown)";
+                VerifyAdoProvenance(implementation, "ADODB.Recordset", rsModule);
+                AdoDispIds adoIds = AdoDispIds.Resolve(adoRs);
+                sqlBstr = Native.SysAllocString(c.EffectiveSource);
+                t1Ado = Native.Qpc();
+                acquire = new Interval(t0Ado, t1Ado);
+
+                if (c.PrePassDelayMs > 0)
+                {
+                    Thread.Sleep(c.PrePassDelayMs);
+                }
+
                 for (int p = 0; p < c.Passes; p++)
                 {
-                    if (p > 0)
-                    {
-                        InvokeVoid(rs, "MoveFirst");
-                    }
                     CounterSnapshot before = CounterSnapshot.Read(implementation);
-                    PassResult result;
-                    long start, end;
-                    if (c.Surface == "native-vtable/x64")
-                    {
-                        var lane = new VtableLane(rsTyped);
-                        start = Native.Qpc();
-                        result = Bodies.Run(ref lane, c, typedField, typedFields, &index);
-                        end = Native.Qpc();
-                    }
-                    else
-                    {
-                        var lane = new DispatchLane(rs);
-                        start = Native.Qpc();
-                        result = Bodies.Run(ref lane, c, field, fields, &index);
-                        end = Native.Qpc();
-                    }
+                    long start = Native.Qpc();
+                    PassResult result = Bodies.RunAdoGetRowsGetString(adoRs, adoConn, sqlBstr, adoIds, c);
+                    long end = Native.Qpc();
                     CounterSnapshot after = CounterSnapshot.Read(implementation);
                     passes.Add(new Pass(p, new Interval(start, end), result.Rows, result.Sink, result.TextUnits, result.Entries, result.Releases, CounterSnapshot.Vector(before, after)));
                 }
-            }
-            finally
-            {
-                if (index.Vt == Native.VtBstr)
-                {
-                    Native.SysFreeString(index.Pointer);
-                }
-                if (typedField != field)
-                {
-                    _ = Native.Release(typedField);
-                }
-                if (typedFields != fields)
-                {
-                    _ = Native.Release(typedFields);
-                }
-            }
-            shape = new Shape(passes.Count > 0 ? passes[0].Rows : 0, fieldType, fieldSize, c.Fixture.Length, c.Fixture.Length / 4096, c.RecordsetType);
+                shape = new Shape(passes.Count > 0 ? passes[0].Rows : 0, 0, c.ColumnCount, actualFileLength, actualFileLength / 4096, c.RecordsetType);
 
-            t0 = Native.Qpc();
-            Release(ref field);
-            Release(ref fields);
-            Release(ref rsTyped);
-            InvokeVoid(rs, "Close");
-            Release(ref rs);
-            InvokeVoid(db, "Close");
-            Release(ref db);
-            t1 = Native.Qpc();
-            close = new Interval(t0, t1);
+                t0Ado = Native.Qpc();
+                Release(ref adoRs);
+                InvokeVoid(adoConn, "Close");
+                Release(ref adoConn);
+                t1Ado = Native.Qpc();
+                close = new Interval(t0Ado, t1Ado);
+            }
+            else
+            {
+                int hr = Native.CLSIDFromProgID("DAO.DBEngine.120", out Guid clsid);
+                hr = hr < 0 ? hr : Native.CoCreateInstance(clsid, 0, 1, Native.IidIDispatch, out engine);
+                if (hr < 0)
+                {
+                    throw new MeasuredCallException("create DAO.DBEngine.120", hr);
+                }
+                string engineModule = Native.ModuleOfObject(engine) ?? "(unknown)";
+                config = Configuration(implementation, engineModule, o.Get("desktop") ?? "unknown");
+
+                long t0 = Native.Qpc();
+                bool readOnly = c.Body != "edit-loop";
+                db = InvokeObject(engine, "OpenDatabase", [Bstr(copy.Destination), Bool(false), Bool(readOnly)]);
+                bool perPassOpen = c.Body is ("open-movelast-getrows" or "sql-open-drain" or "qdf-param-loop");
+                if (!perPassOpen)
+                {
+                    rs = InvokeObject(db, "OpenRecordset", [Bstr(c.EffectiveSource), I4(c.RecordsetType)]);
+                }
+                long t1 = Native.Qpc();
+                open = new Interval(t0, t1);
+
+                int fieldType = 0, fieldSize = 0;
+                if (c.Body is ("open-movelast-getrows" or "sql-open-drain"))
+                {
+                    t0 = Native.Qpc();
+                    Check(Native.QueryInterface(db, VtableLane.IidDatabase, out dbTyped), "QueryInterface Database");
+                    sqlBstr = Native.SysAllocString(c.EffectiveSource);
+                    t1 = Native.Qpc();
+                    acquire = new Interval(t0, t1);
+
+                    if (c.PrePassDelayMs > 0)
+                    {
+                        Thread.Sleep(c.PrePassDelayMs);
+                    }
+
+                    for (int p = 0; p < c.Passes; p++)
+                    {
+                        CounterSnapshot before = CounterSnapshot.Read(implementation);
+                        long start = Native.Qpc();
+                        PassResult result = c.Body == "open-movelast-getrows"
+                            ? Bodies.RunOpenMoveLastGetRows(dbTyped, sqlBstr, c)
+                            : Bodies.RunSqlOpenDrain(dbTyped, sqlBstr, c);
+                        long end = Native.Qpc();
+                        CounterSnapshot after = CounterSnapshot.Read(implementation);
+                        passes.Add(new Pass(p, new Interval(start, end), result.Rows, result.Sink, result.TextUnits, result.Entries, result.Releases, CounterSnapshot.Vector(before, after)));
+                    }
+                    shape = new Shape(passes.Count > 0 ? passes[0].Rows : 0, 0, c.ColumnCount, actualFileLength, actualFileLength / 4096, c.RecordsetType);
+
+                    t0 = Native.Qpc();
+                    Release(ref dbTyped);
+                    InvokeVoid(db, "Close");
+                    Release(ref db);
+                    t1 = Native.Qpc();
+                    close = new Interval(t0, t1);
+                }
+                else if (c.Body == "qdf-param-loop")
+                {
+                    t0 = Native.Qpc();
+                    qdfs = InvokePropertyObject(db, "QueryDefs");
+                    qdf = InvokeObject(qdfs, "Item", [Bstr(c.EffectiveSource)], Native.DispatchMethod | Native.DispatchPropertyGet);
+                    Check(Native.QueryInterface(qdf, VtableLane.IidQueryDef, out qdfTyped), "QueryInterface QueryDef");
+                    t1 = Native.Qpc();
+                    acquire = new Interval(t0, t1);
+
+                    if (c.PrePassDelayMs > 0)
+                    {
+                        Thread.Sleep(c.PrePassDelayMs);
+                    }
+
+                    for (int p = 0; p < c.Passes; p++)
+                    {
+                        CounterSnapshot before = CounterSnapshot.Read(implementation);
+                        long start = Native.Qpc();
+                        PassResult result = Bodies.RunQdfParamLoop(qdfTyped, c);
+                        long end = Native.Qpc();
+                        CounterSnapshot after = CounterSnapshot.Read(implementation);
+                        passes.Add(new Pass(p, new Interval(start, end), result.Rows, result.Sink, result.TextUnits, result.Entries, result.Releases, CounterSnapshot.Vector(before, after)));
+                    }
+                    shape = new Shape(passes.Count > 0 ? passes[0].Rows : 0, 0, c.ColumnCount, actualFileLength, actualFileLength / 4096, c.RecordsetType);
+
+                    t0 = Native.Qpc();
+                    Release(ref qdfTyped);
+                    Release(ref qdf);
+                    Release(ref qdfs);
+                    InvokeVoid(db, "Close");
+                    Release(ref db);
+                    t1 = Native.Qpc();
+                    close = new Interval(t0, t1);
+                }
+                else if (c.Body == "row-loop-all-cols")
+                {
+                    t0 = Native.Qpc();
+                    fields = InvokePropertyObject(rs, "Fields");
+                    multiFields = new nint[c.ColumnCount];
+                    multiFieldsTyped = new nint[c.ColumnCount];
+                    for (int col = 0; col < c.ColumnCount; col++)
+                    {
+                        multiFields[col] = InvokeObject(fields, "Item", [new Variant { Vt = Native.VtI2, Int64 = col }], Native.DispatchMethod | Native.DispatchPropertyGet);
+                    }
+                    if (c.Surface == "native-vtable/x64")
+                    {
+                        Check(Native.QueryInterface(rs, VtableLane.IidRecordset, out rsTyped), "QueryInterface Recordset");
+                        for (int col = 0; col < c.ColumnCount; col++)
+                        {
+                            Check(Native.QueryInterface(multiFields[col], VtableLane.IidField, out multiFieldsTyped[col]), $"QueryInterface Field[{col}]");
+                        }
+                    }
+                    t1 = Native.Qpc();
+                    acquire = new Interval(t0, t1);
+                    fieldType = (int)InvokeScalar(multiFields[0], "Type");
+                    fieldSize = c.ColumnCount;
+
+                    if (c.PrePassDelayMs > 0)
+                    {
+                        Thread.Sleep(c.PrePassDelayMs);
+                    }
+
+                    for (int p = 0; p < c.Passes; p++)
+                    {
+                        if (p > 0)
+                        {
+                            InvokeVoid(rs, "MoveFirst");
+                        }
+                        CounterSnapshot before = CounterSnapshot.Read(implementation);
+                        PassResult result;
+                        long start, end;
+                        if (c.Surface == "native-vtable/x64")
+                        {
+                            var lane = new VtableLane(rsTyped);
+                            start = Native.Qpc();
+                            result = Bodies.RunRowLoopAllCols(ref lane, c, multiFieldsTyped);
+                            end = Native.Qpc();
+                        }
+                        else
+                        {
+                            var lane = new DispatchLane(rs);
+                            start = Native.Qpc();
+                            result = Bodies.RunRowLoopAllCols(ref lane, c, multiFields);
+                            end = Native.Qpc();
+                        }
+                        CounterSnapshot after = CounterSnapshot.Read(implementation);
+                        passes.Add(new Pass(p, new Interval(start, end), result.Rows, result.Sink, result.TextUnits, result.Entries, result.Releases, CounterSnapshot.Vector(before, after)));
+                    }
+                    shape = new Shape(passes.Count > 0 ? passes[0].Rows : 0, fieldType, fieldSize, actualFileLength, actualFileLength / 4096, c.RecordsetType);
+
+                    t0 = Native.Qpc();
+                    for (int col = 0; col < multiFieldsTyped.Length; col++) Release(ref multiFieldsTyped[col]);
+                    for (int col = 0; col < multiFields.Length; col++) Release(ref multiFields[col]);
+                    Release(ref fields);
+                    Release(ref rsTyped);
+                    InvokeVoid(rs, "Close");
+                    Release(ref rs);
+                    InvokeVoid(db, "Close");
+                    Release(ref db);
+                    t1 = Native.Qpc();
+                    close = new Interval(t0, t1);
+                }
+                else
+                {
+                    t0 = Native.Qpc();
+                    fields = InvokePropertyObject(rs, "Fields");
+                    field = InvokeObject(fields, "Item", [Bstr(c.Field)], Native.DispatchMethod | Native.DispatchPropertyGet);
+                    t1 = Native.Qpc();
+                    acquire = new Interval(t0, t1);
+                    if (c.Index is { } indexName)
+                    {
+                        SetIndex(rs, indexName);
+                    }
+                    fieldType = (int)InvokeScalar(field, "Type");
+                    fieldSize = (int)InvokeScalar(field, "Size");
+                    nint typedField = field, typedFields = fields;
+                    if (c.Surface == "native-vtable/x64")
+                    {
+                        Check(Native.QueryInterface(rs, VtableLane.IidRecordset, out rsTyped), "QueryInterface Recordset");
+                        Check(Native.QueryInterface(field, VtableLane.IidField, out typedField), "QueryInterface Field");
+                        Check(Native.QueryInterface(fields, VtableLane.IidFields, out typedFields), "QueryInterface Fields");
+                    }
+                    if (c.PrePassDelayMs > 0)
+                    {
+                        Thread.Sleep(c.PrePassDelayMs);
+                    }
+                    // VBA passes a string literal as a BSTR and a numeric literal 0 as VT_I2; one index for the whole run.
+                    Variant index = c.Body == "named" ? Bstr(c.Field) : new Variant { Vt = Native.VtI2, Int64 = c.FieldOrdinal };
+                    try
+                    {
+                        for (int p = 0; p < c.Passes; p++)
+                        {
+                            if (p > 0)
+                            {
+                                InvokeVoid(rs, "MoveFirst");
+                            }
+                            CounterSnapshot before = CounterSnapshot.Read(implementation);
+                            PassResult result;
+                            long start, end;
+                            if (c.Surface == "native-vtable/x64")
+                            {
+                                var lane = new VtableLane(rsTyped);
+                                start = Native.Qpc();
+                                result = Bodies.Run(ref lane, c, typedField, typedFields, &index);
+                                end = Native.Qpc();
+                            }
+                            else
+                            {
+                                var lane = new DispatchLane(rs);
+                                start = Native.Qpc();
+                                result = Bodies.Run(ref lane, c, field, fields, &index);
+                                end = Native.Qpc();
+                            }
+                            CounterSnapshot after = CounterSnapshot.Read(implementation);
+                            passes.Add(new Pass(p, new Interval(start, end), result.Rows, result.Sink, result.TextUnits, result.Entries, result.Releases, CounterSnapshot.Vector(before, after)));
+                        }
+                    }
+                    finally
+                    {
+                        if (index.Vt == Native.VtBstr)
+                        {
+                            Native.SysFreeString(index.Pointer);
+                        }
+                        if (typedField != field)
+                        {
+                            _ = Native.Release(typedField);
+                        }
+                        if (typedFields != fields)
+                        {
+                            _ = Native.Release(typedFields);
+                        }
+                    }
+                    shape = new Shape(passes.Count > 0 ? passes[0].Rows : 0, fieldType, fieldSize, actualFileLength, actualFileLength / 4096, c.RecordsetType);
+
+                    t0 = Native.Qpc();
+                    Release(ref field);
+                    Release(ref fields);
+                    Release(ref rsTyped);
+                    InvokeVoid(rs, "Close");
+                    Release(ref rs);
+                    InvokeVoid(db, "Close");
+                    Release(ref db);
+                    t1 = Native.Qpc();
+                    close = new Interval(t0, t1);
+                }
+            }
         }
         catch (Exception e) when (e is MeasuredCallException or InvalidOperationException or InvalidDataException or IOException)
         {
@@ -162,10 +372,23 @@ internal static unsafe class SampleRun
         }
         finally
         {
+            if (sqlBstr != 0)
+            {
+                Native.SysFreeString(sqlBstr);
+                sqlBstr = 0;
+            }
+            for (int col = 0; col < multiFieldsTyped.Length; col++) Release(ref multiFieldsTyped[col]);
+            for (int col = 0; col < multiFields.Length; col++) Release(ref multiFields[col]);
+            Release(ref adoRs);
+            Release(ref adoConn);
+            Release(ref qdfTyped);
+            Release(ref qdf);
+            Release(ref qdfs);
             Release(ref field);
             Release(ref fields);
             Release(ref rsTyped);
             Release(ref rs);
+            Release(ref dbTyped);
             Release(ref db);
             Release(ref engine);
             candidate?.Dispose();
@@ -201,20 +424,48 @@ internal static unsafe class SampleRun
         return c;
     }
 
-    private static FixtureCopy CopyFixture(string repo, CaseFixture fixture, string workDir)
+    private static FixtureCopy CopyFixture(string repo, CaseFixture fixture, string workDir, out long actualFileLength)
     {
-        // The raw copy in the store's cache is decompressed before the timed copy (ArtifactStore).
-        string source = ArtifactStore.ForRepository(repo).Locate(fixture.Sha256) ?? throw new FileNotFoundException($"fixture {fixture.Sha256} is not in evidence/artifacts");
+        string source;
+        string expectedSha;
+        if (fixture.Recipe is { } recipe)
+        {
+            SyntheticFixtures.ResolvedFixture resolved = SyntheticFixtures.EnsureFixture(recipe);
+            source = resolved.Path;
+            expectedSha = resolved.Sha256;
+        }
+        else
+        {
+            // The raw copy in the store's cache is decompressed before the timed copy (ArtifactStore).
+            source = ArtifactStore.ForRepository(repo).Locate(fixture.Sha256) ?? throw new FileNotFoundException($"fixture {fixture.Sha256} is not in evidence/artifacts");
+            expectedSha = fixture.Sha256;
+        }
         string destination = Path.Combine(workDir, fixture.FileName);
         long t0 = Native.Qpc();
         File.Copy(source, destination, overwrite: false);
         long t1 = Native.Qpc();
         string sha = Hashing.Sha256File(destination);
-        if (sha != fixture.Sha256)
+        if (!string.Equals(sha, expectedSha, StringComparison.OrdinalIgnoreCase))
         {
-            throw new InvalidDataException($"fixture copy {destination} is {sha}, the case names {fixture.Sha256}");
+            throw new InvalidDataException($"fixture copy {destination} is {sha}, the case/manifest names {expectedSha}");
         }
+        actualFileLength = new FileInfo(destination).Length;
         return new FixtureCopy(source, destination, sha, new Interval(t0, t1));
+    }
+
+    private static void VerifyAdoProvenance(string implementation, string progId, string modulePath)
+    {
+        if (implementation == "calcdb")
+        {
+            if (!modulePath.EndsWith("CalcDb.dll", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException($"Provenance failure: expected CalcDb.dll for {progId} under calcdb, got '{modulePath}'.");
+            }
+        }
+        else if (!modulePath.EndsWith("msado15.dll", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException($"Provenance failure: expected msado15.dll for {progId} under ace, got '{modulePath}'.");
+        }
     }
 
     private static RunConfiguration Configuration(string implementation, string engineModule, string desktop)
@@ -312,6 +563,29 @@ internal static unsafe class SampleRun
         Variant r = default;
         Check(Native.Invoke(target, Id(target, member), Native.DispatchMethod, [], &r), member);
         _ = Native.VariantClear(&r);
+    }
+
+    private static void InvokeVoidArgs(nint target, string member, Variant[] args)
+    {
+        Variant r = default;
+        int hr;
+        try
+        {
+            hr = Native.Invoke(target, Id(target, member), Native.DispatchMethod, args, &r);
+        }
+        finally
+        {
+            for (int i = 0; i < args.Length; i++)
+            {
+                if (args[i].Vt == Native.VtBstr && args[i].Pointer != 0)
+                {
+                    Native.SysFreeString(args[i].Pointer);
+                    args[i].Pointer = 0;
+                }
+            }
+            _ = Native.VariantClear(&r);
+        }
+        Check(hr, member);
     }
 
     internal static nint InvokeObjectCore(

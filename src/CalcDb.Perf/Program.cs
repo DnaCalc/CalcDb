@@ -70,6 +70,11 @@ internal static class Program
         string repo = RepositoryRoot();
         string casePath = Path.GetFullPath(o.Require("case"));
         PerformanceCase c = SampleRun.ReadCase(casePath);
+        if (c.Fixture.Recipe is { } recipe)
+        {
+            // Author synthetic ACE 16 fixture once outside per-sample timeouts and before any CalcDb activation.
+            _ = SyntheticFixtures.EnsureFixture(recipe);
+        }
         int blocks = int.Parse(o.Get("blocks") ?? "10", CultureInfo.InvariantCulture);
         int seed = int.Parse(o.Get("seed") ?? Environment.TickCount.ToString(CultureInfo.InvariantCulture), CultureInfo.InvariantCulture);
         string[] variants = (o.Get("variants") ?? "ace,calcdb").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);

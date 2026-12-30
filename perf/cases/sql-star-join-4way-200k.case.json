@@ -1,0 +1,32 @@
+{
+  "schema": "calcdb.perf-case/1",
+  "name": "sql-star-join-4way-200k",
+  "bookRefs": [
+    "II-15",
+    "W-01/dao-cost",
+    "W-14",
+    "T-EVID-38"
+  ],
+  "semanticTwin": "paired-ace16/sql-star-join-4way-200k",
+  "fixture": {
+    "fileName": "star-join-4way-200k-v1.accdb",
+    "sha256": "",
+    "length": 0,
+    "provenance": "synthetic ACE 16 fixture star-join-4way-200k-v1 (FactSales 200k x DimRegion 50 x DimProduct 500 x DimChannel 20)",
+    "recipe": "star-join-4way-200k-v1"
+  },
+  "table": "FactSales",
+  "queryText": "SELECT f.SaleId, r.RegionCode, p.CategoryCode, c.ChannelName, f.Amount FROM ((FactSales AS f INNER JOIN DimRegion AS r ON f.RegionId = r.RegionId) INNER JOIN DimProduct AS p ON f.ProductId = p.ProductId) INNER JOIN DimChannel AS c ON f.ChannelId = c.ChannelId WHERE r.Active = 1 AND p.Tier = 1 AND c.IsOnline = 1 ORDER BY f.SaleId",
+  "recordsetType": 4,
+  "surface": "native-vtable/x64",
+  "body": "sql-open-drain",
+  "field": "SaleId",
+  "fieldOrdinal": 0,
+  "columnCount": 5,
+  "repeat": 1,
+  "consumer": "xor-mixed",
+  "passes": 3,
+  "maxRows": 10000,
+  "prePassDelayMs": 0,
+  "description": "v1.3.1-master-plan §4.1 (Perf-10/W-14B): 4-table star schema join (FactSales 200k x 3 selective dimensions, ~400 output rows) testing DPccp join ordering and build-side selection."
+}

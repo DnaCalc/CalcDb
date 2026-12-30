@@ -1,0 +1,33 @@
+{
+  "schema": "calcdb.perf-case/1",
+  "name": "sql-snapshot-movenext-loop-100k",
+  "bookRefs": [
+    "II-15",
+    "W-01/dao-cost",
+    "W-14",
+    "T-INT-63",
+    "T-EVID-35"
+  ],
+  "semanticTwin": "paired-ace16/sql-snapshot-movenext-loop-100k",
+  "fixture": {
+    "fileName": "wide-100k-v1.accdb",
+    "sha256": "",
+    "length": 0,
+    "provenance": "synthetic ACE 16 fixture wide-100k-v1 (100,000 rows x 10 mixed columns)",
+    "recipe": "wide-100k-v1"
+  },
+  "table": "Wide100k",
+  "queryText": "SELECT Id, I4, Dbl, Cur, Dt, Txt1, Txt2, OptLong, OptTxt, Flag FROM Wide100k",
+  "recordsetType": 4,
+  "surface": "native-vtable/x64",
+  "body": "row-loop-all-cols",
+  "field": "Id",
+  "fieldOrdinal": 0,
+  "columnCount": 10,
+  "repeat": 1,
+  "consumer": "xor-mixed",
+  "passes": 2,
+  "maxRows": 100000,
+  "prePassDelayMs": 0,
+  "description": "v1.3.1-master-plan §4.1 (Perf-2/Perf-3): Classic VBA Do Until rs.EOF reading all 10 cached Field.Value columns and calling rs.MoveNext over a 100k-row SQL Snapshot (dbOpenSnapshot=4)."
+}
