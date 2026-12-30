@@ -1,0 +1,3397 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q129-expr-funcs/create-expr-funcs-mdb",
+  "bookRefs": [
+    "W-06",
+    "R-EXPR-1",
+    "R-SQL-1"
+  ],
+  "description": "Compact M5 expression/function/domain/coercion/param fixture in MDB (dbVersion=64): One(1), TAll(4 rows across all Jet/ACE column types), TDec(4 rows via ADO DDL: DECIMAL(18,2), (18,4), (28,0)), TDom(8 rows across 1-row, mixed+Null, all-Null, non-numeric text groups), TDomEmpty(0), TDomDec(6 rows), saved QueryDef QDom, writable TVal(1 row).",
+  "createsFixture": true,
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {
+      "op": "observeModules",
+      "label": "before-create"
+    },
+    {
+      "op": "create",
+      "progId": "DAO.DBEngine.120",
+      "bind": "eng"
+    },
+    {
+      "op": "observeModules",
+      "label": "after-create"
+    },
+    {
+      "op": "invoke",
+      "target": "eng",
+      "member": "Version",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "eng",
+      "member": "CreateDatabase",
+      "kind": "method",
+      "args": [
+        {
+          "type": "outputPath",
+          "fileName": "r-q129-expr-funcs-mdb.mdb"
+        },
+        {
+          "type": "bstr",
+          "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"
+        },
+        {
+          "type": "i4",
+          "value": 64
+        }
+      ],
+      "bind": "db"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "Version",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "Execute",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CREATE TABLE One (Id LONG CONSTRAINT PK_One PRIMARY KEY)"
+        },
+        {
+          "type": "i4",
+          "value": 128
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "Execute",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "INSERT INTO One (Id) VALUES (1)"
+        },
+        {
+          "type": "i4",
+          "value": 128
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "Execute",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CREATE TABLE TAll (Id LONG CONSTRAINT PK_TAll PRIMARY KEY, CBool YESNO, CByte BYTE, CInt SHORT, CLng LONG, CSng SINGLE, CDbl DOUBLE, CCur CURRENCY, CDt DATETIME, CTxt TEXT(32), CTxtNum TEXT(32), CTxtDate TEXT(32), CTxtEmpty TEXT(32), CMemo MEMO, CBin BINARY(4), CLongBin LONGBINARY, CGuid GUID)"
+        },
+        {
+          "type": "i4",
+          "value": 128
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "TAll"
+        },
+        {
+          "type": "i4",
+          "value": 1
+        }
+      ],
+      "bind": "ins_TAll"
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll",
+      "member": "Fields",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "ins_TAll_f"
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_f",
+      "member": "Item",
+      "kind": "methodOrGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Id"
+        }
+      ],
+      "bind": "ins_TAll_c0"
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_f",
+      "member": "Item",
+      "kind": "methodOrGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CBool"
+        }
+      ],
+      "bind": "ins_TAll_c1"
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_f",
+      "member": "Item",
+      "kind": "methodOrGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CByte"
+        }
+      ],
+      "bind": "ins_TAll_c2"
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_f",
+      "member": "Item",
+      "kind": "methodOrGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CInt"
+        }
+      ],
+      "bind": "ins_TAll_c3"
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_f",
+      "member": "Item",
+      "kind": "methodOrGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CLng"
+        }
+      ],
+      "bind": "ins_TAll_c4"
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_f",
+      "member": "Item",
+      "kind": "methodOrGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CSng"
+        }
+      ],
+      "bind": "ins_TAll_c5"
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_f",
+      "member": "Item",
+      "kind": "methodOrGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CDbl"
+        }
+      ],
+      "bind": "ins_TAll_c6"
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_f",
+      "member": "Item",
+      "kind": "methodOrGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CCur"
+        }
+      ],
+      "bind": "ins_TAll_c7"
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_f",
+      "member": "Item",
+      "kind": "methodOrGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CDt"
+        }
+      ],
+      "bind": "ins_TAll_c8"
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_f",
+      "member": "Item",
+      "kind": "methodOrGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CTxt"
+        }
+      ],
+      "bind": "ins_TAll_c9"
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_f",
+      "member": "Item",
+      "kind": "methodOrGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CTxtNum"
+        }
+      ],
+      "bind": "ins_TAll_c10"
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_f",
+      "member": "Item",
+      "kind": "methodOrGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CTxtDate"
+        }
+      ],
+      "bind": "ins_TAll_c11"
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_f",
+      "member": "Item",
+      "kind": "methodOrGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CTxtEmpty"
+        }
+      ],
+      "bind": "ins_TAll_c12"
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_f",
+      "member": "Item",
+      "kind": "methodOrGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CMemo"
+        }
+      ],
+      "bind": "ins_TAll_c13"
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_f",
+      "member": "Item",
+      "kind": "methodOrGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CBin"
+        }
+      ],
+      "bind": "ins_TAll_c14"
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_f",
+      "member": "Item",
+      "kind": "methodOrGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CLongBin"
+        }
+      ],
+      "bind": "ins_TAll_c15"
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_f",
+      "member": "Item",
+      "kind": "methodOrGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CGuid"
+        }
+      ],
+      "bind": "ins_TAll_c16"
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll",
+      "member": "AddNew",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c0",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "i4",
+          "value": 1
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c1",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bool",
+          "value": true
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c2",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "ui1",
+          "value": 7
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c3",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "i2",
+          "value": -12
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c4",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "i4",
+          "value": 1000
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c5",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "r4",
+          "bits": "3fc00000"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c6",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "r8",
+          "bits": "4004000000000000"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c7",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "cy",
+          "scaled": 123400
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c8",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "date",
+          "bits": "40e687e000000000"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c9",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "hello"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c10",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "123.45"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c11",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "2026-05-01"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c12",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": ""
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c13",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "memo-1"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c14",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bytes",
+          "hex": "01020304"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c15",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bytes",
+          "hex": "0a0b0c0d0e0f"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c16",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "{11111111-1111-1111-1111-111111111111}"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll",
+      "member": "Update",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll",
+      "member": "AddNew",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c0",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "i4",
+          "value": 2
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c1",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bool",
+          "value": false
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c2",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "ui1",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c3",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "i2",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c4",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "i4",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c5",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "r4",
+          "bits": "00000000"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c6",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "r8",
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c7",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "cy",
+          "scaled": 0
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c8",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "date",
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c9",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "0"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c10",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "0"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c11",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "05/01/2026"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c12",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": " "
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c13",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "memo-2"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c14",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bytes",
+          "hex": "00000000"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c15",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bytes",
+          "hex": "0102"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c16",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "{22222222-2222-2222-2222-222222222222}"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll",
+      "member": "Update",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll",
+      "member": "AddNew",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c0",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "i4",
+          "value": 3
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c1",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bool",
+          "value": true
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c2",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "ui1",
+          "value": 255
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c3",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "i2",
+          "value": 32767
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c4",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "i4",
+          "value": 2000
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c5",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "r4",
+          "bits": "c0500000"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c6",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "r8",
+          "bits": "c012000000000000"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c7",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "cy",
+          "scaled": -52500
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c8",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "date",
+          "bits": "40e68810aaaaaaab"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c9",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "0.0"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c10",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "-5.5"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c11",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "not-a-date"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c12",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "00"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c13",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "memo-3"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c14",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bytes",
+          "hex": "ffffffff"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c15",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bytes",
+          "hex": "ff"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c16",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "{33333333-3333-3333-3333-333333333333}"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll",
+      "member": "Update",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll",
+      "member": "AddNew",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c0",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "i4",
+          "value": 4
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c1",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bool",
+          "value": false
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c2",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "null"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c3",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "null"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c4",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "null"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c5",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "null"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c6",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "null"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c7",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "null"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c8",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "null"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c9",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "null"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c10",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "null"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c11",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "null"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c12",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "null"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c13",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "null"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c14",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "null"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c15",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "null"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll_c16",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "null"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll",
+      "member": "Update",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "ins_TAll_c16"
+    },
+    {
+      "op": "release",
+      "target": "ins_TAll_c15"
+    },
+    {
+      "op": "release",
+      "target": "ins_TAll_c14"
+    },
+    {
+      "op": "release",
+      "target": "ins_TAll_c13"
+    },
+    {
+      "op": "release",
+      "target": "ins_TAll_c12"
+    },
+    {
+      "op": "release",
+      "target": "ins_TAll_c11"
+    },
+    {
+      "op": "release",
+      "target": "ins_TAll_c10"
+    },
+    {
+      "op": "release",
+      "target": "ins_TAll_c9"
+    },
+    {
+      "op": "release",
+      "target": "ins_TAll_c8"
+    },
+    {
+      "op": "release",
+      "target": "ins_TAll_c7"
+    },
+    {
+      "op": "release",
+      "target": "ins_TAll_c6"
+    },
+    {
+      "op": "release",
+      "target": "ins_TAll_c5"
+    },
+    {
+      "op": "release",
+      "target": "ins_TAll_c4"
+    },
+    {
+      "op": "release",
+      "target": "ins_TAll_c3"
+    },
+    {
+      "op": "release",
+      "target": "ins_TAll_c2"
+    },
+    {
+      "op": "release",
+      "target": "ins_TAll_c1"
+    },
+    {
+      "op": "release",
+      "target": "ins_TAll_c0"
+    },
+    {
+      "op": "release",
+      "target": "ins_TAll_f"
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TAll",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "ins_TAll"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "Execute",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CREATE TABLE TDom (Id LONG CONSTRAINT PK_TDom PRIMARY KEY, Grp LONG, CLng LONG, CDbl DOUBLE, CCur CURRENCY, CBool YESNO, CDt DATETIME, CTxt TEXT(32), CTxtNum TEXT(32), CMemo MEMO, CBin BINARY(4), CGuid GUID)"
+        },
+        {
+          "type": "i4",
+          "value": 128
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "Execute",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CREATE TABLE TDomEmpty (Id LONG CONSTRAINT PK_TDomEmpty PRIMARY KEY, Grp LONG, CLng LONG, CDbl DOUBLE, CCur CURRENCY, CBool YESNO, CDt DATETIME, CTxt TEXT(32), CTxtNum TEXT(32), CMemo MEMO, CBin BINARY(4), CGuid GUID)"
+        },
+        {
+          "type": "i4",
+          "value": 128
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "TDom"
+        },
+        {
+          "type": "i4",
+          "value": 1
+        }
+      ],
+      "bind": "ins_TDom"
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom",
+      "member": "Fields",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "ins_TDom_f"
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_f",
+      "member": "Item",
+      "kind": "methodOrGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Id"
+        }
+      ],
+      "bind": "ins_TDom_c0"
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_f",
+      "member": "Item",
+      "kind": "methodOrGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Grp"
+        }
+      ],
+      "bind": "ins_TDom_c1"
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_f",
+      "member": "Item",
+      "kind": "methodOrGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CLng"
+        }
+      ],
+      "bind": "ins_TDom_c2"
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_f",
+      "member": "Item",
+      "kind": "methodOrGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CDbl"
+        }
+      ],
+      "bind": "ins_TDom_c3"
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_f",
+      "member": "Item",
+      "kind": "methodOrGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CCur"
+        }
+      ],
+      "bind": "ins_TDom_c4"
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_f",
+      "member": "Item",
+      "kind": "methodOrGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CBool"
+        }
+      ],
+      "bind": "ins_TDom_c5"
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_f",
+      "member": "Item",
+      "kind": "methodOrGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CDt"
+        }
+      ],
+      "bind": "ins_TDom_c6"
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_f",
+      "member": "Item",
+      "kind": "methodOrGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CTxt"
+        }
+      ],
+      "bind": "ins_TDom_c7"
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_f",
+      "member": "Item",
+      "kind": "methodOrGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CTxtNum"
+        }
+      ],
+      "bind": "ins_TDom_c8"
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_f",
+      "member": "Item",
+      "kind": "methodOrGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CMemo"
+        }
+      ],
+      "bind": "ins_TDom_c9"
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_f",
+      "member": "Item",
+      "kind": "methodOrGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CBin"
+        }
+      ],
+      "bind": "ins_TDom_c10"
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_f",
+      "member": "Item",
+      "kind": "methodOrGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CGuid"
+        }
+      ],
+      "bind": "ins_TDom_c11"
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom",
+      "member": "AddNew",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c0",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "i4",
+          "value": 1
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c1",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "i4",
+          "value": 1
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c2",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "i4",
+          "value": 10
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c3",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "r8",
+          "bits": "4025000000000000"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c4",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "cy",
+          "scaled": 102500
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c5",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bool",
+          "value": true
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c6",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "date",
+          "bits": "40e687e000000000"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c7",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "alpha"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c8",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "10.5"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c9",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "memo-g1"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c10",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bytes",
+          "hex": "01020304"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c11",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "{11111111-1111-1111-1111-111111111111}"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom",
+      "member": "Update",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom",
+      "member": "AddNew",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c0",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "i4",
+          "value": 2
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c1",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "i4",
+          "value": 2
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c2",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "i4",
+          "value": 10
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c3",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "r8",
+          "bits": "3ff8000000000000"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c4",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "cy",
+          "scaled": 100000
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c5",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bool",
+          "value": true
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c6",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "date",
+          "bits": "40e687e000000000"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c7",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "b1"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c8",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "10"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c9",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "memo-g2a"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c10",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bytes",
+          "hex": "02030405"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c11",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "{22222222-2222-2222-2222-222222222222}"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom",
+      "member": "Update",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom",
+      "member": "AddNew",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c0",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "i4",
+          "value": 3
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c1",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "i4",
+          "value": 2
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c2",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "i4",
+          "value": 20
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c3",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "r8",
+          "bits": "4012000000000000"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c4",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "cy",
+          "scaled": 200000
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c5",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bool",
+          "value": false
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c6",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "date",
+          "bits": "40e6882000000000"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c7",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "b2"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c8",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "20"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c9",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "memo-g2b"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c10",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bytes",
+          "hex": "03040506"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c11",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "{33333333-3333-3333-3333-333333333333}"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom",
+      "member": "Update",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom",
+      "member": "AddNew",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c0",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "i4",
+          "value": 4
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c1",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "i4",
+          "value": 2
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c2",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "null"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c3",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "null"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c4",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "null"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c5",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bool",
+          "value": false
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c6",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "null"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c7",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "null"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c8",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "null"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c9",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "null"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c10",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "null"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c11",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "null"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom",
+      "member": "Update",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom",
+      "member": "AddNew",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c0",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "i4",
+          "value": 5
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c1",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "i4",
+          "value": 3
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c2",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "null"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c3",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "null"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c4",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "null"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c5",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bool",
+          "value": false
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c6",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "null"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c7",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "null"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c8",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "null"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c9",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "null"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c10",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "null"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c11",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "null"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom",
+      "member": "Update",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom",
+      "member": "AddNew",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c0",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "i4",
+          "value": 6
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c1",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "i4",
+          "value": 3
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c2",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "null"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c3",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "null"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c4",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "null"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c5",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bool",
+          "value": false
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c6",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "null"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c7",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "null"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c8",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "null"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c9",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "null"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c10",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "null"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c11",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "null"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom",
+      "member": "Update",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom",
+      "member": "AddNew",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c0",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "i4",
+          "value": 7
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c1",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "i4",
+          "value": 4
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c2",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "i4",
+          "value": -5
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c3",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "r8",
+          "bits": "c000000000000000"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c4",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "cy",
+          "scaled": -50000
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c5",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bool",
+          "value": true
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c6",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "date",
+          "bits": "40e6890000000000"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c7",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "notnum1"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c8",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "notnum1"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c9",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "memo-g4a"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c10",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bytes",
+          "hex": "07070707"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c11",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "{44444444-4444-4444-4444-444444444444}"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom",
+      "member": "Update",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom",
+      "member": "AddNew",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c0",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "i4",
+          "value": 8
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c1",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "i4",
+          "value": 4
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c2",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "i4",
+          "value": 15
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c3",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "r8",
+          "bits": "4018000000000000"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c4",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "cy",
+          "scaled": 150000
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c5",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bool",
+          "value": false
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c6",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "date",
+          "bits": "40e68a4000000000"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c7",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "notnum2"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c8",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "notnum2"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c9",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "memo-g4b"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c10",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bytes",
+          "hex": "08080808"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom_c11",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "{55555555-5555-5555-5555-555555555555}"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom",
+      "member": "Update",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "ins_TDom_c11"
+    },
+    {
+      "op": "release",
+      "target": "ins_TDom_c10"
+    },
+    {
+      "op": "release",
+      "target": "ins_TDom_c9"
+    },
+    {
+      "op": "release",
+      "target": "ins_TDom_c8"
+    },
+    {
+      "op": "release",
+      "target": "ins_TDom_c7"
+    },
+    {
+      "op": "release",
+      "target": "ins_TDom_c6"
+    },
+    {
+      "op": "release",
+      "target": "ins_TDom_c5"
+    },
+    {
+      "op": "release",
+      "target": "ins_TDom_c4"
+    },
+    {
+      "op": "release",
+      "target": "ins_TDom_c3"
+    },
+    {
+      "op": "release",
+      "target": "ins_TDom_c2"
+    },
+    {
+      "op": "release",
+      "target": "ins_TDom_c1"
+    },
+    {
+      "op": "release",
+      "target": "ins_TDom_c0"
+    },
+    {
+      "op": "release",
+      "target": "ins_TDom_f"
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TDom",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "ins_TDom"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "CreateQueryDef",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "QDom"
+        },
+        {
+          "type": "bstr",
+          "text": "SELECT Id, Grp, CLng, CDbl, CCur, CTxt FROM TDom WHERE Grp = 2"
+        }
+      ],
+      "bind": "qdom"
+    },
+    {
+      "op": "release",
+      "target": "qdom"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "Execute",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CREATE TABLE TVal (Id LONG CONSTRAINT PK_TVal PRIMARY KEY, N LONG, S TEXT(32), D DATETIME, B BINARY(4), O LONGBINARY, G GUID)"
+        },
+        {
+          "type": "i4",
+          "value": 128
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "TVal"
+        },
+        {
+          "type": "i4",
+          "value": 1
+        }
+      ],
+      "bind": "ins_TVal"
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TVal",
+      "member": "Fields",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "ins_TVal_f"
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TVal_f",
+      "member": "Item",
+      "kind": "methodOrGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Id"
+        }
+      ],
+      "bind": "ins_TVal_c0"
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TVal_f",
+      "member": "Item",
+      "kind": "methodOrGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "N"
+        }
+      ],
+      "bind": "ins_TVal_c1"
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TVal_f",
+      "member": "Item",
+      "kind": "methodOrGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "S"
+        }
+      ],
+      "bind": "ins_TVal_c2"
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TVal_f",
+      "member": "Item",
+      "kind": "methodOrGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "D"
+        }
+      ],
+      "bind": "ins_TVal_c3"
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TVal_f",
+      "member": "Item",
+      "kind": "methodOrGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "B"
+        }
+      ],
+      "bind": "ins_TVal_c4"
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TVal_f",
+      "member": "Item",
+      "kind": "methodOrGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "O"
+        }
+      ],
+      "bind": "ins_TVal_c5"
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TVal_f",
+      "member": "Item",
+      "kind": "methodOrGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "G"
+        }
+      ],
+      "bind": "ins_TVal_c6"
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TVal",
+      "member": "AddNew",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TVal_c0",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "i4",
+          "value": 1
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TVal_c1",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "i4",
+          "value": 5
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TVal_c2",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "ok"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TVal_c3",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "date",
+          "bits": "40e687e000000000"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TVal_c4",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bytes",
+          "hex": "01020304"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TVal_c5",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bytes",
+          "hex": "0a0b"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TVal_c6",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "{11111111-1111-1111-1111-111111111111}"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TVal",
+      "member": "Update",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "ins_TVal_c6"
+    },
+    {
+      "op": "release",
+      "target": "ins_TVal_c5"
+    },
+    {
+      "op": "release",
+      "target": "ins_TVal_c4"
+    },
+    {
+      "op": "release",
+      "target": "ins_TVal_c3"
+    },
+    {
+      "op": "release",
+      "target": "ins_TVal_c2"
+    },
+    {
+      "op": "release",
+      "target": "ins_TVal_c1"
+    },
+    {
+      "op": "release",
+      "target": "ins_TVal_c0"
+    },
+    {
+      "op": "release",
+      "target": "ins_TVal_f"
+    },
+    {
+      "op": "invoke",
+      "target": "ins_TVal",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "ins_TVal"
+    },
+    {
+      "op": "invoke",
+      "target": "eng",
+      "member": "Errors",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "errs"
+    },
+    {
+      "op": "forEachItem",
+      "target": "errs",
+      "bind": "e",
+      "maxItems": 16,
+      "body": [
+        {
+          "op": "invoke",
+          "target": "e",
+          "member": "Number",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "e",
+          "member": "Description",
+          "kind": "propertyGet",
+          "args": []
+        },
+        {
+          "op": "invoke",
+          "target": "e",
+          "member": "Source",
+          "kind": "propertyGet",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "errs"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "db"
+    },
+    {
+      "op": "create",
+      "progId": "ADODB.Connection",
+      "bind": "cn"
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "Provider",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Microsoft.ACE.OLEDB.12.0"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "Properties",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "cnp"
+    },
+    {
+      "op": "invoke",
+      "target": "cnp",
+      "member": "Item",
+      "kind": "methodOrGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Data Source"
+        }
+      ],
+      "bind": "cds"
+    },
+    {
+      "op": "invoke",
+      "target": "cds",
+      "member": "Value",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "outputPath",
+          "fileName": "r-q129-expr-funcs-mdb.mdb"
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "cds"
+    },
+    {
+      "op": "release",
+      "target": "cnp"
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "Open",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "Execute",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CREATE TABLE TDec (Id INTEGER CONSTRAINT PK_TDec PRIMARY KEY, D2 DECIMAL(18,2), D4 DECIMAL(18,4), D28 DECIMAL(28,0))"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "Execute",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "INSERT INTO TDec (Id, D2, D4, D28) VALUES (1, 12.34, 1.2345, 9999999999999999999999999999)"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "Execute",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "INSERT INTO TDec (Id, D2, D4, D28) VALUES (2, -5.50, 2.0000, 1000000000000000000000000000)"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "Execute",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "INSERT INTO TDec (Id, D2, D4, D28) VALUES (3, 0.00, 0.0000, 0)"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "Execute",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "INSERT INTO TDec (Id, D2, D4, D28) VALUES (4, Null, Null, Null)"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "Execute",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CREATE TABLE TDomDec (Id INTEGER CONSTRAINT PK_TDomDec PRIMARY KEY, Grp INTEGER, D2 DECIMAL(18,2))"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "Execute",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "INSERT INTO TDomDec (Id, Grp, D2) VALUES (1, 1, 10.25)"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "Execute",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "INSERT INTO TDomDec (Id, Grp, D2) VALUES (2, 2, 10.00)"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "Execute",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "INSERT INTO TDomDec (Id, Grp, D2) VALUES (3, 2, 20.00)"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "Execute",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "INSERT INTO TDomDec (Id, Grp, D2) VALUES (4, 2, Null)"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "Execute",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "INSERT INTO TDomDec (Id, Grp, D2) VALUES (5, 3, Null)"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "Execute",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "INSERT INTO TDomDec (Id, Grp, D2) VALUES (6, 3, Null)"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "cn",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "cn"
+    },
+    {
+      "op": "release",
+      "target": "eng"
+    },
+    {
+      "op": "observeModules",
+      "label": "after-close"
+    },
+    {
+      "op": "observeFiles",
+      "label": "after-close",
+      "keep": true
+    }
+  ]
+}
