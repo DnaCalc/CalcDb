@@ -41,8 +41,8 @@ public static class LongValueReader
                 failure = new TraversalFailure("long-value chain cycle", at);
                 return null;
             }
-            using PagePin? pin = (view is null ? cache.Pin(at.Page) : view.Pin(at.Page)).Pin;
-            if (pin is null)
+            using PinLeaseResult pin = view is null ? cache.PinLease(at.Page) : view.PinLease(at.Page);
+            if (!pin.Succeeded)
             {
                 failure = new TraversalFailure($"LVAL page {at.Page} could not be pinned", at);
                 return null;
@@ -135,8 +135,8 @@ public static class LongValueReader
                 failure = new TraversalFailure("long-value chain cycle", at);
                 return null;
             }
-            using PagePin? pin = (view is null ? cache.Pin(at.Page) : view.Pin(at.Page)).Pin;
-            if (pin is null)
+            using PinLeaseResult pin = view is null ? cache.PinLease(at.Page) : view.PinLease(at.Page);
+            if (!pin.Succeeded)
             {
                 failure = new TraversalFailure($"LVAL page {at.Page} could not be pinned", at);
                 return null;

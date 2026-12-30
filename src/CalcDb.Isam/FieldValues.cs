@@ -453,7 +453,21 @@ public static class FieldDecoder
             value = NativeValue.Fail(failure!);
             return false;
         }
-        FieldRead read = envelope.ReadField(column, table.KnownFixedEnd(envelope.ColumnCount, d));
+        return LocateFromEnvelope(row.Body, in envelope, table.KnownFixedEnd(envelope.ColumnCount, d), column, out bytes, out value, out at);
+    }
+
+    private static bool LocateFromEnvelope(
+        ReadOnlySpan<byte> body,
+        scoped in RowEnvelope envelope,
+        int knownFixedEnd,
+        ColumnDescriptor column,
+        out ReadOnlySpan<byte> bytes,
+        out NativeValue value,
+        out Range at)
+    {
+        bytes = default;
+        at = default;
+        FieldRead read = envelope.ReadField(column, knownFixedEnd);
         switch (read.Outcome)
         {
             case FieldOutcome.Malformed:
@@ -467,7 +481,7 @@ public static class FieldDecoder
                 return false;
         }
         at = read.Start..read.End;
-        bytes = row.Body[at];
+        bytes = body[at];
         value = default;
         return true;
     }
@@ -519,6 +533,52 @@ public static class FieldDecoder
         {
             return new TextFieldRead(FieldResult.Of(value));
         }
+        return ReadLocatedText(bytes, at, column, cache, row.View, d, out location, longValueBudget, queryTextRoundTrip);
+    }
+
+    /// <summary>
+    /// Pre-validated <see cref="ReadText(RowView, TableDefinition, ColumnDescriptor, PageSource, FormatDescriptor, out Range?, long, bool)"/>
+    /// using cached row envelope metadata and <paramref name="knownFixedEnd"/> from <see cref="RowBinding"/> (Perf-3 H-1).
+    /// </summary>
+    internal static TextFieldRead ReadText(
+        RowView row,
+        int envelopeColumnCount,
+        int envelopeMaskStart,
+        int knownFixedEnd,
+        ColumnDescriptor column,
+        PageSource cache,
+        FormatDescriptor d,
+        out Range? location,
+        long longValueBudget = DefaultLongValueBudget,
+        bool queryTextRoundTrip = false)
+    {
+        location = null;
+        // A calculated Text or Memo is wrapped (II-04 §5.6): it is decoded whole, not borrowed.
+        if (column.TypeCode is not (NativeTypes.Text or NativeTypes.Memo) || ScalarCodecs.IsCalculated(column, d.Payload))
+        {
+            return new TextFieldRead(FieldResult.Of(Read(row, envelopeColumnCount, envelopeMaskStart, knownFixedEnd, column, cache, d, longValueBudget, queryTextRoundTrip)));
+        }
+        ReadOnlySpan<byte> body = row.Body;
+        RowEnvelope envelope = RowEnvelope.FromValidated(body, envelopeColumnCount, envelopeMaskStart, d);
+        if (!LocateFromEnvelope(body, in envelope, knownFixedEnd, column, out ReadOnlySpan<byte> bytes, out NativeValue value, out Range at))
+        {
+            return new TextFieldRead(FieldResult.Of(value));
+        }
+        return ReadLocatedText(bytes, at, column, cache, row.View, d, out location, longValueBudget, queryTextRoundTrip);
+    }
+
+    private static TextFieldRead ReadLocatedText(
+        ReadOnlySpan<byte> bytes,
+        Range at,
+        ColumnDescriptor column,
+        PageSource cache,
+        ReadView? view,
+        FormatDescriptor d,
+        out Range? location,
+        long longValueBudget,
+        bool queryTextRoundTrip)
+    {
+        location = null;
         bool allowCompressed;
         if (column.TypeCode == NativeTypes.Memo)
         {
@@ -539,7 +599,7 @@ public static class FieldDecoder
             }
             else
             {
-                byte[]? payload = LongValueReader.Read(plan, bytes, cache, d, longValueBudget, out TraversalFailure? lvFailure, row.View);
+                byte[]? payload = LongValueReader.Read(plan, bytes, cache, d, longValueBudget, out TraversalFailure? lvFailure, view);
                 if (payload is null)
                 {
                     return new TextFieldRead(FieldResult.Of(NativeValue.Fail(lvFailure!.Predicate)));
@@ -566,6 +626,30 @@ public static class FieldDecoder
     public static NativeValue Read(RowView row, TableDefinition table, ColumnDescriptor column, PageSource cache, FormatDescriptor d, long longValueBudget = DefaultLongValueBudget, bool queryTextRoundTrip = false)
     {
         if (!Locate(row, table, column, d, out ReadOnlySpan<byte> bytes, out NativeValue located))
+        {
+            return located;
+        }
+        return ReadLocatedBytes(bytes, column, cache, row.View, d, longValueBudget, queryTextRoundTrip);
+    }
+
+    /// <summary>
+    /// Pre-validated <see cref="Read(RowView, TableDefinition, ColumnDescriptor, PageSource, FormatDescriptor, long, bool)"/>
+    /// using cached row envelope metadata and <paramref name="knownFixedEnd"/> from <see cref="RowBinding"/> (Perf-3 H-1).
+    /// </summary>
+    internal static NativeValue Read(
+        RowView row,
+        int envelopeColumnCount,
+        int envelopeMaskStart,
+        int knownFixedEnd,
+        ColumnDescriptor column,
+        PageSource cache,
+        FormatDescriptor d,
+        long longValueBudget = DefaultLongValueBudget,
+        bool queryTextRoundTrip = false)
+    {
+        ReadOnlySpan<byte> body = row.Body;
+        RowEnvelope envelope = RowEnvelope.FromValidated(body, envelopeColumnCount, envelopeMaskStart, d);
+        if (!LocateFromEnvelope(body, in envelope, knownFixedEnd, column, out ReadOnlySpan<byte> bytes, out NativeValue located, out _))
         {
             return located;
         }

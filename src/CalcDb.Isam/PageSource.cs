@@ -99,6 +99,8 @@ internal sealed class SourceHold(PageSource source) : IDisposable
     private PagePinLease _lease;
     private ulong _heldPage;
     private PrivateOverlay? _heldOverlay;
+    private ulong _validatedSerial;
+    private bool _hasValidatedSerial;
     private long _generation = 1;
 
     public PageSource Source => _source;
@@ -125,11 +127,23 @@ internal sealed class SourceHold(PageSource source) : IDisposable
         PrivateOverlay? overlay = _source.Overlay;
         if (overlay is null)
         {
-            if (_lease.IsHeld && _heldOverlay is null && _heldPage == page && _lease.Image == _source.Cache.CurrentImage(page))
+            if (_lease.IsHeld && _heldOverlay is null && _heldPage == page)
             {
-                bytes = _lease.Memory;
-                generation = _generation;
-                return true;
+                ulong serialBefore = _source.Cache.PublishedSerial;
+                if (_hasValidatedSerial && serialBefore == _validatedSerial)
+                {
+                    bytes = _lease.Memory;
+                    generation = _generation;
+                    return true;
+                }
+                if (_lease.Image == _source.Cache.CurrentImage(page))
+                {
+                    _validatedSerial = serialBefore;
+                    _hasValidatedSerial = true;
+                    bytes = _lease.Memory;
+                    generation = _generation;
+                    return true;
+                }
             }
             bytes = default;
             generation = 0;
@@ -160,13 +174,25 @@ internal sealed class SourceHold(PageSource source) : IDisposable
         PrivateOverlay? overlay = _source.Overlay;
         if (overlay is null)
         {
-            ImageId current = _source.Cache.CurrentImage(page);
-            if (_lease.IsHeld && _heldOverlay is null && _heldPage == page && _lease.Image == current)
+            ulong serialBefore = _source.Cache.PublishedSerial;
+            if (_lease.IsHeld && _heldOverlay is null && _heldPage == page)
             {
-                bytes = _lease.Memory;
-                failure = null;
-                detail = null;
-                return true;
+                if (_hasValidatedSerial && serialBefore == _validatedSerial)
+                {
+                    bytes = _lease.Memory;
+                    failure = null;
+                    detail = null;
+                    return true;
+                }
+                if (_lease.Image == _source.Cache.CurrentImage(page))
+                {
+                    _validatedSerial = serialBefore;
+                    _hasValidatedSerial = true;
+                    bytes = _lease.Memory;
+                    failure = null;
+                    detail = null;
+                    return true;
+                }
             }
             Release();
             PinLeaseResult pinned = _source.Cache.PinLease(page, admission);
@@ -180,6 +206,8 @@ internal sealed class SourceHold(PageSource source) : IDisposable
             _lease = pinned.TakeLease();
             _heldPage = page;
             _heldOverlay = null;
+            _validatedSerial = serialBefore;
+            _hasValidatedSerial = true;
             _generation++;
             bytes = _lease.Memory;
             failure = null;
@@ -205,6 +233,8 @@ internal sealed class SourceHold(PageSource source) : IDisposable
         _lease = overlayPinned.TakeLease();
         _heldPage = page;
         _heldOverlay = overlay;
+        _hasValidatedSerial = false;
+        _validatedSerial = 0;
         _generation++;
         bytes = _lease.Memory;
         failure = null;
@@ -221,6 +251,8 @@ internal sealed class SourceHold(PageSource source) : IDisposable
         }
         _heldPage = 0;
         _heldOverlay = null;
+        _validatedSerial = 0;
+        _hasValidatedSerial = false;
     }
 
     public void Dispose() => Release();

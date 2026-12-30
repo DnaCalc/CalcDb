@@ -372,26 +372,23 @@ public static class SharedWriteCoordinator
                 value = null!;
                 return false;
             }
-            PinResult pin = cache.Pin(key);
-            if (!pin.Succeeded || pin.Pin is null)
+            using PinLeaseResult pin = cache.PinLease(key);
+            if (!pin.Succeeded)
             {
                 value = null!;
                 return false;
             }
-            using (pin.Pin)
+            tracker?.RecordImagePin();
+            byte[] decoded = new byte[pin.Bytes.Length];
+            codec.Decode(key, pin.Bytes, decoded);
+            if (codec is not FormatCipherPageCodecAdapter { ReportsToTracker: true } adapter
+                || !ReferenceEquals(adapter.Tracker, tracker))
             {
-                tracker?.RecordImagePin();
-                byte[] decoded = new byte[pin.Pin.Bytes.Length];
-                codec.Decode(key, pin.Pin.Bytes, decoded);
-                if (codec is not FormatCipherPageCodecAdapter { ReportsToTracker: true } adapter
-                    || !ReferenceEquals(adapter.Tracker, tracker))
-                {
-                    tracker?.RecordCodecBytes(decoded.Length);
-                }
-                _decodedReadOnly[key] = decoded;
-                value = decoded;
-                return true;
+                tracker?.RecordCodecBytes(decoded.Length);
             }
+            _decodedReadOnly[key] = decoded;
+            value = decoded;
+            return true;
         }
     }
     /// <summary>
@@ -803,25 +800,24 @@ public static class SharedWriteCoordinator
 
                         if (!workingPages.TryGetValue(resolvedLeafPage, out byte[]? leafBytes))
                         {
-                            PinResult leafPin = request.Cache.Pin(resolvedLeafPage);
-                            if (!leafPin.Succeeded || leafPin.Pin is null)
+                            using (PinLeaseResult leafPin = request.Cache.PinLease(resolvedLeafPage))
                             {
-                                request.PublicationGate.Release(gateLease);
-                                IReadOnlyList<NativeGrant>? retained = ReleaseNativeGrantsIfOwned(nativeGrants, request.NativeAdapter, request.LockerId);
-                                return new PrepareProgramResult(
-                                    PrepareProgramStatus.Failure,
-                                    OpenReason: MutationOpen.Conflict,
-                                    FailureDetail: $"Fresh index leaf page {resolvedLeafPage} is not available.",
-                                    RetainedReleaseObligations: retained);
-                            }
-                            using (leafPin.Pin)
-                            {
+                                if (!leafPin.Succeeded)
+                                {
+                                    request.PublicationGate.Release(gateLease);
+                                    IReadOnlyList<NativeGrant>? retained = ReleaseNativeGrantsIfOwned(nativeGrants, request.NativeAdapter, request.LockerId);
+                                    return new PrepareProgramResult(
+                                        PrepareProgramStatus.Failure,
+                                        OpenReason: MutationOpen.Conflict,
+                                        FailureDetail: $"Fresh index leaf page {resolvedLeafPage} is not available.",
+                                        RetainedReleaseObligations: retained);
+                                }
                                 request.MeasurementTracker?.RecordImagePin();
                                 IPageCodec leafCodec = ResolveCodec(request, resolvedLeafPage);
                                 if (leafCodec.Transforms(resolvedLeafPage))
                                 {
-                                    leafBytes = new byte[leafPin.Pin.Bytes.Length];
-                                    leafCodec.Decode(resolvedLeafPage, leafPin.Pin.Bytes, leafBytes);
+                                    leafBytes = new byte[leafPin.Bytes.Length];
+                                    leafCodec.Decode(resolvedLeafPage, leafPin.Bytes, leafBytes);
                                     if (leafCodec is not FormatCipherPageCodecAdapter { ReportsToTracker: true } leafAdapter
                                         || !ReferenceEquals(leafAdapter.Tracker, request.MeasurementTracker))
                                     {
@@ -830,7 +826,7 @@ public static class SharedWriteCoordinator
                                 }
                                 else
                                 {
-                                    leafBytes = leafPin.Pin.Bytes.ToArray();
+                                    leafBytes = leafPin.Bytes.ToArray();
                                 }
                                 workingPages[resolvedLeafPage] = leafBytes;
                             }
@@ -1236,20 +1232,19 @@ public static class SharedWriteCoordinator
                 loadError = null;
                 return true;
             }
-            PinResult pin = request.Cache.Pin(pageNumber);
-            if (!pin.Succeeded || pin.Pin is null)
+            using (PinLeaseResult pin = request.Cache.PinLease(pageNumber))
             {
-                loadError = $"Fresh committed page {pageNumber} could not be pinned: {pin.Failure} {pin.Detail}";
-                return false;
-            }
-            using (pin.Pin)
-            {
+                if (!pin.Succeeded)
+                {
+                    loadError = $"Fresh committed page {pageNumber} could not be pinned: {pin.Failure} {pin.Detail}";
+                    return false;
+                }
                 request.MeasurementTracker?.RecordImagePin();
                 IPageCodec codec = ResolveCodec(request, pageNumber);
                 if (codec.Transforms(pageNumber))
                 {
-                    byte[] decoded = new byte[pin.Pin.Bytes.Length];
-                    codec.Decode(pageNumber, pin.Pin.Bytes, decoded);
+                    byte[] decoded = new byte[pin.Bytes.Length];
+                    codec.Decode(pageNumber, pin.Bytes, decoded);
                     if (codec is not FormatCipherPageCodecAdapter { ReportsToTracker: true } decAdapter
                         || !ReferenceEquals(decAdapter.Tracker, request.MeasurementTracker))
                     {
@@ -1259,7 +1254,7 @@ public static class SharedWriteCoordinator
                 }
                 else
                 {
-                    loaded[pageNumber] = pin.Pin.Bytes.ToArray();
+                    loaded[pageNumber] = pin.Bytes.ToArray();
                 }
             }
             loadError = null;

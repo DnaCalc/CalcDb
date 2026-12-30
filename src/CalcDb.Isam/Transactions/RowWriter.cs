@@ -2259,8 +2259,8 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
     /// <summary>Whether the file header at page 0 is ACCDB (format version 2); false for Jet 4 MDB (format version 1).</summary>
     public bool IsAccdb(PrivateOverlay? seen = null)
     {
-        using PagePin? page0 = Seen(seen).Pin(0).Pin;
-        return page0 is null || DatabaseHeader.IsAccdb(page0.Bytes, _d);
+        using PinLeaseResult page0 = Seen(seen).PinLease(0);
+        return !page0.Succeeded || DatabaseHeader.IsAccdb(page0.Bytes, _d);
     }
 
     /// <summary>
@@ -2269,15 +2269,15 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
     /// </summary>
     public bool IsVerifiedAccdb(PrivateOverlay? seen = null)
     {
-        using PagePin? page0 = Seen(seen).Pin(0).Pin;
-        return page0 is not null && DatabaseHeader.IsAccdb(page0.Bytes, _d);
+        using PinLeaseResult page0 = Seen(seen).PinLease(0);
+        return page0.Succeeded && DatabaseHeader.IsAccdb(page0.Bytes, _d);
     }
 
     /// <summary>Whether the file header at page 0 positively selects the Jet 4 MDB profile (not an ACCDB or rejected page 0).</summary>
     public bool IsJet4Mdb(PrivateOverlay? seen = null)
     {
-        using PagePin? page0 = Seen(seen).Pin(0).Pin;
-        return page0 is not null
+        using PinLeaseResult page0 = Seen(seen).PinLease(0);
+        return page0.Succeeded
             && ProfileSelector.Select(page0.Bytes, out FileProfile? profile, _d) == ProfileRefusal.None
             && profile!.Format == FileFormat.Jet4;
     }
@@ -2285,8 +2285,8 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
     /// <summary>The live TableDef RowCount on this table's first page as seen through <paramref name="seen"/>.</summary>
     public uint LiveRowCount(PrivateOverlay? seen = null)
     {
-        using PagePin? tdef = Seen(seen).Pin(_table.FirstPage).Pin;
-        if (tdef is not null && tdef.Bytes.Length == _d.PageSize && tdef.Bytes[_d.DataPage.Kind.Offset] == 0x02)
+        using PinLeaseResult tdef = Seen(seen).PinLease(_table.FirstPage);
+        if (tdef.Succeeded && tdef.Bytes.Length == _d.PageSize && tdef.Bytes[_d.DataPage.Kind.Offset] == 0x02)
         {
             return (uint)_d.TableDef.RowCount.Read(tdef.Bytes);
         }
@@ -3482,8 +3482,8 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
     /// </summary>
     public CompiledChange CompileTableDefCounts(int rowCountDelta, IReadOnlyList<int> incrementEntryCounts, IReadOnlyList<int> decrementEntryCounts, PrivateOverlay? seen = null, uint? complexAutoNumberFloor = null)
     {
-        using PagePin? tdefPin = Seen(seen).Pin(_table.FirstPage).Pin;
-        if (tdefPin is null)
+        using PinLeaseResult tdefPin = Seen(seen).PinLease(_table.FirstPage);
+        if (!tdefPin.Succeeded)
         {
             return NotWritten($"TableDef page {_table.FirstPage} could not be pinned");
         }
@@ -3553,8 +3553,8 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
         if (!hasLongValue && hasSingleOwnedPage && trees.Count == 1)
         {
             uint singlePage = firstOwnedPage;
-            using PagePin? dataPin = Seen(seen).Pin(singlePage).Pin;
-            if (dataPin is null)
+            using PinLeaseResult dataPin = Seen(seen).PinLease(singlePage);
+            if (!dataPin.Succeeded)
             {
                 return NotWritten($"data page {singlePage} could not be pinned");
             }
@@ -3577,8 +3577,8 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
             if (!hasOverflow)
             {
                 PhysicalIndex physical = trees[0].First().Physical;
-                using PagePin? rootPin = Seen(seen).Pin(physical.RootPage).Pin;
-                if (rootPin is null || IndexPages.Decode(rootPin.Bytes, _d, out string? rootFailure) is not { } root)
+                using PinLeaseResult rootPin = Seen(seen).PinLease(physical.RootPage);
+                if (!rootPin.Succeeded || IndexPages.Decode(rootPin.Bytes, _d, out string? rootFailure) is not { } root)
                 {
                     return NotWritten($"index root {physical.RootPage} cannot be read");
                 }
@@ -3597,8 +3597,8 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
                         return NotWritten($"index root {physical.RootPage}: {emptyFailure}");
                     }
                     fastEdits.Add(new PageEdit(physical.RootPage, new WholePage(emptied), PageRole.Index));
-                    using PagePin? tdefPin = Seen(seen).Pin(_table.FirstPage).Pin;
-                    if (tdefPin is null)
+                    using PinLeaseResult tdefPin = Seen(seen).PinLease(_table.FirstPage);
+                    if (!tdefPin.Succeeded)
                     {
                         return NotWritten($"TableDef page {_table.FirstPage} could not be pinned");
                     }
@@ -3656,8 +3656,8 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
             TraversalFailure? ownStepFail = null;
             while (ownedCursor.TryMoveNext(out uint dataPage, out ownStepFail))
             {
-                using PagePin? dataPin = Seen(seen).Pin(dataPage).Pin;
-                if (dataPin is null)
+                using PinLeaseResult dataPin = Seen(seen).PinLease(dataPage);
+                if (!dataPin.Succeeded)
                 {
                     return NotWritten($"data page {dataPage} could not be pinned");
                 }
@@ -3763,8 +3763,8 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
         foreach (IGrouping<int, IndexCheck> tree in trees)
         {
             PhysicalIndex physical = tree.First().Physical;
-            using PagePin? rootPin = Seen(seen).Pin(physical.RootPage).Pin;
-            if (rootPin is null || IndexPages.Decode(rootPin.Bytes, _d, out string? rootFailure) is not { } root)
+            using PinLeaseResult rootPin = Seen(seen).PinLease(physical.RootPage);
+            if (!rootPin.Succeeded || IndexPages.Decode(rootPin.Bytes, _d, out string? rootFailure) is not { } root)
             {
                 return NotWritten($"index root {physical.RootPage} cannot be read");
             }
@@ -3819,8 +3819,8 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
             clearedIndexNumbers.Add(physical.Number);
         }
 
-        using PagePin? tdefAllPin = Seen(seen).Pin(_table.FirstPage).Pin;
-        if (tdefAllPin is null)
+        using PinLeaseResult tdefAllPin = Seen(seen).PinLease(_table.FirstPage);
+        if (!tdefAllPin.Succeeded)
         {
             return NotWritten($"TableDef page {_table.FirstPage} could not be pinned");
         }
@@ -3874,8 +3874,8 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
     /// </summary>
     public CompiledChange CompileAutoNumberAdvance(uint autoNumberFloor, PrivateOverlay? seen = null, bool reseedAutoNumber = false)
     {
-        using PagePin? tdefPin = Seen(seen).Pin(_table.FirstPage).Pin;
-        if (tdefPin is null)
+        using PinLeaseResult tdefPin = Seen(seen).PinLease(_table.FirstPage);
+        if (!tdefPin.Succeeded)
         {
             return NotWritten($"TableDef page {_table.FirstPage} could not be pinned");
         }
@@ -4041,8 +4041,8 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
                 }
             }
         }
-        using PagePin? tdefPin = Seen(seen).Pin(_table.FirstPage).Pin;
-        if (tdefPin is null)
+        using PinLeaseResult tdefPin = Seen(seen).PinLease(_table.FirstPage);
+        if (!tdefPin.Succeeded)
         {
             return NotWritten($"TableDef page {_table.FirstPage} could not be pinned");
         }
@@ -4144,8 +4144,8 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
             failure = $"{index.Logical.Name}: {descentFailure}";
             return false;
         }
-        using PagePin? leafPin = Seen(seen).Pin(targetLeaf).Pin;
-        if (leafPin is null)
+        using PinLeaseResult leafPin = Seen(seen).PinLease(targetLeaf);
+        if (!leafPin.Succeeded)
         {
             failure = $"{index.Logical.Name}: leaf {targetLeaf} could not be pinned";
             return false;
@@ -4209,8 +4209,8 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
             failure = $"{index.Logical.Name}: the entry of row {root} is not under its stored key{(navigator.LastFailure is { } f ? ": " + f.Predicate : "")}";
             return false;
         }
-        using PagePin? leafPin = Seen(seen).Pin(target.Leaf).Pin;
-        if (leafPin is null)
+        using PinLeaseResult leafPin = Seen(seen).PinLease(target.Leaf);
+        if (!leafPin.Succeeded)
         {
             failure = $"{index.Logical.Name}: leaf {target.Leaf} could not be pinned";
             return false;
@@ -4316,8 +4316,8 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
     /// </summary>
     private string? Replacement(PhysicalIndex physical, IndexPosition at, byte[] oldEntry, byte[] newEntry, PrivateOverlay? seen)
     {
-        using PagePin? pin = Seen(seen).Pin(at.Leaf).Pin;
-        if (pin is null)
+        using PinLeaseResult pin = Seen(seen).PinLease(at.Leaf);
+        if (!pin.Succeeded)
         {
             return $"leaf {at.Leaf} could not be pinned";
         }
@@ -4682,8 +4682,8 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
             failure = $"row {row.Root}: {failure}";
             return null;
         }
-        using PagePin? pin = Seen(seen).Pin(row.Root.Page).Pin;
-        if (pin is null)
+        using PinLeaseResult pin = Seen(seen).PinLease(row.Root.Page);
+        if (!pin.Succeeded)
         {
             failure = $"data page {row.Root.Page} could not be pinned";
             return null;
@@ -4833,8 +4833,8 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
                 }
                 if (bytes is null)
                 {
-                    using PagePin? pin = Seen(seen).Pin(page).Pin;
-                    if (pin is null)
+                    using PinLeaseResult pin = Seen(seen).PinLease(page);
+                    if (!pin.Succeeded)
                     {
                         return null;
                     }
@@ -4845,8 +4845,8 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
         }
         if (bytes is null)
         {
-            using PagePin? basePin = Seen(seen).Pin(page).Pin;
-            bytes = basePin?.Bytes.ToArray();
+            using PinLeaseResult basePin = Seen(seen).PinLease(page);
+            bytes = basePin.Succeeded ? basePin.Bytes.ToArray() : null;
         }
         if (bytes is not null && cache is not null)
         {
@@ -5430,8 +5430,8 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
             List<(uint Page, int FreeBytes)> withRoom = [];
             foreach (uint candidate in free)
             {
-                using PagePin? pin = Seen(seen).Pin(candidate).Pin;
-                if (pin is not null && DataPages.IsLvalPage(pin.Bytes, _d))
+                using PinLeaseResult pin = Seen(seen).PinLease(candidate);
+                if (pin.Succeeded && DataPages.IsLvalPage(pin.Bytes, _d))
                 {
                     lvalFree.Add(candidate);
                     int freeBytes = (int)_d.DataPage.FreeCount.Read(pin.Bytes);
@@ -5452,8 +5452,8 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
                 // Multi-page LV free-map walk (R-FMT-2; r-sort-3b/create-memo 75c5396af6bc pages 43, 46, 47):
                 // non-fitting earlier free-map pages stay in FreeMap untouched and the sole page with room takes the row.
                 uint candidate = withRoom[0].Page;
-                using PagePin? pin = Seen(seen).Pin(candidate).Pin;
-                if (pin is null)
+                using PinLeaseResult pin = Seen(seen).PinLease(candidate);
+                if (!pin.Succeeded)
                 {
                     failure = $"LVAL page {candidate} could not be pinned";
                     return null;
@@ -5609,8 +5609,8 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
                 failure = $"single-row LVAL page {loc.Page} is not in the long-value free map: whether removing a row returns it to the free map is not recorded (R-FMT-2 LV form selection and Overflow / deletion Open)";
                 return false;
             }
-            using PagePin? lvalPin = Seen(seen).Pin(loc.Page).Pin;
-            if (lvalPin is null)
+            using PinLeaseResult lvalPin = Seen(seen).PinLease(loc.Page);
+            if (!lvalPin.Succeeded)
             {
                 failure = $"LVAL page {loc.Page} could not be pinned";
                 return false;
@@ -7742,8 +7742,8 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
     /// <summary>Read the live <c>TableDef.ComplexAutoNumber</c> counter (<c>TDEF+28</c>) as seen through <paramref name="seen"/>.</summary>
     public uint ReadLiveComplexAutoNumber(PrivateOverlay? seen = null)
     {
-        using PagePin? tdefPin = Seen(seen).Pin(_table.FirstPage).Pin;
-        return tdefPin is not null ? (uint)_d.TableDef.ComplexAutoNumber.Read(tdefPin.Bytes) : _table.ComplexAutoNumber;
+        using PinLeaseResult tdefPin = Seen(seen).PinLease(_table.FirstPage);
+        return tdefPin.Succeeded ? (uint)_d.TableDef.ComplexAutoNumber.Read(tdefPin.Bytes) : _table.ComplexAutoNumber;
     }
 
     private static bool AllShareInteriorPrefix(IReadOnlyList<byte[]> entries, int start, int count, int prefixLength)

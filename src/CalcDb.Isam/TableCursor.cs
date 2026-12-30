@@ -163,6 +163,11 @@ internal sealed class RowBinding : IDisposable
     private uint _ownedCheckBitmapPage;
     private ImageId? _ownedCheckBitmapImage;
     private bool _ownedCheckResult;
+    private bool _boundEnvelopeValid;
+    private int _boundEnvelopeColumnCount;
+    private int _boundEnvelopeMaskStart;
+    private int _boundKnownFixedEnd;
+    private string? _boundEnvelopeFailure;
 
     // Where the bound row's Text fields lie once read (D-STRING-1 bounded scratch, task n7mw): one entry per column,
     // allocated once per binding, valid while its generation is the binding's. A repeated read borrows the bytes
@@ -216,7 +221,9 @@ internal sealed class RowBinding : IDisposable
         {
             return unbound;
         }
-        NativeValue value = FieldDecoder.Read(_bound!.Value, _table, column, _source, _d, queryTextRoundTrip: _queryTextRoundTrip);
+        NativeValue value = _boundEnvelopeValid
+            ? FieldDecoder.Read(_bound!.Value, _boundEnvelopeColumnCount, _boundEnvelopeMaskStart, _boundKnownFixedEnd, column, _source, _d, queryTextRoundTrip: _queryTextRoundTrip)
+            : NativeValue.Fail(_boundEnvelopeFailure!);
         CostCounters.Current.FieldDecodes++;
         return FieldResult.Of(value);
     }
@@ -234,7 +241,11 @@ internal sealed class RowBinding : IDisposable
             return new TextFieldRead(row.Body[held.At], held.Shape);
         }
         CostCounters.Current.FieldDecodes++;
-        TextFieldRead read = FieldDecoder.ReadText(row, _table, column, _source, _d, out Range? location, queryTextRoundTrip: _queryTextRoundTrip);
+        if (!_boundEnvelopeValid)
+        {
+            return new TextFieldRead(FieldResult.Of(NativeValue.Fail(_boundEnvelopeFailure!)));
+        }
+        TextFieldRead read = FieldDecoder.ReadText(row, _boundEnvelopeColumnCount, _boundEnvelopeMaskStart, _boundKnownFixedEnd, column, _source, _d, out Range? location, queryTextRoundTrip: _queryTextRoundTrip);
         if (location is { } at)
         {
             (_texts ??= new TextLocation[_table.Columns.Count])[column.Ordinal] = new TextLocation(_generation, at, read.Shape);
@@ -300,6 +311,22 @@ internal sealed class RowBinding : IDisposable
                     ? new FieldResult(default, CursorFailure.DeletedRecord, $"row {root} is deleted")
                     : new FieldResult(default, CursorFailure.Storage, failure.Predicate);
             }
+            if (RowEnvelope.TryOpen(_bound.Value.Body, _d, out RowEnvelope envelope, out string? envelopeFailure))
+            {
+                _boundEnvelopeValid = true;
+                _boundEnvelopeColumnCount = envelope.ColumnCount;
+                _boundEnvelopeMaskStart = envelope.MaskStart;
+                _boundKnownFixedEnd = _table.KnownFixedEnd(envelope.ColumnCount, _d);
+                _boundEnvelopeFailure = null;
+            }
+            else
+            {
+                _boundEnvelopeValid = false;
+                _boundEnvelopeColumnCount = 0;
+                _boundEnvelopeMaskStart = 0;
+                _boundKnownFixedEnd = 0;
+                _boundEnvelopeFailure = envelopeFailure;
+            }
             if (overlay is not null)
             {
                 _boundRoot = _source.CurrentImage(overlay, root.Page);
@@ -323,6 +350,15 @@ internal sealed class RowBinding : IDisposable
         {
             failure = null;
             return true;
+        }
+        if (overlay is null
+            && page != 0
+            && _ownedCheckPage == page
+            && _ownedCheckSerial == serial
+            && _ownedCheckOverlay is null)
+        {
+            failure = null;
+            return _ownedCheckResult;
         }
         RowLocator effectiveOwned = Transactions.UsageMapRelocator.ResolveEffectiveMapLocator(_table, _table.OwnedMap, _source.Cache, _d, overlay, edits: null);
         if (_ownedCheckPage == page
@@ -392,6 +428,11 @@ internal sealed class RowBinding : IDisposable
         _boundOwnedMap = null;
         _boundBitmapPage = 0;
         _boundBitmap = null;
+        _boundEnvelopeValid = false;
+        _boundEnvelopeColumnCount = 0;
+        _boundEnvelopeMaskStart = 0;
+        _boundKnownFixedEnd = 0;
+        _boundEnvelopeFailure = null;
         _generation++;
     }
 

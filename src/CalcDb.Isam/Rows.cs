@@ -220,9 +220,9 @@ public static class RowResolver
         foreach (uint pageNumber in pages)
         {
             int slots;
-            using (PagePin? pin = cache.Pin(pageNumber).Pin)
+            using (PinLeaseResult pin = cache.PinLease(pageNumber))
             {
-                if (pin is null)
+                if (!pin.Succeeded)
                 {
                     failures.Add(new TraversalFailure($"page {pageNumber} could not be pinned", new RowId(pageNumber, 0)));
                     continue;
