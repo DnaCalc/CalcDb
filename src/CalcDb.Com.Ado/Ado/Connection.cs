@@ -2441,18 +2441,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
             () => ErrorsCollection.Clear(),
             entries => ErrorsCollection.Replace(entries),
             restrictInventoryToNamedLookup: restrictInventoryToNamedLookup,
-            initialNamedOnlySlots: initialNamedOnlySlots,
-            onOpenSessionInt32Put: OnOpenSessionInt32Put);
-
-    private void OnOpenSessionInt32Put(string name, int value)
-    {
-        if (string.Equals(name, AceProperties.JetPageTimeoutPropertyName, StringComparison.Ordinal)
-            && _session is { } liveSession
-            && _properties is { IsStale: false })
-        {
-            liveSession.SetConfiguredPageTimeoutMs(value);
-        }
-    }
+            initialNamedOnlySlots: initialNamedOnlySlots);
 
     private PropertySlot[] BuildOpenSlots()
     {

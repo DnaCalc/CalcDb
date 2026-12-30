@@ -402,9 +402,8 @@ public sealed unsafe class Wave222AdoPerfAndSplitTests : ComManagedTestBase
         Ok(Method(k, "MoveFirst"));
         Assert.Equal(20, ReadFieldInt32(k, "L"));
 
-        // 2. Configure Jet OLEDB:Page Timeout = 1000 ms: 500 ms stays stale, 1100 ms (< 5000 ms default!) refreshes.
-        Ok(Put(pageTimeoutProp, "Value", 1000));
-        Assert.Equal(1000, Int32Value(Ok(Get(pageTimeoutProp, "Value"))));
+        // 2. Configure session PageTimeoutMs = 1000 ms: 500 ms stays stale, 1100 ms (< 5000 ms default!) refreshes.
+        ca.OpenSession.SetConfiguredPageTimeoutMs(1000);
         Assert.Equal(1000, ca.EffectivePageTimeoutMs);
 
         Ok(Method(cb, "Execute", "UPDATE K SET L = 30 WHERE ID = 1", null, AdCmdText | AdExecuteNoRecords));
@@ -416,9 +415,12 @@ public sealed unsafe class Wave222AdoPerfAndSplitTests : ComManagedTestBase
         Ok(Method(k, "MoveFirst"));
         Assert.Equal(30, ReadFieldInt32(k, "L"));
 
-        // 3. Reset Jet OLEDB:Page Timeout = 0: restores default 5000 ms window while reading back 0.
-        Ok(Put(pageTimeoutProp, "Value", 0));
+        // 3. Reset configured PageTimeoutMs to 0 (and negative): restores default 5000 ms window while property reads back 0.
+        ca.OpenSession.SetConfiguredPageTimeoutMs(0);
         Assert.Equal(0, Int32Value(Ok(Get(pageTimeoutProp, "Value"))));
+        Assert.Equal(AdoOpenSession.DefaultPageTimeoutMs, ca.EffectivePageTimeoutMs);
+
+        ca.OpenSession.SetConfiguredPageTimeoutMs(-1);
         Assert.Equal(AdoOpenSession.DefaultPageTimeoutMs, ca.EffectivePageTimeoutMs);
 
         Ok(Method(cb, "Execute", "UPDATE K SET L = 40 WHERE ID = 1", null, AdCmdText | AdExecuteNoRecords));
@@ -430,18 +432,16 @@ public sealed unsafe class Wave222AdoPerfAndSplitTests : ComManagedTestBase
         Ok(Method(k, "MoveFirst"));
         Assert.Equal(40, ReadFieldInt32(k, "L"));
 
-        // 4. Invalid/negative values refuse honestly by name without mutating EffectivePageTimeoutMs.
-        CallResult negFail = Put(pageTimeoutProp, "Value", -1);
-        Assert.NotNull(negFail.Failure);
-        Assert.Equal(FailureKind.NotModelled, negFail.Failure!.Kind);
-        Assert.StartsWith("NotModelled.AdoPageTimeoutPut:", negFail.Failure.Description);
-        CallResult strFail = Put(pageTimeoutProp, "Value", "bad");
-        Assert.NotNull(strFail.Failure);
-        Assert.Equal(FailureKind.NotModelled, strFail.Failure!.Kind);
-        Assert.StartsWith("NotModelled.AdoPageTimeoutPut:", strFail.Failure.Description);
+        // 4. Unprobed COM Property.Value put on open session property stays honestly refused until probed on ACE 16.
+        CallResult openSessionPut = Put(pageTimeoutProp, "Value", 1000);
+        Assert.NotNull(openSessionPut.Failure);
+        Assert.Equal(FailureKind.NotImplemented, openSessionPut.Failure!.Kind);
+        Assert.Equal(0, Int32Value(Ok(Get(pageTimeoutProp, "Value"))));
         Assert.Equal(AdoOpenSession.DefaultPageTimeoutMs, ca.EffectivePageTimeoutMs);
 
-        // 5. Reopening connection resets EffectivePageTimeoutMs to default 5000 ms; pre-close wrapper cannot mutate reopened session.
+        // 5. Reopening connection resets EffectivePageTimeoutMs to default 5000 ms and invalidates pre-close wrapper.
+        ca.OpenSession.SetConfiguredPageTimeoutMs(250);
+        Assert.Equal(250, ca.EffectivePageTimeoutMs);
         Ok(Method(k, "Close"));
         Ok(Method(ca, "Close"));
         Ok(Method(ca, "Open", $"Provider={AceProvider};Data Source={path}"));

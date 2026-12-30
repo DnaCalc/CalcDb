@@ -157,9 +157,9 @@ internal static unsafe class AdoBulk
                 }
                 rs.AdvancePositionAfterBulk(startIndex + rowCount);
                 rs.ClearConnectionErrors();
-                nint takenDirect = psaDirect;
+                OwnedVariant ownedDirect = OwnedVariant.TakeArray(psaDirect, VarType.Variant);
                 psaDirect = 0;
-                return CallResult.Of(OwnedVariant.TakeArray(takenDirect, VarType.Variant));
+                return CallResult.Of(ownedDirect);
             }
             catch
             {
@@ -221,9 +221,9 @@ internal static unsafe class AdoBulk
             }
             rs.AdvancePositionAfterBulk(current);
             rs.ClearConnectionErrors();
-            nint taken = psa;
+            OwnedVariant owned = OwnedVariant.TakeArray(psa, VarType.Variant);
             psa = 0;
-            return CallResult.Of(OwnedVariant.TakeArray(taken, VarType.Variant));
+            return CallResult.Of(owned);
         }
         catch
         {
@@ -718,6 +718,11 @@ internal static unsafe class AdoBulk
 
         public void TransferAllTo(NativeVariant* dest, long expectedCount)
         {
+            long stagedCount = (_completed is null ? 0L : (long)_completed.Count * ChunkSize) + _offset;
+            if (stagedCount != expectedCount)
+            {
+                throw new InvalidOperationException($"Staged cell count {stagedCount} did not match SAFEARRAY element count {expectedCount}.");
+            }
             long written = 0;
             if (_completed is not null)
             {
@@ -731,12 +736,7 @@ internal static unsafe class AdoBulk
             if (_current is not null && _offset > 0)
             {
                 _current.AsSpan(0, _offset).CopyTo(new Span<NativeVariant>(dest + written, _offset));
-                written += _offset;
                 _transferredCurrent = true;
-            }
-            if (written != expectedCount)
-            {
-                throw new InvalidOperationException($"Staged cell count {written} did not match SAFEARRAY element count {expectedCount}.");
             }
         }
 
@@ -816,8 +816,9 @@ internal static unsafe class AdoBulk
                 if (avail == 0)
                 {
                     (_completed ??= []).Add(_current);
-                    _current = ArrayPool<char>.Shared.Rent(ChunkSize);
+                    _current = null;
                     _offset = 0;
+                    _current = ArrayPool<char>.Shared.Rent(ChunkSize);
                     avail = ChunkSize;
                 }
                 int take = Math.Min(avail, value.Length);
