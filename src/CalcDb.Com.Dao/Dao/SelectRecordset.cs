@@ -4148,7 +4148,16 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                     _ = program.ReleaseHostFunctions();
                     throw;
                 }
-                DisposeCriteria();
+                try
+                {
+                    DisposeCriteria();
+                }
+                catch
+                {
+                    eval.Dispose();
+                    _ = program.ReleaseHostFunctions();
+                    throw;
+                }
                 _criteriaEvaluator = eval;
                 _criteriaOwnsProgramHostFunctions = true;
                 _criteriaText = textStr;

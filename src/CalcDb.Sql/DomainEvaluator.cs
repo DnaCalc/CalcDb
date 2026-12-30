@@ -517,8 +517,8 @@ internal static unsafe class DomainEvaluator
                 if (canUseProgramCache
                     && dbCache is not null
                     && plan!.Subqueries.Count == 0
-                    && (plan.ExprProgram is null || !plan.ExprProgram.UsesSubqueries)
-                    && (plan.CriteriaProgram is null || !plan.CriteriaProgram.UsesSubqueries))
+                    && (plan.ExprProgram is null || (!plan.ExprProgram.UsesSubqueries && plan.ExprProgram.BoundHostFunctions.Count == 0))
+                    && (plan.CriteriaProgram is null || (!plan.CriteriaProgram.UsesSubqueries && plan.CriteriaProgram.BoundHostFunctions.Count == 0)))
                 {
                     ColumnDescriptor? bareColDesc = plan.ExprProgram?.BareField?.Column;
                     byte? bareNative = bareColDesc is not null ? BoundSelect.EffectiveType(bareColDesc) : null;

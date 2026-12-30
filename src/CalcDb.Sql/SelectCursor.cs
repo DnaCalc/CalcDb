@@ -195,6 +195,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
     private readonly List<NativeVariant> _derivedSlots;
     private SelectProjectionCoercer.ColumnEvaluatorSet? _columnEvaluators;
     private ExpressionEvaluator? _whereEvaluator;
+    private ExpressionEvaluator? _joinOnEvaluator;
 
     internal ExpressionEvaluator? GetWhereEvaluator() =>
         _plan.Where is { } where ? (_whereEvaluator ??= where.CreateEvaluator()) : null;
@@ -1628,7 +1629,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         {
             return;
         }
-        using ExpressionEvaluator joinEval = joinOn.CreateEvaluator();
+        ExpressionEvaluator joinEval = _joinOnEvaluator ??= joinOn.CreateEvaluator();
         if (joinEval.Test(this) != RowTest.NoMatch)
         {
             return;
@@ -1741,6 +1742,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         _columnEvaluators = null;
         _whereEvaluator?.Dispose();
         _whereEvaluator = null;
+        _joinOnEvaluator?.Dispose();
+        _joinOnEvaluator = null;
         (_producer as IDisposable)?.Dispose();
         if (_materializedRows is not null)
         {

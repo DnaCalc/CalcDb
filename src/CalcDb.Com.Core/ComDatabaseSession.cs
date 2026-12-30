@@ -1336,6 +1336,10 @@ public sealed class ComDatabaseSession : IPublicationTarget
             }
         }
         ExternalInvalidationReceipt receipt = Cache.RefreshFromFile(pages);
+        if (!receipt.SessionClosed && receipt.InvalidatedPages.Count > 0)
+        {
+            ExpressionPrograms.InvalidateSchema();
+        }
         return !receipt.SessionClosed;
     }
 
@@ -3172,6 +3176,11 @@ public sealed class ComDatabaseSession : IPublicationTarget
                     ? "Page cache closed while rebasing fresh base after Page 0 seal."
                     : $"Page cache skipped {receipt.SkippedActiveLoadPages.Count} active-load page(s) while rebasing after Page 0 seal.";
                 return false;
+            }
+
+            if (receipt.InvalidatedPages.Count > 0)
+            {
+                session.ExpressionPrograms.InvalidateSchema();
             }
 
             bool nonSealPage0Changed = false;

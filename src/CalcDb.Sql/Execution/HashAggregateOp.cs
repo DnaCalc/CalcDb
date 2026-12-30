@@ -1516,21 +1516,37 @@ public sealed class HashAggregateOp : IPhysicalOperator
     internal static ExpressionEvaluator[] CreateKeyEvaluators(BoundSelect plan)
     {
         var arr = new ExpressionEvaluator[plan.Keys.Count];
-        for (int i = 0; i < arr.Length; i++)
+        try
         {
-            arr[i] = plan.Keys[i].CreateEvaluator();
+            for (int i = 0; i < arr.Length; i++)
+            {
+                arr[i] = plan.Keys[i].CreateEvaluator();
+            }
+            return arr;
         }
-        return arr;
+        catch
+        {
+            SelectProjectionCoercer.DisposeEvaluators(arr);
+            throw;
+        }
     }
 
     internal static ExpressionEvaluator?[] CreateAggArgEvaluators(BoundSelect plan)
     {
         var arr = new ExpressionEvaluator?[plan.Aggregates.Count];
-        for (int i = 0; i < arr.Length; i++)
+        try
         {
-            arr[i] = plan.Aggregates[i].Argument?.CreateEvaluator();
+            for (int i = 0; i < arr.Length; i++)
+            {
+                arr[i] = plan.Aggregates[i].Argument?.CreateEvaluator();
+            }
+            return arr;
         }
-        return arr;
+        catch
+        {
+            SelectProjectionCoercer.DisposeEvaluators(arr);
+            throw;
+        }
     }
 
     internal static bool EvaluateGroupKeys(

@@ -69,7 +69,7 @@ internal static unsafe class SelectProjectionCoercer
             if (col.ConditionalPlan is { } cp)
             {
                 ConditionalEvaluators ce = _conditionals[columnIndex] ??= new ConditionalEvaluators(cp);
-                return TryEvaluateWithEvaluator(null!, ce, source, context, phase, sqlSource, out value, out flags, out failure);
+                return TryEvaluateWithEvaluator(null, ce, source, context, phase, sqlSource, out value, out flags, out failure);
             }
             ExpressionEvaluator eval = _evaluators[columnIndex] ??= col.Program.CreateEvaluator();
             return TryEvaluateWithEvaluator(eval, null, source, context, phase, sqlSource, out value, out flags, out failure);
@@ -117,7 +117,7 @@ internal static unsafe class SelectProjectionCoercer
     /// (zero shared mutable state across concurrent executions of a cached <see cref="ExpressionProgram"/>).
     /// </summary>
     public static bool TryEvaluateWithEvaluator(
-        ExpressionEvaluator evaluator,
+        ExpressionEvaluator? evaluator,
         ConditionalEvaluators? conditionalEvaluators,
         IExpressionRow source,
         ExpressionContext context,
@@ -166,7 +166,7 @@ internal static unsafe class SelectProjectionCoercer
             return true;
         }
 
-        if (!evaluator.Evaluate(source))
+        if (!evaluator!.Evaluate(source))
         {
             failure = SqlFailure.Of(evaluator.LastFailure!, phase, sqlSource, 0, sqlSource.Length);
             return false;
