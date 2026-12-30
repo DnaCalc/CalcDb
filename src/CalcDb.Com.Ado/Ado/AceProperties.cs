@@ -98,6 +98,9 @@ internal static class AceProperties
     /// </summary>
     internal const string CalcDbLargeFilePropertyName = "CalcDbLargeFile";
 
+    /// <summary>ACE OLE DB session property controlling the depth-0 external disk-refresh window in milliseconds.</summary>
+    internal const string JetPageTimeoutPropertyName = "Jet OLEDB:Page Timeout";
+
     public static bool IsCalcDbLargeFileKey(string key) =>
         string.Equals(key, CalcDbLargeFilePropertyName, StringComparison.OrdinalIgnoreCase);
 
@@ -869,6 +872,7 @@ internal sealed class PropertiesObject : AdoObject
 
     private readonly Action _onLookupMiss;
     private readonly Action<AdoErrorEntry[]> _onReadOnlyPropertyPut;
+    private readonly Action<string, int>? _onOpenSessionInt32Put;
     private readonly PropertiesMode _mode;
     private readonly bool _allowStringMiss;
     private readonly bool _useAdoxDecl;
@@ -884,6 +888,8 @@ internal sealed class PropertiesObject : AdoObject
     private string? _pendingRefusal;
     private bool _invalid;
 
+    internal bool IsStale => _pendingFactory is not null;
+
     public PropertiesObject(
         PropertySlot[] initialSlots,
         Action onLookupMiss,
@@ -892,7 +898,8 @@ internal sealed class PropertiesObject : AdoObject
         bool allowStringMiss = false,
         bool restrictInventoryToNamedLookup = false,
         bool useAdoxDecl = false,
-        PropertySlot[]? initialNamedOnlySlots = null) : base(useAdoxDecl ? AdoxDecl : Decl, useAdoxDecl ? AdoxVtable : Vtable, "ADODB.Properties")
+        PropertySlot[]? initialNamedOnlySlots = null,
+        Action<string, int>? onOpenSessionInt32Put = null) : base(useAdoxDecl ? AdoxDecl : Decl, useAdoxDecl ? AdoxVtable : Vtable, "ADODB.Properties")
     {
         _slots = initialSlots;
         _wrappers = new PropertyObject?[initialSlots.Length];
@@ -901,6 +908,7 @@ internal sealed class PropertiesObject : AdoObject
         _namedOnlyWrappers = new PropertyObject?[_namedOnlySlots.Length];
         _onLookupMiss = onLookupMiss;
         _onReadOnlyPropertyPut = onReadOnlyPropertyPut;
+        _onOpenSessionInt32Put = onOpenSessionInt32Put;
         _mode = mode;
         _allowStringMiss = allowStringMiss;
         _useAdoxDecl = useAdoxDecl;
@@ -910,7 +918,7 @@ internal sealed class PropertiesObject : AdoObject
 
     protected override OperationTable Table => _useAdoxDecl ? AdoxOperations : Operations;
 
-    private PropertyObject WrapSlot(PropertySlot slot) => new(slot, _onReadOnlyPropertyPut, _useAdoxDecl);
+    private PropertyObject WrapSlot(PropertySlot slot) => new(slot, _onReadOnlyPropertyPut, _useAdoxDecl, _onOpenSessionInt32Put);
 
     /// <summary>
     /// Schedule a phase transition (Open, Close, or failed-Open reset) without immediately invalidating held Property
@@ -1394,14 +1402,20 @@ internal sealed unsafe class PropertyObject : AdoObject
 
     private readonly PropertySlot _slot;
     private readonly Action<AdoErrorEntry[]> _onReadOnlyPropertyPut;
+    private readonly Action<string, int>? _onOpenSessionInt32Put;
     private readonly bool _useAdoxDecl;
     private bool _invalid;
 
-    public PropertyObject(PropertySlot slot, Action<AdoErrorEntry[]> onReadOnlyPropertyPut, bool useAdoxDecl = false)
+    public PropertyObject(
+        PropertySlot slot,
+        Action<AdoErrorEntry[]> onReadOnlyPropertyPut,
+        bool useAdoxDecl = false,
+        Action<string, int>? onOpenSessionInt32Put = null)
         : base(useAdoxDecl ? AdoxDecl : Decl, useAdoxDecl ? AdoxVtable : Vtable, "ADODB.Property")
     {
         _slot = slot;
         _onReadOnlyPropertyPut = onReadOnlyPropertyPut;
+        _onOpenSessionInt32Put = onOpenSessionInt32Put;
         _useAdoxDecl = useAdoxDecl;
     }
 
@@ -1583,6 +1597,39 @@ internal sealed unsafe class PropertyObject : AdoObject
         }
         if (_slot.Kind == PropertySlotKind.OpenSession)
         {
+            if (string.Equals(_slot.Descriptor.Name, AceProperties.JetPageTimeoutPropertyName, StringComparison.Ordinal))
+            {
+                // Perf-1 (v1.3.1-master-plan.md §4.2): admit non-negative Int16/Int32 assignment to open
+                // Connection.Properties("Jet OLEDB:Page Timeout").Value so callers can configure the depth-0
+                // page-timeout window; keep invalid/negative types refused by name until probed on ACE.
+                NativeVariant* raw = Args.Cell(arg);
+                if (((VarType)raw->Vt & VarType.ByRef) != 0 && raw->Pointer == 0)
+                {
+                    return CallResult.Fail(Failure.NotModelled(
+                        "NotModelled.AdoPageTimeoutPut",
+                        "Connection.Properties(\"Jet OLEDB:Page Timeout\").Value = null ByRef is not recorded"));
+                }
+                NativeVariant deref = ByRefValues.Dereference(raw);
+                VarType vt = (VarType)deref.Vt;
+                if (vt is not (VarType.I4 or VarType.I2))
+                {
+                    return CallResult.Fail(Failure.NotModelled(
+                        "NotModelled.AdoPageTimeoutPut",
+                        $"Connection.Properties(\"Jet OLEDB:Page Timeout\").Value = {vt} is not recorded (only non-negative Int16/Int32 is supported)"));
+                }
+                int pageTimeoutMs = vt == VarType.I2 ? (short)deref.Int64 : (int)deref.Int64;
+                if (pageTimeoutMs < 0)
+                {
+                    return CallResult.Fail(Failure.NotModelled(
+                        "NotModelled.AdoPageTimeoutPut",
+                        $"Connection.Properties(\"Jet OLEDB:Page Timeout\").Value = {pageTimeoutMs} is not recorded (negative values are refused)"));
+                }
+                _slot.Value.Dispose();
+                _slot.Value = OwnedVariant.FromInt32(pageTimeoutMs);
+                _slot.Modified = true;
+                _onOpenSessionInt32Put?.Invoke(_slot.Descriptor.Name, pageTimeoutMs);
+                return CallResult.Nothing;
+            }
             return NotImplemented($"Property.Value = ... on open session property '{_slot.Descriptor.Name}' (not asked)");
         }
         if ((_slot.Descriptor.Attributes & 1024) == 0)

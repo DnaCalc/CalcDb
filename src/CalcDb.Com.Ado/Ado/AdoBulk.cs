@@ -1,8 +1,9 @@
-using System.Text;
 using CalcDb.Com.Com;
 using CalcDb.Foundation;
 using CalcDb.Values;
 using CalcDb.Values.Scalar;
+using System.Buffers;
+using System.Globalization;
 
 namespace CalcDb.Com.Ado;
 
@@ -126,113 +127,110 @@ internal static unsafe class AdoBulk
             nint psaDirect = SafeArrays.Create(VarType.Variant, (0, colCount), (0, rowCount));
             try
             {
+                // OLE Automation 2D SAFEARRAY [0+colCount, 0+rowCount] is column-major: dimension 1 (column) varies
+                // fastest, so element (c, r) sits at basePtr + (long)r * colCount + c (Perf-4, v1.3.1-master-plan.md §4.2).
+                NativeVariant* basePtr = colCount > 0 ? (NativeVariant*)SafeArrays.ElementPointer(psaDirect, 0, 0) : null;
                 for (int r = 0; r < rowCount; r++)
                 {
                     if (!rs.TrySeekView(startIndex + r, out MappedProviderError? seekProvErr, out Failure? seekFail))
                     {
                         OleAut.SafeArrayDestroy(psaDirect);
+                        psaDirect = 0;
                         if (seekProvErr is { } seekErr)
                         {
                             rs.ReportProviderError(seekErr);
                         }
                         return CallResult.Fail(seekFail ?? (seekProvErr is { } pe ? pe.ComFailure : Failure.NotImplemented("Recordset.GetRows seek failure")));
                     }
+                    NativeVariant* rowPtr = basePtr + (long)r * colCount;
                     for (int c = 0; c < colCount; c++)
                     {
                         CallResult val = rs.ReadCurrentRowCellResult(colOrdinals[c], out Failure? readFail);
                         if (readFail is not null)
                         {
                             OleAut.SafeArrayDestroy(psaDirect);
+                            psaDirect = 0;
                             return CallResult.Fail(readFail);
                         }
-                        NativeVariant* dst = (NativeVariant*)SafeArrays.ElementPointer(psaDirect, c, r);
-                        TransferCell(val, dst);
+                        TransferCell(val, rowPtr + c);
                     }
                 }
                 rs.AdvancePositionAfterBulk(startIndex + rowCount);
                 rs.ClearConnectionErrors();
-                return CallResult.Of(OwnedVariant.TakeArray(psaDirect, VarType.Variant));
+                nint takenDirect = psaDirect;
+                psaDirect = 0;
+                return CallResult.Of(OwnedVariant.TakeArray(takenDirect, VarType.Variant));
             }
             catch
             {
-                OleAut.SafeArrayDestroy(psaDirect);
+                if (psaDirect != 0)
+                {
+                    OleAut.SafeArrayDestroy(psaDirect);
+                }
                 throw;
             }
         }
 
-        // Unknown-count cursor (e.g. server ForwardOnly): flat NativeVariant buffer avoids per-cell OwnedVariant allocations (D-STRING-1, The Plan §3.2).
-        var flatCells = new List<NativeVariant>();
+        // Unknown-count cursor (e.g. server ForwardOnly): SOH pooled NativeVariant chunks avoid both per-cell
+        // OwnedVariant allocations and LOH staging, and blit directly into the 2D column-major SAFEARRAY
+        // (D-STRING-1, The Plan §3.2, Perf-4 v1.3.1-master-plan.md §4.2).
+        using var staged = new PooledVariantBuffer();
         int current = startIndex;
         int fetchedRows = 0;
 
+        while (fetchedRows < limit)
+        {
+            if (!rs.TrySeekView(current, out MappedProviderError? seekProvErr, out Failure? seekFail))
+            {
+                if (seekProvErr is { } seekErr)
+                {
+                    rs.ReportProviderError(seekErr);
+                }
+                if (seekFail is not null || seekProvErr is not null)
+                {
+                    return CallResult.Fail(seekFail ?? seekProvErr!.Value.ComFailure);
+                }
+                break;
+            }
+
+            for (int c = 0; c < colCount; c++)
+            {
+                CallResult val = rs.ReadCurrentRowCellResult(colOrdinals[c], out Failure? readFail);
+                if (readFail is not null)
+                {
+                    return CallResult.Fail(readFail);
+                }
+                staged.Add(TakeCell(val));
+            }
+            fetchedRows++;
+            current++;
+        }
+
+        if (fetchedRows == 0)
+        {
+            return CallResult.Fail(Failure.NotImplemented("Recordset.GetRows when 0 rows remain (not recorded)"));
+        }
+
+        nint psa = SafeArrays.Create(VarType.Variant, (0, colCount), (0, fetchedRows));
         try
         {
-            while (fetchedRows < limit)
+            if (colCount > 0)
             {
-                if (!rs.TrySeekView(current, out MappedProviderError? seekProvErr, out Failure? seekFail))
-                {
-                    if (seekProvErr is { } seekErr)
-                    {
-                        rs.ReportProviderError(seekErr);
-                    }
-                    if (seekFail is not null || seekProvErr is not null)
-                    {
-                        ClearCells(flatCells);
-                        return CallResult.Fail(seekFail ?? seekProvErr!.Value.ComFailure);
-                    }
-                    break;
-                }
-
-                for (int c = 0; c < colCount; c++)
-                {
-                    CallResult val = rs.ReadCurrentRowCellResult(colOrdinals[c], out Failure? readFail);
-                    if (readFail is not null)
-                    {
-                        ClearCells(flatCells);
-                        return CallResult.Fail(readFail);
-                    }
-                    flatCells.Add(TakeCell(val));
-                }
-                fetchedRows++;
-                current++;
+                NativeVariant* basePtr = (NativeVariant*)SafeArrays.ElementPointer(psa, 0, 0);
+                staged.TransferAllTo(basePtr, (long)fetchedRows * colCount);
             }
-
-            if (fetchedRows == 0)
-            {
-                return CallResult.Fail(Failure.NotImplemented("Recordset.GetRows when 0 rows remain (not recorded)"));
-            }
-
-            nint psa = SafeArrays.Create(VarType.Variant, (0, colCount), (0, fetchedRows));
-            try
-            {
-                int idx = 0;
-                for (int r = 0; r < fetchedRows; r++)
-                {
-                    for (int c = 0; c < colCount; c++)
-                    {
-                        NativeVariant* dst = (NativeVariant*)SafeArrays.ElementPointer(psa, c, r);
-                        *dst = flatCells[idx];
-                        flatCells[idx] = default;
-                        idx++;
-                    }
-                }
-                rs.AdvancePositionAfterBulk(current);
-                rs.ClearConnectionErrors();
-                return CallResult.Of(OwnedVariant.TakeArray(psa, VarType.Variant));
-            }
-            catch
-            {
-                OleAut.SafeArrayDestroy(psa);
-                throw;
-            }
-            finally
-            {
-                ClearCells(flatCells);
-            }
+            rs.AdvancePositionAfterBulk(current);
+            rs.ClearConnectionErrors();
+            nint taken = psa;
+            psa = 0;
+            return CallResult.Of(OwnedVariant.TakeArray(taken, VarType.Variant));
         }
         catch
         {
-            ClearCells(flatCells);
+            if (psa != 0)
+            {
+                OleAut.SafeArrayDestroy(psa);
+            }
             throw;
         }
     }
@@ -309,108 +307,134 @@ internal static unsafe class AdoBulk
 
         int startIndex = rs.CurrentViewPosition;
         int limit = numRows == -1 ? int.MaxValue : numRows;
-        int colCount = rs.ColumnDescriptors.Length;
+        AdoFieldDescriptor[] allCols = rs.ColumnDescriptors;
+        int colCount = allCols.Length;
+        bool binaryGuard = rs.HasLiveBinaryGuard || rs.IsServerForwardOnlySqlBinary;
+        bool hasGuardedBinaryCol = false;
         for (int c = 0; c < colCount; c++)
         {
-            if (rs.ColumnDescriptors[c].AdoType == 130)
+            int adoType = allCols[c].AdoType;
+            if (adoType == 130)
             {
                 return CallResult.Fail(Failure.NotModelled(
                     "NotModelled.AdoFixedCharGetString",
-                    $"Recordset.GetString over fixed-length NCHAR column '{rs.ColumnDescriptors[c].Name}' (adWChar 130) is not recorded"));
+                    $"Recordset.GetString over fixed-length NCHAR column '{allCols[c].Name}' (adWChar 130) is not recorded"));
+            }
+            if (binaryGuard && adoType is 204 or 205)
+            {
+                hasGuardedBinaryCol = true;
             }
         }
-        var sb = new StringBuilder();
-        int current = startIndex;
-        int count = 0;
 
-        while (count < limit)
+        var writer = new PooledCharWriter();
+        try
         {
-            if (!rs.TrySeekView(current, out MappedProviderError? seekProvErr, out Failure? seekFail))
-            {
-                if (seekProvErr is { } seekErr)
-                {
-                    rs.ReportProviderError(seekErr);
-                }
-                if (seekFail is not null || seekProvErr is not null)
-                {
-                    return CallResult.Fail(seekFail ?? seekProvErr!.Value.ComFailure);
-                }
-                break;
-            }
+            int current = startIndex;
+            int count = 0;
 
-            for (int c = 0; c < colCount; c++)
+            while (count < limit)
             {
-                if (c > 0)
+                if (!rs.TrySeekView(current, out MappedProviderError? seekProvErr, out Failure? seekFail))
                 {
-                    sb.Append(colDelim);
-                }
-                if ((rs.HasLiveBinaryGuard || rs.IsServerForwardOnlySqlBinary) && rs.ColumnDescriptors[c].AdoType is 204 or 205)
-                {
-                    return CallResult.Fail(Failure.NotModelled(
-                        "NotModelled.AdoSqlBinaryCursor",
-                        $"Recordset.GetString on Binary/OLE field '{rs.ColumnDescriptors[c].Name}' on this SQL cursor is not recorded"));
-                }
-                OwnedVariant? val = rs.ReadCurrentRowCell(c, out Failure? readFail);
-                if (val is null)
-                {
-                    return CallResult.Fail(readFail!);
-                }
-                using (val)
-                {
-                    if (!AppendFormattedCell(sb, val, nullExpr, out Failure? fmtFail))
+                    if (seekProvErr is { } seekErr)
                     {
-                        return CallResult.Fail(fmtFail!);
+                        rs.ReportProviderError(seekErr);
+                    }
+                    if (seekFail is not null || seekProvErr is not null)
+                    {
+                        return CallResult.Fail(seekFail ?? seekProvErr!.Value.ComFailure);
+                    }
+                    break;
+                }
+
+                for (int c = 0; c < colCount; c++)
+                {
+                    if (c > 0)
+                    {
+                        writer.Append(colDelim);
+                    }
+                    if (hasGuardedBinaryCol && allCols[c].AdoType is 204 or 205)
+                    {
+                        return CallResult.Fail(Failure.NotModelled(
+                            "NotModelled.AdoSqlBinaryCursor",
+                            $"Recordset.GetString on Binary/OLE field '{allCols[c].Name}' on this SQL cursor is not recorded"));
+                    }
+                    CallResult val = rs.ReadCurrentRowCellResult(c, out Failure? readFail);
+                    if (readFail is not null)
+                    {
+                        return CallResult.Fail(readFail);
+                    }
+                    try
+                    {
+                        if (!AppendFormattedCell(ref writer, in val, nullExpr, out Failure? fmtFail))
+                        {
+                            return CallResult.Fail(fmtFail!);
+                        }
+                    }
+                    finally
+                    {
+                        val.ReleaseUntaken();
                     }
                 }
+                writer.Append(rowDelim);
+                current++;
+                count++;
             }
-            sb.Append(rowDelim);
-            current++;
-            count++;
+
+            rs.AdvancePositionAfterBulk(current);
+            rs.ClearConnectionErrors();
+
+            nint bstr = Bstrs.FromUnits(writer.Length, writer, static (dest, src) => src.CopyTo(dest));
+            return CallResult.OfOwnedBstr(bstr);
         }
-
-        rs.AdvancePositionAfterBulk(current);
-        rs.ClearConnectionErrors();
-
-        nint bstr = Bstrs.FromUnits(sb.Length, sb, static (dest, src) => src.CopyTo(0, dest, src.Length));
-        return CallResult.OfOwnedBstr(bstr);
+        finally
+        {
+            writer.Dispose();
+        }
     }
 
     /// <summary>
-    /// Format one cell for <c>Recordset.GetString</c> (evidence/r-str-ado-act/ado-bulk,
-    /// evidence/r-fix-wire-ado/ado-bulk-elements, evidence/r-str-ado-act/str-ado-read):
+    /// Format one cell for <c>Recordset.GetString</c> directly from an inline <see cref="CallResult"/>
+    /// (evidence/r-str-ado-act/ado-bulk, evidence/r-fix-wire-ado/ado-bulk-elements, evidence/r-str-ado-act/str-ado-read):
     /// both <c>VT_NULL</c>/<c>VT_EMPTY</c> AND zero-length <c>VT_BSTR</c> (<c>""</c>) emit <paramref name="nullExpr"/>;
     /// non-empty <c>VT_BSTR</c> emits exact UTF-16 code units preserving embedded NUL (<c>\0</c>);
     /// <c>VT_I4</c> formats as invariant base-10 digits. Other cell types are not recorded and refuse by name.
     /// </summary>
-    private static bool AppendFormattedCell(StringBuilder sb, OwnedVariant cell, string nullExpr, out Failure? refusal)
+    private static bool AppendFormattedCell(ref PooledCharWriter writer, in CallResult cell, string nullExpr, out Failure? refusal)
     {
         refusal = null;
-        NativeVariant* v = cell.Pointer;
-        VarType vt = (VarType)v->Vt;
+        NativeVariant v = cell.HasScalar
+            ? cell.Scalar
+            : cell.Value is { } owned
+                ? *owned.Pointer
+                : default;
+        VarType vt = (VarType)v.Vt;
         switch (vt)
         {
             case VarType.Null:
             case VarType.Empty:
-                sb.Append(nullExpr);
+                writer.Append(nullExpr);
                 return true;
             case VarType.Bstr:
-                if (v->Pointer == 0)
+                if (v.Pointer == 0)
                 {
-                    sb.Append(nullExpr);
+                    writer.Append(nullExpr);
                     return true;
                 }
-                ReadOnlySpan<char> chars = Bstrs.Chars(v->Pointer);
+                ReadOnlySpan<char> chars = Bstrs.Chars(v.Pointer);
                 if (chars.Length == 0)
                 {
-                    sb.Append(nullExpr);
+                    writer.Append(nullExpr);
                 }
                 else
                 {
-                    sb.Append(chars);
+                    writer.Append(chars);
                 }
                 return true;
             case VarType.I4:
-                sb.Append((int)v->Int64);
+                Span<char> digits = stackalloc char[16];
+                ((int)v.Int64).TryFormat(digits, out int written, provider: CultureInfo.InvariantCulture);
+                writer.Append(digits[..written]);
                 return true;
             default:
                 refusal = Failure.NotImplemented($"Recordset.GetString cell formatting for VarType {vt} (only Null, I4, and BSTR are recorded)");
@@ -641,16 +665,202 @@ internal static unsafe class AdoBulk
         return cell.Scalar;
     }
 
-    private static void ClearCells(List<NativeVariant> cells)
+    /// <summary>
+    /// SOH pooled <see cref="NativeVariant"/> staging buffer for unknown-count <c>Recordset.GetRows</c>
+    /// (Perf-4, v1.3.1-master-plan.md §4.2): uses 2,048-element chunks (<c>49,152 B</c>, exact
+    /// <see cref="ArrayPool{T}.Shared"/> power-of-2 bucket strictly below the 85 KB LOH threshold — whereas 3,072
+    /// rounds up to 4,096 = 98 KB LOH), blits chunks straight into the column-major SAFEARRAY, and releases every
+    /// un-transferred variant on error or exception.
+    /// </summary>
+    private struct PooledVariantBuffer : IDisposable
     {
-        for (int i = 0; i < cells.Count; i++)
+        // 2,048 * 24 B = 49,152 B < 85 KB LOH threshold and an exact ArrayPool<NativeVariant>.Shared bucket.
+        internal const int ChunkSize = 2048;
+
+        private List<NativeVariant[]>? _completed;
+        private NativeVariant[]? _current;
+        private int _offset;
+        private int _transferredCompletedChunks;
+        private bool _transferredCurrent;
+
+        public void Add(NativeVariant value)
         {
-            NativeVariant v = cells[i];
-            if (v.Vt != 0)
+            if (_current is null || _offset == ChunkSize)
             {
-                OleAut.VariantClear(&v);
+                NativeVariant[]? next = null;
+                try
+                {
+                    if (_current is not null)
+                    {
+                        (_completed ??= []).Add(_current);
+                        _current = null;
+                        _offset = 0;
+                    }
+                    next = ArrayPool<NativeVariant>.Shared.Rent(ChunkSize);
+                }
+                catch
+                {
+                    if (value.Vt != 0)
+                    {
+                        OleAut.VariantClear(&value);
+                    }
+                    if (next is not null)
+                    {
+                        ArrayPool<NativeVariant>.Shared.Return(next);
+                    }
+                    throw;
+                }
+                _current = next;
+                _offset = 0;
+            }
+            _current[_offset++] = value;
+        }
+
+        public void TransferAllTo(NativeVariant* dest, long expectedCount)
+        {
+            long written = 0;
+            if (_completed is not null)
+            {
+                for (int i = 0; i < _completed.Count; i++)
+                {
+                    _completed[i].AsSpan(0, ChunkSize).CopyTo(new Span<NativeVariant>(dest + written, ChunkSize));
+                    written += ChunkSize;
+                    _transferredCompletedChunks = i + 1;
+                }
+            }
+            if (_current is not null && _offset > 0)
+            {
+                _current.AsSpan(0, _offset).CopyTo(new Span<NativeVariant>(dest + written, _offset));
+                written += _offset;
+                _transferredCurrent = true;
+            }
+            if (written != expectedCount)
+            {
+                throw new InvalidOperationException($"Staged cell count {written} did not match SAFEARRAY element count {expectedCount}.");
             }
         }
-        cells.Clear();
+
+        public void Dispose()
+        {
+            if (_completed is not null)
+            {
+                for (int i = 0; i < _completed.Count; i++)
+                {
+                    NativeVariant[] chunk = _completed[i];
+                    if (i >= _transferredCompletedChunks)
+                    {
+                        ClearSpan(chunk.AsSpan(0, ChunkSize));
+                    }
+                    ArrayPool<NativeVariant>.Shared.Return(chunk);
+                }
+                _completed.Clear();
+            }
+            if (_current is not null)
+            {
+                if (!_transferredCurrent && _offset > 0)
+                {
+                    ClearSpan(_current.AsSpan(0, _offset));
+                }
+                ArrayPool<NativeVariant>.Shared.Return(_current);
+                _current = null;
+            }
+            _offset = 0;
+            _transferredCompletedChunks = 0;
+            _transferredCurrent = false;
+        }
+
+        private static void ClearSpan(ReadOnlySpan<NativeVariant> span)
+        {
+            for (int i = 0; i < span.Length; i++)
+            {
+                NativeVariant v = span[i];
+                if (v.Vt != 0)
+                {
+                    OleAut.VariantClear(&v);
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// SOH pooled <see cref="char"/> chunked writer for <c>Recordset.GetString</c> (Perf-4, v1.3.1-master-plan.md §4.2):
+    /// uses 16,384-char chunks (<c>32 KiB</c> &lt; 85 KB LOH threshold) and copies directly into
+    /// <see cref="Bstrs.FromUnits{TState}"/> with zero intermediate <see cref="string"/> or per-cell allocations.
+    /// </summary>
+    private struct PooledCharWriter : IDisposable
+    {
+        private const int ChunkSize = 16_384;
+
+        private List<char[]>? _completed;
+        private char[]? _current;
+        private int _offset;
+        private int _totalLength;
+
+        public readonly int Length => _totalLength;
+
+        public void Append(ReadOnlySpan<char> value)
+        {
+            if (value.IsEmpty)
+            {
+                return;
+            }
+            _totalLength = checked(_totalLength + value.Length);
+            while (!value.IsEmpty)
+            {
+                if (_current is null)
+                {
+                    _current = ArrayPool<char>.Shared.Rent(ChunkSize);
+                    _offset = 0;
+                }
+                int avail = ChunkSize - _offset;
+                if (avail == 0)
+                {
+                    (_completed ??= []).Add(_current);
+                    _current = ArrayPool<char>.Shared.Rent(ChunkSize);
+                    _offset = 0;
+                    avail = ChunkSize;
+                }
+                int take = Math.Min(avail, value.Length);
+                value[..take].CopyTo(_current.AsSpan(_offset, take));
+                _offset += take;
+                value = value[take..];
+            }
+        }
+
+        public readonly void CopyTo(Span<char> destination)
+        {
+            int pos = 0;
+            if (_completed is not null)
+            {
+                for (int i = 0; i < _completed.Count; i++)
+                {
+                    _completed[i].AsSpan(0, ChunkSize).CopyTo(destination.Slice(pos, ChunkSize));
+                    pos += ChunkSize;
+                }
+            }
+            if (_current is not null && _offset > 0)
+            {
+                _current.AsSpan(0, _offset).CopyTo(destination.Slice(pos, _offset));
+            }
+        }
+
+        public void Dispose()
+        {
+            if (_completed is not null)
+            {
+                for (int i = 0; i < _completed.Count; i++)
+                {
+                    ArrayPool<char>.Shared.Return(_completed[i]);
+                }
+                _completed.Clear();
+            }
+            if (_current is not null)
+            {
+                ArrayPool<char>.Shared.Return(_current);
+                _current = null;
+            }
+            _offset = 0;
+            _totalLength = 0;
+        }
     }
 }
