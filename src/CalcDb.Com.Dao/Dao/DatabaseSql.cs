@@ -450,6 +450,7 @@ internal static unsafe class SelectRoute
         IDisposable? linkedSnapshotScope = null;
         ISqlTempStore? tempStore = null;
         SelectCursor? cursor = null;
+        SelectRecordsetObject? recordset = null;
         bool adopted = false;
         try
         {
@@ -486,7 +487,7 @@ internal static unsafe class SelectRoute
                 8 => metadata.IsRecordedMdbR109ForwardOnly,
                 _ => false,
             };
-            var recordset = new SelectRecordsetObject(database, plan, cursor, recordsetType, singleTableRowSelect, hasOrderBy, snapshotView, snapshotOverlay, options, database.Engine.NextSequence(), joinKeys, hasGroupBy, derivedSpec, name: resolvedName, pessimistic: pessimistic, queryEntry: queryEntry, planRef: planRef, initialParameterValues: values, fromTempQueryDef: fromTempQueryDef, hasFixedCrosstabPivotIn: hasFixedCrosstabPivotIn, linkedSnapshotScope: linkedSnapshotScope, hasWhere: metadata.HasWhere, isRecordedMdbR109RecordCountShape: isRecordedMdbR109RecordCountShape, tempStore: tempStore);
+            recordset = new SelectRecordsetObject(database, plan, cursor, recordsetType, singleTableRowSelect, hasOrderBy, snapshotView, snapshotOverlay, options, database.Engine.NextSequence(), joinKeys, hasGroupBy, derivedSpec, name: resolvedName, pessimistic: pessimistic, queryEntry: queryEntry, planRef: planRef, initialParameterValues: values, fromTempQueryDef: fromTempQueryDef, hasFixedCrosstabPivotIn: hasFixedCrosstabPivotIn, linkedSnapshotScope: linkedSnapshotScope, hasWhere: metadata.HasWhere, isRecordedMdbR109RecordCountShape: isRecordedMdbR109RecordCountShape, tempStore: tempStore);
             if (recordsetType == 4)
             {
                 database.Workspace.Transactions.EndLazyBurst(recordset.PrimarySession.Cache);
@@ -498,15 +499,22 @@ internal static unsafe class SelectRoute
         {
             if (!adopted)
             {
-                cursor?.Dispose();
-                tempStore?.Dispose();
-                if (ownsPlan)
+                if (recordset is not null)
                 {
-                    plan.Dispose();
+                    recordset.CloseCursor();
                 }
-                linkedSnapshotScope?.Dispose();
-                snapshotOverlay?.Dispose();
-                snapshotView?.Dispose();
+                else
+                {
+                    cursor?.Dispose();
+                    tempStore?.Dispose();
+                    if (ownsPlan)
+                    {
+                        plan.Dispose();
+                    }
+                    linkedSnapshotScope?.Dispose();
+                    snapshotOverlay?.Dispose();
+                    snapshotView?.Dispose();
+                }
             }
         }
     }
@@ -719,6 +727,7 @@ internal static unsafe class SelectRoute
         IDisposable? linkedSnapshotScope = null;
         ISqlTempStore? tempStore = null;
         SelectCursor? cursor = null;
+        SelectRecordsetObject? recordset = null;
         bool adopted = false;
         try
         {
@@ -764,7 +773,7 @@ internal static unsafe class SelectRoute
                 cursor.MoveFirst();
             }
             var childSpec = new DerivedSourceSpec(source.TableName, source.SelectList, combinedWhere, combinedOrderBy, source.ParentSql, source.ProjectedColumns, trimmedSort.Length == 0 ? source.PkAscOrderColumn : null);
-            var recordset = new SelectRecordsetObject(database, plan, cursor, recordsetType, singleTableRowSelect, hasOrderBy, snapshotView, snapshotOverlay, options, database.Engine.NextSequence(), joinKeys: null, hasGroupBy, childSpec, isDerived: true, linkedSnapshotScope: linkedSnapshotScope, hasWhere: syntax.Where is not null, tempStore: tempStore);
+            recordset = new SelectRecordsetObject(database, plan, cursor, recordsetType, singleTableRowSelect, hasOrderBy, snapshotView, snapshotOverlay, options, database.Engine.NextSequence(), joinKeys: null, hasGroupBy, childSpec, isDerived: true, linkedSnapshotScope: linkedSnapshotScope, hasWhere: syntax.Where is not null, tempStore: tempStore);
             if (recordsetType == 4)
             {
                 database.Workspace.Transactions.EndLazyBurst(recordset.PrimarySession.Cache);
@@ -776,12 +785,19 @@ internal static unsafe class SelectRoute
         {
             if (!adopted)
             {
-                cursor?.Dispose();
-                tempStore?.Dispose();
-                plan.Dispose();
-                linkedSnapshotScope?.Dispose();
-                snapshotOverlay?.Dispose();
-                snapshotView?.Dispose();
+                if (recordset is not null)
+                {
+                    recordset.CloseCursor();
+                }
+                else
+                {
+                    cursor?.Dispose();
+                    tempStore?.Dispose();
+                    plan.Dispose();
+                    linkedSnapshotScope?.Dispose();
+                    snapshotOverlay?.Dispose();
+                    snapshotView?.Dispose();
+                }
             }
         }
     }
@@ -1841,26 +1857,13 @@ internal static unsafe class SelectRoute
             }
             else
             {
-                bool usePlanCache = scanDatabase.PlanCache is not null;
+                // Gate 4 M-2: delegate PreparedPlanCache.GetOrCompileTemplate directly to SelectCursor.OpenCore so
+                // Open-phase validations (3061 missing params, implicit aggregate params, union failures) run BEFORE
+                // compiling/admitting any template, and host-bound queries never double-compile.
+                bool usePlanCache = !derived && scanDatabase.PlanCache is not null && plan.HostContext is null;
                 SqlExecutionOptions execOptions = database.Session.CreateOnDemandExecutionOptions(usePlanCache: usePlanCache);
                 tempStore = execOptions.TempStore;
-                if (!derived && execOptions.PlanCache is { } planCache && plan.HostContext is null)
-                {
-                    long effectiveGen = plan.BoundSchemaGeneration > 0 ? plan.BoundSchemaGeneration : scanDatabase.SchemaGeneration;
-                    CompiledQueryTemplate template = planCache.GetOrCompileTemplate(
-                        plan,
-                        scanDatabase,
-                        kind,
-                        execOptions.WorkloadFamily,
-                        schemaGenerationOverride: effectiveGen > 0 ? effectiveGen : null);
-                    cursor = !template.Key.HasHostContext && !template.PhysicalPlan.HasHostBoundPrograms() && template.CursorKind == kind
-                        ? SelectCursor.Open(template, plan, scanDatabase, values, out failure, executionOptions: execOptions)
-                        : SelectCursor.Open(plan, scanDatabase, kind, values, execOptions, out failure, derived: false);
-                }
-                else
-                {
-                    cursor = SelectCursor.Open(plan, scanDatabase, kind, values, execOptions, out failure, derived: derived);
-                }
+                cursor = SelectCursor.Open(plan, scanDatabase, kind, values, execOptions, out failure, derived: derived);
             }
         }
         catch

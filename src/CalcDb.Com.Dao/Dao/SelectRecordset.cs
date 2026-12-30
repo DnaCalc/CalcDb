@@ -578,16 +578,6 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 }
             }
         }
-        if (selectFamily is SelectCloneFamily family)
-        {
-            _selectFamily = family;
-            family.Live.Add(this);
-        }
-        if (planRef is PlanRef sharedPlan)
-        {
-            _planRef = sharedPlan;
-            sharedPlan.AddRef();
-        }
         _tempStore = tempStore;
         _options = options;
         _joinKeys = joinKeys;
@@ -691,6 +681,17 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         database.AddRef(); // a recordset keeps its Database object alive
         CaptureNewlyPopulatedSnapshotRows(_selectOrdinal);
         CaptureSeeChangesRow(invalidateChild: false);
+        // Gate 4 m-1: attach clone-family & shared PlanRef ownership only once construction has succeeded.
+        if (selectFamily is SelectCloneFamily family)
+        {
+            _selectFamily = family;
+            family.Live.Add(this);
+        }
+        if (planRef is PlanRef sharedPlan)
+        {
+            _planRef = sharedPlan;
+            sharedPlan.AddRef();
+        }
     }
 
     public ulong OpenSequence { get; }
@@ -5183,6 +5184,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         }
         bool hasAccdbSnapshotOleColumn = false;
         bool canUseCursorBulkPath = !canUseFastBaseRowPath
+            && Plan.HostContext is null
             && !_isLazyUnorderedSnapshot
             && _snapshotRows is null
             && !Database.Sql.HasLinkedTargetSessions
@@ -5216,7 +5218,21 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                     int startOrdinal = _selectOrdinal < 0 ? 0 : _selectOrdinal;
                     if (buffer.TryGetWritableChunkSpan(remaining, colCount, out Span<NativeVariant> chunkSpan, out int maxChunkRows))
                     {
-                        bool batchOk = Cursor.ReadBatch(maxChunkRows, chunkSpan, out int batchRead, out _);
+                        int batchRead = 0;
+                        bool batchOk;
+                        try
+                        {
+                            batchOk = Cursor.ReadBatch(maxChunkRows, chunkSpan, out batchRead, out _);
+                        }
+                        catch
+                        {
+                            // Gate 4 M-1: commit any complete rows already written into chunkSpan so buffer.Dispose() frees them.
+                            if (batchRead > 0)
+                            {
+                                buffer.CommitWritableSpan(batchRead * colCount);
+                            }
+                            throw;
+                        }
                         if (batchRead > 0)
                         {
                             buffer.CommitWritableSpan(batchRead * colCount);
@@ -5227,6 +5243,29 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                             rows += batchRead;
                             cursorMoved = true;
                             _movedSinceOpen = true;
+                        }
+                        if (!batchOk && Cursor.FetchFailure is { } fetch)
+                        {
+                            // Gate 4 M-3: match AdvanceOneRowForGetRows — handle FetchFailure before mutating _selectOrdinal or calling CaptureSeeChangesRow.
+                            if (!IsMdb
+                                && !_isDerived
+                                && _queryEntry is null
+                                && _isSingleTableRowSelect
+                                && !Plan.IsUnion
+                                && RecordsetType == 4
+                                && rows > 0
+                                && !fetch.IsNotModelled
+                                && fetch.Phase == SqlPhase.Fetch
+                                && fetch.Number == 11)
+                            {
+                                _lostCurrentAfterWhereFailure = true;
+                                Engine.Record(Failure.Dao(3071, Source, DaoErrors.ExpressionTooComplex));
+                                break;
+                            }
+                            return CallResult.Fail(Failure.NotModelled("NotModelled.GetRowsFetchFailure", "GetRows met a WHERE fetch failure while advancing (not recorded)"));
+                        }
+                        if (batchRead > 0)
+                        {
                             _deletedCurrent = false;
                             _deletedCursorOrdinal = -1;
                             _deletedAddedRowIndex = -1;
@@ -5255,25 +5294,6 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                         }
                         if (!batchOk)
                         {
-                            if (Cursor.FetchFailure is { } fetch)
-                            {
-                                if (!IsMdb
-                                    && !_isDerived
-                                    && _queryEntry is null
-                                    && _isSingleTableRowSelect
-                                    && !Plan.IsUnion
-                                    && RecordsetType == 4
-                                    && rows > 0
-                                    && !fetch.IsNotModelled
-                                    && fetch.Phase == SqlPhase.Fetch
-                                    && fetch.Number == 11)
-                                {
-                                    _lostCurrentAfterWhereFailure = true;
-                                    Engine.Record(Failure.Dao(3071, Source, DaoErrors.ExpressionTooComplex));
-                                    break;
-                                }
-                                return CallResult.Fail(Failure.NotModelled("NotModelled.GetRowsFetchFailure", "GetRows met a WHERE fetch failure while advancing (not recorded)"));
-                            }
                             // TryReadCurrentRow failed on the current row (already cleared partial row, cursor still positioned here).
                             // Hand off seamlessly to the single-row error-mapping loop below.
                             bulkHitFallbackRowError = true;
@@ -5290,11 +5310,27 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                             bulkHitFallbackRowError = true;
                             break;
                         }
-                        if (hasAccdbSnapshotOleColumn)
+                        // Gate 4 M-1: clear any untransferred cells in rowSpan if normalization or AddRange throws.
+                        bool transferred = false;
+                        try
                         {
-                            NormalizeAccdbSnapshotEmptyOleArrays(rowSpan, 1, resultColumns);
+                            if (hasAccdbSnapshotOleColumn)
+                            {
+                                NormalizeAccdbSnapshotEmptyOleArrays(rowSpan, 1, resultColumns);
+                            }
+                            buffer.AddRange(rowSpan);
+                            transferred = true;
                         }
-                        buffer.AddRange(rowSpan);
+                        finally
+                        {
+                            if (!transferred)
+                            {
+                                for (int k = 0; k < colCount; k++)
+                                {
+                                    DaoFieldValueCodec.ClearVariant(ref rowSpan[k]);
+                                }
+                            }
+                        }
                         rows++;
                         cursorMoved = true;
                         if (!AdvanceOneRowForGetRows(rows, out bool reachedEnd, out Failure? advanceFailure))
@@ -5315,7 +5351,9 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                     ArrayPool<NativeVariant>.Shared.Return(boundaryRowBuf, clearArray: false);
                 }
             }
-            if (cursorMoved && !bulkHitFallbackRowError)
+            // Gate 4 M-3: refresh dbSeeChanges/_childRowToken even when stopping on bulkHitFallbackRowError,
+            // while skipping CaptureSeeChangesRow after _lostCurrentAfterWhereFailure (matching AdvanceOneRowForGetRows).
+            if (cursorMoved && !_lostCurrentAfterWhereFailure)
             {
                 CaptureSeeChangesRow();
             }
@@ -5643,48 +5681,72 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             {
                 return viewRefusal ?? CallResult.Fail(Failure.NotModelled(failure?.NotModelled ?? "NotModelled.QueryRecordsetClone", failure?.Message ?? "SELECT Clone cursor could not open"));
             }
-            if (_selectFamily is null)
+            SelectRecordsetObject? clone = null;
+            bool adoptedClone = false;
+            try
             {
-                _selectFamily = new SelectCloneFamily(this) { RowZeroBookmarked = _rowZeroBookmarked };
+                if (_selectFamily is null)
+                {
+                    _selectFamily = new SelectCloneFamily(this) { RowZeroBookmarked = _rowZeroBookmarked };
+                }
+                else if (_rowZeroBookmarked)
+                {
+                    _selectFamily.RowZeroBookmarked = true;
+                }
+                _planRef ??= new PlanRef();
+                if (_familyPopulatedHere || Cursor.Eof)
+                {
+                    _familyPopulatedHere = true;
+                    _selectFamily.FullyPopulated = true;
+                }
+                clone = new SelectRecordsetObject(
+                    Database,
+                    Plan,
+                    cloneCursor,
+                    RecordsetType,
+                    _isSingleTableRowSelect,
+                    _hasOrderBy,
+                    cloneView,
+                    cloneOverlay,
+                    _options,
+                    Database.Engine.NextSequence(),
+                    _joinKeys,
+                    HasGroupBy,
+                    _derivedSpec,
+                    isDerived: false,
+                    _name,
+                    _pessimistic,
+                    _queryEntry,
+                    _selectFamily,
+                    _planRef,
+                    linkedSnapshotScope: cloneLinkedScope,
+                    hasWhere: _hasWhere,
+                    tempStore: cloneTempStore);
+                if (RecordsetType == 2 && _selectFamily.FullyPopulated)
+                {
+                    clone.EnsureFamilyPopulation();
+                }
+                adoptedClone = true;
+                return Database.Adopt(clone);
             }
-            else if (_rowZeroBookmarked)
+            finally
             {
-                _selectFamily.RowZeroBookmarked = true;
+                if (!adoptedClone)
+                {
+                    if (clone is not null)
+                    {
+                        clone.CloseCursor();
+                    }
+                    else
+                    {
+                        cloneCursor.Dispose();
+                        cloneTempStore?.Dispose();
+                        cloneLinkedScope?.Dispose();
+                        cloneOverlay?.Dispose();
+                        cloneView?.Dispose();
+                    }
+                }
             }
-            _planRef ??= new PlanRef();
-            if (_familyPopulatedHere || Cursor.Eof)
-            {
-                _familyPopulatedHere = true;
-                _selectFamily.FullyPopulated = true;
-            }
-            var clone = new SelectRecordsetObject(
-                Database,
-                Plan,
-                cloneCursor,
-                RecordsetType,
-                _isSingleTableRowSelect,
-                _hasOrderBy,
-                cloneView,
-                cloneOverlay,
-                _options,
-                Database.Engine.NextSequence(),
-                _joinKeys,
-                HasGroupBy,
-                _derivedSpec,
-                isDerived: false,
-                _name,
-                _pessimistic,
-                _queryEntry,
-                _selectFamily,
-                _planRef,
-                linkedSnapshotScope: cloneLinkedScope,
-                hasWhere: _hasWhere,
-                tempStore: cloneTempStore);
-            if (RecordsetType == 2 && _selectFamily.FullyPopulated)
-            {
-                clone.EnsureFamilyPopulation();
-            }
-            return Database.Adopt(clone);
         }
         return CallResult.Fail(Failure.NotModelled("NotModelled.QueryRecordsetClone", "Clone on this SELECT query recordset shape, cursor type, options, database writability, or transaction depth (not recorded)"));
     }
@@ -8200,8 +8262,11 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             }
             if (guardNonBinaryByteArray)
             {
+                // Gate 4 B-3: under MDB non-Snapshot or ACCDB ForwardOnly, reject ANY non-Binary/non-OLE non-base
+                // column (Expression/Aggregate/Union) or Guid base column so a runtime VT_ARRAY|VT_UI1 can never
+                // bypass SelectFieldObject.ReadValue's NotModelled.SelectOleMdbCursorType / SelectByteArrayCursorType gates.
                 bool isBinaryOrOleBase = baseCol is { TypeCode: NativeTypes.Binary or NativeTypes.Ole };
-                if (!isBinaryOrOleBase && (c.FieldType is 9 or 11 or 15 or null || baseCol is { TypeCode: NativeTypes.Guid }))
+                if (!isBinaryOrOleBase && (c.Origin != ColumnOrigin.BaseColumn || baseCol is { TypeCode: NativeTypes.Guid }))
                 {
                     return false;
                 }

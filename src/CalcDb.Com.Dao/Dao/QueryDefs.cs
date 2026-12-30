@@ -934,8 +934,9 @@ internal sealed unsafe class QueryDefObject : DaoObject
                 }
                 else
                 {
-                    ReleasePlan();
-                    _planMade = false;
+                    // Gate 4 B-2: mark plan stale instead of clearing _planMade so the next Plan()/Parameters
+                    // call enters IsPlanStale, preserving caller parameter values and rebinding held ParameterObjects.
+                    _planGeneration = -1;
                     result = SelectRoute.Open(Database, _rawSql, type, options.Value, openValues, fromTempQueryDef: _mode == QueryDefMode.Temporary);
                 }
             }
@@ -988,8 +989,9 @@ internal sealed unsafe class QueryDefObject : DaoObject
                 }
                 else
                 {
-                    ReleasePlan();
-                    _planMade = false;
+                    // Gate 4 B-2: mark plan stale instead of clearing _planMade so the next Plan()/Parameters
+                    // call enters IsPlanStale, preserving caller parameter values and rebinding held ParameterObjects.
+                    _planGeneration = -1;
                     result = QueryDefinitionCompiler.RenderSql(_query!).Text is { } refreshedText
                         ? SelectRoute.Open(Database, refreshedText, type, options.Value, openValues, name: _query!.Name, queryEntry: _query!.Entry, allowRecordedDaoBigIntParameters: allowRecordedDaoBigIntParameters)
                         : Database.OpenSaved(_query!, type, options.Value);

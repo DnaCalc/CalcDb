@@ -399,6 +399,8 @@ internal sealed unsafe class DatabaseObject : DaoObject
 
     private void ClearSameWorkspacePendingDeferredCatalogCaches()
     {
+        _session.ExpressionPrograms.InvalidateSchema();
+        _session.PlanCache.InvalidateSchema();
         ClearPendingDeferredCatalogCache();
         foreach (DatabaseObject peer in Engine.Sessions)
         {

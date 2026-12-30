@@ -30,7 +30,7 @@ namespace CalcDb.Com.Tests;
 /// <item><b>Perf-4 (<c>ReadBatch</c> / <c>TryReadCurrentRow</c>):</b> Bulk <see cref="SelectCursor.ReadBatch"/> +
 /// chunk-boundary <see cref="SelectCursor.TryReadCurrentRow"/> wired into <c>SelectRecordset.GetRows</c> with
 /// multi-type parity (<c>Long</c>, <c>Double</c>, <c>Currency</c>, <c>Date</c>, <c>Text</c>, <c>Null</c>,
-/// <c>Decimal</c>, <c>Binary</c>, <c>Guid</c>, empty <c>OLE</c>), partial-row error cleanup (zero BSTR leaks),
+/// <c>Decimal</c>, <c>Binary</c>, <c>Guid</c>, <c>OLE</c>), partial-row error cleanup (zero BSTR leaks),
 /// covering-index scans, and <c>CUR-POP</c> snapshot isolation preserved.</item>
 /// </list>
 /// </summary>
@@ -81,15 +81,67 @@ public sealed unsafe class Wave224DaoPerf6Perf7Tests : ComManagedTestBase
             // TempStore must be disposed after Close so subsequent registration throws ObjectDisposedException.
             Assert.Throws<ObjectDisposedException>(() => lazyStore.RegisterFile("post-close-check"));
 
-            // Open-failure path (missing parameter -> DAO 3061): LazySqlTempStore must STILL be disposed immediately!
+            // Open-failure path (missing parameter -> DAO 3061): LazySqlTempStore must STILL be disposed immediately,
+            // and PlanCache MUST NOT be populated by an Open-phase failure (Gate 4 M-2)!
             observed.Clear();
+            int cacheCountBeforeFail = db.Session.PlanCache.Count;
             CallResult failedOpen = Method(db, "OpenRecordset", "PARAMETERS pCat Long; SELECT ID FROM Items WHERE Cat = pCat", DbOpenSnapshot);
             Assert.NotNull(failedOpen.Failure);
             Assert.Equal(3061, failedOpen.Failure!.Number);
+            Assert.Equal(cacheCountBeforeFail, db.Session.PlanCache.Count);
             Assert.Single(observed);
             LazySqlTempStore failedStore = Assert.IsType<LazySqlTempStore>(observed[0].TempStore);
             Assert.False(failedStore.IsMaterialized);
             Assert.Throws<ObjectDisposedException>(() => failedStore.RegisterFile("post-fail-check"));
+        }
+        finally
+        {
+            db.Session.OnExecutionOptionsCreatedForTest = null;
+            Ok(Method(db, "Close"));
+        }
+    }
+
+    [Fact]
+    public void Perf6_Requery_and_Clone_dispose_and_replace_LazySqlTempStore_cleanly()
+    {
+        string path = TempPath(".accdb");
+        DatabaseObject db = CreateDaoDatabase(path, DbVersion120);
+        try
+        {
+            Ok(Method(db, "Execute", "CREATE TABLE T (ID LONG CONSTRAINT PK_T PRIMARY KEY, V LONG)", DbFailOnError));
+            Ok(Method(db, "Execute", "INSERT INTO T VALUES (1, 10)", DbFailOnError));
+            Ok(Method(db, "Execute", "INSERT INTO T VALUES (2, 20)", DbFailOnError));
+
+            List<LazySqlTempStore> stores = [];
+            db.Session.OnExecutionOptionsCreatedForTest = opts =>
+            {
+                if (opts.TempStore is LazySqlTempStore lazy)
+                {
+                    stores.Add(lazy);
+                }
+            };
+
+            SelectRecordsetObject rs = Recover<SelectRecordsetObject>(Ok(Method(db, "OpenRecordset", "SELECT ID, V FROM T ORDER BY ID", DbOpenDynaset)));
+            Assert.Single(stores);
+            LazySqlTempStore storeOpen = stores[0];
+
+            // Clone allocates its own LazySqlTempStore and disposes it independently when the clone closes.
+            SelectRecordsetObject clone = Recover<SelectRecordsetObject>(Ok(Method(rs, "Clone")));
+            Assert.Equal(2, stores.Count);
+            LazySqlTempStore storeClone = stores[1];
+            Assert.NotSame(storeOpen, storeClone);
+
+            Ok(Method(clone, "Close"));
+            Assert.Throws<ObjectDisposedException>(() => storeClone.RegisterFile("post-clone-close"));
+
+            // Requery replaces and disposes the prior LazySqlTempStore immediately.
+            Ok(Method(rs, "Requery"));
+            Assert.Equal(3, stores.Count);
+            LazySqlTempStore storeAfterRequery = stores[2];
+            Assert.Throws<ObjectDisposedException>(() => storeOpen.RegisterFile("post-requery"));
+
+            Ok(Method(rs, "Close"));
+            Assert.Throws<ObjectDisposedException>(() => storeAfterRequery.RegisterFile("post-rs-close"));
         }
         finally
         {
@@ -363,6 +415,66 @@ public sealed unsafe class Wave224DaoPerf6Perf7Tests : ComManagedTestBase
         }
     }
 
+    [Fact]
+    public void Perf7_Deferred_DAO_DDL_invalidates_PlanCache_and_QueryDef_final_release_preserves_open_recordset()
+    {
+        string path = TempPath(".accdb");
+        DatabaseObject seedDb = CreateDaoDatabase(path, DbVersion120);
+        Ok(Method(seedDb, "Close"));
+        DBEngineObject eng = CreateDaoEngine(fresh: true);
+        DatabaseObject db = OpenDaoPath(path, exclusive: false, readOnly: false, engine: eng);
+        try
+        {
+            Ok(Method(db, "Execute", "CREATE TABLE DefT (ID LONG CONSTRAINT PK_DefT PRIMARY KEY, A LONG, B LONG)", DbFailOnError));
+            Ok(Method(db, "Execute", "INSERT INTO DefT VALUES (1, 10, 100)", DbFailOnError));
+
+            PreparedPlanCache cache = db.Session.PlanCache;
+
+            // Populate PlanCache with SELECT * FROM DefT.
+            SelectRecordsetObject rs0 = Recover<SelectRecordsetObject>(Ok(Method(db, "OpenRecordset", "SELECT * FROM DefT ORDER BY ID", DbOpenSnapshot)));
+            Assert.Equal(3, rs0.Cursor.Columns.Count);
+            Ok(Method(rs0, "Close"));
+            Assert.True(cache.Count >= 1);
+
+            // Gate 4 B-1: Deferred DAO TableDef.Fields.Delete must invalidate PlanCache so next SELECT * sees 2 columns!
+            long genBeforeDeleteField = cache.CurrentSchemaGeneration;
+            DispatchObject tdefs = Recover<DispatchObject>(Ok(Get(db, "TableDefs")));
+            DispatchObject tdef = Item(tdefs, "DefT");
+            DispatchObject tdefFields = Recover<DispatchObject>(Ok(Get(tdef, "Fields")));
+            Ok(Method(tdefFields, "Delete", "B"));
+            Assert.True(cache.CurrentSchemaGeneration > genBeforeDeleteField);
+            Assert.Equal(0, cache.Count);
+
+            SelectRecordsetObject rs1 = Recover<SelectRecordsetObject>(Ok(Method(db, "OpenRecordset", "SELECT * FROM DefT ORDER BY ID", DbOpenSnapshot)));
+            Assert.Equal(2, rs1.Cursor.Columns.Count);
+            Ok(Method(rs1, "Close"));
+
+            // QueryDef final release while a recordset opened from it is STILL open must keep Plan alive until rs closes!
+            CallResult qdfRes = Method(db, "CreateQueryDef", "", "PARAMETERS pId Long; SELECT ID, A FROM DefT WHERE ID = pId");
+            Assert.Null(qdfRes.Failure);
+            nint qdfDisp = TakeDispatchOwned(qdfRes);
+            QueryDefObject tempQdf = ComObject.Recover<QueryDefObject>(qdfDisp);
+            nint paramsDisp = TakeDispatchOwned(Ok(Get(tempQdf, "Parameters")));
+            DispatchObject qParams = ComObject.Recover<DispatchObject>(paramsDisp);
+            nint p0Disp = TakeDispatchOwned(Ok(Get(qParams, "Item", 0)));
+            DispatchObject p0 = ComObject.Recover<DispatchObject>(p0Disp);
+            Ok(Put(p0, "Value", 1));
+            SelectRecordsetObject openRs = Recover<SelectRecordsetObject>(Ok(Method(tempQdf, "OpenRecordset", DbOpenSnapshot)));
+            // Release all COM references to p0, qParams, and tempQdf so OnFinalRelease -> ResetPlan runs while openRs is alive.
+            Marshal.Release(p0Disp);
+            Marshal.Release(paramsDisp);
+            Marshal.Release(qdfDisp);
+            Assert.True(tempQdf.IsReleased);
+            // openRs must STILL read cleanly from its ref-counted BoundSelect!
+            Assert.Equal(10, Int32Value(Ok(Get(openRs, "Collect", "A"))));
+            Ok(Method(openRs, "Close"));
+        }
+        finally
+        {
+            Ok(Method(db, "Close"));
+        }
+    }
+
     // =========================================================================
     // 3. Perf-4: SelectCursor.ReadBatch / TryReadCurrentRow in DAO GetRows
     // =========================================================================
@@ -602,6 +714,24 @@ public sealed unsafe class Wave224DaoPerf6Perf7Tests : ComManagedTestBase
         {
             Ok(Method(cn, "Close"));
         }
+    }
+
+    private static nint TakeDispatchOwned(CallResult result)
+    {
+        Assert.Null(result.Failure);
+        if (result.HasScalar)
+        {
+            Assert.Equal((ushort)VarType.Dispatch, result.Scalar.Vt);
+            Assert.NotEqual(0, result.Scalar.Pointer);
+            return result.Scalar.Pointer;
+        }
+        Assert.NotNull(result.Value);
+        using OwnedVariant owned = result.Value!;
+        NativeVariant transferred = default;
+        owned.TransferTo(&transferred);
+        Assert.Equal((ushort)VarType.Dispatch, transferred.Vt);
+        Assert.NotEqual(0, transferred.Pointer);
+        return transferred.Pointer;
     }
 
     private static OwnedVariant TakeArray(CallResult result)

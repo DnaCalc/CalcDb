@@ -99,9 +99,10 @@ internal unsafe struct DaoGetRowsBuffer : IDisposable
 
     /// <summary>
     /// Append a contiguous slice of owned <see cref="NativeVariant"/> cells into the chunked staging buffer,
-    /// transferring ownership without copying BSTR/SAFEARRAY payloads (Perf-4).
+    /// transferring ownership without copying BSTR/SAFEARRAY payloads and zeroing each transferred cell in
+    /// <paramref name="cells"/> so an exception partway through never leaks or double-frees (Perf-4, Gate 4 M-1).
     /// </summary>
-    public void AddRange(ReadOnlySpan<NativeVariant> cells)
+    public void AddRange(Span<NativeVariant> cells)
     {
         int offset = 0;
         while (offset < cells.Length)
@@ -111,7 +112,9 @@ internal unsafe struct DaoGetRowsBuffer : IDisposable
                 GrowChunk();
             }
             int take = Math.Min(cells.Length - offset, ChunkCells - _currentChunkOffset);
-            cells.Slice(offset, take).CopyTo(_currentChunk.AsSpan(_currentChunkOffset, take));
+            Span<NativeVariant> slice = cells.Slice(offset, take);
+            slice.CopyTo(_currentChunk.AsSpan(_currentChunkOffset, take));
+            slice.Clear();
             _currentChunkOffset += take;
             _count += take;
             offset += take;
