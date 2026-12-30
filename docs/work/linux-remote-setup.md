@@ -1,7 +1,8 @@
 # Linux Remote Environment & Dual-Repo Setup (`CalcDb` + `RoslynSkills`)
 
 **Date:** 2026-12-30  
-**Scope:** Operational setup for Antigravity Remote Linux (Ubuntu 24.04 x64) sessions running cross-platform `CalcDb` `.NET 11` work (e.g., `W-14B`) alongside live `DNAKode/RoslynSkills` improvements on Linux.
+**VM Profile Measured:** Ubuntu 24.04.5 LTS x64 · **4 vCPUs · 15 GiB RAM (14 GiB available) · 8 GiB swap · 80 GiB free overlay disk**  
+**Scope:** Operational setup for Antigravity Remote Linux sessions running cross-platform `CalcDb` `.NET 11` work (e.g., `W-14B`) alongside live `DNAKode/RoslynSkills` improvements on Linux.
 
 ---
 
@@ -14,36 +15,45 @@ Attach both GitHub repositories to the Antigravity project's resources so the sc
 | `DnaCalc/CalcDb` | `/home/antigravity/DnaCalc/CalcDb` | Integration checkout on `master` (or topic branch per slice/handoff rules) |
 | `DNAKode/RoslynSkills` | `/home/antigravity/DNAKode/RoslynSkills` | Edits directly on `main` (per `AGENTS.md`: fix RoslynSkills issues upstream, never work around them in CalcDb) |
 
-> **Default CWD note:** With two repositories attached, new sessions start in `/home/antigravity` instead of `/home/antigravity/DnaCalc/CalcDb`. Always pass explicit paths (`-C`, `--project`, `workspace_path`) or target directories when running commands.
+> **Default CWD & scoped-token notes:**
+> - With two repositories attached, new sessions start in `/home/antigravity` instead of `/home/antigravity/DnaCalc/CalcDb`. Always pass explicit paths (`-C`, `--project`, `workspace_path`) when running commands.
+> - A VM's scoped GitHub token is minted for the repositories attached when that VM starts (and granted to the Antigravity GitHub App installation). If `DNAKode/RoslynSkills` is attached mid-session, pushing to it requires a fresh session (and confirming `DNAKode/RoslynSkills` is enabled in the Antigravity GitHub App permissions if `403` persists).
 
 ---
 
-## 2. Key Linux / `.NET 11` Findings (Why `env-setup.sh` Is Structured This Way)
+## 2. Key Linux / `.NET 11` Findings & Performance Tuning
 
 1. **Base VM lacks `.NET 11` SDK and `pwsh`:**
    - The Ubuntu 24.04 remote base image ships only `.NET 8.0.134` and `.NET 10.0.115` under `/usr/lib/dotnet` (`DOTNET_ROOT=/usr/lib/dotnet`) and has no `pwsh`.
    - `CalcDb` pins SDK `11.0.100` in [global.json](../../global.json) and targets `<TargetFramework>net11.0</TargetFramework>` in [Directory.Build.props](../../Directory.Build.props). Any `dotnet` invocation whose CWD is inside `CalcDb` fails with exit code `155` until `.NET 11` SDK is installed and first on `PATH`.
 2. **Self-contained `$HOME/.dotnet` (`.NET 11` SDK + `.NET 10` runtime, zero `sudo`):**
-   - `dotnet-install.sh --channel 11.0 --install-dir "$HOME/.dotnet"` installs `.NET 11.0.101` SDK without needing root access.
-   - `dotnet-install.sh --channel 10.0 --runtime dotnet --install-dir "$HOME/.dotnet"` provides the `net10.0` shared runtime so `RoslynSkills` (`net10.0`) binaries and test hosts can run under `DOTNET_ROOT=$HOME/.dotnet`.
-3. **Critical `MSBuildLocator` fix (`DOTNET_ROLL_FORWARD=LatestMajor`):**
+   - `dotnet-install.sh --channel 11.0 --install-dir "$HOME/.dotnet"` installs `.NET 11.0.101` SDK without root access.
+   - `dotnet-install.sh --channel 10.0 --runtime dotnet --install-dir "$HOME/.dotnet"` provides the `net10.0` shared runtime alongside `.NET 11` under `DOTNET_ROOT=$HOME/.dotnet`.
+3. **Critical `MSBuildLocator` fix (`RollForward=LatestMajor`):**
    - `RoslynSkills.McpServer`, `RoslynSkills.WorkspaceHost`, and `RoslynSkills.Cli` target `net10.0`.
-   - On Linux, `Microsoft.Build.Locator.MSBuildLocator.QueryVisualStudioInstances()` (called in `RoslynSkills.Core/Commands/WorkspaceSemanticLoader.cs`) filters out .NET SDKs whose major version is greater than `Environment.Version.Major`. When `WorkspaceHost` runs on `.NET 10`, it ignores the `.NET 11.0.101` SDK and fails with:
-     `MSBuild locator registration failed: No instances of MSBuild could be detected.`
-   - Scoping `DOTNET_ROLL_FORWARD=LatestMajor` to `roslyn-mcp`, `roscli`, and the `mcp_config.json` `env` block rolls `RoslynSkills` onto the `.NET 11` runtime so `MSBuildLocator` discovers `.NET 11.0.101` SDK natively and loads `CalcDb` `net11.0` solutions cleanly — without polluting `CalcDb`'s own shell environment.
-   - When running `dotnet test` inside `/home/antigravity/DNAKode/RoslynSkills` on this VM, also prefix `DOTNET_ROLL_FORWARD=LatestMajor` so `WorkspaceHost` / in-process `MSBuildLocator` tests discover the `.NET 11` SDK (or fix `RoslynSkills` upstream to add `<RollForward>LatestMajor</RollForward>` / explicit SDK fallback).
-4. **Non-interactive `run_command` shells & symlinks:**
-   - Ubuntu's default `~/.bashrc` has an early-return guard (`case $- in *i*) ;; *) return;; esac`) that skips `PATH` exports in non-interactive shells. `env-setup.sh` strips that guard and appends `DOTNET_ROOT` and `PATH` idempotently to both `~/.bashrc` and `~/.profile`.
-   - Symlinking `dotnet`, `pwsh`, `roscli`, `roslyn-mcp`, and `roslyn-rebuild` into `~/.local/bin` (and best-effort `/usr/local/bin` when passwordless `sudo` is available) ensures non-login subshells also find them.
-5. **MCP server attachment timing (`this session` vs `new session`):**
-   - Antigravity discovers MCP servers (`call_mcp_tool` -> `roslynskills`) only at **conversation start** (after `env-setup.sh` finishes before Turn 1).
-   - If a session is configured mid-flight (without restarting), `dotnet`, `pwsh`, `roscli`, and `roslyn-rebuild` are immediately usable, and `roscli` talks to the exact same warm `WorkspaceHost` daemon (`~11 ms` search, `~1.5 s` semantic diagnostics on `CalcDb.Sql.slnf`). Starting a new session picks up `~/.gemini/config/mcp_config.json` and `~/.gemini/antigravity/mcp_config.json` automatically before Turn 1.
+   - On Linux, `Microsoft.Build.Locator.MSBuildLocator.QueryVisualStudioInstances()` (called in `RoslynSkills.Core/Commands/WorkspaceSemanticLoader.cs`) filters out .NET SDKs whose major version is greater than `Environment.Version.Major`. Without rolling forward onto `.NET 11`, `WorkspaceHost` ignores `.NET 11.0.101` and fails with `MSBuild locator registration failed: No instances of MSBuild could be detected.`
+   - Upstream fix in `DNAKode/RoslynSkills` (`Directory.Build.props`): `<RollForward Condition="'$(RollForward)' == ''">LatestMajor</RollForward>` on `RoslynSkills.*` projects (plus filtering order-dependent `"auto_restore:"` entries in `DaemonEnvelopeParityTests.cs`). `env-setup.sh` also keeps `DOTNET_ROLL_FORWARD=LatestMajor` scoped to `roslyn-mcp`, `roscli`, and `mcp_config.json` as belt-and-suspenders (without polluting `CalcDb`'s own shell environment).
+4. **Linux `inotify` watch limits (default `max_user_instances=128`):**
+   - Default `fs.inotify.max_user_instances=128` can be exhausted by long-lived `RoslynSkills.WorkspaceHost` `FileSystemWatcher` instances alongside parallel `dotnet test` / xUnit hosts.
+   - `env-setup.sh` raises `fs.inotify.max_user_instances=1024` and `fs.inotify.max_user_watches=524288` (best-effort via passwordless `sudo sysctl`).
+5. **ReadyToRun (`PublishReadyToRun=true`) + 4-vCPU / 15 GiB daemon tuning:**
+   - Publishing `RoslynSkills` with `-r linux-x64 --no-self-contained -p:PublishReadyToRun=true` cut cold `CalcDb.Sql.slnf` load from **`47.26 s` → `28.09 s`** (-41%) and warm `roslyn_search` from **`11.9 ms` → `7.1 ms`** (`6 ms` server-side).
+   - `mcp_config.json`, `roslyn-mcp`, and `roscli` set:
+     - `DOTNET_GCServer=0` (Workstation GC keeps steady-state Roslyn daemon RSS ~30–40% smaller on 15 GiB RAM)
+     - `ROSLYNSKILLS_MAX_DAEMON_HOSTS=3` (down from default `8`, cleanly fitting `CalcDb.Sql.slnf` + `CalcDb.Isam.slnf` + `RoslynSkills.slnx`)
+     - `ROSLYNSKILLS_DAEMON_IDLE_TIMEOUT_MINUTES=60` (up from default `30`, avoiding cold reloads across pauses/reviews)
+   - `~/.bashrc` and `~/.profile` strip Ubuntu's non-interactive early-return guard and export `DOTNET_ROOT`, `DOTNET_CLI_TELEMETRY_OPTOUT=1`, `DOTNET_NOLOGO=1`, `DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1`, and `PATH`.
+6. **Pre-restoring `CalcDb.Sql.slnf` and `CalcDb.Isam.slnf`:**
+   - Running `dotnet restore` for both cross-platform solution filters inside `env-setup.sh` warms `~/.nuget/packages` and generates `obj/project.assets.json` before Turn 1 (preventing `WorkspaceAutoRestore` stalls on the first MCP call and allowing `dotnet build --no-restore` / `dotnet test --no-restore` immediately).
+   - Never start a background Roslyn daemon inside `env-setup.sh` (provisioning teardown can terminate background processes and leave stale sockets).
+7. **MCP attachment timing (`this session` vs `new session`):**
+   - Antigravity discovers MCP servers (`call_mcp_tool` → `roslynskills`) only at **conversation start** (after `env-setup.sh` completes before Turn 1). If configured mid-session, `roscli` talks to the exact same warm `WorkspaceHost` daemon until a new session is started.
 
 ---
 
 ## 3. Authoritative `/home/antigravity/env-setup.sh`
 
-Save this idempotent script as `/home/antigravity/env-setup.sh` (Antigravity persists it to the project's remote environment configuration at turn end so every fresh VM runs it automatically):
+Save this idempotent script as `/home/antigravity/env-setup.sh` (persisted automatically to the project's remote environment configuration at turn end):
 
 ```bash
 #!/usr/bin/env bash
@@ -85,6 +95,8 @@ fi
 ln -sfn "$DOTNET_DIR/dotnet" "$LOCAL_BIN/dotnet"
 export DOTNET_ROOT="$DOTNET_DIR"
 export DOTNET_CLI_TELEMETRY_OPTOUT=1
+export DOTNET_NOLOGO=1
+export DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1
 export PATH="$DOTNET_DIR:$DOTNET_DIR/tools:$LOCAL_BIN:$ROSLYN_ROOT/bin:$PATH"
 
 # 2. Install PowerShell 7 (pwsh) portable Linux x64 release (no sudo required)
@@ -101,7 +113,12 @@ if [ ! -x "$PWSH_DIR/pwsh" ]; then
 fi
 ln -sfn "$PWSH_DIR/pwsh" "$LOCAL_BIN/pwsh"
 
-# 3. Build & install RoslynSkills MCP Server + WorkspaceHost + CLI engine
+# 3. Raise Linux inotify limits (default max_user_instances=128 can be exhausted by FileSystemWatcher + xUnit)
+if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+  sudo sysctl -w fs.inotify.max_user_instances=1024 fs.inotify.max_user_watches=524288 >/dev/null 2>&1 || true
+fi
+
+# 4. Build & install RoslynSkills MCP Server + WorkspaceHost + CLI engine (ReadyToRun for fast Linux startup)
 # Prefer the project-mounted repo (/home/antigravity/DNAKode/RoslynSkills); fall back to ~/RoslynSkills.
 if [ -d "$HOME/DNAKode/RoslynSkills/.git" ]; then
   ROSLYN_SRC="$HOME/DNAKode/RoslynSkills"
@@ -119,19 +136,22 @@ if [ ! -f "$ROSLYN_ROOT/engine/RoslynSkills.McpServer.dll" ] \
   (
     cd "$ROSLYN_SRC"
     "$DOTNET_DIR/dotnet" publish src/RoslynSkills.McpServer/RoslynSkills.McpServer.csproj \
-      -c Release -o "$ROSLYN_ROOT/engine"
+      -c Release -r linux-x64 --no-self-contained -p:PublishReadyToRun=true -o "$ROSLYN_ROOT/engine"
     "$DOTNET_DIR/dotnet" publish src/RoslynSkills.WorkspaceHost/RoslynSkills.WorkspaceHost.csproj \
-      -c Release -o "$ROSLYN_ROOT/engine"
+      -c Release -r linux-x64 --no-self-contained -p:PublishReadyToRun=true -o "$ROSLYN_ROOT/engine"
     "$DOTNET_DIR/dotnet" publish src/RoslynSkills.Cli/RoslynSkills.Cli.csproj \
-      -c Release -o "$ROSLYN_ROOT/engine"
+      -c Release -r linux-x64 --no-self-contained -p:PublishReadyToRun=true -o "$ROSLYN_ROOT/engine"
   )
 fi
 
-# Roll RoslynSkills (net10.0) onto the .NET 11 runtime so MSBuildLocator discovers the .NET 11 SDK
+# Wrappers tune RoslynSkills for 4-vCPU / 15 GiB Linux VM (Workstation GC, max 3 daemons, 60m idle timeout)
 cat > "$ROSLYN_ROOT/bin/roslyn-mcp" <<'EOF'
 #!/usr/bin/env bash
 export DOTNET_ROOT="$HOME/.dotnet"
 export DOTNET_ROLL_FORWARD="LatestMajor"
+export DOTNET_GCServer="0"
+export ROSLYNSKILLS_MAX_DAEMON_HOSTS="3"
+export ROSLYNSKILLS_DAEMON_IDLE_TIMEOUT_MINUTES="60"
 export PATH="$HOME/.dotnet:$HOME/.dotnet/tools:$HOME/.local/bin:$PATH"
 exec "$HOME/.dotnet/dotnet" "$HOME/.local/share/RoslynSkills/engine/RoslynSkills.McpServer.dll" --mode slim "$@"
 EOF
@@ -140,6 +160,9 @@ cat > "$ROSLYN_ROOT/bin/roscli" <<'EOF'
 #!/usr/bin/env bash
 export DOTNET_ROOT="$HOME/.dotnet"
 export DOTNET_ROLL_FORWARD="LatestMajor"
+export DOTNET_GCServer="0"
+export ROSLYNSKILLS_MAX_DAEMON_HOSTS="3"
+export ROSLYNSKILLS_DAEMON_IDLE_TIMEOUT_MINUTES="60"
 export PATH="$HOME/.dotnet:$HOME/.dotnet/tools:$HOME/.local/bin:$PATH"
 exec "$HOME/.dotnet/dotnet" "$HOME/.local/share/RoslynSkills/engine/RoslynSkills.Cli.dll" "$@"
 EOF
@@ -158,18 +181,19 @@ else
   exit 1
 fi
 export DOTNET_ROOT="$DOTNET_DIR"
+export DOTNET_NOLOGO=1
 export PATH="$DOTNET_DIR:$DOTNET_DIR/tools:$HOME/.local/bin:$ROSLYN_ROOT/bin:$PATH"
 "$ROSLYN_ROOT/bin/roscli" daemon.stop --all >/dev/null 2>&1 || true
 (
   cd "$ROSLYN_SRC"
   "$DOTNET_DIR/dotnet" publish src/RoslynSkills.McpServer/RoslynSkills.McpServer.csproj \
-    -c Release -o "$ROSLYN_ROOT/engine" --verbosity minimal
+    -c Release -r linux-x64 --no-self-contained -p:PublishReadyToRun=true -o "$ROSLYN_ROOT/engine" --verbosity minimal
   "$DOTNET_DIR/dotnet" publish src/RoslynSkills.WorkspaceHost/RoslynSkills.WorkspaceHost.csproj \
-    -c Release -o "$ROSLYN_ROOT/engine" --verbosity minimal
+    -c Release -r linux-x64 --no-self-contained -p:PublishReadyToRun=true -o "$ROSLYN_ROOT/engine" --verbosity minimal
   "$DOTNET_DIR/dotnet" publish src/RoslynSkills.Cli/RoslynSkills.Cli.csproj \
-    -c Release -o "$ROSLYN_ROOT/engine" --verbosity minimal
+    -c Release -r linux-x64 --no-self-contained -p:PublishReadyToRun=true -o "$ROSLYN_ROOT/engine" --verbosity minimal
 )
-echo "Rebuilt RoslynSkills engine from $ROSLYN_SRC"
+echo "Rebuilt RoslynSkills engine (ReadyToRun) from $ROSLYN_SRC"
 "$ROSLYN_ROOT/bin/roscli" --version
 EOF
 
@@ -187,7 +211,7 @@ if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
   sudo ln -sfn "$ROSLYN_ROOT/bin/roslyn-rebuild" /usr/local/bin/roslyn-rebuild
 fi
 
-# 4. Register RoslynSkills MCP in BOTH Antigravity MCP config paths with explicit .NET 11 env
+# 5. Register RoslynSkills MCP in BOTH Antigravity MCP config paths with tuned .NET 11 / Linux env
 MCP_PATH="$DOTNET_DIR:$DOTNET_DIR/tools:$LOCAL_BIN:$ROSLYN_ROOT/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 for CFG in "$HOME/.gemini/config/mcp_config.json" "$HOME/.gemini/antigravity/mcp_config.json"; do
   mkdir -p "$(dirname "$CFG")"
@@ -207,6 +231,9 @@ data.setdefault("mcpServers", {})["roslynskills"] = {
     "env": {
         "DOTNET_ROOT": dotnet_root,
         "DOTNET_ROLL_FORWARD": "LatestMajor",
+        "DOTNET_GCServer": "0",
+        "ROSLYNSKILLS_MAX_DAEMON_HOSTS": "3",
+        "ROSLYNSKILLS_DAEMON_IDLE_TIMEOUT_MINUTES": "60",
         "PATH": mcp_path,
     },
 }
@@ -216,17 +243,33 @@ with open(cfg_path, "w", encoding="utf-8") as f:
 PY
 done
 
-# 5. Persist DOTNET_ROOT and PATH in ~/.bashrc (for non-interactive shells) and ~/.profile
+# 6. Persist DOTNET_* and PATH in ~/.bashrc (for non-interactive shells) and ~/.profile
 sed -i '/case \$- in/,/esac/d' "$HOME/.bashrc" 2>/dev/null || true
-ENV_LINE_ROOT='export DOTNET_ROOT="$HOME/.dotnet"'
-ENV_LINE_PATH='export PATH="$HOME/.dotnet:$HOME/.dotnet/tools:$HOME/.local/bin:$HOME/.local/share/RoslynSkills/bin:$PATH"'
+ENV_LINES=(
+  'export DOTNET_ROOT="$HOME/.dotnet"'
+  'export DOTNET_CLI_TELEMETRY_OPTOUT=1'
+  'export DOTNET_NOLOGO=1'
+  'export DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1'
+  'export PATH="$HOME/.dotnet:$HOME/.dotnet/tools:$HOME/.local/bin:$HOME/.local/share/RoslynSkills/bin:$PATH"'
+)
 for RC in "$HOME/.bashrc" "$HOME/.profile"; do
   touch "$RC"
-  grep -qxF "$ENV_LINE_ROOT" "$RC" || echo "$ENV_LINE_ROOT" >> "$RC"
-  grep -qxF "$ENV_LINE_PATH" "$RC" || echo "$ENV_LINE_PATH" >> "$RC"
+  for LINE in "${ENV_LINES[@]}"; do
+    grep -qxF "$LINE" "$RC" || echo "$LINE" >> "$RC"
+  done
 done
 
-# 6. Smoke-check installed tools + live 15-tool MCP stdio handshake
+# 7. Pre-restore CalcDb cross-platform solution filters so Turn 1 starts with warm NuGet & project.assets.json
+CALCDB_DIR="$HOME/DnaCalc/CalcDb"
+if [ -d "$CALCDB_DIR" ]; then
+  for SLNF in CalcDb.Sql.slnf CalcDb.Isam.slnf; do
+    if [ -f "$CALCDB_DIR/$SLNF" ]; then
+      "$DOTNET_DIR/dotnet" restore "$CALCDB_DIR/$SLNF" --nologo -v q
+    fi
+  done
+fi
+
+# 8. Smoke-check installed tools + live 15-tool MCP stdio handshake
 "$DOTNET_DIR/dotnet" --list-sdks
 "$LOCAL_BIN/pwsh" --version
 "$LOCAL_BIN/roscli" --version
@@ -237,6 +280,9 @@ dotnet_bin, dll_path, dotnet_root, mcp_path = sys.argv[1:5]
 env = os.environ.copy()
 env["DOTNET_ROOT"] = dotnet_root
 env["DOTNET_ROLL_FORWARD"] = "LatestMajor"
+env["DOTNET_GCServer"] = "0"
+env["ROSLYNSKILLS_MAX_DAEMON_HOSTS"] = "3"
+env["ROSLYNSKILLS_DAEMON_IDLE_TIMEOUT_MINUTES"] = "60"
 env["PATH"] = mcp_path
 p = subprocess.Popen(
     [dotnet_bin, dll_path, "--mode", "slim"],
@@ -266,33 +312,29 @@ PY
 
 ---
 
-## 4. Iterating on `DNAKode/RoslynSkills` on Linux
+## 4. High-Performance C# / RoslynSkills Workflow on This 4-vCPU / 15 GiB Linux VM
 
-1. Edit directly on `main` in `/home/antigravity/DNAKode/RoslynSkills`.
-2. Run tests with `DOTNET_ROLL_FORWARD=LatestMajor`:
-   ```bash
-   DOTNET_ROLL_FORWARD=LatestMajor dotnet test tests/RoslynSkills.Cli.Tests/RoslynSkills.Cli.Tests.csproj --verbosity minimal
-   ```
-3. Rebuild and deploy into the active engine directory (automatically stops active daemons first):
-   ```bash
-   roslyn-rebuild
-   ```
-   - `roscli` picks up the new `Cli` / `WorkspaceHost` / `Core` binaries immediately.
-   - An existing MCP server process spawns a fresh `WorkspaceHost` daemon on the next call (so `Core` / `WorkspaceHost` edits hot-reload immediately); only edits to `RoslynSkills.McpServer` itself require restarting the MCP host (new session) or verifying via stdio.
-4. Commit and push directly to `origin/main` in `/home/antigravity/DNAKode/RoslynSkills`.
+- **Pin `CalcDb.Sql.slnf` for `w14b/engine-core`:** [CalcDb.Sql.slnf](../../CalcDb.Sql.slnf) already includes all cross-platform engine projects (`Foundation`, `Values`, `Format`, `Storage`, `Isam`, `Catalog`, `Expressions`, `Sql`, `Expressions.Tests`, `Sql.Tests`). Reuse that single `workspace_path` across Writer → Gate 4 Reviewer → Fix so every turn shares one warm daemon (`~7 ms` search, `~1.5 s` semantic diagnostics) instead of loading full `CalcDb.slnx`.
+- **Inner-loop discipline on 4 vCPUs:** Edit with `roslyn_edit_transaction` + `roslyn_diag_snapshot`; verify with targeted `dotnet test <proj> --no-restore --filter ...`. Avoid running multiple concurrent `dotnet test` suites alongside a cold Roslyn workspace load.
+- **Iterating on `DNAKode/RoslynSkills` (`main`):**
+  1. Edit directly on `main` in `/home/antigravity/DNAKode/RoslynSkills`.
+  2. Test with `dotnet test tests/RoslynSkills.Cli.Tests/RoslynSkills.Cli.Tests.csproj --verbosity minimal` (once `<RollForward>LatestMajor</RollForward>` is in `Directory.Build.props`, no env override is needed).
+  3. Rebuild and deploy ReadyToRun binaries via `roslyn-rebuild` (stops active daemons automatically; `roscli` and new `WorkspaceHost` daemons pick up the new build immediately).
+  4. Commit and push directly to `origin/main`.
 
 ---
 
-## 5. Verified Baseline (2026-12-30, Ubuntu 24.04 x64)
+## 5. Verified Baseline (2026-12-30, Ubuntu 24.04 x64, ReadyToRun)
 
 | Verification | Result |
 | :--- | :--- |
-| `env-setup.sh` × 2 (idempotency) | Exit `0` on both runs (~1.1 s on warm re-run) |
-| `.NET` SDK / `pwsh` / `roscli` | `11.0.101`, `PowerShell 7.7.1`, `roscli 0.2.0-dev+c2920c0` |
+| `env-setup.sh` × 2 (idempotency + pre-restore + MCP handshake) | Exit `0` on both runs (`3.6 s` warm re-run) |
+| `.NET` SDK / `pwsh` / `roscli` | `11.0.101`, `PowerShell 7.7.1`, `roscli 0.2.0-dev` (ReadyToRun, `108 MB` engine dir) |
+| Linux `inotify` limits | `max_user_instances=1024`, `max_user_watches=524288` (up from `128` / `127,862`) |
 | `CalcDb.Sql.Tests` (`--filter "FullyQualifiedName~W14"`) | `53/53` passed (`10 s`, `net11.0`) |
 | `RoslynSkills.McpServer --mode slim` stdio handshake | `15` slim tools exposed |
-| `roslyn_search("TryFindJoinIndex")` on `CalcDb.Sql.slnf` | Cold `47.26 s` / **Warm `11.9 ms`** (`overlay 484 docs`, 2 matches) |
-| `roslyn_diag_snapshot` on `DpccpJoinEnumerator.cs` (`require_workspace: true`) | **`1.50 s` — `clean` (0 errors, 1 proj, 1 file)** |
+| `roslyn_search("TryFindJoinIndex")` on `CalcDb.Sql.slnf` | Cold **`28.09 s`** (down from `47.26 s`) / **Warm `7.1 ms`** (`6 ms` server-side, `overlay 484 docs`, 2 matches) |
+| `roslyn_diag_snapshot` on `DpccpJoinEnumerator.cs` (`require_workspace: true`) | **`1.49 s` — `clean` (0 errors, 1 proj, 1 file)** |
 | `daemon.stop` + `daemon.list` | `stopped=True`, `active=0` |
-| `roslyn-rebuild` from `/home/antigravity/DNAKode/RoslynSkills` | Built & deployed cleanly into `~/.local/share/RoslynSkills/engine/` |
-| `RoslynSkills.Cli.Tests` (`DOTNET_ROLL_FORWARD=LatestMajor`) | `164/165` passed (`1` pre-existing `DaemonEnvelopeParityTests` `auto_restore` diagnostic diff; eliminates all `23` `msbuild_registration_failed` failures seen without `LatestMajor`) |
+| `RoslynSkills.Cli.Tests` (with `Directory.Build.props` `RollForward=LatestMajor`, `DOTNET_ROLL_FORWARD` unset) | **`165/165` passed** (`0` failed, up from `142/165`) |
+| `RoslynSkills.Core.Tests` (`DOTNET_ROLL_FORWARD` unset) | `177/179` passed (`2` pre-existing `.NET 11`-only / VB fixture assertions) |
