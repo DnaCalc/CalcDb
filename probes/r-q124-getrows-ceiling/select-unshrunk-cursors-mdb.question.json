@@ -1,0 +1,1997 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q124-getrows-ceiling/select-unshrunk-cursors-mdb",
+  "bookRefs": [
+    "W-08",
+    "R-DAO-1",
+    "R-CURSOR-1"
+  ],
+  "description": "Exact SafeArrayRedim unshrunk-array cliff N_unshrunk(c,3)-1 vs N_unshrunk(c,3) on MDB SELECT over 3-row T10 for cols in {1,2,3,4,5,6,8,10} across dbOpenDynaset (2), dbOpenSnapshot (4), and dbOpenForwardOnly (8).",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "main",
+      "fileName": "r-q124-getrows-mdb.mdb",
+      "sha256": "027325b2605afda1bfd41f67d35d87bd15aaeb3ca544b77a3125e0bcdb92827a",
+      "length": 409600,
+      "provenance": "r-q124-getrows-ceiling.create-getrows-mdb.35808cc6b4.a1 qk1-35808cc6b4801f393e019cd0eb123c708e1085206fe81c4577135eb50766f129 output:r-q124-getrows-mdb.mdb"
+    }
+  ],
+  "program": [
+    {
+      "op": "observeFiles",
+      "label": "before-open",
+      "keep": false
+    },
+    {
+      "op": "create",
+      "progId": "DAO.DBEngine.120",
+      "bind": "eng"
+    },
+    {
+      "op": "observeModules",
+      "label": "after-create"
+    },
+    {
+      "op": "invoke",
+      "target": "eng",
+      "member": "OpenDatabase",
+      "kind": "method",
+      "args": [
+        {
+          "type": "inputPath",
+          "role": "main"
+        },
+        {
+          "type": "bool",
+          "value": false
+        },
+        {
+          "type": "bool",
+          "value": true
+        }
+      ],
+      "bind": "db"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT Id FROM T10 ORDER BY Id"
+        },
+        {
+          "type": "i4",
+          "value": 2
+        }
+      ],
+      "bind": "u2_c1"
+    },
+    {
+      "op": "invoke",
+      "target": "u2_c1",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 89478488
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "u2_c1",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "u2_c1",
+      "member": "MoveFirst",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "u2_c1",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 89478489
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "u2_c1",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "u2_c1",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "u2_c1"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT Id, C2 FROM T10 ORDER BY Id"
+        },
+        {
+          "type": "i4",
+          "value": 2
+        }
+      ],
+      "bind": "u2_c2"
+    },
+    {
+      "op": "invoke",
+      "target": "u2_c2",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 44739245
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "u2_c2",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "u2_c2",
+      "member": "MoveFirst",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "u2_c2",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 44739246
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "u2_c2",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "u2_c2",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "u2_c2"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT Id, C2, C3 FROM T10 ORDER BY Id"
+        },
+        {
+          "type": "i4",
+          "value": 2
+        }
+      ],
+      "bind": "u2_c3"
+    },
+    {
+      "op": "invoke",
+      "target": "u2_c3",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 29826164
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "u2_c3",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "u2_c3",
+      "member": "MoveFirst",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "u2_c3",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 29826165
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "u2_c3",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "u2_c3",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "u2_c3"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT Id, C2, C3, C4 FROM T10 ORDER BY Id"
+        },
+        {
+          "type": "i4",
+          "value": 2
+        }
+      ],
+      "bind": "u2_c4"
+    },
+    {
+      "op": "invoke",
+      "target": "u2_c4",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 22369624
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "u2_c4",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "u2_c4",
+      "member": "MoveFirst",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "u2_c4",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 22369625
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "u2_c4",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "u2_c4",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "u2_c4"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT Id, C2, C3, C4, C5 FROM T10 ORDER BY Id"
+        },
+        {
+          "type": "i4",
+          "value": 2
+        }
+      ],
+      "bind": "u2_c5"
+    },
+    {
+      "op": "invoke",
+      "target": "u2_c5",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 17895700
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "u2_c5",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "u2_c5",
+      "member": "MoveFirst",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "u2_c5",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 17895701
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "u2_c5",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "u2_c5",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "u2_c5"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT Id, C2, C3, C4, C5, C6 FROM T10 ORDER BY Id"
+        },
+        {
+          "type": "i4",
+          "value": 2
+        }
+      ],
+      "bind": "u2_c6"
+    },
+    {
+      "op": "invoke",
+      "target": "u2_c6",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 14913083
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "u2_c6",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "u2_c6",
+      "member": "MoveFirst",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "u2_c6",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 14913084
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "u2_c6",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "u2_c6",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "u2_c6"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT Id, C2, C3, C4, C5, C6, C7, C8 FROM T10 ORDER BY Id"
+        },
+        {
+          "type": "i4",
+          "value": 2
+        }
+      ],
+      "bind": "u2_c8"
+    },
+    {
+      "op": "invoke",
+      "target": "u2_c8",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 11184813
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "u2_c8",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "u2_c8",
+      "member": "MoveFirst",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "u2_c8",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 11184814
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "u2_c8",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "u2_c8",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "u2_c8"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT Id, C2, C3, C4, C5, C6, C7, C8, C9, C10 FROM T10 ORDER BY Id"
+        },
+        {
+          "type": "i4",
+          "value": 2
+        }
+      ],
+      "bind": "u2_c10"
+    },
+    {
+      "op": "invoke",
+      "target": "u2_c10",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 8947851
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "u2_c10",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "u2_c10",
+      "member": "MoveFirst",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "u2_c10",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 8947852
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "u2_c10",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "u2_c10",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "u2_c10"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT Id FROM T10 ORDER BY Id"
+        },
+        {
+          "type": "i4",
+          "value": 4
+        }
+      ],
+      "bind": "u4_c1"
+    },
+    {
+      "op": "invoke",
+      "target": "u4_c1",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 89478488
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "u4_c1",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "u4_c1",
+      "member": "MoveFirst",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "u4_c1",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 89478489
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "u4_c1",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "u4_c1",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "u4_c1"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT Id, C2 FROM T10 ORDER BY Id"
+        },
+        {
+          "type": "i4",
+          "value": 4
+        }
+      ],
+      "bind": "u4_c2"
+    },
+    {
+      "op": "invoke",
+      "target": "u4_c2",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 44739245
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "u4_c2",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "u4_c2",
+      "member": "MoveFirst",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "u4_c2",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 44739246
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "u4_c2",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "u4_c2",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "u4_c2"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT Id, C2, C3 FROM T10 ORDER BY Id"
+        },
+        {
+          "type": "i4",
+          "value": 4
+        }
+      ],
+      "bind": "u4_c3"
+    },
+    {
+      "op": "invoke",
+      "target": "u4_c3",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 29826164
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "u4_c3",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "u4_c3",
+      "member": "MoveFirst",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "u4_c3",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 29826165
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "u4_c3",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "u4_c3",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "u4_c3"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT Id, C2, C3, C4 FROM T10 ORDER BY Id"
+        },
+        {
+          "type": "i4",
+          "value": 4
+        }
+      ],
+      "bind": "u4_c4"
+    },
+    {
+      "op": "invoke",
+      "target": "u4_c4",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 22369624
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "u4_c4",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "u4_c4",
+      "member": "MoveFirst",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "u4_c4",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 22369625
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "u4_c4",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "u4_c4",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "u4_c4"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT Id, C2, C3, C4, C5 FROM T10 ORDER BY Id"
+        },
+        {
+          "type": "i4",
+          "value": 4
+        }
+      ],
+      "bind": "u4_c5"
+    },
+    {
+      "op": "invoke",
+      "target": "u4_c5",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 17895700
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "u4_c5",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "u4_c5",
+      "member": "MoveFirst",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "u4_c5",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 17895701
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "u4_c5",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "u4_c5",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "u4_c5"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT Id, C2, C3, C4, C5, C6 FROM T10 ORDER BY Id"
+        },
+        {
+          "type": "i4",
+          "value": 4
+        }
+      ],
+      "bind": "u4_c6"
+    },
+    {
+      "op": "invoke",
+      "target": "u4_c6",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 14913083
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "u4_c6",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "u4_c6",
+      "member": "MoveFirst",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "u4_c6",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 14913084
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "u4_c6",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "u4_c6",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "u4_c6"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT Id, C2, C3, C4, C5, C6, C7, C8 FROM T10 ORDER BY Id"
+        },
+        {
+          "type": "i4",
+          "value": 4
+        }
+      ],
+      "bind": "u4_c8"
+    },
+    {
+      "op": "invoke",
+      "target": "u4_c8",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 11184813
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "u4_c8",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "u4_c8",
+      "member": "MoveFirst",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "u4_c8",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 11184814
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "u4_c8",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "u4_c8",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "u4_c8"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT Id, C2, C3, C4, C5, C6, C7, C8, C9, C10 FROM T10 ORDER BY Id"
+        },
+        {
+          "type": "i4",
+          "value": 4
+        }
+      ],
+      "bind": "u4_c10"
+    },
+    {
+      "op": "invoke",
+      "target": "u4_c10",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 8947851
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "u4_c10",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "u4_c10",
+      "member": "MoveFirst",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "u4_c10",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 8947852
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "u4_c10",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "u4_c10",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "u4_c10"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT Id FROM T10 ORDER BY Id"
+        },
+        {
+          "type": "i4",
+          "value": 8
+        }
+      ],
+      "bind": "f1_below"
+    },
+    {
+      "op": "invoke",
+      "target": "f1_below",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 89478488
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "f1_below",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "f1_below",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "f1_below"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT Id FROM T10 ORDER BY Id"
+        },
+        {
+          "type": "i4",
+          "value": 8
+        }
+      ],
+      "bind": "f1_at"
+    },
+    {
+      "op": "invoke",
+      "target": "f1_at",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 89478489
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "f1_at",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "f1_at",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "f1_at"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT Id, C2 FROM T10 ORDER BY Id"
+        },
+        {
+          "type": "i4",
+          "value": 8
+        }
+      ],
+      "bind": "f2_below"
+    },
+    {
+      "op": "invoke",
+      "target": "f2_below",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 44739245
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "f2_below",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "f2_below",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "f2_below"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT Id, C2 FROM T10 ORDER BY Id"
+        },
+        {
+          "type": "i4",
+          "value": 8
+        }
+      ],
+      "bind": "f2_at"
+    },
+    {
+      "op": "invoke",
+      "target": "f2_at",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 44739246
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "f2_at",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "f2_at",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "f2_at"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT Id, C2, C3 FROM T10 ORDER BY Id"
+        },
+        {
+          "type": "i4",
+          "value": 8
+        }
+      ],
+      "bind": "f3_below"
+    },
+    {
+      "op": "invoke",
+      "target": "f3_below",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 29826164
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "f3_below",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "f3_below",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "f3_below"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT Id, C2, C3 FROM T10 ORDER BY Id"
+        },
+        {
+          "type": "i4",
+          "value": 8
+        }
+      ],
+      "bind": "f3_at"
+    },
+    {
+      "op": "invoke",
+      "target": "f3_at",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 29826165
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "f3_at",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "f3_at",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "f3_at"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT Id, C2, C3, C4 FROM T10 ORDER BY Id"
+        },
+        {
+          "type": "i4",
+          "value": 8
+        }
+      ],
+      "bind": "f4_below"
+    },
+    {
+      "op": "invoke",
+      "target": "f4_below",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 22369624
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "f4_below",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "f4_below",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "f4_below"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT Id, C2, C3, C4 FROM T10 ORDER BY Id"
+        },
+        {
+          "type": "i4",
+          "value": 8
+        }
+      ],
+      "bind": "f4_at"
+    },
+    {
+      "op": "invoke",
+      "target": "f4_at",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 22369625
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "f4_at",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "f4_at",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "f4_at"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT Id, C2, C3, C4, C5 FROM T10 ORDER BY Id"
+        },
+        {
+          "type": "i4",
+          "value": 8
+        }
+      ],
+      "bind": "f5_below"
+    },
+    {
+      "op": "invoke",
+      "target": "f5_below",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 17895700
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "f5_below",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "f5_below",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "f5_below"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT Id, C2, C3, C4, C5 FROM T10 ORDER BY Id"
+        },
+        {
+          "type": "i4",
+          "value": 8
+        }
+      ],
+      "bind": "f5_at"
+    },
+    {
+      "op": "invoke",
+      "target": "f5_at",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 17895701
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "f5_at",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "f5_at",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "f5_at"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT Id, C2, C3, C4, C5, C6 FROM T10 ORDER BY Id"
+        },
+        {
+          "type": "i4",
+          "value": 8
+        }
+      ],
+      "bind": "f6_below"
+    },
+    {
+      "op": "invoke",
+      "target": "f6_below",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 14913083
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "f6_below",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "f6_below",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "f6_below"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT Id, C2, C3, C4, C5, C6 FROM T10 ORDER BY Id"
+        },
+        {
+          "type": "i4",
+          "value": 8
+        }
+      ],
+      "bind": "f6_at"
+    },
+    {
+      "op": "invoke",
+      "target": "f6_at",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 14913084
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "f6_at",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "f6_at",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "f6_at"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT Id, C2, C3, C4, C5, C6, C7, C8 FROM T10 ORDER BY Id"
+        },
+        {
+          "type": "i4",
+          "value": 8
+        }
+      ],
+      "bind": "f8_below"
+    },
+    {
+      "op": "invoke",
+      "target": "f8_below",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 11184813
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "f8_below",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "f8_below",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "f8_below"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT Id, C2, C3, C4, C5, C6, C7, C8 FROM T10 ORDER BY Id"
+        },
+        {
+          "type": "i4",
+          "value": 8
+        }
+      ],
+      "bind": "f8_at"
+    },
+    {
+      "op": "invoke",
+      "target": "f8_at",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 11184814
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "f8_at",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "f8_at",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "f8_at"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT Id, C2, C3, C4, C5, C6, C7, C8, C9, C10 FROM T10 ORDER BY Id"
+        },
+        {
+          "type": "i4",
+          "value": 8
+        }
+      ],
+      "bind": "f10_below"
+    },
+    {
+      "op": "invoke",
+      "target": "f10_below",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 8947851
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "f10_below",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "f10_below",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "f10_below"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT Id, C2, C3, C4, C5, C6, C7, C8, C9, C10 FROM T10 ORDER BY Id"
+        },
+        {
+          "type": "i4",
+          "value": 8
+        }
+      ],
+      "bind": "f10_at"
+    },
+    {
+      "op": "invoke",
+      "target": "f10_at",
+      "member": "GetRows",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 8947852
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "f10_at",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "f10_at",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "f10_at"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "observeFiles",
+      "label": "after-close",
+      "keep": false
+    }
+  ]
+}
