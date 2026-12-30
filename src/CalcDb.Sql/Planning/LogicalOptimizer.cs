@@ -24,7 +24,7 @@ public sealed record LogicalOptimizerOptions(
     bool EnableOuterJoinReduction = true,
     bool EnableFilterPushdown = true,
     bool EnableProjectionPruning = true,
-    bool EnableSubqueryUnnesting = true);
+    bool EnableSubqueryUnnesting = false);
 
 /// <summary>
 /// Bounded fixpoint logical optimizer over <see cref="LogicalPlan"/>, strictly gated by each node's
@@ -76,6 +76,10 @@ public static class LogicalOptimizer
             if (options.EnableSubqueryUnnesting)
             {
                 next = UnnestSubqueries(next, input.BoundSelect, ref nextId, decisions, recordedDecisionKeys);
+            }
+            else
+            {
+                RecordGatedSubqueryUnnestingDecisions(next, decisions, recordedDecisionKeys);
             }
             if (options.EnableProjectionPruning)
             {
@@ -392,11 +396,20 @@ public static class LogicalOptimizer
                 }
                 if (added.Count > 0)
                 {
-                    // Insert synthesized PureTotal predicates before any pinned fallible predicates ONLY if there are
-                    // no leading fallible predicates; if there are none, appending/prepending preserves semantics.
-                    bool hasNonPure = filter.Predicates.Any(static p => !p.IsPureTotal);
-                    filter = hasNonPure
-                        ? filter with { Predicates = filter.Predicates.AddRange(added) }
+                    // Insert synthesized PureTotal predicates BEFORE any trailing non-PureTotal (PureFallible/Volatile/HostCallback)
+                    // predicates so downstream pushdown can push them without crossing the fallible barrier,
+                    // preserving r-par-1/err-where-evaluation-order (C-2).
+                    int firstNonPure = -1;
+                    for (int i = 0; i < filter.Predicates.Length; i++)
+                    {
+                        if (!filter.Predicates[i].IsPureTotal)
+                        {
+                            firstNonPure = i;
+                            break;
+                        }
+                    }
+                    filter = firstNonPure >= 0
+                        ? filter with { Predicates = filter.Predicates.InsertRange(firstNonPure, added) }
                         : filter with { Predicates = filter.Predicates.AddRange(added) };
                 }
             }
@@ -811,11 +824,13 @@ public static class LogicalOptimizer
                     }
                 }
 
-                // 3b. Push PureTotal predicates below join (Rule 3) while strictly preserving r-par-1/err-where-evaluation-order!
+                // 3b. Push PureTotal predicates below join (Rule 3) and absorb comma-join WHERE join predicates
+                //     into InnerJoin while strictly preserving r-par-1/err-where-evaluation-order!
                 if (enablePushdown)
                 {
                     var pushLeft = new List<LogicalPredicate>();
                     var pushRight = new List<LogicalPredicate>();
+                    var absorbIntoJoin = new List<LogicalPredicate>();
                     var keepAbove = new List<LogicalPredicate>();
                     bool blockedByEarlierEffect = false;
 
@@ -846,6 +861,12 @@ public static class LogicalOptimizer
                         bool inRight = !effectiveJoin.IsSubqueryJoin
                             && pred.ReferencedSlots.Count > 0
                             && pred.ReferencedSlots.IsSubsetOf(effectiveJoin.Right.OutputSlots);
+                        bool spansJoinSides = !effectiveJoin.IsSubqueryJoin
+                            && effectiveJoin.Kind is LogicalJoinKind.Cross or LogicalJoinKind.Inner
+                            && pred.ReferencedSlots.Count >= 2
+                            && pred.ReferencedSlots.IsSubsetOf(effectiveJoin.OutputSlots)
+                            && pred.ReferencedSlots.Overlaps(effectiveJoin.Left.OutputSlots)
+                            && pred.ReferencedSlots.Overlaps(effectiveJoin.Right.OutputSlots);
 
                         if (inLeft && effectiveJoin.Kind is LogicalJoinKind.Inner or LogicalJoinKind.Cross or LogicalJoinKind.Left or LogicalJoinKind.Semi or LogicalJoinKind.Anti)
                         {
@@ -875,6 +896,23 @@ public static class LogicalOptimizer
                                     RewriteIneligibilityReason.None,
                                     $"Pushed PureTotal predicate '{pred.ExpressionText}' to right child of {effectiveJoin.Kind} join."));
                         }
+                        else if (spansJoinSides)
+                        {
+                            // Comma-join WHERE absorption (C-2): CrossJoin(A, B) + PureTotal join predicate -> InnerJoin(A, B, ON ...).
+                            absorbIntoJoin.Add(pred);
+                            RecordDecisionOnce(
+                                decisions,
+                                seenKeys,
+                                $"absorb-join-pred:{effectiveJoin.NodeId}:{pred.ExpressionText}",
+                                new RewriteDecision(
+                                    RewriteRuleId.PushFilterBelowInnerJoin,
+                                    effectiveJoin.NodeId,
+                                    Admitted: true,
+                                    RewriteIneligibilityReason.None,
+                                    effectiveJoin.Kind == LogicalJoinKind.Cross
+                                        ? $"Absorbed PureTotal WHERE join predicate '{pred.ExpressionText}' into CrossJoin -> InnerJoin."
+                                        : $"Absorbed PureTotal WHERE join predicate '{pred.ExpressionText}' into InnerJoin ON predicates."));
+                        }
                         else
                         {
                             keepAbove.Add(pred);
@@ -888,6 +926,28 @@ public static class LogicalOptimizer
                         ? PushIntoChild(effectiveJoin.Right, pushRight, sources, enableOuterReduction, enablePushdown, ref nextId, decisions, seenKeys)
                         : effectiveJoin.Right;
                     effectiveJoin = effectiveJoin with { Left = newLeft, Right = newRight };
+
+                    if (absorbIntoJoin.Count > 0)
+                    {
+                        var existingOn = new HashSet<string>(
+                            effectiveJoin.JoinPredicates.Select(static p => p.ExpressionText),
+                            StringComparer.OrdinalIgnoreCase);
+                        var newOnPreds = new List<LogicalPredicate>(absorbIntoJoin.Count);
+                        for (int a = 0; a < absorbIntoJoin.Count; a++)
+                        {
+                            if (existingOn.Add(absorbIntoJoin[a].ExpressionText))
+                            {
+                                newOnPreds.Add(absorbIntoJoin[a]);
+                            }
+                        }
+                        effectiveJoin = effectiveJoin with
+                        {
+                            Kind = LogicalJoinKind.Inner,
+                            JoinPredicates = newOnPreds.Count > 0
+                                ? effectiveJoin.JoinPredicates.AddRange(newOnPreds)
+                                : effectiveJoin.JoinPredicates,
+                        };
+                    }
 
                     if (keepAbove.Count == 0)
                     {
@@ -1607,6 +1667,31 @@ public static class LogicalOptimizer
     // -------------------------------------------------------------------------
     // Pass 5: Subquery Unnesting / Decorrelation (EXISTS, NOT EXISTS, IN, NOT IN, Scalar Agg)
     // -------------------------------------------------------------------------
+    private static void RecordGatedSubqueryUnnestingDecisions(
+        LogicalNode node,
+        List<RewriteDecision> decisions,
+        HashSet<string> seenKeys)
+    {
+        if (node is LogicalSubqueryApply apply)
+        {
+            RecordDecisionOnce(
+                decisions,
+                seenKeys,
+                $"unnest-gated-default:{apply.NodeId}",
+                new RewriteDecision(
+                    RewriteRuleId.DecorrelateOrMemoizeNestedQuery,
+                    apply.NodeId,
+                    Admitted: false,
+                    RewriteIneligibilityReason.UnprovedCorrelationOrCardinality,
+                    $"Withheld unnesting of {apply.SubqueryKindName} subquery #{apply.SubqueryIndex}: subquery unnesting is gated off by default (C-1) until full M1 predicate extraction and Op.Subquery substitution lands."));
+        }
+        IReadOnlyList<LogicalNode> kids = node.Children;
+        for (int i = 0; i < kids.Count; i++)
+        {
+            RecordGatedSubqueryUnnestingDecisions(kids[i], decisions, seenKeys);
+        }
+    }
+
     private static LogicalNode UnnestSubqueries(
         LogicalNode node,
         BoundSelect bound,

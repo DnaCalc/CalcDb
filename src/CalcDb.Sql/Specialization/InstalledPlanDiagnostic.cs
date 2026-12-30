@@ -460,8 +460,9 @@ public sealed record InstalledPlanDiagnostic(
     }
 
     /// <summary>
-    /// Returns true ONLY when at least one join operator was installed as <see cref="PlanImplementationKind.HashSpillable"/>
-    /// (<c>GraceHashJoin</c>), actually executed, and was NOT replaced by a runtime fallback (II-11 §32, T-SQL-82).
+    /// Returns true ONLY when at least one join operator either was installed as <see cref="PlanImplementationKind.HashSpillable"/>
+    /// (<c>GraceHashJoin</c>), actually executed, and was NOT replaced by a non-hash fallback, OR was replaced at runtime
+    /// by an executed <c>grace-hj:</c> segment (II-11 §32, T-SQL-82).
     /// </summary>
     public bool ExecutedGraceHashJoin()
     {
@@ -472,11 +473,21 @@ public sealed record InstalledPlanDiagnostic(
         for (int i = 0; i < OperatorGraph.Count; i++)
         {
             InstalledOperatorNode node = OperatorGraph[i];
-            if (node.Kind == PlanOperatorKind.Join
-                && node.ChosenImplementation == PlanImplementationKind.HashSpillable
+            if (node.Kind != PlanOperatorKind.Join)
+            {
+                continue;
+            }
+            if (node.ChosenImplementation == PlanImplementationKind.HashSpillable
                 && node.WasExecuted
                 && !node.WasReplacedByFallback
                 && !WasOperatorReplaced(node.OperatorId))
+            {
+                return true;
+            }
+            if (node.WasExecuted
+                && node.WasReplacedByFallback
+                && node.ActiveSegmentId is { } activeSeg
+                && activeSeg.StartsWith("grace-hj:", StringComparison.Ordinal))
             {
                 return true;
             }

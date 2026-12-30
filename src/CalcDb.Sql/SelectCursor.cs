@@ -435,6 +435,26 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         }
                         break;
 
+                    case PhysicalOperatorKind.IndexedNestedLoopJoin:
+                        if (_executedGraceHashJoin)
+                        {
+                            // T-SQL-82 honesty: C-2 planner selected INLJ on derived/indexed key, while SelectCursor
+                            // executed GraceHashJoinOp at runtime — record the exact runtime replacement segment.
+                            tracker.RecordContinuation(
+                                PlanContinuationEventKind.QualifiedPhysicalSegmentReplaced,
+                                node.OperatorId,
+                                oldSegmentId: node.SegmentId,
+                                newSegmentId: $"grace-hj:{node.OperatorId}",
+                                cause: "SelectCursor executed GraceHashJoinOp instead of planned IndexedNestedLoopJoin",
+                                acceptedSemanticFrontier: 0,
+                                retainedInputReceipt: $"kind={Kind},graceHash={_executedGraceHashJoin},spilled={_executedSpill}");
+                        }
+                        else
+                        {
+                            tracker.MarkOperatorExecuted(node.OperatorId);
+                        }
+                        break;
+
                     default:
                         tracker.MarkOperatorExecuted(node.OperatorId);
                         break;
@@ -1226,6 +1246,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             {
                 Budget = new SqlExecutionBudget(long.MaxValue / 4),
                 TempStore = executionOptions.TempStore,
+                OnDemandSpillOnly = executionOptions.OnDemandSpillOnly,
                 HashSeed = executionOptions.HashSeed,
                 ChunkThresholdBytes = executionOptions.ChunkThresholdBytes,
                 MaxRecordFrameBytes = executionOptions.MaxRecordFrameBytes,
@@ -1236,6 +1257,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 PlanTracker = executionOptions.PlanTracker,
                 SortOperatorId = executionOptions.SortOperatorId,
                 HashOperatorId = executionOptions.HashOperatorId,
+                PlanCache = executionOptions.PlanCache,
             }
             : executionOptions;
         var preparing = new Preparer(plan, readers, kind, values, database, observableColumns, outerValues: [], isSubquery: false, derived, effectiveOptions, elideOrderBy, isDerivedTable, forceEmptyRows, derivedRowLimit, forInsertSelect, skipDeletedRows, trackUnordered, cancellationToken);
@@ -3843,7 +3865,17 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         bool trackUnordered = false,
         CancellationToken cancellationToken = default) : IExpressionRow
     {
-        private bool UseSpill => executionOptions is not null && (executionOptions.Budget is not null || executionOptions.TempStore is not null);
+        // C-4: When OnDemandSpillOnly is true, small resident queries stay on the ACE-exact resident paths
+        // (preserving ExactAceQuicksortIfResident / RecordedAceQuicksortRepresentative) and only enter spill
+        // operators when estimated operator state actually exceeds Budget.OrdinaryLimitBytes.
+        private bool UseSpill => executionOptions is not null
+            && !executionOptions.OnDemandSpillOnly
+            && (executionOptions.Budget is not null || executionOptions.TempStore is not null);
+
+        private bool ShouldSpillForEstimatedBytes(long estimatedBytes) =>
+            UseSpill
+            || (executionOptions is { OnDemandSpillOnly: true, Budget: { } budget } && estimatedBytes > budget.OrdinaryLimitBytes);
+
         private SqlExecutionBudget GetSpillBudget() => executionOptions?.Budget ?? new SqlExecutionBudget(long.MaxValue / 4);
         private bool _spilledTopAlreadyCut;
         private bool _topExpandedTies;
@@ -3947,6 +3979,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     {
                         Budget = parentOptions.Budget,
                         TempStore = parentOptions.TempStore,
+                        OnDemandSpillOnly = parentOptions.OnDemandSpillOnly,
                         HashSeed = parentOptions.HashSeed,
                         ChunkThresholdBytes = parentOptions.ChunkThresholdBytes,
                         MaxRecordFrameBytes = parentOptions.MaxRecordFrameBytes,
@@ -3955,6 +3988,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         MaxMergeFanIn = parentOptions.MaxMergeFanIn,
                         MaxHashRepartitionDepth = parentOptions.MaxHashRepartitionDepth,
                         PlanTracker = null,
+                        PlanCache = parentOptions.PlanCache,
                     },
                 CancellationToken = ct,
             };
@@ -11703,7 +11737,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         private List<int> Distinct(List<int> rows, int width, out SqlFailure? failure)
         {
             failure = null;
-            if (UseSpill && width > 0)
+            if (width > 0 && ShouldSpillForEstimatedBytes((long)rows.Count * width * 32L))
             {
                 return SpilledUnionDistinct(rows, width, out failure);
             }
@@ -11947,7 +11981,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             failure = null;
             _spilledTopAlreadyCut = false;
             _spilledAllOrderKeysEqual = false;
-            if (UseSpill)
+            if (ShouldSpillForEstimatedBytes((long)rows.Count * Math.Max(1, plan.Order.Count) * 48L))
             {
                 return SpilledSorted(rows, out failure);
             }
@@ -14327,7 +14361,9 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 && plan.ComplexExpansionList.Count == 0
                 && IsGeneralCollation()
                 && roots.Count <= 4096;
-            if (UseSpill && plan.ColumnList.Count > 0 && !isGeneralSingleTableSubqueryDistinct)
+            if (plan.ColumnList.Count > 0
+                && !isGeneralSingleTableSubqueryDistinct
+                && ShouldSpillForEstimatedBytes((long)roots.Count * plan.ColumnList.Count * 48L))
             {
                 return SpilledDistinct(roots, out failure);
             }
@@ -14728,7 +14764,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             // on 64-bit extreme rows (long.MinValue, long.MinValue + 1, long.MaxValue), succeeds for |v| <= 2147483648,
             // and leaves intermediate magnitudes (2^31, 2^63-1) unprobed.
             HashSet<ColumnDescriptor>? mixedBigIntSumColumns = FindMixedBigIntSumColumns(aggregates);
-            if (UseSpill && keys > 0)
+            if (keys > 0 && ShouldSpillForEstimatedBytes((long)roots.Count * Math.Max(1, keys + aggregates.Count) * 64L))
             {
                 return SpilledGroups(roots, keys, aggregates, mixedBigIntSumColumns, out failure);
             }
@@ -17799,7 +17835,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             //   d1cd977115.a1 calls 189-192).
             // - Pairwise-distinct > 255-char Memo values are preserved in scan order (r-q94 #24/#28 ACCDB & #113/#117 MDB).
             // - Duplicate > 255-char Memo values stay unrecorded and refuse NotModelled.DistinctMemo (resident and spill).
-            if (UseSpill)
+            if (ShouldSpillForEstimatedBytes((long)roots.Count * 512L))
             {
                 var fullMemoComparer = new SqlKeyComparer(
                     Collation,

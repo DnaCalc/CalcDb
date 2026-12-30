@@ -354,9 +354,42 @@ public sealed class SqlExecutionBudget
 /// </summary>
 public sealed class SqlExecutionOptions
 {
+    /// <summary>Default on-demand resident memory budget (64 MiB) before operators spill to temporary storage (W-14 C-4).</summary>
+    public const long DefaultOnDemandBudgetBytes = 64L * 1024L * 1024L;
+
     public SqlExecutionBudget? Budget { get; init; }
 
     public ISqlTempStore? TempStore { get; init; }
+
+    /// <summary>
+    /// When <see langword="false"/> (default), attaching a <see cref="Budget"/> or <see cref="TempStore"/> engages
+    /// the legacy forced spill paths in <see cref="SelectCursor"/> (preserving all existing explicit spill tests).
+    /// When <see langword="true"/>, small resident queries stay on the ACE-exact resident paths
+    /// (<see cref="CalcDb.Sql.Planning.TieOrderPolicy.ExactAceQuicksortIfResident"/> /
+    /// <see cref="CalcDb.Sql.Planning.RepresentativeSpellingPolicy.RecordedAceQuicksortRepresentative"/>)
+    /// and spill ONLY on demand when estimated or reserved memory actually overflows <see cref="Budget"/> (W-14 C-4).
+    /// </summary>
+    public bool OnDemandSpillOnly { get; init; }
+
+    /// <summary>
+    /// Creates an on-demand spill configuration carrying a resident <see cref="SqlExecutionBudget"/> and an optional
+    /// <see cref="LazySqlTempStore"/> (owned and disposed by the caller via <see cref="TempStore"/>) without flipping
+    /// legacy forced <c>UseSpill</c> on small resident queries (W-14 C-4). Zero temporary files are created unless an
+    /// operator actually overflows <paramref name="budgetBytes"/>.
+    /// </summary>
+    public static SqlExecutionOptions CreateOnDemand(
+        long budgetBytes = DefaultOnDemandBudgetBytes,
+        Func<ISqlTempStore>? lazyTempStoreFactory = null,
+        long cleanupReserveBytes = 64 * 1024)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(budgetBytes, 0L);
+        return new SqlExecutionOptions
+        {
+            Budget = new SqlExecutionBudget(budgetBytes, cleanupReserveBytes),
+            TempStore = lazyTempStoreFactory is not null ? new LazySqlTempStore(lazyTempStoreFactory) : null,
+            OnDemandSpillOnly = true,
+        };
+    }
 
     /// <summary>Deterministic hash-seed injected into hash operators for simulation and collision control (II-11 §20).</summary>
     public ulong HashSeed { get; init; } = 0x9E3779B97F4A7C15UL;

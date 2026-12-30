@@ -1,6 +1,7 @@
 using System.Collections.Immutable;
 using System.Text;
 
+using CalcDb.Expressions;
 using CalcDb.Format;
 using CalcDb.Sql.Specialization;
 
@@ -39,6 +40,103 @@ public enum IndexExtremaKind : byte
     CountStar = 2,
 }
 
+/// <summary>Discriminated value source for a sargable index seek/range bound (Book v1.3 II-11 §3, W-14 C-3).</summary>
+public enum SargableBoundKind : byte
+{
+    /// <summary>Compile-time literal constant (including negated numeric literal).</summary>
+    Literal = 0,
+
+    /// <summary>Query parameter bound at <c>Operator.Open</c> from the parameter frame (<c>[p]</c>, <c>?</c>, etc.).</summary>
+    ParameterSlot = 1,
+
+    /// <summary>Column-free <see cref="EffectClass.PureTotal"/> expression evaluated once at <c>Operator.Open</c>.</summary>
+    PureExpression = 2,
+}
+
+/// <summary>Comparison role of a <see cref="SargableBoundSpec"/> on an indexed column (Book v1.3 II-11 §3, W-14 C-3).</summary>
+public enum SargableBoundOperator : byte
+{
+    Equal = 0,
+    GreaterThan = 1,
+    GreaterThanOrEqual = 2,
+    LessThan = 3,
+    LessThanOrEqual = 4,
+    InListElement = 5,
+}
+
+/// <summary>
+/// Discriminated/tagged sargable index bound specification attached to <see cref="AccessPathCandidate"/> and
+/// <see cref="PhysicalPlanNode"/> so parameterized and pure-expression predicates plan <c>IndexSeek</c>,
+/// <c>MultiIndexSeek</c>, and <c>CoveringIndexScan</c> without falling back to <c>TableScan</c>
+/// (Book v1.3 II-11 §3, W-14 C-3).
+/// </summary>
+public sealed record SargableBoundSpec(
+    SargableBoundKind Kind,
+    SargableBoundOperator Operator,
+    int ColumnPhysicalNumber,
+    string ExpressionText,
+    SyntaxNode? ValueSyntax = null,
+    int ParameterIndex = -1,
+    string? ParameterName = null,
+    int ParameterDaoType = 0,
+    BoundExpression? PureExpression = null)
+{
+    public bool IsLiteral => Kind == SargableBoundKind.Literal;
+    public bool IsParameter => Kind == SargableBoundKind.ParameterSlot;
+    public bool IsPureExpression => Kind == SargableBoundKind.PureExpression;
+
+    public static SargableBoundSpec Literal(
+        SargableBoundOperator op,
+        int columnPhysicalNumber,
+        SyntaxNode syntax,
+        string? expressionText = null) =>
+        new(
+            SargableBoundKind.Literal,
+            op,
+            columnPhysicalNumber,
+            expressionText ?? LogicalPlanBuilder.FormatSyntaxBrief(syntax),
+            ValueSyntax: syntax);
+
+    public static SargableBoundSpec ParameterSlot(
+        SargableBoundOperator op,
+        int columnPhysicalNumber,
+        int paramIndex,
+        string paramName,
+        int daoType,
+        SyntaxNode? syntax = null) =>
+        new(
+            SargableBoundKind.ParameterSlot,
+            op,
+            columnPhysicalNumber,
+            paramName,
+            ValueSyntax: syntax,
+            ParameterIndex: paramIndex,
+            ParameterName: paramName,
+            ParameterDaoType: daoType);
+
+    public static SargableBoundSpec PureExpr(
+        SargableBoundOperator op,
+        int columnPhysicalNumber,
+        SyntaxNode syntax,
+        BoundExpression? boundExpression = null,
+        string? expressionText = null) =>
+        new(
+            SargableBoundKind.PureExpression,
+            op,
+            columnPhysicalNumber,
+            expressionText ?? LogicalPlanBuilder.FormatSyntaxBrief(syntax),
+            ValueSyntax: syntax,
+            PureExpression: boundExpression);
+
+    public string FormatCompact() => Kind switch
+    {
+        SargableBoundKind.ParameterSlot => $"{Operator}:param#{ParameterIndex}({ParameterName},dao={ParameterDaoType})",
+        SargableBoundKind.Literal => $"{Operator}:lit({ExpressionText})",
+        SargableBoundKind.PureExpression => $"{Operator}:expr({ExpressionText})",
+        _ => $"{Operator}:{ExpressionText}",
+    };
+}
+
 /// <summary>
 /// Immutable cost-annotated node in a unified <see cref="PhysicalPlan"/> (Book v1.3 II-11 §§4, 32–33, W-14).
 /// </summary>
@@ -63,7 +161,8 @@ public sealed record PhysicalPlanNode(
     bool NullAwareAnti = false,
     int TopCount = 0,
     bool TopPercent = false,
-    bool TopWithTies = false)
+    bool TopWithTies = false,
+    ImmutableArray<SargableBoundSpec> SeekBounds = default)
 {
     public string FormatPlan()
     {
@@ -199,12 +298,80 @@ public sealed class PhysicalPlan
 
     /// <summary>
     /// Returns a cache-safe immutable copy detached from the transient <see cref="OptimizedLogicalPlan"/> /
-    /// <see cref="BoundSelect"/> graph so cached plans never pin disposed query syntax or expressions (Gate 4 M-2).
+    /// <see cref="BoundSelect"/> graph and stripping any transient <see cref="SargableBoundSpec.ValueSyntax"/> /
+    /// <see cref="SargableBoundSpec.PureExpression"/> references so cached plans never pin disposed query syntax
+    /// or native BSTRs (Gate 4 M-2).
     /// </summary>
-    public PhysicalPlan DetachForCache() =>
-        LogicalPlan is null
-            ? this
-            : new PhysicalPlan(Root, CursorKind, WorkloadFamily, RewriteDecisions, PlanGeneration, BindingContextId, Template);
+    public PhysicalPlan DetachForCache()
+    {
+        PhysicalPlanNode detachedRoot = DetachNodeForCache(Root);
+        if (LogicalPlan is null && ReferenceEquals(detachedRoot, Root))
+        {
+            return this;
+        }
+        return new PhysicalPlan(detachedRoot, CursorKind, WorkloadFamily, RewriteDecisions, PlanGeneration, BindingContextId, Template);
+    }
+
+    private static PhysicalPlanNode DetachNodeForCache(PhysicalPlanNode node)
+    {
+        ImmutableArray<SargableBoundSpec> seekBounds = node.SeekBounds;
+        bool boundsChanged = false;
+        if (!seekBounds.IsDefaultOrEmpty)
+        {
+            for (int i = 0; i < seekBounds.Length; i++)
+            {
+                if (seekBounds[i].ValueSyntax is not null || seekBounds[i].PureExpression is not null)
+                {
+                    boundsChanged = true;
+                    break;
+                }
+            }
+            if (boundsChanged)
+            {
+                var stripped = ImmutableArray.CreateBuilder<SargableBoundSpec>(seekBounds.Length);
+                for (int i = 0; i < seekBounds.Length; i++)
+                {
+                    SargableBoundSpec b = seekBounds[i];
+                    stripped.Add(b.ValueSyntax is null && b.PureExpression is null
+                        ? b
+                        : b with { ValueSyntax = null, PureExpression = null });
+                }
+                seekBounds = stripped.ToImmutable();
+            }
+        }
+
+        ImmutableArray<PhysicalPlanNode> children = node.Children;
+        bool childrenChanged = false;
+        if (!children.IsDefaultOrEmpty)
+        {
+            ImmutableArray<PhysicalPlanNode>.Builder? rebuilt = null;
+            for (int i = 0; i < children.Length; i++)
+            {
+                PhysicalPlanNode detachedChild = DetachNodeForCache(children[i]);
+                if (!ReferenceEquals(detachedChild, children[i]))
+                {
+                    if (rebuilt is null)
+                    {
+                        rebuilt = ImmutableArray.CreateBuilder<PhysicalPlanNode>(children.Length);
+                        for (int k = 0; k < i; k++)
+                        {
+                            rebuilt.Add(children[k]);
+                        }
+                    }
+                    childrenChanged = true;
+                }
+                rebuilt?.Add(detachedChild);
+            }
+            if (rebuilt is not null)
+            {
+                children = rebuilt.ToImmutable();
+            }
+        }
+
+        return boundsChanged || childrenChanged
+            ? node with { SeekBounds = seekBounds, Children = children }
+            : node;
+    }
 
     public string FormatPlan() => Root.FormatPlan();
 

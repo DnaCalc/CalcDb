@@ -319,6 +319,9 @@ public sealed class W14LogicalIrAndStatsTests
     public void Optimizer_unnests_subqueries_with_3vl_not_in_and_effect_guards()
     {
         using WritableSqlFixture db = CreatePlannerFixture();
+        // C-1: subquery unnesting is gated off by default until full M1 predicate extraction + Op.Subquery substitution lands;
+        // this test explicitly opts in to verify the v1.3.0 unnesting/3VL/effect guard logic.
+        var unnestOpts = new LogicalOptimizerOptions(EnableSubqueryUnnesting: true);
 
         // EXISTS -> Semi
         using (BoundSelect? b = BoundSelect.Prepare(
@@ -326,7 +329,7 @@ public sealed class W14LogicalIrAndStatsTests
             db,
             out _))
         {
-            OptimizedLogicalPlan opt = LogicalOptimizer.Optimize(LogicalPlanBuilder.Build(b!, db));
+            OptimizedLogicalPlan opt = LogicalOptimizer.Optimize(LogicalPlanBuilder.Build(b!, db), unnestOpts);
             LogicalJoin join = Assert.Single(opt.Plan.EnumerateNodes().OfType<LogicalJoin>());
             Assert.Equal(LogicalJoinKind.Semi, join.Kind);
         }
@@ -337,7 +340,7 @@ public sealed class W14LogicalIrAndStatsTests
             db,
             out _))
         {
-            OptimizedLogicalPlan opt = LogicalOptimizer.Optimize(LogicalPlanBuilder.Build(b!, db));
+            OptimizedLogicalPlan opt = LogicalOptimizer.Optimize(LogicalPlanBuilder.Build(b!, db), unnestOpts);
             LogicalJoin join = Assert.Single(opt.Plan.EnumerateNodes().OfType<LogicalJoin>());
             Assert.Equal(LogicalJoinKind.Anti, join.Kind);
             Assert.False(join.NullAwareAnti);
@@ -349,7 +352,7 @@ public sealed class W14LogicalIrAndStatsTests
             db,
             out _))
         {
-            OptimizedLogicalPlan opt = LogicalOptimizer.Optimize(LogicalPlanBuilder.Build(b!, db));
+            OptimizedLogicalPlan opt = LogicalOptimizer.Optimize(LogicalPlanBuilder.Build(b!, db), unnestOpts);
             LogicalJoin join = Assert.Single(opt.Plan.EnumerateNodes().OfType<LogicalJoin>());
             Assert.Equal(LogicalJoinKind.Anti, join.Kind);
             Assert.True(join.NullAwareAnti);
@@ -362,7 +365,7 @@ public sealed class W14LogicalIrAndStatsTests
             db,
             out _))
         {
-            OptimizedLogicalPlan opt = LogicalOptimizer.Optimize(LogicalPlanBuilder.Build(b!, db));
+            OptimizedLogicalPlan opt = LogicalOptimizer.Optimize(LogicalPlanBuilder.Build(b!, db), unnestOpts);
             LogicalJoin join = Assert.Single(opt.Plan.EnumerateNodes().OfType<LogicalJoin>());
             Assert.Equal(LogicalJoinKind.Anti, join.Kind);
             Assert.True(join.NullAwareAnti);
@@ -375,7 +378,7 @@ public sealed class W14LogicalIrAndStatsTests
             db,
             out _))
         {
-            OptimizedLogicalPlan opt = LogicalOptimizer.Optimize(LogicalPlanBuilder.Build(b!, db));
+            OptimizedLogicalPlan opt = LogicalOptimizer.Optimize(LogicalPlanBuilder.Build(b!, db), unnestOpts);
             LogicalJoin join = Assert.Single(opt.Plan.EnumerateNodes().OfType<LogicalJoin>());
             Assert.Equal(LogicalJoinKind.Left, join.Kind);
         }
@@ -386,7 +389,7 @@ public sealed class W14LogicalIrAndStatsTests
             db,
             out _))
         {
-            OptimizedLogicalPlan opt = LogicalOptimizer.Optimize(LogicalPlanBuilder.Build(b!, db));
+            OptimizedLogicalPlan opt = LogicalOptimizer.Optimize(LogicalPlanBuilder.Build(b!, db), unnestOpts);
             Assert.Single(opt.Plan.EnumerateNodes().OfType<LogicalSubqueryApply>());
             Assert.Contains(opt.RewriteDecisions, d => d.RuleId == RewriteRuleId.DecorrelateOrMemoizeNestedQuery && !d.Admitted && d.IneligibilityReason == RewriteIneligibilityReason.EffectfulDemand);
         }
@@ -465,6 +468,9 @@ public sealed class W14LogicalIrAndStatsTests
             Assert.False(join.ReducedFromOuter);
         }
 
+        // C-1: subquery unnesting is gated off by default; opt in explicitly to verify Gate 4 unnesting guards (items 2–4, 9).
+        var unnestOpts = new LogicalOptimizerOptions(EnableSubqueryUnnesting: true);
+
         // 2. Disjunction `WHERE EXISTS(...) OR Customers.Tier = 1` MUST stay LogicalSubqueryApply (not Semi join)!
         using (BoundSelect? b = BoundSelect.Prepare(
             "SELECT CustId FROM Customers WHERE EXISTS (SELECT 1 FROM Orders WHERE Orders.CustId = Customers.CustId) OR Customers.Tier = 1",
@@ -472,7 +478,7 @@ public sealed class W14LogicalIrAndStatsTests
             out SqlFailure? f))
         {
             Assert.Null(f);
-            OptimizedLogicalPlan opt = LogicalOptimizer.Optimize(LogicalPlanBuilder.Build(b!, db));
+            OptimizedLogicalPlan opt = LogicalOptimizer.Optimize(LogicalPlanBuilder.Build(b!, db), unnestOpts);
             Assert.Single(opt.Plan.EnumerateNodes().OfType<LogicalSubqueryApply>());
             Assert.Empty(opt.Plan.EnumerateNodes().OfType<LogicalJoin>());
         }
@@ -484,7 +490,7 @@ public sealed class W14LogicalIrAndStatsTests
             out SqlFailure? f))
         {
             Assert.Null(f);
-            OptimizedLogicalPlan opt = LogicalOptimizer.Optimize(LogicalPlanBuilder.Build(b!, db));
+            OptimizedLogicalPlan opt = LogicalOptimizer.Optimize(LogicalPlanBuilder.Build(b!, db), unnestOpts);
             LogicalJoin join = Assert.Single(opt.Plan.EnumerateNodes().OfType<LogicalJoin>());
             Assert.Equal(LogicalJoinKind.Anti, join.Kind);
             Assert.True(join.NullAwareAnti);
@@ -497,7 +503,7 @@ public sealed class W14LogicalIrAndStatsTests
             out SqlFailure? f))
         {
             Assert.Null(f);
-            OptimizedLogicalPlan opt = LogicalOptimizer.Optimize(LogicalPlanBuilder.Build(b!, db));
+            OptimizedLogicalPlan opt = LogicalOptimizer.Optimize(LogicalPlanBuilder.Build(b!, db), unnestOpts);
             LogicalJoin join = Assert.Single(opt.Plan.EnumerateNodes().OfType<LogicalJoin>());
             Assert.Equal(LogicalJoinKind.Left, join.Kind);
             Assert.True(join.IsSubqueryJoin);
@@ -559,7 +565,7 @@ public sealed class W14LogicalIrAndStatsTests
             out SqlFailure? f))
         {
             Assert.Null(f);
-            OptimizedLogicalPlan opt = LogicalOptimizer.Optimize(LogicalPlanBuilder.Build(b!, db));
+            OptimizedLogicalPlan opt = LogicalOptimizer.Optimize(LogicalPlanBuilder.Build(b!, db), unnestOpts);
             LogicalJoin join = Assert.Single(opt.Plan.EnumerateNodes().OfType<LogicalJoin>());
             Assert.Equal(LogicalJoinKind.Anti, join.Kind);
             Assert.True(join.NullAwareAnti);

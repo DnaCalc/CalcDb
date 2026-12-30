@@ -1381,3 +1381,99 @@ public sealed class MemorySqlTempStore : PositionedFileSqlTempStore
         }
     }
 }
+
+/// <summary>
+/// Lazy <see cref="ISqlTempStore"/> wrapper that defers constructing the underlying temp store (and creating any
+/// temp files/directories) until a spilling operator actually registers a temporary file (W-14 C-4).
+/// </summary>
+public sealed class LazySqlTempStore : ISqlTempStore
+{
+    private readonly Lock _lock = new();
+    private readonly Func<ISqlTempStore> _factory;
+    private ISqlTempStore? _inner;
+    private bool _disposed;
+
+    public LazySqlTempStore(Func<ISqlTempStore> factory)
+    {
+        ArgumentNullException.ThrowIfNull(factory);
+        _factory = factory;
+    }
+
+    /// <summary>True only after an operator has actually triggered temporary file registration/materialization.</summary>
+    public bool IsMaterialized
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return _inner is not null;
+            }
+        }
+    }
+
+    private ISqlTempStore EnsureMaterialized()
+    {
+        lock (_lock)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return _inner ??= _factory() ?? throw new InvalidOperationException("Lazy temp store factory returned null.");
+        }
+    }
+
+    public TempFileOwner RegisterFile(string role) => EnsureMaterialized().RegisterFile(role);
+
+    public bool TryCreateFile(TempFileOwner owner, out SqlFailure? failure) => EnsureMaterialized().TryCreateFile(owner, out failure);
+
+    public TransferReceipt WriteAt(TempFileOwner owner, ulong offset, ReadOnlyMemory<byte> buffer, CancellationToken cancellation = default) =>
+        EnsureMaterialized().WriteAt(owner, offset, buffer, cancellation);
+
+    public TransferReceipt ReadAt(TempFileOwner owner, ulong offset, Memory<byte> buffer, CancellationToken cancellation = default) =>
+        EnsureMaterialized().ReadAt(owner, offset, buffer, cancellation);
+
+    public FileOperationResult Flush(TempFileOwner owner) => EnsureMaterialized().Flush(owner);
+
+    public bool TryCloseAndDelete(TempFileOwner owner, out SqlFailure? failure) =>
+        EnsureMaterialized().TryCloseAndDelete(owner, out failure);
+
+    public TempSettlementReport CancelAndSettle()
+    {
+        ISqlTempStore? inner;
+        lock (_lock)
+        {
+            inner = _inner;
+        }
+        return inner is null
+            ? new TempSettlementReport(CleanTeardown: true, TotalFiles: 0, UnresolvedFiles: 0, UnsettledBufferCount: 0, SecondaryFailures: [])
+            : inner.CancelAndSettle();
+    }
+
+    public IReadOnlyList<TempFileOwner> RegisteredFiles
+    {
+        get
+        {
+            ISqlTempStore? inner;
+            lock (_lock)
+            {
+                inner = _inner;
+            }
+            return inner is null ? [] : inner.RegisteredFiles;
+        }
+    }
+
+    public void Dispose()
+    {
+        ISqlTempStore? inner;
+        lock (_lock)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+            _disposed = true;
+            inner = _inner;
+            _inner = null;
+        }
+        inner?.Dispose();
+    }
+}
+
